@@ -141,7 +141,7 @@ ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 COPY resource/ /work/resource/
 COPY common/ /work/common/
 COPY main.py   /work/main.py
-COPY device.py /work/device.py
+COPY device.py bumi_av_recording.py /work/
 # Navi support modules are independent from device.py for ROS-free tests.
 COPY loco_servo.py /work/loco_servo.py
 COPY imu_distance_control.py /work/imu_distance_control.py
@@ -158,6 +158,7 @@ COPY tf_tree_spec.py /work/tf_tree_spec.py
 COPY tf_tree_card.py /work/tf_tree_card.py
 COPY visual_facing_spec.py /work/visual_facing_spec.py
 COPY visual_facing_card.py /work/visual_facing_card.py
+COPY live_stream.py /work/live_stream.py
 COPY config.yaml /work/config.yaml
 COPY deploy/     /deploy/
 
