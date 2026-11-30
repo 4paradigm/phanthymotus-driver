@@ -1,10 +1,8 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
-FROM ${ROS_BASE_IMAGE} AS message-build
+FROM ${ROS_BASE_IMAGE}
 ARG DEBIAN_FRONTEND=noninteractive
-RUN set -- curl python3-colcon-common-extensions ros-humble-rosidl-default-generators \
-      ros-humble-nav-msgs ros-humble-sensor-msgs; \
-    if ! dpkg -s "$@" >/dev/null 2>&1; then \
-      apt-get update && apt-get install -y --no-install-recommends "$@" && rm -rf /var/lib/apt/lists/*; \
+RUN if ! command -v colcon >/dev/null || ! dpkg -s curl libpulse0 pulseaudio-utils python3-yaml ros-humble-rosidl-default-generators ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends curl libpulse0 pulseaudio-utils python3-colcon-common-extensions python3-yaml ros-humble-rosidl-default-generators ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp && rm -rf /var/lib/apt/lists/*; \
     fi
 WORKDIR /q1_ws
 ARG Q1_SDK_URL=https://csdn-tos.primebot.com/qiyuan/2026/11/17/85d49c0e7740409ba067b09bcba57c94.zip
@@ -20,16 +18,6 @@ COPY audio_msgs/ src/audio_msgs/
 RUN . /opt/ros/humble/setup.sh && \
     MAKEFLAGS=-j3 colcon build --packages-select audio_msgs --event-handlers console_direct+ --cmake-args -DBUILD_TESTING=OFF && \
     find install -type f -name '*.so' -exec strip --strip-unneeded {} + && rm -rf build log src
-
-FROM ${ROS_BASE_IMAGE}
-ARG DEBIAN_FRONTEND=noninteractive
-RUN set -- libpulse0 pulseaudio-utils python3-yaml ros-humble-rosidl-default-runtime \
-      ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp; \
-    if ! dpkg -s "$@" >/dev/null 2>&1; then \
-      apt-get update && apt-get install -y --no-install-recommends "$@" && rm -rf /var/lib/apt/lists/*; \
-    fi
-COPY --from=message-build /q1_ws/install/ /q1_ws/install/
-COPY --from=message-build /audio_ws/install/ /audio_ws/install/
 WORKDIR /work
 COPY deploy/service.yml /deploy/service.yml
 COPY common/ common/

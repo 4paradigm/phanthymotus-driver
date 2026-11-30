@@ -65,7 +65,7 @@ python3 primebot/q1/deploy/q1.py start
 
 部署脚本挂载当前用户的 Pulse 运行目录。若 `native` socket 在其他目录，设置 `Q1_PULSE_DIR`。容器需要拥有该服务的连接权限。通过其他部署工具启动时，挂载该目录，设置 `PULSE_SERVER` 和 `Q1_PULSE_PLAYBACK_SINK`。
 
-Docker 构建校验 SDK 压缩包的 SHA-256，并通过 `zipfile --extract` 解包。构建阶段编译 ROS 消息和服务，运行阶段从该阶段复制 ROS 安装目录。板载播放使用 `libpulse0`，音量读写使用 `pulseaudio-utils` 提供的 `pactl`。
+Docker 构建校验 SDK 压缩包的 SHA-256，并通过 `zipfile --extract` 解包。生成的 ROS 消息库裁剪了运行不需要的符号，SDK 源码和临时编译文件在同一个构建层清理。板载播放使用 `libpulse0`，音量读写使用 `pulseaudio-utils` 提供的 `pactl`。
 
 构建 `primebot-q1:local` 后，在仓库根目录运行以下命令。测试覆盖电池数据发布、扬声器卡的 MCP 生命周期、PCM 数据传输和音量读写。
 
