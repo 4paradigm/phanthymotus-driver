@@ -1,6 +1,8 @@
 import asyncio
 import json
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from aiohttp import web
 
@@ -71,6 +73,40 @@ def test_estop_publishes_changed_state_before_periodic_refresh(monkeypatch):
     card._publish()
     assert len(samples) == 4
     assert samples[-1]["state"] == "reconnecting"
+
+
+def test_estop_canvas_stop_releases_ros_resources_and_can_restart(monkeypatch):
+    first_node, second_node = Mock(), Mock()
+    monkeypatch.setitem(sys.modules, "rclpy.node", SimpleNamespace(
+        Node=Mock(side_effect=[first_node, second_node]),
+    ))
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(String=SimpleNamespace))
+    ros2 = SimpleNamespace(ctx_core=object(), executor_core=Mock())
+    client = Mock()
+    client.snapshot.return_value = {"available": False, "state": "idle"}
+    power_client, uptime_client = Mock(), Mock()
+    power_client.snapshot.return_value = uptime_client.snapshot.return_value = {"available": False}
+    card = HeliosEstop({}, ros2=ros2, client=client, power_client=power_client,
+                      uptime_client=uptime_client)
+    bundle = DriverBundle([card])
+
+    assert bundle.dispatch("estop", {"action": "start"})["state"] == "running"
+    ros2.executor_core.add_node.assert_called_once_with(first_node)
+    timer_callback = first_node.create_timer.call_args.args[1]
+    assert bundle.dispatch("estop", {"action": "stop"})["state"] == "idle"
+    ros2.executor_core.remove_node.assert_called_once_with(first_node)
+    first_node.destroy_node.assert_called_once_with()
+    for source in (client, power_client, uptime_client):
+        source.stop.assert_called_once_with()
+
+    timer_callback()
+    first_node.create_publisher.return_value.publish.assert_called_once()
+
+    assert bundle.dispatch("estop", {"action": "start"})["state"] == "running"
+    ros2.executor_core.add_node.assert_called_with(second_node)
+    second_node.create_timer.assert_called_once()
+    bundle.dispatch("estop", {"action": "stop"})
+    second_node.destroy_node.assert_called_once_with()
 
 
 def test_estop_stream_clears_state_until_new_valid_sample_after_reconnect(monkeypatch):

@@ -183,11 +183,7 @@ class HeliosEstop:
             self.start()
             return {"state": "running", "topic_out": self._topics}
         if action == "stop":
-            with self._lock:
-                self.client.stop()
-                self.power_client.stop()
-                self.uptime_client.stop()
-                self._publish(force=True)
+            self.stop()
             return {"state": "idle", "topic_out": self._topics}
         if action == "config":
             return {"state": "configured", "topic_out": self._topics}
