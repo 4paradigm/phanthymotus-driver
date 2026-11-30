@@ -709,3 +709,124 @@ class CancelledTrackerRuntimeTests(unittest.TestCase):
                                       'nav_msgs.msg': types.SimpleNamespace(Path=object)}):
             with self.assertRaisesRegex(RuntimeError, 'fsm_stale'):
                 module.confirm_tracker_cancel_runtime(types.SimpleNamespace(wait_for_message=sample))
+
+
+class TrackerClearanceBaselineTests(unittest.TestCase):
+    def run_baseline(self, effective=.1, duplicate=.5):
+        module = helper()
+        source = '/lqr_path_track/TebLocalPlannerROS/min_obstacle_dist'
+        target = '/lqr_path_track/local_avoidance/planner/TebLocalPlannerROS/min_obstacle_dist'
+        values = {'/lqr_path_track/planner/teb_plugin_name': 'teb_local_planner/TebLocalPlannerROS',
+                  source: effective}
+        if duplicate is not None:
+            values[target] = duplicate
+        master = types.SimpleNamespace(getParam=values.__getitem__, hasParam=lambda k: k in values,
+                                       setParam=Mock(side_effect=values.__setitem__), getSystemState=lambda: [[], [], []])
+        return module, source, target, values, master
+
+    def test_lazy_and_initialized_planners_use_actual_clearance_without_changing_plugin(self):
+        for duplicate in (None, .5, .1):
+            module, source, target, values, master = self.run_baseline(duplicate=duplicate)
+            with patch.dict(sys.modules, {'rosgraph': types.SimpleNamespace(Master=lambda *a: master),
+                                         'nav_msgs.msg': types.SimpleNamespace(Odometry=object)}), \
+                    patch.object(module, 'confirm_software_stop'), patch.object(module, 'confirm_stationary'), \
+                    patch.object(module, 'tracker_process_identity', return_value=('same', 1)):
+                module.ensure_tracker_clearance(object(), .2)
+                module.ensure_tracker_clearance(object(), .2)
+            self.assertEqual(values[source], .1)
+            self.assertEqual(values[target], .1)
+            self.assertEqual([c.args[0] for c in master.setParam.call_args_list].count(target),
+                             0 if duplicate == .1 else 1)
+
+    def test_custom_or_invalid_baseline_is_not_silently_reduced(self):
+        for effective, duplicate, error in ((.3, .5, 'below_planner'),
+                                            (float('nan'), .5, 'below_planner'),
+                                            (.1, .4, 'unrecognized')):
+            module, _, _, _, master = self.run_baseline(effective, duplicate)
+            with patch.dict(sys.modules, {'rosgraph': types.SimpleNamespace(Master=lambda *a: master),
+                                         'nav_msgs.msg': types.SimpleNamespace(Odometry=object)}):
+                with self.assertRaisesRegex(RuntimeError, error):
+                    module.ensure_tracker_clearance(object(), .2)
+            master.setParam.assert_not_called()
+
+
+class NativeGoalErrorGuardTests(unittest.TestCase):
+    def test_only_new_factory_rejections_abort_path_confirmation(self):
+        module = helper()
+        ros = types.SimpleNamespace(Subscriber=Mock(return_value=Mock()))
+        with patch.dict(sys.modules, {'jaten_msgs.msg': types.SimpleNamespace(ErrorState=object)}), \
+                patch.object(module.time, 'time', return_value=100.):
+            check, close = module.native_goal_error_guard(ros)
+        callback = ros.Subscriber.call_args.args[2]
+        def event(owner='/path_sequence_executor', stamp=101., code='0x03010103'):
+            return types.SimpleNamespace(_connection_header={'callerid': owner}, status=1,
+                header=types.SimpleNamespace(stamp=types.SimpleNamespace(to_sec=lambda: stamp)),
+                fault_code=[code], fault_message=['avoid_distance too small vs local planner baseline min_obstacle_dist=0.500000'])
+        callback(event(stamp=99.)); check()
+        callback(event(owner='/obstacle_detector')); check()
+        callback(event(code='0x12345678')); check()
+        callback(event())
+        with self.assertRaisesRegex(RuntimeError, 'clearance_rejected'):
+            check()
+        close(); ros.Subscriber.return_value.unregister.assert_called_once()
+
+    def test_unstamped_latched_replay_is_ignored_but_subsequent_rejection_is_reported(self):
+        module = helper()
+        ros = types.SimpleNamespace(Subscriber=Mock(return_value=Mock()))
+        with patch.dict(sys.modules, {'jaten_msgs.msg': types.SimpleNamespace(ErrorState=object)}):
+            check, close = module.native_goal_error_guard(ros)
+        callback = ros.Subscriber.call_args.args[2]
+        message = types.SimpleNamespace(
+            _connection_header={'callerid': '/path_sequence_executor', 'latching': '1'}, status=1,
+            header=types.SimpleNamespace(stamp=types.SimpleNamespace(to_sec=lambda: 0.)),
+            fault_code=['0x03010102'], fault_message=['global planning failed'])
+        callback(message); check()
+        callback(message)
+        with self.assertRaisesRegex(RuntimeError, 'global_plan_failed'):
+            check()
+        close()
+
+
+class WarmTrackerClearanceTests(unittest.TestCase):
+    def test_cached_wrong_baseline_requires_one_held_restart_even_if_param_already_fixed(self):
+        module, _, target, values, master = TrackerClearanceBaselineTests.run_baseline(self, duplicate=.1)
+        master.getSystemState = lambda: [[], [], [('/lqr_path_track/TebLocalPlannerROS/set_parameters', ['/lqr_path_track'])]]
+        process = [('old', 1)]
+        def reset(*args):
+            process[0] = ('new', 2)
+        with patch.dict(sys.modules, {'rosgraph': types.SimpleNamespace(Master=lambda *a: master),
+                                     'nav_msgs.msg': types.SimpleNamespace(Odometry=object)}),                 patch.object(module, 'confirm_software_stop'), patch.object(module, 'confirm_stationary'),                 patch.object(module, 'tracker_process_identity', side_effect=lambda: process[0]),                 patch.object(module, 'restart_tracker_held', side_effect=reset) as restart:
+            module.ensure_tracker_clearance(object(), .2, {})
+            module.ensure_tracker_clearance(object(), .2, {})
+        restart.assert_called_once()
+        self.assertEqual(values[target], .1)
+
+class NavfnFootprintInflationTests(unittest.TestCase):
+    def test_navfn_margin_covers_footprint_and_clearance_without_shrinking_footprint(self):
+        module=helper();prefix='/lqr_path_track/global_costmap/'
+        footprint='[[0.34,0.34],[0.34,-0.34],[-0.34,-0.34],[-0.34,0.34]]'
+        params={prefix+'footprint':footprint,prefix+'footprint_padding':.01,
+                prefix+'inflation_layer/inflation_radius':.15}
+        service=prefix+'inflation_layer/set_parameters'
+        master=types.SimpleNamespace(getParam=params.__getitem__,getSystemState=lambda:[[],[],[(service,['/lqr_path_track'])]])
+        def configure(config):
+            params[prefix+'inflation_layer/inflation_radius']=config.doubles[0].value
+            return types.SimpleNamespace(config=config)
+        ros=types.SimpleNamespace(ServiceProxy=Mock(return_value=Mock(side_effect=configure)))
+        with patch.dict(sys.modules,{'rosgraph':types.SimpleNamespace(Master=lambda *a:master),
+                'nav_msgs.msg':types.SimpleNamespace(Odometry=object),
+                'dynamic_reconfigure.srv':types.SimpleNamespace(Reconfigure=object),
+                'dynamic_reconfigure.msg':types.SimpleNamespace(Config=types.SimpleNamespace,DoubleParameter=types.SimpleNamespace)}), \
+                patch.object(module,'confirm_software_stop'),patch.object(module,'confirm_stationary'), \
+                patch.object(module,'tracker_process_identity',return_value=('same',1)):
+            module.ensure_navfn_footprint_inflation(ros,.2)
+            module.ensure_navfn_footprint_inflation(ros,.2)
+            self.assertEqual(params[prefix+'inflation_layer/inflation_radius'],.7)
+            self.assertEqual(params[prefix+'footprint'],footprint)
+            ros.ServiceProxy.assert_called_once()
+            params[prefix+'inflation_layer/inflation_radius']=.9
+            module.ensure_navfn_footprint_inflation(ros,.2)
+            self.assertEqual(params[prefix+'inflation_layer/inflation_radius'],.9)
+            params[prefix+'footprint']='[[.2,.2]]'
+            with self.assertRaisesRegex(RuntimeError,'footprint_unrecognized'):
+                module.ensure_navfn_footprint_inflation(ros,.2)

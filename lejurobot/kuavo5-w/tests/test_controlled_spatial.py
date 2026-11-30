@@ -527,6 +527,16 @@ class SpatialTests(unittest.TestCase):
         wait(lambda: ('cancel', {}) in self.client.calls)
         wait(lambda: not self.plugin.unresolved())
 
+    def test_explicit_factory_clearance_rejection_is_preserved_and_cancelled(self):
+        self.client.navigate = {'success': False, 'stage': 'confirm_new_path',
+                                'error_code': 'native_navigation_clearance_rejected',
+                                'goal_submitted': True, 'delivery_uncertain': False}
+        self.assertEqual(self.navigate()['state'], 'executing')
+        status, result = self.completed()
+        self.assertEqual(status, 'error')
+        self.assertIn('native_navigation_clearance_rejected', result['reason'])
+        wait(lambda: ('cancel', {}) in self.client.calls)
+
     def test_uncertain_native_handoff_is_not_cleared_as_a_rejected_goal(self):
         self.client.navigate = {'success': False, 'stage': 'goal_submit',
                                 'goal_submitted': True, 'delivery_uncertain': True}
@@ -1695,7 +1705,7 @@ class NativePreparationTests(unittest.TestCase):
         self.stop_feedback_patch = patch.object(self.module, 'confirm_software_stop')
         self.stop_feedback_patch.start(); self.addCleanup(self.stop_feedback_patch.stop)
         self.path_feedback_patch = patch.object(self.module, 'confirm_tracker_target',
-                                                side_effect=lambda *a: self.events.append('new_path'))
+                                                side_effect=lambda *a, **kw: self.events.append('new_path'))
         self.path_feedback_patch.start(); self.addCleanup(self.path_feedback_patch.stop)
         self.process_patch = patch.object(self.module, 'tracker_process_identity', return_value=('http://lqr', 123))
         self.process_patch.start(); self.addCleanup(self.process_patch.stop)
@@ -1703,6 +1713,12 @@ class NativePreparationTests(unittest.TestCase):
         point_patch.start(); self.addCleanup(point_patch.stop)
         planner_patch = patch.object(self.module, 'ensure_native_planner')
         planner_patch.start(); self.addCleanup(planner_patch.stop)
+        clearance_patch = patch.object(self.module, 'ensure_tracker_clearance')
+        clearance_patch.start(); self.addCleanup(clearance_patch.stop)
+        inflation_patch = patch.object(self.module, 'ensure_navfn_footprint_inflation')
+        inflation_patch.start(); self.addCleanup(inflation_patch.stop)
+        goal_error_patch = patch.object(self.module, 'native_goal_error_guard', return_value=(lambda: None, lambda: None))
+        goal_error_patch.start(); self.addCleanup(goal_error_patch.stop)
         delivery_patch = patch.object(self.module, 'tracker_map_delivery')
         delivery = delivery_patch.start(); self.addCleanup(delivery_patch.stop)
         delivery.return_value.__enter__.return_value = lambda: None

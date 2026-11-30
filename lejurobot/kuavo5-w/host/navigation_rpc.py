@@ -656,6 +656,11 @@ def cancel_tracker_held(rospy, request, producer_cancelled):
                             'native_tracker_cancel_in_progress',
                             'native_tracker_cancel_fsm_stale') or not producer_cancelled:
             raise
+    restart_tracker_held(rospy, request)
+
+
+def restart_tracker_held(rospy, request):
+    """Restart only the verified tracker after its producer has been cancelled."""
     from nav_msgs.msg import Odometry
     import xmlrpc.client
     import rosgraph
@@ -790,6 +795,92 @@ def ensure_native_planner(rospy, source=None, directory=None):
     raise RuntimeError('native_navigation_planner_restart_unconfirmed')
 
 
+def ensure_navfn_footprint_inflation(rospy, clearance):
+    """Navfn needs inflated obstacle costs covering the configured footprint."""
+    import ast
+    import rosgraph
+    from nav_msgs.msg import Odometry
+    from dynamic_reconfigure.srv import Reconfigure
+    from dynamic_reconfigure.msg import Config, DoubleParameter
+    master = rosgraph.Master('/motus_navigation_rpc')
+    prefix = '/lqr_path_track/global_costmap/'
+    footprint = master.getParam(prefix + 'footprint')
+    if isinstance(footprint, str):
+        footprint = ast.literal_eval(footprint)
+    if footprint != [[.34, .34], [.34, -.34], [-.34, -.34], [-.34, .34]]:
+        raise RuntimeError('native_navigation_footprint_unrecognized')
+    padding = master.getParam(prefix + 'footprint_padding')
+    current = master.getParam(prefix + 'inflation_layer/inflation_radius')
+    if (type(padding) not in (int, float) or not 0 <= padding <= .05
+            or type(current) not in (int, float) or not math.isfinite(current) or current < 0):
+        raise RuntimeError('native_navigation_inflation_config_unrecognized')
+    # Never reduce an existing margin. The circumscribed footprint plus the
+    # requested surface clearance gives Navfn costs for a traversable corridor.
+    required = math.ceil((math.sqrt(2) * (.34 + padding) + clearance) * 100) / 100
+    if current >= required:
+        return
+    confirm_software_stop(rospy, True, require_healthy=True)
+    confirm_stationary(rospy, Odometry)
+    service = prefix + 'inflation_layer/set_parameters'
+    if dict(master.getSystemState()[2]).get(service) != ['/lqr_path_track']:
+        raise RuntimeError('native_navigation_inflation_owner_unconfirmed')
+    process = tracker_process_identity()
+    config = Config()
+    config.doubles = [DoubleParameter(name='inflation_radius', value=required)]
+    response = rospy.ServiceProxy(service, Reconfigure)(config)
+    values = {v.name: v.value for v in response.config.doubles}
+    if (values.get('inflation_radius') != required
+            or master.getParam(prefix + 'inflation_layer/inflation_radius') != required
+            or tracker_process_identity() != process):
+        raise RuntimeError('native_navigation_inflation_unconfirmed')
+    confirm_software_stop(rospy, True, require_healthy=True)
+
+
+def ensure_tracker_clearance(rospy, clearance, request=None):
+    """Use the actual TEB namespace for the factory's duplicate baseline lookup.
+
+    This build runs TEB at ~/TebLocalPlannerROS, but its point-goal validator
+    reads ~/local_avoidance/planner/TebLocalPlannerROS instead. Lazy initialization
+    leaves a 0.5 m default in the latter, rejecting subsequent 0.2 m requests.
+    Mirror only the effective minimum clearance; do not alter the live planner.
+    """
+    import rosgraph
+    from nav_msgs.msg import Odometry
+    master = rosgraph.Master('/motus_navigation_rpc')
+    if master.getParam('/lqr_path_track/planner/teb_plugin_name') != 'teb_local_planner/TebLocalPlannerROS':
+        raise RuntimeError('native_navigation_unknown_local_planner')
+    source = '/lqr_path_track/TebLocalPlannerROS/min_obstacle_dist'
+    target = '/lqr_path_track/local_avoidance/planner/TebLocalPlannerROS/min_obstacle_dist'
+    effective = master.getParam(source)
+    if (type(effective) not in (int, float) or not math.isfinite(effective)
+            or not 0 < effective <= clearance):
+        raise RuntimeError('native_navigation_clearance_below_planner_baseline')
+    previous = master.getParam(target) if master.hasParam(target) else None
+    if previous is not None and previous not in (effective, .5):
+        raise RuntimeError('native_navigation_clearance_baseline_unrecognized')
+    marker = '/motus_kuavo/teb_clearance_binding'
+    process = tracker_process_identity()
+    expected = {'process': list(process), 'clearance': effective}
+    if previous == effective and master.hasParam(marker) and master.getParam(marker) == expected:
+        return
+    confirm_software_stop(rospy, True, require_healthy=True)
+    confirm_stationary(rospy, Odometry)
+    if previous != effective:
+        master.setParam(target, effective)
+    # A warm tracker caches this baseline once. A param write cannot invalidate
+    # that C++ cache; reset only once for this process/configuration binding.
+    service = '/lqr_path_track/TebLocalPlannerROS/set_parameters'
+    owners = dict(master.getSystemState()[2]).get(service)
+    if owners is not None:
+        if owners != ['/lqr_path_track']:
+            raise RuntimeError('native_navigation_local_planner_owner_unconfirmed')
+        restart_tracker_held(rospy, request if request is not None else {})
+        process = tracker_process_identity()
+    if master.getParam(target) != effective or master.getParam(source) != effective:
+        raise RuntimeError('native_navigation_clearance_baseline_unconfirmed')
+    master.setParam(marker, {'process': list(process), 'clearance': effective})
+
+
 def ensure_point_navigation(rospy, names, service_types):
     """Select the factory direct-point adapter without bypassing task/cancel APIs.
 
@@ -894,11 +985,46 @@ def tracker_process_identity():
         raise RuntimeError('native_navigation_tracker_unavailable') from None
 
 
-def confirm_tracker_target(rospy, target, expected_process=None):
+def native_goal_error_guard(rospy):
+    """Surface new, known factory point-goal rejections while still held."""
+    import threading
+    from jaten_msgs.msg import ErrorState
+    issued = time.time()
+    errors = []
+    initial = threading.Event()
+    armed = [False]
+    def feedback(message):
+        header = getattr(message, '_connection_header', {}) or {}
+        stamp = message.header.stamp.to_sec()
+        if header.get('callerid') != '/path_sequence_executor':
+            return
+        if not initial.is_set():
+            initial.set()
+            if header.get('latching') == '1':
+                return  # Factory sends an unstamped latched previous result.
+        if not armed[0] or message.status != 1 or (stamp > 0 and stamp < issued):
+            return
+        for code, detail in zip(message.fault_code, message.fault_message):
+            if code.lower() == '0x03010103' and 'avoid_distance too small vs local planner baseline' in detail:
+                errors.append('native_navigation_clearance_rejected')
+            elif code.lower() == '0x03010102' and 'global planning failed' in detail:
+                errors.append('native_navigation_global_plan_failed')
+    subscriber = rospy.Subscriber('/system_error_state', ErrorState, feedback, queue_size=10)
+    initial.wait(timeout=1.)
+    armed[0] = True
+    def check():
+        if errors:
+            raise RuntimeError(errors[0])
+    return check, subscriber.unregister
+
+
+def confirm_tracker_target(rospy, target, expected_process=None, guard=None):
     """Do not release a paused old path merely because a goal was queued."""
     from nav_msgs.msg import Path as RosPath
     end, since, count = time.monotonic() + 6., None, 0
     while time.monotonic() < end:
+        if guard is not None:
+            guard()
         if expected_process is not None and tracker_process_identity() != expected_process:
             raise RuntimeError('native_navigation_tracker_restarted')
         try:
@@ -919,6 +1045,8 @@ def confirm_tracker_target(rospy, target, expected_process=None):
         since = now if matches and since is None else since if matches else None
         count = count + 1 if matches else 0
         if since is not None and now - since >= .2 and count >= 3:
+            if guard is not None:
+                guard()
             return
     raise RuntimeError('native_tracker_target_unconfirmed')
 
@@ -1414,6 +1542,7 @@ def main(request):
             request['_command_unresolved'] = False
             return result
         map_delivery = None
+        close_goal_guard = None
         try:
             request['_navigation_stage'] = 'hold_and_cancel'
             for mode in (0, 2):
@@ -1426,6 +1555,8 @@ def main(request):
             confirm_stationary(rospy, Odometry)
             request['_navigation_stage'] = 'configure_point_navigation'
             ensure_native_planner(rospy)
+            ensure_tracker_clearance(rospy, options.avoid_distance, request)
+            ensure_navfn_footprint_inflation(rospy, options.avoid_distance)
             ensure_point_navigation(rospy, names, types)
             # The wrapper may have respawned with a new service URI.
             dispatch = rospy.ServiceProxy(names['cancel'], types['cancel'])
@@ -1440,6 +1571,7 @@ def main(request):
             delivery_context = tracker_map_delivery(rospy)
             check_map_delivery = delivery_context.__enter__()
             map_delivery = delivery_context
+            check_goal_error, close_goal_guard = native_goal_error_guard(rospy)
             request['_goal_submitted'] = True
             response = mutate(lambda: proxy(x=args['x'], y=args['y'], theta=args['yaw'], options=options))
             if not response.success:
@@ -1448,7 +1580,7 @@ def main(request):
                 raise RuntimeError('native_navigation_task_id_missing')
             request['_navigation_stage'] = 'confirm_new_path'
             try:
-                confirm_tracker_target(rospy, args, planner_process)
+                confirm_tracker_target(rospy, args, planner_process, guard=check_goal_error)
             except RuntimeError as exc:
                 check_map_delivery()
                 if str(exc) != 'native_tracker_target_unconfirmed':
@@ -1470,10 +1602,12 @@ def main(request):
             # Goal submission can itself change ownership on factory images.
             request['_navigation_stage'] = 'confirm_mux_handoff'
             check_map_delivery()
+            check_goal_error()
             select_navigation_source(rospy)
             request['_navigation_stage'] = 'release_software_stop'
             confirm_software_stop(rospy, True, require_healthy=True)
             check_map_delivery()
+            check_goal_error()
             if not guarded_navigation_release(navigation_epoch,
                     lambda: mutate(lambda: dispatch(control_mode=1))).success:
                 raise RuntimeError('native_navigation_release_rejected')
@@ -1488,8 +1622,12 @@ def main(request):
                 request['_older_command_unresolved'] = True
             raise
         finally:
-            if map_delivery is not None:
-                map_delivery.__exit__(None, None, None)
+            try:
+                if close_goal_guard is not None:
+                    close_goal_guard()
+            finally:
+                if map_delivery is not None:
+                    map_delivery.__exit__(None, None, None)
     elif operation == 'check':
         response = proxy(task_id=args['task_id'], blocking=False, timeout=0.)
     else:

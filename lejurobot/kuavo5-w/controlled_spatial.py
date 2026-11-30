@@ -981,7 +981,11 @@ class ControlledSpatialPlugin:
                                      'release_software_stop', 'validate_runtime'):
                             detail = response.get('error_code')
                             known = {'native_navigation_tracker_restarted', 'native_navigation_tracker_unavailable',
-                                     'native_tracker_target_unconfirmed'}
+                                     'native_tracker_target_unconfirmed',
+                                     'native_navigation_clearance_rejected', 'native_navigation_global_plan_failed',
+                                     'native_navigation_clearance_below_planner_baseline',
+                                     'native_navigation_clearance_baseline_unrecognized',
+                                     'native_navigation_clearance_baseline_unconfirmed'}
                             raise RuntimeError('native_navigation_failed_at_' + stage
                                                + (': ' + detail if detail in known else ''))
                         raise RuntimeError('native_navigation_goal_rejected')
