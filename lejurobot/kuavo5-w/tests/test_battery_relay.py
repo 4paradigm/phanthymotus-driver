@@ -57,11 +57,14 @@ class BatteryRelayTests(unittest.TestCase):
     def test_publisher_keeps_upper_master_and_expires_stale_sources(self):
         process=Mock();process.is_alive.side_effect=[True,False]
         output=Mock();output.get.return_value={'/battery':{'received_ms':1,'values':{'percentage':23}}}
-        context=Mock();context.Queue.return_value=output;context.Process.return_value=process
+        output.get_nowait.side_effect=queue.Empty
+        frames=Mock();frames.get_nowait.side_effect=queue.Empty
+        context=Mock();context.Queue.side_effect=[output,frames];context.Process.return_value=process
         ros=Mock();ros.is_shutdown.side_effect=[False,True]
         publisher=ros.Publisher.return_value
         modules={'rospy':ros,'std_msgs.msg':types.SimpleNamespace(String=lambda **kw:kw)}
         with patch.dict(sys.modules,modules),patch.object(relay.multiprocessing,'get_context',return_value=context), \
+                patch.object(relay,'telemetry_types',return_value={}),patch.object(relay,'TELEMETRY',()), \
                 patch.dict(relay.os.environ,{'ROS_MASTER_URI':'http://upper:11311','KUAVO_BATTERY_MASTER':'http://chassis:11311'}), \
                 patch.object(relay.time,'time',return_value=10.):
             relay.main()
@@ -70,3 +73,37 @@ class BatteryRelayTests(unittest.TestCase):
         self.assertEqual(publisher.publish.call_args.args[0],{'data':'{"sources": {}}'})
         self.assertEqual(ros.Publisher.call_args.args[:2],('/motus/kuavo5w/battery',modules['std_msgs.msg'].String))
         process.start.assert_called_once();output.close.assert_called_once()
+
+    def test_sensor_allowlist_contains_no_actuator_or_control_input(self):
+        destinations=[s[1] for s in relay.TELEMETRY]
+        self.assertFalse(set(destinations)&{'/cmd_vel','/cmd_vel_world','/odom','/imu','/scan','/stop_robot'})
+        self.assertEqual(len(destinations),len(set(destinations)))
+        self.assertIn('/motus/kuavo5w/chassis/imu',destinations)
+
+    def test_sensor_frames_keep_serialized_stamp_and_are_bounded_and_rate_limited(self):
+        spec=relay.TELEMETRY[0];previous={}
+        message=types.SimpleNamespace(_connection_header={'callerid':'/free_lidar_node'},
+                                      serialize=lambda stream:stream.write(b'original ROS header and ranges'))
+        packet=relay.telemetry_frame(spec,message,10.,previous)
+        self.assertEqual(packet,('/scan',10.,b'original ROS header and ranges'))
+        self.assertIsNone(relay.telemetry_frame(spec,message,10.01,previous))
+        message._connection_header={'callerid':'other'}
+        self.assertIsNone(relay.telemetry_frame(spec,message,11.,previous))
+        message._connection_header={'callerid':'/free_lidar_node'}
+        message.serialize=lambda stream:stream.write(b'x'*(spec[5]+1))
+        self.assertIsNone(relay.telemetry_frame(spec,message,12.,previous))
+
+class ChassisCameraRoutingTests(unittest.TestCase):
+    def test_startup_camera_uses_only_fixed_chassis_rpc(self):
+        from startup import StartupChecks
+        checks=StartupChecks(False)
+        client=Mock();client.native.return_value={'success':True}
+        with patch('spatial_client.JatenClient',return_value=client):
+            checks.ensure_camera('camera_left')
+        client.native.assert_called_once_with('camera_enable',card='camera_left')
+
+    def test_native_camera_rejects_other_cards_before_any_ros_operation(self):
+        spec=importlib.util.spec_from_file_location('camera_rpc_test',Path(__file__).resolve().parents[1]/'host/navigation_rpc.py')
+        rpc=importlib.util.module_from_spec(spec);spec.loader.exec_module(rpc)
+        with self.assertRaisesRegex(ValueError,'invalid_chassis_camera'):
+            rpc.main({'operation':'camera_enable','args':{'card':'base_drive'}})

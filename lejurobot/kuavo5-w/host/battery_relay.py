@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Read known battery wire schemas without installing the chassis SDK.
+"""Read chassis battery and sensor telemetry without installing the chassis SDK.
 
 Use the exact observed type+MD5 pair, bounded TCPROS definitions and frames.
-Only publishes a standard String telemetry envelope, never actuator messages.
+Publishes a battery String envelope and allowlisted standard sensor messages,
+never actuator messages or control-source odometry on the upper master.
 """
 import json
 import math
@@ -12,6 +13,7 @@ import queue
 import os
 import socket
 import time
+import io
 from urllib.parse import urlsplit
 
 SCHEMAS = {
@@ -20,6 +22,39 @@ SCHEMAS = {
     '/jaten_behavior_manager/out/leju/small_battery': ('jaten_msgs/leju_battery', '29a3d6075735cfbefd0218e8a3a12e0d'),
 }
 FIELDS = ('voltage', 'current', 'percentage', 'temperature', 'status', 'time_remaining', 'health', 'battery_door_di')
+
+# Source, telemetry-only destination, standard type, verified publisher,
+# maximum read rate, maximum serialized frame. No actuator topic is relayed.
+TELEMETRY = (
+    ('/scan','/motus/kuavo5w/chassis/scan','LaserScan','/free_lidar_node',10.,262144),
+    ('/odom','/motus/kuavo5w/chassis/odom','Odometry','/ukf_odom',50.,65536),
+    ('/move_base/amcl_pose','/motus/kuavo5w/chassis/amcl_pose','PoseWithCovarianceStamped','/leju_node',10.,65536),
+    ('/imu','/motus/kuavo5w/chassis/imu','Imu','/openzen_sensor_node',50.,65536),
+    ('/camera_1/color/image_raw/compressed','/camera_1/color/image_raw/compressed','CompressedImage','/camera_left',15.,1500000),
+    ('/camera_2/color/image_raw/compressed','/camera_2/color/image_raw/compressed','CompressedImage','/camera_right',15.,1500000),
+    ('/camera_1/color/camera_info','/camera_1/color/camera_info','CameraInfo','/camera_left',1.,65536),
+    ('/camera_2/color/camera_info','/camera_2/color/camera_info','CameraInfo','/camera_right',1.,65536),
+)
+
+
+def telemetry_types():
+    from sensor_msgs.msg import LaserScan, Imu, CompressedImage, CameraInfo
+    from nav_msgs.msg import Odometry
+    from geometry_msgs.msg import PoseWithCovarianceStamped
+    return {cls.__name__:cls for cls in (LaserScan,Imu,CompressedImage,CameraInfo,Odometry,PoseWithCovarianceStamped)}
+
+
+def telemetry_frame(spec, message, now, previous):
+    source,destination,kind,owner,rate,limit=spec
+    if (message._connection_header or {}).get('callerid') != owner:
+        return None
+    if now-previous.get(source,float('-inf')) < 1./rate:
+        return None
+    stream=io.BytesIO();message.serialize(stream);data=stream.getvalue()
+    if len(data)>limit:
+        return None
+    previous[source]=now
+    return (source,now,data)
 
 
 def reader_resolver(master, resolve):
@@ -47,7 +82,7 @@ def reader_socket(master, original):
     return BatterySocket
 
 
-def collect(master, output, stopping):
+def collect(master, output, stopping, frames=None):
     os.environ['ROS_MASTER_URI'] = master
     socket.getaddrinfo = reader_resolver(master, socket.getaddrinfo)
     socket.gethostbyname = reader_resolver(master, socket.gethostbyname)
@@ -83,6 +118,15 @@ def collect(master, output, stopping):
 
     subscribers = [rospy.Subscriber(topic, rospy.AnyMsg, lambda msg, t=topic: receive(t, msg), queue_size=1)
                    for topic in SCHEMAS]
+    if frames is not None:
+        types=telemetry_types();previous={}
+        def forward(spec,message):
+            packet=telemetry_frame(spec,message,time.monotonic(),previous)
+            if packet is not None:
+                try:frames.put_nowait(packet)
+                except queue.Full:pass  # No unbounded image backlog.
+        subscribers += [rospy.Subscriber(spec[0],types[spec[2]],lambda m,s=spec:forward(s,m),
+                            queue_size=1,tcp_nodelay=True,buff_size=2_000_000) for spec in TELEMETRY]
     while not stopping.is_set() and not rospy.is_shutdown():
         with lock:
             now = int(time.time() * 1000)
@@ -104,32 +148,45 @@ def main():
     # A rospy node has exactly one master. Spawn the reader BEFORE initializing
     # the publisher, and carry only bounded battery JSON across the boundary.
     context = multiprocessing.get_context('spawn')
-    output, stopping = context.Queue(2), context.Event()
+    output, frames, stopping = context.Queue(2), context.Queue(16), context.Event()
     master = os.environ.get('KUAVO_BATTERY_MASTER', 'http://192.168.26.22:11311')
-    reader = context.Process(target=collect, args=(master, output, stopping))
+    reader = context.Process(target=collect, args=(master, output, stopping,frames))
     reader.start()
     import rospy
     from std_msgs.msg import String
     rospy.init_node('motus_kuavo5w_battery_relay', disable_signals=False)
     publisher = rospy.Publisher('/motus/kuavo5w/battery', String, queue_size=1)
+    types=telemetry_types()
+    specs={s[0]:s for s in TELEMETRY}
+    publishers={s[0]:rospy.Publisher(s[1],types[s[2]],queue_size=1) for s in TELEMETRY}
     sources = {}
+    battery_published_at=float('-inf')
     try:
         while not rospy.is_shutdown():
             if not reader.is_alive():
                 raise RuntimeError('battery_reader_exited')  # systemd restarts telemetry only.
             try:
-                sources = output.get(timeout=1.)
+                sources = output.get(timeout=.02)
             except queue.Empty:
                 pass
             now = int(time.time()*1000)
             sources = {topic:value for topic,value in sources.items()
                        if 0 <= now-value['received_ms'] <= 5000}
-            publisher.publish(String(data=json.dumps({'sources':sources},allow_nan=False)))
+            if time.monotonic()-battery_published_at >= 1.:
+                publisher.publish(String(data=json.dumps({'sources':sources},allow_nan=False)))
+                battery_published_at=time.monotonic()
+            for _ in range(16):
+                try:source,received,data=frames.get_nowait()
+                except queue.Empty:break
+                spec=specs.get(source)
+                if spec and 0 <= time.monotonic()-received <= .5 and len(data)<=spec[5]:
+                    publishers[source].publish(types[spec[2]]().deserialize(data))
     finally:
         stopping.set()
         reader.join(3.)
         if reader.is_alive():reader.terminate();reader.join(2.)
         output.close()
+        frames.close()
 
 
 if __name__ == '__main__':

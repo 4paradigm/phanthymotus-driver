@@ -879,6 +879,19 @@ def remote_idle_guard(rospy, owner, upper_master=None, require_joy=True, allow_d
 
 
 def main(request):
+    if request['operation'] == 'camera_enable':
+        card=request.get('args',{}).get('card')
+        if card not in ('camera_left','camera_right'):
+            raise ValueError('invalid_chassis_camera')
+        os.environ['ROS_MASTER_URI']=request['master'];os.environ['ROS_IP']=request['ros_ip']
+        os.environ.pop('ROS_HOSTNAME',None)
+        sys.path[:0]=['/opt/ros/noetic/lib/python3/dist-packages','/opt/jaten/lib/python3/dist-packages']
+        import rospy
+        from std_srvs.srv import SetBool
+        rospy.init_node('motus_camera_enable',anonymous=True,disable_signals=True,disable_rosout=True)
+        name='/'+card+'/set_camera_enabled'
+        rospy.wait_for_service(name,timeout=3.)
+        return {'success':rospy.ServiceProxy(name,SetBool)(data=True).success is True}
     if request['operation'] == 'map_runtime_status':
         return map_runtime_status()
     if request['operation'] == 'map_delete_manifest':

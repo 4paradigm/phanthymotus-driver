@@ -19,6 +19,17 @@ Peripherals, battery_sample = peripherals_module.Peripherals, peripherals_module
 
 
 class PeripheryTests(unittest.TestCase):
+    def test_chassis_camera_enable_uses_chassis_callback_instead_of_upper_service(self):
+        called=[]
+        self.periphery._camera_ensure=called.append
+        self.periphery._running.add('camera_left')
+        self.periphery._enable_camera('camera_left',self.ros.connection[1])
+        self.assertEqual(called,['camera_left'])
+        self.assertEqual(self.ros.services,[])
+
+    def test_chassis_scan_has_explicit_telemetry_subscription(self):
+        self.assertIn('/motus/kuavo5w/chassis/scan',self.ros.subscriptions)
+
     def setUp(self):
         self.ros = FakeRos1()
         self.periphery = Peripherals(self.ros, FakeNode(), 'test')
