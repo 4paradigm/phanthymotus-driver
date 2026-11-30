@@ -70,7 +70,7 @@ def pose2d_to_follow_frame(payload, received_at):
 
 
 def vop_to_follow_frame(payload, received_at):
-    """Use one fresh VOP person detection; VOP has no persistent person ID."""
+    """Select the first qualifying person in VOP list order; no identity lock."""
     if not isinstance(payload, dict) or not _finite_number(payload.get("timestamp")):
         raise ValueError("invalid_vop_frame")
     latency = payload.get("latency_ms", 0)
@@ -97,7 +97,8 @@ def vop_to_follow_frame(payload, received_at):
                 not _finite_number(confidence) or not 0 <= confidence <= 1):
             raise ValueError("invalid_vop_person")
         if confidence >= .55:
-            persons.append({"id": "single_vop_person", "position": position})
+            persons.append({"id": "first_vop_person", "position": position})
+            break
     return {"timestamp": received_at, "persons": persons}
 
 
@@ -212,12 +213,13 @@ class StationaryFollowPlugin:
         self._owned = False
         self._last_motion_at = 0.0
         self._last_received = None
+        self._last_source_stamp = None
         self._last_decision = {"command": "none", "reason": "idle"}
 
     def get_tool(self):
         return {
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
-            "description": "G1 原地小跟班：根据 VOP 单人位置低速原地转向，丢失目标或超时停止。",
+            "description": "G1 原地小跟班 V1：跟随 VOP 列表中第一个置信度达标的人的水平位置，原地低速转向，无人或超时停转；不锁定身份。",
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
@@ -282,6 +284,7 @@ class StationaryFollowPlugin:
                 self._message_type = String
                 self._topic = topic
                 self._last_received = None
+                self._last_source_stamp = None
                 self._last_decision = self._controller.start()
                 self._shutdown.clear()
                 self._worker = threading.Thread(target=self._control_loop, daemon=True,
@@ -305,7 +308,14 @@ class StationaryFollowPlugin:
                 return
             received_at = self._clock()
             try:
-                frame = vop_to_follow_frame(json.loads(message.data), received_at)
+                payload = json.loads(message.data)
+                frame = vop_to_follow_frame(payload, received_at)
+                source_stamp = payload["timestamp"]
+                if (self._last_source_stamp is not None and
+                        source_stamp <= self._last_source_stamp):
+                    # Duplicate/out-of-order results must not refresh the watchdog.
+                    return
+                self._last_source_stamp = source_stamp
                 self._last_decision = self._controller.ingest(frame)
             except (ValueError, TypeError, KeyError, json.JSONDecodeError,
                     UnicodeDecodeError):
@@ -359,14 +369,25 @@ class StationaryFollowPlugin:
                                           "admission_reason": ready.get("reason"),
                                           "base_available": state.get("base_available")}
                             else:
-                                result = self._motion.move(0.0, 0.0, decision["vyaw"], .25)
-                                if result.get("ret") == 0:
-                                    self._owned = True
-                                    self._last_motion_at = time.monotonic()
-                                else:
-                                    with self._lock:
-                                        self._last_decision = self._controller.stop("motion_error")
+                                # State queries may block while newer VOP frames arrive.
+                                # Re-read both freshness and direction before sending.
+                                with self._lock:
+                                    watchdog = self._controller.tick(
+                                        self._clock() - self._last_received)
+                                    if watchdog["command"] != "none":
+                                        self._last_decision = watchdog
                                     decision = dict(self._last_decision)
+                                if self._shutdown.is_set():
+                                    break
+                                if decision.get("command") == "move":
+                                    result = self._motion.move(0.0, 0.0, decision["vyaw"], .25)
+                                    if result.get("ret") == 0:
+                                        self._owned = True
+                                        self._last_motion_at = time.monotonic()
+                                    else:
+                                        with self._lock:
+                                            self._last_decision = self._controller.stop("motion_error")
+                                        decision = dict(self._last_decision)
                         except Exception as exc:
                             result = {"error": str(exc)}
                             with self._lock:
@@ -378,14 +399,14 @@ class StationaryFollowPlugin:
                     if owned:
                         self._owned = False
                 if owned:
-                    # 已发送命令有 .25 s 的硬截止时间，不额外发送阻塞式 stop RPC。
+                    # 下层定时器在 .25 s 到期时请求停止；这不是实物停稳确认。
                     result = {"status": "bounded_motion_expiry", "max_remaining_s": .25}
             self._publish(decision, result)
 
     def _stop(self):
         with self._lock:
             if self._cleanup_in_progress:
-                return {"state": "idle"}
+                return {"state": "stopping"}
             self._cleanup_in_progress = True
             node, self._node = self._node, None
             self._shutdown.set()
@@ -408,10 +429,10 @@ class StationaryFollowPlugin:
             worker.join(timeout=1)
 
         def cleanup():
-            # 无论如何都要重置 _cleanup_in_progress，避免 base 被永久锁住。
+            # Keep ownership until the old worker has actually exited.
             try:
                 if worker is not None and worker.is_alive():
-                    worker.join(timeout=2)
+                    worker.join()
                 remaining = self._last_motion_at + .30 - time.monotonic()
                 if remaining > 0:
                     time.sleep(remaining)
@@ -436,6 +457,7 @@ class StationaryFollowPlugin:
         if worker is not None and worker.is_alive():
             threading.Thread(target=cleanup, daemon=True,
                              name="g1_stationary_follow_cleanup").start()
+            return {"state": "stopping"}
         else:
             cleanup()
         return {"state": "idle"}
