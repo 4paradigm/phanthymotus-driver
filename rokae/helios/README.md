@@ -14,9 +14,9 @@
 
 在 Motus 的「监控」页找到 `spatial_map` 或 `…/controlled_spatial/map` 的 MAPPING 面板，可旋转、平移、缩放地图，或用右上角的准星切换跟随视角。主输出 `/<namespace>/state/spatial_map` 使用 `sensor/mapping`，从底盘导出包的 `lidmap/<地图名>/map.pcd` 读取 XYZ。颜色由 Core 按点的高度生成。`controlled_spatial` 的地图输出为 `/<namespace>/controlled_spatial/map`，两张卡可独立开启显示。
 
-在「配置」页启动项目，在 `spatial_map` 卡内选「选择地图」，从下拉框选机载地图，点「执行」。卡片显示所选地图和读取状态；点「监控」页的 `spatial_map` 面板查看点云。「查看预览状态」可核对地图名称和点数，「跟随当前地图」恢复实时预览。三维图使用原厂 PCD，只有二维栅格的地图按原厂 PGM 的分辨率和原点显示占据单元，Z 为零。选图只改变这张卡的显示，控制卡继续使用原来的地图和导航目标。
+在「配置」页启动项目，在 `spatial_map` 卡内选「Select map」，从下拉框选机载地图，点「执行」。卡片显示所选地图和读取状态；点「监控」页的 `spatial_map` 面板查看点云。「View preview status」可核对地图名称和点数，「Follow current map」恢复实时预览。三维图使用原厂 PCD，只有二维栅格的地图按原厂 PGM 的分辨率和原点显示占据单元，Z 为零。选图只改变这张卡的显示，控制卡继续使用原来的地图和导航目标。
 
-「刷新机载地图列表」会读取底盘上的最新名称。已打开的画布要在驱动下一次注册后刷新页面才能更新下拉框（注册间隔约 30 秒）。底盘目录暂不可用且尚无缓存时，可以输入已知的地图名。
+「Refresh map list」会读取底盘上的最新名称。已打开的画布要在驱动下一次注册后刷新页面才能更新下拉框（注册间隔约 30 秒）。底盘目录暂不可用且尚无缓存时，可以输入已知的地图名。
 
 状态话题的 `map_name`、`localization` 和 `stations` 属于底盘当前地图，`display_map`、`tags`、`cloud_points` 和 `map_format` 属于预览地图。不同地图的点云帧标记为 `pose_available=false`。通过 MCP 可调用 `list_maps`、`select_map(map_name)`、`inspect` 和 `follow_current`。停止预览卡后，下次启动默认跟随当前地图。
 

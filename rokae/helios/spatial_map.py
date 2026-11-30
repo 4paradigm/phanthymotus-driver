@@ -59,14 +59,14 @@ class HeliosSpatialMap:
 
     def get_tool(self):
         actions = {
-            "select_map": (["map_name"], "选择地图"),
-            "follow_current": ([], "跟随当前地图"),
-            "inspect": ([], "查看预览状态"),
-            "list_maps": ([], "刷新机载地图列表"),
-            "read": ([], "读取底盘地图与定位"),
-            "start": ([], "启动地图预览"),
-            "stop": ([], "停止地图预览"),
-            "info": ([], "查看卡片说明"),
+            "select_map": (["map_name"], "Select map"),
+            "follow_current": ([], "Follow current map"),
+            "inspect": ([], "View preview status"),
+            "list_maps": ([], "Refresh map list"),
+            "read": ([], "Read current map and pose"),
+            "start": ([], "Start map preview"),
+            "stop": ([], "Stop map preview"),
+            "info": ([], "View card details"),
         }
         names = self._map_names
         field = {"type": "string", "title": "地图名称", "description": "选择要在监控页查看的机载地图"}

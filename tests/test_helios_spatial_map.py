@@ -86,7 +86,10 @@ def test_preview_action_schema_covers_all_actions():
     action = schema["properties"]["action"]
     assert action["enum"][0] == "select_map"
     assert [item["const"] for item in action["oneOf"]] == action["enum"]
-    assert all(any("\u4e00" <= ch <= "\u9fff" for ch in item["title"]) for item in action["oneOf"])
+    assert [item["title"] for item in action["oneOf"]] == [
+        "Select map", "Follow current map", "View preview status", "Refresh map list",
+        "Read current map and pose", "Start map preview", "Stop map preview", "View card details",
+    ]
 
 
 def test_canvas_map_choices_before_sdk_start(monkeypatch):
