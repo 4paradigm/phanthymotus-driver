@@ -1,5 +1,6 @@
 """Exercise the production card bundle against Q1 SDK services on isolated domains."""
 import json
+import math
 import os
 import queue
 import sys
@@ -18,6 +19,7 @@ from rclpy.qos import qos_profile_sensor_data
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.vendor_runtime import DriverBundle, DualDomainROS2
 from main import build_plugins
+from loco import move_parameters
 
 
 class LocoTest(unittest.TestCase):
@@ -165,7 +167,14 @@ class LocoTest(unittest.TestCase):
             self.assertEqual(schema["x-action-params"][action]["params"], [])
         self.assertEqual(self.call("status"), self.call("info"))
         self.assertIsNone(self.call("unknown"))
-        for args in ({"vx": .1}, {"vy": .6}, {"vyaw": float("nan")}, {"vx": .25, "duration": 0}, {}):
+        yaw = schema["properties"]["vyaw"]
+        self.assertIn("°/s", yaw["description"])
+        self.assertAlmostEqual(yaw["maximum"], 180 / math.pi)
+        self.assertEqual(yaw["minimum"], -yaw["maximum"])
+        for value in (math.degrees(.2), -math.degrees(.2), yaw["minimum"], yaw["maximum"]):
+            self.assertEqual(move_parameters({"vyaw": value})["vyaw"], value)
+        for args in ({"vx": .1}, {"vy": .6}, {"vyaw": float("nan")}, {"vyaw": 11},
+                     {"vyaw": -58}, {"vx": .25, "duration": 0}, {}):
             with self.assertRaises(ValueError):
                 self.call("move", **args)
         self.call("move", vx=.25)
@@ -176,13 +185,19 @@ class LocoTest(unittest.TestCase):
         self.assertEqual(self.mode_requests, ["BIPED_WALK_RUN"])
         self.assertEqual((self.sources, self.frames), ([], []))
 
-        self.call("move", vx=-.25, vy=.3, vyaw=-.4, duration=.3)
+        self.call("move", vx=-.25, vy=.3, vyaw=-30, duration=.3)
         self.finish("completed")
         zero = ("phanthymotus_q1", 0., 0., 0.)
         self.wait(lambda: self.frames and self.frames[-1] == zero)
         self.assertGreaterEqual(len(self.frames), 3)
-        self.assertEqual(set(self.frames[:-1]), {("phanthymotus_q1", -.25, .3, -.4)})
+        self.assertEqual(set(self.frames[:-1]), {("phanthymotus_q1", -.25, .3, -math.pi / 6)})
         self.assertEqual(self.sources[-2:], [(1001, zero[0], 60, 1000), (1003, zero[0], 0, 0)])
+
+        self.frames.clear()
+        self.call("move", vyaw=45, duration=.2)
+        self.finish("completed")
+        self.wait(lambda: self.frames and self.frames[-1] == zero)
+        self.assertEqual(set(self.frames[:-1]), {("phanthymotus_q1", 0., 0., math.pi / 4)})
 
         self.frames.clear()
         self.call("move", vx=.25, duration=5)

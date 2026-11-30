@@ -1,14 +1,18 @@
 """Motus actions for the Q1 walking controller."""
+import math
 import multiprocessing
 import time
 from threading import Lock
 
 from common.vendor_runtime import action_schema, tool
 
+MIN_YAW_DEG_S = math.degrees(0.2)
+MAX_YAW_DEG_S = math.degrees(1.0)
+
 FIELDS = {
     "vx": ("前进速度（m/s，负值后退）", -0.5, 0.5, 0),
     "vy": ("左移速度（m/s，负值右移）", -0.5, 0.5, 0),
-    "vyaw": ("左转角速度（rad/s，负值右转）", -1, 1, 0),
+    "vyaw": ("左转角速度（°/s，负值右转）", -MAX_YAW_DEG_S, MAX_YAW_DEG_S, 0),
     "duration": ("持续时间（秒）", 0.1, 5, 1),
 }
 ACTIONS = {
@@ -28,8 +32,10 @@ def move_parameters(args):
         value = args.get(key, default)
         if type(value) not in (int, float) or not minimum <= value <= maximum:
             raise ValueError(f"{label}应在 {minimum} 到 {maximum} 之间")
-        if key != "duration" and 0 < abs(value) < 0.2:
-            raise ValueError(f"{label}应为 0 或绝对值至少 0.2")
+        if key != "duration":
+            threshold = MIN_YAW_DEG_S if key == "vyaw" else 0.2
+            if 0 < abs(value) < threshold:
+                raise ValueError(f"{label}应为 0 或绝对值至少 {threshold}")
         values[key] = float(value)
     if not any(values[key] for key in ("vx", "vy", "vyaw")):
         raise ValueError("至少填写一个非零速度，停车请使用 stop_move")

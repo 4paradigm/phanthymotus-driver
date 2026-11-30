@@ -1,5 +1,6 @@
 """Q1 SDK walking mode and velocity commands, on the vendor DDS participant."""
 import json
+import math
 import os
 import ssl
 import sys
@@ -202,7 +203,7 @@ class MotionController:
         self.cleanup_source = True
         self.input_source(McInputAction.INPUTACTION_ADD)
         try:
-            velocity = (args["vx"], args["vy"], args["vyaw"])
+            velocity = (args["vx"], args["vy"], math.radians(args["vyaw"]))
             deadline = time.monotonic() + args["duration"]
             while time.monotonic() < deadline:
                 with self.lock:
