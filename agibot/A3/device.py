@@ -1853,20 +1853,6 @@ class A3Rpc:
 
     # -- MDU :56322 MotionControlAction/MotionService --------------------------------
 
-    def set_action(self, command: dict) -> dict:
-        """SetAction exactly as the vendor mc_action_cli.py does: ``command`` is
-        the entry returned by GetAvailableActions/GetNextActions, sent verbatim.
-        Returns CommonResponse; a ``state`` other than SUCCESS is a rejection."""
-        payload = {"header": create_header(),
-                   "command": {k: v for k, v in command.items() if not str(k).startswith("_")}}
-        response = self._unit(self.mdu_port, 56322).call("MotionControlActionService", "SetAction", payload)
-        state = response.get("state")
-        # CommonResponse.state defaults to UNKNOWN (0) when protobuf JSON omits it.
-        if str(state) not in ("1", "CommonState_SUCCESS"):
-            raise RpcError(f"MotionControlActionService/SetAction 拒绝请求: state={state!r} "
-                           f"msg={(response.get('header') or {}).get('msg', '')!r}")
-        return response
-
     def get_action(self, timeout=None) -> dict:
         return self._unit(self.mdu_port, 56322, timeout).call("MotionControlActionService", "GetAction")
 
@@ -2450,11 +2436,6 @@ class ModelPlugin:
 # ---------------------------------------------------------------------------
 # Motion-control state (MDU :56322 MotionControlActionService)
 # ---------------------------------------------------------------------------
-# The firmware's GetNextActions is the only source of truth for which posture
-# switch is allowed right now — the vendor mc_action_cli.py enables an entry
-# only when it is listed there and sends that entry verbatim to SetAction.  The
-# driver therefore keeps no transition table of its own.
-
 _MC_ACTION_PREFIX = "MotionControlAction_"
 _MC_STATUS_PREFIX = "MotionControlActionStatus_"
 # Postures the firmware holds once entered: status RUNNING is their steady state.
@@ -2500,16 +2481,16 @@ def _mc_failed(info: dict) -> bool:
     return stage.startswith(f"ActionStage::{info['action']}_") and stage.endswith("_FAILED")
 
 
-def _mc_next(rpc) -> dict:
-    """GetNextActions → {short action name: command entry to send verbatim}."""
-    out = {}
+def _mc_next(rpc) -> set:
+    """Return the action names advertised by the motion controller."""
+    out = set()
     commands = rpc.get_next_actions().get("commands", [])  # empty repeated fields may be omitted
     if not isinstance(commands, list):
         raise ValueError("GetNextActions: commands must be a list")
     for item in commands:
         if not isinstance(item, dict) or not isinstance(item.get("action"), str) or not item["action"].strip():
             raise ValueError(f"GetNextActions: invalid command entry {item!r}")
-        out[_mc_name(item["action"])] = item
+        out.add(_mc_name(item["action"]))
     return out
 
 
@@ -2558,14 +2539,12 @@ class McModePlugin:
       厂商序列驱动 MC：起立 [PD_STAND →] GET_UP → MOTION，躺下 LIE_DOWN → PASSIVE。
     - 多秒级整机动作，走 ACP，按 GetAction 轮询确认到位后才回报 completed；
       进行中拒绝新的切换（中途打断起身/躺下会摔），不绑定 interrupt hook；
-      切换期间 loco 拒绝 walk，切换前先让 loco 减速并确认零速帧已发布、推流已停，
+      切换期间 loco 拒绝 move，切换前先让 loco 减速并确认零速帧已发布、推流已停，
       停不稳则不发切换。
-    - damping 必须显式 confirm=true，确认行走推流停止后才向 MC 发送卸力命令。
     """
 
     STAND_TIMEOUT_S = 40.0
     LIE_DOWN_TIMEOUT_S = 40.0
-    DAMPING_TIMEOUT_S = 5.0
     COMPLETION_TIMEOUT_S = 60.0
     POLL_S = 0.25
     STATE_FAILS = 8          # consecutive GetAction failures (~2 s) before giving up
@@ -2578,13 +2557,11 @@ class McModePlugin:
     RESOURCES = ["base", "leg", "arm_l", "arm_r", "hand_l", "hand_r", "waist", "head"]
 
     ACTIONS = {
-        "get_state": ([], "查询当前姿态、切换状态，以及 stand/lie_down/damping 此刻是否可执行"),
+        "get_state": ([], "查询当前姿态、切换状态，以及 stand/lie_down 此刻是否可执行"),
         "stand": ([], "起立到可控站立态 MOTION（经 skillpilot，与遥控器同链路："
                       "[PD_STAND →] GET_UP → MOTION）；完成后 ACP 回报，已在 MOTION 时直接返回 done"),
         "lie_down": ([], "从站立态躺下（经 skillpilot：LIE_DOWN → PASSIVE 零力矩），完成后 ACP 回报；"
                          "已躺下时直接返回 done"),
-        "damping": (["confirm"], "确认行走推流停止后进入阻尼模式（关节卸力，机器人会倒下）；"
-                                 "仅用于人工确认的紧急场景，必须传入 confirm=true"),
     }
 
     def __init__(self, nodes, loco=None):
@@ -2595,16 +2572,13 @@ class McModePlugin:
         self._closed = False
 
     def get_tool(self):
-        schema = action_schema(self.ACTIONS, {
-            "confirm": {"type": "boolean", "default": False,
-                        "description": "damping 专用：必须为 true 才会执行"},
-        })
+        schema = action_schema(self.ACTIONS, {})
         schema["x-resource"] = list(self.RESOURCES)
         schema["x-completion"] = {"actions": ["stand", "lie_down"],
                                   "timeout": self.COMPLETION_TIMEOUT_S}
         return tool("mc_mode", "actuator",
                     "整机姿态：stand 起立到可控站立态 MOTION（其他运动卡的前提），lie_down 躺下，"
-                    "两者与遥控器同走 skillpilot；damping 停止行走推流后卸力（需 confirm）；get_state 查看当前姿态与可执行动作",
+                    "两者与遥控器同走 skillpilot；get_state 查看当前姿态与可执行动作",
                     schema)
 
     def start(self):
@@ -2622,7 +2596,7 @@ class McModePlugin:
             return {"state": "busy" if self._active else "ready"}
         if action == "get_state":
             return self._get_state()
-        if action not in ("stand", "lie_down", "damping"):
+        if action not in ("stand", "lie_down"):
             raise ValueError(f"mc_mode: unknown action {action!r}")
         rpc = self.nodes.rpc
         with self._lock:
@@ -2636,17 +2610,9 @@ class McModePlugin:
             if info["status"] == "PREPARE":
                 return _rejected("NOT_READY", f"运动控制正在切换（{info['action']}/PREPARE）",
                                  "稍后重试", current=info["action"])
-            if action == "damping":
-                if args.get("confirm") is not True:
-                    return _rejected("CONFIRM_REQUIRED", "damping 会让关节卸力、机器人倒下",
-                                     "确认安全后以 confirm=true 重新调用")
-                reply = self._check_damping(info, nxt)
-                if reply is not None:
-                    return reply
-            else:
-                plan = self._plan(action, info, nxt)
-                if "call" not in plan:     # rejected / already done
-                    return plan
+            plan = self._plan(action, info, nxt)
+            if "call" not in plan:     # rejected / already done
+                return plan
             action_id = f"mc_{action}_{uuid4().hex[:8]}"
             self._active = (action_id, action)
         # Block new walks first, then require the stream to be fully stopped (zero
@@ -2655,11 +2621,6 @@ class McModePlugin:
             self._release(action_id)
             return _rejected("LOCO_NOT_STOPPED", "行走推流未能确认停止（零速帧发布失败或停止超时），未发送姿态切换",
                              "用 loco status 确认已停下后重试", current=info["action"])
-        if action == "damping":
-            try:
-                return self._damping()
-            finally:
-                self._release(action_id)
         if plan["call"]:
             rejection = self._request_skillpilot(action, info)
             if rejection is not None:
@@ -2724,42 +2685,6 @@ class McModePlugin:
             return _rejected("SKILLPILOT_ERROR", f"调用 skillpilot PosturalTransition 失败: {exc}",
                              "检查 MDU skillpilot（:52893）是否在运行", current=info["action"])
         return None
-
-    def _check_damping(self, info, nxt):
-        if info["status"] == "PREPARE":
-            return _rejected("NOT_READY", "运动控制正在切换，暂不接受 damping", current=info["action"])
-        if _mc_settled(info, "DAMPING"):
-            return {"state": "done", "current": "DAMPING", "changed": False}
-        if "DAMPING" not in nxt:
-            return _rejected("NOT_ALLOWED", f"当前 {info['action']} 下固件不允许 DAMPING",
-                             current=info["action"], next_actions=sorted(nxt))
-        return None
-
-    def _damping(self):
-        # The controller can change state or revoke the command while loco brakes.
-        rpc = self.nodes.rpc
-        try:
-            info, nxt = _mc_info(rpc), _mc_next(rpc)
-        except Exception as exc:
-            return _rejected("NOT_READY", f"无法在停止行走后确认 DAMPING 可用: {exc}")
-        reply = self._check_damping(info, nxt)
-        if reply is not None:
-            return reply
-        try:
-            rpc.set_action(nxt["DAMPING"])
-        except RpcError as exc:
-            return _rejected("ROBOT_REJECTED", str(exc), current=info["action"])
-        deadline = time.monotonic() + self.DAMPING_TIMEOUT_S
-        last = info
-        while time.monotonic() < deadline:
-            try:
-                last = _mc_info(rpc)
-            except Exception:
-                pass
-            if _mc_settled(last, "DAMPING"):
-                return {"state": "done", "current": "DAMPING", "changed": True}
-            time.sleep(self.POLL_S)
-        return _rejected("TIMEOUT", "已发送 DAMPING，但未在时限内确认进入", current=last["action"])
 
     # -- worker -----------------------------------------------------------------
 
@@ -2857,8 +2782,7 @@ class McModePlugin:
                 "lying": down,
                 "busy": self._active[1] if self._active else None,
                 "can": {"stand": stand_ok,
-                        "lie_down": not switching and not down and "LIE_DOWN" in nxt,
-                        "damping": not switching and "DAMPING" in nxt},
+                        "lie_down": not switching and not down and "LIE_DOWN" in nxt},
                 "next_actions": sorted(nxt)}
 
 
@@ -2869,14 +2793,14 @@ class LocoPlugin:
     （header + data），control_source=SAFE，mode=NAVIGATION(20)，20 Hz 持续下发，
     停止时下发零速；ROS 侧经 AimRT ros2 后端的 RosMsgWrapper 话题送达 MDU。
 
-    - 一次 walk = 一个 ACP 任务，duration 必填（≤60 s）。到时减速到零后回报 completed。
-    - 新 walk 直接接管：旧任务 cancelled(superseded)，速度平滑过渡，不先停下。
+    - 一次 move = 一个 ACP 任务，duration 必填（≤60 s）。到时减速到零后回报 completed。
+    - 新 move 直接接管：旧任务 cancelled(superseded)，速度平滑过渡，不先停下。
     - stop_move / stop / interrupt hook：减速到零后结束，旧任务 cancelled。
     - 速度按 ACCEL/DECEL 斜坡变化（厂商要求大幅变化分步过渡）。
     - 行走中 2 Hz 监视 GetAction，离开 MOTION 或超过 MONITOR_STALE_S 未读到状态即减速停下并报 error。
     - 任务在零速帧发出成功后才结算；零速帧发不出去报 PUBLISH_FAILED。
-    - 固件速度限制读不到或不合法时拒绝 walk（不退回卡片默认限制）。
-    - mc_mode 姿态切换期间（block）拒绝 walk。
+    - 固件速度限制读不到或不合法时拒绝 move（不退回卡片默认限制）。
+    - mc_mode 姿态切换期间（block）拒绝 move。
     """
 
     RATE_HZ = 20.0
@@ -2909,8 +2833,8 @@ class LocoPlugin:
     def get_tool(self):
         lim = self.CARD_LIMITS
         schema = action_schema(
-            {"walk": (["forward", "lateral", "angular", "duration"],
-                      "按给定速度行走 duration 秒，到时自动减速停下并 ACP 回报；新的 walk 会直接接管当前行走"),
+            {"move": (["forward", "lateral", "angular", "duration"],
+                      "按给定速度行走 duration 秒，到时自动减速停下并 ACP 回报；新的 move 会直接接管当前行走"),
              "stop_move": ([], "减速停下并取消当前行走任务"),
              "stop": ([], "减速停下并结束当前行走"),
              "status": ([], "查询当前行走任务、目标速度与实际下发速度")},
@@ -2926,7 +2850,7 @@ class LocoPlugin:
             },
         )
         schema["x-resource"] = ["base", "leg"]
-        schema["x-completion"] = {"actions": ["walk"], "timeout": self.COMPLETION_TIMEOUT_S}
+        schema["x-completion"] = {"actions": ["move"], "timeout": self.COMPLETION_TIMEOUT_S}
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_move"},
                              "on_interrupt_all": {"action": "stop_move"}}
         return tool("loco", "actuator",
@@ -2951,9 +2875,9 @@ class LocoPlugin:
             return {"state": state, "stopping": action_id}
         if action == "status":
             return self._status()
-        if action != "walk":
+        if action != "move":
             raise ValueError(f"loco: unknown action {action!r}")
-        return self._walk(args)
+        return self._move(args)
 
     # -- public helpers for other cards ----------------------------------------
 
@@ -2999,12 +2923,12 @@ class LocoPlugin:
         with self._lock:
             self._blocked = None
 
-    # -- walk -------------------------------------------------------------------
+    # -- move -------------------------------------------------------------------
 
     def _busy(self):
         return _rejected("BUSY", f"{self._blocked} 进行中，暂不接受行走", "等待姿态切换完成后重试")
 
-    def _walk(self, args):
+    def _move(self, args):
         try:
             target = {axis: float(args.get(axis, 0.0) or 0.0) for axis in self.AXES}
             duration = float(args["duration"])
@@ -3033,7 +2957,7 @@ class LocoPlugin:
         rejected = _motion_gate(self.nodes.rpc, "loco")
         if rejected:
             return rejected
-        action_id = f"loco_walk_{uuid4().hex[:8]}"
+        action_id = f"loco_move_{uuid4().hex[:8]}"
         with self._lock:
             # Re-checked under the lock block() takes: a walk either lands before
             # the block (and is halted by it) or is refused here.

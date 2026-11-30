@@ -28,15 +28,19 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 
 ## Wired into this driver
 
+In existing A3 canvases and skills, change the `loco` action from `walk`
+to `move` and keep the same velocity and duration arguments. Use `stop_move`
+to end a move early. The `mc_mode` card exposes `stand`, `lie_down` and
+`get_state`. A firmware reading of `DAMPING` can still appear in state feedback.
+
 ### HTTP JSON RPC (all POST)
 
 | Service@unit:port | Method | Driver tool | Notes |
 |---|---|---|---|
 | SkillPilotService@MDU:52893 | PosturalTransition | `mc_mode` (`stand` / `lie_down`) | `type=PosturalTransitionType_GetUp/LieDown`, request header in `req_header`; same entry as the remote/App, keeping SkillPilot posture state synchronized; ACP completes after GetAction confirms MOTION / PASSIVE (stand also waits for settling) |
-| MotionControlActionService@MDU:56322 | SetAction | `mc_mode` (`damping`) | requires explicit `confirm=true`; sends the DAMPING command returned by GetNextActions, including its parameters |
 | MotionControlActionService@MDU:56322 | GetAction | `mc_mode` (`get_state`) / motion gates | reads `info.current_action`, `info.status`, `info.stage.description`; motion commands require MOTION and reject PREPARE |
-| MotionControlActionService@MDU:56322 | GetNextActions | `mc_mode` | live allowed command entries; `get_state` reports which posture actions are currently available |
-| MotionControlMotionService@MDU:56322 | GetVelocityLimitValue | `loco` | firmware limits intersect the card limits; firmware angular rad/s converted to card deg/s |
+| MotionControlActionService@MDU:56322 | GetNextActions | `mc_mode` | `get_state.next_actions` lists firmware action names; `can` reports availability of the card actions `stand` and `lie_down` |
+| MotionControlMotionService@MDU:56322 | GetVelocityLimitValue | `loco.move` | firmware limits intersect the card limits; firmware angular rad/s converted to card deg/s |
 | MotionControlMotionService@MDU:56322 | Enable/Disable/CheckArmCompliance | `arm_control` (`compliance_enable`/`compliance_disable`/`compliance_check`) | all take `{}` |
 | MotionCommandService@MDU:56444 | SendMotionCommand | `motion_play` | `motion_id` is the motion file's **absolute path**; `cmd_end` auto-returns to initial pose |
 | TTSService@HDU:59301 | PlayTTS | `tts` | `text` ≤1024 bytes, `priority_level` `INTERACTION_L6` |
@@ -64,7 +68,7 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 
 | Topic | Message | Driver tool | Notes |
 |---|---|---|---|
-| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco` | full header + data, SAFE control source, NAVIGATION mode, 20 Hz; forward −0.3..0.6 m/s, lateral ±0.3 m/s, angular ±45 deg/s (rad/s on wire), further bounded by firmware; required duration (0,60] s; ramps to zero before ACP completion; stop/supersede cancel the prior task |
+| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | full header + data, SAFE control source, NAVIGATION mode, 20 Hz; forward −0.3..0.6 m/s, lateral ±0.3 m/s, angular ±45 deg/s (rad/s on wire), further bounded by firmware; required duration (0,60] s; ramps to zero before ACP completion; `stop_move` or a superseding `move` cancels the prior task |
 | `/motion/control/move_waist` | RosMsgWrapper (pb `MoveWaist`) | `waist_control` | waist_pitch/waist_yaw rad, waist_height m |
 | `/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction` | RosMsgWrapper (pb `HFAEmoction`) | `face_play` | e_path/e_id/repeat/priority(440)/is_stop |
 | `/motion/control/arm_joint_command` | sensor_msgs/JointState | `arm_control` (`send`) | 100 Hz ≤30 ms gap, velocity/effort = 0, ≤4 rad/s |
@@ -89,8 +93,7 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 
 ## Documented but not wired
 
-- Body posture / head-pose "attention" HTTP APIs beyond stand, lie_down and
-  confirmed damping (GetNextActions supplies the live MC command list).
+- Body posture / head-pose "attention" HTTP APIs beyond `stand` and `lie_down`.
 - H265 CompressedVideo foxglove streams for every camera — the raw
   `sensor_msgs/Image` mirrors are preferred, re-encoded to JPEG (RGB) and
   zlib uint16 (depth) on the fly (H265 decode support is inconsistent on the

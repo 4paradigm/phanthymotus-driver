@@ -73,10 +73,10 @@ plugins:
     enabled: true
     # stand / lie_down go through MDU skillpilot PosturalTransition (:52893), the same
     # entry as the remote/App, so skillpilot's own posture record stays in sync.
-    # damping(confirm) is MC-only. Completion reported via ACP.
+    # Completion reported via ACP.
   loco:
     enabled: true
-    # 双足行走：forward/lateral m/s，angular deg/s，duration ∈ (0,60] 秒必填，到时减速停下
+    # move：forward/lateral m/s，angular deg/s，duration ∈ (0,60] 秒必填，到时减速停下
     # （ACP 回报）。帧格式对齐厂商 T_LocomotionVelocity.py（SAFE / NAVIGATION / 20 Hz）。
   arm_control:
     enabled: true
