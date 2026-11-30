@@ -1722,6 +1722,7 @@ class NativePreparationTests(unittest.TestCase):
         self.assertNotIn(('tracker', 4), self.events)
         self.assertEqual(kwargs['options'].linear_velocity, .5)
         self.assertTrue(kwargs['options'].avoid_enabled)
+        self.assertEqual(kwargs['options'].avoid_distance,.2)
 
     def test_missing_path_accepts_only_same_task_confirmed_arrival_while_held(self):
         request = {'master': 'http://test:11311', 'ros_ip': '127.0.0.1', 'operation': 'navigate',

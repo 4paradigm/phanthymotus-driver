@@ -1292,7 +1292,10 @@ def main(request):
         options = MoveToTargetOptions()
         options.avoid_enabled = True  # Never expose an obstacle-disable switch.
         options.allow_rotation = True
-        options.avoid_distance = .5
+        # Surface clearance, in addition to the configured robot footprint.
+        # The vendor TEB baseline is 0.10 m; retain 0.20 m without imposing
+        # the previous 0.50 m clearance on every direct-point task.
+        options.avoid_distance = .2
         options.linear_velocity = args['speed']
         options.angular_velocity = .3
         options.position_threshold = .1
