@@ -163,12 +163,14 @@ class BridgeGateTests(unittest.TestCase):
                     bundle.spatial._persist.assert_called_once()
 
     def remote_bundle(self):
+        p=patch.object(UpperVelocityBridge,'ensure');p.start();self.addCleanup(p.stop)
         enabled=[True]
         spatial=types.SimpleNamespace(mapping_active=lambda:False,unresolved=lambda:False)
         tracker=types.SimpleNamespace(lock=threading.RLock(),_active={},finish=lambda *args:None)
         bundle=types.SimpleNamespace(tracker=tracker,_closing=False,_transition=None,
             state=types.SimpleNamespace(motion_blocked=False,confirmed_enable=lambda:enabled[0],
-                read=lambda key:(True,10.)),_stop_epoch=3,ros1=types.SimpleNamespace(connection=(True,1)),
+                read=lambda key:(True,10.)),_stop_epoch=3,ros1=types.SimpleNamespace(connection=(True,1),motion_ready=True),
+            sensors=types.SimpleNamespace(require_profile=lambda:None),
             _upper_route_key=(3,(True,1)),spatial=spatial)
         return bundle,enabled
 
@@ -266,6 +268,27 @@ class BridgeGateTests(unittest.TestCase):
         bridge.consider_return();bridge.return_thread.join(1)
         bundle.start_motion.assert_called_once()
         self.assertEqual(bundle.start_motion.call_args.args[:2],('base','remote_control'))
+
+    def test_startup_bridge_readiness_retries_without_control_writes_or_pause(self):
+        bundle,_=self.remote_bundle();bridge=UpperVelocityBridge(bundle)
+        bundle._upper_route_key=None;bundle.start_motion=Mock(return_value=('id',None))
+        bridge.ensure=Mock(side_effect=[RuntimeError('not_ready'),None])
+        bridge.consider_return();bridge.return_thread.join(1)
+        self.assertTrue(bridge.return_requested)
+        self.assertFalse(bundle.state.motion_blocked)
+        bundle.start_motion.assert_not_called()
+        self.assertEqual(bridge.remote_stage,'bridge_start')
+        bridge.remote_retry_at=0.
+        bridge.consider_return();bridge.return_thread.join(1)
+        bundle.start_motion.assert_called_once()
+
+    def test_startup_waits_for_publisher_connections_before_bridge_or_control(self):
+        bundle,_=self.remote_bundle();bridge=UpperVelocityBridge(bundle)
+        bundle._upper_route_key=None;bundle.ros1.motion_ready=False
+        bundle.start_motion=Mock();bridge.ensure=Mock()
+        bridge.consider_return();bridge.return_thread.join(1)
+        bridge.ensure.assert_not_called();bundle.start_motion.assert_not_called()
+        self.assertTrue(bridge.return_requested)
 
     def test_normal_upper_completion_uses_existing_route_instead_of_repreparing(self):
         bundle,_=self.remote_bundle();bridge=UpperVelocityBridge(bundle)

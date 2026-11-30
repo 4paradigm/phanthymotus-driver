@@ -331,6 +331,8 @@ class UpperVelocityBridge:
         self.external_resume = False
         self.return_after = 0.
         self.observed_connection = None
+        self.remote_retry_at = 0.
+        self.remote_stage = 'idle'
 
     def request_return(self, tool,result=None):
         if tool in ('base_drive','base_servo','controlled_spatial'):
@@ -383,6 +385,8 @@ class UpperVelocityBridge:
                     or (b.state.motion_blocked and not self.external_resume)
                     or (self.return_thread and self.return_thread.is_alive())):
                 return
+            if time.monotonic()<self.remote_retry_at:
+                return
             if not self.external_resume and time.monotonic() < self.return_after:
                 return
             if (b._upper_route_key==(b._stop_epoch,b.ros1.connection)
@@ -396,12 +400,29 @@ class UpperVelocityBridge:
                 if b.state.confirmed_enable() is not True:
                     raise RuntimeError('remote_return_requires_existing_enable')
             try:
+                self.remote_stage='readiness'
+                # No control write before image identity, publishers and the
+                # SSH bridge are ready. Startup ordering is asynchronous.
+                if not b.ros1.motion_ready:
+                    raise RuntimeError('remote_return_waiting_for_publishers')
+                b.sensors.require_profile()
+                self.remote_stage='bridge_start'
+                self.ensure()
+                self.remote_stage='control_handoff'
                 lease=b.start_motion('base','remote_control',(3,),lambda:None,validate,
                                      request_epoch=epoch,notify=False)
                 b.tracker.finish('base',lease[0],'remote_control','cancelled',{'reason':'remote_handoff_ready'})
                 self.remote_error=None
-            except Exception:
-                self.remote_error='remote_return_preparation_unconfirmed'
+                self.remote_stage='ready'
+            except Exception as exc:
+                self.remote_error='remote_return_'+self.remote_stage+': '+type(exc).__name__
+                # Retry only pre-write readiness. Mutating failures must use
+                # confirmed-stop recovery, never replay an uncertain release.
+                if self.remote_stage in ('readiness','bridge_start'):
+                    with b.tracker.lock:
+                        if epoch==b._stop_epoch and not b.state.motion_blocked:
+                            self.return_requested=True
+                            self.remote_retry_at=time.monotonic()+2.
         self.return_thread=threading.Thread(target=restore,daemon=True,name='remote-control-handoff')
         self.return_thread.start()
 
@@ -532,6 +553,7 @@ class UpperVelocityBridge:
                 'error':self.error,'forwarded_nonzero_frames':self.forwarded,
                 'remote_state':self.remote_state,
                 'remote_return_error':self.remote_error,
+                'remote_return_stage':self.remote_stage,
                 'watchdog_ms':300}
 
     def close(self):
