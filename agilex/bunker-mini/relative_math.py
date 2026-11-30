@@ -445,8 +445,10 @@ class BunkerRelativeController:
         if not 0 <= self.stop_lead_s <= 2.0:
             raise ValueError("stop_lead_s must be in [0, 2]")
         # Lowest commanded speed near the goal, so the base never sits in its
-        # drive dead band with a small proportional command.
-        self.creep_speed = min(self.min_speed, self.reverse_speed)
+        # drive dead band with a small proportional command. Reverse creep is
+        # additionally capped by the (small) reverse correction speed.
+        self.creep_speed = self.min_speed
+        self.reverse_creep_speed = min(self.min_speed, self.reverse_speed)
         self.settle_s = _finite(
             self.SETTLE_SECONDS if settle_s is None else settle_s, "settle_s")
         self.stall_s = _finite(
@@ -613,7 +615,7 @@ class BunkerRelativeController:
         if (e_fwd < -0.02 and abs(e_lat) <= 0.05
                 and abs(psi) <= math.radians(30)):
             # Overshoot along the starting heading: back up slowly, no U-turn.
-            vx = -self._creep(-e_fwd, self.reverse_speed)
+            vx = -self._creep(-e_fwd, self.reverse_creep_speed, self.reverse_speed)
             vyaw = clamp(1.2 * wrap(-psi), -self.yaw_speed, self.yaw_speed)
             return vx, vyaw
 
@@ -621,7 +623,7 @@ class BunkerRelativeController:
             if abs(heading_error) > math.radians(60):
                 vx = 0.0
             else:
-                vx = self._creep(distance, self.speed) * max(
+                vx = self._creep(distance, self.creep_speed, self.speed) * max(
                     0.0, math.cos(heading_error))
             vyaw = self._steer(heading_error)
             return vx, vyaw
@@ -631,15 +633,16 @@ class BunkerRelativeController:
         if abs(e_fwd) <= self.aim_position:
             vx = 0.0
         elif e_fwd > 0:
-            vx = self._creep(e_fwd, self.min_speed)
+            vx = self._creep(e_fwd, self.creep_speed, self.creep_speed)
         else:
-            vx = -self._creep(-e_fwd, self.reverse_speed)
+            vx = -self._creep(-e_fwd, self.reverse_creep_speed, self.reverse_speed)
         vyaw = clamp(1.2 * wrap(-psi), -self.yaw_speed, self.yaw_speed)
         return vx, vyaw
 
-    def _creep(self, error: float, cap: float) -> float:
-        """Proportional speed for a positive error, floored at creep speed."""
-        return clamp(0.8 * error, self.creep_speed, cap)
+    @staticmethod
+    def _creep(error: float, floor: float, cap: float) -> float:
+        """Proportional speed for a positive error, floored to beat the dead band."""
+        return clamp(0.8 * error, floor, cap)
 
     def _goal_reached(self, in_tolerance: bool, in_aim: bool, now: float) -> bool:
         """Stop commanding once in the aim band, or after creep_s in tolerance.

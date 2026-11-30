@@ -447,6 +447,19 @@ class ConvergenceTests(unittest.TestCase):
         with self.assertRaises(ControllerStalled):
             run(controller, sim)
 
+    def test_raising_min_speed_beats_a_larger_dead_band(self):
+        # The calibration remedy for the case above: raise min_speed_m_s
+        # above the measured dead band and the move converges again.
+        sim = Sim(lin_deadband=0.09)
+        controller = BunkerRelativeController(
+            sim.pose(), 0.5, 0.0, 0.3, 0.12, math.radians(25.0),
+            math.radians(10.0), sim.stamp)
+        self.assertEqual(controller.creep_speed, 0.12)
+        self.assertEqual(controller.reverse_creep_speed, 0.08)
+        run(controller, sim)
+        position, _ = final_error(controller, sim)
+        self.assertLessEqual(position, 0.08)
+
     def test_holds_inside_tolerance_when_aim_band_is_unreachable(self):
         # Stuck 5 cm short (inside 8 cm, outside the 2 cm aim band): after
         # creep_s the controller holds, settles and moves on to rotate.
