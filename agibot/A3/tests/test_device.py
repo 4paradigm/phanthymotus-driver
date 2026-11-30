@@ -2532,9 +2532,18 @@ class RpcDispatchTests(unittest.TestCase):
 
                 fresh_samples.set()
                 self.assertTrue(worker_cancel.wait(timeout=2))
+                self.assertEqual(self.transport.calls_to("RelocalizationService", "StopGlobalRelocalization"), [])
+                self.assertEqual(spatial.dispatch("localization_status", {})["state"], "ready")
+                schema = spatial.get_tool()["inputSchema"]
+                self.assertNotIn("stop_global_relocalization", schema["properties"]["action"]["enum"])
+                self.assertIn("无需手动停止", schema["properties"]["action"]["description"])
+                self.transport.responses["RelocalizationService/StopGlobalRelocalization"] = {
+                    "header": {"code": "6684929", "msg": "Relocalization is already stopped"},
+                }
+                self.assertEqual(spatial.dispatch("stop_global_relocalization", {}), {"state": "already_stopped"})
+                self.assertEqual(spatial.dispatch("localization_status", {})["state"], "ready")
                 self.assertEqual(spatial.dispatch("tag_place", tag)["name"], "入口")
                 self.assertEqual(spatial.dispatch("spin_turn", nav)["state"], "navigating")
-                self.assertEqual(self.transport.calls_to("RelocalizationService", "StopGlobalRelocalization"), [])
             finally:
                 fresh_samples.set()
                 worker_cancel.set()

@@ -4076,6 +4076,7 @@ class ControlledSpatialPlugin:
     _RELOCALIZATION_TIMEOUT_S = 45.0
     _RELOCALIZATION_POLL_S = 0.25
     _RELOCALIZATION_POSE_SAMPLES = 3
+    _GLOBAL_RELOCALIZATION_HELP = "重定位成功会自动停止，失败原因见 localization_status，无需手动停止。"
 
     # Official PncServiceState names are normalized alongside legacy responses.
     _NAV_TERMINAL_STATES = {"finished", "finish", "complete", "completed", "done",
@@ -4104,8 +4105,8 @@ class ControlledSpatialPlugin:
         # -- 重定位 --
         "start_relocalization": (["map_dir"], "准备指定地图的手动重定位"),
         "stop_relocalization": (["x", "y", "angle", "z"], "提交初始位姿（x/y/angle 一起填写）或无位姿时取消手动重定位"),
-        "start_global_relocalization": (["map_id", "map_name"], "在当前工作地图上发起全局重定位，后台确认并自动结束"),
-        "stop_global_relocalization": ([], "取消全局重定位"),
+        "start_global_relocalization": (["map_id", "map_name"],
+                                        "在当前工作地图上发起全局重定位。" + _GLOBAL_RELOCALIZATION_HELP),
         "relocalization_state": ([], "查询 SLAM 的重定位任务是否运行"),
         "localization_status": ([], "检查当前地图是否持续输出有效位姿，并返回最新样本"),
         # -- 导航 --
@@ -4161,6 +4162,7 @@ class ControlledSpatialPlugin:
             "regions": {"type": "array", "items": {"type": "object"},
                         "description": "地图像素区域，含 vertices、color 和 type"},
         })
+        schema["properties"]["action"]["description"] = "全局重定位：" + self._GLOBAL_RELOCALIZATION_HELP
         for action in (*self.NAV_ACTIONS, "stop_save", "set_current_map", "start_relocalization",
                        "tag_place", "update_waypoint", "rename_waypoint", "delete_waypoint",
                        "rename_map", "sync_map_regions"):
@@ -4312,8 +4314,12 @@ class ControlledSpatialPlugin:
             if exc.code != "6684929":
                 raise
             response = {"state": "already_stopped"}
+            if self._global_relocalization_map is None:
+                # An idempotent stop must preserve an already confirmed pose.
+                return response
         self._clear_global_relocalization()
         self._map_requires_relocalization = True
+        self._relocalization_reason = "全局重定位已停止，请重新重定位"
         return jsonable(response)
 
     def _monitor_global_relocalization(self, map_id, cancel, tracking_was_stopped):
@@ -4609,6 +4615,7 @@ class ControlledSpatialPlugin:
                                  name="a3-global-relocalization", daemon=True).start()
                 return jsonable(response)
             if action == "stop_global_relocalization":
+                # Compatibility for existing workflows, omitted from the canvas action list.
                 return self._stop_global_relocalization()
             if action == "start_relocalization":
                 _require(self._global_relocalization_map is None, "请先结束全局重定位")

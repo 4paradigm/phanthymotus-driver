@@ -145,8 +145,9 @@ marks localization ready automatically. Check `localization_status` for the
 result. The SLAM RPC exposes running flags, so the driver uses these checks as
 readiness criteria. If it cannot confirm readiness within 45 seconds, it
 attempts to cancel the task and keeps waypoint recording and navigation gated.
-`relocalization_state` queries the SLAM task, and `stop_global_relocalization`
-cancels a global attempt early. For manual localization, use `start_relocalization`
+`localization_status` reports the failure reason when readiness cannot be
+confirmed. Global relocalization requires no manual stop in the canvas.
+`relocalization_state` queries the SLAM task. For manual localization, use `start_relocalization`
 with the map directory and `stop_relocalization` with all of `x`, `y` and
 `angle` (optionally `z`) to submit the initial pose. Omit the pose to cancel.
 
