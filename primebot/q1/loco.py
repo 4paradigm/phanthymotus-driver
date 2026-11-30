@@ -49,9 +49,6 @@ class LocoCard:
             key: {"type": "number", "description": label, "minimum": low, "maximum": high, "default": default}
             for key, (label, low, high, default) in FIELDS.items()
         })
-        schema["properties"]["action"]["oneOf"] = [
-            {"const": name, "title": label} for name, (_, label) in ACTIONS.items()
-        ]
         return tool(self.PREFIX, "actuator", "Q1 行走模式、定时移动与停止。info 返回异步指令进度。", schema)
 
     def start(self):

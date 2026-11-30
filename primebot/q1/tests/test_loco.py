@@ -101,7 +101,10 @@ class LocoTest(unittest.TestCase):
         self.assertEqual((battery["name"], loco["name"], loco["type"]), ("battery", "loco", "actuator"))
         schema = loco["inputSchema"]
         self.assertNotIn("x-workbench", schema)
-        self.assertNotIn("ui", schema["properties"]["action"]["enum"])
+        actions = schema["properties"]["action"]
+        self.assertEqual([a for a in actions["enum"] if a not in ("start", "stop", "info")],
+                         ["move", "enter_walk", "stop_move", "status"])
+        self.assertNotIn("oneOf", actions)
         self.assertEqual(schema["x-action-params"]["move"]["params"], ["vx", "vy", "vyaw", "duration"])
         for action in ("enter_walk", "stop_move", "status"):
             self.assertEqual(schema["x-action-params"][action]["params"], [])
