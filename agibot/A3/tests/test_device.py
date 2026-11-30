@@ -748,6 +748,152 @@ class StartStopLifecycleTests(unittest.TestCase):
 # RPC payload / publisher dispatch tests
 # ---------------------------------------------------------------------------
 
+class AudioCardTests(unittest.TestCase):
+    def setUp(self):
+        self.transport = RecordingTransport()
+        self.rpc = device.A3Rpc(BASE_CONFIG, self.transport)
+        plugin = device.AudioPlugin(types.SimpleNamespace(rpc=self.rpc), max_volume=40)
+        self.bundle = DriverBundle([plugin])
+
+    def call(self, action, **args):
+        return self.bundle.dispatch("audio", {"action": action, **args})
+
+    def volume_state(self, **fields):
+        self.transport.responses["HalAudioService/GetAudioVolume"] = fields
+
+    def test_repeated_mute_then_unmute_restores_original_level(self):
+        self.volume_state(audio_volume=23, is_mute=False)
+        # SetAudioVolume's documented success reply has is_success=false.
+        self.transport.responses["HalAudioService/SetAudioVolume"] = {
+            "header": {"code": "0"}, "is_success": False}
+        self.assertIs(self.call("mute")["is_mute"], True)
+        self.volume_state(isMute=True)  # protobuf omits a zero audio_volume
+        self.call("mute")
+        self.assertEqual(self.call("unmute")["audio_volume"], 23)
+        self.volume_state(audioVolume=17)  # e.g. a later panel adjustment
+        self.assertEqual(self.call("unmute"), self.call("get_volume"))
+        writes = self.transport.calls_to("HalAudioService", "SetAudioVolume")
+        self.assertEqual([body for _, body in writes], [
+            {"audio_volume": level, "is_mute": muted, "type": "SPEAKRE_BUILT_IN"}
+            for level, muted in [(0, True), (0, True), (23, False)]])
+
+    def test_unmute_respects_cap_and_zero_without_a_snapshot(self):
+        for reported, expected in ((0, 0), (15, 15), (95, 40)):
+            with self.subTest(reported=reported):
+                self.volume_state(audio_volume=reported, is_mute=True)
+                self.assertEqual(self.call("unmute")["audio_volume"], expected)
+        self.volume_state(audio_volume=86, is_mute=False)
+        self.call("mute")
+        self.volume_state(audio_volume=0, is_mute=True)
+        self.assertEqual(self.call("unmute")["audio_volume"], 40)
+
+    def test_set_volume_forgets_old_restore_level_only_on_success(self):
+        self.volume_state(audio_volume=18)
+        self.call("mute")
+        self.volume_state(is_mute=True)
+        self.transport.responses["HalAudioService/SetAudioVolume"] = {"header": {"code": 2, "msg": "busy"}}
+        with self.assertRaisesRegex(device.RpcError, "busy"):
+            self.call("set_volume", volume=27)
+        del self.transport.responses["HalAudioService/SetAudioVolume"]
+        self.assertEqual(self.call("unmute")["audio_volume"], 18)
+        self.volume_state(audio_volume=18)
+        self.call("mute")
+        self.call("set_volume", volume="27")
+        self.volume_state(is_mute=True)  # a new mute outside this driver
+        self.assertEqual(self.call("unmute")["audio_volume"], 0)
+
+    def test_unavailable_snapshot_still_allows_mute(self):
+        self.volume_state(header={"code": 5, "msg": "query unavailable"})
+        self.assertEqual(self.call("mute")["audio_volume"], 0)
+        with self.assertRaisesRegex(device.RpcError, "GetAudioVolume"):
+            self.call("unmute")
+        self.assertEqual(len(self.transport.calls_to("HalAudioService", "SetAudioVolume")), 1)
+
+    def test_invalid_volume_never_writes(self):
+        for args in ({}, {"volume": True}, {"volume": 2.5}, {"volume": -1}, {"volume": 41}):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "volume"):
+                self.call("set_volume", **args)
+        self.assertFalse(self.transport.calls)
+
+    def test_lists_top_level_and_legacy_resources(self):
+        resources = [{"resource_name": "chime", "resource_path": "/music/chime.wav"}]
+        for reply, expected in (({"resources": resources}, resources),
+                                ({"data": {"resources": resources}}, resources),
+                                ({"resources": [], "data": {"resources": resources}}, [])):
+            with self.subTest(reply=reply):
+                self.transport.responses["ResourceService/GetResourceList"] = reply
+                self.assertEqual(self.call("list"), {"resources": expected})
+
+    def test_play_pcm_format_and_wav_header(self):
+        self.transport.responses["HalAudioService/PlayFile"] = {"isSuccess": True}
+        self.call("play", file_name="ring.PCM", channels=2, sample_rate=24000)
+        self.call("play", file_name="voice.pcm")
+        self.call("play", file_name="ring.wav")
+        stereo, mono, wav = [body for _, body in self.transport.calls_to("HalAudioService", "PlayFile")]
+        self.assertEqual((stereo["channles"], stereo["samplerate"]), (2, 24000))
+        self.assertEqual((mono["channles"], mono["samplerate"]), (1, 16000))
+        self.assertNotIn("samplerate", wav)
+        self.assertNotIn("channles", wav)
+        for args in ({"channels": 0}, {"sample_rate": -1}):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.call("play", file_name="bad.pcm", **args)
+        self.assertEqual(len(self.transport.calls), 3)
+
+    def test_play_and_stop_check_firmware_acknowledgment(self):
+        for method, action, args in (("PlayFile", "play", {"file_name": "missing.wav"}),
+                                     ("StopPlay", "stop_play", {})):
+            for reply in ({"is_success": False}, {}):
+                with self.subTest(method=method, reply=reply):
+                    self.transport.responses[f"HalAudioService/{method}"] = reply
+                    with self.assertRaisesRegex(device.RpcError, method):
+                        self.call(action, **args)
+        self.transport.responses["HalAudioService/StopPlay"] = {"is_success": True}
+        self.assertIs(self.call("stop_play")["is_success"], True)
+
+    @staticmethod
+    def http_reply(status, body):
+        from requests import Response
+        reply = Response()
+        reply.status_code = status
+        reply._content = body
+        return reply
+
+    def test_empty_volume_write_is_verified_once_without_replaying(self):
+        self.rpc.transport = None
+        for status, body in ((200, b" \n"), (204, b"")):
+            replies = [self.http_reply(200, b'{"audio_volume":22}'), self.http_reply(status, body),
+                       self.http_reply(200, b'{"isMute":true}')]
+            with self.subTest(status=status), patch("requests.post", side_effect=replies) as post:
+                result = self.call("mute")
+                self.assertEqual(result["confirmed_by"], "GetAudioVolume")
+                self.assertEqual([call.args[0].rsplit("/", 1)[1] for call in post.call_args_list],
+                                 ["GetAudioVolume", "SetAudioVolume", "GetAudioVolume"])
+
+    def test_empty_ack_cannot_hide_a_failed_or_unrelated_readback(self):
+        self.rpc.transport = None
+        for readback in (b'{"audio_volume":5}', b'{"audio_volume":28,"type":"SPEAKER_BLUETOOTH"}',
+                         b'{"header":{"code":"0"}}', b"", b"not JSON"):
+            replies = [self.http_reply(204, b""), self.http_reply(200, readback)]
+            with self.subTest(readback=readback), patch("requests.post", side_effect=replies) as post:
+                with self.assertRaisesRegex(device.RpcError, "SetAudioVolume.*HTTP 204.*GetAudioVolume"):
+                    self.call("set_volume", volume=28)
+                self.assertEqual(post.call_count, 2)
+
+    def test_http_diagnostics_preserve_endpoint_and_status(self):
+        self.rpc.transport = None
+        for status, body, message in ((400, b"invalid enum", "HTTP 400.*invalid enum"),
+                                      (503, b'{"header":{"code":"0"}}', "HTTP 503"),
+                                      (200, b"<html>wrong service</html>", "HTTP 200.*expected JSON")):
+            with self.subTest(status=status), patch("requests.post", return_value=self.http_reply(status, body)) as post:
+                with self.assertRaisesRegex(device.RpcError, "56666/rpc/.*SetAudioVolume.*" + message):
+                    self.call("set_volume", volume=28)
+                post.assert_called_once()
+        with patch("requests.post", return_value=self.http_reply(200, b'{"error":"unknown method"}')) as post:
+            with self.assertRaisesRegex(device.RpcError, "SetAudioVolume.*unknown method"):
+                self.call("set_volume", volume=28)
+            post.assert_called_once()
+
+
 class RpcDispatchTests(unittest.TestCase):
     def setUp(self):
         self.config = json.loads(json.dumps(BASE_CONFIG))
@@ -1350,6 +1496,7 @@ class RpcDispatchTests(unittest.TestCase):
 
     def test_audio_play_posts_play_file(self):
         audio = find_plugin(self.plugins, "audio")
+        self.transport.responses["HalAudioService/PlayFile"] = {"is_success": True}
         audio.dispatch("play", {"file_name": "ding.wav"})
         (url, body), = self.transport.calls_to("HalAudioService", "PlayFile")
         self.assertIn("10.42.10.10:56666", url)
@@ -1363,7 +1510,7 @@ class RpcDispatchTests(unittest.TestCase):
         (url, body), = self.transport.calls_to("HalAudioService", "SetAudioVolume")
         self.assertIn("10.42.10.10:56666", url)
         self.assertEqual(body["audio_volume"], 70)
-        self.assertEqual(body["type"], "SPEAKER_BUILT_IN")
+        self.assertEqual(body["type"], "SPEAKRE_BUILT_IN")
 
     def test_interaction_mic_external(self):
         interaction = find_plugin(self.plugins, "interaction")
