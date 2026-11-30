@@ -7,7 +7,12 @@ Only publishes a standard String telemetry envelope, never actuator messages.
 import json
 import math
 import threading
+import multiprocessing
+import queue
+import os
+import socket
 import time
+from urllib.parse import urlsplit
 
 SCHEMAS = {
     '/battery': ('leju_mobile_base_msgs/Battery', '194127313f3eab30becb94a79e4c5562'),
@@ -17,13 +22,40 @@ SCHEMAS = {
 FIELDS = ('voltage', 'current', 'percentage', 'temperature', 'status', 'time_remaining', 'health', 'battery_door_di')
 
 
-def main():
+def reader_resolver(master, resolve):
+    # Factory nodes advertise this LAN-only hostname. Limit the alias to this
+    # telemetry reader instead of rewriting host-wide DNS or the ROS graph.
+    address = urlsplit(master).hostname
+    alias = os.environ.get('KUAVO_BATTERY_CHASSIS_HOSTNAME', 'm485-73')
+    def lookup(host, *args, **kwargs):
+        return resolve(address if host == alias else host, *args, **kwargs)
+    return lookup
+
+
+def reader_socket(master, original):
+    # rospy TCPROSTransport calls socket.connect directly, whose C resolver
+    # bypasses Python getaddrinfo/gethostbyname overrides.
+    address = urlsplit(master).hostname
+    alias = os.environ.get('KUAVO_BATTERY_CHASSIS_HOSTNAME', 'm485-73')
+    def endpoint(value):
+        return (address, *value[1:]) if isinstance(value, tuple) and value[0] == alias else value
+    class BatterySocket(original):
+        def connect(self, value):
+            return super().connect(endpoint(value))
+        def connect_ex(self, value):
+            return super().connect_ex(endpoint(value))
+    return BatterySocket
+
+
+def collect(master, output, stopping):
+    os.environ['ROS_MASTER_URI'] = master
+    socket.getaddrinfo = reader_resolver(master, socket.getaddrinfo)
+    socket.gethostbyname = reader_resolver(master, socket.gethostbyname)
+    socket.socket = reader_socket(master, socket.socket)
     import genpy.dynamic
     import rospy
-    from std_msgs.msg import String
-    rospy.init_node('motus_kuavo5w_battery_relay', disable_signals=False)
+    rospy.init_node('motus_kuavo5w_battery_reader', anonymous=True, disable_signals=True)
     lock, latest, classes = threading.RLock(), {}, {}
-    publisher = rospy.Publisher('/motus/kuavo5w/battery', String, queue_size=1)
 
     def receive(topic, message):
         try:
@@ -51,13 +83,53 @@ def main():
 
     subscribers = [rospy.Subscriber(topic, rospy.AnyMsg, lambda msg, t=topic: receive(t, msg), queue_size=1)
                    for topic in SCHEMAS]
-    rate = rospy.Rate(1)
-    while not rospy.is_shutdown():
+    while not stopping.is_set() and not rospy.is_shutdown():
         with lock:
             now = int(time.time() * 1000)
             sources = {topic: value for topic, value in latest.items() if 0 <= now - value['received_ms'] <= 5000}
-        publisher.publish(String(data=json.dumps({'sources': sources}, allow_nan=False)))
-        rate.sleep()
+        try:
+            output.put_nowait(sources)
+        except queue.Full:
+            try:output.get_nowait()
+            except queue.Empty:pass
+            try:output.put_nowait(sources)
+            except queue.Full:pass
+        stopping.wait(1.)
+    for subscriber in subscribers:
+        subscriber.unregister()
+    rospy.signal_shutdown('battery reader stopped')
+
+
+def main():
+    # A rospy node has exactly one master. Spawn the reader BEFORE initializing
+    # the publisher, and carry only bounded battery JSON across the boundary.
+    context = multiprocessing.get_context('spawn')
+    output, stopping = context.Queue(2), context.Event()
+    master = os.environ.get('KUAVO_BATTERY_MASTER', 'http://192.168.26.22:11311')
+    reader = context.Process(target=collect, args=(master, output, stopping))
+    reader.start()
+    import rospy
+    from std_msgs.msg import String
+    rospy.init_node('motus_kuavo5w_battery_relay', disable_signals=False)
+    publisher = rospy.Publisher('/motus/kuavo5w/battery', String, queue_size=1)
+    sources = {}
+    try:
+        while not rospy.is_shutdown():
+            if not reader.is_alive():
+                raise RuntimeError('battery_reader_exited')  # systemd restarts telemetry only.
+            try:
+                sources = output.get(timeout=1.)
+            except queue.Empty:
+                pass
+            now = int(time.time()*1000)
+            sources = {topic:value for topic,value in sources.items()
+                       if 0 <= now-value['received_ms'] <= 5000}
+            publisher.publish(String(data=json.dumps({'sources':sources},allow_nan=False)))
+    finally:
+        stopping.set()
+        reader.join(3.)
+        if reader.is_alive():reader.terminate();reader.join(2.)
+        output.close()
 
 
 if __name__ == '__main__':
