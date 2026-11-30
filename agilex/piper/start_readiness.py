@@ -203,12 +203,14 @@ class StartReadiness:
         self.topics = [{'topic': base, 'format': 'data/json'},
                        {'topic': f'{base}/dashboard', 'format': 'image/jpeg'}]
         self.ros2 = ros2
+        self.enabled = config.get('enabled') is True
         self.configuration_error = None
-        try:
-            self.monitor = Readiness(Settings.from_config(config))
-        except ValueError as exc:
-            self.monitor = None
-            self.configuration_error = str(exc)
+        self.monitor = None
+        if self.enabled:
+            try:
+                self.monitor = Readiness(Settings.from_config(config))
+            except ValueError as exc:
+                self.configuration_error = str(exc)
         self.lifecycle_lock = threading.RLock()
         self.data_lock = threading.Lock()
         self.stopped = threading.Event()
@@ -231,7 +233,7 @@ class StartReadiness:
 
     def start(self):
         with self.lifecycle_lock:
-            if self.node is not None:
+            if not self.enabled or self.node is not None:
                 return
             if self.configuration_error:
                 raise ValueError(self.configuration_error)
@@ -304,10 +306,14 @@ class StartReadiness:
             if self.node is not None:
                 return {**state, **self.monitor.snapshot(time.monotonic())}
             profile = self.monitor.settings.profile if self.monitor is not None else None
+            if not self.enabled:
+                blocker = {'code': 'disabled_by_config'}
+            elif self.configuration_error:
+                blocker = {'code': 'invalid_configuration', 'detail': self.configuration_error}
+            else:
+                blocker = {'code': 'monitor_stopped'}
             return {**state, 'profile': profile, 'readiness': 'unavailable', 'ready': False,
-                    'arms': {}, 'blockers': [{'code': 'invalid_configuration',
-                                             'detail': self.configuration_error}]
-                    if self.configuration_error else [{'code': 'monitor_stopped'}]}
+                    'arms': {}, 'blockers': [blocker]}
 
     def _publish_state(self, node, publisher, message_type):
         with self.lifecycle_lock:

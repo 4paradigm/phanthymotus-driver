@@ -91,7 +91,8 @@ calibrate a zero point or certify that a return path is safe.
 Open **Monitor → PiPER Dual-Arm Start Readiness → dashboard** for the two
 tables. The driver publishes JPEG through the existing Monitor renderer,
 without an Agent Core update. The adjacent JSON stream contains the full
-machine-readable result. The card is disabled in the distributed config.
+machine-readable result. The card is listed in the distributed config and
+remains idle until workcell monitoring is enabled.
 
 For both the recorder and the policy runner, call the read-only MCP
 `piper_start_readiness` action `check` with the same expected `profile`

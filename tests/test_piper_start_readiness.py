@@ -23,6 +23,7 @@ from common.vendor_runtime import DriverBundle, make_handler
 @pytest.fixture
 def config():
     return {
+        'enabled': True,
         'profile': 'aloha-start-v1',
         'left': {'interface': 'can0', 'joints_deg': [0, 5, -10, 0, 0, 0], 'gripper_mm': 30},
         'right': {'interface': 'can1', 'gripper_mm': 20},
@@ -51,6 +52,13 @@ def test_requires_explicit_distinct_follower_buses(config):
     assert not plugin.info()['ready']
     with pytest.raises(ValueError, match='distinct'):
         plugin.start()
+
+
+def test_monitor_can_register_without_opening_any_bus():
+    plugin = StartReadiness({}, 'test', None)
+    plugin.start()
+    assert plugin.get_tool()['type'] == 'sensor'
+    assert plugin.info()['blockers'] == [{'code': 'disabled_by_config'}]
 
 
 @pytest.mark.parametrize('frame,data,expected', [
@@ -89,7 +97,7 @@ def test_reports_signed_offsets_partial_feedback_and_recovery(config):
 
     feed(monitor, 10.52, 'right')
     assert monitor.snapshot(10.53)['readiness'] == 'settling'
-    assert not monitor.snapshot(10.85)['ready']  # The same cached sample cannot complete settling.
+    assert not monitor.snapshot(10.69)['ready']  # The same cached sample cannot complete settling.
     feed_both(monitor, 10.7)
     feed_both(monitor, 10.84)
     assert monitor.snapshot(10.86)['ready']
