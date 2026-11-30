@@ -4149,6 +4149,7 @@ class ArmGesturePlugin:
         self._pub_node = Node("tianyi2_arm_gesture_pub", context=ros2.ctx_tianyi)
         ros2.executor_tianyi.add_node(self._pub_node)
         self._publisher = None
+        self._hand_publishers = {}
         self._sequence = _ActionSequence("ArmGesturePlugin")
         self._feedback_condition = threading.Condition()
         self._arm_status = {}
@@ -4161,7 +4162,7 @@ class ArmGesturePlugin:
         return {
             "name": "arm_gesture",
             "type": "actuator",
-            "description": "天轶2.0 手臂语义动作 — 敬礼、欢迎、举手、握手、击掌、讲解和回正",
+            "description": "天轶2.0 手臂语义动作 — 敬礼、欢迎、举手、握手、击掌、讲解和回正；执行时所选侧五指张开",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -4169,10 +4170,10 @@ class ArmGesturePlugin:
                         "type": "string",
                         "enum": [
                             "salute", "welcome", "raise", "shake_hands",
-                            "high_five", "reset", "cancel","clarify",
+                            "high_five", "reset", "cancel", "clarify",
                         ],
                         "default": "welcome",
-                        "description": "手臂动作，可选[salute, welcome,clarify, raise, shake_hands, high_five, reset, cancel]",
+                        "description": "手臂动作，可选[salute, welcome, clarify, raise, shake_hands, high_five, reset, cancel]",
                     },
                     "side": {
                         "type": "string", "enum": ["left", "right", "both"],
@@ -4187,7 +4188,7 @@ class ArmGesturePlugin:
                     "cycles": {
                         "type": "integer", "minimum": 1, "maximum": 5,
                         "default": 2,
-                        "description": "欢迎/握手摆动循环次数，范围[1, 5]，默认2",
+                        "description": "欢迎/握手/讲解摆动循环次数，范围[1, 5]，默认2",
                     },
                     "speed": {
                         "type": "number", "minimum": 0.2, "maximum": 1.5,
@@ -4197,13 +4198,11 @@ class ArmGesturePlugin:
                 },
                 "required": ["action"],
                 "x-completion": {
-                    "actions": ["salute", "welcome", "shake_hands", "clarify"],
+                    "actions": list(self._GESTURES),
                     "timeout": 30,
                 },
-                # Both arms: the gestures are static per schema and some are
-                # two-handed, so claiming one side could let them overlap on shared
-                # joints. See README_dev.md § Physical Resources.
-                "x-resource": ["arm_l", "arm_r"],
+                # Static schema covers both sides; gestures also command fingers.
+                "x-resource": ["arm_l", "arm_r", "hand_l", "hand_r"],
                 "x-action-params": {
                     "salute": {"params": ["salute_side", "speed"], "description": "抬起小臂、将手靠近额侧、停留后回正"},
                     "welcome": {"params": ["side", "cycles", "speed"], "description": "在身体侧上方抬起手掌并左右摆动后回正"},
@@ -4213,7 +4212,7 @@ class ArmGesturePlugin:
                     "clarify": {
                         "params": ["side", "cycles", "speed"], "description": "单臂向前伸出、小幅展开后收回，支持left或right",
                     },
-                    "reset": {"params": ["side", "speed"], "description": "取消序列并回到中性姿态"},
+                    "reset": {"params": ["side", "speed"], "description": "取消序列、张开所选侧五指并回到中性姿态（不执行手部校准）"},
                     "cancel": {"params": [], "description": "取消尚未发送的后续动作帧"},
                 },
             },
@@ -4235,6 +4234,49 @@ class ArmGesturePlugin:
         except ImportError as e:
             print(f"[ArmGesturePlugin] WARNING: msg import failed ({e})")
 
+        # Own publishers: the separate hand card may still be lazy/not started.
+        try:
+            from sensor_msgs.msg import JointState
+            for side in ("left", "right"):
+                if side not in self._hand_publishers:
+                    self._hand_publishers[side] = self._pub_node.create_publisher(
+                        JointState, f"/inspire_hand/ctrl/{side}_hand", _RELIABLE_QOS)
+        except ImportError as e:
+            print(f"[ArmGesturePlugin] WARNING: hand msg import failed ({e})")
+
+    def _open_hands(self, side, cancel_event=None):
+        """Send open-palm targets using the same wire convention as HandPlugin.
+
+        This confirms publication only, not measured finger arrival. Check all
+        requested publishers before sending either hand of a bilateral command.
+        """
+        sides = ("left", "right") if side == "both" else (side,)
+        try:
+            from sensor_msgs.msg import JointState
+            for selected in sides:
+                pub = self._hand_publishers.get(selected)
+                if pub is None:
+                    return self._error_result(
+                        "hand_publisher_unavailable", "Hand publisher not initialized",
+                        side=selected)
+                if pub.get_subscription_count() == 0:
+                    return self._error_result(
+                        "hand_controller_unavailable",
+                        "No hand command subscriber; check Inspire controller / ROS discovery",
+                        side=selected)
+            for selected in sides:
+                if cancel_event is not None and cancel_event.is_set():
+                    return {"state": "cancelled"}
+                msg = JointState()
+                msg.name = [str(i) for i in range(1, 7)]
+                # Five fingers plus thumb rotation: hardware 1=open, 0=closed.
+                msg.position = [1.0] * 6
+                self._hand_publishers[selected].publish(msg)
+            return {"state": "command_sent", "gesture": "open_palm",
+                    "side": side, "feedback_verified": False}
+        except Exception as e:
+            return self._error_result("hand_command_failed", str(e), side=side)
+
     def stop(self):
         self._sequence.cancel()
 
@@ -4245,7 +4287,7 @@ class ArmGesturePlugin:
                 "feedback_supported": True,
                 "feedback_topic": "/arm/status",
             }
-        if action == "cancel":
+        if action in ("cancel", "stop"):
             return {"state": "cancelled", "cancelled": self._sequence.cancel()}
         if action == "salute":
             # The salute card exposes a dedicated left/right-only selector.
@@ -4267,6 +4309,9 @@ class ArmGesturePlugin:
             check = self._preflight(side)
             if check is not None:
                 return check
+            hand_result = self._open_hands(side)
+            if "error" in hand_result:
+                return hand_result
             baseline_seq, baseline = self._feedback_snapshot(side)
             result = self._publish_pose(side, self._NEUTRAL, speed)
             if "error" in result:
@@ -4357,32 +4402,54 @@ class ArmGesturePlugin:
                     violations=violations,
                 )
 
+        sequence_error = {}
+
         def _worker(cancel_event: threading.Event):
-            previous = self._NEUTRAL
-            for frame, hold, transition_ratio in frames:
+            try:
                 if cancel_event.is_set():
                     return
-                result = self._publish_pose(side, frame, speed)
-                max_delta_rad = max(
-                    abs(_deg2rad(float(current) - float(old)))
-                    for current, old in zip(frame, previous)
-                )
-                transition = max_delta_rad / speed if speed > 0 else 0
-                previous = frame
-                delay = max(0.12, transition * transition_ratio) + hold
-                if "error" in result or cancel_event.wait(delay):
+                # Recheck after the previous sequence has stopped, before fingers move.
+                check = self._preflight(side)
+                if check is not None:
+                    sequence_error.update(check)
                     return
+                hand_result = self._open_hands(side, cancel_event)
+                if "error" in hand_result:
+                    sequence_error.update(hand_result)
+                    return
+                previous = self._NEUTRAL
+                for frame, hold, transition_ratio in frames:
+                    if cancel_event.is_set():
+                        return
+                    result = self._publish_pose(side, frame, speed)
+                    if "error" in result:
+                        sequence_error.update(result)
+                        return
+                    max_delta_rad = max(
+                        abs(_deg2rad(float(current) - float(old)))
+                        for current, old in zip(frame, previous)
+                    )
+                    transition = max_delta_rad / speed if speed > 0 else 0
+                    previous = frame
+                    delay = max(0.12, transition * transition_ratio) + hold
+                    if cancel_event.wait(delay):
+                        return
+            except Exception as e:
+                sequence_error.update(self._error_result("gesture_command_failed", str(e)))
 
         baseline_seq, baseline = self._feedback_snapshot(side)
         # ACP: for long gestures, return action_id and callback on done
         action_id = None
         on_done = None
-        if action in ("salute", "welcome", "shake_hands", "clarify"):
+        if action in self._GESTURES:
             from uuid import uuid4
             action_id = f"arm_gesture_{action}_{uuid4().hex[:8]}"
 
             def on_done(cancelled):
-                if cancelled:
+                if sequence_error:
+                    _acp_notify(action_id, "error", {
+                        **sequence_error, "gesture": action, "side": side}, "arm_gesture")
+                elif cancelled:
                     _acp_notify(action_id, "cancelled", {"gesture": action, "side": side}, "arm_gesture")
                 else:
                     _acp_notify(action_id, "completed", {"gesture": action, "side": side}, "arm_gesture")
@@ -4390,7 +4457,10 @@ class ArmGesturePlugin:
         self._sequence.start(_worker, on_done=on_done)
         feedback = self._wait_for_arm_feedback(
             side, frames[0][0], baseline_seq, baseline)
+        if sequence_error:
+            return {"state": "error", **sequence_error}
         if feedback.get("state") == "error":
+            sequence_error.update(feedback)
             self._sequence.cancel()
             return feedback
         result = {
@@ -4398,6 +4468,8 @@ class ArmGesturePlugin:
             "cycles": cycles, "speed": speed,
             "feedback_verified": True,
             "feedback": feedback,
+            "hand_gesture": "open_palm",
+            "hand_feedback_verified": False,
         }
         if action_id:
             result["action_id"] = action_id
