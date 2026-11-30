@@ -2144,10 +2144,8 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(actions["list_waypoints"]["params"], ["map_id"])
         self.assertEqual(actions["navi_to_waypoint"]["params"], ["map_id", "waypoint_name"])
         self.assertEqual(actions["navi_to_waypoint"]["required"], ["waypoint_name"])
-        groups = schema["x-action-groups"]
-        self.assertEqual([group["label"] for group in groups], ["地图", "定位", "点位", "导航"])
-        self.assertCountEqual([action for group in groups for action in group["actions"]],
-                              schema["properties"]["action"]["enum"])
+        self.assertNotIn("x-action-groups", schema)
+        self.assertEqual(schema["properties"]["action"]["enum"], list(actions))
 
     def test_controlled_spatial_navi_reports_acp_completion(self):
         # Navigation is a long-running action: dispatch returns immediately with
