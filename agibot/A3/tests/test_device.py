@@ -1908,6 +1908,21 @@ class RpcDispatchTests(unittest.TestCase):
         (_, save_body), = self.transport.calls_to("MappingService", "StopMapping")
         self.assertEqual(save_body["command"], "MappingCommand_SAVING_MAP")
         self.assertEqual(save_body["map_name"], "lobby")
+        with self.assertRaisesRegex(ValueError, "需要 map_name"):
+            spatial.dispatch("stop_save", {"map_name": " "})
+        self.assertEqual(len(self.transport.calls_to("MappingService", "StopMapping")), 1)
+        spatial.dispatch("stop_discard", {"map_name": "unused"})
+        self.assertEqual(self.transport.calls_to("MappingService", "StopMapping")[-1][1],
+                         {"command": "MappingCommand_STOP_MAPPING"})
+
+    def test_controlled_spatial_mapping_actions_do_not_interrupt_navigation(self):
+        spatial = find_plugin(self.plugins, "controlled_spatial")
+        spatial._active_task_id = 7
+        for action in ("start_mapping", "stop_save", "stop_discard"):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "请先结束当前导航任务"):
+                spatial.dispatch(action, {"map_name": "lobby"})
+        self.assertEqual(self.transport.calls_to("MappingService", "StartMapping"), [])
+        self.assertEqual(self.transport.calls_to("MappingService", "StopMapping"), [])
 
     def test_controlled_spatial_current_map_includes_name_without_changing_vendor_fields(self):
         spatial = find_plugin(self.plugins, "controlled_spatial")

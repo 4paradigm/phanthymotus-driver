@@ -4494,6 +4494,21 @@ class ControlledSpatialPlugin:
         return {"state": "navigating", "action_id": action_id,
                 "task_id": raw_task_id or 0, "response": response}
 
+    def _dispatch_mapping(self, action, args):
+        with self._nav_lock:
+            _require(self._active_task_id is None, "请先结束当前导航任务")
+            if action == "start_mapping":
+                response = self.nodes.rpc.start_mapping()
+                self._clear_global_relocalization()
+                self._map_requires_relocalization = True
+                return jsonable(response)
+
+            map_name = self._name(args, "map_name") if action == "stop_save" else None
+            response = self.nodes.rpc.stop_mapping(map_name)
+            if map_name is not None:
+                return self._map_response(response, map_name=map_name)
+            return jsonable(response)
+
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
@@ -4505,21 +4520,12 @@ class ControlledSpatialPlugin:
             return {"state": "stopped", "response": response}
         if action == "info":
             return {"state": "ready", "last_task_id": self.last_task_id}
-        if action in ("start_mapping", "stop_save", "stop_discard", "set_current_map",
-                      "start_global_relocalization", "stop_global_relocalization",
+        if action in ("start_mapping", "stop_save", "stop_discard"):
+            return self._dispatch_mapping(action, args)
+        if action in ("set_current_map", "start_global_relocalization", "stop_global_relocalization",
                       "start_relocalization", "stop_relocalization"):
             with self._nav_lock:
                 _require(self._active_task_id is None, "请先结束当前导航任务")
-                if action == "start_mapping":
-                    response = self.nodes.rpc.start_mapping()
-                    self._clear_global_relocalization()
-                    self._map_requires_relocalization = True
-                    return jsonable(response)
-                if action == "stop_save":
-                    map_name = self._name(args, "map_name")
-                    return self._map_response(self.nodes.rpc.stop_mapping(map_name), map_name=map_name)
-                if action == "stop_discard":
-                    return jsonable(self.nodes.rpc.stop_mapping())
                 if action == "set_current_map":
                     map_id = self._id(args, "map_id")
                     response = self.nodes.rpc.set_current_working_map(map_id)
