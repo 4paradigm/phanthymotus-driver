@@ -16,7 +16,6 @@ DRIVER = DEPLOY.parent
 DDS_LINK = DEPLOY / "dds_link.py"
 MOTUS_DDS = "/opt/phanthy-motus/dds-local.xml"
 TARGET = "linux/arm64"
-ROS_BASE = "docker.io/library/ros:humble-ros-base-jammy"
 RELAY = "local.motus.primebot-q1-dds"
 
 
@@ -44,8 +43,9 @@ def build(args):
         (context / "deploy").mkdir()
         shutil.copytree(DRIVER / "motion_msgs", context / "motion_msgs")
         shutil.copyfile(DEPLOY / "service.yml", context / "deploy/service.yml")
-        command("docker", "build", "--platform", TARGET, "--build-arg",
-                f"ROS_BASE_IMAGE={args.base_image}", "-t", args.image, temp)
+        # Use the Dockerfile's pinned base unless the caller explicitly overrides it.
+        base_args = ["--build-arg", f"ROS_BASE_IMAGE={args.base_image}"] if args.base_image else []
+        command("docker", "build", "--platform", TARGET, *base_args, "-t", args.image, temp)
 
 
 def relay_target():
@@ -123,7 +123,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("build", "start", "stop", "status"))
     parser.add_argument("--image", default="primebot-q1:local")
-    parser.add_argument("--base-image", default=ROS_BASE)
+    parser.add_argument("--base-image", help="Override the pinned Dockerfile base; prefer an immutable digest")
     parser.add_argument("--core-url", help="Core URL as seen by the driver")
     parser.add_argument("--core-dds", type=Path, help="Host path to Core's dds-local.xml")
     parser.add_argument("--core-container", default="fourparadigm-intern-core-1",

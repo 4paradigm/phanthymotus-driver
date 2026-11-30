@@ -72,7 +72,8 @@ Core 的 `info` 仅返回本地快照，不阻塞服务发现；首次连接可�
 `is_fallen` 是官方防摔检测标志，可能保持到重新解锁，不等同于对当前躺姿的分类。
 
 本分支基于 #584 的 Q1 基础驱动及 #629 已验收动作卡，在独立 `feat/q1-motion-state`
-分支开发。构建仍使用既有消息定义；本次没有增加 SDK 编译依赖或改变机身官方运控。
+分支开发。相对这些前置提交，motion_state 增量没有增加 SDK 或系统依赖，也不改变机身官方运控。
+完整 Q1 驱动仍需下载校验后的厂商 SDK 并编译消息接口；依赖和镜像体积见下文。
 
 ### 独立只读调试部署
 
@@ -218,6 +219,33 @@ python3 primebot/q1/deploy/q1.py stop
 ```
 
 `build` 在首次部署或更新驱动源码时运行，生成 `primebot-q1:local`。已有 ARM64 驱动镜像时，可用 `start --image <镜像名>`。启动后，`status` 显示 Core 注册情况和最近的电池样本。看到 `registered` 和 `live` 后，在 Motus 画布添加 `battery` 卡片并打开「查看数据流」。`stop` 停止 Q1 服务，Core 继续运行。
+
+Dockerfile 默认固定以下已核验的 Linux ARM64 基础镜像；部署脚本默认沿用该值：
+
+```text
+bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f
+```
+
+该摘要与 PR #636 提交 `485c0fb6` 的成功 bot 镜像 `release.261130.484a6f8` 的基础层完全一致。
+默认构建需要能够拉取团队镜像仓库；使用其他已验证的 ARM64 ROS Humble 基础镜像时，可显式
+传入 `build --base-image <镜像@sha256:摘要>`，或 Docker 构建参数 `ROS_BASE_IMAGE`。
+显式覆盖会改变依赖环境，应记录所用摘要并重新验证；默认不再随 `latest` 标签变化。
+
+2026-11-30 核验该固定基础镜像已安装 curl、PyYAML、colcon、rosidl generators、
+nav_msgs、sensor_msgs、Fast DDS，但不含 Q1 `aimdk_msgs`，因此仍需下载校验后的 SDK 并编译接口。
+默认基础镜像满足既有依赖检查，跳过 apt 安装；显式使用缺少依赖的基础镜像时才会进入 apt 分支。
+完整 Q1 镜像确实增加体积，不能将 motion_state 增量“不增加 SDK／系统依赖”的说明用于完整 PR：
+
+| 核验对象 | Docker 未压缩累计镜像大小 |
+| --- | ---: |
+| 上述固定 ROS 基础镜像 | 735,832,807 字节 |
+| bot Q1 镜像 `release.261130.484a6f8` | 748,764,096 字节 |
+| 完整 Q1 驱动相对基础镜像增量 | 12,931,289 字节（约 12.33 MiB） |
+| 只读调试镜像 `d8536160` 相对其 bot 基础镜像 `release.261130.7fcb9a5` 的增量 | 56,419 字节（约 55.10 KiB） |
+
+以上为 `docker image inspect` 的 `Size` 差值，不是镜像仓库压缩传输量或独占磁盘占用。
+完整驱动的增量包括厂商消息源码、生成接口和驱动文件；调试增量仅覆盖／增加 Python 与 YAML，
+不安装新包。`service.yml` 和 `driver.yaml` 负责部署及发现，不引入系统包。
 
 - **Apple 芯片 Mac**使用 Docker Desktop。启动命令同时管理宿主机的 DDS 转发、容器内的 UDP 转发和 driver。见 [Mac 有线联调说明](tests/mac/README.md)。
 - **Linux ARM64** 上，Core 和 Q1 driver 都使用主机网络，driver 直接通过 Q1 网段读取厂商 DDS。脚本默认读取主机的 `/opt/phanthy-motus/dds-local.xml`，并连接 `https://localhost:15678`。若本机 Core 使用 HTTP 或 XML 在其他位置，可运行 `start --core-url http://127.0.0.1:15678 --core-dds /实际路径/dds-local.xml`。团队的 Linux 部署流程也可继续使用原有 [部署配置](deploy/service.yml)。
