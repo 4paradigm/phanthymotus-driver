@@ -616,7 +616,8 @@ def make_device(can=None, **settings):
         unbind_control=lambda handle: None)
     device.config = {"max_linear_m_s": 1.0, "max_angular_deg_s": 60,
                      "loco_relative_move": {"wheel_track_m": TRACK, "settle_s": 0.1,
-                                            "stop_confirm_timeout_s": 1.0, **settings}}
+                                            "stop_confirm_timeout_s": 1.0,
+                                            "calibrated": True, **settings}}
     device.can = can or SimCAN()
     device.servo = BunkerServo(device)
     return device
@@ -707,6 +708,19 @@ def test_missing_wheel_track_fails_closed(track):
     with pytest.raises(RuntimeError, match="wheel_track_m"):
         move(device, x=1.0)
     assert device.can.mode_requests == 0 and device._active_move_id is None
+
+
+def test_uncalibrated_config_refuses_move_before_can():
+    device = make_device()
+    device.config["loco_relative_move"]["calibrated"] = False
+
+    result = move(device, x=1.0)
+
+    assert "not calibrated" in result["error"]
+    assert device.can.mode_requests == 0 and device.can.stops == 0
+    assert device.can.targets == []
+    assert device._active_move_id is None
+    assert device.dispatch("info", {"_tool_name": "loco_relative_move"})["calibrated"] is False
 
 
 def test_wheel_track_env_override_for_calibration(monkeypatch):

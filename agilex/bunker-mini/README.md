@@ -188,6 +188,10 @@ Configuration is in the `loco_relative_move` block of `config.yaml`:
 - `wheel_track_m` is required. If it is missing or not positive, every move
   is refused rather than run on a guessed value. The shipped 0.575 m is the
   Bunker Pro 2.0 spec track width; it has not been calibrated on the robot.
+- `calibrated` ships as `false`, and `move` is refused until it is set to
+  `true` **and** the measured `wheel_track_m` / `distance_scale` are written
+  back. This prevents an uncalibrated chassis from reporting a false
+  `completed` against dead-reckoned track odometry.
 - Unknown keys are rejected.
 - `BUNKER_WHEEL_TRACK_M` and `BUNKER_DISTANCE_SCALE` override the file
   values during calibration runs. Write the final values back to the file and

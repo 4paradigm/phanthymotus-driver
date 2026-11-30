@@ -520,9 +520,11 @@ class BunkerMiniDevice:
         if action == "stop_move":
             return self._stop_relative()
         if action == "info":
+            calibrated = (self.config.get(RELATIVE_TOOL) or {}).get("calibrated") is True
             return {"state": "moving" if self._relative_active()
                     else "faulted" if self._relative_faulted else "idle",
                     "faulted": self._relative_faulted,
+                    "calibrated": calibrated,
                     "last_result": self._relative_last_result}
         if action != "move":
             raise ValueError(f"unknown {RELATIVE_TOOL} action: {action}")
@@ -537,6 +539,11 @@ class BunkerMiniDevice:
             return {"error": f"{RELATIVE_TOOL} is faulted; call stop_move to confirm "
                              "the stop and clear the fault before moving again"}
         settings = _relative_settings(self.config)  # fails closed without wheel_track_m
+        if not settings["calibrated"]:
+            return {"error": f"{RELATIVE_TOOL} is not calibrated; run the on-site "
+                             "track-width/distance calibration, set wheel_track_m/"
+                             "distance_scale and calibrated: true, then redeploy before "
+                             "calling move"}
 
         action_id = f"bunker_relative_{uuid4().hex[:12]}"
         stop_event, busy = self._reserve_move(
