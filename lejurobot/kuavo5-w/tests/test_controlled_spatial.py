@@ -713,6 +713,37 @@ class SpatialTests(unittest.TestCase):
         self.assertAlmostEqual(target['x'],1.);self.assertAlmostEqual(target['y'],3.)
         self.assertAlmostEqual(target['yaw'],math.pi/2)
 
+    def test_origin_tag_and_its_displayed_pose_send_identical_factory_goals(self):
+        from spatial_client import coordinate_origin_key, transform_pose
+        origin={'x':3.,'y':5.,'yaw':-math.pi/2}
+        factory={'x':3.5,'y':3.625,'yaw':-1.6057}
+        self.plugin.store.state(coordinate_origin_key(self.client.identity),origin)
+        self.client.feedback['pose2d']={'x':factory['x'],'y':factory['y'],'theta':factory['yaw']}
+        self.assertEqual(self.call('tag_place',name='P1')['state'],'completed')
+        displayed=self.call('list_tags')['tags'][0]
+        self.assertAlmostEqual(displayed['x'],1.375)
+        self.assertAlmostEqual(displayed['y'],.5)
+        raw=self.plugin.store.tags(self.client.identity)[0]
+        self.assertEqual({k:raw[k] for k in ('x','y','yaw')},factory)
+        reply=self.call('navigate_to_tag',tag_name='P1')
+        self.assertEqual(reply['state'],'executing')
+        wait(lambda:any(op=='navigate' for op,_ in self.client.calls))
+        tag_goal=next(args for op,args in self.client.calls if op=='navigate')
+        self.assertEqual({k:tag_goal[k] for k in ('x','y','yaw')},factory)
+        for axis in ('x','y','yaw'):
+            self.assertAlmostEqual(reply['target'][axis],displayed[axis])
+        self.assertEqual(self.completed()[0],'completed')
+        self.client.calls.clear();self.bundle.tracker.events.clear()
+        reply=self.call('navigate_to_pose',**{k:displayed[k] for k in ('x','y','yaw')})
+        self.assertEqual(reply['state'],'executing')
+        wait(lambda:any(op=='navigate' for op,_ in self.client.calls))
+        pose_goal=next(args for op,args in self.client.calls if op=='navigate')
+        for axis in ('x','y','yaw'):
+            self.assertAlmostEqual(pose_goal[axis],tag_goal[axis])
+        # The suggested extra inverse transform is specifically wrong here.
+        wrong=transform_pose(factory,origin,inverse=True)
+        self.assertGreater(math.hypot(wrong['x']-factory['x'],wrong['y']-factory['y']),1.)
+
     def test_unmatched_tag_does_not_block_save_or_become_navigation_target(self):
         self.call('start_mapping',map_name='new');self.completed()
         self.call('tag_place',name='A')

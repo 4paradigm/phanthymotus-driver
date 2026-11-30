@@ -896,6 +896,9 @@ class ControlledSpatialPlugin:
                 raise ValueError('tag_not_found_on_current_map')
             if matches[0].get('coordinate_state') == 'unresolved':
                 raise RuntimeError('tag_coordinates_unresolved_retag_at_verified_location')
+            # Storage is already in the factory saved-map frame. Only public
+            # list/preview responses are transformed; inverse here would apply
+            # the origin twice and send a different physical goal.
             target = {k: matches[0][k] for k in ('x', 'y', 'yaw')}
         else:
             target = {k: number(args.get(k), k) for k in ('x', 'y', 'yaw')}
