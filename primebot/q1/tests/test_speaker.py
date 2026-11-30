@@ -24,6 +24,9 @@ from rclpy.qos import qos_profile_sensor_data
 from common.vendor_runtime import DualDomainROS2
 
 
+MOTUS_AUDIO_EOF = b"\x01\x00\xff\xff\x01\x00\xff\xff"
+
+
 class SpeakerTest(unittest.TestCase):
     def test_mcp_to_robot_audio(self):
         streams = queue.Queue()
@@ -101,7 +104,7 @@ class SpeakerTest(unittest.TestCase):
                 self.assertEqual(call("set_volume", volume=101)["state"], "error")
                 self.assertEqual(call("get_volume")["volume"], 0)
                 self.assertEqual(call("start", input_topic="/bad topic")["state"], "error")
-                self.assertEqual(call("start", input_topic=topic)["state"], "running")
+                self.assertEqual(call("start", input_topic=topic)["state"], "ready")
                 deadline = time.monotonic() + 6
                 while not audio.get_subscription_count() and time.monotonic() < deadline:
                     time.sleep(0.05)
@@ -110,14 +113,18 @@ class SpeakerTest(unittest.TestCase):
                 receiver = threading.Thread(target=sink.handle_request)
                 receiver.start()
                 try:
-                    for data in (struct.pack("<2h", 0, 300), struct.pack("<2h", 600, -300),
-                                 struct.pack("<4h", 1, -1, 1, -1)):
+                    pcm_chunks = (struct.pack("<2h", 0, 300), struct.pack("<2h", 600, -300),
+                                  struct.pack("<2h", 900, 0))
+                    for data in pcm_chunks:
                         audio.publish(AudioChunk(format="audio/pcm-16k", data=data))
                         time.sleep(0.05)
-                    self.assertEqual(struct.unpack("<12h", streams.get(timeout=5)),
-                                     (0, 0, 0, 100, 200, 300, 400, 500, 600, 300, 0, -300))
+                    audio.publish(AudioChunk(format="audio/pcm-16k", data=MOTUS_AUDIO_EOF))
+                    self.assertEqual(struct.unpack("<18h", streams.get(timeout=5)),
+                                     (0, 0, 0, 100, 200, 300, 400, 500, 600, 300, 0, -300,
+                                      100, 500, 900, 600, 300, 0))
                     info = call("info")
-                    self.assertEqual((info["input_samples"], info["output_samples"]), (4, 12))
+                    self.assertEqual(info["state"], "running")
+                    self.assertEqual((info["input_samples"], info["output_samples"]), (6, 18))
                     self.assertEqual(info["error"], "")
                 finally:
                     self.assertEqual(call("stop")["state"], "idle")

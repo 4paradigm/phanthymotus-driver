@@ -322,6 +322,7 @@ class SpeakerCard:
             with self.lock:
                 if action == "start":
                     self._attach(args.get("input_topic"))
+                    return {**self._info(), "state": "ready"}
                 elif action == "stop":
                     self._detach()
                 elif action not in ("info", self.PREFIX):
