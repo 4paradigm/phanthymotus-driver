@@ -30,16 +30,22 @@ def command(*args, env=None, capture=False, check=True, quiet=False, input_text=
 
 
 def build(args):
+    repo = DRIVER.parents[1]
     common = DRIVER / "common"
     if not common.is_dir():
-        common = DRIVER.parents[1] / "common"
+        common = repo / "common"
+    audio_msgs = DRIVER / "audio_msgs"
+    if not audio_msgs.is_dir():
+        audio_msgs = repo / "unitree/as2w/vendor/audio_msgs"
     with tempfile.TemporaryDirectory(prefix="primebot-q1-build-") as temp:
         context = Path(temp)
         (context / "common").mkdir()
         for name in ("__init__.py", "vendor_runtime.py", "logsafe.py"):
             shutil.copyfile(common / name, context / "common" / name)
-        for name in ("Dockerfile", "main.py", "robot.py", "battery.py", "config.yaml"):
+        for name in ("Dockerfile", "main.py", "robot.py", "battery.py", "speaker.py",
+                     "pulse_playback.py", "volume_rpc.py", "config.yaml"):
             shutil.copyfile(DRIVER / name, context / name)
+        shutil.copytree(audio_msgs, context / "audio_msgs")
         (context / "deploy").mkdir()
         shutil.copyfile(DEPLOY / "service.yml", context / "deploy/service.yml")
         command("docker", "build", "--platform", TARGET, "--build-arg",
@@ -147,9 +153,17 @@ def main():
                Q1_CORE_CONTAINER=args.core_container, Q1_CORE_CONTAINER_ID=args.core_container,
                Q1_DDS_LINK=str(DDS_LINK),
                Q1_DOCKER_NETWORK=args.docker_network or "fourparadigm-intern_default")
+    env.setdefault("Q1_SPEAKER_HOST", args.robot_ip if mac else "127.0.0.1")
     compose = ["docker", "compose", "-p", "primebot-q1", "-f", str(DEPLOY / "compose.yaml")]
     if mac:
         compose += ["-f", str(DEPLOY / "compose.mac.yaml")]
+    elif env.get("Q1_PULSE_PLAYBACK_SINK"):
+        runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        env.setdefault("Q1_PULSE_DIR", str(Path(runtime) / "pulse"))
+        socket_path = Path(env["Q1_PULSE_DIR"]) / "native"
+        if args.action == "start" and not socket_path.is_socket():
+            raise ValueError(f"Q1 PulseAudio socket missing: {socket_path}")
+        compose += ["-f", str(DEPLOY / "compose.pulse.yaml")]
 
     if args.action == "stop":
         if mac:

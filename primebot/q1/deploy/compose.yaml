@@ -15,3 +15,4 @@ services:
     environment:
       AGENT_CORE_URL: ${Q1_CORE_URL}
       FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
+      Q1_SPEAKER_HOST: ${Q1_SPEAKER_HOST:-127.0.0.1}

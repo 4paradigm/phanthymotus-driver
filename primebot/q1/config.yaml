@@ -4,3 +4,7 @@ ros_namespace: primebot_q1
 ros:
   robot_domain_id: 0
   core_domain_id: 42
+speaker:
+  host: 127.0.0.1
+  port: 6001
+  timeout_s: 2

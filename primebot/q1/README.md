@@ -43,3 +43,32 @@ timeout 5 ros2 topic echo /aima/hal/bms/state --once
 启元官方快速入门给出开发者模式、Ubuntu 22.04 / Humble 环境、网线直连和 BMS 读取步骤。电池消息字段与状态位可查接口手册。[SDK 快速入门与集成指南](https://github.com/PrimebotTech/primebot-q1-sdk/blob/main/docs/zh/SDK快速入门与集成指南.md) · [接口说明](https://raw.githubusercontent.com/PrimebotTech/primebot-q1-sdk/main/docs/zh/接口说明.md)
 
 本地集成测试及真机验证范围见[验证记录](验证记录.md)。
+
+## 扬声器卡 `speaker`
+
+在画布将 `remote_mic`、`remote_audio` 或 `tts` 的 `audio/pcm-16k` 输出连到 `speaker`。卡片订阅 ROS 2 `audio_msgs/msg/AudioChunk`，将 16 kHz 单声道 S16LE 转为 Q1 播放端需要的 48 kHz 单声道 S16LE。
+
+- `start` 使用画布传入的 `input_topic`。 `stop` 解除订阅、丢弃驱动内待播放音频并关闭连接。
+- `get_volume` 和 `set_volume` 读取或设置当前后端的扬声器音量。设置范围为 0–100 的整数。
+- `info` 返回输入话题、收到的 16 kHz 样本数、写出的 48 kHz 样本数、丢弃计数和播放端错误。Pulse 模式还会显示协商的缓冲时长。
+
+接入 `/remote_control/mic` 时，DDS 深度为 2，驱动最多排队 3 个 32 ms 音频块，丢弃等待超过 80 ms 的块。Pulse 模式在订阅前打开播放流，并按可写空间分段提交 PCM。实时写入等待耗尽时丢弃该块中未写完的采样，下一块继续使用当前连接。文件和 TTS 输入按原播放节拍发送。
+
+镜像同时编译 Motus `audio_msgs` 与启元 `aimdk_msgs`。默认使用 SDK 音量服务和 TCP PCM 播放端 `127.0.0.1:6001`。Mac 部署脚本采用 `--robot-ip` 指定的机器人地址。其他异机部署时设置 `speaker.host` 或容器环境变量 `Q1_SPEAKER_HOST`。[启元 SDK 音频接口](https://github.com/PrimebotTech/primebot-q1-sdk/blob/618d995d4362f981ab5945624f8be9343c2cb68b/docs/zh/接口说明.md)
+
+在使用 PipeWire 的 Q1 运控板上，可启用板载 Pulse 播放与音量控制。先用 `pactl list short sinks` 核对本体扬声器名称，再以音频服务用户运行部署脚本。
+
+```bash
+export Q1_PULSE_PLAYBACK_SINK=alsa_output.platform-ad82128b-sound.stereo-fallback
+python3 primebot/q1/deploy/q1.py start
+```
+
+部署脚本挂载当前用户的 Pulse 运行目录。若 `native` socket 在其他目录，设置 `Q1_PULSE_DIR`。容器需要拥有该服务的连接权限。通过其他部署工具启动时，挂载该目录，设置 `PULSE_SERVER` 和 `Q1_PULSE_PLAYBACK_SINK`。
+
+构建 `primebot-q1:local` 后，在仓库根目录运行以下命令，可用模拟 Q1 验证 MCP、音频流和音量接口。
+
+```bash
+docker run --rm --network none --platform linux/arm64 \
+  -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
+  primebot-q1:local bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/local_setup.bash && source /audio_ws/install/local_setup.bash && /usr/bin/python3 -B -m unittest discover -v -s /work/primebot/q1/tests'
+```
