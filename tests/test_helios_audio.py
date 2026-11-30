@@ -320,3 +320,37 @@ def test_service_allows_only_alsa_through_a_read_only_dev_bind():
     assert re.findall(r'"c (\d+:[\d*]+) rw"', service) == ["116:*"]
     assert "- /dev:/dev:ro" in service
     assert not re.search(r"^\s*(devices|privileged|cap_add):", service, re.M)
+
+
+def test_speaker_start_declares_input_topic():
+    spk, _, _ = speaker(FakeMixer())
+    schema = spk.get_tools()[0]["inputSchema"]
+    assert schema["x-action-params"]["start"]["params"] == ["input_topic"]
+
+
+def test_speaker_restart_after_aplay_exit_keeps_one_subscription():
+    callbacks = []
+
+    class CountingRos(FakeRos):
+        def subscribe(self, topic, callback):
+            callbacks.append(callback)
+            return lambda: callbacks.remove(callback)
+
+    processes = []
+
+    def popen(cmd, **kwargs):
+        processes.append(FakePlayback())
+        return processes[-1]
+
+    mixer = FakeMixer(on=False)
+    spk = HeliosSpeaker({"speaker_preroll_ms": 0}, ros=CountingRos(), popen=popen, mixer=mixer)
+    spk.dispatch("start", {"input_topic": "/tts"})
+    processes[0].returncode = 1  # aplay died (device busy, unplugged...)
+    assert spk.dispatch("info", {})["state"] == "idle"
+    assert spk.dispatch("start", {"input_topic": "/tts"})["state"] == "playing"
+    assert len(callbacks) == 1 and len(processes) == 2
+    callbacks[0](AUDIO_FORMAT, b"\x02\x00" * FRAME_SAMPLES)
+    assert wait_for(lambda: processes[1].stdin.getvalue() == b"\x02\x00" * FRAME_SAMPLES * 2)  # written once (L/R)
+    assert processes[0].stdin.getvalue() == b""
+    spk.dispatch("stop", {})
+    assert callbacks == [] and mixer.on is False

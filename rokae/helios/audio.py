@@ -286,7 +286,7 @@ class HeliosSpeaker:
         return [tool("speaker", "actuator",
                      "Helios 扬声器：接收 16 kHz 单声道 PCM（audio/pcm-16k），经 Orin 板载声卡线路输出和功放播放，"
                      "可接 Perception TTS / 音乐。播放期间打开出厂静音的线路输出，停止后恢复。",
-                     action_schema({"start": ([], "Subscribe input_topic and play"),
+                     action_schema({"start": (["input_topic"], "Subscribe the connected audio/pcm-16k input and play it"),
                                     "stop": ([], "Stop playback"),
                                     "info": ([], "Playback state")}, {}),
                      topic_in=[{"format": AUDIO_FORMAT, "message_type": AUDIO_MESSAGE_TYPE}])]
@@ -307,13 +307,13 @@ class HeliosSpeaker:
         if not topic:
             raise ValueError("input_topic is required (connect an audio/pcm-16k source)")
         with self._lock:
-            if self._process is not None and self._process.poll() is None:
-                if topic == self._topic:
-                    return self._status()
-            else:
-                self._process = None
-        if self._process is not None:
-            self._stop_playback()
+            alive = self._process is not None and self._process.poll() is None
+            if alive and topic == self._topic:
+                return self._status()
+            # Another topic, or aplay has exited: release the old subscription, writer and
+            # queue before starting again, so no stale callback keeps feeding the new queue.
+            if self._process is not None or self._unsubscribe is not None or self._writer is not None:
+                self._cleanup_locked()
         with self._lock:
             if self._popen is subprocess.Popen and not shutil.which("aplay"):
                 raise RuntimeError("aplay is not available in the driver image")
