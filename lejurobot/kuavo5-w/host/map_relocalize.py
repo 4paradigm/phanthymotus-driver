@@ -1,4 +1,4 @@
-"""Use a saved mapping origin to seed Cartographer while the chassis is stopped."""
+"""Relocalize a held chassis using a distinct match in the saved grid."""
 import json
 import math
 import os
@@ -55,6 +55,65 @@ def estimate(score, anchor, current):
     if best < .8 or any(value >= best-.05 and distinct(other) for value, other in candidates):
         return 'no_distinct_anchor_match', None
     return 'matched', pose
+
+
+def global_estimate(score, grid, beams, origin, resolution):
+    """Find a distinct scan match across the saved grid, without publishing."""
+    import numpy as np
+    cells = np.asarray(grid, dtype=np.int16)
+    height, width = cells.shape
+    occupied = cells >= 65
+    padding = np.pad(occupied, 1)
+    occupied = np.logical_or.reduce([padding[y:y+height, x:x+width]
+                                    for x in range(3) for y in range(3)])
+    stride = max(1, int(round(.20/resolution)))
+    xx, yy = np.meshgrid(np.arange(0, width, stride), np.arange(0, height, stride))
+    free = cells[yy, xx] == 0
+    xx, yy = xx[free], yy[free]
+    points = np.asarray(beams)
+    ox, oy, heading = origin
+    candidates = []
+    # Bounded batches avoid a map-size * scan-size allocation on the robot.
+    deadline = time.monotonic()+10.
+    for degrees in range(-180, 180, 5):
+        if time.monotonic() >= deadline:
+            return {'state': 'global_search_timeout'}, None
+        angle = math.radians(degrees)
+        c, s = math.cos(angle), math.sin(angle)
+        rotated = points @ np.array([[c, s], [-s, c]]) / resolution
+        for start in range(0, len(xx), 512):
+            x, y = xx[start:start+512], yy[start:start+512]
+            ix = np.floor(x[:, None]+rotated[:, 0]).astype(np.int32)
+            iy = np.floor(y[:, None]+rotated[:, 1]).astype(np.int32)
+            valid = (ix >= 0) & (ix < width) & (iy >= 0) & (iy < height)
+            values = (occupied[iy.clip(0, height-1), ix.clip(0, width-1)] & valid).mean(axis=1)
+            for index in np.argsort(values)[-3:]:
+                gx, gy = x[index]*resolution, y[index]*resolution
+                pose = (ox+math.cos(heading)*gx-math.sin(heading)*gy,
+                        oy+math.sin(heading)*gx+math.cos(heading)*gy, heading+angle)
+                candidates.append((float(values[index]), pose))
+    seeds = []
+    for value, pose in sorted(candidates, reverse=True):
+        if all(separation(pose, other)[0] > .4 or separation(pose, other)[1] > math.radians(15)
+               for _, other in seeds):
+            seeds.append((value, pose))
+        if len(seeds) == 12:
+            break
+    refined = []
+    for _, seed in seeds:
+        if time.monotonic() >= deadline:
+            return {'state': 'global_search_timeout'}, None
+        local = ((seed[0]+x*.025, seed[1]+y*.025, seed[2]+math.radians(a))
+                 for x in range(-4, 5) for y in range(-4, 5) for a in range(-3, 4))
+        refined.append(max((score(pose), pose) for pose in local))
+    if not refined:
+        return {'state': 'no_distinct_global_match'}, None
+    best, pose = max(refined)
+    runner = max((value for value, other in refined
+                  if separation(pose, other)[0] > .5 or separation(pose, other)[1] > math.radians(20)), default=0.)
+    evidence = {'state': 'matched' if best >= .8 and best-runner >= .08 else 'no_distinct_global_match',
+                'scan_match': best, 'alternative_match': runner, 'search': 'saved_grid'}
+    return evidence, pose if evidence['state'] == 'matched' else None
 
 
 def main(request):
@@ -128,8 +187,17 @@ def main(request):
         return count/len(beams)
 
     state, target = estimate(score, anchor, transform('map', 'base_link'))
+    evidence = {}
+    if state == 'no_distinct_anchor_match':
+        try:
+            evidence, target = global_estimate(score,
+                [grid.data[y*info.width:(y+1)*info.width] for y in range(info.height)],
+                beams, (ox, oy, origin_yaw), info.resolution)
+        except ImportError:
+            return {'state': 'global_search_unavailable'}
+        state = evidence['state']
     if state != 'matched':
-        return {'state': state}
+        return dict(evidence, state=state)
     subscribers = dict(rosgraph.Master(rospy.get_name()).getSystemState()[1])
     if subscribers.get('/initialpose') != ['/cartographer_node']:
         return {'state': 'unsupported_localization_receiver'}
@@ -162,8 +230,8 @@ def main(request):
             measured = publish((target[0]+dx, target[1]+dy, target[2]))
     distance, angle = separation(target, measured)
     if score(measured) >= .8 and distance <= .15 and angle <= math.radians(5) and stopped():
-        return {'state': 'corrected', 'pose': list(measured)}
-    return {'state': 'correction_unconfirmed'}
+        return dict(evidence, state='corrected', pose=list(measured), verified_scan_match=score(measured))
+    return dict(evidence, state='correction_unconfirmed')
 
 
 if __name__ == '__main__':
