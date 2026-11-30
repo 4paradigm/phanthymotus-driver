@@ -25,6 +25,57 @@ native = host_module('navigation_rpc')
 controller = host_module('controller_boot')
 
 
+class ControllerBootLoggingTests(fixtures.unittest.TestCase):
+    def test_atomic_logging_is_installed_before_master_or_ros_startup(self):
+        from unittest.mock import Mock
+        events = []
+        writer = types.SimpleNamespace(install=Mock(side_effect=lambda **kw: events.append(('logsafe', kw))))
+        def master(*args, **kwargs):
+            events.append(('master', None))
+            raise RuntimeError('test_stop_before_ros')
+        with patch.dict(sys.modules, {'logsafe': writer}), \
+                patch.object(controller.signal, 'signal'), \
+                patch.object(controller, 'wait_for_master', side_effect=master):
+            with self.assertRaisesRegex(RuntimeError, 'test_stop_before_ros'):
+                controller.run(63)
+        self.assertEqual(events, [('logsafe', {'check_fd': False}), ('master', None)])
+
+    def test_controller_payload_and_installer_include_canonical_writer(self):
+        import base64
+        import bootstrap
+        remote = host_module('bootstrap_remote')
+        files = bootstrap.payload_files()
+        self.assertIn('logsafe.py', remote.OWNED['controller'])
+        root = Path(__file__).resolve().parents[1]
+        self.assertEqual(base64.b64decode(files['host/logsafe.py']),
+                         (root.parents[1] / 'common/logsafe.py').read_bytes())
+        # Exercise the installer's file-copy loop with its production CLI.
+        installer = host_module('install_controller')
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            workspace = folder / 'workspace'
+            (workspace / 'devel').mkdir(parents=True)
+            (workspace / 'devel/setup.bash').touch()
+            model = workspace / 'src/kuavo_assets/models/biped_s63/urdf/biped_s63.urdf'
+            model.parent.mkdir(parents=True); model.touch()
+            payload = folder / 'payload'
+            payload.mkdir()
+            for name in ('controller_boot.py', 'logsafe.py'):
+                (payload / name).write_bytes(base64.b64decode(files['host/' + name]))
+            target = folder / 'installed'
+            with patch.object(installer, '__file__', str(payload / 'install_controller.py')), \
+                    patch.object(installer, 'ROOT', target), \
+                    patch.object(installer.os, 'geteuid', return_value=0), \
+                    patch.object(installer.subprocess, 'run'), \
+                    patch.object(installer.Path, 'write_text'), \
+                    patch.object(sys, 'argv', ['install_controller.py', '--workspace', str(workspace),
+                        '--master', 'http://127.0.0.1:11311', '--ros-ip', '127.0.0.1',
+                        '--confirm-auto-initialize-and-pause']):
+                installer.main()
+            self.assertEqual((target / 'logsafe.py').read_bytes(), (payload / 'logsafe.py').read_bytes())
+            self.assertEqual((target / 'controller_boot.py').read_bytes(), (payload / 'controller_boot.py').read_bytes())
+
+
 class BootRemoteTests(fixtures.unittest.TestCase):
     setUpDriver = fixtures.DriverContractTests.setUp
     tearDownDriver = fixtures.DriverContractTests.tearDown

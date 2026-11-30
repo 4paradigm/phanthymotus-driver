@@ -252,6 +252,8 @@ def wait_for_master(stop, timeout=180, adopt_existing=False):
 
 
 def run(version, adopt_existing=False):
+    import logsafe
+    logsafe.install(check_fd=False)
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
