@@ -1305,3 +1305,10 @@ MCR时生成私有配置副本切至厂家支持的`navfn/NavfnROS`，仅重启L
 本地main中这几张卡使用同样单主站订阅，不能仅凭代码证明历史部署为何可用；
 当前真机确证上身主站没有这些厂家发布者、底盘主站有，故修复显式跨主站来源，
 不依赖厂商临时转发节点是否存在。早先导航改动的整机回归漏检了此项传感器可用性。
+
+头部RGB与对齐深度使用同一光学坐标系，但各卡片声明/发布独立外参输出：
+`camera_head`为`/<namespace>/state/camera_head/body_mount`，
+`camera_depth`为`/<namespace>/state/camera_depth/body_mount`。
+CameraInfo的`vendor.body_mount.topic`与各自`topic_out`保持一致；
+底层只订阅一次`/motus/kuavo5w/body_mount`，仅向已启用卡片对应的话题发布，
+避免卡片连接时对同一topic重复订阅。外参矩阵、捕获时间、光学frame和epoch不改写。

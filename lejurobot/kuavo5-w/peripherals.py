@@ -99,8 +99,10 @@ class Peripherals:
         self._images, self._last_image_publish = {}, {}
         self._calibrations, self._dimensions = {}, {}
         self._mount_status, self._mount_at = {}, 0.
-        self._mount_topic = f'/{namespace}/state/camera_head/body_mount'
-        self._mount_pub = node.create_publisher(String, self._mount_topic, latest_qos())
+        self._mount_topics = {card:f'/{namespace}/state/{card}/body_mount'
+                              for card in ('camera_head','camera_depth')}
+        self._mount_pubs = {card:node.create_publisher(String,topic,latest_qos())
+                            for card,topic in self._mount_topics.items()}
         self._depth_registration, self._footprint = None, None
         self._enabling, self._retry_at, self._camera_error = set(), {}, {}
         # Each camera owns a WebSocket receiver and a latest-frame publisher.
@@ -174,9 +176,9 @@ class Peripherals:
                 if self._closed:
                     return
                 self._mount_status, self._mount_at = packet, time.monotonic()
-                if self._running.intersection(('camera_head','camera_depth')):
+                for card in self._running.intersection(self._mount_pubs):
                     out = String(); out.data = json.dumps(packet, allow_nan=False)
-                    self._mount_pub.publish(out)
+                    self._mount_pubs[card].publish(out)
         except (KeyError, ValueError, TypeError):
             with self._lock:
                 self._mount_status, self._mount_at = {}, 0.
@@ -240,7 +242,7 @@ class Peripherals:
         if card in ('camera_head', 'camera_depth'):
             available = time.monotonic()-self._mount_at <= 1 and self._mount_status.get('status') == 'available'
             for entry in entries:
-                entry['vendor']['body_mount'] = dict(schema='motus.camera_mount/1', topic=self._mount_topic,
+                entry['vendor']['body_mount'] = dict(schema='motus.camera_mount/1', topic=self._mount_topics[card],
                     parent_frame='base_link', child_frame='camera_head_color_optical_frame', mode='dynamic',
                     length_unit='m', transform_direction='body_from_camera', accuracy_validated=False,
                     source='runtime_urdf_measured_joints_and_sdk_tf', version='kuavo_v63_model_v1',
@@ -412,7 +414,7 @@ class Peripherals:
                 outputs.insert(0, {'topic': self._points_topic, 'format': 'sensor/pointcloud',
                                    'desc': '原始 laser 平面点云，z=0m'})
             if card in ('camera_head', 'camera_depth'):
-                outputs.append({'topic': self._mount_topic, 'format': 'state/extrinsic',
+                outputs.append({'topic': self._mount_topics[card], 'format': 'state/extrinsic',
                                 'desc': 'Capture-associated articulated body_from_camera; vendor model estimate'})
             tools.append({'name': card, 'type': 'sensor', 'multiInstance': False, 'description': descriptions[card],
                           'inputSchema': {'type': 'object', 'properties': {}}, 'topic_out': outputs})
