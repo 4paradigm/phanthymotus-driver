@@ -4288,7 +4288,8 @@ class ArmGesturePlugin:
                 "feedback_topic": "/arm/status",
             }
         if action in ("cancel", "stop"):
-            return {"state": "cancelled", "cancelled": self._sequence.cancel()}
+            return {"state": "idle" if action == "stop" else "cancelled",
+                    "cancelled": self._sequence.cancel()}
         if action == "salute":
             # The salute card exposes a dedicated left/right-only selector.
             # Keep accepting the old `side` argument for direct MCP callers.

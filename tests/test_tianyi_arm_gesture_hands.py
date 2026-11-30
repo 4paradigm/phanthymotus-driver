@@ -150,6 +150,16 @@ def test_non_motion_actions_do_not_open_fingers(env, action):
     assert log == []
 
 
+@pytest.mark.parametrize("action, expected_state", (("stop", "idle"), ("cancel", "cancelled")))
+def test_stop_and_cancel_report_distinct_states_without_motion(env, action, expected_state):
+    plugin, log, _ = make(env)
+    result = plugin.dispatch(action, {})
+    assert plugin._sequence.cancelled
+    assert plugin._sequence.event.is_set()
+    assert log == []
+    assert result == {"state": expected_state, "cancelled": True}
+
+
 def test_salute_side_overrides_legacy_side_for_hand_and_arm(env):
     plugin, log, _ = make(env)
     plugin.dispatch("salute", {"salute_side": "left", "side": "right"})
