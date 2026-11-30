@@ -56,7 +56,8 @@ def test_requires_explicit_distinct_follower_buses(config):
 
 def test_monitor_can_register_without_opening_any_bus():
     plugin = StartReadiness({}, 'test', None)
-    plugin.start()
+    assert plugin.dispatch('start', {}) == {'state': 'idle'}
+    assert plugin.dispatch('stop', {}) == {'state': 'idle'}
     assert plugin.get_tool()['type'] == 'sensor'
     assert plugin.info()['blockers'] == [{'code': 'disabled_by_config'}]
 

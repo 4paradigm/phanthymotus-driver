@@ -344,10 +344,13 @@ class StartReadiness:
 
     def dispatch(self, action, args):
         if action == 'start':
-            self.start()
-        elif action == 'stop':
+            with self.lifecycle_lock:
+                self.start()
+                return {'state': 'running' if self.node is not None else 'idle'}
+        if action == 'stop':
             self.stop()
-        elif action == 'check':
+            return {'state': 'idle'}
+        if action == 'check':
             profile = args.get('profile')
             if not isinstance(profile, str) or not profile:
                 raise ValueError('check requires the expected task profile')
@@ -356,6 +359,6 @@ class StartReadiness:
                 result.update(ready=False, readiness='unavailable')
                 result['blockers'].append({'code': 'profile_mismatch', 'expected_profile': profile})
             return result
-        elif action not in ('info', NAME):
+        if action not in ('info', NAME):
             raise ValueError('Start readiness supports only read-only checks and monitor lifecycle')
         return self.info()
