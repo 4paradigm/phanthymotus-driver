@@ -256,6 +256,17 @@ class BridgeGateTests(unittest.TestCase):
             bridge.defer_return()
         self.assertEqual(bridge.return_after,210.)
 
+    def test_reconnect_rebuilds_only_existing_unblocked_enable_without_enable_call(self):
+        bundle,enabled=self.remote_bundle();bridge=UpperVelocityBridge(bundle)
+        bundle._upper_route_key=None
+        bundle.start_motion=Mock(return_value=('id',None));bundle.tracker.finish=Mock()
+        bundle.state.motion_blocked=True
+        bridge.consider_return();bundle.start_motion.assert_not_called()
+        bundle.state.motion_blocked=False;bundle.ros1.connection=(True,2)
+        bridge.consider_return();bridge.return_thread.join(1)
+        bundle.start_motion.assert_called_once()
+        self.assertEqual(bundle.start_motion.call_args.args[:2],('base','remote_control'))
+
     def test_normal_upper_completion_uses_existing_route_instead_of_repreparing(self):
         bundle,_=self.remote_bundle();bridge=UpperVelocityBridge(bundle)
         bundle.start_motion=Mock()

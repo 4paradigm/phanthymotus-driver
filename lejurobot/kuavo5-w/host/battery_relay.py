@@ -2,8 +2,8 @@
 """Read chassis battery and sensor telemetry without installing the chassis SDK.
 
 Use the exact observed type+MD5 pair, bounded TCPROS definitions and frames.
-Publishes a battery String envelope and allowlisted standard sensor messages,
-never actuator messages or control-source odometry on the upper master.
+Publishes battery and allowlisted sensors, plus exclusive fresh odometry feedback
+required by the factory controller. Never publishes actuator commands.
 """
 import json
 import math
@@ -55,6 +55,21 @@ def telemetry_frame(spec, message, now, previous):
         return None
     previous[source]=now
     return (source,now,data)
+
+
+def controller_odom_valid(message, now):
+    """Only original fresh body-frame odometry can feed the vendor controller."""
+    if (message.header.frame_id != 'odom' or message.child_frame_id not in ('base_link','base_footprint')
+            or not 0 <= now-message.header.stamp.to_sec() <= .3):
+        return False
+    p,q,t=message.pose.pose.position,message.pose.pose.orientation,message.twist.twist
+    values=(p.x,p.y,p.z,q.x,q.y,q.z,q.w,t.linear.x,t.linear.y,t.angular.z)
+    return (all(math.isfinite(v) for v in values)
+            and abs(sum(v*v for v in (q.x,q.y,q.z,q.w))-1.) <= .05)
+
+
+def controller_odom_owner(publishers, own_name):
+    return set(dict(publishers).get('/odom',[])) <= {own_name}
 
 
 def reader_resolver(master, resolve):
@@ -159,6 +174,11 @@ def main():
     types=telemetry_types()
     specs={s[0]:s for s in TELEMETRY}
     publishers={s[0]:rospy.Publisher(s[1],types[s[2]],queue_size=1) for s in TELEMETRY}
+    import rosgraph
+    graph=rosgraph.Master(rospy.get_name())
+    odom_pub=None
+    odom_check_at=float('-inf')
+    odom_allowed=False
     sources = {}
     battery_published_at=float('-inf')
     try:
@@ -170,6 +190,14 @@ def main():
             except queue.Empty:
                 pass
             now = int(time.time()*1000)
+            if time.monotonic()-odom_check_at >= 1.:
+                try:odom_allowed=controller_odom_owner(graph.getSystemState()[0],rospy.get_name())
+                except Exception:odom_allowed=False
+                odom_check_at=time.monotonic()
+                if odom_allowed and odom_pub is None:
+                    odom_pub=rospy.Publisher('/odom',types['Odometry'],queue_size=1)
+                elif not odom_allowed and odom_pub is not None:
+                    odom_pub.unregister();odom_pub=None
             sources = {topic:value for topic,value in sources.items()
                        if 0 <= now-value['received_ms'] <= 5000}
             if time.monotonic()-battery_published_at >= 1.:
@@ -180,7 +208,11 @@ def main():
                 except queue.Empty:break
                 spec=specs.get(source)
                 if spec and 0 <= time.monotonic()-received <= .5 and len(data)<=spec[5]:
-                    publishers[source].publish(types[spec[2]]().deserialize(data))
+                    message=types[spec[2]]().deserialize(data)
+                    publishers[source].publish(message)
+                    if (source=='/odom' and odom_allowed and odom_pub is not None
+                            and controller_odom_valid(message,time.time())):
+                        odom_pub.publish(message)
     finally:
         stopping.set()
         reader.join(3.)

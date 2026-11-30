@@ -6,6 +6,7 @@ import sys
 import types
 import unittest
 from unittest.mock import Mock,patch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 
 spec=importlib.util.spec_from_file_location('battery_relay_test',Path(__file__).resolve().parents[1]/'host/battery_relay.py')
 relay=importlib.util.module_from_spec(spec);spec.loader.exec_module(relay)
@@ -64,6 +65,8 @@ class BatteryRelayTests(unittest.TestCase):
         publisher=ros.Publisher.return_value
         modules={'rospy':ros,'std_msgs.msg':types.SimpleNamespace(String=lambda **kw:kw)}
         with patch.dict(sys.modules,modules),patch.object(relay.multiprocessing,'get_context',return_value=context), \
+                patch.dict(sys.modules,{'rosgraph':types.SimpleNamespace(Master=lambda n:Mock())}), \
+                patch.object(relay,'controller_odom_owner',return_value=False), \
                 patch.object(relay,'telemetry_types',return_value={}),patch.object(relay,'TELEMETRY',()), \
                 patch.dict(relay.os.environ,{'ROS_MASTER_URI':'http://upper:11311','KUAVO_BATTERY_MASTER':'http://chassis:11311'}), \
                 patch.object(relay.time,'time',return_value=10.):
@@ -73,6 +76,24 @@ class BatteryRelayTests(unittest.TestCase):
         self.assertEqual(publisher.publish.call_args.args[0],{'data':'{"sources": {}}'})
         self.assertEqual(ros.Publisher.call_args.args[:2],('/motus/kuavo5w/battery',modules['std_msgs.msg'].String))
         process.start.assert_called_once();output.close.assert_called_once()
+
+    def test_controller_feedback_requires_exclusive_source_and_fresh_valid_odometry(self):
+        self.assertTrue(relay.controller_odom_owner([], '/relay'))
+        self.assertTrue(relay.controller_odom_owner([('/odom',['/relay'])],'/relay'))
+        self.assertFalse(relay.controller_odom_owner([('/odom',['/factory'])],'/relay'))
+        vector=lambda **kw:types.SimpleNamespace(**kw)
+        m=vector(header=vector(frame_id='odom',stamp=vector(to_sec=lambda:100.)),child_frame_id='base_link',
+            pose=vector(pose=vector(position=vector(x=1.,y=2.,z=0.),orientation=vector(x=0.,y=0.,z=0.,w=1.))),
+            twist=vector(twist=vector(linear=vector(x=0.,y=0.),angular=vector(z=0.))))
+        self.assertTrue(relay.controller_odom_valid(m,100.1))
+        m.child_frame_id='base_footprint'
+        self.assertTrue(relay.controller_odom_valid(m,100.1))
+        m.child_frame_id='laser';self.assertFalse(relay.controller_odom_valid(m,100.1))
+        m.child_frame_id='base_link'
+        self.assertFalse(relay.controller_odom_valid(m,101.))
+        m.header.frame_id='map';self.assertFalse(relay.controller_odom_valid(m,100.1))
+        m.header.frame_id='odom';m.pose.pose.orientation.w=0.
+        self.assertFalse(relay.controller_odom_valid(m,100.1))
 
     def test_sensor_allowlist_contains_no_actuator_or_control_input(self):
         destinations=[s[1] for s in relay.TELEMETRY]
