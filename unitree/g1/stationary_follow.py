@@ -91,9 +91,15 @@ class FollowCard:
         self.last_command = 0.0
         self.last_motion = False
         self.reason = "idle"
+        self._last_seen = None
+        self._candidate_id = None
+        self._candidate_since = None
+        self._candidate_last = None
+        self._candidate_frames = 0
 
     def start(self):
         self.enabled = True
+        self._reset_tracking()
         self.target_id = None
         self.last_frame = None
         self.last_command = 0.0
@@ -104,7 +110,10 @@ class FollowCard:
     def stop(self, reason="manual_stop"):
         """Hard stop: requires an explicit start() to resume."""
         self.enabled = False
+        self._reset_tracking()
         self.target_id = None
+        if reason in ("invalid_pose", "stale_pose", "invalid_position", "position_out_of_range"):
+            self._clear_candidate()
         self.reason = reason
         self.last_motion = False
         self.last_command = 0.0
@@ -112,10 +121,30 @@ class FollowCard:
 
     def pause(self, reason):
         """Recoverable error: keep enabled and target, resume on next valid frame."""
+        if reason in ("invalid_pose", "stale_pose", "invalid_position", "position_out_of_range"):
+            self._clear_candidate()
         self.reason = reason
         self.last_motion = False
         self.last_command = 0.0
         return {"command": "stop_move", "reason": reason}
+
+    def _clear_candidate(self):
+        self._candidate_id = None
+        self._candidate_since = None
+        self._candidate_last = None
+        self._candidate_frames = 0
+
+    def _reset_tracking(self):
+        self._last_seen = None
+        self._clear_candidate()
+
+    def _release_lost_target(self, now):
+        if (self.target_id is not None and self._last_seen is not None
+                and now - self._last_seen >= 1.0):
+            self.target_id = None
+            self._reset_tracking()
+            self.last_motion = False
+            self.last_command = 0.0
 
     def ingest(self, payload):
         if not self.enabled:
@@ -128,14 +157,34 @@ class FollowCard:
         if self.last_frame is not None and stamp <= self.last_frame:
             return self.pause("stale_pose")
         self.last_frame = stamp
+        now = self.clock()
+        self._release_lost_target(now)
         if self.target_id is None:
             if len(persons) != 1:
-                self.reason = "waiting_for_single_person"
-                return {"command": "none", "reason": self.reason}
-            self.target_id = persons[0].get("id")
-            if self.target_id is None:
+                self._clear_candidate()
+                return self.pause("waiting_for_single_person")
+            person = persons[0]
+            candidate = person.get("id") if isinstance(person, dict) else None
+            position = person.get("position") if isinstance(person, dict) else None
+            if (not isinstance(candidate, (int, str)) or isinstance(candidate, bool)
+                    or candidate == "" or not isinstance(position, list)
+                    or not position or not _finite_number(position[0])
+                    or abs(position[0]) > 1):
+                self._clear_candidate()
                 return self.pause("invalid_target")
-        matches = [p for p in persons if p.get("id") == self.target_id]
+            if (candidate != self._candidate_id or self._candidate_last is None
+                    or now - self._candidate_last > .3):
+                self._candidate_id = candidate
+                self._candidate_since = now
+                self._candidate_frames = 0
+            self._candidate_last = now
+            self._candidate_frames += 1
+            if self._candidate_frames < 3 or now - self._candidate_since < .4:
+                return self.pause("waiting_for_stable_person")
+            self.target_id = candidate
+            self._clear_candidate()
+        matches = [p for p in persons if isinstance(p, dict)
+                   and p.get("id") == self.target_id]
         if len(matches) != 1:
             return self.pause("target_lost")
         position = matches[0].get("position")
@@ -145,6 +194,7 @@ class FollowCard:
         x = float(position[0])  # Motus pose normalized horizontal position, +right.
         if abs(x) > 1:
             return self.pause("position_out_of_range")
+        self._last_seen = now
         # Hysteresis: start correction beyond 0.18, stop inside 0.08.
         if abs(x) > .18:
             self.last_motion = True
@@ -163,8 +213,11 @@ class FollowCard:
                 "target_id": self.target_id}
 
     def tick(self, age_s):
-        if self.enabled and age_s > .3 and self.reason != "pose_timeout":
-            return self.pause("pose_timeout")
+        if self.enabled and age_s > .3:
+            self._clear_candidate()
+            self._release_lost_target(self.clock())
+            if self.reason != "pose_timeout":
+                return self.pause("pose_timeout")
         return {"command": "none", "reason": self.reason}
 
 
