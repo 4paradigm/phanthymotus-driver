@@ -4189,6 +4189,32 @@ class ControlledSpatialPlugin:
     def _current_map_id(self):
         return self.nodes.rpc.current_map_id()
 
+    def _with_map_name(self, data, map_name=None):
+        name = map_name or data.get("map_name")
+        map_id = data.get("map_id")
+        if not name and map_id not in (None, "", 0, "0"):
+            try:
+                response = self.nodes.rpc.get_stored_map_names()
+                catalog = response.get("data")
+                maps = catalog.get("map_lists") if isinstance(catalog, dict) else None
+            except (OSError, RpcError, ValueError):
+                # A display-name lookup must not turn a successful operation into a failure.
+                maps = []
+            name = next((entry.get("map_name") for entry in (maps or []) if isinstance(entry, dict)
+                         and str(entry.get("map_id")) == str(map_id) and entry.get("map_name")), None)
+        data["map_name"] = name or None
+        return data
+
+    def _map_response(self, response, *, map_id=None, map_name=None):
+        result = jsonable(response)
+        data = result.get("data")
+        if not isinstance(data, dict):
+            data = result["data"] = {}
+        if map_id is not None:
+            data.setdefault("map_id", map_id)
+        self._with_map_name(data, map_name)
+        return result
+
     @staticmethod
     def _number(args, name):
         value = args.get(name)
@@ -4475,14 +4501,16 @@ class ControlledSpatialPlugin:
                     self._map_requires_relocalization = True
                     return jsonable(response)
                 if action == "stop_save":
-                    return jsonable(self.nodes.rpc.stop_mapping(self._name(args, "map_name")))
+                    map_name = self._name(args, "map_name")
+                    return self._map_response(self.nodes.rpc.stop_mapping(map_name), map_name=map_name)
                 if action == "stop_discard":
                     return jsonable(self.nodes.rpc.stop_mapping())
                 if action == "set_current_map":
-                    response = self.nodes.rpc.set_current_working_map(self._id(args, "map_id"))
+                    map_id = self._id(args, "map_id")
+                    response = self.nodes.rpc.set_current_working_map(map_id)
                     self._clear_global_relocalization()
                     self._map_requires_relocalization = True
-                    return jsonable(response)
+                    return self._map_response(response, map_id=map_id)
                 if action == "start_global_relocalization":
                     _require(self._global_relocalization_map is None, "请先结束当前全局重定位")
                     map_id = self._map_id(args)
@@ -4521,7 +4549,7 @@ class ControlledSpatialPlugin:
         if action == "list_maps":
             return jsonable(self.nodes.rpc.get_stored_map_names())
         if action == "current_map":
-            return jsonable(self.nodes.rpc.get_current_working_map())
+            return self._map_response(self.nodes.rpc.get_current_working_map())
         if action == "relocalization_state":
             return jsonable(self.nodes.rpc.relocalization_state())
         if action == "localization_status":
@@ -4531,20 +4559,24 @@ class ControlledSpatialPlugin:
                     map_id = self._current_map_id()
                     pose = self._localized_pose(map_id)
                 except (ValueError, RpcError) as exc:
-                    return {"state": "unavailable", "map_id": map_id, "reason": str(exc)}
-            return {"state": "ready", "map_id": map_id, "pose": pose}
+                    result = {"state": "unavailable", "map_id": map_id, "reason": str(exc)}
+                else:
+                    result = {"state": "ready", "map_id": map_id, "pose": pose}
+            return self._with_map_name(result)
         if action == "list_waypoints":
-            return self._list_waypoints(args.get("map_id"))
+            return self._with_map_name(self._list_waypoints(args.get("map_id")))
         if action in ("tag_place", "update_waypoint", "rename_waypoint", "delete_waypoint"):
             name = self._name(args, "waypoint_name")
             new_name = self._name(args, "new_name") if action == "rename_waypoint" else None
             with self._nav_lock:
                 map_id = self._current_map_id() if action in ("tag_place", "update_waypoint") else self._map_id(args)
-                return self._write_waypoint(action, name, map_id, new_name)
+                result = self._write_waypoint(action, name, map_id, new_name)
+            return self._with_map_name(result)
         if action == "rename_map":
-            return jsonable(self.nodes.rpc.rename_map(self._id(args, "map_id"),
-                                                      self._name(args, "old_name"),
-                                                      self._name(args, "new_name")))
+            map_id = self._id(args, "map_id")
+            new_name = self._name(args, "new_name")
+            response = self.nodes.rpc.rename_map(map_id, self._name(args, "old_name"), new_name)
+            return self._map_response(response, map_id=map_id, map_name=new_name)
         if action == "get_realtime_map":
             return jsonable(self.nodes.rpc.get_realtime_map())
         if action == "sync_map_regions":
@@ -4592,8 +4624,9 @@ class ControlledSpatialPlugin:
         if action == "nav_state":
             return jsonable(self.nodes.rpc.navi_state(self._task_id(args)))
         if action == "get_map":
-            response = self.nodes.rpc.get_2d_whole_map(self._map_id(args))
-            result = jsonable(response)
+            map_id = self._map_id(args)
+            response = self.nodes.rpc.get_2d_whole_map(map_id)
+            result = self._map_response(response, map_id=map_id)
             if args.get("x") is not None or args.get("y") is not None:
                 x, y = (self._number(args, key) for key in ("x", "y"))
                 data = response.get("data") or {}

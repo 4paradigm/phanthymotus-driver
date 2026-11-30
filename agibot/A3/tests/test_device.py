@@ -1902,20 +1902,38 @@ class RpcDispatchTests(unittest.TestCase):
         (url, body), = self.transport.calls_to("MappingService", "StartMapping")
         self.assertIn("10.42.10.11:50807", url)
         self.assertEqual(body["command"], "MappingCommand_START_MAPPING")
-        spatial.dispatch("stop_save", {"map_name": "lobby"})
+        self.transport.responses["MappingService/StopMapping"] = {"data": {"map_id": "3"}}
+        saved = spatial.dispatch("stop_save", {"map_name": "lobby"})
+        self.assertEqual(saved["data"], {"map_id": "3", "map_name": "lobby"})
         (_, save_body), = self.transport.calls_to("MappingService", "StopMapping")
         self.assertEqual(save_body["command"], "MappingCommand_SAVING_MAP")
         self.assertEqual(save_body["map_name"], "lobby")
+
+    def test_controlled_spatial_current_map_includes_name_without_changing_vendor_fields(self):
+        spatial = find_plugin(self.plugins, "controlled_spatial")
+        current = {"header": {"code": "0"}, "data": {"map_id": "3", "map_uuid": "floor-1"}}
+        self.transport.responses["MappingService/GetCurrentWorkingMap"] = current
+        self.transport.responses["MappingService/GetStoredMapNames"] = {"data": {"map_lists": [
+            {"map_id": "4", "map_name": "二楼"}, {"map_id": 3, "map_name": "一楼"},
+        ]}}
+        self.assertEqual(spatial.dispatch("current_map", {}), {
+            "header": {"code": "0"}, "data": {"map_id": "3", "map_uuid": "floor-1", "map_name": "一楼"}})
+        self.assertNotIn("map_name", current["data"])
+        self.transport.responses["MappingService/GetStoredMapNames"] = {"header": {"code": "1"}}
+        self.assertIsNone(spatial.dispatch("current_map", {})["data"]["map_name"])
 
     def test_controlled_spatial_lists_waypoints(self):
         bundle = DriverBundle(self.plugins)
         pose = {"position": {"x": 11.6, "y": -2.45, "z": 0}}
         self.transport.responses["MappingService/GetCurrentWorkingMap"] = {"data": {"map_id": "1764059676131"}}
+        self.transport.responses["MappingService/GetStoredMapNames"] = {"data": {"map_lists": [
+            {"map_id": "1764059676131", "map_name": "展厅地图"},
+        ]}}
         self.transport.responses["LocalizationService/GetTopoMsgs"] = {"data": {"points": [
             {"point_id": "1", "name": "展厅入口", "pose": pose, "pixel_pose": {"angle": 0}},
         ]}}
         result = bundle.dispatch("controlled_spatial", {"action": "list_waypoints"})
-        self.assertEqual(result, {"map_id": 1764059676131, "waypoints": [
+        self.assertEqual(result, {"map_id": 1764059676131, "map_name": "展厅地图", "waypoints": [
             {"point_id": 1, "name": "展厅入口", "pose": pose},
         ]})
         (url, body), = self.transport.calls_to("LocalizationService", "GetTopoMsgs")
@@ -1926,7 +1944,8 @@ class RpcDispatchTests(unittest.TestCase):
     def test_controlled_spatial_lists_empty_map_and_reports_missing_current_map(self):
         spatial = find_plugin(self.plugins, "controlled_spatial")
         self.transport.responses["LocalizationService/GetTopoMsgs"] = {"data": {"paths": [], "regions": []}}
-        self.assertEqual(spatial.dispatch("list_waypoints", {"map_id": 3}), {"map_id": 3, "waypoints": []})
+        self.assertEqual(spatial.dispatch("list_waypoints", {"map_id": 3}),
+                         {"map_id": 3, "map_name": None, "waypoints": []})
         self.assertEqual(self.transport.calls_to("MappingService", "GetCurrentWorkingMap"), [])
 
         with self.assertRaisesRegex(ValueError, "没有当前工作地图"):
@@ -1997,7 +2016,8 @@ class RpcDispatchTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "已有同名点位"):
                     bundle.dispatch("controlled_spatial", {"action": "tag_place", "waypoint_name": "展厅入口"})
             waypoint_id = saved.pop("waypoint_id")
-            self.assertEqual(saved, {"map_id": 3, "name": "展厅入口", "source": "recorded", "pose": pose})
+            self.assertEqual(saved, {"map_id": 3, "map_name": None, "name": "展厅入口",
+                                     "source": "recorded", "pose": pose})
 
             reloaded = device.ControlledSpatialPlugin(self.nodes)
             reloaded.waypoint_db = spatial.waypoint_db
@@ -2327,7 +2347,7 @@ class RpcDispatchTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "no_sample"):
                 spatial.dispatch("navi_to_pose", args)
             self.assertEqual(spatial.dispatch("localization_status", {}),
-                             {"state": "unavailable", "map_id": 3, "reason": "no_sample"})
+                             {"state": "unavailable", "map_id": 3, "map_name": None, "reason": "no_sample"})
         self.assertEqual(self.transport.calls_to("PncService", "PlanningNaviToPose2D"), [])
 
     def test_controlled_spatial_navigation_failure_and_rejected_cancel(self):
