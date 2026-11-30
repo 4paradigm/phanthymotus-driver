@@ -5,15 +5,15 @@
 | 工具 | 类型 | 输出 |
 |---|---|---|
 | `joints` | sensor | 关节骨架和逐轴状态，默认 10 Hz |
-| `motor_state` | sensor | 20 轴位置、速度、力矩与伺服诊断，以及控制器和 EtherCAT 状态，按需发布 5 Hz |
+| `motor_state` | sensor | 按需以 5 Hz 发布 20 轴的位置、速度和力矩，`read` 提供伺服、控制器和 EtherCAT 诊断 |
 | `battery` | sensor | 两块电池状态，默认 1 Hz |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
 
 ## 数据与单位
 
-画布启动 `motor_state` 后，点「查看数据流」打开 `/rokae_helios/state/motors/table`。表格按左臂、右臂、躯干、头部排列，每轴一行，读数原地更新，可以停在任一关节查看。第一列是关节名，`q` 是位置（rad），`dq` 是速度（rad/s），`tau` 和 `gravity_tau` 分别是电机和重力补偿力矩（Nm）。
+画布启动 `motor_state` 后，点「查看数据流」打开 `/rokae_helios/state/motors`。字段沿用 Adam 的命名，例如左臂第一轴的 `motor_00_left_joint_1_position_rad`、`motor_00_left_joint_1_velocity_rad_s`、`motor_00_left_joint_1_torque_nm`。要持续看某个轴，在「监控」中找到这个话题，点「最新」，再滚动到该轴。各字段在原位刷新。
 
-`/rokae_helios/state/motors` 提供逐轴标量（如 `motor_00_left_joint_1_position_rad`）、控制器与总线汇总、数据年龄。MCP `read` 按四个部位返回完整快照。各数据源独立过期，缺失值为 `null`，在实时表格中显示为空白。iNex 未提供电机温度、电流、电压。轴映射、字段单位和汇总口径见 [motor_state 接口文档](MOTOR_STATE_INTERFACE.md)。
+MCP `read` 按左臂、右臂、躯干和头部返回逐轴读数、重力补偿力矩、伺服状态和故障码，并提供控制器与总线汇总、各数据源的接收时间和年龄。缺失或过期的读数为 `null`。iNex 未提供电机温度、电流、电压。轴映射和字段定义见 [motor_state 接口文档](MOTOR_STATE_INTERFACE.md)。
 
 `joints` 只发布一条流 `/rokae_helios/state/joints`（`sensor/skeleton`）：每轴 `q`（rad）、`dq`（rad/s）、`motor_torque_nm`、`gravity_torque_nm`（Nm），按名称匹配 URDF；另含连接状态 `state` / `available`、`message`、数据年龄、接收时间和 `torque_status`。
 

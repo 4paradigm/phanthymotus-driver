@@ -72,9 +72,7 @@ class TestMotorState(IsolatedAsyncioTestCase):
         self.url = str(server.make_url("/ws").with_scheme("ws"))
 
         self.node = Mock()
-        self.table_pub = Mock()
-        self.signals_pub = Mock()
-        self.node.create_publisher.side_effect = [self.table_pub, self.signals_pub]
+        self.publisher = self.node.create_publisher.return_value
         ros = SimpleNamespace(ctx_core=object(), executor_core=Mock())
         modules = {"rclpy.node": SimpleNamespace(Node=Mock(return_value=self.node)),
                    "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=Mock(),
@@ -98,6 +96,10 @@ class TestMotorState(IsolatedAsyncioTestCase):
     def call(self, action, **params):
         return self.bundle.dispatch("motor_state", {"action": action, **params})
 
+    def canvas_frame(self):
+        self.node.create_timer.call_args.args[1]()
+        return json.loads(self.publisher.publish.call_args.args[0].data)
+
     async def start_card(self):
         connections = len(self.sockets) + 1
         assert self.call("start")["state"] == "running"
@@ -113,10 +115,7 @@ class TestMotorState(IsolatedAsyncioTestCase):
     async def test_on_demand_canvas_lifecycle_and_ros_publication(self):
         info = self.call("info")
         assert info["type"] == "sensor" and info["readOnly"] and info["state"] == "idle"
-        assert info["topic_out"] == [
-            {"topic": "/test_helios/state/motors/table", "format": "data/json"},
-            {"topic": "/test_helios/state/motors", "format": "data/json"},
-        ]
+        assert info["topic_out"] == [{"topic": "/test_helios/state/motors", "format": "data/json"}]
         assert [c.args[1] for c in self.node.create_publisher.call_args_list] == [
             t["topic"] for t in info["topic_out"]]
         assert info["configSchema"]["properties"]["state_url"]["x-sensitive"]
@@ -127,29 +126,16 @@ class TestMotorState(IsolatedAsyncioTestCase):
         interval, tick = self.node.create_timer.call_args.args
         assert interval == 0.2
         timer = self.node.create_timer.return_value
-        publisher = self.signals_pub
         timer.cancel.assert_called_once()
         tick()
-        publisher.publish.assert_not_called()
-        self.table_pub.publish.assert_not_called()
+        self.publisher.publish.assert_not_called()
         assert self.sockets == []
 
         ws = await self.start_card()
         self.call("start")
         await self.feed(ws)
-        tick()
-        data = json.loads(publisher.publish.call_args.args[0].data)
-        assert data["state"] == "online"
-        grouped = self.call("read")["data"]
-        signals = {"position_rad": "q", "velocity_rad_s": "dq", "torque_nm": "tau",
-                   "gravity_torque_nm": "gravity_tau", "online": "online", "enabled": "enabled",
-                   "error": "error", "error_code": "error_code"}
-        rows = [row for group in GROUPS for row in grouped[group]]
-        expected = {f"motor_{i:02d}_{row['name']}_{signal}": row[field]
-                    for i, row in enumerate(rows) for signal, field in signals.items()}
-        assert {k: v for k, v in data.items() if k.startswith("motor_")} == expected
-        assert all(not isinstance(v, (list, dict)) for v in data.values())
-        assert data["source_joint_state_state"] == "online"
+        data = self.canvas_frame()
+        assert data["motor_00_left_joint_1_position_rad"] == 0.1
         timer.reset.assert_called_once()
         with self.assertRaises(ValueError):
             self.call("config", state_url="http://invalid.local/ws")
@@ -157,48 +143,42 @@ class TestMotorState(IsolatedAsyncioTestCase):
 
         assert (await asyncio.to_thread(self.call, "stop"))["state"] == "idle"
         await until(lambda: ws.closed)
-        idle = json.loads(publisher.publish.call_args.args[0].data)
-        assert idle["state"] == "idle"
-        assert all(idle[k] is None for k in expected)
+        idle = json.loads(self.publisher.publish.call_args.args[0].data)
+        assert list(idle) == list(data)
+        assert all(value is None for value in idle.values())
         assert_no_readings(self.call("read")["data"])
-        publications = publisher.publish.call_count
-        table_publications = self.table_pub.publish.call_count
+        publications = self.publisher.publish.call_count
         tick()
-        assert publisher.publish.call_count == publications
-        assert self.table_pub.publish.call_count == table_publications
+        assert self.publisher.publish.call_count == publications
         await self.start_card()
         assert self.card.payload()["state"] == "waiting"
         assert_no_readings(self.card.payload())
 
-    async def test_canvas_table_keeps_all_rows_and_columns_across_updates(self):
+    async def test_canvas_uses_adam_motor_fields_in_axis_order(self):
         ws = await self.start_card()
-        tick = self.node.create_timer.call_args.args[1]
-        names = [name for group in GROUPS.values() for name in group]
-        columns = ["name", "q", "dq", "tau", "gravity_tau", "online", "enabled", "error", "error_code"]
-
-        def table_rows():
-            frame = json.loads(self.table_pub.publish.call_args.args[0].data)
-            # Core only renders a live table for one top-level array of records.
-            assert list(frame) == ["motors"]
-            rows = frame["motors"]
-            assert [row["name"] for row in rows] == names
-            assert all(list(row) == columns for row in rows)
-            return rows
-
-        tick()
-        assert all(row["q"] is None for row in table_rows())
+        axes = [f"{part}_joint_{i}" for part, count in (("left", 7), ("right", 7), ("body", 4), ("head", 2))
+                for i in range(1, count + 1)]
+        keys = [f"motor_{idx:02d}_{name}_{field}" for idx, name in enumerate(axes)
+                for field in ("position_rad", "velocity_rad_s", "torque_nm")]
+        assert self.canvas_frame() == dict.fromkeys(keys)
+        for group in GROUPS:
+            for i, name in enumerate(GROUPS[group]):
+                idx = axes.index(name)
+                self.frames[JOINTS]["params"]["pos"][group][i] = idx / 10
+                self.frames[JOINTS]["params"]["vel"][group][i] = -idx / 10
+                self.frames[SCOPE]["params"][group][i] = idx - 10
+        self.frames[SERVO]["params"]["extend"]["error_code"][1] = 35
         await self.feed(ws)
-        tick()
-        grouped = self.call("read")["data"]
-        assert table_rows() == [row for group in GROUPS for row in grouped[group]]
-        self.frames[JOINTS]["params"]["pos"]["waist"][0] = 0.875
+        frame = self.canvas_frame()
+        assert list(frame) == keys
+        assert list(frame.values()) == [value for idx in range(20) for value in (idx / 10, -idx / 10, idx - 10)]
+        assert self.call("read")["data"]["head"][1]["error_code"] == 35
+
+        del self.frames[JOINTS]["params"]["vel"]["head"]
         await ws.send_json(self.frames[JOINTS])
-        await until(lambda: self.card.payload()["waist"][0]["q"] == 0.875)
-        tick()
-        rows = table_rows()
-        assert rows[14]["q"] == 0.875 and rows[19]["gravity_tau"] is None
-        await asyncio.to_thread(self.call, "stop")
-        assert all(row[field] is None for row in table_rows() for field in columns[1:])
+        await until(lambda: self.card.payload()["head"][1]["dq"] is None)
+        assert self.canvas_frame() == {**frame, "motor_18_head_joint_1_velocity_rad_s": None,
+                                       "motor_19_head_joint_2_velocity_rad_s": None}
 
     async def test_motor_mapping_and_zero_readings(self):
         ws = await self.start_card()
@@ -302,6 +282,9 @@ class TestMotorState(IsolatedAsyncioTestCase):
         assert data["left_arm"][0]["tau"] is None and data["waist"][0]["gravity_tau"] is None
         assert data["ethercat_all_op"] is None and data["ethercat_slave_count"] is None
         assert data["fault_count"] == 0 and data["hardware_fault_code"] == 0 and data["head"][0]["q"] == 0.1
+        frame = self.canvas_frame()
+        assert frame["motor_18_head_joint_1_position_rad"] == 0.1
+        assert all(v is None for k, v in frame.items() if k.endswith("_torque_nm"))
         await self.feed(ws)
 
     async def test_expired_inventory_does_not_age_fresh_motor_data(self):
@@ -313,14 +296,12 @@ class TestMotorState(IsolatedAsyncioTestCase):
                     await ws.send_json(self.frames[topic])
                 await asyncio.sleep(0.03)
         await asyncio.wait_for(refresh_motors(), timeout=4)
-        tick = self.node.create_timer.call_args.args[1]
-        tick()
-        data = json.loads(self.signals_pub.publish.call_args.args[0].data)
+        data = self.call("read")["data"]
         assert data["state"] == "online" and data["age_ms"] < 400
-        assert data["source_hardware_ethercat_slaves_status_state"] == "stale"
-        assert data["source_hardware_ethercat_slaves_status_age_ms"] >= 400
+        assert data["sources"][ETHERCAT]["state"] == "stale"
+        assert data["sources"][ETHERCAT]["age_ms"] >= 400
         assert data["ethercat_slave_count"] is None and data["ethercat_all_op"] is None
-        assert data["motor_19_head_joint_2_position_rad"] == 0.2
+        assert self.canvas_frame()["motor_19_head_joint_2_position_rad"] == 0.2
 
     async def test_disconnect_and_reconnect_start_with_empty_cache(self):
         ws = await self.start_card()

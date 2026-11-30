@@ -10,41 +10,20 @@ from .feedback import GROUPS
 from .motor_feedback import ETHERCAT, HARDWARE, JOINTS, SCOPE, SERVO, SYSTEM, MotorFeedback
 
 
-def motor_signals(snapshot, rows):
-    """Build the scalar signal and diagnostic stream from the same snapshot as the table."""
-    result = {key: value for key, value in snapshot.items() if key not in GROUPS and key != "sources"}
-    for topic, status in snapshot["sources"].items():
-        prefix = "source_" + topic.replace("/", "_")
-        for key in ("state", "received_at_ms", "age_ms", "error"):
-            result[f"{prefix}_{key}"] = status.get(key)
-    for idx, row in enumerate(rows):
-        prefix = f"motor_{idx:02d}_{row['name']}"
-        result[f"{prefix}_position_rad"] = row["q"]
-        result[f"{prefix}_velocity_rad_s"] = row["dq"]
-        result[f"{prefix}_torque_nm"] = row["tau"]
-        result[f"{prefix}_gravity_torque_nm"] = row["gravity_tau"]
-        for key in ("online", "enabled", "error", "error_code"):
-            result[f"{prefix}_{key}"] = row[key]
-    return result
-
-
 class HeliosMotorState:
     def __init__(self, config, namespace="rokae_helios", ros2=None):
         self._config = config
         self._ros2 = ros2
-        self._node = self._timer = None
-        self._publishers = ()
+        self._node = self._publisher = self._timer = None
         self._running = False
         self._lock = threading.RLock()
-        base = f"/{namespace}/state/motors"
-        self._topics = [{"topic": base + "/table", "format": "data/json"},
-                        {"topic": base, "format": "data/json"}]
+        self._topics = [{"topic": f"/{namespace}/state/motors", "format": "data/json"}]
         self._feedback = MotorFeedback(os.getenv("HELIOS_STATE_URL", config["state_url"]), config)
 
     def get_tool(self):
         sensor = tool("motor_state", "sensor",
-                      "Helios-2.1 live table of 20 motors at 5 Hz. Each row reports q (rad), dq (rad/s), "
-                      "tau and gravity_tau (Nm), online, enabled and fault status. "
+                      "Helios-2.1 motor feedback at 5 Hz: position (rad), velocity (rad/s) and torque (Nm) "
+                      "for 20 motors. Use read for gravity torque, servo flags and controller diagnostics. "
                       "iNex does not report motor temperature, current or voltage.",
                       topic_out=self._topics)
         sensor["readOnly"] = True
@@ -66,15 +45,15 @@ class HeliosMotorState:
             node = Node("helios_motor_state", context=self._ros2.ctx_core)
             try:
                 qos = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
-                                 reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.VOLATILE)
-                publishers = tuple(node.create_publisher(String, t["topic"], qos) for t in self._topics)
+                                 reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE)
+                publisher = node.create_publisher(String, self._topics[0]["topic"], qos)
                 timer = node.create_timer(1 / 5, self._publish_if_running)
                 timer.cancel()
                 self._ros2.executor_core.add_node(node)
             except Exception:
                 node.destroy_node()
                 raise
-            self._node, self._publishers, self._timer = node, publishers, timer
+            self._node, self._publisher, self._timer = node, publisher, timer
             self._message_type = String
 
     def _activate(self):
@@ -101,8 +80,7 @@ class HeliosMotorState:
             if self._node is not None:
                 self._ros2.executor_core.remove_node(self._node)
                 self._node.destroy_node()
-                self._node = self._timer = None
-                self._publishers = ()
+                self._node = self._publisher = self._timer = None
 
     def payload(self):
         status, values = self._feedback.snapshot()
@@ -139,16 +117,19 @@ class HeliosMotorState:
         return result
 
     def _publish(self):
-        if not self._publishers:
+        if self._publisher is None:
             return
         snapshot = self.payload()
-        rows = [row for group in GROUPS for row in snapshot[group]]
-        # Core updates a single array of records in place. Extra top-level keys switch it to a log.
-        outputs = ({"motors": rows}, motor_signals(snapshot, rows))
-        for publisher, data in zip(self._publishers, outputs):
-            msg = self._message_type()
-            msg.data = json.dumps(data, ensure_ascii=False, allow_nan=False)
-            publisher.publish(msg)
+        motors = (row for group in GROUPS for row in snapshot[group])
+        signals = {}
+        for idx, motor in enumerate(motors):
+            prefix = f"motor_{idx:02d}_{motor['name']}"
+            signals[f"{prefix}_position_rad"] = motor["q"]
+            signals[f"{prefix}_velocity_rad_s"] = motor["dq"]
+            signals[f"{prefix}_torque_nm"] = motor["tau"]
+        msg = self._message_type()
+        msg.data = json.dumps(signals, allow_nan=False)
+        self._publisher.publish(msg)
 
     def _publish_if_running(self):
         with self._lock:
