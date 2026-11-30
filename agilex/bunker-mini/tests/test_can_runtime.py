@@ -161,3 +161,66 @@ def test_odometry_window_preserves_receive_wall_timestamp():
 
     assert rows == [(1_800_000_000_123,
                      [0.15, None, None, None, None, None])]
+
+
+class FakeRxBus:
+    """Yields queued frames, then stops the receive loop."""
+
+    def __init__(self, can, frames):
+        self._can = can
+        self._frames = list(frames)
+
+    def recv(self, timeout=None):
+        if self._frames:
+            return self._frames.pop(0)
+        self._can._stop.set()
+        return None
+
+
+def _rx_frame(arbitration_id, data):
+    return types.SimpleNamespace(arbitration_id=arbitration_id, data=data,
+                                 is_extended_id=False, is_remote_frame=False)
+
+
+def _odometry_frame(left_mm, right_mm):
+    return _rx_frame(protocol.ODOMETRY_ID,
+                     left_mm.to_bytes(4, "big", signed=True)
+                     + right_mm.to_bytes(4, "big", signed=True))
+
+
+def test_snapshot_reports_no_wheel_odometry_before_first_frame():
+    snapshot = BunkerCAN({}, "can1").snapshot()
+
+    assert snapshot["wheel_odometry_raw"] is None
+    assert snapshot["wheel_odometry_age_ms"] is None
+    assert snapshot["wheel_odometry_seq"] == 0
+
+
+def test_wheel_odometry_sequence_advances_per_frame_even_when_stationary():
+    can = BunkerCAN({}, "can1")
+    can._bus = FakeRxBus(can, [
+        _odometry_frame(1200, -300),
+        _rx_frame(protocol.SYSTEM_STATE_ID, bytes(8)),  # must not bump seq
+        _odometry_frame(1200, -300),                    # same counts: stationary
+    ])
+
+    can._receive_loop()
+    snapshot = can.snapshot()
+
+    assert can._last_error == ""
+    assert snapshot["wheel_odometry_raw"] == {"left_wheel_mm": 1200,
+                                              "right_wheel_mm": -300}
+    assert snapshot["wheel_odometry_seq"] == 2
+    assert 0 <= snapshot["wheel_odometry_age_ms"] < 500
+
+
+def test_wheel_odometry_age_grows_when_feed_stops():
+    can = BunkerCAN({}, "can1")
+    can._bus = FakeRxBus(can, [_odometry_frame(0, 0)])
+    can._receive_loop()
+    can._wheel_odometry_at -= 1.0  # simulate 1 s without a new 0x311 frame
+
+    snapshot = can.snapshot()
+
+    assert snapshot["wheel_odometry_seq"] == 1
+    assert snapshot["wheel_odometry_age_ms"] >= 1000

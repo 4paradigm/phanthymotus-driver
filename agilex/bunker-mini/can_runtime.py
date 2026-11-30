@@ -46,6 +46,10 @@ class BunkerCAN:
         self._motion_state: dict | None = None
         self._motion_state_at = 0.0
         self._wheel_odometry: dict | None = None
+        # Receive time + sample counter let consumers tell "stationary" (seq
+        # advances, counts unchanged) from "feed lost" (seq frozen, age grows).
+        self._wheel_odometry_at = 0.0
+        self._wheel_odometry_seq = 0
         self._motor_state = {2: {}, 3: {}}
         self._motor_state_at = {2: 0.0, 3: 0.0}
         self._battery_state: dict | None = None
@@ -119,6 +123,8 @@ class BunkerCAN:
                     value = protocol.decode_odometry(bytes(frame.data))
                     with self._lock:
                         self._wheel_odometry = value
+                        self._wheel_odometry_at = now
+                        self._wheel_odometry_seq += 1
                 elif frame.arbitration_id in protocol.MOTOR_HIGH_STATE_IDS:
                     motor = frame.arbitration_id - 0x250
                     with self._lock:
@@ -345,6 +351,9 @@ class BunkerCAN:
                 "motion_state": motion,
                 "motion_state_age_ms": None if motion_age is None else int(motion_age * 1000),
                 "wheel_odometry_raw": dict(self._wheel_odometry) if self._wheel_odometry else None,
+                "wheel_odometry_age_ms": None if self._wheel_odometry_at == 0 else int(
+                    (now - self._wheel_odometry_at) * 1000),
+                "wheel_odometry_seq": self._wheel_odometry_seq,
                 "motor_state": {motor: dict(value) for motor, value in self._motor_state.items()},
                 "motor_state_age_ms": {
                     motor: None if stamp == 0 else int((now - stamp) * 1000)
