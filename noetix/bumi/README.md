@@ -444,8 +444,10 @@ navi 流水线时仍保留 `dry_run: true`，用于核对视觉控制方向。�
 超时、保护或断连会返回错误，发送中断时保留 `command_may_have_been_sent`。
 该功能依赖机器人模式服务的网络可达性及固件支持。
 
-`loco_servo` 也提供同一 `walking_mode` 动作，并同步选择速度标定。切换前先停止 navi
-和 `loco_servo`，再重新启动项目，让 navi 读取新 `control_interface`；暂停不更新导航参数。
+`loco_servo` 也提供同一 `walking_mode` 动作，并同步选择速度标定。保持工程运行，先在 navi
+执行 `stop_navigation`，再在 servo 的 `ACTION` 选择 `stop_stream` 并执行，停止并释放速度流（返回 `idle`）。
+待机器人站稳后，选择 `walking_mode` 切换步态；随后停止并重新开启智能控制，让 navi 读取新
+`control_interface`。`pause` 保留订阅，不能代替停流；`stop_stream` 后的 `resume` 不会重启数据流。
 仅腿部保留 `plugins.loco_servo` 原有七项速度参数，全身使用独立的
 `whole_body_calibration`（七项均须填写），不自动套用仅腿部标定。
 `info.walking_model`、`control_interface.calibration` 和 `limits` 反映当前所选参数。

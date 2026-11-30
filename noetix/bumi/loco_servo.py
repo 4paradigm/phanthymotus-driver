@@ -443,15 +443,14 @@ class LocoServoPlugin:
                 "type": "object",
                 "properties": {
                     "action": {"type": "string",
-                               "enum": ["start", "stop", "pause", "resume", "info"]},
+                               "enum": ["start", "stop", "pause", "resume", "stop_stream", "info"],
+                               "description": "stop_stream=停止流控制并释放订阅；切换步态后需重启项目。"},
                     "input_topic": {"type": "string",
                                     "description": "control/velocity 指令流话题"},
                 },
                 "required": ["action"],
-                # `start`/`stop` are absent on purpose: agent-core expands each
-                # entry into an LLM-callable function, and this card's `start`
-                # needs an input topic the model does not have. A model that
-                # stopped it could not start it again.
+                # Lifecycle actions, including the canvas-only stop_stream
+                # alias, stay out: a model cannot restart a topic-bound stream.
                 "x-action-params": {
                     "pause": {"params": [],
                               "description": "立即停止底盘并保持订阅；resume 可继续"},
@@ -510,13 +509,13 @@ class LocoServoPlugin:
     def dispatch(self, action: str, args: dict):
         if action == "walking_mode":
             return self._switch_walking_mode(args)
-        if action in ("stop", "pause") and self._mode_switching:
+        if action in ("stop", "stop_stream", "pause") and self._mode_switching:
             self._loco._stop_move()
         if action == "config":
             return self._config(args)
         if action == "start":
             return self._start(args)
-        if action == "stop":
+        if action in ("stop", "stop_stream"):
             return self._stop()
         if action == "pause":
             return self._halt(True)
@@ -538,7 +537,7 @@ class LocoServoPlugin:
         with self._lock:
             if self._running or self._mode_switching:
                 return {"state": "error", "command_sent": False,
-                        "error": "请先停止 navi 和 loco_servo，再切换模式并重新启动项目。"}
+                        "error": "请先停止 navi 导航并执行 stop_stream，再切换模式并重新启动项目。"}
             self._mode_switching = True
         try:
             result = walking_mode.dispatch("walking_mode", {"walking_model": model})

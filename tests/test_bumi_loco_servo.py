@@ -355,6 +355,101 @@ def test_stop_returns_idle_after_tearing_down_the_stream():
     assert card._info()["state"] == "idle"
 
 
+@pytest.mark.parametrize("model, full_scale, metric_vx, normalised_vx", [
+    ("whole_body", 0.5, 0.45, 0.9),
+    ("lower_body", 0.55, 0.25, 0.25 / 0.55),
+])
+def test_canvas_stop_stream_allows_mode_change_and_restart_with_new_calibration(
+        monkeypatch, model, full_scale, metric_vx, normalised_vx):
+    high_ctrl, loco = FakeHighCtrl(), FakeLoco()
+    profile = {**loco_servo.DEFAULTS, "full_scale_vx_mps": 0.5,
+               "min_vx_mps": 0.45, "full_scale_wz_rads": 1.24,
+               "min_wz_rads": 0.5, "min_wz_moving_rads": 0.38}
+    card = _card(high_ctrl=high_ctrl, loco=loco, whole_body_calibration=profile)
+
+    def switch(_action, args):
+        high_ctrl.mode = 3 if args["walking_model"] == "whole_body" else 2
+        return {"state": "completed", "mode_verified": True}
+
+    loco._walking_mode = SimpleNamespace(dispatch=switch)
+    card._executor = object()
+    opened, destroyed = [], []
+
+    def open_node(_topic):
+        node = object()
+        opened.append(node)
+        return node
+
+    monkeypatch.setattr(card, "_open", open_node)
+    monkeypatch.setattr(card, "_destroy_node", destroyed.append)
+    previous = "lower_body" if model == "whole_body" else "whole_body"
+    try:
+        card.dispatch("walking_mode", {"walking_model": previous})
+        assert card.dispatch("start", {"input_topic": "/nav/cmd"})["state"] == "running"
+        old_sink, old_thread = card._sink, card._repeat_thread
+        card._on_message(SimpleNamespace(data=json.dumps(
+            _command([card._calibration["min_vx_mps"], 0, 0, 0, 0, 0]))))
+        assert any(command[0] > 0 for command in loco.published)
+
+        assert card.dispatch("stop_stream", {}) == {"state": "idle"}
+        assert not old_thread.is_alive()
+        assert card._sink is None and card._sub_node is None
+        assert destroyed == [opened[0]]
+        assert loco.published[-1] == (0, 0, 0)
+
+        stopped_count = len(loco.published)
+        card._on_message(SimpleNamespace(data=json.dumps(
+            _command([metric_vx, 0, 0, 0, 0, 0], seq=2))))
+        assert card.dispatch("resume", {})["state"] == "idle"
+        assert len(loco.published) == stopped_count
+
+        assert card.dispatch("walking_mode", {"walking_model": model})["state"] == "completed"
+        descriptor = card.dispatch("info", {})["control_interface"]
+        assert descriptor["walking_model"] == model
+        assert descriptor["calibration"]["full_scale_vx_mps"] == full_scale
+        assert card._sink is None  # switching never resumes the old stream
+
+        restarted = card.dispatch("start", {"input_topic": "/nav/cmd"})
+        assert restarted["control_interface"] == descriptor
+        assert card._sink is not old_sink and card._sink.descriptor is card._descriptor
+        card._on_message(SimpleNamespace(data=json.dumps(
+            _command([metric_vx, 0, 0, 0, 0, 0]))))
+        assert card._info()["applied"] == 1
+        assert loco.published[-1][0] == pytest.approx(normalised_vx, abs=1e-6)
+    finally:
+        card.dispatch("stop", {})
+    assert destroyed == opened
+
+
+def test_canvas_stop_stream_cancels_inflight_mode_change():
+    high_ctrl, loco = FakeHighCtrl(), FakeLoco()
+    card = _card(high_ctrl=high_ctrl, loco=loco,
+                 whole_body_calibration=loco_servo.DEFAULTS)
+    entered, cancelled = threading.Event(), threading.Event()
+
+    def switch(_action, _args):
+        entered.set()
+        assert cancelled.wait(2)
+        return {"state": "error", "code": "cancelled", "mode_verified": False}
+
+    loco._walking_mode = SimpleNamespace(dispatch=switch)
+    loco._stop_move = cancelled.set
+    results = []
+    worker = threading.Thread(target=lambda: results.append(
+        card.dispatch("walking_mode", {"walking_model": "whole_body"})))
+    worker.start()
+    try:
+        assert entered.wait(2)
+        assert card.dispatch("stop_stream", {}) == {"state": "idle"}
+    finally:
+        cancelled.set()
+        worker.join(2)
+    assert not worker.is_alive()
+    assert results[0]["code"] == "cancelled"
+    assert card._info()["walking_model"] == "lower_body"
+    assert card._info()["state"] == "idle"
+
+
 # ── holding is an action, and it is a repeated one ───────────────────────────
 
 def test_hold_commands_zero_rather_than_doing_nothing():
@@ -690,7 +785,8 @@ def test_resume_refuses_while_explicit_loco_move_owns_the_chassis():
     assert card._explicit_velocity_owner is True
 
 
-def test_stop_cancels_a_start_blocked_while_opening():
+@pytest.mark.parametrize("action", ["stop", "stop_stream"])
+def test_stop_cancels_a_start_blocked_while_opening(action):
     """A late open must not create a publisher after stop reports idle."""
     class Executor:
         def remove_node(self, node):
@@ -719,7 +815,7 @@ def test_stop_cancels_a_start_blocked_while_opening():
         target=lambda: result.append(card.dispatch("start", {"input_topic": "/nav/cmd"})))
     worker.start()
     assert opened.wait(timeout=1)
-    assert card.dispatch("stop", {}) == {"state": "idle"}
+    assert card.dispatch(action, {}) == {"state": "idle"}
     release.set()
     worker.join(timeout=1)
 
@@ -804,7 +900,9 @@ def test_the_card_declares_a_control_velocity_input():
 def test_start_and_stop_are_not_offered_to_the_llm():
     """`start` needs an input topic the model does not have, so a model that
     stopped this card could not start it again."""
-    params = _card().get_tool()["inputSchema"]["x-action-params"]
+    schema = _card().get_tool()["inputSchema"]
+    assert "stop_stream" in schema["properties"]["action"]["enum"]
+    params = schema["x-action-params"]
     assert set(params) == {"pause", "resume"}
 
 
