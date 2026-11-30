@@ -37,6 +37,9 @@ Core 的 `info` 仅返回本地快照，不阻塞服务发现；首次连接可�
 
 运控和姿态数据分别检查 0.5 秒新鲜度，并在输出时重新计算年龄。
 数据过期后清空当前模式／朝向判断，所有相关动作条件变为不可提交，旧样本不会一直显示就绪。
+仅姿态过期时，依赖姿态的 36 个动作不可提交；`reset` 沿用动作卡的独立条件，
+仍可在新鲜运控数据、适用模式和所需服务均满足时显示可提交。运控过期或整帧缓存过期时，
+包括 `reset` 在内的全部条件关闭。`reset` 不表示物理动作已完成，也不是急停。
 消费者还须检查 `timestamp_ms`，避免在整个 driver 停止后使用最后一帧。
 `action_readiness` 复用动作卡的前置逻辑；状态观察的 `assessment.rpc_verified=false`，
 只表示根据实时遥测可以提出请求，动作卡实际执行前仍查询 RPC、核对实时模式和状态，
@@ -121,6 +124,16 @@ Core 自动轮询的系统动作 `info` 立即返回缓存及其年龄，不反�
 ```bash
 PYTHONPATH=. python3 -m unittest discover -s primebot/q1/tests -p test_preset_postures.py -v
 ```
+
+`motion_state` 的本地回归测试不需要 ROS、DDS 服务或机器人连接，直接运行：
+
+```bash
+python3 primebot/q1/tests/test_motion_state.py -v
+```
+
+测试使用构造的工作进程快照，覆盖新鲜数据、各来源缺失／过期／未来时间戳、
+缓存重新计龄、服务可用性、动作卡停用／繁忙、地面恢复条件，以及卡片的只读调用和发布生命周期。
+ROS 边界使用本地替身，测试不创建真实 DDS 节点，也不发送 RPC 或运动指令。
 
 在已加载 `/opt/ros/humble/setup.bash` 和 `/q1_ws/install/setup.bash` 的 ARM64
 Q1 镜像内，挂载仓库到 `/repo` 后执行：
