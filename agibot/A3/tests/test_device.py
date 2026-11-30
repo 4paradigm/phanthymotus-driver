@@ -1937,6 +1937,37 @@ class RpcDispatchTests(unittest.TestCase):
         self.transport.responses["MappingService/GetStoredMapNames"] = {"header": {"code": "1"}}
         self.assertIsNone(spatial.dispatch("current_map", {})["data"]["map_name"])
 
+    def test_controlled_spatial_list_maps_starts_with_names_and_omits_vendor_metadata(self):
+        spatial = find_plugin(self.plugins, "controlled_spatial")
+        self.transport.responses["MappingService/GetStoredMapNames"] = {
+            "header": {"code": "0", "msg": "Success"},
+            "data": {"map_lists": [
+                {"map_id": "3", "map_name": "展厅", "map_uuid": "unused", "map_index": 8},
+                {"map_id": "4", "map_name": "仓库", "metadata": "x" * 9000},
+            ]},
+        }
+        result = spatial.dispatch("list_maps", {})
+        self.assertEqual(next(iter(result)), "map_names")
+        self.assertEqual(result, {
+            "map_names": ["展厅", "仓库"],
+            "data": {"map_lists": [{"map_id": "3", "map_name": "展厅"},
+                                   {"map_id": "4", "map_name": "仓库"}]},
+        })
+
+    def test_controlled_spatial_list_tags_starts_with_names_and_omits_poses(self):
+        spatial = self._localized_spatial(3)
+        self.transport.responses["LocalizationService/GetTopoMsgs"] = {"data": {"points": [
+            {"point_id": 1, "name": "原生入口", "pose": {"position": {"x": 1, "y": 2}}},
+        ]}}
+        with tempfile.TemporaryDirectory() as folder:
+            spatial.waypoint_db = Path(folder) / "waypoints.sqlite3"
+            spatial.dispatch("tag_place", {"waypoint_name": "自录入口"})
+            result = spatial.dispatch("list_tags", {})
+        self.assertEqual(next(iter(result)), "tag_names")
+        self.assertEqual(result, {"tag_names": ["原生入口", "自录入口"], "map_id": 3,
+                                  "map_name": None,
+                                  "native_points": [{"name": "原生入口", "point_id": 1}]})
+
     def test_controlled_spatial_lists_waypoints(self):
         bundle = DriverBundle(self.plugins)
         pose = {"position": {"x": 11.6, "y": -2.45, "z": 0}}
@@ -2148,7 +2179,7 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(set(actions), {
             "start_mapping", "stop_mapping", "list_maps", "current_map", "rename_map",
             "load_map", "delete_map", "tag_place", "list_tags", "untag_place",
-            "update_waypoint", "rename_waypoint", "navigate_to_tag", "navigate_to_pose",
+            "update_tag", "navigate_to_tag", "navigate_to_pose",
             "navi_to_goal", "stop_nav", "get_pose",
         })
         self.assertEqual(actions["stop_mapping"]["required"], ["map_name"])
@@ -2694,12 +2725,13 @@ class RpcDispatchTests(unittest.TestCase):
                 db.execute("CREATE TABLE waypoints (map_id TEXT, name TEXT, pose TEXT, PRIMARY KEY(map_id, name))")
                 db.execute("INSERT INTO waypoints VALUES ('3', '旧入口', '{}')")
             original, = spatial.dispatch("list_waypoints", {})["waypoints"]
-            renamed = spatial.dispatch("rename_waypoint", {"waypoint_name": "旧入口", "new_name": "新入口"})
+            with self.assertRaisesRegex(ValueError, "unknown action"):
+                spatial.dispatch("rename_waypoint", {"waypoint_name": "旧入口", "new_name": "新入口"})
             self.nodes.wait_for_localization.return_value = {"position": {"x": 2, "y": 1}, "angle": 0}
-            updated = spatial.dispatch("update_waypoint", {"waypoint_name": "新入口"})
+            updated = spatial.dispatch("update_tag", {"waypoint_name": "旧入口"})
             self.assertEqual(updated["pose"], self.nodes.wait_for_localization.return_value)
-            deleted = spatial.dispatch("delete_waypoint", {"waypoint_name": "新入口"})
-            for result in (renamed, updated, deleted):
+            deleted = spatial.dispatch("untag_place", {"waypoint_name": "旧入口"})
+            for result in (updated, deleted):
                 self.assertEqual(result["waypoint_id"], original["waypoint_id"])
             self.assertEqual(spatial.dispatch("list_waypoints", {})["waypoints"], [])
 

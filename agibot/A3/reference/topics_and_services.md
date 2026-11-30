@@ -162,10 +162,10 @@ fragment. This host Jazzy process joins the vendor Discovery Servers on domain
 232. The two service variables configure it at runtime and add no image layers
 or packages. Its messages retain the original frame and timestamp.
 
-`list_tags` returns native and recorded points for the selected map. Recorded
-points have `source: recorded`, `point_id: null`, a persistent `waypoint_id`,
-and a saved map-frame pose. Use `rename_waypoint`, `update_waypoint`, or
-`untag_place` to maintain recorded points by name. They
+`list_maps` starts with `map_names`, followed by map names and IDs.
+`list_tags` starts with `tag_names` for all native and recorded points on the
+selected map, followed by the map and the IDs of native points. Use
+`update_tag` or `untag_place` to maintain recorded points by name. They
 persist in `/opt/phanthy-motus/data/a3/waypoints.sqlite3` on the mounted host data
 directory. Use `navi_to_goal` with `target_id` for a native topology point, or
 `navigate_to_tag` with `waypoint_name` for a native or recorded point.

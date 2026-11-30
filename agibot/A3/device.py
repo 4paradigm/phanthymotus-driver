@@ -4103,7 +4103,6 @@ class ControlledSpatialPlugin:
         "set_current_map": (["map_id", "map_name"], "切换当前工作地图，切换后需重定位"),
         "list_waypoints": (["map_id", "map_name"], "查询地图点位和已记录的位置（未指定地图时用当前工作地图）"),
         "tag_place": (["waypoint_name"], "将机器人当前地图位姿保存为命名点位"),
-        "rename_waypoint": (["map_id", "map_name", "waypoint_name", "new_name"], "重命名已记录点位"),
         "update_waypoint": (["waypoint_name"], "用当前地图位姿更新已记录点位"),
         "delete_waypoint": (["map_id", "map_name", "waypoint_name"], "删除已记录点位"),
         "rename_map": (["map_id", "map_name", "old_name", "new_name"], "重命名地图"),
@@ -4139,6 +4138,7 @@ class ControlledSpatialPlugin:
     PUBLIC_ALIASES = {
         "stop_mapping": "stop_save",
         "list_tags": "list_waypoints",
+        "update_tag": "update_waypoint",
         "untag_place": "delete_waypoint",
         "navigate_to_tag": "navi_to_waypoint",
         "navigate_to_pose": "navi_to_pose",
@@ -4149,7 +4149,7 @@ class ControlledSpatialPlugin:
     PUBLIC_ACTIONS = (
         "start_mapping", "stop_mapping", "list_maps", "current_map", "rename_map",
         "load_map", "delete_map", "tag_place", "list_tags", "untag_place",
-        "update_waypoint", "rename_waypoint", "navigate_to_tag", "navigate_to_pose",
+        "update_tag", "navigate_to_tag", "navigate_to_pose",
         "navi_to_goal", "stop_nav", "get_pose",
     )
 
@@ -4175,7 +4175,7 @@ class ControlledSpatialPlugin:
             "map_name": {"type": "string", "description": "保存时为新地图名称，选图时与 map_id 二选一，名称区分大小写"},
             "map_id": {"type": "integer", "description": "地图 ID，与 map_name 二选一，导航时需与重定位地图一致"},
             "old_name": {"type": "string", "description": "地图旧名称"},
-            "new_name": {"type": "string", "description": "地图或记录点位的新名称"},
+            "new_name": {"type": "string", "description": "地图新名称"},
             "target_id": {"type": "integer", "description": "目标点 id（地图点位）"},
             "waypoint_name": {"type": "string", "description": "点位完整名称（由 list_tags 查询）"},
             "x": {"type": "number", "description": "目标/重定位位姿 x（m）"},
@@ -4434,11 +4434,10 @@ class ControlledSpatialPlugin:
                    "WHERE NOT EXISTS (SELECT 1 FROM waypoint_ids WHERE "
                    "waypoint_ids.map_id = waypoints.map_id AND waypoint_ids.name = waypoints.name)")
 
-    def _write_waypoint(self, action, name, map_id, new_name=None):
-        if action in ("tag_place", "rename_waypoint"):
-            candidate = new_name if action == "rename_waypoint" else name
-            _require(not any(point["name"] == candidate for point in self._native_waypoints(map_id)),
-                     f"地图 {map_id} 已有同名点位 {candidate!r}")
+    def _write_waypoint(self, action, name, map_id):
+        if action == "tag_place":
+            _require(not any(point["name"] == name for point in self._native_waypoints(map_id)),
+                     f"地图 {map_id} 已有同名点位 {name!r}")
         pose = None
         if action in ("tag_place", "update_waypoint"):
             pose = self._localized_pose(map_id)
@@ -4456,27 +4455,17 @@ class ControlledSpatialPlugin:
                 db.execute("INSERT INTO waypoint_ids (map_id, name, waypoint_id) VALUES (?, ?, ?)",
                            (*key, waypoint_id))
             else:
-                row = db.execute("SELECT i.waypoint_id, w.pose FROM waypoints w "
+                row = db.execute("SELECT i.waypoint_id FROM waypoints w "
                                  "JOIN waypoint_ids i USING (map_id, name) WHERE w.map_id = ? AND w.name = ?",
                                  key).fetchone()
                 _require(row is not None, f"地图 {map_id} 没有已记录点位 {name!r}")
-                waypoint_id, saved_pose = row
+                waypoint_id, = row
                 if action == "delete_waypoint":
                     db.execute("DELETE FROM waypoints WHERE map_id = ? AND name = ?", key)
                     db.execute("DELETE FROM waypoint_ids WHERE map_id = ? AND name = ?", key)
                     return {"map_id": map_id, "name": name, "waypoint_id": waypoint_id, "deleted": True}
-                if action == "rename_waypoint":
-                    try:
-                        db.execute("UPDATE waypoints SET name = ? WHERE map_id = ? AND name = ?",
-                                   (new_name, *key))
-                        db.execute("UPDATE waypoint_ids SET name = ? WHERE map_id = ? AND name = ?",
-                                   (new_name, *key))
-                    except sqlite3.IntegrityError as exc:
-                        raise ValueError(f"地图 {map_id} 已有同名点位 {new_name!r}") from exc
-                    name, pose = new_name, json.loads(saved_pose)
-                if action == "update_waypoint":
-                    db.execute("UPDATE waypoints SET pose = ? WHERE map_id = ? AND name = ?",
-                               (json.dumps(pose), *key))
+                db.execute("UPDATE waypoints SET pose = ? WHERE map_id = ? AND name = ?",
+                           (json.dumps(pose), *key))
         return {"map_id": map_id, "name": name, "waypoint_id": waypoint_id,
                 "source": "recorded", "pose": pose}
 
@@ -4699,7 +4688,10 @@ class ControlledSpatialPlugin:
                       "start_relocalization", "stop_relocalization"):
             return self._dispatch_relocalization(action, args)
         if action == "list_maps":
-            return jsonable(self.nodes.rpc.get_stored_map_names())
+            maps = [{"map_name": entry.get("map_name"), "map_id": entry.get("map_id")}
+                    for entry in self._stored_maps() if isinstance(entry, dict)]
+            return {"map_names": [entry["map_name"] for entry in maps if entry["map_name"]],
+                    "data": {"map_lists": maps}}
         if action == "current_map":
             return self._map_response(self.nodes.rpc.get_current_working_map())
         if action == "relocalization_state":
@@ -4716,13 +4708,19 @@ class ControlledSpatialPlugin:
                     result = {"state": "ready", "map_id": map_id, "pose": pose}
             return self._with_map_name(result)
         if action == "list_waypoints":
-            return self._with_map_name(self._list_waypoints(self._map_id(args)))
-        if action in ("tag_place", "update_waypoint", "rename_waypoint", "delete_waypoint"):
+            result = self._with_map_name(self._list_waypoints(self._map_id(args)))
+            if requested_action == "list_tags":
+                points = result["waypoints"]
+                return {"tag_names": [point["name"] for point in points],
+                        "map_id": result["map_id"], "map_name": result["map_name"],
+                        "native_points": [{"name": point["name"], "point_id": point["point_id"]}
+                                          for point in points if point["point_id"] is not None]}
+            return result
+        if action in ("tag_place", "update_waypoint", "delete_waypoint"):
             name = self._name(args, "waypoint_name")
-            new_name = self._name(args, "new_name") if action == "rename_waypoint" else None
             with self._nav_lock:
                 map_id = self._current_map_id() if action in ("tag_place", "update_waypoint") else self._map_id(args)
-                result = self._write_waypoint(action, name, map_id, new_name)
+                result = self._write_waypoint(action, name, map_id)
             return self._with_map_name(result)
         if action == "rename_map":
             new_name = self._name(args, "new_name")
