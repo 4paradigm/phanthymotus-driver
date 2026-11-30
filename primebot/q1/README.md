@@ -132,7 +132,10 @@ PYTHONPATH=/work AGENT_CORE_URL=https://localhost:15678 python3 primebot/q1/depl
 当前机身固件的 `GetMcAction` 没有填充切换就绪字段：驱动使用
 `/aima/mc/common/state` 中不超过 0.5 秒、且与 RPC 模式及状态一致的数据，
 并保留 `rpc_switch_ready` 与 `switch_ready_source` 便于诊断。
-没有新鲜状态时不会把 false 改为 true；上述站立动作遇到摔倒、被提起、移动中或状态不一致均拒绝。
+无论 RPC 自身的 `switch_ready` 是否为 true，都必须取得不超过 0.5 秒且与 RPC 一致的原生状态。
+站立互动、舞蹈和复位要求 `is_fallen/is_lifted/is_moving` 三项明确为 false；
+缺失、未知、过期、时间戳在未来或查询不一致均不能授权，也不会显示 ready。
+等待姿态数据会计入原生状态年龄，模式切换后及最终发送前再次检查，避免把等待前的样本当作仍然新鲜。
 构建补充的消息定义及固件兼容性见 [motion_msgs](motion_msgs/README.md)。
 上肢动作通过 `SetMcPresetMotion` 执行（16 个 Q1 枚举）；全身动作通过
 `SetMcMotion` 执行（16 个官方公开名称）。下发前分别确认进入
@@ -253,13 +256,39 @@ nav_msgs、sensor_msgs、Fast DDS，但不含 Q1 `aimdk_msgs`，因此仍需下�
 | 只读调试镜像 `d8536160` 相对其 bot 基础镜像 `release.261130.7fcb9a5` 的增量 | 56,419 字节（约 55.10 KiB） |
 
 以上为 `docker image inspect` 的 `Size` 差值，不是镜像仓库压缩传输量或独占磁盘占用。
-完整驱动的增量包括厂商消息源码、生成接口和驱动文件；调试增量仅覆盖／增加 Python 与 YAML，
+上述旧单阶段完整驱动的增量包括厂商消息源码、生成接口和驱动文件；历史调试增量仅覆盖／增加 Python 与 YAML，
 不安装新包。`service.yml` 和 `driver.yaml` 负责部署及发现，不引入系统包。
 
 - **Apple 芯片 Mac**使用 Docker Desktop。启动命令同时管理宿主机的 DDS 转发、容器内的 UDP 转发和 driver。见 [Mac 有线联调说明](tests/mac/README.md)。
 - **Linux ARM64** 上，Core 和 Q1 driver 都使用主机网络，driver 直接通过 Q1 网段读取厂商 DDS。脚本默认读取主机的 `/opt/phanthy-motus/dds-local.xml`，并连接 `https://localhost:15678`。若本机 Core 使用 HTTP 或 XML 在其他位置，可运行 `start --core-url http://127.0.0.1:15678 --core-dds /实际路径/dds-local.xml`。团队的 Linux 部署流程也可继续使用原有 [部署配置](deploy/service.yml)。
 
 镜像编译启元 SDK 提交 `618d995d4362f981ab5945624f8be9343c2cb68b` 的 `aimdk_msgs` 包。构建从[启元开发者社区](https://dev.primebot.com/download)下载官方 v1.1.8.0 SDK，校验 ZIP 的 SHA-256，仅将 `aimdk_msgs` 放进编译工作空间。相同 ZIP 的镜像地址可用构建参数 `Q1_SDK_URL` 指定。colcon 和 rosidl 生成消息接口，`nav_msgs`、`sensor_msgs` 是厂商包声明的消息依赖，Fast DDS 和 PyYAML 分别用于通信与加载驱动配置。机器人读取进程在域 0 使用厂商 DDS 配置，Motus 侧在域 42 使用 Core 的 DDS 配置。Core 通过 `http://localhost:15748/mcp` 访问驱动。驱动沿用 X2 的 Motus 公共运行时。[启元消息源码](https://github.com/PrimebotTech/primebot-q1-sdk/tree/618d995d4362f981ab5945624f8be9343c2cb68b/aimdk_msgs) · [X2 驱动](../../agibot/AimDK_X2/main.py)
+
+### SDK 构建与运行层隔离
+
+Dockerfile 使用 `sdk-builder` 和最终运行层两个阶段。下载、校验、SDK 源码和 colcon／rosidl
+接口生成全部留在构建阶段，最终只复制 `/q1_ws/install`；最终镜像不包含 `/q1_ws/src`、
+`/q1_ws/build`、`/q1_ws/log` 或 SDK ZIP。生成接口使用普通安装而非符号链接安装，
+运行时保持同样的 `/q1_ws/install` 前缀，不依赖被移除的源码目录。
+
+两个阶段默认使用已经核实的 Linux ARM64 基础镜像：
+
+```text
+bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f
+```
+
+`deploy/q1.py build` 沿用 Dockerfile 的固定摘要，只有显式传入 `--base-image` 才覆盖。
+最终阶段仅检查运行依赖 PyYAML、nav_msgs、sensor_msgs 和 Fast DDS；缺少时才补装，
+不在运行阶段安装 curl、colcon 或 rosidl 生成器。默认基础本身已经包含这些运行依赖。
+
+该统一 ROS 基础镜像的已有层也包含 colcon／rosidl；本改动不会重建或替换公共基础，
+因此不声称最终镜像完全没有构建工具。分阶段隔离的是 Q1 构建工作空间及构建阶段新增包；
+对已有基础层执行卸载只会增加删除标记，不能回收下层镜像字节。
+
+既有计量基准为：固定基础 735,832,807 字节，旧单阶段 Q1 镜像
+`release.261130.484a6f8` 为 748,764,096 字节，增加 12,931,289 字节（约 12.33 MiB）。
+这些是 `docker image inspect` 的累计未压缩大小，不是下载量或独占磁盘占用，
+也不是本次分阶段镜像的实测结果。新构建的大小和安装产物可用性在相应 PR 的验证记录中核对。
 
 在已接入 Q1 的 Linux ROS 环境加载启元工作空间后，可用下列命令核对原始 BMS 消息。
 

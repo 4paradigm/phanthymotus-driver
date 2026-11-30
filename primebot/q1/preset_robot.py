@@ -62,7 +62,7 @@ def reconcile_action(rpc, common, now):
         consistent = (rpc["value"], rpc["status"]) == (state["action"]["value"], state["action"]["status"])
         result.update(switch_ready=state["action"]["switch_ready"], switch_ready_source=MC_STATE,
                       state_consistent=consistent, native_fresh=True,
-                      telemetry_age_s=round(now - common[0], 3),
+                      telemetry_age_s=now - common[0],
                       is_fallen=state["is_fallen"], is_lifted=state["is_lifted"],
                       is_moving=state["is_moving"])
         if not consistent:
