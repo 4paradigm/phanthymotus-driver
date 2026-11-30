@@ -1,6 +1,11 @@
 # Phanthy 办公室场景（phanthy/office）
 
-办公室场景的设备驱动。目前包含前台访客贴打印。
+办公室场景的通用 MCP 驱动，提供两张独立的 actuator 卡片：
+`visitor_badge`（访客贴打印）和 `fanshi_message_send`（范式+群消息）。
+两者共用端口 15750，不依赖某一机型的控制 SDK。
+
+仅使用群发时，不需要填写前台电脑信息，也不会连接 SSH。
+群发的配置、调用和部署方法见下方「范式+群消息」。
 
 机器人查询当天还没入场的访客，并在前台打印机上打印访客贴。
 
@@ -17,7 +22,7 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 
 ## 卡片
 
-一张 `visitor_badge` 卡片（actuator），端口 15750。
+`visitor_badge` 卡片（actuator），与群发卡共用 Office 驱动端口 15750。
 
 | 动作 | 用途 |
 |---|---|
@@ -68,6 +73,7 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 | 文件 | 运行在 | 作用 |
 |---|---|---|
 | `device.py` | 机器人 | MCP 卡片、异步打印和 ACP 回报 |
+| `fanshi_message_send.py` | 机器人 | 通用范式+群消息、图片校验、发送结果和 ACP 回报 |
 | `frontdesk.py` | 机器人 | SSH/SCP（密码走 `SSH_ASKPASS`，主机指纹固定在数据卷里） |
 | `windows/install.ps1` | 前台电脑 | 校验依赖、装 Python/Playwright、注册桌面会话里的计划任务、写入版本号 |
 | `windows/run_job.ps1` | 前台电脑 | SSH 调用入口：把任务交给桌面会话里的 worker 并取回结果 |
@@ -76,3 +82,106 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 | `windows/deps.txt` | 构建时 | Windows 依赖清单（sha256 固定），构建镜像时下载 |
 
 前台电脑上的日志在 `C:\ProgramData\VisitorBadge\app\data\worker.log`。
+
+## 范式+群消息
+
+`fanshi_message_send` 向配置好的单个范式+群发送文字、PNG/JPEG 图片，
+并可 @ 一位群成员。实现只使用 Python 标准库和 HTTPS，不调用 ROS 或机型 SDK。
+该功能是 Office 驱动提供的 actuator，不是 Agent Core 内置 Channel。
+
+### 首次部署和配置
+
+1. 在目标机器人的 Agent Core「部署」页面安装包含本改动的 **Phanthy Office** 驱动版本。
+   已部署旧版 Office 的机器人需升级镜像；它的 MCP 地址仍是 `http://localhost:15750/mcp`。
+   容器名仍是 `embodied-phanthy-office`，服务名仍是 `phanthy-office`。
+2. 在画布添加驱动提供的 `fanshi_message_send`，保存以下两项配置。
+3. 启动画布项目，再执行 `send`。保存配置、启动和停止都不会发测试消息。
+
+| 配置 | 内容 |
+|---|---|
+| `webhook_url` | 范式+群机器人完整 HTTPS Webhook；作为密钥保存，不写入代码或提交到 Git |
+| `group_id` | 目标群正整数 ID，不能用群名、用户名代替，禁止空值和多群列表 |
+
+配置变更后重新启动卡片。`scope: shared` 表示同一 Agent Core 的共享配置，
+不代表自动把密钥分发到其他机器人。要让多台机器人使用，每台都须加载 Office 驱动，
+并由配置管理系统分发设置或分别保存一次；之后每次只需提供消息内容。
+
+也可在本机 `config.yaml` 的 `plugins.fanshi_message_send` 提供配置作为手动运行时的默认值，
+构造插件不会自动启用发送，仍需 `start`。画布设置可以覆盖该值。
+仓库中的 YAML 保留空值，不包含真实 Webhook。
+
+### 调用
+
+| 动作 | 参数 | 含义 |
+|---|---|---|
+| `send` | `text`、`image_path` 至少一个；可选 `at_userid` | 发群消息，返回 `queued` 和 `action_id` |
+| `result` | `action_id` | 查询进度及最终结果；仅保留当前进程最近 32 条记录 |
+| `config` | `webhook_url`、`group_id` | 保存并校验配置，不向平台发请求 |
+| `start` / `stop` / `info` | 无 | 启用、停用、查询配置及运行状态 |
+
+文字示例：
+
+```json
+{"action": "send", "text": "【巡检报告】二层走廊已检查，无异常。"}
+```
+
+图文示例（路径须替换为本次实际拍照或上传返回的路径）：
+
+```json
+{"action": "send", "text": "【巡检报告】发现杂物，请处理。", "image_path": "/opt/phanthy-motus/data/images/photo.jpg"}
+```
+
+```json
+{"action": "result", "action_id": "替换为send返回的action_id"}
+```
+
+`at_userid` 只用于群内 @，不是私聊。本功能不需要 CorpID、CorpSecret 或 AgentID。
+`send` 中的其他目标字段不会覆盖已保存的目的群。
+
+### 图片和结果
+
+- 图片选择器标注 `uploadTo: mcp`，通过 Office 的 `POST /file/upload` 上传，
+  返回的路径属于 Office 容器，可直接用于 `image_path`。
+- 拍照工具产出的文件需要在 Office 能读取的共享目录：
+  `/opt/phanthy-motus/data/images`；已有 `/work/resource/images/` 路径映射到该目录。
+  其他容器的私有 `/tmp` 文件须上传/转存后再发送，不能仅凭同名路径读取。
+- 文件必须为 PNG/JPEG、具有对应文件头，且 Base64 长度小于 1,000,000 字节。
+  超限请先缩小图片；不在本驱动内自动修改照片。
+- 同时传文字和图片时，先发文字（含可选 @），再发图片，共两条消息，
+  共用一个 `action_id`。前一条失败或结果不明时不会继续后一条。
+- `queued` / `sending` 不是成功。`accepted` 表示平台接受且未报告失败群，
+  最终到达和图片展示仍以群内为准；`partial` 表示只成功了一部分；
+  `unknown` 表示超时、网络异常或无法确认的平台结果，先核对群聊，禁止自动重发。
+  每部分结果位于 `parts`，群投递错误码位于该部分的 `failed_groups`。
+- 同时只处理一组消息，本进程限制每分钟 30 个请求（图文占两次）。
+  多机器人共用 Webhook 时，平台合计限额仍由平台执行，本地计数不跨机器人共享。
+- 通过 ACP 回报完成结果；回调失败仍可用 `result` 查询。
+  停止或改配置会取消尚未提交的部分，已提交消息不能撤回。
+
+### 跨机型使用和迁移
+
+各机器人保留原有硬件驱动，同时部署同一份 Office 驱动即可调用该卡。
+代码不绑定天轶、A3 或 Q5，但镜像仍需匹配主机架构；仓库当前 Docker 构建目标为 ARM64。
+图片能否跨容器读取取决于对应拍照工具的存储路径及数据卷，需在目标机上验证。
+
+从天轶旧 `fanshi_group_send` 迁移时，在画布添加 Office 的 `fanshi_message_send`，
+迁移 Webhook 和群 ID，更新技能内的工具名称，再停用旧发送节点以避免重复发送。
+`send(text, image_path, at_userid)` 和 `result(action_id)` 保持对应语义。
+不删除旧驱动实现，其他仍使用它的项目不受此次补丁影响。
+若正在试用旧的同名 Channel 实现，需确认画布绑定的是 Office 提供的工具，
+并停用旧实现的发送流程；如工具名存在注册冲突，先由维护者停用旧 Channel 注册。
+历史 `action_id` 不迁移，新进程无法查询旧进程记录。
+
+### 开发验证
+
+在仓库根目录执行：
+
+```bash
+python3 -m unittest discover -s tests -p 'test_office_fanshi_message_send.py' -v
+python3 -m pytest tests/test_office_fanshi_message_send.py tests/test_phanthy_office.py -q
+python3 -m pytest tests/test_dockerfile_copies.py -k office -q
+```
+
+测试使用模拟 Webhook/ACP 和本机 HTTP 服务，不向真实范式+群发送消息。
+实际群文字、图片展示和不同机器人部署仍需联调验证。
+群机器人协议参考：[范式+群机器人设置文档](https://www.qingzhouim.com/st0/robotSetDoc/index.html)。

@@ -1,0 +1,451 @@
+"""Offline regression tests. All Webhook and ACP calls are mocked."""
+import base64
+from contextlib import ExitStack
+import importlib.util
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+SPEC = importlib.util.spec_from_file_location(
+    "office_fanshi_under_test",
+    ROOT / "phanthy/office/fanshi_message_send.py")
+card = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(card)
+GOOD = (200, b'{"errcode":0,"errmsg":"ok","data":{"fail":{}}}')
+BAD_GROUP = (200, b'{"errcode":0,"data":{"fail":{"123456":40000}}}')
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jQioAAAAASUVORK5CYII=")
+
+
+class SplitSendTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.photo = Path(self.tmp.name) / "photo.png"
+        self.photo.write_bytes(PNG)
+        self.plugin = card.FanshiMessageSendPlugin({})
+        self.plugin._image_roots = (Path(self.tmp.name),)
+        self.config = {"webhook_url": "https://example.invalid/hook?token=TEST_ONLY",
+                       "group_id": "123456"}
+        self._patches = ExitStack()
+        self.addCleanup(self._patches.close)
+        self.post = self._patches.enter_context(patch.object(card, "_post_json", return_value=GOOD))
+        self.complete = self._patches.enter_context(patch.object(card, "_complete"))
+        self.printed = self._patches.enter_context(patch.object(card, "print", create=True))
+        self.plugin.dispatch("config", self.config)
+        self.plugin.dispatch("start", {})
+
+    def send(self, **args):
+        return self.plugin.dispatch("send", {"text": "test notice", **args})
+
+    def finish(self, queued):
+        self.assertEqual(queued["status"], "queued", queued)
+        self.plugin._worker_thread.join(3)
+        self.assertFalse(self.plugin._worker_thread.is_alive())
+        return self.plugin.dispatch("result", {"action_id": queued["action_id"]})
+
+    def pair(self, **args):
+        return self.send(image_path=str(self.photo), **args)
+
+    def types(self):
+        return [[item["type"] for item in call.args[1]["message"]["body"]]
+                for call in self.post.call_args_list]
+
+    def test_text_only_keeps_one_request(self):
+        result = self.finish(self.send())
+        self.assertEqual(self.types(), [["TEXT"]])
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(result["request_count"], 1)
+
+    def test_image_only_keeps_one_request_and_original_bytes(self):
+        result = self.finish(self.pair(text=""))
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(self.types(), [["IMAGE"]])
+        image = self.post.call_args.args[1]["message"]["body"][0]["content"]
+        self.assertEqual(base64.b64decode(image), PNG)
+
+    def test_pair_uses_two_requests_one_action_and_one_callback(self):
+        queued = self.pair(group_id=999, webhook_url="https://other.invalid")
+        result = self.finish(queued)
+        self.assertEqual(self.types(), [["TEXT"], ["IMAGE"]])
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(result["accepted_parts"], 2)
+        self.assertEqual(result["total_parts"], 2)
+        self.assertEqual(result["action_id"], queued["action_id"])
+        for call in self.post.call_args_list:
+            self.assertEqual(call.args[0], self.config["webhook_url"])
+            self.assertEqual(call.args[1]["message"]["header"]["toid"], [123456])
+        self.complete.assert_called_once_with(queued["action_id"], result)
+
+    def test_pair_mentions_member_only_once_with_text(self):
+        self.finish(self.pair(at_userid="manager"))
+        self.assertEqual(self.types(), [["TEXT", "AT"], ["IMAGE"]])
+        at = self.post.call_args_list[0].args[1]["message"]["body"][-1]
+        self.assertEqual(at, {"type": "AT", "atuserids": ["manager"], "atall": False})
+
+    def test_image_only_can_keep_its_mention(self):
+        self.finish(self.pair(text="", at_userid="manager"))
+        self.assertEqual(self.types(), [["IMAGE", "AT"]])
+
+    def test_invalid_image_prevents_even_text_submission(self):
+        self.photo.write_bytes(b"not an image")
+        self.assertEqual(self.pair()["status"], "failed")
+        self.post.assert_not_called()
+
+    def test_oversized_image_is_rejected_before_text(self):
+        self.photo.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 750000)
+        self.assertEqual(self.pair()["status"], "failed")
+        self.post.assert_not_called()
+
+    def test_first_failure_stops_image_and_retains_group_code(self):
+        self.post.return_value = BAD_GROUP
+        result = self.finish(self.pair())
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(self.post.call_count, 1)
+        self.assertEqual(result["parts"][0]["failed_groups"], {"123456": 40000})
+        self.assertEqual(result["parts"][1]["status"], "not_sent")
+        self.assertFalse(result["parts"][1]["attempted"])
+
+    def test_first_unknown_stops_image_without_retry(self):
+        self.post.side_effect = TimeoutError("TEST_ONLY")
+        result = self.finish(self.pair())
+        self.assertEqual(result["status"], "unknown")
+        self.assertEqual(self.post.call_count, 1)
+        self.assertEqual(result["parts"][1]["status"], "not_sent")
+        self.assertNotIn("TEST_ONLY", json.dumps(result))
+
+    def test_second_failure_reports_partial_without_retry(self):
+        self.post.side_effect = [GOOD, BAD_GROUP]
+        result = self.finish(self.pair())
+        self.assertEqual(result["status"], "partial")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["accepted_parts"], 1)
+        self.assertEqual([p["status"] for p in result["parts"]], ["accepted", "failed"])
+        self.assertEqual(result["parts"][1]["failed_groups"], {"123456": 40000})
+        self.assertEqual(self.post.call_count, 2)
+
+    def test_second_unknown_preserves_text_success_without_retry(self):
+        self.post.side_effect = [GOOD, TimeoutError("TEST_ONLY")]
+        result = self.finish(self.pair())
+        self.assertEqual(result["status"], "unknown")
+        self.assertEqual(result["parts"][0]["status"], "accepted")
+        self.assertEqual(result["parts"][1]["status"], "unknown")
+        self.assertEqual(result["accepted_parts"], 1)
+        self.assertEqual(self.post.call_count, 2)
+        self.assertNotIn("TEST_ONLY", json.dumps(result))
+
+    def test_stop_between_parts_prevents_image(self):
+        def stop_after_text(*args):
+            self.plugin.stop()
+            return GOOD
+        self.post.side_effect = stop_after_text
+        result = self.finish(self.pair())
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["parts"][1]["status"], "cancelled")
+        self.assertFalse(result["parts"][1]["attempted"])
+        self.assertEqual(self.post.call_count, 1)
+
+    def test_config_change_between_parts_prevents_new_target_submission(self):
+        def change_target(*args):
+            self.plugin.dispatch("config", {**self.config, "group_id": "789"})
+            self.plugin.dispatch("start", {})
+            return GOOD
+        self.post.side_effect = change_target
+        result = self.finish(self.pair())
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(self.post.call_count, 1)
+        self.assertFalse(result["parts"][1]["attempted"])
+
+    def test_stop_before_worker_prevents_submission(self):
+        with patch.object(card.threading.Thread, "start"):
+            queued = self.send()
+        generation = self.plugin._generation
+        self.plugin.stop()
+        self.plugin._worker(queued["action_id"], self.plugin._settings, generation, {})
+        self.post.assert_not_called()
+        result = self.plugin.dispatch("result", {"action_id": queued["action_id"]})
+        self.assertEqual(result["status"], "cancelled")
+
+    def test_busy_is_held_until_both_parts_finish(self):
+        entered, release = threading.Event(), threading.Event()
+        def wait_for_image(url, payload):
+            if payload["message"]["body"][0]["type"] == "IMAGE":
+                entered.set()
+                if not release.wait(3):
+                    raise TimeoutError()
+            return GOOD
+        self.post.side_effect = wait_for_image
+        queued = self.pair()
+        try:
+            self.assertTrue(entered.wait(2))
+            progress = self.plugin.dispatch("result", {"action_id": queued["action_id"]})
+            self.assertEqual(progress["status"], "sending")
+            self.assertEqual(progress["parts"][0]["status"], "accepted")
+            self.assertEqual(self.send()["status"], "failed")
+        finally:
+            release.set()
+        self.assertEqual(self.finish(queued)["status"], "accepted")
+        self.assertEqual(self.post.call_count, 2)
+
+    def test_pair_reserves_two_rate_slots(self):
+        self.plugin._recent.extend([time.monotonic()] * 28)
+        self.assertEqual(self.finish(self.pair())["status"], "accepted")
+        self.assertEqual(len(self.plugin._recent), 30)
+        self.assertEqual(self.send()["status"], "failed")
+        self.assertEqual(self.post.call_count, 2)
+
+    def test_pair_rejected_at_29_without_partial_send(self):
+        self.plugin._recent.extend([time.monotonic()] * 29)
+        self.assertEqual(self.pair()["status"], "failed")
+        self.post.assert_not_called()
+        self.assertEqual(self.finish(self.send())["status"], "accepted")
+
+    def test_expired_rate_slots_are_released(self):
+        self.plugin._recent.extend([time.monotonic() - 61] * 30)
+        self.assertEqual(self.finish(self.pair())["status"], "accepted")
+        self.assertEqual(len(self.plugin._recent), 2)
+
+    def test_callback_failure_preserves_queryable_result(self):
+        self.complete.side_effect = ValueError("TEST_ONLY")
+        result = self.finish(self.pair())
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(self.post.call_count, 2)
+        self.assertNotIn("TEST_ONLY", str(self.printed.call_args_list))
+
+    def test_results_are_deep_copied_and_contain_no_request_payload(self):
+        queued = self.pair()
+        result = self.finish(queued)
+        result["parts"][0]["status"] = "changed by caller"
+        stored = self.plugin.dispatch("result", {"action_id": queued["action_id"]})
+        self.assertEqual(stored["parts"][0]["status"], "accepted")
+        encoded = json.dumps(stored)
+        self.assertNotIn("TEST_ONLY", encoded)
+        self.assertNotIn(base64.b64encode(PNG).decode(), encoded)
+        self.assertNotIn("test notice", encoded)
+
+    def test_interpret_zero_does_not_hide_target_failure(self):
+        result = card._interpret(*BAD_GROUP)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["platform_code"], 0)
+        self.assertEqual(result["failed_groups"], {"123456": 40000})
+        self.assertTrue(result["has_group_failures"])
+
+    def test_interpret_does_not_echo_arbitrary_failure_text(self):
+        result = card._interpret(200, json.dumps({"errcode": 0, "data": {"fail": {
+            "123456": "https://example.invalid/?token=TEST_ONLY",
+            "https://example.invalid/?token=TEST_ONLY": 1}}}).encode())
+        self.assertNotIn("TEST_ONLY", json.dumps(result))
+        self.assertEqual(result["failed_groups"], {"123456": "detail_unavailable"})
+
+    def test_response_variants_and_unknown_cases(self):
+        for raw, expected in [
+            (b'{"errorcode":0}', "accepted"),
+            (b'{"errcode":0,"errorcode":-1}', "unknown"),
+            (b'{"errcode":false}', "unknown"),
+            (b'{"errcode":-1}', "failed"),
+            (b'<html/>', "unknown"),
+        ]:
+            with self.subTest(raw=raw):
+                self.assertEqual(card._interpret(200, raw)["status"], expected)
+
+    def test_schema_keeps_tool_name_and_calling_parameters(self):
+        tool = self.plugin.get_tool()
+        self.assertEqual(tool["name"], "fanshi_message_send")
+        self.assertEqual(tool["inputSchema"]["properties"]["action"]["enum"],
+                         ["send", "result", "config", "start", "stop", "info"])
+        self.assertEqual(tool["inputSchema"]["properties"]["image_path"]["uploadTo"], "mcp")
+        self.assertEqual(tool["inputSchema"]["x-completion"]["actions"], ["send"])
+        self.assertEqual(tool["inputSchema"]["x-action-params"]["config"]["params"],
+                         ["webhook_url", "group_id"])
+
+    def test_yaml_configuration_still_requires_explicit_start(self):
+        plugin = card.FanshiMessageSendPlugin(self.config)
+        plugin.start()
+        self.assertFalse(plugin.dispatch("send", {"text": "test"})["ok"])
+        self.assertTrue(plugin.dispatch("info", {})["configured"])
+        self.assertEqual(plugin.dispatch("start", {})["state"], "ready")
+        self.post.assert_not_called()
+
+    def test_bad_configuration_blocks_send_and_never_echoes_webhook(self):
+        bad_values = [
+            {"group_id": ""}, {"group_id": "0"}, {"group_id": True},
+            {"group_id": "123|456"}, {"group_id": "nickname"},
+            {"webhook_url": "http://example.invalid"},
+            {"webhook_url": "https://[bad"},
+            {"webhook_url": "https://example.invalid:bad/hook"},
+            {"webhook_url": "https://example.invalid:0/hook"},
+            {"webhook_url": "https://name:secret@example.invalid/hook"},
+            {"webhook_url": "https://example.invalid/a b"},
+        ]
+        for bad in bad_values:
+            with self.subTest(bad=bad):
+                self.plugin.dispatch("config", self.config)
+                self.plugin.dispatch("start", {})
+                reply = self.plugin.dispatch("config", {**self.config, **bad})
+                self.assertFalse(reply["ok"])
+                self.assertNotIn("TEST_ONLY", json.dumps(reply))
+                self.assertFalse(self.send()["ok"])
+        self.post.assert_not_called()
+
+    def test_image_path_cannot_escape_allowed_root(self):
+        with tempfile.TemporaryDirectory() as other:
+            outside = Path(other) / "outside.png"
+            outside.write_bytes(PNG)
+            link = Path(self.tmp.name) / "link.png"
+            link.symlink_to(outside)
+            for value in (str(outside), str(link), "relative.png"):
+                with self.subTest(value=value):
+                    self.assertFalse(self.send(image_path=value)["ok"])
+        self.post.assert_not_called()
+
+    def test_invalid_payload_does_not_submit(self):
+        for args in ({"text": " "}, {"text": False}, {"image_path": 0},
+                     {"at_userid": []}, {"text": None}):
+            with self.subTest(args=args):
+                self.assertFalse(self.send(**args)["ok"])
+        self.post.assert_not_called()
+
+    def test_restart_retains_config_but_does_not_send(self):
+        self.plugin.dispatch("stop", {})
+        self.assertFalse(self.send()["ok"])
+        self.plugin.dispatch("start", {})
+        self.post.assert_not_called()
+        self.assertEqual(self.finish(self.send())["status"], "accepted")
+
+
+def load_office():
+    """Load the real Office entry point without affecting other device imports."""
+    driver = ROOT / "phanthy" / "office"
+
+    def load(name, filename):
+        spec = importlib.util.spec_from_file_location(name, driver / filename)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    frontdesk = load("office_test_frontdesk", "frontdesk.py")
+    with patch.dict(sys.modules, {"frontdesk": frontdesk, "fanshi_message_send": card}):
+        device = load("office_test_device", "device.py")
+        with patch.dict(sys.modules, {"device": device}):
+            main = load("office_test_main", "main.py")
+    return main, device, frontdesk
+
+
+class OfficeIntegrationTests(unittest.TestCase):
+    def test_real_office_mcp_routes_both_cards_and_uploads_to_sender(self):
+        from common import file_intake
+        main, device, frontdesk = load_office()
+        bundle = main.DriverBundle(device.build_plugins({}))
+        sender = next(p for p in bundle.plugins if isinstance(p, card.FanshiMessageSendPlugin))
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            stack.enter_context(patch.object(file_intake, "DEFAULT_BASE_DIR", directory))
+            stack.enter_context(patch.object(file_intake, "access_token", return_value="local-test"))
+            sender._image_roots = (Path(directory),)
+            post = stack.enter_context(patch.object(card, "_post_json", return_value=GOOD))
+            complete = stack.enter_context(patch.object(card, "_complete"))
+            desk = stack.enter_context(patch.object(frontdesk.FrontDesk, "job",
+                                                    side_effect=AssertionError("unexpected SSH")))
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), main.make_office_handler(lambda: bundle))
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{httpd.server_port}"
+
+            def request(path, raw, ctype="application/json", token="local-test"):
+                req = Request(base + path, data=raw, headers={
+                    "Content-Type": ctype, "X-Access-Token": token}, method="POST")
+                try:
+                    response = urlopen(req, timeout=3)
+                except HTTPError as error:
+                    response = error
+                with response:
+                    return response.status, json.loads(response.read())
+
+            def rpc(method, params=None):
+                status, response = request("/mcp", json.dumps({
+                    "jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).encode())
+                self.assertEqual(status, 200)
+                self.assertNotIn("error", response)
+                return response["result"]
+
+            def call(action, **args):
+                result = rpc("tools/call", {"name": "fanshi_message_send",
+                                            "arguments": {"action": action, **args}})
+                return json.loads(result["content"][0]["text"])
+
+            try:
+                tools = rpc("tools/list")["tools"]
+                self.assertEqual({t["name"] for t in tools}, {"visitor_badge", "fanshi_message_send"})
+                self.assertFalse(call("start")["ok"])
+                config = {"webhook_url": "https://example.invalid/hook?token=TEST_ONLY", "group_id": "123456"}
+                self.assertTrue(call("config", **config)["ok"])
+                self.assertEqual(call("start")["state"], "ready")
+                post.assert_not_called()
+                boundary = "----office-test"
+                body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+                        'filename="photo.png"\r\nContent-Type: image/png\r\n\r\n').encode()
+                body += PNG + f"\r\n--{boundary}--\r\n".encode()
+                ctype = f"multipart/form-data; boundary={boundary}"
+                status, rejected = request("/file/upload", body, ctype, token="wrong")
+                self.assertEqual(status, 401)
+                self.assertFalse(rejected["ok"])
+                status, uploaded = request("/file/upload", body, ctype)
+                self.assertEqual(status, 200)
+                self.assertEqual(Path(uploaded["path"]).read_bytes(), PNG)
+                queued = call("send", text="hello", image_path=uploaded["path"])
+                self.assertEqual(queued["status"], "queued")
+                sender._worker_thread.join(3)
+                self.assertFalse(sender._worker_thread.is_alive())
+                result = call("result", action_id=queued["action_id"])
+                self.assertEqual(result["status"], "accepted")
+                self.assertEqual(post.call_count, 2)
+                complete.assert_called_once()
+                self.assertEqual(call("stop")["state"], "idle")
+                self.assertFalse(call("send", text="after stop")["ok"])
+                self.assertEqual(request("/missing", b"{}")[0], 404)
+                desk.assert_not_called()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(3)
+
+    def test_webhook_redirect_is_not_followed(self):
+        reached = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                reached.append(self.path)
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(307)
+                self.send_header("Location", "/other")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            status, _ = card._post_json(f"http://127.0.0.1:{httpd.server_port}/hook", {})
+            self.assertEqual(status, 307)
+            self.assertEqual(reached, ["/hook"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(3)
+
+
+if __name__ == "__main__":
+    unittest.main()
