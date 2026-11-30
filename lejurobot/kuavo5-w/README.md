@@ -1333,4 +1333,4 @@ ControlDataManager的基座位姿/速度；此前仅转发私有显示话题遗�
 `remote_return_stage`区分readiness、bridge_start、control_handoff和ready，
 `remote_return_error`保留失败阶段与异常类型。2026-11-30实际重启驱动容器后，
 未调用base_drive或其他补通操作，自动恢复使能开启、遥控ready、无活动任务及阻塞；
-本次重启后的摇杆实际响应仍待现场确认。离线849项测试通过、1项跳过。
+现场确认本次重启后遥控能移动、回中停止。离线849项测试通过、1项跳过。
