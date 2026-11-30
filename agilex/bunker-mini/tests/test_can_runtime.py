@@ -163,6 +163,50 @@ def test_odometry_window_preserves_receive_wall_timestamp():
                      [0.15, None, None, None, None, None])]
 
 
+def test_stop_motion_zero_is_never_overtaken_by_an_in_flight_velocity_frame():
+    """Race: TX tick has decided to send a velocity, stop_motion runs before
+    the frame is written. The zero must still be the last frame on the bus."""
+    import threading
+
+    can = BunkerCAN({}, "can1")
+    can._system_state = {"vehicle_state": protocol.VEHICLE_NORMAL,
+                         "control_mode": protocol.CONTROL_CAN, "error_flags": 0}
+    can._system_state_at = time.monotonic()
+    can._target = (0.3, 0.0)
+    can._target_deadline = time.monotonic() + 5
+    can._tx_active = True
+
+    on_bus = []
+    in_send = threading.Event()
+    release = threading.Event()
+
+    def send_motion(linear, angular):
+        if linear != 0.0:
+            in_send.set()            # TX tick is between decision and write
+            release.wait(2)
+        on_bus.append((linear, angular))
+
+    can._send_motion = send_motion
+
+    def tx_tick():
+        with can._motion_tx_lock:
+            can._transmit_tick()
+
+    tx = threading.Thread(target=tx_tick)
+    tx.start()
+    assert in_send.wait(2)
+    stopper = threading.Thread(target=can.stop_motion)
+    stopper.start()
+    stopper.join(0.2)
+    assert stopper.is_alive(), "stop_motion must wait for the in-flight TX tick"
+    release.set()
+    tx.join(2)
+    stopper.join(2)
+
+    assert on_bus == [(0.3, 0.0), (0.0, 0.0)]
+    assert can._target is None and not can._tx_active
+
+
 class FakeRxBus:
     """Yields queued frames, then stops the receive loop."""
 

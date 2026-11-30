@@ -882,6 +882,61 @@ def test_invalid_config_is_rejected_before_can(block):
     assert device.can.mode_requests == 0
 
 
+def test_stop_during_mode_negotiation_cancels_the_move():
+    """request_control_mode can take ~2 s; a stop arriving then must win."""
+    device = make_device()
+    negotiate = device.can.request_control_mode
+
+    def slow_negotiation(mode=1):
+        # A second move during negotiation is refused: the slot is reserved.
+        assert "busy" in move(device, x=1.0)["error"]
+        device.dispatch("stop_move", {"_tool_name": "loco_relative_move"})
+        return negotiate(mode)
+
+    device.can.request_control_mode = slow_negotiation
+    with patch("device._acp_notify") as notify:
+        result = move(device, x=1.0)
+    assert result["state"] == "cancelled"
+    assert device.can.targets == []
+    assert device._active_move_id is None and device._relative_worker is None
+    notify.assert_not_called()
+    # The slot is free again afterwards.
+    device.can.request_control_mode = negotiate
+    with patch("device.threading.Thread", DeferredThread):
+        assert move(device, x=1.0)["state"] == "moving"
+
+
+def test_base_drive_stop_during_mode_negotiation_cancels_the_move():
+    device = make_device()
+    negotiate = device.can.request_control_mode
+
+    def slow_negotiation(mode=1):
+        device.dispatch("stop", {"_tool_name": "base_drive"})
+        return negotiate(mode)
+
+    device.can.request_control_mode = slow_negotiation
+    result = device.dispatch("move", {"_tool_name": "base_drive", "vx": 0.1,
+                                      "duration_s": 1})
+    assert result["state"] == "cancelled"
+    assert device.can.targets == []
+    assert device._active_move_id is None and device._direct_until == 0.0
+
+
+def test_failed_mode_negotiation_releases_the_reservation():
+    device = make_device()
+
+    def refuse(mode=1):
+        raise RuntimeError("未收到 CAN 控制模式反馈；检查遥控器控制权后重试")
+
+    device.can.request_control_mode = refuse
+    with pytest.raises(RuntimeError):
+        move(device, x=1.0)
+    assert device._active_move_id is None and device._active_move_stop is None
+    with pytest.raises(RuntimeError):
+        device.dispatch("move", {"_tool_name": "base_drive", "vx": 0.1, "duration_s": 1})
+    assert device._active_move_id is None
+
+
 def test_acp_notify_posts_tool_name():
     bodies = []
 

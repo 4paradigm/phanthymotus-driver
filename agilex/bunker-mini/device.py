@@ -537,36 +537,74 @@ class BunkerMiniDevice:
             return {"error": f"{RELATIVE_TOOL} is faulted; call stop_move to confirm "
                              "the stop and clear the fault before moving again"}
         settings = _relative_settings(self.config)  # fails closed without wheel_track_m
-        self.can.request_control_mode(protocol.CONTROL_CAN)
-        self.can.validate_target(0.0, 0.0)
 
         action_id = f"bunker_relative_{uuid4().hex[:12]}"
-        stop_event = threading.Event()
-        with self._motion_lock:
-            if self._active_move_id is not None:
-                return {"error": "base is busy: a timed move or relative move is already running"}
-            if self._relative_faulted:
-                return {"error": f"{RELATIVE_TOOL} is faulted; call stop_move first"}
-            self.servo.pause_locked()
-            self.can.stop_motion()
-            self._active_move_id = action_id
-            self._active_move_stop = stop_event
+        stop_event, busy = self._reserve_move(
+            action_id, "base is busy: a timed move or relative move is already running",
+            refuse_if_faulted=True)
+        if stop_event is None:
+            return {"error": busy}
         try:
+            # Mode negotiation can take up to 2 s. The move is already
+            # registered, so a stop arriving now cancels it.
+            self.can.request_control_mode(protocol.CONTROL_CAN)
+            self.can.validate_target(0.0, 0.0)
+            if not self._commit_move(action_id, stop_event):
+                return {"state": "cancelled", "reason": "stopped before motion started"}
             worker = threading.Thread(target=self._run_relative,
                                       args=(action_id, stop_event, plan, settings),
                                       daemon=True, name="bunker-relative-move")
             self._relative_worker = worker
             worker.start()
         except Exception:
+            self._release_move(action_id)
             with self._motion_lock:
-                if self._active_move_id == action_id:
-                    self._active_move_id = None
-                    self._active_move_stop = None
-                self._relative_worker = None
+                if self._relative_worker is not None and not self._relative_worker.is_alive():
+                    self._relative_worker = None
             raise
         return {"state": "moving", "action_id": action_id, "control": "closed_loop",
                 "target": {"x": plan["x"], "angle_deg": plan["angle_deg"],
                            "direction": plan["direction"]}}
+
+    def _reserve_move(self, action_id: str, busy_message: str,
+                      refuse_if_faulted: bool = False):
+        """Register a move before any slow negotiation so stop can cancel it.
+
+        Returns (stop_event, None) or (None, error message). While reserved,
+        base_drive / loco_relative_move report busy and bunker_servo ignores
+        commands; no velocity target is set yet.
+        """
+        with self._motion_lock:
+            if self._active_move_id is not None:
+                return None, busy_message
+            if refuse_if_faulted and self._relative_faulted:
+                return None, f"{RELATIVE_TOOL} is faulted; call stop_move first"
+            stop_event = threading.Event()
+            self._active_move_id = action_id
+            self._active_move_stop = stop_event
+            return stop_event, None
+
+    def _commit_move(self, action_id: str, stop_event: threading.Event,
+                     duration: float | None = None) -> bool:
+        """Take over the base after negotiation; False if stopped meanwhile."""
+        with self._motion_lock:
+            if stop_event.is_set() or self._active_move_id != action_id:
+                if self._active_move_id == action_id:
+                    self._active_move_id = None
+                    self._active_move_stop = None
+                return False
+            self.servo.pause_locked()
+            self.can.stop_motion()
+            if duration is not None:
+                self._direct_until = time.monotonic() + duration
+            return True
+
+    def _release_move(self, action_id: str) -> None:
+        with self._motion_lock:
+            if self._active_move_id == action_id:
+                self._active_move_id = None
+                self._active_move_stop = None
+                self._direct_until = 0.0
 
     def _stop_relative(self, lifecycle: bool = False, confirm: bool = True) -> dict:
         """Stop the base. Any active move (relative or timed) is cancelled."""
@@ -911,25 +949,27 @@ class BunkerMiniDevice:
                 float(self.config.get("max_angular_deg_s", 60.0)))
             angular = BunkerCAN._limit(
                 math.radians(float(vyaw)), max_yaw_rad_s, "angular")
-            self.can.request_control_mode(protocol.CONTROL_CAN)
-            # Recheck live chassis state and configured bounds immediately
-            # before the target is registered, after mode negotiation.
-            linear, angular = self.can.validate_target(linear, angular)
             action_id = f"bunker_move_{uuid4().hex[:12]}"
-            stop_event = threading.Event()
-            with self._motion_lock:
-                if self._active_move_id is not None:
-                    return {"error": "a timed base move is already running"}
-                self.servo.pause_locked()
-                self.can.stop_motion()
-                self._direct_until = time.monotonic() + duration
-                self._active_move_id = action_id
-                self._active_move_stop = stop_event
-            worker = threading.Thread(
-                target=self._run_move,
-                args=(action_id, stop_event, linear, angular, duration),
-                daemon=True, name="bunker-timed-move")
-            worker.start()
+            stop_event, busy = self._reserve_move(action_id, "a timed base move is already running")
+            if stop_event is None:
+                return {"error": busy}
+            try:
+                # Registered before the (up to 2 s) mode negotiation so a stop
+                # arriving meanwhile cancels this move.
+                self.can.request_control_mode(protocol.CONTROL_CAN)
+                # Recheck live chassis state and configured bounds immediately
+                # before the target is registered, after mode negotiation.
+                linear, angular = self.can.validate_target(linear, angular)
+                if not self._commit_move(action_id, stop_event, duration):
+                    return {"state": "cancelled", "reason": "stopped before motion started"}
+                worker = threading.Thread(
+                    target=self._run_move,
+                    args=(action_id, stop_event, linear, angular, duration),
+                    daemon=True, name="bunker-timed-move")
+                worker.start()
+            except Exception:
+                self._release_move(action_id)
+                raise
             return {"state": "running", "action_id": action_id,
                     "duration_s": duration, "vyaw_deg_s": float(vyaw)}
         raise ValueError(f"unknown base_drive action: {action}")

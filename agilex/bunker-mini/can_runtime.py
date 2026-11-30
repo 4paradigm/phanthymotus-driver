@@ -39,6 +39,10 @@ class BunkerCAN:
         self._bus = None
         self._lock = threading.RLock()
         self._send_lock = threading.Lock()
+        # Serializes "decide what to send" + "send it" in the TX loop with
+        # stop_motion(), so a stale velocity frame can never follow the zero.
+        # Lock order: _motion_tx_lock -> _lock / _send_lock.
+        self._motion_tx_lock = threading.Lock()
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._system_state: dict | None = None
@@ -160,42 +164,47 @@ class BunkerCAN:
     def _transmit_loop(self) -> None:
         period = 1.0 / COMMAND_HZ
         while not self._stop.wait(period):
-            now = time.monotonic()
-            with self._lock:
-                target = self._target
-                active = target is not None and now < self._target_deadline
-                system = self._system_state
-                status_fresh = now - self._system_state_at <= STATUS_TIMEOUT_S
-                no_critical_faults = system is not None and not (system.get("error_flags", 0) & 0xB5)
-                was_active = self._tx_active
-                if not active:
-                    if target is not None and now >= self._target_deadline:
-                        self._target_cancel_reason = "motion lease expired"
-                    self._target = None
-                    self._tx_active = False
-                elif status_fresh and system and no_critical_faults \
-                        and system["vehicle_state"] == protocol.VEHICLE_NORMAL \
-                        and system["control_mode"] == protocol.CONTROL_CAN:
-                    self._tx_active = True
-                else:
-                    if target is not None:
-                        if not status_fresh:
-                            self._target_cancel_reason = "chassis feedback became stale"
-                        elif system and system.get("error_flags", 0) & 0xB5:
-                            self._target_cancel_reason = "critical chassis fault appeared"
-                        elif system and system.get("vehicle_state") != protocol.VEHICLE_NORMAL:
-                            self._target_cancel_reason = "chassis entered abnormal or e-stop state"
-                        elif system and system.get("control_mode") != protocol.CONTROL_CAN:
-                            self._target_cancel_reason = "chassis left CAN control mode"
-                    self._target = None
-                    self._tx_active = False
-                    active = False
-            if active and target is not None:
-                self._send_motion(*target)
-            elif was_active:
-                # One explicit zero on stop/lease expiry; silence then lets the
-                # chassis' own 500 ms communication watchdog remain a backup.
-                self._send_motion(0.0, 0.0)
+            with self._motion_tx_lock:
+                self._transmit_tick()
+
+    def _transmit_tick(self) -> None:
+        """One TX decision + send. Caller holds _motion_tx_lock."""
+        now = time.monotonic()
+        with self._lock:
+            target = self._target
+            active = target is not None and now < self._target_deadline
+            system = self._system_state
+            status_fresh = now - self._system_state_at <= STATUS_TIMEOUT_S
+            no_critical_faults = system is not None and not (system.get("error_flags", 0) & 0xB5)
+            was_active = self._tx_active
+            if not active:
+                if target is not None and now >= self._target_deadline:
+                    self._target_cancel_reason = "motion lease expired"
+                self._target = None
+                self._tx_active = False
+            elif status_fresh and system and no_critical_faults \
+                    and system["vehicle_state"] == protocol.VEHICLE_NORMAL \
+                    and system["control_mode"] == protocol.CONTROL_CAN:
+                self._tx_active = True
+            else:
+                if target is not None:
+                    if not status_fresh:
+                        self._target_cancel_reason = "chassis feedback became stale"
+                    elif system and system.get("error_flags", 0) & 0xB5:
+                        self._target_cancel_reason = "critical chassis fault appeared"
+                    elif system and system.get("vehicle_state") != protocol.VEHICLE_NORMAL:
+                        self._target_cancel_reason = "chassis entered abnormal or e-stop state"
+                    elif system and system.get("control_mode") != protocol.CONTROL_CAN:
+                        self._target_cancel_reason = "chassis left CAN control mode"
+                self._target = None
+                self._tx_active = False
+                active = False
+        if active and target is not None:
+            self._send_motion(*target)
+        elif was_active:
+            # One explicit zero on stop/lease expiry; silence then lets the
+            # chassis' own 500 ms communication watchdog remain a backup.
+            self._send_motion(0.0, 0.0)
 
     def _send_frame(self, arbitration_id: int, data: bytes) -> None:
         import can
@@ -290,18 +299,21 @@ class BunkerCAN:
         return float(value)
 
     def stop_motion(self) -> dict:
-        with self._lock:
-            was_active = self._tx_active or self._target is not None
-            self._target = None
-            self._target_deadline = 0.0
-            self._target_cancel_reason = "motion stopped"
-            self._tx_active = False
-            state = dict(self._system_state or {})
-            fresh = time.monotonic() - self._system_state_at <= STATUS_TIMEOUT_S
-        sent = False
-        if was_active and fresh and state.get("control_mode") == protocol.CONTROL_CAN:
-            self._send_motion(0.0, 0.0)
-            sent = True
+        # Holding _motion_tx_lock waits out an in-flight TX tick, so the zero
+        # below is the last motion frame on the bus.
+        with self._motion_tx_lock:
+            with self._lock:
+                was_active = self._tx_active or self._target is not None
+                self._target = None
+                self._target_deadline = 0.0
+                self._target_cancel_reason = "motion stopped"
+                self._tx_active = False
+                state = dict(self._system_state or {})
+                fresh = time.monotonic() - self._system_state_at <= STATUS_TIMEOUT_S
+            sent = False
+            if was_active and fresh and state.get("control_mode") == protocol.CONTROL_CAN:
+                self._send_motion(0.0, 0.0)
+                sent = True
         return {"state": "stopped", "zero_command_sent": sent}
 
     def move_for(self, linear: float, angular: float, duration_s: float) -> dict:
