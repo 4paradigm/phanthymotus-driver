@@ -547,6 +547,9 @@ class LocoServoPlugin:
                     self._calibration = self._calibrations[model]
                     self._walking_model = model
                     self._descriptor_raw = build_descriptor(self._calibration, self._expected_hz)
+                    if model == "whole_body":
+                        # A stop must not leave a below-deadband forward input.
+                        self._descriptor_raw["limits"]["zero_immediate"] = True
                     self._descriptor = parse_descriptor(self._descriptor_raw)
                     self._target = (0.0, 0.0, 0.0)
                     self._invalidate_mode_cache()

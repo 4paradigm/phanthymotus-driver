@@ -229,6 +229,36 @@ def test_normalised_output_is_clamped_to_full_stick():
     assert calibration.to_normalised(-9.0, 0.0, 0.0)[0] == -1.0
 
 
+@pytest.mark.parametrize("velocity", [0.4995, -0.4995])
+def test_whole_body_explicit_zero_stops_each_axis_without_slew_residue(velocity):
+    high_ctrl, loco = FakeHighCtrl(mode=3), FakeLoco()
+    profile = {**loco_servo.DEFAULTS, "full_scale_vx_mps": 0.5,
+               "min_vx_mps": 0.45, "full_scale_wz_rads": 1.24}
+    card = _card(high_ctrl=high_ctrl, loco=loco, whole_body_calibration=profile)
+    loco._walking_mode = SimpleNamespace(
+        dispatch=lambda action, args: {"state": "completed", "mode_verified": True})
+    assert card.dispatch("walking_mode", {"walking_model": "whole_body"})["state"] == "completed"
+    assert card._interface()["limits"]["zero_immediate"] is True
+    sink = _sink(card)
+    assert card._submit(sink, _command([velocity, 0, 0, 0, 0, 0.8], seq=1)).applied
+
+    # Stop forward travel while preserving the requested turn, then stop all
+    # axes. Neither zero may become a residual nonzero velocity at the SDK.
+    outcome = card._submit(sink, _command([0, 0, 0, 0, 0, 0.8], seq=2))
+    assert outcome.values[0] == 0 and outcome.values[5] == 0.8
+    assert loco.published[-1][0] == 0
+    assert card._submit(sink, _command([0]*6, seq=3)).applied
+    assert loco.published[-1] == (0, 0, 0)
+
+    # Nonzero acceleration remains limited; switching back restores the
+    # existing lower-body descriptor instead of retaining whole-body options.
+    outcome = card._submit(sink, _command([velocity, 0, 0, 0, 0, 0], seq=4))
+    assert abs(outcome.values[0]) == pytest.approx(0.45)
+    high_ctrl.mode = 2
+    assert card.dispatch("walking_mode", {"walking_model": "lower_body"})["state"] == "completed"
+    assert card._descriptor.zero_immediate is False
+
+
 def test_a_zero_calibration_value_is_refused_rather_than_read_as_no_limit():
     """A zero full scale divides by zero; a zero deadband claims this legged
     robot can creep, which is the claim that makes small corrections vanish."""

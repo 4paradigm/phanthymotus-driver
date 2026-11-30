@@ -447,6 +447,7 @@ navi 流水线时仍保留 `dry_run: true`，用于核对视觉控制方向。�
 仅腿部保留 `plugins.loco_servo` 原有七项速度参数，全身使用独立的
 `whole_body_calibration`（七项均须填写），不自动套用仅腿部标定。
 `info.walking_model`、`control_interface.calibration` 和 `limits` 反映当前所选参数。
+全身模式声明 `limits.zero_immediate`，流式零速直接生效，非零输入仍受原有步长限制。
 外部改变机器人模式后，流式指令会被拒绝并清零，须重新选择对应步态。
 全身前进的初始样本为归一化 `1.0/0.9` 持续 1 秒、约前进 `0.50/0.45 m`；
 `0.8` 起步不稳定。全身左右满舵转向稳定段约 `1.29/1.25 rad/s`，采用较慢方向。
