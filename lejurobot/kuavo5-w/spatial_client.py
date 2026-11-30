@@ -64,7 +64,7 @@ class JatenClient:
                       + 'try:\n print(json.dumps({"ok":True,"result":NAMESPACE["manual_zero_stop"](json.load(sys.stdin))}))\n'
                       + 'except Exception:\n print(json.dumps({"ok":False,"error":"keyboard_manual_stop_unconfirmed"}))\n')
         timeout = 45 if operation in ('prepare', 'remote_ready', 'upper_handoff', 'soft_stop', 'navigate') else 25 if operation == 'cancel' else 15
-        if operation == 'relocalize':
+        if operation in ('relocalize', 'mapping_tag_snapshot', 'tag_snapshot', 'resolve_mapping_tag'):
             helper = (Path(__file__).parent / 'host/map_relocalize.py').read_text()
             # Load the same ROS libraries as the factory Cartographer process.
             source = 'HELPER = ' + repr(helper) + '\n' + """

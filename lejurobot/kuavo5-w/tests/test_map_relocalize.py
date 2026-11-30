@@ -2,6 +2,8 @@
 import importlib.util
 import math
 import random
+import hashlib
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace as NS
 import unittest
@@ -14,6 +16,34 @@ spec.loader.exec_module(helper)
 
 
 class RelocalizationHoldTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec('numpy'), 'ROS NumPy is required for grid search')
+    def test_saved_keyframe_resolves_without_ros_or_trusting_old_pose(self):
+        beams, grid, score, expected = self.global_scene()
+        keyframe={'beams':beams,'stamp':100.,'pose':{'x':-100.,'y':30.,'yaw':-2.}}
+        with patch.object(helper,'saved_grid',return_value=(grid,(0.,0.,0.),.05)):
+            result=helper.main({'operation':'resolve_mapping_tag','args':{
+                'map_name':'new','grid_sha256':'expected','keyframe':keyframe}})
+        self.assertEqual(result['state'],'resolved')
+        self.assertEqual(result['grid_sha256'],'expected')
+        self.assertEqual(result['stamp'],100.)
+        self.assertLess(helper.separation(tuple(result['pose'][k] for k in ('x','y','yaw')),expected)[0],.15)
+
+    @unittest.skipUnless(importlib.util.find_spec('numpy'), 'ROS NumPy is required for grid search')
+    def test_saved_grid_checks_identity_and_ros_pixel_orientation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            pgm=b'P5\n# comment\n2 2\n255\n'+bytes([0,254,205,254])
+            metadata=b'resolution: 0.05\norigin: [1, 2, 0.4]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n'
+            (root/'new.pgm').write_bytes(pgm);(root/'new.yaml').write_bytes(metadata)
+            digest=hashlib.sha256(b'.pgm'+pgm+b'.yaml'+metadata).hexdigest()
+            cells,origin,resolution=helper.saved_grid('new',digest,root)
+            self.assertEqual(cells.tolist(),[[-1,0],[100,0]])
+            self.assertEqual(origin,(1.,2.,.4));self.assertEqual(resolution,.05)
+            with self.assertRaisesRegex(ValueError,'changed'):
+                helper.saved_grid('new','wrong',root)
+            with self.assertRaisesRegex(ValueError,'invalid_map_name'):
+                helper.saved_grid('../new',digest,root)
+
     @unittest.skipUnless(importlib.util.find_spec('numpy'), 'ROS NumPy is required for grid search')
     def test_global_search_finds_pose_far_from_obsolete_mapping_anchor(self):
         beams, grid, score, expected = self.global_scene()

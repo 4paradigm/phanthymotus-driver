@@ -4,6 +4,98 @@ import math
 import os
 import sys
 import time
+import hashlib
+from pathlib import Path
+import re
+
+
+def scan_beams(scan, mounting):
+    lx, ly, angle = mounting
+    beams = []
+    for i in range(0, len(scan.ranges), max(1, len(scan.ranges)//240)):
+        radius = scan.ranges[i]
+        if math.isfinite(radius) and max(.25, scan.range_min) <= radius <= min(5., scan.range_max):
+            bearing = scan.angle_min+i*scan.angle_increment+angle
+            beams.append((lx+radius*math.cos(bearing), ly+radius*math.sin(bearing)))
+    return beams
+
+
+def grid_scorer(cells, origin, resolution, beams):
+    occupied = {(x+dx, y+dy) for y, row in enumerate(cells) for x, value in enumerate(row)
+                if value >= 65 for dx in (-1, 0, 1) for dy in (-1, 0, 1)}
+    ox, oy, heading = origin
+    co, so = math.cos(heading), math.sin(heading)
+    def score(pose):
+        x, y, angle = pose
+        c, s = math.cos(angle-heading), math.sin(angle-heading)
+        gx, gy = co*(x-ox)+so*(y-oy), -so*(x-ox)+co*(y-oy)
+        return sum((math.floor((gx+c*px-s*py)/resolution),
+                    math.floor((gy+s*px+c*py)/resolution)) in occupied for px, py in beams)/len(beams)
+    return score
+
+
+def saved_grid(name, expected, root=Path('/home/jt/jmap_config/jmaps')):
+    """Read the exact saved grid, not whichever map happens to be active."""
+    import numpy as np
+    import yaml
+    if (not isinstance(name, str) or not name or len(name) > 80
+            or any(c in name for c in '/\\') or any(ord(c) < 32 for c in name)):
+        raise ValueError('invalid_map_name')
+    contents, digest = {}, hashlib.sha256()
+    for suffix in ('.pgm', '.yaml'):
+        path = root/(name+suffix)
+        if not 0 < path.stat().st_size <= 32_000_000:
+            raise ValueError('invalid_grid_map_file')
+        contents[suffix] = path.read_bytes()
+        digest.update(suffix.encode()); digest.update(contents[suffix])
+    if digest.hexdigest() != expected:
+        raise ValueError('saved_grid_changed_before_tag_resolution')
+    image = contents['.pgm']
+    token_pattern = re.compile(rb'[ \t\r\n\f\v]+|#[^\r\n]*|[^ \t\r\n\f\v#]+')
+    tokens, offset = [], 0
+    while len(tokens) < 4 and offset < min(len(image), 4096):
+        token = token_pattern.match(image, offset)
+        if token is None:
+            raise ValueError('invalid_pgm_header')
+        offset = token.end(); value = token.group()
+        if not value.isspace() and not value.startswith(b'#'):
+            tokens.append(value)
+    if (len(tokens) != 4 or tokens[0] != b'P5' or tokens[3] != b'255'
+            or not image[offset:offset+1].isspace()):
+        raise ValueError('unsupported_pgm_header')
+    width, height = map(int, tokens[1:3])
+    offset += 2 if image[offset:offset+2] == b'\r\n' else 1
+    if not 0 < width*height <= 2_000_000 or len(image)-offset != width*height:
+        raise ValueError('invalid_pgm_dimensions')
+    metadata = yaml.safe_load(contents['.yaml'])
+    resolution, origin = float(metadata['resolution']), tuple(map(float, metadata['origin']))
+    occupied, free = float(metadata['occupied_thresh']), float(metadata['free_thresh'])
+    negate = int(metadata.get('negate', 0))
+    if (len(origin) != 3 or not all(math.isfinite(v) for v in origin)
+            or not .02 <= resolution <= .1 or not 0 < free < occupied < 1 or negate not in (0, 1)):
+        raise ValueError('invalid_grid_metadata')
+    pixels = np.frombuffer(image, dtype=np.uint8, offset=offset).reshape(height, width)[::-1]
+    probability = (pixels.astype(float) if negate else 255.-pixels)/255.
+    cells = np.where(probability > occupied, 100, np.where(probability < free, 0, -1))
+    return cells, origin, resolution
+
+
+def resolve_mapping_tag(args):
+    keyframe = args['keyframe']
+    beams = keyframe['beams']
+    if (not isinstance(beams, list) or not 80 <= len(beams) <= 480
+            or any(len(p) != 2 or any(type(v) not in (int, float) or not math.isfinite(v)
+                                      or abs(v) > 10 for v in p) for p in beams)):
+        raise ValueError('invalid_tag_keyframe')
+    cells, origin, resolution = saved_grid(args['map_name'], args['grid_sha256'])
+    score = grid_scorer(cells, origin, resolution, beams)
+    # A saved-keyframe coordinate is never trusted merely because it was the
+    # live pose. Search independently for every tag, including after loop closure.
+    evidence, pose = global_estimate(score, cells, beams, origin, resolution)
+    if pose is None:
+        return evidence
+    return dict(evidence, state='resolved', pose=dict(zip(('x','y','yaw'), map(float, pose))),
+                grid_sha256=args['grid_sha256'], stamp=keyframe['stamp'])
 
 
 def yaw(q):
@@ -117,6 +209,8 @@ def global_estimate(score, grid, beams, origin, resolution):
 
 
 def main(request):
+    if request.get('operation') == 'resolve_mapping_tag':
+        return resolve_mapping_tag(request['args'])
     os.environ['ROS_MASTER_URI'] = request['master']
     os.environ['ROS_IP'] = request['ros_ip']
     os.environ.pop('ROS_HOSTNAME', None)
@@ -142,56 +236,44 @@ def main(request):
         odom = rospy.wait_for_message('/odom_encoder', Odometry, timeout=1)
         return stationary_hold(chassis, odom, time.time())
 
-    if not stopped():
+    snapshot = request.get('operation') in ('mapping_tag_snapshot', 'tag_snapshot')
+    if not snapshot and not stopped():
         return {'state': 'stationary_pause_required'}
 
-    anchor = tuple(request['args']['anchor'][key] for key in ('x', 'y', 'yaw'))
-    grid = rospy.wait_for_message('/map', OccupancyGrid, timeout=2)
+    anchor = tuple(request['args'].get('anchor', {}).get(key, 0.) for key in ('x', 'y', 'yaw'))
     scan, mounting = scan_with_transform(
         lambda: rospy.wait_for_message('/scan', LaserScan, timeout=1), transform,
         (tf2_ros.LookupException, tf2_ros.ConnectivityException, tf2_ros.ExtrapolationException))
     if scan is None:
         return {'state': 'scan_transform_unavailable'}
+    beams = scan_beams(scan, mounting)
+    if len(beams) < 80 or not 0 <= (rospy.Time.now()-scan.header.stamp).to_sec() <= .5:
+        return {'state': 'insufficient_fresh_scan'}
+    if snapshot:
+        chassis = rospy.wait_for_message('/jaten_behavior_manager/robot_state', RobotChassisState, timeout=1)
+        if request.get('operation') == 'mapping_tag_snapshot' and (not chassis.mapping or not chassis.manual_mode):
+            return {'state': 'mapping_keyframe_requires_manual_mapping'}
+        if request.get('operation') == 'tag_snapshot' and chassis.mapping:
+            return {'state': 'tag_requires_localization_mode'}
+        pose = transform('map', 'base_link', scan.header.stamp)
+        return {'state': 'captured', 'stamp': scan.header.stamp.to_sec(), 'beams': beams,
+                'pose': dict(zip(('x','y','yaw'), pose)), 'frame': 'base_link'}
+    grid = rospy.wait_for_message('/map', OccupancyGrid, timeout=2)
     info = grid.info
     if (grid.header.frame_id != 'map' or not .02 <= info.resolution <= .1
             or not 0 < len(grid.data) == info.width*info.height <= 2_000_000
             or not 0 <= (rospy.Time.now()-scan.header.stamp).to_sec() <= .5):
         return {'state': 'invalid_map_or_scan'}
-    lx, ly, angle = mounting
-    beams = []
-    for i in range(0, len(scan.ranges), max(1, len(scan.ranges)//240)):
-        radius = scan.ranges[i]
-        if math.isfinite(radius) and max(.25, scan.range_min) <= radius <= min(5., scan.range_max):
-            bearing = scan.angle_min+i*scan.angle_increment+angle
-            beams.append((lx+radius*math.cos(bearing), ly+radius*math.sin(bearing)))
-    if len(beams) < 80:
-        return {'state': 'insufficient_scan'}
-
     ox, oy = info.origin.position.x, info.origin.position.y
     origin_yaw = yaw(info.origin.orientation)
-    co, so = math.cos(origin_yaw), math.sin(origin_yaw)
-    occupied = set()
-    for offset, value in enumerate(grid.data):
-        if value >= 65:
-            column, row = offset % info.width, offset // info.width
-            for dx in (-1, 0, 1):
-                for dy in (-1, 0, 1):
-                    occupied.add((column+dx, row+dy))
-
-    def score(pose):
-        x, y, heading = pose
-        c, s = math.cos(heading-origin_yaw), math.sin(heading-origin_yaw)
-        gx, gy = co*(x-ox)+so*(y-oy), -so*(x-ox)+co*(y-oy)
-        count = sum((math.floor((gx+c*px-s*py)/info.resolution),
-                     math.floor((gy+s*px+c*py)/info.resolution)) in occupied for px, py in beams)
-        return count/len(beams)
+    cells = [grid.data[y*info.width:(y+1)*info.width] for y in range(info.height)]
+    score = grid_scorer(cells, (ox, oy, origin_yaw), info.resolution, beams)
 
     state, target = estimate(score, anchor, transform('map', 'base_link'))
     evidence = {}
     if state == 'no_distinct_anchor_match':
         try:
-            evidence, target = global_estimate(score,
-                [grid.data[y*info.width:(y+1)*info.width] for y in range(info.height)],
+            evidence, target = global_estimate(score, cells,
                 beams, (ox, oy, origin_yaw), info.resolution)
         except ImportError:
             return {'state': 'global_search_unavailable'}

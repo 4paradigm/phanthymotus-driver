@@ -98,6 +98,8 @@ def read_snapshot(name, directory, version):
 
 
 def encode_frame(name, grid, boundary, tags, maps, pose=None):
+    unresolved = [t['name'] for t in tags if t.get('coordinate_state') == 'unresolved']
+    tags = [t for t in tags if t.get('coordinate_state') != 'unresolved']
     points = bytearray(grid)
     for tag in tags:
         x, y, yaw = (tag[key] for key in ('x', 'y', 'yaw'))
@@ -117,7 +119,7 @@ def encode_frame(name, grid, boundary, tags, maps, pose=None):
     header = (pose['x'], pose['y'], -pose['yaw']) if pose is not None else (center_x, center_y, math.nan)
     metadata = json.dumps({
         'version': 3, 'active_map': name, 'maps': [{'name': item} for item in maps],
-        'tags': tags, 'boundary': boundary, 'grid_points': len(grid) // 12,
+        'tags': tags, 'unresolved_tags': unresolved, 'boundary': boundary, 'grid_points': len(grid) // 12,
         'robot': robot,
     }, ensure_ascii=False, allow_nan=False).encode()
     return (struct.pack('<fffBI', *header, 7, len(points) // 12)

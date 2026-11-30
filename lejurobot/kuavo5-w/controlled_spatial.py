@@ -56,6 +56,9 @@ class SpatialStore:
                     map_id TEXT, fingerprint TEXT, name TEXT, description TEXT,
                     x REAL, y REAL, yaw REAL, PRIMARY KEY(map_id,fingerprint,name));
                 CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT);
+                CREATE TABLE IF NOT EXISTS tag_evidence (
+                    map_id TEXT, fingerprint TEXT, name TEXT, data TEXT,
+                    PRIMARY KEY(map_id,fingerprint,name));
             ''')
             self._db.commit()
         return self._db
@@ -77,40 +80,67 @@ class SpatialStore:
 
     def tags(self, identity):
         with self.lock:
-            return [dict(row) for row in self.db().execute(
+            rows = [dict(row) for row in self.db().execute(
                 'SELECT name,description,x,y,yaw FROM tags WHERE map_id=? AND fingerprint=? ORDER BY name', identity)]
+            for row in rows:
+                evidence = self.tag_evidence(identity, row['name'])
+                if evidence:
+                    row['coordinate_state'] = evidence['state']
+            return rows
 
-    def tag(self, identity, name, description, pose):
+    def tag_evidence(self, identity, name):
         with self.lock:
-            self.db().execute('INSERT OR REPLACE INTO tags VALUES (?,?,?,?,?,?,?)',
-                              (*identity, name, description, pose['x'], pose['y'], pose['yaw']))
-            self.db().commit()
+            row = self.db().execute('SELECT data FROM tag_evidence WHERE map_id=? AND fingerprint=? AND name=?',
+                                    (*identity, name)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def audit_legacy_mapping_tags(self):
+        """Preserve old mapping coordinates but stop presenting them as verified."""
+        with self.lock, self.db() as db:
+            keys = db.execute("SELECT key FROM state WHERE key LIKE 'mapping_anchor:%'").fetchall()
+            for item in keys:
+                identity = json.loads(item['key'][len('mapping_anchor:'):])
+                for row in db.execute('SELECT name,x,y,yaw FROM tags WHERE map_id=? AND fingerprint=?', identity).fetchall():
+                    evidence = {'state': 'unresolved', 'reason': 'legacy_mapping_tag_has_no_keyframe',
+                                'original_pose': {k: row[k] for k in ('x','y','yaw')}}
+                    db.execute('INSERT OR IGNORE INTO tag_evidence VALUES (?,?,?,?)',
+                               (*identity,row['name'],json.dumps(evidence)))
+
+    def tag(self, identity, name, description, pose, evidence=None):
+        with self.lock, self.db() as db:
+            previous = db.execute('SELECT * FROM tags WHERE map_id=? AND fingerprint=? AND name=?',
+                                  (*identity,name)).fetchone()
+            if previous:
+                key = 'tag_history:' + json.dumps([*identity,name], ensure_ascii=False)
+                row = db.execute('SELECT value FROM state WHERE key=?',(key,)).fetchone()
+                history = json.loads(row[0]) if row else []
+                history.append({'tag':dict(previous),'evidence':self.tag_evidence(identity,name),
+                                'replaced_at':time.time()})
+                db.execute('INSERT OR REPLACE INTO state VALUES (?,?)',(key,json.dumps(history[-10:])))
+            db.execute('INSERT OR REPLACE INTO tags VALUES (?,?,?,?,?,?,?)',
+                       (*identity, name, description, pose['x'], pose['y'], pose['yaw']))
+            db.execute('DELETE FROM tag_evidence WHERE map_id=? AND fingerprint=? AND name=?', (*identity, name))
+            if evidence is not None:
+                db.execute('INSERT INTO tag_evidence VALUES (?,?,?,?)', (*identity, name, json.dumps(evidence)))
 
     def untag(self, identity, name):
         with self.lock:
             cursor = self.db().execute('DELETE FROM tags WHERE map_id=? AND fingerprint=? AND name=?',
                                        (*identity, name))
+            self.db().execute('DELETE FROM tag_evidence WHERE map_id=? AND fingerprint=? AND name=?', (*identity, name))
             self.db().commit()
             return cursor.rowcount > 0
 
     def delete_map(self, name):
         with self.lock, self.db() as db:
             db.execute('DELETE FROM tags WHERE map_id=?', (name,))
+            db.execute('DELETE FROM tag_evidence WHERE map_id=?', (name,))
             prefix = 'mapping_anchor:' + json.dumps([name], ensure_ascii=False)[:-1] + ','
             for key_prefix in (prefix, 'unconfirmed:' + prefix):
                 db.execute('DELETE FROM state WHERE substr(key, 1, ?) = ?', (len(key_prefix), key_prefix))
             row = db.execute("SELECT value FROM state WHERE key='loaded_map_identity'").fetchone()
             if row and (json.loads(row[0]) or [None])[0] == name:
                 db.execute("DELETE FROM state WHERE key='loaded_map_identity'")
-
-    def bind_mapping(self, previous, identity, start_pose=None):
-        with self.lock:
-            with self.db() as db:
-                db.execute('UPDATE tags SET map_id=?,fingerprint=? WHERE map_id=? AND fingerprint=?',
-                           (*identity, *previous))
-                if start_pose is not None:
-                    db.execute('INSERT OR REPLACE INTO state VALUES (?, ?)',
-                               (self.anchor_key(identity), json.dumps(start_pose)))
 
     def retire_mapping(self, mapping, pending, evidence):
         """Audit and clear only the obsolete session, in one transaction."""
@@ -123,12 +153,27 @@ class SpatialStore:
             for key, value in (('last_mapping_reconciliation', evidence), ('mapping', None), ('pending', updated)):
                 db.execute('INSERT OR REPLACE INTO state VALUES (?,?)', (key, json.dumps(value)))
 
-    def complete_mapping(self, mapping, identity, pending, result):
+    def complete_mapping(self, mapping, identity, pending, result, resolutions=None):
         """Bind saved POIs and clear both recovery records atomically."""
         with self.lock, self.db() as db:
             row = db.execute("SELECT value FROM state WHERE key='mapping'").fetchone()
             if not row or json.loads(row[0]) != mapping:
                 raise RuntimeError('mapping_changed_before_save_completion')
+            old_identity = (mapping['name'], mapping['token'])
+            for row in db.execute('SELECT name,x,y,yaw FROM tags WHERE map_id=? AND fingerprint=?', old_identity).fetchall():
+                evidence = self.tag_evidence(old_identity, row['name']) or {
+                    'state': 'unresolved', 'original_pose': {k: row[k] for k in ('x','y','yaw')},
+                    'reason': 'legacy_mapping_tag_has_no_keyframe'}
+                resolution = (resolutions or {}).get(row['name'], {'state': 'unresolved'})
+                evidence = dict(evidence, state='verified' if resolution.get('state') == 'resolved' else 'unresolved',
+                                resolution=resolution)
+                if evidence['state'] == 'verified':
+                    pose = resolution['pose']
+                    db.execute('UPDATE tags SET x=?,y=?,yaw=? WHERE map_id=? AND fingerprint=? AND name=?',
+                               (pose['x'],pose['y'],pose['yaw'],*old_identity,row['name']))
+                db.execute('INSERT OR REPLACE INTO tag_evidence VALUES (?,?,?,?)',
+                           (*identity,row['name'],json.dumps(evidence)))
+            db.execute('DELETE FROM tag_evidence WHERE map_id=? AND fingerprint=?', old_identity)
             db.execute('UPDATE tags SET map_id=?,fingerprint=? WHERE map_id=? AND fingerprint=?',
                        (*identity, mapping['name'], mapping['token']))
             if mapping.get('start_pose') is not None:
@@ -262,6 +307,7 @@ class ControlledSpatialPlugin:
                 self._map_pending = pending.get('map_transition')
                 self._preparation = pending.get('chassis_preparation')
                 self._keyboard_pending = bool(pending.get('keyboard_stop_unconfirmed'))
+                self.store.audit_legacy_mapping_tags()
             self._restored = True
 
     def _persist(self):
@@ -824,6 +870,8 @@ class ControlledSpatialPlugin:
             matches = [p for p in self.store.tags(identity) if p['name'] == name]
             if not matches:
                 raise ValueError('tag_not_found_on_current_map')
+            if matches[0].get('coordinate_state') == 'unresolved':
+                raise RuntimeError('tag_coordinates_unresolved_retag_at_verified_location')
             target = {k: matches[0][k] for k in ('x', 'y', 'yaw')}
         else:
             target = {k: number(args.get(k), k) for k in ('x', 'y', 'yaw')}
@@ -1224,12 +1272,13 @@ class ControlledSpatialPlugin:
                             raise RuntimeError('mapping_save_settlement_busy')
                         self._confirm_saved_exit(mapping['name'], threading.Event())
                         identity = self.client.saved_map_identity(mapping['name'])
+                        resolutions = self._mapping_tag_resolutions(mapping, identity)
                         with self.bundle.tracker.lock:
                             if (mapping != self.store.state('mapping') or transition != self._map_pending
                                     or epoch != self.bundle._stop_epoch or connection != self.bundle.ros1.connection
                                     or not connection[0] or self._closed.is_set()):
                                 raise RuntimeError('mapping_save_settlement_state_changed')
-                            result = self._finish_saved_mapping(mapping, identity)
+                            result = self._finish_saved_mapping(mapping, identity, resolutions)
                             self._map_pending = None
                             self._persist()
                 else:
@@ -1366,16 +1415,47 @@ class ControlledSpatialPlugin:
                 description = args.get('description', '')
                 if not isinstance(description, str) or len(description) > 512:
                     raise ValueError('invalid_description')
-                pose, _ = self._observation()
+                evidence = {'state': 'verified', 'source': 'localized_tag'}
+                if mapping:
+                    keyframe = self.client.native('mapping_tag_snapshot')
+                    if keyframe.get('state') != 'captured':
+                        raise RuntimeError('mapping_tag_requires_fresh_laser_keyframe')
+                    pose = {k: number(keyframe['pose'][k], k) for k in ('x','y','yaw')}
+                    evidence = {'state': 'provisional', 'keyframe': keyframe, 'original_pose': pose,
+                                'mapping_token': mapping['token']}
+                    if self.store.state('mapping') != mapping or self._map_pending is not None:
+                        raise RuntimeError('map_changed_while_tagging')
+                else:
+                    if self.store.state('unconfirmed:' + self.store.anchor_key(identity)):
+                        raise RuntimeError('map_relocalization_unconfirmed_load_map_again')
+                    _, sample = self._observation()
+                    score = sample['localizationStatus'].get('score')
+                    if (sample['agvState'].get('isMapping') is not False
+                            or type(score) not in (int,float) or not math.isfinite(score) or score < .3):
+                        raise RuntimeError('tag_requires_confirmed_localization')
+                    keyframe = self.client.native('tag_snapshot')
+                    if keyframe.get('state') != 'captured':
+                        raise RuntimeError('tag_requires_fresh_laser_keyframe')
+                    pose = {k: number(keyframe['pose'][k], k) for k in ('x','y','yaw')}
+                    evidence.update(keyframe=keyframe, original_pose=pose)
                 if not mapping and self._identity() != identity:
                     raise RuntimeError('map_changed_while_tagging')
-                self.store.tag(identity, name, description, pose)
-                return {'state': 'completed', 'name': name, 'map': identity[0], 'pose': pose}
+                self.store.tag(identity, name, description, pose, evidence)
+                return {'state': 'completed', 'name': name, 'map': identity[0], 'pose': pose,
+                        'coordinate_state': evidence['state']}
             if action == 'untag_place':
                 return {'state': 'completed', 'removed': self.store.untag(identity, text(args.get('name'), 'name'))}
             tags = self.store.tags(identity)
-            pose, _ = self._observation()
+            if mapping:
+                keyframe = self.client.native('mapping_tag_snapshot')
+                if keyframe.get('state') != 'captured':
+                    raise RuntimeError('mapping_tag_requires_fresh_laser_keyframe')
+                pose = {k: number(keyframe['pose'][k], k) for k in ('x','y','yaw')}
+            else:
+                pose, _ = self._observation()
             for tag in tags:
+                if tag.get('coordinate_state') == 'unresolved':
+                    continue
                 tag['distance'] = math.hypot(tag['x'] - pose['x'], tag['y'] - pose['y'])
                 tag['bearing'] = math.atan2(tag['y'] - pose['y'], tag['x'] - pose['x']) - pose['yaw']
             return {'state': 'ready', 'map': identity[0], 'tags': tags}
@@ -1624,15 +1704,44 @@ class ControlledSpatialPlugin:
             return result.get('success') is True and result.get('stationary') is True
         self._wait(complete, cancelled, 45, independent=True)
 
-    def _finish_saved_mapping(self, mapping, identity=None):
+    def _mapping_tag_resolutions(self, mapping, identity):
+        resolutions = {}
+        previous = (mapping['name'], mapping['token'])
+        for tag in self.store.tags(previous):
+            evidence = self.store.tag_evidence(previous, tag['name']) or {}
+            if not evidence.get('keyframe'):
+                resolutions[tag['name']] = {'state': 'unresolved', 'reason': 'legacy_mapping_tag_has_no_keyframe'}
+                continue
+            try:
+                result = self.client.native('resolve_mapping_tag', map_name=identity[0],
+                    grid_sha256=identity[1].split(':')[0], keyframe=evidence['keyframe'])
+                if result.get('state') == 'resolved':
+                    if (result.get('grid_sha256') != identity[1].split(':')[0]
+                            or result.get('stamp') != evidence['keyframe']['stamp']):
+                        raise RuntimeError('tag_resolution_identity_mismatch')
+                    result['pose'] = {k: number(result['pose'][k], k) for k in ('x','y','yaw')}
+                resolutions[tag['name']] = result
+            except Exception:
+                resolutions[tag['name']] = {'state': 'unresolved', 'reason': 'saved_tag_match_unconfirmed'}
+        if resolutions and self.client.saved_map_identity(mapping['name']) != identity:
+            raise RuntimeError('saved_map_changed_during_tag_resolution')
+        return resolutions
+
+    def _finish_saved_mapping(self, mapping, identity=None, resolutions=None):
         # Do not load/relocalize at the mapping origin: the robot may be elsewhere.
         if identity is None:
             identity = self.client.saved_map_identity(mapping['name'])
+        if resolutions is None:
+            resolutions = self._mapping_tag_resolutions(mapping, identity)
         result = {'state': 'completed', 'map_name': identity[0], 'map_fingerprint': identity[1],
                   'mapping_start_pose': mapping.get('start_pose'), 'map_loaded': False, 'map_saved': True,
                   'basis': 'saved_files_and_confirmed_mapping_exit',
+                  'tag_coordinates': {'verified': sum(r.get('state') == 'resolved' for r in resolutions.values()),
+                                      'unresolved': [name for name,r in resolutions.items() if r.get('state') != 'resolved']},
                   'message': 'Map saved. Preview it with spatial_map. Use load_map separately when ready to localize.'}
-        self.store.complete_mapping(mapping, identity, self.store.state('pending') or {}, result)
+        if result['tag_coordinates']['unresolved']:
+            result['message'] += ' Some tag coordinates remain unverified; see tag_coordinates.unresolved.'
+        self.store.complete_mapping(mapping, identity, self.store.state('pending') or {}, result, resolutions)
         previous = self.store.state('last_map_operation') or {}
         if previous.get('operation') == 'stop_mapping':
             self.store.state('last_map_operation', dict(previous, state='completed',

@@ -151,7 +151,7 @@ class Client:
                       'velocity': {'vx': 0., 'vy': 0., 'omega': 0.}},
             'agvState': {'isMapping': False, 'runningMode': 'AUTO', 'softwareEstop': False,
                          'estopButtonEvent': False, 'bumperEvent': False, 'driverError': False},
-            'localizationStatus': {'cartoStatusId': 1}}
+            'localizationStatus': {'cartoStatusId': 1, 'score': .9}}
 
     def native(self, operation, **args):
         if operation == 'standby_voice':
@@ -161,6 +161,13 @@ class Client:
             self.music_requests = getattr(self, 'music_requests', []) + [args]
             return {'state': 'disabled'}
         self.calls.append((operation, args))
+        if operation in ('mapping_tag_snapshot','tag_snapshot'):
+            p=self.feedback['pose2d']
+            return {'state':'captured','stamp':123.,'pose':{'x':p['x'],'y':p['y'],'yaw':p['theta']},
+                    'beams':[[1.,0.]]*100,'frame':'base_link'}
+        if operation == 'resolve_mapping_tag':
+            return {'state':'resolved','pose':args['keyframe']['pose'],
+                    'grid_sha256':args['grid_sha256'],'stamp':args['keyframe']['stamp']}
         if operation == 'manual_auto_guard':
             return {'success':True,'stationary':True,'native_tracker_idle':True,'upper_zero':True}
         if operation == 'manual_stop':
@@ -617,6 +624,93 @@ class SpatialTests(unittest.TestCase):
         self.client.identity = ('factory', 'replaced-grid:same-road')
         self.assertEqual(self.call('list_tags')['tags'], [])
         self.assertEqual(self.call('navigate_to_tag', tag_name='P1')['state'], 'error')
+
+    def test_mapping_tag_uses_synchronized_laser_pose_instead_of_web_pose(self):
+        self.call('start_mapping',map_name='new')
+        self.assertEqual(self.completed()[0],'completed')
+        native=self.client.native
+        def snapshot(op, **args):
+            result=native(op,**args)
+            if op=='mapping_tag_snapshot':result['pose']={'x':4.,'y':5.,'yaw':1.}
+            return result
+        with patch.object(self.client,'native',side_effect=snapshot):
+            reply=self.call('tag_place',name='A')
+            self.assertEqual(self.call('list_tags')['tags'][0]['distance'],0.)
+        self.assertEqual(reply['pose'],{'x':4.,'y':5.,'yaw':1.})
+        mapping=self.plugin.store.state('mapping')
+        evidence=self.plugin.store.tag_evidence(('new',mapping['token']),'A')
+        self.assertEqual(evidence['keyframe']['stamp'],123.)
+        self.assertEqual(evidence['original_pose'],reply['pose'])
+
+    def test_missing_mapping_keyframe_does_not_save_a_web_pose_fallback(self):
+        self.call('start_mapping',map_name='new');self.completed()
+        with patch.object(self.client,'native',return_value={'state':'insufficient_fresh_scan'}):
+            self.assertEqual(self.call('tag_place',name='A')['state'],'error')
+        mapping=self.plugin.store.state('mapping')
+        self.assertEqual(self.plugin.store.tags(('new',mapping['token'])),[])
+
+    def test_localized_tag_rejects_bad_localization_or_untracked_mapping(self):
+        for mapping,score in ((False,-.1),(True,.9)):
+            self.client.feedback['agvState']['isMapping']=mapping
+            self.client.feedback['localizationStatus']['score']=score
+            self.assertEqual(self.call('tag_place',name='A')['error'],'tag_requires_confirmed_localization')
+            self.assertEqual(self.plugin.store.tags(self.client.identity),[])
+
+    def test_save_resolves_individual_tags_in_final_map_and_keeps_originals(self):
+        self.call('start_mapping',map_name='new');self.completed()
+        self.call('tag_place',name='A')
+        self.client.feedback['pose2d']['x']=2.
+        self.call('tag_place',name='B')
+        mapping=self.plugin.store.state('mapping')
+        native=self.client.native
+        def resolve(op, **args):
+            r=native(op,**args)
+            if op=='resolve_mapping_tag':
+                # Independent corrections model non-rigid optimization.
+                r['pose']=({'x':10.,'y':20.,'yaw':1.} if args['keyframe']['pose']['x']==1.
+                           else {'x':9.,'y':23.,'yaw':-.5})
+            return r
+        with patch.object(self.client,'native',side_effect=resolve):
+            result=self.plugin._finish_saved_mapping(mapping)
+        self.assertEqual(result['tag_coordinates'],{'verified':2,'unresolved':[]})
+        tags=self.plugin.store.tags(('new','grid-new:road-new'))
+        self.assertEqual([(t['x'],t['y'],t['yaw']) for t in tags],[(10.,20.,1.),(9.,23.,-.5)])
+        self.assertEqual(self.plugin.store.tags(('new',mapping['token'])),[])
+        evidence=self.plugin.store.tag_evidence(('new','grid-new:road-new'),'A')
+        self.assertEqual(evidence['original_pose']['x'],1.)
+        self.assertEqual(evidence['state'],'verified')
+        self.assertFalse(any(m in ('ChangeCartoMap','ChangeRoadMap') for m,_ in self.client.commands))
+
+    def test_unmatched_tag_does_not_block_save_or_become_navigation_target(self):
+        self.call('start_mapping',map_name='new');self.completed()
+        self.call('tag_place',name='A')
+        mapping=self.plugin.store.state('mapping')
+        native=self.client.native
+        def unavailable(op,**args):
+            if op=='resolve_mapping_tag':return {'state':'no_distinct_global_match'}
+            return native(op,**args)
+        with patch.object(self.client,'native',side_effect=unavailable):
+            result=self.plugin._finish_saved_mapping(mapping)
+        self.assertTrue(result['map_saved'])
+        self.assertEqual(result['tag_coordinates']['unresolved'],['A'])
+        self.client.identity=('new','grid-new:road-new')
+        reply=self.call('navigate_to_tag',tag_name='A')
+        self.assertEqual(reply['error'],'tag_coordinates_unresolved_retag_at_verified_location')
+        self.assertFalse(any(op=='navigate' for op,_ in self.client.calls))
+
+    def test_legacy_audit_preserves_raw_points_and_does_not_override_retag(self):
+        identity=self.client.identity
+        self.plugin.store.tag(identity,'A','',{'x':1.,'y':2.,'yaw':.3})
+        self.plugin.store.state(self.plugin.store.anchor_key(identity),{'x':0.,'y':0.,'yaw':0.})
+        self.plugin.store.audit_legacy_mapping_tags()
+        self.assertEqual(self.plugin.store.tags(identity)[0]['coordinate_state'],'unresolved')
+        self.assertEqual(self.plugin.store.tags(identity)[0]['x'],1.)
+        self.call('tag_place',name='A')
+        self.plugin.store.audit_legacy_mapping_tags()
+        self.assertEqual(self.plugin.store.tags(identity)[0]['coordinate_state'],'verified')
+        history=self.plugin.store.state('tag_history:'+json.dumps([*identity,'A'],ensure_ascii=False))
+        self.assertEqual(history[-1]['tag']['x'],1.)
+        self.assertEqual(history[-1]['evidence']['state'],'unresolved')
 
     def test_tag_name_is_exact_and_untag_removes_only_one(self):
         self.call('tag_place', name='P10')

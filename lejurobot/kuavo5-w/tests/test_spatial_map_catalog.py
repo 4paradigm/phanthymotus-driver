@@ -1,14 +1,27 @@
 """Preview discovers chassis maps without loading or relocalizing the robot."""
 import tempfile
+import json
+import struct
 import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from spatial_map import SpatialMap
+from spatial_map import SpatialMap, encode_frame
 
 
 class PreviewCatalogTests(unittest.TestCase):
+    def test_unresolved_coordinates_are_not_drawn_as_valid_map_markers(self):
+        frame=encode_frame('new',b'',[0.,0.,1.,1.],
+            [{'name':'old','x':10.,'y':20.,'yaw':0.,'coordinate_state':'unresolved'}],['new'])
+        count=struct.unpack_from('<I',frame,13)[0]
+        self.assertEqual(count,0)
+        offset=17+12*count
+        size=struct.unpack_from('<I',frame,offset)[0]
+        metadata=json.loads(frame[offset+4:offset+4+size])
+        self.assertEqual(metadata['tags'],[])
+        self.assertEqual(metadata['unresolved_tags'],['old'])
+
     def test_list_matches_chassis_union_and_selection_only_syncs(self):
         with tempfile.TemporaryDirectory() as directory:
             syncs = []
