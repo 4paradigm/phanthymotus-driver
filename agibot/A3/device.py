@@ -436,6 +436,10 @@ def create_header(control_source: str = "ControlSource_SAFE") -> dict:
 class RpcError(RuntimeError):
     """Vendor RPC rejected the request (nonzero header.code in the response)."""
 
+    def __init__(self, message, *, code=None):
+        super().__init__(message)
+        self.code = str(code) if code is not None else None
+
 
 class RpcClient:
     """Thin POST-only JSON RPC client aimed at one compute unit.
@@ -469,7 +473,7 @@ class RpcClient:
             message = header.get("msg") or header.get("message") or ""
             raise RpcError(
                 f"{service}/{method} 拒绝请求: header.code={header.get('code')!r}"
-                f" msg={message!r}")
+                f" msg={message!r}", code=header.get("code"))
         return response
 
 
@@ -4523,7 +4527,14 @@ class ControlledSpatialPlugin:
                     self._tracking_was_stopped = tracking_was_stopped
                     return jsonable(response)
                 if action == "stop_global_relocalization":
-                    response = self.nodes.rpc.stop_global_relocalization()
+                    try:
+                        response = self.nodes.rpc.stop_global_relocalization()
+                    except RpcError as exc:
+                        # The vendor task has already ended. Clear the pending
+                        # attempt while leaving localization unconfirmed.
+                        if exc.code != "6684929":
+                            raise
+                        response = {"state": "already_stopped"}
                     self._clear_global_relocalization()
                     self._map_requires_relocalization = True
                     return jsonable(response)

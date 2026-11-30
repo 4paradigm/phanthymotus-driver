@@ -2442,6 +2442,26 @@ class RpcDispatchTests(unittest.TestCase):
             self.nodes.wait_for_localization.assert_called_with(produced_after_ns=123)
             self.assertEqual(spatial.dispatch("spin_turn", nav)["state"], "navigating")
 
+    def test_controlled_spatial_can_retry_when_firmware_relocalization_already_stopped(self):
+        spatial = self._localized_spatial(3)
+        self.transport.responses["SLAMLocalizationService/SLAMGetCurrentLocalizationState"] = {"isRunning": False}
+        stop_rpc = "RelocalizationService/StopGlobalRelocalization"
+        spatial.dispatch("start_global_relocalization", {"map_id": 3})
+
+        self.transport.responses[stop_rpc] = {"header": {"code": "1", "msg": "unexpected"}}
+        with self.assertRaises(device.RpcError):
+            spatial.dispatch("stop_global_relocalization", {})
+        with self.assertRaisesRegex(ValueError, "请先结束"):
+            spatial.dispatch("start_global_relocalization", {"map_id": 3})
+
+        self.transport.responses[stop_rpc] = {
+            "header": {"code": "6684929", "msg": "Relocalization is already stopped"}}
+        self.assertEqual(spatial.dispatch("stop_global_relocalization", {}), {"state": "already_stopped"})
+        self.assertEqual(spatial.dispatch("localization_status", {})["state"], "unavailable")
+        self.nodes.wait_for_localization.assert_not_called()
+        spatial.dispatch("start_global_relocalization", {"map_id": 3})
+        self.assertEqual(len(self.transport.calls_to("RelocalizationService", "StartGlobalRelocalization")), 2)
+
     def test_controlled_spatial_discards_delayed_odom_produced_before_completion(self):
         # The first sample arrives during this call but was produced before completion.
         def next_sample(_timeout):
