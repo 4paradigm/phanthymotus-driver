@@ -2042,16 +2042,11 @@ class RpcDispatchTests(unittest.TestCase):
                 spatial.dispatch("navi_to_waypoint", {"map_id": 3, "waypoint_name": name})
         self.assertEqual(self.transport.calls_to("PncService", "PlanningNaviToGoal"), [])
 
-    def test_controlled_spatial_navi_to_goal_still_accepts_target_id(self):
+    def test_controlled_spatial_rejects_removed_navi_to_goal(self):
         spatial = self._localized_spatial(3)
-        with patch.object(spatial, "_nav_worker"):
-            for args in ({"waypoint_name": "展厅入口"}, {"target_id": -1}):
-                with self.subTest(args=args), self.assertRaisesRegex(ValueError, "target_id"):
-                    spatial.dispatch("navi_to_goal", {"map_id": 3, **args})
+        with self.assertRaisesRegex(ValueError, "unknown action"):
             spatial.dispatch("navi_to_goal", {"map_id": 3, "target_id": 0})
-        (_, body), = self.transport.calls_to("PncService", "PlanningNaviToGoal")
-        self.assertEqual(body["target_id"], 0)
-        self.assertEqual(self.transport.calls_to("LocalizationService", "GetTopoMsgs"), [])
+        self.assertEqual(self.transport.calls_to("PncService", "PlanningNaviToGoal"), [])
 
     def test_controlled_spatial_records_waypoints_by_map_and_navigates_after_restart(self):
         spatial = find_plugin(self.plugins, "controlled_spatial")
@@ -2173,21 +2168,19 @@ class RpcDispatchTests(unittest.TestCase):
     def test_controlled_spatial_schema_declares_x_completion(self):
         schema = find_plugin(self.plugins, "controlled_spatial").get_tool()["inputSchema"]
         self.assertEqual(schema["x-completion"], {
-            "actions": ["navigate_to_tag", "navigate_to_pose", "navi_to_goal"],
+            "actions": ["navigate_to_tag", "navigate_to_pose"],
             "timeout": 180})
         actions = schema["x-action-params"]
         self.assertEqual(set(actions), {
             "start_mapping", "stop_mapping", "list_maps", "current_map", "rename_map",
             "load_map", "delete_map", "tag_place", "list_tags", "untag_place",
             "update_tag", "navigate_to_tag", "navigate_to_pose",
-            "navi_to_goal", "stop_nav", "get_pose",
+            "stop_nav", "get_pose",
         })
         self.assertEqual(actions["stop_mapping"]["required"], ["map_name"])
         self.assertEqual(actions["list_tags"]["params"], ["map_id", "map_name"])
         self.assertEqual(actions["navigate_to_tag"]["params"], ["map_id", "map_name", "waypoint_name"])
         self.assertEqual(actions["navigate_to_tag"]["required"], ["waypoint_name"])
-        self.assertEqual(actions["navi_to_goal"]["params"], ["map_id", "map_name", "target_id"])
-        self.assertEqual(actions["navi_to_goal"]["required"], ["target_id"])
         self.assertNotIn("x-action-groups", schema)
         self.assertEqual(schema["properties"]["action"]["enum"], list(actions))
 
@@ -2224,8 +2217,8 @@ class RpcDispatchTests(unittest.TestCase):
             {"map_id": "3", "map_name": "展厅"}, {"map_id": 4, "map_name": "仓库"},
         ]}}
         with patch.object(spatial, "_nav_worker"):
-            spatial.dispatch("navi_to_goal", {"map_name": "展厅", "target_id": 0})
-        (_, request), = self.transport.calls_to("PncService", "PlanningNaviToGoal")
+            spatial.dispatch("navigate_to_pose", {"map_name": "展厅", "x": 0, "y": 0, "angle": 0})
+        (_, request), = self.transport.calls_to("PncService", "PlanningNaviToPose2D")
         self.assertEqual(request["map_id"], 3)
         self.assertEqual(spatial.dispatch("list_waypoints", {"map_name": "仓库"})["map_id"], 4)
         with self.assertRaisesRegex(ValueError, "只能填写一个"):

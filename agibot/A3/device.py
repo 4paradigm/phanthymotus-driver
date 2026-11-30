@@ -4072,7 +4072,7 @@ class ControlledSpatialPlugin:
 
     # 导航为长时间动作：声明 ACP 完成契约（tianyi2.0/g1 的 controlled_spatial
     # 同款 180 s 超时），由后台线程轮询 PncService/ActionGetState 判定到点。
-    NAV_ACTIONS = ("navi_to_goal", "navi_to_waypoint", "navi_to_pose", "linear_to_goal",
+    NAV_ACTIONS = ("navi_to_waypoint", "navi_to_pose", "linear_to_goal",
                    "linear_to_pose", "move_forward", "spin_turn",
                    "linear_to_relative", "spin_turn_and_move_forward")
     NAV_TIMEOUT_S = 180
@@ -4116,7 +4116,6 @@ class ControlledSpatialPlugin:
         "relocalization_state": ([], "查询 SLAM 的重定位任务是否运行"),
         "localization_status": ([], "检查当前地图是否持续输出有效位姿，并返回最新样本"),
         # -- 导航 --
-        "navi_to_goal": (["map_id", "map_name", "target_id"], "按目标点 ID 规划导航（PlanningNaviToGoal；异步：返回 action_id，到点后回报 ACP）"),
         "navi_to_waypoint": (["map_id", "map_name", "waypoint_name"],
                              "按点位名称精确匹配并规划导航（未指定地图时用当前工作地图；异步：返回 action_id，到点后回报 ACP）"),
         "navi_to_pose": (["map_id", "map_name", "x", "y", "angle"], "按位姿规划导航（PlanningNaviToPose2D；异步：到点后回报 ACP）"),
@@ -4150,7 +4149,7 @@ class ControlledSpatialPlugin:
         "start_mapping", "stop_mapping", "list_maps", "current_map", "rename_map",
         "load_map", "delete_map", "tag_place", "list_tags", "untag_place",
         "update_tag", "navigate_to_tag", "navigate_to_pose",
-        "navi_to_goal", "stop_nav", "get_pose",
+        "stop_nav", "get_pose",
     )
 
     def __init__(self, nodes):
@@ -4176,7 +4175,6 @@ class ControlledSpatialPlugin:
             "map_id": {"type": "integer", "description": "地图 ID，与 map_name 二选一，导航时需与重定位地图一致"},
             "old_name": {"type": "string", "description": "地图旧名称"},
             "new_name": {"type": "string", "description": "地图新名称"},
-            "target_id": {"type": "integer", "description": "目标点 id（地图点位）"},
             "waypoint_name": {"type": "string", "description": "点位完整名称（由 list_tags 查询）"},
             "x": {"type": "number", "description": "目标/重定位位姿 x（m）"},
             "y": {"type": "number", "description": "目标/重定位位姿 y（m）"},
@@ -4820,18 +4818,15 @@ class ControlledSpatialPlugin:
             matches = [point for point in self._list_waypoints(map_id)["waypoints"] if point["name"] == name]
             _require(bool(matches), f"地图 {map_id} 中没有名为 {name!r} 的点位，请使用 list_tags 查询")
             _require(len(matches) == 1,
-                     f"地图 {map_id} 中有多个名为 {name!r} 的点位，请按原生 ID 或坐标导航")
+                     f"地图 {map_id} 中有多个名为 {name!r} 的点位，请按坐标导航")
             waypoint = matches[0]
             if waypoint.get("source") == "recorded":
                 payload.update(pose=waypoint["pose"], ackerman_mode=False)
                 return self._nav_dispatch(requested_action, "PlanningNaviToPose2D", payload)
-            payload["target_id"] = waypoint["point_id"]
-        if action in ("navi_to_goal", "linear_to_goal"):
-            payload["target_id"] = self._id(args, "target_id", minimum=0)
-        if action in ("navi_to_waypoint", "navi_to_goal"):
-            payload.update(guide_line_id=0, ackerman_mode=False)
+            payload.update(target_id=waypoint["point_id"], guide_line_id=0, ackerman_mode=False)
             return self._nav_dispatch(requested_action, "PlanningNaviToGoal", payload)
         if action == "linear_to_goal":
+            payload["target_id"] = self._id(args, "target_id", minimum=0)
             return self._nav_dispatch(requested_action, "LinearNaviToGoal", payload)
         if action in ("navi_to_pose", "linear_to_pose", "linear_to_relative"):
             x, y, angle = (self._number(args, key) for key in ("x", "y", "angle"))

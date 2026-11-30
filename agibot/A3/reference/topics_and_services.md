@@ -51,7 +51,7 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 | MappingService@ADU:50807 | Get2DWholeMap | `spatial_map` | resolution/origin/occupancy grid; `spatial_map` republishes it as a `sensor/mapping` point cloud |
 | MappingService@ADU:50807 | GetStoredMapNames / GetCurrentWorkingMap / RenameMap | `controlled_spatial` (`list_maps`/`current_map`/`rename_map`) | |
 | LocalizationService@ADU:50807 | GetTopoMsgs | `controlled_spatial` (`list_tags`, `navigate_to_tag`, `tag_place`) | List native waypoints and resolve their names to IDs. `tag_place` checks native names before saving a driver waypoint. |
-| PncService@ADU:53176 | ActionNaviToPose / ActionNaviToPoint / … | `controlled_spatial` (`navi_to_goal`/`navigate_to_pose`/`navigate_to_tag`) | `task_id=0` auto-assigns; driver remembers the assigned id |
+| PncService@ADU:53176 | ActionNaviToPose / ActionNaviToPoint / … | `controlled_spatial` (`navigate_to_pose`/`navigate_to_tag`) | `task_id=0` auto-assigns; driver remembers the assigned id |
 | PncService@ADU:53176 | ActionGetState | `controlled_spatial` navigation completion polling | |
 | PncService@ADU:53176 | ActionCancelTask / ActionEmergencyStop / … | `controlled_spatial` (`stop_nav`) | |
 | SLAMRelocalizationService@ADU:50583 | SLAMStartNormalRelocalization | `controlled_spatial` (`start_relocalization`) | required before navigation |
@@ -167,8 +167,7 @@ or packages. Its messages retain the original frame and timestamp.
 selected map, followed by the map and the IDs of native points. Use
 `update_tag` or `untag_place` to maintain recorded points by name. They
 persist in `/opt/phanthy-motus/data/a3/waypoints.sqlite3` on the mounted host data
-directory. Use `navi_to_goal` with `target_id` for a native topology point, or
-`navigate_to_tag` with `waypoint_name` for a native or recorded point.
+directory. Use `navigate_to_tag` with `waypoint_name` for a native or recorded point.
 `navigate_to_tag` uses pose navigation for recorded points and the vendor
 point ID for native points. Navigation requires current map localization
 and reports device task completion or failure through ACP.
