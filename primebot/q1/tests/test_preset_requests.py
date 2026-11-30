@@ -65,7 +65,7 @@ class PresetRequestTests(unittest.TestCase):
         self.assertIsNone(self.card._active)
 
     def test_returns_id_before_reply_and_rejects_concurrent_requests_without_queue(self):
-        response = self.card.dispatch("wave", {})
+        response = self.card.dispatch("wave", {"confirm": True})
         self.assertEqual(response["state"], "request_processing")
         self.assertTrue(response["request_id"].startswith("q1_request_"))
         self.assertFalse(response["request_finished"])
@@ -74,7 +74,7 @@ class PresetRequestTests(unittest.TestCase):
         self.assertFalse(response["execution_confirmed"])
         self.assertTrue(self.channel.sent.wait(timeout=1))
         self.http.assert_not_called()
-        self.assertEqual(self.card.dispatch("make_heart", {})["state"], "busy")
+        self.assertEqual(self.card.dispatch("make_heart", {"confirm": True})["state"], "busy")
         self.assertEqual(self.card.dispatch("info", {})["active_request_id"], response["request_id"])
         self.assertEqual(len(self.channel.outgoing), 1)
         self.finish({"state": "accepted", "accepted": True, "task_id": 123,
@@ -93,7 +93,7 @@ class PresetRequestTests(unittest.TestCase):
         ids = set()
         for state in ("accepted", "idle", "rejected", "unknown", "error", "cancelled"):
             with self.subTest(state=state):
-                response = self.card.dispatch("reset", {})
+                response = self.card.dispatch("reset", {"confirm": True})
                 self.assertNotIn(response["request_id"], ids)
                 ids.add(response["request_id"])
                 self.finish({"state": state})
@@ -108,11 +108,11 @@ class PresetRequestTests(unittest.TestCase):
     def test_initializing_and_stopped_calls_have_no_id_or_later_motion(self):
         self.card._worker_ready = False
         with patch.object(self.card, "_initialization_ready", return_value=False):
-            result = self.card.dispatch("wave", {})
+            result = self.card.dispatch("wave", {"confirm": True})
         self.assertEqual(result["state"], "initializing")
         self.assertNotIn("request_id", result)
         self.card.stop()
-        self.assertEqual(self.card.dispatch("wave", {})["state"], "idle")
+        self.assertEqual(self.card.dispatch("wave", {"confirm": True})["state"], "idle")
         self.assertEqual(self.channel.outgoing, [])
         self.assertIsNone(self.card._request_thread)
         self.http.assert_not_called()
@@ -120,7 +120,7 @@ class PresetRequestTests(unittest.TestCase):
 
     def test_stop_before_worker_sends_cancels_without_replaying_on_start(self):
         with patch("preset_postures.threading.Thread") as worker:
-            response = self.card.dispatch("stand_up", {})
+            response = self.card.dispatch("stand_up", {"confirm": True})
             self.card.stop()
             self.card.start()  # Must not clear the outstanding request's stop flag.
             worker.call_args.kwargs["target"](*worker.call_args.kwargs["args"])
@@ -132,7 +132,7 @@ class PresetRequestTests(unittest.TestCase):
         self.card._request_thread = None
 
     def test_stop_after_sending_does_not_claim_physical_cancellation(self):
-        response = self.card.dispatch("wave", {})
+        response = self.card.dispatch("wave", {"confirm": True})
         self.assertTrue(self.channel.sent.wait(timeout=1))
         self.card.stop()
         self.finish({"state": "unknown", "mode_request_sent": True,
@@ -145,7 +145,7 @@ class PresetRequestTests(unittest.TestCase):
 
     def test_request_timeout_stores_unknown_and_never_replays(self):
         with patch("preset_postures.time.monotonic", side_effect=[100, 100, 126]):
-            response = self.card.dispatch("wave", {})
+            response = self.card.dispatch("wave", {"confirm": True})
             self.card._request_thread.join(timeout=2)
         self.assertFalse(self.card._request_thread.is_alive())
         result = self.card.dispatch("info", {})["last_request"]
@@ -158,7 +158,7 @@ class PresetRequestTests(unittest.TestCase):
     def test_progress_survives_transport_loss(self):
         with patch.object(self.channel, "poll", side_effect=[True, EOFError("lost")]):
             self.channel.buffer = {"event": "progress", "data": {"mode_request_sent": True}}
-            response = self.card.dispatch("wave", {})
+            response = self.card.dispatch("wave", {"confirm": True})
             self.card._request_thread.join(timeout=2)
         result = self.card.dispatch("info", {})["last_request"]
         self.assertEqual(result["request_id"], response["request_id"])
@@ -169,7 +169,7 @@ class PresetRequestTests(unittest.TestCase):
 
     def test_thread_start_failure_does_not_leave_busy_or_send_motion(self):
         with patch("preset_postures.threading.Thread.start", side_effect=RuntimeError("no thread")):
-            result = self.card.dispatch("wave", {})
+            result = self.card.dispatch("wave", {"confirm": True})
         self.assertEqual(result["state"], "error")
         self.assertNotIn("request_id", result)
         self.assertEqual(self.channel.outgoing, [None])

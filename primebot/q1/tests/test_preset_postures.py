@@ -88,9 +88,67 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(len(MOTIONS), 16)
         self.assertEqual(set(schema["properties"]["action"]["enum"]),
                          set(BASIC_POSTURES) | set(PRESETS) | set(MOTIONS) | {"reset", "status"})
-        self.assertTrue(all(entry["params"] == [] for entry in schema["x-action-params"].values()))
+        movement_actions = set(BASIC_POSTURES) | set(PRESETS) | set(MOTIONS) | {"reset"}
+        self.assertTrue(schema["x-is-dangerous"])
+        self.assertEqual(schema["properties"]["confirm"]["type"], "boolean")
+        self.assertNotIn("default", schema["properties"]["confirm"])
+        for action in movement_actions:
+            self.assertEqual(schema["x-action-params"][action]["params"], ["confirm"])
+        self.assertEqual(schema["x-action-params"]["status"]["params"], [])
+        conditional = schema["allOf"][0]
+        self.assertEqual(set(conditional["if"]["properties"]["action"]["enum"]), movement_actions)
+        self.assertEqual(conditional["then"]["required"], ["confirm"])
+        self.assertIs(conditional["then"]["properties"]["confirm"]["const"], True)
         self.assertNotIn("x-completion", schema)  # Request ACK is not physical completion.
         self.assertIsNone(card.dispatch("invented_motion", {}))
+
+    def test_every_motion_requires_boolean_confirmation_before_worker_contact(self):
+        from common.vendor_runtime import DriverBundle
+        card = PresetPosturesCard("test", None, 93)
+        bundle = DriverBundle([card])
+        with patch.object(card, "_connection") as connection, \
+                patch("preset_postures.threading.Thread") as thread:
+            for action in (*BASIC_POSTURES, *PRESETS, *MOTIONS, "reset"):
+                for args in ({}, {"confirm": False}, {"confirm": None}, {"confirm": "true"},
+                             {"confirm": 1}, {"confirm": []}, {"confirm": {}}):
+                    with self.subTest(action=action, args=args):
+                        result = bundle.dispatch("preset_postures", {"action": action, **args})
+                        self.assertEqual(result["state"], "rejected")
+                        self.assertEqual(result["code"], "CONFIRM_REQUIRED")
+                        self.assertIs(result["accepted"], False)
+                        self.assertIs(result["execution_confirmed"], False)
+                        self.assertFalse(result["mode_request_sent"])
+                        self.assertFalse(result["motion_request_sent"])
+                        self.assertNotIn("request_id", result)
+                        self.assertFalse(card._call_lock.locked())
+                        self.assertIsNone(card._active_request_id)
+            connection.assert_not_called()
+            thread.assert_not_called()
+
+    def test_confirmation_does_not_bypass_readiness_or_carry_over_to_next_request(self):
+        card = PresetPosturesCard("test", None, 93)
+        with patch.object(card, "_connection", return_value=(Mock(), Mock(), Mock())) as connection, \
+                patch.object(card, "_initialization_ready", return_value=False), \
+                patch.object(card, "_perform_request") as perform:
+            for action in (*BASIC_POSTURES, *PRESETS, *MOTIONS, "reset"):
+                with self.subTest(action=action):
+                    result = card.dispatch(action, {"confirm": True})
+                    self.assertEqual(result["state"], "initializing")
+                    self.assertFalse(result["mode_request_sent"])
+                    self.assertFalse(result["motion_request_sent"])
+                    count = connection.call_count
+                    result = card.dispatch(action, {})
+                    self.assertEqual(result["code"], "CONFIRM_REQUIRED")
+                    self.assertEqual(connection.call_count, count)
+            perform.assert_not_called()
+
+    def test_readonly_info_and_lifecycle_do_not_require_confirmation(self):
+        card = PresetPosturesCard("test", None, 93)
+        with patch.object(card, "_connection") as connection:
+            self.assertEqual(card.dispatch("info", {})["state"], "ready")
+            self.assertEqual(card.dispatch("stop", {})["state"], "idle")
+            self.assertEqual(card.dispatch("start", {})["state"], "ready")
+            connection.assert_not_called()
 
     def test_all_documented_presets_prepare_wbc_then_send_once(self):
         for action, (number, _) in PRESETS.items():
@@ -279,7 +337,7 @@ class PresetTests(unittest.TestCase):
             card.dispatch("stop", {})
             card.stop()
             with card._call_lock:
-                self.assertEqual(card.dispatch("wave", {})["state"], "busy")
+                self.assertEqual(card.dispatch("wave", {"confirm": True})["state"], "busy")
             context.assert_not_called()
 
     def test_quaternion_validation(self):
@@ -360,7 +418,7 @@ class DdsPresetTests(unittest.TestCase):
         card = PresetPosturesCard("test", None, 93)
         try:
             card.start()
-            first = card.dispatch("wave", {})
+            first = card.dispatch("wave", {"confirm": True})
             self.assertEqual(first["state"], "initializing")
             self.assertFalse(first["motion_request_sent"])
             self.assertFalse(first["mode_request_sent"])
@@ -376,7 +434,7 @@ class DdsPresetTests(unittest.TestCase):
             self.assertEqual(calls, [])  # The cold-start wave was never queued.
             worker_pid = None
             for action in ("status", "wave", "reset", "boxing"):
-                result = card.dispatch(action, {})
+                result = card.dispatch(action, {"confirm": True})
                 if action != "status":
                     self.assertEqual(result["state"], "request_processing")
                     request_id = result["request_id"]
@@ -403,7 +461,7 @@ class DdsPresetTests(unittest.TestCase):
                                     ("SetMcAction", 1002),
                                     ("SetMcMotion", "BOXING", 1, 2, "", "")])
             card.dispatch("stop", {})
-            self.assertEqual(card.dispatch("wave", {})["state"], "idle")
+            self.assertEqual(card.dispatch("wave", {"confirm": True})["state"], "idle")
             self.assertEqual(len(calls), 5)
             card.start()
             started = time.monotonic()

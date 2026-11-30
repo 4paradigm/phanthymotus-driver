@@ -301,7 +301,19 @@ class PresetPosturesCard:
                         for name, (_, label) in MOTIONS.items()})
         actions.update(reset=([], "复位上肢动画，或请求结束全身动作返回走跑模式；不是急停，可能被固件拒绝。"),
                        status=([], "刷新运控状态和上次请求，不运动。"))
-        schema = action_schema(actions, {})
+        movement_actions = [name for name in actions if name != "status"]
+        for name in movement_actions:
+            params, description = actions[name]
+            actions[name] = ([*params, "confirm"], description)
+        schema = action_schema(actions, {
+            "confirm": {"type": "boolean",
+                        "description": "每次运动须显式传入 true，确认现场姿态、活动空间及急停准备；不设默认值。"},
+        })
+        schema["x-is-dangerous"] = True
+        schema["allOf"] = [{
+            "if": {"properties": {"action": {"enum": movement_actions}}, "required": ["action"]},
+            "then": {"required": ["confirm"], "properties": {"confirm": {"const": True}}},
+        }]
         # No x-completion: SDK request acceptance is not a terminal physical
         # event. Long request processing uses a separate, pollable request_id.
         schema["properties"]["action"]["description"] = "；".join(
@@ -309,7 +321,7 @@ class PresetPosturesCard:
         ) + "；reset=动作复位；status=状态查询"
         definition = tool(self.PREFIX, "actuator",
                           "启元 Q1 出厂动作：躺下、趴下、自主站起、折叠收储、挥手、比心及舞蹈等。"
-                          "各动作有独立姿态要求，开启画布不会运动。请求立即返回 request_id，"
+                          "运动须显式 confirm=true，各动作有独立姿态要求，开启画布不会运动。请求立即返回 request_id，"
                           "用 info/status 的 last_request 查询处理结果；不提供物理完成通知。"
                           "执行回执表示请求被接受，不代表动作完成。",
                           schema)
@@ -437,6 +449,11 @@ class PresetPosturesCard:
             return {"state": "idle", "message": "已取消后续调度；已送达机器人的动作不保证停止，请使用官方急停"}
         if not isinstance(action, str) or action not in (*PRESETS, *MOTIONS, *BASIC_POSTURES, "reset", "status"):
             return None
+        if action != "status" and (not isinstance(args, dict) or args.get("confirm") is not True):
+            return {"state": "rejected", "code": "CONFIRM_REQUIRED", "action": action,
+                    "accepted": False, "execution_confirmed": False,
+                    "mode_request_sent": False, "motion_request_sent": False,
+                    "message": "本次运动需要显式传入布尔值 confirm=true；请先确认现场条件，未发送或排队动作"}
         action = "info" if action == "status" else action
         if not self._call_lock.acquire(blocking=False):
             return {"state": "busy", "message": "已有请求处理中；本次请求未排队"}
