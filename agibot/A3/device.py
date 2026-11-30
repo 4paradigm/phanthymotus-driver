@@ -4076,7 +4076,7 @@ class ControlledSpatialPlugin:
     _RELOCALIZATION_TIMEOUT_S = 45.0
     _RELOCALIZATION_POLL_S = 0.25
     _RELOCALIZATION_POSE_SAMPLES = 3
-    _GLOBAL_RELOCALIZATION_HELP = "重定位成功会自动停止，失败原因见 localization_status，无需手动停止。"
+    _GLOBAL_RELOCALIZATION_HELP = "重定位成功会自动停止，失败时本次调用直接返回原因，无需手动停止。"
 
     # Official PncServiceState names are normalized alongside legacy responses.
     _NAV_TERMINAL_STATES = {"finished", "finish", "complete", "completed", "done",
@@ -4336,34 +4336,35 @@ class ControlledSpatialPlugin:
                     # Wait for distinct fresh map samples after the firmware
                     # has finished and resumed tracking.
                     cutoff = time.time_ns()
-                    self.nodes.wait_for_localization(
+                    pose = self.nodes.wait_for_localization(
                         produced_after_ns=cutoff, min_samples=self._RELOCALIZATION_POSE_SAMPLES)
                     with self._nav_lock:
                         if cancel.is_set():
-                            return
+                            break
                         if self._current_map_id() != map_id:
                             self._clear_global_relocalization()
                             self._relocalization_reason = "重定位期间工作地图已切换"
-                            return
+                            return {"state": "failed", "map_id": map_id,
+                                    "reason": self._relocalization_reason}
                         if (not self._slam_running(self.nodes.rpc.relocalization_state())
                                 and self._slam_running(self.nodes.rpc.localization_state())
                                 and time.monotonic() < deadline):
                             self._clear_global_relocalization()
                             self._map_requires_relocalization = False
-                            return
+                            return {"state": "ready", "map_id": map_id, "pose": pose}
                 else:
                     reason = "尚未确认全局重定位成功并恢复定位"
             except (OSError, RpcError, ValueError) as exc:
                 reason = str(exc)
             with self._nav_lock:
                 if cancel.is_set():
-                    return
+                    break
                 self._relocalization_reason = reason
             cancel.wait(self._RELOCALIZATION_POLL_S)
 
         with self._nav_lock:
             if cancel.is_set():
-                return
+                return {"state": "cancelled", "map_id": map_id, "reason": "全局重定位已取消"}
             self._relocalization_reason = f"全局重定位确认超时。{reason}"
             try:
                 if self._current_map_id() == map_id:
@@ -4372,8 +4373,9 @@ class ControlledSpatialPlugin:
                     self._clear_global_relocalization()
             except (OSError, RpcError, ValueError) as exc:
                 self._relocalization_reason += f"。取消失败：{exc}"
-                return
-            self._relocalization_reason = f"全局重定位确认超时。{reason}"
+            else:
+                self._relocalization_reason = f"全局重定位确认超时。{reason}"
+            return {"state": "failed", "map_id": map_id, "reason": self._relocalization_reason}
 
     def _native_waypoints(self, map_id):
         response = self.nodes.rpc.get_topo_msgs(map_id)
@@ -4589,6 +4591,25 @@ class ControlledSpatialPlugin:
                 return self._map_response(response, map_name=map_name)
             return jsonable(response)
 
+    def _start_global_relocalization(self, args):
+        with self._nav_lock:
+            _require(self._active_task_id is None, "请先结束当前导航任务")
+            _require(self._global_relocalization_map is None, "请先结束当前全局重定位")
+            map_id = self._map_id(args)
+            _require(self._current_map_id() == map_id, "请先切换到目标地图")
+            tracking_was_stopped = not self._slam_running(self.nodes.rpc.localization_state())
+            self._clear_global_relocalization()
+            self._map_requires_relocalization = True
+            try:
+                self.nodes.rpc.start_global_relocalization(map_id)
+            except (OSError, RpcError, ValueError) as exc:
+                self._relocalization_reason = str(exc)
+                return {"state": "failed", "map_id": map_id, "reason": str(exc)}
+            self._global_relocalization_map = map_id
+            self._relocalization_reason = "正在确认全局重定位结果"
+            cancel = self._relocalization_cancel = threading.Event()
+        return self._monitor_global_relocalization(map_id, cancel, tracking_was_stopped)
+
     def _dispatch_relocalization(self, action, args):
         with self._nav_lock:
             _require(self._active_task_id is None, "请先结束当前导航任务")
@@ -4599,21 +4620,6 @@ class ControlledSpatialPlugin:
                 self._clear_global_relocalization()
                 self._map_requires_relocalization = True
                 return self._map_response(response, map_id=map_id)
-            if action == "start_global_relocalization":
-                _require(self._global_relocalization_map is None, "请先结束当前全局重定位")
-                map_id = self._map_id(args)
-                _require(self._current_map_id() == map_id, "请先切换到目标地图")
-                tracking_was_stopped = not self._slam_running(self.nodes.rpc.localization_state())
-                self._clear_global_relocalization()
-                self._map_requires_relocalization = True
-                response = self.nodes.rpc.start_global_relocalization(map_id)
-                self._global_relocalization_map = map_id
-                self._relocalization_reason = "正在确认全局重定位结果"
-                cancel = self._relocalization_cancel = threading.Event()
-                threading.Thread(target=self._monitor_global_relocalization,
-                                 args=(map_id, cancel, tracking_was_stopped),
-                                 name="a3-global-relocalization", daemon=True).start()
-                return jsonable(response)
             if action == "stop_global_relocalization":
                 # Compatibility for existing workflows, omitted from the canvas action list.
                 return self._stop_global_relocalization()
@@ -4647,7 +4653,9 @@ class ControlledSpatialPlugin:
             return {"state": "ready", "last_task_id": self.last_task_id}
         if action in ("start_mapping", "stop_save", "stop_discard"):
             return self._dispatch_mapping(action, args)
-        if action in ("set_current_map", "start_global_relocalization", "stop_global_relocalization",
+        if action == "start_global_relocalization":
+            return self._start_global_relocalization(args)
+        if action in ("set_current_map", "stop_global_relocalization",
                       "start_relocalization", "stop_relocalization"):
             return self._dispatch_relocalization(action, args)
         if action == "list_maps":

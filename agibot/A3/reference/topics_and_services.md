@@ -138,14 +138,13 @@ exactly, with surrounding whitespace ignored. The driver rejects ambiguous
 names and checks the saved map list before saving or renaming a map.
 
 Use `set_current_map` to select the saved map and call
-`start_global_relocalization`. The driver monitors completion in the background.
+`start_global_relocalization`. The call waits for the localization outcome.
 It requires SLAM to finish relocalizing, restart tracking, and produce three
 distinct fresh map-frame odometry samples after that transition. It then
-marks localization ready automatically. Check `localization_status` for the
-result. The SLAM RPC exposes running flags, so the driver uses these checks as
+returns `state: ready` and the confirmed pose. The SLAM RPC exposes running flags, so the driver uses these checks as
 readiness criteria. If it cannot confirm readiness within 45 seconds, it
 attempts to cancel the task and keeps waypoint recording and navigation gated.
-`localization_status` reports the failure reason when readiness cannot be
+The same call returns `state: failed` and `reason` when readiness cannot be
 confirmed. Global relocalization requires no manual stop in the canvas.
 `relocalization_state` queries the SLAM task. For manual localization, use `start_relocalization`
 with the map directory and `stop_relocalization` with all of `x`, `y` and

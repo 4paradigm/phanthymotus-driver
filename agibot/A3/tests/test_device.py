@@ -2050,10 +2050,13 @@ class RpcDispatchTests(unittest.TestCase):
             self.transport.responses["MappingService/GetCurrentWorkingMap"] = {"data": {"map_id": "3"}}
             with patch.object(reloaded, "_nav_worker"), \
                     patch.object(self.nodes, "wait_for_localization", return_value=pose):
-                result = reloaded.dispatch("navi_to_waypoint", args)
-            (_, payload), = self.transport.calls_to("PncService", "PlanningNaviToPose2D")
-            self.assertEqual(payload, {"map_id": 3, "task_id": 0, "pose": pose, "ackerman_mode": False})
-            self.assertEqual(result["state"], "navigating")
+                for _ in range(3):
+                    result = reloaded.dispatch("navi_to_waypoint", args)
+                    self.assertEqual(result["state"], "navigating")
+            expected = {"map_id": 3, "task_id": 0, "pose": pose, "ackerman_mode": False}
+            self.assertEqual([body for _, body in self.transport.calls_to("PncService", "PlanningNaviToPose2D")],
+                             [expected] * 3)
+            self.assertEqual(reloaded.dispatch("list_waypoints", {})["waypoints"][0]["pose"], pose)
 
     def test_controlled_spatial_rejects_recording_when_working_map_changes(self):
         spatial = find_plugin(self.plugins, "controlled_spatial")
@@ -2271,10 +2274,13 @@ class RpcDispatchTests(unittest.TestCase):
 
         self.transport.responses["SLAMLocalizationService/SLAMGetCurrentLocalizationState"] = {"isRunning": False}
         with patch.object(spatial, "_monitor_global_relocalization", side_effect=monitor):
-            spatial.dispatch("start_global_relocalization", {"map_id": 3})
+            worker = threading.Thread(target=spatial.dispatch,
+                                      args=("start_global_relocalization", {"map_id": 3}), daemon=True)
+            worker.start()
             self.assertTrue(worker_started.wait(timeout=2))
             self.assertEqual(spatial.dispatch("stop", {}), {"state": "idle"})
             self.assertTrue(worker_stopped.wait(timeout=2))
+            worker.join(timeout=2)
 
         (_, request), = self.transport.calls_to("RelocalizationService", "StopGlobalRelocalization")
         self.assertEqual(request["command"], "RelocalizationCommand_GLOBAL_CANCEL")
@@ -2455,7 +2461,8 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(self.transport.calls_to("MappingService", "SetCurrentWorkingMap")[0][1]["map_id"], 3)
         self.assertEqual(spatial.dispatch("localization_status", {})["state"], "unavailable")
         self.transport.responses["SLAMLocalizationService/SLAMGetCurrentLocalizationState"] = {"isRunning": False}
-        spatial.dispatch("start_global_relocalization", {})
+        with patch.object(spatial, "_monitor_global_relocalization"):
+            spatial.dispatch("start_global_relocalization", {})
         (_, request), = self.transport.calls_to("RelocalizationService", "StartGlobalRelocalization")
         self.assertEqual(request["command"], "RelocalizationCommand_GLOBAL_START")
         self.assertEqual(request["map_id"], 3)
@@ -2490,9 +2497,16 @@ class RpcDispatchTests(unittest.TestCase):
         nav = {"map_id": 3, "angle": 0.2}
         pose = {"position": {"x": 1, "y": 2}, "angle": 0}
         saw_tracking_stopped = threading.Event()
+        started = threading.Event()
         collecting = threading.Event()
         fresh_samples = threading.Event()
         original_state = self.nodes.rpc.localization_state
+        original_start = self.nodes.rpc.start_global_relocalization
+
+        def start_relocalization(map_id):
+            result = original_start(map_id)
+            started.set()
+            return result
 
         def tracking_state():
             result = original_state()
@@ -2508,10 +2522,14 @@ class RpcDispatchTests(unittest.TestCase):
 
         self.nodes.wait_for_localization.side_effect = read_pose
         with tempfile.TemporaryDirectory() as folder, patch.object(spatial, "_nav_worker"), \
-                patch.object(self.nodes.rpc, "localization_state", side_effect=tracking_state):
+                patch.object(self.nodes.rpc, "localization_state", side_effect=tracking_state), \
+                patch.object(self.nodes.rpc, "start_global_relocalization", side_effect=start_relocalization):
             spatial.waypoint_db = Path(folder) / "waypoints.sqlite3"
-            spatial.dispatch("start_global_relocalization", {"map_id": 3})
-            worker_cancel = spatial._relocalization_cancel
+            results = []
+            worker = threading.Thread(target=lambda: results.append(spatial.dispatch(
+                "start_global_relocalization", {"map_id": 3})), daemon=True)
+            worker.start()
+            self.assertTrue(started.wait(timeout=2))
             try:
                 for action, args in (("tag_place", tag), ("spin_turn", nav)):
                     with self.assertRaisesRegex(ValueError, "重定位"):
@@ -2531,7 +2549,8 @@ class RpcDispatchTests(unittest.TestCase):
                 self.assertEqual(self.transport.calls_to("PncService", "SpinTurn"), [])
 
                 fresh_samples.set()
-                self.assertTrue(worker_cancel.wait(timeout=2))
+                worker.join(timeout=2)
+                self.assertEqual(results, [{"state": "ready", "map_id": 3, "pose": pose}])
                 self.assertEqual(self.transport.calls_to("RelocalizationService", "StopGlobalRelocalization"), [])
                 self.assertEqual(spatial.dispatch("localization_status", {})["state"], "ready")
                 schema = spatial.get_tool()["inputSchema"]
@@ -2546,27 +2565,37 @@ class RpcDispatchTests(unittest.TestCase):
                 self.assertEqual(spatial.dispatch("spin_turn", nav)["state"], "navigating")
             finally:
                 fresh_samples.set()
-                worker_cancel.set()
+                worker.join(timeout=2)
 
     def test_controlled_spatial_relocalization_timeout_cancels_without_unlocking_pose(self):
         spatial = self._localized_spatial(3)
         spatial._RELOCALIZATION_TIMEOUT_S = 0
         self.transport.responses["SLAMLocalizationService/SLAMGetCurrentLocalizationState"] = {"isRunning": True}
-        with spatial._nav_lock:
-            spatial._global_relocalization_map = 3
-            spatial._map_requires_relocalization = True
-            cancel = spatial._relocalization_cancel = threading.Event()
-        spatial._monitor_global_relocalization(3, cancel, tracking_was_stopped=False)
-        self.assertTrue(cancel.is_set())
+        result = spatial.dispatch("start_global_relocalization", {"map_id": 3})
+        self.assertEqual(result["state"], "failed")
+        self.assertIn("超时", result["reason"])
+        self.assertIsNone(spatial._global_relocalization_map)
         self.assertEqual(len(self.transport.calls_to("RelocalizationService", "StopGlobalRelocalization")), 1)
         self.assertIn("超时", spatial.dispatch("localization_status", {})["reason"])
         self.nodes.wait_for_localization.assert_not_called()
+
+    def test_controlled_spatial_returns_relocalization_rpc_rejection_in_result(self):
+        spatial = self._localized_spatial(3)
+        self.transport.responses["SLAMLocalizationService/SLAMGetCurrentLocalizationState"] = {"isRunning": True}
+        self.transport.responses["RelocalizationService/StartGlobalRelocalization"] = {
+            "header": {"code": "1", "msg": "map rejected"},
+        }
+        result = spatial.dispatch("start_global_relocalization", {"map_id": 3})
+        self.assertEqual(result["state"], "failed")
+        self.assertIn("map rejected", result["reason"])
+        self.assertIsNone(spatial._global_relocalization_map)
 
     def test_controlled_spatial_can_retry_when_firmware_relocalization_already_stopped(self):
         spatial = self._localized_spatial(3)
         self.transport.responses["SLAMLocalizationService/SLAMGetCurrentLocalizationState"] = {"isRunning": False}
         stop_rpc = "RelocalizationService/StopGlobalRelocalization"
-        spatial.dispatch("start_global_relocalization", {"map_id": 3})
+        with patch.object(spatial, "_monitor_global_relocalization"):
+            spatial.dispatch("start_global_relocalization", {"map_id": 3})
 
         self.transport.responses[stop_rpc] = {"header": {"code": "1", "msg": "unexpected"}}
         with self.assertRaises(device.RpcError):
@@ -2579,7 +2608,8 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(spatial.dispatch("stop_global_relocalization", {}), {"state": "already_stopped"})
         self.assertEqual(spatial.dispatch("localization_status", {})["state"], "unavailable")
         self.nodes.wait_for_localization.assert_not_called()
-        spatial.dispatch("start_global_relocalization", {"map_id": 3})
+        with patch.object(spatial, "_monitor_global_relocalization"):
+            spatial.dispatch("start_global_relocalization", {"map_id": 3})
         self.assertEqual(len(self.transport.calls_to("RelocalizationService", "StartGlobalRelocalization")), 2)
         spatial.dispatch("stop_global_relocalization", {})
 
