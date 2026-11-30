@@ -588,3 +588,33 @@ class TrackerCancelProofTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError,'cancel_unconfirmed'):
                         module.confirm_tracker_cancel(ros,object,42)
                 setattr(path,name,previous)
+
+
+class AvoidanceCancelRecoveryTests(unittest.TestCase):
+    def test_only_explicit_avoidance_rejection_after_producer_cancel_can_restart(self):
+        module=helper();ros=object()
+        for error,cancelled in [('native_tracker_cancel_unconfirmed',True),
+                ('native_tracker_cancel_rejected_while_avoiding',False)]:
+            with patch.object(module,'tracker_command',side_effect=RuntimeError(error)), \
+                    patch.object(module,'tracker_process_identity') as identity:
+                with self.assertRaisesRegex(RuntimeError,error):module.cancel_tracker_held(ros,{},cancelled)
+                identity.assert_not_called()
+
+    def test_held_avoidance_recovery_respawns_only_tracker_then_confirms_empty_queue(self):
+        module=helper();ros=object();request={}
+        proxy=Mock();proxy.__enter__=Mock(return_value=proxy);proxy.__exit__=Mock(return_value=False)
+        proxy.shutdown.return_value=(1,'',0)
+        master=types.SimpleNamespace(getSystemState=lambda:[[],[],[('/path_track_request_service',['/lqr_path_track'])]])
+        with patch.dict(sys.modules,{'nav_msgs.msg':types.SimpleNamespace(Odometry=object),
+                'rosgraph':types.SimpleNamespace(Master=lambda *a:master)}), \
+                patch.object(module,'tracker_command',side_effect=[RuntimeError('native_tracker_cancel_rejected_while_avoiding'),None]) as command, \
+                patch.object(module,'confirm_software_stop') as held, \
+                patch.object(module,'confirm_stationary') as stationary, \
+                patch.object(module,'tracker_process_identity',side_effect=[('old',1),('new',2)]), \
+                patch.object(module.os.path,'realpath',return_value='/opt/jaten/lib/lqr_path_track/lqr_path_track_node'), \
+                patch('xmlrpc.client.ServerProxy',return_value=proxy), \
+                patch.object(module,'ensure_tracker_map_ready') as ready:
+            module.cancel_tracker_held(ros,request,True)
+            self.assertEqual(command.call_count,2)
+            proxy.shutdown.assert_called_once();ready.assert_called_once_with(ros)
+            self.assertEqual(held.call_count,2);self.assertEqual(stationary.call_count,2)

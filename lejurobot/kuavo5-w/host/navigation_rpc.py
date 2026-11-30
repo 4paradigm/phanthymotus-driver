@@ -417,6 +417,8 @@ def tracker_command(rospy, operation, request=None):
         # Unlike PAUSE, factory CANCEL accepts the direct-point task family.
         # Prove its queue is empty; a wrapper cancel alone can leave edge 0.
         from nav_msgs.msg import Odometry
+        if response.success is False and getattr(response, 'response_code', None) == 100728850:
+            raise RuntimeError('native_tracker_cancel_rejected_while_avoiding')
         confirm_tracker_cancel(rospy, Odometry, message.request_id)
         return
     # A repeated pause/resume can be rejected as already in that state. Do
@@ -569,6 +571,52 @@ def confirm_tracker_cancel(rospy, Odometry, request_id):
         else:
             count = 0
     raise RuntimeError('native_tracker_cancel_unconfirmed')
+
+
+def cancel_tracker_held(rospy, request, producer_cancelled):
+    """Recover a vendor queue that refuses CANCEL during avoidance, held only."""
+    try:
+        tracker_command(rospy, 5, request)
+        return
+    except RuntimeError as exc:
+        if str(exc) != 'native_tracker_cancel_rejected_while_avoiding' or not producer_cancelled:
+            raise
+    from nav_msgs.msg import Odometry
+    import xmlrpc.client
+    import rosgraph
+    confirm_software_stop(rospy, True)
+    confirm_stationary(rospy, Odometry)
+    old = tracker_process_identity()
+    # Restart only the known respawned factory tracker, never controller/motor
+    # processes or the task producer. The latter must already confirm cancel.
+    executable = os.path.realpath('/proc/%d/exe' % old[1])
+    if executable != '/opt/jaten/lib/lqr_path_track/lqr_path_track_node':
+        raise RuntimeError('native_tracker_recovery_process_unconfirmed')
+    class Transport(xmlrpc.client.Transport):
+        def make_connection(self, host):
+            connection = super().make_connection(host)
+            connection.timeout = 1.
+            return connection
+    with xmlrpc.client.ServerProxy(old[0], transport=Transport()) as proxy:
+        code, _, _ = proxy.shutdown('/motus_navigation_rpc', 'Clear rejected avoidance task while chassis held')
+    if code != 1:
+        raise RuntimeError('native_tracker_recovery_restart_rejected')
+    end = time.monotonic() + 15.
+    while time.monotonic() < end:
+        try:
+            if tracker_process_identity() != old:
+                master = rosgraph.Master('/motus_navigation_rpc')
+                if dict(master.getSystemState()[2]).get('/path_track_request_service') == ['/lqr_path_track']:
+                    break
+        except RuntimeError:
+            pass
+        time.sleep(.2)
+    else:
+        raise RuntimeError('native_tracker_recovery_restart_unconfirmed')
+    ensure_tracker_map_ready(rospy)
+    tracker_command(rospy, 5, request)
+    confirm_software_stop(rospy, True)
+    confirm_stationary(rospy, Odometry)
 
 
 def confirm_software_stop(rospy, expected, require_healthy=False):
@@ -1165,7 +1213,7 @@ def main(request):
             confirm_software_stop(rospy, True)
             if operation == 'soft_stop':
                 if command(2, allow_empty_cancel=True):
-                    tracker_command(rospy, 5, request)
+                    cancel_tracker_held(rospy, request, True)
             confirm_stationary(rospy, Odometry)
             if not state().soft_estop:
                 raise RuntimeError('chassis_soft_stop_unconfirmed')
@@ -1180,7 +1228,7 @@ def main(request):
         cancelled = command(2, allow_empty_cancel=True)
         request['_preparation_stage'] = 'pause_old_tracker'
         if cancelled:
-            tracker_command(rospy, 5, request)
+            cancel_tracker_held(rospy, request, True)
         request['_preparation_stage'] = 'confirm_cancel_stationary'
         confirm_stationary(rospy, Odometry)
         current = state()
@@ -1265,7 +1313,7 @@ def main(request):
                 if mode == 0:
                     confirm_software_stop(rospy, True)
             request['_navigation_stage'] = 'pause_old_tracker'
-            tracker_command(rospy, 5, request)
+            cancel_tracker_held(rospy, request, True)
             confirm_stationary(rospy, Odometry)
             request['_navigation_stage'] = 'configure_point_navigation'
             ensure_native_planner(rospy)
@@ -1339,7 +1387,7 @@ def main(request):
         except Exception:
             pass
         try:
-            tracker_command(rospy, 5, request)
+            cancel_tracker_held(rospy, request, cancelled)
             tracker_paused = True
         except Exception:
             pass

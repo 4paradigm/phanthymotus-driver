@@ -960,6 +960,19 @@ class DriverContractTests(unittest.TestCase):
         self.assertEqual(self.ros.services, [])
         self.assertEqual(self.ros.published, [])
 
+    def test_transient_refresh_timeout_preserves_only_original_unexpired_enable_proof(self):
+        verified=self.bundle.state._enable_verified_at
+        self.ros.replay_enable=False
+        self.bundle.state.verify_enable()
+        self.assertIs(self.bundle.state.confirmed_enable(),True)
+        self.assertEqual(self.bundle.state._enable_verified_at,verified)
+        self.bundle.state._enable_verified_at=time.monotonic()-driver.ENABLE_LEASE_S-1
+        self.bundle.state.verify_enable()
+        with self.assertRaisesRegex(RuntimeError,'verification is missing or stale'):
+            self.bundle.state.confirmed_enable()
+        self.assertFalse(self.ros.services)
+        self.assertFalse(self.ros.published)
+
     def test_enable_probe_requires_one_publisher_and_actual_redelivery(self):
         for publishers in ([], ['/one', '/two'], None):
             self.ros.enable_publishers = publishers

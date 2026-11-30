@@ -252,6 +252,22 @@ class BridgeGateTests(unittest.TestCase):
             bridge.return_thread.join(1)
         bundle.start_motion.assert_called_once()
 
+    def test_card_automatic_enable_cannot_bypass_navigation_idle_window(self):
+        bundle,enabled=self.remote_bundle();bridge=UpperVelocityBridge(bundle)
+        bundle._upper_route_key=None;bundle.start_motion=Mock(return_value=('id',None))
+        bridge.last_control=False;enabled[0]=True
+        bundle.tracker._active={'base':'navigation'}
+        bridge.consider_return()
+        self.assertFalse(bridge.external_resume)
+        bundle.tracker._active.clear()
+        bridge.external_resume=True  # Even an older enable edge must expire.
+        with patch('mapping_keyboard.time.monotonic',return_value=100.):
+            bridge.request_return('controlled_spatial',{'completion_basis':'native_task_id_arrival'})
+        with patch('mapping_keyboard.time.monotonic',return_value=105.):
+            bridge.consider_return()
+        bundle.start_motion.assert_not_called()
+        self.assertFalse(bridge.external_resume)
+
     def test_new_navigation_defers_a_pending_remote_return_again(self):
         bundle,_=self.remote_bundle();bridge=UpperVelocityBridge(bundle)
         with patch('mapping_keyboard.time.monotonic',return_value=200.):

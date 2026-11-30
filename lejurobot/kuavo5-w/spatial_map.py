@@ -237,12 +237,19 @@ class SpatialMap:
                 self.running = False
                 self.started.clear()
                 self.latest_pose = None
+                self.pose = None
+                self.current = None
+                if self.publisher is not None:
+                    msg = self.message_type()
+                    msg.data = array('B', encode_frame(None, b'', [0, 0, 0, 0], [], []))
+                    self.publisher.publish(msg)
                 return {'state': 'idle'}
             elif action != 'info':
                 return {'state': 'error', 'error': 'unsupported_action'}
             return {'state': 'ready' if self.running else 'idle', 'topic_out': self.output,
                     'selected_map': self.selected, 'displayed_map': self.current,
-                    'tags': self.tags, 'pose': self.pose if self.running else None, 'error': self.error}
+                    'tags': self.tags, 'pose': self.pose if self.running else None,
+                    'pose_available': bool(self.running and self.pose is not None), 'error': self.error}
 
     def _start_locked(self):
         if self.publisher is None:

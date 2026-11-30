@@ -337,6 +337,7 @@ class UpperVelocityBridge:
     def request_return(self, tool,result=None):
         if tool in ('base_drive','base_servo','controlled_spatial'):
             self.return_requested = True
+            self.external_resume = False
             navigation = str((result or {}).get('completion_basis','')).startswith('native_task_id')
             self.return_after = time.monotonic() + (10. if navigation else 0.)
 
@@ -363,7 +364,8 @@ class UpperVelocityBridge:
                 self.return_requested=self.external_resume=False
                 self.last_control=enabled
                 return
-            if self.last_control is False and enabled is True:
+            if (self.last_control is False and enabled is True
+                    and not b.tracker._active and b._transition is None):
                 # An operator's explicit controller re-enable is a new action;
                 # this monitor never issues enable_control itself.
                 self.return_requested=self.external_resume=True

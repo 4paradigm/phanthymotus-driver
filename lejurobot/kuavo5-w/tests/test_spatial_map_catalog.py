@@ -88,6 +88,8 @@ class PreviewCatalogTests(unittest.TestCase):
                     preview.dispatch('select_map',{'map_name':'new'});wait_for('new')
                     self.assertIs(preview.thread,thread)
                     preview.dispatch('stop',{})
+                    self.assertIsNone(frames[-1])
+                    self.assertFalse(preview.dispatch('info',{})['pose_available'])
                     preview.dispatch('select_map',{'map_name':'old'});wait_for('old')
                     self.assertTrue(preview.running)
                     self.assertIs(preview.thread,thread)

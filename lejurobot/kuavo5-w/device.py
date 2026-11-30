@@ -294,6 +294,7 @@ class RobotState:
         Official rosbridge replays the publisher's latch on repeated subscribe.
         """
         connected, generation = self._sync_session()
+        definitive_failure = False
         try:
             if not connected:
                 raise ConnectionError('ROS bridge disconnected')
@@ -302,6 +303,7 @@ class RobotState:
             publishers = response.get('publishers')
             if (not isinstance(publishers, list) or len(publishers) != 1
                     or not isinstance(publishers[0], str) or not publishers[0]):
+                definitive_failure = True
                 raise RuntimeError('expected exactly one control-enable publisher')
             issued = time.monotonic()
             self.ros1.subscribe(ENABLE_TOPIC, 'std_msgs/Bool',
@@ -322,8 +324,12 @@ class RobotState:
         except Exception as exc:
             with self._lock:
                 if self._generation == generation:
-                    self._enable_verified_at = None
-                    self._enable_publishers = []
+                    # A missed refresh does not revoke an unexpired proof.
+                    # Publisher loss is definitive; timeouts still expire at
+                    # the original lease deadline, never extending it.
+                    if definitive_failure or not self._enable_trusted(time.monotonic()):
+                        self._enable_verified_at = None
+                        self._enable_publishers = []
                     self._enable_check_error = _safe_log(str(exc))
 
     def close(self):
