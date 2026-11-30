@@ -2421,45 +2421,79 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(request["map_id"], 3)
         self.assertEqual((result["pixel"]["x"], result["pixel"]["y"]), (299, 424))
 
-    def test_controlled_spatial_global_relocalization_blocks_recording_and_navigation(self):
+    def test_controlled_spatial_automatically_confirms_global_relocalization(self):
         spatial = self._localized_spatial(3)
+        spatial._RELOCALIZATION_POLL_S = 0.01
         tracking_rpc = "SLAMLocalizationService/SLAMGetCurrentLocalizationState"
         reloc_rpc = "SLAMRelocalizationService/SLAMGetCurrentRelocalizationState"
         self.transport.responses[tracking_rpc] = {"isRunning": True}
         self.transport.responses[reloc_rpc] = {"isRunning": True}
         tag = {"waypoint_name": "入口"}
         nav = {"map_id": 3, "angle": 0.2}
-        self.nodes.wait_for_localization.return_value = {"position": {"x": 1, "y": 2}, "angle": 0}
-        with tempfile.TemporaryDirectory() as folder, patch.object(spatial, "_nav_worker"):
+        pose = {"position": {"x": 1, "y": 2}, "angle": 0}
+        saw_tracking_stopped = threading.Event()
+        collecting = threading.Event()
+        fresh_samples = threading.Event()
+        original_state = self.nodes.rpc.localization_state
+
+        def tracking_state():
+            result = original_state()
+            if result["isRunning"] is False:
+                saw_tracking_stopped.set()
+            return result
+
+        def read_pose(**kwargs):
+            if kwargs:
+                collecting.set()
+                self.assertTrue(fresh_samples.wait(timeout=2))
+            return pose
+
+        self.nodes.wait_for_localization.side_effect = read_pose
+        with tempfile.TemporaryDirectory() as folder, patch.object(spatial, "_nav_worker"), \
+                patch.object(self.nodes.rpc, "localization_state", side_effect=tracking_state):
             spatial.waypoint_db = Path(folder) / "waypoints.sqlite3"
             spatial.dispatch("start_global_relocalization", {"map_id": 3})
-            for action, args in (("tag_place", tag), ("spin_turn", nav)):
-                with self.assertRaisesRegex(ValueError, "仍在运行"):
-                    spatial.dispatch(action, args)
-            self.transport.responses[reloc_rpc] = {"isRunning": False}
-            with self.assertRaisesRegex(ValueError, "尚未确认"):
-                spatial.dispatch("tag_place", tag)
-            self.nodes.wait_for_localization.assert_not_called()
-            self.assertFalse(spatial.waypoint_db.exists())
-            self.assertEqual(self.transport.calls_to("PncService", "SpinTurn"), [])
-
-            self.transport.responses[tracking_rpc] = {"isRunning": False}
-            with self.assertRaisesRegex(ValueError, "尚未确认"):
-                spatial.dispatch("tag_place", tag)
-            self.transport.responses[tracking_rpc] = {"isRunning": True}
-            self.nodes.wait_for_localization.side_effect = ValueError("before_relocalization_completion")
-            with patch.object(device.time, "time_ns", return_value=123):
+            worker_cancel = spatial._relocalization_cancel
+            try:
                 for action, args in (("tag_place", tag), ("spin_turn", nav)):
-                    with self.assertRaisesRegex(ValueError, "before_relocalization_completion"):
+                    with self.assertRaisesRegex(ValueError, "重定位"):
                         spatial.dispatch(action, args)
-            self.nodes.wait_for_localization.assert_called_with(produced_after_ns=123)
-            self.assertFalse(spatial.waypoint_db.exists())
-            self.assertEqual(self.transport.calls_to("PncService", "SpinTurn"), [])
+                self.nodes.wait_for_localization.assert_not_called()
+                self.transport.responses[tracking_rpc] = {"isRunning": False}
+                self.assertTrue(saw_tracking_stopped.wait(timeout=2))
+                self.transport.responses[reloc_rpc] = {"isRunning": False}
+                self.transport.responses[tracking_rpc] = {"isRunning": True}
+                self.assertTrue(collecting.wait(timeout=2))
+                self.assertEqual(self.nodes.wait_for_localization.call_args.kwargs["min_samples"], 3)
+                self.assertGreater(self.nodes.wait_for_localization.call_args.kwargs["produced_after_ns"], 0)
+                for action, args in (("tag_place", tag), ("spin_turn", nav)):
+                    with self.assertRaisesRegex(ValueError, "重定位"):
+                        spatial.dispatch(action, args)
+                self.assertFalse(spatial.waypoint_db.exists())
+                self.assertEqual(self.transport.calls_to("PncService", "SpinTurn"), [])
 
-            self.nodes.wait_for_localization.side_effect = None
-            self.assertEqual(spatial.dispatch("tag_place", tag)["name"], "入口")
-            self.nodes.wait_for_localization.assert_called_with(produced_after_ns=123)
-            self.assertEqual(spatial.dispatch("spin_turn", nav)["state"], "navigating")
+                fresh_samples.set()
+                self.assertTrue(worker_cancel.wait(timeout=2))
+                self.assertEqual(spatial.dispatch("tag_place", tag)["name"], "入口")
+                self.assertEqual(spatial.dispatch("spin_turn", nav)["state"], "navigating")
+                self.assertEqual(self.transport.calls_to("RelocalizationService", "StopGlobalRelocalization"), [])
+            finally:
+                fresh_samples.set()
+                worker_cancel.set()
+
+    def test_controlled_spatial_relocalization_timeout_cancels_without_unlocking_pose(self):
+        spatial = self._localized_spatial(3)
+        spatial._RELOCALIZATION_TIMEOUT_S = 0
+        self.transport.responses["SLAMLocalizationService/SLAMGetCurrentLocalizationState"] = {"isRunning": True}
+        with spatial._nav_lock:
+            spatial._global_relocalization_map = 3
+            spatial._map_requires_relocalization = True
+            cancel = spatial._relocalization_cancel = threading.Event()
+        spatial._monitor_global_relocalization(3, cancel, tracking_was_stopped=False)
+        self.assertTrue(cancel.is_set())
+        self.assertEqual(len(self.transport.calls_to("RelocalizationService", "StopGlobalRelocalization")), 1)
+        self.assertIn("超时", spatial.dispatch("localization_status", {})["reason"])
+        self.nodes.wait_for_localization.assert_not_called()
 
     def test_controlled_spatial_can_retry_when_firmware_relocalization_already_stopped(self):
         spatial = self._localized_spatial(3)
@@ -2480,17 +2514,22 @@ class RpcDispatchTests(unittest.TestCase):
         self.nodes.wait_for_localization.assert_not_called()
         spatial.dispatch("start_global_relocalization", {"map_id": 3})
         self.assertEqual(len(self.transport.calls_to("RelocalizationService", "StartGlobalRelocalization")), 2)
+        spatial.dispatch("stop_global_relocalization", {})
 
     def test_controlled_spatial_discards_delayed_odom_produced_before_completion(self):
-        # The first sample arrives during this call but was produced before completion.
+        # A delayed sample and duplicate timestamp cannot count toward readiness.
+        samples = iter(((13, 100000000, 5), (14, 100000000, 5), (15, 500000000, 6)))
+
         def next_sample(_timeout):
-            self.nodes._accept_localization(13, "map", 100, 500000000, 5, 0, 0, 0, 0, 1)
+            received, nanos, x = next(samples)
+            self.nodes._accept_localization(received, "map", 100, nanos, x, 0, 0, 0, 0, 1)
+
         with patch.object(device.time, "time", return_value=100), \
-                patch.object(device.time, "monotonic", side_effect=[11, 11]), \
+                patch.object(device.time, "monotonic", side_effect=[11, 11, 11, 11]), \
                 patch.object(self.nodes._localization_ready, "wait", side_effect=next_sample):
             self.nodes._accept_localization(12, "map", 99, 500000000, 4, 0, 0, 0, 0, 1)
-            pose = self.nodes.wait_for_localization(produced_after_ns=100 * 10**9)
-        self.assertEqual(pose["position"]["x"], 5)
+            pose = self.nodes.wait_for_localization(produced_after_ns=100 * 10**9, min_samples=2)
+        self.assertEqual(pose["position"]["x"], 6)
 
     def test_controlled_spatial_additional_navigation_and_map_calls(self):
         spatial = self._localized_spatial(3)

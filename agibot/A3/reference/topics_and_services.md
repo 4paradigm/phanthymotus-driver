@@ -133,15 +133,16 @@ meshes. Note the `/motion/control/arm_joint_command` limits enforced in
 
 ### Recording a waypoint
 
-Use `set_current_map` to select the saved map. Call `start_global_relocalization`
-and poll `localization_status` until it returns `ready` with the expected map ID.
-The driver keeps waypoint recording and navigation gated until SLAM reports
-relocalization idle, tracking has moved from stopped to running, and a map-frame
-odometry sample has a timestamp newer than that confirmation. The SLAM state
-RPC exposes a running flag. If the tracking restart cannot be observed, the
-driver keeps the gate closed.
+Use `set_current_map` to select the saved map and call
+`start_global_relocalization`. The driver monitors completion in the background.
+It requires SLAM to finish relocalizing, restart tracking, and produce three
+distinct fresh map-frame odometry samples after that transition. It then
+marks localization ready automatically. Check `localization_status` for the
+result. The SLAM RPC exposes running flags, so the driver uses these checks as
+readiness criteria. If it cannot confirm readiness within 45 seconds, it
+attempts to cancel the task and keeps waypoint recording and navigation gated.
 `relocalization_state` queries the SLAM task, and `stop_global_relocalization`
-cancels a global attempt. For manual localization, use `start_relocalization`
+cancels a global attempt early. For manual localization, use `start_relocalization`
 with the map directory and `stop_relocalization` with all of `x`, `y` and
 `angle` (optionally `z`) to submit the initial pose. Omit the pose to cancel.
 
