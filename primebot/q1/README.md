@@ -18,18 +18,17 @@
 
 ## 移动控制 `loco`
 
-在画布的 `loco` 卡片内选择动作，点击卡片底部的 **执行**。先选 **enter_walk**（进入行走模式），再选 **status**（查看移动状态），确认返回 `ready`。选择 **move**（定时移动） 时，卡内展开前进速度、左移速度、左转角速度和持续时间。例如填 `vx=0.25`、`duration=1`，其余两轴留空，即向前发送一秒速度指令。提前停车时选择 **stop_move**（停止移动） 并点击 **执行**。每次调用的回执显示在卡片下方。
+在画布的 `loco` 卡片内选择动作，点击卡片底部的 **执行**。选择 **move**（定时移动）时，卡内展开前进速度、左移速度、左转角速度和持续时间。例如填 `vx=0.25`、`duration=1`，其余两轴留空，即向前发送一秒速度指令。如果 Q1 已折叠，卡片会直接提示先展开并站稳；确认已稳定站立且运控允许切换时，驱动会自动准备走跑模式，然后执行本次移动。提前停车时选择 **stop_move**（停止移动） 并点击 **执行**。每次调用的回执显示在卡片下方。
 
 ![Q1 定时移动卡内表单](docs/loco-canvas.png)
 
 | 画布 / MCP 动作 | 行为 |
 | --- | --- |
-| `enter_walk` | 调用启元 SDK 的模式切换器，按当前姿态进入 `BIPED_WALK_RUN`。 |
 | `move(vx, vy, vyaw, duration)` | 确认当前行走模式为 `RUNNING` 后，按机身坐标以 50 Hz 发布速度。`vx`、`vy` 用 m/s，`vyaw` 用 °/s。正值分别为前进、左移和左转。 |
 | `stop_move`、系统 `stop` | `stop_move` 取消待发或正在发布的速度指令。系统 `stop` 停用卡片并取消当前任务，系统 `start` 重新启用。已取得输入源时发送零速并释放输入源。 |
-| `status`、系统 `info` | 读取本卡任务状态。`enter_walk` 和 `move` 异步返回。接受任务后返回唯一的 `action_id`。驱动以同一 ID 向 Core 的 `/api/acp/complete` 回报完成、取消或错误；手动查询可查看 `busy`、`state` 和失败原因 `message`。 |
+| `status`、系统 `info` | 读取本卡任务状态。姿态检查失败时 `move` 直接返回原因；接受任务后返回唯一的 `action_id`。驱动以同一 ID 向 Core 的 `/api/acp/complete` 回报完成、取消或错误；手动查询可查看 `busy`、`state` 和失败原因 `message`。 |
 
-线速度可填 0，非零时绝对值为 0.2–0.5 m/s。转速 `vyaw` 可填 0，非零时绝对值约为 11.46–57.30 °/s（对应 SDK 的 0.2–1 rad/s）。持续时间为 0.1–5 秒。例如 `vyaw=-30, duration=1` 表示以 30 °/s 向右转动一秒。已保存的非零弧度制参数需换算成度/秒（旧值 × 180/π）。定时结束后 `completed` 表示零速已发送、输入源已释放。系统生命周期回执为 `ready` 和 `idle`；动作终态由 ACP 单独通知。完成指令表示模式就绪或速度指令已归零且输入源已释放。部署时将 `AGENT_CORE_URL` 指向同机 Core 的回环地址（默认 `https://localhost:15678`）。真机验收与控制边界见[移动控制验证事项](移动控制验证事项.md)。
+线速度可填 0，非零时绝对值为 0.2–0.5 m/s。转速 `vyaw` 可填 0，非零时绝对值约为 11.46–57.30 °/s（对应 SDK 的 0.2–1 rad/s）。持续时间为 0.1–5 秒。例如 `vyaw=-30, duration=1` 表示以 30 °/s 向右转动一秒。已保存的非零弧度制参数需换算成度/秒（旧值 × 180/π）。定时结束后 `completed` 表示零速已发送、输入源已释放。系统生命周期回执为 `ready` 和 `idle`；动作终态由 ACP 单独通知。移动完成表示速度指令已归零且输入源已释放。部署时将 `AGENT_CORE_URL` 指向同机 Core 的回环地址（默认 `https://localhost:15678`）。真机验收与控制边界见[移动控制验证事项](移动控制验证事项.md)。
 
 ## ARM64 Docker 部署
 
@@ -47,7 +46,7 @@ python3 primebot/q1/deploy/q1.py stop
 - **Apple 芯片 Mac**使用 Docker Desktop。启动命令同时管理宿主机的 DDS 转发、容器内的 UDP 转发和 driver。见 [Mac 有线联调说明](tests/mac/README.md)。
 - **Linux ARM64** 上，Core 和 Q1 driver 都使用主机网络，driver 直接通过 Q1 网段读取厂商 DDS。脚本默认读取主机的 `/opt/phanthy-motus/dds-local.xml`，并连接 `https://localhost:15678`。若本机 Core 使用 HTTP 或 XML 在其他位置，可运行 `start --core-url http://127.0.0.1:15678 --core-dds /实际路径/dds-local.xml`。团队的 Linux 部署流程也可继续使用原有 [部署配置](deploy/service.yml)。
 
-镜像编译启元 SDK 提交 `618d995d4362f981ab5945624f8be9343c2cb68b` 的 `aimdk_msgs` 包。构建从[启元开发者社区](https://dev.primebot.com/download)下载官方 v1.1.8.0 SDK，校验 ZIP 的 SHA-256，编译 `aimdk_msgs` 并安装同版 SDK 的 `mc_action_switcher.py`。相同 ZIP 的镜像地址可用构建参数 `Q1_SDK_URL` 指定。colcon 和 rosidl 生成消息接口，`nav_msgs`、`sensor_msgs` 是厂商包声明的消息依赖，Fast DDS 和 PyYAML 分别用于通信与加载驱动配置。机器人读取进程在域 0 使用厂商 DDS 配置，Motus 侧在域 42 使用 Core 的 DDS 配置。Core 通过 `http://localhost:15748/mcp` 访问驱动。驱动沿用 X2 的 Motus 公共运行时。[启元消息源码](https://github.com/PrimebotTech/primebot-q1-sdk/tree/618d995d4362f981ab5945624f8be9343c2cb68b/aimdk_msgs) · [X2 驱动](../../agibot/AimDK_X2/main.py)
+镜像编译启元 SDK 提交 `618d995d4362f981ab5945624f8be9343c2cb68b` 的 `aimdk_msgs` 包。构建从[启元开发者社区](https://dev.primebot.com/download)下载官方 v1.1.8.0 SDK，校验 ZIP 的 SHA-256，将 Q1 固件补充的原生状态消息与 SDK 的 `aimdk_msgs` 一起编译。相同 ZIP 的镜像地址可用构建参数 `Q1_SDK_URL` 指定。colcon 和 rosidl 生成消息接口，`nav_msgs`、`sensor_msgs` 是厂商包声明的消息依赖，Fast DDS 和 PyYAML 分别用于通信与加载驱动配置。机器人读取进程在域 0 使用厂商 DDS 配置，Motus 侧在域 42 使用 Core 的 DDS 配置。Core 通过 `http://localhost:15748/mcp` 访问驱动。驱动沿用 X2 的 Motus 公共运行时。[启元消息源码](https://github.com/PrimebotTech/primebot-q1-sdk/tree/618d995d4362f981ab5945624f8be9343c2cb68b/aimdk_msgs) · [X2 驱动](../../agibot/AimDK_X2/main.py)
 
 在已接入 Q1 的 Linux ROS 环境加载启元工作空间后，可用下列命令核对原始 BMS 消息。
 

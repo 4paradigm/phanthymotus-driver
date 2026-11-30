@@ -40,6 +40,7 @@ def build(args):
             shutil.copyfile(common / name, context / "common" / name)
         for name in ("Dockerfile", "main.py", "robot.py", "battery.py", "loco.py", "motion.py", "config.yaml"):
             shutil.copyfile(DRIVER / name, context / name)
+        shutil.copytree(DRIVER / "motion_msgs", context / "motion_msgs")
         (context / "deploy").mkdir()
         shutil.copyfile(DEPLOY / "service.yml", context / "deploy/service.yml")
         command("docker", "build", "--platform", TARGET, "--build-arg",

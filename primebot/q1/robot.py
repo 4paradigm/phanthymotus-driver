@@ -43,7 +43,7 @@ def read_robot(domain, output, stopping, commands=None):
     motion = None
     if commands is not None:
         from motion import MotionController
-        motion = MotionController()
+        motion = MotionController(node)
     try:
         while not stopping.is_set() and rclpy.ok():
             executor.spin_once(timeout_sec=0.02 if motion else 0.2)

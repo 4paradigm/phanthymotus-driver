@@ -17,7 +17,6 @@ FIELDS = {
 }
 ACTIONS = {
     "move": (list(FIELDS), "定时移动"),
-    "enter_walk": ([], "进入行走模式"),
     "stop_move": ([], "停止本卡移动"),
     "status": ([], "查看移动状态"),
     "info": ([], "查看移动指令状态"),
@@ -55,8 +54,8 @@ class LocoCard:
             key: {"type": "number", "description": label, "minimum": low, "maximum": high, "default": default}
             for key, (label, low, high, default) in FIELDS.items()
         })
-        schema["x-completion"] = {"actions": ["move", "enter_walk"], "timeout": 45}
-        return tool(self.PREFIX, "actuator", "Q1 行走模式、定时移动与停止。info 返回异步指令进度。", schema)
+        schema["x-completion"] = {"actions": ["move"], "timeout": 45}
+        return tool(self.PREFIX, "actuator", "Q1 定时移动：稳定站立时自动准备行走模式，折叠或未就绪时返回原因。", schema)
 
     def start(self):
         self.robot_end.close()

@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from aimdk_msgs.msg import Bms, CommonState, McActionStatus, McInputAction, McLocomotionVelocity
+from aimdk_msgs.msg import Bms, CommonState, McActionStatus, McCommonState, McFormState, McInputAction, McLocomotionVelocity
 from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcInputSource
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
@@ -47,7 +47,11 @@ class LocoTest(unittest.TestCase):
         ros.executor_robot.add_node(self.robot)
         self.mode = "BIPED_STAND_DEFAULT"
         self.mode_requests = []
-        self.ground_transition = None
+        self.allow_switch = True
+        self.delay_switch = False
+        self.lifted = False
+        self.publish_native = True
+        self.rpc_mode = None
         self.sources = []
         self.frames = []
         self.refuse = False
@@ -57,22 +61,13 @@ class LocoTest(unittest.TestCase):
 
         def get_mode(req, res):
             res.info.status.value = McActionStatus.RUNNING
-            if self.mode == "BIPED_GROUND_POSE" and self.ground_transition is not None:
-                if time.monotonic() < self.ground_transition:
-                    res.info.status.value = 300
-                else:
-                    self.mode = "BIPED_WALK_RUN"
-            res.info.action_desc = self.mode
+            res.info.action_desc = self.rpc_mode or self.mode
             return res
 
         def set_mode(req, res):
             self.mode_requests.append(req.command.action_desc)
-            if req.command.action_desc == "STAND_UP" and self.ground_transition is not None:
-                res.response.header.code = -1
-                return res
-            if req.command.action_desc == "BIPED_GROUND_POSE":
-                self.ground_transition = time.monotonic() + 1.8
-            self.mode = req.command.action_desc
+            if not self.delay_switch:
+                self.mode = req.command.action_desc
             res.response.state.value = CommonState.SUCCESS
             return res
 
@@ -89,6 +84,19 @@ class LocoTest(unittest.TestCase):
         self.robot.create_subscription(McLocomotionVelocity, "/aima/mc/locomotion/velocity",
                                        lambda msg: self.frames.append((msg.source, msg.forward_velocity,
                                                                        msg.lateral_velocity, msg.angular_velocity)), 10)
+        native_pub = self.robot.create_publisher(McCommonState, "/aima/mc/common/state", qos_profile_sensor_data)
+
+        def publish_mode():
+            if self.publish_native:
+                native = McCommonState()
+                native.form_state.current_form = McFormState.BIPEDAL
+                native.action_info.action_desc = self.mode
+                native.action_info.status.value = McActionStatus.RUNNING
+                native.action_info.switch_ready = self.allow_switch
+                native.lift_state.is_lifted = self.lifted
+                native_pub.publish(native)
+
+        self.robot.create_timer(.04, publish_mode)
         battery = self.robot.create_publisher(Bms, "/aima/hal/bms/state", qos_profile_sensor_data)
         self.robot.create_timer(0.1, lambda: battery.publish(Bms(remaining_capacity_percentage=73)))
         self.bundle = DriverBundle(build_plugins({"ros": {"robot_domain_id": 87}}, "test_q1", ros))
@@ -98,6 +106,8 @@ class LocoTest(unittest.TestCase):
         self.addCleanup(self.robot.destroy_node)
         self.addCleanup(self.bundle.stop_all)
         self.wait(lambda: self.bundle.dispatch("battery", {"action": "info"})["data"]["battery"]["state"] == "live")
+
+        self.wait(lambda: self.call("info")["last_mode"] == self.mode)
 
     def wait(self, condition, timeout=8):
         deadline = time.monotonic() + timeout
@@ -125,14 +135,14 @@ class LocoTest(unittest.TestCase):
 
     def test_completion_and_lifecycle(self):
         schema = self.bundle.get_all_tools()[1]["inputSchema"]
-        self.assertEqual(set(schema["x-completion"]["actions"]), {"enter_walk", "move"})
+        self.assertEqual(set(schema["x-completion"]["actions"]), {"move"})
         self.assertGreater(schema["x-completion"]["timeout"], 30)
         self.assertEqual(self.call("start"), {"state": "ready"})
 
+        self.refuse = True
         failed = self.call("move", vx=.25)
         self.assertIn("message", self.expect_callback(failed, "error", "failed"))
-        ready = self.call("enter_walk")
-        self.expect_callback(ready, "completed", "ready")
+        self.refuse = False
         moved = self.call("move", vx=.25, duration=.15)
         self.expect_callback(moved, "completed", "completed")
         stopping = self.call("move", vx=.25, duration=5)
@@ -143,15 +153,43 @@ class LocoTest(unittest.TestCase):
         self.assertNotIn("action_id", self.call("move", vx=.25))
         self.assertEqual(self.sources[-1][0], McInputAction.INPUTACTION_DELETE)
         self.assertEqual(self.call("start"), {"state": "ready"})
-        self.assertEqual(len({r["action_id"] for r in (failed, ready, moved, stopping)}), 4)
+        self.assertEqual(len({r["action_id"] for r in (failed, moved, stopping)}), 3)
         self.assertTrue(self.callbacks.empty())
 
-    def test_ground_transition_reaches_walk_without_another_stand_request(self):
-        self.mode = "STORE_DEFAULT"
-        self.call("enter_walk")
-        self.finish("ready")
-        self.assertEqual(self.mode_requests, ["BIPED_GROUND_POSE"])
-        self.assertEqual(self.frames, [])
+    def test_folded_or_unready_move_is_rejected_inline(self):
+        for mode in ("STORE_DEFAULT", "BIPED_GROUND_POSE", "STAND_UP", "LYING_DEFAULT", "DAMPING_DEFAULT"):
+            self.mode = mode
+            self.wait(lambda: self.call("info")["last_mode"] == mode)
+            result = self.call("move", vx=.25)
+            self.assertIn("站", result["error"])
+            self.assertNotIn("action_id", result)
+        self.allow_switch = False
+        self.mode = "BIPED_STAND_DEFAULT"
+        self.wait(lambda: self.call("info")["last_mode"] == self.mode)
+        self.assertIn("就绪", self.call("move", vx=.25)["error"])
+        self.lifted = True
+        self.mode = "BIPED_WALK_RUN"
+        self.wait(lambda: self.call("info")["last_mode"] == self.mode)
+        self.assertIn("着地", self.call("move", vx=.25)["error"])
+        self.publish_native = False
+        time.sleep(.65)
+        self.assertIn("新鲜", self.call("move", vx=.25)["error"])
+        self.assertEqual((self.mode_requests, self.sources, self.frames), ([], [], []))
+        self.assertTrue(self.callbacks.empty())
+
+    def test_stop_while_switching_never_publishes_velocity(self):
+        self.delay_switch = True
+        move = self.call("move", vyaw=30)
+        self.wait(lambda: self.mode_requests == ["BIPED_WALK_RUN"])
+        self.assertEqual(self.call("stop_move")["state"], "stopping")
+        self.expect_callback(move, "cancelled", "stopped")
+        self.assertEqual((self.sources, self.frames), ([], []))
+
+    def test_rpc_mode_conflict_prevents_switch(self):
+        self.rpc_mode = "STORE_DEFAULT"
+        move = self.call("move", vx=.25)
+        self.expect_callback(move, "error", "failed")
+        self.assertEqual((self.mode_requests, self.sources, self.frames), ([], [], []))
 
     def test_canvas_motion(self):
         battery, loco = self.bundle.get_all_tools()
@@ -160,10 +198,10 @@ class LocoTest(unittest.TestCase):
         self.assertNotIn("x-workbench", schema)
         actions = schema["properties"]["action"]
         self.assertEqual([a for a in actions["enum"] if a not in ("start", "stop", "info")],
-                         ["move", "enter_walk", "stop_move", "status"])
+                         ["move", "stop_move", "status"])
         self.assertNotIn("oneOf", actions)
         self.assertEqual(schema["x-action-params"]["move"]["params"], ["vx", "vy", "vyaw", "duration"])
-        for action in ("enter_walk", "stop_move", "status"):
+        for action in ("stop_move", "status"):
             self.assertEqual(schema["x-action-params"][action]["params"], [])
         self.assertEqual(self.call("status"), self.call("info"))
         self.assertIsNone(self.call("unknown"))
@@ -177,16 +215,10 @@ class LocoTest(unittest.TestCase):
                      {"vyaw": -58}, {"vx": .25, "duration": 0}, {}):
             with self.assertRaises(ValueError):
                 self.call("move", **args)
-        self.call("move", vx=.25)
-        self.finish("failed")
-        self.assertEqual((self.mode_requests, self.sources, self.frames), ([], [], []))
-        self.call("enter_walk")
-        self.finish("ready")
-        self.assertEqual(self.mode_requests, ["BIPED_WALK_RUN"])
-        self.assertEqual((self.sources, self.frames), ([], []))
-
+        self.assertIsNone(self.call("enter_walk"))
         self.call("move", vx=-.25, vy=.3, vyaw=-30, duration=.3)
         self.finish("completed")
+        self.assertEqual(self.mode_requests, ["BIPED_WALK_RUN"])
         zero = ("phanthymotus_q1", 0., 0., 0.)
         self.wait(lambda: self.frames and self.frames[-1] == zero)
         self.assertGreaterEqual(len(self.frames), 3)
@@ -199,10 +231,11 @@ class LocoTest(unittest.TestCase):
         self.wait(lambda: self.frames and self.frames[-1] == zero)
         self.assertEqual(set(self.frames[:-1]), {("phanthymotus_q1", 0., 0., math.pi / 4)})
 
+        self.assertEqual(self.mode_requests, ["BIPED_WALK_RUN"])
         self.frames.clear()
         self.call("move", vx=.25, duration=5)
         self.wait(lambda: bool(self.frames))
-        self.assertIn("error", self.call("enter_walk"))
+        self.assertIn("error", self.call("move", vx=.25))
         self.assertEqual(self.call("stop_move")["state"], "stopping")
         self.finish("stopped")
         self.wait(lambda: self.frames[-1] == zero)
