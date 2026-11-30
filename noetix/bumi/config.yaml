@@ -6,6 +6,8 @@ plugins:
     enabled: true
   loco:
     enabled: true
+    whole_body_slip_forward: 1.15
+    whole_body_stop_advance_m: 0.33
   # Shared walking_mode action in loco and loco_relative_move, enabled by default.
   # Requires loco for chassis arbitration. Startup only prepares the backend.
   walking_mode:
@@ -24,12 +26,12 @@ plugins:
   # 都会先把这张卡片暂停，人和 LLM 的显式指令优先于正在跑的策略。
   loco_servo:
     enabled: true
-    # **默认只打日志，不驱动底盘。** 速度参数已经完成真机标定；首次接入完整
+    # **默认只打日志，不驱动底盘。** 仅腿部速度已完成真机标定；首次接入完整
     # navi 流水线时仍先核对它想发什么。确认视觉控制方向后可在卡片上关闭
     # dry_run（configSchema 立即生效，不用重新部署）。
     dry_run: true
     expected_hz: 10
-    # 要求 workmode=2（walking）。只有在没接腿的台架上才需要关。
+    # 要求 workmode 与所选 lower_body(2)/whole_body(3) 标定一致。
     require_standing: true
 
     # ── 速度标定 ─────────────────────────────────────────────────────────
@@ -47,6 +49,18 @@ plugins:
     min_wz_rads: 0.33           # 归一化边界 0.40 × 0.83
     # 已经在走的时候的偏航死区。
     min_wz_moving_rads: 0.25    # 归一化边界 0.30 × 0.83
+    # 独立全身标定；前进 1.0/0.9 输入的 1s 样本约 0.50/0.45m。
+    # 左右满舵稳定段约 1.29/1.25 rad/s，采用较慢方向；+0.4 可起转。
+    # 横移、反向低速与移动中转向门槛尚待验证，整套参数仍标为 estimate。
+    whole_body_calibration:
+      calibration_source: estimate
+      full_scale_vx_mps: 0.50
+      full_scale_vy_mps: 0.20
+      full_scale_wz_rads: 1.24
+      min_vx_mps: 0.45
+      min_vy_mps: 0.12
+      min_wz_rads: 0.50
+      min_wz_moving_rads: 0.38
   mic:
     enabled: true
   sound_direction:

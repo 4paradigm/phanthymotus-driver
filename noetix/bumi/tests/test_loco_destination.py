@@ -337,7 +337,8 @@ def test_tool_exposes_slip_config_with_the_current_defaults(monkeypatch):
     plugin = module.LocoPlugin({}, 'robot', types.SimpleNamespace(add_node=lambda n: None), object())
     tool = [t for t in plugin.get_tools() if t['name'] == 'loco_relative_move'][0]
     config = tool['configSchema']['properties']
-    assert set(config) == {'slip_forward'}
+    assert set(config) == {'slip_forward', 'whole_body_slip_forward',
+                           'whole_body_stop_advance_m'}
     assert config['slip_forward']['default'] == 1.7
 
 

@@ -97,6 +97,33 @@ def test_the_swing_foot_is_not_used_for_the_body_step():
     assert estimator.position == pytest.approx([0.005, 0.0, 0.0], abs=1e-9)
 
 
+@pytest.mark.parametrize('whole_body, expected', [(False, 0.004), (True, 0.016)])
+def test_lifted_foot_is_excluded_only_for_whole_body_gait(whole_body, expected):
+    estimator = module.LegOdometry(slip_scale=1.0, whole_body=whole_body)
+    feet = [[0.0, 0.1, -0.45], [0.0, -0.1, -0.40]]
+    estimator.observe_feet(feet, IDENTITY, 0.0)
+    # The raised foot implies less travel; it must not override the lower
+    # support foot on the whole-body gait. Lower-body selection is unchanged.
+    estimator.observe_feet([[-0.016, 0.1, -0.45], [-0.004, -0.1, -0.40]],
+                           IDENTITY, 0.02)
+    assert estimator.position[0] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize('whole_body, expected', [(False, 0.0), (True, 0.025)])
+def test_whole_body_step_bound_uses_elapsed_sample_time(whole_body, expected):
+    estimator = module.LegOdometry(slip_scale=1.0, whole_body=whole_body)
+    feet = stand_feet()
+    estimator.observe_feet(feet, IDENTITY, 0.0)
+    estimator.observe_feet([[foot[0]-0.025, foot[1], foot[2]] for foot in feet],
+                           IDENTITY, 0.03)
+    assert estimator.position[0] == pytest.approx(expected)
+    # 5 m/s still exceeds the same physical bound and must be ignored.
+    before = list(estimator.position)
+    estimator.observe_feet([[foot[0]-0.175, foot[1], foot[2]] for foot in feet],
+                           IDENTITY, 0.06)
+    assert estimator.position == pytest.approx(before)
+
+
 def test_yaw_is_applied_when_projecting_the_step_into_the_start_frame():
     estimator = module.LegOdometry(slip_scale=1.0)
     feet = stand_feet()

@@ -144,8 +144,11 @@ TARGET_REALIGN_DEG = 12.0
 TARGET_ARRIVAL_CREEP_M = 0.05
 TARGET_ARRIVAL_CREEP_BANDS = ((15.0, 0.09), (60.0, 0.03), (110.0, 0.15), (180.0, 0.10))
 # Whole-body brake advance combines recorded settling and measured endpoint
-# error. It is in metres, independent of the 0.8 normalised startup input.
-WHOLE_BODY_STOP_ADVANCE_M = 0.10
+# error. It is in metres, independent of the normalised startup input.
+WHOLE_BODY_STOP_ADVANCE_M = 0.33
+# 0.8 is an intermittent startup boundary; 0.9 produced repeatable forward
+# steps on the test robot. This is a command input, not metres per second.
+WHOLE_BODY_FORWARD_INPUT = 0.9
 
 
 def target_arrival_creep(bearing_deg):
@@ -176,7 +179,8 @@ def _write_trace(samples, commands, result):
         old.unlink()
 
 
-def run_target(owner, x_m, y_m, full_scale=None, slip_scale=None, *, whole_body=False):
+def run_target(owner, x_m, y_m, full_scale=None, slip_scale=None, *, whole_body=False,
+               stop_advance_m=WHOLE_BODY_STOP_ADVANCE_M):
     """Drive to a point (x forward, y left, metres) in the start body frame.
 
     Uses forward motion plus heading control only: turn in place toward the
@@ -192,14 +196,19 @@ def run_target(owner, x_m, y_m, full_scale=None, slip_scale=None, *, whole_body=
         raise ValueError('target must be a finite point 0.1-3 m from the start')
     # Whole-body startup requires a higher input than the lower-body gait.
     # This selects commands, not metres per second or a distance correction.
-    cruise_command, approach_command = (0.8, 0.8) if whole_body else (0.6, 0.5)
-    if whole_body and target_distance <= WHOLE_BODY_STOP_ADVANCE_M:
+    cruise_command, approach_command = ((WHOLE_BODY_FORWARD_INPUT,) * 2
+                                        if whole_body else (0.6, 0.5))
+    if whole_body and (not math.isfinite(stop_advance_m) or not 0 <= stop_advance_m <= 0.5):
+        raise ValueError('whole-body stopping advance must be finite and between 0 and 0.5 m')
+    if whole_body and target_distance <= stop_advance_m:
         raise ValueError('whole-body target must exceed the stopping advance')
     initial_mode = getattr(owner, '_walking_workmode', None)
     estimator = ImuOdometry()
     leg_slip = LEG_SLIP_SCALE['forward'] if slip_scale is None else float(slip_scale)
-    leg = (LegOdometry(slip_scale=leg_slip)
-           if hasattr(owner, '_read_distance_joints') else None)
+    leg = None
+    if hasattr(owner, '_read_distance_joints'):
+        leg = (LegOdometry(slip_scale=leg_slip, whole_body=True) if whole_body
+               else LegOdometry(slip_scale=leg_slip))
     started = time.monotonic()
     motion_started = brake_started = quiet_since = None
     last_signature = None
@@ -213,7 +222,7 @@ def run_target(owner, x_m, y_m, full_scale=None, slip_scale=None, *, whole_body=
     last_command_at = None
     dead_reckoned_m = 0.0
     start_bearing = math.atan2(target_y, target_x)
-    arrival_creep = (-WHOLE_BODY_STOP_ADVANCE_M if whole_body
+    arrival_creep = (-stop_advance_m if whole_body
                      else target_arrival_creep(start_bearing))
     samples, commands = [], []
 
@@ -318,8 +327,9 @@ def run_target(owner, x_m, y_m, full_scale=None, slip_scale=None, *, whole_body=
                 # fail closed instead of walking on a frozen/under-reporting pose.
                 if last_command_at is None:
                     last_command_at = now
-                dead_reckoned_m += travel_speed(last_command, 'forward',
-                                                full_scale)*(now-last_command_at)
+                speed = (travel_scale('forward', full_scale) * last_command if whole_body
+                         else travel_speed(last_command, 'forward', full_scale))
+                dead_reckoned_m += speed * (now-last_command_at)
                 last_command_at = now
                 samples[-1]['dead_reckoned_m'] = dead_reckoned_m
                 progress = along

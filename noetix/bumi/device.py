@@ -403,6 +403,14 @@ class LocoPlugin:
         # apply to every following move until changed again.
         from leg_odometry import LEG_SLIP_SCALE
         self._slip_scales = dict(LEG_SLIP_SCALE)
+        self._whole_body_slip_forward = 1.15
+        self._whole_body_stop_advance_m = 0.33
+        result = self._apply_distance_config({
+            key: plugin_config[key] for key in
+            ("whole_body_slip_forward", "whole_body_stop_advance_m")
+            if key in plugin_config})
+        if result["state"] == "error":
+            raise ValueError(result["error"])
         for direction in self._slip_scales:
             raw = plugin_config.get(f'slip_{direction}')
             if raw is not None:
@@ -431,7 +439,9 @@ class LocoPlugin:
         without the servo card it falls back to the module's documented values.
         """
         getter = getattr(self._servo, 'distance_full_scale', None)
-        return getter() if getter is not None else None
+        if getter is None:
+            return None
+        return getter("whole_body" if self._walking_workmode == 3 else "lower_body")
 
     def is_moving(self) -> bool:
         """Whether a move thread or reserved destination turn owns the chassis.
@@ -519,7 +529,7 @@ class LocoPlugin:
                     },
                     "vx": {
                         "type": "number",
-                        "description": "Forward input [-1, 1] (>0 forward, not metres or m/s); whole-body positive inputs below 0.8 use 0.8 to start walking",
+                        "description": "Forward input [-1, 1] (>0 forward, not metres or m/s); whole-body positive inputs below 0.9 use 0.9 to start walking",
                         "minimum": -1, "maximum": 1,
                     },
                     "vy": {
@@ -585,7 +595,13 @@ class LocoPlugin:
                 "properties": {
                     "slip_forward": {"type": "number", "default": 1.7, "minimum": 1.0,
                                      "maximum": 10.0,
-                                     "description": "target 走段的实测打滑系数（默认 1.7）。改后对之后所有 target 移动生效。"},
+                                     "description": "仅腿部 target 走段的打滑系数（默认 1.7）。"},
+                    "whole_body_slip_forward": {"type": "number", "default": 1.15,
+                                     "minimum": 1.0, "maximum": 10.0,
+                                     "description": "全身 target 走段独立的打滑系数；改后对后续全身移动生效。"},
+                    "whole_body_stop_advance_m": {"type": "number", "default": 0.33,
+                                     "minimum": 0.0, "maximum": 0.5,
+                                     "description": "全身 target 提前刹停距离（米），与仅腿部参数独立。"},
                 },
             },
             "topic_out": [],
@@ -827,8 +843,10 @@ class LocoPlugin:
 
         # Match the measured whole-body forward startup input used by target
         # moves. Zero, reverse, lateral and yaw commands keep their old values.
-        if self._walking_workmode == 3 and 0 < vx < 0.8:
-            vx = 0.8
+        if self._walking_workmode == 3:
+            from imu_distance_control import WHOLE_BODY_FORWARD_INPUT
+            if 0 < vx < WHOLE_BODY_FORWARD_INPUT:
+                vx = WHOLE_BODY_FORWARD_INPUT
 
         # Stop any existing move thread
         self._move_stop_event.set()
@@ -1046,12 +1064,16 @@ class LocoPlugin:
         self._publish_cmd(vx, vy, vyaw, _get_default_cmd(), 0,
                           cancel_event=self._rotate_stop_event if vx or vy or vyaw else None)
 
-    _SLIP_CONFIG_FIELDS = {'slip_forward': 'forward'}
+    _DISTANCE_CONFIG_BOUNDS = {
+        'slip_forward': (1.0, 10.0),
+        'whole_body_slip_forward': (1.0, 10.0),
+        'whole_body_stop_advance_m': (0.0, 0.5),
+    }
 
     def _apply_distance_config(self, args: dict) -> dict:
-        """Card config: change the per-direction slip factors for later moves."""
+        """Validate both gait profiles before changing parameters for later moves."""
         changes = {}
-        for field, direction in self._SLIP_CONFIG_FIELDS.items():
+        for field, (minimum, maximum) in self._DISTANCE_CONFIG_BOUNDS.items():
             if field not in args:
                 continue
             raw = args[field]
@@ -1059,12 +1081,18 @@ class LocoPlugin:
                 value = float(raw)
             except (TypeError, ValueError):
                 value = float('nan')
-            if isinstance(raw, bool) or not math.isfinite(value) or not 1.0 <= value <= 10.0:
+            if isinstance(raw, bool) or not math.isfinite(value) or not minimum <= value <= maximum:
                 return {"state": "error",
-                        "error": f"{field} must be a finite number from 1.0 to 10.0"}
-            changes[direction] = value
-        self._slip_scales.update(changes)
-        return {"state": "configured", "slip_scales": dict(self._slip_scales)}
+                        "error": f"{field} must be a finite number from {minimum:g} to {maximum:g}"}
+            changes[field] = value
+        for field, value in changes.items():
+            if field == 'slip_forward':
+                self._slip_scales['forward'] = value
+            else:
+                setattr(self, f"_{field}", value)
+        return {"state": "configured", "slip_scales": dict(self._slip_scales),
+                "whole_body_slip_forward": self._whole_body_slip_forward,
+                "whole_body_stop_advance_m": self._whole_body_stop_advance_m}
 
     def _target_preflight(self, args):
         raw_x, raw_y = args.get('x_m'), args.get('y_m')
@@ -1085,11 +1113,11 @@ class LocoPlugin:
         problem = self._rotate_mode_error()
         if problem is not None:
             return None, problem
-        from imu_distance_control import WHOLE_BODY_STOP_ADVANCE_M, decode_imu
+        from imu_distance_control import decode_imu
         if (self._walking_workmode == 3
-                and math.hypot(x, y) <= WHOLE_BODY_STOP_ADVANCE_M):
+                and math.hypot(x, y) <= self._whole_body_stop_advance_m):
             return None, {"state": "error", "error": (
-                f"Whole-body targets must exceed {WHOLE_BODY_STOP_ADVANCE_M:g} m; "
+                f"Whole-body targets must exceed {self._whole_body_stop_advance_m:g} m; "
                 "shorter target moves are not calibrated.")}
         decode_imu(self._read_distance_imu())
         return math.hypot(x, y), None
@@ -1104,8 +1132,10 @@ class LocoPlugin:
         self._set_servo_velocity_owner(True)
         result = run_target(self, float(args['x_m']), float(args['y_m']),
                             full_scale=self._distance_full_scale(),
-                            slip_scale=self._slip_scales['forward'],
-                            whole_body=self._walking_workmode == 3)
+                            slip_scale=(self._whole_body_slip_forward if self._walking_workmode == 3
+                                        else self._slip_scales['forward']),
+                            whole_body=self._walking_workmode == 3,
+                            stop_advance_m=self._whole_body_stop_advance_m)
         result['estimated_quality'] = 'experimental_unvalidated'
         return result
 

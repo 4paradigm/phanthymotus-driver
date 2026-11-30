@@ -138,8 +138,8 @@ MAX_OBS_AGE_MS = 500
 # `LocoPlugin._do_move`, which is what the vendor's own example does.
 REPEAT_HZ = 50.0
 
-# workmode 2 — walking. Anything else and the robot is disabled, getting ready,
-# mid-preset-action, or in protection.
+# The controller must match the selected lower-body (2) or whole-body (3)
+# calibration; other modes cannot execute the stream.
 WALKING_MODE = 2
 PROTECTION_MODE = 26
 
@@ -365,6 +365,14 @@ class LocoServoPlugin:
         self._suppressed = 0
 
         self._calibration = Calibration(config)
+        self._calibrations = {"lower_body": self._calibration}
+        whole_body = config.get("whole_body_calibration")
+        if whole_body is not None:
+            if not isinstance(whole_body, dict) or not set(DEFAULTS).issubset(whole_body):
+                raise CalibrationError("whole_body_calibration must declare all seven velocity parameters")
+            self._calibrations["whole_body"] = Calibration(whole_body)
+        self._walking_model = "lower_body"
+        self._mode_switching = False
         self._descriptor_raw = build_descriptor(self._calibration, self._expected_hz)
         self._descriptor = parse_descriptor(self._descriptor_raw)
 
@@ -405,21 +413,24 @@ class LocoServoPlugin:
             # Lets every call-shaped card pause this one before it acts.
             loco_plugin.attach_servo(self)
 
-    def distance_full_scale(self) -> dict:
+    def distance_full_scale(self, walking_model="lower_body") -> dict:
         """Normalised command -> m/s for the pure-IMU distance cross-check.
 
-        Same measured calibration this card converts with. The distance worker
+        Same calibration this card converts with. The distance worker
         uses it as an independent travel estimate; it never routes motion
         through this card.
         """
-        vx = self._calibration["full_scale_vx_mps"]
-        vy = self._calibration["full_scale_vy_mps"]
+        calibration = self._calibrations.get(walking_model)
+        if calibration is None:
+            raise CalibrationError(f"No velocity calibration for {walking_model}")
+        vx = calibration["full_scale_vx_mps"]
+        vy = calibration["full_scale_vy_mps"]
         return {'forward': vx, 'backward': vx, 'left': vy, 'right': vy}
 
     # ── tool ─────────────────────────────────────────────────────────────────
 
     def get_tool(self) -> dict:
-        return {
+        tool = {
             "name": "loco_servo",
             "type": "actuator",
             "multiInstance": False,
@@ -468,8 +479,8 @@ class LocoServoPlugin:
                         # an operator did not touch the field.
                         "default": True,
                         "description": "空跑：照常接收、检查、计数，但不调用 SDK —— "
-                                       "机器人不会动。Bumi 的速度已完成标定；首次连接"
-                                       "视觉策略时仍先核对它想发什么",
+                                       "机器人不会动。首次连接视觉策略或更换步态时，"
+                                       "先核对所选标定和实际发送的输入",
                     },
                     "rotate_only": {
                         "type": "boolean",
@@ -480,7 +491,7 @@ class LocoServoPlugin:
                     "require_standing": {
                         "type": "boolean",
                         "default": True,
-                        "description": "要求机器人处于 workmode=2（walking）才执行"
+                        "description": "要求机器人处于所选行走模式（lower_body=2、whole_body=3）才执行"
                                        "指令。关掉它只在没有接腿的台架上有意义",
                     },
                     "confirm": {
@@ -491,8 +502,16 @@ class LocoServoPlugin:
                 },
             },
         }
+        walking_mode = getattr(self._loco, "_walking_mode", None)
+        if walking_mode is not None:
+            walking_mode.add_to_tool(tool)
+        return tool
 
     def dispatch(self, action: str, args: dict):
+        if action == "walking_mode":
+            return self._switch_walking_mode(args)
+        if action in ("stop", "pause") and self._mode_switching:
+            self._loco._stop_move()
         if action == "config":
             return self._config(args)
         if action == "start":
@@ -506,6 +525,35 @@ class LocoServoPlugin:
         if action == "info":
             return self._info()
         return None
+
+    def _switch_walking_mode(self, args: dict) -> dict:
+        model = args.get("walking_model")
+        walking_mode = getattr(self._loco, "_walking_mode", None)
+        if not isinstance(model, str) or model not in self._calibrations:
+            return {"state": "error", "command_sent": False,
+                    "error": "请选择已配置速度标定的 lower_body 或 whole_body。"}
+        if walking_mode is None:
+            return {"state": "error", "command_sent": False,
+                    "error": "行走模式切换未启用。"}
+        with self._lock:
+            if self._running or self._mode_switching:
+                return {"state": "error", "command_sent": False,
+                        "error": "请先停止 navi 和 loco_servo，再切换模式并重新启动项目。"}
+            self._mode_switching = True
+        try:
+            result = walking_mode.dispatch("walking_mode", {"walking_model": model})
+            if result.get("state") == "completed":
+                with self._lock:
+                    self._calibration = self._calibrations[model]
+                    self._walking_model = model
+                    self._descriptor_raw = build_descriptor(self._calibration, self._expected_hz)
+                    self._descriptor = parse_descriptor(self._descriptor_raw)
+                    self._target = (0.0, 0.0, 0.0)
+                    self._invalidate_mode_cache()
+            return {"action": "walking_mode", **result}
+        finally:
+            with self._lock:
+                self._mode_switching = False
 
     # `configSchema` fields, and the only keys `config` is allowed to touch.
     # Named rather than "whatever arrived": `config` and `start` share an
@@ -603,8 +651,6 @@ class LocoServoPlugin:
         if self._executor is None:
             return {"state": "error", "message": "没有 ROS 上下文，无法订阅"}
 
-        sink = ControlSink(self._descriptor, self._apply,
-                           on_watchdog=self._hold, on_abort=self._hold)
         # Register before starting, so a concurrent stop can find and cancel it.
         with self._lock:
             if self._running:
@@ -614,6 +660,8 @@ class LocoServoPlugin:
             conflict = self._chassis_conflict()
             if conflict:
                 return {"state": "error", "message": conflict}
+            sink = ControlSink(self._descriptor, self._apply,
+                               on_watchdog=self._hold, on_abort=self._hold)
             self._sink = sink
             self._input_topic = topic
             self._running = True
@@ -724,6 +772,7 @@ class LocoServoPlugin:
                 # spins needs this on the same screen as the command values.
                 "rotate_only": self._rotate_only,
                 "require_standing": self._require_standing,
+                "walking_model": self._walking_model,
                 "suppressed_translations": self._suppressed,
                 "applied": self._applied,
                 "holds": self._holds,
@@ -754,6 +803,10 @@ class LocoServoPlugin:
         the same reason.
         """
         out = dict(self._descriptor_raw)
+        out["walking_model"] = self._walking_model
+        if self._walking_model == "whole_body":
+            out["footprint"] = {**out["footprint"], "source": "estimate",
+                                "arms": "whole-body-gait"}
         if self._dry_run:
             out["dry_run"] = True
         if self._rotate_only:
@@ -769,6 +822,8 @@ class LocoServoPlugin:
         rates into one SDK, which reads on the robot as a stutter and in the
         logs as nothing at all.
         """
+        if self._mode_switching:
+            return "行走模式切换尚未结束，请稍后启动。"
         if self._loco is None or not getattr(self._loco, "is_moving", None):
             return ""
         if self._loco.is_moving():
@@ -804,10 +859,10 @@ class LocoServoPlugin:
                 self._posture_problem_text = (
                     "机器人处于保护模式（workmode=26），不执行速度指令。"
                     "请把它平放、面朝上，再用 stand_up_lie_prone 的 stand_up 起身")
-            elif mode != WALKING_MODE:
+            elif mode != (3 if self._walking_model == "whole_body" else WALKING_MODE):
                 self._posture_problem_text = (
-                    f"机器人当前 workmode={mode}，不是 walking({WALKING_MODE})，"
-                    "不执行速度指令。请先用 stand_up_lie_prone 的 stand_up 让它站起来")
+                    f"机器人当前 workmode={mode}，与所选 {self._walking_model} 模式不符。"
+                    "请先正常站立（stand_up），停止导航后用 walking_mode 选择对应步态。")
             else:
                 self._posture_problem_text = ""
         return self._posture_problem_text
