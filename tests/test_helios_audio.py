@@ -326,6 +326,7 @@ def test_speaker_start_declares_input_topic():
     spk, _, _ = speaker(FakeMixer())
     schema = spk.get_tools()[0]["inputSchema"]
     assert schema["x-action-params"]["start"]["params"] == ["input_topic"]
+    assert schema["x-resource"] == "mouth"
 
 
 def test_speaker_restart_after_aplay_exit_keeps_one_subscription():

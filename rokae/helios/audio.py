@@ -283,13 +283,17 @@ class HeliosSpeaker:
         self._last_error = None
 
     def get_tools(self):
-        return [tool("speaker", "actuator",
+        definition = tool("speaker", "actuator",
                      "Helios 扬声器：接收 16 kHz 单声道 PCM（audio/pcm-16k），经 Orin 板载声卡线路输出和功放播放，"
                      "可接 Perception TTS / 音乐。播放期间打开出厂静音的线路输出，停止后恢复。",
                      action_schema({"start": (["input_topic"], "Subscribe the connected audio/pcm-16k input and play it"),
                                     "stop": ([], "Stop playback"),
                                     "info": ([], "Playback state")}, {}),
-                     topic_in=[{"format": AUDIO_FORMAT, "message_type": AUDIO_MESSAGE_TYPE}])]
+                     topic_in=[{"format": AUDIO_FORMAT, "message_type": AUDIO_MESSAGE_TYPE}])
+        # Speaker actions hold only the "mouth" channel, not every physical resource
+        # (same as unitree/g1 and deep_robotics/s10_pro).
+        definition["inputSchema"]["x-resource"] = "mouth"
+        return [definition]
 
     def start(self):
         pass  # Playback starts only when Core starts the card with an input topic.
