@@ -48,6 +48,10 @@ python3 primebot/q1/deploy/q1.py stop
 
 镜像编译启元 SDK 提交 `618d995d4362f981ab5945624f8be9343c2cb68b` 的 `aimdk_msgs` 包。构建从[启元开发者社区](https://dev.primebot.com/download)下载官方 v1.1.8.0 SDK，校验 ZIP 的 SHA-256，将 Q1 固件补充的原生状态消息与 SDK 的 `aimdk_msgs` 一起编译。相同 ZIP 的镜像地址可用构建参数 `Q1_SDK_URL` 指定。colcon 和 rosidl 生成消息接口，`nav_msgs`、`sensor_msgs` 是厂商包声明的消息依赖，Fast DDS 和 PyYAML 分别用于通信与加载驱动配置。机器人读取进程在域 0 使用厂商 DDS 配置，Motus 侧在域 42 使用 Core 的 DDS 配置。Core 通过 `http://localhost:15748/mcp` 访问驱动。驱动沿用 X2 的 Motus 公共运行时。[启元消息源码](https://github.com/PrimebotTech/primebot-q1-sdk/tree/618d995d4362f981ab5945624f8be9343c2cb68b/aimdk_msgs) · [X2 驱动](../../agibot/AimDK_X2/main.py)
 
+编译阶段用 colcon 和 rosidl 生成 `aimdk_msgs`。运行阶段从同一 ROS 基础镜像开始，只复制安装后的 Python 接口、类型支持动态库、ROS 接口描述、环境脚本及 Fast DDS 配置。SDK 源码、生成的 C/C++ 头文件和导出的 CMake 开发配置留在编译阶段。固定的团队基础镜像本身已包含 colcon 和 rosidl；若使用精简的 Humble 基础镜像，编译阶段补装的工具也不会进入运行阶段。
+
+在相同 ARM64 基础镜像、SDK 和 PR 构建上下文下，相比单阶段版本 `c9eb2642`，`docker image inspect` 的 `Size` 从 263,332,998 降至 262,757,833 字节。容器内 `du -sk /q1_ws` 从 17,016 降至 9,424 KiB。前者衡量整个镜像，后者衡量 Q1 工作空间占用。
+
 在已接入 Q1 的 Linux ROS 环境加载启元工作空间后，可用下列命令核对原始 BMS 消息。
 
 ```bash
