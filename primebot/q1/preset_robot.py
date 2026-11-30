@@ -38,13 +38,15 @@ def action_info(info):
 
 def reconcile_action(rpc, common, now):
     """Keep the RPC and a fresh native state consistent; never invent readiness."""
-    result = {**rpc, "rpc_switch_ready": rpc["switch_ready"], "switch_ready_source": "GetMcAction"}
+    result = {**rpc, "rpc_switch_ready": rpc["switch_ready"], "switch_ready_source": "GetMcAction",
+              "native_fresh": False, "state_consistent": None,
+              "telemetry_age_s": None, "is_fallen": None, "is_lifted": None, "is_moving": None}
     if common is not None and 0 <= now - common[0] <= FRESH_SECONDS:
         state = common[1]
         consistent = (rpc["value"], rpc["status"]) == (state["action"]["value"], state["action"]["status"])
         result.update(switch_ready=state["action"]["switch_ready"], switch_ready_source=MC_STATE,
-                      state_consistent=consistent,
-                      telemetry_age_s=round(now - common[0], 3),
+                      state_consistent=consistent, native_fresh=True,
+                      telemetry_age_s=now - common[0],
                       is_fallen=state["is_fallen"], is_lifted=state["is_lifted"],
                       is_moving=state["is_moving"])
         if not consistent:
@@ -56,7 +58,7 @@ def select_posture(samples, now):
     for topic in (FULL_IMU, TORSO_ORIENTATION):
         sample = samples.get(topic)
         if sample and 0 <= now - sample[0] <= FRESH_SECONDS and sample[1] is not None:
-            return {"upright": sample[1], "source": topic, "age_s": round(now - sample[0], 3)}
+            return {"upright": sample[1], "source": topic, "age_s": now - sample[0]}
     return {"upright": None, "source": None, "age_s": None,
             "reason": "未收到新鲜有效的姿态数据；不能据此判断未站立"}
 

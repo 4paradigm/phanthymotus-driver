@@ -89,13 +89,26 @@ class PresetController:
         return None
 
     @staticmethod
-    def _stable(info):
-        if info.get("state_consistent") is False:
-            raise ValueError("查询与实时运控状态不一致，可能正在切换；未发送后续动作")
+    def _stable(info, *, require_rpc=True, allow_fallen=False):
+        age = info.get("telemetry_age_s")
+        if (info.get("native_fresh") is not True or age is None or not 0 <= age <= .5
+                or info.get("state_consistent") is False
+                or (require_rpc and info.get("state_consistent") is not True)):
+            raise ValueError("缺少新鲜且一致的实时运控数据，不能授权动作")
         if info["status"] != 100 or not info["switch_ready"]:
             raise ValueError("运控正在切换或尚未就绪，未发送动作")
-        if info.get("is_fallen") or info.get("is_lifted"):
-            raise ValueError("运控报告摔倒或被提起，未发送动作")
+        flags = ("is_lifted", "is_moving") if allow_fallen else ("is_fallen", "is_lifted", "is_moving")
+        if any(info.get(key) is not False for key in flags):
+            raise ValueError("运控报告倒地、被提起、移动中或对应状态未知，未发送动作")
+
+    @classmethod
+    def _standing_guard(cls, info, posture, *, require_rpc=True):
+        cls._stable(info, require_rpc=require_rpc)
+        if info["value"] not in STANDING_MODES:
+            raise ValueError("当前模式不支持站立互动／舞蹈，请先通过官方方式调整")
+        if (posture.get("upright") is not True or posture.get("age_s") is None
+                or not 0 <= posture["age_s"] <= .5):
+            raise ValueError("姿态数据缺失、过期或不满足直立条件")
 
     def execute(self, action):
         try:
@@ -114,14 +127,16 @@ class PresetController:
         t = self.transport
         if action in BASIC_POSTURES:
             return self._basic_posture(action)
-        info = t.query()
+        info, posture = self._query_posture()
         if action == "info":
-            posture = t.posture()
             standing = posture["upright"]
-            ready = (standing and info["value"] in STANDING_MODES
-                     and info["status"] == 100 and info["switch_ready"]
-                     and not any(info.get(k) for k in ("is_fallen", "is_lifted", "is_moving")))
             reasons = []
+            try:
+                self._standing_guard(info, posture)
+                ready = True
+            except ValueError as exc:
+                ready = False
+                reasons.append(str(exc))
             if standing is None:
                 reasons.append("姿态数据缺失或过期，无法判断直立状态")
             elif not standing:
@@ -160,12 +175,7 @@ class PresetController:
             else:
                 raise ValueError("当前模式不支持动作复位；请使用官方控制方式")
             return failure or self._accepted(action, t.last_response)
-        if mode not in STANDING_MODES:
-            raise ValueError("请先使用官方方式使机器人稳定站立；本卡不自动起身、解锁或退出保护模式")
-        if info.get("is_moving"):
-            raise ValueError("运控报告机器人仍在移动，未发送动作")
-        if not t.upright():
-            raise ValueError("未获得新鲜有效的直立 IMU 数据，未发送动作")
+        self._standing_guard(info, posture)
         target = 1005 if action in PRESETS else 1002
         if mode != target:
             failure = self._issue("set_mode", target)
@@ -173,9 +183,9 @@ class PresetController:
                 return failure
             self._wait_mode(target, mode)
         # Recheck immediately before the actual motion, including after a mode change.
-        info = t.query()
-        self._stable(info)
-        if info["value"] != target or info.get("is_moving") or not t.upright():
+        info, posture = self._query_posture()
+        self._standing_guard(info, posture)
+        if info["value"] != target:
             raise ValueError("动作前模式或机身朝向已变化，取消后续指令")
         if action in PRESETS:
             failure = self._issue("preset", PRESETS[action][0], False)
@@ -183,15 +193,12 @@ class PresetController:
             failure = self._issue("motion", MOTIONS[action][0])
         return failure or self._accepted(action, t.last_response)
 
-    @staticmethod
-    def _basic_guard(action, info, posture):
+    @classmethod
+    def _basic_guard(cls, action, info, posture, *, require_rpc=True):
         # Recovery from the ground must not inherit the standing-only guard.
         # A fresh native state is required to distinguish being lifted/moving
         # from lying on the ground. The firmware owns its transition matrix.
-        if info.get("state_consistent") is not True:
-            raise ValueError("缺少与查询一致的新鲜运控状态，未发送基础姿态动作")
-        if info["status"] != 100 or not info["switch_ready"]:
-            raise ValueError("运控正在切换或尚未就绪，未发送基础姿态动作")
+        cls._stable(info, require_rpc=require_rpc, allow_fallen=True)
         if info["value"] == 2:
             raise ValueError("当前处于阻尼保护模式，请先使用官方方式处理；本卡不自动解除保护")
         if info.get("is_lifted") is not False or info.get("is_moving") is not False:
@@ -209,14 +216,17 @@ class PresetController:
         # Submit only the explicitly selected action; never force PASSIVE or
         # DAMPING, and never manufacture a recovery sequence in the driver.
 
+    def _query_posture(self):
+        info = self.transport.query()
+        checked = time.monotonic()
+        posture = self.transport.posture()
+        if info.get("telemetry_age_s") is not None:
+            info = {**info, "telemetry_age_s": info["telemetry_age_s"] + time.monotonic() - checked}
+        return info, posture
+
     def _basic_posture(self, action):
         t = self.transport
-        # Posture acquisition may wait for telemetry; query again afterwards.
-        posture = t.posture()
-        posture_checked = time.monotonic()
-        info = t.query()
-        if posture.get("age_s") is not None:
-            posture = {**posture, "age_s": posture["age_s"] + time.monotonic() - posture_checked}
+        info, posture = self._query_posture()
         self._basic_guard(action, info, posture)
         target = BASIC_POSTURES[action][0]
         if info["value"] == target:

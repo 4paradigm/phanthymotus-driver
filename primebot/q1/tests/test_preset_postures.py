@@ -28,7 +28,9 @@ class FakeRobot:
     def query(self):
         self.check()
         return {"value": self.mode, "status": self.status, "switch_ready": self.ready,
-                "source": "sdk_rpc", "description": "mode"}
+                "source": "sdk_rpc", "description": "mode", "native_fresh": True,
+                "state_consistent": True, "telemetry_age_s": 0,
+                "is_fallen": False, "is_lifted": False, "is_moving": False}
 
     def services(self):
         return {"GetMcAction": True}
@@ -69,7 +71,11 @@ class PresetTests(unittest.TestCase):
             context = Path(args[-1])
             for line in (context / "Dockerfile").read_text().splitlines():
                 if line.startswith("COPY "):
-                    for source in line.split()[1:-1]:
+                    tokens = line.split()[1:]
+                    if any(token.startswith("--from=") for token in tokens):
+                        continue  # Stage artifacts are not build-context files.
+                    sources = [token for token in tokens[:-1] if not token.startswith("--")]
+                    for source in sources:
                         self.assertTrue((context / source).exists(), source)
 
         with patch.object(deploy, "command", side_effect=inspect_context) as build:
@@ -163,6 +169,148 @@ class PresetTests(unittest.TestCase):
             self.assertEqual(PresetController(robot).execute("wave")["state"], "rejected")
             self.assertEqual(robot.calls, [])
 
+    def test_rpc_ready_cannot_authorize_without_fresh_matching_native_state(self):
+        for action in ("wave", "boxing", "reset"):
+            for kind in ("missing", "stale", "future", "mismatch"):
+                with self.subTest(action=action, native=kind):
+                    robot = FakeRobot(1005)
+                    rpc = robot.query()
+                    native = {"action": dict(rpc), "is_fallen": False,
+                              "is_lifted": False, "is_moving": False}
+                    if kind == "mismatch":
+                        native["action"]["value"] = 1002
+                    stamp = {"missing": None, "stale": 9.499, "future": 10.001,
+                             "mismatch": 10}[kind]
+                    sample = None if stamp is None else (stamp, native)
+                    info = reconcile_action(rpc, sample, 10)
+                    robot.query = lambda: dict(info)
+                    controller = PresetController(robot)
+                    result = controller.execute(action)
+                    self.assertEqual(result["state"], "rejected")
+                    self.assertFalse(result["mode_request_sent"])
+                    self.assertFalse(result["motion_request_sent"])
+                    self.assertEqual(controller.execute("info")["state"], "not_ready")
+                    self.assertEqual(robot.calls, [])
+                    if kind != "mismatch":
+                        self.assertIs(info["native_fresh"], False)
+                        for key in ("state_consistent", "telemetry_age_s", "is_fallen",
+                                    "is_lifted", "is_moving"):
+                            self.assertIsNone(info[key])
+
+    def test_unknown_or_nonboolean_native_safety_flags_block_motion_and_reset(self):
+        for action in ("wave", "boxing", "reset"):
+            for key in ("is_fallen", "is_lifted", "is_moving"):
+                for value in ("missing", None, True, 0, 1):
+                    with self.subTest(action=action, flag=key, value=value):
+                        robot = FakeRobot(1005)
+                        info = robot.query()
+                        if value == "missing":
+                            del info[key]
+                        else:
+                            info[key] = value
+                        robot.query = lambda: dict(info)
+                        controller = PresetController(robot)
+                        self.assertEqual(controller.execute(action)["state"], "rejected")
+                        self.assertEqual(controller.execute("info")["state"], "not_ready")
+                        self.assertEqual(robot.calls, [])
+
+    def test_unknown_consistency_freshness_or_invalid_age_never_authorizes(self):
+        cases = [(key, value) for key in ("state_consistent", "native_fresh")
+                 for value in ("missing", None, False)]
+        cases += [("telemetry_age_s", value) for value in ("missing", None, -.001, .501)]
+        for key, value in cases:
+            with self.subTest(key=key, value=value):
+                robot = FakeRobot(1005)
+                info = robot.query()
+                if value == "missing":
+                    del info[key]
+                else:
+                    info[key] = value
+                robot.query = lambda: dict(info)
+                controller = PresetController(robot)
+                self.assertEqual(controller.execute("wave")["state"], "rejected")
+                self.assertEqual(controller.execute("info")["state"], "not_ready")
+                self.assertEqual(robot.calls, [])
+
+    def test_waiting_for_posture_reages_native_state_before_any_action(self):
+        for action in ("wave", "boxing", "reset", *BASIC_POSTURES, "info"):
+            with self.subTest(action=action):
+                robot = FakeRobot(1005, upright=action != "stand_up")
+                original_query, original_posture = robot.query, robot.posture
+                robot.query = lambda: {**original_query(), "telemetry_age_s": .25}
+                clock = [10.0]
+
+                def wait_for_posture():
+                    clock[0] += .251
+                    return original_posture()
+
+                robot.posture = wait_for_posture
+                with patch("preset_postures.time.monotonic", side_effect=lambda: clock[0]):
+                    result = PresetController(robot).execute(action)
+                self.assertEqual(result["state"], "not_ready" if action == "info" else "rejected")
+                self.assertFalse(result["mode_request_sent"])
+                self.assertFalse(result["motion_request_sent"])
+                self.assertEqual(robot.calls, [])
+
+    def test_invalid_posture_age_blocks_standing_actions_and_readiness(self):
+        for age in (None, -.001, .501):
+            with self.subTest(age=age):
+                robot = FakeRobot(1005)
+                robot.posture = lambda: {"upright": True, "source": TORSO_ORIENTATION, "age_s": age}
+                controller = PresetController(robot)
+                self.assertEqual(controller.execute("wave")["state"], "rejected")
+                self.assertEqual(controller.execute("info")["state"], "not_ready")
+                self.assertEqual(robot.calls, [])
+
+    def test_native_state_changes_after_mode_switch_prevent_followup_motion(self):
+        cases = ({"native_fresh": False}, {"state_consistent": None},
+                 {"telemetry_age_s": .501}, {"is_fallen": None},
+                 {"is_lifted": True}, {"is_moving": True})
+        for action, initial, target in (("wave", 1002, 1005), ("boxing", 1005, 1002)):
+            for change in cases:
+                with self.subTest(action=action, change=change):
+                    robot = FakeRobot(initial)
+                    original = robot.query
+                    robot.query = lambda: {**original(), **(change if robot.calls else {})}
+                    result = PresetController(robot).execute(action)
+                    self.assertEqual(result["state"], "unknown")
+                    self.assertTrue(result["mode_request_sent"])
+                    self.assertFalse(result["motion_request_sent"])
+                    self.assertEqual(robot.calls, [("mode", target)])
+
+    def test_ground_recovery_allows_fallen_but_not_unknown_lift_or_movement(self):
+        for action in ("stand_up", "store_default"):
+            for blocked_flag in (None, "is_lifted", "is_moving"):
+                with self.subTest(action=action, blocked_flag=blocked_flag):
+                    robot = FakeRobot(0, upright=False)
+                    info = {**robot.query(), "is_fallen": True}
+                    if blocked_flag:
+                        info[blocked_flag] = None
+                    robot.query = lambda: dict(info)
+                    result = PresetController(robot).execute(action)
+                    self.assertEqual(result["state"], "rejected" if blocked_flag else "accepted")
+                    self.assertEqual(robot.calls, [] if blocked_flag else
+                                     [("mode", BASIC_POSTURES[action][0])])
+        for action in ("lie_face_up", "lie_face_down"):
+            robot = FakeRobot(1005)
+            info = {**robot.query(), "is_fallen": True}
+            robot.query = lambda: dict(info)
+            self.assertEqual(PresetController(robot).execute(action)["state"], "rejected")
+            self.assertEqual(robot.calls, [])
+
+    def test_age_precision_does_not_round_an_expiring_sample_back_to_fresh(self):
+        robot = FakeRobot(1005)
+        rpc = robot.query()
+        native = {"action": rpc, "is_fallen": False, "is_lifted": False, "is_moving": False}
+        info = reconcile_action(rpc, (9.5006, native), 10)
+        robot.query = lambda: dict(info)
+        # Rounding .4994 down to .499 would wrongly authorize after this wait.
+        with patch("preset_postures.time.monotonic", side_effect=[10, 10.0007]):
+            result = PresetController(robot).execute("wave")
+        self.assertEqual(result["state"], "rejected")
+        self.assertEqual(robot.calls, [])
+        self.assertAlmostEqual(select_posture({TORSO_ORIENTATION: (9.5006, True)}, 10)["age_s"], .4994)
+
     def test_only_readonly_rpc_timeout_is_retried(self):
         from types import SimpleNamespace as NS
         transport = RobotTransport.__new__(RobotTransport)
@@ -238,7 +386,7 @@ class PresetTests(unittest.TestCase):
     def test_unconfirmed_mode_does_not_send_motion(self):
         robot = FakeRobot()
         robot.set_mode = lambda mode: robot.last_response
-        with patch("preset_postures.time.monotonic", side_effect=[0, 0, 7]):
+        with patch("preset_postures.time.monotonic", side_effect=[0, 0, 0, 0, 7]):
             result = PresetController(robot).execute("wave")
         self.assertFalse(result["motion_request_sent"])
         self.assertEqual(robot.calls, [])
