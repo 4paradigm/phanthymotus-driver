@@ -468,7 +468,8 @@ class LocoPlugin:
             with self._rotate_lock:
                 self._body_action = None
 
-    def publish_velocity(self, x: float, y: float, z: float) -> None:
+    def publish_velocity(self, x: float, y: float, z: float, *,
+                         cancel_event: threading.Event | None = None) -> None:
         """One normalised velocity command, through this plugin's rate limiter.
 
         `loco_servo` routes through here rather than holding `high_ctrl` itself
@@ -483,7 +484,7 @@ class LocoPlugin:
         except Exception:
             whole_body = False
         command = _get_control_cmd("RUN") if whole_body else _get_default_cmd()
-        self._publish_cmd(x, y, z, command, 0)
+        self._publish_cmd(x, y, z, command, 0, cancel_event=cancel_event)
 
     def _preempt_servo(self, reason: str) -> bool:
         """An explicit action outranks a streaming policy.
@@ -872,7 +873,10 @@ class LocoPlugin:
                 try:
                     end_time = time.monotonic() + duration
                     while not self._move_stop_event.is_set() and time.monotonic() < end_time:
-                        self._publish_cmd(vx, vy, vyaw, default_cmd, 0)
+                        if vx or vy or vyaw:
+                            self.publish_velocity(vx, vy, vyaw, cancel_event=self._move_stop_event)
+                        else:
+                            self._publish_cmd(0, 0, 0, default_cmd, 0)
                         time.sleep(0.02)  # 50 Hz
                 finally:
                     # Stop before returning zero refresh to the paused servo,
@@ -891,7 +895,10 @@ class LocoPlugin:
                 try:
                     watchdog_end = time.monotonic() + 5.0
                     while not self._move_stop_event.is_set() and time.monotonic() < watchdog_end:
-                        self._publish_cmd(vx, vy, vyaw, default_cmd, 0)
+                        if vx or vy or vyaw:
+                            self.publish_velocity(vx, vy, vyaw, cancel_event=self._move_stop_event)
+                        else:
+                            self._publish_cmd(0, 0, 0, default_cmd, 0)
                         time.sleep(0.02)
                 finally:
                     try:
@@ -1068,8 +1075,10 @@ class LocoPlugin:
         return self._high_ctrl.get_joint_state()
 
     def _distance_publish(self, vx, vyaw=0, *, vy=0):
-        self._publish_cmd(vx, vy, vyaw, _get_default_cmd(), 0,
-                          cancel_event=self._rotate_stop_event if vx or vy or vyaw else None)
+        if vx or vy or vyaw:
+            self.publish_velocity(vx, vy, vyaw, cancel_event=self._rotate_stop_event)
+        else:
+            self._publish_cmd(0, 0, 0, _get_default_cmd(), 0)
 
     _DISTANCE_CONFIG_BOUNDS = {
         'slip_forward': (1.0, 10.0),
@@ -1288,10 +1297,9 @@ class LocoPlugin:
                     # the stick-slip end-phase jitter seen on hardware.
                     # _fine_vyaw caps at full speed above the exit angle and
                     # signs with err; _ROTATE_VYAW_SIGN is the axis calibration.
-                    self._publish_cmd(0.0, 0.0,
-                                      _ROTATE_VYAW_SIGN * _fine_vyaw(err),
-                                      default_cmd, 0,
-                                      cancel_event=self._rotate_stop_event)
+                    self.publish_velocity(0.0, 0.0,
+                                          _ROTATE_VYAW_SIGN * _fine_vyaw(err),
+                                          cancel_event=self._rotate_stop_event)
                 else:
                     if stage == "cruise":
                         stage = "brake"
@@ -1324,8 +1332,8 @@ class LocoPlugin:
                         if ((not pulse_motion_started or now < pulse_end)
                                 and abs(err) > _ROTATE_TOL_DEG
                                 and err * err_at_pulse > 0):
-                            self._publish_cmd(0.0, 0.0, pulse_cmd, default_cmd, 0,
-                                              cancel_event=self._rotate_stop_event)
+                            self.publish_velocity(0.0, 0.0, pulse_cmd,
+                                                  cancel_event=self._rotate_stop_event)
                         else:
                             # Reaching the band brakes early, but never skips
                             # observation when a subsequent sample drifts out.
@@ -1392,8 +1400,8 @@ class LocoPlugin:
                                 pulse_cmd = (_ROTATE_VYAW_SIGN * math.copysign(
                                     amplitude, err_at_pulse))
                                 pulse_phase = "pulse"
-                                self._publish_cmd(0.0, 0.0, pulse_cmd, default_cmd, 0,
-                                                  cancel_event=self._rotate_stop_event)
+                                self.publish_velocity(0.0, 0.0, pulse_cmd,
+                                                      cancel_event=self._rotate_stop_event)
                 time.sleep(0.02)  # 50 Hz
         finally:
             # Every exit path — including exceptions — brakes to zero velocity.

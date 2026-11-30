@@ -155,6 +155,7 @@ class FakeHighCtrl:
         self.plant = plant
         self.mode, self.yaw, self.gain = mode, yaw0, gain_deg_per_tick
         self.cmds = []          # (x, y, z) 每次 publish_cmd 记录
+        self.actions = []
         self.wz_dps = 0.0       # realistic 内部速度状态（°/s）；ideal 恒 0
     def get_mode(self): return self.mode
     def get_joint_state(self):
@@ -174,6 +175,7 @@ class FakeHighCtrl:
             linear_acc=[0.0, 0.0, 9.8])
     def publish_cmd(self, x, y, z, action_cmd, index=0):
         self.cmds.append((x, y, z))
+        self.actions.append(action_cmd)
         if self.plant == "realistic":
             target = 0.0 if abs(z) < 0.4 else 45.0 * z      # stiction 死区
             self.wz_dps += (target - self.wz_dps) * (0.02 / 0.15)  # τ=0.15s
@@ -222,6 +224,128 @@ def test_stream_zero_still_sends_when_mode_feedback_fails(monkeypatch):
     fake.get_mode = unavailable
     plugin.publish_velocity(0, 0, 0)
     assert sent == [(0, 0, 0, "DEFAULT", 0)]
+
+
+@pytest.mark.parametrize("mode, command", [(2, "DEFAULT"), (3, "RUN")])
+@pytest.mark.parametrize("duration", [0.04, 0])
+def test_move_action_command_and_final_brake(monkeypatch, mode, command, duration):
+    module, _ = _load_device(monkeypatch)
+    fake = FakeHighCtrl(mode=mode)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    published = threading.Event()
+    publish = fake.publish_cmd
+
+    def record(*args):
+        publish(*args)
+        if any(args[:3]):
+            published.set()
+
+    fake.publish_cmd = record
+    try:
+        result = plugin.dispatch('move', {'_tool_name': 'loco', 'vx': 0.9,
+                                          'duration': duration})
+        assert result['state'] == 'moving'
+        assert published.wait(2)
+        if duration == 0:
+            assert plugin.dispatch('stop_move', {'_tool_name': 'loco'}) == {'state': 'stopped'}
+        plugin._move_thread.join(2)
+        assert not plugin._move_thread.is_alive()
+    finally:
+        plugin._stop_move()
+
+    assert all(action == command for values, action in zip(fake.cmds, fake.actions) if any(values))
+    assert all(action == 'DEFAULT' for values, action in zip(fake.cmds, fake.actions) if not any(values))
+    assert fake.cmds[-1] == (0, 0, 0)
+
+
+@pytest.mark.parametrize("mode, command", [(2, "DEFAULT"), (3, "RUN")])
+def test_target_motion_command_and_feedback_independent_brake(monkeypatch, mode, command):
+    module, _ = _load_device(monkeypatch)
+    fake = FakeHighCtrl(mode=mode)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    plugin._distance_publish(0.9, 0.2, vy=0.1)
+
+    def unavailable():
+        raise AssertionError('target braking must not query mode feedback')
+
+    fake.get_mode = unavailable
+    plugin._rotate_stop_event.set()
+    plugin._distance_publish(0)
+    assert fake.cmds == [(0.9, 0.1, 0.2), (0, 0, 0)]
+    assert fake.actions == [command, 'DEFAULT']
+
+
+@pytest.mark.parametrize("mode, command", [(2, "DEFAULT"), (3, "RUN")])
+def test_rotate_action_command_and_final_brake(monkeypatch, mode, command):
+    module, _ = _load_device(monkeypatch)
+    fake = FakeHighCtrl(mode=mode)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    result = plugin._do_rotate_impl({'angle_deg': 30})
+    assert result['state'] == 'done'
+    assert any(any(values) for values in fake.cmds)
+    assert all(action == command for values, action in zip(fake.cmds, fake.actions) if any(values))
+    assert all(action == 'DEFAULT' for values, action in zip(fake.cmds, fake.actions) if not any(values))
+    assert fake.cmds[-1] == (0, 0, 0)
+
+
+@pytest.mark.parametrize("duration", [0.04, 0])
+def test_move_cancelled_during_mode_selection_does_not_publish_motion(monkeypatch, duration):
+    module, _ = _load_device(monkeypatch)
+    fake = FakeHighCtrl(mode=3)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+
+    def cancel_before_publish():
+        if threading.current_thread().name == 'bumi_move':
+            plugin._move_stop_event.set()
+        return 3
+
+    fake.get_mode = cancel_before_publish
+    try:
+        plugin.dispatch('move', {'_tool_name': 'loco', 'vx': 0.9, 'duration': duration})
+        plugin._move_thread.join(2)
+        assert not plugin._move_thread.is_alive()
+        assert fake.cmds == [(0, 0, 0)]
+        assert fake.actions == ['DEFAULT']
+    finally:
+        plugin._stop_move()
+
+
+def test_target_motion_cancelled_during_mode_selection_still_brakes(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    fake = FakeHighCtrl(mode=3)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+
+    def cancel_before_publish():
+        plugin._rotate_stop_event.set()
+        return 3
+
+    fake.get_mode = cancel_before_publish
+    plugin._distance_publish(0.9)
+    plugin._distance_publish(0)
+    assert fake.cmds == [(0, 0, 0)]
+    assert fake.actions == ['DEFAULT']
+
+
+def test_zero_move_does_not_query_mode_in_worker(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    fake = FakeHighCtrl(mode=3)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    mode_reads = []
+
+    def get_mode():
+        mode_reads.append(threading.current_thread().name)
+        return 3
+
+    fake.get_mode = get_mode
+    try:
+        plugin.dispatch('move', {'_tool_name': 'loco', 'vx': 0, 'duration': 0.04})
+        plugin._move_thread.join(2)
+        assert not plugin._move_thread.is_alive()
+        assert 'bumi_move' not in mode_reads
+        assert fake.cmds and all(values == (0, 0, 0) for values in fake.cmds)
+        assert all(action == 'DEFAULT' for action in fake.actions)
+    finally:
+        plugin._stop_move()
 
 
 def wait_rotate(plugin, timeout_s=120):
