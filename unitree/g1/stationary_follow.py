@@ -3,6 +3,10 @@
 Keeps StationaryFollowPlugin/PREFIX for compatibility with the existing bundle.
 Canvas start only prepares feedback; action=turn explicitly starts motion.
 Uses /<namespace>/loco/state (imu.rpy radians and yaw_speed rad/s).
+Commands use the official LocoClient.SetVelocity/StopMove directly. The bundle
+must initialize Unitree DDS on the robot interface before constructing this card.
+SmartMotion is queried for base availability only; its command safety monitor
+does not supervise these direct SDK commands. Commands remain bounded to .12 s.
 """
 import json
 import math
@@ -48,6 +52,7 @@ class StationaryFollowPlugin:
     def __init__(self, config, namespace, executor, motion=None,
                  admission=None, base_lock=None, clock=time.monotonic):
         self._executor, self._motion, self._admission = executor, motion, admission
+        self._sdk = None
         self._base_lock = base_lock or threading.RLock()
         self._clock = clock
         self._lock = threading.RLock()
@@ -74,7 +79,7 @@ class StationaryFollowPlugin:
 
     def get_tool(self):
         return {"name": self.PREFIX, "type": "actuator", "multiInstance": False,
-                "description": "G1 指定角度原地转向。turn 的 angle_deg 为相对角度，正数向左、负数向右，范围 -180 至 180 度。start 仅准备反馈，不执行动作。基于航向反馈闭环控制，2 度容差不代表真机精度保证。",
+                "description": "G1 官方 LocoClient 接口指定角度原地转向。turn 的 angle_deg 为相对角度，正数向左、负数向右，范围 -180 至 180 度。start 仅准备反馈，不执行动作。使用 SetVelocity 短时指令与航向反馈闭环控制，2 度容差不代表真机精度保证。",
                 "inputSchema": {"type": "object", "required": ["action"],
                     "properties": {"action": {"type": "string", "enum": ["start", "turn", "stop", "info"]},
                         "angle_deg": {"type": "number", "minimum": -180, "maximum": 180,
@@ -92,6 +97,12 @@ class StationaryFollowPlugin:
         with self._lock:
             if self._node is not None:
                 return
+            from unitree_sdk2py.g1.loco.g1_loco_client import LocoClient
+            # DDS ChannelFactory is already initialized by the G1 bundle.
+            # Do not initialize a second factory with a guessed network interface.
+            sdk = LocoClient()
+            sdk.SetTimeout(3.0)
+            sdk.Init()
             from rclpy.node import Node
             from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
             from std_msgs.msg import String
@@ -106,6 +117,7 @@ class StationaryFollowPlugin:
                 node.destroy_node()
                 raise
             self._node, self._publisher, self._message_type = node, publisher, String
+            self._sdk = sdk
 
     def _on_feedback(self, message):
         try:
@@ -174,6 +186,7 @@ class StationaryFollowPlugin:
         lease_until = started
         settled_since = None
         state, reason = "error", "internal_error"
+        owned = False
         try:
             while True:
                 now = self._clock()
@@ -221,7 +234,12 @@ class StationaryFollowPlugin:
                                 break
                             if not velocity:
                                 continue
-                            result = self._motion.move(0., 0., velocity, .12)
+                            # Official RPC returns an integer code, not a dict.
+                            # Set ownership before the call: a timeout may still
+                            # mean the robot accepted the request.
+                            owned = True
+                            ret = self._sdk.SetVelocity(0., 0., velocity, .12)
+                            result = {"ret": ret, "interface": "LocoClient.SetVelocity"}
                             lease_until = self._clock()+.3
                             if result.get("ret") != 0:
                                 reason = "motion_error"
@@ -231,6 +249,15 @@ class StationaryFollowPlugin:
         except Exception as exc:
             reason = "exception: "+str(exc)
         finally:
+            if owned:
+                try:
+                    ret = self._sdk.StopMove()
+                    # The official helper currently discards SetVelocity's return
+                    # code, so None is not a physical stop confirmation.
+                    if ret not in (None, 0):
+                        state, reason = "error", "stop_rpc_failed"
+                except Exception as exc:
+                    state, reason = "error", "stop_rpc_error: "+str(exc)
             # Preserve base ownership while the last bounded command expires.
             remaining = lease_until-self._clock()
             if remaining > 0:
