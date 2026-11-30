@@ -329,10 +329,17 @@ class UpperVelocityBridge:
         self.last_control = None
         self.last_epoch = getattr(bundle, '_stop_epoch', 0)
         self.external_resume = False
+        self.return_after = 0.
 
-    def request_return(self, tool):
+    def request_return(self, tool,result=None):
         if tool in ('base_drive','base_servo','controlled_spatial'):
             self.return_requested = True
+            navigation = str((result or {}).get('completion_basis','')).startswith('native_task_id')
+            self.return_after = time.monotonic() + (10. if navigation else 0.)
+
+    def defer_return(self):
+        with self.bundle.tracker.lock:
+            self.return_after = time.monotonic()+10.
 
     def start_monitor(self):
         if self.monitor_thread is not None:return
@@ -363,6 +370,8 @@ class UpperVelocityBridge:
                     or b.spatial.unresolved() or b.spatial.mapping_active()
                     or (b.state.motion_blocked and not self.external_resume)
                     or (self.return_thread and self.return_thread.is_alive())):
+                return
+            if not self.external_resume and time.monotonic() < self.return_after:
                 return
             if (b._upper_route_key==(b._stop_epoch,b.ros1.connection)
                     and b.state.read('upper_velocity_enabled')[0] is True):

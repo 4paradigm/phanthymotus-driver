@@ -8,7 +8,8 @@ import threading
 import time
 from uuid import UUID, uuid4
 
-from spatial_client import JatenClient, MapCommandRejected, NavigationStateUnavailable
+from spatial_client import (JatenClient, MapCommandRejected, NavigationStateUnavailable,
+                            transform_pose, coordinate_origin_key)
 from map_storage import MapArchive, migrate_database, safe_name
 from mapping_keyboard import MappingKeyboard, confirmed_stop
 
@@ -138,6 +139,9 @@ class SpatialStore:
             prefix = 'mapping_anchor:' + json.dumps([name], ensure_ascii=False)[:-1] + ','
             for key_prefix in (prefix, 'unconfirmed:' + prefix):
                 db.execute('DELETE FROM state WHERE substr(key, 1, ?) = ?', (len(key_prefix), key_prefix))
+            for key in ('coordinate_origin:','origin_keyframe:','tag_history:'):
+                key_prefix=key+json.dumps([name],ensure_ascii=False)[:-1]+','
+                db.execute('DELETE FROM state WHERE substr(key,1,?)=?',(len(key_prefix),key_prefix))
             row = db.execute("SELECT value FROM state WHERE key='loaded_map_identity'").fetchone()
             if row and (json.loads(row[0]) or [None])[0] == name:
                 db.execute("DELETE FROM state WHERE key='loaded_map_identity'")
@@ -153,7 +157,7 @@ class SpatialStore:
             for key, value in (('last_mapping_reconciliation', evidence), ('mapping', None), ('pending', updated)):
                 db.execute('INSERT OR REPLACE INTO state VALUES (?,?)', (key, json.dumps(value)))
 
-    def complete_mapping(self, mapping, identity, pending, result, resolutions=None):
+    def complete_mapping(self, mapping, identity, pending, result, resolutions=None, origin=None):
         """Bind saved POIs and clear both recovery records atomically."""
         with self.lock, self.db() as db:
             row = db.execute("SELECT value FROM state WHERE key='mapping'").fetchone()
@@ -179,6 +183,14 @@ class SpatialStore:
             if mapping.get('start_pose') is not None:
                 db.execute('INSERT OR REPLACE INTO state VALUES (?,?)',
                            (self.anchor_key(identity), json.dumps(mapping['start_pose'])))
+            if origin is not None:
+                db.execute('INSERT OR REPLACE INTO state VALUES (?,?)',
+                           (coordinate_origin_key(identity),json.dumps(origin)))
+                db.execute('INSERT OR REPLACE INTO state VALUES (?,?)',
+                           (self.anchor_key(identity),json.dumps(origin)))
+            if mapping.get('start_keyframe'):
+                db.execute('INSERT OR REPLACE INTO state VALUES (?,?)',
+                    ('origin_keyframe:'+json.dumps(identity,ensure_ascii=False),json.dumps(mapping['start_keyframe'])))
             for key, value in (('mapping', None), ('pending', dict(pending, map_transition=None)),
                                ('last_map_save', dict(result, completed_at=time.time()))):
                 db.execute('INSERT OR REPLACE INTO state VALUES (?,?)', (key, json.dumps(value)))
@@ -207,10 +219,10 @@ class ControlledSpatialPlugin:
         'untag_place': (['name'], '删除当前地图中的语义点'),
         'list_tags': ([], '列出当前地图语义点及相对位置'),
         'list_maps': ([], '列出底盘真实栅格地图'),
-        'get_pose': ([], '读取当前地图定位，x/y 为米，yaw 为弧度'),
+        'get_pose': ([], '读取当前地图定位；有已核验建图原点时以起点为(0,0,0)，否则frame=map；米/弧度'),
         'delete_map': (['map_name', 'confirm_delete'], '永久删除指定的非活动地图、上位机副本和关联点位'),
         'load_map': (['map_name'], '在建图起点附近载入地图，以记录的起点辅助定位并核对结果'),
-        'navigate_to_pose': (['x', 'y', 'yaw', 'speed'], '导航到map系位姿，按任务ID跟踪ACP'),
+        'navigate_to_pose': (['x', 'y', 'yaw', 'speed'], '导航到get_pose/list_tags返回的frame内位姿；有建图原点时以起点为零；按任务ID跟踪ACP'),
         'navigate_to_tag': (['tag_name', 'speed'], '导航到当前地图的语义点'),
         'stop_nav': ([], '原生取消当前导航并确认新鲜里程计停稳'),
         'mapping_console': ([], '≤0.15 m/s、0.3 rad/s；打开建图键盘面板，不使能、不移动'),
@@ -273,7 +285,7 @@ class ControlledSpatialPlugin:
         }
         props = {'action': {'type': 'string', 'enum': list(self.ACTIONS)},
                  **{k: {'type': 'string'} for k in ('map_name', 'name', 'description', 'tag_name')},
-                 **{k: {'type': 'number', 'description': 'map坐标系位置，米'} for k in ('x', 'y')},
+                 **{k: {'type': 'number', 'description': 'get_pose返回坐标系中的位置，米；已核验建图起点为原点'} for k in ('x', 'y')},
                  'confirm_delete': {'type': 'boolean', 'description': '确认永久删除地图及关联点位'},
                  'confirm_abandon': {'type': 'boolean', 'description': '确认放弃指定旧建图会话；不保存、不删除地图文件和点位'},
                  'yaw': {'type': 'number', 'description': 'map坐标系绝对朝向，弧度'},
@@ -675,6 +687,14 @@ class ControlledSpatialPlugin:
             raise RuntimeError('invalid_map_fingerprint')
         return text(name, 'map_id'), fingerprint
 
+    def _origin(self, identity, mapping=None):
+        if mapping is not None:
+            return (mapping.get('start_keyframe') or {}).get('pose')
+        origin = self.store.state(coordinate_origin_key(identity))
+        if origin is None and self.store.state('origin_keyframe:'+json.dumps(identity,ensure_ascii=False)):
+            raise RuntimeError('mapping_origin_unconfirmed_reload_map')
+        return origin
+
     def _observation(self, navigable=False, identity=None, preparing=False, held=False):
         observation = self.client.observe()
         pose = observation['pose2d']
@@ -742,8 +762,10 @@ class ControlledSpatialPlugin:
         if self._map_pending is not None or time.monotonic() - received > 1.:
             raise RuntimeError('map_pose_no_longer_fresh')
         score = localization.get('score')
+        origin = self._origin(identity)
         return {'state': 'ready', 'map': identity[0], 'map_fingerprint': identity[1],
-                'frame': 'map', 'pose': pose, 'units': {'x': 'm', 'y': 'm', 'yaw': 'rad'},
+                'frame': 'mapping_origin' if origin else 'map', 'pose': transform_pose(pose,origin),
+                'origin_verified': origin is not None, 'units': {'x': 'm', 'y': 'm', 'yaw': 'rad'},
                 'localization_score': score if type(score) in (float, int) and math.isfinite(score) else None}
 
     def dispatch(self, action, args):
@@ -860,6 +882,8 @@ class ControlledSpatialPlugin:
             return result
 
     def _navigate(self, action, args):
+        if hasattr(self.bundle,'upper_bridge'):
+            self.bundle.upper_bridge.defer_return()
         if self.store.state('mapping'):
             raise RuntimeError('stop_mapping_before_navigation')
         identity = self._identity()
@@ -875,6 +899,7 @@ class ControlledSpatialPlugin:
             target = {k: matches[0][k] for k in ('x', 'y', 'yaw')}
         else:
             target = {k: number(args.get(k), k) for k in ('x', 'y', 'yaw')}
+            target = transform_pose(target,self._origin(identity),inverse=True)
         speed = number(args.get('speed', NAV_SPEED_DEFAULT), 'speed', NAV_SPEED_MIN, NAV_SPEED_MAX)
 
         def validate():
@@ -1035,7 +1060,9 @@ class ControlledSpatialPlugin:
         thread = threading.Thread(target=worker, daemon=True, name='kuavo-native-navigation')
         self._workers.add(thread)
         thread.start()
-        return {'state': 'executing', 'action_id': aid, 'target': target, 'map': identity[0],
+        origin = self._origin(identity)
+        return {'state': 'executing', 'action_id': aid, 'target': transform_pose(target,origin), 'map': identity[0],
+                'frame': 'mapping_origin' if origin else 'map',
                 'linear_limit_m_s': speed, 'control_preparation': preparation,
                 'completion_basis': 'native_task_id_arrival_and_map_pose'}
 
@@ -1273,12 +1300,13 @@ class ControlledSpatialPlugin:
                         self._confirm_saved_exit(mapping['name'], threading.Event())
                         identity = self.client.saved_map_identity(mapping['name'])
                         resolutions = self._mapping_tag_resolutions(mapping, identity)
+                        origin = self._resolve_mapping_origin(mapping,identity)
                         with self.bundle.tracker.lock:
                             if (mapping != self.store.state('mapping') or transition != self._map_pending
                                     or epoch != self.bundle._stop_epoch or connection != self.bundle.ros1.connection
                                     or not connection[0] or self._closed.is_set()):
                                 raise RuntimeError('mapping_save_settlement_state_changed')
-                            result = self._finish_saved_mapping(mapping, identity, resolutions)
+                            result = self._finish_saved_mapping(mapping, identity, resolutions,origin)
                             self._map_pending = None
                             self._persist()
                 else:
@@ -1441,7 +1469,9 @@ class ControlledSpatialPlugin:
                 if not mapping and self._identity() != identity:
                     raise RuntimeError('map_changed_while_tagging')
                 self.store.tag(identity, name, description, pose, evidence)
-                return {'state': 'completed', 'name': name, 'map': identity[0], 'pose': pose,
+                origin = self._origin(identity,mapping)
+                return {'state': 'completed', 'name': name, 'map': identity[0], 'pose': transform_pose(pose,origin),
+                        'frame': 'mapping_origin' if origin else 'map',
                         'coordinate_state': evidence['state']}
             if action == 'untag_place':
                 return {'state': 'completed', 'removed': self.store.untag(identity, text(args.get('name'), 'name'))}
@@ -1453,12 +1483,16 @@ class ControlledSpatialPlugin:
                 pose = {k: number(keyframe['pose'][k], k) for k in ('x','y','yaw')}
             else:
                 pose, _ = self._observation()
+            origin = self._origin(identity,mapping)
+            pose = transform_pose(pose,origin)
+            tags = [transform_pose(tag,origin) for tag in tags]
             for tag in tags:
                 if tag.get('coordinate_state') == 'unresolved':
                     continue
                 tag['distance'] = math.hypot(tag['x'] - pose['x'], tag['y'] - pose['y'])
                 tag['bearing'] = math.atan2(tag['y'] - pose['y'], tag['x'] - pose['x']) - pose['yaw']
-            return {'state': 'ready', 'map': identity[0], 'tags': tags}
+            return {'state': 'ready', 'map': identity[0], 'tags': tags,
+                    'frame': 'mapping_origin' if origin else 'map', 'origin_verified': origin is not None}
 
         # Reject invalid requests before reserving/persisting an external mutation.
         if action == 'start_mapping':
@@ -1727,21 +1761,39 @@ class ControlledSpatialPlugin:
             raise RuntimeError('saved_map_changed_during_tag_resolution')
         return resolutions
 
-    def _finish_saved_mapping(self, mapping, identity=None, resolutions=None):
+    def _resolve_mapping_origin(self,mapping,identity):
+        keyframe = mapping.get('start_keyframe')
+        if not keyframe:
+            return None
+        try:
+            result = self.client.native('resolve_mapping_tag',map_name=identity[0],
+                grid_sha256=identity[1].split(':')[0],keyframe=keyframe)
+            if (result.get('state') != 'resolved' or result.get('grid_sha256') != identity[1].split(':')[0]
+                    or result.get('stamp') != keyframe['stamp']):
+                return None
+            return {k:number(result['pose'][k],k) for k in ('x','y','yaw')}
+        except Exception:
+            return None
+
+    def _finish_saved_mapping(self, mapping, identity=None, resolutions=None,origin=...):
         # Do not load/relocalize at the mapping origin: the robot may be elsewhere.
         if identity is None:
             identity = self.client.saved_map_identity(mapping['name'])
         if resolutions is None:
             resolutions = self._mapping_tag_resolutions(mapping, identity)
+        if origin is ...:
+            origin = self._resolve_mapping_origin(mapping,identity)
         result = {'state': 'completed', 'map_name': identity[0], 'map_fingerprint': identity[1],
-                  'mapping_start_pose': mapping.get('start_pose'), 'map_loaded': False, 'map_saved': True,
+                  'mapping_start_pose': transform_pose(origin,origin) if origin else mapping.get('start_pose'),
+                  'map_loaded': False, 'map_saved': True,
                   'basis': 'saved_files_and_confirmed_mapping_exit',
+                  'frame': 'mapping_origin' if origin else 'map', 'origin_verified': origin is not None,
                   'tag_coordinates': {'verified': sum(r.get('state') == 'resolved' for r in resolutions.values()),
                                       'unresolved': [name for name,r in resolutions.items() if r.get('state') != 'resolved']},
                   'message': 'Map saved. Preview it with spatial_map. Use load_map separately when ready to localize.'}
         if result['tag_coordinates']['unresolved']:
             result['message'] += ' Some tag coordinates remain unverified; see tag_coordinates.unresolved.'
-        self.store.complete_mapping(mapping, identity, self.store.state('pending') or {}, result, resolutions)
+        self.store.complete_mapping(mapping, identity, self.store.state('pending') or {}, result, resolutions,origin)
         previous = self.store.state('last_map_operation') or {}
         if previous.get('operation') == 'stop_mapping':
             self.store.state('last_map_operation', dict(previous, state='completed',
@@ -1787,15 +1839,17 @@ class ControlledSpatialPlugin:
                     or manual_ready.get('software_estop') is not False):
                 raise RuntimeError('mapping_manual_zero_ready_unconfirmed')
             try:
-                self._require_stationary()
-                start_pose, sample = self._observation()
-                if sample['agvState'].get('isMapping') is True:
-                    mapping['start_pose'] = start_pose
-            except (RuntimeError, ValueError, TimeoutError):
-                pass
+                keyframe = self.client.native('mapping_tag_snapshot')
+                if keyframe.get('state') != 'captured':
+                    raise RuntimeError('mapping_start_keyframe_unconfirmed')
+                mapping['start_keyframe'] = keyframe
+                mapping['start_pose'] = {k:number(keyframe['pose'][k],k) for k in ('x','y','yaw')}
+            finally:
+                self.store.state('mapping', mapping)
             mapping['phase'] = 'mapping'
             self.store.state('mapping', mapping)
             return {'state': 'mapping', 'map_name': name,
+                    'frame': 'mapping_origin', 'origin': {'x':0.,'y':0.,'yaw':0.},
                     'remote_control_route': 'factory_RobotMotion', 'chassis_mode': 'MANUAL',
                     'keyboard_control': 'open_mapping_console', 'software_stop': False,
                     'message': 'Mapping started. Please call mapping_console for remote control. Use this console instead of the G12 remote controller.'}
@@ -1845,7 +1899,13 @@ class ControlledSpatialPlugin:
             if name not in [Path(m.get('fileName', '')).stem for m in self.client.maps()]:
                 raise ValueError('grid_map_not_found')
             identity = self._load(name, cancelled)
-            anchor = self.store.state(self.store.anchor_key(identity))
+            if self.store.state(coordinate_origin_key(identity)) is None:
+                keyframe=self.store.state('origin_keyframe:'+json.dumps(identity,ensure_ascii=False))
+                if keyframe:
+                    origin=self._resolve_mapping_origin({'start_keyframe':keyframe},identity)
+                    if origin is not None:
+                        self.store.state(coordinate_origin_key(identity),origin)
+            anchor = self._origin(identity) or self.store.state(self.store.anchor_key(identity))
             correction = self._relocalize(identity, anchor, cancelled) if anchor is not None else None
             # Loading the files and initializing Cartographer are separate.
             # Give the factory localizer time to initialize without replaying

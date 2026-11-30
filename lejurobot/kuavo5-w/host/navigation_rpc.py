@@ -489,6 +489,59 @@ def confirm_software_stop(rospy, expected, require_healthy=False):
     raise RuntimeError('chassis_software_stop_feedback_unconfirmed')
 
 
+def ensure_native_planner(rospy, source=None, directory=None):
+    """Apply the supported Navfn fallback per factory stack boot, while held."""
+    import rosgraph
+    import xmlrpc.client
+    from nav_msgs.msg import Odometry
+    master=rosgraph.Master('/motus_navigation_rpc')
+    key='/lqr_path_track/global_planner_plugin'
+    current=master.getParam(key)
+    if current == 'navfn/NavfnROS':
+        return
+    if current != 'mcrp_global_planner/MCRPlanner':
+        raise RuntimeError('native_navigation_unknown_planner')
+    source=source or Path('/opt/jaten/share/lqr_path_track/params/global_params/lqr_global_planner_params.yaml')
+    directory=directory or Path.home()/'.motus/driver-navigation'
+    text=source.read_text()
+    updated,count=re.subn(r'(?m)^global_planner_plugin\s*:[^\n]*',
+                         'global_planner_plugin: "navfn/NavfnROS"',text)
+    if count != 1:
+        raise RuntimeError('native_navigation_planner_config_unrecognized')
+    confirm_software_stop(rospy,True,require_healthy=True)
+    confirm_stationary(rospy,Odometry)
+    directory.mkdir(parents=True,exist_ok=True,mode=0o700)
+    target=directory/'global_planner.yaml'
+    temporary=directory/'global_planner.yaml.new'
+    temporary.write_text(updated);temporary.chmod(0o600);temporary.replace(target)
+    startup='/lqr_path_track/startup_global_planner_yaml'
+    rollback={'previous_plugin':current,'previous_startup_yaml':master.getParam(startup),
+              'source':str(source),'source_sha256':hashlib.sha256(text.encode()).hexdigest()}
+    record=directory/'rollback.json';record.write_text(json.dumps(rollback));record.chmod(0o600)
+    old=tracker_process_identity()
+    class Transport(xmlrpc.client.Transport):
+        def make_connection(self,host):
+            connection=super().make_connection(host);connection.timeout=1.;return connection
+    master.setParam(startup,str(target));master.setParam(key,'navfn/NavfnROS')
+    with xmlrpc.client.ServerProxy(old[0],transport=Transport()) as proxy:
+        code,_,_=proxy.shutdown('/motus_navigation_rpc','Select supported Navfn fallback while chassis held')
+    if code != 1:
+        raise RuntimeError('native_navigation_planner_restart_rejected')
+    deadline=time.monotonic()+22.
+    while time.monotonic()<deadline:
+        try:
+            if (tracker_process_identity()!=old and master.getParam(key)=='navfn/NavfnROS'
+                    and master.getParam(startup)==str(target)
+                    and dict(master.getSystemState()[2]).get('/move_base/make_plan')==['/lqr_path_track']):
+                confirm_software_stop(rospy,True,require_healthy=True)
+                confirm_stationary(rospy,Odometry)
+                return
+        except (OSError,RuntimeError):
+            pass
+        time.sleep(.2)
+    raise RuntimeError('native_navigation_planner_restart_unconfirmed')
+
+
 def ensure_point_navigation(rospy, names, service_types):
     """Select the factory direct-point adapter without bypassing task/cancel APIs.
 
@@ -1107,6 +1160,7 @@ def main(request):
             tracker_command(rospy, 3, request)
             confirm_stationary(rospy, Odometry)
             request['_navigation_stage'] = 'configure_point_navigation'
+            ensure_native_planner(rospy)
             ensure_point_navigation(rospy, names, types)
             # The wrapper may have respawned with a new service URI.
             dispatch = rospy.ServiceProxy(names['cancel'], types['cancel'])

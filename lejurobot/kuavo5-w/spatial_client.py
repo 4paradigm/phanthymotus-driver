@@ -5,6 +5,7 @@ Map commands use the same request/result protocol as the factory map editor.
 No motion, map changes or service restarts occur during construction/probing.
 """
 import json
+import math
 from contextlib import closing
 import os
 import socket
@@ -16,6 +17,26 @@ import urllib.request
 
 
 from bootstrap import load_secrets
+
+
+def transform_pose(pose, origin, inverse=False):
+    """Convert saved-map poses to/from the verified mapping-start frame."""
+    if origin is None:
+        return dict(pose)
+    c, s = math.cos(origin['yaw']), math.sin(origin['yaw'])
+    x, y = pose['x'], pose['y']
+    if inverse:
+        x, y = origin['x']+c*x-s*y, origin['y']+s*x+c*y
+        angle = pose['yaw']+origin['yaw']
+    else:
+        x, y = x-origin['x'], y-origin['y']
+        x, y = c*x+s*y, -s*x+c*y
+        angle = pose['yaw']-origin['yaw']
+    return dict(pose, x=x, y=y, yaw=math.atan2(math.sin(angle),math.cos(angle)))
+
+
+def coordinate_origin_key(identity):
+    return 'coordinate_origin:' + json.dumps(identity,ensure_ascii=False)
 
 
 class MapCommandRejected(RuntimeError):

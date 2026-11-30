@@ -12,6 +12,7 @@ import time
 import yaml
 
 from map_storage import MapArchive, safe_name
+from spatial_client import transform_pose, coordinate_origin_key
 
 
 MAX_GRID_BYTES = 32_000_000
@@ -97,7 +98,21 @@ def read_snapshot(name, directory, version):
     return (name, grid_sha.hexdigest() + ':' + road_md5), grid, boundary
 
 
-def encode_frame(name, grid, boundary, tags, maps, pose=None):
+def encode_frame(name, grid, boundary, tags, maps, pose=None, origin=None):
+    if origin is not None:
+        c,s=math.cos(origin['yaw']),math.sin(origin['yaw'])
+        transformed=bytearray()
+        for x,y,z in struct.iter_unpack('<fff',grid):
+            x,y=x-origin['x'],y-origin['y']
+            transformed.extend(struct.pack('<fff',c*x+s*y,-s*x+c*y,z))
+        grid=transformed
+        x,y,w,h=boundary
+        corners=[transform_pose({'x':x+u*w,'y':y+v*h,'yaw':0.},origin)
+                 for u,v in ((0,0),(1,0),(0,1),(1,1))]
+        min_x,min_y=min(p['x'] for p in corners),min(p['y'] for p in corners)
+        boundary=[min_x,min_y,max(p['x'] for p in corners)-min_x,max(p['y'] for p in corners)-min_y]
+        tags=[transform_pose(tag,origin) for tag in tags]
+        pose=transform_pose(pose,origin) if pose is not None else None
     unresolved = [t['name'] for t in tags if t.get('coordinate_state') == 'unresolved']
     tags = [t for t in tags if t.get('coordinate_state') != 'unresolved']
     points = bytearray(grid)
@@ -119,6 +134,7 @@ def encode_frame(name, grid, boundary, tags, maps, pose=None):
     header = (pose['x'], pose['y'], -pose['yaw']) if pose is not None else (center_x, center_y, math.nan)
     metadata = json.dumps({
         'version': 3, 'active_map': name, 'maps': [{'name': item} for item in maps],
+        'frame': 'mapping_origin' if origin else 'map', 'origin_verified': origin is not None,
         'tags': tags, 'unresolved_tags': unresolved, 'boundary': boundary, 'grid_points': len(grid) // 12,
         'robot': robot,
     }, ensure_ascii=False, allow_nan=False).encode()
@@ -279,7 +295,10 @@ class SpatialMap:
                     tags = self.store.tags(identity)[:MAX_TAGS]
                     if sample and sample[0] == identity and time.monotonic() - sample[2] <= 1.:
                         pose = sample[1]
-                    frame = encode_frame(name, grid, boundary, tags, sorted(snapshots), pose)
+                    origin = self.store.state(coordinate_origin_key(identity))
+                    frame = encode_frame(name, grid, boundary, tags, sorted(snapshots), pose,origin)
+                    tags = [transform_pose(tag,origin) for tag in tags]
+                    pose = transform_pose(pose,origin) if pose is not None else None
             except (OSError, ValueError, RuntimeError, KeyError, TypeError, OverflowError, yaml.YAMLError) as exc:
                 error = f'map_preview_unavailable: {type(exc).__name__}'
             with self.lock:

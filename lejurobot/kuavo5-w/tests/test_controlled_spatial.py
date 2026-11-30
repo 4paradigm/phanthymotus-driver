@@ -1,6 +1,7 @@
 """Native task ownership, map identity and interruption regressions (no hardware)."""
 import copy
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -636,11 +637,13 @@ class SpatialTests(unittest.TestCase):
         with patch.object(self.client,'native',side_effect=snapshot):
             reply=self.call('tag_place',name='A')
             self.assertEqual(self.call('list_tags')['tags'][0]['distance'],0.)
-        self.assertEqual(reply['pose'],{'x':4.,'y':5.,'yaw':1.})
+        from spatial_client import transform_pose
+        self.assertEqual(reply['pose'],transform_pose({'x':4.,'y':5.,'yaw':1.},
+                         {'x':1.,'y':2.,'yaw':.3}))
         mapping=self.plugin.store.state('mapping')
         evidence=self.plugin.store.tag_evidence(('new',mapping['token']),'A')
         self.assertEqual(evidence['keyframe']['stamp'],123.)
-        self.assertEqual(evidence['original_pose'],reply['pose'])
+        self.assertEqual(evidence['original_pose'],{'x':4.,'y':5.,'yaw':1.})
 
     def test_missing_mapping_keyframe_does_not_save_a_web_pose_fallback(self):
         self.call('start_mapping',map_name='new');self.completed()
@@ -680,6 +683,35 @@ class SpatialTests(unittest.TestCase):
         self.assertEqual(evidence['original_pose']['x'],1.)
         self.assertEqual(evidence['state'],'verified')
         self.assertFalse(any(m in ('ChangeCartoMap','ChangeRoadMap') for m,_ in self.client.commands))
+
+    def test_mapping_origin_is_captured_automatically_without_p0_and_persists(self):
+        from spatial_client import coordinate_origin_key
+        self.call('start_mapping',map_name='new');self.completed()
+        mapping=self.plugin.store.state('mapping')
+        self.assertEqual(mapping['start_keyframe']['pose'],{'x':1.,'y':2.,'yaw':.3})
+        self.assertEqual(self.plugin.store.tags(('new',mapping['token'])),[])
+        self.plugin._finish_saved_mapping(mapping)
+        self.assertEqual(self.plugin.store.state(coordinate_origin_key(('new','grid-new:road-new'))),
+                         {'x':1.,'y':2.,'yaw':.3})
+
+    def test_pose_tags_and_navigation_share_mapping_origin_frame(self):
+        from spatial_client import coordinate_origin_key
+        self.plugin.store.state(coordinate_origin_key(self.client.identity),{'x':1.,'y':2.,'yaw':math.pi/2})
+        self.client.feedback['pose2d']={'x':1.,'y':3.,'theta':math.pi/2}
+        pose=self.call('get_pose')
+        self.assertEqual(pose['frame'],'mapping_origin')
+        self.assertAlmostEqual(pose['pose']['x'],1.)
+        self.assertAlmostEqual(pose['pose']['y'],0.)
+        self.call('tag_place',name='A')
+        tags=self.call('list_tags')['tags']
+        self.assertAlmostEqual(tags[0]['x'],1.)
+        self.assertAlmostEqual(tags[0]['y'],0.)
+        result=self.call('navigate_to_pose',x=1.,y=0.,yaw=0.)
+        self.assertEqual(result['state'],'executing')
+        wait(lambda:any(op=='navigate' for op,_ in self.client.calls))
+        target=next(args for op,args in self.client.calls if op=='navigate')
+        self.assertAlmostEqual(target['x'],1.);self.assertAlmostEqual(target['y'],3.)
+        self.assertAlmostEqual(target['yaw'],math.pi/2)
 
     def test_unmatched_tag_does_not_block_save_or_become_navigation_target(self):
         self.call('start_mapping',map_name='new');self.completed()
@@ -1632,6 +1664,8 @@ class NativePreparationTests(unittest.TestCase):
         self.process_patch.start(); self.addCleanup(self.process_patch.stop)
         point_patch = patch.object(self.module, 'ensure_point_navigation')
         point_patch.start(); self.addCleanup(point_patch.stop)
+        planner_patch = patch.object(self.module, 'ensure_native_planner')
+        planner_patch.start(); self.addCleanup(planner_patch.stop)
 
     def call(self, operation='prepare'):
         return self.module.main({'master': 'http://test:11311', 'ros_ip': '127.0.0.1', 'operation': operation})

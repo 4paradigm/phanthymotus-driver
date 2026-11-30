@@ -280,6 +280,23 @@ class DriverContractTests(unittest.TestCase):
             self.assertEqual(targets, ['target'])
             self.assertGreaterEqual(len(validated), 1)
             self.assertGreater(results[0][-1]['waited_for_chassis_start_s'], 0)
+
+    def test_native_navigation_waits_for_shared_chassis_preparation(self):
+        results,errors=[],[]
+        def motion():
+            try:
+                results.append(self.bundle.start_motion('base','controlled_spatial',(3,),lambda:None,
+                    request_epoch=self.bundle._stop_epoch,notify=False))
+            except Exception as exc:errors.append(exc)
+        with self.held_chassis_start() as release:
+            thread=threading.Thread(target=motion);thread.start()
+            time.sleep(.05)
+            self.assertTrue(thread.is_alive())
+            self.assertFalse(results)
+            release.set();thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertFalse(errors)
+            self.assertEqual(len(results),1)
             self.bundle.tracker.cancel_all('test_done')
 
     def test_stop_while_waiting_for_chassis_start_never_replays_the_joint_request(self):

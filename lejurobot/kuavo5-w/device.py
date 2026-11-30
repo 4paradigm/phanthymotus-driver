@@ -413,7 +413,7 @@ class ActionTracker:
                 active = self._active.pop(channel)
                 active[2].set()
                 if channel=='base' and status=='completed' and self.on_completed is not None:
-                    self.on_completed(tool)
+                    self.on_completed(tool,result)
                 if action_id in self._no_completion:
                     self._no_completion.discard(action_id)
                 else:
@@ -1369,6 +1369,19 @@ class KuavoBundle:
 
     def start_motion(self, channel, tool, modes, publish, validate=None, request_epoch=None, notify=True):
         """One user action owns resume -> mode -> target, interruptible at each step."""
+        if channel == 'base' and tool != 'remote_control':
+            deadline = time.monotonic()+CHASSIS_PREPARATION_WAIT_S
+            while True:
+                with self.tracker.lock:
+                    transition = self._transition
+                    if not transition or transition.get('tool') != 'remote_control':
+                        break
+                    if (self._closing or (request_epoch is not None and request_epoch != self._stop_epoch)
+                            or transition['cancelled'].is_set()):
+                        raise InterruptedError('motion request superseded by stop')
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('remote_handoff_still_preparing_no_goal_sent')
+                time.sleep(.02)
         with self.tracker.lock:
             self.boot_remote.cancel('motion_requested')
         fresh_base_start = (channel == 'base' and tool != 'controlled_spatial'
@@ -1384,7 +1397,7 @@ class KuavoBundle:
             prepared = self.spatial.start_chassis()
             if prepared.get('state') == 'error':
                 raise RuntimeError(prepared['error'])
-        joined = self._wait_for_chassis_start(request_epoch) if channel != 'base' or fresh_base_start else None
+        joined = self._wait_for_chassis_start(request_epoch)
         self.state.require_motion_enabled()
         chassis_mode = self.spatial.motion_chassis_mode() if channel == 'base' else None
         if not self.tracker.lock.acquire(timeout=DISPATCH_LOCK_TIMEOUT_S):

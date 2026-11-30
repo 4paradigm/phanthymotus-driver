@@ -236,6 +236,26 @@ class BridgeGateTests(unittest.TestCase):
         self.assertFalse(bridge.return_requested)
         bundle.start_motion.assert_not_called()
 
+    def test_navigation_completion_defers_remote_return_for_ten_idle_seconds(self):
+        bundle,_=self.remote_bundle();bridge=UpperVelocityBridge(bundle)
+        bundle._upper_route_key=None
+        bundle.start_motion=Mock(return_value=('id',None));bundle.tracker.finish=Mock()
+        with patch('mapping_keyboard.time.monotonic',return_value=100.):
+            bridge.request_return('controlled_spatial',{'completion_basis':'native_task_id_arrival_map_pose_and_fresh_stationary_odometry'})
+        with patch('mapping_keyboard.time.monotonic',return_value=109.9):
+            bridge.consider_return()
+            bundle.start_motion.assert_not_called()
+        with patch('mapping_keyboard.time.monotonic',return_value=110.1):
+            bridge.consider_return()
+            bridge.return_thread.join(1)
+        bundle.start_motion.assert_called_once()
+
+    def test_new_navigation_defers_a_pending_remote_return_again(self):
+        bundle,_=self.remote_bundle();bridge=UpperVelocityBridge(bundle)
+        with patch('mapping_keyboard.time.monotonic',return_value=200.):
+            bridge.defer_return()
+        self.assertEqual(bridge.return_after,210.)
+
     def test_normal_upper_completion_uses_existing_route_instead_of_repreparing(self):
         bundle,_=self.remote_bundle();bridge=UpperVelocityBridge(bundle)
         bundle.start_motion=Mock()

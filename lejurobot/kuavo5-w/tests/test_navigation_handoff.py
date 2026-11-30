@@ -448,3 +448,40 @@ class PointNavigationBindingTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class PlannerFallbackTests(unittest.TestCase):
+    def test_supported_planner_is_reused_without_restart(self):
+        module=helper()
+        master=types.SimpleNamespace(getParam=lambda key:'navfn/NavfnROS')
+        with patch.dict(sys.modules,{'rosgraph':types.SimpleNamespace(Master=lambda name:master),
+                                     'nav_msgs.msg':types.SimpleNamespace(Odometry=object)}), \
+                patch.object(module,'tracker_process_identity') as identity:
+            module.ensure_native_planner(object())
+            identity.assert_not_called()
+
+    def test_mcr_is_replaced_in_private_copy_while_held(self):
+        import tempfile
+        module=helper();params={'/lqr_path_track/global_planner_plugin':'mcrp_global_planner/MCRPlanner',
+                               '/lqr_path_track/startup_global_planner_yaml':'factory.yaml'}
+        master=types.SimpleNamespace(getParam=params.__getitem__,setParam=params.__setitem__,
+            getSystemState=lambda:[[],[],[('/move_base/make_plan',['/lqr_path_track'])]])
+        proxy=Mock();proxy.__enter__=Mock(return_value=proxy);proxy.__exit__=Mock(return_value=False)
+        proxy.shutdown.return_value=(1,'',0)
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.dict(sys.modules,{'rosgraph':types.SimpleNamespace(Master=lambda name:master),
+                                         'nav_msgs.msg':types.SimpleNamespace(Odometry=object)}), \
+                patch('xmlrpc.client.ServerProxy',return_value=proxy), \
+                patch.object(module,'tracker_process_identity',side_effect=[('old',1),('new',2)]), \
+                patch.object(module,'confirm_software_stop') as held, \
+                patch.object(module,'confirm_stationary') as stationary:
+            source=Path(folder)/'factory.yaml'
+            contents='global_planner_plugin: "mcrp_global_planner/MCRPlanner"\nobstacle_range: 2.5\n'
+            source.write_text(contents)
+            directory=Path(folder)/'private'
+            module.ensure_native_planner(object(),source,directory)
+            self.assertEqual(source.read_text(),contents)
+            self.assertIn('navfn/NavfnROS',(directory/'global_planner.yaml').read_text())
+            self.assertIn('obstacle_range: 2.5',(directory/'global_planner.yaml').read_text())
+            self.assertEqual(params['/lqr_path_track/global_planner_plugin'],'navfn/NavfnROS')
+            self.assertEqual(held.call_count,2);self.assertEqual(stationary.call_count,2)
+            proxy.shutdown.assert_called_once()
