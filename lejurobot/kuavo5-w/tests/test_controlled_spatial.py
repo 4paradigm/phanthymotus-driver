@@ -1687,6 +1687,8 @@ class NativePreparationTests(unittest.TestCase):
         self.tracker_patch = patch.object(self.module, 'tracker_command',
                                           side_effect=lambda ros, op, request: self.events.append(('tracker', op)))
         self.tracker_patch.start(); self.addCleanup(self.tracker_patch.stop)
+        runtime_patch=patch.object(self.module,'confirm_tracker_cancel_runtime')
+        runtime_patch.start();self.addCleanup(runtime_patch.stop)
         self.mux_patch = patch.object(self.module, 'select_navigation_source',
                                       side_effect=lambda ros: self.events.append('mux'))
         self.mux_patch.start(); self.addCleanup(self.mux_patch.stop)
@@ -1701,6 +1703,9 @@ class NativePreparationTests(unittest.TestCase):
         point_patch.start(); self.addCleanup(point_patch.stop)
         planner_patch = patch.object(self.module, 'ensure_native_planner')
         planner_patch.start(); self.addCleanup(planner_patch.stop)
+        delivery_patch = patch.object(self.module, 'tracker_map_delivery')
+        delivery = delivery_patch.start(); self.addCleanup(delivery_patch.stop)
+        delivery.return_value.__enter__.return_value = lambda: None
 
     def call(self, operation='prepare'):
         return self.module.main({'master': 'http://test:11311', 'ros_ip': '127.0.0.1', 'operation': operation})

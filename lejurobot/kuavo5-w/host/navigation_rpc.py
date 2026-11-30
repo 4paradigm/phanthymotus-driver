@@ -476,28 +476,9 @@ def tracker_live_message(message):
     return header.get('callerid') == '/lqr_path_track' and header.get('latching') == '0'
 
 
-def ensure_tracker_map_ready(rospy):
-    """Recover StaticLayer startup waiting on an already published internal map.
 
-    The vendor can deliver its latched intraprocess map to the global layer but
-    leave the later local layer waiting indefinitely. Re-deliver that exact map
-    over TCPROS while held; never generate a map, goal or velocity command.
-    """
-    from jaten_msgs.msg import MotionState, PathTrackState
-    from nav_msgs.msg import OccupancyGrid, Odometry
-
-    def ready(timeout):
-        try:
-            motion = rospy.wait_for_message('/mpc_path_track/motion_state', MotionState, timeout=timeout)
-            return tracker_live_message(motion)
-        except rospy.ROSException:
-            return False
-
-    if ready(1.):
-        return
-    process = tracker_process_identity()
-    confirm_software_stop(rospy, True)
-    confirm_stationary(rospy, Odometry)
+def tracker_map_snapshot(rospy):
+    from nav_msgs.msg import OccupancyGrid
     raw = rospy.wait_for_message('/map', OccupancyGrid, timeout=2.)
     grid = rospy.wait_for_message('/lqr_path_track/map_for_costmap', OccupancyGrid, timeout=2.)
     header = getattr(grid, '_connection_header', {}) or {}
@@ -521,6 +502,76 @@ def ensure_tracker_map_ready(rospy):
         if (raw.info.width != grid.info.width or raw.info.height != grid.info.height
                 or raw.info.origin != grid.info.origin or raw.data != grid.data):
             raise RuntimeError('native_tracker_map_source_unconfirmed')
+    return grid
+
+
+@contextmanager
+def tracker_map_delivery(rospy):
+    """Cover lazy local-costmap initialization during point-goal acceptance."""
+    import threading
+    from nav_msgs.msg import OccupancyGrid, Odometry
+    confirm_software_stop(rospy, True)
+    confirm_stationary(rospy, Odometry)
+    grid = tracker_map_snapshot(rospy)
+    process = tracker_process_identity()
+    stopped = threading.Event()
+    errors = []
+    publisher = rospy.Publisher('/lqr_path_track/map_for_costmap', OccupancyGrid, queue_size=1, latch=False)
+    def changed(message):
+        if ((getattr(message, '_connection_header', {}) or {}).get('callerid') != '/jmap_server_node'
+                or message.header.stamp != grid.header.stamp):
+            errors.append('native_tracker_map_changed');stopped.set()
+    subscriber = None
+    def deliver():
+        end = time.monotonic() + 30.
+        try:
+            while not stopped.wait(.5):
+                if time.monotonic() >= end:
+                    raise RuntimeError('native_tracker_map_delivery_expired')
+                if tracker_process_identity() != process:
+                    raise RuntimeError('native_navigation_tracker_restarted')
+                publisher.publish(grid)
+        except Exception:
+            errors.append('native_tracker_map_delivery_failed');stopped.set()
+    def check():
+        if errors:
+            raise RuntimeError(errors[0])
+    thread = threading.Thread(target=deliver, name='tracker-map-delivery', daemon=True)
+    try:
+        subscriber = rospy.Subscriber('/map', OccupancyGrid, changed, queue_size=1)
+        thread.start()
+        yield check
+    finally:
+        stopped.set()
+        if thread.ident is not None:
+            thread.join(timeout=2.)
+        if subscriber is not None:
+            subscriber.unregister()
+        publisher.unregister()
+
+def ensure_tracker_map_ready(rospy):
+    """Recover StaticLayer startup waiting on an already published internal map.
+
+    The vendor can deliver its latched intraprocess map to the global layer but
+    leave the later local layer waiting indefinitely. Re-deliver that exact map
+    over TCPROS while held; never generate a map, goal or velocity command.
+    """
+    from jaten_msgs.msg import MotionState, PathTrackState
+    from nav_msgs.msg import OccupancyGrid, Odometry
+
+    def ready(timeout):
+        try:
+            motion = rospy.wait_for_message('/mpc_path_track/motion_state', MotionState, timeout=timeout)
+            return tracker_live_message(motion)
+        except rospy.ROSException:
+            return False
+
+    if ready(1.):
+        return
+    process = tracker_process_identity()
+    confirm_software_stop(rospy, True)
+    confirm_stationary(rospy, Odometry)
+    grid = tracker_map_snapshot(rospy)
     publisher = rospy.Publisher('/lqr_path_track/map_for_costmap', OccupancyGrid, queue_size=1, latch=False)
     try:
         time.sleep(.3)
@@ -597,11 +648,13 @@ def cancel_tracker_held(rospy, request, producer_cancelled):
     """Recover a vendor queue that refuses CANCEL during avoidance, held only."""
     try:
         tracker_command(rospy, 5, request)
+        confirm_tracker_cancel_runtime(rospy)
         return
     except RuntimeError as exc:
         if str(exc) not in ('native_tracker_cancel_rejected_while_avoiding',
                             'native_tracker_cancel_queue_retained',
-                            'native_tracker_cancel_in_progress') or not producer_cancelled:
+                            'native_tracker_cancel_in_progress',
+                            'native_tracker_cancel_fsm_stale') or not producer_cancelled:
             raise
     from nav_msgs.msg import Odometry
     import xmlrpc.client
@@ -637,8 +690,38 @@ def cancel_tracker_held(rospy, request, producer_cancelled):
         raise RuntimeError('native_tracker_recovery_restart_unconfirmed')
     ensure_tracker_map_ready(rospy)
     tracker_command(rospy, 5, request)
+    confirm_tracker_cancel_runtime(rospy)
     confirm_software_stop(rospy, True)
     confirm_stationary(rospy, Odometry)
+
+
+def confirm_tracker_cancel_runtime(rospy):
+    """An empty cancelled queue must not retain an executing empty trajectory."""
+    from jaten_msgs.msg import MotionState
+    from nav_msgs.msg import Path as RosPath
+    end, finished_since, finished_count, stale_count = time.monotonic() + 3., None, 0, 0
+    while time.monotonic() < end:
+        motion = rospy.wait_for_message('/mpc_path_track/motion_state', MotionState, timeout=1.)
+        if not tracker_live_message(motion):
+            raise RuntimeError('native_tracker_cancel_unconfirmed')
+        if motion.motion_type == 2:
+            now = time.monotonic()
+            finished_since = now if finished_since is None else finished_since
+            finished_count += 1
+            stale_count = 0
+            if finished_count >= 3 and now - finished_since >= .3:
+                return
+            continue
+        finished_since, finished_count = None, 0
+        if motion.motion_type != 1:
+            raise RuntimeError('native_tracker_cancel_unconfirmed')
+        path = rospy.wait_for_message('/lqr_path_track/tracking_path', RosPath, timeout=1.)
+        if not tracker_live_message(path) or path.poses:
+            raise RuntimeError('native_tracker_cancel_unconfirmed')
+        stale_count += 1
+        if stale_count >= 2:
+            raise RuntimeError('native_tracker_cancel_fsm_stale')
+    raise RuntimeError('native_tracker_cancel_unconfirmed')
 
 
 def confirm_software_stop(rospy, expected, require_healthy=False):
@@ -1330,6 +1413,7 @@ def main(request):
             result = callback()
             request['_command_unresolved'] = False
             return result
+        map_delivery = None
         try:
             request['_navigation_stage'] = 'hold_and_cancel'
             for mode in (0, 2):
@@ -1353,6 +1437,9 @@ def main(request):
             select_navigation_source(rospy)
             request['_navigation_stage'] = 'goal_submit'
             planner_process = tracker_process_identity()
+            delivery_context = tracker_map_delivery(rospy)
+            check_map_delivery = delivery_context.__enter__()
+            map_delivery = delivery_context
             request['_goal_submitted'] = True
             response = mutate(lambda: proxy(x=args['x'], y=args['y'], theta=args['yaw'], options=options))
             if not response.success:
@@ -1363,6 +1450,7 @@ def main(request):
             try:
                 confirm_tracker_target(rospy, args, planner_process)
             except RuntimeError as exc:
+                check_map_delivery()
                 if str(exc) != 'native_tracker_target_unconfirmed':
                     raise
                 # At an already-reached point the factory completes without
@@ -1381,9 +1469,11 @@ def main(request):
             # The dispatcher hold stays asserted until path/mux verification.
             # Goal submission can itself change ownership on factory images.
             request['_navigation_stage'] = 'confirm_mux_handoff'
+            check_map_delivery()
             select_navigation_source(rospy)
             request['_navigation_stage'] = 'release_software_stop'
             confirm_software_stop(rospy, True, require_healthy=True)
+            check_map_delivery()
             if not guarded_navigation_release(navigation_epoch,
                     lambda: mutate(lambda: dispatch(control_mode=1))).success:
                 raise RuntimeError('native_navigation_release_rejected')
@@ -1397,6 +1487,9 @@ def main(request):
             except Exception:
                 request['_older_command_unresolved'] = True
             raise
+        finally:
+            if map_delivery is not None:
+                map_delivery.__exit__(None, None, None)
     elif operation == 'check':
         response = proxy(task_id=args['task_id'], blocking=False, timeout=0.)
     else:

@@ -634,8 +634,78 @@ class AvoidanceCancelRecoveryTests(unittest.TestCase):
                 patch.object(module,'tracker_process_identity',side_effect=[('old',1),('new',2)]), \
                 patch.object(module.os.path,'realpath',return_value='/opt/jaten/lib/lqr_path_track/lqr_path_track_node'), \
                 patch('xmlrpc.client.ServerProxy',return_value=proxy), \
+                patch.object(module,'confirm_tracker_cancel_runtime'), \
                 patch.object(module,'ensure_tracker_map_ready') as ready:
             module.cancel_tracker_held(ros,request,True)
             self.assertEqual(command.call_count,2)
             proxy.shutdown.assert_called_once();ready.assert_called_once_with(ros)
             self.assertEqual(held.call_count,2);self.assertEqual(stationary.call_count,2)
+
+
+class LazyTrackerMapDeliveryTests(unittest.TestCase):
+    def test_late_subscriber_receives_map_and_cleanup_always_unregisters(self):
+        import threading
+        module=helper();delivered=threading.Event();active=[False];grid=object()
+        pub=Mock();pub.publish.side_effect=lambda value:delivered.set() if active[0] else None
+        ros=types.SimpleNamespace(Publisher=Mock(return_value=pub),Subscriber=Mock(return_value=Mock()))
+        with patch.dict(sys.modules,{'nav_msgs.msg':types.SimpleNamespace(OccupancyGrid=object,Odometry=object)}), \
+                patch.object(module,'confirm_software_stop'),patch.object(module,'confirm_stationary'), \
+                patch.object(module,'tracker_map_snapshot',return_value=grid), \
+                patch.object(module,'tracker_process_identity',return_value=('same',1)):
+            with self.assertRaisesRegex(RuntimeError,'caller_failed'):
+                with module.tracker_map_delivery(ros) as check:
+                    self.assertFalse(delivered.is_set())
+                    active[0]=True
+                    self.assertTrue(delivered.wait(2))
+                    check()
+                    self.assertIs(pub.publish.call_args.args[0],grid)
+                    raise RuntimeError('caller_failed')
+        pub.unregister.assert_called_once()
+        ros.Subscriber.return_value.unregister.assert_called_once()
+        count=pub.publish.call_count
+        self.assertTrue(delivered.wait(.3));self.assertEqual(pub.publish.call_count,count)
+
+    def test_map_change_prevents_release_and_stops_publication(self):
+        module=helper();pub=Mock();subscriber=Mock()
+        grid=types.SimpleNamespace(header=types.SimpleNamespace(stamp=1))
+        ros=types.SimpleNamespace(Publisher=lambda *a,**kw:pub,Subscriber=Mock(return_value=subscriber))
+        with patch.dict(sys.modules,{'nav_msgs.msg':types.SimpleNamespace(OccupancyGrid=object,Odometry=object)}), \
+                patch.object(module,'confirm_software_stop'),patch.object(module,'confirm_stationary'), \
+                patch.object(module,'tracker_map_snapshot',return_value=grid), \
+                patch.object(module,'tracker_process_identity',return_value=('same',1)):
+            with module.tracker_map_delivery(ros) as check:
+                callback=ros.Subscriber.call_args.args[2]
+                callback(types.SimpleNamespace(_connection_header={'callerid':'/jmap_server_node'},
+                                              header=types.SimpleNamespace(stamp=2)))
+                with self.assertRaisesRegex(RuntimeError,'map_changed'):check()
+        pub.unregister.assert_called_once();subscriber.unregister.assert_called_once()
+
+
+class CancelledTrackerRuntimeTests(unittest.TestCase):
+    def test_only_repeated_live_tracking_with_empty_paths_is_stale(self):
+        module=helper();header={'callerid':'/lqr_path_track','latching':'0'}
+        motion=types.SimpleNamespace(motion_type=1,_connection_header=header)
+        path=types.SimpleNamespace(poses=[],_connection_header=header)
+        ros=types.SimpleNamespace(wait_for_message=lambda topic,*a,**kw:motion if topic.endswith('motion_state') else path)
+        with patch.dict(sys.modules,{'jaten_msgs.msg':types.SimpleNamespace(MotionState=object),
+                                     'nav_msgs.msg':types.SimpleNamespace(Path=object)}):
+            with self.assertRaisesRegex(RuntimeError,'fsm_stale'):module.confirm_tracker_cancel_runtime(ros)
+            path.poses=[object()]
+            with self.assertRaisesRegex(RuntimeError,'cancel_unconfirmed'):module.confirm_tracker_cancel_runtime(ros)
+            motion.motion_type=2
+            module.confirm_tracker_cancel_runtime(ros)
+            motion._connection_header={'callerid':'/foreign','latching':'0'}
+            with self.assertRaisesRegex(RuntimeError,'cancel_unconfirmed'):module.confirm_tracker_cancel_runtime(ros)
+
+    def test_transient_finished_sample_does_not_hide_stale_cancel(self):
+        module = helper()
+        header = {'callerid': '/lqr_path_track', 'latching': '0'}
+        states = iter((2, 1, 1))
+        def sample(topic, *args, **kwargs):
+            if topic.endswith('motion_state'):
+                return types.SimpleNamespace(motion_type=next(states), _connection_header=header)
+            return types.SimpleNamespace(poses=[], _connection_header=header)
+        with patch.dict(sys.modules, {'jaten_msgs.msg': types.SimpleNamespace(MotionState=object),
+                                      'nav_msgs.msg': types.SimpleNamespace(Path=object)}):
+            with self.assertRaisesRegex(RuntimeError, 'fsm_stale'):
+                module.confirm_tracker_cancel_runtime(types.SimpleNamespace(wait_for_message=sample))
