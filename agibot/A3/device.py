@@ -4092,39 +4092,39 @@ class ControlledSpatialPlugin:
         "stop_discard": ([], "结束建图不保存"),
         "list_maps": ([], "查询已保存地图列表"),
         "current_map": ([], "查询当前工作地图"),
-        "set_current_map": (["map_id"], "切换当前工作地图，切换后需重定位"),
-        "list_waypoints": (["map_id"], "查询地图点位和已记录的位置（map_id 缺省时用当前工作地图）"),
+        "set_current_map": (["map_id", "map_name"], "切换当前工作地图，切换后需重定位"),
+        "list_waypoints": (["map_id", "map_name"], "查询地图点位和已记录的位置（未指定地图时用当前工作地图）"),
         "tag_place": (["waypoint_name"], "将机器人当前地图位姿保存为命名点位"),
-        "rename_waypoint": (["map_id", "waypoint_name", "new_name"], "重命名已记录点位"),
+        "rename_waypoint": (["map_id", "map_name", "waypoint_name", "new_name"], "重命名已记录点位"),
         "update_waypoint": (["waypoint_name"], "用当前地图位姿更新已记录点位"),
-        "delete_waypoint": (["map_id", "waypoint_name"], "删除已记录点位"),
-        "rename_map": (["map_id", "old_name", "new_name"], "重命名地图"),
+        "delete_waypoint": (["map_id", "map_name", "waypoint_name"], "删除已记录点位"),
+        "rename_map": (["map_id", "map_name", "old_name", "new_name"], "重命名地图"),
         "get_realtime_map": ([], "获取实时建图数据"),
-        "sync_map_regions": (["map_id", "regions"], "更新地图底图区域"),
+        "sync_map_regions": (["map_id", "map_name", "regions"], "更新地图底图区域"),
         # -- 重定位 --
         "start_relocalization": (["map_dir"], "准备指定地图的手动重定位"),
         "stop_relocalization": (["x", "y", "angle", "z"], "提交初始位姿（x/y/angle 一起填写）或无位姿时取消手动重定位"),
-        "start_global_relocalization": (["map_id"], "在当前工作地图上发起全局重定位，后台确认并自动结束"),
+        "start_global_relocalization": (["map_id", "map_name"], "在当前工作地图上发起全局重定位，后台确认并自动结束"),
         "stop_global_relocalization": ([], "取消全局重定位"),
         "relocalization_state": ([], "查询 SLAM 的重定位任务是否运行"),
         "localization_status": ([], "检查当前地图是否持续输出有效位姿，并返回最新样本"),
         # -- 导航 --
-        "navi_to_goal": (["map_id", "target_id"], "按目标点 ID 规划导航（PlanningNaviToGoal；异步：返回 action_id，到点后回报 ACP）"),
-        "navi_to_waypoint": (["map_id", "waypoint_name"],
-                             "按点位名称精确匹配并规划导航（map_id 缺省时用当前工作地图；异步：返回 action_id，到点后回报 ACP）"),
-        "navi_to_pose": (["map_id", "x", "y", "angle"], "按位姿规划导航（PlanningNaviToPose2D；异步：到点后回报 ACP）"),
-        "linear_to_goal": (["map_id", "target_id"], "直线导航到目标点（LinearNaviToGoal，先转后走；异步回报 ACP）"),
-        "linear_to_pose": (["map_id", "x", "y", "angle"], "直线导航到位姿（LinearNaviToPose2D；异步回报 ACP）"),
-        "move_forward": (["map_id", "distance"], "直线平移指定距离（MoveForward，朝向不变；异步回报 ACP）"),
-        "spin_turn": (["map_id", "angle"], "原地旋转指定角度（SpinTurn，rad；异步回报 ACP）"),
-        "linear_to_relative": (["map_id", "x", "y", "angle"], "导航到相对位姿（异步回报 ACP）"),
-        "spin_turn_and_move_forward": (["map_id", "angle", "distance"], "先原地旋转再直线移动（异步回报 ACP）"),
+        "navi_to_goal": (["map_id", "map_name", "target_id"], "按目标点 ID 规划导航（PlanningNaviToGoal；异步：返回 action_id，到点后回报 ACP）"),
+        "navi_to_waypoint": (["map_id", "map_name", "waypoint_name"],
+                             "按点位名称精确匹配并规划导航（未指定地图时用当前工作地图；异步：返回 action_id，到点后回报 ACP）"),
+        "navi_to_pose": (["map_id", "map_name", "x", "y", "angle"], "按位姿规划导航（PlanningNaviToPose2D；异步：到点后回报 ACP）"),
+        "linear_to_goal": (["map_id", "map_name", "target_id"], "直线导航到目标点（LinearNaviToGoal，先转后走；异步回报 ACP）"),
+        "linear_to_pose": (["map_id", "map_name", "x", "y", "angle"], "直线导航到位姿（LinearNaviToPose2D；异步回报 ACP）"),
+        "move_forward": (["map_id", "map_name", "distance"], "直线平移指定距离（MoveForward，朝向不变；异步回报 ACP）"),
+        "spin_turn": (["map_id", "map_name", "angle"], "原地旋转指定角度（SpinTurn，rad；异步回报 ACP）"),
+        "linear_to_relative": (["map_id", "map_name", "x", "y", "angle"], "导航到相对位姿（异步回报 ACP）"),
+        "spin_turn_and_move_forward": (["map_id", "map_name", "angle", "distance"], "先原地旋转再直线移动（异步回报 ACP）"),
         "cancel": (["task_id"], "取消导航任务"),
         "pause": (["task_id"], "暂停导航任务"),
         "resume": (["task_id"], "恢复暂停的任务"),
         "nav_state": (["task_id"], "查询导航任务状态（task_id 缺省用最近一次任务）"),
         # -- 地图数据 --
-        "get_map": (["map_id", "x", "y"], "获取 2D 地图数据，可选同时传 x/y 换算像素坐标"),
+        "get_map": (["map_id", "map_name", "x", "y"], "获取 2D 地图数据，可选同时传 x/y 换算像素坐标"),
     }
 
     def __init__(self, nodes):
@@ -4145,8 +4145,8 @@ class ControlledSpatialPlugin:
 
     def get_tool(self):
         schema = action_schema(self.ACTIONS, {
-            "map_name": {"type": "string", "description": "保存时的新地图名称"},
-            "map_id": {"type": "integer", "description": "工作地图 id（需与重定位地图一致）"},
+            "map_name": {"type": "string", "description": "保存时为新地图名称，选图时与 map_id 二选一，名称区分大小写"},
+            "map_id": {"type": "integer", "description": "地图 ID，与 map_name 二选一，导航时需与重定位地图一致"},
             "map_dir": {"type": "string", "description": "ADU 上用于手动重定位的地图目录"},
             "old_name": {"type": "string", "description": "地图旧名称"},
             "new_name": {"type": "string", "description": "地图或记录点位的新名称"},
@@ -4164,8 +4164,9 @@ class ControlledSpatialPlugin:
         for action in (*self.NAV_ACTIONS, "stop_save", "set_current_map", "start_relocalization",
                        "tag_place", "update_waypoint", "rename_waypoint", "delete_waypoint",
                        "rename_map", "sync_map_regions"):
-            optional = {"map_id"} if action in (
-                "navi_to_waypoint", "rename_waypoint", "delete_waypoint") else set()
+            optional = {"map_id", "map_name"} if action != "stop_save" else set()
+            if action == "rename_map":
+                optional.add("old_name")
             schema["x-action-params"][action]["required"] = [
                 key for key in self.ACTIONS[action][0] if key not in optional]
         # 建图/导航/重定位期间底盘由 ADU 独占 —— 与 loco/auto_charging 同通道。
@@ -4210,9 +4211,7 @@ class ControlledSpatialPlugin:
         map_id = data.get("map_id")
         if not name and map_id not in (None, "", 0, "0"):
             try:
-                response = self.nodes.rpc.get_stored_map_names()
-                catalog = response.get("data")
-                maps = catalog.get("map_lists") if isinstance(catalog, dict) else None
+                maps = self._stored_maps()
             except (OSError, RpcError, ValueError):
                 # A display-name lookup must not turn a successful operation into a failure.
                 maps = []
@@ -4252,9 +4251,32 @@ class ControlledSpatialPlugin:
         _require(isinstance(value, str) and bool(value.strip()), f"需要 {key}")
         return value.strip()
 
-    def _map_id(self, args):
+    def _stored_maps(self):
+        data = self.nodes.rpc.get_stored_map_names().get("data")
+        _require(data is None or isinstance(data, dict), "地图列表响应格式异常")
+        maps = (data or {}).get("map_lists")
+        _require(maps is None or isinstance(maps, list), "地图列表响应格式异常")
+        return maps or []
+
+    @staticmethod
+    def _maps_named(maps, name):
+        return [entry for entry in maps if isinstance(entry, dict)
+                and isinstance(entry.get("map_name"), str) and entry["map_name"].strip() == name]
+
+    def _map_id(self, args, *, default_current=True, maps=None):
         value = args.get("map_id")
-        if value is None or value == "" or value == "0" or type(value) is int and value == 0:
+        if args.get("map_name") not in (None, ""):
+            _require(value in (None, ""), "map_id 与 map_name 只能填写一个")
+            name = self._name(args, "map_name")
+            matches = self._maps_named(self._stored_maps() if maps is None else maps, name)
+            _require(bool(matches), f"找不到地图 {name!r}，请先执行 list_maps")
+            _require(len(matches) == 1, f"存在多个名为 {name!r} 的地图，请使用 map_id")
+            return self._id(matches[0], "map_id")
+
+        if value in (None, ""):
+            _require(default_current, "需要 map_id 或 map_name")
+            return self._current_map_id()
+        if default_current and (value == "0" or type(value) is int and value == 0):
             return self._current_map_id()
         return self._id(args, "map_id")
 
@@ -4355,7 +4377,6 @@ class ControlledSpatialPlugin:
         ]
 
     def _list_waypoints(self, map_id):
-        map_id = self._map_id({"map_id": map_id})
         waypoints = self._native_waypoints(map_id)
         with self._waypoint_lock:
             if self.waypoint_db.is_file():
@@ -4554,6 +4575,9 @@ class ControlledSpatialPlugin:
                 return jsonable(response)
 
             map_name = self._name(args, "map_name") if action == "stop_save" else None
+            if map_name is not None:
+                _require(not self._maps_named(self._stored_maps(), map_name),
+                         f"已存在名为 {map_name!r} 的地图，请使用其他名称")
             response = self.nodes.rpc.stop_mapping(map_name)
             if map_name is not None:
                 return self._map_response(response, map_name=map_name)
@@ -4564,7 +4588,7 @@ class ControlledSpatialPlugin:
             _require(self._active_task_id is None, "请先结束当前导航任务")
             if action == "set_current_map":
                 _require(self._global_relocalization_map is None, "请先结束全局重定位")
-                map_id = self._id(args, "map_id")
+                map_id = self._map_id(args, default_current=False)
                 response = self.nodes.rpc.set_current_working_map(map_id)
                 self._clear_global_relocalization()
                 self._map_requires_relocalization = True
@@ -4637,7 +4661,7 @@ class ControlledSpatialPlugin:
                     result = {"state": "ready", "map_id": map_id, "pose": pose}
             return self._with_map_name(result)
         if action == "list_waypoints":
-            return self._with_map_name(self._list_waypoints(args.get("map_id")))
+            return self._with_map_name(self._list_waypoints(self._map_id(args)))
         if action in ("tag_place", "update_waypoint", "rename_waypoint", "delete_waypoint"):
             name = self._name(args, "waypoint_name")
             new_name = self._name(args, "new_name") if action == "rename_waypoint" else None
@@ -4646,14 +4670,31 @@ class ControlledSpatialPlugin:
                 result = self._write_waypoint(action, name, map_id, new_name)
             return self._with_map_name(result)
         if action == "rename_map":
-            map_id = self._id(args, "map_id")
             new_name = self._name(args, "new_name")
-            response = self.nodes.rpc.rename_map(map_id, self._name(args, "old_name"), new_name)
+            with self._nav_lock:
+                maps = self._stored_maps()
+                map_id = self._map_id(args, default_current=False, maps=maps)
+                _require(all(str(entry.get("map_id")) == str(map_id)
+                             for entry in self._maps_named(maps, new_name)),
+                         f"已存在名为 {new_name!r} 的地图，请使用其他名称")
+                selected_name = args.get("map_name")
+                if selected_name not in (None, ""):
+                    name = self._name(args, "map_name")
+                    if args.get("old_name") not in (None, ""):
+                        _require(self._name(args, "old_name") == name, "old_name 与 map_name 不一致")
+                    old_name = self._maps_named(maps, name)[0]["map_name"]
+                elif args.get("old_name") not in (None, ""):
+                    old_name = self._name(args, "old_name")
+                else:
+                    old_name = next((entry.get("map_name") for entry in maps if isinstance(entry, dict)
+                                     and str(entry.get("map_id")) == str(map_id)), None)
+                    _require(bool(old_name), "查不到旧地图名，请填写 old_name")
+                response = self.nodes.rpc.rename_map(map_id, old_name, new_name)
             return self._map_response(response, map_id=map_id, map_name=new_name)
         if action == "get_realtime_map":
             return jsonable(self.nodes.rpc.get_realtime_map())
         if action == "sync_map_regions":
-            map_id = self._id(args, "map_id")
+            map_id = self._map_id(args, default_current=False)
             regions = args.get("regions")
             _require(isinstance(regions, list) and regions, "需要 regions")
             for region in regions:
@@ -4719,7 +4760,7 @@ class ControlledSpatialPlugin:
         raise ValueError(f"controlled_spatial: unknown action {action!r}")
 
     def _navigate(self, action, args):
-        map_id = self._map_id(args) if action == "navi_to_waypoint" else self._id(args, "map_id")
+        map_id = self._map_id(args, default_current=(action == "navi_to_waypoint"))
         payload = {"task_id": 0, "map_id": map_id}
         if action == "navi_to_waypoint":
             name = self._name(args, "waypoint_name")

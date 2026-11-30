@@ -133,6 +133,10 @@ meshes. Note the `/motion/control/arm_joint_command` limits enforced in
 
 ### Recording a waypoint
 
+Map-selection actions accept either `map_id` or `map_name`. Names are matched
+exactly, with surrounding whitespace ignored. The driver rejects ambiguous
+names and checks the saved map list before saving or renaming a map.
+
 Use `set_current_map` to select the saved map and call
 `start_global_relocalization`. The driver monitors completion in the background.
 It requires SLAM to finish relocalizing, restart tracking, and produce three

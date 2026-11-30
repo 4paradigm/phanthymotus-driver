@@ -2141,11 +2141,46 @@ class RpcDispatchTests(unittest.TestCase):
                         "spin_turn_and_move_forward"],
             "timeout": 180})
         actions = schema["x-action-params"]
-        self.assertEqual(actions["list_waypoints"]["params"], ["map_id"])
-        self.assertEqual(actions["navi_to_waypoint"]["params"], ["map_id", "waypoint_name"])
+        self.assertEqual(actions["list_waypoints"]["params"], ["map_id", "map_name"])
+        self.assertEqual(actions["navi_to_waypoint"]["params"], ["map_id", "map_name", "waypoint_name"])
         self.assertEqual(actions["navi_to_waypoint"]["required"], ["waypoint_name"])
         self.assertNotIn("x-action-groups", schema)
         self.assertEqual(schema["properties"]["action"]["enum"], list(actions))
+
+    def test_controlled_spatial_selects_maps_by_unique_name(self):
+        spatial = self._localized_spatial(3)
+        self.transport.responses["MappingService/GetStoredMapNames"] = {"data": {"map_lists": [
+            {"map_id": "3", "map_name": "展厅"}, {"map_id": 4, "map_name": "仓库"},
+        ]}}
+        with patch.object(spatial, "_nav_worker"):
+            spatial.dispatch("navi_to_goal", {"map_name": "展厅", "target_id": 0})
+        (_, request), = self.transport.calls_to("PncService", "PlanningNaviToGoal")
+        self.assertEqual(request["map_id"], 3)
+        self.assertEqual(spatial.dispatch("list_waypoints", {"map_name": "仓库"})["map_id"], 4)
+        with self.assertRaisesRegex(ValueError, "只能填写一个"):
+            spatial.dispatch("get_map", {"map_id": 3, "map_name": "展厅"})
+        with self.assertRaisesRegex(ValueError, "找不到地图"):
+            spatial.dispatch("get_map", {"map_name": "不存在"})
+
+    def test_controlled_spatial_rejects_duplicate_map_names(self):
+        spatial = self._localized_spatial(3)
+        catalog = [{"map_id": "3", "map_name": "展厅"}, {"map_id": 4, "map_name": "仓库"}]
+        self.transport.responses["MappingService/GetStoredMapNames"] = {"data": {"map_lists": catalog}}
+        with self.assertRaisesRegex(ValueError, "已存在"):
+            spatial.dispatch("stop_save", {"map_name": " 展厅 "})
+        with self.assertRaisesRegex(ValueError, "已存在"):
+            spatial.dispatch("rename_map", {"map_name": "仓库", "new_name": "展厅"})
+        self.assertEqual(self.transport.calls_to("MappingService", "StopMapping"), [])
+        self.assertEqual(self.transport.calls_to("MappingService", "RenameMap"), [])
+
+        catalog.append({"map_id": 5, "map_name": "展厅"})
+        with self.assertRaisesRegex(ValueError, "多个"):
+            spatial.dispatch("set_current_map", {"map_name": "展厅"})
+        self.assertEqual(self.transport.calls_to("MappingService", "SetCurrentWorkingMap"), [])
+        renamed = spatial.dispatch("rename_map", {"map_id": 5, "new_name": "另一个展厅"})
+        (_, request), = self.transport.calls_to("MappingService", "RenameMap")
+        self.assertEqual((request["map_id"], request["old_name"]), (5, "展厅"))
+        self.assertEqual(renamed["data"]["map_name"], "另一个展厅")
 
     def test_controlled_spatial_navi_reports_acp_completion(self):
         # Navigation is a long-running action: dispatch returns immediately with
