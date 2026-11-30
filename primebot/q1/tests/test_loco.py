@@ -1,9 +1,14 @@
 """Exercise the production card bundle against Q1 SDK services on isolated domains."""
+import json
+import os
+import queue
 import sys
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from aimdk_msgs.msg import Bms, CommonState, McActionStatus, McInputAction, McLocomotionVelocity
 from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcInputSource
@@ -17,6 +22,24 @@ from main import build_plugins
 
 class LocoTest(unittest.TestCase):
     def setUp(self):
+        self.callbacks = queue.Queue()
+        callbacks = self.callbacks
+
+        class Core(BaseHTTPRequestHandler):
+            def do_POST(self):
+                data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                callbacks.put((self.path, data))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        core = HTTPServer(("127.0.0.1", 0), Core)
+        threading.Thread(target=core.serve_forever, daemon=True).start()
+        self.addCleanup(core.server_close)
+        self.addCleanup(core.shutdown)
+        core_env = patch.dict(os.environ, AGENT_CORE_URL=f"http://127.0.0.1:{core.server_port}")
+        core_env.start()
+        self.addCleanup(core_env.stop)
         ros = DualDomainROS2(87, 88)
         self.robot = Node("simulated_q1", context=ros.ctx_robot)
         ros.executor_robot.add_node(self.robot)
@@ -89,6 +112,38 @@ class LocoTest(unittest.TestCase):
         result = self.call("info")
         self.assertEqual(result["state"], state, result)
 
+    def expect_callback(self, reply, status, state):
+        path, data = self.callbacks.get(timeout=8)
+        self.assertEqual(path, "/api/acp/complete")
+        self.assertEqual((data["action_id"], data["tool"], data["status"]),
+                         (reply["action_id"], "loco", status))
+        self.assertEqual(data["result"]["state"], state)
+        self.assertIsInstance(data["ts"], (int, float))
+        return data["result"]
+
+    def test_completion_and_lifecycle(self):
+        schema = self.bundle.get_all_tools()[1]["inputSchema"]
+        self.assertEqual(set(schema["x-completion"]["actions"]), {"enter_walk", "move"})
+        self.assertGreater(schema["x-completion"]["timeout"], 30)
+        self.assertEqual(self.call("start"), {"state": "ready"})
+
+        failed = self.call("move", vx=.25)
+        self.assertIn("message", self.expect_callback(failed, "error", "failed"))
+        ready = self.call("enter_walk")
+        self.expect_callback(ready, "completed", "ready")
+        moved = self.call("move", vx=.25, duration=.15)
+        self.expect_callback(moved, "completed", "completed")
+        stopping = self.call("move", vx=.25, duration=5)
+        self.wait(lambda: self.call("info")["state"] == "publishing")
+        self.assertNotIn("action_id", self.call("move", vx=.25))
+        self.assertEqual(self.call("stop"), {"state": "idle"})
+        self.expect_callback(stopping, "cancelled", "stopped")
+        self.assertNotIn("action_id", self.call("move", vx=.25))
+        self.assertEqual(self.sources[-1][0], McInputAction.INPUTACTION_DELETE)
+        self.assertEqual(self.call("start"), {"state": "ready"})
+        self.assertEqual(len({r["action_id"] for r in (failed, ready, moved, stopping)}), 4)
+        self.assertTrue(self.callbacks.empty())
+
     def test_ground_transition_reaches_walk_without_another_stand_request(self):
         self.mode = "STORE_DEFAULT"
         self.call("enter_walk")
@@ -143,11 +198,12 @@ class LocoTest(unittest.TestCase):
         self.frames.clear()
         self.call("move", vx=.25)
         self.assertTrue(self.add_started.wait(2))
-        self.assertEqual(self.call("stop")["state"], "stopping")
+        self.assertEqual(self.call("stop")["state"], "idle")
         self.allow_add.set()
         self.finish("stopped")
         self.wait(lambda: self.frames == [zero])
         self.frames.clear()
+        self.call("start")
         self.refuse = True
         self.call("move", vx=.25)
         self.finish("failed")

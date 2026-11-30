@@ -1,6 +1,12 @@
 """Q1 SDK walking mode and velocity commands, on the vendor DDS participant."""
+import json
+import os
+import ssl
+import sys
 import time
+import urllib.request
 from threading import Event, Lock, Thread
+from uuid import uuid4
 
 import rclpy
 from aimdk_msgs.msg import CommonState, McActionStatus, McInputAction, McLocomotionVelocity
@@ -10,6 +16,25 @@ from mc_action_switcher import McActionSwitcher
 SOURCE = "phanthymotus_q1"
 WALK = "BIPED_WALK_RUN"
 ZERO = (0.0, 0.0, 0.0)
+
+
+def notify_completion(action_id, status, result):
+    endpoint = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+    payload = {"action_id": action_id, "tool": "loco", "ts": time.time(),
+               "status": status, "result": result}
+    req = urllib.request.Request(endpoint + "/api/acp/complete", data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    # Same-host Core uses a self-signed certificate on its HTTPS listener.
+    context = ssl._create_unverified_context() if endpoint.startswith("https://") else None
+    try:
+        with urllib.request.urlopen(req, timeout=3, context=context):
+            pass
+    except OSError as exc:
+        print(f"[loco] ACP {action_id}: {exc}", file=sys.stderr, flush=True)
+
+
+class MotionCancelled(Exception):
+    """The driver stopped dispatching an active mode transition."""
 
 
 class MotionController:
@@ -23,6 +48,7 @@ class MotionController:
         self.lock = Lock()
         self.cancel = Event()
         self.worker = None
+        self.enabled = True
         self.cleanup_source = True
         self.state = {"state": "idle", "busy": False}
 
@@ -30,32 +56,55 @@ class MotionController:
         with self.lock:
             if action == "info":
                 return dict(self.state)
-            if action in ("stop", "stop_move"):
+            if action == "start":
+                self.enabled = True
+                return {"state": "ready"}
+            if action == "stop":
+                self.enabled = False
+                if self.state["busy"]:
+                    self.cancel.set()
+                    self.state = {"state": "stopping", "busy": True}
+                return {"state": "idle"}
+            if action == "stop_move":
                 if self.state["state"] in ("preparing", "publishing"):
                     self.cancel.set()
                     self.state = {"state": "stopping", "busy": True}
                 return dict(self.state)
+            if not self.enabled:
+                return {"error": "移动卡已停用", "state": "idle"}
             if self.state["busy"]:
                 return {"error": "上一条指令仍在执行", **self.state}
             self.cancel.clear()
             self.state = {"state": "switching" if action == "enter_walk" else "preparing", "busy": True}
-            self.worker = Thread(target=self.run, args=(action, args), daemon=True)
-            self.worker.start()
-            return dict(self.state)
+            action_id = f"q1_{action}_{uuid4().hex}"
+            self.worker = Thread(target=self.run, args=(action_id, action, args), daemon=True)
+            try:
+                self.worker.start()
+            except RuntimeError as exc:
+                self.worker = None
+                self.state = {"state": "failed", "busy": False, "message": str(exc)}
+                return {"error": str(exc), **self.state}
+            return {**self.state, "action_id": action_id}
 
-    def run(self, action, args):
+    def run(self, action_id, action, args):
         try:
             if action == "enter_walk":
                 self.enter_walk()
                 state = "ready"
             else:
                 self.move(args)
-                state = "stopped" if self.cancel.is_set() else "completed"
+                state = "completed"
             outcome = {"state": state, "busy": False}
+        except MotionCancelled:
+            outcome = {"state": "stopped", "busy": False}
         except Exception as exc:
             outcome = {"state": "failed", "busy": False, "message": str(exc)}
         with self.lock:
+            if self.cancel.is_set() and outcome["state"] != "failed":
+                outcome["state"] = "stopped"
             self.state = outcome
+        status = {"stopped": "cancelled", "failed": "error"}.get(outcome["state"], "completed")
+        notify_completion(action_id, status, {"action": action, **outcome})
 
     def call(self, client, request):
         if not client.wait_for_service(timeout_sec=1):
@@ -84,7 +133,7 @@ class MotionController:
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"等待 {expected} 超时（当前 {info.action_desc}，状态 {info.status.value}）")
             self.cancel.wait(0.2)
-        raise RuntimeError("驱动已停止")
+        raise MotionCancelled()
 
     def enter_walk(self):
         deadline = time.monotonic() + 30
@@ -96,8 +145,10 @@ class MotionController:
         if not route:
             raise RuntimeError(f"启元 SDK 未提供从 {current.action_desc} 进入 {WALK} 的路径")
         for step in route:
-            if self.cancel.is_set() or time.monotonic() >= deadline:
-                raise RuntimeError("行走模式切换已停止或超时")
+            if self.cancel.is_set():
+                raise MotionCancelled()
+            if time.monotonic() >= deadline:
+                raise RuntimeError("行走模式切换超时")
             req = SetMcAction.Request()
             req.source = SOURCE
             req.command.action_desc = step.command

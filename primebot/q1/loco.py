@@ -17,8 +17,8 @@ ACTIONS = {
     "stop_move": ([], "停止本卡移动"),
     "status": ([], "查看移动状态"),
     "info": ([], "查看移动指令状态"),
-    "start": ([], "显示卡片状态"),
-    "stop": ([], "停止本卡移动"),
+    "start": ([], "启用移动卡"),
+    "stop": ([], "停用移动卡并取消当前任务"),
 }
 
 
@@ -49,6 +49,7 @@ class LocoCard:
             key: {"type": "number", "description": label, "minimum": low, "maximum": high, "default": default}
             for key, (label, low, high, default) in FIELDS.items()
         })
+        schema["x-completion"] = {"actions": ["move", "enter_walk"], "timeout": 45}
         return tool(self.PREFIX, "actuator", "Q1 行走模式、定时移动与停止。info 返回异步指令进度。", schema)
 
     def start(self):
@@ -60,7 +61,7 @@ class LocoCard:
             self.commands.close()
 
     def dispatch(self, action, args):
-        if action in (self.PREFIX, "start", "status"):
+        if action in (self.PREFIX, "status"):
             action = "info"
         if action not in ACTIONS:
             return None
