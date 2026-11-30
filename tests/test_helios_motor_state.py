@@ -72,6 +72,9 @@ class TestMotorState(IsolatedAsyncioTestCase):
         self.url = str(server.make_url("/ws").with_scheme("ws"))
 
         self.node = Mock()
+        self.table_pub = Mock()
+        self.signals_pub = Mock()
+        self.node.create_publisher.side_effect = [self.table_pub, self.signals_pub]
         ros = SimpleNamespace(ctx_core=object(), executor_core=Mock())
         modules = {"rclpy.node": SimpleNamespace(Node=Mock(return_value=self.node)),
                    "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=Mock(),
@@ -110,7 +113,12 @@ class TestMotorState(IsolatedAsyncioTestCase):
     async def test_on_demand_canvas_lifecycle_and_ros_publication(self):
         info = self.call("info")
         assert info["type"] == "sensor" and info["readOnly"] and info["state"] == "idle"
-        assert info["topic_out"] == [{"topic": "/test_helios/state/motors", "format": "data/json"}]
+        assert info["topic_out"] == [
+            {"topic": "/test_helios/state/motors/table", "format": "data/json"},
+            {"topic": "/test_helios/state/motors", "format": "data/json"},
+        ]
+        assert [c.args[1] for c in self.node.create_publisher.call_args_list] == [
+            t["topic"] for t in info["topic_out"]]
         assert info["configSchema"]["properties"]["state_url"]["x-sensitive"]
         descriptor = Path(__file__).resolve().parents[1] / "rokae/helios/driver.yaml"
         assert {"name": "motor_state", "type": "sensor"} in yaml.safe_load(descriptor.read_text())["cards"]
@@ -119,10 +127,11 @@ class TestMotorState(IsolatedAsyncioTestCase):
         interval, tick = self.node.create_timer.call_args.args
         assert interval == 0.2
         timer = self.node.create_timer.return_value
-        publisher = self.node.create_publisher.return_value
+        publisher = self.signals_pub
         timer.cancel.assert_called_once()
         tick()
         publisher.publish.assert_not_called()
+        self.table_pub.publish.assert_not_called()
         assert self.sockets == []
 
         ws = await self.start_card()
@@ -153,11 +162,43 @@ class TestMotorState(IsolatedAsyncioTestCase):
         assert all(idle[k] is None for k in expected)
         assert_no_readings(self.call("read")["data"])
         publications = publisher.publish.call_count
+        table_publications = self.table_pub.publish.call_count
         tick()
         assert publisher.publish.call_count == publications
+        assert self.table_pub.publish.call_count == table_publications
         await self.start_card()
         assert self.card.payload()["state"] == "waiting"
         assert_no_readings(self.card.payload())
+
+    async def test_canvas_table_keeps_all_rows_and_columns_across_updates(self):
+        ws = await self.start_card()
+        tick = self.node.create_timer.call_args.args[1]
+        names = [name for group in GROUPS.values() for name in group]
+        columns = ["name", "q", "dq", "tau", "gravity_tau", "online", "enabled", "error", "error_code"]
+
+        def table_rows():
+            frame = json.loads(self.table_pub.publish.call_args.args[0].data)
+            # Core only renders a live table for one top-level array of records.
+            assert list(frame) == ["motors"]
+            rows = frame["motors"]
+            assert [row["name"] for row in rows] == names
+            assert all(list(row) == columns for row in rows)
+            return rows
+
+        tick()
+        assert all(row["q"] is None for row in table_rows())
+        await self.feed(ws)
+        tick()
+        grouped = self.call("read")["data"]
+        assert table_rows() == [row for group in GROUPS for row in grouped[group]]
+        self.frames[JOINTS]["params"]["pos"]["waist"][0] = 0.875
+        await ws.send_json(self.frames[JOINTS])
+        await until(lambda: self.card.payload()["waist"][0]["q"] == 0.875)
+        tick()
+        rows = table_rows()
+        assert rows[14]["q"] == 0.875 and rows[19]["gravity_tau"] is None
+        await asyncio.to_thread(self.call, "stop")
+        assert all(row[field] is None for row in table_rows() for field in columns[1:])
 
     async def test_motor_mapping_and_zero_readings(self):
         ws = await self.start_card()
@@ -274,7 +315,7 @@ class TestMotorState(IsolatedAsyncioTestCase):
         await asyncio.wait_for(refresh_motors(), timeout=4)
         tick = self.node.create_timer.call_args.args[1]
         tick()
-        data = json.loads(self.node.create_publisher.return_value.publish.call_args.args[0].data)
+        data = json.loads(self.signals_pub.publish.call_args.args[0].data)
         assert data["state"] == "online" and data["age_ms"] < 400
         assert data["source_hardware_ethercat_slaves_status_state"] == "stale"
         assert data["source_hardware_ethercat_slaves_status_age_ms"] >= 400

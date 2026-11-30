@@ -11,7 +11,9 @@
 
 ## 数据与单位
 
-画布启动 `motor_state` 后，可在 `/rokae_helios/state/motors`（`data/json`）查看双臂、躯干和头部的逐轴数据。沿用 Adam 的标量格式，例如 `motor_00_left_joint_1_position_rad`。MCP `read` 保留四个部位的关节数组。顶层提供在线、使能、故障数及逐轴数据的接收时间和年龄。各路诊断独立过期，缺失值为 `null`。iNex 未提供电机温度、电流、电压。轴映射、字段单位和汇总口径见 [motor_state 接口文档](MOTOR_STATE_INTERFACE.md)。
+画布启动 `motor_state` 后，点「查看数据流」打开 `/rokae_helios/state/motors/table`。表格按左臂、右臂、躯干、头部排列，每轴一行，读数原地更新，可以停在任一关节查看。第一列是关节名，`q` 是位置（rad），`dq` 是速度（rad/s），`tau` 和 `gravity_tau` 分别是电机和重力补偿力矩（Nm）。
+
+`/rokae_helios/state/motors` 提供逐轴标量（如 `motor_00_left_joint_1_position_rad`）、控制器与总线汇总、数据年龄。MCP `read` 按四个部位返回完整快照。各数据源独立过期，缺失值为 `null`，在实时表格中显示为空白。iNex 未提供电机温度、电流、电压。轴映射、字段单位和汇总口径见 [motor_state 接口文档](MOTOR_STATE_INTERFACE.md)。
 
 `joints` 只发布一条流 `/rokae_helios/state/joints`（`sensor/skeleton`）：每轴 `q`（rad）、`dq`（rad/s）、`motor_torque_nm`、`gravity_torque_nm`（Nm），按名称匹配 URDF；另含连接状态 `state` / `available`、`message`、数据年龄、接收时间和 `torque_status`。
 

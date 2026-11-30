@@ -1,6 +1,6 @@
 # Helios-2.1 电机状态
 
-`motor_state` 是只读传感器。画布启动卡片后，Driver 在一条 iNex WebSocket 连接上订阅六个话题，每秒向 `/<namespace>/state/motors` 发布 5 帧 `data/json`（ROS 2 `std_msgs/msg/String`）。停止卡片会关闭连接并发布一帧 `idle`。服务启动、查看卡片信息和读取当前快照均可在没有订阅的情况下完成。地址使用部署的 `HELIOS_STATE_URL` 或 `config.yaml` 中的 `state_url`，也可从本卡的共享配置覆盖。
+`motor_state` 是只读传感器。画布启动卡片后，Driver 在一条 iNex WebSocket 连接上订阅六个话题，每秒生成 5 个快照，每个快照同时发布为实时表格和逐轴标量流（均为 `data/json`、ROS 2 `std_msgs/msg/String`）。停止卡片会关闭连接，清空表格数值，并在标量流发布一帧 `idle`。服务启动、查看卡片信息和读取当前快照均可在没有订阅的情况下完成。地址使用部署的 `HELIOS_STATE_URL` 或 `config.yaml` 中的 `state_url`，也可从本卡的共享配置覆盖。
 
 ## 轴映射与现场依据
 
@@ -24,9 +24,11 @@
 
 ## 输出字段
 
-画布话题沿用 Adam 的 `motor_{idx:02d}_{关节名}_{物理量}` 标量字段。左臂编号 00–06，右臂 07–13，躯干 14–17，头部 18–19。例如，`motor_00_left_joint_1_position_rad` 是左臂第一轴的位置，`motor_19_head_joint_2_error_code` 是头部第二轴的故障码。日志按字段分行，「最新」视图每个字段占一格。
+点「查看数据流」默认打开 `/<namespace>/state/motors/table`。每帧只有一个 `motors` 数组，包含 20 行，依次为左臂 7 行、右臂 7 行、躯干 4 行、头部 2 行。每行的第一列是 URDF 关节名 `name`，其余八列见下表。即使部分数据过期或卡片停止，20 行仍按相同顺序显示。Core 逐格更新，纵向可以停在任意部位，横向可以查看后面的状态列。
 
-MCP 的 `read` 返回四个部位数组 `left_arm`、`right_arm`、`waist`、`head`，数组元素包含 URDF 关节名 `name`。画布从同一快照取值，位置、速度、电机和重力力矩的后缀分别为 `position_rad`、`velocity_rad_s`、`torque_nm`、`gravity_torque_nm`，下表的四个伺服状态字段直接用作后缀。
+`/<namespace>/state/motors` 沿用 Adam 的 `motor_{idx:02d}_{关节名}_{物理量}` 标量字段，适合按字段取值或查看诊断汇总。左臂编号 00–06，右臂 07–13，躯干 14–17，头部 18–19。例如，`motor_00_left_joint_1_position_rad` 是左臂第一轴的位置，`motor_19_head_joint_2_error_code` 是头部第二轴的故障码。
+
+MCP 的 `read` 返回四个部位数组 `left_arm`、`right_arm`、`waist`、`head`，其中每轴的字段与表格相同。标量流中，位置、速度、电机和重力力矩的后缀分别为 `position_rad`、`velocity_rad_s`、`torque_nm`、`gravity_torque_nm`。下表的四个伺服状态字段直接用作后缀。
 
 | 每轴字段 | 单位或含义 | iNex 数据源 |
 |---|---|---|
@@ -54,4 +56,4 @@ iNex 的这些话题没有电机温度、电流、电压。电机反馈力矩的
 
 每个话题独立按单调时钟计龄，超时使用 `stale_timeout_s`（默认 1 秒）。无效帧或超时只清空依赖该话题的字段，新鲜话题继续提供数值。所有话题都停止提供有效帧时，Driver 会重连。断线、重新建立连接和停止都会清空整批缓存。来自新连接的数据逐路填充。
 
-顶层 `received_at_ms`（Unix 毫秒）和 `age_ms` 取三路逐轴反馈中最老的最新样本。过期时仍可查看年龄。缺少任何一路逐轴样本、断线或停止时，两项均为 `null`。`timestamp_ms` 是生成输出的时刻。各源状态在 MCP `read` 的 `sources` 中按话题索引，画布使用标量字段，例如 `source_hardware_ethercat_slaves_status_state` 和 `source_joint_state_received_at_ms`。iNex 没有提供源采样时间，各路采样独立。
+标量流和 MCP `read` 中的 `received_at_ms`（Unix 毫秒）和 `age_ms` 取三路逐轴反馈中最老的最新样本。过期时仍可查看年龄。缺少任何一路逐轴样本、断线或停止时，两项均为 `null`。`timestamp_ms` 是生成输出的时刻。各源状态在 MCP `read` 的 `sources` 中按话题索引，标量流使用独立字段，例如 `source_hardware_ethercat_slaves_status_state` 和 `source_joint_state_received_at_ms`。iNex 没有提供源采样时间，各路采样独立。
