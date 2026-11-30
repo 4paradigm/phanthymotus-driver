@@ -64,6 +64,55 @@ those fixes for the complete canvas experience. A `trigger` activity label is
 presentation; Get status is a synchronous query and its completion does not
 change the previous movement result.
 
+### Dual-arm start readiness
+
+The optional **PiPER Dual-Arm Start Readiness** card checks the same task start
+profile before demonstration capture and model inference. The Monitor tile
+shows each follower's J1–J6 and gripper target, live reading, signed deviation,
+tolerance and result. The JSON output carries the blocking reasons and the
+readiness result that both workflows can consume.
+
+In the workcell configuration, enable `start_readiness` and set a profile ID,
+the two verified, distinct follower SocketCAN interfaces, each arm's six target
+angles in degrees, and each gripper's target opening in millimetres. The sample
+configuration uses six zero-degree targets. Use the actual capture starting
+pose if it differs. Choose the tolerances for the task. Give a changed set of
+targets or tolerances a new profile ID and update both workflow callers.
+
+The card uses the [AgileX V2 feedback format](https://github.com/agilexrobotics/piper_sdk/blob/8d4dc29bd6e753066dedee235c008e90ecb2ab4a/piper_sdk/protocol/protocol_v2/piper_protocol_v2.py)
+for external, standard-ID status, joint and width-mode gripper feedback.
+It opens no motion session and sends no CAN
+frames. It requires fresh feedback from both followers within a common time
+window, normal controller status, and fresh in-tolerance samples spanning the
+configured settling time. Cached values from a missing feed cannot pass the
+check. Use the existing arm control path for positioning. The card does not
+calibrate a zero point or certify that a return path is safe.
+
+Open **Monitor → PiPER Dual-Arm Start Readiness → dashboard** for the two
+tables. The driver publishes JPEG through the existing Monitor renderer,
+without an Agent Core update. The adjacent JSON stream contains the full
+machine-readable result. The card is disabled in the distributed config.
+
+For both the recorder and the policy runner, call the read-only MCP
+`piper_start_readiness` action `check` with the same expected `profile`
+immediately before enabling recording or submitting the first model action.
+Proceed only on a fresh `ready: true` response for the expected profile. A
+workcell Python workflow can use the included helper on the same host:
+
+```python
+from agilex.piper.start_readiness_gate import require_ready
+
+# During recorder setup, before recording its first sample:
+require_ready("aloha-start-v1")
+# During policy setup, after any initialization motion and before its first action:
+require_ready("aloha-start-v1")
+```
+
+The helper raises `NotReady` on failed checks, unavailable MCP or profile
+mismatch. Install it in the environment running the caller, or send the same
+MCP call there. The existing vendor recorder and policy code must call the gate
+at those entry points.
+
 ## Build and packaging
 
 ```bash

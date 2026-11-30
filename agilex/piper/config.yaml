@@ -46,3 +46,15 @@ ros:
   robot_domain_id: 42
   core_domain_id: 42
   robot_interface: lo
+
+start_readiness:
+  enabled: false
+  profile: aloha-start-v1
+  # Bind each physical follower and choose the task's measured gripper opening before enabling.
+  left: {interface: null, joints_deg: [0, 0, 0, 0, 0, 0], gripper_mm: null}
+  right: {interface: null, joints_deg: [0, 0, 0, 0, 0, 0], gripper_mm: null}
+  joint_tolerance_deg: 0.5
+  gripper_tolerance_mm: 1.0
+  stale_ms: 350
+  max_skew_ms: 100
+  settle_ms: 300
