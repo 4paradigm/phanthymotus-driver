@@ -134,7 +134,12 @@ meshes. Note the `/motion/control/arm_joint_command` limits enforced in
 ### Recording a waypoint
 
 Use `set_current_map` to select the saved map. Call `start_global_relocalization`
-and wait for `localization_status` to return `ready` with the expected map ID.
+and poll `localization_status` until it returns `ready` with the expected map ID.
+The driver keeps waypoint recording and navigation gated until SLAM reports
+relocalization idle, tracking has moved from stopped to running, and a map-frame
+odometry sample has a timestamp newer than that confirmation. The SLAM state
+RPC exposes a running flag. If the tracking restart cannot be observed, the
+driver keeps the gate closed.
 `relocalization_state` queries the SLAM task, and `stop_global_relocalization`
 cancels a global attempt. For manual localization, use `start_relocalization`
 with the map directory and `stop_relocalization` with all of `x`, `y` and
@@ -146,7 +151,9 @@ sample from `/slam/localization/odometry`. The driver reads the current map befo
 capturing and again before saving. A duplicate name on the same map is rejected.
 On deployed A3 systems the host Jazzy relay subscribes to the localization topic
 using the vendor DDS profile and discovery servers set in the driver service
-fragment. Its messages retain the original frame and timestamp.
+fragment. This host Jazzy process joins the vendor Discovery Servers on domain
+232. The two service variables configure it at runtime and add no image layers
+or packages. Its messages retain the original frame and timestamp.
 
 `list_waypoints` returns native and recorded points for the selected map. Recorded
 points have `source: recorded`, `point_id: null`, a persistent `waypoint_id`,

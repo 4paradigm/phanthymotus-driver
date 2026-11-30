@@ -1002,7 +1002,8 @@ class A3Nodes:
         if frame.lstrip("/") != "map":
             self._localization_issue = "invalid_frame"
             return
-        if abs(time.time() - (sec + nanosec * 1e-9)) > 2.0:
+        stamp_ns = sec * 10**9 + nanosec
+        if abs(time.time() - stamp_ns / 10**9) > 2.0:
             self._localization_issue = "stale_timestamp"
             return
         norm = math.hypot(qx, qy, qz, qw)
@@ -1011,10 +1012,10 @@ class A3Nodes:
             return
         x, y, z, w = (value / norm for value in (qx, qy, qz, qw))
         yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
-        self._localization = received_at, {"position": {"x": px, "y": py}, "angle": yaw}
+        self._localization = received_at, {"position": {"x": px, "y": py}, "angle": yaw}, stamp_ns
         self._localization_issue = "ready"
 
-    def wait_for_localization(self):
+    def wait_for_localization(self, *, produced_after_ns=None):
         # Require a sample received after reading the working map.
         started = time.monotonic()
         with self._localization_ready:
@@ -1029,7 +1030,9 @@ class A3Nodes:
                     except (OSError, ValueError, TypeError, IndexError, AttributeError):
                         self._localization_issue = "relay_read_error"
                 if self._localization and self._localization[0] > started:
-                    return self._localization[1]
+                    if produced_after_ns is None or self._localization[2] > produced_after_ns:
+                        return self._localization[1]
+                    self._localization_issue = "before_relocalization_completion"
                 remaining = started + 1.5 - time.monotonic()
                 if remaining <= 0:
                     issue = self._localization_issue
@@ -1924,6 +1927,10 @@ class A3Rpc:
     def relocalization_state(self) -> dict:
         return self._unit(self.adu_port, 50583).call(
             "SLAMRelocalizationService", "SLAMGetCurrentRelocalizationState", {"header": {}})
+
+    def localization_state(self) -> dict:
+        return self._unit(self.adu_port, 50583).call(
+            "SLAMLocalizationService", "SLAMGetCurrentLocalizationState", {"header": {}})
 
     def get_realtime_map(self) -> dict:
         return self._unit(self.adu_port, 50807).call("MappingService", "GetRealtimeMapData", {
@@ -4113,6 +4120,9 @@ class ControlledSpatialPlugin:
         self._active_task_id = None
         self._active_nav_map = None
         self._map_requires_relocalization = False
+        self._global_relocalization_map = None
+        self._tracking_was_stopped = False
+        self._global_completed_at_ns = None
         self.waypoint_db = Path("/opt/phanthy-motus/data/a3/waypoints.sqlite3")
         self._waypoint_lock = threading.Lock()
         # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set on
@@ -4208,10 +4218,44 @@ class ControlledSpatialPlugin:
 
     def _localized_pose(self, map_id):
         _require(self._current_map_id() == map_id, "请切换到该点位所属地图并完成重定位")
-        _require(not self._map_requires_relocalization, "地图已切换，请先重定位")
-        pose = self.nodes.wait_for_localization()
+        if self._global_relocalization_map is None:
+            _require(not self._map_requires_relocalization, "地图已切换，请先重定位")
+            pose = self.nodes.wait_for_localization()
+        else:
+            _require(map_id == self._global_relocalization_map, "重定位地图已切换，请重新发起重定位")
+            relocalizing = self._slam_running(self.nodes.rpc.relocalization_state())
+            tracking = self._slam_running(self.nodes.rpc.localization_state())
+            if not tracking:
+                self._tracking_was_stopped = True
+            if relocalizing or not tracking:
+                self._global_completed_at_ns = None
+            _require(not relocalizing, "全局重定位仍在运行")
+            # The relocalization RPC exposes only a running flag. An idle
+            # task alone also covers failure. Require SLAM to have started
+            # tracking after it was observed stopped for this attempt.
+            _require(self._tracking_was_stopped and tracking, "尚未确认全局重定位成功并恢复定位")
+            if self._global_completed_at_ns is None:
+                self._global_completed_at_ns = time.time_ns()
+            pose = self.nodes.wait_for_localization(produced_after_ns=self._global_completed_at_ns)
         _require(self._current_map_id() == map_id, "读取定位期间当前地图已切换")
+        if self._global_relocalization_map is not None:
+            self._clear_global_relocalization()
+            self._map_requires_relocalization = False
         return pose
+
+    @staticmethod
+    def _slam_running(response):
+        # Proto3 may omit the default false value in an otherwise valid response.
+        running = response.get("isRunning", response.get("is_running"))
+        if running is None and str((response.get("header") or {}).get("code")) == "0":
+            running = False
+        _require(type(running) is bool, "SLAM 未返回有效运行状态")
+        return running
+
+    def _clear_global_relocalization(self):
+        self._global_relocalization_map = None
+        self._tracking_was_stopped = False
+        self._global_completed_at_ns = None
 
     def _native_waypoints(self, map_id):
         response = self.nodes.rpc.get_topo_msgs(map_id)
@@ -4259,9 +4303,7 @@ class ControlledSpatialPlugin:
                      f"地图 {map_id} 已有同名点位 {candidate!r}")
         pose = None
         if action in ("tag_place", "update_waypoint"):
-            _require(not self._map_requires_relocalization, "地图已切换，请先重定位")
-            pose = self.nodes.wait_for_localization()
-            _require(self._current_map_id() == map_id, "记录期间当前地图已切换，请重新记录")
+            pose = self._localized_pose(map_id)
         self.waypoint_db.parent.mkdir(parents=True, exist_ok=True)
         with self._waypoint_lock, closing(sqlite3.connect(self.waypoint_db)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -4429,6 +4471,7 @@ class ControlledSpatialPlugin:
                 _require(self._active_task_id is None, "请先结束当前导航任务")
                 if action == "start_mapping":
                     response = self.nodes.rpc.start_mapping()
+                    self._clear_global_relocalization()
                     self._map_requires_relocalization = True
                     return jsonable(response)
                 if action == "stop_save":
@@ -4437,23 +4480,32 @@ class ControlledSpatialPlugin:
                     return jsonable(self.nodes.rpc.stop_mapping())
                 if action == "set_current_map":
                     response = self.nodes.rpc.set_current_working_map(self._id(args, "map_id"))
+                    self._clear_global_relocalization()
                     self._map_requires_relocalization = True
                     return jsonable(response)
                 if action == "start_global_relocalization":
+                    _require(self._global_relocalization_map is None, "请先结束当前全局重定位")
                     map_id = self._map_id(args)
                     _require(self._current_map_id() == map_id, "请先切换到目标地图")
+                    tracking_was_stopped = not self._slam_running(self.nodes.rpc.localization_state())
+                    self._clear_global_relocalization()
+                    self._map_requires_relocalization = True
                     response = self.nodes.rpc.start_global_relocalization(map_id)
-                    self._map_requires_relocalization = False
+                    self._global_relocalization_map = map_id
+                    self._tracking_was_stopped = tracking_was_stopped
                     return jsonable(response)
                 if action == "stop_global_relocalization":
                     response = self.nodes.rpc.stop_global_relocalization()
+                    self._clear_global_relocalization()
                     self._map_requires_relocalization = True
                     return jsonable(response)
                 if action == "start_relocalization":
+                    _require(self._global_relocalization_map is None, "请先结束全局重定位")
                     response = self.nodes.rpc.slam_start_normal_relocalization(self._name(args, "map_dir"))
                     self._map_requires_relocalization = True
                     return jsonable(response)
                 # A pose-free request cancels the manual attempt.
+                _require(self._global_relocalization_map is None, "请先结束全局重定位")
                 if all(args.get(key) is None for key in ("x", "y", "z", "angle")):
                     response = self.nodes.rpc.slam_stop_normal_relocalization()
                     self._map_requires_relocalization = True
@@ -4478,7 +4530,7 @@ class ControlledSpatialPlugin:
                 try:
                     map_id = self._current_map_id()
                     pose = self._localized_pose(map_id)
-                except ValueError as exc:
+                except (ValueError, RpcError) as exc:
                     return {"state": "unavailable", "map_id": map_id, "reason": str(exc)}
             return {"state": "ready", "map_id": map_id, "pose": pose}
         if action == "list_waypoints":
