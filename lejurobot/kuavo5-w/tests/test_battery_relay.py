@@ -37,7 +37,8 @@ class BatteryRelayTests(unittest.TestCase):
             def deserialize(self,raw):
                 self.percentage=23.;self.voltage=0.;self.current=float('nan');return self
         dynamic=types.SimpleNamespace(generate_dynamic=lambda *a:{expected_type:Battery})
-        modules={'genpy':types.SimpleNamespace(dynamic=dynamic),'genpy.dynamic':dynamic}
+        logsafe=Mock()
+        modules={'genpy':types.SimpleNamespace(dynamic=dynamic),'genpy.dynamic':dynamic,'logsafe':logsafe}
         ros=Mock();ros.is_shutdown.return_value=False
         def subscribe(topic,cls,callback,**kw):
             if topic=='/battery':callback(types.SimpleNamespace(_buff=b'raw',_connection_header={
@@ -48,6 +49,7 @@ class BatteryRelayTests(unittest.TestCase):
                 patch.object(relay.socket,'getaddrinfo'),patch.object(relay.socket,'gethostbyname'), \
                 patch.object(relay.socket,'socket'):
             relay.collect('http://chassis:11311',output,stop)
+            logsafe.install.assert_called_once_with(check_fd=False)
             self.assertEqual(relay.os.environ['ROS_MASTER_URI'],'http://chassis:11311')
         sample=output.get_nowait()['/battery']
         self.assertEqual(sample['values']['percentage'],23.)
@@ -63,7 +65,8 @@ class BatteryRelayTests(unittest.TestCase):
         context=Mock();context.Queue.side_effect=[output,frames];context.Process.return_value=process
         ros=Mock();ros.is_shutdown.side_effect=[False,True]
         publisher=ros.Publisher.return_value
-        modules={'rospy':ros,'std_msgs.msg':types.SimpleNamespace(String=lambda **kw:kw)}
+        logsafe=Mock()
+        modules={'rospy':ros,'std_msgs.msg':types.SimpleNamespace(String=lambda **kw:kw),'logsafe':logsafe}
         with patch.dict(sys.modules,modules),patch.object(relay.multiprocessing,'get_context',return_value=context), \
                 patch.dict(sys.modules,{'rosgraph':types.SimpleNamespace(Master=lambda n:Mock())}), \
                 patch.object(relay,'controller_odom_owner',return_value=False), \
@@ -71,6 +74,7 @@ class BatteryRelayTests(unittest.TestCase):
                 patch.dict(relay.os.environ,{'ROS_MASTER_URI':'http://upper:11311','KUAVO_BATTERY_MASTER':'http://chassis:11311'}), \
                 patch.object(relay.time,'time',return_value=10.):
             relay.main()
+            logsafe.install.assert_called_once_with(check_fd=False)
             self.assertEqual(relay.os.environ['ROS_MASTER_URI'],'http://upper:11311')
         self.assertEqual(context.Process.call_args.kwargs['args'][0],'http://chassis:11311')
         self.assertEqual(publisher.publish.call_args.args[0],{'data':'{"sources": {}}'})

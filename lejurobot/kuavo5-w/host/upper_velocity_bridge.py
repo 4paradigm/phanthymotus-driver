@@ -40,6 +40,12 @@ def status_belongs_to_upper(stamp, sample_owner, owner, acknowledged, control, v
 
 
 def upper_observer(request, velocities, statuses, stopping, ownership, acknowledged, remote_ready):
+    # Only the parent writes the SSH JSON protocol to fd 1. Child diagnostics
+    # share stderr, with a fresh writer/lock even after fork.
+    os.dup2(2, 1)
+    logsafe = {'__name__': 'upper_observer_logsafe'}
+    exec(compile(LOGSAFE_SOURCE, 'logsafe.py', 'exec'), logsafe)
+    logsafe['install'](check_fd=False)
     # SSH process loss must not leave the observer child orphaned.
     import ctypes
     import signal

@@ -1,5 +1,6 @@
 """Two-master forwarding is lease/state gated; MPC remains the producer."""
 import importlib.util
+import json
 from pathlib import Path
 import threading
 import sys
@@ -63,8 +64,36 @@ class BridgeGateTests(unittest.TestCase):
             namespace = {'__name__': 'assembled_payload_test'}
             exec(compile(stream_source(text, bridge=True), 'bridge_payload.py', 'exec'), namespace)
             self.assertEqual(namespace['NAVIGATION_SOURCE'], text)
+            self.assertEqual(namespace['LOGSAFE_SOURCE'],
+                             (Path(__file__).resolve().parents[3]/'common/logsafe.py').read_text())
             for name in ('receive', 'dispatch_proxy', 'run_bridge', 'upper_observer', 'UpperInputGate'):
                 self.assertTrue(callable(namespace.get(name)), name)
+
+    @unittest.skipIf(sys.platform=='win32','observer requires fork')
+    def test_observer_diagnostics_are_atomic_and_cannot_pollute_protocol_stdout(self):
+        import subprocess
+        navigation=(Path(__file__).resolve().parents[1]/'host/navigation_rpc.py').read_text()
+        payload=stream_source(navigation,bridge=True)
+        code='''import multiprocessing,json,sys,types
+N={'__name__':'observer_logging_test'}
+exec(compile(PAYLOAD,'bridge.py','exec'),N)
+def child():
+ sys.modules['ctypes']=types.SimpleNamespace(CDLL=lambda *a:types.SimpleNamespace(prctl=lambda *a:None))
+ N['os'].getppid=iter([1,2]).__next__
+ N['upper_observer']({},None,None,None,None,None,None)
+ print('diagnostic\\x00\\x1b'+('x'*12000),flush=True)
+p=multiprocessing.get_context('fork').Process(target=child)
+p.start();p.join(5)
+assert p.exitcode==0,p.exitcode
+print(json.dumps({'state':'held'}),flush=True)
+'''
+        result=subprocess.run([sys.executable,'-'],input='PAYLOAD='+repr(payload)+'\n'+code,
+                              text=True,capture_output=True,timeout=10)
+        self.assertEqual(result.returncode,0,result.stderr[-300:])
+        self.assertEqual(json.loads(result.stdout),{'state':'held'})
+        self.assertIn('diagnostic',result.stderr)
+        self.assertNotIn('\x00',result.stderr);self.assertNotIn('\x1b',result.stderr)
+        self.assertLess(len(result.stderr.encode()),4096)
 
     def test_bridge_keeps_exclusive_lock_after_creating_shared_ownership_state(self):
         import tempfile

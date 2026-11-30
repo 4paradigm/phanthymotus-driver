@@ -19,7 +19,21 @@ ROOT = Path(__file__).resolve().parent
 FILES = ('config.yaml', 'host/install.py', 'host/install_controller.py',
          'host/controller_boot.py', 'host/install_speaker.py', 'host/speaker_relay.py',
          'host/rosbridge_loopback.py', 'host/rosbridge.launch', 'host/runtime_manager.py',
-         'host/battery_relay.py', 'host/head_camera.launch', 'host/head_jpeg.py', 'host/head_depth.py', 'host/rgbd_geometry.py', 'host/head_imu.py', 'host/head_rgbd.py', 'host/body_mount.py')
+         'host/battery_relay.py', 'host/logsafe.py', 'host/head_camera.launch', 'host/head_jpeg.py', 'host/head_depth.py', 'host/rgbd_geometry.py', 'host/head_imu.py', 'host/head_rgbd.py', 'host/body_mount.py')
+
+
+def logsafe_source():
+    # Docker installs common beside /work's modules; the checkout keeps it at
+    # the repository root. Always ship the canonical writer, not another copy.
+    for path in (ROOT / 'common/logsafe.py', ROOT / '../../common/logsafe.py'):
+        if path.is_file():
+            return path.read_text()
+    raise FileNotFoundError('common/logsafe.py')
+
+
+def payload_files():
+    return {name: base64.b64encode(logsafe_source().encode() if name == 'host/logsafe.py'
+                                 else (ROOT / name).read_bytes()).decode() for name in FILES}
 
 
 
@@ -172,7 +186,7 @@ class AutoProvisioner:
 
     def once(self):
         source = (ROOT / 'host/bootstrap_remote.py').read_text()
-        files = {name: base64.b64encode((ROOT / name).read_bytes()).decode() for name in FILES}
+        files = payload_files()
         secrets = load_secrets(os.environ.get('KUAVO_SSH_SECRETS', str(self.state_dir / 'ssh-secrets.json')))
         targets, messages = {}, None
         # The bridge must use THIS controller's generated messages, not the
@@ -249,7 +263,7 @@ class AutoProvisioner:
             return
         try:
             source = (ROOT / 'host/bootstrap_remote.py').read_text()
-            files = {name: base64.b64encode((ROOT / name).read_bytes()).decode() for name in FILES}
+            files = payload_files()
             secrets = load_secrets(os.environ.get('KUAVO_SSH_SECRETS', str(self.state_dir / 'ssh-secrets.json')))
             request = {'role': 'chassis', 'target': target, 'files': files,
                        'master': self.settings.get('master', 'http://192.168.26.1:11311'),

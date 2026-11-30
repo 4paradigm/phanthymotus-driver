@@ -8,7 +8,7 @@ import threading
 import time
 from uuid import uuid4
 
-from bootstrap import load_secrets
+from bootstrap import load_secrets, logsafe_source
 
 LINEAR_LIMIT, ANGULAR_LIMIT, LEASE_S = .15, .3, .3
 FRAME_INTERVAL_S = .08
@@ -44,6 +44,7 @@ def stream_source(navigation_source, bridge=False):
         manual = manual.rsplit("if __name__ == '__main__':", 1)[0]
     source = 'NAVIGATION_SOURCE = ' + repr(navigation_source) + '\n' + manual
     if bridge:
+        source += '\nLOGSAFE_SOURCE = ' + repr(logsafe_source()) + '\n'
         source += '\n' + (root / 'upper_input_gate.py').read_text()
         source += '\n' + (root / 'upper_velocity_bridge.py').read_text()
     return source

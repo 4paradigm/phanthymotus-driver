@@ -23,6 +23,20 @@ def encoded(value):
 
 
 class BootstrapTests(unittest.TestCase):
+    def test_host_payload_ships_the_canonical_logsafe_module(self):
+        files=bootstrap.payload_files()
+        self.assertEqual(base64.b64decode(files['host/logsafe.py']),
+                         (ROOT.parents[1]/'common/logsafe.py').read_bytes())
+        self.assertIn('host/logsafe.py',remote.FILES)
+        self.assertIn('logsafe.py',remote.OWNED['host'])
+
+    def test_image_layout_loads_logsafe_beside_work_modules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);(root/'common').mkdir()
+            (root/'common/logsafe.py').write_text('image writer')
+            with patch.object(bootstrap,'ROOT',root):
+                self.assertEqual(bootstrap.logsafe_source(),'image writer')
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

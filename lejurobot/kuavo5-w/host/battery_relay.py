@@ -98,6 +98,8 @@ def reader_socket(master, original):
 
 
 def collect(master, output, stopping, frames=None):
+    import logsafe
+    logsafe.install(check_fd=False)
     os.environ['ROS_MASTER_URI'] = master
     socket.getaddrinfo = reader_resolver(master, socket.getaddrinfo)
     socket.gethostbyname = reader_resolver(master, socket.gethostbyname)
@@ -160,6 +162,8 @@ def collect(master, output, stopping, frames=None):
 
 
 def main():
+    import logsafe
+    logsafe.install(check_fd=False)
     # A rospy node has exactly one master. Spawn the reader BEFORE initializing
     # the publisher, and carry only bounded battery JSON across the boundary.
     context = multiprocessing.get_context('spawn')
