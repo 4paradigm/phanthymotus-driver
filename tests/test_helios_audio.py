@@ -354,3 +354,18 @@ def test_speaker_restart_after_aplay_exit_keeps_one_subscription():
     assert processes[0].stdin.getvalue() == b""
     spk.dispatch("stop", {})
     assert callbacks == [] and mixer.on is False
+
+
+def test_speaker_splits_large_chunks_so_the_queue_bounds_delay():
+    spk, ros, processes = speaker(FakeMixer())
+    spk.dispatch("start", {"input_topic": "/tts"})
+    spk._writer = None  # freeze the writer so the queue is not drained
+    callback = ros.subscriptions["/tts"]
+    callback(AUDIO_FORMAT, b"\x00\x00" * 16000 * 2)  # one 2 s chunk
+    queued = spk._queue.qsize()
+    assert queued == spk._queue_frames  # ~400 ms of 32 ms frames, not 2 s in one slot
+    assert spk.dispatch("info", {})["dropped"] == 2 * 1000 // 32 + 1 - queued  # 63 frames in, rest dropped
+    frames = list(spk._queue.queue)
+    assert all(len(f) == FRAME_SAMPLES * 2 for f in frames[:-1])  # 32 ms frames, newest kept
+    assert len(frames[-1]) == (16000 * 2 * 2) % (FRAME_SAMPLES * 2)  # the 2 s chunk's partial tail
+    spk.dispatch("stop", {})

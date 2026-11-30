@@ -347,8 +347,15 @@ class HeliosSpeaker:
             return
         if len(data) % SAMPLE_BYTES:
             data = data[:-1]
+        # Queue whole 32 ms frames so the queue bound is a time bound whatever chunk size the
+        # producer uses (a 2 s TTS chunk must not occupy a single slot).
+        frame_bytes = FRAME_SAMPLES * SAMPLE_BYTES
+        for offset in range(0, len(data), frame_bytes):
+            self._enqueue(q, data[offset:offset + frame_bytes])
+
+    def _enqueue(self, q, frame):
         try:
-            q.put_nowait(data)
+            q.put_nowait(frame)
         except queue.Full:
             try:
                 q.get_nowait()
@@ -356,7 +363,7 @@ class HeliosSpeaker:
             except queue.Empty:
                 pass
             try:
-                q.put_nowait(data)
+                q.put_nowait(frame)
             except queue.Full:
                 self._dropped += 1
 
