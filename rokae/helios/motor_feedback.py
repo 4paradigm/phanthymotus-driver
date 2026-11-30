@@ -20,6 +20,7 @@ HARDWARE = "hardware/hardware_status"
 ETHERCAT = "hardware/ethercat_slaves_status"
 SYSTEM = "robot/system_status"
 TOPICS = (JOINTS, SCOPE, SERVO, HARDWARE, ETHERCAT, SYSTEM)
+MOTOR_TOPICS = (JOINTS, SCOPE, SERVO)
 
 # Source group and wire width. Only the leading physical axes appear in GROUPS.
 SERVO_GROUPS = {
@@ -227,11 +228,11 @@ class MotorFeedback:
                 if state == "invalid":
                     sources[topic]["error"] = self._errors[topic]
 
-            states = {entry["state"] for entry in sources.values()}
+            states = {sources[topic]["state"] for topic in MOTOR_TOPICS}
             state = next(s for s in ("idle", "reconnecting", "invalid", "stale", "waiting", "online") if s in states)
             oldest = None
-            if len(self._samples) == len(TOPICS):
-                oldest = min(self._samples.values(), key=lambda item: item.received)
+            if all(topic in self._samples for topic in MOTOR_TOPICS):
+                oldest = min((self._samples[topic] for topic in MOTOR_TOPICS), key=lambda item: item.received)
             status = {"state": state, "sources": sources, "timestamp_source": "driver_receive",
                       "received_at_ms": oldest.received_at_ms if oldest else None,
                       "age_ms": round((now - oldest.received) * 1000) if oldest else None}

@@ -105,7 +105,7 @@ class TestMotorState(IsolatedAsyncioTestCase):
     async def feed(self, ws):
         for message in self.frames.values():
             await ws.send_json(message)
-        await until(lambda: self.card.payload()["state"] == "online")
+        await until(lambda: all(s["state"] == "online" for s in self.card.payload()["sources"].values()))
 
     async def test_on_demand_canvas_lifecycle_and_ros_publication(self):
         info = self.call("info")
@@ -131,7 +131,16 @@ class TestMotorState(IsolatedAsyncioTestCase):
         tick()
         data = json.loads(publisher.publish.call_args.args[0].data)
         assert data["state"] == "online"
-        assert data["head"][1]["name"] == "head_joint_2" and data["head"][1]["q"] == 0.2
+        grouped = self.call("read")["data"]
+        signals = {"position_rad": "q", "velocity_rad_s": "dq", "torque_nm": "tau",
+                   "gravity_torque_nm": "gravity_tau", "online": "online", "enabled": "enabled",
+                   "error": "error", "error_code": "error_code"}
+        rows = [row for group in GROUPS for row in grouped[group]]
+        expected = {f"motor_{i:02d}_{row['name']}_{signal}": row[field]
+                    for i, row in enumerate(rows) for signal, field in signals.items()}
+        assert {k: v for k, v in data.items() if k.startswith("motor_")} == expected
+        assert all(not isinstance(v, (list, dict)) for v in data.values())
+        assert data["source_joint_state_state"] == "online"
         timer.reset.assert_called_once()
         with self.assertRaises(ValueError):
             self.call("config", state_url="http://invalid.local/ws")
@@ -141,7 +150,8 @@ class TestMotorState(IsolatedAsyncioTestCase):
         await until(lambda: ws.closed)
         idle = json.loads(publisher.publish.call_args.args[0].data)
         assert idle["state"] == "idle"
-        assert_no_readings(idle)
+        assert all(idle[k] is None for k in expected)
+        assert_no_readings(self.call("read")["data"])
         publications = publisher.publish.call_count
         tick()
         assert publisher.publish.call_count == publications
@@ -155,8 +165,9 @@ class TestMotorState(IsolatedAsyncioTestCase):
         await self.feed(ws)
         data = self.call("read")["data"]
         assert all(s["state"] == "online" for s in data["sources"].values())
-        assert data["age_ms"] == max(s["age_ms"] for s in data["sources"].values())
-        assert data["received_at_ms"] == min(s["received_at_ms"] for s in data["sources"].values())
+        motor_sources = [data["sources"][topic] for topic in (JOINTS, SCOPE, SERVO)]
+        assert data["age_ms"] == max(s["age_ms"] for s in motor_sources)
+        assert data["received_at_ms"] == min(s["received_at_ms"] for s in motor_sources)
         assert data["all_online"] is True and data["all_enabled"] is False
         assert data["fault_count"] == data["hardware_fault_code"] == data["powered_mask"] == 0
         assert data["hardware_fault_message"] == "" and data["robot_mode"] == 5
@@ -228,8 +239,9 @@ class TestMotorState(IsolatedAsyncioTestCase):
                 await ws.send_json(broken)
                 await until(lambda: self.card.payload()["sources"][topic]["state"] == "invalid")
                 data = self.card.payload()
-                assert data[output] is None and data["state"] == "invalid"
-                assert data["received_at_ms"] is None and data["left_arm"][0]["q"] == 0.1
+                assert data[output] is None and data["left_arm"][0]["q"] == 0.1
+                assert data["state"] == ("invalid" if topic == SERVO else "online")
+                assert (data["received_at_ms"] is None) == (topic == SERVO)
                 await self.feed(ws)
 
     async def test_stale_topics_are_null_while_other_data_is_live(self):
@@ -250,6 +262,24 @@ class TestMotorState(IsolatedAsyncioTestCase):
         assert data["ethercat_all_op"] is None and data["ethercat_slave_count"] is None
         assert data["fault_count"] == 0 and data["hardware_fault_code"] == 0 and data["head"][0]["q"] == 0.1
         await self.feed(ws)
+
+    async def test_expired_inventory_does_not_age_fresh_motor_data(self):
+        ws = await self.start_card()
+        await self.feed(ws)
+        async def refresh_motors():
+            while self.card.payload()["sources"][ETHERCAT]["state"] != "stale":
+                for topic in (JOINTS, SCOPE, SERVO, HARDWARE, SYSTEM):
+                    await ws.send_json(self.frames[topic])
+                await asyncio.sleep(0.03)
+        await asyncio.wait_for(refresh_motors(), timeout=4)
+        tick = self.node.create_timer.call_args.args[1]
+        tick()
+        data = json.loads(self.node.create_publisher.return_value.publish.call_args.args[0].data)
+        assert data["state"] == "online" and data["age_ms"] < 400
+        assert data["source_hardware_ethercat_slaves_status_state"] == "stale"
+        assert data["source_hardware_ethercat_slaves_status_age_ms"] >= 400
+        assert data["ethercat_slave_count"] is None and data["ethercat_all_op"] is None
+        assert data["motor_19_head_joint_2_position_rad"] == 0.2
 
     async def test_disconnect_and_reconnect_start_with_empty_cache(self):
         ws = await self.start_card()

@@ -24,7 +24,9 @@
 
 ## 输出字段
 
-四个顶层数组 `left_arm`、`right_arm`、`waist`、`head` 分别含 7、7、4、2 个电机。每项的 `name` 为 URDF 关节名。离线时仍可用名称定位行。
+画布话题沿用 Adam 的 `motor_{idx:02d}_{关节名}_{物理量}` 标量字段。左臂编号 00–06，右臂 07–13，躯干 14–17，头部 18–19。例如，`motor_00_left_joint_1_position_rad` 是左臂第一轴的位置，`motor_19_head_joint_2_error_code` 是头部第二轴的故障码。日志按字段分行，「最新」视图每个字段占一格。
+
+MCP 的 `read` 返回四个部位数组 `left_arm`、`right_arm`、`waist`、`head`，数组元素包含 URDF 关节名 `name`。画布从同一快照取值，位置、速度、电机和重力力矩的后缀分别为 `position_rad`、`velocity_rad_s`、`torque_nm`、`gravity_torque_nm`，下表的四个伺服状态字段直接用作后缀。
 
 | 每轴字段 | 单位或含义 | iNex 数据源 |
 |---|---|---|
@@ -48,8 +50,8 @@ iNex 的这些话题没有电机温度、电流、电压。电机反馈力矩的
 
 ## 新鲜度
 
-`state` 表示遥测流状态。六路都有有效且新鲜的数据时为 `online`，即使电机未使能或存在故障也可读到实时数据。`idle` 表示停止，`reconnecting` 表示正在连接或断线重连，`waiting` 表示已连接并等待首批数据，`invalid` 表示话题帧格式无效，`stale` 表示已收到的话题超时。
+`state` 表示逐轴反馈的新鲜度。当 `joint/state`、`joint/scope`、`hardware/servo_status` 三路都新鲜时为 `online`。控制器、从站列表和系统状态各有自己的接收状态。现场一次 9 秒订阅中，从站列表的 10 帧均在首秒到达，其他五路各收到 90 帧。因此可以同时看到电机 `online`、从站列表 `stale`、从站数为 `null`。`idle` 表示停止，`reconnecting` 表示正在连接或断线重连，`waiting` 表示已连接并等待数据，`invalid` 表示帧格式无效，`stale` 表示样本超时。
 
 每个话题独立按单调时钟计龄，超时使用 `stale_timeout_s`（默认 1 秒）。无效帧或超时只清空依赖该话题的字段，新鲜话题继续提供数值。所有话题都停止提供有效帧时，Driver 会重连。断线、重新建立连接和停止都会清空整批缓存。来自新连接的数据逐路填充。
 
-`sources` 按 iNex 话题列出 `state`、`received_at_ms`（Driver 接收时的 Unix 毫秒）和 `age_ms`。顶层接收时间和年龄取当前连接中最早收到的那一路最新样本，用于判断整批数据的最大年龄。话题过期时仍可查看样本年龄。等待任一路首帧、帧格式无效、断线或停止时，顶层接收时间和年龄均为 `null`。`timestamp_ms` 是生成输出的时刻。iNex 没有提供源采样时间，各路采样独立。
+顶层 `received_at_ms`（Unix 毫秒）和 `age_ms` 取三路逐轴反馈中最老的最新样本。过期时仍可查看年龄。缺少任何一路逐轴样本、断线或停止时，两项均为 `null`。`timestamp_ms` 是生成输出的时刻。各源状态在 MCP `read` 的 `sources` 中按话题索引，画布使用标量字段，例如 `source_hardware_ethercat_slaves_status_state` 和 `source_joint_state_received_at_ms`。iNex 没有提供源采样时间，各路采样独立。

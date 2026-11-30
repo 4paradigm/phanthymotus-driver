@@ -10,6 +10,25 @@ from .feedback import GROUPS
 from .motor_feedback import ETHERCAT, HARDWARE, JOINTS, SCOPE, SERVO, SYSTEM, MotorFeedback
 
 
+def canvas_payload(snapshot):
+    """Publish Adam-style scalar signals while retaining grouped motor rows for MCP read."""
+    result = {key: value for key, value in snapshot.items() if key not in GROUPS and key != "sources"}
+    for topic, status in snapshot["sources"].items():
+        prefix = "source_" + topic.replace("/", "_")
+        for key in ("state", "received_at_ms", "age_ms", "error"):
+            result[f"{prefix}_{key}"] = status.get(key)
+    motors = (row for group in GROUPS for row in snapshot[group])
+    for idx, row in enumerate(motors):
+        prefix = f"motor_{idx:02d}_{row['name']}"
+        result[f"{prefix}_position_rad"] = row["q"]
+        result[f"{prefix}_velocity_rad_s"] = row["dq"]
+        result[f"{prefix}_torque_nm"] = row["tau"]
+        result[f"{prefix}_gravity_torque_nm"] = row["gravity_tau"]
+        for key in ("online", "enabled", "error", "error_code"):
+            result[f"{prefix}_{key}"] = row[key]
+    return result
+
+
 class HeliosMotorState:
     def __init__(self, config, namespace="rokae_helios", ros2=None):
         self._config = config
@@ -119,7 +138,7 @@ class HeliosMotorState:
     def _publish(self):
         if self._publisher is not None:
             msg = self._message_type()
-            msg.data = json.dumps(self.payload(), ensure_ascii=False, allow_nan=False)
+            msg.data = json.dumps(canvas_payload(self.payload()), ensure_ascii=False, allow_nan=False)
             self._publisher.publish(msg)
 
     def _publish_if_running(self):
