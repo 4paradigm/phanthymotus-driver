@@ -20,12 +20,17 @@ loco_relative_move:
   yaw_speed_deg_s: 25
   min_yaw_speed_deg_s: 10
   reverse_correction_speed_m_s: 0.08
-  # Completion contract
+  # Completion contract (acceptance band). Internally the controller aims at
+  # 2 cm / 1.5 deg so lag and coasting still land inside this band.
   position_tolerance_m: 0.08
   angle_tolerance_deg: 5
   settle_s: 0.5
   max_corrections: 2
   stop_confirm_timeout_s: 2.0
+  # Seconds of coasting predicted when deciding to stop near the goal
+  # (0 = off). Set on site from the stopping-distance test: roughly
+  # coast distance / speed at that moment.
+  stop_lead_s: 0.0
   # Loop / limits
   loop_hz: 20
   lease_s: 0.3

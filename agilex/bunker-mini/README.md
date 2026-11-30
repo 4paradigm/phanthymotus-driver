@@ -147,6 +147,14 @@ card re-checks the position and corrects at most twice. If the goal is still
 outside tolerance, the result is `error` with `safety_reason:
 position_residual` and the measured residual; it never reports a false
 `completed`. The card may back up at up to 0.08 m/s to correct an overshoot.
+
+Internally the controller aims at 2 cm / 1.5 degrees, so that lag, coasting
+and odometry noise still land inside the 8 cm / 5 degree acceptance band
+instead of on its edge. Near the goal it never commands less than the creep
+speed (`min_speed_m_s`), so it does not sit in the drive dead band. If it cannot
+reach the aim band within 1.5 s while already inside the acceptance band, it
+holds there. `stop_lead_s` (default 0, off) predicts how far the base coasts
+after the last command; set it on site from the stopping-distance test.
 The result includes `position_error_m`, `angle_error_deg`, `phase`, `target`,
 `iterations`, `stop_confirmed_by_feedback`, `safety_reason`,
 `odom_source: wheel_odometry`, `calibrated`, `wheel_track_m` and
@@ -197,7 +205,10 @@ Calibration, on flat indoor ground:
    within 1%; expect a value in 0.9-1.1.
 4. Turning dead band: command 5, 10, 15 and 20 deg/s and find the lowest rate
    that turns reliably; adjust `min_yaw_speed_deg_s`.
-5. Stopping distance: brake from 0.3 m/s; it should be under 3 cm.
+5. Stopping distance: brake from 0.3 m/s; it should be under 3 cm. Also time
+   how long the base keeps moving after a zero command at 0.08 m/s and at
+   10 deg/s, and use that as `stop_lead_s`. If the headings overshoot the
+   target by more than 1.5 degrees, increase it.
 
 Limitations:
 

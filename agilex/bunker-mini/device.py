@@ -58,6 +58,7 @@ RELATIVE_DEFAULTS = {
     "max_motion_s": 120.0,
     "stall_s": 10.0,
     "stop_confirm_timeout_s": 2.0,
+    "stop_lead_s": 0.0,
 }
 
 # BunkerCAN.target_status()["cancel_reason"] -> result safety_reason.
@@ -142,9 +143,13 @@ def _relative_settings(config: dict) -> dict:
 
     out = {"wheel_track_m": track, "distance_scale": scale}
     for key in RELATIVE_DEFAULTS:
-        if key in ("distance_scale", "max_corrections"):
+        if key in ("distance_scale", "max_corrections", "stop_lead_s"):
             continue
         out[key] = _positive(settings[key], key)
+    lead = _as_float(settings["stop_lead_s"])
+    if isinstance(settings["stop_lead_s"], str) or lead is None or not 0 <= lead <= 2.0:
+        raise ValueError(f"{RELATIVE_TOOL}.stop_lead_s must be a number in [0, 2]")
+    out["stop_lead_s"] = lead
     corrections = settings["max_corrections"]
     if isinstance(corrections, bool) or not isinstance(corrections, int) or corrections < 0:
         raise ValueError(f"{RELATIVE_TOOL}.max_corrections must be an integer >= 0")
@@ -671,6 +676,7 @@ class BunkerMiniDevice:
                 position_tolerance=settings["position_tolerance_m"],
                 angle_tolerance=math.radians(settings["angle_tolerance_deg"]),
                 settle_s=settings["settle_s"], stall_s=settings["stall_s"],
+                stop_lead_s=settings["stop_lead_s"],
                 max_corrections=settings["max_corrections"],
                 deadline=now + settings["max_motion_s"])
             safety.check(pose, now)

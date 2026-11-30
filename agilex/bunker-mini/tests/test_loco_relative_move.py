@@ -221,28 +221,52 @@ class SafetyTests(unittest.TestCase):
 
 
 class Sim:
-    """Perfect differential robot; no slip, no lag. For controller tests only."""
+    """Differential robot for controller tests.
 
-    def __init__(self):
+    Default is ideal (no slip, no lag). ``tau`` adds a first-order velocity
+    lag and the dead bands drop small commands, as a heavy tracked base does.
+    """
+
+    def __init__(self, tau: float = 0.0, lin_deadband: float = 0.0,
+                 yaw_deadband: float = 0.0):
         self.x = 0.0
         self.y = 0.0
         self.yaw = 0.0
         self.speed = 0.0
         self.yaw_rate = 0.0
+        self.vx = 0.0
         self.stamp = 0.0
+        self.tau = tau
+        self.lin_deadband = lin_deadband
+        self.yaw_deadband = yaw_deadband
 
     def pose(self) -> dict:
-        return pose(self.x, self.y, self.yaw, stamp=self.stamp,
-                    speed=self.speed, yaw_rate=self.yaw_rate)
+        result = pose(self.x, self.y, self.yaw, stamp=self.stamp,
+                      speed=self.speed, yaw_rate=self.yaw_rate)
+        result["vx"] = self.vx
+        return result
 
     def apply(self, vx: float, vyaw: float, dt: float = 0.05) -> None:
+        if abs(vx) < self.lin_deadband:
+            vx = 0.0
+        if abs(vyaw) < self.yaw_deadband:
+            vyaw = 0.0
+        if self.tau > 0:
+            k = min(1.0, dt / self.tau)
+            vx = self.vx + (vx - self.vx) * k
+            vyaw = self.yaw_rate + (vyaw - self.yaw_rate) * k
         mid = self.yaw + vyaw * dt / 2.0
         self.x += vx * dt * math.cos(mid)
         self.y += vx * dt * math.sin(mid)
         self.yaw += vyaw * dt
+        self.vx = vx
         self.speed = abs(vx)
         self.yaw_rate = vyaw
         self.stamp += dt
+
+    def coast(self, seconds: float = 1.5) -> None:
+        for _ in range(int(seconds / 0.05)):
+            self.apply(0.0, 0.0)
 
 
 def run(controller: BunkerRelativeController, sim: Sim,
@@ -256,11 +280,24 @@ def run(controller: BunkerRelativeController, sim: Sim,
 
 
 def make_controller(sim: Sim, x: float, angle_deg: float,
-                    *, sign: int = 1) -> BunkerRelativeController:
+                    *, sign: int = 1, **kwargs) -> BunkerRelativeController:
     return BunkerRelativeController(
         sim.pose(), x, math.radians(angle_deg) * sign,
-        0.3, 0.08, math.radians(25.0), math.radians(10.0), sim.stamp,
+        0.3, 0.08, math.radians(25.0), math.radians(10.0), sim.stamp, **kwargs,
     )
+
+
+def final_error(controller: BunkerRelativeController, sim: Sim) -> tuple[float, float]:
+    """Ground-truth error after the plant has coasted to rest."""
+    sim.coast()
+    position = math.hypot(controller.target_x - sim.x, controller.target_y - sim.y)
+    angle = abs(math.degrees(wrap(controller.target_yaw - sim.yaw)))
+    return position, angle
+
+
+# Aim band is 2 cm / 1.5 deg; allow a little discretization slack.
+AIM_POS = 0.025
+AIM_DEG = 2.0
 
 
 class ControllerTests(unittest.TestCase):
@@ -355,6 +392,102 @@ class ControllerTests(unittest.TestCase):
         # Budget (2) exhausted: report the residual instead of claiming success.
         with self.assertRaises(PositionResidual):
             controller.reopen(pose(0.2, 0.0, math.radians(90)), 4.0)
+
+
+GOALS = [(0.5, 0), (1.0, 0), (2.0, 0), (0.0, 30), (0.0, 90), (0.5, 90), (0.0, 180)]
+
+
+class ConvergenceTests(unittest.TestCase):
+    """The final error must sit well inside 8 cm / 5 deg, not on its edge."""
+
+    @staticmethod
+    def run_like_device(controller, sim):
+        """Mirror device._run_relative: run, stop and coast, re-check."""
+        while True:
+            run(controller, sim)
+            sim.coast()
+            if not controller.reopen(sim.pose(), sim.stamp):
+                return
+
+    def check(self, sim_kwargs, controller_kwargs=None, pos_max=AIM_POS, deg_max=AIM_DEG):
+        corrections = 0
+        for x, angle in GOALS:
+            for sign in (1, -1):
+                with self.subTest(x=x, angle=angle, sign=sign):
+                    sim = Sim(**sim_kwargs)
+                    controller = make_controller(sim, x, angle, sign=sign,
+                                                 **(controller_kwargs or {}))
+                    self.run_like_device(controller, sim)
+                    position, heading = final_error(controller, sim)
+                    self.assertLessEqual(position, pos_max)
+                    self.assertLessEqual(heading, deg_max)
+                    corrections += controller.corrections
+        return corrections
+
+    def test_ideal_plant_lands_in_aim_band(self):
+        self.assertEqual(self.check({}), 0)
+
+    def test_lag_and_dead_band_land_in_aim_band(self):
+        self.assertEqual(
+            self.check({"tau": 0.3, "lin_deadband": 0.04, "yaw_deadband": math.radians(8)}), 0)
+
+    def test_heavy_lag_needs_stop_lead_to_reach_aim_band(self):
+        heavy = {"tau": 0.5, "lin_deadband": 0.07, "yaw_deadband": math.radians(9.5)}
+        # Without prediction the heading coasts past 5 deg; the post-stop
+        # re-check catches it, at the cost of correction cycles.
+        self.assertGreater(self.check(heavy, pos_max=0.08, deg_max=5.0), 0)
+        # A calibrated stop_lead_s lands in the aim band first time.
+        self.assertEqual(self.check(heavy, {"stop_lead_s": 0.5}), 0)
+
+    def test_dead_band_above_min_speed_is_reported_as_stalled(self):
+        # Commands below 0.09 m/s are swallowed but creep speed is 0.08: the
+        # base cannot close the last 11 cm. Report it, never claim success.
+        sim = Sim(lin_deadband=0.09)
+        controller = make_controller(sim, 0.5, 0.0)
+        with self.assertRaises(ControllerStalled):
+            run(controller, sim)
+
+    def test_holds_inside_tolerance_when_aim_band_is_unreachable(self):
+        # Stuck 5 cm short (inside 8 cm, outside the 2 cm aim band): after
+        # creep_s the controller holds, settles and moves on to rotate.
+        sim = Sim()
+        controller = make_controller(sim, 1.0, 90.0)
+        stuck = pose(0.95, 0.0, 0.0)
+        t = 0.0
+        while controller.phase == "translate":
+            stuck["odom_stamp"] = t
+            vx, _, _ = controller.step(stuck, t)
+            t += 0.05
+            self.assertLess(t, controller.creep_s + controller.settle_s + 0.5)
+        self.assertEqual(controller.phase, "rotate")
+        self.assertGreaterEqual(t, controller.creep_s)
+
+    def test_hold_is_released_if_error_leaves_tolerance(self):
+        sim = Sim()
+        controller = make_controller(sim, 1.0, 0.0)
+        near = pose(0.99, 0.0, 0.0, stamp=1.0)
+        controller.step(near, 1.0)
+        self.assertTrue(controller.holding)
+        far = pose(0.85, 0.0, 0.0, stamp=1.05, speed=0.1)
+        vx, _, done = controller.step(far, 1.05)
+        self.assertFalse(controller.holding)
+        self.assertGreater(vx, 0.0)
+        self.assertFalse(done)
+
+    def test_creep_floor_inside_tolerance(self):
+        sim = Sim()
+        controller = make_controller(sim, 1.0, 0.0)
+        # 5 cm short: proportional term alone (0.04 m/s) would sit in the dead
+        # band; the command is floored at the creep speed.
+        vx, _, _ = controller.step(pose(0.95, 0.0, 0.0, stamp=1.0), 1.0)
+        self.assertAlmostEqual(vx, 0.08)
+
+    def test_invalid_aim_settings(self):
+        sim = Sim()
+        for kwargs in ({"aim_position": 0.1}, {"aim_angle": math.radians(6)},
+                       {"aim_position": 0.0}, {"creep_s": 0.0}, {"stop_lead_s": -0.1}):
+            with self.subTest(**kwargs), self.assertRaises(ValueError):
+                make_controller(sim, 1.0, 0.0, **kwargs)
 
 
 if __name__ == "__main__":

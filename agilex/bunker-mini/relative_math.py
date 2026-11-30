@@ -374,6 +374,13 @@ class BunkerRelativeController:
     STOP_YAW_RATE = 0.05
     STALL_SECONDS = 10.0
     MAX_CORRECTIONS = 2
+    # The controller aims well inside the acceptance band so that lag, coast
+    # and measurement noise still land inside it. If it cannot reach the aim
+    # band (drive dead band, hunting) but is already inside the acceptance
+    # band, it holds after CREEP_SECONDS without progress.
+    AIM_POSITION = 0.02
+    AIM_ANGLE = math.radians(1.5)
+    CREEP_SECONDS = 1.5
 
     def __init__(self, initial: dict, x: float, angle_rad: float,
                  speed: float, min_speed: float,
@@ -382,6 +389,10 @@ class BunkerRelativeController:
                  *, reverse_speed: float = 0.08,
                  position_tolerance: float | None = None,
                  angle_tolerance: float | None = None,
+                 aim_position: float | None = None,
+                 aim_angle: float | None = None,
+                 creep_s: float | None = None,
+                 stop_lead_s: float = 0.0,
                  settle_s: float | None = None,
                  stall_s: float | None = None,
                  max_corrections: int | None = None,
@@ -415,6 +426,27 @@ class BunkerRelativeController:
         self.angle_tolerance = _finite(
             self.ANGLE_TOLERANCE if angle_tolerance is None else angle_tolerance,
             "angle_tolerance")
+        self.aim_position = _finite(
+            self.AIM_POSITION if aim_position is None else aim_position, "aim_position")
+        self.aim_angle = _finite(
+            self.AIM_ANGLE if aim_angle is None else aim_angle, "aim_angle")
+        if not 0 < self.aim_position <= self.position_tolerance:
+            raise ValueError("aim_position must be in (0, position_tolerance]")
+        if not 0 < self.aim_angle <= self.angle_tolerance:
+            raise ValueError("aim_angle must be in (0, angle_tolerance]")
+        self.creep_s = _finite(
+            self.CREEP_SECONDS if creep_s is None else creep_s, "creep_s")
+        if self.creep_s <= 0:
+            raise ValueError("creep_s must be > 0")
+        # Coast after the last command: the aim check uses the error predicted
+        # after stop_lead_s at the current measured rate (calibrated on site
+        # from the stopping-distance test; 0 disables the prediction).
+        self.stop_lead_s = _finite(stop_lead_s, "stop_lead_s")
+        if not 0 <= self.stop_lead_s <= 2.0:
+            raise ValueError("stop_lead_s must be in [0, 2]")
+        # Lowest commanded speed near the goal, so the base never sits in its
+        # drive dead band with a small proportional command.
+        self.creep_speed = min(self.min_speed, self.reverse_speed)
         self.settle_s = _finite(
             self.SETTLE_SECONDS if settle_s is None else settle_s, "settle_s")
         self.stall_s = _finite(
@@ -436,6 +468,8 @@ class BunkerRelativeController:
 
         self.corrections = 0
         self.settle_since = None
+        self.holding = False
+        self.inside_since = None
         self.best = float("inf")
         self.progress_time = now
         self.error = {
@@ -501,7 +535,13 @@ class BunkerRelativeController:
 
         if self.phase == "translate":
             self._progress(distance, now)
-            if distance <= self.position_tolerance:
+            # Driving along the heading can only remove the forward error; a
+            # small lateral offset inside the tolerance is accepted as is.
+            rate = pose.get("vx", 0.0) * math.cos(wrap(pose["yaw"] - self.yaw0))
+            fwd_after_coast = e_fwd - rate * self.stop_lead_s
+            if self._goal_reached(distance <= self.position_tolerance,
+                                  distance <= self.position_tolerance
+                                  and abs(fwd_after_coast) <= self.aim_position, now):
                 if self._settled(pose, now):
                     self._transition("rotate", now)
                 return 0.0, 0.0, False
@@ -512,7 +552,9 @@ class BunkerRelativeController:
 
         if self.phase == "rotate":
             self._progress(abs(ea), now)
-            if abs(ea) <= self.angle_tolerance:
+            ea_after_coast = ea - pose["yaw_rate"] * self.stop_lead_s
+            if self._goal_reached(abs(ea) <= self.angle_tolerance,
+                                  abs(ea_after_coast) <= self.aim_angle, now):
                 if self._settled(pose, now):
                     if distance > self.position_tolerance:
                         if self.corrections < self.max_corrections:
@@ -570,7 +612,8 @@ class BunkerRelativeController:
 
         if (e_fwd < -0.02 and abs(e_lat) <= 0.05
                 and abs(psi) <= math.radians(30)):
-            vx = clamp(0.8 * e_fwd, -self.reverse_speed, 0.0)
+            # Overshoot along the starting heading: back up slowly, no U-turn.
+            vx = -self._creep(-e_fwd, self.reverse_speed)
             vyaw = clamp(1.2 * wrap(-psi), -self.yaw_speed, self.yaw_speed)
             return vx, vyaw
 
@@ -578,14 +621,43 @@ class BunkerRelativeController:
             if abs(heading_error) > math.radians(60):
                 vx = 0.0
             else:
-                vx = clamp(0.8 * distance, 0.0, self.speed) * max(
+                vx = self._creep(distance, self.speed) * max(
                     0.0, math.cos(heading_error))
             vyaw = self._steer(heading_error)
             return vx, vyaw
 
-        vx = clamp(0.8 * e_fwd, -self.reverse_speed, 0.08)
+        # Inside the acceptance band: creep along the starting heading toward
+        # the aim band, never below the creep speed (drive dead band).
+        if abs(e_fwd) <= self.aim_position:
+            vx = 0.0
+        elif e_fwd > 0:
+            vx = self._creep(e_fwd, self.min_speed)
+        else:
+            vx = -self._creep(-e_fwd, self.reverse_speed)
         vyaw = clamp(1.2 * wrap(-psi), -self.yaw_speed, self.yaw_speed)
         return vx, vyaw
+
+    def _creep(self, error: float, cap: float) -> float:
+        """Proportional speed for a positive error, floored at creep speed."""
+        return clamp(0.8 * error, self.creep_speed, cap)
+
+    def _goal_reached(self, in_tolerance: bool, in_aim: bool, now: float) -> bool:
+        """Stop commanding once in the aim band, or after creep_s in tolerance.
+
+        The hold is released if the error leaves the acceptance band again
+        (e.g. coasting), so the phase never settles outside tolerance.
+        """
+        if not in_tolerance:
+            self.holding = False
+            self.inside_since = None
+            return False
+        if in_aim:
+            self.holding = True
+        if self.inside_since is None:
+            self.inside_since = now
+        if now - self.inside_since >= self.creep_s:
+            self.holding = True
+        return self.holding
 
     def _steer(self, error: float) -> float:
         if abs(error) <= math.radians(2):
@@ -618,6 +690,8 @@ class BunkerRelativeController:
     def _transition(self, phase: str, now: float) -> None:
         self.phase = phase
         self.settle_since = None
+        self.holding = False
+        self.inside_since = None
         self.best = float("inf")
         self.progress_time = now
         self.error["phase"] = phase
