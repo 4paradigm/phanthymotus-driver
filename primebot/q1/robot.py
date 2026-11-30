@@ -18,7 +18,7 @@ def battery_state(msg):
     }
 
 
-def read_robot(domain, output, stopping):
+def read_robot(domain, output, stopping, commands=None):
     from common import logsafe
     logsafe.install(check_fd=False)
 
@@ -37,10 +37,31 @@ def read_robot(domain, output, stopping):
         lambda msg: output.send((time.monotonic(), battery_state(msg))),
         qos_profile_sensor_data,
     )
+    from rclpy.executors import SingleThreadedExecutor
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    motion = None
+    if commands is not None:
+        from motion import MotionController
+        motion = MotionController()
     try:
         while not stopping.is_set() and rclpy.ok():
-            rclpy.spin_once(node, timeout_sec=0.2)
+            executor.spin_once(timeout_sec=0.02 if motion else 0.2)
+            if motion and commands.poll():
+                try:
+                    request_id, expiry, action, args = commands.recv()
+                except EOFError:
+                    break
+                if time.monotonic() > expiry:
+                    reply = {"error": "移动卡请求已超时"}
+                else:
+                    reply = motion.handle(action, args)
+                commands.send((request_id, reply))
     finally:
+        if motion:
+            motion.close()
+            commands.close()
+        executor.shutdown()
         output.close()
         node.destroy_node()
         rclpy.try_shutdown()

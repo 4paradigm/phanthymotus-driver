@@ -16,6 +16,21 @@
 
 `info` 返回卡片状态、输出话题与最近读数。driver 默认持续发布电池数据，Motus 的系统动作 `stop` 和 `start` 可以暂停和恢复发布。`battery.state` 为 `waiting` 表示等待首个样本，`live` 表示样本在 5 秒以内，`stale` 表示最后读数已过期。`age_s` 给出样本年龄。 已保存的旧画布需要将 `status` 卡换成 `battery`，并将下游连接指向 `/primebot_q1/battery`。
 
+## 移动控制 `loco`
+
+在画布的 `loco` 卡片内选择动作，点击卡片底部的 **执行**。先选 **进入行走模式**，再选 **查看移动状态**，确认返回 `ready`。选择 **定时移动** 时，卡内展开前进速度、左移速度、左转角速度和持续时间。例如填 `vx=0.25`、`duration=1`，其余两轴留空，即向前发送一秒速度指令。提前停车时选择 **停止本卡移动** 并点击 **执行**。每次调用的回执显示在卡片下方。
+
+![Q1 定时移动卡内表单](docs/loco-canvas.png)
+
+| 画布 / MCP 动作 | 行为 |
+| --- | --- |
+| `enter_walk` | 调用启元 SDK 的模式切换器，按当前姿态进入 `BIPED_WALK_RUN`。 |
+| `move(vx, vy, vyaw, duration)` | 确认当前行走模式为 `RUNNING` 后，按机身坐标以 50 Hz 发布速度。正值分别为前进、左移和左转。 |
+| `stop_move`、系统 `stop` | 取消本卡待发或正在发布的速度指令。已取得输入源时发送零速并释放输入源。 |
+| `status`、系统 `info` | 读取本卡任务状态。`enter_walk` 和 `move` 异步返回。编排时等待 `busy=false` 并检查 `state`，失败原因在 `message`。 |
+
+移动的两个线速度范围均为 ±0.5 m/s，角速度范围为 ±1 rad/s。非零轴的速度绝对值至少为 0.2，持续时间为 0.1–5 秒。定时结束后 `completed` 表示零速已发送、输入源已释放。真机验收与控制边界见[移动控制验证事项](移动控制验证事项.md)。
+
 ## ARM64 Docker 部署
 
 Apple 芯片 Mac 和 Linux ARM64（Jetson／板载机）使用同一套 Ubuntu 22.04 / ROS 2 Humble 驱动镜像。先启动同一台部署主机上的 Motus Core，并接通 Q1 的机器人网段。主机需要 Python 3、Docker 和 Docker Compose v2。在驱动仓库根目录运行：
@@ -32,7 +47,7 @@ python3 primebot/q1/deploy/q1.py stop
 - **Apple 芯片 Mac**使用 Docker Desktop。启动命令同时管理宿主机的 DDS 转发、容器内的 UDP 转发和 driver。见 [Mac 有线联调说明](tests/mac/README.md)。
 - **Linux ARM64** 上，Core 和 Q1 driver 都使用主机网络，driver 直接通过 Q1 网段读取厂商 DDS。脚本默认读取主机的 `/opt/phanthy-motus/dds-local.xml`，并连接 `https://localhost:15678`。若本机 Core 使用 HTTP 或 XML 在其他位置，可运行 `start --core-url http://127.0.0.1:15678 --core-dds /实际路径/dds-local.xml`。团队的 Linux 部署流程也可继续使用原有 [部署配置](deploy/service.yml)。
 
-镜像编译启元 SDK 提交 `618d995d4362f981ab5945624f8be9343c2cb68b` 的 `aimdk_msgs` 包。构建从[启元开发者社区](https://dev.primebot.com/download)下载官方 v1.1.8.0 SDK，校验 ZIP 的 SHA-256，仅将 `aimdk_msgs` 放进编译工作空间。相同 ZIP 的镜像地址可用构建参数 `Q1_SDK_URL` 指定。colcon 和 rosidl 生成消息接口，`nav_msgs`、`sensor_msgs` 是厂商包声明的消息依赖，Fast DDS 和 PyYAML 分别用于通信与加载驱动配置。机器人读取进程在域 0 使用厂商 DDS 配置，Motus 侧在域 42 使用 Core 的 DDS 配置。Core 通过 `http://localhost:15748/mcp` 访问驱动。驱动沿用 X2 的 Motus 公共运行时。[启元消息源码](https://github.com/PrimebotTech/primebot-q1-sdk/tree/618d995d4362f981ab5945624f8be9343c2cb68b/aimdk_msgs) · [X2 驱动](../../agibot/AimDK_X2/main.py)
+镜像编译启元 SDK 提交 `618d995d4362f981ab5945624f8be9343c2cb68b` 的 `aimdk_msgs` 包。构建从[启元开发者社区](https://dev.primebot.com/download)下载官方 v1.1.8.0 SDK，校验 ZIP 的 SHA-256，编译 `aimdk_msgs` 并安装同版 SDK 的 `mc_action_switcher.py`。相同 ZIP 的镜像地址可用构建参数 `Q1_SDK_URL` 指定。colcon 和 rosidl 生成消息接口，`nav_msgs`、`sensor_msgs` 是厂商包声明的消息依赖，Fast DDS 和 PyYAML 分别用于通信与加载驱动配置。机器人读取进程在域 0 使用厂商 DDS 配置，Motus 侧在域 42 使用 Core 的 DDS 配置。Core 通过 `http://localhost:15748/mcp` 访问驱动。驱动沿用 X2 的 Motus 公共运行时。[启元消息源码](https://github.com/PrimebotTech/primebot-q1-sdk/tree/618d995d4362f981ab5945624f8be9343c2cb68b/aimdk_msgs) · [X2 驱动](../../agibot/AimDK_X2/main.py)
 
 在已接入 Q1 的 Linux ROS 环境加载启元工作空间后，可用下列命令核对原始 BMS 消息。
 

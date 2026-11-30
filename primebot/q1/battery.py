@@ -14,7 +14,7 @@ from robot import read_robot
 class BatteryCard:
     PREFIX = "battery"
 
-    def __init__(self, namespace, ros, robot_domain):
+    def __init__(self, namespace, ros, robot_domain, commands=None):
         self.topic = f"/{namespace}/{self.PREFIX}"
         self.output = [{"topic": self.topic, "format": "data/json"}]
         self.node = Node("primebot_q1_battery", context=ros.ctx_core)
@@ -27,7 +27,7 @@ class BatteryCard:
         ctx = multiprocessing.get_context("spawn")
         self.receiver, self.sender = ctx.Pipe(duplex=False)
         self.stopping = ctx.Event()
-        self.reader = ctx.Process(target=read_robot, args=(robot_domain, self.sender, self.stopping))
+        self.reader = ctx.Process(target=read_robot, args=(robot_domain, self.sender, self.stopping, commands))
         self.timer = None
 
     def get_tool(self):
