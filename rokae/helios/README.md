@@ -1,14 +1,17 @@
 # ROKAE Helios-2.1 状态卡片
 
-通过现有 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态。两张传感器卡可独立开始、停止，不提供运动、使能、模式切换或充放电控制。
+通过现有 iNex 和底盘 WebSocket 读取 20 轴关节、电机诊断和双电池状态。三张传感器卡可独立开始、停止，不提供运动、使能、模式切换或充放电控制。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
 | `joints` | sensor | 关节骨架和逐轴状态，默认 10 Hz |
+| `motor_state` | sensor | 20 轴位置、速度、力矩与伺服诊断，以及控制器和 EtherCAT 状态，按需发布 5 Hz |
 | `battery` | sensor | 两块电池状态，默认 1 Hz |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
 
 ## 数据与单位
+
+画布启动 `motor_state` 后，可在 `/rokae_helios/state/motors`（`data/json`）查看双臂、躯干和头部的逐轴数据。顶层提供在线、使能、故障数及各数据源的接收时间和年龄。某个话题过期时，其字段变为 `null`，断线或停止时全部遥测字段变为 `null`。iNex 未提供电机温度、电流、电压。轴映射、字段单位和汇总口径见 [motor_state 接口文档](MOTOR_STATE_INTERFACE.md)。
 
 `joints` 只发布一条流 `/rokae_helios/state/joints`（`sensor/skeleton`）：每轴 `q`（rad）、`dq`（rad/s）、`motor_torque_nm`、`gravity_torque_nm`（Nm），按名称匹配 URDF；另含连接状态 `state` / `available`、`message`、数据年龄、接收时间和 `torque_status`。
 
@@ -73,7 +76,7 @@
 仓库根目录安装本 Driver 的 requirements 及 pytest 后执行：
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios*.py
 python scripts/check_service_yml.py rokae/helios
 ```
 
