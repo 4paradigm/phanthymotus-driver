@@ -1108,10 +1108,13 @@ class ControlledSpatialPlugin:
                 # A new confirmed stop fences those old releases, including
                 # after container restart. Other uncertain writes (map/mode)
                 # must retain their own reconciliation requirements.
-                boot_release_fenced = (self._preparation.get('owner') == 'boot_remote_ready'
-                                       and response.get('older_release_fenced') is True)
-                if uncertain and not boot_release_fenced:
+                release_fenced = ((self._preparation.get('owner') == 'boot_remote_ready'
+                                   or self._preparation.get('operation') == 'upper_handoff')
+                                  and response.get('older_release_fenced') is True)
+                if uncertain and not release_fenced:
                     raise RuntimeError('older_chassis_release_unresolved')
+                self.store.state('last_preparation_stop',{'at':time.time(),
+                    'preparation':self._preparation,'result':response})
                 self._preparation = None
                 self._persist()
             if self._task is None and not self._uncertain:

@@ -299,6 +299,52 @@ class DriverContractTests(unittest.TestCase):
             self.assertEqual(len(results),1)
             self.bundle.tracker.cancel_all('test_done')
 
+    def test_leg_waits_for_background_remote_handoff_without_publishing_early(self):
+        result=[]
+        with self.bundle.tracker.lock:
+            token=self.bundle._new_transition('prepare_motion');token['tool']='remote_control'
+        thread=threading.Thread(target=lambda:result.append(self.call('leg','zero')))
+        thread.start();time.sleep(.06)
+        self.assertTrue(thread.is_alive())
+        self.assertFalse(any(p[0]=='/lb_leg_traj' for p in self.ros.published))
+        self.bundle._end_control(token);thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result[0]['state'],'executing')
+
+    def test_failed_background_handoff_preserves_enabled_joints_only_after_fenced_stop(self):
+        self.bundle._upper_route_key=None
+        self.ros.emit('/enable_vel_control_state',False)
+        def native(operation,**args):
+            if operation=='upper_handoff':
+                return {'success':False,'delivery_uncertain':True,'stage':'confirm_release_state'}
+            if operation=='soft_stop':
+                return {'success':True,'stationary':True,'software_estop':True,'older_release_fenced':True}
+            raise AssertionError(operation)
+        with patch.object(self.bundle.spatial.client,'native',side_effect=native):
+            with self.assertRaises(driver._ChassisHandoffHeld):
+                self.bundle.start_motion('base','remote_control',(3,),lambda:None,
+                    request_epoch=self.bundle._stop_epoch,notify=False)
+        self.assertTrue(self.bundle.state.confirmed_enable())
+        self.assertFalse(self.bundle.state.motion_blocked)
+        self.assertIsNone(self.bundle.spatial._preparation)
+        self.assertIsNone(self.bundle._transition)
+        self.assertFalse(any(service[0]=='/enable_control' and service[2]=={'data':False}
+                             for service in self.ros.sent_services))
+
+    def test_failed_background_handoff_with_unconfirmed_stop_keeps_full_pause(self):
+        self.bundle._upper_route_key=None
+        self.ros.emit('/enable_vel_control_state',False)
+        def native(operation,**args):
+            if operation=='upper_handoff':return {'success':False,'delivery_uncertain':True}
+            if operation=='soft_stop':return {'success':False}
+            raise AssertionError(operation)
+        with patch.object(self.bundle.spatial.client,'native',side_effect=native):
+            with self.assertRaises(RuntimeError):
+                self.bundle.start_motion('base','remote_control',(3,),lambda:None,
+                    request_epoch=self.bundle._stop_epoch,notify=False)
+        self.assertTrue(self.bundle.state.motion_blocked)
+        self.assertIsNotNone(self.bundle.spatial._preparation)
+
     def test_stop_while_waiting_for_chassis_start_never_replays_the_joint_request(self):
         targets, errors = [], []
         def motion():
@@ -1295,6 +1341,10 @@ class DriverContractTests(unittest.TestCase):
         self.assertTrue(wait_until(lambda: self.callbacks, 1.3))
         self.assertEqual(self.callbacks[0][2], "completed")
         self.assertEqual(self.callbacks[0][3]["stop_delay_s"], 1.0)
+        velocities=[message[2]['linear']['x'] for message in self.ros.published if message[0]=='/cmd_vel']
+        first_zero=next(i for i,value in enumerate(velocities) if value==0)
+        self.assertGreaterEqual(len(velocities[first_zero:]),10)
+        self.assertTrue(all(value==0 for value in velocities[first_zero:]))
 
     def test_base_busy_or_invalid_command_preserves_active_motion(self):
         velocity = self.call("base_drive", "move", vx=0.1, duration=1)

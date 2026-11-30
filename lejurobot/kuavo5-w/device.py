@@ -483,6 +483,10 @@ class _UncertainMotionSend(RuntimeError):
         self.channel, self.action_id = channel, action_id
 
 
+class _ChassisHandoffHeld(RuntimeError):
+    """Background handoff failed, with chassis held and joint control preserved."""
+
+
 class _KuavoPlugin:
     ALLOWED_MODES = (CARD_CONTROL_MODE,)
 
@@ -670,6 +674,10 @@ class _KuavoPlugin:
                         self.bundle.require_base_control(self.PREFIX)
                         if self.ros1.connection[1] != generation:
                             raise ConnectionError("connection changed during stopping")
+                        # Keep the explicit zero fresh until ownership is
+                        # released; a single frame falls back to MPC timeout
+                        # behaviour during most of this stop window.
+                        zero()
                         if time.monotonic() >= until:
                             self.tracker.finish(self.CHANNEL, aid, self.PREFIX, "completed", {
                                 "duration_s": duration, "completion_basis": "command_duration_and_vendor_watchdog",
@@ -1369,7 +1377,7 @@ class KuavoBundle:
 
     def start_motion(self, channel, tool, modes, publish, validate=None, request_epoch=None, notify=True):
         """One user action owns resume -> mode -> target, interruptible at each step."""
-        if channel == 'base' and tool != 'remote_control':
+        if tool != 'remote_control':
             deadline = time.monotonic()+CHASSIS_PREPARATION_WAIT_S
             while True:
                 with self.tracker.lock:
@@ -1570,6 +1578,26 @@ class KuavoBundle:
         except Exception as exc:
             if channel == 'base' and self.spatial._preparation is not None:
                 self.spatial.preparation_failed(exc)
+            if (tool == 'remote_control' and base_handoff_only
+                    and not preparation['resumed'] and not preparation['mode_changed']):
+                try:
+                    # A failed background chassis handoff need not disable
+                    # already-enabled joints. Fence its release and leave only
+                    # chassis velocity disabled, before preserving body control.
+                    self.confirm_control(token,'/enable_vel_control','std_srvs/SetBool',{'data':False},
+                                         'success','upper_velocity_enabled',False)
+                    self.spatial.cancel_remote()
+                    with self.tracker.lock:
+                        self._check_transition(token)
+                        if self.state.confirmed_enable() is not True:
+                            raise RuntimeError('joint_enable_changed_during_chassis_recovery')
+                        self._upper_route_key = None
+                        self.state.motion_blocked = False
+                    raise _ChassisHandoffHeld(str(exc)) from exc
+                except _ChassisHandoffHeld:
+                    raise
+                except Exception:
+                    pass  # An unconfirmed stop retains whole-body fallback.
             self.pause('automatic_control_preparation_failed', status='error', expected_transition=token)
             raise
         finally:

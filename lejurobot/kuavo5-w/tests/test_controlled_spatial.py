@@ -855,10 +855,14 @@ class SpatialTests(unittest.TestCase):
     def test_boot_preparation_fence_clears_only_after_new_confirmed_fenced_stop(self):
         original = self.client.native
         for owner, fenced, success in (('boot_remote_ready', True, True),
+                                       ('upper_handoff', True, True),
+                                       ('upper_handoff', False, False),
                                        ('boot_remote_ready', False, False),
                                        ('mode_transition', True, False)):
             with self.subTest(owner=owner, fenced=fenced):
                 self.plugin._preparation = {'delivery_uncertain': True, 'owner': owner}
+                if owner == 'upper_handoff':
+                    self.plugin._preparation['operation']='upper_handoff'
                 self.plugin._persist()
                 def native(operation, **args):
                     if operation == 'soft_stop':
