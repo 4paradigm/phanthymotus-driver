@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from urllib.parse import urlsplit
+from urllib.request import urlopen
 import uuid
 
 from common.vendor_runtime import action_schema, tool
@@ -37,6 +38,7 @@ class HeliosSpatialMap:
         self.cloud = SavedCloud(("https://" if endpoint.scheme == "wss" else "http://") + endpoint.netloc)
         self.selected_cloud = SavedCloud(self.cloud.origin)
         self.preview_cloud = SavedCloud(self.cloud.origin)
+        self._map_names = ()
         self.chassis = ChassisMapState(chassis_url)
         self.control = ControlledSpatial(config.get("spatial_db", "/var/lib/helios-spatial/tags.db"))
         self.voxels = {}
@@ -57,30 +59,42 @@ class HeliosSpatialMap:
 
     def get_tool(self):
         actions = {
-            "browse": ([], "选择地图"),
-            "list_maps": ([], "列出机载地图"),
-            "select_map": (["map_name"], "按名称预览地图"),
+            "select_map": (["map_name"], "选择地图"),
             "follow_current": ([], "跟随当前地图"),
-            "inspect": ([], "读取预览快照"),
+            "inspect": ([], "查看预览状态"),
+            "list_maps": ([], "刷新机载地图列表"),
             "read": ([], "读取底盘地图与定位"),
             "start": ([], "启动地图预览"),
             "stop": ([], "停止地图预览"),
             "info": ([], "查看卡片说明"),
         }
-        schema = action_schema(actions, {"map_name": {"type": "string", "description": "list_maps 返回的地图名"}})
+        names = self._map_names
+        field = {"type": "string", "title": "地图名称", "description": "选择要在监控页查看的机载地图"}
+        if names:
+            field["enum"] = list(names)
+        schema = action_schema(actions, {"map_name": field})
         schema["x-action-params"]["select_map"]["required"] = ["map_name"]
-        schema["properties"]["action"]["oneOf"] = [{"const": name, "title": title}
-                                                    for name, (_, title) in actions.items()]
-        schema["x-workbench"] = {"protocol": "motus.workbench/1", "entry": "browse", "title": "选择地图",
-                                 "actions": ["info", "stop", "list_maps", "select_map", "follow_current", "inspect"]}
+        schema["properties"]["action"].update(title="操作", description="选择地图操作",
+            oneOf=[{"const": name, "title": title} for name, (_, title) in actions.items()])
         definition = tool("spatial_map", "actuator",
-                          "选择已保存的三维地图或跟随当前地图。选图只改变预览；底盘定位和导航继续使用当前地图。",
+                          "在卡片内选择机载地图，在「监控」页查看点云。底盘定位和导航继续使用当前地图。",
                           schema, topic_out=self._topics)
         definition["preview_topic"] = self._topics[0]["topic"]
         return definition
 
     def get_tools(self):
         return [self.get_tool(), definition(self._control_topic)]
+
+    def _refresh_map_names(self):
+        # Populate the canvas selector even before the project starts the SDK.
+        try:
+            with urlopen(self.cloud.origin + "/tool/rob/getRunMaps", timeout=2) as response:
+                catalog = json.load(response)
+            if catalog["code"] == 200:
+                self._map_names = tuple(entry["name"] for entry in catalog["data"])
+        except (OSError, ValueError, KeyError, TypeError):
+            # Keep the last catalog during a chassis disconnect.
+            return
 
     def start(self):
         if self._ros2 is None or self._node is not None:
@@ -96,6 +110,8 @@ class HeliosSpatialMap:
             for key, topic in (("spatial_map", self._topics[0]), ("controlled_spatial", self._control_topic)):
                 self._map_publishers[key] = node.create_publisher(UInt8MultiArray, topic["topic"], qos)
             self._message, self._cloud_message = String, UInt8MultiArray
+            self._refresh_map_names()
+            node.create_timer(30.0, lambda: self.cloud.pool.submit(self._refresh_map_names))
             node.create_timer(1.0, self._tick)
             self._ros2.executor_core.add_node(node)
             self._node = node
@@ -266,17 +282,16 @@ class HeliosSpatialMap:
             self._map_publishers[key].publish(msg)
 
     def _preview(self, action, args):
-        if action == "browse":
-            page = Path(__file__).with_name("resource") / "map_picker.html"
-            return {"protocol": "motus.workbench/1", "html": page.read_text(encoding="utf-8")}
-        if action == "list_maps":
-            return self.command("list_maps")
+        if action in ("browse", "list_maps"):
+            result = self.command("list_maps")
+            self._map_names = tuple(result["maps"])
+            return {"提示": "在卡片内选择地图并执行。地图目录有变化时，请在驱动重新注册后刷新画布。", **result}
         if action == "select_map":
             name = args.get("map_name")
             if not isinstance(name, str) or not name.strip():
-                raise ValueError("map_name is required")
+                raise ValueError("请选择要预览的地图")
             if name not in self.command("list_maps")["maps"]:
-                raise ValueError("Unknown saved map")
+                raise ValueError("机载目录中没有这张地图，请刷新地图列表")
         with self._lock:
             if "spatial_map" not in self._users:
                 raise ValueError("地图预览卡已停止")
@@ -286,14 +301,17 @@ class HeliosSpatialMap:
                 self.preview_cloud.clear()
             active = self.payload()["map_name"]
             name, points, kind, error = self._display_cloud("spatial_map", active)
-            result = {"map_name": active, "display_map": name, "selected_map": self.preview_cloud.name, "map_format": kind,
-                      "cloud_points": len(points) // XYZ.size, "cloud_error": error}
-            if action == "inspect":
-                # The monitor gets the full XYZ frame. Bound only the workbench thumbnail.
-                stride = max(1, math.ceil(result["cloud_points"] / 6000)) * XYZ.size
-                sample = b"".join(points[i:i + XYZ.size] for i in range(0, len(points), stride))
-                result["xyz"] = base64.b64encode(sample).decode("ascii")
-            return result
+            count = len(points) // XYZ.size
+            if error:
+                message = f"读取地图「{name}」失败：{error}"
+            elif not name:
+                message = "正在等待底盘返回当前地图。"
+            elif kind is None:
+                message = f"正在读取「{name}」，点云就绪后会显示在「监控 → spatial_map」。"
+            else:
+                message = f"「{name}」共 {count:,} 点，可在「监控 → spatial_map」查看。"
+            return {"提示": message, "map_name": active, "display_map": name, "selected_map": self.preview_cloud.name,
+                    "map_format": kind, "cloud_points": count, "cloud_error": error}
 
     def _enable(self, key):
         with self._lock:

@@ -1,7 +1,7 @@
 """Contracts for the two SDK station classes and the Helios sensor lifecycle."""
 
 import asyncio
-import base64
+import io
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -82,7 +82,29 @@ def test_preview_action_schema_covers_all_actions():
     assert set(params) == set(schema["properties"]["action"]["enum"])
     assert params["select_map"]["params"] == params["select_map"]["required"] == ["map_name"]
     assert all(not spec["params"] for action, spec in params.items() if action != "select_map")
-    assert schema["x-workbench"]["entry"] == "browse"
+    assert "x-workbench" not in schema
+    action = schema["properties"]["action"]
+    assert action["enum"][0] == "select_map"
+    assert [item["const"] for item in action["oneOf"]] == action["enum"]
+    assert all(any("\u4e00" <= ch <= "\u9fff" for ch in item["title"]) for item in action["oneOf"])
+
+
+def test_canvas_map_choices_before_sdk_start(monkeypatch):
+    sensor = HeliosSpatialMap({})
+    fetch = Mock(side_effect=[io.BytesIO(b'{"code":200,"data":[{"name":"1"},{"name":"lab"}]}'),
+                              OSError("offline"), io.BytesIO(b'{"code":200,"data":[]}')])
+    monkeypatch.setattr("rokae.helios.spatial_map.urlopen", fetch)
+    def map_field():
+        return sensor.get_tool()["inputSchema"]["properties"]["map_name"]
+
+    sensor._refresh_map_names()
+    assert map_field()["enum"] == ["1", "lab"]
+    fetch.assert_called_once_with(sensor.cloud.origin + "/tool/rob/getRunMaps", timeout=2)
+    sensor._refresh_map_names()
+    assert map_field()["enum"] == ["1", "lab"]
+    sensor._refresh_map_names()
+    assert "enum" not in map_field()
+    assert sensor._process is None
 
 
 def test_worker_logs_and_full_station_snapshot_use_separate_pipes(tmp_path, monkeypatch, capfd):
@@ -268,13 +290,14 @@ def test_picker_previews_saved_map_without_switching_chassis(vmr_sensor, monkeyp
     sensor.command = Mock(return_value={"maps": list(maps)})
     assert preview("list_maps")["maps"] == ["lab", "1"]
     schema = preview("info")["inputSchema"]
-    assert preview(schema["x-workbench"]["entry"])["protocol"] == "motus.workbench/1"
-    with pytest.raises(ValueError, match="map_name is required"):
+    assert schema["properties"]["map_name"]["enum"] == ["lab", "1"]
+    with pytest.raises(ValueError, match="请选择"):
         preview("select_map")
     assert preview("select_map", map_name="1")["display_map"] == "1"
     wait_for(lambda: preview("inspect")["cloud_points"] == 1)
-    assert base64.b64decode(preview("inspect")["xyz"]) == saved_xyz
-    with pytest.raises(ValueError, match="Unknown saved map"):
+    snapshot = preview("inspect")
+    assert "监控" in snapshot["提示"] and "xyz" not in snapshot
+    with pytest.raises(ValueError, match="机载目录中没有"):
         preview("select_map", map_name="missing")
     assert preview("inspect")["selected_map"] == "1"
 
