@@ -419,6 +419,16 @@ def tracker_command(rospy, operation, request=None):
         from nav_msgs.msg import Odometry
         if response.success is False and getattr(response, 'response_code', None) == 100728850:
             raise RuntimeError('native_tracker_cancel_rejected_while_avoiding')
+        if response.success is False and getattr(response, 'response_code', None) == 100728837:
+            # Give an outstanding cancel its normal bounded settlement window
+            # before recovering; never restart just because it is processing.
+            try:
+                confirm_tracker_cancel(rospy, Odometry, message.request_id)
+                return
+            except RuntimeError as exc:
+                if str(exc) not in ('native_tracker_cancel_unconfirmed', 'native_tracker_cancel_queue_retained'):
+                    raise
+                raise RuntimeError('native_tracker_cancel_in_progress') from None
         confirm_tracker_cancel(rospy, Odometry, message.request_id)
         return
     # A repeated pause/resume can be rejected as already in that state. Do
@@ -555,10 +565,12 @@ def confirm_tracker_cancel(rospy, Odometry, request_id):
     confirm_software_stop(rospy, True)
     end = time.monotonic() + 4.
     count = 0
+    retained = 0
     while time.monotonic() < end:
         try:
             path = rospy.wait_for_message('/mpc_path_track/path_track_state', PathTrackState, timeout=1.)
         except rospy.ROSException:
+            count = retained = 0
             continue
         if (tracker_live_message(path) and path.last_request_id == request_id
                 and path.last_request_op.operation == 5 and path.num_edge_remain == 0
@@ -570,6 +582,14 @@ def confirm_tracker_cancel(rospy, Odometry, request_id):
                 return
         else:
             count = 0
+            if (tracker_live_message(path) and path.last_request_id == request_id
+                    and path.last_request_op.operation == 5
+                    and path.num_edge_remain > 0 and list(path.edges_remain)):
+                retained += 1
+            else:
+                retained = 0
+    if retained >= 2:
+        raise RuntimeError('native_tracker_cancel_queue_retained')
     raise RuntimeError('native_tracker_cancel_unconfirmed')
 
 
@@ -579,7 +599,9 @@ def cancel_tracker_held(rospy, request, producer_cancelled):
         tracker_command(rospy, 5, request)
         return
     except RuntimeError as exc:
-        if str(exc) != 'native_tracker_cancel_rejected_while_avoiding' or not producer_cancelled:
+        if str(exc) not in ('native_tracker_cancel_rejected_while_avoiding',
+                            'native_tracker_cancel_queue_retained',
+                            'native_tracker_cancel_in_progress') or not producer_cancelled:
             raise
     from nav_msgs.msg import Odometry
     import xmlrpc.client

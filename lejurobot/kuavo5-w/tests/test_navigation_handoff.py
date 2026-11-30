@@ -77,6 +77,13 @@ class TrackerFeedbackTests(unittest.TestCase):
         self.assertEqual(self.command.call_args.kwargs['request'].op.operation,5)
         confirmed.assert_called_once_with(self.ros,object,5)
 
+    def test_busy_cancel_gets_settlement_window_before_recovery_error(self):
+        self.response.success=False;self.response.response_code=100728837
+        with patch.object(self.module,'confirm_tracker_cancel',side_effect=RuntimeError('native_tracker_cancel_unconfirmed')) as settle:
+            with self.assertRaisesRegex(RuntimeError,'native_tracker_cancel_in_progress'):
+                self.module.tracker_command(self.ros,5)
+        settle.assert_called_once_with(self.ros,object,5)
+
     def test_empty_tracker_can_be_held_without_pause_acceptance(self):
         self.response.num_edge_remain = 0
         self.response.success = False
@@ -571,6 +578,19 @@ class TrackerMapInitializationTests(unittest.TestCase):
 
 
 class TrackerCancelProofTests(unittest.TestCase):
+    def test_correlated_nonempty_queue_is_distinct_from_lost_or_stale_confirmation(self):
+        module=helper()
+        path=types.SimpleNamespace(_connection_header={'callerid':'/lqr_path_track','latching':'0'},
+            last_request_id=42,last_request_op=types.SimpleNamespace(operation=5),num_edge_remain=1,edges_remain=[0])
+        ros=types.SimpleNamespace(wait_for_message=Mock(return_value=path),ROSException=TimeoutError)
+        with patch.dict(sys.modules,{'jaten_msgs.msg':types.SimpleNamespace(PathTrackState=object)}), \
+                patch.object(module,'confirm_software_stop'),patch.object(module,'confirm_stationary') as stationary:
+            for request_id,error in [(42,'cancel_queue_retained'),(41,'cancel_unconfirmed')]:
+                with patch.object(module.time,'monotonic',side_effect=itertools.count(0.,.5)):
+                    with self.assertRaisesRegex(RuntimeError,error):
+                        module.confirm_tracker_cancel(ros,object,request_id)
+            stationary.assert_not_called()
+
     def test_cancel_requires_its_own_empty_queue_and_held_stationary_chassis(self):
         module=helper()
         path=types.SimpleNamespace(_connection_header={'callerid':'/lqr_path_track','latching':'0'},
@@ -594,7 +614,8 @@ class AvoidanceCancelRecoveryTests(unittest.TestCase):
     def test_only_explicit_avoidance_rejection_after_producer_cancel_can_restart(self):
         module=helper();ros=object()
         for error,cancelled in [('native_tracker_cancel_unconfirmed',True),
-                ('native_tracker_cancel_rejected_while_avoiding',False)]:
+                ('native_tracker_cancel_rejected_while_avoiding',False),
+                ('native_tracker_cancel_queue_retained',False),('native_tracker_cancel_in_progress',False)]:
             with patch.object(module,'tracker_command',side_effect=RuntimeError(error)), \
                     patch.object(module,'tracker_process_identity') as identity:
                 with self.assertRaisesRegex(RuntimeError,error):module.cancel_tracker_held(ros,{},cancelled)
@@ -607,7 +628,7 @@ class AvoidanceCancelRecoveryTests(unittest.TestCase):
         master=types.SimpleNamespace(getSystemState=lambda:[[],[],[('/path_track_request_service',['/lqr_path_track'])]])
         with patch.dict(sys.modules,{'nav_msgs.msg':types.SimpleNamespace(Odometry=object),
                 'rosgraph':types.SimpleNamespace(Master=lambda *a:master)}), \
-                patch.object(module,'tracker_command',side_effect=[RuntimeError('native_tracker_cancel_rejected_while_avoiding'),None]) as command, \
+                patch.object(module,'tracker_command',side_effect=[RuntimeError('native_tracker_cancel_queue_retained'),None]) as command, \
                 patch.object(module,'confirm_software_stop') as held, \
                 patch.object(module,'confirm_stationary') as stationary, \
                 patch.object(module,'tracker_process_identity',side_effect=[('old',1),('new',2)]), \
