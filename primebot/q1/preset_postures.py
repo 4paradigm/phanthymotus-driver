@@ -7,6 +7,7 @@ reported as physical completion.
 import multiprocessing
 import threading
 import time
+from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 
@@ -269,6 +270,8 @@ class PresetPosturesCard:
         self._call_lock = threading.Lock()
         self._enabled = True
         self._active = None
+        self._active_request_id = None
+        self._request_thread = None
         self._last = None
         self._status = None
         self._status_stamp = None
@@ -284,13 +287,29 @@ class PresetPosturesCard:
                         for name, (_, label) in MOTIONS.items()})
         actions.update(reset=([], "复位上肢动画，或请求结束全身动作返回走跑模式；不是急停，可能被固件拒绝。"),
                        status=([], "刷新运控状态和上次请求，不运动。"))
-        schema = action_schema(actions, {})
+        movement_actions = [name for name in actions if name != "status"]
+        for name in movement_actions:
+            params, description = actions[name]
+            actions[name] = ([*params, "confirm"], description)
+        schema = action_schema(actions, {
+            "confirm": {"type": "boolean",
+                        "description": "每次运动须显式传入 true，确认现场姿态、活动空间及急停准备；不设默认值。"},
+        })
+        schema["x-is-dangerous"] = True
+        schema["allOf"] = [{
+            "if": {"properties": {"action": {"enum": movement_actions}}, "required": ["action"]},
+            "then": {"required": ["confirm"], "properties": {"confirm": {"const": True}}},
+        }]
+        # No x-completion: SDK request acceptance is not a terminal physical
+        # event. Long request processing uses a separate, pollable request_id.
         schema["properties"]["action"]["description"] = "；".join(
             f"{name}={label}" for name, (_, label) in {**BASIC_POSTURES, **PRESETS, **MOTIONS}.items()
         ) + "；reset=动作复位；status=状态查询"
         definition = tool(self.PREFIX, "actuator",
                           "启元 Q1 出厂动作：躺下、趴下、自主站起、折叠收储、挥手、比心及舞蹈等。"
-                          "各动作有独立姿态要求，开启画布不会运动。执行回执表示请求被接受，不代表动作完成。",
+                          "运动须显式 confirm=true，各动作有独立姿态要求，开启画布不会运动。请求立即返回 request_id，"
+                          "用 info/status 的 last_request 查询处理结果；不提供物理完成通知。"
+                          "执行回执表示请求被接受，不代表动作完成。",
                           schema)
         definition["topic_out"] = []
         return definition
@@ -348,6 +367,18 @@ class PresetPosturesCard:
             self._worker_started = time.monotonic()
         return self._worker
 
+    def _initialization_ready(self, receiver):
+        if self._worker_ready:
+            return True
+        if receiver.poll():
+            packet = receiver.recv()
+            if packet["event"] != "initialized":
+                raise RuntimeError(packet.get("data", {}).get("message", "DDS 初始化失败"))
+            self._worker_ready = True
+        elif time.monotonic() - self._worker_started > 60:
+            raise TimeoutError("DDS 初始化超时；本次未发送或排队任何动作")
+        return self._worker_ready
+
     def dispatch(self, action, args):
         # Core polls info frequently with a short timeout. It must never wait
         # for DDS discovery or spawn a process; status is an explicit query.
@@ -361,6 +392,7 @@ class PresetPosturesCard:
                         "connection_state": ("ready" if self._worker_ready else
                                              "initializing" if self._worker else "idle"),
                         "last_request": self._last,
+                        "active_request_id": self._active_request_id,
                         "message": "选择 status 刷新机身状态；卡片就绪不代表机器人已满足运动条件"}
         if action == "start":
             self.start()
@@ -370,32 +402,62 @@ class PresetPosturesCard:
             return {"state": "idle", "message": "已取消后续调度；已送达机器人的动作不保证停止，请使用官方急停"}
         if not isinstance(action, str) or action not in (*PRESETS, *MOTIONS, *BASIC_POSTURES, "reset", "status"):
             return None
+        if action != "status" and (not isinstance(args, dict) or args.get("confirm") is not True):
+            return {"state": "rejected", "code": "CONFIRM_REQUIRED", "action": action,
+                    "accepted": False, "execution_confirmed": False,
+                    "mode_request_sent": False, "motion_request_sent": False,
+                    "message": "本次运动需要显式传入布尔值 confirm=true；请先确认现场条件，未发送或排队动作"}
         action = "info" if action == "status" else action
         if not self._call_lock.acquire(blocking=False):
             return {"state": "busy", "message": "已有请求处理中；本次请求未排队"}
         progress = {"mode_request_sent": False, "motion_request_sent": False}
+        handed_off = False
         try:
             with self._state_lock:
                 if not self._enabled and action != "info":
                     return {"state": "idle", "message": "卡片已停止，请先启动画布"}
                 process, receiver, cancelled = self._connection()
-                if not self._worker_ready:
-                    if receiver.poll():
-                        packet = receiver.recv()
-                        if packet["event"] != "initialized":
-                            raise RuntimeError(packet.get("data", {}).get("message", "DDS 初始化失败"))
-                        self._worker_ready = True
-                    elif time.monotonic() - self._worker_started > 60:
-                        raise TimeoutError("DDS 初始化超时；本次未发送或排队任何动作")
-                    else:
-                        # ROS participant creation can exceed a request timeout
-                        # on the busy robot network. Never queue an action while
-                        # it initializes; the user must explicitly submit again.
-                        return {"state": "initializing", **progress,
-                                "execution_confirmed": False,
-                                "message": "正在建立机身连接；本次未发送或排队动作，请稍后重新执行"}
+                if not self._initialization_ready(receiver):
+                    # Initialization never queues a motion for later replay.
+                    return {"state": "initializing", **progress,
+                            "execution_confirmed": False,
+                            "message": "正在建立机身连接；本次未发送或排队动作，请稍后重新执行"}
                 cancelled.clear()
                 self._active = (cancelled, process)
+                if action != "info":
+                    request_id = f"q1_request_{uuid4().hex}"
+                    self._active_request_id = request_id
+                    self._request_thread = threading.Thread(
+                        target=self._run_async, args=(action, request_id, process, receiver, cancelled),
+                        name="q1_preset_request", daemon=True)
+                    # Reserve the call lock before returning. The worker owns
+                    # it through result storage; concurrent requests never queue.
+                    self._request_thread.start()
+                    handed_off = True
+                    return {"state": "request_processing", "request_id": request_id, "action": action,
+                            "request_finished": False, "execution_confirmed": False,
+                            "message": "正在处理请求；请通过 info/status 的 last_request 查询回执，"
+                                       "并以 status 的实时状态和现场观察确认下一动作条件；不会自动通知物理完成"}
+            return self._perform_request(action, process, receiver, cancelled)
+        except Exception as exc:
+            with self._state_lock:
+                self._dispose_worker()
+            return {"state": "error", "execution_confirmed": False,
+                    "message": str(exc), **progress}
+        finally:
+            if not handed_off:
+                self._finish_request()
+
+    def _perform_request(self, action, process, receiver, cancelled):
+        progress = {"mode_request_sent": False, "motion_request_sent": False}
+        try:
+            with self._state_lock:
+                # stop() may win after dispatch but before the async worker runs.
+                # Do not clear cancellation here or replay that stopped request.
+                if cancelled.is_set():
+                    return {"state": "cancelled", "accepted": False,
+                            "execution_confirmed": False, **progress,
+                            "message": "请求在发送前已取消"}
                 receiver.send((action, time.monotonic() + 22))
             deadline = time.monotonic() + 25
             while time.monotonic() < deadline:
@@ -410,23 +472,38 @@ class PresetPosturesCard:
                                 self._status = dict(result)
                                 self._status_stamp = time.monotonic()
                                 result["last_request"] = self._last
-                            else:
-                                self._last = dict(result)
                         return result
                 if not process.is_alive():
                     raise RuntimeError("动作请求进程退出，结果未确认")
             raise TimeoutError("动作请求超时；不自动重试")
-        except (OSError, EOFError, RuntimeError, TimeoutError) as exc:
-            self._dispose_worker()
+        except Exception as exc:
+            with self._state_lock:
+                self._dispose_worker()
             result = {"state": "unknown", "execution_confirmed": False,
                       "message": str(exc), **progress}
-            with self._state_lock:
-                if action != "info":
-                    self._last = dict(result)
             return result
+
+    def _run_async(self, action, request_id, process, receiver, cancelled):
+        result = {"state": "unknown", "message": "请求处理未获得结果"}
+        try:
+            result = self._perform_request(action, process, receiver, cancelled)
+        except Exception as exc:
+            result = {"state": "unknown", "message": str(exc)}
         finally:
-            with self._state_lock:
-                if self._active:
-                    self._active[0].set()
-                self._active = None
-            self._call_lock.release()
+            try:
+                result = {**result, "action": action, "request_id": request_id,
+                          "request_finished": True, "execution_confirmed": False}
+                # Store the RPC outcome for explicit polling. Never emit ACP
+                # completed/error/cancelled: each would clear a physical barrier.
+                with self._state_lock:
+                    self._last = dict(result)
+            finally:
+                self._finish_request()
+
+    def _finish_request(self):
+        with self._state_lock:
+            if self._active:
+                self._active[0].set()
+            self._active = None
+            self._active_request_id = None
+        self._call_lock.release()

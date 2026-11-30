@@ -23,6 +23,14 @@
 无需填写 SDK 动作编号或文件路径。卡片类型是 `actuator`，开启画布只准备卡片，
 不会自动使能电机、起身或播放动作。
 
+动作 schema 标注 `x-is-dangerous=true`。所有运动选项（含 `reset`）显示 `confirm` 参数，
+每次请求必须显式传入布尔值 `true`，例如 `{"action":"wave","confirm":true}`。
+该参数没有默认值；缺失、false、字符串或数字均返回 `CONFIRM_REQUIRED`，
+在连接工作进程、查询服务或排队动作之前拒绝。确认不会被驱动保存并沿用于下一次请求，
+也不会放宽既有姿态、运控、服务和并发检查；若画布保存了勾选值，每次执行前仍须重新核对现场。
+`status`、`info` 和只改变卡片生命周期的 `start/stop` 不要求确认，也不发送运动指令。
+旧画布／调用方需更新卡片定义并为运动请求提供此参数；只读状态查询接口保持不变。
+
 | 动作类别 | action（中文含义） |
 | --- | --- |
 | 基础姿态 | `lie_face_up` 仰面躺下（1010）、`lie_face_down` 趴下／俯卧（1009）、`stand_up` 自主站起（1007）、`store_default` 折叠收储（1001） |
@@ -62,7 +70,19 @@
 基础姿态回执包括 `target_action`、起始状态和任务编号；随后用 `status` 查询实时模式、朝向和
 `last_request`，物理完成由现场观察确认，不把到达某个模式或等待固定时长当作完成。
 
-`state=accepted` 和 `task_id` 表示厂商服务已接受请求，**不代表物理动作完成**。
+37 个动作／复位选项在连接就绪后，先返回 `state=request_processing`、唯一 `request_id`
+及 `request_finished=false`，后台继续查询、切换模式和提交所选请求，避免 MCP 同步等待
+最长 25 秒。通过立即返回缓存的 `info` 查看 `active_request_id`，处理结束后按编号匹配
+`last_request.request_id`，读取 `request_finished=true` 及接受／拒绝／未知／取消结果。
+`status` 仍为同步只读查询；尚未初始化、停用或繁忙时不生成请求编号，也不排队。
+
+`request_finished` 仅表示请求处理结束；最终 `state=accepted` 和 `task_id` 表示厂商服务
+已接受请求，**不代表物理动作完成**。所有结果保持 `execution_confirmed=false`。
+目前未接入可确认这些动作物理完成的终态信号，因此不声明 `x-completion`、不返回 ACP
+`action_id`，也不发送 `/api/acp/complete` 事件，避免把服务回执当作动作完成释放屏障。
+不能用请求处理结束来自动串联物理动作；下一动作仍须结合 `status` 实时状态与现场观察确认，
+每次实际提交仍重新检查运控条件。发送后的停止不声称机身已停止。
+
 没有使用定时等待伪造完成通知。服务错误同时检查 `header.code` 和 `state`，
 运动命令超时不重试；`unknown` 表示可能已发送命令但结果未确认。
 ROS 客户端由隔离进程复用，首次服务发现最多等待 8 秒并等待连接匹配。
@@ -88,6 +108,7 @@ Core 自动轮询的系统动作 `info` 立即返回缓存及其年龄，不反�
 
 ```bash
 PYTHONPATH=. python3 -m unittest discover -s primebot/q1/tests -p test_preset_postures.py -v
+python3 primebot/q1/tests/test_preset_requests.py -v
 ```
 
 在已加载 `/opt/ros/humble/setup.bash` 和 `/q1_ws/install/setup.bash` 的 ARM64
