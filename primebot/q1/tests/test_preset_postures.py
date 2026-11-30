@@ -28,7 +28,9 @@ class FakeRobot:
     def query(self):
         self.check()
         return {"value": self.mode, "status": self.status, "switch_ready": self.ready,
-                "source": "sdk_rpc", "description": "mode"}
+                "source": "sdk_rpc", "description": "mode", "native_fresh": True,
+                "state_consistent": True, "telemetry_age_s": 0,
+                "is_fallen": False, "is_lifted": False, "is_moving": False}
 
     def services(self):
         return {"GetMcAction": True}

@@ -5,6 +5,7 @@ driver/canvas never sends a motion command. A service acknowledgement is not
 reported as physical completion.
 """
 import multiprocessing
+import queue
 import threading
 import time
 
@@ -89,13 +90,45 @@ class PresetController:
         return None
 
     @staticmethod
-    def _stable(info):
-        if info.get("state_consistent") is False:
-            raise ValueError("查询与实时运控状态不一致，可能正在切换；未发送后续动作")
+    def _stable(info, *, require_rpc=True, allow_fallen=False):
+        age = info.get("telemetry_age_s")
+        if (info.get("native_fresh") is not True or age is None or not 0 <= age <= .5
+                or info.get("state_consistent") is False
+                or (require_rpc and info.get("state_consistent") is not True)):
+            raise ValueError("缺少新鲜且一致的实时运控数据，不能授权动作")
         if info["status"] != 100 or not info["switch_ready"]:
             raise ValueError("运控正在切换或尚未就绪，未发送动作")
-        if info.get("is_fallen") or info.get("is_lifted"):
-            raise ValueError("运控报告摔倒或被提起，未发送动作")
+        flags = ("is_lifted", "is_moving") if allow_fallen else ("is_fallen", "is_lifted", "is_moving")
+        if any(info.get(key) is not False for key in flags):
+            raise ValueError("运控报告倒地、被提起、移动中或对应状态未知，未发送动作")
+
+    @classmethod
+    def _standing_guard(cls, info, posture, *, require_rpc=True):
+        cls._stable(info, require_rpc=require_rpc)
+        if info["value"] not in STANDING_MODES:
+            raise ValueError("当前模式不支持站立互动／舞蹈，请先通过官方方式调整")
+        if (posture.get("upright") is not True or posture.get("age_s") is None
+                or not 0 <= posture["age_s"] <= .5):
+            raise ValueError("姿态数据缺失、过期或不满足直立条件")
+
+    @classmethod
+    def action_readiness(cls, info, posture, *, require_rpc=True):
+        """Shared local preconditions; sensor observations are not RPC approvals."""
+        result = {}
+        for name in (*BASIC_POSTURES, *PRESETS, *MOTIONS, "reset"):
+            try:
+                if name in BASIC_POSTURES:
+                    cls._basic_guard(name, info, posture, require_rpc=require_rpc)
+                elif name == "reset":
+                    cls._stable(info, require_rpc=require_rpc)
+                    if info["value"] not in {1002, 1005, 1012, *MIMIC_MODES}:
+                        raise ValueError("当前模式不支持动作复位")
+                else:
+                    cls._standing_guard(info, posture, require_rpc=require_rpc)
+                result[name] = {"can_request": True, "message": "本地前置条件满足；执行前重新查询，最终由官方运控判定"}
+            except ValueError as exc:
+                result[name] = {"can_request": False, "message": str(exc)}
+        return result
 
     def execute(self, action):
         try:
@@ -114,13 +147,11 @@ class PresetController:
         t = self.transport
         if action in BASIC_POSTURES:
             return self._basic_posture(action)
-        info = t.query()
+        info, posture = self._query_posture()
         if action == "info":
-            posture = t.posture()
             standing = posture["upright"]
-            ready = (standing and info["value"] in STANDING_MODES
-                     and info["status"] == 100 and info["switch_ready"]
-                     and not any(info.get(k) for k in ("is_fallen", "is_lifted", "is_moving")))
+            readiness = self.action_readiness(info, posture)
+            ready = readiness["wave"]["can_request"]
             reasons = []
             if standing is None:
                 reasons.append("姿态数据缺失或过期，无法判断直立状态")
@@ -132,17 +163,13 @@ class PresetController:
                 reasons.append("运控未报告切换就绪")
             if any(info.get(k) for k in ("is_fallen", "is_lifted", "is_moving")):
                 reasons.append("运控报告摔倒、被提起或仍在移动")
-            basic_readiness = {}
-            for name in BASIC_POSTURES:
-                try:
-                    self._basic_guard(name, info, posture)
-                    basic_readiness[name] = {"can_request": True,
-                                             "message": "本地前置条件满足，最终由官方运控判定是否接受"}
-                except ValueError as exc:
-                    basic_readiness[name] = {"can_request": False, "message": str(exc)}
+            if not ready:
+                reasons.append(readiness["wave"]["message"])
+            basic_readiness = {name: readiness[name] for name in BASIC_POSTURES}
             return {"state": "ready" if ready else "not_ready", "current_action": info,
                     "standing": standing, "posture": posture, "services": t.services(),
                     "basic_action_readiness": basic_readiness,
+                    "action_readiness": readiness,
                     "message": "状态查询，不发送运动指令" if ready else
                                "；".join(reasons) + "；基础姿态动作请查看 basic_action_readiness"}
         self._stable(info)
@@ -160,12 +187,7 @@ class PresetController:
             else:
                 raise ValueError("当前模式不支持动作复位；请使用官方控制方式")
             return failure or self._accepted(action, t.last_response)
-        if mode not in STANDING_MODES:
-            raise ValueError("请先使用官方方式使机器人稳定站立；本卡不自动起身、解锁或退出保护模式")
-        if info.get("is_moving"):
-            raise ValueError("运控报告机器人仍在移动，未发送动作")
-        if not t.upright():
-            raise ValueError("未获得新鲜有效的直立 IMU 数据，未发送动作")
+        self._standing_guard(info, posture)
         target = 1005 if action in PRESETS else 1002
         if mode != target:
             failure = self._issue("set_mode", target)
@@ -173,9 +195,9 @@ class PresetController:
                 return failure
             self._wait_mode(target, mode)
         # Recheck immediately before the actual motion, including after a mode change.
-        info = t.query()
-        self._stable(info)
-        if info["value"] != target or info.get("is_moving") or not t.upright():
+        info, posture = self._query_posture()
+        self._standing_guard(info, posture)
+        if info["value"] != target:
             raise ValueError("动作前模式或机身朝向已变化，取消后续指令")
         if action in PRESETS:
             failure = self._issue("preset", PRESETS[action][0], False)
@@ -183,15 +205,12 @@ class PresetController:
             failure = self._issue("motion", MOTIONS[action][0])
         return failure or self._accepted(action, t.last_response)
 
-    @staticmethod
-    def _basic_guard(action, info, posture):
+    @classmethod
+    def _basic_guard(cls, action, info, posture, *, require_rpc=True):
         # Recovery from the ground must not inherit the standing-only guard.
         # A fresh native state is required to distinguish being lifted/moving
         # from lying on the ground. The firmware owns its transition matrix.
-        if info.get("state_consistent") is not True:
-            raise ValueError("缺少与查询一致的新鲜运控状态，未发送基础姿态动作")
-        if info["status"] != 100 or not info["switch_ready"]:
-            raise ValueError("运控正在切换或尚未就绪，未发送基础姿态动作")
+        cls._stable(info, require_rpc=require_rpc, allow_fallen=True)
         if info["value"] == 2:
             raise ValueError("当前处于阻尼保护模式，请先使用官方方式处理；本卡不自动解除保护")
         if info.get("is_lifted") is not False or info.get("is_moving") is not False:
@@ -209,14 +228,17 @@ class PresetController:
         # Submit only the explicitly selected action; never force PASSIVE or
         # DAMPING, and never manufacture a recovery sequence in the driver.
 
+    def _query_posture(self):
+        info = self.transport.query()
+        checked = time.monotonic()
+        posture = self.transport.posture()
+        if info.get("telemetry_age_s") is not None:
+            info = {**info, "telemetry_age_s": info["telemetry_age_s"] + time.monotonic() - checked}
+        return info, posture
+
     def _basic_posture(self, action):
         t = self.transport
-        # Posture acquisition may wait for telemetry; query again afterwards.
-        posture = t.posture()
-        posture_checked = time.monotonic()
-        info = t.query()
-        if posture.get("age_s") is not None:
-            posture = {**posture, "age_s": posture["age_s"] + time.monotonic() - posture_checked}
+        info, posture = self._query_posture()
         self._basic_guard(action, info, posture)
         target = BASIC_POSTURES[action][0]
         if info["value"] == target:
@@ -265,6 +287,8 @@ class PresetPosturesCard:
         self._worker = None
         self._worker_ready = False
         self._worker_started = None
+        self._telemetry = None
+        self._motion_sample = None
 
     def get_tool(self):
         actions = {name: ([], description) for name, description in BASIC_DESCRIPTIONS.items()}
@@ -317,6 +341,10 @@ class PresetPosturesCard:
             process.terminate()
             process.join(timeout=2)
         channel.close()
+        if self._telemetry is not None:
+            self._telemetry.close()
+            self._telemetry = None
+        self._motion_sample = None
 
     def _connection(self):
         if self._worker is not None and not self._worker[0].is_alive():
@@ -326,17 +354,58 @@ class PresetPosturesCard:
             ctx = multiprocessing.get_context("spawn")
             channel, peer = ctx.Pipe()
             cancelled = ctx.Event()
-            process = ctx.Process(target=run_worker, args=(self.domain, peer, cancelled), daemon=True)
+            telemetry = ctx.Queue(maxsize=1)
+            process = ctx.Process(target=run_worker, args=(self.domain, peer, cancelled, telemetry), daemon=True)
             try:
                 process.start()
             except Exception:
                 channel.close()
                 peer.close()
+                telemetry.close()
                 raise
             peer.close()
             self._worker = (process, channel, cancelled)
+            self._telemetry = telemetry
             self._worker_started = time.monotonic()
         return self._worker
+
+    def _initialization_ready(self, receiver):
+        if self._worker_ready:
+            return True
+        if receiver.poll():
+            packet = receiver.recv()
+            if packet["event"] != "initialized":
+                raise RuntimeError(packet.get("data", {}).get("message", "DDS 初始化失败"))
+            self._worker_ready = True
+        elif time.monotonic() - self._worker_started > 60:
+            raise TimeoutError("DDS 初始化超时；本次未发送或排队任何动作")
+        return self._worker_ready
+
+    def motion_snapshot(self):
+        """Drain passive telemetry; never send an RPC or consume action replies."""
+        error = None
+        if self._call_lock.acquire(blocking=False):
+            try:
+                with self._state_lock:
+                    _, receiver, _ = self._connection()
+                    self._initialization_ready(receiver)
+            except (OSError, EOFError, RuntimeError, TimeoutError) as exc:
+                error = str(exc)
+                self._dispose_worker()
+            finally:
+                self._call_lock.release()
+        with self._state_lock:
+            telemetry = self._telemetry
+            if telemetry is not None:
+                try:
+                    while True:
+                        self._motion_sample = telemetry.get_nowait()
+                except (queue.Empty, OSError, ValueError):
+                    pass
+            return {"sample": self._motion_sample,
+                    "connection_state": "ready" if self._worker_ready else "initializing",
+                    "actuator_enabled": self._enabled, "request_in_progress": self._active is not None,
+                    "error": error}
 
     def dispatch(self, action, args):
         # Core polls info frequently with a short timeout. It must never wait
@@ -369,21 +438,11 @@ class PresetPosturesCard:
                 if not self._enabled and action != "info":
                     return {"state": "idle", "message": "卡片已停止，请先启动画布"}
                 process, receiver, cancelled = self._connection()
-                if not self._worker_ready:
-                    if receiver.poll():
-                        packet = receiver.recv()
-                        if packet["event"] != "initialized":
-                            raise RuntimeError(packet.get("data", {}).get("message", "DDS 初始化失败"))
-                        self._worker_ready = True
-                    elif time.monotonic() - self._worker_started > 60:
-                        raise TimeoutError("DDS 初始化超时；本次未发送或排队任何动作")
-                    else:
-                        # ROS participant creation can exceed a request timeout
-                        # on the busy robot network. Never queue an action while
-                        # it initializes; the user must explicitly submit again.
-                        return {"state": "initializing", **progress,
-                                "execution_confirmed": False,
-                                "message": "正在建立机身连接；本次未发送或排队动作，请稍后重新执行"}
+                if not self._initialization_ready(receiver):
+                    # Initialization never queues a motion for later replay.
+                    return {"state": "initializing", **progress,
+                            "execution_confirmed": False,
+                            "message": "正在建立机身连接；本次未发送或排队动作，请稍后重新执行"}
                 cancelled.clear()
                 self._active = (cancelled, process)
                 receiver.send((action, time.monotonic() + 22))

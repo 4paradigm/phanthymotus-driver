@@ -39,7 +39,7 @@ def build(args):
         for name in ("__init__.py", "vendor_runtime.py", "logsafe.py"):
             shutil.copyfile(common / name, context / "common" / name)
         for name in ("Dockerfile", "main.py", "robot.py", "battery.py",
-                     "preset_postures.py", "preset_robot.py", "config.yaml"):
+                     "preset_postures.py", "preset_robot.py", "motion_state.py", "config.yaml"):
             shutil.copyfile(DRIVER / name, context / name)
         (context / "deploy").mkdir()
         shutil.copytree(DRIVER / "motion_msgs", context / "motion_msgs")
