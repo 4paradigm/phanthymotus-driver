@@ -1710,15 +1710,16 @@ class NativePreparationTests(unittest.TestCase):
                    'args': {'x': 1., 'y': 2., 'yaw': .3, 'speed': .5}}
         self.reject = 4
         self.assertEqual(self.module.main(request), {'success': False, 'stage': 'dispatch_handoff'})
-        self.assertEqual(self.events, [0, 2, ('tracker', 3), 'stationary', 4])
+        self.assertEqual(self.events, [0, 2, ('tracker', 5), 'stationary', 4])
 
         self.reject = None
         self.events.clear()
         self.assertEqual(self.module.main(request), {'success': True, 'task_id': 'task-1'})
-        self.assertEqual(self.events[:6], [0, 2, ('tracker', 3), 'stationary', 4, 'mux'])
+        self.assertEqual(self.events[:6], [0, 2, ('tracker', 5), 'stationary', 4, 'mux'])
         goal, kwargs = self.events[6]
         self.assertEqual(goal, 'goal')
-        self.assertEqual(self.events[7:], ['new_path', ('tracker', 4), 'mux', 1])
+        self.assertEqual(self.events[7:], ['new_path', 'mux', 1])
+        self.assertNotIn(('tracker', 4), self.events)
         self.assertEqual(kwargs['options'].linear_velocity, .5)
         self.assertTrue(kwargs['options'].avoid_enabled)
 
@@ -1875,14 +1876,14 @@ class NativePreparationTests(unittest.TestCase):
 
     def test_cancel_and_stationary_before_release_then_stationary_again(self):
         result = self.call()
-        self.assertEqual(self.events, [0, 2, ('tracker', 3), 'stationary', 1, 'stationary'])
+        self.assertEqual(self.events, [0, 2, ('tracker', 5), 'stationary', 1, 'stationary'])
         self.assertTrue(result['old_task_cancelled'])
         self.assertFalse(result['software_estop'])
 
     def test_clear_state_is_held_while_stale_tracker_is_paused(self):
         self.state.soft_estop = False
         self.assertTrue(self.call()['released'])
-        self.assertEqual(self.events, [0, 2, ('tracker', 3), 'stationary', 1, 'stationary'])
+        self.assertEqual(self.events, [0, 2, ('tracker', 5), 'stationary', 1, 'stationary'])
 
     def test_hardware_fault_is_not_bypassed(self):
         for flag in ('estop', 'bumper', 'driver_error'):
@@ -1938,18 +1939,18 @@ class NativePreparationTests(unittest.TestCase):
     def test_missing_stationary_samples_never_releases(self):
         with patch.object(self.module, 'confirm_stationary', side_effect=TimeoutError()):
             with self.assertRaises(TimeoutError): self.call()
-        self.assertEqual(self.events, [0, 2, ('tracker', 3)])
+        self.assertEqual(self.events, [0, 2, ('tracker', 5)])
 
     def test_feedback_loss_after_release_reasserts_stop(self):
         self.fail_after_release = True
         with self.assertRaises(TimeoutError): self.call()
-        self.assertEqual(self.events, [0, 2, ('tracker', 3), 'stationary', 1, 0])
+        self.assertEqual(self.events, [0, 2, ('tracker', 5), 'stationary', 1, 0])
         self.assertTrue(self.state.soft_estop)
 
     def test_interrupt_stop_asserts_stop_and_cancels_before_confirmation(self):
         self.state.soft_estop = False
         result = self.call('soft_stop')
-        self.assertEqual(self.events, [0, 2, ('tracker', 3), 'stationary'])
+        self.assertEqual(self.events, [0, 2, ('tracker', 5), 'stationary'])
         self.assertTrue(result['software_estop'])
 
     def test_tracker_pause_failure_never_selects_mux_or_releases_stop(self):
@@ -1988,7 +1989,7 @@ class NativePreparationTests(unittest.TestCase):
                 self.module.main({'master': 'http://test:11311', 'ros_ip': '127.0.0.1',
                                   'operation': 'navigate',
                                   'args': {'x': 1., 'y': 2., 'yaw': .3, 'speed': .1}})
-        self.assertEqual(self.events, [0, 2, ('tracker', 3), 'stationary', 4, 0])
+        self.assertEqual(self.events, [0, 2, ('tracker', 5), 'stationary', 4, 0])
         self.assertTrue(self.state.soft_estop)
 
     def test_unconfirmed_software_stop_never_switches_source(self):
@@ -2000,18 +2001,16 @@ class NativePreparationTests(unittest.TestCase):
         self.assertEqual(self.events, [0, 0])
         self.assertTrue(self.state.soft_estop)
 
-    def test_resume_failure_after_accepted_goal_reasserts_stop(self):
+    def test_direct_point_goal_does_not_resume_an_incompatible_path_task(self):
         def tracker(ros, op, request):
             if op == 4:
                 raise RuntimeError('resume_unconfirmed')
-        with patch.object(self.module, 'tracker_command', side_effect=tracker):
-            with self.assertRaisesRegex(RuntimeError, 'resume_unconfirmed'):
-                self.module.main({'master': 'http://test:11311', 'ros_ip': '127.0.0.1',
+        with patch.object(self.module, 'tracker_command', side_effect=tracker) as commands:
+            self.module.main({'master': 'http://test:11311', 'ros_ip': '127.0.0.1',
                                   'operation': 'navigate',
                                   'args': {'x': 1., 'y': 2., 'yaw': .3, 'speed': .1}})
-        self.assertNotIn(1, self.events)
-        self.assertEqual(self.events[-1], 0)
-        self.assertTrue(self.state.soft_estop)
+        self.assertEqual([call.args[1] for call in commands.call_args_list],[5])
+        self.assertEqual(self.events[-1],1)
 
 
 class DispatchAbiTests(unittest.TestCase):

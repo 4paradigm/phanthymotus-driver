@@ -51,6 +51,7 @@ class TrackerFeedbackTests(unittest.TestCase):
         p = patch.dict(sys.modules, modules)
         p.start(); self.addCleanup(p.stop)
         for replacement in (
+                patch.object(self.module, 'ensure_tracker_map_ready'),
                 patch.object(self.module.os, 'urandom', return_value=b'\x00\x05'),
                 patch.object(self.module.time, 'monotonic', side_effect=itertools.count(0., .1))):
             replacement.start(); self.addCleanup(replacement.stop)
@@ -68,6 +69,13 @@ class TrackerFeedbackTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.module.tracker_command(self.ros, operation)
         self.command.assert_not_called()
+
+    def test_cancel_uses_cancel_opcode_and_verifies_this_requests_empty_queue(self):
+        self.response.success=False  # Already empty is idempotent with proof.
+        with patch.object(self.module,'confirm_tracker_cancel') as confirmed:
+            self.module.tracker_command(self.ros,5)
+        self.assertEqual(self.command.call_args.kwargs['request'].op.operation,5)
+        confirmed.assert_called_once_with(self.ros,object,5)
 
     def test_empty_tracker_can_be_held_without_pause_acceptance(self):
         self.response.num_edge_remain = 0
@@ -473,7 +481,8 @@ class PlannerFallbackTests(unittest.TestCase):
                 patch('xmlrpc.client.ServerProxy',return_value=proxy), \
                 patch.object(module,'tracker_process_identity',side_effect=[('old',1),('new',2)]), \
                 patch.object(module,'confirm_software_stop') as held, \
-                patch.object(module,'confirm_stationary') as stationary:
+                patch.object(module,'confirm_stationary') as stationary, \
+                patch.object(module,'ensure_tracker_map_ready'):
             source=Path(folder)/'factory.yaml'
             contents='global_planner_plugin: "mcrp_global_planner/MCRPlanner"\nobstacle_range: 2.5\n'
             source.write_text(contents)
@@ -485,3 +494,97 @@ class PlannerFallbackTests(unittest.TestCase):
             self.assertEqual(params['/lqr_path_track/global_planner_plugin'],'navfn/NavfnROS')
             self.assertEqual(held.call_count,2);self.assertEqual(stationary.call_count,2)
             proxy.shutdown.assert_called_once()
+
+
+class TrackerMapInitializationTests(unittest.TestCase):
+    def setUp(self):
+        self.module=helper()
+        class Timeout(Exception):pass
+        self.timeout=Timeout
+        self.stamp=types.SimpleNamespace(to_sec=lambda:100.)
+        origin=types.SimpleNamespace(position=types.SimpleNamespace(x=0.,y=0.),
+                                     orientation=types.SimpleNamespace(x=0.,y=0.,z=0.,w=1.))
+        self.info=types.SimpleNamespace(width=2,height=1,resolution=.05,origin=origin)
+        self.grid=types.SimpleNamespace(header=types.SimpleNamespace(frame_id='map',stamp=self.stamp),
+            info=self.info,data=[0,100],_connection_header={'callerid':'/lqr_path_track','latching':'1'})
+        self.raw=types.SimpleNamespace(header=self.grid.header,info=self.info,data=[0,100],
+            _connection_header={'callerid':'/jmap_server_node','latching':'1'})
+        self.motion=types.SimpleNamespace(_connection_header={'callerid':'/lqr_path_track','latching':'0'})
+        self.motion_reads=0;self.fail_forever=False
+        def read(topic,*args,**kwargs):
+            if topic.endswith('/motion_state'):
+                self.motion_reads+=1
+                if self.motion_reads==1 or self.fail_forever:raise Timeout()
+                return self.motion
+            if topic=='/map':return self.raw
+            if topic.endswith('/path_track_state'):return self.motion
+            return self.grid
+        self.publisher=Mock()
+        self.ros=types.SimpleNamespace(ROSException=Timeout,wait_for_message=Mock(side_effect=read),
+                                      Publisher=Mock(return_value=self.publisher))
+        for replacement in [patch.dict(sys.modules,{'jaten_msgs.msg':types.SimpleNamespace(MotionState=object,PathTrackState=object),
+                'nav_msgs.msg':types.SimpleNamespace(OccupancyGrid=object,Odometry=object)}),
+                patch.object(self.module,'tracker_process_identity',return_value=('uri',1)),
+                patch.object(self.module,'confirm_software_stop'),patch.object(self.module,'confirm_stationary'),
+                patch.object(self.module.time,'sleep')]:
+            replacement.start();self.addCleanup(replacement.stop)
+
+    def test_live_tracker_does_not_publish_maps_or_request_stop(self):
+        self.motion_reads=1
+        self.module.ensure_tracker_map_ready(self.ros)
+        self.ros.Publisher.assert_not_called()
+        self.module.confirm_software_stop.assert_not_called()
+
+    def test_waiting_local_layer_recovers_using_exact_vendor_map_while_held(self):
+        self.module.ensure_tracker_map_ready(self.ros)
+        self.assertEqual(self.publisher.publish.call_count,3)
+        for call in self.publisher.publish.call_args_list:self.assertIs(call.args[0],self.grid)
+        self.publisher.unregister.assert_called_once()
+        self.assertEqual(self.module.confirm_software_stop.call_count,5)
+        self.assertIn('/mpc_path_track/path_track_state',
+                      [call.args[0] for call in self.ros.wait_for_message.call_args_list])
+
+    def test_changed_or_foreign_map_never_gets_replayed(self):
+        import copy
+        for mutation in ('publisher','stamp','content'):
+            with self.subTest(mutation=mutation):
+                self.motion_reads=0
+                original_grid,original_raw=copy.deepcopy(self.grid),copy.deepcopy(self.raw)
+                if mutation=='publisher':self.grid._connection_header['callerid']='/other'
+                elif mutation=='stamp':self.raw.header=types.SimpleNamespace(frame_id='map',stamp=object())
+                else:self.raw.data=[0,0]
+                with self.assertRaisesRegex(RuntimeError,'map_source_unconfirmed'):
+                    self.module.ensure_tracker_map_ready(self.ros)
+                self.ros.Publisher.assert_not_called()
+                self.grid,self.raw=original_grid,original_raw
+
+    def test_stop_loss_prevents_map_publication(self):
+        self.module.confirm_software_stop.side_effect=RuntimeError('hold_lost')
+        with self.assertRaisesRegex(RuntimeError,'hold_lost'):self.module.ensure_tracker_map_ready(self.ros)
+        self.ros.Publisher.assert_not_called()
+
+    def test_failed_recovery_closes_publisher_and_remains_an_error(self):
+        self.fail_forever=True
+        with self.assertRaisesRegex(RuntimeError,'map_initialization_unconfirmed'):
+            self.module.ensure_tracker_map_ready(self.ros)
+        self.publisher.unregister.assert_called_once()
+
+
+class TrackerCancelProofTests(unittest.TestCase):
+    def test_cancel_requires_its_own_empty_queue_and_held_stationary_chassis(self):
+        module=helper()
+        path=types.SimpleNamespace(_connection_header={'callerid':'/lqr_path_track','latching':'0'},
+            last_request_id=42,last_request_op=types.SimpleNamespace(operation=5),num_edge_remain=0,edges_remain=[])
+        ros=types.SimpleNamespace(wait_for_message=Mock(return_value=path),ROSException=TimeoutError)
+        with patch.dict(sys.modules,{'jaten_msgs.msg':types.SimpleNamespace(PathTrackState=object)}), \
+                patch.object(module,'confirm_software_stop') as held, \
+                patch.object(module,'confirm_stationary') as stationary:
+            module.confirm_tracker_cancel(ros,object,42)
+            self.assertEqual(ros.wait_for_message.call_count,2)
+            stationary.assert_called_once();self.assertEqual(held.call_count,2)
+            for name,value in [('last_request_id',41),('num_edge_remain',1),('edges_remain',[0])]:
+                previous=getattr(path,name);setattr(path,name,value)
+                with patch.object(module.time,'monotonic',side_effect=itertools.count(0.,1.)):
+                    with self.assertRaisesRegex(RuntimeError,'cancel_unconfirmed'):
+                        module.confirm_tracker_cancel(ros,object,42)
+                setattr(path,name,previous)
