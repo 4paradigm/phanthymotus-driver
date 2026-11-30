@@ -4117,6 +4117,15 @@ class ControlledSpatialPlugin:
         "get_map": (["map_id", "x", "y"], "获取 2D 地图数据，可选同时传 x/y 换算像素坐标"),
     }
 
+    ACTION_GROUPS = (
+        ("地图", ("start_mapping", "stop_save", "stop_discard", "list_maps", "current_map",
+                "set_current_map", "rename_map", "get_map", "get_realtime_map", "sync_map_regions")),
+        ("定位", ("start_global_relocalization", "stop_global_relocalization", "localization_status",
+                "relocalization_state", "start_relocalization", "stop_relocalization")),
+        ("点位", ("list_waypoints", "tag_place", "rename_waypoint", "update_waypoint", "delete_waypoint")),
+        ("导航", (*NAV_ACTIONS, "nav_state", "pause", "resume", "cancel")),
+    )
+
     def __init__(self, nodes):
         self.nodes = nodes
         self.last_task_id = None
@@ -4158,6 +4167,8 @@ class ControlledSpatialPlugin:
                 "navi_to_waypoint", "rename_waypoint", "delete_waypoint") else set()
             schema["x-action-params"][action]["required"] = [
                 key for key in self.ACTIONS[action][0] if key not in optional]
+        schema["x-action-groups"] = [
+            {"label": label, "actions": list(actions)} for label, actions in self.ACTION_GROUPS]
         # 建图/导航/重定位期间底盘由 ADU 独占 —— 与 loco/auto_charging 同通道。
         schema["x-resource"] = "base"
         # 导航动作为长时间动作：声明 ACP 完成契约（tianyi2.0/g1 同款 180 s），
