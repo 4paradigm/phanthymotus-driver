@@ -1379,6 +1379,8 @@ ControlDataManager的基座位姿/速度；此前仅转发私有显示话题遗�
 
 电池中继运行在宿主机systemd服务中，父进程与spawn读取进程分别安装原子行写入器。
 部署包将仓库`common/logsafe.py`原样发送并安装为同目录的`logsafe.py`，不增加依赖。
-速度桥的fork观察子进程先把stdout重定向到stderr，再从同一公共源码安装新的行写入器，
-避免继承父进程锁及向SSH JSON stdout插入诊断文本。父进程协议输出不经过日志截断器。
+速度桥的fork观察子进程从同一公共源码安装新的行写入器，避免继承父进程写入锁；
+Python/ROS控制台日志通过logging handler发送到stderr，在ROS初始化前后分别配置。
+fd 1和`sys.__stdout__`保持原样，后续子进程继续继承原stdout；不使用dup2或关闭协议描述符。
+父进程协议输出不经过日志截断器。
 本次只修改代码与离线回归，不重启真机服务。

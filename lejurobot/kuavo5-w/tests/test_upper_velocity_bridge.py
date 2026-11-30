@@ -70,18 +70,25 @@ class BridgeGateTests(unittest.TestCase):
                 self.assertTrue(callable(namespace.get(name)), name)
 
     @unittest.skipIf(sys.platform=='win32','observer requires fork')
-    def test_observer_diagnostics_are_atomic_and_cannot_pollute_protocol_stdout(self):
+    def test_observer_logging_is_atomic_and_preserves_protocol_fd_and_child_inheritance(self):
         import subprocess
         navigation=(Path(__file__).resolve().parents[1]/'host/navigation_rpc.py').read_text()
         payload=stream_source(navigation,bridge=True)
-        code='''import multiprocessing,json,sys,types
+        code='''import multiprocessing,json,sys,types,os,logging,subprocess
 N={'__name__':'observer_logging_test'}
 exec(compile(PAYLOAD,'bridge.py','exec'),N)
 def child():
+ before=os.fstat(1)
+ logger=logging.getLogger('library')
+ logger.handlers=[logging.StreamHandler(sys.stdout)];logger.propagate=False
  sys.modules['ctypes']=types.SimpleNamespace(CDLL=lambda *a:types.SimpleNamespace(prctl=lambda *a:None))
  N['os'].getppid=iter([1,2]).__next__
  N['upper_observer']({},None,None,None,None,None,None)
- print('diagnostic\\x00\\x1b'+('x'*12000),flush=True)
+ after=os.fstat(1)
+ assert (before.st_dev,before.st_ino)==(after.st_dev,after.st_ino)
+ assert sys.stdout.fileno()==sys.__stdout__.fileno()==1
+ logger.warning('diagnostic\\x00\\x1b'+('x'*12000))
+ subprocess.run([sys.executable,'-c',"print('inherited protocol stdout')"],check=True)
 p=multiprocessing.get_context('fork').Process(target=child)
 p.start();p.join(5)
 assert p.exitcode==0,p.exitcode
@@ -90,7 +97,10 @@ print(json.dumps({'state':'held'}),flush=True)
         result=subprocess.run([sys.executable,'-'],input='PAYLOAD='+repr(payload)+'\n'+code,
                               text=True,capture_output=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr[-300:])
-        self.assertEqual(json.loads(result.stdout),{'state':'held'})
+        lines=result.stdout.splitlines()
+        self.assertEqual(lines[0],'inherited protocol stdout')
+        self.assertEqual(json.loads(lines[1]),{'state':'held'})
+        self.assertEqual(len(lines),2)
         self.assertIn('diagnostic',result.stderr)
         self.assertNotIn('\x00',result.stderr);self.assertNotIn('\x1b',result.stderr)
         self.assertLess(len(result.stderr.encode()),4096)

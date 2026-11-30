@@ -39,13 +39,31 @@ def status_belongs_to_upper(stamp, sample_owner, owner, acknowledged, control, v
             and stamp >= selected_at and 0 <= now-stamp <= .3)
 
 
+def observer_logging_handlers():
+    """Send Python/ROS console diagnostics to stderr without touching fd 1."""
+    import logging
+    diagnostic = logging.StreamHandler(sys.stderr)
+    # rospy installs its console handlers during init_node. Configure again
+    # afterward so its INFO handler cannot write into the parent's protocol.
+    root = logging.getLogger()
+    root.handlers = [handler for handler in root.handlers
+                     if not isinstance(handler, logging.StreamHandler)
+                     or isinstance(handler, logging.FileHandler)] + [diagnostic]
+    for logger in list(logging.Logger.manager.loggerDict.values()):
+        if isinstance(logger, logging.Logger):
+            logger.handlers = [handler for handler in logger.handlers
+                               if not isinstance(handler, logging.StreamHandler)
+                               or isinstance(handler, logging.FileHandler)]
+            logger.propagate = True
+
+
 def upper_observer(request, velocities, statuses, stopping, ownership, acknowledged, remote_ready):
-    # Only the parent writes the SSH JSON protocol to fd 1. Child diagnostics
-    # share stderr, with a fresh writer/lock even after fork.
-    os.dup2(2, 1)
+    # Fresh writer/lock after fork. stdout retains fd 1 and remains reserved
+    # for explicit protocol output; this child emits diagnostics via logging.
     logsafe = {'__name__': 'upper_observer_logsafe'}
     exec(compile(LOGSAFE_SOURCE, 'logsafe.py', 'exec'), logsafe)
     logsafe['install'](check_fd=False)
+    observer_logging_handlers()
     # SSH process loss must not leave the observer child orphaned.
     import ctypes
     import signal
@@ -64,7 +82,10 @@ def upper_observer(request, velocities, statuses, stopping, ownership, acknowled
     from leju_mobile_base_msgs.msg import BaseCmdVelStatus
     import rosgraph
     rospy.init_node('motus_upper_velocity_bridge_observer', anonymous=True, disable_signals=True,
-                    disable_rosout=True, log_level=rospy.ERROR)
+                    disable_rosout=True, log_level=rospy.FATAL)
+    observer_logging_handlers()
+    import logging
+    logging.getLogger('rosout').setLevel(logging.ERROR)
     publishers = dict(rosgraph.Master(rospy.get_name()).getSystemState()[0])
     if any(publishers.get(topic) != ['/nodelet_manager'] for topic in
            ('/enable_control_state','/enable_vel_control_state','/move_base/base_cmd_vel')):
