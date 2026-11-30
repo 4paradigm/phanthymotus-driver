@@ -4,6 +4,45 @@ ros_namespace: bunker_mini
 can_interface: ""
 max_linear_m_s: 1.0
 max_angular_deg_s: 60
+loco_relative_move:
+  # Mechanics / calibration. wheel_track_m is required: missing or <= 0
+  # rejects every move (fail closed). 0.575 m is the Bunker Pro 2.0 spec
+  # track width, NOT yet calibrated on the robot; set calibrated: true only
+  # after the on-site 360-degree / 2 m calibration. BUNKER_WHEEL_TRACK_M and
+  # BUNKER_DISTANCE_SCALE env vars override these for calibration runs.
+  wheel_track_m: 0.575
+  distance_scale: 1.0
+  calibrated: false
+  # Speeds (forward m/s, yaw deg/s); reverse is only used for small overshoot
+  # corrections and is not exposed to callers.
+  speed_m_s: 0.3
+  min_speed_m_s: 0.08
+  yaw_speed_deg_s: 25
+  min_yaw_speed_deg_s: 10
+  reverse_correction_speed_m_s: 0.08
+  # Completion contract
+  position_tolerance_m: 0.08
+  angle_tolerance_deg: 5
+  settle_s: 0.5
+  max_corrections: 2
+  stop_confirm_timeout_s: 2.0
+  # Loop / limits
+  loop_hz: 20
+  lease_s: 0.3
+  max_motion_s: 120
+  stall_s: 10
+  safety:
+    feedback_timeout_s: 0.5
+    position_jump_slack_m: 0.1
+    angle_jump_slack_deg: 10
+    overspeed_hold_s: 0.2
+    speed_factor: 1.5
+    speed_margin_m_s: 0.1
+    yaw_margin_rad_s: 0.2
+    # No IMU on Bunker: roll/pitch are always 0, tilt checks never trigger.
+    tilt_threshold_deg: 25
+    tilt_stop_deg: 35
+    tilt_hold_s: 0.15
 ros:
   robot_domain_id: 0
   core_domain_id: 42

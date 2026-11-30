@@ -702,6 +702,40 @@ def test_lifecycle_stop_joins_worker_and_returns_idle():
     assert device.dispatch("start", {"_tool_name": "loco_relative_move"}) == {"state": "ready"}
 
 
+def test_shipped_config_and_driver_yaml_are_consistent():
+    import yaml
+    from device import _relative_settings
+
+    driver_dir = Path(__file__).resolve().parents[1]
+    config = yaml.safe_load((driver_dir / "config.yaml").read_text(encoding="utf-8"))
+    settings = _relative_settings(config)
+    assert settings["wheel_track_m"] == 0.575
+    assert settings["speed_m_s"] == 0.3 and settings["yaw_speed_deg_s"] == 25
+    assert settings["position_tolerance_m"] == 0.08
+    assert settings["angle_tolerance_deg"] == 5
+    assert settings["calibrated"] is False  # flip only after on-site calibration
+
+    metadata = yaml.safe_load((driver_dir / "driver.yaml").read_text(encoding="utf-8"))
+    cards = {card["name"]: card["type"] for card in metadata["cards"]}
+    tools = {card["name"]: card["type"] for card in make_device().get_tools()}
+    assert cards == tools
+
+
+@pytest.mark.parametrize("block", [
+    {"wheel_track_m": 0.575, "wheel_trak_m": 0.6},          # typo
+    {"wheel_track_m": 0.575, "safety": {"feedback_timeot_s": 1}},
+    {"wheel_track_m": 0.575, "speed_m_s": 1.5},               # above max_linear_m_s
+    {"wheel_track_m": 0.575, "min_yaw_speed_deg_s": 30},      # above yaw_speed
+    {"wheel_track_m": 0.575, "max_corrections": -1},
+])
+def test_invalid_config_is_rejected_before_can(block):
+    device = make_device()
+    device.config["loco_relative_move"] = block
+    with pytest.raises(ValueError):
+        move(device, x=1.0)
+    assert device.can.mode_requests == 0
+
+
 def test_acp_notify_posts_tool_name():
     bodies = []
 

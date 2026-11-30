@@ -126,6 +126,9 @@ def _relative_settings(config: dict) -> dict:
     block = config.get(RELATIVE_TOOL) or {}
     if not isinstance(block, dict):
         raise ValueError(f"{RELATIVE_TOOL} config must be a mapping")
+    unknown = set(block) - set(RELATIVE_DEFAULTS) - {"wheel_track_m", "calibrated", "safety"}
+    if unknown:
+        raise ValueError(f"{RELATIVE_TOOL}: unknown config keys {sorted(unknown)}")
     settings = {**RELATIVE_DEFAULTS, **{k: v for k, v in block.items()
                                          if k in RELATIVE_DEFAULTS}}
     track = _as_float(os.environ.get("BUNKER_WHEEL_TRACK_M") or block.get("wheel_track_m"))
@@ -163,6 +166,8 @@ def _relative_settings(config: dict) -> dict:
     if not isinstance(safety, dict):
         raise ValueError(f"{RELATIVE_TOOL}.safety must be a mapping")
     out["safety"] = dict(safety)
+    # Validate safety settings now, before any CAN traffic.
+    MotionSafety(out["speed_m_s"], math.radians(out["yaw_speed_deg_s"]), out["safety"])
     out["calibrated"] = block.get("calibrated") is True
     return out
 

@@ -112,6 +112,100 @@ No footprint or minimum usable speed has been measured on this chassis, so
 the descriptor does not invent these values. The odometry reports measured
 forward velocity only; navigation has no measured yaw-rate feedback.
 
+## loco_relative_move (closed-loop relative move)
+
+`loco_relative_move` drives a short relative goal using only the left/right
+track counters (`0x311`): go `x` metres forward in the starting body frame,
+settle, then turn by `angle` degrees. It is an atomic motion card, not
+navigation: no map, no absolute coordinates, no obstacle avoidance and no
+lateral motion. It was written for a Bunker Pro 2.0 that runs this
+`bunker-mini` driver; the driver id and hardware model are
+unchanged. Check `battery.voltage_v` before relying on it: about 72 V means a
+Bunker Pro, about 24 V a Bunker Mini, and `wheel_track_m` must be calibrated
+for the actual chassis either way.
+
+Actions:
+
+- `move(x, angle, direction)`: `x` is `0` (turn only) or 0.3-5 m forward.
+  Negative `x` is rejected, so reverse is not available to callers. To reach a
+  point behind the robot, use `angle=180` and then move forward (the final
+  heading changes), or use `base_drive` with a negative `vx` for short
+  open-loop backing. `angle` is one of 0/30/60/90/180 degrees and `direction`
+  is `left` (counter-clockwise) or `right`. `x=0, angle=0` is a no-op. `move`
+  returns `{"state": "moving", "action_id": ...}` and reports the outcome
+  through ACP with `tool: "loco_relative_move"` (timeout 300 s).
+- `stop_move`: cancel and stop now. The outcome (`cancelled`) arrives through
+  ACP. If no move is running and a fault is latched, `stop_move` confirms
+  standstill from fresh feedback and then clears the fault. Interrupt hooks
+  map to `stop_move`.
+
+The card reports `completed` only when all of these hold: position within
+0.08 m, heading within 5 degrees, and standstill confirmed by fresh counters
+(each track moves at most 10 mm in 0.5 s while new frames keep arriving).
+Translate and rotate alternate. After turning, and again after stopping, the
+card re-checks the position and corrects at most twice. If the goal is still
+outside tolerance, the result is `error` with `safety_reason:
+position_residual` and the measured residual; it never reports a false
+`completed`. The card may back up at up to 0.08 m/s to correct an overshoot.
+The result includes `position_error_m`, `angle_error_deg`, `phase`, `target`,
+`iterations`, `stop_confirmed_by_feedback`, `safety_reason`,
+`odom_source: wheel_odometry`, `calibrated`, `wheel_track_m` and
+`distance_scale`.
+
+Safety. The control loop runs at 20 Hz with a 0.3 s CAN lease. The card
+stops the base and latches a fault on any of these: stale or missing
+odometry, odometry counter jump/reset, position or heading jump, sustained
+overspeed, CAN watchdog cancellation (`feedback_stale`, `chassis_fault`,
+`estop`, `control_mode_lost`, `lease_expired`, `can_tx_error`), or a stop
+that cannot be confirmed. A latched card rejects `move` until `stop_move`
+clears it. Precision and progress failures (`position_residual`, `stalled`
+after 10 s without progress, `timeout` after 120 s) are reported but not
+latched. `BUNKER_MOTION_ENABLED=0`, a missing CAN mode and stale chassis
+state are all refused before any motion.
+
+Arbitration. `x-resource: base` is only an Agent Core scheduling label;
+it does not lock the base. Mutual exclusion comes from the driver's
+active-move flag:
+
+- A running `base_drive.move` makes `loco_relative_move.move` return busy,
+  and the reverse also holds.
+- `bunker_servo` is paused when a relative move starts, and it cannot start
+  or resume while the move runs. Like `base_drive`, the card leaves the servo
+  paused afterwards; resume it explicitly.
+- Any stop (`stop_move`, `base_drive.stop`, lifecycle `stop`) halts the base,
+  whichever source was driving.
+
+Configuration is in the `loco_relative_move` block of `config.yaml`:
+
+- `wheel_track_m` is required. If it is missing or not positive, every move
+  is refused rather than run on a guessed value. The shipped 0.575 m is the
+  Bunker Pro 2.0 spec track width; it has not been calibrated on the robot.
+- Unknown keys are rejected.
+- `BUNKER_WHEEL_TRACK_M` and `BUNKER_DISTANCE_SCALE` override the file
+  values during calibration runs. Write the final values back to the file and
+  set `calibrated: true`.
+
+Calibration, on flat indoor ground:
+
+1. Sign check: when the robot drives forward, both counters increase; when it
+   turns left, the right counter increases and the left decreases.
+2. Effective track width: turn in place 360 degrees three times against an
+   external reference and set `W = (dR - dL) / (2 * pi)`. The three runs
+   should agree within 2%.
+3. Distance scale: drive 2 m three times, measure with a tape, and set
+   `distance_scale = measured / ((dL + dR) / 2)`. The runs should agree
+   within 1%; expect a value in 0.9-1.1.
+4. Turning dead band: command 5, 10, 15 and 20 deg/s and find the lowest rate
+   that turns reliably; adjust `min_yaw_speed_deg_s`.
+5. Stopping distance: brake from 0.3 m/s; it should be under 3 cm.
+
+Limitations:
+
+- There is no IMU, so heading comes only from the track counters and drifts
+  with track slip. The tilt checks never trigger.
+- Acceptance covers moves up to 2 m on flat indoor ground. 5 m, outdoor and
+  low-friction runs are recorded only, not guaranteed.
+
 Build from the repository driver build system so `common/` is included in the
 Docker context. Run protocol tests with `pytest agilex/bunker-mini/tests` and the
 service contract check with `python3 scripts/check_service_yml.py agilex/bunker-mini`.
