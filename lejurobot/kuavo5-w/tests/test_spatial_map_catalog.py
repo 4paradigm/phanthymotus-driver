@@ -3,6 +3,8 @@ import tempfile
 import json
 import struct
 import types
+import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -45,13 +47,52 @@ class PreviewCatalogTests(unittest.TestCase):
                 client=types.SimpleNamespace(maps=lambda:[{'fileName':'new.pgm'}, {'fileName':'old.pgm'}]),
                 sync=syncs.append)
             preview = SpatialMap(None, 'test', archive, None, None)
-            with patch.object(preview, 'snapshots', return_value={'local':None, 'old':None}):
+            with patch.object(preview, 'snapshots', return_value={'local':None, 'old':None}), \
+                    patch.object(preview, '_start_locked') as start:
                 self.assertEqual(preview.dispatch('list_maps', {})['maps'], ['local','new','old'])
                 self.assertEqual(syncs, [])
                 result = preview.dispatch('select_map', {'map_name':'new'})
                 self.assertEqual(result, {'state':'completed', 'selected_map':'new'})
                 self.assertEqual(syncs, ['new'])
                 self.assertEqual(preview.selected, 'new')
+                start.assert_called_once()
+
+    def test_selection_starts_idle_preview_switches_frames_and_resumes_after_stop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            frames=[]
+            condition=threading.Condition()
+            def publish(message):
+                count=struct.unpack_from('<I',message.data,13)[0]
+                metadata=json.loads(bytes(message.data)[17+12*count+4:])
+                with condition:
+                    frames.append(metadata['active_map']);condition.notify_all()
+            publisher=types.SimpleNamespace(publish=publish)
+            node=types.SimpleNamespace(create_publisher=lambda *args:publisher,
+                                       destroy_publisher=lambda pub:None)
+            archive=types.SimpleNamespace(root=Path(directory),sync=lambda name:None,
+                client=types.SimpleNamespace(maps=lambda:[{'fileName':'new.pgm'},{'fileName':'old.pgm'}]))
+            store=types.SimpleNamespace(tags=lambda identity:[],state=lambda key:None)
+            preview=SpatialMap(node,'test',archive,store,lambda active:iter(()))
+            messages=types.ModuleType('std_msgs.msg')
+            messages.UInt8MultiArray=type('UInt8MultiArray',(),{})
+            snapshots={name:('v',Path(directory),1) for name in ('new','old')}
+            def wait_for(name):
+                with condition:
+                    self.assertTrue(condition.wait_for(lambda:bool(frames) and frames[-1]==name,2))
+            with patch.dict(sys.modules,{'std_msgs':types.ModuleType('std_msgs'),'std_msgs.msg':messages}), \
+                    patch.object(preview,'snapshots',return_value=snapshots), \
+                    patch('spatial_map.read_snapshot',side_effect=lambda name,*args:((name,'fingerprint'),b'',[0,0,1,1])):
+                try:
+                    preview.dispatch('select_map',{'map_name':'old'});wait_for('old')
+                    thread=preview.thread
+                    preview.dispatch('select_map',{'map_name':'new'});wait_for('new')
+                    self.assertIs(preview.thread,thread)
+                    preview.dispatch('stop',{})
+                    preview.dispatch('select_map',{'map_name':'old'});wait_for('old')
+                    self.assertTrue(preview.running)
+                    self.assertIs(preview.thread,thread)
+                    self.assertEqual(preview.dispatch('info',{})['displayed_map'],'old')
+                finally:preview.close()
 
     def test_sync_failure_is_not_misreported_as_a_missing_map(self):
         with tempfile.TemporaryDirectory() as directory:

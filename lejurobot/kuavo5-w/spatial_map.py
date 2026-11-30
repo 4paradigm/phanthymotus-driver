@@ -174,7 +174,7 @@ class SpatialMap:
             }, 'required': ['action'], 'x-resource': 'spatial_map',
                 'x-completion': {'actions': []}, 'x-action-params': {
                 'list_maps': {'params': [], 'required': [], 'description': 'List chassis and locally available maps.'},
-                'select_map': {'params': ['map_name'], 'required': ['map_name'], 'description': 'Sync and preview a map without loading it on the chassis.'},
+                'select_map': {'params': ['map_name'], 'required': ['map_name'], 'description': 'Sync a map and start or resume its preview without loading it on the chassis.'},
             }},
             'topic_out': self.output,
         }
@@ -219,6 +219,9 @@ class SpatialMap:
                 except Exception as exc:
                     return {'state': 'error', 'error': 'map_preview_sync_failed', 'error_type': type(exc).__name__}
             with self.lock:
+                # Selecting a preview is also an explicit request to display
+                # it, including after the card was stopped or restarted.
+                self._start_locked()
                 self.selected = name
                 self.current = self.error = None
                 self.tags = []
@@ -229,17 +232,7 @@ class SpatialMap:
             if action == 'start':
                 if self.archive is None:
                     return {'state': 'error', 'error': 'map_archive_not_configured'}
-                if self.publisher is None:
-                    from std_msgs.msg import UInt8MultiArray
-                    self.message_type = UInt8MultiArray
-                    self.publisher = self.node.create_publisher(UInt8MultiArray, self.topic, 1)
-                    self.thread = threading.Thread(target=self.run, name='spatial-map', daemon=True)
-                    self.thread.start()
-                    self.pose_thread = threading.Thread(target=self.track_pose, name='spatial-map-pose', daemon=True)
-                    self.pose_thread.start()
-                self.running = True
-                self.started.set()
-                self.wake.set()
+                self._start_locked()
             elif action == 'stop':
                 self.running = False
                 self.started.clear()
@@ -250,6 +243,19 @@ class SpatialMap:
             return {'state': 'ready' if self.running else 'idle', 'topic_out': self.output,
                     'selected_map': self.selected, 'displayed_map': self.current,
                     'tags': self.tags, 'pose': self.pose if self.running else None, 'error': self.error}
+
+    def _start_locked(self):
+        if self.publisher is None:
+            from std_msgs.msg import UInt8MultiArray
+            self.message_type = UInt8MultiArray
+            self.publisher = self.node.create_publisher(UInt8MultiArray, self.topic, 1)
+            self.thread = threading.Thread(target=self.run, name='spatial-map', daemon=True)
+            self.thread.start()
+            self.pose_thread = threading.Thread(target=self.track_pose, name='spatial-map-pose', daemon=True)
+            self.pose_thread.start()
+        self.running = True
+        self.started.set()
+        self.wake.set()
 
     def track_pose(self):
         def active():
