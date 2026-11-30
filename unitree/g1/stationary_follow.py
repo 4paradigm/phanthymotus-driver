@@ -57,49 +57,29 @@ def _convert_person(person, size):
 
 def pose2d_to_follow_frame(payload, received_at):
     """Convert the documented sensor/pose2d pixel coordinates to [-1, 1]."""
+    if not isinstance(payload, dict) or not _finite_number(payload.get("timestamp")):
+        raise ValueError("invalid_pose_frame")
+    latency = payload.get("latency_ms", 0)
+    if not _finite_number(latency) or not 0 <= latency <= 1000:
+        raise ValueError("invalid_pose_latency")
+    age = time.time() - (payload["timestamp"] - latency / 1000)
+    if not 0 <= age <= 1.0 or payload.get("available") is False or payload.get("error"):
+        raise ValueError("stale_or_unavailable_pose")
     size = payload.get("image_size")
     persons = payload.get("persons")
     if (not isinstance(size, list) or len(size) != 2 or
             not _finite_number(size[0]) or size[0] <= 0 or
             not _finite_number(size[1]) or size[1] <= 0 or
-            not isinstance(persons, list)):
+            not isinstance(persons, list) or len(persons) > 1000):
         raise ValueError("invalid_pose2d")
     # 不能跳过坏的 person，否则多人画面可能被误判为单人。
     converted = [_convert_person(person, size) for person in persons]
+    ids = [person["id"] for person in converted]
+    if len(ids) != len(set(ids)):
+        raise ValueError("duplicate_person_id")
     return {"timestamp": received_at, "persons": converted}
 
 
-def vop_to_follow_frame(payload, received_at):
-    """Select the first qualifying person in VOP list order; no identity lock."""
-    if not isinstance(payload, dict) or not _finite_number(payload.get("timestamp")):
-        raise ValueError("invalid_vop_frame")
-    latency = payload.get("latency_ms", 0)
-    if not _finite_number(latency) or not 0 <= latency <= 1000:
-        raise ValueError("invalid_vop_latency")
-    age = time.time() - (payload["timestamp"] - latency / 1000)
-    if not 0 <= age <= 1.0 or payload.get("available") is False or payload.get("error"):
-        raise ValueError("stale_or_unavailable_vop")
-    objects = payload.get("objects")
-    if not isinstance(objects, list) or len(objects) > 1000:
-        raise ValueError("invalid_vop_objects")
-    if "count" in payload and (type(payload["count"]) is not int or
-                               payload["count"] != len(objects)):
-        raise ValueError("invalid_vop_count")
-    persons = []
-    for obj in objects:
-        if not isinstance(obj, dict):
-            raise ValueError("invalid_vop_object")
-        if obj.get("name") not in ("person", "human", "人"):
-            continue
-        position, confidence = obj.get("position"), obj.get("confidence")
-        if (not isinstance(position, list) or len(position) != 2 or
-                not all(_finite_number(v) and -1 <= v <= 1 for v in position) or
-                not _finite_number(confidence) or not 0 <= confidence <= 1):
-            raise ValueError("invalid_vop_person")
-        if confidence >= .55:
-            persons.append({"id": "first_vop_person", "position": position})
-            break
-    return {"timestamp": received_at, "persons": persons}
 
 
 class FollowCard:
@@ -219,18 +199,18 @@ class StationaryFollowPlugin:
     def get_tool(self):
         return {
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
-            "description": "G1 原地小跟班 V1：跟随 VOP 列表中第一个置信度达标的人的水平位置，原地低速转向，无人或超时停转；不锁定身份。",
+            "description": "G1 原地小跟班：使用 pose 骨架检测流，单人时锁定人物 ID，优先腿部关键点中心、回退人物框；原地低速转向，目标丢失或断流暂停。",
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
                     "action": {"type": "string", "enum": ["start", "stop", "info"]},
-                    "input_topic": {"type": "string", "description": "VOP /objects 检测流话题"},
+                    "input_topic": {"type": "string", "description": "pose /poses/skeleton 骨架话题（sensor/pose2d）"},
                 },
                 "x-action-params": {"start": {"params": ["input_topic"]},
                                     "stop": {"params": []}, "info": {"params": []}},
                 "x-resource": "base",
             },
-            "topic_in": [{"format": "data/json", "desc": "VOP 人物检测流（/objects）"}],
+            "topic_in": [{"format": "sensor/pose2d", "desc": "pose 人体骨架流（/poses/skeleton）"}],
             "topic_out": [{"topic": self._output, "format": "data/json"}],
         }
 
@@ -260,7 +240,7 @@ class StationaryFollowPlugin:
                 if topics and isinstance(topics[0], str):
                     topic = topics[0].strip()
             if not topic:
-                return {"state": "error", "error": "请在画布连接 VOP /objects 输出"}
+                return {"state": "error", "error": "请在画布连接 pose 的 /poses/skeleton 输出"}
             with self._lock:
                 if (self._node is not None or self._cleanup_in_progress or
                         self._worker is not None and self._worker.is_alive()):
@@ -309,7 +289,7 @@ class StationaryFollowPlugin:
             received_at = self._clock()
             try:
                 payload = json.loads(message.data)
-                frame = vop_to_follow_frame(payload, received_at)
+                frame = pose2d_to_follow_frame(payload, received_at)
                 source_stamp = payload["timestamp"]
                 if (self._last_source_stamp is not None and
                         source_stamp <= self._last_source_stamp):
@@ -320,7 +300,7 @@ class StationaryFollowPlugin:
             except (ValueError, TypeError, KeyError, json.JSONDecodeError,
                     UnicodeDecodeError):
                 # 坏帧不永久停用，只暂停，等待下一帧。
-                self._last_decision = self._controller.pause("invalid_vop")
+                self._last_decision = self._controller.pause("invalid_pose")
             self._last_received = received_at
 
     def _publish(self, decision, result=None):
@@ -369,7 +349,7 @@ class StationaryFollowPlugin:
                                           "admission_reason": ready.get("reason"),
                                           "base_available": state.get("base_available")}
                             else:
-                                # State queries may block while newer VOP frames arrive.
+                                # State queries may block while newer pose frames arrive.
                                 # Re-read both freshness and direction before sending.
                                 with self._lock:
                                     watchdog = self._controller.tick(
