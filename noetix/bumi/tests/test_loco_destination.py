@@ -189,6 +189,41 @@ def _rotate_plugin(module, monkeypatch, fake):
         {}, 'robot', types.SimpleNamespace(add_node=lambda n: None), fake)
 
 
+@pytest.mark.parametrize("mode, command", [(2, "DEFAULT"), (3, "RUN")])
+def test_stream_velocity_and_zero_follow_observed_mode(monkeypatch, mode, command):
+    module, _ = _load_device(monkeypatch)
+    fake = FakeHighCtrl(mode=mode)
+    sent = []
+    fake.publish_cmd = lambda *args: sent.append(args)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    plugin.publish_velocity(0.9, 0, 0)
+    plugin.publish_velocity(0, 0, 0)
+    assert sent == [(0.9, 0, 0, command, 0), (0, 0, 0, command, 0)]
+
+    # An external stop or mode change must not be undone by a cached RUN.
+    fake.mode = 30
+    plugin.publish_velocity(0, 0, 0)
+    assert sent[-1] == (0, 0, 0, "DEFAULT", 0)
+    # Explicit stop keeps its direct, feedback-independent brake path.
+    plugin._stop_move()
+    assert sent[-1] == (0, 0, 0, "DEFAULT", 0)
+
+
+def test_stream_zero_still_sends_when_mode_feedback_fails(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    fake = FakeHighCtrl(mode=3)
+    sent = []
+    fake.publish_cmd = lambda *args: sent.append(args)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+
+    def unavailable():
+        raise OSError("mode feedback unavailable")
+
+    fake.get_mode = unavailable
+    plugin.publish_velocity(0, 0, 0)
+    assert sent == [(0, 0, 0, "DEFAULT", 0)]
+
+
 def wait_rotate(plugin, timeout_s=120):
     """轮询 status 至 idle，返回 last_result（ACP 异步后行为测试的取结果方式）。"""
     deadline = time.monotonic() + timeout_s

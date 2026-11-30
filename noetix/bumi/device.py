@@ -476,7 +476,14 @@ class LocoPlugin:
         with separate limiters can interleave inside a single publish, and the
         SDK has no way to tell us that happened.
         """
-        self._publish_cmd(x, y, z, _get_default_cmd(), 0)
+        # Match the App's whole-body command, including zero velocity. Read
+        # actual mode so a stop cannot re-enter walking after an external stop.
+        try:
+            whole_body = self._high_ctrl.get_mode() == 3
+        except Exception:
+            whole_body = False
+        command = _get_control_cmd("RUN") if whole_body else _get_default_cmd()
+        self._publish_cmd(x, y, z, command, 0)
 
     def _preempt_servo(self, reason: str) -> bool:
         """An explicit action outranks a streaming policy.
