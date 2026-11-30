@@ -1,0 +1,9 @@
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+WORKDIR /work
+COPY motion_state.py preset_postures.py preset_robot.py primebot/q1/
+COPY deploy/motion_state_debug.py deploy/motion_state_debug.yaml primebot/q1/deploy/
+ENV PYTHONPATH=/work PYTHONUNBUFFERED=1
+EXPOSE 15759
+ENTRYPOINT []
+CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && exec /usr/bin/python3 /work/primebot/q1/deploy/motion_state_debug.py"]

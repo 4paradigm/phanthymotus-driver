@@ -31,6 +31,25 @@
 | `available_actions` | 当前通过本地前置检查且所需服务可用的动作名称 |
 | `fresh/state` | 数据是否新鲜；`live` 为有效、`waiting` 为等待数据、`stale` 为数据缺失或过期 |
 
+`posture.orientation_estimate` 增加直立 `upright`、仰卧朝向 `supine`、俯卧朝向 `prone`、
+侧躺朝向 `side_lying`、倒置 `inverted` 和无法判定 `unknown`。它由驱动对机身上报的
+四元数进行归一化，将世界重力方向投影到机身坐标系推算；`source_kind=driver_inferred`，
+不是厂商直接输出的姿态枚举。`gravity_body_xyz`、`source`、`frame_id` 保留判断依据。
+目前只识别已检查的 `/torso_imu_orientation` 或 `/aima/hal/imu/state` 的 `q1_imu_state`
+坐标系；其他来源／坐标系、无效或过期数据，以及同时满足多个方向阈值的边界姿态均显示未知。
+
+显示分类参考本机 Q1 运控 `security_guard.yaml` 的重力分量阈值 0.7，采用机身 X 向前、
+Y 向左、Z 向上的坐标约定。仰卧／俯卧方向仍需实机验收；它仅表示躯干朝向，不能确认身体
+接地或动作完成，`physical_state_confirmed=false`。旧的 `posture.classification` 粗分类、
+`upright` 字段及动作检查保持原样，**动作直立门槛仍为 `body_up_z > 0.85`，新显示分类不参与授权**。
+`posture.folded.state=unknown`、`confirmed=null`：目前没有接入可确认折叠形态的反馈，
+不会由收储模式 1001、仰卧／俯卧朝向或历史指令猜测折叠完成。
+
+来源标注：`posture.provenance` 区分机身四元数与驱动计算的姿态角／粗分类；
+`workmode`、`motion` 的 `source_kind=robot_reported` 表示原始运控字段来自机身，
+中文及枚举名称映射标为 `labels_source=driver_mapping`；
+`assessment.readiness_source=driver_precheck` 表示动作条件是驱动的本地预检查。
+
 卡片和动作卡共用一个厂商 DDS 进程。状态卡只读取订阅缓存，**不调用运动服务，也不周期调用
 GetMcAction**。厂商进程以最多一帧的队列传递最新观察；即使动作服务等待回复，订阅仍可更新。
 Core 的 `info` 仅返回本地快照，不阻塞服务发现；首次连接可能需要数十秒。
@@ -45,14 +64,41 @@ Core 的 `info` 仅返回本地快照，不阻塞服务发现；首次连接可�
 只表示根据实时遥测可以提出请求，动作卡实际执行前仍查询 RPC、核对实时模式和状态，
 最终由官方运控决定是否接受。停止动作卡、已有请求处理或所需服务不可用时，不报告可提交。
 
-身体朝向与运控模式分开显示：SDK 消息提供的是姿态角和模式，没有直接给出经验证的
-“仰卧／俯卧／收储已完成”分类。卡片不会把 `LIE_FACE_UP`、`LIE_FACE_DOWN` 或 `STORE_DEFAULT`
+身体朝向与运控模式分开显示：当前接入的 SDK 消息提供姿态角和模式，没有直接给出经验证的
+“仰卧／俯卧／收储已完成”分类。新增仰卧／俯卧标签为朝向推算。卡片不会把
+`LIE_FACE_UP`、`LIE_FACE_DOWN` 或 `STORE_DEFAULT`
 的模式回执当作对应身体姿态完成，也不会把 IMU 直立等同于双脚稳定着地。
 收储、仰面躺下、俯卧等保留为运控模式提示；不能确定的物理姿态保持未知。
 `is_fallen` 是官方防摔检测标志，可能保持到重新解锁，不等同于对当前躺姿的分类。
 
 本分支基于 #584 的 Q1 基础驱动及 #629 已验收动作卡，在独立 `feat/q1-motion-state`
 分支开发。构建仍使用既有消息定义；本次没有增加 SDK 编译依赖或改变机身官方运控。
+
+### 独立只读调试部署
+
+`deploy/motion_state_debug.py` 只注册 `motion_state`，复用被动遥测进程，
+不注册 `preset_postures` 或任何移动卡片。`start/stop/info` 均不发送机身动作；
+退出时关闭自己的遥测进程。该入口可与完整 Q1 驱动并行运行。
+
+默认使用端口 `15759`、Core 注册标识 `primebot-q1-motion-state-debug`、显示名
+“启元 Q1 状态卡调试（只读）”，话题为 `/primebot_q1_motion_debug/motion/state`。
+部署前检查端口和 Core 注册是否已有占用；可通过 `CONFIG_PATH` 指定独立配置。
+调试流的动作条件只是当前遥测下的本地预检查，不代表其他控制实例空闲或已批准运动。
+
+在已具备本分支文件和 ROS 环境的镜像中，从 `/work` 运行：
+
+```bash
+source /opt/ros/humble/setup.bash
+source /q1_ws/install/setup.bash
+PYTHONPATH=/work AGENT_CORE_URL=https://localhost:15678 python3 primebot/q1/deploy/motion_state_debug.py
+```
+
+完整驱动的标准构建和入口保持不变。调试容器／镜像应命名为
+`q1-motion-state-debug-<commit>`／`q1-motion-state-debug:<commit>`，并记录基础镜像版本；
+基于 bot 镜像增量构建的调试镜像不是原始 bot 发布镜像。正式替换共享驱动需统一协调。
+独立镜像可在 `primebot/q1` 目录使用 `deploy/Dockerfile.motion-state-debug` 构建，
+通过 `--build-arg BASE_IMAGE=<已验证的Q1镜像>` 明确指定包含 ROS、SDK 和公共运行时的基础镜像。
+机身部署沿用主机网络和 Core DDS 配置的只读挂载，并将 `AGENT_CORE_URL` 指向实际 Core。
 
 ## preset_postures 出厂动作卡片
 

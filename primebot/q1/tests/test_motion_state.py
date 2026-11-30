@@ -1,6 +1,7 @@
 """Local motion-state contract tests; no ROS, DDS, RPC or robot connection."""
 import copy
 import json
+import math
 import sys
 import unittest
 from pathlib import Path
@@ -9,8 +10,9 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from motion_state import MotionStateCard, motion_state_payload
+from motion_state import MotionStateCard, motion_state_payload, orientation_estimate
 from preset_postures import BASIC_POSTURES, MOTIONS, PRESETS
+from preset_robot import orientation_details
 
 
 NOW = 1000.0
@@ -36,6 +38,7 @@ def fresh_snapshot():
             "posture": {
                 "upright": True, "classification": "upright", "label": "直立朝向",
                 "source": "/torso_imu_orientation", "age_s": .125,
+                "frame_id": "q1_imu_state",
                 "quaternion_xyzw": [0., 0., 0., 1.],
                 "roll_pitch_yaw_rad": [0., 0., 0.], "ground_contact_confirmed": None,
             },
@@ -231,6 +234,105 @@ class MotionStatePayloadTests(unittest.TestCase):
         self.assert_available(data, {"stand_up", "store_default"})
 
 
+class OrientationEstimateTests(unittest.TestCase):
+    def pose(self, quaternion):
+        return {"quaternion_xyzw": quaternion, "fresh": True,
+                "source": "/torso_imu_orientation", "frame_id": "q1_imu_state"}
+
+    def test_principal_body_orientations(self):
+        half = math.sqrt(.5)
+        cases = (([0, 0, 0, 1], "upright", [0, 0, -1]),
+                 ([0, -half, 0, half], "supine", [-1, 0, 0]),
+                 ([0, half, 0, half], "prone", [1, 0, 0]),
+                 ([half, 0, 0, half], "side_lying", [0, -1, 0]),
+                 ([-half, 0, 0, half], "side_lying", [0, 1, 0]),
+                 ([1, 0, 0, 0], "inverted", [0, 0, 1]))
+        for q, expected, gravity in cases:
+            with self.subTest(expected=expected, q=q):
+                result = orientation_estimate(self.pose(q))
+                self.assertEqual(result["classification"], expected)
+                for actual, target in zip(result["gravity_body_xyz"], gravity):
+                    self.assertAlmostEqual(actual, target)
+                self.assertEqual(result["source_kind"], "driver_inferred")
+                self.assertIs(result["physical_state_confirmed"], False)
+
+    def test_heading_quaternion_sign_and_scale_do_not_swap_supine_and_prone(self):
+        for pitch, expected in ((-math.pi/2, "supine"), (math.pi/2, "prone")):
+            for yaw in (0, math.pi/2, math.pi, -math.pi/2):
+                # Independent yaw-about-world-Z followed by body pitch.
+                sy, cy = math.sin(yaw/2), math.cos(yaw/2)
+                sp, cp = math.sin(pitch/2), math.cos(pitch/2)
+                for scale in (1, -1, 3):
+                    q = [scale*v for v in (-sy*sp, cy*sp, sy*cp, cy*cp)]
+                    with self.subTest(pitch=pitch, yaw=yaw, scale=scale):
+                        self.assertEqual(orientation_estimate(self.pose(q))["classification"], expected)
+
+    def test_ambiguous_diagonal_is_unknown_instead_of_forcing_a_pose(self):
+        q = [0, math.sin(math.pi/8), 0, math.cos(math.pi/8)]
+        result = orientation_estimate(self.pose(q))
+        self.assertEqual(result["classification"], "unknown")
+        self.assertIn("分类边界", result["reason"])
+
+    def test_unknown_source_frame_and_expired_data_do_not_receive_pose_labels(self):
+        for field, value in (("source", "/unverified/imu"), ("frame_id", "other_imu"),
+                             ("frame_id", None), ("fresh", False)):
+            pose = self.pose([0, -math.sqrt(.5), 0, math.sqrt(.5)])
+            pose[field] = value
+            result = orientation_estimate(pose)
+            self.assertEqual(result["classification"], "unknown")
+            self.assertIsNone(result["gravity_body_xyz"])
+        pose = self.pose([0, 0, 0, 1])
+        pose["source"] = "/aima/hal/imu/state"
+        self.assertEqual(orientation_estimate(pose)["classification"], "upright")
+
+    def test_invalid_quaternion_returns_serializable_unknown(self):
+        for q in (None, [], [0, 0, 1], [0, 0, 0, 0], [False, 0, 0, 1],
+                  ["0", 0, 0, 1], [float("nan"), 0, 0, 1],
+                  [float("inf"), 0, 0, 1], [1e308]*4):
+            with self.subTest(q=q):
+                result = orientation_estimate(self.pose(q))
+                self.assertEqual(result["classification"], "unknown")
+                json.dumps(result, allow_nan=False)
+
+    def test_display_threshold_does_not_relax_actuator_upright_guard(self):
+        pitch = math.radians(40)
+        q = SimpleNamespace(x=0., y=math.sin(pitch/2), z=0., w=math.cos(pitch/2))
+        snapshot = fresh_snapshot()
+        snapshot["sample"]["posture"].update(orientation_details(q))
+        data = motion_state_payload(snapshot, NOW)
+        self.assertEqual(data["posture"]["orientation_estimate"]["classification"], "upright")
+        self.assertIs(data["posture"]["upright"], False)  # Original >0.85 guard remains.
+        for action in (*PRESETS, *MOTIONS, "lie_face_up", "lie_face_down"):
+            self.assertIs(data["action_readiness"][action]["can_request"], False, action)
+        self.assertIs(data["action_readiness"]["stand_up"]["can_request"], True)
+
+    def test_folded_remains_unknown_for_every_mode_and_orientation(self):
+        for mode in (1, 1001, 1002, 1008, 1009, 1010):
+            for pitch in (-math.pi/2, 0, math.pi/2):
+                snapshot = fresh_snapshot()
+                snapshot["sample"]["common"][1]["action"]["value"] = mode
+                q = SimpleNamespace(x=0., y=math.sin(pitch/2), z=0., w=math.cos(pitch/2))
+                snapshot["sample"]["posture"].update(orientation_details(q))
+                data = motion_state_payload(snapshot, NOW)
+                self.assertEqual(data["posture"]["folded"]["state"], "unknown")
+                self.assertIsNone(data["posture"]["folded"]["confirmed"])
+                self.assertIs(data["posture"]["orientation_estimate"]["physical_state_confirmed"], False)
+
+    def test_provenance_and_expiry_are_explicit(self):
+        snapshot = fresh_snapshot()
+        data = motion_state_payload(snapshot, NOW)
+        self.assertEqual(data["posture"]["provenance"]["quaternion_xyzw"], "robot_reported")
+        self.assertEqual(data["posture"]["provenance"]["classification"], "driver_inferred")
+        self.assertEqual(data["workmode"]["source_kind"], "robot_reported")
+        self.assertEqual(data["motion"]["source_kind"], "robot_reported")
+        self.assertEqual(data["assessment"]["readiness_source"], "driver_precheck")
+        expired = motion_state_payload(snapshot, NOW + .376)
+        self.assertEqual(expired["posture"]["orientation_estimate"]["classification"], "unknown")
+        self.assertIsNone(expired["posture"]["orientation_estimate"]["gravity_body_xyz"])
+        self.assertEqual(expired["posture"]["folded"]["state"], "unknown")
+        self.assertEqual(expired["available_actions"], [])
+
+
 class MotionStateCardTests(unittest.TestCase):
     def setUp(self):
         # Substitute the ROS boundary before construction; no ROS installation
@@ -256,7 +358,7 @@ class MotionStateCardTests(unittest.TestCase):
         self.assertEqual(definition["inputSchema"]["properties"], {})
         self.assertEqual(definition["topic_out"],
                          [{"topic": "/test_q1/motion/state", "format": "data/json"}])
-        self.node_factory.assert_called_once_with("primebot_q1_motion_state", context=self.ros.ctx_core)
+        self.node_factory.assert_called_once_with("test_q1_motion_state", context=self.ros.ctx_core)
         self.ros.executor_core.add_node.assert_called_once_with(self.node)
         self.assertEqual(self.presets.mock_calls, [])
 
