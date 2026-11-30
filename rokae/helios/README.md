@@ -79,6 +79,8 @@
 
 默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
 
+`estop` 的共享 `state_url` 同时用于急停、上电和运行时间。通过画布覆盖 iNex 地址时，请在 `joints` 与 `estop` 填写同一地址。在 `estop` 的地址栏输入 `default` 可恢复部署配置。驱动收到有效的新地址后会切换三路连接，相关字段在收到新数据前显示为 `null`。
+
 `config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。WebSocket 仅用于读取状态，不安装或运行厂家运动 SDK。
 
 ## 本地验证

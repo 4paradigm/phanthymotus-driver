@@ -4,6 +4,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 from aiohttp import web
 
 from common.vendor_runtime import DriverBundle
@@ -107,6 +108,98 @@ def test_estop_canvas_stop_releases_ros_resources_and_can_restart(monkeypatch):
     second_node.create_timer.assert_called_once()
     bundle.dispatch("estop", {"action": "stop"})
     second_node.destroy_node.assert_called_once_with()
+
+
+def test_estop_shared_state_url_switches_all_sources(monkeypatch):
+    async def scenario():
+        connections = {"primary": set(), "alternate": set()}
+
+        async def handler(request):
+            endpoint = request.match_info["endpoint"]
+            alternate = endpoint == "alternate"
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            connections[endpoint].add(ws)
+            try:
+                message = await ws.receive_json()
+                if message["method"] == "system/uptime":
+                    reply = {"id": message["id"], "result": {
+                        "system_uptime_s": 220 if alternate else 120,
+                    }}
+                else:
+                    topic, = message["params"]
+                    params = {
+                        "safety/estop_status": {"estop_active": alternate, "source_mask": 2 if alternate else 0},
+                        "robot/system_status": {"powered_mask": 1 if alternate else 0},
+                    }
+                    reply = {"method": topic, "params": params[topic]}
+                await ws.send_json(reply)
+                async for _ in ws:
+                    pass
+            finally:
+                connections[endpoint].discard(ws)
+            return ws
+
+        app = web.Application()
+        app.router.add_get("/{endpoint}", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        base = f"ws://127.0.0.1:{runner.addresses[0][1]}"
+        primary, alternate = f"{base}/primary", f"{base}/alternate"
+        monkeypatch.setenv("HELIOS_STATE_URL", primary)
+        card = HeliosEstop({"state_url": f"{base}/unused"})
+        bundle = DriverBundle([card])
+
+        async def dispatch(action, **args):
+            return await asyncio.to_thread(bundle.dispatch, "estop", {"action": action, **args})
+
+        async def expect_source(endpoint, other, enabled, uptime):
+            async def check():
+                while True:
+                    data = card.payload()
+                    if (not connections[other] and len(connections[endpoint]) == 3
+                            and data["is_estop"] is enabled and data["is_remote_estop"] is False
+                            and data["is_power_on"] is enabled
+                            and data["work_time"] is not None and uptime <= data["work_time"] < uptime + 10):
+                        return
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(check(), 3)
+
+        try:
+            field = bundle.get_all_tools()[0]["configSchema"]["properties"]["state_url"]
+            assert field["scope"] == "shared" and field["x-sensitive"] is True
+            await dispatch("start")
+            await expect_source("primary", "alternate", False, 120)
+
+            for invalid in ("https://localhost/invalid", 1):
+                with pytest.raises(ValueError, match="state_url"):
+                    await dispatch("config", state_url=invalid)
+            await expect_source("primary", "alternate", False, 120)
+
+            assert (await dispatch("config", state_url=alternate))["state"] == "configured"
+            await expect_source("alternate", "primary", True, 220)
+            active = connections["alternate"].copy()
+            await dispatch("config", state_url=alternate)
+            await dispatch("config")
+            assert connections["alternate"] == active
+
+            await dispatch("stop")
+            await dispatch("config", state_url="default")
+            assert card.payload()["state"] == "idle"
+            await dispatch("start")
+            await expect_source("primary", "alternate", False, 120)
+
+            await dispatch("stop")
+            await dispatch("start", state_url=alternate)
+            await expect_source("alternate", "primary", True, 220)
+        finally:
+            await asyncio.to_thread(card.stop)
+            await runner.cleanup()
+
+    asyncio.run(scenario())
 
 
 def test_estop_stream_clears_state_until_new_valid_sample_after_reconnect(monkeypatch):
