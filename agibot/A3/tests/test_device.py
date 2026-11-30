@@ -1903,7 +1903,7 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertIn("10.42.10.11:50807", url)
         self.assertEqual(body["command"], "MappingCommand_START_MAPPING")
         self.transport.responses["MappingService/StopMapping"] = {"data": {"map_id": "3"}}
-        saved = spatial.dispatch("stop_save", {"map_name": "lobby"})
+        saved = spatial.dispatch("stop_mapping", {"map_name": "lobby"})
         self.assertEqual(saved["data"], {"map_id": "3", "map_name": "lobby"})
         (_, save_body), = self.transport.calls_to("MappingService", "StopMapping")
         self.assertEqual(save_body["command"], "MappingCommand_SAVING_MAP")
@@ -1979,7 +1979,7 @@ class RpcDispatchTests(unittest.TestCase):
         finished = threading.Event()
         with patch.object(device, "_acp_notify", side_effect=lambda *_: finished.set()) as notify:
             result = DriverBundle(self.plugins).dispatch(
-                "controlled_spatial", {"action": "navi_to_waypoint", "waypoint_name": "展厅入口"})
+                "controlled_spatial", {"action": "navigate_to_tag", "waypoint_name": "展厅入口"})
             self.assertTrue(finished.wait(timeout=2))
 
         (_, body), = self.transport.calls_to("PncService", "PlanningNaviToGoal")
@@ -2014,6 +2014,9 @@ class RpcDispatchTests(unittest.TestCase):
     def test_controlled_spatial_navi_to_goal_still_accepts_target_id(self):
         spatial = self._localized_spatial(3)
         with patch.object(spatial, "_nav_worker"):
+            for args in ({"waypoint_name": "展厅入口"}, {"target_id": -1}):
+                with self.subTest(args=args), self.assertRaisesRegex(ValueError, "target_id"):
+                    spatial.dispatch("navi_to_goal", {"map_id": 3, **args})
             spatial.dispatch("navi_to_goal", {"map_id": 3, "target_id": 0})
         (_, body), = self.transport.calls_to("PncService", "PlanningNaviToGoal")
         self.assertEqual(body["target_id"], 0)
@@ -2139,16 +2142,50 @@ class RpcDispatchTests(unittest.TestCase):
     def test_controlled_spatial_schema_declares_x_completion(self):
         schema = find_plugin(self.plugins, "controlled_spatial").get_tool()["inputSchema"]
         self.assertEqual(schema["x-completion"], {
-            "actions": ["navi_to_goal", "navi_to_waypoint", "navi_to_pose", "linear_to_goal",
-                        "linear_to_pose", "move_forward", "spin_turn", "linear_to_relative",
-                        "spin_turn_and_move_forward"],
+            "actions": ["navigate_to_tag", "navigate_to_pose", "navi_to_goal"],
             "timeout": 180})
         actions = schema["x-action-params"]
-        self.assertEqual(actions["list_waypoints"]["params"], ["map_id", "map_name"])
-        self.assertEqual(actions["navi_to_waypoint"]["params"], ["map_id", "map_name", "waypoint_name"])
-        self.assertEqual(actions["navi_to_waypoint"]["required"], ["waypoint_name"])
+        self.assertEqual(set(actions), {
+            "start_mapping", "stop_mapping", "list_maps", "current_map", "rename_map",
+            "load_map", "delete_map", "tag_place", "list_tags", "untag_place",
+            "update_waypoint", "rename_waypoint", "navigate_to_tag", "navigate_to_pose",
+            "navi_to_goal", "stop_nav", "get_pose",
+        })
+        self.assertEqual(actions["stop_mapping"]["required"], ["map_name"])
+        self.assertEqual(actions["list_tags"]["params"], ["map_id", "map_name"])
+        self.assertEqual(actions["navigate_to_tag"]["params"], ["map_id", "map_name", "waypoint_name"])
+        self.assertEqual(actions["navigate_to_tag"]["required"], ["waypoint_name"])
+        self.assertEqual(actions["navi_to_goal"]["params"], ["map_id", "map_name", "target_id"])
+        self.assertEqual(actions["navi_to_goal"]["required"], ["target_id"])
         self.assertNotIn("x-action-groups", schema)
         self.assertEqual(schema["properties"]["action"]["enum"], list(actions))
+
+    def test_controlled_spatial_load_map_selects_then_relocalizes(self):
+        spatial = self._localized_spatial(3)
+        self.transport.responses["MappingService/GetStoredMapNames"] = {
+            "data": {"map_lists": [{"map_id": "4", "map_name": "展厅"}]}}
+        with patch.object(spatial, "_current_map_id", return_value=4), \
+                patch.object(spatial, "_monitor_global_relocalization",
+                             return_value={"state": "ready", "map_id": 4}) as monitor:
+            self.assertEqual(spatial.dispatch("load_map", {"map_name": "展厅"}),
+                             {"state": "ready", "map_id": 4})
+        map_calls = self.transport.calls_to("MappingService", "SetCurrentWorkingMap")
+        reloc_calls = self.transport.calls_to("RelocalizationService", "StartGlobalRelocalization")
+        self.assertEqual([body["map_id"] for _, body in map_calls + reloc_calls], [4, 4])
+        monitor.assert_called_once()
+        self.assertEqual(monitor.call_args.args[0], 4)
+
+    def test_controlled_spatial_delete_map_requires_inactive_map(self):
+        spatial = self._localized_spatial(3)
+        with self.assertRaisesRegex(ValueError, "当前工作地图"):
+            spatial.dispatch("delete_map", {"map_id": 3})
+        self.assertEqual(self.transport.calls_to("MappingService", "DeleteMap"), [])
+        self.transport.responses["MappingService/GetStoredMapNames"] = {
+            "data": {"map_lists": [{"map_id": "4", "map_name": "展厅"}]}}
+        self.assertEqual(spatial.dispatch("delete_map", {"map_name": "展厅"})["data"],
+                         {"map_id": 4, "map_name": "展厅"})
+        (_, body), = self.transport.calls_to("MappingService", "DeleteMap")
+        self.assertEqual((body["command"], body["map_id"]), ("MappingCommand_DELETE_MAP", 4))
 
     def test_controlled_spatial_selects_maps_by_unique_name(self):
         spatial = self._localized_spatial(3)
@@ -2527,7 +2564,7 @@ class RpcDispatchTests(unittest.TestCase):
             spatial.waypoint_db = Path(folder) / "waypoints.sqlite3"
             results = []
             worker = threading.Thread(target=lambda: results.append(spatial.dispatch(
-                "start_global_relocalization", {"map_id": 3})), daemon=True)
+                "load_map", {})), daemon=True)
             worker.start()
             self.assertTrue(started.wait(timeout=2))
             try:

@@ -47,13 +47,13 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 | HalAudioService@HDU:56666 | GetAudioVolume / SetAudioVolume | `audio` (`get_volume`/`set_volume`/`mute`/`unmute`) | `type` `SPEAKER_BUILT_IN`; driver hard-caps at 70 (>70 risks damage) |
 | HalAudioService@HDU:56666 | PlayFile / StopPlay | `audio` (`play`/`stop_play`) | raw file playback (TTS alternative) |
 | ResourceService@HDU:51049 | GetResourceList | `list` actions on `motion_play` (motion) / `face_play` (emoticon) / `audio` (audio) / `skill_play` (skill, `list_offring_work` for offring_work) + `controlled_spatial` (`list_maps`, map class) | resource_list card dissolved into the play cards |
-| MappingService@ADU:50807 | StartMapping / StopMapping | `controlled_spatial` (`start_mapping`/`stop_save`/`stop_discard`) | StopMapping with `map_name` = SAVING_MAP |
-| MappingService@ADU:50807 | Get2DWholeMap | `controlled_spatial` (`get_map`) / `spatial_map` | resolution/origin/occupancy grid; `spatial_map` republishes it as a `sensor/mapping` point cloud |
+| MappingService@ADU:50807 | StartMapping / StopMapping | `controlled_spatial` (`start_mapping`/`stop_mapping`) | StopMapping with `map_name` = SAVING_MAP |
+| MappingService@ADU:50807 | Get2DWholeMap | `spatial_map` | resolution/origin/occupancy grid; `spatial_map` republishes it as a `sensor/mapping` point cloud |
 | MappingService@ADU:50807 | GetStoredMapNames / GetCurrentWorkingMap / RenameMap | `controlled_spatial` (`list_maps`/`current_map`/`rename_map`) | |
-| LocalizationService@ADU:50807 | GetTopoMsgs | `controlled_spatial` (`list_waypoints`, `navi_to_waypoint`, `tag_place`) | List native waypoints and resolve their names to IDs. `tag_place` checks native names before saving a driver waypoint. |
-| PncService@ADU:53176 | ActionNaviToPose / ActionNaviToPoint / … | `controlled_spatial` (`navi_to_goal`/`navi_to_pose`/`linear_to_goal`/`linear_to_pose`/`move_forward`/`spin_turn`) | `task_id=0` auto-assigns; driver remembers the assigned id |
-| PncService@ADU:53176 | ActionGetState | `controlled_spatial` (`nav_state`) | |
-| PncService@ADU:53176 | ActionCancelTask / ActionEmergencyStop / … | `controlled_spatial` (`cancel`/`pause`/`resume`) | |
+| LocalizationService@ADU:50807 | GetTopoMsgs | `controlled_spatial` (`list_tags`, `navigate_to_tag`, `tag_place`) | List native waypoints and resolve their names to IDs. `tag_place` checks native names before saving a driver waypoint. |
+| PncService@ADU:53176 | ActionNaviToPose / ActionNaviToPoint / … | `controlled_spatial` (`navi_to_goal`/`navigate_to_pose`/`navigate_to_tag`) | `task_id=0` auto-assigns; driver remembers the assigned id |
+| PncService@ADU:53176 | ActionGetState | `controlled_spatial` navigation completion polling | |
+| PncService@ADU:53176 | ActionCancelTask / ActionEmergencyStop / … | `controlled_spatial` (`stop_nav`) | |
 | SLAMRelocalizationService@ADU:50583 | SLAMStartNormalRelocalization | `controlled_spatial` (`start_relocalization`) | required before navigation |
 | SLAMRelocalizationService@ADU:50583 | SLAMStopNormalRelocalization | `controlled_spatial` (`stop_relocalization`) | optional `reloc_pose` |
 | SkillPilotService@ADU:50583 | AutoCharging | `auto_charging` | command START/STOP/RESET; trigger AGENT=1 |
@@ -137,8 +137,12 @@ Map-selection actions accept either `map_id` or `map_name`. Names are matched
 exactly, with surrounding whitespace ignored. The driver rejects ambiguous
 names and checks the saved map list before saving or renaming a map.
 
-Use `set_current_map` to select the saved map and call
-`start_global_relocalization`. The call waits for the localization outcome.
+Use `stop_mapping` with a new `map_name` to save the map. Use `load_map`
+with a saved map ID or unique name to select it and wait for global
+relocalization. With neither parameter, it relocalizes the current map.
+Use `get_pose` to read the current pose and localization state.
+Use `delete_map` with an ID or unique name to delete a saved map after
+switching away from it. It calls the vendor's `MappingService/DeleteMap`.
 It requires SLAM to finish relocalizing, restart tracking, and produce three
 distinct fresh map-frame odometry samples after that transition. It then
 returns `state: ready` and the confirmed pose. The SLAM RPC exposes running flags, so the driver uses these checks as
@@ -146,9 +150,7 @@ readiness criteria. If it cannot confirm readiness within 45 seconds, it
 attempts to cancel the task and keeps waypoint recording and navigation gated.
 The same call returns `state: failed` and `reason` when readiness cannot be
 confirmed. Global relocalization requires no manual stop in the canvas.
-`relocalization_state` queries the SLAM task. For manual localization, use `start_relocalization`
-with the map directory and `stop_relocalization` with all of `x`, `y` and
-`angle` (optionally `z`) to submit the initial pose. Omit the pose to cancel.
+Previous action names and diagnostic actions remain available to direct callers for compatibility.
 
 Call `controlled_spatial` with
 `{"action":"tag_place","waypoint_name":"Entrance"}` to save the next fresh map-frame
@@ -160,11 +162,13 @@ fragment. This host Jazzy process joins the vendor Discovery Servers on domain
 232. The two service variables configure it at runtime and add no image layers
 or packages. Its messages retain the original frame and timestamp.
 
-`list_waypoints` returns native and recorded points for the selected map. Recorded
+`list_tags` returns native and recorded points for the selected map. Recorded
 points have `source: recorded`, `point_id: null`, a persistent `waypoint_id`,
 and a saved map-frame pose. Use `rename_waypoint`, `update_waypoint`, or
-`delete_waypoint` to maintain recorded points by name. They
+`untag_place` to maintain recorded points by name. They
 persist in `/opt/phanthy-motus/data/a3/waypoints.sqlite3` on the mounted host data
-directory. `navi_to_waypoint` uses pose navigation for recorded points and the
-vendor point ID for native points. Navigation requires current map localization
+directory. Use `navi_to_goal` with `target_id` for a native topology point, or
+`navigate_to_tag` with `waypoint_name` for a native or recorded point.
+`navigate_to_tag` uses pose navigation for recorded points and the vendor
+point ID for native points. Navigation requires current map localization
 and reports device task completion or failure through ACP.
