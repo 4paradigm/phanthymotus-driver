@@ -15,6 +15,33 @@ from urllib.request import Request, HTTPRedirectHandler, HTTPSHandler, build_ope
 from uuid import uuid4
 
 
+# Base64 must be strictly below 1,000,000 bytes: 4 * ceil(n / 3).
+MAX_IMAGE_BYTES = 749_997
+
+
+def _validate_image_bytes(filename, raw):
+    if not raw or len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError("图片必须为 1..749,997 字节，Base64 小于 1,000,000 字节。")
+    suffix = Path(filename).suffix.lower()
+    is_png = raw.startswith(b"\x89PNG\r\n\x1a\n")
+    is_jpeg = raw.startswith(b"\xff\xd8\xff")
+    if not ((suffix == ".png" and is_png) or
+            (suffix in (".jpg", ".jpeg") and is_jpeg)):
+        raise ValueError("仅支持扩展名与文件头匹配的 PNG/JPEG 图片。")
+
+
+def validate_image_upload(filename, stream):
+    """Validate bounded bytes before file_intake can create a stored upload."""
+    from common.file_intake import IntakeError
+    raw = stream.read(MAX_IMAGE_BYTES + 1)
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise IntakeError("image exceeds the 749,997 byte limit", status=413)
+    try:
+        _validate_image_bytes(filename, raw)
+    except ValueError as error:
+        raise IntakeError(str(error), status=415) from None
+
+
 def _reply(status, message, **extra):
     result = {"ok": status in ("accepted", "queued", "sending", "ready", "idle", "configured"),
               "status": status, "message": message, **extra}
@@ -252,16 +279,12 @@ class FanshiMessageSendPlugin:
         path = Path(raw_path).resolve(strict=True)
         if not any(path.is_relative_to(root.resolve()) for root in self._image_roots):
             raise ValueError("图片必须位于驱动图片目录或文件上传目录。")
-        if not path.is_file() or path.suffix.lower() not in (".png", ".jpg", ".jpeg"):
-            raise ValueError("仅支持 PNG/JPEG 图片。")
+        if not path.is_file():
+            raise ValueError("图片路径必须指向文件。")
         with path.open("rb") as stream:
-            raw = stream.read(750_001)
-        if not (raw.startswith(b"\x89PNG\r\n\x1a\n") or raw.startswith(b"\xff\xd8\xff")):
-            raise ValueError("文件内容不是 PNG/JPEG。")
-        encoded = base64.b64encode(raw).decode("ascii")
-        if len(encoded) >= 1_000_000:
-            raise ValueError("图片 Base64 必须小于 1,000,000 字节，请先缩小图片。")
-        return encoded
+            raw = stream.read(MAX_IMAGE_BYTES + 1)
+        _validate_image_bytes(path.name, raw)
+        return base64.b64encode(raw).decode("ascii")
 
     def _payload(self, group, args):
         text, path, userid = (args.get(k, "") for k in ("text", "image_path", "at_userid"))

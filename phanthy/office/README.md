@@ -142,6 +142,8 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 
 - 图片选择器标注 `uploadTo: mcp`，通过 Office 的 `POST /file/upload` 上传，
   返回的路径属于 Office 容器，可直接用于 `image_path`。
+  Office 将单文件限制为 749,997 字节，另为 multipart 封装保留 64 KiB；
+  超过请求上限时不读取请求正文，超限文件或扩展名/文件头不匹配的图片在保存前拒绝。
 - 拍照工具产出的文件需要在 Office 能读取的共享目录：
   `/opt/phanthy-motus/data/images`；已有 `/work/resource/images/` 路径映射到该目录。
   其他容器的私有 `/tmp` 文件须上传/转存后再发送，不能仅凭同名路径读取。

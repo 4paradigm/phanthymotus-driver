@@ -2,6 +2,7 @@
 import base64
 from contextlib import ExitStack
 import importlib.util
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -349,6 +350,7 @@ class OfficeIntegrationTests(unittest.TestCase):
         bundle = main.DriverBundle(device.build_plugins({}))
         sender = next(p for p in bundle.plugins if isinstance(p, card.FanshiMessageSendPlugin))
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            stack.enter_context(patch.dict(sys.modules, {"fanshi_message_send": card}))
             stack.enter_context(patch.object(file_intake, "DEFAULT_BASE_DIR", directory))
             stack.enter_context(patch.object(file_intake, "access_token", return_value="local-test"))
             sender._image_roots = (Path(directory),)
@@ -445,6 +447,107 @@ class OfficeIntegrationTests(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
             thread.join(3)
+
+
+class OfficeUploadTests(unittest.TestCase):
+    def setUp(self):
+        from common import file_intake
+        self.intake = file_intake
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.dict(sys.modules, {"fanshi_message_send": card}))
+        self.stack.enter_context(patch.object(file_intake, "DEFAULT_BASE_DIR", self.tmp.name))
+        # Exercise the default deployment without ACCESS_TOKEN too.
+        self.stack.enter_context(patch.object(file_intake, "access_token", return_value=""))
+        self.store = self.stack.enter_context(patch.object(
+            file_intake, "store_stream", wraps=file_intake.store_stream))
+        main, device, _ = load_office()
+        bundle = main.DriverBundle(device.build_plugins({}))
+        self.sender = next(p for p in bundle.plugins if isinstance(p, card.FanshiMessageSendPlugin))
+        self.sender._image_roots = (self.root,)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), main.make_office_handler(lambda: bundle))
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.close_server)
+
+    def close_server(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(3)
+
+    def upload(self, filename, payload, mime="image/png"):
+        boundary = "----office-size-test"
+        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+                f'filename="{filename}"\r\nContent-Type: {mime}\r\n\r\n').encode()
+        body += payload + f"\r\n--{boundary}--\r\n".encode()
+        connection = HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=3)
+        try:
+            connection.request("POST", "/file/upload", body=body, headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}"})
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            connection.close()
+
+    def test_oversized_declared_body_is_rejected_before_read_or_storage(self):
+        # Send headers only. Waiting for any body byte would cause a timeout.
+        connection = HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=3)
+        try:
+            connection.putrequest("POST", "/file/upload")
+            connection.putheader("Content-Type", "multipart/form-data; boundary=test")
+            connection.putheader("Content-Length", str(64 * 1024 * 1024))
+            connection.endheaders()
+            response = connection.getresponse()
+            self.assertEqual(response.status, 413)
+            self.assertFalse(json.loads(response.read())["ok"])
+        finally:
+            connection.close()
+        self.store.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_file_one_byte_over_limit_is_rejected_before_storage(self):
+        payload = PNG + b"\0" * (card.MAX_IMAGE_BYTES + 1 - len(PNG))
+        status, result = self.upload("large.png", payload)
+        self.assertEqual(status, 413)
+        self.assertFalse(result["ok"])
+        self.store.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_non_image_or_mismatched_extension_is_rejected_before_storage(self):
+        for name, raw, mime in [
+            ("fake.png", b"not an image", "image/png"),
+            ("fake.jpg", b"not an image", "image/jpeg"),
+            ("script.txt", b"arbitrary file", "text/plain"),
+            ("mismatch.jpg", PNG, "image/jpeg"),
+            ("hidden.png.txt", PNG, "image/png"),
+            ("empty.png", b"", "image/png"),
+        ]:
+            with self.subTest(name=name):
+                status, result = self.upload(name, raw, mime)
+                self.assertEqual(status, 415)
+                self.assertFalse(result["ok"])
+                self.store.assert_not_called()
+                self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_exact_file_limit_allows_multipart_overhead_and_preserves_bytes(self):
+        payload = PNG + b"\0" * (card.MAX_IMAGE_BYTES - len(PNG))
+        status, result = self.upload("boundary.png", payload)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["bytes"], card.MAX_IMAGE_BYTES)
+        self.assertEqual(Path(result["path"]).read_bytes(), payload)
+        encoded = self.sender._image_base64(result["path"])
+        self.assertLess(len(encoded), 1_000_000)
+        self.assertEqual(base64.b64decode(encoded), payload)
+        self.store.assert_called_once()
+
+    def test_valid_png_survives_upload_validation_unchanged(self):
+        status, result = self.upload("photo.png", PNG)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(Path(result["path"]).read_bytes(), PNG)
+        self.assertEqual(base64.b64decode(self.sender._image_base64(result["path"])), PNG)
 
 
 if __name__ == "__main__":

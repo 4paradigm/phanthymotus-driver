@@ -18,7 +18,11 @@ def make_office_handler(bundle_getter):
             # Read multipart uploads before the MCP handler consumes the body
             # or rejects /file/upload. Keep this addition local to Office.
             from common import file_intake
-            if file_intake.serve_upload(self):
+            from fanshi_message_send import MAX_IMAGE_BYTES, validate_image_upload
+            # max_bytes bounds the file itself; file_intake separately allows
+            # 64 KiB of multipart overhead and rejects larger bodies pre-read.
+            if file_intake.serve_upload(self, max_bytes=MAX_IMAGE_BYTES,
+                                       validate_file=validate_image_upload):
                 return
             super().do_POST()
 
