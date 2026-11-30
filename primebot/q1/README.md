@@ -97,7 +97,23 @@ Core 的 `info` 仅返回本地快照，不阻塞服务发现；首次连接可�
 基础姿态回执包括 `target_action`、起始状态和任务编号；随后用 `status` 查询实时模式、朝向和
 `last_request`，物理完成由现场观察确认，不把到达某个模式或等待固定时长当作完成。
 
-`state=accepted` 和 `task_id` 表示厂商服务已接受请求，**不代表物理动作完成**。
+37 个动作／复位选项声明 `x-completion`（40 秒超时兜底）。连接就绪后，调用先返回
+`state=running` 和唯一 `action_id`，后台继续查询、切换模式和提交所选请求。
+请求处理结束后向 Core 的 `/api/acp/complete` 报告结果，并保存到 `info.last_request`。
+`status` 保持同步只读查询；尚未初始化、停用或繁忙时不生成异步动作，也不排队。
+
+ACP 的 `completed` 仅表示这次**请求处理**结束：结果明确带有
+`completion_scope=request_processing`、`execution_confirmed=false`，不能据此串联需要前一个
+动作物理完成的动作。最终结果中 `state=accepted` 和 `task_id` 表示厂商服务已接受请求，
+**不代表物理动作完成**。拒绝、错误或结果未知使用 ACP `error`；发送前取消使用 `cancelled`。
+发送后的停止不声称机身已停止。回调失败会记录带 `action_id` 的日志，不重发运动指令；
+可从 `info.last_request` 查询已保存的结果。
+
+Q1 的 Linux 部署使用 host 网络，Mac 部署与 Core 共享网络命名空间。ACP 连接同机 Core 的
+回环地址，沿用 `AGENT_CORE_URL` 的协议、端口和路径，因为 Core 仅允许回环来源的完成通知。
+例如注册仍使用 `https://10.110.12.16:15678` 时，ACP 使用 `https://127.0.0.1:15678`；
+不修改注册配置。回调按仓库约定兼容 Core 自签名证书。
+
 没有使用定时等待伪造完成通知。服务错误同时检查 `header.code` 和 `state`，
 运动命令超时不重试；`unknown` 表示可能已发送命令但结果未确认。
 ROS 客户端由隔离进程复用，首次服务发现最多等待 8 秒并等待连接匹配。
@@ -123,6 +139,7 @@ Core 自动轮询的系统动作 `info` 立即返回缓存及其年龄，不反�
 
 ```bash
 PYTHONPATH=. python3 -m unittest discover -s primebot/q1/tests -p test_preset_postures.py -v
+python3 primebot/q1/tests/test_preset_completion.py -v
 ```
 
 `motion_state` 的本地回归测试不需要 ROS、DDS 服务或机器人连接，直接运行：

@@ -89,7 +89,9 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(set(schema["properties"]["action"]["enum"]),
                          set(BASIC_POSTURES) | set(PRESETS) | set(MOTIONS) | {"reset", "status"})
         self.assertTrue(all(entry["params"] == [] for entry in schema["x-action-params"].values()))
-        self.assertNotIn("x-completion", schema)  # No fabricated physical completion.
+        self.assertEqual(set(schema["x-completion"]["actions"]),
+                         set(BASIC_POSTURES) | set(PRESETS) | set(MOTIONS) | {"reset"})
+        self.assertGreaterEqual(schema["x-completion"]["timeout"], 30)
         self.assertIsNone(card.dispatch("invented_motion", {}))
 
     def test_all_documented_presets_prepare_wbc_then_send_once(self):
@@ -295,6 +297,9 @@ class PresetTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("Q1_RUN_DDS_TESTS") == "1", "requires Q1 ARM64 image")
 class DdsPresetTests(unittest.TestCase):
     def test_real_sdk_roundtrip_on_isolated_domain(self):
+        callback_patch = patch("preset_postures._notify_completion")
+        callback = callback_patch.start()
+        self.addCleanup(callback_patch.stop)  # Isolated DDS tests never post to a real Core.
         import rclpy
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import Imu
@@ -377,6 +382,15 @@ class DdsPresetTests(unittest.TestCase):
             worker_pid = None
             for action in ("status", "wave", "reset", "boxing"):
                 result = card.dispatch(action, {})
+                if action != "status":
+                    self.assertEqual(result["state"], "running")
+                    action_id = result["action_id"]
+                    card._request_thread.join(timeout=30)
+                    self.assertFalse(card._request_thread.is_alive())
+                    self.assertEqual(callback.call_args.args[0], action_id)
+                    self.assertEqual(callback.call_args.args[1], "completed")
+                    result = callback.call_args.args[2]
+                    self.assertFalse(result["execution_confirmed"])
                 self.assertEqual(result["state"], "ready" if action == "status" else "accepted", result)
                 pid = card._worker[0].pid
                 if worker_pid is not None:

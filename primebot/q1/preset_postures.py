@@ -8,6 +8,7 @@ import multiprocessing
 import queue
 import threading
 import time
+from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 
@@ -65,6 +66,36 @@ BASIC_DESCRIPTIONS = {
     "stand_up": "自主站起（1007）。从地面姿态执行，确认起身范围无障碍；具体姿态和切换条件由官方运控判断。",
     "store_default": "折叠收储（1001）。会改变全身姿态，确认周围及落地范围无障碍；具体起始姿态由官方运控判断。",
 }
+
+
+def _notify_completion(action_id, status, result):
+    """Report request processing, never physical completion, to Agent Core."""
+    import json
+    import os as _os
+    import ssl
+    import urllib.request
+    from urllib.parse import urlsplit, urlunsplit
+
+    try:
+        core = urlsplit(_os.environ.get("AGENT_CORE_URL", "https://localhost:15678"))
+        if core.scheme not in {"http", "https"} or not core.hostname:
+            raise ValueError("invalid Agent Core URL")
+        # Q1 deployment shares Core's host/network namespace. Registration may
+        # use its LAN address, but Core accepts ACP only from loopback callers.
+        host = "127.0.0.1" + (f":{core.port}" if core.port is not None else "")
+        url = urlunsplit((core.scheme, host, core.path.rstrip("/"), "", ""))
+        payload = json.dumps({"action_id": action_id, "status": status, "result": result,
+                              "tool": "preset_postures", "ts": time.time()}).encode()
+        request = urllib.request.Request(
+            f"{url}/api/acp/complete", data=payload,
+            headers={"Content-Type": "application/json"}, method="POST")
+        # Match the repository ACP contract for Core's self-signed certificate.
+        context = ssl._create_unverified_context() if url.startswith("https://") else None
+        with urllib.request.urlopen(request, timeout=5, context=context) as response:
+            response.read()
+    except Exception as exc:
+        # A failed callback must be visible in docker logs; never replay motion.
+        print(f"[Q1 ACP] callback failed for {action_id}: {type(exc).__name__}", flush=True)
 
 
 class PresetController:
@@ -281,6 +312,8 @@ class PresetPosturesCard:
         self._call_lock = threading.Lock()
         self._enabled = True
         self._active = None
+        self._active_action_id = None
+        self._request_thread = None
         self._last = None
         self._status = None
         self._status_stamp = None
@@ -299,6 +332,8 @@ class PresetPosturesCard:
         actions.update(reset=([], "复位上肢动画，或请求结束全身动作返回走跑模式；不是急停，可能被固件拒绝。"),
                        status=([], "刷新运控状态和上次请求，不运动。"))
         schema = action_schema(actions, {})
+        schema["x-completion"] = {
+            "actions": [*BASIC_POSTURES, *PRESETS, *MOTIONS, "reset"], "timeout": 40}
         schema["properties"]["action"]["description"] = "；".join(
             f"{name}={label}" for name, (_, label) in {**BASIC_POSTURES, **PRESETS, **MOTIONS}.items()
         ) + "；reset=动作复位；status=状态查询"
@@ -420,6 +455,7 @@ class PresetPosturesCard:
                         "connection_state": ("ready" if self._worker_ready else
                                              "initializing" if self._worker else "idle"),
                         "last_request": self._last,
+                        "active_action_id": self._active_action_id,
                         "message": "选择 status 刷新机身状态；卡片就绪不代表机器人已满足运动条件"}
         if action == "start":
             self.start()
@@ -433,6 +469,7 @@ class PresetPosturesCard:
         if not self._call_lock.acquire(blocking=False):
             return {"state": "busy", "message": "已有请求处理中；本次请求未排队"}
         progress = {"mode_request_sent": False, "motion_request_sent": False}
+        handed_off = False
         try:
             with self._state_lock:
                 if not self._enabled and action != "info":
@@ -445,6 +482,39 @@ class PresetPosturesCard:
                             "message": "正在建立机身连接；本次未发送或排队动作，请稍后重新执行"}
                 cancelled.clear()
                 self._active = (cancelled, process)
+                if action != "info":
+                    action_id = f"q1_preset_{uuid4().hex}"
+                    self._active_action_id = action_id
+                    self._request_thread = threading.Thread(
+                        target=self._run_async, args=(action, action_id, process, receiver, cancelled),
+                        name="q1_preset_request", daemon=True)
+                    # Reserve the call lock before returning. The worker owns
+                    # it through result notification; concurrent requests never queue.
+                    self._request_thread.start()
+                    handed_off = True
+                    return {"state": "running", "action_id": action_id, "action": action,
+                            "completion_scope": "request_processing", "execution_confirmed": False,
+                            "message": "正在处理动作请求；将异步报告回执，不代表物理动作完成"}
+            return self._perform_request(action, process, receiver, cancelled)
+        except Exception as exc:
+            with self._state_lock:
+                self._dispose_worker()
+            return {"state": "error", "execution_confirmed": False,
+                    "message": str(exc), **progress}
+        finally:
+            if not handed_off:
+                self._finish_request()
+
+    def _perform_request(self, action, process, receiver, cancelled):
+        progress = {"mode_request_sent": False, "motion_request_sent": False}
+        try:
+            with self._state_lock:
+                # stop() may win after dispatch but before the async worker runs.
+                # Do not clear cancellation here or replay that stopped request.
+                if cancelled.is_set():
+                    return {"state": "cancelled", "accepted": False,
+                            "execution_confirmed": False, **progress,
+                            "message": "请求在发送前已取消"}
                 receiver.send((action, time.monotonic() + 22))
             deadline = time.monotonic() + 25
             while time.monotonic() < deadline:
@@ -459,23 +529,42 @@ class PresetPosturesCard:
                                 self._status = dict(result)
                                 self._status_stamp = time.monotonic()
                                 result["last_request"] = self._last
-                            else:
-                                self._last = dict(result)
                         return result
                 if not process.is_alive():
                     raise RuntimeError("动作请求进程退出，结果未确认")
             raise TimeoutError("动作请求超时；不自动重试")
-        except (OSError, EOFError, RuntimeError, TimeoutError) as exc:
-            self._dispose_worker()
+        except Exception as exc:
+            with self._state_lock:
+                self._dispose_worker()
             result = {"state": "unknown", "execution_confirmed": False,
                       "message": str(exc), **progress}
-            with self._state_lock:
-                if action != "info":
-                    self._last = dict(result)
             return result
+
+    def _run_async(self, action, action_id, process, receiver, cancelled):
+        result = {"state": "unknown", "message": "请求处理未获得结果"}
+        try:
+            result = self._perform_request(action, process, receiver, cancelled)
+        except Exception as exc:
+            result = {"state": "unknown", "message": str(exc)}
         finally:
-            with self._state_lock:
-                if self._active:
-                    self._active[0].set()
-                self._active = None
-            self._call_lock.release()
+            try:
+                result = {**result, "action": action, "action_id": action_id,
+                          "completion_scope": "request_processing", "execution_confirmed": False}
+                # "completed" only closes the request-processing barrier. The
+                # SDK acknowledgement is never a physical-completion signal.
+                status = "completed" if result.get("state") in {"accepted", "idle"} else "error"
+                if result.get("state") == "cancelled":
+                    status = "cancelled"
+                with self._state_lock:
+                    self._last = dict(result)
+                _notify_completion(action_id, status, result)
+            finally:
+                self._finish_request()
+
+    def _finish_request(self):
+        with self._state_lock:
+            if self._active:
+                self._active[0].set()
+            self._active = None
+            self._active_action_id = None
+        self._call_lock.release()
