@@ -1,0 +1,322 @@
+"""Helios mic / speaker cards: channel extraction, lifecycle, line-out handling."""
+
+import array
+import io
+import threading
+import time
+
+import pytest
+
+from common.vendor_runtime import DriverBundle
+from rokae.helios.audio import (AUDIO_FORMAT, FRAME_SAMPLES, HeliosMic, HeliosSpeaker,
+                                pick_channel)
+
+
+def interleaved(frames, channels):
+    """frames[i][c] -> S16_LE interleaved bytes."""
+    data = array.array("h")
+    for frame in frames:
+        data.extend(frame)
+    assert all(len(f) == channels for f in frames)
+    return data.tobytes()
+
+
+def test_pick_channel_extracts_one_channel():
+    raw = interleaved([[c * 100 + i for c in range(8)] for i in range(4)], 8)
+    mono = array.array("h")
+    mono.frombytes(pick_channel(raw, 8, 2))
+    assert list(mono) == [200, 201, 202, 203]
+    with pytest.raises(ValueError):
+        pick_channel(raw, 8, 8)
+    with pytest.raises(ValueError):
+        pick_channel(raw[:-1], 8, 0)
+
+
+class FakeRos:
+    def __init__(self):
+        self.published = []
+        self.subscriptions = {}
+        self.closed = 0
+
+    def publisher(self, topic):
+        self.topic = topic
+        return self.published.append
+
+    def subscribe(self, topic, callback):
+        self.subscriptions[topic] = callback
+        return lambda: self.subscriptions.pop(topic, None)
+
+    def close(self):
+        self.closed += 1
+
+
+class FakeCapture:
+    """arecord stand-in: serves a fixed byte stream then EOF (or blocks until killed)."""
+
+    def __init__(self, data, block=False):
+        self.stdout = io.BytesIO(data)
+        self.stderr = io.BytesIO(b"")
+        self._block = block
+        self._done = threading.Event()
+        self.returncode = None
+        self.terminated = 0
+        if block:
+            stream, event = self.stdout, self._done
+
+            class Blocking:
+                def read(self, n):
+                    chunk = stream.read(n)
+                    if chunk:
+                        return chunk
+                    event.wait(5)
+                    return b""
+            self.stdout = Blocking()
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.terminated += 1
+        self.returncode = -15
+        self._done.set()
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def kill(self):
+        self.terminate()
+
+
+def wait_for(predicate, timeout=2.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_mic_publishes_selected_channel_frames_and_stops():
+    frames = [[c * 1000 + (i % 100) for c in range(8)] for i in range(FRAME_SAMPLES * 3)]
+    processes = []
+
+    def popen(cmd, **kwargs):
+        assert cmd[:3] == ["arecord", "-q", "-D"] and "-c" in cmd and cmd[cmd.index("-c") + 1] == "8"
+        processes.append(FakeCapture(interleaved(frames, 8), block=True))
+        return processes[-1]
+
+    ros = FakeRos()
+    mic = HeliosMic({"mic_channel": 5}, "rokae_helios", ros=ros, popen=popen)
+    [definition] = mic.get_tools()
+    assert definition["name"] == "mic" and definition["type"] == "sensor"
+    assert definition["topic_out"][0]["format"] == AUDIO_FORMAT
+    assert mic.dispatch("start", {})["state"] == "running"
+    assert ros.topic == "/rokae_helios/audio/mic"
+    assert wait_for(lambda: len(ros.published) == 3)
+    first = array.array("h")
+    first.frombytes(ros.published[0])
+    assert len(first) == FRAME_SAMPLES and first[0] == 5000 and first[1] == 5001
+    assert mic.dispatch("start", {})["state"] == "running" and len(processes) == 1  # idempotent
+    assert mic.dispatch("stop", {})["state"] == "idle"
+    assert processes[0].terminated == 1
+    assert mic.dispatch("info", {})["frames"] == 3
+
+
+def test_mic_reports_arecord_failure():
+    def popen(cmd, **kwargs):
+        p = FakeCapture(b"")
+        p.returncode = 1
+        p.stderr = io.BytesIO(b"arecord: audio open error: Device or resource busy")
+        return p
+
+    mic = HeliosMic({}, ros=FakeRos(), popen=popen)
+    mic.dispatch("start", {})
+    assert wait_for(lambda: mic.dispatch("info", {})["last_error"])
+    assert "busy" in mic.dispatch("info", {})["last_error"]
+
+
+def test_mic_rejects_bad_channel_config():
+    with pytest.raises(ValueError):
+        HeliosMic({"mic_channels": 8, "mic_channel": 9}, ros=FakeRos())
+
+
+class FakePlayback:
+    def __init__(self):
+        self.stdin = io.BytesIO()
+        self.stdin.close = lambda: None
+        self.stderr = io.BytesIO(b"")
+        self.returncode = None
+        self.waited = 0
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        self.waited += 1
+        self.returncode = 0
+        return 0
+
+    def kill(self):
+        self.returncode = -9
+
+
+class FakeMixer:
+    def __init__(self, on=False):
+        self.on = on
+        self.history = []
+
+    def get(self):
+        return self.on
+
+    def set(self, on):
+        self.on = on
+        self.history.append(on)
+
+
+def speaker(mixer):
+    processes = []
+
+    def popen(cmd, **kwargs):
+        assert cmd[:3] == ["aplay", "-q", "-D"] and cmd[cmd.index("-r") + 1] == "16000"
+        assert cmd[cmd.index("-c") + 1] == "2"
+        processes.append(FakePlayback())
+        return processes[-1]
+
+    ros = FakeRos()
+    return HeliosSpeaker({}, ros=ros, popen=popen, mixer=mixer), ros, processes
+
+
+def test_speaker_plays_input_topic_and_restores_muted_line_out():
+    mixer = FakeMixer(on=False)
+    spk, ros, processes = speaker(mixer)
+    [definition] = spk.get_tools()
+    assert definition["name"] == "speaker" and definition["topic_in"][0]["format"] == AUDIO_FORMAT
+    with pytest.raises(ValueError, match="input_topic"):
+        spk.dispatch("start", {})
+    status = spk.dispatch("start", {"input_topic": "/perception/tts/audio"})
+    assert status["state"] == "playing" and mixer.on is True
+    callback = ros.subscriptions["/perception/tts/audio"]
+    callback(AUDIO_FORMAT, b"\x01\x00" * FRAME_SAMPLES)
+    callback("audio/mp3", b"xx")  # rejected, not played
+    preroll = bytes(16000 * 300 // 1000 * 2 * 2)  # 300 ms of stereo silence before the first audio
+    assert wait_for(lambda: processes[0].stdin.getvalue() == preroll + b"\x01\x00" * FRAME_SAMPLES * 2)  # L/R
+    assert "unsupported" in spk.dispatch("info", {})["last_error"]
+    assert spk.dispatch("stop", {})["state"] == "idle"
+    assert mixer.on is False and mixer.history == [True, False]
+    assert "/perception/tts/audio" not in ros.subscriptions
+
+
+def test_speaker_leaves_line_out_on_if_it_was_already_on():
+    mixer = FakeMixer(on=True)
+    spk, _, _ = speaker(mixer)
+    spk.dispatch("start", {"input_topic": "/a"})
+    spk.dispatch("stop", {})
+    assert mixer.on is True and mixer.history == []
+
+
+def test_speaker_switches_topic_and_bounds_its_queue():
+    spk, ros, processes = speaker(FakeMixer())
+    spk.dispatch("start", {"input_topic": "/a"})
+    spk.dispatch("start", {"input_topic": "/b"})
+    assert "/a" not in ros.subscriptions and "/b" in ros.subscriptions and len(processes) == 2
+    spk._writer = None  # freeze the writer: queue fills and drops oldest instead of blocking
+    for _ in range(200):
+        ros.subscriptions["/b"](AUDIO_FORMAT, b"\x00\x00")
+    assert spk.dispatch("info", {})["dropped"] > 0
+    spk.dispatch("stop", {})
+
+
+def test_bundle_routes_mic_and_speaker():
+    mic = HeliosMic({}, ros=FakeRos(), popen=lambda *a, **k: FakeCapture(b"", block=True))
+    spk, _, _ = speaker(FakeMixer())
+    bundle = DriverBundle([mic, spk])
+    assert bundle.dispatch("mic", {"action": "info"})["state"] == "idle"
+    assert bundle.dispatch("speaker", {"action": "info"})["state"] == "idle"
+
+
+def test_ros_audio_reuses_one_publisher_per_topic():
+    from types import SimpleNamespace
+    from rokae.helios.audio import RosAudio
+
+    created = []
+
+    class Node:
+        def create_publisher(self, *args):
+            created.append(args[1])
+            return SimpleNamespace(publish=lambda m: None)
+
+    ros = RosAudio(None, "helios_mic")
+    ros._ensure_node = lambda: Node()
+    ros._qos = lambda: None
+    import sys, types
+    msg = types.ModuleType("audio_msgs.msg")
+    msg.AudioChunk = object
+    sys.modules.setdefault("audio_msgs", types.ModuleType("audio_msgs"))
+    sys.modules["audio_msgs.msg"] = msg
+    try:
+        first = ros.publisher("/a")
+        assert ros.publisher("/a") is first and created == ["/a"]
+        ros.publisher("/b")
+        assert created == ["/a", "/b"]
+    finally:
+        sys.modules.pop("audio_msgs.msg", None)
+        sys.modules.pop("audio_msgs", None)
+
+
+def test_mono_to_stereo_duplicates_samples():
+    from rokae.helios.audio import mono_to_stereo
+    mono = array.array("h", [1, -2, 300])
+    stereo = array.array("h")
+    stereo.frombytes(mono_to_stereo(mono.tobytes()))
+    assert list(stereo) == [1, 1, -2, -2, 300, 300]
+
+
+def test_speaker_rejects_bad_channel_config():
+    with pytest.raises(ValueError):
+        HeliosSpeaker({"speaker_channels": 3}, ros=FakeRos(), mixer=FakeMixer())
+
+
+def test_speaker_uses_small_alsa_buffer_and_bounded_queue():
+    spk, ros, processes = speaker(FakeMixer())
+    spk.dispatch("start", {"input_topic": "/a"})
+    assert "--buffer-time=120000" in spk._command() and "--period-time=30000" in spk._command()
+    assert spk._queue.maxsize == 13  # 400 ms / 32 ms, rounded up
+    spk.dispatch("stop", {})
+    with pytest.raises(ValueError):
+        HeliosSpeaker({"speaker_buffer_ms": 10}, ros=FakeRos(), mixer=FakeMixer())
+
+
+
+def test_speaker_prerolls_silence_only_after_a_pause():
+    now = [0.0]
+    processes = []
+
+    def popen(cmd, **kwargs):
+        processes.append(FakePlayback())
+        return processes[-1]
+    spk = HeliosSpeaker({}, ros=FakeRos(), popen=popen, mixer=FakeMixer(), clock=lambda: now[0])
+    ros = spk._ros
+    spk.dispatch("start", {"input_topic": "/a"})
+    frame = b"\x01\x00" * FRAME_SAMPLES
+    stereo = b"\x01\x00" * FRAME_SAMPLES * 2
+    preroll = bytes(16000 * 300 // 1000 * 2 * 2)
+    ros.subscriptions["/a"](AUDIO_FORMAT, frame)
+    assert wait_for(lambda: processes[0].stdin.getvalue() == preroll + stereo)
+    now[0] = 0.03  # continuous speech: no silence inserted
+    ros.subscriptions["/a"](AUDIO_FORMAT, frame)
+    assert wait_for(lambda: processes[0].stdin.getvalue() == preroll + stereo * 2)
+    now[0] = 2.0  # after a pause the amplifier is off again: preroll once more
+    ros.subscriptions["/a"](AUDIO_FORMAT, frame)
+    assert wait_for(lambda: processes[0].stdin.getvalue() == (preroll + stereo * 2) + preroll + stereo)
+    spk.dispatch("stop", {})
+    with pytest.raises(ValueError):
+        HeliosSpeaker({"speaker_preroll_ms": 5000}, ros=FakeRos(), mixer=FakeMixer())
+
+
+def test_service_allows_only_alsa_through_a_read_only_dev_bind():
+    import re
+    from pathlib import Path
+    service = (Path(__file__).resolve().parents[1] / "rokae/helios/deploy/service.yml").read_text()
+    assert re.findall(r'"c (\d+:[\d*]+) rw"', service) == ["116:*"]
+    assert "- /dev:/dev:ro" in service
+    assert not re.search(r"^\s*(devices|privileged|cap_add):", service, re.M)

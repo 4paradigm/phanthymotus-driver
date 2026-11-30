@@ -7,6 +7,8 @@
 | `joints` | sensor | 关节骨架和逐轴状态，默认 10 Hz |
 | `battery` | sensor | 两块电池状态，默认 1 Hz |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
+| `mic` | sensor | AIUI 麦克风阵列选定声道，`audio/pcm-16k`，接 Perception ASR |
+| `speaker` | actuator | 播放 `audio/pcm-16k`（如 Perception TTS），见 [AUDIO_INTERFACE.md](AUDIO_INTERFACE.md) |
 
 ## 数据与单位
 
@@ -50,6 +52,10 @@
 
 关节默认 1 秒、电池默认 3 秒无有效报文即过期。断线、无效、过期或停止时清空相应数据；无关报文不刷新有效期。关节流的 `received_at_ms` 是 Driver 接收时间；`timestamp_ms` 是发布时刻。没有厂家采样时间，无法仅凭接收计数排除控制器内部数据冻结。
 
+## 麦克风与扬声器
+
+与 deep_robotics/s10_pro、unitree 的 `mic` / `speaker` 同一契约：ALSA `arecord` / `aplay`，16 kHz 单声道 S16_LE，每帧 512 样本（32 ms），`audio_msgs/msg/AudioChunk`、`format = "audio/pcm-16k"`。麦克风为科大讯飞 AIUI USB 阵列（`plughw:CARD=AIUIUSBMC`，8 声道），发布 `mic_channel` 指定的一路；扬声器经 Orin 板载声卡（`plughw:CARD=APE`）线路输出与自动功放播放，播放期间打开出厂静音的 `CVB-RT OUT`，停止后恢复；喇叭只接在线路输出一侧，单声道输入会复制成左右双声道再播放（现场 A/B 实测单声道无声）。卡片启动时才打开设备。详见 [AUDIO_INTERFACE.md](AUDIO_INTERFACE.md)。
+
 ## 画布与 Core 前端
 
 在卡片共享配置中保存状态地址，再将 `joints` 和 `battery` 加入画布并启动。`model` 无需单独运行；首次请求时读取同一 iNex 地址的 `/api/robot_3d_model` 及其同源 `urdf_url`，核对 20 轴名称后在进程内缓存。没有把厂家模型打入镜像。模型服务暂不可用时明确返回错误，不影响关节和电池订阅启动。监控页从 `joints` 自动生成骨架。
@@ -73,7 +79,7 @@
 仓库根目录安装本 Driver 的 requirements 及 pytest 后执行：
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_audio.py
 python scripts/check_service_yml.py rokae/helios
 ```
 

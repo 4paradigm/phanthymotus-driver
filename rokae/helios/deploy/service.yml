@@ -7,7 +7,17 @@ rokae-helios:
   security_opt: [no-new-privileges:true]
   tmpfs:
     - /tmp:rw,nosuid,nodev,size=16m
+    # Private shm under the read-only /dev bind.
+    - /dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777
+  # ALSA only (AIUI USB mic array, onboard codec playback/mixer). /dev is bound read-only and
+  # the cgroup allows only ALSA (char major 116), as realman/rm75 and franka/fr3 do for V4L2/USB:
+  # a `devices:` entry copies /dev/snd when the container is created, so a USB mic that
+  # enumerates later (card numbers change across reboots) would be missing until a restart.
+  # Devices are addressed by card name (plughw:CARD=...). No privileged mode or capabilities.
+  device_cgroup_rules:
+    - "c 116:* rw"
   volumes:
+    - /dev:/dev:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
   environment:
     - ROS_DOMAIN_ID=42

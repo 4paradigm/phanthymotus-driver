@@ -1,0 +1,45 @@
+# Helios microphone and speaker
+
+## Hardware (checked on the robot, 2026-11-22)
+
+- Microphone: iFlytek `XF AIUI-USB-MC` USB array, ALSA card `AIUIUSBMC`, capture S16_LE, 8 channels, 16 kHz only. In a 2 s ambient capture, channels 1 and 4 carried live audio, channels 2 and 5 were identical to each other with a higher level (likely the array's processed output), channels 0 and 3 were constant and 6 and 7 silent. `mic_channel` (default 2) selects the published channel; the best channel for ASR is still to be confirmed with Perception.
+- Speaker: Orin onboard codec (ALSA card `APE`, CVB-RT), device 0, routed ADMAIF1 → I2S1 → codec line-out → external amplifier. `audio-amp.service` on the host drives the amplifier enable GPIO whenever an ALSA playback PCM is running. The codec line-out switch `CVB-RT OUT` is off in the factory ALSA state; with it on and a sufficiently loud signal, an 880 Hz test tone was heard on site.
+
+## Cards
+
+| Card | Type | Stream | Notes |
+|---|---|---|---|
+| `mic` | sensor | out `/<ns>/audio/mic`, `audio/pcm-16k` | `arecord -D plughw:CARD=AIUIUSBMC,DEV=0 -c 8 -r 16000`, one channel published per 512-sample frame |
+| `speaker` | actuator | in `audio/pcm-16k` (`input_topic` from Core) | `aplay -D plughw:CARD=APE,DEV=0 -c 2 -r 16000` (mono input duplicated to L/R, see below); bounded queue (`speaker_queue_ms`, default 400 ms) drops oldest audio instead of blocking ROS; `aplay --buffer-time` = `speaker_buffer_ms` (default 120 ms) |
+
+- Devices open only when a card starts; stopping releases them. Capture and playback failures (busy device, missing card) are reported in `info.last_error`.
+- The speaker switches `CVB-RT OUT` on only if it was off and restores it on stop.
+- Compose binds `/dev` read-only and the container cgroup allows only ALSA devices (char major 116); no `devices:` entry, privileged mode or capability. A `devices:` mapping of `/dev/snd` is copied when the container is created, so a USB mic array that enumerates later would stay missing until a restart; with the directory bind new ALSA nodes appear immediately. Devices are addressed by card name because card indices change across reboots (seen on the robot: `AIUIUSBMC` moved from card 2 to card 1).
+- `audio_msgs` (`AudioChunk`: header, format, data) is built in a separate Dockerfile stage like deep_robotics/s10_pro.
+
+## Not yet verified
+
+- Which mic channel gives the best ASR result; whether the array performs AEC so the robot does not hear itself (Perception's echo-cancellation card can be used otherwise).
+- Comfortable speaker volume with real TTS output; the factory mixer volume is left unchanged.
+- Coexistence with the host PulseAudio/PipeWire session: the devices were idle (suspended) when checked; if a host application holds them, the card reports "device busy".
+
+## Speaker output channels
+
+The speaker sits on one side of the CVB-RT line-out and the APE `I2S1 Playback Mono To Stereo`
+control is `Zero`, so a mono stream into `ADMAIF1` is inaudible. On-site A/B test (2026-11-24, 660 Hz,
+~50% amplitude, `CVB-RT OUT` on): mono 16 kHz silent; stereo 16 kHz, stereo 48 kHz and a PulseAudio
+reference all audible. The speaker card therefore keeps the `audio/pcm-16k` mono input contract and
+duplicates each sample to L/R before `aplay -c 2` (`speaker_channels: 2`, default).
+
+## Speaker latency
+
+ALSA's default `aplay` buffer is several hundred ms and the original queue held ~2 s, which made
+browser-mic → speaker tests feel slow. Defaults are now `speaker_buffer_ms: 120` (period = buffer/4)
+and `speaker_queue_ms: 400`. The queue must stay above the largest upstream burst: Core's browser mic
+(`remote_mic`) captures 4096 samples (256 ms) and publishes them as eight 32 ms frames at once, and
+Perception TTS sends a 5-frame (160 ms) prebuffer then paces in real time. Raise `speaker_buffer_ms`
+if playback crackles (underruns).
+
+## Amplifier start-up
+
+The speaker amplifier is switched by the robot's `audio-amp.service`, which polls every 0.1 s for a running playback PCM and switches the amp off about 0.2 s after playback stops. On the robot the first word after a pause was lost (TTS "我是第四范式" played as "是第四范式"). Playback that starts after a pause of more than 0.25 s is therefore preceded by `speaker_preroll_ms` (default 300 ms) of silence, so the amplifier is on before speech arrives. Continuous audio gets no extra silence; set 0 to disable.
