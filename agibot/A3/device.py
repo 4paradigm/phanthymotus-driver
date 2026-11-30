@@ -4198,12 +4198,12 @@ class ControlledSpatialPlugin:
     def start(self):
         pass
 
-    def stop(self):
+    def stop(self, *, reason="plugin_stopped"):
         with self._nav_lock:
             if self._global_relocalization_map is not None:
                 self._stop_global_relocalization()
             if self._active_task_id is not None:
-                self._cancel_navigation(self._active_task_id, "plugin_stopped")
+                self._cancel_navigation(self._active_task_id, reason)
 
     def _task_id(self, args):
         value = args.get("task_id")
@@ -4621,11 +4621,8 @@ class ControlledSpatialPlugin:
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
-            with self._nav_lock:
-                if self._active_task_id is None:
-                    return {"state": "idle"}
-                response = self._cancel_navigation(self._active_task_id, "cancelled_by_framework")
-            return {"state": "stopped", "response": response}
+            self.stop(reason="cancelled_by_framework")
+            return {"state": "idle"}
         if action == "info":
             return {"state": "ready", "last_task_id": self.last_task_id}
         if action in ("start_mapping", "stop_save", "stop_discard"):

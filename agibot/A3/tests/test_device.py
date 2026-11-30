@@ -2214,16 +2214,41 @@ class RpcDispatchTests(unittest.TestCase):
             spatial._NAV_POLL_INTERVAL_S = 0.2  # long enough to still be polling
             self.transport.responses["PncService"] = {"task_id": 11, "data": {"state": "running"}}
             result = spatial.dispatch("navi_to_pose", {"map_id": 3, "x": 1.0, "y": 1.0, "angle": 0.0})
-            spatial.dispatch("stop", {})
+            self.assertEqual(spatial.dispatch("stop", {}), {"state": "idle"})
             (url, body), = self.transport.calls_to("PncService", "ActionCancel")
             self.assertEqual(body["task_id"], 11)
             time.sleep(0.5)
-            (action_id, status, _, tool_name), = captured
+            (action_id, status, detail, tool_name), = captured
             self.assertEqual(action_id, result["action_id"])
             self.assertEqual(status, "cancelled")
+            self.assertEqual(detail["reason"], "cancelled_by_framework")
             self.assertEqual(tool_name, "controlled_spatial")
         finally:
             device._acp_notify = original_notify
+
+    def test_controlled_spatial_framework_stop_cancels_global_relocalization(self):
+        spatial = self._localized_spatial(3)
+        worker_started = threading.Event()
+        worker_stopped = threading.Event()
+
+        def monitor(_map_id, cancel, _tracking_was_stopped):
+            worker_started.set()
+            if cancel.wait(timeout=2):
+                worker_stopped.set()
+
+        self.transport.responses["SLAMLocalizationService/SLAMGetCurrentLocalizationState"] = {"isRunning": False}
+        with patch.object(spatial, "_monitor_global_relocalization", side_effect=monitor):
+            spatial.dispatch("start_global_relocalization", {"map_id": 3})
+            self.assertTrue(worker_started.wait(timeout=2))
+            self.assertEqual(spatial.dispatch("stop", {}), {"state": "idle"})
+            self.assertTrue(worker_stopped.wait(timeout=2))
+
+        (_, request), = self.transport.calls_to("RelocalizationService", "StopGlobalRelocalization")
+        self.assertEqual(request["command"], "RelocalizationCommand_GLOBAL_CANCEL")
+        self.assertIsNone(spatial._global_relocalization_map)
+        self.assertEqual(spatial.dispatch("localization_status", {})["state"], "unavailable")
+        self.assertEqual(spatial.dispatch("stop", {}), {"state": "idle"})
+        self.assertEqual(len(self.transport.calls_to("RelocalizationService", "StopGlobalRelocalization")), 1)
 
     def test_controlled_spatial_second_nav_settles_previous_and_cancels_old_task(self):
         # Same concurrency class as motion_play (ThreadingHTTPServer): a second
