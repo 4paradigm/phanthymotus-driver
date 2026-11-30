@@ -2,14 +2,13 @@
 
 ## 三维地图与导航（2026-11-26）
 
-在 Helios ARM64 主机使用本驱动 Dockerfile 构建镜像。正式 Core `release.261118.56edda4` 的原地图卡与新增控制卡均发布 `sensor/mapping`。通过正式 Core 的画布 WebSocket 解码了两条独立的数据流。
+在 Helios ARM64 主机使用本驱动 Dockerfile 构建镜像。通过正式 Core `release.261118.56edda4` 的画布 WebSocket 解码了 `spatial_map` 发布的 `sensor/mapping` 点云。
 
 | 正式画布话题 | 地图 | XYZ 点数 | 高度范围（米） |
 | --- | --- | ---: | --- |
 | `/rokae_helios/state/spatial_map` | helioslab | 50,733 | −2.261 至 10.728 |
-| `/rokae_helios/controlled_spatial/map` | helioslab | 50,733 | −2.261 至 10.728 |
 
-Edge 监控页为两路话题创建了带跟随视角切换的 MAPPING 面板，可见黑底、按高度着色的点云。两路点数及高度范围与现场地图包中的原厂 `lidmap/helioslab/map.pcd` 一致。正式画布保存了两张卡片和既有连线。通过控制卡查询，机载地图共 13 张，当前地图为 `helioslab`，导航状态为 `idle`。
+Edge 监控页为地图话题创建了带跟随视角切换的 MAPPING 面板，可见黑底、按高度着色的点云。点数及高度范围与现场地图包中的原厂 `lidmap/helioslab/map.pcd` 一致。正式画布保存了两张卡片和既有连线。通过控制卡查询，机载地图共 13 张，当前地图为 `helioslab`，导航状态为 `idle`。
 
 ## 自动验证
 

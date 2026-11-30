@@ -63,7 +63,7 @@ def test_canvas_read_start_stop_without_vendor_runtime(monkeypatch, tmp_path):
     plugin = HeliosSpatialMap({})  # Existing user configs predate the map SDK settings.
     bundle = DriverBundle([plugin])
     definition, control = bundle.get_all_tools()
-    assert control["name"] == "controlled_spatial" and control["topic_out"][0]["format"] == "sensor/mapping"
+    assert control["name"] == "controlled_spatial" and "topic_out" not in control
     assert (definition["name"], definition["type"], definition["multiInstance"]) == ("spatial_map", "actuator", False)
     assert definition["topic_out"] == [{"topic": "/rokae_helios/state/spatial_map", "format": "sensor/mapping"},
                                        {"topic": "/rokae_helios/state/spatial_map/status", "format": "data/json"}]
@@ -260,20 +260,45 @@ def vmr_sensor(tmp_path):
         sensor.stop()
 
 
-def test_controlled_map_commands(vmr_sensor):
+def test_controlled_map_commands(vmr_sensor, monkeypatch):
     bundle = DriverBundle([vmr_sensor])
 
     def control(action, **args):
         return bundle.dispatch("controlled_spatial", {"action": action, **args})
 
-    control("start")
+    def preview(action, **args):
+        return bundle.dispatch("spatial_map", {"action": action, **args})
+
+    monkeypatch.setattr("rokae.helios.spatial_cloud.fetch_map", lambda origin, name: ("pcd", struct.pack("<fff", 1, 2, 3)))
+    for action in ("info", "config", "start"):
+        assert "topic_out" not in control(action)
+    vmr_sensor._map_publisher = Mock()
+    vmr_sensor._publisher = Mock()
+    vmr_sensor._message = vmr_sensor._cloud_message = SimpleNamespace
+    vmr_sensor._tick()
+    vmr_sensor._map_publisher.publish.assert_not_called()
     wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    preview("select_map", map_name="lab")
     with pytest.raises(ValueError, match="already in use"):
         control("start_mapping", map_name="lab", confirm=True)
     assert control("start_mapping", map_name="lab2", confirm=True)["state"] == "mapping"
+    assert preview("info")["inputSchema"]["properties"]["map_name"]["enum"] == ["lab2"]
+    assert (preview("inspect")["display_map"], preview("inspect")["map_format"]) == ("lab2", "scan")
+    with pytest.raises(ValueError, match="锁定"):
+        preview("select_map", map_name="lab")
+    assert preview("follow_current")["display_map"] == "lab2"
     assert control("stop_mapping", confirm=True)["state"] == "mapping_stopped"
+    wait_for(lambda: preview("inspect")["map_format"] == "pcd")
+    assert preview("inspect")["display_map"] == "lab2"
+    preview("select_map", map_name="lab")
+    with pytest.raises(ValueError):
+        control("load_map", map_name="missing", confirm=True)
+    assert preview("inspect")["display_map"] == "lab"
     assert control("list_maps")["maps"] == ["lab", "lab2"]
     assert control("load_map", map_name="lab2", confirm=True)["state"] == "map_loaded"
+    assert preview("inspect")["display_map"] == "lab2"
+    assert "topic_out" not in control("stop")
+    assert preview("inspect")["display_map"] == "lab2"
 
 
 def test_picker_previews_saved_map_without_switching_chassis(vmr_sensor, monkeypatch):
@@ -305,22 +330,21 @@ def test_picker_previews_saved_map_without_switching_chassis(vmr_sensor, monkeyp
     assert preview("inspect")["selected_map"] == "1"
 
     sensor._publisher = Mock()
-    sensor._map_publishers = {key: Mock() for key in sensor._users}
+    sensor._map_publisher = Mock()
     sensor._message = sensor._cloud_message = SimpleNamespace
 
-    def frames():
+    def frame():
         sensor._tick()
-        return {key: bytes(p.publish.call_args.args[0].data) for key, p in sensor._map_publishers.items()}
+        return bytes(sensor._map_publisher.publish.call_args.args[0].data)
 
-    wait_for(lambda: frames()["controlled_spatial"][17:29] == active_xyz)
-    published = frames()
-    assert published["spatial_map"][17:29] == saved_xyz
-    meta = json.loads(published["spatial_map"][33:])
+    published = frame()
+    assert published[17:29] == saved_xyz
+    meta = json.loads(published[33:])
     assert meta["active_map"] == "1" and not meta["robot"]["pose_available"]
     status = json.loads(sensor._publisher.publish.call_args.args[0].data)
     assert (status["map_name"], status["display_map"], status["map_format"]) == ("lab", "1", "grid")
     assert preview("follow_current")["display_map"] == "lab"
-    assert frames()["spatial_map"] == frames()["controlled_spatial"]
+    wait_for(lambda: frame()[17:29] == active_xyz)
     assert sensor.control.selected is None
     assert all(call.args == ("list_maps",) for call in sensor.command.call_args_list)
 

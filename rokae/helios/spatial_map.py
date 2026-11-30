@@ -28,16 +28,14 @@ class HeliosSpatialMap:
     def __init__(self, config, namespace="rokae_helios", ros2=None):
         self._ros2 = ros2
         self._node = self._publisher = None
-        self._map_publishers = {}
+        self._map_publisher = None
         base = f"/{namespace}/state/spatial_map"
         self._topics = [{"topic": base, "format": "sensor/mapping"},
                         {"topic": base + "/status", "format": "data/json"}]
-        self._control_topic = {"topic": f"/{namespace}/controlled_spatial/map", "format": "sensor/mapping"}
         chassis_url = os.getenv("HELIOS_BATTERY_STATE_URL") or config.get("battery_state_url", "ws://192.168.0.100/ws/AGVInfo")
         endpoint = urlsplit(chassis_url)
         self.cloud = SavedCloud(("https://" if endpoint.scheme == "wss" else "http://") + endpoint.netloc)
-        self.selected_cloud = SavedCloud(self.cloud.origin)
-        self.preview_cloud = SavedCloud(self.cloud.origin)
+        self.preview_map = None
         self._map_names = ()
         self.chassis = ChassisMapState(chassis_url)
         self.control = ControlledSpatial(config.get("spatial_db", "/var/lib/helios-spatial/tags.db"))
@@ -68,7 +66,8 @@ class HeliosSpatialMap:
             "stop": ([], "Stop map preview"),
             "info": ([], "View card details"),
         }
-        names = self._map_names
+        building = self.control.building
+        names = (building,) if building else self._map_names
         field = {"type": "string", "title": "地图名称", "description": "选择要在监控页查看的机载地图"}
         if names:
             field["enum"] = list(names)
@@ -83,7 +82,7 @@ class HeliosSpatialMap:
         return definition
 
     def get_tools(self):
-        return [self.get_tool(), definition(self._control_topic)]
+        return [self.get_tool(), definition()]
 
     def _refresh_map_names(self):
         # Populate the canvas selector even before the project starts the SDK.
@@ -107,8 +106,7 @@ class HeliosSpatialMap:
         try:
             qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
             self._publisher = node.create_publisher(String, self._topics[1]["topic"], qos)
-            for key, topic in (("spatial_map", self._topics[0]), ("controlled_spatial", self._control_topic)):
-                self._map_publishers[key] = node.create_publisher(UInt8MultiArray, topic["topic"], qos)
+            self._map_publisher = node.create_publisher(UInt8MultiArray, self._topics[0]["topic"], qos)
             self._message, self._cloud_message = String, UInt8MultiArray
             self._refresh_map_names()
             node.create_timer(30.0, lambda: self.cloud.pool.submit(self._refresh_map_names))
@@ -117,7 +115,7 @@ class HeliosSpatialMap:
             self._node = node
         except Exception:
             self._publisher = None
-            self._map_publishers.clear()
+            self._map_publisher = None
             node.destroy_node()
             raise
 
@@ -252,34 +250,26 @@ class HeliosSpatialMap:
             with self._lock:
                 self._pending.pop(ident, None)
 
-    def _display_cloud(self, key, active):
-        if key == "spatial_map" and self.preview_cloud.name is not None:
-            cloud = self.preview_cloud
-            name = cloud.name
-        elif self.control.building:
+    def _display_cloud(self, active):
+        if self.control.building:
             points = b"".join(XYZ.pack(*pt) for pt in self.voxels.values())
             return self.control.building, points, "scan", ""
-        elif key == "controlled_spatial" and self.control.selected and self.control.selected != active:
-            cloud, name = self.selected_cloud, self.control.selected
-        else:
-            cloud, name = self.cloud, active
-        return name, cloud.read(name), cloud.kind, cloud.error
+        name = self.preview_map or active
+        return name, self.cloud.read(name), self.cloud.kind, self.cloud.error
 
     def _publish(self):
-        if self._publisher is None:
+        if self._publisher is None or "spatial_map" not in self._users:
             return
         data = self.payload()
-        for key in self._users:
-            name, points, kind, error = self._display_cloud(key, data["map_name"])
-            tags = self.control.tags(name)
-            pose = data["localization"] if name == data["map_name"] else None
-            if key == "spatial_map":
-                status = {**data, "display_map": name, "map_format": kind, "cloud_points": len(points) // XYZ.size,
-                          "cloud_error": error, "tags": tags}
-                self._publisher.publish(self._message(data=json.dumps(status, ensure_ascii=False)))
-            msg = self._cloud_message()
-            msg.data = array("B", mapping_frame(points, pose, tags, name))
-            self._map_publishers[key].publish(msg)
+        name, points, kind, error = self._display_cloud(data["map_name"])
+        tags = self.control.tags(name)
+        pose = data["localization"] if name == data["map_name"] else None
+        status = {**data, "display_map": name, "map_format": kind, "cloud_points": len(points) // XYZ.size,
+                  "cloud_error": error, "tags": tags}
+        self._publisher.publish(self._message(data=json.dumps(status, ensure_ascii=False)))
+        msg = self._cloud_message()
+        msg.data = array("B", mapping_frame(points, pose, tags, name))
+        self._map_publisher.publish(msg)
 
     def _preview(self, action, args):
         if action in ("browse", "list_maps"):
@@ -290,17 +280,22 @@ class HeliosSpatialMap:
             name = args.get("map_name")
             if not isinstance(name, str) or not name.strip():
                 raise ValueError("请选择要预览的地图")
-            if name not in self.command("list_maps")["maps"]:
+            building = self.control.building
+            if building and name != building:
+                raise ValueError(f"建图期间预览已锁定为「{building}」")
+            if not building and name not in self.command("list_maps")["maps"]:
                 raise ValueError("机载目录中没有这张地图，请刷新地图列表")
         with self._lock:
             if "spatial_map" not in self._users:
                 raise ValueError("地图预览卡已停止")
             if action == "select_map":
-                self.preview_cloud.read(name)
+                if self.control.building and name != self.control.building:
+                    raise ValueError(f"建图期间预览已锁定为「{self.control.building}」")
+                self.preview_map = name
             elif action == "follow_current":
-                self.preview_cloud.clear()
+                self.preview_map = None
             active = self.payload()["map_name"]
-            name, points, kind, error = self._display_cloud("spatial_map", active)
+            name, points, kind, error = self._display_cloud(active)
             count = len(points) // XYZ.size
             if error:
                 message = f"读取地图「{name}」失败：{error}"
@@ -310,7 +305,7 @@ class HeliosSpatialMap:
                 message = f"正在读取「{name}」，点云就绪后会显示在「监控 → spatial_map」。"
             else:
                 message = f"「{name}」共 {count:,} 点，可在「监控 → spatial_map」查看。"
-            return {"提示": message, "map_name": active, "display_map": name, "selected_map": self.preview_cloud.name,
+            return {"提示": message, "map_name": active, "display_map": name, "selected_map": self.control.building or self.preview_map,
                     "map_format": kind, "cloud_points": count, "cloud_error": error}
 
     def _enable(self, key):
@@ -328,11 +323,11 @@ class HeliosSpatialMap:
         with self._lock:
             self._users.discard(key)
             if key == "spatial_map":
-                self.preview_cloud.clear()
-            if key in self._map_publishers:
+                self.preview_map = None
+            if key == "spatial_map" and self._map_publisher:
                 msg = self._cloud_message()
                 msg.data = array("B", mapping_frame(b"", None, [], None))
-                self._map_publishers[key].publish(msg)
+                self._map_publisher.publish(msg)
             if key == "spatial_map" and self._publisher:
                 self._publisher.publish(self._message(data=json.dumps({"state": "idle", "map_name": None,
                                                                         "stations": None, "localization": None})))
@@ -350,7 +345,7 @@ class HeliosSpatialMap:
             self.control.close()
             self.control.selected = None
             self.cloud.clear()
-            self.selected_cloud.clear()
+            self.preview_map = None
             self._data = {"state": "idle"}
         return True
 
@@ -361,18 +356,16 @@ class HeliosSpatialMap:
             self.chassis.stop()
             self.control.close()
             self.cloud.close()
-            self.selected_cloud.close()
-            self.preview_cloud.close()
             if self._node is not None:
                 self._ros2.executor_core.remove_node(self._node)
                 self._node.destroy_node()
                 self._node = self._publisher = None
-                self._map_publishers.clear()
+                self._map_publisher = None
         self._callbacks.shutdown(wait=True)
 
     def dispatch(self, action, args):
         key = args.get("_tool_name", "spatial_map")
-        topics = [self._control_topic] if key == "controlled_spatial" else self._topics
+        outputs = {"topic_out": self._topics} if key == "spatial_map" else {}
         if key == "spatial_map" and action in ("browse", "list_maps", "select_map", "follow_current", "inspect"):
             if action != "inspect":
                 with self._operations:
@@ -381,12 +374,12 @@ class HeliosSpatialMap:
             return self._preview(action, args)
         with self._operations:
             if action == "info":
-                return definition(self._control_topic) if key == "controlled_spatial" else self.get_tool()
+                return definition() if key == "controlled_spatial" else self.get_tool()
             if action == "config":
-                return {"state": "configured", "topic_out": topics}
+                return {"state": "configured", **outputs}
             if action == "start":
                 self._enable(key)
-                return {"state": "ready", "topic_out": topics}
+                return {"state": "ready", **outputs}
             if action == "stop":
                 try:
                     if key == "controlled_spatial" and key in self._users:
@@ -395,10 +388,10 @@ class HeliosSpatialMap:
                     pass  # The disconnected worker cannot accept a cancellation request.
                 finally:
                     self._disable(key)
-                return {"state": "idle", "topic_out": topics}
+                return {"state": "idle", **outputs}
             if key == "controlled_spatial":
                 self._enable(key)
                 return self.control.execute("status" if action == key else action, args, self)
             if action in ("spatial_map", "read"):
-                return {"data": self.payload(), "topic_out": topics}
+                return {"data": self.payload(), **outputs}
             raise ValueError(f"unsupported spatial_map action: {action}")

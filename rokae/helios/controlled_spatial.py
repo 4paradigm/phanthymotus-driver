@@ -21,7 +21,7 @@ PARAMS = {"info": [], "start": [], "stop": [], "status": [], "list_maps": [],
           "navigate_to_tag": ["tag_name", "confirm"], "navigate_to_pose": ["x", "y", "yaw", "confirm"], "stop_nav": []}
 
 
-def definition(topic):
+def definition():
     props = {k: {"type": "string"} for k in ("map_name", "name", "description", "tag_name")}
     props.update({k: {"type": "number"} for k in ("x", "y", "yaw")})
     props["confirm"] = {"type": "boolean", "enum": [False, True], "default": False,
@@ -34,7 +34,7 @@ def definition(topic):
               "x-is-dangerous": True, "x-resource": "base", "x-hooks": {"on_interrupt_motion": {"action": "stop_nav"},
                                                 "on_interrupt_all": {"action": "stop_nav"}}}
     return tool("controlled_spatial", "actuator", "手动建图、加载地图、记录当前位置，按标签或地图坐标导航。"
-                "status 查询导航结果，stop_nav 取消当前导航。", schema, topic_out=[topic])
+                "status 查询导航结果，stop_nav 取消当前导航。", schema)
 
 
 class NavigationCompletion:
@@ -110,8 +110,7 @@ class ControlledSpatial:
         if action == "list_maps":
             return sensor.command(action)
         if action == "status":
-            return {"active_map": active, "display_map": self.selected or active, "building": self.building,
-                    "cloud_error": (sensor.selected_cloud if self.selected and self.selected != active else sensor.cloud).error, "navigation": sensor.command("nav_status")}
+            return {"active_map": active, "building": self.building, "navigation": sensor.command("nav_status")}
         if action == "stop_nav":
             return sensor.command(action)
         state = sensor.chassis.snapshot()
@@ -129,7 +128,7 @@ class ControlledSpatial:
             with sensor._lock:
                 self.selected = name
                 sensor.cloud.clear()
-                sensor.selected_cloud.clear()
+                sensor.preview_map = self.selected
                 sensor.voxels.clear()
                 if action == "start_mapping":
                     self.building = name
@@ -146,7 +145,7 @@ class ControlledSpatial:
                 with self.db:
                     self.db.execute("DELETE FROM mapping_session")
                 sensor.cloud.clear()
-                sensor.selected_cloud.clear()
+                sensor.preview_map = self.selected
                 sensor.voxels.clear()
             return result
         if action not in ("tag_place", "untag_place", "list_tags", "navigate_to_tag", "navigate_to_pose"):

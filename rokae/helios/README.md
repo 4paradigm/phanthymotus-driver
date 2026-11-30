@@ -12,7 +12,7 @@
 
 ### 三维地图与导航
 
-在 Motus 的「监控」页找到 `spatial_map` 或 `…/controlled_spatial/map` 的 MAPPING 面板，可旋转、平移、缩放地图，或用右上角的准星切换跟随视角。主输出 `/<namespace>/state/spatial_map` 使用 `sensor/mapping`，从底盘导出包的 `lidmap/<地图名>/map.pcd` 读取 XYZ。颜色由 Core 按点的高度生成。`controlled_spatial` 的地图输出为 `/<namespace>/controlled_spatial/map`，两张卡可独立开启显示。
+在 Motus 的「监控」页找到 `spatial_map` 的 MAPPING 面板，可旋转、平移、缩放地图，或用右上角的准星切换跟随视角。主输出 `/<namespace>/state/spatial_map` 使用 `sensor/mapping`，从底盘导出包的 `lidmap/<地图名>/map.pcd` 读取 XYZ。颜色由 Core 按点的高度生成。`controlled_spatial` 是执行卡，返回动作回执、标签或导航状态；地图和状态流由 `spatial_map` 发布。
 
 在「配置」页启动项目，在 `spatial_map` 卡内选「Select map」，从下拉框选机载地图，点「执行」。卡片显示所选地图和读取状态；点「监控」页的 `spatial_map` 面板查看点云。「View preview status」可核对地图名称和点数，「Follow current map」恢复实时预览。三维图使用原厂 PCD，只有二维栅格的地图按原厂 PGM 的分辨率和原点显示占据单元，Z 为零。选图只改变这张卡的显示，控制卡继续使用原来的地图和导航目标。
 
@@ -20,8 +20,8 @@
 
 状态话题的 `map_name`、`localization` 和 `stations` 属于底盘当前地图，`display_map`、`tags`、`cloud_points` 和 `map_format` 属于预览地图。不同地图的点云帧标记为 `pose_available=false`。通过 MCP 可调用 `list_maps`、`select_map(map_name)`、`inspect` 和 `follow_current`。停止预览卡后，下次启动默认跟随当前地图。
 
-1. 运行 `controlled_spatial.start` 可查看当前点云。选择 `start_mapping(map_name, confirm=true)` 开始一张新地图，现场人员按厂家流程手动走一圈并回到起点，选择 `stop_mapping(confirm=true)` 结束并由底盘保存地图。采集期间根据时间相近的 VMR 定位，将底盘实时三维点云变换到地图坐标。保存后控制卡显示该地图的原厂 PCD。
-2. `list_maps` 列出底盘地图，`load_map(map_name, confirm=true)` 加载指定地图。定位后用 `tag_place(name, description)` 保存当前位置和朝向；`list_tags` / `untag_place(name)` 可查看或移除本图标签。标签按地图保存在挂载目录内的 SQLite 数据库，点云上用立柱和朝向线标出。
+1. 在 `controlled_spatial` 选择 `start_mapping(map_name, confirm=true)` 开始一张新地图，现场人员按厂家流程手动走一圈并回到起点，选择 `stop_mapping(confirm=true)` 结束并由底盘保存地图。采集期间根据时间相近的 VMR 定位，将底盘实时三维点云变换到地图坐标。建图期间 `spatial_map` 自动锁定新地图并显示实时扫描，保存后继续显示该图的原厂地图。
+2. `list_maps` 列出底盘地图，`load_map(map_name, confirm=true)` 加载指定地图，成功后 `spatial_map` 自动切到该图。定位后用 `tag_place(name, description)` 保存当前位置和朝向；`list_tags` / `untag_place(name)` 可查看或移除本图标签。标签按地图保存在挂载目录内的 SQLite 数据库，点云上用立柱和朝向线标出。
 3. `navigate_to_tag(tag_name, confirm=true)` 导航到本图标签，或用 `navigate_to_pose(x, y, yaw, confirm=true)` 指定地图坐标（米、弧度）。导航受理后返回唯一的 `action_id`。VMR 报告到达、失败或取消时，Driver 通过 ACP 将终态回传给 Core，供依赖该导航的后续动作等待。`status` 查询导航结果，`stop_nav` 请求取消。打开或查看卡片只订阅地图。
 
 Dashboard 部署时从镜像读取 [deploy/service.yml](deploy/service.yml)，将机器人上 `/home/admin/helios-dev/native-odom-runtime/` 下的 `sdk-python` 和 `vmr-sdk` 分别只读挂载到 `/opt/sdk-python` 和 `/opt/vmr-sdk`。若安装位置不同，在主机的 Compose 项目 `.env` 中设置 `HELIOS_SDK_PYTHON_DIR`（含 `bin/python3.12` 的目录）和 `HELIOS_VMR_SDK_DIR`（含 `lib/` 的目录），然后重新部署驱动。
