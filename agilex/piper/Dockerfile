@@ -1,7 +1,7 @@
 # Reuse the project's verified ARM64 ROS/Python dependencies by immutable digest.
 # build-local.sh selects the pinned official multiarch base for amd64 builds.
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f
-FROM ${ROS_BASE_IMAGE}
+FROM ${ROS_BASE_IMAGE} AS piper-runtime
 ARG PYPI_MIRROR=https://pypi.org/simple/
 ARG PIPER_SDK_URL=https://github.com/agilexrobotics/piper_sdk/archive/8d4dc29bd6e753066dedee235c008e90ecb2ab4a.zip
 ARG PIPER_SDK_SHA256=89dfa296331abc04b8d7ca5ebbc4dbe21bed44e521e85e8c4716a81e41305c29
@@ -36,8 +36,16 @@ COPY completion.py /work/agilex/piper/
 COPY camera_live.py camera_worker.py camera_owner.py /work/agilex/piper/
 COPY three_view_card.py /work/agilex/piper/
 COPY resource/ /work/agilex/piper/resource/
-COPY deploy/ /deploy/
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 \
     RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 PIPER_MOTION_ENABLED=0 PIPER_CAMERA_ENABLED=0
+
+# Build with build-local.sh --target three-view-workcell for an isolated preview.
+FROM piper-runtime AS three-view-workcell
+COPY workcell/ /deploy/
+EXPOSE 15802
+CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && exec python3 /deploy/three_view.py"]
+
+FROM piper-runtime AS release
+COPY deploy/ /deploy/
 EXPOSE 15741
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && python3 /work/agilex/piper/main.py"]
