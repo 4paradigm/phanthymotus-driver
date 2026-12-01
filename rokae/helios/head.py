@@ -11,6 +11,8 @@ from uuid import uuid4
 
 import aiohttp
 
+from common.logsafe import scrub
+
 
 TOPICS = ("joint/state", "robot/system_status", "safety/estop_status", "plan/status")
 GROUPS = {"waist": ("body", 4), "head": ("head", 2),
@@ -45,9 +47,11 @@ async def notify_completion(action_id, status, result):
     if endpoint.scheme != "https" and not (endpoint.scheme == "http" and loopback):
         raise RuntimeError("Agent Core completion requires HTTPS outside loopback")
     context = ssl.create_default_context(cafile=ca_file)
-    if loopback and not ca_file:
+    if loopback:
+        # The local Core certificate can omit SAN. Keep CA verification when configured.
         context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
+        if not ca_file:
+            context.verify_mode = ssl.CERT_NONE
     payload = {"action_id": action_id, "status": status, "result": result,
                "tool": HeliosHead.PREFIX, "ts": time.time()}
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as client:
@@ -339,7 +343,9 @@ class HeliosHead:
             asyncio.run(notify_completion(action_id, status, {"state": status, **result}))
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError, RuntimeError) as exc:
             completion_failed = True
-            print(f"[head_gesture] completion callback failed ({type(exc).__name__})", flush=True)
+            reason = scrub(str(exc)).replace("\r", " ").replace("\n", " ")[:180]
+            print(f"[head_gesture] completion callback failed for {action_id}: "
+                  f"{type(exc).__name__}: {reason}", flush=True)
         finally:
             with self.lock:
                 self.completion_failed = completion_failed

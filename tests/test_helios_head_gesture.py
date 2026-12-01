@@ -198,11 +198,28 @@ def test_head_socket_execution_reports_terminal_state_and_releases(monkeypatch, 
     assert sent[-2:] == ["session/heartbeat", "session/release"]
 
 
-@pytest.mark.parametrize("host,tls_mode", [("127.0.0.1", ssl.CERT_NONE),
-                                             ("core.example", ssl.CERT_REQUIRED)])
-def test_completion_retries_until_core_acknowledges_the_same_action(monkeypatch, host, tls_mode):
+@pytest.mark.parametrize("host,ca_file,tls_mode,check_hostname", [
+    ("127.0.0.1", None, ssl.CERT_NONE, False),
+    ("localhost", "core-ca.pem", ssl.CERT_REQUIRED, False),
+    ("core.example", None, ssl.CERT_REQUIRED, True),
+    ("core.example", "core-ca.pem", ssl.CERT_REQUIRED, True),
+])
+def test_completion_retries_until_core_acknowledges_the_same_action(
+    monkeypatch, host, ca_file, tls_mode, check_hostname,
+):
     monkeypatch.setenv("AGENT_CORE_URL", f"https://{host}:15678/")
-    monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    if ca_file:
+        monkeypatch.setenv("AGENT_CORE_CA_CERT", ca_file)
+    else:
+        monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    context = ssl.create_default_context()
+    contexts = []
+
+    def make_context(cafile):
+        contexts.append(cafile)
+        return context
+
+    monkeypatch.setattr(head.ssl, "create_default_context", make_context)
     monkeypatch.setattr(head.asyncio, "sleep", AsyncMock())
     captured = []
     replies = iter([
@@ -241,6 +258,7 @@ def test_completion_retries_until_core_acknowledges_the_same_action(monkeypatch,
     asyncio.run(head.notify_completion("head_gesture_test", "error", {"error": "Head is not powered"}))
 
     assert len(captured) == 3
+    assert contexts == [ca_file]
     expected = {
         "action_id": "head_gesture_test", "status": "error",
         "result": {"error": "Head is not powered"}, "tool": "head_gesture",
@@ -248,12 +266,12 @@ def test_completion_retries_until_core_acknowledges_the_same_action(monkeypatch,
     for url, options in captured:
         assert url == f"https://{host}:15678/api/acp/complete"
         assert options["ssl"].verify_mode == tls_mode
-        assert options["ssl"].check_hostname is (tls_mode == ssl.CERT_REQUIRED)
+        assert options["ssl"].check_hostname is check_hostname
         assert options["allow_redirects"] is False
         assert {key: value for key, value in options["json"].items() if key != "ts"} == expected
 
 
-def test_missing_completion_acknowledgement_blocks_next_motion(monkeypatch):
+def test_missing_completion_acknowledgement_blocks_next_motion(monkeypatch, capsys):
     driver = HeliosHead({"head_control_url": "ws://inex.invalid/ws"})
     execute = AsyncMock()
     notify = AsyncMock(side_effect=RuntimeError("Agent Core did not acknowledge the action ID"))
@@ -262,6 +280,8 @@ def test_missing_completion_acknowledgement_blocks_next_motion(monkeypatch):
     cancelled = threading.Event()
     driver.run_action("head_gesture_test", [], 25, {}, cancelled)
     notify.assert_awaited_once_with("head_gesture_test", "completed", {"state": "completed"})
+    log = capsys.readouterr().out
+    assert "failed for head_gesture_test" in log and "did not acknowledge" in log
 
     assert "回执未获 Core 确认" in driver.dispatch("nod", {})["error"]
     assert driver.dispatch("stop", {}) == {"state": "idle"}
