@@ -1,0 +1,2 @@
+PyYAML
+Pillow>=10,<13

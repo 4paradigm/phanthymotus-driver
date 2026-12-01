@@ -1,0 +1,18 @@
+[Unit]
+Description=Cruzr Y1 ROSA worker for Phanthy Motus
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=3rbadm
+WorkingDirectory=/opt/phanthy-motus/ubtrobot/cruzr_y1/worker
+ExecStart=/usr/bin/env uv run --project /opt/phanthy-motus/ubtrobot/cruzr_y1/worker python main.py
+Restart=on-failure
+RestartSec=2
+Environment=PATH=/home/3rbadm/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+Environment=CRUZR_Y1_CHASSIS_SERVICE_ID=chassis
+
+[Install]
+WantedBy=multi-user.target

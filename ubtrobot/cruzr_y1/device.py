@@ -1,0 +1,918 @@
+"""Cruzr Y1 Agent Core cards backed by the board-side ROSA worker.
+
+The worker is the only component that imports ``cruzry1``. This keeps the
+container's public interface testable without the vendor SDK and prevents this
+driver from guessing robot-side ROS topic names.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import ssl
+import threading
+import time
+import base64
+import zlib
+from io import BytesIO
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+from uuid import uuid4
+
+from common.vendor_runtime import action_schema, tool
+
+
+class WorkerError(RuntimeError):
+    """The board-side ROSA worker rejected or could not complete a request."""
+
+
+class WorkerClient:
+    def __init__(self, base_url: str, timeout_s: float = 5.0, transport=None):
+        parsed = urlparse(base_url)
+        if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+            raise ValueError("worker_url must be an http loopback URL")
+        if not math.isfinite(float(timeout_s)) or float(timeout_s) <= 0:
+            raise ValueError("worker timeout_s must be positive")
+        self.base_url = base_url.rstrip("/")
+        self.timeout_s = float(timeout_s)
+        self._transport = transport or self._http_transport
+        self._request_id = 0
+        self._request_id_lock = threading.Lock()
+
+    def _http_transport(self, path: str, payload: dict | None):
+        body = None if payload is None else json.dumps(payload).encode("utf-8")
+        request = Request(
+            self.base_url + path,
+            data=body,
+            headers={"Content-Type": "application/json"} if body is not None else {},
+            method="POST" if body is not None else "GET",
+        )
+        try:
+            with urlopen(request, timeout=self.timeout_s) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except HTTPError as exc:
+            detail = exc.read(4096).decode("utf-8", errors="replace")
+            raise WorkerError(f"worker_http_{exc.code}: {detail[:300]}") from None
+        except (URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            raise WorkerError(f"worker_unavailable: {type(exc).__name__}") from None
+
+    def health(self) -> dict:
+        return self._transport("/health", None)
+
+    def call(self, method: str, **params) -> dict:
+        with self._request_id_lock:
+            self._request_id += 1
+            request_id = self._request_id
+        response = self._transport("/rpc", {
+            "id": request_id,
+            "method": method,
+            "params": params,
+        })
+        if not isinstance(response, dict) or response.get("id") != request_id:
+            raise WorkerError("worker_protocol_error: mismatched response id")
+        if response.get("error"):
+            error = response["error"]
+            raise WorkerError(f"{error.get('code', 'worker_error')}: {error.get('message', '')}")
+        result = response.get("result")
+        if not isinstance(result, dict):
+            raise WorkerError("worker_protocol_error: result must be an object")
+        return result
+
+
+def _failure(exc: Exception) -> dict:
+    return {"state": "error", "error": str(exc)}
+
+
+def _finite_number(value, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number")
+    value = float(value)
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number")
+    return value
+
+
+def _require_confirmation(args: dict) -> None:
+    if args.get("confirm_motion") is not True:
+        raise ValueError("confirm_motion=true is required for physical motion")
+
+
+def _acp_notify(action_id: str, status: str, result: dict, tool_name: str) -> None:
+    """Complete a long-running arm action at Agent Core."""
+    url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+    payload = json.dumps({"action_id": action_id, "status": status,
+                          "result": result, "tool": tool_name,
+                          "ts": time.time()}, ensure_ascii=False).encode("utf-8")
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    request = Request(url + "/api/acp/complete", data=payload,
+                      headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urlopen(request, timeout=5, context=context):
+            pass
+    except Exception as exc:
+        print(f"[ACP] arm completion failed ({type(exc).__name__})", flush=True)
+
+
+class LocoPlugin:
+    PREFIX = "loco"
+
+    def __init__(self, config: dict, worker: WorkerClient):
+        self._config = config
+        self._worker = worker
+        self._max_linear = float(config.get("max_linear_speed_mps", 0.1))
+        self._max_angular = float(config.get("max_angular_speed_rad_s", 0.2))
+        self._watchdog_ms = int(config.get("watchdog_ms", 100))
+        for key, value in (("max_linear_speed_mps", self._max_linear),
+                           ("max_angular_speed_rad_s", self._max_angular)):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{key} must be positive")
+        if not 20 <= self._watchdog_ms <= 1000:
+            raise ValueError("watchdog_ms must be between 20 and 1000")
+
+    def get_tool(self):
+        actions = {
+            "drive": (["vx", "vy", "wz", "confirm_motion"],
+                      "以受限速度驱动全向底盘一次；看门狗到期后自动停止。需要显式确认运动。"),
+            "brake": ([], "平稳停止底盘。"),
+            "park": ([], "在底盘静止后抱闸停车。"),
+            "enter_free_drive": (["confirm_motion"], "释放底盘制动进入自由推行模式。需要显式确认。"),
+            "info": ([], "读取底盘 worker 连接状态和官方设备信息。"),
+        }
+        props = {
+            "vx": {"type": "number", "description": "前进速度 (m/s)，正值向前。"},
+            "vy": {"type": "number", "description": "横移速度 (m/s)，正值向左。"},
+            "wz": {"type": "number", "description": "偏航角速度 (rad/s)，正值逆时针。"},
+            "confirm_motion": {"type": "boolean", "description": "确认清空 1.5 m 危险区并准备好急停。"},
+        }
+        schema = action_schema(actions, props)
+        schema.update({"x-resource": "base", "x-is-dangerous": True})
+        return tool("loco", "actuator", "Cruzr Y1 全向底盘控制；速度仅在保守软件上限内接受。", schema)
+
+    def start(self):
+        return None
+
+    def stop(self):
+        # Do not issue an unsolicited brake or mode transition from a canvas
+        # lifecycle callback. Explicit `brake` is available as a tool action.
+        return None
+
+    def dispatch(self, action: str, args: dict):
+        try:
+            if action == "start":
+                return {"state": "ready"}
+            if action == "stop":
+                return {"state": "idle"}
+            if action == "info":
+                return {"state": "ready", "worker": self._worker.health(),
+                        "chassis": self._worker.call("chassis.info"),
+                        "limits": {"max_linear_speed_mps": self._max_linear,
+                                   "max_angular_speed_rad_s": self._max_angular,
+                                   "watchdog_ms": self._watchdog_ms}}
+            if action == "drive":
+                _require_confirmation(args)
+                velocity = {axis: _finite_number(args.get(axis), axis)
+                            for axis in ("vx", "vy", "wz")}
+                if abs(velocity["vx"]) > self._max_linear or abs(velocity["vy"]) > self._max_linear:
+                    raise ValueError("linear velocity exceeds configured driver cap")
+                if abs(velocity["wz"]) > self._max_angular:
+                    raise ValueError("angular velocity exceeds configured driver cap")
+                result = self._worker.call("chassis.drive", **velocity,
+                                           watchdog_ms=self._watchdog_ms)
+                return {"state": "accepted", "watchdog_ms": self._watchdog_ms, **result}
+            if action == "brake":
+                return {"state": "stopped", **self._worker.call("chassis.stop")}
+            if action == "park":
+                return {"state": "parked", **self._worker.call("chassis.park")}
+            if action == "enter_free_drive":
+                _require_confirmation(args)
+                return {"state": "free_drive", **self._worker.call("chassis.enter_free_drive")}
+            return {"error": f"unknown action: {action}"}
+        except (ValueError, WorkerError) as exc:
+            return _failure(exc)
+
+
+_ARM_JOINTS = {
+    "left": [f"joint-l-{name}" for name in (
+        "shoulder-pitch", "shoulder-roll", "shoulder-yaw", "elbow-roll",
+        "elbow-yaw", "wrist-roll", "wrist-pitch")],
+    "right": [f"joint-r-{name}" for name in (
+        "shoulder-pitch", "shoulder-roll", "shoulder-yaw", "elbow-roll",
+        "elbow-yaw", "wrist-roll", "wrist-pitch")],
+}
+_ARM_LIMITS_DEG = ((-168, 168), (-7, 167), (-175, 145), (-74, 128),
+                   (-134, 134), (-60, 60), (-87, 87))
+
+
+def _validate_arm_positions(side: str, positions) -> list[float]:
+    if side not in _ARM_JOINTS:
+        raise ValueError("side must be left or right")
+    if not isinstance(positions, (list, tuple)) or len(positions) != 7:
+        raise ValueError(f"{side}_positions_deg must contain seven joint angles")
+    values = [_finite_number(value, f"{side}_positions_deg[{i}]")
+              for i, value in enumerate(positions)]
+    for i, (value, (low, high)) in enumerate(zip(values, _ARM_LIMITS_DEG)):
+        if not low <= value <= high:
+            raise ValueError(f"{side}_positions_deg[{i}] outside [{low}, {high}] degrees")
+    return values
+
+
+class ArmPlugin:
+    PREFIX = "arm"
+
+    def __init__(self, worker: WorkerClient, notify=None):
+        self._worker = worker
+        self._notify = notify or _acp_notify
+        self._dispatch_lock = threading.Lock()
+
+    def get_tool(self):
+        actions = {
+            "enable": (["confirm_motion"], "使能双臂关节。机械臂会抱持当前位置，需要显式确认。"),
+            "disable": ([], "去使能双臂关节；产品规格说明去使能后抱闸。"),
+            "set_positions": (["left_positions_deg", "right_positions_deg", "confirm_motion"],
+                              "向指定手臂下发绝对关节角度并等待关节状态反馈到达容差，顺序为肩 pitch/roll/yaw、肘 roll/yaw、腕 roll/pitch。需要显式确认。"),
+            "info": ([], "读取双臂关节组 ID 和 worker 状态。"),
+        }
+        array_schema = {"type": "array", "minItems": 7, "maxItems": 7,
+                        "items": {"type": "number"},
+                        "description": "七个角度，单位度；未指定的一侧保持不变。"}
+        props = {
+            "left_positions_deg": array_schema,
+            "right_positions_deg": array_schema,
+            "confirm_motion": {"type": "boolean", "description": "确认手臂运动范围内无人且急停可用。"},
+        }
+        schema = action_schema(actions, props)
+        schema.update({"x-resource": ["arm_l", "arm_r"], "x-is-dangerous": True})
+        schema["x-completion"] = {"actions": ["set_positions"], "timeout": 60}
+        return tool("arm", "actuator", "Cruzr Y1 双臂 14 关节控制；位置以度输入，按产品关节顺序映射。", schema)
+
+    def start(self):
+        return None
+
+    def stop(self):
+        return None
+
+    def dispatch(self, action: str, args: dict):
+        with self._dispatch_lock:
+            return self._dispatch(action, args)
+
+    def _dispatch(self, action: str, args: dict):
+        try:
+            if action == "start":
+                return {"state": "ready"}
+            if action == "stop":
+                return {"state": "idle"}
+            if action == "info":
+                return {"state": "ready", "worker": self._worker.health(),
+                        "joint_group": self._worker.call("arm.info")}
+            if action == "enable":
+                _require_confirmation(args)
+                return {"state": "enabled", **self._worker.call("arm.enable")}
+            if action == "disable":
+                return {"state": "disabled", **self._worker.call("arm.disable")}
+            if action == "set_positions":
+                _require_confirmation(args)
+                positions = {}
+                for side in ("left", "right"):
+                    raw = args.get(f"{side}_positions_deg")
+                    if raw is not None:
+                        positions[side] = _validate_arm_positions(side, raw)
+                if not positions:
+                    raise ValueError("provide left_positions_deg or right_positions_deg")
+                action_id = f"cruzr_arm_{uuid4().hex}"
+                threading.Thread(target=self._complete_positions,
+                                 args=(action_id, positions), daemon=True,
+                                 name="cruzr-arm-action").start()
+                return {"state": "moving", "action_id": action_id,
+                        "feedback_expected": True}
+            return {"error": f"unknown action: {action}"}
+        except (ValueError, WorkerError) as exc:
+            return _failure(exc)
+
+    def _complete_positions(self, action_id: str, positions: dict) -> None:
+        try:
+            with self._dispatch_lock:
+                result = self._worker.call("arm.set_positions", positions_deg=positions)
+            self._notify(action_id, "completed", result, "arm")
+        except Exception as exc:
+            self._notify(action_id, "error", {"error": str(exc)}, "arm")
+
+
+class LightPlugin:
+    PREFIX = "light"
+    _EFFECTS = ("cyan_breathe", "off")
+
+    def __init__(self, worker: WorkerClient):
+        self._worker = worker
+
+    def get_tool(self):
+        actions = {
+            "set_effect": (["effect"], "设置底盘状态灯的受支持灯效。"),
+            "turn_off": ([], "关闭底盘状态灯。"),
+            "info": ([], "检查 ROSA worker 连通状态。"),
+        }
+        schema = action_schema(actions, {
+            "effect": {"type": "string", "enum": list(self._EFFECTS)},
+        })
+        schema["x-resource"] = "light"
+        return tool("light", "actuator", "Cruzr Y1 底盘四个状态指示灯控制。", schema)
+
+    def start(self):
+        return None
+
+    def stop(self):
+        return None
+
+    def dispatch(self, action: str, args: dict):
+        try:
+            if action == "start":
+                return {"state": "ready"}
+            if action == "stop":
+                return {"state": "idle"}
+            if action == "info":
+                return {"state": "ready", "worker": self._worker.health()}
+            if action == "turn_off":
+                return {"state": "completed", **self._worker.call("light.turn_off")}
+            if action == "set_effect":
+                effect = args.get("effect")
+                if effect not in self._EFFECTS:
+                    raise ValueError("unsupported light effect")
+                if effect == "off":
+                    return {"state": "completed", **self._worker.call("light.turn_off")}
+                return {"state": "completed", **self._worker.call("light.set_effect", effect=effect)}
+            return {"error": f"unknown action: {action}"}
+        except (ValueError, WorkerError) as exc:
+            return _failure(exc)
+
+
+class CameraPlugin:
+    """Publish the documented Cruzr Y1 head RGB stream as an Agent Core sensor."""
+
+    def __init__(self, config: dict, namespace: str, worker: WorkerClient, ros2):
+        self._config = config
+        self._namespace = namespace
+        self._worker = worker
+        self._ros2 = ros2
+        self._name = str(config.get("name", "camera_head"))
+        self._camera_id = str(config.get("camera_id", "camera-head-rgbd"))
+        self._stream_id = str(config.get("stream_id", "color"))
+        self._topic = f"/{namespace}/camera/{self._name.removeprefix('camera_')}"
+        self._hz = max(1.0, min(float(config.get("hz", 5.0)), 15.0))
+        self._running = False
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._lifecycle_lock = threading.RLock()
+        self._publisher = None
+        self._node = None
+        self._frames = 0
+        self._last_error = ""
+        self._metadata = {}
+
+    def get_tool(self):
+        return tool(
+            self._name,
+            "sensor",
+            f"Cruzr Y1 {self._camera_id} 的 {self._stream_id} 彩色图像流；使用 ROSA 标准 Camera 接口输出 JPEG。",
+            {"type": "object", "properties": {}},
+            topic_out=[{"topic": self._topic, "format": "image/jpeg"}],
+        )
+
+    def _ensure_ros(self):
+        if self._ros2 is None or self._ros2.ctx_core is None:
+            raise RuntimeError("camera_core_ros_context_unavailable")
+        if self._publisher is not None:
+            return
+        from rclpy.node import Node
+        from sensor_msgs.msg import CompressedImage
+
+        self._node = Node(f"cruzr_y1_{self._name}", namespace=self._namespace,
+                          context=self._ros2.ctx_core)
+        self._ros2.executor_core.add_node(self._node)
+        self._publisher = self._node.create_publisher(CompressedImage, self._topic, 1)
+
+    def start(self):
+        with self._lifecycle_lock:
+            if self._running:
+                return self._state()
+            self._ensure_ros()
+            self._worker.call("camera.start", camera_id=self._camera_id,
+                              streams=[self._stream_id])
+            self._stop_event.clear()
+            self._running = True
+            self._last_error = ""
+            self._thread = threading.Thread(target=self._capture_loop,
+                                            name="cruzr-y1-camera-head", daemon=True)
+            self._thread.start()
+            return self._state()
+
+    def stop(self):
+        with self._lifecycle_lock:
+            self._running = False
+            self._stop_event.set()
+            thread = self._thread
+            self._thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        try:
+            self._worker.call("camera.stop", camera_id=self._camera_id)
+        except WorkerError as exc:
+            self._last_error = str(exc)
+        return self._state()
+
+    def _capture_loop(self):
+        interval = 1.0 / self._hz
+        while not self._stop_event.is_set():
+            started = time.monotonic()
+            try:
+                frame = self._worker.call("camera.capture_frame", camera_id=self._camera_id,
+                                          stream_id=self._stream_id, timeout_ms=1000)
+                self._publish_frame(frame)
+            except Exception as exc:
+                self._last_error = str(exc)[:256]
+            self._stop_event.wait(max(0.0, interval - (time.monotonic() - started)))
+
+    def _publish_frame(self, frame: dict):
+        from std_msgs.msg import Header
+        from sensor_msgs.msg import CompressedImage
+        try:
+            width = int(frame.get("width", 0))
+            height = int(frame.get("height", 0))
+            step = int(frame.get("step", 0))
+            encoding = str(frame.get("encoding", ""))
+            raw = base64.b64decode(frame["data_b64"], validate=True)
+            if width <= 0 or height <= 0 or step <= 0 or not raw:
+                raise ValueError("camera_frame_geometry_invalid")
+            jpeg = self._jpeg(raw, width, height, step, encoding)
+            msg = CompressedImage()
+            msg.header = Header()
+            msg.header.stamp.sec = int(time.time())
+            msg.header.frame_id = str(frame.get("frame_id") or self._camera_id)
+            msg.format = "jpeg"
+            msg.data = jpeg
+            self._publisher.publish(msg)
+            self._metadata = {key: frame.get(key) for key in
+                              ("stream_id", "frame_id", "timestamp", "width", "height",
+                               "encoding", "step")}
+            self._frames += 1
+            self._last_error = ""
+        except Exception as exc:
+            self._last_error = str(exc)[:256]
+
+    @staticmethod
+    def _jpeg(raw: bytes, width: int, height: int, step: int, encoding: str) -> bytes:
+        from PIL import Image
+
+        encoding = encoding.lower()
+        if encoding == "rgb8":
+            mode, raw_mode = "RGB", "RGB"
+        elif encoding == "bgr8":
+            mode, raw_mode = "RGB", "BGR"
+        elif encoding in ("mono8", "8uc1"):
+            mode, raw_mode = "L", "L"
+        else:
+            raise ValueError(f"camera_color_encoding_unsupported:{encoding}")
+        image = Image.frombytes(mode, (width, height), raw, "raw", raw_mode, step, 1)
+        output = BytesIO()
+        image.save(output, format="JPEG", quality=85, optimize=False)
+        return output.getvalue()
+
+    def _state(self):
+        result = {"state": "running" if self._running else
+                  ("error" if self._last_error else "idle"),
+                  "topic_out": [{"topic": self._topic, "format": "image/jpeg"}],
+                  "frames_published": self._frames,
+                  "metadata": dict(self._metadata)}
+        if self._last_error:
+            result["message"] = self._last_error
+        return result
+
+    def dispatch(self, action: str, args: dict):
+        del args
+        try:
+            if action == "start":
+                return self.start()
+            if action == "stop":
+                return self.stop()
+            if action in ("info", "read"):
+                return self._state()
+            return {"error": f"unknown action: {action}"}
+        except (ValueError, WorkerError, RuntimeError) as exc:
+            return _failure(exc)
+
+
+class DepthCameraPlugin(CameraPlugin):
+    """Publish a documented RGB-D camera depth stream as compressed 16UC1."""
+
+    def __init__(self, config: dict, namespace: str, worker: WorkerClient, ros2):
+        depth_config = dict(config)
+        depth_config["stream_id"] = "depth"
+        depth_config["name"] = f"{config.get('name', 'camera_head')}_depth"
+        super().__init__(depth_config, namespace, worker, ros2)
+        self._topic = f"/{namespace}/camera/{config.get('name', 'camera_head').removeprefix('camera_')}/depth"
+
+    def get_tool(self):
+        return tool(self._name, "sensor",
+                    f"Cruzr Y1 {self._camera_id} 的 depth 深度图，输出压缩 16UC1。",
+                    {"type": "object", "properties": {}},
+                    topic_out=[{"topic": self._topic, "format": "image/depth-zlib"}])
+
+    def _publish_frame(self, frame: dict):
+        from std_msgs.msg import Header
+        from sensor_msgs.msg import CompressedImage
+        try:
+            width = int(frame.get("width", 0))
+            height = int(frame.get("height", 0))
+            step = int(frame.get("step", 0))
+            encoding = str(frame.get("encoding", ""))
+            if encoding != "16UC1" or width != 640 or height != 480 or step < width * 2:
+                raise ValueError("camera_depth_requires_640x480_16UC1")
+            raw = base64.b64decode(frame["data_b64"], validate=True)
+            if len(raw) < step * height:
+                raise ValueError("camera_depth_frame_truncated")
+            pixels = b"".join(raw[row * step:row * step + width * 2]
+                               for row in range(height))
+            if bool(frame.get("is_big_endian")):
+                swapped = bytearray(pixels)
+                swapped[0::2], swapped[1::2] = swapped[1::2], swapped[0::2]
+                pixels = bytes(swapped)
+            msg = CompressedImage()
+            msg.header = Header()
+            now = time.time()
+            msg.header.stamp.sec = int(now)
+            msg.header.stamp.nanosec = int((now - int(now)) * 1_000_000_000)
+            msg.header.frame_id = str(frame.get("frame_id") or self._camera_id)
+            msg.format = "16UC1; compressedDepth zlib"
+            msg.data = zlib.compress(pixels, level=1)
+            self._publisher.publish(msg)
+            self._metadata = {key: frame.get(key) for key in
+                              ("stream_id", "frame_id", "timestamp", "width", "height",
+                               "encoding", "step", "is_big_endian")}
+            self._frames += 1
+            self._last_error = ""
+        except Exception as exc:
+            self._last_error = str(exc)[:256]
+
+    def _state(self):
+        result = {"state": "running" if self._running else
+                  ("error" if self._last_error else "idle"),
+                  "topic_out": [{"topic": self._topic, "format": "image/depth-zlib"}],
+                  "frames_published": self._frames,
+                  "metadata": dict(self._metadata)}
+        if self._last_error:
+            result["message"] = self._last_error
+        return result
+
+
+class _JsonSensorPlugin:
+    """Poll a documented ROSA sensor and publish its latest snapshot as JSON."""
+
+    def __init__(self, config: dict, namespace: str, worker: WorkerClient, ros2):
+        self._config = config
+        self._namespace = namespace
+        self._worker = worker
+        self._ros2 = ros2
+        self._hz = max(1.0, min(float(config.get("hz", 10.0)), 50.0))
+        self._running = False
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._publisher = None
+        self._node = None
+        self._topic = ""
+        self._last = {}
+        self._last_error = ""
+        self._samples = 0
+        self._lock = threading.RLock()
+
+    def _ensure_ros(self):
+        if self._ros2 is None or self._ros2.ctx_core is None:
+            raise RuntimeError(f"{self.PREFIX}_core_ros_context_unavailable")
+        if self._publisher is not None:
+            return
+        from rclpy.node import Node
+        from std_msgs.msg import String
+
+        self._node = Node(f"cruzr_y1_{self.PREFIX}", namespace=self._namespace,
+                          context=self._ros2.ctx_core)
+        self._ros2.executor_core.add_node(self._node)
+        self._publisher = self._node.create_publisher(String, self._topic, 10)
+
+    def get_tool(self):
+        return tool(self.PREFIX, "sensor", self.DESCRIPTION,
+                    {"type": "object", "properties": {}},
+                    topic_out=[{"topic": self._topic, "format": "data/json"}])
+
+    def start(self):
+        with self._lock:
+            if self._running:
+                return self._state()
+            self._ensure_ros()
+            self._stop_event.clear()
+            self._running = True
+            self._last_error = ""
+            self._thread = threading.Thread(target=self._poll_loop,
+                                            name=f"cruzr-y1-{self.PREFIX}", daemon=True)
+            self._thread.start()
+            return self._state()
+
+    def stop(self):
+        with self._lock:
+            self._running = False
+            self._stop_event.set()
+            thread = self._thread
+            self._thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        return self._state()
+
+    def _poll_loop(self):
+        interval = 1.0 / self._hz
+        while not self._stop_event.is_set():
+            started = time.monotonic()
+            try:
+                payload = self._read()
+                if payload is not None:
+                    msg = self._make_message(payload)
+                    self._publisher.publish(msg)
+                    self._last = payload
+                    self._samples += 1
+                    self._last_error = ""
+            except Exception as exc:
+                self._last_error = str(exc)[:256]
+            self._stop_event.wait(max(0.0, interval - (time.monotonic() - started)))
+
+    def _make_message(self, payload):
+        from std_msgs.msg import String
+        msg = String()
+        msg.data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        return msg
+
+    def _state(self):
+        result = {"state": "running" if self._running else
+                  ("error" if self._last_error else "idle"),
+                  "topic_out": [{"topic": self._topic, "format": "data/json"}],
+                  "samples_published": self._samples,
+                  "latest": self._last}
+        if self._last_error:
+            result["message"] = self._last_error
+        return result
+
+    def dispatch(self, action: str, args: dict):
+        del args
+        try:
+            if action == "start":
+                return self.start()
+            if action == "stop":
+                return self.stop()
+            if action in ("info", "read"):
+                return self._state()
+            return {"error": f"unknown action: {action}"}
+        except (ValueError, WorkerError, RuntimeError) as exc:
+            return _failure(exc)
+
+    def _read(self):
+        raise NotImplementedError
+
+
+def _vector(value):
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return {axis: value.get(axis) for axis in ("x", "y", "z")}
+    return value
+
+
+class JointsSensorPlugin(_JsonSensorPlugin):
+    PREFIX = "joints"
+    DESCRIPTION = "Cruzr Y1 双臂关节实时状态；位置、速度和力矩保持 ROSA 的实际可用字段。"
+
+    def __init__(self, config, namespace, worker, ros2):
+        super().__init__(config, namespace, worker, ros2)
+        self._topic = f"/{namespace}/state/joints"
+
+    def _read(self):
+        raw = self._worker.call("arm.latest")
+        states = raw.get("states", []) if isinstance(raw, dict) else []
+        joints = []
+        for state in states:
+            if not isinstance(state, dict):
+                continue
+            joint = {"name": state.get("joint_id"), "q": state.get("position")}
+            if state.get("velocity") is not None:
+                joint["dq"] = state["velocity"]
+            if state.get("effort") is not None:
+                joint["tau"] = state["effort"]
+            joints.append(joint)
+        return {"joints": joints, "sequence": raw.get("sequence"),
+                "timestamp_ms": int(time.time() * 1000)}
+
+
+class ImuSensorPlugin(_JsonSensorPlugin):
+    PREFIX = "imu"
+    DESCRIPTION = "Cruzr Y1 底盘前侧 IMU：线加速度、角速度以及设备支持的姿态/磁场字段。"
+
+    def __init__(self, config, namespace, worker, ros2):
+        super().__init__(config, namespace, worker, ros2)
+        self._topic = f"/{namespace}/state/imu"
+
+    def _read(self):
+        raw = self._worker.call("imu.latest")
+        measurement = raw.get("measurement") if isinstance(raw, dict) else None
+        if measurement is None:
+            return {"available": False, "sensor_id": "imu-chassis-front",
+                    "timestamp_ms": int(time.time() * 1000)}
+        return {"available": True, "sensor_id": "imu-chassis-front",
+                "measurement": measurement, "timestamp_ms": int(time.time() * 1000)}
+
+
+class EstopSensorPlugin(_JsonSensorPlugin):
+    PREFIX = "estop"
+    DESCRIPTION = "Cruzr Y1 双臂关节驱动状态中的急停和故障标志。"
+
+    def __init__(self, config, namespace, worker, ros2):
+        super().__init__(config, namespace, worker, ros2)
+        self._topic = f"/{namespace}/state/estop"
+
+    def _read(self):
+        raw = self._worker.call("arm.status")
+        statuses = []
+        if isinstance(raw, dict):
+            statuses = raw.get("statuses") or raw.get("states") or []
+            if not statuses:
+                statuses = [dict(value, joint_id=key) for key, value in raw.items()
+                            if isinstance(value, dict)]
+        joints = []
+        any_estop = False
+        any_fault = False
+        for status in statuses:
+            if not isinstance(status, dict):
+                continue
+            estop = bool(status.get("estop", False))
+            fault = bool(status.get("fault", False))
+            any_estop = any_estop or estop
+            any_fault = any_fault or fault
+            joints.append({"joint_id": status.get("joint_id"), "enabled": status.get("enabled"),
+                           "moving": status.get("moving"), "estop": estop, "fault": fault})
+        return {"estop": any_estop, "fault": any_fault, "joints": joints,
+                "timestamp_ms": int(time.time() * 1000)}
+
+
+class LidarSensorPlugin:
+    PREFIX = "lidar"
+    DESCRIPTION = "Cruzr Y1 底盘前侧 2D 激光雷达 LaserScan。"
+
+    def __init__(self, config, namespace, worker, ros2):
+        self._config = config
+        self._namespace = namespace
+        self._worker = worker
+        self._ros2 = ros2
+        self._hz = max(1.0, min(float(config.get("hz", 10.0)), 30.0))
+        self._topic = f"/{namespace}/scan"
+        self._running = False
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._publisher = None
+        self._node = None
+        self._last_error = ""
+        self._scans = 0
+        self._last = {}
+        self._lock = threading.RLock()
+
+    def get_tool(self):
+        return tool(self.PREFIX, "sensor", self.DESCRIPTION,
+                    {"type": "object", "properties": {}},
+                    topic_out=[{"topic": self._topic, "format": "sensor/lidar2d"}])
+
+    def _ensure_ros(self):
+        if self._ros2 is None or self._ros2.ctx_core is None:
+            raise RuntimeError("lidar_core_ros_context_unavailable")
+        if self._publisher is not None:
+            return
+        from rclpy.node import Node
+        from sensor_msgs.msg import LaserScan
+
+        self._node = Node("cruzr_y1_lidar", namespace=self._namespace,
+                          context=self._ros2.ctx_core)
+        self._ros2.executor_core.add_node(self._node)
+        self._publisher = self._node.create_publisher(LaserScan, self._topic, 10)
+
+    def start(self):
+        with self._lock:
+            if self._running:
+                return self._state()
+            self._ensure_ros()
+            self._worker.call("lidar.start")
+            self._stop_event.clear()
+            self._running = True
+            self._last_error = ""
+            self._thread = threading.Thread(target=self._poll_loop,
+                                            name="cruzr-y1-lidar", daemon=True)
+            self._thread.start()
+            return self._state()
+
+    def stop(self):
+        with self._lock:
+            self._running = False
+            self._stop_event.set()
+            thread = self._thread
+            self._thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        try:
+            self._worker.call("lidar.stop")
+        except WorkerError as exc:
+            self._last_error = str(exc)
+        return self._state()
+
+    def _poll_loop(self):
+        interval = 1.0 / self._hz
+        while not self._stop_event.is_set():
+            started = time.monotonic()
+            try:
+                raw = self._worker.call("lidar.latest")
+                scan = raw.get("scan") if isinstance(raw, dict) else None
+                if scan is not None:
+                    self._publish(scan)
+            except Exception as exc:
+                self._last_error = str(exc)[:256]
+            self._stop_event.wait(max(0.0, interval - (time.monotonic() - started)))
+
+    def _publish(self, scan):
+        from std_msgs.msg import Header
+        from sensor_msgs.msg import LaserScan
+        if not isinstance(scan, dict):
+            raise ValueError("lidar_scan_invalid")
+        msg = LaserScan()
+        msg.header = Header()
+        now = time.time()
+        msg.header.stamp.sec = int(now)
+        msg.header.stamp.nanosec = int((now - int(now)) * 1_000_000_000)
+        msg.header.frame_id = str(scan.get("frame_id") or "lidar-chassis-front")
+        for field in ("angle_min", "angle_max", "angle_increment", "time_increment",
+                      "scan_time", "range_min", "range_max"):
+            if scan.get(field) is not None:
+                setattr(msg, field, float(scan[field]))
+        msg.ranges = [float("inf") if value is None else float(value)
+                      for value in (scan.get("ranges") or [])]
+        if scan.get("intensities"):
+            msg.intensities = [float("nan") if value is None else float(value)
+                               for value in scan["intensities"]]
+        self._publisher.publish(msg)
+        self._last = {"frame_id": msg.header.frame_id, "ranges": len(msg.ranges),
+                      "timestamp_ms": int(now * 1000)}
+        self._scans += 1
+        self._last_error = ""
+
+    def _state(self):
+        result = {"state": "running" if self._running else
+                  ("error" if self._last_error else "idle"),
+                  "topic_out": [{"topic": self._topic, "format": "sensor/lidar2d"}],
+                  "scans_published": self._scans, "latest": self._last}
+        if self._last_error:
+            result["message"] = self._last_error
+        return result
+
+    def dispatch(self, action: str, args: dict):
+        del args
+        try:
+            if action == "start":
+                return self.start()
+            if action == "stop":
+                return self.stop()
+            if action in ("info", "read"):
+                return self._state()
+            return {"error": f"unknown action: {action}"}
+        except (ValueError, WorkerError, RuntimeError) as exc:
+            return _failure(exc)
+
+
+def build_plugins(config: dict, _namespace: str, _ros2):
+    worker_config = config.get("worker", {})
+    worker = WorkerClient(
+        os.environ.get("CRUZR_Y1_WORKER_URL", worker_config.get("url", "http://127.0.0.1:15741")),
+        float(worker_config.get("timeout_s", 5.0)),
+    )
+    plugins = config.get("plugins", {})
+    result = []
+    for name, cls in (("loco", LocoPlugin), ("arm", ArmPlugin), ("light", LightPlugin)):
+        if plugins.get(name, {}).get("enabled", True):
+            result.append(cls(plugins[name], worker) if name == "loco" else cls(worker))
+    for camera_name in ("camera_head", "camera_left_arm", "camera_right_arm"):
+        if plugins.get(camera_name, {}).get("enabled", False):
+            camera_config = dict(plugins[camera_name])
+            camera_config.setdefault("name", camera_name)
+            result.append(CameraPlugin(camera_config, _namespace, worker, _ros2))
+            depth_name = f"{camera_name}_depth"
+            if plugins.get(depth_name, {}).get("enabled", False):
+                result.append(DepthCameraPlugin(camera_config, _namespace, worker, _ros2))
+    if plugins.get("joints", {}).get("enabled", False):
+        result.append(JointsSensorPlugin(plugins["joints"], _namespace, worker, _ros2))
+    if plugins.get("imu", {}).get("enabled", False):
+        result.append(ImuSensorPlugin(plugins["imu"], _namespace, worker, _ros2))
+    if plugins.get("estop", {}).get("enabled", False):
+        result.append(EstopSensorPlugin(plugins["estop"], _namespace, worker, _ros2))
+    if plugins.get("lidar", {}).get("enabled", False):
+        result.append(LidarSensorPlugin(plugins["lidar"], _namespace, worker, _ros2))
+    return result

@@ -1,0 +1,66 @@
+mcp_port: 15748
+name: "UBTECH Cruzr Y1 Driver"
+ros_namespace: ""
+
+# The ROSA worker runs on the navigation board. The Docker driver publishes
+# only Agent Core-facing DDS topics on domain 42; it does not join a guessed
+# Cruzr vendor DDS domain.
+ros:
+  robot_domain_id: 42
+  core_domain_id: 42
+  robot_interface: "lo"
+
+worker:
+  url: "http://127.0.0.1:15741"
+  timeout_s: 50.0
+
+plugins:
+  loco:
+    enabled: true
+    # Conservative driver-side admission caps, not vendor-rated limits.
+    max_linear_speed_mps: 0.1
+    max_angular_speed_rad_s: 0.2
+    watchdog_ms: 100
+  arm:
+    enabled: true
+  light:
+    enabled: true
+  camera_head:
+    enabled: true
+    name: camera_head
+    camera_id: camera-head-rgbd
+    stream_id: color
+    hz: 5
+  camera_head_depth:
+    enabled: true
+    hz: 5
+  camera_left_arm:
+    enabled: true
+    name: camera_left_arm
+    camera_id: camera-left-arm-rgbd
+    stream_id: color
+    hz: 5
+  camera_left_arm_depth:
+    enabled: true
+    hz: 5
+  camera_right_arm:
+    enabled: true
+    name: camera_right_arm
+    camera_id: camera-right-arm-rgbd
+    stream_id: color
+    hz: 5
+  camera_right_arm_depth:
+    enabled: true
+    hz: 5
+  joints:
+    enabled: true
+    hz: 10
+  imu:
+    enabled: true
+    hz: 50
+  lidar:
+    enabled: true
+    hz: 10
+  estop:
+    enabled: true
+    hz: 10

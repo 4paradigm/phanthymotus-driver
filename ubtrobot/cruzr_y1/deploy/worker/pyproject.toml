@@ -1,0 +1,11 @@
+[project]
+name = "cruzr-y1-rosa-worker"
+version = "0.1.0"
+description = "Loopback-only ROSA adapter for the Phanthy Motus Cruzr Y1 driver"
+requires-python = ">=3.9"
+dependencies = [
+  "cruzry1 @ git+https://github.com/ubtrobot-ih/cruzry1-python.git",
+]
+
+[tool.uv]
+package = false
