@@ -43,10 +43,40 @@ def attach_orientation(data, now):
     return result
 
 
+# Joint names come from the vendor SDK interface. No URDF is redistributed.
+JOINT_NAMES = [
+    "left_hip_pitch_joint", "left_hip_roll_joint", "left_hip_yaw_joint",
+    "left_knee_joint", "left_ankle_pitch_joint", "left_ankle_roll_joint",
+    "right_hip_pitch_joint", "right_hip_roll_joint", "right_hip_yaw_joint",
+    "right_knee_joint", "right_ankle_pitch_joint", "right_ankle_roll_joint",
+    "waist_roll_joint", "waist_yaw_joint",
+    "left_shoulder_pitch_joint", "left_shoulder_roll_joint",
+    "left_shoulder_yaw_joint", "left_elbow_joint",
+    "right_shoulder_pitch_joint", "right_shoulder_roll_joint",
+    "right_shoulder_yaw_joint", "right_elbow_joint",
+]
+
+# Positions in the full kinematic joint list, fixed joints included. Q1 has a
+# fixed left_wrist_yaw_joint between the arms (index 18), hence the gap.
+JOINT_INDEX = {
+    "left_hip_pitch_joint": 0, "left_hip_roll_joint": 1, "left_hip_yaw_joint": 2,
+    "left_knee_joint": 3, "left_ankle_pitch_joint": 4, "left_ankle_roll_joint": 5,
+    "right_hip_pitch_joint": 6, "right_hip_roll_joint": 7, "right_hip_yaw_joint": 8,
+    "right_knee_joint": 9, "right_ankle_pitch_joint": 10, "right_ankle_roll_joint": 11,
+    "waist_roll_joint": 12, "waist_yaw_joint": 13,
+    "left_shoulder_pitch_joint": 14, "left_shoulder_roll_joint": 15,
+    "left_shoulder_yaw_joint": 16, "left_elbow_joint": 17,
+    "right_shoulder_pitch_joint": 19, "right_shoulder_roll_joint": 20,
+    "right_shoulder_yaw_joint": 21, "right_elbow_joint": 22,
+}
+
+
 def model_joint_names(path=MODEL):
-    root = ET.parse(path).getroot()
-    return [j.attrib["name"] for j in root.findall("joint")
-            if j.attrib.get("type") in ("revolute", "continuous", "prismatic")]
+    if Path(path).is_file():
+        root = ET.parse(path).getroot()
+        return [j.attrib["name"] for j in root.findall("joint")
+                if j.attrib.get("type") in ("revolute", "continuous", "prismatic")]
+    return list(JOINT_NAMES)
 
 
 @lru_cache(maxsize=4)
@@ -59,7 +89,7 @@ def joint_index_map(path=MODEL):
     whole right arm by one.
     """
     if not Path(path).is_file():
-        return {}
+        return dict(JOINT_INDEX)
     root = ET.parse(path).getroot()
     return {joint.attrib["name"]: index
             for index, joint in enumerate(root.findall("joint"))}
@@ -185,6 +215,10 @@ class JointsCard:
 
     def dispatch(self, action, args):
         if action == "model":
+            if not MODEL.is_file():
+                # The vendor URDF is not redistributed with this driver.
+                return {"error": "Q1 URDF is not bundled; install the official q1_v3 model locally",
+                        "name": "q1_v3", "position_unit": "rad"}
             return {"urdf": MODEL.read_text(), "name": "q1_v3", "position_unit": "rad"}
         if action not in ("start", "stop", "info", "status", "joints"):
             return None

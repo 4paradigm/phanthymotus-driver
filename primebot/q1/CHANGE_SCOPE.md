@@ -7,7 +7,7 @@
 
 ## 本分支内容
 
-新增 joints.py、q1_v3.urdf、tests/test_joints.py；最小修改 main.py、driver.yaml、Dockerfile、deploy/q1.py，补充文档。仅添加 joints/model；保留基线 battery。
+新增 joints.py、joints_dual.py、iox_reader.cpp、tests；最小修改 main.py、driver.yaml、Dockerfile、deploy/q1.py，补充文档。仅添加 joints/model；保留基线 battery。
 
 不包含 expression、其他开发者插件、已撤下的运动卡或 Core 前端改动。Core 配套补丁位置为 `/Users/4paradigm/phanthymotus/core-changes/`。
 

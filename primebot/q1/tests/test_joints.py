@@ -84,8 +84,10 @@ class UrdfIndex(unittest.TestCase):
     def test_idx_uses_full_urdf_joint_index(self):
         from joints import joint_index_map, decode_joints, model_joint_names
         index_map = joint_index_map()
-        self.assertEqual(len(index_map), 25)
-        self.assertEqual(index_map["left_wrist_yaw_joint"], 18)  # fixed, still indexed
+        self.assertEqual(len(index_map), 22)
+        # Index 18 is the fixed left_wrist_yaw_joint; telemetry omits it but its
+        # slot still shifts every right-arm joint.
+        self.assertNotIn(18, index_map.values())
         self.assertEqual(index_map["right_shoulder_pitch_joint"], 19)
         names = model_joint_names()
         result = decode_joints(message(names), names)

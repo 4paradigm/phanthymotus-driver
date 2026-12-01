@@ -55,7 +55,7 @@ RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select a
 WORKDIR /work
 COPY deploy/service.yml /deploy/service.yml
 COPY common/ common/
-COPY main.py battery.py robot.py joints.py joints_dual.py q1_v3.urdf config.yaml primebot/q1/
+COPY main.py battery.py robot.py joints.py joints_dual.py config.yaml primebot/q1/
 # Only iceoryx runtime libraries + reader are kept; see README for the size cost.
 COPY --from=iox_builder /opt/iceoryx/lib /opt/iceoryx/lib
 COPY --from=iox_builder /iox_reader /work/primebot/q1/iox_reader

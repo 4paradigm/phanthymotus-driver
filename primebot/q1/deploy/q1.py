@@ -39,7 +39,7 @@ def build(args):
         for name in ("__init__.py", "vendor_runtime.py", "logsafe.py"):
             shutil.copyfile(common / name, context / "common" / name)
         for name in ("Dockerfile", "main.py", "robot.py", "battery.py", "config.yaml",
-                     "joints.py", "joints_dual.py", "iox_reader.cpp", "q1_v3.urdf"):
+                     "joints.py", "joints_dual.py", "iox_reader.cpp"):
             shutil.copyfile(DRIVER / name, context / name)
         (context / "deploy").mkdir()
         shutil.copyfile(DEPLOY / "service.yml", context / "deploy/service.yml")
