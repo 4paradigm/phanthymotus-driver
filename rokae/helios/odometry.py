@@ -101,13 +101,13 @@ class HeliosOdometry:
     def get_tools(self):
         sensor = tool(
             self.PREFIX, "sensor",
-            "Helios 里程计，持续显示原厂底盘坐标中的 x、y、yaw 和机体系速度。"
-            "位姿由原厂 SDK 提供，单位为米和弧度。标准端口同时提供 Navi 速度反馈。",
+            "Helios odometry: x, y and yaw in the vendor chassis frame (metres, radians) from the "
+            "vendor SDK, plus body-frame velocity. The state/odom port also feeds Navi.",
             topic_out=self._topics,
         )
         sensor["configSchema"] = {"type": "object", "properties": {
             "odometry_state_url": {"type": "string", "scope": "shared", "x-sensitive": True,
-                                   "description": "底盘只读状态 WebSocket 地址（留空使用部署配置）"},
+                                   "description": "Read-only chassis state WebSocket URL (blank uses the deployment setting)"},
         }}
         return [sensor]
 

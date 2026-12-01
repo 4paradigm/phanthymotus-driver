@@ -11,8 +11,8 @@ from pathlib import Path
 
 class SdkOdometryClient:
     def __init__(self, config, stale_timeout_s):
-        self._python = Path(os.getenv("HELIOS_ODOMETRY_SDK_PYTHON", "/opt/sdk-python/bin/python3.12"))
-        self._lib = Path(os.getenv("HELIOS_ODOMETRY_SDK_LIB", "/opt/vmr-sdk/lib"))
+        self._python = Path("/opt/sdk-python/bin/python3.12")
+        self._lib = Path("/opt/vmr-sdk/lib")
         self._host = config.get("odometry_sdk_host", "192.168.0.100")
         self._port = int(config.get("odometry_sdk_port", 9003))
         self._timeout = stale_timeout_s
