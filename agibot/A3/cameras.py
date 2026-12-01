@@ -209,11 +209,10 @@ def declare(key: str, topic: str, observed: tuple | None = None,
     if channel == "depth":
         observed = DEPTH_CONTRACT
     width, height = observed if observed else (None, None)
-    # Which aspect the datasheet angle is checked against: the native frame
-    # when known. Depth is stretched to 4:3, so its published aspect says
-    # nothing about the lens. RGB is scaled with its aspect kept, so the
-    # published frame is a fallback for it.
-    aspect_size = source_size or (observed if channel == "rgb" else None)
+    # Only the native HAL frame size can validate a datasheet FOV. A resized
+    # preview (RGB or depth) does not establish the native sensor mode or rule
+    # out a crop, so leave FOV unknown until source_size is known.
+    aspect_size = source_size
 
     half_fov = None
     source = "unknown"

@@ -514,6 +514,7 @@ class ToolInventoryTests(unittest.TestCase):
             self.skipTest("numpy/cv2 not installed on this host")
 
         import numpy as np
+        nodes.set_active_camera_streams({"head_left_fisheye"})
         subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
         rgb_cb = subs["/hal/head_left_fisheye_camera/rgb"]
         rgb_pub = nodes.core.publishers[f"/{nodes.namespace}/camera_head_left_fisheye"]
@@ -546,6 +547,7 @@ class ToolInventoryTests(unittest.TestCase):
         except ImportError:
             self.skipTest("numpy/cv2 not installed on this host")
 
+        nodes.set_active_camera_streams({"head_left_fisheye"})
         subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
         rgb_cb = subs["/hal/head_left_fisheye_camera/rgb"]
         rgb_pub = nodes.core.publishers[f"/{nodes.namespace}/camera_head_left_fisheye"]
@@ -572,6 +574,7 @@ class ToolInventoryTests(unittest.TestCase):
             self.skipTest("numpy not installed on this host")
 
         import zlib
+        nodes.set_active_camera_streams({"chest_front_d457_depth"})
         subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
         depth_cb = subs["/hal/chest_front_d457_camera/depth"]
         depth_pub = nodes.core.publishers[f"/{nodes.namespace}/camera_chest_front_d457_depth"]
@@ -3024,6 +3027,70 @@ class MultiCameraTests(unittest.TestCase):
         subs["/hal/head_rear_fisheye_camera/rgb"](raw)
         self.assertEqual(nodes.camera_frame_sizes["camera_head_rear_fisheye"], (6, 4))
         self.assertEqual(nodes.camera_source_size("camera_head_rear_fisheye"), (6, 4))
+
+    def test_lifecycle_controls_stream_activation_and_deactivation(self):
+        """Starting an instance activates its stream; stopping the last one deactivates it."""
+        from agibot.A3 import jazzy_relay
+        nodes = self.card.nodes
+        control_file = Path(self._temp.name) / "a3-relay" / "active_streams"
+
+        # Before any instance starts, no camera stream is active.
+        self.assertFalse(nodes.is_camera_stream_active("camera_head_left_fisheye"))
+        self.assertFalse(nodes.is_camera_stream_active("camera_chest_front_d457_depth"))
+
+        # Relay-mode frame dropped while inactive, published once started, dropped again on stop.
+        previous_relay = nodes._jazzy_relay
+        try:
+            nodes._jazzy_relay = True
+            with patch.dict(os.environ, {"A3_RELAY_CONTROL_FILE": str(control_file)}), \
+                    patch.object(jazzy_relay, "_control_file", str(control_file)):
+                self._configure("card-a", "head_left_fisheye")
+                self._configure("card-b", "chest_front_d457_depth")
+
+                # Configuring alone does not activate streams.
+                self.assertFalse(nodes.is_camera_stream_active("camera_head_left_fisheye"))
+
+                # Start card-a -> activates only head_left_fisheye.
+                self.card.dispatch("start", {"instance_id": "card-a", "_tool_name": "multi_camera"})
+                self.assertTrue(nodes.is_camera_stream_active("camera_head_left_fisheye"))
+                self.assertFalse(nodes.is_camera_stream_active("camera_chest_front_d457_depth"))
+                self.assertEqual(jazzy_relay._active_streams(), {"head_left_fisheye"})
+
+                # Start card-b -> both streams active.
+                self.card.dispatch("start", {"instance_id": "card-b", "_tool_name": "multi_camera"})
+                self.assertEqual(
+                    jazzy_relay._active_streams(),
+                    {"head_left_fisheye", "chest_front_d457_depth"},
+                )
+
+                # Stop card-a -> head_left_fisheye deactivated, card-b stays active.
+                self.card.dispatch("stop", {"instance_id": "card-a", "_tool_name": "multi_camera"})
+                self.assertFalse(nodes.is_camera_stream_active("camera_head_left_fisheye"))
+                self.assertTrue(nodes.is_camera_stream_active("camera_chest_front_d457_depth"))
+                self.assertEqual(jazzy_relay._active_streams(), {"chest_front_d457_depth"})
+
+                # Stop last active instance -> all streams deactivated.
+                self.card.dispatch("stop", {"instance_id": "card-b", "_tool_name": "multi_camera"})
+                self.assertFalse(nodes.is_camera_stream_active("camera_chest_front_d457_depth"))
+                self.assertEqual(jazzy_relay._active_streams(), set())
+
+                # Re-start card-a, then driver-level stop() clears all.
+                self.card.dispatch("start", {"instance_id": "card-a", "_tool_name": "multi_camera"})
+                self.assertEqual(jazzy_relay._active_streams(), {"head_left_fisheye"})
+                self.card.stop()
+                self.assertFalse(nodes.is_camera_stream_active("camera_head_left_fisheye"))
+                self.assertEqual(jazzy_relay._active_streams(), set())
+        finally:
+            nodes._jazzy_relay = previous_relay
+
+        # Local callback skips publishing when inactive and publishes when active.
+        subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
+        rgb_pub = nodes.core.publishers[f"/{nodes.namespace}/camera_head_left_fisheye"]
+        rgb_pub.published.clear()
+        raw = FakeMsg()
+        raw.height, raw.width, raw.encoding, raw.data = 4, 6, "rgb8", bytes(4 * 6 * 3)
+        subs["/hal/head_left_fisheye_camera/rgb"](raw)
+        self.assertEqual(rgb_pub.published, [], "inactive stream must not encode or publish")
 
     def test_relay_mode_reads_native_size_from_relay_file(self):
         nodes = self.card.nodes

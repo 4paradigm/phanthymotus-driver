@@ -194,8 +194,11 @@ class DeclarationTests(unittest.TestCase):
         d457_rgb = self._one("chest_front_d457_rgb", (384, 240), (1280, 800))      # 16:10
         self.assertEqual(d457_rgb.source, "vendor-spec")
         self.assertAlmostEqual(d457_rgb.half_fov_rad, math.radians(45.0))
-        # Without a native size, the published RGB frame (aspect kept) decides.
-        self.assertEqual(self._one("chest_front_d457_rgb", (384, 240)).source, "vendor-spec")
+        # Without a native size, do not infer vendor FOV from a resized preview.
+        unknown = self._one("chest_front_d457_rgb", (384, 240))
+        self.assertIsNone(unknown.half_fov_rad)
+        self.assertEqual(unknown.source, "unknown")
+        self.assertIn("not known yet", unknown.vendor["note"])
         cropped = self._one("chest_front_d457_rgb", (384, 216), (1280, 720))       # 16:9
         self.assertIsNone(cropped.half_fov_rad)
         self.assertIn("1280x720", cropped.vendor["note"])

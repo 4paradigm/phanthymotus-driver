@@ -62,13 +62,19 @@ _default_active = {item.strip() for item in os.environ.get(
 
 
 def _active_streams():
-    """Return every configured stream.
+    """Return the camera streams currently enabled via the control file.
 
-    Camera DDS subscriptions are intentionally process-lifetime resources.
-    Frontend card lifecycle events are not reliable across reconnects and
-    must never tear down a raw subscription or leave a camera with one frame.
+    Raw DDS subscriptions stay process-lifetime (never torn down on stop), while
+    encoding and publishing only run for streams listed in `_control_file`.
+    An empty control file means no camera card is running. Before the driver
+    creates the file, fall back to `A3_RELAY_ACTIVE_STREAMS` (default empty).
     """
-    return set(CAMERAS)
+    try:
+        with open(_control_file, encoding="utf-8") as handle:
+            requested = {line.strip() for line in handle if line.strip()}
+        return requested & set(CAMERAS)
+    except OSError:
+        return _default_active & set(CAMERAS)
 
 
 # README_dev § Depth Rendering: image/depth-zlib is a fixed 640x480 uint16
@@ -320,7 +326,7 @@ def _media_all():
     # ADU CPU. Keep a fresh latest-frame preview at a bounded 6 FPS per stream;
     # the one-slot pending map means this never accumulates latency.
     min_interval = 1.0 / 6.0
-    active_state = {"keys": set(CAMERAS), "checked": 0.0}
+    active_state = {"keys": _active_streams(), "checked": 0.0}
 
     def log_frame_failure(key, exc):
         with failure_lock:
@@ -344,10 +350,14 @@ def _media_all():
                         received[stream_key] += 1
                         if received[stream_key] == 1 or received[stream_key] % 300 == 0:
                             print(f"[relay] input received key={stream_key} count={received[stream_key]}", flush=True)
+                            width = int(getattr(msg, "width", 0) or 0)
+                            height = int(getattr(msg, "height", 0) or 0)
+                            if width > 0 and height > 0:
+                                _record_source_size(stream_key, width, height)
                         with wake:
                             if stream_key in active_state["keys"]:
                                 pending[stream_key] = msg
-                            wake.notify()
+                                wake.notify()
                     except Exception as exc:
                         log_frame_failure(stream_key, exc)
                 subscriptions[key] = node.create_subscription(Image, topic, push, qos,
@@ -366,9 +376,11 @@ def _media_all():
                         # The control file is intentionally polled at low rate;
                         # DDS callbacks stay non-blocking and frame freshness is
                         # still bounded by one preview interval.
-                        active_state["keys"] = _active_streams()
+                        current = _active_streams()
+                        active_state["keys"] = current
                         active_state["checked"] = now
-                        sync_subscriptions(active_state["keys"])
+                        for inactive in set(CAMERAS) - current:
+                            pending[inactive] = None
                     for key in keys:
                         if key in active_state["keys"] and pending[key] is not None and now - last_emit[key] >= min_interval:
                             stream_key, msg = key, pending[key]
@@ -403,7 +415,7 @@ def _media_all():
         pub = node.create_publisher(CompressedImage, output_topic, qos)
         publishers[key] = pub
         print(f"[relay] Jazzy input available key={key} topic={output_topic} domain=232", flush=True)
-    sync_subscriptions(active_state["keys"])
+    sync_subscriptions(CAMERAS)
     for worker_index in range(worker_count):
         threading.Thread(target=worker, args=(worker_index,), daemon=True,
                          name=f"a3-camera-encoder-{worker_index}").start()

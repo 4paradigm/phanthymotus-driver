@@ -721,6 +721,8 @@ class A3Nodes:
         self.camera_frame_sizes = {}
         # Native size of each raw frame when this process sees it (local mode).
         self.camera_source_sizes = {}
+        # Active camera stream names when gated by multi_camera (None = all active).
+        self._active_camera_streams = None
         self._stream_errors = {}
         self.clock = getattr(self.robot, 'get_clock', lambda: _FakeClock())()
         self._pb_topic = ''
@@ -784,6 +786,8 @@ class A3Nodes:
                     seen = self._media_received.get(key, 0)
                     if seen <= 3 or seen % 300 == 0:
                         self._observe_camera_frame(key, msg)
+                    if not self.is_camera_stream_active(key):
+                        return
                 if self._jazzy_relay and key.startswith("camera_"):
                     pub.publish(msg)
                     return
@@ -1229,6 +1233,18 @@ class A3Nodes:
             size = _relay_source_sizes().get(key[len("camera_"):] if key.startswith("camera_") else key)
             return tuple(size) if size else None
         return self.camera_source_sizes.get(key)
+
+    def set_active_camera_streams(self, stream_names):
+        """Gate camera encoding/publishing to `stream_names` (None = all active)."""
+        self._active_camera_streams = None if stream_names is None else set(stream_names)
+
+    def is_camera_stream_active(self, key):
+        """Return whether `key` (e.g. `camera_head_left_fisheye`) should encode/publish."""
+        active = self._active_camera_streams
+        if active is None:
+            return True
+        name = key[len("camera_"):] if key.startswith("camera_") else key
+        return name in active
 
     def _clear_encoding(self, key):
         with self._encode_lock:
@@ -1956,6 +1972,19 @@ def _set_relay_stream(stream_name, enabled):
         print(f"[relay] stream activation unavailable: {exc}", flush=True)
 
 
+def _sync_relay_streams(stream_names):
+    """Overwrite the host-relay control file with the exact active stream set."""
+    path = os.environ.get("A3_RELAY_CONTROL_FILE", "/opt/phanthy-motus/data/a3-relay/active_streams")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temporary = f"{path}.tmp.{os.getpid()}"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write("".join(f"{item}\n" for item in sorted(set(stream_names))))
+        os.replace(temporary, path)
+    except OSError as exc:
+        print(f"[relay] stream activation unavailable: {exc}", flush=True)
+
+
 _SOURCE_SIZES_CACHE = {"path": None, "mtime": None, "sizes": {}}
 
 
@@ -2239,6 +2268,17 @@ class MultiCameraPlugin:
         self._active = set()
         self._errors = {}
         self._restore()
+        self._sync_streams()
+
+    def _active_streams(self):
+        return {self._configs[iid] for iid in self._active if iid in self._configs}
+
+    def _sync_streams(self):
+        active = self._active_streams()
+        if hasattr(self.nodes, "set_active_camera_streams"):
+            self.nodes.set_active_camera_streams(active)
+        if getattr(self.nodes, "_jazzy_relay", False):
+            _sync_relay_streams(active)
 
     # -- inventory -----------------------------------------------------------
 
@@ -2284,6 +2324,7 @@ class MultiCameraPlugin:
     def stop(self):
         with self._lock:
             self._active.clear()
+            self._sync_streams()
 
     # -- persistence -----------------------------------------------------------
 
@@ -2411,6 +2452,7 @@ class MultiCameraPlugin:
                 for key in ([instance_id] if instance_id else list(self._active)):
                     self._active.discard(key)
                     self._errors.pop(key, None)
+                self._sync_streams()
                 return self._info(instance_id)
             if action not in ("config", "start"):
                 raise ValueError(f"multi_camera: unknown action {action!r}")
@@ -2423,6 +2465,8 @@ class MultiCameraPlugin:
                     if self._configs.get(instance_id) != stream:
                         self._configs[instance_id] = stream
                         self._save()
+                        if instance_id in self._active:
+                            self._sync_streams()
                 else:
                     stream = self._configs.get(instance_id)
                     if not stream:
@@ -2430,6 +2474,7 @@ class MultiCameraPlugin:
                     self._require_stream(stream)
                     self._require_free(instance_id, stream)
                     self._active.add(instance_id)
+                    self._sync_streams()
             except ValueError as exc:
                 if instance_id:
                     self._errors[instance_id] = str(exc)

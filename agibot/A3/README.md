@@ -20,7 +20,9 @@ This bounds queue growth and keeps the latest frame available to the dashboard.
 `cameras.py` `STREAMS`. Each canvas card selects one stream in its settings
 (gear button, `stream`) and outputs that stream's topic. Two running cards
 cannot use the same stream. The selection is saved in
-`/opt/phanthy-motus/data/a3-multi-camera.json`.
+`/opt/phanthy-motus/data/a3-multi-camera.json`. Raw DDS subscriptions stay alive
+for process lifetime, while JPEG/depth encoding and publishing only run for
+streams with a started `multi_camera` instance.
 
 `info()` returns a `motus.camera/1` `camera_info` declaration for the stream:
 
