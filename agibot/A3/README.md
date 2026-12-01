@@ -13,3 +13,25 @@ represented by joint angles alone.
 
 The remaining camera preview streams are rate-limited before JPEG encoding.
 This bounds queue growth and keeps the latest frame available to the dashboard.
+
+## Cameras: `multi_camera`
+
+`multi_camera` is one multi-instance sensor card for all ten streams in
+`cameras.py` `STREAMS`. Each canvas card selects one stream in its settings
+(gear button, `stream`) and outputs that stream's topic. Two running cards
+cannot use the same stream. The selection is saved in
+`/opt/phanthy-motus/data/a3-multi-camera.json`.
+
+`info()` returns a `motus.camera/1` `camera_info` declaration for the stream:
+
+- `width`/`height` are the size observed on the published topic (null until
+  a frame arrives). With the relay, RGB is resized to a 384 px long side.
+- Fisheye streams declare `distortion_model: fisheye` with no FOV
+  (`source: unknown`). No A3 fisheye lens has been measured.
+- D457/D415 streams use the Intel datasheet FOV (`source: vendor-spec`) only
+  when the observed frame has the datasheet aspect ratio.
+- `K`/`D` are null: the HAL publishes no CameraInfo topic.
+
+Open items to check on the robot: native resolutions, whether the published
+depth is 640x480 (the `image/depth-zlib` contract), and FOV measurement with
+`phanthymotus/actucore/tools/measure_fov.py`.

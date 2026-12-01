@@ -26,6 +26,9 @@ except ImportError:
 if logsafe is not None:
     logsafe.install()
 
+# Must match cameras.STREAMS (robot_topic per key). This file is copied onto the
+# host and run with the host's Python, where cameras.py is not importable, so
+# the list is duplicated here; tests/test_cameras.py checks that they agree.
 CAMERAS = {
     "head_left_fisheye": "/hal/head_left_fisheye_camera/rgb",
     "head_right_fisheye": "/hal/head_right_fisheye_camera/rgb",
@@ -88,9 +91,10 @@ def _encode_image(msg, key):
         image = raw[:step * height].reshape(height, step)[:, :width * 3].reshape(height, width, 3)
         if str(msg.encoding) == "rgb8":
             image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
-        # Full-resolution JPEG encoding for twelve cameras saturates the ADU
+        # Full-resolution JPEG encoding for all ten camera streams saturates the ADU
         # CPU and makes every callback arrive in bursts.  The dashboard only
         # needs a preview stream; bound the largest dimension before encoding.
+        # cameras.declare() reports the resulting size, not the native one.
         max_dimension = 384
         largest = max(image.shape[:2])
         if largest > max_dimension:
@@ -254,7 +258,7 @@ def _media_all():
     # The callback only replaces a pointer. JPEG work never runs in the DDS
     # callback, so a slow encoder cannot block discovery or state delivery.
     # Ten raw 30 FPS cameras cannot all be JPEG encoded at full rate on the
-    # ADU CPU. Keep a fresh latest-frame preview at a bounded 4 FPS per stream;
+    # ADU CPU. Keep a fresh latest-frame preview at a bounded 6 FPS per stream;
     # the one-slot pending map means this never accumulates latency.
     min_interval = 1.0 / 6.0
     active_state = {"keys": set(CAMERAS), "checked": 0.0}

@@ -27,6 +27,7 @@ import base64
 import json
 import math
 import os
+import re
 import struct
 import threading
 import time
@@ -43,8 +44,10 @@ from uuid import uuid4
 from common.vendor_runtime import action_schema, jsonable, tool
 try:
     from .domain_bridge import BridgePublisher, CoreBridge
+    from . import cameras as a3_cameras
 except ImportError:  # main.py loads this module as a top-level file in the image
     from domain_bridge import BridgePublisher, CoreBridge
+    import cameras as a3_cameras
 
 
 def _core_topic(namespace: str, suffix: str) -> str:
@@ -341,20 +344,12 @@ RESOURCE_TYPE_NAMES = {
 # back to the activity stream — no image shown), so RGB is re-encoded to JPEG and depth
 # to zlib-compressed uint16 (both per README_dev's recommended patterns; the raw
 # sensor_msgs/Image mirror would also cost 614KB/frame on the depth channel).
+# Derived from cameras.STREAMS, the single A3 camera inventory. A3 runtime names
+# these <side>_fisheye_camera/rgb. The similarly named head_front_*_camera/image
+# paths are documented variants with no publisher on the deployed Ultra unit.
 CAMERA_TOPICS = {
-    # A3 runtime names these as <side>_fisheye_camera/rgb. The similarly named
-    # head_front_*_camera/image paths are documented variants with no publisher
-    # on the deployed Ultra unit.
-    "head_left_fisheye": ("/hal/head_left_fisheye_camera/rgb", "image/jpeg", "头部左鱼眼相机 RGB"),
-    "head_right_fisheye": ("/hal/head_right_fisheye_camera/rgb", "image/jpeg", "头部右鱼眼相机 RGB"),
-    "head_rear_fisheye": ("/hal/head_rear_fisheye_camera/rgb", "image/jpeg", "头部后鱼眼相机 RGB"),
-    "head_stereo_left_fisheye": ("/hal/head_stereo_left_fisheye_camera/rgb", "image/jpeg", "头部双目交互左相机 RGB"),
-    "head_stereo_right_fisheye": ("/hal/head_stereo_right_fisheye_camera/rgb", "image/jpeg", "头部双目交互右相机 RGB"),
-    "armpit_right_fisheye": ("/hal/armpit_right_fisheye_camera/rgb", "image/jpeg", "右腋下鱼眼相机 RGB"),
-    "chest_front_d457_rgb": ("/hal/chest_front_d457_camera/rgb", "image/jpeg", "胸前 D457 相机 RGB"),
-    "chest_front_d457_depth": ("/hal/chest_front_d457_camera/depth", "image/depth-zlib", "胸前 D457 相机深度"),
-    "waist_front_d415_rgb": ("/hal/waist_front_d415_camera/rgb", "image/jpeg", "腰前 D415 相机 RGB"),
-    "waist_front_d415_depth": ("/hal/waist_front_d415_camera/depth", "image/depth-zlib", "腰前 D415 相机深度"),
+    key: (spec["robot_topic"], spec["format"], spec["title"])
+    for key, spec in a3_cameras.STREAMS.items()
 }
 # H265 foxglove CompressedVideo streams exist too, but consumer-side H265 decode support
 # is inconsistent — the raw sensor_msgs/Image feeds are mirrored and re-encoded instead
@@ -721,6 +716,9 @@ class A3Nodes:
         self._encoding_keys = set()
         self._media_failures = set()
         self._media_received = {}
+        # (width, height) last seen on each published camera topic, keyed like
+        # self.streams. Feeds the camera_info declaration of multi_camera.
+        self.camera_frame_sizes = {}
         self._stream_errors = {}
         self.clock = getattr(self.robot, 'get_clock', lambda: _FakeClock())()
         self._pb_topic = ''
@@ -778,6 +776,12 @@ class A3Nodes:
                             output.data = list(packet)
                             pub.publish(output)
                     return
+                # The first frames, then every 300th, so a HAL mode change is
+                # noticed without decoding every frame.
+                if key.startswith("camera_"):
+                    seen = self._media_received.get(key, 0)
+                    if seen <= 3 or seen % 300 == 0:
+                        self._observe_camera_frame(key, msg)
                 if self._jazzy_relay and key.startswith("camera_"):
                     pub.publish(msg)
                     return
@@ -1186,6 +1190,32 @@ class A3Nodes:
                 struct.pack("<fff", *point) for point in points)
         except Exception:
             return None
+
+    def _observe_camera_frame(self, key, msg):
+        """Record the size of the image this driver publishes on `key`.
+
+        Relay mode: `msg` is the relay's CompressedImage, so the size is read
+        from the payload (JPEG SOF marker, or the depth pixel count).
+        Local mode: `msg` is the raw sensor_msgs/Image, and the local encoders
+        keep its size, so width/height are used directly.
+        Never raises. A size that cannot be read keeps the previous value.
+        """
+        try:
+            if self._jazzy_relay:
+                data = getattr(msg, "data", b"")
+                if key.endswith("_depth"):
+                    size = a3_cameras.depth_size(data)
+                else:
+                    size = a3_cameras.jpeg_size(bytes(data[:65536]))
+            else:
+                width, height = int(msg.width), int(msg.height)
+                size = (width, height) if width > 0 and height > 0 else None
+        except Exception:
+            size = None
+        if size is not None:
+            if self.camera_frame_sizes.get(key) != size:
+                print(f"[media] frame size key={key} size={size[0]}x{size[1]}", flush=True)
+            self.camera_frame_sizes[key] = size
 
     def _clear_encoding(self, key):
         with self._encode_lock:
@@ -2143,6 +2173,247 @@ class CameraStreamPlugin:
         if action == "info":
             return {"state": "running", "topic_out": [{"topic": self.stream["topic"], "format": self.stream["format"]}]}
         return {"state": "running", **self.stream}
+
+
+MULTI_CAMERA_STATE_FILE = "/opt/phanthy-motus/data/a3-multi-camera.json"
+
+
+class MultiCameraPlugin:
+    """`multi_camera`: one multi-instance card for every A3 camera stream.
+
+    Each canvas card is one instance and picks one stream in its settings
+    (`stream`, instance scope). The card publishes nothing itself. The relay or
+    the local encoder already publishes every configured stream on
+    `/<ns>/camera_<stream>`, so an instance only maps its card id to that topic
+    and declares the stream's `camera_info`.
+
+    Two running instances may not hold the same stream: the topic is fixed per
+    stream, so both cards would claim the same publisher. A stopped instance
+    does not reserve its stream. The canvas sends the same `stop` for a deleted
+    card as for a stopped project, so the driver cannot tell a deleted card
+    from an idle one, and a stale reservation would block the stream forever.
+    agent-core's topic-clash check still catches two cards in one project.
+    """
+
+    NAME = "multi_camera"
+    _PREFIX = "camera_"
+    _INSTANCE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+    _PORT_DESC = "所选相机流（RGB 为 image/jpeg，深度为 image/depth-zlib）"
+
+    def __init__(self, nodes, state_file=MULTI_CAMERA_STATE_FILE):
+        self.nodes = nodes
+        self.state_file = Path(state_file)
+        self._lock = threading.RLock()
+        self._configs = {}   # instance_id -> stream key
+        self._active = set()
+        self._errors = {}
+        self._restore()
+
+    # -- inventory -----------------------------------------------------------
+
+    def _streams(self):
+        """Selectable streams, in config.yaml `plugins.camera.streams` order."""
+        return {key[len(self._PREFIX):]: record for key, record in self.nodes.streams.items()
+                if key.startswith(self._PREFIX)
+                and key[len(self._PREFIX):] in a3_cameras.STREAMS}
+
+    def _options(self):
+        return [{"const": key, "title": f"{a3_cameras.STREAMS[key]['title']} · {key}"}
+                for key in self._streams()]
+
+    def get_tool(self):
+        options = self._options() or [{"const": "", "title": "无可用相机流"}]
+        return {
+            "name": self.NAME, "type": "sensor", "multiInstance": True,
+            "description": ("A3 相机（多实例）：每张卡在设置里选择一路相机流（头部鱼眼、双目、"
+                            "腋下、胸前 D457、腰前 D415 的 RGB 或深度），输出该流，并在 info() "
+                            "里声明 camera_info。可放多张卡；同一路流同一时间只能被一张运行中的卡使用。"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"action": {"type": "string", "enum": ["start", "stop", "info"],
+                                          "description": "Action to perform"}},
+                "required": ["action"],
+            },
+            "configSchema": {
+                "type": "object",
+                "required": ["stream"],
+                "properties": {
+                    "stream": {"type": "string", "title": "相机流", "scope": "instance",
+                               "description": "这张卡输出的相机流。深度流输出 image/depth-zlib。",
+                               "oneOf": options},
+                },
+            },
+            "topic_in": [],
+            "topic_out": [{"format": "image/jpeg", "desc": self._PORT_DESC}],
+        }
+
+    def start(self):
+        pass
+
+    def stop(self):
+        with self._lock:
+            self._active.clear()
+
+    # -- persistence -----------------------------------------------------------
+
+    def _restore(self):
+        try:
+            data = json.loads(self.state_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            print(f"[multi_camera] cannot restore {self.state_file}: {exc}", flush=True)
+            return
+        instances = data.get("instances") if isinstance(data, dict) else None
+        streams = self._streams()
+        for instance_id, saved in (instances or {}).items():
+            stream = saved.get("stream") if isinstance(saved, dict) else None
+            if self._INSTANCE_ID.fullmatch(str(instance_id)) and stream in streams:
+                self._configs[str(instance_id)] = stream
+
+    def _save(self):
+        payload = {"version": 1,
+                   "instances": {key: {"stream": stream} for key, stream in self._configs.items()}}
+        temporary = self.state_file.with_name(f"{self.state_file.name}.tmp.{os.getpid()}")
+        try:
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(temporary, self.state_file)
+        except OSError as exc:
+            # The live mapping still works. Only a driver restart loses it, and
+            # agent-core re-sends the saved card config before every start.
+            print(f"[multi_camera] cannot save {self.state_file}: {exc}", flush=True)
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+
+    # -- validation -------------------------------------------------------------
+
+    def _require_instance(self, instance_id):
+        if not instance_id:
+            raise ValueError("multi_camera 是多实例卡片，调用必须带 instance_id")
+        if not self._INSTANCE_ID.fullmatch(instance_id):
+            raise ValueError(f"multi_camera: 非法 instance_id {instance_id!r}")
+
+    def _require_stream(self, stream):
+        streams = self._streams()
+        if stream not in streams:
+            available = "、".join(streams) or "无"
+            raise ValueError(f"相机流 {stream!r} 不可用；可选：{available}")
+
+    def _holder(self, instance_id, stream):
+        """The other running instance holding `stream`, or None."""
+        for other in sorted(self._active):
+            if other != instance_id and self._configs.get(other) == stream:
+                return other
+        return None
+
+    def _require_free(self, instance_id, stream):
+        holder = self._holder(instance_id, stream)
+        if holder:
+            raise ValueError(f"相机流 {stream} 已被运行中的卡片 {holder} 使用；"
+                             "请为这张卡选择其他相机流，或先停止那张卡")
+
+    # -- reporting --------------------------------------------------------------
+
+    def _port(self, stream):
+        record = self._streams()[stream]
+        return {"topic": record["topic"], "format": record["format"],
+                "desc": a3_cameras.STREAMS[stream]["title"]}
+
+    def _camera_info(self, stream):
+        record = self._streams()[stream]
+        extra = ["agibot/a3/jazzy_relay"] if getattr(self.nodes, "_jazzy_relay", False) else []
+        observed = getattr(self.nodes, "camera_frame_sizes", {}).get(f"{self._PREFIX}{stream}")
+        return a3_cameras.declare(stream, record["topic"], observed=observed,
+                                  pipeline_extra=extra)
+
+    def _available(self):
+        return [{"stream": key, "title": a3_cameras.STREAMS[key]["title"],
+                 "camera": a3_cameras.STREAMS[key]["camera"], "format": record["format"],
+                 "topic": record["topic"]}
+                for key, record in self._streams().items()]
+
+    def _info(self, instance_id):
+        if not instance_id:
+            # Heartbeat-style query without a card: report what is running.
+            ports, declarations = [], []
+            for key in sorted(self._active):
+                stream = self._configs.get(key)
+                if stream in self._streams():
+                    ports.append(self._port(stream))
+                    declarations.extend(self._camera_info(stream))
+            return {"state": "running" if ports else "idle", "topic_in": [], "topic_out": ports,
+                    "camera_info": declarations, "available_streams": self._available(),
+                    "active_instances": sorted(self._active)}
+        stream = self._configs.get(instance_id)
+        if stream not in self._streams():
+            result = {"state": "idle", "instance_id": instance_id, "stream": None,
+                      "message": "请先在卡片设置中选择相机流",
+                      "topic_in": [],
+                      "topic_out": [{"topic": "", "format": "image/jpeg", "desc": self._PORT_DESC}],
+                      "camera_info": [], "available_streams": self._available()}
+        else:
+            record = self._streams()[stream]
+            result = {"state": "running" if instance_id in self._active else "idle",
+                      "instance_id": instance_id, "stream": stream,
+                      "camera": a3_cameras.STREAMS[stream]["camera"],
+                      "title": a3_cameras.STREAMS[stream]["title"],
+                      "robot_topic": record["robot_topic"],
+                      "frames_received": self.nodes._media_received.get(f"{self._PREFIX}{stream}", 0)
+                      if hasattr(self.nodes, "_media_received") else 0,
+                      "topic_in": [], "topic_out": [self._port(stream)],
+                      "camera_info": self._camera_info(stream),
+                      "available_streams": self._available()}
+            holder = self._holder(instance_id, stream)
+            if holder and instance_id not in self._active:
+                result["warning"] = f"相机流 {stream} 正被运行中的卡片 {holder} 使用，本卡启动会失败"
+        if instance_id in self._errors:
+            result.update(state="error", error=self._errors[instance_id])
+        return result
+
+    # -- dispatch ---------------------------------------------------------------
+
+    def dispatch(self, action, args):
+        instance_id = str(args.get("instance_id") or "")
+        with self._lock:
+            if action == "info":
+                return self._info(instance_id)
+            if action == "stop":
+                for key in ([instance_id] if instance_id else list(self._active)):
+                    self._active.discard(key)
+                    self._errors.pop(key, None)
+                return self._info(instance_id)
+            if action not in ("config", "start"):
+                raise ValueError(f"multi_camera: unknown action {action!r}")
+            try:
+                self._require_instance(instance_id)
+                if action == "config":
+                    stream = args.get("stream")
+                    self._require_stream(stream)
+                    self._require_free(instance_id, stream)
+                    if self._configs.get(instance_id) != stream:
+                        self._configs[instance_id] = stream
+                        self._save()
+                else:
+                    stream = self._configs.get(instance_id)
+                    if not stream:
+                        raise ValueError("请先在卡片设置中选择相机流")
+                    self._require_stream(stream)
+                    self._require_free(instance_id, stream)
+                    self._active.add(instance_id)
+            except ValueError as exc:
+                if instance_id:
+                    self._errors[instance_id] = str(exc)
+                if action == "config":
+                    # A JSON-RPC error, so agent-core's pre-start config step
+                    # reports "配置失败：<reason>" instead of starting anyway.
+                    raise
+                return {"state": "error", "error": str(exc), "instance_id": instance_id,
+                        "topic_in": [], "topic_out": []}
+            self._errors.pop(instance_id, None)
+            return self._info(instance_id)
 
 
 class LidarCloudPlugin:
@@ -4611,6 +4882,11 @@ def build_plugins(config, namespace, ros2):
     # Keep the legacy multiplexed card available only when explicitly enabled.
     if enabled("camera") and not any(enabled(name) for name in ("camera_head_left", "camera_chest_rgb", "camera_chest_depth")):
         plugins["camera"] = CameraPlugin(nodes)
+    # One multi-instance card for every stream. Uses its own config key:
+    # plugins.camera also gates the fixed camera cards above.
+    if enabled("multi_camera"):
+        plugins["multi_camera"] = MultiCameraPlugin(
+            nodes, state_file=plugins_cfg["multi_camera"].get("state_file", MULTI_CAMERA_STATE_FILE))
     if enabled("lidar_cloud"):
         plugins["lidar_cloud"] = LidarCloudPlugin(nodes)
     if enabled("battery"):

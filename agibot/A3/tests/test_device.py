@@ -22,6 +22,7 @@ import time
 import types
 import unittest
 import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -192,6 +193,11 @@ FULL_PLUGINS = {
                            "waist_front_d415_depth"]},
     "lidar_cloud": {"enabled": True}, "battery": {"enabled": True},
     "estop": {"enabled": True},
+    # A path that never exists: inventory tests must not read or write the
+    # robot's state file. Tests that exercise persistence pass their own.
+    "multi_camera": {"enabled": True,
+                     "state_file": str(Path(tempfile.gettempdir()) / "a3-multi-camera-unused" /
+                                       f"{os.getpid()}" / "state.json")},
     "mc_mode": {"enabled": True},
     "loco": {"enabled": True}, "arm_control": {"enabled": True},
     "hand_control": {"enabled": True}, "head_control": {"enabled": True},
@@ -2850,6 +2856,175 @@ class SpatialMapTests(unittest.TestCase):
         buf = bytes(msg.data)
         *_, point_count = struct.unpack_from("<fffBI", buf, 0)
         self.assertEqual(point_count, 0)
+
+
+class MultiCameraTests(unittest.TestCase):
+    """multi_camera: one multi-instance card, one selected stream per instance."""
+
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self.state_file = Path(self._temp.name) / "data" / "multi-camera.json"
+        self.plugins, _ = self._build()
+        self.card = self.plugins["multi_camera"]
+
+    def tearDown(self):
+        self._temp.cleanup()
+
+    def _build(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"] = dict(FULL_PLUGINS, multi_camera={
+            "enabled": True, "state_file": str(self.state_file)})
+        return build_bundle_plugins(config)
+
+    def _configure(self, instance_id, stream, card=None):
+        return (card or self.card).dispatch(
+            "config", {"instance_id": instance_id, "stream": stream, "_tool_name": "multi_camera"})
+
+    def test_tool_definition_is_multi_instance_with_instance_stream_choice(self):
+        tool = self.card.get_tool()
+        self.assertTrue(tool["multiInstance"])
+        self.assertEqual(tool["type"], "sensor")
+        stream = tool["configSchema"]["properties"]["stream"]
+        self.assertEqual(stream["scope"], "instance")
+        self.assertEqual([o["const"] for o in stream["oneOf"]], FULL_PLUGINS["camera"]["streams"])
+        self.assertEqual(tool["configSchema"]["required"], ["stream"])
+
+    def test_dispatch_through_bundle_routes_by_tool_name(self):
+        bundle = DriverBundle(self.plugins)
+        result = bundle.dispatch("multi_camera", {"action": "config", "instance_id": "card-a",
+                                                  "stream": "head_rear_fisheye"})
+        self.assertEqual(result["stream"], "head_rear_fisheye")
+
+    def test_unconfigured_instance_is_idle_and_start_fails(self):
+        info = self.card.dispatch("info", {"instance_id": "card-a"})
+        self.assertEqual(info["state"], "idle")
+        self.assertEqual(info["topic_out"][0]["topic"], "")
+        self.assertEqual(len(info["available_streams"]), 10)
+        result = self.card.dispatch("start", {"instance_id": "card-a"})
+        self.assertEqual(result["state"], "error")
+        self.assertIn("选择相机流", result["error"])
+
+    def test_configured_instance_reports_topic_format_and_camera_info(self):
+        self._configure("card-a", "chest_front_d457_depth")
+        started = self.card.dispatch("start", {"instance_id": "card-a"})
+        self.assertEqual(started["state"], "running")
+        stream = self.card.nodes.streams["camera_chest_front_d457_depth"]
+        self.assertEqual(started["topic_out"][0]["topic"], stream["topic"])
+        self.assertEqual(started["topic_out"][0]["format"], "image/depth-zlib")
+        self.assertEqual(len(started["camera_info"]), 1)
+        from common.camera_info import parse
+        info = parse(started["camera_info"][0])
+        self.assertEqual(info.topic, stream["topic"])
+        self.assertEqual(info.id, "agibot/a3/chest_front_d457/depth")
+        self.assertIsNone(info.width)
+
+    def test_camera_info_uses_observed_frame_size(self):
+        self._configure("card-a", "chest_front_d457_rgb")
+        self.card.nodes.camera_frame_sizes["camera_chest_front_d457_rgb"] = (384, 240)
+        info = self.card.dispatch("info", {"instance_id": "card-a"})["camera_info"][0]
+        self.assertEqual((info["width"], info["height"]), (384, 240))
+        self.assertEqual(info["source"], "vendor-spec")
+
+    def test_running_instance_reserves_its_stream(self):
+        self._configure("card-a", "head_left_fisheye")
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        with self.assertRaises(ValueError) as ctx:
+            self._configure("card-b", "head_left_fisheye")
+        self.assertIn("card-a", str(ctx.exception))
+        self.assertIn("card-a", self.card.dispatch("info", {"instance_id": "card-b"})["error"])
+
+        # card-b chose head_left while card-a was stopped; starting it while
+        # card-a runs must fail too.
+        self.card.dispatch("stop", {"instance_id": "card-a"})
+        self._configure("card-b", "head_left_fisheye")
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        result = self.card.dispatch("start", {"instance_id": "card-b"})
+        self.assertEqual(result["state"], "error")
+        self.assertIn("card-a", result["error"])
+
+    def test_stopped_instance_releases_its_stream(self):
+        self._configure("card-a", "head_left_fisheye")
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        self.card.dispatch("stop", {"instance_id": "card-a"})
+        self._configure("card-b", "head_left_fisheye")
+        self.assertEqual(self.card.dispatch("start", {"instance_id": "card-b"})["state"], "running")
+
+    def test_reconfiguring_own_stream_is_not_a_conflict(self):
+        self._configure("card-a", "head_left_fisheye")
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        self.assertEqual(self._configure("card-a", "head_left_fisheye")["state"], "running")
+        self.assertEqual(self._configure("card-a", "head_rear_fisheye")["stream"], "head_rear_fisheye")
+
+    def test_two_instances_on_different_streams(self):
+        self._configure("card-a", "chest_front_d457_rgb")
+        self._configure("card-b", "chest_front_d457_depth")
+        a = self.card.dispatch("start", {"instance_id": "card-a"})
+        b = self.card.dispatch("start", {"instance_id": "card-b"})
+        self.assertNotEqual(a["topic_out"][0]["topic"], b["topic_out"][0]["topic"])
+        aggregate = self.card.dispatch("info", {})
+        self.assertEqual(len(aggregate["topic_out"]), 2)
+        self.assertEqual(aggregate["active_instances"], ["card-a", "card-b"])
+
+    def test_rejects_unknown_stream_and_missing_instance(self):
+        with self.assertRaises(ValueError):
+            self._configure("card-a", "wrist_left_d405_rgb")
+        with self.assertRaises(ValueError):
+            self.card.dispatch("config", {"stream": "head_left_fisheye"})
+        with self.assertRaises(ValueError):
+            self._configure("../etc", "head_left_fisheye")
+        result = self.card.dispatch("start", {})
+        self.assertEqual(result["state"], "error")
+
+    def test_selection_survives_driver_restart(self):
+        self._configure("card-a", "waist_front_d415_rgb")
+        saved = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["instances"], {"card-a": {"stream": "waist_front_d415_rgb"}})
+        plugins, _ = self._build()
+        restored = plugins["multi_camera"]
+        info = restored.dispatch("info", {"instance_id": "card-a"})
+        self.assertEqual(info["stream"], "waist_front_d415_rgb")
+        self.assertEqual(info["state"], "idle", "running state is not persisted")
+
+    def test_corrupt_state_file_is_ignored(self):
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        self.state_file.write_text("{not json", encoding="utf-8")
+        plugins, _ = self._build()
+        self.assertEqual(plugins["multi_camera"].dispatch("info", {"instance_id": "x"})["state"], "idle")
+
+    def test_unwritable_state_file_keeps_live_mapping(self):
+        card = device.MultiCameraPlugin(self.card.nodes, state_file="/proc/forbidden/state.json")
+        self._configure("card-a", "head_left_fisheye", card=card)
+        self.assertEqual(card.dispatch("info", {"instance_id": "card-a"})["stream"], "head_left_fisheye")
+
+    def test_frame_observation_relay_and_local(self):
+        nodes = self.card.nodes
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy/cv2 not installed")
+        ok, jpeg = cv2.imencode(".jpg", np.zeros((240, 384, 3), np.uint8))
+        relay_msg = FakeMsg()
+        relay_msg.data = jpeg.tobytes()
+        previous = nodes._jazzy_relay
+        try:
+            nodes._jazzy_relay = True
+            nodes._observe_camera_frame("camera_chest_front_d457_rgb", relay_msg)
+            self.assertEqual(nodes.camera_frame_sizes["camera_chest_front_d457_rgb"], (384, 240))
+            depth_msg = FakeMsg()
+            depth_msg.data = zlib.compress(bytes(640 * 480 * 2), 1)
+            nodes._observe_camera_frame("camera_chest_front_d457_depth", depth_msg)
+            self.assertEqual(nodes.camera_frame_sizes["camera_chest_front_d457_depth"], (640, 480))
+            nodes._observe_camera_frame("camera_head_left_fisheye", FakeMsg())  # garbage: no raise
+            self.assertNotIn("camera_head_left_fisheye", nodes.camera_frame_sizes)
+        finally:
+            nodes._jazzy_relay = previous
+
+        raw = FakeMsg()
+        raw.height, raw.width, raw.encoding, raw.data = 4, 6, "rgb8", bytes(4 * 6 * 3)
+        subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
+        subs["/hal/head_rear_fisheye_camera/rgb"](raw)
+        self.assertEqual(nodes.camera_frame_sizes["camera_head_rear_fisheye"], (6, 4))
 
 
 if __name__ == "__main__":
