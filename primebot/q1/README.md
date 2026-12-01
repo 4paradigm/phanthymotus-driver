@@ -1,24 +1,45 @@
 # 启元 Q1 探索版
 
-## 独立关节卡扩展
+## 关节卡扩展
 
-本分支 `feat/q1-joints` 以 PR #584 来源提交 `16e578f7d2fb2a8ac3892e22b0b58f397f90a798` 为基线，仅增加 joints/model。原有 battery 保留，不包含表情、独立 IMU 卡、麦克风、ASR 或姿态控制。
+本分支以 PR #584 来源提交 `16e578f7` 为基线，仅增加 `joints` 与 `model`。原有 `battery` 保留，不含表情、独立 IMU 卡、麦克风、ASR 或姿态控制卡。
 
-`joints` 订阅 `/aima/hal/joint/state`，按名称校验 22 个活动关节，20 Hz 发布 `/primebot_q1/state/joints`，格式 `sensor/skeleton`。字段包括 q（rad）、dq（rad/s）、tau（N·m）、温度、源时间戳及 waiting/live/stale/error。关节卡内部订阅原始 IMU，将归一化的 wxyz 四元数放入 imu_quat，无须添加或连接另一张 IMU 卡；姿态超过 0.5 秒失效，关节超过 1 秒失效。该映射沿用调试设备以 pelvis 为参考的配置，其他固件仍需核对。
+### 双通道数据源
 
-`model` 返回配套精简 Q1 v3 URDF，只含运动学结构，不含实体 mesh 或动力学惯量，不用于仿真训练。模型来自用户提供的 q1_v3 包；公开发布前需确认再分发许可。
+官方高层运控模式把关节/IMU 发布到 iceoryx；低层运控开发模式改发 ROS 2。`joints` 同时监听两路，转发最新新鲜样本：
 
-已有 Core 骨架渲染器可使用本分支数据。实体模型、叠加模式和自动取景属于 Core 配套改动，保留于父项目的 core-changes 补丁包，不放入 Driver 分支。
+- 某一路超过 2 秒无数据即忽略，另一路接管；切换机器人模式无需改配置或重启。
+- 失效的 iceoryx 读取器每 30 秒尝试恢复。
+- 可用环境变量 `Q1_JOINT_TRANSPORT=iceoryx|ros2` 强制单路，仅供调试。
 
-### 验证与已知问题
+输出 `/primebot_q1/state/joints`（`sensor/skeleton`，20 Hz），按名称校验 22 个活动关节；字段含 q（rad）、dq（rad/s）、tau（N·m）、温度、源时间戳、`waiting/live/stale/error` 与 `transport`。关节卡内部同时读取原始 IMU，把归一化的 wxyz 四元数放入 `imu_quat`，无需另连 IMU 卡；姿态超过 0.5 秒、关节超过 1 秒判为过期。
 
-已完成 6 项无需 ROS 的契约测试。此前机载验证曾收到 22 关节、约 20 Hz 及姿态数据；后续发现肘部角度显示差异时，实际数据为 waiting，不能宣称已完成肘角精度验收。等待数据时现有前端可能显示默认或旧姿态，后续须先恢复 live，再核对零位、方向和模型匹配。
+### iceoryx 读取器
+
+`iox_reader` 是只读订阅器：只创建订阅、读取共享内存，不发布任何控制通道。源码 `iox_reader.cpp` 与重建脚本 `build_iox_reader.sh` 随仓库提供；提交的二进制为 Q1（ARM64、iceoryx 2.95.4）上用该脚本构建，SHA-256 `371fde669f0654be5ba30bc8628029ba8b7997d416ce17dfeb318b214fc0b3d5`。设备 iceoryx 或工具链变化时应重编并更新该值。
+
+运行容器需要与设备一致的权限与 IPC：`network_mode: host`、`ipc: host`、`pid: host`、uid/gid 1000、共享 `/tmp`（iceoryx socket）。仅加载可信代码，不新增 privileged 或 Docker socket 挂载。
+
+### 模型与前端
+
+`model` 返回精简 Q1 v3 URDF，仅运动学结构，不含 mesh 与惯量，不用于动力学训练；来源为厂商提供的 q1_v3 包，公开发布前需确认再分发许可。
+
+已有 Core 骨架渲染器可直接使用本卡数据。实体模型、骨架/实体/叠加切换与自动取景属于 Core 前端配套改动（本地补丁包），不在本 Driver PR 内；使用原版 Core 时仅能显示骨架。
+
+### 构建依赖
+
+镜像构建从固定版本发布归档获取官方 v1.1.8.0 SDK（`q1-sdk-v1.1.8.0` Release 资源），校验 SHA-256，仅编译 `aimdk_msgs`；可用 `Q1_SDK_URL` 覆盖。
+
+### 验证与未验收项
+
+本地 11 项契约测试通过（`test_joints.py` 6 项、`test_dual.py` 5 项）。机载实测：官方模式 `live`，22 关节，`transport=iceoryx`，IMU `live`，样本年龄约 0.13 秒。
+
+尚未完成：低层运控模式下 ROS 2 路的现场复核；肘部角度与实机的精度核对；正式 PR 镜像构建与画布验收。读取恢复不等于模型精度验收。
 
 ```bash
-PYTHONPATH=primebot/q1 python3 -m unittest discover -s primebot/q1/tests -p test_joints.py -v
+PYTHONPATH=primebot/q1 python3 -m unittest discover -s primebot/q1/tests -p "test_joints.py"
+PYTHONPATH=primebot/q1 python3 -m unittest discover -s primebot/q1/tests -p "test_dual.py"
 ```
-
-镜像及启动脚本均已加入 joints.py 和 q1_v3.urdf。ARM64 镜像仍需在适配环境构建验证，本次未修改机器人运行环境。
 
 `battery` 是只读传感器卡。在 Motus 画布添加「启元 Q1 探索版 → battery」后，打开「查看数据流」可查看实时电池读数。驱动启动后，卡片每 0.5 秒向 Core 发布一次 JSON，默认话题为 `/primebot_q1/battery`，格式为 `data/json`。
 

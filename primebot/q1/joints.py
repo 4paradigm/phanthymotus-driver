@@ -75,54 +75,9 @@ def decode_joints(msg, expected):
 
 
 def read_joints(domain, output, stopping, expected):
-    from common import logsafe
-    logsafe.install(check_fd=False)
-    from robot import configure_robot_dds
-    import rclpy
-    from aimdk_msgs.msg import JointStateArray
-    from sensor_msgs.msg import Imu
-    from rclpy.qos import qos_profile_sensor_data
-
-    configure_robot_dds()
-    rclpy.init(domain_id=domain)
-    node = rclpy.create_node("primebot_q1_joints_reader", start_parameter_services=False)
-    pending = None
-    attitude = None
-
-    def capture_imu(msg):
-        nonlocal attitude
-        attitude = {"received": time.monotonic(), "quat": decode_orientation(msg)}
-
-    def capture(msg):
-        nonlocal pending
-        received = time.monotonic()
-        try:
-            pending = (received, decode_joints(msg, expected), None)
-        except ValueError as exc:
-            pending = (received, None, str(exc))
-
-    def flush():
-        nonlocal pending
-        if pending is not None:
-            received, data, error = pending
-            if data is not None:
-                data = {**data, "_attitude": attitude}
-            output.send((received, data, error))
-            pending = None
-
-    node.create_subscription(JointStateArray, SOURCE, capture, qos_profile_sensor_data)
-    # Q1's on-device legged odometry uses the raw IMU with pelvis as its body
-    # reference. Do not substitute torso orientation: it includes waist motion.
-    node.create_subscription(Imu, IMU_SOURCE, capture_imu, qos_profile_sensor_data)
-    node.create_timer(INTERVAL, flush)
-    try:
-        while not stopping.is_set() and rclpy.ok():
-            rclpy.spin_once(node, timeout_sec=0.2)
-    finally:
-        output.close()
-        node.destroy_node()
-        rclpy.try_shutdown()
-
+    """Forward joint/IMU samples from whichever vendor transport is live."""
+    from joints_dual import read_dual
+    return read_dual(domain, output, stopping, expected)
 
 class JointsCard:
     def __init__(self, namespace, ros, robot_domain):
