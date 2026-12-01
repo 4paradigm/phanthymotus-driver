@@ -1212,7 +1212,10 @@ class RlLocoPlugin:
         if action in ("start", "info"):
             return {"state": "ready"}
         if action == "stop":
-            return self._stop_motion("stopped by request")
+            result = self._stop_motion("stopped by request")
+            if result.get("success"):
+                return dict(result, state="idle")
+            return result
         if action == "set_height":
             state = _ensure_rl_locomotion(self._grpc)
             return self._grpc.set_height(args.get("height", 0.0)) if state.get("success") else state

@@ -103,7 +103,9 @@ class LocoContractTests(unittest.TestCase):
 
         plugin.dispatch("set_height", {"height": 0.1})
         self.assertEqual(0.1, grpc.height)
-        plugin.dispatch("stop", {})
+        result = plugin.dispatch("stop", {})
+        self.assertTrue(result["success"])
+        self.assertEqual("idle", result["state"])
         self.assertEqual((0.0, 0.0, 0.0), grpc.velocity)
 
     def test_focused_execution_cards_are_registered_contracts(self):
@@ -196,6 +198,22 @@ class LocoContractTests(unittest.TestCase):
             self.assertEqual(notify.call_args.args[2]["stop_result"]["code"], "UNAVAILABLE")
             move.stop()
             self.assertEqual(grpc.velocity, (0.0, 0.0, 0.0))
+
+    def test_rejected_explicit_stop_keeps_the_original_timer_and_does_not_report_idle(self):
+        grpc = _Grpc()
+        plugin = RlLocoPlugin({}, "sim", None, grpc)
+        # Trigger the actual scheduled callback deterministically after the rejection.
+        with patch.object(device.threading, "Timer") as timer, patch.object(device, "_notify_action_completion") as notify:
+            accepted = plugin.dispatch("move", {"vx": 0.2, "duration_s": 1})
+            with patch.object(grpc, "set_velocity", return_value={"success": False, "code": "UNAVAILABLE"}):
+                rejected = plugin.dispatch("stop", {})
+            self.assertEqual(rejected, {"success": False, "code": "UNAVAILABLE"})
+            self.assertEqual(grpc.velocity, (0.2, 0.0, 0.0))
+            notify.assert_not_called()
+            callback = timer.call_args.args[1]
+            callback(*timer.call_args.kwargs["args"])
+            self.assertEqual(grpc.velocity, (0.0, 0.0, 0.0))
+            self.assertEqual(notify.call_args.args[:2], (accepted["action_id"], "completed"))
 
     def test_rejected_replacement_keeps_original_timeout(self):
         grpc = _Grpc()

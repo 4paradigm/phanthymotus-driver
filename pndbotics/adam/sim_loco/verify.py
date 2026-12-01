@@ -54,8 +54,8 @@ def capture(port, backend, completions, target, duration, manual):
         time.sleep(max(0, request_time - time.monotonic()))
         request_time = time.monotonic()  # Includes the stop call's HTTP + gRPC latency in the displacement.
         stopped = action(port, 'stop')
-        if not stopped.get('success'):
-            raise RuntimeError(f'Stop rejected: {stopped}')
+        if not stopped.get('success') or stopped.get('state') != 'idle':
+            raise RuntimeError(f'Explicit stop did not confirm the idle state: {stopped}')
     status = wait_completion(completions, result['action_id'], duration+2)
     with backend.lock:
         events = list(backend.events)
