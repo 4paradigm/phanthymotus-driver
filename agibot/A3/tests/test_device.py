@@ -2574,6 +2574,59 @@ class MirrorStreamTests(unittest.TestCase):
         payload = json.loads(self.nodes._joint_skeleton_pub.published[-1].data)
         self.assertNotIn("imu_quat", payload)
 
+    def _imu_sample(self, covariance_0=0.0):
+        return types.SimpleNamespace(
+            orientation=types.SimpleNamespace(w=1.0, x=0.0, y=0.0, z=0.0),
+            orientation_covariance=[covariance_0] + [0.0] * 8,
+            angular_velocity=types.SimpleNamespace(x=0.1, y=0.2, z=0.3),
+            linear_acceleration=types.SimpleNamespace(x=0.0, y=0.0, z=9.8))
+
+    def test_imu_card_omits_unavailable_orientation(self):
+        # The skeleton already drops an orientation the HAL flags as
+        # unavailable (covariance[0] == -1).  The imu card must not present
+        # that placeholder identity quaternion as a measured attitude either.
+        pelvis = self.nodes.streams["imu_pelvis"]["robot_topic"]
+        self._callback(pelvis)(self._imu_sample(covariance_0=-1.0))
+        payload = json.loads(self.nodes._imu_pub.published[-1].data)
+        self.assertIs(payload["pelvis_orientation_available"], False)
+        self.assertFalse([key for key in payload if key.startswith("pelvis_orientation_")
+                          and key != "pelvis_orientation_available"])
+        self.assertEqual(payload["pelvis_angular_velocity_z"], 0.3)
+        self.assertEqual(payload["pelvis_linear_acceleration_z"], 9.8)
+
+        self._callback(pelvis)(self._imu_sample())
+        payload = json.loads(self.nodes._imu_pub.published[-1].data)
+        self.assertIs(payload["pelvis_orientation_available"], True)
+        self.assertEqual(payload["pelvis_orientation_w"], 1.0)
+
+    def test_torso_imu_does_not_republish_skeleton(self):
+        # Only the pelvis IMU feeds the skeleton's imu_quat.  A torso sample
+        # changes nothing in the joints streams, so it must not re-emit them.
+        torso = self.nodes.streams["imu_torso"]["robot_topic"]
+        pelvis = self.nodes.streams["imu_pelvis"]["robot_topic"]
+        skeleton = self.nodes._joint_skeleton_pub.published
+        joint_state = self.nodes._joint_state_pub.published
+        before = (len(skeleton), len(joint_state), len(self.nodes._imu_pub.published))
+        self._callback(torso)(self._imu_sample())
+        self.assertEqual((len(skeleton), len(joint_state)), before[:2])
+        self.assertEqual(len(self.nodes._imu_pub.published), before[2] + 1)
+        self._callback(pelvis)(self._imu_sample())
+        self.assertEqual(len(skeleton), before[0] + 1)
+
+    def test_skeleton_publish_does_not_reparse_the_urdf(self):
+        # _publish_joint_streams runs for every joint packet, every pelvis IMU
+        # sample and a 10 Hz timer.  Parsing both URDF files on each call cost
+        # milliseconds per sample on the robot executor.
+        device._skeleton_joint_indices()
+        pelvis = self.nodes.streams["imu_pelvis"]["robot_topic"]
+        with patch.object(device, "_a3_urdf_root",
+                          side_effect=AssertionError("URDF parsed again")):
+            for _ in range(3):
+                self._callback(pelvis)(self._imu_sample())
+                self.nodes._publish_joint_streams()
+        payload = json.loads(self.nodes._joint_skeleton_pub.published[-1].data)
+        self.assertIn("imu_quat", payload)
+
     def test_skeleton_includes_live_waist_feedback(self):
         msg = types.SimpleNamespace(
             name=["waist_yaw_joint", "waist_roll_joint", "waist_pitch_joint"],
