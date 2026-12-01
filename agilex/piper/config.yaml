@@ -42,9 +42,14 @@ camera:
   device: ""
   warmup_seconds: 3
   min_contrast: 8
-# Enable on ALOHA workstations with the front, left and right JPEG bridge topics.
-three_view_capture:
+# Three-View Live: relays three existing CompressedImage JPEG streams. Set
+# `sources` to the topics the workstation's camera bridge publishes.
+three_view:
   enabled: false
+  sources:
+    front: /aloha_lab/camera/front/jpeg
+    left: /aloha_lab/camera/left/jpeg
+    right: /aloha_lab/camera/right/jpeg
 ros:
   robot_domain_id: 42
   core_domain_id: 42

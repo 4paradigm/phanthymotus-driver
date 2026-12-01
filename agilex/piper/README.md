@@ -43,15 +43,20 @@ stopping latency require separate supervised acceptance.
 
 ## Three-view live video on ALOHA
 
-Set `enabled` to `true` under `three_view_capture` in the PiPER driver
-configuration to expose **Three-View Live** (`piper_three_view_capture`). The card reads
-`/aloha_lab/camera/{front,left,right}/jpeg` from the existing ALOHA camera
-bridge. Keep JPEG forwarding enabled on all three source cameras.
+Set `enabled` to `true` under `three_view` in the PiPER driver configuration
+to expose **Three-View Live** (`piper_three_view`). The card relays three
+existing `sensor_msgs/CompressedImage` JPEG streams; `three_view.sources` names
+them per view (`front`, `left`, `right`), and the defaults are the ALOHA camera
+bridge's `/aloha_lab/camera/{front,left,right}/jpeg`. Keep JPEG forwarding
+enabled on all three source cameras.
 
 The monitor shows `front_live`, `left_wrist_live`, and `right_wrist_live`
 as soon as the driver receives frames. The three feeds use the standard
 `image/jpeg` format for continuous ROS compressed images and stay live when
-the canvas project is stopped.
+the canvas project is stopped. Frames older than 2 s, stamped more than 0.1 s
+in the future, or not a complete JPEG are dropped; `info` reports per view how
+many frames were relayed and dropped by reason, so a source on a different
+clock shows up there instead of as a silently empty feed.
 
 ## Monitoring and ACP
 

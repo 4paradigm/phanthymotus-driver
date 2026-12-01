@@ -9,13 +9,15 @@ from unittest.mock import Mock, call, patch
 
 import yaml
 
-from agilex.piper.three_view_card import LIVE_NAMES, TOOL_NAME, ThreeViewLive
+from agilex.piper.three_view_card import LIVE_NAMES, TOOL_NAME, ThreeViewLive, source_topics
 from common.vendor_runtime import DriverBundle
 
 
 NOW_MS = 1_700_000_000_000
 JPEG = b"\xff\xd8\xff\xd9"
 PIPER_MANIFEST = Path(__file__).resolve().parents[1] / "agilex/piper/driver.yaml"
+PIPER_CONFIG = Path(__file__).resolve().parents[1] / "agilex/piper/config.yaml"
+SOURCES = {view: f"/bridge/{view}/image/compressed" for view in LIVE_NAMES}
 
 
 class ThreeViewLiveTests(unittest.TestCase):
@@ -37,7 +39,7 @@ class ThreeViewLiveTests(unittest.TestCase):
         self.addCleanup(clock.stop)
         self.publishers = {view: Mock() for view in LIVE_NAMES}
         self.node.create_publisher.side_effect = list(self.publishers.values())
-        self.plugin = ThreeViewLive("piper_test", self.ros2)
+        self.plugin = ThreeViewLive("piper_test", self.ros2, {"sources": SOURCES})
         self.bundle = DriverBundle([self.plugin])
         self.addCleanup(self.bundle.stop_all)
 
@@ -45,7 +47,7 @@ class ThreeViewLiveTests(unittest.TestCase):
         return self.bundle.dispatch(TOOL_NAME, {"action": action})
 
     def feed(self, view, delta_ms, data=JPEG):
-        topic = f"/aloha_lab/camera/{view}/jpeg"
+        topic = SOURCES[view]
         callback = next(
             subscription.args[2] for subscription in self.node.create_subscription.call_args_list
             if subscription.args[1] == topic
@@ -75,7 +77,7 @@ class ThreeViewLiveTests(unittest.TestCase):
 
     def test_streams_on_driver_start_and_uses_canvas_lifecycle(self):
         self.bundle.start_all()
-        self.assertEqual(self.call("start"), {"state": "running"})
+        self.assertEqual(self.call("start")["state"], "running")
         self.assertEqual(self.node.create_subscription.call_count, 3)
         first = {view: self.feed(view, -100) for view in self.publishers}
         self.assertEqual(self.call("stop"), {"state": "idle"})
@@ -86,7 +88,7 @@ class ThreeViewLiveTests(unittest.TestCase):
         self.bundle.stop_all()
         self.ros2.executor_core.remove_node.assert_called_once_with(self.node)
         self.node.destroy_node.assert_called_once()
-        self.assertEqual(self.call("info"), {"state": "idle"})
+        self.assertEqual(self.call("info")["state"], "idle")
 
     def test_rejects_stale_or_invalid_frames(self):
         self.bundle.start_all()
@@ -95,6 +97,24 @@ class ThreeViewLiveTests(unittest.TestCase):
         self.feed("right", 101)
         for publisher in self.publishers.values():
             publisher.publish.assert_not_called()
+        views = self.call("info")["views"]
+        self.assertEqual(views["front"]["dropped"], {"stale": 1})
+        self.assertEqual(views["left"]["dropped"], {"not_jpeg": 1})
+        self.assertEqual(views["right"]["dropped"], {"timestamp_ahead": 1})
+        self.assertTrue(all(view["relayed"] == 0 and view["age_ms"] is None for view in views.values()))
+        self.feed("front", -10)
+        front = self.call("info")["views"]["front"]
+        self.assertEqual((front["relayed"], front["age_ms"]), (1, 0))
+        self.assertEqual(front["source_topic"], SOURCES["front"])
+
+    def test_sources_come_from_config(self):
+        with self.assertRaisesRegex(ValueError, "front, left, right"):
+            ThreeViewLive("piper_test", self.ros2, {})
+        with self.assertRaisesRegex(ValueError, "right"):
+            source_topics({"sources": {"front": "/a", "left": "/b"}})
+        shipped = yaml.safe_load(PIPER_CONFIG.read_text(encoding="utf-8"))["three_view"]
+        self.assertFalse(shipped["enabled"])
+        self.assertEqual(set(source_topics(shipped)), set(LIVE_NAMES))
 
     def test_bundle_registers_only_when_enabled(self):
         from agilex.piper.device import build_plugins
@@ -103,7 +123,7 @@ class ThreeViewLiveTests(unittest.TestCase):
             config = {"data_dir": data_dir}
             default = DriverBundle(build_plugins(config, "piper_test", None))
             enabled = DriverBundle(build_plugins(
-                {**config, "three_view_capture": {"enabled": True}}, "piper_test", None
+                {**config, "three_view": {"enabled": True, "sources": SOURCES}}, "piper_test", None
             ))
         default_tools = {tool["name"] for tool in default.get_all_tools()}
         enabled_tools = {tool["name"] for tool in enabled.get_all_tools()}
