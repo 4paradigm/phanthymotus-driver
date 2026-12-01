@@ -63,11 +63,13 @@
 
 卡片的 `topic_out` 只登记拼接预览，供 Core 监控显示。`info` 的 `native_topics` 列出两路原生输出的 `topic` 和 `message_type`，供下游直接订阅 ROS 2 话题。
 
-预览适配 Core 默认点云轴向，机头前方对应蓝色正轴，竖直向上对应绿色正轴。已有画布可将旧卡片更新为 `lidar_cloud`，并恢复该卡片的默认预览轴向。
+Core 默认将预览数据映射为场景坐标 `(X, Y, Z) = (+Y_data, -Z_data, -X_data)`。Driver 已按该映射打包预览，机头前方对应蓝色正轴，竖直向上对应绿色正轴。复用旧画布时，Core 会继续使用该卡片上次保存的轴向。如果地面和天花板倒置，请在 `lidar_cloud` 预览设置中恢复上述默认映射。预览设置仅影响显示，两路原生 `PointCloud2` 始终使用厂家坐标。
 
 原生输出保留每帧有效 XYZ，单位为米，沿用厂家底盘坐标与采样时间戳。使用传感器数据 QoS（Best Effort，队列深度 1）。Core 预览叠加采样时间相差不超过 250 ms 的两帧，时间差更大时显示较新的一路。SDK 每 1.48 秒重新订阅以跳过积压，刷新率随链路和点量变化。
 
-SDK 及匹配的 Python 解释器从机身以只读方式挂载。将 [compose.native-lidar.yml](deploy/compose.native-lidar.yml) 合并在 bot 生成的 Driver Compose 文件之后，并设置 `HELIOS_SDK_PYTHON_DIR` 和 `HELIOS_VMR_SDK_DIR` 指向机身已有目录。预期容器内路径为 `/opt/sdk-python/bin/python3.12` 和 `/opt/vmr-sdk/lib`。未挂载时，卡片状态返回 `sdk_installed: false`，关节和电池仍可使用。底盘 SDK 地址和端口由 `config.yaml` 中的 `lidar_sdk_host`、`lidar_sdk_port` 配置。
+在验收机上直接运行 PR Bot 的 **Try it** 命令即可。标准部署会从 `/home/admin/helios-dev/native-odom-runtime/` 只读挂载 `sdk-python` 和 `vmr-sdk`，容器内分别使用 `/opt/sdk-python/bin/python3.12` 和 `/opt/vmr-sdk/lib`。其他机身若使用不同的安装目录，可在执行部署命令的环境中通过 `HELIOS_SDK_PYTHON_DIR` 和 `HELIOS_VMR_SDK_DIR` 指定各自的宿主目录。缺少运行时时，卡片状态返回 `sdk_installed: false`，关节和电池仍可使用。底盘 SDK 地址和端口由 `config.yaml` 中的 `lidar_sdk_host`、`lidar_sdk_port` 配置。
+
+验收时打开 Core 中的 `lidar_cloud` 预览，检查卡片 `status` 返回 `sdk_installed: true` 且 `preview_sources` 同时出现 `left_front` 和 `right_rear`。再以 Best Effort QoS 订阅上表两条原生话题，确认各自的点数大于零、采样时间戳持续递增。
 
 ## 画布与 Core 前端
 
