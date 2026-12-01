@@ -232,12 +232,19 @@ class VisionCapture:
         action = args.get("action", "info")
         try:
             if action in ("start", "info"):
-                ready = self._camera.rgb_available()
+                available = self._camera.rgb_available()
                 with self._lock:
                     recording = self._recording[0] if self._recording else None
-                return {"state": "recording" if recording else "ready" if ready else "waiting_for_camera",
-                        "action_id": recording, "source_topic": self._camera.COLOR_TOPIC,
-                        "photos_dir": str(self._directory / "photos"), "videos_dir": str(self._directory / "videos")}
+                status = {"camera_available": available, "action_id": recording,
+                          "source_topic": self._camera.COLOR_TOPIC,
+                          "photos_dir": str(self._directory / "photos"),
+                          "videos_dir": str(self._directory / "videos")}
+                if action == "start":
+                    # Actuator lifecycle marker: the card is ready even before the
+                    # RGB source runs; a capture reports the missing source itself.
+                    return {"state": "ready", **status}
+                return {"state": "recording" if recording else "ready" if available else "waiting_for_camera",
+                        **status}
             if action == "capture_photo":
                 return self._photo()
             if action == "record_video":

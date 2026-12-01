@@ -102,8 +102,18 @@ def test_capture_saves_next_rgb_frame_without_consuming_preview(capture, tmp_pat
 
 
 def test_capture_reports_missing_publisher_and_does_not_write_a_file(capture, tmp_path):
-    bundle, _, _ = capture
-    assert bundle.dispatch("vision_capture", {"action": "start"})["state"] == "waiting_for_camera"
+    bundle, runtime, _ = capture
+    # The lifecycle start is always "ready"; the missing source is reported beside it.
+    started = bundle.dispatch("vision_capture", {"action": "start"})
+    assert started["state"] == "ready"
+    assert started["camera_available"] is False
+    info = bundle.dispatch("vision_capture", {"action": "info"})
+    assert (info["state"], info["camera_available"]) == ("waiting_for_camera", False)
+    runtime._node.count_publishers = lambda _: 1
+    started = bundle.dispatch("vision_capture", {"action": "start"})
+    assert (started["state"], started["camera_available"]) == ("ready", True)
+    assert bundle.dispatch("vision_capture", {"action": "info"})["state"] == "ready"
+    runtime._node.count_publishers = lambda _: 0
     result = bundle.dispatch("vision_capture", {"action": "capture_photo"})
     assert result["code"] == "CAPTURE_FAILED"
     assert "start camera_color first" in result["message"]
@@ -136,6 +146,10 @@ def test_record_video_encodes_rgb_mp4_and_can_be_deleted(capture, tmp_path, monk
     monkeypatch.setattr(runtime, "capture_jpeg", capture_jpeg)
     job = bundle.dispatch("vision_capture", {"action": "record_video", "duration_s": 1})
     assert job["state"] == "recording"
+    # A lifecycle start mid-recording is still just "ready"; info reports the recording.
+    assert bundle.dispatch("vision_capture", {"action": "start"})["state"] == "ready"
+    during = bundle.dispatch("vision_capture", {"action": "info"})
+    assert (during["state"], during["action_id"]) == ("recording", job["action_id"])
     assert bundle.dispatch("vision_capture", {"action": "record_video", "duration_s": 1})["code"] == "RESOURCE_BUSY"
     action_id, state, result, tool = completions.get(timeout=20)
     assert (action_id, state, tool) == (job["action_id"], "completed", "vision_capture"), result

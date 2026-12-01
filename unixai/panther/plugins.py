@@ -308,7 +308,7 @@ def build_plugins(config, namespace, device):
                               "description": "Record a silent RGB MP4; the reply names the file it will be saved as"},
              "list": {"params": [], "description": "List saved photos and videos"},
              "delete": {"params": ["name"], "description": "Delete one saved photo or video"},
-             "start": {"params": [], "description": "Check for a running RGB source"},
+             "start": {"params": [], "description": "Mark the card ready; camera_available reports the RGB source"},
              "info": {"params": [], "description": "Read the camera status and media directories"},
              "stop": {"params": [], "description": "Cancel a recording and discard the unfinished video"}},
             completion={"actions": ["record_video"], "timeout": MAX_DURATION_S + ENCODE_TIMEOUT_S + 15},
