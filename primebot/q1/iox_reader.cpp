@@ -3,6 +3,7 @@ extern "C" {
 #include "iceoryx_binding_c/runtime.h"
 #include "iceoryx_binding_c/subscriber.h"
 }
+#include "iceoryx_posh/mepoo/chunk_header.hpp"
 #include <unistd.h>
 #include <cstdint>
 #include <cstring>
@@ -31,10 +32,14 @@ int main() {
       const void* payload = nullptr;
       if (iox_sub_take_chunk(subscribers[i], &payload) == ChunkReceiveResult_SUCCESS) {
         // This device's AimRT build prefixes native little-endian packet size.
+        // The declared length must fit inside the actual iceoryx chunk; never
+        // trust it blindly or a malformed sample reads past shared memory.
+        const auto* header = iox::mepoo::ChunkHeader::fromUserPayload(payload);
+        const uint64_t capacity = header ? header->userPayloadSize() : 0U;
         auto p = static_cast<const uint8_t*>(payload);
-        uint32_t size;
-        memcpy(&size,p,4);
-        if (size >= 6 && size <= 65536) {
+        uint32_t size = 0;
+        if (capacity >= 4 && capacity <= 65536) memcpy(&size,p,4);
+        if (size >= 6 && size <= capacity && size <= 65536) {
           if (!write_all("PYQ1",4) || !write_all(&i,1) || !write_all(&size,4) || !write_all(payload,size)) return 0;
         }
         iox_sub_release_chunk(subscribers[i], payload);
