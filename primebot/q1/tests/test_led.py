@@ -390,13 +390,15 @@ class CardTests(unittest.TestCase):
         from deploy import q1
         def inspect_context(*command):
             context = Path(command[-1])
-            for filename in ("led.py", "led_robot.py", "main.py", "common/vendor_runtime.py"):
+            for filename in ("led.py", "led_robot.py", "main.py", "common/vendor_runtime.py",
+                             "deploy/led_debug.py", "deploy/led_debug.yaml"):
                 self.assertTrue((context / filename).is_file(), filename)
             for filename in ("preset_postures.py", "preset_robot.py", "motion_state.py", "motion_msgs"):
                 self.assertFalse((context / filename).exists(), filename)
             self.assertIn("from led import LedCard", (context / "main.py").read_text())
             dockerfile = (context / "Dockerfile").read_text()
             self.assertIn("led.py led_robot.py", dockerfile)
+            self.assertIn("COPY deploy/led_debug.py deploy/led_debug.yaml primebot/q1/deploy/", dockerfile)
             self.assertIn("@sha256:", dockerfile)
             for line in dockerfile.splitlines():
                 if line.startswith("COPY ") and not line.startswith("COPY --from="):

@@ -97,21 +97,31 @@ DDS 初始化期间返回 `initializing`，本次不排队；连接就绪后需�
 Core 注册及其他控制应用，确认不存在另一套灯光控制入口；端口不同并不能隔离同一条物理灯带。
 本文没有提供跨进程仲裁，部署检查不能替代后续升级时协调灯光实例的启停。
 
-在 `primebot/q1` 目录，以已验证的 Q1 bot 镜像的不可变摘要为基础：
+bot 标准镜像同时打包上述独立入口和配置；默认仍启动 battery + light。
+只运行灯光卡时，直接使用 bot 的完整来源镜像，并通过启动命令选择镜像内的独立入口，
+不需要本地重建、重新打标签或挂载／覆盖 Python 源码。镜像和容器保留同一个完整 Version：
 
 ```bash
-docker build -f deploy/Dockerfile.led-debug \
-  --build-arg BASE_IMAGE=<Q1机器人镜像@sha256:摘要> \
-  -t q1-light-debug:<Version> .
-docker run -d --name q1-light-debug-<Version> --network host --restart unless-stopped \
+Q1_LIGHT_VERSION='<bot提供的完整Version>'
+Q1_LIGHT_IMAGE="bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/primebot/q1:${Q1_LIGHT_VERSION}"
+docker pull "$Q1_LIGHT_IMAGE"
+docker run -d --name "embodied-primebot-q1-light-PR641-${Q1_LIGHT_VERSION}" \
+  --network host --ipc host --restart always \
   --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
   -e AGENT_CORE_URL=https://<Core地址>:15678 \
+  -e CONFIG_PATH=/work/primebot/q1/deploy/led_debug.yaml \
+  -e ROS_LOG_DIR=/tmp/q1-light-ros-logs \
+  --tmpfs /tmp/q1-light-ros-logs:rw,nosuid,nodev,mode=1777,size=16m \
   -e FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml \
   -v /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro \
-  q1-light-debug:<Version>
+  "$Q1_LIGHT_IMAGE" /bin/bash -c \
+  'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && exec /usr/bin/python3 /work/primebot/q1/deploy/led_debug.py'
 ```
 
-此镜像是基于 bot 镜像增加 LED 文件的本地调试构建，不是 bot 原始发布镜像。
+该方式运行未经改写的 bot 镜像，只有启动入口不同；独立实例的 tools/list 只应有 light。
+部署记录需核对镜像 ID、RepoDigest、完整来源标签、源提交和容器的 restart=always，
+并确认宿主机 Docker 已启用开机启动。只读检查不发送灯效，实际灯效由现场人员验收。
+历史 `Dockerfile.led-debug` 仍可用于开发覆盖层，但此类本地构建必须明确标记为派生镜像。
 只有满足上述单实例条件才可启动。`CONFIG_PATH` 可指向自定义端口配置。
 正式统一部署前必须先停止独立 LED 调试容器，再启动含 `light` 的标准 Q1 入口。
 

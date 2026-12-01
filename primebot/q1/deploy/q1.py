@@ -41,7 +41,8 @@ def build(args):
                      "led.py", "led_robot.py", "config.yaml"):
             shutil.copyfile(DRIVER / name, context / name)
         (context / "deploy").mkdir()
-        shutil.copyfile(DEPLOY / "service.yml", context / "deploy/service.yml")
+        for name in ("service.yml", "led_debug.py", "led_debug.yaml"):
+            shutil.copyfile(DEPLOY / name, context / "deploy" / name)
         # Use the Dockerfile's pinned base unless the caller explicitly overrides it.
         base_args = ["--build-arg", f"ROS_BASE_IMAGE={args.base_image}"] if args.base_image else []
         command("docker", "build", "--platform", TARGET, *base_args, "-t", args.image, temp)
