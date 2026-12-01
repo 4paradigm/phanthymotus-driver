@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from common.camera_info import build as camera_info
-from common.vendor_runtime import tool
+from common.vendor_runtime import action_schema, tool
 
 from .depth_socket import from_depth_socket
 from .orbbec import DEPTH_FORMAT, DEPTH_FPS, HEIGHT, WIDTH
@@ -41,12 +41,12 @@ class _DepthStream:
         self.count = 0
         self.worker_context = mp.get_context("spawn")
 
-    def payload(self):
+    def payload(self, active):
         with self.lock:
-            age = None if self.received is None else time.monotonic() - self.received
+            age = None if not active or self.received is None else time.monotonic() - self.received
             if not self.depth_socket.is_socket():
                 state = "unconfigured"
-            elif self.thread is None or self.stop_capture.is_set():
+            elif not active or self.thread is None or self.stop_capture.is_set():
                 state = "idle"
             elif self.error:
                 state = "reconnecting"
@@ -55,11 +55,11 @@ class _DepthStream:
             else:
                 state = "online" if age < 1 else "stale"
             return {"state": state, "available": state == "online",
-                    "frame_id": self.frame_id, "frame_count": self.count,
+                    "frame_id": self.frame_id, "frame_count": self.count if active else 0,
                     "age_ms": None if age is None else round(age * 1000),
                     "device_stamp_us": self.device_stamp if state == "online" else None,
                     "timestamp_ms": int(time.time() * 1000),
-                    "error": self.error, "topic_out": [self.topic],
+                    "error": self.error if active else None, "topic_out": [self.topic],
                     "width": WIDTH, "height": HEIGHT, "fps": DEPTH_FPS, "unit": "mm"}
 
     def start(self):
@@ -151,9 +151,9 @@ class _DepthStream:
                     self.received = self.device_stamp = None
                 self.stop_capture.wait(3)
 
-    def snapshot(self):
+    def snapshot(self, active):
         with self.lock:
-            return self.payload(), camera_info(
+            return self.payload(active), camera_info(
                 topic=self.topic["topic"], id=self.camera_id,
                 format=DEPTH_HINT, width=WIDTH, height=HEIGHT,
                 K=self.intrinsics, source="derived-from-K" if self.intrinsics else "unknown",
@@ -178,24 +178,24 @@ class DepthSensorCard:
         self.lifecycle_lock = threading.Lock()
 
     def get_tool(self):
+        position_schema = {
+            "type": "string",
+            "title": "相机",
+            "oneOf": [{"const": "head", "title": "头部"},
+                      {"const": "chest", "title": "胸部"}],
+        }
+        schema = action_schema({
+            "config": (["position"], "保存深度相机机位"),
+            "start": ([], "启动已配置的深度相机"),
+            "stop": ([], "停止这张卡的深度采集"),
+            "info": ([], "查看深度流状态和相机内参"),
+        }, {"position": position_schema})
         return {
-            **tool(self.PREFIX, "sensor", self.DESCRIPTION, {
-                "type": "object",
-                "properties": {"action": {"type": "string",
-                                          "enum": ["config", "start", "stop", "info"]}},
-            }, topic_out=[{"format": DEPTH_HINT}]),
+            **tool(self.PREFIX, "sensor", self.DESCRIPTION, schema, topic_out=[{"format": DEPTH_HINT}]),
             "multiInstance": True,
             "configSchema": {
                 "type": "object",
-                "properties": {
-                    "position": {
-                        "type": "string",
-                        "title": "相机",
-                        "scope": "instance",
-                        "oneOf": [{"const": "head", "title": "头部"},
-                                  {"const": "chest", "title": "胸部"}],
-                    },
-                },
+                "properties": {"position": {**position_schema, "scope": "instance"}},
                 "required": ["position"],
             },
         }
@@ -236,7 +236,12 @@ class DepthSensorCard:
                 position = args.get("position")
                 if not isinstance(position, str) or position not in self.streams:
                     raise ValueError("position must be head or chest")
-            elif action not in ("start", "info", "read", self.PREFIX):
+                self.positions[instance_id] = position
+                return {"state": "configured", "position": position,
+                        "topic_out": [self.streams[position].topic]}
+            elif action in ("info", "read", self.PREFIX):
+                position = self.active_positions.get(instance_id, position)
+            elif action != "start":
                 return None
 
             if position is None:
@@ -245,15 +250,15 @@ class DepthSensorCard:
                 return {"state": "unconfigured", "available": False, "topic_out": []}
 
             stream = self.streams[position]
-            if action in ("config", "start"):
+            if action == "start":
                 previous = self.active_positions.get(instance_id)
                 if previous != position and position in self.active_positions.values():
                     raise ValueError(f"{position} camera is already in use by another instance")
                 stream.start()
-                self.positions[instance_id] = self.active_positions[instance_id] = position
+                self.active_positions[instance_id] = position
                 if previous is not None and previous != position:
                     self.streams[previous].stop()
-            result, geometry = stream.snapshot()
+            result, geometry = stream.snapshot(self.active_positions.get(instance_id) == position)
             return {**result, "position": position, "camera_info": [geometry]}
 
 

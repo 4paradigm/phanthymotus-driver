@@ -104,11 +104,18 @@ def test_depth_rejects_invalid_frames(bad_layout):
         encode_depth(raw, scale)
 
 
-def test_depth_reports_missing_host_socket_before_capture(tmp_path):
+def test_depth_saves_configuration_and_reports_missing_host_socket_on_start(tmp_path):
     camera = object.__new__(_DepthStream)
     camera.depth_socket = tmp_path / "missing.sock"
+    camera.topic = {"topic": "/rokae_helios/camera/depth/visual_depth", "format": "image/depth-zlib"}
+    card = DepthSensorCard(camera, None)
+    args = {"instance_id": "test-card"}
+    assert card.dispatch("config", {**args, "position": "head"}) == {
+        "state": "configured", "position": "head", "topic_out": [camera.topic],
+    }
     with pytest.raises(ValueError, match="host depth socket is missing"):
-        camera.start()
+        card.dispatch("start", args)
+    assert not card.active_positions
 
 
 def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch):
@@ -142,6 +149,9 @@ def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch):
     assert definition["name"] == "camera_depth" and definition["type"] == "sensor"
     assert definition["multiInstance"]
     assert definition["topic_out"] == [{"format": "image/depth-zlib"}]
+    assert {name: action["params"] for name, action in definition["inputSchema"]["x-action-params"].items()} == {
+        "config": ["position"], "start": [], "stop": [], "info": [],
+    }
     position_schema = definition["configSchema"]["properties"]["position"]
     assert position_schema["scope"] == "instance"
     assert [choice["const"] for choice in position_schema["oneOf"]] == ["head", "chest"]
@@ -156,10 +166,13 @@ def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch):
     with pytest.raises(ValueError, match="position must"):
         card.dispatch("config", {**head_args, "position": "rear"})
     assert card.dispatch("config", {**head_args, "position": "head"})["topic_out"] == [head.topic]
-    assert chest.thread is None
     assert card.dispatch("config", {**chest_args, "position": "chest"})["topic_out"] == [chest.topic]
+    assert head.thread is chest.thread is None
+    assert card.dispatch("start", head_args)["topic_out"] == [head.topic]
+    assert card.dispatch("start", chest_args)["topic_out"] == [chest.topic]
+    assert card.dispatch("config", {**head_args, "position": "chest"})["state"] == "configured"
     with pytest.raises(ValueError, match="already in use"):
-        card.dispatch("config", {**head_args, "position": "chest"})
+        card.dispatch("start", head_args)
     assert card.dispatch("info", head_args)["position"] == "head"
 
     pixels = {head_topic: b"\x00\x07", chest_topic: b"\x00\x09"}
@@ -188,7 +201,7 @@ def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch):
     assert card.dispatch("start", chest_args)["topic_out"] == [chest.topic]
     assert not chest.stop_capture.is_set()
     card.dispatch("stop", chest_args)
-    assert card.dispatch("config", {**head_args, "position": "chest"})["topic_out"] == [chest.topic]
+    assert card.dispatch("start", head_args)["topic_out"] == [chest.topic]
     assert head.stop_capture.is_set()
     card.stop()
     assert head.stop_capture.is_set() and chest.stop_capture.is_set()
