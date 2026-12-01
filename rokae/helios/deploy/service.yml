@@ -5,6 +5,8 @@ rokae-helios:
   read_only: true
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
+  group_add:
+    - "${HELIOS_DEPTH_SOCKET_GID:-44}"
   tmpfs:
     - /tmp:rw,nosuid,nodev,size=16m
     # Private shm under the read-only /dev bind.
@@ -33,6 +35,8 @@ rokae-helios:
   volumes:
     - /dev:/dev:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    # Depth capture stays on the host, with no change to the device allowlist.
+    - /run/motus-helios-depth-driver:/run/helios-depth:ro
   environment:
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp

@@ -36,15 +36,17 @@ cleanup() {
 trap cleanup EXIT
 container=$(docker create --entrypoint /bin/true "$image")
 docker cp "$container:/driver/common" "$temp/common"
-docker cp "$container:/driver/rokae/helios_depth" "$temp/helios_depth"
+for module in __init__ depth_socket orbbec; do
+    docker cp "$container:/driver/rokae/helios/$module.py" "$temp/$module.py"
+done
 docker cp "$container:/deploy/motus-helios-depth-driver@.service" "$temp/service"
 
 app=/opt/phanthy-motus/helios-depth-host
 cfg=/etc/phanthy-motus/helios-depth
 unit=/etc/systemd/system/motus-helios-depth-driver@.service
-install -d -m 0755 "$app/common" "$app/rokae/helios_depth" "$unit.d"
+install -d -m 0755 "$app/common" "$app/rokae/helios" "$unit.d"
 install -m 0644 "$temp/common/__init__.py" "$temp/common/logsafe.py" "$app/common/"
-install -m 0644 "$temp/helios_depth/"{__init__,depth_socket,orbbec}.py "$app/rokae/helios_depth/"
+install -m 0644 "$temp/"{__init__,depth_socket,orbbec}.py "$app/rokae/helios/"
 install -m 0644 "$temp/service" "$unit"
 printf '[Service]\nUser=%s\n' "$capture_user" > "$temp/user.conf"
 install -m 0644 "$temp/user.conf" "$unit.d/10-user.conf"

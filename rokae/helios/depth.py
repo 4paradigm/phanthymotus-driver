@@ -4,37 +4,30 @@ from array import array
 import multiprocessing as mp
 import os
 import queue
-import re
-import signal
 import threading
 import time
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from common import logsafe
 from common.camera_info import build as camera_info
-from common.vendor_runtime import DriverBundle, make_handler, start_registration, tool
+from common.vendor_runtime import tool
 
 from .depth_socket import from_depth_socket
-from .orbbec import DEPTH_FORMAT, DEPTH_FPS, HEIGHT, WIDTH, capture
+from .orbbec import DEPTH_FORMAT, DEPTH_FPS, HEIGHT, WIDTH
 
 
-DRIVER_ID = "rokae-helios-depth-driver"
-DRIVER_NAME = "ROKAE Helios-2.1 Depth Camera"
-DEFAULT_PORT = 15755
 DEPTH_HINT = "image/depth-zlib"
 DEPTH_MAX_FRAME_AGE = .2
+DEPTH_SOCKET_DIR = Path("/run/helios-depth")
 
 
 class _DepthStream:
     """One capture worker and its latest sample."""
 
-    def __init__(self, serial, directory, node, topic, frame_id, depth_socket, camera_id):
+    def __init__(self, node, topic, frame_id, depth_socket, camera_id):
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import CompressedImage
 
-        self.serial, self.directory = serial, directory
-        self.depth_socket = depth_socket
+        self.depth_socket = Path(depth_socket)
         self.node, self.frame_id = node, frame_id
         self.topic = {"topic": topic, "format": DEPTH_HINT}
         self.camera_id = camera_id
@@ -51,7 +44,7 @@ class _DepthStream:
     def payload(self):
         with self.lock:
             age = None if self.received is None else time.monotonic() - self.received
-            if not (self.depth_socket or self.serial):
+            if not self.depth_socket.is_socket():
                 state = "unconfigured"
             elif self.thread is None or self.stop_capture.is_set():
                 state = "idle"
@@ -70,11 +63,11 @@ class _DepthStream:
                     "width": WIDTH, "height": HEIGHT, "fps": DEPTH_FPS, "unit": "mm"}
 
     def start(self):
-        if self.depth_socket:
-            if not Path(self.depth_socket).is_socket():
-                raise ValueError("host depth socket is missing; run the Helios depth host setup")
-        elif not self.serial:
-            raise ValueError("set a camera serial for direct Orbbec capture")
+        if not self.depth_socket.is_socket():
+            raise ValueError(
+                f"host depth socket is missing ({self.depth_socket.name}); "
+                "run the one-time setup in Helios DEPTH_INTERFACE.md"
+            )
         with self.lock:
             previous = self.thread if self.stop_capture.is_set() else None
         if previous is not None:
@@ -117,11 +110,9 @@ class _DepthStream:
     def run_capture(self):
         child_stop = self.worker_context.Event()
         output = self.worker_context.Queue(maxsize=1)
-        if self.depth_socket:
-            target, args = from_depth_socket, (self.depth_socket, child_stop, output)
-        else:
-            target, args = capture, (self.directory, self.serial, child_stop, output)
-        child = self.worker_context.Process(target=target, args=args, daemon=True)
+        child = self.worker_context.Process(
+            target=from_depth_socket, args=(str(self.depth_socket), child_stop, output), daemon=True
+        )
         try:
             child.start()
             deadline = time.monotonic() + 12
@@ -159,7 +150,6 @@ class _DepthStream:
                     self.error = str(exc)[:300]
                     self.received = self.device_stamp = None
                 self.stop_capture.wait(3)
-
 
     def snapshot(self):
         with self.lock:
@@ -232,7 +222,7 @@ class DepthSensorCard:
             if action == "info" and not instance_id:
                 # Older Core releases discover topics only through this probe.
                 # The instance tool schema still exposes just one output port.
-                return {"topic_out": [s.topic for s in self.streams.values() if s.depth_socket or s.serial]}
+                return {"topic_out": [s.topic for s in self.streams.values()]}
             # Start and stop without an instance target the legacy head source.
             position = self.positions.get(instance_id, None if instance_id else "head")
             if action == "stop":
@@ -267,67 +257,16 @@ class DepthSensorCard:
             return {**result, "position": position, "camera_info": [geometry]}
 
 
-def camera_serial(name):
-    serial = os.getenv(name, "").strip()
-    if serial and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", serial):
-        raise ValueError(f"invalid {name}")
-    return serial
-
-
-def main():
-    import rclpy
-    from rclpy.node import Node
-    from rclpy.signals import SignalHandlerOptions
-
-    logsafe.install()
-    depth_serial = camera_serial("HELIOS_ORBBEC_DEPTH_SERIAL")
-    chest_depth_serial = camera_serial("HELIOS_ORBBEC_CHEST_DEPTH_SERIAL")
-    if depth_serial and depth_serial == chest_depth_serial:
-        raise ValueError("head and chest depth must use different cameras")
-    depth_socket = os.getenv("HELIOS_ORBBEC_DEPTH_SOCKET", "")
-    chest_depth_socket = os.getenv("HELIOS_ORBBEC_CHEST_DEPTH_SOCKET", "")
-    if depth_socket and depth_socket == chest_depth_socket:
-        raise ValueError("head and chest depth must use different sockets")
-    directory = os.getenv("HELIOS_ORBBEC_SDK_DIR", "/opt/orbbec-sdk")
-    topic_namespace = os.getenv("HELIOS_SENSOR_NAMESPACE", "rokae_helios")
-    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", topic_namespace):
-        raise ValueError("invalid HELIOS_SENSOR_NAMESPACE")
-    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
-    node = Node("helios_orbbec_depth", start_parameter_services=False)
-    plugins = [
-        DepthSensorCard(
-            _DepthStream(
-                depth_serial, directory, node, f"/{topic_namespace}/{DepthSensorCard.HEAD_TOPIC_PATH}",
-                os.getenv("HELIOS_ORBBEC_DEPTH_FRAME_ID", "helios_gemini_depth_optical_frame"),
-                depth_socket, "rokae/helios-2.1/gemini335lg-depth",
-            ),
-            _DepthStream(
-                chest_depth_serial, directory, node, f"/{topic_namespace}/{DepthSensorCard.CHEST_TOPIC_PATH}",
-                os.getenv("HELIOS_ORBBEC_CHEST_DEPTH_FRAME_ID", "helios_gemini_chest_depth_optical_frame"),
-                chest_depth_socket, "rokae/helios-2.1/gemini335lg-chest-depth",
-            ),
+def create_depth_card(node, namespace):
+    return DepthSensorCard(
+        _DepthStream(
+            node, f"/{namespace}/{DepthSensorCard.HEAD_TOPIC_PATH}",
+            os.getenv("HELIOS_ORBBEC_DEPTH_FRAME_ID", "helios_gemini_depth_optical_frame"),
+            DEPTH_SOCKET_DIR / "head.sock", "rokae/helios-2.1/gemini335lg-depth",
         ),
-    ]
-    bundle = DriverBundle(plugins)
-    port = int(os.getenv("HELIOS_SENSOR_MCP_PORT", str(DEFAULT_PORT)))
-    with ThreadingHTTPServer(("127.0.0.1", port), make_handler(
-            lambda: bundle, DRIVER_NAME, DRIVER_ID)) as server:
-        def shutdown(_signal, _frame):
-            threading.Thread(target=server.shutdown, daemon=True).start()
-
-        signal.signal(signal.SIGTERM, shutdown)
-        signal.signal(signal.SIGINT, shutdown)
-        try:
-            bundle.start_all()
-            start_registration(port, {"name": DRIVER_NAME}, DRIVER_ID)
-            server.serve_forever()
-        finally:
-            bundle.stop_all()
-            for card in plugins:
-                card.join()
-            node.destroy_node()
-            rclpy.try_shutdown()
-
-
-if __name__ == "__main__":
-    main()
+        _DepthStream(
+            node, f"/{namespace}/{DepthSensorCard.CHEST_TOPIC_PATH}",
+            os.getenv("HELIOS_ORBBEC_CHEST_DEPTH_FRAME_ID", "helios_gemini_chest_depth_optical_frame"),
+            DEPTH_SOCKET_DIR / "chest.sock", "rokae/helios-2.1/gemini335lg-chest-depth",
+        ),
+    )
