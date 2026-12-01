@@ -14,6 +14,7 @@ from common.vendor_runtime import DriverBundle, load_config, make_handler, resol
 from .device import HeliosJoints
 from .battery import HeliosBattery
 from .head import HeliosHead
+from .camera import HeliosCamera
 
 
 def main():
@@ -28,6 +29,7 @@ def main():
     ros2 = SimpleNamespace(ctx_core=context, executor_core=executor)
     plugins = [HeliosJoints(config, resolve_namespace(config), ros2),
                HeliosBattery(config, resolve_namespace(config), ros2),
+               HeliosCamera(config, resolve_namespace(config), ros2),
                HeliosHead(config)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
