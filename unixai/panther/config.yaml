@@ -17,9 +17,11 @@ plugins:
     enabled: true
     # Prefer the robot's fused scan; also support units with only a front scanner.
     topics: ["/scan", "/lidar_front/scan"]
-    # The front scanner reports in its own frame; its fixed joint in the bundled
-    # URDF places the points in base_link. Topics not listed here stay unchanged.
-    mounts: {"/lidar_front/scan": joint_front_lidar}
+    # Scan frame_id -> fixed joint base_link -> that frame in the robot's live
+    # /robot_description. The vendor URDF bundled here does not match the live
+    # pose (link_front_lidar vs link_front_radar), so it is not used for this.
+    # A frame not listed, or without that joint, keeps its own frame.
+    mounts: {link_front_radar: joint_front_radar}
 
   camera:
     workspace: "/home/unix_ai/orbbec_ws"

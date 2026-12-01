@@ -148,7 +148,11 @@ class PantherDevice:
     # Defaults for a device that has not subscribed to scans yet; __init__ sets
     # the real per-instance values and nothing mutates these.
     _laser_source = None
+    # Replaced as a whole by _on_robot_description, never mutated in place, so a
+    # scan callback can read it without a lock.
     _laser_mounts: dict = {}
+    _laser_mount_errors: dict = {}
+    _laser_mount_joints: dict = {}
 
     def __init__(self, config: dict, namespace: str, executor):
         import rclpy
@@ -183,10 +187,13 @@ class PantherDevice:
         self._laser_source = None
         self._laser_seen = {}
         self._model_urdf = MODEL_PATH.read_text(encoding="utf-8")
-        # A scan topic listed under `mounts` reports in its own sensor frame;
-        # its fixed joint in the bundled URDF moves the points into base_link.
-        self._laser_mounts = parse_laser_mounts(
-            self._model_urdf, self._laser_topics, laser.get("mounts"))
+        # A scan whose frame_id is listed under `mounts` is moved into base_link
+        # by that fixed joint of the robot's live model. Until the live model
+        # arrives (or if it lacks the joint) such scans keep their own frame.
+        self._laser_mount_joints = dict(laser.get("mounts") or {})
+        self._laser_mounts = {}
+        self._laser_mount_errors = {
+            frame: "waiting for the live robot model" for frame in self._laser_mount_joints}
         self._model_joint_limits = parse_joint_limits(self._model_urdf)
         self._urdf = ""
         self._joint_limits: dict[str, tuple[float, float]] = {}
@@ -452,9 +459,14 @@ class PantherDevice:
         except Exception as exc:
             print(f"[model] rejected robot_description: {exc}", flush=True)
             return
+        mounts, mount_errors = parse_laser_mounts(msg.data, self._laser_mount_joints)
         with self._lock:
             self._urdf = msg.data
             self._joint_limits = limits
+            self._laser_mounts = mounts
+            self._laser_mount_errors = mount_errors
+        for frame, reason in mount_errors.items():
+            print(f"[model] scan frame {frame} is not mounted into base_link: {reason}", flush=True)
         changed = sorted(
             name for name in set(self._model_joint_limits) | set(limits)
             if self._model_joint_limits.get(name) != limits.get(name)
@@ -561,7 +573,9 @@ class PantherDevice:
                 return
             self._last_card_publish["laser_scan"] = now
 
-        mount = self._laser_mounts.get(self._laser_source)
+        # Chosen from this message's own frame_id, never from state another
+        # scan callback can change while this one runs.
+        mount = self._laser_mounts.get(msg.header.frame_id)
         points = project_laser_scan(msg, mount)
         cloud = self._laser_cloud_type()
         cloud.header = msg.header
@@ -817,7 +831,13 @@ class PantherDevice:
             if msg is None:
                 return {"available": False, "fresh": False, "source": card,
                         **self._callback_health(card)}
+            frame = msg.header.frame_id
+            mounted = frame in self._laser_mounts
+            cloud = {"cloud_frame": "base_link" if mounted else frame}
+            if not mounted and frame in self._laser_mount_errors:
+                cloud["mount_error"] = self._laser_mount_errors[frame]
             return {"available": True, **self._laser_payload(msg, received, self._laser_source or "/scan"),
+                    **cloud,
                     **self._callback_health(card)}
         msg, received = self._get(card)
         if msg is None:

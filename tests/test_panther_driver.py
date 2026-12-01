@@ -836,118 +836,162 @@ class PantherDriverTest(unittest.TestCase):
             device._on_laser_topic("front-3", front)
             self.assertEqual(seen[-1], ("front-3", front))
 
-    def test_front_lidar_fallback_points_are_moved_into_base_link(self):
-        front = "/lidar_front/scan"
+    # Joints as published by a real unit's /robot_description (base_link -> scan frame).
+    LIVE_RADAR_URDF = (
+        '<robot name="panther"><link name="base_link"/><link name="link_front_radar"/>'
+        '<link name="link_back_radar"/>'
+        '<joint name="joint_front_radar" type="fixed"><origin rpy="0 0 0" xyz="0.22584 0 0.26558"/>'
+        '<parent link="base_link"/><child link="link_front_radar"/></joint>'
+        '<joint name="joint_back_radar" type="fixed"><origin rpy="0 0 3.14159" xyz="-0.20416 0 0.26558"/>'
+        '<parent link="base_link"/><child link="link_back_radar"/></joint></robot>'
+    )
+
+    def _laser_device(self):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
         laser = config["plugins"]["laser_scan"]
-        urdf = (DRIVER / "resource" / "panther.urdf").read_text(encoding="utf-8")
-        mounts = contracts.parse_laser_mounts(urdf, laser["topics"], laser["mounts"])
-        # The vendor URDF places the front scanner 0.2033 m ahead of and 0.2785 m above base_link.
-        (x, y, z), rpy = mounts[front]
-        self.assertAlmostEqual(x, 0.203334705811051)
-        self.assertAlmostEqual(z, 0.2785)
-        self.assertEqual(rpy, (0.0, 0.0, 0.0))
-        self.assertNotIn("/scan", mounts)
-
-        def scan():
-            return SimpleNamespace(angle_min=0.0, angle_increment=math.pi / 2, range_min=0.1,
-                                   range_max=10.0, ranges=[2.0, float("inf"), 3.0])
-
-        def points(raw):
-            return [tuple(round(v, 4) for v in p) for p in struct.iter_unpack("<fff", raw)]
-
-        # A point 2 m straight ahead of the sensor is 2.2033 m ahead of the body.
-        self.assertEqual(points(device_module.project_laser_scan(scan())), [(2.0, 0.0, 0.0), (-3.0, 0.0, 0.0)])
-        self.assertEqual(points(device_module.project_laser_scan(scan(), mounts[front])),
-                         [(2.2033, 0.0, 0.2785), (-2.7967, 0.0, 0.2785)])
-
-        # Rotation is checked against a hand-computed pose: yaw +90 deg at (1, 2, 3)
-        # sends the sensor-frame point (1, 0, 0) to (1, 3, 3).
-        turned = ((1.0, 2.0, 3.0), (0.0, 0.0, math.pi / 2))
-        one = SimpleNamespace(angle_min=0.0, angle_increment=1.0, range_min=0.1, range_max=10.0, ranges=[1.0])
-        self.assertEqual(points(device_module.project_laser_scan(one, turned)), [(1.0, 3.0, 3.0)])
-
-        # Through the device: only the fallback topic is re-framed, and the capture time is kept.
         device = object.__new__(device_module.PantherDevice)
         device._lock = threading.RLock()
+        device._laser_lock = threading.Lock()
         device._cache = {}
         device._last_card_publish = {}
-        device._laser_mounts = mounts
+        device._callback_errors = {}
+        device._laser_topics = tuple(laser["topics"])
+        device._laser_source = None
+        device._laser_seen = {}
+        device._laser_mount_joints = dict(laser["mounts"])
+        device._laser_mounts = {}
+        device._laser_mount_errors = {frame: "waiting for the live robot model" for frame in laser["mounts"]}
+        device._model_joint_limits = {}
+        device._joint_limits = {}
+        device._urdf = ""
         device._laser_cloud_type = SimpleNamespace
         device._laser_cloud_fields = object()
-        device._laser_cloud_pub = SimpleNamespace(publish=lambda cloud: published.append(cloud))
-        device._bridge = SimpleNamespace(publish=lambda card, payload: bridged.append(payload))
-        published, bridged = [], []
-        stamp = object()
-        header = SimpleNamespace(frame_id="link_front_radar", stamp=stamp)
-        message = SimpleNamespace(header=header, **{k: v for k, v in vars(scan()).items()})
+        device.published, device.bridged = [], []
+        device._laser_cloud_pub = SimpleNamespace(publish=device.published.append)
+        device._bridge = SimpleNamespace(publish=lambda card, payload: device.bridged.append(payload))
+        return device
 
-        device._laser_source = front
-        with patch.object(device_module.time, "monotonic", return_value=100.0):
-            device._on_laser(message)
-        self.assertEqual(points(bridged[-1]), [(2.2033, 0.0, 0.2785), (-2.7967, 0.0, 0.2785)])
-        self.assertEqual(published[-1].header.frame_id, "base_link")
-        self.assertIs(published[-1].header.stamp, stamp)
-        self.assertEqual(header.frame_id, "link_front_radar")
+    @staticmethod
+    def _scan(frame, stamp=None):
+        return SimpleNamespace(
+            header=SimpleNamespace(frame_id=frame, stamp=stamp), angle_min=0.0, angle_max=math.pi,
+            angle_increment=math.pi / 2, range_min=0.1, range_max=10.0, ranges=[2.0, float("inf"), 3.0])
 
-        device._laser_source = "/scan"
-        with patch.object(device_module.time, "monotonic", return_value=101.0):
-            device._on_laser(message)
-        self.assertEqual(points(bridged[-1]), [(2.0, 0.0, 0.0), (-3.0, 0.0, 0.0)])
-        self.assertIs(published[-1].header, header)
+    @staticmethod
+    def _points(raw):
+        return [tuple(round(v, 4) for v in p) for p in struct.iter_unpack("<fff", raw)]
+
+    def test_scan_frame_is_moved_into_base_link_using_the_live_model(self):
+        config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+        laser = config["plugins"]["laser_scan"]
+        self.assertEqual(laser["mounts"], {"link_front_radar": "joint_front_radar"})
+        mounts, errors = contracts.parse_laser_mounts(self.LIVE_RADAR_URDF, laser["mounts"])
+        self.assertEqual(errors, {})
+        # This is the pose the robot's own TF reports for base_link -> link_front_radar.
+        (x, y, z), rpy = mounts["link_front_radar"]
+        self.assertAlmostEqual(x, 0.22584)
+        self.assertAlmostEqual(z, 0.26558)
+        self.assertEqual(rpy, (0.0, 0.0, 0.0))
+        # The vendor URDF bundled with the driver places a differently named link
+        # about 2-3 cm away, so it must not silently stand in for the live model.
+        bundled = (DRIVER / "resource" / "panther.urdf").read_text(encoding="utf-8")
+        self.assertEqual(contracts.parse_laser_mounts(bundled, laser["mounts"]),
+                         ({}, {"link_front_radar": "mount joint joint_front_radar is not in the model"}))
+
+        self.assertEqual(self._points(device_module.project_laser_scan(self._scan("x"))),
+                         [(2.0, 0.0, 0.0), (-3.0, 0.0, 0.0)])
+        self.assertEqual(self._points(device_module.project_laser_scan(self._scan("x"), mounts["link_front_radar"])),
+                         [(2.2258, 0.0, 0.2656), (-2.7742, 0.0, 0.2656)])
+        # Rotation against hand-computed poses: yaw +90 deg at (1, 2, 3) sends (1, 0, 0) to (1, 3, 3) ...
+        one = SimpleNamespace(angle_min=0.0, angle_increment=1.0, range_min=0.1, range_max=10.0, ranges=[1.0])
+        self.assertEqual(self._points(device_module.project_laser_scan(
+            one, ((1.0, 2.0, 3.0), (0.0, 0.0, math.pi / 2)))), [(1.0, 3.0, 3.0)])
+        # ... and the rear scanner (yaw 180 deg at x = -0.20416) sends it to (-1.20416, 0, 0.26558).
+        rear, _ = contracts.parse_laser_mounts(self.LIVE_RADAR_URDF, {"link_back_radar": "joint_back_radar"})
+        self.assertEqual(self._points(device_module.project_laser_scan(one, rear["link_back_radar"])),
+                         [(-1.2042, 0.0, 0.2656)])
+
+        # Through the device: before the live model arrives a scan keeps its true frame ...
+        device, stamp = self._laser_device(), object()
+        with patch.object(device_module.time, "monotonic") as clock:
+            clock.return_value = 100.0
+            device._on_laser(self._scan("link_front_radar", stamp))
+            self.assertEqual(device.published[-1].header.frame_id, "link_front_radar")
+            self.assertEqual(self._points(device.bridged[-1]), [(2.0, 0.0, 0.0), (-3.0, 0.0, 0.0)])
+            info = device.sensor_info("laser_scan")
+            self.assertEqual(info["cloud_frame"], "link_front_radar")
+            self.assertEqual(info["mount_error"], "waiting for the live robot model")
+            # ... after it, the same frame is re-labelled base_link with the original capture time.
+            device._on_robot_description(SimpleNamespace(data=self.LIVE_RADAR_URDF))
+            clock.return_value = 101.0
+            device._on_laser(self._scan("link_front_radar", stamp))
+            self.assertEqual(device.published[-1].header.frame_id, "base_link")
+            self.assertIs(device.published[-1].header.stamp, stamp)
+            self.assertEqual(self._points(device.bridged[-1]), [(2.2258, 0.0, 0.2656), (-2.7742, 0.0, 0.2656)])
+            info = device.sensor_info("laser_scan")
+            self.assertEqual(info["cloud_frame"], "base_link")
+            self.assertNotIn("mount_error", info)
+            # A scan in any other frame is never given this mount.
+            clock.return_value = 102.0
+            other = self._scan("some_other_laser", stamp)
+            device._on_laser(other)
+            self.assertIs(device.published[-1].header, other.header)
+            self.assertEqual(self._points(device.bridged[-1]), [(2.0, 0.0, 0.0), (-3.0, 0.0, 0.0)])
+            # A live model that loses the joint drops the mount rather than keeping a stale one.
+            device._on_robot_description(SimpleNamespace(data="<robot><link name=\"base_link\"/></robot>"))
+            clock.return_value = 103.0
+            device._on_laser(self._scan("link_front_radar", stamp))
+            self.assertEqual(device.published[-1].header.frame_id, "link_front_radar")
+            self.assertIn("is not in the model", device.sensor_info("laser_scan")["mount_error"])
+
+    def test_interleaved_scan_callbacks_keep_each_scans_own_frame(self):
+        front = "/lidar_front/scan"
+        device = self._laser_device()
+        device._on_robot_description(SimpleNamespace(data=self.LIVE_RADAR_URDF))
+        real_on_laser = device._on_laser
+
+        def interleaved(msg):
+            # Another executor thread selects /scan between this callback choosing its
+            # topic and projecting its points, overwriting the shared source field.
+            device._laser_source = "/scan"
+            real_on_laser(msg)
+
+        device._on_laser = interleaved
+        with patch.object(device_module.time, "monotonic") as clock:
+            clock.return_value = 10.0
+            device._on_laser_topic(self._scan("link_front_radar"), front)
+            self.assertEqual(device.published[-1].header.frame_id, "base_link")
+            self.assertEqual(self._points(device.bridged[-1]), [(2.2258, 0.0, 0.2656), (-2.7742, 0.0, 0.2656)])
+            # The mirror case: a scan from an unmounted frame must not inherit the
+            # front mount just because the front topic was the source a moment ago.
+            device._laser_source = front
+            clock.return_value = 10.5
+            device._on_laser_topic(self._scan("unmounted_laser"), front)
+            self.assertEqual(device.published[-1].header.frame_id, "unmounted_laser")
+            self.assertEqual(self._points(device.bridged[-1]), [(2.0, 0.0, 0.0), (-3.0, 0.0, 0.0)])
 
     def test_laser_mounts_reject_anything_but_a_fixed_body_mount(self):
-        front = "/lidar_front/scan"
-        urdf = (DRIVER / "resource" / "panther.urdf").read_text(encoding="utf-8")
-        topics = ("/scan", front)
-        self.assertEqual(contracts.parse_laser_mounts(urdf, topics, None), {})
-        with self.assertRaisesRegex(ValueError, "not subscribed"):
-            contracts.parse_laser_mounts(urdf, topics, {"/other_scan": "joint_front_lidar"})
-        with self.assertRaisesRegex(ValueError, "not in the model"):
-            contracts.parse_laser_mounts(urdf, topics, {front: "joint_missing"})
+        live, mounts = self.LIVE_RADAR_URDF, {"link_front_radar": "joint_front_radar"}
+        self.assertEqual(contracts.parse_laser_mounts(live, None), ({}, {}))
+        resolved, errors = contracts.parse_laser_mounts(live, {"link_front_radar": "joint_missing"})
+        self.assertEqual((resolved, errors), ({}, {"link_front_radar": "mount joint joint_missing is not in the model"}))
+        # A real joint that ends at a different frame is not this scanner's mount.
+        _, errors = contracts.parse_laser_mounts(live, {"link_front_radar": "joint_back_radar"})
+        self.assertIn("must end at the scan frame link_front_radar", errors["link_front_radar"])
+        # An unparseable model is reported per frame, not raised into the ROS callback.
+        _, errors = contracts.parse_laser_mounts("<robot", mounts)
+        self.assertEqual(list(errors), ["link_front_radar"])
+        bundled = (DRIVER / "resource" / "panther.urdf").read_text(encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "must be fixed"):
-            contracts.parse_laser_mounts(urdf, topics, {front: "joint_la0"})
+            contracts.parse_fixed_mount(bundled, "joint_la0", "base_link", "link_la0")
         with self.assertRaisesRegex(ValueError, "attached to base_link"):
             contracts.parse_fixed_mount(
                 '<robot><joint name="m" type="fixed"><parent link="arm"/><child link="s"/></joint></robot>',
-                "m", "base_link")
+                "m", "base_link", "s")
         with self.assertRaisesRegex(ValueError, "invalid xyz"):
             contracts.parse_fixed_mount(
                 '<robot><joint name="m" type="fixed"><origin xyz="0 nan 0"/><parent link="base_link"/>'
-                '<child link="s"/></joint></robot>', "m", "base_link")
-
-    def test_every_configured_lidar_topic_is_subscribed_through_the_preference_path(self):
-        config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
-        configured = tuple(config["plugins"]["laser_scan"]["topics"])
-        self.assertEqual(configured, ("/scan", "/lidar_front/scan"))
-        self.assertNotIn("max_points", config["plugins"]["laser_scan"])
-        self.assertNotIn("max_range_m", config["plugins"]["laser_scan"])
-
-        subscriptions = {}
-        device = object.__new__(device_module.PantherDevice)
-        device._node = SimpleNamespace(create_subscription=lambda kind, topic, callback, qos:
-                                       subscriptions.setdefault(topic, (kind, callback, qos)))
-        device._laser_lock = threading.Lock()
-        device._laser_topics = configured
-        device._laser_source = None
-        device._laser_seen = {}
-        device._callback_errors = {}
-        device._lock = threading.RLock()
-        device._cache = {}
-        seen = []
-        device._on_laser = lambda msg: seen.append((msg, device._laser_source))
-
-        device._subscribe_laser("LaserScan", "qos")
-        self.assertEqual(tuple(subscriptions), configured)
-        self.assertTrue(all(kind == "LaserScan" and qos == "qos" for kind, _, qos in subscriptions.values()))
-
-        with patch.object(device_module.time, "monotonic", return_value=10.0):
-            subscriptions["/lidar_front/scan"][1]("front")
-            self.assertEqual(seen[-1], ("front", "/lidar_front/scan"))
-            subscriptions["/scan"][1]("merged")
-            self.assertEqual(seen[-1], ("merged", "/scan"))
-            subscriptions["/lidar_front/scan"][1]("front-again")
-            self.assertEqual(seen[-1], ("merged", "/scan"))
+                '<child link="s"/></joint></robot>', "m", "base_link", "s")
 
     def test_removed_nav_and_ultrasonic_have_no_runtime_code(self):
         plugins = (DRIVER / "plugins.py").read_text()

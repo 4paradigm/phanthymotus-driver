@@ -317,12 +317,16 @@ summaries. Battery measurements use the separate `battery` card; gripper and
 lifting feedback are available from their actuator cards. `laser_scan`
 projects valid returns to XYZ with Z set to zero. `laser_scan.topics` lists the
 scan sources in preference order: `/scan` first, then the front lidar when the
-merger publishes nothing. `/scan` points stay in the scan frame. A topic listed
-under `laser_scan.mounts` reports in its own sensor frame, so its fixed joint in
-the bundled URDF (`joint_front_lidar`, a fixed child of `base_link`) moves the
-points into `base_link` and the ROS `PointCloud2` is published with that frame
-and the original scan timestamp. The mount comes from the vendor URDF, not from a
-live transform lookup. The card publishes `sensor/pointcloud` at up to 5 Hz on
+merger publishes nothing. Both currently report `frame_id: link_front_radar`.
+`laser_scan.mounts` maps a scan `frame_id` to the fixed joint `base_link` -> that
+frame in the robot's live `/robot_description` (`link_front_radar` ->
+`joint_front_radar`). Scans in a listed frame are moved into `base_link` and the
+ROS `PointCloud2` carries `base_link` with the original scan timestamp. The choice
+depends only on each message's own `frame_id`, so concurrent scan callbacks cannot
+mix frames. Until the live model arrives, or if it lacks that joint, scans keep
+their own frame; `info` reports `cloud_frame` and the reason in `mount_error`.
+The vendor URDF bundled with the driver is not used for this: it names the link
+`link_front_lidar` and places it about 2-3 cm from the live pose. The card publishes `sensor/pointcloud` at up to 5 Hz on
 `/<namespace>/panther/laser_scan/pointcloud`, keeping the binary stream separate
 from the legacy JSON topic. ROS consumers on
 the body domain can subscribe to `/<namespace>/panther/laser_scan/points`

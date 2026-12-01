@@ -164,21 +164,25 @@ def intersect_joint_limits(
     return bounded
 
 
-def parse_fixed_mount(urdf: str, joint_name: str, parent: str) -> tuple[tuple[float, ...], tuple[float, ...]]:
-    """Return ((x, y, z), (roll, pitch, yaw)) of a fixed joint under ``parent``.
+def parse_fixed_mount(urdf: str, joint_name: str, parent: str,
+                      child: str) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """Return ((x, y, z), (roll, pitch, yaw)) of a fixed joint ``parent`` -> ``child``.
 
     A sensor mount used to move scan points into the body frame must be a rigid
-    transform; anything else is rejected instead of being treated as identity.
+    transform between exactly these two links; anything else is rejected
+    instead of being treated as identity.
     """
     root = ET.fromstring(urdf)
     for joint in root.findall("joint"):
         if joint.get("name") != joint_name:
             continue
-        link = joint.find("parent")
+        link, end = joint.find("parent"), joint.find("child")
         if joint.get("type") != "fixed":
             raise ValueError(f"mount joint {joint_name} must be fixed")
         if link is None or link.get("link") != parent:
             raise ValueError(f"mount joint {joint_name} must be attached to {parent}")
+        if end is None or end.get("link") != child:
+            raise ValueError(f"mount joint {joint_name} must end at the scan frame {child}")
         origin = joint.find("origin")
         values = []
         for key in ("xyz", "rpy"):
@@ -191,17 +195,21 @@ def parse_fixed_mount(urdf: str, joint_name: str, parent: str) -> tuple[tuple[fl
     raise ValueError(f"mount joint {joint_name} is not in the model")
 
 
-def parse_laser_mounts(urdf: str, topics, mounts) -> dict:
-    """Map scan topics to the fixed ``base_link`` mount of their sensor.
+def parse_laser_mounts(urdf: str, mounts) -> tuple[dict, dict]:
+    """Resolve scan-frame mounts against a robot model.
 
-    ``mounts`` names a joint per topic. A topic that is not subscribed would
-    silently never apply its mount, so it is rejected up front.
+    ``mounts`` maps a scan ``frame_id`` to the fixed joint ``base_link`` ->
+    that frame. Returns ``(resolved, errors)``: a frame whose joint is missing
+    or is not such a rigid mount is reported in ``errors`` and left out of
+    ``resolved``, so its scans keep their own frame instead of being relabelled.
     """
-    mounts = mounts or {}
-    unknown = sorted(set(mounts) - set(topics))
-    if unknown:
-        raise ValueError(f"laser_scan.mounts lists topics that are not subscribed: {unknown}")
-    return {topic: parse_fixed_mount(urdf, joint, "base_link") for topic, joint in mounts.items()}
+    resolved, errors = {}, {}
+    for frame, joint in (mounts or {}).items():
+        try:
+            resolved[frame] = parse_fixed_mount(urdf, joint, "base_link", frame)
+        except (ValueError, ET.ParseError) as exc:
+            errors[frame] = str(exc)
+    return resolved, errors
 
 
 def parse_joint_indices(urdf: str) -> dict[str, int]:
