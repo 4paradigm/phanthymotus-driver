@@ -4913,13 +4913,9 @@ class AutoChargingPlugin:
 
 
 class SpatialMapPlugin:
-    """Publish live A3 mapping frames and saved previews in sensor/mapping format."""
+    """Publish the current A3 map in sensor/mapping format."""
 
-    ACTIONS = {
-        "list_maps": ([], "列出可预览的已保存地图"),
-        "select_map": (["map_id", "map_name"], "未启动数据流时可按 ID 或名称预览；运行中自动跟随工作地图或建图"),
-        "refresh": (["map_id", "map_name"], "立即刷新当前地图；未启动数据流时可指定预览地图"),
-    }
+    ACTIONS = {"refresh": ([], "立即刷新当前工作地图或正在构建的地图")}
 
     def __init__(self, nodes, namespace, controlled_spatial):
         self.nodes = nodes
@@ -4927,7 +4923,6 @@ class SpatialMapPlugin:
         self.namespace = namespace
         self.topic = _core_topic(namespace, "spatial_map")
         cfg = nodes.config.get("plugins", {}).get("spatial_map", {})
-        self.map_id = int(cfg.get("map_id", 0))
         interval = float(cfg.get("publish_interval", MAP_PUBLISH_INTERVAL))
         self.publish_interval = max(interval, MAP_PUBLISH_INTERVAL)
         from std_msgs.msg import UInt8MultiArray
@@ -4937,7 +4932,6 @@ class SpatialMapPlugin:
         self._stop_polling = None
         self._view_lock = threading.Lock()
         self._request_id = 0
-        self._selection_request_id = None
         self._last_frame_id = 0
         self._last_error = None
         self._last_frame = {}
@@ -4948,12 +4942,8 @@ class SpatialMapPlugin:
         controlled_spatial.on_mapping_changed = self._mapping_changed
 
     def get_tool(self):
-        schema = action_schema(self.ACTIONS, {
-            "map_id": {"type": "integer", "minimum": 0, "description": "预览地图 ID，0 显示实时建图"},
-            "map_name": {"type": "string", "description": "已保存地图的完整名称，与 map_id 二选一"},
-        })
-        return tool("spatial_map", "sensor", "显示 A3 实时建图、雷达障碍点与点位，或预览已保存地图。",
-                    schema,
+        return tool("spatial_map", "sensor", "显示当前工作地图或实时建图，以及机器人位置、障碍点和点位。",
+                    action_schema(self.ACTIONS, {}),
                     topic_out=[{"topic": self.topic, "format": "sensor/mapping"}])
 
     def start(self):
@@ -4963,9 +4953,7 @@ class SpatialMapPlugin:
                 return
             self._running = True
             self._stop_polling = threading.Event()
-            self.map_id = 0
             self._last_frame_id = self._request_id
-            self._selection_request_id = None
             self._wake_polling = threading.Event()
             self._thread = threading.Thread(target=self._poll_loop, args=(self._stop_polling, self._wake_polling), daemon=True)
             self._thread.start()
@@ -4977,15 +4965,12 @@ class SpatialMapPlugin:
                 self._stop_polling.set()
                 self._wake_polling.set()
             self._last_frame_id = self._request_id
-            self._selection_request_id = None
             thread, self._thread = self._thread, None
         if thread is not None:
             thread.join(timeout=2.0)
 
     def _mapping_changed(self):
         with self._view_lock:
-            self.map_id = 0
-            self._selection_request_id = None
             self._last_frame_id = self._request_id
             if not self._running:
                 return
@@ -5011,33 +4996,14 @@ class SpatialMapPlugin:
             except (OSError, ValueError, RpcError):
                 continue  # info exposes the last failed refresh
 
-    def _refresh_map(self, map_id=None, *, map_name=None, select=False, stopped=None):
+    def _refresh_map(self, *, stopped=None):
         with self._view_lock:
             if stopped is not None and stopped.is_set():
                 return {"published": False}
             self._request_id += 1
             request_id = self._request_id
-            if self._running or self.controlled_spatial._building_new_map:
-                if map_id or map_name is not None:
-                    return {"published": False, "warning": "数据流正在跟随机器人。如需更换工作地图，请用 controlled_spatial 的 load_map"}
-                map_id = 0
-            if select:
-                self._selection_request_id = request_id
-            target_map = self.map_id if map_id is None else map_id
-        if map_name is not None:
-            target_map = self.controlled_spatial._map_id({"map_name": map_name})
-        if select:
-            with self._view_lock:
-                if self._selection_request_id != request_id:
-                    return {"published": False}
-                self.map_id = target_map
-                # Discard refreshes started against the previous selection,
-                # including polls started while the name lookup was in flight.
-                self._last_frame_id = self._request_id
-                self._request_id += 1
-                request_id = self._request_id
         try:
-            response, resolved_map, warning, source = self._map_frame(target_map)
+            response, resolved_map, warning, source = self._map_frame()
             with self._view_lock:
                 if request_id <= self._last_frame_id:
                     return {"published": False, "map_id": resolved_map}
@@ -5052,7 +5018,7 @@ class SpatialMapPlugin:
                 try:
                     pose = self.controlled_spatial._localized_pose(resolved_map)
                 except (OSError, ValueError, RpcError) as exc:
-                    if not target_map and not (response.get("data") or {}).get("robot"):
+                    if not (response.get("data") or {}).get("robot"):
                         warning = "；".join(filter(None, (warning, str(exc))))
                 else:
                     if not self.controlled_spatial._map_requires_relocalization:
@@ -5061,7 +5027,7 @@ class SpatialMapPlugin:
                         data.update(robot=(position["x"], position["y"], pose["angle"]),
                                     pose_source="localization")
                         response = {"data": data}
-            if not target_map and resolved_map and resolved_map != self._live_working_map():
+            if resolved_map and resolved_map != self._live_working_map():
                 return {"published": False, "map_id": resolved_map}
             published = self.publish_map(response, map_id=resolved_map, tags=tags,
                                          request_id=request_id, warning=warning, source=source)
@@ -5084,9 +5050,7 @@ class SpatialMapPlugin:
         except (OSError, ValueError, RpcError):
             return None
 
-    def _map_frame(self, target_map):
-        if target_map:
-            return self.nodes.rpc.get_2d_whole_map(target_map), target_map, None, "saved"
+    def _map_frame(self):
         building = self.controlled_spatial._building_new_map
         map_id = None if building else self._live_working_map()
         if not building and map_id is None:
@@ -5331,7 +5295,7 @@ class SpatialMapPlugin:
         if not isinstance(data, dict):
             data = {}
         if map_id is None and request_id is None:
-            map_id = data.get("map_id", self.map_id)
+            map_id = data.get("map_id")
         payload, stats = self._encode_payload(data, map_id, tags, source)
         from std_msgs.msg import UInt8MultiArray
         out = UInt8MultiArray()
@@ -5345,7 +5309,7 @@ class SpatialMapPlugin:
                 return False
             self.pub.publish(out)
             self._last_publish = now
-            self._last_frame = stats
+            self._last_frame = {**stats, "map_id": map_id}
             if request_id is not None:
                 self._last_frame_id = request_id
                 self._last_error = warning
@@ -5367,25 +5331,10 @@ class SpatialMapPlugin:
             with self._view_lock:
                 return {"state": "running" if self._running else "idle",
                         "topic_out": [{"topic": self.topic, "format": "sensor/mapping"}],
-                        "topic": self.topic, "map_id": self.map_id, "last_error": self._last_error,
+                        "topic": self.topic, "map_id": None, "last_error": self._last_error,
                         **self._last_frame}
-        if action == "list_maps":
-            return self.controlled_spatial.dispatch("list_maps", {})
-        if action in ("select_map", "refresh"):
-            map_id, map_name = args.get("map_id"), args.get("map_name")
-            if map_name is not None:
-                _require(isinstance(map_name, str) and bool(map_name.strip()), "map_name 必须是非空字符串")
-                _require(map_id is None, "map_id 与 map_name 只能填写一个")
-                map_name = map_name.strip()
-            if map_id is not None:
-                _require(type(map_id) is int and map_id >= 0
-                         or isinstance(map_id, str) and map_id.isascii() and map_id.isdecimal(),
-                         "map_id 必须是非负整数")
-                map_id = int(map_id)
-            if action == "select_map":
-                _require(map_id is not None or map_name is not None,
-                         "select_map 需要 map_id 或 map_name；要跟随当前工作地图，请传 map_id=0")
-            result = self._refresh_map(map_id, map_name=map_name, select=action == "select_map")
+        if action == "refresh":
+            result = self._refresh_map()
             return {"state": "running" if self._running else "idle", "topic": self.topic, **result}
         raise ValueError(f"spatial_map: unknown action {action!r}")
 

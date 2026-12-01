@@ -164,18 +164,16 @@ fragment. This host Jazzy process joins the vendor Discovery Servers on domain
 or packages. Its messages retain the original frame and timestamp.
 
 `list_maps` starts with `map_names`, followed by map names and IDs.
-`spatial_map.list_maps` uses the same result. The running stream follows the robot's working map.
+The spatial_map stream follows the robot's working map.
 With no map loaded it sends an empty snapshot (zero points, flag 0x08 hides the robot).
 During mapping it displays the accumulating grid from GetRealtimeMapData. After
 saving it reads the selected working grid from Get2DWholeMap. Each refresh adds
 current waypoints, localization and matching realtime lidar hits when available.
-With the stream stopped, `spatial_map.select_map` and `refresh` support saved-map
-previews by ID or name. Starting the stream returns it to automatic selection.
+`spatial_map.refresh` takes no parameters and publishes one current frame, even while polling is stopped.
 `spatial_map.info` reports the source and point counts of the last published
 frame, including `robot` (x, y, yaw, pose_available) and `pose_source`. On the current
 working map it prefers fresh map-frame localization, including over a saved grid.
-Live mapping can also supply the pixel pose (`cur_pos`). A preview of another
-map has no robot pose. Use `controlled_spatial.load_map` to change the robot's working map.
+Live mapping can also supply the pixel pose (`cur_pos`). Use `controlled_spatial.load_map` to change the robot's working map.
 `list_tags` starts with `tag_names` for all native and recorded points on the
 selected map, followed by the map and the IDs of native points. Use
 `update_tag` or `untag_place` to maintain recorded points by name. They
