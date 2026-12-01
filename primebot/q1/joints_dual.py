@@ -13,6 +13,8 @@ import subprocess
 import time
 
 STALE_SOURCE = 2.0
+STAMP_STALE_AFTER = 1.5
+STAMP_MAX_FUTURE = 5.0
 LOOP = 0.05
 READER = "/work/primebot/q1/iox_reader"
 
@@ -39,10 +41,24 @@ def _packet(raw):
     return raw[pos:]
 
 
-def select_source(latest, now, stale=STALE_SOURCE):
-    """Return the freshest source name, or None when every source is stale."""
-    fresh = [(received, name) for name, (received, _) in latest.items()
-             if 0 <= now - received <= stale]
+def stamp_fresh(data, now_wall):
+    """True when the vendor header stamp is valid and recent."""
+    if not isinstance(data, dict) or not data.get("stamp_valid", False):
+        return False
+    stamp = data.get("stamp") or {}
+    age = now_wall - (stamp.get("sec", 0) + stamp.get("nanosec", 0) / 1e9)
+    return -STAMP_MAX_FUTURE <= age <= STAMP_STALE_AFTER
+
+
+def select_source(latest, now, now_wall, stale=STALE_SOURCE):
+    """Freshest source whose receive time AND vendor stamp are fresh."""
+    fresh = []
+    for name, (received, data) in latest.items():
+        if not 0 <= now - received <= stale:
+            continue
+        if not stamp_fresh(data, now_wall):
+            continue
+        fresh.append((received, name))
     if not fresh:
         return None
     return max(fresh)[1]
@@ -183,7 +199,12 @@ def read_dual(domain, output, stopping, expected, model_path=None):
                 rclpy.spin_once(node, timeout_sec=LOOP)
 
             now = time.monotonic()
-            source = select_source(joints, now)
+            now_wall = time.time()
+            source = select_source(joints, now, now_wall)
+            if source is None:
+                for name, (received, data) in joints.items():
+                    if 0 <= now - received <= STALE_SOURCE and not stamp_fresh(data, now_wall):
+                        errors[name] = (now, "stale source stamp")
             if source is not None:
                 received, data = joints[source]
                 if received > last_forwarded:

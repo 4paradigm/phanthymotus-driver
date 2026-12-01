@@ -103,7 +103,8 @@ def decode_joints(msg, expected, model_path=MODEL):
     for joint in msg.joints:
         if joint.name in by_name:
             raise ValueError("Duplicate joint: " + joint.name)
-        values = (joint.position, joint.velocity, joint.effort)
+        values = (joint.position, joint.velocity, joint.effort,
+                  joint.coil_temp, joint.motor_temp)
         if not all(math.isfinite(v) for v in values):
             raise ValueError("Non-finite joint sample: " + joint.name)
         by_name[joint.name] = joint

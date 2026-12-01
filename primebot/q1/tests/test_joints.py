@@ -112,6 +112,15 @@ class UrdfIndex(unittest.TestCase):
         answer = card.dispatch("model", {})
         self.assertIn("error", answer)
 
+    def test_nonfinite_temperatures_rejected(self):
+        from joints import decode_joints
+        names = model_joint_names()
+        for field in ("coil_temp", "motor_temp"):
+            sample = message(names)
+            setattr(sample.joints[0], field, float("inf"))
+            with self.assertRaises(ValueError):
+                decode_joints(sample, names)
+
     def test_card_prefix_matches_tool(self):
         from joints import JointsCard
         self.assertEqual(JointsCard.PREFIX, "joints")

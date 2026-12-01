@@ -6,9 +6,9 @@
 
 ### 双通道数据源
 
-官方高层运控模式把关节/IMU 发布到 iceoryx；低层运控开发模式改发 ROS 2。`joints` 同时监听两路，转发最新新鲜样本：
+官方高层运控模式把关节/IMU 发布到 iceoryx；低层运控开发模式改发 ROS 2。`joints` 同时监听两路，只转发“接收时间新鲜且厂商时间戳新鲜”的最新样本：
 
-- 某一路超过 2 秒无数据即忽略，另一路接管；切换机器人模式无需改配置或重启。
+- 某一路超过 2 秒无数据、或持续重发旧时间戳，即被忽略，由健康的一路接管；切换机器人模式无需改配置或重启。
 - 失效的 iceoryx 读取器每 30 秒尝试恢复。
 - 可用环境变量 `Q1_JOINT_TRANSPORT=iceoryx|ros2` 强制单路，仅供调试。
 
@@ -38,7 +38,7 @@
 
 ### 验证与未验收项
 
-本地 23 项契约测试通过（`test_joints.py` 12 项、`test_dual.py` 8 项、`test_deploy_contract.py` 3 项）。机载实测：官方模式 `live`，22 关节，`transport=iceoryx`，IMU `live`，样本年龄约 0.13 秒。
+本地 24 项契约测试通过（`test_joints.py` 13 项、`test_dual.py` 8 项、`test_deploy_contract.py` 3 项）。机载实测：官方模式 `live`，22 关节，`transport=iceoryx`，IMU `live`，样本年龄约 0.13 秒。
 
 尚未完成：低层运控模式下 ROS 2 路的现场复核；肘部角度与实机的精度核对；正式 PR 镜像构建与画布验收。读取恢复不等于模型精度验收。
 
