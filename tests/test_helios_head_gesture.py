@@ -1,9 +1,8 @@
 import asyncio
-import json
 import math
+import ssl
 import threading
 import time
-from contextlib import nullcontext
 from unittest.mock import AsyncMock
 
 import pytest
@@ -67,7 +66,7 @@ def capture_completion(monkeypatch):
     complete = threading.Event()
     sent = []
 
-    def record(*args):
+    async def record(*args):
         sent.append(args)
         complete.set()
 
@@ -199,23 +198,71 @@ def test_head_socket_execution_reports_terminal_state_and_releases(monkeypatch, 
     assert sent[-2:] == ["session/heartbeat", "session/release"]
 
 
-def test_completion_posts_action_id_and_terminal_result(monkeypatch):
-    monkeypatch.setenv("AGENT_CORE_URL", "https://127.0.0.1:15678/")
+@pytest.mark.parametrize("host,tls_mode", [("127.0.0.1", ssl.CERT_NONE),
+                                             ("core.example", ssl.CERT_REQUIRED)])
+def test_completion_retries_until_core_acknowledges_the_same_action(monkeypatch, host, tls_mode):
+    monkeypatch.setenv("AGENT_CORE_URL", f"https://{host}:15678/")
+    monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    monkeypatch.setattr(head.asyncio, "sleep", AsyncMock())
     captured = []
+    replies = iter([
+        (503, {}), (200, {"ok": True, "action_id": "another"}),
+        (200, {"ok": True, "action_id": "head_gesture_test"}),
+    ])
 
-    def post(request, **kwargs):
-        captured.append(request)
-        return nullcontext()
+    class Response:
+        def __init__(self):
+            self.status, self.body = next(replies)
 
-    monkeypatch.setattr(head, "urlopen", post)
-    head.notify_completion("head_gesture_test", "error", {"error": "Head is not powered"})
+        async def __aenter__(self):
+            return self
 
-    request, = captured
-    assert request.full_url == "https://127.0.0.1:15678/api/acp/complete"
-    assert request.get_method() == "POST"
-    payload = json.loads(request.data)
-    payload.pop("ts")
-    assert payload == {
+        async def __aexit__(self, *args):
+            return None
+
+        async def json(self):
+            return self.body
+
+    class Client:
+        def __init__(self, timeout):
+            assert timeout.total == 3
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        def post(self, url, **kwargs):
+            captured.append((url, kwargs))
+            return Response()
+
+    monkeypatch.setattr(head.aiohttp, "ClientSession", Client)
+    asyncio.run(head.notify_completion("head_gesture_test", "error", {"error": "Head is not powered"}))
+
+    assert len(captured) == 3
+    expected = {
         "action_id": "head_gesture_test", "status": "error",
         "result": {"error": "Head is not powered"}, "tool": "head_gesture",
     }
+    for url, options in captured:
+        assert url == f"https://{host}:15678/api/acp/complete"
+        assert options["ssl"].verify_mode == tls_mode
+        assert options["ssl"].check_hostname is (tls_mode == ssl.CERT_REQUIRED)
+        assert options["allow_redirects"] is False
+        assert {key: value for key, value in options["json"].items() if key != "ts"} == expected
+
+
+def test_missing_completion_acknowledgement_blocks_next_motion(monkeypatch):
+    driver = HeliosHead({"head_control_url": "ws://inex.invalid/ws"})
+    execute = AsyncMock()
+    notify = AsyncMock(side_effect=RuntimeError("Agent Core did not acknowledge the action ID"))
+    monkeypatch.setattr(driver, "execute", execute)
+    monkeypatch.setattr(head, "notify_completion", notify)
+    cancelled = threading.Event()
+    driver.run_action("head_gesture_test", [], 25, {}, cancelled)
+    notify.assert_awaited_once_with("head_gesture_test", "completed", {"state": "completed"})
+
+    assert "回执未获 Core 确认" in driver.dispatch("nod", {})["error"]
+    assert driver.dispatch("stop", {}) == {"state": "idle"}
+    execute.assert_awaited_once()

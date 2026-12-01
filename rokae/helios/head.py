@@ -1,13 +1,12 @@
 """Head-only position control via the Helios iNex HMI protocol."""
 
 import asyncio
-import json
 import math
 import os
 import ssl
 import threading
 import time
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import aiohttp
@@ -38,24 +37,36 @@ class HeadMotionCancelled(RuntimeError):
     """The operator stopped the gesture before it completed."""
 
 
-def notify_completion(action_id, status, result):
+async def notify_completion(action_id, status, result):
     core_url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
-    request = Request(
-        f"{core_url}/api/acp/complete",
-        data=json.dumps({"action_id": action_id, "status": status, "result": result,
-                         "tool": "head_gesture", "ts": time.time()}).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    # Core uses a self-signed certificate on the local deployment endpoint.
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
-    try:
-        with urlopen(request, timeout=4, context=context):
-            pass
-    except (OSError, ValueError) as exc:
-        print(f"[head_gesture] completion callback failed ({type(exc).__name__})", flush=True)
+    endpoint = urlsplit(core_url)
+    ca_file = os.environ.get("AGENT_CORE_CA_CERT") or None
+    loopback = endpoint.hostname in {"localhost", "127.0.0.1", "::1"}
+    if endpoint.scheme != "https" and not (endpoint.scheme == "http" and loopback):
+        raise RuntimeError("Agent Core completion requires HTTPS outside loopback")
+    context = ssl.create_default_context(cafile=ca_file)
+    if loopback and not ca_file:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    payload = {"action_id": action_id, "status": status, "result": result,
+               "tool": HeliosHead.PREFIX, "ts": time.time()}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as client:
+        for attempt in range(3):
+            try:
+                async with client.post(
+                    f"{core_url}/api/acp/complete", json=payload, ssl=context,
+                    allow_redirects=False,
+                ) as response:
+                    if response.status != 200:
+                        raise RuntimeError(f"Agent Core completion HTTP {response.status}")
+                    ack = await response.json()
+                if isinstance(ack, dict) and ack.get("ok") is True and ack.get("action_id") == action_id:
+                    return
+                raise RuntimeError("Agent Core did not acknowledge the action ID")
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RuntimeError):
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(0.3)
 
 
 class InexHeadSession:
@@ -199,10 +210,13 @@ class InexHeadSession:
 
 
 class HeliosHead:
+    PREFIX = "head_gesture"
+
     def __init__(self, config):
         self.url = os.environ.get("HELIOS_HEAD_CONTROL_URL") or config.get("head_control_url")
         self.lock = threading.Lock()
         self.cancelled = None
+        self.completion_failed = False
 
     def start(self):
         pass
@@ -221,7 +235,7 @@ class HeliosHead:
             "cancel": [],
         }
         return {
-            "name": "head_gesture",
+            "name": self.PREFIX,
             "type": "actuator",
             "description": "Helios 头部动作：点头、摇头、左右观察、回正和取消",
             "inputSchema": {
@@ -295,6 +309,8 @@ class HeliosHead:
             name="helios-head-gesture", daemon=True,
         )
         with self.lock:
+            if self.completion_failed:
+                return {"error": "上次动作回执未获 Core 确认，请检查 Core 连接并重启驱动"}
             if self.cancelled is not None:
                 return {"error": "Head action already running"}
             self.cancelled = cancelled
@@ -318,10 +334,16 @@ class HeliosHead:
         except Exception as exc:
             status = "error"
             result = {**result, "error": type(exc).__name__}
+        completion_failed = False
+        try:
+            asyncio.run(notify_completion(action_id, status, {"state": status, **result}))
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError, RuntimeError) as exc:
+            completion_failed = True
+            print(f"[head_gesture] completion callback failed ({type(exc).__name__})", flush=True)
         finally:
             with self.lock:
+                self.completion_failed = completion_failed
                 self.cancelled = None
-        notify_completion(action_id, status, {"state": status, **result})
 
     @staticmethod
     def build_waypoints(action, values):
