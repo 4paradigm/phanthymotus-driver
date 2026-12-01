@@ -133,10 +133,10 @@ override maps those three exact nodes. Recreate the service with updated paths
 after device re-enumeration. Use the production Dockerfile for depth support.
 The pinned offline development base predates the RealSense dependency.
 
-Open **Depth camera** → **View data stream** in the canvas. The depth card's
-`info` reports stream state and camera intrinsics when frames arrive. Check a
-stationary target at two known distances, then stop and restart the depth card
-while watching the color stream. A depth outage is reported through `info`, and
+Open **Depth camera** → **View data stream** in the canvas to use the standard
+`image/depth-zlib` renderer. The depth card's `info` reports stream state and
+camera intrinsics when frames arrive. Check a stationary target at two known
+distances, then stop and restart the depth card while watching the color stream. A depth outage is reported through `info`, and
 the shared capture supervisor retries the same configured device.
 
 ### Reuse an existing ROS 2 depth stream
