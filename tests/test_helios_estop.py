@@ -9,6 +9,7 @@ from aiohttp import web
 
 from common.vendor_runtime import DriverBundle
 from rokae.helios import estop
+from rokae.helios.device import HeliosJoints
 from rokae.helios.estop import HeliosEstop, parse_estop, parse_power
 
 
@@ -119,7 +120,6 @@ def test_estop_shared_state_url_switches_all_sources(monkeypatch):
             alternate = endpoint == "alternate"
             ws = web.WebSocketResponse()
             await ws.prepare(request)
-            connections[endpoint].add(ws)
             try:
                 message = await ws.receive_json()
                 if message["method"] == "system/uptime":
@@ -128,11 +128,16 @@ def test_estop_shared_state_url_switches_all_sources(monkeypatch):
                     }}
                 else:
                     topic, = message["params"]
+                    if topic in ("joint/state", "joint/scope"):
+                        async for _ in ws:
+                            pass
+                        return ws
                     params = {
                         "safety/estop_status": {"estop_active": alternate, "source_mask": 2 if alternate else 0},
                         "robot/system_status": {"powered_mask": 1 if alternate else 0},
                     }
                     reply = {"method": topic, "params": params[topic]}
+                connections[endpoint].add(ws)
                 await ws.send_json(reply)
                 async for _ in ws:
                     pass
@@ -149,11 +154,13 @@ def test_estop_shared_state_url_switches_all_sources(monkeypatch):
         base = f"ws://127.0.0.1:{runner.addresses[0][1]}"
         primary, alternate = f"{base}/primary", f"{base}/alternate"
         monkeypatch.setenv("HELIOS_STATE_URL", primary)
-        card = HeliosEstop({"state_url": f"{base}/unused"})
-        bundle = DriverBundle([card])
+        config = {"state_url": f"{base}/unused"}
+        card = HeliosEstop(config)
+        joints = HeliosJoints(config, on_state_url_change=card.configure_state_url)
+        bundle = DriverBundle([joints, card])
 
-        async def dispatch(action, **args):
-            return await asyncio.to_thread(bundle.dispatch, "estop", {"action": action, **args})
+        async def dispatch(action, *, tool_name="estop", **args):
+            return await asyncio.to_thread(bundle.dispatch, tool_name, {"action": action, **args})
 
         async def expect_source(endpoint, other, enabled, uptime):
             async def check():
@@ -169,25 +176,30 @@ def test_estop_shared_state_url_switches_all_sources(monkeypatch):
             await asyncio.wait_for(check(), 3)
 
         try:
-            field = bundle.get_all_tools()[0]["configSchema"]["properties"]["state_url"]
+            tools = {tool["name"]: tool for tool in bundle.get_all_tools()}
+            assert "configSchema" not in tools["estop"]
+            field = tools["joints"]["configSchema"]["properties"]["state_url"]
             assert field["scope"] == "shared" and field["x-sensitive"] is True
             await dispatch("start")
             await expect_source("primary", "alternate", False, 120)
 
             for invalid in ("https://localhost/invalid", 1):
                 with pytest.raises(ValueError, match="state_url"):
-                    await dispatch("config", state_url=invalid)
+                    await dispatch("config", tool_name="joints", state_url=invalid)
+            assert joints.client.url == joints.scope_client.url == primary
             await expect_source("primary", "alternate", False, 120)
 
-            assert (await dispatch("config", state_url=alternate))["state"] == "configured"
+            assert (await dispatch("config", tool_name="joints", state_url=alternate))["state"] == "configured"
+            assert joints.client.url == joints.scope_client.url == alternate
             await expect_source("alternate", "primary", True, 220)
             active = connections["alternate"].copy()
-            await dispatch("config", state_url=alternate)
+            await dispatch("config", tool_name="joints", state_url=alternate)
             await dispatch("config")
             assert connections["alternate"] == active
 
             await dispatch("stop")
-            await dispatch("config", state_url="default")
+            await dispatch("config", tool_name="joints", state_url="default")
+            assert joints.client.url == joints.scope_client.url == primary
             assert card.payload()["state"] == "idle"
             await dispatch("start")
             await expect_source("primary", "alternate", False, 120)
@@ -196,7 +208,7 @@ def test_estop_shared_state_url_switches_all_sources(monkeypatch):
             await dispatch("start", state_url=alternate)
             await expect_source("alternate", "primary", True, 220)
         finally:
-            await asyncio.to_thread(card.stop)
+            await asyncio.to_thread(bundle.stop_all)
             await runner.cleanup()
 
     asyncio.run(scenario())

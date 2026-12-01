@@ -108,35 +108,31 @@ class HeliosEstop:
             reconnect_delay_s=self._config.get("reconnect_delay_s", 1),
         )
 
-    def _configure_url(self, value):
+    def configure_state_url(self, value):
         if not isinstance(value, str):
             raise ValueError("state_url must be a string")
         value = value.strip()
         url = validate_url(self._default_url if value in ("", "default") else value)
-        if url == self._state_url:
-            return
-        replacements = self._new_clients(url)
-        for client in self._clients:
-            client.stop()
-        self._clients = replacements
-        self._state_url = url
-        if self._running:
+        with self._lock:
+            if url == self._state_url:
+                return
+            replacements = self._new_clients(url)
             for client in self._clients:
-                client.start()
-            self._publish(force=True)
+                client.stop()
+            self._clients = replacements
+            self._state_url = url
+            if self._running:
+                for client in self._clients:
+                    client.start()
+                self._publish(force=True)
 
     def get_tools(self):
-        sensor = tool(
+        return [tool(
             "estop", "sensor",
             "只读报告 iNex 硬件急停、软件急停和上身关节上电状态。"
             "work_time 为 iNex 控制服务连续运行时间（秒）。无有效数据时对应字段为 null。",
             topic_out=self._topics,
-        )
-        sensor["configSchema"] = {"type": "object", "properties": {
-            "state_url": {"type": "string", "scope": "shared", "x-sensitive": True,
-                          "description": "原厂 iNex 状态 WebSocket 地址（输入 default 恢复部署配置）"},
-        }}
-        return [sensor]
+        )]
 
     def start(self):
         with self._lock:
@@ -212,7 +208,7 @@ class HeliosEstop:
         if action in ("start", "config"):
             with self._lock:
                 if "state_url" in args:
-                    self._configure_url(args["state_url"])
+                    self.configure_state_url(args["state_url"])
                 if action == "start":
                     self.start()
             return {"state": "running" if action == "start" else "configured", "topic_out": self._topics}

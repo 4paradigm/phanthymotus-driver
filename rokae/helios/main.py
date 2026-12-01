@@ -28,10 +28,11 @@ def main():
     executor = SingleThreadedExecutor(context=context)
     ros2 = SimpleNamespace(ctx_core=context, executor_core=executor)
     namespace = resolve_namespace(config)
-    plugins = [HeliosJoints(config, namespace, ros2),
+    estop = HeliosEstop(config, namespace, ros2)
+    plugins = [HeliosJoints(config, namespace, ros2, on_state_url_change=estop.configure_state_url),
                HeliosBattery(config, namespace, ros2),
                HeliosCamera(config, namespace, ros2),
-               HeliosEstop(config, namespace, ros2)]
+               estop]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))
