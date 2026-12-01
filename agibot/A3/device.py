@@ -721,8 +721,14 @@ class A3Nodes:
         self.camera_frame_sizes = {}
         # Native size of each raw frame when this process sees it (local mode).
         self.camera_source_sizes = {}
+        # Dynamically managed camera subscriptions: specs registered for every
+        # configured camera, live ROS subscriptions held only while active.
+        self._camera_sub_lock = threading.RLock()
+        self._camera_sub_specs = {}
+        self._camera_subs = {}
+        defer_cameras = bool(config.get("plugins", {}).get("multi_camera", {}).get("enabled", False))
         # Active camera stream names when gated by multi_camera (None = all active).
-        self._active_camera_streams = None
+        self._active_camera_streams = set() if defer_cameras else None
         self._stream_errors = {}
         self.clock = getattr(self.robot, 'get_clock', lambda: _FakeClock())()
         self._pb_topic = ''
@@ -838,11 +844,25 @@ class A3Nodes:
             elif self._jazzy_relay and key.startswith("camera_"):
                 msg_type = self._CompressedImage
                 robot_topic = _core_topic(namespace, key)
-            try:
-                subscription_node.create_subscription(msg_type, robot_topic, callback, qos or sensor_qos, **kwargs)
-            except TypeError:
-                # Test doubles and old rclpy releases may not expose callback_group.
-                subscription_node.create_subscription(msg_type, robot_topic, callback, qos or sensor_qos)
+            sub_qos = qos or sensor_qos
+            if key.startswith("camera_"):
+                stream_name = key[len("camera_"):]
+                self._camera_sub_specs[stream_name] = (
+                    subscription_node, msg_type, robot_topic, callback, sub_qos, kwargs
+                )
+                if not defer_cameras:
+                    try:
+                        sub = subscription_node.create_subscription(msg_type, robot_topic, callback, sub_qos, **kwargs)
+                    except TypeError:
+                        # Test doubles and old rclpy releases may not expose callback_group.
+                        sub = subscription_node.create_subscription(msg_type, robot_topic, callback, sub_qos)
+                    self._camera_subs[stream_name] = (subscription_node, sub)
+            else:
+                try:
+                    subscription_node.create_subscription(msg_type, robot_topic, callback, sub_qos, **kwargs)
+                except TypeError:
+                    # Test doubles and old rclpy releases may not expose callback_group.
+                    subscription_node.create_subscription(msg_type, robot_topic, callback, sub_qos)
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
 
         self._encode_and_publish = self._encode_and_publish_frame
@@ -1235,8 +1255,25 @@ class A3Nodes:
         return self.camera_source_sizes.get(key)
 
     def set_active_camera_streams(self, stream_names):
-        """Gate camera encoding/publishing to `stream_names` (None = all active)."""
-        self._active_camera_streams = None if stream_names is None else set(stream_names)
+        """Reconcile live camera subscriptions with `stream_names` (None = all)."""
+        with self._camera_sub_lock:
+            self._active_camera_streams = None if stream_names is None else set(stream_names)
+            wanted = (set(self._camera_sub_specs) if stream_names is None
+                      else set(stream_names) & set(self._camera_sub_specs))
+            for name in sorted(set(self._camera_subs) - wanted):
+                sub_node, sub = self._camera_subs.pop(name)
+                if hasattr(sub_node, "destroy_subscription"):
+                    try:
+                        sub_node.destroy_subscription(sub)
+                    except Exception as exc:
+                        print(f"[media] failed to destroy camera subscription key=camera_{name}: {exc}", flush=True)
+            for name in sorted(wanted - set(self._camera_subs)):
+                sub_node, msg_type, robot_topic, callback, sub_qos, kwargs = self._camera_sub_specs[name]
+                try:
+                    sub = sub_node.create_subscription(msg_type, robot_topic, callback, sub_qos, **kwargs)
+                except TypeError:
+                    sub = sub_node.create_subscription(msg_type, robot_topic, callback, sub_qos)
+                self._camera_subs[name] = (sub_node, sub)
 
     def is_camera_stream_active(self, key):
         """Return whether `key` (e.g. `camera_head_left_fisheye`) should encode/publish."""
@@ -1754,6 +1791,7 @@ class A3Nodes:
         return ET.tostring(root, encoding="unicode")
 
     def close(self):
+        self.set_active_camera_streams(set())
         self.robot.destroy_node()
         self.core.destroy_node()
         if self.core_bridge is not None:
@@ -2242,10 +2280,10 @@ class MultiCameraPlugin:
     """`multi_camera`: one multi-instance card for every A3 camera stream.
 
     Each canvas card is one instance and picks one stream in its settings
-    (`stream`, instance scope). The card publishes nothing itself. The relay or
-    the local encoder already publishes every configured stream on
-    `/<ns>/camera_<stream>`, so an instance only maps its card id to that topic
-    and declares the stream's `camera_info`.
+    (`stream`, instance scope). Starting an instance creates and activates the
+    selected stream's capture subscription (local mirror and, in relay mode,
+    the host relay's raw subscription); stopping tears it down so idle cards
+    consume no raw image DDS/CPU bandwidth.
 
     Two running instances may not hold the same stream: the topic is fixed per
     stream, so both cards would claim the same publisher. A stopped instance

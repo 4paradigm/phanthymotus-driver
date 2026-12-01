@@ -64,10 +64,10 @@ _default_active = {item.strip() for item in os.environ.get(
 def _active_streams():
     """Return the camera streams currently enabled via the control file.
 
-    Raw DDS subscriptions stay process-lifetime (never torn down on stop), while
-    encoding and publishing only run for streams listed in `_control_file`.
-    An empty control file means no camera card is running. Before the driver
-    creates the file, fall back to `A3_RELAY_ACTIVE_STREAMS` (default empty).
+    Raw DDS subscriptions are created only for active streams and destroyed when
+    their last card stops. An empty control file means no camera card is
+    running. Before the driver creates the file, fall back to
+    `A3_RELAY_ACTIVE_STREAMS` (default empty).
     """
     try:
         with open(_control_file, encoding="utf-8") as handle:
@@ -75,6 +75,21 @@ def _active_streams():
         return requested & set(CAMERAS)
     except OSError:
         return _default_active & set(CAMERAS)
+
+
+def _sync_camera_subscriptions(node, subscriptions, wanted, make_subscription):
+    """Reconcile active raw ROS subscriptions with `wanted` stream keys."""
+    target = set(wanted) & set(CAMERAS)
+    for key in sorted(set(subscriptions) - target):
+        sub = subscriptions.pop(key)
+        try:
+            node.destroy_subscription(sub)
+        except Exception as exc:
+            print(f"[relay] failed to destroy subscription key={key}: {exc}", flush=True)
+        print(f"[relay] raw subscription stopped key={key}", flush=True)
+    for key in sorted(target - set(subscriptions)):
+        subscriptions[key] = make_subscription(key)
+        print(f"[relay] raw subscription enabled key={key}", flush=True)
 
 
 # README_dev § Depth Rendering: image/depth-zlib is a fixed 640x480 uint16
@@ -338,39 +353,38 @@ def _media_all():
 
     worker_count = 3
 
+    def _make_subscription(key):
+        topic = CAMERAS[key]
+        def push(msg, stream_key=key):
+            try:
+                received[stream_key] += 1
+                if received[stream_key] == 1 or received[stream_key] % 300 == 0:
+                    print(f"[relay] input received key={stream_key} count={received[stream_key]}", flush=True)
+                    width = int(getattr(msg, "width", 0) or 0)
+                    height = int(getattr(msg, "height", 0) or 0)
+                    if width > 0 and height > 0:
+                        _record_source_size(stream_key, width, height)
+                with wake:
+                    if stream_key in active_state["keys"]:
+                        pending[stream_key] = msg
+                        wake.notify()
+            except Exception as exc:
+                log_frame_failure(stream_key, exc)
+        return node.create_subscription(Image, topic, push, qos, callback_group=group)
+
     def sync_subscriptions(active):
-        """Create the ten raw subscriptions once and keep them alive."""
+        """Create subscriptions for active streams and destroy them when stopped."""
         with subscriptions_lock:
-            wanted = set(active)
-            for key in wanted - set(subscriptions):
-                topic = CAMERAS[key]
-                pub = publishers[key]
-                def push(msg, stream_key=key):
-                    try:
-                        received[stream_key] += 1
-                        if received[stream_key] == 1 or received[stream_key] % 300 == 0:
-                            print(f"[relay] input received key={stream_key} count={received[stream_key]}", flush=True)
-                            width = int(getattr(msg, "width", 0) or 0)
-                            height = int(getattr(msg, "height", 0) or 0)
-                            if width > 0 and height > 0:
-                                _record_source_size(stream_key, width, height)
-                        with wake:
-                            if stream_key in active_state["keys"]:
-                                pending[stream_key] = msg
-                                wake.notify()
-                    except Exception as exc:
-                        log_frame_failure(stream_key, exc)
-                subscriptions[key] = node.create_subscription(Image, topic, push, qos,
-                                                               callback_group=group)
-                print(f"[relay] raw subscription enabled key={key}", flush=True)
+            _sync_camera_subscriptions(node, subscriptions, active, _make_subscription)
 
     def worker(worker_index):
         keys = [key for index, key in enumerate(CAMERAS) if index % worker_count == worker_index]
         while rclpy.ok():
+            sync_target = None
+            msg = None
+            stream_key = None
             with wake:
-                msg = None
-                stream_key = None
-                while msg is None and rclpy.ok():
+                while msg is None and sync_target is None and rclpy.ok():
                     now = time.monotonic()
                     if now - active_state["checked"] >= 0.25:
                         # The control file is intentionally polled at low rate;
@@ -381,6 +395,8 @@ def _media_all():
                         active_state["checked"] = now
                         for inactive in set(CAMERAS) - current:
                             pending[inactive] = None
+                        sync_target = current
+                        break
                     for key in keys:
                         if key in active_state["keys"] and pending[key] is not None and now - last_emit[key] >= min_interval:
                             stream_key, msg = key, pending[key]
@@ -388,6 +404,9 @@ def _media_all():
                             break
                     if msg is None:
                         wake.wait(timeout=0.02)
+            if sync_target is not None:
+                sync_subscriptions(sync_target)
+                continue
             if msg is None or stream_key is None:
                 continue
             try:
@@ -395,7 +414,7 @@ def _media_all():
                 output = _encode_image(msg, stream_key)
                 if output is not None:
                     emitted[stream_key] += 1
-                    if emitted[stream_key] == 1 or emitted[stream_key] % 30 == 0:
+                    if emitted[stream_key] == 1 or emitted[stream_key] % 300 == 0:
                         print(f"[relay] frame encoded key={stream_key} count={emitted[stream_key]} "
                               f"bytes={len(output.data)}", flush=True)
                     # rclpy publishers are safe to call from worker threads;
@@ -403,7 +422,7 @@ def _media_all():
                     # the host Jazzy executor, which previously produced a
                     # first frame followed by a stalled output stream.
                     publishers[stream_key].publish(output)
-                    if emitted[stream_key] == 1 or emitted[stream_key] % 30 == 0:
+                    if emitted[stream_key] == 1 or emitted[stream_key] % 300 == 0:
                         print(f"[relay] output published key={stream_key} count={emitted[stream_key]} "
                               f"bytes={len(output.data)}", flush=True)
             except Exception as exc:
@@ -415,7 +434,7 @@ def _media_all():
         pub = node.create_publisher(CompressedImage, output_topic, qos)
         publishers[key] = pub
         print(f"[relay] Jazzy input available key={key} topic={output_topic} domain=232", flush=True)
-    sync_subscriptions(CAMERAS)
+    sync_subscriptions(active_state["keys"])
     for worker_index in range(worker_count):
         threading.Thread(target=worker, args=(worker_index,), daemon=True,
                          name=f"a3-camera-encoder-{worker_index}").start()

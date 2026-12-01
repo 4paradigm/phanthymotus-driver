@@ -74,6 +74,7 @@ class FakeNode:
         self.context = context
         self.publishers = {}
         self.subscriptions = []
+        self.destroyed_subscriptions = []
         self.timers = []
 
     def create_publisher(self, msg_type, topic, qos):
@@ -82,8 +83,18 @@ class FakeNode:
         return pub
 
     def create_subscription(self, msg_type, topic, callback, qos, callback_group=None):
-        self.subscriptions.append((topic, callback))
-        return object()
+        entry = (topic, callback)
+        handle = types.SimpleNamespace(topic=topic, callback=callback, _entry=entry)
+        self.subscriptions.append(entry)
+        return handle
+
+    def destroy_subscription(self, subscription):
+        entry = getattr(subscription, "_entry", None)
+        if entry in self.subscriptions:
+            self.subscriptions.remove(entry)
+            self.destroyed_subscriptions.append(entry[0])
+            return True
+        return False
 
     def create_timer(self, period, callback):
         timer = types.SimpleNamespace(period=period, callback=callback)
@@ -495,11 +506,15 @@ class ToolInventoryTests(unittest.TestCase):
                 patch.object(sys.modules["rclpy"], "executors", executors, create=True):
             plugins, _ = build_bundle_plugins(config)
             nodes = next(iter(plugins.values())).nodes
+            self.assertNotIn("/test_ns/camera_head_left_fisheye", {t for t, _ in nodes.media_robot.subscriptions})
+            nodes.set_active_camera_streams({"head_left_fisheye"})
 
         media_topics = {topic for topic, _ in nodes.media_robot.subscriptions}
         robot_topics = {topic for topic, _ in nodes.robot.subscriptions}
         self.assertIn("/test_ns/camera_head_left_fisheye", media_topics)
         self.assertNotIn("/test_ns/camera_head_left_fisheye", robot_topics)
+        nodes.set_active_camera_streams(set())
+        self.assertNotIn("/test_ns/camera_head_left_fisheye", {t for t, _ in nodes.media_robot.subscriptions})
 
     def test_camera_rgb_stream_reencodes_to_jpeg_when_cv2_available(self):
         config = json.loads(json.dumps(BASE_CONFIG))
@@ -601,6 +616,7 @@ class ToolInventoryTests(unittest.TestCase):
         config["plugins"] = FULL_PLUGINS
         plugins, _ = build_bundle_plugins(config)
         nodes = next(iter(plugins.values())).nodes
+        nodes.set_active_camera_streams({"head_left_fisheye"})
         subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
         rgb_pub = nodes.core.publishers[f"/{nodes.namespace}/camera_head_left_fisheye"]
 
@@ -3023,22 +3039,31 @@ class MultiCameraTests(unittest.TestCase):
 
         raw = FakeMsg()
         raw.height, raw.width, raw.encoding, raw.data = 4, 6, "rgb8", bytes(4 * 6 * 3)
+        nodes.set_active_camera_streams({"head_rear_fisheye"})
         subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
         subs["/hal/head_rear_fisheye_camera/rgb"](raw)
         self.assertEqual(nodes.camera_frame_sizes["camera_head_rear_fisheye"], (6, 4))
         self.assertEqual(nodes.camera_source_size("camera_head_rear_fisheye"), (6, 4))
 
     def test_lifecycle_controls_stream_activation_and_deactivation(self):
-        """Starting an instance activates its stream; stopping the last one deactivates it."""
+        """Starting an instance creates its raw subscription; stopping destroys it."""
         from agibot.A3 import jazzy_relay
         nodes = self.card.nodes
         control_file = Path(self._temp.name) / "a3-relay" / "active_streams"
+        left_topic = "/hal/head_left_fisheye_camera/rgb"
+        depth_topic = "/hal/chest_front_d457_camera/depth"
 
-        # Before any instance starts, no camera stream is active.
-        self.assertFalse(nodes.is_camera_stream_active("camera_head_left_fisheye"))
-        self.assertFalse(nodes.is_camera_stream_active("camera_chest_front_d457_depth"))
+        def subscribed_topics():
+            return {topic for topic, _ in nodes.robot.subscriptions}
 
-        # Relay-mode frame dropped while inactive, published once started, dropped again on stop.
+        # Before any instance starts, no raw camera subscriptions exist.
+        self.assertEqual(nodes._camera_subs, {})
+        self.assertNotIn(left_topic, subscribed_topics())
+        self.assertNotIn(depth_topic, subscribed_topics())
+
+        # Exercise both local node subscription lifecycle and host relay sync.
+        relay_node = FakeNode("fake_relay")
+        relay_subs = {}
         previous_relay = nodes._jazzy_relay
         try:
             nodes._jazzy_relay = True
@@ -3047,50 +3072,74 @@ class MultiCameraTests(unittest.TestCase):
                 self._configure("card-a", "head_left_fisheye")
                 self._configure("card-b", "chest_front_d457_depth")
 
-                # Configuring alone does not activate streams.
-                self.assertFalse(nodes.is_camera_stream_active("camera_head_left_fisheye"))
+                # Configuring alone does not subscribe to any camera stream.
+                self.assertEqual(nodes._camera_subs, {})
+                self.assertNotIn(left_topic, subscribed_topics())
 
-                # Start card-a -> activates only head_left_fisheye.
+                # Start card-a -> creates subscription only for head_left_fisheye.
                 self.card.dispatch("start", {"instance_id": "card-a", "_tool_name": "multi_camera"})
-                self.assertTrue(nodes.is_camera_stream_active("camera_head_left_fisheye"))
-                self.assertFalse(nodes.is_camera_stream_active("camera_chest_front_d457_depth"))
+                self.assertEqual(set(nodes._camera_subs), {"head_left_fisheye"})
+                self.assertIn(left_topic, subscribed_topics())
+                self.assertNotIn(depth_topic, subscribed_topics())
                 self.assertEqual(jazzy_relay._active_streams(), {"head_left_fisheye"})
+                jazzy_relay._sync_camera_subscriptions(
+                    relay_node, relay_subs, jazzy_relay._active_streams(),
+                    lambda k: relay_node.create_subscription(object, jazzy_relay.CAMERAS[k], lambda _m: None, 1),
+                )
+                self.assertEqual(set(relay_subs), {"head_left_fisheye"})
+                self.assertEqual({t for t, _ in relay_node.subscriptions}, {left_topic})
 
-                # Start card-b -> both streams active.
+                # Start card-b -> both streams subscribed.
                 self.card.dispatch("start", {"instance_id": "card-b", "_tool_name": "multi_camera"})
+                self.assertEqual(set(nodes._camera_subs), {"head_left_fisheye", "chest_front_d457_depth"})
+                self.assertIn(depth_topic, subscribed_topics())
                 self.assertEqual(
                     jazzy_relay._active_streams(),
                     {"head_left_fisheye", "chest_front_d457_depth"},
                 )
+                jazzy_relay._sync_camera_subscriptions(
+                    relay_node, relay_subs, jazzy_relay._active_streams(),
+                    lambda k: relay_node.create_subscription(object, jazzy_relay.CAMERAS[k], lambda _m: None, 1),
+                )
+                self.assertEqual({t for t, _ in relay_node.subscriptions}, {left_topic, depth_topic})
 
-                # Stop card-a -> head_left_fisheye deactivated, card-b stays active.
+                # Stop card-a -> destroys head_left_fisheye subscription, keeps card-b.
                 self.card.dispatch("stop", {"instance_id": "card-a", "_tool_name": "multi_camera"})
-                self.assertFalse(nodes.is_camera_stream_active("camera_head_left_fisheye"))
-                self.assertTrue(nodes.is_camera_stream_active("camera_chest_front_d457_depth"))
+                self.assertEqual(set(nodes._camera_subs), {"chest_front_d457_depth"})
+                self.assertNotIn(left_topic, subscribed_topics())
+                self.assertIn(left_topic, nodes.robot.destroyed_subscriptions)
+                self.assertIn(depth_topic, subscribed_topics())
                 self.assertEqual(jazzy_relay._active_streams(), {"chest_front_d457_depth"})
+                jazzy_relay._sync_camera_subscriptions(
+                    relay_node, relay_subs, jazzy_relay._active_streams(),
+                    lambda k: relay_node.create_subscription(object, jazzy_relay.CAMERAS[k], lambda _m: None, 1),
+                )
+                self.assertEqual(set(relay_subs), {"chest_front_d457_depth"})
+                self.assertEqual({t for t, _ in relay_node.subscriptions}, {depth_topic})
+                self.assertIn(left_topic, relay_node.destroyed_subscriptions)
 
-                # Stop last active instance -> all streams deactivated.
+                # Stop last active instance -> destroys all camera subscriptions.
                 self.card.dispatch("stop", {"instance_id": "card-b", "_tool_name": "multi_camera"})
-                self.assertFalse(nodes.is_camera_stream_active("camera_chest_front_d457_depth"))
+                self.assertEqual(nodes._camera_subs, {})
+                self.assertNotIn(depth_topic, subscribed_topics())
+                self.assertIn(depth_topic, nodes.robot.destroyed_subscriptions)
                 self.assertEqual(jazzy_relay._active_streams(), set())
+                jazzy_relay._sync_camera_subscriptions(
+                    relay_node, relay_subs, jazzy_relay._active_streams(),
+                    lambda k: relay_node.create_subscription(object, jazzy_relay.CAMERAS[k], lambda _m: None, 1),
+                )
+                self.assertEqual(relay_subs, {})
+                self.assertEqual(relay_node.subscriptions, [])
 
-                # Re-start card-a, then driver-level stop() clears all.
+                # Re-start card-a, then driver-level stop() tears everything down.
                 self.card.dispatch("start", {"instance_id": "card-a", "_tool_name": "multi_camera"})
-                self.assertEqual(jazzy_relay._active_streams(), {"head_left_fisheye"})
+                self.assertIn(left_topic, subscribed_topics())
                 self.card.stop()
-                self.assertFalse(nodes.is_camera_stream_active("camera_head_left_fisheye"))
+                self.assertEqual(nodes._camera_subs, {})
+                self.assertNotIn(left_topic, subscribed_topics())
                 self.assertEqual(jazzy_relay._active_streams(), set())
         finally:
             nodes._jazzy_relay = previous_relay
-
-        # Local callback skips publishing when inactive and publishes when active.
-        subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
-        rgb_pub = nodes.core.publishers[f"/{nodes.namespace}/camera_head_left_fisheye"]
-        rgb_pub.published.clear()
-        raw = FakeMsg()
-        raw.height, raw.width, raw.encoding, raw.data = 4, 6, "rgb8", bytes(4 * 6 * 3)
-        subs["/hal/head_left_fisheye_camera/rgb"](raw)
-        self.assertEqual(rgb_pub.published, [], "inactive stream must not encode or publish")
 
     def test_relay_mode_reads_native_size_from_relay_file(self):
         nodes = self.card.nodes
