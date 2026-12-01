@@ -1,1 +1,1 @@
-"""ROKAE Helios-2.1 read-only Motus driver."""
+"""ROKAE Helios-2.1 Motus driver for telemetry, arm teaching and playback."""

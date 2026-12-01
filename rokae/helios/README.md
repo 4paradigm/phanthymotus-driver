@@ -96,7 +96,9 @@ python scripts/check_service_yml.py rokae/helios
 
 选择 `left` 或 `right`。关节角、软限位、预览和圆滑过渡均以度表示；回放速度按原厂最大速度的百分比设置。点位和有序序列按手臂分别保存在持久卷 `/var/lib/helios-teach`。
 
-1. 操作者在原厂 HMI 准备并上电选定手臂。使用 `begin_drag` 开启该臂的拖动模式；扶持手臂到所需位置，用 `record_point` 逐个记录命名点。读出状态 `dragging` 后开始手动摆位。`end_drag` 恢复关节位置模式。
+画布上的 `begin_drag` 和 `play` 都有默认值为 `false` 的 `confirm` 字段。确认所选手臂及本次动作后选择 `true` 再执行；MCP 调用传 JSON 布尔值 `true`。`end_drag` 和 `stop_motion` 可直接执行。
+
+1. 操作者在原厂 HMI 准备并上电选定手臂。`begin_drag` 返回 `dragging` 表示 iNex 已接受该臂的自由拖动档。按本机末端配置的示教步骤摆位，停稳后用 `record_point` 逐个记录命名点。`end_drag` 恢复关节位置模式。
 2. `list` 列出该臂的点位和序列。`save_sequence` 的 `point_names` 接受有序 JSON 点名数组，例如 `["取件","展示","取件"]`；同名序列按新顺序保存。
 3. `preview` 接受 `kind=point` 或 `sequence` 及名称，返回实测七轴角度、各目标对当前角度的差值，以及每轴剩余软限位。点位仍被序列引用时，先编辑或删除相应序列，再删除点位。
 4. `play` 回放一个点或整条序列一次。默认速度 5%，中间点默认逐点到位；设置 `blend_deg` 可开启中间点圆滑过渡，末点过渡为零。`status` 给出回放状态，`stop_motion` 中止当前操作。回放终态通过 ACP 回传，完成以选定臂规划器和反馈位置核对。

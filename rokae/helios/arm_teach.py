@@ -21,12 +21,12 @@ from .teach_store import TeachStore, label
 ACTIONS = {
     "status": ([], "查看拖动、回放进度和最近一次结果"),
     "list": (["side"], "列出选定手臂的点位和序列"),
-    "begin_drag": (["side"], "将已上电且静止的选定手臂切入手动拖动"),
+    "begin_drag": (["side", "confirm"], "将已上电且静止的选定手臂切入手动拖动"),
     "end_drag": ([], "结束本卡开启的拖动，恢复关节位置模式"),
     "record_point": (["side", "name"], "记录选定手臂当前实测七轴位置"),
     "save_sequence": (["side", "name", "point_names"], "按给定点名顺序保存序列，同名序列更新"),
     "preview": (["side", "kind", "name"], "查看各点七轴目标、相对当前角度差和软限位余量"),
-    "play": (["side", "kind", "name", "speed_pct", "blend_deg"], "一次回放一个点或整个序列"),
+    "play": (["side", "kind", "name", "speed_pct", "blend_deg", "confirm"], "一次回放一个点或整个序列"),
     "stop_motion": ([], "停止本卡的回放或结束本卡的拖动"),
     "delete": (["side", "kind", "name"], "删除点位或序列"),
 }
@@ -38,17 +38,29 @@ def number(value, minimum, maximum, key):
     return float(value)
 
 
+def core_tls_context(endpoint):
+    core = urlsplit(endpoint)
+    if core.scheme != "https" or not core.hostname:
+        raise ValueError("AGENT_CORE_URL 必须是 HTTPS 地址")
+    cert = os.environ.get("AGENT_CORE_CA_CERT", "/opt/helios-core-cert.pem")
+    context = ssl.create_default_context(cafile=cert)
+    if core.hostname in ("localhost", "127.0.0.1", "::1"):
+        # The mounted Core certificate has CN=phanthy-motus and no loopback SAN.
+        context.check_hostname = False
+    return context
+
+
 async def notify_core(result, endpoint, context):
-    host = urlsplit(endpoint).hostname
-    tls_name = "phanthy-motus" if host in ("localhost", "127.0.0.1", "::1") else host
     payload = {"tool": "arm_teach", "action_id": result["action_id"], "status": result["state"],
                "result": result, "ts": time.time()}
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as client:
         for attempt in range(3):
             try:
                 async with client.post(endpoint + "/api/acp/complete", json=payload, ssl=context,
-                                       server_hostname=tls_name) as reply:
+                                       allow_redirects=False) as reply:
                     reply.raise_for_status()
+                    if 300 <= reply.status < 400:
+                        raise RuntimeError(f"ACP 回调地址返回重定向 HTTP {reply.status}")
                     return
             except (aiohttp.ClientError, asyncio.TimeoutError):
                 if attempt == 2:
@@ -72,6 +84,8 @@ class ArmTeach:
     def get_tool(self):
         props = {
             "side": {"type": "string", "enum": ["left", "right"], "description": "选择单臂"},
+            "confirm": {"type": "boolean", "enum": [False, True], "default": False,
+                        "description": "确认本次进入单臂拖动或开始回放"},
             "kind": {"type": "string", "enum": ["point", "sequence"], "default": "point"},
             "name": {"type": "string", "description": "点位或序列名称"},
             "point_names": {"type": "string", "description": "有序点名 JSON 数组，如 [\"P1\",\"P2\",\"P1\"]"},
@@ -121,8 +135,7 @@ class ArmTeach:
         callback = self.completion
         if operation == "play" and callback is None:
             endpoint = os.environ.get("AGENT_CORE_URL", "https://127.0.0.1:15678").rstrip("/")
-            cert = os.environ.get("AGENT_CORE_CA_CERT", "/opt/helios-core-cert.pem")
-            context = ssl.create_default_context(cafile=cert)
+            context = core_tls_context(endpoint)
             async def callback(result):
                 await notify_core(result, endpoint, context)
         ready = threading.Event()
@@ -237,6 +250,8 @@ class ArmTeach:
             return self.end(drag_only=action == "end_drag")
         if action not in ACTIONS:
             raise ValueError(f"未知示教动作 {action}")
+        if action in ("begin_drag", "play") and args.get("confirm") is not True:
+            raise ValueError(f"{action} 需要显式确认 confirm=true")
         side = args.get("side")
         if side not in PART:
             raise ValueError("请选择 left 或 right")

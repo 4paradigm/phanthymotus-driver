@@ -1,12 +1,17 @@
 import asyncio
 from contextlib import asynccontextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import math
-from threading import Event
+import ssl
+import subprocess
+from threading import Event, Thread
 
+import aiohttp
 import pytest
 
 from common.vendor_runtime import DriverBundle
-from rokae.helios.arm_teach import ArmTeach
+from rokae.helios.arm_teach import ArmTeach, core_tls_context, notify_core
 from rokae.helios.teach_inex import ESTOP, JOINT, PLAN, SYSTEM, TeachSession
 
 
@@ -129,7 +134,7 @@ def test_schema_and_library(rig):
 
 def test_drag_keeps_single_arm_and_can_record(rig):
     robot, _, call, _, _, _ = rig
-    assert call("begin_drag", side="right")["state"] == "dragging"
+    assert call("begin_drag", side="right", confirm=True)["state"] == "dragging"
     with pytest.raises(ValueError):
         call("record_point", name="wrong")
     call("record_point", side="right", name="R1")
@@ -146,7 +151,7 @@ def test_sequence_play_and_acp(rig, blend):
     call("record_point", name="B")
     robot.angles["left"] = [0] * 7
     call("save_sequence", name="AB", point_names=["A","B"])
-    accepted = call("play", kind="sequence", name="AB", blend_deg=blend)
+    accepted = call("play", confirm=True, kind="sequence", name="AB", blend_deg=blend)
     assert robot.started.wait(2)
     assert [w["blend_deg"] for w in robot.track["waypoints"]] == [blend,0]
     assert robot.track["part"] == 1 and robot.track["speed_scale"] == 0.05
@@ -165,10 +170,10 @@ def test_stop_active_native_path(rig):
     robot, _, call, _, completed, results = rig
     call("record_point", name="P")
     robot.angles["left"] = [0]*7
-    call("play", name="P")
+    call("play", confirm=True, name="P")
     assert robot.started.wait(2)
     with pytest.raises(RuntimeError):
-        call("begin_drag", side="right")
+        call("begin_drag", side="right", confirm=True)
     assert call("stop_motion")["state"] == "cancelled"
     assert not robot.running and completed.wait(2)
     assert results[0]["state"] == "cancelled"
@@ -187,7 +192,7 @@ def test_declined_motion(rig, failure):
         robot.limits = 0
     else:
         robot.reject_start = True
-    call("play", name="P")
+    call("play", confirm=True, name="P")
     assert completed.wait(2) and results[0]["state"] == "error"
     assert not robot.started.is_set()
     assert not any("power_on" in m for m,p in robot.calls)
@@ -198,7 +203,7 @@ def test_declined_motion(rig, failure):
 def test_exactly_current_point_finishes_without_starting_path(rig):
     robot, _, call, _, completed, results = rig
     call("record_point", name="here")
-    call("play", name="here")
+    call("play", confirm=True, name="here")
     assert completed.wait(2)
     assert results[0]["already_at_target"] and not robot.started.is_set()
     assert not any(m == "robot/set_motion_profile" for m, _ in robot.calls)
@@ -211,7 +216,7 @@ def test_drag_timeout_does_not_fail_the_next_project_start(rig):
         raise TimeoutError("iNex timed out")
 
     plugin.connect = offline
-    failure = call("begin_drag")
+    failure = call("begin_drag", confirm=True)
     assert failure["state"] == "error" and failure["message"] == "iNex timed out"
     assert call("start") == {"state": "ready"}
     assert call("config") == {"state": "configured"}
@@ -223,7 +228,80 @@ def test_drag_timeout_does_not_fail_the_next_project_start(rig):
 
 def test_start_during_drag_preserves_the_session(rig):
     robot, _, call, _, _, _ = rig
-    assert call("begin_drag", side="right")["state"] == "dragging"
+    assert call("begin_drag", side="right", confirm=True)["state"] == "dragging"
     assert call("start") == {"state": "ready"}
     assert call("status")["side"] == "right" and robot.drag
     assert call("end_drag")["state"] == "drag_ended"
+
+
+@pytest.mark.parametrize("action", ["begin_drag", "play"])
+def test_motion_requires_literal_confirmation(rig, action):
+    robot, plugin, call, _, completed, _ = rig
+    for arguments in ({}, {"confirm": False}, {"confirm": None}, {"confirm": "true"}, {"confirm": 1}):
+        with pytest.raises(ValueError, match="confirm"):
+            call(action, name="P", **arguments)
+    assert robot.calls == [] and plugin.thread is None and not completed.is_set()
+
+
+def test_canvas_confirmation_contract(rig):
+    _, plugin, _, _, _, _ = rig
+    schema = plugin.get_tool()["inputSchema"]
+    confirm = schema["properties"]["confirm"]
+    assert confirm["type"] == "boolean" and confirm["default"] is False
+    for action, fields in schema["x-action-params"].items():
+        needs_confirmation = action in ("begin_drag", "play")
+        assert ("confirm" in fields["params"]) == needs_confirmation
+        assert ("confirm" in fields["required"]) == needs_confirmation
+
+
+def test_play_posts_acp_to_cn_only_loopback_core(rig, tmp_path, monkeypatch):
+    _, plugin, call, _, _, _ = rig
+    cert, key = tmp_path / "core.pem", tmp_path / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=phanthy-motus", "-keyout", str(key), "-out", str(cert)],
+                   check=True, capture_output=True)
+    assert "Subject Alternative Name" not in subprocess.check_output(
+        ["openssl", "x509", "-in", str(cert), "-noout", "-text"], text=True)
+    received = Event()
+    posts = []
+
+    class Core(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            posts.append((self.path, payload))
+            self.send_response(200)
+            self.end_headers()
+            received.set()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Core) as server:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            endpoint = f"https://127.0.0.1:{server.server_port}"
+            monkeypatch.setenv("AGENT_CORE_URL", endpoint)
+            monkeypatch.setenv("AGENT_CORE_CA_CERT", str(cert))
+            plugin.completion = None
+            call("record_point", name="here")
+            accepted = call("play", name="here", confirm=True)
+            assert received.wait(4), "Core did not receive the playback completion"
+
+            assert core_tls_context("https://core.example").check_hostname
+            untrusted = tmp_path / "unrelated.pem"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                            "-subj", "/CN=phanthy-motus", "-keyout", str(tmp_path / "unrelated.key"),
+                            "-out", str(untrusted)], check=True, capture_output=True)
+            monkeypatch.setenv("AGENT_CORE_CA_CERT", str(untrusted))
+            pinned = core_tls_context(endpoint)
+            assert not pinned.check_hostname and pinned.verify_mode == ssl.CERT_REQUIRED
+            with pytest.raises(aiohttp.ClientConnectorCertificateError):
+                asyncio.run(notify_core({"action_id": "untrusted", "state": "completed"}, endpoint, pinned))
+        finally:
+            server.shutdown()
+            worker.join()
+    (path, payload), = posts
+    assert path == "/api/acp/complete"
+    assert payload["action_id"] == accepted["action_id"]
+    assert payload["tool"] == "arm_teach" and payload["status"] == "completed"
