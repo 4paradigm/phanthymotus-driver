@@ -1,4 +1,4 @@
-# ROKAE Helios-2.1 状态卡片
+# ROKAE Helios-2.1 Driver
 
 通过现有 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态。两张传感器卡可独立开始、停止，不提供运动、使能、模式切换或充放电控制。
 
@@ -7,6 +7,7 @@
 | `joints` | sensor | 关节骨架和逐轴状态，默认 10 Hz |
 | `battery` | sensor | 两块电池状态，默认 1 Hz |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
+| `arm_teach` | actuator | 单臂拖动示教、点位管理和有序回放 |
 
 ## 数据与单位
 
@@ -66,7 +67,7 @@
 
 默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
 
-`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。WebSocket 只读订阅，不安装或运行厂家运动 SDK。
+`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。关节和电池使用只读订阅。示教卡通过 iNex WebSocket 执行单臂模式切换及路点回放。
 
 ## 本地验证
 
@@ -90,3 +91,12 @@ python scripts/check_service_yml.py rokae/helios
 正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。已有手工调试部署不能替代 bot 镜像验证。此分支尚未完成正式构建、部署或验收，检查范围见 [VALIDATION.md](VALIDATION.md)。
 
 模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。本次不包含 STL、原厂 SDK 二进制、机器人访问令牌或机器专用的开机服务。
+
+## 单臂点位示教 `arm_teach`
+
+选择 `left` 或 `right`。关节角、软限位、预览和圆滑过渡均以度表示；回放速度按原厂最大速度的百分比设置。点位和有序序列按手臂分别保存在持久卷 `/var/lib/helios-teach`。
+
+1. 操作者在原厂 HMI 准备并上电选定手臂。使用 `begin_drag` 开启该臂的拖动模式；扶持手臂到所需位置，用 `record_point` 逐个记录命名点。读出状态 `dragging` 后开始手动摆位。`end_drag` 恢复关节位置模式。
+2. `list` 列出该臂的点位和序列。`save_sequence` 的 `point_names` 接受有序 JSON 点名数组，例如 `["取件","展示","取件"]`；同名序列按新顺序保存。
+3. `preview` 接受 `kind=point` 或 `sequence` 及名称，返回实测七轴角度、各目标对当前角度的差值，以及每轴剩余软限位。点位仍被序列引用时，先编辑或删除相应序列，再删除点位。
+4. `play` 回放一个点或整条序列一次。默认速度 5%，中间点默认逐点到位；设置 `blend_deg` 可开启中间点圆滑过渡，末点过渡为零。`status` 给出回放状态，`stop_motion` 中止当前操作。回放终态通过 ACP 回传，完成以选定臂规划器和反馈位置核对。
