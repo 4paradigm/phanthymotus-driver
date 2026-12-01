@@ -27,6 +27,9 @@ class TeachStore:
                 side TEXT, sequence TEXT, idx INTEGER, point TEXT NOT NULL,
                 PRIMARY KEY(side, sequence, idx),
                 FOREIGN KEY(side, point) REFERENCES points(side, name));
+            CREATE TABLE IF NOT EXISTS trajectories (
+                side TEXT, name TEXT, samples TEXT NOT NULL, duration REAL NOT NULL,
+                frames INTEGER NOT NULL, PRIMARY KEY(side, name));
         """)
         return db
 
@@ -87,3 +90,28 @@ class TeachStore:
         if not count:
             raise ValueError(f"未找到 {side} {kind} {name}")
         return {"side": side, "deleted": name, "kind": kind}
+
+    def save_trajectory(self, side, name, samples):
+        with closing(self.connect()) as db, db:
+            try:
+                db.execute("INSERT INTO trajectories VALUES (?, ?, ?, ?, ?)",
+                           (side, name, json.dumps(samples, allow_nan=False), samples[-1][0], len(samples)))
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("同侧已有同名轨迹，请另取名称") from exc
+
+    def trajectory(self, side, name):
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT samples FROM trajectories WHERE side=? AND name=?", (side, name)).fetchone()
+        if row is None:
+            raise ValueError(f"未找到 {side} 轨迹 {name}")
+        return json.loads(row[0])
+
+    def trajectories(self, side):
+        with closing(self.connect()) as db:
+            rows = db.execute("SELECT name, duration, frames FROM trajectories WHERE side=? ORDER BY name", (side,))
+            return [{"name": n, "duration_s": t, "samples": count} for n, t, count in rows]
+
+    def delete_trajectory(self, side, name):
+        with closing(self.connect()) as db, db:
+            if not db.execute("DELETE FROM trajectories WHERE side=? AND name=?", (side, name)).rowcount:
+                raise ValueError(f"未找到 {side} 轨迹 {name}")

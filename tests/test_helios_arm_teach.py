@@ -64,7 +64,7 @@ class Wire:
             else:
                 robot.running = True
                 robot.started.set()
-        elif method == "robot/stop_motion":
+        elif method == "robot/halt":
             robot.running = False
         elif method == "session/release":
             robot.released.set()
@@ -103,7 +103,7 @@ def rig(tmp_path):
     plugin = card()
     bundle = DriverBundle([plugin])
     def call(action, side="left", **fields):
-        return bundle.dispatch("arm_teach", dict(action=action, side=side, **fields))
+        return bundle.dispatch("point2point_teach", dict(action=action, side=side, **fields))
     yield robot, plugin, call, card, completed, results
     plugin.stop()
 
@@ -176,6 +176,7 @@ def test_stop_active_native_path(rig):
         call("begin_drag", side="right", confirm=True)
     assert call("stop_motion")["state"] == "cancelled"
     assert not robot.running and completed.wait(2)
+    assert ("robot/halt", {"part": 1, "brake_level": 0}) in robot.calls
     assert results[0]["state"] == "cancelled"
 
 
@@ -197,7 +198,7 @@ def test_declined_motion(rig, failure):
     assert not robot.started.is_set()
     assert not any("power_on" in m for m,p in robot.calls)
     if failure in ("power","owner","limits"):
-        assert not any(m in ("robot/load_joint_waypoints","robot/set_motion_profile","robot/stop_motion") for m,p in robot.calls)
+        assert not any(m in ("robot/load_joint_waypoints","robot/set_motion_profile","robot/halt") for m,p in robot.calls)
 
 
 def test_exactly_current_point_finishes_without_starting_path(rig):
@@ -304,4 +305,4 @@ def test_play_posts_acp_to_cn_only_loopback_core(rig, tmp_path, monkeypatch):
     (path, payload), = posts
     assert path == "/api/acp/complete"
     assert payload["action_id"] == accepted["action_id"]
-    assert payload["tool"] == "arm_teach" and payload["status"] == "completed"
+    assert payload["tool"] == "point2point_teach" and payload["status"] == "completed"

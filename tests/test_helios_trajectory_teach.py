@@ -1,0 +1,327 @@
+from contextlib import asynccontextmanager
+import io
+import json
+import sqlite3
+import struct
+from threading import Event, Lock
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from common.vendor_runtime import DriverBundle
+from rokae.helios.arm_teach import ArmTeach
+from rokae.helios.teach_inex import PLAN, TOPICS, TeachSession
+from rokae.helios.teach_servo import serve
+from rokae.helios.teach_store import TeachStore
+from rokae.helios.trajectory_data import Trajectory, trim_edges
+from rokae.helios.trajectory_teach import TrajectoryTeach
+from test_helios_arm_teach import Robot, Wire
+
+
+def pose(value):
+    return [value] * 7
+
+
+class SimWire(Wire):
+    async def send_json(self, msg):
+        if msg["method"] == "robot/start_joint_waypoint_path":
+            self.robot.finish.clear()
+            self.robot.started_at = time.monotonic()
+        await super().send_json(msg)
+
+    async def receive_json(self, timeout=None):
+        robot = self.robot
+        if robot.takeover:
+            robot.takeover = False
+            return {"method": "session/control", "params": {"mine": False}}
+        if robot.running and robot.auto_arrive and time.monotonic() - robot.started_at > 0.04:
+            robot.finish.set()
+        msg = await super().receive_json(timeout)
+        if msg.get("result", {}).get("max_waypoints"):
+            msg["result"]["max_waypoints"] = robot.capacity
+        if msg.get("method") == PLAN and robot.servo_side:
+            msg["params"][robot.servo_side + "_arm"]["plan_mode"] = 4
+        return msg
+
+
+class SimRobot(Robot):
+    velocity_limit = 90
+    capacity = 20
+    takeover = False
+    auto_arrive = True
+    servo_side = None
+    sdk_online = True
+    follow_commands = True
+    fail_servo = False
+
+    @asynccontextmanager
+    async def connect(self, url, side):
+        session = TeachSession(SimWire(self), side)
+        await session.wait_for(set(TOPICS))
+        yield session
+
+    @asynccontextmanager
+    async def servo(self, url, part, snapshot):
+        side = {1: "left", 2: "right"}[part]
+        self.calls.append(("sdk/preflight", part))
+        if not self.sdk_online:
+            raise RuntimeError("SDK offline")
+        async def command(value, timeout=2):
+            self.calls.append(("sdk/command", (time.monotonic(), part, value)))
+            if value == "start":
+                self.servo_side = side
+            elif value in ("halt", "disown"):
+                self.servo_side = None
+            elif self.fail_servo:
+                raise RuntimeError("servo disconnected")
+            elif self.follow_commands:
+                self.angles[side] = value
+        yield SimpleNamespace(command=command, velocity_limits=pose(self.velocity_limit))
+
+
+@pytest.fixture
+def rig(tmp_path):
+    robot, gate, finished, results = SimRobot(), Lock(), Event(), []
+    async def callback(result):
+        results.append(result)
+        finished.set()
+    opts = dict(connect=robot.connect, completion=callback, store_path=tmp_path / "points.db", motion_gate=gate)
+    config = {"state_url": "ws://localhost/ws"}
+    card = TrajectoryTeach(config, servo=robot.servo, **opts)
+    point = ArmTeach(config, **opts)
+    bundle = DriverBundle([point, card])
+    def call(action, side="left", name="demo", **kwargs):
+        return bundle.dispatch("trajectory_teach", dict(action=action, side=side, name=name, **kwargs))
+    yield robot, card, bundle, call, finished, results
+    bundle.stop_all()
+
+
+def test_trim_slow_interpolation_and_path_reversal():
+    frames = [(i, pose(x)) for i, x in enumerate([0, .04, 0, 6, 6, 6, 3, 10, 10, 10])]
+    trace = Trajectory(trim_edges(frames))
+    assert trace.times == [0, 1, 2, 3, 4, 5]
+    assert trace.at(1.5) == trace.at(2.5) == pose(6)
+    assert trace.at(3.5) == pose(4.5)
+    assert trace.path() == [pose(0), pose(6), pose(3), pose(10)]
+    closed = Trajectory(trim_edges([(i, pose(q)) for i,q in enumerate([1,1,2,5,2,1,1])]))
+    assert closed.path() == [pose(1), pose(5), pose(1)]
+    for samples in [[], [(0, pose(1))], [(0, pose(2)), (1, pose(2.05))]]:
+        with pytest.raises(ValueError):
+            trim_edges(samples)
+
+
+def test_store_opens_existing_point_database(tmp_path):
+    path = tmp_path / "legacy.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE points (side TEXT,name TEXT,angles TEXT, PRIMARY KEY(side,name))")
+        db.execute("INSERT INTO points VALUES ('left','A',?)", (json.dumps(pose(1)),))
+    sample = [(0, pose(1)), (.2, pose(3))]
+    first = TeachStore(path)
+    first.save_sequence("left", "AA", ["A", "A"])
+    first.save_trajectory("left", "A", sample)
+    first.save_trajectory("right", "A", sample)
+    store = TeachStore(path)
+    with pytest.raises(ValueError):
+        store.save_trajectory("left", "A", sample)
+    assert store.get("left", "sequence", "AA")[0]["joints_deg"] == pose(1)
+    store.delete_trajectory("left", "A")
+    assert store.trajectories("left") == [] and store.trajectories("right")[0]["samples"] == 2
+
+
+def test_record_drag_save_preview_and_gate(rig):
+    robot, card, bundle, call, _, _ = rig
+    assert [t["name"] for t in bundle.get_all_tools()] == ["point2point_teach", "trajectory_teach"]
+    schema = card.get_tool()["inputSchema"]
+    assert schema["x-completion"]["actions"] == ["play"]
+    for action in ("start_recording", "play"):
+        assert "confirm" in schema["x-action-params"][action]["required"]
+        for confirm in (False, 1, "true", None):
+            with pytest.raises(ValueError, match="confirm"):
+                call(action, confirm=confirm)
+    assert not robot.calls
+    assert call("start_recording", "right", confirm=True)["state"] == "recording"
+    with pytest.raises(RuntimeError):
+        bundle.dispatch("point2point_teach", {"action": "begin_drag", "side": "left", "confirm": True})
+    for q in (9, 12, 12, 13, 13):
+        robot.angles["right"] = pose(q)
+        time.sleep(.025)
+    saved = call("stop_recording")
+    assert saved["state"] == "saved" and saved["start_deg"] == pytest.approx(pose(9))
+    assert saved["end_deg"] == pytest.approx(pose(13)) and saved["samples"] >= 4
+    assert saved["duration_s"] > 0.03
+    assert not robot.drag
+    assert [p for m,p in robot.calls if m == "robot/set_motion_profile"] == [
+        {"part": 2, "profile": 5}, {"part": 2, "profile": 1}]
+    with pytest.raises(ValueError, match="同名"):
+        call("start_recording", "right", confirm=True)
+    assert call("preview", "right")["within_limits"]
+    assert call("list", "left")["trajectories"] == []
+    assert call("list", "right")["trajectories"][0]["name"] == "demo"
+    assert call("delete", "right")["deleted"] == "demo"
+    assert call("list", "right")["trajectories"] == []
+    # Interrupt is distinct from a normal end-and-save.
+    assert call("start_recording", confirm=True)["state"] == "recording"
+    robot.angles["left"] = pose(5)
+    time.sleep(.02)
+    assert call("stop_motion")["state"] == "cancelled"
+    assert call("list")["trajectories"] == []
+    bundle.dispatch("point2point_teach", {"action": "begin_drag", "side": "left", "confirm": True})
+    with pytest.raises(RuntimeError):
+        call("start_recording", "right", confirm=True)
+    bundle.dispatch("point2point_teach", {"action": "end_drag"})
+
+
+@pytest.mark.parametrize("timing", ["recorded", "path"])
+def test_one_click_returns_then_plays_and_completes_once(rig, timing):
+    robot, card, _, call, done, results = rig
+    card.store.save_trajectory("right", "demo", [(0, pose(1)), (.08, pose(3)), (.20, pose(3)), (.28, pose(5))])
+    robot.sdk_online = timing == "recorded"
+    accepted = call("play", "right", timing=timing, confirm=True, rate="0.5x", speed_pct=12)
+    assert done.wait(4) and results[0]["state"] == "completed", results
+    assert len(results) == 1 and results[0]["action_id"] == accepted["action_id"]
+    loads = [p for m,p in robot.calls if m == "robot/load_joint_waypoints"]
+    assert loads[0]["part"] == 2 and loads[0]["waypoints"][0]["joints"] == pose(1)
+    assert loads[0]["speed_scale"] == .05
+    assert robot.angles["right"] == pytest.approx(pose(5)) and robot.angles["left"] == pose(1)
+    if timing == "recorded":
+        assert len(loads) == 1
+        kinds = [m for m, _ in robot.calls]
+        assert kinds.index("sdk/preflight") < kinds.index("robot/start_joint_waypoint_path") < kinds.index("sdk/command")
+        commands = [p for m,p in robot.calls if m == "sdk/command"]
+        assert commands[0][2] == "start" and commands[-1][2] == "halt"
+        assert all(part == 2 for _, part, _ in commands)
+        hold = [ts for ts, _, value in commands if value == pose(3)]
+        assert hold[-1] - hold[0] >= .19
+        assert results[0]["duration_s"] == pytest.approx(.56)
+    else:
+        assert len(loads) == 2 and loads[1]["speed_scale"] == .12
+        assert loads[1]["waypoints"] == [{"joints": pose(5), "blend_deg": 0}]
+        assert not any(m.startswith("sdk/") for m,_ in robot.calls)
+
+
+@pytest.mark.parametrize("failure", ["interior_limit", "sdk", "approach", "stop_approach", "servo", "no_feedback_motion"])
+def test_failed_or_cancelled_playback(rig, failure):
+    robot, card, _, call, done, results = rig
+    middle = 100 if failure == "interior_limit" else 4
+    card.store.save_trajectory("left", "demo", [(0, pose(1)), (.05, pose(middle)), (.15, pose(1))])
+    robot.angles["left"] = pose(7)
+    robot.sdk_online = failure != "sdk"
+    robot.reject_start = failure == "approach"
+    robot.auto_arrive = failure != "stop_approach"
+    robot.follow_commands = failure != "no_feedback_motion"
+    robot.fail_servo = failure == "servo"
+    call("play", confirm=True)
+    if failure == "stop_approach":
+        assert robot.started.wait(2)
+        call("stop_motion")
+    assert done.wait(4), results
+    assert results[0]["state"] == ("cancelled" if failure == "stop_approach" else "error")
+    if failure not in ("servo", "no_feedback_motion"):
+        assert not any(m == "sdk/command" for m,p in robot.calls)
+    if failure in ("interior_limit", "sdk"):
+        assert not robot.started.is_set()
+    assert robot.released.is_set() and robot.servo_side is None
+
+
+@pytest.mark.parametrize("command", ["eof", "watchdog", "disown", "halt", "invalid"])
+def test_native_selected_arm_wire_and_shutdown(monkeypatch, capsys, command):
+    from rokae.helios import teach_servo
+    wire = SimpleNamespace(FMT_QUERY="<I", FMT_GET_SOFT_REP="<III4x7d7di4x", FMT_HALT="<II",
+                           FMT_GET_MOTION_REP="<III4x42di4x", FMT_ROBOT_SET_MODE="<IIQ", FMT_ROBOT_SET_MODE_REP="<IIi", FMT_MOTION_REP="<IIIII",
+                           FMT_SERVO_CMD="<QIII4x6d6d7d7d3d", PLAN_MODE_SERVO_J=4, PLAN_SERVO_CMD_J=0)
+    calls, packets = [], []
+    def rpc(name, data, timeout):
+        calls.append((name, data))
+        if name == "robot/get_soft_limits":
+            return 0, struct.pack(wire.FMT_GET_SOFT_REP, 0,0,7,*pose(-90),*pose(90),0)
+        if name == "robot/get_motion_limits":
+            return 0, struct.pack(wire.FMT_GET_MOTION_REP, 0,0,7,*([90]*42),0)
+        if name == "robot/set_mode":
+            return 0, struct.pack(wire.FMT_ROBOT_SET_MODE_REP, 0,0,0)
+        return 0, struct.pack(wire.FMT_MOTION_REP, 0,0,0,0,0)
+    def publish(channel, data):
+        packets.append((channel, data))
+        return 0
+    client = SimpleNamespace(connect=lambda timeout_ms: 0, disconnect=lambda: None, call_rpc=rpc,
+                             spin_once=lambda: None, publish=publish)
+    values = ["start", pose(5)]
+    if command == "invalid":
+        values.append(pose(99))
+    elif command in ("disown", "halt"):
+        values.append(command)
+    monkeypatch.setattr(teach_servo.sys, "stdin", io.StringIO("".join(json.dumps(x)+"\n" for x in values)))
+    monkeypatch.setattr(teach_servo.select, "select", lambda *args: ([1] if command != "watchdog" or not packets else [], [], []))
+    if command in ("watchdog", "invalid"):
+        with pytest.raises((TimeoutError, ValueError)):
+            serve(client, wire, 2)
+    else:
+        serve(client, wire, 2)
+    assert calls[:3] == [("robot/get_soft_limits", struct.pack("<I",2)),
+                         ("robot/get_motion_limits", struct.pack("<I",2)),
+                         ("robot/set_mode", struct.pack("<IIQ",2,4,0))]
+    assert calls[3:] == ([] if command == "disown" else [("robot/halt", struct.pack("<II",2,0))])
+    [(topic, buf)] = packets
+    decoded = struct.unpack(wire.FMT_SERVO_CMD, buf)
+    assert topic == "plan/servo_cmd" and decoded[:4] == (1,2,0,0)
+    assert list(decoded[16:23]) == pose(5) and decoded[-3] == .01
+
+
+def test_path_batches_obey_hardware_limit_and_keep_reversals(rig):
+    robot, card, _, call, done, results = rig
+    robot.capacity = 2
+    positions = [1, 8, -3, 5, -4, 1]
+    card.store.save_trajectory("left", "demo", [(i, pose(q)) for i, q in enumerate(positions)])
+    call("play", timing="path", confirm=True)
+    assert done.wait(4) and results[0]["state"] == "completed", results
+    loads = [p["waypoints"] for m,p in robot.calls if m == "robot/load_joint_waypoints"]
+    assert [len(batch) for batch in loads] == [2,2,1]
+    assert [p["joints"][0] for batch in loads for p in batch] == positions[1:]
+
+
+@pytest.mark.parametrize("end", ["stop", "takeover", "power"])
+def test_interrupt_during_servoj(rig, end):
+    robot, card, _, call, done, results = rig
+    card.store.save_trajectory("left", "demo", [(0, pose(1)), (1, pose(9))])
+    call("play", confirm=True)
+    deadline = time.monotonic() + 2
+    while call("status")["state"] != "playing":
+        assert time.monotonic() < deadline
+        time.sleep(.005)
+    if end == "stop":
+        call("stop_motion")
+    elif end == "takeover":
+        robot.takeover = True
+    else:
+        robot.powered = 0
+    assert done.wait(2)
+    commands = [p[2] for m,p in robot.calls if m == "sdk/command"]
+    assert commands[-1] == ("disown" if end == "takeover" else "halt")
+    assert results[0]["state"] == ("cancelled" if end == "stop" else "error")
+    assert robot.released.is_set() == (end != "takeover")
+
+
+def test_failed_recording_restores_profile_and_discards_partial_data(rig):
+    robot, card, _, call, _, _ = rig
+    call("start_recording", confirm=True)
+    robot.angles["left"] = pose(8)
+    robot.powered = 0
+    assert robot.released.wait(2)
+    result = call("status")
+    if result["state"] != "idle":
+        card.end()
+        result = call("status")
+    assert result["last_operation"]["state"] == "error"
+    assert not robot.drag and call("list")["trajectories"] == []
+
+def test_speed_limit_checked_before_approach_and_scaled_by_rate(rig):
+    robot, card, _, call, done, results = rig
+    robot.velocity_limit = 5
+    robot.angles["left"] = pose(0)
+    card.store.save_trajectory("left", "demo", [(0, pose(1)), (.2, pose(3))])
+    call("play", rate="1x", confirm=True)
+    assert done.wait(2) and "J1" in results[-1]["message"]
+    assert not robot.started.is_set() and not any(m == "sdk/command" for m,p in robot.calls)
+    done.clear()
+    call("play", rate="0.5x", confirm=True)
+    assert done.wait(2) and results[-1]["state"] == "completed"

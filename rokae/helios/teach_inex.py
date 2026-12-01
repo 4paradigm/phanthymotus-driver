@@ -40,6 +40,7 @@ class TeachSession:
         self.received = {}
         self.owned = False
         self.waypoint_motion_at = 0.0
+        self.on_joint = None
 
     async def receive(self, timeout):
         msg = await self.socket.receive_json(timeout=max(0.001, timeout))
@@ -47,6 +48,8 @@ class TeachSession:
         if method in TOPICS:
             self.state[method] = msg["params"]
             self.received[method] = time.monotonic()
+            if method == JOINT and self.on_joint is not None:
+                self.on_joint(self.received[JOINT], self.angles())
             if method == PLAN:
                 planner = self.state[PLAN].get(self.group, {})
                 if planner.get("plan_mode") == 3 and planner.get("planner_state") in (1, 2):
@@ -117,10 +120,57 @@ class TeachSession:
         await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": value})
 
     async def refresh(self):
-        await self.rpc("session/heartbeat", {})
+        heartbeat = await self.rpc("session/heartbeat", {})
+        if heartbeat.get("mine") is False:
+            self.owned = False
+            raise RuntimeError("iNex 操控权已转移，请在 HMI 核对手臂状态")
         await self.wait_for(set(TOPICS), since=time.monotonic(), timeout=1.5)
 
-    async def monitor_path(self, points, cancelled, report, started):
+    @asynccontextmanager
+    async def drag_mode(self):
+        try:
+            await self.profile(5)
+            yield
+        finally:
+            if not self.owned:
+                raise RuntimeError("操控权已转移，请在 HMI 确认已退出拖动")
+            await self.profile(1)
+
+    async def move_path(self, points, speed, blend, cancelled, report, phase="playing"):
+        checked = preview(await self.snapshot(), points)
+        if not all(p["within_limits"] for p in checked["points"]):
+            raise ValueError("目标超出当前软限位，请预览并重新示教")
+        limits = await self.rpc("robot/plan_limits", {})
+        if len(points) > limits["max_waypoints"]:
+            raise ValueError(f"路点数超过原厂上限 {limits['max_waypoints']}")
+        self.idle()
+        if cancelled.is_set():
+            return {"state": "cancelled"}
+        delta = max(abs(d) for p in checked["points"] for d in p["delta_deg"])
+        if delta <= 0.0001:
+            return {"state": "completed", "already_at_target": True, "max_error_deg": delta}
+        await self.profile(1)
+        waypoints = [{"joints": p["joints_deg"], "blend_deg": blend if i < len(points)-1 else 0}
+                     for i, p in enumerate(points)]
+        await self.rpc("robot/load_joint_waypoints", {"part": self.part, "speed_scale": speed / 100,
+                                                      "waypoints": waypoints})
+        if cancelled.is_set():
+            return {"state": "cancelled"}
+        started = time.monotonic()
+        finished = False
+        try:
+            await self.rpc("robot/start_joint_waypoint_path", {"part": self.part, "loop": 0})
+            report(phase)
+            result = await self.monitor_path(points, cancelled, report, started, phase)
+            finished = result["state"] == "completed"
+            return result
+        finally:
+            if not finished:
+                if not self.owned:
+                    raise RuntimeError("操控权已转移，请在 HMI 确认轨迹已停止")
+                await self.halt()
+
+    async def monitor_path(self, points, cancelled, report, started, phase):
         target = points[-1]["joints_deg"]
         while not cancelled.is_set():
             await self.refresh()
@@ -132,7 +182,7 @@ class TeachSession:
             if planner.get("plan_mode") == 3 and state in (1, 2):
                 idx = planner.get("waypoint_idx")
                 if isinstance(idx, int) and 0 <= idx < len(points):
-                    report("playing", waypoint=points[idx]["name"], waypoint_index=idx)
+                    report(phase, waypoint=points[idx]["name"], waypoint_index=idx)
             if state in (0, 3) and self.state[PLAN].get("global_active") == 0:
                 error = max(abs(q - t) for q, t in zip(self.angles(), target))
                 seen_running = self.waypoint_motion_at >= started
@@ -146,11 +196,14 @@ class TeachSession:
         return {"state": "cancelled"}
 
     async def halt(self):
-        await self.rpc("robot/stop_motion", {})
+        await self.rpc("robot/halt", {"part": self.part, "brake_level": 0})
+        await self.wait_stopped()
+
+    async def wait_stopped(self):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             await self.wait_for({PLAN, JOINT}, since=time.monotonic())
-            if self.state[PLAN][self.group].get("planner_state") in (0, 3) and self.state[PLAN].get("global_active") == 0:
+            if self.state[PLAN][self.group].get("planner_state") in (0, 3):
                 return
         raise TimeoutError("尚未确认规划器停止，请现场核对")
 
