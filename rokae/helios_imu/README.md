@@ -13,24 +13,18 @@
 
 ## 部署
 
-驱动使用 ROS 2 Domain 42 和 Core 的 Fast DDS 配置，在 `127.0.0.1:15756` 提供 MCP。部署前在机器人的 `/opt/phanthy-motus/.env` 填写下列参数。设备节点须与两颗相机的序列号核对，示例中的路径和序列号需要换成实机值。
+驱动使用 ROS 2 Domain 42 和 Core 的 Fast DDS 配置，在 `127.0.0.1:15756` 提供 MCP。使用下述机载 SDK 安装路径和接线的 Helios-2.1，可以直接运行 PR Bot 的 Try it 命令，也可以通过控制台部署。默认按 Orbbec SDK 枚举的 GMSL2 链路匹配相机，头部为 `gmsl2-0`，胸部为 `gmsl2-2`。更换同一链路上的相机后，驱动仍按安装位置匹配新设备。
 
-```dotenv
-HELIOS_ORBBEC_SDK_HOST_DIR=/path/to/OrbbecSDK-2.9.3
-HELIOS_ORBBEC_HEAD_IMU_SERIAL=<head-camera-serial>
-HELIOS_ORBBEC_IMU_SERIAL=<chest-camera-serial>
-HELIOS_ORBBEC_HEAD_IMU_COLOR_DEV=/dev/video12
-HELIOS_ORBBEC_HEAD_IMU_DEPTH_DEV=/dev/video14
-HELIOS_ORBBEC_HEAD_IMU_SUBDEV=/dev/v4l-subdev27
-HELIOS_ORBBEC_CHEST_IMU_COLOR_DEV=/dev/video4
-HELIOS_ORBBEC_CHEST_IMU_DEPTH_DEV=/dev/video6
-HELIOS_ORBBEC_CHEST_IMU_SUBDEV=/dev/v4l-subdev23
-```
+| 项目 | 头部 | 胸部 |
+| --- | --- | --- |
+| GMSL2 链路 | `gmsl2-0` | `gmsl2-2` |
+| V4L2 节点 | `/dev/video12`、`/dev/video14`、`/dev/v4l-subdev27` | `/dev/video4`、`/dev/video6`、`/dev/v4l-subdev23` |
 
-1. 用 `./build.sh rokae/helios_imu` 构建，或使用该 PR 对应的验收镜像。[主服务配置](deploy/service.yml)包含 SDK 挂载和设备映射，控制台部署直接读取与主 Compose 同目录的 `.env`。用 PR Bot 的 Try it 脚本时，先在当前 Shell 执行 `export COMPOSE_ENV_FILES=/opt/phanthy-motus/.env`，让脚本生成的独立 Compose 项目读取相同参数。
-2. 如果 Core 使用 bridge 网络，在主服务之后合并 [Core 网络覆盖配置](deploy/compose.core-network.yml)，并设置 `HELIOS_CORE_CONTAINER`。先用 `docker compose config` 检查合并结果，再启动服务。
-3. 可用 `HELIOS_ORBBEC_HEAD_IMU_FRAME_ID` 和 `HELIOS_ORBBEC_IMU_FRAME_ID` 指定坐标系。`/rokae_helios/state/imu` 只应由一个驱动发布。
-4. 在画布添加 `imu`，打开「查看数据流」。核对 `head_state` 与 `chest_state` 都为 `online`，两路计数和设备时间戳持续增长。
+机载 Orbbec SDK 2.9.3 默认从 `/home/admin/OrbbecViewer_v2.9.3_202607160623_b7e38ef_linux_arm64` 只读挂载。SDK 目录须包含 `libOrbbecSDK.so.2.9.3` 和 `OrbbecSDKConfig.xml`。SDK 目录、V4L2 节点编号或接线不同的设备，可以用 [主服务配置](deploy/service.yml) 中的环境变量覆盖对应默认值。需要按序列号绑定时，同时填写 `HELIOS_ORBBEC_HEAD_IMU_SERIAL` 和 `HELIOS_ORBBEC_IMU_SERIAL`。
+
+控制台部署从主 Compose 同目录的 `.env` 读取覆盖值。使用 Try it 且需要覆盖时，通过 `sudo env COMPOSE_ENV_FILES=/absolute/path/to/helios-imu.env bash -s -- IMAGE` 显式传入配置文件。如果 Core 使用 bridge 网络，在主服务之后合并 [Core 网络覆盖配置](deploy/compose.core-network.yml)，并设置 `HELIOS_CORE_CONTAINER`。部署前可用 `docker compose config` 检查参数。
+
+在画布添加 `imu`，打开「查看数据流」。核对 `head_state` 与 `chest_state` 都为 `online`，两路计数和设备时间戳持续增长。`/rokae_helios/state/imu` 应由一个驱动发布。
 
 ## 验证
 

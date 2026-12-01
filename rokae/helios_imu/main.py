@@ -30,8 +30,8 @@ IMU_FIELDS = {**{f"accel_{axis}_m_s2": None for axis in "xyz"},
 class _ImuStream:
     """One capture worker and its latest sample."""
 
-    def __init__(self, serial, directory, frame_id):
-        self.serial, self.directory = serial, directory
+    def __init__(self, serial, directory, frame_id, uid=""):
+        self.serial, self.directory, self.uid = serial, directory, uid
         self.frame_id = frame_id
         self.lock = threading.RLock()
         self.thread = None
@@ -44,7 +44,7 @@ class _ImuStream:
     def payload(self):
         with self.lock:
             age = None if self.received is None else time.monotonic() - self.received
-            if not self.serial:
+            if not (self.serial or self.uid):
                 state = "unconfigured"
             elif self.thread is None or self.stop_capture.is_set():
                 state = "idle"
@@ -66,7 +66,7 @@ class _ImuStream:
 
     def start(self):
         with self.lock:
-            if not self.serial:
+            if not (self.serial or self.uid):
                 return
             previous = self.thread if self.stop_capture.is_set() else None
         if previous is not None:
@@ -110,7 +110,7 @@ class _ImuStream:
         child_stop = self.worker_context.Event()
         output = self.worker_context.Queue(maxsize=1)
         child = self.worker_context.Process(
-            target=capture, args=(self.directory, self.serial, child_stop, output), daemon=True)
+            target=capture, args=(self.directory, self.serial, self.uid, child_stop, output), daemon=True)
         try:
             child.start()
             deadline = time.monotonic() + 12
@@ -164,13 +164,14 @@ class ImuSensorCard:
     SAMPLE_FIELDS = ("state", "available", "frame_id", "frame_count", "age_ms",
                      "device_stamp_us", "error", *IMU_FIELDS)
 
-    def __init__(self, head_serial, chest_serial, directory, node, namespace, head_frame, chest_frame):
+    def __init__(self, head_serial, chest_serial, directory, node, namespace, head_frame, chest_frame,
+                 *, head_uid="", chest_uid=""):
         from rclpy.qos import qos_profile_sensor_data
         from std_msgs.msg import String
 
         topic = f"/{namespace}/{self.TOPIC_PATH}"
-        self.head = _ImuStream(head_serial, directory, head_frame)
-        self.chest = _ImuStream(chest_serial, directory, chest_frame)
+        self.head = _ImuStream(head_serial, directory, head_frame, head_uid)
+        self.chest = _ImuStream(chest_serial, directory, chest_frame, chest_uid)
         self.topics = [{"topic": topic, "format": "data/json"}]
         self.message_type = String
         self.publisher = node.create_publisher(String, topic, qos_profile_sensor_data)
@@ -253,11 +254,11 @@ class ImuSensorCard:
         self.chest.join()
 
 
-def camera_serial(name):
-    serial = os.getenv(name, "").strip()
-    if serial and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", serial):
+def camera_identifier(name, default=""):
+    value = os.getenv(name, "").strip() or default
+    if value and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
         raise ValueError(f"invalid {name}")
-    return serial
+    return value
 
 
 def main():
@@ -266,9 +267,13 @@ def main():
     from rclpy.signals import SignalHandlerOptions
 
     logsafe.install()
-    head_serial = camera_serial("HELIOS_ORBBEC_HEAD_IMU_SERIAL")
-    chest_serial = camera_serial("HELIOS_ORBBEC_IMU_SERIAL")
-    if head_serial and head_serial == chest_serial:
+    head_serial = camera_identifier("HELIOS_ORBBEC_HEAD_IMU_SERIAL")
+    chest_serial = camera_identifier("HELIOS_ORBBEC_IMU_SERIAL")
+    head_uid = camera_identifier("HELIOS_ORBBEC_HEAD_IMU_UID", "gmsl2-0")
+    chest_uid = camera_identifier("HELIOS_ORBBEC_CHEST_IMU_UID", "gmsl2-2")
+    if bool(head_serial) != bool(chest_serial):
+        raise ValueError("set both camera serial overrides or leave both empty to select by GMSL2 link")
+    if (head_serial or head_uid) == (chest_serial or chest_uid):
         raise ValueError("head and chest IMU must use different cameras")
     directory = os.getenv("HELIOS_ORBBEC_SDK_DIR", "/opt/orbbec-sdk")
     namespace = os.getenv("HELIOS_SENSOR_NAMESPACE", "rokae_helios")
@@ -280,7 +285,8 @@ def main():
     node = Node("helios_camera_imu", start_parameter_services=False)
     card = ImuSensorCard(head_serial, chest_serial, directory, node, namespace,
                          os.getenv("HELIOS_ORBBEC_HEAD_IMU_FRAME_ID", "helios_gemini_head_imu_frame"),
-                         os.getenv("HELIOS_ORBBEC_IMU_FRAME_ID", "helios_gemini_imu_frame"))
+                         os.getenv("HELIOS_ORBBEC_IMU_FRAME_ID", "helios_gemini_imu_frame"),
+                         head_uid=head_uid, chest_uid=chest_uid)
     bundle = DriverBundle([card])
     # BaseServer's context manager closes the listening socket via server_close().
     with ThreadingHTTPServer(("127.0.0.1", port), make_handler(

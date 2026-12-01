@@ -9,7 +9,7 @@ import pytest
 import yaml
 
 from rokae.helios_imu.main import DEFAULT_PORT, ImuSensorCard, _ImuStream
-from rokae.helios_imu.orbbec import XYZ, imu_reader
+from rokae.helios_imu.orbbec import SDK, XYZ, imu_reader
 from rokae.helios_imu.orientation import OrientationFilter
 
 
@@ -68,16 +68,46 @@ def test_driver_descriptor_matches_runtime_and_uses_an_unallocated_port():
 def test_standard_deploy_declares_sdk_and_both_camera_mappings():
     services = yaml.safe_load((DRIVER / "deploy/service.yml").read_text(encoding="utf-8"))
     service = services["rokae-helios-imu"]
-    assert any(mount.startswith("${HELIOS_ORBBEC_SDK_HOST_DIR:?")
-               and mount.endswith(":/opt/orbbec-sdk:ro") for mount in service["volumes"])
+    sdk = next(mount for mount in service["volumes"]
+               if isinstance(mount, dict) and mount["target"] == "/opt/orbbec-sdk")
+    assert sdk["source"].startswith("${HELIOS_ORBBEC_SDK_HOST_DIR:-/home/admin/")
+    assert sdk["read_only"] and not sdk["bind"]["create_host_path"]
+    assert len(service["devices"]) == 6
     for side in ("HEAD", "CHEST"):
         for node in ("COLOR_DEV", "DEPTH_DEV", "SUBDEV"):
             variable = f"HELIOS_ORBBEC_{side}_IMU_{node}"
-            assert any(mapping.startswith(f"${{{variable}:?")
-                       and mapping.endswith(f":${{{variable}}}:rw")
+            assert any(mapping.startswith(f"${{{variable}:-/dev/")
+                       and mapping.endswith("}:rw")
                        for mapping in service["devices"])
     for key in ("HELIOS_ORBBEC_HEAD_IMU_SERIAL", "HELIOS_ORBBEC_IMU_SERIAL"):
-        assert service["environment"][key].startswith(f"${{{key}:?")
+        assert service["environment"][key] == f"${{{key}:-}}"
+
+
+def test_camera_selection_uses_gmsl_link_or_explicit_serial():
+    sdk = object.__new__(SDK)
+    # Discovery order can vary between boots and units.
+    devices = [
+        (b"Orbbec Gemini 335Lg", b"chest-replacement", b"gmsl2-2"),
+        (b"Gemini 335Lg", b"head-replacement", b"gmsl2-0"),
+    ]
+    functions = {
+        "create_context_with_config": lambda *_: object(),
+        "enable_net_device_enumeration": lambda *_: None,
+        "query_device_list": lambda *_: devices,
+        "device_list_get_count": len,
+        "device_list_get_device_name": lambda items, index: items[index][0],
+        "device_list_get_device_serial_number": lambda items, index: items[index][1],
+        "device_list_get_device_uid": lambda items, index: items[index][2],
+        "device_list_get_device": lambda items, index: items[index],
+    }
+    sdk.bind = lambda name, *_: functions[name]
+    sdk.own = lambda _stack, value, _release: value
+    path = Path("/sdk")
+    assert sdk.device(None, path, "", "gmsl2-0") == devices[1]
+    assert sdk.device(None, path, "", "gmsl2-2") == devices[0]
+    assert sdk.device(None, path, "head-replacement", "gmsl2-2") == devices[1]
+    with pytest.raises(RuntimeError, match="gmsl2-4"):
+        sdk.device(None, path, "", "gmsl2-4")
 
 
 def test_imu_card_publishes_both_named_samples_and_clears_stale_side(monkeypatch):
