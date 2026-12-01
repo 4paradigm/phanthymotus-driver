@@ -38,6 +38,9 @@ RUN g++ -std=c++17 -O2 \
 
 FROM ${ROS_BASE_IMAGE}
 ARG DEBIAN_FRONTEND=noninteractive
+# iceoryx resolves the numeric uid of the runtime user; service.yml runs as
+# 1000:1000, so that uid must exist in passwd or segmentation fails silently.
+RUN groupadd -g 1000 run && useradd -u 1000 -g 1000 -M -s /usr/sbin/nologin run
 RUN if ! command -v colcon >/dev/null || ! dpkg -s curl python3-yaml ros-humble-rosidl-default-generators ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp >/dev/null 2>&1; then \
       apt-get update && apt-get install -y --no-install-recommends curl python3-colcon-common-extensions python3-yaml ros-humble-rosidl-default-generators ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp && rm -rf /var/lib/apt/lists/*; \
     fi

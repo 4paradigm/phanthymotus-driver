@@ -22,7 +22,7 @@
 
 `iox_reader.cpp` 与 `build_iox_reader.sh` 随仓库保留，供设备侧手工重建与审计；生成的 `iox_reader` 已加入 `.gitignore`，避免二进制入库；脚本会输出新的 SHA-256，设备 iceoryx 版本变化时应同步升级 Dockerfile 的 `ICEORYX_VERSION`。
 
-运行容器必须与设备一致：`network_mode: host`、`ipc: host`、`pid: host`、uid/gid 1000，并共享 `/tmp`（RouDi 套接字）。仪表盘片段与 compose 片段均已包含这些字段，并有契约测试守护。仅加载可信代码，不新增 privileged 或 Docker socket 挂载。
+运行容器必须与设备一致：`network_mode: host`、`ipc: host`、`pid: host`、uid/gid 1000，并共享 `/tmp`（RouDi 套接字）。镜像内建立了 uid 1000 的 `run` 账户：iceoryx 需要解析该数字 uid，缺失时订阅静默失败（实测无数据）。仪表盘片段与 compose 片段均已包含这些字段，并有契约测试守护。仅加载可信代码，不新增 privileged 或 Docker socket 挂载。
 
 ### 模型与前端
 
