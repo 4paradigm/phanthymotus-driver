@@ -1,4 +1,4 @@
-"""Read the six iNex motor telemetry topics over one WebSocket."""
+"""Read the iNex servo, controller, EtherCAT and system diagnostics over one WebSocket."""
 
 from __future__ import annotations
 
@@ -10,17 +10,14 @@ from dataclasses import dataclass
 
 import aiohttp
 
-from .feedback import GROUPS, parse_scope, parse_state, positive_number, validate_url
+from .feedback import GROUPS, positive_number, validate_url
 
 
-JOINTS = "joint/state"
-SCOPE = "joint/scope"
 SERVO = "hardware/servo_status"
 HARDWARE = "hardware/hardware_status"
 ETHERCAT = "hardware/ethercat_slaves_status"
 SYSTEM = "robot/system_status"
-TOPICS = (JOINTS, SCOPE, SERVO, HARDWARE, ETHERCAT, SYSTEM)
-MOTOR_TOPICS = (JOINTS, SCOPE, SERVO)
+TOPICS = (SERVO, HARDWARE, ETHERCAT, SYSTEM)
 
 # Source group and wire width. Only the leading physical axes appear in GROUPS.
 SERVO_GROUPS = {
@@ -68,10 +65,6 @@ def _parse_ethercat(data):
 
 
 def _parse(topic, message):
-    if topic == JOINTS:
-        return {row["name"]: row for row in parse_state(message)}
-    if topic == SCOPE:
-        return {row["name"]: row for row in parse_scope(message)}
     data = _field(message, "params", dict)
     if topic == SERVO:
         return _parse_servo(data)
@@ -228,12 +221,7 @@ class MotorFeedback:
                 if state == "invalid":
                     sources[topic]["error"] = self._errors[topic]
 
-            states = {sources[topic]["state"] for topic in MOTOR_TOPICS}
-            state = next(s for s in ("idle", "reconnecting", "invalid", "stale", "waiting", "online") if s in states)
-            oldest = None
-            if all(topic in self._samples for topic in MOTOR_TOPICS):
-                oldest = min((self._samples[topic] for topic in MOTOR_TOPICS), key=lambda item: item.received)
-            status = {"state": state, "sources": sources, "timestamp_source": "driver_receive",
-                      "received_at_ms": oldest.received_at_ms if oldest else None,
-                      "age_ms": round((now - oldest.received) * 1000) if oldest else None}
+            servo = sources[SERVO]
+            status = {"state": servo["state"], "sources": sources, "timestamp_source": "driver_receive",
+                      "received_at_ms": servo["received_at_ms"], "age_ms": servo["age_ms"]}
         return status, values

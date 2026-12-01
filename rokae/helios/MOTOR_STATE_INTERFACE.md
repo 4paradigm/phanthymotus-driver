@@ -1,6 +1,6 @@
 # Helios-2.1 电机状态
 
-`motor_state` 是只读传感器。画布启动卡片后，Driver 在一条 iNex WebSocket 连接上订阅六个话题，以 5 Hz 发布一个 `data/json` 话题（ROS 2 `std_msgs/msg/String`）。停止时关闭连接，最后一帧把读数清为 `null`。服务启动、查看卡片信息和读取当前快照均可在没有订阅的情况下完成。地址使用部署的 `HELIOS_STATE_URL` 或 `config.yaml` 中的 `state_url`，也可从本卡的共享配置覆盖。
+`motor_state` 是只读传感器。画布启动卡片后，Driver 在一条 iNex WebSocket 连接上订阅伺服、控制器、EtherCAT 从站和系统状态四路诊断，以 5 Hz 发布一个 `data/json` 话题（ROS 2 `std_msgs/msg/String`）。停止时关闭连接，最后一帧把读数清为 `null`。服务启动、查看卡片信息和读取当前快照均可在没有订阅的情况下完成。地址使用部署的 `HELIOS_STATE_URL` 或 `config.yaml` 中的 `state_url`，也可从本卡的共享配置覆盖。
 
 ## 轴映射与现场依据
 
@@ -24,23 +24,16 @@
 
 ## 输出字段
 
-画布上的 `/<namespace>/state/motors` 与 [Adam 的同名卡](../../pndbotics/adam/device.py) 使用相同的逐轴标量格式。每帧包含 60 个字段。每个轴依次发布位置 `position_rad`（rad）、速度 `velocity_rad_s`（rad/s）和电机反馈力矩 `torque_nm`（Nm）。例如 `motor_00_left_joint_1_position_rad` 对应左臂第一轴的位置。编号从零起，00–06 是左臂，07–13 是右臂，14–17 是躯干，18 是颈，19 是头。
+画布话题为 `/<namespace>/state/motors`。逐轴字段采用与 [T800 电机健康卡](../../engineai/t800/device.py) 相似的并列数组。每个数组有 20 项，下标 0–6 为左臂，7–13 为右臂，14–17 为躯干，18 为颈，19 为头。Helios 保留厂家的在线标志和独立的故障标志。
 
-Adam 还会在非零时发布电机加速度、逐轴运行模式和状态字。Helios 已核实的反馈中，`joint/state` 提供位置和速度，`joint/scope` 提供力矩，伺服组提供在线、使能和故障信息。该卡只发布两种机型有明确对应关系的三个标量。
+| 逐轴字段 | 含义 |
+|---|---|
+| `online`、`enabled` | 电机是否在线、是否使能，取自伺服组的 `online`、`enable` |
+| `error`、`error_code` | 厂家故障标志和原始整数码，分别保留，即使标志与码不一致 |
 
-在「配置」里点卡片的「查看数据流」，详情面板会随新帧滚到末尾。想持续看左臂或躯干时，切到「监控」，在同一个 `motors` 话题上点「最新」，各信号会在原位更新。
+在「监控 → 最新」里，`offline_joints` 列出掉线轴编号，`disabled_joints` 列出未使能轴编号。`motor_errors` 列出故障轴的 `joint_index`、URDF 关节名 `name` 和厂家码 `code`。例如轴 19 有故障时，名称为 `head_joint_2`。未使能可以是正常的下电状态。健康的伺服样本可以产生空列表。伺服样本缺失、无效或过期时，三个列表均为 `null`，四个数组的每项也为 `null`。
 
-MCP 的 `read` 返回四个部位数组 `left_arm`、`right_arm`、`waist`、`head`。每个条目用 `name` 标明 URDF 关节名，并包含以下字段。
-
-| 每轴字段 | 单位或含义 | iNex 数据源 |
-|---|---|---|
-| `q`、`dq` | rad、rad/s。未上报速度时 `dq=null` | `joint/state` 的 `pos`、`vel` |
-| `tau` | Nm，电机反馈力矩 | `joint/scope` 的部位数组 |
-| `gravity_tau` | Nm，模型重力补偿力矩。头部未上报，值为 `null` | `joint/scope` 的 `*_gravity` |
-| `online`、`enabled` | 伺服在线、已使能，布尔值 | `hardware/servo_status` 的 `online`、`enable` |
-| `error`、`error_code` | 厂家故障标志（布尔值）及原始整数码 | `hardware/servo_status` 的同名字段 |
-
-iNex 的这些话题没有电机温度、电流、电压。电机反馈力矩的物理量解释见 [力矩接口文档](TORQUE_INTERFACE.md)。
+MCP `read` 按 `left_arm`、`right_arm`、`waist`、`head` 分组，每轴包含 `name` 和上述四个伺服字段。画布和 `read` 都包含下表中的汇总以及各来源的新鲜度。关节角度、速度、电机反馈力矩和模型重力矩由 `joints` 提供。iNex 未提供电机温度、电流、电压。
 
 | 顶层汇总 | 口径 |
 |---|---|
@@ -54,8 +47,8 @@ iNex 的这些话题没有电机温度、电流、电压。电机反馈力矩的
 
 ## 新鲜度
 
-MCP `read` 中的 `state` 表示逐轴反馈的新鲜度。当 `joint/state`、`joint/scope`、`hardware/servo_status` 三路都新鲜时为 `online`。控制器、从站列表和系统状态各有自己的接收状态。现场一次 9 秒订阅中，从站列表的 10 帧均在首秒到达，其他五路各收到 90 帧。因此可以同时看到电机 `online`、从站列表 `stale`、从站数为 `null`。`idle` 表示停止，`reconnecting` 表示正在连接或断线重连，`waiting` 表示已连接并等待数据，`invalid` 表示帧格式无效，`stale` 表示样本超时。
+顶层 `state` 表示 `hardware/servo_status` 的接收状态。`online` 表示已收到新鲜的伺服样本，即使其中个别电机掉线也可为 `online`。`idle` 表示停止，`reconnecting` 表示连接或重连中，`waiting` 表示等待首帧，`invalid` 表示帧格式无效，`stale` 表示样本超时。
 
-每个话题独立按单调时钟计龄，超时使用 `stale_timeout_s`（默认 1 秒）。无效帧或超时只清空依赖该话题的字段，新鲜话题继续提供数值。所有话题都停止提供有效帧时，Driver 会重连。断线、重新建立连接和停止都会清空整批缓存。来自新连接的数据逐路填充。
+每个话题按单调时钟独立计龄，默认超时为 1 秒。某路无效或超时只清空依赖它的诊断值。例如 EtherCAT 从站列表过期时，从站数和总线 OP 为 `null`，新鲜的逐轴状态继续显示。所有话题均停止提供有效帧时，Driver 会重连。断线、重新建立连接和停止都会清空缓存。
 
-MCP `read` 中的 `received_at_ms`（Unix 毫秒）和 `age_ms` 取三路逐轴反馈中最老的最新样本。过期时仍可查看年龄。缺少任何一路逐轴样本、断线或停止时，两项均为 `null`。`timestamp_ms` 是生成快照的时刻。各源状态在 `sources` 中按话题索引。iNex 没有提供源采样时间，各路采样独立。
+`received_at_ms` 和 `age_ms` 是伺服样本的接收时刻（Unix 毫秒）和年龄。样本过期时保留时间，无有效样本时均为 `null`。`timestamp_ms` 是生成快照的时刻。`sources` 按四个话题分别记录状态、接收时刻、年龄，以及无效帧的原因。

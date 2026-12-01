@@ -16,10 +16,8 @@ from aiohttp.test_utils import TestServer as WebSocketServer
 
 from common.vendor_runtime import DriverBundle
 from rokae.helios.feedback import GROUPS
-from rokae.helios.motor_feedback import ETHERCAT, HARDWARE, JOINTS, SCOPE, SERVO, SYSTEM, TOPICS
+from rokae.helios.motor_feedback import ETHERCAT, HARDWARE, SERVO, SYSTEM, TOPICS
 from rokae.helios.motor_state import HeliosMotorState
-from test_helios_joints import frame as joint_frame
-from test_helios_torque import scope_frame
 
 
 def motor_frames():
@@ -35,10 +33,7 @@ def motor_frames():
                                                 {"position": 1, "name": "body_4", "al_state": 8}]},
         SYSTEM: {"powered_mask": 0, "robot_mode": 5},
     }
-    frames = {JOINTS: joint_frame(), SCOPE: scope_frame()}
-    for topic, params in data.items():
-        frames[topic] = {"jsonrpc": "2.0", "method": topic, "params": params}
-    return frames
+    return {topic: {"jsonrpc": "2.0", "method": topic, "params": params} for topic, params in data.items()}
 
 
 async def until(predicate):
@@ -135,7 +130,9 @@ class TestMotorState(IsolatedAsyncioTestCase):
         self.call("start")
         await self.feed(ws)
         data = self.canvas_frame()
-        assert data["motor_00_left_joint_1_position_rad"] == 0.1
+        assert data["online"] == [True] * 20
+        assert data["offline_joints"] == data["motor_errors"] == []
+        assert data["disabled_joints"] == list(range(20)) and data["fault_count"] == 0
         timer.reset.assert_called_once()
         with self.assertRaises(ValueError):
             self.call("config", state_url="http://invalid.local/ws")
@@ -145,7 +142,11 @@ class TestMotorState(IsolatedAsyncioTestCase):
         await until(lambda: ws.closed)
         idle = json.loads(self.publisher.publish.call_args.args[0].data)
         assert list(idle) == list(data)
-        assert all(value is None for value in idle.values())
+        assert idle["state"] == "idle" and idle["fault_count"] is None
+        for key in ("online", "enabled", "error", "error_code"):
+            assert idle[key] == [None] * 20
+        for key in ("offline_joints", "disabled_joints", "motor_errors"):
+            assert idle[key] is None
         assert_no_readings(self.call("read")["data"])
         publications = self.publisher.publish.call_count
         tick()
@@ -154,53 +155,54 @@ class TestMotorState(IsolatedAsyncioTestCase):
         assert self.card.payload()["state"] == "waiting"
         assert_no_readings(self.card.payload())
 
-    async def test_canvas_uses_adam_motor_fields_in_axis_order(self):
+    async def test_canvas_publishes_diagnostics_without_joint_telemetry(self):
         ws = await self.start_card()
-        axes = [f"{part}_joint_{i}" for part, count in (("left", 7), ("right", 7), ("body", 4), ("head", 2))
-                for i in range(1, count + 1)]
-        keys = [f"motor_{idx:02d}_{name}_{field}" for idx, name in enumerate(axes)
-                for field in ("position_rad", "velocity_rad_s", "torque_nm")]
-        assert self.canvas_frame() == dict.fromkeys(keys)
-        for group in GROUPS:
-            for i, name in enumerate(GROUPS[group]):
-                idx = axes.index(name)
-                self.frames[JOINTS]["params"]["pos"][group][i] = idx / 10
-                self.frames[JOINTS]["params"]["vel"][group][i] = -idx / 10
-                self.frames[SCOPE]["params"][group][i] = idx - 10
-        self.frames[SERVO]["params"]["extend"]["error_code"][1] = 35
+        expected_sources = {"hardware/servo_status", "hardware/hardware_status",
+                            "hardware/ethercat_slaves_status", "robot/system_status"}
+        assert {r["params"][0] for r in self.requests} == expected_sources
+        banks = self.frames[SERVO]["params"]
+        banks["left_arm"]["online"][3] = False
+        banks["right_arm"]["enable"][4] = True
+        banks["body"]["error"][0] = True
+        banks["extend"]["error_code"][1] = 35
         await self.feed(ws)
+        data = self.call("read")["data"]
         frame = self.canvas_frame()
-        assert list(frame) == keys
-        assert list(frame.values()) == [value for idx in range(20) for value in (idx / 10, -idx / 10, idx - 10)]
-        assert self.call("read")["data"]["head"][1]["error_code"] == 35
-
-        del self.frames[JOINTS]["params"]["vel"]["head"]
-        await ws.send_json(self.frames[JOINTS])
-        await until(lambda: self.card.payload()["head"][1]["dq"] is None)
-        assert self.canvas_frame() == {**frame, "motor_18_head_joint_1_velocity_rad_s": None,
-                                       "motor_19_head_joint_2_velocity_rad_s": None}
+        assert set(frame) == {"online", "enabled", "error", "error_code", "offline_joints", "disabled_joints",
+                              "motor_errors", "all_online", "all_enabled", "fault_count", "hardware_fault_code",
+                              "hardware_fault_message", "hardware_error_code", "is_hardware_error",
+                              "ethercat_slave_count", "ethercat_all_op", "powered_mask", "robot_mode",
+                              "state", "age_ms", "received_at_ms", "timestamp_ms", "timestamp_source", "sources"}
+        assert set(frame["sources"]) == expected_sources
+        rows = [row for group in GROUPS for row in data[group]]
+        for row in rows:
+            assert set(row) == {"name", "online", "enabled", "error", "error_code"}
+        for field in ("online", "enabled", "error", "error_code"):
+            assert len(frame[field]) == 20 and frame[field] == [row[field] for row in rows]
+        assert frame["offline_joints"] == [3]
+        assert frame["disabled_joints"] == [i for i in range(20) if i != 11]
+        assert frame["fault_count"] == 2
+        assert frame["motor_errors"] == [{"joint_index": 14, "name": "body_joint_1", "code": 0},
+                                         {"joint_index": 19, "name": "head_joint_2", "code": 35}]
+        assert frame["ethercat_slave_count"] == 2 and frame["ethercat_all_op"] is True
+        assert frame["robot_mode"] == 5 and frame["powered_mask"] == 0
 
     async def test_motor_mapping_and_zero_readings(self):
         ws = await self.start_card()
-        self.frames[SCOPE]["params"]["left_arm"][0] = -2.5
         await self.feed(ws)
         data = self.call("read")["data"]
         assert all(s["state"] == "online" for s in data["sources"].values())
-        motor_sources = [data["sources"][topic] for topic in (JOINTS, SCOPE, SERVO)]
-        assert data["age_ms"] == max(s["age_ms"] for s in motor_sources)
-        assert data["received_at_ms"] == min(s["received_at_ms"] for s in motor_sources)
+        assert data["age_ms"] == data["sources"][SERVO]["age_ms"]
+        assert data["received_at_ms"] == data["sources"][SERVO]["received_at_ms"]
         assert data["all_online"] is True and data["all_enabled"] is False
         assert data["fault_count"] == data["hardware_fault_code"] == data["powered_mask"] == 0
         assert data["hardware_fault_message"] == "" and data["robot_mode"] == 5
         assert data["ethercat_all_op"] is True and data["ethercat_slave_count"] == 2
         assert data["left_arm"][0] == {
-            "name": "left_joint_1", "q": 0.1, "dq": 0.02, "tau": -2.5,
-            "gravity_tau": self.frames[SCOPE]["params"]["left_arm_gravity"][0],
+            "name": "left_joint_1",
             "online": True, "enabled": False, "error": False, "error_code": 0}
         for group, names in GROUPS.items():
             assert [row["name"] for row in data[group]] == list(names)
-        assert data["head"][1]["gravity_tau"] is None
-        assert data["head"][1]["tau"] == 0
         banks = self.frames[SERVO]["params"]
         banks["body"]["error_code"] = [101, 102, 103, 104, 199, 199]
         banks["extend"]["error_code"] = [201, 202, 299, 299, 299, 299]
@@ -260,7 +262,8 @@ class TestMotorState(IsolatedAsyncioTestCase):
                 await ws.send_json(broken)
                 await until(lambda: self.card.payload()["sources"][topic]["state"] == "invalid")
                 data = self.card.payload()
-                assert data[output] is None and data["left_arm"][0]["q"] == 0.1
+                assert data[output] is None
+                assert data["head"][0]["online"] is (None if topic == SERVO else True)
                 assert data["state"] == ("invalid" if topic == SERVO else "online")
                 assert (data["received_at_ms"] is None) == (topic == SERVO)
                 await self.feed(ws)
@@ -268,7 +271,7 @@ class TestMotorState(IsolatedAsyncioTestCase):
     async def test_stale_topics_are_null_while_other_data_is_live(self):
         ws = await self.start_card()
         await self.feed(ws)
-        silent = (SCOPE, ETHERCAT)
+        silent = (SERVO, ETHERCAT)
         deadline = asyncio.get_running_loop().time() + 4
         while any(self.card.payload()["sources"][t]["state"] != "stale" for t in silent):
             assert asyncio.get_running_loop().time() < deadline
@@ -279,12 +282,12 @@ class TestMotorState(IsolatedAsyncioTestCase):
             await asyncio.sleep(0.03)
         data = self.card.payload()
         assert data["state"] == "stale" and data["age_ms"] >= 400
-        assert data["left_arm"][0]["tau"] is None and data["waist"][0]["gravity_tau"] is None
+        assert data["left_arm"][0]["online"] is None and data["waist"][0]["error_code"] is None
         assert data["ethercat_all_op"] is None and data["ethercat_slave_count"] is None
-        assert data["fault_count"] == 0 and data["hardware_fault_code"] == 0 and data["head"][0]["q"] == 0.1
+        assert data["fault_count"] is None and data["hardware_fault_code"] == 0 and data["robot_mode"] == 5
         frame = self.canvas_frame()
-        assert frame["motor_18_head_joint_1_position_rad"] == 0.1
-        assert all(v is None for k, v in frame.items() if k.endswith("_torque_nm"))
+        assert frame["online"] == frame["error_code"] == [None] * 20
+        assert frame["offline_joints"] is frame["disabled_joints"] is frame["motor_errors"] is None
         await self.feed(ws)
 
     async def test_expired_inventory_does_not_age_fresh_motor_data(self):
@@ -292,7 +295,7 @@ class TestMotorState(IsolatedAsyncioTestCase):
         await self.feed(ws)
         async def refresh_motors():
             while self.card.payload()["sources"][ETHERCAT]["state"] != "stale":
-                for topic in (JOINTS, SCOPE, SERVO, HARDWARE, SYSTEM):
+                for topic in (SERVO, HARDWARE, SYSTEM):
                     await ws.send_json(self.frames[topic])
                 await asyncio.sleep(0.03)
         await asyncio.wait_for(refresh_motors(), timeout=4)
@@ -301,7 +304,7 @@ class TestMotorState(IsolatedAsyncioTestCase):
         assert data["sources"][ETHERCAT]["state"] == "stale"
         assert data["sources"][ETHERCAT]["age_ms"] >= 400
         assert data["ethercat_slave_count"] is None and data["ethercat_all_op"] is None
-        assert self.canvas_frame()["motor_19_head_joint_2_position_rad"] == 0.2
+        assert self.canvas_frame()["online"] == [True] * 20
 
     async def test_disconnect_and_reconnect_start_with_empty_cache(self):
         ws = await self.start_card()
@@ -314,8 +317,8 @@ class TestMotorState(IsolatedAsyncioTestCase):
         await ws.send_json(self.frames[SERVO])
         await until(lambda: self.card.payload()["all_online"] is True)
         data = self.card.payload()
-        assert data["state"] == "waiting" and data["head"][0]["q"] is None
-        assert data["hardware_fault_code"] is None and data["age_ms"] is None
+        assert data["state"] == "online" and data["head"][0]["online"] is True
+        assert data["hardware_fault_code"] is None and data["age_ms"] is not None
         await self.feed(ws)
         assert self.requests == self.subscriptions * 2
 

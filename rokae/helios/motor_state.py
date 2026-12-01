@@ -7,7 +7,10 @@ import time
 
 from common.vendor_runtime import tool
 from .feedback import GROUPS
-from .motor_feedback import ETHERCAT, HARDWARE, JOINTS, SCOPE, SERVO, SYSTEM, MotorFeedback
+from .motor_feedback import ETHERCAT, HARDWARE, SERVO, SYSTEM, MotorFeedback
+
+
+SERVO_FIELDS = ("online", "enabled", "error", "error_code")
 
 
 class HeliosMotorState:
@@ -22,8 +25,8 @@ class HeliosMotorState:
 
     def get_tool(self):
         sensor = tool("motor_state", "sensor",
-                      "Helios-2.1 motor feedback at 5 Hz: position (rad), velocity (rad/s) and torque (Nm) "
-                      "for 20 motors. Use read for gravity torque, servo flags and controller diagnostics. "
+                      "Helios-2.1 motor diagnostics at 5 Hz: online, enable and fault status for 20 axes, "
+                      "controller faults, EtherCAT status and power state. Use read for named motor records. "
                       "iNex does not report motor temperature, current or voltage.",
                       topic_out=self._topics)
         sensor["readOnly"] = True
@@ -84,8 +87,6 @@ class HeliosMotorState:
 
     def payload(self):
         status, values = self._feedback.snapshot()
-        joints = values.get(JOINTS, {})
-        torques = values.get(SCOPE, {})
         servos = values.get(SERVO, {})
         hardware = values.get(HARDWARE, {})
         bus = values.get(ETHERCAT, {})
@@ -106,13 +107,8 @@ class HeliosMotorState:
         for group, names in GROUPS.items():
             rows = []
             for name in names:
-                joint = joints.get(name, {})
-                torque = torques.get(name, {})
                 servo = servos.get(name, {})
-                rows.append({"name": name, "q": joint.get("q"), "dq": joint.get("dq"),
-                             "tau": torque.get("motor_torque_nm"), "gravity_tau": torque.get("gravity_torque_nm"),
-                             "online": servo.get("online"), "enabled": servo.get("enabled"),
-                             "error": servo.get("error"), "error_code": servo.get("error_code")})
+                rows.append({"name": name, **{field: servo.get(field) for field in SERVO_FIELDS}})
             result[group] = rows
         return result
 
@@ -120,13 +116,16 @@ class HeliosMotorState:
         if self._publisher is None:
             return
         snapshot = self.payload()
-        motors = (row for group in GROUPS for row in snapshot[group])
-        signals = {}
-        for idx, motor in enumerate(motors):
-            prefix = f"motor_{idx:02d}_{motor['name']}"
-            signals[f"{prefix}_position_rad"] = motor["q"]
-            signals[f"{prefix}_velocity_rad_s"] = motor["dq"]
-            signals[f"{prefix}_torque_nm"] = motor["tau"]
+        motors = [motor for group in GROUPS for motor in snapshot[group]]
+        signals = {field: [motor[field] for motor in motors] for field in SERVO_FIELDS}
+        fresh = snapshot["state"] == "online"
+        signals["offline_joints"] = [i for i, m in enumerate(motors) if not m["online"]] if fresh else None
+        signals["disabled_joints"] = [i for i, m in enumerate(motors) if not m["enabled"]] if fresh else None
+        signals["motor_errors"] = [
+            {"joint_index": i, "name": m["name"], "code": m["error_code"]}
+            for i, m in enumerate(motors) if m["error"] or m["error_code"]
+        ] if fresh else None
+        signals.update({key: value for key, value in snapshot.items() if key not in GROUPS})
         msg = self._message_type()
         msg.data = json.dumps(signals, allow_nan=False)
         self._publisher.publish(msg)
