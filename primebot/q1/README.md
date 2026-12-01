@@ -20,7 +20,7 @@
 
 镜像内保留该版本的运行时共享库（`/opt/iceoryx/lib`），否则动态加载失败；这是官方运控模式下读取关节的必要成本，头部与构建工具均留在 builder 阶段。实测增量约数 MB，具体见镜像体积。
 
-`iox_reader.cpp` 与 `build_iox_reader.sh` 随仓库保留，供设备侧手工重建与审计；脚本会输出新的 SHA-256，设备 iceoryx 版本变化时应同步升级 Dockerfile 的 `ICEORYX_VERSION`。
+`iox_reader.cpp` 与 `build_iox_reader.sh` 随仓库保留，供设备侧手工重建与审计；生成的 `iox_reader` 已加入 `.gitignore`，避免二进制入库；脚本会输出新的 SHA-256，设备 iceoryx 版本变化时应同步升级 Dockerfile 的 `ICEORYX_VERSION`。
 
 运行容器必须与设备一致：`network_mode: host`、`ipc: host`、`pid: host`、uid/gid 1000，并共享 `/tmp`（RouDi 套接字）。仪表盘片段与 compose 片段均已包含这些字段，并有契约测试守护。仅加载可信代码，不新增 privileged 或 Docker socket 挂载。
 
@@ -36,7 +36,7 @@
 
 ### 验证与未验收项
 
-本地 11 项契约测试通过（`test_joints.py` 6 项、`test_dual.py` 5 项）。机载实测：官方模式 `live`，22 关节，`transport=iceoryx`，IMU `live`，样本年龄约 0.13 秒。
+本地 17 项契约测试通过（`test_joints.py` 7 项、`test_dual.py` 8 项、`test_deploy_contract.py` 2 项）。机载实测：官方模式 `live`，22 关节，`transport=iceoryx`，IMU `live`，样本年龄约 0.13 秒。
 
 尚未完成：低层运控模式下 ROS 2 路的现场复核；肘部角度与实机的精度核对；正式 PR 镜像构建与画布验收。读取恢复不等于模型精度验收。
 
@@ -76,8 +76,6 @@ python3 primebot/q1/deploy/q1.py stop
 
 - **Apple 芯片 Mac**使用 Docker Desktop。启动命令同时管理宿主机的 DDS 转发、容器内的 UDP 转发和 driver。见 [Mac 有线联调说明](tests/mac/README.md)。
 - **Linux ARM64** 上，Core 和 Q1 driver 都使用主机网络，driver 直接通过 Q1 网段读取厂商 DDS。脚本默认读取主机的 `/opt/phanthy-motus/dds-local.xml`，并连接 `https://localhost:15678`。若本机 Core 使用 HTTP 或 XML 在其他位置，可运行 `start --core-url http://127.0.0.1:15678 --core-dds /实际路径/dds-local.xml`。团队的 Linux 部署流程也可继续使用原有 [部署配置](deploy/service.yml)。
-
-镜像编译启元 SDK 提交 `618d995d4362f981ab5945624f8be9343c2cb68b` 的 `aimdk_msgs` 包。构建从[启元开发者社区](https://dev.primebot.com/download)下载官方 v1.1.8.0 SDK，校验 ZIP 的 SHA-256，仅将 `aimdk_msgs` 放进编译工作空间。相同 ZIP 的镜像地址可用构建参数 `Q1_SDK_URL` 指定。colcon 和 rosidl 生成消息接口，`nav_msgs`、`sensor_msgs` 是厂商包声明的消息依赖，Fast DDS 和 PyYAML 分别用于通信与加载驱动配置。机器人读取进程在域 0 使用厂商 DDS 配置，Motus 侧在域 42 使用 Core 的 DDS 配置。Core 通过 `http://localhost:15748/mcp` 访问驱动。驱动沿用 X2 的 Motus 公共运行时。[启元消息源码](https://github.com/PrimebotTech/primebot-q1-sdk/tree/618d995d4362f981ab5945624f8be9343c2cb68b/aimdk_msgs) · [X2 驱动](../../agibot/AimDK_X2/main.py)
 
 在已接入 Q1 的 Linux ROS 环境加载启元工作空间后，可用下列命令核对原始 BMS 消息。
 

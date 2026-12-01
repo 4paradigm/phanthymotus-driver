@@ -78,3 +78,20 @@ class JointContracts(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UrdfIndex(unittest.TestCase):
+    def test_idx_uses_full_urdf_joint_index(self):
+        from joints import joint_index_map, decode_joints, model_joint_names
+        index_map = joint_index_map()
+        self.assertEqual(len(index_map), 25)
+        self.assertEqual(index_map["left_wrist_yaw_joint"], 18)  # fixed, still indexed
+        self.assertEqual(index_map["right_shoulder_pitch_joint"], 19)
+        names = model_joint_names()
+        result = decode_joints(message(names), names)
+        by_name = {item["name"]: item["idx"] for item in result["joints"]}
+        for name in names:
+            self.assertEqual(by_name[name], index_map[name])
+        # The movable ordinal would be 18 here; a name-based lookup keeps 19.
+        self.assertNotEqual(by_name["right_shoulder_pitch_joint"],
+                            names.index("right_shoulder_pitch_joint"))

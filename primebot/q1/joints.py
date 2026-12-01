@@ -5,6 +5,7 @@ import math
 import multiprocessing
 import time
 import xml.etree.ElementTree as ET
+from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 
@@ -48,6 +49,22 @@ def model_joint_names(path=MODEL):
             if j.attrib.get("type") in ("revolute", "continuous", "prismatic")]
 
 
+@lru_cache(maxsize=4)
+def joint_index_map(path=MODEL):
+    """Full `<joint>` index for every URDF joint, fixed joints included.
+
+    Telemetry only carries movable joints, but a renderer that indexes the URDF
+    joint list needs positions in that full list: Q1 has a fixed
+    left_wrist_yaw_joint between the arms, so movable ordinals would shift the
+    whole right arm by one.
+    """
+    if not Path(path).is_file():
+        return {}
+    root = ET.parse(path).getroot()
+    return {joint.attrib["name"]: index
+            for index, joint in enumerate(root.findall("joint"))}
+
+
 def decode_joints(msg, expected):
     """Match by name, never by the vendor array's changing order."""
     by_name = {}
@@ -62,10 +79,11 @@ def decode_joints(msg, expected):
     unknown = sorted(set(by_name) - set(expected))
     if missing or unknown:
         raise ValueError(f"Joint/model mismatch: missing={missing}, unknown={unknown}")
+    index_map = joint_index_map()
     joints = []
-    for idx, name in enumerate(expected):
+    for ordinal, name in enumerate(expected):
         j = by_name[name]
-        joints.append({"idx": idx, "name": name, "q": j.position,
+        joints.append({"idx": index_map.get(name, ordinal), "name": name, "q": j.position,
                        "dq": j.velocity, "tau": j.effort,
                        "coil_temperature_c": j.coil_temp,
                        "motor_temperature_c": j.motor_temp})

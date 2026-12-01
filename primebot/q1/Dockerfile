@@ -1,5 +1,7 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
 ARG ICEORYX_VERSION=v2.95.4
+# Immutable commit behind tag v2.95.4; archives are verified below.
+ARG ICEORYX_COMMIT=c616c3bd0f4147af6d5b33e89f66136da50d7902
 
 # Build the exact iceoryx version used by Q1 plus a read-only subscriber.
 # The final image keeps only the runtime libraries and the reader; headers,
@@ -7,14 +9,17 @@ ARG ICEORYX_VERSION=v2.95.4
 FROM ${ROS_BASE_IMAGE} AS iox_builder
 ARG DEBIAN_FRONTEND=noninteractive
 ARG ICEORYX_VERSION
+ARG ICEORYX_COMMIT
 RUN apt-get update && apt-get install -y --no-install-recommends \
       cmake build-essential curl ca-certificates libacl1-dev && \
     rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
-      "https://github.com/eclipse-iceoryx/iceoryx/archive/refs/tags/${ICEORYX_VERSION}.tar.gz" \
+      "https://github.com/eclipse-iceoryx/iceoryx/archive/${ICEORYX_COMMIT}.tar.gz" \
       -o /tmp/iceoryx.tar.gz && \
     mkdir -p /tmp/iceoryx && \
     tar -xzf /tmp/iceoryx.tar.gz -C /tmp/iceoryx --strip-components=1 && \
+    echo "37f5b319ccf168c442e9057d16d7e09a019b359fbfe36e2786bd8d8d931d66aa  /tmp/iceoryx/VERSION" | sha256sum -c - && \
+    echo "e8a77b371040e6690e597ba51d94e0ad97176f1091aa38560f77040f23fdbf35  /tmp/iceoryx/iceoryx_meta/CMakeLists.txt" | sha256sum -c - && \
     cmake -S /tmp/iceoryx/iceoryx_meta -B /tmp/iceoryx/build \
       -DCMAKE_BUILD_TYPE=Release -DBUILD_TEST=OFF -DBUILD_EXAMPLES=OFF \
       -DBUILD_SHARED_LIBS=ON -DCMAKE_INSTALL_PREFIX=/opt/iceoryx && \
