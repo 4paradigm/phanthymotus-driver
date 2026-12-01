@@ -367,7 +367,7 @@ m/s 与 rad/s）驱动底盘。给 actucore 的 `navi` 这类策略用 —— �
 反过来，`loco` 有动作在飞时这张卡片拒绝启动。人和 LLM 的显式指令优先于正在跑的
 策略，这个方向不能反。
 
-姿态门槛是 `workmode == 2`（walking），**按每条指令检查**而不是在 `start` 时：
+姿态门槛与所选步态一致（仅腿部为模式 2、全身为模式 3），**按每条指令检查**而不是在 `start` 时：
 启动是接线事件，机器人那一刻常常是趴着的，拒绝启动会连累整张画布。
 
 `dry_run` / `rotate_only` / `require_standing` 三个开关在卡片上就能改（`configSchema`），
@@ -420,6 +420,8 @@ navi 流水线时仍保留 `dry_run: true`，用于核对视觉控制方向。�
 非零运动指令按实际反馈模式选择：全身模式 3 使用 SDK `RUN`，仅腿部模式保留 `DEFAULT`。
 动作结束归零、目标移动刹停及显式 `stop_move` 保留直接发送 `DEFAULT` 零速的路径。
 `loco.move` 的 `vx` 是归一化输入，`duration` 是秒，均不是目标距离。
+`vx`、`vy`、`vyaw` 须为 `[-1, 1]` 内的有限数，`duration` 须为不小于 0 的有限数；
+越界、布尔值或非法输入直接报错，不抢占现有运动，也不发送运动指令。`duration=0` 保留连续模式。
 全身模式下 `0 < vx < 0.9` 按 `0.9` 下发，结果中的 `vx` 为实际输入；`vx=0` 仍为零，
 仅腿部、倒退、横移与转向输入不变。此补偿用于起步，不保证两种模式速度相同。
 相对移动需要同时填写 `x_m`、`y_m`，直行时 `y_m` 填 0。
@@ -444,14 +446,19 @@ navi 流水线时仍保留 `dry_run: true`，用于核对视觉控制方向。�
 超时、保护或断连会返回错误，发送中断时保留 `command_may_have_been_sent`。
 该功能依赖机器人模式服务的网络可达性及固件支持。
 
-`loco_servo` 也提供同一 `walking_mode` 动作，并同步选择速度标定。保持工程运行，先在 navi
-执行 `stop_navigation`，再在 servo 的 `ACTION` 选择 `stop_stream` 并执行，停止并释放速度流（返回 `idle`）。
-待机器人站稳后，选择 `walking_mode` 切换步态；随后停止并重新开启智能控制，让 navi 读取新
-`control_interface`。`pause` 保留订阅，不能代替停流；`stop_stream` 后的 `resume` 不会重启数据流。
+`loco_servo` 也提供同一 `walking_mode` 动作，并同步选择速度标定。保持工程运行，在 servo
+执行 `pause`，待机器人站稳后执行 `walking_mode`，最后执行 `resume`。切换期间保留订阅与
+后台线程，不会自动恢复运动，无需 `stop_stream`、重启智能控制或更新 navi。
+两种步态对上游固定公布共有速度范围：默认非零前进为 `0.45–0.50 m/s`，转向上限为
+`0.83 rad/s`、站立/行进转向门槛为 `0.50/0.38 rad/s`。内部仍用各自标定换算 SDK 输入；
+代价是 navi 不再使用仅腿部的较低速度或全身的较高转速。单独使用 `loco` 不受此范围影响。
+切换后 navi 的限值保持不变是正常的；如原导航任务已超时或结束，重新执行 `navigate_to` 即可。
+`stop_stream` 继续用于释放订阅，执行后单独 `resume` 不会重新建立连接。
 仅腿部保留 `plugins.loco_servo` 原有七项速度参数，全身使用独立的
 `whole_body_calibration`（七项均须填写），不自动套用仅腿部标定。
-`info.walking_model`、`control_interface.calibration` 和 `limits` 反映当前所选参数。
-全身模式声明 `limits.zero_immediate`，流式零速直接生效，非零输入仍受原有步长限制。
+`info.walking_model` 和 `info.calibration` 反映当前步态与实际换算参数；
+`control_interface.calibration.profiles` 列出两套标定，`limits` 是固定共有范围。
+全身流式零速仍直接生效，仅腿部保留原有停止方式；非零输入仍受各自步长限制。
 流式发送按实际模式选取指令：全身模式 3 使用 SDK `RUN`（含零速），其余模式保留 `DEFAULT`；
 显式 `stop_move` 保留原有直接刹停路径。
 外部改变机器人模式后，流式指令会被拒绝并清零，须重新选择对应步态。

@@ -762,6 +762,12 @@ class LocoPlugin:
 
         handler = None
         if tool_name == "loco" and action == "move":
+            # Validate before the common preemption path below.  An invalid
+            # request must not pause loco_servo or otherwise disturb a move
+            # that is already running.
+            validation_error = self._validate_loco_move_args(args)
+            if validation_error is not None:
+                return validation_error
             handler = lambda: self._do_move(args)
         elif tool_name == "loco_relative_move" and action == "rotate":
             return self._do_rotate(args)
@@ -840,6 +846,12 @@ class LocoPlugin:
             return self._do_move_impl(args)
 
     def _do_move_impl(self, args: dict) -> dict:
+        # Keep the worker-side entry safe for direct callers too; this check
+        # must precede mode feedback and all move-thread/SDK side effects.
+        validation_error = self._validate_loco_move_args(args)
+        if validation_error is not None:
+            return validation_error
+
         mode_error = self._rotate_mode_error()
         if mode_error is not None:
             return mode_error
@@ -909,6 +921,35 @@ class LocoPlugin:
             self._move_thread = threading.Thread(target=_move_continuous, daemon=True, name="bumi_move")
             self._move_thread.start()
             return {"state": "moving", "vx": vx, "vy": vy, "vyaw": vyaw, "duration": "continuous (5s watchdog)"}
+
+    @staticmethod
+    def _validate_loco_move_args(args: dict) -> dict | None:
+        """Reject malformed velocity/duration inputs before touching hardware."""
+        for field in ("vx", "vy", "vyaw"):
+            if field not in args:
+                continue
+            raw = args[field]
+            try:
+                value = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                return {"state": "error",
+                        "error": f"{field} must be a finite number in [-1, 1]"}
+            if (isinstance(raw, bool) or not math.isfinite(value)
+                    or not -1.0 <= value <= 1.0):
+                return {"state": "error",
+                        "error": f"{field} must be a finite number in [-1, 1]"}
+
+        if "duration" in args:
+            raw = args["duration"]
+            try:
+                value = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                return {"state": "error",
+                        "error": "duration must be a finite number >= 0"}
+            if isinstance(raw, bool) or not math.isfinite(value) or value < 0:
+                return {"state": "error",
+                        "error": "duration must be a finite number >= 0"}
+        return None
 
     def _stop_move(self) -> dict:
         walking_mode = getattr(self, "_walking_mode", None)

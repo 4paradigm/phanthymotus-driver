@@ -326,6 +326,40 @@ def build_descriptor(calibration: Calibration,
     }
 
 
+def build_shared_descriptor(calibrations: dict, expected_hz: float) -> dict:
+    """A fixed SI command range that an unchanged upstream policy can cache."""
+    descriptors = [build_descriptor(calibration, expected_hz)
+                   for calibration in calibrations.values()]
+    descriptor = descriptors[0]
+    if len(descriptors) == 1:
+        return descriptor
+
+    limits = descriptor["limits"]
+    for key, combine in (("lower", max), ("upper", min),
+                         ("min_magnitude", max), ("min_magnitude_moving", max)):
+        limits[key] = [combine(item["limits"][key][axis] for item in descriptors)
+                       for axis in range(DOF)]
+    for axis in (0, 1, 5):
+        if max(limits["min_magnitude"][axis],
+               limits["min_magnitude_moving"][axis]) >= limits["upper"][axis]:
+            raise CalibrationError(
+                f"No shared walking-mode velocity range for {AXIS_NAMES[axis]}")
+    # Each gait keeps its existing slew/zero behaviour.  The public bound must
+    # also cover a whole-body immediate stop anywhere in the shared range.
+    limits["max_delta_per_step"] = [
+        max(abs(limits["lower"][axis]), abs(limits["upper"][axis]),
+            *(item["limits"]["max_delta_per_step"][axis] for item in descriptors))
+        for axis in range(DOF)]
+    descriptor["footprint"] = {**descriptor["footprint"], "source": "estimate",
+                               "arms": "whole-body-gait"}
+    descriptor["calibration"] = {
+        "calibration_source": "estimate",
+        "profiles": {model: calibration.as_dict()
+                     for model, calibration in calibrations.items()},
+    }
+    return descriptor
+
+
 class LocoServoPlugin:
     """One card, one input topic, one sink, one repeat thread."""
 
@@ -373,7 +407,8 @@ class LocoServoPlugin:
             self._calibrations["whole_body"] = Calibration(whole_body)
         self._walking_model = "lower_body"
         self._mode_switching = False
-        self._descriptor_raw = build_descriptor(self._calibration, self._expected_hz)
+        self._stream_descriptor = build_shared_descriptor(self._calibrations, self._expected_hz)
+        self._descriptor_raw = self._gait_descriptor()
         self._descriptor = parse_descriptor(self._descriptor_raw)
 
         self._lock = threading.RLock()
@@ -444,7 +479,7 @@ class LocoServoPlugin:
                 "properties": {
                     "action": {"type": "string",
                                "enum": ["start", "stop", "pause", "resume", "stop_stream", "info"],
-                               "description": "stop_stream=停止流控制并释放订阅；切换步态后需重启项目。"},
+                               "description": "pause 后切换步态，resume 恢复，无需重启项目；stop_stream 释放订阅。"},
                     "input_topic": {"type": "string",
                                     "description": "control/velocity 指令流话题"},
                 },
@@ -535,22 +570,26 @@ class LocoServoPlugin:
             return {"state": "error", "command_sent": False,
                     "error": "行走模式切换未启用。"}
         with self._lock:
-            if self._running or self._mode_switching:
+            if self._mode_switching or (self._running and not self._paused):
                 return {"state": "error", "command_sent": False,
-                        "error": "请先停止 navi 导航并执行 stop_stream，再切换模式并重新启动项目。"}
+                        "error": "请先执行 pause 并确认机器人站稳，再切换行走模式。"}
             self._mode_switching = True
         try:
             result = walking_mode.dispatch("walking_mode", {"walking_model": model})
             if result.get("state") == "completed":
                 with self._lock:
+                    changed = model != self._walking_model
                     self._calibration = self._calibrations[model]
                     self._walking_model = model
-                    self._descriptor_raw = build_descriptor(self._calibration, self._expected_hz)
-                    if model == "whole_body":
-                        # A stop must not leave a below-deadband forward input.
-                        self._descriptor_raw["limits"]["zero_immediate"] = True
+                    self._descriptor_raw = self._gait_descriptor()
                     self._descriptor = parse_descriptor(self._descriptor_raw)
                     self._target = (0.0, 0.0, 0.0)
+                    if self._running and changed:
+                        self._sink = ControlSink(
+                            self._descriptor, self._apply,
+                            on_watchdog=self._hold, on_abort=self._hold,
+                            min_stamp_ms=int(time.time() * 1000))
+                        self._sink.rebase([0.0] * DOF)
                     self._invalidate_mode_cache()
             return {"action": "walking_mode", **result}
         finally:
@@ -726,14 +765,16 @@ class LocoServoPlugin:
             # A pause may be caused by a card that changes workmode; clear its
             # displayed status before the next per-command controller read.
             self._invalidate_mode_cache()
-        if halted:
-            self._set_activity("paused", "paused", "operator paused the stream")
-            self._hold()
-        else:
-            self._set_activity("waiting", "resume_armed",
-                               "waiting for a fresh valid command")
-        return {"state": "paused" if halted else "running",
-                "input": self._input_topic}
+            if halted:
+                self._set_activity("paused", "paused", "operator paused the stream")
+                self._hold()
+                if self._sink is not None:
+                    self._sink.rebase([0.0] * DOF)
+            else:
+                self._set_activity("waiting", "resume_armed",
+                                   "waiting for a fresh valid command")
+            return {"state": "paused" if halted else "running",
+                    "input": self._input_topic}
 
     def _stop(self):
         with self._lock:
@@ -775,6 +816,7 @@ class LocoServoPlugin:
                 "rotate_only": self._rotate_only,
                 "require_standing": self._require_standing,
                 "walking_model": self._walking_model,
+                "calibration": self._calibration.as_dict(),
                 "suppressed_translations": self._suppressed,
                 "applied": self._applied,
                 "holds": self._holds,
@@ -804,16 +846,23 @@ class LocoServoPlugin:
         difference can reach an operator. `calibration` is in the descriptor for
         the same reason.
         """
-        out = dict(self._descriptor_raw)
-        out["walking_model"] = self._walking_model
-        if self._walking_model == "whole_body":
-            out["footprint"] = {**out["footprint"], "source": "estimate",
-                                "arms": "whole-body-gait"}
+        out = dict(self._stream_descriptor)
+        if len(self._calibrations) == 1:
+            out["walking_model"] = self._walking_model
         if self._dry_run:
             out["dry_run"] = True
         if self._rotate_only:
             out["rotate_only"] = True
         return out
+
+    def _gait_descriptor(self):
+        """Keep gait-specific slew/braking inside the fixed input range."""
+        descriptor = build_descriptor(self._calibration, self._expected_hz)
+        for key in ("lower", "upper", "min_magnitude", "min_magnitude_moving"):
+            descriptor["limits"][key] = self._stream_descriptor["limits"][key]
+        if self._walking_model == "whole_body":
+            descriptor["limits"]["zero_immediate"] = True
+        return descriptor
 
     # ── arbitration with the call-shaped cards ───────────────────────────────
 

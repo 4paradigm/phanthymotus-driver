@@ -258,6 +258,66 @@ def test_move_action_command_and_final_brake(monkeypatch, mode, command, duratio
     assert fake.cmds[-1] == (0, 0, 0)
 
 
+class _ServoProbe:
+    def __init__(self):
+        self.pause_calls = []
+        self.owner_changes = []
+
+    def pause_for_explicit_command(self, reason):
+        self.pause_calls.append(reason)
+        return True
+
+    def set_explicit_velocity_owner(self, owned):
+        self.owner_changes.append(owned)
+
+
+@pytest.mark.parametrize("field, value", [
+    ("vx", -1.01), ("vy", 1.01), ("vyaw", float("nan")),
+    ("vx", float("inf")), ("vy", True), ("vyaw", None),
+    ("duration", -0.01), ("duration", float("inf")),
+    ("duration", False), ("duration", ""), ("duration", "not-a-number"),
+])
+def test_loco_move_rejects_invalid_inputs_before_servo_or_sdk(monkeypatch, field, value):
+    module, _ = _load_device(monkeypatch)
+    fake = FakeHighCtrl(mode=3)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    servo = _ServoProbe()
+    plugin.attach_servo(servo)
+
+    def unexpected_mode_read():
+        raise AssertionError("invalid move must not read SDK mode")
+
+    fake.get_mode = unexpected_mode_read
+    result = plugin.dispatch("move", {"_tool_name": "loco", field: value})
+
+    assert result["state"] == "error"
+    assert field in result["error"]
+    assert plugin._move_thread is None
+    assert servo.pause_calls == []
+    assert servo.owner_changes == []
+    assert fake.cmds == []
+
+
+def test_loco_move_accepts_numeric_strings_without_changing_startup_compensation(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    fake = FakeHighCtrl(mode=3)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    try:
+        result = plugin.dispatch("move", {
+            "_tool_name": "loco", "vx": "0.5", "vy": "-0.2",
+            "vyaw": "0.1", "duration": "0.04",
+        })
+        assert result == {
+            "state": "moving", "vx": 0.9, "vy": -0.2,
+            "vyaw": 0.1, "duration": 0.04,
+        }
+        plugin._move_thread.join(2)
+        assert not plugin._move_thread.is_alive()
+        assert any(cmd[:3] == (0.9, -0.2, 0.1) for cmd in fake.cmds)
+    finally:
+        plugin._stop_move()
+
+
 @pytest.mark.parametrize("mode, command", [(2, "DEFAULT"), (3, "RUN")])
 def test_target_motion_command_and_feedback_independent_brake(monkeypatch, mode, command):
     module, _ = _load_device(monkeypatch)

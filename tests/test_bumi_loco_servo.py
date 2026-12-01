@@ -238,7 +238,7 @@ def test_whole_body_explicit_zero_stops_each_axis_without_slew_residue(velocity)
     loco._walking_mode = SimpleNamespace(
         dispatch=lambda action, args: {"state": "completed", "mode_verified": True})
     assert card.dispatch("walking_mode", {"walking_model": "whole_body"})["state"] == "completed"
-    assert card._interface()["limits"]["zero_immediate"] is True
+    assert card._descriptor.zero_immediate is True
     sink = _sink(card)
     assert card._submit(sink, _command([velocity, 0, 0, 0, 0, 0.8], seq=1)).applied
 
@@ -404,9 +404,11 @@ def test_canvas_stop_stream_allows_mode_change_and_restart_with_new_calibration(
         assert len(loco.published) == stopped_count
 
         assert card.dispatch("walking_mode", {"walking_model": model})["state"] == "completed"
-        descriptor = card.dispatch("info", {})["control_interface"]
-        assert descriptor["walking_model"] == model
-        assert descriptor["calibration"]["full_scale_vx_mps"] == full_scale
+        info = card.dispatch("info", {})
+        descriptor = info["control_interface"]
+        assert info["walking_model"] == model
+        assert info["calibration"]["full_scale_vx_mps"] == full_scale
+        assert descriptor["calibration"]["profiles"][model]["full_scale_vx_mps"] == full_scale
         assert card._sink is None  # switching never resumes the old stream
 
         restarted = card.dispatch("start", {"input_topic": "/nav/cmd"})
@@ -448,6 +450,148 @@ def test_canvas_stop_stream_cancels_inflight_mode_change():
     assert results[0]["code"] == "cancelled"
     assert card._info()["walking_model"] == "lower_body"
     assert card._info()["state"] == "idle"
+
+
+def _streaming_gait_card(monkeypatch):
+    profile = {**loco_servo.DEFAULTS, "full_scale_vx_mps": 0.5,
+               "min_vx_mps": 0.45, "full_scale_wz_rads": 1.24,
+               "min_wz_rads": 0.5, "min_wz_moving_rads": 0.38}
+    controller, loco = FakeHighCtrl(), FakeLoco()
+    card = _card(high_ctrl=controller, loco=loco, whole_body_calibration=profile)
+    opened, destroyed = [], []
+
+    def switch(_action, args):
+        controller.mode = 3 if args["walking_model"] == "whole_body" else 2
+        return {"state": "completed", "mode_verified": True}
+
+    def open_node(_topic):
+        node = object()
+        opened.append(node)
+        return node
+
+    loco._walking_mode = SimpleNamespace(dispatch=switch)
+    card._executor = object()
+    monkeypatch.setattr(card, "_open", open_node)
+    monkeypatch.setattr(card, "_destroy_node", destroyed.append)
+    assert card.dispatch("start", {"input_topic": "/nav/cmd"})["state"] == "running"
+    return card, loco, opened, destroyed
+
+
+def test_shared_interface_has_usable_bounds_and_keeps_real_gait_calibrations(monkeypatch):
+    card, loco, _, _ = _streaming_gait_card(monkeypatch)
+    try:
+        descriptor = card._interface()
+        parse_descriptor(descriptor)
+        limits = descriptor["limits"]
+        assert limits["upper"][0] == 0.5 and limits["min_magnitude"][0] == 0.45
+        assert limits["upper"][5] == 0.83 and limits["min_magnitude"][5] == 0.5
+        assert limits["min_magnitude_moving"][5] == 0.38
+        profiles = descriptor["calibration"]["profiles"]
+        assert profiles["lower_body"]["full_scale_vx_mps"] == 0.55
+        assert profiles["whole_body"]["full_scale_vx_mps"] == 0.5
+        assert descriptor["footprint"]["source"] == "estimate"
+        assert "updates_topic" not in descriptor
+        assert "revision" not in descriptor
+        # A frame beyond the common ceiling is refused even in lower-body mode.
+        card._on_message(SimpleNamespace(data=json.dumps(_command([0.51, 0, 0, 0, 0, 0]))))
+        assert card._last_command["verdict"] == "REJECTED"
+        assert not any(any(value for value in command) for command in loco.published)
+    finally:
+        card.dispatch("stop", {})
+
+
+def test_pause_switch_resume_works_with_one_cached_legacy_interface(monkeypatch):
+    card, loco, opened, destroyed = _streaming_gait_card(monkeypatch)
+    thread = card._repeat_thread
+    # An old navi reads the interface only once and never echoes a revision.
+    cached = json.loads(json.dumps(card._interface()))
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    try:
+        for seq, model, scale in ((10, "whole_body", 0.5), (20, "lower_body", 0.55)):
+            assert card.dispatch("pause", {})["state"] == "paused"
+            old_command = _command([0.45, 0, 0, 0, 0, 0], seq=seq)
+            clock[0] += 0.01
+            assert card.dispatch("walking_mode", {"walking_model": model})["state"] == "completed"
+            assert card._info()["state"] == "paused"
+            assert card._interface() == cached
+            assert len(opened) == 1 and destroyed == []
+            assert card._sub_node is opened[0] and card._repeat_thread is thread
+            assert card._target == (0, 0, 0)
+            assert card.dispatch("resume", {})["state"] == "running"
+            card._on_message(SimpleNamespace(data=json.dumps(old_command)))
+            assert card._last_command["verdict"] == "REJECTED"
+            assert "predates" in card._last_command["reason"]
+            assert card._target == (0, 0, 0)
+            # Keep the same SI command and producer session; allow the original
+            # gait-specific acceleration limiter to reach it in two frames.
+            for offset in (1, 2):
+                card._on_message(SimpleNamespace(data=json.dumps(
+                    _command([0.45, 0, 0, 0, 0, 0], seq=seq + offset))))
+                expected = "CLAMPED" if model == "lower_body" and offset == 1 else "APPLIED"
+                assert card._last_command["verdict"] == expected
+                if expected == "CLAMPED":
+                    assert card._target[0] == pytest.approx(0.25 / scale)
+            assert card._target[0] == pytest.approx(0.45 / scale)
+            assert loco.published[-1][0] == pytest.approx(0.45 / scale, abs=1e-6)
+            assert card._info()["walking_model"] == model
+            assert card._info()["calibration"]["full_scale_vx_mps"] == scale
+            assert card._descriptor.max_delta_per_step[0] <= cached["limits"]["max_delta_per_step"][0]
+    finally:
+        card.dispatch("stop", {})
+    assert destroyed == opened and not thread.is_alive()
+
+
+def test_disjoint_gait_velocity_ranges_are_rejected():
+    with pytest.raises(loco_servo.CalibrationError, match="shared.*vx"):
+        _card(full_scale_vx_mps=0.3, whole_body_calibration={
+            **loco_servo.DEFAULTS, "full_scale_vx_mps": 0.5, "min_vx_mps": 0.45})
+
+
+def test_stream_must_be_paused_before_changing_gait(monkeypatch):
+    card, loco, _, _ = _streaming_gait_card(monkeypatch)
+    loco._walking_mode.dispatch = lambda *_: pytest.fail("must pause before switching")
+    try:
+        result = card.dispatch("walking_mode", {"walking_model": "whole_body"})
+        assert result["state"] == "error" and result["command_sent"] is False
+        assert "pause" in result["error"]
+    finally:
+        card.dispatch("stop", {})
+
+
+@pytest.mark.parametrize("cancel_action", ["pause", "stop", "stop_stream"])
+def test_paused_mode_switch_blocks_resume_and_remains_cancellable(monkeypatch, cancel_action):
+    card, loco, _, _ = _streaming_gait_card(monkeypatch)
+    entered, cancelled = threading.Event(), threading.Event()
+    original_sink = card._sink
+
+    def switch(_action, _args):
+        entered.set()
+        assert cancelled.wait(2)
+        return {"state": "error", "code": "cancelled"}
+
+    loco._walking_mode.dispatch = switch
+    loco._stop_move = cancelled.set
+    card.dispatch("pause", {})
+    results = []
+    worker = threading.Thread(target=lambda: results.append(
+        card.dispatch("walking_mode", {"walking_model": "whole_body"})))
+    worker.start()
+    try:
+        assert entered.wait(2)
+        assert card.dispatch("resume", {})["state"] == "paused"
+        card.dispatch(cancel_action, {})
+        worker.join(2)
+        assert not worker.is_alive() and results[0]["code"] == "cancelled"
+        assert card._walking_model == "lower_body" and card._target == (0, 0, 0)
+        if cancel_action == "pause":
+            assert card._running and card._paused and card._sink is original_sink
+        else:
+            assert not card._running and card._sink is None
+    finally:
+        cancelled.set()
+        worker.join(2)
+        card.dispatch("stop", {})
 
 
 # ── holding is an action, and it is a repeated one ───────────────────────────
