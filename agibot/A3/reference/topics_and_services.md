@@ -50,7 +50,7 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 | MappingService@ADU:50807 | StartMapping / StopMapping | `controlled_spatial` (`start_mapping`/`stop_save`/`stop_discard`) | StopMapping with `map_name` = SAVING_MAP |
 | MappingService@ADU:50807 | Get2DWholeMap | `controlled_spatial` (`get_map`) / `spatial_map` | resolution/origin/occupancy grid; `spatial_map` republishes it as a `sensor/mapping` point cloud |
 | MappingService@ADU:50807 | GetStoredMapNames / GetCurrentWorkingMap / RenameMap | `controlled_spatial` (`list_maps`/`current_map`/`rename_map`) | |
-| LocalizationService@ADU:50807 | GetTopoMsgs | — | not exposed as a card (the 2D grid covers it) |
+| LocalizationService@ADU:50807 | GetTopoMsgs | `controlled_spatial` (`list_waypoints`, `navi_to_waypoint`) | Point names, IDs and world poses. Both actions use the current working map when `map_id` is omitted. `navi_to_waypoint` requires a unique exact `waypoint_name`, then sends `PlanningNaviToGoal` with its ID. |
 | PncService@ADU:53176 | ActionNaviToPose / ActionNaviToPoint / … | `controlled_spatial` (`navi_to_goal`/`navi_to_pose`/`linear_to_goal`/`linear_to_pose`/`move_forward`/`spin_turn`) | `task_id=0` auto-assigns; driver remembers the assigned id |
 | PncService@ADU:53176 | ActionGetState | `controlled_spatial` (`nav_state`) | |
 | PncService@ADU:53176 | ActionCancelTask / ActionEmergencyStop / … | `controlled_spatial` (`cancel`/`pause`/`resume`) | |
