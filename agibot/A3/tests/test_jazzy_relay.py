@@ -19,9 +19,9 @@ from agibot.A3 import jazzy_relay
 class JazzyRelayPreflightTests(unittest.TestCase):
     def test_localization_relay_preserves_vendor_frame_and_timestamp(self):
         msg = SimpleNamespace(
-            header=SimpleNamespace(frame_id="map", stamp=SimpleNamespace(sec=17, nanosec=4)),
+            child_frame_id="base", header=SimpleNamespace(frame_id="map", stamp=SimpleNamespace(sec=17, nanosec=4)),
             pose=SimpleNamespace(pose=SimpleNamespace(
-                position=SimpleNamespace(x=2.0, y=3.0),
+                position=SimpleNamespace(x=2.0, y=3.0, z=0.8),
                 orientation=SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0))))
         qos = object()
         calls = {}
@@ -39,7 +39,7 @@ class JazzyRelayPreflightTests(unittest.TestCase):
             path = Path(folder) / "localization.json"
             jazzy_relay._relay_localization("/vendor/dds.xml", "host:11811", path)
             self.assertEqual(calls, {"topic": "/slam/localization/odometry", "profile": qos})
-            self.assertEqual(json.loads(path.read_text())[1:], ["map", 17, 4, 2, 3, 0, 0, 0, 1])
+            self.assertEqual(json.loads(path.read_text())[1:], ["map", 17, 4, 2, 3, 0, 0, 0, 1, "base", 0.8])
             self.assertEqual(os.environ["ROS_DOMAIN_ID"], "232")
             self.assertEqual(os.environ["ROS_DISCOVERY_SERVER"], "host:11811")
 

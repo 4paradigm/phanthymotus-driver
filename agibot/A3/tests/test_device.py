@@ -3377,8 +3377,9 @@ class SpatialMapTests(unittest.TestCase):
         definition = self.plugin.get_tool()
         self.assertEqual(definition["name"], "spatial_map")
         properties = definition["inputSchema"]["properties"]
-        self.assertEqual(set(properties), {"action"})
-        self.assertEqual(properties["action"]["enum"], ["refresh"])
+        self.assertEqual(set(properties), {"action", "enabled"})
+        self.assertEqual(properties["action"]["enum"],
+                         ["refresh", "clear_trajectory", "set_3d_recording", "clear_3d_cloud"])
         self.assertEqual(definition["type"], "sensor")
         self.assertEqual(definition["topic_out"],
                          [{"topic": "/test_ns/spatial_map", "format": "sensor/mapping"}])
@@ -3463,6 +3464,69 @@ class SpatialMapTests(unittest.TestCase):
         image.save(png, format="PNG")
         return base64.b64encode(png.getvalue()).decode()
 
+    def test_thin_wall_survives_point_budget(self):
+        import numpy as np
+        grid = np.full((3, 50), 127, np.uint8)
+        grid[1, :] = 255
+        with patch.object(device, "MAP_FEATURE_POINTS", 10):
+            _, walls, _ = self.plugin._grid_layers({"grid": grid}, np)
+        self.assertEqual(len(walls), 10)
+        self.assertTrue((walls[:, 2] == 0.25).all())
+
+    def test_current_map_cloud_record_reopen_switch_and_clear(self):
+        current = "MappingService/GetCurrentWorkingMap"
+        self.transport.responses[current] = {"data": {"map_id": 12}}
+        self.transport.responses["MappingService/Get2DWholeMap"] = {"data": {"grid": [[127]]}}
+        with tempfile.TemporaryDirectory() as folder, patch.object(self.plugin, "start"), \
+                patch.object(self.plugin.controlled_spatial, "_localized_pose", side_effect=ValueError("no pose")):
+            self.plugin.cloud_dir = Path(folder)
+            self.plugin.dispatch("set_3d_recording", {"enabled": True})
+            with self.assertRaisesRegex(ValueError, "关闭录制"):
+                self.plugin.dispatch("clear_3d_cloud", {})
+            for sensor, z in [("lidar", 0.8), ("depth", 1.5)]:
+                self.nodes._accept_map_cloud(sensor, struct.pack("<dffffff", time.time(), 1, 2, z, 1, 2, z))
+            self.plugin.dispatch("refresh", {})
+            xyz, meta = self._decoded_frames()[-1]
+            self.assertTrue(meta["head_recording_enabled"])
+            self.assertEqual(meta["cloud_sources"], ["depth", "lidar"])
+            self.assertEqual(meta["head_cloud_points"], 2)
+            self.assertTrue(any(abs(z - 1.5) < 1e-5 for _, _, z in xyz))
+            self.plugin.dispatch("set_3d_recording", {"enabled": False})
+            self.transport.responses[current] = {"data": {"map_id": 13}}
+            self.plugin.dispatch("refresh", {})
+            self.assertEqual(self._decoded_frames()[-1][1]["head_cloud_points"], 0)
+            self.plugin.dispatch("clear_3d_cloud", {})
+            self.assertTrue((Path(folder) / "12.sqlite3").exists())
+            self.transport.responses[current] = {"data": {"map_id": 12}}
+            reopened = device.SpatialMapPlugin(self.nodes, "test_ns", self.plugin.controlled_spatial)
+            reopened.cloud_dir = Path(folder)
+            reopened.dispatch("refresh", {})
+            self.assertEqual(reopened.dispatch("info", {})["head_cloud_points"], 2)
+            reopened.dispatch("clear_3d_cloud", {})
+            self.assertEqual(reopened.dispatch("info", {})["head_cloud_points"], 0)
+            self.assertFalse((Path(folder) / "12.sqlite3").exists())
+
+    def test_record_requires_current_map_and_never_accepts_a_map_selector(self):
+        with self.assertRaisesRegex(ValueError, "load_map"):
+            self.plugin.dispatch("set_3d_recording", {"enabled": True})
+        for action in ("set_3d_recording", "clear_3d_cloud"):
+            with self.assertRaisesRegex(ValueError, "仅使用当前"):
+                self.plugin.dispatch(action, {"map_name": "other", "enabled": True})
+
+    def test_tagged_scan_without_repeated_png_keeps_wall_and_unknown_hits(self):
+        self.transport.responses["MappingService/GetCurrentWorkingMap"] = {"data": {"map_id": 12}}
+        self.transport.responses["MappingService/Get2DWholeMap"] = {"data": {"grid": [[127, 255, 0]]}}
+        self.transport.responses["MappingService/GetRealtimeMapData"] = {"data": {
+            "map_id": 12, "map_info": {"width": 3, "height": 1, "resolution": 20},
+            "lidar_points": [{"u": 1}, {"u": 2}],
+        }}
+        with patch.object(self.plugin.controlled_spatial, "_localized_pose", side_effect=ValueError("no pose")):
+            self.plugin.dispatch("refresh", {})
+        xyz, meta = self._decoded_frames()[-1]
+        self.assertEqual(meta["occupied_grid_points"], 1)
+        self.assertEqual(meta["lidar_hit_points"], 2)
+        self.assertEqual(sum(abs(z - 0.3) < 1e-5 for _, _, z in xyz), 2)
+
     def test_live_refresh_updates_pose_and_replaces_transient_hits(self):
         self.transport.responses["MappingService/GetCurrentWorkingMap"] = {"data": {"map_id": "12"}}
         self.transport.responses["LocalizationService/GetTopoMsgs"] = {"data": {"points": [
@@ -3486,9 +3550,10 @@ class SpatialMapTests(unittest.TestCase):
         self.assertEqual(self.plugin.dispatch("refresh", {})["source"], "saved")
         [(points, first), (next_points, second)] = self._decoded_frames()
         self.assertEqual(first["grid_points"], 4)
-        self.assertEqual(first["dynamic_obstacle_points"], 1)
+        self.assertEqual(first["dynamic_obstacle_points"], 2)
         self.assertEqual(second["dynamic_obstacle_points"], 0)
-        self.assertEqual(len(points), len(next_points) + 1)
+        self.assertEqual(len(points) - first["trajectory_points"],
+                         len(next_points) - second["trajectory_points"] + 2)
         self.assertEqual(first["tags"], second["tags"])
         self.assertEqual(first["tags"][0]["name"], "入口")
         self.assertEqual(first["robot"], {"x": 0.05, "y": 0.0, "yaw": -0.5, "pose_available": True})
@@ -3509,12 +3574,52 @@ class SpatialMapTests(unittest.TestCase):
             self.plugin.dispatch("refresh", {})
             self.assertEqual(read_pose.call_count, 2)
         first, second = self._decoded_frames()
-        self.assertEqual(first[0], second[0])
+        self.assertEqual(first[0][:first[1]["grid_points"]], second[0][:second[1]["grid_points"]])
         self.assertEqual([f[1]["robot"]["x"] for f in (first, second)], [1, 3])
         self.assertEqual(second[1]["pose_source"], "localization")
         publisher = self.nodes.core.publishers["/test_ns/spatial_map"]
         self.assertEqual([struct.unpack_from("<fff", bytes(m.data)) for m in publisher.published[:2]],
                          [(1, 2, -0.5), (3, 2, -0.5)])
+
+    def test_trajectory_visible_in_cloud_and_scoped_to_working_map(self):
+        current = "MappingService/GetCurrentWorkingMap"
+        self.transport.responses[current] = {"data": {"map_id": 12}}
+        self.transport.responses["MappingService/Get2DWholeMap"] = {"data": {"grid": [[127]]}}
+        pose = {"position": {"x": 1., "y": 2.}, "angle": 0}
+        with patch.object(self.nodes, "wait_for_localization", return_value=pose):
+            self.plugin.dispatch("refresh", {})
+            pose["position"]["x"] = 1.01
+            self.plugin.dispatch("refresh", {})
+            pose["position"]["x"] = 1.5
+            self.plugin.dispatch("refresh", {})
+            self.plugin.dispatch("clear_trajectory", {})
+            self.plugin.dispatch("refresh", {})
+            self.transport.responses[current] = {"data": {"map_id": 13}}
+            pose["position"]["x"] = 8.
+            self.plugin.dispatch("refresh", {})
+        frames = self._decoded_frames()
+        self.assertEqual([meta["trajectory_points"] for _, meta in frames], [1, 1, 2, 0, 1, 1])
+        trails = [[(x, y) for x, y, z in points if abs(z - 0.16) < 1e-5] for points, _ in frames]
+        self.assertEqual(trails[2], [(1., 2.), (1.5, 2.)])
+        self.assertEqual(trails[3], [])
+        self.assertEqual(trails[-1], [(8., 2.)])
+
+    def test_live_trajectory_is_bounded_and_resets_between_mapping_sessions(self):
+        live = {"map_info": {"width": 1, "height": 1, "resolution": 20},
+                "map_data": self._png((1, 1), [127]), "cur_pos": {"position": {}}}
+        self.transport.responses["MappingService/GetRealtimeMapData"] = {"data": live}
+        spatial = self.plugin.controlled_spatial
+        with patch.object(device, "MAP_TRAJECTORY_POINTS", 2):
+            spatial.dispatch("start_mapping", {})
+            for u in range(3):
+                live["cur_pos"]["position"]["u"] = u
+                self.plugin.dispatch("refresh", {})
+            spatial.dispatch("stop_discard", {})
+            spatial.dispatch("start_mapping", {})
+            self.plugin.dispatch("refresh", {})
+        frames = self._decoded_frames()
+        self.assertEqual([meta["trajectory_points"] for _, meta in frames], [1, 2, 2, 1])
+        self.assertEqual([round(x, 2) for x, y, z in frames[2][0] if z > 0], [0.05, 0.1])
 
     def test_working_map_decodes_sdk_png_using_pixel_origin(self):
         self.transport.responses["MappingService/GetCurrentWorkingMap"] = {"data": {"map_id": 12}}

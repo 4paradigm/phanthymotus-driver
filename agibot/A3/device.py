@@ -326,6 +326,7 @@ MAP_MAX_POINTS = 80000        # renderer hard cap
 MAP_FLOOR_POINTS = 39000       # traversable (127) cells keep a denser floor layer
 MAP_FEATURE_POINTS = 13000    # walls/obstacles stay on a finer grid
 MAP_TAG_POINTS = 12000        # leave room for the grid on maps with many waypoints
+MAP_TRAJECTORY_POINTS = 400
 MAP_LIDAR_POINTS = 8000
 MAP_PUBLISH_INTERVAL = 0.35
 
@@ -737,6 +738,25 @@ class A3Nodes:
         if self._jazzy_relay:
             _ensure_relay_defaults()
 
+        self.map_cloud_samples = {}
+        self._cloud_odometry = None
+        self._map_projector = None
+        if config.get("plugins", {}).get("spatial_map", {}).get("enabled"):
+            sensor_node = self.media_robot or self.robot
+            if self._jazzy_relay:
+                for source in ("depth", "lidar"):
+                    sensor_node.create_subscription(
+                        UInt8MultiArray, f"/agibot_a3/map_cloud/{source}",
+                        lambda msg, key=source: self._accept_map_cloud(key, bytes(msg.data)), sensor_qos)
+            else:
+                try:
+                    from spatial_cloud import MapCloudProjector
+                    self._map_projector = MapCloudProjector(sensor_node, self._accept_map_cloud,
+                        sensor_qos, os.environ.get("A3_DEPTH_INFO_TOPIC"),
+                        lambda: self._cloud_odometry)
+                except ImportError as exc:
+                    print(f"[spatial_map] map cloud projection unavailable: {exc}", flush=True)
+
         def mirror(key, msg_type, robot_topic, fmt, qos=None, json_filter=None,
                    re_encode=None):
             core_topic = _core_topic(namespace, key)
@@ -777,6 +797,8 @@ class A3Nodes:
                     self._media_received[key] = count
                     if count == 1 or count % 100 == 0:
                         print(f"[state] received={count} key={key} topic={robot_topic}", flush=True)
+                if self._map_projector and key in ("lidar_cloud", "camera_chest_front_d457_depth"):
+                    self._map_projector.observe("lidar" if key == "lidar_cloud" else "depth", msg)
                 if key == "lidar_cloud":
                     if self._jazzy_relay:
                         pub.publish(msg)
@@ -995,10 +1017,26 @@ class A3Nodes:
         self.neck_command_pub = self.robot.create_publisher(JointState, "/motion/control/neck_joint_command", 10)
         self.hand_command_pub = self.robot.create_publisher(JointState, "/motion/control/hand_joint_command", 10)
 
+    def _accept_map_cloud(self, source, packet):
+        import numpy as np
+
+        if len(packet) < 8 or (len(packet) - 8) % 12 or len(packet) > 8 + 12000 * 12:
+            return
+        stamp, = struct.unpack_from("<d", packet)
+        if not math.isfinite(stamp) or abs(stamp - time.time()) > 2:
+            return
+        points = np.frombuffer(packet, dtype="<f4", offset=8).reshape(-1, 3)
+        with self.lock:
+            last = self.map_cloud_samples.get(source)
+            if last is None or stamp > last[0]:
+                self.map_cloud_samples[source] = stamp, points[np.isfinite(points).all(axis=1)]
+
     def _on_localization(self, msg):
         stamp = msg.header.stamp
         position = msg.pose.pose.position
         q = msg.pose.pose.orientation
+        self._cloud_odometry = (time.monotonic(), msg.header.frame_id, stamp.sec, stamp.nanosec,
+                                position.x, position.y, q.x, q.y, q.z, q.w, msg.child_frame_id, position.z)
         with self._localization_ready:
             self._accept_localization(time.monotonic(), msg.header.frame_id, stamp.sec,
                                       stamp.nanosec, position.x, position.y, q.x, q.y, q.z, q.w)
@@ -1034,7 +1072,7 @@ class A3Nodes:
                     try:
                         sample = json.loads(self._localization_relay.read_text(encoding="utf-8"))
                         if started < sample[0] <= time.monotonic():
-                            self._accept_localization(*sample)
+                            self._accept_localization(*sample[:10])
                     except FileNotFoundError:
                         pass
                     except (OSError, ValueError, TypeError, IndexError, AttributeError):
@@ -4915,7 +4953,12 @@ class AutoChargingPlugin:
 class SpatialMapPlugin:
     """Publish the current A3 map in sensor/mapping format."""
 
-    ACTIONS = {"refresh": ([], "立即刷新当前工作地图或正在构建的地图")}
+    ACTIONS = {
+        "refresh": ([], "立即刷新当前工作地图或正在构建的地图"),
+        "clear_trajectory": ([], "清空当前地图上显示的行走轨迹"),
+        "set_3d_recording": (["enabled"], "开始或停止录制当前工作地图的三维点云"),
+        "clear_3d_cloud": ([], "清除当前工作地图已录制的三维点云"),
+    }
 
     def __init__(self, nodes, namespace, controlled_spatial):
         self.nodes = nodes
@@ -4935,6 +4978,13 @@ class SpatialMapPlugin:
         self._last_frame_id = 0
         self._last_error = None
         self._last_frame = {}
+        self.cloud_dir = Path("/opt/phanthy-motus/data/a3/clouds")
+        self._cloud_map = None
+        self._cloud_since = time.time()
+        self._recording_map = None
+        self._cloud_stamps = {}
+        self._saved_cloud = None
+        self._trajectory = ()
         # None = never published yet — time.monotonic() starts near 0 on a fresh
         # process, so a numeric sentinel would suppress the very first frame.
         self._last_publish = None
@@ -4942,8 +4992,8 @@ class SpatialMapPlugin:
         controlled_spatial.on_mapping_changed = self._mapping_changed
 
     def get_tool(self):
-        return tool("spatial_map", "sensor", "显示当前工作地图或实时建图，以及机器人位置、障碍点和点位。",
-                    action_schema(self.ACTIONS, {}),
+        return tool("spatial_map", "sensor", "显示当前工作地图或实时建图，以及机器人位置、行走轨迹、障碍点和点位。",
+                    action_schema(self.ACTIONS, {"enabled": {"type": "boolean", "description": "开启或关闭三维点云录制"}}),
                     topic_out=[{"topic": self.topic, "format": "sensor/mapping"}])
 
     def start(self):
@@ -4961,6 +5011,7 @@ class SpatialMapPlugin:
     def stop(self):
         with self._view_lock:
             self._running = False
+            self._recording_map = None
             if self._stop_polling is not None:
                 self._stop_polling.set()
                 self._wake_polling.set()
@@ -4971,6 +5022,8 @@ class SpatialMapPlugin:
 
     def _mapping_changed(self):
         with self._view_lock:
+            self._reset_cloud(None)
+            self._trajectory = ()
             self._last_frame_id = self._request_id
             if not self._running:
                 return
@@ -4993,13 +5046,16 @@ class SpatialMapPlugin:
                 break
             try:
                 self._refresh_map(stopped=stopped)
-            except (OSError, ValueError, RpcError):
+            except (OSError, ValueError, RpcError, sqlite3.Error):
                 continue  # info exposes the last failed refresh
 
-    def _refresh_map(self, *, stopped=None):
+    def _refresh_map(self, *, stopped=None, clear_trajectory=False):
         with self._view_lock:
             if stopped is not None and stopped.is_set():
                 return {"published": False}
+            if clear_trajectory:
+                self._last_frame_id = self._request_id
+                self._trajectory = ()
             self._request_id += 1
             request_id = self._request_id
         try:
@@ -5030,13 +5086,19 @@ class SpatialMapPlugin:
             if resolved_map and resolved_map != self._live_working_map():
                 return {"published": False, "map_id": resolved_map}
             published = self.publish_map(response, map_id=resolved_map, tags=tags,
-                                         request_id=request_id, warning=warning, source=source)
-        except (OSError, ValueError, RpcError) as exc:
+                                         request_id=request_id, warning=warning, source=source,
+                                         record_pose=not clear_trajectory)
+        except (OSError, ValueError, RpcError, sqlite3.Error) as exc:
             with self._view_lock:
                 if request_id > self._last_frame_id:
                     self._last_error = str(exc)
             raise
         result = {"published": published, "map_id": resolved_map, "source": source}
+        with self._view_lock:
+            if published and self._last_frame_id == request_id:
+                for key in ("occupied_grid_points", "lidar_hit_points", "cloud_sources",
+                            "live_cloud_points", "head_cloud_points", "head_recording_enabled"):
+                    result[key] = self._last_frame[key]
         if warning:
             result["warning"] = warning
         return result
@@ -5058,15 +5120,19 @@ class SpatialMapPlugin:
         saved = None if building else self.nodes.rpc.get_2d_whole_map(map_id)
         try:
             live = self.nodes.rpc.get_realtime_map().get("data") or {}
-            if isinstance(live, dict) and live.get("map_info") and live.get("map_data"):
+            _require(isinstance(live, dict), "实时建图响应格式异常")
+            info = live.get("map_info") or {}
+            live_id = live.get("map_id") or info.get("map_id")
+            if info and (live.get("map_data") or (map_id and str(live_id) == str(map_id))):
                 data = self._decode_live_map(live)
                 if building:
                     return {"data": data}, None, None, "live"
-                # The SDK can retain the previous mapping session's frame.
-                # Keep the loaded grid authoritative; use only matching overlays.
+                # A scan tagged with the current map ID can arrive without
+                # another copy of the PNG. Always keep the saved grid.
                 saved_data = (saved or {}).get("data") or {}
-                live_id = live.get("map_id") or live["map_info"].get("map_id")
-                if (str(live_id) == str(map_id) if live_id else self._same_grid(saved_data, data)):
+                matches_map = (str(live_id) == str(map_id) if live_id
+                               else self._same_grid(saved_data, data))
+                if matches_map:
                     merged = dict(saved_data, robot=data["robot"], obstacles=data["obstacles"])
                     return {"data": merged}, map_id, None, "saved"
             warning = "等待当前建图的第一帧" if building else None
@@ -5122,7 +5188,7 @@ class SpatialMapPlugin:
         origin = (info.get("origin") or {}).get("position") or {}
         resolution, origin_x, origin_y = cls._sdk_grid_transform(
             info, origin.get("u", 0), origin.get("v", 0))
-        grid = cls._decode_sdk_grid(live["map_data"], info, np)
+        grid = cls._decode_sdk_grid(live["map_data"], info, np) if live.get("map_data") else None
         robot = None
         pose = live.get("cur_pos")
         if isinstance(pose, dict):
@@ -5134,11 +5200,11 @@ class SpatialMapPlugin:
                 robot = coords
 
         lidar = live.get("lidar_points") or []
-        # A hit in a free cell is a possible transient obstacle. Known wall
-        # hits already appear in the grid; replace this layer on every frame.
-        uv = {(int(point.get("u", 0)), int(point.get("v", 0))) for point in lidar}
-        height, width = grid.shape
-        hits = sorted((u, v) for u, v in uv if 0 <= u < width and 0 <= v < height and grid[v, u] == 127)
+        # Hits on walls and on previously unknown cells are also observations.
+        uv = {(int(point.get("u", 0)), int(point.get("v", 0))) for point in lidar
+              if isinstance(point, dict)}
+        height, width = int(info.get("height", 0)), int(info.get("width", 0))
+        hits = sorted((u, v) for u, v in uv if 0 <= u < width and 0 <= v < height)
         stride = max(1, math.ceil(len(hits) / MAP_LIDAR_POINTS))
         obstacles = [(origin_x + u * resolution, origin_y - v * resolution, 0.3)
                      for u, v in hits[::stride]]
@@ -5173,8 +5239,8 @@ class SpatialMapPlugin:
         """Return floor and feature point arrays with resolution in meters per pixel.
 
         Floor cells (127) become the z=-0.03 traversable layer; every other
-        nonzero cell becomes the z=0.04 obstacle layer. Both layers are lattice
-        -sampled to their own budgets (tianyi `_load_stcm_grid` pattern).
+        nonzero cell becomes the z=0.25 obstacle overlay. Each layer is
+        sampled from its own cells to preserve thin structures.
         """
         grid, resolution, origin_x, origin_y = cls._grid_geometry(data, np)
         if grid is None:
@@ -5187,9 +5253,10 @@ class SpatialMapPlugin:
             row_idx, col_idx = np.nonzero(mask)
             if not len(row_idx):
                 return np.zeros((0, 3), dtype=np.float32)
-            stride = max(1, int(math.ceil(math.sqrt(len(row_idx) / max(limit, 1)))))
-            keep = (row_idx % stride == 0) & (col_idx % stride == 0)
-            row_idx, col_idx = row_idx[keep], col_idx[keep]
+            # Sample occupied cells directly so thin off-lattice walls survive.
+            if len(row_idx) > limit:
+                take = np.linspace(0, len(row_idx) - 1, limit, dtype=np.intp)
+                row_idx, col_idx = row_idx[take], col_idx[take]
             # Grid rows grow downward (row 0 = highest y): world_x = origin_x +
             # (col + 0.5) * resolution, world_y = origin_y - (row + 0.5) *
             # resolution. get_map's world→pixel branch is the exact inverse.
@@ -5199,7 +5266,7 @@ class SpatialMapPlugin:
             return np.column_stack((xs, ys, zs)).astype(np.float32)
 
         floor = layer(rows == 127, -0.03, MAP_FLOOR_POINTS)
-        feature = layer((rows != 0) & (rows != 127), 0.04, MAP_FEATURE_POINTS)
+        feature = layer((rows != 0) & (rows != 127), 0.25, MAP_FEATURE_POINTS)
         return floor, feature, resolution
 
     @staticmethod
@@ -5250,20 +5317,113 @@ class SpatialMapPlugin:
             points.extend(marker)
         return np.asarray(points, dtype=np.float32).reshape(-1, 3)
 
-    def _encode_payload(self, data, map_id, tags, source):
+    def _reset_cloud(self, map_id):
+        self._cloud_map = map_id
+        self._cloud_since = time.time()
+        self._recording_map = None
+        self._saved_cloud = None
+        self._cloud_stamps.clear()
+
+    def _cloud_layers(self, map_id, source):
+        """Called under the publication lock. SQLite commits each accepted scan."""
         import numpy as np
-        floor, feature, resolution = self._grid_layers(data, np)
-        markers = self._tag_points(tags, np)
+
+        if map_id != self._cloud_map:
+            self._reset_cloud(map_id)
+        empty = np.empty((0, 3), dtype="<f4")
+        if source == "empty":
+            return empty, empty, []
+        with self.nodes.lock:
+            samples = dict(self.nodes.map_cloud_samples)
+        now = time.time()
+        fresh = {k: (stamp, pts) for k, (stamp, pts) in samples.items()
+                 if self._cloud_since < stamp and 0 <= now - stamp < 1.5 and len(pts)}
+        scans = [pts for _, pts in fresh.values()]
+        live = np.vstack(scans) if scans else empty
+        if not map_id:
+            return live, empty, sorted(fresh)
+        path = self.cloud_dir / f"{int(map_id)}.sqlite3"
+        recording = self._recording_map == map_id and not self.controlled_spatial._map_requires_relocalization
+        changed = {k: pts for k, (stamp, pts) in fresh.items()
+                   if recording and stamp > self._cloud_stamps.get(k, 0) and len(pts)}
+        if changed or (self._saved_cloud is None and path.is_file()):
+            self.cloud_dir.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("CREATE TABLE IF NOT EXISTS voxels (x INTEGER, y INTEGER, z INTEGER, UNIQUE(x,y,z))")
+                if changed:
+                    cells = np.unique(np.rint(np.vstack(list(changed.values())) / 0.05).astype("int64"), axis=0)
+                    db.executemany("INSERT OR IGNORE INTO voxels VALUES (?,?,?)", cells.tolist())
+                    db.execute("DELETE FROM voxels WHERE rowid IN "
+                               "(SELECT rowid FROM voxels ORDER BY rowid DESC LIMIT -1 OFFSET 60000)")
+                rows = db.execute("SELECT x,y,z FROM voxels ORDER BY rowid").fetchall()
+            self._saved_cloud = np.asarray(rows, dtype="<f4").reshape(-1, 3) * 0.05
+            self._cloud_stamps.update((k, fresh[k][0]) for k in changed)
+        if self._saved_cloud is None:
+            self._saved_cloud = empty
+        return live, self._saved_cloud, sorted(fresh)
+
+    def _cloud_action(self, action, args):
+        _require("map_id" not in args and "map_name" not in args, "点云操作仅使用当前工作地图")
+        if action == "set_3d_recording":
+            enabled = args.get("enabled")
+            _require(type(enabled) is bool, "enabled 必须为 true 或 false")
+            if not enabled:
+                with self._view_lock:
+                    self._recording_map = None
+                return {"recording": False}
+        # Serialize map-changing controlled_spatial commands with destructive
+        # actions; the selected map comes exclusively from the robot.
+        with self.controlled_spatial._nav_lock:
+            map_id = self._live_working_map()
+            _require(map_id is not None, "请先用 controlled_spatial 的 load_map 加载工作地图")
+            with self._view_lock:
+                if map_id != self._cloud_map:
+                    self._reset_cloud(map_id)
+                if action == "clear_3d_cloud":
+                    _require(self._recording_map != map_id, "请先用 set_3d_recording 关闭录制")
+                    (self.cloud_dir / f"{map_id}.sqlite3").unlink(missing_ok=True)
+                    self._saved_cloud = None
+                else:
+                    _require(not self.controlled_spatial._map_requires_relocalization,
+                             "请先用 controlled_spatial 的 load_map 重新加载地图")
+                    self._recording_map = map_id
+                    self._cloud_since = time.time()
+                self._last_frame_id = self._request_id
+        if action == "set_3d_recording":
+            self.start()
+            return {"recording": True, "map_id": map_id}
+        return {"cleared_map_id": map_id, **self._refresh_map()}
+
+    def _encode_payload(self, data, map_id, tags, source, layers, trajectory, clouds):
+        import numpy as np
+        floor, feature, resolution, markers = layers
         obstacles = np.asarray(data.get("obstacles", []), dtype=np.float32).reshape(-1, 3)
         floor = floor[:MAP_FLOOR_POINTS]
         feature = feature[:MAP_FEATURE_POINTS]
-        markers = markers[:MAP_MAX_POINTS - len(floor) - len(feature) - len(obstacles)]
-        points = np.vstack((floor, feature, markers, obstacles)).astype("<f4", copy=False)
+        trail = np.asarray(trajectory, dtype=np.float32).reshape(-1, 3)
+        markers = markers[:MAP_MAX_POINTS - len(floor) - len(feature) - len(obstacles) - len(trail)]
+        live, saved, sensors = clouds
+        # Reserve space for real XYZ measurements even on a dense base grid.
+        room = MAP_MAX_POINTS - len(feature) - len(markers) - len(trail) - len(obstacles)
+
+        def sample(values, limit):
+            if len(values) <= limit:
+                return values
+            return values[np.linspace(0, len(values) - 1, limit, dtype=np.intp)]
+
+        floor = sample(floor, max(room // 3, room - len(live) - len(saved)))
+        room -= len(floor)
+        live = sample(live, min(room, 10000))
+        saved_view = sample(saved, room - len(live))
+        points = np.vstack((floor, feature, markers, trail, obstacles, live, saved_view)).astype("<f4", copy=False)
         robot = data.get("robot")
         x, y, yaw = robot if robot is not None else (0.0, 0.0, 0.0)
         stats = {"source": source, "grid_points": len(floor) + len(feature),
-                 "dynamic_obstacle_points": len(obstacles),
+                 "dynamic_obstacle_points": len(obstacles), "trajectory_points": len(trail),
                  "pose_source": data.get("pose_source", "cur_pos" if robot is not None else None)}
+        stats.update(head_cloud_points=len(saved), head_recording_enabled=self._recording_map is not None,
+                     live_cloud_points=len(live), cloud_sources=sensors,
+                     occupied_grid_points=len(feature), lidar_hit_points=len(obstacles))
         stats["robot"] = {"x": x, "y": y, "yaw": yaw, "pose_available": robot is not None}
         meta = {
             "version": 3,
@@ -5272,14 +5432,11 @@ class SpatialMapPlugin:
             "tags": tags,
             "boundary": None,
             "artifacts": {"walls": [], "tracks": [], "areas": {}},
-            "trajectory_points": 0,
             "laser_points": len(obstacles),
             **stats,
             "floor_points": int(len(floor)),
             "feature_points": int(len(feature)),
             "resolution": resolution,
-            "head_cloud_points": 0,
-            "head_recording_enabled": False,
         }
         raw_meta = json.dumps(meta, ensure_ascii=False).encode()
         # The canvas rotates the cone by the negative of the header angle on
@@ -5289,17 +5446,18 @@ class SpatialMapPlugin:
         payload += struct.pack("<I", len(raw_meta)) + raw_meta
         return payload, stats
 
-    def publish_map(self, response, *, map_id=None, tags=(), request_id=None, warning=None, source="saved"):
+    def publish_map(self, response, *, map_id=None, tags=(), request_id=None, warning=None, source="saved",
+                    record_pose=True):
         """Encode and publish a live or saved sensor/mapping frame."""
         data = (response or {}).get("data") or {}
         if not isinstance(data, dict):
             data = {}
         if map_id is None and request_id is None:
             map_id = data.get("map_id")
-        payload, stats = self._encode_payload(data, map_id, tags, source)
+        import numpy as np
         from std_msgs.msg import UInt8MultiArray
-        out = UInt8MultiArray()
-        out.data = array("B", payload)
+
+        layers = (*self._grid_layers(data, np), self._tag_points(tags, np))
         with self._view_lock:
             if request_id is not None and request_id <= self._last_frame_id:
                 return False
@@ -5307,7 +5465,21 @@ class SpatialMapPlugin:
             if (request_id is None and self._last_publish is not None
                     and now - self._last_publish < MAP_PUBLISH_INTERVAL):
                 return False
+            trajectory = self._trajectory
+            if source == "empty" or map_id != self._last_frame.get("map_id"):
+                trajectory = ()
+            pose = data.get("robot")
+            if record_pose and source != "empty" and pose is not None:
+                x, y, _ = pose
+                if math.isfinite(x) and math.isfinite(y) and (
+                        not trajectory or math.dist((x, y), trajectory[-1][:2]) > 0.025):
+                    trajectory = (*trajectory, (x, y, 0.16))[-MAP_TRAJECTORY_POINTS:]
+            clouds = self._cloud_layers(map_id, source)
+            payload, stats = self._encode_payload(data, map_id, tags, source, layers, trajectory, clouds)
+            out = UInt8MultiArray()
+            out.data = array("B", payload)
             self.pub.publish(out)
+            self._trajectory = trajectory
             self._last_publish = now
             self._last_frame = {**stats, "map_id": map_id}
             if request_id is not None:
@@ -5332,9 +5504,11 @@ class SpatialMapPlugin:
                 return {"state": "running" if self._running else "idle",
                         "topic_out": [{"topic": self.topic, "format": "sensor/mapping"}],
                         "topic": self.topic, "map_id": None, "last_error": self._last_error,
-                        **self._last_frame}
-        if action == "refresh":
-            result = self._refresh_map()
+                        **self._last_frame, "head_recording_enabled": self._recording_map is not None}
+        if action in ("set_3d_recording", "clear_3d_cloud"):
+            return self._cloud_action(action, args)
+        if action in ("refresh", "clear_trajectory"):
+            result = self._refresh_map(clear_trajectory=action == "clear_trajectory")
             return {"state": "running" if self._running else "idle", "topic": self.topic, **result}
         raise ValueError(f"spatial_map: unknown action {action!r}")
 

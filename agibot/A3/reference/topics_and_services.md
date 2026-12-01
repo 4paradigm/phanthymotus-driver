@@ -169,6 +169,28 @@ With no map loaded it sends an empty snapshot (zero points, flag 0x08 hides the 
 During mapping it displays the accumulating grid from GetRealtimeMapData. After
 saving it reads the selected working grid from Get2DWholeMap. Each refresh adds
 current waypoints, localization and matching realtime lidar hits when available.
+The cloud includes a trail at 0.16 m above the map, keeping the latest 400
+positions spaced more than 0.025 m apart. It resets on map changes or a new
+mapping session. Use `spatial_map.clear_trajectory` to clear the displayed trail.
+Use `set_3d_recording(enabled=true)` on a loaded, localized working map to
+accumulate real chest D457 depth and neck Livox measurements. Setting it to
+false stops accumulation. The live sensor layer remains visible. Each map ID
+has a separate durable cloud under `/opt/phanthy-motus/data/a3/clouds` (5 cm
+voxels, up to 60,000 per map). Switching maps ends the recording. Use
+`clear_3d_cloud` with recording off to remove only the current map's cloud.
+Neither action accepts a map selector. Unsaved mapping sessions display live
+measurements without writing them to an old map.
+
+The Jazzy relay uses the sensor timestamp and TF to project XYZ into `map`.
+If map TF is unavailable, it can compose sensor-to-body TF with a map-frame
+SLAM odometry sample within 200 ms of acquisition. Depth requires matching
+CameraInfo (frame and resolution) from the chest camera; set
+`A3_DEPTH_INFO_TOPIC` if the firmware supplies it under another name.
+Missing calibration or transforms skip that sensor; the relay logs the reason.
+In the `refresh` result or `info`, inspect `occupied_grid_points` (static cells), `lidar_hit_points`
+(2D scan returns), `live_cloud_points`, `cloud_sources`, and
+`head_cloud_points` (stored voxels). The fixed heights used for 2D hits
+and wall cells are visual indicators. The 3D measurements use sensor height.
 `spatial_map.refresh` takes no parameters and publishes one current frame, even while polling is stopped.
 `spatial_map.info` reports the source and point counts of the last published
 frame, including `robot` (x, y, yaw, pose_available) and `pose_source`. On the current

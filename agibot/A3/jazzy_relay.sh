@@ -11,7 +11,8 @@ case "${1:-start}" in
 start)
   if [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null \
       && grep -q "Jazzy input ready" "$ROOT/relay.log" 2>/dev/null \
-      && cmp -s "$SOURCE" "$HOST_SOURCE"; then exit 0; fi
+      && cmp -s "$SOURCE" "$HOST_SOURCE" \
+      && cmp -s /work/agibot/A3/spatial_cloud.py /proc/1/root/tmp/spatial_cloud.py; then exit 0; fi
   if [[ -f "$PIDFILE" ]]; then kill "$(cat "$PIDFILE")" 2>/dev/null || true; fi
   rm -f "$PIDFILE"
   # Keep the host-side log bounded; Docker's rotation does not cover this
@@ -25,6 +26,7 @@ start)
   # instead, then enter the host root (without -m) so the host Jazzy install and
   # /tmp path are visible.  PID/network namespaces are still entered for DDS.
   cp "$SOURCE" "$HOST_SOURCE"
+  cp /work/agibot/A3/spatial_cloud.py /proc/1/root/tmp/spatial_cloud.py
   # The relay runs with the host Python, outside /work. Ship the same atomic,
   # control-character-safe log writer as a single module beside the entrypoint.
   cp /work/common/logsafe.py "$HOST_LOGSAFE"

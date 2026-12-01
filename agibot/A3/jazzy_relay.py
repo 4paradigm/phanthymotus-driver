@@ -244,6 +244,26 @@ def _media_all():
     group = ReentrantCallbackGroup()
     qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
                      durability=DurabilityPolicy.VOLATILE)
+    projector = None
+    try:
+        from spatial_cloud import MapCloudProjector, SOURCES
+        cloud_pubs = {s: node.create_publisher(UInt8MultiArray, f"/agibot_a3/map_cloud/{s}", qos)
+                      for s in SOURCES}
+
+        def emit_cloud(source, packet):
+            from array import array
+            out = UInt8MultiArray()
+            out.data = array("B", packet)
+            cloud_pubs[source].publish(out)
+
+        def odometry():
+            path = Path("/opt/phanthy-motus/data/a3-relay/localization.json")
+            return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+        projector = MapCloudProjector(node, emit_cloud, qos, os.environ.get(
+            "A3_DEPTH_INFO_TOPIC"), odometry)
+    except ImportError as exc:
+        print(f"[relay] map cloud unavailable: {exc}", flush=True)
     last_emit = {key: 0.0 for key in CAMERAS}
     received = {key: 0 for key in CAMERAS}
     emitted = {key: 0 for key in CAMERAS}
@@ -320,6 +340,8 @@ def _media_all():
                 continue
             try:
                 last_emit[stream_key] = time.monotonic()
+                if projector and stream_key == "chest_front_d457_depth":
+                    projector.observe("depth", msg)
                 output = _encode_image(msg, stream_key)
                 if output is not None:
                     emitted[stream_key] += 1
@@ -351,6 +373,8 @@ def _media_all():
     lidar_pub = node.create_publisher(UInt8MultiArray, "/agibot_a3/lidar_cloud", qos)
     def push_lidar(msg):
         try:
+            if projector:
+                projector.observe("lidar", msg)
             output = _encode_cloud(msg)
             if output is not None:
                 lidar_pub.publish(output)
@@ -424,7 +448,7 @@ def _relay_localization(profile, servers, output_path):
             return
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
         sample = [received_at, msg.header.frame_id, msg.header.stamp.sec,
-                  msg.header.stamp.nanosec, p.x, p.y, q.x, q.y, q.z, q.w]
+                  msg.header.stamp.nanosec, p.x, p.y, q.x, q.y, q.z, q.w, msg.child_frame_id, p.z]
         temporary.write_text(json.dumps(sample), encoding="utf-8")
         temporary.replace(path)
         last_write = received_at
