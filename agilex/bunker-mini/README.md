@@ -118,11 +118,11 @@ forward velocity only; navigation has no measured yaw-rate feedback.
 track counters (`0x311`): go `x` metres forward in the starting body frame,
 settle, then turn by `angle` degrees. It is an atomic motion card, not
 navigation: no map, no absolute coordinates, no obstacle avoidance and no
-lateral motion. It was written for a Bunker Pro 2.0 that runs this
-`bunker-mini` driver; the driver id and hardware model are
-unchanged. Check `battery.voltage_v` before relying on it: about 72 V means a
-Bunker Pro, about 24 V a Bunker Mini, and `wheel_track_m` must be calibrated
-for the actual chassis either way.
+lateral motion. It was written for a **Bunker Mini 2.0** (24 V system; the
+IP-management table's "Bunker Pro" label is wrong for this chassis). The
+driver id and hardware model are unchanged. Confirm `battery.voltage_v`
+around 26.5 V at full charge; `wheel_track_m` must be calibrated for the
+actual chassis.
 
 Actions:
 
@@ -186,8 +186,9 @@ active-move flag:
 Configuration is in the `loco_relative_move` block of `config.yaml`:
 
 - `wheel_track_m` is required. If it is missing or not positive, every move
-  is refused rather than run on a guessed value. The shipped 0.575 m is the
-  Bunker Pro 2.0 spec track width; it has not been calibrated on the robot.
+  is refused rather than run on a guessed value. The shipped `0.0` is a
+  deliberate "not measured yet" value for the Mini 2.0; replace it with the
+  measured track width, not a value copied from another chassis.
 - `calibrated` ships as `false`, and `move` is refused until it is set to
   `true` **and** the measured `wheel_track_m` / `distance_scale` are written
   back. This prevents an uncalibrated chassis from reporting a false

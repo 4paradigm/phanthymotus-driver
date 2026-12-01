@@ -35,7 +35,7 @@ RELATIVE_BASELINE_TIMEOUT_S = 1.0
 RELATIVE_JOIN_TIMEOUT_S = 4.0
 # Stop confirmation from raw track counters over a window, independent of the
 # calibrated wheel track: <=10 mm per track and <=14 mm differential in 0.5 s
-# (~0.02 m/s and ~0.05 rad/s at W=0.575 m).
+# (~0.02 m/s and ~0.05 rad/s at the nominal Mini track width).
 STOP_WINDOW_S = 0.5
 STOP_WHEEL_TOL_MM = 10
 STOP_DIFF_TOL_MM = 14
@@ -496,7 +496,7 @@ class BunkerMiniDevice:
         }
         description = (
             "Closed-loop relative forward motion and heading change for the Bunker "
-            "tracked base (Bunker Pro 2.0 via this driver), using left/right track "
+            "Mini 2.0 tracked base, using left/right track "
             "odometry only. No map, no absolute coordinates, no obstacle avoidance, "
             "no lateral motion. Drives x metres forward in the starting body frame, "
             "settles, then turns by angle in the requested direction; re-checks the "

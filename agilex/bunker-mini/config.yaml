@@ -5,12 +5,14 @@ can_interface: ""
 max_linear_m_s: 1.0
 max_angular_deg_s: 60
 loco_relative_move:
-  # Mechanics / calibration. wheel_track_m is required: missing or <= 0
-  # rejects every move (fail closed). 0.575 m is the Bunker Pro 2.0 spec
-  # track width, NOT yet calibrated on the robot; set calibrated: true only
-  # after the on-site 360-degree / 2 m calibration. BUNKER_WHEEL_TRACK_M and
-  # BUNKER_DISTANCE_SCALE env vars override these for calibration runs.
-  wheel_track_m: 0.575
+  # Mechanics / calibration. This is a Bunker Mini 2.0 (24 V system; the
+  # IP table's "Bunker Pro" label is wrong). wheel_track_m is required:
+  # missing or <= 0 rejects every move (fail closed). The shipped 0.0 is a
+  # deliberate "not measured yet" value; set the measured Mini track width
+  # and calibrated: true only after the on-site 360-degree / 2 m calibration.
+  # BUNKER_WHEEL_TRACK_M and BUNKER_DISTANCE_SCALE env vars override these
+  # for calibration runs.
+  wheel_track_m: 0.0
   distance_scale: 1.0
   calibrated: false
   # Speeds (forward m/s, yaw deg/s); reverse is only used for small overshoot

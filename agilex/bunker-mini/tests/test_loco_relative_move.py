@@ -868,12 +868,14 @@ def test_shipped_config_and_driver_yaml_are_consistent():
 
     driver_dir = Path(__file__).resolve().parents[1]
     config = yaml.safe_load((driver_dir / "config.yaml").read_text(encoding="utf-8"))
-    settings = _relative_settings(config)
-    assert settings["wheel_track_m"] == 0.575
-    assert settings["speed_m_s"] == 0.3 and settings["yaw_speed_deg_s"] == 25
-    assert settings["position_tolerance_m"] == 0.08
-    assert settings["angle_tolerance_deg"] == 5
-    assert settings["calibrated"] is False  # flip only after on-site calibration
+    block = config["loco_relative_move"]
+    assert block["wheel_track_m"] == 0.0  # deliberately unmeasured Mini width
+    assert block["calibrated"] is False  # flip only after on-site calibration
+    assert block["speed_m_s"] == 0.3 and block["yaw_speed_deg_s"] == 25
+    assert block["position_tolerance_m"] == 0.08
+    assert block["angle_tolerance_deg"] == 5
+    with pytest.raises(RuntimeError, match="wheel_track_m"):
+        _relative_settings(config)
 
     metadata = yaml.safe_load((driver_dir / "driver.yaml").read_text(encoding="utf-8"))
     cards = {card["name"]: card["type"] for card in metadata["cards"]}

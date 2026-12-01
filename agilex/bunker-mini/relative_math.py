@@ -1,4 +1,4 @@
-"""Pure-math relative motion for Bunker Pro (no ROS, no CAN, no robot).
+"""Pure-math relative motion for Bunker Mini 2.0 (no ROS, no CAN, no robot).
 
 This is the offline-testable core of the ``loco_relative_move`` card:
 
