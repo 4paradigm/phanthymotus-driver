@@ -447,10 +447,15 @@ FAKE_SDK = {
     "py_client_common.py": """
         class ClientConfig:
             pass
+        import os
+        def _noise(text):  # native vendor code writes to fd 1, not always ending the line
+            if os.environ.get("FAKE_SDK_STDOUT_NOISE"):
+                os.write(1, text.encode())
         def init_client(conf):
+            _noise("[client] connecting")
             return conf.ip == "127.0.0.1"
         def close_client():
-            pass
+            _noise("Operation aborted")
     """,
     "odometry.py": """
         class _O:
@@ -666,7 +671,7 @@ def test_exception_history_keeps_only_changes():
     lines = [json.dumps({"event": "exception", "level": lvl, "exceptions": exc}) + "\n" for lvl, exc in
              [(0, [{"module": 2, "code": 7}]), (1, [{"module": 9, "code": 9}])] + [(0, [{"module": 116, "code": 1}])] * 20]
     link = SdkWorkerLink({}, lambda *a: None)
-    link._read_events(type("P", (), {"stdout": io.StringIO("".join(lines))})())
+    link._read_events(io.StringIO("".join(lines)))
     assert [h["level"] for h in link.exception_history] == [0, 1, 0]
 
 
@@ -741,3 +746,24 @@ def test_move_done_reports_displacement_and_peak_speed():
     worker._run("m1", threading.Event(), 2.0, 0.0, 0.0, 2.0)
     done = [e for e in events if e.get("event") == "move_done"][-1]
     assert done["odometry"]["forward_m"] == pytest.approx(1.9) and done["odometry"]["peak_vx_m_s"] == 1.4
+
+
+def test_vendor_stdout_noise_cannot_corrupt_worker_events(tmp_path, monkeypatch, capfd):
+    """Partial vendor lines on fd 1 used to be glued to the JSON events on the same pipe."""
+    sdk = fake_sdk(tmp_path)
+    monkeypatch.setenv("FAKE_NAV_LOG", str(tmp_path / "nav.log"))
+    monkeypatch.setenv("FAKE_SDK_STDOUT_NOISE", "1")
+    done = []
+    link = SdkWorkerLink({"chassis_sdk_dir": str(sdk), "chassis_sdk_host": "127.0.0.1",
+                          "chassis_sdk_port": 9003, "chassis_sdk_python": sys.executable},
+                         lambda *event: done.append(event))
+    link.ensure_started(timeout_s=5)  # the noise precedes "ready" without a newline
+    assert link.wait_exception_state(2) and link.exception_level == 0
+    link.send({"op": "move", "id": "n1", "vx": 0.1, "vy": 0.0, "wz": 0.0, "duration_s": 0.2})
+    for _ in range(100):
+        if done:
+            break
+        time.sleep(0.02)
+    link.close()
+    assert done and done[0][:2] == ("n1", "completed")
+    assert "[client] connecting" in capfd.readouterr().out  # vendor output still reaches the logs

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 import threading
 import time
@@ -376,11 +377,14 @@ def main(argv):
         sys.stderr.write(f"logsafe unavailable: {exc}\n")
     config = json.loads(argv[1])
     out_lock = threading.Lock()
+    # The protocol has its own pipe from the Driver; stdout belongs to the vendor SDK's
+    # diagnostics, which native code writes to fd 1 directly and not always line by line.
+    events = os.fdopen(int(config["event_fd"]), "w", encoding="utf-8", buffering=1)
 
     def emit(payload):
         with out_lock:
-            sys.stdout.write(json.dumps(payload) + "\n")
-            sys.stdout.flush()
+            events.write(json.dumps(payload) + "\n")
+            events.flush()
 
     try:
         import py_client_common as rpc

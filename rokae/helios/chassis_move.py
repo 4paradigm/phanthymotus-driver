@@ -132,11 +132,23 @@ class SdkWorkerLink:
             self.exception_level = None
             self.exception_supported = None
             self._exception_seen.clear()
-            self._proc = self._popen(
-                [python, "-m", "rokae.helios.chassis_sdk_worker", worker_config],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None,
-                text=True, bufsize=1, env=env)
-            threading.Thread(target=self._read_events, args=(self._proc,), daemon=True,
+            # Protocol events travel on a dedicated pipe. The vendor SDK's native code writes
+            # diagnostics straight to fd 1 (for example "Operation aborted"), sometimes without a
+            # newline, so the worker's stdout cannot carry the protocol; it is left to the logs.
+            read_fd, write_fd = os.pipe()
+            try:
+                worker_config = json.dumps({**json.loads(worker_config), "event_fd": write_fd})
+                self._proc = self._popen(
+                    [python, "-m", "rokae.helios.chassis_sdk_worker", worker_config],
+                    stdin=subprocess.PIPE, stdout=None, stderr=None,
+                    text=True, bufsize=1, env=env, pass_fds=(write_fd,))
+            except BaseException:
+                os.close(read_fd)
+                raise
+            finally:
+                os.close(write_fd)  # the worker holds the only write end: EOF when it exits
+            events = os.fdopen(read_fd, "r", encoding="utf-8")
+            threading.Thread(target=self._read_events, args=(events,), daemon=True,
                              name="helios-chassis-sdk-events").start()
         if not self._ready.wait(timeout_s):
             self.close()
@@ -144,8 +156,8 @@ class SdkWorkerLink:
         if self._fatal:
             raise RuntimeError(self._fatal)
 
-    def _read_events(self, proc):
-        for line in proc.stdout:
+    def _read_events(self, events):
+        for line in events:
             try:
                 event = json.loads(line)
             except ValueError:
