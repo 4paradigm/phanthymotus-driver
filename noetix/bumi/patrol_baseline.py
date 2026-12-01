@@ -50,21 +50,25 @@ def _timestamp(value):
 def tool_spec():
     return {
         'name': NAME, 'title': '巡逻正常基线与报告草稿', 'type': 'processor',
-        'description': '读取管理员配置的正常状态、路线与上报分流，按 Agent 的判断生成草稿。'
-                       '不控制机器人，不发送消息。',
+        'description': '读取操作员配置的巡检标准，按外部真实观测生成未发送的偏离或复核草稿。'
+                       '先 plan 取 revision 和点位，再 read 取视角/检查项，最后 prepare_report 并核对 status、review_reason、sent=false。'
+                       '通过决策核心底部执行器端口连接本卡；本卡无 DDS 端口，不拍照、不导航、不保存报告文件、不发送消息。'
+                       '驱动需启用 patrol_baseline；同时启用 patrol 时只加载新版 patrol。',
         'multiInstance': False, 'topic_in': [], 'topic_out': [],
         'inputSchema': {
             'type': 'object', 'required': ['action'],
             'properties': {
-                'action': {'type': 'string', 'enum': ['info', 'start', 'stop', 'plan', 'read', 'prepare_report']},
+                'action': {'type': 'string', 'enum': ['info', 'start', 'stop', 'plan', 'read', 'prepare_report'],
+                           'description': '先 plan/read 取得本轮基线与标准；已有可信观测后 prepare_report。完整拍照和报告落盘流程使用另一张 patrol 卡。'},
                 'instance_id': {'type': 'string'},
                 'point_id': {'type': 'string', 'description': 'plan 返回的点位标识'},
                 'check_id': {'type': 'string', 'description': 'read 返回的检查项标识'},
-                'run_id': {'type': 'string', 'description': '本轮巡逻的稳定标识'},
-                'revision': {'type': 'string', 'description': '本轮 plan 返回的基线版本'},
-                'decision': {'type': 'string', 'enum': ['deviation', 'needs_review']},
-                'priority': {'type': 'string', 'enum': ['routine', 'urgent']},
-                'assessment': {'type': 'string', 'description': 'Agent 对偏离及其潜在影响的简短说明'},
+                'run_id': {'type': 'string', 'description': '本轮稳定的小写编号，最多64字符；新一轮换新编号。'},
+                'revision': {'type': 'string', 'description': '原样使用本轮 plan 返回的 revision；变化后重新读取标准。'},
+                'decision': {'type': 'string', 'enum': ['deviation', 'needs_review'],
+                             'description': '有证据支持的偏离选 deviation，无法确认选 needs_review；本草稿接口不接受 normal。'},
+                'priority': {'type': 'string', 'enum': ['routine', 'urgent'], 'description': '已确认偏离的优先级；证据不足时工具会转 priority=review。'},
+                'assessment': {'type': 'string', 'description': '确认偏离时填写非空单行事实及影响说明，最多480字符。'},
                 'evidence': {'type': 'object', 'description': '可信观测的原始元数据和可核实描述。手动表单可粘贴 JSON。',
                              'required': ['point_id', 'view_id', 'kind', 'captured_at', 'reference', 'observed'],
                              'properties': {key: {'type': 'string'} for key in
@@ -74,11 +78,11 @@ def tool_spec():
                 'info': {'params': []}, 'start': {'params': []}, 'stop': {'params': []},
                 'plan': {'params': [], 'description': '读取巡逻顺序和当前基线版本'},
                 'read': {'params': ['point_id'], 'required': ['point_id'],
-                         'description': '读取一个点位的正常状态和观测要求'},
+                         'description': '读取一个点位的正常状态、view_id、checks[].check_id 和观测要求'},
                 'prepare_report': {'params': ['run_id', 'revision', 'point_id', 'check_id', 'decision', 'priority',
                                               'assessment', 'evidence'],
                                    'required': ['run_id', 'revision', 'point_id', 'check_id', 'decision'],
-                                   'description': '生成结构化草稿，由 Agent 判定偏离并选优先级'},
+                                   'description': '外部观测由 Agent 判断后生成草稿；确认偏离还需 assessment 和新鲜可信 evidence。核对 status/review_reason/route_id/delivery/sent；缺证据返回 needs_review，不代表消息已发送。'},
             },
         },
     }

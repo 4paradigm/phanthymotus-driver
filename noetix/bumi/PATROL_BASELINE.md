@@ -7,10 +7,12 @@ capture chain remain responsible for interpreting the image and establishing
 its provenance. The card does not capture images, navigate, command hardware,
 write reports to disk, or send notifications.
 
+For Canvas wiring, configuration locations, current photo completion, and an ordered validation checklist, see [the detailed patrol guide](PATROL_LOCAL.md). The guide distinguishes this baseline-only processor from the integrated `patrol` card.
+
 ## Enable the optional card
 
 The plugin is disabled in the shipped `config.yaml`. For an approved test image,
-enable it in the driver configuration:
+disable `plugins.patrol.enabled` and enable this card in the driver configuration. This version loads only one patrol plugin; when both are enabled, `patrol` takes precedence:
 
 ```yaml
 plugins:
@@ -100,13 +102,13 @@ route, registered waypoints, localization, and obstacle handling.
    entire passage area that must be visible. Confirm the baseline with the operator.
 2. Read `plan` and `read`; verify one point and the expected revision/view/check.
 3. Obtain a new image using the existing `camera` / `vision_capture` path.
-   Preserve the returned reference and timing metadata. At base commit
-   `814b3ca953d33eba0aca9a61dcefa773f5da483b`, `capture_photo.captured_at` is
-   **save time without a timezone**, and `frame_age_s` describes received-frame
-   age. A recent cached frame may be saved. Passing that timestamp directly to
-   this card produces `invalid_evidence`; adding a timezone alone does not prove
-   the exposure time. Use a separately verified capture-time source, or keep
-   the check as `needs_review`. `file_path` names a file on the robot/container;
+   Preserve the returned reference and timing metadata. In this PR,
+   `capture_photo.frame_captured_at` comes from the JPEG ROS header, with
+   `timestamp_source=camera_host_publish` when available. This is software
+   source timing; the exposure time still needs hardware verification.
+   `capture_photo.captured_at` is file-save time without a timezone and is not
+   an interchangeable evidence timestamp. Missing, stale, or unverified source
+   time must remain `needs_review`. `file_path` names a file on the robot/container;
    it does not automatically retrieve the image for Agent Core.
 4. Compare Agent Core's description and coverage with the actual image. Only
    mark a check normal if the evidence covers it. Replay missing/stale evidence

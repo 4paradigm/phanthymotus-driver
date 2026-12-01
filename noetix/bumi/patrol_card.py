@@ -154,29 +154,45 @@ class PatrolPlugin:
     def get_tool(self):
         tool = deepcopy(self._baseline.get_tool())
         tool.update(name=CARD, title="Bumi 固定点巡检", type="actuator",
-                    description="同一张巡检卡完成电量、运动模式和关节检查，固定点拍照、"
-                                "读取标准、记录 Agent 结论及保存本地报告。需操作员先放到固定点位。")
+                    description="Bumi 固定点巡检：操作员先确认位置和视角，Agent 从决策核心的执行器连接调用本卡。"
+                                "按 plan/read 读标准、preflight 检查电量/模式/关节/相机、begin 开始，"
+                                "inspect 排队拍照并等待同编号 ACP 完成，再 record 填真实图像结论、finish 保存本地报告。"
+                                "缺输入或证据不足进入复核；不自动导航，报告 sent=false。驱动中需先启用 patrol 并重启。")
         schema = tool["inputSchema"]
         schema["properties"] = {key: value for key, value in schema["properties"].items()
                                 if key in ("action", "point_id", "check_id", "run_id", "assessment", "priority")}
         actions = ["info", "start", "stop", "preflight", "begin", "plan", "read", "inspect", "record", "finish"]
         schema["properties"]["action"]["enum"] = actions
+        schema["properties"]["action"]["description"] = (
+            "调用顺序：start → plan/read → preflight → begin → inspect → 等待 ACP 或查 info → record → finish → stop。"
+            "preflight 必须 ready；inspect 的 queued 只表示排队，完成结果才有 inspection_id。")
+        schema["properties"]["run_id"]["description"] = "本轮唯一小写编号，最多64字符，使用字母/数字/下划线/连字符；新一轮换新编号。"
+        schema["properties"]["point_id"]["description"] = "本轮 plan 返回的点位编号；默认演练点为 fixed-passage，先用 read 确认视角和标准。"
+        schema["properties"]["check_id"]["description"] = "该点位 read 返回的 checks[].check_id；默认通道检查为 clear-walkway。"
+        schema["properties"]["assessment"]["description"] = "查看本次真实照片后填写的非空单行事实说明，最多480字符；看不清时写明缺证据原因。"
+        schema["properties"]["priority"]["description"] = "偏离项的优先级：routine 或 urgent；仅依据实际可核实情况选择。"
         schema["properties"].update({
-            "inspection_id": {"type": "string"},
-            "decision": {"type": "string", "enum": ["normal", "deviation", "needs_review"]},
+            "inspection_id": {"type": "string", "description": "本轮 inspect 成功后的 result.inspection_id；从同一 action_id 的 ACP/info 结果取得，不是 action_id。"},
+            "decision": {"type": "string", "enum": ["normal", "deviation", "needs_review"],
+                         "description": "完整可见且符合标准选 normal；明确偏离选 deviation；无法判断选 needs_review。以工具最终返回的 status 为准。"},
         })
         schema["x-completion"] = {"actions": ["inspect"], "timeout": INSPECTION_TIMEOUT_S}
         schema["x-action-params"] = {
-            "start": {"params": []}, "stop": {"params": []}, "info": {"params": []},
-            "preflight": {"params": []},
-            "begin": {"params": ["run_id"], "required": ["run_id"]},
-            "plan": {"params": []},
-            "read": {"params": ["point_id"], "required": ["point_id"]},
+            "start": {"params": [], "description": "建立本卡遥测订阅；返回 ready 仍需另查 preflight。"},
+            "stop": {"params": [], "description": "先保存报告再停用；清空当前会话并释放本卡订阅，未完成拍照回报取消。"},
+            "info": {"params": [], "description": "查看本轮 run_id、记录及 last_inspection；按本次 action_id 核对拍照状态和结果。"},
+            "preflight": {"params": [], "description": "检查电量、模式、关节原始码、遥测和相机；只有 state=ready 才开始，否则返回 reasons。"},
+            "begin": {"params": ["run_id"], "required": ["run_id"],
+                      "description": "通过预检后创建本轮会话；成功返回 active。每轮使用新的 run_id。"},
+            "plan": {"params": [], "description": "读取基线 revision/mode、点位顺序及证据时效；现场确认点位和视角。"},
+            "read": {"params": ["point_id"], "required": ["point_id"],
+                     "description": "读取点位 view_id、正常标准和 checks；取实际 check_id。"},
             "inspect": {"params": ["point_id"], "required": ["point_id"],
-                        "description": "排队拍照，完成结果提供 inspection_id。"},
+                        "description": "返回 queued/action_id 后等待同编号 ACP；成功结果 awaiting_assessment 提供 inspection_id、capture.file_path 和源帧时间。"},
             "record": {"params": ["inspection_id", "check_id", "decision", "assessment", "priority"],
-                       "required": ["inspection_id", "check_id", "decision", "assessment"]},
-            "finish": {"params": []},
+                       "required": ["inspection_id", "check_id", "decision", "assessment"],
+                       "description": "查看本次照片后登记判断；证据绑定本轮采集，过旧/缺时或状态变化可转 needs_review。"},
+            "finish": {"params": [], "description": "缺项返回 incomplete/missing_checks；完整时保存 JSON 并返回 completed/report_path。逐项核对 records、all_normal 和 sent=false。"},
         }
         return tool
 
