@@ -73,16 +73,36 @@ def test_head_gesture_rejects_unconfirmed_motion_before_creating_worker(monkeypa
     worker.assert_not_called()
 
 
-def test_head_gesture_lifecycle_without_control_url(monkeypatch):
+def test_head_gesture_local_control_requires_saved_opt_in(monkeypatch):
     monkeypatch.delenv("HELIOS_HEAD_CONTROL_URL", raising=False)
-    bundle = DriverBundle([HeliosHead({})])
+    driver = HeliosHead({})
+    bundle = DriverBundle([driver])
+    worker = Mock()
+    monkeypatch.setattr(head.threading, "Thread", worker)
 
-    assert bundle.dispatch("head_gesture", {"action": "start"}) == {
+    def call(action, **args):
+        return bundle.dispatch("head_gesture", {"action": action, **args})
+
+    assert call("start", head_control="enabled") == {
         "state": "ready", "motion_enabled": False,
     }
-    assert bundle.dispatch("head_gesture", {"action": "stop"}) == {"state": "idle"}
-    assert bundle.dispatch("head_gesture", {"action": "cancel"}) == {"state": "cancel_requested"}
-    assert "error" in bundle.dispatch("head_gesture", {"action": "nod"})
+    assert "error" in call("config", head_control=True)
+    assert "启用 iNex" in call("nod", confirm_motion=True)["error"]
+    worker.assert_not_called()
+    assert call("config", head_control="enabled") == {
+        "state": "configured", "motion_enabled": True,
+    }
+    assert "confirm_motion=true" in call("nod")["error"]
+    assert call("nod", confirm_motion=True)["state"] == "running"
+    worker.return_value.start.assert_called_once()
+
+    assert call("config", head_control="disabled") == {
+        "state": "configured", "motion_enabled": False,
+    }
+    assert driver.cancelled.is_set()
+    assert "启用 iNex" in call("nod", confirm_motion=True)["error"]
+    assert call("cancel") == {"state": "cancel_requested"}
+    assert call("stop") == {"state": "idle"}
 
 
 def test_head_gesture_never_acquires_control_from_another_operator(monkeypatch):
@@ -159,7 +179,9 @@ def test_head_rejects_unsafe_feedback_before_sending_motion(condition, message, 
 def test_head_socket_execution_reports_terminal_state_and_releases(
     monkeypatch, interrupt, final_heartbeat_error,
 ):
-    driver = HeliosHead({"head_control_url": "ws://inex.invalid/ws"})
+    monkeypatch.delenv("HELIOS_HEAD_CONTROL_URL", raising=False)
+    driver = HeliosHead({})
+    assert driver.dispatch("config", {"head_control": "enabled"})["motion_enabled"] is True
     complete = capture_completion(monkeypatch)
     motions = []
     sent = []
@@ -232,6 +254,7 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
             return None
 
         async def ws_connect(self, url):
+            assert url == "ws://127.0.0.1:8888/ws"
             return Socket()
 
     monkeypatch.setattr(head.aiohttp, "ClientSession", Client)

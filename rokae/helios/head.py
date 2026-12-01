@@ -24,6 +24,7 @@ DEFAULT_SPEED_DEG_S = 30
 MAX_YAW_AMPLITUDE_DEG = 25
 MAX_PITCH_AMPLITUDE_DEG = 12
 MAX_SEQUENCE_SECONDS = 52.0
+LOCAL_HEAD_CONTROL_URL = "ws://127.0.0.1:8888/ws"
 AMPLITUDES = {
     "nod": ("nod_amplitude", 12, MAX_PITCH_AMPLITUDE_DEG, "点头俯仰幅度（度）"),
     "shake": ("shake_amplitude", 25, MAX_YAW_AMPLITUDE_DEG, "摇头每侧偏航幅度（度）"),
@@ -223,7 +224,9 @@ class HeliosHead:
     PREFIX = "head_gesture"
 
     def __init__(self, config):
-        self.url = os.environ.get("HELIOS_HEAD_CONTROL_URL") or config.get("head_control_url")
+        configured_url = os.environ.get("HELIOS_HEAD_CONTROL_URL") or config.get("head_control_url")
+        self.url = configured_url or LOCAL_HEAD_CONTROL_URL
+        self.motion_enabled = bool(configured_url)
         self.lock = threading.Lock()
         self.cancelled = None
         self.completion_failed = False
@@ -242,6 +245,17 @@ class HeliosHead:
             "name": self.PREFIX,
             "type": "actuator",
             "description": "Helios 头部动作：点头、摇头、左右观察、回正和取消",
+            "configSchema": {
+                "type": "object",
+                "properties": {
+                    "head_control": {
+                        "type": "string", "scope": "shared", "x-sensitive": True,
+                        "title": "头部控制",
+                        "oneOf": [{"const": "disabled", "title": "关闭"},
+                                  {"const": "enabled", "title": "启用 iNex 头部控制"}],
+                    },
+                },
+            },
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
@@ -279,15 +293,24 @@ class HeliosHead:
 
     def dispatch(self, action, args):
         if action == "start":
-            return {"state": "ready", "motion_enabled": bool(self.url)}
+            with self.lock:
+                return {"state": "ready", "motion_enabled": self.motion_enabled}
+        if action == "config":
+            selection = args.get("head_control")
+            if selection not in (None, "disabled", "enabled"):
+                return {"error": "head_control 必须为 enabled 或 disabled"}
+            with self.lock:
+                if selection is not None:
+                    self.motion_enabled = selection == "enabled"
+                    if not self.motion_enabled and self.cancelled is not None:
+                        self.cancelled.set()
+                return {"state": "configured", "motion_enabled": self.motion_enabled}
         if action == "stop":
             self.stop()
             return {"state": "idle"}
         if action == "cancel":
             self.stop()
             return {"state": "cancel_requested"}
-        if not self.url:
-            return {"error": "Configure head_control_url to enable iNex head motion"}
         if action not in MOTION_ACTION_PARAMS:
             return {"error": "未知头部动作"}
         if args.get("confirm_motion") is not True:
@@ -318,16 +341,18 @@ class HeliosHead:
             "applied_speed_limit_deg_s": speed,
         }
         action_id = f"head_gesture_{uuid4().hex}"
-        cancelled = threading.Event()
-        worker = threading.Thread(
-            target=self.run_action, args=(action_id, waypoints, speed, result, cancelled),
-            name="helios-head-gesture", daemon=True,
-        )
         with self.lock:
+            if not self.motion_enabled:
+                return {"error": "请在 Motus 卡片设置中启用 iNex 头部控制"}
             if self.completion_failed:
                 return {"error": "上次动作回执未获 Core 确认，请检查 Core 连接并重启驱动"}
             if self.cancelled is not None:
                 return {"error": "Head action already running"}
+            cancelled = threading.Event()
+            worker = threading.Thread(
+                target=self.run_action, args=(action_id, waypoints, speed, result, cancelled),
+                name="helios-head-gesture", daemon=True,
+            )
             self.cancelled = cancelled
             try:
                 worker.start()

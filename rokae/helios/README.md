@@ -72,7 +72,7 @@
 
 ### 头部动作
 
-在 Helios 本机使用 Bot 的 Try it 命令时，镜像内的部署清单默认连接本机 iNex WebSocket `ws://127.0.0.1:8888/ws`。iNex 地址不同的部署可以设置 `HELIOS_HEAD_CONTROL_URL` 覆盖。使用随镜像打包的配置时，将变量显式设为空字符串即可禁用头部动作。直接运行 Driver 时可在 `config.yaml` 中设置 `head_control_url`。
+在 Helios 本机运行 Bot 的 Try it 命令后，打开 Motus 左侧 `head_gesture` 的配置，选择「启用 iNex 头部控制」并保存。卡片使用本机 iNex WebSocket `ws://127.0.0.1:8888/ws`。部署时也可显式设置 `HELIOS_HEAD_CONTROL_URL`，直接运行 Driver 时可设置 `config.yaml` 的 `head_control_url`。在卡片配置中选择「关闭」会禁止新的头部动作并请求取消正在执行的动作。
 
 卡片通过 iNex 会话申请控制权，并依据急停、头部上电、规划状态和关节反馈判断能否执行及是否到位。
 
