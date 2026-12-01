@@ -1,10 +1,15 @@
 import asyncio
+import json
+import math
 import threading
+import time
+from contextlib import nullcontext
 from unittest.mock import AsyncMock
 
 import pytest
 
 from common.vendor_runtime import DriverBundle
+from rokae.helios import head
 from rokae.helios.head import HeliosHead, InexHeadSession
 
 
@@ -21,14 +26,19 @@ def test_head_gesture_defaults(monkeypatch, action, waypoints):
     driver = HeliosHead({"head_control_url": "ws://inex.invalid/ws"})
     execute = AsyncMock()
     monkeypatch.setattr(driver, "execute", execute)
+    complete = capture_completion(monkeypatch)
     bundle = DriverBundle([driver])
 
     result = bundle.dispatch("head_gesture", {"action": action})
 
-    assert result["state"] == "completed"
+    assert result["state"] == "running"
     assert result["requested_speed_deg_s"] == 30
     assert result["applied_speed_limit_deg_s"] == 25
-    execute.assert_awaited_once_with(waypoints, 25)
+    action_id, status, receipt = complete()
+    assert (action_id, status) == (result["action_id"], "completed")
+    assert receipt["targets_deg"] == [pose for pose, _ in waypoints]
+    execute.assert_awaited_once()
+    assert execute.await_args.args[:2] == (waypoints, 25)
 
 
 def test_head_gesture_lifecycle_without_control_url(monkeypatch):
@@ -51,3 +61,151 @@ def test_head_gesture_never_acquires_control_from_another_operator(monkeypatch):
         asyncio.run(session.acquire_control())
 
     rpc.assert_awaited_once_with("session/status", {}, timeout=2)
+
+
+def capture_completion(monkeypatch):
+    complete = threading.Event()
+    sent = []
+
+    def record(*args):
+        sent.append(args)
+        complete.set()
+
+    def receipt():
+        assert complete.wait(2), "driver did not report completion"
+        assert len(sent) == 1
+        return sent[0]
+
+    monkeypatch.setattr(head, "notify_completion", record)
+    return receipt
+
+
+def feedback():
+    return {
+        "joint/state": {"pos": {key: [0.0] * count for key, (_, count) in head.GROUPS.items()}},
+        "robot/system_status": {"powered_mask": 8},
+        "safety/estop_status": {"estop_active": False},
+        "plan/status": {"global_active": 0, **{
+            group: {"planner_state": 0} for group in ("body", "left_arm", "right_arm")
+        }},
+    }
+
+
+@pytest.mark.parametrize("condition, message", [
+    ("missing", "Missing or stale"),
+    ("stale", "Missing or stale"),
+    ("estop", "Emergency stop"),
+    ("unpowered", "not powered"),
+    ("busy", "planner is busy"),
+])
+def test_head_rejects_unsafe_feedback_before_sending_motion(condition, message, monkeypatch):
+    session = InexHeadSession(None, threading.Event())
+    rpc = AsyncMock()
+    monkeypatch.setattr(session, "rpc", rpc)
+    now = time.monotonic()
+    session.state = {topic: (now, value) for topic, value in feedback().items()}
+    if condition == "missing":
+        del session.state["joint/state"]
+    elif condition == "stale":
+        _, value = session.state["joint/state"]
+        session.state["joint/state"] = (now - 2, value)
+    elif condition == "estop":
+        session.state["safety/estop_status"][1]["estop_active"] = True
+    elif condition == "unpowered":
+        session.state["robot/system_status"][1]["powered_mask"] = 0
+    else:
+        session.state["plan/status"][1]["global_active"] = 1
+
+    with pytest.raises(RuntimeError, match=message):
+        asyncio.run(session.move([0, 5], 0.4))
+    rpc.assert_not_awaited()
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_head_socket_execution_reports_terminal_state_and_releases(monkeypatch, interrupt):
+    driver = HeliosHead({"head_control_url": "ws://inex.invalid/ws"})
+    complete = capture_completion(monkeypatch)
+    motions = []
+    sent = []
+    readings = feedback()
+
+    class Socket:
+        def __init__(self):
+            self.pending = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def send_json(self, message):
+            method = message["method"]
+            params = message["params"]
+            sent.append(method)
+            if method == "subscribe":
+                self.pending.extend({"method": topic, "params": readings[topic]} for topic in params)
+                return
+
+            result = {}
+            if method == "session/status":
+                result = {"held": False}
+            elif method == "session/acquire":
+                assert params["force"] is False
+                result = {"mine": True}
+            elif method == "robot/start_movetojoint":
+                assert params["part"] == 3
+                motions.append(params["head"])
+                result = {"motion_active": 1}
+                if interrupt:
+                    assert driver.dispatch("stop", {}) == {"state": "idle"}
+                else:
+                    reading = readings["joint/state"]
+                    reading["pos"]["head"] = list(map(math.radians, params["head"]))
+                    self.pending.append({"method": "joint/state", "params": reading})
+            self.pending.append({"id": message["id"], "result": result})
+
+        async def receive_json(self, timeout):
+            return self.pending.pop(0)
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def ws_connect(self, url):
+            return Socket()
+
+    monkeypatch.setattr(head.aiohttp, "ClientSession", Client)
+    result = driver.dispatch("nod", {"cycles": 1})
+    action_id, status, receipt = complete()
+    assert result["state"] == "running"
+    assert action_id == result["action_id"]
+    assert status == ("cancelled" if interrupt else "completed") == receipt["state"]
+    assert motions == ([[0, 12]] if interrupt else [[0, 12], [0, 0]])
+    assert ("robot/stop_motion" in sent) is interrupt
+    assert sent[-2:] == ["session/heartbeat", "session/release"]
+
+
+def test_completion_posts_action_id_and_terminal_result(monkeypatch):
+    monkeypatch.setenv("AGENT_CORE_URL", "https://127.0.0.1:15678/")
+    captured = []
+
+    def post(request, **kwargs):
+        captured.append(request)
+        return nullcontext()
+
+    monkeypatch.setattr(head, "urlopen", post)
+    head.notify_completion("head_gesture_test", "error", {"error": "Head is not powered"})
+
+    request, = captured
+    assert request.full_url == "https://127.0.0.1:15678/api/acp/complete"
+    assert request.get_method() == "POST"
+    payload = json.loads(request.data)
+    payload.pop("ts")
+    assert payload == {
+        "action_id": "head_gesture_test", "status": "error",
+        "result": {"error": "Head is not powered"}, "tool": "head_gesture",
+    }

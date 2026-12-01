@@ -1,10 +1,14 @@
 """Head-only position control via the Helios iNex HMI protocol."""
 
 import asyncio
+import json
 import math
 import os
+import ssl
 import threading
 import time
+from urllib.request import Request, urlopen
+from uuid import uuid4
 
 import aiohttp
 
@@ -28,6 +32,30 @@ AMPLITUDES = {
 
 class InexRpcError(RuntimeError):
     """The iNex server explicitly rejected a JSON-RPC request."""
+
+
+class HeadMotionCancelled(RuntimeError):
+    """The operator stopped the gesture before it completed."""
+
+
+def notify_completion(action_id, status, result):
+    core_url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+    request = Request(
+        f"{core_url}/api/acp/complete",
+        data=json.dumps({"action_id": action_id, "status": status, "result": result,
+                         "tool": "head_gesture", "ts": time.time()}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    # Core uses a self-signed certificate on the local deployment endpoint.
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    try:
+        with urlopen(request, timeout=4, context=context):
+            pass
+    except (OSError, ValueError) as exc:
+        print(f"[head_gesture] completion callback failed ({type(exc).__name__})", flush=True)
 
 
 class InexHeadSession:
@@ -89,7 +117,7 @@ class InexHeadSession:
 
     def check(self):
         if self.cancelled.is_set():
-            raise RuntimeError("Head action cancelled")
+            raise HeadMotionCancelled("Head action cancelled")
         if any(topic not in self.state or time.monotonic() - self.state[topic][0] > 1
                for topic in TOPICS):
             raise RuntimeError("Missing or stale iNex feedback")
@@ -174,13 +202,15 @@ class HeliosHead:
     def __init__(self, config):
         self.url = os.environ.get("HELIOS_HEAD_CONTROL_URL") or config.get("head_control_url")
         self.lock = threading.Lock()
-        self.cancelled = threading.Event()
+        self.cancelled = None
 
     def start(self):
         pass
 
     def stop(self):
-        self.cancelled.set()
+        with self.lock:
+            if self.cancelled is not None:
+                self.cancelled.set()
 
     def get_tool(self):
         actions = {
@@ -210,6 +240,7 @@ class HeliosHead:
                               "default": default, "description": description}
                        for name, default, maximum, description in AMPLITUDES.values()},
                 },
+                "x-completion": {"actions": ["nod", "shake", "scan", "reset"], "timeout": 65},
                 "x-resource": "head",
                 "x-action-params": {action: {"params": params} for action, params in actions.items()},
             },
@@ -220,16 +251,13 @@ class HeliosHead:
             return {"state": "ready", "motion_enabled": bool(self.url)}
         if action == "stop":
             self.stop()
-            return {"state": "stopping" if self.lock.locked() else "idle"}
+            return {"state": "idle"}
         if action == "cancel":
             self.stop()
             return {"state": "cancel_requested"}
         if not self.url:
             return {"error": "Configure head_control_url to enable iNex head motion"}
-        if not self.lock.acquire(blocking=False):
-            return {"error": "Head action already running"}
         try:
-            self.cancelled.clear()
             schema = self.get_tool()["inputSchema"]
             if action not in schema["x-action-params"]:
                 raise ValueError("未知头部动作")
@@ -246,20 +274,50 @@ class HeliosHead:
                                      + ("且为整数" if spec["type"] == "integer" else ""))
                 values[name] = value
             waypoints = self.build_waypoints(action, values)
-            requested_speed = values["speed"]
-            speed = min(requested_speed, HEAD_PTP_MAX_SPEED_DEG_S)
-            asyncio.run(self.execute(waypoints, speed))
-            return {
-                "state": "completed",
-                "targets_deg": [target for target, _ in waypoints],
-                "requested_speed_deg_s": requested_speed,
-                "applied_speed_limit_deg_s": speed,
-            }
+        except ValueError as exc:
+            return {"error": str(exc)}
+
+        requested_speed = values["speed"]
+        speed = min(requested_speed, HEAD_PTP_MAX_SPEED_DEG_S)
+        result = {
+            "targets_deg": [target for target, _ in waypoints],
+            "requested_speed_deg_s": requested_speed,
+            "applied_speed_limit_deg_s": speed,
+        }
+        action_id = f"head_gesture_{uuid4().hex}"
+        cancelled = threading.Event()
+        worker = threading.Thread(
+            target=self.run_action, args=(action_id, waypoints, speed, result, cancelled),
+            name="helios-head-gesture", daemon=True,
+        )
+        with self.lock:
+            if self.cancelled is not None:
+                return {"error": "Head action already running"}
+            self.cancelled = cancelled
+            try:
+                worker.start()
+            except RuntimeError:
+                self.cancelled = None
+                return {"error": "Could not start head action worker"}
+        return {"state": "running", "action_id": action_id, **result}
+
+    def run_action(self, action_id, waypoints, speed, result, cancelled):
+        try:
+            asyncio.run(self.execute(waypoints, speed, cancelled))
+            status = "completed"
+        except HeadMotionCancelled:
+            status = "cancelled"
         except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, ValueError,
                 RuntimeError, TypeError, KeyError) as exc:
-            return {"error": str(exc) or type(exc).__name__}
+            status = "error"
+            result = {**result, "error": str(exc) or type(exc).__name__}
+        except Exception as exc:
+            status = "error"
+            result = {**result, "error": type(exc).__name__}
         finally:
-            self.lock.release()
+            with self.lock:
+                self.cancelled = None
+        notify_completion(action_id, status, {"state": status, **result})
 
     @staticmethod
     def build_waypoints(action, values):
@@ -275,12 +333,14 @@ class HeliosHead:
             return [((amplitude, 0), dwell), center, ((-amplitude, 0), dwell), center] * cycles
         return [((-amplitude, 0), 0), ((amplitude, 0), 0)] * cycles + [center]
 
-    async def execute(self, waypoints, speed_deg_s):
+    async def execute(self, waypoints, speed_deg_s, cancelled):
         sequence_deadline = time.monotonic() + MAX_SEQUENCE_SECONDS
+        if cancelled.is_set():
+            raise HeadMotionCancelled("Head action cancelled")
         async with aiohttp.ClientSession() as client:
             socket = await asyncio.wait_for(client.ws_connect(self.url), 5)
             async with socket:
-                session = InexHeadSession(socket, self.cancelled)
+                session = InexHeadSession(socket, cancelled)
                 owned = False
                 try:
                     await session.acquire_control()
