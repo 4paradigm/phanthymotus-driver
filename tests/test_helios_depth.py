@@ -76,6 +76,11 @@ def test_core_network_overlay_keeps_dds_contract_in_merged_compose(tmp_path, bas
     assert mounts[0]["type"] == "bind"
     assert mounts[0]["source"] == profile
     assert mounts[0]["read_only"] is True
+    assert merged["environment"]["HELIOS_ORBBEC_DEPTH_SOCKET"] == "/run/helios-depth/head.sock"
+    assert merged["environment"]["HELIOS_ORBBEC_CHEST_DEPTH_SOCKET"] == "/run/helios-depth/chest.sock"
+    depth_mount, = [m for m in merged["volumes"] if m["target"] == "/run/helios-depth"]
+    assert depth_mount["source"] == "/run/motus-helios-depth-driver"
+    assert depth_mount["read_only"] is True
     assert merged["logging"] == {"driver": "local", "options": {"max-file": "3", "max-size": "10m"}}
 
 
@@ -147,6 +152,14 @@ def test_depth_rejects_invalid_frames(bad_layout):
         encode_depth(raw, scale)
 
 
+def test_depth_reports_missing_host_socket_before_capture(tmp_path):
+    camera = object.__new__(_DepthStream)
+    camera.depth_socket = str(tmp_path / "missing.sock")
+    camera.serial = ""
+    with pytest.raises(ValueError, match="host depth socket is missing"):
+        camera.start()
+
+
 def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch):
     monkeypatch.setitem(sys.modules, "rclpy.qos", SimpleNamespace(qos_profile_sensor_data=object()))
     monkeypatch.setitem(sys.modules, "sensor_msgs.msg", SimpleNamespace(
@@ -161,9 +174,9 @@ def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch):
         now=lambda: SimpleNamespace(to_msg=lambda: object())))
     head_topic = "/rokae_helios/camera/depth/visual_depth"
     chest_topic = "/rokae_helios/camera/chest/depth/visual_depth"
-    head = _DepthStream("head-serial", "/sdk", node, head_topic, "head-frame",
+    head = _DepthStream("", "/sdk", node, head_topic, "head-frame",
                         "/host/head.sock", "head-camera")
-    chest = _DepthStream("chest-serial", "/sdk", node, chest_topic, "chest-frame",
+    chest = _DepthStream("", "/sdk", node, chest_topic, "chest-frame",
                          "/host/chest.sock", "chest-camera")
 
     def start(stream):

@@ -13,24 +13,34 @@
 
 ## 部署
 
-构建目标为 `rokae/helios_depth`，MCP 端口为 `15755`。标准部署使用 [service.yml](deploy/service.yml) 和 ROS 2 domain 42。设置 `HELIOS_ORBBEC_DEPTH_SERIAL` 和 `HELIOS_ORBBEC_CHEST_DEPTH_SERIAL` 为已核对的头部和胸部序列号。可分别用 `HELIOS_ORBBEC_DEPTH_FRAME_ID` 和 `HELIOS_ORBBEC_CHEST_DEPTH_FRAME_ID` 指定坐标系。
+构建目标为 `rokae/helios_depth`，MCP 端口为 `15755`。标准部署使用 [service.yml](deploy/service.yml) 和 ROS 2 domain 42。容器默认通过只读挂载接收主机的两路深度流，主机负责按序列号选择相机。可分别用 `HELIOS_ORBBEC_DEPTH_FRAME_ID` 和 `HELIOS_ORBBEC_CHEST_DEPTH_FRAME_ID` 指定坐标系。
 
-### 机载主机采集
+### 真机首次部署和 Try it
 
-Helios 实测部署在主机读取 GMSL 深度，经两个本机 Unix socket 交给驱动容器。在主机安装 Orbbec SDK 2.9.3 和 NumPy。将下面的命令放在驱动仓库根目录，以具备相机访问权限的用户分别运行。
+每台 Helios 首次部署时，在机器人主机配置一次。确认已安装 Orbbec SDK 2.9.3 和系统 Python 3 的 NumPy，用 OrbbecViewer 核对头部、胸部序列号，退出 Viewer 并释放这两颗相机的旧深度采集。将 `IMAGE` 设置为 Bot 构建结果里的完整镜像引用，`SDK_DIR` 设置为机载 SDK 目录，`CAPTURE_USER` 设置为有权限读取相机的非 root 主机用户。
 
 ```bash
-export LD_LIBRARY_PATH="$HELIOS_ORBBEC_SDK_HOST_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-python3 -B -m rokae.helios_depth.depth_socket \
-  --sdk-dir "$HELIOS_ORBBEC_SDK_HOST_DIR" --serial "$HELIOS_ORBBEC_DEPTH_SERIAL" \
-  --socket "$HELIOS_DEPTH_SOCKET_DIR/depth.sock" --group video
+sudo docker pull "$IMAGE"
+setup=$(mktemp)
+sudo docker run --rm --entrypoint cat "$IMAGE" /deploy/setup-host-depth.sh > "$setup"
+sudo bash "$setup" "$IMAGE" "$SDK_DIR" "$HEAD_SERIAL" "$CHEST_SERIAL" "$CAPTURE_USER"
+rm -f -- "$setup"
 ```
 
-胸部使用同一命令，将序列号改为 `HELIOS_ORBBEC_CHEST_DEPTH_SERIAL`，socket 改为 `$HELIOS_DEPTH_SOCKET_DIR/chest-depth.sock`。预先创建 socket 目录，由运行用户拥有，组设为 `video`，权限可设为 `0750`。容器映射的组需要目录的执行权限（`x`）才能访问其中的 socket。程序会把 socket 权限设为 `0660`。将主机 `video` 组的 GID 赋给 `HELIOS_DEPTH_SOCKET_GID`，并把 [compose.depth-host.yml](deploy/compose.depth-host.yml) 合并到包含该驱动的 Compose 配置。主机深度源仅在驱动连接后开始采集，重启时可清理异常退出留下的 socket。
+脚本从该镜像安装机载采集模块，创建头部、胸部两项 systemd 服务。目录 `/run/motus-helios-depth-driver` 权限为 `0750`，归采集用户和 `video` 组，容器组可进入目录并连接权限为 `0660` 的 socket。相机序列号保存在主机配置中。主机服务只在驱动连接后开始采集。
+
+完成后直接运行 Bot 的 Try it 命令。Jetson 默认 `video` 组 GID 为 `44`。若这台机器使用其他 GID，用下面的方式传给 Compose：
+
+```bash
+curl -fsSL https://motus.phanthy.com/run-pr-image.sh |
+  sudo env HELIOS_DEPTH_SOCKET_GID="$(getent group video | cut -d: -f3)" bash -s -- "$IMAGE"
+```
+
+重新运行 Try it 会继续使用主机服务，无需手工改生成的 Compose。检查采集服务可运行 `systemctl status motus-helios-depth-driver@head.service motus-helios-depth-driver@chest.service`。首次运行后在画布选择机位，已有实例也可以沿用保存的选项。
 
 ### 容器内采集
 
-在支持容器内 GMSL 采集的部署上，使用 [compose.orbbec-gmsl.yml](deploy/compose.orbbec-gmsl.yml) 按各机位映射 SDK 目录和设备节点。SDK、udev 和 USB 枚举目录按只读挂载，V4L2 访问由映射的节点限制。Core 运行在 bridge 网络时，可合并 [compose.core-network.yml](deploy/compose.core-network.yml) 来共享 Core 的网络和本机 DDS。
+在支持容器内 GMSL 采集的部署上，使用 [compose.orbbec-gmsl.yml](deploy/compose.orbbec-gmsl.yml) 按各机位映射 SDK 目录和设备节点，并设置 `HELIOS_ORBBEC_DEPTH_SERIAL`、`HELIOS_ORBBEC_CHEST_DEPTH_SERIAL`。SDK、udev 和 USB 枚举目录按只读挂载，V4L2 访问由映射的节点限制。自备不同名称的 socket 时，可用 [compose.depth-host.yml](deploy/compose.depth-host.yml) 指定原有主机目录。Core 运行在 bridge 网络时，可合并 [compose.core-network.yml](deploy/compose.core-network.yml) 来共享 Core 的网络和本机 DDS。
 
 ## 验证
 

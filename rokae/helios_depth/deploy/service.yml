@@ -9,8 +9,11 @@ rokae-helios-depth:
   security_opt: [no-new-privileges:true]
   tmpfs:
     - /tmp:rw,nosuid,nodev,size=32m
+  group_add:
+    - "${HELIOS_DEPTH_SOCKET_GID:-44}"
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    - /run/motus-helios-depth-driver:/run/helios-depth:ro
   environment:
     ROS_DOMAIN_ID: "42"
     RMW_IMPLEMENTATION: rmw_fastrtps_cpp
@@ -21,8 +24,8 @@ rokae-helios-depth:
     HELIOS_ORBBEC_CHEST_DEPTH_SERIAL: ${HELIOS_ORBBEC_CHEST_DEPTH_SERIAL:-}
     HELIOS_ORBBEC_DEPTH_FRAME_ID: ${HELIOS_ORBBEC_DEPTH_FRAME_ID:-helios_gemini_depth_optical_frame}
     HELIOS_ORBBEC_CHEST_DEPTH_FRAME_ID: ${HELIOS_ORBBEC_CHEST_DEPTH_FRAME_ID:-helios_gemini_chest_depth_optical_frame}
-    HELIOS_ORBBEC_DEPTH_SOCKET: ${HELIOS_ORBBEC_DEPTH_SOCKET:-}
-    HELIOS_ORBBEC_CHEST_DEPTH_SOCKET: ${HELIOS_ORBBEC_CHEST_DEPTH_SOCKET:-}
+    HELIOS_ORBBEC_DEPTH_SOCKET: /run/helios-depth/head.sock
+    HELIOS_ORBBEC_CHEST_DEPTH_SOCKET: /run/helios-depth/chest.sock
   logging:
     driver: local
     options:

@@ -8,8 +8,8 @@ import re
 import signal
 import threading
 import time
-from contextlib import closing
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 from common import logsafe
 from common.camera_info import build as camera_info
@@ -51,7 +51,7 @@ class _DepthStream:
     def payload(self):
         with self.lock:
             age = None if self.received is None else time.monotonic() - self.received
-            if not self.serial:
+            if not (self.depth_socket or self.serial):
                 state = "unconfigured"
             elif self.thread is None or self.stop_capture.is_set():
                 state = "idle"
@@ -70,9 +70,12 @@ class _DepthStream:
                     "width": WIDTH, "height": HEIGHT, "fps": DEPTH_FPS, "unit": "mm"}
 
     def start(self):
+        if self.depth_socket:
+            if not Path(self.depth_socket).is_socket():
+                raise ValueError("host depth socket is missing; run the Helios depth host setup")
+        elif not self.serial:
+            raise ValueError("set a camera serial for direct Orbbec capture")
         with self.lock:
-            if not self.serial:
-                return
             previous = self.thread if self.stop_capture.is_set() else None
         if previous is not None:
             previous.join(timeout=3)
@@ -229,7 +232,7 @@ class DepthSensorCard:
             if action == "info" and not instance_id:
                 # Older Core releases discover topics only through this probe.
                 # The instance tool schema still exposes just one output port.
-                return {"topic_out": [s.topic for s in self.streams.values() if s.serial]}
+                return {"topic_out": [s.topic for s in self.streams.values() if s.depth_socket or s.serial]}
             # Start and stop without an instance target the legacy head source.
             position = self.positions.get(instance_id, None if instance_id else "head")
             if action == "stop":
@@ -253,8 +256,6 @@ class DepthSensorCard:
 
             stream = self.streams[position]
             if action in ("config", "start"):
-                if not stream.serial:
-                    raise ValueError(f"{position} camera has no configured serial")
                 previous = self.active_positions.get(instance_id)
                 if previous != position and position in self.active_positions.values():
                     raise ValueError(f"{position} camera is already in use by another instance")
@@ -309,8 +310,8 @@ def main():
     ]
     bundle = DriverBundle(plugins)
     port = int(os.getenv("HELIOS_SENSOR_MCP_PORT", str(DEFAULT_PORT)))
-    with closing(ThreadingHTTPServer(("127.0.0.1", port), make_handler(
-            lambda: bundle, DRIVER_NAME, DRIVER_ID))) as server:
+    with ThreadingHTTPServer(("127.0.0.1", port), make_handler(
+            lambda: bundle, DRIVER_NAME, DRIVER_ID)) as server:
         def shutdown(_signal, _frame):
             threading.Thread(target=server.shutdown, daemon=True).start()
 

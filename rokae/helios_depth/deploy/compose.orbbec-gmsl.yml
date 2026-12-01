@@ -2,6 +2,9 @@
 # local log rotation. Map only the nodes owned by the two configured cameras.
 services:
   rokae-helios-depth:
+    environment:
+      HELIOS_ORBBEC_DEPTH_SOCKET: ""
+      HELIOS_ORBBEC_CHEST_DEPTH_SOCKET: ""
     volumes:
       - ${HELIOS_ORBBEC_SDK_HOST_DIR:?set the installed Orbbec SDK 2.9.3 directory}:/opt/orbbec-sdk:ro
       # The SDK initializes libusb and udev even for GMSL. These mounts let it
