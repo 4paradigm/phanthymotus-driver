@@ -1,4 +1,4 @@
-ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
+ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f
 ARG ICEORYX_VERSION=v2.95.4
 # Immutable commit behind tag v2.95.4; archives are verified below.
 ARG ICEORYX_COMMIT=c616c3bd0f4147af6d5b33e89f66136da50d7902

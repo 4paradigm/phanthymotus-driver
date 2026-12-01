@@ -15,6 +15,8 @@ SOURCE = "/aima/hal/joint/state"
 MODEL = Path(__file__).with_name("q1_v3.urdf")
 IMU_SOURCE = "/aima/hal/imu/state"
 IMU_STALE_AFTER = 0.5
+STAMP_STALE_AFTER = 1.5
+STAMP_MAX_FUTURE = 5.0
 
 
 def decode_orientation(msg):
@@ -117,8 +119,10 @@ def decode_joints(msg, expected, model_path=MODEL):
                        "dq": j.velocity, "tau": j.effort,
                        "coil_temperature_c": j.coil_temp,
                        "motor_temperature_c": j.motor_temp})
+    sec, nanosec = msg.header.stamp.sec, msg.header.stamp.nanosec
     return {"joints": joints,
-            "stamp": {"sec": msg.header.stamp.sec, "nanosec": msg.header.stamp.nanosec},
+            "stamp": {"sec": sec, "nanosec": nanosec},
+            "stamp_valid": sec > 0 and 0 <= nanosec < 1_000_000_000,
             "frame_id": msg.header.frame_id}
 
 
@@ -192,13 +196,33 @@ class JointsCard:
             state = "error"
         if self.reader.pid and not self.reader.is_alive() and not self.stopping.is_set():
             state = "error"
+        # A republished/buffered vendor message refreshes receive time but not its
+        # header stamp, so freshness is decided from the source clock too.
+        source_age = None
+        source_error = None
+        if self.sample and state == "live":
+            sample = self.sample[1]
+            if not sample.get("stamp_valid", False):
+                state = "stale"
+                source_error = "invalid source stamp"
+            else:
+                stamp = sample["stamp"]
+                source_age = time.time() - (stamp["sec"] + stamp["nanosec"] / 1e9)
+                if source_age < -STAMP_MAX_FUTURE:
+                    state = "stale"
+                    source_error = "source stamp is in the future"
+                elif source_age > STAMP_STALE_AFTER:
+                    state = "stale"
+                    source_error = "stale source stamp"
         data = attach_orientation(self.sample[1], now) if self.sample and state == "live" else {
             "joints": [], "imu_quat": None, "imu_state": "waiting"}
+        error = self.error or source_error
         return {**data, "state": state, "stale": state != "live",
                 "age_s": round(age, 3) if age is not None else None,
+                "source_age_s": round(max(0, source_age), 3) if source_age is not None else None,
                 "timestamp_ms": time.time_ns() // 1_000_000,
                 "source": SOURCE, "position_unit": "rad",
-                "expected_count": len(self.expected), "error": self.error}
+                "expected_count": len(self.expected), "error": error}
 
     def _tick(self):
         with self.lock:

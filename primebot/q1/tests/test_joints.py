@@ -7,8 +7,9 @@ from types import SimpleNamespace as NS
 from joints import JointsCard, decode_joints, model_joint_names, decode_orientation, attach_orientation
 
 
-def message(names):
-    return NS(header=NS(stamp=NS(sec=12, nanosec=34), frame_id="q1_joint_state"),
+def message(names, stamp=None):
+    sec, nanosec = stamp if stamp else (int(time.time()), 0)
+    return NS(header=NS(stamp=NS(sec=sec, nanosec=nanosec), frame_id="q1_joint_state"),
               joints=[NS(name=name, position=i * .01, velocity=.1, effort=.2,
                          coil_temp=40, motor_temp=45) for i, name in enumerate(names)])
 
@@ -118,3 +119,35 @@ class UrdfIndex(unittest.TestCase):
 
 class _Unused:
     pass
+
+
+class SourceStampFreshness(unittest.TestCase):
+    def payload(self, stamp, age=0.0):
+        from joints import JointsCard, decode_joints
+        card = JointsCard.__new__(JointsCard)
+        card.expected = model_joint_names()
+        card.error = None
+        card.reader = NS(pid=None)
+        card.sample = (time.monotonic() - age, decode_joints(message(card.expected, stamp), card.expected))
+        return card._payload()
+
+    def test_fresh_source_stamp_is_live(self):
+        now = int(time.time())
+        result = self.payload((now, 0))
+        self.assertEqual(result["state"], "live")
+        self.assertEqual(len(result["joints"]), 22)
+        self.assertLess(result["source_age_s"], 1.0)
+
+    def test_republished_old_stamp_is_stale(self):
+        result = self.payload((int(time.time()) - 10, 0))
+        self.assertEqual(result["state"], "stale")
+        self.assertEqual(result["joints"], [])
+        self.assertEqual(result["error"], "stale source stamp")
+        self.assertGreater(result["source_age_s"], 5)
+
+    def test_invalid_or_zero_stamp_is_not_live(self):
+        for stamp in [(0, 0), (int(time.time()), -5), (int(time.time()), 2_000_000_000)]:
+            result = self.payload(stamp)
+            self.assertEqual(result["state"], "stale")
+            self.assertEqual(result["joints"], [])
+            self.assertEqual(result["error"], "invalid source stamp")

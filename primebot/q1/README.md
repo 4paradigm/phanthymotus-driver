@@ -12,7 +12,7 @@
 - 失效的 iceoryx 读取器每 30 秒尝试恢复。
 - 可用环境变量 `Q1_JOINT_TRANSPORT=iceoryx|ros2` 强制单路，仅供调试。
 
-输出 `/primebot_q1/state/joints`（`sensor/skeleton`，20 Hz），按名称校验 22 个活动关节；字段含 q（rad）、dq（rad/s）、tau（N·m）、温度、源时间戳、`waiting/live/stale/error` 与 `transport`。关节卡内部同时读取原始 IMU，把归一化的 wxyz 四元数放入 `imu_quat`，无需另连 IMU 卡；姿态超过 0.5 秒、关节超过 1 秒判为过期。
+输出 `/primebot_q1/state/joints`（`sensor/skeleton`，20 Hz），按名称校验 22 个活动关节；字段含 q（rad）、dq（rad/s）、tau（N·m）、温度、源时间戳、`waiting/live/stale/error` 与 `transport`。关节卡内部同时读取原始 IMU，把归一化的 wxyz 四元数放入 `imu_quat`，无需另连 IMU 卡；姿态超过 0.5 秒、关节超过 1 秒判为过期。除接收时间外还校验厂商 `header.stamp`：零/非法时间戳或源年龄超过 1.5 秒一律判 stale 并停止输出关节，避免缓冲或重发的旧消息被当成实时姿态；输出含 `source_age_s`。
 
 ### iceoryx 读取器与镜像成本
 
@@ -38,7 +38,7 @@
 
 ### 验证与未验收项
 
-本地 20 项契约测试通过（`test_joints.py` 9 项、`test_dual.py` 8 项、`test_deploy_contract.py` 3 项）。机载实测：官方模式 `live`，22 关节，`transport=iceoryx`，IMU `live`，样本年龄约 0.13 秒。
+本地 23 项契约测试通过（`test_joints.py` 12 项、`test_dual.py` 8 项、`test_deploy_contract.py` 3 项）。机载实测：官方模式 `live`，22 关节，`transport=iceoryx`，IMU `live`，样本年龄约 0.13 秒。
 
 尚未完成：低层运控模式下 ROS 2 路的现场复核；肘部角度与实机的精度核对；正式 PR 镜像构建与画布验收。读取恢复不等于模型精度验收。
 
