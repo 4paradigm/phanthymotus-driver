@@ -20,11 +20,16 @@ Helios `loco_state` 参考天轶同名卡片的双输出。显示话题为 `/{na
 
 ## SDK 运行环境
 
-正式 Driver 镜像包含 Python 适配代码。原厂 SDK 和匹配其 ABI 的 Python 随现场环境
-配置。通过 [compose.native-odom.yml](deploy/compose.native-odom.yml) 将本机的
-`HELIOS_SDK_PYTHON_DIR` 和 `HELIOS_VMR_SDK_DIR` 只读挂载为 `/opt/sdk-python` 和
-`/opt/vmr-sdk`。所需入口为 `/opt/sdk-python/bin/python3.12` 和 `/opt/vmr-sdk/lib`。
-Compose 覆盖文件需要与当前 Driver 服务 Compose 一起应用。子进程使用独立的 Python
+正式 Driver 镜像包含 Python 适配代码。Bot 的 Try it 命令和 Core 部署均使用
+[标准服务配置](deploy/service.yml)，将机身上与 SDK 匹配的 Python 和 VMR SDK 只读挂载到容器。
+
+| Compose 环境变量 | 默认机身目录 | 容器内所需入口 |
+|---|---|---|
+| `HELIOS_SDK_PYTHON_DIR` | `/home/admin/helios-dev/native-odom-runtime/sdk-python` | `/opt/sdk-python/bin/python3.12` |
+| `HELIOS_VMR_SDK_DIR` | `/home/admin/helios-dev/native-odom-runtime/vmr-sdk` | `/opt/vmr-sdk/lib` |
+
+SDK 位于其他目录时，在启动 Compose 的环境中设置相应变量。现有手动部署也可继续使用
+[显式挂载配置](deploy/compose.native-odom.yml)。子进程使用独立的 Python
 解释器调用 SDK，ROS 2 Driver 继续使用镜像原有的 Python。默认连接底盘
 `192.168.0.100:9003`，可在 `config.yaml` 的 SDK host/port 中配置。
 

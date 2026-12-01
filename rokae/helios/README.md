@@ -84,7 +84,7 @@ Navi 继续订阅原来的 `state/odom` 话题。位姿部署与接口说明见
 
 默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url` / `odometry_state_url`，或对应环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` / `HELIOS_ODOMETRY_STATE_URL` 覆盖。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
 
-`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。WebSocket 使用只读订阅。里程计位姿可通过 [原厂 SDK 挂载配置](deploy/compose.native-odom.yml) 启用。
+`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。WebSocket 使用只读订阅。通过 Bot 的 Try it 命令或 Core 部署时，Driver 默认从机身 `/home/admin/helios-dev/native-odom-runtime/` 只读挂载 Python 和 VMR SDK，以获取里程计位姿。其他安装路径的配置见 [里程计 SDK 运行环境](ODOMETRY_INTERFACE.md#sdk-运行环境)。
 
 ## 本地验证
 
