@@ -241,7 +241,7 @@ def test_a_bank_holds_the_last_value_for_a_joint_that_disappeared():
 def test_both_modules_reach_the_image():
     """Local tests pass with a missing COPY line; the robot then loses the card."""
     dockerfile = (Path(__file__).resolve().parent.parent / "Dockerfile").read_text(encoding="utf-8")
-    for name in ("upper_body_track_spec.py", "upper_body_track_card.py"):
+    for name in ("upper_body_track_spec.py", "upper_body_mimic_card.py"):
         assert f"COPY {name} /work/{name}" in dockerfile
 
 
@@ -309,7 +309,7 @@ def _load_card_module(monkeypatch):
     ):
         monkeypatch.setitem(sys.modules, name, module)
 
-    path = Path(__file__).resolve().parent.parent / "upper_body_track_card.py"
+    path = Path(__file__).resolve().parent.parent / "upper_body_mimic_card.py"
     loader = importlib.util.spec_from_file_location("ubt_card_under_test", path)
     module = importlib.util.module_from_spec(loader)
     loader.loader.exec_module(module)
@@ -320,7 +320,7 @@ def _bare_plugin(module):
     """A plugin with only the state `_measure` actually reads."""
     import types
 
-    plugin = object.__new__(module.UpperBodyTrackPlugin)
+    plugin = object.__new__(module.UpperBodyMimicPlugin)
     plugin._min_kp_conf = 0.4
     plugin._focal_setting = 460.0
     plugin._signs = {"pitch_sign": 1.0, "roll_sign": 1.0, "elbow_sign": 1.0}
@@ -444,7 +444,7 @@ def test_frame_failures_are_throttled(monkeypatch):
     import types
 
     card = _load_card_module(monkeypatch)
-    plugin = object.__new__(card.UpperBodyTrackPlugin)
+    plugin = object.__new__(card.UpperBodyMimicPlugin)
     warnings, infos = [], []
 
     class _Event:
@@ -474,7 +474,7 @@ def test_frame_failures_are_throttled(monkeypatch):
     plugin._process = _fail
     plugin._node = types.SimpleNamespace(get_logger=lambda: types.SimpleNamespace(
         warning=warnings.append, info=infos.append))
-    plugin._worker_loop(0, token)
+    plugin._perception_loop(0, token)
 
     assert len(warnings) == 2  # first failure and the 100th, not 101
     assert "bad frame" in warnings[0]
@@ -498,7 +498,7 @@ def test_start_subscribes_and_stop_releases_them(monkeypatch):
             self.subs = []
             self.destroyed = []
             self._logger = types.SimpleNamespace(
-                info=lambda *_: None, warning=lambda *_: None)
+                info=lambda *_: None, warning=lambda *_: None, error=lambda *_: None)
 
         def create_publisher(self, *_args, **_kwargs):
             return types.SimpleNamespace(publish=lambda *_: None)
@@ -519,7 +519,24 @@ def test_start_subscribes_and_stop_releases_them(monkeypatch):
     monkeypatch.setattr(card, "Node", _FakeNode)
     executor = types.SimpleNamespace(add_node=lambda *_: None)
 
-    plugin = card.UpperBodyTrackPlugin({}, "bumi", executor)
+    # The merged card is a dangerous actuator: arm it with the same sign-offs
+    # the drive-loop tests use so the camera-subscription contract can be
+    # exercised without stubbing out the whole safety gate.
+    class _FakeHighCtrl:
+        def get_mode(self):
+            return 2
+
+        def get_joint_state(self):
+            return [types.SimpleNamespace(pos=0.0) for _ in range(21)]
+
+    high = _FakeHighCtrl()
+    low = types.SimpleNamespace(set_joint=lambda *_: None)
+    card._load_low_level = lambda: (lambda: low, object)
+    card._probe_low_level = lambda *_a, **_k: (True, "")
+    plugin = card.UpperBodyMimicPlugin(
+        {"dds_contention_verified": True}, "bumi", executor, high_ctrl=high)
+    plugin._low_ctrl = low
+    plugin._motor_cmd_cls = object
     node = plugin._node
     # Constructing and bundle-starting must not subscribe: the camera topic is
     # supplied by the canvas only at dispatch("start").
@@ -527,8 +544,9 @@ def test_start_subscribes_and_stop_releases_them(monkeypatch):
     assert node.subs == []
     assert plugin.dispatch("info", {})["state"] == "idle"
 
-    result = plugin.dispatch("start", {"input_topic": "/camera/color/image_raw/compressed"})
-    assert result["state"] == "running"
+    result = plugin.dispatch("start", {
+        "confirm": True, "input_topic": "/camera/color/image_raw/compressed"})
+    assert result["state"] == "ready", result
     assert [s.topic for s in node.subs] == ["/camera/color/image_raw/compressed"]
     info = plugin.dispatch("info", {})
     assert info["state"] == "running"
@@ -536,6 +554,7 @@ def test_start_subscribes_and_stop_releases_them(monkeypatch):
 
     # A depth topic adds a second subscription; both are released on stop.
     result = plugin.dispatch("start", {
+        "confirm": True,
         "input_topic": "/camera/color/image_raw/compressed",
         "depth_topic": "/camera/depth/image_raw/compressed",
     })
@@ -574,7 +593,7 @@ def test_stop_during_slow_predict_publishes_nothing(monkeypatch):
     import time
 
     card = _load_card_module(monkeypatch)
-    plugin = object.__new__(card.UpperBodyTrackPlugin)
+    plugin = object.__new__(card.UpperBodyMimicPlugin)
 
     # _process decodes the JPEG before predict; give the stubs a frame that has
     # a shape so control actually reaches the (blocking) detect call.
@@ -610,7 +629,7 @@ def test_stop_during_slow_predict_publishes_nothing(monkeypatch):
     plugin._pose2d_pub = _Pub()
     plugin._angles_pub = _Pub()
     plugin._node = types.SimpleNamespace(get_logger=lambda: types.SimpleNamespace(
-        info=lambda *_: None, warning=lambda *_: None))
+        info=lambda *_: None, warning=lambda *_: None, error=lambda *_: None))
     plugin._stop_event = threading.Event()
     plugin._frame_lock = threading.Lock()
     plugin._latest_jpeg = b"jpeg"
@@ -620,7 +639,7 @@ def test_stop_during_slow_predict_publishes_nothing(monkeypatch):
     plugin._frame_failures = 0
     plugin._stale_frames = 0
     plugin._min_kp_conf = 0.4
-    plugin._bank = card.spec.AngleBank()
+    plugin._bank = card.track_spec.AngleBank()
     # _measure still needs the rest of its state, but detect returns no persons,
     # so it takes the `no_person` branch after the fence has already fired.
     plugin._focal_setting = 460.0
@@ -635,9 +654,9 @@ def test_stop_during_slow_predict_publishes_nothing(monkeypatch):
     plugin._run_token = token
     plugin._color_sub = None
     plugin._depth_sub = None
-    plugin._worker = threading.Thread(
-        target=plugin._worker_loop, args=(1, token), daemon=True)
-    worker = plugin._worker
+    plugin._perception_worker = threading.Thread(
+        target=plugin._perception_loop, args=(1, token), daemon=True)
+    worker = plugin._perception_worker
     worker.start()
     assert detect_entered.wait(5.0), "worker never reached detect"
 
@@ -703,7 +722,7 @@ def test_teardown_drops_frames_from_the_stopped_run(monkeypatch):
     import types
 
     card = _load_card_module(monkeypatch)
-    plugin = object.__new__(card.UpperBodyTrackPlugin)
+    plugin = object.__new__(card.UpperBodyMimicPlugin)
 
     old_cache = card._DepthCache()
     old_cache.put(b"old-depth", 640, 480)
@@ -711,15 +730,15 @@ def test_teardown_drops_frames_from_the_stopped_run(monkeypatch):
     plugin._frame_lock = threading.Lock()
     plugin._latest_jpeg = b"old-jpeg"
     plugin._latest_jpeg_at = 12345.0
-    plugin._bank = card.spec.AngleBank()
+    plugin._bank = card.track_spec.AngleBank()
     plugin._bank.update({"l_pitch": 12.0, "l_roll": 0.0, "l_elbow": 0.0}, 1.0)
     plugin._run_token = object()
     plugin._stop_event = threading.Event()
-    plugin._worker = None
+    plugin._perception_worker = None
     plugin._color_sub = None
     plugin._depth_sub = None
     plugin._node = types.SimpleNamespace(get_logger=lambda: types.SimpleNamespace(
-        info=lambda *_: None, warning=lambda *_: None))
+        info=lambda *_: None, warning=lambda *_: None, error=lambda *_: None))
 
     plugin._teardown()
 
@@ -744,7 +763,7 @@ def test_stale_frame_is_skipped_before_processing(monkeypatch):
     import types
 
     card = _load_card_module(monkeypatch)
-    plugin = object.__new__(card.UpperBodyTrackPlugin)
+    plugin = object.__new__(card.UpperBodyMimicPlugin)
     processed = []
     warnings, infos = [], []
 
@@ -773,7 +792,7 @@ def test_stale_frame_is_skipped_before_processing(monkeypatch):
     plugin._process = lambda *_a: processed.append(_a)
     plugin._node = types.SimpleNamespace(get_logger=lambda: types.SimpleNamespace(
         warning=warnings.append, info=infos.append))
-    plugin._worker_loop(0, token)
+    plugin._perception_loop(0, token)
 
     assert processed == [], "stale frame must not reach _process"
     assert warnings and "stale frame" in warnings[0]

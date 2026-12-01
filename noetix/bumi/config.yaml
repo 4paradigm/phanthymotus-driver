@@ -93,19 +93,25 @@ plugins:
     output_dir: /opt/phanthy-motus/data/vision_capture
     fps: 15
     max_duration_s: 30
-  # 只读上半身动作镜像：吃相机画面（可选深度），发布 2D 关键点和重定向后的
-  # 6 个手臂关节角。不下发任何关节命令，不驱动手臂。
-  upper_body_track:
-    enabled: false   # 默认关闭：需先用 --build-arg INSTALL_POSE_DEPS=1 构建含 ultralytics/torch 的镜像，并持续占 CPU
-    # YOLO11-pose 权重。n=nano 最快；首次运行从固定的官方 v8.3.0 地址下载，
-    # 校验 SHA-256 通过后才交给 YOLO。离线机器人请预下载后填绝对路径，
-    # 并把 model_sha256 改成该文件的摘要；自训模型可显式填空字符串关闭校验。
+  # 上半身动作镜像：一张卡完成「看人 → YOLO11-pose → 换算 6 个手臂角 → 下发 21 条电机指令」。
+  # 相机画面由画布把 camera 卡的 RGB 输出接进 start 的 input_topic；可选配准深度。
+  # 注意：LowController.set_joint 只接受 21 条指令，所以这张卡在运行时接管了全部
+  # 电机——13 个腿/腰关节和 2 个单目不可观测的肩偏航关节保持实测位置，另外 6 个
+  # 关节跟随人。它不做平衡控制，也不是"只动手臂"。默认关闭，且必须先做 DDS 共存
+  # 验证（见 README/SOP）再打开 dds_contention_verified，才允许 start。
+  upper_body_mimic:
+    enabled: false   # 默认关闭：需先看 --build-arg INSTALL_POSE_DEPS=1 镜像，且会真实驱动机器人
+    dds_contention_verified: false  # 真机确认 Low/High 不抢 DDS 后手动改 true
+    # ── 感知（YOLO11-pose）──────────────────────────────────────────────
+    # n=nano 最快；首次运行从固定的官方 v8.3.0 地址下载，校验 SHA-256 通过后
+    # 才交给 YOLO。离线机器人请预下载后填绝对路径，并把 model_sha256 改成该
+    # 文件的摘要；自训模型可显式填空字符串关闭校验。
     model_path: yolo11n-pose.pt
     model_sha256: 869e83fcdffdc7371fa4e34cd8e51c838cc729571d1635e5141e3075e9319dc0
     device: cpu
     conf: 0.5                 # 人体检测置信度
     imgsz: 640
-    rate_hz: 10               # 处理上限；相机 30fps，只取最新帧
+    rate_hz: 10               # 感知上限；相机 30fps，只取最新帧
     min_keypoint_conf: 0.4    # 低于此值的关节点不参与重定向
     # 相机焦距（像素）。auto = 用肩宽 0.38m 与实测深度反推；焦距错了不会整体
     # 旋转，而是把"前后"分量按比例缩放，所以值得实测一次。
@@ -118,17 +124,8 @@ plugins:
     # 1€ 滤波：慢动作重平滑、快挥手不留滞后。min_cutoff 越小越平滑。
     filter_min_cutoff: 1.0
     filter_beta: 0.02
-  # 驱动上半身镜像：订阅上面那张卡输出的六轴角度，实时驱动 Bumi 的 6 个手臂关节。
-  # 注意：LowController.set_joint 只接受 21 条指令，所以这张卡在运行时接管了全部
-  # 电机——13 个腿/腰关节和 2 个单目不可观测的肩偏航关节保持实测位置，另外 6 个
-  # 关节跟随人。它不做平衡控制，也不是"只动手臂"。默认关闭，且必须先做 DDS 共存
-  # 验证（见 README/SOP）再打开 dds_contention_verified，才允许 start。
-  upper_body_mimic:
-    enabled: false   # 默认关闭：会真实驱动机器人
-    dds_contention_verified: false  # 真机确认 Low/High 不抢 DDS 后手动改 true
-    # 角度来源，默认即本 bundle 内跟踪卡输出的话题；接别的源时才需要改。
-    # angles_topic: /<namespace>/upper_body_track/angles
-    control_hz: 50            # 内部下发频率；高于跟踪卡的 10Hz，用来插值平滑
+    # ── 驱动 ────────────────────────────────────────────────────────────
+    control_hz: 50            # 内部下发频率；高于感知的 10Hz，用来插值平滑
     # 与 #485 的 Gazebo preview 一致；限位直接读 resource/bumi_model.urdf。
     max_velocity_rad_s: 2.0
     max_acceleration_rad_s2: 6.0

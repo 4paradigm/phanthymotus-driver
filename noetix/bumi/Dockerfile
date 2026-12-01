@@ -179,7 +179,6 @@ COPY odom_spec.py /work/odom_spec.py
 COPY sound_direction.py /work/sound_direction.py
 COPY direction_card.py /work/direction_card.py
 COPY upper_body_track_spec.py /work/upper_body_track_spec.py
-COPY upper_body_track_card.py /work/upper_body_track_card.py
 COPY upper_body_mimic_spec.py /work/upper_body_mimic_spec.py
 COPY upper_body_mimic_card.py /work/upper_body_mimic_card.py
 COPY live_stream.py /work/live_stream.py

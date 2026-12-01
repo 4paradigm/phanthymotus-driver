@@ -15,6 +15,8 @@ but the four decisions that would fail *silently* on real hardware:
 """
 import math
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 
@@ -330,10 +332,19 @@ def _load_card_module(monkeypatch):
     std_msgs = types.ModuleType("std_msgs")
     std_msg = types.ModuleType("std_msgs.msg")
     std_msg.String = lambda data="": types.SimpleNamespace(data=data)
+    sensor_msgs = types.ModuleType("sensor_msgs")
+    sensor_msg = types.ModuleType("sensor_msgs.msg")
+    sensor_msg.CompressedImage = object
+    # The merged card imports cv2 for JPEG decoding on the perception worker.
+    # No frame is decoded in these drive-loop tests, so a stub is enough.
+    cv2 = types.ModuleType("cv2")
+    cv2.IMREAD_COLOR = 1
     for name, module in (
         ("rclpy", types.ModuleType("rclpy")),
         ("rclpy.node", node_mod), ("rclpy.qos", qos_mod),
         ("std_msgs", std_msgs), ("std_msgs.msg", std_msg),
+        ("sensor_msgs", sensor_msgs), ("sensor_msgs.msg", sensor_msg),
+        ("cv2", cv2),
     ):
         monkeypatch.setitem(sys.modules, name, module)
 
@@ -449,7 +460,7 @@ def test_the_tool_is_an_actuator_that_declares_the_motors_it_takes(monkeypatch):
 def test_start_refuses_outside_walking_mode(monkeypatch):
     """Only workmode=2 is permitted — protection and disabled are not 'close'."""
     _card, plugin, _high, low = _plugin(monkeypatch, mode=26)
-    result = plugin.dispatch("start", {"confirm": True})
+    result = plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     assert result["state"] == "error"
     assert "only workmode=2" in result["error"]
     assert low.calls == []
@@ -461,7 +472,7 @@ def test_start_refuses_without_the_dds_sign_off(monkeypatch):
     high = _FakeHighCtrl(mode=2, pose=[0.0] * 21)
     plugin = card.UpperBodyMimicPlugin(
         {}, "bumi", types.SimpleNamespace(add_node=lambda *_: None), high_ctrl=high)
-    result = plugin.dispatch("start", {"confirm": True})
+    result = plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     assert result["state"] == "error"
     assert "DDS contention not verified" in result["error"]
 
@@ -474,7 +485,7 @@ def test_start_refuses_when_the_urdf_limits_are_missing(monkeypatch):
     plugin = card.UpperBodyMimicPlugin(
         {"dds_contention_verified": True}, "bumi",
         types.SimpleNamespace(add_node=lambda *_: None), high_ctrl=high)
-    result = plugin.dispatch("start", {"confirm": True})
+    result = plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     assert result["state"] == "error"
     assert "URDF limits unavailable" in result["error"]
 
@@ -483,7 +494,7 @@ def test_start_refuses_without_a_controller(monkeypatch):
     card = _load_card_module(monkeypatch)
     plugin = card.UpperBodyMimicPlugin(
         {}, "bumi", types.SimpleNamespace(add_node=lambda *_: None), high_ctrl=None)
-    result = plugin.dispatch("start", {"confirm": True})
+    result = plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     assert result["state"] == "error"
     assert "controller" in result["error"]
 
@@ -506,7 +517,7 @@ def test_start_begins_from_the_current_pose_without_a_jump(monkeypatch):
     for index, value in inside_range.items():
         pose[index] = value
     _card, plugin, _high, low = _plugin(monkeypatch, pose=pose)
-    result = plugin.dispatch("start", {"confirm": True})
+    result = plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     try:
         assert result["state"] == "ready"
         import time
@@ -535,7 +546,7 @@ def test_a_lost_operator_drifts_back_toward_zero(monkeypatch):
 
     _card, plugin, _high, low = _plugin(
         monkeypatch, pose=[0.0] * 21, config={"lost_timeout_s": 0.2})
-    plugin.dispatch("start", {"confirm": True})
+    plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     try:
         payload = json.dumps({
             "tracked": True,
@@ -570,7 +581,7 @@ def test_a_card_started_with_nobody_in_frame_holds_its_pose(monkeypatch):
     pose[0] = math.radians(40.0)   # left shoulder held up by whatever came before
     _card, plugin, _high, low = _plugin(
         monkeypatch, pose=pose, config={"lost_timeout_s": 0.1})
-    plugin.dispatch("start", {"confirm": True})
+    plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     try:
         time.sleep(0.3)  # well past the lost timeout, but nothing was ever tracked
         assert low.calls, "control loop never sent a command"
@@ -585,12 +596,13 @@ def test_a_card_started_with_nobody_in_frame_holds_its_pose(monkeypatch):
 
 def test_stop_releases_the_subscription_and_the_loop(monkeypatch):
     _card, plugin, _high, low = _plugin(monkeypatch)
-    plugin.dispatch("start", {"confirm": True})
+    plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     node = plugin._node
     assert len(node.subscriptions) == 1
     plugin.dispatch("stop", {})
-    assert node.destroyed == [plugin._default_angles_topic]
-    assert plugin._angles_sub is None
+    assert node.destroyed == ["/camera/image"]
+    assert plugin._color_sub is None
+    assert plugin._depth_sub is None
     assert plugin.dispatch("info", {})["state"] == "idle"
     count = len(low.calls)
     import time
@@ -600,7 +612,7 @@ def test_stop_releases_the_subscription_and_the_loop(monkeypatch):
 
 def test_a_malformed_angles_frame_does_not_kill_the_loop(monkeypatch):
     _card, plugin, _high, _low = _plugin(monkeypatch)
-    plugin.dispatch("start", {"confirm": True})
+    plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     try:
         plugin._on_angles(types.SimpleNamespace(data="not json"))
         plugin._on_angles(types.SimpleNamespace(data="[1,2,3]"))
@@ -611,7 +623,7 @@ def test_a_malformed_angles_frame_does_not_kill_the_loop(monkeypatch):
 
 def test_a_valid_frame_sets_the_targets(monkeypatch):
     _card, plugin, _high, _low = _plugin(monkeypatch)
-    plugin.dispatch("start", {"confirm": True})
+    plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     try:
         payload = (
             '{"tracked": true, "l_pitch_deg": 10.0, "l_roll_deg": 10.0,'
@@ -695,7 +707,7 @@ def test_leaving_walking_mode_during_a_run_stops_commanding(monkeypatch):
     import time
 
     _card, plugin, high, low = _plugin(monkeypatch, mode=2)
-    plugin.dispatch("start", {"confirm": True})
+    plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     try:
         time.sleep(0.08)
         assert low.calls, "control loop never sent a command"
@@ -716,7 +728,7 @@ def test_an_unreadable_workmode_stops_commanding(monkeypatch):
     import time
 
     _card, plugin, high, low = _plugin(monkeypatch, mode=2)
-    plugin.dispatch("start", {"confirm": True})
+    plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     try:
         time.sleep(0.08)
 
@@ -759,14 +771,14 @@ def test_repeated_start_stop_never_leaves_two_writers(monkeypatch):
     _card, plugin, _high, low = _plugin(monkeypatch)
     workers = []
     for _ in range(5):
-        plugin.dispatch("start", {"confirm": True})
-        worker = plugin._worker
+        plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
+        worker = plugin._control_worker
         assert worker is not None
         workers.append(worker)
         time.sleep(0.03)
         plugin.dispatch("stop", {})
         assert worker.is_alive() is False
-        assert plugin._worker is None
+        assert plugin._control_worker is None
     assert len({id(worker) for worker in workers}) == 5
     settled = len(low.calls)
     time.sleep(0.1)
@@ -779,7 +791,7 @@ def test_a_low_confidence_frame_drives_back_to_the_safe_pose(monkeypatch):
     import time
 
     _card, plugin, _high, low = _plugin(monkeypatch)
-    plugin.dispatch("start", {"confirm": True})
+    plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     try:
         person = json.dumps({
             "tracked": True,
@@ -841,7 +853,7 @@ def test_start_without_a_literal_confirm_true_refuses_to_arm(monkeypatch, args):
     assert result["state"] == "error"
     assert "confirm=true" in result["error"]
     assert low.calls == [], "an unconfirmed start must not touch the motors"
-    assert plugin._worker is None
+    assert plugin._control_worker is None
 
 
 # ── trapezoidal braking (review High #2) ─────────────────────────────────────
@@ -949,7 +961,7 @@ def test_the_first_command_is_the_measured_pose_even_at_the_margin(monkeypatch):
     pose[3] = math.radians(0.0)    # left elbow straight
     _card, plugin, _high, low = _plugin(monkeypatch, pose=pose,
                                         config={"lost_timeout_s": 0.1})
-    plugin.dispatch("start", {"confirm": True})
+    plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     try:
         time.sleep(0.15)
         assert low.calls, "control loop never sent a command"
@@ -985,7 +997,7 @@ def test_a_stop_during_a_blocked_joint_read_cannot_be_followed_by_a_command(monk
         return original()
 
     high.get_joint_state = blocked_read
-    plugin.dispatch("start", {"confirm": True})
+    plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     try:
         assert entered.wait(2.0), "the control loop never entered the joint read"
         before = len(low.calls)
@@ -1042,21 +1054,21 @@ def test_construction_wires_both_chassis_writers_back_to_mimic(monkeypatch):
 def test_mimic_refuses_start_while_loco_has_a_motion_in_flight(monkeypatch):
     loco = _FakeLoco(moving=True)
     _card, plugin, _high, low = _plugin(monkeypatch, loco=loco)
-    result = plugin.dispatch("start", {"confirm": True})
+    result = plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     assert result["state"] == "error"
     assert "loco" in _conflict_message(result)
     assert low.calls == []
-    assert plugin._worker is None
+    assert plugin._control_worker is None
 
 
 def test_mimic_refuses_start_while_the_velocity_stream_is_running(monkeypatch):
     servo = _FakeServo(running=True)
     _card, plugin, _high, low = _plugin(monkeypatch, servo=servo)
-    result = plugin.dispatch("start", {"confirm": True})
+    result = plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     assert result["state"] == "error"
     assert "loco_servo" in _conflict_message(result)
     assert low.calls == []
-    assert plugin._worker is None
+    assert plugin._control_worker is None
 
 
 def test_a_chassis_writer_started_mid_run_stops_the_mimic(monkeypatch):
@@ -1065,7 +1077,7 @@ def test_a_chassis_writer_started_mid_run_stops_the_mimic(monkeypatch):
 
     servo = _FakeServo(running=False)
     _card, plugin, _high, low = _plugin(monkeypatch, servo=servo)
-    assert plugin.dispatch("start", {"confirm": True})["state"] == "ready"
+    assert plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})["state"] == "ready"
     try:
         time.sleep(0.1)
         assert low.calls, "control loop never ran"
@@ -1088,7 +1100,7 @@ def test_an_explicit_command_preempts_a_running_mimic(monkeypatch):
     import time
 
     _card, plugin, _high, low = _plugin(monkeypatch)
-    assert plugin.dispatch("start", {"confirm": True})["state"] == "ready"
+    assert plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})["state"] == "ready"
     try:
         time.sleep(0.1)
         assert low.calls
@@ -1120,3 +1132,74 @@ def test_the_tool_declares_interrupts_and_all_occupied_channels(monkeypatch):
     assert schema["x-hooks"]["on_interrupt_motion"] == {"action": "stop"}
     assert schema["x-hooks"]["on_interrupt_all"] == {"action": "stop"}
     assert set(schema["x-resource"]) == {"base", "arm_l", "arm_r", "leg", "waist"}
+
+
+# ── merged card: perception feeds the actuator in-process ────────────────────
+
+def test_the_merged_card_has_no_intermediate_angles_topic(monkeypatch):
+    """One card closes the loop: no pose2d/angles topics are published.
+
+    The former read-only card published a skeleton and an angles topic that
+    this card subscribed to. In the merged design perception hands the six
+    angles straight to the control loop, so the actuator has no topic_out and
+    the start schema takes a camera image topic instead of an angles topic.
+    """
+    card = _load_card_module(monkeypatch)
+    plugin = card.UpperBodyMimicPlugin(
+        {}, "bumi", types.SimpleNamespace(add_node=lambda *_: None))
+    tool = plugin.get_tool()
+    assert tool["topic_out"] == [], "a closed-loop actuator publishes nothing"
+    formats = {entry["format"] for entry in tool["topic_in"]}
+    assert formats == {"image/jpeg", "image/depth-zlib"}
+    props = tool["inputSchema"]["properties"]
+    assert "input_topic" in props
+    assert "angles_topic" not in props, "no external angles source in the merged card"
+    params = tool["inputSchema"]["x-action-params"]["start"]["params"]
+    assert "input_topic" in params and "confirm" in params
+    assert "angles_topic" not in params
+
+
+def test_a_detected_pose_is_handed_to_the_control_loop_in_process(monkeypatch):
+    """The perception worker's angles reach the drive state without a topic.
+
+    This is the contract the merge exists to prove: a YOLO detection of a
+    person, retargeted to six angles, updates the same `_latest_targets` and
+    `_ever_tracked` the control loop reads — with no ROS publish/subscribe.
+    """
+    card, plugin, _high, _low = _plugin(monkeypatch)
+    # A person with both arms visible on a flat plane (no depth needed).
+    points = [[0.0, 0.0, 0.0] for _ in range(17)]
+    points[card.track_spec.R_SHOULDER] = [280.0, 200.0, 0.9]
+    points[card.track_spec.R_ELBOW] = [240.0, 200.0, 0.9]
+    points[card.track_spec.R_WRIST] = [200.0, 200.0, 0.9]
+    points[card.track_spec.L_SHOULDER] = [360.0, 200.0, 0.9]
+    points[card.track_spec.L_ELBOW] = [400.0, 200.0, 0.9]
+    points[card.track_spec.L_WRIST] = [440.0, 200.0, 0.9]
+    points[card.track_spec.L_HIP] = [350.0, 400.0, 0.9]
+    points[card.track_spec.R_HIP] = [290.0, 400.0, 0.9]
+    person = {"keypoints": points, "bbox": [200, 200, 440, 400], "confidence": 0.9}
+
+    class _Frame:
+        shape = (480, 640, 3)
+
+    monkeypatch.setattr(card, "np", types.SimpleNamespace(
+        uint8=object, frombuffer=lambda *_a, **_k: b"raw"))
+    monkeypatch.setattr(card, "cv2", types.SimpleNamespace(
+        imdecode=lambda *_a, **_k: _Frame(), IMREAD_COLOR=1))
+    engine = types.SimpleNamespace(detect=lambda _bgr: [person])
+    plugin._engine = engine
+    plugin._last_payload = None
+    token = object()
+    plugin._run_token = token
+    plugin._stop_event = threading.Event()
+
+    plugin._process(b"fake-jpeg", time.monotonic(), token)
+
+    with plugin._lock:
+        assert plugin._latest_tracked is True
+        assert plugin._ever_tracked is True
+        assert plugin._latest_at > 0.0
+        assert any(abs(v) > 0.0 for v in plugin._latest_targets.values()), \
+            "a visible pose must produce non-zero arm targets"
+    assert plugin._last_payload is not None
+    assert plugin._last_payload["tracked"] is True

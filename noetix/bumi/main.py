@@ -193,22 +193,14 @@ class BumiDeviceBundle:
                     high_ctrl=high_ctrl))
                 print("[bundle] VisualOdometryPlugin loaded")
 
-        if plugins_cfg.get("upper_body_track", {}).get("enabled", False):
-            # Not gated on the camera plugin: this card is handed its input topic
-            # by the canvas, so a build where the camera card is off can still
-            # subscribe to whatever stream the operator wires in. It commands no
-            # joint, so there is nothing here to gate on a controller either.
-            from upper_body_track_card import UpperBodyTrackPlugin
-            self._plugins.append(UpperBodyTrackPlugin(
-                plugins_cfg["upper_body_track"], namespace, executor))
-            print("[bundle] UpperBodyTrackPlugin loaded")
-
         if plugins_cfg.get("upper_body_mimic", {}).get("enabled", False):
-            # Unlike the tracking card above, this one *writes* motors, so it is
-            # gated on the controller existing — the guidance that a card which
-            # reports a subsystem must not be gated on it, but a card that acts
-            # on a subsystem must be. Without a controller there is nothing to
-            # command, and the card would report "ready" while doing nothing.
+            # One closed-loop card: it subscribes to the camera topic supplied
+            # by the canvas, runs pose inference in-process and drives the arms.
+            # It *writes* motors, so it is gated on the controller existing —
+            # without one there is nothing to command and the card would report
+            # "ready" while doing nothing. The camera topic itself is supplied
+            # at dispatch("start"), so a build with the camera card off can
+            # still subscribe to any stream the operator wires in.
             if high_ctrl is None:
                 print("[bundle] UpperBodyMimicPlugin skipped: no high controller")
             else:
