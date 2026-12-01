@@ -1,7 +1,8 @@
 """G1 automatic pose-position follower using official LocoClient.
 Connect poses/skeleton (sensor/pose2d). No preselected or locked person ID.
-Exactly one visible person must remain stable for 3 frames and .4 s before
-turning. No person, multiple people, position jumps or stale input pauses it.
+Exactly one visible person must be confirmed for 3 frames and .4 s before
+turning. Empty detections may coast for .3 s from the last confirmed person,
+with linearly reduced yaw speed. Multi-person, invalid or stale input stops it.
 Direct SDK commands are not supervised by SmartMotion's ongoing monitor.
 """
 import math
@@ -42,7 +43,12 @@ def _convert_person(person, size):
     if leg_center is not None:
         center = leg_center
     elif isinstance(box, list) and len(box) == 4 and all(_finite_number(v) for v in box):
-        center = (box[0] + box[2]) / 2
+        x1, y1, x2, y2 = box
+        if (x1 >= x2 or y1 >= y2 or x2 <= 0 or x1 >= size[0]
+                or y2 <= 0 or y1 >= size[1]
+                or x1 < -.25*size[0] or x2 > 1.25*size[0]):
+            raise ValueError("invalid_person_bbox")
+        center = (max(0, x1) + min(size[0], x2)) / 2
     else:
         if not isinstance(points, list):
             raise ValueError("missing_person_position")
@@ -66,7 +72,9 @@ def pose2d_to_follow_frame(payload, received_at):
     if not _finite_number(latency) or not 0 <= latency <= 1000:
         raise ValueError("invalid_pose_latency")
     age = time.time() - (payload["timestamp"] - latency / 1000)
-    if not 0 <= age <= 1.0 or payload.get("available") is False or payload.get("error"):
+    # Source timestamp is Unix epoch publication time; latency is processing ms.
+    # Allow 50 ms of clock skew, never arbitrary steady-clock timestamps.
+    if not -.05 <= age <= 1.0 or payload.get("available") is False or payload.get("error"):
         raise ValueError("stale_or_unavailable_pose")
     size = payload.get("image_size")
     persons = payload.get("persons")
@@ -75,14 +83,23 @@ def pose2d_to_follow_frame(payload, received_at):
             not _finite_number(size[1]) or size[1] <= 0 or
             not isinstance(persons, list) or len(persons) > 1000):
         raise ValueError("invalid_pose2d")
-    # 不能跳过坏的 person，否则多人画面可能被误判为单人。
-    converted = [_convert_person(person, size) for person in persons]
+    if "count" in payload and (type(payload["count"]) is not int or payload["count"] != len(persons)):
+        raise ValueError("invalid_person_count")
+    # Determine number before parsing positions: malformed people cannot vanish.
+    if len(persons) > 1:
+        return {"timestamp": received_at, "persons": [{} for _ in persons]}
+    try:
+        converted = [_convert_person(person, size) for person in persons]
+    except ValueError as exc:
+        raise ValueError("invalid_person_position:" + str(exc)) from exc
     return {"timestamp": received_at, "persons": converted}
 
 
 
 
 class FollowCard:
+    HOLD_S = .3
+
     def __init__(self, clock=time.monotonic):
         self.clock = clock
         self.enabled = False
@@ -90,9 +107,11 @@ class FollowCard:
         self.last_frame = None
         self.last_motion = False
         self.reason = "idle"
-        self._stable_since = None
-        self._stable_last = None
+        self._single_since = None
+        self._single_last = None
         self._frames = 0
+        self._last_person_at = None
+        self._last_person_vyaw = 0.0
 
     def start(self):
         self.enabled = True
@@ -106,11 +125,30 @@ class FollowCard:
     def pause(self, reason):
         self.reason = reason
         self.last_motion = False
-        self._stable_since = None
-        self._stable_last = None
+        self._single_since = None
+        self._single_last = None
         self._frames = 0
         self._previous_x = None
+        self._last_person_at = None
+        self._last_person_vyaw = 0.0
         return {"command": "stop_move", "reason": reason}
+
+    def _hold_detection(self):
+        # Only an actually confirmed single-person frame establishes this clock.
+        # Empty frames never extend the window or create a movement direction.
+        if self._last_person_at is None:
+            return self.pause("no_person")
+        age = self.clock()-self._last_person_at
+        if not 0 <= age < self.HOLD_S:
+            return self.pause("no_person_timeout")
+        self.reason = "holding_last_detection"
+        remaining = self.HOLD_S-age
+        speed = self._last_person_vyaw * (remaining/self.HOLD_S)
+        if abs(speed) < .001:
+            return {"command": "stop_move", "reason": self.reason}
+        return {"command": "move", "vx": 0., "vy": 0., "vyaw": speed,
+                "duration": min(.25, remaining), "reason": self.reason,
+                "last_person_age_s": age, "hold_remaining_s": remaining}
 
     def ingest(self, payload):
         if not self.enabled:
@@ -121,8 +159,10 @@ class FollowCard:
         if self.last_frame is not None and stamp <= self.last_frame:
             return self.pause("stale_pose")
         self.last_frame = stamp
+        if not persons:
+            return self._hold_detection()
         if len(persons) != 1:
-            return self.pause("no_person" if not persons else "multiple_persons")
+            return self.pause("multiple_persons")
         if not isinstance(persons[0], dict):
             return self.pause("invalid_pose")
         position = persons[0].get("position")
@@ -135,12 +175,12 @@ class FollowCard:
             self._previous_x = position[0]
             return {"command": "stop_move", "reason": self.reason}
         self._previous_x = position[0]
-        if self._stable_last is None or now-self._stable_last > .3:
-            self._stable_since, self._frames = now, 0
-        self._stable_last = now
+        if self._single_last is None or now-self._single_last > .3:
+            self._single_since, self._frames = now, 0
+        self._single_last = now
         self._frames += 1
-        if self._frames < 3 or now-self._stable_since < .4:
-            self.reason = "waiting_for_stable_person"
+        if self._frames < 3 or now-self._single_since < .4:
+            self.reason = "waiting_for_single_person_confirmation"
             return {"command": "stop_move", "reason": self.reason}
         x = position[0]
         if abs(x) > .18:
@@ -148,6 +188,8 @@ class FollowCard:
         elif abs(x) < .08:
             self.last_motion = False
         self.reason = "following" if self.last_motion else "centered"
+        self._last_person_at = now
+        self._last_person_vyaw = -max(-.2, min(.2, x*.4)) if self.last_motion else 0.0
         if not self.last_motion:
             return {"command": "stop_move", "reason": self.reason}
         return {"command": "move", "vx": 0., "vy": 0.,
@@ -157,6 +199,8 @@ class FollowCard:
     def tick(self, age_s):
         if self.enabled and age_s > .3:
             return self.pause("pose_timeout")
+        if self.enabled and self.reason == "holding_last_detection":
+            return self._hold_detection()
         return {"command": "none", "reason": self.reason}
 
 
@@ -187,12 +231,23 @@ class StationaryFollowPlugin:
         self._last_motion_at = 0.0
         self._last_received = None
         self._last_source_stamp = None
+        self._last_source_at = None
+        self._reset_stamp = None
+        self._reset_frames = 0
+        self._cleanup_fault = None
+        self._retired_node = None
+        self._command_until = 0.0
+        self._next_send = 0.0
+        self._stop_result = None
+        self._cleanup_runner_lock = threading.Lock()
+        self._input_error = None
+        self._source_resets = 0
         self._last_decision = {"command": "none", "reason": "idle"}
 
     def get_tool(self):
         return {
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
-            "description": "G1 人体位置原地跟随：连接 pose 的 poses/skeleton，单人时根据人体水平位置通过官方 LocoClient 转向，无需预设人物 ID；无人、多人或断流时暂停。",
+            "description": "G1 人体位置原地跟随：连接 pose 的 poses/skeleton，通过官方 LocoClient 原地转向，无需人物 ID。已确认单人后，短暂断检最多缓冲0.3秒并降速；多人、坏帧和断流立即进入暂停逻辑。",
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
@@ -259,12 +314,19 @@ class StationaryFollowPlugin:
                     return {"state": "error", "error": f"无法订阅人物姿态流: {exc}"}
                 self._sdk = sdk
                 self._last_motion_at = 0.0
+                self._command_until = self._next_send = 0.0
+                self._stop_result = None
+                self._cleanup_fault = None
+                self._input_error = None
+                self._source_resets = 0
                 self._node = node
                 self._publisher = publisher
                 self._message_type = String
                 self._topic = topic
                 self._last_received = None
                 self._last_source_stamp = None
+                self._last_source_at = self._reset_stamp = None
+                self._reset_frames = 0
                 self._last_decision = self._controller.start()
                 self._shutdown.clear()
                 self._worker = threading.Thread(target=self._control_loop, daemon=True,
@@ -276,8 +338,14 @@ class StationaryFollowPlugin:
             return self._stop()
         if action == "info":
             with self._lock:
-                return {"state": "running" if self._node is not None else "idle",
+                return {"state": "fault" if self._cleanup_fault else
+                        "stopping" if self._cleanup_in_progress else
+                        "running" if self._node is not None else "idle",
                         "input": self._topic,
+                        "cleanup_fault": self._cleanup_fault,
+                        "input_error": self._input_error,
+                        "source_resets": self._source_resets,
+                        "stop_result": self._stop_result,
                         "topic_out": [{"topic": self._output, "format": "data/json"}],
                         "last_decision": dict(self._last_decision)}
         return None
@@ -293,158 +361,195 @@ class StationaryFollowPlugin:
                 source_stamp = payload["timestamp"]
                 if (self._last_source_stamp is not None and
                         source_stamp <= self._last_source_stamp):
-                    # Duplicate/out-of-order results must not refresh the watchdog.
-                    return
+                    # Restart recovery needs 2 s without an accepted frame AND
+                    # three advancing, wall-time-valid frames below the old epoch.
+                    if self._last_source_at is None or received_at-self._last_source_at < 2.0:
+                        return
+                    if self._reset_stamp is None or source_stamp <= self._reset_stamp:
+                        self._reset_frames = 0
+                    self._reset_stamp = source_stamp
+                    self._reset_frames += 1
+                    if self._reset_frames < 3:
+                        return
+                    self._last_decision = self._controller.pause("source_clock_reset")
+                    self._source_resets += 1
+                self._reset_stamp, self._reset_frames = None, 0
                 self._last_source_stamp = source_stamp
+                self._last_source_at = received_at
                 self._last_decision = self._controller.ingest(frame)
-            except (ValueError, TypeError, KeyError, json.JSONDecodeError,
-                    UnicodeDecodeError):
-                # 坏帧不永久停用，只暂停，等待下一帧。
-                self._last_decision = self._controller.pause("invalid_pose")
+                self._input_error = None
+            except ValueError as exc:
+                reason = str(exc) if not isinstance(exc, json.JSONDecodeError) else "invalid_pose_json"
+                self._last_decision = self._controller.pause(reason)
+                self._input_error = reason
+                self._reset_stamp, self._reset_frames = None, 0
+                return
+            except (TypeError, KeyError, UnicodeDecodeError):
+                self._last_decision = self._controller.pause("invalid_pose_structure")
+                self._input_error = "invalid_pose_structure"
+                return
             self._last_received = received_at
 
     def _publish(self, decision, result=None):
         if self._publisher is None:
             return
         payload = {"timestamp": time.time(), "decision": decision,
-                   "motion_result": result, "motion_enabled": self._motion is not None}
+                   "motion_result": result, "motion_enabled": self._sdk is not None,
+                   "stop_result": self._stop_result, "input_error": self._input_error,
+                   "cleanup_fault": self._cleanup_fault, "source_resets": self._source_resets}
         self._publisher.publish(self._message_type(data=json.dumps(payload, ensure_ascii=False)))
 
+    COMMAND_S = .25
+    REFRESH_S = .15
+    LOOP_S = .05
+
+    def _decision_now(self):
+        with self._lock:
+            if self._shutdown.is_set():
+                return {"command": "stop_move", "reason": "manual_stop"}
+            if self._last_received is None:
+                return {"command": "none", "reason": "waiting_for_pose"}
+            watchdog = self._controller.tick(self._clock()-self._last_received)
+            if watchdog["command"] != "none":
+                self._last_decision = watchdog
+            return dict(self._last_decision)
+
+    def _request_stop(self):
+        if not self._owned:
+            return None
+        # Use the official primitive: StopMove discards its RPC return code.
+        # A successful RPC still does not prove physical standstill.
+        ret = self._sdk.SetVelocity(0., 0., 0., .1)
+        self._stop_result = {"ret": ret, "physical_stop_confirmed": False}
+        if ret != 0:
+            raise RuntimeError("stop_rpc_failed:"+str(ret))
+        self._owned = False
+        self._command_until = max(self._command_until, self._clock()+.1)
+        self._next_send = self._clock()+.1
+        return self._stop_result
+
+    def _fault(self, reason):
+        with self._lock:
+            self._last_decision = self._controller.stop(reason)
+
+    def _control_step(self):
+        decision = self._decision_now()
+        if decision.get("command") != "move":
+            return decision, self._request_stop()
+        if self._clock() < self._next_send:
+            return decision, {"status": "waiting_for_refresh"}
+        if self._motion is None or self._sdk is None:
+            self._fault("motion_unavailable")
+            return self._decision_now(), self._request_stop()
+        with self._base_lock:
+            if self._shutdown.is_set():
+                return self._decision_now(), self._request_stop()
+            ready = self._admission() if self._admission else {"admitted": False}
+            state = self._motion.get_state()
+            # These queries may block. Re-read cancellation and latest input.
+            decision = self._decision_now()
+            if (decision.get("command") != "move" or ready.get("admitted") is not True
+                    or state.get("base_available") is not True):
+                if decision.get("command") == "move":
+                    decision = {"command": "stop_move", "reason": "base_not_ready"}
+                return decision, {"status": decision["reason"],
+                                  "admission": ready, "base": state,
+                                  "stop": self._request_stop()}
+            sent_at = self._clock()
+            # Track POSSIBLY accepted commands before RPC, including exceptions.
+            self._owned = True
+            self._last_motion_at = sent_at
+            self._command_until = max(self._command_until, sent_at+self.COMMAND_S)
+            self._next_send = sent_at+self.REFRESH_S
+            # A held observation must not buy a full new .25 s command near its
+            # deadline. Recomputed after admission queries, on every send.
+            duration = min(self.COMMAND_S, decision.get("duration", self.COMMAND_S))
+            if not _finite_number(duration) or duration <= 0:
+                return {"command": "stop_move", "reason": "expired_command"}, self._request_stop()
+            self._command_until = max(self._command_until, sent_at+duration)
+            ret = self._sdk.SetVelocity(0., 0., decision["vyaw"], duration)
+            # Conservatively include RPC latency in expiry bookkeeping.
+            self._command_until = max(self._command_until, self._clock()+duration)
+            if ret != 0:
+                raise RuntimeError("motion_rpc_failed:"+str(ret))
+            return decision, {"ret": ret, "interface": "LocoClient.SetVelocity"}
+
     def _control_loop(self):
-        while not self._shutdown.wait(.1):
-            with self._lock:
-                if self._node is None:
-                    return
-                if self._last_received is None:
-                    decision = {"command": "none", "reason": "waiting_for_pose"}
-                else:
-                    watchdog = self._controller.tick(self._clock() - self._last_received)
-                    if watchdog["command"] != "none":
-                        self._last_decision = watchdog
-                    decision = dict(self._last_decision)
-            result = None
-            if decision.get("command") == "move":
-                if self._motion is None:
-                    decision = {"command": "stop_move", "reason": "motion_unavailable"}
-                    result = {"error": "motion_unavailable"}
-                elif self._owned and time.monotonic() - self._last_motion_at < .30:
-                    # 等上一条有限时长命令及底盘状态自然恢复为空闲。
-                    result = {"status": "lease_active", "max_remaining_s": .30}
-                else:
-                    self._owned = False
-                    with self._base_lock:
-                        if self._shutdown.is_set():
-                            break
-                        try:
-                            ready = self._admission() if self._admission else {"admitted": False}
-                            state = self._motion.get_state()
-                            if self._shutdown.is_set():
-                                break
-                            if (ready.get("admitted") is not True or
-                                    state.get("base_available") is not True):
-                                # 模式未就绪或底盘正忙是暂态，不永久停用卡片。
-                                decision = {"command": "stop_move", "reason": "base_not_ready"}
-                                result = {"status": "waiting_for_base",
-                                          "admitted": ready.get("admitted"),
-                                          "admission_reason": ready.get("reason"),
-                                          "base_available": state.get("base_available")}
-                            else:
-                                # State queries may block while newer pose frames arrive.
-                                # Re-read both freshness and direction before sending.
-                                with self._lock:
-                                    watchdog = self._controller.tick(
-                                        self._clock() - self._last_received)
-                                    if watchdog["command"] != "none":
-                                        self._last_decision = watchdog
-                                    decision = dict(self._last_decision)
-                                if self._shutdown.is_set():
-                                    break
-                                if decision.get("command") == "move":
-                                    self._last_motion_at = time.monotonic()
-                                    ret = self._sdk.SetVelocity(0.0, 0.0, decision["vyaw"], .25)
-                                    result = {"ret": ret, "interface": "LocoClient.SetVelocity"}
-                                    if result.get("ret") == 0:
-                                        self._owned = True
-                                        self._last_motion_at = time.monotonic()
-                                    else:
-                                        with self._lock:
-                                            self._last_decision = self._controller.stop("motion_error")
-                                        decision = dict(self._last_decision)
-                        except Exception as exc:
-                            result = {"error": str(exc)}
-                            with self._lock:
-                                self._last_decision = self._controller.stop("motion_error")
-                            decision = dict(self._last_decision)
-            else:
-                with self._lock:
-                    owned = self._owned
-                    if owned:
-                        self._owned = False
-                if owned:
-                    # 下层定时器在 .25 s 到期时请求停止；这不是实物停稳确认。
-                    result = {"status": "bounded_motion_expiry", "max_remaining_s": .25}
-            self._publish(decision, result)
+        try:
+            while not self._shutdown.wait(self.LOOP_S):
+                decision, result = self._control_step()
+                self._publish(decision, result)
+        except Exception as exc:
+            # Timeout is an unknown outcome: no automatic movement retry.
+            self._fault("motion_or_worker_error:"+str(exc))
+            self._cleanup_fault = "worker_exited_after_error:"+str(exc)
+        finally:
+            try:
+                self._request_stop()
+            except Exception as exc:
+                self._cleanup_fault = "stop_outcome_unknown:"+str(exc)
+                self._stop_result = {"error": str(exc), "physical_stop_confirmed": False}
+            try:
+                self._publish(self._decision_now(), self._stop_result)
+            except Exception:
+                pass
+
+    def _finish_cleanup(self, worker):
+        if not self._cleanup_runner_lock.acquire(blocking=False):
+            return {"state": "stopping", "base_locked": True}
+        try:
+            return self._cleanup_once(worker)
+        finally:
+            self._cleanup_runner_lock.release()
+
+    def _cleanup_once(self, worker):
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=3.5)
+        if worker is not None and worker.is_alive():
+            # Do not falsely release ownership while an old RPC can still return.
+            # No unbounded cleanup thread. A later stop retries this check.
+            self._cleanup_fault = "worker_stuck_restart_driver_required"
+            return {"state": "fault", "error": self._cleanup_fault,
+                    "base_locked": True}
+        if self._cleanup_fault and self._owned:
+            return {"state": "fault", "error": self._cleanup_fault,
+                    "base_locked": True}
+        remaining = self._command_until-self._clock()
+        if remaining > 0:
+            time.sleep(min(remaining, self.COMMAND_S+.1))
+        node = self._retired_node
+        try:
+            if node is not None:
+                self._executor.remove_node(node)
+                node.destroy_node()
+        except Exception as exc:
+            self._cleanup_fault = "node_cleanup_failed:"+str(exc)
+            return {"state": "fault", "error": self._cleanup_fault, "base_locked": True}
+        with self._lock:
+            self._retired_node = None
+            self._publisher = self._message_type = None
+            self._worker = None
+            self._cleanup_in_progress = False
+            self._cleanup_fault = None
+        return {"state": "idle", "stop_result": self._stop_result}
 
     def _stop(self):
         with self._lock:
             if self._cleanup_in_progress:
-                return {"state": "stopping"}
-            self._cleanup_in_progress = True
-            node, self._node = self._node, None
-            self._shutdown.set()
-            self._topic = ""
-            self._last_decision = self._controller.stop()
-            publisher = self._publisher
-            message_type = self._message_type
-            worker = self._worker
-        # 发布最终停止决策，便于外部诊断。
-        if publisher is not None and message_type is not None:
-            try:
-                payload = {"timestamp": time.time(),
-                           "decision": dict(self._last_decision),
-                           "motion_result": None,
-                           "motion_enabled": self._motion is not None}
-                publisher.publish(message_type(data=json.dumps(payload, ensure_ascii=False)))
-            except Exception:
-                pass
-        if worker is not None and worker is not threading.current_thread():
-            worker.join(timeout=1)
-
-        def cleanup():
-            # Keep ownership until the old worker has actually exited.
-            try:
+                worker = self._worker
                 if worker is not None and worker.is_alive():
-                    worker.join()
-                if self._sdk is not None and self._last_motion_at > 0:
-                    try:
-                        self._sdk.StopMove()
-                    except Exception:
-                        pass  # bounded SetVelocity expires independently
-                remaining = self._last_motion_at + .30 - time.monotonic()
-                if remaining > 0:
-                    time.sleep(remaining)
-                if node is not None:
-                    try:
-                        self._executor.remove_node(node)
-                    except Exception:
-                        pass
-                    try:
-                        node.destroy_node()
-                    except Exception:
-                        pass
-            finally:
-                with self._lock:
-                    self._owned = False
-                    self._publisher = None
-                    self._message_type = None
-                    if self._worker is worker:
-                        self._worker = None
-                    self._cleanup_in_progress = False
-
+                    return {"state": "fault" if self._cleanup_fault else "stopping",
+                            "error": self._cleanup_fault, "base_locked": True}
+            else:
+                self._cleanup_in_progress = True
+                self._retired_node, self._node = self._node, None
+                self._topic = ""
+                self._shutdown.set()
+                self._last_decision = self._controller.stop()
+                worker = self._worker
+        # The sole motion worker sends the stop, so it cannot race a new move.
         if worker is not None and worker.is_alive():
-            threading.Thread(target=cleanup, daemon=True,
-                             name="g1_stationary_follow_cleanup").start()
-            return {"state": "stopping"}
-        else:
-            cleanup()
-        return {"state": "idle"}
+            threading.Thread(target=self._finish_cleanup, args=(worker,), daemon=True,
+                             name="g1_follow_cleanup").start()
+            return {"state": "stopping", "base_locked": True}
+        return self._finish_cleanup(worker)
