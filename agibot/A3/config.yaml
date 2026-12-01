@@ -76,7 +76,7 @@ plugins:
     # Completion reported via ACP.
   loco:
     enabled: true
-    # 有平移时 angular 为度/秒，duration ∈ (0,60] 秒。原地时 angular 为相对转角（度），
+    # axis_x 前后、axis_y 左右（m/s）。有平移时 axis_z 为度/秒，duration ∈ (0,60] 秒。原地时 axis_z 为相对转角（度），
     # 由腿部里程计确认到位、停稳后回报 ACP。速度帧使用 SAFE / NAVIGATION / 20 Hz。
   arm_control:
     enabled: true

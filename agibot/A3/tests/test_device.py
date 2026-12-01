@@ -72,6 +72,10 @@ class FakePublisher:
         self.published = []
         self.first_publish = threading.Event()
         self.lock = threading.Lock()
+        self.matched_subscribers = 1
+
+    def get_subscription_count(self):
+        return self.matched_subscribers
 
     def publish(self, msg):
         with self.lock:
@@ -1322,6 +1326,62 @@ class RpcDispatchTests(unittest.TestCase):
     def _loco_payloads(self):
         return [json.loads(b"".join(msg.data)) for msg in self.nodes.locomotion_pub.published]
 
+    def test_canvas_move_xyz_maps_to_robot_axes_and_reports_same_keys(self):
+        bundle = DriverBundle(self.plugins)
+        captured = self._capture_notifications()
+        axes = {"axis_x": 0.05, "axis_y": -0.05, "axis_z": 6}
+        move = bundle.dispatch("loco", {"action": "move", **axes, "duration": 0.35})
+        self.assertEqual(move["target"], axes)
+        self.assertEqual(bundle.dispatch("loco", {"action": "status"})["target"], axes)
+        self._wait_until(lambda: len(captured) == 1)
+        self.assertEqual(captured[0][:2], (move["action_id"], "completed"))
+        self.assertEqual(captured[0][2]["target"], axes)
+        frames = [p["data"] for p in self._loco_payloads()]
+        self.assertTrue(any(f["forward_velocity"] == 0.05 and f["lateral_velocity"] == -0.05
+                            and f["angular_velocity"] == math.radians(6) for f in frames))
+
+    def test_canvas_move_rejects_conflicting_axis_aliases_and_applies_limits(self):
+        bundle = DriverBundle(self.plugins)
+        for name, old in (("axis_x", "forward"), ("axis_y", "lateral"), ("axis_z", "angular")):
+            with self.subTest(name=name):
+                reply = bundle.dispatch("loco", {"action": "move", name: 0.1, old: -0.1, "duration": 1})
+                self.assertEqual(reply["code"], "INVALID_ARG")
+                self.assertIn(name, reply["reason"])
+        reply = bundle.dispatch("loco", {"action": "move", "axis_y": 0.31, "duration": 1})
+        self.assertEqual(reply["code"], "INVALID_ARG")
+        self.assertEqual(reply["limits"]["axis_y"], [-0.3, 0.3])
+        self.assertEqual(self.nodes.locomotion_pub.published, [])
+
+    def test_canvas_move_requires_matched_velocity_subscriber_and_can_retry(self):
+        bundle = DriverBundle(self.plugins)
+        publisher = self.nodes.locomotion_pub
+        publisher.matched_subscribers = 0
+        args = {"action": "move", "axis_y": 0.2, "duration": 1}
+        reply = bundle.dispatch("loco", args)
+        self.assertEqual(reply["code"], "NOT_READY")
+        self.assertIn(publisher.topic_name, reply["reason"])
+        self.assertEqual(publisher.published, [])
+        publisher.matched_subscribers = 1
+        self.assertEqual(bundle.dispatch("loco", args)["state"], "accepted")
+
+    def test_loco_losing_last_subscriber_attempts_zero_and_reports_error(self):
+        captured = self._capture_notifications()
+        pub = self.nodes.locomotion_pub
+        publish = pub.publish
+
+        def disconnect_after_first_frame(frame):
+            publish(frame)
+            pub.matched_subscribers = 0
+
+        with patch.object(pub, "publish", side_effect=disconnect_after_first_frame):
+            reply = self.plugins["loco"].dispatch("move", {"axis_y": 0.2, "duration": 1})
+            self._wait_until(lambda: len(captured) == 1)
+        self.assertEqual(captured[0][:2], (reply["action_id"], "error"))
+        self.assertIn(pub.topic_name, captured[0][2]["reason"])
+        frames = self._loco_payloads()
+        self.assertGreater(frames[0]["data"]["lateral_velocity"], 0)
+        self.assertEqual([f["data"]["lateral_velocity"] for f in frames[1:]], [0])
+
     def test_loco_move_publishes_full_navigation_channel(self):
         loco = find_plugin(self.plugins, "loco")
         result = loco.dispatch("move", {"forward": 0.1, "angular": -9.0, "duration": 2})
@@ -1421,7 +1481,7 @@ class RpcDispatchTests(unittest.TestCase):
             feedback()
             for angle, expected_heading in ((45, 210), (45, 255), (-45, 210)):
                 start = yaw
-                reply = loco.dispatch("move", {"angular": angle, "duration": 1})
+                reply = loco.dispatch("move", {"axis_z": angle, "duration": 1})
                 self.assertEqual(reply["angle_deg"], angle)
                 self.assertEqual(loco.dispatch("move", {"angular": angle})["code"], "BUSY")
                 loco._stream()
@@ -1481,7 +1541,10 @@ class RpcDispatchTests(unittest.TestCase):
         visible = [name for name in schema["properties"]["action"]["enum"] if name not in system_actions]
         self.assertEqual(visible, ["move", "stop_move", "status"])
         self.assertEqual(schema["x-action-params"]["move"]["params"],
-                         ["forward", "lateral", "angular", "duration"])
+                         ["axis_x", "axis_y", "axis_z", "duration"])
+        self.assertTrue({"forward", "lateral", "angular"}.isdisjoint(schema["properties"]))
+        for name, title in (("axis_x", "axis X"), ("axis_y", "axis Y"), ("axis_z", "axis Z")):
+            self.assertEqual(schema["properties"][name]["title"], title)
         self.assertNotIn("walk", schema["x-action-params"])
         self.assertEqual(schema["x-action-params"]["stop_move"]["params"], [])
         for hook in ("on_interrupt_motion", "on_interrupt_all"):
