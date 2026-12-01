@@ -49,6 +49,7 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 | ResourceService@HDU:51049 | GetResourceList | `list` actions on `motion_play` (motion) / `face_play` (emoticon) / `audio` (audio) / `skill_play` (skill, `list_offring_work` for offring_work) + `controlled_spatial` (`list_maps`, map class) | resource_list card dissolved into the play cards |
 | MappingService@ADU:50807 | StartMapping / StopMapping | `controlled_spatial` (`start_mapping`/`stop_mapping`) | StopMapping with `map_name` = SAVING_MAP |
 | MappingService@ADU:50807 | Get2DWholeMap | `spatial_map` | resolution/origin/occupancy grid; `spatial_map` republishes it as a `sensor/mapping` point cloud |
+| MappingService@ADU:50807 | GetRealtimeMapData | `spatial_map`, `controlled_spatial.get_realtime_map` | current mapping grid, robot pose and lidar hits |
 | MappingService@ADU:50807 | GetStoredMapNames / GetCurrentWorkingMap / RenameMap | `controlled_spatial` (`list_maps`/`current_map`/`rename_map`) | |
 | LocalizationService@ADU:50807 | GetTopoMsgs | `controlled_spatial` (`list_tags`, `navigate_to_tag`, `tag_place`) | List native waypoints and resolve their names to IDs. `tag_place` checks native names before saving a driver waypoint. |
 | PncService@ADU:53176 | ActionNaviToPose / ActionNaviToPoint / … | `controlled_spatial` (`navigate_to_pose`/`navigate_to_tag`) | `task_id=0` auto-assigns; driver remembers the assigned id |
@@ -165,9 +166,14 @@ or packages. Its messages retain the original frame and timestamp.
 `list_maps` starts with `map_names`, followed by map names and IDs.
 `spatial_map.list_maps` uses the same result. Use `spatial_map.select_map`
 with a saved map ID or unique name to preview its grid and waypoints on the
-canvas. A map ID of `0` follows the working map. `spatial_map.refresh` accepts
-the same selectors for a single frame. Use `controlled_spatial.load_map` to
-change the robot's working map.
+canvas. A map ID of `0` polls `GetRealtimeMapData` for the accumulating map
+and current robot pose. Lidar hits in free cells appear above the grid as
+possible moving obstacles and are replaced with each scan. The card overlays
+native and recorded waypoints when there is an associated working map. If
+there is no live frame, it previews the working map when available.
+`spatial_map.refresh` accepts the same selectors for a single frame.
+`spatial_map.info` reports the source and point counts of the last published
+frame. Use `controlled_spatial.load_map` to change the robot's working map.
 `list_tags` starts with `tag_names` for all native and recorded points on the
 selected map, followed by the map and the IDs of native points. Use
 `update_tag` or `untag_place` to maintain recorded points by name. They

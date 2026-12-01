@@ -11,6 +11,7 @@ records every HTTP JSON RPC call, so payload shapes are asserted too.
 from __future__ import annotations
 
 import array
+import base64
 import json
 import math
 import os
@@ -23,6 +24,7 @@ import time
 import types
 import unittest
 import xml.etree.ElementTree as ET
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -3438,6 +3440,98 @@ class SpatialMapTests(unittest.TestCase):
             xyz = list(struct.iter_unpack("<fff", buf[offset:offset + count * 12]))
             frames.append((xyz, json.loads(buf[offset + count * 12 + 4:])))
         return frames
+
+    @staticmethod
+    def _png(size, pixels):
+        from PIL import Image
+
+        image = Image.frombytes("L", size, bytes(pixels))
+        png = BytesIO()
+        image.save(png, format="PNG")
+        return base64.b64encode(png.getvalue()).decode()
+
+    def test_live_refresh_updates_pose_and_replaces_transient_hits(self):
+        self.transport.responses["MappingService/GetCurrentWorkingMap"] = {"data": {"map_id": "12"}}
+        self.transport.responses["LocalizationService/GetTopoMsgs"] = {"data": {"points": [
+            {"point_id": "4", "name": "入口", "pose": {"position": {"x": 0, "y": 0}, "angle": 0}},
+        ]}}
+        live = {
+            "map_info": {"width": 3, "height": 2, "resolution": 20,
+                         "origin": {"position": {"u": 1, "v": 1}}},
+            "map_data": self._png((3, 2), [127, 0, 255, 127, 127, 0]),
+            "cur_pos": {"position": {"u": 2, "v": 1}, "angle": 0.5},
+            "lidar_points": [{"u": 0, "v": 1}, {"u": 0, "v": 1}, {"u": 2}, {"u": 4}],
+        }
+        self.transport.responses["MappingService/GetRealtimeMapData"] = {"data": live}
+        self.assertEqual(self.plugin.dispatch("refresh", {})["source"], "live")
+        live["cur_pos"]["position"] = {"u": 1}
+        live["lidar_points"] = []
+        self.assertEqual(self.plugin.dispatch("refresh", {})["source"], "live")
+        [(points, first), (next_points, second)] = self._decoded_frames()
+        self.assertEqual(first["grid_points"], 4)
+        self.assertEqual(first["dynamic_obstacle_points"], 1)
+        self.assertEqual(second["dynamic_obstacle_points"], 0)
+        self.assertEqual(len(points), len(next_points) + 1)
+        self.assertEqual(first["tags"], second["tags"])
+        self.assertEqual(first["tags"][0]["name"], "入口")
+        self.assertEqual(first["robot"], {"x": 0.05, "y": 0.0, "yaw": -0.5, "pose_available": True})
+        self.assertEqual(second["robot"]["y"], 0.05)
+        self.assertEqual(self.plugin.dispatch("info", {})["source"], "live")
+        self.assertEqual(self.transport.calls_to("MappingService", "Get2DWholeMap"), [])
+        buf = bytes(self.nodes.core.publishers["/test_ns/spatial_map"].published[0].data)
+        wire_x, _, wire_angle = struct.unpack_from("<fff", buf)
+        self.assertAlmostEqual(wire_x, 0.05)
+        self.assertAlmostEqual(wire_angle, 0.5)
+
+    def test_saved_preview_decodes_sdk_png_using_pixel_origin(self):
+        self.transport.responses["MappingService/Get2DWholeMap"] = {"data": {
+            "width": 2, "height": 1, "resolution": 20, "origin_x": 1, "origin_y": 1,
+            "map_data": self._png((2, 1), [127, 255]),
+        }}
+        result = self.plugin.dispatch("refresh", {"map_id": 12})
+        self.assertEqual(result["source"], "saved")
+        [(points, meta)] = self._decoded_frames()
+        self.assertEqual(meta["grid_points"], 2)
+        self.assertAlmostEqual(points[0][0], -0.025)
+        self.assertAlmostEqual(points[0][1], 0.025)
+        self.assertEqual(meta["resolution"], 0.05)
+        self.assertEqual(self.transport.calls_to("MappingService", "GetRealtimeMapData"), [])
+
+    def test_new_mapping_previews_live_frame_without_previous_map_tags(self):
+        self.transport.responses["MappingService/GetCurrentWorkingMap"] = {"data": {"map_id": "12"}}
+        self.transport.responses["MappingService/GetRealtimeMapData"] = {"data": {
+            "map_info": {"width": 1, "height": 1, "resolution": 20},
+            "map_data": self._png((1, 1), [127]),
+        }}
+        self.plugin.controlled_spatial.dispatch("start_mapping", {})
+        result = self.plugin.dispatch("refresh", {})
+        self.assertTrue(result["published"])
+        self.assertIsNone(result["map_id"])
+        [(_, meta)] = self._decoded_frames()
+        self.assertEqual(meta["tags"], [])
+        self.assertEqual(meta["grid_points"], 1)
+        self.assertEqual(self.transport.calls_to("LocalizationService", "GetTopoMsgs"), [])
+
+    def test_background_polling_publishes_live_frames(self):
+        self.transport.responses["MappingService/GetRealtimeMapData"] = {"data": {
+            "map_info": {"width": 1, "height": 1, "resolution": 20},
+            "map_data": self._png((1, 1), [127]),
+        }}
+        published = threading.Event()
+        publisher = self.nodes.core.publishers["/test_ns/spatial_map"]
+        original_publish = publisher.publish
+
+        def signal_after_publish(msg):
+            original_publish(msg)
+            published.set()
+
+        with patch.object(publisher, "publish", side_effect=signal_after_publish):
+            self.plugin.dispatch("start", {})
+            try:
+                self.assertTrue(published.wait(2))
+            finally:
+                self.plugin.dispatch("stop", {})
+        self.assertEqual(self._decoded_frames()[0][1]["source"], "live")
 
     def test_select_saved_map_previews_and_renders_its_native_waypoints(self):
         saved = {"data": {"map_lists": [{"map_id": "12", "map_name": "展厅"}]}}
