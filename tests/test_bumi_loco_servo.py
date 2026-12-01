@@ -477,6 +477,65 @@ def _streaming_gait_card(monkeypatch):
     return card, loco, opened, destroyed
 
 
+@pytest.mark.parametrize("mode, model, full_scale", [
+    (2, "lower_body", 0.55), (3, "whole_body", 0.5),
+])
+def test_start_restores_observed_gait_without_switching_robot(monkeypatch, mode, model, full_scale):
+    card, loco, _, _ = _streaming_gait_card(monkeypatch)
+    previous = "whole_body" if model == "lower_body" else "lower_body"
+    card.dispatch("pause", {})
+    assert card.dispatch("walking_mode", {"walking_model": previous})["state"] == "completed"
+    card.dispatch("stop_stream", {})
+    cached_interface = card._interface()
+    card._high_ctrl.mode = mode
+    loco._walking_mode.dispatch = lambda *_: pytest.fail("restoring calibration must not switch modes")
+    # Isolate startup selection from the existing zero-repeat publisher.
+    monkeypatch.setattr(card, "_start_repeat", lambda: None)
+    loco.published.clear()
+    try:
+        assert card.dispatch("start", {"input_topic": "/nav/cmd"})["state"] == "running"
+        info = card.dispatch("info", {})
+        assert info["walking_model"] == model
+        assert info["calibration"]["full_scale_vx_mps"] == full_scale
+        assert info["control_interface"] == cached_interface
+        assert card._sink.descriptor is card._descriptor
+        assert card._descriptor.zero_immediate is (mode == 3)
+        assert card._target == (0, 0, 0) and loco.published == []
+        for seq in (1, 2):
+            card._on_message(SimpleNamespace(data=json.dumps(
+                _command([0.45, 0, 0, 0, 0, 0], seq=seq))))
+        assert card._last_command["verdict"] == "APPLIED"
+        assert card._target[0] == pytest.approx(0.45 / full_scale)
+        # External changes during streaming must still fail the per-frame gate.
+        card._high_ctrl.mode = 2 if mode == 3 else 3
+        card._on_message(SimpleNamespace(data=json.dumps(
+            _command([0.45, 0, 0, 0, 0, 0], seq=3))))
+        assert card._last_command["verdict"] == "REJECTED"
+        assert card._walking_model == model and card._target == (0, 0, 0)
+    finally:
+        card.dispatch("stop", {})
+
+
+@pytest.mark.parametrize("mode, unreadable", [(0, False), (26, False), (30, False), (2, True)])
+def test_start_does_not_authorize_motion_with_invalid_or_missing_feedback(monkeypatch, mode, unreadable):
+    card, loco, _, _ = _streaming_gait_card(monkeypatch)
+    card.dispatch("stop_stream", {})
+    card._high_ctrl.mode = mode
+    card._high_ctrl._raises = unreadable
+    loco._walking_mode.dispatch = lambda *_: pytest.fail("startup must only read feedback")
+    monkeypatch.setattr(card, "_start_repeat", lambda: None)
+    loco.published.clear()
+    try:
+        assert card.dispatch("start", {"input_topic": "/nav/cmd"})["state"] == "running"
+        assert loco.published == []
+        card._on_message(SimpleNamespace(data=json.dumps(_command([0.45, 0, 0, 0, 0, 0]))))
+        assert card._last_command["verdict"] == "REJECTED"
+        assert card._target == (0, 0, 0)
+        assert all(command == (0, 0, 0) for command in loco.published)
+    finally:
+        card.dispatch("stop", {})
+
+
 def test_shared_interface_has_usable_bounds_and_keeps_real_gait_calibrations(monkeypatch):
     card, loco, _, _ = _streaming_gait_card(monkeypatch)
     try:

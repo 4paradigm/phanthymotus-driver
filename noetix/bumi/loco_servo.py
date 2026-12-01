@@ -579,10 +579,7 @@ class LocoServoPlugin:
             if result.get("state") == "completed":
                 with self._lock:
                     changed = model != self._walking_model
-                    self._calibration = self._calibrations[model]
-                    self._walking_model = model
-                    self._descriptor_raw = self._gait_descriptor()
-                    self._descriptor = parse_descriptor(self._descriptor_raw)
+                    self._select_walking_model(model)
                     self._target = (0.0, 0.0, 0.0)
                     if self._running and changed:
                         self._sink = ControlSink(
@@ -701,6 +698,14 @@ class LocoServoPlugin:
             conflict = self._chassis_conflict()
             if conflict:
                 return {"state": "error", "message": conflict}
+            # A replacement driver loses its selection while the robot keeps
+            # its gait. Restore calibration from feedback without changing mode.
+            try:
+                model = {2: "lower_body", 3: "whole_body"}.get(self._high_ctrl.get_mode())
+            except Exception:                                 # noqa: BLE001
+                model = None
+            if model in self._calibrations:
+                self._select_walking_model(model)
             sink = ControlSink(self._descriptor, self._apply,
                                on_watchdog=self._hold, on_abort=self._hold)
             self._sink = sink
@@ -739,6 +744,7 @@ class LocoServoPlugin:
 
         print(f"[loco_servo] streaming from {topic} "
               f"(dry_run={self._dry_run}, "
+              f"walking_model={self._walking_model}, "
               f"calibration={self._calibration.source})", flush=True)
         return {"state": "running", "input": topic, "dry_run": self._dry_run,
                 "rotate_only": self._rotate_only,
@@ -863,6 +869,13 @@ class LocoServoPlugin:
         if self._walking_model == "whole_body":
             descriptor["limits"]["zero_immediate"] = True
         return descriptor
+
+    def _select_walking_model(self, model):
+        """Select an existing profile under the caller's lock; no robot I/O."""
+        self._walking_model = model
+        self._calibration = self._calibrations[model]
+        self._descriptor_raw = self._gait_descriptor()
+        self._descriptor = parse_descriptor(self._descriptor_raw)
 
     # ── arbitration with the call-shaped cards ───────────────────────────────
 
