@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from rokae.helios_depth.depth_socket import HEADER, read_depth_frame
+from rokae.helios_depth.depth_socket import HEADER, open_depth_server, read_depth_frame
 from rokae.helios_depth.main import DEFAULT_PORT, DepthSensorCard, _DepthStream
 from rokae.helios_depth.orbbec import HEIGHT, WIDTH, encode_depth
 
@@ -114,6 +114,29 @@ def test_depth_socket_reports_eof_with_partial_frame():
         sender.shutdown(socket.SHUT_WR)
         with pytest.raises(OSError, match="disconnected"):
             read_depth_frame(receiver)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="The host depth source runs on Linux")
+def test_depth_socket_recovers_stale_path_and_keeps_live_socket(tmp_path):
+    path = tmp_path / "depth.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as old:
+        old.bind(str(path))
+    assert path.is_socket()
+
+    with open_depth_server(path):
+        assert path.is_socket()
+        inode = path.stat().st_ino
+        with pytest.raises(OSError, match="socket path is in use"):
+            with open_depth_server(path):
+                pytest.fail("an existing live socket was replaced")
+        assert path.stat().st_ino == inode
+    assert not path.exists()
+
+    path.write_text("keep this file", encoding="utf-8")
+    with pytest.raises(FileExistsError, match="non-socket"):
+        with open_depth_server(path):
+            pytest.fail("an existing regular file was replaced")
+    assert path.read_text(encoding="utf-8") == "keep this file"
 
 
 @pytest.mark.parametrize("bad_layout", [True, False], ids=["short-frame", "invalid-scale"])

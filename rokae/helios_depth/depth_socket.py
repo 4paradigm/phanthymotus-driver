@@ -1,6 +1,8 @@
 """Local-only depth transport for Jetson GMSL setups that capture on the host."""
 
 import argparse
+from contextlib import contextmanager
+import errno
 import json
 import math
 import multiprocessing as mp
@@ -10,6 +12,7 @@ import queue
 import select
 import socket
 from socketserver import BaseRequestHandler
+import stat
 import struct
 import time
 
@@ -118,9 +121,52 @@ class DepthConnection(BaseRequestHandler):
             output.close()
 
 
+def remove_stale_socket(path):
+    try:
+        entry = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(entry.st_mode):
+        raise FileExistsError(f"refusing to replace non-socket path: {path}")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(.5)
+        status = probe.connect_ex(str(path))
+    if status == errno.ECONNREFUSED:
+        if path.lstat() == entry:
+            path.unlink()
+    elif status != errno.ENOENT:
+        raise OSError(status or errno.EADDRINUSE, "socket path is in use", str(path))
+
+
+@contextmanager
+def open_depth_server(path):
+    import fcntl
+    from socketserver import UnixStreamServer
+
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        remove_stale_socket(path)
+        server = UnixStreamServer(str(path), DepthConnection)
+        entry = path.lstat()
+        try:
+            fcntl.flock(directory, fcntl.LOCK_UN)
+            yield server
+        finally:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            server.server_close()
+            try:
+                current = path.lstat()
+                if (current.st_dev, current.st_ino) == (entry.st_dev, entry.st_ino):
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+    finally:
+        os.close(directory)
+
+
 def main():
     import grp
-    from socketserver import UnixStreamServer
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--sdk-dir", required=True)
@@ -130,15 +176,11 @@ def main():
     args = parser.parse_args()
     gid = grp.getgrnam(args.group).gr_gid
     os.umask(0o117)
-    server = UnixStreamServer(str(args.socket), DepthConnection)
-    try:
+    with open_depth_server(args.socket) as server:
         os.chown(args.socket, -1, gid)
         os.chmod(args.socket, 0o660)
         server.sdk_dir, server.serial = args.sdk_dir, args.serial
         server.serve_forever()
-    finally:
-        server.server_close()
-        args.socket.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

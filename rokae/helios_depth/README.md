@@ -26,7 +26,7 @@ python3 -B -m rokae.helios_depth.depth_socket \
   --socket "$HELIOS_DEPTH_SOCKET_DIR/depth.sock" --group video
 ```
 
-胸部使用同一命令，将序列号改为 `HELIOS_ORBBEC_CHEST_DEPTH_SERIAL`，socket 改为 `$HELIOS_DEPTH_SOCKET_DIR/chest-depth.sock`。预先创建 socket 目录，使运行用户可写、容器的 `video` 组可读，并将主机 `video` 组的 GID 赋给 `HELIOS_DEPTH_SOCKET_GID`。将 [compose.depth-host.yml](deploy/compose.depth-host.yml) 合并到包含该驱动的 Compose 配置。主机深度源仅在驱动连接后开始采集。
+胸部使用同一命令，将序列号改为 `HELIOS_ORBBEC_CHEST_DEPTH_SERIAL`，socket 改为 `$HELIOS_DEPTH_SOCKET_DIR/chest-depth.sock`。预先创建 socket 目录，由运行用户拥有，组设为 `video`，权限可设为 `0750`。容器映射的组需要目录的执行权限（`x`）才能访问其中的 socket。程序会把 socket 权限设为 `0660`。将主机 `video` 组的 GID 赋给 `HELIOS_DEPTH_SOCKET_GID`，并把 [compose.depth-host.yml](deploy/compose.depth-host.yml) 合并到包含该驱动的 Compose 配置。主机深度源仅在驱动连接后开始采集，重启时可清理异常退出留下的 socket。
 
 ### 容器内采集
 
