@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from common.vendor_runtime import DriverBundle, load_config, make_handler, resolve_namespace, start_registration
 from .device import HeliosJoints
 from .battery import HeliosBattery
+from .camera import HeliosCamera
 from .lidar import HeliosLidar
 
 
@@ -29,6 +30,7 @@ def main():
     namespace = resolve_namespace(config)
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2),
+               HeliosCamera(config, namespace, ros2),
                HeliosLidar(config, namespace, ros2)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
@@ -48,7 +50,7 @@ def main():
         spin = threading.Thread(target=executor.spin, daemon=True)
         spin.start()
         start_registration(port, config, "rokae-helios-driver")
-        print(f"[helios] read-only joints/battery/lidar MCP listening on 127.0.0.1:{port}", flush=True)
+        print(f"[helios] read-only joints/battery/camera/lidar MCP listening on 127.0.0.1:{port}", flush=True)
         server.serve_forever()
     finally:
         executor.shutdown()
