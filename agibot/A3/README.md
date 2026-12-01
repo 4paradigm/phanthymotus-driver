@@ -22,8 +22,7 @@ This bounds queue growth and keeps the latest frame available to the dashboard.
 cannot use the same stream. The selection is saved in
 `/opt/phanthy-motus/data/a3-multi-camera.json`.
 
-`info()` returns a `motus.camera/1` `camera_info` declaration for the stream.
-The fixed `camera_*` cards return the same declaration for their stream:
+`info()` returns a `motus.camera/1` `camera_info` declaration for the stream:
 
 - RGB `width`/`height` are the size observed on the published topic (null
   until a frame arrives). With the relay, RGB is resized to a 384 px long side.

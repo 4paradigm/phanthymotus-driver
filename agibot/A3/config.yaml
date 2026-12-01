@@ -49,26 +49,6 @@ plugins:
     enabled: true
     # Instance -> stream mapping, restored after a driver restart.
     state_file: "/opt/phanthy-motus/data/a3-multi-camera.json"
-  camera_head_left:
-    enabled: true
-  camera_head_right:
-    enabled: true
-  camera_chest_rgb:
-    enabled: true
-  camera_chest_depth:
-    enabled: true
-  camera_head_rear:
-    enabled: true
-  camera_head_stereo_left:
-    enabled: true
-  camera_head_stereo_right:
-    enabled: true
-  camera_armpit_right:
-    enabled: true
-  camera_waist_rgb:
-    enabled: true
-  camera_waist_depth:
-    enabled: true
   lidar_cloud:
     enabled: true
   battery:

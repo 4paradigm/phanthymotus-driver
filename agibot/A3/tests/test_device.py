@@ -381,7 +381,7 @@ class ToolInventoryTests(unittest.TestCase):
         by_name = {d["name"]: d["type"] for d in tool_definitions(plugins)}
         expected = load_driver_yaml_cards()
         # Legacy test configuration enables the multiplexed compatibility card;
-        # production config uses the three fixed camera cards instead.
+        # production config uses the multi_camera card instead.
         expected.pop("camera", None)
         if "camera" in by_name:
             by_name.pop("camera")
@@ -3052,26 +3052,18 @@ class MultiCameraTests(unittest.TestCase):
 class LegacyCameraInfoTests(unittest.TestCase):
     """README_dev: every camera tool's info() carries camera_info, not only multi_camera."""
 
-    def test_every_fixed_camera_card_declares_its_topic(self):
-        from common.camera_info import parse
+    def test_fixed_camera_cards_are_removed(self):
         config = json.loads(json.dumps(BASE_CONFIG))
-        config["plugins"] = dict(FULL_PLUGINS, **{
-            name: {"enabled": True} for name in (
-                "camera_head_left", "camera_head_right", "camera_head_rear",
-                "camera_head_stereo_left", "camera_head_stereo_right", "camera_armpit_right",
-                "camera_chest_rgb", "camera_chest_depth", "camera_waist_rgb", "camera_waist_depth")})
+        removed = (
+            "camera_head_left", "camera_head_right", "camera_head_rear",
+            "camera_head_stereo_left", "camera_head_stereo_right", "camera_armpit_right",
+            "camera_chest_rgb", "camera_chest_depth", "camera_waist_rgb", "camera_waist_depth",
+        )
+        config["plugins"] = dict(FULL_PLUGINS, **{name: {"enabled": True} for name in removed})
         plugins, _ = build_bundle_plugins(config)
-        fixed = {name: plugin for name, plugin in plugins.items()
-                 if isinstance(plugin, device.CameraStreamPlugin)}
-        self.assertEqual(len(fixed), 10)
-        for name, plugin in fixed.items():
-            info = plugin.dispatch("info", {"_tool_name": name})
-            self.assertEqual(len(info["camera_info"]), 1, name)
-            declaration = parse(info["camera_info"][0])
-            self.assertEqual(declaration.topic, info["topic_out"][0]["topic"], name)
-            self.assertEqual(declaration.id, device.a3_cameras.stream_id(plugin.stream_name))
-            if plugin.stream_name.endswith("_depth"):
-                self.assertEqual((declaration.width, declaration.height), (640, 480))
+        for name in removed:
+            self.assertNotIn(name, plugins)
+        self.assertIn("multi_camera", plugins)
 
     def test_multiplexed_camera_card_declares_selected_stream(self):
         config = json.loads(json.dumps(BASE_CONFIG))

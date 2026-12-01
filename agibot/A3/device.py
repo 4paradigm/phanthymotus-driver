@@ -1991,8 +1991,7 @@ def _relay_source_sizes():
 def _camera_info_for(nodes, stream_name):
     """motus.camera/1 declaration for one camera stream, as published by `nodes`.
 
-    Shared by every camera card, so the fixed camera_* cards and multi_camera
-    describe the same topic identically.
+    Shared by every camera card (`multi_camera` and the legacy `camera` card).
     """
     key = f"camera_{stream_name}"
     record = nodes.streams[key]
@@ -2205,43 +2204,6 @@ class CameraPlugin:
                     "camera_info": _camera_info_for(self.nodes, name),
                     "streams": {k: s for k, s in self.streams.items()}}
         return {"state": "running", **self._resolve(args)}
-
-
-class CameraStreamPlugin:
-    """One fixed camera card, so canvas can subscribe to several cameras at once."""
-
-    def __init__(self, nodes, card_name, stream_name):
-        self.nodes = nodes
-        self.card_name = card_name
-        self.stream_name = stream_name
-        self.stream = nodes.streams[f"camera_{stream_name}"]
-
-    def get_tool(self):
-        return tool(self.card_name, "sensor", f"A3 {self.stream_name} 相机流",
-                    {"type": "object", "properties": {}},
-                    topic_out=[{"topic": self.stream["topic"], "format": self.stream["format"]}])
-
-    def start(self):
-        pass
-
-    def stop(self):
-        pass
-
-    def dispatch(self, action, args):
-        if action == "stop":
-            # Keep the raw subscription alive across canvas lifecycle events.
-            # The frontend can stop rendering a card without sending a reliable
-            # lifecycle event; removing the DDS subscription here makes the
-            # advertised stream disappear until the next container restart.
-            return {"state": "idle", "topic_out": [{"topic": self.stream["topic"], "format": self.stream["format"]}]}
-        if action == "start":
-            _set_relay_stream(self.stream_name, True)
-            return {"state": "running", **self.stream}
-        if action == "info":
-            return {"state": "running",
-                    "topic_out": [{"topic": self.stream["topic"], "format": self.stream["format"]}],
-                    "camera_info": _camera_info_for(self.nodes, self.stream_name)}
-        return {"state": "running", **self.stream}
 
 
 MULTI_CAMERA_STATE_FILE = "/opt/phanthy-motus/data/a3-multi-camera.json"
@@ -4923,32 +4885,10 @@ def build_plugins(config, namespace, ros2):
         plugins["joint_state"] = JointStatePlugin(nodes)
     if enabled("imu"):
         plugins["imu"] = ImuPlugin(nodes)
-    camera_cfg = plugins_cfg.get("camera", {})
-    selected_cameras = set(camera_cfg.get("streams") or [])
-    if (enabled("camera") or enabled("camera_head_left")) and "head_left_fisheye" in selected_cameras:
-        plugins["camera_head_left"] = CameraStreamPlugin(nodes, "camera_head_left", "head_left_fisheye")
-    if (enabled("camera") or enabled("camera_head_right")) and "head_right_fisheye" in selected_cameras:
-        plugins["camera_head_right"] = CameraStreamPlugin(nodes, "camera_head_right", "head_right_fisheye")
-    fixed_cameras = {
-        "camera_head_rear": "head_rear_fisheye",
-        "camera_head_stereo_left": "head_stereo_left_fisheye",
-        "camera_head_stereo_right": "head_stereo_right_fisheye",
-        "camera_armpit_right": "armpit_right_fisheye",
-        "camera_waist_rgb": "waist_front_d415_rgb",
-        "camera_waist_depth": "waist_front_d415_depth",
-    }
-    for card_name, stream_name in fixed_cameras.items():
-        if (enabled("camera") or enabled(card_name)) and stream_name in selected_cameras:
-            plugins[card_name] = CameraStreamPlugin(nodes, card_name, stream_name)
-    if (enabled("camera") or enabled("camera_chest_rgb")) and "chest_front_d457_rgb" in selected_cameras:
-        plugins["camera_chest_rgb"] = CameraStreamPlugin(nodes, "camera_chest_rgb", "chest_front_d457_rgb")
-    if (enabled("camera") or enabled("camera_chest_depth")) and "chest_front_d457_depth" in selected_cameras:
-        plugins["camera_chest_depth"] = CameraStreamPlugin(nodes, "camera_chest_depth", "chest_front_d457_depth")
     # Keep the legacy multiplexed card available only when explicitly enabled.
-    if enabled("camera") and not any(enabled(name) for name in ("camera_head_left", "camera_chest_rgb", "camera_chest_depth")):
+    if enabled("camera"):
         plugins["camera"] = CameraPlugin(nodes)
-    # One multi-instance card for every stream. Uses its own config key:
-    # plugins.camera also gates the fixed camera cards above.
+    # One multi-instance card for every stream.
     if enabled("multi_camera"):
         plugins["multi_camera"] = MultiCameraPlugin(
             nodes, state_file=plugins_cfg["multi_camera"].get("state_file", MULTI_CAMERA_STATE_FILE))
