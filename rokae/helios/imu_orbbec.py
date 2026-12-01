@@ -14,11 +14,14 @@ from .imu_orientation import OrientationFilter
 
 
 IMU_HZ = 50
-# Orbbec SDK v2.9.3, include/libobsensor/h/ObTypes.h: OBSensorType,
-# OBFrameType (OB_FRAME_ACCEL = 4, OB_FRAME_GYRO = 7), and OBSampleRate.
-# https://github.com/orbbec/OrbbecSDK_v2/blob/v2.9.3/include/libobsensor/h/ObTypes.h#L209-L217
+# Orbbec SDK v2.9.3 OBSensorType, used by ob_device_get_sensor:
+# https://github.com/orbbec/OrbbecSDK_v2/blob/v2.9.3/include/libobsensor/h/ObTypes.h#L167-L182
 SENSOR_ACCEL, SENSOR_GYRO = 4, 5
-FRAME_ACCEL, FRAME_GYRO, RATE_50_HZ = 4, 7, 6
+# Orbbec SDK v2.9.3 OBFrameType, used by ob_frameset_get_frame:
+# https://github.com/orbbec/OrbbecSDK_v2/blob/v2.9.3/include/libobsensor/h/ObTypes.h#L208-L226
+# Depth is 3, accelerometer is 4, gyroscope is 7, left IR is 8.
+FRAME_ACCEL, FRAME_GYRO = 4, 7
+RATE_50_HZ = 6  # OBSampleRate
 PTR, ENUM, UINT = C.c_void_p, C.c_int, C.c_uint32
 
 
