@@ -95,8 +95,8 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
   `sensor_msgs/Image` mirrors are preferred, re-encoded to JPEG (RGB) and
   zlib uint16 (depth) on the fly (H265 decode support is inconsistent on the
   consumer side, and `image/raw` has no dashboard renderer at all).
-- MappingService real-time progress callbacks (`no_realtime_data: true` is sent
-  when starting mapping; status is polled via the same RPCs).
+- MappingService progress callbacks. StartMapping requests realtime data and the
+  driver polls GetRealtimeMapData for frames.
 - `/agent/wakeup/pb_3Aaimdk_2Eprotocol_2EWakeUpResult` (WakeUpResult pb): only
   carries wake-word events, no raw mic stream — a wakeup card would be useless
   without audio access, so it is intentionally dropped.
@@ -164,14 +164,13 @@ fragment. This host Jazzy process joins the vendor Discovery Servers on domain
 or packages. Its messages retain the original frame and timestamp.
 
 `list_maps` starts with `map_names`, followed by map names and IDs.
-`spatial_map.list_maps` uses the same result. Use `spatial_map.select_map`
-with a saved map ID or unique name to preview its grid and waypoints on the
-canvas. A map ID of `0` polls `GetRealtimeMapData` for the accumulating map
-and current robot pose. Lidar hits in free cells appear above the grid as
-possible moving obstacles and are replaced with each scan. The card overlays
-native and recorded waypoints when there is an associated working map. If
-there is no live frame, it previews the working map when available.
-`spatial_map.refresh` accepts the same selectors for a single frame.
+`spatial_map.list_maps` uses the same result. The running stream follows the robot's working map.
+With no map loaded it sends an empty snapshot (zero points, flag 0x08 hides the robot).
+During mapping it displays the accumulating grid from GetRealtimeMapData. After
+saving it reads the selected working grid from Get2DWholeMap. Each refresh adds
+current waypoints, localization and matching realtime lidar hits when available.
+With the stream stopped, `spatial_map.select_map` and `refresh` support saved-map
+previews by ID or name. Starting the stream returns it to automatic selection.
 `spatial_map.info` reports the source and point counts of the last published
 frame, including `robot` (x, y, yaw, pose_available) and `pose_source`. On the current
 working map it prefers fresh map-frame localization, including over a saved grid.

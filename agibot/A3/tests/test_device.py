@@ -1904,6 +1904,7 @@ class RpcDispatchTests(unittest.TestCase):
         (url, body), = self.transport.calls_to("MappingService", "StartMapping")
         self.assertIn("10.42.10.11:50807", url)
         self.assertEqual(body["command"], "MappingCommand_START_MAPPING")
+        self.assertFalse(body["no_realtime_data"])
         self.transport.responses["MappingService/StopMapping"] = {"data": {"map_id": "3"}}
         saved = spatial.dispatch("stop_mapping", {"map_name": "lobby"})
         self.assertEqual(saved["data"], {"map_id": "3", "map_name": "lobby"})
@@ -1921,7 +1922,7 @@ class RpcDispatchTests(unittest.TestCase):
         spatial = find_plugin(self.plugins, "controlled_spatial")
         spatial._active_task_id = 7
         for action in ("start_mapping", "stop_save", "stop_discard"):
-            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "请先结束当前导航任务"):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "stop_nav"):
                 spatial.dispatch(action, {"map_name": "lobby"})
         self.assertEqual(self.transport.calls_to("MappingService", "StartMapping"), [])
         self.assertEqual(self.transport.calls_to("MappingService", "StopMapping"), [])
@@ -2030,7 +2031,7 @@ class RpcDispatchTests(unittest.TestCase):
         ]}}
 
         with patch.object(spatial, "_nav_worker"):
-            with self.assertRaisesRegex(ValueError, "请切换"):
+            with self.assertRaisesRegex(ValueError, "load_map"):
                 spatial.dispatch("navi_to_waypoint", {"map_id": 3, "waypoint_name": "展厅入口"})
         self.assertEqual(self.transport.calls_to("PncService", "PlanningNaviToGoal"), [])
 
@@ -2074,7 +2075,7 @@ class RpcDispatchTests(unittest.TestCase):
             ])
             args = {"map_id": 3, "waypoint_name": "展厅入口"}
             self.transport.responses["MappingService/GetCurrentWorkingMap"] = {"data": {"map_id": "4"}}
-            with self.assertRaisesRegex(ValueError, "请切换"):
+            with self.assertRaisesRegex(ValueError, "load_map"):
                 reloaded.dispatch("navi_to_waypoint", args)
             self.assertEqual(self.transport.calls_to("PncService", "PlanningNaviToPose2D"), [])
 
@@ -2095,9 +2096,16 @@ class RpcDispatchTests(unittest.TestCase):
             spatial.waypoint_db = Path(folder) / "waypoints.sqlite3"
             with patch.object(spatial, "_current_map_id", side_effect=[3, 3, 4]), \
                     patch.object(self.nodes, "wait_for_localization", return_value={}):
-                with self.assertRaisesRegex(ValueError, "地图已切换"):
+                with self.assertRaisesRegex(ValueError, "^地图已更改，请重新加载地图$"):
                     spatial.dispatch("tag_place", {"waypoint_name": "展厅入口"})
             self.assertFalse(spatial.waypoint_db.exists())
+
+    def test_controlled_spatial_tag_after_map_switch_requests_reload(self):
+        spatial = self._localized_spatial(4)
+        spatial.dispatch("set_current_map", {"map_id": 4})
+        with self.assertRaisesRegex(ValueError, "^地图已更改，请重新加载地图$"):
+            spatial.dispatch("tag_place", {"waypoint_name": "入口"})
+        self.nodes.wait_for_localization.assert_not_called()
 
     def test_controlled_spatial_localization_requires_fresh_map_frame(self):
         callback = dict(self.nodes.robot.subscriptions)["/slam/localization/odometry"]
@@ -2487,7 +2495,7 @@ class RpcDispatchTests(unittest.TestCase):
         args = {"map_id": 3, "x": 0, "y": 1, "angle": 0}
         with self.assertRaisesRegex(ValueError, "需要 y"):
             spatial.dispatch("navi_to_pose", {**args, "y": None})
-        with self.assertRaisesRegex(ValueError, "请切换"):
+        with self.assertRaisesRegex(ValueError, "load_map"):
             spatial.dispatch("navi_to_pose", {**args, "map_id": 4})
         with patch.object(self.nodes, "wait_for_localization", side_effect=ValueError("no_sample")):
             with self.assertRaisesRegex(ValueError, "no_sample"):
@@ -2663,7 +2671,7 @@ class RpcDispatchTests(unittest.TestCase):
         self.transport.responses[stop_rpc] = {"header": {"code": "1", "msg": "unexpected"}}
         with self.assertRaises(device.RpcError):
             spatial.dispatch("stop_global_relocalization", {})
-        with self.assertRaisesRegex(ValueError, "请先结束"):
+        with self.assertRaisesRegex(ValueError, "等待本次定位结束"):
             spatial.dispatch("start_global_relocalization", {"map_id": 3})
 
         self.transport.responses[stop_rpc] = {
@@ -3455,6 +3463,10 @@ class SpatialMapTests(unittest.TestCase):
         self.transport.responses["LocalizationService/GetTopoMsgs"] = {"data": {"points": [
             {"point_id": "4", "name": "入口", "pose": {"position": {"x": 0, "y": 0}, "angle": 0}},
         ]}}
+        self.transport.responses["MappingService/Get2DWholeMap"] = {"data": {
+            "occupancy_grid": [[127, 0, 255], [127, 127, 0]], "resolution": 0.05,
+            "origin": [-0.05, 0.05],
+        }}
         live = {
             "map_info": {"width": 3, "height": 2, "resolution": 20,
                          "origin": {"position": {"u": 1, "v": 1}}},
@@ -3463,10 +3475,10 @@ class SpatialMapTests(unittest.TestCase):
             "lidar_points": [{"u": 0, "v": 1}, {"u": 0, "v": 1}, {"u": 2}, {"u": 4}],
         }
         self.transport.responses["MappingService/GetRealtimeMapData"] = {"data": live}
-        self.assertEqual(self.plugin.dispatch("refresh", {})["source"], "live")
+        self.assertEqual(self.plugin.dispatch("refresh", {})["source"], "saved")
         live["cur_pos"]["position"] = {"u": 1}
         live["lidar_points"] = []
-        self.assertEqual(self.plugin.dispatch("refresh", {})["source"], "live")
+        self.assertEqual(self.plugin.dispatch("refresh", {})["source"], "saved")
         [(points, first), (next_points, second)] = self._decoded_frames()
         self.assertEqual(first["grid_points"], 4)
         self.assertEqual(first["dynamic_obstacle_points"], 1)
@@ -3476,8 +3488,8 @@ class SpatialMapTests(unittest.TestCase):
         self.assertEqual(first["tags"][0]["name"], "入口")
         self.assertEqual(first["robot"], {"x": 0.05, "y": 0.0, "yaw": -0.5, "pose_available": True})
         self.assertEqual(second["robot"]["y"], 0.05)
-        self.assertEqual(self.plugin.dispatch("info", {})["source"], "live")
-        self.assertEqual(self.transport.calls_to("MappingService", "Get2DWholeMap"), [])
+        self.assertEqual(self.plugin.dispatch("info", {})["source"], "saved")
+        self.assertEqual(len(self.transport.calls_to("MappingService", "Get2DWholeMap")), 2)
         buf = bytes(self.nodes.core.publishers["/test_ns/spatial_map"].published[0].data)
         wire_x, _, wire_angle = struct.unpack_from("<fff", buf)
         self.assertAlmostEqual(wire_x, 0.05)
@@ -3530,7 +3542,94 @@ class SpatialMapTests(unittest.TestCase):
         self.assertEqual(meta["grid_points"], 1)
         self.assertEqual(self.transport.calls_to("LocalizationService", "GetTopoMsgs"), [])
 
+    def test_no_working_map_ignores_cached_live_data(self):
+        self.transport.responses["MappingService/GetRealtimeMapData"] = {"data": {
+            "map_info": {"width": 1, "height": 1, "resolution": 20},
+            "map_data": self._png((1, 1), [127]),
+        }}
+        self.plugin.dispatch("refresh", {})
+        [(points, meta)] = self._decoded_frames()
+        self.assertEqual(points, [])
+        self.assertIsNone(meta["active_map"])
+        self.assertFalse(meta["robot"]["pose_available"])
+        self.assertEqual(meta["source"], "empty")
+        publisher = self.nodes.core.publishers["/test_ns/spatial_map"]
+        self.assertTrue(publisher.published[-1].data[12] & 0x08)
+        self.assertEqual(self.transport.calls_to("MappingService", "GetRealtimeMapData"), [])
+
+    def test_mapping_actions_switch_active_stream_without_waiting_for_poll_interval(self):
+        spatial = self.plugin.controlled_spatial
+        current = "MappingService/GetCurrentWorkingMap"
+        realtime = "MappingService/GetRealtimeMapData"
+        self.transport.responses[current] = {"data": {"map_id": "12"}}
+        self.transport.responses["MappingService/Get2DWholeMap"] = {"data": {"grid": [[127, 127]]}}
+        self.plugin.dispatch("select_map", {"map_id": 10})
+        self.plugin.publish_interval = 60
+        published, reading, release = threading.Event(), threading.Event(), threading.Event()
+        publisher = self.nodes.core.publishers["/test_ns/spatial_map"]
+        publish = publisher.publish
+
+        def signal(msg):
+            publish(msg)
+            if self._decoded_frames()[-1][1]["source"] in ("saved", "live"):
+                published.set()
+
+        original = self.nodes.rpc.get_realtime_map
+        def delayed_live():
+            reading.set()
+            release.wait(3)
+            return original()
+
+        with patch.object(publisher, "publish", side_effect=signal), \
+                patch.object(self.nodes.rpc, "get_realtime_map", side_effect=delayed_live):
+            self.plugin.start()
+            try:
+                spatial.dispatch("start_mapping", {})
+                self.assertTrue(reading.wait(2))
+                self.assertEqual(self._decoded_frames()[-1][1]["source"], "empty")
+                self.assertFalse(self.plugin.dispatch("select_map", {"map_id": 10})["published"])
+                self.transport.responses[realtime] = {"data": {
+                    "map_info": {"width": 1, "height": 1, "resolution": 20},
+                    "map_data": self._png((1, 1), [127]),
+                }}
+                release.set()
+                self.assertTrue(published.wait(2))
+                self.assertEqual(self._decoded_frames()[-1][1]["source"], "live")
+                published.clear()
+                self.transport.responses[current] = {"data": {"map_id": "13"}}
+                spatial.dispatch("stop_mapping", {"map_name": "新地图"})
+                self.assertTrue(published.wait(3))
+                points, meta = self._decoded_frames()[-1]
+                self.assertEqual((meta["source"], meta["active_map"], len(points)), ("saved", 13, 2))
+            finally:
+                release.set()
+                self.plugin.stop()
+
+    def test_old_working_grid_finishing_after_mapping_starts_is_discarded(self):
+        self.transport.responses["MappingService/GetCurrentWorkingMap"] = {"data": {"map_id": "12"}}
+        started, release = threading.Event(), threading.Event()
+        results = []
+        def delayed_grid(_map_id):
+            started.set()
+            release.wait(3)
+            return {"data": {"grid": [[127]]}}
+
+        with patch.object(self.nodes.rpc, "get_2d_whole_map", side_effect=delayed_grid):
+            worker = threading.Thread(target=lambda: results.append(
+                self.plugin.dispatch("refresh", {"map_id": 12})))
+            worker.start()
+            try:
+                self.assertTrue(started.wait(2))
+                self.plugin.controlled_spatial.dispatch("start_mapping", {})
+                self.plugin.dispatch("refresh", {})
+            finally:
+                release.set()
+                worker.join(3)
+        self.assertFalse(results[0]["published"])
+        self.assertEqual([meta["source"] for _, meta in self._decoded_frames()], ["empty"])
+
     def test_background_polling_publishes_live_frames(self):
+        self.plugin.controlled_spatial.dispatch("start_mapping", {})
         self.transport.responses["MappingService/GetRealtimeMapData"] = {"data": {
             "map_info": {"width": 1, "height": 1, "resolution": 20},
             "map_data": self._png((1, 1), [127]),

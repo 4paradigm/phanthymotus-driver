@@ -116,7 +116,7 @@ plugins:
     enabled: true
   spatial_map:
     enabled: true
-    # A saved map ID previews that map; 0 follows live mapping.
+    # Default idle preview (0 = working map). The running stream always follows the robot.
     map_id: 0
   auto_charging:
     enabled: true
