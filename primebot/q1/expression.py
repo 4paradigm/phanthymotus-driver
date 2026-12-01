@@ -180,7 +180,10 @@ class ExpressionCard:
 
     def dispatch(self, action, args):
         if action in ("start", "stop"):
-            return {"state": "idle", "request_sent": False,
+            # The framework has no lifecycle default: a started actuator must
+            # report ready, even though starting never plays an emotion.
+            return {"state": "ready" if action == "start" else "idle",
+                    "request_sent": False,
                     "message": "画布生命周期不播放、不清空表情；需要恢复平静时选择 reset"}
         if action not in ("info", "play", "reset"):
             return None

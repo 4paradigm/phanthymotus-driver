@@ -40,6 +40,8 @@ class ExpressionContracts(unittest.TestCase):
 
     def test_lifecycle_does_not_call_robot(self):
         card = self.card()
+        self.assertEqual(card.dispatch("start", {})["state"], "ready")
+        self.assertEqual(card.dispatch("stop", {})["state"], "idle")
         for action in ("start", "stop"):
             self.assertFalse(card.dispatch(action, {})["request_sent"])
         card._request.assert_not_called()
