@@ -2944,6 +2944,12 @@ class MultiCameraTests(unittest.TestCase):
         self.card.nodes.camera_frame_sizes["camera_chest_front_d457_rgb"] = (384, 240)
         info = self.card.dispatch("info", {"instance_id": "card-a"})["camera_info"][0]
         self.assertEqual((info["width"], info["height"]), (384, 240))
+        self.assertIsNone(info["half_fov_rad"])
+        self.assertEqual(info["source"], "unknown")
+
+        self.card.nodes.camera_source_sizes["camera_chest_front_d457_rgb"] = (1280, 800)
+        info = self.card.dispatch("info", {"instance_id": "card-a"})["camera_info"][0]
+        self.assertEqual((info["width"], info["height"]), (384, 240))
         self.assertEqual(info["source"], "vendor-spec")
 
     def test_running_instance_reserves_its_stream(self):
