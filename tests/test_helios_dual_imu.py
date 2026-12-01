@@ -8,13 +8,14 @@ import time
 import pytest
 import yaml
 
-from rokae.helios_imu.main import DEFAULT_PORT, ImuSensorCard, _ImuStream
-from rokae.helios_imu.orbbec import SDK, XYZ, imu_reader
-from rokae.helios_imu.orientation import OrientationFilter
+from common.vendor_runtime import DriverBundle
+from rokae.helios.imu import HeliosImu, _ImuStream
+from rokae.helios.imu_orbbec import SDK, XYZ, imu_reader
+from rokae.helios.imu_orientation import OrientationFilter
 
 
 REPO = Path(__file__).resolve().parents[1]
-DRIVER = REPO / "rokae/helios_imu"
+DRIVER = REPO / "rokae/helios"
 
 
 def test_imu_reader_uses_orbbec_2_9_3_frame_types():
@@ -49,38 +50,30 @@ def test_imu_reader_uses_orbbec_2_9_3_frame_types():
     assert orientation is None
 
 
-def test_driver_descriptor_matches_runtime_and_uses_an_unallocated_port():
-    path = DRIVER / "driver.yaml"
-    descriptor = yaml.safe_load(path.read_text(encoding="utf-8"))
-    assert 15700 <= DEFAULT_PORT <= 15799
-    assert descriptor["port"] == DEFAULT_PORT
-    assert descriptor["cards"] == [{"name": "imu", "type": "sensor"}]
-    assert descriptor["mcp_url"] == f"http://localhost:{DEFAULT_PORT}/mcp"
-    collisions = [
-        other.relative_to(REPO).as_posix()
-        for other in REPO.glob("*/*/driver.yaml")
-        if other != path
-        and str(yaml.safe_load(other.read_text(encoding="utf-8")).get("port")) == str(DEFAULT_PORT)
-    ]
-    assert not collisions, f"MCP port {DEFAULT_PORT} is also allocated in {collisions}"
+def test_main_driver_descriptor_advertises_imu_with_existing_cards():
+    config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+    descriptor = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
+    assert descriptor["id"] == "rokae-helios-driver"
+    assert descriptor["port"] == config["mcp_port"] == 15747
+    assert descriptor["mcp_url"] == "http://localhost:15747/mcp"
+    assert {card["name"]: card["type"] for card in descriptor["cards"]} == {
+        "joints": "sensor", "battery": "sensor", "camera_rgb": "sensor",
+        "imu": "sensor", "model": "resource",
+    }
 
 
-def test_standard_deploy_declares_sdk_and_both_camera_mappings():
+def test_main_service_grants_the_required_camera_nodes_without_per_node_binds():
     services = yaml.safe_load((DRIVER / "deploy/service.yml").read_text(encoding="utf-8"))
-    service = services["rokae-helios-imu"]
-    sdk = next(mount for mount in service["volumes"]
-               if isinstance(mount, dict) and mount["target"] == "/opt/orbbec-sdk")
-    assert sdk["source"].startswith("${HELIOS_ORBBEC_SDK_HOST_DIR:-/home/admin/")
-    assert sdk["read_only"] and not sdk["bind"]["create_host_path"]
-    assert len(service["devices"]) == 6
-    for side in ("HEAD", "CHEST"):
-        for node in ("COLOR_DEV", "DEPTH_DEV", "SUBDEV"):
-            variable = f"HELIOS_ORBBEC_{side}_IMU_{node}"
-            assert any(mapping.startswith(f"${{{variable}:-/dev/")
-                       and mapping.endswith("}:rw")
-                       for mapping in service["devices"])
+    assert set(services) == {"rokae-helios"}
+    service = services["rokae-helios"]
+    assert service["container_name"] == "embodied-rokae-helios"
+    sdk = next(mount for mount in service["volumes"] if ":/opt/orbbec-sdk:" in mount)
+    assert sdk.startswith("${HELIOS_ORBBEC_SDK_HOST_DIR:-/home/admin/")
+    assert sdk.endswith("}:/opt/orbbec-sdk:ro")
+    assert "/dev:/dev:ro" in service["volumes"]
+    assert "devices" not in service
     for key in ("HELIOS_ORBBEC_HEAD_IMU_SERIAL", "HELIOS_ORBBEC_IMU_SERIAL"):
-        assert service["environment"][key] == f"${{{key}:-}}"
+        assert f"{key}=${{{key}:-}}" in service["environment"]
 
 
 def test_camera_selection_uses_gmsl_link_or_explicit_serial():
@@ -111,19 +104,13 @@ def test_camera_selection_uses_gmsl_link_or_explicit_serial():
 
 
 def test_imu_card_publishes_both_named_samples_and_clears_stale_side(monkeypatch):
-    monkeypatch.setitem(sys.modules, "rclpy.qos", SimpleNamespace(qos_profile_sensor_data=object()))
-    monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(String=SimpleNamespace))
+    monkeypatch.setenv("HELIOS_ORBBEC_HEAD_IMU_FRAME_ID", "head-frame")
+    monkeypatch.setenv("HELIOS_ORBBEC_IMU_FRAME_ID", "chest-frame")
     messages = []
-    topics = []
-
-    def create_publisher(_message_type, topic, _qos):
-        topics.append(topic)
-        return SimpleNamespace(publish=messages.append)
-
-    node = SimpleNamespace(create_publisher=create_publisher)
-    card = ImuSensorCard("head-serial", "chest-serial", "/sdk", node, "helios",
-                         "head-frame", "chest-frame")
-    assert topics == ["/helios/state/imu"]
+    card = HeliosImu("helios", None)
+    card.message_type = SimpleNamespace
+    card.publisher = SimpleNamespace(publish=messages.append)
+    assert card.topics == [{"topic": "/helios/state/imu", "format": "data/json"}]
     for stream in (card.head, card.chest):
         stream.thread = object()
     now = time.monotonic()
@@ -151,6 +138,56 @@ def test_imu_card_publishes_both_named_samples_and_clears_stale_side(monkeypatch
     payload = json.loads(messages[-1].data)
     assert payload["head_state"] == payload["chest_state"] == "idle"
     assert payload["head_accel_x_m_s2"] is payload["chest_accel_x_m_s2"] is None
+
+
+def test_imu_uses_main_ros_context_and_only_opens_cameras_for_start(monkeypatch, tmp_path):
+    monkeypatch.setenv("HELIOS_ORBBEC_SDK_DIR", str(tmp_path))
+    monkeypatch.delenv("HELIOS_ORBBEC_HEAD_IMU_SERIAL", raising=False)
+    monkeypatch.delenv("HELIOS_ORBBEC_IMU_SERIAL", raising=False)
+    context, added, removed, destroyed, captures = object(), [], [], [], []
+    messages, callbacks = [], []
+
+    def new_node(name, *, context, start_parameter_services):
+        assert name == "helios_camera_imu"
+        assert not start_parameter_services
+        return SimpleNamespace(
+            context=context,
+            create_publisher=lambda *_: SimpleNamespace(publish=messages.append),
+            create_timer=lambda period, callback: callbacks.append((period, callback)),
+            destroy_node=lambda: destroyed.append(name))
+
+    monkeypatch.setitem(sys.modules, "rclpy.node", SimpleNamespace(Node=new_node))
+    monkeypatch.setitem(sys.modules, "rclpy.qos", SimpleNamespace(qos_profile_sensor_data=object()))
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(String=SimpleNamespace))
+    ros = SimpleNamespace(ctx_core=context, executor_core=SimpleNamespace(
+        add_node=added.append, remove_node=removed.append))
+    card = HeliosImu("rokae_helios", ros)
+    for stream in (card.head, card.chest):
+        monkeypatch.setattr(stream, "start", lambda stream=stream: captures.append(stream))
+    bundle = DriverBundle([card])
+
+    bundle.start_all()
+    assert bundle.dispatch("imu", {"action": "info", "instance_id": "card-123"})["head_state"] == "idle"
+    assert "SDK" in bundle.dispatch("imu", {"action": "start"})["message"]
+    assert added == captures == []
+
+    for file in ("libOrbbecSDK.so.2.9.3", "OrbbecSDKConfig.xml"):
+        (tmp_path / file).touch()
+    assert bundle.dispatch("imu", {"action": "start"}) == {"state": "running"}
+    assert added == [card.node] and card.node.context is context
+    assert captures == [card.head, card.chest]
+    assert callbacks[0][0] == 0.1
+    callbacks[0][1]()
+    assert len(messages) == 1
+    assert bundle.dispatch("imu", {"action": "stop"}) == {"state": "idle"}
+    callbacks[0][1]()
+    assert len(messages) == 2
+    assert bundle.dispatch("imu", {"action": "start"}) == {"state": "running"}
+    assert added == [card.node]
+
+    bundle.stop_all()
+    assert removed == added and destroyed == ["helios_camera_imu"]
+    assert bundle.dispatch("imu", {"action": "start"})["state"] == "error"
 
 
 def test_sensor_retries_when_camera_frames_time_out(monkeypatch):

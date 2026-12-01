@@ -1,24 +1,18 @@
 """Publish the head and chest Gemini 335Lg IMUs through one read-only Sensor card."""
 
-from http.server import ThreadingHTTPServer
 import json
 import multiprocessing as mp
 import os
+from pathlib import Path
 import queue
 import re
-import signal
 import threading
 import time
 
-from common import logsafe
-from common.vendor_runtime import DriverBundle, make_handler, start_registration, tool
-
-from .orbbec import IMU_HZ, capture
+from common.vendor_runtime import tool
+from .imu_orbbec import IMU_HZ, capture
 
 
-DRIVER_ID = "rokae-helios-imu-driver"
-DRIVER_NAME = "ROKAE Helios-2.1 Camera IMU"
-DEFAULT_PORT = 15756
 IMU_PUBLISH_HZ = 10
 IMU_FIELDS = {**{f"accel_{axis}_m_s2": None for axis in "xyz"},
               **{f"gyro_{axis}_rad_s": None for axis in "xyz"},
@@ -150,7 +144,7 @@ class _ImuStream:
                 self.stop_capture.wait(3)
 
 
-class ImuSensorCard:
+class HeliosImu:
     PREFIX = "imu"
     TOPIC_PATH = "state/imu"
     DESCRIPTION = (
@@ -164,21 +158,33 @@ class ImuSensorCard:
     SAMPLE_FIELDS = ("state", "available", "frame_id", "frame_count", "age_ms",
                      "device_stamp_us", "error", *IMU_FIELDS)
 
-    def __init__(self, head_serial, chest_serial, directory, node, namespace, head_frame, chest_frame,
-                 *, head_uid="", chest_uid=""):
-        from rclpy.qos import qos_profile_sensor_data
-        from std_msgs.msg import String
-
-        topic = f"/{namespace}/{self.TOPIC_PATH}"
-        self.head = _ImuStream(head_serial, directory, head_frame, head_uid)
-        self.chest = _ImuStream(chest_serial, directory, chest_frame, chest_uid)
-        self.topics = [{"topic": topic, "format": "data/json"}]
-        self.message_type = String
-        self.publisher = node.create_publisher(String, topic, qos_profile_sensor_data)
+    def __init__(self, namespace, ros2):
+        self.ros2 = ros2
+        self.directory = Path(os.getenv("HELIOS_ORBBEC_SDK_DIR", "/opt/orbbec-sdk"))
+        self.configuration_error = None
+        try:
+            head_serial = camera_identifier("HELIOS_ORBBEC_HEAD_IMU_SERIAL")
+            chest_serial = camera_identifier("HELIOS_ORBBEC_IMU_SERIAL")
+            head_uid = camera_identifier("HELIOS_ORBBEC_HEAD_IMU_UID", "gmsl2-0")
+            chest_uid = camera_identifier("HELIOS_ORBBEC_CHEST_IMU_UID", "gmsl2-2")
+            if bool(head_serial) != bool(chest_serial):
+                raise ValueError("set both camera serial overrides or leave both empty")
+            if (head_serial or head_uid) == (chest_serial or chest_uid):
+                raise ValueError("head and chest IMU must use different cameras")
+        except ValueError as exc:
+            self.configuration_error = str(exc)
+            head_serial = chest_serial = head_uid = chest_uid = ""
+        self.head = _ImuStream(
+            head_serial, self.directory,
+            os.getenv("HELIOS_ORBBEC_HEAD_IMU_FRAME_ID", "helios_gemini_head_imu_frame"), head_uid)
+        self.chest = _ImuStream(
+            chest_serial, self.directory,
+            os.getenv("HELIOS_ORBBEC_IMU_FRAME_ID", "helios_gemini_imu_frame"), chest_uid)
+        self.topics = [{"topic": f"/{namespace}/{self.TOPIC_PATH}", "format": "data/json"}]
         self.lifecycle_lock = threading.Lock()
         self.publishing = False
-        self.shutdown = threading.Event()
-        self.thread = None
+        self.node = self.publisher = self.message_type = None
+        self.closed = False
 
     def get_tool(self):
         return tool(self.PREFIX, "sensor", self.DESCRIPTION,
@@ -188,16 +194,16 @@ class ImuSensorCard:
 
     def dispatch(self, action, args):
         if action == "start":
-            self.start()
-            return {"state": "running"}
+            return self.start_capture()
         if action == "stop":
-            self.stop()
+            with self.lifecycle_lock:
+                self.publishing = False
+                self.head.stop()
+                self.chest.stop()
+                if self.publisher is not None:
+                    self.publish_status()
             return {"state": "idle"}
         if action == "info":
-            # The canvas asks for an instance's topic before opening the data
-            # view. Resume capture if Core stopped the previous card.
-            if args.get("instance_id"):
-                self.start()
             return {**self.get_tool(), **self.payload()}
         if action in ("read", self.PREFIX):
             return self.payload()
@@ -222,34 +228,61 @@ class ImuSensorCard:
         msg.data = json.dumps(self.payload(), allow_nan=False)
         self.publisher.publish(msg)
 
-    def run(self):
-        while not self.shutdown.wait(1 / IMU_PUBLISH_HZ):
-            with self.lifecycle_lock:
-                if self.publishing:
-                    self.publish_status()
+    def publish_if_active(self):
+        with self.lifecycle_lock:
+            if self.publishing:
+                self.publish_status()
 
     def start(self):
+        pass  # Core starts camera capture with the card, not with the driver.
+
+    def create_publisher(self):
+        from rclpy.node import Node
+        from rclpy.qos import qos_profile_sensor_data
+        from std_msgs.msg import String
+
+        node = Node("helios_camera_imu", context=self.ros2.ctx_core, start_parameter_services=False)
+        try:
+            publisher = node.create_publisher(String, self.topics[0]["topic"], qos_profile_sensor_data)
+            node.create_timer(1 / IMU_PUBLISH_HZ, self.publish_if_active)
+            self.ros2.executor_core.add_node(node)
+        except Exception:
+            node.destroy_node()
+            raise
+        self.node, self.publisher, self.message_type = node, publisher, String
+
+    def start_capture(self):
         with self.lifecycle_lock:
-            self.head.start()
-            self.chest.start()
-            if not self.publishing:
+            if self.closed:
+                return {"state": "error", "message": "IMU driver is stopping"}
+            if self.configuration_error:
+                return {"state": "error", "message": self.configuration_error}
+            if not all((self.directory / file).is_file() for file in
+                       ("libOrbbecSDK.so.2.9.3", "OrbbecSDKConfig.xml")):
+                return {"state": "error", "message": "Orbbec SDK 2.9.3 is missing from the configured mount"}
+            if self.node is None:
+                self.create_publisher()
+            try:
+                self.head.start()
+                self.chest.start()
                 self.publishing = True
-                self.publish_status()
-            if self.thread is None:
-                self.thread = threading.Thread(target=self.run, name="imu-status", daemon=True)
-                self.thread.start()
+            except RuntimeError as exc:
+                self.publishing = False
+                self.head.stop()
+                self.chest.stop()
+                return {"state": "error", "message": str(exc)}
+            return {"state": "running"}
 
     def stop(self):
         with self.lifecycle_lock:
+            self.closed = True
             self.publishing = False
             self.head.stop()
             self.chest.stop()
-            self.publish_status()
-
-    def join(self):
-        self.shutdown.set()
-        if self.thread:
-            self.thread.join(timeout=5)
+            if self.node is not None:
+                self.ros2.executor_core.remove_node(self.node)
+                self.node.destroy_node()
+                self.node = self.publisher = self.message_type = None
         self.head.join()
         self.chest.join()
 
@@ -259,53 +292,3 @@ def camera_identifier(name, default=""):
     if value and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
         raise ValueError(f"invalid {name}")
     return value
-
-
-def main():
-    import rclpy
-    from rclpy.node import Node
-    from rclpy.signals import SignalHandlerOptions
-
-    logsafe.install()
-    head_serial = camera_identifier("HELIOS_ORBBEC_HEAD_IMU_SERIAL")
-    chest_serial = camera_identifier("HELIOS_ORBBEC_IMU_SERIAL")
-    head_uid = camera_identifier("HELIOS_ORBBEC_HEAD_IMU_UID", "gmsl2-0")
-    chest_uid = camera_identifier("HELIOS_ORBBEC_CHEST_IMU_UID", "gmsl2-2")
-    if bool(head_serial) != bool(chest_serial):
-        raise ValueError("set both camera serial overrides or leave both empty to select by GMSL2 link")
-    if (head_serial or head_uid) == (chest_serial or chest_uid):
-        raise ValueError("head and chest IMU must use different cameras")
-    directory = os.getenv("HELIOS_ORBBEC_SDK_DIR", "/opt/orbbec-sdk")
-    namespace = os.getenv("HELIOS_SENSOR_NAMESPACE", "rokae_helios")
-    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", namespace):
-        raise ValueError("invalid HELIOS_SENSOR_NAMESPACE")
-    port = int(os.getenv("HELIOS_IMU_MCP_PORT", str(DEFAULT_PORT)))
-
-    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
-    node = Node("helios_camera_imu", start_parameter_services=False)
-    card = ImuSensorCard(head_serial, chest_serial, directory, node, namespace,
-                         os.getenv("HELIOS_ORBBEC_HEAD_IMU_FRAME_ID", "helios_gemini_head_imu_frame"),
-                         os.getenv("HELIOS_ORBBEC_IMU_FRAME_ID", "helios_gemini_imu_frame"),
-                         head_uid=head_uid, chest_uid=chest_uid)
-    bundle = DriverBundle([card])
-    # BaseServer's context manager closes the listening socket via server_close().
-    with ThreadingHTTPServer(("127.0.0.1", port), make_handler(
-            lambda: bundle, DRIVER_NAME, DRIVER_ID)) as server:
-        def shutdown(_signal, _frame):
-            threading.Thread(target=server.shutdown, daemon=True).start()
-
-        signal.signal(signal.SIGTERM, shutdown)
-        signal.signal(signal.SIGINT, shutdown)
-        try:
-            bundle.start_all()
-            start_registration(port, {"name": DRIVER_NAME}, DRIVER_ID)
-            server.serve_forever()
-        finally:
-            bundle.stop_all()
-            card.join()
-            node.destroy_node()
-            rclpy.try_shutdown()
-
-
-if __name__ == "__main__":
-    main()

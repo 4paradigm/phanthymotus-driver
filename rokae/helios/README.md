@@ -1,12 +1,13 @@
 # ROKAE Helios-2.1 状态卡片
 
-通过现有 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，并按需读取上半身 RGB 相机。传感器卡可独立开始、停止，不提供运动、使能、模式切换或充放电控制。
+通过现有 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，并按需读取上半身 RGB 相机和头胸双路 IMU。传感器卡可独立开始、停止，不提供运动、使能、模式切换或充放电控制。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
 | `joints` | sensor | 关节骨架和逐轴状态，默认 10 Hz |
 | `battery` | sensor | 两块电池状态，默认 1 Hz |
 | `camera_rgb` | sensor，支持多实例 | 选择一路彩色相机，标准 JPEG / FPS 视图，默认 15 fps |
+| `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，合并为约 10 Hz 的 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
 
 ## 数据与单位
@@ -77,14 +78,31 @@
 
 底盘前后两台 S10 相机不在选择器中：底盘配置当前 `read_rgb=0`，没有已验证的 RGB 数据源。此 Driver 不启用底盘 RGB、不重载避障感知、不把深度/红外画面当作 RGB。详细来源、采集约束及未完成事项见 [CAMERA_INTERFACE.md](CAMERA_INTERFACE.md)。
 
-部署片段以只读方式绑定 `/dev`，但容器 cgroup 只放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）和 Tegra VI 采集通道（`capture-vi-channel`），深度、红外、元数据及其他视频节点一律拒绝打开。不再逐个映射 `/dev/video*`：开机时相机节点比 Docker 晚几秒出现，逐节点映射会让整个容器（含 joints/battery）启动失败。Tegra VI 的次设备号由设备树通道决定，重启后 videoN 编号变化也不变；代码启动时同时核对 sysfs 设备名称和设备号，两者都匹配才打开。若硬件或设备树改变导致设备号变化，更新部署规则与 `SOURCES` 再用 bot 镜像验证，不能放开为整个 81 主设备号或使用 privileged。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15，与 G1/Go2 采图帧率一致）；先丢帧再缩放编码，避免堆积历史帧。
+部署片段以只读方式绑定 `/dev`，容器 cgroup 放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）、Tegra VI 采集通道（`capture-vi-channel`）及 IMU 所需的四个节点（见下节）。开机时相机节点可能比 Docker 晚出现，通过目录挂载让关节及电池在此期间也能启动。Tegra VI 的次设备号由设备树通道决定，RGB 采集前同时核对 sysfs 设备名称和设备号。若硬件或设备树改变导致 RGB 设备号变化，更新部署规则与 `SOURCES` 后复测。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15），先丢帧再缩放编码，避免堆积历史帧。
+
+## 相机 IMU
+
+在主驱动 `ROKAE Helios-2.1 Driver` 中将 `imu` 拖入画布，启动项目并打开「查看数据流」。卡片从头部和胸部 Gemini 335Lg 各采一组数据，每颗默认 50 Hz，合并为约 10 Hz 的 `/rokae_helios/state/imu`（`data/json`）。
+
+| 字段 | 含义 |
+| --- | --- |
+| `head_accel_*_m_s2`、`chest_accel_*_m_s2` | 对应相机坐标系下的三轴加速度 |
+| `head_gyro_*_rad_s`、`chest_gyro_*_rad_s` | 对应相机坐标系下的三轴角速度 |
+| `head_orientation_*`、`chest_orientation_*` | 估算姿态四元数，顺序 XYZW |
+| `head_*`、`chest_*` 的 `state`、`frame_id`、`device_stamp_us`、`frame_count`、`age_ms`、`error` | 各路状态、坐标系、设备时间、帧计数、样本年龄和错误 |
+
+两颗相机独立采样和计时。加速度计修正横滚和俯仰，偏航以初始化航向为零点，可能逐渐漂移。初始化前四元数为空，一路停流或过期时清空该路测量值，无前缀字段继续对应胸部。
+
+默认按 GMSL2 链路 `gmsl2-0`（头部）和 `gmsl2-2`（胸部）选取相机。Orbbec SDK 需要访问两颗相机的 RGB 节点及深度节点和子设备，后两类的设备号为头部 81:41/43、胸部 81:29/31。卡片只开启加速度计和陀螺仪数据流。若要按序列号选择，需同时配置 `HELIOS_ORBBEC_HEAD_IMU_SERIAL` 和 `HELIOS_ORBBEC_IMU_SERIAL`。
+
+Orbbec SDK 2.9.3 由主机只读挂载，默认路径为 `/home/admin/OrbbecViewer_v2.9.3_202607160623_b7e38ef_linux_arm64`。如安装位置不同，用 `HELIOS_ORBBEC_SDK_HOST_DIR` 指向含 `libOrbbecSDK.so.2.9.3` 和 `OrbbecSDKConfig.xml` 的目录。默认目录缺失时 Docker 创建空挂载目录，`imu` 会在启动时报告 SDK 缺失，主驱动的其他卡仍可使用。
 
 ## 本地验证
 
 仓库根目录安装本 Driver 的 requirements 及 pytest 后执行：
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_camera.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_camera.py tests/test_helios_dual_imu.py
 python scripts/check_service_yml.py rokae/helios
 ```
 

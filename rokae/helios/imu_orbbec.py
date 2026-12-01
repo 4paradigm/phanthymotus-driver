@@ -10,7 +10,7 @@ import time
 
 from common import logsafe
 
-from .orientation import OrientationFilter
+from .imu_orientation import OrientationFilter
 
 
 IMU_HZ = 50
