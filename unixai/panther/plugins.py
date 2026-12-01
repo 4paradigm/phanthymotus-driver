@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from common.camera_info import build as build_camera_info
-from contracts import ARM_JOINT_FIELDS, odom_interface
+from contracts import ARM_JOINT_FIELDS, ARM_MAX_SPEED_DEG_S, odom_interface
 from panther_media import ENCODE_TIMEOUT_S, MAX_DURATION_S
 
 
@@ -433,7 +433,7 @@ def build_plugins(config, namespace, device):
                                "maximum": enabled["arm_control"]["max_duration_s"],
                                "description": (
                                    f"[1, {enabled['arm_control']['max_duration_s']:g}] s; lengthened if any joint "
-                                   f"would exceed {enabled['arm_control'].get('max_speed_deg_s', 45.0):g} deg/s")},
+                                   f"would exceed {enabled['arm_control'].get('max_speed_deg_s', ARM_MAX_SPEED_DEG_S):g} deg/s")},
             },
             {"move": {"params": ["side", *shared_joint_fields, "duration_s"],
                       "description": "Move one arm, or both arms as a mirrored 8-axis pose"},

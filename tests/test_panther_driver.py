@@ -359,7 +359,12 @@ class PantherDriverTest(unittest.TestCase):
             (DRIVER / "resource" / "panther.urdf").read_text()
         )
 
-        def arm(arguments, max_speed=45.0):
+        ceiling = contracts.ARM_MAX_SPEED_DEG_S
+        self.assertEqual(ceiling, 30.0)
+        self.assertEqual(yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+                         ["plugins"]["arm_control"]["max_speed_deg_s"], ceiling)
+
+        def arm(arguments, max_speed=ceiling):
             device = object.__new__(device_module.PantherDevice)
             device._cfg = {"plugins": {"arm_control": {
                 "max_duration_s": 20.0, "min_duration_s": 1.0,
@@ -379,7 +384,7 @@ class PantherDriverTest(unittest.TestCase):
         lower, upper = (math.degrees(v) for v in vendor_limits["joint_la3"])
         # A full-range elbow move in 1 s would be ~320 deg/s; it is stretched.
         fast = arm({"action": "move", "side": "left", "elbow_rot": upper, "duration_s": 1.0})
-        self.assertAlmostEqual(fast["duration_s"], upper / 45.0)
+        self.assertAlmostEqual(fast["duration_s"], upper / ceiling)
         self.assertEqual(fast["requested_duration_s"], 1.0)
         # A slow enough request is kept as given.
         slow = arm({"action": "move", "side": "left", "elbow_rot": 20.0, "duration_s": 2.0})
@@ -830,6 +835,86 @@ class PantherDriverTest(unittest.TestCase):
             clock.return_value = 11.3
             device._on_laser_topic("front-3", front)
             self.assertEqual(seen[-1], ("front-3", front))
+
+    def test_front_lidar_fallback_points_are_moved_into_base_link(self):
+        front = "/lidar_front/scan"
+        config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+        laser = config["plugins"]["laser_scan"]
+        urdf = (DRIVER / "resource" / "panther.urdf").read_text(encoding="utf-8")
+        mounts = contracts.parse_laser_mounts(urdf, laser["topics"], laser["mounts"])
+        # The vendor URDF places the front scanner 0.2033 m ahead of and 0.2785 m above base_link.
+        (x, y, z), rpy = mounts[front]
+        self.assertAlmostEqual(x, 0.203334705811051)
+        self.assertAlmostEqual(z, 0.2785)
+        self.assertEqual(rpy, (0.0, 0.0, 0.0))
+        self.assertNotIn("/scan", mounts)
+
+        def scan():
+            return SimpleNamespace(angle_min=0.0, angle_increment=math.pi / 2, range_min=0.1,
+                                   range_max=10.0, ranges=[2.0, float("inf"), 3.0])
+
+        def points(raw):
+            return [tuple(round(v, 4) for v in p) for p in struct.iter_unpack("<fff", raw)]
+
+        # A point 2 m straight ahead of the sensor is 2.2033 m ahead of the body.
+        self.assertEqual(points(device_module.project_laser_scan(scan())), [(2.0, 0.0, 0.0), (-3.0, 0.0, 0.0)])
+        self.assertEqual(points(device_module.project_laser_scan(scan(), mounts[front])),
+                         [(2.2033, 0.0, 0.2785), (-2.7967, 0.0, 0.2785)])
+
+        # Rotation is checked against a hand-computed pose: yaw +90 deg at (1, 2, 3)
+        # sends the sensor-frame point (1, 0, 0) to (1, 3, 3).
+        turned = ((1.0, 2.0, 3.0), (0.0, 0.0, math.pi / 2))
+        one = SimpleNamespace(angle_min=0.0, angle_increment=1.0, range_min=0.1, range_max=10.0, ranges=[1.0])
+        self.assertEqual(points(device_module.project_laser_scan(one, turned)), [(1.0, 3.0, 3.0)])
+
+        # Through the device: only the fallback topic is re-framed, and the capture time is kept.
+        device = object.__new__(device_module.PantherDevice)
+        device._lock = threading.RLock()
+        device._cache = {}
+        device._last_card_publish = {}
+        device._laser_mounts = mounts
+        device._laser_cloud_type = SimpleNamespace
+        device._laser_cloud_fields = object()
+        device._laser_cloud_pub = SimpleNamespace(publish=lambda cloud: published.append(cloud))
+        device._bridge = SimpleNamespace(publish=lambda card, payload: bridged.append(payload))
+        published, bridged = [], []
+        stamp = object()
+        header = SimpleNamespace(frame_id="link_front_radar", stamp=stamp)
+        message = SimpleNamespace(header=header, **{k: v for k, v in vars(scan()).items()})
+
+        device._laser_source = front
+        with patch.object(device_module.time, "monotonic", return_value=100.0):
+            device._on_laser(message)
+        self.assertEqual(points(bridged[-1]), [(2.2033, 0.0, 0.2785), (-2.7967, 0.0, 0.2785)])
+        self.assertEqual(published[-1].header.frame_id, "base_link")
+        self.assertIs(published[-1].header.stamp, stamp)
+        self.assertEqual(header.frame_id, "link_front_radar")
+
+        device._laser_source = "/scan"
+        with patch.object(device_module.time, "monotonic", return_value=101.0):
+            device._on_laser(message)
+        self.assertEqual(points(bridged[-1]), [(2.0, 0.0, 0.0), (-3.0, 0.0, 0.0)])
+        self.assertIs(published[-1].header, header)
+
+    def test_laser_mounts_reject_anything_but_a_fixed_body_mount(self):
+        front = "/lidar_front/scan"
+        urdf = (DRIVER / "resource" / "panther.urdf").read_text(encoding="utf-8")
+        topics = ("/scan", front)
+        self.assertEqual(contracts.parse_laser_mounts(urdf, topics, None), {})
+        with self.assertRaisesRegex(ValueError, "not subscribed"):
+            contracts.parse_laser_mounts(urdf, topics, {"/other_scan": "joint_front_lidar"})
+        with self.assertRaisesRegex(ValueError, "not in the model"):
+            contracts.parse_laser_mounts(urdf, topics, {front: "joint_missing"})
+        with self.assertRaisesRegex(ValueError, "must be fixed"):
+            contracts.parse_laser_mounts(urdf, topics, {front: "joint_la0"})
+        with self.assertRaisesRegex(ValueError, "attached to base_link"):
+            contracts.parse_fixed_mount(
+                '<robot><joint name="m" type="fixed"><parent link="arm"/><child link="s"/></joint></robot>',
+                "m", "base_link")
+        with self.assertRaisesRegex(ValueError, "invalid xyz"):
+            contracts.parse_fixed_mount(
+                '<robot><joint name="m" type="fixed"><origin xyz="0 nan 0"/><parent link="base_link"/>'
+                '<child link="s"/></joint></robot>', "m", "base_link")
 
     def test_every_configured_lidar_topic_is_subscribed_through_the_preference_path(self):
         config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))

@@ -17,6 +17,9 @@ plugins:
     enabled: true
     # Prefer the robot's fused scan; also support units with only a front scanner.
     topics: ["/scan", "/lidar_front/scan"]
+    # The front scanner reports in its own frame; its fixed joint in the bundled
+    # URDF places the points in base_link. Topics not listed here stay unchanged.
+    mounts: {"/lidar_front/scan": joint_front_lidar}
 
   camera:
     workspace: "/home/unix_ai/orbbec_ws"
@@ -104,7 +107,7 @@ plugins:
     speed_deg_s: 20.0
     # Hard ceiling on the fastest joint of any move; a shorter duration_s is
     # lengthened to respect it.
-    max_speed_deg_s: 45.0
+    max_speed_deg_s: 30.0
     # Only implicit hold targets may absorb this much encoder/zero-point noise;
     # explicit user targets remain strictly bounded by the vendor URDF.
     hold_limit_tolerance_deg: 0.5

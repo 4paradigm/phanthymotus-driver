@@ -11,6 +11,8 @@ from common.odom import build_interface
 
 ODOM_RATE_HZ = 10.0
 ODOM_MAX_MEASUREMENT_DELAY_MS = 200
+# Fastest arm joint speed when config.yaml does not set arm_control.max_speed_deg_s.
+ARM_MAX_SPEED_DEG_S = 30.0
 
 
 def odom_interface(topic: str) -> dict:
@@ -160,6 +162,46 @@ def intersect_joint_limits(
             raise ValueError(f"vendor and live URDF limits do not overlap for {name}")
         bounded[name] = (lower, upper)
     return bounded
+
+
+def parse_fixed_mount(urdf: str, joint_name: str, parent: str) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """Return ((x, y, z), (roll, pitch, yaw)) of a fixed joint under ``parent``.
+
+    A sensor mount used to move scan points into the body frame must be a rigid
+    transform; anything else is rejected instead of being treated as identity.
+    """
+    root = ET.fromstring(urdf)
+    for joint in root.findall("joint"):
+        if joint.get("name") != joint_name:
+            continue
+        link = joint.find("parent")
+        if joint.get("type") != "fixed":
+            raise ValueError(f"mount joint {joint_name} must be fixed")
+        if link is None or link.get("link") != parent:
+            raise ValueError(f"mount joint {joint_name} must be attached to {parent}")
+        origin = joint.find("origin")
+        values = []
+        for key in ("xyz", "rpy"):
+            raw = origin.get(key, "0 0 0") if origin is not None else "0 0 0"
+            parts = tuple(float(v) for v in raw.split())
+            if len(parts) != 3 or not all(math.isfinite(v) for v in parts):
+                raise ValueError(f"mount joint {joint_name} has an invalid {key}")
+            values.append(parts)
+        return values[0], values[1]
+    raise ValueError(f"mount joint {joint_name} is not in the model")
+
+
+def parse_laser_mounts(urdf: str, topics, mounts) -> dict:
+    """Map scan topics to the fixed ``base_link`` mount of their sensor.
+
+    ``mounts`` names a joint per topic. A topic that is not subscribed would
+    silently never apply its mount, so it is rejected up front.
+    """
+    mounts = mounts or {}
+    unknown = sorted(set(mounts) - set(topics))
+    if unknown:
+        raise ValueError(f"laser_scan.mounts lists topics that are not subscribed: {unknown}")
+    return {topic: parse_fixed_mount(urdf, joint, "base_link") for topic, joint in mounts.items()}
 
 
 def parse_joint_indices(urdf: str) -> dict[str, int]:

@@ -315,8 +315,14 @@ instead of failing the card lifecycle.
 `robot_state` contains compact readiness, controller, diagnostic, and hardware
 summaries. Battery measurements use the separate `battery` card; gripper and
 lifting feedback are available from their actuator cards. `laser_scan`
-projects valid returns from `/scan` to XYZ in the scan frame, with Z set to
-zero. The card publishes `sensor/pointcloud` at up to 5 Hz on
+projects valid returns to XYZ with Z set to zero. `laser_scan.topics` lists the
+scan sources in preference order: `/scan` first, then the front lidar when the
+merger publishes nothing. `/scan` points stay in the scan frame. A topic listed
+under `laser_scan.mounts` reports in its own sensor frame, so its fixed joint in
+the bundled URDF (`joint_front_lidar`, a fixed child of `base_link`) moves the
+points into `base_link` and the ROS `PointCloud2` is published with that frame
+and the original scan timestamp. The mount comes from the vendor URDF, not from a
+live transform lookup. The card publishes `sensor/pointcloud` at up to 5 Hz on
 `/<namespace>/panther/laser_scan/pointcloud`, keeping the binary stream separate
 from the legacy JSON topic. ROS consumers on
 the body domain can subscribe to `/<namespace>/panther/laser_scan/points`
@@ -419,7 +425,7 @@ checked against the vendor/live limit intersection before an action is queued.
 a separate per-command angle cap. When `duration_s` is omitted, the driver
 estimates duration from the largest joint displacement at the configured
 `speed_deg_s` (20°/s by default), within the configured duration bounds.
-Every move is also held to `max_speed_deg_s` (45°/s by default) on its fastest
+Every move is also held to `max_speed_deg_s` (30°/s by default) on its fastest
 joint: a shorter `duration_s` is lengthened, and the result carries
 `requested_duration_s`. A move that would need more than `max_duration_s` at
 that speed is rejected; split it.

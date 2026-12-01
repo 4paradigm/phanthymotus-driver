@@ -22,6 +22,7 @@ from uuid import uuid4
 
 from contracts import (
     ARM_JOINT_FIELDS,
+    ARM_MAX_SPEED_DEG_S,
     ARM_MIRROR_SIGNS,
     HEAD_JOINTS,
     LEFT_ARM_JOINTS,
@@ -38,6 +39,7 @@ from contracts import (
     json_float,
     odom_interface,
     parse_joint_indices,
+    parse_laser_mounts,
     parse_joint_limits,
     populate_switch_request,
     validate_drive,
@@ -108,20 +110,46 @@ def _message_dict(value):
     return str(value)
 
 
-def project_laser_scan(msg) -> bytes:
-    """Pack valid lidar returns as XYZ float32 in the scan frame."""
+def _mount_rotation(rpy) -> tuple:
+    """Rotation matrix for URDF fixed-axis roll, pitch, yaw (R = Rz * Ry * Rx)."""
+    roll, pitch, yaw = rpy
+    cr, sr, cp, sp, cy, sy = (math.cos(roll), math.sin(roll), math.cos(pitch),
+                              math.sin(pitch), math.cos(yaw), math.sin(yaw))
+    return ((cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr),
+            (sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr),
+            (-sp, cp * sr, cp * cr))
+
+
+def project_laser_scan(msg, mount=None) -> bytes:
+    """Pack valid lidar returns as XYZ float32.
+
+    Points are in the scan frame, or in the body frame when ``mount`` holds the
+    sensor's fixed ``(xyz, rpy)`` pose relative to it.
+    """
     if not all(math.isfinite(v) for v in (msg.angle_min, msg.angle_increment)):
         raise ValueError("LaserScan angles must be finite")
+    if mount is not None:
+        (tx, ty, tz), rotation = mount[0], _mount_rotation(mount[1])
     points = bytearray()
     for i, distance in enumerate(msg.ranges):
         if not math.isfinite(distance) or not msg.range_min <= distance <= msg.range_max:
             continue
         angle = msg.angle_min + i * msg.angle_increment
-        points.extend(struct.pack("<fff", distance * math.cos(angle), distance * math.sin(angle), 0.0))
+        x, y, z = distance * math.cos(angle), distance * math.sin(angle), 0.0
+        if mount is not None:
+            x, y, z = (rotation[0][0] * x + rotation[0][1] * y + rotation[0][2] * z + tx,
+                       rotation[1][0] * x + rotation[1][1] * y + rotation[1][2] * z + ty,
+                       rotation[2][0] * x + rotation[2][1] * y + rotation[2][2] * z + tz)
+        points.extend(struct.pack("<fff", x, y, z))
     return bytes(points)
 
 
 class PantherDevice:
+    # Defaults for a device that has not subscribed to scans yet; __init__ sets
+    # the real per-instance values and nothing mutates these.
+    _laser_source = None
+    _laser_mounts: dict = {}
+
     def __init__(self, config: dict, namespace: str, executor):
         import rclpy
         from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
@@ -155,6 +183,10 @@ class PantherDevice:
         self._laser_source = None
         self._laser_seen = {}
         self._model_urdf = MODEL_PATH.read_text(encoding="utf-8")
+        # A scan topic listed under `mounts` reports in its own sensor frame;
+        # its fixed joint in the bundled URDF moves the points into base_link.
+        self._laser_mounts = parse_laser_mounts(
+            self._model_urdf, self._laser_topics, laser.get("mounts"))
         self._model_joint_limits = parse_joint_limits(self._model_urdf)
         self._urdf = ""
         self._joint_limits: dict[str, tuple[float, float]] = {}
@@ -529,9 +561,15 @@ class PantherDevice:
                 return
             self._last_card_publish["laser_scan"] = now
 
-        points = project_laser_scan(msg)
+        mount = self._laser_mounts.get(self._laser_source)
+        points = project_laser_scan(msg, mount)
         cloud = self._laser_cloud_type()
         cloud.header = msg.header
+        if mount is not None:
+            # Same capture time, but the points now live in the body frame.
+            cloud.header = type(msg.header)()
+            cloud.header.stamp = msg.header.stamp
+            cloud.header.frame_id = "base_link"
         cloud.height = 1
         cloud.width = len(points) // XYZ_POINT_STEP
         cloud.fields = self._laser_cloud_fields
@@ -1390,7 +1428,7 @@ class PantherDevice:
                 raise ValueError(f"duration_s must be in [1.0, {max_duration}]")
         # No per-command angle cap any more, so the joint speed is bounded here:
         # a short duration_s is stretched until the largest joint stays within it.
-        max_speed = finite_number(cfg.get("max_speed_deg_s", 45.0), "max_speed_deg_s")
+        max_speed = finite_number(cfg.get("max_speed_deg_s", ARM_MAX_SPEED_DEG_S), "max_speed_deg_s")
         if max_speed <= 0:
             raise ValueError("max_speed_deg_s must be positive")
         duration = max(duration, distance / math.radians(max_speed))
