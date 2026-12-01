@@ -2886,7 +2886,7 @@ class LocoPlugin:
     停止时下发零速；ROS 侧经 AimRT ros2 后端的 RosMsgWrapper 话题送达 MDU。
 
     - 有平移时 duration 必填（≤60 s）。到时减速到零后回报 completed。
-    - 原地转动按 axis_z 相对角度闭环控制，里程计确认停稳后完成。下一次原地转动从停稳朝向起算。
+    - 原地转动按 yaw_z 相对角度闭环控制，里程计确认停稳后完成。下一次原地转动从停稳朝向起算。
     - 平移 move 可直接接管，旧任务 cancelled(superseded)。
     - stop_move / stop / interrupt hook：减速到零后结束，旧任务 cancelled。
     - 速度按 ACCEL/DECEL 斜坡变化（厂商要求大幅变化分步过渡）。
@@ -2910,7 +2910,7 @@ class LocoPlugin:
     MONITOR_STALE_S = 1.5         # wall-clock since the last good reading, checked every frame
     BLOCK_STOP_TIMEOUT_S = 3.0
     AXES = ("forward", "lateral", "angular")
-    CANVAS_AXES = {"forward": "axis_x", "lateral": "axis_y", "angular": "axis_z"}
+    CANVAS_AXES = {"forward": "axis_x", "lateral": "axis_y", "angular": "yaw_z"}
 
     def __init__(self, nodes):
         self.nodes = nodes
@@ -2927,7 +2927,7 @@ class LocoPlugin:
     def get_tool(self):
         lim = self.CARD_LIMITS
         schema = action_schema(
-            {"move": (["axis_x", "axis_y", "axis_z", "duration"],
+            {"move": (["axis_x", "axis_y", "yaw_z", "duration"],
                       "沿机身 X/Y 轴平移，绕 Z 轴转向。原地转动按目标角度执行并等待停稳"),
              "stop_move": ([], "减速停下并取消当前行走任务"),
              "stop": ([], "减速停下并结束当前行走"),
@@ -2937,7 +2937,7 @@ class LocoPlugin:
                            "maximum": lim["forward"][1], "description": "沿机身 X 轴的速度（m/s），正值前进，负值后退"},
                 "axis_y": {"title": "axis Y", "type": "number", "default": 0.0, "minimum": lim["lateral"][0],
                            "maximum": lim["lateral"][1], "description": "沿机身 Y 轴的速度（m/s），正值左移，负值右移"},
-                "axis_z": {"title": "axis Z", "type": "number", "default": 0.0, "minimum": -180, "maximum": 180,
+                "yaw_z": {"title": "Yaw（绕 Z 轴）", "type": "number", "default": 0.0, "minimum": -180, "maximum": 180,
                            "description": "绕机身 Z 轴转向，正值左转。原地时为相对转角（±180°），有平移时为角速度（±45°/s）"},
                 "duration": {"type": "number", "exclusiveMinimum": 0, "maximum": self.MAX_DURATION_S,
                              "description": "有平移时必填，单位秒；原地转角由里程计控制，可省略"},
@@ -2948,7 +2948,7 @@ class LocoPlugin:
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_move"},
                              "on_interrupt_all": {"action": "stop_move"}}
         return tool("loco", "actuator",
-                    "双足行走：沿 X/Y 轴前后、左右平移。原地转动时 axis_z 是目标角度，等完成后再转下一次；有平移时 axis_z 是角速度，"
+                    "双足行走：沿 X/Y 轴前后、左右平移。原地转动时 yaw_z 是目标角度，等完成后再转下一次；有平移时 yaw_z 是角速度，"
                     "按 duration 秒执行。需先进入 MOTION", schema)
 
     def start(self):
@@ -3022,9 +3022,9 @@ class LocoPlugin:
     def _busy(self):
         return _rejected("BUSY", f"{self._blocked} 进行中，暂不接受行走", "等待姿态切换完成后重试")
 
-    @classmethod
-    def _display_axes(cls, values, use_xyz):
-        return {cls.CANVAS_AXES[k]: v for k, v in values.items()} if use_xyz else dict(values)
+    @staticmethod
+    def _display_axes(values, names):
+        return {names.get(axis, axis): value for axis, value in values.items()}
 
     def _require_velocity_subscriber(self):
         publisher = self.nodes.locomotion_pub
@@ -3034,17 +3034,26 @@ class LocoPlugin:
             raise RuntimeError(f"速度话题 {publisher.topic_name} 当前匹配的 DDS 订阅者为 0")
 
     def _move(self, args):
-        use_xyz = any(name in args for name in self.CANVAS_AXES.values())
+        # Echo the input vocabulary in acceptance, status, limits and completion.
+        if "axis_z" in args and "yaw_z" not in args:
+            names = {**self.CANVAS_AXES, "angular": "axis_z"}
+        elif any(name in args for name in self.CANVAS_AXES.values()):
+            names = self.CANVAS_AXES
+        else:
+            names = {}
         target = {}
         try:
-            for axis, name in self.CANVAS_AXES.items():
+            for axis in self.AXES:
+                name = names.get(axis, axis)
                 value = float(args.get(name, args.get(axis, 0.0)) or 0.0)
-                if name in args and axis in args and float(args[axis] or 0.0) != value:
+                if name != axis and name in args and axis in args and float(args[axis] or 0.0) != value:
                     return _rejected("INVALID_ARG", f"{name} 与旧参数 {axis} 的值冲突")
                 target[axis] = value
+            if "yaw_z" in args and "axis_z" in args and float(args["axis_z"] or 0.0) != target["angular"]:
+                return _rejected("INVALID_ARG", "yaw_z 与旧参数 axis_z 的值冲突")
             duration = float(args["duration"]) if "duration" in args else None
         except (TypeError, ValueError):
-            return _rejected("INVALID_ARG", "axis_x/axis_y/axis_z/duration 必须是数字")
+            return _rejected("INVALID_ARG", "axis_x/axis_y/yaw_z/duration 必须是数字")
         if not all(math.isfinite(value) for value in target.values()):
             return _rejected("INVALID_ARG", "速度与角度必须是有限数")
         turning = target["forward"] == target["lateral"] == 0.0 and target["angular"] != 0.0
@@ -3070,9 +3079,9 @@ class LocoPlugin:
                     return _rejected("NOT_READY", "固件不允许向目标方向转动")
                 continue
             if not low <= target[axis] <= high:
-                name = self.CANVAS_AXES[axis] if use_xyz else axis
+                name = names.get(axis, axis)
                 return _rejected("INVALID_ARG", f"{name}={target[axis]:g} 超出 [{low:g}, {high:g}]",
-                                 limits=self._display_axes({k: list(v) for k, v in limits.items()}, use_xyz))
+                                 limits=self._display_axes({k: list(v) for k, v in limits.items()}, names))
         if not any(target.values()):
             return _rejected("INVALID_ARG", "三个速度都为 0", "停止请用 stop_move")
         rejected = _motion_gate(self.nodes.rpc, "loco")
@@ -3107,7 +3116,7 @@ class LocoPlugin:
                 turn = RelativeTurn(target["angular"], heading, limits["angular"], now)
                 command["angular"] = 0.0
             budget = self.MAX_DURATION_S if turning else duration
-            self._task = {"id": action_id, "target": command, "duration": duration, "turn": turn, "use_xyz": use_xyz,
+            self._task = {"id": action_id, "target": command, "duration": duration, "turn": turn, "axis_names": names,
                           "deadline": now + budget, "ending": None}
             if self._thread is None:
                 self._state_at = time.monotonic()    # the MOTION gate just read it
@@ -3119,7 +3128,7 @@ class LocoPlugin:
             result = (ending[1] if ending and ending[0] == "cancelled"
                       else {"reason": "superseded", "by": action_id})
             _notify_async(old["id"], "cancelled", result, "loco")
-        reply = {"state": "accepted", "action_id": action_id, "target": self._display_axes(target, use_xyz),
+        reply = {"state": "accepted", "action_id": action_id, "target": self._display_axes(target, names),
                  "superseded": old["id"] if old else None}
         if turning:
             reply.update(angle_deg=target["angular"], timeout_s=budget)
@@ -3223,7 +3232,7 @@ class LocoPlugin:
                                 task["ending"] = ending
                         elif now >= task["deadline"]:
                             task["ending"] = ("completed", {"duration": task["duration"],
-                                                            "target": self._display_axes(task["target"], task["use_xyz"])})
+                                                            "target": self._display_axes(task["target"], task["axis_names"])})
                             task["target"] = dict.fromkeys(self.AXES, 0.0)
                     target = task["target"] if task is not None else dict.fromkeys(self.AXES, 0.0)
                     self._ramp(target, dt)
@@ -3292,9 +3301,8 @@ class LocoPlugin:
             if task["turn"] is not None:
                 status["target"]["angular"] = task["turn"].angle
                 status.update(angle_deg=task["turn"].angle, measured_angle_deg=task["turn"].travel)
-            if task["use_xyz"]:
-                status["target"] = self._display_axes(status["target"], True)
-                status["velocity"] = self._display_axes(velocity, True)
+            status["target"] = self._display_axes(status["target"], task["axis_names"])
+            status["velocity"] = self._display_axes(velocity, task["axis_names"])
             return status
 
 

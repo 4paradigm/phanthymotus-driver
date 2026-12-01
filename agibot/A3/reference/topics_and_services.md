@@ -31,12 +31,13 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 In existing A3 canvases and skills, change the `loco` action from `walk`
 to `move`. The canvas uses body-frame inputs `axis_x` (forward positive)
 and `axis_y` (left positive) in m/s. With either translation input nonzero,
-`axis_z` is a yaw rate in degrees/s and duration is required. With both set to zero, `axis_z` is a
+`yaw_z` is a yaw rate in degrees/s and duration is required. With both set to zero, `yaw_z` is a
 signed relative angle in degrees (up to ±180°, positive left). An existing
 duration field is accepted for an in-place turn. Its completion follows
 odometry, with a 60 s timeout. Wait for completion before issuing the next
-relative turn. Saved calls using `forward`, `lateral` and `angular` continue
-to work. A move requires a matched ROS velocity subscriber. Losing the last
+relative turn. Saved calls using `axis_z` for yaw or the earlier
+`forward`, `lateral` and `angular` inputs continue to work.
+A move requires a matched ROS velocity subscriber. Losing the last
 match during a stream triggers a zero-frame attempt and a publish error.
 A subscriber count alone cannot confirm movement. Use `stop_move`
 to end a move early. The `mc_mode` card exposes `stand`, `lie_down` and

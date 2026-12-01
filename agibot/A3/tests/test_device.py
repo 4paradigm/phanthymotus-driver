@@ -1329,7 +1329,7 @@ class RpcDispatchTests(unittest.TestCase):
     def test_canvas_move_xyz_maps_to_robot_axes_and_reports_same_keys(self):
         bundle = DriverBundle(self.plugins)
         captured = self._capture_notifications()
-        axes = {"axis_x": 0.05, "axis_y": -0.05, "axis_z": 6}
+        axes = {"axis_x": 0.05, "axis_y": -0.05, "yaw_z": 6}
         move = bundle.dispatch("loco", {"action": "move", **axes, "duration": 0.35})
         self.assertEqual(move["target"], axes)
         self.assertEqual(bundle.dispatch("loco", {"action": "status"})["target"], axes)
@@ -1342,7 +1342,8 @@ class RpcDispatchTests(unittest.TestCase):
 
     def test_canvas_move_rejects_conflicting_axis_aliases_and_applies_limits(self):
         bundle = DriverBundle(self.plugins)
-        for name, old in (("axis_x", "forward"), ("axis_y", "lateral"), ("axis_z", "angular")):
+        for name, old in (("axis_x", "forward"), ("axis_y", "lateral"), ("yaw_z", "angular"),
+                          ("yaw_z", "axis_z"), ("axis_z", "angular")):
             with self.subTest(name=name):
                 reply = bundle.dispatch("loco", {"action": "move", name: 0.1, old: -0.1, "duration": 1})
                 self.assertEqual(reply["code"], "INVALID_ARG")
@@ -1351,6 +1352,21 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(reply["code"], "INVALID_ARG")
         self.assertEqual(reply["limits"]["axis_y"], [-0.3, 0.3])
         self.assertEqual(self.nodes.locomotion_pub.published, [])
+
+    def test_canvas_move_preserves_saved_axis_z_calls_and_accepts_equal_aliases(self):
+        bundle = DriverBundle(self.plugins)
+        captured = self._capture_notifications()
+        for rotation, expected_key in (({"axis_z": -6}, "axis_z"),
+                                       ({"axis_z": -6, "yaw_z": -6, "angular": -6}, "yaw_z")):
+            with self.subTest(rotation=rotation):
+                expected = {"axis_x": 0.05, "axis_y": 0, expected_key: -6}
+                result = bundle.dispatch("loco", {"action": "move", "axis_x": 0.05,
+                                                  "duration": 0.35, **rotation})
+                self.assertEqual(result["target"], expected)
+                self.assertEqual(bundle.dispatch("loco", {"action": "status"})["target"], expected)
+                self._wait_until(lambda: captured and captured[-1][0] == result["action_id"])
+                self.assertEqual(captured[-1][1], "completed")
+                self.assertEqual(captured[-1][2]["target"], expected)
 
     def test_canvas_move_requires_matched_velocity_subscriber_and_can_retry(self):
         bundle = DriverBundle(self.plugins)
@@ -1481,7 +1497,7 @@ class RpcDispatchTests(unittest.TestCase):
             feedback()
             for angle, expected_heading in ((45, 210), (45, 255), (-45, 210)):
                 start = yaw
-                reply = loco.dispatch("move", {"axis_z": angle, "duration": 1})
+                reply = loco.dispatch("move", {"yaw_z": angle, "duration": 1})
                 self.assertEqual(reply["angle_deg"], angle)
                 self.assertEqual(loco.dispatch("move", {"angular": angle})["code"], "BUSY")
                 loco._stream()
@@ -1541,9 +1557,9 @@ class RpcDispatchTests(unittest.TestCase):
         visible = [name for name in schema["properties"]["action"]["enum"] if name not in system_actions]
         self.assertEqual(visible, ["move", "stop_move", "status"])
         self.assertEqual(schema["x-action-params"]["move"]["params"],
-                         ["axis_x", "axis_y", "axis_z", "duration"])
-        self.assertTrue({"forward", "lateral", "angular"}.isdisjoint(schema["properties"]))
-        for name, title in (("axis_x", "axis X"), ("axis_y", "axis Y"), ("axis_z", "axis Z")):
+                         ["axis_x", "axis_y", "yaw_z", "duration"])
+        self.assertTrue({"forward", "lateral", "angular", "axis_z"}.isdisjoint(schema["properties"]))
+        for name, title in (("axis_x", "axis X"), ("axis_y", "axis Y"), ("yaw_z", "Yaw（绕 Z 轴）")):
             self.assertEqual(schema["properties"][name]["title"], title)
         self.assertNotIn("walk", schema["x-action-params"])
         self.assertEqual(schema["x-action-params"]["stop_move"]["params"], [])
