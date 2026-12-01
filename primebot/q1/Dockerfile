@@ -10,11 +10,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp && \
     rm -rf /var/lib/apt/lists/*
 WORKDIR /q1_ws
-ARG Q1_SDK_URL=https://github.com/PengYu0205/phanthymotus-driver/releases/download/q1-sdk-v1.1.8.0/q1-sdk.zip
-RUN curl -fsSL --retry 2 --connect-timeout 10 --max-time 600 "$Q1_SDK_URL" -o /tmp/q1-sdk.zip && \
-    echo "29d14627da375b30da308fc82c9fdd454e9393ab6b97ca8b51aa6229afffcae8  /tmp/q1-sdk.zip" | sha256sum -c - && \
-    python3 -m zipfile -e /tmp/q1-sdk.zip /tmp/q1-sdk && mkdir -p src && \
-    mv /tmp/q1-sdk/q1-sdk-v1.1.8.0/aimdk_msgs src/ && rm -rf /tmp/q1-sdk /tmp/q1-sdk.zip
+# The vendor message sources live in the official public SDK repository. Pin an
+# immutable commit instead of shipping or re-hosting a binary SDK archive.
+ARG Q1_SDK_REF=618d995d4362f981ab5945624f8be9343c2cb68b
+ARG Q1_SDK_URL=https://github.com/QyroTech/qyro-q1-sdk/archive/${Q1_SDK_REF}.tar.gz
+RUN curl -fsSL --retry 2 --connect-timeout 10 --max-time 600 "$Q1_SDK_URL" -o /tmp/q1-sdk.tar.gz && \
+    mkdir -p /tmp/q1-sdk && \
+    tar -xzf /tmp/q1-sdk.tar.gz -C /tmp/q1-sdk --strip-components=1 && \
+    echo "c857262ba7628577db3de7490837d790531dd6b10420ce2ad58458d551d4a66e  /tmp/q1-sdk/aimdk_msgs/interaction/srv/PlayEmotion.srv" | sha256sum -c - && \
+    echo "91e66ba438a162d08e94db94fcca018c78086bcc40642d2b9cd5edd3024ad4bc  /tmp/q1-sdk/aimdk_msgs/hal/msg/JointStateArray.msg" | sha256sum -c - && \
+    mkdir -p src && mv /tmp/q1-sdk/aimdk_msgs src/ && rm -rf /tmp/q1-sdk /tmp/q1-sdk.tar.gz
 RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select aimdk_msgs --event-handlers console_direct+ --cmake-args -DBUILD_TESTING=OFF && \
     rm -rf src build log
 
