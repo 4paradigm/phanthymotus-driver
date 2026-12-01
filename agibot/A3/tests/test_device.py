@@ -3141,6 +3141,30 @@ class MultiCameraTests(unittest.TestCase):
         finally:
             nodes._jazzy_relay = previous_relay
 
+    def test_service_yml_defaults_start_with_no_active_camera_streams(self):
+        """deploy/service.yml must not pre-activate camera streams before multi_camera start."""
+        from agibot.A3 import jazzy_relay
+        service = yaml.safe_load((DEVICE_DIR / "deploy" / "service.yml").read_text(encoding="utf-8"))
+        env_entries = service["agibot-a3"].get("environment", [])
+        service_env = dict(item.split("=", 1) for item in env_entries if "=" in item)
+        self.assertEqual(service_env.get("A3_RELAY_ACTIVE_STREAMS", ""), "")
+
+        control_file = Path(self._temp.name) / "a3-relay" / "active_streams"
+        control_file.parent.mkdir(parents=True, exist_ok=True)
+        control_file.write_text("head_left_fisheye\n", encoding="utf-8")
+        default_active = {item.strip() for item in service_env.get("A3_RELAY_ACTIVE_STREAMS", "").split(",")
+                          if item.strip()}
+        with patch.dict(os.environ, {
+            "A3_RELAY_ACTIVE_STREAMS": service_env.get("A3_RELAY_ACTIVE_STREAMS", ""),
+            "A3_RELAY_CONTROL_FILE": str(control_file),
+        }), patch.object(jazzy_relay, "_control_file", str(control_file)), \
+                patch.object(jazzy_relay, "_default_active", default_active):
+            device._ensure_relay_defaults()
+            self.assertEqual(control_file.read_text(encoding="utf-8"), "")
+            self.assertEqual(jazzy_relay._active_streams(), set())
+            control_file.unlink()
+            self.assertEqual(jazzy_relay._active_streams(), set())
+
     def test_relay_mode_reads_native_size_from_relay_file(self):
         nodes = self.card.nodes
         sizes_file = Path(self._temp.name) / "a3-relay" / "source_sizes.json"
