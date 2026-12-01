@@ -1,8 +1,8 @@
-"""G1 pose person-ID follower using official LocoClient. No translation.
-Input is poses/skeleton (sensor/pose2d); person_id is the pose track ID, not
-identity recognition. A changed track ID requires an explicit stop/start with
-the new ID. SmartMotion is queried for readiness only; its ongoing command
-safety monitor does not supervise direct SDK commands. Physical tests required.
+"""G1 automatic pose-position follower using official LocoClient.
+Connect poses/skeleton (sensor/pose2d). No preselected or locked person ID.
+Exactly one visible person must remain stable for 3 frames and .4 s before
+turning. No person, multiple people, position jumps or stale input pauses it.
+Direct SDK commands are not supervised by SmartMotion's ongoing monitor.
 """
 import math
 import time
@@ -20,10 +20,8 @@ def _convert_person(person, size):
     """Convert one person; raise ValueError only for this person."""
     if not isinstance(person, dict):
         raise ValueError("invalid_person")
+    # Position following does not require a tracker ID.
     person_id = person.get("id")
-    if (not isinstance(person_id, (int, str)) or isinstance(person_id, bool)
-            or person_id == ""):
-        raise ValueError("missing_person_id")
     points = person.get("keypoints")
     leg_center = None
     if isinstance(points, list) and len(points) >= 17:
@@ -79,25 +77,16 @@ def pose2d_to_follow_frame(payload, received_at):
         raise ValueError("invalid_pose2d")
     # 不能跳过坏的 person，否则多人画面可能被误判为单人。
     converted = [_convert_person(person, size) for person in persons]
-    ids = [person["id"] for person in converted]
-    if len(ids) != len(set(ids)):
-        raise ValueError("duplicate_person_id")
     return {"timestamp": received_at, "persons": converted}
 
 
-
-
-def person_key(value):
-    if isinstance(value, bool) or not isinstance(value, (int, str)) or not str(value).strip():
-        raise ValueError("person_id must be a nonempty pose person ID")
-    return str(value).strip()
 
 
 class FollowCard:
     def __init__(self, clock=time.monotonic):
         self.clock = clock
         self.enabled = False
-        self.target_id = None
+        self._previous_x = None
         self.last_frame = None
         self.last_motion = False
         self.reason = "idle"
@@ -105,11 +94,10 @@ class FollowCard:
         self._stable_last = None
         self._frames = 0
 
-    def start(self, person_id):
-        self.target_id = person_key(person_id)
+    def start(self):
         self.enabled = True
         self.last_frame = None
-        return self.pause("waiting_for_target")
+        return self.pause("waiting_for_person")
 
     def stop(self, reason="manual_stop"):
         self.enabled = False
@@ -121,7 +109,8 @@ class FollowCard:
         self._stable_since = None
         self._stable_last = None
         self._frames = 0
-        return {"command": "stop_move", "reason": reason, "target_id": self.target_id}
+        self._previous_x = None
+        return {"command": "stop_move", "reason": reason}
 
     def ingest(self, payload):
         if not self.enabled:
@@ -132,24 +121,27 @@ class FollowCard:
         if self.last_frame is not None and stamp <= self.last_frame:
             return self.pause("stale_pose")
         self.last_frame = stamp
-        try:
-            matches = [p for p in persons if person_key(p.get("id")) == self.target_id]
-        except (ValueError, AttributeError):
+        if len(persons) != 1:
+            return self.pause("no_person" if not persons else "multiple_persons")
+        if not isinstance(persons[0], dict):
             return self.pause("invalid_pose")
-        if len(matches) != 1:
-            return self.pause("target_lost" if not matches else "ambiguous_target")
-        position = matches[0].get("position")
+        position = persons[0].get("position")
         if (not isinstance(position, list) or not position
                 or not _finite_number(position[0]) or abs(position[0]) > 1):
             return self.pause("invalid_position")
         now = self.clock()
+        if self._previous_x is not None and abs(position[0]-self._previous_x) > .35:
+            self.pause("position_jump")
+            self._previous_x = position[0]
+            return {"command": "stop_move", "reason": self.reason}
+        self._previous_x = position[0]
         if self._stable_last is None or now-self._stable_last > .3:
             self._stable_since, self._frames = now, 0
         self._stable_last = now
         self._frames += 1
         if self._frames < 3 or now-self._stable_since < .4:
-            self.reason = "waiting_for_stable_target"
-            return {"command": "stop_move", "reason": self.reason, "target_id": self.target_id}
+            self.reason = "waiting_for_stable_person"
+            return {"command": "stop_move", "reason": self.reason}
         x = position[0]
         if abs(x) > .18:
             self.last_motion = True
@@ -157,10 +149,10 @@ class FollowCard:
             self.last_motion = False
         self.reason = "following" if self.last_motion else "centered"
         if not self.last_motion:
-            return {"command": "stop_move", "reason": self.reason, "target_id": self.target_id}
+            return {"command": "stop_move", "reason": self.reason}
         return {"command": "move", "vx": 0., "vy": 0.,
                 "vyaw": -max(-.2, min(.2, x*.4)), "duration": .25,
-                "reason": self.reason, "target_id": self.target_id}
+                "reason": self.reason}
 
     def tick(self, age_s):
         if self.enabled and age_s > .3:
@@ -200,15 +192,14 @@ class StationaryFollowPlugin:
     def get_tool(self):
         return {
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
-            "description": "G1 指定人物原地跟随：填写 pose person_id，连接 poses/skeleton，根据指定人物水平位置通过官方 LocoClient 原地转向；丢失暂停，不切换到其他 ID。",
+            "description": "G1 人体位置原地跟随：连接 pose 的 poses/skeleton，单人时根据人体水平位置通过官方 LocoClient 转向，无需预设人物 ID；无人、多人或断流时暂停。",
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
                     "action": {"type": "string", "enum": ["start", "stop", "info"]},
-                    "person_id": {"type": "string", "description": "pose 输出 persons 中的 id；必须明确指定"},
                     "input_topic": {"type": "string", "description": "pose /poses/skeleton 骨架话题（sensor/pose2d）"},
                 },
-                "x-action-params": {"start": {"params": ["person_id", "input_topic"]},
+                "x-action-params": {"start": {"params": ["input_topic"]},
                                     "stop": {"params": []}, "info": {"params": []}},
                 "x-resource": "base",
             },
@@ -235,10 +226,6 @@ class StationaryFollowPlugin:
 
     def dispatch(self, action, args):
         if action == "start":
-            try:
-                target_id = person_key(args.get("person_id"))
-            except ValueError as exc:
-                return {"state": "error", "error": str(exc)}
             raw_topic = args.get("input_topic")
             topic = raw_topic.strip() if isinstance(raw_topic, str) else ""
             if not topic:
@@ -278,7 +265,7 @@ class StationaryFollowPlugin:
                 self._topic = topic
                 self._last_received = None
                 self._last_source_stamp = None
-                self._last_decision = self._controller.start(target_id)
+                self._last_decision = self._controller.start()
                 self._shutdown.clear()
                 self._worker = threading.Thread(target=self._control_loop, daemon=True,
                                                 name="g1_stationary_follow")
@@ -290,7 +277,7 @@ class StationaryFollowPlugin:
         if action == "info":
             with self._lock:
                 return {"state": "running" if self._node is not None else "idle",
-                        "input": self._topic, "person_id": self._controller.target_id,
+                        "input": self._topic,
                         "topic_out": [{"topic": self._output, "format": "data/json"}],
                         "last_decision": dict(self._last_decision)}
         return None
