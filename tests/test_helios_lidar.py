@@ -1,7 +1,13 @@
 """Regression checks for the Helios lidar wire format and SDK lifecycle."""
 
 import asyncio
+import os
+import socket
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -13,9 +19,13 @@ def test_cloud_registration_without_sdk(monkeypatch, tmp_path):
     monkeypatch.setenv("HELIOS_LIDAR_SDK_PYTHON", str(tmp_path / "python"))
     plugin = lidar.HeliosLidar({}, "rokae_helios", None)
 
+    plugin.start()  # Other Helios cards can still start when this SDK is absent.
     status = plugin.dispatch("status", {})
 
+    assert status["state"] == "idle"
     assert not status["sdk_installed"]
+    with pytest.raises(ValueError, match="VMR SDK mounts"):
+        plugin.dispatch("start", {})
     assert status["preview_sources"] == []
     assert {source["available"] for source in status["sources"].values()} == {False}
     preview = [{"topic": "/rokae_helios/lidar/preview", "format": "sensor/pointcloud"}]
@@ -30,6 +40,76 @@ def test_cloud_registration_without_sdk(monkeypatch, tmp_path):
     for port in info["native_topics"]:
         assert port["topic"] in info["description"]
         assert port["message_type"] in info["description"]
+
+
+@pytest.fixture
+def lidar_with_ros(monkeypatch):
+    node_type = Mock(side_effect=lambda *args, **kwargs: Mock())
+    monkeypatch.setitem(sys.modules, "rclpy.node", SimpleNamespace(Node=node_type))
+    monkeypatch.setitem(sys.modules, "rclpy.qos", SimpleNamespace(
+        qos_profile_sensor_data=SimpleNamespace(reliability=1), QoSProfile=Mock()))
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", SimpleNamespace(PointCloud2=Mock(), PointField=Mock()))
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(UInt8MultiArray=Mock()))
+    executor = Mock()
+    client = Mock(installed=True)
+    client.snapshot.return_value = {}
+    plugin = lidar.HeliosLidar({}, "rokae_helios", SimpleNamespace(ctx_core=None, executor_core=executor), client)
+    return plugin, executor, client
+
+
+def test_card_stop_releases_sdk_and_publishers_and_start_recreates_them(lidar_with_ros):
+    plugin, executor, client = lidar_with_ros
+    plugin.start()  # Driver startup also serves native ROS subscribers.
+    started = plugin.dispatch("start", {})
+    assert started["state"] == "running" and started["sdk_installed"]
+    assert started["topic_out"] == plugin.get_tool()["topic_out"]
+    client.start.assert_called_once_with()
+    first = executor.add_node.call_args.args[0]
+    assert first.create_publisher.call_count == 3
+    old_tick = first.create_timer.call_args.args[1]
+
+    for _ in range(2):
+        assert plugin.dispatch("stop", {}) == {"state": "idle", "topic_out": started["topic_out"]}
+    client.stop.assert_called_once_with()
+    executor.remove_node.assert_called_once_with(first)
+    first.destroy_node.assert_called_once_with()
+    assert plugin.dispatch("status", {})["state"] == "idle"
+
+    assert plugin.dispatch("start", {})["state"] == "running"
+    second = executor.add_node.call_args.args[0]
+    assert second is not first and second.create_publisher.call_count == 3
+    assert client.start.call_args_list == [call(), call()]
+    # A queued timer from the stopped generation must not touch its destroyed publishers.
+    client.snapshot.reset_mock()
+    old_tick()
+    client.snapshot.assert_not_called()
+    second.create_timer.call_args.args[1]()
+    client.snapshot.assert_called_once_with()
+    plugin.stop()
+
+
+def test_stop_can_be_retried_after_worker_shutdown_failure(lidar_with_ros):
+    plugin, executor, client = lidar_with_ros
+    plugin.start()
+    client.stop.side_effect = [RuntimeError("worker still alive"), None]
+    with pytest.raises(RuntimeError, match="worker still alive"):
+        plugin.dispatch("stop", {})
+    executor.remove_node.assert_not_called()
+    assert plugin.dispatch("stop", {})["state"] == "idle"
+    executor.remove_node.assert_called_once()
+
+
+def test_failed_client_start_releases_ros_node_before_retry(lidar_with_ros):
+    plugin, executor, client = lidar_with_ros
+    client.start.side_effect = [RuntimeError("cannot launch worker"), None]
+    with pytest.raises(RuntimeError, match="cannot launch worker"):
+        plugin.dispatch("start", {})
+    first = executor.add_node.call_args.args[0]
+    first.destroy_node.assert_called_once_with()
+    executor.remove_node.assert_called_once_with(first)
+    assert plugin.dispatch("status", {})["state"] == "idle"
+    assert plugin.dispatch("start", {})["state"] == "running"
+    plugin.stop()
 
 
 def test_preview_sampling_and_timestamp_alignment():
@@ -72,22 +152,30 @@ def test_short_subscription_preserves_latest_complete_cloud(monkeypatch):
     reaped = []
 
     class Worker:
-        def __init__(self):
-            self.stdout = asyncio.StreamReader()
+        def __init__(self, sender):
+            self.sender = sender
 
         def kill(self):
-            self.stdout.feed_eof()
+            self.sender.close()
 
-        async def communicate(self):
+        async def wait(self):
             reaped.append(self)
 
     async def spawn(*args, **kwargs):
-        worker = Worker()
+        fd = int(args[-1])
+        assert kwargs["pass_fds"] == (fd,)
+        assert "stdout" not in kwargs and "stderr" not in kwargs
+        # Simulate inheriting the socket independently of the parent's reference.
+        borrowed = socket.socket(fileno=fd)
+        try:
+            worker = Worker(borrowed.dup())
+        finally:
+            borrowed.detach()
         started.append(worker)
         if len(started) == 1:
             packet = HEADER.pack(MAGIC, -4, 1, 1) + XYZ.pack(1, 2, 3)
             incomplete = HEADER.pack(MAGIC, -4, 2, 1) + b"\x00"
-            worker.stdout.feed_data(packet + incomplete)
+            worker.sender.sendall(packet + incomplete)
         else:
             clouds = client.snapshot()
             assert clouds[-4].stamp_ns == 1
@@ -104,3 +192,33 @@ def test_short_subscription_preserves_latest_complete_cloud(monkeypatch):
     assert len(started) == 2
     assert reaped == started
     assert client.snapshot() == {}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the SDK runs on Linux and inherits a POSIX fd")
+def test_worker_keeps_native_diagnostics_out_of_clouds(tmp_path):
+    (tmp_path / "py_client_common.py").write_text(
+        "class ClientConfig: pass\ndef init_client(config): return True\n"
+    )
+    (tmp_path / "point_cloud.py").write_text(
+        "import os\nfrom types import SimpleNamespace as Obj\n"
+        "def has_point_cloud_dev(): return True\n"
+        "def point_cloud_pub(callback):\n"
+        "    os.write(1, b'sdk stdout\\n')\n"
+        "    os.write(2, b'sdk stderr\\n')\n"
+        "    callback(Obj(location=-8, timestamp_ns=2, points=[Obj(x=4, y=5, z=6)]))\n"
+        "    os._exit(0)\n"
+    )
+    worker = Path(lidar.__file__).with_name("sdk_lidar_worker.py")
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(worker.parents[2]), str(tmp_path))))
+    receiver, sender = socket.socketpair()
+    with receiver, sender:
+        fd = sender.fileno()
+        process = subprocess.run(
+            [sys.executable, str(worker), "127.0.0.1", "9003", str(fd)],
+            env=env, pass_fds=(fd,), capture_output=True, check=True, timeout=10,
+        )
+        sender.close()
+        with receiver.makefile("rb") as frames:
+            assert frames.read() == HEADER.pack(MAGIC, -8, 2, 1) + XYZ.pack(4, 5, 6)
+    assert process.stdout == b"sdk stdout\n"
+    assert process.stderr == b"sdk stderr\n"

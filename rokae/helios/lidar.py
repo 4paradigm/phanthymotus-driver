@@ -2,10 +2,12 @@
 
 import asyncio
 import os
+import socket
 import struct
 import threading
 import time
 from array import array
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -87,6 +89,11 @@ class SdkLidarClient:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=7)
+            if self._thread.is_alive():
+                raise RuntimeError("Helios lidar SDK worker did not stop in time")
+            self._thread = None
+        with self._lock:
+            self._latest.clear()
 
     def snapshot(self):
         if self._stop.is_set():
@@ -96,32 +103,53 @@ class SdkLidarClient:
             return {source: cloud for source, cloud in self._latest.items()
                     if now - cloud.received_s <= STALE_S}
 
-    async def _run(self):
+    @asynccontextmanager
+    async def _worker_stream(self):
         worker = Path(__file__).with_name("sdk_lidar_worker.py")
-        env = dict(os.environ, PYTHONPATH=str(self._lib), PYTHONUNBUFFERED="1")
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(worker.parents[2]), str(self._lib))),
+                   PYTHONUNBUFFERED="1")
         env["LD_LIBRARY_PATH"] = os.pathsep.join(
             part for part in (str(self._lib), env.get("LD_LIBRARY_PATH")) if part)
+        receiver, sender = socket.socketpair()
+        with receiver, sender:
+            reader, writer = await asyncio.open_connection(sock=receiver)
+            try:
+                fd = sender.fileno()
+                process = await asyncio.create_subprocess_exec(
+                    str(self._python), "-P", str(worker), self._host, self._port, str(fd),
+                    env=env, pass_fds=(fd,),
+                )
+                sender.close()  # The worker owns the sending end for this subscription.
+                try:
+                    yield reader
+                finally:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                    await process.wait()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+    async def _run(self):
         loop = asyncio.get_running_loop()
         while not self._stop.is_set():
-            process = None
             failed = updated = False
             deadline = loop.time() + SDK_SUBSCRIPTION_WINDOW_S
             try:
-                process = await asyncio.create_subprocess_exec(
-                    str(self._python), "-P", str(worker), self._host, self._port,
-                    env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-                )
-                while not self._stop.is_set():
-                    # A fresh SDK subscription starts near the newest published frame.
-                    remaining = max(0.0, deadline - loop.time())
-                    source, cloud = await asyncio.wait_for(read_cloud(process.stdout), remaining)
-                    with self._lock:
-                        previous = self._latest.get(source)
-                        if (previous is None or cloud.stamp_ns > previous.stamp_ns
-                                or (cloud.stamp_ns != previous.stamp_ns
-                                    and cloud.received_s - previous.received_s > STALE_S)):
-                            self._latest[source] = cloud
-                            updated = True
+                async with self._worker_stream() as stream:
+                    while not self._stop.is_set():
+                        # A fresh SDK subscription starts near the newest published frame.
+                        remaining = max(0.0, deadline - loop.time())
+                        source, cloud = await asyncio.wait_for(read_cloud(stream), remaining)
+                        with self._lock:
+                            previous = self._latest.get(source)
+                            if (previous is None or cloud.stamp_ns > previous.stamp_ns
+                                    or (cloud.stamp_ns != previous.stamp_ns
+                                        and cloud.received_s - previous.received_s > STALE_S)):
+                                self._latest[source] = cloud
+                                updated = True
             except asyncio.TimeoutError:
                 # Keep recent clouds across normal rotations for the dual preview.
                 pass
@@ -131,22 +159,17 @@ class SdkLidarClient:
                 if failed or self._stop.is_set():
                     with self._lock:
                         self._latest.clear()
-                if process is not None:
-                    try:
-                        process.kill()
-                    except ProcessLookupError:
-                        pass
-                    # Drain the pipe so asyncio can close its subprocess transport.
-                    await process.communicate()
             if not self._stop.is_set() and (failed or not updated):
                 await asyncio.sleep(1)
 
 
 class HeliosLidar:
     NAME = "lidar_cloud"
+    PREFIX = NAME
 
     def __init__(self, config, namespace, ros2, client=None):
         self._ros2 = ros2
+        self._lifecycle_lock = threading.RLock()
         self._node = None
         self._client = client if client is not None else SdkLidarClient(config)
         self._namespace = namespace
@@ -156,7 +179,6 @@ class HeliosLidar:
             source: f"/{namespace}/lidar/{name}/points"
             for source, name in SOURCES.items()
         }
-        self._last_sent = {}
 
     def get_tool(self):
         return tool(
@@ -166,13 +188,28 @@ class HeliosLidar:
         )
 
     def start(self):
+        with self._lifecycle_lock:
+            if self._node is not None or not self._client.installed:
+                return
+            node = self._create_node()
+            try:
+                self._ros2.executor_core.add_node(node)
+            except Exception:
+                node.destroy_node()
+                raise
+            self._node = node
+            try:
+                self._client.start()
+            except Exception:
+                self.stop()
+                raise
+
+    def _create_node(self):
         from rclpy.node import Node
         from rclpy.qos import qos_profile_sensor_data, QoSProfile
         from sensor_msgs.msg import PointCloud2, PointField
         from std_msgs.msg import UInt8MultiArray
 
-        if self._node is not None:
-            return
         qos = QoSProfile(depth=1, reliability=qos_profile_sensor_data.reliability)
         fields = [PointField(name=axis, offset=offset, datatype=PointField.FLOAT32, count=1)
                   for axis, offset in zip("xyz", (0, 4, 8))]
@@ -181,13 +218,14 @@ class HeliosLidar:
             preview = node.create_publisher(UInt8MultiArray, self._preview["topic"], qos)
             native = {source: node.create_publisher(PointCloud2, topic, qos)
                       for source, topic in self._native_topics.items()}
+            last_sent = {}
             displayed = ()
 
             def publish():
                 nonlocal displayed
                 clouds = self._client.snapshot()
                 for source, cloud in clouds.items():
-                    if self._last_sent.get(source) == cloud.stamp_ns:
+                    if last_sent.get(source) == cloud.stamp_ns:
                         continue
                     msg = PointCloud2(height=1, width=cloud.count, fields=fields, is_dense=True,
                                       point_step=XYZ.size, row_step=len(cloud.xyz))
@@ -195,7 +233,7 @@ class HeliosLidar:
                     msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(cloud.stamp_ns, 1_000_000_000)
                     msg.data = array("B", cloud.xyz)
                     native[source].publish(msg)
-                    self._last_sent[source] = cloud.stamp_ns
+                    last_sent[source] = cloud.stamp_ns
                 frames = preview_frames(clouds) if preview.get_subscription_count() else {}
                 frame_ids = tuple((source, cloud.received_s) for source, cloud in frames.items())
                 if frames and frame_ids != displayed:
@@ -203,21 +241,26 @@ class HeliosLidar:
                     preview.publish(UInt8MultiArray(data=array("B", data)))
                 displayed = frame_ids
 
-            node.create_timer(0.05, publish)
-            self._ros2.executor_core.add_node(node)
+            def publish_if_active():
+                # An executor may already have queued an old node's timer at stop.
+                with self._lifecycle_lock:
+                    if self._node is node:
+                        publish()
+
+            node.create_timer(0.05, publish_if_active)
         except Exception:
             node.destroy_node()
             raise
-        self._node = node
-        self._client.start()
+        return node
 
     def stop(self):
-        self._client.stop()
-        if self._node is not None:
+        with self._lifecycle_lock:
+            if self._node is None:
+                return
+            self._client.stop()
             self._ros2.executor_core.remove_node(self._node)
             self._node.destroy_node()
             self._node = None
-        self._last_sent.clear()
 
     def dispatch(self, action, args):
         spec = self.get_tool()
@@ -239,16 +282,23 @@ class HeliosLidar:
                     for topic in self._native_topics.values()
                 ],
             }
+        if action == "stop":
+            self.stop()
+            return {"state": "idle", "topic_out": ports}
         if action in (self.NAME, "read", "status", "start", "config"):
-            clouds = self._client.snapshot()
+            with self._lifecycle_lock:
+                if action == "start":
+                    self.start()
+                    if self._node is None:
+                        raise ValueError("Helios lidar SDK unavailable: check the Python runtime and VMR SDK mounts")
+                clouds = self._client.snapshot() if self._node is not None else {}
+                state = "running" if self._node is not None else "idle"
             now = time.monotonic()
-            return {"sdk_installed": self._client.installed, "topic_out": ports,
+            return {"state": state, "sdk_installed": self._client.installed, "topic_out": ports,
                     "preview_sources": [SOURCES[source] for source in preview_frames(clouds)], "sources": {
                 name: {"location": source, "available": source in clouds,
                        **({"points": clouds[source].count, "age_ms": round(
                            1000 * (now - clouds[source].received_s))} if source in clouds else {})}
                 for source, name in SOURCES.items()
             }}
-        if action == "stop":
-            return {"state": "idle", "topic_out": ports}
         raise ValueError(f"unsupported {self.NAME} action: {action}")

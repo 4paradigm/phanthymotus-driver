@@ -64,6 +64,8 @@
 
 卡片的 `topic_out` 只登记拼接预览，供 Core 监控显示。`info` 的 `native_topics` 列出两路原生输出的 `topic` 和 `message_type`，供下游直接订阅 ROS 2 话题。
 
+机身已安装 SDK 时，Driver 启动后即可订阅原生点云。在 Core 停止此卡片会结束 SDK 采集并释放三个 ROS 发布器，返回 `idle`。再次启动会恢复采集和发布，返回 `running`。可通过 `status.sources` 中各路的 `available` 检查是否已收到新帧。SDK 子进程使用独立通道传输点云，厂家诊断可通过 `docker logs embodied-rokae-helios` 查看。
+
 Core 默认将预览数据映射为场景坐标 `(X, Y, Z) = (+Y_data, -Z_data, -X_data)`。Driver 已按该映射打包预览，机头前方对应蓝色正轴，竖直向上对应绿色正轴。复用旧画布时，Core 会继续使用该卡片上次保存的轴向。如果地面和天花板倒置，请在 `lidar_cloud` 预览设置中恢复上述默认映射。预览设置仅影响显示，两路原生 `PointCloud2` 始终使用厂家坐标。
 
 原生输出保留每帧有效 XYZ，单位为米，沿用厂家底盘坐标与采样时间戳。使用传感器数据 QoS（Best Effort，队列深度 1）。Core 预览叠加采样时间相差不超过 250 ms 的两帧，时间差更大时显示较新的一路。SDK 每 1.48 秒重新订阅以跳过积压，刷新率随链路和点量变化。

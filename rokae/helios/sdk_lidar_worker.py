@@ -29,10 +29,7 @@ def pack_points(points):
     return data
 
 
-def main(host, port):
-    # Native library diagnostics must not enter the binary frame stream.
-    output = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
-    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+def main(host, port, data_fd):
     import point_cloud
     import py_client_common as rpc
 
@@ -43,23 +40,27 @@ def main(host, port):
     if not rpc.init_client(config) or not point_cloud.has_point_cloud_dev():
         return 1
 
-    lock = threading.Lock()
+    with os.fdopen(int(data_fd), "wb") as output:
+        lock = threading.Lock()
 
-    def receive(frame):
-        location, stamp = frame.location, frame.timestamp_ns
-        if location not in SOURCES or not 0 < stamp <= MAX_STAMP_NS:
-            return
-        data = pack_points(frame.points)
-        if data:
-            with lock:
-                output.write(HEADER.pack(MAGIC, location, stamp, len(data) // 3))
-                output.write(data)
-                output.flush()
+        def receive(frame):
+            location, stamp = frame.location, frame.timestamp_ns
+            if location not in SOURCES or not 0 < stamp <= MAX_STAMP_NS:
+                return
+            data = pack_points(frame.points)
+            if data:
+                with lock:
+                    output.write(HEADER.pack(MAGIC, location, stamp, len(data) // 3))
+                    output.write(data)
+                    output.flush()
 
-    point_cloud.point_cloud_pub(receive)
-    threading.Event().wait()
+        point_cloud.point_cloud_pub(receive)
+        threading.Event().wait()
     return 0
 
 
 if __name__ == "__main__":
+    from common import logsafe
+
+    logsafe.install()
     raise SystemExit(main(*sys.argv[1:]))
