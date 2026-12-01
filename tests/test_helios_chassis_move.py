@@ -303,9 +303,22 @@ def test_move_rejects_unsafe_or_ambiguous_commands(args, match):
 
 def test_hard_limit_cannot_be_raised_by_config():
     with pytest.raises(ValueError):
-        card({"chassis_max_linear_m_s": 1.0})
+        card({"chassis_max_linear_m_s": 3.5})
     with pytest.raises(ValueError):
-        card({"chassis_max_angular_deg_s": 90})
+        card({"chassis_max_angular_deg_s": 200})
+
+
+def test_default_limits_leave_speed_to_the_chassis():
+    """Physical-limit tests need vx = 1, 2, 3 m/s; the chassis firmware applies its own limit."""
+    from pathlib import Path
+    import yaml
+    shipped = yaml.safe_load((Path(__file__).resolve().parents[1] / "rokae/helios/config.yaml").read_text())
+    assert shipped["chassis_max_linear_m_s"] == 3.0 and shipped["chassis_max_angular_deg_s"] == 180
+    move, link, _ = card({"chassis_motion_enabled": True})
+    schema = move.get_tools()[0]["inputSchema"]["properties"]
+    assert schema["vx"]["maximum"] == 3.0 and schema["vyaw"]["maximum"] == 180
+    move.dispatch("move", {"vx": 3.0, "vyaw": 90, "duration_s": 3})
+    assert link.sent[-1]["vx"] == 3.0 and link.sent[-1]["wz"] == pytest.approx(math.pi / 2)
 
 
 def test_move_sends_radians_and_completes_via_acp():
@@ -571,6 +584,17 @@ def test_odom_tracker_throttles_and_expires():
     assert tracker.snapshot() is None
 
 
+def test_odom_tracker_reports_signed_peak_speed_since_reset():
+    tracker = OdomTracker(lambda e: None, clock=FakeClock())
+    O = lambda vx, vy, w: type("O", (), {"x": 0.0, "y": 0.0, "theta": 0.0, "vx": vx, "vy": vy, "w": w})()
+    tracker.on_odom(O(2.0, 0.0, 0.0))  # before the move: ignored
+    tracker.reset_peak()
+    for vx, vy, w in ((0.4, 0.0, 0.1), (0.9, -0.3, 0.2), (0.7, 0.1, -0.5)):
+        tracker.on_odom(O(vx, vy, w))
+    assert tracker.peak() == {"peak_vx_m_s": 0.9, "peak_vy_m_s": -0.3,
+                              "peak_yaw_deg_s": round(math.degrees(-0.5), 1)}
+
+
 def test_move_result_and_info_carry_odometry():
     move, link, notes = card()
     link.odometry = {"x": 0.5, "y": 0.0, "theta": 0.0, "vx": 0.0, "vy": 0.0, "w": 0.0,
@@ -700,3 +724,20 @@ def test_acp_failure_log_names_the_action(monkeypatch, capsys):
     chassis_move.acp_notify("helios_move_abc123", "completed", {})
     out = capsys.readouterr().out
     assert "action_id=helios_move_abc123" in out and "status=completed" in out and "/api/acp/complete" in out
+
+
+def test_move_done_reports_displacement_and_peak_speed():
+    events = []
+    worker = Worker(FakeNav(), events.append, 50, odom=OdomTracker(events.append))
+    feed = lambda x, vx: worker._odom.on_odom(
+        type("O", (), {"x": x, "y": 0.0, "theta": 0.0, "vx": vx, "vy": 0.0, "w": 0.0})())
+    feed(0.0, 0.0)
+
+    def run(vx, vy, wz, duration_s, stop_event, blocked, on_acquired=None, moving=None):
+        for x, v in ((0.2, 0.6), (0.9, 1.4), (1.6, 1.1), (1.9, 0.0)):
+            feed(x, v)
+        return "completed", ""
+    worker._session.run = run
+    worker._run("m1", threading.Event(), 2.0, 0.0, 0.0, 2.0)
+    done = [e for e in events if e.get("event") == "move_done"][-1]
+    assert done["odometry"]["forward_m"] == pytest.approx(1.9) and done["odometry"]["peak_vx_m_s"] == 1.4

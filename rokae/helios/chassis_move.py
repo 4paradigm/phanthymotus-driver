@@ -29,8 +29,8 @@ from common.vendor_runtime import tool
 MOVE_MIN_DURATION_S = 0.05
 MOVE_MAX_DURATION_S = 10.0
 MOVE_COMPLETION_TIMEOUT_S = 20
-HARD_MAX_LINEAR_M_S = 0.5
-HARD_MAX_ANGULAR_DEG_S = 30.0
+HARD_MAX_LINEAR_M_S = 3.0
+HARD_MAX_ANGULAR_DEG_S = 180.0
 WORKER_READY_TIMEOUT_S = 8.0
 # The vendor SDK has no synchronous getter for the exception level, only the
 # exception_state subscription; a move waits this long for its first report.
@@ -238,8 +238,8 @@ class HeliosChassisMove:
         self._last_move = None  # result of the most recent move, for info/diagnosis
         self._watchdog_stop = threading.Event()
         self._watchdog = None
-        self._max_linear = float(config.get("chassis_max_linear_m_s", 0.2))
-        self._max_angular_deg = float(config.get("chassis_max_angular_deg_s", 15.0))
+        self._max_linear = float(config.get("chassis_max_linear_m_s", HARD_MAX_LINEAR_M_S))
+        self._max_angular_deg = float(config.get("chassis_max_angular_deg_s", HARD_MAX_ANGULAR_DEG_S))
         if not 0 < self._max_linear <= HARD_MAX_LINEAR_M_S:
             raise ValueError(f"chassis_max_linear_m_s must be in (0, {HARD_MAX_LINEAR_M_S}]")
         if not 0 < self._max_angular_deg <= HARD_MAX_ANGULAR_DEG_S:

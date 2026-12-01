@@ -187,6 +187,7 @@ class OdomTracker:
         self._lock = threading.Lock()
         self._latest = None
         self._last_emit = None
+        self._peak = None  # largest-magnitude vx/vy/w (signed) since reset_peak()
 
     def on_odom(self, info):
         sample = {}
@@ -199,11 +200,26 @@ class OdomTracker:
         now = self._clock()
         with self._lock:
             self._latest = (now, sample)
+            if self._peak is not None:
+                for name in ("vx", "vy", "w"):
+                    if name in sample and abs(sample[name]) > abs(self._peak.get(name, 0.0)):
+                        self._peak[name] = sample[name]
             due = self._last_emit is None or now - self._last_emit >= self._period
             if due:
                 self._last_emit = now
         if due:
             self._emit({"event": "odom", **{k: round(v, 4) for k, v in sample.items()}})
+
+    def reset_peak(self):
+        with self._lock:
+            self._peak = {}
+
+    def peak(self):
+        """Peak measured speeds since reset_peak(): m/s along body x/y and yaw deg/s (signed)."""
+        with self._lock:
+            peak = dict(self._peak or {})
+        return {"peak_vx_m_s": round(peak.get("vx", 0.0), 3), "peak_vy_m_s": round(peak.get("vy", 0.0), 3),
+                "peak_yaw_deg_s": round(math.degrees(peak.get("w", 0.0)), 1)}
 
     def snapshot(self, max_age_s=1.0):
         with self._lock:
@@ -292,6 +308,8 @@ class Worker:
 
     def _run(self, move_id, stop_event, vx, vy, wz, duration_s):
         start = self._odom.snapshot() if self._odom else None
+        if self._odom:
+            self._odom.reset_peak()
         self._emit({"event": "move_started", "id": move_id})
         try:
             status, text = self._session.run(
@@ -303,8 +321,11 @@ class Worker:
         if self._odom:
             time.sleep(0.3)  # let the final odometry sample arrive after zero speed
         end = self._odom.snapshot() if self._odom else None
+        moved = OdomTracker.displacement(start, end)
+        if moved is not None:
+            moved.update(self._odom.peak())
         self._emit({"event": "move_done", "id": move_id, "status": status, "message": text,
-                    "odometry": OdomTracker.displacement(start, end),
+                    "odometry": moved,
                     "start_delay_s": getattr(self._session, "start_delay_s", 0.0),
                     "stats": getattr(self._session, "stats", None)})
 
