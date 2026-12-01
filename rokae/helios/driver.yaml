@@ -6,7 +6,7 @@ hardware_model: helios-2.1
 image_name: rokae-helios
 port: 15747
 mcp_url: http://localhost:15747/mcp
-description: 20-axis joint feedback, dual-battery status, on-demand upper-body RGB cameras and opt-in head gestures via iNex
+description: 20-axis joint feedback, dual-battery status, on-demand upper-body RGB cameras and head gestures with explicit motion confirmation
 build_context_extras:
   - ../../common
 cards:

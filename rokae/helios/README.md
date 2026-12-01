@@ -72,7 +72,9 @@
 
 ### 头部动作
 
-设置部署环境变量 `HELIOS_HEAD_CONTROL_URL`（或驱动配置 `head_control_url`）为当前真机的 iNex WebSocket。默认留空，动作调用会返回配置错误。卡片通过 iNex 会话申请控制权，并依据急停、头部上电、规划状态和关节反馈判断能否执行及是否到位。
+在 Helios 本机使用 Bot 的 Try it 命令时，镜像内的部署清单默认连接本机 iNex WebSocket `ws://127.0.0.1:8888/ws`。iNex 地址不同的部署可以设置 `HELIOS_HEAD_CONTROL_URL` 覆盖。使用随镜像打包的配置时，将变量显式设为空字符串即可禁用头部动作。直接运行 Driver 时可在 `config.yaml` 中设置 `head_control_url`。
+
+卡片通过 iNex 会话申请控制权，并依据急停、头部上电、规划状态和关节反馈判断能否执行及是否到位。
 
 | 动作 | 默认参数 |
 |---|---|
