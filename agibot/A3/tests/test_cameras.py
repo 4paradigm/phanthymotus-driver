@@ -10,7 +10,6 @@ import struct
 import sys
 import unittest
 import xml.etree.ElementTree as ET
-import zlib
 from pathlib import Path
 
 DEVICE_DIR = Path(__file__).resolve().parent.parent
@@ -100,31 +99,75 @@ class FrameSizeTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(cameras.jpeg_size(data.tobytes()), (384, 216))
 
-    def test_depth_size_matches_pixel_count(self):
-        payload = zlib.compress(bytes(848 * 480 * 2), 1)
-        self.assertEqual(cameras.depth_size(payload), (848, 480))
-        self.assertEqual(cameras.depth_size(zlib.compress(bytes(640 * 480 * 2))), (640, 480))
 
-    def test_depth_size_unknown_shape_is_none(self):
-        self.assertIsNone(cameras.depth_size(zlib.compress(bytes(100 * 2))))
-        self.assertIsNone(cameras.depth_size(b"not zlib"))
+class DepthContractTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy not installed")
+
+    def test_resizes_any_mode_to_640x480(self):
+        import numpy as np
+        for width, height in ((848, 480), (1280, 720), (640, 360), (424, 240), (640, 480)):
+            depth = np.arange(width * height, dtype=np.uint16).reshape(height, width)
+            out = cameras.depth_to_contract(depth)
+            self.assertEqual(out.shape, (480, 640), (width, height))
+            self.assertEqual(out.dtype, np.uint16)
+
+    def test_nearest_neighbour_keeps_only_real_depths(self):
+        import numpy as np
+        depth = np.zeros((480, 848), dtype=np.uint16)
+        depth[:, 424:] = 3000          # a sharp edge: 0 mm | 3000 mm
+        out = cameras.depth_to_contract(depth)
+        self.assertEqual(set(np.unique(out).tolist()), {0, 3000}, "no averaged depths at the edge")
+
+    def test_stretch_keeps_frame_edges(self):
+        import numpy as np
+        depth = np.zeros((720, 1280), dtype=np.uint16)
+        depth[0, 0], depth[719, 1279] = 1, 2
+        out = cameras.depth_to_contract(depth)
+        self.assertEqual(out[0, 0], 1, "top-left kept: stretched, not cropped")
+        self.assertEqual(int(out[479, 639]), 0)
+        self.assertEqual(int(depth[(479 * 720) // 480, (639 * 1280) // 640]), int(out[479, 639]))
+
+    def test_contract_size_is_returned_unchanged(self):
+        import numpy as np
+        depth = np.ones((480, 640), dtype=np.uint16)
+        self.assertIs(cameras.depth_to_contract(depth), depth)
+
+    def test_relay_uses_the_same_resize(self):
+        """jazzy_relay cannot import cameras.py; its copy must give identical output."""
+        import numpy as np
+        from agibot.A3 import jazzy_relay
+        self.assertEqual(jazzy_relay.DEPTH_CONTRACT, cameras.DEPTH_CONTRACT)
+        depth = np.random.default_rng(1).integers(0, 9000, (720, 1280), dtype=np.uint16)
+        self.assertTrue(np.array_equal(jazzy_relay._depth_to_contract(depth),
+                                       cameras.depth_to_contract(depth)))
 
 
 class DeclarationTests(unittest.TestCase):
-    def _one(self, key, observed=None):
-        declarations = cameras.declare(key, f"/agibot_a3/camera_{key}", observed=observed)
+    def _one(self, key, observed=None, source_size=None):
+        declarations = cameras.declare(key, f"/agibot_a3/camera_{key}", observed=observed,
+                                       source_size=source_size)
         self.assertEqual(len(declarations), 1)
         return parse(declarations[0])
 
     def test_every_stream_parses_with_and_without_a_frame(self):
         for key, spec in cameras.STREAMS.items():
-            size = (848, 480) if spec["channel"] == "depth" else (384, 240)
-            for observed in (None, size, (384, 216), (640, 480)):
-                info = self._one(key, observed)
-                self.assertEqual(info.id, cameras.stream_id(key))
-                self.assertEqual(info.format, spec["format"])
-                self.assertIsNone(info.K)
-                self.assertIsNone(info.D)
+            for observed in (None, (384, 240), (384, 216), (640, 480)):
+                for source_size in (None, (1280, 800), (1280, 720), (848, 480)):
+                    info = self._one(key, observed, source_size)
+                    self.assertEqual(info.id, cameras.stream_id(key))
+                    self.assertEqual(info.format, spec["format"])
+                    self.assertIsNone(info.K)
+                    self.assertIsNone(info.D)
+
+    def test_depth_always_declares_the_contract_size(self):
+        for key in ("chest_front_d457_depth", "waist_front_d415_depth"):
+            for observed, source in ((None, None), ((848, 480), (848, 480)), (None, (1280, 720))):
+                info = self._one(key, observed, source)
+                self.assertEqual((info.width, info.height), cameras.DEPTH_CONTRACT, key)
 
     def test_unknown_size_before_first_frame(self):
         info = self._one("head_left_fisheye")
@@ -136,33 +179,50 @@ class DeclarationTests(unittest.TestCase):
         for key, spec in cameras.STREAMS.items():
             if cameras.PHYSICAL[spec["camera"]]["lens"] != "fisheye":
                 continue
-            info = self._one(key, (384, 240))
+            info = self._one(key, (384, 240), (1920, 1200))
             self.assertEqual(info.distortion_model, "fisheye", key)
             self.assertIsNone(info.half_fov_rad, key)
             self.assertEqual(info.source, "unknown", key)
             self.assertEqual((info.width, info.height), (384, 240))
+            self.assertEqual(info.vendor["source_size"], [1920, 1200])
 
     def test_realsense_depth_is_pinhole_rgb_unknown(self):
-        self.assertEqual(self._one("chest_front_d457_depth", (848, 480)).distortion_model, "pinhole")
+        self.assertEqual(self._one("chest_front_d457_depth").distortion_model, "pinhole")
         self.assertEqual(self._one("chest_front_d457_rgb", (384, 240)).distortion_model, "unknown")
 
-    def test_datasheet_fov_only_at_matching_aspect(self):
-        d457_rgb = self._one("chest_front_d457_rgb", (384, 240))      # 16:10
+    def test_rgb_fov_follows_native_aspect(self):
+        d457_rgb = self._one("chest_front_d457_rgb", (384, 240), (1280, 800))      # 16:10
         self.assertEqual(d457_rgb.source, "vendor-spec")
         self.assertAlmostEqual(d457_rgb.half_fov_rad, math.radians(45.0))
-        self.assertIsNone(self._one("chest_front_d457_rgb", (384, 216)).half_fov_rad)  # 16:9
-
-        d415_depth = self._one("waist_front_d415_depth", (1280, 720))
-        self.assertAlmostEqual(d415_depth.half_fov_rad, math.radians(32.5))
-        self.assertEqual(resolve_half_fov(d415_depth), (d415_depth.half_fov_rad, "vendor-spec"))
-        cropped = self._one("waist_front_d415_depth", (640, 480))
+        # Without a native size, the published RGB frame (aspect kept) decides.
+        self.assertEqual(self._one("chest_front_d457_rgb", (384, 240)).source, "vendor-spec")
+        cropped = self._one("chest_front_d457_rgb", (384, 216), (1280, 720))       # 16:9
         self.assertIsNone(cropped.half_fov_rad)
-        self.assertEqual(cropped.source, "unknown")
-        self.assertIn("datasheet FOV not applied", cropped.vendor["note"])
+        self.assertIn("1280x720", cropped.vendor["note"])
 
-    def test_depth_contract_mismatch_is_reported(self):
-        self.assertIn("depth_contract", self._one("chest_front_d457_depth", (848, 480)).vendor)
-        self.assertNotIn("depth_contract", self._one("chest_front_d457_depth", (640, 480)).vendor)
+    def test_depth_fov_needs_native_size(self):
+        # Published depth is always 640x480 (4:3) after the stretch, so only
+        # the native size can show which mode the camera runs in.
+        unknown = self._one("waist_front_d415_depth")
+        self.assertIsNone(unknown.half_fov_rad)
+        self.assertEqual(unknown.source, "unknown")
+        self.assertIn("not known yet", unknown.vendor["note"])
+
+        native = self._one("waist_front_d415_depth", source_size=(848, 480))
+        self.assertAlmostEqual(native.half_fov_rad, math.radians(32.5))
+        self.assertEqual(resolve_half_fov(native), (native.half_fov_rad, "vendor-spec"))
+        self.assertEqual((native.width, native.height), (640, 480))
+
+        cropped = self._one("waist_front_d415_depth", source_size=(640, 480))
+        self.assertIsNone(cropped.half_fov_rad)
+
+    def test_resize_is_recorded(self):
+        resized = self._one("chest_front_d457_depth", source_size=(848, 480))
+        self.assertIn("848x480", resized.vendor["resized"])
+        self.assertEqual(resized.pipeline[-1], "agibot/a3/depth_to_640x480")
+        native = self._one("chest_front_d457_depth", source_size=(640, 480))
+        self.assertNotIn("resized", native.vendor)
+        self.assertEqual(native.pipeline, ("agibot/a3/chest_front_d457/depth",))
 
     def test_pipeline_records_relay(self):
         raw = cameras.declare("head_left_fisheye", "/t", pipeline_extra=["agibot/a3/jazzy_relay"])[0]

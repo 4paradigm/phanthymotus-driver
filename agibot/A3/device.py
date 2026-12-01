@@ -717,8 +717,10 @@ class A3Nodes:
         self._media_failures = set()
         self._media_received = {}
         # (width, height) last seen on each published camera topic, keyed like
-        # self.streams. Feeds the camera_info declaration of multi_camera.
+        # self.streams. Feeds the camera_info declarations.
         self.camera_frame_sizes = {}
+        # Native size of each raw frame when this process sees it (local mode).
+        self.camera_source_sizes = {}
         self._stream_errors = {}
         self.clock = getattr(self.robot, 'get_clock', lambda: _FakeClock())()
         self._pb_topic = ''
@@ -1192,30 +1194,41 @@ class A3Nodes:
             return None
 
     def _observe_camera_frame(self, key, msg):
-        """Record the size of the image this driver publishes on `key`.
+        """Record frame sizes for `key`, for the camera_info declaration.
 
-        Relay mode: `msg` is the relay's CompressedImage, so the size is read
-        from the payload (JPEG SOF marker, or the depth pixel count).
-        Local mode: `msg` is the raw sensor_msgs/Image, and the local encoders
-        keep its size, so width/height are used directly.
+        Relay mode: `msg` is the relay's CompressedImage. The published RGB
+        size is read from the JPEG SOF marker. Native sizes come from the
+        relay's source-size file instead (see `camera_source_size`).
+        Local mode: `msg` is the raw sensor_msgs/Image. Its size is the native
+        size, and also the published RGB size, because the local JPEG encoder
+        does not resize. Depth is always published at the 640x480 contract and
+        needs no observation.
         Never raises. A size that cannot be read keeps the previous value.
         """
+        size = None
         try:
             if self._jazzy_relay:
-                data = getattr(msg, "data", b"")
-                if key.endswith("_depth"):
-                    size = a3_cameras.depth_size(data)
-                else:
-                    size = a3_cameras.jpeg_size(bytes(data[:65536]))
+                if not key.endswith("_depth"):
+                    size = a3_cameras.jpeg_size(bytes(getattr(msg, "data", b"")[:65536]))
             else:
                 width, height = int(msg.width), int(msg.height)
-                size = (width, height) if width > 0 and height > 0 else None
+                if width > 0 and height > 0:
+                    self.camera_source_sizes[key] = (width, height)
+                    if not key.endswith("_depth"):
+                        size = (width, height)
         except Exception:
             size = None
         if size is not None:
             if self.camera_frame_sizes.get(key) != size:
                 print(f"[media] frame size key={key} size={size[0]}x{size[1]}", flush=True)
             self.camera_frame_sizes[key] = size
+
+    def camera_source_size(self, key):
+        """Native (width, height) of the raw HAL frame behind `key`, or None."""
+        if self._jazzy_relay:
+            size = _relay_source_sizes().get(key[len("camera_"):] if key.startswith("camera_") else key)
+            return tuple(size) if size else None
+        return self.camera_source_sizes.get(key)
 
     def _clear_encoding(self, key):
         with self._encode_lock:
@@ -1273,7 +1286,7 @@ class A3Nodes:
             return None
 
     def _encode_depth(self, msg):
-        """sensor_msgs/Image (16UC1) → CompressedImage "16UC1; compressedDepth zlib"."""
+        """sensor_msgs/Image (16UC1) → CompressedImage "16UC1; compressedDepth zlib", 640x480."""
         try:
             import numpy as np
         except ImportError:
@@ -1289,6 +1302,8 @@ class A3Nodes:
                 raise ValueError(f"invalid depth layout step={step} width={width} height={height} bytes={raw.size}")
             depth = raw[:step * height].reshape(height, step)[:, :width * 2].reshape(height, width, 2)
             depth = depth.view(np.uint16).reshape(height, width)
+            # image/depth-zlib carries no shape: the consumer assumes 640x480.
+            depth = np.ascontiguousarray(a3_cameras.depth_to_contract(depth))
             out = self._CompressedImage()
             out.format = "16UC1; compressedDepth zlib"
             out.data = zlib.compress(depth.tobytes(), 1)
@@ -1941,6 +1956,54 @@ def _set_relay_stream(stream_name, enabled):
         print(f"[relay] stream activation unavailable: {exc}", flush=True)
 
 
+_SOURCE_SIZES_CACHE = {"path": None, "mtime": None, "sizes": {}}
+
+
+def _relay_source_sizes():
+    """{stream: [width, height]} of the raw frames, as written by the relay.
+
+    The relay writes the file beside its control file
+    (jazzy_relay._record_source_size). Re-read only when it changes. A missing
+    or unreadable file means "not known yet", never an error.
+    """
+    control = os.environ.get("A3_RELAY_CONTROL_FILE", "/opt/phanthy-motus/data/a3-relay/active_streams")
+    path = os.environ.get("A3_RELAY_SOURCE_SIZES_FILE",
+                          os.path.join(os.path.dirname(control), "source_sizes.json"))
+    cache = _SOURCE_SIZES_CACHE
+    try:
+        mtime = os.stat(path).st_mtime_ns
+    except OSError:
+        return {}
+    if cache["path"] != path or cache["mtime"] != mtime:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+            sizes = data.get("sizes") if isinstance(data, dict) else None
+            cache["sizes"] = {key: value for key, value in (sizes or {}).items()
+                              if isinstance(value, list) and len(value) == 2
+                              and all(isinstance(v, int) and v > 0 for v in value)}
+        except (OSError, ValueError):
+            cache["sizes"] = {}
+        cache["path"], cache["mtime"] = path, mtime
+    return cache["sizes"]
+
+
+def _camera_info_for(nodes, stream_name):
+    """motus.camera/1 declaration for one camera stream, as published by `nodes`.
+
+    Shared by every camera card, so the fixed camera_* cards and multi_camera
+    describe the same topic identically.
+    """
+    key = f"camera_{stream_name}"
+    record = nodes.streams[key]
+    relay = getattr(nodes, "_jazzy_relay", False)
+    observed = getattr(nodes, "camera_frame_sizes", {}).get(key)
+    source_size = nodes.camera_source_size(key) if hasattr(nodes, "camera_source_size") else None
+    return a3_cameras.declare(stream_name, record["topic"], observed=observed,
+                              source_size=source_size,
+                              pipeline_extra=["agibot/a3/jazzy_relay"] if relay else [])
+
+
 def _ensure_relay_defaults():
     """Seed the shared relay state once per deployment.
 
@@ -2121,11 +2184,13 @@ class CameraPlugin:
         pass
 
     def _resolve(self, args):
+        return self.streams[f"{self.PREFIX}{self._name(args)}"]
+
+    def _name(self, args):
         name = args.get("stream") or next(iter(self.streams))[len(self.PREFIX):]
-        key = f"{self.PREFIX}{name}"
-        if key not in self.streams:
+        if f"{self.PREFIX}{name}" not in self.streams:
             raise ValueError(f"camera: unknown stream {name!r}; available: {self._names()}")
-        return self.streams[key]
+        return name
 
     def dispatch(self, action, args):
         if action == "start":
@@ -2133,9 +2198,11 @@ class CameraPlugin:
         if action == "stop":
             return {"state": "idle"}
         if action == "info":
-            stream = self._resolve(args)
+            name = self._name(args)
+            stream = self.streams[f"{self.PREFIX}{name}"]
             return {"state": "running",
                     "topic_out": [{"topic": stream["topic"], "format": stream["format"]}],
+                    "camera_info": _camera_info_for(self.nodes, name),
                     "streams": {k: s for k, s in self.streams.items()}}
         return {"state": "running", **self._resolve(args)}
 
@@ -2171,7 +2238,9 @@ class CameraStreamPlugin:
             _set_relay_stream(self.stream_name, True)
             return {"state": "running", **self.stream}
         if action == "info":
-            return {"state": "running", "topic_out": [{"topic": self.stream["topic"], "format": self.stream["format"]}]}
+            return {"state": "running",
+                    "topic_out": [{"topic": self.stream["topic"], "format": self.stream["format"]}],
+                    "camera_info": _camera_info_for(self.nodes, self.stream_name)}
         return {"state": "running", **self.stream}
 
 
@@ -2323,11 +2392,7 @@ class MultiCameraPlugin:
                 "desc": a3_cameras.STREAMS[stream]["title"]}
 
     def _camera_info(self, stream):
-        record = self._streams()[stream]
-        extra = ["agibot/a3/jazzy_relay"] if getattr(self.nodes, "_jazzy_relay", False) else []
-        observed = getattr(self.nodes, "camera_frame_sizes", {}).get(f"{self._PREFIX}{stream}")
-        return a3_cameras.declare(stream, record["topic"], observed=observed,
-                                  pipeline_extra=extra)
+        return _camera_info_for(self.nodes, stream)
 
     def _available(self):
         return [{"stream": key, "title": a3_cameras.STREAMS[key]["title"],

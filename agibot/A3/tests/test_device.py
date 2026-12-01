@@ -588,8 +588,10 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertEqual(len(depth_pub.published), 1, "depth frame must be compressed and published")
         out = depth_pub.published[0]
         self.assertEqual(out.format, "16UC1; compressedDepth zlib")
-        self.assertEqual(zlib.decompress(out.data), depth.tobytes())
-        self.assertLess(len(out.data), len(depth.tobytes()))
+        # image/depth-zlib is a fixed 640x480 payload: any other size is stretched.
+        expected = device.a3_cameras.depth_to_contract(depth.reshape(h, w))
+        self.assertEqual(zlib.decompress(out.data), np.ascontiguousarray(expected).tobytes())
+        self.assertEqual(len(zlib.decompress(out.data)), 640 * 480 * 2)
 
     def test_camera_encoder_skips_unknown_encoding(self):
         config = json.loads(json.dumps(BASE_CONFIG))
@@ -2916,7 +2918,7 @@ class MultiCameraTests(unittest.TestCase):
         info = parse(started["camera_info"][0])
         self.assertEqual(info.topic, stream["topic"])
         self.assertEqual(info.id, "agibot/a3/chest_front_d457/depth")
-        self.assertIsNone(info.width)
+        self.assertEqual((info.width, info.height), (640, 480), "depth is fixed by the contract")
 
     def test_camera_info_uses_observed_frame_size(self):
         self._configure("card-a", "chest_front_d457_rgb")
@@ -3011,10 +3013,6 @@ class MultiCameraTests(unittest.TestCase):
             nodes._jazzy_relay = True
             nodes._observe_camera_frame("camera_chest_front_d457_rgb", relay_msg)
             self.assertEqual(nodes.camera_frame_sizes["camera_chest_front_d457_rgb"], (384, 240))
-            depth_msg = FakeMsg()
-            depth_msg.data = zlib.compress(bytes(640 * 480 * 2), 1)
-            nodes._observe_camera_frame("camera_chest_front_d457_depth", depth_msg)
-            self.assertEqual(nodes.camera_frame_sizes["camera_chest_front_d457_depth"], (640, 480))
             nodes._observe_camera_frame("camera_head_left_fisheye", FakeMsg())  # garbage: no raise
             self.assertNotIn("camera_head_left_fisheye", nodes.camera_frame_sizes)
         finally:
@@ -3025,6 +3023,125 @@ class MultiCameraTests(unittest.TestCase):
         subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
         subs["/hal/head_rear_fisheye_camera/rgb"](raw)
         self.assertEqual(nodes.camera_frame_sizes["camera_head_rear_fisheye"], (6, 4))
+        self.assertEqual(nodes.camera_source_size("camera_head_rear_fisheye"), (6, 4))
+
+    def test_relay_mode_reads_native_size_from_relay_file(self):
+        nodes = self.card.nodes
+        sizes_file = Path(self._temp.name) / "a3-relay" / "source_sizes.json"
+        sizes_file.parent.mkdir(parents=True)
+        sizes_file.write_text(json.dumps({"version": 1, "sizes": {
+            "chest_front_d457_depth": [848, 480], "bad": [0, "x"]}}), encoding="utf-8")
+        previous = nodes._jazzy_relay
+        try:
+            nodes._jazzy_relay = True
+            with patch.dict(os.environ, {"A3_RELAY_SOURCE_SIZES_FILE": str(sizes_file)}):
+                self.assertEqual(nodes.camera_source_size("camera_chest_front_d457_depth"), (848, 480))
+                self.assertIsNone(nodes.camera_source_size("camera_head_left_fisheye"))
+                self._configure("card-a", "chest_front_d457_depth")
+                info = self.card.dispatch("info", {"instance_id": "card-a"})["camera_info"][0]
+                self.assertEqual((info["width"], info["height"]), (640, 480))
+                self.assertEqual(info["vendor"]["source_size"], [848, 480])
+                self.assertEqual(info["source"], "vendor-spec")
+                self.assertIn("agibot/a3/jazzy_relay", info["pipeline"])
+            with patch.dict(os.environ, {"A3_RELAY_SOURCE_SIZES_FILE": str(sizes_file) + ".missing"}):
+                self.assertIsNone(nodes.camera_source_size("camera_chest_front_d457_depth"))
+        finally:
+            nodes._jazzy_relay = previous
+
+
+class LegacyCameraInfoTests(unittest.TestCase):
+    """README_dev: every camera tool's info() carries camera_info, not only multi_camera."""
+
+    def test_every_fixed_camera_card_declares_its_topic(self):
+        from common.camera_info import parse
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"] = dict(FULL_PLUGINS, **{
+            name: {"enabled": True} for name in (
+                "camera_head_left", "camera_head_right", "camera_head_rear",
+                "camera_head_stereo_left", "camera_head_stereo_right", "camera_armpit_right",
+                "camera_chest_rgb", "camera_chest_depth", "camera_waist_rgb", "camera_waist_depth")})
+        plugins, _ = build_bundle_plugins(config)
+        fixed = {name: plugin for name, plugin in plugins.items()
+                 if isinstance(plugin, device.CameraStreamPlugin)}
+        self.assertEqual(len(fixed), 10)
+        for name, plugin in fixed.items():
+            info = plugin.dispatch("info", {"_tool_name": name})
+            self.assertEqual(len(info["camera_info"]), 1, name)
+            declaration = parse(info["camera_info"][0])
+            self.assertEqual(declaration.topic, info["topic_out"][0]["topic"], name)
+            self.assertEqual(declaration.id, device.a3_cameras.stream_id(plugin.stream_name))
+            if plugin.stream_name.endswith("_depth"):
+                self.assertEqual((declaration.width, declaration.height), (640, 480))
+
+    def test_multiplexed_camera_card_declares_selected_stream(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"] = dict(FULL_PLUGINS)
+        plugins, _ = build_bundle_plugins(config)
+        camera = find_plugin(plugins, "camera")
+        info = camera.dispatch("info", {"stream": "waist_front_d415_depth"})
+        self.assertEqual(info["camera_info"][0]["id"], "agibot/a3/waist_front_d415/depth")
+        self.assertEqual(info["camera_info"][0]["topic"], info["topic_out"][0]["topic"])
+
+
+class RelayDepthContractTests(unittest.TestCase):
+    """The relay publishes depth at 640x480 whatever the HAL mode, and reports the native size."""
+
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy not installed")
+        from agibot.A3 import jazzy_relay
+        self.relay = jazzy_relay
+        self._temp = tempfile.TemporaryDirectory()
+        self.sizes_file = Path(self._temp.name) / "a3-relay" / "source_sizes.json"
+        self._patches = [patch.object(jazzy_relay, "_source_sizes_file", str(self.sizes_file)),
+                         patch.object(jazzy_relay, "_source_sizes", {})]
+        for item in self._patches:
+            item.start()
+
+    def tearDown(self):
+        for item in self._patches:
+            item.stop()
+        self._temp.cleanup()
+
+    def test_non_contract_depth_is_published_at_640x480(self):
+        import numpy as np
+        width, height = 848, 480
+        depth = np.random.default_rng(2).integers(1, 9000, (height, width), dtype=np.uint16)
+        msg = FakeMsg()
+        msg.width, msg.height, msg.step, msg.data = width, height, width * 2, depth.tobytes()
+        out = self.relay._encode_image(msg, "chest_front_d457_depth")
+        payload = np.frombuffer(zlib.decompress(bytes(out.data)), dtype=np.uint16)
+        self.assertEqual(payload.size, 640 * 480)
+        self.assertEqual(out.format, "16UC1; compressedDepth zlib")
+        self.assertTrue(np.array_equal(payload.reshape(480, 640),
+                                       device.a3_cameras.depth_to_contract(depth)))
+        saved = json.loads(self.sizes_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["sizes"], {"chest_front_d457_depth": [848, 480]})
+
+    def test_padded_rows_are_handled(self):
+        import numpy as np
+        width, height, step = 6, 4, 16          # 4 bytes of row padding
+        rows = np.zeros((height, step), dtype=np.uint8)
+        rows[:, :width * 2] = np.arange(width * height, dtype=np.uint16).reshape(height, width).view(np.uint8)
+        msg = FakeMsg()
+        msg.width, msg.height, msg.step, msg.data = width, height, step, rows.tobytes()
+        out = self.relay._encode_image(msg, "waist_front_d415_depth")
+        payload = np.frombuffer(zlib.decompress(bytes(out.data)), dtype=np.uint16)
+        self.assertEqual(payload.size, 640 * 480)
+        self.assertLess(int(payload.max()), width * height)
+
+    def test_source_size_written_only_on_change(self):
+        self.relay._record_source_size("head_left_fisheye", 1920, 1200)
+        first = self.sizes_file.stat().st_mtime_ns
+        self.sizes_file.write_text("sentinel", encoding="utf-8")
+        self.relay._record_source_size("head_left_fisheye", 1920, 1200)
+        self.assertEqual(self.sizes_file.read_text(encoding="utf-8"), "sentinel")
+        self.relay._record_source_size("head_left_fisheye", 1280, 800)
+        saved = json.loads(self.sizes_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["sizes"]["head_left_fisheye"], [1280, 800])
+        self.assertTrue(first)
 
 
 if __name__ == "__main__":

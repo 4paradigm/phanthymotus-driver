@@ -71,6 +71,62 @@ def _active_streams():
     return set(CAMERAS)
 
 
+# README_dev § Depth Rendering: image/depth-zlib is a fixed 640x480 uint16
+# payload with no shape in the message. Must match cameras.DEPTH_CONTRACT.
+DEPTH_CONTRACT = (640, 480)
+
+# Native size of each raw input, for the driver's camera_info. The relay is the
+# only process that sees the raw frames, so it writes them where the driver can
+# read them: the same host directory as the control file, which the driver
+# container mounts at the same path.
+_source_sizes_file = os.environ.get(
+    "A3_RELAY_SOURCE_SIZES_FILE",
+    os.path.join(os.path.dirname(_control_file), "source_sizes.json"),
+)
+_source_sizes = {}
+_source_sizes_lock = threading.Lock()
+_source_sizes_failed = []
+
+
+def _depth_to_contract(depth):
+    """Resize a (height, width) uint16 depth image to DEPTH_CONTRACT.
+
+    Nearest neighbour, never interpolation: averaging two depths across an
+    object edge invents a surface between them. The whole frame is stretched,
+    not cropped, so the horizontal field of view is unchanged.
+    """
+    import numpy as np
+    height, width = depth.shape
+    out_w, out_h = DEPTH_CONTRACT
+    if (width, height) == (out_w, out_h):
+        return depth
+    rows = (np.arange(out_h) * height) // out_h
+    cols = (np.arange(out_w) * width) // out_w
+    return depth[rows[:, None], cols]
+
+
+def _record_source_size(key, width, height):
+    """Publish a stream's native size to the shared file, only when it changes."""
+    import json
+    size = [int(width), int(height)]
+    with _source_sizes_lock:
+        if _source_sizes.get(key) == size:
+            return
+        _source_sizes[key] = size
+        payload = {"version": 1, "sizes": dict(_source_sizes)}
+        temporary = f"{_source_sizes_file}.tmp.{os.getpid()}"
+        try:
+            os.makedirs(os.path.dirname(_source_sizes_file), exist_ok=True)
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            os.replace(temporary, _source_sizes_file)
+            print(f"[relay] source size key={key} size={size[0]}x{size[1]}", flush=True)
+        except OSError as exc:
+            if not _source_sizes_failed:
+                _source_sizes_failed.append(True)
+                print(f"[relay] cannot write {_source_sizes_file}: {exc}", flush=True)
+
+
 def _encode_image(msg, key):
     from sensor_msgs.msg import CompressedImage
     out = CompressedImage()
@@ -80,8 +136,10 @@ def _encode_image(msg, key):
         step = int(msg.step or width * 2)
         raw = np.frombuffer(bytes(msg.data), dtype=np.uint8)
         depth = raw[:step * height].reshape(height, step)[:, :width * 2].reshape(height, width, 2)
+        _record_source_size(key, width, height)
+        depth = _depth_to_contract(depth.view(np.uint16).reshape(height, width))
         out.format = "16UC1; compressedDepth zlib"
-        out.data = list(zlib.compress(depth.view(np.uint16).reshape(height, width).tobytes(), 1))
+        out.data = list(zlib.compress(np.ascontiguousarray(depth).tobytes(), 1))
     else:
         import cv2
         import numpy as np
@@ -89,6 +147,7 @@ def _encode_image(msg, key):
         step = int(msg.step or width * 3)
         raw = np.frombuffer(bytes(msg.data), dtype=np.uint8)
         image = raw[:step * height].reshape(height, step)[:, :width * 3].reshape(height, width, 3)
+        _record_source_size(key, width, height)
         if str(msg.encoding) == "rgb8":
             image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
         # Full-resolution JPEG encoding for all ten camera streams saturates the ADU

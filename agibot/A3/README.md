@@ -22,16 +22,21 @@ This bounds queue growth and keeps the latest frame available to the dashboard.
 cannot use the same stream. The selection is saved in
 `/opt/phanthy-motus/data/a3-multi-camera.json`.
 
-`info()` returns a `motus.camera/1` `camera_info` declaration for the stream:
+`info()` returns a `motus.camera/1` `camera_info` declaration for the stream.
+The fixed `camera_*` cards return the same declaration for their stream:
 
-- `width`/`height` are the size observed on the published topic (null until
-  a frame arrives). With the relay, RGB is resized to a 384 px long side.
+- RGB `width`/`height` are the size observed on the published topic (null
+  until a frame arrives). With the relay, RGB is resized to a 384 px long side.
+- Depth is always published at 640x480, the `image/depth-zlib` contract. Both
+  the relay and the local encoder stretch the whole frame to that size with
+  nearest-neighbour sampling, so the horizontal FOV is unchanged.
+- `vendor.source_size` is the native HAL frame size. The relay writes it to
+  `/opt/phanthy-motus/data/a3-relay/source_sizes.json`, beside its control file.
 - Fisheye streams declare `distortion_model: fisheye` with no FOV
   (`source: unknown`). No A3 fisheye lens has been measured.
 - D457/D415 streams use the Intel datasheet FOV (`source: vendor-spec`) only
-  when the observed frame has the datasheet aspect ratio.
+  when the native frame has the datasheet aspect ratio.
 - `K`/`D` are null: the HAL publishes no CameraInfo topic.
 
-Open items to check on the robot: native resolutions, whether the published
-depth is 640x480 (the `image/depth-zlib` contract), and FOV measurement with
-`phanthymotus/actucore/tools/measure_fov.py`.
+Open items to check on the robot: native resolutions (see `source_sizes.json`)
+and FOV measurement with `phanthymotus/actucore/tools/measure_fov.py`.
