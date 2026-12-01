@@ -1,0 +1,277 @@
+"""Motus single-arm drag teaching and named waypoint playback."""
+
+import asyncio
+import json
+import math
+import os
+import ssl
+import threading
+import time
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import aiohttp
+
+from common.vendor_runtime import action_schema, tool
+from .feedback import validate_url
+from .teach_inex import PART, PLAY_TIMEOUT, connection, preview
+from .teach_store import TeachStore, label
+
+
+ACTIONS = {
+    "status": ([], "查看拖动、回放进度和最近一次结果"),
+    "list": (["side"], "列出选定手臂的点位和序列"),
+    "begin_drag": (["side", "confirm"], "将已上电且静止的选定手臂切入手动拖动"),
+    "end_drag": ([], "结束本卡开启的拖动，恢复关节位置模式"),
+    "record_point": (["side", "name"], "记录选定手臂当前实测七轴位置"),
+    "save_sequence": (["side", "name", "point_names"], "按给定点名顺序保存序列，同名序列更新"),
+    "preview": (["side", "kind", "name"], "查看各点七轴目标、相对当前角度差和软限位余量"),
+    "play": (["side", "kind", "name", "speed_pct", "blend_deg", "confirm"], "一次回放一个点或整个序列"),
+    "stop_motion": ([], "停止本卡的回放或结束本卡的拖动"),
+    "delete": (["side", "kind", "name"], "删除点位或序列"),
+}
+
+
+def number(value, minimum, maximum, key):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not minimum <= value <= maximum:
+        raise ValueError(f"{key} 数值超出范围")
+    return float(value)
+
+
+def core_tls_context(endpoint):
+    core = urlsplit(endpoint)
+    if core.scheme != "https" or not core.hostname:
+        raise ValueError("AGENT_CORE_URL 必须是 HTTPS 地址")
+    cert = os.environ.get("AGENT_CORE_CA_CERT", "/opt/helios-core-cert.pem")
+    context = ssl.create_default_context(cafile=cert)
+    if core.hostname in ("localhost", "127.0.0.1", "::1"):
+        # The mounted Core certificate has CN=phanthy-motus and no loopback SAN.
+        context.check_hostname = False
+    return context
+
+
+async def notify_core(result, endpoint, context, tool_name="point2point_teach"):
+    payload = {"tool": tool_name, "action_id": result["action_id"], "status": result["state"],
+               "result": result, "ts": time.time()}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as client:
+        for attempt in range(3):
+            try:
+                async with client.post(endpoint + "/api/acp/complete", json=payload, ssl=context,
+                                       allow_redirects=False) as reply:
+                    reply.raise_for_status()
+                    if 300 <= reply.status < 400:
+                        raise RuntimeError(f"ACP 回调地址返回重定向 HTTP {reply.status}")
+                    return
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(0.3)
+
+
+class TeachingCard:
+    """Own one motion session and share the robot lease with the other teaching card."""
+
+    def __init__(self, config, *, connect=connection, store_path=None, completion=None, motion_gate=None):
+        self.url = validate_url(os.getenv("HELIOS_STATE_URL", config["state_url"]))
+        self.connect = connect
+        self.store = TeachStore(store_path or os.getenv("HELIOS_TEACH_DB", "/var/lib/helios-teach/points.db"))
+        self.completion = completion
+        self.motion_gate = motion_gate if motion_gate is not None else threading.Lock()
+        self.save_recording = False
+        self.lock = threading.Lock()
+        self.thread = None
+        self.cancelled = threading.Event()
+        self.result = {"state": "idle"}
+
+    def start(self):
+        pass
+
+    def stop(self):
+        self.end()
+
+    def status(self):
+        with self.lock:
+            if self.thread is None and "operation" in self.result:
+                return {"state": "idle", "last_operation": dict(self.result)}
+            return dict(self.result)
+
+    async def sample(self, side):
+        async with self.connect(self.url, side) as session:
+            return await session.snapshot()
+
+    def end(self, expected=None, save=False):
+        with self.lock:
+            thread = self.thread
+            if thread is None:
+                return {"state": "idle", "message": "本卡当前没有活动示教会话"}
+            operation_result = self.result
+            if expected and self.result.get("operation") != expected:
+                raise ValueError("当前操作类型不匹配，请使用 stop_motion")
+            if not self.cancelled.is_set() or not save:
+                self.save_recording = save
+            self.cancelled.set()
+        thread.join(timeout=12)
+        with self.lock:
+            if self.thread is thread:
+                raise RuntimeError("停止请求尚未确认，请检查 iNex HMI")
+            return dict(operation_result)
+
+    def launch(self, operation, side, perform):
+        callback = self.completion
+        if operation == "play" and callback is None:
+            endpoint = os.environ.get("AGENT_CORE_URL", "https://127.0.0.1:15678").rstrip("/")
+            context = core_tls_context(endpoint)
+            async def callback(result):
+                await notify_core(result, endpoint, context, self.PREFIX)
+        ready = threading.Event()
+        with self.lock:
+            if self.thread is not None or not self.motion_gate.acquire(blocking=False):
+                raise RuntimeError("已有示教会话，请先结束录制、拖动或回放")
+            self.save_recording = False
+            self.cancelled = threading.Event()
+            self.result = {"side": side, "state": "starting", "operation": operation}
+            if operation == "play":
+                self.result["action_id"] = "helios-teach-" + uuid4().hex
+            operation_result = self.result
+            accepted = dict(operation_result)
+            self.thread = threading.Thread(target=self.run, args=(operation, side, perform, ready, callback),
+                                           name=self.PREFIX, daemon=True)
+            try:
+                self.thread.start()
+            except RuntimeError:
+                self.thread = None
+                self.motion_gate.release()
+                raise
+        if operation == "play":
+            return accepted
+        if not ready.wait(12):
+            self.end(expected=operation)
+            raise RuntimeError("开启示教会话超时；请在 HMI 核对实际模式")
+        with self.lock:
+            return dict(operation_result)
+
+    def run(self, operation, side, perform, ready, callback):
+        def report(state, **fields):
+            with self.lock:
+                if state != self.result["state"]:
+                    self.result.pop("waypoint", None)
+                    self.result.pop("waypoint_index", None)
+                self.result.update(state=state, **fields)
+            ready.set()
+        try:
+            result = asyncio.run(self.with_control(side, perform, report))
+        except Exception as exc:
+            result = {"state": "error", "message": str(exc) or type(exc).__name__}
+        with self.lock:
+            self.result.update(result)
+            final = dict(self.result)
+            self.thread = None
+            self.motion_gate.release()
+        ready.set()
+        if operation == "play":
+            try:
+                asyncio.run(callback(final))
+            except Exception as exc:
+                print(f"[{self.PREFIX}] ACP {final['action_id']}: {exc}", flush=True)
+
+    async def with_control(self, side, perform, report):
+        async with self.connect(self.url, side) as session:
+            try:
+                await session.acquire()
+                if self.cancelled.is_set():
+                    return {"state": "cancelled"}
+                return await perform(session, report)
+            finally:
+                if session.owned:
+                    await session.rpc("session/release", {})
+
+    @staticmethod
+    def schema(actions, properties, optional=(), timeout=PLAY_TIMEOUT + 30):
+        schema = action_schema(actions, properties)
+        for action, (params, _) in actions.items():
+            schema["x-action-params"][action]["required"] = [p for p in params if p not in optional]
+        schema.update({"x-completion": {"actions": ["play"], "timeout": timeout},
+                       "x-resource": "arm", "x-is-dangerous": True, "x-hooks": {
+                           "on_interrupt_motion": {"action": "stop_motion"}, "on_interrupt_all": {"action": "stop_motion"}}})
+        return schema
+
+
+class ArmTeach(TeachingCard):
+    PREFIX = "point2point_teach"
+
+    def get_tool(self):
+        props = {
+            "side": {"type": "string", "enum": ["left", "right"], "description": "选择单臂"},
+            "confirm": {"type": "boolean", "enum": [False, True], "default": False,
+                        "description": "确认本次进入单臂拖动或开始回放"},
+            "kind": {"type": "string", "enum": ["point", "sequence"], "default": "point"},
+            "name": {"type": "string", "description": "点位或序列名称"},
+            "point_names": {"type": "string", "description": "有序点名 JSON 数组，如 [\"P1\",\"P2\",\"P1\"]"},
+            "speed_pct": {"type": "number", "minimum": 1, "maximum": 100, "default": 5, "description": "原厂速度比例（%）"},
+            "blend_deg": {"type": "number", "minimum": 0, "default": 0, "description": "中间点圆滑角度（°），0 为逐点到位"},
+        }
+        schema = self.schema(ACTIONS, props, ("speed_pct", "blend_deg"))
+        return tool(self.PREFIX, "actuator", "Helios 单臂拖动示教、实测点位记录、预览和有序回放。", schema)
+
+    async def drag(self, session, report):
+        async with session.drag_mode():
+            report("dragging")
+            while not self.cancelled.is_set():
+                await session.refresh()
+                session.motor_ready()
+                await asyncio.sleep(0.12)
+        return {"state": "drag_ended"}
+
+    def dispatch(self, action, args):
+        if action in (self.PREFIX, "info"):
+            return self.get_tool()
+        if action == "start":
+            return {"state": "ready"}
+        if action == "config":
+            return {"state": "configured"}
+        if action == "status":
+            return self.status()
+        if action in ("end_drag", "stop_motion", "stop"):
+            return self.end(expected="begin_drag" if action == "end_drag" else None)
+        if action not in ACTIONS:
+            raise ValueError(f"未知示教动作 {action}")
+        if action in ("begin_drag", "play") and args.get("confirm") is not True:
+            raise ValueError(f"{action} 需要显式确认 confirm=true")
+        side = args.get("side")
+        if side not in PART:
+            raise ValueError("请选择 left 或 right")
+        if action == "list":
+            return self.store.list(side)
+        if action == "begin_drag":
+            return self.launch(action, side, self.drag)
+        name = label(args.get("name"))
+        kind = args.get("kind", "point")
+        if action == "record_point":
+            with self.lock:
+                session = self.result
+                if self.thread and (session.get("state") != "dragging" or session.get("side") != side):
+                    raise ValueError("只能在观察或选定手臂拖动期间记录点位")
+            angles = asyncio.run(self.sample(side))["joints_deg"]
+            with self.lock:
+                if session is not self.result or (self.thread and self.cancelled.is_set()):
+                    raise ValueError("取样期间示教会话发生变化，请重新记录")
+                return self.store.record(side, name, angles)
+        if action == "save_sequence":
+            names = args.get("point_names")
+            if isinstance(names, str):
+                names = json.loads(names)
+            if not isinstance(names, list):
+                raise ValueError('point_names 应为点名数组，如 ["P1","P2"]')
+            return self.store.save_sequence(side, name, [label(p) for p in names])
+        if action == "delete":
+            return self.store.delete(side, kind, name)
+        points = self.store.get(side, kind, name)
+        if action == "preview":
+            return preview(asyncio.run(self.sample(side)), points)
+        speed = number(args.get("speed_pct", 5), 1, 100, "speed_pct")
+        blend = number(args.get("blend_deg", 0), 0, math.inf, "blend_deg")
+
+        async def play(session, report):
+            return await session.move_path(points, speed, blend, self.cancelled, report)
+
+        return self.launch("play", side, play)

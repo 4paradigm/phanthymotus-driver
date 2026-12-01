@@ -6,10 +6,12 @@ hardware_model: helios-2.1
 image_name: rokae-helios
 port: 15747
 mcp_url: http://localhost:15747/mcp
-description: Read-only 20-axis joints and dual-battery status via the installed iNex and chassis UI streams
+description: Joint and battery feedback, robot model and single-arm drag teaching with waypoint and recorded trajectory playback
 build_context_extras:
   - ../../common
 cards:
   - {name: joints, type: sensor}
   - {name: battery, type: sensor}
   - {name: model, type: resource}
+  - {name: point2point_teach, type: actuator}
+  - {name: trajectory_teach, type: actuator}
