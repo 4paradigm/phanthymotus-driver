@@ -121,7 +121,7 @@ def test_head_rejects_unsafe_feedback_before_sending_motion(condition, message, 
     rpc.assert_not_awaited()
 
 
-@pytest.mark.parametrize("interrupt", [False, True])
+@pytest.mark.parametrize("interrupt", [None, "stop", "on_interrupt_motion", "on_interrupt_all"])
 def test_head_socket_execution_reports_terminal_state_and_releases(monkeypatch, interrupt):
     driver = HeliosHead({"head_control_url": "ws://inex.invalid/ws"})
     complete = capture_completion(monkeypatch)
@@ -158,7 +158,17 @@ def test_head_socket_execution_reports_terminal_state_and_releases(monkeypatch, 
                 motions.append(params["head"])
                 result = {"motion_active": 1}
                 if interrupt:
-                    assert driver.dispatch("stop", {}) == {"state": "idle"}
+                    schema = driver.get_tool()["inputSchema"]
+                    assert "nod" in schema["x-completion"]["actions"]
+                    if interrupt == "stop":
+                        assert driver.dispatch("stop", {}) == {"state": "idle"}
+                    else:
+                        # Core dispatches the system hook directly while the motion is pending.
+                        binding = schema["x-hooks"][interrupt]
+                        assert binding == {"action": "cancel"}
+                        assert driver.dispatch(binding["action"], {}) == {
+                            "state": "cancel_requested",
+                        }
                 else:
                     reading = readings["joint/state"]
                     reading["pos"]["head"] = list(map(math.radians, params["head"]))
@@ -185,7 +195,7 @@ def test_head_socket_execution_reports_terminal_state_and_releases(monkeypatch, 
     assert action_id == result["action_id"]
     assert status == ("cancelled" if interrupt else "completed") == receipt["state"]
     assert motions == ([[0, 12]] if interrupt else [[0, 12], [0, 0]])
-    assert ("robot/stop_motion" in sent) is interrupt
+    assert ("robot/stop_motion" in sent) is bool(interrupt)
     assert sent[-2:] == ["session/heartbeat", "session/release"]
 
 

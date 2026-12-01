@@ -241,6 +241,10 @@ class HeliosHead:
                        for name, default, maximum, description in AMPLITUDES.values()},
                 },
                 "x-completion": {"actions": ["nod", "shake", "scan", "reset"], "timeout": 65},
+                "x-hooks": {
+                    "on_interrupt_motion": {"action": "cancel"},
+                    "on_interrupt_all": {"action": "cancel"},
+                },
                 "x-resource": "head",
                 "x-action-params": {action: {"params": params} for action, params in actions.items()},
             },
