@@ -1,0 +1,6 @@
+name: 启元 Q1 灯光卡调试
+mcp_port: 15760
+ros_namespace: primebot_q1_led_debug
+ros:
+  robot_domain_id: 0
+  core_domain_id: null
