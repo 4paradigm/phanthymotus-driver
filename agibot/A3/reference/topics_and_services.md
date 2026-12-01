@@ -29,7 +29,12 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 ## Wired into this driver
 
 In existing A3 canvases and skills, change the `loco` action from `walk`
-to `move` and keep the same velocity and duration arguments. Use `stop_move`
+to `move`. With a nonzero forward or lateral input, angular is a rate in
+degrees/s and duration is required. With both set to zero, angular is a
+signed relative angle in degrees (up to ±180°, positive left). An existing
+duration field is accepted for an in-place turn. Its completion follows
+odometry, with a 60 s timeout. Wait for completion before issuing the next
+relative turn. Use `stop_move`
 to end a move early. The `mc_mode` card exposes `stand`, `lie_down` and
 `get_state`. A firmware reading of `DAMPING` can still appear in state feedback.
 
@@ -68,7 +73,8 @@ to end a move early. The `mc_mode` card exposes `stand`, `lie_down` and
 
 | Topic | Message | Driver tool | Notes |
 |---|---|---|---|
-| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | full header + data, SAFE control source, NAVIGATION mode, 20 Hz; forward −0.3..0.6 m/s, lateral ±0.3 m/s, angular ±45 deg/s (rad/s on wire), further bounded by firmware; required duration (0,60] s; ramps to zero before ACP completion; `stop_move` or a superseding `move` cancels the prior task |
+| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. Translation accepts forward −0.3..0.6 m/s, lateral ±0.3 m/s and angular ±45 deg/s, further bounded by firmware. In-place turns regulate the angular channel from heading error. |
+| `/legged_odometry_node/legged_odometry` | nav_msgs/Odometry | `loco.move` in-place turns | Tracks relative yaw across ±180°. ACP completion requires a published zero command and fresh odometry within 2° with low yaw rate for 0.3 s. Feedback loss, a stall or a timeout ends the command with an error. |
 | `/motion/control/move_waist` | RosMsgWrapper (pb `MoveWaist`) | `waist_control` | waist_pitch/waist_yaw rad, waist_height m |
 | `/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction` | RosMsgWrapper (pb `HFAEmoction`) | `face_play` | e_path/e_id/repeat/priority(440)/is_stop |
 | `/motion/control/arm_joint_command` | sensor_msgs/JointState | `arm_control` (`send`) | 100 Hz ≤30 ms gap, velocity/effort = 0, ≤4 rad/s |

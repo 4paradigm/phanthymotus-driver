@@ -76,8 +76,8 @@ plugins:
     # Completion reported via ACP.
   loco:
     enabled: true
-    # move：forward/lateral m/s，angular deg/s，duration ∈ (0,60] 秒必填，到时减速停下
-    # （ACP 回报）。帧格式对齐厂商 T_LocomotionVelocity.py（SAFE / NAVIGATION / 20 Hz）。
+    # 有平移时 angular 为度/秒，duration ∈ (0,60] 秒。原地时 angular 为相对转角（度），
+    # 由腿部里程计确认到位、停稳后回报 ACP。速度帧使用 SAFE / NAVIGATION / 20 Hz。
   arm_control:
     enabled: true
     # Also carries arm compliance enable/disable/check (former arm_compliance card).

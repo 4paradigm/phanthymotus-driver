@@ -38,6 +38,7 @@ import zlib
 import atexit
 import xml.etree.ElementTree as ET
 from array import array
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -698,6 +699,14 @@ class A3Nodes:
         # exact profile: a RELIABLE subscriber is incompatible with the
         # robot's BEST_EFFORT writers under CycloneDDS.
         sensor_qos = qos_profile_sensor_data
+        self.turn_heading = None
+        if config.get("plugins", {}).get("loco", {}).get("enabled"):
+            try:
+                from nav_msgs.msg import Odometry
+                self.robot.create_subscription(Odometry, "/legged_odometry_node/legged_odometry",
+                                               self._on_turn_odometry, sensor_qos)
+            except ImportError as exc:
+                print(f"[loco] turn odometry unavailable: {exc}", flush=True)
         # The A3 audio publisher is RELIABLE. BEST_EFFORT does not match it in
         # DDS, so the old subscription could be discovered but receive zero
         # samples. Keep camera/lidar on sensor QoS, audio on a reliable profile.
@@ -1416,6 +1425,9 @@ class A3Nodes:
                     "ros2_plugin_proto not importable — install the AimDK dev-kit "
                     "prebuilt (ros2_plugin_proto_aarch64) to publish wrapper commands")
         return self._wrapper_msg_type
+
+    def _on_turn_odometry(self, msg):
+        self.turn_heading = TurnHeading.from_odometry(msg, self.robot.get_clock().now().nanoseconds)
 
     def _make_wrapper(self, topic: str, proto_dict: dict):
         """Serialize a protobuf payload dict into a RosMsgWrapper message.
@@ -2786,6 +2798,86 @@ class McModePlugin:
                 "next_actions": sorted(nxt)}
 
 
+@dataclass(frozen=True)
+class TurnHeading:
+    stamp_ns: int
+    observed_at: float
+    frames: tuple
+    yaw_deg: float
+    rate_deg_s: float
+
+    MAX_AGE_S = 0.40
+
+    @classmethod
+    def from_odometry(cls, msg, clock_ns):
+        stamp = msg.header.stamp
+        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        age = (clock_ns - stamp_ns) / 1e9
+        frames = (msg.header.frame_id, msg.child_frame_id)
+        if stamp_ns <= 0 or not -0.05 <= age <= cls.MAX_AGE_S or not all(frames):
+            return None
+        q = msg.pose.pose.orientation
+        norm_sq = q.w**2 + q.x**2 + q.y**2 + q.z**2
+        rate = math.degrees(msg.twist.twist.angular.z)
+        if not 0.9 <= norm_sq <= 1.1 or not math.isfinite(rate):
+            return None
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), norm_sq - 2 * (q.y**2 + q.z**2))
+        return cls(stamp_ns, time.monotonic() - max(0.0, age), frames, math.degrees(yaw), rate)
+
+
+class RelativeTurn:
+    """Drive angular demand from signed, unwrapped leg-odometry displacement."""
+
+    TOLERANCE_DEG = 2.0
+    SETTLE_S = 0.30
+    STILL_DEG_S = 3.0
+    # _frame converts internal angular demand to the vendor channel using radians().
+    # Limit the resulting dimensionless input to 0.30 in either direction.
+    MAX_DEMAND = math.degrees(0.30)
+    STALL_S = 3.0
+
+    def __init__(self, angle, heading, limits, now):
+        self.angle = angle
+        self.heading = heading
+        self.travel = 0.0
+        self.limits = (max(limits[0], -self.MAX_DEMAND), min(limits[1], self.MAX_DEMAND))
+        self.settled_since = None
+        self.best_error = abs(angle)
+        self.last_progress = now
+
+    def update(self, sample, now, command_stopped):
+        if sample is None or now - sample.observed_at > TurnHeading.MAX_AGE_S:
+            return 0.0, ("error", {"code": "ODOM_UNAVAILABLE"})
+        previous = self.heading
+        elapsed = (sample.stamp_ns - previous.stamp_ns) / 1e9
+        delta = math.remainder(sample.yaw_deg - previous.yaw_deg, 360.0)
+        if (sample.frames != previous.frames or not 0 <= elapsed <= TurnHeading.MAX_AGE_S
+                or abs(delta) > 2.0 + 180.0 * elapsed or (elapsed == 0 and delta != 0)):
+            return 0.0, ("error", {"code": "ODOM_DISCONTINUITY"})
+        self.travel += delta
+        self.heading = sample
+        error = self.angle - self.travel
+        if abs(error) <= self.TOLERANCE_DEG:
+            if not command_stopped or abs(sample.rate_deg_s) > self.STILL_DEG_S:
+                self.settled_since = None
+            elif elapsed > 0:
+                if abs(delta) > self.STILL_DEG_S * elapsed or self.settled_since is None:
+                    self.settled_since = sample.stamp_ns
+                if (sample.stamp_ns - self.settled_since) / 1e9 >= self.SETTLE_S:
+                    return 0.0, ("completed", {"angle_deg": self.angle, "measured_angle_deg": self.travel})
+            return 0.0, None
+        self.settled_since = None
+        if self.best_error - abs(error) >= 0.5:
+            self.best_error = abs(error)
+            self.last_progress = now
+        if now - self.last_progress > self.STALL_S:
+            return 0.0, ("error", {"code": "TURN_STALLED", "measured_angle_deg": self.travel})
+        demand = max(self.limits[0], min(self.limits[1], 1.5 * error))
+        if demand == 0:
+            return 0.0, ("error", {"code": "TURN_DIRECTION_UNAVAILABLE"})
+        return demand, None
+
+
 class LocoPlugin:
     """loco 卡片：双足行走速度控制。
 
@@ -2793,8 +2885,9 @@ class LocoPlugin:
     （header + data），control_source=SAFE，mode=NAVIGATION(20)，20 Hz 持续下发，
     停止时下发零速；ROS 侧经 AimRT ros2 后端的 RosMsgWrapper 话题送达 MDU。
 
-    - 一次 move = 一个 ACP 任务，duration 必填（≤60 s）。到时减速到零后回报 completed。
-    - 新 move 直接接管：旧任务 cancelled(superseded)，速度平滑过渡，不先停下。
+    - 有平移时 duration 必填（≤60 s）。到时减速到零后回报 completed。
+    - 原地转动按 angular 相对角度闭环控制，里程计确认停稳后完成。下一次原地转动从停稳朝向起算。
+    - 平移 move 可直接接管，旧任务 cancelled(superseded)。
     - stop_move / stop / interrupt hook：减速到零后结束，旧任务 cancelled。
     - 速度按 ACCEL/DECEL 斜坡变化（厂商要求大幅变化分步过渡）。
     - 行走中 2 Hz 监视 GetAction，离开 MOTION 或超过 MONITOR_STALE_S 未读到状态即减速停下并报 error。
@@ -2834,7 +2927,7 @@ class LocoPlugin:
         lim = self.CARD_LIMITS
         schema = action_schema(
             {"move": (["forward", "lateral", "angular", "duration"],
-                      "按给定速度行走 duration 秒，到时自动减速停下并 ACP 回报；新的 move 会直接接管当前行走"),
+                      "原地转向按 angular 角度执行并等待停稳，有平移时按速度和 duration 执行"),
              "stop_move": ([], "减速停下并取消当前行走任务"),
              "stop": ([], "减速停下并结束当前行走"),
              "status": ([], "查询当前行走任务、目标速度与实际下发速度")},
@@ -2843,10 +2936,10 @@ class LocoPlugin:
                             "maximum": lim["forward"][1], "description": "前进速度 m/s，负为后退"},
                 "lateral": {"type": "number", "default": 0.0, "minimum": lim["lateral"][0],
                             "maximum": lim["lateral"][1], "description": "横移速度 m/s，正为左移"},
-                "angular": {"type": "number", "default": 0.0, "minimum": lim["angular"][0],
-                            "maximum": lim["angular"][1], "description": "转向速度 deg/s，正为逆时针（左转）"},
+                "angular": {"type": "number", "default": 0.0, "minimum": -180, "maximum": 180,
+                            "description": "原地时为相对转角（度，±180）；有平移时为转速（度/秒，±45）。正值左转"},
                 "duration": {"type": "number", "exclusiveMinimum": 0, "maximum": self.MAX_DURATION_S,
-                             "description": "行走时长（秒），必填"},
+                             "description": "有平移时必填，单位秒；原地转角由里程计控制，可省略"},
             },
         )
         schema["x-resource"] = ["base", "leg"]
@@ -2854,8 +2947,8 @@ class LocoPlugin:
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_move"},
                              "on_interrupt_all": {"action": "stop_move"}}
         return tool("loco", "actuator",
-                    "双足行走：forward/lateral 为 m/s，angular 为 deg/s，走 duration 秒后自动停下；"
-                    "需先 mc_mode stand 进入 MOTION", schema)
+                    "双足行走：原地转动时 angular 是目标角度，等完成后再转下一次；有平移时 angular 是角速度，"
+                    "按 duration 秒执行。需先进入 MOTION", schema)
 
     def start(self):
         pass
@@ -2931,13 +3024,18 @@ class LocoPlugin:
     def _move(self, args):
         try:
             target = {axis: float(args.get(axis, 0.0) or 0.0) for axis in self.AXES}
-            duration = float(args["duration"])
-        except KeyError:
-            return _rejected("INVALID_ARG", "duration 必填", f"取值 (0, {self.MAX_DURATION_S:g}] 秒")
+            duration = float(args["duration"]) if "duration" in args else None
         except (TypeError, ValueError):
             return _rejected("INVALID_ARG", "forward/lateral/angular/duration 必须是数字")
-        if not 0.0 < duration <= self.MAX_DURATION_S:
+        if not all(math.isfinite(value) for value in target.values()):
+            return _rejected("INVALID_ARG", "速度与角度必须是有限数")
+        turning = target["forward"] == target["lateral"] == 0.0 and target["angular"] != 0.0
+        if not turning and duration is None:
+            return _rejected("INVALID_ARG", "有平移时 duration 必填")
+        if duration is not None and not 0.0 < duration <= self.MAX_DURATION_S:
             return _rejected("INVALID_ARG", f"duration={duration:g} 超出 (0, {self.MAX_DURATION_S:g}]")
+        if turning and abs(target["angular"]) > 180:
+            return _rejected("INVALID_ARG", "原地相对转角范围为 [-180, 180] 度")
         with self._lock:
             if self._blocked is not None:
                 return self._busy()
@@ -2949,6 +3047,10 @@ class LocoPlugin:
                              "检查 MDU 连接与 MotionControlMotionService/GetVelocityLimitValue 后重试")
         for axis in self.AXES:
             low, high = limits[axis]
+            if turning and axis == "angular":
+                if (target[axis] > 0 and high <= 0) or (target[axis] < 0 and low >= 0):
+                    return _rejected("NOT_READY", "固件不允许向目标方向转动")
+                continue
             if not low <= target[axis] <= high:
                 return _rejected("INVALID_ARG", f"{axis}={target[axis]:g} 超出 [{low:g}, {high:g}]",
                                  limits={k: list(v) for k, v in limits.items()})
@@ -2968,8 +3070,22 @@ class LocoPlugin:
                 return _rejected("NOT_READY", "行走校验期间运动控制状态已变化，请重试")
             if old and old["ending"] and old["ending"][0] == "error":
                 return _rejected("NOT_READY", "上一行走任务因异常正在减速，请等停稳后重试")
-            self._task = {"id": action_id, "target": target, "duration": duration,
-                          "deadline": time.monotonic() + duration, "ending": None}
+            now = time.monotonic()
+            command = dict(target)
+            turn = None
+            if turning:
+                if old is not None or any(self._velocity.values()):
+                    return _rejected("BUSY", "等当前动作停稳并完成后再执行相对转角")
+                heading = self.nodes.turn_heading
+                if heading is None or now - heading.observed_at > TurnHeading.MAX_AGE_S:
+                    return _rejected("NOT_READY", "原地转动需要新鲜的腿部里程计")
+                if abs(heading.rate_deg_s) > RelativeTurn.STILL_DEG_S:
+                    return _rejected("BUSY", "机身仍在转动，请等停稳")
+                turn = RelativeTurn(target["angular"], heading, limits["angular"], now)
+                command["angular"] = 0.0
+            budget = self.MAX_DURATION_S if turning else duration
+            self._task = {"id": action_id, "target": command, "duration": duration, "turn": turn,
+                          "deadline": now + budget, "ending": None}
             if self._thread is None:
                 self._state_at = time.monotonic()    # the MOTION gate just read it
                 self._start_stream()
@@ -2980,8 +3096,13 @@ class LocoPlugin:
             result = (ending[1] if ending and ending[0] == "cancelled"
                       else {"reason": "superseded", "by": action_id})
             _notify_async(old["id"], "cancelled", result, "loco")
-        return {"state": "accepted", "action_id": action_id, "target": target,
-                "duration": duration, "superseded": old["id"] if old else None}
+        reply = {"state": "accepted", "action_id": action_id, "target": target,
+                 "superseded": old["id"] if old else None}
+        if turning:
+            reply.update(angle_deg=target["angular"], timeout_s=budget)
+        else:
+            reply["duration"] = duration
+        return reply
 
     def _effective_limits(self):
         """Read GetVelocityLimitValue for this walk and intersect with the card limits.
@@ -3053,12 +3174,22 @@ class LocoPlugin:
                 with self._lock:
                     task = self._task
                     if task is not None and task["ending"] is None:
-                        stale = time.monotonic() - self._state_at
+                        now = time.monotonic()
+                        stale = now - self._state_at
                         if stale >= self.MONITOR_STALE_S:
                             task["ending"] = ("error", {"code": "STATE_UNAVAILABLE",
                                                         "reason": f"{stale:.1f} 秒未读到 GetAction"})
                             task["target"] = dict.fromkeys(self.AXES, 0.0)
-                        elif time.monotonic() >= task["deadline"]:
+                        elif task["turn"] is not None:
+                            turn = task["turn"]
+                            if now >= task["deadline"]:
+                                task["target"]["angular"] = 0.0
+                                task["ending"] = ("error", {"code": "TURN_TIMEOUT", "measured_angle_deg": turn.travel})
+                            else:
+                                demand, ending = turn.update(self.nodes.turn_heading, now, not any(self._velocity.values()))
+                                task["target"]["angular"] = demand
+                                task["ending"] = ending
+                        elif now >= task["deadline"]:
                             task["ending"] = ("completed", {"duration": task["duration"],
                                                             "target": dict(task["target"])})
                             task["target"] = dict.fromkeys(self.AXES, 0.0)
@@ -3121,11 +3252,15 @@ class LocoPlugin:
         with self._lock:
             task = self._task
             velocity = dict(self._velocity)
-        if task is None:
-            return {"state": "stopping" if any(velocity.values()) else "idle", "velocity": velocity}
-        return {"state": "stopping" if task["ending"] else "walking", "action_id": task["id"],
-                "target": dict(task["target"]), "velocity": velocity,
-                "remaining_s": max(0.0, round(task["deadline"] - time.monotonic(), 2))}
+            if task is None:
+                return {"state": "stopping" if any(velocity.values()) else "idle", "velocity": velocity}
+            status = {"state": "stopping" if task["ending"] else "walking", "action_id": task["id"],
+                      "target": dict(task["target"]), "velocity": velocity,
+                      "remaining_s": max(0.0, round(task["deadline"] - time.monotonic(), 2))}
+            if task["turn"] is not None:
+                status["target"]["angular"] = task["turn"].angle
+                status.update(angle_deg=task["turn"].angle, measured_angle_deg=task["turn"].travel)
+            return status
 
 
 class ArmControlPlugin:

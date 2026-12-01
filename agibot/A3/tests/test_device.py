@@ -165,6 +165,8 @@ def _install_ros_stubs():
     module("nav_msgs")
     module("nav_msgs.msg", Odometry=FakeMsg)
     module("std_msgs")
+    module("nav_msgs")
+    module("nav_msgs.msg", Odometry=FakeMsg)
     # UInt8MultiArray carries the spatial_map sensor/mapping binary payload.
     module("std_msgs.msg", String=FakeMsg, UInt8MultiArray=FakeMsg)
 
@@ -1341,7 +1343,7 @@ class RpcDispatchTests(unittest.TestCase):
         for args in ({"forward": 0.1}, {"duration": 0}, {"duration": -1},
                      {"duration": 61}, {"forward": 0.61, "duration": 1},
                      {"forward": -0.31, "duration": 1}, {"lateral": 0.31, "duration": 1},
-                     {"angular": 46, "duration": 1}, {"duration": 1},
+                     {"forward": 0.1, "angular": 46, "duration": 1}, {"angular": 181}, {"duration": 1},
                      {"forward": "bad", "duration": 1}):
             with self.subTest(args=args):
                 result = loco.dispatch("move", args)
@@ -1354,7 +1356,7 @@ class RpcDispatchTests(unittest.TestCase):
                                 "lateral_velocity_limit_min": -0.15, "lateral_velocity_limit_max": 0.15,
                                 "angular_velocity_limit_min": -0.2, "angular_velocity_limit_max": 0.2}}
         loco = find_plugin(self.plugins, "loco")
-        for args in ({"forward": 0.3}, {"angular": 15}):
+        for args in ({"forward": 0.3}, {"forward": 0.1, "angular": 15}):
             result = loco.dispatch("move", dict(args, duration=1))
             self.assertEqual(result["code"], "INVALID_ARG")
             self.assertAlmostEqual(result["limits"]["angular"][1], math.degrees(0.2))
@@ -1362,6 +1364,100 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         for url, _ in calls:
             self.assertIn("10.42.10.12:56322", url)
+
+    def test_loco_relative_turns_close_the_loop_across_wrap_and_settle_before_the_next_turn(self):
+        loco = self.plugins["loco"]
+        topic = "/legged_odometry_node/legged_odometry"
+        odometry = dict(self.nodes.robot.subscriptions)[topic]
+        clock = 100.0
+        stamp_origin = 1_700_000_000_000_000_000
+        yaw = 165.0
+        body_rate = 0.0
+        last_input = 0.0
+        notifications = []
+
+        def stamp_ns():
+            return stamp_origin + round(clock * 1e9)
+
+        def feedback():
+            msg = FakeMsg()
+            msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp_ns(), 10**9)
+            msg.header.frame_id, msg.child_frame_id = "odom", "pelvis"
+            q = msg.pose.pose.orientation
+            half_yaw = math.radians(yaw) / 2
+            q.w, q.x, q.y, q.z = math.cos(half_yaw), 0, 0, math.sin(half_yaw)
+            msg.twist.twist.angular.z = math.radians(body_rate)
+            odometry(msg)
+
+        publish = self.nodes.publish_wrapper
+
+        def send(attr, frame):
+            nonlocal last_input
+            last_input = frame["data"]["angular_velocity"]
+            self.assertLessEqual(abs(last_input), 0.30 + 1e-9)
+            publish(attr, frame)
+
+        def tick(dt):
+            nonlocal clock, yaw, body_rate
+            clock += dt
+            # Unknown command-to-body gain, with angular inertia after zero demand.
+            body_rate += 0.3 * (90.0 * last_input - body_rate)
+            yaw += body_rate * dt
+            feedback()
+            loco._state_at = clock   # Simulated healthy MOTION monitor
+
+        def settled(action_id, status, detail, tool):
+            self.assertEqual(last_input, 0.0)
+            self.assertLessEqual(abs(body_rate), device.RelativeTurn.STILL_DEG_S)
+            notifications.append((action_id, status, detail))
+
+        ros_clock = types.SimpleNamespace(now=lambda: types.SimpleNamespace(nanoseconds=stamp_ns()))
+        sim_time = types.SimpleNamespace(monotonic=lambda: clock, time=lambda: clock, sleep=tick,
+                                         time_ns=stamp_ns)
+        with patch.object(self.nodes.robot, "get_clock", return_value=ros_clock, create=True), \
+                patch.object(device, "time", sim_time), patch.object(loco, "_start_stream"), \
+                patch.object(loco, "_monitor"), patch.object(self.nodes, "publish_wrapper", side_effect=send), \
+                patch.object(device, "_notify_async", side_effect=settled):
+            feedback()
+            for angle, expected_heading in ((45, 210), (45, 255), (-45, 210)):
+                start = yaw
+                reply = loco.dispatch("move", {"angular": angle, "duration": 1})
+                self.assertEqual(reply["angle_deg"], angle)
+                self.assertEqual(loco.dispatch("move", {"angular": angle})["code"], "BUSY")
+                loco._stream()
+                action_id, status, detail = notifications[-1]
+                self.assertEqual((action_id, status), (reply["action_id"], "completed"))
+                self.assertAlmostEqual(detail["measured_angle_deg"], angle, delta=2)
+                self.assertAlmostEqual(yaw - start, angle, delta=2)
+                self.assertAlmostEqual(yaw, expected_heading, delta=4)
+            self.assertEqual(len(notifications), 3)
+
+    def test_loco_angle_requires_odometry_and_brakes_on_feedback_loss(self):
+        loco = self.plugins["loco"]
+        captured = self._capture_notifications()
+        self.assertEqual(loco.dispatch("move", {"angular": 45})["code"], "NOT_READY")
+        self.assertEqual(self.nodes.locomotion_pub.published, [])
+        self.nodes.turn_heading = device.TurnHeading(1, time.monotonic(), ("odom", "base"), 20, 0)
+        reply = loco.dispatch("move", {"angular": 45})
+        self._wait_until(lambda: len(captured) == 1)
+        self.assertEqual(captured[0][:2], (reply["action_id"], "error"))
+        self.assertEqual(captured[0][2]["code"], "ODOM_UNAVAILABLE")
+        self.assertEqual(self._loco_payloads()[-1]["data"]["angular_velocity"], 0.0)
+
+    def test_relative_turn_rejects_reset_stall_and_frozen_feedback(self):
+        sample = device.TurnHeading(1_000_000_000, 1, ("odom", "pelvis"), 0, 0)
+        turn = device.RelativeTurn(45, sample, (-2, 3), 1)
+        self.assertEqual(turn.update(sample, 1, True), (3, None))
+        for stamp, frames, yaw in ((0, sample.frames, 0), (1_100_000_000, ("map", "base"), 0),
+                                   (1_100_000_000, sample.frames, 60)):
+            bad = device.TurnHeading(stamp, 1.1, frames, yaw, 0)
+            self.assertEqual(turn.update(bad, 1.1, False)[1][1]["code"], "ODOM_DISCONTINUITY")
+        for i in range(1, 33):
+            now = 1 + i / 10
+            frozen_pose = device.TurnHeading(round(now * 1e9), now, sample.frames, 0, 0)
+            demand, ending = turn.update(frozen_pose, now, False)
+        self.assertEqual((demand, ending[1]["code"]), (0, "TURN_STALLED"))
+        self.assertEqual(turn.update(frozen_pose, now + 1, False)[1][1]["code"], "ODOM_UNAVAILABLE")
 
     def test_loco_move_rechecks_firmware_limits_after_an_accepted_walk(self):
         loco = find_plugin(self.plugins, "loco")
