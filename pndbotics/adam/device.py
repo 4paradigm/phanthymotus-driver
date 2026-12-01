@@ -1120,6 +1120,7 @@ class RlLocoPlugin:
         # action_id of the timed stop currently armed, if any.  Agent Core
         # holds a pending action until this card reports it finished.
         self._pending_action_id = None
+        self._stop_needed = False
 
     def get_tool(self) -> dict:
         return {
@@ -1172,81 +1173,81 @@ class RlLocoPlugin:
     def start(self):
         return None
 
-
     def stop(self):
-        # A plugin stop is a local lifecycle event; explicit shutdown is
-        # required before asking the robot controller to exit.
-        self._cancel_timed_move()
-        return None
+        self._stop_motion("driver stopped", only_if_owned=True)
 
-    def _cancel_timed_move(self, reason: str | None = None):
-        """Invalidate the armed timed stop and return the new generation.
+    def _zero_velocity(self):
+        try:
+            return self._grpc.set_velocity(0.0, 0.0, 0.0)
+        except Exception as exc:
+            return {"success": False, "code": "STOP_UNCONFIRMED", "message": str(exc)}
 
-        When the discarded timer belonged to an action Agent Core is still
-        waiting on, the reason is reported as its completion: a superseded move
-        ends early, and leaving the pending action open would hold the actuator
-        barrier until the declared timeout expired.
-        """
+    def _stop_motion(self, reason, only_if_owned=False):
         with self._move_lock:
-            superseded, self._pending_action_id = self._pending_action_id, None
-            self._move_generation += 1
-            generation = self._move_generation
-        if superseded is not None and reason is not None:
-            _notify_action_completion(superseded, "cancelled",
-                                      {"reason": reason}, self.PREFIX)
-        return generation
+            self._move_generation += 1  # Also invalidate a move waiting for the FSM.
+            if only_if_owned and not self._stop_needed:
+                return {"success": True}
+            result = self._zero_velocity()
+            if not result.get("success"):
+                # An explicit stop failure leaves the original timeout armed.
+                return result
+            finished, self._pending_action_id = self._pending_action_id, None
+            self._stop_needed = False
+        if finished:
+            _notify_action_completion(finished, "cancelled", {"reason": reason}, self.PREFIX)
+        return result
 
-    def _schedule_stop(self, generation: int, duration_s: float, action_id: str):
-        def stop_when_due():
-            time.sleep(duration_s)
-            with self._move_lock:
-                if generation != self._move_generation:
-                    return
-                self._pending_action_id = None
-            self._grpc.set_velocity(0.0, 0.0, 0.0)
-            _notify_action_completion(
-                action_id, "completed",
-                {"duration_s": duration_s, "auto_stop": True}, self.PREFIX)
-
-        threading.Thread(target=stop_when_due, daemon=True,
-                         name="adam_loco_timed_stop").start()
+    def _finish_timed_move(self, action_id, duration_s):
+        with self._move_lock:
+            if self._pending_action_id != action_id:
+                return
+            result = self._zero_velocity()
+            self._pending_action_id = None
+            self._stop_needed = not result.get("success", False)
+        status = "completed" if result.get("success") else "failed"
+        payload = {"duration_s": duration_s, "auto_stop": True, "stop_result": result}
+        _notify_action_completion(action_id, status, payload, self.PREFIX)
 
     def dispatch(self, action: str, args: dict) -> dict:
-        if action == "start":
+        if action in ("start", "info"):
             return {"state": "ready"}
-        if action == "info":
-            return {"state": "ready"}
-        # Never transition an FSM merely to issue a zero-velocity request.
-        # This keeps stop usable as the least surprising command when another
-        # controller or motion card currently owns the robot.
         if action == "stop":
-            self._cancel_timed_move("stopped by request")
-            return self._grpc.set_velocity(0.0, 0.0, 0.0)
-        state = _ensure_rl_locomotion(self._grpc)
-        if not state.get("success", False):
-            return state
-        if action == "move":
-            try:
-                duration_s = float(args.get("duration_s"))
-                if not math.isfinite(duration_s) or not 0.1 <= duration_s <= 30.0:
-                    raise ValueError
-            except (TypeError, ValueError):
-                return {"success": False, "code": "INVALID_ARGUMENT",
-                        "message": "duration_s must be a number in [0.1, 30.0]"}
-            action_id = f"adam_loco_move_{uuid.uuid4().hex[:8]}"
-            generation = self._cancel_timed_move("superseded by a newer move")
-            result = self._grpc.set_velocity(
-                args.get("vx", 0.0), args.get("vy", 0.0), args.get("vyaw", 0.0))
-            if result.get("success", False):
-                with self._move_lock:
-                    self._pending_action_id = action_id
-                self._schedule_stop(generation, duration_s, action_id)
-                result = dict(result, duration_s=duration_s,
-                              auto_stop=True, action_id=action_id)
-            return result
+            return self._stop_motion("stopped by request")
         if action == "set_height":
-            return self._grpc.set_height(args.get("height", 0.0))
-        return None
+            state = _ensure_rl_locomotion(self._grpc)
+            return self._grpc.set_height(args.get("height", 0.0)) if state.get("success") else state
+        if action != "move":
+            return None
+        try:
+            duration_s = float(args.get("duration_s"))
+            if isinstance(args.get("duration_s"), bool) or not math.isfinite(duration_s) or not 0.1 <= duration_s <= 30.0:
+                raise ValueError
+        except (TypeError, ValueError):
+            return {"success": False, "code": "INVALID_ARGUMENT",
+                    "message": "duration_s must be a number in [0.1, 30.0]"}
+
+        with self._move_lock:
+            self._move_generation += 1
+            generation = self._move_generation
+        # A stop can still be sent while the controller prepares its walking state.
+        state = _ensure_rl_locomotion(self._grpc)
+        if not state.get("success"):
+            return state
+        with self._move_lock:
+            if generation != self._move_generation:
+                return {"success": False, "code": "SUPERSEDED", "message": "Move was superseded before dispatch"}
+            result = self._grpc.set_velocity(args.get("vx", 0.0), args.get("vy", 0.0), args.get("vyaw", 0.0))
+            if not result.get("success"):
+                return result  # Preserve the timer for the last acknowledged command.
+            action_id = f"adam_loco_move_{uuid.uuid4().hex[:8]}"
+            old, self._pending_action_id = self._pending_action_id, action_id
+            self._stop_needed = True
+            timer = threading.Timer(duration_s, self._finish_timed_move, args=(action_id, duration_s))
+            timer.daemon = True
+            timer.start()
+        if old:
+            _notify_action_completion(old, "cancelled", {"reason": "superseded by a newer move"}, self.PREFIX)
+        return dict(result, duration_s=duration_s, auto_stop=True, action_id=action_id)
 
 
 def _ensure_rl_locomotion(grpc_client):

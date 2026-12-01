@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sys
 import time
+import threading
+from unittest.mock import patch
 import types
 import unittest
 from pathlib import Path
@@ -180,6 +182,53 @@ class LocoContractTests(unittest.TestCase):
 
         self.assertEqual([(first["action_id"], "cancelled")], reported)
         self.assertEqual((0.0, 0.0, 0.0), grpc.velocity)
+
+
+    def test_rejected_timed_stop_reports_failure(self):
+        grpc = _Grpc()
+        move = RlLocoPlugin({}, "sim", None, grpc)
+        done = threading.Event()
+        with patch.object(device, "_notify_action_completion", side_effect=lambda *a: done.set()) as notify:
+            result = move.dispatch("move", {"vx": 0.2, "duration_s": 0.1})
+            with patch.object(grpc, "set_velocity", return_value={"success": False, "code": "UNAVAILABLE"}):
+                self.assertTrue(done.wait(2))
+            self.assertEqual(notify.call_args.args[:2], (result["action_id"], "failed"))
+            self.assertEqual(notify.call_args.args[2]["stop_result"]["code"], "UNAVAILABLE")
+            move.stop()
+            self.assertEqual(grpc.velocity, (0.0, 0.0, 0.0))
+
+    def test_rejected_replacement_keeps_original_timeout(self):
+        grpc = _Grpc()
+        move = RlLocoPlugin({}, "sim", None, grpc)
+        done = threading.Event()
+        with patch.object(device, "_notify_action_completion", side_effect=lambda *a: done.set()) as notify:
+            original = move.dispatch("move", {"vx": 0.2, "duration_s": 0.2})
+            with patch.object(grpc, "set_velocity", return_value={"success": False}):
+                self.assertFalse(move.dispatch("move", {"vx": 0.4, "duration_s": 2})["success"])
+            self.assertTrue(done.wait(2))
+            self.assertEqual(notify.call_args.args[:2], (original["action_id"], "completed"))
+            self.assertEqual(grpc.velocity, (0.0, 0.0, 0.0))
+
+    def test_stop_during_mode_preparation_prevents_late_move(self):
+        grpc = _Grpc()
+        move = RlLocoPlugin({}, "sim", None, grpc)
+        started, proceed = threading.Event(), threading.Event()
+        response = {}
+
+        def prepare(client):
+            started.set()
+            return {"success": proceed.wait(2)}
+
+        with patch.object(device, "_ensure_rl_locomotion", side_effect=prepare):
+            worker = threading.Thread(target=lambda: response.update(move.dispatch("move", {"vx": 0.3, "duration_s": 1})))
+            worker.start()
+            self.assertTrue(started.wait(1))
+            move.dispatch("stop", {})
+            proceed.set()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(response["code"], "SUPERSEDED")
+        self.assertEqual(grpc.velocity, (0.0, 0.0, 0.0))
 
 
 if __name__ == "__main__":
