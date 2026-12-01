@@ -94,6 +94,8 @@ class ArmTeach:
 
     def status(self):
         with self.lock:
+            if self.thread is None and "operation" in self.result:
+                return {"state": "idle", "last_operation": dict(self.result)}
             return dict(self.result)
 
     async def sample(self, side):
@@ -104,7 +106,8 @@ class ArmTeach:
         with self.lock:
             thread = self.thread
             if thread is None:
-                return dict(self.result)
+                return {"state": "idle", "message": "本卡当前没有活动示教会话"}
+            operation_result = self.result
             if drag_only and self.result.get("operation") != "begin_drag":
                 raise ValueError("当前会话不是拖动，请使用 stop_motion")
             self.cancelled.set()
@@ -112,7 +115,7 @@ class ArmTeach:
         with self.lock:
             if self.thread is thread:
                 raise RuntimeError("停止请求尚未确认，请检查 iNex HMI")
-            return dict(self.result)
+            return dict(operation_result)
 
     def launch(self, operation, side, points, speed, blend):
         callback = self.completion
@@ -130,7 +133,8 @@ class ArmTeach:
             self.result = {"side": side, "state": "starting", "operation": operation}
             if operation == "play":
                 self.result["action_id"] = "helios-teach-" + uuid4().hex
-            accepted = dict(self.result)
+            operation_result = self.result
+            accepted = dict(operation_result)
             self.thread = threading.Thread(target=self.run, args=(operation, side, points, speed, blend, ready, callback),
                                            name="helios-arm-teach", daemon=True)
             self.thread.start()
@@ -139,7 +143,8 @@ class ArmTeach:
         if not ready.wait(12):
             self.end(drag_only=True)
             raise RuntimeError("开启拖动超时；请在 HMI 核对实际模式")
-        return self.status()
+        with self.lock:
+            return dict(operation_result)
 
     def run(self, operation, side, points, speed, blend, ready, callback):
         def report(state, **fields):
@@ -222,7 +227,11 @@ class ArmTeach:
     def dispatch(self, action, args):
         if action in ("arm_teach", "info"):
             return self.get_tool()
-        if action in ("status", "config", "start"):
+        if action == "start":
+            return {"state": "ready"}
+        if action == "config":
+            return {"state": "configured"}
+        if action == "status":
             return self.status()
         if action in ("end_drag", "stop_motion", "stop"):
             return self.end(drag_only=action == "end_drag")

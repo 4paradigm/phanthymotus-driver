@@ -202,3 +202,28 @@ def test_exactly_current_point_finishes_without_starting_path(rig):
     assert completed.wait(2)
     assert results[0]["already_at_target"] and not robot.started.is_set()
     assert not any(m == "robot/set_motion_profile" for m, _ in robot.calls)
+
+
+def test_drag_timeout_does_not_fail_the_next_project_start(rig):
+    robot, plugin, call, _, _, _ = rig
+
+    def offline(url, side):
+        raise TimeoutError("iNex timed out")
+
+    plugin.connect = offline
+    failure = call("begin_drag")
+    assert failure["state"] == "error" and failure["message"] == "iNex timed out"
+    assert call("start") == {"state": "ready"}
+    assert call("config") == {"state": "configured"}
+    for action in ("end_drag", "stop_motion", "stop"):
+        assert call(action)["state"] == "idle"
+    assert call("status") == {"state": "idle", "last_operation": failure}
+    assert robot.calls == []
+
+
+def test_start_during_drag_preserves_the_session(rig):
+    robot, _, call, _, _, _ = rig
+    assert call("begin_drag", side="right")["state"] == "dragging"
+    assert call("start") == {"state": "ready"}
+    assert call("status")["side"] == "right" and robot.drag
+    assert call("end_drag")["state"] == "drag_ended"

@@ -100,3 +100,5 @@ python scripts/check_service_yml.py rokae/helios
 2. `list` 列出该臂的点位和序列。`save_sequence` 的 `point_names` 接受有序 JSON 点名数组，例如 `["取件","展示","取件"]`；同名序列按新顺序保存。
 3. `preview` 接受 `kind=point` 或 `sequence` 及名称，返回实测七轴角度、各目标对当前角度的差值，以及每轴剩余软限位。点位仍被序列引用时，先编辑或删除相应序列，再删除点位。
 4. `play` 回放一个点或整条序列一次。默认速度 5%，中间点默认逐点到位；设置 `blend_deg` 可开启中间点圆滑过渡，末点过渡为零。`status` 给出回放状态，`stop_motion` 中止当前操作。回放终态通过 ACP 回传，完成以选定臂规划器和反馈位置核对。
+
+项目启动时，`arm_teach.start` 返回 `ready`。会话结束后，`status` 返回 `idle`，最近一次动作的结果保存在 `last_operation` 中。空闲时调用 `end_drag` 或 `stop_motion` 会返回本卡没有活动会话。
