@@ -37,7 +37,20 @@
 
 ## 部署与配置
 
-将 `deploy/worker/` 安装到有官方 SDK 的板端，运行 `bash install.sh`。systemd 默认用户为文档示例的 `3rbadm`，使用前确认该用户、uv 路径和 SDK 环境。头部/腕部硬件在运控板，底盘传感器在导航板；标准 RPC 的跨板连通性仍需实机验证，不能从同机 loopback 测试推断。
+worker 使用**板端厂商已经提供的官方 SDK Python 环境**；安装器不下载 SDK、不执行 `uv sync`，也不创建或更新虚拟环境。先通过厂商支持的方式准备并验证 SDK，保留对应固件、SDK 版本/制品和解释器环境；导入检查通过不代表硬件兼容性已验证。
+
+将完整 `deploy/worker/` 目录复制到板端。指定实际服务账户和包含 SDK 的 Python **绝对路径**（可指向厂商虚拟环境；路径不含空格）：
+
+```sh
+WORKER_USER=<实际账户> WORKER_PYTHON=/absolute/vendor-sdk-env/bin/python bash install.sh --check
+WORKER_USER=<实际账户> WORKER_PYTHON=/absolute/vendor-sdk-env/bin/python bash install.sh
+```
+
+`WORKER_USER` 缺省为当前用户（通过 sudo 启动时采用 SUDO_USER）；`WORKER_PYTHON` 缺省为当前 PATH 找到的 python3，SDK 不在其中时必须显式指定。安装器先以最终服务用户检查 Python >=3.9 及 worker 所需的 ROSA 模块/符号，输出解释器、模块位置和可获得的包版本；检查失败时不写服务文件。`--check` 仅执行预检并打印渲染后的 unit，不安装或启动服务。服务模板中的占位符由安装器替换，**不能直接复制模板到 systemd**。
+
+生成的 unit 使用确定的 User 和绝对 Python 路径直接执行 worker，不依赖 uv 或某个用户的 ~/.local/bin。worker 源文件由 root 管理、运行用户可读；SDK 环境必须由该用户访问。若 SDK 需要额外动态库/运行环境，显式放入下述 EnvironmentFile，不能依赖交互式 shell 的初始化。升级旧安装时会重启服务采用新解释器，旧 .venv 不再使用且不会被自动删除。
+
+头部/腕部硬件在运控板，底盘传感器在导航板；标准 RPC 的跨板连通性仍需实机验证，不能从同机 loopback 测试推断。
 
 可在 `/etc/default/cruzr-y1-rosa-worker` 覆盖 worker 环境：
 
@@ -78,4 +91,4 @@ PYTHONPYCACHEPREFIX=/tmp/cruzr-pycache python3 -m compileall -q ubtrobot/cruzr_y
 
 离线测试包括卡片清单及成熟驱动名称对齐、里程计字段、急停未知态、模型缺失和关节名称匹配、相机共享流停止、状态订阅超时、限时移动停车失败、技能发现及终态等。测试使用 SDK 替身和 loopback HTTP，不代表实机通过。
 
-官方文档引用的 `cruzry1` SDK 仓库在此前开发环境返回 Repository not found；真实 SDK 安装、镜像构建、跨板通信、硬件方向、单位、限位和急停行为仍需验证。容器本身不安装该 SDK，镜像构建与板端依赖安装是两项独立验证。
+官方文档引用的 `cruzry1` SDK 仓库在此前开发环境返回 Repository not found，因此本驱动已移除该 Git 安装依赖，要求使用板端厂商预置/交付的 SDK 环境。真实 SDK 版本与固件兼容性、镜像构建、跨板通信、硬件方向、单位、限位和急停行为仍需验证。容器本身不安装该 SDK，镜像构建与板端环境验证是两项独立事项。

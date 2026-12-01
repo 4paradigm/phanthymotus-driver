@@ -5,12 +5,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=3rbadm
+User=@WORKER_USER@
 WorkingDirectory=/opt/phanthy-motus/ubtrobot/cruzr_y1/worker
-ExecStart=/usr/bin/env uv run --project /opt/phanthy-motus/ubtrobot/cruzr_y1/worker python main.py
+ExecStart=@WORKER_PYTHON@ /opt/phanthy-motus/ubtrobot/cruzr_y1/worker/main.py
 Restart=on-failure
 RestartSec=2
-Environment=PATH=/home/3rbadm/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=-/etc/default/cruzr-y1-rosa-worker
 Environment=CRUZR_Y1_CHASSIS_SERVICE_ID=chassis

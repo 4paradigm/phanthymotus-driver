@@ -44,6 +44,10 @@ class ModelPlugin:
         pass
 
     def dispatch(self, action, args):
+        if action == "start":
+            return {"state": "ready"}
+        if action == "stop":
+            return {"state": "idle"}
         if self.urdf is None:
             return {"state": "unavailable", "available": False, "error": self.error}
         return {"urdf": self.urdf}

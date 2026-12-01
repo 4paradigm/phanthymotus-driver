@@ -44,6 +44,37 @@ class MappingWorker:
 
 
 class AdapterTests(unittest.TestCase):
+    def test_changing_odom_without_timestamp_is_not_suppressed(self):
+        worker = MappingWorker({"chassis.odometry": {
+            "twist": {"twist": {"linear": {"x": .1}}}}})
+        card = LocoStatePlugin({}, "test", worker, None)
+        first = card._read()
+        worker.replies["chassis.odometry"] = {
+            "twist": {"twist": {"linear": {"x": .2}}}}
+        second = card._read()
+        self.assertEqual(.1, first["twist"][0])
+        self.assertEqual(.2, second["twist"][0])
+
+    def test_odom_deduplicates_only_present_source_timestamp(self):
+        worker = MappingWorker({"chassis.odometry": {"timestamp": 12}})
+        card = LocoStatePlugin({}, "test", worker, None)
+        self.assertIsNotNone(card._read())
+        self.assertIsNone(card._read())
+        worker.replies["chassis.odometry"]["timestamp"] = 13
+        self.assertIsNotNone(card._read())
+
+    def test_model_lifecycle_is_separate_from_resource_fetch(self):
+        model = ModelPlugin({})
+        for urdf in (None, '<robot name="test"/>'):
+            model.urdf = urdf
+            self.assertEqual({"state": "ready"}, model.dispatch("start", {}))
+            self.assertEqual({"state": "idle"}, model.dispatch("stop", {}))
+            result = model.dispatch("model", {})
+            if urdf is None:
+                self.assertFalse(result["available"])
+            else:
+                self.assertEqual({"urdf": urdf}, result)
+
     def test_odom_preserves_unknown_axes_and_covariance(self):
         raw = {"frame_id": "odom", "child_frame_id": "base_link",
                "pose": {"pose": {"position": {"x": 3}}, "covariance": [2]*36},
