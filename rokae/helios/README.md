@@ -78,7 +78,7 @@
 
 底盘前后两台 S10 相机不在选择器中：底盘配置当前 `read_rgb=0`，没有已验证的 RGB 数据源。此 Driver 不启用底盘 RGB、不重载避障感知、不把深度/红外画面当作 RGB。详细来源、采集约束及未完成事项见 [CAMERA_INTERFACE.md](CAMERA_INTERFACE.md)。
 
-部署片段以只读方式绑定 `/dev`，容器 cgroup 放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）、Tegra VI 采集通道（`capture-vi-channel`）及 IMU 所需的四个节点（见下节）。开机时相机节点可能比 Docker 晚出现，通过目录挂载让关节及电池在此期间也能启动。Tegra VI 的次设备号由设备树通道决定，RGB 采集前同时核对 sysfs 设备名称和设备号。若硬件或设备树改变导致 RGB 设备号变化，更新部署规则与 `SOURCES` 后复测。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15），先丢帧再缩放编码，避免堆积历史帧。
+部署片段以只读方式绑定 `/dev`，容器 cgroup 放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）、Tegra VI 采集通道（`capture-vi-channel`）及 IMU 所需的六个节点（见下节）。开机时相机节点可能比 Docker 晚出现，通过目录挂载让关节及电池在此期间也能启动。Tegra VI 的次设备号由设备树通道决定，RGB 采集前同时核对 sysfs 设备名称和设备号。若硬件或设备树改变导致 RGB 设备号变化，更新部署规则与 `SOURCES` 后复测。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15），先丢帧再缩放编码，避免堆积历史帧。
 
 ## 相机 IMU
 
@@ -93,7 +93,7 @@
 
 两颗相机独立采样和计时。加速度计修正横滚和俯仰，偏航以初始化航向为零点，可能逐渐漂移。初始化前四元数为空，一路停流或过期时清空该路测量值，无前缀字段继续对应胸部。
 
-默认按 GMSL2 链路 `gmsl2-0`（头部）和 `gmsl2-2`（胸部）选取相机。Orbbec SDK 需要访问两颗相机的 RGB 节点及深度节点和子设备，后两类的设备号为头部 81:41/43、胸部 81:29/31。卡片只开启加速度计和陀螺仪数据流。若要按序列号选择，需同时配置 `HELIOS_ORBBEC_HEAD_IMU_SERIAL` 和 `HELIOS_ORBBEC_IMU_SERIAL`。
+默认按 GMSL2 链路 `gmsl2-0`（头部）和 `gmsl2-2`（胸部）选取相机。Orbbec SDK 需要访问两颗相机的 RGB 节点、深度节点、元数据节点和子设备。后三类的设备号为头部 81:41/42/43、胸部 81:29/30/31。卡片只开启加速度计和陀螺仪数据流。若要按序列号选择，需同时配置 `HELIOS_ORBBEC_HEAD_IMU_SERIAL` 和 `HELIOS_ORBBEC_IMU_SERIAL`。
 
 Orbbec SDK 2.9.3 由主机只读挂载，默认路径为 `/home/admin/OrbbecViewer_v2.9.3_202607160623_b7e38ef_linux_arm64`。如安装位置不同，用 `HELIOS_ORBBEC_SDK_HOST_DIR` 指向含 `libOrbbecSDK.so.2.9.3` 和 `OrbbecSDKConfig.xml` 的目录。默认目录缺失时 Docker 创建空挂载目录，`imu` 会在启动时报告 SDK 缺失，主驱动的其他卡仍可使用。
 
