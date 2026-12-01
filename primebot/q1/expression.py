@@ -1,4 +1,10 @@
-"""Q1 built-in facial expressions. Lifecycle actions never change the screen."""
+"""Q1 built-in facial expressions with a warm, long-lived ROS client.
+
+The worker process is started once by the card lifecycle and keeps one DDS
+participant and one PlayEmotion client alive. Discovery therefore happens in
+the background instead of inside the user's click: only the service call
+itself runs after the first warm-up.
+"""
 import multiprocessing
 import threading
 import time
@@ -13,6 +19,9 @@ EMOTIONS = {
     "识别扫描": 3035, "拍照录像": 3036, "QQ音乐听歌": 3045, "喜马拉雅听书": 3046,
 }
 SERVICE = "/aimdk_5Fmsgs/srv/PlayEmotion"
+CALL_TIMEOUT = 6.0
+REPLY_TIMEOUT = 15.0
+WARMING = "表情服务仍在后台连接，请稍等几秒再试"
 
 
 def playback_spec(action, args):
@@ -34,7 +43,7 @@ def interpret_response(code, status, message, spec):
             "message": message or ("服务已接受播放请求；未确认屏幕播放完成" if accepted else "表情请求被拒绝")}
 
 
-def expression_request(domain, action, args, output, cancelled, sent, deadline):
+def expression_worker(domain, channel, stopping):
     from common import logsafe
     logsafe.install(check_fd=False)
     import rclpy
@@ -43,67 +52,75 @@ def expression_request(domain, action, args, output, cancelled, sent, deadline):
 
     node = None
     try:
-        spec = playback_spec(action, args) if action != "info" else None
         configure_robot_dds()
         rclpy.init(domain_id=domain)
-        node = rclpy.create_node("q1_expression_request", start_parameter_services=False)
+        node = rclpy.create_node("q1_expression_warm", start_parameter_services=False)
         client = node.create_client(PlayEmotion, SERVICE)
-
-        def check():
-            if cancelled.is_set() or time.monotonic() >= deadline:
-                raise TimeoutError("表情请求超时或取消；不自动重试")
-
-        discovery_end = min(deadline, time.monotonic() + 3)
-        while not client.service_is_ready() and time.monotonic() < discovery_end:
-            check()
-            rclpy.spin_once(node, timeout_sec=.05)
-        ready = client.service_is_ready()
-        if action == "info":
-            result = {"state": "ready" if ready else "unavailable", "service_ready": ready,
-                      "service": SERVICE, "request_sent": False,
-                      "message": "查询服务，不改变屏幕", "emotions": EMOTIONS}
-        elif not ready:
-            result = {"state": "unavailable", "accepted": False, "request_sent": False,
-                      "message": "PlayEmotion 服务不可用，未发送播放请求"}
-        else:
-            check()
-            request = PlayEmotion.Request()
-            request.header.header.stamp = node.get_clock().now().to_msg()
-            for name in ("type", "emotion_ids", "file_paths", "priority", "loop_count"):
-                setattr(request, name, spec[name])
-            check()
-            sent.set()
-            future = client.call_async(request)
+        while not stopping.is_set():
+            rclpy.spin_once(node, timeout_sec=.1)
+            if not channel.poll():
+                continue
+            command = channel.recv()
+            action = command.get("action")
             try:
-                while not future.done():
-                    check()
-                    rclpy.spin_once(node, timeout_sec=.05)
-                response = future.result()
-                if response is None:
-                    raise RuntimeError("表情服务返回空响应，播放结果未知")
-                common = response.header
-                result = interpret_response(common.header.code, common.status.value, common.message, spec)
-            finally:
-                if not future.done():
-                    future.cancel()
-                    client.remove_pending_request(future)
-        output.send(result)
-    except Exception as exc:
-        output.send({"state": "unknown" if sent.is_set() else "error", "request_sent": sent.is_set(),
-                     "accepted": None if sent.is_set() else False, "message": str(exc)})
+                spec = playback_spec(action, command.get("args") or {}) if action != "info" else None
+                if action == "info":
+                    ready = client.service_is_ready()
+                    result = {"state": "ready" if ready else "warming",
+                              "service_ready": ready, "service": SERVICE,
+                              "request_sent": False, "message": "查询服务，不改变屏幕",
+                              "emotions": EMOTIONS}
+                elif not client.service_is_ready():
+                    result = {"state": "unavailable", "accepted": False, "request_sent": False,
+                              "service_ready": False, "message": WARMING}
+                else:
+                    request = PlayEmotion.Request()
+                    request.header.header.stamp = node.get_clock().now().to_msg()
+                    for name in ("type", "emotion_ids", "file_paths", "priority", "loop_count"):
+                        setattr(request, name, spec[name])
+                    future = client.call_async(request)
+                    deadline = time.monotonic() + CALL_TIMEOUT
+                    while not future.done() and time.monotonic() < deadline and not stopping.is_set():
+                        rclpy.spin_once(node, timeout_sec=.05)
+                    if not future.done():
+                        future.cancel()
+                        client.remove_pending_request(future)
+                        result = {"state": "unknown", "request_sent": True, "accepted": None,
+                                  "message": "表情请求已发送但响应超时，播放结果未知；不自动重试"}
+                    else:
+                        response = future.result()
+                        if response is None:
+                            raise RuntimeError("表情服务返回空响应，播放结果未知")
+                        common = response.header
+                        result = interpret_response(common.header.code, common.status.value,
+                                                    common.message, spec)
+            except Exception as exc:
+                result = {"state": "error", "request_sent": False, "accepted": False,
+                          "message": str(exc)}
+            result["id"] = command.get("id")
+            try:
+                channel.send(result)
+            except (BrokenPipeError, OSError):
+                break
     finally:
         if node is not None:
             node.destroy_node()
         if rclpy.ok():
             rclpy.try_shutdown()
-        output.close()
+        channel.close()
 
 
 class ExpressionCard:
     def __init__(self, namespace, ros, robot_domain):
-        self.domain = robot_domain
+        ctx = multiprocessing.get_context("spawn")
+        self.channel, child = ctx.Pipe()
+        self.child = child
+        self.stopping = ctx.Event()
+        self.worker = ctx.Process(target=expression_worker,
+                                  args=(robot_domain, child, self.stopping))
         self.lock = threading.Lock()
         self.closed = threading.Event()
+        self.counter = 0
         self.latest = {"state": "idle", "request_sent": False, "message": "等待查询或播放"}
 
     def get_tool(self):
@@ -116,41 +133,50 @@ class ExpressionCard:
                                                "description": "内置表情名称；状态类表情仅改变显示，不启动对应功能"}}))
 
     def start(self):
-        pass
+        self.worker.start()
+        self.child.close()
 
     def stop(self):
         self.closed.set()
+        self.stopping.set()
+        if self.worker.pid:
+            self.worker.join(timeout=3)
+            if self.worker.is_alive():
+                self.worker.terminate()
+                self.worker.join(timeout=1)
+        self.channel.close()
+        self.child.close()
 
     def _request(self, action, args):
-        ctx = multiprocessing.get_context("spawn")
-        receiver, sender = ctx.Pipe(duplex=False)
-        cancelled, sent = ctx.Event(), ctx.Event()
-        deadline = time.monotonic() + 8
-        process = ctx.Process(target=expression_request,
-                              args=(self.domain, action, args, sender, cancelled, sent, deadline))
+        """Send one command to the warm worker; only the request body is slow."""
+        if self.closed.is_set() or not self.worker.is_alive():
+            return {"state": "error", "request_sent": False, "accepted": False,
+                    "message": "表情驱动未启动或已关闭"}
+        self.counter += 1
+        request_id = self.counter
         try:
-            process.start()
-            sender.close()
-            while time.monotonic() < deadline and not self.closed.is_set():
-                if receiver.poll(.05):
-                    return receiver.recv()
-                if not process.is_alive():
-                    break
-            return {"state": "unknown" if sent.is_set() else "error", "request_sent": sent.is_set(),
-                    "accepted": None if sent.is_set() else False,
-                    "message": "请求取消、进程退出或超时；不自动重试，已发送请求的播放结果未知"}
-        except (EOFError, OSError) as exc:
-            return {"state": "unknown" if sent.is_set() else "error", "request_sent": sent.is_set(),
-                    "message": str(exc)}
-        finally:
-            cancelled.set()
-            if process.pid:
-                process.join(timeout=.5)
-                if process.is_alive():
-                    process.terminate()
-                    process.join(timeout=1)
-            receiver.close()
-            sender.close()
+            self.channel.send({"id": request_id, "action": action, "args": dict(args)})
+        except (BrokenPipeError, OSError) as exc:
+            return {"state": "error", "request_sent": False, "accepted": False,
+                    "message": f"表情进程通道不可用：{exc}"}
+        deadline = time.monotonic() + REPLY_TIMEOUT
+        while time.monotonic() < deadline:
+            try:
+                has_reply = self.channel.poll(.05)
+            except (OSError, EOFError):
+                break
+            if not has_reply:
+                continue
+            try:
+                reply = self.channel.recv()
+            except (EOFError, OSError):
+                break
+            if isinstance(reply, dict) and reply.get("id") == request_id:
+                reply.pop("id", None)
+                self.latest = reply
+                return reply
+        return {"state": "error", "request_sent": False, "accepted": False,
+                "message": "表情进程未在预期时间内响应；未确认是否已发送"}
 
     def dispatch(self, action, args):
         if action in ("start", "stop"):
@@ -165,7 +191,8 @@ class ExpressionCard:
         if not self.lock.acquire(blocking=False):
             return {"state": "busy", "request_sent": False, "message": "正在处理另一个表情请求"}
         try:
-            self.latest = self._request(action, args)
-            return self.latest
+            result = self._request(action, args)
+            self.latest = result
+            return result
         finally:
             self.lock.release()

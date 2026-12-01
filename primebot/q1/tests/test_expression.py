@@ -1,6 +1,7 @@
 """No hardware playback in these tests."""
 import threading
 import unittest
+from types import SimpleNamespace as NS
 from unittest.mock import Mock
 from expression import EMOTIONS, ExpressionCard, playback_spec, interpret_response
 
@@ -29,11 +30,16 @@ class ExpressionContracts(unittest.TestCase):
         card.lock = threading.Lock()
         card.closed = threading.Event()
         card._request = Mock(return_value={"state": "accepted"})
+        card.worker = NS(pid=None, is_alive=lambda: False)
+        card.stopping = NS(set=lambda: None)
+        card.channel = NS(close=lambda: None, closed=False)
+        card.child = NS(close=lambda: None)
+        card.latest = {}
+        card.counter = 0
         return card
 
     def test_lifecycle_does_not_call_robot(self):
         card = self.card()
-        card.start()
         for action in ("start", "stop"):
             self.assertFalse(card.dispatch(action, {})["request_sent"])
         card._request.assert_not_called()
@@ -54,6 +60,16 @@ class ExpressionContracts(unittest.TestCase):
         card.stop()
         self.assertEqual(card.dispatch("reset", {})["state"], "error")
         card._request.assert_not_called()
+
+    def test_dead_worker_reports_error_without_sending(self):
+        card = self.card()
+        card.worker = NS(pid=None, is_alive=lambda: True)
+        card.channel = NS(close=lambda: None, closed=False)
+        card.channel.send = Mock(side_effect=BrokenPipeError("closed"))
+        card._request = ExpressionCard._request.__get__(card)
+        result = card.dispatch("info", {})
+        self.assertEqual(result["state"], "error")
+        self.assertFalse(result["request_sent"])
 
     def test_both_response_codes_required_and_no_false_completion(self):
         spec = playback_spec("play", {"emotion": "开心"})
