@@ -3483,6 +3483,24 @@ class SpatialMapTests(unittest.TestCase):
         self.assertAlmostEqual(wire_x, 0.05)
         self.assertAlmostEqual(wire_angle, 0.5)
 
+    def test_working_map_tracks_localization_on_static_grid(self):
+        self.transport.responses["MappingService/GetCurrentWorkingMap"] = {"data": {"map_id": "12"}}
+        self.transport.responses["MappingService/Get2DWholeMap"] = {"data": {"grid": [[127]]}}
+        poses = [{"position": {"x": x, "y": 2}, "angle": 0.5} for x in (1, 3)]
+        with patch.object(self.nodes, "wait_for_localization", side_effect=poses) as read_pose:
+            self.plugin.dispatch("refresh", {})
+            self.plugin.dispatch("select_map", {"map_id": 12})
+            self.plugin.dispatch("select_map", {"map_id": 13})
+            self.assertEqual(read_pose.call_count, 2)
+        first, second, other = self._decoded_frames()
+        self.assertEqual(first[0], second[0])
+        self.assertEqual([f[1]["robot"]["x"] for f in (first, second)], [1, 3])
+        self.assertEqual(second[1]["pose_source"], "localization")
+        self.assertFalse(other[1]["robot"]["pose_available"])
+        publisher = self.nodes.core.publishers["/test_ns/spatial_map"]
+        self.assertEqual([struct.unpack_from("<fff", bytes(m.data)) for m in publisher.published[:2]],
+                         [(1, 2, -0.5), (3, 2, -0.5)])
+
     def test_saved_preview_decodes_sdk_png_using_pixel_origin(self):
         self.transport.responses["MappingService/Get2DWholeMap"] = {"data": {
             "width": 2, "height": 1, "resolution": 20, "origin_x": 1, "origin_y": 1,
@@ -3558,7 +3576,7 @@ class SpatialMapTests(unittest.TestCase):
         self.assertEqual([body["map_id"] for _, body in
                           self.transport.calls_to("LocalizationService", "GetTopoMsgs")], [12])
         self.assertEqual(self.transport.calls_to("MappingService", "SetCurrentWorkingMap"), [])
-        self.assertEqual(self.transport.calls_to("MappingService", "GetCurrentWorkingMap"), [])
+        self.assertFalse(meta["robot"]["pose_available"])
 
     def test_select_and_refresh_by_exact_map_name(self):
         self.transport.responses["MappingService/GetStoredMapNames"] = {"data": {"map_lists": [

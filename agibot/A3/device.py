@@ -850,7 +850,8 @@ class A3Nodes:
         self._localization_issue = "no_sample"
         self._localization_relay = None
         self._localization_ready = threading.Condition()
-        if config.get("plugins", {}).get("controlled_spatial", {}).get("enabled"):
+        if any(config.get("plugins", {}).get(name, {}).get("enabled")
+               for name in ("controlled_spatial", "spatial_map")):
             if self._jazzy_relay and os.environ.get("A3_SLAM_DDS_PROFILE"):
                 self._localization_relay = Path("/opt/phanthy-motus/data/a3-relay/localization.json")
             try:
@@ -5015,6 +5016,20 @@ class SpatialMapPlugin:
                     tags = self._map_tags(self.controlled_spatial._list_waypoints(resolved_map)["waypoints"])
                 except (OSError, ValueError, RpcError, KeyError, TypeError, sqlite3.Error) as exc:
                     warning = "；".join(filter(None, (warning, f"读取地图点位失败：{exc}")))
+            if resolved_map and not self.controlled_spatial._building_new_map:
+                # A saved grid can still be the robot's current working map.
+                try:
+                    pose = self.controlled_spatial._localized_pose(resolved_map)
+                except (OSError, ValueError, RpcError) as exc:
+                    if not target_map and not (response.get("data") or {}).get("robot"):
+                        warning = "；".join(filter(None, (warning, str(exc))))
+                else:
+                    if not self.controlled_spatial._map_requires_relocalization:
+                        position = pose["position"]
+                        data = dict(response.get("data") or {})
+                        data.update(robot=(position["x"], position["y"], pose["angle"]),
+                                    pose_source="localization")
+                        response = {"data": data}
             if not target_map and resolved_map and resolved_map != self._live_working_map():
                 return {"published": False, "map_id": resolved_map}
             published = self.publish_map(response, map_id=resolved_map, tags=tags,
@@ -5228,11 +5243,12 @@ class SpatialMapPlugin:
         robot = data.get("robot")
         x, y, yaw = robot if robot is not None else (0.0, 0.0, 0.0)
         stats = {"source": source, "grid_points": len(floor) + len(feature),
-                 "dynamic_obstacle_points": len(obstacles)}
+                 "dynamic_obstacle_points": len(obstacles),
+                 "pose_source": data.get("pose_source", "cur_pos" if robot is not None else None)}
+        stats["robot"] = {"x": x, "y": y, "yaw": yaw, "pose_available": robot is not None}
         meta = {
             "version": 3,
             "active_map": map_id,
-            "robot": {"x": x, "y": y, "yaw": yaw, "pose_available": robot is not None},
             "maps": [],
             "tags": tags,
             "boundary": None,

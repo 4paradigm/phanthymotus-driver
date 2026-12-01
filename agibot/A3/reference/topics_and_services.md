@@ -173,7 +173,10 @@ native and recorded waypoints when there is an associated working map. If
 there is no live frame, it previews the working map when available.
 `spatial_map.refresh` accepts the same selectors for a single frame.
 `spatial_map.info` reports the source and point counts of the last published
-frame. Use `controlled_spatial.load_map` to change the robot's working map.
+frame, including `robot` (x, y, yaw, pose_available) and `pose_source`. On the current
+working map it prefers fresh map-frame localization, including over a saved grid.
+Live mapping can also supply the pixel pose (`cur_pos`). A preview of another
+map has no robot pose. Use `controlled_spatial.load_map` to change the robot's working map.
 `list_tags` starts with `tag_names` for all native and recorded points on the
 selected map, followed by the map and the IDs of native points. Use
 `update_tag` or `untag_place` to maintain recorded points by name. They
