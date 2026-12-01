@@ -13,11 +13,24 @@
 
 ## 部署
 
-1. 用 `./build.sh rokae/helios_imu` 构建，或使用该 PR 对应的验收镜像。驱动服务在 `127.0.0.1:15756` 提供 MCP，使用 ROS 2 Domain 42 和 Core 的 Fast DDS 配置。
-2. 将 [GMSL 覆盖配置](deploy/compose.orbbec-gmsl.yml) 加入部署 Compose。将 `HELIOS_ORBBEC_SDK_HOST_DIR` 指向机载 Orbbec SDK 2.9.3 目录，再按覆盖文件设置头部和胸部各自的 V4L2 节点。SDK 使用这些节点枚举对应的 GMSL 相机。设备节点应与现场序列号核对后填写。
-3. 设置 `HELIOS_ORBBEC_HEAD_IMU_SERIAL` 和 `HELIOS_ORBBEC_IMU_SERIAL`，分别指向不同的头部和胸部相机。可用 `HELIOS_ORBBEC_HEAD_IMU_FRAME_ID` 和 `HELIOS_ORBBEC_IMU_FRAME_ID` 指定坐标系。两路使用 `/rokae_helios/state/imu` 时，该话题只应有一个 IMU 驱动发布。
-4. 如果 Core 使用 bridge 网络，合并 [Core 网络覆盖配置](deploy/compose.core-network.yml)，并设置 `HELIOS_CORE_CONTAINER`。先用 `docker compose config` 检查合并结果，再启动服务。
-5. 在画布添加 `imu`，打开「查看数据流」。核对 `head_state` 与 `chest_state` 都为 `online`，两路计数和设备时间戳持续增长。
+驱动使用 ROS 2 Domain 42 和 Core 的 Fast DDS 配置，在 `127.0.0.1:15756` 提供 MCP。部署前在机器人的 `/opt/phanthy-motus/.env` 填写下列参数。设备节点须与两颗相机的序列号核对，示例中的路径和序列号需要换成实机值。
+
+```dotenv
+HELIOS_ORBBEC_SDK_HOST_DIR=/path/to/OrbbecSDK-2.9.3
+HELIOS_ORBBEC_HEAD_IMU_SERIAL=<head-camera-serial>
+HELIOS_ORBBEC_IMU_SERIAL=<chest-camera-serial>
+HELIOS_ORBBEC_HEAD_IMU_COLOR_DEV=/dev/video12
+HELIOS_ORBBEC_HEAD_IMU_DEPTH_DEV=/dev/video14
+HELIOS_ORBBEC_HEAD_IMU_SUBDEV=/dev/v4l-subdev27
+HELIOS_ORBBEC_CHEST_IMU_COLOR_DEV=/dev/video4
+HELIOS_ORBBEC_CHEST_IMU_DEPTH_DEV=/dev/video6
+HELIOS_ORBBEC_CHEST_IMU_SUBDEV=/dev/v4l-subdev23
+```
+
+1. 用 `./build.sh rokae/helios_imu` 构建，或使用该 PR 对应的验收镜像。[主服务配置](deploy/service.yml)包含 SDK 挂载和设备映射，控制台部署直接读取与主 Compose 同目录的 `.env`。用 PR Bot 的 Try it 脚本时，先在当前 Shell 执行 `export COMPOSE_ENV_FILES=/opt/phanthy-motus/.env`，让脚本生成的独立 Compose 项目读取相同参数。
+2. 如果 Core 使用 bridge 网络，在主服务之后合并 [Core 网络覆盖配置](deploy/compose.core-network.yml)，并设置 `HELIOS_CORE_CONTAINER`。先用 `docker compose config` 检查合并结果，再启动服务。
+3. 可用 `HELIOS_ORBBEC_HEAD_IMU_FRAME_ID` 和 `HELIOS_ORBBEC_IMU_FRAME_ID` 指定坐标系。`/rokae_helios/state/imu` 只应由一个驱动发布。
+4. 在画布添加 `imu`，打开「查看数据流」。核对 `head_state` 与 `chest_state` 都为 `online`，两路计数和设备时间戳持续增长。
 
 ## 验证
 

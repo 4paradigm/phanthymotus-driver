@@ -65,6 +65,21 @@ def test_driver_descriptor_matches_runtime_and_uses_an_unallocated_port():
     assert not collisions, f"MCP port {DEFAULT_PORT} is also allocated in {collisions}"
 
 
+def test_standard_deploy_declares_sdk_and_both_camera_mappings():
+    services = yaml.safe_load((DRIVER / "deploy/service.yml").read_text(encoding="utf-8"))
+    service = services["rokae-helios-imu"]
+    assert any(mount.startswith("${HELIOS_ORBBEC_SDK_HOST_DIR:?")
+               and mount.endswith(":/opt/orbbec-sdk:ro") for mount in service["volumes"])
+    for side in ("HEAD", "CHEST"):
+        for node in ("COLOR_DEV", "DEPTH_DEV", "SUBDEV"):
+            variable = f"HELIOS_ORBBEC_{side}_IMU_{node}"
+            assert any(mapping.startswith(f"${{{variable}:?")
+                       and mapping.endswith(f":${{{variable}}}:rw")
+                       for mapping in service["devices"])
+    for key in ("HELIOS_ORBBEC_HEAD_IMU_SERIAL", "HELIOS_ORBBEC_IMU_SERIAL"):
+        assert service["environment"][key].startswith(f"${{{key}:?")
+
+
 def test_imu_card_publishes_both_named_samples_and_clears_stale_side(monkeypatch):
     monkeypatch.setitem(sys.modules, "rclpy.qos", SimpleNamespace(qos_profile_sensor_data=object()))
     monkeypatch.setitem(sys.modules, "std_msgs.msg", SimpleNamespace(String=SimpleNamespace))
