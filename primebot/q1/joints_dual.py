@@ -59,6 +59,11 @@ def newest_attitude(samples, now, max_age=0.5):
     return newest
 
 
+def reader_due(present, retry_at, now):
+    """Whether a missing iceoryx reader should be started now."""
+    return (not present) and now >= retry_at
+
+
 def read_dual(domain, output, stopping, expected):
     from common import logsafe
     logsafe.install(check_fd=False)
@@ -159,7 +164,7 @@ def read_dual(domain, output, stopping, expected):
                     pipe.close()
                 reader = pipe = selector = None
                 next_reader_start = time.monotonic() + 30
-            if use_iox and reader is None and time.monotonic() >= next_reader_start:
+            if use_iox and reader_due(reader is not None, next_reader_start, time.monotonic()):
                 start_reader()
             if use_iox and reader is not None:
                 try:

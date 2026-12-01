@@ -1,4 +1,35 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
+ARG ICEORYX_VERSION=v2.95.4
+
+# Build the exact iceoryx version used by Q1 plus a read-only subscriber.
+# The final image keeps only the runtime libraries and the reader; headers,
+# cmake and the source tree stay in this stage.
+FROM ${ROS_BASE_IMAGE} AS iox_builder
+ARG DEBIAN_FRONTEND=noninteractive
+ARG ICEORYX_VERSION
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      cmake build-essential curl ca-certificates libacl1-dev && \
+    rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
+      "https://github.com/eclipse-iceoryx/iceoryx/archive/refs/tags/${ICEORYX_VERSION}.tar.gz" \
+      -o /tmp/iceoryx.tar.gz && \
+    mkdir -p /tmp/iceoryx && \
+    tar -xzf /tmp/iceoryx.tar.gz -C /tmp/iceoryx --strip-components=1 && \
+    cmake -S /tmp/iceoryx/iceoryx_meta -B /tmp/iceoryx/build \
+      -DCMAKE_BUILD_TYPE=Release -DBUILD_TEST=OFF -DBUILD_EXAMPLES=OFF \
+      -DBUILD_SHARED_LIBS=ON -DCMAKE_INSTALL_PREFIX=/opt/iceoryx && \
+    cmake --build /tmp/iceoryx/build --parallel 3 && \
+    cmake --install /tmp/iceoryx/build && \
+    rm -rf /tmp/iceoryx /tmp/iceoryx.tar.gz
+COPY iox_reader.cpp /tmp/iox_reader.cpp
+RUN g++ -std=c++17 -O2 \
+      -I/opt/iceoryx/include/iceoryx/${ICEORYX_VERSION} \
+      /tmp/iox_reader.cpp \
+      -L/opt/iceoryx/lib \
+      -Wl,-rpath,/opt/iceoryx/lib \
+      -Wl,--start-group -liceoryx_binding_c -liceoryx_posh -liceoryx_hoofs -liceoryx_platform -Wl,--end-group \
+      -lpthread -lrt -o /iox_reader
+
 FROM ${ROS_BASE_IMAGE}
 ARG DEBIAN_FRONTEND=noninteractive
 RUN if ! command -v colcon >/dev/null || ! dpkg -s curl python3-yaml ros-humble-rosidl-default-generators ros-humble-nav-msgs ros-humble-sensor-msgs ros-humble-rmw-fastrtps-cpp >/dev/null 2>&1; then \
@@ -14,7 +45,10 @@ RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select a
 WORKDIR /work
 COPY deploy/service.yml /deploy/service.yml
 COPY common/ common/
-COPY main.py battery.py robot.py joints.py joints_dual.py iox_reader q1_v3.urdf config.yaml primebot/q1/
+COPY main.py battery.py robot.py joints.py joints_dual.py q1_v3.urdf config.yaml primebot/q1/
+# Only iceoryx runtime libraries + reader are kept; see README for the size cost.
+COPY --from=iox_builder /opt/iceoryx/lib /opt/iceoryx/lib
+COPY --from=iox_builder /iox_reader /work/primebot/q1/iox_reader
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 EXPOSE 15748
 ENTRYPOINT []

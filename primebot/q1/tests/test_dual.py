@@ -43,3 +43,12 @@ class AttitudeSelection(unittest.TestCase):
         self.assertEqual(newest_attitude(samples, now), (199.9, [1.0, 0.0, 0.0, 0.0]))
         self.assertIsNone(newest_attitude({"ros2": (180.0, [1.0, 0.0, 0.0, 0.0])}, now))
         self.assertIsNone(newest_attitude({}, now))
+
+
+class ReaderRetry(unittest.TestCase):
+    def test_missing_reader_retries_after_backoff(self):
+        from joints_dual import reader_due
+        self.assertFalse(reader_due(True, 0.0, 100.0))
+        self.assertFalse(reader_due(False, 130.0, 129.9))
+        self.assertTrue(reader_due(False, 130.0, 130.0))
+        self.assertTrue(reader_due(False, 0.0, 1.0))

@@ -14,11 +14,15 @@
 
 输出 `/primebot_q1/state/joints`（`sensor/skeleton`，20 Hz），按名称校验 22 个活动关节；字段含 q（rad）、dq（rad/s）、tau（N·m）、温度、源时间戳、`waiting/live/stale/error` 与 `transport`。关节卡内部同时读取原始 IMU，把归一化的 wxyz 四元数放入 `imu_quat`，无需另连 IMU 卡；姿态超过 0.5 秒、关节超过 1 秒判为过期。
 
-### iceoryx 读取器
+### iceoryx 读取器与镜像成本
 
-`iox_reader` 是只读订阅器：只创建订阅、读取共享内存，不发布任何控制通道。源码 `iox_reader.cpp` 与重建脚本 `build_iox_reader.sh` 随仓库提供；提交的二进制为 Q1（ARM64、iceoryx 2.95.4）上用该脚本构建，SHA-256 `371fde669f0654be5ba30bc8628029ba8b7997d416ce17dfeb318b214fc0b3d5`。设备 iceoryx 或工具链变化时应重编并更新该值。
+`iox_reader` 是只读订阅器：只创建订阅、读取共享内存，不发布任何控制通道。它由 Dockerfile 在构建期从上游固定标签 `v2.95.4` 编译，与设备 `/opt/iceoryx/include/iceoryx/v2.95.4` 一致；不再提交预编译二进制。
 
-运行容器需要与设备一致的权限与 IPC：`network_mode: host`、`ipc: host`、`pid: host`、uid/gid 1000、共享 `/tmp`（iceoryx socket）。仅加载可信代码，不新增 privileged 或 Docker socket 挂载。
+镜像内保留该版本的运行时共享库（`/opt/iceoryx/lib`），否则动态加载失败；这是官方运控模式下读取关节的必要成本，头部与构建工具均留在 builder 阶段。实测增量约数 MB，具体见镜像体积。
+
+`iox_reader.cpp` 与 `build_iox_reader.sh` 随仓库保留，供设备侧手工重建与审计；脚本会输出新的 SHA-256，设备 iceoryx 版本变化时应同步升级 Dockerfile 的 `ICEORYX_VERSION`。
+
+运行容器必须与设备一致：`network_mode: host`、`ipc: host`、`pid: host`、uid/gid 1000，并共享 `/tmp`（RouDi 套接字）。仪表盘片段与 compose 片段均已包含这些字段，并有契约测试守护。仅加载可信代码，不新增 privileged 或 Docker socket 挂载。
 
 ### 模型与前端
 

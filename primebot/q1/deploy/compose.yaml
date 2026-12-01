@@ -4,6 +4,8 @@ services:
     platform: linux/arm64
     network_mode: host
     ipc: host
+    pid: host
+    user: "1000:1000"
     restart: unless-stopped
     logging:
       driver: local
@@ -12,6 +14,7 @@ services:
         max-file: "3"
     volumes:
       - "${Q1_CORE_DDS}:/opt/phanthy-motus/dds-local.xml:ro"
+      - /tmp:/tmp
     environment:
       AGENT_CORE_URL: ${Q1_CORE_URL}
       FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
