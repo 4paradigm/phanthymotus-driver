@@ -39,10 +39,8 @@ rokae-helios:
   volumes:
     - /dev:/dev:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    # The Orbbec SDK reads device properties from the udev database.
     - /run/udev:/run/udev:ro
-    # An empty mount on robots without the SDK leaves the main driver usable.
-    # The IMU card checks both required files when it is started.
-    - ${HELIOS_ORBBEC_SDK_HOST_DIR:-/home/admin/OrbbecViewer_v2.9.3_202607160623_b7e38ef_linux_arm64}:/opt/orbbec-sdk:ro
   environment:
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
@@ -54,12 +52,6 @@ rokae-helios:
     - AGENT_CORE_URL=${HELIOS_AGENT_CORE_URL:-https://127.0.0.1:15678}
     - HELIOS_STATE_URL=${HELIOS_STATE_URL:-ws://192.168.0.161:8888/ws}
     - HELIOS_BATTERY_STATE_URL=${HELIOS_BATTERY_STATE_URL:-ws://192.168.0.100/ws/AGVInfo}
-    - HELIOS_ORBBEC_HEAD_IMU_UID=${HELIOS_ORBBEC_HEAD_IMU_UID:-gmsl2-0}
-    - HELIOS_ORBBEC_CHEST_IMU_UID=${HELIOS_ORBBEC_CHEST_IMU_UID:-gmsl2-2}
-    - HELIOS_ORBBEC_HEAD_IMU_SERIAL=${HELIOS_ORBBEC_HEAD_IMU_SERIAL:-}
-    - HELIOS_ORBBEC_IMU_SERIAL=${HELIOS_ORBBEC_IMU_SERIAL:-}
-    - HELIOS_ORBBEC_HEAD_IMU_FRAME_ID=${HELIOS_ORBBEC_HEAD_IMU_FRAME_ID:-helios_gemini_head_imu_frame}
-    - HELIOS_ORBBEC_IMU_FRAME_ID=${HELIOS_ORBBEC_IMU_FRAME_ID:-helios_gemini_imu_frame}
   logging:
     driver: local
     options:

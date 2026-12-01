@@ -31,7 +31,7 @@ def main():
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2),
                HeliosCamera(config, namespace, ros2),
-               HeliosImu(namespace, ros2)]
+               HeliosImu(config, namespace, ros2)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))

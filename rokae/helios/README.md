@@ -78,24 +78,23 @@
 
 底盘前后两台 S10 相机不在选择器中：底盘配置当前 `read_rgb=0`，没有已验证的 RGB 数据源。此 Driver 不启用底盘 RGB、不重载避障感知、不把深度/红外画面当作 RGB。详细来源、采集约束及未完成事项见 [CAMERA_INTERFACE.md](CAMERA_INTERFACE.md)。
 
-部署片段以只读方式绑定 `/dev`，容器 cgroup 放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）、Tegra VI 采集通道（`capture-vi-channel`）及 IMU 所需的六个节点（见下节）。开机时相机节点可能比 Docker 晚出现，通过目录挂载让关节及电池在此期间也能启动。Tegra VI 的次设备号由设备树通道决定，RGB 采集前同时核对 sysfs 设备名称和设备号。若硬件或设备树改变导致 RGB 设备号变化，更新部署规则与 `SOURCES` 后复测。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15），先丢帧再缩放编码，避免堆积历史帧。
+部署片段以只读方式绑定 `/dev`，容器 cgroup 放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）、Tegra VI 采集通道（`capture-vi-channel`）及 IMU 所需的六个节点（见下节）。开机时相机节点可能比 Docker 晚出现，通过目录挂载让关节及电池在此期间也能启动。不能放开为整个 81 主设备号或使用 privileged。Tegra VI 的次设备号由设备树通道决定，RGB 采集前同时核对 sysfs 设备名称和设备号。若硬件或设备树改变导致 RGB 设备号变化，更新部署规则与 `SOURCES` 后复测。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15），先丢帧再缩放编码，避免堆积历史帧。
 
 ## 相机 IMU
 
-在主驱动 `ROKAE Helios-2.1 Driver` 中将 `imu` 拖入画布，启动项目并打开「查看数据流」。卡片从头部和胸部 Gemini 335Lg 各采一组数据，每颗默认 50 Hz，合并为约 10 Hz 的 `/rokae_helios/state/imu`（`data/json`）。
+Drag `imu` from `ROKAE Helios-2.1 Driver` onto the canvas, start the project and open "View data stream". The card reads the head and chest Gemini 335Lg IMUs at 50 Hz each and publishes about 10 Hz `data/json` on `/rokae_helios/state/imu/head` and `/rokae_helios/state/imu/chest`, with the same fields as the other robots' `state/imu`:
 
-| 字段 | 含义 |
+| Field | Meaning |
 | --- | --- |
-| `head_accel_*_m_s2`、`chest_accel_*_m_s2` | 对应相机坐标系下的三轴加速度 |
-| `head_gyro_*_rad_s`、`chest_gyro_*_rad_s` | 对应相机坐标系下的三轴角速度 |
-| `head_orientation_*`、`chest_orientation_*` | 估算姿态四元数，顺序 XYZW |
-| `head_*`、`chest_*` 的 `state`、`frame_id`、`device_stamp_us`、`frame_count`、`age_ms`、`error` | 各路状态、坐标系、设备时间、帧计数、样本年龄和错误 |
+| `quaternion` | Estimated orientation `[w, x, y, z]`; null until initialised |
+| `gyroscope` | Angular velocity `[x, y, z]`, rad/s, camera frame |
+| `accelerometer` | Acceleration `[x, y, z]`, m/s², camera frame |
+| `rpy` | Roll, pitch, yaw from `quaternion`, rad |
+| `frame_id`, `device_stamp_us`, `state`, `error` | Camera frame, device time and stream status |
 
-两颗相机独立采样和计时。加速度计修正横滚和俯仰，偏航以初始化航向为零点，可能逐渐漂移。初始化前四元数为空，一路停流或过期时清空该路测量值，无前缀字段继续对应胸部。
+The two cameras sample and time independently. Gravity corrects roll and pitch; yaw starts at zero and can drift. A stopped or stale camera publishes null measurements.
 
-默认按 GMSL2 链路 `gmsl2-0`（头部）和 `gmsl2-2`（胸部）选取相机。Orbbec SDK 需要访问两颗相机的 RGB 节点、深度节点、元数据节点和子设备。后三类的设备号为头部 81:41/42/43、胸部 81:29/30/31。卡片只开启加速度计和陀螺仪数据流。若要按序列号选择，需同时配置 `HELIOS_ORBBEC_HEAD_IMU_SERIAL` 和 `HELIOS_ORBBEC_IMU_SERIAL`。
-
-Orbbec SDK 2.9.3 由主机只读挂载，默认路径为 `/home/admin/OrbbecViewer_v2.9.3_202607160623_b7e38ef_linux_arm64`。如安装位置不同，用 `HELIOS_ORBBEC_SDK_HOST_DIR` 指向含 `libOrbbecSDK.so.2.9.3` 和 `OrbbecSDKConfig.xml` 的目录。默认目录缺失时 Docker 创建空挂载目录，`imu` 会在启动时报告 SDK 缺失，主驱动的其他卡仍可使用。
+Cameras are selected by GMSL2 link in `config.yaml` (`imu_cameras`: head `gmsl2-0`, chest `gmsl2-2`). Only the accelerometer and gyroscope streams are started, but the Orbbec SDK opens each camera's RGB, depth, metadata and subdevice nodes, which is why the cgroup also allows 81:41/42/43 (head) and 81:29/30/31 (chest). The official Orbbec SDK 2.9.3 library is built into the image; the robot needs no host install.
 
 ## 本地验证
 

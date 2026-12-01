@@ -62,24 +62,21 @@ class SDK:
         stack.callback(self.bind(release, None, PTR), value)
         return value
 
-    def device(self, stack, directory, serial, uid):
+    def device(self, stack, directory, uid):
         create = self.bind("create_context_with_config", PTR, C.c_char_p)
         ctx = self.own(stack, create(os.fsencode(directory / "OrbbecSDKConfig.xml")), "delete_context")
         self.bind("enable_net_device_enumeration", None, PTR, C.c_bool)(ctx, False)
         devices = self.own(stack, self.bind("query_device_list", PTR, PTR)(ctx), "delete_device_list")
         count = self.bind("device_list_get_count", UINT, PTR)(devices)
         name_for = self.bind("device_list_get_device_name", C.c_char_p, PTR, UINT)
-        id_field = "serial_number" if serial else "uid"
-        wanted = (serial or uid).encode("ascii")
-        id_for = self.bind(f"device_list_get_device_{id_field}", C.c_char_p, PTR, UINT)
+        uid_for = self.bind("device_list_get_device_uid", C.c_char_p, PTR, UINT)
         for i in range(count):
-            if id_for(devices, i) == wanted:
+            if uid_for(devices, i) == uid.encode("ascii"):
                 if name_for(devices, i) not in (b"Gemini 335Lg", b"Orbbec Gemini 335Lg"):
-                    raise RuntimeError(f"configured camera {id_field} is not a Gemini 335Lg")
+                    raise RuntimeError(f"the camera on GMSL2 link {uid} is not a Gemini 335Lg")
                 return self.own(stack, self.bind("device_list_get_device", PTR, PTR, UINT)(
                     devices, i), "delete_device")
-        location = "configured serial" if serial else f"GMSL2 link {uid}"
-        raise RuntimeError(f"Gemini 335Lg is not available at {location}")
+        raise RuntimeError(f"Gemini 335Lg is not available at GMSL2 link {uid}")
 
     def imu_profile(self, stack, device, kind, sensor_type):
         sensor = self.own(stack, self.bind("device_get_sensor", PTR, PTR, ENUM)(
@@ -123,7 +120,7 @@ def imu_reader(sdk):
     return read
 
 
-def capture(directory, serial, uid, stop, output):
+def capture(directory, uid, stop, output):
     """A child process owns the camera. It returns only data and status."""
     logsafe.install(check_fd=False)
     # If the parent must terminate capture, a full queue must not hang child teardown.
@@ -133,7 +130,7 @@ def capture(directory, serial, uid, stop, output):
         sdk = SDK(directory)
         sdk.bind("set_logger_severity", None, ENUM)(6)  # OB_LOG_SEVERITY_OFF
         with ExitStack() as stack:
-            device = sdk.device(stack, directory, serial, uid)
+            device = sdk.device(stack, directory, uid)
             pipe = sdk.own(stack, sdk.bind("create_pipeline_with_device", PTR, PTR)(
                 device), "delete_pipeline")
             config = sdk.own(stack, sdk.bind("create_config", PTR)(), "delete_config")

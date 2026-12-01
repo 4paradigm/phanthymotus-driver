@@ -1,9 +1,8 @@
 """Publish the head and chest Gemini 335Lg IMUs through one read-only Sensor card."""
 
 import json
+import math
 import multiprocessing as mp
-import os
-from pathlib import Path
 import queue
 import re
 import threading
@@ -14,33 +13,35 @@ from .imu_orbbec import IMU_HZ, capture
 
 
 IMU_PUBLISH_HZ = 10
-IMU_FIELDS = {**{f"accel_{axis}_m_s2": None for axis in "xyz"},
-              **{f"gyro_{axis}_rad_s": None for axis in "xyz"},
-              **{f"orientation_{axis}": None for axis in "xyzw"},
-              "orientation_source": None,
-              "orientation_reference": None}
+SDK_DIR = "/opt/orbbec-sdk"  # Baked into the image by the Dockerfile.
+SIDES = ("head", "chest")
+
+
+def rpy(orientation):
+    """Roll, pitch, yaw in radians from an XYZW quaternion."""
+    x, y, z, w = orientation
+    return [math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)),
+            math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x)))),
+            math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))]
 
 
 class _ImuStream:
     """One capture worker and its latest sample."""
 
-    def __init__(self, serial, directory, frame_id, uid=""):
-        self.serial, self.directory, self.uid = serial, directory, uid
-        self.frame_id = frame_id
+    def __init__(self, uid, directory, frame_id):
+        self.uid, self.directory, self.frame_id = uid, directory, frame_id
         self.lock = threading.RLock()
         self.thread = None
         self.stop_capture = threading.Event()
-        self.received = self.values = self.device_stamp = None
+        self.received = self.sample = self.device_stamp = None
         self.error = None
-        self.count = 0
         self.worker_context = mp.get_context("spawn")
 
     def payload(self):
+        """The same IMU fields as the other robots' `state/imu`, plus stream status."""
         with self.lock:
             age = None if self.received is None else time.monotonic() - self.received
-            if not (self.serial or self.uid):
-                state = "unconfigured"
-            elif self.thread is None or self.stop_capture.is_set():
+            if self.thread is None or self.stop_capture.is_set():
                 state = "idle"
             elif self.error:
                 state = "reconnecting"
@@ -48,20 +49,21 @@ class _ImuStream:
                 state = "waiting"
             else:
                 state = "online" if age < 1 else "stale"
-            result = {"state": state, "available": state == "online",
-                      "frame_id": self.frame_id, "frame_count": self.count,
-                      "age_ms": None if age is None else round(age * 1000),
-                      "device_stamp_us": self.device_stamp if state == "online" else None,
-                      "error": self.error}
-            result.update(IMU_FIELDS)
-            if state == "online":
-                result.update(self.values)
-            return result
+            accel, gyro, orientation = self.sample if state == "online" else (None, None, None)
+            return {
+                # XYZW from the filter; [w, x, y, z] like the other robots' IMUs.
+                "quaternion": None if orientation is None else [orientation[3], *orientation[:3]],
+                "gyroscope": None if gyro is None else list(gyro),
+                "accelerometer": None if accel is None else list(accel),
+                "rpy": None if orientation is None else rpy(orientation),
+                "frame_id": self.frame_id,
+                "device_stamp_us": self.device_stamp if state == "online" else None,
+                "state": state,
+                "error": self.error,
+            }
 
     def start(self):
         with self.lock:
-            if not (self.serial or self.uid):
-                return
             previous = self.thread if self.stop_capture.is_set() else None
         if previous is not None:
             previous.join(timeout=3)
@@ -71,15 +73,14 @@ class _ImuStream:
                     raise RuntimeError("camera is still stopping")
                 return
             self.stop_capture = threading.Event()
-            self.received = self.values = self.device_stamp = self.error = None
-            self.count = 0
+            self.received = self.sample = self.device_stamp = self.error = None
             self.thread = threading.Thread(target=self.run, name=self.frame_id, daemon=True)
             self.thread.start()
 
     def stop(self):
         with self.lock:
             self.stop_capture.set()
-            self.received = self.values = self.device_stamp = self.error = None
+            self.received = self.sample = self.device_stamp = self.error = None
 
     def join(self):
         if self.thread:
@@ -89,22 +90,14 @@ class _ImuStream:
         with self.lock:
             if self.stop_capture.is_set() or time.monotonic() - received >= 1:
                 return
-            self.received, self.device_stamp = received, stamp
-            self.count += 1
+            self.received, self.device_stamp, self.sample = received, stamp, data
             self.error = None
-            accel, gyro, orientation = data
-            self.values = {**{f"accel_{axis}_m_s2": v for axis, v in zip("xyz", accel)},
-                           **{f"gyro_{axis}_rad_s": v for axis, v in zip("xyz", gyro)}}
-            if orientation is not None:
-                self.values.update({f"orientation_{axis}": v for axis, v in zip("xyzw", orientation)})
-                self.values["orientation_source"] = "accel_gyro_fusion"
-                self.values["orientation_reference"] = "gravity_up_initial_heading"
 
     def run_capture(self):
         child_stop = self.worker_context.Event()
         output = self.worker_context.Queue(maxsize=1)
         child = self.worker_context.Process(
-            target=capture, args=(self.directory, self.serial, self.uid, child_stop, output), daemon=True)
+            target=capture, args=(self.directory, self.uid, child_stop, output), daemon=True)
         try:
             child.start()
             deadline = time.monotonic() + 12
@@ -140,50 +133,40 @@ class _ImuStream:
                     if self.stop_capture.is_set():
                         return
                     self.error = str(exc)[:300]
-                    self.received = self.values = self.device_stamp = None
+                    self.received = self.sample = self.device_stamp = None
                 self.stop_capture.wait(3)
 
 
 class HeliosImu:
     PREFIX = "imu"
-    TOPIC_PATH = "state/imu"
     DESCRIPTION = (
-        "Helios 头部和胸部相机 IMU，各自在相机坐标系下输出三轴加速度（m/s²）、"
-        "三轴角速度（rad/s）和估算姿态四元数（XYZW）。"
-        f"各以 {IMU_HZ} Hz 采集，合并为约 {IMU_PUBLISH_HZ} Hz 的 JSON 流。"
-        "head_ 和 chest_ 分别标识头部和胸部，两颗相机各自计时。"
-        "横滚和俯仰参考重力，偏航以初始化航向为零点，随时间可能漂移。"
-        "初始化完成前四元数留空，停流或过期时清空测量值。"
+        "Helios head and chest camera IMUs, published on state/imu/head and state/imu/chest "
+        "with the same fields as other robots' IMUs: quaternion [w,x,y,z], gyroscope rad/s, "
+        "accelerometer m/s² and rpy rad, each in its own camera frame. "
+        f"Sampled at {IMU_HZ} Hz per camera and published at about {IMU_PUBLISH_HZ} Hz. "
+        "Roll and pitch follow gravity; yaw starts at zero and can drift. quaternion and rpy "
+        "are null until the filter initialises, and all measurements are null while a camera "
+        "is stopped or stale."
     )
-    SAMPLE_FIELDS = ("state", "available", "frame_id", "frame_count", "age_ms",
-                     "device_stamp_us", "error", *IMU_FIELDS)
 
-    def __init__(self, namespace, ros2):
+    def __init__(self, config, namespace, ros2, sdk_dir=SDK_DIR):
         self.ros2 = ros2
-        self.directory = Path(os.getenv("HELIOS_ORBBEC_SDK_DIR", "/opt/orbbec-sdk"))
         self.configuration_error = None
+        cameras = config.get("imu_cameras", {})
         try:
-            head_serial = camera_identifier("HELIOS_ORBBEC_HEAD_IMU_SERIAL")
-            chest_serial = camera_identifier("HELIOS_ORBBEC_IMU_SERIAL")
-            head_uid = camera_identifier("HELIOS_ORBBEC_HEAD_IMU_UID", "gmsl2-0")
-            chest_uid = camera_identifier("HELIOS_ORBBEC_CHEST_IMU_UID", "gmsl2-2")
-            if bool(head_serial) != bool(chest_serial):
-                raise ValueError("set both camera serial overrides or leave both empty")
-            if (head_serial or head_uid) == (chest_serial or chest_uid):
+            uids = {side: camera_uid(cameras.get(side, {}).get("uid"), side) for side in SIDES}
+            if uids["head"] == uids["chest"]:
                 raise ValueError("head and chest IMU must use different cameras")
         except ValueError as exc:
             self.configuration_error = str(exc)
-            head_serial = chest_serial = head_uid = chest_uid = ""
-        self.head = _ImuStream(
-            head_serial, self.directory,
-            os.getenv("HELIOS_ORBBEC_HEAD_IMU_FRAME_ID", "helios_gemini_head_imu_frame"), head_uid)
-        self.chest = _ImuStream(
-            chest_serial, self.directory,
-            os.getenv("HELIOS_ORBBEC_IMU_FRAME_ID", "helios_gemini_imu_frame"), chest_uid)
-        self.topics = [{"topic": f"/{namespace}/{self.TOPIC_PATH}", "format": "data/json"}]
+            uids = dict.fromkeys(SIDES, "")
+        self.streams = {side: _ImuStream(uids[side], sdk_dir, cameras.get(side, {}).get(
+            "frame_id", f"helios_gemini_{side}_imu_frame")) for side in SIDES}
+        self.topics = [{"topic": f"/{namespace}/state/imu/{side}", "format": "data/json"} for side in SIDES]
         self.lifecycle_lock = threading.Lock()
         self.publishing = False
-        self.node = self.publisher = self.message_type = None
+        self.node = self.message_type = None
+        self.publishers = {}
         self.closed = False
 
     def get_tool(self):
@@ -198,35 +181,23 @@ class HeliosImu:
         if action == "stop":
             with self.lifecycle_lock:
                 self.publishing = False
-                self.head.stop()
-                self.chest.stop()
-                if self.publisher is not None:
-                    self.publish_status()
+                for stream in self.streams.values():
+                    stream.stop()
             return {"state": "idle"}
         if action == "info":
             return {**self.get_tool(), **self.payload()}
         if action in ("read", self.PREFIX):
-            return self.payload()
+            return {**self.payload(), "topic_out": self.topics}
         return None
 
     def payload(self):
-        head, chest = self.head.payload(), self.chest.payload()
-        # Retain the original chest keys for existing ROS and MCP consumers.
-        return {
-            **{f"{side}_{key}": sample[key]
-               for side, sample in (("head", head), ("chest", chest))
-               for key in self.SAMPLE_FIELDS},
-            **chest,
-            "timestamp_ms": int(time.time() * 1000),
-            "source_hz": IMU_HZ,
-            "publish_hz": IMU_PUBLISH_HZ,
-            "topic_out": self.topics,
-        }
+        return {side: stream.payload() for side, stream in self.streams.items()}
 
     def publish_status(self):
-        msg = self.message_type()
-        msg.data = json.dumps(self.payload(), allow_nan=False)
-        self.publisher.publish(msg)
+        for side, sample in self.payload().items():
+            msg = self.message_type()
+            msg.data = json.dumps(sample, allow_nan=False)
+            self.publishers[side].publish(msg)
 
     def publish_if_active(self):
         with self.lifecycle_lock:
@@ -243,13 +214,14 @@ class HeliosImu:
 
         node = Node("helios_camera_imu", context=self.ros2.ctx_core, start_parameter_services=False)
         try:
-            publisher = node.create_publisher(String, self.topics[0]["topic"], qos_profile_sensor_data)
+            publishers = {side: node.create_publisher(String, topic["topic"], qos_profile_sensor_data)
+                          for side, topic in zip(SIDES, self.topics)}
             node.create_timer(1 / IMU_PUBLISH_HZ, self.publish_if_active)
             self.ros2.executor_core.add_node(node)
         except Exception:
             node.destroy_node()
             raise
-        self.node, self.publisher, self.message_type = node, publisher, String
+        self.node, self.publishers, self.message_type = node, publishers, String
 
     def start_capture(self):
         with self.lifecycle_lock:
@@ -257,19 +229,16 @@ class HeliosImu:
                 return {"state": "error", "message": "IMU driver is stopping"}
             if self.configuration_error:
                 return {"state": "error", "message": self.configuration_error}
-            if not all((self.directory / file).is_file() for file in
-                       ("libOrbbecSDK.so.2.9.3", "OrbbecSDKConfig.xml")):
-                return {"state": "error", "message": "Orbbec SDK 2.9.3 is missing from the configured mount"}
             if self.node is None:
                 self.create_publisher()
             try:
-                self.head.start()
-                self.chest.start()
+                for stream in self.streams.values():
+                    stream.start()
                 self.publishing = True
             except RuntimeError as exc:
                 self.publishing = False
-                self.head.stop()
-                self.chest.stop()
+                for stream in self.streams.values():
+                    stream.stop()
                 return {"state": "error", "message": str(exc)}
             return {"state": "running"}
 
@@ -277,18 +246,18 @@ class HeliosImu:
         with self.lifecycle_lock:
             self.closed = True
             self.publishing = False
-            self.head.stop()
-            self.chest.stop()
+            for stream in self.streams.values():
+                stream.stop()
             if self.node is not None:
                 self.ros2.executor_core.remove_node(self.node)
                 self.node.destroy_node()
-                self.node = self.publisher = self.message_type = None
-        self.head.join()
-        self.chest.join()
+                self.node = self.message_type = None
+                self.publishers = {}
+        for stream in self.streams.values():
+            stream.join()
 
 
-def camera_identifier(name, default=""):
-    value = os.getenv(name, "").strip() or default
-    if value and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
-        raise ValueError(f"invalid {name}")
+def camera_uid(value, side):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+        raise ValueError(f"imu_cameras.{side}.uid must name the camera's GMSL2 link")
     return value
