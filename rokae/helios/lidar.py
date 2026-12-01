@@ -15,10 +15,9 @@ from common.vendor_runtime import tool
 from .sdk_lidar_worker import HEADER, MAGIC, MAX_POINTS, MAX_STAMP_NS, SOURCES, XYZ
 
 STALE_S = 2
-SDK_SUBSCRIPTION_WINDOW_S = 1.48
+NO_FRAME_TIMEOUT_S = 5
 PREVIEW_POINTS = 6000
 PREVIEW_MAX_SKEW_NS = 250_000_000
-XYZI = struct.Struct("<ffff")
 
 
 @dataclass(frozen=True)
@@ -50,16 +49,17 @@ def pack_preview(clouds):
     budget = PREVIEW_POINTS // len(clouds)
     counts = [min(cloud.count, budget) for cloud in clouds]
     point_count = sum(counts)
-    data = bytearray(8 + point_count * XYZI.size)
-    struct.pack_into("<II", data, 0, XYZI.size, point_count)
+    data = bytearray(8 + point_count * XYZ.size)
+    struct.pack_into("<II", data, 0, XYZ.size, point_count)
     offset = 8
     for cloud, count in zip(clouds, counts):
         for index in range(count):
             point = index * cloud.count // count
             x, y, z = XYZ.unpack_from(cloud.xyz, point * XYZ.size)
-            # The Helios Core view maps preview (-Y, +Z, -X) to scene axes.
-            XYZI.pack_into(data, offset, -x, -y, z, 0.0)
-            offset += XYZI.size
+            # The renderer's default axes show (x, -y, -z) as chassis forward,
+            # left and up: a rotation about X, not a mirror.
+            XYZ.pack_into(data, offset, x, -y, -z)
+            offset += XYZ.size
     return data
 
 
@@ -132,34 +132,36 @@ class SdkLidarClient:
                 writer.close()
                 await writer.wait_closed()
 
-    async def _run(self):
+    async def _read(self, stream):
+        """Store clouds until stop; a pending read survives polls so no frame is cut."""
         loop = asyncio.get_running_loop()
+        last = loop.time()
+        read = None
+        try:
+            while not self._stop.is_set():
+                read = read or asyncio.ensure_future(read_cloud(stream))
+                if not (await asyncio.wait({read}, timeout=.2))[0]:
+                    if loop.time() - last > NO_FRAME_TIMEOUT_S:
+                        raise asyncio.TimeoutError
+                    continue
+                source, cloud = read.result()
+                read, last = None, loop.time()
+                with self._lock:
+                    self._latest[source] = cloud
+        finally:
+            if read is not None:
+                read.cancel()
+
+    async def _run(self):
         while not self._stop.is_set():
-            failed = updated = False
-            deadline = loop.time() + SDK_SUBSCRIPTION_WINDOW_S
             try:
                 async with self._worker_stream() as stream:
-                    while not self._stop.is_set():
-                        # A fresh SDK subscription starts near the newest published frame.
-                        remaining = max(0.0, deadline - loop.time())
-                        source, cloud = await asyncio.wait_for(read_cloud(stream), remaining)
-                        with self._lock:
-                            previous = self._latest.get(source)
-                            if (previous is None or cloud.stamp_ns > previous.stamp_ns
-                                    or (cloud.stamp_ns != previous.stamp_ns
-                                        and cloud.received_s - previous.received_s > STALE_S)):
-                                self._latest[source] = cloud
-                                updated = True
-            except asyncio.TimeoutError:
-                # Keep recent clouds across normal rotations for the dual preview.
-                pass
-            except (OSError, EOFError, ValueError):
-                failed = True
-            finally:
-                if failed or self._stop.is_set():
-                    with self._lock:
-                        self._latest.clear()
-            if not self._stop.is_set() and (failed or not updated):
+                    await self._read(stream)
+            except (asyncio.TimeoutError, OSError, EOFError, ValueError):
+                pass  # A silent, broken or exited worker is replaced.
+            with self._lock:
+                self._latest.clear()
+            if not self._stop.is_set():
                 await asyncio.sleep(1)
 
 
@@ -188,6 +190,9 @@ class HeliosLidar:
         )
 
     def start(self):
+        pass  # Core starts acquisition with the card, not with the driver.
+
+    def _start_capture(self):
         with self._lifecycle_lock:
             if self._node is not None or not self._client.installed:
                 return
@@ -225,7 +230,8 @@ class HeliosLidar:
                 nonlocal displayed
                 clouds = self._client.snapshot()
                 for source, cloud in clouds.items():
-                    if last_sent.get(source) == cloud.stamp_ns:
+                    # A full cloud is megabytes; serialize it only for a subscriber.
+                    if last_sent.get(source) == cloud.stamp_ns or not native[source].get_subscription_count():
                         continue
                     msg = PointCloud2(height=1, width=cloud.count, fields=fields, is_dense=True,
                                       point_step=XYZ.size, row_step=len(cloud.xyz))
@@ -288,7 +294,7 @@ class HeliosLidar:
         if action in (self.NAME, "read", "status", "start", "config"):
             with self._lifecycle_lock:
                 if action == "start":
-                    self.start()
+                    self._start_capture()
                     if self._node is None:
                         raise ValueError("Helios lidar SDK unavailable: check the Python runtime and VMR SDK mounts")
                 clouds = self._client.snapshot() if self._node is not None else {}

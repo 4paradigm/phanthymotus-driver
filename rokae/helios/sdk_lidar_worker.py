@@ -2,8 +2,8 @@
 
 import math
 import os
-import struct
 import sys
+import struct
 import threading
 from array import array
 
@@ -40,23 +40,31 @@ def main(host, port, data_fd):
     if not rpc.init_client(config) or not point_cloud.has_point_cloud_dev():
         return 1
 
+    # The callback only keeps the newest frame per lidar. Packing runs on this
+    # thread, and a frame that arrives while it is busy replaces the unsent one,
+    # so a slow pack drops frames instead of queueing them in the SDK.
+    latest = {}
+    ready = threading.Condition()
+
+    def receive(frame):
+        location, stamp = frame.location, frame.timestamp_ns
+        if location in SOURCES and 0 < stamp <= MAX_STAMP_NS:
+            with ready:
+                latest[location] = (stamp, frame.points)
+                ready.notify()
+
+    point_cloud.point_cloud_pub(receive)
     with os.fdopen(int(data_fd), "wb") as output:
-        lock = threading.Lock()
-
-        def receive(frame):
-            location, stamp = frame.location, frame.timestamp_ns
-            if location not in SOURCES or not 0 < stamp <= MAX_STAMP_NS:
-                return
-            data = pack_points(frame.points)
+        while True:
+            with ready:
+                while not latest:
+                    ready.wait()
+                location, (stamp, points) = latest.popitem()
+            data = pack_points(points)
             if data:
-                with lock:
-                    output.write(HEADER.pack(MAGIC, location, stamp, len(data) // 3))
-                    output.write(data)
-                    output.flush()
-
-        point_cloud.point_cloud_pub(receive)
-        threading.Event().wait()
-    return 0
+                output.write(HEADER.pack(MAGIC, location, stamp, len(data) // 3))
+                output.write(data)
+                output.flush()
 
 
 if __name__ == "__main__":
