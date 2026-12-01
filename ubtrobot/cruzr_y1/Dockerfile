@@ -3,7 +3,7 @@ FROM ${ROS_BASE_IMAGE}
 
 WORKDIR /work
 COPY common/ /work/common/
-COPY main.py device.py config.yaml driver.yaml requirements.txt /work/
+COPY main.py device.py cards.py config.yaml driver.yaml requirements.txt /work/
 
 RUN python3 -m pip install --no-cache-dir -r /work/requirements.txt
 

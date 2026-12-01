@@ -46,9 +46,9 @@ class CardContractTests(unittest.TestCase):
                  ImuSensorPlugin({}, "test", worker, None).get_tool(),
                  LidarSensorPlugin({}, "test", worker, None).get_tool(),
                  EstopSensorPlugin({}, "test", worker, None).get_tool()]
-        self.assertEqual(["loco", "arm", "light", "camera_head", "camera_head_depth",
+        self.assertEqual(["loco", "arm", "light", "camera_head", "camera_depth",
                           "camera_left_arm", "camera_left_arm_depth", "camera_right_arm",
-                          "camera_right_arm_depth", "joints", "imu", "lidar", "estop"],
+                          "camera_right_arm_depth", "joints", "imu", "laser_scan", "estop"],
                          [item["name"] for item in tools])
         self.assertEqual(["actuator", "actuator", "actuator", "sensor", "sensor", "sensor",
                           "sensor", "sensor", "sensor", "sensor", "sensor", "sensor", "sensor"],

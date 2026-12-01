@@ -1,94 +1,81 @@
-# Cruzr Y1 Driver
+# Cruzr Y1 驱动
 
-This first implementation keeps ROSA calls in a small worker on the navigation
-board and exposes the initial control cards through the repository's shared MCP
-and domain-42 runtime. The worker binds only to `127.0.0.1:15741`; the driver
-container uses host networking to reach it. It calls the documented ROSA
-`Chassis`, `JointGroupController` and `LightGroupController` interfaces. It does
-not assume any undocumented Cruzr Y1 robot-side ROS topic names.
+通过板端官方 ROSA Python SDK worker 接入硬件，容器复用 `common.vendor_runtime` 暴露 MCP，并仅在 loopback DDS domain 42 发布 Agent Core 数据。worker 默认监听 `127.0.0.1:15741`，容器使用 host 网络。使用标准 RPC 接口，不猜测机器人内部 ROS topic。
 
-## Implemented cards
+## 卡片与功能边界
 
-| Card | Implemented operations | Notes |
+| 卡片 | 类型与能力 | 对齐方式 |
 |---|---|---|
-| `loco` | `drive`, `brake`, `park`, `enter_free_drive`, `info` | `drive` and free-drive require `confirm_motion: true`; a drive request is a single watchdog-bounded velocity command, not navigation. |
-| `arm` | `enable`, `disable`, `set_positions`, `info` | Joint positions use degrees at the card boundary and convert to radians in the worker. `set_positions` returns `state: moving` with an `action_id`; the worker waits for measured positions within 0.02 rad and sends the terminal result through ACP. Motion and enabling require explicit confirmation. |
-| `light` | `set_effect`, `turn_off`, `info` | Only the documented cyan breathing example and off are exposed. |
-| `camera_head` | `start`, `stop`, `info` | Uses the documented `camera-head-rgbd` Camera entity and `color` stream, publishing JPEG frames on Agent Core domain 42. |
-| `camera_left_arm`, `camera_right_arm` | `start`, `stop`, `info` | Use the documented wrist RGB-D camera entity IDs and the same `color` stream contract. Chassis stereo/ToF cameras remain profile-driven until their stream IDs are confirmed from `list_supported_stream_profiles`. |
-| `camera_head_depth`, `camera_left_arm_depth`, `camera_right_arm_depth` | `start`, `stop`, `info` | Use each RGB-D camera's documented `depth` stream and publish `image/depth-zlib` (`16UC1`). |
-| `joints` | `start`, `stop`, `info` | Polls the documented `dual-arms.observe_states()` stream and publishes the latest arm joint positions, velocities and efforts as JSON. |
-| `imu` | `start`, `stop`, `info` | Polls `imu-chassis-front.get_latest_measurement()` and preserves the documented acceleration, angular velocity, orientation and magnetic-field fields. |
-| `lidar` | `start`, `stop`, `info` | Starts `lidar-chassis-front`, polls `get_latest_scan()`, and publishes `sensor_msgs/LaserScan` on `sensor/lidar2d`. |
-| `estop` | `start`, `stop`, `info` | Polls `dual-arms.observe_statuses()` and reports the documented per-joint estop/fault flags. |
+| `loco` | 执行；`move(vx, vy, vyaw, duration)`、`stop_move`；保留 `drive`、`brake`、`park`、`enter_free_drive` | 与 G1 同名并提供限时速度动作；`drive` 是一次看门狗指令，不是导航 |
+| `arm` | 执行；`move_pos(left_positions, right_positions)`、`enable`、`disable`、`info`；保留 `set_positions` | 与 Tianyi 关节位置卡同一职责；角度用度，关节顺序按 Y1 产品定义，不借用其他机器人的顺序 |
+| `light` | 执行；文档示例的青色呼吸灯和关闭 | 只暴露已确认灯效 |
+| `camera_head` / `camera_depth` | 传感器；头部 RGB / 深度 | 名称与 Tianyi/G1 对齐；`image/jpeg` / `image/depth-zlib` |
+| `camera_left_arm`、`camera_right_arm` 及各自 `_depth` | 传感器；左右腕 RGB-D | 位置命名明确，两路流独立启停 |
+| `camera_front`、`camera_rear` | 传感器；底盘前后双目中的左目彩色流 | 根据设备报告的流类型和 viewpoint 查询实际 ID |
+| `camera_left_depth`、`camera_right_depth` | 传感器；底盘左右 ToF 深度 | 查询设备实际深度流，要求支持标准深度 profile |
+| `laser_scan` | 传感器；前侧二维扫描 `sensor_msgs/LaserScan` / `sensor/lidar` | 使用 Tianyi 二维扫描卡名称，不与 G1 的 `lidar_cloud` 三维点云混淆 |
+| `joints` | 传感器；实测位置、可选速度和力矩 | 提供实际 URDF 后输出 `sensor/skeleton`；无模型时明确降级 `data/json`，避免显示错误的默认人形几何 |
+| `model` | 资源；返回实际 URDF | 与 Tianyi/G1 的 `model` 资源契约一致；无资产则返回 unavailable，不伪造模型 |
+| `imu` | 传感器；底盘前侧测量 JSON | 与成熟驱动同名；保留 ROSA 的可用字段，不补零伪造姿态 |
+| `estop` | 传感器；底盘及关节急停反馈 | 缺失反馈时返回 `null` / 不完整覆盖；不会把未知报告成急停已解除 |
+| `loco_state` | 传感器；底盘里程计 `state/odom` | 使用 `common.odom` 的 `motus.odom/1`、`odom_interface`；保留原始位姿/协方差，未测轴为 null |
+| `chassis_state` | 传感器；底盘模式、moving、estop、fault | 与里程计、运动命令职责分开 |
+| `nav` | 执行；`move_to(x,y,yaw,map_uuid,speed)`、`cancel`、`action_status` | 使用 Tianyi 导航卡名称及 move_to/cancel 动作；速度明确为 m/s，yaw 为 rad |
+| `localization` | 执行；`localize`、`cancel`、`action_status` | 调用内置 Localization 技能，可能重新定位；不是轮速里程计 |
+| `lift` | 执行；`move(target_height)`、`cancel`、`action_status` | 调用内置 Lift；与双臂控制分开，占用 torso 资源 |
 
-All physical command tools declare their `x-resource`. Arm calls are serialized.
-`set_positions` is an ACP action: the initial call returns after validation and
-the worker later reports `completed` or `error` for the same `action_id` after
-it sees target feedback. The chassis `drive` API acknowledges a short velocity
-command and its watchdog stops it after the configured timeout.
+所有传感器支持 `start`、`stop`、`info`。以上是共享语义的对齐，不宣称 Y1 支持 G1 的步态、预置手势、遥操控制权交接或其他硬件专有动作。
 
-The camera card follows the public Cruzr Y1 camera guide: the board worker opens
-`camera-head-rgbd`, starts the `color` stream, captures fresh frames, and the
-container converts the documented RGB encodings to `sensor_msgs/CompressedImage`
-with `format: jpeg`. The card is deliberately limited to color until the depth
-profile and the repository's fixed `image/depth-zlib` geometry contract are
-verified on the robot.
+## 动作完成与冲突处理
 
-## Board worker
+- `loco.move` 持续刷新底盘看门狗，到时或取消后发 stop，看到 `moving=false` 才完成 ACP。速度 admission cap 默认 0.1 m/s、0.2 rad/s；看门狗默认 100 ms。
+- `arm.move_pos` / `set_positions` 返回 action_id，后台等待关节反馈进入 0.02 rad 容差后完成 ACP。SDK JointTarget 的未使用字段显式传 None。并发位置动作会拒绝，不偷偷排队。
+- `nav`、`localization`、`lift` 动态读取 `skill-catalog`，使用实际包 ID 和最高已注册版本；跨包同名时拒绝执行。仅允许 Navigation、Localization、Lift 三种技能。用官方 WorkflowRepository 创建本驱动工作流，再通过 WorkflowScheduler 启动和观察。
+- 只有 `succeeded`、`failed`、`stopped` 终态能结束对应物理动作。cancel 是请求，不能当成已停止。网络故障或超时保留 action_id / 工作流 ID，报告结果未知，可用 action_status / cancel 恢复核对。
+- 本地速度动作与导航、定位共用底盘所有权；未知结果时保留占用。独立物理急停始终由操作员掌握。工作流记录会保留在机器人仓库，便于排查；不会删除操作员的工作流。
+- `list` 查询真实技能目录及其 schema。运动操作要求 `confirm_motion: true`。lift 的单位及上下限未由公开 schema 明确，必须先配置下述已验证值，未配置时拒绝发出运动请求。
 
-Install `deploy/worker` on the Cruzr Y1 navigation board, where the official
-Python SDK is available, then run `install.sh` there. The service uses the
-official SDK package reference from the developer guide and listens on loopback
-only. The MCP container is intended to run on the same host; the worker is not
-exposed to the robot LAN.
+## 部署与配置
 
-The worker API is a small HTTP JSON RPC contract implemented by this driver:
+将 `deploy/worker/` 安装到有官方 SDK 的板端，运行 `bash install.sh`。systemd 默认用户为文档示例的 `3rbadm`，使用前确认该用户、uv 路径和 SDK 环境。头部/腕部硬件在运控板，底盘传感器在导航板；标准 RPC 的跨板连通性仍需实机验证，不能从同机 loopback 测试推断。
 
-- `GET /health` reports worker readiness.
-- `POST /rpc` accepts `{ "id", "method", "params" }` and returns the matching
-  `id` with either `result` or `error`.
-
-The worker serializes ROSA calls through one asyncio loop. Its HTTP listener is
-loopback-only; do not change the bind address to a LAN interface. Arm feedback
-waits are bounded to 40 seconds; a timeout reports an error while the hardware
-controller may still be completing its target.
-The current chassis service ID defaults to `chassis`, matching the guide's
-examples, but the product reference does not confirm that product-specific
-value. The worker supports overriding it with
-`CRUZR_Y1_CHASSIS_SERVICE_ID`; verify the actual ID on the robot before testing
-the base card. The arm group `dual-arms` and light group `light-group-chassis`
-are listed in the Cruzr Y1 product reference.
-
-## Build and local checks
-
-From the repository root:
+可在 `/etc/default/cruzr-y1-rosa-worker` 覆盖 worker 环境：
 
 ```sh
-./build.sh ubtrobot/cruzr_y1
-PYTHONPATH=ubtrobot/cruzr_y1 python3 -m unittest discover \
-  -s ubtrobot/cruzr_y1 -p 'test_*.py' -v
-python3 scripts/check_service_yml.py ubtrobot/cruzr_y1
+CRUZR_Y1_CHASSIS_SERVICE_ID=chassis
+# 仅在确认实际 JointControlService 服务名后设置：
+# CRUZR_Y1_JOINT_CONTROL_SERVICE_ID=<实际服务名>
 ```
 
-The ROSA package repository referenced by the official documentation returned
-“Repository not found” in this development environment, so the worker dependency
-installation and Docker image build still need to be verified in an environment
-with access to that vendor repository. Unit tests cover the MCP card contracts
-and worker RPC client without importing ROSA or contacting a robot.
+`chassis` 只是指南示例，可覆盖。未配置 JointControlService 时，joints 保持双臂反馈并声明 coverage；配置后调用 get_joint_ids，订阅全部实际关节，包括设备提供的升降关节。
 
-## Not yet implemented / hardware verification required
+容器的 `config.yaml` 可通过共享运行时的 CONFIG_PATH 替换。关键部署项：
 
-Read-only sensor cards for odometry and battery, built-in navigation
-skills, lift control and gripper integration are not exposed yet. Their live
-payloads, stream subscriptions and exact lifecycle semantics need the official
-package and a connected Cruzr Y1. The published
-reference also differs from the quickstart sample in built-in-skill package and
-skill IDs; any navigation/skill card must resolve those IDs from
-`SkillCatalog` on the robot before exposing them.
+- `plugins.lift.native_units_per_m`：每米对应的 Lift.targetHeight 原生单位数；必须由 SDK/设备 schema 确认。
+- `plugins.lift.min_height_m` / `max_height_m`：相同零点下已验证的绝对目标高度范围，不能把产品行程直接当成绝对限位。
+- `plugins.model.urdf_path` 或 `CRUZR_Y1_URDF_PATH`：实际 Y1 URDF；建议放 `/opt/phanthy-motus/data/`，部署片段已挂载该目录。关节名称与模型不一致时拒绝输出错误骨架。
+- 相机 `stream_id` 留空时按 get_device_info 的 supported_streams 查询；多路歧义时明确报错，需配置实际 ID / viewpoint，不猜 `color` / `depth`。深度查询 list_supported_stream_profiles 并选择支持的 640×480、16UC1 profile；不支持时明确报错，不误标图像。
 
-The configured linear and angular caps are conservative driver-side settings,
-not measured performance guarantees. Do not use the motion cards on a robot
-until the ROSA package is available and the stop, watchdog, direction, joint
-order, limits, and feedback have been checked in a cleared test area with an
-operator ready to use the physical e-stop.
+相机取帧使用每台相机自己的锁，不阻塞底盘制动。关闭 RGB 只关闭 RGB 流；最后一路流关闭后才关闭相机。worker 状态订阅有超时并释放订阅；RPC 超时取消对应 asyncio task，但不能据此断言硬件未执行。
+
+## 公开资料仍缺少的部分
+
+以下均未声称已经有真实硬件实现：
+
+- **电池**：官方[电池指南](https://ihdev.ubtrobot.com/zh-cn/guides/system-services/system/battery/)为“建设中”，产品页的 48 V / 20 Ah 规格不能替代实时数据服务。
+- **末端执行器**：官方[指南](https://ihdev.ubtrobot.com/zh-cn/guides/system-services/hardware-control/end-effectors/)为“建设中”。产品页只说明可更换末端和二指夹爪 Modbus RTU，缺少具体寄存器、地址、反馈与故障协议，不能伪造 hand/gripper 控制卡。
+- **模型资产**：已实现加载和资源返回，当前公开产品页/参考中未找到实际 URDF/mesh 下载；不把其他机器人的模型当作 Y1。
+
+已接入的来源：[底盘/里程计](https://ihdev.ubtrobot.com/zh-cn/guides/system-services/hardware-control/chassis/)、[产品实体 ID](https://ihdev.ubtrobot.com/zh-cn/reference/cruzry1/overview/)、[内置技能 schema](https://ihdev.ubtrobot.com/zh-cn/reference/cruzry1/builtin-skills/)、[管理工作流](https://ihdev.ubtrobot.com/zh-cn/guides/skills-and-workflows/manage-workflows/)、[执行工作流](https://ihdev.ubtrobot.com/zh-cn/guides/skills-and-workflows/run-workflows/)。
+
+## 验证
+
+```sh
+PYTHONPATH=ubtrobot/cruzr_y1 python3 -m unittest discover -s ubtrobot/cruzr_y1 -p 'test_*.py' -v
+python3 scripts/check_service_yml.py ubtrobot/cruzr_y1
+PYTHONPYCACHEPREFIX=/tmp/cruzr-pycache python3 -m compileall -q ubtrobot/cruzr_y1
+```
+
+离线测试包括卡片清单及成熟驱动名称对齐、里程计字段、急停未知态、模型缺失和关节名称匹配、相机共享流停止、状态订阅超时、限时移动停车失败、技能发现及终态等。测试使用 SDK 替身和 loopback HTTP，不代表实机通过。
+
+官方文档引用的 `cruzry1` SDK 仓库在此前开发环境返回 Repository not found；真实 SDK 安装、镜像构建、跨板通信、硬件方向、单位、限位和急停行为仍需验证。容器本身不安装该 SDK，镜像构建与板端依赖安装是两项独立验证。

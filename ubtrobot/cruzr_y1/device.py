@@ -186,7 +186,7 @@ class LocoPlugin:
             if action == "brake":
                 return {"state": "stopped", **self._worker.call("chassis.stop")}
             if action == "park":
-                return {"state": "parked", **self._worker.call("chassis.park")}
+                return {"state": "accepted", **self._worker.call("chassis.park")}
             if action == "enter_free_drive":
                 _require_confirmation(args)
                 return {"state": "free_drive", **self._worker.call("chassis.enter_free_drive")}
@@ -227,6 +227,7 @@ class ArmPlugin:
         self._worker = worker
         self._notify = notify or _acp_notify
         self._dispatch_lock = threading.Lock()
+        self._active_action = None
 
     def get_tool(self):
         actions = {
@@ -246,7 +247,12 @@ class ArmPlugin:
         }
         schema = action_schema(actions, props)
         schema.update({"x-resource": ["arm_l", "arm_r"], "x-is-dangerous": True})
-        schema["x-completion"] = {"actions": ["set_positions"], "timeout": 60}
+        schema["properties"]["action"]["enum"].append("move_pos")
+        schema["properties"].update(left_positions=array_schema, right_positions=array_schema)
+        schema["x-action-params"]["move_pos"] = {
+            "params": ["left_positions", "right_positions", "confirm_motion"],
+            "description": "绝对关节位置（度）；顺序以本机产品关节定义为准。"}
+        schema["x-completion"] = {"actions": ["set_positions", "move_pos"], "timeout": 60}
         return tool("arm", "actuator", "Cruzr Y1 双臂 14 关节控制；位置以度输入，按产品关节顺序映射。", schema)
 
     def start(self):
@@ -256,6 +262,12 @@ class ArmPlugin:
         return None
 
     def dispatch(self, action: str, args: dict):
+        if action == "move_pos":
+            args = dict(args)
+            for side in ("left", "right"):
+                if side + "_positions" in args:
+                    args[side + "_positions_deg"] = args[side + "_positions"]
+            action = "set_positions"
         with self._dispatch_lock:
             return self._dispatch(action, args)
 
@@ -274,6 +286,8 @@ class ArmPlugin:
             if action == "disable":
                 return {"state": "disabled", **self._worker.call("arm.disable")}
             if action == "set_positions":
+                if self._active_action is not None:
+                    raise ValueError("arm_action_active:" + self._active_action)
                 _require_confirmation(args)
                 positions = {}
                 for side in ("left", "right"):
@@ -283,6 +297,7 @@ class ArmPlugin:
                 if not positions:
                     raise ValueError("provide left_positions_deg or right_positions_deg")
                 action_id = f"cruzr_arm_{uuid4().hex}"
+                self._active_action = action_id
                 threading.Thread(target=self._complete_positions,
                                  args=(action_id, positions), daemon=True,
                                  name="cruzr-arm-action").start()
@@ -294,11 +309,13 @@ class ArmPlugin:
 
     def _complete_positions(self, action_id: str, positions: dict) -> None:
         try:
-            with self._dispatch_lock:
-                result = self._worker.call("arm.set_positions", positions_deg=positions)
+            result = self._worker.call("arm.set_positions", positions_deg=positions)
             self._notify(action_id, "completed", result, "arm")
         except Exception as exc:
             self._notify(action_id, "error", {"error": str(exc)}, "arm")
+        finally:
+            with self._dispatch_lock:
+                self._active_action = None
 
 
 class LightPlugin:
@@ -358,7 +375,9 @@ class CameraPlugin:
         self._ros2 = ros2
         self._name = str(config.get("name", "camera_head"))
         self._camera_id = str(config.get("camera_id", "camera-head-rgbd"))
-        self._stream_id = str(config.get("stream_id", "color"))
+        self._stream_id = config.get("stream_id")
+        self._stream_type = config.get("stream_type", "color")
+        self._viewpoint = config.get("viewpoint")
         self._topic = f"/{namespace}/camera/{self._name.removeprefix('camera_')}"
         self._hz = max(1.0, min(float(config.get("hz", 5.0)), 15.0))
         self._running = False
@@ -368,6 +387,7 @@ class CameraPlugin:
         self._publisher = None
         self._node = None
         self._frames = 0
+        self._frame_received_at = None
         self._last_error = ""
         self._metadata = {}
 
@@ -375,7 +395,7 @@ class CameraPlugin:
         return tool(
             self._name,
             "sensor",
-            f"Cruzr Y1 {self._camera_id} 的 {self._stream_id} 彩色图像流；使用 ROSA 标准 Camera 接口输出 JPEG。",
+            f"Cruzr Y1 {self._camera_id} 彩色图像流；按设备能力查询实际流 ID，输出 JPEG。",
             {"type": "object", "properties": {}},
             topic_out=[{"topic": self._topic, "format": "image/jpeg"}],
         )
@@ -398,10 +418,15 @@ class CameraPlugin:
             if self._running:
                 return self._state()
             self._ensure_ros()
-            self._worker.call("camera.start", camera_id=self._camera_id,
-                              streams=[self._stream_id])
-            self._stop_event.clear()
+            if self._thread is not None and self._thread.is_alive():
+                raise RuntimeError("previous_sensor_worker_still_stopping")
+            response = self._worker.call("camera.start", camera_id=self._camera_id,
+                                         streams=[self._stream_id] if self._stream_id else None,
+                                         stream_type=self._stream_type, viewpoint=self._viewpoint)
+            self._stream_id = response["streams"][0]
+            self._stop_event = threading.Event()
             self._running = True
+            self._frame_received_at = None
             self._last_error = ""
             self._thread = threading.Thread(target=self._capture_loop,
                                             name="cruzr-y1-camera-head", daemon=True)
@@ -413,11 +438,11 @@ class CameraPlugin:
             self._running = False
             self._stop_event.set()
             thread = self._thread
-            self._thread = None
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
         try:
-            self._worker.call("camera.stop", camera_id=self._camera_id)
+            if self._stream_id:
+                self._worker.call("camera.stop_streams", camera_id=self._camera_id, streams=[self._stream_id])
         except WorkerError as exc:
             self._last_error = str(exc)
         return self._state()
@@ -429,7 +454,8 @@ class CameraPlugin:
             try:
                 frame = self._worker.call("camera.capture_frame", camera_id=self._camera_id,
                                           stream_id=self._stream_id, timeout_ms=1000)
-                self._publish_frame(frame)
+                if not self._stop_event.is_set():
+                    self._publish_frame(frame)
             except Exception as exc:
                 self._last_error = str(exc)[:256]
             self._stop_event.wait(max(0.0, interval - (time.monotonic() - started)))
@@ -448,7 +474,9 @@ class CameraPlugin:
             jpeg = self._jpeg(raw, width, height, step, encoding)
             msg = CompressedImage()
             msg.header = Header()
-            msg.header.stamp.sec = int(time.time())
+            now = time.time()
+            msg.header.stamp.sec = int(now)
+            msg.header.stamp.nanosec = int((now - int(now)) * 1_000_000_000)
             msg.header.frame_id = str(frame.get("frame_id") or self._camera_id)
             msg.format = "jpeg"
             msg.data = jpeg
@@ -457,6 +485,7 @@ class CameraPlugin:
                               ("stream_id", "frame_id", "timestamp", "width", "height",
                                "encoding", "step")}
             self._frames += 1
+            self._frame_received_at = time.monotonic()
             self._last_error = ""
         except Exception as exc:
             self._last_error = str(exc)[:256]
@@ -480,8 +509,11 @@ class CameraPlugin:
         return output.getvalue()
 
     def _state(self):
-        result = {"state": "running" if self._running else
-                  ("error" if self._last_error else "idle"),
+        age = None if self._frame_received_at is None else time.monotonic() - self._frame_received_at
+        state = "error" if self._last_error else "idle"
+        if self._running and not self._last_error:
+            state = "loading" if age is None else "stale" if age > 3 else "running"
+        result = {"state": state, "age_s": age,
                   "topic_out": [{"topic": self._topic, "format": "image/jpeg"}],
                   "frames_published": self._frames,
                   "metadata": dict(self._metadata)}
@@ -508,8 +540,10 @@ class DepthCameraPlugin(CameraPlugin):
 
     def __init__(self, config: dict, namespace: str, worker: WorkerClient, ros2):
         depth_config = dict(config)
-        depth_config["stream_id"] = "depth"
-        depth_config["name"] = f"{config.get('name', 'camera_head')}_depth"
+        depth_config["stream_id"] = config.get("depth_stream_id")
+        depth_config["stream_type"] = "depth"
+        depth_config["name"] = ("camera_depth" if config.get("name", "camera_head") == "camera_head"
+                                else f"{config['name']}_depth")
         super().__init__(depth_config, namespace, worker, ros2)
         self._topic = f"/{namespace}/camera/{config.get('name', 'camera_head').removeprefix('camera_')}/depth"
 
@@ -551,13 +585,17 @@ class DepthCameraPlugin(CameraPlugin):
                               ("stream_id", "frame_id", "timestamp", "width", "height",
                                "encoding", "step", "is_big_endian")}
             self._frames += 1
+            self._frame_received_at = time.monotonic()
             self._last_error = ""
         except Exception as exc:
             self._last_error = str(exc)[:256]
 
     def _state(self):
-        result = {"state": "running" if self._running else
-                  ("error" if self._last_error else "idle"),
+        age = None if self._frame_received_at is None else time.monotonic() - self._frame_received_at
+        state = "error" if self._last_error else "idle"
+        if self._running and not self._last_error:
+            state = "loading" if age is None else "stale" if age > 3 else "running"
+        result = {"state": state, "age_s": age,
                   "topic_out": [{"topic": self._topic, "format": "image/depth-zlib"}],
                   "frames_published": self._frames,
                   "metadata": dict(self._metadata)}
@@ -567,6 +605,7 @@ class DepthCameraPlugin(CameraPlugin):
 
 
 class _JsonSensorPlugin:
+    FORMAT = "data/json"
     """Poll a documented ROSA sensor and publish its latest snapshot as JSON."""
 
     def __init__(self, config: dict, namespace: str, worker: WorkerClient, ros2):
@@ -584,6 +623,7 @@ class _JsonSensorPlugin:
         self._last = {}
         self._last_error = ""
         self._samples = 0
+        self._received_at = None
         self._lock = threading.RLock()
 
     def _ensure_ros(self):
@@ -602,15 +642,18 @@ class _JsonSensorPlugin:
     def get_tool(self):
         return tool(self.PREFIX, "sensor", self.DESCRIPTION,
                     {"type": "object", "properties": {}},
-                    topic_out=[{"topic": self._topic, "format": "data/json"}])
+                    topic_out=[{"topic": self._topic, "format": self.FORMAT}])
 
     def start(self):
         with self._lock:
             if self._running:
                 return self._state()
             self._ensure_ros()
-            self._stop_event.clear()
+            if self._thread is not None and self._thread.is_alive():
+                raise RuntimeError("previous_sensor_worker_still_stopping")
+            self._stop_event = threading.Event()
             self._running = True
+            self._received_at = None
             self._last_error = ""
             self._thread = threading.Thread(target=self._poll_loop,
                                             name=f"cruzr-y1-{self.PREFIX}", daemon=True)
@@ -622,7 +665,6 @@ class _JsonSensorPlugin:
             self._running = False
             self._stop_event.set()
             thread = self._thread
-            self._thread = None
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
         return self._state()
@@ -633,11 +675,12 @@ class _JsonSensorPlugin:
             started = time.monotonic()
             try:
                 payload = self._read()
-                if payload is not None:
+                if payload is not None and not self._stop_event.is_set():
                     msg = self._make_message(payload)
                     self._publisher.publish(msg)
                     self._last = payload
                     self._samples += 1
+                    self._received_at = time.monotonic()
                     self._last_error = ""
             except Exception as exc:
                 self._last_error = str(exc)[:256]
@@ -650,9 +693,14 @@ class _JsonSensorPlugin:
         return msg
 
     def _state(self):
-        result = {"state": "running" if self._running else
-                  ("error" if self._last_error else "idle"),
-                  "topic_out": [{"topic": self._topic, "format": "data/json"}],
+        age = None if self._received_at is None else time.monotonic() - self._received_at
+        state = "idle"
+        if self._running:
+            state = "error" if self._last_error else "loading" if age is None else "stale" if age > 3 else "running"
+        elif self._last_error:
+            state = "error"
+        result = {"state": state, "age_s": age,
+                  "topic_out": [{"topic": self._topic, "format": self.FORMAT}],
                   "samples_published": self._samples,
                   "latest": self._last}
         if self._last_error:
@@ -676,24 +724,25 @@ class _JsonSensorPlugin:
         raise NotImplementedError
 
 
-def _vector(value):
-    if value is None:
-        return None
-    if isinstance(value, dict):
-        return {axis: value.get(axis) for axis in ("x", "y", "z")}
-    return value
-
-
 class JointsSensorPlugin(_JsonSensorPlugin):
     PREFIX = "joints"
     DESCRIPTION = "Cruzr Y1 双臂关节实时状态；位置、速度和力矩保持 ROSA 的实际可用字段。"
 
-    def __init__(self, config, namespace, worker, ros2):
+    def __init__(self, config, namespace, worker, ros2, model=None):
         super().__init__(config, namespace, worker, ros2)
+        self._model = model
+        self.FORMAT = "sensor/skeleton" if model and model.urdf else "data/json"
         self._topic = f"/{namespace}/state/joints"
 
+    def _state(self):
+        out = super()._state()
+        out["coverage"] = "dual-arms"
+        if self.FORMAT != "sensor/skeleton":
+            out["degraded"] = "official_urdf_not_supplied; publishing raw JSON to avoid wrong fallback geometry"
+        return out
+
     def _read(self):
-        raw = self._worker.call("arm.latest")
+        raw = self._worker.call("joints.latest")
         states = raw.get("states", []) if isinstance(raw, dict) else []
         joints = []
         for state in states:
@@ -704,9 +753,12 @@ class JointsSensorPlugin(_JsonSensorPlugin):
                 joint["dq"] = state["velocity"]
             if state.get("effort") is not None:
                 joint["tau"] = state["effort"]
+            if self._model and self._model.urdf and joint["name"] not in self._model.joint_names:
+                raise ValueError("URDF joint name mismatch:" + str(joint["name"]))
             joints.append(joint)
         return {"joints": joints, "sequence": raw.get("sequence"),
-                "timestamp_ms": int(time.time() * 1000)}
+                "timestamp_ms": int(time.time() * 1000), "coverage": raw.get("coverage"),
+                "all_joints": raw.get("all_joints", False)}
 
 
 class ImuSensorPlugin(_JsonSensorPlugin):
@@ -729,38 +781,33 @@ class ImuSensorPlugin(_JsonSensorPlugin):
 
 class EstopSensorPlugin(_JsonSensorPlugin):
     PREFIX = "estop"
-    DESCRIPTION = "Cruzr Y1 双臂关节驱动状态中的急停和故障标志。"
+    DESCRIPTION = "Cruzr Y1 底盘及双臂急停/故障反馈；未观测部分明确标为未知。"
 
     def __init__(self, config, namespace, worker, ros2):
         super().__init__(config, namespace, worker, ros2)
         self._topic = f"/{namespace}/state/estop"
 
     def _read(self):
-        raw = self._worker.call("arm.status")
-        statuses = []
-        if isinstance(raw, dict):
-            statuses = raw.get("statuses") or raw.get("states") or []
-            if not statuses:
-                statuses = [dict(value, joint_id=key) for key, value in raw.items()
-                            if isinstance(value, dict)]
-        joints = []
-        any_estop = False
-        any_fault = False
-        for status in statuses:
-            if not isinstance(status, dict):
-                continue
-            estop = bool(status.get("estop", False))
-            fault = bool(status.get("fault", False))
-            any_estop = any_estop or estop
-            any_fault = any_fault or fault
-            joints.append({"joint_id": status.get("joint_id"), "enabled": status.get("enabled"),
-                           "moving": status.get("moving"), "estop": estop, "fault": fault})
-        return {"estop": any_estop, "fault": any_fault, "joints": joints,
+        sources, errors = {}, {}
+        for name, method in (("chassis", "chassis.status"), ("joints", "joints.status")):
+            try:
+                sources[name] = self._worker.call(method)
+            except WorkerError as exc:
+                errors[name] = str(exc)
+        statuses = sources.get("joints", {}).get("statuses", [])
+        flags = [s.get("estop") for s in statuses if isinstance(s, dict)]
+        chassis_flag = sources.get("chassis", {}).get("estop")
+        known = [v for v in flags + [chassis_flag] if type(v) is bool]
+        complete = chassis_flag is not None and bool(flags) and not errors
+        # Missing feedback never means that the emergency stop is released.
+        active = True if True in known else False if complete else None
+        return {"estop": active, "available": complete, "sources": sources,
+                "errors": errors, "coverage": {"chassis": "chassis", "joints": sources.get("joints", {}).get("coverage")},
                 "timestamp_ms": int(time.time() * 1000)}
 
 
 class LidarSensorPlugin:
-    PREFIX = "lidar"
+    PREFIX = "laser_scan"
     DESCRIPTION = "Cruzr Y1 底盘前侧 2D 激光雷达 LaserScan。"
 
     def __init__(self, config, namespace, worker, ros2):
@@ -777,13 +824,14 @@ class LidarSensorPlugin:
         self._node = None
         self._last_error = ""
         self._scans = 0
+        self._received_at = None
         self._last = {}
         self._lock = threading.RLock()
 
     def get_tool(self):
         return tool(self.PREFIX, "sensor", self.DESCRIPTION,
                     {"type": "object", "properties": {}},
-                    topic_out=[{"topic": self._topic, "format": "sensor/lidar2d"}])
+                    topic_out=[{"topic": self._topic, "format": "sensor/lidar"}])
 
     def _ensure_ros(self):
         if self._ros2 is None or self._ros2.ctx_core is None:
@@ -803,9 +851,12 @@ class LidarSensorPlugin:
             if self._running:
                 return self._state()
             self._ensure_ros()
+            if self._thread is not None and self._thread.is_alive():
+                raise RuntimeError("previous_sensor_worker_still_stopping")
             self._worker.call("lidar.start")
-            self._stop_event.clear()
+            self._stop_event = threading.Event()
             self._running = True
+            self._received_at = None
             self._last_error = ""
             self._thread = threading.Thread(target=self._poll_loop,
                                             name="cruzr-y1-lidar", daemon=True)
@@ -817,7 +868,6 @@ class LidarSensorPlugin:
             self._running = False
             self._stop_event.set()
             thread = self._thread
-            self._thread = None
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
         try:
@@ -833,7 +883,7 @@ class LidarSensorPlugin:
             try:
                 raw = self._worker.call("lidar.latest")
                 scan = raw.get("scan") if isinstance(raw, dict) else None
-                if scan is not None:
+                if scan is not None and not self._stop_event.is_set():
                     self._publish(scan)
             except Exception as exc:
                 self._last_error = str(exc)[:256]
@@ -863,12 +913,16 @@ class LidarSensorPlugin:
         self._last = {"frame_id": msg.header.frame_id, "ranges": len(msg.ranges),
                       "timestamp_ms": int(now * 1000)}
         self._scans += 1
+        self._received_at = time.monotonic()
         self._last_error = ""
 
     def _state(self):
-        result = {"state": "running" if self._running else
-                  ("error" if self._last_error else "idle"),
-                  "topic_out": [{"topic": self._topic, "format": "sensor/lidar2d"}],
+        age = None if self._received_at is None else time.monotonic() - self._received_at
+        state = "error" if self._last_error else "idle"
+        if self._running and not self._last_error:
+            state = "loading" if age is None else "stale" if age > 3 else "running"
+        result = {"state": state, "age_s": age,
+                  "topic_out": [{"topic": self._topic, "format": "sensor/lidar"}],
                   "scans_published": self._scans, "latest": self._last}
         if self._last_error:
             result["message"] = self._last_error
@@ -894,25 +948,46 @@ def build_plugins(config: dict, _namespace: str, _ros2):
         os.environ.get("CRUZR_Y1_WORKER_URL", worker_config.get("url", "http://127.0.0.1:15741")),
         float(worker_config.get("timeout_s", 5.0)),
     )
+    from cards import (ModelPlugin, MotionGate, TimedLocoPlugin, LocoStatePlugin,
+                       ChassisStatePlugin, BuiltinSkillPlugin)
     plugins = config.get("plugins", {})
     result = []
-    for name, cls in (("loco", LocoPlugin), ("arm", ArmPlugin), ("light", LightPlugin)):
+    model = ModelPlugin(plugins.get("model", {}))
+    gate = MotionGate()
+    for name, cls in (("loco", TimedLocoPlugin), ("arm", ArmPlugin), ("light", LightPlugin)):
         if plugins.get(name, {}).get("enabled", True):
-            result.append(cls(plugins[name], worker) if name == "loco" else cls(worker))
-    for camera_name in ("camera_head", "camera_left_arm", "camera_right_arm"):
+            result.append(cls(plugins.get(name, {}), worker, gate) if name == "loco" else cls(worker))
+    for camera_name in ("camera_head", "camera_left_arm", "camera_right_arm", "camera_front", "camera_rear"):
         if plugins.get(camera_name, {}).get("enabled", False):
             camera_config = dict(plugins[camera_name])
             camera_config.setdefault("name", camera_name)
             result.append(CameraPlugin(camera_config, _namespace, worker, _ros2))
-            depth_name = f"{camera_name}_depth"
+            depth_name = "camera_depth" if camera_name == "camera_head" else f"{camera_name}_depth"
             if plugins.get(depth_name, {}).get("enabled", False):
-                result.append(DepthCameraPlugin(camera_config, _namespace, worker, _ros2))
+                depth_config = {**camera_config, **plugins[depth_name]}
+                result.append(DepthCameraPlugin(depth_config, _namespace, worker, _ros2))
+    for name in ("camera_left_depth", "camera_right_depth"):
+        if plugins.get(name, {}).get("enabled", False):
+            cfg = dict(plugins[name])
+            cfg["name"] = name.removesuffix("_depth")
+            result.append(DepthCameraPlugin(cfg, _namespace, worker, _ros2))
     if plugins.get("joints", {}).get("enabled", False):
-        result.append(JointsSensorPlugin(plugins["joints"], _namespace, worker, _ros2))
+        result.append(JointsSensorPlugin(plugins["joints"], _namespace, worker, _ros2, model))
     if plugins.get("imu", {}).get("enabled", False):
         result.append(ImuSensorPlugin(plugins["imu"], _namespace, worker, _ros2))
     if plugins.get("estop", {}).get("enabled", False):
         result.append(EstopSensorPlugin(plugins["estop"], _namespace, worker, _ros2))
-    if plugins.get("lidar", {}).get("enabled", False):
-        result.append(LidarSensorPlugin(plugins["lidar"], _namespace, worker, _ros2))
+    if plugins.get("laser_scan", {}).get("enabled", False):
+        result.append(LidarSensorPlugin(plugins["laser_scan"], _namespace, worker, _ros2))
+    for name, cls in (("loco_state", LocoStatePlugin), ("chassis_state", ChassisStatePlugin)):
+        if plugins.get(name, {}).get("enabled", False):
+            result.append(cls(plugins[name], _namespace, worker, _ros2))
+    for name, skill, resource in (("nav", "Navigation", "base"),
+                                  ("localization", "Localization", "base"),
+                                  ("lift", "Lift", "torso")):
+        if plugins.get(name, {}).get("enabled", False):
+            result.append(BuiltinSkillPlugin(plugins[name], worker, name, skill, resource,
+                                            gate=gate if resource == "base" else None))
+    if plugins.get("model", {}).get("enabled", False):
+        result.append(model)
     return result

@@ -3,12 +3,14 @@ ubtrobot-cruzr-y1:
   container_name: embodied-ubtrobot-cruzr-y1
   network_mode: host
   volumes:
+    - /opt/phanthy-motus/data:/opt/phanthy-motus/data
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
   environment:
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
     - CRUZR_Y1_WORKER_URL=http://127.0.0.1:15741
+    - CRUZR_Y1_URDF_PATH=${CRUZR_Y1_URDF_PATH:-}
     - PYTHONUNBUFFERED=1
   logging:
     driver: local

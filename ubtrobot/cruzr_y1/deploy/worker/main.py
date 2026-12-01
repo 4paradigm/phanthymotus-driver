@@ -10,6 +10,9 @@ import json
 import math
 import os
 import threading
+from concurrent.futures import TimeoutError as FutureTimeout
+
+from behavior import BehaviorBridge, current
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -58,7 +61,11 @@ class AsyncRunner:
 
     def call(self, awaitable, timeout_s=10.0):
         future = asyncio.run_coroutine_threadsafe(awaitable, self._loop)
-        return future.result(timeout=timeout_s)
+        try:
+            return future.result(timeout=timeout_s)
+        except FutureTimeout:
+            future.cancel()
+            raise
 
     def close(self):
         self._loop.call_soon_threadsafe(self._loop.stop)
@@ -78,6 +85,7 @@ class RosaBackend:
             ChassisVelocity,
             ImuSensor,
             JointGroupController,
+            JointControlService,
             JointTarget,
             Lidar2DSensor,
             LightColor,
@@ -98,6 +106,9 @@ class RosaBackend:
         self._context = context
         chassis_service_id = os.environ.get("CRUZR_Y1_CHASSIS_SERVICE_ID", "chassis")
         self._chassis = context.get_system_service(Chassis, chassis_service_id)
+        joint_service_id = os.environ.get("CRUZR_Y1_JOINT_CONTROL_SERVICE_ID", "")
+        self._joint_control = (context.get_system_service(JointControlService, joint_service_id)
+                               if joint_service_id else None)
         self._arms = context.get_system_entity(JointGroupController, "dual-arms")
         self._lights = context.get_system_entity(LightGroupController, "light-group-chassis")
         self._camera_entities = {
@@ -105,6 +116,8 @@ class RosaBackend:
         }
         self._imu = context.get_system_entity(ImuSensor, "imu-chassis-front")
         self._lidar = context.get_system_entity(Lidar2DSensor, "lidar-chassis-front")
+        self._behavior = None
+        self._camera_locks = {}
         self._camera_open = {}
         self._camera_streams = {}
 
@@ -116,6 +129,7 @@ class RosaBackend:
             from rosa.hardware import Camera
             camera = self._context.get_system_entity(self._Camera, camera_id)
             self._camera_entities[camera_id] = camera
+        self._camera_locks.setdefault(camera_id, asyncio.Lock())
         self._camera_open.setdefault(camera_id, False)
         self._camera_streams.setdefault(camera_id, set())
         return camera
@@ -142,18 +156,31 @@ class RosaBackend:
         return value
 
     async def dispatch(self, method: str, params: dict) -> dict:
+        if method.startswith("skills."):
+            if self._behavior is None:
+                self._behavior = BehaviorBridge(self._context, self._unwrap, _jsonable)
+            return await self._behavior.dispatch(method, params)
+        if method in ("joints.latest", "joints.status"):
+            controller = self._joint_control
+            if controller is not None:
+                ids = self._unwrap(await controller.get_joint_ids())
+                view = (controller.observe_states(ids) if method == "joints.latest"
+                        else controller.observe_statuses(ids))
+                coverage = ids
+            else:
+                view = (self._arms.observe_states() if method == "joints.latest"
+                        else self._arms.observe_statuses())
+                coverage = list(self._arms.joint_ids)
+            return {**_jsonable(await current(view)), "coverage": coverage,
+                    "all_joints": controller is not None}
+        if method == "chassis.odometry":
+            return _jsonable(await current(self._chassis.observe_odometry()))
+        if method == "chassis.status":
+            return _jsonable(await current(self._chassis.observe_status()))
         if method == "arm.latest":
-            async with self._arms.observe_states().subscribe() as subscription:
-                async for snapshot in subscription:
-                    if getattr(snapshot, "kind", None) == "current":
-                        return _jsonable(getattr(snapshot, "value", None)) or {}
-            raise RuntimeError("joint_state_subscription_completed")
+            return _jsonable(await current(self._arms.observe_states()))
         if method == "arm.status":
-            async with self._arms.observe_statuses().subscribe() as subscription:
-                async for snapshot in subscription:
-                    if getattr(snapshot, "kind", None) == "current":
-                        return _jsonable(getattr(snapshot, "value", None)) or {}
-            raise RuntimeError("joint_status_subscription_completed")
+            return _jsonable(await current(self._arms.observe_statuses()))
         if method == "imu.info":
             info = self._unwrap(await self._rosa_call(self._imu.get_device_info()))
             return {"sensor_id": "imu-chassis-front", "device": _jsonable(info) or {}}
@@ -186,44 +213,70 @@ class RosaBackend:
         if method == "camera.start":
             camera_id = params.get("camera_id", "camera-head-rgbd")
             camera = self._camera_for(camera_id)
-            streams = params.get("streams") or ["color", "depth"]
+            streams = params.get("streams")
+            if not streams:
+                info = self._unwrap(await camera.get_device_info())
+                kind, viewpoint = params.get("stream_type", "color"), params.get("viewpoint")
+                candidates = [stream for stream in info.supported_streams
+                              if stream.type.name.lower() == kind
+                              and (not viewpoint or stream.viewpoint.name.lower() == viewpoint)]
+                if len(candidates) != 1:
+                    raise ValueError("camera_stream_missing_or_ambiguous; query camera.info and configure stream_id")
+                streams = [candidates[0].stream_id]
             if not isinstance(streams, list) or not streams or not all(isinstance(s, str) for s in streams):
                 raise ValueError("camera_streams_required")
             requested = set(streams)
-            async with self._rosa_call_lock:
-                if not self._camera_open[camera_id]:
-                    self._unwrap(await camera.open())
-                    self._camera_open[camera_id] = True
-                new_streams = sorted(requested - self._camera_streams[camera_id])
-                if new_streams:
-                    self._unwrap(await camera.start_streams(new_streams))
-            self._camera_streams[camera_id].update(requested)
+            async with self._camera_locks[camera_id]:
+                opened_here = not self._camera_open[camera_id]
+                try:
+                    if not self._camera_open[camera_id]:
+                        self._unwrap(await camera.open())
+                        self._camera_open[camera_id] = True
+                    if params.get("stream_type") == "depth":
+                        profiles = self._unwrap(await camera.list_supported_stream_profiles())
+                        for stream_id in streams:
+                            if stream_id in self._camera_streams[camera_id]:
+                                continue
+                            choices = [profile for profile in profiles if profile.stream_id == stream_id
+                                       and profile.width == 640 and profile.height == 480
+                                       and profile.encoding == "16UC1"]
+                            if not choices:
+                                raise ValueError("no_supported_640x480_16UC1_profile")
+                            profile = min(choices, key=lambda p: p.frame_rate)
+                            self._unwrap(await camera.set_stream_profile(profile))
+                    new_streams = sorted(requested - self._camera_streams[camera_id])
+                    if new_streams:
+                        self._unwrap(await camera.start_streams(new_streams))
+                    self._camera_streams[camera_id].update(requested)
+                except Exception:
+                    if opened_here and self._camera_open[camera_id] and not self._camera_streams[camera_id]:
+                        self._unwrap(await camera.close())
+                        self._camera_open[camera_id] = False
+                    raise
             return {"accepted": True, "camera_id": camera_id,
                     "streams": sorted(self._camera_streams[camera_id])}
         if method == "camera.stop":
             camera_id = params.get("camera_id", "camera-head-rgbd")
             camera = self._camera_for(camera_id)
-            async with self._rosa_call_lock:
+            async with self._camera_locks[camera_id]:
                 if self._camera_open[camera_id]:
                     self._unwrap(await camera.stop_all_streams())
                     self._unwrap(await camera.close())
                     self._camera_open[camera_id] = False
-            self._camera_streams[camera_id].clear()
+                self._camera_streams[camera_id].clear()
             return {"accepted": True}
         if method == "camera.stop_streams":
             camera_id = params.get("camera_id", "camera-head-rgbd")
             camera = self._camera_for(camera_id)
-            streams = params.get("streams") or []
+            streams = params.get("streams")
             if not isinstance(streams, list) or not all(isinstance(s, str) for s in streams):
                 raise ValueError("camera_streams_invalid")
-            to_stop = sorted(set(streams) & self._camera_streams[camera_id])
-            async with self._rosa_call_lock:
+            async with self._camera_locks[camera_id]:
+                to_stop = sorted(set(streams) & self._camera_streams[camera_id])
                 if self._camera_open[camera_id] and to_stop:
                     self._unwrap(await camera.stop_streams(to_stop))
-            self._camera_streams[camera_id].difference_update(to_stop)
-            if self._camera_open[camera_id] and not self._camera_streams[camera_id]:
-                async with self._rosa_call_lock:
-                    self._unwrap(await camera.stop_all_streams())
+                    self._camera_streams[camera_id].difference_update(to_stop)
+                if self._camera_open[camera_id] and not self._camera_streams[camera_id]:
                     self._unwrap(await camera.close())
                     self._camera_open[camera_id] = False
             return {"accepted": True, "camera_id": camera_id,
@@ -242,7 +295,7 @@ class RosaBackend:
             timeout_ms = params.get("timeout_ms", 1000)
             if type(timeout_ms) is not int or not 1 <= timeout_ms <= 5000:
                 raise ValueError("timeout_ms_out_of_range")
-            async with self._rosa_call_lock:
+            async with self._camera_locks[camera_id]:
                 if not self._camera_open[camera_id] or stream_id not in self._camera_streams[camera_id]:
                     raise RuntimeError("camera_stream_not_active")
                 result = self._unwrap(await asyncio.wait_for(
@@ -292,12 +345,14 @@ class RosaBackend:
                     continue
                 if len(positions) != 7:
                     raise ValueError(f"{side}_requires_seven_positions")
-                joint_ids = [joint_id for joint_id in ids if joint_id.startswith("joint-l-" if side == "left" else "joint-r-")]
-                if len(joint_ids) != 7:
+                prefix = "joint-l-" if side == "left" else "joint-r-"
+                joint_ids = [prefix + name for name in ("shoulder-pitch", "shoulder-roll", "shoulder-yaw",
+                             "elbow-roll", "elbow-yaw", "wrist-roll", "wrist-pitch")]
+                if not all(joint_id in ids for joint_id in joint_ids):
                     raise RuntimeError(f"rosa_joint_group_mismatch:{side}:{len(joint_ids)}")
                 for joint_id, degrees in zip(joint_ids, positions):
                     radians = math.radians(self._number(degrees, f"{side}_position"))
-                    targets.append(self._JointTarget(joint_id=joint_id, position=radians))
+                    targets.append(self._JointTarget(joint_id=joint_id, position=radians, velocity=None, effort=None))
                     target_positions[joint_id] = radians
             await asyncio.wait_for(self._set_arm_targets(targets, target_positions), timeout=40.0)
             return {"completed": True, "joint_count": len(targets), "feedback_tolerance_rad": 0.02}
@@ -350,7 +405,7 @@ class RosaBackend:
                 for joint_id, target in target_positions.items():
                     state = measured[joint_id]
                     position = getattr(state, "position", None)
-                    if position is None or abs(float(position) - target) > 0.02:
+                    if position is None or not math.isfinite(float(position)) or abs(float(position) - target) > 0.02:
                         reached = False
                         break
                 if reached:

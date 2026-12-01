@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 import threading
+import sys
 import unittest
 from http.server import ThreadingHTTPServer
 
@@ -12,6 +13,7 @@ from device import WorkerClient, WorkerError
 
 
 WORKER_PATH = Path(__file__).parent / "deploy" / "worker" / "main.py"
+sys.path.insert(0, str(WORKER_PATH.parent))
 SPEC = importlib.util.spec_from_file_location("cruzr_y1_worker", WORKER_PATH)
 worker_module = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(worker_module)

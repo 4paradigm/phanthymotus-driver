@@ -11,6 +11,7 @@ command -v uv >/dev/null || {
 
 sudo install -d -o "$(id -un)" -g "$(id -gn)" "$DEST"
 sudo install -m 0644 "$SCRIPT_DIR/main.py" "$DEST/main.py"
+sudo install -m 0644 "$SCRIPT_DIR/behavior.py" "$DEST/behavior.py"
 sudo install -m 0644 "$SCRIPT_DIR/pyproject.toml" "$DEST/pyproject.toml"
 cd "$DEST"
 uv sync
