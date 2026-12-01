@@ -51,6 +51,7 @@ def assert_no_readings(payload):
                 "hardware_error_code", "is_hardware_error", "ethercat_slave_count", "ethercat_all_op",
                 "powered_mask", "robot_mode", "age_ms", "received_at_ms"):
         assert payload[key] is None
+    assert payload["health"] == "unknown"
 
 
 class TestMotorState(IsolatedAsyncioTestCase):
@@ -172,7 +173,8 @@ class TestMotorState(IsolatedAsyncioTestCase):
                               "motor_errors", "all_online", "all_enabled", "fault_count", "hardware_fault_code",
                               "hardware_fault_message", "hardware_error_code", "is_hardware_error",
                               "ethercat_slave_count", "ethercat_all_op", "powered_mask", "robot_mode",
-                              "state", "age_ms", "received_at_ms", "timestamp_ms", "timestamp_source", "sources"}
+                              "state", "health", "age_ms", "received_at_ms", "timestamp_ms", "timestamp_source",
+                              "sources"}
         assert set(frame["sources"]) == expected_sources
         rows = [row for group in GROUPS for row in data[group]]
         for row in rows:
@@ -186,6 +188,7 @@ class TestMotorState(IsolatedAsyncioTestCase):
                                          {"joint_index": 19, "name": "head_joint_2", "code": 35}]
         assert frame["ethercat_slave_count"] == 2 and frame["ethercat_all_op"] is True
         assert frame["robot_mode"] == 5 and frame["powered_mask"] == 0
+        assert frame["health"] == "fault"
 
     async def test_motor_mapping_and_zero_readings(self):
         ws = await self.start_card()
@@ -198,6 +201,8 @@ class TestMotorState(IsolatedAsyncioTestCase):
         assert data["fault_count"] == data["hardware_fault_code"] == data["powered_mask"] == 0
         assert data["hardware_fault_message"] == "" and data["robot_mode"] == 5
         assert data["ethercat_all_op"] is True and data["ethercat_slave_count"] == 2
+        assert data["health"] == "ok"  # all axes disabled while unpowered is not a fault
+        assert data["sources"][ETHERCAT]["event_driven"] is True
         assert data["left_arm"][0] == {
             "name": "left_joint_1",
             "online": True, "enabled": False, "error": False, "error_code": 0}
@@ -234,7 +239,7 @@ class TestMotorState(IsolatedAsyncioTestCase):
         assert data["waist"][3]["error"] is True and data["waist"][3]["error_code"] == 0
         assert data["hardware_fault_code"] == 32 and data["hardware_fault_message"] == "Bus fault"
         assert data["hardware_error_code"] == 41 and data["is_hardware_error"] is True
-        assert data["ethercat_all_op"] is False
+        assert data["ethercat_all_op"] is False and data["health"] == "fault"
         self.frames[HARDWARE]["params"]["is_all_op"] = False
         self.frames[ETHERCAT]["params"]["slaves"][1]["al_state"] = 8
         self.frames[SYSTEM]["params"]["powered_mask"] = 1
@@ -249,7 +254,7 @@ class TestMotorState(IsolatedAsyncioTestCase):
             (SERVO, ("body", "online"), [True] * 5, "fault_count"),
             (SERVO, ("extend", "error_code", 0), True, "all_online"),
             (HARDWARE, ("is_all_op",), 1, "hardware_fault_code"),
-            (ETHERCAT, ("slave_count",), 3, "ethercat_all_op"),
+            (ETHERCAT, ("slave_count",), 3, "ethercat_slave_count"),
             (ETHERCAT, ("slaves", 1, "position"), 0, "ethercat_slave_count"),
             (SYSTEM, ("robot_mode",), False, "powered_mask"),
         ):
@@ -273,7 +278,7 @@ class TestMotorState(IsolatedAsyncioTestCase):
         await self.feed(ws)
         silent = (SERVO, ETHERCAT)
         deadline = asyncio.get_running_loop().time() + 4
-        while any(self.card.payload()["sources"][t]["state"] != "stale" for t in silent):
+        while self.card.payload()["sources"][SERVO]["state"] != "stale":
             assert asyncio.get_running_loop().time() < deadline
             for topic, message in self.frames.items():
                 if topic not in silent:
@@ -283,28 +288,59 @@ class TestMotorState(IsolatedAsyncioTestCase):
         data = self.card.payload()
         assert data["state"] == "stale" and data["age_ms"] >= 400
         assert data["left_arm"][0]["online"] is None and data["waist"][0]["error_code"] is None
-        assert data["ethercat_all_op"] is None and data["ethercat_slave_count"] is None
+        # The inventory is event-driven: still valid although it was sent only once.
+        assert data["ethercat_all_op"] is True and data["ethercat_slave_count"] == 2
         assert data["fault_count"] is None and data["hardware_fault_code"] == 0 and data["robot_mode"] == 5
+        assert data["health"] == "unknown"
         frame = self.canvas_frame()
         assert frame["online"] == frame["error_code"] == [None] * 20
         assert frame["offline_joints"] is frame["disabled_joints"] is frame["motor_errors"] is None
         await self.feed(ws)
 
-    async def test_expired_inventory_does_not_age_fresh_motor_data(self):
+    async def test_inventory_sent_once_stays_valid_while_connected(self):
+        # iNex sends the slave list on subscribe only; it must not age out like periodic topics.
         ws = await self.start_card()
         await self.feed(ws)
-        async def refresh_motors():
-            while self.card.payload()["sources"][ETHERCAT]["state"] != "stale":
-                for topic in (SERVO, HARDWARE, SYSTEM):
-                    await ws.send_json(self.frames[topic])
-                await asyncio.sleep(0.03)
-        await asyncio.wait_for(refresh_motors(), timeout=4)
+        loop = asyncio.get_running_loop()
+        end = loop.time() + 1.0  # well past stale_timeout_s=0.4
+        while loop.time() < end:
+            for topic in (SERVO, HARDWARE, SYSTEM):
+                await ws.send_json(self.frames[topic])
+            await asyncio.sleep(0.03)
         data = self.call("read")["data"]
         assert data["state"] == "online" and data["age_ms"] < 400
-        assert data["sources"][ETHERCAT]["state"] == "stale"
-        assert data["sources"][ETHERCAT]["age_ms"] >= 400
-        assert data["ethercat_slave_count"] is None and data["ethercat_all_op"] is None
-        assert self.canvas_frame()["online"] == [True] * 20
+        assert data["sources"][ETHERCAT]["state"] == "online" and data["sources"][ETHERCAT]["age_ms"] >= 900
+        assert data["ethercat_slave_count"] == 2 and data["ethercat_all_op"] is True
+        assert self.canvas_frame()["ethercat_slave_count"] == 2
+        self.frames[HARDWARE]["params"]["is_all_op"] = False
+        await ws.send_json(self.frames[HARDWARE])
+        await until(lambda: self.card.payload()["ethercat_all_op"] is False)
+
+    async def test_controller_flag_alone_reports_bus_state(self):
+        ws = await self.start_card()
+        for topic in (SERVO, HARDWARE, SYSTEM):
+            await ws.send_json(self.frames[topic])
+        await until(lambda: self.card.payload()["hardware_fault_code"] == 0)
+        data = self.card.payload()
+        assert data["ethercat_slave_count"] is None and data["ethercat_all_op"] is True
+
+    async def test_stop_does_not_block_the_shared_executor(self):
+        ws = await self.start_card()
+        await self.feed(ws)
+        tick = self.node.create_timer.call_args.args[1]
+        original = self.card._feedback.stop
+        def slow_stop():
+            import time
+            time.sleep(0.6)
+            original()
+        self.card._feedback.stop = slow_stop
+        stopping = asyncio.ensure_future(asyncio.to_thread(self.call, "stop"))
+        await asyncio.sleep(0.1)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await asyncio.to_thread(tick)
+        assert loop.time() - started < 0.2
+        assert (await stopping)["state"] == "idle"
 
     async def test_disconnect_and_reconnect_start_with_empty_cache(self):
         ws = await self.start_card()

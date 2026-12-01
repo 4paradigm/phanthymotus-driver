@@ -37,18 +37,25 @@ MCP `read` 按 `left_arm`、`right_arm`、`waist`、`head` 分组，每轴包含
 
 | 顶层汇总 | 口径 |
 |---|---|
+| `health` | 整体健康，口径同 [T800 `fault_summary`](../../engineai/t800/device.py)：伺服样本不新鲜时为 `unknown`；有电机故障、有轴掉线、控制器报故障（`is_hardware_error` 或 `fault_code!=0`）或总线不是全部 OP 时为 `fault`；否则为 `ok`。未使能不算故障（下电时属正常） |
 | `all_online`、`all_enabled` | 20 轴分别全部在线、全部使能 |
 | `fault_count` | `error=true` 或 `error_code!=0` 的电机数，每轴只算一次。控制器故障单列 |
 | `hardware_fault_code`、`hardware_fault_message` | `hardware/hardware_status` 的 `fault_code`、`fault_message`，保留厂家原值 |
 | `hardware_error_code`、`is_hardware_error` | `hardware/hardware_status` 的同名字段 |
 | `ethercat_slave_count` | `hardware/ethercat_slaves_status` 的从站数。校验数组长度和位置唯一性 |
-| `ethercat_all_op` | 控制器 `is_all_op=true` 且从站列表非空、所有 `al_state=8` 时为真。任一数据源不可用时为 `null` |
+| `ethercat_all_op` | 控制器 `is_all_op` 与从站列表（非空且所有 `al_state=8`）中**可用的**数据源都为真时为真，任一为假时为假；两者都不可用时为 `null` |
 | `powered_mask`、`robot_mode` | `robot/system_status` 的原始整数值 |
 
 ## 新鲜度
 
 顶层 `state` 表示 `hardware/servo_status` 的接收状态。`online` 表示已收到新鲜的伺服样本，即使其中个别电机掉线也可为 `online`。`idle` 表示停止，`reconnecting` 表示连接或重连中，`waiting` 表示等待首帧，`invalid` 表示帧格式无效，`stale` 表示样本超时。
 
-每个话题按单调时钟独立计龄，默认超时为 1 秒。某路无效或超时只清空依赖它的诊断值。例如 EtherCAT 从站列表过期时，从站数和总线 OP 为 `null`，新鲜的逐轴状态继续显示。所有话题均停止提供有效帧时，Driver 会重连。断线、重新建立连接和停止都会清空缓存。
+伺服、控制器、系统三路是周期推送，按单调时钟独立计龄，默认超时为 1 秒。某路无效或超时只清空依赖它的诊断值，新鲜的逐轴状态继续显示。
+
+EtherCAT 从站列表是**事件型**数据：iNex 只在订阅时（以及变化时）推送，现场 9 秒订阅中 10 帧都在首秒到达、之后没有。因此它不按超时判过期，连接期间沿用最近一次有效值，`sources` 中标 `event_driven: true` 并给出接收时刻和年龄。所有话题均停止提供有效帧时，Driver 会重连并重新订阅（会再收到一次从站列表）。断线、重新建立连接和停止都会清空缓存。
 
 `received_at_ms` 和 `age_ms` 是伺服样本的接收时刻（Unix 毫秒）和年龄。样本过期时保留时间，无有效样本时均为 `null`。`timestamp_ms` 是生成快照的时刻。`sources` 按四个话题分别记录状态、接收时刻、年龄，以及无效帧的原因。
+
+## 生命周期
+
+停止时先停发布、再在锁外关闭 iNex 连接；画布定时发布与 joints、battery 共用单线程执行器，发布回调拿不到锁就跳过本次，不会因停止等待而阻塞其他卡。

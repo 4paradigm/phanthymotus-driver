@@ -18,6 +18,10 @@ HARDWARE = "hardware/hardware_status"
 ETHERCAT = "hardware/ethercat_slaves_status"
 SYSTEM = "robot/system_status"
 TOPICS = (SERVO, HARDWARE, ETHERCAT, SYSTEM)
+# iNex sends the slave inventory once per subscription (and on change), not periodically:
+# on the robot 10 frames arrived in the first second of a 9 s subscription and none after.
+# Its last sample therefore stays valid for the life of the connection instead of aging out.
+EVENT_TOPICS = frozenset({ETHERCAT})
 
 # Source group and wire width. Only the leading physical axes appear in GROUPS.
 SERVO_GROUPS = {
@@ -211,13 +215,15 @@ class MotorFeedback:
                     age = now - sample.received
                     received_at = sample.received_at_ms
                     state = "stale"
-                    if age <= self._stale:
+                    if age <= self._stale or topic in EVENT_TOPICS:
                         state = "online"
                         values[topic] = sample.data
                 if topic in self._errors:
                     state = "invalid"
                 sources[topic] = {"state": state, "age_ms": None if age is None else round(age * 1000),
                                   "received_at_ms": received_at}
+                if topic in EVENT_TOPICS:
+                    sources[topic]["event_driven"] = True
                 if state == "invalid":
                     sources[topic]["error"] = self._errors[topic]
 

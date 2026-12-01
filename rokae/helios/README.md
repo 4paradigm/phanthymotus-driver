@@ -11,7 +11,7 @@
 
 ## 数据与单位
 
-画布启动 `motor_state` 后，`/rokae_helios/state/motors` 显示电机诊断。在「监控 → 最新」查看 `offline_joints`（掉线轴编号）、`disabled_joints`（未使能轴编号）和 `motor_errors`（故障轴的名称、编号及厂家码）。空列表表示该项无异常，`null` 表示伺服数据不可用。
+画布启动 `motor_state` 后，`/rokae_helios/state/motors` 显示电机诊断，`health` 给出整体结论（ok / fault / unknown，口径同 T800 fault_summary）。在「监控 → 最新」查看 `offline_joints`（掉线轴编号）、`disabled_joints`（未使能轴编号）和 `motor_errors`（故障轴的名称、编号及厂家码）。空列表表示该项无异常，`null` 表示伺服数据不可用。
 
 `online`、`enabled`、`error`、`error_code` 四个数组按左臂 7 轴、右臂 7 轴、躯干 4 轴和头部 2 轴排列。MCP `read` 按部位和关节名返回同一组诊断。角度、速度、电机反馈力矩和模型重力矩统一由 `joints` 提供。iNex 未提供电机温度、电流、电压。轴映射、控制器及总线字段见 [电机诊断接口](MOTOR_STATE_INTERFACE.md)。
 

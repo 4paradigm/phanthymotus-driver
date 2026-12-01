@@ -25,7 +25,7 @@ class HeliosMotorState:
 
     def get_tool(self):
         sensor = tool("motor_state", "sensor",
-                      "Helios-2.1 motor diagnostics at 5 Hz: online, enable and fault status for 20 axes, "
+                      "Helios-2.1 motor diagnostics at 5 Hz: overall health (ok/fault/unknown), online, enable and fault status for 20 axes, "
                       "controller faults, EtherCAT status and power state. Use read for named motor records. "
                       "iNex does not report motor temperature, current or voltage.",
                       topic_out=self._topics)
@@ -71,15 +71,21 @@ class HeliosMotorState:
             self._deactivate()
             raise
 
-    def _deactivate(self):
+    def _halt_locked(self):
+        """Stop publishing; the caller stops the returned feedback worker outside the lock."""
         if self._running and self._timer is not None:
             self._timer.cancel()
         self._running = False
-        self._feedback.stop()
+        return self._feedback
+
+    def _deactivate(self):
+        self._halt_locked().stop()
 
     def stop(self):
         with self._lock:
-            self._deactivate()
+            feedback = self._halt_locked()
+        feedback.stop()  # may join for seconds; never hold the lock the executor timer uses
+        with self._lock:
             if self._node is not None:
                 self._ros2.executor_core.remove_node(self._node)
                 self._node.destroy_node()
@@ -91,17 +97,29 @@ class HeliosMotorState:
         hardware = values.get(HARDWARE, {})
         bus = values.get(ETHERCAT, {})
         system = values.get(SYSTEM, {})
+        # Either source alone is meaningful: the controller's live flag, or the slave inventory.
+        op_flags = ([hardware["is_all_op"]] if hardware else []) + ([bus["all_op"]] if bus else [])
+        fault_count = sum(row["error"] or row["error_code"] != 0 for row in servos.values()) if servos else None
+        all_online = all(row["online"] for row in servos.values()) if servos else None
+        all_op = all(op_flags) if op_flags else None
+        if status["state"] != "online" or fault_count is None:
+            health = "unknown"
+        elif (fault_count or not all_online or all_op is False
+              or hardware.get("is_hardware_error") or hardware.get("fault_code")):
+            health = "fault"
+        else:
+            health = "ok"  # disabled axes are normal while unpowered and are not a fault
         result = {
-            **status, "timestamp_ms": int(time.time() * 1000),
-            "all_online": all(row["online"] for row in servos.values()) if servos else None,
+            **status, "health": health, "timestamp_ms": int(time.time() * 1000),
+            "all_online": all_online,
             "all_enabled": all(row["enabled"] for row in servos.values()) if servos else None,
-            "fault_count": sum(row["error"] or row["error_code"] != 0 for row in servos.values()) if servos else None,
+            "fault_count": fault_count,
             "hardware_fault_code": hardware.get("fault_code"),
             "hardware_fault_message": hardware.get("fault_message"),
             "hardware_error_code": hardware.get("hardware_error_code"),
             "is_hardware_error": hardware.get("is_hardware_error"),
             "ethercat_slave_count": bus.get("count"),
-            "ethercat_all_op": hardware["is_all_op"] and bus["all_op"] if hardware and bus else None,
+            "ethercat_all_op": all_op,
             "powered_mask": system.get("powered_mask"), "robot_mode": system.get("robot_mode"),
         }
         for group, names in GROUPS.items():
@@ -131,30 +149,42 @@ class HeliosMotorState:
         self._publisher.publish(msg)
 
     def _publish_if_running(self):
-        with self._lock:
+        # Runs on the executor shared with joints and battery: skip a tick rather than wait.
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
             if self._running:
                 self._publish()
+        finally:
+            self._lock.release()
 
     def dispatch(self, action, args):
-        with self._lock:
-            if action == "info":
+        if action == "info":
+            with self._lock:
                 return {**self.get_tool(), "state": "running" if self._running else "idle"}
-            if action in ("motor_state", "read"):
-                return {"data": self.payload(), "topic_out": self._topics}
-            if action in ("config", "start"):
-                url = args.get("state_url")
-                if url and url != self._feedback.url:
-                    replacement = MotorFeedback(url, self._config)
+        if action in ("motor_state", "read"):
+            return {"data": self.payload(), "topic_out": self._topics}
+        if action in ("config", "start"):
+            url = args.get("state_url")
+            if url and url != self._feedback.url:
+                replacement = MotorFeedback(url, self._config)
+                with self._lock:
                     resume = self._running
-                    self._deactivate()
+                    previous = self._halt_locked()
                     self._feedback = replacement
-                    if resume:
+                previous.stop()
+                if resume:
+                    with self._lock:
                         self._activate()
-                if action == "start":
+            if action == "start":
+                with self._lock:
                     self._activate()
-                return {"state": "running" if action == "start" else "configured", "topic_out": self._topics}
-            if action == "stop":
-                self._deactivate()
+            return {"state": "running" if action == "start" else "configured", "topic_out": self._topics}
+        if action == "stop":
+            with self._lock:
+                feedback = self._halt_locked()
+            feedback.stop()
+            with self._lock:
                 self._publish()
-                return {"state": "idle", "topic_out": self._topics}
-            raise ValueError(f"unsupported motor_state action: {action}")
+            return {"state": "idle", "topic_out": self._topics}
+        raise ValueError(f"unsupported motor_state action: {action}")
