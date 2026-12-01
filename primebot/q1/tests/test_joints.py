@@ -97,3 +97,24 @@ class UrdfIndex(unittest.TestCase):
         # The movable ordinal would be 18 here; a name-based lookup keeps 19.
         self.assertNotEqual(by_name["right_shoulder_pitch_joint"],
                             names.index("right_shoulder_pitch_joint"))
+
+    def test_missing_operator_model_keeps_interface_index_and_errors(self):
+        from pathlib import Path
+        from joints import JointsCard, decode_joints, model_joint_names
+        names = model_joint_names("/nonexistent/q1_v3.urdf")
+        self.assertEqual(len(names), 22)
+        result = decode_joints(message(names), names, "/nonexistent/q1_v3.urdf")
+        by_name = {item["name"]: item["idx"] for item in result["joints"]}
+        self.assertEqual(by_name["right_shoulder_pitch_joint"], 19)
+        card = JointsCard.__new__(JointsCard)
+        card.model_path = Path("/nonexistent/q1_v3.urdf")
+        answer = card.dispatch("model", {})
+        self.assertIn("error", answer)
+
+    def test_card_prefix_matches_tool(self):
+        from joints import JointsCard
+        self.assertEqual(JointsCard.PREFIX, "joints")
+
+
+class _Unused:
+    pass

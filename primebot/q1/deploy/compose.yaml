@@ -15,6 +15,7 @@ services:
     volumes:
       - "${Q1_CORE_DDS}:/opt/phanthy-motus/dds-local.xml:ro"
       - /tmp:/tmp
+      - /opt/phanthy-motus/models/q1:/opt/phanthy-motus/models/q1:ro
     environment:
       AGENT_CORE_URL: ${Q1_CORE_URL}
       FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml

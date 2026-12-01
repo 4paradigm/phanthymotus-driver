@@ -26,7 +26,7 @@
 
 ### 模型与前端
 
-本仓库不再包含或再分发厂商 URDF。`model` 工具优先读取操作者本地安装的官方 `q1_v3` 运动学模型；未安装时返回明确错误，Core 骨架渲染器会回退到通用骨架，关节数据流不受影响。
+本仓库不再包含或再分发厂商 URDF。`model` 工具从 `model_path` 读取操作者本地安装的官方 `q1_v3` 运动学模型（默认 `/opt/phanthy-motus/models/q1/q1_v3.urdf`，可用 `config.yaml` 的 `model_path` 覆盖）；未安装时返回明确错误，Core 骨架渲染器回退到通用骨架，关节数据流不受影响。部署片段以只读方式挂载 `/opt/phanthy-motus/models/q1`，操作者只需把厂商模型放入该目录。
 
 关节 `idx` 仍按完整运动学关节列表编号（含固定关节），通过代码内的名称映射维护：`right_shoulder_pitch_joint` 为 19，`18` 是固定 `left_wrist_yaw_joint` 的位置。该映射仅包含名称与序号，不含几何、网格或质量。
 
@@ -38,7 +38,7 @@
 
 ### 验证与未验收项
 
-本地 17 项契约测试通过（`test_joints.py` 7 项、`test_dual.py` 8 项、`test_deploy_contract.py` 2 项）。机载实测：官方模式 `live`，22 关节，`transport=iceoryx`，IMU `live`，样本年龄约 0.13 秒。
+本地 20 项契约测试通过（`test_joints.py` 9 项、`test_dual.py` 8 项、`test_deploy_contract.py` 3 项）。机载实测：官方模式 `live`，22 关节，`transport=iceoryx`，IMU `live`，样本年龄约 0.13 秒。
 
 尚未完成：低层运控模式下 ROS 2 路的现场复核；肘部角度与实机的精度核对；正式 PR 镜像构建与画布验收。读取恢复不等于模型精度验收。
 

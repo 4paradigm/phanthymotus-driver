@@ -64,7 +64,7 @@ def reader_due(present, retry_at, now):
     return (not present) and now >= retry_at
 
 
-def read_dual(domain, output, stopping, expected):
+def read_dual(domain, output, stopping, expected, model_path=None):
     from common import logsafe
     logsafe.install(check_fd=False)
     from robot import configure_robot_dds
@@ -74,7 +74,8 @@ def read_dual(domain, output, stopping, expected):
     from rclpy.serialization import deserialize_message
     from aimdk_msgs.msg import JointStateArray
     from sensor_msgs.msg import Imu
-    from joints import decode_joints, decode_orientation
+    from joints import MODEL, decode_joints, decode_orientation
+    model_path = model_path or str(MODEL)
 
     forced = os.environ.get("Q1_JOINT_TRANSPORT", "auto")
     use_iox = forced in ("auto", "iceoryx")
@@ -90,7 +91,7 @@ def read_dual(domain, output, stopping, expected):
     def ros_joints(msg):
         now = time.monotonic()
         try:
-            joints["ros2"] = (now, decode_joints(msg, expected))
+            joints["ros2"] = (now, decode_joints(msg, expected, model_path))
         except ValueError as exc:
             errors["ros2"] = (now, str(exc))
 
@@ -152,7 +153,7 @@ def read_dual(domain, output, stopping, expected):
             if kind == 1:
                 attitude["iceoryx"] = (now, decode_orientation(deserialize_message(raw, Imu)))
             else:
-                joints["iceoryx"] = (now, decode_joints(deserialize_message(raw, JointStateArray), expected))
+                joints["iceoryx"] = (now, decode_joints(deserialize_message(raw, JointStateArray), expected, model_path))
 
     last_forwarded = 0.0
     try:

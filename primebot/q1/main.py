@@ -7,7 +7,7 @@ from joints import JointsCard
 def build_plugins(config, namespace, ros):
     robot_domain = config["ros"]["robot_domain_id"]
     return [BatteryCard(namespace, ros, robot_domain),
-            JointsCard(namespace, ros, robot_domain)]
+            JointsCard(namespace, ros, robot_domain, config.get("model_path"))]
 
 
 if __name__ == "__main__":

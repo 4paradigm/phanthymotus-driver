@@ -95,7 +95,7 @@ def joint_index_map(path=MODEL):
             for index, joint in enumerate(root.findall("joint"))}
 
 
-def decode_joints(msg, expected):
+def decode_joints(msg, expected, model_path=MODEL):
     """Match by name, never by the vendor array's changing order."""
     by_name = {}
     for joint in msg.joints:
@@ -109,7 +109,7 @@ def decode_joints(msg, expected):
     unknown = sorted(set(by_name) - set(expected))
     if missing or unknown:
         raise ValueError(f"Joint/model mismatch: missing={missing}, unknown={unknown}")
-    index_map = joint_index_map()
+    index_map = joint_index_map(model_path)
     joints = []
     for ordinal, name in enumerate(expected):
         j = by_name[name]
@@ -122,18 +122,21 @@ def decode_joints(msg, expected):
             "frame_id": msg.header.frame_id}
 
 
-def read_joints(domain, output, stopping, expected):
+def read_joints(domain, output, stopping, expected, model_path=MODEL):
     """Forward joint/IMU samples from whichever vendor transport is live."""
     from joints_dual import read_dual
-    return read_dual(domain, output, stopping, expected)
+    return read_dual(domain, output, stopping, expected, str(model_path))
 
 class JointsCard:
-    def __init__(self, namespace, ros, robot_domain):
+    PREFIX = "joints"
+
+    def __init__(self, namespace, ros, robot_domain, model_path=None):
         from rclpy.node import Node
         from std_msgs.msg import String
 
         self.message_type = String
-        self.expected = model_joint_names()
+        self.model_path = Path(model_path) if model_path else MODEL
+        self.expected = model_joint_names(self.model_path)
         self.topic = f"/{namespace}/state/joints"
         self.output = [{"topic": self.topic, "format": "sensor/skeleton"}]
         self.node = Node("primebot_q1_joints", context=ros.ctx_core)
@@ -143,7 +146,8 @@ class JointsCard:
         self.receiver, self.sender = ctx.Pipe(duplex=False)
         self.stopping = ctx.Event()
         self.reader = ctx.Process(target=read_joints,
-                                  args=(robot_domain, self.sender, self.stopping, self.expected))
+                                  args=(robot_domain, self.sender, self.stopping,
+                                        self.expected, str(self.model_path)))
         self.lock = Lock()
         self.sample = None
         self.error = None
@@ -215,11 +219,11 @@ class JointsCard:
 
     def dispatch(self, action, args):
         if action == "model":
-            if not MODEL.is_file():
+            if not self.model_path.is_file():
                 # The vendor URDF is not redistributed with this driver.
                 return {"error": "Q1 URDF is not bundled; install the official q1_v3 model locally",
                         "name": "q1_v3", "position_unit": "rad"}
-            return {"urdf": MODEL.read_text(), "name": "q1_v3", "position_unit": "rad"}
+            return {"urdf": self.model_path.read_text(), "name": "q1_v3", "position_unit": "rad"}
         if action not in ("start", "stop", "info", "status", "joints"):
             return None
         with self.lock:
