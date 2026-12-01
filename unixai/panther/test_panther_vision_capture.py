@@ -141,6 +141,8 @@ def test_record_video_encodes_rgb_mp4_and_can_be_deleted(capture, tmp_path, monk
     assert (action_id, state, tool) == (job["action_id"], "completed", "vision_capture"), result
     path = Path(result["file_path"])
     assert path.parent == tmp_path / "videos"
+    # The reply already named the file, since the completion's fields do not reach the model.
+    assert (job["filename"], job["file_path"]) == (path.name, str(path))
     video = cv2.VideoCapture(str(path))
     try:
         assert video.get(cv2.CAP_PROP_FRAME_COUNT) == 10
@@ -174,3 +176,24 @@ def test_cancelled_video_does_not_publish_a_partial_file(capture, tmp_path, monk
     _, state, _, _ = completions.get(timeout=4)
     assert state == "cancelled"
     assert not list((tmp_path / "videos").iterdir())
+
+
+def test_captures_are_refused_when_saved_media_reach_the_limit(capture, tmp_path, monkeypatch):
+    bundle, runtime, _ = capture
+    vision = bundle.plugins[0].device._vision
+    runtime._node.count_publishers = lambda _: 1
+    monkeypatch.setattr(shutil, "which", lambda _: "unused-encoder")
+    taken = []
+    monkeypatch.setattr(runtime, "capture_jpeg", lambda timeout_s: taken.append(1))
+    videos = tmp_path / "videos"
+    videos.mkdir()
+    (videos / f"VID_20261201_120000_{'a' * 32}.mp4").write_bytes(b"x" * 2048)
+    vision._max_total = 1024
+    for args in ({"action": "capture_photo"}, {"action": "record_video", "duration_s": 1}):
+        result = bundle.dispatch("vision_capture", args)
+        assert result["code"] == "STORAGE_FULL", result
+    vision._max_total = 1 << 40
+    vision._min_free = float("inf")
+    result = bundle.dispatch("vision_capture", {"action": "capture_photo"})
+    assert result["code"] == "STORAGE_FULL" and "free on the data mount" in result["message"]
+    assert not taken and not (tmp_path / "photos").exists()

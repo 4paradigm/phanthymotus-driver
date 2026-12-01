@@ -55,6 +55,9 @@ plugins:
   vision_capture:
     enabled: true
     output_dir: /opt/phanthy-motus/data/vision_capture/panther
+    # Refuse new captures past this total, or when the data mount runs low.
+    max_total_mb: 2048
+    min_free_mb: 1024
 
   audio:
     server: "auto"
@@ -99,6 +102,9 @@ plugins:
     min_duration_s: 1.0
     # Used to estimate trajectory duration when duration_s is omitted.
     speed_deg_s: 20.0
+    # Hard ceiling on the fastest joint of any move; a shorter duration_s is
+    # lengthened to respect it.
+    max_speed_deg_s: 45.0
     # Only implicit hold targets may absorb this much encoder/zero-point noise;
     # explicit user targets remain strictly bounded by the vendor URDF.
     hold_limit_tolerance_deg: 0.5

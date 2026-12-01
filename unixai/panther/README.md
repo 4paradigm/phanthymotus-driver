@@ -339,8 +339,14 @@ existing persistent data mount. `record_video` takes `duration_s` (1–30 s,
 default 5 s) and reports a silent H.264 MP4 in the sibling `videos/` directory
 on completion. `stop` cancels an in-flight recording and discards its temporary
 files. Both capture actions share the RGB source and leave its preview running.
+The `record_video` reply already carries the `filename` and `file_path` the
+video will be saved as, because a completed ACP result reaches the model
+without its fields.
 `list` returns up to 100 of the newest saved media files. Pass an exact
 `filename` from that result as `name` to `delete` to remove just that file.
+New captures are refused with `STORAGE_FULL` once saved media reach
+`max_total_mb` (2048 MB by default) or the data mount has less than
+`min_free_mb` (1024 MB) free; delete files to make room.
 
 ## Container dependencies
 
@@ -413,6 +419,10 @@ checked against the vendor/live limit intersection before an action is queued.
 a separate per-command angle cap. When `duration_s` is omitted, the driver
 estimates duration from the largest joint displacement at the configured
 `speed_deg_s` (20°/s by default), within the configured duration bounds.
+Every move is also held to `max_speed_deg_s` (45°/s by default) on its fastest
+joint: a shorter `duration_s` is lengthened, and the result carries
+`requested_duration_s`. A move that would need more than `max_duration_s` at
+that speed is rejected; split it.
 The canvas uses short English semantic fields (`shoulder_rot`, `shoulder_abd`,
 `shoulder_raise`, `elbow_rot`, `elbow_flex`, and `wrist_1` through `wrist_3`).
 Independent-arm fields add an `l_` or `r_` prefix. Their compact descriptions

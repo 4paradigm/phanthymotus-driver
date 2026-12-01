@@ -353,6 +353,42 @@ class PantherDriverTest(unittest.TestCase):
                    model_limits=vendor_limits, expected_duration=2.0)
         self.assertEqual(home["left"][1], 0.0)
 
+    def test_arm_speed_is_bounded_without_a_per_command_angle_cap(self):
+        names = [*contracts.LEFT_ARM_JOINTS, *contracts.RIGHT_ARM_JOINTS]
+        vendor_limits = contracts.parse_joint_limits(
+            (DRIVER / "resource" / "panther.urdf").read_text()
+        )
+
+        def arm(arguments, max_speed=45.0):
+            device = object.__new__(device_module.PantherDevice)
+            device._cfg = {"plugins": {"arm_control": {
+                "max_duration_s": 20.0, "min_duration_s": 1.0,
+                "speed_deg_s": 20.0, "max_speed_deg_s": max_speed,
+            }}}
+            device._lock = threading.RLock()
+            device._arm_lock = threading.RLock()
+            device._arm_active = None
+            device._model_joint_limits = vendor_limits
+            device._joint_limits = dict.fromkeys(names, (-math.pi, math.pi))
+            joint_msg = SimpleNamespace(name=names, position=[0.0] * len(names))
+            device._cache = {"joints": (joint_msg, time.monotonic())}
+            device._ensure_motion_ready = lambda: None
+            device._run_arm = lambda active, targets: None
+            return device.arm(arguments)
+
+        lower, upper = (math.degrees(v) for v in vendor_limits["joint_la3"])
+        # A full-range elbow move in 1 s would be ~320 deg/s; it is stretched.
+        fast = arm({"action": "move", "side": "left", "elbow_rot": upper, "duration_s": 1.0})
+        self.assertAlmostEqual(fast["duration_s"], upper / 45.0)
+        self.assertEqual(fast["requested_duration_s"], 1.0)
+        # A slow enough request is kept as given.
+        slow = arm({"action": "move", "side": "left", "elbow_rot": 20.0, "duration_s": 2.0})
+        self.assertEqual(slow["duration_s"], 2.0)
+        self.assertNotIn("requested_duration_s", slow)
+        # A move that cannot fit max_duration_s at the ceiling is refused.
+        with self.assertRaisesRegex(ValueError, "split the move"):
+            arm({"action": "move", "side": "left", "elbow_rot": upper}, max_speed=5.0)
+
     def test_imu_keeps_finite_vectors_when_zero_covariance_has_no_truth_value(self):
         class Covariance:
             def __init__(self, values):

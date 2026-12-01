@@ -1376,17 +1376,29 @@ class PantherDevice:
         if side in ("right", "both"):
             targets["right"] = target_for("right", RIGHT_ARM_JOINTS)
 
+        distance = max(abs(value - float(current[name]))
+                       for arm_side, values in targets.items()
+                       for name, value in zip(LEFT_ARM_JOINTS if arm_side == "left" else RIGHT_ARM_JOINTS,
+                                              values))
+        requested = None
         if args.get("duration_s") is None:
             speed = math.radians(float(cfg.get("speed_deg_s", 20.0)))
-            distance = max(abs(value - float(current[name]))
-                           for arm_side, values in targets.items()
-                           for name, value in zip(LEFT_ARM_JOINTS if arm_side == "left" else RIGHT_ARM_JOINTS,
-                                                  values))
             duration = min(max_duration, max(float(cfg.get("min_duration_s", 1.0)), distance / speed))
         else:
-            duration = finite_number(args.get("duration_s"), "duration_s")
-        if not 1.0 <= duration <= max_duration:
-            raise ValueError(f"duration_s must be in [1.0, {max_duration}]")
+            requested = duration = finite_number(args.get("duration_s"), "duration_s")
+            if not 1.0 <= duration <= max_duration:
+                raise ValueError(f"duration_s must be in [1.0, {max_duration}]")
+        # No per-command angle cap any more, so the joint speed is bounded here:
+        # a short duration_s is stretched until the largest joint stays within it.
+        max_speed = finite_number(cfg.get("max_speed_deg_s", 45.0), "max_speed_deg_s")
+        if max_speed <= 0:
+            raise ValueError("max_speed_deg_s must be positive")
+        duration = max(duration, distance / math.radians(max_speed))
+        if duration > max_duration:
+            raise ValueError(
+                f"moving {math.degrees(distance):.1f} deg at no more than {max_speed:g} deg/s "
+                f"needs {duration:.1f} s, above max_duration_s {max_duration:g}; split the move"
+            )
 
         with self._arm_lock:
             if self._arm_active:
@@ -1404,8 +1416,12 @@ class PantherDevice:
             )
             active["thread"] = thread
             thread.start()
-        return {"state": "queued", "action_id": action_id, "action": action,
-                "side": side, "duration_s": duration}
+        result = {"state": "queued", "action_id": action_id, "action": action,
+                  "side": side, "duration_s": duration}
+        if requested is not None and duration > requested:
+            result["requested_duration_s"] = requested
+            result["note"] = f"duration lengthened to keep every joint at or below {max_speed:g} deg/s"
+        return result
 
     def _run_arm(self, active: dict, targets: dict[str, list[float]]) -> None:
         from builtin_interfaces.msg import Duration

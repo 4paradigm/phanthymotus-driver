@@ -13,6 +13,8 @@ from uuid import uuid4
 
 _FILENAME = re.compile(r"(?:IMG_\d{8}_\d{6}_[0-9a-f]{32}\.jpg|VID_\d{8}_\d{6}_[0-9a-f]{32}\.mp4)")
 MAX_DURATION_S = 30
+MAX_TOTAL_MB = 2048
+MIN_FREE_MB = 1024
 VIDEO_FPS = 10
 ENCODE_TIMEOUT_S = 20
 
@@ -26,6 +28,10 @@ class VisionCapture:
         self._camera = camera
         self._notify = notify
         self._directory = Path(config.get("output_dir", "/opt/phanthy-motus/data/vision_capture/panther"))
+        # The data mount is shared with the rest of the robot; saved media must
+        # not be able to fill it.
+        self._max_total = float(config.get("max_total_mb", MAX_TOTAL_MB)) * 1024 * 1024
+        self._min_free = float(config.get("min_free_mb", MIN_FREE_MB)) * 1024 * 1024
         self._lock = threading.Lock()
         self._closed = False
         self._photo_active = False
@@ -34,7 +40,8 @@ class VisionCapture:
     def _path(self, name):
         return self._directory / ("photos" if name.endswith(".jpg") else "videos") / name
 
-    def _list(self):
+    def _saved(self):
+        """(mtime, entry) for every saved photo and video."""
         files = []
         for directory in (self._directory / "photos", self._directory / "videos"):
             if not directory.is_dir() or directory.is_symlink():
@@ -50,9 +57,27 @@ class VisionCapture:
                     continue
                 files.append((stat.st_mtime, {"filename": path.name, "file_path": str(path),
                                              "size_bytes": stat.st_size}))
+        return files
+
+    def _list(self):
+        files = self._saved()
         files.sort(key=lambda item: item[0], reverse=True)
         return {"ok": True, "state": "listed", "files": [item[1] for item in files[:100]],
                 "total": len(files)}
+
+    def _storage_problem(self):
+        used = sum(entry["size_bytes"] for _, entry in self._saved())
+        if used >= self._max_total:
+            return _error("STORAGE_FULL", f"saved media use {used / 1048576:.0f} MB, the limit is "
+                          f"{self._max_total / 1048576:.0f} MB; delete files returned by list first")
+        probe = self._directory if self._directory.exists() else self._directory.parent
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        free = shutil.disk_usage(probe).free
+        if free < self._min_free:
+            return _error("STORAGE_FULL", f"only {free / 1048576:.0f} MB free on the data mount, "
+                          f"{self._min_free / 1048576:.0f} MB must stay free")
+        return None
 
     def _delete(self, name):
         if not isinstance(name, str) or not _FILENAME.fullmatch(name):
@@ -74,6 +99,9 @@ class VisionCapture:
                 return _error("RESOURCE_BUSY", "another media capture is in progress")
             self._photo_active = True
         try:
+            problem = self._storage_problem()
+            if problem:
+                return problem
             payload = self._camera.capture_jpeg(timeout_s=3.0)
             when = datetime.now().astimezone()
             path = self._path(f"IMG_{when:%Y%m%d_%H%M%S}_{uuid4().hex}.jpg")
@@ -100,6 +128,12 @@ class VisionCapture:
             return _error("ENCODER_UNAVAILABLE", "ffmpeg is not installed")
         if not self._camera.rgb_available():
             return _error("CAPTURE_FAILED", "no RGB camera publisher; start camera_color first")
+        problem = self._storage_problem()
+        if problem:
+            return problem
+        # Name the file now: a completed ACP result reaches the model without
+        # its fields, so the caller has to learn the filename from this reply.
+        path = self._path(f"VID_{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex}.mp4")
         with self._lock:
             if self._closed:
                 return _error("SHUTTING_DOWN", "media capture is shutting down")
@@ -107,7 +141,7 @@ class VisionCapture:
                 return _error("RESOURCE_BUSY", "another media capture is in progress")
             action_id = f"panther_video_{uuid4().hex}"
             cancel = threading.Event()
-            worker = threading.Thread(target=self._run_video, args=(encoder, duration, action_id, cancel),
+            worker = threading.Thread(target=self._run_video, args=(encoder, duration, action_id, cancel, path),
                                       name="panther_video", daemon=True)
             self._recording = (action_id, cancel, worker)
             try:
@@ -115,7 +149,8 @@ class VisionCapture:
             except Exception:
                 self._recording = None
                 raise
-        return {"ok": True, "state": "recording", "action_id": action_id, "duration_s": duration}
+        return {"ok": True, "state": "recording", "action_id": action_id, "duration_s": duration,
+                "filename": path.name, "file_path": str(path)}
 
     @staticmethod
     def _encode(encoder, source, target, cancel):
@@ -141,10 +176,9 @@ class VisionCapture:
                     process.kill()
                     process.communicate()
 
-    def _run_video(self, encoder, duration, action_id, cancel):
+    def _run_video(self, encoder, duration, action_id, cancel, path):
         status, result = "cancelled", {"ok": False, "state": "cancelled"}
         try:
-            path = self._path(f"VID_{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex}.mp4")
             path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".record-", dir=path.parent) as work:
                 source, target = Path(work) / "frames.mjpeg", Path(work) / "video.mp4"

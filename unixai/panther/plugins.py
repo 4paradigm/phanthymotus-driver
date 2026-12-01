@@ -304,7 +304,8 @@ def build_plugins(config, namespace, device):
                             "description": "Video duration in seconds"},
              "name": {"type": "string", "description": "Complete filename returned by list"}},
             {"capture_photo": {"params": [], "description": "Save the next RGB frame as a JPEG"},
-             "record_video": {"params": ["duration_s"], "description": "Record a silent RGB MP4"},
+             "record_video": {"params": ["duration_s"],
+                              "description": "Record a silent RGB MP4; the reply names the file it will be saved as"},
              "list": {"params": [], "description": "List saved photos and videos"},
              "delete": {"params": ["name"], "description": "Delete one saved photo or video"},
              "start": {"params": [], "description": "Check for a running RGB source"},
@@ -430,7 +431,9 @@ def build_plugins(config, namespace, device):
                                         "description": "8 right-arm targets in deg; live URDF limits"},
                 "duration_s": {"type": "number", "minimum": 1.0,
                                "maximum": enabled["arm_control"]["max_duration_s"],
-                               "description": f"[1, {enabled['arm_control']['max_duration_s']:g}] s"},
+                               "description": (
+                                   f"[1, {enabled['arm_control']['max_duration_s']:g}] s; lengthened if any joint "
+                                   f"would exceed {enabled['arm_control'].get('max_speed_deg_s', 45.0):g} deg/s")},
             },
             {"move": {"params": ["side", *shared_joint_fields, "duration_s"],
                       "description": "Move one arm, or both arms as a mirrored 8-axis pose"},
