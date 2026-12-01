@@ -3154,6 +3154,8 @@ class MultiCameraTests(unittest.TestCase):
         env_entries = service["agibot-a3"].get("environment", [])
         service_env = dict(item.split("=", 1) for item in env_entries if "=" in item)
         self.assertEqual(service_env.get("A3_RELAY_ACTIVE_STREAMS", ""), "")
+        self.assertEqual(service_env.get("ROS_LOCALHOST_ONLY"), "0")
+        self.assertEqual(service_env.get("ROS_DISCOVERY_SERVER"), "10.42.10.10:11811;10.42.10.12:11811")
 
         control_file = Path(self._temp.name) / "a3-relay" / "active_streams"
         control_file.parent.mkdir(parents=True, exist_ok=True)

@@ -243,6 +243,10 @@ def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_dep
         pass
     os.environ["ROS_DOMAIN_ID"] = str(domain)
     os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
+    # Core-domain (42) talks to Agent Core over local loopback multicast, never
+    # the robot-domain (232) AimRT Discovery Server.
+    os.environ.pop("ROS_DISCOVERY_SERVER", None)
+    os.environ.pop("ROS_SUPER_CLIENT", None)
     if os.path.isfile(profile):
         os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
     import rclpy
@@ -287,6 +291,8 @@ def _run(messages, profile, domain, lane):
         pass
     os.environ["ROS_DOMAIN_ID"] = str(domain)
     os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
+    os.environ.pop("ROS_DISCOVERY_SERVER", None)
+    os.environ.pop("ROS_SUPER_CLIENT", None)
     if os.path.isfile(profile):
         os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
     import rclpy
