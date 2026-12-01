@@ -1,0 +1,13 @@
+id: rokae-helios-imu-driver
+name: ROKAE Helios-2.1 Camera IMU
+category: driver
+hardware_provider: rokae
+hardware_model: helios-2.1
+image_name: rokae-helios-imu
+port: 15756
+mcp_url: http://localhost:15756/mcp
+description: Read-only IMU snapshots from the head and chest Gemini 335Lg cameras
+build_context_extras:
+  - ../../common
+cards:
+  - {name: imu, type: sensor}
