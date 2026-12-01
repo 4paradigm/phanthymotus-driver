@@ -180,7 +180,7 @@ import yaml  # noqa: E402
 import device  # noqa: E402
 import main  # noqa: E402
 from common.vendor_runtime import DriverBundle  # noqa: E402
-from hand_tactile import TAXEL_COUNT, HandTactilePlugin, TactileReader  # noqa: E402
+from hand_tactile import TAXEL_COUNT, HandTactilePlugin, TactilePreview, TactileReader  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -348,6 +348,29 @@ class HandTactileTests(unittest.TestCase):
         released = reader.read(self.feedback(2), 0.1, 0.1)
         self.assertEqual(released["state"], "fresh")
         self.assertEqual(released["hands"]["right"]["palm"]["peak_raw"], 0)
+
+    def test_preview_renders_non_peak_fingertip_channels_on_both_hands(self):
+        reader = TactileReader()
+        preview = TactilePreview()
+        values = [0.0] * TAXEL_COUNT
+        # Hold the first index-finger channel at the peak on both hands.
+        right_offset = TAXEL_COUNT // 2
+        values[16] = values[right_offset + 16] = 255
+
+        def render():
+            return preview.render(reader.read(self.feedback(1, values), 0, 0))
+
+        baseline = render()
+        values[33] = 120
+        left_contact = render()
+        self.assertNotEqual(left_contact, baseline)
+        values[right_offset + 33] = 120
+        both_contacts = render()
+        self.assertNotEqual(both_contacts, left_contact)
+
+        values[33] = values[right_offset + 33] = 0
+        values[88] = values[-1] = 255
+        self.assertEqual(render(), baseline)
 
     def test_cached_or_invalid_source_is_not_fresh_zero_pressure(self):
         reader = TactileReader()

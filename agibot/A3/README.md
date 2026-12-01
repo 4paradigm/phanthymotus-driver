@@ -17,11 +17,16 @@ This bounds queue growth and keeps the latest frame available to the dashboard.
 ## O10Hand tactile sensor (`hand_tactile`)
 
 Place the sensor on the A3 Ultra canvas and start it, then open **View Data
-Stream** on `/<namespace>/hand/tactile_preview`. Both hands show a schematic
-of the five fingertips, palm and back of hand, with a raw peak value inside
-each named region. The compact 800-by-600 preview uses larger labels and
-values. The colors represent raw sensor intensity. The diagram
-does not map individual points to positions on the physical hand.
+Stream** on `/<namespace>/hand/tactile_preview`. The 800-by-600 JPEG shows one
+row of five compact fingertip pads per hand, with Chinese labels and the
+original peak beneath each pad. Thumbs use 3-3-4-3-3 square cells by row.
+The other fingers use 3-4-4-4-3. The schematic follows channel order and uses
+a fixed 0-255 raw color scale.
+
+The preview font is a subset of
+[Noto Sans SC](https://github.com/google/fonts/tree/2894aab31764f10f29c421bdfd2340d3b382d384/ofl/notosanssc)
+under the [SIL Open Font License](resource/tactile_preview_zh.OFL.txt).
+It includes printable ASCII and the Chinese characters used by the preview.
 
 The JSON output at `/<namespace>/hand/tactile` groups all 536 raw readings
 under `hands.left` and `hands.right`. Each region reports its `raw` samples,
@@ -42,7 +47,8 @@ card has no movement or grasp commands and does not convert raw values to
 newtons. The two outputs use a dedicated bounded bridge lane when the A3 core
 bridge is enabled.
 
-On the robot, verify that pressing and releasing a fingertip and palm changes
-and clears the corresponding region. Compare the existing joint and camera
-topics before, during and after starting and stopping the tactile card. Capture
-the preview and the JSON readback for acceptance.
+On the robot, verify that pressing and releasing different parts of a fingertip
+lights and clears cells in that finger's heatmap. Press a palm area and check
+the reading in the JSON output. Compare the existing joint and camera topics
+before, during and after starting and stopping the tactile card. Capture the
+preview and the JSON readback for acceptance.

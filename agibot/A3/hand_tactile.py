@@ -7,13 +7,14 @@ import json
 import math
 import threading
 import time
+from pathlib import Path
 
 from common.vendor_runtime import tool
 
 # AimDK A3 Ultra v3.3 sends the complete left hand, then the right hand.
 SIDES = ("left", "right")
-REGIONS = (("thumb", 16), ("index", 18), ("middle", 18), ("ring", 18),
-           ("pinky", 18), ("palm", 78), ("back", 102))
+FINGERTIPS = (("thumb", 16), ("index", 18), ("middle", 18), ("ring", 18), ("pinky", 18))
+REGIONS = FINGERTIPS + (("palm", 78), ("back", 102))
 TAXEL_COUNT = len(SIDES) * sum(count for _, count in REGIONS)
 PUBLISH_INTERVAL_S = 0.2
 STALE_AFTER_S = 1.0
@@ -132,14 +133,48 @@ class HandTactileSource:
         self._node = None
 
 
+# Match the fixed 0-255 color scale of Core's LinkerHand L20 tactile renderer.
+_HEAT_STOPS = (
+    (0, (26, 34, 52)),
+    (38, (14, 116, 144)),
+    (89, (16, 185, 129)),
+    (140, (234, 179, 8)),
+    (191, (249, 115, 22)),
+    (255, (244, 63, 94)),
+)
+
+# Schematic rows for compact fingertip pads in the preview.
+_PAD_ROWS = {
+    16: (3, 3, 4, 3, 3),
+    18: (3, 4, 4, 4, 3),
+}
+_FINGER_LABELS = {
+    "thumb": "拇指",
+    "index": "食指",
+    "middle": "中指",
+    "ring": "无名指",
+    "pinky": "小指",
+}
+_STATE_LABELS = {
+    "fresh": "实时",
+    "waiting": "等待数据",
+    "stale": "数据超时",
+    "unsupported_hand": "手型不支持",
+    "unsupported_layout": "点数不匹配",
+    "invalid_stamp": "时间戳无效",
+    "invalid_readings": "读数无效",
+}
+
+
 def _color(raw):
-    if raw is None:
-        return (39, 43, 52)
-    # A fixed visual scale keeps a contact comparable across frames. Raw data
-    # and numeric labels keep the original value, including values above 255.
-    level = math.sqrt(min(abs(raw), 255) / 255)
-    return tuple(round(low + level * (high - low))
-                 for low, high in zip((26, 49, 67), (255, 151, 66)))
+    level = min(abs(raw), 255)
+    low, low_rgb = _HEAT_STOPS[0]
+    for high, high_rgb in _HEAT_STOPS[1:]:
+        if level <= high:
+            weight = (level - low) / (high - low)
+            return tuple(round(a + weight * (b - a)) for a, b in zip(low_rgb, high_rgb))
+        low, low_rgb = high, high_rgb
+    return low_rgb
 
 
 class TactilePreview:
@@ -148,44 +183,74 @@ class TactilePreview:
 
         self._image = Image
         self._draw = ImageDraw
-        self._title = ImageFont.load_default(size=26)
-        self._label = ImageFont.load_default(size=24)
-        self._small = ImageFont.load_default(size=18)
-        self._value = ImageFont.load_default(size=36)
+        font = Path(__file__).with_name("resource") / "tactile_preview_zh.ttf"
+        self._title = ImageFont.truetype(font, size=29)
+        self._label = ImageFont.truetype(font, size=22)
+        self._value = ImageFont.truetype(font, size=23)
+        self._small = ImageFont.truetype(font, size=18)
+
+    def _draw_pad(self, draw, count, points, center, top, *, left_hand):
+        cell, gap, padding = 22, 3, 8
+        pitch = cell + gap
+        rows = _PAD_ROWS[count]
+        width = max(rows) * pitch - gap
+        height = len(rows) * pitch - gap
+        left = center - width // 2
+        draw.rounded_rectangle(
+            (left - padding, top - padding, left + width + padding - 1, top + height + padding - 1),
+            radius=27, fill="#23354a" if points is not None else "#1b2a3c", outline="#304258",
+        )
+        if points is None:
+            return
+        # Keep each source reading once. Lay channels out from the bottom
+        # row up and reflect the column order between the two hands.
+        offset = 0
+        for row_from_bottom, columns in enumerate(reversed(rows)):
+            y = top + (len(rows) - 1 - row_from_bottom) * pitch
+            row_left = center - (columns * pitch - gap) // 2
+            values = points[offset:offset + columns]
+            if left_hand:
+                values = reversed(values)
+            for column, value in enumerate(values):
+                x = row_left + column * pitch
+                draw.rounded_rectangle((x, y, x + cell - 1, y + cell - 1), radius=2,
+                                       fill=_color(value))
+            offset += columns
+
+    def _draw_hand(self, draw, *, side, y, regions):
+        left_hand = side == "left"
+        draw.rounded_rectangle((14, y, 786, y + 229), radius=18,
+                               fill="#111f31", outline="#26384e")
+        draw.text((34, y + 12), "左手" if left_hand else "右手", anchor="lt",
+                  font=self._label, fill="#e5edf7")
+        fingers = FINGERTIPS if left_hand else reversed(FINGERTIPS)
+        for column, (finger, count) in enumerate(fingers):
+            center = 96 + column * 152
+            data = regions.get(finger)
+            self._draw_pad(draw, count, data["raw"] if data is not None else None,
+                           center, y + 47, left_hand=left_hand)
+            draw.text((center, y + 184), _FINGER_LABELS[finger], anchor="mt",
+                      font=self._small, fill="#b5c4d7")
+            peak = f"{data['peak_raw']:.3g}" if data is not None else "--"
+            draw.text((center, y + 203), peak, anchor="mt", font=self._value, fill="#edf4fb")
 
     def render(self, reading):
-        canvas = self._image.new("RGB", (800, 600), (12, 20, 31))
+        canvas = self._image.new("RGB", (800, 600), "#0b1524")
         draw = self._draw.Draw(canvas)
-        draw.text((16, 12), "O10Hand tactile", font=self._title, fill="#f0f5fb")
-        status = reading["state"].replace("_", " ").upper()
-        draw.text((784, 15), status, anchor="ra", font=self._label,
-                  fill="#6ee7b7" if reading["state"] == "fresh" else "#fbbf24")
-        draw.text((16, 49), "Raw peak values  |  Schematic regions", font=self._small, fill="#b4c2d4")
-        for side, x in zip(SIDES, (12, 406)):
-            regions = (reading["hands"] or {}).get(side, {})
-            draw.rounded_rectangle((x, 84, x + 382, 588), radius=12, fill="#152235")
-            draw.text((x + 191, 99), side.upper(), anchor="ma", font=self._title, fill="#f0f5fb")
-            for index, (region, _) in enumerate(REGIONS):
-                data = regions.get(region)
-                peak = data["peak_raw"] if data is not None else None
-                if index < 5:
-                    column = index if side == "left" else 4 - index
-                    left = x + 18 + column * 70
-                    top = (183, 155, 139, 155, 175)[index]
-                    box = (left, top, left + 66, 319)
-                    label_font, value_font = self._small, self._label
-                else:
-                    top = 333 if region == "palm" else 459
-                    box = (x + 18, top, x + 364, top + 110)
-                    label_font, value_font = self._label, self._value
-                # One named tile per region; physical taxel coordinates are unknown.
-                draw.rounded_rectangle(box, radius=9, fill=_color(peak), outline="#67839a", width=2)
-                foreground = "#101b29" if peak is not None and abs(peak) >= 80 else "#f0f5fb"
-                center = (box[0] + box[2]) / 2
-                draw.text((center, box[1] + 12), region.title(), anchor="ma", font=label_font, fill=foreground)
-                value = f"{peak:.3g}" if peak is not None else "--"
-                draw.text((center, (box[1] + box[3]) / 2 + 16), value,
-                          anchor="mm", font=value_font, fill=foreground)
+        draw.text((20, 22), "O10Hand 触觉读数", anchor="lt", font=self._title, fill="#f0f5fb")
+        state = reading["state"]
+        draw.text((780, 26), _STATE_LABELS.get(state, "状态未知"), anchor="rt", font=self._label,
+                  fill="#6ee7b7" if state == "fresh" else "#fbbf24")
+        hands = reading["hands"] or {}
+        for side, y in zip(SIDES, (66, 309)):
+            self._draw_hand(draw, side=side, y=y, regions=hands.get(side, {}))
+
+        draw.text((20, 569), "原始读数", anchor="lm", font=self._small, fill="#a9bad0")
+        draw.text((112, 569), "0", anchor="rm", font=self._small, fill="#a9bad0")
+        for value in range(256):
+            draw.line((124 + value, 565, 124 + value, 573), fill=_color(value))
+        draw.text((392, 569), "255", anchor="lm", font=self._small, fill="#a9bad0")
+        draw.text((780, 569), "点阵示意 · 数字为峰值", anchor="rm", font=self._small, fill="#a9bad0")
         result = io.BytesIO()
         canvas.save(result, format="JPEG", quality=85)
         return result.getvalue()
@@ -205,7 +270,7 @@ class HandTactilePlugin:
         self._data_state = "waiting"
 
     def get_tool(self):
-        return tool("hand_tactile", "sensor", "O10Hand 双手触觉原始读数与分区强度预览（只读）",
+        return tool("hand_tactile", "sensor", "O10Hand 双手触觉原始读数与五指热力图（只读）",
                     topic_out=self.topic_out)
 
     def start(self):
