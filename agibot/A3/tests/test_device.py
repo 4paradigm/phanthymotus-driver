@@ -2855,6 +2855,29 @@ class MirrorStreamTests(unittest.TestCase):
             result = plugin.dispatch("info", {})
             self.assertEqual(result["state"], "unavailable")
 
+    def test_audio_cards_keep_their_configured_capture_sources(self):
+        # Each mic card publishes its own raw capture source. Pin the exact
+        # source-to-card mapping: swapping these is invisible to the card
+        # catalogue and silently puts the other physical microphone on a card.
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"] = FULL_PLUGINS
+        audio_msgs = types.ModuleType("audio_msgs.msg")
+        audio_msgs.AudioCapture = audio_msgs.AudioPlayback = audio_msgs.AudioChunk = FakeMsg
+        stubs = {"audio_msgs": types.ModuleType("audio_msgs"), "audio_msgs.msg": audio_msgs}
+        stubs["audio_msgs"].msg = audio_msgs
+        with patch.dict(sys.modules, stubs):
+            plugins, _ = build_bundle_plugins(config)
+        nodes = next(iter(plugins.values())).nodes
+        self.assertEqual(nodes.audio_topics, {
+            "mic": {"robot_topic": "/agent/audio/data/external",
+                    "topic": "/test_ns/mic/audio", "format": "audio/pcm-16k"},
+            "ext_mic": {"robot_topic": "/audiohal/audio/capture",
+                        "topic": "/test_ns/ext_mic/audio", "format": "audio/pcm-16k"},
+        })
+        subscribed = [topic for topic, _ in nodes.robot.subscriptions
+                      if topic in ("/agent/audio/data/external", "/audiohal/audio/capture")]
+        self.assertEqual(subscribed, ["/agent/audio/data/external", "/audiohal/audio/capture"])
+
 
 class SpatialMapTests(unittest.TestCase):
     """spatial_map sensor card: occupancy grid → canonical sensor/mapping binary."""

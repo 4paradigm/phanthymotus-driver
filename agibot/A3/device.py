@@ -944,7 +944,11 @@ class A3Nodes:
         self.speaker_subscription = None
         if AudioCapture is not None and AudioPlayback is not None and AudioChunk is not None:
             # Map raw capture sources to cards here; each card keeps its own
-            # output topic and audio processing pipeline.
+            # output topic and audio processing pipeline.  The mic card takes
+            # the dedicated external-mic stream: /audiohal/audio/capture
+            # carries whatever source SetMicSource selected, not the built-in
+            # microphone specifically.  Swapping these two is invisible to the
+            # card catalogue, so a test pins the mapping.
             for key, topic in (("mic", "/agent/audio/data/external"),
                                ("ext_mic", "/audiohal/audio/capture")):
                 core_topic = _core_topic(namespace, f"{key}/audio")
