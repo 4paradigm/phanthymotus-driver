@@ -324,6 +324,7 @@ VOLUME_HARD_MAX = 70
 MAP_MAX_POINTS = 80000        # renderer hard cap
 MAP_FLOOR_POINTS = 39000       # traversable (127) cells keep a denser floor layer
 MAP_FEATURE_POINTS = 13000    # walls/obstacles stay on a finer grid
+MAP_TAG_POINTS = 12000        # leave room for the grid on maps with many waypoints
 MAP_PUBLISH_INTERVAL = 0.35
 
 # Resource types (docs §7.5.1 GetResourceList).
@@ -4900,7 +4901,7 @@ class AutoChargingPlugin:
 
 
 class SpatialMapPlugin:
-    """spatial_map 状态卡：SLAM 2D 栅格地图可视化流（config 门控，默认关闭）。
+    """spatial_map 状态卡：预览 SLAM 2D 栅格地图及其原生和录制点位。
 
     参照 tianyi2.0/g1 的空间状态卡（tianyi spatial_map / g1 controlled_spatial_map），
     周期拉取 Get2DWholeMap 的占用栅格，转换成渲染器约定的 sensor/mapping 二进制
@@ -4914,8 +4915,15 @@ class SpatialMapPlugin:
     无法核对时兼容多种形状）。
     """
 
-    def __init__(self, nodes, namespace):
+    ACTIONS = {
+        "list_maps": ([], "列出可预览的已保存地图"),
+        "select_map": (["map_id", "map_name"], "按 ID 或名称选择预览地图；ID 为 0 时跟随当前工作地图"),
+        "refresh": (["map_id", "map_name"], "立即刷新；可按 ID 或名称指定一次性预览的地图"),
+    }
+
+    def __init__(self, nodes, namespace, controlled_spatial):
         self.nodes = nodes
+        self.controlled_spatial = controlled_spatial
         self.namespace = namespace
         self.topic = _core_topic(namespace, "spatial_map")
         cfg = nodes.config.get("plugins", {}).get("spatial_map", {})
@@ -4926,43 +4934,102 @@ class SpatialMapPlugin:
         self.pub = nodes.core.create_publisher(UInt8MultiArray, self.topic, 5)
         self._running = False
         self._thread = None
+        self._stop_polling = None
+        self._view_lock = threading.Lock()
+        self._request_id = 0
+        self._selection_request_id = None
+        self._last_frame_id = 0
+        self._last_error = None
         # None = never published yet — time.monotonic() starts near 0 on a fresh
         # process, so a numeric sentinel would suppress the very first frame.
         self._last_publish = None
 
     def get_tool(self):
-        return tool("spatial_map", "sensor", "SLAM 2D 地图可视化流（占用栅格 → sensor/mapping 点云；"
-                                            "config 门控模块，默认关闭；建图/导航状态经 controlled_spatial 卡控制）",
+        schema = action_schema(self.ACTIONS, {
+            "map_id": {"type": "integer", "minimum": 0, "description": "预览地图 ID，0 跟随当前工作地图"},
+            "map_name": {"type": "string", "description": "已保存地图的完整名称，与 map_id 二选一"},
+        })
+        return tool("spatial_map", "sensor", "预览 A3 二维地图和点位；选图仅影响画布显示。",
+                    schema,
                     topic_out=[{"topic": self.topic, "format": "sensor/mapping"}])
 
     def start(self):
         """启动后台轮询线程（dispatch 的 start/stop 同样会启停该线程）。"""
-        if self._thread is not None:
-            return
-        self._running = True
-        self._thread = threading.Thread(target=self._poll_loop, daemon=True)
-        self._thread.start()
+        with self._view_lock:
+            if self._running:
+                return
+            self._running = True
+            self._stop_polling = threading.Event()
+            self._thread = threading.Thread(target=self._poll_loop, args=(self._stop_polling,), daemon=True)
+            self._thread.start()
 
     def stop(self):
-        self._running = False
-        thread, self._thread = self._thread, None
+        with self._view_lock:
+            self._running = False
+            if self._stop_polling is not None:
+                self._stop_polling.set()
+            self._last_frame_id = self._request_id
+            self._selection_request_id = None
+            thread, self._thread = self._thread, None
         if thread is not None:
             thread.join(timeout=2.0)
 
-    def _poll_loop(self):
+    def _poll_loop(self, stopped):
         # Sleep first so card start (dispatch "start") returns before any RPC
         # fires — a card being dragged onto the canvas must not issue an
         # immediate Get2DWholeMap call.
-        while self._running:
-            time.sleep(self.publish_interval)
-            if not self._running:
-                return
+        while not stopped.wait(self.publish_interval):
             try:
-                map_id = self.map_id or self.nodes.rpc.current_map_id()
-                response = self.nodes.rpc.get_2d_whole_map(map_id)
-                self.publish_map(response)
-            except Exception:
-                pass
+                self._refresh_map(stopped=stopped)
+            except (OSError, ValueError, RpcError):
+                continue  # info exposes the last failed refresh
+
+    def _refresh_map(self, map_id=None, *, map_name=None, select=False, stopped=None):
+        with self._view_lock:
+            if stopped is not None and stopped.is_set():
+                return {"published": False}
+            self._request_id += 1
+            request_id = self._request_id
+            if select:
+                self._selection_request_id = request_id
+            target_map = self.map_id if map_id is None else map_id
+        if map_name is not None:
+            target_map = self.controlled_spatial._map_id({"map_name": map_name})
+        if select:
+            with self._view_lock:
+                if self._selection_request_id != request_id:
+                    return {"published": False}
+                self.map_id = target_map
+                # Discard refreshes started against the previous selection,
+                # including polls started while the name lookup was in flight.
+                self._last_frame_id = self._request_id
+                self._request_id += 1
+                request_id = self._request_id
+        try:
+            resolved_map = target_map or self.nodes.rpc.current_map_id()
+            response = self.nodes.rpc.get_2d_whole_map(resolved_map)
+            with self._view_lock:
+                if request_id <= self._last_frame_id:
+                    return {"published": False, "map_id": resolved_map}
+            tags = []
+            warning = None
+            try:
+                tags = self._map_tags(self.controlled_spatial._list_waypoints(resolved_map)["waypoints"])
+            except (OSError, ValueError, RpcError, KeyError, TypeError, sqlite3.Error) as exc:
+                warning = f"读取地图点位失败：{exc}"
+            if not target_map and resolved_map != self.nodes.rpc.current_map_id():
+                return {"published": False, "map_id": resolved_map}
+            published = self.publish_map(response, map_id=resolved_map, tags=tags,
+                                         request_id=request_id, warning=warning)
+        except (OSError, ValueError, RpcError) as exc:
+            with self._view_lock:
+                if request_id > self._last_frame_id:
+                    self._last_error = str(exc)
+            raise
+        result = {"published": published, "map_id": resolved_map}
+        if warning:
+            result["warning"] = warning
+        return result
 
     # -- 栅格 → 点云 ----------------------------------------------------------------
 
@@ -5022,27 +5089,73 @@ class SpatialMapPlugin:
         feature = layer((rows != 0) & (rows != 127), 0.04, MAP_FEATURE_POINTS)
         return floor, feature
 
-    def _encode_payload(self, data):
+    @staticmethod
+    def _map_tags(waypoints):
+        tags = []
+        for point in waypoints:
+            pose = point["pose"] or {}
+            try:
+                position = pose["position"]
+                x, y = float(position["x"]), float(position["y"])
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if not math.isfinite(x) or not math.isfinite(y):
+                continue
+            try:
+                yaw = float(pose.get("angle"))
+            except (TypeError, ValueError, OverflowError):
+                yaw = None
+            if yaw is not None and not math.isfinite(yaw):
+                yaw = None
+            tag = {"name": point["name"], "point_id": point["point_id"], "x": x, "y": y, "yaw": yaw}
+            if point.get("waypoint_id") is not None:
+                tag["waypoint_id"] = point["waypoint_id"]
+            tags.append(tag)
+        return tags
+
+    @staticmethod
+    def _tag_points(tags, np):
+        # The canvas already renders XYZ points. Use a short pillar for each
+        # waypoint and draw its heading at ground level if the SDK provides it.
+        points = []
+        heights = np.linspace(0.06, 0.55, 12)
+        rim = [(0.08 * math.cos(angle), 0.08 * math.sin(angle))
+               for angle in np.linspace(0, math.tau, 12, endpoint=False)]
+        for tag in tags:
+            x, y, yaw = tag["x"], tag["y"], tag["yaw"]
+            marker = [(x + dx, y + dy, z) for z in heights for dx, dy in rim]
+            if yaw is not None:
+                dx, dy = math.cos(yaw), math.sin(yaw)
+                for distance in np.linspace(0, 0.35, 15):
+                    marker.append((x + distance * dx, y + distance * dy, 0.12))
+                for side in (-1, 1):
+                    for distance in np.linspace(0, 0.12, 6):
+                        marker.append((x + (0.35 - distance) * dx - side * distance * dy,
+                                       y + (0.35 - distance) * dy + side * distance * dx, 0.12))
+            if len(points) + len(marker) > MAP_TAG_POINTS:
+                break
+            points.extend(marker)
+        return np.asarray(points, dtype=np.float32).reshape(-1, 3)
+
+    def _encode_payload(self, data, map_id, tags):
         import numpy as np
         floor, feature = self._grid_layers(data, np)
-        parts = [part for part in (floor, feature) if len(part)]
-        if sum(len(part) for part in parts) > MAP_MAX_POINTS:
-            # keep the per-layer budgets intact by trimming the feature layer first
-            budget = max(0, MAP_MAX_POINTS - len(floor))
-            feature = feature[:budget]
-            parts = [part for part in (floor, feature) if len(part)]
-        points = np.vstack(parts) if parts else np.zeros((0, 3), dtype=np.float32)
+        markers = self._tag_points(tags, np)
+        floor = floor[:MAP_FLOOR_POINTS]
+        feature = feature[:MAP_FEATURE_POINTS]
+        markers = markers[:MAP_MAX_POINTS - len(floor) - len(feature)]
+        points = np.vstack((floor, feature, markers)).astype("<f4", copy=False)
         meta = {
             "version": 3,
-            "active_map": data.get("map_id", self.map_id) if isinstance(data, dict) else self.map_id,
+            "active_map": map_id,
             "robot": {"x": 0.0, "y": 0.0, "yaw": 0.0, "pose_available": False},
             "maps": [],
-            "tags": [],
+            "tags": tags,
             "boundary": None,
             "artifacts": {"walls": [], "tracks": [], "areas": {}},
             "trajectory_points": 0,
             "laser_points": 0,
-            "grid_points": int(len(points)),
+            "grid_points": len(floor) + len(feature),
             "floor_points": int(len(floor)),
             "feature_points": int(len(feature)),
             "resolution": float(data.get("resolution") or 0.05) if isinstance(data, dict) else 0.05,
@@ -5054,19 +5167,29 @@ class SpatialMapPlugin:
         payload += struct.pack("<I", len(raw_meta)) + raw_meta
         return payload
 
-    def publish_map(self, response):
+    def publish_map(self, response, *, map_id=None, tags=(), request_id=None, warning=None):
         """Encode + publish one sensor/mapping frame from a Get2DWholeMap response."""
         data = (response or {}).get("data") or {}
         if not isinstance(data, dict):
             data = {}
-        now = time.monotonic()
-        if self._last_publish is not None and now - self._last_publish < MAP_PUBLISH_INTERVAL:
-            return False
-        self._last_publish = now
+        if map_id is None:
+            map_id = data.get("map_id", self.map_id)
+        payload = self._encode_payload(data, map_id, tags)
         from std_msgs.msg import UInt8MultiArray
         out = UInt8MultiArray()
-        out.data = array("B", self._encode_payload(data))
-        self.pub.publish(out)
+        out.data = array("B", payload)
+        with self._view_lock:
+            if request_id is not None and request_id <= self._last_frame_id:
+                return False
+            now = time.monotonic()
+            if (request_id is None and self._last_publish is not None
+                    and now - self._last_publish < MAP_PUBLISH_INTERVAL):
+                return False
+            self.pub.publish(out)
+            self._last_publish = now
+            if request_id is not None:
+                self._last_frame_id = request_id
+                self._last_error = warning
         return True
 
     def dispatch(self, action, args):
@@ -5078,19 +5201,32 @@ class SpatialMapPlugin:
                 self.start()
             return {"state": "running" if self._running else "idle"}
         if action == "stop":
-            if self._running:
-                self.stop()
+            self.stop()
             return {"state": "running" if self._running else "idle"}
         if action == "info":
             # Agent Core 用 info 推断可订阅主题：与静态 topic_out 声明一致。
-            return {"state": "running" if self._running else "idle",
-                    "topic_out": [{"topic": self.topic, "format": "sensor/mapping"}],
-                    "topic": self.topic, "map_id": self.map_id}
-        if action == "refresh":
-            map_id = int(args.get("map_id", self.map_id)) or self.nodes.rpc.current_map_id()
-            response = self.nodes.rpc.get_2d_whole_map(map_id)
-            published = self.publish_map(response)
-            return {"state": "running", "topic": self.topic, "published": published}
+            with self._view_lock:
+                return {"state": "running" if self._running else "idle",
+                        "topic_out": [{"topic": self.topic, "format": "sensor/mapping"}],
+                        "topic": self.topic, "map_id": self.map_id, "last_error": self._last_error}
+        if action == "list_maps":
+            return self.controlled_spatial.dispatch("list_maps", {})
+        if action in ("select_map", "refresh"):
+            map_id, map_name = args.get("map_id"), args.get("map_name")
+            if map_name is not None:
+                _require(isinstance(map_name, str) and bool(map_name.strip()), "map_name 必须是非空字符串")
+                _require(map_id is None, "map_id 与 map_name 只能填写一个")
+                map_name = map_name.strip()
+            if map_id is not None:
+                _require(type(map_id) is int and map_id >= 0
+                         or isinstance(map_id, str) and map_id.isascii() and map_id.isdecimal(),
+                         "map_id 必须是非负整数")
+                map_id = int(map_id)
+            if action == "select_map":
+                _require(map_id is not None or map_name is not None,
+                         "需要 map_id 或 map_name，传入 map_id=0 跟随当前工作地图")
+            result = self._refresh_map(map_id, map_name=map_name, select=action == "select_map")
+            return {"state": "running" if self._running else "idle", "topic": self.topic, **result}
         raise ValueError(f"spatial_map: unknown action {action!r}")
 
 
@@ -5199,7 +5335,8 @@ def build_plugins(config, namespace, ros2):
     if enabled("controlled_spatial"):
         plugins["controlled_spatial"] = ControlledSpatialPlugin(nodes)
     if enabled("spatial_map"):
-        plugins["spatial_map"] = SpatialMapPlugin(nodes, namespace)
+        controlled_spatial = plugins.get("controlled_spatial") or ControlledSpatialPlugin(nodes)
+        plugins["spatial_map"] = SpatialMapPlugin(nodes, namespace, controlled_spatial)
     if enabled("auto_charging"):
         plugins["auto_charging"] = AutoChargingPlugin(nodes)
     return plugins

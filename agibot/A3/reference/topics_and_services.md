@@ -163,6 +163,11 @@ fragment. This host Jazzy process joins the vendor Discovery Servers on domain
 or packages. Its messages retain the original frame and timestamp.
 
 `list_maps` starts with `map_names`, followed by map names and IDs.
+`spatial_map.list_maps` uses the same result. Use `spatial_map.select_map`
+with a saved map ID or unique name to preview its grid and waypoints on the
+canvas. A map ID of `0` follows the working map. `spatial_map.refresh` accepts
+the same selectors for a single frame. Use `controlled_spatial.load_map` to
+change the robot's working map.
 `list_tags` starts with `tag_names` for all native and recorded points on the
 selected map, followed by the map and the IDs of native points. Use
 `update_tag` or `untag_place` to maintain recorded points by name. They

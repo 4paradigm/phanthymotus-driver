@@ -3429,6 +3429,154 @@ class SpatialMapTests(unittest.TestCase):
         pub = self.nodes.core.publishers["/test_ns/spatial_map"]
         self.assertEqual(len(pub.published), 1)
 
+    def _decoded_frames(self):
+        frames = []
+        for msg in self.nodes.core.publishers["/test_ns/spatial_map"].published:
+            buf = bytes(msg.data)
+            *_, count = struct.unpack_from("<fffBI", buf)
+            offset = struct.calcsize("<fffBI")
+            xyz = list(struct.iter_unpack("<fff", buf[offset:offset + count * 12]))
+            frames.append((xyz, json.loads(buf[offset + count * 12 + 4:])))
+        return frames
+
+    def test_select_saved_map_previews_and_renders_its_native_waypoints(self):
+        saved = {"data": {"map_lists": [{"map_id": "12", "map_name": "展厅"}]}}
+        self.transport.responses["MappingService/GetStoredMapNames"] = saved
+        self.transport.responses["MappingService/Get2DWholeMap"] = {
+            "data": {"occupancy_grid": [[127]]},
+        }
+        self.transport.responses["LocalizationService/GetTopoMsgs"] = {"data": {"points": [
+            {"point_id": "4", "name": "入口", "pose": {"position": {"x": 1, "y": 2}, "angle": 0}},
+            {"point_id": "5", "name": "无坐标"},
+        ]}}
+        bundle = DriverBundle(self.plugins)
+        expected = {"map_names": ["展厅"], "data": saved["data"]}
+        self.assertEqual(bundle.dispatch("spatial_map", {"action": "list_maps"}), expected)
+        self.assertEqual(bundle.dispatch("controlled_spatial", {"action": "list_maps"}), expected)
+        result = bundle.dispatch("spatial_map", {"action": "select_map", "map_id": 12})
+        self.assertTrue(result["published"])
+        self.assertEqual(self.plugin.dispatch("info", {})["map_id"], 12)
+        [(points, meta)] = self._decoded_frames()
+        self.assertEqual(meta["active_map"], 12)
+        self.assertEqual(meta["grid_points"], 1)
+        self.assertEqual(meta["tags"], [{"name": "入口", "point_id": 4, "x": 1, "y": 2, "yaw": 0}])
+        self.assertTrue(any(abs(x - 1.35) < 1e-5 and y == 2 for x, y, _ in points))
+        self.assertEqual([body["map_id"] for _, body in
+                          self.transport.calls_to("LocalizationService", "GetTopoMsgs")], [12])
+        self.assertEqual(self.transport.calls_to("MappingService", "SetCurrentWorkingMap"), [])
+        self.assertEqual(self.transport.calls_to("MappingService", "GetCurrentWorkingMap"), [])
+
+    def test_select_and_refresh_by_exact_map_name(self):
+        self.transport.responses["MappingService/GetStoredMapNames"] = {"data": {"map_lists": [
+            {"map_id": "12", "map_name": "展厅"},
+            {"map_id": "21", "map_name": "展厅二层"},
+        ]}}
+        bundle = DriverBundle(self.plugins)
+        selected = bundle.dispatch("spatial_map", {"action": "select_map", "map_name": " 展厅 "})
+        refreshed = bundle.dispatch("spatial_map", {"action": "refresh", "map_name": "展厅二层"})
+        self.assertTrue(selected["published"])
+        self.assertTrue(refreshed["published"])
+        self.assertEqual(self.plugin.dispatch("info", {})["map_id"], 12)
+        self.assertEqual([meta["active_map"] for _, meta in self._decoded_frames()], [12, 21])
+        self.assertEqual([body["map_id"] for _, body in
+                          self.transport.calls_to("MappingService", "Get2DWholeMap")], [12, 21])
+
+    def test_preview_uses_the_recorded_waypoints_from_controlled_spatial(self):
+        spatial = find_plugin(self.plugins, "controlled_spatial")
+        self.assertIs(self.plugin.controlled_spatial, spatial)
+        self.transport.responses["LocalizationService/GetTopoMsgs"] = {"data": {"points": []}}
+        pose = {"position": {"x": 1, "y": 2}, "angle": 0}
+        with tempfile.TemporaryDirectory() as directory:
+            spatial.waypoint_db = Path(directory) / "waypoints.sqlite3"
+            with patch.object(spatial, "_localized_pose", return_value=pose):
+                recorded = spatial._write_waypoint("tag_place", "录制点位", 12)
+            self.assertTrue(self.plugin.dispatch("select_map", {"map_id": 12})["published"])
+            self.assertTrue(self.plugin.dispatch("refresh", {"map_id": 21})["published"])
+        [selected, other] = [meta for _, meta in self._decoded_frames()]
+        self.assertEqual(selected["tags"], [{"name": "录制点位", "point_id": None,
+                                             "waypoint_id": recorded["waypoint_id"],
+                                             "x": 1, "y": 2, "yaw": 0}])
+        self.assertEqual(other["tags"], [])
+
+    def test_map_name_rejects_missing_ambiguous_and_conflicting_selectors(self):
+        self.transport.responses["MappingService/GetStoredMapNames"] = {"data": {"map_lists": [
+            {"map_id": "12", "map_name": "展厅"},
+            {"map_id": "21", "map_name": "展厅"},
+        ]}}
+        for args, error in [
+            ({"map_name": "展"}, "找不到地图"),
+            ({"map_name": "展厅"}, "存在多个"),
+            ({"map_id": 0, "map_name": "展厅"}, "只能填写一个"),
+            ({"map_name": " "}, "非空字符串"),
+        ]:
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, error):
+                self.plugin.dispatch("select_map", args)
+        self.assertEqual(self.plugin.dispatch("info", {})["map_id"], 0)
+        self.assertEqual(self.transport.calls_to("MappingService", "Get2DWholeMap"), [])
+
+    def test_late_map_name_lookup_cannot_replace_new_selection(self):
+        started, release = threading.Event(), threading.Event()
+        results = []
+
+        def delayed_lookup(_name):
+            started.set()
+            if not release.wait(2):
+                raise TimeoutError("test did not release the old lookup")
+            return 11
+
+        with patch.object(self.plugin.controlled_spatial, "_map_id", side_effect=delayed_lookup):
+            worker = threading.Thread(target=lambda: results.append(
+                self.plugin.dispatch("select_map", {"map_name": "旧地图"})))
+            worker.start()
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertTrue(self.plugin.dispatch("select_map", {"map_id": 12})["published"])
+            finally:
+                release.set()
+                worker.join(2)
+        self.assertFalse(results[0]["published"])
+        self.assertEqual(self.plugin.dispatch("info", {})["map_id"], 12)
+        self.assertEqual([meta["active_map"] for _, meta in self._decoded_frames()], [12])
+
+    def test_select_zero_follows_working_map_and_waypoint_failure_preserves_grid(self):
+        current = "MappingService/GetCurrentWorkingMap"
+        self.transport.responses[current] = {"data": {"map_id": "20"}}
+        self.transport.responses["MappingService/Get2DWholeMap"] = {"data": {"occupancy_grid": [[127]]}}
+        self.transport.responses["LocalizationService/GetTopoMsgs"] = {"header": {"code": "1"}}
+        result = self.plugin.dispatch("select_map", {"map_id": 0})
+        self.assertTrue(result["published"])
+        self.assertIn("读取地图点位失败", result["warning"])
+        self.transport.responses[current] = {"data": {"map_id": "21"}}
+        self.assertEqual(self.plugin.dispatch("refresh", {})["map_id"], 21)
+        self.assertEqual(self.plugin.dispatch("info", {})["map_id"], 0)
+        self.assertEqual([(meta["active_map"], meta["grid_points"], meta["tags"])
+                          for _, meta in self._decoded_frames()], [(20, 1, []), (21, 1, [])])
+
+    def test_late_refresh_cannot_overwrite_new_selection(self):
+        started, release = threading.Event(), threading.Event()
+        original = self.nodes.rpc.get_2d_whole_map
+
+        def delayed_map(map_id):
+            if map_id == 11:
+                started.set()
+                if not release.wait(2):
+                    raise TimeoutError("test did not release the old request")
+            return original(map_id)
+
+        old_results = []
+        with patch.object(self.nodes.rpc, "get_2d_whole_map", side_effect=delayed_map):
+            worker = threading.Thread(target=lambda: old_results.append(
+                self.plugin.dispatch("refresh", {"map_id": 11})))
+            worker.start()
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertTrue(self.plugin.dispatch("select_map", {"map_id": 12})["published"])
+            finally:
+                release.set()
+                worker.join(2)
+        self.assertFalse(old_results[0]["published"])
+        self.assertEqual([meta["active_map"] for _, meta in self._decoded_frames()], [12])
+
     def test_empty_grid_publishes_empty_frame(self):
         published = self.plugin.publish_map({"data": {"resolution": 0.05}})
         self.assertTrue(published)
