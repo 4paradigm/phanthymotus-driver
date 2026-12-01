@@ -1,12 +1,13 @@
 # ROKAE Helios-2.1 状态卡片
 
-通过现有 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态。两张传感器卡可独立开始、停止，不提供运动、使能、模式切换或充放电控制。
+通过现有 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态。两张传感器卡可独立开始、停止。配置 iNex 控制地址后可运行双轴头部动作。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
 | `joints` | sensor | 关节骨架和逐轴状态，默认 10 Hz |
 | `battery` | sensor | 两块电池状态，默认 1 Hz |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
+| `head_gesture` | actuator | 点头、摇头、左右观察、回正和取消，结果在画布卡片内查看 |
 
 ## 数据与单位
 
@@ -66,14 +67,28 @@
 
 默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
 
-`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。WebSocket 只读订阅，不安装或运行厂家运动 SDK。
+`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。关节和电池的 WebSocket 连接只订阅状态。
+
+### 头部动作
+
+设置部署环境变量 `HELIOS_HEAD_CONTROL_URL`（或驱动配置 `head_control_url`）为当前真机的 iNex WebSocket。默认留空，动作调用会返回配置错误。卡片通过 iNex 会话申请控制权，并依据急停、头部上电、规划状态和关节反馈判断能否执行及是否到位。
+
+| 动作 | 默认参数 |
+|---|---|
+| `nod` | 点头 12°，2 次 |
+| `shake` | 左右各 25°，2 次 |
+| `scan` | 左右各 25°，每侧停留 1 秒，2 次 |
+| `reset` | 回到中位 |
+| `cancel` | 取消正在执行的动作 |
+
+`speed` 的单位是度/秒，默认请求 30。驱动使用 iNex 配置的 25 度/秒位置控制上限，画布回执会显示请求值和实际下发的速度上限。头部动作完成后回到中位。
 
 ## 本地验证
 
 仓库根目录安装本 Driver 的 requirements 及 pytest 后执行：
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_head_gesture.py
 python scripts/check_service_yml.py rokae/helios
 ```
 

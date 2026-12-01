@@ -1,0 +1,339 @@
+"""Head-only position control via the Helios iNex HMI protocol."""
+
+import asyncio
+import math
+import os
+import threading
+import time
+
+import aiohttp
+
+
+TOPICS = ("joint/state", "robot/system_status", "safety/estop_status", "plan/status")
+GROUPS = {"waist": ("body", 4), "head": ("head", 2),
+          "left_arm": ("left_arm", 7), "right_arm": ("right_arm", 7)}
+HEAD_TARGET_TOLERANCE_DEG = 0.5
+# head_joint_max_vel_deg_s in the Helios-2.1 iNex motion configuration.
+HEAD_PTP_MAX_SPEED_DEG_S = 25.0
+DEFAULT_SPEED_DEG_S = 30
+MAX_YAW_AMPLITUDE_DEG = 25
+MAX_PITCH_AMPLITUDE_DEG = 12
+MAX_SEQUENCE_SECONDS = 52.0
+AMPLITUDES = {
+    "nod": ("nod_amplitude", 12, MAX_PITCH_AMPLITUDE_DEG, "点头俯仰幅度（度）"),
+    "shake": ("shake_amplitude", 25, MAX_YAW_AMPLITUDE_DEG, "摇头每侧偏航幅度（度）"),
+    "scan": ("scan_amplitude", 25, MAX_YAW_AMPLITUDE_DEG, "左右观察每侧偏航幅度（度）"),
+}
+
+
+class InexRpcError(RuntimeError):
+    """The iNex server explicitly rejected a JSON-RPC request."""
+
+
+class InexHeadSession:
+    def __init__(self, socket, cancelled):
+        self.socket = socket
+        self.cancelled = cancelled
+        self.serial = 0
+        self.state = {}
+        self.motion_requested = False
+
+    async def receive(self, timeout):
+        message = await self.socket.receive_json(timeout=timeout)
+        if message.get("method") in TOPICS:
+            self.state[message["method"]] = (time.monotonic(), message["params"])
+        return message
+
+    async def rpc(self, method, params, timeout=0.45):
+        self.serial += 1
+        request_id = self.serial
+        await self.socket.send_json({"jsonrpc": "2.0", "id": request_id,
+                                     "method": method, "params": params})
+        deadline = time.monotonic() + timeout
+        while True:
+            response = await self.receive(max(0.001, deadline - time.monotonic()))
+            if response.get("id") == request_id:
+                if "error" in response:
+                    error = response["error"]
+                    code = error.get("code") if isinstance(error, dict) else None
+                    suffix = f" (code {code})" if type(code) is int else ""
+                    raise InexRpcError(f"iNex rejected {method}{suffix}")
+                return response.get("result")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"iNex timeout during {method}")
+
+    async def require_available_control(self):
+        status = await self.rpc("session/status", {}, timeout=2)
+        if not isinstance(status, dict) or type(status.get("held")) is not bool:
+            raise RuntimeError("无法确认 iNex 控制权状态")
+        if status["held"]:
+            owner = status.get("owner_name")
+            owner = owner.strip()[:60] if isinstance(owner, str) else ""
+            raise RuntimeError(
+                f"iNex 控制权由「{owner or '其他会话'}」持有。请由当前操作员释放后再执行。"
+            )
+
+    async def acquire_control(self):
+        await self.require_available_control()
+        try:
+            reply = await self.rpc("session/acquire",
+                                   {"force": False, "name": "Motus Helios Head", "lease": ""},
+                                   timeout=2)
+        except InexRpcError:
+            # Another client may have acquired control since our status query.
+            await self.require_available_control()
+            raise
+        if not isinstance(reply, dict) or reply.get("mine") is not True:
+            await self.require_available_control()
+            raise RuntimeError("iNex 未确认授予控制权")
+
+    def check(self):
+        if self.cancelled.is_set():
+            raise RuntimeError("Head action cancelled")
+        if any(topic not in self.state or time.monotonic() - self.state[topic][0] > 1
+               for topic in TOPICS):
+            raise RuntimeError("Missing or stale iNex feedback")
+        if self.state[TOPICS[2]][1].get("estop_active") not in (0, False):
+            raise RuntimeError("Emergency stop active or unknown")
+        power = self.state[TOPICS[1]][1].get("powered_mask")
+        if not isinstance(power, int) or not power & 8:
+            raise RuntimeError("Head is not powered")
+        plan = self.state[TOPICS[3]][1]
+        states = [plan.get(group, {}).get("planner_state")
+                  for group in ("body", "left_arm", "right_arm")]
+        # This firmware can omit the head planner when idle.
+        if "head" in plan:
+            states.append(plan["head"].get("planner_state"))
+        if any(state not in (0, 1, 2, 3) for state in states):
+            raise RuntimeError("Unknown or failed planner state")
+        active = plan.get("global_active")
+        if active not in (0, 1):
+            raise RuntimeError("Unknown planner activity")
+        return bool(active or any(state in (1, 2) for state in states))
+
+    def positions(self):
+        raw = self.state[TOPICS[0]][1]["pos"]
+        positions = {}
+        for source, (target, count) in GROUPS.items():
+            values = raw[source]
+            if len(values) != count or not all(math.isfinite(value) for value in values):
+                raise RuntimeError("Invalid iNex joint feedback")
+            positions[target] = [math.degrees(value) for value in values]
+        return positions
+
+    async def move(self, target, speed):
+        if self.check():
+            raise RuntimeError("iNex planner is busy")
+        positions = self.positions()
+        current = positions["head"]
+        travel_deg = max(abs(a - b) for a, b in zip(current, target))
+        if travel_deg <= HEAD_TARGET_TOLERANCE_DEG:
+            return
+        positions["head"] = target
+        await self.rpc("session/heartbeat", {"hold": True})
+        if self.check():
+            raise RuntimeError("iNex planner became busy")
+        self.motion_requested = True
+        reply = await self.rpc("robot/start_movetojoint",
+                               dict(positions, part=3, speed_scale=speed))
+        if not isinstance(reply, dict) or reply.get("motion_active") != 1:
+            raise RuntimeError("iNex did not start head motion")
+        wait_seconds = max(8.0, 4.0 + 2 * travel_deg / (speed * HEAD_PTP_MAX_SPEED_DEG_S))
+        deadline = time.monotonic() + wait_seconds
+        next_beat = 0
+        while time.monotonic() < deadline:
+            if time.monotonic() >= next_beat:
+                await self.rpc("session/heartbeat", {"hold": True})
+                next_beat = time.monotonic() + 0.15
+            moving = self.check()
+            if not moving and all(abs(a - b) <= HEAD_TARGET_TOLERANCE_DEG
+                                  for a, b in zip(self.positions()["head"], target)):
+                self.motion_requested = False
+                return
+            try:
+                await self.receive(0.08)
+            except asyncio.TimeoutError:
+                pass
+        actual = [round(angle, 2) for angle in self.positions()["head"]]
+        raise TimeoutError(
+            f"头部在 {wait_seconds:.1f} 秒内未到位。目标 {target}°，实测 {actual}°。"
+        )
+
+    async def dwell(self, seconds):
+        end = time.monotonic() + seconds
+        while (remaining := end - time.monotonic()) > 0:
+            if self.check():
+                raise RuntimeError("左右观察停留期间 iNex 规划器启动了其他运动")
+            try:
+                await self.receive(min(0.1, remaining))
+            except asyncio.TimeoutError:
+                pass
+
+
+class HeliosHead:
+    def __init__(self, config):
+        self.url = os.environ.get("HELIOS_HEAD_CONTROL_URL") or config.get("head_control_url")
+        self.lock = threading.Lock()
+        self.cancelled = threading.Event()
+
+    def start(self):
+        pass
+
+    def stop(self):
+        self.cancelled.set()
+
+    def get_tool(self):
+        actions = {
+            "nod": ["nod_amplitude", "cycles", "speed"],
+            "shake": ["shake_amplitude", "cycles", "speed"],
+            "scan": ["scan_amplitude", "scan_hold", "cycles", "speed"],
+            "reset": ["speed"],
+            "cancel": [],
+        }
+        return {
+            "name": "head_gesture",
+            "type": "actuator",
+            "description": "Helios 头部动作：点头、摇头、左右观察、回正和取消",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {"type": "string", "enum": list(actions), "default": "nod"},
+                    "cycles": {"type": "integer", "minimum": 1, "maximum": 5, "default": 2,
+                               "description": "动作次数"},
+                    "speed": {"type": "number", "minimum": 5, "maximum": DEFAULT_SPEED_DEG_S,
+                              "default": DEFAULT_SPEED_DEG_S,
+                              "description": "请求角速度（度/秒）。默认 30，iNex 位置控制上限为 25"},
+                    "scan_hold": {"type": "number", "minimum": 0.2, "maximum": 3.0,
+                                  "default": 1.0, "description": "左右观察每侧到位后停留的秒数"},
+                    **{name: {"type": "number", "minimum": 5, "maximum": maximum,
+                              "default": default, "description": description}
+                       for name, default, maximum, description in AMPLITUDES.values()},
+                },
+                "x-resource": "head",
+                "x-action-params": {action: {"params": params} for action, params in actions.items()},
+            },
+        }
+
+    def dispatch(self, action, args):
+        if action == "start":
+            return {"state": "ready", "motion_enabled": bool(self.url)}
+        if action == "stop":
+            self.stop()
+            return {"state": "stopping" if self.lock.locked() else "idle"}
+        if action == "cancel":
+            self.stop()
+            return {"state": "cancel_requested"}
+        if not self.url:
+            return {"error": "Configure head_control_url to enable iNex head motion"}
+        if not self.lock.acquire(blocking=False):
+            return {"error": "Head action already running"}
+        try:
+            self.cancelled.clear()
+            schema = self.get_tool()["inputSchema"]
+            if action not in schema["x-action-params"]:
+                raise ValueError("未知头部动作")
+            values = {}
+            for name in schema["x-action-params"][action]["params"]:
+                spec = schema["properties"][name]
+                value = args.get(name, spec.get("default"))
+                if value is None and name == "speed":
+                    value = spec["default"]
+                if (type(value) not in (int, float) or
+                        spec["type"] == "integer" and type(value) is not int or
+                        not spec["minimum"] <= value <= spec["maximum"]):
+                    raise ValueError(f"{name} 必须在 {spec['minimum']}–{spec['maximum']} 之间"
+                                     + ("且为整数" if spec["type"] == "integer" else ""))
+                values[name] = value
+            waypoints = self.build_waypoints(action, values)
+            requested_speed = values["speed"]
+            speed = min(requested_speed, HEAD_PTP_MAX_SPEED_DEG_S)
+            asyncio.run(self.execute(waypoints, speed))
+            return {
+                "state": "completed",
+                "targets_deg": [target for target, _ in waypoints],
+                "requested_speed_deg_s": requested_speed,
+                "applied_speed_limit_deg_s": speed,
+            }
+        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, ValueError,
+                RuntimeError, TypeError, KeyError) as exc:
+            return {"error": str(exc) or type(exc).__name__}
+        finally:
+            self.lock.release()
+
+    @staticmethod
+    def build_waypoints(action, values):
+        center = ((0, 0), 0)
+        if action == "reset":
+            return [center]
+        amplitude = values[AMPLITUDES[action][0]]
+        cycles = values["cycles"]
+        if action == "nod":
+            return [((0, amplitude), 0), center] * cycles
+        if action == "scan":
+            dwell = values["scan_hold"]
+            return [((amplitude, 0), dwell), center, ((-amplitude, 0), dwell), center] * cycles
+        return [((-amplitude, 0), 0), ((amplitude, 0), 0)] * cycles + [center]
+
+    async def execute(self, waypoints, speed_deg_s):
+        sequence_deadline = time.monotonic() + MAX_SEQUENCE_SECONDS
+        async with aiohttp.ClientSession() as client:
+            socket = await asyncio.wait_for(client.ws_connect(self.url), 5)
+            async with socket:
+                session = InexHeadSession(socket, self.cancelled)
+                owned = False
+                try:
+                    await session.acquire_control()
+                    owned = True
+                    await socket.send_json({"jsonrpc": "2.0", "method": "subscribe",
+                                            "params": list(TOPICS)})
+                    deadline = time.monotonic() + 2
+                    while len(session.state) < len(TOPICS):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("Missing initial iNex feedback")
+                        await session.receive(remaining)
+                    # Never start this limited-range interface from a distant pose.
+                    current = session.positions()["head"]
+                    limits = (MAX_YAW_AMPLITUDE_DEG, MAX_PITCH_AMPLITUDE_DEG)
+                    if any(abs(value) > limit + HEAD_TARGET_TOLERANCE_DEG
+                           for value, limit in zip(current, limits)):
+                        raise RuntimeError("Current head pose is outside the allowed start range")
+                    planned_seconds = 0.0
+                    for target, hold in waypoints:
+                        distance = max(abs(a - b) for a, b in zip(current, target))
+                        planned_seconds += distance / speed_deg_s + 0.8 + hold
+                        current = target
+                    remaining = sequence_deadline - time.monotonic()
+                    if planned_seconds > remaining:
+                        raise ValueError("预计动作时间过长，请减少次数、幅度或停留时间")
+                    speed_scale = speed_deg_s / HEAD_PTP_MAX_SPEED_DEG_S
+
+                    async def run_waypoints():
+                        for target, hold in waypoints:
+                            await session.move(list(target), speed=speed_scale)
+                            if hold:
+                                await session.rpc("session/heartbeat", {"hold": False})
+                                await session.dwell(hold)
+
+                    # Leave time for stop and release before the normal Core call deadline.
+                    try:
+                        await asyncio.wait_for(run_waypoints(), remaining)
+                    except asyncio.TimeoutError as exc:
+                        if str(exc):
+                            raise
+                        raise TimeoutError("头部动作等待超时，已终止本次序列") from exc
+                finally:
+                    if owned:
+                        if session.motion_requested:
+                            try:
+                                await session.rpc("robot/stop_motion", {})
+                            except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError,
+                                    RuntimeError, TypeError):
+                                pass  # The server hold watchdog remains the fallback.
+                        try:
+                            await session.rpc("session/heartbeat", {"hold": False})
+                            await session.rpc("session/release", {})
+                        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError,
+                                RuntimeError, TypeError):
+                            pass
