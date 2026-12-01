@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import threading
 import unittest
+import re
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -58,6 +60,13 @@ class CardContractTests(unittest.TestCase):
         root = Path(__file__).parent
         config = yaml.safe_load((root / "config.yaml").read_text())
         manifest = yaml.safe_load((root / "driver.yaml").read_text())
+        # build.sh parses this list with awk, so valid YAML alone is insufficient.
+        build_script = (root.parents[1] / "build.sh").read_text()
+        parser = re.search(r"(?ms)^_parse_yaml_list\(\) \{.*?^\}", build_script).group()
+        extras = subprocess.check_output(
+            ["bash", "-c", parser + '\n_parse_yaml_list "$1" build_context_extras',
+             "context-check", str(root / "driver.yaml")], text=True).splitlines()
+        self.assertEqual(manifest["build_context_extras"], extras)
         plugins = build_plugins(config, "test", None)
         definitions = [p.get_tool() for p in plugins]
         self.assertEqual([card["name"] for card in manifest["cards"]],

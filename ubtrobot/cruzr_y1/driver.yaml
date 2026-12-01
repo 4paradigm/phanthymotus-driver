@@ -8,7 +8,7 @@ port: 15748
 mcp_url: http://localhost:15748/mcp
 description: 优必选 Cruzr Y1：底盘、双臂、RGB-D 相机、关节、IMU、2D 激光雷达与急停状态
 build_context_extras:
-- ../../common
+  - ../../common
 cards:
   - { name: loco, type: actuator }
   - { name: arm, type: actuator }
