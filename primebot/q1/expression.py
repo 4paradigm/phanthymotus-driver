@@ -5,9 +5,14 @@ participant and one PlayEmotion client alive. Discovery therefore happens in
 the background instead of inside the user's click: only the service call
 itself runs after the first warm-up.
 """
+import json
 import multiprocessing
+import os
+import ssl
 import threading
 import time
+import urllib.request
+import uuid
 
 EMOTIONS = {
     "平静": 3001, "耍酷": 3002, "开心": 3003, "好奇": 3004, "困惑": 3005,
@@ -22,6 +27,41 @@ SERVICE = "/aimdk_5Fmsgs/srv/PlayEmotion"
 CALL_TIMEOUT = 6.0
 REPLY_TIMEOUT = 15.0
 WARMING = "表情服务仍在后台连接，请稍等几秒再试"
+COMPLETION_TIMEOUT = 20
+
+
+def completion_payload(action_id, result):
+    """Agent Core ACP payload for one finished display request."""
+    ok = isinstance(result, dict) and result.get("state") == "accepted"
+    return {"action_id": action_id,
+            "status": "completed" if ok else "error",
+            "result": result, "tool": "expression", "ts": time.time()}
+
+
+def post_completion(payload):
+    base = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+    context = ssl._create_unverified_context()
+    request = urllib.request.Request(base + "/api/acp/complete",
+                                     json.dumps(payload, ensure_ascii=False).encode(),
+                                     {"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(request, context=context, timeout=3) as response:
+        if response.status >= 400:
+            raise RuntimeError("ACP callback rejected: " + str(response.status))
+
+
+def notify_completion(payload, attempts=3):
+    """Post the terminal result; never retries the display request itself."""
+    for attempt in range(attempts):
+        try:
+            post_completion(payload)
+            return None
+        except Exception as exc:  # noqa: BLE001 - reported to the caller
+            error = f"{type(exc).__name__}: {exc}"
+            if attempt < attempts - 1:
+                time.sleep(.5)
+    print(f"[expression] ACP completion failed for {payload.get('action_id')}: {error}", flush=True)
+    return error
+
 
 
 def playback_spec(action, args):
@@ -121,16 +161,23 @@ class ExpressionCard:
         self.lock = threading.Lock()
         self.closed = threading.Event()
         self.counter = 0
+        self.io_lock = threading.Lock()
+        self.pending = None
+        self.thread = None
         self.latest = {"state": "idle", "request_sent": False, "message": "等待查询或播放"}
 
     def get_tool(self):
         from common.vendor_runtime import action_schema, tool
-        return tool("expression", "actuator", "Q1 内置屏幕表情。播放一次或恢复平静，不驱动身体，不自动播放。",
-                    action_schema({"info": ([], "查询表情服务及支持列表，不改变屏幕"),
-                                   "play": (["emotion"], "播放所选内置表情一次"),
-                                   "reset": ([], "播放平静表情一次，不是硬件复位")},
-                                  {"emotion": {"type": "string", "enum": list(EMOTIONS),
-                                               "description": "内置表情名称；状态类表情仅改变显示，不启动对应功能"}}))
+        schema = action_schema({"info": ([], "查询表情服务及支持列表，不改变屏幕"),
+                                "play": (["emotion"], "播放所选内置表情一次"),
+                                "reset": ([], "播放平静表情一次，不是硬件复位")},
+                               {"emotion": {"type": "string", "enum": list(EMOTIONS),
+                                            "description": "内置表情名称；状态类表情仅改变显示，不启动对应功能"}})
+        # play/reset are asynchronous: the reply carries action_id and the final
+        # result arrives through /api/acp/complete.
+        schema["x-completion"] = {"actions": ["play", "reset"], "timeout": COMPLETION_TIMEOUT}
+        return tool("expression", "actuator",
+                    "Q1 内置屏幕表情。播放一次或恢复平静，不驱动身体，不自动播放。", schema)
 
     def start(self):
         self.worker.start()
@@ -154,29 +201,40 @@ class ExpressionCard:
                     "message": "表情驱动未启动或已关闭"}
         self.counter += 1
         request_id = self.counter
-        try:
-            self.channel.send({"id": request_id, "action": action, "args": dict(args)})
-        except (BrokenPipeError, OSError) as exc:
-            return {"state": "error", "request_sent": False, "accepted": False,
-                    "message": f"表情进程通道不可用：{exc}"}
-        deadline = time.monotonic() + REPLY_TIMEOUT
-        while time.monotonic() < deadline:
+        with self.io_lock:
             try:
-                has_reply = self.channel.poll(.05)
-            except (OSError, EOFError):
-                break
-            if not has_reply:
-                continue
-            try:
-                reply = self.channel.recv()
-            except (EOFError, OSError):
-                break
-            if isinstance(reply, dict) and reply.get("id") == request_id:
-                reply.pop("id", None)
-                self.latest = reply
-                return reply
+                self.channel.send({"id": request_id, "action": action, "args": dict(args)})
+            except (BrokenPipeError, OSError) as exc:
+                return {"state": "error", "request_sent": False, "accepted": False,
+                        "message": f"表情进程通道不可用：{exc}"}
+            deadline = time.monotonic() + REPLY_TIMEOUT
+            while time.monotonic() < deadline:
+                try:
+                    has_reply = self.channel.poll(.05)
+                except (OSError, EOFError):
+                    break
+                if not has_reply:
+                    continue
+                try:
+                    reply = self.channel.recv()
+                except (EOFError, OSError):
+                    break
+                if isinstance(reply, dict) and reply.get("id") == request_id:
+                    reply.pop("id", None)
+                    self.latest = reply
+                    return reply
         return {"state": "error", "request_sent": False, "accepted": False,
                 "message": "表情进程未在预期时间内响应；未确认是否已发送"}
+
+    def _playback(self, action_id, action, args):
+        try:
+            result = self._request(action, args)
+        except Exception as exc:  # noqa: BLE001 - always settle the action
+            result = {"state": "error", "request_sent": False, "accepted": False,
+                      "message": str(exc)}
+        self.latest = result
+        notify_completion(completion_payload(action_id, result))
+        self.pending = None
 
     def dispatch(self, action, args):
         if action in ("start", "stop"):
@@ -187,15 +245,28 @@ class ExpressionCard:
                     "message": "画布生命周期不播放、不清空表情；需要恢复平静时选择 reset"}
         if action not in ("info", "play", "reset"):
             return None
-        if action != "info":
-            playback_spec(action, args)
+        spec = None if action == "info" else playback_spec(action, args)
         if self.closed.is_set():
             return {"state": "error", "request_sent": False, "message": "表情驱动已关闭"}
         if not self.lock.acquire(blocking=False):
             return {"state": "busy", "request_sent": False, "message": "正在处理另一个表情请求"}
         try:
-            result = self._request(action, args)
-            self.latest = result
-            return result
+            if action == "info":
+                if self.pending:
+                    return {"state": "busy", "request_sent": False, "message": "表情任务执行中",
+                            "action_id": self.pending}
+                return self._request("info", {})
+            if self.pending:
+                return {"state": "busy", "request_sent": False, "message": "表情任务执行中",
+                        "action_id": self.pending}
+            action_id = uuid.uuid4().hex
+            self.pending = action_id
+            self.thread = threading.Thread(target=self._playback,
+                                           args=(action_id, action, args), daemon=True)
+            self.thread.start()
+            return {"status": "executing", "action_id": action_id, "state": "running",
+                    "emotion": spec["emotion"], "emotion_id": spec["emotion_ids"][0],
+                    "request_sent": False,
+                    "message": "已排队播放；完成结果通过 ACP 回调返回"}
         finally:
             self.lock.release()
