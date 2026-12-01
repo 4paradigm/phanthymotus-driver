@@ -1,5 +1,5 @@
-# Merge after the generated deployment file, which supplies the image and
-# local log rotation. Map only the nodes owned by the two configured cameras.
+# Merge after the generated deployment file. Map only the nodes owned by the
+# two configured cameras.
 services:
   rokae-helios-imu:
     volumes:
@@ -15,3 +15,8 @@ services:
       - ${HELIOS_ORBBEC_HEAD_IMU_COLOR_DEV:?set the head camera color device}:${HELIOS_ORBBEC_HEAD_IMU_COLOR_DEV}:rw
       - ${HELIOS_ORBBEC_HEAD_IMU_DEPTH_DEV:?set the head camera depth device}:${HELIOS_ORBBEC_HEAD_IMU_DEPTH_DEV}:rw
       - ${HELIOS_ORBBEC_HEAD_IMU_SUBDEV:?set the head camera depth subdevice}:${HELIOS_ORBBEC_HEAD_IMU_SUBDEV}:rw
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
