@@ -113,7 +113,7 @@ def test_failed_client_start_releases_ros_node_before_retry(lidar_with_ros):
 
 
 def test_preview_sampling_and_timestamp_alignment():
-    left = lidar.Cloud(2_000_000_000, 4_000, XYZ.pack(1.0, 2.0, 3.0) * 4_000, 0)
+    left = lidar.Cloud(2_000_000_000, 4_000, XYZ.pack(1.0, 2.0, -3.0) * 4_000, 0)
     right = lidar.Cloud(2_200_000_000, 4_000, XYZ.pack(4.0, 5.0, 6.0) * 4_000, 0)
 
     pair = lidar.preview_frames({-8: right, -4: left})
@@ -122,7 +122,7 @@ def test_preview_sampling_and_timestamp_alignment():
     assert tuple(pair) == (-4, -8)
     assert len(preview) == 8 + 6_000 * lidar.XYZI.size
     assert lidar.XYZI.unpack_from(preview, 8) == (-1.0, 2.0, -3.0, 0.0)
-    assert lidar.XYZI.unpack_from(preview, 8 + 3_000 * lidar.XYZI.size) == (-4.0, 5.0, -6.0, 0.0)
+    assert lidar.XYZI.unpack_from(preview, 8 + 3_000 * lidar.XYZI.size) == (-4.0, 5.0, 6.0, 0.0)
     outside_window = lidar.Cloud(1_900_000_000, left.count, left.xyz, 0)
     assert lidar.preview_frames({-4: outside_window, -8: right}) == {-8: right}
 

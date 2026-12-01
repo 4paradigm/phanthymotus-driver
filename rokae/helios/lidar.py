@@ -57,8 +57,8 @@ def pack_preview(clouds):
         for index in range(count):
             point = index * cloud.count // count
             x, y, z = XYZ.unpack_from(cloud.xyz, point * XYZ.size)
-            # Core's default scene mapping is (Y, -Z, -X).
-            XYZI.pack_into(data, offset, -x, y, -z, 0.0)
+            # Helios uses input +Z for scene height; keep the SDK height sign.
+            XYZI.pack_into(data, offset, -x, y, z, 0.0)
             offset += XYZI.size
     return data
 
