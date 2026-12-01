@@ -15,7 +15,8 @@ from common.odom import parse_interface
 from common.vendor_runtime import DriverBundle
 from rokae.helios.battery import HeliosBattery
 from rokae.helios.chassis_pose_pb2 import UiDatagram
-from rokae.helios.odometry import HeliosOdometry, SpeedFeedbackClient, parse_speed_frame
+from rokae.helios.feedback import SharedStreamFeedback
+from rokae.helios.odometry import HeliosOdometry, SpeedParser, chassis_feedback, parse_speed_frame
 from rokae.helios.sdk_odometry import SdkOdometryClient
 from test_helios_joints import wait_for
 
@@ -31,11 +32,12 @@ def frame(x=0, y=0, yaw=0, stamp=1000, speed=None):
 
 
 def observe(plugin, x, y, yaw, stamp=1000, speed=None):
-    with plugin.client._lock:
-        plugin.client._running = plugin.client._connected = True
-        plugin.client._received = time.monotonic()
-        plugin.client._received_wall = 1234567890000
-        plugin.client._data = parse_speed_frame(frame(x, y, yaw, stamp, speed))
+    stream = plugin.client.stream
+    with stream._lock:
+        stream._running = stream._connected = True
+        stream._users.add(plugin.client)
+        stream._latest["speed_feedback"] = (parse_speed_frame(frame(x, y, yaw, stamp, speed)),
+                                            time.monotonic(), 1234567890000)
 
 
 def test_wire_projection_speed_does_not_depend_on_map_pose():
@@ -49,13 +51,13 @@ def test_wire_projection_speed_does_not_depend_on_map_pose():
 
 
 def test_source_timestamp_replay_and_new_connection():
-    client = SpeedFeedbackClient(CONFIG["battery_state_url"])
-    assert client._parse(frame(stamp=10))
-    assert client._parse(frame(stamp=10)) is None
-    assert client._parse(frame(stamp=9)) is None
-    assert client._parse(frame(stamp=11))
-    client._on_connect()
-    assert client._parse(frame(stamp=1))
+    parse = SpeedParser()
+    assert parse(frame(stamp=10))
+    assert parse(frame(stamp=10)) is None
+    assert parse(frame(stamp=9)) is None
+    assert parse(frame(stamp=11))
+    parse.reset()
+    assert parse(frame(stamp=1))
 
 
 def native_pose(x=10, y=-4, yaw=0.6):
@@ -87,8 +89,10 @@ def test_both_ports_preserve_vendor_pose_and_independent_velocity():
     assert sample["vendor"]["pose_source_stamp_ns"] == 1234567890002000000
     interface = parse_interface(card.dispatch("info", {})["odom_interface"])
     assert interface.provides == ("vx", "vy", "wz") and interface.pose_drift == "unbounded"
-    with card.client._lock:
-        card.client._received -= 10
+    stream = card.client.stream
+    with stream._lock:
+        value, received, wall = stream._latest["speed_feedback"]
+        stream._latest["speed_feedback"] = (value, received - 10, wall)
     expired = card.odom_payload(card.payload())
     assert expired["pose"] == sample["pose"] and expired["twist"] == [None] * 6
 
@@ -137,7 +141,7 @@ def test_schema_and_independent_bundle_lifecycle():
     bundle = DriverBundle([battery, plugin])
     tool = next(t for t in bundle.get_all_tools() if t["name"] == "loco_state")
     assert tool["type"] == "sensor" and not tool["multiInstance"]
-    assert tool["configSchema"]["properties"]["odometry_state_url"]["x-sensitive"]
+    assert "configSchema" not in tool
     assert tool["topic_out"] == [
         {"topic": "/test_robot/loco/state", "format": "data/json"},
         {"topic": "/test_robot/state/odom", "format": "state/odom"},
@@ -215,7 +219,8 @@ def pose_server():
 
 def test_live_socket_is_passive_expires_on_unrelated_data_and_recovers():
     with pose_server() as server:
-        client = SpeedFeedbackClient(server["url"], stale_timeout_s=.15, reconnect_delay_s=.05)
+        client = SharedStreamFeedback(server["url"], {"speed_feedback": SpeedParser()}, binary=True,
+                                      stale_timeout_s=.15, reconnect_delay_s=.05).view("speed_feedback", .15)
         plugin = HeliosOdometry(CONFIG, client=client, native=native_pose())
         try:
             plugin.dispatch("start", {})
@@ -239,3 +244,25 @@ def test_live_socket_is_passive_expires_on_unrelated_data_and_recovers():
             assert server["requests"] == []
         finally:
             plugin.stop()
+
+
+def test_battery_and_loco_state_share_one_chassis_subscription():
+    views = chassis_feedback(CONFIG)
+    battery, speed = views["batteries"], views["speed_feedback"]
+    stream = battery.stream
+    assert speed.stream is stream
+    started = []
+    stream.start = lambda: started.append("start")
+    stream.stop = lambda: started.append("stop")
+    battery.start()
+    speed.start()
+    battery.stop()
+    assert started == ["start", "start"]  # loco_state still holds the connection
+    speed.stop()
+    assert started[-1] == "stop"
+
+    stream.acquire(speed)
+    stream._running = stream._connected = True
+    assert stream._parse(frame(stamp=5, speed=(0.1, 0, 0)))
+    assert speed.snapshot()["speed_feedback"]["speed"] == [0.1, 0, 0]
+    assert battery.snapshot()["state"] == "idle" and battery.snapshot()["batteries"] == []

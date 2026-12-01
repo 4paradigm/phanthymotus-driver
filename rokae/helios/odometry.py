@@ -12,7 +12,8 @@ from google.protobuf.message import DecodeError
 from common.odom import build_interface, build_sample
 from common.vendor_runtime import tool
 from .chassis_pose_pb2 import UiDatagram
-from .feedback import StreamFeedbackClient, positive_number, validate_url
+from .battery import parse_battery_frame
+from .feedback import SharedStreamFeedback, positive_number
 from .sdk_odometry import SdkOdometryClient
 
 
@@ -39,13 +40,11 @@ def parse_speed_frame(raw):
     return {"source_stamp_ms": stamp, "speed": speed}
 
 
-class SpeedFeedbackClient(StreamFeedbackClient):
-    def __init__(self, url, **kwargs):
+class SpeedParser:
+    def __init__(self):
         self._last_stamp = None
-        super().__init__(url, parser=self._parse, data_key="speed_feedback", binary=True,
-                         max_msg_size=8 * 1024 * 1024, **kwargs)
 
-    def _parse(self, raw):
+    def __call__(self, raw):
         feedback = parse_speed_frame(raw)
         if feedback is None:
             return None
@@ -57,8 +56,25 @@ class SpeedFeedbackClient(StreamFeedbackClient):
             self._last_stamp = stamp
         return feedback
 
-    def _on_connect(self):
+    def reset(self):
         self._last_stamp = None
+
+
+def chassis_feedback(config):
+    """battery and loco_state read one subscription to the chassis status stream."""
+    url = os.getenv("HELIOS_BATTERY_STATE_URL", config["battery_state_url"])
+    battery_stale = config.get("battery_stale_timeout_s", 3)
+    speed_stale = config.get("odometry_stale_timeout_s", 1)
+    stream = SharedStreamFeedback(
+        url, {"batteries": parse_battery_frame, "speed_feedback": SpeedParser()},
+        binary=True, max_msg_size=8 * 1024 * 1024,
+        stale_timeout_s=max(positive_number(battery_stale, "battery_stale_timeout_s"),
+                            positive_number(speed_stale, "odometry_stale_timeout_s")),
+        connect_timeout_s=config.get("connect_timeout_s", 3),
+        reconnect_delay_s=config.get("reconnect_delay_s", 1),
+    )
+    return {key: stream.view(key, stale) for key, stale in
+            (("batteries", battery_stale), ("speed_feedback", speed_stale))}
 
 
 class HeliosOdometry:
@@ -79,17 +95,8 @@ class HeliosOdometry:
             {"topic": f"/{namespace}/loco/state", "format": "data/json"},
             {"topic": f"/{namespace}/state/odom", "format": "state/odom"},
         ]
-        url = (os.getenv("HELIOS_ODOMETRY_STATE_URL") or config.get("odometry_state_url")
-               or config.get("battery_state_url"))
-        self.client = client or self._new_client(url)
+        self.client = client or chassis_feedback(config)["speed_feedback"]
         self._native = native if native is not None else SdkOdometryClient(config, self.client.stale_timeout)
-
-    def _new_client(self, url):
-        return SpeedFeedbackClient(
-            url, stale_timeout_s=self._config.get("odometry_stale_timeout_s", 1),
-            connect_timeout_s=self._config.get("connect_timeout_s", 3),
-            reconnect_delay_s=self._config.get("reconnect_delay_s", 1),
-        )
 
     def _odom_interface(self):
         return build_interface(
@@ -105,10 +112,6 @@ class HeliosOdometry:
             "vendor SDK, plus body-frame velocity. The state/odom port also feeds Navi.",
             topic_out=self._topics,
         )
-        sensor["configSchema"] = {"type": "object", "properties": {
-            "odometry_state_url": {"type": "string", "scope": "shared", "x-sensitive": True,
-                                   "description": "Read-only chassis state WebSocket URL (blank uses the deployment setting)"},
-        }}
         return [sensor]
 
     def start(self):
@@ -218,12 +221,6 @@ class HeliosOdometry:
             if action in (self.PREFIX, "read", "status"):
                 return {"data": self.payload(), "topic_out": self._topics}
             if action in ("start", "config"):
-                url = args.get("odometry_state_url")
-                target_url = validate_url(url) if url else self.client.url
-                if target_url != self.client.url:
-                    replacement = self._new_client(target_url)
-                    self.client.stop()
-                    self.client = replacement
                 self.start()
                 return {"state": "running" if action == "start" else "configured", "topic_out": self._topics}
             if action == "stop":

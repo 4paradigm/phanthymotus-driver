@@ -14,7 +14,7 @@ from common.vendor_runtime import DriverBundle, load_config, make_handler, resol
 from .device import HeliosJoints
 from .battery import HeliosBattery
 from .camera import HeliosCamera
-from .odometry import HeliosOdometry
+from .odometry import HeliosOdometry, chassis_feedback
 
 
 def main():
@@ -27,10 +27,11 @@ def main():
     rclpy.init(context=context, domain_id=int(os.environ.get("ROS_DOMAIN_ID", "42")))
     executor = SingleThreadedExecutor(context=context)
     ros2 = SimpleNamespace(ctx_core=context, executor_core=executor)
+    chassis = chassis_feedback(config)
     plugins = [HeliosJoints(config, resolve_namespace(config), ros2),
-               HeliosBattery(config, resolve_namespace(config), ros2),
+               HeliosBattery(config, resolve_namespace(config), ros2, client=chassis["batteries"]),
                HeliosCamera(config, resolve_namespace(config), ros2),
-               HeliosOdometry(config, resolve_namespace(config), ros2)]
+               HeliosOdometry(config, resolve_namespace(config), ros2, client=chassis["speed_feedback"])]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))

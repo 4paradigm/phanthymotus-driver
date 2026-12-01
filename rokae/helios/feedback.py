@@ -230,6 +230,88 @@ class StreamFeedbackClient:
                 await asyncio.sleep(self.reconnect_delay)
 
 
+class SharedStreamFeedback(StreamFeedbackClient):
+    """One subscription whose frames feed several parsers; each card reads its own view.
+
+    The connection runs while any view is started. Each view keeps its own
+    freshness, so one data kind going quiet does not hide the other.
+    """
+
+    def __init__(self, url, parsers, **kwargs):
+        self._parsers = parsers
+        self._latest = {}
+        self._users = set()
+        super().__init__(url, parser=self._parse, data_key="frame", **kwargs)
+
+    def view(self, key, stale_timeout_s):
+        return FeedbackView(self, key, positive_number(stale_timeout_s, "stale_timeout_s"))
+
+    def acquire(self, view):
+        with self._lifecycle:
+            self._users.add(view)
+            self.start()
+
+    def release(self, view):
+        with self._lifecycle:
+            self._users.discard(view)
+            if not self._users:
+                self.stop()
+
+    def _on_connect(self):
+        with self._lock:
+            self._latest.clear()
+        for parser in self._parsers.values():
+            getattr(parser, "reset", lambda: None)()
+
+    def _parse(self, raw):
+        parsed, errors = None, []
+        for key, parser in self._parsers.items():
+            try:
+                value = parser(raw)
+            except (ValueError, TypeError) as exc:
+                errors.append(str(exc))
+                continue
+            if value is not None:
+                with self._lock:
+                    self._latest[key] = (value, time.monotonic(), int(time.time() * 1000))
+                parsed = True
+        if parsed is None and errors:
+            raise ValueError("; ".join(errors))
+        return parsed
+
+    def view_snapshot(self, view):
+        snap = self.snapshot()
+        snap.pop(self._data_key)
+        with self._lock:
+            latest = self._latest.get(view.key) if snap["connected"] else None
+            running = view in self._users
+        age = None if latest is None else max(0, time.monotonic() - latest[1])
+        available = running and age is not None and age <= view.stale_timeout
+        state = ("idle" if not running else "online" if available else "stale" if latest is not None
+                 else "waiting" if snap["state"] == "online" else snap["state"])
+        return {**snap, "state": state, "available": available,
+                "age_ms": None if age is None else round(age * 1000),
+                "received_at_ms": None if latest is None else latest[2],
+                view.key: copy.deepcopy(latest[0]) if available else []}
+
+
+class FeedbackView:
+    """A card's handle on a SharedStreamFeedback, with the StreamFeedbackClient surface."""
+
+    def __init__(self, stream, key, stale_timeout):
+        self.stream, self.key, self.stale_timeout = stream, key, stale_timeout
+        self.url = stream.url
+
+    def start(self):
+        self.stream.acquire(self)
+
+    def stop(self):
+        self.stream.release(self)
+
+    def snapshot(self):
+        return self.stream.view_snapshot(self)
+
+
 class FeedbackClient(StreamFeedbackClient):
     """Original iNex joints subscription contract."""
 
