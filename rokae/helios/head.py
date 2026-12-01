@@ -29,6 +29,12 @@ AMPLITUDES = {
     "shake": ("shake_amplitude", 25, MAX_YAW_AMPLITUDE_DEG, "摇头每侧偏航幅度（度）"),
     "scan": ("scan_amplitude", 25, MAX_YAW_AMPLITUDE_DEG, "左右观察每侧偏航幅度（度）"),
 }
+MOTION_ACTION_PARAMS = {
+    "nod": ["nod_amplitude", "cycles", "speed"],
+    "shake": ["shake_amplitude", "cycles", "speed"],
+    "scan": ["scan_amplitude", "scan_hold", "cycles", "speed"],
+    "reset": ["speed"],
+}
 
 
 class InexRpcError(RuntimeError):
@@ -231,13 +237,7 @@ class HeliosHead:
                 self.cancelled.set()
 
     def get_tool(self):
-        actions = {
-            "nod": ["nod_amplitude", "cycles", "speed"],
-            "shake": ["shake_amplitude", "cycles", "speed"],
-            "scan": ["scan_amplitude", "scan_hold", "cycles", "speed"],
-            "reset": ["speed"],
-            "cancel": [],
-        }
+        motion_actions = list(MOTION_ACTION_PARAMS)
         return {
             "name": self.PREFIX,
             "type": "actuator",
@@ -246,7 +246,9 @@ class HeliosHead:
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": {"type": "string", "enum": list(actions), "default": "nod"},
+                    "action": {"type": "string", "enum": [*motion_actions, "cancel"], "default": "nod"},
+                    "confirm_motion": {"type": "boolean", "const": True,
+                                       "description": "确认头部周围安全后填写 true"},
                     "cycles": {"type": "integer", "minimum": 1, "maximum": 5, "default": 2,
                                "description": "动作次数"},
                     "speed": {"type": "number", "minimum": 5, "maximum": DEFAULT_SPEED_DEG_S,
@@ -258,13 +260,20 @@ class HeliosHead:
                               "default": default, "description": description}
                        for name, default, maximum, description in AMPLITUDES.values()},
                 },
-                "x-completion": {"actions": ["nod", "shake", "scan", "reset"], "timeout": 65},
+                "allOf": [{"if": {"properties": {"action": {"enum": motion_actions}}},
+                           "then": {"required": ["confirm_motion"]}}],
+                "x-is-dangerous": True,
+                "x-completion": {"actions": motion_actions, "timeout": 65},
                 "x-hooks": {
                     "on_interrupt_motion": {"action": "cancel"},
                     "on_interrupt_all": {"action": "cancel"},
                 },
                 "x-resource": "head",
-                "x-action-params": {action: {"params": params} for action, params in actions.items()},
+                "x-action-params": {
+                    **{action: {"params": [*params, "confirm_motion"], "required": ["confirm_motion"]}
+                       for action, params in MOTION_ACTION_PARAMS.items()},
+                    "cancel": {"params": []},
+                },
             },
         }
 
@@ -279,13 +288,15 @@ class HeliosHead:
             return {"state": "cancel_requested"}
         if not self.url:
             return {"error": "Configure head_control_url to enable iNex head motion"}
+        if action not in MOTION_ACTION_PARAMS:
+            return {"error": "未知头部动作"}
+        if args.get("confirm_motion") is not True:
+            return {"error": "请确认头部周围安全，并传入 confirm_motion=true"}
         try:
-            schema = self.get_tool()["inputSchema"]
-            if action not in schema["x-action-params"]:
-                raise ValueError("未知头部动作")
+            properties = self.get_tool()["inputSchema"]["properties"]
             values = {}
-            for name in schema["x-action-params"][action]["params"]:
-                spec = schema["properties"][name]
+            for name in MOTION_ACTION_PARAMS[action]:
+                spec = properties[name]
                 value = args.get(name, spec.get("default"))
                 if value is None and name == "speed":
                     value = spec["default"]

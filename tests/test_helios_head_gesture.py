@@ -3,7 +3,7 @@ import math
 import ssl
 import threading
 import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -28,7 +28,7 @@ def test_head_gesture_defaults(monkeypatch, action, waypoints):
     complete = capture_completion(monkeypatch)
     bundle = DriverBundle([driver])
 
-    result = bundle.dispatch("head_gesture", {"action": action})
+    result = bundle.dispatch("head_gesture", {"action": action, "confirm_motion": True})
 
     assert result["state"] == "running"
     assert result["requested_speed_deg_s"] == 30
@@ -40,6 +40,39 @@ def test_head_gesture_defaults(monkeypatch, action, waypoints):
     assert execute.await_args.args[:2] == (waypoints, 25)
 
 
+def test_head_gesture_schema_requires_confirmation_only_for_motion():
+    schema = HeliosHead({}).get_tool()["inputSchema"]
+    motion_actions = ["nod", "shake", "scan", "reset"]
+    assert schema["x-is-dangerous"] is True
+    confirmation = schema["properties"]["confirm_motion"]
+    assert confirmation["type"] == "boolean" and confirmation["const"] is True
+    assert schema["required"] == ["action"]
+    assert schema["allOf"] == [{
+        "if": {"properties": {"action": {"enum": motion_actions}}},
+        "then": {"required": ["confirm_motion"]},
+    }]
+    for action in motion_actions:
+        action_schema = schema["x-action-params"][action]
+        assert "confirm_motion" in action_schema["params"]
+        assert action_schema["required"] == ["confirm_motion"]
+    assert schema["x-action-params"]["cancel"]["params"] == []
+
+
+@pytest.mark.parametrize("action", ["nod", "shake", "scan", "reset"])
+@pytest.mark.parametrize("args", [{}, {"confirm_motion": False},
+                                  {"confirm_motion": "true"}, {"confirm_motion": 1}])
+def test_head_gesture_rejects_unconfirmed_motion_before_creating_worker(monkeypatch, action, args):
+    bundle = DriverBundle([HeliosHead({"head_control_url": "ws://inex.invalid/ws"})])
+    worker = Mock()
+    monkeypatch.setattr(head.threading, "Thread", worker)
+
+    result = bundle.dispatch("head_gesture", {"action": action, **args})
+
+    assert "confirm_motion=true" in result["error"]
+    assert "action_id" not in result
+    worker.assert_not_called()
+
+
 def test_head_gesture_lifecycle_without_control_url(monkeypatch):
     monkeypatch.delenv("HELIOS_HEAD_CONTROL_URL", raising=False)
     bundle = DriverBundle([HeliosHead({})])
@@ -48,6 +81,7 @@ def test_head_gesture_lifecycle_without_control_url(monkeypatch):
         "state": "ready", "motion_enabled": False,
     }
     assert bundle.dispatch("head_gesture", {"action": "stop"}) == {"state": "idle"}
+    assert bundle.dispatch("head_gesture", {"action": "cancel"}) == {"state": "cancel_requested"}
     assert "error" in bundle.dispatch("head_gesture", {"action": "nod"})
 
 
@@ -201,7 +235,7 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
             return Socket()
 
     monkeypatch.setattr(head.aiohttp, "ClientSession", Client)
-    result = driver.dispatch("nod", {"cycles": 1})
+    result = driver.dispatch("nod", {"cycles": 1, "confirm_motion": True})
     action_id, status, receipt = complete()
     assert result["state"] == "running"
     assert action_id == result["action_id"]
@@ -296,6 +330,6 @@ def test_missing_completion_acknowledgement_blocks_next_motion(monkeypatch, caps
     log = capsys.readouterr().out
     assert "failed for head_gesture_test" in log and "did not acknowledge" in log
 
-    assert "回执未获 Core 确认" in driver.dispatch("nod", {})["error"]
+    assert "回执未获 Core 确认" in driver.dispatch("nod", {"confirm_motion": True})["error"]
     assert driver.dispatch("stop", {}) == {"state": "idle"}
     execute.assert_awaited_once()

@@ -82,6 +82,8 @@
 | `reset` | 回到中位 |
 | `cancel` | 取消正在执行的动作 |
 
+执行 `nod`、`shake`、`scan` 或 `reset` 前，请确认头部周围安全，并在画布的 `CONFIRM_MOTION` 字段输入 `true`。通过 MCP 调用时传入布尔值 `confirm_motion: true`。`cancel` 可直接执行。
+
 `speed` 的单位是度/秒，默认请求 30。驱动使用 iNex 配置的 25 度/秒位置控制上限，画布回执会显示请求值和实际下发的速度上限。头部动作启动后返回 `action_id`，结束时向 Core 回报完成、失败或取消。完整执行后头部回到中位。
 
 ## RGB 相机
