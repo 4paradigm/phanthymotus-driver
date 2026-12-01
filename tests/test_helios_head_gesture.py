@@ -121,7 +121,10 @@ def test_head_rejects_unsafe_feedback_before_sending_motion(condition, message, 
 
 
 @pytest.mark.parametrize("interrupt", [None, "stop", "on_interrupt_motion", "on_interrupt_all"])
-def test_head_socket_execution_reports_terminal_state_and_releases(monkeypatch, interrupt):
+@pytest.mark.parametrize("final_heartbeat_error", [None, "timeout", "rpc_error"])
+def test_head_socket_execution_reports_terminal_state_and_releases(
+    monkeypatch, interrupt, final_heartbeat_error,
+):
     driver = HeliosHead({"head_control_url": "ws://inex.invalid/ws"})
     complete = capture_completion(monkeypatch)
     motions = []
@@ -152,6 +155,13 @@ def test_head_socket_execution_reports_terminal_state_and_releases(monkeypatch, 
             elif method == "session/acquire":
                 assert params["force"] is False
                 result = {"mine": True}
+            elif method == "session/heartbeat" and params == {"hold": False}:
+                if final_heartbeat_error == "timeout":
+                    self.pending.append(asyncio.TimeoutError())
+                    return
+                if final_heartbeat_error == "rpc_error":
+                    self.pending.append({"id": message["id"], "error": {"code": -32000}})
+                    return
             elif method == "robot/start_movetojoint":
                 assert params["part"] == 3
                 motions.append(params["head"])
@@ -175,7 +185,10 @@ def test_head_socket_execution_reports_terminal_state_and_releases(monkeypatch, 
             self.pending.append({"id": message["id"], "result": result})
 
         async def receive_json(self, timeout):
-            return self.pending.pop(0)
+            response = self.pending.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            return response
 
     class Client:
         async def __aenter__(self):

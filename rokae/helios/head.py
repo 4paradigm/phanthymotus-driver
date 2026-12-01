@@ -425,7 +425,12 @@ class HeliosHead:
                                 pass  # The server hold watchdog remains the fallback.
                         try:
                             await session.rpc("session/heartbeat", {"hold": False})
-                            await session.rpc("session/release", {})
                         except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError,
                                 RuntimeError, TypeError):
                             pass
+                        finally:
+                            try:
+                                await session.rpc("session/release", {})
+                            except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError,
+                                    RuntimeError, TypeError):
+                                pass
