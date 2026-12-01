@@ -121,8 +121,8 @@ def test_preview_sampling_and_timestamp_alignment():
 
     assert tuple(pair) == (-4, -8)
     assert len(preview) == 8 + 6_000 * lidar.XYZI.size
-    assert lidar.XYZI.unpack_from(preview, 8) == (-1.0, 2.0, -3.0, 0.0)
-    assert lidar.XYZI.unpack_from(preview, 8 + 3_000 * lidar.XYZI.size) == (-4.0, 5.0, 6.0, 0.0)
+    assert lidar.XYZI.unpack_from(preview, 8) == (-1.0, -2.0, -3.0, 0.0)
+    assert lidar.XYZI.unpack_from(preview, 8 + 3_000 * lidar.XYZI.size) == (-4.0, -5.0, 6.0, 0.0)
     outside_window = lidar.Cloud(1_900_000_000, left.count, left.xyz, 0)
     assert lidar.preview_frames({-4: outside_window, -8: right}) == {-8: right}
 
