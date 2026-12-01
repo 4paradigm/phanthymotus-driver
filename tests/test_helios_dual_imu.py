@@ -9,11 +9,44 @@ import pytest
 import yaml
 
 from rokae.helios_imu.main import DEFAULT_PORT, ImuSensorCard, _ImuStream
+from rokae.helios_imu.orbbec import XYZ, imu_reader
 from rokae.helios_imu.orientation import OrientationFilter
 
 
 REPO = Path(__file__).resolve().parents[1]
 DRIVER = REPO / "rokae/helios_imu"
+
+
+def test_imu_reader_uses_orbbec_2_9_3_frame_types():
+    requested_types = []
+    accel_frame, gyro_frame = object(), object()
+
+    def get_frame(_frameset, frame_type):
+        requested_types.append(frame_type)
+        # OBFrameType in OrbbecSDK v2.9.3 ObTypes.h.
+        return {4: accel_frame, 7: gyro_frame}.get(frame_type)
+
+    def accel(frame):
+        assert frame is accel_frame
+        return XYZ(1.0, 0.0, 9.75)
+
+    def gyro(frame):
+        assert frame is gyro_frame
+        return XYZ(0.0, 0.0, 0.25)
+
+    functions = {
+        "frameset_get_frame": get_frame,
+        "frame_get_timestamp_us": lambda _frame: 1234,
+        "accel_frame_get_value": accel,
+        "gyro_frame_get_value": gyro,
+    }
+    sdk = SimpleNamespace(bind=lambda name, *_: functions[name], own=lambda *_: None)
+    stamp, (acceleration, angular_velocity, orientation) = imu_reader(sdk)(None, object())
+    assert requested_types == [4, 7]
+    assert stamp == 1234
+    assert acceleration == (1.0, 0.0, 9.75)
+    assert angular_velocity == (0.0, 0.0, 0.25)
+    assert orientation is None
 
 
 def test_driver_descriptor_matches_runtime_and_uses_an_unallocated_port():

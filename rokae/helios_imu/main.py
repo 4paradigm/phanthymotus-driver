@@ -1,6 +1,5 @@
 """Publish the head and chest Gemini 335Lg IMUs through one read-only Sensor card."""
 
-from contextlib import closing
 from http.server import ThreadingHTTPServer
 import json
 import multiprocessing as mp
@@ -283,8 +282,9 @@ def main():
                          os.getenv("HELIOS_ORBBEC_HEAD_IMU_FRAME_ID", "helios_gemini_head_imu_frame"),
                          os.getenv("HELIOS_ORBBEC_IMU_FRAME_ID", "helios_gemini_imu_frame"))
     bundle = DriverBundle([card])
-    with closing(ThreadingHTTPServer(("127.0.0.1", port), make_handler(
-            lambda: bundle, DRIVER_NAME, DRIVER_ID))) as server:
+    # BaseServer's context manager closes the listening socket via server_close().
+    with ThreadingHTTPServer(("127.0.0.1", port), make_handler(
+            lambda: bundle, DRIVER_NAME, DRIVER_ID)) as server:
         def shutdown(_signal, _frame):
             threading.Thread(target=server.shutdown, daemon=True).start()
 
