@@ -205,3 +205,25 @@ def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch):
     assert head.stop_capture.is_set()
     card.stop()
     assert head.stop_capture.is_set() and chest.stop_capture.is_set()
+
+
+def test_depth_stop_interrupts_a_blocked_socket_read(monkeypatch):
+    import tempfile
+    monkeypatch.setitem(sys.modules, "rclpy.qos", SimpleNamespace(qos_profile_sensor_data=object()))
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", SimpleNamespace(CompressedImage=object))
+    node = SimpleNamespace(create_publisher=lambda *_: SimpleNamespace(publish=lambda _: None))
+    path = Path(tempfile.mkdtemp(dir="/tmp")) / "head.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(str(path))
+        server.listen(1)
+        stream = _DepthStream(node, "/t", "frame", path, "camera")
+        stream.start()
+        peer, _ = server.accept()  # Connected, but the source never sends a frame.
+        with peer:
+            deadline = time.monotonic() + 1
+            while stream.link is None and time.monotonic() < deadline:
+                time.sleep(.01)
+            stream.stop()
+            stream.thread.join(timeout=1)
+            assert not stream.thread.is_alive()
+    path.unlink()

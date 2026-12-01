@@ -1,4 +1,4 @@
-"""Local-only depth transport for Jetson GMSL setups that capture on the host."""
+"""Host depth source and its Unix socket protocol; the driver reads frames with read_depth_frame."""
 
 import argparse
 from contextlib import contextmanager
@@ -16,7 +16,6 @@ import stat
 import struct
 import time
 
-from common import logsafe
 
 from .orbbec import HEIGHT, WIDTH, capture
 
@@ -60,27 +59,6 @@ def read_depth_frame(link):
     if not isinstance(received, (int, float)) or not math.isfinite(received) or not 0 <= received <= now:
         raise ValueError("invalid depth capture timestamp")
     return "frame", received, stamp, payload, metadata.get("K")
-
-
-def from_depth_socket(path, stop, output):
-    logsafe.install(check_fd=False)
-    output.cancel_join_thread()
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as link:
-            link.settimeout(SOCKET_TIMEOUT)
-            link.connect(path)
-            while not stop.is_set():
-                frame = read_depth_frame(link)
-                try:
-                    output.put_nowait(frame)
-                except queue.Full:
-                    pass
-    except (OSError, RuntimeError, ValueError) as exc:
-        try:
-            output.put(("error", str(exc)[:300]), timeout=.4)
-            stop.wait(.1)
-        except queue.Full:
-            pass
 
 
 class DepthConnection(BaseRequestHandler):
