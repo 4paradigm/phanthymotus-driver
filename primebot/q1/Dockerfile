@@ -13,7 +13,8 @@ ARG ICEORYX_COMMIT
 RUN apt-get update && apt-get install -y --no-install-recommends \
       cmake build-essential curl ca-certificates libacl1-dev && \
     rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 \
+RUN curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+      --connect-timeout 10 --max-time 600 \
       "https://github.com/eclipse-iceoryx/iceoryx/archive/${ICEORYX_COMMIT}.tar.gz" \
       -o /tmp/iceoryx.tar.gz && \
     mkdir -p /tmp/iceoryx && \
@@ -45,7 +46,8 @@ WORKDIR /q1_ws
 # immutable commit instead of shipping or re-hosting a binary SDK archive.
 ARG Q1_SDK_REF=618d995d4362f981ab5945624f8be9343c2cb68b
 ARG Q1_SDK_URL=https://github.com/QyroTech/qyro-q1-sdk/archive/${Q1_SDK_REF}.tar.gz
-RUN curl -fsSL --retry 2 --connect-timeout 10 --max-time 600 "$Q1_SDK_URL" -o /tmp/q1-sdk.tar.gz && \
+RUN curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+      --connect-timeout 10 --max-time 600 "$Q1_SDK_URL" -o /tmp/q1-sdk.tar.gz && \
     mkdir -p /tmp/q1-sdk && \
     tar -xzf /tmp/q1-sdk.tar.gz -C /tmp/q1-sdk --strip-components=1 && \
     echo "c857262ba7628577db3de7490837d790531dd6b10420ce2ad58458d551d4a66e  /tmp/q1-sdk/aimdk_msgs/interaction/srv/PlayEmotion.srv" | sha256sum -c - && \
