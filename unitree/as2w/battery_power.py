@@ -209,6 +209,8 @@ class BatteryPower:
                     soh_percent=s.get('soh_percent') if not stale else None,
                     power_w=s.get('power_w') if fresh else None,
                     average_power_w=average,
+                    average_power_duration_s=max(0, self.covered),
+                    average_power_window_s=self.config.window_s,
                     discharged_energy_wh=self.energy_wh,
                     remaining_runtime_minutes=runtime, fresh=fresh,
                     status=status, runtime_status=runtime_status,

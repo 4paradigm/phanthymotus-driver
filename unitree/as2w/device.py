@@ -241,8 +241,8 @@ class _StateNode:
         # fall behind the robot's LowState stream.  Keep only the newest
         # object and let a small publisher worker consume it.  This gives the
         # frontend the newest pose instead of an old queue of poses. BMS also
-        # retains a bounded FIFO for power integration; legacy Battery stays
-        # on the latest-value publication path.
+        # retains a bounded FIFO for power integration; Battery publishes the
+        # newest immutable receive snapshot together with its power statistics.
         self._latest_lock = threading.Lock()
         self._latest_low = None
         self._latest_bms = None
@@ -254,6 +254,7 @@ class _StateNode:
         self._sport_generation = 0
         self._published_low_generation = -1
         self._published_bms_generation = -1
+        self._published_battery_status = None
         self._published_sport_generation = -1
         self._remote_lock = threading.Lock()
         self._remote = _unavailable_remote()
@@ -264,7 +265,6 @@ class _StateNode:
         self._close_lock = threading.Lock()
         self._close_requested = False
         self._cleanup_started = False
-        self._cleanup_done = threading.Event()
         self._publisher_thread = threading.Thread(
             target=self._run_publisher, daemon=True, name="as2w-state-publish")
         # queueLen=1 in the bundled SDK rejects new samples when full; it is
@@ -308,30 +308,27 @@ class _StateNode:
             if self._cleanup_started:
                 return
             self._cleanup_started = True
-        try:
-            card = getattr(self, '_power_card', None)
-            if card is not None:
-                try:
-                    card.detach(self)
-                except Exception:
-                    _LOG.exception("AS2-W battery power detach failed")
-            for subscriber in (self._low, self._bms, self._sport):
-                try:
-                    subscriber.Close()
-                except Exception:
-                    _LOG.exception("AS2-W state subscriber close failed")
-            remove_node = getattr(self._executor, 'remove_node', None)
-            if remove_node is not None:
-                try:
-                    remove_node(self.node)
-                except Exception:
-                    _LOG.exception("AS2-W state executor removal failed")
+        card = getattr(self, '_battery_monitor', None)
+        if card is not None:
             try:
-                self.node.destroy_node()
+                card.detach(self)
             except Exception:
-                _LOG.exception("AS2-W state node destruction failed")
-        finally:
-            self._cleanup_done.set()
+                _LOG.exception("AS2-W battery power detach failed")
+        for subscriber in (self._low, self._bms, self._sport):
+            try:
+                subscriber.Close()
+            except Exception:
+                _LOG.exception("AS2-W state subscriber close failed")
+        remove_node = getattr(self._executor, 'remove_node', None)
+        if remove_node is not None:
+            try:
+                remove_node(self.node)
+            except Exception:
+                _LOG.exception("AS2-W state executor removal failed")
+        try:
+            self.node.destroy_node()
+        except Exception:
+            _LOG.exception("AS2-W state node destruction failed")
 
     def _publish(self, publisher, value):
         message = String()
@@ -368,38 +365,35 @@ class _StateNode:
                 low_generation = self._low_generation
                 bms_generation = self._bms_generation
                 sport_generation = self._sport_generation
+                samples = tuple(self._bms_samples)
+                self._bms_samples.clear()
             if low is not None and low_generation != self._published_low_generation:
                 self._publish_low(low)
                 self._published_low_generation = low_generation
-            if bms is not None and bms_generation != self._published_bms_generation:
-                self._publish_bms(bms)
+            power = self._process_battery_power(samples)
+            status = ((power['status'], power['runtime_status'], power['fresh'])
+                      if power is not None else None)
+            if bms is not None and (
+                    bms_generation != self._published_bms_generation
+                    or status != self._published_battery_status):
+                self._publish_bms(bms, power)
                 self._published_bms_generation = bms_generation
+                self._published_battery_status = status
             if sport is not None and sport_generation != self._published_sport_generation:
                 self._publish_sport(sport)
                 self._published_sport_generation = sport_generation
             self._maybe_publish_odom()
             self._maybe_publish_remote()
-            self._process_battery_power()
             self._stop_event.wait(wait_for)
 
-    def _drain_bms_samples(self):
-        with self._latest_lock:
-            samples = tuple(self._bms_samples)
-            self._bms_samples.clear()
-        return samples
-
-    def _process_battery_power(self):
-        # Always drain, including while the logical card is stopped. The legacy
-        # Battery publisher above still uses its unchanged latest-value path.
-        samples = self._drain_bms_samples()
-        card = getattr(self, '_power_card', None)
-        if card is not None:
+    def _process_battery_power(self, samples):
+        monitor = getattr(self, '_battery_monitor', None)
+        if monitor is not None:
             try:
-                card.tick_samples(self, samples)
+                return monitor.tick_samples(self, samples)
             except Exception as exc:
-                # Never let this optional card terminate the shared worker.
-                # Reset its continuity before retrying on the next iteration.
-                card.processing_failed(self, exc)
+                # Preserve legacy Battery and the other shared sensor streams.
+                return monitor.processing_failed(self, exc)
 
     def _on_low(self, msg):
         latest_lock = getattr(self, "_latest_lock", None)
@@ -489,7 +483,14 @@ class _StateNode:
             self._publish_bms(bms)
             return
         with latest_lock:
-            self._latest_bms = bms
+            # Legacy fields and calculation fields share one receive generation.
+            # Do not retain mutable SDK objects while the worker is deferred.
+            self._latest_bms = {
+                "soc": int(getattr(bms, "soc", 0)),
+                "current_ma": _number(getattr(bms, "current", 0)),
+                "cycle": int(getattr(bms, "cycle", 0)),
+                **self._flat("temperature", getattr(bms, "temperature", [])),
+            }
             self._bms_generation += 1
             received_mono = time.monotonic()
             timestamp_ms = int(time.time() * 1000)
@@ -513,13 +514,17 @@ class _StateNode:
         if getattr(self, "_publisher_thread", None) is None:
             self._publish_bms(bms)
 
-    def _publish_bms(self, bms):
+    def _publish_bms(self, bms, power=None):
         # Unitree BmsState_.current is milliamps (mA).
-        current_ma = _number(getattr(bms, "current", 0))
-        battery = {"soc": int(getattr(bms, "soc", 0)),
-                   "current_ma": current_ma,
-                   "cycle": int(getattr(bms, "cycle", 0))}
-        battery.update(self._flat("temperature", getattr(bms, "temperature", [])))
+        if isinstance(bms, dict):
+            battery = dict(bms)
+        else:
+            battery = {"soc": int(getattr(bms, "soc", 0)),
+                       "current_ma": _number(getattr(bms, "current", 0)),
+                       "cycle": int(getattr(bms, "cycle", 0))}
+            battery.update(self._flat("temperature", getattr(bms, "temperature", [])))
+        if power is not None:
+            battery.update(power)
         self._publish(self.battery, battery)
 
     def _on_sport(self, msg):
@@ -653,67 +658,25 @@ class _StateNode:
             }
 
 
-class _BatteryPowerCard:
-    """Always-on monitor; Canvas lifecycle never owns the shared data stream."""
-    _LIFECYCLE_FIELDS = {
-        "always_on": True,
-        "lifecycle": "logical",
-        "stop_behavior": "detach_only",
-        "physical_shutdown": "driver_bundle_stop",
-    }
+class _BatteryMonitor:
+    """Internal always-on calculator; the state worker owns Battery publication."""
 
-    def __init__(self, config, namespace):
+    def __init__(self, config):
         self._lock = threading.RLock()
         self.core = BatteryPower(PowerConfig(**{
             k: v for k, v in config.items() if k in PowerConfig.__dataclass_fields__}))
-        self.topic = f"/{namespace}/state/battery_power"
         self.node = None
-        self.running = False  # Physical stream; enabled by bind, not Canvas start.
-        self.logical_running = False
-        self.last_publish = None
-        self.last_status = None
         self.error_count = 0
         self.last_error = None
         self._last_error_log_mono = None
 
-    def tool(self):
-        return {"name": "battery_power", "type": "sensor", "multiInstance": False,
-                "description": (
-                    "Always-on AS2-W battery power monitoring from Driver "
-                    "startup; intelligent control is not required. Canvas stop "
-                    "only detaches the logical card; monitoring continues until "
-                    "Driver shutdown. Runtime uses recent power after at least "
-                    "180 valid seconds, with a 300-second window."),
-                "inputSchema": {"type": "object", "properties": {},
-                                "x-action-descriptions": {
-                                    "start": "Attach to the existing always-on monitor without resetting statistics.",
-                                    "stop": "Detach the logical card; power calculation and publication continue.",
-                                    "info": "Report logical lifecycle and physical stream state."}},
-                "topic_out": [{"topic": self.topic, "format": "data/json"}]}
-
     def bind(self, node):
         with self._lock:
-            if self.node is node and self.running:
+            if self.node is node:
                 return
-            publisher = node.node.create_publisher(
-                String, self.topic, _LOW_LAT_QOS or 1)
             self.node = node
-            self.publisher = publisher
             self.core.reset()  # Preserve process energy, break node epochs.
-            self.last_publish = self.last_status = None
-            self.logical_running = False
-            self.running = True
-            node._power_card = self
-
-    def start(self):
-        with self._lock:
-            if self.running and self.node is not None:
-                self.logical_running = True
-
-    def stop(self):
-        with self._lock:
-            # Canvas/intelligent-control stop does not own the physical stream.
-            self.logical_running = False
+            node._battery_monitor = self
 
     def _record_error(self, exc):
         self.error_count += 1
@@ -722,73 +685,45 @@ class _BatteryPowerCard:
         if (self._last_error_log_mono is None
                 or now - self._last_error_log_mono >= _POWER_ERROR_LOG_INTERVAL_S):
             self._last_error_log_mono = now
-            _LOG.warning("battery_power failure (total=%d): %r",
+            _LOG.warning("battery power failure (total=%d): %r",
                          self.error_count, self.last_error)
-
-    def _publish_invalid(self, node):
-        if node is not None:
-            try:
-                node._publish(self.publisher, self.core.snapshot(time.monotonic()))
-            except Exception as exc:
-                # Stop/shutdown still completes when ROS is unavailable.
-                self._record_error(exc)
 
     def processing_failed(self, node, exc):
         with self._lock:
             self._record_error(exc)
-            if self.node is node and self.running:
+            if self.node is node:
                 self.core.reset()
-                self.last_publish = self.last_status = None
-                self._publish_invalid(node)
 
     def detach(self, node):
         with self._lock:
             if self.node is node:
-                was_running = self.running
-                self.running = False
-                self.logical_running = False
                 self.node = None
                 self.core.reset()
-                if was_running:
-                    self._publish_invalid(node)
 
     def tick_samples(self, node, samples):
-        # Processing serializes with physical detach/shutdown. Canvas stop only
-        # changes logical state; no shared cache lock is held during computation.
+        # Serialize with physical detach. No shared cache lock during computation.
         with self._lock:
-            if not self.running or self.node is not node:
-                return
-            now = time.monotonic()
-            # Drain received samples before checking freshness. Worker
-            # delays are not BMS gaps; update() checks receive times and sequences.
+            if self.node is not node:
+                return None
+            # Drain this receive generation before checking freshness. Worker
+            # delays are not BMS gaps; update checks receive times and sequences.
             for msg, sequence, received, stamp in samples:
                 if msg is not None and received is not None:
                     self.core.update(msg, sequence, received, stamp)
-            data = self.core.snapshot(now)
-            status = (data['status'], data['runtime_status'], data['fresh'])
-            if (self.last_publish is None or now - self.last_publish >= 1.0
-                    or status != self.last_status):
-                node._publish(self.publisher, data)
-                self.last_publish, self.last_status = now, status
+            return self.core.snapshot(time.monotonic())
 
-    def info(self):
+    def diagnostics(self):
         with self._lock:
-            stream_running = self.running and self.node is not None
-            # MCP status queries must not expire the live accumulator before
-            # the worker consumes continuous samples waiting in the BMS queue.
+            # MCP queries must not expire live statistics ahead of queued samples.
             view = copy(self.core)
             view.segments = self.core.segments.copy()
-            return {"state": "running" if self.logical_running and stream_running else "idle",
-                    "stream_state": "running" if stream_running else "idle",
-                    **self._LIFECYCLE_FIELDS,
-                    "topic_out": self.tool()['topic_out'],
-                    "diagnostics": {
-                        **view.diagnostics(time.monotonic()),
-                        "processing_error_count": self.error_count,
-                        "last_processing_error": self.last_error,
-                        "bms_queue_capacity": _BMS_QUEUE_CAPACITY,
-                        "bms_queue_overflows": getattr(self.node, '_bms_queue_overflows', 0),
-                    }}
+            return {
+                **view.diagnostics(time.monotonic()),
+                "processing_error_count": self.error_count,
+                "last_processing_error": self.last_error,
+                "bms_queue_capacity": _BMS_QUEUE_CAPACITY,
+                "bms_queue_overflows": getattr(self.node, '_bms_queue_overflows', 0),
+            }
 
 
 class StatePlugin:
@@ -797,18 +732,18 @@ class StatePlugin:
     def __init__(self, config, namespace, executor, battery_power_config=None):
         self._lifecycle_lock = threading.RLock()
         self._shutdown = False
-        self._power_card = (_BatteryPowerCard(battery_power_config, namespace)
+        self._battery_monitor = (_BatteryMonitor(battery_power_config)
                             if battery_power_config is not None and battery_power_config.get("enabled", True) else None)
         self._namespace = namespace
         self._executor = executor
         self._state = _StateNode(namespace, executor)
-        if self._power_card is not None:
-            self._power_card.bind(self._state)
+        if self._battery_monitor is not None:
+            self._battery_monitor.bind(self._state)
     def get_tools(self):
         specs = (("imu", "state/imu", "data/json", "As2W IMU state"),
                  ("joints", "state/joints", "sensor/skeleton", "As2W 12-joint leg skeleton for model animation"),
                  ("joint_state", "state/joint_state", "data/json", "As2W raw motor position, velocity, torque, and temperature"),
-                 ("battery", "state/battery", "data/json", "As2W BMS state; current_ma is mA"),
+                 ("battery", "state/battery", "data/json", "As2W BMS state, power and runtime; current_ma is mA. Monitoring continues across logical start/stop."),
                  ("loco_state", "loco/state", "data/json", "As2W high-level locomotion state"),
                  ("remote_controller", "state/remote_controller", "data/json",
                   "Read-only Unitree remote buttons and joystick state"))
@@ -826,8 +761,6 @@ class StatePlugin:
             "standing. The state/odom output converts velocity to body frame, "
             "where +X is forward and +Y is left, for navigation.")
         loco_state["topic_out"] = self._loco_state_topics()
-        if getattr(self, "_power_card", None) is not None:
-            tools.append(self._power_card.tool())
         return tools
 
     def _loco_state_topics(self):
@@ -869,15 +802,15 @@ class StatePlugin:
             stopped = getattr(state, '_stop_event', None)
             if state is None or (stopped is not None and stopped.is_set()):
                 self._state = _StateNode(self._namespace, self._executor)
-                if getattr(self, '_power_card', None) is not None:
-                    self._power_card.bind(self._state)
+                if getattr(self, '_battery_monitor', None) is not None:
+                    self._battery_monitor.bind(self._state)
 
     def stop(self):
         with getattr(self, '_lifecycle_lock', nullcontext()):
-            card = getattr(self, '_power_card', None)
+            card = getattr(self, '_battery_monitor', None)
             if card is not None and not getattr(self, '_shutdown', False):
                 # Core may stop any card in this shared plugin. Keep the node
-                # alive for Battery Power and the established Battery stream.
+                # alive for the always-on Battery stream.
                 # Each card's dispatch owns its logical state independently.
                 return
             if self._state is not None:
@@ -897,15 +830,6 @@ class StatePlugin:
         name = args.get("_tool_name")
         if action == 'start' and getattr(self, '_shutdown', False):
             return {"state": "idle", "error": "driver shutdown"}
-        if name == "battery_power" and getattr(self, '_power_card', None) is not None:
-            if action == 'start':
-                self.start()
-                self._power_card.start()
-            elif action == 'stop':
-                self._power_card.stop()
-            elif action not in ('info', 'battery_power'):
-                return None
-            return self._power_card.info()
         if name == "remote_controller":
             if action == "start":
                 if self._state is None:
@@ -950,6 +874,12 @@ class StatePlugin:
                 path, fmt = paths[name]
                 if name == "loco_state":
                     return self._loco_state_info()
+                if name == "battery" and getattr(self, '_battery_monitor', None) is not None:
+                    return {"state": "running",
+                            "stream_state": "running" if self._battery_monitor.node is not None else "idle",
+                            "always_on": True,
+                            "topic_out": [{"topic": f"/{self._namespace}/{path}", "format": fmt}],
+                            "diagnostics": self._battery_monitor.diagnostics()}
                 return {"state": "running", "topic_out": [{"topic": f"/{self._namespace}/{path}", "format": fmt}]}
             return {"state": "running"}
         if action in ("imu", "joints", "joint_state", "battery", "loco_state", "remote_controller"):
