@@ -55,8 +55,12 @@ action ID. Lost or discontinuous feedback also ends the move with an error.
 
 A move requires a matched ROS velocity subscriber. Losing the last
 match during a stream triggers a zero-frame attempt and a publish error.
-A subscriber count alone cannot confirm movement. Use `stop_move`
-to end a move early. The `mc_mode` card exposes `stand`, `lie_down` and
+A subscriber count alone cannot confirm movement. Use `stop_move` to end a
+move early. It returns `stopping` with the active action ID during cancellation
+and `idle` when there is no active action. Framework lifecycle `stop` starts
+the same braking path and immediately acknowledges `{"state":"idle"}`.
+The original move reports `cancelled` via ACP after a successful zero frame.
+The `mc_mode` card exposes `stand`, `lie_down` and
 `get_state`. A firmware reading of `DAMPING` can still appear in state feedback.
 
 ### HTTP JSON RPC (all POST)

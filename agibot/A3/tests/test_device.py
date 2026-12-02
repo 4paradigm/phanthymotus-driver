@@ -1741,17 +1741,19 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertTrue(all(abs(b-a) <= loco.DECEL["forward"] / loco.RATE_HZ + 1e-9
                             for a, b in zip(payloads, payloads[1:])))
 
-    def test_loco_stop_settles_pending_waiter(self):
+    def test_loco_lifecycle_stop_returns_idle_and_cancels_an_active_move(self):
         loco = find_plugin(self.plugins, "loco")
+        bundle = DriverBundle(self.plugins)
         captured = self._capture_notifications()
-        result = loco.dispatch("move", {"forward": 0.1, "duration": 30})
-        stop_result = loco.dispatch("stop", {})
-        self.assertEqual(stop_result["stopping"], result["action_id"])
+        move = bundle.dispatch("loco", {"action": "move", "forward": 0.1, "duration": 30})
+        self._wait_until(lambda: any(p["data"]["forward_velocity"] > 0 for p in self._loco_payloads()))
+        self.assertEqual(bundle.dispatch("loco", {"action": "stop"}), {"state": "idle"})
         self._wait_until(lambda: len(captured) == 1)
         loco.stop()
-        self.assertEqual(captured[0][0:2], (result["action_id"], "cancelled"))
-        self.assertEqual(captured[0][2]["reason"], "cancelled_by_request")
-        self.assertEqual(self._loco_payloads()[-1]["data"]["forward_velocity"], 0.0)
+        self.assertEqual(captured, [(move["action_id"], "cancelled", {"reason": "cancelled_by_request"}, "loco")])
+        speeds = [p["data"]["forward_velocity"] for p in self._loco_payloads()]
+        self.assertEqual(speeds[-loco.STOP_FRAMES:], [0.0] * loco.STOP_FRAMES)
+        self.assertEqual(bundle.dispatch("loco", {"action": "stop"}), {"state": "idle"})
 
     def test_loco_canvas_stop_move_brakes_an_active_move(self):
         bundle = DriverBundle(self.plugins)

@@ -3023,11 +3023,12 @@ class LocoPlugin:
             return {"state": "ready"}
         if action == "info":
             return {"state": "walking" if self._task else "idle"}
-        if action in ("stop_move", "stop"):
+        if action == "stop":
+            self.halt("cancelled_by_request", wait=False)
+            return {"state": "idle"}
+        if action == "stop_move":
             action_id = self.halt("cancelled_by_request", wait=False)
-            # The lifecycle stop keeps its existing idle acknowledgement.
-            state = "stopping" if action == "stop_move" and action_id else "idle"
-            return {"state": state, "stopping": action_id}
+            return {"state": "stopping" if action_id else "idle", "stopping": action_id}
         if action == "status":
             return self._status()
         if action != "move":
