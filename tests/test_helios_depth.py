@@ -65,31 +65,42 @@ def test_depth_saves_configuration_and_reports_missing_camera_link_on_start():
     assert not card.active_positions
 
 
-def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch):
+@pytest.fixture
+def depth_ros(monkeypatch):
     monkeypatch.setitem(sys.modules, "rclpy.qos", SimpleNamespace(qos_profile_sensor_data=object()))
     monkeypatch.setitem(sys.modules, "sensor_msgs.msg", SimpleNamespace(
         CompressedImage=lambda: SimpleNamespace(header=SimpleNamespace())))
     messages = {}
+    context, active_nodes, destroyed = object(), [], []
 
     def create_publisher(_message_type, topic, _qos):
         messages[topic] = []
         return SimpleNamespace(publish=messages[topic].append)
 
-    node = SimpleNamespace(create_publisher=create_publisher, get_clock=lambda: SimpleNamespace(
-        now=lambda: SimpleNamespace(to_msg=lambda: object())))
+    def create_node(name, *, context, start_parameter_services):
+        assert not start_parameter_services and context is ros2.ctx_core
+        return SimpleNamespace(
+            name=name, create_publisher=create_publisher,
+            get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=object)),
+            destroy_node=lambda: destroyed.append(name),
+        )
+
+    ros2 = SimpleNamespace(ctx_core=context, executor_core=SimpleNamespace(
+        add_node=active_nodes.append, remove_node=active_nodes.remove))
+    monkeypatch.setitem(sys.modules, "rclpy.node", SimpleNamespace(Node=create_node))
+    return ros2, messages, active_nodes, destroyed
+
+
+def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch, depth_ros):
+    ros2, messages, active_nodes, _ = depth_ros
     head_topic = "/rokae_helios/camera/depth/visual_depth"
     chest_topic = "/rokae_helios/camera/chest/depth/visual_depth"
     config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
-    card = create_depth_card(config, node, "rokae_helios")
+    card = create_depth_card(config, ros2, "rokae_helios")
     head, chest = card.streams["head"], card.streams["chest"]
     assert (head.uid, chest.uid) == ("gmsl2-0", "gmsl2-2")
 
-    def start(stream):
-        stream.stop_capture.clear()
-        stream.thread = object()
-
-    for stream in (head, chest):
-        monkeypatch.setattr(stream, "start", lambda stream=stream: start(stream))
+    monkeypatch.setattr("rokae.helios.depth.capture", lambda _uid, stop, _publish: stop.wait())
     definition = card.get_tool()
     assert definition["name"] == "camera_depth" and definition["type"] == "sensor"
     assert definition["multiInstance"]
@@ -115,8 +126,10 @@ def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch):
     assert card.dispatch("config", {**head_args, "position": "head"})["topic_out"] == [head.topic]
     assert card.dispatch("config", {**chest_args, "position": "chest"})["topic_out"] == [chest.topic]
     assert head.thread is chest.thread is None
+    assert not active_nodes
     assert card.dispatch("start", head_args)["topic_out"] == [head.topic]
     assert card.dispatch("start", chest_args)["topic_out"] == [chest.topic]
+    assert active_nodes == [head.node, chest.node]
     assert card.dispatch("config", {**head_args, "position": "chest"})["state"] == "configured"
     with pytest.raises(ValueError, match="already in use"):
         card.dispatch("start", head_args)
@@ -141,6 +154,8 @@ def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch):
         assert info["state"] == "online"
 
     assert card.dispatch("stop", chest_args) == {"state": "idle"}
+    chest.join()
+    assert active_nodes == [head.node]
     head.publish_frame(time.monotonic(), 124, messages[head_topic][0].data, head.intrinsics)
     assert card.dispatch("read", head_args)["frame_count"] == 2
     assert card.dispatch("info", chest_args)["state"] == "idle"
@@ -151,13 +166,13 @@ def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch):
     assert card.dispatch("start", head_args)["topic_out"] == [chest.topic]
     assert head.stop_capture.is_set()
     card.stop()
+    card.join()
     assert head.stop_capture.is_set() and chest.stop_capture.is_set()
+    assert not active_nodes
 
 
-def test_depth_stop_releases_the_capture_worker(monkeypatch):
-    monkeypatch.setitem(sys.modules, "rclpy.qos", SimpleNamespace(qos_profile_sensor_data=object()))
-    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", SimpleNamespace(CompressedImage=object))
-    node = SimpleNamespace(create_publisher=lambda *_: SimpleNamespace(publish=lambda _: None))
+def test_depth_stop_releases_the_capture_worker_and_publisher(monkeypatch, depth_ros):
+    ros2, _, active_nodes, destroyed = depth_ros
     started, released = threading.Event(), threading.Event()
 
     def capture(uid, stop, _publish):
@@ -167,7 +182,7 @@ def test_depth_stop_releases_the_capture_worker(monkeypatch):
             released.set()
 
     monkeypatch.setattr("rokae.helios.depth.capture", capture)
-    stream = _DepthStream(node, "/t", "frame", "gmsl2-0", "camera")
+    stream = _DepthStream(ros2, "/t", "frame", "gmsl2-0", "camera")
     stream.start()
     try:
         assert started.wait(timeout=1)
@@ -176,3 +191,5 @@ def test_depth_stop_releases_the_capture_worker(monkeypatch):
         stream.join()
     assert released.is_set()
     assert not stream.thread.is_alive()
+    assert not active_nodes
+    assert destroyed == ["helios_depth_gmsl2_0"]

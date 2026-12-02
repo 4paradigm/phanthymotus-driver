@@ -18,16 +18,12 @@ DEPTH_MAX_FRAME_AGE = .2
 class _DepthStream:
     """One capture worker and its latest sample."""
 
-    def __init__(self, node, topic, frame_id, uid, camera_id):
-        from rclpy.qos import qos_profile_sensor_data
-        from sensor_msgs.msg import CompressedImage
-
+    def __init__(self, ros2, topic, frame_id, uid, camera_id):
         self.uid = uid
-        self.node, self.frame_id = node, frame_id
+        self.ros2, self.frame_id = ros2, frame_id
         self.topic = {"topic": topic, "format": DEPTH_HINT}
         self.camera_id = camera_id
-        self.message_type = CompressedImage
-        self.publisher = node.create_publisher(CompressedImage, topic, qos_profile_sensor_data)
+        self.node = self.publisher = self.message_type = None
         self.lock = threading.RLock()
         self.thread = None
         self.stop_capture = threading.Event()
@@ -68,11 +64,38 @@ class _DepthStream:
                 if self.stop_capture.is_set():
                     raise RuntimeError("camera is still stopping")
                 return
+            self._create_endpoint()
             self.stop_capture = threading.Event()
             self.received = self.device_stamp = self.intrinsics = self.error = None
             self.count = 0
             self.thread = threading.Thread(target=self.run, name=self.frame_id, daemon=True)
-            self.thread.start()
+            try:
+                self.thread.start()
+            except RuntimeError:
+                self.thread = None
+                self._release_endpoint()
+                raise
+
+    def _create_endpoint(self):
+        from rclpy.node import Node
+        from rclpy.qos import qos_profile_sensor_data
+        from sensor_msgs.msg import CompressedImage
+
+        name = f"helios_depth_{self.uid.replace('-', '_')}"
+        node = Node(name, context=self.ros2.ctx_core, start_parameter_services=False)
+        try:
+            publisher = node.create_publisher(CompressedImage, self.topic["topic"], qos_profile_sensor_data)
+            self.ros2.executor_core.add_node(node)
+        except Exception:
+            node.destroy_node()
+            raise
+        self.node, self.publisher, self.message_type = node, publisher, CompressedImage
+
+    def _release_endpoint(self):
+        node = self.node
+        self.node = self.publisher = self.message_type = None
+        self.ros2.executor_core.remove_node(node)
+        node.destroy_node()
 
     def stop(self):
         with self.lock:
@@ -99,6 +122,13 @@ class _DepthStream:
             self.publisher.publish(msg)
 
     def run(self):
+        try:
+            self._capture_loop()
+        finally:
+            with self.lock:
+                self._release_endpoint()
+
+    def _capture_loop(self):
         while not self.stop_capture.is_set():
             try:
                 capture(self.uid, self.stop_capture, self.publish_frame)
@@ -219,7 +249,7 @@ class DepthSensorCard:
             return {**result, "position": position, "camera_info": [geometry]}
 
 
-def create_depth_card(config, node, namespace):
+def create_depth_card(config, ros2, namespace):
     cameras = config.get("depth_cameras")
     head, chest = (cameras.get(side) if isinstance(cameras, dict) else None
                    for side in ("head", "chest"))
@@ -228,12 +258,12 @@ def create_depth_card(config, node, namespace):
         head = chest = ""
     return DepthSensorCard(
         _DepthStream(
-            node, f"/{namespace}/{DepthSensorCard.HEAD_TOPIC_PATH}",
+            ros2, f"/{namespace}/{DepthSensorCard.HEAD_TOPIC_PATH}",
             "helios_gemini_depth_optical_frame",
             head, "rokae/helios-2.1/gemini335lg-depth",
         ),
         _DepthStream(
-            node, f"/{namespace}/{DepthSensorCard.CHEST_TOPIC_PATH}",
+            ros2, f"/{namespace}/{DepthSensorCard.CHEST_TOPIC_PATH}",
             "helios_gemini_chest_depth_optical_frame",
             chest, "rokae/helios-2.1/gemini335lg-chest-depth",
         ),

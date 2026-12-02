@@ -21,7 +21,6 @@ def main():
     import rclpy
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
-    from rclpy.node import Node
 
     config = load_config(__file__)
     context = Context()
@@ -29,8 +28,7 @@ def main():
     executor = SingleThreadedExecutor(context=context)
     ros2 = SimpleNamespace(ctx_core=context, executor_core=executor)
     namespace = resolve_namespace(config)
-    depth_node = Node("helios_orbbec_depth", context=context, start_parameter_services=False)
-    depth_card = create_depth_card(config, depth_node, namespace)
+    depth_card = create_depth_card(config, ros2, namespace)
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2),
                HeliosCamera(config, namespace, ros2),
@@ -56,10 +54,9 @@ def main():
         print(f"[helios] read-only joints/battery/camera MCP listening on 127.0.0.1:{port}", flush=True)
         server.serve_forever()
     finally:
-        executor.shutdown()
         bundle.stop_all()
         depth_card.join()
-        depth_node.destroy_node()
+        executor.shutdown()
         server.server_close()
         rclpy.shutdown(context=context)
 
