@@ -58,7 +58,8 @@ plugins:
   state: {enabled: true}
   battery_power:
     enabled: true
-    # Confirmed AS2-W nominal capacity: 648 Wh (15000 mAh).
+    # Nominal capacity specified by Unitree: 648 Wh (15000 mAh).
+    # Source: https://www.unitree.com/As2-W/
     # Change for other batteries; null disables runtime estimates. No SOH scaling.
     capacity_wh: 648.0
     window_s: 300.0

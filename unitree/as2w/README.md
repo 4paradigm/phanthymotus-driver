@@ -261,7 +261,9 @@ and power values share a frame. Expiry invalidates power without inventing sampl
 Trapezoidal, time-weighted statistics use a 300 s window, require 180 valid seconds
 and 90% coverage for runtime, and reset after charging, invalid/stale data or gaps.
 Energy persists for this Driver process. Runtime = capacity Wh × SOC / 100 / mean W
-× 60; default capacity is 648 Wh (15000 mAh), with no SOH scaling. Null capacity
+× 60; default capacity is 648 Wh (15000 mAh), with no SOH scaling. This is the
+nominal capacity [specified by Unitree](https://www.unitree.com/As2-W/),
+not measured usable capacity. Null capacity
 turns runtime off. Invalid calculation configuration disables only the extension.
 Power errors leave legacy Battery available; MCP info reads cached diagnostics.
 Voltage assumes `bmsvoltage[0]` is pack mV, cross-checked against the observed
