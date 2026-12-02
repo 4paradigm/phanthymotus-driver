@@ -346,9 +346,10 @@ def test_bundle_manifest_resources_and_packaging(setup_card, monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     cfg = {"plugins": {name: {"enabled": True} for name in
-                       ("loco", "loco_servo", "speaker", "vision_capture", "visual_call")}}
+                       ("loco", "loco_servo", "speaker", "vision_capture", "visual_call", "live_stream")}}
     bundle = module.BumiDeviceBundle(cfg, "robot", executor, object(), object())
     tools = bundle.get_all_tools()
+    assert {"visual_call", "live_stream", "vision_capture"} <= {tool["name"] for tool in tools}
     assert next(p for p in bundle._plugins if type(p).__name__ == "VisualCallPlugin")._loco is bundle._plugins[0]
     for tool in tools:
         assert tool["inputSchema"]["x-resource"]
