@@ -29,6 +29,9 @@ RUN cd /tmp/a3_ws && \
     rm -rf src build log
 
 WORKDIR /work
+# The shared ros-base image configures unsigned apt sources; the insecure/allow
+# flags are required here exactly as in g1/go1/k1/r1/go2, which install from the
+# same base. They cover this one install step only.
 RUN apt-get -o Acquire::AllowInsecureRepositories=true update && \
     apt-get install -y --no-install-recommends --allow-unauthenticated \
         ffmpeg && \

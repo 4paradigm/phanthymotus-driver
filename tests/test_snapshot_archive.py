@@ -11,6 +11,7 @@ Run: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_snapshot_arch
 import json
 import os
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -369,6 +370,30 @@ def test_acp_retries_are_bounded(core, failures, retries, delivered, attempts):
     replies.extend([(503, b"")] * failures)
     assert sa.acp_notify("aid", "error", {}, "vision_capture", retries=retries) is delivered
     assert len(seen) == attempts
+
+
+def test_acp_failure_log_names_the_action(core, capsys):
+    _, replies = core
+    replies.append((503, b""))
+    assert sa.acp_notify("aid-log", "error", {}, "vision_capture") is False
+    assert "aid-log" in capsys.readouterr().out
+
+
+def test_recording_slot_retries_the_default_acp_call(monkeypatch):
+    calls = []
+
+    def fake_notify(action_id, status, result, tool, **kwargs):
+        calls.append((action_id, kwargs))
+        return True
+
+    monkeypatch.setattr(sa, "acp_notify", fake_notify)
+    recorder = sa.RecordingSlot("vision_capture")
+    admitted = recorder.start(lambda active: {"ok": True})
+    deadline = time.monotonic() + 3
+    while not calls and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert calls and calls[0][0] == admitted["action_id"]
+    assert calls[0][1]["retries"] == 2
 
 
 @pytest.mark.parametrize("body, delivered", [

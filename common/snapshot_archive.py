@@ -281,7 +281,7 @@ def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
             return True
         except Exception as exc:
             failure = exc
-    print(f"[{tool}] ACP callback failed: {failure}", flush=True)
+    print(f"[{tool}] ACP callback failed for action {action_id}: {failure}", flush=True)
     return False
 
 
@@ -334,12 +334,13 @@ class RecordingSlot:
     """
 
     def __init__(self, tool, *, lock=None, failure_code="RECORD_FAILED", notify=None,
-                 join_timeout_s=6.0):
+                 notify_retries=2, join_timeout_s=6.0):
         self.lock = lock if lock is not None else threading.Lock()
         self.last = None  # {"action_id", "status", "result"} of the latest terminal event
         self._tool = tool
         self._failure_code = failure_code
         self._notify = notify
+        self._notify_retries = notify_retries
         self._join_timeout_s = join_timeout_s
         self._active = None
 
@@ -409,7 +410,10 @@ class RecordingSlot:
             if self._notify is not None:
                 self._notify(active["action_id"], status, result)
             else:
-                acp_notify(active["action_id"], status, result, self._tool)
+                # A dropped completion holds Agent Core's x-completion barrier
+                # until timeout; retry transient HTTP failures a couple of times.
+                acp_notify(active["action_id"], status, result, self._tool,
+                           retries=self._notify_retries)
         finally:
             with self.lock:
                 if self._active is active:
