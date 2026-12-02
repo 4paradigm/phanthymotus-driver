@@ -1,7 +1,7 @@
 """Shared walking-mode backend for the Bumi locomotion cards.
 
-The SDK is used only for feedback. Its RUN command remains unverified and is
-never sent. Registration and startup only prepare the backend.
+Mode changes use the App TCP service; the SDK supplies feedback only.
+Registration and startup only prepare the backend.
 """
 
 from __future__ import annotations

@@ -1122,7 +1122,7 @@ class LocoServoPlugin:
             if self._loco is not None and hasattr(self._loco, "publish_velocity"):
                 self._loco.publish_velocity(nx, ny, nz)
             elif self._high_ctrl is not None:
-                self._high_ctrl.publish_cmd(nx, ny, nz, _default_cmd(), 0)
+                self._high_ctrl.publish_cmd(nx, ny, nz, _velocity_cmd(self._high_ctrl), 0)
             else:
                 return
         except Exception as exc:                              # noqa: BLE001
@@ -1200,8 +1200,8 @@ class LocoServoPlugin:
             self._publish(0.0, 0.0, 0.0)
 
 
-def _default_cmd():
-    """`ControlCmd.DEFAULT`, imported only when there is no `loco` to route through.
+def _velocity_cmd(high_ctrl):
+    """Select from observed mode when there is no `loco` to route through.
 
     Kept out of the module body on purpose: the SDK does not exist on a laptop,
     and this file has to be loadable there or its descriptor can only be
@@ -1209,4 +1209,8 @@ def _default_cmd():
     """
     from highcontrol_py import ControlCmd
 
-    return ControlCmd.DEFAULT
+    try:
+        whole_body = high_ctrl.get_mode() == 3
+    except Exception:                                         # noqa: BLE001
+        whole_body = False
+    return ControlCmd.RUN if whole_body else ControlCmd.DEFAULT

@@ -229,6 +229,29 @@ def test_normalised_output_is_clamped_to_full_stick():
     assert calibration.to_normalised(-9.0, 0.0, 0.0)[0] == -1.0
 
 
+@pytest.mark.parametrize("mode, command", [(2, "DEFAULT"), (3, "RUN")])
+def test_standalone_servo_velocity_and_zero_follow_observed_mode(monkeypatch, mode, command):
+    controller = FakeHighCtrl(mode=mode)
+    sent = []
+    controller.publish_cmd = lambda *args: sent.append(args)
+    monkeypatch.setitem(sys.modules, "highcontrol_py", SimpleNamespace(
+        ControlCmd=SimpleNamespace(DEFAULT="DEFAULT", RUN="RUN")))
+    card = _card(high_ctrl=controller)
+
+    card._publish(0.9, 0, 0.4)
+    card._publish_zero()
+    assert sent == [(0.9, 0, 0.4, command, 0), (0, 0, 0, command, 0)]
+
+    # Zero refresh must follow an external stop, even if feedback then fails.
+    controller.mode = 30
+    card._publish_zero()
+    assert sent[-1] == (0, 0, 0, "DEFAULT", 0)
+    controller._raises = True
+    card._publish_zero()
+    assert sent[-1] == (0, 0, 0, "DEFAULT", 0)
+    assert card._sdk_errors == 0
+
+
 @pytest.mark.parametrize("velocity", [0.4995, -0.4995])
 def test_whole_body_explicit_zero_stops_each_axis_without_slew_residue(velocity):
     high_ctrl, loco = FakeHighCtrl(mode=3), FakeLoco()
