@@ -204,6 +204,12 @@ class BumiDeviceBundle:
                 plugins_cfg["vision_capture"], camera_plugin))
             print("[bundle] VisionCapturePlugin loaded")
 
+        if plugins_cfg.get("visual_call", {}).get("enabled", False):
+            from visual_call import VisualCallPlugin
+            self._plugins.append(VisualCallPlugin(
+                plugins_cfg["visual_call"], namespace, executor, loco_plugin))
+            print("[bundle] VisualCallPlugin loaded (unarmed)")
+
     def start_all(self) -> None:
         failed = 0
         for i, p in enumerate(self._plugins):

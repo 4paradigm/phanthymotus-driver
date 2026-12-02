@@ -373,6 +373,7 @@ class LocoServoPlugin:
         self._sub_node = None
         self._input_topic = ""
         self._running = False
+        self._visual_reserved = False
         self._paused = False
         # A call-shaped loco.move owns the velocity publisher only after its
         # own 50 Hz loop is running. Before that, paused servo keeps refreshing
@@ -572,6 +573,18 @@ class LocoServoPlugin:
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
+    def reserve_visual_greeting(self) -> bool:
+        """Close servo admission atomically while an idle-only wave is sent."""
+        with self._lock:
+            if self._running or self._visual_reserved:
+                return False
+            self._visual_reserved = True
+            return True
+
+    def release_visual_greeting(self) -> None:
+        with self._lock:
+            self._visual_reserved = False
+
     def start(self):
         """Bundle lifecycle. Deliberately inert.
 
@@ -607,6 +620,8 @@ class LocoServoPlugin:
                            on_watchdog=self._hold, on_abort=self._hold)
         # Register before starting, so a concurrent stop can find and cancel it.
         with self._lock:
+            if self._visual_reserved:
+                return {"state": "error", "message": "visual_call is sending an idle-only wave"}
             if self._running:
                 return {"state": "error",
                         "message": f"已经在运行（{self._input_topic}）"}
@@ -988,6 +1003,12 @@ class LocoServoPlugin:
         return outcome
 
     def _publish(self, nx: float, ny: float, nz: float):
+        with self._lock:
+            if self._visual_reserved:
+                return
+            return self._publish_unreserved(nx, ny, nz)
+
+    def _publish_unreserved(self, nx: float, ny: float, nz: float):
         """Hand one normalised command to the SDK, through `loco`'s rate limiter.
 
         Routed via the `loco` plugin rather than straight at `high_ctrl` so the

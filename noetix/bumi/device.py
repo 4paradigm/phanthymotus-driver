@@ -383,15 +383,16 @@ class LocoPlugin:
     def __init__(self, plugin_config: dict, namespace: str, executor, high_ctrl):
         self._high_ctrl = high_ctrl
         self._namespace = namespace
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._last_cmd_time: float = 0.0
         self._move_thread: threading.Thread | None = None
         self._move_stop_event = threading.Event()
         # loco_relative_move rotate bookkeeping, read by _rotate_status.
-        self._rotate_lock = threading.Lock()
+        self._rotate_lock = threading.RLock()
         self._rotate_stop_event = threading.Event()
         self._rotate_state: dict = {"state": "idle", "last_result": None}
         self._body_action: str | None = None
+        self._visual_cancel = None
         # ACP async completion for rotate: worker thread + the single active
         # action whose terminal callback fires exactly once.
         self._rotate_worker: threading.Thread | None = None
@@ -417,6 +418,58 @@ class LocoPlugin:
     def attach_servo(self, servo) -> None:
         """Let the streaming chassis card be paused before we drive it ourselves."""
         self._servo = servo
+
+    def try_visual_greeting(self, cancel_event) -> dict:
+        """Reserve an idle chassis, then reuse the SDK edge and rate limiter.
+
+        No reservation lock is held while polling. Never prepare a workmode,
+        preempt a stream, or reset a wave that has already been sent.
+        """
+        servo = self._servo
+        if servo is not None and not servo.reserve_visual_greeting():
+            return {"state": "failed", "reason": "robot_busy", "command_sent": False}
+        owner = f"visual_call.wave:{uuid.uuid4().hex}"
+        reserved = False
+        sent = False
+        try:
+            with self._rotate_lock:
+                if (self._body_action or self._rotate_state["state"] == "running"
+                        or (self._move_thread is not None and self._move_thread.is_alive())):
+                    return {"state": "failed", "reason": "robot_busy", "command_sent": False}
+                self._body_action = owner
+                self._visual_cancel = cancel_event
+                reserved = True
+            if cancel_event.is_set():
+                return {"state": "cancelled", "reason": "cancelled", "command_sent": False}
+            if int(self._high_ctrl.get_mode()) != 2:
+                return {"state": "failed", "reason": "robot_not_ready", "command_sent": False}
+            if cancel_event.is_set():
+                return {"state": "cancelled", "reason": "cancelled", "command_sent": False}
+            sent = self._publish_cmd(0, 0, 0, _get_control_cmd("SWING"), 0, cancel_event=cancel_event)
+            if not sent:
+                return {"state": "cancelled", "reason": "cancelled", "command_sent": False}
+            try:
+                cancel_event.wait(0.01)
+            finally:
+                # DEFAULT releases the edge; it does not reset the running wave.
+                self._publish_cmd(0, 0, 0, _get_default_cmd(), 0)
+            deadline = time.monotonic() + 3.0
+            mode = int(self._high_ctrl.get_mode())
+            while mode not in (8, 26) and time.monotonic() < deadline and not cancel_event.is_set():
+                cancel_event.wait(0.05)
+                mode = int(self._high_ctrl.get_mode())
+            return {"state": "failed" if mode == 26 else "running" if mode == 8 else "accepted_unconfirmed",
+                    "reason": "action_failed" if mode == 26 else "action_accepted", "command_sent": True}
+        except Exception:
+            return {"state": "failed", "reason": "action_failed", "command_sent": bool(sent)}
+        finally:
+            if reserved:
+                with self._rotate_lock:
+                    if self._body_action is owner:
+                        self._body_action = None
+                        self._visual_cancel = None
+            if servo is not None:
+                servo.release_visual_greeting()
 
     def _distance_full_scale(self):
         """Measured normalised-command-to-m/s calibration from the servo card.
@@ -487,7 +540,7 @@ class LocoPlugin:
             "type": "actuator",
             "multiInstance": False,
             "description": "Bumi locomotion — move with velocity commands or stop.",
-            "inputSchema": {
+            "inputSchema": {"x-resource": ["base"],
                 "type": "object",
                 "properties": {
                     "action": {
@@ -534,7 +587,7 @@ class LocoPlugin:
         return {
             "name": "loco_relative_move", "type": "actuator", "multiInstance": False,
             "description": "Bumi 目标运动：按 x/y 目标点前进+转弯走过去，或按 IMU 航向原地旋转指定角度。目标移动前须保持机器人静止以标定；位置估计存在打滑与漂移，实际精度未经验证。旋转容差 ±2°。须已处于行走模式，地面平坦防滑，运动区域无人无障碍。",
-            "inputSchema": {
+            "inputSchema": {"x-resource": ["base"],
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["rotate", "move", "stop_move", "status"]},
@@ -574,7 +627,7 @@ class LocoPlugin:
             "type": "actuator",
             "multiInstance": False,
             "description": "让 Bumi 从仰面平躺自主起身，或从正常站立姿态趴下收纳。卡片会自动完成内部使能/准备/行走模式切换；SDK 无法确认真实姿态，用户必须按 action 描述摆放机器人。错误姿态可能触发保护模式。",
-            "inputSchema": {
+            "inputSchema": {"x-resource": ["base"],
                 "type": "object",
                 "properties": {
                     "action": {
@@ -602,7 +655,7 @@ class LocoPlugin:
         return {
             "name": "semantic_action", "type": "actuator", "multiInstance": False,
             "description": "执行 Bumi 出厂预设的挥手、握手、欢呼、三种舞蹈和擦眼泪动作。卡片会自动进入动作所需的行走模式。执行前必须确认机器人已正常站立、双脚着地，地面平坦防滑且周围无人和障碍物；舞蹈建议至少留出 3m×3m 空间。",
-            "inputSchema": {
+            "inputSchema": {"x-resource": ["base"],
                 "type": "object",
                 "properties": {
                     "action": {
@@ -632,7 +685,7 @@ class LocoPlugin:
         return {
             "name": "action_recording", "type": "actuator", "multiInstance": False,
             "description": "录制、结束并保存、播放或停止播放 Bumi 示教动作。start_recording 和 play_recording 会自动进入所需行走模式；finish_and_save_recording 只能在已开始录制后使用；stop_playback 用于在确认动作结束或需要中断时返回 walking。",
-            "inputSchema": {
+            "inputSchema": {"x-resource": ["base"],
                 "type": "object",
                 "properties": {
                     "action": {
@@ -762,9 +815,10 @@ class LocoPlugin:
             # Recheck after taking the brake's publish lock, including any
             # rate-limit wait: a cancelled rotation must not restart motion.
             if cancel_event is not None and cancel_event.is_set():
-                return
+                return False
             self._high_ctrl.publish_cmd(x, y, z, action_cmd, index)
             self._last_cmd_time = time.monotonic()
+            return True
 
     def _do_move(self, args: dict) -> dict:
         # Reserve move startup until its worker exists, so rotate cannot
@@ -851,6 +905,9 @@ class LocoPlugin:
             return {"state": "moving", "vx": vx, "vy": vy, "vyaw": vyaw, "duration": "continuous (5s watchdog)"}
 
     def _stop_move(self) -> dict:
+        with self._rotate_lock:
+            if self._visual_cancel is not None:
+                self._visual_cancel.set()
         self._rotate_stop_event.set()
         self._move_stop_event.set()
         if self._move_thread and self._move_thread.is_alive():
@@ -2116,7 +2173,7 @@ class SpeakerPlugin:
             "type": "actuator",
             "multiInstance": False,
             "description": "Bumi speaker — plays the PCM audio of its connected input topic on the robot speaker, with volume control.",
-            "inputSchema": {
+            "inputSchema": {"x-resource": ["mouth"],
                 "type": "object",
                 "properties": {
                     "action": {
@@ -3101,7 +3158,7 @@ class VisionCapturePlugin:
         return {
             "name": CARD, "type": "actuator", "multiInstance": False,
             "description": "Capture a Bumi RGB photo or record a video (1–30 seconds) to persistent storage.",
-            "inputSchema": {"type": "object", "properties": {
+            "inputSchema": {"x-resource": ["camera"], "type": "object", "properties": {
                 "action": {"type": "string", "enum": ["start", "capture_photo", "record_video", "info", "stop"]},
                 "duration_s": {"type": "integer", "minimum": 1, "maximum": 30, "default": 5,
                                "description": "默认值为5秒（可填写1–30秒）"},

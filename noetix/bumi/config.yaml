@@ -2,6 +2,17 @@ mcp_port: 15704
 ros_namespace: ""   # 留空则自动使用 hostname
 
 plugins:
+  visual_call:
+    enabled: false
+    allow_static_raise: false
+    min_confirm_frames: 6
+    min_confirm_s: 0.8
+    cooldown_s: 8.0
+    stale_timeout_s: 0.75
+    # Ratios must be calibrated for this camera/view; null disables size gating.
+    bbox_height_ratio_min: null
+    bbox_height_ratio_max: null
+    image_height_px: 480
   state:
     enabled: true
   loco:
