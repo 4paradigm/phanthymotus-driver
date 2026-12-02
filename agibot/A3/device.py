@@ -3392,7 +3392,7 @@ class TtsPlugin:
       - stop_trace_id：StopTTSByTraceId 按 trace_id 打断。
 
     speak / play_media 为长时间动作（tianyi2.0 tts 同款）：声明 ACP 完成契约，
-    后台线程轮询 GetAudioStatus，收到 End / Stop / Error 后回报终态。
+    优先使用原厂 TTSStatus 话题，后台线程同时保留 GetAudioStatus 轮询。
     """
 
     ACTIONS = {
@@ -3404,6 +3404,7 @@ class TtsPlugin:
     }
 
     _POLL_INTERVAL_S = 1.0
+    _STATUS_TOPIC = "/interaction/tts_status/pb_3Aaimdk_2Eprotocol_2ETTSStatus"
 
     def __init__(self, nodes):
         self.nodes = nodes
@@ -3412,6 +3413,37 @@ class TtsPlugin:
         # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set on
         # _play_action_id / _play_trace_id must be atomic (MotionPlayPlugin 同款).
         self._play_lock = threading.Lock()
+        self._terminal_event = None
+        self._subscribe_playback_events()
+
+    def _subscribe_playback_events(self):
+        try:
+            from aimdk.protocol.interaction.tts_service_pb2 import TTSStatus
+            from google.protobuf.message import DecodeError
+            from ros2_plugin_proto.msg import RosMsgWrapper
+        except ImportError:
+            print("[TTS] playback events unavailable; using GetAudioStatus", flush=True)
+            return
+
+        from rclpy.qos import QoSProfile, QoSReliabilityPolicy
+
+        def on_status(msg):
+            try:
+                event = TTSStatus.FromString(self.nodes._wrapper_bytes(msg))
+            except (DecodeError, TypeError, ValueError) as exc:
+                print(f"[TTS] invalid playback event: {exc}", flush=True)
+                return
+            state = TTS_AIMDK_STATES.get(str(event.tts_status))
+            if state not in (TTS_AUDIO_DONE, TTS_AUDIO_STOPPED, TTS_AUDIO_ERROR):
+                return
+            with self._play_lock:
+                if (self._play_action_id is not None and event.trace_id == self._play_trace_id
+                        and self._terminal_event is None):
+                    self._terminal_event = state, event.tts_status, event.error_message
+
+        qos = QoSProfile(depth=10, reliability=QoSReliabilityPolicy.BEST_EFFORT)
+        self.nodes.robot.create_subscription(RosMsgWrapper, self._STATUS_TOPIC, on_status, qos)
+        print(f"[TTS] subscribed to playback events topic={self._STATUS_TOPIC}", flush=True)
 
     def get_tool(self):
         schema = action_schema(self.ACTIONS, {
@@ -3431,8 +3463,7 @@ class TtsPlugin:
                                   "timeout": TTS_COMPLETION_TIMEOUT_S}
         return tool("tts", "actuator", "语音播报：文本转语音/媒体文件播放/状态查询/按 id 打断"
                                       "（TTSService PlayTTS/PlayMediaFile/GetAudioStatus/StopTTSByTraceId RPC；"
-                                      "speak/play_media 为异步：返回 action_id，轮询 GetAudioStatus "
-                                      "播报完成后回报 ACP 完成事件）",
+                                      "speak/play_media 为异步：返回 action_id，播报结束后回报 ACP 完成事件）",
                     schema)
 
     def start(self):
@@ -3518,13 +3549,26 @@ class TtsPlugin:
             with self._play_lock:
                 if self._play_action_id != action_id:
                     return
-            try:
-                response = self.nodes.rpc.get_audio_status(trace_id)
-            except Exception as exc:  # noqa: BLE001
-                result["error"] = f"GetAudioStatus poll failed: {exc}"
+                terminal = self._terminal_event
+            poll_error = None
+            if terminal is None:
+                try:
+                    response = self.nodes.rpc.get_audio_status(trace_id)
+                except Exception as exc:
+                    poll_error = exc
+                with self._play_lock:
+                    if self._play_action_id != action_id:
+                        return
+                    terminal = self._terminal_event
+            if terminal is not None:
+                state, reported_state, error = terminal
+                result["completion_source"] = "tts_status_topic"
+            elif poll_error is not None:
+                result["error"] = f"GetAudioStatus poll failed: {poll_error}"
                 self._finish(action_id, "error", result)
                 return
-            state, reported_state, error = self._audio_state(response, trace_id)
+            else:
+                state, reported_state, error = self._audio_state(response, trace_id)
             if reported_state is not None:
                 result["last_status"] = reported_state
             if state == TTS_AUDIO_PLAYING:
@@ -3578,6 +3622,7 @@ class TtsPlugin:
         # 互相顶掉对方的 id。
         action_id = f"tts_{action}_{uuid4().hex[:8]}"
         self._play_action_id = action_id
+        self._terminal_event = None
         # 记住当前 trace_id：框架 stop 打断当前播报时要按它调用
         # StopTTSTraceId，而 stop 入参里并不会带 trace_id。
         self._play_trace_id = trace_id

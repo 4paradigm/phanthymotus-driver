@@ -1270,6 +1270,40 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual((action_id, status), (play["action_id"], "completed"))
         self.assertEqual(payload["completion_source"], "playing_then_not_in_queue")
 
+    def test_tts_completion_from_matching_ros_event_while_rpc_has_no_terminal_state(self):
+        class FakeTtsStatus:
+            @classmethod
+            def FromString(cls, payload):
+                trace_id, state = payload.decode().split(":")
+                return types.SimpleNamespace(trace_id=trace_id, tts_status=int(state), error_message="")
+
+        sdk = types.ModuleType("aimdk.protocol.interaction.tts_service_pb2")
+        sdk.TTSStatus = FakeTtsStatus
+        with patch.dict(sys.modules, {sdk.__name__: sdk}):
+            tts = device.TtsPlugin(self.nodes)
+        tts._POLL_INTERVAL_S = 0.01
+        callback = dict(self.nodes.robot.subscriptions)[tts._STATUS_TOPIC]
+        self.transport.responses["TTSService/PlayTTS"] = {"trace_id": "hdu-tts"}
+        settled = threading.Event()
+
+        def poll(trace_id):
+            callback(types.SimpleNamespace(data=b"unrelated:3"))
+            self.assertIsNone(tts._terminal_event)
+            callback(types.SimpleNamespace(data=b"hdu-tts:2"))
+            self.assertIsNone(tts._terminal_event)
+            callback(types.SimpleNamespace(data=b"hdu-tts:3"))
+            return {"tts_status": {"tts_status": "TTSStatusType_NOTInQue"}}
+
+        with patch.object(self.nodes.rpc, "get_audio_status", side_effect=poll), \
+             patch.object(device, "_acp_notify", side_effect=lambda *args: settled.set()) as notify:
+            play = tts.dispatch("speak", {"text": "你好"})
+            self.assertTrue(settled.wait(2), "no ACP completion")
+            callback(types.SimpleNamespace(data=b"hdu-tts:3"))
+            notify.assert_called_once()
+            action_id, status, payload, tool = notify.call_args.args
+        self.assertEqual((action_id, status, tool), (play["action_id"], "completed", "tts"))
+        self.assertEqual(payload["completion_source"], "tts_status_topic")
+
     def test_tts_play_media_error_state_reports_error(self):
         # state 3 (异常) must surface as an ACP error, not a completion.
         captured = []
