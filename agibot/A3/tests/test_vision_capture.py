@@ -1,8 +1,13 @@
 """A3 snapshot card: reads LatestFrameCache, writes JPEG, one result envelope."""
 
+import contextlib
 import importlib
+import json
 import os
+import queue
+import threading
 import time
+import urllib.request
 from types import SimpleNamespace
 
 import pytest
@@ -183,8 +188,12 @@ def test_info_reports_frame_and_last_capture(snapshot, latest_frames, tmp_path):
 def test_unknown_action_returns_none(snapshot, latest_frames, tmp_path):
     card, _, _ = make_card(snapshot, latest_frames, tmp_path)
     # MCP 层把 None 翻成 -32601 Unknown tool；卡内不要再造一个错误形状。
-    assert card.dispatch("record_video", {}) is None
+    assert card.dispatch("move_base", {}) is None
     assert card.dispatch("start", {}) is not None  # 生命周期动作保留
+    # 二期录像现在合法：同步返回 queued，不是 None。
+    rv = card.dispatch("record_video", {})
+    assert rv["ok"] is True
+    assert rv["state"] == "queued"
 
 
 def test_tool_contract(snapshot, latest_frames):
@@ -193,11 +202,11 @@ def test_tool_contract(snapshot, latest_frames):
     assert tool["name"] == "vision_capture"
     assert tool["type"] == "actuator"  # 与 go1/g1 的 vision_capture 分类一致
     actions = tool["inputSchema"]["properties"]["action"]["enum"]
-    assert actions == ["capture_photo", "list", "delete", "info"]
-    assert "record_video" not in actions  # 一期不含录像
+    assert actions == ["capture_photo", "list", "delete", "info", "record_video"]
+    assert "record_video" in actions  # 二期录像
     assert "position" not in tool["inputSchema"]["properties"]  # 一期单机位
-    # 拍照同步返回路径，不申报 x-completion（那是录像等长动作的 ACP 等待表）
-    assert "x-completion" not in tool["inputSchema"]
+    # 拍照同步返回路径，不申报 x-completion；录像走异步 ACP（x-completion）
+    assert "x-completion" in tool["inputSchema"]
 
 
 def test_channel_reply_path_follows_env(snapshot, latest_frames, tmp_path, monkeypatch):
@@ -210,3 +219,110 @@ def test_channel_reply_path_follows_env(snapshot, latest_frames, tmp_path, monke
     result = card.dispatch("capture_photo", {"image_name": "chan2"})
     # 未配置通道目录时回退 /work 默认值——路径仍是相对存档目录的结构
     assert result["channel_reply_path"].endswith(os.path.join("photos", "chan2.jpg"))
+
+
+def test_photo_name_alias_is_accepted(snapshot, latest_frames, tmp_path):
+    # 过渡期：用过 photo_name 的调用方（as2w 口径）不至于直接报错。
+    card, _, _ = make_card(snapshot, latest_frames, tmp_path)
+    assert card.dispatch("capture_photo", {"photo_name": "legacy"})["filename"] == "legacy.jpg"
+
+
+# -- 录像生命周期：编码换成桩，只验卡片的接线（单路、取消、一次终态） --
+
+class FakeAV:
+    """Stands in for av_recording; each call blocks until the test releases it."""
+
+    def __init__(self, outcome=None):
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.outcome = outcome or {"ok": True, "media_type": "video"}
+        self.seen = []
+
+    def record_av(self, plugin, active):
+        self.seen.append(dict(active))
+        self.entered.set()
+        while not self.release.wait(0.01):
+            if active["cancel_event"].is_set():
+                return {"ok": False, "code": "RECORD_CANCELLED", "message": "cancelled"}
+        return dict(self.outcome)
+
+
+@pytest.fixture
+def acp(monkeypatch):
+    """Capture ACP terminal events at the HTTP client, whoever sends them."""
+    sent = queue.Queue()
+
+    def capture(request, *args, **kwargs):
+        sent.put(json.loads(request.data))
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(urllib.request, "urlopen", capture)
+    return sent
+
+
+def test_recording_is_queued_then_reported_once(snapshot, latest_frames, tmp_path, monkeypatch, acp):
+    av = FakeAV()
+    monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
+    card, _, _ = make_card(snapshot, latest_frames, tmp_path)
+    queued = card.dispatch("record_video", {})
+    assert queued["ok"] is True and queued["state"] == "queued"
+    assert queued["requested_duration_s"] == snapshot.DEFAULT_RECORD_DURATION_S
+    assert queued["include_audio"] is True
+    assert av.entered.wait(3)
+    assert av.seen[0]["duration_s"] == snapshot.DEFAULT_RECORD_DURATION_S
+    av.release.set()
+    event = acp.get(timeout=3)
+    assert event["action_id"] == queued["action_id"]
+    assert event["status"] == "completed" and event["tool"] == "vision_capture"
+    assert acp.empty()
+
+
+def test_second_recording_is_refused_while_one_runs(snapshot, latest_frames, tmp_path, monkeypatch, acp):
+    av = FakeAV()
+    monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
+    card, _, _ = make_card(snapshot, latest_frames, tmp_path)
+    first = card.dispatch("record_video", {})
+    assert av.entered.wait(3)
+    busy = card.dispatch("record_video", {})
+    assert busy["code"] == "RECORD_IN_PROGRESS" and busy["action_id"] == first["action_id"]
+    av.release.set()
+    assert acp.get(timeout=3)["status"] == "completed"
+
+
+def test_stop_cancels_the_recording(snapshot, latest_frames, tmp_path, monkeypatch, acp):
+    av = FakeAV()
+    monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
+    card, _, _ = make_card(snapshot, latest_frames, tmp_path)
+    queued = card.dispatch("record_video", {})
+    assert av.entered.wait(3)
+    stopped = card.dispatch("stop", {})
+    assert stopped["ok"] is True and stopped["action_id"] == queued["action_id"]
+    event = acp.get(timeout=3)
+    assert event["status"] == "cancelled"
+    assert event["result"]["code"] == "RECORD_CANCELLED"
+    assert card.dispatch("stop", {}) == {"ok": True, "state": "idle"}
+
+
+def test_audio_option_is_validated(snapshot, latest_frames, tmp_path):
+    card, _, _ = make_card(snapshot, latest_frames, tmp_path)
+    assert card.dispatch("record_video", {"include_audio": False})["code"] == "AUDIO_REQUIRED"
+    assert card.dispatch("record_video", {"include_audio": "yes"})["code"] == "INVALID_AUDIO_OPTION"
+
+
+def test_missing_encoder_module_is_an_error_event(snapshot, latest_frames, tmp_path, monkeypatch, acp):
+    monkeypatch.setattr(snapshot, "import_av_recording", lambda: None)
+    card, _, _ = make_card(snapshot, latest_frames, tmp_path)
+    card.dispatch("record_video", {})
+    event = acp.get(timeout=3)
+    assert event["status"] == "error"
+    assert event["result"]["code"] == "AV_RECORD_FAILED"
+
+
+def test_record_av_callbacks_exist_on_the_plugin(snapshot, latest_frames, tmp_path):
+    # av_recording.record_av 回调这几个插件属性；改名会在真机录像时才炸。
+    card, _, _ = make_card(snapshot, latest_frames, tmp_path)
+    for name in ("_output_dir", "_camera_topic", "_audio_topic", "_executor",
+                 "_recording_lock", "_terminate_encoder", "_remove_partial"):
+        assert hasattr(card, name), name
+    assert card._camera_topic == "/agibot_a3/camera_chest_front_d457_rgb"
+    assert card._audio_topic == "/agibot_a3/mic/audio"
