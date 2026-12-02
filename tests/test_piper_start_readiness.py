@@ -65,6 +65,7 @@ def test_monitor_can_register_without_opening_any_bus():
 @pytest.mark.parametrize('frame,data,expected', [
     (JOINT_PAIRS[0], struct.pack('>ii', -1200, 480), (-1.2, 0.48)),
     (GRIPPER, struct.pack('>ihBB', 27001, 0, 0xC2, 0), (27.001, 2)),
+    (GRIPPER, struct.pack('>ihBB', -3100, 0, 0x40, 0), (-3.1, 0)),
     (ARM_STATUS, bytes.fromhex('01 03 01 00 01 00 00 10'), (3, 16)),
 ])
 def test_decodes_external_width_mode_feedback(frame, data, expected):
@@ -80,6 +81,7 @@ def test_decodes_external_width_mode_feedback(frame, data, expected):
 
 
 def test_reports_signed_offsets_partial_feedback_and_recovery(config):
+    config['left']['gripper_mm'] = -3.1
     monitor = Readiness(Settings.from_config(config))
     assert monitor.snapshot(10)['readiness'] == 'unavailable'
     feed_both(monitor, 10.05, joints=[0, 0, 1.2, 0, 0, 0], width=13)
@@ -88,6 +90,7 @@ def test_reports_signed_offsets_partial_feedback_and_recovery(config):
     assert status['readiness'] == 'not_ready'
     assert [(item['name'], item['deviation']) for item in status['blockers']] == [('J3', 1.2), ('gripper', -7)]
     assert status['arms']['left']['joints'][2]['actual'] == -10
+    assert status['arms']['left']['gripper']['actual'] == -3.1
 
     feed(monitor, 10.5, 'left')
     status = monitor.snapshot(10.51)

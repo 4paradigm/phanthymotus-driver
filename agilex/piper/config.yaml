@@ -50,7 +50,7 @@ ros:
 start_readiness:
   enabled: false
   profile: aloha-start-v1
-  # Bind each physical follower and choose the task's measured gripper opening before enabling.
+  # Bind each physical follower and use its signed SDK gripper stroke (mm) as the task target.
   left: {interface: null, joints_deg: [0, 0, 0, 0, 0, 0], gripper_mm: null}
   right: {interface: null, joints_deg: [0, 0, 0, 0, 0, 0], gripper_mm: null}
   joint_tolerance_deg: 0.5

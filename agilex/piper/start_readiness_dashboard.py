@@ -84,7 +84,7 @@ def render_dashboard(status):
                 ROW_LABELS[result],
             )):
                 text(value, x + offset, y, 0.43, color)
-        text('Joint angles in deg / Gripper opening in mm', x + 12, 368, 0.37, muted)
+        text('Joint angles in deg / Gripper stroke in mm', x + 12, 368, 0.37, muted)
 
     ok, encoded = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, 88])
     if not ok:

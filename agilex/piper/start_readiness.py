@@ -60,7 +60,7 @@ class Settings:
                 raise ValueError(f'{side}.joints_deg must contain six target angles')
             arms[side] = Target(interface, tuple(bounded(value, -180, 180, f'{side}.joints_deg')
                                                 for value in joints),
-                                bounded(arm.get('gripper_mm'), 0, 100, f'{side}.gripper_mm'))
+                                bounded(arm.get('gripper_mm'), -100, 100, f'{side}.gripper_mm'))
         if arms['left'].interface == arms['right'].interface:
             raise ValueError('left and right followers require distinct CAN interfaces')
         stale_ms = bounded(config.get('stale_ms', 350), 100, 2000, 'stale_ms')
