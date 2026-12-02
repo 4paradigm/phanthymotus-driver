@@ -365,6 +365,11 @@ class LightPlugin:
             return _failure(exc)
 
 
+def _sensor_ack(snapshot: dict, state: str) -> dict:
+    """Lifecycle acknowledgement is separate from measured data readiness."""
+    return {**snapshot, "data_state": snapshot["state"], "state": state}
+
+
 class CameraPlugin:
     """Publish the documented Cruzr Y1 head RGB stream as an Agent Core sensor."""
 
@@ -416,7 +421,7 @@ class CameraPlugin:
     def start(self):
         with self._lifecycle_lock:
             if self._running:
-                return self._state()
+                return _sensor_ack(self._state(), "running")
             self._ensure_ros()
             if self._thread is not None and self._thread.is_alive():
                 raise RuntimeError("previous_sensor_worker_still_stopping")
@@ -431,7 +436,7 @@ class CameraPlugin:
             self._thread = threading.Thread(target=self._capture_loop,
                                             name="cruzr-y1-camera-head", daemon=True)
             self._thread.start()
-            return self._state()
+            return _sensor_ack(self._state(), "running")
 
     def stop(self):
         with self._lifecycle_lock:
@@ -445,7 +450,7 @@ class CameraPlugin:
                 self._worker.call("camera.stop_streams", camera_id=self._camera_id, streams=[self._stream_id])
         except WorkerError as exc:
             self._last_error = str(exc)
-        return self._state()
+        return _sensor_ack(self._state(), "idle")
 
     def _capture_loop(self):
         interval = 1.0 / self._hz
@@ -647,7 +652,7 @@ class _JsonSensorPlugin:
     def start(self):
         with self._lock:
             if self._running:
-                return self._state()
+                return _sensor_ack(self._state(), "running")
             self._ensure_ros()
             if self._thread is not None and self._thread.is_alive():
                 raise RuntimeError("previous_sensor_worker_still_stopping")
@@ -658,7 +663,7 @@ class _JsonSensorPlugin:
             self._thread = threading.Thread(target=self._poll_loop,
                                             name=f"cruzr-y1-{self.PREFIX}", daemon=True)
             self._thread.start()
-            return self._state()
+            return _sensor_ack(self._state(), "running")
 
     def stop(self):
         with self._lock:
@@ -667,7 +672,7 @@ class _JsonSensorPlugin:
             thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
-        return self._state()
+        return _sensor_ack(self._state(), "idle")
 
     def _poll_loop(self):
         interval = 1.0 / self._hz
@@ -849,7 +854,7 @@ class LidarSensorPlugin:
     def start(self):
         with self._lock:
             if self._running:
-                return self._state()
+                return _sensor_ack(self._state(), "running")
             self._ensure_ros()
             if self._thread is not None and self._thread.is_alive():
                 raise RuntimeError("previous_sensor_worker_still_stopping")
@@ -861,7 +866,7 @@ class LidarSensorPlugin:
             self._thread = threading.Thread(target=self._poll_loop,
                                             name="cruzr-y1-lidar", daemon=True)
             self._thread.start()
-            return self._state()
+            return _sensor_ack(self._state(), "running")
 
     def stop(self):
         with self._lock:
@@ -874,7 +879,7 @@ class LidarSensorPlugin:
             self._worker.call("lidar.stop")
         except WorkerError as exc:
             self._last_error = str(exc)
-        return self._state()
+        return _sensor_ack(self._state(), "idle")
 
     def _poll_loop(self):
         interval = 1.0 / self._hz

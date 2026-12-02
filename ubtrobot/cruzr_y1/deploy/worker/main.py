@@ -266,7 +266,8 @@ class RosaBackend:
                         self._camera_open[camera_id] = False
                     raise
             return {"accepted": True, "camera_id": camera_id,
-                    "streams": sorted(self._camera_streams[camera_id])}
+                    "streams": list(streams),
+                    "active_streams": sorted(self._camera_streams[camera_id])}
         if method == "camera.stop":
             camera_id = params.get("camera_id", "camera-head-rgbd")
             camera = self._camera_for(camera_id)

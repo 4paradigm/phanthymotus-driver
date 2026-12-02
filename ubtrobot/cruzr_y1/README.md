@@ -26,6 +26,8 @@
 
 所有传感器支持 `start`、`stop`、`info`。以上是共享语义的对齐，不宣称 Y1 支持 G1 的步态、预置手势、遥操控制权交接或其他硬件专有动作。
 
+传感器 start/stop 分别确认生命周期 running/idle；data_state 和 info 的动态 state 保留 loading、stale、error 等真实采集状态。运行确认不表示已有有效样本。相机启动 RPC 的 streams 只返回本次请求解析出的流，active_streams 单独列出整台设备已启用的流，卡片只采集和关闭自己请求的流，与 RGB/深度启动顺序无关。
+
 ## 动作完成与冲突处理
 
 - `loco.move` 持续刷新底盘看门狗，到时或取消后发 stop，看到 `moving=false` 才完成 ACP。速度 admission cap 默认 0.1 m/s、0.2 rad/s；看门狗默认 100 ms。

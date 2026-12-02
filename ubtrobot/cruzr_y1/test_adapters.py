@@ -496,3 +496,71 @@ class LocoLifecycleTests(unittest.TestCase):
         self.assertEqual({'state': 'idle'}, card.stop())
         self.assertEqual([], worker.calls)
         self.assertEqual('cruzr_nav_owned', gate.owner)
+
+class SensorLifecycleTests(unittest.TestCase):
+    def test_start_ack_is_running_while_info_preserves_loading_or_error(self):
+        from device import ImuSensorPlugin, LidarSensorPlugin
+        worker = MappingWorker({'camera.start': {'streams': ['rgb-native']}})
+        cards = [CameraPlugin({}, 'test', worker, None),
+                 DepthCameraPlugin({}, 'test', worker, None),
+                 ImuSensorPlugin({}, 'test', worker, None),
+                 JointsSensorPlugin({}, 'test', worker, None),
+                 EstopSensorPlugin({}, 'test', worker, None),
+                 LidarSensorPlugin({}, 'test', worker, None)]
+        for card in cards:
+            with self.subTest(card=type(card).__name__):
+                with patch.object(card, '_ensure_ros'), patch('device.threading.Thread') as thread:
+                    thread.return_value.is_alive.return_value = False
+                    out = card.dispatch('start', {})
+                    self.assertEqual('running', out['state'])
+                    self.assertEqual('loading', out['data_state'])
+                    self.assertEqual('loading', card.dispatch('info', {})['state'])
+                    self.assertEqual('running', card.dispatch('start', {})['state'])
+                    card._last_error = 'sensor disconnected'
+                    self.assertEqual('error', card.dispatch('info', {})['state'])
+                    stopped = card.dispatch('stop', {})
+                    self.assertEqual('idle', stopped['state'])
+                    self.assertEqual('error', stopped['data_state'])
+                    self.assertEqual('sensor disconnected', stopped['message'])
+
+
+class CameraStreamOwnershipTests(unittest.IsolatedAsyncioTestCase):
+    async def test_depth_first_rgb_second_owns_only_requested_stream(self):
+        class Camera:
+            async def open(self): return success()
+            async def set_stream_profile(self, profile): return success()
+            async def start_streams(self, streams): return success()
+            async def stop_streams(self, streams): return success()
+            async def close(self): return success()
+            async def list_supported_stream_profiles(self):
+                return success([Obj(stream_id='a-depth', width=640, height=480,
+                                    encoding='16UC1', frame_rate=5)])
+        backend = WorkerAdapterTests.backend(self)
+        backend._camera_entities['head'] = Camera()
+        replies = []
+        class Worker:
+            def call(self, method, **params):
+                return replies.pop(0)
+        worker = Worker()
+        depth = DepthCameraPlugin({'camera_id': 'head', 'depth_stream_id': 'a-depth'}, 'test', worker, None)
+        rgb = CameraPlugin({'camera_id': 'head', 'stream_id': 'z-rgb'}, 'test', worker, None)
+        for card in (depth, rgb):
+            response = await backend.dispatch('camera.start', {
+                'camera_id': 'head', 'streams': [card._stream_id], 'stream_type': card._stream_type})
+            replies.append(response)
+            with patch.object(card, '_ensure_ros'), patch('device.threading.Thread'):
+                card.start()
+        self.assertEqual('a-depth', depth._stream_id)
+        self.assertEqual('z-rgb', rgb._stream_id)
+        self.assertEqual({'a-depth', 'z-rgb'}, backend._camera_streams['head'])
+        # Stop RGB through the card, feeding the actual request into the worker.
+        calls = []
+        def stop_call(method, **params):
+            calls.append((method, params))
+            return {}
+        with patch.object(worker, 'call', side_effect=stop_call):
+            rgb.stop()
+        self.assertEqual(['z-rgb'], calls[0][1]['streams'])
+        await backend.dispatch(calls[0][0], calls[0][1])
+        self.assertEqual({'a-depth'}, backend._camera_streams['head'])
+        self.assertTrue(backend._camera_open['head'])
