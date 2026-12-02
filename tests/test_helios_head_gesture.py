@@ -105,6 +105,9 @@ def test_head_gesture_rejects_unconfirmed_motion_before_creating_worker(monkeypa
 def test_head_gesture_defaults_to_local_control_and_honors_saved_disable(monkeypatch):
     monkeypatch.delenv("HELIOS_HEAD_CONTROL_URL", raising=False)
     driver = HeliosHead({})
+    # Core strips sensitive config values when exporting a solution.
+    field = driver.get_tool()["configSchema"]["properties"]["head_control"]
+    assert not field.get("x-sensitive")
     bundle = DriverBundle([driver])
     worker = Mock()
     monkeypatch.setattr(head.threading, "Thread", worker)

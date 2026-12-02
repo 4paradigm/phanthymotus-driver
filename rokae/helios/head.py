@@ -329,7 +329,7 @@ class HeliosHead:
                 "type": "object",
                 "properties": {
                     "head_control": {
-                        "type": "string", "scope": "shared", "x-sensitive": True,
+                        "type": "string", "scope": "shared",
                         "title": "Head Control",
                         "default": "enabled",
                         "oneOf": [{"const": "disabled", "title": "Disabled"},
