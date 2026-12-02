@@ -20,11 +20,13 @@ from domain_bridge import CoreAudioSubscriber
 AUDIO_FORMAT = "audio/pcm-16k"
 SUPPORTED_AUDIO_FORMATS = {AUDIO_FORMAT, "pcm_16k_16bit_mono"}
 AUDIO_MESSAGE_TYPE = "audio_msgs/msg/AudioChunk"
-DEFAULT_CAPTURE_DEVICE = "plughw:CARD=rockchipes8388,DEV=0"
+DEFAULT_CAPTURE_DEVICE = "plughw:CARD=Speaker,DEV=0"
 DEFAULT_PLAYBACK_DEVICE = "plughw:CARD=rockchipes8388,DEV=0"
-FRAME_BYTES = 1024  # 32 ms of mono PCM S16_LE at 16 kHz.
+FRAME_SAMPLES = 512  # 32 ms of mono PCM S16_LE at 16 kHz.
+FRAME_BYTES = FRAME_SAMPLES * 2
 FRAME_DURATION_NS = FRAME_BYTES * 1_000_000_000 // (16_000 * 2)
-CAPTURE_CHANNELS = 2
+CAPTURE_CHANNELS = 6
+DEFAULT_CAPTURE_CHANNEL = 2  # 0-based CH3: lowest fan noise and highest speech SNR on NationalChip array.
 CAPTURE_FRAME_BYTES = FRAME_BYTES * CAPTURE_CHANNELS
 MAX_AUDIO_FRAME_BYTES = 256 * 1024
 AUDIO_EOF_MAGIC = b"\x01\x00\xff\xff\x01\x00\xff\xff"
@@ -37,14 +39,21 @@ def _pcm_card(device):
     return device if device == "default" or device.startswith(("plughw:", "hw:", "sysdefault:")) else f"plughw:{device}"
 
 
-def _capture_command(device):
+def _is_speaker_array_device(device):
+    text = str(device or "")
+    return "CARD=Speaker" in text
+
+
+def _capture_command(device, channels=CAPTURE_CHANNELS):
     return ["arecord", "-q", "-D", _pcm_card(device), "-t", "raw",
-            "-f", "S16_LE", "-r", "16000", "-c", str(CAPTURE_CHANNELS)]
+            "-f", "S16_LE", "-r", "16000", "-c", str(int(channels))]
 
 
-def _right_channel_pcm(payload):
-    stereo = struct.unpack("<1024h", payload)
-    return struct.pack("<512h", *stereo[1::2])
+def _extract_mono_pcm(payload, channels=CAPTURE_CHANNELS, channel=DEFAULT_CAPTURE_CHANNEL):
+    if channels == 1:
+        return payload
+    interleaved = struct.unpack(f"<{FRAME_SAMPLES * channels}h", payload)
+    return struct.pack(f"<{FRAME_SAMPLES}h", *interleaved[channel::channels])
 
 
 def _playback_command(device):
@@ -52,25 +61,23 @@ def _playback_command(device):
             "-f", "S16_LE", "-r", "16000", "-c", "1"]
 
 
-def _capture_launch_command(device):
-    route = (
-        "set -e; "
-        "amixer -c 0 cset name='Left Line Mux' MicL >/dev/null; "
-        "amixer -c 0 cset name='Right Line Mux' MicR >/dev/null; "
-        "amixer -c 0 cset name='Left PGA Mux' DifferentialL >/dev/null; "
-        "amixer -c 0 cset name='Right PGA Mux' DifferentialR >/dev/null; "
-        "amixer -c 0 cset name='Main Mic Switch' on >/dev/null; "
-        "amixer -c 0 cset name='Left Channel Capture Volume' 4 >/dev/null; "
-        "amixer -c 0 cset name='Right Channel Capture Volume' 4 >/dev/null; "
-        "gate=$(amixer -c 0 cget name='ALC Capture NG Switch' | "
-        "sed -n 's/.*: values=//p'); "
-        "case \"$gate\" in "
-        "on) amixer -c 0 cset name='ALC Capture NG Switch' off >/dev/null ;; "
-        "off) : ;; "
-        "*) echo 'cannot determine ALC noise-gate state' >&2; exit 1 ;; "
-        "esac; exec "
-    )
-    return ["sh", "-lc", route + shlex.join(_capture_command(device))]
+def _capture_launch_command(device, channels=CAPTURE_CHANNELS):
+    cmd = _capture_command(device, channels=channels)
+    if _is_speaker_array_device(device):
+        setup = "amixer -c Speaker cset name='Mic Capture Switch' on >/dev/null 2>&1 || true; exec "
+        return ["sh", "-lc", setup + shlex.join(cmd)]
+    return cmd
+
+
+def _format_capture_error(device, details, returncode):
+    message = (details or "").strip() or f"arecord exited with {returncode}"
+    if _is_speaker_array_device(device) and "device or resource busy" in message.lower():
+        return (
+            f"{message} (AOS audio_node.service may be holding CARD=Speaker; "
+            "set audio_node.service autostart: false in "
+            "/var/opt/robot/conf/nodectl/nodectl_CD1.yaml and reboot the robot)"
+        )
+    return message
 
 
 def _is_local_address(address):
@@ -82,8 +89,8 @@ def _is_local_address(address):
         return address in {"127.0.0.1", "0.0.0.0"}
 
 
-def _audio_launch(program, device, mode, host, user, password):
-    command = (_capture_launch_command(device) if program == "arecord"
+def _audio_launch(program, device, mode, host, user, password, *, capture_channels=CAPTURE_CHANNELS):
+    command = (_capture_launch_command(device, channels=capture_channels) if program == "arecord"
                else _playback_command(device))
     if mode == "local":
         return command, None
@@ -104,6 +111,30 @@ def _audio_launch(program, device, mode, host, user, password):
         env["SSHPASS"] = password
         return ["sshpass", "-e", *ssh], env
     return ["ssh", "-o", "BatchMode=yes", *ssh[1:]], None
+
+
+def _capture_channel_layout(config, capture_device):
+    audio = config.get("audio", {})
+    raw_channels = os.environ.get("S10_AUDIO_CAPTURE_CHANNELS")
+    if raw_channels in (None, ""):
+        raw_channels = audio.get("capture_channels")
+    if raw_channels in (None, ""):
+        channels = CAPTURE_CHANNELS if _is_speaker_array_device(capture_device) else 1
+    else:
+        channels = int(raw_channels)
+    if channels < 1 or channels > 16:
+        raise ValueError("S10_AUDIO_CAPTURE_CHANNELS must be between 1 and 16")
+
+    raw_channel = os.environ.get("S10_AUDIO_CAPTURE_CHANNEL")
+    if raw_channel in (None, ""):
+        raw_channel = audio.get("capture_channel")
+    if raw_channel in (None, ""):
+        channel = DEFAULT_CAPTURE_CHANNEL if channels > DEFAULT_CAPTURE_CHANNEL else 0
+    else:
+        channel = int(raw_channel)
+    if channel < 0 or channel >= channels:
+        raise ValueError(f"S10_AUDIO_CAPTURE_CHANNEL must be between 0 and {channels - 1}")
+    return channels, channel
 
 
 def _audio_transport(config):
@@ -148,6 +179,8 @@ class S10MicPlugin:
         self.topic = f"/{namespace}/mic/audio" if namespace else "/mic/audio"
         (self.mode, self.host, self.user, self.password,
          self.device, _) = _audio_transport(config)
+        self.capture_channels, self.capture_channel = _capture_channel_layout(config, self.device)
+        self._capture_frame_bytes = FRAME_BYTES * self.capture_channels
         self._publisher = None
         self._process = None
         self._reader = None
@@ -178,7 +211,8 @@ class S10MicPlugin:
             print(f"[s10-mic] capture not started: {result.get('error')}", flush=True)
         else:
             print(f"[s10-mic] capture running mode={self.mode} host={self.host} "
-                  f"device={self.device} topic={self.topic}", flush=True)
+                  f"device={self.device} channels={self.capture_channels} "
+                  f"channel={self.capture_channel} topic={self.topic}", flush=True)
 
     def stop(self):
         self._stop_capture()
@@ -199,7 +233,8 @@ class S10MicPlugin:
             self._bridge_dropped_at_start = self._bridge_drop_count()
             try:
                 command, env = _audio_launch("arecord", self.device, self.mode,
-                                             self.host, self.user, self.password)
+                                             self.host, self.user, self.password,
+                                             capture_channels=self.capture_channels)
                 self._process = subprocess.Popen(command, stdout=subprocess.PIPE,
                                                  stderr=subprocess.PIPE, bufsize=0, env=env)
             except (OSError, RuntimeError) as exc:
@@ -207,7 +242,8 @@ class S10MicPlugin:
                 return {"state": "error", "error": self._last_error}
             if self._process.poll() is not None:
                 error = self._process.stderr.read(2048).decode(errors="replace")
-                self._last_error = error or f"arecord exited with {self._process.returncode}"
+                self._last_error = _format_capture_error(
+                    self.device, error, self._process.returncode)
                 self._process = None
                 return {"state": "error", "error": self._last_error}
             self._stop.clear()
@@ -234,21 +270,29 @@ class S10MicPlugin:
 
         process = self._process
         buffer = bytearray()
+        frame_bytes = self._capture_frame_bytes
         try:
             while not self._stop.is_set() and process is not None:
-                chunk = process.stdout.read(CAPTURE_FRAME_BYTES)
+                chunk = process.stdout.read(frame_bytes)
                 if not chunk:
+                    if self._stop.is_set():
+                        break
                     if process.poll() is not None:
                         details = process.stderr.read(2048).decode(errors="replace")
-                        self._last_error = details or f"arecord exited with {process.returncode}"
+                        self._last_error = _format_capture_error(
+                            self.device, details, process.returncode)
                         break
                     time.sleep(0.005)
                     continue
                 buffer.extend(chunk)
-                while len(buffer) >= CAPTURE_FRAME_BYTES:
-                    payload = _right_channel_pcm(bytes(buffer[:CAPTURE_FRAME_BYTES]))
-                    del buffer[:CAPTURE_FRAME_BYTES]
-                    samples = struct.unpack("<512h", payload)
+                while len(buffer) >= frame_bytes:
+                    payload = _extract_mono_pcm(
+                        bytes(buffer[:frame_bytes]),
+                        channels=self.capture_channels,
+                        channel=self.capture_channel,
+                    )
+                    del buffer[:frame_bytes]
+                    samples = struct.unpack(f"<{FRAME_SAMPLES}h", payload)
                     peak = max(abs(sample) for sample in samples)
                     sample_squares = sum(sample * sample for sample in samples)
                     nonzero_samples = sum(sample != 0 for sample in samples)
@@ -320,6 +364,9 @@ class S10MicPlugin:
                       "pcm_nonzero_ratio_window": round(window_nonzero, 4),
                       "pcm_window_ms": len(window) * FRAME_DURATION_NS // 1_000_000,
                       "capture_timestamp_trusted": False,
+                      "capture_device": self.device,
+                      "capture_channels": self.capture_channels,
+                      "capture_channel": self.capture_channel,
                       "topic_out": self.get_tool()["topic_out"], "mode": self.mode,
                       "audio_host": self.host if self.mode == "ssh" else None}
             if self._last_error:

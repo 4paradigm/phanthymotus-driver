@@ -47,25 +47,66 @@ def test_audio_device_names_and_pcm_commands(monkeypatch):
     assert audio._pcm_card("default") == "default"
     assert audio._pcm_card("1,0") == "plughw:1,0"
     assert audio._pcm_card("hw:1,0") == "hw:1,0"
-    assert audio._capture_command("default") == [
-        "arecord", "-q", "-D", "default", "-t", "raw", "-f", "S16_LE",
-        "-r", "16000", "-c", "2",
+    assert audio._capture_command("plughw:CARD=Speaker,DEV=0") == [
+        "arecord", "-q", "-D", "plughw:CARD=Speaker,DEV=0", "-t", "raw", "-f", "S16_LE",
+        "-r", "16000", "-c", "6",
     ]
-    interleaved = [sample for pair in zip([100] * 512, [-20] * 512) for sample in pair]
-    assert audio._right_channel_pcm(audio.struct.pack("<1024h", *interleaved)) == audio.struct.pack(
-        "<512h", *([-20] * 512))
-    capture_setup = audio._capture_launch_command("default")
+    assert audio._capture_command("default", channels=1) == [
+        "arecord", "-q", "-D", "default", "-t", "raw", "-f", "S16_LE",
+        "-r", "16000", "-c", "1",
+    ]
+    interleaved = [
+        sample
+        for _ in range(512)
+        for sample in (100, 200, -35, -35, 1, 2)
+    ]
+    assert audio._extract_mono_pcm(audio.struct.pack("<3072h", *interleaved)) == audio.struct.pack(
+        "<512h", *([-35] * 512))
+    mono_payload = audio.struct.pack("<512h", *([42] * 512))
+    assert audio._extract_mono_pcm(mono_payload, channels=1, channel=0) == mono_payload
+
+    capture_setup = audio._capture_launch_command("plughw:CARD=Speaker,DEV=0")
     assert capture_setup[:2] == ["sh", "-lc"]
-    assert "Left Line Mux' MicL" in capture_setup[2]
-    assert "Right Line Mux' MicR" in capture_setup[2]
-    assert "Left PGA Mux' DifferentialL" in capture_setup[2]
-    assert "Left Channel Capture Volume' 4" in capture_setup[2]
-    assert "Right Channel Capture Volume' 4" in capture_setup[2]
-    assert "case \"$gate\" in" in capture_setup[2]
-    assert "off) : ;;" in capture_setup[2]
-    assert "ALC Capture NG Switch' off" in capture_setup[2]
-    assert "arecord -q" in capture_setup[2]
+    assert "amixer -c Speaker cset name='Mic Capture Switch' on" in capture_setup[2]
+    assert "amixer -c 0" not in capture_setup[2]
+    assert "arecord -q -D plughw:CARD=Speaker,DEV=0" in capture_setup[2]
+    assert "-c 6" in capture_setup[2]
+
+    custom_setup = audio._capture_launch_command("plughw:CARD=USB,DEV=0", channels=1)
+    assert custom_setup == [
+        "arecord", "-q", "-D", "plughw:CARD=USB,DEV=0", "-t", "raw", "-f", "S16_LE",
+        "-r", "16000", "-c", "1",
+    ]
+
+    busy_hint = audio._format_capture_error(
+        "plughw:CARD=Speaker,DEV=0",
+        "arecord: main:834: audio open error: Device or resource busy\n",
+        1,
+    )
+    assert "Device or resource busy" in busy_hint
+    assert "audio_node.service" in busy_hint
+    assert "nodectl_CD1.yaml" in busy_hint
     assert audio._playback_command("default")[0:4] == ["aplay", "-q", "-D", "default"]
+
+
+def test_capture_channel_layout_defaults_and_overrides(monkeypatch):
+    audio = _load_audio(monkeypatch)
+    monkeypatch.delenv("S10_AUDIO_CAPTURE_CHANNELS", raising=False)
+    monkeypatch.delenv("S10_AUDIO_CAPTURE_CHANNEL", raising=False)
+    assert audio._capture_channel_layout({}, "plughw:CARD=Speaker,DEV=0") == (6, 2)
+    assert audio._capture_channel_layout({}, "plughw:CARD=USB,DEV=0") == (1, 0)
+
+    monkeypatch.setenv("S10_AUDIO_CAPTURE_CHANNELS", "6")
+    monkeypatch.setenv("S10_AUDIO_CAPTURE_CHANNEL", "0")
+    assert audio._capture_channel_layout({}, "plughw:CARD=Speaker,DEV=0") == (6, 0)
+
+    monkeypatch.setenv("S10_AUDIO_CAPTURE_CHANNEL", "6")
+    try:
+        audio._capture_channel_layout({}, "plughw:CARD=Speaker,DEV=0")
+    except ValueError as exc:
+        assert "S10_AUDIO_CAPTURE_CHANNEL" in str(exc)
+    else:
+        raise AssertionError("expected ValueError for out-of-range capture channel")
 
 
 def test_mic_capture_uses_bounded_latest_only_queue_and_reports_drops(monkeypatch):
@@ -99,7 +140,7 @@ def test_mic_capture_uses_bounded_latest_only_queue_and_reports_drops(monkeypatc
     monkeypatch.setattr(audio.shutil, "which", lambda _name: "/usr/bin/arecord")
     monkeypatch.setattr(audio.subprocess, "Popen", lambda *_args, **_kwargs: Process())
     monkeypatch.setattr(audio.threading, "Thread", WorkerThread)
-    monkeypatch.setattr(audio, "_audio_launch", lambda *_args: (["arecord"], None))
+    monkeypatch.setattr(audio, "_audio_launch", lambda *_args, **_kwargs: (["arecord"], None))
 
     plugin = audio.S10MicPlugin({"audio": {}}, "s10_pro", nodes=SimpleNamespace(bridge=Bridge()))
     plugin.mode = "local"
@@ -111,6 +152,9 @@ def test_mic_capture_uses_bounded_latest_only_queue_and_reports_drops(monkeypatc
     status = plugin.dispatch("info", {})
     assert status["frames_dropped"] == 3
     assert status["capture_timestamp_trusted"] is False
+    assert status["capture_device"] == "plughw:CARD=Speaker,DEV=0"
+    assert status["capture_channels"] == 6
+    assert status["capture_channel"] == 2
     assert status["pcm_peak"] == 0
     assert status["pcm_rms"] == 0.0
     assert status["pcm_window_ms"] == 0
@@ -130,10 +174,12 @@ def test_mic_capture_stamps_frames_from_pipe_arrival(monkeypatch):
 
     class Stdout:
         def __init__(self):
-            left = [100] * 512
-            right = [1] * 512
-            interleaved = [sample for pair in zip(left, right) for sample in pair]
-            self.chunks = [audio.struct.pack("<1024h", *interleaved), b""]
+            interleaved = [
+                sample
+                for _ in range(512)
+                for sample in (100, 200, 7, 7, 0, 0)
+            ]
+            self.chunks = [audio.struct.pack("<3072h", *interleaved), b""]
 
         def read(self, _size):
             return self.chunks.pop(0)
@@ -160,12 +206,12 @@ def test_mic_capture_stamps_frames_from_pipe_arrival(monkeypatch):
     assert len(published) == 1
     assert published[0].format == audio.AUDIO_FORMAT
     assert len(published[0].data) == 1024
-    assert plugin._pcm_peak == 1
-    assert plugin._pcm_rms == 1.0
+    assert plugin._pcm_peak == 7
+    assert plugin._pcm_rms == 7.0
     assert plugin._pcm_nonzero_ratio == 1.0
     info = plugin.dispatch("info", {})
-    assert info["pcm_peak_window"] == 1
-    assert info["pcm_rms_window"] == 1.0
+    assert info["pcm_peak_window"] == 7
+    assert info["pcm_rms_window"] == 7.0
     assert info["pcm_nonzero_ratio_window"] == 1.0
     assert info["pcm_window_ms"] == 32
     stamp = published[0].header.stamp
