@@ -1566,6 +1566,19 @@ class RpcDispatchTests(unittest.TestCase):
         for hook in ("on_interrupt_motion", "on_interrupt_all"):
             self.assertEqual(schema["x-hooks"][hook], {"action": "stop_move"})
 
+    def test_loco_move_ranges_are_visible_in_canvas_field_help(self):
+        schema = find_plugin(self.plugins, "loco").get_tool()["inputSchema"]
+        expected = {
+            "axis_x": "[-0.3, 0.6] m/s",
+            "axis_y": "[-0.3, 0.3] m/s",
+            "yaw_z": "原地相对转角 [-180, 180]°，平移时角速度 [-45, 45]°/s",
+            "duration": "(0, 60] s",
+        }
+        self.assertEqual(set(expected), set(schema["x-action-params"]["move"]["params"]))
+        for name, range_text in expected.items():
+            with self.subTest(name=name):
+                self.assertTrue(schema["properties"][name]["description"].startswith(range_text))
+
     def test_loco_rejects_removed_walk_action(self):
         bundle = DriverBundle(self.plugins)
         with self.assertRaisesRegex(ValueError, "unknown action"):

@@ -2934,13 +2934,16 @@ class LocoPlugin:
              "status": ([], "查询当前行走任务、目标速度与实际下发速度")},
             {
                 "axis_x": {"title": "axis X", "type": "number", "default": 0.0, "minimum": lim["forward"][0],
-                           "maximum": lim["forward"][1], "description": "沿机身 X 轴的速度（m/s），正值前进，负值后退"},
+                           "maximum": lim["forward"][1],
+                           "description": f"[{lim['forward'][0]:g}, {lim['forward'][1]:g}] m/s，正值前进，负值后退。"},
                 "axis_y": {"title": "axis Y", "type": "number", "default": 0.0, "minimum": lim["lateral"][0],
-                           "maximum": lim["lateral"][1], "description": "沿机身 Y 轴的速度（m/s），正值左移，负值右移"},
+                           "maximum": lim["lateral"][1],
+                           "description": f"[{lim['lateral'][0]:g}, {lim['lateral'][1]:g}] m/s，正值左移，负值右移。"},
                 "yaw_z": {"title": "Yaw（绕 Z 轴）", "type": "number", "default": 0.0, "minimum": -180, "maximum": 180,
-                           "description": "绕机身 Z 轴转向，正值左转。原地时为相对转角（±180°），有平移时为角速度（±45°/s）"},
+                           "description": (f"原地相对转角 [-180, 180]°，平移时角速度 "
+                                           f"[{lim['angular'][0]:g}, {lim['angular'][1]:g}]°/s。正值左转，负值右转。")},
                 "duration": {"type": "number", "exclusiveMinimum": 0, "maximum": self.MAX_DURATION_S,
-                             "description": "有平移时必填，单位秒；原地转角由里程计控制，可省略"},
+                             "description": f"(0, {self.MAX_DURATION_S:g}] s，平移必填，原地转角可省略。"},
             },
         )
         schema["x-resource"] = ["base", "leg"]
