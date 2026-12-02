@@ -248,6 +248,11 @@ native depth frame without RGB alignment. The optical frame ID identifies the
 camera and channel. Timestamps use the publication clock. Check `fresh` and
 `frames_published` to verify that the preview is receiving new images.
 
+`camera_info.id` identifies the USB serial and channel. If an existing ActuCore
+`camera_map` still uses an old ID such as `intel/realsense/rgb`, replace that
+entry’s `camera_id` with the exact ID from the camera instance’s `info`. Keep
+`role` and `cam_key` unchanged.
+
 ## Verification
 
 ```bash
