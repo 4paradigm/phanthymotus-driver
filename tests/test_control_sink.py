@@ -1245,3 +1245,49 @@ def test_a_non_boolean_advisory_is_refused():
     raw["groups"][1]["advisory"] = "false"
     with pytest.raises(DescriptorError, match="advisory"):
         parse_descriptor(raw)
+
+
+def sync_descriptor(**overrides):
+    raw = descriptor_dict(sync_chunk=dict(schema="motus.sync_chunk/1", ready_topic="/arm/ready",
+        receipt_topic="/arm/receipt", max_infer_wait_ms=500, max_state_drift=[0.03, 0.04],
+        max_exec_steps=3, chunk_deadline_ms=400))
+    raw["limits"]["max_velocity"] = [10.0, 10.0]
+    raw["rate"]["max_obs_age_ms"] = 300
+    raw["sync_chunk"].update(overrides)
+    return raw
+
+
+def test_sync_descriptor_is_an_explicit_joint_only_opt_in():
+    assert parse_descriptor(descriptor_dict()).sync_chunk is None
+    d = parse_descriptor(sync_descriptor())
+    assert d.sync_chunk.max_state_drift == (0.03, 0.04)
+    assert d.sync_chunk.chunk_deadline_ms < d.sync_chunk.max_infer_wait_ms  # independent budgets
+    assert d.max_obs_age_ms == 300
+
+
+@pytest.mark.parametrize("patch", [
+    {"schema": "motus.sync_chunk/2"}, {"max_infer_wait_ms": True}, {"max_exec_steps": 0},
+    {"chunk_deadline_ms": 2.5}, {"max_state_drift": [True, 0]}, {"max_state_drift": [0, float("nan")]},
+    {"max_state_drift": [0, -0.1]}, {"max_state_drift": [0]}, {"extra": 1},
+    {"ready_topic": "arm/ready"}, {"ready_topic": "/arm//ready"}, {"ready_topic": "/arm/1ready"},
+    {"ready_topic": "/arm/ready/"}, {"ready_topic": "/arm/receipt"}, {"ready_topic": "/arm/{ns}"},
+])
+def test_sync_descriptor_rejects_invalid_wire_options(patch):
+    with pytest.raises(DescriptorError, match="sync_chunk"):
+        parse_descriptor(sync_descriptor(**patch))
+
+
+def test_sync_descriptor_rejects_motion_without_physical_guards():
+    for change in ({"mode": "joint_velocity"}, {"joint_names": ["x", "x"]},
+                   {"groups": [dict(name="all", offset=0, count=2, advisory=True)]},
+                   {"groups": [dict(name="all", offset=0, count=2, mode="joint_torque")]},
+                   {"rate": {"watchdog_ms": 0.9}}):
+        with pytest.raises(DescriptorError, match="sync_chunk"):
+            parse_descriptor(sync_descriptor() | change)
+    for required in ("max_velocity", "max_delta_per_step"):
+        raw = sync_descriptor()
+        del raw["limits"][required]
+        with pytest.raises(DescriptorError, match="sync_chunk"):
+            parse_descriptor(raw)
+    with pytest.raises(ValueError, match="hold callback"):
+        ControlSink(sync_descriptor(), Recorder())

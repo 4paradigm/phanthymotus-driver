@@ -2035,13 +2035,50 @@ generously and the protection is gone while still appearing to be there. Announc
 the resume on the activity stream, and never treat a held robot as safe to
 approach.
 
+### Optional synchronous chunk execution
+
+Only a driver with a trusted physical feedback bridge may advertise
+`control_interface.sync_chunk`. The extension is `motus.sync_chunk/1`: declare
+distinct absolute `ready_topic` and `receipt_topic`, positive `max_infer_wait_ms`,
+`max_exec_steps` and `chunk_deadline_ms`, and finite nonnegative
+`max_state_drift` in the declared joint order. It is for pure joint-position
+commands with explicit step and velocity limits. Old descriptors and ordinary
+`continuous` commands keep the original control contract.
+
+For `execution_mode: sync_chunk`, a command also carries `session_id`,
+`generation`, `chunk_id`, the absolute Unix `chunk_deadline_ms` and frozen
+`obs_state`. Only the first step can admit that identity; verify the real
+observation age, ordered measured drift and current arbitration before applying
+anything. Later steps preserve the exact original observation data, size and
+deadline; the lease never exempts a step from command TTL, sequence/index,
+arbitration, motion limits or watchdog. Use Unix milliseconds for wire stamps,
+and a monotonic clock for local deadline and progress checks. The sink's strict
+freshness options still apply. An applied step's `Outcome.expires_at_ms` cannot
+exceed the monotonic chunk deadline.
+
+The feedback bridge calls `ControlSink.sync_feedback(...)` with a measured
+`motus.sync_chunk/1` state (`kind: state`, `stamp_ms`, `values`, `ready`,
+`stationary`, `holder`). Publish only the accepted state returned by the sink.
+Keep the final applied step's local `Outcome.sync_token`; pass it back with
+`completed=True` only once the hardware confirms that same block finished and
+is stationary. Driver updates or a watchdog signal are not such confirmation.
+An authenticated local stop may call `invalidate_sync(source, session_id,
+generation)`; a fault or cancellation locks out the old steps and requests
+hold, and the feedback bridge must separately confirm the hold using the
+abort token before the sink can release the lease. Publish the events returned
+by `drain_receipts()` on the declared `receipt_topic`. Never publish cancellation
+markers on the recorded action topic or infer completion from silence.
+`rebase(actual_values)` only updates the slew baseline. It does not supply
+feedback or renew the lease. Wait for physical termination before `reconfigure`;
+compatible limit changes require new measured feedback and preserve replay state.
+
 ### Testing
 
 `ControlSink` is ROS-free and takes an injected clock, so the whole chain tests on
 a laptop with a fake `apply` and no robot:
 
 ```bash
-python3 -m pytest tests/test_control_sink.py -q
+python3 -m pytest tests/test_control_sink.py tests/test_control_sync_chunk.py -q
 ```
 
 Adding a driver-specific check? Add it there, not in your bundle.
