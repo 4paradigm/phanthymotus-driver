@@ -1095,6 +1095,10 @@ class A3Nodes:
         self._audio_received[key] = self._audio_received.get(key, 0) + 1
         if self._audio_received[key] == 1 or self._audio_received[key] % 500 == 0:
             print(f"[audio] received={self._audio_received[key]} key={key} bytes={len(payload)}", flush=True)
+        if key == "mic":
+            # Recording needs every sample, so tap the raw capture payload
+            # before the bounded buffer below drops old audio for live ASR.
+            self._fanout_audio_tap(time.time_ns(), payload)
         with self._audio_lock:
             buffer = self._audio_buffers.setdefault(key, bytearray())
             buffer.extend(payload)
@@ -1152,15 +1156,6 @@ class A3Nodes:
             output.format = "audio/pcm-16k"
             output.data = list(data)
             publisher.publish(output)
-            # Fan out the same paced frame and its ROS publication stamp to
-            # in-process taps. Each tap is a bounded queue; a slow consumer
-            # drops its oldest frame instead of delaying the publisher.
-            try:
-                stamp_ns = (int(output.header.stamp.sec) * 1_000_000_000
-                            + int(output.header.stamp.nanosec))
-            except AttributeError:
-                stamp_ns = time.time_ns()
-            self._fanout_audio_tap(stamp_ns, data)
             # Never catch up by publishing several old frames back-to-back.
             # Once late, restart the real-time clock and discard queued stale
             # frames through the bounded queue instead.
@@ -1175,7 +1170,7 @@ class A3Nodes:
         The recorder consumes this in-process stream instead of subscribing to
         the bridge-published topic, which it cannot discover on the real robot.
         """
-        tap = queue.Queue(maxsize=64)
+        tap = queue.Queue(maxsize=256)
         with self._audio_tap_lock:
             self._audio_taps.add(tap)
         return tap

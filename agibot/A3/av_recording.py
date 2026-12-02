@@ -51,7 +51,7 @@ class InputBuffer:
             elif kind == "audio" and (not data or len(data) % 2 or len(data) > RATE * 2):
                 self.error = RecordingError(
                     "INVALID_AUDIO", "Expected bounded mono 16 kHz s16le PCM")
-            elif len(self.items) >= 128 or self.bytes + len(data) > MAX_QUEUE_BYTES:
+            elif len(self.items) >= 512 or self.bytes + len(data) > MAX_QUEUE_BYTES:
                 self.error = RecordingError(
                     "RECORD_BUFFER_OVERFLOW", "Recording input buffer exceeded its limit")
             else:

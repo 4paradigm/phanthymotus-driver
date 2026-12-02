@@ -206,7 +206,10 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel) -> Co
             if timeline is not None:
                 since = last_audio_received if last_audio_received is not None else origin_mono
                 idle_s = now - since
-                budget_s = MAX_GAP_S + 0.1 + timeline.pending_duration_s
+                # Liveness, not sample-gap validation: a GIL/scheduler stall on
+                # the robot must not abort a healthy stream. Real missing PCM is
+                # caught by AudioTimeline's 250 ms gap check.
+                budget_s = MAX_GAP_S + 0.75 + timeline.pending_duration_s
                 if idle_s > budget_s:
                     code = "AUDIO_INTERRUPTED" if last_audio_received is not None else "AUDIO_UNAVAILABLE"
                     raise RecordingError(
