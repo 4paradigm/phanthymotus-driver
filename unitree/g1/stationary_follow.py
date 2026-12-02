@@ -2,7 +2,10 @@
 Connect poses/skeleton (sensor/pose2d). No preselected or locked person ID.
 Exactly one visible person must be confirmed for 3 frames and .4 s before
 turning. Empty detections may coast for .3 s from the last confirmed person,
-with linearly reduced yaw speed. Multi-person, invalid or stale input stops it.
+with linearly reduced yaw speed. Multiple people are associated to the locked
+target; ambiguous matches, invalid or stale input stop after bounded hold.
+Ego rotation uses accepted yaw COMMAND integration, not measured odometry.
+Set CAMERA_HFOV_DEG to calibrated RGB horizontal FOV before field tuning.
 Position and velocity low-pass filters, bounded phase lead and direction guard.
 Direct SDK commands are not supervised by SmartMotion's ongoing monitor.
 """
@@ -62,7 +65,20 @@ def _convert_person(person, size):
     x = 2 * center / size[0] - 1
     if not -1.0 <= x <= 1.0:
         raise ValueError("position_out_of_range")
-    return {"id": person_id, "position": [x, 0]}
+    result = {"id": person_id, "position": [x, 0]}
+    if (isinstance(box, list) and len(box) == 4 and
+            all(_finite_number(v) for v in box) and
+            box[2] > box[0] and box[3] > box[1]):
+        result["geometry"] = [(box[1]+box[3])/(2*size[1]),
+                              (box[2]-box[0])/size[0],
+                              (box[3]-box[1])/size[1]]
+    if isinstance(points, list):
+        result["points"] = {i: [p[0]/size[0], p[1]/size[1]]
+                            for i, p in enumerate(points[:17])
+                            if isinstance(p, list) and len(p) >= 3
+                            and all(_finite_number(v) for v in p[:3])
+                            and p[2] >= .3}
+    return result
 
 
 def pose2d_to_follow_frame(payload, received_at):
@@ -86,16 +102,113 @@ def pose2d_to_follow_frame(payload, received_at):
         raise ValueError("invalid_pose2d")
     if "count" in payload and (type(payload["count"]) is not int or payload["count"] != len(persons)):
         raise ValueError("invalid_person_count")
-    # Determine number before parsing positions: malformed people cannot vanish.
-    if len(persons) > 1:
-        return {"timestamp": received_at, "persons": [{} for _ in persons]}
     try:
         converted = [_convert_person(person, size) for person in persons]
     except ValueError as exc:
         raise ValueError("invalid_person_position:" + str(exc)) from exc
-    return {"timestamp": received_at, "persons": converted}
+    return {"timestamp": received_at, "sample_at": received_at-max(0., age),
+            "persons": converted}
 
 
+
+
+class TargetMatcher:
+    """Single locked target with Gaussian likelihood and an explicit null match.
+
+    Probabilities are heuristic association confidence, not calibrated identity
+    probabilities. IDs are deliberately ignored. Long loss requires restart.
+    Positive SDK yaw is a left turn: a fixed scene moves RIGHT in the image.
+    Only rotation is modeled; camera must be rigidly attached to the base.
+    """
+    CAMERA_HFOV_DEG = 69.0  # approximation; replace with calibrated RGB FOV
+    MAX_REACQUIRE_S = .8
+    MIN_PROBABILITY = .70
+    MIN_ODDS = 2.0
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.target = None
+        self.velocity = 0.0
+        self.events = []
+        self.info = {"state": "unlocked"}
+
+    def yaw_at(self, t):
+        for start, angle, rate, until in reversed(self.events):
+            if start <= t:
+                return angle+rate*max(0., min(t, until)-start)
+        return 0.0
+
+    def command(self, rate, duration, now):
+        angle = self.yaw_at(now)
+        self.events.append((now, angle, rate, now+duration))
+        # Keep more history than maximum input age + association window.
+        self.events = self.events[-400:]
+
+    def bearing(self, x):
+        return math.atan(x*math.tan(math.radians(self.CAMERA_HFOV_DEG)/2))
+
+    def select(self, persons, t):
+        if self.target is None:
+            # Preserve original single-person acquisition; never pick an
+            # arbitrary list entry when starting with multiple people.
+            if len(persons) != 1:
+                self.info = {"state": "waiting_for_single_person"}
+                return None
+            p = persons[0]
+            self.target = (p, t, self.bearing(p["position"][0])-self.yaw_at(t))
+            self.info = {"state": "acquiring", "confidence": 1.0}
+            return p
+        old, last_t, world_angle = self.target
+        dt = t-last_t
+        if dt <= 0 or dt > self.MAX_REACQUIRE_S:
+            self.info = {"state": "lost_restart_required" if dt > self.MAX_REACQUIRE_S
+                         else "nonadvancing_sample"}
+            return None
+        yaw = self.yaw_at(t)
+        predicted = world_angle+self.velocity*dt+yaw
+        scored = []
+        sigma = .06+.12*dt
+        for p in persons:
+            angle = self.bearing(p["position"][0])
+            residual = angle-predicted
+            if abs(residual) > min(.30, 3*sigma):
+                continue
+            cost = (residual/sigma)**2
+            a, b = old.get("geometry"), p.get("geometry")
+            if a and b:
+                cost += ((b[0]-a[0])/.15)**2
+                cost += .4*(math.log(b[1]/a[1])/.4)**2
+                cost += .4*(math.log(b[2]/a[2])/.4)**2
+                # Relative keypoint geometry avoids penalizing global yaw shift.
+                pa, pb = old.get("points", {}), p.get("points", {})
+                common = pa.keys() & pb.keys()
+                if len(common) >= 4:
+                    shape = sum((((pb[i][0]-p["position"][0]/2)
+                                  -(pa[i][0]-old["position"][0]/2))/.15)**2
+                                +((pb[i][1]-b[0])-(pa[i][1]-a[0]))**2/.15**2
+                                for i in common)/len(common)
+                    cost += .2*shape
+            scored.append((math.exp(-.5*min(cost, 1000)), p, angle-yaw))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        total = .08+sum(item[0] for item in scored)  # null hypothesis
+        probability = scored[0][0]/total if scored else 0.0
+        odds = scored[0][0]/max(.08, scored[1][0] if len(scored)>1 else .08) if scored else 0.
+        self.info = {"state": "matched" if probability >= self.MIN_PROBABILITY
+                     and odds >= self.MIN_ODDS else "ambiguous_or_missing",
+                     "confidence": probability, "odds": odds,
+                     "predicted_x": math.tan(predicted)/math.tan(math.radians(self.CAMERA_HFOV_DEG)/2),
+                     "yaw_source": "accepted_command_estimate"}
+        if self.info["state"] != "matched":
+            return None
+        _, chosen, observed = scored[0]
+        if dt >= .02:
+            v = max(-1., min(1., (observed-world_angle)/dt))
+            alpha = 1-math.exp(-dt/.25)
+            self.velocity += alpha*(v-self.velocity)
+        self.target = (chosen, t, observed)
+        return chosen
 
 
 class FollowCard:
@@ -109,6 +222,7 @@ class FollowCard:
     YAW_GAIN = .95
 
     def __init__(self, clock=time.monotonic):
+        self.matcher = TargetMatcher()
         self.clock = clock
         self.enabled = False
         self._previous_x = None
@@ -123,6 +237,7 @@ class FollowCard:
         self._reset_filter()
 
     def start(self):
+        self.matcher.reset()
         self.enabled = True
         self.last_frame = None
         return self.pause("waiting_for_person")
@@ -193,21 +308,25 @@ class FollowCard:
         if self.last_frame is not None and stamp <= self.last_frame:
             return self.pause("stale_pose")
         self.last_frame = stamp
-        if not persons:
-            return self._hold_detection()
-        if len(persons) != 1:
-            return self.pause("multiple_persons")
-        if not isinstance(persons[0], dict):
-            return self.pause("invalid_pose")
-        position = persons[0].get("position")
-        if (not isinstance(position, list) or not position
-                or not _finite_number(position[0]) or abs(position[0]) > 1):
-            return self.pause("invalid_position")
+        sample_at = payload.get("sample_at", stamp)
+        if not _finite_number(sample_at) or sample_at > self.clock()+.001:
+            return self.pause("invalid_sample_time")
+        for candidate in persons:
+            if (not isinstance(candidate, dict)
+                    or not isinstance(candidate.get("position"), list)
+                    or not candidate["position"]
+                    or not _finite_number(candidate["position"][0])
+                    or abs(candidate["position"][0]) > 1):
+                return self.pause("invalid_position")
+        selected = self.matcher.select(persons, sample_at)
+        if selected is None:
+            decision = self._hold_detection()
+            decision["tracking"] = dict(self.matcher.info)
+            return decision
+        position = selected["position"]
         now = self.clock()
-        if self._previous_x is not None and abs(position[0]-self._previous_x) > .35:
-            self.pause("position_jump")
-            self._previous_x = position[0]
-            return {"command": "stop_move", "reason": self.reason}
+        # Association already checks the ego-compensated angular residual;
+        # a raw pixel jump can be caused by our own yaw and is not a rejection.
         self._previous_x = position[0]
         if self._single_last is None or now-self._single_last > .3:
             self._single_since, self._frames = now, 0
@@ -245,6 +364,7 @@ class FollowCard:
         self._last_person_vyaw = vyaw
         return {"command": "move", "vx": 0., "vy": 0.,
                 "vyaw": vyaw, "duration": .25, "reason": self.reason,
+                "tracking": dict(self.matcher.info),
                 "raw_x": x, "filtered_x": filtered_x,
                 "filtered_dx": self._filtered_dx, "effective_x": x_eff}
 
@@ -299,7 +419,7 @@ class StationaryFollowPlugin:
     def get_tool(self):
         return {
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
-            "description": "G1 人体位置原地跟随（位置/速度滤波、相位补偿限幅、防反向保护）：连接 pose 的 poses/skeleton，通过官方 LocoClient 原地转向，无需人物 ID。已确认单人后，短暂断检最多缓冲0.3秒并降速；多人、坏帧和断流立即进入暂停逻辑。",
+            "description": "G1 人体位置原地跟随（位置/速度滤波、相位补偿限幅、防反向保护）：连接 pose 的 poses/skeleton，通过官方 LocoClient 原地转向，无需人物 ID。已确认单人后，短暂断检最多缓冲0.3秒并降速；多人时概率匹配已锁定目标；不确定时短暂降速并停止，长时间丢失需重新启动。自身转动由已接受指令估计补偿。",
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
@@ -471,10 +591,13 @@ class StationaryFollowPlugin:
             return None
         # Use the official primitive: StopMove discards its RPC return code.
         # A successful RPC still does not prove physical standstill.
+        stop_sent_at = self._clock()
         ret = self._sdk.SetVelocity(0., 0., 0., .1)
         self._stop_result = {"ret": ret, "physical_stop_confirmed": False}
         if ret != 0:
             raise RuntimeError("stop_rpc_failed:"+str(ret))
+        with self._lock:
+            self._controller.matcher.command(0., .1, stop_sent_at)
         self._owned = False
         self._command_until = max(self._command_until, self._clock()+.1)
         self._next_send = self._clock()+.1
@@ -524,6 +647,8 @@ class StationaryFollowPlugin:
             self._command_until = max(self._command_until, self._clock()+duration)
             if ret != 0:
                 raise RuntimeError("motion_rpc_failed:"+str(ret))
+            with self._lock:
+                self._controller.matcher.command(decision["vyaw"], duration, sent_at)
             return decision, {"ret": ret, "interface": "LocoClient.SetVelocity"}
 
     def _control_loop(self):
