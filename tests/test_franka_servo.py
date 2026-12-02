@@ -232,6 +232,7 @@ def hardware(ros, monkeypatch):
                                monotonic_clock=clock.monotonic)
     plugin.start()
     harness = Harness(plugin, clock, arm, hand, ros)
+    harness.managers = manager, gripper_manager
     harness.call("config", robot_ip=IP)
     try:
         yield harness
@@ -267,6 +268,63 @@ def test_conflicting_normalized_topics_do_not_start_second_instance(hardware):
     assert plugin.call_tool("servo", dict(action="info", instance_id="a-b"))["state"] == "running"
 
 
+def test_core_config_and_start_confirmation_are_instance_scoped(hardware):
+    bundle = DriverBundle([hardware.plugin])
+
+    def call(action, instance, **fields):
+        return bundle.dispatch("servo", dict(action=action, instance_id=instance, **fields))
+
+    def rejected(instance, **fields):
+        acquisitions = [manager.acquire.call_count for manager in hardware.managers]
+        nodes = hardware.ros.executor_core.add_node.call_count
+        assert call("start", instance, **fields)["state"] == "error"
+        assert [manager.acquire.call_count for manager in hardware.managers] == acquisitions
+        assert hardware.ros.executor_core.add_node.call_count == nodes
+
+    bundle.dispatch("servo", {"action": "config", "confirm_motion": True})
+    call("config", "confirmed", robot_ip=IP, confirm_motion=True)
+    call("config", "other", robot_ip="192.0.2.4")
+    rejected("other", input_topics=[INPUT])
+    rejected("confirmed", input_topics=[INPUT], confirm_motion=False)
+    rejected("confirmed", input_topics=[INPUT], confirm_motion="true")
+    rejected("confirmed", input_topics=[INPUT], input_topic=INPUT + "_other")
+    rejected("confirmed", input_topics=[INPUT, "not_absolute"])
+    rejected("confirmed", input_topics=[])
+    rejected("confirmed", input_topics=[INPUT], input_topic=None)
+    assert call("start", "confirmed", input_topics=[INPUT, INPUT + "_ignored"])["state"] == "running"
+    assert INPUT in hardware.node.subscriptions
+    rejected("other", input_topics=[INPUT + "_other"])
+    assert call("start", "other", input_topics=[INPUT + "_other"], confirm_motion=True)["state"] == "running"
+    assert INPUT + "_other" in hardware.node.subscriptions
+    assert call("stop", "other")["state"] == "stopping"
+    hardware.hand.finish("succeeded", stop_status="stopped")
+    for _ in range(2):
+        hardware.clock.advance(80)
+        hardware.arm.capture()
+        hardware.hand.capture()
+        hardware.plugin.tick("other")
+    assert call("info", "other")["state"] == "idle"
+    rejected("other", input_topics=[INPUT + "_other"])
+    assert call("info", "confirmed")["state"] == "running"
+
+
+def test_malformed_core_config_replay_revokes_cached_confirmation(hardware):
+    bundle = DriverBundle([hardware.plugin])
+
+    def call(action, **args):
+        return bundle.dispatch("servo", dict(action=action, instance_id=CARD, **args))
+
+    assert call("config", robot_ip=IP, confirm_motion=True)["state"] != "error"
+    invalid = call("config", robot_ip=IP, confirm_motion="true")
+    start = call("start", input_topics=[INPUT])
+    assert invalid["state"] == "error" and invalid.get("adapter_ok") is False
+    assert start["state"] == "error"
+    for manager in hardware.managers:
+        manager.acquire.assert_not_called()
+    assert not hardware.ros.executor_core.add_node.called
+    assert not hardware.arm.calls and not hardware.hand.calls
+
+
 def target(offset=0, closure=1):
     return (Q[0] + offset, *Q[1:], closure)
 
@@ -275,6 +333,55 @@ def start_chunk(servo, values=None, **fields):
     msg = servo.step(values if values is not None else target(0.001), **fields)
     assert servo.submit(msg).applied
     return msg
+
+
+def test_gripper_hysteresis_uses_binary_targets_and_measured_closure(servo):
+    for index, (closure, command, width, held) in enumerate([
+        (.08, None, .08, False), (.12, None, .08, False), (.40, "grasp", .038, True),
+        (.25, None, .038, True), (.12, "set_position", .08, False),
+    ], start=1):
+        with_hand = len(servo.hand.calls)
+        goal = target(0, closure)
+        start_chunk(servo, goal, chunk_id=index, seq=index)
+        servo.arm_running()
+        actions = servo.hand.calls[with_hand:]
+        if command is None:
+            assert actions == []
+        else:
+            (action, _, parameters), = actions
+            assert action == command and parameters["width_m"] == (0 if held else .08)
+            servo.hand.finish()
+        servo.arm.finish()
+        servo.tick(80, arm={"robot_mode": 1}, hand={"width": width, "is_grasped": held})
+        assert len(servo.receipts) == index - 1
+        servo.tick(80, arm={}, hand={})
+        assert servo.ready[-1]["ready"] and servo.ready[-1]["values"][-1] == pytest.approx(1 - width / .08)
+        assert [(r["chunk_id"], r["status"]) for r in servo.receipts] == [
+            (i, "completed") for i in range(1, index + 1)
+        ]
+
+
+def test_hand_tail_dispatches_when_arm_succeeds_before_schedule(servo):
+    first = start_chunk(servo, target(.001, 1), size=2)
+    servo.tick(80, arm={}, hand={})
+    goal = target(.002, 0)
+    final = servo.step(goal, index=1, size=2, first=first)
+    assert servo.submit(final).applied
+    servo.arm_running()
+    assert [call[0] for call in servo.hand.calls] == ["grasp"]
+    servo.hand.finish()
+    servo.arm.finish()
+    # The simulated native arm completes before the remaining Hand schedule time.
+    servo.tick(80, arm={"q": goal[:7], "q_d": goal[:7], "robot_mode": 1},
+               hand={"width": .038, "is_grasped": True})
+    assert [call[0] for call in servo.hand.calls] == ["grasp", "set_position"]
+    assert servo.hand.calls[-1][2]["width_m"] == .08
+    assert not servo.receipts
+    servo.hand.finish()
+    servo.tick(80, arm={}, hand={"width": .08, "is_grasped": False})
+    assert not servo.receipts
+    servo.tick(80, arm={}, hand={})
+    assert [r["status"] for r in servo.receipts] == ["completed"]
 
 
 def test_locked_control_contract(servo):
@@ -338,7 +445,8 @@ def spline_boundary(controls, dt, *, end=False):
 
 
 def test_complete_chunk_dispatches_one_timed_spline_and_ordered_hand_targets(servo):
-    goals = [target(.001, .2), target(-.001, .4), target(.002, 1)]
+    servo.tick(80, arm={}, hand={"width": .06})
+    goals = [target(.001, 0), target(-.001, 1), target(.002, 0)]
     first = servo.step(goals[0], size=len(goals))
     # Use the mock ROS subscriber for the first point, then drive the same ingest path directly.
     servo.node.subscriptions[INPUT](SimpleNamespace(data=json.dumps(first)))
@@ -384,31 +492,47 @@ def test_complete_chunk_dispatches_one_timed_spline_and_ordered_hand_targets(ser
     assert not servo.hand.calls and not servo.receipts
     servo.arm_running()
     assert [call[0] for call in servo.hand.calls] == ["set_position"]
-    assert servo.hand.calls[0][2]["width_m"] == pytest.approx(.064)
+    assert servo.hand.calls[0][2]["width_m"] == pytest.approx(.08)
     arm_started = servo.clock.ms
-    for idx, (measured_width, action, next_target) in enumerate(
-            ((.064, "set_position", .048), (.048, "grasp", 0)), start=1):
+    for idx, (measured_width, held, action, next_target) in enumerate(
+            ((.08, False, "grasp", 0), (.038, True, "set_position", .08)), start=1):
         earliest = arm_started + 1000 + segments[idx - 1][0] * 1000
         servo.hand.finish()
         for _ in range(25):
-            servo.tick(80, arm={"robot_mode": 2}, hand={"width": measured_width})
+            servo.tick(80, arm={"robot_mode": 2}, hand={"width": measured_width, "is_grasped": held})
             if len(servo.hand.calls) > idx:
                 assert servo.clock.ms >= earliest
                 break
         assert len(servo.hand.calls) == idx + 1
         actual, _, parameters = servo.hand.calls[idx]
         assert actual == action and parameters["width_m"] == pytest.approx(next_target)
-    assert parameters["epsilon_outer_m"] >= .038
+    assert servo.hand.calls[1][2]["epsilon_outer_m"] >= .038
     assert len(servo.arm.calls) == 1 and not servo.receipts
 
 
-@pytest.mark.parametrize(("closure", "width"), [(0, .08), (.25, .06), (.5, .04)])
-def test_opening_command_polarity(servo, closure, width):
+@pytest.mark.parametrize("closure", [0, .08, .12, .25])
+def test_ungrasped_opening_goes_to_full_width(servo, closure):
     servo.tick(80, arm={}, hand={"width": .02})
     start_chunk(servo, target(.001, closure))
     servo.arm_running()
     [(action, _, parameters)] = servo.hand.calls
-    assert action == "set_position" and parameters["width_m"] == pytest.approx(width)
+    assert action == "set_position" and parameters["width_m"] == pytest.approx(.08)
+
+
+def test_full_open_stops_at_calibrated_max_width(servo):
+    servo.tick(80, arm={}, hand={"width": .038, "max_width": .076, "is_grasped": True})
+    goal = target(.001, .12)
+    start_chunk(servo, goal)
+    servo.arm_running()
+    [(action, _, parameters)] = servo.hand.calls
+    assert action == "set_position" and parameters["width_m"] == pytest.approx(.076)
+    servo.arm.finish()
+    servo.hand.finish()
+    servo.tick(80, arm={"q": goal[:7], "robot_mode": 1}, hand={"width": .076, "is_grasped": False})
+    assert not servo.receipts
+    servo.tick(80, arm={}, hand={})
+    assert [receipt["status"] for receipt in servo.receipts] == ["completed"]
+    assert servo.ready[-1]["values"][-1] == pytest.approx(.05)
 
 
 @pytest.mark.parametrize("repeated", ["arm", "hand"])

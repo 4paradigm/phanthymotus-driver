@@ -183,7 +183,11 @@ Speed must be supplied for each opening/grasp action (range 0.1–100 mm/s). Gra
 
 ### 启动门禁与控制权
 
-**Servo 是危险执行器，不是只读卡。** Driver 启动或保存配置不会自动启用 Servo。只能由操作员在确认工作区无人、真实急停可用、目标设备和输入源正确后显式启动。卡片 `start` 必须提供画布绑定的绝对 `input_topic` 和布尔值 `confirm_motion: true`；字符串 `"true"` 不能代替确认。启动后还须等机械臂与 Hand 的新鲜、可控、静止反馈；MCP 启动响应不等于已就绪或已运动。未传 `confirm_motion` 的画布一键启动流程会被拒绝，不能由 Driver 代填确认。使用现有 Core 时，须先由操作员显式确认启动 Servo，待其反馈发布端就绪后，再启动 ActuCore，并按实际 DDS 话题和 Servo `info` 返回的 `control_interface` 描述符绑定；本次不修改 Core。
+**Servo 是危险执行器，不是只读卡。** Driver 启动或保存配置不会自动使机械臂运动。仅由操作员在确认工作区无人、物理急停可用、设备与输入源正确后授权启动。
+
+- **画布启动**：在目标 Servo 实例的配置中显式勾选 `confirm_motion`（默认 `false`）。这是按卡片持久保存的授权：Agent Core 在 HTTP `start` 前会把同一 `instance_id` 的配置发给 Driver，后续自动启动也可能复用已保存的 `true`。取消勾选并保存 `false` 可撤销后续启动的授权，但不会停止正在运行的 Servo，也不能代替物理急停。 更换目标 IP 或 PNP 映射前，先停止 Servo 并保存 `false`；核对新设备后重新确认。Core 重发已保存的 `true` 时会重新绑定当时解析的设备，不能用旧确认替代这一步。
+- **手工启动**：调用 `start` 时显式传入布尔值 `confirm_motion: true`。字符串 `"true"` 无效，显式传 `false` 会拒绝启动，即使实例曾确认。Servo 只订阅一个绝对命令话题：使用 `input_topic` 或 `input_topics` 的首项，同时提供时须一致。
+- **反馈回环**：Core 先启动无环部分，再按保存的画布卡片顺序尝试回环。将 **Servo 排在 VLA（ActuCore）之前**：Servo 先从 VLA 的注册声明解析命令话题；若覆盖默认话题，须让连线上保存的 `fromTopic` 与实际 DDS 命令话题一致。Servo 启动时建立实测状态、同步 ready 和回执发布端，随后支持同步块的 VLA 才能按实际话题及 Servo `info` 返回的 `control_interface` 绑定反馈。若 VLA 在前，反馈连线可能无法解析；即使已有话题名，也可能等待尚未启动的发布端而超时。收到新鲜、可控、静止的反馈前不能发块。本次只核对源码顺序，未运行画布联调。
 
 - 无 PNP 工作站映射时，复用 FR3 设备发现和 IP 选择：可选 `robot_ip`，也可选 `__manual__` 并填写 `manual_robot_ip`。有受信 PNP 工作站时，按已确认的 `arm: left|right` 映射选择；不能用安装示例中的 IP 绕过未确认的映射。
 - Servo 与旧卡使用相同的 FR3 arm/hand 会话管理器，并独占目标 IP 的机械臂和 Hand。先停用占用同一 IP 的其他卡（包括持有 arm 会话的 `joint_states`）；不要并行运行 Teach、视觉抓放或 Driver 之外的控制器。未确认停稳前，不应把控制权交给另一生产者或卡片。其他 IP 的卡不受此限制。
@@ -191,7 +195,7 @@ Speed must be supplied for each opening/grasp action (range 0.1–100 mm/s). Gra
 
 ### 8D 输入、14 Hz 节拍与监测
 
-输入为 `control/joint`：`motus.control/1` 报文携带 `joint_position` 模式和 8 个有限数值。按描述符中的顺序排列：前 7 维是 `fr3_joint1` 到 `fr3_joint7` 的绝对角度（rad），第 8 维是 Franka Hand 的归一化闭合度（closure）：**0 全开，1 全闭**。普通开度按固定的 80 mm 归一化，实际开口受 Hand 实测最大开口限制；不要另传 `gripper` 字段。状态反馈始终按实测开度（米）计算：`closure = clamp(1 - width_m / 0.08, 0, 1)`。例如实测开度为 38 mm，即使 `is_grasped=true`，反馈闭合度仍为 `0.525`；SDK 的抓持标志可用于确认抓取完成，但不改变闭合度反馈。
+输入为 `control/joint`：`motus.control/1` 报文携带 `joint_position` 模式和 8 个有限数值。按描述符中的顺序排列：前 7 维是 `fr3_joint1` 到 `fr3_joint7` 的绝对角度（rad），第 8 维是 Franka Hand 的归一化闭合度（closure）：**0 全开，1 全闭**。不要另传 `gripper` 字段。夹爪指令是抓取/释放二态，不按每步的闭合度跟踪中间开度：未抓持时 `closure >= 0.35` 请求抓取，已抓持时 `closure <= 0.15` 请求释放，其余保持原状态。释放目标为 `min(80 mm, Hand 实测最大开口)`，标定正常的标准 Hand 通常为 80 mm；例如实测最大开口为 76 mm 时，释放目标就是 76 mm。状态反馈始终按实测开度（米）计算：`closure = clamp(1 - width_m / 0.08, 0, 1)`。例如实测开度为 38 mm，即使 `is_grasped=true`，反馈闭合度仍为 `0.525`；SDK 的抓持标志可用于确认抓取完成，但不改变闭合度反馈。
 
 未启动时也可用卡片 `info` 查阅 `control_interface` 描述符及 `sync_chunk` 中的 `motus.sync_chunk/1` 声明。输入和反馈以 **14 Hz** 为目标节拍，这不是 libfranka 内部控制环的频率。
 

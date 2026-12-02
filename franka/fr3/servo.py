@@ -29,7 +29,7 @@ UPPER = tuple(q - JOINT_MARGIN for q in JOINT_UPPER)
 HZ, WATCHDOG_MS = 14.0, 500
 ARM_SPEED, ARM_TOLERANCE = .5, math.radians(.1)
 HAND_OPEN, HAND_SPEED, HAND_TOLERANCE = .08, .1, .001
-GRASP_ON, GRASP_OFF = .95, .85
+GRASP_ON, GRASP_OFF = .35, .15
 # The native TIMED backend adds a one-second stationary lead and requires
 # another two seconds of timeout margin for physical settling.
 TIMED_LEAD, SETTLE_MARGIN = 1., 2.
@@ -89,12 +89,8 @@ def _plan(q_d, hand, points):
     opening = min(HAND_OPEN, hand["max_width"])
     for *joint, closure in points:
         goal = tuple(joint)
-        grasp = closure >= (GRASP_OFF if grasped else GRASP_ON)
-        target = 0. if grasp else HAND_OPEN * (1. - closure)
-        if target > opening:
-            if target - opening > HAND_TOLERANCE:
-                raise ValueError("Normalized Hand target exceeds measured calibrated opening")
-            target = opening
+        grasp = closure > GRASP_OFF if grasped else closure >= GRASP_ON
+        target = 0. if grasp else opening
         hand_target = None
         if grasp != grasped or (not grasp and abs(target - width) > HAND_TOLERANCE):
             hand_target = (grasp, target)
@@ -181,6 +177,7 @@ class _Card:
     run: _Run | None = None
     epoch: int = 0
     pending_halts: int = 0
+    confirmed_endpoint: tuple[str, str | None] | None = None
 
 
 class FrankaServoPlugin:
@@ -210,7 +207,8 @@ class FrankaServoPlugin:
         schema = action_schema({"pause": ([], "Stop the FR3 arm and Hand."),
                                 "resume": ([], "Resume accepting fresh synchronous chunks.")},
                                {"confirm_motion": {"type": "boolean", "const": True},
-                                "input_topic": {"type": "string"}})
+                                "input_topic": {"type": "string"},
+                                "input_topics": {"type": "array", "items": {"type": "string"}, "minItems": 1}})
         schema.update({"x-is-dangerous": True, "x-resource": ["arm", "gripper"],
                        "x-hooks": {event: {"action": "pause"} for event in
                                    ("on_interrupt_motion", "on_interrupt_all")}})
@@ -230,6 +228,8 @@ class FrankaServoPlugin:
                                                                        for ip, label in options.items()]},
                           "manual_robot_ip": {"type": "string", "scope": "instance", "x-sensitive": True,
                                               "advanced": True, "title": "手动 IP"}}
+        properties["confirm_motion"] = {"type": "boolean", "scope": "instance", "default": False,
+                                        "title": "确认允许 Servo 运动"}
         definition = tool(self.PREFIX, "actuator", "FR3 七轴与夹爪同步块控制。", schema,
                           topic_in=[{"format": INPUT_FORMAT}], topic_out=[{"format": STATE_FORMAT}])
         definition.update(multiInstance=True, configSchema={"type": "object", "properties": properties,
@@ -275,12 +275,19 @@ class FrankaServoPlugin:
         if action not in ("start", "config", "info", "pause", "resume", "stop"):
             return None
         key = args.get("instance_id")
+        concrete_instance = key is not None and key != ""
         supplied = {k: args[k] for k in self._fields if k in args}
-        if not key and action == "config":
-            with self._lock:
-                selection = {**self._defaults, **supplied}
-                self._selected(selection)
-                self._defaults = selection
+        invalid_confirm = "confirm_motion" in args and type(args["confirm_motion"]) is not bool
+        if not concrete_instance and action == "config":
+            try:
+                if invalid_confirm:
+                    raise ValueError("confirm_motion must be a boolean")
+                with self._lock:
+                    selection = {**self._defaults, **supplied}
+                    self._selected(selection)
+                    self._defaults = selection
+            except (RuntimeError, ValueError) as exc:
+                return {"state": "error", "adapter_ok": False, "message": str(exc)}
             return {"state": "configured"}
         if not key and action in ("pause", "stop"):
             with self._lock:
@@ -291,11 +298,12 @@ class FrankaServoPlugin:
         try:
             key = FrankaPlugin._instance_id({"instance_id": self.PREFIX if key is None else key})
         except ValueError as exc:
-            return {"state": "error", "message": str(exc)}
+            return {"state": "error", "adapter_ok": False, "message": str(exc)}
         with self._lock:
             if any(other != key and other.replace("-", "_") == key.replace("-", "_")
                    for other in self._cards):
-                return {"state": "error", "message": "instance_id collides with another card's DDS topic"}
+                return {"state": "error", "adapter_ok": False,
+                        "message": "instance_id collides with another card's DDS topic"}
             card = self._cards.setdefault(key, _Card())
             if action in ("pause", "stop"):
                 self._gate_halt(card)
@@ -306,14 +314,24 @@ class FrankaServoPlugin:
         with card.lock:
             if action in ("config", "start"):
                 selection = {**defaults, **card.selection, **supplied}
-                if card.run is not None and selection != card.selection:
-                    return {"state": "error", "message": "Stop Servo before changing its controller"}
                 try:
+                    if invalid_confirm:
+                        raise ValueError("confirm_motion must be a boolean")
+                    if card.run is not None and selection != card.selection:
+                        raise ValueError("Stop Servo before changing its controller")
                     self._selected(selection)
                     if action == "start":
-                        self._open(key, card, selection, args, epoch)
+                        self._open(key, card, selection, args, epoch, concrete_instance)
+                    elif args.get("confirm_motion") is True:
+                        card.confirmed_endpoint = self._selected(selection, connect=True)
+                    elif (args.get("confirm_motion") is False or
+                          (card.confirmed_endpoint is not None and
+                           self._selected(selection, connect=True) != card.confirmed_endpoint)):
+                        card.confirmed_endpoint = None
                 except (RuntimeError, ValueError) as exc:
-                    return {"state": "error", "message": str(exc)}
+                    if action == "config":
+                        card.confirmed_endpoint = None
+                    return {"state": "error", "adapter_ok": False, "message": str(exc)}
                 card.selection = selection
             elif action == "resume" and card.run:
                 run = card.run
@@ -325,18 +343,32 @@ class FrankaServoPlugin:
                     run.blocked.clear()
             return self._describe(key, card.run)
 
-    def _open(self, key, card, selection, args, epoch):
-        if args.get("confirm_motion") is not True:
+    def _open(self, key, card, selection, args, epoch, concrete_instance):
+        if args.get("confirm_motion") is False or (
+                "confirm_motion" not in args and (not concrete_instance or card.confirmed_endpoint is None)):
             raise ValueError("confirm_motion=true is required")
         topic = args.get("input_topic")
+        if "input_topics" in args:
+            topics = args["input_topics"]
+            if (not isinstance(topics, list) or not topics or
+                    not all(isinstance(item, str) and TOPIC.fullmatch(item) for item in topics)):
+                raise ValueError("input_topics must be a nonempty list of absolute ROS topics")
+            if "input_topic" in args and topic != topics[0]:
+                raise ValueError("input_topic conflicts with input_topics[0]")
+            topic = topics[0]
         if not isinstance(topic, str) or not TOPIC.fullmatch(topic):
             raise ValueError("An absolute control/joint input_topic is required")
         if card.run is not None:
             raise RuntimeError("Stop the existing Servo before starting again")
-        ip, side = self._selected(selection, connect=True)
-        run = _Run(ip, side, object(), topic, build_descriptor(self._namespace, key), self._wall_ms())
-        if topic in self._topics(key, run.descriptor).values():
+        descriptor = build_descriptor(self._namespace, key)
+        if topic in self._topics(key, descriptor).values():
             raise ValueError("Servo input and feedback topics must be different")
+        ip, side = self._selected(selection, connect=True)
+        if card.confirmed_endpoint is not None and card.confirmed_endpoint != (ip, side):
+            card.confirmed_endpoint = None
+            if args.get("confirm_motion") is not True:
+                raise ValueError("Controller changed; confirm_motion=true is required again")
+        run = _Run(ip, side, object(), topic, descriptor, self._wall_ms())
         with self._lock:
             if self._closed or epoch != card.epoch or card.pending_halts:
                 raise RuntimeError("Servo start was cancelled")
@@ -504,6 +536,10 @@ class FrankaServoPlugin:
         sample = self._sample(run)
         if sample is None or not self._hardware_ready(sample) or width > sample.hand["max_width"]:
             raise RuntimeError("Fresh calibrated Hand feedback is required before native submit")
+        # Native status/snapshot calls may have delayed this tick past its live lease.
+        run.sink.tick()
+        if run.sink.sync_abort_token is not None:
+            return  # The sink has already requested both stops with the actual expiry reason.
         with self._lock:
             self._motion_enabled(run, motion)
             timeout = min((motion.deadline - self._wall_ms()) / 1000, motion.expires - self._mono())
@@ -556,11 +592,11 @@ class FrankaServoPlugin:
             return False
         if motion.hand_id is None and motion.hand_targets:
             offset, _ = motion.hand_targets[0]
-            # Only advance the Hand while the lease is live and the previous target is confirmed.
-            if arm["status"] == "succeeded":
-                raise RuntimeError("Arm finished before all scheduled Hand actions could be issued")
-            if (motion.arm_running is not None and
-                    (offset == 0 or self._mono() >= motion.arm_running + TIMED_LEAD + offset)):
+            # Native success proves all arm offsets elapsed. Finish the Hand queue
+            # in order even if a previous Hand action took longer than its slot.
+            if (arm["status"] == "succeeded" or
+                    (motion.arm_running is not None and
+                     (offset == 0 or self._mono() >= motion.arm_running + TIMED_LEAD + offset))):
                 self._send_hand(run, motion)
         capture = min(sample.captures[0], sample.hand_started)
         if (arm["status"] != "succeeded" or motion.hand_id is not None or motion.hand_targets
