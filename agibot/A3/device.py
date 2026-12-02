@@ -43,8 +43,12 @@ from uuid import uuid4
 from common.vendor_runtime import action_schema, jsonable, tool
 try:
     from .domain_bridge import BridgePublisher, CoreBridge
+    from .tabletop_grasp import TabletopGraspPlugin
+    from .tabletop_motion import A3GraspMotion
 except ImportError:  # main.py loads this module as a top-level file in the image
     from domain_bridge import BridgePublisher, CoreBridge
+    from tabletop_grasp import TabletopGraspPlugin
+    from tabletop_motion import A3GraspMotion
 
 
 def _core_topic(namespace: str, suffix: str) -> str:
@@ -664,6 +668,7 @@ class A3Nodes:
 
         self.lock = threading.RLock()
         self.values = {}
+        self._grasp_estop_at = None
         self._json_stream_pubs = {}
 
         self._String = String
@@ -684,7 +689,7 @@ class A3Nodes:
         # A3 HAL media publishers use ROS' sensor-data profile.  Keep this
         # exact profile: a RELIABLE subscriber is incompatible with the
         # robot's BEST_EFFORT writers under CycloneDDS.
-        sensor_qos = qos_profile_sensor_data
+        sensor_qos = self.sensor_qos = qos_profile_sensor_data
         # The A3 audio publisher is RELIABLE. BEST_EFFORT does not match it in
         # DDS, so the old subscription could be discovered but receive zero
         # samples. Keep camera/lidar on sensor QoS, audio on a reliable profile.
@@ -694,7 +699,10 @@ class A3Nodes:
 
         self.streams = {}
         self._joint_cache = {}
+        self._joint_cache_at = {}
         self._joint_cache_lock = threading.RLock()
+        self._joint_output_lock = threading.RLock()
+        self._joint_hold_count = 0
         # Joint feedback can be high-rate. Give it a separate mutually
         # exclusive group so it cannot serialize IMU/BMS/estop callbacks on
         # the robot executor's default group.
@@ -755,6 +763,7 @@ class A3Nodes:
                 if key in ("arm_state", "hand_state", "neck_state", "waist_state", "leg_state"):
                     with self._joint_cache_lock:
                         self._joint_cache[key] = jsonable(msg)
+                        self._joint_cache_at[key] = time.monotonic()
                         self._publish_joint_streams()
                 elif key in ("imu_pelvis", "imu_torso"):
                     self._publish_imu_streams(key, jsonable(msg))
@@ -786,14 +795,18 @@ class A3Nodes:
                     # cadence. Never build an unbounded executor backlog: one
                     # frame per camera is in flight, newer frames replace the
                     # next sample naturally at the ROS callback.
-                    if key not in self._encoding_keys:
-                        with self._encode_lock:
-                            if key not in self._encoding_keys:
-                                self._encoding_keys.add(key)
-                                future = self._media_executor.submit(
-                                    self._encode_and_publish, re_encode, msg, pub, robot_topic)
-                                future.add_done_callback(
-                                    lambda _future, stream_key=key: self._clear_encoding(stream_key))
+                    with self._encode_lock:
+                        if key in self._encoding_keys:
+                            return
+                        self._encoding_keys.add(key)
+                    try:
+                        future = self._media_executor.submit(
+                            self._encode_and_publish, re_encode, msg, pub, robot_topic)
+                    except RuntimeError:
+                        self._clear_encoding(key)
+                        raise
+                    # A finished future invokes this callback synchronously.
+                    future.add_done_callback(lambda _future, stream_key=key: self._clear_encoding(stream_key))
                     return
                 if as_json:
                     try:
@@ -810,6 +823,8 @@ class A3Nodes:
                     pub.publish(output)
                     with self.lock:
                         self.values[key] = value
+                        if key == "estop":
+                            self._grasp_estop_at = time.monotonic()
                 else:
                     pub.publish(msg)
 
@@ -1236,6 +1251,7 @@ class A3Nodes:
             if not ok:
                 return None
             out = self._CompressedImage()
+            out.header = msg.header
             out.format = "jpeg"
             out.data = jpeg.tobytes()
             return out
@@ -1260,6 +1276,7 @@ class A3Nodes:
             depth = raw[:step * height].reshape(height, step)[:, :width * 2].reshape(height, width, 2)
             depth = depth.view(np.uint16).reshape(height, width)
             out = self._CompressedImage()
+            out.header = msg.header
             out.format = "16UC1; compressedDepth zlib"
             out.data = zlib.compress(depth.tobytes(), 1)
             return out
@@ -1364,20 +1381,40 @@ class A3Nodes:
             msg.effort = [0.0] * len(names)
             return msg
 
-        publisher.publish(frame())
-        if duration_ms:
+        guarded = pub_attr in ("arm_command_pub", "hand_command_pub")
+        if guarded and not self._joint_output_lock.acquire(blocking=False):
+            raise RuntimeError("A3 arm and hand channels are in use by tabletop_grasp")
+        try:
+            publisher.publish(frame())
+            if not duration_ms:
+                return
             total = max(int(duration_ms), 0)
 
             def hold():
-                deadline = time.monotonic() + total / 1000.0
-                while time.monotonic() < deadline:
-                    time.sleep(0.01)
-                    try:
-                        publisher.publish(frame())
-                    except Exception:
-                        break
+                try:
+                    deadline = time.monotonic() + total / 1000.0
+                    while time.monotonic() < deadline:
+                        time.sleep(0.01)
+                        try:
+                            publisher.publish(frame())
+                        except Exception:
+                            break
+                finally:
+                    if guarded:
+                        with self._joint_output_lock:
+                            self._joint_hold_count -= 1
 
-            threading.Thread(target=hold, daemon=True).start()
+            if guarded:
+                self._joint_hold_count += 1
+            try:
+                threading.Thread(target=hold, daemon=True).start()
+            except RuntimeError:
+                if guarded:
+                    self._joint_hold_count -= 1
+                raise
+        finally:
+            if guarded:
+                self._joint_output_lock.release()
 
     # -- protobuf decoders (best-effort; fall back to raw wrapper fields) ------
 
@@ -1417,7 +1454,17 @@ class A3Nodes:
         except Exception:
             self._log_pb_decode_failure("estop", msg)
             return self._wrapper_json(msg)
-        return self._protobuf_flat_json(channel)
+        value = self._protobuf_flat_json(channel)
+        if channel.HasField("data"):
+            state = channel.data
+            reason_field = state.DESCRIPTOR.fields_by_name.get("reason")
+            reason = reason_field.enum_type.values_by_number.get(state.reason) if reason_field else None
+            active = bool(getattr(channel, "active", False) or getattr(state, "active", False))
+            for name in state.DESCRIPTOR.fields_by_name:
+                if name.endswith(("_emergency_stop", "_alarm")):
+                    active |= bool(getattr(state, name))
+            value["grasp_estop_clear"] = reason is not None and reason.name == "Reason_UNDEFINED" and not active
+        return value
 
     def _log_pb_decode_failure(self, key, msg):
         count = self._stream_errors.get(key, 0) + 1
@@ -2834,7 +2881,6 @@ class HandControlPlugin:
                                          duration_ms=duration_ms, frame_id=hand_type)
         return {"hand_type": hand_type, "positions": positions,
                 "duration_ms": duration_ms, "state": "published"}
-
 
 class HeadControlPlugin:
     """head_control 卡片：头部双关节控制（命名对齐 tianyi2.0/q5_bundle）。
@@ -4629,6 +4675,16 @@ def build_plugins(config, namespace, ros2):
         plugins["arm_control"] = ArmControlPlugin(nodes)
     if enabled("hand_control"):
         plugins["hand_control"] = HandControlPlugin(nodes)
+    if enabled("tabletop_grasp"):
+        grasp_config = plugins_cfg["tabletop_grasp"]
+        motion_config = grasp_config.get("motion")
+        motion = None
+        if isinstance(motion_config, dict) and motion_config.get("enabled") is True:
+            motion = A3GraspMotion(nodes, motion_config, str(RESOURCE_DIR / "a3_ultra.urdf"),
+                                   ARM_JOINTS, _motion_gate)
+        plugins["tabletop_grasp"] = TabletopGraspPlugin(
+            nodes=nodes, config=grasp_config, motion=motion, notify=_acp_notify,
+        )
     if enabled("head_control"):
         plugins["head_control"] = HeadControlPlugin(nodes)
     if enabled("waist_control") and wrapper_cmds:

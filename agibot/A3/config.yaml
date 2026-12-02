@@ -83,6 +83,10 @@ plugins:
     # Also carries arm compliance enable/disable/check (former arm_compliance card).
   hand_control:
     enabled: true
+  tabletop_grasp:
+    enabled: true
+    calibration: null
+    motion: null
   head_control:
     enabled: true
   waist_control:

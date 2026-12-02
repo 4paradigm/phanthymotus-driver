@@ -191,13 +191,14 @@ class _BridgeSubscription:
         self._topic = topic
         self._msg_type = msg_type
         self._callback = callback
-        self._qos = qos
+        qos_depth = getattr(qos, "depth", qos)
+        qos_reliability = getattr(qos, "reliability", None)
         self._messages = context.Queue(maxsize=8)
         self._stop = context.Event()
         self._process = context.Process(
             target=_run_subscription,
             args=(self._messages, self._stop, profile, domain, topic,
-                  _type_name(msg_type), qos),
+                  _type_name(msg_type), qos_depth, qos_reliability),
             name="a3-core-domain-bridge-subscription", daemon=True)
         self._thread = threading.Thread(target=self._dispatch, daemon=True,
                                         name="a3-core-domain-bridge-dispatch")
@@ -235,7 +236,8 @@ class _BridgeSubscription:
         self._thread.join(timeout=1)
 
 
-def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_depth):
+def _run_subscription(messages, stop, profile, domain, topic, type_name,
+                      qos_depth, qos_reliability=None):
     try:
         from common import logsafe
         logsafe.install()
@@ -249,9 +251,10 @@ def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_dep
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, ReliabilityPolicy
     from rclpy.serialization import serialize_message
-    from sensor_msgs.msg import JointState
+    from sensor_msgs.msg import CompressedImage, JointState
     from std_msgs.msg import String, UInt8MultiArray
     types = {"sensor_msgs/msg/JointState": JointState,
+             "sensor_msgs/msg/CompressedImage": CompressedImage,
              "std_msgs/msg/String": String,
              "std_msgs/msg/UInt8MultiArray": UInt8MultiArray}
     try:
@@ -266,9 +269,22 @@ def _run_subscription(messages, stop, profile, domain, topic, type_name, qos_dep
         return
     rclpy.init()
     node = Node("agibot_a3_core_bridge_subscription")
-    qos = QoSProfile(depth=int(qos_depth), reliability=ReliabilityPolicy.RELIABLE)
-    node.create_subscription(msg_type, topic,
-                             lambda msg: messages.put(serialize_message(msg)), qos)
+    reliability = ReliabilityPolicy.RELIABLE
+    if qos_reliability is not None:
+        reliability = ReliabilityPolicy(qos_reliability)
+    qos = QoSProfile(depth=int(qos_depth), reliability=reliability)
+    def forward(msg):
+        payload = serialize_message(msg)
+        if reliability != ReliabilityPolicy.BEST_EFFORT:
+            messages.put(payload)
+            return
+        try:
+            messages.put_nowait(payload)
+        except queue.Full:
+            # A stalled consumer must not block the ROS child or accumulate old frames.
+            pass
+
+    node.create_subscription(msg_type, topic, forward, qos)
     print(f"[dds-bridge] subscriber created topic={topic} type={type_name}", flush=True)
     try:
         while rclpy.ok() and not stop.is_set():
