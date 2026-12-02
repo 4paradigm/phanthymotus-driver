@@ -83,9 +83,9 @@ def encode_frame(frame, stamp, quality):
     return encoded[:2] + b'\xff\xef' + struct.pack('>H', len(payload) + 2) + payload + encoded[2:]
 
 
-def capture_frames(settings, mailbox, stop, read, encode, *, frame_time=None):
+def capture_frames(settings, mailbox, stop, read, encode, *, frame_time=None, source_paced=False):
     window = time.monotonic()
-    interval = 1 / settings['fps']
+    interval = None if source_paced else 1 / settings['fps']
     next_frame = window + settings['warmup_seconds']
     frames = 0
     capture_fps = 0.
@@ -105,8 +105,9 @@ def capture_frames(settings, mailbox, stop, read, encode, *, frame_time=None):
         if stop.is_set():
             break
         mailbox.write(payload, stamp, frame.shape[1], frame.shape[0], capture_fps)
-        # Keep the original cadence even when a source frame arrives slightly late.
-        next_frame += (1 + int((now - next_frame) / interval)) * interval
+        if interval is not None:
+            # Keep the original cadence even when a source frame arrives slightly late.
+            next_frame += (1 + int((now - next_frame) / interval)) * interval
 
 
 def capture_worker(settings, mailbox, stop):

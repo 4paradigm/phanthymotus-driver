@@ -50,8 +50,10 @@ On camera publishes the existing JPEG topic when its configured live stream and
 camera permission are enabled. Optional photo capture/import remains available.
 Depth camera publishes `image/depth-zlib` on the sibling `/camera/depth` topic:
 640×480 little-endian `uint16` millimetres, zero for invalid depth, at up to
-15 Hz (6 Hz on USB 2). It is native depth, not aligned to the color image; its
-`camera_info` carries the RealSense factory intrinsics once frames arrive.
+15 Hz (6 Hz on USB 2). A single-frame queue keeps the newest SDK frame, and
+the selected profile controls the rate. Depth uses the sensor's native
+coordinates. Its `camera_info` carries the RealSense factory intrinsics once
+frames arrive.
 
 Long-running requests return a unique `action_id`; their real completed, error
 or cancelled result is POSTed to Core. Receipt timeout is 90 seconds, allowing
@@ -127,9 +129,16 @@ device number, so the override maps exactly three nodes of that camera: set
 `v4l2-ctl --list-devices` and `--list-formats-ext`), `PIPER_DEPTH_METADATA_DEVICE`
 (the metadata node beside it) and `PIPER_DEPTH_USB_DEVICE` (its
 `/dev/bus/usb/BBB/DDD`). As with color, recreate the service after
-re-enumeration. With more than one RealSense visible, set `camera.depth.serial`;
-otherwise the only one is used. Only the depth sensor is opened, so the color
+re-enumeration. With more than one RealSense visible, set `camera.depth.serial`
+to the value reported by `rs.camera_info.serial_number`. The SDK serial can
+differ from the USB enumeration serial. When only one device is visible, the
+serial may be omitted. Only the depth sensor is opened, so the color
 V4L2 stream and photo capture keep working beside it.
+
+Each depth interface needs one capture owner. For a camera already acquired
+by a workcell RGB-D driver, use that driver's existing canvas outputs.
+For direct PiPER capture, verify that the frame count and last valid frame
+time reported by `piper_camera_depth` `info` keep advancing.
 
 Image-only upgrades preserve old Compose grants. When adopting this fragment,
 remove old `privileged` and `/dev:/dev` entries from the site service as well.

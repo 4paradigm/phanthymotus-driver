@@ -4,6 +4,7 @@ from functools import partial
 import math
 import os
 import re
+import time
 import zlib
 
 from common.camera_info import build
@@ -57,7 +58,7 @@ def select_device(rs, serial):
     if serial:
         devices = [device for device in devices if device.get_info(rs.camera_info.serial_number) == serial]
     if len(devices) != 1:
-        raise RuntimeError(f'找到 {len(devices)} 台匹配的 RealSense；多台时请设置 camera.depth.serial')
+        raise RuntimeError(f'找到 {len(devices)} 台匹配的 RealSense；请核对 camera.depth.serial（SDK 序列号）')
     return devices[0]
 
 
@@ -89,12 +90,21 @@ def depth_worker(settings, mailbox, stop):
             mailbox.set_metadata(intrinsics(profile))
             sensor.start(frames)
             cleanup.callback(sensor.stop)
+            last_number = received_at = None
 
             def read():
+                nonlocal last_number, received_at
                 ok, frame = frames.try_wait_for_frame(200)
-                return np.asanyarray(frame.get_data()).copy() if ok else None
+                if not ok:
+                    return None
+                number = frame.get_frame_number()
+                if last_number is not None and number <= last_number:
+                    return None
+                last_number, received_at = number, time.time()
+                return np.asanyarray(frame.get_data()).copy()
 
-            capture_frames(settings, mailbox, stop, read, lambda frame, _: encode_depth(frame, scale))
+            capture_frames(settings, mailbox, stop, read, lambda frame, _: encode_depth(frame, scale),
+                           frame_time=lambda: received_at, source_paced=True)
     except Exception as exc:
         mailbox.fail(exc)
 

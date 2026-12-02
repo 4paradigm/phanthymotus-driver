@@ -74,11 +74,12 @@ class DualDomainROS2:
             rclpy.init(context=self.ctx_core, domain_id=core_domain_id)
             self.executor_core = rclpy.executors.MultiThreadedExecutor(context=self.ctx_core)
         self._threads: list[threading.Thread] = []
+        self._stop_spin = threading.Event()
 
     def start_spin(self) -> None:
         def spin(executor, context, label):
             try:
-                while self.rclpy.ok(context=context):
+                while not self._stop_spin.is_set() and self.rclpy.ok(context=context):
                     executor.spin_once(timeout_sec=0.1)
             except Exception as exc:
                 print(f"[ros2] {label} executor stopped: {exc}", flush=True)
@@ -92,6 +93,9 @@ class DualDomainROS2:
             self._threads.append(thread)
 
     def shutdown(self) -> None:
+        self._stop_spin.set()
+        for thread in self._threads:
+            thread.join()
         self.executor_robot.shutdown()
         if self.executor_core is not None:
             self.executor_core.shutdown()
