@@ -1,0 +1,27 @@
+services:
+  helios-pose:
+    image: local/helios-pose:jp61-20261202
+    build:
+      context: .
+      args:
+        PERCEPTION_BASE_IMAGE: ${HELIOS_POSE_BASE_IMAGE:-local/phanthy-motus/perception:jp61-combo-vop-action-gesture-overlay-20261201}
+    container_name: helios-pose
+    network_mode: host
+    runtime: nvidia
+    restart: unless-stopped
+    environment:
+      ROS_DOMAIN_ID: "42"
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+      FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
+      AGENT_CORE_URL: ${HELIOS_AGENT_CORE_URL:-https://127.0.0.1:15678}
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      ROS_LOG_DIR: /tmp/ros-log
+    volumes:
+      - ${HELIOS_MODELS_DIR:-/opt/phanthy-motus/models}:/models
+      - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,23 @@
+mcp_port: 15720
+ws_port: 15721
+
+# Standalone perception service. Never load audio or motion plugins here.
+plugins:
+  echo_cancellation:
+    enabled: false
+  audio_mixer:
+    enabled: false
+  pose:
+    enabled: true
+    namespace: rokae_helios
+    model: yolo26s-pose
+    confidence: 0.4
+    fps: 12
+    max_persons: 5
+    kpt_confidence: 0.3
+    publish_bbox: true
+    publish_keypoints: full
+    publish_overlay: true
+    action_backend: rules
+    hands: off
+    publish_gesture_events: false
