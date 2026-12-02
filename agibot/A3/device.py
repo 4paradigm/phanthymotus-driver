@@ -817,14 +817,15 @@ class A3Nodes:
                     # cadence. Never build an unbounded executor backlog: one
                     # frame per camera is in flight, newer frames replace the
                     # next sample naturally at the ROS callback.
-                    if key not in self._encoding_keys:
-                        with self._encode_lock:
-                            if key not in self._encoding_keys:
-                                self._encoding_keys.add(key)
-                                future = self._media_executor.submit(
-                                    self._encode_and_publish, re_encode, msg, pub, robot_topic)
-                                future.add_done_callback(
-                                    lambda _future, stream_key=key: self._clear_encoding(stream_key))
+                    with self._encode_lock:
+                        if key in self._encoding_keys:
+                            return
+                        future = self._media_executor.submit(
+                            self._encode_and_publish, re_encode, msg, pub, robot_topic)
+                        self._encoding_keys.add(key)
+                    # A completed future runs the callback immediately on this thread.
+                    future.add_done_callback(
+                        lambda _future, stream_key=key: self._clear_encoding(stream_key))
                     return
                 if as_json:
                     try:
@@ -4992,7 +4993,7 @@ class SpatialMapPlugin:
         controlled_spatial.on_mapping_changed = self._mapping_changed
 
     def get_tool(self):
-        return tool("spatial_map", "sensor", "显示当前工作地图或实时建图，以及机器人位置、行走轨迹、障碍点和点位。",
+        return tool("spatial_map", "actuator", "显示当前工作地图或实时建图，以及机器人位置、行走轨迹、障碍点和点位。",
                     action_schema(self.ACTIONS, {"enabled": {"type": "boolean", "description": "开启或关闭三维点云录制"}}),
                     topic_out=[{"topic": self.topic, "format": "sensor/mapping"}])
 

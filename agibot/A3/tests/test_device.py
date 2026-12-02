@@ -24,6 +24,7 @@ import time
 import types
 import unittest
 import xml.etree.ElementTree as ET
+from concurrent.futures import Future
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
@@ -59,11 +60,13 @@ class FakePublisher:
         self.topic = topic
         self.qos = qos
         self.published = []
+        self.first_publish = threading.Event()
         self.lock = threading.Lock()
 
     def publish(self, msg):
         with self.lock:
             self.published.append(msg)
+            self.first_publish.set()
 
     @property
     def topic_name(self):
@@ -413,7 +416,7 @@ class ToolInventoryTests(unittest.TestCase):
         expected_actuators = {
             "mc_mode", "loco", "arm_control", "hand_control", "head_control",
             "waist_control", "motion_play", "tts", "audio", "interaction",
-            "face_play", "skill_play", "controlled_spatial", "auto_charging",
+            "face_play", "skill_play", "controlled_spatial", "spatial_map", "auto_charging",
         }
         for name in expected_actuators:
             self.assertEqual(by_name[name], "actuator", f"'{name}' must be an actuator tool")
@@ -424,8 +427,7 @@ class ToolInventoryTests(unittest.TestCase):
         plugins, _ = build_bundle_plugins(config)
         by_name = {d["name"]: d["type"] for d in tool_definitions(plugins)}
         self.assertEqual(by_name["model"], "resource")
-        for name in ("joints", "imu", "camera", "lidar_cloud", "battery", "estop",
-                     "spatial_map"):
+        for name in ("joints", "imu", "camera", "lidar_cloud", "battery", "estop"):
             self.assertEqual(by_name[name], "sensor", f"'{name}' must be a sensor tool")
 
     def test_pb_streams_withheld_without_wheel(self):
@@ -524,6 +526,7 @@ class ToolInventoryTests(unittest.TestCase):
         msg = FakeMsg()
         msg.height, msg.width, msg.encoding, msg.data = h, w, "rgb8", frame
         rgb_cb(msg)
+        self.assertTrue(rgb_pub.first_publish.wait(1), "timed out waiting for JPEG")
         self.assertEqual(len(rgb_pub.published), 1, "RGB frame must be re-encoded and published")
         out = rgb_pub.published[0]
         self.assertEqual(out.format, "jpeg")
@@ -554,10 +557,28 @@ class ToolInventoryTests(unittest.TestCase):
         msg = FakeMsg()
         msg.height, msg.width, msg.encoding, msg.data = h, w, "bgr8", frame
         rgb_cb(msg)
+        self.assertTrue(rgb_pub.first_publish.wait(1), "timed out waiting for JPEG")
         self.assertEqual(len(rgb_pub.published), 1, "bgr8 frame must be encoded, not dropped")
         out = rgb_pub.published[0]
         self.assertEqual(out.format, "jpeg")
         self.assertGreater(len(out.data), 0)
+
+    def test_camera_immediately_completed_encode_releases_stream(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"] = FULL_PLUGINS
+        plugins, _ = build_bundle_plugins(config)
+        nodes = next(iter(plugins.values())).nodes
+        depth_cb = dict(nodes.robot.subscriptions)["/hal/chest_front_d457_camera/depth"]
+        finished = Future()
+        finished.set_result(None)
+        with patch.object(nodes._media_executor, "submit", return_value=finished) as submit:
+            for _ in range(2):
+                caller = threading.Thread(target=depth_cb, args=(FakeMsg(),), daemon=True)
+                caller.start()
+                caller.join(timeout=1)
+                self.assertFalse(caller.is_alive(), "camera callback deadlocked")
+            self.assertEqual(submit.call_count, 2)
+            self.assertNotIn("camera_chest_front_d457_depth", nodes._encoding_keys)
 
     def test_camera_depth_stream_zlib_compresses_uint16(self):
         config = json.loads(json.dumps(BASE_CONFIG))
@@ -581,9 +602,7 @@ class ToolInventoryTests(unittest.TestCase):
         msg = FakeMsg()
         msg.height, msg.width, msg.encoding, msg.data = h, w, "16UC1", depth.tobytes()
         depth_cb(msg)
-        deadline = time.time() + 1.0
-        while not depth_pub.published and time.time() < deadline:
-            time.sleep(0.01)
+        self.assertTrue(depth_pub.first_publish.wait(1), "timed out waiting for depth frame")
         self.assertEqual(len(depth_pub.published), 1, "depth frame must be compressed and published")
         out = depth_pub.published[0]
         self.assertEqual(out.format, "16UC1; compressedDepth zlib")
@@ -3380,7 +3399,7 @@ class SpatialMapTests(unittest.TestCase):
         self.assertEqual(set(properties), {"action", "enabled"})
         self.assertEqual(properties["action"]["enum"],
                          ["refresh", "clear_trajectory", "set_3d_recording", "clear_3d_cloud"])
-        self.assertEqual(definition["type"], "sensor")
+        self.assertEqual(definition["type"], "actuator")
         self.assertEqual(definition["topic_out"],
                          [{"topic": "/test_ns/spatial_map", "format": "sensor/mapping"}])
 
