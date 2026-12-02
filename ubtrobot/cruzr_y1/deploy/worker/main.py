@@ -426,12 +426,38 @@ class RosaBackend:
 
 
 def make_handler(backend: RosaBackend, runner: AsyncRunner):
+    # Shared across request handlers, bounded by this fixed method allowlist.
+    hot_methods = frozenset({"camera.capture_frame", "chassis.drive", "chassis.status",
+                             "chassis.odometry", "joints.latest", "joints.status",
+                             "arm.latest", "arm.status", "imu.latest", "lidar.latest",
+                             "skills.status"})
+    counters = {}
+    log_lock = threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
+        def log_request(self, code="-", size="-"):
+            method = getattr(self, "_rpc_method", None)
+            failed = getattr(self, "_rpc_failed", False) or not isinstance(code, int) or code >= 400
+            sample = None
+            if method in hot_methods:
+                with log_lock:
+                    count, previous_failed = counters.get(method, (0, False))
+                    count = 0 if failed else count + 1
+                    counters[method] = (count, failed)
+                if not failed and not previous_failed and count != 1 and count % 100:
+                    return
+                sample = f" rpc={method} outcome={'error' if failed else 'ok'} sample={count}"
+            elif failed:
+                sample = " outcome=error"
+            self.log_message('"%s" %s %s%s', self.requestline, str(code), str(size), sample or "")
+
         def log_message(self, fmt, *args):
             safe = (fmt % args).encode("unicode_escape").decode("ascii")[:200]
             print(f"[worker-http] {self.address_string()} {safe}", flush=True)
 
         def _send(self, status: int, payload: dict):
+            # RPC errors use HTTP 200, so inspect the envelope before logging.
+            self._rpc_failed = "error" in payload
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -459,6 +485,7 @@ def make_handler(backend: RosaBackend, runner: AsyncRunner):
                 params = request.get("params") or {}
                 if not isinstance(method, str) or not isinstance(params, dict):
                     raise ValueError("invalid_request")
+                self._rpc_method = method
                 timeout_s = 45.0 if method == "arm.set_positions" else 10.0
                 result = runner.call(backend.dispatch(method, params), timeout_s=timeout_s)
                 self._send(200, {"id": request_id, "result": _jsonable(result)})

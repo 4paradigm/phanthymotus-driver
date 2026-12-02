@@ -61,3 +61,57 @@ print('limit=' + str(logsafe.PIPE_BUF))
                 self.assertNotIn('\x00', line)
                 self.assertNotIn('\x1b', line)
             self.assertEqual('stderr-ok\n', result.stderr)
+
+    def test_hot_rpc_sampling_keeps_errors_and_recovery(self):
+        from unittest.mock import patch
+        from test_worker import worker_module
+        handler_type = worker_module.make_handler(None, None)
+
+        def request(method, failed=False, status=200):
+            handler = handler_type.__new__(handler_type)
+            handler.client_address = ('127.0.0.1', 1)
+            handler.requestline = 'POST /rpc HTTP/1.1'
+            handler._rpc_method = method
+            handler._rpc_failed = failed
+            handler.log_request(status)
+
+        with patch('builtins.print') as output:
+            for _ in range(250):
+                request('camera.capture_frame')
+            self.assertEqual(3, output.call_count)
+            for count, call in zip((1, 100, 200), output.call_args_list):
+                self.assertIn(f'sample={count}', call.args[0])
+            request('camera.capture_frame', failed=True)
+            request('camera.capture_frame', failed=True)
+            self.assertEqual(5, output.call_count)
+            self.assertIn('outcome=error', output.call_args.args[0])
+            request('camera.capture_frame')
+            self.assertEqual(6, output.call_count)
+            self.assertIn('sample=1', output.call_args.args[0])
+            request('camera.capture_frame')
+            self.assertEqual(6, output.call_count)
+            # Each method has its own counter; uncommon operations stay audited.
+            request('chassis.drive')
+            request('skills.start')
+            request('skills.start')
+            request('camera.capture_frame', status=404)
+            self.assertEqual(10, output.call_count)
+
+    def test_rpc_error_envelope_is_logged_even_with_http_200(self):
+        from io import BytesIO
+        from unittest.mock import patch
+        from test_worker import worker_module
+        handler_type = worker_module.make_handler(None, None)
+        handler = handler_type.__new__(handler_type)
+        handler.client_address = ('127.0.0.1', 1)
+        handler.requestline = 'POST /rpc HTTP/1.1'
+        handler._rpc_method = 'camera.capture_frame'
+        handler.wfile = BytesIO()
+        handler.send_response = lambda status: handler.log_request(status)
+        handler.send_header = lambda *args: None
+        handler.end_headers = lambda: None
+        with patch('builtins.print') as output:
+            for _ in range(3):
+                handler._send(200, {'id': 1, 'error': {'code': 'TimeoutError'}})
+            self.assertEqual(3, output.call_count)
+            self.assertTrue(all('outcome=error' in call.args[0] for call in output.call_args_list))

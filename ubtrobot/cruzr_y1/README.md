@@ -72,7 +72,7 @@ CRUZR_Y1_CHASSIS_SERVICE_ID=chassis
 
 相机取帧使用每台相机自己的锁，不阻塞底盘制动。关闭 RGB 只关闭 RGB 流；最后一路流关闭后才关闭相机。worker 状态订阅有超时并释放订阅；RPC 超时取消对应 asyncio task，但不能据此断言硬件未执行。
 
-板端 worker 在导入帮助模块及 SDK 前安装共享 `common.logsafe`，使 Python stdout/stderr 按行原子输出、去除控制字符并限长。HTTP 访问/协议错误记录恢复为带 `[worker-http]` 前缀的日志，请求行使用 unicode_escape 转义并截取最多 200 字符；不记录 RPC 请求体。该 writer 保护 Python 输出，不能保证直接写操作系统 fd 的原生 SDK 日志也经过转换。
+板端 worker 在导入帮助模块及 SDK 前安装共享 `common.logsafe`，使 Python stdout/stderr 按行原子输出、去除控制字符并限长。HTTP 访问/协议错误记录恢复为带 `[worker-http]` 前缀的日志，请求行使用 unicode_escape 转义并截取最多 200 字符；不记录 RPC 请求体。高频取帧、传感器轮询和底盘看门狗成功请求按固定方法分别统计，仅记录首次及每第 100 次，错误后的首次成功会立即记录；HTTP 错误和 HTTP 200 内的 RPC error 均不采样，低频控制操作保留逐次记录。计数器跨请求线程共享且仅保存固定方法集合。该 writer 保护 Python 输出，不能保证直接写操作系统 fd 的原生 SDK 日志也经过转换。
 
 ## 公开资料仍缺少的部分
 
