@@ -1,4 +1,4 @@
-"""Draft types and defaults for the traversability card. No runtime logic."""
+"""Types and defaults for the traversability card."""
 
 from typing import Literal, TypedDict
 
@@ -18,6 +18,7 @@ STALE_AFTER_S = 1.5
 class TraversabilityConfig(TypedDict):
     enabled: bool
     depth_topic: str
+    gravity_frame: str
     max_range_m: float
     min_ground_points: int
     plane_rms_max_m: float
@@ -36,6 +37,7 @@ class TraversabilityConfig(TypedDict):
 CONFIG_DEFAULTS: TraversabilityConfig = {
     "enabled": False,
     "depth_topic": DEPTH_TOPIC,
+    "gravity_frame": "",
     "max_range_m": 4.0,
     "min_ground_points": 800,
     "plane_rms_max_m": 0.03,
@@ -141,6 +143,10 @@ class WatchState(TypedDict):
 
 class WatchControlResult(WatchState):
     ok: Literal[True]
+
+
+class StopControlResult(WatchControlResult):
+    state: Literal["idle"]  # Bundle lifecycle acknowledgement for the watch.
 
 
 class FrameSummary(TypedDict):

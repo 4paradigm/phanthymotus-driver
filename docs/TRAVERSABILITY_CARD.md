@@ -1,10 +1,10 @@
 # 可通行区域与负障碍检测（traversability）
 
-设计评审稿 · 2026-12-02 · 上游基线 `88933ab5` · 本地分支 `feat/common-traversability`
+实现与验收说明 · 2026-12-02 · 上游基线 `88933ab5` · 本地分支 `feat/common-traversability`
 
 ## 1. 层归属
 
-perception 通用层。卡片消费标准深度流、同源标定与采集时刻的参考坐标，统一输出地形几何。各机型只负责提供输入并在 `main.py`、`config.yaml`、`driver.yaml` 注册。
+perception 通用层。卡片消费标准深度流、同源标定与采集时刻的参考坐标，统一输出地形几何。本轮仅面向 AS2W，机型层负责提供输入和在 `main.py`、`config.yaml`、`driver.yaml` 注册。
 
 ## 2. 新增功能声明
 
@@ -23,21 +23,23 @@ v1 输出参考地面高程、坡度及四类地形事件，`traversable: []` �
 | [#542 obstacle_monitor](https://github.com/4paradigm/phanthymotus-driver/pull/542/files)，open | AS2W LiDAR 点云转扇区距离和近障碍状态 | 深度参考面及负障碍 |
 | [#458 height](https://github.com/4paradigm/phanthymotus-driver/pull/458/files)，closed | `height_math.py` 解码并拟合地面，利用目标像素求目标离地高度 | 独立拟合地面并输出地形事件。该文件只作阅读参考 |
 | [#511 region_presence](https://github.com/4paradigm/phanthymotus-driver/pull/511/files)，open | 目标匹配、数量、停留和取景引导 | 纯地形几何 |
-| 导航／建图 | `unitree/g1/controlled_spatial.py`、`controlled_spatial_map.py` 和 FastLIO 配置涉及运动、地图及定位。相机声明接入见 [#345](https://github.com/4paradigm/phanthymotus-driver/pull/345) | 当前帧近场地形，无路线或全局地图 |
+| 导航／建图 | `unitree/as2w/controlled_spatial.py` 与 `slam_mapping.py` 涉及运动、地图及定位。相机声明接入见 [#345](https://github.com/4paradigm/phanthymotus-driver/pull/345) | 当前帧近场地形，无路线或全局地图 |
 
 ## 查重记录
 
 2026-12-02 检查主仓 [PR 列表](https://github.com/4paradigm/phanthymotus-driver/pulls)、GitHub 全状态搜索、更新后的 `origin/main`、本地 Git 历史、`PM/prompts/G1-traversability-prompt.md` 和 `PM/idea-提交模板.md` 的 G1 条目。检索词包括 traversability、negative obstacle、terrain、cliff、ground plane、region_presence、traffic_light、depth-zlib、camera_info 和 controlled_spatial。全状态搜索覆盖 open、closed 和 merged。traversability、negative obstacle 和 cliff 查询未命中，索引范围不能证明不存在。部分查询遇到 API EOF。具体复用结论如下。
 
-- **直接复用** · [已合并 #419](https://github.com/4paradigm/phanthymotus-driver/pull/419) 的深度传输契约，核对本地提交 `a4bf3b01` 和 `unitree/g1/device.py` 的编码。G1 已有 NumPy 2.2.6、ROS 及 `COPY common/ /work/common/`。保持相机协议和构建入口。
+- **直接复用** · [已合并 #419](https://github.com/4paradigm/phanthymotus-driver/pull/419) 的深度传输契约，核对本地提交 `a4bf3b01` 和 `unitree/g1/device.py` 的编码。G1 编码用于核对通用契约。AS2W 可沿用 ROS 和 `COPY common/ /work/common/`，并显式安装 NumPy 与 TF2 Python 依赖。
 - **适配复用** · `common/lifecycle.py` 的启停约定、`common/ros2_json_bridge.py` 的 JSON 消息形态及 `common/camera_info.py` 的 `motus.camera/1` 声明约定。任务提供的 `traffic_light` 包结构和 `payload_mass` action 风格作为接口基准，当前上游基线未找到这两个实现，逐项同构待核实。
 - **相关 PR** · [#499](https://github.com/4paradigm/phanthymotus-driver/pull/499/files) 的 G1 RGB-D 与采集时刻机体外参、[#652](https://github.com/4paradigm/phanthymotus-driver/pull/652/files) 的深度源选择与标定都经代码核对，能提供输入能力。[#539](https://github.com/4paradigm/phanthymotus-driver/pull/539/files) 的代码用深度与标定给语义证据定位。[已合并 #10](https://github.com/4paradigm/phanthymotus-driver/pull/10/files) 提供 Go2 LiDAR 点云。这些能力与本卡共享传感器或几何步骤，均不作为本卡的运行依赖。
 - **确需新增** · 本卡解码与拟合的独立实现、四类地形判据、跟踪确认、接口和测试。已有 G1 方案条目直接作为设计背景，本轮交付以本稿的单工具、命名空间和 v1／v2 划分为准。
-- **待核实** · traffic_light 的真实源码、部分搜索结果及未取得的相关 PR diff、G1 在线部署能否发出匹配深度的标定和采集时刻重力／外参。[飞书入职文档](https://jcnop3l9g2nw.feishu.cn/wiki/PtmbwUd60iqdokkvyp1cEJpdncd) 当前未读取到正文。
+- **待核实** · traffic_light 的真实源码、部分搜索结果及未取得的相关 PR diff、AS2W 现场可用的独立深度源、标定和采集时刻重力／外参。[飞书入职文档](https://jcnop3l9g2nw.feishu.cn/wiki/PtmbwUd60iqdokkvyp1cEJpdncd) 当前未读取到正文。
+
+2026-12-02 补查 AS2W 目标变更。以同一 `88933ab5` 基线检查了 `unitree/as2w/multimedia.py`、`camera_specs.py`、`config.yaml` 及 Git 历史，并在上游 PR 列表按全部状态查询 AS2W depth、AS2W camera、AS2W traversability。开放的 [#373](https://github.com/4paradigm/phanthymotus-driver/pull/373/files) 代码与测试仍声明 JPEG。在 [#361](https://github.com/4paradigm/phanthymotus-driver/pull/361/files) 的按文件名过滤中未取得相机代码，能力待核实。已合并的 [#525](https://github.com/4paradigm/phanthymotus-driver/pull/525/files) 实现天怡腕部 RGB-D，证实通用深度格式的另一实现。上述证据支持适配复用 AS2W 驱动打包与注册入口，原样沿用本卡通用算法。AS2W traversability 查询未命中。AS2W 的兼容深度发布者及真机标定仍待确认。
 
 ## 输入与坐标
 
-1. 深度订阅默认 `/{ns}/camera/depth`，`BEST_EFFORT`、`KEEP_LAST`、队列深度 1。同源 `camera_info` 订阅也用 `BEST_EFFORT`，首选由驱动声明明确绑定的话题，默认候选为 `/{ns}/camera/depth/camera_info`。ROS 消息为 `CompressedImage`，流格式为 `image/depth-zlib`，G1 ROS header 的格式串为 `16UC1; compressedDepth zlib`。仅接受单个完整的 zlib 数据流，将最大解压输出限制为 614,401 字节用于检测超限。要求恰为 614,400 字节，无尾随数据、无截断。按 `<u2` 解码为 480×640，除以 1000 转米。保留 raw==0 的无回波掩码，和超量程掩码分开。
+1. 深度订阅默认 `/{ns}/camera/depth`，`BEST_EFFORT`、`KEEP_LAST`、队列深度 1。同源 `camera_info` 订阅也用 `BEST_EFFORT`，首选由驱动声明明确绑定的话题，默认候选为 `/{ns}/camera/depth/camera_info`。ROS 消息为 `CompressedImage`，流格式为 `image/depth-zlib`，兼容的 ROS 消息格式串为 `16UC1; compressedDepth zlib`。仅接受单个完整的 zlib 数据流，将最大解压输出限制为 614,401 字节用于检测超限。要求恰为 614,400 字节，无尾随数据、无截断。按 `<u2` 解码为 480×640，除以 1000 转米。保留 raw==0 的无回波掩码，和超量程掩码分开。
 2. 按深度 topic、来源和帧匹配 640×480 的相机声明或 CameraInfo。优先读已整流深度的有效 K（CameraInfo 明确给出整流投影时用对应投影内参）。仅有同尺寸水平和垂直 FOV 时，分别用 `fx=(width/2)/tan(hfov/2)`、`fy=(height/2)/tan(vfov/2)`。声明明确为居中且整流的针孔图才用像素中心 `((width-1)/2,(height-1)/2)`，已有经声明的主点优先。不得由一个 FOV 推另一个，也不得借用 RGB 标定或默认为已整流。无可用内参返回 `no_intrinsics`。
 3. 从 `r=((u-cx)/fx,(v-cy)/fy,1)` 和轴向深度 D 得光学点 `D*r`。按采集 stamp 取 TF 到 `base_link`，并用同时刻有效重力方向约束平面。已校验的静态安装与明确的水平机体参考可提供重力方向。TF 缺失时，用已知光学轴约定 `(Z,-X,-Y)` 归一到相机自身原点和轴的 `camera_link`，在 status 标记 `extrinsics_missing=true`。该降级仍需可信的相机系重力参考。无重力参考返回 `no_ground_reference`，不以拟合面反推重力来通过自身约束。
 4. 输出系 +X 向前、+Y 向左、+Z 向上。方位 `atan2(y,x)`，斜距 `norm(p)`，角度为度。平面 `n·p+d=0`，法向朝上。高程为地面平面在输出系 Z 轴上的交点 `-d/n_z`，相机降级时参考原点为相机。计算 `a=-n_x/n_z, b=-n_y/n_z`，`pitch=atan(a)`、`roll=atan(b)`，分别表示前向、左向上升为正。最大坡度 `atan(hypot(a,b))`，方位指向最陡上坡，水平时为 0°。坡度按所报输出系计算，降级时是相机系相对量。
@@ -80,12 +82,12 @@ S ← 图像底部 160 行中的有效点，以 2 像素网格采样
 | --- | --- | --- |
 | `scan` | 仅 action | 同步处理最新的一帧，返回结果对象，可在 watch 活动期间调用且不推进确认计数 |
 | `watch` | action、可选正整数 `interval_ms`（默认 500） | 返回 watch 控制回包并按间隔发布结果至 `/{ns}/traversability/last`，格式 `data/json`。重复调用更新间隔，仅保留一个任务 |
-| `stop` | 仅 action | 幂等停 watch、清理跟踪并撤销待发结果。卡仍运行时可 scan |
+| `stop` | 仅 action | 幂等停 watch、清理跟踪并撤销待发结果。卡仍运行时可 scan。响应另带框架 watch 停止确认 `state: "idle"` |
 | `status` | 仅 action | 读有效配置、运行状态、监视状态、健康、外参缺失和最近一次处理摘要。即使卡停运仍可返回状态 |
 
 拒绝未知 action、额外字段或非法 interval，走工具协议参数错误。卡运行与 watch 活动分别记录。采用快照和单调时钟计算接收年龄，草案默认 1.5 s 上限。结果 `stamp` 为深度 header 的采集时间（秒）。失败回包只含 `ok:false`、`reason`，没有测量值，也不重发上一帧的几何。
 
-watch 每周期最多处理一个新采集帧。用采集 stamp 和本地接收序号去重，拒绝已处理的重复或倒序采集时间。只对同输出系、同类且位置相距 ≤0.20 m 的候选做一对一最近邻匹配。连续 3 个成功处理的新帧匹配才发布，已确认事件连续漏检 5 个成功新帧才撤销，中间携带最近一次观测的事件数值。坏帧或过期发布失败结果并清空跟踪，禁止把断流计为消失帧。输出系、标定或来源改变时清空状态。停用／停止后通过生命周期代次取消旧任务发布。重复帧不推进计数。
+watch 每周期最多处理一个新采集帧。用采集 stamp 和本地接收序号去重，拒绝已处理的重复或倒序采集时间。只对同输出系、同类且方位／斜距平面上的近似距离 ≤0.20 m 的候选做一对一最近邻匹配。连续 3 个成功处理的新帧匹配才发布，已确认事件连续漏检 5 个成功新帧才撤销，中间携带最近一次观测的事件数值。坏帧或过期发布失败结果并清空跟踪，禁止把断流计为消失帧。输出系、标定或来源改变时清空状态。停用／停止后通过生命周期代次取消旧任务发布。重复帧不推进计数。
 
 ### reason code
 
@@ -106,19 +108,27 @@ watch 每周期最多处理一个新采集帧。用采集 stamp 和本地接收�
 
 ## Mock 验收
 
-本轮是接口草案。第二步的 `geometry.py` 零 ROS 依赖。用射线与已知几何求交生成 640×480 深度，平地、0.30 m 宽坑、0.25 m 落差、悬空边缘、0.12 m 下台阶各至少 10 帧。落差场景只给有限的下层回波以区分完整下台阶。用不同事件方位／距离、传感噪声和零值覆盖，不把同一静帧复制成 10 帧。
+`geometry.py` 零 ROS 依赖。用射线与已知几何求交生成 640×480 深度，平地、0.30 m 宽坑、0.25 m 落差、悬空边缘、0.12 m 下台阶各至少 10 帧。落差场景只给有限的下层回波以区分完整下台阶。用不同事件方位／距离、传感噪声和零值覆盖，不把同一静帧复制成 10 帧。
 
 - 基准平地无事件。四个带标注基准帧分别命中对应类，距离相对误差 <20%，非零方位角相对误差 <20%，正前方改用绝对误差 <2°。扩展样本按场景计算四类各 ≥90% 召回、平地误报帧 ≤10%。
 - 地面拟合失败用例 100% 为 `no_ground_reference`，回包无测量值。另测错误尺寸、缺内参、正回波超量程及已通过拟合但输出退化的不同错误码。
 - 单帧 CPU 目标 ≤30 ms。固定随机种子和 CPU 环境，预热 20 帧后，记录每场景至少 100 次、包含解码至结果组装的最大值、p50、p95、CPU／Python／NumPy 版本。以实测最大值判断 ≤30 ms。
-- 第三步 fake ROS 测 BEST_EFFORT、生命周期、失败原因、重复帧、3 帧发布／5 帧撤销，独立性和打包测试测 G1 的 `main.py` 注册、config／driver 一致、默认关闭。
+- 本地 fake ROS 测 BEST_EFFORT、生命周期、失败原因、重复帧、3 帧发布／5 帧撤销，独立性和打包测试测 AS2W 的 `main.py` 注册、config／driver 一致、默认关闭。
+
+合成测试实测：每类 10 帧，平地 0 帧误报，四类各 10 帧命中且满足位置误差要求。Intel i7-14650HX、Python 3.13.5、NumPy 2.1.3 上，五类各预热 20 帧、计时 100 帧，单帧最大 24.10 ms。数据由合成场景生成。
+
+## AS2W 部署输入
+
+使用现有 `unitree/as2w` 驱动镜像。构建上下文已有 `common/`，增补 `python3-numpy` 和 ROS Humble `tf2_ros_py` 依赖。默认 `plugins.traversability.enabled: false`。启用前确认以下输入：
+
+- `depth_topic` 指向实际的 640×480 压缩深度流。卡订阅其 `/camera_info` 子话题，或按相机声明中绑定的 `camera_info_topic` 读取，按深度光学 frame 和时间匹配内参。也可通过 AS2W 配置顶层的 `traversability_camera_info` 列表 注入标定声明。每条声明包括 `topic`、`frame_id`、`width`、`height`、`rectified: true` 和同源 K，或提供双轴半视场角 `half_fov_rad`、`half_fov_v_rad` 及 `cx`／`cy`。经过验证的居中投影可显式标为 `centered: true`。
+- `gravity_frame` 留空时不假定重力方向。部署方设置一个经独立确认 +Z 与重力反向的 TF frame，确保 TF 能按深度采集时间关联到光学系或 `base_link`。仅在能保证机体参考水平的固定工况中，可显式指定 `base_link`。按采集时间缺失或未校准时会拒绝报告。
+- AS2W 基线的 `CameraPlugin` 经 Unitree videohub 发布 `/{ns}/camera/front` 的 1920×1080 JPEG。现有 `plugins.camera.camera_info` 描述该 RGB 镜头，独立深度源与对应标定需由部署方接入。只启用本卡而没有深度发布者时，`scan` 返回 `no_depth`。
 
 ## 真机验收
 
 尚未部署、尚未真机验收。真机检查命名空间、实际 QoS、同源 640×480 内参、坐标变换和重力对齐，记录地面及四类场景的原始帧、测量真值、延迟和退化行为。v1 依赖视场与测量距离，无法覆盖脚底盲区。已知限制包括远距离深度稀疏、透明／镜面、强光、地面反光，单帧零回波可由材质导致。需要验证误报并记录可观测范围。
 
-## 后续交付
+## 交付状态
 
-第二步新增 `geometry.py` 与 `tests/test_traversability_geometry.py`，由用户确认本设计后开始。第三步增加 `__init__.py`、`_ros_lifecycle.py`、`processor.py`、`plugin.py`、G1 三处注册，以及 `tests/test_traversability_card.py`、`tests/test_traversability_packaging.py`，须再经用户确认。
-
-本轮仅工作区草案，尚未生成镜像。后续完整源码通过用户审查并明确授权本次推送后，由 fork `123456libray/phanthymotus-driver` 的分支进入 PR 流程。按项目流程请求 bot review、走线上 CI 构建、真机部署测试、Master 与雨强验收，再合并并保留证明。目前尚无 PR、CI 构建记录、镜像 tag／digest 或部署记录。
+工作区包含卡片源码、测试、AS2W 注册及构建依赖，尚未生成镜像。草稿 PR #656 已关闭，当前实现等待本地审查。经用户审查并明确授权本次推送后，从 fork `123456libray/phanthymotus-driver` 的 `feat/common-traversability` 分支进入 PR 流程，随后请求 bot review，由线上 CI 构建并保留镜像记录，再进行真机部署测试、Master 与雨强验收、合并及提交证明。当前没有实现 PR、CI 构建记录、镜像 tag／digest 或部署记录。

@@ -18,7 +18,7 @@ RUN /bin/bash -c 'source /opt/ros/humble/setup.bash && \
 FROM ${ROS_BASE_IMAGE}
 WORKDIR /work
 ARG PYPI_MIRROR
-RUN apt-get update && apt-get install -y --no-install-recommends python3-pip cmake build-essential curl && \
+RUN apt-get update && apt-get install -y --no-install-recommends python3-pip python3-numpy ros-humble-tf2-ros-py cmake build-essential curl && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 # FFmpeg is a runtime dependency of record_video, not a test-only tool. Measure
