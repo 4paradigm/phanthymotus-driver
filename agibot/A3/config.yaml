@@ -101,8 +101,18 @@ plugins:
     enabled: true
   sound_direction:
     enabled: true
-    # ES7210 four-channel array. The device must be named explicitly:
-    # /etc/asound.conf points `default` at hw:ad82128,0 -- a different codec.
+    # The ES7210 four-channel array is on the HDU, not on the ADU this driver
+    # runs on, so capture is pulled from the unit that owns the device over SSH
+    # (`arecord` on the HDU, raw PCM on its stdout). Nothing is installed there.
+    ssh_host: "10.42.10.10"
+    ssh_user: "agi"
+    # Credential: the card declares it `format: password` + `x-sensitive`, so
+    # packaging blanks it in a shared Solution. Set it per deployment -- do not
+    # commit the robot password. Empty means the card reports `unavailable`
+    # instead of silently reading nothing.
+    ssh_password: ""
+    # /etc/asound.conf points `default` at hw:ad82128,0 (a different codec), so
+    # the array has to be named explicitly.
     device: "hw:2,0"
   speaker:
     enabled: true

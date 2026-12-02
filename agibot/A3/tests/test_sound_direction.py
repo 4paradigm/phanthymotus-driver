@@ -46,8 +46,8 @@ sys.modules.setdefault("std_msgs", std_msgs)
 sys.modules.setdefault("std_msgs.msg", std_msgs_msg)
 
 import direction_card  # noqa: E402
-from direction_card import (SoundDirectionPlugin, _ArecordPcm,  # noqa: E402
-                            load_calibration)
+from direction_card import (SoundDirectionPlugin, _RemotePcm,  # noqa: E402
+                            capture_command, load_calibration)
 from sound_direction import (CHANNELS, SoundActivityGate, estimate_angle,  # noqa: E402
                              estimate_signature, signed_angle)
 
@@ -209,11 +209,49 @@ def test_silence_and_unrelated_channels_do_not_report_a_direction():
     assert estimate_signature(unrelated.reshape(-1), CHANNELS, 16000) is None
 
 
-# ---- ALSA frame reader -------------------------------------------------
+# ---- remote capture ----------------------------------------------------
+#
+# The array is on the HDU and the driver runs on the ADU, so capture is an
+# `ssh ... arecord` pipe -- the shape x-humanoid/tianyi2.0 already uses.
+
+
+def test_capture_command_pulls_four_channels_from_the_hdu():
+    command = capture_command("10.42.10.10", "agi", "secret")
+
+    assert command[0] == "sshpass"
+    assert command[1] == "-p"
+    assert command[2] == "secret"
+    assert command[3] == "ssh"
+    assert command[-2] == "agi@10.42.10.10"
+    remote = command[-1]
+    assert "arecord" in remote
+    assert "-c 4" in remote
+    assert "-r 16000" in remote
+    assert "-f S16_LE" in remote
+    assert "-D hw:2,0" in remote
+    assert remote.rstrip().endswith("-"), "PCM must go to stdout"
+
+
+def test_capture_command_keeps_the_password_off_the_remote_argv():
+    # sshpass passes it through its own flag; `ps` on the HDU must not show it.
+    command = capture_command("10.42.10.10", "agi", "secret")
+    remote = command[-1]
+
+    assert "secret" not in remote
+    assert "sshpass" not in remote
+
+
+def test_capture_command_disables_host_key_prompting():
+    # The container has no known_hosts, so a prompt would hang the worker.
+    command = capture_command("10.42.10.10", "agi", "secret")
+
+    assert "StrictHostKeyChecking=no" in command
+    assert "UserKnownHostsFile=/dev/null" in command
+    assert "-o" in command
 
 
 class _ShortReadingStream:
-    """Hands back at most 3 bytes per read, like an unbuffered ALSA pipe."""
+    """Hands back at most 3 bytes per read, like an unbuffered pipe."""
 
     def __init__(self, payload):
         self.payload = payload
@@ -228,37 +266,27 @@ class _ShortReadingStream:
         return chunk
 
 
-def test_arecord_reader_loops_over_short_reads(monkeypatch):
-    reader = _ArecordPcm("hw:2,0")
+def test_remote_reader_loops_over_short_reads():
+    reader = _RemotePcm("10.42.10.10", "agi", "secret", "hw:2,0")
     payload = bytes(range(256)) * (reader.frame_bytes // 256)
     reader._process = types.SimpleNamespace(stdout=_ShortReadingStream(payload))
 
     assert reader.read() == payload
 
 
-def test_arecord_reader_reports_end_of_stream(monkeypatch):
-    reader = _ArecordPcm("hw:2,0")
+def test_remote_reader_reports_end_of_stream():
+    reader = _RemotePcm("10.42.10.10", "agi", "secret", "hw:2,0")
     short = b"\x00" * (reader.frame_bytes - 1)
     reader._process = types.SimpleNamespace(stdout=_ShortReadingStream(short))
 
     assert reader.read() is None
 
 
-def test_arecord_command_requests_named_four_channel_device():
-    command = _ArecordPcm("hw:2,0").command()
-
-    assert command[0] == "arecord"
-    assert command[command.index("-D") + 1] == "hw:2,0"
-    assert command[command.index("-c") + 1] == str(CHANNELS)
-    assert command[command.index("-r") + 1] == "16000"
-    assert command[command.index("-f") + 1] == "S16_LE"
-
-
-def test_arecord_reader_refuses_to_start_without_the_binary(monkeypatch):
+def test_remote_reader_refuses_to_start_without_the_ssh_tools(monkeypatch):
     monkeypatch.setattr(direction_card.shutil, "which", lambda _name: None)
 
-    with pytest.raises(RuntimeError, match="arecord is unavailable"):
-        _ArecordPcm("hw:2,0").open()
+    with pytest.raises(RuntimeError, match="unavailable in the driver image"):
+        _RemotePcm("10.42.10.10", "agi", "secret", "hw:2,0").open()
 
 
 # ---- plugin -----------------------------------------------------------
@@ -317,8 +345,11 @@ def uncalibrated(tmp_path, monkeypatch):
     return tmp_path
 
 
-def _plugin():
-    return SoundDirectionPlugin(_FakeNodes(), {"device": "hw:2,0"})
+def _plugin(password="secret"):
+    config = {"device": "hw:2,0", "ssh_host": "10.42.10.10", "ssh_user": "agi"}
+    if password is not None:
+        config["ssh_password"] = password
+    return SoundDirectionPlugin(_FakeNodes(), config)
 
 
 def test_calibration_validation_accepts_the_measured_basis(calibrated):
@@ -385,6 +416,32 @@ def test_info_reports_unavailable_without_calibration(uncalibrated):
 
     assert result["state"] == "unavailable"
     assert result["calibrated_directions"] == []
+
+
+def test_info_reports_unavailable_without_the_hdu_password(calibrated):
+    # Calibrated but unable to reach the array: say so, do not claim idle.
+    result = _plugin(password=None).dispatch("info", {})
+
+    assert result["state"] == "unavailable"
+    assert "ssh_password" in result["message"]
+    assert result["capture"] == {"host": "10.42.10.10", "user": "agi",
+                                 "device": "hw:2,0"}
+
+
+def test_start_refuses_without_the_hdu_password(calibrated):
+    plugin = _plugin(password=None)
+
+    assert plugin.dispatch("start", {})["state"] == "unavailable"
+    assert plugin._proc is None
+
+
+def test_tool_marks_the_hdu_password_as_sensitive():
+    # Packaging can only blank what the tool declares, so an undeclared secret
+    # would ship in clear text inside a shared Solution.
+    properties = _plugin().get_tool()["configSchema"]["properties"]
+
+    assert properties["ssh_password"]["format"] == "password"
+    assert properties["ssh_password"]["x-sensitive"] is True
 
 
 def test_config_round_trips_through_the_settings_file(calibrated, tmp_path):
@@ -517,14 +574,6 @@ class _FakeProcess:
     def terminate(self):
         self.signals.append(direction_card._SIGTERM)
         self.alive = False
-
-
-def test_worker_converts_sigterm_into_a_normal_exit():
-    # SystemExit is what lets the atexit hook run reader.close(); the default
-    # SIGTERM action would skip it and orphan arecord on hw:2,0.
-    with pytest.raises(SystemExit) as raised:
-        direction_card._exit_on_signal(direction_card._SIGTERM, None)
-    assert raised.value.code == 128 + direction_card._SIGTERM
 
 
 def test_terminate_signals_the_worker_and_waits(monkeypatch):

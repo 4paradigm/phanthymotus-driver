@@ -4666,10 +4666,9 @@ def build_plugins(config, namespace, ros2):
     if enabled("ext_mic"):
         plugins["ext_mic"] = MicPlugin(nodes, "ext_mic")
     if enabled("sound_direction"):
-        # The only card in the bundle that touches ALSA directly: AimDK v3.2
-        # publishes no raw multi-channel microphone stream, and
-        # /audiohal/audio/capture had zero publishers on the inspected A3.
-        # See direction_card.py for the evidence and the device constraints.
+        # The array is on the HDU while this driver runs on the ADU, so the card
+        # pulls `arecord` from the HDU over SSH. See direction_card.py for the
+        # measurements and the device constraints.
         plugin_class = _sound_direction_plugin()
         if plugin_class is not None:
             plugins["sound_direction"] = plugin_class(
