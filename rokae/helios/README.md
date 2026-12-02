@@ -78,14 +78,16 @@
 
 底盘前后两台 S10 相机不在选择器中：底盘配置当前 `read_rgb=0`，没有已验证的 RGB 数据源。此 Driver 不启用底盘 RGB、不重载避障感知、不把深度/红外画面当作 RGB。详细来源、采集约束及未完成事项见 [CAMERA_INTERFACE.md](CAMERA_INTERFACE.md)。
 
-部署片段以只读方式绑定 `/dev`，但容器 cgroup 只放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）和 Tegra VI 采集通道（`capture-vi-channel`），深度、红外、元数据及其他视频节点一律拒绝打开。不再逐个映射 `/dev/video*`：开机时相机节点比 Docker 晚几秒出现，逐节点映射会让整个容器（含 joints/battery）启动失败。Tegra VI 的次设备号由设备树通道决定，重启后 videoN 编号变化也不变；代码启动时同时核对 sysfs 设备名称和设备号，两者都匹配才打开。若硬件或设备树改变导致设备号变化，更新部署规则与 `SOURCES` 再用 bot 镜像验证，不能放开为整个 81 主设备号或使用 privileged。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15，与 G1/Go2 采图帧率一致）；先丢帧再缩放编码，避免堆积历史帧。
+部署片段只读挂载 `/dev` 和 `/run/udev`。容器 cgroup 放行五个彩色节点（81:26/38/44/46/48）、Tegra VI 采集通道（`capture-vi-channel`），以及 [深度卡](DEPTH_INTERFACE.md) 使用的头部 81:41/42/43 和胸部 81:29/30/31。白名单按次设备号逐项配置，包括所需的深度、元数据和子设备节点。开机时相机节点可能晚于 Docker 出现，因此挂载整个设备目录并用白名单限制访问。RGB 采集会核对 sysfs 名称与设备号。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15）。RGB 帧先丢帧再缩放编码，避免堆积。
 
 ## 本地验证
 
 仓库根目录安装本 Driver 的 requirements 及 pytest 后执行：
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_camera.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q \
+  tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py \
+  tests/test_helios_model.py tests/test_helios_camera.py tests/test_helios_depth.py
 python scripts/check_service_yml.py rokae/helios
 ```
 
