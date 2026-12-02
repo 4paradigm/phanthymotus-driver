@@ -1156,6 +1156,16 @@ class HeadGestureTests(RunningArmMixin, unittest.TestCase):
         self.assertLessEqual(elapsed, 3.55)
         self.assertEqual(2, len(segments))
 
+
+    def test_infeasible_short_duration_rejected_under_real_velocity_limit(self):
+        control = self.arm_plugin()
+        plugin = HeadGesturePlugin(control)
+        # Under real 0.45 rad/s ceiling, shake at 45 deg needs ~3.27s out + ~3.27s back.
+        res = plugin.dispatch("shake", {"angle_deg": 45, "duration_s": 0.5})
+        self.assertFalse(res["success"], res)
+        self.assertEqual("INVALID_ARGUMENT", res["code"])
+        self.assertGreater(res["min_duration_s"], 5.0)
+
     def test_bundle_registers_head_gesture_when_enabled(self):
         disabled = {name: {"enabled": False} for name in (
             "state", "estop", "loco", "motion", "tracking_motion",

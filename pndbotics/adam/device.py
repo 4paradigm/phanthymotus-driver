@@ -2739,13 +2739,36 @@ class HeadGesturePlugin:
         _, _, _, segment_span, default_cycles = self._GESTURES[action]
         cycle_steps = self._cycle_steps(action, angle_deg, segment_span)
         first_targets, first_preferred = cycle_steps[0]
+
+        if total_duration_s is not None:
+            hold_targets = self._hold_head_targets()
+            current_head = {
+                joint: self._control._seg_current[self._control._joint_index(joint)]
+                for _, joint, _, _ in HEAD_JOINT_CONTROLS.values()
+            }
+            first_budget = min(first_preferred, max(0.1, total_duration_s * 0.5))
+            min_first = self._expected_segment_span(current_head, first_targets, first_budget)
+            min_return = self._expected_segment_span(first_targets, hold_targets, 0.1)
+            min_total = round(min_first + min_return, 2)
+            if total_duration_s + 1e-6 < min_first + min_return:
+                return {
+                    "success": False,
+                    "code": "INVALID_ARGUMENT",
+                    "message": (
+                        f"duration_s={total_duration_s:g}s is shorter than the "
+                        f"velocity-limited minimum ({min_total:g}s) for "
+                        f"{action} at angle_deg={angle_deg:g}"
+                    ),
+                    "min_duration_s": min_total,
+                }
+        else:
+            first_budget = first_preferred
+
         action_id = f"adam_head_{action}_{uuid.uuid4().hex[:8]}"
 
         started_at = time.monotonic()
         with self._sequence_lock:
             self._sequence_id = None
-            first_budget = (min(first_preferred, max(0.05, total_duration_s * 0.5))
-                            if total_duration_s is not None else first_preferred)
             error = self._control._set_targets(
                 first_targets,
                 preferred_span=first_budget,
