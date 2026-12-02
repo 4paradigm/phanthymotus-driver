@@ -99,6 +99,11 @@ plugins:
     enabled: true
   ext_mic:
     enabled: true
+  sound_direction:
+    enabled: true
+    # ES7210 four-channel array. The device must be named explicitly:
+    # /etc/asound.conf points `default` at hw:ad82128,0 -- a different codec.
+    device: "hw:2,0"
   speaker:
     enabled: true
   interaction:

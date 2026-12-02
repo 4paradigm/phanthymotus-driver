@@ -33,6 +33,7 @@ cards:
   - { name: spatial_map,   type: sensor }
   - { name: mic,           type: sensor }
   - { name: ext_mic,       type: sensor }
+  - { name: sound_direction, type: sensor }
   # --- resources / catalogs ---
   - { name: model,         type: resource }
   # --- actuators ---

@@ -4553,6 +4553,27 @@ class SpatialMapPlugin:
         raise ValueError(f"spatial_map: unknown action {action!r}")
 
 
+def _sound_direction_plugin():
+    """Import the direction card lazily; return None when it cannot be built.
+
+    Kept out of the module import path on purpose.  The card needs numpy and
+    `arecord`, and a bundle that refuses to start because one optional sensor
+    is missing takes the other 34 cards down with it.  Withholding the card
+    entirely -- rather than exposing a tool that fails every call -- is the
+    same rule `loco` / `waist_control` / `face_play` follow when
+    `ros2_plugin_proto` is not importable.
+    """
+    try:
+        from .direction_card import SoundDirectionPlugin
+    except ImportError:
+        try:
+            from direction_card import SoundDirectionPlugin
+        except ImportError as exc:
+            print(f"[sound_direction] card withheld: {exc}", flush=True)
+            return None
+    return SoundDirectionPlugin
+
+
 def build_plugins(config, namespace, ros2):
     """Instantiate every enabled plugin, mirroring X2's build_plugins.
 
@@ -4644,6 +4665,15 @@ def build_plugins(config, namespace, ros2):
         plugins["mic"] = MicPlugin(nodes, "mic")
     if enabled("ext_mic"):
         plugins["ext_mic"] = MicPlugin(nodes, "ext_mic")
+    if enabled("sound_direction"):
+        # The only card in the bundle that touches ALSA directly: AimDK v3.2
+        # publishes no raw multi-channel microphone stream, and
+        # /audiohal/audio/capture had zero publishers on the inspected A3.
+        # See direction_card.py for the evidence and the device constraints.
+        plugin_class = _sound_direction_plugin()
+        if plugin_class is not None:
+            plugins["sound_direction"] = plugin_class(
+                nodes, plugins_cfg.get("sound_direction") or {})
     if enabled("speaker"):
         plugins["speaker"] = SpeakerPlugin(nodes)
     if enabled("interaction"):

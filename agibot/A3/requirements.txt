@@ -1,3 +1,8 @@
 PyYAML==6.0.2
 requests==2.32.3
 protobuf>=3.31.12,<6
+# sound_direction: GCC-PHAT and the least-squares angle fit are numpy.  The
+# range is wide on purpose -- the ROS base image already ships a 1.26+ build on
+# both Humble (3.10) and Jazzy (3.12), and pinning tighter here would force a
+# second numpy into the image for no benefit.
+numpy>=1.26,<3

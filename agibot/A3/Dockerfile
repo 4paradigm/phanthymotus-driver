@@ -4,6 +4,17 @@ ARG PYPI_MIRROR=https://pypi.org/simple/
 ARG A3_AIMDK_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/agibot/a3_aimdk-3.2.0-py3-none-any.whl
 ARG A3_AIMDK_SHA256=2ce4ede82a5e82f4724414c0cb82f9966538b7232eef6cf70c96c1b6dd55edb4
 
+# `alsa-utils` supplies `arecord`, the capture path for the sound_direction card
+# (agibot/A3/direction_card.py).  pyalsaaudio would need libasound2-dev plus a
+# host compiler on aarch64, whereas arecord is one package and is what the rest
+# of the fleet already captures through (deep_robotics/s10_pro/audio.py,
+# x-humanoid/tianyi2.0/audio_sender.py).  It is the only apt dependency this
+# image adds: the AimDK wheel arrives from COS and the ROS interfaces are
+# colcon-built below.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends alsa-utils && \
+    rm -rf /var/lib/apt/lists/*
+
 # The robot publishes Jazzy ROS types. Keep the main participant on FastDDS so
 # its type-hash negotiation matches the robot; the isolated domain-42 bridge
 # also uses FastDDS in its child workers. The base image already provides the
@@ -31,6 +42,10 @@ RUN cd /tmp/a3_ws && \
 WORKDIR /work
 COPY common/ /work/common/
 COPY main.py device.py domain_bridge.py config.yaml driver.yaml /work/agibot/A3/
+# sound_direction / direction_card must sit beside device.py: _sound_direction_plugin()
+# imports `direction_card` as a flat module, and the worker subprocess is started
+# with `/work/agibot/A3` on sys.path for the same reason.
+COPY sound_direction.py direction_card.py /work/agibot/A3/
 COPY zenoh_bridge.sh jazzy_relay.py jazzy_relay.sh /work/agibot/A3/
 RUN chmod 0755 /work/agibot/A3/zenoh_bridge.sh /work/agibot/A3/jazzy_relay.sh
 COPY resource/ /work/agibot/A3/resource/
@@ -47,4 +62,4 @@ COPY deploy/ /deploy/
 # is to keep raw rclpy output plain so every consumer sees identical records.
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 PYTHONPATH=/work
 EXPOSE 15719
-CMD ["/bin/bash", "-c", "set -e; source /opt/ros/humble/setup.bash; source /tmp/a3_ws/install/setup.bash; if [ \"${A3_JAZZY_RELAY:-0}\" = 1 ]; then python3 -c 'import sys; sys.path.insert(0, \"/work/agibot/A3\"); import main; main._select_profile()'; if ! /work/agibot/A3/jazzy_relay.sh start; then echo '[fatal] host Jazzy relay is required for A3 cameras; provision host Jazzy Python with numpy and cv2 before deployment' >&2; exit 1; fi; trap '/work/agibot/A3/jazzy_relay.sh stop || true' EXIT; fi; python3 -c 'from audio_msgs.msg import AudioCapture, AudioPlayback; print(\"[audio] audio_msgs AudioCapture/AudioPlayback available\", flush=True)' || { echo '[warn] A3 audio_msgs unavailable — mic/speaker degraded'; }; python3 -c 'from ros2_plugin_proto.msg import RosMsgWrapper; print(\"[ros2_plugin_proto] RosMsgWrapper available\", flush=True)' || { echo '[warn] ros2_plugin_proto unavailable — wrapper command cards degraded'; }; python3 -c 'from aimdk.protocol.hal.bms.hal_bms_channel_pb2 import BmsStateChannel; from aimdk.protocol.hal.state.hal_state_channel_pb2 import EmergencyStateChannel; print(\"[a3_aimdk] 3.2.0 protobuf available\", flush=True)' || { echo '[warn] a3_aimdk protobuf import failed — battery/estop degraded'; }; python3 /work/agibot/A3/main.py"]
+CMD ["/bin/bash", "-c", "set -e; source /opt/ros/humble/setup.bash; source /tmp/a3_ws/install/setup.bash; if [ \"${A3_JAZZY_RELAY:-0}\" = 1 ]; then python3 -c 'import sys; sys.path.insert(0, \"/work/agibot/A3\"); import main; main._select_profile()'; if ! /work/agibot/A3/jazzy_relay.sh start; then echo '[fatal] host Jazzy relay is required for A3 cameras; provision host Jazzy Python with numpy and cv2 before deployment' >&2; exit 1; fi; trap '/work/agibot/A3/jazzy_relay.sh stop || true' EXIT; fi; python3 -c 'from audio_msgs.msg import AudioCapture, AudioPlayback; print(\"[audio] audio_msgs AudioCapture/AudioPlayback available\", flush=True)' || { echo '[warn] A3 audio_msgs unavailable — mic/speaker degraded'; }; python3 -c 'from ros2_plugin_proto.msg import RosMsgWrapper; print(\"[ros2_plugin_proto] RosMsgWrapper available\", flush=True)' || { echo '[warn] ros2_plugin_proto unavailable — wrapper command cards degraded'; }; python3 -c 'from aimdk.protocol.hal.bms.hal_bms_channel_pb2 import BmsStateChannel; from aimdk.protocol.hal.state.hal_state_channel_pb2 import EmergencyStateChannel; print(\"[a3_aimdk] 3.2.0 protobuf available\", flush=True)' || { echo '[warn] a3_aimdk protobuf import failed — battery/estop degraded'; }; command -v arecord >/dev/null && echo '[sound_direction] arecord available' || echo '[warn] arecord missing — sound_direction card withholds itself'; python3 /work/agibot/A3/main.py"]
