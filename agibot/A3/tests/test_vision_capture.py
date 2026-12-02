@@ -194,6 +194,7 @@ def test_unknown_action_returns_none(snapshot, latest_frames, tmp_path):
     rv = card.dispatch("record_video", {})
     assert rv["ok"] is True
     assert rv["state"] == "queued"
+    card.response_sent(rv["action_id"])
 
 
 def test_tool_contract(snapshot, latest_frames):
@@ -205,6 +206,8 @@ def test_tool_contract(snapshot, latest_frames):
     assert actions == ["capture_photo", "list", "delete", "info", "record_video"]
     assert "record_video" in actions  # 二期录像
     assert "position" not in tool["inputSchema"]["properties"]  # 一期单机位
+    # additionalProperties=false，别名必须在 schema 里申报，否则 MCP 层直接拒绝。
+    assert tool["inputSchema"]["properties"]["photo_name"]["deprecated"] is True
     # 拍照同步返回路径，不申报 x-completion；录像走异步 ACP（x-completion）
     assert "x-completion" in tool["inputSchema"]
 
@@ -268,6 +271,7 @@ def test_recording_is_queued_then_reported_once(snapshot, latest_frames, tmp_pat
     assert queued["ok"] is True and queued["state"] == "queued"
     assert queued["requested_duration_s"] == snapshot.DEFAULT_RECORD_DURATION_S
     assert queued["include_audio"] is True
+    card.response_sent(queued["action_id"])
     assert av.entered.wait(3)
     assert av.seen[0]["duration_s"] == snapshot.DEFAULT_RECORD_DURATION_S
     av.release.set()
@@ -293,7 +297,8 @@ def test_completed_recording_event_has_file_metadata(snapshot, latest_frames, tm
     av = FakeAV({"ok": True, "media_type": "video", "file_path": str(clip)})
     monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
     card, _, _ = make_card(snapshot, latest_frames, tmp_path)
-    card.dispatch("record_video", {})
+    queued = card.dispatch("record_video", {})
+    card.response_sent(queued["action_id"])
     assert av.entered.wait(3)
     av.release.set()
     event = acp.get(timeout=3)
@@ -308,6 +313,7 @@ def test_second_recording_is_refused_while_one_runs(snapshot, latest_frames, tmp
     monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
     card, _, _ = make_card(snapshot, latest_frames, tmp_path)
     first = card.dispatch("record_video", {})
+    card.response_sent(first["action_id"])
     assert av.entered.wait(3)
     busy = card.dispatch("record_video", {})
     assert busy["code"] == "RECORD_IN_PROGRESS" and busy["action_id"] == first["action_id"]
@@ -320,6 +326,7 @@ def test_stop_cancels_the_recording(snapshot, latest_frames, tmp_path, monkeypat
     monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
     card, _, _ = make_card(snapshot, latest_frames, tmp_path)
     queued = card.dispatch("record_video", {})
+    card.response_sent(queued["action_id"])
     assert av.entered.wait(3)
     stopped = card.dispatch("stop", {})
     assert stopped["ok"] is True and stopped["action_id"] == queued["action_id"]
@@ -335,10 +342,14 @@ def test_audio_option_is_validated(snapshot, latest_frames, tmp_path):
     assert card.dispatch("record_video", {"include_audio": "yes"})["code"] == "INVALID_AUDIO_OPTION"
 
 
-def test_missing_encoder_module_is_an_error_event(snapshot, latest_frames, tmp_path, monkeypatch, acp):
+def test_early_failure_waits_for_the_dispatch_response(snapshot, latest_frames, tmp_path, monkeypatch, acp):
+    """A worker that fails before the response is sent must not emit ACP first."""
     monkeypatch.setattr(snapshot, "import_av_recording", lambda: None)
     card, _, _ = make_card(snapshot, latest_frames, tmp_path)
-    card.dispatch("record_video", {})
+    queued = card.dispatch("record_video", {})
+    time.sleep(0.1)
+    assert acp.empty()  # nothing may beat the dispatch response
+    card.response_sent(queued["action_id"])
     event = acp.get(timeout=3)
     assert event["status"] == "error"
     assert event["result"]["code"] == "AV_RECORD_FAILED"

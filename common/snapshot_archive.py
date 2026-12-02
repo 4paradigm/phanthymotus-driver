@@ -407,6 +407,14 @@ class RecordingSlot:
             active["state"] = status
             active["finished"] = True
         try:
+            response_event = active.get("response_event")
+            if response_event is not None:
+                # Agent Core registers the pending action only after it receives
+                # the dispatch response carrying this action_id. Waiting here
+                # keeps a fast failure from racing that response.
+                if not response_event.wait(timeout=10):
+                    print(f"[{self._tool}] dispatch response not confirmed after 10 s; "
+                          f"notifying action {active['action_id']} anyway", flush=True)
             if self._notify is not None:
                 self._notify(active["action_id"], status, result)
             else:

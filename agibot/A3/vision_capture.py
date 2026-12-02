@@ -10,6 +10,7 @@ FrameSource adapter）、卡片契约、录像编码（av_recording.py）。存�
 在 `common/snapshot_archive.py`。
 """
 
+import threading
 from pathlib import Path
 
 from common import snapshot_archive as sa
@@ -79,6 +80,10 @@ class VisionCapturePlugin:
         # record_av 持同一把锁读写 active，取消与终态提交因此互斥。
         self._recorder = sa.RecordingSlot(self.PREFIX, failure_code="AV_RECORD_FAILED")
         self._recording_lock = self._recorder.lock
+        # 录像的 ACP 终态必须等 MCP 把带 action_id 的响应发出去之后再发，
+        # 否则快失败会和 dispatch 响应赛跑，Agent Core 还没登记 pending action。
+        self._response_events = {}
+        self._response_lock = threading.Lock()
         # executor_core（core domain 42）：录像订阅的 input_node 挂在这上面。
         self._executor = executor
         namespace = getattr(nodes, "namespace", "agibot_a3")
@@ -99,6 +104,8 @@ class VisionCapturePlugin:
                         "enum": ["capture_photo", "list", "delete", "info", "record_video"],
                     },
                     "image_name": {"type": "string", "description": "照片文件名，不含 .jpg；留空则自动命名。"},
+                    "photo_name": {"type": "string", "deprecated": True,
+                                   "description": "image_name 的过渡别名（as2w 口径）；新调用请用 image_name。"},
                     "name": {"type": "string", "description": "删除时填写完整的 .jpg 文件名。"},
                     "include_audio": {"type": "boolean", "default": True,
                                       "description": "录像必带麦克风音轨；只接受 true（可省略）。"},
@@ -108,7 +115,7 @@ class VisionCapturePlugin:
                 # record_video 走异步 ACP 通知（与 G1 同款），见 x-completion。
                 "x-completion": {"actions": ["record_video"], "timeout": DEFAULT_RECORD_DURATION_S + 45},
                 "x-action-params": {
-                    "capture_photo": {"params": ["image_name"], "description": "保存胸前相机当前画面为 JPEG。"},
+                    "capture_photo": {"params": ["image_name", "photo_name"], "description": "保存胸前相机当前画面为 JPEG。"},
                     "list": {"params": [], "description": "列出已保存的照片和录像。"},
                     "delete": {"params": ["name"], "description": "按完整文件名删除照片或录像。"},
                     "info": {"params": [], "description": "查看存档目录、最近一次拍照与录像结果。"},
@@ -126,6 +133,13 @@ class VisionCapturePlugin:
 
     def shutdown(self):
         pass
+
+    def response_sent(self, action_id):
+        """MCP 已发出带该 action_id 的响应；放行录像的 ACP 终态。"""
+        with self._response_lock:
+            event = self._response_events.pop(action_id, None)
+        if event is not None:
+            event.set()
 
     def dispatch(self, action, args):
         args = args or {}
@@ -178,10 +192,14 @@ class VisionCapturePlugin:
             return sa.error("INVALID_AUDIO_OPTION", "include_audio must be a boolean")
         if not include_audio:
             return sa.error("AUDIO_REQUIRED", "A3 vision_capture requires audio for video recording")
+        response_event = threading.Event()
         admitted = self._recorder.start(
-            self._record_av, duration_s=DEFAULT_RECORD_DURATION_S, include_audio=True)
+            self._record_av, duration_s=DEFAULT_RECORD_DURATION_S, include_audio=True,
+            response_event=response_event)
         if not admitted["ok"]:
             return admitted
+        with self._response_lock:
+            self._response_events[admitted["action_id"]] = response_event
         return {**admitted, "media_type": "video",
                 "requested_duration_s": DEFAULT_RECORD_DURATION_S, "include_audio": True,
                 "message": "Video recording started; completion will be reported asynchronously."}
