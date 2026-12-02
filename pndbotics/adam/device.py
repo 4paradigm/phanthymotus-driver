@@ -2421,6 +2421,328 @@ class HeadControlPlugin:
                 "duration_s": span, "protocol": "rt/lowcmd"}
 
 
+class HeadGesturePlugin:
+    """Semantic head gestures played through the shared upper-body controller.
+
+    Each gesture is a bounded trajectory on ``neckYaw`` and ``neckPitch`` that
+    delegates every write to ``ArmControlPlugin`` so all 31-motor packet safety
+    checks, velocity clamping, and control-domain guards remain authoritative.
+    """
+
+    PREFIX = "head_gesture"
+
+    # Calm head-motion speed ceiling (~26 deg/s) so nods, shakes and scans
+    # look natural and keep the head-mounted ZED camera stable.
+    _GESTURE_VELOCITY_RAD_S = 0.45
+    _SEQUENCE_TIMEOUT_S = 70
+
+    # action -> (title, default amplitude deg, max safe amplitude deg,
+    #            default segment span s, default cycles)
+    _GESTURES = {
+        "nod": ("Nod", 15.0, 35.0, 0.45, 2),
+        "shake": ("Shake", 20.0, 45.0, 0.5, 2),
+        "look_around": ("Look Around", 35.0, 50.0, 1.0, 1),
+    }
+
+    def __init__(self, control: ArmControlPlugin):
+        self._control = control
+        self._sequence_lock = threading.Lock()
+        self._sequence_id = None
+
+    def get_tool(self):
+        actions = [*self._GESTURES, "reset", "stop", "info"]
+        action_options = [
+            {"const": "nod", "title": "nod"},
+            {"const": "shake", "title": "shake"},
+            {"const": "look_around", "title": "look_around"},
+            {"const": "reset", "title": "reset"},
+            {"const": "stop", "title": "stop"},
+            {"const": "info", "title": "info"},
+        ]
+        properties = {
+            "action": {"type": "string", "enum": actions, "oneOf": action_options},
+            "angle_deg": {
+                "type": "number",
+                "title": "Angle (deg)",
+                "minimum": 5.0,
+                "maximum": 50.0,
+                "multipleOf": 1.0,
+                "description": (
+                    "Optional single-side swing amplitude in degrees. "
+                    "Defaults: nod=15 (max 35), shake=20 (max 45), "
+                    "look_around=35 (max 50)."
+                ),
+            },
+            "duration_s": {
+                "type": "number",
+                "title": "Duration (s)",
+                "minimum": 0.5,
+                "maximum": 60.0,
+                "description": (
+                    "Optional total duration in seconds to loop the gesture "
+                    "before smoothly returning to center; omit for default "
+                    "cycles (nod/shake: 2 cycles, look_around: 1 cycle)."
+                ),
+            },
+        }
+        action_params = {
+            "nod": {
+                "params": ["angle_deg", "duration_s"],
+                "description": "Nod head and return to center; set duration_s to keep nodding.",
+            },
+            "shake": {
+                "params": ["angle_deg", "duration_s"],
+                "description": "Shake head left-right and return to center; set duration_s to keep shaking.",
+            },
+            "look_around": {
+                "params": ["angle_deg", "duration_s"],
+                "description": "Scan left and right smoothly, then return to center.",
+            },
+            "reset": {
+                "params": [],
+                "description": "Cancel any running head gesture and return head to initial hold angles.",
+            },
+            "stop": {
+                "params": [],
+                "description": "Immediately cancel any running head gesture and stop upper-body publishing.",
+            },
+            "info": {
+                "params": [],
+                "description": "Inspect head/upper-body controller state.",
+            },
+        }
+        return {
+            "name": "head_gesture",
+            "type": "actuator",
+            "description": (
+                "Adam Pro semantic head gestures (nod, shake, look_around, reset) "
+                "over DDS rt/lowcmd within +/-60 deg neck limits. Supports optional "
+                "duration_s looping, automatic return to center, and immediate stop. "
+                "Precondition: robot standing with upper-body channel free."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": properties,
+                "required": ["action"],
+                "additionalProperties": False,
+                "x-action-params": action_params,
+                "x-resource": ["adam_upper_body"],
+                "x-completion": {
+                    "actions": list(self._GESTURES),
+                    "timeout": self._SEQUENCE_TIMEOUT_S,
+                },
+            },
+        }
+
+    def start(self):
+        return self._control.start()
+
+    def stop(self):
+        self._cancel_sequence()
+        return self._control.stop()
+
+    def _cancel_sequence(self):
+        with self._sequence_lock:
+            self._sequence_id = None
+
+    def _sequence_cancelled(self, action_id: str) -> bool:
+        with self._sequence_lock:
+            return self._sequence_id != action_id
+
+    def _hold_sequence(self, action_id: str, seconds: float) -> bool:
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        while True:
+            if self._sequence_cancelled(action_id):
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            time.sleep(min(0.05, remaining))
+
+    def _finish_sequence(self, action_id: str, status: str, result: dict):
+        with self._sequence_lock:
+            if self._sequence_id == action_id:
+                self._sequence_id = None
+        _notify_action_completion(action_id, status, result, self.PREFIX)
+
+    def _validate_amplitude(self, action: str, raw_angle: object) -> float:
+        _, default_deg, max_deg, _, _ = self._GESTURES[action]
+        if raw_angle is None:
+            return default_deg
+        if isinstance(raw_angle, bool):
+            raise ValueError("angle_deg must be a finite number")
+        try:
+            value = float(raw_angle)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("angle_deg must be a finite number") from exc
+        if not math.isfinite(value):
+            raise ValueError("angle_deg must be a finite number")
+        if value < 5.0 or value > max_deg:
+            raise ValueError(
+                f"{action} angle_deg must be within [5, {max_deg:g}] degrees")
+        return value
+
+    def _validate_duration(self, raw_duration: object) -> float | None:
+        if raw_duration is None:
+            return None
+        if isinstance(raw_duration, bool):
+            raise ValueError("duration_s must be a finite number")
+        try:
+            value = float(raw_duration)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("duration_s must be a finite number") from exc
+        if not math.isfinite(value) or value < 0.5 or value > 60.0:
+            raise ValueError("duration_s must be within [0.5, 60] seconds")
+        return value
+
+    def _hold_head_targets(self) -> dict:
+        return {
+            joint: self._control._hold_q[self._control._joint_index(joint)]
+            for _, joint, _, _ in HEAD_JOINT_CONTROLS.values()
+        }
+
+    def _cycle_steps(self, action: str, angle_deg: float, segment_span: float) -> list[tuple[dict, float]]:
+        if action == "nod":
+            down = dict(_head_target_radians("pitch", angle_deg) for _ in (0,))
+            up = dict(_head_target_radians("pitch", -angle_deg * 0.4) for _ in (0,))
+            return [(down, segment_span), (up, segment_span)]
+        if action == "shake":
+            left = dict(_head_target_radians("yaw", angle_deg) for _ in (0,))
+            right = dict(_head_target_radians("yaw", -angle_deg) for _ in (0,))
+            return [(left, segment_span), (right, segment_span)]
+        left = dict(_head_target_radians("yaw", angle_deg) for _ in (0,))
+        right = dict(_head_target_radians("yaw", -angle_deg) for _ in (0,))
+        return [(left, segment_span), (right, segment_span * 1.4)]
+
+    def _play_sequence(self, action: str, angle_deg: float, action_id: str,
+                       first_span: float, cycle_steps: list[tuple[dict, float]],
+                       segment_span: float, default_cycles: int,
+                       total_duration_s: float | None):
+        status = "completed"
+        result = {"gesture": action, "angle_deg": angle_deg}
+        end_deadline = (time.monotonic() + total_duration_s
+                        if total_duration_s is not None else None)
+        try:
+            if not self._hold_sequence(action_id, first_span):
+                status = "cancelled"
+                result = {"gesture": action, "reason": "superseded or stopped"}
+                return
+
+            def _run_step(targets: dict, step_span: float) -> bool:
+                nonlocal status, result
+                with self._sequence_lock:
+                    if self._sequence_id != action_id:
+                        status = "cancelled"
+                        result = {"gesture": action,
+                                  "reason": "superseded or stopped"}
+                        return False
+                    error = self._control._set_targets(
+                        targets,
+                        preferred_span=step_span,
+                        velocity_limit=self._GESTURE_VELOCITY_RAD_S,
+                    )
+                    actual_span = self._control._active_segment_span()
+                if error:
+                    status = "failed"
+                    result = {"gesture": action, "error": error}
+                    return False
+                if not self._hold_sequence(action_id, actual_span):
+                    status = "cancelled"
+                    result = {"gesture": action,
+                              "reason": "superseded or stopped"}
+                    return False
+                return True
+
+            if end_deadline is None:
+                remaining = [*cycle_steps[1:]]
+                for _ in range(default_cycles - 1):
+                    remaining.extend(cycle_steps)
+                for targets, step_span in remaining:
+                    if not _run_step(targets, step_span):
+                        return
+            else:
+                idx = 1 % len(cycle_steps)
+                while time.monotonic() < end_deadline:
+                    targets, step_span = cycle_steps[idx]
+                    if not _run_step(targets, step_span):
+                        return
+                    idx = (idx + 1) % len(cycle_steps)
+
+            _run_step(self._hold_head_targets(), segment_span)
+        except Exception as exc:
+            status = "failed"
+            result = {"gesture": action, "error": str(exc)}
+        finally:
+            self._finish_sequence(action_id, status, result)
+
+    def dispatch(self, action, args):
+        if action == "stop":
+            self._cancel_sequence()
+            return self._control.dispatch("stop", args)
+        if action in ("start", "info"):
+            return self._control.dispatch(action, args)
+        if action == "reset":
+            error = self._control._ready_error()
+            if error:
+                return error
+            with self._sequence_lock:
+                self._sequence_id = None
+                error = self._control._set_targets(
+                    self._hold_head_targets(),
+                    velocity_limit=self._GESTURE_VELOCITY_RAD_S,
+                )
+            return error or {
+                "success": True,
+                "state": "active",
+                "gesture": "reset",
+                "protocol": "rt/lowcmd",
+            }
+        if action not in self._GESTURES:
+            return None
+        try:
+            angle_deg = self._validate_amplitude(action, args.get("angle_deg"))
+            total_duration_s = self._validate_duration(args.get("duration_s"))
+        except (TypeError, ValueError) as exc:
+            return {"success": False, "code": "INVALID_ARGUMENT",
+                    "message": str(exc)}
+        error = self._control._ready_error()
+        if error:
+            return error
+        _, _, _, segment_span, default_cycles = self._GESTURES[action]
+        cycle_steps = self._cycle_steps(action, angle_deg, segment_span)
+        first_targets, first_preferred = cycle_steps[0]
+        action_id = f"adam_head_{action}_{uuid.uuid4().hex[:8]}"
+
+        with self._sequence_lock:
+            self._sequence_id = None
+            error = self._control._set_targets(
+                first_targets,
+                preferred_span=first_preferred,
+                velocity_limit=self._GESTURE_VELOCITY_RAD_S,
+            )
+            if error:
+                return error
+            first_span = self._control._active_segment_span()
+            self._sequence_id = action_id
+
+        threading.Thread(
+            target=self._play_sequence,
+            args=(action, angle_deg, action_id, first_span, cycle_steps,
+                  segment_span, default_cycles, total_duration_s),
+            daemon=True,
+            name=f"adam_head_{action}",
+        ).start()
+        return {
+            "success": True,
+            "state": "active",
+            "gesture": action,
+            "angle_deg": angle_deg,
+            "duration_s": total_duration_s,
+            "action_id": action_id,
+            "protocol": "rt/lowcmd",
+        }
+
+
 class ArmGesturePlugin:
     """Named arm gestures played through the shared upper-body controller.
 
@@ -5079,6 +5401,8 @@ class AdamDeviceBundle:
                 self._plugins.append(WaistControlPlugin(p))
             if plugins_cfg.get("head", {}).get("enabled", True):
                 self._plugins.append(HeadControlPlugin(p))
+            if plugins_cfg.get("head_gesture", {}).get("enabled", True):
+                self._plugins.append(HeadGesturePlugin(p))
         if hand_state_enabled and self._hand_state_cache is not None and self._ros2_enabled:
             p = HandStatePlugin(
                 plugins_cfg.get("hand_state", {}), namespace, executor,

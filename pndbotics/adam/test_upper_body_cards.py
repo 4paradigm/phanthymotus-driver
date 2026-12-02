@@ -25,7 +25,8 @@ from device import (ADAM_PRO_JOINTS, ARM_JOINT_CONTROLS, ARM_POSES,
                     HAND_DEFAULT_OPEN, HAND_DEFAULT_THUMB_CLOSE,
                     HEAD_JOINT_CONTROLS, WAIST_JOINT_CONTROLS,
                     ArmControlPlugin, ArmGesturePlugin, HandGesturePlugin,
-                    HandPlugin, HeadControlPlugin, WaistControlPlugin,
+                    HandPlugin, HeadControlPlugin,
+    HeadGesturePlugin, WaistControlPlugin,
                     AdamDeviceBundle)
 from test_arm_controls import _FakePublisher, _fake_lowcmd, _prime_arm_plugin
 
@@ -908,7 +909,6 @@ class RemovedGestureTests(unittest.TestCase):
                 content = stream.read()
             self.assertNotIn("arm_gesture", content, filename)
             self.assertNotIn("waist_gesture", content, filename)
-            self.assertNotIn("head_gesture", content, filename)
 
     def test_bundle_does_not_register_removed_gesture_cards(self):
         disabled = {name: {"enabled": False} for name in (
@@ -932,6 +932,150 @@ class RemovedGestureTests(unittest.TestCase):
         self.assertIn("arm_control", bundle._tool_map)
         self.assertNotIn("arm_gesture", bundle._tool_map)
         self.assertIn("waist_control", bundle._tool_map)
+
+
+
+class HeadGestureTests(RunningArmMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.completions = []
+        self._orig_notify = device._notify_action_completion
+        device._notify_action_completion = (
+            lambda action_id, status, result, source="":
+                self.completions.append((action_id, status, result, source))
+        )
+
+    def tearDown(self):
+        device._notify_action_completion = self._orig_notify
+        super().tearDown()
+
+    def _wait_for_completion(self, action_id, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for item in self.completions:
+                if item[0] == action_id:
+                    return item
+            time.sleep(0.02)
+        self.fail(f"timed out waiting for completion of {action_id}")
+
+    def test_schema_is_english_and_reset_has_no_duration(self):
+        tool = HeadGesturePlugin(self.arm_plugin()).get_tool()
+        schema = tool["inputSchema"]
+        self.assertEqual("head_gesture", tool["name"])
+        self.assertEqual("actuator", tool["type"])
+        self.assertEqual(
+            ["nod", "shake", "look_around", "reset", "stop", "info"],
+            schema["properties"]["action"]["enum"],
+        )
+        self.assertEqual([], schema["x-action-params"]["reset"]["params"])
+        self.assertEqual(["adam_upper_body"], schema["x-resource"])
+        self.assertEqual(
+            ["nod", "shake", "look_around"],
+            schema["x-completion"]["actions"],
+        )
+        # Ensure all advertised titles are ASCII English
+        for opt in schema["properties"]["action"]["oneOf"]:
+            self.assertTrue(opt["title"].isascii(), opt)
+
+    def test_nod_default_cycles_returns_to_hold_position(self):
+        control = self.arm_plugin()
+        plugin = HeadGesturePlugin(control)
+        plugin._GESTURE_VELOCITY_RAD_S = 100.0
+        control._MAX_VELOCITY_RAD_S = 100.0
+        plugin._GESTURES = {
+            **plugin._GESTURES,
+            "nod": ("Nod", 15.0, 35.0, 0.05, 2),
+        }
+
+        result = plugin.dispatch("nod", {"angle_deg": 12})
+        self.assertTrue(result["success"], result)
+        self.assertEqual("nod", result["gesture"])
+        self.assertIsNone(result["duration_s"])
+
+        _, status, payload, source = self._wait_for_completion(result["action_id"])
+        self.assertEqual("completed", status)
+        self.assertEqual("nod", payload["gesture"])
+        self.assertEqual("head_gesture", source)
+
+        pitch_idx = ADAM_PRO_JOINTS.index("neckPitch")
+        self.assertAlmostEqual(
+            control._target_q[pitch_idx], control._hold_q[pitch_idx], places=6)
+
+    def test_duration_s_loops_gesture_for_total_duration_then_resets(self):
+        control = self.arm_plugin()
+        plugin = HeadGesturePlugin(control)
+        plugin._GESTURE_VELOCITY_RAD_S = 100.0
+        control._MAX_VELOCITY_RAD_S = 100.0
+        plugin._GESTURES = {
+            **plugin._GESTURES,
+            "shake": ("Shake", 20.0, 45.0, 0.05, 2),
+        }
+
+        start_t = time.monotonic()
+        result = plugin.dispatch("shake", {"angle_deg": 15, "duration_s": 0.5})
+        self.assertTrue(result["success"], result)
+        self.assertEqual(0.5, result["duration_s"])
+
+        _, status, payload, _ = self._wait_for_completion(result["action_id"])
+        elapsed = time.monotonic() - start_t
+        self.assertEqual("completed", status)
+        self.assertEqual("shake", payload["gesture"])
+        self.assertGreaterEqual(elapsed, 0.45)
+
+        yaw_idx = ADAM_PRO_JOINTS.index("neckYaw")
+        self.assertAlmostEqual(
+            control._target_q[yaw_idx], control._hold_q[yaw_idx], places=6)
+
+    def test_stop_and_reset_cancel_running_gesture(self):
+        control = self.arm_plugin()
+        plugin = HeadGesturePlugin(control)
+        res = plugin.dispatch("shake", {"duration_s": 5.0})
+        self.assertTrue(res["success"], res)
+
+        reset_res = plugin.dispatch("reset", {})
+        self.assertTrue(reset_res["success"], reset_res)
+        self.assertEqual("reset", reset_res["gesture"])
+        self.assertNotIn("duration_s", reset_res)
+        _, status, _, _ = self._wait_for_completion(res["action_id"])
+        self.assertEqual("cancelled", status)
+        for _, joint, _, _ in HEAD_JOINT_CONTROLS.values():
+            idx = ADAM_PRO_JOINTS.index(joint)
+            self.assertAlmostEqual(
+                control._target_q[idx], control._hold_q[idx], places=6)
+
+    def test_invalid_arguments_and_unknown_action_rejected(self):
+        plugin = HeadGesturePlugin(self.arm_plugin())
+        for bad_angle in (1, 40, -10, True, "abc"):
+            res = plugin.dispatch("nod", {"angle_deg": bad_angle})
+            self.assertFalse(res["success"], (bad_angle, res))
+            self.assertEqual("INVALID_ARGUMENT", res["code"])
+        for bad_dur in (0.1, 61.0, -2, True, "abc"):
+            res = plugin.dispatch("nod", {"duration_s": bad_dur})
+            self.assertFalse(res["success"], (bad_dur, res))
+            self.assertEqual("INVALID_ARGUMENT", res["code"])
+        self.assertIsNone(plugin.dispatch("nonexistent", {}))
+
+    def test_bundle_registers_head_gesture_when_enabled(self):
+        disabled = {name: {"enabled": False} for name in (
+            "state", "estop", "loco", "motion", "tracking_motion",
+            "camera", "vision_capture", "hand", "hand_gesture",
+            "hand_state", "model",
+        )}
+        config = {
+            "variant": "pro",
+            "plugins": {
+                **disabled,
+                "arm": {"enabled": True},
+                "waist": {"enabled": True},
+                "head": {"enabled": True},
+                "head_gesture": {"enabled": True},
+            },
+        }
+        bundle = AdamDeviceBundle(
+            config, "", None, None, dds_lowcmd_pub=_FakePublisher(),
+            ros2_enabled=False)
+        self.assertIn("head_control", bundle._tool_map)
+        self.assertIn("head_gesture", bundle._tool_map)
 
 
 if __name__ == "__main__":
