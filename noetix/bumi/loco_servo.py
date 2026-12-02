@@ -454,20 +454,6 @@ class LocoServoPlugin:
             # Lets every call-shaped card pause this one before it acts.
             loco_plugin.attach_servo(self)
 
-    def distance_full_scale(self, walking_model="lower_body") -> dict:
-        """Normalised command -> m/s for the pure-IMU distance cross-check.
-
-        Same calibration this card converts with. The distance worker
-        uses it as an independent travel estimate; it never routes motion
-        through this card.
-        """
-        calibration = self._calibrations.get(walking_model)
-        if calibration is None:
-            raise CalibrationError(f"No velocity calibration for {walking_model}")
-        vx = calibration["full_scale_vx_mps"]
-        vy = calibration["full_scale_vy_mps"]
-        return {'forward': vx, 'backward': vx, 'left': vy, 'right': vy}
-
     # ── tool ─────────────────────────────────────────────────────────────────
 
     def get_tool(self) -> dict:

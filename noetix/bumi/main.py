@@ -144,7 +144,8 @@ class BumiDeviceBundle:
         if plugins_cfg.get("loco", {}).get("enabled", False) and high_ctrl is not None:
             from device import LocoPlugin
             loco_plugin = LocoPlugin(
-                plugins_cfg["loco"], namespace, executor, high_ctrl)
+                plugins_cfg["loco"], namespace, executor, high_ctrl,
+                velocity_config=plugins_cfg.get("loco_servo", {}))
             self._plugins.append(loco_plugin)
             print("[bundle] LocoPlugin loaded")
 

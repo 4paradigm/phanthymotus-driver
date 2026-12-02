@@ -380,8 +380,19 @@ class StatePlugin:
 class LocoPlugin:
     PREFIX = "loco"
 
-    def __init__(self, plugin_config: dict, namespace: str, executor, high_ctrl):
+    def __init__(self, plugin_config: dict, namespace: str, executor, high_ctrl, *,
+                 velocity_config: dict | None = None):
         self._high_ctrl = high_ctrl
+        # Target walking only uses forward speed. Snapshot shared calibration
+        # without depending on the optional streaming plugin's lifecycle.
+        from imu_distance_control import FULL_SCALE_MPS
+        velocity_config = velocity_config or {}
+        whole_body = velocity_config.get("whole_body_calibration")
+        self._distance_full_scales = {
+            "lower_body": velocity_config.get("full_scale_vx_mps", FULL_SCALE_MPS["forward"]),
+            "whole_body": (whole_body.get("full_scale_vx_mps")
+                           if isinstance(whole_body, dict) else None),
+        }
         self._namespace = namespace
         self._lock = threading.Lock()
         self._last_cmd_time: float = 0.0
@@ -433,15 +444,19 @@ class LocoPlugin:
         self._walking_mode = walking_mode
 
     def _distance_full_scale(self):
-        """Measured normalised-command-to-m/s calibration from the servo card.
-
-        The pure-IMU distance worker uses it for an independent travel bound;
-        without the servo card it falls back to the module's documented values.
-        """
-        getter = getattr(self._servo, 'distance_full_scale', None)
-        if getter is None:
-            return None
-        return getter("whole_body" if self._walking_workmode == 3 else "lower_body")
+        """Validate this gait's independent forward-travel cross-check scale."""
+        model = "whole_body" if self._walking_workmode == 3 else "lower_body"
+        raw = self._distance_full_scales[model]
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            value = float("nan")
+        if isinstance(raw, bool) or not math.isfinite(value) or value <= 0:
+            prefix = "whole_body_calibration." if model == "whole_body" else ""
+            raise ValueError(f"{model} target movement requires "
+                             f"plugins.loco_servo.{prefix}full_scale_vx_mps "
+                             "to be positive and finite (m/s), even when loco_servo is disabled")
+        return {"forward": value}
 
     def is_moving(self) -> bool:
         """Whether a move thread or reserved destination turn owns the chassis.
@@ -1193,6 +1208,7 @@ class LocoPlugin:
             return None, {"state": "error", "error": (
                 f"Whole-body targets must exceed {self._whole_body_stop_advance_m:g} m; "
                 "shorter target moves are not calibrated.")}
+        self._distance_full_scale()
         decode_imu(self._read_distance_imu())
         return math.hypot(x, y), None
 
@@ -1236,6 +1252,7 @@ class LocoPlugin:
                     "start_yaw_deg": yaw, "end_yaw_deg": yaw, "turned_deg": 0.0,
                     "final_error_deg": 0.0, "elapsed_s": 0.0,
                     "tolerance_deg": _ROTATE_TOL_DEG}
+        workmode = self._walking_workmode
 
         # (Mode checks live in _rotate_preflight, shared with the sync
         # dispatch path so refusals return before any action_id exists.)
@@ -1310,6 +1327,8 @@ class LocoPlugin:
                 mode_error = self._rotate_mode_error()
                 if mode_error is not None:
                     return mode_error
+                if self._walking_workmode != workmode:
+                    return {"state": "error", "error": "walking mode changed during rotation"}
                 cur_yaw, wz = self._read_rotate_imu()
                 turned_deg += _wrap180(cur_yaw - prev_yaw)
                 prev_yaw = cur_yaw
@@ -1357,7 +1376,7 @@ class LocoPlugin:
                     # signs with err; _ROTATE_VYAW_SIGN is the axis calibration.
                     self.publish_velocity(0.0, 0.0,
                                           _ROTATE_VYAW_SIGN * _fine_vyaw(err),
-                                          workmode=self._walking_workmode,
+                                          workmode=workmode,
                                           cancel_event=self._rotate_stop_event)
                 else:
                     if stage == "cruise":
@@ -1392,7 +1411,7 @@ class LocoPlugin:
                                 and abs(err) > _ROTATE_TOL_DEG
                                 and err * err_at_pulse > 0):
                             self.publish_velocity(0.0, 0.0, pulse_cmd,
-                                                  workmode=self._walking_workmode,
+                                                  workmode=workmode,
                                                   cancel_event=self._rotate_stop_event)
                         else:
                             # Reaching the band brakes early, but never skips
@@ -1461,7 +1480,7 @@ class LocoPlugin:
                                     amplitude, err_at_pulse))
                                 pulse_phase = "pulse"
                                 self.publish_velocity(0.0, 0.0, pulse_cmd,
-                                                      workmode=self._walking_workmode,
+                                                      workmode=workmode,
                                                       cancel_event=self._rotate_stop_event)
                 time.sleep(0.02)  # 50 Hz
         finally:

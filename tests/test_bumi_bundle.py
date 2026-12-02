@@ -19,8 +19,9 @@ class FakeHighCtrl:
 
 
 class FakeLocoPlugin:
-    def __init__(self, plugin_config, namespace, executor, high_ctrl):
+    def __init__(self, plugin_config, namespace, executor, high_ctrl, *, velocity_config=None):
         self.plugin_config = plugin_config
+        self.velocity_config = velocity_config
         self.namespace = namespace
         self.executor = executor
         self.high_ctrl = high_ctrl
@@ -123,6 +124,21 @@ def test_enabled_loco_servo_registers_and_reuses_loco(bundle_module):
     assert servo._dry_run is True
     assert [tool["name"] for tool in bundle.get_all_tools()] == [
         "loco", "loco_servo"]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_target_velocity_config_is_wired_even_when_servo_is_disabled(bundle_module, enabled):
+    from loco_servo import DEFAULTS
+
+    config = _config(loco_servo=enabled, servo_config={
+        "full_scale_vx_mps": 0.61, "whole_body_calibration": {
+            **DEFAULTS, "full_scale_vx_mps": 0.50, "min_vx_mps": 0.45}})
+    bundle = bundle_module.BumiDeviceBundle(
+        config, "test", object(), FakeHighCtrl(), None)
+    loco = bundle._plugins[0]
+    assert loco.velocity_config["full_scale_vx_mps"] == 0.61
+    assert loco.velocity_config["whole_body_calibration"]["full_scale_vx_mps"] == 0.50
+    assert (loco.servo is not None) is enabled
 
 
 def test_loco_servo_enablement_is_not_coupled_to_loco_card(bundle_module):
