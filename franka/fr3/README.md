@@ -9,6 +9,7 @@ external RealSense cameras over USB. It registers with Agent Core as
 | `joint_states` | Sensor | Actual seven-axis positions for monitoring and 3D visualization |
 | `model` | Resource | FR3 URDF used by the skeleton renderer |
 | `joint_control` | Actuator | Absolute joint targets, single-axis jog, and controlled stop |
+| `servo` | Actuator | Synchronized seven-joint and Franka Hand control |
 | `gripper` | Actuator | Franka Hand opening, grasp, calibration, and stop |
 | `ext_camera` | Sensor | RGB, depth, or left near-infrared from a selected RealSense |
 
@@ -178,6 +179,39 @@ feedback before submitting motion. Offline or unsafe states still reject motion.
 The width limit is the smaller of 80 mm and the measured maximum opening.
 Speed must be supplied for each opening/grasp action (range 0.1–100 mm/s). Grasp requires force (30–70 N). The `info` action reports the current and maximum opening.
 
+## Servo：同步控制 FR3 与 Franka Hand
+
+### 启动门禁与控制权
+
+**Servo 是危险执行器，不是只读卡。** Driver 启动或保存配置不会自动启用 Servo。只能由操作员在确认工作区无人、真实急停可用、目标设备和输入源正确后显式启动。卡片 `start` 必须提供画布绑定的绝对 `input_topic` 和布尔值 `confirm_motion: true`；字符串 `"true"` 不能代替确认。启动后还须等机械臂与 Hand 的新鲜、可控、静止反馈；MCP 启动响应不等于已就绪或已运动。未传 `confirm_motion` 的画布一键启动流程会被拒绝，不能由 Driver 代填确认。使用现有 Core 时，须先由操作员显式确认启动 Servo，待其反馈发布端就绪后，再启动 ActuCore，并按实际 DDS 话题和 Servo `info` 返回的 `control_interface` 描述符绑定；本次不修改 Core。
+
+- 无 PNP 工作站映射时，复用 FR3 设备发现和 IP 选择：可选 `robot_ip`，也可选 `__manual__` 并填写 `manual_robot_ip`。有受信 PNP 工作站时，按已确认的 `arm: left|right` 映射选择；不能用安装示例中的 IP 绕过未确认的映射。
+- Servo 与旧卡使用相同的 FR3 arm/hand 会话管理器，并独占目标 IP 的机械臂和 Hand。先停用占用同一 IP 的其他卡（包括持有 arm 会话的 `joint_states`）；不要并行运行 Teach、视觉抓放或 Driver 之外的控制器。未确认停稳前，不应把控制权交给另一生产者或卡片。其他 IP 的卡不受此限制。
+- 软件中断或 `pause` 先停止接受运动指令，并请求机械臂和 Hand 停止；它们不是安全级物理急停。释放 Hand 的夹持力可能导致落物。发生异常时先保护现场，不能仅凭界面状态解除急停或恢复。需重新确认清场、反馈新鲜和停稳，用新的同步块恢复，不重放旧块。
+
+### 8D 输入、14 Hz 节拍与监测
+
+输入为 `control/joint`：`motus.control/1` 报文携带 `joint_position` 模式和 8 个有限数值。按描述符中的顺序排列：前 7 维是 `fr3_joint1` 到 `fr3_joint7` 的绝对角度（rad），第 8 维是 Franka Hand 的归一化闭合度（closure）：**0 全开，1 全闭**。普通开度按固定的 80 mm 归一化，实际开口受 Hand 实测最大开口限制；不要另传 `gripper` 字段。状态反馈始终按实测开度（米）计算：`closure = clamp(1 - width_m / 0.08, 0, 1)`。例如实测开度为 38 mm，即使 `is_grasped=true`，反馈闭合度仍为 `0.525`；SDK 的抓持标志可用于确认抓取完成，但不改变闭合度反馈。
+
+未启动时也可用卡片 `info` 查阅 `control_interface` 描述符及 `sync_chunk` 中的 `motus.sync_chunk/1` 声明。输入和反馈以 **14 Hz** 为目标节拍，这不是 libfranka 内部控制环的频率。
+
+1. 生产者从 `ready: true`、`stationary: true` 的新鲜同步状态取得 `obs_state` 和 `obs_stamp_ms`。
+2. 以 `execution_mode: sync_chunk` 发完整块：`chunk.index` 从 0 起连续，`seq` 连续递增；块内观测、`chunk.size` 和绝对 `chunk_deadline_ms` 保持不变。Driver 收齐、验过整块及实测状态后才向后端提交。实际限速、最大步数和时间预算以 `info` 描述符为准。
+3. 等对应终态回执后才考虑发送下一块；若收到 `aborted`，先排查原因并核对新的 ready 状态。缺步、过期、观测漂移和反馈丢失都不能算成功；活跃块受 500 ms 看门狗和块期限约束。
+
+| 输出（默认命名空间 `franka`） | 用途 |
+| --- | --- |
+| `/franka/<instance_id>/state/joint` | 监测机械臂和 Hand 的实测状态，不是命令目标 |
+| `/franka/<instance_id>/sync/ready` | 同步状态：实测向量、采样时间、是否 ready/静止、当前 holder |
+| `/franka/<instance_id>/sync/receipt` | 同步块终态，按 source/session_id/generation/chunk_id 关联；不是旧动作卡的 ACP 回调 |
+
+不要把接收到一条监测消息当作新采样：应检查实测时间戳和反馈新鲜度。发命令、接受停止请求或 DDS 成功发布都不能证明运动完成。只有机械臂与 Hand 的块终点均由动作后的新鲜实测确认，且已停稳，才发 `completed`。中断、看门狗或故障要看到停止请求之后两端的新鲜实测停稳，才发 `aborted`（`stationary: true`）。停稳证据缺失、过期或仍检测到运动，就没有可用的终态停稳回执，不得继续发块。`pause` 保留订阅和控制权；`resume` 不能绕过未确认的停止；`stop` 请求停止并退出实例。
+
+### 验收边界
+
+本次仅做本地校验和离线 mock，不运行 ROS、不接机器人、不构建或部署镜像。
+[部署模板](deploy/service.yml) 保持不变。以后做现场验收时，需在隔离工作区由操作员持物理急停实测并记录：两端实际反馈频率和采样时间、夹爪开/闭极性与有物抓持、正常块的末端误差与停稳回执、软件中断/断流/反馈失鲜/物理急停后的实际停稳时间与夹持状态，以及恢复前旧块未重放。没有真实停稳或无法安全复位时，不得将 mock 结果升级为真机验收。
+
 ## Action feedback
 
 Motion calls return `state=running` and a unique `action_id`. On termination,
@@ -186,7 +220,7 @@ using the same ID. Loopback callbacks (`localhost` and numeric loopback IPs)
 follow the Core example without TLS certificate verification. Remote HTTPS
 callbacks require `AGENT_CORE_CA_CERT` and retain certificate/hostname verification.
 
-Motion cards have no monitor output and do not send extra `/api/event`
+The legacy action cards have no monitor output and do not send extra `/api/event`
 notifications. Core handles the initial MCP response and the standard ACP
 completion event. With intelligent control running, completion can appear in
 Activity as a collector trigger or a current-turn notification; Core may
