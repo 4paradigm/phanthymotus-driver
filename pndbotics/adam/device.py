@@ -1452,6 +1452,25 @@ class LocoStatePoller:
             thread.join(timeout=2.0)
         self._thread = None
 
+    def close(self):
+        """Stop polling and release the gRPC client this poller owns.
+
+        ``stop()`` is the reversible pause the canvas uses; ``close()`` is the
+        teardown path.  The dedicated client is created by the plugin, not by
+        main.py, so nothing else closes it — without this the channel and its
+        connection survive until the process exits.
+        """
+        self.stop()
+        client, self._client = self._client, None
+        if client is not None:
+            close = getattr(client, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception as exc:
+                    logging.getLogger(__name__).warning(
+                        "loco_state client close failed: %s", exc)
+
     def _run(self):
         period = 1.0 / self._rate_hz
         while not self._stop_event.is_set():
@@ -1599,6 +1618,9 @@ class LocoStatePlugin:
 
     def close(self):
         self.stop()
+        # The poller owns the dedicated client created by the bundle; releasing
+        # it here is the only place that channel gets closed on shutdown.
+        self._poller.close()
         _destroy_ros_node(self._executor, self._node)
 
     def dispatch(self, action: str, args: dict) -> dict:

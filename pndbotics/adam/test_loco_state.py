@@ -40,6 +40,7 @@ class _FakeClient:
         self._control = control
         self._exc = exc
         self.calls = 0
+        self.closed = 0
 
     def get_robot_state(self):
         self.calls += 1
@@ -49,6 +50,9 @@ class _FakeClient:
 
     def get_control_state(self):
         return dict(self._control or {"success": True, "domain_id": 1})
+
+    def close(self):
+        self.closed += 1
 
 
 class PayloadTests(unittest.TestCase):
@@ -184,6 +188,32 @@ class PollerTests(unittest.TestCase):
         stopped_at = poller.samples
         time.sleep(0.1)
         self.assertEqual(poller.samples, stopped_at)
+
+    def test_close_releases_the_owned_client_exactly_once(self):
+        """The plugin creates the client, so the poller must close it."""
+        client = _FakeClient(FULL_STATE)
+        poller = LocoStatePoller(client)
+        poller.poll_once()
+        self.assertTrue(poller.client_available)
+
+        poller.close()
+        self.assertEqual(client.closed, 1)
+        self.assertFalse(poller.client_available)
+        self.assertFalse(poller.running())
+
+        poller.close()
+        self.assertEqual(client.closed, 1)
+
+    def test_poll_after_close_reports_unavailable_instead_of_raising(self):
+        client = _FakeClient(FULL_STATE)
+        poller = LocoStatePoller(client)
+        poller.poll_once()
+        poller.close()
+
+        payload = poller.poll_once()
+        self.assertFalse(payload["available"])
+        self.assertIn("grpc_client", payload["errors"])
+        self.assertEqual(client.calls, 1)
 
 
 if __name__ == "__main__":
