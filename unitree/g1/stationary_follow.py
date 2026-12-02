@@ -4,11 +4,13 @@ Exactly one visible person must be confirmed for 3 frames and .4 s before
 turning. Empty detections may coast for .3 s from the last confirmed person,
 with linearly reduced yaw speed. Multi-person, invalid or stale input stops it.
 Position and velocity low-pass filters, bounded phase lead and direction guard.
-Voice control subscribes to official DDS rt/audio_msg (String_).
+Voice control subscribes to Phanthy ASR ROS2 std_msgs/String JSON output.
+Canvas wiring: microphone -> ASR main /asr output -> this card ASR input;
+Pose /poses/skeleton -> this card Pose input. Use trigger_mode=vad for testing.
 Start the card once in Canvas, then say STOP/START in Chinese.
 Voice stop pauses motion without destroying subscriptions. Voice start waits
 for new Pose frames and the original 3-frame/.4-second confirmation.
-This consumes ASR results; it does not install or start an ASR model/service.
+This consumes ASR results; start microphone and ASR separately in Canvas.
 Canvas stop fully closes the card and cannot be undone by speech.
 Direct SDK commands are not supervised by SmartMotion's ongoing monitor.
 """
@@ -112,8 +114,8 @@ class FollowCard:
     X_PREDICT_S = .10         # bounded phase lead (seconds)
     MAX_DX = 3.0              # normalized image widths per second
     LEAD_LIMIT_RATIO = .70    # correction cannot reverse position sign
-    MAX_VYAW = .90           # rad/s; retains original speed limit
-    YAW_GAIN = .99
+    MAX_VYAW = .80           # rad/s; retains original speed limit
+    YAW_GAIN = .95
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
@@ -263,6 +265,37 @@ class FollowCard:
         return {"command": "none", "reason": self.reason}
 
 
+def resolve_follow_topics(args):
+    """Handle canvas input_topics in either connection order.
+
+    ASR main output names end in /asr. Explicit asr_topic supports a custom
+    name; a background ASR stream is never accepted as a control input.
+    """
+    raw_topics = args.get("input_topics") or []
+    if not isinstance(raw_topics, list):
+        raise ValueError("input_topics must be a list")
+    topics = [t.strip() for t in raw_topics if isinstance(t, str) and t.strip()]
+    direct = args.get("input_topic")
+    if isinstance(direct, str) and direct.strip() and direct.strip() not in topics:
+        topics.append(direct.strip())
+    explicit = args.get("asr_topic")
+    asr_topic = explicit.strip() if isinstance(explicit, str) else ""
+    if asr_topic.endswith('/asr_background') or any(t.endswith('/asr_background') for t in topics):
+        raise ValueError("请连接 ASR 的主识别输出 /asr，不要连接 /asr_background")
+    candidates = [t for t in topics if t.rstrip('/').endswith('/asr')]
+    if not asr_topic:
+        if len(set(candidates)) != 1:
+            raise ValueError("请连接一个范式 ASR 主输出，或填写 asr_topic")
+        asr_topic = candidates[0]
+    poses = list(dict.fromkeys(t for t in topics if t != asr_topic and t not in candidates))
+    if len(poses) != 1:
+        raise ValueError("请连接一个 Pose 骨架输出和一个 ASR 主输出")
+    pose_topic = poses[0]
+    if not pose_topic.startswith('/') or not asr_topic.startswith('/') or pose_topic == asr_topic:
+        raise ValueError("Pose/ASR 必须为不同的绝对 ROS 话题")
+    return pose_topic, asr_topic
+
+
 def parse_voice_command(raw, wall_now=None):
     """Accept exact Chinese commands only; never trigger on a substring.
 
@@ -297,6 +330,13 @@ def parse_voice_command(raw, wall_now=None):
                 return None
         if value.get('type') in ('partial', 'interim') or value.get('status') in ('partial', 'interim', 'error', 'failed'):
             return None
+        # Phanthy ASR emits final utterances with these Unix timestamps.
+        # Reject delayed/replayed control results, without aging from speech onset.
+        for key, max_age in (('asr_complete_ts', 2.), ('audio_end_ts', 3.)):
+            if key in value:
+                stamp = value[key]
+                if not _finite_number(stamp) or not -.1 <= now-stamp <= max_age:
+                    return None
         if 'timestamp' in value:
             stamp = value['timestamp']
             if not _finite_number(stamp):
@@ -327,6 +367,8 @@ class StationaryFollowPlugin:
         self._controller = FollowCard(clock=clock)
         self._sdk = None
         self._voice_sub = None
+        self._voice_topic = ""
+        self._voice_last_source_at = None
         self._voice_generation = 0
         self._voice_paused = False
         self._voice_last_action = None
@@ -363,18 +405,20 @@ class StationaryFollowPlugin:
     def get_tool(self):
         return {
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
-            "description": "G1 人体位置原地跟随（位置/速度滤波、相位补偿限幅、防反向保护）：连接 pose 的 poses/skeleton，通过官方 LocoClient 原地转向，无需人物 ID。已确认单人后，短暂断检最多缓冲0.3秒并降速；多人、坏帧和断流立即进入暂停逻辑。启动卡片后可说“停止”暂停、“启动”恢复；订阅宇树 rt/audio_msg 识别结果。",
+            "description": "G1 人体位置原地跟随（位置/速度滤波、相位补偿限幅、防反向保护）：连接 pose 的 poses/skeleton，通过官方 LocoClient 原地转向，无需人物 ID。已确认单人后，短暂断检最多缓冲0.3秒并降速；多人、坏帧和断流立即进入暂停逻辑。启动卡片后可说“停止”暂停、“启动”恢复；接收范式 ASR 主输出的 text 字段，请连接 ASR 的 /asr 输出口。",
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
                     "action": {"type": "string", "enum": ["start", "stop", "info"]},
                     "input_topic": {"type": "string", "description": "pose /poses/skeleton 骨架话题（sensor/pose2d）"},
+                    "asr_topic": {"type": "string", "description": "范式 ASR 主识别结果话题，例如 /ubuntu/mic/audio/asr；可由画布连接自动确定"},
                 },
-                "x-action-params": {"start": {"params": ["input_topic"]},
+                "x-action-params": {"start": {"params": ["input_topic", "asr_topic"]},
                                     "stop": {"params": []}, "info": {"params": []}},
                 "x-resource": "base",
             },
-            "topic_in": [{"format": "sensor/pose2d", "desc": "pose 人体骨架流（/poses/skeleton）"}],
+            "topic_in": [{"format": "sensor/pose2d", "desc": "pose 人体骨架流（/poses/skeleton）"},
+                         {"format": "data/json", "desc": "范式 ASR 主识别输出（/asr，text 字段）"}],
             "topic_out": [{"topic": self._output, "format": "data/json"}],
         }
 
@@ -397,14 +441,10 @@ class StationaryFollowPlugin:
 
     def dispatch(self, action, args):
         if action == "start":
-            raw_topic = args.get("input_topic")
-            topic = raw_topic.strip() if isinstance(raw_topic, str) else ""
-            if not topic:
-                topics = args.get("input_topics") or []
-                if topics and isinstance(topics[0], str):
-                    topic = topics[0].strip()
-            if not topic:
-                return {"state": "error", "error": "请在画布连接 pose 的 /poses/skeleton 输出"}
+            try:
+                topic, asr_topic = resolve_follow_topics(args)
+            except ValueError as exc:
+                return {"state": "error", "error": str(exc)}
             with self._lock:
                 if (self._node is not None or self._cleanup_in_progress or
                         self._worker is not None and self._worker.is_alive()):
@@ -423,25 +463,20 @@ class StationaryFollowPlugin:
                                      history=HistoryPolicy.KEEP_LAST, depth=1)
                     node.create_subscription(String, topic, self._on_message, qos)
                     publisher = node.create_publisher(String, self._output, qos)
-                    from unitree_sdk2py.core.channel import ChannelSubscriber
-                    from unitree_sdk2py.idl.std_msgs.msg.dds_ import String_
                     self._voice_generation += 1
                     generation = self._voice_generation
-                    voice_sub = ChannelSubscriber("rt/audio_msg", String_)
-                    # No SDK queue: avoid retaining old speech commands.
-                    voice_sub.Init(lambda msg: self._on_voice_message(msg, generation), 0)
+                    voice_sub = node.create_subscription(
+                        String, asr_topic,
+                        lambda msg: self._on_voice_message(msg, generation), qos)
                     self._executor.add_node(node)
                 except Exception as exc:
-                    # Close asynchronously: the DDS callback can be waiting
-                    # on our lock while the reader is being destroyed.
-                    if "voice_sub" in locals():
-                        threading.Thread(target=self._close_voice_reader,
-                                         args=(voice_sub,), daemon=True).start()
                     if "node" in locals():
                         node.destroy_node()
                     return {"state": "error", "error": f"无法初始化 Pose/语音订阅: {exc}"}
                 self._sdk = sdk
                 self._voice_sub = voice_sub
+                self._voice_topic = asr_topic
+                self._voice_last_source_at = None
                 self._voice_paused = False
                 self._voice_last_action = self._voice_last_at = None
                 self._voice_last_received = None
@@ -464,7 +499,7 @@ class StationaryFollowPlugin:
                 self._worker = threading.Thread(target=self._control_loop, daemon=True,
                                                 name="g1_stationary_follow")
                 self._worker.start()
-            return {"state": "running", "input": topic,
+            return {"state": "running", "input": topic, "asr_topic": asr_topic,
                     "topic_out": [{"topic": self._output, "format": "data/json"}]}
         if action == "stop":
             return self._stop()
@@ -483,22 +518,15 @@ class StationaryFollowPlugin:
                         "last_decision": dict(self._last_decision)}
         return None
 
-    @staticmethod
-    def _close_voice_reader(subscriber):
-        try:
-            subscriber.Close()
-        except Exception:
-            pass  # inactive session callbacks are rejected by generation/node
-
     def _voice_status(self):
-        return {"topic": "rt/audio_msg", "subscribed": self._voice_sub is not None,
+        return {"topic": self._voice_topic, "source": "phanthy_asr", "subscribed": self._voice_sub is not None,
                 "paused": self._voice_paused,
                 "last_action": self._voice_last_action,
                 "last_received_monotonic": self._voice_last_received,
-                "requires_robot_asr_service": True}
+                "requires_robot_asr_service": False}
 
     def _on_voice_message(self, message, generation=None):
-        # A short state-only callback. The existing sole motion worker sends
+        # A short ROS callback. The existing sole motion worker sends
         # SetVelocity(0,0,0), preserving RPC serialization and error handling.
         action = parse_voice_command(getattr(message, "data", None))
         with self._lock:
@@ -510,6 +538,16 @@ class StationaryFollowPlugin:
             self._voice_last_received = now
             if action is None:
                 return
+            try:
+                payload = json.loads(message.data)
+            except (ValueError, TypeError):
+                payload = None
+            if isinstance(payload, dict) and "asr_complete_ts" in payload:
+                source_at = payload["asr_complete_ts"]
+                if (self._voice_last_source_at is not None and
+                        source_at <= self._voice_last_source_at):
+                    return
+                self._voice_last_source_at = source_at
             if (action == self._voice_last_action and self._voice_last_at is not None
                     and 0 <= now-self._voice_last_at < .6):
                 return
@@ -689,10 +727,6 @@ class StationaryFollowPlugin:
         if self._cleanup_fault and self._owned:
             return {"state": "fault", "error": self._cleanup_fault,
                     "base_locked": True}
-        with self._lock:
-            voice_sub, self._voice_sub = self._voice_sub, None
-        if voice_sub is not None:
-            self._close_voice_reader(voice_sub)
         remaining = self._command_until-self._clock()
         if remaining > 0:
             time.sleep(min(remaining, self.COMMAND_S+.1))
@@ -706,6 +740,8 @@ class StationaryFollowPlugin:
             return {"state": "fault", "error": self._cleanup_fault, "base_locked": True}
         with self._lock:
             self._retired_node = None
+            self._voice_sub = None
+            self._voice_topic = ""
             self._publisher = self._message_type = None
             self._worker = None
             self._cleanup_in_progress = False
