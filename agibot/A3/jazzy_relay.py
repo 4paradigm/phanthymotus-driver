@@ -449,10 +449,10 @@ def _media_all():
                 received[stream_key] += 1
                 if received[stream_key] == 1 or received[stream_key] % 300 == 0:
                     print(f"[relay] input received key={stream_key} count={received[stream_key]}", flush=True)
-                    width = int(getattr(msg, "width", 0) or 0)
-                    height = int(getattr(msg, "height", 0) or 0)
-                    if width > 0 and height > 0:
-                        _record_source_size(stream_key, width, height)
+                width = int(getattr(msg, "width", 0) or 0)
+                height = int(getattr(msg, "height", 0) or 0)
+                if width > 0 and height > 0 and _source_sizes.get(stream_key) != [width, height]:
+                    _record_source_size(stream_key, width, height)
                 with wake:
                     if stream_key in active_state["keys"]:
                         pending[stream_key] = msg

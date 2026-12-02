@@ -3381,6 +3381,41 @@ class ExtCameraTests(unittest.TestCase):
                 "max_dimension": 720, "jpeg_quality": 55, "max_fps": 12.0, "local_jpeg_quality": 75,
             })
 
+    def test_mode_change_and_reactivation_update_dimensions_immediately(self):
+        nodes = self.card.nodes
+        self._configure("card-a", "chest_front_d457_rgb")
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
+        cb = subs["/hal/chest_front_d457_camera/rgb"]
+
+        def raw_frame(width, height):
+            msg = FakeMsg()
+            msg.width, msg.height, msg.encoding, msg.data = width, height, "rgb8", b""
+            return msg
+
+        # First 5 frames at native 1280x800 (16:10 -> datasheet FOV applies).
+        for _ in range(5):
+            cb(raw_frame(1280, 800))
+        info1 = self.card.dispatch("info", {"instance_id": "card-a"})["camera_info"][0]
+        self.assertEqual((info1["width"], info1["height"]), (1280, 800))
+        self.assertEqual(info1["source"], "vendor-spec")
+
+        # Mode changes on frame 6 (neither first 3 nor 300th) to 1280x720 (16:9 -> unknown).
+        cb(raw_frame(1280, 720))
+        info2 = self.card.dispatch("info", {"instance_id": "card-a"})["camera_info"][0]
+        self.assertEqual((info2["width"], info2["height"]), (1280, 720))
+        self.assertEqual(info2["source"], "unknown")
+        self.assertIsNone(info2["half_fov_rad"])
+
+        # Stop and restart card, then switch back to 1280x800 -> reflected on first new frame.
+        self.card.dispatch("stop", {"instance_id": "card-a"})
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
+        subs["/hal/chest_front_d457_camera/rgb"](raw_frame(1280, 800))
+        info3 = self.card.dispatch("info", {"instance_id": "card-a"})["camera_info"][0]
+        self.assertEqual((info3["width"], info3["height"]), (1280, 800))
+        self.assertEqual(info3["source"], "vendor-spec")
+
 
 class LegacyCameraInfoTests(unittest.TestCase):
     """README_dev: every camera tool's info() carries camera_info, not only ext_camera."""

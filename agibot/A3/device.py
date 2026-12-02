@@ -790,12 +790,11 @@ class A3Nodes:
                             output.data = list(packet)
                             pub.publish(output)
                     return
-                # The first frames, then every 300th, so a HAL mode change is
-                # noticed without decoding every frame.
+                # Refresh observed dimensions on every frame so mode changes or
+                # stream stop/restart update camera_info immediately; the helper
+                # only logs when the observed size actually changes.
                 if key.startswith("camera_"):
-                    seen = self._media_received.get(key, 0)
-                    if seen <= 3 or seen % 300 == 0:
-                        self._observe_camera_frame(key, msg)
+                    self._observe_camera_frame(key, msg)
                     if not self.is_camera_stream_active(key):
                         return
                 if self._jazzy_relay and key.startswith("camera_"):

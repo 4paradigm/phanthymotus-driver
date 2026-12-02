@@ -69,6 +69,29 @@ class JazzyRelayPreflightTests(unittest.TestCase):
             self.assertEqual(payload["streams"]["head_left_fisheye"], {"emitted": 42, "failures": 2})
             self.assertIsInstance(payload["timestamp"], float)
 
+    def test_record_source_size_updates_on_mode_change_and_skips_unchanged(self):
+        import json
+        import os
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            sizes_path = Path(tmp) / "source_sizes.json"
+            with patch.object(jazzy_relay, "_source_sizes_file", str(sizes_path)), \
+                    patch.dict(jazzy_relay._source_sizes, {}, clear=True):
+                jazzy_relay._record_source_size("chest_front_d457_rgb", 1280, 800)
+                data1 = json.loads(sizes_path.read_text(encoding="utf-8"))
+                self.assertEqual(data1["sizes"]["chest_front_d457_rgb"], [1280, 800])
+                mtime1 = os.stat(sizes_path).st_mtime_ns
+
+                # Same size -> no redundant file rewrite.
+                jazzy_relay._record_source_size("chest_front_d457_rgb", 1280, 800)
+                self.assertEqual(os.stat(sizes_path).st_mtime_ns, mtime1)
+
+                # Mode changes to 1280x720 -> immediately persisted.
+                jazzy_relay._record_source_size("chest_front_d457_rgb", 1280, 720)
+                data2 = json.loads(sizes_path.read_text(encoding="utf-8"))
+                self.assertEqual(data2["sizes"]["chest_front_d457_rgb"], [1280, 720])
+
 
 if __name__ == "__main__":
     unittest.main()
