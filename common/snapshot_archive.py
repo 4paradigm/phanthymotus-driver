@@ -1,0 +1,367 @@
+"""Snapshot archive core for vision_capture cards.
+
+The camera-independent half of a vision_capture card: how a captured JPEG becomes
+a durable file, how saved media is listed and deleted, and how one asynchronous
+recording runs from admission to its single ACP terminal event. A driver keeps an
+adapter that knows its camera (a ``FrameSource``) and, for video, its encoder.
+
+Contract for every card built on this module:
+
+* Filenames are ``[A-Za-z0-9][A-Za-z0-9_-]{0,99}`` plus the media suffix: ASCII,
+  no dots, no separators. A missing or empty name means "auto-name".
+* Writes are atomic (hidden temp file, fsync, rename); a failed write leaves no file.
+* Every synchronous result is ``{"ok": True, "state": ...}`` or
+  ``{"ok": False, "state": "error", "code": ..., "message": ...}``.
+* ``channel_reply_path`` re-reads ``PHANTHY_CHANNEL_OUTPUT_DIR`` on every call.
+* The photo name parameter is ``image_name``; ``photo_name`` is accepted as a
+  transition alias for cards that used that name.
+
+Users today: agibot/A3 only. With a single adapter the seam is still hypothetical;
+it becomes real when a second driver's card adopts it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import ssl
+import threading
+import time
+import urllib.request
+from collections import namedtuple
+from datetime import datetime
+from pathlib import Path
+from typing import Protocol
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+DEFAULT_CHANNEL_ROOT = "/work/resource/vision_capture"
+NAME_RULE = "文件名只能用 1-100 个字母、数字、'_' 或 '-'，不带扩展名"
+_STEM = r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}"
+
+
+# -- result envelope ------------------------------------------------------------
+
+def ok(state, **payload):
+    return {"ok": True, "state": state, **payload}
+
+
+def error(code, message):
+    return {"ok": False, "state": "error", "code": code, "message": message}
+
+
+# -- frame source seam ----------------------------------------------------------
+
+Frame = namedtuple("Frame", ["data", "age_s"])
+Frame.__doc__ = """One JPEG frame. ``age_s`` is seconds since capture, or None if unknown."""
+
+
+class FrameUnavailable(Exception):
+    """A FrameSource has no frame fresh enough to archive; the message says why."""
+
+
+class FrameSource(Protocol):
+    """Driver adapter: the only thing the archive needs from a camera."""
+
+    def take_frame(self) -> Frame:
+        """Return a fresh frame, or raise FrameUnavailable."""
+
+    def frame_info(self) -> dict:
+        """Stream diagnostics for the card's info action."""
+
+
+# -- names and paths ------------------------------------------------------------
+
+def validate_filename(name):
+    """Return ``(name, None)`` for a legal filename stem, else ``(None, reason)``."""
+    if isinstance(name, str) and re.fullmatch(_STEM, name):
+        return name, None
+    return None, NAME_RULE
+
+
+def build_channel_path(path, output_dir):
+    """Where the channel layer sees *path*. Re-reads the env var on every call."""
+    root = Path(os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR", DEFAULT_CHANNEL_ROOT))
+    try:
+        return str(root / Path(path).relative_to(output_dir))
+    except ValueError:
+        return str(path)
+
+
+# -- photos ---------------------------------------------------------------------
+
+def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_prefix="IMG"):
+    """Archive one frame from *source* as ``<output_dir>/photos/<name>.jpg``.
+
+    Checks run cheapest-first so a rejected request never touches the camera or
+    the disk: name, then name collision, then the frame, then the JPEG bytes.
+    """
+    name, problem = _requested_name(image_name, photo_name)
+    if problem:
+        return error("INVALID_ARGUMENT", problem)
+    output_dir = Path(output_dir)
+    directory = output_dir / "photos"
+    if name:
+        path = directory / f"{name}.jpg"
+        # rename 会静默覆盖同名文件：先拒绝，不覆盖旧照片。
+        if path.exists():
+            return error("FILE_EXISTS", f"file already exists: {path.name}")
+    else:
+        path = directory / f"{auto_prefix}_{datetime.now():%Y%m%d_%H%M%S_%f}_{uuid4().hex[:8]}.jpg"
+    try:
+        frame = source.take_frame()
+    except FrameUnavailable as exc:
+        return error("CAMERA_UNAVAILABLE", str(exc))
+    except Exception as exc:
+        return error("CAPTURE_FAILED", str(exc))
+    data = bytes(frame.data or b"")
+    if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
+        return error("CAMERA_UNAVAILABLE", "frame is not a complete JPEG")
+    try:
+        _publish(path, data)
+    except FileExistsError:
+        return error("FILE_EXISTS", f"file already exists: {path.name}")
+    except OSError as exc:
+        return error("SAVE_FAILED", str(exc))
+    result = ok("captured", media_type="photo", file_path=str(path), filename=path.name,
+                channel_reply_path=build_channel_path(path, output_dir),
+                mime="image/jpeg", size=len(data),
+                captured_at=datetime.now().astimezone().isoformat(timespec="seconds"))
+    if frame.age_s is not None:
+        result["frame_age_s"] = round(max(frame.age_s, 0.0), 2)
+    return result
+
+
+def list_files(output_dir, directory="photos", suffix=".jpg", mime="image/jpeg"):
+    """Published files in ``<output_dir>/<directory>``, newest first."""
+    output_dir = Path(output_dir)
+    folder = output_dir / directory
+    entries = []
+    if folder.is_dir():
+        for path in folder.iterdir():
+            # 点号开头的是尚未发布的临时文件。
+            if path.name.startswith(".") or path.suffix.lower() != suffix or not path.is_file():
+                continue
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                continue  # 并发删除已移除该文件
+            entries.append((stat.st_mtime, {
+                "filename": path.name, "path": str(path),
+                "channel_reply_path": build_channel_path(path, output_dir),
+                "size": stat.st_size, "mime": mime}))
+    entries.sort(key=lambda entry: entry[0], reverse=True)
+    return ok("listed", files=[entry for _, entry in entries])
+
+
+def delete_file(output_dir, name, *, directory="photos", suffix=".jpg"):
+    """Delete one published file by its complete name (stem + *suffix*)."""
+    # 整名匹配：拒绝路径分隔符、相对路径和隐藏的临时文件。
+    if not isinstance(name, str) or not re.fullmatch(_STEM + re.escape(suffix), name, re.IGNORECASE):
+        return error("INVALID_ARGUMENT", f"name must be a complete {suffix} filename")
+    path = Path(output_dir) / directory / name
+    if not path.is_file():
+        return error("NOT_FOUND", f"file not found: {name}")
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return error("NOT_FOUND", f"file not found: {name}")  # 另一条删除请求先完成
+    return ok("deleted", filename=name)
+
+
+def _requested_name(image_name, photo_name):
+    """``image_name``, with ``photo_name`` accepted as a transition alias."""
+    if image_name and photo_name and image_name != photo_name:
+        return None, "image_name 与 photo_name 不一致；只填 image_name"
+    name = image_name or photo_name
+    if name is None or name == "":
+        return None, None
+    return validate_filename(name)
+
+
+def _publish(path, data):
+    """Write *data* to a hidden temp file, fsync, then rename it into place."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp")
+    # "xb"：同名临时文件属于另一个写入者，FileExistsError 原样抛出，不删它的文件。
+    output = temporary.open("xb")
+    try:
+        with output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+# -- ACP terminal event ---------------------------------------------------------
+
+def acp_notify(action_id, status, result, tool, *, retries=0, verify_ack=False,
+               hostname_whitelist=("localhost", "127.0.0.1")):
+    """POST one terminal event to Agent Core's ``/api/acp/complete``.
+
+    Never raises: a lost callback is logged and reported as False. TLS checks are
+    skipped only for https URLs whose host is exactly in *hostname_whitelist*
+    (the local self-signed Core), never by substring.
+    """
+    url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+    payload = json.dumps({"action_id": action_id, "status": status, "result": result,
+                          "tool": tool, "ts": time.time()}, default=str).encode()
+    context = ssl.create_default_context()
+    parts = urlsplit(url)
+    if parts.scheme == "https" and parts.hostname in set(hostname_whitelist):
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    failure = None
+    for attempt in range(retries + 1):
+        if attempt:
+            time.sleep(0.5 * 2 ** (attempt - 1))
+        request = urllib.request.Request(url + "/api/acp/complete", data=payload,
+                                         headers={"Content-Type": "application/json"},
+                                         method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=3, context=context) as response:
+                if verify_ack:
+                    ack = json.loads(response.read())
+                    if (not isinstance(ack, dict) or ack.get("ok") is not True
+                            or ack.get("action_id") != action_id):
+                        raise RuntimeError("Agent Core did not acknowledge this action_id")
+            return True
+        except Exception as exc:
+            failure = exc
+    print(f"[{tool}] ACP callback failed: {failure}", flush=True)
+    return False
+
+
+# -- one asynchronous recording -------------------------------------------------
+
+def remove_partial(path):
+    """Delete an unfinished or cancelled output; return the error text on failure."""
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"[vision_capture] could not remove partial file {path}: {exc}", flush=True)
+        return str(exc)
+    return None
+
+
+def terminate_process(process):
+    """Close stdin, SIGTERM, wait 2 s, then SIGKILL. Safe on None or exited processes."""
+    if process is None:
+        return
+    try:
+        if process.stdin and not process.stdin.closed:
+            process.stdin.close()
+    except Exception:
+        pass
+    try:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=2)
+    except Exception:
+        try:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=2)
+        except Exception:
+            pass
+
+
+class RecordingSlot:
+    """At most one recording at a time, from admission to exactly one ACP event.
+
+    The adapter passes ``run(active) -> result`` to :meth:`start`; it runs on a
+    daemon thread. ``run`` records and encodes, polls ``active["cancel_event"]``,
+    and may set ``active["process"]`` (so :meth:`stop` can terminate the encoder)
+    and ``active["path"]`` -- holding :attr:`lock` while it touches ``active``.
+
+    Cancellation wins until the terminal state is committed: output that finished
+    encoding after a stop is deleted and reported as RECORD_CANCELLED. The slot
+    frees only after the ACP event has been sent, so a new recording can never
+    overtake the previous one's terminal event.
+    """
+
+    def __init__(self, tool, *, lock=None, failure_code="RECORD_FAILED", notify=None,
+                 join_timeout_s=6.0):
+        self.lock = lock if lock is not None else threading.Lock()
+        self.last = None  # {"action_id", "status", "result"} of the latest terminal event
+        self._tool = tool
+        self._failure_code = failure_code
+        self._notify = notify
+        self._join_timeout_s = join_timeout_s
+        self._active = None
+
+    def start(self, run, **fields):
+        """Admit one recording; *fields* are copied into ``active`` for ``run``."""
+        with self.lock:
+            if self._active is not None:
+                return {**error("RECORD_IN_PROGRESS", "A video recording is already in progress"),
+                        "action_id": self._active["action_id"]}
+            active = {**fields,
+                      "action_id": f"{self._tool}_record_video_{uuid4().hex}",
+                      "state": "recording",
+                      "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                      "cancel_event": threading.Event(), "process": None, "path": None,
+                      "finished": False}
+            thread = threading.Thread(target=self._run, args=(run, active), daemon=True,
+                                      name=f"{self._tool}_record_video")
+            active["thread"] = thread
+            self._active = active
+            try:
+                thread.start()
+            except Exception as exc:
+                # 线程没起来：释放槽位，不留一个永远“进行中”的录像。
+                self._active = None
+                return error(self._failure_code, f"cannot start recording thread: {exc}")
+        return ok("queued", action_id=active["action_id"])
+
+    def stop(self):
+        """Cancel the running recording, terminate its encoder, wait briefly."""
+        with self.lock:
+            active = self._active
+            if active is None:
+                return ok("idle")
+            if not active["finished"]:
+                active["state"] = "stopping"
+                active["cancel_event"].set()
+            process = active["process"]
+        terminate_process(process)
+        thread = active["thread"]
+        if thread is not threading.current_thread():
+            thread.join(timeout=self._join_timeout_s)
+        return ok("stopping" if thread.is_alive() else "idle", action_id=active["action_id"])
+
+    def _run(self, run, active):
+        try:
+            result = run(active)
+        except Exception as exc:
+            result = {"ok": False, "code": self._failure_code, "message": str(exc)}
+        if not isinstance(result, dict):
+            result = {"ok": False, "code": self._failure_code,
+                      "message": f"recorder returned {type(result).__name__}, not a result"}
+        with self.lock:
+            if active["cancel_event"].is_set():
+                cleanup_error = None
+                if result.get("ok") and result.get("file_path"):
+                    cleanup_error = remove_partial(result["file_path"])
+                result = {"ok": False, "code": "RECORD_CANCELLED",
+                          "message": "Video recording was cancelled"}
+                if cleanup_error:
+                    result["cleanup_error"] = cleanup_error
+            status = ("completed" if result.get("ok") else
+                      "cancelled" if result.get("code") == "RECORD_CANCELLED" else "error")
+            self.last = {"action_id": active["action_id"], "status": status, "result": result}
+            active["state"] = status
+            active["finished"] = True
+        try:
+            if self._notify is not None:
+                self._notify(active["action_id"], status, result)
+            else:
+                acp_notify(active["action_id"], status, result, self._tool)
+        finally:
+            with self.lock:
+                if self._active is active:
+                    self._active = None
