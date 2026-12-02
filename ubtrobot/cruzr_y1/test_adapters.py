@@ -369,3 +369,73 @@ class SkillCancellationTests(unittest.TestCase):
         self.assertEqual([], worker.calls)
         self.assertEqual('cancelled', notifications[0][1])
         self.assertIsNone(gate.owner)
+
+class SkillLifecycleTests(unittest.TestCase):
+    CASES = (('nav', 'Navigation', 'base', 'move_to', {'x': 1, 'y': 2, 'yaw': 0}),
+             ('localization', 'Localization', 'base', 'localize', {}),
+             ('lift', 'Lift', 'torso', 'move', {'target_height': .4}))
+
+    def make_card(self, case, replies=None):
+        name, skill, resource, _, _ = case
+        worker, gate = MappingWorker(replies or {}), MotionGate()
+        card = BuiltinSkillPlugin({'native_units_per_m': 1000, 'min_height_m': 0,
+                                   'max_height_m': .85}, worker, name, skill, resource,
+                                  gate=gate, notify=lambda *args: None)
+        return card, worker, gate
+
+    def test_idle_lifecycle_for_all_skills_has_no_hardware_side_effects(self):
+        for case in self.CASES:
+            with self.subTest(skill=case[1]):
+                card, worker, gate = self.make_card(case)
+                self.assertEqual({'state': 'ready'}, card.dispatch('start', {}))
+                self.assertEqual({'state': 'idle'}, card.dispatch('stop', {}))
+                self.assertEqual({'state': 'ready'}, card.start())
+                self.assertEqual({'state': 'idle'}, card.stop())
+                self.assertEqual([], worker.calls)
+
+    def test_stop_requests_cancel_but_keeps_ownership_until_terminal(self):
+        for case in self.CASES:
+            with self.subTest(skill=case[1]):
+                card, worker, gate = self.make_card(case, {'skills.status': {'state': 'stopped'}})
+                card.active, card.started = 'owned-action', True
+                gate.claim(card.active)
+                out = card.dispatch('stop', {})
+                self.assertEqual('idle', out['state'])
+                self.assertEqual('cancelling', out['physical_state'])
+                self.assertFalse(out['terminal_confirmed'])
+                self.assertTrue(card.cancel_requested.is_set())
+                self.assertEqual(('skills.stop', {'action_id': 'owned-action'}), worker.calls[0])
+                self.assertEqual('owned-action', card.active)
+                self.assertEqual('owned-action', gate.owner)
+                card.dispatch('start', {})
+                self.assertTrue(card.cancel_requested.is_set())
+                self.assertEqual('stopped', card.dispatch('action_status', {})['state'])
+                self.assertIsNone(card.active)
+                self.assertIsNone(gate.owner)
+
+    def test_failed_stop_is_not_reported_as_idle_or_physical_completion(self):
+        for case in self.CASES:
+            with self.subTest(skill=case[1]):
+                card, worker, gate = self.make_card(case, {'skills.stop': WorkerError('offline')})
+                card.active, card.started = 'owned-action', True
+                gate.claim(card.active)
+                out = card.stop()
+                self.assertEqual('error', out['state'])
+                self.assertEqual('unknown', out['physical_state'])
+                self.assertEqual('owned-action', out['action_id'])
+                self.assertEqual('owned-action', gate.owner)
+                self.assertEqual('owned-action', card.active)
+
+    def test_lifecycle_stop_before_worker_start_prevents_execution(self):
+        for case in self.CASES:
+            with self.subTest(skill=case[1]):
+                card, worker, gate = self.make_card(case)
+                with patch('cards.threading.Thread') as thread:
+                    out = card.dispatch(case[3], {**case[4], 'confirm_motion': True})
+                    self.assertEqual('running', out['state'])
+                    self.assertEqual('idle', card.dispatch('stop', {})['state'])
+                    kwargs = thread.call_args.kwargs
+                kwargs['target'](*kwargs['args'])
+                self.assertEqual([], worker.calls)
+                self.assertIsNone(card.active)
+                self.assertIsNone(gate.owner)

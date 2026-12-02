@@ -32,6 +32,7 @@
 - `arm.move_pos` / `set_positions` 返回 action_id，后台等待关节反馈进入 0.02 rad 容差后完成 ACP。SDK JointTarget 的未使用字段显式传 None。并发位置动作会拒绝，不偷偷排队。
 - `nav`、`localization`、`lift` 动态读取 `skill-catalog`，使用实际包 ID 和最高已注册版本；跨包同名时拒绝执行。仅允许 Navigation、Localization、Lift 三种技能。用官方 WorkflowRepository 创建本驱动工作流，再通过 WorkflowScheduler 启动和观察。
 - 只有 `succeeded`、`failed`、`stopped` 终态能结束对应物理动作。cancel 是请求，不能当成已停止。网络故障或超时保留 action_id / 工作流 ID，报告结果未知，可用 action_status / cancel 恢复核对。
+- 技能卡的画布生命周期 `start` 返回 ready；`stop` 走取消路径。取消请求成功后返回 idle 表示卡片生命周期已停止，同时通过 physical_state=cancelling、terminal_confirmed=false 和 action_id 明确工作流尚未确认终止，资源占用保留到实际终态。取消 RPC 失败则返回 error/unknown，不伪报闲置或运动完成。
 - 本地速度动作与导航、定位共用底盘所有权；未知结果时保留占用。独立物理急停始终由操作员掌握。工作流记录会保留在机器人仓库，便于排查；不会删除操作员的工作流。
 - `list` 查询真实技能目录及其 schema。运动操作要求 `confirm_motion: true`。lift 的单位及上下限未由公开 schema 明确，必须先配置下述已验证值，未配置时拒绝发出运动请求。
 
@@ -92,3 +93,5 @@ PYTHONPYCACHEPREFIX=/tmp/cruzr-pycache python3 -m compileall -q ubtrobot/cruzr_y
 离线测试包括卡片清单及成熟驱动名称对齐、里程计字段、急停未知态、模型缺失和关节名称匹配、相机共享流停止、状态订阅超时、限时移动停车失败、技能发现及终态等。测试使用 SDK 替身和 loopback HTTP，不代表实机通过。
 
 官方文档引用的 `cruzry1` SDK 仓库在此前开发环境返回 Repository not found，因此本驱动已移除该 Git 安装依赖，要求使用板端厂商预置/交付的 SDK 环境。真实 SDK 版本与固件兼容性、镜像构建、跨板通信、硬件方向、单位、限位和急停行为仍需验证。容器本身不安装该 SDK，镜像构建与板端环境验证是两项独立事项。
+
+镜像依赖说明：PyYAML 用于配置加载，Pillow 用于 RGB 转 JPEG；两者可能增加镜像体积，`--no-cache-dir` 仅避免保留 pip 下载缓存。当前尚未测量基础镜像已有版本及新增层大小，不能给出可靠的 MB 数值。现有依赖约束也不是完整锁定；需在可运行的 ARM64 构建环境验证具体版本与基础镜像后固定，而不是随意指定未经测试的版本。本次生命周期修复未增加镜像依赖或修改 Dockerfile。

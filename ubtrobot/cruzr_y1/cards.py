@@ -234,10 +234,10 @@ class BuiltinSkillPlugin:
         return tool(self.name, "actuator", f"Cruzr Y1 内置 {self.skill}；通过目录发现版本，使用官方工作流执行并观察终态。", schema)
 
     def start(self):
-        pass
+        return self.dispatch("start", {})
 
     def stop(self):
-        self.dispatch("cancel", {})
+        return self.dispatch("stop", {})
 
     def _instruction(self, args):
         if self.skill == "Lift":
@@ -267,6 +267,21 @@ class BuiltinSkillPlugin:
     def dispatch(self, action, args):
         with self.lock:
             try:
+                if action == "start":
+                    return {"state": "ready"}
+                if action == "stop":
+                    self.cancel_requested.set()
+                    if not self.active:
+                        return {"state": "idle"}
+                    if self.started:
+                        try:
+                            self.worker.call("skills.stop", action_id=self.active)
+                        except WorkerError as exc:
+                            return {"state": "error", "error": str(exc),
+                                    "action_id": self.active, "physical_state": "unknown",
+                                    "terminal_confirmed": False}
+                    return {"state": "idle", "action_id": self.active,
+                            "physical_state": "cancelling", "terminal_confirmed": False}
                 if action == "info":
                     return {"state": "running" if self.active else "idle", "active": self.active, "latest": self.latest}
                 if action == "list":

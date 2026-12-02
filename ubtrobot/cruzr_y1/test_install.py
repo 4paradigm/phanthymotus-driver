@@ -59,6 +59,8 @@ class InstallerTests(unittest.TestCase):
             self.assertNotIn('@WORKER_', result.stdout)
             self.assertNotIn('uv run', result.stdout)
             self.assertNotIn('/home/3rbadm', result.stdout)
+            self.assertIn('EnvironmentFile=-/etc/default/cruzr-y1-rosa-worker', result.stdout)
+            self.assertNotIn('Environment=CRUZR_Y1_CHASSIS_SERVICE_ID=', result.stdout)
 
     def test_invalid_interpreter_fails_before_sdk_or_install(self):
         env = {**os.environ, 'WORKER_PYTHON': '/no/such/sdk/python'}

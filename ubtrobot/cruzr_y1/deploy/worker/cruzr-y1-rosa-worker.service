@@ -12,7 +12,6 @@ Restart=on-failure
 RestartSec=2
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=-/etc/default/cruzr-y1-rosa-worker
-Environment=CRUZR_Y1_CHASSIS_SERVICE_ID=chassis
 
 [Install]
 WantedBy=multi-user.target
