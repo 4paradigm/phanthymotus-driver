@@ -8,9 +8,10 @@ Each instance publishes one camera; add two instances to see both.
 | Head | `/rokae_helios/camera/depth/visual_depth` | `image/depth-zlib` |
 | Chest | `/rokae_helios/camera/chest/depth/visual_depth` | `image/depth-zlib` |
 
-Both Gemini 335Lg cameras run at 640x480, 30 Hz. The driver targets 15 fps per camera by
+Both Gemini 335Lg cameras run at 640x480, 30 Hz. The driver targets 13 fps per camera by
 default and skips excess frames before compression. Each published frame contains
 zlib-compressed little-endian 16UC1 millimetres at 640x480. Zero means no valid depth.
+Compression uses libdeflate level 4. DDS uses best-effort delivery with a one-frame history.
 Each camera keeps its own optical frame and intrinsics. `info` leaves the intrinsics empty
 when the SDK does not report them.
 
@@ -22,13 +23,14 @@ saved while running takes effect on the next start. One camera serves one instan
 The Helios driver image contains Orbbec SDK 2.9.3 and captures depth in the driver
 container. In `config.yaml`, `depth_cameras` maps Head to GMSL2 link `gmsl2-0` and
 Chest to `gmsl2-2`.
-Set `depth_publish_fps` in `config.yaml` to override the per-camera publication rate
-(integer from 1 to 30). The camera capture mode remains 30 Hz.
+`depth_publish_fps` in `config.yaml` controls the per-camera publication rate
+(integer from 1 to 30). Include this setting in any replacement configuration.
+The camera capture mode remains 30 Hz.
 
 The standard service uses read-only `/dev` and `/run/udev` mounts. The cgroup admits
 the two Gemini depth, metadata and subdevice triplets: head 81:41/42/43 and
 chest 81:29/30/31. The existing RGB and Tegra capture-channel rules also apply.
-Use the specific device rules in the service fragment.
+Keep the V4L2 allowlist restricted to these required minors and privileged mode disabled.
 
 ## Tests
 

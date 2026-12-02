@@ -7,9 +7,9 @@ import math
 import os
 import sys
 import time
-import zlib
 from pathlib import Path
 
+from deflate import zlib_compress
 import numpy as np
 
 WIDTH, HEIGHT, DEPTH_FPS = 640, 480, 30
@@ -99,7 +99,7 @@ def encode_depth(raw, scale_mm):
         if scale_mm != 1.0:
             pixels = depth_scale_table(scale_mm)[pixels]
         raw = pixels.astype("<u2", copy=False).tobytes()
-    return zlib.compress(raw, 1)
+    return zlib_compress(raw, 4)
 
 
 @lru_cache(maxsize=4)

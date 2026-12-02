@@ -78,7 +78,7 @@
 
 底盘前后两台 S10 相机不在选择器中：底盘配置当前 `read_rgb=0`，没有已验证的 RGB 数据源。此 Driver 不启用底盘 RGB、不重载避障感知、不把深度/红外画面当作 RGB。详细来源、采集约束及未完成事项见 [CAMERA_INTERFACE.md](CAMERA_INTERFACE.md)。
 
-部署片段只读挂载 `/dev` 和 `/run/udev`。容器 cgroup 放行五个彩色节点（81:26/38/44/46/48）、Tegra VI 采集通道（`capture-vi-channel`），以及 [深度卡](DEPTH_INTERFACE.md) 使用的头部 81:41/42/43 和胸部 81:29/30/31。白名单按次设备号逐项配置，包括所需的深度、元数据和子设备节点。开机时相机节点可能晚于 Docker 出现，因此挂载整个设备目录并用白名单限制访问。RGB 采集会核对 sysfs 名称与设备号。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15）。RGB 帧先丢帧再缩放编码，避免堆积。
+部署片段只读挂载 `/dev` 和 `/run/udev`。容器 cgroup 放行五个彩色节点（81:26/38/44/46/48）、Tegra VI 采集通道（`capture-vi-channel`），以及 [深度卡](DEPTH_INTERFACE.md) 使用的头部 81:41/42/43 和胸部 81:29/30/31。白名单按次设备号逐项配置，包括所需的深度、元数据和子设备节点，禁止放开整个 81 主设备号或使用 privileged。开机时相机节点可能晚于 Docker 出现，因此挂载整个设备目录并用白名单限制访问。RGB 采集会核对 sysfs 名称与设备号。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15）。RGB 帧先丢帧再缩放编码，避免堆积。
 
 ## 本地验证
 

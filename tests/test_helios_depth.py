@@ -56,6 +56,13 @@ def test_depth_rejects_invalid_frames(bad_layout):
         encode_depth(raw, scale)
 
 
+@pytest.mark.parametrize("fps", [None, 0, 31, True, 12.5])
+def test_depth_rejects_invalid_publish_rate(fps):
+    config = {} if fps is None else {"depth_publish_fps": fps}
+    with pytest.raises(ValueError, match="depth_publish_fps must be an integer"):
+        create_depth_card(config, None, "test")
+
+
 def test_capture_skips_encoding_excess_frames_and_resumes_without_a_burst(monkeypatch):
     arrivals = iter(enumerate((0, .033, .065, .098, .132, .50, .501, .535, .566), 1))
     stop = threading.Event()
@@ -106,13 +113,20 @@ def test_depth_saves_configuration_and_reports_missing_camera_link_on_start():
 
 @pytest.fixture
 def depth_ros(monkeypatch):
-    monkeypatch.setitem(sys.modules, "rclpy.qos", SimpleNamespace(qos_profile_sensor_data=object()))
+    monkeypatch.setitem(sys.modules, "rclpy.qos", SimpleNamespace(
+        QoSProfile=lambda **kwargs: kwargs,
+        ReliabilityPolicy=SimpleNamespace(BEST_EFFORT="best_effort"),
+        HistoryPolicy=SimpleNamespace(KEEP_LAST="keep_last"),
+        DurabilityPolicy=SimpleNamespace(VOLATILE="volatile"),
+    ))
     monkeypatch.setitem(sys.modules, "sensor_msgs.msg", SimpleNamespace(
         CompressedImage=lambda: SimpleNamespace(header=SimpleNamespace())))
     messages = {}
     context, active_nodes, destroyed = object(), [], []
 
-    def create_publisher(_message_type, topic, _qos):
+    def create_publisher(_message_type, topic, qos):
+        assert qos == {"reliability": "best_effort", "history": "keep_last",
+                       "depth": 1, "durability": "volatile"}
         messages[topic] = []
         return SimpleNamespace(publish=messages[topic].append)
 
@@ -142,6 +156,7 @@ def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch, dep
     monkeypatch.setattr("rokae.helios.depth.capture", lambda _uid, stop, _publish, _fps: stop.wait())
     definition = card.get_tool()
     assert definition["name"] == "camera_depth" and definition["type"] == "sensor"
+    assert "13 fps" in definition["description"]
     assert definition["multiInstance"]
     assert definition["topic_out"] == [{"format": "image/depth-zlib"}]
     assert {name: action["params"] for name, action in definition["inputSchema"]["x-action-params"].items()} == {
@@ -163,6 +178,8 @@ def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch, dep
     assert head.thread is chest.thread is None
     with pytest.raises(ValueError, match="instance_id is required"):
         card.dispatch("start", {})
+    with pytest.raises(ValueError, match="instance_id is required"):
+        card.dispatch("stop", {})
     chest_args = {"instance_id": "chest-card"}
     head_args = {"instance_id": "head-card"}
     assert card.dispatch("info", head_args)["state"] == "unconfigured"
@@ -199,7 +216,7 @@ def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch, dep
         assert info["camera_info"][0]["id"] == stream.camera_id
         assert info["camera_info"][0]["K"][0] == focal
         assert info["state"] == "online"
-        assert info["fps"] == 15
+        assert info["fps"] == 13
 
     assert card.dispatch("stop", chest_args) == {"state": "idle"}
     chest.join()

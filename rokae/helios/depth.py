@@ -13,7 +13,6 @@ from .orbbec import DEPTH_FORMAT, DEPTH_FPS, HEIGHT, WIDTH, capture
 
 DEPTH_HINT = "image/depth-zlib"
 DEPTH_MAX_FRAME_AGE = .2
-DEFAULT_DEPTH_PUBLISH_FPS = 15
 
 
 class _DepthStream:
@@ -80,13 +79,16 @@ class _DepthStream:
 
     def _create_endpoint(self):
         from rclpy.node import Node
-        from rclpy.qos import qos_profile_sensor_data
+        from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
         from sensor_msgs.msg import CompressedImage
 
         name = f"helios_depth_{self.uid.replace('-', '_')}"
         node = Node(name, context=self.ros2.ctx_core, start_parameter_services=False)
         try:
-            publisher = node.create_publisher(CompressedImage, self.topic["topic"], qos_profile_sensor_data)
+            qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
+                             history=HistoryPolicy.KEEP_LAST, depth=1,
+                             durability=DurabilityPolicy.VOLATILE)
+            publisher = node.create_publisher(CompressedImage, self.topic["topic"], qos)
             self.ros2.executor_core.add_node(node)
         except Exception:
             node.destroy_node()
@@ -160,11 +162,6 @@ class DepthSensorCard:
     PREFIX = "camera_depth"
     HEAD_TOPIC_PATH = "camera/depth/visual_depth"
     CHEST_TOPIC_PATH = "camera/chest/depth/visual_depth"
-    DESCRIPTION = (
-        "Helios native depth camera. Each instance selects the head or chest camera. "
-        f"Captures on demand at {WIDTH}x{HEIGHT} and publishes zlib-compressed millimetre depth "
-        f"at {DEFAULT_DEPTH_PUBLISH_FPS} fps by default. Zero means no valid measurement."
-    )
 
     def __init__(self, head, chest):
         self.streams = {"head": head, "chest": chest}
@@ -173,6 +170,11 @@ class DepthSensorCard:
         self.lifecycle_lock = threading.Lock()
 
     def get_tool(self):
+        description = (
+            "Helios native depth camera. Each instance selects the head or chest camera. "
+            f"Captures on demand at {WIDTH}x{HEIGHT} and publishes zlib-compressed millimetre depth "
+            f"at a target of {self.streams['head'].publish_fps} fps. Zero means no valid measurement."
+        )
         position_schema = {
             "type": "string",
             "title": "Camera",
@@ -186,7 +188,7 @@ class DepthSensorCard:
             "info": ([], "Depth stream status and camera intrinsics"),
         }, {"position": position_schema})
         return {
-            **tool(self.PREFIX, "sensor", self.DESCRIPTION, schema, topic_out=[{"format": DEPTH_HINT}]),
+            **tool(self.PREFIX, "sensor", description, schema, topic_out=[{"format": DEPTH_HINT}]),
             "multiInstance": True,
             "configSchema": {
                 "type": "object",
@@ -257,7 +259,7 @@ class DepthSensorCard:
 
 
 def create_depth_card(config, ros2, namespace):
-    fps = config.get("depth_publish_fps", DEFAULT_DEPTH_PUBLISH_FPS)
+    fps = config.get("depth_publish_fps")
     if type(fps) is not int or not 1 <= fps <= DEPTH_FPS:
         raise ValueError(f"depth_publish_fps must be an integer from 1 to {DEPTH_FPS}")
     cameras = config.get("depth_cameras")
