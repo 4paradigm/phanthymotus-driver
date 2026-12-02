@@ -3404,6 +3404,8 @@ class TtsPlugin:
     }
 
     _POLL_INTERVAL_S = 1.0
+    _ESTIMATED_CHARS_PER_SECOND = 3.0
+    _PLAYBACK_MARGIN_S = 8.0
     _STATUS_TOPIC = "/interaction/tts_status/pb_3Aaimdk_2Eprotocol_2ETTSStatus"
 
     def __init__(self, nodes):
@@ -3531,7 +3533,7 @@ class TtsPlugin:
                         return _NAMES[value], raw_value, None
         return None, None, None
 
-    def _play_worker(self, action_id, trace_id, action, detail):
+    def _play_worker(self, action_id, trace_id, action, detail, estimated_wait_s=None):
         # Superseded guard: a newer speak/play_media or a stop took over — never
         # fire a stale completion (g1 _acp_wait_nav pattern). The terminal posts
         # capture-and-clear the id under the lock so a concurrent cancel and a
@@ -3539,7 +3541,8 @@ class TtsPlugin:
         with self._play_lock:
             if self._play_action_id != action_id:
                 return
-        deadline = time.monotonic() + TTS_COMPLETION_TIMEOUT_S
+        started_at = time.monotonic()
+        deadline = started_at + TTS_COMPLETION_TIMEOUT_S
         result = {"action": action, "trace_id": trace_id, **detail}
         observed_playing = False
         missing_polls = 0
@@ -3579,12 +3582,18 @@ class TtsPlugin:
                       f"status={reported_state!r} observed_playing={observed_playing}", flush=True)
                 previous_status = reported_state
             # HDU may remove played items before the next poll can observe End.
-            # Only infer completion after seeing this trace play and then disappear.
-            if observed_playing and missing_polls >= 2:
-                result["final_state"] = TTS_AUDIO_DONE
-                result["completion_source"] = "playing_then_not_in_queue"
-                self._finish(action_id, "completed", result)
-                return
+            # An unobserved start can also be settled after a conservative wait
+            # for text playback, provided the trace is absent on consecutive polls.
+            if missing_polls >= 2:
+                if observed_playing:
+                    result["completion_source"] = "playing_then_not_in_queue"
+                elif estimated_wait_s is not None and time.monotonic() - started_at >= estimated_wait_s:
+                    result["completion_source"] = "estimated_duration_then_not_in_queue"
+                    result["estimated_wait_s"] = estimated_wait_s
+                if "completion_source" in result:
+                    result["final_state"] = TTS_AUDIO_DONE
+                    self._finish(action_id, "completed", result)
+                    return
             if state in (None, 0, TTS_AUDIO_PLAYING, TTS_AUDIO_NOT_IN_QUEUE):
                 continue
             result["final_state"] = state
@@ -3616,7 +3625,7 @@ class TtsPlugin:
             returned_trace = data.get("trace_id")
         return str(returned_trace or requested_trace)
 
-    def _arm_completion(self, action, trace_id, detail):
+    def _arm_completion(self, action, trace_id, detail, *, estimated_wait_s=None):
         # 调用方须持有 _play_lock（speak/play_media 在锁内完成结算→物理打断
         # →武装的整段转移，10th PR review）：并发播报不会重叠打断，也不会
         # 互相顶掉对方的 id。
@@ -3628,7 +3637,7 @@ class TtsPlugin:
         self._play_trace_id = trace_id
         print(f"[TTS] accepted action={action} action_id={action_id} trace_id={trace_id}", flush=True)
         threading.Thread(target=self._play_worker,
-                         args=(action_id, trace_id, action, detail),
+                         args=(action_id, trace_id, action, detail, estimated_wait_s),
                          daemon=True).start()
         return {"state": "playing", "action_id": action_id,
                 "trace_id": trace_id, **detail}
@@ -3675,7 +3684,11 @@ class TtsPlugin:
                     trace_id=requested_trace,
                 )
                 trace_id = self._playback_trace_id(response, requested_trace)
-                return self._arm_completion("speak", trace_id, {"text": text[:50]})
+                if response.get("is_sucess") is False:
+                    raise RpcError(response.get("error_message") or "PlayTTS rejected playback")
+                estimated_wait_s = len(text) / self._ESTIMATED_CHARS_PER_SECOND + self._PLAYBACK_MARGIN_S
+                return self._arm_completion("speak", trace_id, {"text": text[:50]},
+                                            estimated_wait_s=estimated_wait_s)
         if action == "play_media":
             file_name = args.get("file_name", "")
             _require(file_name, "file_name 不能为空")

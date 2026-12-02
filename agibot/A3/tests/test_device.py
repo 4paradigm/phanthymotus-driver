@@ -1306,6 +1306,30 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(payload["completion_source"], "tts_status_topic")
         self.assertEqual(intermediate_events, [None, None])
 
+    def test_tts_estimated_duration_requires_consecutive_missing_states(self):
+        tts = find_plugin(self.plugins, "tts")
+        tts._play_action_id = "timed-speak"
+        elapsed = 0.0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        clock = types.SimpleNamespace(monotonic=lambda: elapsed, sleep=advance, time=time.time)
+        missing = {"tts_status": {"trace_id": "hdu-tts", "tts_status": "TTSStatusType_NOTInQue"}}
+        queued = {"tts_status": {"trace_id": "hdu-tts", "tts_status": "TTSStatusType_InQue"}}
+        responses = [missing, missing, missing, queued, missing, missing]
+        with patch.object(device, "time", clock), \
+             patch.object(self.nodes.rpc, "get_audio_status", side_effect=responses) as poll, \
+             patch.object(device, "_acp_notify") as notify:
+            tts._play_worker("timed-speak", "hdu-tts", "speak", {}, estimated_wait_s=4.0)
+
+        self.assertEqual(poll.call_count, len(responses))
+        notify.assert_called_once()
+        action_id, status, payload, tool = notify.call_args.args
+        self.assertEqual((action_id, status, tool), ("timed-speak", "completed", "tts"))
+        self.assertEqual(payload["completion_source"], "estimated_duration_then_not_in_queue")
+
     def test_tts_play_media_error_state_reports_error(self):
         # state 3 (异常) must surface as an ACP error, not a completion.
         captured = []
