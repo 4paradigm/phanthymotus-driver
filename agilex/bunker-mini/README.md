@@ -112,11 +112,49 @@ No footprint or minimum usable speed has been measured on this chassis, so
 the descriptor does not invent these values. The odometry reports measured
 forward velocity only; navigation has no measured yaw-rate feedback.
 
+## Wheel odometry source (`odometry_source`)
+
+`loco_relative_move` needs absolute left/right wheel travel. There are two
+sources, selected by `odometry_source` in `config.yaml`:
+
+- `can311` (default) — the documented `0x311` left/right track counters.
+- `pulse` — the motor position counters in `0x252` / `0x253`.
+
+**Use `pulse` on firmware that does not populate `0x311`.** On the unit tested
+on 2026-12-02 the `0x311` payload stayed at a constant `left=1 mm,
+right=0 mm` across the whole test: while the robot drove ~0.18 m and ~0.57 m
+under CAN commands, and while it was driven with the handheld remote. A full
+bus capture (3436 frames) contained 595 `0x311` frames with two distinct
+payloads (`0/0` and `1/0`) and no other candidate odometry frame. The card
+cannot work from that feed: every move would see zero travel.
+
+The motor counters do track real motion. On the same bus the two sides
+agreed to within 1% over a measured straight line, and a pivot turn moved
+them in opposite senses as expected. Two things to know:
+
+- The gearboxes are mirrored: driving forward *increases* the right counter
+  and *decreases* the left one. `left_wheel_motor` (default 3) and
+  `right_wheel_motor` (default 2) name which motor feeds which side;
+  `left_wheel_mm` is built from the negated left counter so that forward is
+  positive on both sides.
+- `wheel_pulses_per_meter` must be calibrated per unit: drive a measured
+  straight line and divide the summed motor pulses by the tape distance.
+  The 2026-12-02 unit measured ~214000 pulses/m. The driver **refuses to
+  start** in `pulse` mode if the scale is missing, rather than silently
+  report zero travel.
+
+A counter jump larger than any physically possible single frame (chassis
+reboot, counter reset) is discarded and rebased instead of being integrated
+as travel; `wheel_pulse_rebases` in the CAN snapshot counts how often that
+happened. `wheel_odometry_can311` still carries the raw `0x311` payload for
+diagnostics in either mode.
+
 ## loco_relative_move (closed-loop relative move)
 
-`loco_relative_move` drives a short relative goal using only the left/right
-track counters (`0x311`): go `x` metres forward in the starting body frame,
-settle, then turn by `angle` degrees. It is an atomic motion card, not
+`loco_relative_move` drives a short relative goal using only absolute
+left/right wheel travel (see `odometry_source` above): go `x` metres forward
+in the starting body frame, settle, then turn by `angle` degrees. It is an
+atomic motion card, not
 navigation: no map, no absolute coordinates, no obstacle avoidance and no
 lateral motion. It was written for a **Bunker Mini 2.0** (24 V system; the
 IP-management table's "Bunker Pro" label is wrong for this chassis). The

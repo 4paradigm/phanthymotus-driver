@@ -268,3 +268,76 @@ def test_wheel_odometry_age_grows_when_feed_stops():
 
     assert snapshot["wheel_odometry_seq"] == 1
     assert snapshot["wheel_odometry_age_ms"] >= 1000
+
+
+def _motor_frame(motor, position_pulses, speed_rpm=0):
+    return _rx_frame(0x250 + motor,
+                     speed_rpm.to_bytes(2, "big", signed=True)
+                     + (0).to_bytes(2, "big", signed=True)
+                     + position_pulses.to_bytes(4, "big", signed=True))
+
+
+def _pulse_can(pulses_per_meter=200000.0):
+    return BunkerCAN({"odometry_source": "pulse",
+                      "wheel_pulses_per_meter": pulses_per_meter}, "can1")
+
+
+def test_pulse_odometry_integrates_mirrored_motor_counters():
+    can = _pulse_can()
+    can._bus = FakeRxBus(can, [
+        _motor_frame(2, 1000), _motor_frame(3, 1000),      # baseline only
+        _motor_frame(2, 51000),                            # right: +50000
+        _motor_frame(3, -39000),                           # left:  -40000
+    ])
+
+    can._receive_loop()
+    snapshot = can.snapshot()
+
+    assert can._last_error == ""
+    # 200000 pulses per metre == 200 pulses per mm.
+    assert snapshot["wheel_odometry_raw"] == {"left_wheel_mm": 200,
+                                              "right_wheel_mm": 250}
+    assert snapshot["odometry_source"] == "pulse"
+
+
+def test_pulse_odometry_ignores_the_constant_can311_counters():
+    can = _pulse_can()
+    can._bus = FakeRxBus(can, [
+        _odometry_frame(1, 0),                    # the frozen counters
+        _motor_frame(2, 0), _motor_frame(3, 0),
+    ])
+
+    can._receive_loop()
+    snapshot = can.snapshot()
+
+    assert snapshot["wheel_odometry_raw"] == {"left_wheel_mm": 0,
+                                              "right_wheel_mm": 0}
+    # Still visible for diagnostics, just never used for travel.
+    assert snapshot["wheel_odometry_can311"] == {"left_wheel_mm": 1,
+                                                 "right_wheel_mm": 0}
+
+
+def test_pulse_counter_reset_rebases_instead_of_integrating_a_jump():
+    can = _pulse_can()
+    can._bus = FakeRxBus(can, [
+        _motor_frame(2, 900000), _motor_frame(3, 900000),
+        _motor_frame(2, 0), _motor_frame(3, 0),            # chassis rebooted
+    ])
+
+    can._receive_loop()
+    snapshot = can.snapshot()
+
+    assert snapshot["wheel_odometry_raw"] == {"left_wheel_mm": 0,
+                                              "right_wheel_mm": 0}
+    assert snapshot["wheel_pulse_rebases"] == 2
+
+
+def test_pulse_mode_without_a_calibrated_scale_refuses_to_start():
+    can = BunkerCAN({"odometry_source": "pulse"}, "can1")
+
+    _assert_raises(RuntimeError, "wheel_pulses_per_meter", can.start)
+
+
+def test_unknown_odometry_source_is_rejected():
+    _assert_raises(ValueError, "odometry_source",
+                   lambda: BunkerCAN({"odometry_source": "magic"}, "can1"))

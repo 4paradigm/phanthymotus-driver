@@ -13,6 +13,11 @@ import protocol
 STATUS_TIMEOUT_S = 0.5
 COMMAND_HZ = 50.0
 
+# A single 0x252/0x253 frame may not carry more than this many pulses. At
+# 50 Hz and the chassis top speed that is well under one pulse-per-metre
+# millionth; anything larger is a reboot / counter reset, not travel.
+ODOMETRY_PULSE_JUMP_LIMIT = 100_000
+
 
 def find_gs_usb_interface(sys_class_net: str = "/sys/class/net") -> str:
     matches = []
@@ -54,6 +59,26 @@ class BunkerCAN:
         # advances, counts unchanged) from "feed lost" (seq frozen, age grows).
         self._wheel_odometry_at = 0.0
         self._wheel_odometry_seq = 0
+        # Wheel travel can come from two places. The 0x311 track counters are
+        # the documented source, but some Mini 2.0 firmware builds never
+        # advance them (they stay at a constant value while the robot drives),
+        # so "pulse" derives left/right travel from the motor position pulses
+        # in 0x252/0x253 instead. Both paths fill the same dict, which is what
+        # the odom card and loco_relative_move consume.
+        self._odometry_source = str(config.get("odometry_source", "can311")).lower()
+        if self._odometry_source not in ("can311", "pulse"):
+            raise ValueError(
+                f"odometry_source must be 'can311' or 'pulse', got "
+                f"{self._odometry_source!r}")
+        self._pulses_per_meter = float(config.get("wheel_pulses_per_meter", 0.0) or 0.0)
+        # The motor whose pulses DECREASE while driving forward is the left
+        # one on this chassis (mirrored gearboxes); see README "Wheel odometry".
+        self._left_motor = int(config.get("left_wheel_motor", 3))
+        self._right_motor = int(config.get("right_wheel_motor", 2))
+        self._wheel_pulse_last: dict[int, int] = {}
+        self._wheel_pulse_travel: dict[int, int] = {self._left_motor: 0, self._right_motor: 0}
+        self._wheel_pulse_rebases = 0
+        self._wheel_odometry_can311: dict | None = None
         self._motor_state = {2: {}, 3: {}}
         self._motor_state_at = {2: 0.0, 3: 0.0}
         self._battery_state: dict | None = None
@@ -75,6 +100,10 @@ class BunkerCAN:
         self._requested_mode = None
 
     def start(self) -> None:
+        if self._odometry_source == "pulse" and self._pulses_per_meter <= 0:
+            raise RuntimeError(
+                "odometry_source is 'pulse' but wheel_pulses_per_meter is not "
+                "set; calibrate it with a tape measure before starting")
         import can
 
         self._bus = can.Bus(interface="socketcan", channel=self.interface,
@@ -126,15 +155,24 @@ class BunkerCAN:
                 elif frame.arbitration_id == protocol.ODOMETRY_ID:
                     value = protocol.decode_odometry(bytes(frame.data))
                     with self._lock:
-                        self._wheel_odometry = value
-                        self._wheel_odometry_at = now
-                        self._wheel_odometry_seq += 1
+                        self._wheel_odometry_can311 = value
+                        if self._odometry_source == "can311":
+                            self._wheel_odometry = value
+                            self._wheel_odometry_at = now
+                            self._wheel_odometry_seq += 1
                 elif frame.arbitration_id in protocol.MOTOR_HIGH_STATE_IDS:
                     motor = frame.arbitration_id - 0x250
+                    decoded = protocol.decode_motor_high_state(bytes(frame.data))
                     with self._lock:
-                        self._motor_state[motor].update(
-                            protocol.decode_motor_high_state(bytes(frame.data)))
+                        self._motor_state[motor].update(decoded)
                         self._motor_state_at[motor] = now
+                        if self._odometry_source == "pulse":
+                            self._accumulate_wheel_pulses(motor, decoded)
+                            travel = self._pulse_odometry()
+                            if travel is not None:
+                                self._wheel_odometry = travel
+                                self._wheel_odometry_at = now
+                                self._wheel_odometry_seq += 1
                 elif frame.arbitration_id in protocol.MOTOR_LOW_STATE_IDS:
                     motor = frame.arbitration_id - 0x260
                     with self._lock:
@@ -335,6 +373,46 @@ class BunkerCAN:
             time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
         return self.stop_motion()
 
+    def _accumulate_wheel_pulses(self, motor: int, decoded: dict) -> None:
+        """Integrate one motor's position counter into per-side travel.
+
+        Called with self._lock held. The first frame only establishes the
+        baseline; a jump larger than any physically possible single frame is
+        treated as a counter reset (chassis reboot) and rebased instead of
+        being integrated as travel.
+        """
+        if motor not in self._wheel_pulse_travel:
+            return
+        position = decoded.get("position_pulses")
+        if not isinstance(position, int):
+            return
+        previous = self._wheel_pulse_last.get(motor)
+        self._wheel_pulse_last[motor] = position
+        if previous is None:
+            return
+        delta = position - previous
+        if abs(delta) > ODOMETRY_PULSE_JUMP_LIMIT:
+            self._wheel_pulse_rebases += 1
+            return
+        self._wheel_pulse_travel[motor] += delta
+
+    def _pulse_odometry(self) -> dict | None:
+        """Left/right wheel travel in mm, forward-positive, from pulses.
+
+        Both motors must have reported once so the baseline exists. Left is
+        the motor that counts down when driving forward, hence the negation.
+        """
+        if self._pulses_per_meter <= 0:
+            return None
+        if self._left_motor not in self._wheel_pulse_last \
+                or self._right_motor not in self._wheel_pulse_last:
+            return None
+        mm_per_pulse = 1000.0 / self._pulses_per_meter
+        left_mm = -self._wheel_pulse_travel[self._left_motor] * mm_per_pulse
+        right_mm = self._wheel_pulse_travel[self._right_motor] * mm_per_pulse
+        return {"left_wheel_mm": int(round(left_mm)),
+                "right_wheel_mm": int(round(right_mm))}
+
     def odometry_window(self, now: float | None = None) -> tuple[list, dict | None]:
         now = time.monotonic() if now is None else now
         with self._lock:
@@ -366,6 +444,9 @@ class BunkerCAN:
                 "wheel_odometry_age_ms": None if self._wheel_odometry_at == 0 else int(
                     (now - self._wheel_odometry_at) * 1000),
                 "wheel_odometry_seq": self._wheel_odometry_seq,
+                "odometry_source": self._odometry_source,
+                "wheel_odometry_can311": dict(self._wheel_odometry_can311) if self._wheel_odometry_can311 else None,
+                "wheel_pulse_rebases": self._wheel_pulse_rebases,
                 "motor_state": {motor: dict(value) for motor, value in self._motor_state.items()},
                 "motor_state_age_ms": {
                     motor: None if stamp == 0 else int((now - stamp) * 1000)
