@@ -31,10 +31,21 @@ class BatteryCard:
         self.timer = None
 
     def get_tool(self):
-        return tool(self.PREFIX, "sensor", "启元 Q1 电池：SOC、电压、电流、功率、温度、剩余容量与循环次数",
-                    action_schema({"info": ([], "状态与数据话题"), "start": ([], "开始输出"),
-                                   "stop": ([], "暂停输出")}, {}),
-                    topic_out=self.output)
+        return tool(
+            self.PREFIX,
+            "sensor",
+            "Live Q1 battery state of charge (SOC), voltage, current, power, temperature, "
+            "remaining capacity, and cycle count",
+            action_schema(
+                {
+                    "info": ([], "Get the card status, output topic, and latest battery reading"),
+                    "start": ([], "Resume publishing battery readings"),
+                    "stop": ([], "Pause publishing battery readings"),
+                },
+                {},
+            ),
+            topic_out=self.output,
+        )
 
     def start(self):
         self.reader.start()
