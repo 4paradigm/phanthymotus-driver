@@ -1,8 +1,8 @@
 # PiPER arm control and monitoring
 
 The canvas provides **Arm control** (`arm_control`), **Joints** (`joints`),
-**On camera** (`piper_camera_live`) and **Depth camera** (`piper_camera_depth`).
-The three sensors are read-only. They share the existing driver lifecycle and
+**On camera** (`piper_camera_live`), **Depth camera** (`piper_camera_depth`) and
+**Grasp check** (`piper_grasp_check`). The four sensors are read-only. They share the existing driver lifecycle and
 keep monitoring when the control card stops. No Parameters or
 `state/parameters` stream is published; **Get status** returns feedback, limits,
 motor state, faults, capabilities and actual task outcomes.
@@ -69,6 +69,43 @@ presentation. The driver remains independently buildable. Use a Core containing
 those fixes for the complete canvas experience. A `trigger` activity label is
 presentation; Get status is a synchronous query and its completion does not
 change the previous movement result.
+
+## Grasp check
+
+**Grasp check** (`piper_grasp_check`) is a read-only sensor. Open **查看数据流**
+on the card to see live feedback. It publishes `data/json` at 10 Hz on
+`/{namespace}/piper/state/gripper`. The stream reports opening in mm, signed
+torque in N·m, enable state, fault code, and feedback age. When feedback is
+unavailable, the measurements are null and the frame includes a reason.
+
+Run **Read feedback** (click **执行**) with the jaws closed on nothing, then
+with a known part held steadily, and record several opening (`width_mm`) and
+signed torque (`effort_nm`) readings in each case. Once the gripper has
+settled, select **Check grasp**, fill the five fields with those measured
+values and click **执行**.
+
+| Canvas field | What to enter |
+| --- | --- |
+| Held opening min (mm) / Held opening max (mm) | Lowest and highest stable openings around the known part. The lower bound must exceed the empty opening plus its tolerance. |
+| Empty opening (mm) | Reference opening with the empty jaws closed. If the feedback is slightly below zero, use zero and include the offset in the measured tolerance. |
+| Empty tolerance (mm) | Positive allowance for the measured variation around that reference. |
+| Holding torque threshold (N·m) | Nonzero threshold calibrated from the held part. Use the observed holding direction and keep the sign. |
+
+For example, if stable held openings range from 19.8 to 20.3 mm, the empty
+reference is 0.2 mm with a 0.4 mm allowance, and holding torque is around
+−0.35 N·m, a calibrated negative threshold might be −0.25 N·m.
+These numbers illustrate the fields; measure the actual jaws and target part.
+
+The result is `grasped` (`is_grasped: true`) when at least three distinct,
+fresh frames spanning 120 ms show openings in the expected range with at
+most 0.5 mm of variation and holding torque at or beyond the threshold in
+the calibrated direction.
+`empty` (`false`) means the opening is stable in the calibrated empty band.
+`indeterminate` (`null`) covers overlapping ranges, weak or opposite torque,
+unstable opening, missing feedback, faults, and in-progress motion. The
+estimate identifies contact consistent with the calibrated part width. Object
+identity and retention during motion require separate checks. No canvas data
+connection is required.
 
 ## Build and packaging
 

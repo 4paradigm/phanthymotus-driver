@@ -315,13 +315,17 @@ class PiperRuntime:
             result["gripper"] = {"available": False, "reason": str(exc)}
         return result
 
+    def read_gripper_snapshot(self):
+        """Read the shared receiver without collecting arm monitor fields."""
+        return self._read_passive_feedback({"gripper": None, "busy": self.gate.locked(), "reasons": {}})
+
     def read_monitor_snapshot(self):
         """Passive shared-connection snapshot. Never connects or sends commands.
 
         No operation-gate acquisition and no waiting behind connection changes.
         Missing/stale values remain None with a field-specific reason.
         """
-        result = {
+        return self._read_passive_feedback({
             "device_name": self.config.get("name", self.config.get("can_interface", "PiPER")),
             "can_interface": self.config.get("can_interface", "can0"),
             "connected": self.driver is not None and not self.closed,
@@ -332,7 +336,9 @@ class PiperRuntime:
             "active_object": self.active_object, "active_action": getattr(self, "active_action", None),
             "last_actions": deepcopy(dict(self.last_actions)),
             "reasons": {},
-        }
+        }, include_arm=True)
+
+    def _read_passive_feedback(self, result, *, include_arm=False):
         if not self.connection_lock.acquire(blocking=False):
             result["reasons"]["connection"] = "连接正在变更，本次监控读取不等待"
             return result
@@ -340,25 +346,8 @@ class PiperRuntime:
             if self.driver is None or self.closed:
                 result["reasons"]["connection"] = "尚未连接或驱动已停止；监控不会另开 CAN"
                 return result
-            try:
-                state = self.driver.get_state()
-                stamp = state.feedback_time
-                if math.isfinite(stamp):
-                    result["feedback_time"] = stamp
-                if (not math.isfinite(stamp) or abs(time.time() - stamp) > .5
-                        or len(state.joints_deg) != 6
-                        or not all(math.isfinite(value) for value in state.joints_deg)):
-                    raise RuntimeError("六轴反馈无效或超过 0.5 秒未更新")
-                result.update(fresh=True, joints_deg=list(state.joints_deg), enabled=list(state.enabled),
-                              control_mode=state.control_mode,
-                              faults={"arm_status": state.arm_status, "teach_status": state.teach_status,
-                                      "error_code": state.error_code, "motor_faults": list(state.motor_faults)})
-            except Exception as exc:
-                result["reasons"]["feedback"] = str(exc)
-            try:
-                result["joint_limits_deg"] = [list(pair) for pair in self.driver.joint_bounds_deg()]
-            except Exception as exc:
-                result["reasons"]["joint_limits_deg"] = str(exc)
+            if include_arm:
+                self._read_arm_monitor_fields(result)
             try:
                 grip = self.driver.get_gripper()
                 values = (grip.width_mm, grip.effort_nm, grip.feedback_time)
@@ -370,6 +359,27 @@ class PiperRuntime:
             return result
         finally:
             self.connection_lock.release()
+
+    def _read_arm_monitor_fields(self, result):
+        try:
+            state = self.driver.get_state()
+            stamp = state.feedback_time
+            if math.isfinite(stamp):
+                result["feedback_time"] = stamp
+            if (not math.isfinite(stamp) or abs(time.time() - stamp) > .5
+                    or len(state.joints_deg) != 6
+                    or not all(math.isfinite(value) for value in state.joints_deg)):
+                raise RuntimeError("六轴反馈无效或超过 0.5 秒未更新")
+            result.update(fresh=True, joints_deg=list(state.joints_deg), enabled=list(state.enabled),
+                          control_mode=state.control_mode,
+                          faults={"arm_status": state.arm_status, "teach_status": state.teach_status,
+                                  "error_code": state.error_code, "motor_faults": list(state.motor_faults)})
+        except Exception as exc:
+            result["reasons"]["feedback"] = str(exc)
+        try:
+            result["joint_limits_deg"] = [list(pair) for pair in self.driver.joint_bounds_deg()]
+        except Exception as exc:
+            result["reasons"]["joint_limits_deg"] = str(exc)
 
     def motion_allowed(self, args):
         self.require_motion_permission()
