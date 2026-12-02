@@ -1280,6 +1280,340 @@ def _ensure_rl_locomotion(grpc_client):
             "message": "timed out entering STAND_WALK", "state": state}
 
 
+# ===========================================================================
+# LocoStatePlugin — read-only RL locomotion state sensor
+# ===========================================================================
+
+LOCO_STATE_SCHEMA = "adam.loco_state/1"
+# Fields the RL contract cannot provide today.  GetRobotState reports commanded
+# velocity and height but no base pose, so the card declares the gap instead of
+# inventing a position from integrated speed.
+LOCO_STATE_UNAVAILABLE_FIELDS = ("position", "odometry")
+
+
+def _finite_float(value):
+    """Return ``value`` as a finite float, else None.
+
+    Publishing uses ``allow_nan=False`` so one NaN would discard the whole
+    sample; sanitizing here keeps a good sample when a single field is bogus.
+    """
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _optional_bool(value):
+    return value if isinstance(value, bool) else None
+
+
+def _string_list(value):
+    """Normalize a repeated string field.
+
+    protobuf returns ``RepeatedScalarContainer``, which is neither a list nor a
+    tuple but is iterable; converting through ``list()`` keeps the payload JSON
+    serializable for both the plain-dict and the protobuf-backed paths.
+    """
+    if value is None or isinstance(value, (str, bytes)):
+        return []
+    try:
+        items = list(value)
+    except TypeError:
+        return []
+    return [item for item in items if isinstance(item, str)]
+
+
+def build_loco_state_payload(state, control=None, *, now_ms=None,
+                             last_ok_ms=None, stale_after_sec=2.0):
+    """Normalize one ``GetRobotState`` reply into the card's bus payload.
+
+    Pure function — no ROS2, no gRPC, and no clock read when ``now_ms`` is
+    given — so the published contract is testable without a robot.
+    ``available`` means the controller answered; ``stale`` means the newest
+    successful answer is older than ``stale_after_sec``.
+    """
+    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    state = state if isinstance(state, dict) else {}
+    control = control if isinstance(control, dict) else {}
+
+    payload = {
+        "schema": LOCO_STATE_SCHEMA,
+        "timestamp_ms": now_ms,
+        "available": False,
+        "stale": True,
+        "sample_age_ms": None,
+        "fsm_state": None,
+        "control_domain": None,
+        "vx": None,
+        "vy": None,
+        "vyaw": None,
+        "height": None,
+        "motion_playing": None,
+        "current_motion_file": "",
+        "tracking_playing": None,
+        "current_tracking_motion": "",
+        "switchable_states": [],
+        "available_actions": [],
+        "unavailable_fields": list(LOCO_STATE_UNAVAILABLE_FIELDS),
+        "errors": {},
+    }
+
+    if state.get("success", False):
+        payload.update({
+            "available": True,
+            "fsm_state": state.get("fsm_state"),
+            "vx": _finite_float(state.get("vx")),
+            "vy": _finite_float(state.get("vy")),
+            "vyaw": _finite_float(state.get("vyaw")),
+            "height": _finite_float(state.get("height")),
+            "motion_playing": _optional_bool(state.get("motion_playing")),
+            "current_motion_file": state.get("current_motion_file") or "",
+            "tracking_playing": _optional_bool(state.get("tracking_playing")),
+            "current_tracking_motion": state.get("current_tracking_motion") or "",
+            "switchable_states": _string_list(state.get("switchable_states")),
+            "available_actions": _string_list(state.get("available_actions")),
+        })
+    else:
+        payload["errors"]["robot_state"] = (
+            state.get("message") or state.get("error") or state.get("code")
+            or "GetRobotState did not report success")
+
+    domain = control.get("domain_id")
+    if control.get("success", False) and isinstance(domain, int) \
+            and not isinstance(domain, bool) and domain in (0, 1):
+        payload["control_domain"] = domain
+    elif control:
+        reason = control.get("message") or control.get("code")
+        if reason:
+            payload["errors"].setdefault("control_state", reason)
+
+    if last_ok_ms is not None:
+        age = max(0, now_ms - int(last_ok_ms))
+        payload["sample_age_ms"] = age
+        payload["stale"] = age > int(float(stale_after_sec) * 1000)
+    if not payload["available"]:
+        # A failed read leaves no current sample, even when the previous
+        # success was milliseconds ago: do not present old data as live.
+        payload["stale"] = True
+    return payload
+
+
+class LocoStatePoller:
+    """Polls ``GetRobotState`` on its own thread and caches the newest sample.
+
+    Deliberately free of ROS2: polling, staleness and failure semantics are
+    unit-tested without a robot, and the gRPC call never runs on the ROS2
+    executor (it is synchronous and would stall every other card).
+    """
+
+    def __init__(self, client, rate_hz=10.0, stale_after_sec=2.0):
+        self._client = client
+        self._rate_hz = min(50.0, max(0.5, float(rate_hz)))
+        self._stale_after_sec = max(0.5, float(stale_after_sec))
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._last_ok_ms = None
+        self._samples = 0
+        self._latest = build_loco_state_payload({}, None)
+
+    @property
+    def rate_hz(self):
+        return self._rate_hz
+
+    @property
+    def client_available(self):
+        return self._client is not None
+
+    @property
+    def samples(self):
+        with self._lock:
+            return self._samples
+
+    def running(self):
+        return (self._thread is not None and self._thread.is_alive()
+                and not self._stop_event.is_set())
+
+    def start(self):
+        if self.running():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run, name="adam_loco_state_poll", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        self._thread = None
+
+    def _run(self):
+        period = 1.0 / self._rate_hz
+        while not self._stop_event.is_set():
+            started = time.monotonic()
+            self.poll_once()
+            self._stop_event.wait(
+                max(0.0, period - (time.monotonic() - started)))
+
+    def poll_once(self):
+        """Take one sample and cache it. Never raises."""
+        now_ms = int(time.time() * 1000)
+        control = None
+        if self._client is None:
+            payload = build_loco_state_payload({}, None, now_ms=now_ms)
+            payload["errors"] = {
+                "grpc_client": "no client for the RL gRPC endpoint"}
+        else:
+            try:
+                state = self._client.get_robot_state()
+            except Exception as exc:  # the client returns dicts, but be safe
+                state = {"success": False,
+                         "message": f"GetRobotState failed: {exc}"}
+            if isinstance(state, dict) and state.get("success", False):
+                self._last_ok_ms = now_ms
+                try:
+                    control = self._client.get_control_state()
+                except Exception as exc:
+                    control = {"success": False,
+                               "message": f"GetControlState failed: {exc}"}
+            payload = build_loco_state_payload(
+                state, control, now_ms=now_ms,
+                last_ok_ms=self._last_ok_ms,
+                stale_after_sec=self._stale_after_sec)
+        with self._lock:
+            self._latest = payload
+            self._samples += 1
+        return payload
+
+    def snapshot(self):
+        """Newest sample with staleness re-evaluated at call time."""
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            payload = dict(self._latest)
+            payload["errors"] = dict(self._latest.get("errors") or {})
+            payload["switchable_states"] = list(
+                self._latest.get("switchable_states") or [])
+            payload["available_actions"] = list(
+                self._latest.get("available_actions") or [])
+            last_ok = self._last_ok_ms
+        payload["timestamp_ms"] = now_ms
+        if last_ok is None:
+            payload["stale"] = True
+            payload["sample_age_ms"] = None
+        else:
+            age = max(0, now_ms - last_ok)
+            payload["sample_age_ms"] = age
+            payload["stale"] = age > int(self._stale_after_sec * 1000)
+        return payload
+
+
+class _LocoStatePublisherNode(Node):
+    """Publish the poller snapshot to the canvas at the configured rate."""
+
+    def __init__(self, namespace: str, poller: LocoStatePoller):
+        super().__init__("adam_loco_state_publisher")
+        self._poller = poller
+        self._active = False
+        self._topic = f"/{namespace}/state/loco"
+        self._pub = self.create_publisher(String, self._topic, _reliable_qos())
+        self.create_timer(1.0 / poller.rate_hz, self._publish)
+
+    def set_active(self, active: bool):
+        self._active = bool(active)
+
+    def _publish(self):
+        if not self._active:
+            return
+        message = String()
+        message.data = json.dumps(
+            self._poller.snapshot(), ensure_ascii=False, allow_nan=False)
+        self._pub.publish(message)
+
+
+class LocoStatePlugin:
+    """Read-only Adam locomotion state card.
+
+    Exposes what the RL controller knows about itself — FSM state, control
+    domain, velocity/height feedback, upper-body motion and tracking playback,
+    switchable states and the actions the robot currently accepts — so a skill
+    can check before moving and confirm afterwards.
+    """
+
+    PREFIX = "loco_state"
+
+    def __init__(self, plugin_config: dict, namespace: str, executor,
+                 client=None, **kwargs):
+        self._executor = executor
+        self._poller = LocoStatePoller(
+            client,
+            rate_hz=plugin_config.get("publish_rate_hz", 10.0),
+            stale_after_sec=plugin_config.get("stale_after_sec", 2.0),
+        )
+        self._node = _LocoStatePublisherNode(namespace, self._poller)
+        executor.add_node(self._node)
+
+    def get_tool(self) -> dict:
+        return {
+            "name": "loco_state",
+            "type": "sensor",
+            "multiInstance": False,
+            "description": (
+                "Adam 运动状态（只读，10Hz）— FSM 模式、控制域（RL/传统）、"
+                "速度与站高反馈、上半身动作与全身轨迹播放状态、可切换状态与"
+                f"当前可用接口。Publishes to {self._node._topic}"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string",
+                               "enum": ["start", "stop", "info"]},
+                },
+            },
+            "topic_out": [{"topic": self._node._topic, "format": "data/json"}],
+        }
+
+    def _state_name(self):
+        if not self._poller.client_available:
+            return "unavailable"
+        if not self._poller.running():
+            return "idle"
+        snapshot = self._poller.snapshot()
+        return "running" if snapshot["available"] else "error"
+
+    def start(self):
+        self._node.set_active(True)
+        self._poller.start()
+
+    def stop(self):
+        self._node.set_active(False)
+        self._poller.stop()
+
+    def close(self):
+        self.stop()
+        _destroy_ros_node(self._executor, self._node)
+
+    def dispatch(self, action: str, args: dict) -> dict:
+        if action == "start":
+            self.start()
+            return {"state": "running"}
+        if action == "stop":
+            self.stop()
+            return {"state": "idle"}
+        if action in ("info", "loco_state"):
+            return {
+                "state": self._state_name(),
+                "samples": self._poller.samples,
+                "topic_out": self.get_tool()["topic_out"],
+                **self._poller.snapshot(),
+            }
+        return None
+
+
 class _RlActionPlugin:
     """Small, responsibility-focused cards over the RL gRPC contract."""
     PREFIX = ""
@@ -4969,6 +5303,30 @@ class ModelPlugin:
         return {"error": f"No URDF found for variant '{self._variant}'"}
 
 
+def _open_loco_state_client(config: dict, plugin_config: dict):
+    """Open the dedicated gRPC client used by the loco_state card.
+
+    A second client keeps the read-only poller off the shared stub that the
+    execution cards write through.  Connection is lazy inside the client, so
+    this only fails when the gRPC runtime itself is missing; an unreachable
+    controller surfaces as ``available: false`` on the bus instead.
+    """
+    host = (os.environ.get("GRPC_HOST") or plugin_config.get("grpc_host")
+            or config.get("grpc_host", "localhost"))
+    port = int(os.environ.get("GRPC_PORT") or plugin_config.get("grpc_port")
+               or config.get("grpc_port", 50051))
+    timeout = float(plugin_config.get("request_timeout", 1.0))
+    try:
+        from grpc_client import AdamGrpcClient
+        client = AdamGrpcClient(host, port, timeout=timeout)
+        client.connect()
+        print(f"[adam] loco_state gRPC client → {host}:{port}")
+        return client
+    except Exception as exc:
+        print(f"[adam] WARNING: loco_state client unavailable: {exc}")
+        return None
+
+
 # ===========================================================================
 # AdamDeviceBundle — aggregates all plugins
 # ===========================================================================
@@ -5015,6 +5373,17 @@ class AdamDeviceBundle:
             p = EStopPlugin(
                 plugins_cfg.get("estop", {}), namespace, executor,
                 grpc_client=grpc_client,
+            )
+            self._plugins.append(p)
+
+        # Read-only locomotion observability.  Gets its own gRPC client so the
+        # 10 Hz polling never shares a stub (or a lock) with the loco card's
+        # writes; the card degrades to ``unavailable`` if the endpoint is down.
+        loco_state_cfg = plugins_cfg.get("loco_state", {})
+        if loco_state_cfg.get("enabled", False) and self._ros2_enabled:
+            p = LocoStatePlugin(
+                loco_state_cfg, namespace, executor,
+                client=_open_loco_state_client(config, loco_state_cfg),
             )
             self._plugins.append(p)
 

@@ -30,6 +30,14 @@ plugins:
     state_timeout_sec: 5
     pac_url: "http://10.10.20.127:8626"
     http_timeout_sec: 2
+  # Read-only locomotion state (FSM / velocity / height / motion playback).
+  # Uses its own gRPC client; the card reports ``available: false`` rather than
+  # disappearing when the RL controller is not running.
+  loco_state:
+    enabled: true
+    publish_rate_hz: 10
+    stale_after_sec: 2.0
+    request_timeout: 1.0
   loco:
     enabled: true
     grpc_api: "rl"
