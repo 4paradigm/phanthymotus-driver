@@ -469,6 +469,7 @@ class LocoPlugin:
                 self._body_action = None
 
     def publish_velocity(self, x: float, y: float, z: float, *,
+                         workmode: int | None = None,
                          cancel_event: threading.Event | None = None) -> None:
         """One normalised velocity command, through this plugin's rate limiter.
 
@@ -476,14 +477,17 @@ class LocoPlugin:
         so that both cards share one lock and one >=2 ms spacing. Two writers
         with separate limiters can interleave inside a single publish, and the
         SDK has no way to tell us that happened.
+
+        Pass a freshly checked workmode to keep validation and command
+        selection on the same observation. Zero refreshes read live feedback.
         """
         # Match the App's whole-body command, including zero velocity. Read
         # actual mode so a stop cannot re-enter walking after an external stop.
         try:
-            whole_body = self._high_ctrl.get_mode() == 3
+            mode = self._high_ctrl.get_mode() if workmode is None else workmode
         except Exception:
-            whole_body = False
-        command = _get_control_cmd("RUN") if whole_body else _get_default_cmd()
+            mode = None
+        command = _get_control_cmd("RUN") if mode == 3 else _get_default_cmd()
         self._publish_cmd(x, y, z, command, 0, cancel_event=cancel_event)
 
     def _preempt_servo(self, reason: str) -> bool:
@@ -855,6 +859,7 @@ class LocoPlugin:
         mode_error = self._rotate_mode_error()
         if mode_error is not None:
             return mode_error
+        workmode = self._walking_workmode
 
         vx = float(args.get("vx", 0))
         vy = float(args.get("vy", 0))
@@ -863,7 +868,7 @@ class LocoPlugin:
 
         # Match the measured whole-body forward startup input used by target
         # moves. Zero, reverse, lateral and yaw commands keep their old values.
-        if self._walking_workmode == 3:
+        if workmode == 3:
             from imu_distance_control import WHOLE_BODY_FORWARD_INPUT
             if 0 < vx < WHOLE_BODY_FORWARD_INPUT:
                 vx = WHOLE_BODY_FORWARD_INPUT
@@ -879,16 +884,29 @@ class LocoPlugin:
         # this move's final zero, this loop is the sole velocity publisher.
         self._set_servo_velocity_owner(True)
 
+        def _publish_move():
+            if not (vx or vy or vyaw):
+                self._publish_cmd(0, 0, 0, default_cmd, 0)
+                return True
+            try:
+                mode = int(self._high_ctrl.get_mode())
+            except Exception:
+                return False
+            # The command, including startup compensation, belongs to one gait.
+            if mode != workmode:
+                return False
+            self.publish_velocity(vx, vy, vyaw, workmode=mode,
+                                  cancel_event=self._move_stop_event)
+            return True
+
         if duration > 0:
             # Timed move
             def _move_timed():
                 try:
                     end_time = time.monotonic() + duration
                     while not self._move_stop_event.is_set() and time.monotonic() < end_time:
-                        if vx or vy or vyaw:
-                            self.publish_velocity(vx, vy, vyaw, cancel_event=self._move_stop_event)
-                        else:
-                            self._publish_cmd(0, 0, 0, default_cmd, 0)
+                        if not _publish_move():
+                            break
                         time.sleep(0.02)  # 50 Hz
                 finally:
                     # Stop before returning zero refresh to the paused servo,
@@ -907,10 +925,8 @@ class LocoPlugin:
                 try:
                     watchdog_end = time.monotonic() + 5.0
                     while not self._move_stop_event.is_set() and time.monotonic() < watchdog_end:
-                        if vx or vy or vyaw:
-                            self.publish_velocity(vx, vy, vyaw, cancel_event=self._move_stop_event)
-                        else:
-                            self._publish_cmd(0, 0, 0, default_cmd, 0)
+                        if not _publish_move():
+                            break
                         time.sleep(0.02)
                 finally:
                     try:
@@ -1117,7 +1133,8 @@ class LocoPlugin:
 
     def _distance_publish(self, vx, vyaw=0, *, vy=0):
         if vx or vy or vyaw:
-            self.publish_velocity(vx, vy, vyaw, cancel_event=self._rotate_stop_event)
+            self.publish_velocity(vx, vy, vyaw, workmode=self._walking_workmode,
+                                  cancel_event=self._rotate_stop_event)
         else:
             self._publish_cmd(0, 0, 0, _get_default_cmd(), 0)
 
@@ -1340,6 +1357,7 @@ class LocoPlugin:
                     # signs with err; _ROTATE_VYAW_SIGN is the axis calibration.
                     self.publish_velocity(0.0, 0.0,
                                           _ROTATE_VYAW_SIGN * _fine_vyaw(err),
+                                          workmode=self._walking_workmode,
                                           cancel_event=self._rotate_stop_event)
                 else:
                     if stage == "cruise":
@@ -1374,6 +1392,7 @@ class LocoPlugin:
                                 and abs(err) > _ROTATE_TOL_DEG
                                 and err * err_at_pulse > 0):
                             self.publish_velocity(0.0, 0.0, pulse_cmd,
+                                                  workmode=self._walking_workmode,
                                                   cancel_event=self._rotate_stop_event)
                         else:
                             # Reaching the band brakes early, but never skips
@@ -1442,6 +1461,7 @@ class LocoPlugin:
                                     amplitude, err_at_pulse))
                                 pulse_phase = "pulse"
                                 self.publish_velocity(0.0, 0.0, pulse_cmd,
+                                                      workmode=self._walking_workmode,
                                                       cancel_event=self._rotate_stop_event)
                 time.sleep(0.02)  # 50 Hz
         finally:

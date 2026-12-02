@@ -151,6 +151,10 @@ class CalibrationError(ValueError):
     """A velocity calibration that would silently misdrive the chassis."""
 
 
+class _WorkmodeError(RuntimeError):
+    """Live feedback does not authorize the selected gait calibration."""
+
+
 class Calibration:
     """m/s and rad/s in, normalised `publish_cmd` arguments out.
 
@@ -384,7 +388,7 @@ class LocoServoPlugin:
         # Flip it off at runtime once directions and magnitudes are verified.
         self._dry_run = bool(config.get("dry_run", True))
         # Whether a command requires the robot to be walking. Checked per
-        # command rather than at start — see `_posture_problem`. Configurable
+        # command rather than at start — see `_checked_workmode`. Configurable
         # only because a bench with no legs attached cannot reach workmode 2.
         self._require_standing = bool(config.get("require_standing", True))
         # Turn in place only: vx and vy are zeroed before they reach the SDK.
@@ -898,8 +902,8 @@ class LocoServoPlugin:
                     "写同一个底盘会互相打架。请先调用 loco 的 stop_move。")
         return ""
 
-    def _posture_problem(self) -> str:
-        """Why this chassis must not be driven right now, or "".
+    def _checked_workmode(self) -> int | None:
+        """Read and validate one mode snapshot, or raise before applying.
 
         **Checked per command, not at start.** Starting is a wiring event: a
         project comes up when someone opens the canvas, and the robot is very
@@ -914,7 +918,7 @@ class LocoServoPlugin:
         after the state that authorises it has disappeared.
         """
         if not self._require_standing:
-            return ""
+            return None
 
         try:
             mode = int(self._high_ctrl.get_mode())
@@ -932,7 +936,9 @@ class LocoServoPlugin:
                     "请先正常站立（stand_up），停止导航后用 walking_mode 选择对应步态。")
             else:
                 self._posture_problem_text = ""
-        return self._posture_problem_text
+        if self._posture_problem_text:
+            raise _WorkmodeError(self._posture_problem_text)
+        return mode
 
     def pause_for_explicit_command(self, reason: str = "") -> bool:
         """Called by the call-shaped cards before they move the robot themselves.
@@ -1049,10 +1055,10 @@ class LocoServoPlugin:
 
     def _submit(self, sink: ControlSink, command: dict) -> Outcome:
         """Apply posture gating before `ControlSink.submit` records success."""
-        posture = self._posture_problem()
-        if posture:
-            return self._refuse_posture(posture)
-        return sink.submit(command)
+        try:
+            return sink.submit(command)
+        except _WorkmodeError as exc:
+            return self._refuse_posture(str(exc))
 
     # ── the repeat thread ────────────────────────────────────────────────────
 
@@ -1082,11 +1088,12 @@ class LocoServoPlugin:
                     if self._sink is not None:
                         self._tick_watchdog(self._sink)
                     if not self._dry_run and not self._paused:
-                        posture = self._posture_problem() if any(self._target) else ""
-                        if posture:
-                            self._refuse_posture(posture)
+                        try:
+                            workmode = self._checked_workmode() if any(self._target) else None
+                        except _WorkmodeError as exc:
+                            self._refuse_posture(str(exc))
                         else:
-                            self._publish(*self._target)
+                            self._publish(*self._target, workmode=workmode)
             self._repeat_stop.wait(period)
 
     def _set_activity(self, state: str, event: str, reason: str = ""):
@@ -1117,7 +1124,7 @@ class LocoServoPlugin:
                               "at": time.time()}
         return outcome
 
-    def _publish(self, nx: float, ny: float, nz: float):
+    def _publish(self, nx: float, ny: float, nz: float, *, workmode: int | None = None):
         """Hand one normalised command to the SDK, through `loco`'s rate limiter.
 
         Routed via the `loco` plugin rather than straight at `high_ctrl` so the
@@ -1127,9 +1134,9 @@ class LocoServoPlugin:
         """
         try:
             if self._loco is not None and hasattr(self._loco, "publish_velocity"):
-                self._loco.publish_velocity(nx, ny, nz)
+                self._loco.publish_velocity(nx, ny, nz, workmode=workmode)
             elif self._high_ctrl is not None:
-                self._high_ctrl.publish_cmd(nx, ny, nz, _velocity_cmd(self._high_ctrl), 0)
+                self._high_ctrl.publish_cmd(nx, ny, nz, _velocity_cmd(self._high_ctrl, workmode), 0)
             else:
                 return
         except Exception as exc:                              # noqa: BLE001
@@ -1160,6 +1167,7 @@ class LocoServoPlugin:
         vx, vy, wz = float(values[0]), float(values[1]), float(values[5])
 
         with self._lock:
+            workmode = self._checked_workmode()
             if self._rotate_only and (vx or vy):
                 if self._suppressed == 0:
                     print(
@@ -1189,7 +1197,7 @@ class LocoServoPlugin:
                         )
                 return
 
-            self._publish(*target)
+            self._publish(*target, workmode=workmode)
 
     def _hold(self, *_args):
         """Clear and publish zero atomically with the command path."""
@@ -1207,7 +1215,7 @@ class LocoServoPlugin:
             self._publish(0.0, 0.0, 0.0)
 
 
-def _velocity_cmd(high_ctrl):
+def _velocity_cmd(high_ctrl, workmode=None):
     """Select from observed mode when there is no `loco` to route through.
 
     Kept out of the module body on purpose: the SDK does not exist on a laptop,
@@ -1217,7 +1225,7 @@ def _velocity_cmd(high_ctrl):
     from highcontrol_py import ControlCmd
 
     try:
-        whole_body = high_ctrl.get_mode() == 3
+        mode = high_ctrl.get_mode() if workmode is None else workmode
     except Exception:                                         # noqa: BLE001
-        whole_body = False
-    return ControlCmd.RUN if whole_body else ControlCmd.DEFAULT
+        mode = None
+    return ControlCmd.RUN if mode == 3 else ControlCmd.DEFAULT

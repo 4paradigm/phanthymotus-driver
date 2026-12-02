@@ -88,7 +88,7 @@ class FakeLoco:
     def is_moving(self):
         return self._moving
 
-    def publish_velocity(self, x, y, z):
+    def publish_velocity(self, x, y, z, *, workmode=None):
         self.published.append((round(x, 6), round(y, 6), round(z, 6)))
 
 
@@ -1235,12 +1235,12 @@ def test_repeat_publish_cannot_outlive_explicit_pause():
     pause_done = threading.Event()
 
     class BlockingLoco(FakeLoco):
-        def publish_velocity(self, x, y, z):
+        def publish_velocity(self, x, y, z, *, workmode=None):
             if x != 0 and not entered.is_set():
                 entered.set()
                 if not release.wait(timeout=2):
                     raise TimeoutError("repeat publish not released")
-            super().publish_velocity(x, y, z)
+            super().publish_velocity(x, y, z, workmode=workmode)
 
     loco = BlockingLoco()
     card = _card(loco=loco)

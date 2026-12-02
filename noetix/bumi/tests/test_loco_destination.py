@@ -258,6 +258,96 @@ def test_move_action_command_and_final_brake(monkeypatch, mode, command, duratio
     assert fake.cmds[-1] == (0, 0, 0)
 
 
+@pytest.mark.parametrize("mode, command", [(2, "DEFAULT"), (3, "RUN")])
+@pytest.mark.parametrize("route", ["shared", "standalone"])
+@pytest.mark.parametrize("path", ["message", "repeat"])
+def test_servo_checks_and_sends_one_mode_snapshot(monkeypatch, mode, command, route, path):
+    module, _ = _load_device(monkeypatch)
+    from common.control import ControlSink
+    from loco_servo import DEFAULTS, LocoServoPlugin
+
+    fake = FakeHighCtrl(mode=mode)
+    monkeypatch.setitem(sys.modules, "highcontrol_py", types.SimpleNamespace(
+        ControlCmd=types.SimpleNamespace(DEFAULT="DEFAULT", RUN="RUN")))
+    loco = _rotate_plugin(module, monkeypatch, fake) if route == "shared" else None
+    servo = LocoServoPlugin({"dry_run": False, "whole_body_calibration": {
+        **DEFAULTS, "full_scale_vx_mps": 0.5, "min_vx_mps": 0.45}},
+        "test", None, fake, loco_plugin=loco)
+    servo._select_walking_model("whole_body" if mode == 3 else "lower_body")
+    servo._apply([0.45, 0, 0, 0, 0, 0])
+    fake.cmds.clear()
+    fake.actions.clear()
+    reads = []
+
+    def changing_mode():
+        observed = mode if not reads else 5 - mode
+        reads.append(observed)
+        return observed
+
+    fake.get_mode = changing_mode
+    sink = ControlSink(servo._descriptor, servo._apply)
+    frame = {"schema": "motus.control/1", "seq": 1, "stamp_ms": int(time.time() * 1000),
+             "ttl_ms": 200, "source": "test", "priority": 50, "mode": "twist",
+             "dof": 6, "values": [0.45, 0, 0, 0, 0, 0]}
+
+    def send():
+        if path == "message":
+            return servo._submit(sink, frame)
+        servo._repeat_stop.clear()
+        monkeypatch.setattr(servo._repeat_stop, "wait", lambda _period: servo._repeat_stop.set())
+        servo._repeat_loop()
+
+    send()
+    assert reads == [mode], "validation and SDK command selection must share one read"
+    assert fake.actions == [command] and fake.cmds[0][0] > 0
+    fake.cmds.clear()
+    fake.actions.clear()
+    frame["seq"] += 1
+    outcome = send()
+    assert fake.cmds and all(values == (0, 0, 0) for values in fake.cmds)
+    assert servo._target == (0, 0, 0)
+    assert servo._last_command["verdict"] == "REJECTED"
+    if path == "message":
+        assert not outcome.applied and sink.counters.get("applied") == 1
+
+
+@pytest.mark.parametrize("duration", [0.5, 0])
+@pytest.mark.parametrize("mode, command, vx", [(3, "RUN", 0.9), (2, "DEFAULT", 0.1)])
+@pytest.mark.parametrize("transition", ["other_gait", "unreadable"])
+def test_move_stops_instead_of_carrying_input_into_a_new_gait(
+        monkeypatch, duration, mode, command, vx, transition):
+    module, _ = _load_device(monkeypatch)
+    fake = FakeHighCtrl(mode=mode)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    publish = fake.publish_cmd
+    moving = []
+
+    def record(*args):
+        publish(*args)
+        if any(args[:3]):
+            moving.append(args)
+            if len(moving) > 1:
+                plugin._move_stop_event.set()  # bound the failing implementation
+            elif transition == "other_gait":
+                fake.mode = 5 - mode
+            else:
+                def unavailable():
+                    raise OSError("mode feedback unavailable")
+                fake.get_mode = unavailable
+
+    fake.publish_cmd = record
+    try:
+        result = plugin.dispatch("move", {"_tool_name": "loco", "vx": 0.1,
+                                          "duration": duration})
+        assert result["vx"] == vx
+        plugin._move_thread.join(2)
+        assert not plugin._move_thread.is_alive()
+        assert moving == [(vx, 0, 0, command, 0)]
+        assert fake.cmds[-1] == (0, 0, 0) and fake.actions[-1] == "DEFAULT"
+    finally:
+        plugin._stop_move()
+
+
 class _ServoProbe:
     def __init__(self):
         self.pause_calls = []
