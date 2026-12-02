@@ -296,6 +296,12 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
                 elif method == "tools/call":
                     name = params.get("name", "")
                     result = bundle.dispatch(name, params.get("arguments") or {})
+                    gate_id = None
+                    if isinstance(result, dict):
+                        # Only an admission response carries this marker; a
+                        # busy/stop response can mention the active action_id
+                        # without being allowed to release its gate.
+                        gate_id = result.pop("_release_completion_gate", None)
                     if result is None:
                         error(-32601, f"Unknown tool: {name}")
                     else:
@@ -305,8 +311,8 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
                             # Release even if writing the response failed; the
                             # gate must not leak. The completion then proceeds
                             # like any lost callback.
-                            if isinstance(result, dict) and result.get("action_id"):
-                                bundle.action_response_sent(result["action_id"])
+                            if gate_id:
+                                bundle.action_response_sent(gate_id)
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:

@@ -179,12 +179,15 @@ def _pump_audio_tap(tap, buffer, stop):
     """
     while not stop.is_set():
         try:
-            data = tap.get(timeout=0.05)
+            item = tap.get(timeout=0.05)
         except Exception:
             continue
-        if data is None:
+        if item is None:
             return
-        buffer.put("audio", time.time_ns(), data)
+        stamp_ns, data = item
+        # Preserve the publisher's ROS stamp so audio and video line up on the
+        # same clock, as the recording result already claims.
+        buffer.put("audio", stamp_ns, data)
 
 
 def record_av(host, session):
@@ -229,9 +232,9 @@ def record_av(host, session):
             # visible to list/delete, and only a finished file gets published.
             # The name keeps the .mp4 suffix so ffmpeg can pick its muxer; the
             # leading dot keeps list/delete from touching it.
+            # Do not pre-create it: let ffmpeg create the destination itself so
+            # its overwrite policy never rejects an existing empty file.
             temp = path.with_name(f".{path.stem}.{uuid4().hex}.mp4")
-            with temp.open("xb"):
-                pass
             with tempfile.TemporaryFile() as errors:
                 session.set_path(str(temp))
                 if session.cancelled:

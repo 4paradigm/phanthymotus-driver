@@ -279,7 +279,8 @@ def test_audio_tap_feeds_the_input_buffer():
     import threading
     buffer = av.InputBuffer()
     tap = queue.Queue()
-    tap.put(pcm(512))  # 32 ms at 16 kHz
+    stamp_ns = time.time_ns()
+    tap.put((stamp_ns, pcm(512)))  # 32 ms at 16 kHz
     stop = threading.Event()
     thread = threading.Thread(target=av._pump_audio_tap, args=(tap, buffer, stop))
     thread.start()
@@ -289,8 +290,9 @@ def test_audio_tap_feeds_the_input_buffer():
         stop.set()
         thread.join(1)
     assert item is not None
-    kind, _, data, _, age = item
-    assert kind == "audio" and len(data) == 1024 and age < 1.0
+    kind, stamp, data, _, age = item
+    assert kind == "audio" and stamp == stamp_ns
+    assert len(data) == 1024 and age < 1.0
 
 
 def test_record_av_subscribes_in_the_core_domain(tmp_path, monkeypatch):

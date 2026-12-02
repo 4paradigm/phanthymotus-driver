@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import json
 import sys
 import unittest
 from collections import OrderedDict
@@ -57,6 +59,53 @@ class ActionResponseHookTests(unittest.TestCase):
         hook = WithHook()
         DriverBundle([hook]).action_response_sent(None)
         self.assertEqual(hook.seen, [])
+
+
+class ResponseGateMarkerTests(unittest.TestCase):
+    """Only an admission response may release an async completion gate."""
+
+    def _post(self, result):
+        from common.vendor_runtime import make_handler
+
+        class Bundle:
+            released = []
+
+            def dispatch(self, name, arguments):
+                return dict(result)
+
+            def action_response_sent(self, action_id):
+                self.released.append(action_id)
+
+        bundle = Bundle()
+        handler_type = make_handler(lambda: bundle, "test", "test-driver")
+        handler = handler_type.__new__(handler_type)
+        handler.path = "/mcp"
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": "x", "arguments": {}}}).encode()
+        handler.headers = {"Content-Length": str(len(body))}
+        handler.rfile = io.BytesIO(body)
+        handler.wfile = io.BytesIO()
+        handler.send_response = lambda *args, **kwargs: None
+        handler.send_header = lambda *args, **kwargs: None
+        handler.end_headers = lambda: None
+        handler.do_POST()
+        raw = handler.wfile.getvalue().decode()
+        outer = json.loads(raw)
+        inner = json.loads(outer["result"]["content"][0]["text"])
+        return bundle, inner, raw
+
+    def test_admission_marker_releases_and_is_not_serialized(self):
+        bundle, result, raw = self._post({"ok": True, "action_id": "aid",
+                                          "_release_completion_gate": "aid"})
+        self.assertEqual(bundle.released, ["aid"])
+        self.assertNotIn("_release_completion_gate", raw)
+        self.assertEqual(result["action_id"], "aid")
+
+    def test_busy_response_does_not_release(self):
+        bundle, result, _ = self._post({"ok": False, "code": "RECORD_IN_PROGRESS",
+                                        "action_id": "aid"})
+        self.assertEqual(bundle.released, [])
+        self.assertEqual(result["action_id"], "aid")
 
 
 if __name__ == "__main__":

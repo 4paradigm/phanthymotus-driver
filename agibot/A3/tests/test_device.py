@@ -938,10 +938,10 @@ class AudioTapTests(unittest.TestCase):
     def test_tap_receives_frames_and_unregisters(self):
         tap = self.nodes.register_audio_tap()
         frame = b"\x00\x01" * 512  # 32 ms at 16 kHz
-        self.nodes._fanout_audio_tap(frame)
-        self.assertEqual(tap.get_nowait(), frame)
+        self.nodes._fanout_audio_tap(123456789, frame)
+        self.assertEqual(tap.get_nowait(), (123456789, frame))
         self.nodes.unregister_audio_tap(tap)
-        self.nodes._fanout_audio_tap(b"after-unregister")
+        self.nodes._fanout_audio_tap(1, b"after-unregister")
         self.assertTrue(tap.empty())
 
 

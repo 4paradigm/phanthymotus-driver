@@ -506,6 +506,21 @@ def test_completion_waits_for_the_dispatch_response():
     assert events.wait()[0] == admitted["action_id"]
 
 
+def test_only_the_admission_response_releases_the_gate():
+    events, release = Events(), threading.Event()
+    gate = sa.CompletionGate()
+    recorder = sa.RecordingSlot("vision_capture", notify=events, gate=gate)
+    first = recorder.start(lambda session: release.wait(3) and {"ok": True})
+    busy = recorder.start(lambda session: {"ok": True})
+    assert busy["code"] == "RECORD_IN_PROGRESS"
+    assert busy["action_id"] == first["action_id"]
+    assert "_release_completion_gate" not in busy
+    assert first["_release_completion_gate"] == first["action_id"]
+    release.set()
+    gate.release(first["action_id"])
+    events.wait()
+
+
 def test_completion_gate_timeout_still_notifies():
     events = Events()
     recorder = sa.RecordingSlot("vision_capture", notify=events,

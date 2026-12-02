@@ -454,6 +454,9 @@ class RecordingSlot:
             raise TypeError(f"unexpected recording fields: {sorted(fields)}")
         with self.lock:
             if self._active is not None:
+                # Do NOT mark this as an admission response: the runtime
+                # releases the completion gate only for _release_completion_gate,
+                # and the active action's response is still pending.
                 return {**error("RECORD_IN_PROGRESS", "A video recording is already in progress"),
                         "action_id": self._active.action_id}
             action_id = f"{self._tool}_record_video_{uuid4().hex}"
@@ -474,7 +477,10 @@ class RecordingSlot:
                 if self._gate is not None:
                     self._gate.close(action_id)
                 return error(self._failure_code, f"cannot start recording thread: {exc}")
-        return ok("queued", action_id=session.action_id)
+        # Only the admission response releases the completion gate; busy/stop
+        # responses carry action_id for information but never this marker.
+        return ok("queued", action_id=session.action_id,
+                  _release_completion_gate=session.action_id)
 
     def stop(self):
         """Cancel the running recording, terminate its encoder, wait briefly."""

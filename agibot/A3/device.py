@@ -1152,10 +1152,15 @@ class A3Nodes:
             output.format = "audio/pcm-16k"
             output.data = list(data)
             publisher.publish(output)
-            # Fan out the same paced frame to in-process taps. Each tap is a
-            # bounded queue; a slow consumer drops its oldest frame instead of
-            # delaying the downstream publisher.
-            self._fanout_audio_tap(data)
+            # Fan out the same paced frame and its ROS publication stamp to
+            # in-process taps. Each tap is a bounded queue; a slow consumer
+            # drops its oldest frame instead of delaying the publisher.
+            try:
+                stamp_ns = (int(output.header.stamp.sec) * 1_000_000_000
+                            + int(output.header.stamp.nanosec))
+            except AttributeError:
+                stamp_ns = time.time_ns()
+            self._fanout_audio_tap(stamp_ns, data)
             # Never catch up by publishing several old frames back-to-back.
             # Once late, restart the real-time clock and discard queued stale
             # frames through the bounded queue instead.
@@ -1179,20 +1184,20 @@ class A3Nodes:
         with self._audio_tap_lock:
             self._audio_taps.discard(tap)
 
-    def _fanout_audio_tap(self, data):
+    def _fanout_audio_tap(self, stamp_ns, data):
         with self._audio_tap_lock:
             taps = list(self._audio_taps)
-        frame = bytes(data)
+        item = (stamp_ns, bytes(data))
         for tap in taps:
             try:
-                tap.put_nowait(frame)
+                tap.put_nowait(item)
             except queue.Full:
                 try:
                     tap.get_nowait()
                 except queue.Empty:
                     pass
                 try:
-                    tap.put_nowait(frame)
+                    tap.put_nowait(item)
                 except queue.Full:
                     pass
 
