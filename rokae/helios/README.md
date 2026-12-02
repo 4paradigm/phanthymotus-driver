@@ -1,13 +1,14 @@
 # ROKAE Helios-2.1 状态卡片
 
-通过现有 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，并按需读取上半身 RGB 和深度相机。传感器卡可独立开始、停止，不提供运动、使能、模式切换或充放电控制。
+通过现有 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，并按需读取上半身 RGB 相机、头部和胸部的深度相机及 IMU。传感器卡可独立开始、停止，不提供运动、使能、模式切换或充放电控制。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
 | `joints` | sensor | 关节骨架和逐轴状态，默认 10 Hz |
 | `battery` | sensor | 两块电池状态，默认 1 Hz |
 | `camera_rgb` | sensor，支持多实例 | 选择一路彩色相机，标准 JPEG / FPS 视图，默认 15 fps |
-| `camera_depth` | sensor，支持多实例 | 选择头部或胸部，发布原生毫米深度，见 [深度部署与接口](DEPTH_INTERFACE.md) |
+| `camera_depth` | sensor，支持多实例 | 每个实例选择头部或胸部，发布原生毫米深度，见 [深度部署与接口](DEPTH_INTERFACE.md) |
+| `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，各自以约 10 Hz 发布 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
 
 ## 数据与单位
@@ -78,16 +79,32 @@
 
 底盘前后两台 S10 相机不在选择器中：底盘配置当前 `read_rgb=0`，没有已验证的 RGB 数据源。此 Driver 不启用底盘 RGB、不重载避障感知、不把深度/红外画面当作 RGB。详细来源、采集约束及未完成事项见 [CAMERA_INTERFACE.md](CAMERA_INTERFACE.md)。
 
-部署片段只读挂载 `/dev` 和 `/run/udev`。容器 cgroup 放行五个彩色节点（81:26/38/44/46/48）、Tegra VI 采集通道（`capture-vi-channel`），以及 [深度卡](DEPTH_INTERFACE.md) 使用的头部 81:41/42/43 和胸部 81:29/30/31。白名单按次设备号逐项配置，包括所需的深度、元数据和子设备节点，禁止放开整个 81 主设备号或使用 privileged。开机时相机节点可能晚于 Docker 出现，因此挂载整个设备目录并用白名单限制访问。RGB 采集会核对 sysfs 名称与设备号。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15）。RGB 帧先丢帧再缩放编码，避免堆积。
+部署片段以只读方式绑定 `/dev` 和 `/run/udev`，容器 cgroup 放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）、Tegra VI 采集通道（`capture-vi-channel`）及深度和 IMU 共用的六个节点（见下节）。开机时相机节点可能比 Docker 晚出现，通过目录挂载让关节及电池在此期间也能启动。不能放开为整个 81 主设备号或使用 privileged。Tegra VI 的次设备号由设备树通道决定，RGB 采集前同时核对 sysfs 设备名称和设备号。若硬件或设备树改变导致 RGB 设备号变化，更新部署规则与 `SOURCES` 后复测。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15），先丢帧再缩放编码，避免堆积历史帧。
+
+## 相机 IMU
+
+Drag `imu` from `ROKAE Helios-2.1 Driver` onto the canvas, start the project and open "View data stream". The card reads the head and chest Gemini 335Lg IMUs at 50 Hz each and publishes about 10 Hz `data/json` on `/rokae_helios/state/imu/head` and `/rokae_helios/state/imu/chest`, with the same fields as the other robots' `state/imu`:
+
+| Field | Meaning |
+| --- | --- |
+| `quaternion` | Estimated orientation `[w, x, y, z]`; null until initialised |
+| `gyroscope` | Angular velocity `[x, y, z]`, rad/s, camera frame |
+| `accelerometer` | Acceleration `[x, y, z]`, m/s², camera frame |
+| `rpy` | Roll, pitch, yaw from `quaternion`, rad |
+| `frame_id`, `device_stamp_us`, `state`, `error` | Camera frame, device time and stream status |
+
+The two cameras sample and time independently. Gravity corrects roll and pitch. Yaw starts at zero and can drift. While the card is running, a stale camera keeps publishing `state: stale` with null measurements. Stopping the card ends publication on both topics. The `info` action then reports both cameras as `idle` with null measurements.
+
+Set each camera's GMSL2 link (`uid`) and coordinate frame (`frame_id`) in `config.yaml` under `imu_cameras`. The default links are `gmsl2-0` for the head and `gmsl2-2` for the chest. Custom configurations must define both fields for both cameras.
+
+The card starts the accelerometer and gyroscope streams. The Orbbec SDK also opens each camera's RGB, depth, metadata and subdevice nodes, so the cgroup allows 81:41/42/43 (head) and 81:29/30/31 (chest) in addition to the RGB nodes. The image includes Orbbec SDK 2.9.3.
 
 ## 本地验证
 
 仓库根目录安装本 Driver 的 requirements 及 pytest 后执行：
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q \
-  tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py \
-  tests/test_helios_model.py tests/test_helios_camera.py tests/test_helios_depth.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_*.py
 python scripts/check_service_yml.py rokae/helios
 ```
 
@@ -95,12 +112,14 @@ python scripts/check_service_yml.py rokae/helios
 
 ## 构建与部署
 
-使用仓库标准构建入口 `./build.sh rokae/helios`。Dockerfile 基于 `ros-base` 驱动镜像，使用系统 Python 安装 aiohttp、NumPy、PyYAML 和 Protobuf。依赖安装使用 `--no-cache-dir`，源文件放在依赖层之后以便复用缓存。镜像运行 Helios Driver。
+使用仓库标准构建入口 `./build.sh rokae/helios`。Dockerfile 使用仓库通用的 `ros-base` 驱动基础镜像，使用系统 Python3 安装 aiohttp、PyYAML 和 Protobuf；不再携带 Core 应用及其虚拟环境。依赖安装使用 `--no-cache-dir`，源文件放在依赖层之后以便复用缓存。镜像只运行 Driver。
 
 `deploy/service.yml` 为 bot 提取的标准 host 网络服务片段。Core 和 Driver 必须共享 loopback，并使用 domain 42 及同一 DDS loopback 配置；只改变 HTTP 地址不能解决 DDS 隔离。
+
+部署片段通过 `/run/udev:/run/udev:ro` 将机器人宿主机的 udev 数据库只读挂载到容器内，供镜像内的 Orbbec SDK 枚举相机时读取设备属性。
 
 当前调试机器人上的 Core 使用 bridge 网络。为支持该布局，提供 [deploy/compose.core-network.yml](deploy/compose.core-network.yml)，在 bot 生成的 Compose 文件之后合并，设置 `HELIOS_CORE_CONTAINER` 为实际 Core 容器名；该覆盖只调整 Driver 的网络命名空间。重建 Core 后必须重建 Driver 以跟随新容器。正式部署前应评审完整合并配置，并停止旧 Driver，避免双实例注册。
 
 正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。已有手工调试部署不能替代 bot 镜像验证。此分支尚未完成正式构建、部署或验收，检查范围见 [VALIDATION.md](VALIDATION.md)。
 
-模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。驱动镜像包含深度采集所需的 Orbbec SDK 2.9.3 共享库和配置。
+模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。本次不包含 STL、原厂 SDK 二进制、机器人访问令牌或机器专用的开机服务。

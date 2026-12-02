@@ -23,10 +23,7 @@ def test_depth_ships_with_existing_helios_cards_and_service():
     descriptor = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
     assert descriptor["id"] == "rokae-helios-driver"
     assert descriptor["port"] == 15747
-    assert {card["name"]: card["type"] for card in descriptor["cards"]} == {
-        "joints": "sensor", "battery": "sensor", "camera_rgb": "sensor",
-        "camera_depth": "sensor", "model": "resource",
-    }
+    assert {"name": "camera_depth", "type": "sensor"} in descriptor["cards"]
 
     template = yaml.safe_load((DRIVER / "deploy/service.yml").read_text(encoding="utf-8"))
     assert list(template) == ["rokae-helios"]

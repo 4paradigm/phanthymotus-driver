@@ -15,6 +15,7 @@ from .device import HeliosJoints
 from .battery import HeliosBattery
 from .camera import HeliosCamera
 from .depth import create_depth_card
+from .imu import HeliosImu
 
 
 def main():
@@ -32,7 +33,8 @@ def main():
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2),
                HeliosCamera(config, namespace, ros2),
-               depth_card]
+               depth_card,
+               HeliosImu(config, namespace, ros2)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))
@@ -51,7 +53,7 @@ def main():
         spin = threading.Thread(target=executor.spin, daemon=True)
         spin.start()
         start_registration(port, config, "rokae-helios-driver")
-        print(f"[helios] read-only joints/battery/camera MCP listening on 127.0.0.1:{port}", flush=True)
+        print(f"[helios] read-only joints/battery/camera/imu MCP listening on 127.0.0.1:{port}", flush=True)
         server.serve_forever()
     finally:
         bundle.stop_all()

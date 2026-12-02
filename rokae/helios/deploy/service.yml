@@ -13,10 +13,12 @@ rokae-helios:
   # per-node `devices:` entries. Per-node entries make Docker refuse to start the
   # whole container when a node is missing; on Helios the sensor nodes appear a
   # few seconds after dockerd at boot, which left joints/battery down as well.
-  # Allow the five RGB nodes and the depth, metadata and subdevice nodes
-  # for each Gemini (chest 81:29/30/31, head 81:41/42/43).
-  # Tegra VI minors follow the device-tree channel even when /dev/videoN changes.
-  # Keep all other V4L2 nodes, including IR, denied.
+  # The cgroup allowlist keeps the five RGB nodes (81:26/38/44/46/48).
+  # For depth and IMU, Orbbec enumerates the two Gemini cameras through their RGB nodes
+  # and opens the depth, metadata and subdevice nodes for each camera:
+  # 81:29/30/31 for the chest and 81:41/42/43 for the head.
+  # No other V4L2 nodes are allowed. Tegra VI minors are tied to the
+  # device-tree channel even if /dev/videoN numbering changes.
   # capture-vi-channel (major 504 on this kernel, /proc/devices): the VI driver
   # opens a free /dev/capture-vi-channelN by path in the caller's mount namespace
   # when streaming starts, and the kernel picks N; without them no frames arrive.
@@ -37,6 +39,7 @@ rokae-helios:
   volumes:
     - /dev:/dev:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    # The Orbbec SDK reads device properties from the udev database.
     - /run/udev:/run/udev:ro
   environment:
     - ROS_DOMAIN_ID=42
