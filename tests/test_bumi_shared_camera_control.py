@@ -353,7 +353,7 @@ def test_media_capture_gets_fresh_jpeg_without_enabling_public_camera(capture, m
     assert bytes(state.published['/robot/camera/capture_color'][0].data) == b'JPEG'
 
 
-def test_media_switches_to_private_jpeg_when_rgb_card_stops(capture, monkeypatch):
+def test_recording_keeps_its_jpeg_stream_when_public_rgb_stops(capture, monkeypatch):
     device, state = capture
     activations = dict(camera=1, depth=1, imu=0, vision_capture=1)
     monkeypatch.setenv('BUMI_CAMERA_CARDS', json.dumps(dict(
@@ -368,10 +368,19 @@ def test_media_switches_to_private_jpeg_when_rgb_card_stops(capture, monkeypatch
     state.on_spin = stop_rgb
     device._camera_subprocess('robot')
 
-    assert len(state.published['/robot/camera/color']) == 1
+    public = state.published['/robot/camera/color']
+    private = state.published['/robot/camera/capture_color']
+    assert len(public) == 1 and len(private) == 3
     assert len(state.published['/robot/camera/depth']) == 3
-    assert len(state.published['/robot/camera/capture_color']) == 2
     assert state.jpeg_encodes == 3
+
+    cache = device._CameraFrameNode('/robot/camera/color', '/robot/camera/capture_color')
+    cache._on_frame(private[0])
+    cache._on_frame(private[1])
+    cache._on_frame(public[0])  # Delayed duplicate from the other subscription.
+    frame, sequence = cache.wait_for_frame(timeout_s=0)
+    assert sequence == 2
+    assert frame['ros_timestamp']['nanosec'] == private[1].header.stamp.nanosec
 
 
 def test_visual_and_capture_owners_keep_camera_alive_until_last_release(monkeypatch):
@@ -435,6 +444,36 @@ def test_vision_capture_start_does_not_require_a_first_frame(monkeypatch, tmp_pa
     plugin = device.VisionCapturePlugin({'output_dir': tmp_path}, worker)
     assert plugin.dispatch('start', {})['state'] == 'ready'
     assert plugin.dispatch('info', {})['ok'] is False
+
+
+@pytest.mark.parametrize('with_audio', [True, False])
+def test_record_action_acquires_private_camera_and_preserves_audio_option(monkeypatch, tmp_path, with_audio):
+    device = _fixture._load_device(monkeypatch)
+    camera = parent_control(device)
+    camera._cards = {'depth'}
+    camera._cards_pub = NS(publish=camera._cards_applied)
+    completed = threading.Event()
+    recorded = []
+    executor = object()
+    plugin = device.VisionCapturePlugin({'output_dir': tmp_path}, camera, 'robot', executor)
+
+    def record(**args):
+        with args['capture_frames']():
+            recorded.append((set(camera._cards), args['video_topic'], args['audio_topic'], args['executor']))
+        return {'ok': True, 'include_audio': args['audio_topic'] is not None}
+
+    monkeypatch.setitem(sys.modules, 'bumi_av_recording', NS(record=record))
+    monkeypatch.setattr(device.shutil, 'which', lambda _: '/usr/bin/ffmpeg')
+    monkeypatch.setattr(device, '_acp_notify', lambda *args: completed.set())
+    assert not camera.color_is_running()
+    response = plugin.dispatch('record_video', {'duration_s': 1, 'include_audio': with_audio})
+    assert response['state'] == 'queued'
+    assert completed.wait(2)
+    assert recorded == [({'depth', 'vision_capture'}, '/robot/camera/capture_color',
+                         '/robot/mic/audio_recording' if with_audio else None, executor)]
+    assert camera._cards == {'depth'}
+    terminal = plugin.dispatch('info', {})['last_recording']
+    assert terminal['status'] == 'completed' and terminal['action_id'] == response['action_id']
 
 
 def test_visual_imu_reads_once_when_public_card_is_stopped(monkeypatch):

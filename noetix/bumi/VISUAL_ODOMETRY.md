@@ -133,8 +133,9 @@ RTAB-Map's odometry message is a trajectory delta, not a measured body twist.
   `visual_diagnostic`, `input_age_ms`, `visual_stamp_ns`,
   `camera_time_provenance`, `source: rtabmap_rgbd_odometry`, `accuracy_validated:
   false`, `twist_source: null`.
-- `info()` declares an empty `odom_interface.provides` (no velocity axes),
-  `pose_drift: unbounded`, `rate_hz: 20`, plus the current quality.
+- `info()` returns the latest sample, tracking quality, segment ID and
+  `input_metadata` for the numeric pose. The card advertises no velocity axes
+  or `odom_interface.slam_pose` capability.
 
 ## Body IMU rotation assistance
 

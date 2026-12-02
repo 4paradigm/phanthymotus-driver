@@ -67,9 +67,12 @@ class DualDomainROS2:
         self.ctx_robot = Context()
         rclpy.init(context=self.ctx_robot, domain_id=robot_domain_id)
         self.executor_robot = rclpy.executors.MultiThreadedExecutor(context=self.ctx_robot)
-        self.ctx_core = Context()
-        rclpy.init(context=self.ctx_core, domain_id=core_domain_id)
-        self.executor_core = rclpy.executors.MultiThreadedExecutor(context=self.ctx_core)
+        self.ctx_core = None
+        self.executor_core = None
+        if core_domain_id is not None:
+            self.ctx_core = Context()
+            rclpy.init(context=self.ctx_core, domain_id=core_domain_id)
+            self.executor_core = rclpy.executors.MultiThreadedExecutor(context=self.ctx_core)
         self._threads: list[threading.Thread] = []
 
     def start_spin(self) -> None:
@@ -80,20 +83,21 @@ class DualDomainROS2:
             except Exception as exc:
                 print(f"[ros2] {label} executor stopped: {exc}", flush=True)
 
-        for executor, context, label in (
-            (self.executor_robot, self.ctx_robot, "robot"),
-            (self.executor_core, self.ctx_core, "core"),
-        ):
+        domains = [(self.executor_robot, self.ctx_robot, "robot")]
+        if self.executor_core is not None:
+            domains.append((self.executor_core, self.ctx_core, "core"))
+        for executor, context, label in domains:
             thread = threading.Thread(target=spin, args=(executor, context, label), daemon=True)
             thread.start()
             self._threads.append(thread)
 
     def shutdown(self) -> None:
         self.executor_robot.shutdown()
-        self.executor_core.shutdown()
+        if self.executor_core is not None:
+            self.executor_core.shutdown()
         if self.rclpy.ok(context=self.ctx_robot):
             self.rclpy.shutdown(context=self.ctx_robot)
-        if self.rclpy.ok(context=self.ctx_core):
+        if self.ctx_core is not None and self.rclpy.ok(context=self.ctx_core):
             self.rclpy.shutdown(context=self.ctx_core)
 
 
@@ -289,7 +293,12 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
     return Handler
 
 
-def start_registration(port: int, config: dict, driver_id: str) -> None:
+def start_registration(
+    port: int,
+    config: dict,
+    driver_id: str,
+    advertise_host: str = "localhost",
+) -> None:
     import ssl
     import time
     import urllib.request
@@ -298,7 +307,7 @@ def start_registration(port: int, config: dict, driver_id: str) -> None:
     payload = json.dumps({
         "id": driver_id,
         "name": config.get("name", driver_id),
-        "url": f"http://localhost:{port}/mcp",
+        "url": f"http://{advertise_host}:{port}/mcp",
         "transport": "http",
         "category": "driver",
     }).encode()
@@ -307,14 +316,34 @@ def start_registration(port: int, config: dict, driver_id: str) -> None:
     context.verify_mode = ssl.CERT_NONE
 
     def loop():
+        announced = False
+        failures = 0
         while True:
             try:
                 request = urllib.request.Request(f"{url}/api/mcp", data=payload, headers={"Content-Type": "application/json"}, method="POST")
                 with urllib.request.urlopen(request, timeout=3, context=context):
                     pass
+                if not announced:
+                    print(
+                        f"[register] registered {config.get('name', driver_id)} "
+                        f"at http://{advertise_host}:{port}/mcp",
+                        flush=True,
+                    )
+                    announced = True
+                failures = 0
                 time.sleep(30)
             except Exception as exc:
-                print(f"[register] failed: {exc}; retrying in 5s", flush=True)
+                failures += 1
+                if failures == 1 or failures % 12 == 0:
+                    # Exception strings may contain an attacker-controlled URL
+                    # or response text. Log only the bounded type and sample
+                    # persistent failures instead of emitting every retry.
+                    kind = type(exc).__name__[:80]
+                    print(
+                        f"[register] attempt {failures} failed ({kind}); "
+                        "retrying in 5s",
+                        flush=True,
+                    )
                 time.sleep(5)
 
     threading.Thread(target=loop, daemon=True, name="register").start()
@@ -340,7 +369,8 @@ def run_driver(
     ros_cfg = config.get("ros", {})
     port = int(config["mcp_port"])
     robot_domain = int(ros_cfg.get("robot_domain_id", 0))
-    core_domain = int(ros_cfg.get("core_domain_id", 42))
+    configured_core_domain = ros_cfg.get("core_domain_id", 42)
+    core_domain = None if configured_core_domain is None else int(configured_core_domain)
     print(f"[bundle] {driver_id} namespace={namespace} domains={robot_domain}->{core_domain} interface={interface} port={port}")
 
     ros2 = DualDomainROS2(robot_domain, core_domain)

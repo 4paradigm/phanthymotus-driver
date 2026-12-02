@@ -259,6 +259,8 @@ class RgbdCameraPublisher:
             msg.header.frame_id = self.frame_id
             msg.format, msg.data = fmt, array('B', payload)
             messages.append((publisher, msg))
+            if kind == 'color' and publisher is not self.capture_pub and 'vision_capture' in self.enabled:
+                messages.append((self.capture_pub, msg))
             mount_stamps.add(stamp)
         # Vision can use either RGB-D header, and point clouds keep the depth header.
         self.mount_error = None
