@@ -122,6 +122,12 @@ def _acp_notify(action_id: str, status: str, result: dict, tool: str = ""):
         "tool": tool,
         "ts": time.time(),
     }).encode()
+    if tool == "tts":
+        print(f"[TTS] ACP sending action_id={action_id} trace_id={result.get('trace_id')} "
+              f"status={status} last_status={result.get('last_status')!r} "
+              f"observed_playing={result.get('observed_playing')} "
+              f"reason={result.get('completion_source') or result.get('reason') or result.get('error')!r}",
+              flush=True)
     try:
         req = _urllib.Request(
             f"{agent_core_url}/api/acp/complete",
@@ -129,10 +135,13 @@ def _acp_notify(action_id: str, status: str, result: dict, tool: str = ""):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        _urllib.urlopen(req, timeout=5, context=ctx)
+        with _urllib.urlopen(req, timeout=5, context=ctx) as response:
+            if tool == "tts":
+                print(f"[TTS] ACP response action_id={action_id} status={status} "
+                      f"http_status={response.status}", flush=True)
     except Exception as e:
         import sys
-        print(f"[ACP] callback failed for {action_id}: {e}", file=sys.stderr)
+        print(f"[ACP] callback failed for {action_id}: {e}", file=sys.stderr, flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -3503,6 +3512,7 @@ class TtsPlugin:
         result = {"action": action, "trace_id": trace_id, **detail}
         observed_playing = False
         missing_polls = 0
+        previous_status = object()
         while time.monotonic() < deadline:
             time.sleep(self._POLL_INTERVAL_S)
             with self._play_lock:
@@ -3520,6 +3530,10 @@ class TtsPlugin:
             if state == TTS_AUDIO_PLAYING:
                 observed_playing = True
             missing_polls = missing_polls + 1 if state == TTS_AUDIO_NOT_IN_QUEUE else 0
+            if reported_state != previous_status:
+                print(f"[TTS] GetAudioStatus action_id={action_id} trace_id={trace_id} "
+                      f"status={reported_state!r} observed_playing={observed_playing}", flush=True)
+                previous_status = reported_state
             # HDU may remove played items before the next poll can observe End.
             # Only infer completion after seeing this trace play and then disappear.
             if observed_playing and missing_polls >= 2:
@@ -3567,6 +3581,7 @@ class TtsPlugin:
         # 记住当前 trace_id：框架 stop 打断当前播报时要按它调用
         # StopTTSTraceId，而 stop 入参里并不会带 trace_id。
         self._play_trace_id = trace_id
+        print(f"[TTS] accepted action={action} action_id={action_id} trace_id={trace_id}", flush=True)
         threading.Thread(target=self._play_worker,
                          args=(action_id, trace_id, action, detail),
                          daemon=True).start()
@@ -3600,7 +3615,8 @@ class TtsPlugin:
             _require(priority in TTS_PRIORITY_LEVELS.values() or priority in TTS_PRIORITY_LEVELS,
                      f"未知优先级 {priority!r}")
             with self._play_lock:
-                prior = self._settle_active("cancelled", {"reason": "replaced_by_new_playback"})
+                prior = self._settle_active("cancelled", {"reason": "replaced_by_new_playback",
+                                                           "trace_id": self._play_trace_id})
                 if prior is not None and prior[1]:
                     try:
                         self.nodes.rpc.stop_tts_trace_id(prior[1])
@@ -3619,7 +3635,8 @@ class TtsPlugin:
             file_name = args.get("file_name", "")
             _require(file_name, "file_name 不能为空")
             with self._play_lock:
-                prior = self._settle_active("cancelled", {"reason": "replaced_by_new_playback"})
+                prior = self._settle_active("cancelled", {"reason": "replaced_by_new_playback",
+                                                           "trace_id": self._play_trace_id})
                 if prior is not None and prior[1]:
                     try:
                         self.nodes.rpc.stop_tts_trace_id(prior[1])
