@@ -1285,12 +1285,13 @@ class RpcDispatchTests(unittest.TestCase):
         callback = dict(self.nodes.robot.subscriptions)[tts._STATUS_TOPIC]
         self.transport.responses["TTSService/PlayTTS"] = {"trace_id": "hdu-tts"}
         settled = threading.Event()
+        intermediate_events = []
 
         def poll(trace_id):
             callback(types.SimpleNamespace(data=b"unrelated:3"))
-            self.assertIsNone(tts._terminal_event)
+            intermediate_events.append(tts._terminal_event)
             callback(types.SimpleNamespace(data=b"hdu-tts:2"))
-            self.assertIsNone(tts._terminal_event)
+            intermediate_events.append(tts._terminal_event)
             callback(types.SimpleNamespace(data=b"hdu-tts:3"))
             return {"tts_status": {"tts_status": "TTSStatusType_NOTInQue"}}
 
@@ -1303,6 +1304,7 @@ class RpcDispatchTests(unittest.TestCase):
             action_id, status, payload, tool = notify.call_args.args
         self.assertEqual((action_id, status, tool), (play["action_id"], "completed", "tts"))
         self.assertEqual(payload["completion_source"], "tts_status_topic")
+        self.assertEqual(intermediate_events, [None, None])
 
     def test_tts_play_media_error_state_reports_error(self):
         # state 3 (异常) must surface as an ACP error, not a completion.
