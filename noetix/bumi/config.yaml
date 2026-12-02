@@ -3,7 +3,7 @@ ros_namespace: ""   # 留空则自动使用 hostname
 
 plugins:
   visual_call:
-    enabled: false
+    enabled: true
     allow_static_raise: false
     min_confirm_frames: 6
     min_confirm_s: 0.8
