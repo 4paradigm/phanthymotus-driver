@@ -7,6 +7,7 @@ contract and the failure semantics are verifiable without a robot or rclpy.
 from __future__ import annotations
 
 import sys
+import threading
 import time
 import types
 import unittest
@@ -214,6 +215,39 @@ class PollerTests(unittest.TestCase):
         self.assertFalse(payload["available"])
         self.assertIn("grpc_client", payload["errors"])
         self.assertEqual(client.calls, 1)
+
+    def test_stop_then_start_never_runs_two_workers(self):
+        """A worker stuck in gRPC must not be replaced by a second one."""
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _BlockingClient(_FakeClient):
+            def get_robot_state(self):
+                entered.set()
+                release.wait(2.0)
+                return dict(FULL_STATE)
+
+        poller = LocoStatePoller(_BlockingClient())
+        poller.start()
+        self.assertTrue(entered.wait(1.0), "worker never entered the RPC")
+
+        poller.stop()                      # join times out: the RPC is blocked
+        self.assertFalse(poller.running())
+        stuck = poller._thread
+        self.assertIsNotNone(stuck)
+
+        poller.start()                     # must not spawn a second worker
+        self.assertIs(poller._thread, stuck)
+
+        release.set()
+        deadline = time.time() + 3.0
+        while stuck.is_alive() and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(stuck.is_alive())
+
+        poller.start()                     # the slot is free again
+        self.assertIsNot(poller._thread, stuck)
+        poller.close()
 
 
 if __name__ == "__main__":

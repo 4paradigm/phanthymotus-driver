@@ -1438,11 +1438,15 @@ class LocoStatePoller:
                 and not self._stop_event.is_set())
 
     def start(self):
-        if self.running():
+        # A worker that is still alive owns its own stop event; starting a
+        # second one here would run two poll loops against the same client.
+        thread = self._thread
+        if thread is not None and thread.is_alive():
             return
-        self._stop_event.clear()
+        self._stop_event = threading.Event()
         self._thread = threading.Thread(
-            target=self._run, name="adam_loco_state_poll", daemon=True)
+            target=self._run, args=(self._stop_event,),
+            name="adam_loco_state_poll", daemon=True)
         self._thread.start()
 
     def stop(self):
@@ -1450,7 +1454,11 @@ class LocoStatePoller:
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
-        self._thread = None
+        # Only forget the worker once it has really exited: a blocked gRPC call
+        # can outlast the join budget, and dropping the reference would let the
+        # next start() clear the event out from under it.
+        if thread is None or not thread.is_alive():
+            self._thread = None
 
     def close(self):
         """Stop polling and release the gRPC client this poller owns.
@@ -1471,12 +1479,12 @@ class LocoStatePoller:
                     logging.getLogger(__name__).warning(
                         "loco_state client close failed: %s", exc)
 
-    def _run(self):
+    def _run(self, stop_event):
         period = 1.0 / self._rate_hz
-        while not self._stop_event.is_set():
+        while not stop_event.is_set():
             started = time.monotonic()
             self.poll_once()
-            self._stop_event.wait(
+            stop_event.wait(
                 max(0.0, period - (time.monotonic() - started)))
 
     def poll_once(self):
