@@ -214,6 +214,29 @@ For `led.set_color`, omitted or blank RGB fields use the schema default `0`.
 An effective `0,0,0` request is normalized to `off`, sent to the robot, and
 kept alive as black so firmware timeout cannot restore its default LED state.
 
+The LED card also declares the platform's existing interaction hooks:
+
+| Hook | `led.state` | Color (RGB) | Meaning |
+| --- | --- | --- | --- |
+| `on_thinking` | `thinking` | Blue `(0, 0, 160)` | A request is being processed. |
+| `on_idle` | `idle` | Dim white `(16, 16, 16)` | This processing turn has ended. |
+| `on_error` | `error` | Red `(120, 0, 0)` for 3 seconds | This processing turn raised an exception. |
+
+Automatic feedback is enabled initially, and starts sending colors when the
+first hook arrives. The existing 0.5-second keepalive also restores dim white
+after the error indication; an immediately following `on_idle` cannot erase
+the red indication. A new `on_thinking` starts the next request's blue light.
+`set_color` and `off` enter manual mode and keep their selected color despite
+hooks; `auto` resumes the latest interaction state. `info` reports `mode`,
+`interaction_state`, the selected `color`, and the last SDK `ret`/`error`.
+These are command results, not a physical LED readback.
+
+This uses the existing `x-hooks` mechanism without platform changes. The colors
+describe interaction state only: `on_idle` also runs after exceptions and does
+not mean a robot task succeeded; `on_error` does not cover every failed robot
+action. This version does not infer executing, waiting, success or failure
+from conversation turns.
+
 `vision_capture` subscribes to that existing
 `/<namespace>/camera/front` JPEG stream; it never creates another Unitree
 `VideoClient` or calls `videohub` itself. `capture_photo` waits for a frame

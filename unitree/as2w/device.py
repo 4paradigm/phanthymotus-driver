@@ -1761,66 +1761,132 @@ _AS2_JOINT_NAMES = [
 class LedPlugin:
     PREFIX = "led"
     KEEPALIVE_INTERVAL_S = 0.5
+    ERROR_HOLD_S = 3.0
+    STATE_COLORS = {
+        "idle": (16, 16, 16),
+        "thinking": (0, 0, 160),
+        "error": (120, 0, 0),
+    }
 
     def __init__(self, config, namespace, executor, proxy):
         self._proxy = proxy
         self._color = [0, 0, 0]
+        self._lock = threading.RLock()
+        self._mode = "auto"
+        self._state = "idle"
+        self._error_until = 0.0
+        self._last_ret = None
+        self._error = None
         self._keepalive_stop = threading.Event()
         self._keepalive_thread = None
 
     def get_tool(self):
         return {"name": "led", "type": "actuator", "multiInstance": False,
-                "description": "AS2 RGB LED. The selected color is refreshed periodically because AS2 firmware may time out LED state.",
+                "description": "AS2 RGB LED with interaction-state hooks (thinking, idle, error) and manual RGB control. These states do not indicate robot task outcomes.",
                 "inputSchema": {"type": "object", "properties": {
-                    "action": {"type": "string", "enum": ["set_color", "off", "info"]},
+                    "action": {"type": "string", "enum": ["set_color", "off", "auto", "state", "info"]},
+                    "state": {"type": "string", "enum": list(self.STATE_COLORS)},
                     "red": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Red channel 0-255; defaults to 0."},
                     "green": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Green channel 0-255; defaults to 0."},
                     "blue": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Blue channel 0-255; defaults to 0."}},
                     "required": ["action"],
                     "x-action-params": {
-                        "set_color": {"params": ["red", "green", "blue"], "description": "Set RGB color."},
-                        "off": {"params": [], "description": "Turn the LED off."},
-                        "info": {"params": [], "description": "Read the selected color."}}}}
+                        "set_color": {"params": ["red", "green", "blue"], "description": "Set manual RGB color until auto is selected."},
+                        "off": {"params": [], "description": "Keep the LED off until auto is selected."},
+                        "auto": {"params": [], "description": "Resume automatic interaction-state feedback."},
+                        "state": {"params": ["state"], "description": "Update interaction state; manual mode keeps its color. Idle does not clear the 3-second error indication."},
+                        "info": {"params": [], "description": "Read mode, interaction state, selected color and last SDK result."}},
+                    "x-hooks": {
+                        "on_thinking": {"action": "state", "params": {"state": "thinking"}},
+                        "on_idle": {"action": "state", "params": {"state": "idle"}},
+                        "on_error": {"action": "state", "params": {"state": "error"}}}}}
 
     def start(self, allow_black=False):
         # Avoid occupying the audio RPC worker with black refreshes during
         # bundle startup. Explicit off is different: it must keep black alive.
-        if not allow_black and not any(self._color):
-            return
-        self._keepalive_stop.clear()
-        if self._keepalive_thread is None or not self._keepalive_thread.is_alive():
+        with self._lock:
+            if not allow_black and not any(self._color):
+                return
+            if (self._keepalive_thread is not None
+                    and self._keepalive_thread.is_alive()
+                    and not self._keepalive_stop.is_set()):
+                return
+            self._keepalive_stop = threading.Event()
             self._keepalive_thread = threading.Thread(
-                target=self._keepalive, daemon=True, name="as2w-led")
+                target=self._keepalive, args=(self._keepalive_stop,),
+                daemon=True, name="as2w-led")
             self._keepalive_thread.start()
 
     def stop(self):
-        self._keepalive_stop.set()
-        if self._keepalive_thread is not None:
-            self._keepalive_thread.join(timeout=1)
+        with self._lock:
+            self._keepalive_stop.set()
+            thread = self._keepalive_thread
             self._keepalive_thread = None
+        if thread is not None:
+            thread.join(timeout=1)
 
-    def _keepalive(self):
-        while not self._keepalive_stop.is_set():
-            color = tuple(self._color)
-            try:
-                self._proxy.Audio_LedControl(*color)
-            except Exception as exc:
-                now = time.monotonic()
-                previous = getattr(self, "_last_error", 0.0)
-                if now - previous >= 10.0:
-                    print(f"[led] refresh failed: {str(exc)[:160]}", flush=True)
-                    self._last_error = now
-            self._keepalive_stop.wait(self.KEEPALIVE_INTERVAL_S)
+    def _current_state(self):
+        if time.monotonic() < self._error_until:
+            return "error"
+        return "idle" if self._state == "error" else self._state
+
+    def _info(self):
+        return {"state": "error" if self._error else "ready",
+                "mode": self._mode, "interaction_state": self._current_state(),
+                "color": list(self._color), "ret": self._last_ret,
+                "error": self._error}
+
+    def _refresh(self):
+        # Caller holds the lock across the RPC: an old keepalive must never
+        # overwrite a newer manual command or a newer interaction state.
+        if self._mode == "auto":
+            self._color = list(self.STATE_COLORS[self._current_state()])
+        try:
+            self._last_ret = self._proxy.Audio_LedControl(*self._color)
+            self._error = None if self._last_ret == 0 else f"LedControl returned {self._last_ret}"
+        except Exception as exc:
+            self._last_ret = -1
+            self._error = str(exc)[:160]
+        if self._error:
+            now = time.monotonic()
+            if now - getattr(self, "_last_error", float("-inf")) >= 10.0:
+                print(f"[led] refresh failed: {self._error}", flush=True)
+                self._last_error = now
+
+    def _keepalive(self, stop):
+        while not stop.wait(self.KEEPALIVE_INTERVAL_S):
+            with self._lock:
+                if stop.is_set():
+                    return
+                self._refresh()
 
     def dispatch(self, action, args):
         if action == "start":
             self.start()
-            return {"state": "ready", "color": list(self._color)}
-        if action == "info":
-            return {"state": "ready", "color": list(self._color)}
+        if action in ("start", "info"):
+            with self._lock:
+                return self._info()
         if action == "stop":
             self.stop()
             return {"state": "idle"}
+        if action in ("state", "auto"):
+            with self._lock:
+                if action == "state":
+                    state = args.get("state")
+                    if not isinstance(state, str) or state not in self.STATE_COLORS:
+                        return {"ret": -1, "accepted": False, "error": "unknown interaction state"}
+                    self._state = state
+                    if state == "error":
+                        self._error_until = time.monotonic() + self.ERROR_HOLD_S
+                    elif state == "thinking":
+                        self._error_until = 0.0  # A new request takes over.
+                    if self._mode == "manual":
+                        return {**self._info(), "accepted": True, "applied": False}
+                else:
+                    self._mode = "auto"
+                self._refresh()
+                self.start(allow_black=True)
+                return {**self._info(), "action": action}
         if action == "off":
             color = (0, 0, 0)
         elif action == "set_color":
@@ -1840,11 +1906,11 @@ class LedPlugin:
         else:
             return None
         effective_action = "off" if not any(color) else "set_color"
-        self._color = list(color)
-        result = self._proxy.Audio_LedControl(*color)
-        if result == 0:
-            # AS2 firmware can restore its default LED after a timeout. Black
-            # therefore needs the same refresh loop as visible colors.
-            self.start(allow_black=effective_action == "off")
-        return {"ret": result, "action": effective_action,
-                "color": list(color)}
+        with self._lock:
+            self._mode = "manual"
+            self._color = list(color)
+            self._refresh()
+            # Explicit off must keep black alive; SDK errors remain visible
+            # in info while the existing keepalive retries the command.
+            self.start(allow_black=True)
+            return {**self._info(), "action": effective_action}
