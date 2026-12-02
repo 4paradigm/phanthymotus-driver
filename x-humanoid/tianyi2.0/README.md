@@ -228,15 +228,23 @@ ratings. Non-finite values, unsupported axes and out-of-range commands are
 rejected. `ControlSink` checks the schema, TTL, observation age, sequence and
 source priority. Rejected/stale messages never feed the watchdog.
 
-The control descriptor declares `half_width: 0.275` m (`source: measured`)
-from the measured navigation-posture width of 0.55 m. Navi adds its configured
-clearance margin. With 0.10 m on each side, the avoidance corridor is 0.75 m wide.
+The control descriptor declares a conservative `half_width: 0.30` m
+(`source: estimate`) for the measured 0.55 m navigation-posture width.
+With 0.10 m of clearance on each side, Navi requires a 0.80 m corridor.
 
 The domain-42 input uses the existing socket subscription bridge. Output now
 uses the official Slamware C++ SDK, **not ROS `/cmd_vel`**: the Tianyi hardware
 check found zero subscribers on that topic. `nav.move_to` and `chassis_raw`
 use REST actions; their existence does not establish a `/cmd_vel` receiver.
 Discrete REST direction actions cannot preserve arbitrary simultaneous vx/wz.
+
+Live velocity takeover checks the chassis map-localization setting. If it is on,
+the driver verifies the chassis is idle, disables localization and reads back the
+setting before admitting velocity commands. A failed takeover restores the
+previously enabled setting. When worker release or restoration is unconfirmed,
+`info` reports `localization_rollback_pending` and `stop` retries the rollback.
+After a successful takeover, a normal pause, stop or handover leaves localization
+off.
 
 A private `tianyi-loco-sdk` worker connects to `sdk_host:sdk_port` (defaults
 `192.168.11.1:1445`, distinct from HTTP port 1448). It calls
@@ -298,6 +306,14 @@ The control descriptor may also carry per-axis response metadata such as
 properties for a planner to consume, not operator tuning knobs. Tianyi leaves
 the block absent until the response has been measured or obtained from a
 traceable vendor specification; it does not publish guessed timing values.
+
+The 1200 ms admission limit covers the observation ages seen on the Tianyi
+navigation command topic. In two November 24, 2026 recordings, 413 of 800
+and 37 of 119 nonzero commands used observations older than 600 ms.
+The largest ages were 1195.65 ms and 1148.99 ms, respectively. Age here is
+the DDS command source timestamp minus the command's `obs_stamp_ms`.
+These measurements characterize the input delay. Physical stopping distance
+requires a separate measurement.
 
 Input TTL and observation age (1200ms) are admission checks: an already-stale
 command is dropped and cannot resume motion or renew the watchdog. Once

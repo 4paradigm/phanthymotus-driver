@@ -306,6 +306,7 @@ class LocoServoPlugin:
         self._config, self._namespace, self._ros2 = dict(config), namespace, ros2
         self._conflict = conflict or (lambda: "")
         self._slamtec = slamtec_client
+        self._localization_rollback_pending = False
         self._model = _Core(config, namespace, ros2)
         self._rpc_lock = threading.RLock()
         self._state_lock = threading.RLock()
@@ -330,8 +331,9 @@ class LocoServoPlugin:
 
     def _activate(self, active):
         with self._state_lock:
-            self._outbox.activate(self._subscription_generation, self._session, self._epoch,
-                                  active and not self._fault and not self._stopping)
+            enabled = active and not self._fault and not self._stopping
+            self._outbox.activate(self._subscription_generation, self._session, self._epoch, enabled)
+            return enabled
 
     def _spawn(self):
         parent_control, child_control = socket.socketpair()
@@ -485,6 +487,8 @@ class LocoServoPlugin:
                         worker_failed=bool(self._fault) or dispatch["worker_failed"])
         result["transport"] = self._outbox.info()
         result["chassis_reserved"] = self.reserves_chassis()
+        if self._localization_rollback_pending:
+            result["localization_rollback_pending"] = True
         if self._fault:
             result.update(state="error", error=self._fault, output=[0.0] * 6)
             result["last"] = {"verdict": "ERROR", "reason": self._fault}
@@ -494,22 +498,41 @@ class LocoServoPlugin:
                                      handover_wait_ms=max(0, math.ceil((self._unsafe_until - time.monotonic()) * 1000)))
         return result
 
+    def _require_idle_for_map_switch(self):
+        status = self._slamtec.get_nav_status(strict=True)
+        action_state = status.get("action_state")
+        if status.get("error") or type(action_state) is not int or action_state not in (-1, 4):
+            raise RuntimeError(f"cannot change map localization while chassis is busy or unknown: {status}")
+
+    def _set_map_localization(self, enabled):
+        result = self._slamtec.set_localization_enabled(enabled)
+        if result.get("error") or result.get("raw") is False:
+            raise RuntimeError(f"cannot set map localization to {enabled}: {result}")
+        confirmed = self._slamtec.get_localization_enabled()
+        if confirmed.get("raw") is not enabled:
+            raise RuntimeError(f"map localization change to {enabled} unconfirmed: {confirmed}")
+
     def _exit_map_localization(self):
         state = self._slamtec.get_localization_enabled()
         if state.get("raw") is False:
             return
         if state.get("raw") is not True:
             raise RuntimeError(f"cannot read map localization: {state}")
-        status = self._slamtec.get_nav_status(strict=True)
-        action_state = status.get("action_state")
-        if status.get("error") or type(action_state) is not int or action_state not in (-1, 4):
-            raise RuntimeError(f"cannot exit map localization while chassis is busy or unknown: {status}")
-        result = self._slamtec.set_localization_enabled(False)
-        if result.get("error") or result.get("raw") is False:
-            raise RuntimeError(f"cannot disable map localization: {result}")
-        confirmed = self._slamtec.get_localization_enabled()
-        if confirmed.get("raw") is not False:
-            raise RuntimeError(f"map localization disable unconfirmed: {confirmed}")
+        self._require_idle_for_map_switch()
+        # The chassis can apply a PUT even if its reply or readback is lost.
+        self._localization_rollback_pending = True
+        self._set_map_localization(False)
+
+    def _restore_failed_takeover(self):
+        if self._localization_rollback_pending:
+            try:
+                if self._slamtec.get_localization_enabled().get("raw") is not True:
+                    self._require_idle_for_map_switch()
+                    self._set_map_localization(True)
+            except RuntimeError as exc:
+                return f"map localization rollback pending; retry stop: {exc}"
+            self._localization_rollback_pending = False
+        return ""
 
     def dispatch(self, action, args):
         if action == "stop":
@@ -544,6 +567,8 @@ class LocoServoPlugin:
                 self._mark_fault("velocity control process exited; stop/start the card")
             if self._fault:
                 return self._decorate(self._last_info)
+            if self._localization_rollback_pending and action != "info":
+                return {"state": "error", "error": "map localization rollback pending; retry stop"}
             dry_run = self._model._settings["dry_run"]
             admitting = self.reserves_chassis()
             enabling_live = (
@@ -558,12 +583,8 @@ class LocoServoPlugin:
                 problem = self._conflict()
                 if problem:
                     return {"state": "error", "error": problem}
-            if enabling_live and self._slamtec is not None:
-                try:
-                    self._exit_map_localization()
-                except RuntimeError as exc:
-                    return {"state": "error", "error": str(exc)}
-            if self._process is None:
+            spawned = self._process is None
+            if spawned:
                 if action != "start":
                     result = self._model.dispatch(action, args)
                     if action == "config" and result.get("ok"):
@@ -575,6 +596,15 @@ class LocoServoPlugin:
                 except Exception as exc:
                     self._mark_fault(f"velocity control process start failed: {exc}")
                     return self._decorate(self._last_info)
+            if enabling_live and self._slamtec is not None:
+                try:
+                    self._exit_map_localization()
+                except RuntimeError as exc:
+                    # No live RPC has been sent. A dry-run or paused worker
+                    # cannot have taken control during this attempt.
+                    rollback = (self.stop().get("error", "") if spawned
+                                else self._restore_failed_takeover())
+                    return {"state": "error", "error": f"{exc}; {rollback}" if rollback else str(exc)}
             if action not in ("start", "pause", "resume", "info", "config"):
                 return None
             mutation = action != "info"
@@ -583,6 +613,16 @@ class LocoServoPlugin:
                 self._activate(False)
             try:
                 result = self._rpc(action, args=args)
+                if enabling_live and result.get("state") == "error":
+                    # A newly created controller has no prior session to keep.
+                    # Release it before restoring the mode even on a negative ACK.
+                    if spawned:
+                        cleanup = self.stop()
+                        if cleanup.get("state") != "idle":
+                            return {"state": "error", "error": f"{result['error']}; {cleanup['error']}"}
+                    elif self._localization_rollback_pending and not self.pause_for_explicit_command("failed velocity takeover"):
+                        return {"state": "error", "error": f"{result['error']}; map localization rollback pending; retry stop"}
+                    return result
                 if mutation and "counts" in result and result.get("state") in ("running", "paused"):
                     self._close_nodes()
                     self._open_nodes(result["input"])
@@ -593,10 +633,16 @@ class LocoServoPlugin:
                     self._model.dispatch("config", settings)
                     self._config.update(settings)
                 if mutation:
-                    self._activate(result.get("state") == "running" and not result.get("yielded_to_explicit_command"))
+                    active = self._activate(result.get("state") == "running" and not result.get("yielded_to_explicit_command"))
+                    # Successful live takeover commits the localization change.
+                    if enabling_live and active:
+                        self._localization_rollback_pending = False
                 return self._decorate(result)
             except Exception as exc:
-                self._mark_fault(f"velocity controller RPC failed: {exc}")
+                reason = f"velocity controller RPC failed: {exc}"
+                if self._localization_rollback_pending:
+                    reason += "; map localization rollback pending; retry stop"
+                self._mark_fault(reason)
                 return self._decorate(self._last_info)
 
     def reserves_chassis(self):
@@ -613,16 +659,17 @@ class LocoServoPlugin:
     def pause_for_explicit_command(self, reason=""):
         with self._rpc_lock:
             if self._process is None:
-                return not self._fault
+                return not self._fault and not self._restore_failed_takeover()
             if self._process.poll() is not None:
                 self._mark_fault("velocity control process exited; stop/start the card")
             if self._fault:
                 return (self._group_terminated and self._process.poll() is not None and
-                        time.monotonic() >= self._unsafe_until)
+                        time.monotonic() >= self._unsafe_until and not self._restore_failed_takeover())
             self._epoch += 1
             self._activate(False)
             try:
-                return self._rpc("yield", reason=reason).get("released") is True
+                released = self._rpc("yield", reason=reason).get("released") is True
+                return released and not self._restore_failed_takeover()
             except Exception as exc:
                 self._mark_fault(f"velocity controller handover unconfirmed: {exc}")
                 return False
@@ -663,6 +710,9 @@ class LocoServoPlugin:
                 self._fault = ""
                 self._group_terminated = False
                 self._last_info = self._model.dispatch("info", {})
+                rollback = self._restore_failed_takeover()
+                if rollback:
+                    return {"state": "error", "error": rollback}
                 return {"state": "idle"}
             except Exception as exc:
                 self._stopping = False

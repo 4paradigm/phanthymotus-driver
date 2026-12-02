@@ -261,6 +261,7 @@ def test_malformed_current_action_does_not_disable_localization(
         result = card.dispatch("start", {})
         assert calls == [("GET", localization_path), ("GET", action_path)]
         assert result["state"] == "error" and "busy or unknown" in result["error"], result
+        assert card._process is None and card._sender is None
         assert not card.reserves_chassis()
     finally:
         card.stop()
@@ -286,6 +287,84 @@ def test_process_does_not_arm_if_map_localization_cannot_be_disabled(
         assert not process_setup.ros.executor_core.nodes
     finally:
         card.stop()
+
+
+class MapLocalization:
+    def __init__(self, enabled=True):
+        self.enabled = enabled
+        self.writes = []
+        self.action_state = -1
+
+    def get_localization_enabled(self):
+        return {"raw": self.enabled}
+
+    def set_localization_enabled(self, enabled):
+        self.enabled = enabled
+        self.writes.append(enabled)
+        return {}
+
+    def get_nav_status(self, *, strict):
+        return {"action_state": self.action_state}
+
+
+@pytest.mark.parametrize("failure", ["spawn", "readback", "start", "already_disabled"])
+def test_failed_live_takeover_leaves_original_localization(process_setup, monkeypatch, failure):
+    card = process_setup.create(start=False, sdk_binary="/missing-sdk")
+    client = card._slamtec = MapLocalization(enabled=failure != "already_disabled")
+    if failure == "readback":
+        get = client.get_localization_enabled
+        monkeypatch.setattr(client, "get_localization_enabled",
+                            lambda: {"error": "readback unavailable"} if client.writes == [False] else get())
+    if failure == "spawn":
+        def fail():
+            raise OSError("worker unavailable")
+        monkeypatch.setattr(card, "_spawn", fail)
+
+    result = card.dispatch("start", {})
+    assert result["state"] == "error"
+    assert client.enabled == (failure != "already_disabled")
+    assert client.writes == ([] if failure in ("spawn", "already_disabled") else [False, True])
+    assert not card.reserves_chassis()
+    assert card._process is None and card._sender is None
+
+
+def test_failed_live_config_keeps_existing_dry_run_controller(process_setup):
+    card = process_setup.create(dry_run=True, sdk_binary="/missing-sdk")
+    worker = card._process
+    client = card._slamtec = MapLocalization()
+    result = card.dispatch("config", {"dry_run": False})
+    assert result["state"] == "error"
+    assert client.writes == [False, True]
+    assert card._process is worker and worker.poll() is None
+    assert card.dispatch("info", {})["dry_run"] is True
+
+
+def test_lost_live_reply_defers_localization_restore_until_release(process_setup, monkeypatch):
+    card = process_setup.create(start=False)
+    client = card._slamtec = MapLocalization()
+    rpc = card._rpc
+
+    def lose_ack(op, **args):
+        result = rpc(op, **args)
+        if op == "start":
+            assert result["state"] == "running"
+            raise OSError("lost live acknowledgement")
+        return result
+
+    monkeypatch.setattr(card, "_rpc", lose_ack)
+    result = card.dispatch("start", {})
+    assert result["state"] == "error" and result["localization_rollback_pending"]
+    assert not card.pause_for_explicit_command() and card.stop()["state"] == "error"
+    assert client.writes == [False]
+    card._process.wait(timeout=2)
+    monkeypatch.setattr(card, "_unsafe_until", time.monotonic() - 1)
+    # A new chassis owner must not have its localization changed during rollback.
+    client.action_state = 1
+    assert "rollback pending" in card.stop()["error"]
+    assert client.writes == [False]
+    client.action_state = -1
+    assert card.stop()["state"] == "idle"
+    assert client.writes == [False, True]
 
 
 def test_continuous_10hz_commands_keep_one_native_action(process_setup):
