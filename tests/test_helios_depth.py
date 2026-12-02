@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from common.camera_info import parse as parse_camera_info
 from rokae.helios.depth import DepthSensorCard, _DepthStream, create_depth_card
 from rokae.helios.orbbec import HEIGHT, WIDTH, encode_depth
 
@@ -115,7 +116,15 @@ def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch, dep
     assert position_schema["scope"] == "instance"
     assert [choice["const"] for choice in position_schema["oneOf"]] == ["head", "chest"]
     card.start()
-    assert card.dispatch("info", {})["topic_out"] == [head.topic, chest.topic]
+    discovery = card.dispatch("info", {})
+    assert discovery["topic_out"] == [head.topic, chest.topic]
+    cameras = [parse_camera_info(declaration) for declaration in discovery["camera_info"]]
+    assert [(camera.topic, camera.id) for camera in cameras] == [
+        (head_topic, head.camera_id), (chest_topic, chest.camera_id),
+    ]
+    for camera in cameras:
+        assert (camera.format, camera.width, camera.height) == ("image/depth-zlib", WIDTH, HEIGHT)
+        assert camera.K is None and camera.source == "unknown"
     assert head.thread is chest.thread is None
     with pytest.raises(ValueError, match="instance_id is required"):
         card.dispatch("start", {})

@@ -143,7 +143,11 @@ class _DepthStream:
 
     def snapshot(self, active):
         with self.lock:
-            return self.payload(active), camera_info(
+            return self.payload(active), self.geometry()
+
+    def geometry(self):
+        with self.lock:
+            return camera_info(
                 topic=self.topic["topic"], id=self.camera_id,
                 format=DEPTH_HINT, width=WIDTH, height=HEIGHT,
                 K=self.intrinsics, source="derived-from-K" if self.intrinsics else "unknown",
@@ -212,7 +216,8 @@ class DepthSensorCard:
         with self.lifecycle_lock:
             if action == "info" and not instance_id:
                 # Core can discover the two fixed topics before any card is started.
-                return {"topic_out": [s.topic for s in self.streams.values()]}
+                return {"topic_out": [s.topic for s in self.streams.values()],
+                        "camera_info": [s.geometry() for s in self.streams.values()]}
             position = self.positions.get(instance_id)
             if action == "stop":
                 previous = self.active_positions.pop(instance_id, None)
