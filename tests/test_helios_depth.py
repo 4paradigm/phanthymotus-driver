@@ -41,6 +41,9 @@ def test_depth_encodes_millimetres_and_preserves_invalid_pixels():
     native = struct.pack("<4H", 0, 2000, 65535, 10) * (WIDTH * HEIGHT // 4)
     assert zlib.decompress(encode_depth(native, 1)) == native
     assert zlib.decompress(encode_depth(native, 0.5))[:8] == struct.pack("<4H", 0, 1000, 32768, 5)
+    boundary = struct.pack("<4H", 0, 1, 32767, 32768) * (WIDTH * HEIGHT // 4)
+    assert zlib.decompress(encode_depth(boundary, 2))[:8] == struct.pack("<4H", 0, 2, 65534, 0)
+    assert zlib.decompress(encode_depth(boundary, 0.5))[:8] == struct.pack("<4H", 0, 0, 16384, 16384)
 
 
 @pytest.mark.parametrize("bad_layout", [True, False], ids=["short-frame", "invalid-scale"])

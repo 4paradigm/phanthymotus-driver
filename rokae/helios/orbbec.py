@@ -104,10 +104,9 @@ def encode_depth(raw, scale_mm):
 
 @lru_cache(maxsize=4)
 def depth_scale_table(scale_mm):
-    values = np.rint(np.arange(65536, dtype=np.float64) * scale_mm)
-    np.clip(values, 1, 65535, out=values)
-    values[0] = 0
-    return values.astype("<u2")
+    values = np.arange(65536, dtype=np.float64) * scale_mm
+    values[(values < 1) | (values > 65535)] = 0
+    return np.rint(values).astype("<u2")
 
 
 def get_intrinsic(sdk, profile):
