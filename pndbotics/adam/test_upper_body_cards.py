@@ -1125,6 +1125,37 @@ class HeadGestureTests(RunningArmMixin, unittest.TestCase):
         self.assertEqual(2, len(segments))
         self.assertEqual(75, plugin.get_tool()["inputSchema"]["x-completion"]["timeout"])
 
+
+    def test_real_velocity_easing_budget_prevents_duration_overrun(self):
+        control = self.arm_plugin()
+        plugin = HeadGesturePlugin(control)
+        # Keep real _GESTURE_VELOCITY_RAD_S (0.45) and _EASE_PEAK_RATE (1.875).
+        # For a 45 deg shake, +45 -> -45 is 90 deg (1.5708 rad), which clamps
+        # to 1.875 * 1.5708 / 0.45 = 6.545s. Verify _expected_segment_span
+        # captures this and a 20 deg shake with duration_s=3.5 does not admit
+        # the 2.91s reverse swing that would overrun 3.5s.
+        left_45 = dict(device._head_target_radians("yaw", 45.0) for _ in (0,))
+        right_45 = dict(device._head_target_radians("yaw", -45.0) for _ in (0,))
+        self.assertGreater(
+            plugin._expected_segment_span(left_45, right_45, 0.5), 6.4)
+
+        segments = []
+        orig_set = control._set_targets
+
+        def record_set(targets, **kwargs):
+            segments.append(dict(targets))
+            return orig_set(targets, **kwargs)
+
+        control._set_targets = record_set
+        start_t = time.monotonic()
+        res = plugin.dispatch("shake", {"angle_deg": 20, "duration_s": 3.5})
+        self.assertTrue(res["success"], res)
+        _, status, _, _ = self._wait_for_completion(res["action_id"], timeout=6.0)
+        elapsed = time.monotonic() - start_t
+        self.assertEqual("completed", status)
+        self.assertLessEqual(elapsed, 3.55)
+        self.assertEqual(2, len(segments))
+
     def test_bundle_registers_head_gesture_when_enabled(self):
         disabled = {name: {"enabled": False} for name in (
             "state", "estop", "loco", "motion", "tracking_motion",

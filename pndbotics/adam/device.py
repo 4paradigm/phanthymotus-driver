@@ -2614,13 +2614,24 @@ class HeadGesturePlugin:
         right = dict(_head_target_radians("yaw", -angle_deg) for _ in (0,))
         return [(left, segment_span), (right, segment_span * 1.4)]
 
-    def _return_budget_s(self, angle_deg: float, segment_span: float) -> float:
-        """Conservative time needed to smoothly return from peak angle to hold."""
-        min_clamped = math.radians(angle_deg) / self._GESTURE_VELOCITY_RAD_S
-        return max(segment_span, min_clamped) + 0.1
+    def _expected_segment_span(self, from_targets: dict, to_targets: dict,
+                               requested_span: float) -> float:
+        """Mirror ArmControlPlugin._set_targets() minimum-jerk clamping."""
+        max_distance = 0.0
+        for joint, target in to_targets.items():
+            prev = from_targets.get(joint)
+            if prev is None:
+                prev = self._control._hold_q[self._control._joint_index(joint)]
+            max_distance = max(max_distance, abs(target - prev))
+        if max_distance <= 0.0:
+            return 0.25
+        ease_rate = getattr(self._control, "_EASE_PEAK_RATE", 1.875)
+        peak_span = ease_rate * max_distance / self._GESTURE_VELOCITY_RAD_S
+        return max(max(0.1, float(requested_span)), peak_span)
 
     def _play_sequence(self, action: str, angle_deg: float, action_id: str,
-                       first_span: float, cycle_steps: list[tuple[dict, float]],
+                       first_targets: dict, first_span: float,
+                       cycle_steps: list[tuple[dict, float]],
                        segment_span: float, default_cycles: int,
                        total_duration_s: float | None,
                        started_at: float):
@@ -2628,7 +2639,8 @@ class HeadGesturePlugin:
         result = {"gesture": action, "angle_deg": angle_deg}
         end_deadline = (started_at + total_duration_s
                         if total_duration_s is not None else None)
-        return_budget = self._return_budget_s(angle_deg, segment_span)
+        hold_targets = self._hold_head_targets()
+        current_targets = dict(first_targets)
         try:
             if not self._hold_sequence(action_id, first_span):
                 status = "cancelled"
@@ -2671,17 +2683,20 @@ class HeadGesturePlugin:
                 idx = 1 % len(cycle_steps)
                 while True:
                     targets, step_span = cycle_steps[idx]
-                    budget_left = end_deadline - return_budget - time.monotonic()
-                    if budget_left <= 0.05 or budget_left < step_span:
+                    next_span = self._expected_segment_span(
+                        current_targets, targets, step_span)
+                    return_span = self._expected_segment_span(
+                        targets, hold_targets, segment_span)
+                    # Reserve the actual velocity-clamped spans for both the
+                    # candidate step and the subsequent return-to-hold move.
+                    if time.monotonic() + next_span + return_span + 0.05 > end_deadline:
                         break
                     if not _run_step(targets, step_span):
                         return
+                    current_targets = dict(targets)
                     idx = (idx + 1) % len(cycle_steps)
 
-            final_span = segment_span
-            if end_deadline is not None:
-                final_span = max(0.05, min(segment_span, end_deadline - time.monotonic()))
-            _run_step(self._hold_head_targets(), final_span)
+            _run_step(hold_targets, segment_span)
         except Exception as exc:
             status = "error"
             result = {"gesture": action, "error": str(exc)}
@@ -2743,8 +2758,9 @@ class HeadGesturePlugin:
 
         threading.Thread(
             target=self._play_sequence,
-            args=(action, angle_deg, action_id, first_span, cycle_steps,
-                  segment_span, default_cycles, total_duration_s, started_at),
+            args=(action, angle_deg, action_id, first_targets, first_span,
+                  cycle_steps, segment_span, default_cycles,
+                  total_duration_s, started_at),
             daemon=True,
             name=f"adam_head_{action}",
         ).start()
