@@ -1027,6 +1027,7 @@ def test_audio_auto_selects_local_aos_or_ssh_transport(monkeypatch):
     playback, _ = audio._audio_launch("aplay", playback_device,
                                       mode, host, user, password)
     assert "plughw:CARD=rockchipes8388,DEV=0" in playback[-1]
+    assert "Speaker Switch" in playback[-1]
 
 
 def test_core_domain_bridge_is_spawned_and_uses_bounded_latest_value_lanes():

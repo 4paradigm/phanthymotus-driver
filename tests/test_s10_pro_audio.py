@@ -58,7 +58,7 @@ def test_audio_device_names_and_pcm_commands(monkeypatch):
     interleaved = [
         sample
         for _ in range(512)
-        for sample in (100, 200, -35, -35, 1, 2)
+        for sample in (-35, 200, 100, 100, 1, 2)
     ]
     assert audio._extract_mono_pcm(audio.struct.pack("<3072h", *interleaved)) == audio.struct.pack(
         "<512h", *([-35] * 512))
@@ -78,6 +78,12 @@ def test_audio_device_names_and_pcm_commands(monkeypatch):
         "-r", "16000", "-c", "1",
     ]
 
+    playback_setup = audio._playback_launch_command("plughw:CARD=rockchipes8388,DEV=0")
+    assert playback_setup[:2] == ["sh", "-lc"]
+    assert "amixer -c rockchipes8388 cset name='Speaker Switch' on" in playback_setup[2]
+    assert "aplay -q -D plughw:CARD=rockchipes8388,DEV=0" in playback_setup[2]
+    assert audio._playback_launch_command("default")[0:4] == ["aplay", "-q", "-D", "default"]
+
     busy_hint = audio._format_capture_error(
         "plughw:CARD=Speaker,DEV=0",
         "arecord: main:834: audio open error: Device or resource busy\n",
@@ -93,12 +99,19 @@ def test_capture_channel_layout_defaults_and_overrides(monkeypatch):
     audio = _load_audio(monkeypatch)
     monkeypatch.delenv("S10_AUDIO_CAPTURE_CHANNELS", raising=False)
     monkeypatch.delenv("S10_AUDIO_CAPTURE_CHANNEL", raising=False)
-    assert audio._capture_channel_layout({}, "plughw:CARD=Speaker,DEV=0") == (6, 2)
+    monkeypatch.delenv("S10_AUDIO_DENOISE", raising=False)
+    monkeypatch.delenv("S10_AUDIO_MIC_GAIN", raising=False)
+    assert audio._capture_channel_layout({}, "plughw:CARD=Speaker,DEV=0") == (6, 0)
     assert audio._capture_channel_layout({}, "plughw:CARD=USB,DEV=0") == (1, 0)
+    assert audio._denoise_settings({}, "plughw:CARD=Speaker,DEV=0") == (True, 3.5)
+    assert audio._denoise_settings({}, "plughw:CARD=USB,DEV=0") == (False, 1.0)
 
     monkeypatch.setenv("S10_AUDIO_CAPTURE_CHANNELS", "6")
-    monkeypatch.setenv("S10_AUDIO_CAPTURE_CHANNEL", "0")
-    assert audio._capture_channel_layout({}, "plughw:CARD=Speaker,DEV=0") == (6, 0)
+    monkeypatch.setenv("S10_AUDIO_CAPTURE_CHANNEL", "2")
+    monkeypatch.setenv("S10_AUDIO_DENOISE", "0")
+    monkeypatch.setenv("S10_AUDIO_MIC_GAIN", "2.0")
+    assert audio._capture_channel_layout({}, "plughw:CARD=Speaker,DEV=0") == (6, 2)
+    assert audio._denoise_settings({}, "plughw:CARD=Speaker,DEV=0") == (False, 2.0)
 
     monkeypatch.setenv("S10_AUDIO_CAPTURE_CHANNEL", "6")
     try:
@@ -107,6 +120,52 @@ def test_capture_channel_layout_defaults_and_overrides(monkeypatch):
         assert "S10_AUDIO_CAPTURE_CHANNEL" in str(exc)
     else:
         raise AssertionError("expected ValueError for out-of-range capture channel")
+
+
+def test_streaming_fan_denoiser_suppresses_fan_and_preserves_speech(monkeypatch):
+    import math
+    import random
+
+    audio = _load_audio(monkeypatch)
+    denoiser = audio._StreamingFanDenoiser(output_gain=3.5)
+    rng = random.Random(42)
+
+    def make_frame(frame_idx, *, include_speech):
+        samples = []
+        base = frame_idx * audio.FRAME_SAMPLES
+        for i in range(audio.FRAME_SAMPLES):
+            t = (base + i) / 16000.0
+            # Simulate S10 dual-fan resonance (222 Hz + 232 Hz) + broadband airflow noise.
+            val = (
+                5500.0 * math.sin(2.0 * math.pi * 222.0 * t)
+                + 5000.0 * math.sin(2.0 * math.pi * 232.0 * t)
+                + rng.gauss(0.0, 1200.0)
+            )
+            if include_speech:
+                val += 2200.0 * math.sin(2.0 * math.pi * 1000.0 * t)
+            samples.append(max(-32768, min(32767, int(round(val)))))
+        return audio.struct.pack("<512h", *samples)
+
+    quiet_rms_list = []
+    speech_rms_list = []
+    for idx in range(50):  # 1.6 s quiet fan noise
+        out = denoiser.process_pcm(make_frame(idx, include_speech=False))
+        assert len(out) == audio.FRAME_BYTES
+        if idx >= 20:  # after warmup
+            vals = audio.struct.unpack("<512h", out)
+            quiet_rms_list.append((sum(v * v for v in vals) / len(vals)) ** 0.5)
+
+    for idx in range(50, 80):  # ~1.0 s speech burst over same fan noise
+        out = denoiser.process_pcm(make_frame(idx, include_speech=True))
+        vals = audio.struct.unpack("<512h", out)
+        speech_rms_list.append((sum(v * v for v in vals) / len(vals)) ** 0.5)
+
+    quiet_rms = sum(quiet_rms_list) / len(quiet_rms_list)
+    speech_rms = sum(speech_rms_list[3:]) / len(speech_rms_list[3:])
+    lift_db = 20.0 * math.log10(max(speech_rms, 1e-9) / max(quiet_rms, 1e-9))
+    assert quiet_rms < 1200.0
+    assert speech_rms > 3000.0
+    assert lift_db > 12.0
 
 
 def test_mic_capture_uses_bounded_latest_only_queue_and_reports_drops(monkeypatch):
@@ -154,7 +213,9 @@ def test_mic_capture_uses_bounded_latest_only_queue_and_reports_drops(monkeypatc
     assert status["capture_timestamp_trusted"] is False
     assert status["capture_device"] == "plughw:CARD=Speaker,DEV=0"
     assert status["capture_channels"] == 6
-    assert status["capture_channel"] == 2
+    assert status["capture_channel"] == 0
+    assert status["denoise"] is True
+    assert status["mic_gain"] == 3.5
     assert status["pcm_peak"] == 0
     assert status["pcm_rms"] == 0.0
     assert status["pcm_window_ms"] == 0
@@ -163,6 +224,7 @@ def test_mic_capture_uses_bounded_latest_only_queue_and_reports_drops(monkeypatc
 
 def test_mic_capture_stamps_frames_from_pipe_arrival(monkeypatch):
     audio = _load_audio(monkeypatch)
+    monkeypatch.setenv("S10_AUDIO_DENOISE", "0")
 
     class AudioChunk:
         def __init__(self):
@@ -177,7 +239,7 @@ def test_mic_capture_stamps_frames_from_pipe_arrival(monkeypatch):
             interleaved = [
                 sample
                 for _ in range(512)
-                for sample in (100, 200, 7, 7, 0, 0)
+                for sample in (7, 200, 100, 100, 0, 0)
             ]
             self.chunks = [audio.struct.pack("<3072h", *interleaved), b""]
 

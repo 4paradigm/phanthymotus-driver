@@ -36,12 +36,16 @@ name), while playback remains on the onboard ES8323 codec
 used in both local and SSH modes; override them independently when the AOS card
 names differ. On each mic start against `CARD=Speaker`, the driver ensures
 `Mic Capture Switch` is enabled, captures all 6 native 16 kHz S16_LE hardware
-channels, and publishes channel index `2` (1-based CH3) as mono PCM; AOS
-hardware checks verified that `card 0` analog inputs carry no physical
-microphone (~-86 dBFS noise floor), `card 1` CH5-CH6 are silent AEC references,
-CH2 picks up higher fan noise, and CH3 delivers the lowest background floor and
-best speech SNR. Override the capture layout with `S10_AUDIO_CAPTURE_CHANNELS`
-and `S10_AUDIO_CAPTURE_CHANNEL` (0-based) if using a different capture device.
+channels, extracts channel index `0` (1-based CH1, strongest measured
+speech-band pickup; CH5-CH6 are silent AEC references), and applies a built-in
+low-latency STFT high-pass + Decision-Directed Wiener fan denoiser with `3.5x`
+soft-limited makeup gain so S10's internal cooling fans (~88% power at
+220-245 Hz plus broadband airflow noise) do not mask speech or saturate ASR
+VAD. Override the capture layout or DSP with `S10_AUDIO_CAPTURE_CHANNELS`,
+`S10_AUDIO_CAPTURE_CHANNEL` (0-based), `S10_AUDIO_DENOISE` (`1`/`0`), and
+`S10_AUDIO_MIC_GAIN`. On each speaker start against `CARD=rockchipes8388`, the
+driver ensures `Speaker Switch` is turned on so playback still produces sound
+when `audio_node.service` is disabled.
 On stock AOS firmware, the host `audio_node.service` (started by `nodectl`)
 holds `card 1` exclusively on boot even when `wakeup.enable=0`, causing
 `Device or resource busy`. Per vendor guidance, temporarily set

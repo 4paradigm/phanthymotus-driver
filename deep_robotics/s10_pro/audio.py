@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections import deque
 from pathlib import Path
@@ -13,6 +14,11 @@ import struct
 import subprocess
 import threading
 import time
+
+try:
+    import numpy as _np
+except ImportError:
+    _np = None
 
 from common.vendor_runtime import action_schema, tool
 from domain_bridge import CoreAudioSubscriber
@@ -26,8 +32,9 @@ FRAME_SAMPLES = 512  # 32 ms of mono PCM S16_LE at 16 kHz.
 FRAME_BYTES = FRAME_SAMPLES * 2
 FRAME_DURATION_NS = FRAME_BYTES * 1_000_000_000 // (16_000 * 2)
 CAPTURE_CHANNELS = 6
-DEFAULT_CAPTURE_CHANNEL = 2  # 0-based CH3: lowest fan noise and highest speech SNR on NationalChip array.
+DEFAULT_CAPTURE_CHANNEL = 0  # 0-based CH1: strongest speech-band pickup after fan suppression.
 CAPTURE_FRAME_BYTES = FRAME_BYTES * CAPTURE_CHANNELS
+DEFAULT_MIC_GAIN = 3.5
 MAX_AUDIO_FRAME_BYTES = 256 * 1024
 AUDIO_EOF_MAGIC = b"\x01\x00\xff\xff\x01\x00\xff\xff"
 MIC_BRIDGE_QUEUE_DEPTH = 4  # 128 ms at 32 ms per PCM frame.
@@ -42,6 +49,11 @@ def _pcm_card(device):
 def _is_speaker_array_device(device):
     text = str(device or "")
     return "CARD=Speaker" in text
+
+
+def _is_onboard_codec_device(device):
+    text = str(device or "")
+    return "CARD=rockchipes8388" in text
 
 
 def _capture_command(device, channels=CAPTURE_CHANNELS):
@@ -61,12 +73,248 @@ def _playback_command(device):
             "-f", "S16_LE", "-r", "16000", "-c", "1"]
 
 
+def _playback_launch_command(device):
+    cmd = _playback_command(device)
+    if _is_onboard_codec_device(device):
+        setup = "amixer -c rockchipes8388 cset name='Speaker Switch' on >/dev/null 2>&1 || true; exec "
+        return ["sh", "-lc", setup + shlex.join(cmd)]
+    return cmd
+
+
 def _capture_launch_command(device, channels=CAPTURE_CHANNELS):
     cmd = _capture_command(device, channels=channels)
     if _is_speaker_array_device(device):
         setup = "amixer -c Speaker cset name='Mic Capture Switch' on >/dev/null 2>&1 || true; exec "
         return ["sh", "-lc", setup + shlex.join(cmd)]
     return cmd
+
+
+def _radix2_fft(values, *, inverse=False):
+    n = len(values)
+    data = list(values)
+    j = 0
+    for i in range(1, n):
+        bit = n >> 1
+        while j & bit:
+            j ^= bit
+            bit >>= 1
+        j ^= bit
+        if i < j:
+            data[i], data[j] = data[j], data[i]
+    sign = 1.0 if inverse else -1.0
+    length = 2
+    while length <= n:
+        half = length // 2
+        angle = sign * 2.0 * math.pi / length
+        w_step = complex(math.cos(angle), math.sin(angle))
+        for start in range(0, n, length):
+            w = 1.0 + 0.0j
+            for offset in range(half):
+                u = data[start + offset]
+                v = data[start + offset + half] * w
+                data[start + offset] = u + v
+                data[start + offset + half] = u - v
+                w *= w_step
+        length <<= 1
+    if inverse:
+        scale = 1.0 / n
+        return [sample * scale for sample in data]
+    return data
+
+
+def _soft_limit(sample):
+    threshold = 28000.0
+    headroom = 4767.0
+    if sample > threshold:
+        return threshold + headroom * math.tanh((sample - threshold) / headroom)
+    if sample < -threshold:
+        return -threshold - headroom * math.tanh((-sample - threshold) / headroom)
+    return sample
+
+
+class _StreamingFanDenoiser:
+    """Low-latency STFT high-pass + Decision-Directed Wiener denoiser for S10 fan noise.
+
+    S10 Pro's internal cooling fans couple strongly into the chassis microphone
+    array (~88% power at 220-245 Hz plus ~1500 RMS broadband airflow noise).
+    Each 512-sample (32 ms) frame is processed in two exact 256-sample (16 ms)
+    COLA sine-windowed hops, suppressing stationary fan energy while keeping
+    speech bands (300-7500 Hz) intact.
+    """
+
+    FFT_SIZE = FRAME_SAMPLES
+    HOP_SIZE = FRAME_SAMPLES // 2
+    BINS = FRAME_SAMPLES // 2 + 1
+    SAMPLE_RATE = 16000.0
+
+    def __init__(self, *, output_gain=DEFAULT_MIC_GAIN, over_subtraction=1.6,
+                 gain_floor=0.02, dd_alpha=0.96, warmup_hops=12):
+        self.output_gain = float(output_gain)
+        self.over_subtraction = float(over_subtraction)
+        self.gain_floor = float(gain_floor)
+        self.dd_alpha = float(dd_alpha)
+        self.warmup_hops = int(warmup_hops)
+        win = [math.sin(math.pi * (i + 0.5) / self.FFT_SIZE) for i in range(self.FFT_SIZE)]
+        mask = [self._band_weight(k * self.SAMPLE_RATE / self.FFT_SIZE) for k in range(self.BINS)]
+        self._use_numpy = _np is not None
+        if self._use_numpy:
+            self._win = _np.array(win, dtype=_np.float64)
+            self._mask = _np.array(mask, dtype=_np.float64)
+        else:
+            self._win = win
+            self._mask = mask
+        self.reset()
+
+    @staticmethod
+    def _band_weight(freq_hz):
+        if freq_hz <= 250.0 or freq_hz >= 8000.0:
+            return 0.0
+        if freq_hz < 375.0:
+            t = (freq_hz - 250.0) / 125.0
+            return 0.5 * (1.0 - math.cos(math.pi * t))
+        if freq_hz > 7500.0:
+            t = (8000.0 - freq_hz) / 500.0
+            return 0.5 * (1.0 - math.cos(math.pi * t))
+        return 1.0
+
+    def reset(self):
+        self._hops = 0
+        if self._use_numpy:
+            self._in_tail = _np.zeros(self.HOP_SIZE, dtype=_np.float64)
+            self._ola_tail = _np.zeros(self.HOP_SIZE, dtype=_np.float64)
+            self._noise_psd = _np.ones(self.BINS, dtype=_np.float64)
+            self._prev_clean_psd = _np.zeros(self.BINS, dtype=_np.float64)
+        else:
+            self._in_tail = [0.0] * self.HOP_SIZE
+            self._ola_tail = [0.0] * self.HOP_SIZE
+            self._noise_psd = [1.0] * self.BINS
+            self._prev_clean_psd = [0.0] * self.BINS
+
+    def _update_and_gain_numpy(self, psd):
+        self._hops += 1
+        if self._hops <= self.warmup_hops:
+            if self._hops == 1:
+                self._noise_psd = _np.maximum(psd, 1.0)
+            else:
+                self._noise_psd += (_np.maximum(psd, 1.0) - self._noise_psd) / self._hops
+        else:
+            down = psd < self._noise_psd
+            slow_up = (~down) & (psd < 2.5 * self._noise_psd)
+            self._noise_psd = _np.where(
+                down, 0.90 * self._noise_psd + 0.10 * psd,
+                _np.where(slow_up, 0.992 * self._noise_psd + 0.008 * psd, self._noise_psd),
+            )
+            self._noise_psd = _np.maximum(self._noise_psd, 1.0)
+        eff = self._noise_psd * self.over_subtraction + 1e-9
+        gamma = psd / eff
+        xi = self.dd_alpha * (self._prev_clean_psd / eff) + (1.0 - self.dd_alpha) * _np.maximum(gamma - 1.0, 0.0)
+        return _np.maximum(self.gain_floor, xi / (1.0 + xi))
+
+    def _process_hop_numpy(self, frame):
+        spec = _np.fft.rfft(frame * self._win)
+        psd = spec.real * spec.real + spec.imag * spec.imag
+        gain = self._update_and_gain_numpy(psd)
+        out_spec = spec * (self._mask * gain)
+        self._prev_clean_psd = out_spec.real * out_spec.real + out_spec.imag * out_spec.imag
+        synth = _np.fft.irfft(out_spec, n=self.FFT_SIZE) * self._win
+        out = self._ola_tail + synth[:self.HOP_SIZE]
+        self._ola_tail = synth[self.HOP_SIZE:]
+        return out
+
+    def _process_hop_python(self, frame):
+        windowed = [complex(frame[i] * self._win[i], 0.0) for i in range(self.FFT_SIZE)]
+        full = _radix2_fft(windowed, inverse=False)
+        self._hops += 1
+        out_half = [0.0j] * self.BINS
+        for k in range(self.BINS):
+            c = full[k]
+            p = c.real * c.real + c.imag * c.imag
+            if self._hops <= self.warmup_hops:
+                pk = max(p, 1.0)
+                if self._hops == 1:
+                    self._noise_psd[k] = pk
+                else:
+                    self._noise_psd[k] += (pk - self._noise_psd[k]) / self._hops
+            else:
+                nk = self._noise_psd[k]
+                if p < nk:
+                    self._noise_psd[k] = max(0.90 * nk + 0.10 * p, 1.0)
+                elif p < 2.5 * nk:
+                    self._noise_psd[k] = max(0.992 * nk + 0.008 * p, 1.0)
+            eff = self._noise_psd[k] * self.over_subtraction + 1e-9
+            gamma = p / eff
+            xi = self.dd_alpha * (self._prev_clean_psd[k] / eff) + (1.0 - self.dd_alpha) * max(gamma - 1.0, 0.0)
+            gain = max(self.gain_floor, xi / (1.0 + xi))
+            out_c = c * (self._mask[k] * gain)
+            out_half[k] = out_c
+            self._prev_clean_psd[k] = out_c.real * out_c.real + out_c.imag * out_c.imag
+        full_out = [0.0j] * self.FFT_SIZE
+        for k in range(self.BINS):
+            full_out[k] = out_half[k]
+        for k in range(1, self.BINS - 1):
+            full_out[self.FFT_SIZE - k] = out_half[k].conjugate()
+        time_sig = _radix2_fft(full_out, inverse=True)
+        synth = [time_sig[i].real * self._win[i] for i in range(self.FFT_SIZE)]
+        out = [self._ola_tail[i] + synth[i] for i in range(self.HOP_SIZE)]
+        self._ola_tail = synth[self.HOP_SIZE:]
+        return out
+
+    def process_pcm(self, payload):
+        if self._use_numpy:
+            x = _np.frombuffer(payload, dtype="<i2").astype(_np.float64)
+            hop1 = self._process_hop_numpy(_np.concatenate((self._in_tail, x[:self.HOP_SIZE])))
+            hop2 = self._process_hop_numpy(x)
+            self._in_tail = x[self.HOP_SIZE:].copy()
+            merged = _np.concatenate((hop1, hop2)) * self.output_gain
+            threshold, headroom = 28000.0, 4767.0
+            abs_m = _np.abs(merged)
+            limited = _np.where(
+                abs_m > threshold,
+                _np.sign(merged) * (threshold + headroom * _np.tanh((abs_m - threshold) / headroom)),
+                merged,
+            )
+            return _np.clip(_np.rint(limited), -32768, 32767).astype("<i2").tobytes()
+
+        samples = [float(v) for v in struct.unpack(f"<{self.FFT_SIZE}h", payload)]
+        hop1 = self._process_hop_python(self._in_tail + samples[:self.HOP_SIZE])
+        hop2 = self._process_hop_python(samples)
+        self._in_tail = samples[self.HOP_SIZE:]
+        gain = self.output_gain
+        out_int = [
+            max(-32768, min(32767, int(round(_soft_limit(v * gain)))))
+            for v in (hop1 + hop2)
+        ]
+        return struct.pack(f"<{self.FFT_SIZE}h", *out_int)
+
+
+def _denoise_settings(config, capture_device):
+    audio = config.get("audio", {})
+    raw_enable = os.environ.get("S10_AUDIO_DENOISE")
+    if raw_enable in (None, ""):
+        raw_enable = audio.get("denoise")
+    if raw_enable in (None, ""):
+        enabled = _is_speaker_array_device(capture_device)
+    elif isinstance(raw_enable, bool):
+        enabled = raw_enable
+    else:
+        token = str(raw_enable).strip().lower()
+        if token in {"1", "true", "yes", "on"}:
+            enabled = True
+        elif token in {"0", "false", "no", "off"}:
+            enabled = False
+        else:
+            raise ValueError("S10_AUDIO_DENOISE must be a boolean value")
+
+    raw_gain = os.environ.get("S10_AUDIO_MIC_GAIN")
+    if raw_gain in (None, ""):
+        raw_gain = audio.get("mic_gain")
+    if raw_gain in (None, ""):
+        mic_gain = DEFAULT_MIC_GAIN if enabled else 1.0
+    else:
+        mic_gain = float(raw_gain)
+    if not (0.1 <= mic_gain <= 10.0):
+        raise ValueError("S10_AUDIO_MIC_GAIN must be between 0.1 and 10.0")
+    return enabled, mic_gain
 
 
 def _format_capture_error(device, details, returncode):
@@ -91,7 +339,7 @@ def _is_local_address(address):
 
 def _audio_launch(program, device, mode, host, user, password, *, capture_channels=CAPTURE_CHANNELS):
     command = (_capture_launch_command(device, channels=capture_channels) if program == "arecord"
-               else _playback_command(device))
+               else _playback_launch_command(device))
     if mode == "local":
         return command, None
     target = f"{user}@{host}" if user else host
@@ -180,6 +428,10 @@ class S10MicPlugin:
         (self.mode, self.host, self.user, self.password,
          self.device, _) = _audio_transport(config)
         self.capture_channels, self.capture_channel = _capture_channel_layout(config, self.device)
+        self.denoise_enabled, self.mic_gain = _denoise_settings(config, self.device)
+        self._denoiser = (
+            _StreamingFanDenoiser(output_gain=self.mic_gain) if self.denoise_enabled else None
+        )
         self._capture_frame_bytes = FRAME_BYTES * self.capture_channels
         self._publisher = None
         self._process = None
@@ -248,6 +500,8 @@ class S10MicPlugin:
                 return {"state": "error", "error": self._last_error}
             self._stop.clear()
             self._frames = 0
+            if self._denoiser is not None:
+                self._denoiser.reset()
             with self._pcm_lock:
                 self._pcm_peak = 0
                 self._pcm_rms = 0.0
@@ -292,6 +546,8 @@ class S10MicPlugin:
                         channel=self.capture_channel,
                     )
                     del buffer[:frame_bytes]
+                    if self._denoiser is not None:
+                        payload = self._denoiser.process_pcm(payload)
                     samples = struct.unpack(f"<{FRAME_SAMPLES}h", payload)
                     peak = max(abs(sample) for sample in samples)
                     sample_squares = sum(sample * sample for sample in samples)
@@ -367,6 +623,8 @@ class S10MicPlugin:
                       "capture_device": self.device,
                       "capture_channels": self.capture_channels,
                       "capture_channel": self.capture_channel,
+                      "denoise": self.denoise_enabled,
+                      "mic_gain": self.mic_gain,
                       "topic_out": self.get_tool()["topic_out"], "mode": self.mode,
                       "audio_host": self.host if self.mode == "ssh" else None}
             if self._last_error:
