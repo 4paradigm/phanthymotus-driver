@@ -108,6 +108,7 @@ def test_head_gesture_defaults_to_local_control_and_honors_saved_disable(monkeyp
     # Core strips sensitive config values when exporting a solution.
     field = driver.get_tool()["configSchema"]["properties"]["head_control"]
     assert not field.get("x-sensitive")
+    assert field["default"] == "enabled"
     bundle = DriverBundle([driver])
     worker = Mock()
     monkeypatch.setattr(head.threading, "Thread", worker)

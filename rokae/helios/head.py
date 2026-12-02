@@ -32,6 +32,7 @@ HEAD_PTP_MAX_SPEED_DEG_S = 25.0
 HEAD_PTP_MIN_SPEED_DEG_S = HEAD_PTP_MAX_SPEED_DEG_S / 100  # iNex HMI minimum: 1%.
 MAX_SEQUENCE_SECONDS = 52.0
 LOCAL_HEAD_CONTROL_URL = "ws://127.0.0.1:8888/ws"
+DEFAULT_HEAD_CONTROL_ENABLED = True
 AMPLITUDES = {
     "nod": ("nod_amplitude", 12, HEAD_MODEL_LIMITS_DEG[1][1], "Nod pitch amplitude (degrees)"),
     "shake": ("shake_amplitude", 25, HEAD_YAW_AMPLITUDE_MAX_DEG, "Shake yaw amplitude per side (degrees)"),
@@ -306,7 +307,7 @@ class HeliosHead:
     def __init__(self, config):
         configured_url = os.environ.get("HELIOS_HEAD_CONTROL_URL") or config.get("head_control_url")
         self.url = configured_url or LOCAL_HEAD_CONTROL_URL
-        self.motion_enabled = True
+        self.motion_enabled = DEFAULT_HEAD_CONTROL_ENABLED
         self.lock = threading.Lock()
         self.cancelled = None
         self.completion_failed = False
@@ -331,7 +332,7 @@ class HeliosHead:
                     "head_control": {
                         "type": "string", "scope": "shared",
                         "title": "Head Control",
-                        "default": "enabled",
+                        "default": "enabled" if DEFAULT_HEAD_CONTROL_ENABLED else "disabled",
                         "oneOf": [{"const": "disabled", "title": "Disabled"},
                                   {"const": "enabled", "title": "Enabled"}],
                     },
