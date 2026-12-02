@@ -7,6 +7,7 @@
 | `joints` | sensor | 关节骨架和逐轴状态，默认 10 Hz |
 | `battery` | sensor | 两块电池状态，默认 1 Hz |
 | `camera_rgb` | sensor，支持多实例 | 选择一路彩色相机，标准 JPEG / FPS 视图，默认 15 fps |
+| `vision_capture` | actuator | 从运行中的 `camera_rgb` 抓取最新一帧保存 JPEG，默认 1 秒内有效 |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
 
 ## 数据与单位
@@ -53,7 +54,7 @@
 
 ## 画布与 Core 前端
 
-在卡片共享配置中保存状态地址，再将 `joints` 和 `battery` 加入画布并启动。`model` 无需单独运行；首次请求时读取同一 iNex 地址的 `/api/robot_3d_model` 及其同源 `urdf_url`，核对 20 轴名称后在进程内缓存。没有把厂家模型打入镜像。模型服务暂不可用时明确返回错误，不影响关节和电池订阅启动。监控页从 `joints` 自动生成骨架。
+在卡片共享配置中保存状态地址，再将 `joints`、`battery`、`camera_rgb` 或 `vision_capture` 加入画布并启动。`model` 无需单独运行；首次请求时读取同一 iNex 地址的 `/api/robot_3d_model` 及其同源 `urdf_url`，核对 20 轴名称后在进程内缓存。没有把厂家模型打入镜像。模型服务暂不可用时明确返回错误，不影响关节和电池订阅启动。监控页从 `joints` 自动生成骨架。
 
 官方 Core 无需修改即可使用：监控页按真实 Driver ID 读取 URDF 显示骨架，电池在日志视图每字段一行、"最新"模式每字段一格。已知差异：
 
@@ -79,16 +80,24 @@
 
 部署片段以只读方式绑定 `/dev`，但容器 cgroup 只放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）和 Tegra VI 采集通道（`capture-vi-channel`），深度、红外、元数据及其他视频节点一律拒绝打开。不再逐个映射 `/dev/video*`：开机时相机节点比 Docker 晚几秒出现，逐节点映射会让整个容器（含 joints/battery）启动失败。Tegra VI 的次设备号由设备树通道决定，重启后 videoN 编号变化也不变；代码启动时同时核对 sysfs 设备名称和设备号，两者都匹配才打开。若硬件或设备树改变导致设备号变化，更新部署规则与 `SOURCES` 再用 bot 镜像验证，不能放开为整个 81 主设备号或使用 privileged。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15，与 G1/Go2 采图帧率一致）；先丢帧再缩放编码，避免堆积历史帧。
 
+## 拍照
+
+`vision_capture` 是独立 actuator 卡，复用 `camera_rgb` 已打开的采集进程，不重新打开设备，也不控制机器人。它只保留每路相机最新一帧；`capture_photo` 在帧年龄不超过 `max_frame_age_s`（默认 1 秒）时写入 `output_dir/photos/IMG_<时间>_<相机>_<序号>.jpg`。
+
+使用前提：同一路相机的 `camera_rgb` 卡正在运行。可通过卡片的 `camera` 参数选择胸部、头部或鱼眼相机，默认取 `config.yaml` 的 `vision_capture.camera`。相机未运行、没有帧或帧已过期时返回明确错误，不写空文件。`info` 列出可用/活跃相机、每路最新帧年龄和最近一次拍照；`stop` 只释放卡片状态，不停止 `camera_rgb`。
+
+文件写入需要可写挂载：`deploy/service.yml` 将宿主 `/opt/phanthy-motus/data/vision_capture` 挂到容器同一路径。当前版本只做拍照，不包含录像、音频、上传或多路并发录制。数据来源和限制见 [VISION_CAPTURE_INTERFACE.md](VISION_CAPTURE_INTERFACE.md)。
+
 ## 本地验证
 
 仓库根目录安装本 Driver 的 requirements 及 pytest 后执行：
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_camera.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_camera.py tests/test_helios_vision_capture.py
 python scripts/check_service_yml.py rokae/helios
 ```
 
-测试覆盖映射和单位、缺失和非有限值、独立过期、断线重连、停止再启动、握手取消、MCP 模型响应，以及电池连接不发送应用层控制消息。固定样本仅用于回归，不作为生产数据源。
+测试覆盖映射和单位、缺失和非有限值、独立过期、断线重连、停止再启动、握手取消、MCP 模型响应、相机最新帧保留与拍照卡，以及电池连接不发送应用层控制消息。固定样本仅用于回归，不作为生产数据源。
 
 ## 构建与部署
 

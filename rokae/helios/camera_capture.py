@@ -163,6 +163,7 @@ class CameraCapture:
         self._received_wall = None
         self._sequence = 0
         self._dimensions = None
+        self._latest = None
 
     def start(self, timeout=None):
         timeout = STARTUP_TIMEOUT_S if timeout is None else timeout
@@ -197,6 +198,7 @@ class CameraCapture:
             self._thread = None
             self._state = "idle"
             self._received = self._received_wall = None
+            self._latest = None
 
     @staticmethod
     def _terminate(process):
@@ -217,6 +219,11 @@ class CameraCapture:
                     "width": self._dimensions[0] if self._dimensions else None,
                     "height": self._dimensions[1] if self._dimensions else None,
                     "error": self._error}
+
+    def latest(self):
+        """Newest JPEG plus its driver receive time, or None before the first frame."""
+        with self._lock:
+            return None if self._latest is None else dict(self._latest)
 
     def _run(self):
         while not self._stopping.is_set():
@@ -265,15 +272,22 @@ class CameraCapture:
                         if self._stopping.is_set():
                             return
                         dimensions = jpeg_dimensions(frame)
-                        self.callback(frame, int(time.time_ns()))
+                        received_ns = int(time.time_ns())
+                        self.callback(frame, received_ns)
                         last_frame = time.monotonic()
                         with self._lock:
                             self._state = "online"
                             self._error = None
                             self._received = last_frame
-                            self._received_wall = time.time_ns() // 1_000_000
+                            self._received_wall = received_ns // 1_000_000
                             self._dimensions = dimensions
                             self._sequence += 1
+                            self._latest = {
+                                "data": frame,
+                                "sequence": self._sequence,
+                                "received_ns": received_ns,
+                                "received_monotonic": last_frame,
+                            }
                         self._ready.set()
                 if process.poll() is not None or time.monotonic() - last_frame > self._stall_timeout:
                     detail = errors.decode("utf-8", errors="replace").strip()[-500:]

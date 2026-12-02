@@ -68,6 +68,9 @@ class RosCameraStream:
     def snapshot(self):
         return self.capture.snapshot()
 
+    def latest(self):
+        return self.capture.latest()
+
 
 class HeliosCamera:
     PREFIX = "camera"
@@ -126,6 +129,17 @@ class HeliosCamera:
         if not isinstance(source_id, str) or source_id not in SOURCES:
             raise ValueError("Unknown Helios camera")
         return source_id
+
+    def active_sources(self):
+        """Camera source IDs with a live producer, for photo-capture precondition checks."""
+        with self._lock:
+            return sorted(self._streams)
+
+    def latest_jpeg(self, source_id):
+        """Newest JPEG for one running source, or None when that source is not streaming."""
+        with self._lock:
+            stream = self._streams.get(source_id)
+        return None if stream is None else stream.latest()
 
     def _topic(self, instance):
         # One topic per card, stable when the card switches camera, so Core's

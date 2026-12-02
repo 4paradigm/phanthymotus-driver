@@ -14,6 +14,7 @@ from common.vendor_runtime import DriverBundle, load_config, make_handler, resol
 from .device import HeliosJoints
 from .battery import HeliosBattery
 from .camera import HeliosCamera
+from .vision_capture import HeliosVisionCapture
 
 
 def main():
@@ -26,9 +27,11 @@ def main():
     rclpy.init(context=context, domain_id=int(os.environ.get("ROS_DOMAIN_ID", "42")))
     executor = SingleThreadedExecutor(context=context)
     ros2 = SimpleNamespace(ctx_core=context, executor_core=executor)
+    camera = HeliosCamera(config, resolve_namespace(config), ros2)
     plugins = [HeliosJoints(config, resolve_namespace(config), ros2),
                HeliosBattery(config, resolve_namespace(config), ros2),
-               HeliosCamera(config, resolve_namespace(config), ros2)]
+               camera,
+               HeliosVisionCapture(config, resolve_namespace(config), camera)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))
@@ -47,7 +50,7 @@ def main():
         spin = threading.Thread(target=executor.spin, daemon=True)
         spin.start()
         start_registration(port, config, "rokae-helios-driver")
-        print(f"[helios] read-only joints/battery/camera MCP listening on 127.0.0.1:{port}", flush=True)
+        print(f"[helios] read-only joints/battery/camera/photo MCP listening on 127.0.0.1:{port}", flush=True)
         server.serve_forever()
     finally:
         executor.shutdown()
