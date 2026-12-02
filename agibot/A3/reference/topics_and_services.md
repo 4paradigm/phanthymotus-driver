@@ -38,6 +38,23 @@ odometry, with a 60 s timeout. Wait for completion before issuing the next
 relative turn. Saved calls using `axis_z` for yaw or the earlier
 `forward`, `lateral` and `angular` inputs continue to work.
 
+A pure `yaw_z` turn holds the leg-odometry child-frame origin at its starting XY
+position. The driver filters gait sway inside a 2 cm deadband and converts a
+centering velocity into the robot's current forward/left axes as it rotates.
+The combined centering speed is capped at 0.04 m/s and each channel at 15% of
+its directional firmware limit. Beyond 5 cm the driver pauses yaw demand to
+recenter. A radius over 10 cm triggers braking and `TURN_POSITION_DRIFT`;
+remaining outside 5 cm for 3 s triggers `TURN_POSITION_STALLED`. Braking
+distance depends on the robot. Invalid or stale pose feedback also ends the turn.
+
+Successful completion requires zero demand, heading error within 2°, XY distance
+within 5 cm, and 0.30 s of fresh, settled odometry (yaw rate at most 3°/s,
+planar speed at most 0.03 m/s). The status, completion result and turn log
+report `measured_angle_deg`, current `position_drift_m` and the largest observed
+`peak_drift_m`. These distances are estimates from leg odometry. For a hardware
+check, mark the floor midway between the feet before the turn and measure the
+settled midpoint against that mark.
+
 For each move the driver reads the firmware's positive and negative lateral speed limits.
 It divides each ramped Y speed in m/s by the magnitude of the limit in that direction
 to encode the lateral fraction in the [A3 Ultra locomotion channel, §7.1.4](https://open.agibot.com/docs/aimdk/a3-ultra/v3_2/dev_guide/07-01-motion_control).
@@ -99,7 +116,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | Topic | Message | Driver tool | Notes |
 |---|---|---|---|
 | `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. Translation accepts forward −0.3..0.6 m/s, lateral ±0.3 m/s and angular ±45 deg/s, further bounded by firmware. Lateral input is encoded as a signed fraction. In-place turns regulate the angular channel from heading error. |
-| `/legged_odometry_node/legged_odometry` | nav_msgs/Odometry | `loco.move` pure lateral moves and in-place turns | Pure lateral moves verify signed displacement after braking. Turns track relative yaw across ±180° and require fresh odometry within 2° with low yaw rate for 0.3 s after zero demand. |
+| `/legged_odometry_node/legged_odometry` | nav_msgs/Odometry | `loco.move` pure lateral moves and in-place turns | Pure lateral moves verify signed displacement after braking. Turns track signed yaw across ±180° and hold the initial XY position through settling. |
 | `/motion/control/move_waist` | RosMsgWrapper (pb `MoveWaist`) | `waist_control` | waist_pitch/waist_yaw rad, waist_height m |
 | `/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction` | RosMsgWrapper (pb `HFAEmoction`) | `face_play` | e_path/e_id/repeat/priority(440)/is_stop |
 | `/motion/control/arm_joint_command` | sensor_msgs/JointState | `arm_control` (`send`) | 100 Hz ≤30 ms gap, velocity/effort = 0, ≤4 rad/s |

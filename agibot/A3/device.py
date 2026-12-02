@@ -112,7 +112,7 @@ def _acp_notify(action_id: str, status: str, result: dict, tool: str = ""):
     import ssl as _ssl
     import os as _os
 
-    if tool == "loco" and "target_lateral_ratio" in result:
+    if tool == "loco" and ("target_lateral_ratio" in result or "position_drift_m" in result):
         print(f"[loco] {action_id} {status} {json.dumps(result, ensure_ascii=False)}", flush=True)
     agent_core_url = _os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
     ctx = _ssl.create_default_context()
@@ -2809,11 +2809,16 @@ class LocoOdometry:
     rate_deg_s: float
     x_m: float
     y_m: float
+    planar_speed_m_s: float = 0.0
 
     MAX_AGE_S = 0.40
 
     def has_fresh_position(self, now):
         return now - self.observed_at <= self.MAX_AGE_S and math.isfinite(self.x_m) and math.isfinite(self.y_m)
+
+    def continuous_position(self, previous, dt, step):
+        return (self.frames == previous.frames and 0 <= dt <= self.MAX_AGE_S
+                and (dt > 0 or step == 0) and step <= 0.04 + 2.0 * dt)
 
     @classmethod
     def from_odometry(cls, msg, clock_ns):
@@ -2830,60 +2835,124 @@ class LocoOdometry:
             return None
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), norm_sq - 2 * (q.y**2 + q.z**2))
         p = msg.pose.pose.position
-        return cls(stamp_ns, time.monotonic() - max(0.0, age), frames, math.degrees(yaw), rate, p.x, p.y)
+        v = msg.twist.twist.linear
+        return cls(stamp_ns, time.monotonic() - max(0.0, age), frames, math.degrees(yaw), rate, p.x, p.y,
+                   math.hypot(v.x, v.y))
 
 
 class RelativeTurn:
-    """Drive angular demand from signed, unwrapped leg-odometry displacement."""
+    """Track relative yaw while holding the initial leg-odometry child-frame position."""
 
     TOLERANCE_DEG = 2.0
     SETTLE_S = 0.30
     STILL_DEG_S = 3.0
+    STILL_M_S = 0.03
+    POSITION_TOLERANCE_M = 0.05
+    ABORT_RADIUS_M = 0.10
+    # Filter step-to-step sway in the fixed frame before computing body-frame corrections.
+    FILTER_S = 0.20
+    DEADBAND_M = 0.02
+    MAX_CENTER_SPEED_M_S = 0.04
+    MAX_CENTER_RATIO = 0.15
+    ZERO = (0.0, 0.0, 0.0)
     # _frame converts internal angular demand to the vendor channel using radians().
     # Limit the resulting dimensionless input to 0.30 in either direction.
     MAX_DEMAND = math.degrees(0.30)
     STALL_S = 3.0
 
-    def __init__(self, angle, heading, limits, now):
+    def __init__(self, angle, heading, limits, firmware, now):
         self.angle = angle
-        self.heading = heading
+        self.origin = self.heading = heading
         self.travel = 0.0
+        self.radius_m = self.peak_radius_m = 0.0
+        self.filtered_x = self.filtered_y = 0.0
+        self.outside_since = None
+        self.forward_limits = firmware["forward"]
+        self.center_limits = [(lo * self.MAX_CENTER_RATIO, hi * self.MAX_CENTER_RATIO)
+                              for lo, hi in (self.forward_limits, firmware["lateral"])]
         self.limits = (max(limits[0], -self.MAX_DEMAND), min(limits[1], self.MAX_DEMAND))
         self.settled_since = None
         self.best_error = abs(angle)
         self.last_progress = now
 
+    def measurements(self):
+        return {"angle_deg": self.angle, "measured_angle_deg": self.travel,
+                "position_drift_m": self.radius_m, "peak_drift_m": self.peak_radius_m,
+                "position_tolerance_m": self.POSITION_TOLERANCE_M}
+
+    def _fault(self, code):
+        return self.ZERO, ("error", {"code": code, **self.measurements()})
+
+    def _center_velocity(self, dx, dy, yaw_deg):
+        distance = math.hypot(self.filtered_x, self.filtered_y)
+        offset = min(distance, self.radius_m)
+        if offset <= self.DEADBAND_M or self.filtered_x * dx + self.filtered_y * dy <= 0:
+            return 0.0, 0.0
+        # Filter the amplitude, point toward the current origin, then apply directional caps.
+        scale = -min(self.MAX_CENTER_SPEED_M_S, offset - self.DEADBAND_M) / self.radius_m
+        yaw = math.radians(yaw_deg)
+        c, s = math.cos(yaw), math.sin(yaw)
+        forward = scale * (c * dx + s * dy)
+        lateral = scale * (-s * dx + c * dy)
+        return tuple(max(lo, min(hi, speed)) for speed, (lo, hi) in zip((forward, lateral), self.center_limits))
+
     def update(self, sample, now, command_stopped):
-        if sample is None or now - sample.observed_at > LocoOdometry.MAX_AGE_S:
-            return 0.0, ("error", {"code": "ODOM_UNAVAILABLE"})
+        if sample is None or not sample.has_fresh_position(now) or not math.isfinite(sample.planar_speed_m_s):
+            return self._fault("ODOM_UNAVAILABLE")
         previous = self.heading
         elapsed = (sample.stamp_ns - previous.stamp_ns) / 1e9
         delta = math.remainder(sample.yaw_deg - previous.yaw_deg, 360.0)
-        if (sample.frames != previous.frames or not 0 <= elapsed <= LocoOdometry.MAX_AGE_S
+        step = math.hypot(sample.x_m - previous.x_m, sample.y_m - previous.y_m)
+        if (not sample.continuous_position(previous, elapsed, step)
                 or abs(delta) > 2.0 + 180.0 * elapsed or (elapsed == 0 and delta != 0)):
-            return 0.0, ("error", {"code": "ODOM_DISCONTINUITY"})
+            return self._fault("ODOM_DISCONTINUITY")
+        if elapsed == 0 and now - previous.observed_at > LocoOdometry.MAX_AGE_S:
+            return self._fault("ODOM_UNAVAILABLE")
+        if elapsed > 0:
+            self.heading = sample
         self.travel += delta
-        self.heading = sample
+        dx, dy = sample.x_m - self.origin.x_m, sample.y_m - self.origin.y_m
+        self.radius_m = math.hypot(dx, dy)
+        self.peak_radius_m = max(self.peak_radius_m, self.radius_m)
+        if self.radius_m > self.ABORT_RADIUS_M:
+            return self._fault("TURN_POSITION_DRIFT")
+        weight = -math.expm1(-elapsed / self.FILTER_S)
+        self.filtered_x += weight * (dx - self.filtered_x)
+        self.filtered_y += weight * (dy - self.filtered_y)
+
         error = self.angle - self.travel
-        if abs(error) <= self.TOLERANCE_DEG:
-            if not command_stopped or abs(sample.rate_deg_s) > self.STILL_DEG_S:
+        centered = self.radius_m <= self.POSITION_TOLERANCE_M
+        if centered:
+            self.outside_since = None
+        elif self.outside_since is None:
+            self.outside_since = now
+        elif now - self.outside_since >= self.STALL_S:
+            return self._fault("TURN_POSITION_STALLED")
+        if centered and abs(error) <= self.TOLERANCE_DEG:
+            if (not command_stopped or abs(sample.rate_deg_s) > self.STILL_DEG_S
+                    or sample.planar_speed_m_s > self.STILL_M_S):
                 self.settled_since = None
             elif elapsed > 0:
-                if abs(delta) > self.STILL_DEG_S * elapsed or self.settled_since is None:
+                if (abs(delta) > self.STILL_DEG_S * elapsed or step > self.STILL_M_S * elapsed
+                        or self.settled_since is None):
                     self.settled_since = sample.stamp_ns
                 if (sample.stamp_ns - self.settled_since) / 1e9 >= self.SETTLE_S:
-                    return 0.0, ("completed", {"angle_deg": self.angle, "measured_angle_deg": self.travel})
-            return 0.0, None
+                    return self.ZERO, ("completed", self.measurements())
+            return self.ZERO, None
         self.settled_since = None
+        forward, lateral = self._center_velocity(dx, dy, sample.yaw_deg)
+        if not centered:
+            self.last_progress = now
+            return (forward, lateral, 0.0), None
         if self.best_error - abs(error) >= 0.5:
             self.best_error = abs(error)
             self.last_progress = now
         if now - self.last_progress > self.STALL_S:
-            return 0.0, ("error", {"code": "TURN_STALLED", "measured_angle_deg": self.travel})
+            return self._fault("TURN_STALLED")
         demand = max(self.limits[0], min(self.limits[1], 1.5 * error))
         if demand == 0:
-            return 0.0, ("error", {"code": "TURN_DIRECTION_UNAVAILABLE"})
-        return demand, None
+            return self._fault("TURN_DIRECTION_UNAVAILABLE")
+        return (forward, lateral, demand), None
 
 
 class LateralTravel:
@@ -2912,8 +2981,7 @@ class LateralTravel:
         dt = (sample.stamp_ns - prev.stamp_ns) / 1e9
         step = math.hypot(sample.x_m - prev.x_m, sample.y_m - prev.y_m)
         # Reject frame changes, clock resets and implausible pose jumps.
-        if (sample.frames != prev.frames or not 0 <= dt <= LocoOdometry.MAX_AGE_S
-                or (dt == 0 and step != 0) or step > 0.04 + 2.0 * dt):
+        if not sample.continuous_position(prev, dt, step):
             return "error", {"code": "ODOM_DISCONTINUITY"}
         if dt > 0:
             self.last = sample
@@ -2944,7 +3012,7 @@ class LocoPlugin:
     停止时下发零速；ROS 侧经 AimRT ros2 后端的 RosMsgWrapper 话题送达 MDU。
 
     - 有平移时 duration 必填（≤60 s）。纯横移在减速后由腿部里程计确认同向净位移。
-    - 原地转动按 yaw_z 相对角度闭环控制，里程计确认停稳后完成。下一次原地转动从停稳朝向起算。
+    - 原地转动按 yaw_z 相对角度闭环控制，以腿部里程计保持起点，确认角度、位置和速度后完成。
     - 平移 move 可直接接管，旧任务 cancelled(superseded)。
     - stop_move / stop / interrupt hook：减速到零后结束，旧任务 cancelled。
     - 速度按 ACCEL/DECEL 斜坡变化（厂商要求大幅变化分步过渡）。
@@ -2999,7 +3067,8 @@ class LocoPlugin:
                            "description": f"[{lim['lateral'][0]:g}, {lim['lateral'][1]:g}] m/s，正值左移，负值右移。纯横移用里程计验证位移。"},
                 "yaw_z": {"title": "Yaw（绕 Z 轴）", "type": "number", "default": 0.0, "minimum": -180, "maximum": 180,
                            "description": (f"原地相对转角 [-180, 180]°，平移时角速度 "
-                                           f"[{lim['angular'][0]:g}, {lim['angular'][1]:g}]°/s。正值左转，负值右转。")},
+                                           f"[{lim['angular'][0]:g}, {lim['angular'][1]:g}]°/s。正值左转，负值右转。"
+                                           f"原地转向会微调位置，停稳时距起点须在 {RelativeTurn.POSITION_TOLERANCE_M*100:g} cm 内。")},
                 "duration": {"type": "number", "exclusiveMinimum": 0, "maximum": self.MAX_DURATION_S,
                              "description": f"(0, {self.MAX_DURATION_S:g}] s，平移必填，原地转角可省略。"},
             },
@@ -3174,11 +3243,11 @@ class LocoPlugin:
                 if old is not None or any(self._velocity.values()):
                     return _rejected("BUSY", "等当前动作停稳并完成后再执行相对转角")
                 heading = self.nodes.loco_odometry
-                if heading is None or now - heading.observed_at > LocoOdometry.MAX_AGE_S:
-                    return _rejected("NOT_READY", "原地转动需要新鲜的腿部里程计")
-                if abs(heading.rate_deg_s) > RelativeTurn.STILL_DEG_S:
-                    return _rejected("BUSY", "机身仍在转动，请等停稳")
-                turn = RelativeTurn(target["angular"], heading, limits["angular"], now)
+                if heading is None or not heading.has_fresh_position(now) or not math.isfinite(heading.planar_speed_m_s):
+                    return _rejected("NOT_READY", "原地转动需要新鲜、有效的腿部里程计位置和速度")
+                if abs(heading.rate_deg_s) > RelativeTurn.STILL_DEG_S or heading.planar_speed_m_s > RelativeTurn.STILL_M_S:
+                    return _rejected("BUSY", "机身仍在移动或转动，请等停稳")
+                turn = RelativeTurn(target["angular"], heading, limits["angular"], firmware, now)
                 command["angular"] = 0.0
             elif target["lateral"] != 0 and target["forward"] == target["angular"] == 0:
                 sample = self.nodes.loco_odometry
@@ -3205,11 +3274,11 @@ class LocoPlugin:
         reply = {"state": "accepted", "action_id": action_id, "target": self._display_axes(target, names),
                  "superseded": old["id"] if old else None}
         if turning:
-            reply.update(angle_deg=target["angular"], timeout_s=budget)
+            reply.update(angle_deg=target["angular"], timeout_s=budget, position_tolerance_m=turn.POSITION_TOLERANCE_M)
         else:
             reply["duration"] = duration
         if target["lateral"]:
-            reply["target_lateral_ratio"] = self._lateral_ratio(target["lateral"], firmware["lateral"])
+            reply["target_lateral_ratio"] = self._speed_ratio(target["lateral"], firmware["lateral"])
         return reply
 
     def _firmware_limits(self):
@@ -3244,8 +3313,8 @@ class LocoPlugin:
         self._thread.start()
 
     @staticmethod
-    def _lateral_ratio(speed, limits):
-        """AimDK A3 Ultra §7.1.4 defines lateral_velocity as a signed fraction."""
+    def _speed_ratio(speed, limits):
+        """Encode a speed in m/s as a fraction of the firmware limit in its direction."""
         low, high = limits
         if speed > 0 and high > 0:
             return min(speed, high) / high
@@ -3253,9 +3322,12 @@ class LocoPlugin:
             return max(speed, low) / -low
         return 0.0
 
-    def _frame(self, velocity, lateral_limits):
+    def _frame(self, velocity, lateral_limits, turn_forward_limits=None):
         now = time.time()
         self._seq += 1
+        forward = velocity["forward"]
+        if turn_forward_limits is not None:
+            forward = self._speed_ratio(forward, turn_forward_limits)
         return {
             "header": {"seq": self._seq,
                        "timestamp": {"seconds": int(now), "nanos": int((now % 1.0) * 1e9),
@@ -3264,8 +3336,8 @@ class LocoPlugin:
                        "control_source": "ControlSource_SAFE",
                        "uuid": ""},
             "data": {"mode": self.LOCO_MODE,
-                     "forward_velocity": velocity["forward"],
-                     "lateral_velocity": self._lateral_ratio(velocity["lateral"], lateral_limits),
+                     "forward_velocity": forward,
+                     "lateral_velocity": self._speed_ratio(velocity["lateral"], lateral_limits),
                      "angular_velocity": math.radians(velocity["angular"])},
         }
 
@@ -3276,14 +3348,14 @@ class LocoPlugin:
             step = (self.ACCEL if speeding_up else self.DECEL)[axis] * dt
             self._velocity[axis] = goal if abs(goal - cur) <= step else cur + math.copysign(step, goal - cur)
 
-    def _publish_velocity(self, velocity, lateral_limits):
+    def _publish_velocity(self, velocity, lateral_limits, turn_forward_limits):
         try:
             self._require_velocity_subscriber()
         except Exception:
             # Still attempt a stop frame in case discovery recovers during this tick.
             self.nodes.publish_wrapper("locomotion_pub", self._frame(dict.fromkeys(self.AXES, 0.0), lateral_limits))
             raise
-        self.nodes.publish_wrapper("locomotion_pub", self._frame(velocity, lateral_limits))
+        self.nodes.publish_wrapper("locomotion_pub", self._frame(velocity, lateral_limits, turn_forward_limits))
 
     def _stream(self):
         """20 Hz publisher: ramps toward the active task's target, settles a task
@@ -3310,11 +3382,11 @@ class LocoPlugin:
                         elif task["turn"] is not None:
                             turn = task["turn"]
                             if now >= task["deadline"]:
-                                task["target"]["angular"] = 0.0
-                                task["ending"] = ("error", {"code": "TURN_TIMEOUT", "measured_angle_deg": turn.travel})
+                                task["target"] = dict.fromkeys(self.AXES, 0.0)
+                                task["ending"] = ("error", {"code": "TURN_TIMEOUT", **turn.measurements()})
                             else:
                                 demand, ending = turn.update(self.nodes.loco_odometry, now, not any(self._velocity.values()))
-                                task["target"]["angular"] = demand
+                                task["target"] = dict(zip(self.AXES, demand))
                                 task["ending"] = ending
                         elif task["strafe"] is not None:
                             braking = now >= task["deadline"]
@@ -3324,8 +3396,8 @@ class LocoPlugin:
                                 status, detail = ending
                                 detail.update(duration=task["duration"],
                                               target=self._display_axes(task["target"], task["axis_names"]),
-                                              target_lateral_ratio=self._lateral_ratio(task["target"]["lateral"],
-                                                                                      task["lateral_limits"]))
+                                              target_lateral_ratio=self._speed_ratio(task["target"]["lateral"],
+                                                                                    task["lateral_limits"]))
                                 task["ending"] = (status, detail)
                                 task["target"] = dict.fromkeys(self.AXES, 0.0)
                         elif now >= task["deadline"]:
@@ -3334,6 +3406,7 @@ class LocoPlugin:
                             task["target"] = dict.fromkeys(self.AXES, 0.0)
                     target = task["target"] if task is not None and not braking else dict.fromkeys(self.AXES, 0.0)
                     lateral_limits = task["lateral_limits"] if task is not None else (0.0, 0.0)
+                    turn_forward_limits = task["turn"].forward_limits if task is not None and task["turn"] else None
                     self._ramp(target, dt)
                     velocity = dict(self._velocity)
                     stopped = not any(velocity.values())
@@ -3341,7 +3414,7 @@ class LocoPlugin:
                         self._thread = None
                         break
                 try:
-                    self._publish_velocity(velocity, lateral_limits)
+                    self._publish_velocity(velocity, lateral_limits, turn_forward_limits)
                 except Exception as exc:
                     self._abort_publish(exc)
                     return
@@ -3398,8 +3471,9 @@ class LocoPlugin:
                       "target": dict(task["target"]), "velocity": velocity,
                       "remaining_s": max(0.0, round(task["deadline"] - time.monotonic(), 2))}
             if task["turn"] is not None:
-                status["target"]["angular"] = task["turn"].angle
-                status.update(angle_deg=task["turn"].angle, measured_angle_deg=task["turn"].travel)
+                turn = task["turn"]
+                status["target"] = {"forward": 0.0, "lateral": 0.0, "angular": turn.angle}
+                status.update(turn.measurements())
             if task["strafe"] is not None:
                 status["measured_lateral_m"] = task["strafe"].measured_m
                 if status["remaining_s"] == 0:
