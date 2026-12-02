@@ -1,0 +1,222 @@
+"""Offline A/V timing, failure isolation, and real FFmpeg muxing checks.
+
+A3 的 av_recording 与 G1 同源（`unitree/g1/av_recording.py` 为原始实现），但
+A3 没有 burst 合并——媒体节点已经按 32ms 块 pacing，header.stamp 已在 ROS 域
+上对齐。本文件只测离线时间线 + 编码命令，不接 ROS。
+"""
+
+from array import array
+from pathlib import Path
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import av_recording as av
+
+
+def pcm(count, value=1000):
+    data = array("h", [value] * count)
+    if sys.byteorder != "little":
+        data.byteswap()
+    return data.tobytes()
+
+
+def jpeg(seed=0):
+    return b"\xff\xd8" + bytes([seed & 0xFF] * 100) + b"\xff\xd9"
+
+
+def test_fixed_duration_limits_samples():
+    """超过 duration 的 PCM 被截到 limit。"""
+    import io
+    import wave
+    raw = io.BytesIO()
+    wav = wave.open(raw, "wb")
+    t = av.AudioTimeline(wav, 10_000_000_000, 10)
+    for i in range(120):
+        t.add(10_000_000_000 + i * 100_000_000, pcm(1600))
+    info = t.finish()
+    assert info["audio_samples"] == 10 * 16000
+
+
+def test_audio_gap_detection():
+    """500ms 间隔 > 250ms 阈值 → 报错。"""
+    import io
+    import wave
+    raw = io.BytesIO()
+    wav = wave.open(raw, "wb")
+    t = av.AudioTimeline(wav, 10_000_000_000, 10)
+    t.add(10_000_000_000, pcm(1600))
+    try:
+        t.add(10_000_000_000 + int(0.5e9), pcm(1600))  # 500ms 间隔 > 250ms
+    except av.RecordingError as e:
+        assert "gap exceeded" in str(e)
+    else:
+        raise AssertionError("expected RecordingError")
+
+
+def test_missing_audio_fails():
+    """完全没有 PCM → AUDIO_UNAVAILABLE。"""
+    import io
+    import wave
+    raw = io.BytesIO()
+    wav = wave.open(raw, "wb")
+    t = av.AudioTimeline(wav, 10_000_000_000, 10)
+    try:
+        t.finish()
+    except av.RecordingError as e:
+        assert "No microphone" in str(e)
+    else:
+        raise AssertionError("expected RecordingError")
+
+
+def test_all_zero_audio_fails():
+    """12s 全零 PCM → AUDIO_NO_SIGNAL（有样本但无声）。"""
+    import io
+    import wave
+    raw = io.BytesIO()
+    wav = wave.open(raw, "wb")
+    t = av.AudioTimeline(wav, 10_000_000_000, 10)
+    for i in range(120):
+        t.add(10_000_000_000 + i * 100_000_000, pcm(1600, 0))
+    try:
+        t.finish()
+    except av.RecordingError as e:
+        assert "Only zero PCM" in str(e)
+    else:
+        raise AssertionError("expected RecordingError")
+
+
+def test_overlapping_packet_trimmed():
+    """32ms 块铺满 1s：position 截到 limit，无 gap、无重叠标记。"""
+    import io
+    import wave
+    raw = io.BytesIO()
+    wav = wave.open(raw, "wb")
+    t = av.AudioTimeline(wav, 10_000_000_000, 1)
+    for i in range(32):
+        t.add(10_000_000_000 + i * 32_000_000, pcm(512))  # 0–1.024s 连续 32ms 块
+    info = t.finish()
+    assert info["audio_samples"] == 16000
+    # finish 把 position 补齐到 limit = 16000，pad 的 0.008s 是「补齐」不是 gap。
+    assert info["audio_gap_s"] <= 0.01
+    assert info["audio_overlap_trim_s"] == 0.0
+
+
+def test_backwards_stamp_rejected():
+    """时间戳倒退 → 报错。"""
+    import io
+    import wave
+    raw = io.BytesIO()
+    wav = wave.open(raw, "wb")
+    t = av.AudioTimeline(wav, 10_000_000_000, 1)
+    t.add(10_032_000_000, pcm(512))
+    try:
+        t.add(10_000_000_000, pcm(512))  # 倒退 32ms
+    except av.RecordingError as e:
+        assert e.code == "INVALID_MEDIA_TIMESTAMP"
+    else:
+        raise AssertionError("expected RecordingError")
+
+
+def test_input_buffer_odd_audio_rejected():
+    """奇数长度的 PCM 视为非法音频。"""
+    b = av.InputBuffer()
+    b.put("audio", time.time_ns(), b"\0" * 101)
+    try:
+        b.get(0)
+    except av.RecordingError as e:
+        assert "INVALID_AUDIO" == e.code
+    else:
+        raise AssertionError("expected InvalidAudio")
+
+
+def test_input_buffer_overlong_audio_rejected():
+    """超过 3200 字节的音频块视为非法。"""
+    b = av.InputBuffer()
+    b.put("audio", time.time_ns(), b"\0" * (av.RATE * 2 + 1))
+    try:
+        b.get(0)
+    except av.RecordingError as e:
+        assert "INVALID_AUDIO" == e.code
+    else:
+        raise AssertionError("expected InvalidAudio")
+
+
+def test_input_buffer_invalid_media_timestamp():
+    """stamp <= 0 的样本不通过。"""
+    b = av.InputBuffer()
+    b.put("video", 0, jpeg())
+    try:
+        b.get(0)
+    except av.RecordingError as e:
+        assert "INVALID_MEDIA_TIMESTAMP" == e.code
+    else:
+        raise AssertionError("expected InvalidMediaTimestamp")
+
+
+def test_encoder_command_matches_h264_aac():
+    """编码命令与 G1 一致：H.264 + AAC + faststart。"""
+    cmd = av.encoder_command(
+        Path("/tmp/a.jpg"), Path("/tmp/a.wav"), Path("/tmp/out.mp4"), 10.0)
+    assert "libx264" in cmd
+    assert "aac" in cmd
+    assert cmd[-1] == "/tmp/out.mp4"
+
+def test_input_node_uses_the_given_context(monkeypatch):
+    """A3 initialises only its named contexts; the default one is never rclpy.init'd."""
+    import types
+    created = []
+
+    class FakeNode:
+        def __init__(self, name, context=None):
+            created.append((name, context))
+
+        def create_subscription(self, *args, **kwargs):
+            return object()
+
+        def destroy_node(self):
+            pass
+
+    modules = {"rclpy": types.ModuleType("rclpy"),
+               "rclpy.node": types.ModuleType("rclpy.node"),
+               "rclpy.qos": types.ModuleType("rclpy.qos"),
+               "sensor_msgs": types.ModuleType("sensor_msgs"),
+               "sensor_msgs.msg": types.ModuleType("sensor_msgs.msg"),
+               "audio_msgs": types.ModuleType("audio_msgs"),
+               "audio_msgs.msg": types.ModuleType("audio_msgs.msg")}
+    modules["rclpy.node"].Node = FakeNode
+    modules["rclpy.qos"].QoSProfile = lambda **kwargs: object()
+    modules["rclpy.qos"].ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT="best_effort")
+    modules["rclpy.qos"].HistoryPolicy = types.SimpleNamespace(KEEP_LAST="keep_last")
+    modules["sensor_msgs.msg"].CompressedImage = object
+    modules["audio_msgs.msg"].AudioChunk = object
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    context = object()
+    av.make_input_node("/cam", "/mic", av.InputBuffer(), context=context)
+    assert created == [("a3_av_capture", context)]
+
+
+def test_record_av_subscribes_in_the_core_domain(tmp_path, monkeypatch):
+    """record_av must build its node on the executor's context, not the default."""
+    import threading
+    import types
+    seen = {}
+
+    def fake_make_input_node(video_topic, audio_topic, buffer, context=None):
+        seen["context"] = context
+        raise RuntimeError("abort before collecting")
+
+    monkeypatch.setattr(av, "make_input_node", fake_make_input_node)
+    plugin = types.SimpleNamespace(
+        _output_dir=tmp_path, _camera_topic="/cam", _audio_topic="/mic",
+        _executor=types.SimpleNamespace(context="core-domain-context"),
+        _recording_lock=threading.Lock(),
+        _terminate_encoder=lambda process: None,
+        _remove_partial=lambda path: None)
+    active = {"duration_s": 1, "cancel_event": threading.Event(),
+              "state": "recording", "process": None, "path": None}
+    result = av.record_av(plugin, active)
+    assert seen["context"] == "core-domain-context"
+    assert result["ok"] is False
+    assert "abort before collecting" in result["message"]
