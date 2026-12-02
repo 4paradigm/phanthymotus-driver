@@ -1,8 +1,10 @@
 import asyncio
 import math
 import ssl
+import struct
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -10,6 +12,11 @@ import pytest
 from common.vendor_runtime import DriverBundle
 from rokae.helios import head
 from rokae.helios.head import HeliosHead, InexHeadSession
+from rokae.helios.inex_sdk import InexSdk
+
+
+SDK_STATES = SimpleNamespace(MOTION_PROFILE_JOINT_POSITION=1, STATE_IDLE=0, STATE_READY=1,
+                             STATE_RUNNING=2)
 
 
 @pytest.mark.parametrize(
@@ -30,12 +37,12 @@ def test_head_gesture_defaults(monkeypatch, action, waypoints):
 
     result = bundle.dispatch("head_gesture", {"action": action, "confirm_motion": True})
 
-    assert result["state"] == "running"
-    assert result["requested_speed_deg_s"] == 30
-    assert result["applied_speed_limit_deg_s"] == 25
+    targets = [pose for pose, _ in waypoints]
+    assert result == {"state": "running", "action_id": result["action_id"],
+                      "targets_deg": targets, "speed_deg_s": 25}
     action_id, status, receipt = complete()
     assert (action_id, status) == (result["action_id"], "completed")
-    assert receipt["targets_deg"] == [pose for pose, _ in waypoints]
+    assert receipt == {"state": "completed", "targets_deg": targets, "speed_deg_s": 25}
     execute.assert_awaited_once()
     assert execute.await_args.args[:2] == (waypoints, 25)
 
@@ -56,6 +63,34 @@ def test_head_gesture_schema_requires_confirmation_only_for_motion():
         assert "confirm_motion" in action_schema["params"]
         assert action_schema["required"] == ["confirm_motion"]
     assert schema["x-action-params"]["cancel"]["params"] == []
+
+
+@pytest.mark.parametrize(("action", "parameter", "value", "accepted"), [
+    ("nod", "nod_amplitude", 40, True),
+    ("nod", "nod_amplitude", 40.1, False),
+    ("nod", "nod_amplitude", 0.5, False),
+    ("shake", "shake_amplitude", 90, True),
+    ("shake", "shake_amplitude", 90.1, False),
+    ("scan", "scan_amplitude", 90, True),
+    ("scan", "scan_amplitude", 90.1, False),
+    ("reset", "speed", 0.25, True),
+    ("reset", "speed", 0.2, False),
+    ("reset", "speed", 25, True),
+    ("reset", "speed", 30, False),
+    ("reset", "speed", None, False),
+])
+def test_head_gesture_accepts_only_in_range_parameters(monkeypatch, action, parameter, value, accepted):
+    driver = HeliosHead({"head_control_url": "ws://inex.invalid/ws"})
+    worker = Mock()
+    monkeypatch.setattr(head.threading, "Thread", worker)
+
+    result = driver.dispatch(action, {"confirm_motion": True, parameter: value})
+
+    assert worker.called is accepted
+    if accepted:
+        assert result["state"] == "running"
+    else:
+        assert parameter in result["error"]
 
 
 @pytest.mark.parametrize("action", ["nod", "shake", "scan", "reset"])
@@ -106,7 +141,7 @@ def test_head_gesture_local_control_requires_saved_opt_in(monkeypatch):
 
 
 def test_head_gesture_never_acquires_control_from_another_operator(monkeypatch):
-    session = InexHeadSession(None, threading.Event())
+    session = InexHeadSession(None, threading.Event(), None)
     rpc = AsyncMock(return_value={"held": True, "owner_name": "operator"})
     monkeypatch.setattr(session, "rpc", rpc)
 
@@ -136,7 +171,7 @@ def capture_completion(monkeypatch):
 def feedback():
     return {
         "joint/state": {"pos": {key: [0.0] * count for key, (_, count) in head.GROUPS.items()}},
-        "robot/system_status": {"powered_mask": 8},
+        "robot/system_status": {"powered_mask": 8, "profile": 1, "state": 1},
         "safety/estop_status": {"estop_active": False},
         "plan/status": {"global_active": 0, **{
             group: {"planner_state": 0} for group in ("body", "left_arm", "right_arm")
@@ -152,7 +187,7 @@ def feedback():
     ("busy", "planner is busy"),
 ])
 def test_head_rejects_unsafe_feedback_before_sending_motion(condition, message, monkeypatch):
-    session = InexHeadSession(None, threading.Event())
+    session = InexHeadSession(None, threading.Event(), SimpleNamespace(wire=SDK_STATES))
     rpc = AsyncMock()
     monkeypatch.setattr(session, "rpc", rpc)
     now = time.monotonic()
@@ -174,10 +209,106 @@ def test_head_rejects_unsafe_feedback_before_sending_motion(condition, message, 
     rpc.assert_not_awaited()
 
 
-@pytest.mark.parametrize("interrupt", [None, "stop", "on_interrupt_motion", "on_interrupt_all"])
+@pytest.mark.parametrize("condition", ["unpowered", "already_powered", "estop", "wrong_profile", "lost_lease"])
+def test_head_power_is_requested_only_after_control_and_initial_checks(monkeypatch, condition):
+    sdk = AsyncMock()
+    sdk.wire = SDK_STATES
+    session = InexHeadSession(None, threading.Event(), sdk)
+    initial = feedback()
+    initial["robot/system_status"]["powered_mask"] = 8 if condition == "already_powered" else 0
+    if condition == "wrong_profile":
+        initial["robot/system_status"]["profile"] = 2
+    if condition == "estop":
+        initial["safety/estop_status"]["estop_active"] = True
+    session.state = {key: (time.monotonic(), item) for key, item in initial.items()}
+
+    async def rpc(method, args):
+        if method == "session/status":
+            return {"mine": condition != "lost_lease"}
+        assert method == "session/heartbeat" and args == {"hold": False}
+        return {}
+
+    async def power_on(_):
+        session.state["robot/system_status"] = (time.monotonic(), {
+            "powered_mask": 8, "profile": 1, "state": 1,
+        })
+
+    monkeypatch.setattr(session, "rpc", AsyncMock(side_effect=rpc))
+    sdk.power_on_head.side_effect = power_on
+    if condition in ("estop", "wrong_profile", "lost_lease"):
+        with pytest.raises(RuntimeError):
+            asyncio.run(session.ensure_head_power())
+    else:
+        asyncio.run(session.ensure_head_power())
+        assert session.head_powered()
+    assert sdk.power_on_head.await_count == (1 if condition == "unpowered" else 0)
+
+
+def test_sdk_uses_only_the_head_power_group_and_motion_partition():
+    sdk = InexSdk()
+    sdk.wire = SimpleNamespace(PART_HEAD=3, SERVO_GROUP_EXTERNAL=4, FMT_QUERY="<I",
+                               FMT_GET_SOFT_REP="<III4x14di4x", FMT_CODE_REQ="<ii",
+                               FMT_CODE_REP="<i", FMT_MOVETOJOINT="<II27d",
+                               FMT_MOTION_REP="<IIIII", FMT_HALT="<II")
+    sdk.client = Mock()
+    sdk.client.call_rpc_async.return_value = 7
+    sdk.client.publish.return_value = 0
+    keep_control = AsyncMock()
+    positions = {"body": [1, 2, 3, 4], "head": [5, 6],
+                 "left_arm": [0] * 7, "right_arm": [0] * 7}
+    limits = struct.pack(sdk.wire.FMT_GET_SOFT_REP, 0, 0, 2, -180, -30, *([0] * 5),
+                         90, 40, *([0] * 5), 0)
+    token = bytes(range(16))
+    sdk.client.poll_rpc.side_effect = [
+        (0, limits),
+        (0, struct.pack("<i", 0)),
+        (4, b""),
+        (0, struct.pack("<IIIII4x16s", 0, 1, 0, 0, 0, token)),
+        (0, struct.pack("<IIIIII", 0, 0, 0, 0, 0, 0)),
+    ]
+
+    async def exercise():
+        assert await sdk.head_limits() == ((-180, -30), (90, 40))
+        await sdk.power_on_head(keep_control)
+        assert await sdk.move_head(positions, 0.4, keep_control) == token
+        sdk.motion_heartbeat(token, 1)
+        sdk.motion_heartbeat(token, 2)
+        await sdk.halt_head()
+
+    asyncio.run(exercise())
+    limits_req, power_req, move_req, halt_req = [c.args for c in sdk.client.call_rpc_async.call_args_list]
+    assert limits_req == ("robot/get_soft_limits", struct.pack("<I", 3))
+    assert power_req == ("robot/power_on", struct.pack("<ii", 0, 4))
+    assert move_req[0] == "robot/start_movetojoint"
+    move = struct.unpack("<II27d", move_req[1])
+    assert move[:14] == (3, 0, 1, 2, 3, 4, 0, 0, 5, 6, 0, 0, 0, 0)
+    assert move[-1] == 0.4
+    assert halt_req == ("robot/halt", struct.pack("<II", 3, 0))
+    assert [c.args for c in sdk.client.publish.call_args_list] == [
+        ("robot/single_point_heartbeat", struct.pack("<16sQ", token, sequence))
+        for sequence in (1, 2)
+    ]
+    keep_control.assert_awaited_once()
+
+
+def test_sdk_rejects_a_truncated_motion_reply():
+    sdk = InexSdk()
+    sdk.wire = SimpleNamespace(PART_HEAD=3, FMT_HALT="<II", FMT_MOTION_REP="<IIIII")
+    sdk.client = Mock()
+    sdk.client.call_rpc_async.return_value = 7
+    sdk.client.poll_rpc.return_value = (0, b"\0" * 12)
+
+    with pytest.raises(RuntimeError, match="实际 12，至少 20 字节"):
+        asyncio.run(sdk.halt_head())
+
+
+@pytest.mark.parametrize("scenario", [
+    None, "stop", "on_interrupt_motion", "on_interrupt_all", "narrow_limits", "invalid_limits",
+    "heartbeat_failed",
+])
 @pytest.mark.parametrize("final_heartbeat_error", [None, "timeout", "rpc_error"])
 def test_head_socket_execution_reports_terminal_state_and_releases(
-    monkeypatch, interrupt, final_heartbeat_error,
+    monkeypatch, scenario, final_heartbeat_error,
 ):
     monkeypatch.delenv("HELIOS_HEAD_CONTROL_URL", raising=False)
     driver = HeliosHead({})
@@ -186,10 +317,12 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
     motions = []
     sent = []
     readings = feedback()
+    limit_error = scenario in ("narrow_limits", "invalid_limits")
 
     class Socket:
         def __init__(self):
             self.pending = []
+            self.owned = False
 
         async def __aenter__(self):
             return self
@@ -207,9 +340,10 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
 
             result = {}
             if method == "session/status":
-                result = {"held": False}
+                result = {"held": self.owned, "mine": self.owned}
             elif method == "session/acquire":
                 assert params["force"] is False
+                self.owned = True
                 result = {"mine": True}
             elif method == "session/heartbeat" and params == {"hold": False}:
                 if final_heartbeat_error == "timeout":
@@ -218,26 +352,6 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
                 if final_heartbeat_error == "rpc_error":
                     self.pending.append({"id": message["id"], "error": {"code": -32000}})
                     return
-            elif method == "robot/start_movetojoint":
-                assert params["part"] == 3
-                motions.append(params["head"])
-                result = {"motion_active": 1}
-                if interrupt:
-                    schema = driver.get_tool()["inputSchema"]
-                    assert "nod" in schema["x-completion"]["actions"]
-                    if interrupt == "stop":
-                        assert driver.dispatch("stop", {}) == {"state": "idle"}
-                    else:
-                        # Core dispatches the system hook directly while the motion is pending.
-                        binding = schema["x-hooks"][interrupt]
-                        assert binding == {"action": "cancel"}
-                        assert driver.dispatch(binding["action"], {}) == {
-                            "state": "cancel_requested",
-                        }
-                else:
-                    reading = readings["joint/state"]
-                    reading["pos"]["head"] = list(map(math.radians, params["head"]))
-                    self.pending.append({"method": "joint/state", "params": reading})
             self.pending.append({"id": message["id"], "result": result})
 
         async def receive_json(self, timeout):
@@ -245,6 +359,38 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
             if isinstance(response, Exception):
                 raise response
             return response
+
+    socket = Socket()
+    sdk = AsyncMock()
+    sdk.__aenter__.return_value = sdk
+    sdk.wire = SDK_STATES
+    sdk.spin_once = Mock()
+    def motion_heartbeat(*_):
+        if scenario == "heartbeat_failed":
+            raise RuntimeError("SDK heartbeat failed")
+        reading = readings["joint/state"]
+        reading["pos"]["head"] = list(map(math.radians, motions[-1]))
+        socket.pending.append({"method": "joint/state", "params": reading})
+
+    sdk.motion_heartbeat = Mock(side_effect=motion_heartbeat)
+    if scenario == "invalid_limits":
+        sdk.head_limits.side_effect = RuntimeError("invalid SDK soft limits")
+    else:
+        pitch_max = 10 if scenario == "narrow_limits" else 40
+        sdk.head_limits.return_value = ((-180, -30), (90, pitch_max))
+
+    async def move(positions, speed, _):
+        assert socket.owned and speed == 1
+        motions.append(positions["head"])
+        if scenario == "stop":
+            assert driver.dispatch("stop", {}) == {"state": "idle"}
+        elif scenario in ("on_interrupt_motion", "on_interrupt_all"):
+            binding = driver.get_tool()["inputSchema"]["x-hooks"][scenario]
+            assert driver.dispatch(binding["action"], {}) == {"state": "cancel_requested"}
+        return bytes([len(motions)]) * 16
+
+    sdk.move_head.side_effect = move
+    monkeypatch.setattr(head, "InexSdk", Mock(return_value=sdk))
 
     class Client:
         async def __aenter__(self):
@@ -255,17 +401,41 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
 
         async def ws_connect(self, url):
             assert url == "ws://127.0.0.1:8888/ws"
-            return Socket()
+            return socket
 
     monkeypatch.setattr(head.aiohttp, "ClientSession", Client)
     result = driver.dispatch("nod", {"cycles": 1, "confirm_motion": True})
     action_id, status, receipt = complete()
     assert result["state"] == "running"
     assert action_id == result["action_id"]
-    assert status == ("cancelled" if interrupt else "completed") == receipt["state"]
-    assert motions == ([[0, 12]] if interrupt else [[0, 12], [0, 0]])
-    assert ("robot/stop_motion" in sent) is bool(interrupt)
+    assert status == receipt["state"]
+    if limit_error:
+        assert status == "error"
+        assert not motions
+        sdk.halt_head.assert_not_awaited()
+    elif scenario == "heartbeat_failed":
+        assert status == "error" and receipt["error"] == "SDK heartbeat failed"
+        assert motions == [[0, 12]]
+        sdk.halt_head.assert_awaited_once()
+    elif scenario:
+        assert status == "cancelled"
+        assert motions == [[0, 12]]
+        sdk.halt_head.assert_awaited_once()
+        sdk.motion_heartbeat.assert_not_called()
+    else:
+        assert status == "completed"
+        assert motions == [[0, 12], [0, 0]]
+        sdk.halt_head.assert_not_awaited()
+        assert [c.args for c in sdk.motion_heartbeat.call_args_list] == [(b"\1" * 16, 1), (b"\2" * 16, 1)]
+    sdk.head_limits.assert_awaited_once()
+    sdk.power_on_head.assert_not_awaited()
+    assert "robot/start_movetojoint" not in sent
     assert sent[-2:] == ["session/heartbeat", "session/release"]
+
+
+def test_shake_five_cycles_contains_five_left_right_pairs_and_returns_to_center():
+    poses = HeliosHead.build_waypoints("shake", {"shake_amplitude": 25, "cycles": 5})
+    assert poses == [((-25, 0), 0), ((25, 0), 0)] * 5 + [((0, 0), 0)]
 
 
 @pytest.mark.parametrize("host,ca_file,tls_mode,check_hostname", [

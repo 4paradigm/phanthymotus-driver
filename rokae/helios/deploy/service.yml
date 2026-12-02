@@ -6,8 +6,7 @@ rokae-helios:
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
   tmpfs:
-    - /tmp:rw,nosuid,nodev,size=16m
-    # Private shm under the read-only /dev bind.
+    # Private shm under the read-only /dev bind, with two iNex files below.
     - /dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777
   # Camera nodes are reached through a read-only /dev directory bind instead of
   # per-node `devices:` entries. Per-node entries make Docker refuse to start the
@@ -33,11 +32,23 @@ rokae-helios:
   volumes:
     - /dev:/dev:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    # SDK clients and the vendor RouDi create their request/reply sockets in /tmp.
+    - /tmp:/tmp:rw
+    - type: bind
+      source: /dev/shm/iceoryx_mgmt
+      target: /dev/shm/iceoryx_mgmt
+      bind:
+        create_host_path: false
+    - type: bind
+      source: /dev/shm/root
+      target: /dev/shm/root
+      bind:
+        create_host_path: false
   environment:
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
-    - ROS_LOG_DIR=/tmp/ros-log
+    - ROS_LOG_DIR=/dev/shm/ros-log
     - PYTHONDONTWRITEBYTECODE=1
     - PYTHONUNBUFFERED=1
     - RCUTILS_COLORIZED_OUTPUT=0

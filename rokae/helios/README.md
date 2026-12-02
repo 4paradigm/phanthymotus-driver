@@ -72,21 +72,25 @@
 
 ### 头部动作
 
-在 Helios 本机运行 Bot 的 Try it 命令后，打开 Motus 左侧 `head_gesture` 的配置，选择「启用 iNex 头部控制」并保存。卡片使用本机 iNex WebSocket `ws://127.0.0.1:8888/ws`。部署时也可显式设置 `HELIOS_HEAD_CONTROL_URL`，直接运行 Driver 时可设置 `config.yaml` 的 `head_control_url`。在卡片配置中选择「关闭」会禁止新的头部动作并请求取消正在执行的动作。
+驱动通过机载 iNex 运行时执行动作。iNexus Client SDK 1.0.3 随驱动镜像交付。启动容器前，Helios 自带的 iNex 运行时须已启动并创建共享内存文件。
 
-卡片通过 iNex 会话申请控制权，并依据急停、头部上电、规划状态和关节反馈判断能否执行及是否到位。
+在 Motus 左侧打开 `head_gesture` 的配置，选择「启用 iNex 头部控制」并保存。卡片通过本机 iNex WebSocket 申请操作权和读取安全反馈，默认地址为 `ws://127.0.0.1:8888/ws`，也可用 `HELIOS_HEAD_CONTROL_URL` 或 `config.yaml` 的 `head_control_url` 指定本机入口。SDK 负责读取限位、只给头部上电、下发位置目标和停止头部。选择「关闭」会禁止新动作并请求取消当前动作。
 
-| 动作 | 默认参数 |
-|---|---|
-| `nod` | 点头 12°，2 次 |
-| `shake` | 左右各 25°，2 次 |
-| `scan` | 左右各 25°，每侧停留 1 秒，2 次 |
-| `reset` | 回到中位 |
-| `cancel` | 取消正在执行的动作 |
+执行时，卡片先检查控制权、急停、关节位置模式、规划器状态和目标限位。需要上电时，只使能头部并等待反馈确认，再开始动作。等待每段运动到位期间，驱动使用控制器返回的令牌发送单点运动心跳。若 iNex 网页持有控制权，当前持有者须先释放。动作结束时驱动释放控制权，头部保持上电以供后续操作。
 
-执行 `nod`、`shake`、`scan` 或 `reset` 前，请确认头部周围安全，并在画布的 `CONFIRM_MOTION` 字段输入 `true`。通过 MCP 调用时传入布尔值 `confirm_motion: true`。`cancel` 可直接执行。
+| 参数 | 范围 | 默认值 |
+|---|---|---|
+| `nod_amplitude` | 大于 0.5°，最高 40°，俯仰正向 | 12° |
+| `shake_amplitude`、`scan_amplitude` | 大于 0.5°，每侧最高 90° | 25° |
+| `speed` | 0.25–25°/s | 25°/s |
+| `cycles` | 1–5 次，整数 | 2 |
+| `scan_hold` | 每侧到位后停留 0.2–3 秒 | 1 秒 |
 
-`speed` 的单位是度/秒，默认请求 30。驱动使用 iNex 配置的 25 度/秒位置控制上限，画布回执会显示请求值和实际下发的速度上限。头部动作启动后返回 `action_id`，结束时向 Core 回报完成、失败或取消。完整执行后头部回到中位。
+偏航与俯仰的标称范围分别为 −90° 至 90°、−30° 至 40°，取自 Helios 2.1 原厂 URDF。驱动在执行前通过 `robot/get_soft_limits` 读取本机当前软限位，与模型范围取交集，所有动作目标都必须在交集内。0.5° 是卡片的到位容差。速度上限取自 iNex 位置控制配置的 `head_joint_max_vel_deg_s`，对应 1%–100% 的速度比例。幅度、速度、次数和停留时间组合后预计超出单次执行时限时，卡片会拒绝该次动作。
+
+执行 `nod`、`shake`、`scan` 或 `reset` 前，请确认头部周围安全，允许头部上电和运动，然后在画布的 `CONFIRM_MOTION` 字段输入 `true`。通过 MCP 调用时传入布尔值 `confirm_motion: true`。`cancel` 可直接执行。
+
+`reset` 回到中位，`cancel` 取消正在执行的动作。动作受理后返回 `state: running`、`action_id`、按偏航和俯仰顺序排列的 `targets_deg` 以及 `speed_deg_s`。Core 按动作 ID 接收最终状态 `completed`、`error` 或 `cancelled`，执行失败时附带 `error` 原因。完整执行后头部回到中位。
 
 ## RGB 相机
 
@@ -111,12 +115,10 @@ python scripts/check_service_yml.py rokae/helios
 
 ## 构建与部署
 
-使用仓库标准构建入口 `./build.sh rokae/helios`。Dockerfile 使用仓库通用的 `ros-base` 驱动基础镜像，使用系统 Python3 安装 aiohttp、PyYAML 和 Protobuf；不再携带 Core 应用及其虚拟环境。依赖安装使用 `--no-cache-dir`，源文件放在依赖层之后以便复用缓存。镜像只运行 Driver。
+将 `HELIOS_INEX_SDK_ARCHIVE` 指向从珞石获得的 iNexus Client SDK 1.0.3 ARM64 归档，再运行仓库标准构建命令 `bash build.sh rokae/helios`。Dockerfile 校验归档的 SHA-256，只将运行所需的 Python 3.10 扩展、动态库和协议定义打入驱动镜像。Dockerfile 使用仓库通用的 `ros-base` 基础镜像，使用系统 Python 3 安装 aiohttp、PyYAML 和 Protobuf。镜像只运行 Driver。
 
-`deploy/service.yml` 为 bot 提取的标准 host 网络服务片段。Core 和 Driver 必须共享 loopback，并使用 domain 42 及同一 DDS loopback 配置；只改变 HTTP 地址不能解决 DDS 隔离。
+`deploy/service.yml` 是标准 host 网络服务片段。Core 和 Driver 必须共享 loopback，并使用 domain 42 及同一 DDS loopback 配置。头部控制还需访问宿主机 loopback 上的 iNex 服务。容器以读写方式绑定宿主机 `/tmp`，供 SDK 客户端和 iNex 运行时创建通信套接字。容器使用独立的 IPC 命名空间，仅绑定 iNex 所需的两个宿主机共享内存文件 `/dev/shm/iceoryx_mgmt` 和 `/dev/shm/root`。容器根文件系统保持只读，设备访问沿用相机的 cgroup 规则。
 
-当前调试机器人上的 Core 使用 bridge 网络。为支持该布局，提供 [deploy/compose.core-network.yml](deploy/compose.core-network.yml)，在 bot 生成的 Compose 文件之后合并，设置 `HELIOS_CORE_CONTAINER` 为实际 Core 容器名；该覆盖只调整 Driver 的网络命名空间。重建 Core 后必须重建 Driver 以跟随新容器。正式部署前应评审完整合并配置，并停止旧 Driver，避免双实例注册。
+已有 bridge 网络的 Core 可以使用 [deploy/compose.core-network.yml](deploy/compose.core-network.yml) 让 Driver 加入 Core 的网络命名空间。将该文件放在生成的 Compose 文件之后合并，并将 `HELIOS_CORE_CONTAINER` 设为运行中的 Core 容器名。重建 Core 后也要重建 Driver。此覆盖适用于无需访问宿主机 iNex 头部服务的部署。
 
-正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。已有手工调试部署不能替代 bot 镜像验证。此分支尚未完成正式构建、部署或验收，检查范围见 [VALIDATION.md](VALIDATION.md)。
-
-模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。本次不包含 STL、原厂 SDK 二进制、机器人访问令牌或机器专用的开机服务。
+模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。
