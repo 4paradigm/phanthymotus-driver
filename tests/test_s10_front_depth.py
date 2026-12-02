@@ -588,6 +588,22 @@ def test_valid_throttled_clouds_keep_input_live_at_low_output_rate(rig, monkeypa
     assert len(rig.plugin._worker.jobs) == 1  # Receipt health is independent of output throttling.
 
 
+def test_throttled_cloud_advances_source_order(rig, monkeypatch):
+    configure(rig, rate_hz=1)
+    clock = [100.]
+    monkeypatch.setattr(module().time, "monotonic", lambda: clock[0])
+    rig.plugin.dispatch("start", {})
+    receive = rig.subscriptions[-1].callback
+    receive(cloud(sec=10))
+    clock[0] += 0.5
+    receive(cloud(sec=12))
+    clock[0] += 0.5
+    receive(cloud(sec=11))
+    assert rig.plugin.dispatch("info", {})["error_code"] == "INVALID_CLOUD"
+    receive(cloud(sec=13))
+    assert [job["source_stamp"][0] for job in rig.plugin._worker.jobs] == [10, 13]
+
+
 def test_stream_binding_errors_do_not_expose_rtsp_credentials(rig):
     deployment_calibration(rig)
     plugin = module().FrontDepthPlugin(
@@ -776,6 +792,34 @@ def test_config_is_atomic_persistent_and_rejects_invalid_values(rig):
     loaded = module().FrontDepthPlugin({}, "robot", rig.nodes, config_path=rig.path)
     assert loaded.dispatch("info", {})["config"]["cloud_frame_id"] == "front_lidar"
     assert loaded.dispatch("info", {})["config"]["camera_optical_from_cloud"] == IDENTITY
+
+
+def test_corrupt_saved_config_blocks_capture_until_repaired(rig, monkeypatch):
+    monkeypatch.delenv("S10_FRONT_CAMERA_EXTRINSICS")
+    rig.path.write_text("{")
+    deployment = {"camera_front_depth": {"allow_standard_extrinsics": False}}
+    plugin = module().FrontDepthPlugin(deployment, "robot", rig.nodes, config_path=rig.path)
+    plugin.extrinsics_path = rig.extrinsics_path
+    for _ in range(2):
+        assert plugin.dispatch("start", {})["code"] == "CONFIGURATION_INVALID"
+        plugin.dispatch("stop", {})
+        assert plugin.dispatch("info", {})["error_code"] == "CONFIGURATION_INVALID"
+    assert plugin.dispatch("config", {"rate_hz": 0})["state"] == "error"
+    assert plugin.dispatch("config", {"instance_id": "saved-card"})["state"] == "error"
+    assert rig.path.read_text() == "{"
+    assert plugin.dispatch("start", {})["code"] == "CONFIGURATION_INVALID"
+    assert not rig.subscriptions and not rig.relays
+    restored = plugin.dispatch("config", {"rate_hz": 2})
+    assert restored["state"] == "configured"
+    assert restored["config"]["allow_standard_extrinsics"] is False
+    assert plugin.dispatch("start", {})["code"] == "CALIBRATION_MISSING"
+    deployment_calibration(rig)
+    reloaded = module().FrontDepthPlugin(deployment, "robot", rig.nodes, config_path=rig.path)
+    reloaded.extrinsics_path = rig.extrinsics_path
+    try:
+        assert reloaded.dispatch("start", {})["state"] == "running"
+    finally:
+        reloaded.stop()
 
 
 def test_persist_failure_does_not_apply_new_config(rig, monkeypatch):

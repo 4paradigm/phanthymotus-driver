@@ -231,17 +231,17 @@ bundle startup only advertises the card.
 
 Front-camera rectification must remain enabled (the default); the RGB card
 does not need to be placed on the canvas.
-Install the per-unit front-camera extrinsics before starting the card. For a
-confirmed standard mount, the operator can instead enable **允许使用未验证的标准外参**
-in the card settings, save, and start the card. The driver image includes actively loaded
-model calibration files:
+The driver uses per-unit front-camera extrinsics when available. On a
+matching standard mount, **允许使用未验证的标准外参** is enabled by default
+and allows startup with the packaged transform. The image includes these
+calibration files:
 
 - `resource/calibration/s10_pro_camera_intrinsics.json`: unchanged K/D and source
   resolutions for all four cameras, with original CD1 measurement provenance.
 - `resource/calibration/s10_pro_standard_front.json`: the standard front mounting
   transform, body/cloud and optical axes, units and input/output bindings.
 
-The user confirmed on2026-11-17 that target S10Pro robots have matching front
+The user confirmed on 2026-11-17 that target S10Pro robots have matching front
 cameras/lenses, horizontal front-facing upright mounting, and lidar_link
 coincident with the body origin and X-forward/Y-left/Z-up axes. Under these
 conditions the packaged values are the default fallback. Their
@@ -315,6 +315,9 @@ Missing/invalid extrinsics still fail before any relay starts.
 
 Canvas settings expose `min_depth_m`, `max_depth_m`, `rate_hz`, and
 `allow_standard_extrinsics`.
+If the saved depth configuration is unreadable or invalid, startup reports
+`CONFIGURATION_INVALID`. Save a valid configuration to restore the card.
+Recovery uses the deployment settings for fields omitted from that request.
 The existing maintenance `config` API and saved settings remain compatible:
 
 | Setting | Meaning | Default |
@@ -461,6 +464,10 @@ runtime interfaces into the final image. See `vendor/SOURCE.md` for provenance.
 The final image is larger than the base image because this driver needs the
 Fast DDS RMW package, ALSA command-line tools (`alsa-utils`), PyYAML,
 `openssh-client`, and `sshpass`. FFmpeg is also required for RTSP camera input.
+The CPU depth card adds ONNX Runtime, Pillow, NumPy, a native projection library,
+and the prepared YOLO26n-depth model (about 20 MB). The build extracts the
+checksum-verified source model from the pinned S10 Pro release image. Only the
+prepared model and runtime dependencies enter the final stage.
 The SSH packages support the current one-click NOS `drmap` password path; they
 can be removed when deployment supports a managed SSH key/secret. The image
 includes the current AOS/NOS ED25519 host key pin in `resource/ssh_known_hosts`;

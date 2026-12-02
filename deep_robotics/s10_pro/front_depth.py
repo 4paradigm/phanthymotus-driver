@@ -287,6 +287,7 @@ class FrontDepthPlugin:
         self._last_error = None
         self._error_code = None
         self._stats = {"received": 0, "published": 0, "dropped": 0, "throttled": 0}
+        self._config = copy.deepcopy(DEFAULTS)
         try:
             self._config = _settings(config.get("camera_front_depth", {}))
             if self.path.exists():
@@ -295,7 +296,6 @@ class FrontDepthPlugin:
                     raise ValueError("unsupported saved front-depth configuration")
                 self._config = _settings({**self._config, **saved["config"]})
         except (ValueError, OSError, KeyError, TypeError) as exc:
-            self._config = copy.deepcopy(DEFAULTS)
             self._last_error = f"cannot load front-depth configuration: {exc}"
             self._error_code = "CONFIGURATION_INVALID"
 
@@ -421,7 +421,7 @@ class FrontDepthPlugin:
             "rate_hz": {"type": "number", "title": "最大输出频率（Hz）", "exclusiveMinimum": 0, "maximum": 15},
         }
         schema = action_schema({
-            "start": ([], "自动加载本机标定并启动前相机融合深度；标定缺失时明确报错"),
+            "start": ([], "优先使用单机标定；允许标准外参时可使用共享标定启动前相机融合深度"),
             "stop": ([], "停止本深度流"), "info": ([], "深度参数、运行状态和时间来源"),
             "config": (list(properties), "保存深度配置；修改后重新启动本卡片"),
         }, properties)
@@ -453,7 +453,8 @@ class FrontDepthPlugin:
             self._subscription = self._worker = None
             self._watchdog = None
             self._source_state = "idle"
-            self._last_error = self._error_code = None
+            if self._error_code != "CONFIGURATION_INVALID":
+                self._last_error = self._error_code = None
         try:
             if watchdog is not None:
                 self.nodes.robot.destroy_timer(watchdog)
@@ -471,6 +472,8 @@ class FrontDepthPlugin:
 
     def _start_capture(self):
         with self._lifecycle:
+            if self._error_code == "CONFIGURATION_INVALID":
+                raise DepthError(self._error_code, self._last_error)
             if self.nodes is not None:
                 executor = self.nodes.robot_executor_status()
                 if executor["state"] != "running":
@@ -612,6 +615,7 @@ class FrontDepthPlugin:
                           "is_bigendian": message.is_bigendian, "width": message.width, "height": message.height,
                           "point_step": message.point_step, "row_step": message.row_step, "data": view}
                 validate_cloud_layout(source)
+                self._last_stamp = stamp
                 now = time.monotonic()
                 self._last_cloud_at = now
                 self._source_state = "live"
@@ -636,7 +640,7 @@ class FrontDepthPlugin:
                     "min_depth_m": config["min_depth_m"], "max_depth_m": config["max_depth_m"],
                 }
                 if self._worker.submit(job):
-                    self._last_stamp, self._last_submit = stamp, now
+                    self._last_submit = now
                 else:
                     self._drop("depth queue is busy; newest frame dropped")
             except (ValueError, TypeError, AttributeError) as exc:
@@ -687,7 +691,12 @@ class FrontDepthPlugin:
     def _configure(self, values):
         with self._lifecycle:
             with self._lock:
-                candidate = _settings({**self._config, **values})
+                settings = self._config
+                if self._error_code == "CONFIGURATION_INVALID":
+                    if not values:
+                        raise DepthError(self._error_code, self._last_error)
+                    settings = _settings(self._relay_config.get("camera_front_depth", {}))
+                candidate = _settings({**settings, **values})
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temp = None
             try:
@@ -766,7 +775,7 @@ class FrontDepthPlugin:
             return self._info()
         except (ValueError, TypeError, OSError, RuntimeError, ImportError) as exc:
             code = getattr(exc, "code", "DEPTH_START_FAILED" if action == "start" else "CONFIGURATION_INVALID")
-            if action == "start":
+            if action == "start" and code != "CONFIGURATION_INVALID":
                 with self._lock:
                     self._last_error, self._error_code = str(exc), code
             return {"state": "error", "code": code, "message": str(exc)}
