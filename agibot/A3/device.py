@@ -680,6 +680,11 @@ class A3Nodes:
                               "ext_mic": queue.Queue(maxsize=8)}
         self._audio_threads = {}
         self._audio_thread_lock = threading.Lock()
+        # In-process taps for consumers that need the same paced PCM without a
+        # second DDS subscription (the recorder hit a real-machine discovery
+        # gap on /agibot_a3/mic/audio while the camera topic worked).
+        self._audio_taps = set()
+        self._audio_tap_lock = threading.Lock()
 
         # A3 HAL media publishers use ROS' sensor-data profile.  Keep this
         # exact profile: a RELIABLE subscriber is incompatible with the
@@ -1147,6 +1152,24 @@ class A3Nodes:
             output.format = "audio/pcm-16k"
             output.data = list(data)
             publisher.publish(output)
+            # Fan out the same paced frame to in-process taps. Each tap is a
+            # bounded queue; a slow consumer drops its oldest frame instead of
+            # delaying the downstream publisher.
+            with self._audio_tap_lock:
+                taps = list(self._audio_taps)
+            for tap in taps:
+                frame = bytes(data)
+                try:
+                    tap.put_nowait(frame)
+                except queue.Full:
+                    try:
+                        tap.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        tap.put_nowait(frame)
+                    except queue.Full:
+                        pass
             # Never catch up by publishing several old frames back-to-back.
             # Once late, restart the real-time clock and discard queued stale
             # frames through the bounded queue instead.

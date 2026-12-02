@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Optional
 from uuid import uuid4
 from collections import deque
 from datetime import datetime
@@ -110,7 +110,7 @@ def encoder_command(images, audio, output, duration_s):
             "-movflags", "+faststart", str(output)]
 
 
-def make_input_node(video_topic, audio_topic, buffer, context=None):
+def make_input_node(video_topic, audio_topic, buffer, context=None, subscribe_audio=True):
     """Subscribe to camera + mic, copy into buffer.
 
     *context* must be the core-domain context the driver initialised.  The A3
@@ -135,10 +135,11 @@ def make_input_node(video_topic, audio_topic, buffer, context=None):
         buffer.put(kind, int(msg.header.stamp.sec) * 1000000000
                    + int(msg.header.stamp.nanosec), data)
 
+    subscriptions = [("video", CompressedImage, video_topic, 4)]
+    if subscribe_audio:
+        subscriptions.append(("audio", AudioChunk, audio_topic, 64))
     try:
-        for kind, msg_type, topic, depth in [
-                ("video", CompressedImage, video_topic, 4),
-                ("audio", AudioChunk, audio_topic, 64)]:
+        for kind, msg_type, topic, depth in subscriptions:
             qos = QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT,
                              history=HistoryPolicy.KEEP_LAST)
             node.create_subscription(msg_type, topic,
@@ -159,25 +160,55 @@ class RecordingHost:
     executor: object
     remove_partial: Callable[[object], object]
     terminate_encoder: Callable[[object], None]
+    audio_tap_register: Optional[Callable[[], object]] = None
+    audio_tap_unregister: Optional[Callable[[object], None]] = None
 
     @property
     def context(self):
         return getattr(self.executor, "context", None)
 
 
+def _pump_audio_tap(tap, buffer, stop):
+    """Feed the device's paced PCM frames into the recorder's InputBuffer.
+
+    A3 publishes mic audio through a separate bridge process; on the real robot
+    the recorder's own subscription on /agibot_a3/mic/audio never discovered
+    that publisher (the camera topic in the same bridge did). The device already
+    receives, decodes and paces the same 32 ms frames, so the recorder taps that
+    in-process stream instead of opening a second DDS subscription.
+    """
+    while not stop.is_set():
+        try:
+            data = tap.get(timeout=0.05)
+        except Exception:
+            continue
+        if data is None:
+            return
+        buffer.put("audio", time.time_ns(), data)
+
+
 def record_av(host, session):
     """Collect JPEG/PCM, then mux H.264+AAC through ffmpeg."""
     buffer = InputBuffer()
     node = process = path = temp = None
+    tap = tap_thread = None
+    tap_stop = threading.Event()
     complete = False
     try:
         directory = host.output_dir / "videos"
         directory.mkdir(parents=True, exist_ok=True)
+        if host.audio_tap_register is not None:
+            tap = host.audio_tap_register()
+            tap_thread = threading.Thread(
+                target=_pump_audio_tap, args=(tap, buffer, tap_stop),
+                daemon=True, name="a3-av-audio-tap")
+            tap_thread.start()
         with tempfile.TemporaryDirectory(prefix=".av-", dir=str(directory)) as tmp:
             tmp = Path(tmp)
             try:
                 node = make_input_node(host.camera_topic, host.audio_topic, buffer,
-                                       context=host.context)
+                                       context=host.context,
+                                       subscribe_audio=host.audio_tap_register is None)
                 host.executor.add_node(node)
                 result = collect(buffer, tmp, session.duration_s, session.cancel_event)
                 frames, audio_info = result.frames, result.audio_info
@@ -236,6 +267,11 @@ def record_av(host, session):
     except Exception as exc:
         return {"ok": False, "code": getattr(exc, "code", "AV_RECORD_FAILED"), "message": str(exc)}
     finally:
+        tap_stop.set()
+        if tap is not None and host.audio_tap_unregister is not None:
+            host.audio_tap_unregister(tap)
+        if tap_thread is not None:
+            tap_thread.join(0.5)
         host.terminate_encoder(process)
         session.set_process(None)
         if not complete:

@@ -96,6 +96,11 @@ class VisionCapturePlugin:
         # 接线错误要炸在构建时：没有帧缓存就不可能拍照。
         self._frames = nodes.latest_frames
         self._frames.register(FRAME_KEY, jpeg=True)
+        # 录像音频走 device 的进程内 tap：A3 的 mic 音频经过独立 bridge 进程，
+        # 录像节点在真机上发现不到那个发布端（相机同桥接可见）。tap 的是同一批
+        # 已解码、已 pacing 的 32 ms 帧。
+        self._audio_tap_register = getattr(nodes, "register_audio_tap", None)
+        self._audio_tap_unregister = getattr(nodes, "unregister_audio_tap", None)
         self._output_dir = Path(plugin_config.get(
             "output_dir", "/opt/phanthy-motus/data/vision_capture"))
         self._max_frame_age_s = float(plugin_config.get(
@@ -217,7 +222,9 @@ class VisionCapturePlugin:
             output_dir=self._output_dir, camera_topic=self._camera_topic,
             audio_topic=self._audio_topic, executor=self._executor,
             remove_partial=self._remove_partial,
-            terminate_encoder=self._terminate_encoder)
+            terminate_encoder=self._terminate_encoder,
+            audio_tap_register=self._audio_tap_register,
+            audio_tap_unregister=self._audio_tap_unregister)
         result = module.record_av(host, session)
         # 录像完成事件也带和拍照一致的 file 元数据：调用方不必再 list 一次
         # 才能拿到文件名和通道路径。

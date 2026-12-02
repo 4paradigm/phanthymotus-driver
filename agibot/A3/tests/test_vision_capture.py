@@ -259,6 +259,7 @@ class FakeAV:
         self.seen = []
 
     def record_av(self, host, session):
+        self.host = host
         self.seen.append(session)
         self.entered.set()
         while not self.release.wait(0.01):
@@ -305,6 +306,24 @@ def test_factory_forwards_the_core_executor(snapshot, latest_frames, tmp_path):
     card = snapshot.make_vision_capture(
         nodes, {"output_dir": str(tmp_path / "cap")}, executor=executor)
     assert card._executor is executor
+
+
+def test_card_taps_the_device_audio_stream(snapshot, latest_frames, tmp_path, monkeypatch, acp):
+    av = FakeAV()
+    monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
+    cache = latest_frames.LatestFrameCache()
+    nodes = SimpleNamespace(
+        latest_frames=cache,
+        register_audio_tap=lambda: "tap",
+        unregister_audio_tap=lambda tap: None)
+    card = snapshot.VisionCapturePlugin(nodes, {"output_dir": str(tmp_path / "cap")})
+    queued = card.dispatch("record_video", {})
+    assert av.entered.wait(3)
+    assert callable(av.host.kwargs["audio_tap_register"])
+    assert callable(av.host.kwargs["audio_tap_unregister"])
+    card.response_sent(queued["action_id"])
+    av.release.set()
+    acp.get(timeout=3)
 
 
 def test_completed_recording_event_has_file_metadata(snapshot, latest_frames, tmp_path, monkeypatch, acp):

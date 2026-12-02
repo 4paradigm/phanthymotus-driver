@@ -7,6 +7,7 @@ A3 没有 burst 合并——媒体节点已经按 32ms 块 pacing，header.stamp
 
 from array import array
 from pathlib import Path
+import queue
 import sys
 import time
 
@@ -209,10 +210,14 @@ def test_mp4_is_published_only_after_a_successful_encode(tmp_path, monkeypatch):
             frames=[(0.0, "000000.jpg")], audio_info={"audio_samples": 16000})
 
     monkeypatch.setattr(av, "collect", fake_collect)
-    monkeypatch.setattr(av, "make_input_node", lambda *a, **k: types.SimpleNamespace(
-        destroy_node=lambda: None))
     released = threading.Event()
     started = {}
+
+    def fake_node(video_topic, audio_topic, buffer, context=None, subscribe_audio=True):
+        started["subscribe_audio"] = subscribe_audio
+        return types.SimpleNamespace(destroy_node=lambda: None)
+
+    monkeypatch.setattr(av, "make_input_node", fake_node)
 
     class FakeProcess:
         def __init__(self, cmd):
@@ -231,13 +236,16 @@ def test_mp4_is_published_only_after_a_successful_encode(tmp_path, monkeypatch):
         return FakeProcess(cmd)
 
     monkeypatch.setattr(av.subprocess, "Popen", fake_popen)
+    tap = queue.Queue()
     host = av.RecordingHost(
         output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
         executor=types.SimpleNamespace(context=object(),
                                        add_node=lambda node: None,
                                        remove_node=lambda node: None),
         terminate_encoder=lambda process: None,
-        remove_partial=lambda path: Path(path).unlink(missing_ok=True))
+        remove_partial=lambda path: Path(path).unlink(missing_ok=True),
+        audio_tap_register=lambda: tap,
+        audio_tap_unregister=lambda q: started.setdefault("tap_unregistered", True))
     session = types.SimpleNamespace(
         duration_s=1, cancel_event=threading.Event(), cancelled=False,
         set_state=lambda state: None, set_process=lambda process: None,
@@ -262,6 +270,27 @@ def test_mp4_is_published_only_after_a_successful_encode(tmp_path, monkeypatch):
     published = Path(result["file_path"])
     assert published.exists() and published.name.startswith("video_")
     assert not any(p.name.startswith(".") for p in videos.iterdir())
+    # The tap replaces the audio subscription; it is released on the way out.
+    assert started["subscribe_audio"] is False
+    assert started.get("tap_unregistered") is True
+
+
+def test_audio_tap_feeds_the_input_buffer():
+    import threading
+    buffer = av.InputBuffer()
+    tap = queue.Queue()
+    tap.put(pcm(512))  # 32 ms at 16 kHz
+    stop = threading.Event()
+    thread = threading.Thread(target=av._pump_audio_tap, args=(tap, buffer, stop))
+    thread.start()
+    try:
+        item = buffer.get(1.0)
+    finally:
+        stop.set()
+        thread.join(1)
+    assert item is not None
+    kind, _, data, _, age = item
+    assert kind == "audio" and len(data) == 1024 and age < 1.0
 
 
 def test_record_av_subscribes_in_the_core_domain(tmp_path, monkeypatch):
@@ -270,7 +299,7 @@ def test_record_av_subscribes_in_the_core_domain(tmp_path, monkeypatch):
     import types
     seen = {}
 
-    def fake_make_input_node(video_topic, audio_topic, buffer, context=None):
+    def fake_make_input_node(video_topic, audio_topic, buffer, context=None, **kwargs):
         seen["context"] = context
         raise RuntimeError("abort before collecting")
 
