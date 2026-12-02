@@ -1,11 +1,10 @@
-"""Capture Gemini 335Lg depth frames with the machine's Orbbec SDK 2.9.3."""
+"""Capture Gemini 335Lg depth frames with Orbbec SDK 2.9.3."""
 
 from contextlib import ExitStack
 import ctypes as C
 from functools import lru_cache
 import math
 import os
-import queue
 import sys
 import time
 import zlib
@@ -13,10 +12,9 @@ from pathlib import Path
 
 import numpy as np
 
-from common import logsafe
-
 WIDTH, HEIGHT, DEPTH_FPS = 640, 480, 30
 DEPTH_FORMAT = "16UC1; compressedDepth zlib"
+SDK_DIR = Path("/opt/orbbec-sdk")
 # Orbbec SDK 2.9.3 ObTypes.h.
 SENSOR_DEPTH = 3
 FORMAT_Y16 = 8
@@ -58,21 +56,21 @@ class SDK:
         stack.callback(self.bind(release, None, PTR), value)
         return value
 
-    def device(self, stack, directory, serial):
+    def device(self, stack, directory, uid):
         create = self.bind("create_context_with_config", PTR, C.c_char_p)
         ctx = self.own(stack, create(os.fsencode(directory / "OrbbecSDKConfig.xml")), "delete_context")
         self.bind("enable_net_device_enumeration", None, PTR, C.c_bool)(ctx, False)
         devices = self.own(stack, self.bind("query_device_list", PTR, PTR)(ctx), "delete_device_list")
         count = self.bind("device_list_get_count", UINT, PTR)(devices)
         name_for = self.bind("device_list_get_device_name", C.c_char_p, PTR, UINT)
-        serial_for = self.bind("device_list_get_device_serial_number", C.c_char_p, PTR, UINT)
+        uid_for = self.bind("device_list_get_device_uid", C.c_char_p, PTR, UINT)
         for i in range(count):
-            if serial_for(devices, i) == serial.encode("ascii"):
+            if uid_for(devices, i) == uid.encode("ascii"):
                 if name_for(devices, i) not in (b"Gemini 335Lg", b"Orbbec Gemini 335Lg"):
-                    raise RuntimeError("configured serial is not a Gemini 335Lg")
+                    raise RuntimeError(f"the camera on GMSL2 link {uid} is not a Gemini 335Lg")
                 return self.own(stack, self.bind("device_list_get_device", PTR, PTR, UINT)(
                     devices, i), "delete_device")
-        raise RuntimeError("configured Gemini 335Lg is not available")
+        raise RuntimeError(f"Gemini 335Lg is not available at GMSL2 link {uid}")
 
     def depth_profile(self, stack, device):
         sensor = self.own(stack, self.bind("device_get_sensor", PTR, PTR, ENUM)(
@@ -149,52 +147,38 @@ def depth_reader(sdk):
     return read
 
 
-def capture(directory, serial, stop, output):
-    """A child process owns the camera. It returns only data and status."""
-    logsafe.install(check_fd=False)
-    # If the parent must terminate capture, a full queue must not hang child teardown.
-    output.cancel_join_thread()
-    try:
-        directory = Path(directory)
-        sdk = SDK(directory)
-        sdk.bind("set_logger_severity", None, ENUM)(6)  # OB_LOG_SEVERITY_OFF
-        with ExitStack() as stack:
-            device = sdk.device(stack, directory, serial)
-            pipe = sdk.own(stack, sdk.bind("create_pipeline_with_device", PTR, PTR)(
-                device), "delete_pipeline")
-            config = sdk.own(stack, sdk.bind("create_config", PTR)(), "delete_config")
-            enable = sdk.bind("config_enable_stream_with_stream_profile", None, PTR, PTR)
-            profile = sdk.depth_profile(stack, device)
-            enable(config, profile)
-            geometry = get_intrinsic(sdk, profile)
-            read = depth_reader(sdk)
-            sdk.bind("pipeline_start_with_config", None, PTR, PTR)(pipe, config)
-            stack.callback(sdk.bind("pipeline_stop", None, PTR), pipe)
-            wait = sdk.bind("pipeline_wait_for_frameset", PTR, PTR, UINT)
-            previous = 0
+def capture(uid, stop, publish_frame):
+    """Own one SDK depth stream for the lifetime of its capture thread."""
+    sdk = SDK(SDK_DIR)
+    with ExitStack() as stack:
+        device = sdk.device(stack, SDK_DIR, uid)
+        pipe = sdk.own(stack, sdk.bind("create_pipeline_with_device", PTR, PTR)(
+            device), "delete_pipeline")
+        config = sdk.own(stack, sdk.bind("create_config", PTR)(), "delete_config")
+        enable = sdk.bind("config_enable_stream_with_stream_profile", None, PTR, PTR)
+        profile = sdk.depth_profile(stack, device)
+        enable(config, profile)
+        geometry = get_intrinsic(sdk, profile)
+        read = depth_reader(sdk)
+        if stop.is_set():
+            return
+        sdk.bind("pipeline_start_with_config", None, PTR, PTR)(pipe, config)
+        stack.callback(sdk.bind("pipeline_stop", None, PTR), pipe)
+        wait = sdk.bind("pipeline_wait_for_frameset", PTR, PTR, UINT)
+        previous = 0
+        deadline = time.monotonic() + 6
+        while not stop.is_set():
+            if time.monotonic() > deadline:
+                raise TimeoutError("no fresh depth frames")
+            with ExitStack() as frames:
+                frame_set = wait(pipe, 500)
+                if not frame_set:
+                    continue
+                sdk.own(frames, frame_set, "delete_frame")
+                captured = time.monotonic()
+                sample = read(frames, frame_set)
+            if sample is None or sample[0] <= previous:
+                continue
+            previous, data = sample
             deadline = time.monotonic() + 6
-            while not stop.is_set():
-                if time.monotonic() > deadline:
-                    raise RuntimeError("no fresh sensor frames")
-                with ExitStack() as frames:
-                    frame_set = wait(pipe, 500)
-                    if not frame_set:
-                        continue
-                    sdk.own(frames, frame_set, "delete_frame")
-                    captured = time.monotonic()
-                    sample = read(frames, frame_set)
-                    if sample is None or sample[0] <= previous:
-                        continue
-                    previous, data = sample
-                    deadline = time.monotonic() + 6
-                    try:
-                        output.put_nowait(("frame", captured, previous, data, geometry))
-                    except queue.Full:
-                        pass
-    except (OSError, RuntimeError, ValueError) as exc:
-        try:
-            output.put(("error", " ".join(str(exc).split())[:300]), timeout=.4)
-            # Give the queue feeder a moment to flush before exiting.
-            stop.wait(.1)
-        except queue.Full:
-            pass
+            publish_frame(captured, previous, data, geometry)

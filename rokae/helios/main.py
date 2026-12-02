@@ -30,7 +30,7 @@ def main():
     ros2 = SimpleNamespace(ctx_core=context, executor_core=executor)
     namespace = resolve_namespace(config)
     depth_node = Node("helios_orbbec_depth", context=context, start_parameter_services=False)
-    depth_card = create_depth_card(depth_node, namespace)
+    depth_card = create_depth_card(config, depth_node, namespace)
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2),
                HeliosCamera(config, namespace, ros2),

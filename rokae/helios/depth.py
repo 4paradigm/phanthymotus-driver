@@ -1,31 +1,28 @@
 """Loopback MCP bundle publishing Gemini camera depth streams."""
 
 from array import array
-import socket
+import re
 import threading
 import time
-from pathlib import Path
 
 from common.camera_info import build as camera_info
 from common.vendor_runtime import action_schema, tool
 
-from .depth_socket import SOCKET_TIMEOUT, read_depth_frame
-from .orbbec import DEPTH_FORMAT, DEPTH_FPS, HEIGHT, WIDTH
+from .orbbec import DEPTH_FORMAT, DEPTH_FPS, HEIGHT, WIDTH, capture
 
 
 DEPTH_HINT = "image/depth-zlib"
 DEPTH_MAX_FRAME_AGE = .2
-DEPTH_SOCKET_DIR = Path("/run/helios-depth")
 
 
 class _DepthStream:
     """One capture worker and its latest sample."""
 
-    def __init__(self, node, topic, frame_id, depth_socket, camera_id):
+    def __init__(self, node, topic, frame_id, uid, camera_id):
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import CompressedImage
 
-        self.depth_socket = Path(depth_socket)
+        self.uid = uid
         self.node, self.frame_id = node, frame_id
         self.topic = {"topic": topic, "format": DEPTH_HINT}
         self.camera_id = camera_id
@@ -37,12 +34,11 @@ class _DepthStream:
         self.received = self.device_stamp = self.intrinsics = None
         self.error = None
         self.count = 0
-        self.link = None
 
     def payload(self, active):
         with self.lock:
             age = None if not active or self.received is None else time.monotonic() - self.received
-            if not self.depth_socket.is_socket():
+            if not self.uid:
                 state = "unconfigured"
             elif not active or self.thread is None or self.stop_capture.is_set():
                 state = "idle"
@@ -61,11 +57,8 @@ class _DepthStream:
                     "width": WIDTH, "height": HEIGHT, "fps": DEPTH_FPS, "unit": "mm"}
 
     def start(self):
-        if not self.depth_socket.is_socket():
-            raise ValueError(
-                f"host depth socket is missing ({self.depth_socket.name}); "
-                "run the one-time setup in Helios DEPTH_INTERFACE.md"
-            )
+        if not self.uid:
+            raise ValueError("configure distinct head and chest GMSL2 links in depth_cameras")
         with self.lock:
             previous = self.thread if self.stop_capture.is_set() else None
         if previous is not None:
@@ -85,12 +78,6 @@ class _DepthStream:
         with self.lock:
             self.stop_capture.set()
             self.received = self.device_stamp = self.error = None
-            link = self.link
-        if link is not None:
-            try:
-                link.shutdown(socket.SHUT_RDWR)  # Wakes a blocked read at once.
-            except OSError:
-                pass
 
     def join(self):
         if self.thread:
@@ -111,32 +98,16 @@ class _DepthStream:
             msg.data = array("B", data)
             self.publisher.publish(msg)
 
-    def run_capture(self):
-        # The host process owns the camera; reading its socket needs no process here.
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as link:
-            with self.lock:
-                if self.stop_capture.is_set():
-                    return
-                self.link = link
-            try:
-                link.settimeout(SOCKET_TIMEOUT)
-                link.connect(str(self.depth_socket))
-                while not self.stop_capture.is_set():
-                    self.publish_frame(*read_depth_frame(link)[1:])
-            finally:
-                with self.lock:
-                    self.link = None
-
     def run(self):
         while not self.stop_capture.is_set():
             try:
-                self.run_capture()
+                capture(self.uid, self.stop_capture, self.publish_frame)
             except (OSError, RuntimeError, ValueError) as exc:
                 # OSError includes capture timeouts, so a stalled camera also retries.
                 with self.lock:
                     if self.stop_capture.is_set():
                         return
-                    self.error = str(exc)[:300]
+                    self.error = " ".join(str(exc).split())[:300]
                     self.received = self.device_stamp = None
                 self.stop_capture.wait(3)
 
@@ -203,24 +174,22 @@ class DepthSensorCard:
             stream.join()
 
     def dispatch(self, action, args):
-        instance_id = args.get("instance_id") or ""
-        if not isinstance(instance_id, str):
-            raise ValueError("invalid instance_id")
+        instance_id = args.get("instance_id", "")
+        if not isinstance(instance_id, str) or len(instance_id) > 128:
+            raise ValueError("instance_id must be a string of at most 128 characters")
+        if action in ("config", "start", "stop") and not instance_id:
+            raise ValueError("instance_id is required")
         with self.lifecycle_lock:
             if action == "info" and not instance_id:
-                # Older Core releases discover topics only through this probe.
-                # The instance tool schema still exposes just one output port.
+                # Core can discover the two fixed topics before any card is started.
                 return {"topic_out": [s.topic for s in self.streams.values()]}
-            # Start and stop without an instance target the legacy head source.
-            position = self.positions.get(instance_id, None if instance_id else "head")
+            position = self.positions.get(instance_id)
             if action == "stop":
                 previous = self.active_positions.pop(instance_id, None)
                 if previous is not None:
                     self.streams[previous].stop()
                 return {"state": "idle"}
             if action == "config":
-                if not instance_id:
-                    raise ValueError("instance_id is required to select a camera")
                 position = args.get("position")
                 if not isinstance(position, str) or position not in self.streams:
                     raise ValueError("position must be head or chest")
@@ -250,16 +219,22 @@ class DepthSensorCard:
             return {**result, "position": position, "camera_info": [geometry]}
 
 
-def create_depth_card(node, namespace):
+def create_depth_card(config, node, namespace):
+    cameras = config.get("depth_cameras")
+    head, chest = (cameras.get(side) if isinstance(cameras, dict) else None
+                   for side in ("head", "chest"))
+    if head == chest or not all(isinstance(uid, str) and re.fullmatch(r"gmsl2-[0-9]+", uid)
+                                for uid in (head, chest)):
+        head = chest = ""
     return DepthSensorCard(
         _DepthStream(
             node, f"/{namespace}/{DepthSensorCard.HEAD_TOPIC_PATH}",
             "helios_gemini_depth_optical_frame",
-            DEPTH_SOCKET_DIR / "head.sock", "rokae/helios-2.1/gemini335lg-depth",
+            head, "rokae/helios-2.1/gemini335lg-depth",
         ),
         _DepthStream(
             node, f"/{namespace}/{DepthSensorCard.CHEST_TOPIC_PATH}",
             "helios_gemini_chest_depth_optical_frame",
-            DEPTH_SOCKET_DIR / "chest.sock", "rokae/helios-2.1/gemini335lg-chest-depth",
+            chest, "rokae/helios-2.1/gemini335lg-chest-depth",
         ),
     )
