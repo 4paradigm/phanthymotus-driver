@@ -75,13 +75,10 @@ class Settings:
 def open_receiver(interface):
     import can
 
-    try:
-        return can.Bus(interface='socketcan', channel=interface, ignore_config=True,
-                       receive_own_messages=False, ignore_rx_error_frames=True,
-                       can_filters=[{'can_id': frame, 'can_mask': 0x7FF, 'extended': False}
-                                    for frame in FEEDBACK_IDS])
-    except can.CanError as exc:
-        raise OSError(str(exc)) from exc
+    return can.Bus(interface='socketcan', channel=interface, ignore_config=True,
+                   receive_own_messages=False, ignore_rx_error_frames=True,
+                   can_filters=[{'can_id': frame, 'can_mask': 0x7FF, 'extended': False}
+                                for frame in FEEDBACK_IDS])
 
 
 def decode_feedback(message, wall_time, monotonic_time, stale_s):
@@ -147,7 +144,8 @@ class Readiness:
             outside = any(abs(deviation(actual, target)) > tolerance
                           for actual, target in zip(values, arm.joints_deg[index:index + 2]))
         elif frame == GRIPPER:
-            outside = bool(values[1]) or abs(deviation(values[0], arm.gripper_mm)) > self.settings.gripper_tolerance_mm
+            width, fault = values
+            outside = fault or abs(deviation(width, arm.gripper_mm)) > self.settings.gripper_tolerance_mm
         else:
             outside = any(values)
         if outside:
@@ -199,7 +197,9 @@ class Readiness:
 
 class StartReadiness:
     def __init__(self, config, namespace, ros2):
-        base = f'/{namespace.strip("/")}/{NAME}'
+        namespace = namespace.strip('/')
+        base = f'/{namespace}/{NAME}'
+        self.node_name = f'{NAME}_{namespace.split("/", 1)[0]}'
         self.topics = [{'topic': base, 'format': 'data/json'},
                        {'topic': f'{base}/dashboard', 'format': 'image/jpeg'}]
         self.ros2 = ros2
@@ -234,7 +234,7 @@ class StartReadiness:
     def start(self):
         with self.lifecycle_lock:
             if not self.enabled or self.node is not None:
-                return
+                return {'state': 'running' if self.node is not None else 'idle'}
             if self.configuration_error:
                 raise ValueError(self.configuration_error)
             if self.ros2.executor_core is None:
@@ -244,8 +244,7 @@ class StartReadiness:
 
             self.monitor = Readiness(self.monitor.settings)
             self.stopped.clear()
-            node = self.ros2.rclpy.create_node(
-                f'{NAME}_{self.topics[0]["topic"].split("/")[1]}', context=self.ros2.ctx_core)
+            node = self.ros2.rclpy.create_node(self.node_name, context=self.ros2.ctx_core)
             try:
                 state = node.create_publisher(String, self.topics[0]['topic'], 10)
                 image = node.create_publisher(CompressedImage, self.topics[1]['topic'], 1)
@@ -265,18 +264,19 @@ class StartReadiness:
             except Exception:
                 self.stop()
                 raise
+            return {'state': 'running'}
 
     def stop(self):
         with self.lifecycle_lock:
-            if self.node is None:
-                return
-            self.stopped.set()
-            for worker in self.workers:
-                worker.join()
-            self.workers.clear()
-            node, self.node = self.node, None
-            self.ros2.executor_core.remove_node(node)
-            node.destroy_node()
+            if self.node is not None:
+                self.stopped.set()
+                for worker in self.workers:
+                    worker.join()
+                self.workers.clear()
+                node, self.node = self.node, None
+                self.ros2.executor_core.remove_node(node)
+                node.destroy_node()
+            return {'state': 'idle'}
 
     def _receive(self, side, interface):
         from can import CanError
@@ -344,12 +344,9 @@ class StartReadiness:
 
     def dispatch(self, action, args):
         if action == 'start':
-            with self.lifecycle_lock:
-                self.start()
-                return {'state': 'running' if self.node is not None else 'idle'}
+            return self.start()
         if action == 'stop':
-            self.stop()
-            return {'state': 'idle'}
+            return self.stop()
         if action == 'check':
             profile = args.get('profile')
             if not isinstance(profile, str) or not profile:
