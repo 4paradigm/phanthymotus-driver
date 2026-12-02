@@ -1,0 +1,491 @@
+import asyncio
+import math
+import ssl
+import threading
+import time
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from common.vendor_runtime import DriverBundle
+from rokae.helios import head
+from rokae.helios.head import HeliosHead, InexHeadSession
+
+
+@pytest.mark.parametrize(
+    ("action", "waypoints"),
+    [
+        ("nod", [((0, 12), 0), ((0, 0), 0)] * 2),
+        ("shake", [((-25, 0), 0), ((25, 0), 0)] * 2 + [((0, 0), 0)]),
+        ("scan", [((25, 0), 1.0), ((0, 0), 0), ((-25, 0), 1.0), ((0, 0), 0)] * 2),
+        ("reset", [((0, 0), 0)]),
+    ],
+)
+def test_head_gesture_defaults(monkeypatch, action, waypoints):
+    driver = HeliosHead({"head_control_url": "ws://inex.invalid/ws"})
+    execute = AsyncMock()
+    monkeypatch.setattr(driver, "execute", execute)
+    complete = capture_completion(monkeypatch)
+    bundle = DriverBundle([driver])
+
+    result = bundle.dispatch("head_gesture", {"action": action, "confirm_motion": True})
+
+    assert result["state"] == "running"
+    assert result["speed_deg_s"] == 25
+    action_id, status, receipt = complete()
+    assert (action_id, status) == (result["action_id"], "completed")
+    assert receipt["targets_deg"] == [pose for pose, _ in waypoints]
+    assert receipt["speed_deg_s"] == 25
+    execute.assert_awaited_once()
+    assert execute.await_args.args[:2] == (waypoints, 25)
+
+
+def test_head_gesture_schema_requires_confirmation_only_for_motion():
+    schema = HeliosHead({}).get_tool()["inputSchema"]
+    motion_actions = ["nod", "shake", "scan", "reset"]
+    assert schema["x-is-dangerous"] is True
+    confirmation = schema["properties"]["confirm_motion"]
+    assert confirmation["type"] == "boolean" and confirmation["const"] is True
+    assert schema["required"] == ["action"]
+    assert schema["allOf"] == [{
+        "if": {"properties": {"action": {"enum": motion_actions}}},
+        "then": {"required": ["confirm_motion"]},
+    }]
+    for action in motion_actions:
+        action_schema = schema["x-action-params"][action]
+        assert "confirm_motion" in action_schema["params"]
+        assert action_schema["required"] == ["confirm_motion"]
+    assert schema["x-action-params"]["cancel"]["params"] == []
+
+
+@pytest.mark.parametrize(("action", "parameter", "value", "accepted"), [
+    ("nod", "nod_amplitude", 40, True),
+    ("nod", "nod_amplitude", 40.01, False),
+    ("nod", "nod_amplitude", 0.5, False),
+    ("shake", "shake_amplitude", 90, True),
+    ("shake", "shake_amplitude", 90.01, False),
+    ("scan", "scan_amplitude", 90, True),
+    ("scan", "scan_amplitude", 90.01, False),
+    ("reset", "speed", 0.25, True),
+    ("reset", "speed", 0.24, False),
+    ("reset", "speed", 25, True),
+    ("reset", "speed", 30, False),
+    ("reset", "speed", None, False),
+])
+def test_head_gesture_parameter_ranges(monkeypatch, action, parameter, value, accepted):
+    driver = HeliosHead({})
+    worker = Mock()
+    monkeypatch.setattr(head.threading, "Thread", worker)
+
+    result = driver.dispatch(action, {"confirm_motion": True, parameter: value})
+
+    if accepted:
+        assert result["state"] == "running"
+        worker.return_value.start.assert_called_once()
+    else:
+        assert parameter in result["error"]
+        worker.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["nod", "shake", "scan", "reset"])
+@pytest.mark.parametrize("args", [{}, {"confirm_motion": False},
+                                  {"confirm_motion": "true"}, {"confirm_motion": 1}])
+def test_head_gesture_rejects_unconfirmed_motion_before_creating_worker(monkeypatch, action, args):
+    bundle = DriverBundle([HeliosHead({"head_control_url": "ws://inex.invalid/ws"})])
+    worker = Mock()
+    monkeypatch.setattr(head.threading, "Thread", worker)
+
+    result = bundle.dispatch("head_gesture", {"action": action, **args})
+
+    assert "confirm_motion=true" in result["error"]
+    assert "action_id" not in result
+    worker.assert_not_called()
+
+
+def test_head_gesture_defaults_to_local_control_and_honors_saved_disable(monkeypatch):
+    monkeypatch.delenv("HELIOS_HEAD_CONTROL_URL", raising=False)
+    driver = HeliosHead({})
+    # Core strips sensitive config values when exporting a solution.
+    field = driver.get_tool()["configSchema"]["properties"]["head_control"]
+    assert not field.get("x-sensitive")
+    assert field["default"] == "enabled"
+    bundle = DriverBundle([driver])
+    worker = Mock()
+    monkeypatch.setattr(head.threading, "Thread", worker)
+
+    def call(action, **args):
+        return bundle.dispatch("head_gesture", {"action": action, **args})
+
+    assert call("start", head_control="disabled") == {
+        "state": "ready", "motion_enabled": True,
+    }
+    assert "error" in call("config", head_control=True)
+    worker.assert_not_called()
+    assert "confirm_motion=true" in call("nod")["error"]
+    assert call("nod", confirm_motion=True)["state"] == "running"
+    worker.return_value.start.assert_called_once()
+
+    assert call("config", head_control="disabled") == {
+        "state": "configured", "motion_enabled": False,
+    }
+    assert driver.cancelled.is_set()
+    assert "启用 iNex" in call("nod", confirm_motion=True)["error"]
+    assert call("cancel") == {"state": "cancel_requested"}
+    assert call("stop") == {"state": "idle"}
+
+
+def test_head_gesture_never_acquires_control_from_another_operator(monkeypatch):
+    session = InexHeadSession(None, threading.Event())
+    rpc = AsyncMock(return_value={"held": True, "owner_name": "operator"})
+    monkeypatch.setattr(session, "rpc", rpc)
+
+    with pytest.raises(RuntimeError, match="operator"):
+        asyncio.run(session.acquire_control())
+
+    rpc.assert_awaited_once_with("session/status", {}, timeout=2)
+
+
+def capture_completion(monkeypatch):
+    complete = threading.Event()
+    sent = []
+
+    async def record(*args):
+        sent.append(args)
+        complete.set()
+
+    def receipt():
+        assert complete.wait(2), "driver did not report completion"
+        assert len(sent) == 1
+        return sent[0]
+
+    monkeypatch.setattr(head, "notify_completion", record)
+    return receipt
+
+
+def feedback():
+    return {
+        "joint/state": {"pos": {key: [0.0] * count for key, (_, count) in head.GROUPS.items()}},
+        "robot/system_status": {"powered_mask": 8, "profile": 1, "state": 1},
+        "safety/estop_status": {"estop_active": False},
+        "plan/status": {"global_active": 0, **{
+            group: {"planner_state": 0} for group in ("body", "left_arm", "right_arm")
+        }},
+    }
+
+
+@pytest.mark.parametrize("condition, message", [
+    ("missing", "Missing or stale"),
+    ("stale", "Missing or stale"),
+    ("estop", "Emergency stop"),
+    ("unpowered", "not powered"),
+    ("wrong_profile", "关节位置控制"),
+    ("busy", "planner is busy"),
+])
+def test_head_rejects_unsafe_feedback_before_sending_motion(condition, message, monkeypatch):
+    session = InexHeadSession(None, threading.Event())
+    rpc = AsyncMock()
+    monkeypatch.setattr(session, "rpc", rpc)
+    now = time.monotonic()
+    session.state = {topic: (now, value) for topic, value in feedback().items()}
+    if condition == "missing":
+        del session.state["joint/state"]
+    elif condition == "stale":
+        _, value = session.state["joint/state"]
+        session.state["joint/state"] = (now - 2, value)
+    elif condition == "estop":
+        session.state["safety/estop_status"][1]["estop_active"] = True
+    elif condition == "unpowered":
+        session.state["robot/system_status"][1]["powered_mask"] = 0
+    elif condition == "wrong_profile":
+        session.state["robot/system_status"][1]["profile"] = 2
+    else:
+        session.state["plan/status"][1]["global_active"] = 1
+
+    with pytest.raises(RuntimeError, match=message):
+        asyncio.run(session.move([0, 5], 0.4))
+    rpc.assert_not_awaited()
+
+
+@pytest.mark.parametrize("group", ["head", "waist", "left_arm", "right_arm"])
+def test_head_rejects_boolean_position_feedback_before_sending_motion(group, monkeypatch):
+    session = InexHeadSession(None, threading.Event())
+    rpc = AsyncMock()
+    monkeypatch.setattr(session, "rpc", rpc)
+    readings = feedback()
+    readings["joint/state"]["pos"][group][0] = True
+    now = time.monotonic()
+    session.state = {topic: (now, value) for topic, value in readings.items()}
+
+    with pytest.raises(RuntimeError, match="Invalid iNex joint feedback"):
+        asyncio.run(session.move([0, 5], 0.4))
+
+    rpc.assert_not_awaited()
+
+
+def test_head_rejects_boolean_position_received_with_heartbeat(monkeypatch):
+    session = InexHeadSession(None, threading.Event())
+    readings = feedback()
+    now = time.monotonic()
+    session.state = {topic: (now, value) for topic, value in readings.items()}
+
+    async def receive_heartbeat(*_):
+        readings["joint/state"]["pos"]["waist"][0] = True
+
+    rpc = AsyncMock(side_effect=receive_heartbeat)
+    monkeypatch.setattr(session, "rpc", rpc)
+    with pytest.raises(RuntimeError, match="Invalid iNex joint feedback"):
+        asyncio.run(session.move([0, 5], 0.4))
+
+    rpc.assert_awaited_once_with("session/heartbeat", {"hold": True})
+    assert not session.motion_requested
+
+
+@pytest.mark.parametrize(("topic", "field", "value", "message"), [
+    ("robot/system_status", "profile", True, "关节位置控制"),
+    ("robot/system_status", "state", True, "未就绪"),
+    ("plan/status", "global_active", False, "Unknown planner activity"),
+    ("plan/status", "left_arm", {"planner_state": False}, "Unknown or failed planner state"),
+    ("plan/status", "head", {"planner_state": False}, "Unknown or failed planner state"),
+    ("safety/estop_status", "estop_active", 0.0, "Emergency stop"),
+])
+def test_head_rejects_malformed_status_before_sending_motion(topic, field, value, message, monkeypatch):
+    session = InexHeadSession(None, threading.Event())
+    rpc = AsyncMock()
+    monkeypatch.setattr(session, "rpc", rpc)
+    readings = feedback()
+    readings[topic][field] = value
+    now = time.monotonic()
+    session.state = {name: (now, status) for name, status in readings.items()}
+
+    with pytest.raises(RuntimeError, match=message):
+        asyncio.run(session.move([0, 5], 0.4))
+
+    rpc.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("interrupt", "power_case"), [
+    (None, "already_powered"),
+    ("stop", "already_powered"),
+    ("on_interrupt_motion", "already_powered"),
+    ("on_interrupt_all", "already_powered"),
+    (None, "unpowered"),
+    (None, "rejected"),
+    (None, "estop_on_power"),
+    (None, "outside_limits"),
+    (None, "boolean_position"),
+])
+@pytest.mark.parametrize("final_heartbeat_error", [None, "timeout", "rpc_error"])
+def test_head_socket_execution_reports_terminal_state_and_releases(
+    monkeypatch, interrupt, power_case, final_heartbeat_error,
+):
+    monkeypatch.delenv("HELIOS_HEAD_CONTROL_URL", raising=False)
+    driver = HeliosHead({})
+    complete = capture_completion(monkeypatch)
+    motions = []
+    sent = []
+    readings = feedback()
+    if power_case != "already_powered":
+        # A different servo group is already on. Automatic power must target the head only.
+        readings["robot/system_status"].update(powered_mask=1, state=0)
+    if power_case == "boolean_position":
+        readings["joint/state"]["pos"]["left_arm"][0] = True
+    power_confirmed = False
+
+    class Socket:
+        def __init__(self):
+            self.pending = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def send_json(self, message):
+            method = message["method"]
+            params = message["params"]
+            sent.append(method)
+            if method == "subscribe":
+                self.pending.extend({"method": topic, "params": readings[topic]} for topic in params)
+                return
+
+            result = {}
+            if method == "session/status":
+                result = {"held": False}
+            elif method == "session/acquire":
+                assert params["force"] is False
+                result = {"mine": True}
+            elif method == "robot/get_soft_limits":
+                assert params == {"part": 3}
+                upper_pitch = 8 if power_case == "outside_limits" else 40
+                result = {"status": 0, "n": 2, "q_min_deg": [-90, -30],
+                          "q_max_deg": [90, upper_pitch]}
+            elif method == "robot/power_on":
+                assert params == {"group": 4}
+                assert power_case in {"unpowered", "rejected", "estop_on_power"}
+                result = {"code": 7001 if power_case == "rejected" else 0}
+                self.pending.append({"id": message["id"], "result": result})
+                if power_case == "unpowered":
+                    self.pending.append({"method": "robot/system_status",
+                                         "params": {"powered_mask": 9, "profile": 1, "state": 1}})
+                elif power_case == "estop_on_power":
+                    self.pending.insert(0, {"method": "safety/estop_status",
+                                            "params": {"estop_active": True}})
+                return
+            elif method == "session/heartbeat" and params == {"hold": False}:
+                if final_heartbeat_error == "timeout":
+                    self.pending.append(asyncio.TimeoutError())
+                    return
+                if final_heartbeat_error == "rpc_error":
+                    self.pending.append({"id": message["id"], "error": {"code": -32000}})
+                    return
+            elif method == "robot/start_movetojoint":
+                assert params["part"] == 3
+                assert power_case == "already_powered" or power_confirmed
+                motions.append(params["head"])
+                result = {"motion_active": 1}
+                if interrupt:
+                    schema = driver.get_tool()["inputSchema"]
+                    assert "nod" in schema["x-completion"]["actions"]
+                    if interrupt == "stop":
+                        assert driver.dispatch("stop", {}) == {"state": "idle"}
+                    else:
+                        # Core dispatches the system hook directly while the motion is pending.
+                        binding = schema["x-hooks"][interrupt]
+                        assert binding == {"action": "cancel"}
+                        assert driver.dispatch(binding["action"], {}) == {
+                            "state": "cancel_requested",
+                        }
+                else:
+                    reading = readings["joint/state"]
+                    reading["pos"]["head"] = list(map(math.radians, params["head"]))
+                    self.pending.append({"method": "joint/state", "params": reading})
+            self.pending.append({"id": message["id"], "result": result})
+
+        async def receive_json(self, timeout):
+            nonlocal power_confirmed
+            response = self.pending.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            if response.get("method") == "robot/system_status" and response["params"]["powered_mask"] == 9:
+                power_confirmed = True
+            return response
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def ws_connect(self, url):
+            assert url == "ws://127.0.0.1:8888/ws"
+            return Socket()
+
+    monkeypatch.setattr(head.aiohttp, "ClientSession", Client)
+    result = driver.dispatch("nod", {"cycles": 1, "confirm_motion": True})
+    action_id, status, receipt = complete()
+    assert result["state"] == "running"
+    assert action_id == result["action_id"]
+    failure = {"rejected": "上电失败", "estop_on_power": "Emergency stop",
+               "outside_limits": "超出 iNex 允许范围",
+               "boolean_position": "Invalid iNex joint feedback"}.get(power_case)
+    assert status == ("error" if failure else "cancelled" if interrupt else "completed") == receipt["state"]
+    if failure:
+        assert failure in receipt["error"]
+        assert not motions
+    else:
+        assert motions == ([[0, 12]] if interrupt else [[0, 12], [0, 0]])
+    assert sent.count("robot/power_on") == (power_case in {"unpowered", "rejected", "estop_on_power"})
+    assert ("robot/stop_motion" in sent) is bool(interrupt)
+    assert sent[-2:] == ["session/heartbeat", "session/release"]
+
+
+@pytest.mark.parametrize("host,ca_file,tls_mode,check_hostname", [
+    ("127.0.0.1", None, ssl.CERT_NONE, False),
+    ("localhost", "core-ca.pem", ssl.CERT_REQUIRED, False),
+    ("core.example", None, ssl.CERT_REQUIRED, True),
+    ("core.example", "core-ca.pem", ssl.CERT_REQUIRED, True),
+])
+def test_completion_retries_until_core_acknowledges_the_same_action(
+    monkeypatch, host, ca_file, tls_mode, check_hostname,
+):
+    monkeypatch.setenv("AGENT_CORE_URL", f"https://{host}:15678/")
+    if ca_file:
+        monkeypatch.setenv("AGENT_CORE_CA_CERT", ca_file)
+    else:
+        monkeypatch.delenv("AGENT_CORE_CA_CERT", raising=False)
+    context = ssl.create_default_context()
+    contexts = []
+
+    def make_context(cafile):
+        contexts.append(cafile)
+        return context
+
+    monkeypatch.setattr(head.ssl, "create_default_context", make_context)
+    monkeypatch.setattr(head.asyncio, "sleep", AsyncMock())
+    captured = []
+    replies = iter([
+        (503, {}), (200, {"ok": True, "action_id": "another"}),
+        (200, {"ok": True, "action_id": "head_gesture_test"}),
+    ])
+
+    class Response:
+        def __init__(self):
+            self.status, self.body = next(replies)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def json(self):
+            return self.body
+
+    class Client:
+        def __init__(self, timeout):
+            assert timeout.total == 3
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        def post(self, url, **kwargs):
+            captured.append((url, kwargs))
+            return Response()
+
+    monkeypatch.setattr(head.aiohttp, "ClientSession", Client)
+    asyncio.run(head.notify_completion("head_gesture_test", "error", {"error": "Head is not powered"}))
+
+    assert len(captured) == 3
+    assert contexts == [ca_file]
+    expected = {
+        "action_id": "head_gesture_test", "status": "error",
+        "result": {"error": "Head is not powered"}, "tool": "head_gesture",
+    }
+    for url, options in captured:
+        assert url == f"https://{host}:15678/api/acp/complete"
+        assert options["ssl"].verify_mode == tls_mode
+        assert options["ssl"].check_hostname is check_hostname
+        assert options["allow_redirects"] is False
+        assert {key: value for key, value in options["json"].items() if key != "ts"} == expected
+
+
+def test_missing_completion_acknowledgement_blocks_next_motion(monkeypatch, capsys):
+    driver = HeliosHead({"head_control_url": "ws://inex.invalid/ws"})
+    execute = AsyncMock()
+    notify = AsyncMock(side_effect=RuntimeError("Agent Core did not acknowledge the action ID"))
+    monkeypatch.setattr(driver, "execute", execute)
+    monkeypatch.setattr(head, "notify_completion", notify)
+    cancelled = threading.Event()
+    driver.run_action("head_gesture_test", [], 25, {}, cancelled)
+    notify.assert_awaited_once_with("head_gesture_test", "completed", {"state": "completed"})
+    log = capsys.readouterr().out
+    assert "failed for head_gesture_test" in log and "did not acknowledge" in log
+
+    assert "回执未获 Core 确认" in driver.dispatch("nod", {"confirm_motion": True})["error"]
+    assert driver.dispatch("stop", {}) == {"state": "idle"}
+    execute.assert_awaited_once()
