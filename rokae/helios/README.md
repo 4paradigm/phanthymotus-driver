@@ -72,9 +72,9 @@
 
 ### 头部动作
 
-在 Helios 本机运行 Bot 的 Try it 命令后，打开 Motus 左侧 `head_gesture` 的配置，选择「启用 iNex 头部控制」并保存。卡片使用本机 iNex WebSocket `ws://127.0.0.1:8888/ws`。部署时也可显式设置 `HELIOS_HEAD_CONTROL_URL`，直接运行 Driver 时可设置 `config.yaml` 的 `head_control_url`。在卡片配置中选择「关闭」会禁止新的头部动作并请求取消正在执行的动作。
+将 `head_gesture` 拖到画布，选择动作并确认后执行。卡片默认使用本机 iNex WebSocket `ws://127.0.0.1:8888/ws`。部署时也可显式设置 `HELIOS_HEAD_CONTROL_URL`，直接运行 Driver 时可设置 `config.yaml` 的 `head_control_url`。在卡片配置中选择「关闭」会禁止新的头部动作并请求取消正在执行的动作。
 
-卡片通过 iNex 会话申请控制权，并依据急停、头部上电、规划状态和关节反馈判断能否执行及是否到位。
+执行时，卡片申请空闲的 iNex 控制权，检查急停、位置控制模式、规划器状态及软限位。动作需要移动且头部未上电时，卡片通过 iNex 只给头部上电，等待上电反馈后开始动作。动作结束时释放控制权，头部保持上电。控制权由其他会话持有时，先由当前操作员释放。
 
 | 动作 | 默认参数 |
 |---|---|
@@ -84,7 +84,7 @@
 | `reset` | 回到中位 |
 | `cancel` | 取消正在执行的动作 |
 
-执行 `nod`、`shake`、`scan` 或 `reset` 前，请确认头部周围安全，并在画布的 `CONFIRM_MOTION` 字段输入 `true`。通过 MCP 调用时传入布尔值 `confirm_motion: true`。`cancel` 可直接执行。
+执行 `nod`、`shake`、`scan` 或 `reset` 前，请确认头部周围安全并允许上电，在画布的 `CONFIRM_MOTION` 字段输入 `true`。通过 MCP 调用时传入布尔值 `confirm_motion: true`。`cancel` 可直接执行。
 
 `speed` 的单位是度/秒，默认请求 30。驱动使用 iNex 配置的 25 度/秒位置控制上限，画布回执会显示请求值和实际下发的速度上限。头部动作启动后返回 `action_id`，结束时向 Core 回报完成、失败或取消。完整执行后头部回到中位。
 

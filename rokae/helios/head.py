@@ -18,6 +18,12 @@ TOPICS = ("joint/state", "robot/system_status", "safety/estop_status", "plan/sta
 GROUPS = {"waist": ("body", 4), "head": ("head", 2),
           "left_arm": ("left_arm", 7), "right_arm": ("right_arm", 7)}
 HEAD_TARGET_TOLERANCE_DEG = 0.5
+# iNex HMI distinguishes the head servo group from the motion partition and power bit.
+HEAD_SERVO_GROUP = 4
+HEAD_MOTION_PART = 3
+HEAD_POWER_MASK = 1 << 3
+JOINT_POSITION_PROFILE = 1
+CONTROLLER_IDLE, CONTROLLER_READY, CONTROLLER_RUNNING = 0, 1, 2
 # head_joint_max_vel_deg_s in the Helios-2.1 iNex motion configuration.
 HEAD_PTP_MAX_SPEED_DEG_S = 25.0
 DEFAULT_SPEED_DEG_S = 30
@@ -94,14 +100,25 @@ class InexHeadSession:
             self.state[message["method"]] = (time.monotonic(), message["params"])
         return message
 
-    async def rpc(self, method, params, timeout=0.45):
+    async def rpc(self, method, params, timeout=0.45, *, check_feedback=None):
         self.serial += 1
         request_id = self.serial
         await self.socket.send_json({"jsonrpc": "2.0", "id": request_id,
                                      "method": method, "params": params})
         deadline = time.monotonic() + timeout
         while True:
-            response = await self.receive(max(0.001, deadline - time.monotonic()))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"iNex timeout during {method}")
+            try:
+                response = await self.receive(min(remaining, 0.2) if check_feedback else remaining)
+            except asyncio.TimeoutError:
+                if check_feedback is None:
+                    raise
+                check_feedback()
+                continue
+            if check_feedback is not None:
+                check_feedback()
             if response.get("id") == request_id:
                 if "error" in response:
                     error = response["error"]
@@ -109,8 +126,6 @@ class InexHeadSession:
                     suffix = f" (code {code})" if type(code) is int else ""
                     raise InexRpcError(f"iNex rejected {method}{suffix}")
                 return response.get("result")
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"iNex timeout during {method}")
 
     async def require_available_control(self):
         status = await self.rpc("session/status", {}, timeout=2)
@@ -137,7 +152,7 @@ class InexHeadSession:
             await self.require_available_control()
             raise RuntimeError("iNex 未确认授予控制权")
 
-    def check(self):
+    def check(self, *, require_power=True):
         if self.cancelled.is_set():
             raise HeadMotionCancelled("Head action cancelled")
         if any(topic not in self.state or time.monotonic() - self.state[topic][0] > 1
@@ -145,9 +160,18 @@ class InexHeadSession:
             raise RuntimeError("Missing or stale iNex feedback")
         if self.state[TOPICS[2]][1].get("estop_active") not in (0, False):
             raise RuntimeError("Emergency stop active or unknown")
-        power = self.state[TOPICS[1]][1].get("powered_mask")
-        if not isinstance(power, int) or not power & 8:
+        system = self.state[TOPICS[1]][1]
+        power = system.get("powered_mask")
+        if type(power) is not int or power < 0:
+            raise RuntimeError("Invalid iNex power feedback")
+        if require_power and not power & HEAD_POWER_MASK:
             raise RuntimeError("Head is not powered")
+        if system.get("profile") != JOINT_POSITION_PROFILE:
+            raise RuntimeError("iNex 当前未处于关节位置控制模式")
+        allowed_states = ((CONTROLLER_READY, CONTROLLER_RUNNING) if require_power
+                          else (CONTROLLER_IDLE, CONTROLLER_READY, CONTROLLER_RUNNING))
+        if system.get("state") not in allowed_states:
+            raise RuntimeError("iNex 控制器当前未就绪")
         plan = self.state[TOPICS[3]][1]
         states = [plan.get(group, {}).get("planner_state")
                   for group in ("body", "left_arm", "right_arm")]
@@ -160,6 +184,52 @@ class InexHeadSession:
         if active not in (0, 1):
             raise RuntimeError("Unknown planner activity")
         return bool(active or any(state in (1, 2) for state in states))
+
+    async def head_limits(self):
+        reply = await self.rpc("robot/get_soft_limits", {"part": HEAD_MOTION_PART}, timeout=2)
+        if not isinstance(reply, dict) or reply.get("status") != 0 or reply.get("n") != 2:
+            raise RuntimeError("iNex 未返回有效的头部软限位")
+        lower, upper = reply.get("q_min_deg"), reply.get("q_max_deg")
+        if (not isinstance(lower, list) or not isinstance(upper, list)
+                or len(lower) != 2 or len(upper) != 2
+                or not all(type(value) in (int, float) and math.isfinite(value)
+                           for value in (*lower, *upper))
+                or any(low >= high for low, high in zip(lower, upper))):
+            raise RuntimeError("iNex 返回的头部软限位无效")
+        return tuple(zip(lower, upper))
+
+    async def ensure_head_power(self, deadline):
+        def check_idle():
+            if self.check(require_power=False):
+                raise RuntimeError("iNex planner is busy")
+            if self.state[TOPICS[1]][1]["state"] not in (CONTROLLER_IDLE, CONTROLLER_READY):
+                raise RuntimeError("iNex 控制器当前未就绪")
+
+        check_idle()
+        if self.state[TOPICS[1]][1]["powered_mask"] & HEAD_POWER_MASK:
+            return
+        requested_at = time.monotonic()
+        deadline = min(deadline, requested_at + 30)
+        if deadline <= requested_at:
+            raise TimeoutError("剩余时间不足，无法为头部上电")
+        # The factory HMI uses group 4 for the head; group 0 powers the entire robot.
+        reply = await self.rpc("robot/power_on", {"group": HEAD_SERVO_GROUP},
+                               timeout=deadline - requested_at, check_feedback=check_idle)
+        if not isinstance(reply, dict) or type(reply.get("code")) is not int or reply["code"] != 0:
+            code = reply.get("code") if isinstance(reply, dict) else None
+            suffix = f"（iNex code {code}）" if type(code) is int else ""
+            raise RuntimeError(f"iNex 头部上电失败{suffix}")
+        while time.monotonic() < deadline:
+            check_idle()
+            stamp, status = self.state[TOPICS[1]]
+            if (stamp >= requested_at and status["powered_mask"] & HEAD_POWER_MASK
+                    and status["state"] == CONTROLLER_READY):
+                return
+            try:
+                await self.receive(min(0.15, max(0.001, deadline - time.monotonic())))
+            except asyncio.TimeoutError:
+                pass
+        raise TimeoutError("未收到 iNex 头部上电确认")
 
     def positions(self):
         raw = self.state[TOPICS[0]][1]["pos"]
@@ -185,7 +255,7 @@ class InexHeadSession:
             raise RuntimeError("iNex planner became busy")
         self.motion_requested = True
         reply = await self.rpc("robot/start_movetojoint",
-                               dict(positions, part=3, speed_scale=speed))
+                               dict(positions, part=HEAD_MOTION_PART, speed_scale=speed))
         if not isinstance(reply, dict) or reply.get("motion_active") != 1:
             raise RuntimeError("iNex did not start head motion")
         wait_seconds = max(8.0, 4.0 + 2 * travel_deg / (speed * HEAD_PTP_MAX_SPEED_DEG_S))
@@ -226,7 +296,7 @@ class HeliosHead:
     def __init__(self, config):
         configured_url = os.environ.get("HELIOS_HEAD_CONTROL_URL") or config.get("head_control_url")
         self.url = configured_url or LOCAL_HEAD_CONTROL_URL
-        self.motion_enabled = bool(configured_url)
+        self.motion_enabled = True
         self.lock = threading.Lock()
         self.cancelled = None
         self.completion_failed = False
@@ -251,6 +321,7 @@ class HeliosHead:
                     "head_control": {
                         "type": "string", "scope": "shared", "x-sensitive": True,
                         "title": "头部控制",
+                        "default": "enabled",
                         "oneOf": [{"const": "disabled", "title": "关闭"},
                                   {"const": "enabled", "title": "启用 iNex 头部控制"}],
                     },
@@ -262,7 +333,7 @@ class HeliosHead:
                 "properties": {
                     "action": {"type": "string", "enum": [*motion_actions, "cancel"], "default": "nod"},
                     "confirm_motion": {"type": "boolean", "const": True,
-                                       "description": "确认头部周围安全后填写 true"},
+                                       "description": "确认头部周围安全，允许头部上电和运动后填写 true"},
                     "cycles": {"type": "integer", "minimum": 1, "maximum": 5, "default": 2,
                                "description": "动作次数"},
                     "speed": {"type": "number", "minimum": 5, "maximum": DEFAULT_SPEED_DEG_S,
@@ -421,20 +492,34 @@ class HeliosHead:
                         if remaining <= 0:
                             raise TimeoutError("Missing initial iNex feedback")
                         await session.receive(remaining)
+                    if session.check(require_power=False):
+                        raise RuntimeError("iNex planner is busy")
+                    soft_limits = await session.head_limits()
                     # Never start this limited-range interface from a distant pose.
                     current = session.positions()["head"]
                     limits = (MAX_YAW_AMPLITUDE_DEG, MAX_PITCH_AMPLITUDE_DEG)
-                    if any(abs(value) > limit + HEAD_TARGET_TOLERANCE_DEG
-                           for value, limit in zip(current, limits)):
+                    bounds = tuple((max(low, -limit), min(high, limit))
+                                   for (low, high), limit in zip(soft_limits, limits))
+                    if any(not low - HEAD_TARGET_TOLERANCE_DEG <= value <= high + HEAD_TARGET_TOLERANCE_DEG
+                           for value, (low, high) in zip(current, bounds)):
                         raise RuntimeError("Current head pose is outside the allowed start range")
                     planned_seconds = 0.0
+                    needs_motion = False
                     for target, hold in waypoints:
+                        if any(not low <= value <= high for value, (low, high) in zip(target, bounds)):
+                            raise ValueError(f"头部目标 {target} 超出 iNex 允许范围")
                         distance = max(abs(a - b) for a, b in zip(current, target))
+                        needs_motion |= distance > HEAD_TARGET_TOLERANCE_DEG
                         planned_seconds += distance / speed_deg_s + 0.8 + hold
                         current = target
+                    if not needs_motion:
+                        return
+                    if planned_seconds > sequence_deadline - time.monotonic():
+                        raise ValueError("预计动作时间过长，请减少次数、幅度或停留时间")
+                    await session.ensure_head_power(sequence_deadline - planned_seconds)
                     remaining = sequence_deadline - time.monotonic()
                     if planned_seconds > remaining:
-                        raise ValueError("预计动作时间过长，请减少次数、幅度或停留时间")
+                        raise ValueError("等待头部上电后剩余时间不足，请缩短动作")
                     speed_scale = speed_deg_s / HEAD_PTP_MAX_SPEED_DEG_S
 
                     async def run_waypoints():

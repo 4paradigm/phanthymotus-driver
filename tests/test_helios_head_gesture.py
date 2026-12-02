@@ -73,7 +73,7 @@ def test_head_gesture_rejects_unconfirmed_motion_before_creating_worker(monkeypa
     worker.assert_not_called()
 
 
-def test_head_gesture_local_control_requires_saved_opt_in(monkeypatch):
+def test_head_gesture_defaults_to_local_control_and_honors_saved_disable(monkeypatch):
     monkeypatch.delenv("HELIOS_HEAD_CONTROL_URL", raising=False)
     driver = HeliosHead({})
     bundle = DriverBundle([driver])
@@ -83,15 +83,11 @@ def test_head_gesture_local_control_requires_saved_opt_in(monkeypatch):
     def call(action, **args):
         return bundle.dispatch("head_gesture", {"action": action, **args})
 
-    assert call("start", head_control="enabled") == {
-        "state": "ready", "motion_enabled": False,
+    assert call("start", head_control="disabled") == {
+        "state": "ready", "motion_enabled": True,
     }
     assert "error" in call("config", head_control=True)
-    assert "启用 iNex" in call("nod", confirm_motion=True)["error"]
     worker.assert_not_called()
-    assert call("config", head_control="enabled") == {
-        "state": "configured", "motion_enabled": True,
-    }
     assert "confirm_motion=true" in call("nod")["error"]
     assert call("nod", confirm_motion=True)["state"] == "running"
     worker.return_value.start.assert_called_once()
@@ -136,7 +132,7 @@ def capture_completion(monkeypatch):
 def feedback():
     return {
         "joint/state": {"pos": {key: [0.0] * count for key, (_, count) in head.GROUPS.items()}},
-        "robot/system_status": {"powered_mask": 8},
+        "robot/system_status": {"powered_mask": 8, "profile": 1, "state": 1},
         "safety/estop_status": {"estop_active": False},
         "plan/status": {"global_active": 0, **{
             group: {"planner_state": 0} for group in ("body", "left_arm", "right_arm")
@@ -149,6 +145,7 @@ def feedback():
     ("stale", "Missing or stale"),
     ("estop", "Emergency stop"),
     ("unpowered", "not powered"),
+    ("wrong_profile", "关节位置控制"),
     ("busy", "planner is busy"),
 ])
 def test_head_rejects_unsafe_feedback_before_sending_motion(condition, message, monkeypatch):
@@ -166,6 +163,8 @@ def test_head_rejects_unsafe_feedback_before_sending_motion(condition, message, 
         session.state["safety/estop_status"][1]["estop_active"] = True
     elif condition == "unpowered":
         session.state["robot/system_status"][1]["powered_mask"] = 0
+    elif condition == "wrong_profile":
+        session.state["robot/system_status"][1]["profile"] = 2
     else:
         session.state["plan/status"][1]["global_active"] = 1
 
@@ -174,18 +173,30 @@ def test_head_rejects_unsafe_feedback_before_sending_motion(condition, message, 
     rpc.assert_not_awaited()
 
 
-@pytest.mark.parametrize("interrupt", [None, "stop", "on_interrupt_motion", "on_interrupt_all"])
+@pytest.mark.parametrize(("interrupt", "power_case"), [
+    (None, "already_powered"),
+    ("stop", "already_powered"),
+    ("on_interrupt_motion", "already_powered"),
+    ("on_interrupt_all", "already_powered"),
+    (None, "unpowered"),
+    (None, "rejected"),
+    (None, "estop_on_power"),
+    (None, "outside_limits"),
+])
 @pytest.mark.parametrize("final_heartbeat_error", [None, "timeout", "rpc_error"])
 def test_head_socket_execution_reports_terminal_state_and_releases(
-    monkeypatch, interrupt, final_heartbeat_error,
+    monkeypatch, interrupt, power_case, final_heartbeat_error,
 ):
     monkeypatch.delenv("HELIOS_HEAD_CONTROL_URL", raising=False)
     driver = HeliosHead({})
-    assert driver.dispatch("config", {"head_control": "enabled"})["motion_enabled"] is True
     complete = capture_completion(monkeypatch)
     motions = []
     sent = []
     readings = feedback()
+    if power_case != "already_powered":
+        # A different servo group is already on. Automatic power must target the head only.
+        readings["robot/system_status"].update(powered_mask=1, state=0)
+    power_confirmed = False
 
     class Socket:
         def __init__(self):
@@ -211,6 +222,23 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
             elif method == "session/acquire":
                 assert params["force"] is False
                 result = {"mine": True}
+            elif method == "robot/get_soft_limits":
+                assert params == {"part": 3}
+                upper_pitch = 8 if power_case == "outside_limits" else 40
+                result = {"status": 0, "n": 2, "q_min_deg": [-90, -30],
+                          "q_max_deg": [90, upper_pitch]}
+            elif method == "robot/power_on":
+                assert params == {"group": 4}
+                assert power_case in {"unpowered", "rejected", "estop_on_power"}
+                result = {"code": 7001 if power_case == "rejected" else 0}
+                self.pending.append({"id": message["id"], "result": result})
+                if power_case == "unpowered":
+                    self.pending.append({"method": "robot/system_status",
+                                         "params": {"powered_mask": 9, "profile": 1, "state": 1}})
+                elif power_case == "estop_on_power":
+                    self.pending.insert(0, {"method": "safety/estop_status",
+                                            "params": {"estop_active": True}})
+                return
             elif method == "session/heartbeat" and params == {"hold": False}:
                 if final_heartbeat_error == "timeout":
                     self.pending.append(asyncio.TimeoutError())
@@ -220,6 +248,7 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
                     return
             elif method == "robot/start_movetojoint":
                 assert params["part"] == 3
+                assert power_case == "already_powered" or power_confirmed
                 motions.append(params["head"])
                 result = {"motion_active": 1}
                 if interrupt:
@@ -241,9 +270,12 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
             self.pending.append({"id": message["id"], "result": result})
 
         async def receive_json(self, timeout):
+            nonlocal power_confirmed
             response = self.pending.pop(0)
             if isinstance(response, Exception):
                 raise response
+            if response.get("method") == "robot/system_status" and response["params"]["powered_mask"] == 9:
+                power_confirmed = True
             return response
 
     class Client:
@@ -262,8 +294,15 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
     action_id, status, receipt = complete()
     assert result["state"] == "running"
     assert action_id == result["action_id"]
-    assert status == ("cancelled" if interrupt else "completed") == receipt["state"]
-    assert motions == ([[0, 12]] if interrupt else [[0, 12], [0, 0]])
+    failure = {"rejected": "上电失败", "estop_on_power": "Emergency stop",
+               "outside_limits": "超出 iNex 允许范围"}.get(power_case)
+    assert status == ("error" if failure else "cancelled" if interrupt else "completed") == receipt["state"]
+    if failure:
+        assert failure in receipt["error"]
+        assert not motions
+    else:
+        assert motions == ([[0, 12]] if interrupt else [[0, 12], [0, 0]])
+    assert sent.count("robot/power_on") == (power_case not in {"already_powered", "outside_limits"})
     assert ("robot/stop_motion" in sent) is bool(interrupt)
     assert sent[-2:] == ["session/heartbeat", "session/release"]
 
