@@ -1,4 +1,6 @@
-"""G1_23 arm execution: no IK, FK or collision search in the actuator loop.
+"""G1_23 arm execution: no IK or collision path search in the actuator loop.
+
+An optional point lease callback validates its measured pose before output.
 
 The reduced gravity model follows the frozen Unitree G1_23 implementation;
 see motion/README.md#来源与迁移边界 for Apache-2.0 source provenance. SDK and Pinocchio
@@ -29,6 +31,15 @@ LOCKED_MOTOR_IDS = tuple(range(13))
 LOCKED_NAMES = tuple(f'{s}_{j}_joint' for s in ('left', 'right') for j in
                     ('hip_pitch', 'hip_roll', 'hip_yaw', 'knee', 'ankle_pitch', 'ankle_roll')) + ('waist_yaw_joint',)
 PROFILE = 'unitree_g1_23_dual_arm_relative_v1'
+
+
+def require_directional_standing(guard):
+    """Check the point owner's mode/feedback result without changing modes."""
+    state = guard()
+    if isinstance(state, dict) and state.get('stationary') is True:
+        return
+    reason = str(state.get('reason', 'unavailable')) if isinstance(state, dict) else 'invalid'
+    raise ValueError('directional_not_stationary:' + reason)
 
 
 class GravityCompensation:
@@ -122,6 +133,11 @@ class ArmStreamExecutor:
         self._settle = None
         self._last_management = None
         self.first_fault = None
+        # Optional point-only policy, cleared before a subsequent ordinary lease.
+        self._directional_guard = None
+        self._directional_fault = None
+        self._directional_envelope_failure = None
+        self._lease_velocity = None
         if cfg.get('calibration_path'):
             self.configure_profile(cfg['calibration_path'], cfg.get('joint_velocity_rad_s', 1.))
 
@@ -318,6 +334,8 @@ class ArmStreamExecutor:
 
     def accept_control(self, packet, *, replay=False):
         with self.lock:
+            if replay and self._directional_guard is not None:
+                raise ValueError('directional_replay_not_supported')
             if not self.session_id or self.state not in ('ready','active','hold') or self.release_requested:
                 raise ValueError('motion_not_armed')
             lease = dict(boot_id=self.boot_id,session_id=self.session_id,secret=self.secret)
@@ -372,7 +390,14 @@ class ArmStreamExecutor:
         return (self.session_id and args.get('session_id')==self.session_id
                 and isinstance(args.get('secret'),str) and hmac.compare_digest(args['secret'],self.secret))
 
-    def _claim(self):
+    def _claim(self, *, guard=None, velocity=None):
+        if guard is not None:
+            if (not callable(guard) or self.cfg.get('servo_position') is not True
+                    or type(velocity) not in (int, float) or not math.isfinite(velocity)
+                    or not 0 < velocity <= 1.):
+                raise ValueError('invalid_directional_lease')
+        elif velocity is not None:
+            raise ValueError('invalid_directional_lease')
         with self.lock:
             if self.session_id or self._opening: raise ValueError('motion_owned')
             if self._operation and self._operation['state']!='completed': raise ValueError('release_pending')
@@ -380,6 +405,8 @@ class ArmStreamExecutor:
             if not self._prepared or self.cfg.get('live_enabled') is not True: raise ValueError('live_not_prepared')
             if self.profile is None or (not self.cfg.get('servo_position') and self._gravity is None): raise ValueError('calibration_missing')
             s,q,dq = self._fresh()
+            if guard is not None:
+                require_directional_standing(guard)
             if not self.cfg.get('servo_position') and max(map(abs,dq))>.02: raise ValueError('robot_not_stopped')
             generation = self._generation
             self._opening = True
@@ -393,6 +420,8 @@ class ArmStreamExecutor:
                 self._channel_open = True
                 if generation != self._generation: raise ValueError('claim_cancelled')
                 _,q,dq = self._fresh()
+                if guard is not None:
+                    require_directional_standing(guard)
                 if not self.cfg.get('servo_position') and max(map(abs,dq))>.02: raise ValueError('robot_not_stopped')
                 self.session_id,self.secret = secrets.token_hex(16),secrets.token_hex(32)
                 self.seq,self.applied_seq,self._epoch = -1,-1,-1
@@ -402,6 +431,9 @@ class ArmStreamExecutor:
                 self._weight=0.; self._takeover_ns=self.clock()
                 self._hold_confirmed=False;self.release_requested=False
                 self._operation=None
+                self._directional_guard = guard
+                self._directional_fault = self._directional_envelope_failure = None
+                self._lease_velocity = velocity
                 return {'state':'ready','boot_id':self.boot_id,'session_id':self.session_id,'secret':self.secret}
         except Exception:
             if self._channel and not self.session_id:
@@ -486,6 +518,10 @@ class ArmStreamExecutor:
                 'operator_reset':operator_reset, 'request_sent':False,
                 'zero_writes':0,'handback_confirmed':False,'physical_confirmed':False,
                 'return_completed':False,'authority_released':False}
+            if self._directional_guard is not None:
+                # Point must distinguish its completed handback from a new
+                # owner's lease when a guard finishes releasing between polls.
+                self._operation['session_id'] = self.session_id
             self._operations[ident]=self._operation
             while len(self._operations)>32:self._operations.popitem(last=False)
             self._settle=None
@@ -600,7 +636,10 @@ class ArmStreamExecutor:
     def _write(self, q, tau, weight):
         if not self._channel_open: raise ValueError('arm_stream_not_open')
         if self.cfg.get('servo_position'):
-            written = self._channel.publish_servo_position(q, weight=weight)
+            if self._directional_guard is not None:
+                written = self._channel.publish_point_position(q, weight=weight)
+            else:
+                written = self._channel.publish_servo_position(q, weight=weight)
         else:
             written = self._channel.publish_stream(q,tau,weight=weight)
         if written is not True:
@@ -737,6 +776,7 @@ class ArmStreamExecutor:
         self.state,self.reason='idle','release_confirmed' if physical_confirmed else 'reset_requested'
         self._hold_confirmed=physical_confirmed
         if self._channel_open:self._channel.close();self._channel_open=False
+        self._directional_guard = self._lease_velocity = None
 
     def _late_rest_candidate(self, op):
         # A zero-weight stop that timed out with no vendor action in flight
@@ -761,6 +801,46 @@ class ArmStreamExecutor:
         self._fresh()
         return True
 
+    def _capture_directional_envelope_failure(self, sample, measured, previous, next_position, now):
+        """Keep this point lease's first envelope rejection for its ACP receipt."""
+        if self._directional_envelope_failure is not None:
+            return
+        evidence = dict(session_id=self.session_id, predicate='unavailable', sequence=self.seq,
+                        applied_sequence=self.applied_seq, feedback_ns=sample['arm_ns'],
+                        monotonic_ns=now)
+        proof = self._proof
+        if proof is None:
+            evidence['predicate'] = 'proof_missing'
+        else:
+            evidence['proof_measured_ns'] = proof.measured_ns
+            evidence['proof_expires_ns'] = proof.identity[-1]
+            if not proof.measured_ns <= now < proof.identity[-1]:
+                evidence['predicate'] = 'proof_time'
+            elif not proof.matches(self.latest, now_ns=now):
+                from common.motion.envelope import IDENTITY
+                evidence['predicate'] = 'proof_identity'
+                evidence['mismatched_fields'] = [key for key, expected in zip(IDENTITY, proof.identity)
+                                                 if self.latest.get(key) != expected]
+            else:
+                checks = (('measured_outside_envelope', measured), ('previous_outside_envelope', previous),
+                          ('next_outside_envelope', next_position))
+                failed = next(((kind, i, values[i], proof.lower[i], proof.upper[i])
+                               for kind, values in checks for i in range(10)
+                               if not proof.lower[i] <= values[i] <= proof.upper[i]), None)
+                if failed is None:
+                    failed = next((('next_outside_joint_limit', i, q, lo, hi)
+                                   for i, (q, (lo, hi)) in enumerate(zip(next_position, self.limits))
+                                   if not lo <= q <= hi), None)
+                if failed is not None:
+                    kind, i, value, lo, hi = failed
+                    evidence.update(predicate=kind, motor_id=MOTOR_IDS[i], failing_value_rad=value,
+                                    lower_rad=lo, upper_rad=hi, measured_rad=measured[i],
+                                    previous_rad=previous[i], next_rad=next_position[i])
+        for key, value in evidence.items():
+            if isinstance(value, float) and not math.isfinite(value):
+                evidence[key] = None
+        self._directional_envelope_failure = evidence
+
     def tick(self):
         with self.lock:
             if not self.session_id and not (self._operation and self._operation['state'] not in ('completed','failed','unknown')):return
@@ -778,6 +858,13 @@ class ArmStreamExecutor:
                 if self._operation and self._operation['state'] not in ('completed','failed','unknown'):
                     self._release_tick(s,q,dq);return
                 if self.state=='fault':return
+                if self._directional_guard is not None:
+                    try:
+                        require_directional_standing(self._directional_guard)
+                    except Exception as exc:
+                        self._directional_fault = 'directional_guard:' + str(exc)
+                        self._release({}, action99=False, cancel_pending=True)
+                        return
                 now=self.clock()
                 if self.replay_deadline_ns is not None:
                     if now >= self.replay_deadline_ns:
@@ -814,14 +901,32 @@ class ArmStreamExecutor:
                     smooth_dt=max(0.,min((now-self.last_emit)/1e9,.05))
                     alpha=-math.expm1(-smooth_dt/.12)
                     # 1 rad/s reference slew limit, independent for each joint.
-                    max_step=1.0*smooth_dt
-                    next_q=[p+max(-max_step,min(max_step,alpha*(t-p)))
-                            for p,t in zip(self.last_q,self.latest['values'])]
+                    max_step=(self._lease_velocity or 1.0)*smooth_dt
+                    if self._directional_guard is not None:
+                        # One scale keeps the point command on its certified
+                        # joint-linear path; ordinary servo is unchanged below.
+                        distance=max(abs(t-p) for p,t in zip(self.last_q,self.latest['values']))
+                        scale=min(alpha,max_step/distance) if distance else 0.
+                        next_q=[p+scale*(t-p) for p,t in zip(self.last_q,self.latest['values'])]
+                        # End a certified point segment exactly before a turn.
+                        # The exponential filter otherwise approaches its endpoint
+                        # forever. This tiny final step retains the same slew cap
+                        # and still passes the ordinary proof/limit checks below.
+                        if distance <= min(1e-5, max_step):
+                            next_q=list(self.latest['values'])
+                    else:
+                        next_q=[p+max(-max_step,min(max_step,alpha*(t-p)))
+                                for p,t in zip(self.last_q,self.latest['values'])]
                 else:
                     next_q=[p+max(-limit,min(limit,t-p)) for p,t in zip(self.last_q,self.latest['values'])]
                 if ((self.replay_deadline_ns is None and
                         (not self._proof or not self._proof.allows(self.latest,q,self.last_q,next_q,now_ns=now)))
                         or any(not lo<=x<=hi for x,(lo,hi) in zip(next_q,self.limits))):
+                    if self._directional_guard is not None:
+                        try:
+                            self._capture_directional_envelope_failure(s, q, self.last_q, next_q, now)
+                        except Exception:
+                            self._directional_envelope_failure = None
                     self.hold('motion_envelope_exceeded',recoverable=True);return
                 tau = None if servo else vector(self._gravity(next_q),10,'gravity_tau')
                 if tau is not None and any(abs(t)>lim for t,lim in zip(tau,self.torque_limits)):raise ValueError('gravity_torque_limit')
@@ -866,7 +971,7 @@ class ArmStreamExecutor:
         with self.lock:
             release_reason = (self._operation.get('reason') if self._operation
                               and self._operation['state'] in ('unknown','failed') else None)
-            return {'state':self.state,'reason':release_reason or self.reason,
+            state = {'state':self.state,'reason':release_reason or self.reason,
                 'boot_id':self.boot_id,'session_id':self.session_id,
                 'sequence':self.seq,'applied_sequence':self.applied_seq,'feedback':self._snapshot(),
                 'commanded_q':copy.deepcopy(self.last_q),'ownership_held':bool(self.session_id or self._opening or self._legacy_pending
@@ -880,6 +985,9 @@ class ArmStreamExecutor:
                 'timing_policy':{'target_max_ms':300,'feedback_hold_ms':100,'feedback_fault_timeout_ms':300,
                                  'recoverable_hold':True,'management_retry_ms':300},
                 'first_fault':copy.deepcopy(self.first_fault),'release':copy.deepcopy(self._operation)}
+            if self._directional_guard is not None or self._directional_fault is not None:
+                state['directional_fault'] = self._directional_fault
+            return state
 
     def info(self):
         fields=self.motion_control.feedback_fields() if self.motion_control else {}
