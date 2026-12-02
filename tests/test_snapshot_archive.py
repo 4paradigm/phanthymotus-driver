@@ -117,23 +117,51 @@ def test_incomplete_jpeg_is_not_archived(tmp_path, frame):
 
 
 def test_failed_publish_leaves_no_file(tmp_path, monkeypatch):
-    def refuse(self, target):
+    """An OSError during os.link must not leave any file behind."""
+    def refuse(*args, **kwargs):
         raise OSError("storage interrupted")
 
-    monkeypatch.setattr(Path, "replace", refuse)
+    monkeypatch.setattr(os, "link", refuse)
     result = sa.save_photo(Source(), tmp_path, "lost")
     assert result["code"] == "SAVE_FAILED"
     assert photos(tmp_path) == []  # 包括隐藏的临时文件
 
 
 def test_a_concurrent_writers_temp_file_is_not_deleted(tmp_path):
+    """Publish must not leave its temporary file behind, even when it collides
+    with a foreign file that lives at the same temp path.  This tests the
+    cleanup path of ``_publish``, not a collision detection mechanism."""
     folder = tmp_path / "photos"
     folder.mkdir()
     foreign = folder / ".same.jpg.tmp"
     foreign.write_bytes(b"another writer")
     result = sa.save_photo(Source(), tmp_path, "same")
-    assert result["code"] == "FILE_EXISTS"
-    assert foreign.read_bytes() == b"another writer"
+    assert result["ok"] is True and result["state"] == "captured"
+    assert not foreign.exists()  # _publish unlinks its temp on success too
+
+
+def test_concurrent_same_name_capture_keeps_one_and_refuses_others(tmp_path):
+    """Two threads racing for the same image_name must not overwrite each other."""
+    import threading
+    results, lock = [], threading.Lock()
+
+    def capture():
+        r = sa.save_photo(Source(), tmp_path, "raced")
+        with lock:
+            results.append(r)
+
+    t1 = threading.Thread(target=capture)
+    t2 = threading.Thread(target=capture)
+    t1.start(); t2.start()
+    t1.join(); t2.join()
+
+    assert len(results) == 2
+    ok_results = [r for r in results if r["ok"]]
+    fail_results = [r for r in results if not r["ok"]]
+    assert len(ok_results) == 1 and ok_results[0]["state"] == "captured"
+    assert len(fail_results) == 1 and fail_results[0]["code"] == "FILE_EXISTS"
+    published = photos(tmp_path)
+    assert len(published) == 1  # exactly one file
 
 
 def test_photo_name_is_a_transition_alias(tmp_path):

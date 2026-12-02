@@ -181,17 +181,32 @@ def _requested_name(image_name, photo_name):
 
 
 def _publish(path, data):
-    """Write *data* to a hidden temp file, fsync, then rename it into place."""
+    """Write *data* to a hidden temp file, fsync, then publish exclusively.
+
+    The publish is *atomic*: either the destination appears with the correct
+    content, or nothing is written.  We use ``os.link(temp, dest)`` — which
+    is atomic on POSIX — so that a concurrent writer's ``replace()`` or
+    ``link()`` never silently overwrites a peer's photo.  If the exclusive
+    link wins, we unlink the temp file and the destination holds the data.
+    If it loses, we unlink the temp file and report ``FILE_EXISTS`` to the
+    caller.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.tmp")
-    # "xb"：同名临时文件属于另一个写入者，FileExistsError 原样抛出，不删它的文件。
-    output = temporary.open("xb")
     try:
-        with output:
-            output.write(data)
-            output.flush()
-            os.fsync(output.fileno())
-        temporary.replace(path)
+        with temporary.open("wb") as tmp:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        # Hard-link temp → dest.  link() is atomic on POSIX; if dest already
+        # exists we get FileExistsError which translates to our FILE_EXISTS
+        # result.  On success the link gives us an independent reference to
+        # the data (the dest inode), so unlinking temp is safe.
+        os.link(str(temporary), str(path))
+        temporary.unlink(missing_ok=True)
+    except FileExistsError:
+        temporary.unlink(missing_ok=True)
+        raise
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
