@@ -1,6 +1,6 @@
-# PrimeBot Q1 Explorer
+# PrimeBot Q1 Explorer Bundle
 
-`battery` 是只读传感器卡。在 Motus 画布添加「PrimeBot Q1 Explorer → battery」后，打开「查看数据流」可查看实时电池读数。驱动启动后，卡片每 0.5 秒向 Core 发布一次 JSON，默认话题为 `/primebot_q1/battery`，格式为 `data/json`。
+`battery` 是只读传感器卡。在 Motus 画布添加「PrimeBot Q1 Explorer Bundle → battery」后，打开「查看数据流」可查看实时电池读数。驱动启动后，卡片每 0.5 秒向 Core 发布一次 JSON，默认话题为 `/primebot_q1/battery`，格式为 `data/json`。
 
 数据来自 `/aima/hal/bms/state`（`aimdk_msgs/msg/Bms`）。画布 JSON 的 `battery` 对象包含以下字段。
 

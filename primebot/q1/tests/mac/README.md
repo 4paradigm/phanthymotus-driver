@@ -10,7 +10,7 @@ python3 primebot/q1/deploy/q1.py status
 
 `build` 只在首次使用或更新镜像时需要。`start` 生成有线 DDS 配置并启动两个 ARM64 容器和一个 macOS DDS 转发进程。宿主机进程把来自 Q1 的发现公告与 RTPS 数据报送入 Docker。driver 共享 Core 容器的网络与 IPC，Core 在域 42 通过回环访问 MCP 与卡片数据。脚本从 Core 容器读取 DDS 配置文件的挂载路径和 Docker 网络。
 
-`status` 显示 `Core registration: registered` 和 `battery.state: live` 后，在 [Motus 画布](http://127.0.0.1:15678) 添加「PrimeBot Q1 Explorer → battery」，点「查看数据流」。结束联调时运行：
+`status` 显示 `Core registration: registered` 和 `battery.state: live` 后，在 [Motus 画布](http://127.0.0.1:15678) 添加「PrimeBot Q1 Explorer Bundle → battery」，点「查看数据流」。结束联调时运行：
 
 ```bash
 python3 primebot/q1/deploy/q1.py stop
