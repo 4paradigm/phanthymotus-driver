@@ -436,6 +436,8 @@ class LocoServoPlugin:
         self._refused = 0
         self._sdk_errors = 0
         self._posture_problem_text = ""
+        # Only populated during the synchronous sink callback under _lock.
+        self._submit_workmode = None
 
         # The standing target the repeat thread keeps sending, already
         # normalised. Zero is a real command here, not an absence — see
@@ -1054,11 +1056,16 @@ class LocoServoPlugin:
         return Outcome(Verdict.REJECTED, posture)
 
     def _submit(self, sink: ControlSink, command: dict) -> Outcome:
-        """Apply posture gating before `ControlSink.submit` records success."""
-        try:
-            return sink.submit(command)
-        except _WorkmodeError as exc:
-            return self._refuse_posture(str(exc))
+        """Check posture before arbitration; reuse that read in the callback."""
+        with self._lock:
+            previous_mode = self._submit_workmode
+            try:
+                self._submit_workmode = self._checked_workmode()
+                return sink.submit(command)
+            except _WorkmodeError as exc:
+                return self._refuse_posture(str(exc))
+            finally:
+                self._submit_workmode = previous_mode
 
     # ── the repeat thread ────────────────────────────────────────────────────
 
@@ -1167,7 +1174,9 @@ class LocoServoPlugin:
         vx, vy, wz = float(values[0]), float(values[1]), float(values[5])
 
         with self._lock:
-            workmode = self._checked_workmode()
+            workmode = self._submit_workmode
+            if workmode is None:
+                workmode = self._checked_workmode()
             if self._rotate_only and (vx or vy):
                 if self._suppressed == 0:
                     print(

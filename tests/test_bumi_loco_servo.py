@@ -825,6 +825,39 @@ def test_a_command_is_refused_while_the_robot_is_not_walking():
     assert card._last_command["verdict"] == "REJECTED"
 
 
+@pytest.mark.parametrize("mode", [2, 3])
+@pytest.mark.parametrize("problem", ["protection", "other_gait", "unreadable"])
+def test_posture_rejection_does_not_claim_source_or_sequence(mode, problem):
+    from common.control import ControlSink
+
+    controller, loco = FakeHighCtrl(mode=mode), FakeLoco()
+    card = _card(high_ctrl=controller, loco=loco,
+                 whole_body_calibration={**loco_servo.DEFAULTS,
+                                         "full_scale_vx_mps": 0.5, "min_vx_mps": 0.45})
+    card._select_walking_model("whole_body" if mode == 3 else "lower_body")
+    wall = int(time.time() * 1000)
+    sink = ControlSink(card._descriptor, card._apply,
+                       clock=lambda: 1, wall_clock=lambda: wall)
+
+    def submit(source, priority, seq):
+        frame = _command([0.45, 0, 0, 0, 0, 0], seq=seq, stamp_ms=wall)
+        frame.update(source=source, priority=priority)
+        return card._submit(sink, frame)
+
+    assert submit("backup", 10, 1).applied
+    controller.mode = 26 if problem == "protection" else 5 - mode
+    controller._raises = problem == "unreadable"
+    assert submit("primary", 100, 42).verdict is Verdict.REJECTED
+    assert card._target == (0, 0, 0) and loco.published[-1] == (0, 0, 0)
+
+    controller.mode, controller._raises = mode, False
+    # Neither the active backup lease nor the refused source's sequence changes.
+    assert submit("backup", 10, 2).applied
+    assert submit("primary", 100, 42).applied
+    assert sink.counters.get("applied") == 3
+    assert controller.mode_reads == 4
+
+
 def test_resume_after_explicit_preemption_rechecks_workmode():
     """A cached walking result must not survive another card changing posture."""
     high_ctrl = FakeHighCtrl()
