@@ -277,6 +277,23 @@ def test_recording_is_queued_then_reported_once(snapshot, latest_frames, tmp_pat
     assert acp.empty()
 
 
+def test_completed_recording_event_has_file_metadata(snapshot, latest_frames, tmp_path, monkeypatch, acp):
+    clip = tmp_path / "cap" / "videos" / "video_20261202_120000_000000.mp4"
+    clip.parent.mkdir(parents=True)
+    clip.write_bytes(b"mp4")
+    av = FakeAV({"ok": True, "media_type": "video", "file_path": str(clip)})
+    monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
+    card, _, _ = make_card(snapshot, latest_frames, tmp_path)
+    card.dispatch("record_video", {})
+    assert av.entered.wait(3)
+    av.release.set()
+    event = acp.get(timeout=3)
+    assert event["status"] == "completed"
+    assert event["result"]["filename"] == clip.name
+    assert event["result"]["channel_reply_path"].endswith(
+        os.path.join("videos", clip.name))
+
+
 def test_second_recording_is_refused_while_one_runs(snapshot, latest_frames, tmp_path, monkeypatch, acp):
     av = FakeAV()
     monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)

@@ -190,7 +190,14 @@ class VisionCapturePlugin:
         module = import_av_recording()
         if module is None:
             raise RuntimeError("av_recording module unavailable")
-        return module.record_av(self, active)
+        result = module.record_av(self, active)
+        # 录像完成事件也带和拍照一致的 file 元数据：调用方不必再 list 一次
+        # 才能拿到文件名和通道路径。
+        if result.get("ok") and result.get("file_path"):
+            path = Path(result["file_path"])
+            result["filename"] = path.name
+            result["channel_reply_path"] = sa.build_channel_path(path, self._output_dir)
+        return result
 
 
 def _core_topic(namespace, suffix):
