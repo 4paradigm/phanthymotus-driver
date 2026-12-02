@@ -1348,7 +1348,6 @@ class RpcDispatchTests(unittest.TestCase):
             q = msg.pose.pose.orientation
             q.x = q.y = 0
             q.z = q.w = math.sqrt(0.5)
-            msg.twist.twist.linear.x = msg.twist.twist.linear.y = 0.0
             msg.twist.twist.angular.z = 0.0
             odom(msg)
 
@@ -1604,7 +1603,6 @@ class RpcDispatchTests(unittest.TestCase):
             msg.pose.pose.position.x = msg.pose.pose.position.y = 0.0
             half_yaw = math.radians(yaw) / 2
             q.w, q.x, q.y, q.z = math.cos(half_yaw), 0, 0, math.sin(half_yaw)
-            msg.twist.twist.linear.x = msg.twist.twist.linear.y = 0.0
             msg.twist.twist.angular.z = math.radians(body_rate)
             odometry(msg)
 
@@ -1613,7 +1611,6 @@ class RpcDispatchTests(unittest.TestCase):
         def send(attr, frame):
             nonlocal last_input
             last_input = frame["data"]["angular_velocity"]
-            self.assertEqual((frame["data"]["forward_velocity"], frame["data"]["lateral_velocity"]), (0.0, 0.0))
             self.assertLessEqual(abs(last_input), 0.30 + 1e-9)
             publish(attr, frame)
 
@@ -1652,121 +1649,10 @@ class RpcDispatchTests(unittest.TestCase):
                 self.assertAlmostEqual(yaw, expected_heading, delta=4)
             self.assertEqual(len(notifications), 3)
 
-    def _run_half_turn(self, angle, behavior):
-        """Run the normal publisher against a planar plant with unequal directional gains."""
-        loco = self.plugins["loco"]
-        self.transport.responses["MotionControlMotionService/GetVelocityLimitValue"] = {
-            "vel_limit_value": dict(FIRMWARE_VEL_LIMITS, forward_velocity_limit_min=-0.5,
-                                    forward_velocity_limit_max=1.2, lateral_velocity_limit_min=-0.14,
-                                    lateral_velocity_limit_max=0.3)}
-        x0, y0, yaw0 = 3.0, -2.0, 130.0
-        x, y, yaw = x0, y0, yaw0
-        clock, rate, speed = 100.0, 0.0, 0.0
-        command = (0.0, 0.0, 0.0)
-        frames, outcomes = [], []
-        intervened = False
-
-        def feedback():
-            self.nodes.loco_odometry = device.LocoOdometry(
-                round(clock * 1e9), clock, ("odom", "pelvis"), math.remainder(yaw, 360), rate, x, y, speed)
-
-        def publish(attr, payload):
-            nonlocal command
-            data = payload["data"]
-            command = data["forward_velocity"], data["lateral_velocity"], data["angular_velocity"]
-            frames.append(command)
-
-        def tick(dt):
-            nonlocal clock, x, y, yaw, rate, speed, intervened
-            clock += dt
-            self.assertLess(clock, 162.0, "turn did not terminate")
-            fwd, side, spin = command
-            vx = fwd * (1.2 if fwd >= 0 else 0.5)
-            vy = side * (0.3 if side >= 0 else 0.14)
-            self.assertLessEqual(max(abs(fwd), abs(side)), 0.15 + 1e-9)
-            self.assertLessEqual(math.hypot(vx, vy), 0.04 + 1e-9)
-            c, s = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
-            wx, wy = c * vx - s * vy, s * vx + c * vy
-            # A repeatable drift in the fixed frame while the legs turn.
-            if behavior in ("track", "cancel", "timeout"):
-                wx += 0.014 * abs(spin) / 0.30
-                wy -= 0.012 * abs(spin) / 0.30
-            elif behavior == "slip":
-                wx, wy = 0.20, 0.0
-            elif behavior == "stuck":
-                # The robot reaches its heading, slips, and ignores centering commands.
-                wx = wy = 0.0
-                if not intervened and abs(yaw - yaw0) >= 178 and spin == 0:
-                    x += 0.07
-                    intervened = True
-            x += wx * dt
-            y += wy * dt
-            speed = math.hypot(wx, wy)
-            rate += 0.35 * (90.0 * spin - rate)
-            yaw += rate * dt
-            feedback()
-            loco._state_at = clock
-            if not intervened and (fwd or side) and behavior in ("cancel", "timeout"):
-                status = loco.dispatch("status", {})
-                self.assertEqual(status["target"], {"axis_x": 0.0, "axis_y": 0.0, "yaw_z": angle})
-                if behavior == "cancel":
-                    self.assertEqual(loco.dispatch("stop_move", {})["state"], "stopping")
-                else:
-                    loco._task["deadline"] = clock
-                intervened = True
-
-        sim_time = types.SimpleNamespace(monotonic=lambda: clock, time=lambda: clock, sleep=tick)
-        with patch.object(device, "time", sim_time), patch.object(loco, "_start_stream"), \
-                patch.object(loco, "_monitor"), patch.object(self.nodes, "publish_wrapper", side_effect=publish), \
-                patch.object(device, "_notify_async", side_effect=lambda *args: outcomes.append(args)):
-            feedback()
-            move = loco.dispatch("move", {"axis_x": 0, "axis_y": 0, "yaw_z": angle})
-            self.assertEqual(move["state"], "accepted")
-            loco._stream()
-        self.assertEqual(len(outcomes), 1)
-        action_id, status, detail, tool = outcomes[0]
-        self.assertEqual((action_id, tool), (move["action_id"], "loco"))
-        self.assertEqual(frames[-loco.STOP_FRAMES:], [(0.0, 0.0, 0.0)] * loco.STOP_FRAMES)
-        return status, detail, frames, math.hypot(x - x0, y - y0)
-
-    def test_half_turn_corrects_drift_in_the_rotating_body_frame(self):
-        for angle in (180, -180):
-            with self.subTest(angle=angle):
-                status, result, frames, final_distance = self._run_half_turn(angle, "track")
-                self.assertEqual(status, "completed")
-                self.assertTrue(any(fwd and side for fwd, side, _ in frames))
-                self.assertAlmostEqual(result["measured_angle_deg"], angle, delta=2)
-                self.assertAlmostEqual(result["position_drift_m"], final_distance, places=4)
-                self.assertGreater(result["peak_drift_m"], 0.02)
-                self.assertLessEqual(final_distance, 0.05)
-
-    def test_half_turn_fails_on_excessive_drift_or_unrecoverable_final_position(self):
-        for case, code in (("slip", "TURN_POSITION_DRIFT"), ("stuck", "TURN_POSITION_STALLED")):
-            with self.subTest(case=case):
-                status, result, frames, _ = self._run_half_turn(180, case)
-                self.assertEqual((status, result["code"]), ("error", code))
-                self.assertGreater(result["position_drift_m"], 0.05)
-                if case == "stuck":
-                    self.assertAlmostEqual(result["measured_angle_deg"], 180.0, delta=2)
-                    self.assertTrue(any((x or y) and z == 0 for x, y, z in frames))
-
-    def test_timeout_and_stop_cancel_all_turn_corrections(self):
-        for case in ("cancel", "timeout"):
-            with self.subTest(case=case):
-                status, result, frames, _ = self._run_half_turn(-180, case)
-                self.assertTrue(any(x or y for x, y, z in frames))
-                if case == "timeout":
-                    self.assertEqual((status, result["code"]), ("error", "TURN_TIMEOUT"))
-                else:
-                    self.assertEqual((status, result["reason"]), ("cancelled", "cancelled_by_request"))
-
     def test_loco_angle_requires_odometry_and_brakes_on_feedback_loss(self):
         loco = self.plugins["loco"]
         captured = self._capture_notifications()
         self.assertEqual(loco.dispatch("move", {"angular": 45})["code"], "NOT_READY")
-        for x, speed, expected in ((math.nan, 0, "NOT_READY"), (0, math.inf, "NOT_READY"), (0, 0.10, "BUSY")):
-            self.nodes.loco_odometry = device.LocoOdometry(1, time.monotonic(), ("odom", "base"), 20, 0, x, 0, speed)
-            self.assertEqual(loco.dispatch("move", {"yaw_z": 180})["code"], expected)
         self.assertEqual(self.nodes.locomotion_pub.published, [])
         self.nodes.loco_odometry = device.LocoOdometry(1, time.monotonic(), ("odom", "base"), 20, 0, 0, 0)
         reply = loco.dispatch("move", {"angular": 45})
@@ -1777,8 +1663,8 @@ class RpcDispatchTests(unittest.TestCase):
 
     def test_relative_turn_rejects_reset_stall_and_frozen_feedback(self):
         sample = device.LocoOdometry(1_000_000_000, 1, ("odom", "pelvis"), 0, 0, 0, 0)
-        turn = device.RelativeTurn(45, sample, (-2, 3), {"forward": (-0.5, 1), "lateral": (-0.3, 0.3)}, 1)
-        self.assertEqual(turn.update(sample, 1, True), ((0.0, 0.0, 3), None))
+        turn = device.RelativeTurn(45, sample, (-2, 3), 1)
+        self.assertEqual(turn.update(sample, 1, True), (3, None))
         for stamp, frames, yaw in ((0, sample.frames, 0), (1_100_000_000, ("map", "base"), 0),
                                    (1_100_000_000, sample.frames, 60)):
             bad = device.LocoOdometry(stamp, 1.1, frames, yaw, 0, 0, 0)
@@ -1787,35 +1673,8 @@ class RpcDispatchTests(unittest.TestCase):
             now = 1 + i / 10
             frozen_pose = device.LocoOdometry(round(now * 1e9), now, sample.frames, 0, 0, 0, 0)
             demand, ending = turn.update(frozen_pose, now, False)
-        self.assertEqual((demand, ending[1]["code"]), (turn.ZERO, "TURN_STALLED"))
+        self.assertEqual((demand, ending[1]["code"]), (0, "TURN_STALLED"))
         self.assertEqual(turn.update(frozen_pose, now + 1, False)[1][1]["code"], "ODOM_UNAVAILABLE")
-
-    def test_turn_does_not_center_on_invalid_feedback_or_complete_while_translating(self):
-        start = device.LocoOdometry(1_000_000_000, 1, ("odom", "pelvis"), 179, 0, 3, 2)
-        firmware = {"forward": (-0.5, 1), "lateral": (0, 0.3)}
-        for stamp, x, code in ((1.1, math.nan, "ODOM_UNAVAILABLE"), (1.1, 4, "ODOM_DISCONTINUITY"),
-                               (1.0, 3.01, "ODOM_DISCONTINUITY")):
-            turn = device.RelativeTurn(1, start, (-45, 45), firmware, 1)
-            sample = device.LocoOdometry(round(stamp * 1e9), 1.1, start.frames, 179, 0, x, 2)
-            command, outcome = turn.update(sample, 1.1, False)
-            self.assertEqual((command, outcome[1]["code"]), (turn.ZERO, code))
-        turn = device.RelativeTurn(1, start, (-45, 45), firmware, 1)
-        for i in range(1, 7):
-            now = 1 + i / 10
-            sample = device.LocoOdometry(round(now * 1e9), now, start.frames, 180, 0, 3, 2, 0.08)
-            self.assertEqual(turn.update(sample, now, True), (turn.ZERO, None))
-        duplicate = device.LocoOdometry(sample.stamp_ns, 2.2, start.frames, 180, 0, 3, 2)
-        self.assertEqual(turn.update(duplicate, 2.2, True)[1][1]["code"], "ODOM_UNAVAILABLE")
-
-    def test_turn_respects_a_disabled_firmware_correction_direction(self):
-        start = device.LocoOdometry(1_000_000_000, 1, ("odom", "pelvis"), 0, 0, 0, 0)
-        turn = device.RelativeTurn(180, start, (-45, 45), {"forward": (-0.5, 1), "lateral": (0, 0.3)}, 1)
-        # Left of the anchor, correcting would need the disabled rightward direction.
-        for i in range(1, 14):
-            now = 1 + i / 20
-            sample = device.LocoOdometry(round(now * 1e9), now, start.frames, 0, 0, 0, 0.06)
-            command, ending = turn.update(sample, now, True)
-            self.assertEqual((command, ending), (turn.ZERO, None))
 
     def test_loco_move_rechecks_firmware_limits_after_an_accepted_walk(self):
         loco = find_plugin(self.plugins, "loco")
