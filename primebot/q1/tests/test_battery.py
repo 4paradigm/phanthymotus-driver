@@ -75,6 +75,17 @@ class BatteryTest(unittest.TestCase):
                         "power_w": 13.377, "temperature_c": 30.25,
                         "remaining_capacity_mah": 3390, "cycle_count": 2, "cycle_total_capacity_mah": 8625, "status_bits": 4}
             self.assertEqual({k: data["battery"][k] for k in expected}, expected)
+            with self.subTest("reader restarts after exiting"):
+                card.reader.kill()
+                card.reader.join()
+                card.latest = None
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    pub.publish(sample)
+                    if card.snapshot()["battery"]["state"] == "live":
+                        break
+                    time.sleep(0.2)
+                self.assertEqual(card.snapshot()["battery"]["state"], "live")
             self.assertEqual(call("stop")["state"], "idle")
             time.sleep(0.6)
             stopped_count = len(frames)
