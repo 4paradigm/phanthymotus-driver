@@ -170,8 +170,17 @@ def list_all(output_dir):
     photos = list_files(output_dir, "photos", ".jpg", "image/jpeg")
     videos = list_files(output_dir, "videos", ".mp4", "video/mp4")
     all_files = list(photos.get("files", [])) + list(videos.get("files", []))
-    all_files.sort(key=lambda f: f.get("path", ""), reverse=True)
+    # Sort across both directories by mtime: filename prefixes differ
+    # (photos vs videos, custom vs generated names), so name order is wrong.
+    all_files.sort(key=_file_mtime, reverse=True)
     return ok("listed", files=all_files)
+
+
+def _file_mtime(entry):
+    try:
+        return Path(entry["path"]).stat().st_mtime
+    except (KeyError, FileNotFoundError):
+        return 0.0
 
 
 def delete_file(output_dir, name, *, directory="photos", suffix=".jpg"):
@@ -191,6 +200,8 @@ def delete_file(output_dir, name, *, directory="photos", suffix=".jpg"):
 
 def delete_by_ext(output_dir, name):
     """Delete by filename without knowing the directory — tries .jpg then .mp4."""
+    if not isinstance(name, str):
+        return error("INVALID_ARGUMENT", "name must end with .jpg or .mp4")
     ext = Path(name).suffix.lower()
     if ext == ".jpg":
         return delete_file(output_dir, name, directory="photos", suffix=".jpg")

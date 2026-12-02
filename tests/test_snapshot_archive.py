@@ -188,6 +188,23 @@ def test_video_list_delete_and_channel_path(tmp_path):
     assert not clip.exists()
 
 
+def test_list_all_orders_photos_and_videos_by_mtime(tmp_path):
+    """Cross-directory listing is newest-first by mtime, not by filename."""
+    for folder, name in (("photos", "photo.jpg"), ("videos", "video.mp4")):
+        (tmp_path / folder).mkdir(exist_ok=True)
+        (tmp_path / folder / name).write_bytes(b"x")
+    os.utime(tmp_path / "photos" / "photo.jpg", (1000, 1000))
+    os.utime(tmp_path / "videos" / "video.mp4", (2000, 2000))
+    names = [f["filename"] for f in sa.list_all(tmp_path)["files"]]
+    assert names == ["video.mp4", "photo.jpg"]
+
+
+@pytest.mark.parametrize("name", [None, 123, ["x.jpg"], {"name": "x.jpg"}])
+def test_delete_by_ext_rejects_non_strings(tmp_path, name):
+    result = sa.delete_by_ext(tmp_path, name)
+    assert result["ok"] is False and result["code"] == "INVALID_ARGUMENT"
+
+
 def test_deterministic_concurrent_capture_different_payloads(tmp_path):
     """Two threads with different JPEG payloads; the winner's bytes survive."""
     import threading
