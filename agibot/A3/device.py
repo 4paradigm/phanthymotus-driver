@@ -4135,8 +4135,8 @@ class ControlledSpatialPlugin:
 
     ACTIONS = {
         # -- 建图 / 地图管理 --
-        "start_mapping": ([], "开始建图"),
-        "stop_save": (["map_name"], "结束建图并保存（map_name 为新地图名称）"),
+        "start_mapping": (["map_name"], "命名新地图并开始建图"),
+        "stop_save": ([], "结束建图，按开始时的名称保存地图及点位"),
         "stop_discard": ([], "结束建图不保存"),
         "list_maps": ([], "查询已保存地图列表"),
         "current_map": ([], "查询当前工作地图"),
@@ -4145,7 +4145,7 @@ class ControlledSpatialPlugin:
         "delete_map": (["map_id", "map_name"], "删除已保存地图。如果它是当前工作地图，请先用 load_map 加载另一张地图。"),
         "set_current_map": (["map_id", "map_name"], "切换当前工作地图，切换后需重定位"),
         "list_waypoints": (["map_id", "map_name"], "查询地图点位和已记录的位置（未指定地图时用当前工作地图）"),
-        "tag_place": (["waypoint_name"], "将机器人当前地图位姿保存为命名点位"),
+        "tag_place": (["waypoint_name", "description"], "在当前地图或正在建的地图上记录机器人位置，可填写点位描述"),
         "update_waypoint": (["waypoint_name"], "用当前地图位姿更新已记录点位"),
         "delete_waypoint": (["map_id", "map_name", "waypoint_name"], "删除已记录点位"),
         "rename_map": (["map_id", "map_name", "old_name", "new_name"], "重命名地图"),
@@ -4211,13 +4211,19 @@ class ControlledSpatialPlugin:
         # _nav_action_id (settle prior / arm new) must be atomic (MotionPlayPlugin 同款).
         self._nav_lock = threading.Lock()
         self._building_new_map = False
+        if self.waypoint_db.is_file():
+            with closing(sqlite3.connect(self.waypoint_db)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='mapping_session'").fetchone():
+                    self._building_new_map = bool(db.execute(
+                        "SELECT 1 FROM mapping_session WHERE saved = 0").fetchone())
         self.on_mapping_changed = None
 
     def get_tool(self):
         actions = {name: self.ACTIONS[self.PUBLIC_ALIASES.get(name, name)] for name in self.PUBLIC_ACTIONS}
         schema = action_schema(actions, {
-            "map_name": {"type": "string", "description": "保存时为新地图名称，选图时与 map_id 二选一，名称区分大小写"},
+            "map_name": {"type": "string", "description": "开始建图时必填新地图名称，选图时与 map_id 二选一，名称区分大小写"},
             "map_id": {"type": "integer", "description": "地图 ID，与 map_name 二选一，导航时需与重定位地图一致"},
+            "description": {"type": "string", "description": "点位描述（可选）"},
             "old_name": {"type": "string", "description": "地图旧名称"},
             "new_name": {"type": "string", "description": "地图新名称"},
             "waypoint_name": {"type": "string", "description": "点位完整名称（由 list_tags 查询）"},
@@ -4228,8 +4234,8 @@ class ControlledSpatialPlugin:
         })
         schema["properties"]["action"]["description"] = "用 load_map 加载地图并定位。" + self._GLOBAL_RELOCALIZATION_HELP
         for action, (params, _) in actions.items():
-            optional = {"map_id", "map_name", "old_name", "task_id"}
-            if action == "stop_mapping":
+            optional = {"map_id", "map_name", "old_name", "task_id", "description"}
+            if action == "start_mapping":
                 optional.remove("map_name")
             schema["x-action-params"][action]["required"] = [key for key in params if key not in optional]
         # 建图/导航/重定位期间底盘由 ADU 独占 —— 与 loco/auto_charging 同通道。
@@ -4442,25 +4448,27 @@ class ControlledSpatialPlugin:
     def _native_waypoints(self, map_id):
         response = self.nodes.rpc.get_topo_msgs(map_id)
         return [
-            {"name": point.get("name", ""), "point_id": int(point["point_id"]), "pose": point.get("pose")}
+            {"name": point.get("name", ""), "point_id": int(point["point_id"]), "pose": point.get("pose"),
+             **({"description": point["description"]} if point.get("description") else {})}
             for point in ((response.get("data") or {}).get("points") or [])
         ]
 
-    def _list_waypoints(self, map_id):
-        waypoints = self._native_waypoints(map_id)
+    def _list_waypoints(self, map_id, *, draft=False):
+        waypoints = [] if draft else self._native_waypoints(map_id)
         with self._waypoint_lock:
             if self.waypoint_db.is_file():
                 with closing(sqlite3.connect(self.waypoint_db)) as db:
                     db.execute("BEGIN IMMEDIATE")
                     self._init_waypoint_db(db)
-                    rows = db.execute("SELECT w.name, w.pose, i.waypoint_id FROM waypoints w "
+                    rows = db.execute("SELECT w.name, w.pose, i.waypoint_id, i.description FROM waypoints w "
                                       "JOIN waypoint_ids i USING (map_id, name) "
                                       "WHERE w.map_id = ? ORDER BY w.name", (str(map_id),)).fetchall()
                     db.commit()
                 waypoints.extend(
                     {"name": name, "point_id": None, "waypoint_id": waypoint_id,
-                     "source": "recorded", "pose": json.loads(pose)}
-                    for name, pose, waypoint_id in rows
+                     "source": "recorded", "pose": json.loads(pose),
+                     **({"description": description} if description else {})}
+                    for name, pose, waypoint_id, description in rows
                 )
         return {"map_id": map_id, "waypoints": waypoints}
 
@@ -4472,19 +4480,21 @@ class ControlledSpatialPlugin:
         db.execute("CREATE TABLE IF NOT EXISTS waypoint_ids "
                    "(map_id TEXT NOT NULL, name TEXT NOT NULL, waypoint_id TEXT NOT NULL UNIQUE, "
                    "PRIMARY KEY (map_id, name))")
+        if "description" not in {row[1] for row in db.execute("PRAGMA table_info(waypoint_ids)")}:
+            db.execute("ALTER TABLE waypoint_ids ADD COLUMN description TEXT")
         db.execute("INSERT OR IGNORE INTO waypoint_ids (map_id, name, waypoint_id) "
                    "SELECT map_id, name, lower(hex(randomblob(16))) FROM waypoints "
                    "WHERE NOT EXISTS (SELECT 1 FROM waypoint_ids WHERE "
                    "waypoint_ids.map_id = waypoints.map_id AND waypoint_ids.name = waypoints.name)")
 
-    def _write_waypoint(self, action, name, map_id):
-        if action == "tag_place":
+    def _write_waypoint(self, action, name, map_id, *, description=None, mapping_pose=None):
+        if action == "tag_place" and mapping_pose is None:
             _require(not any(point["name"] == name for point in self._native_waypoints(map_id)),
                      f"地图 {map_id} 已有同名点位 {name!r}，请更换 waypoint_name 后再执行 tag_place")
         pose = None
         if action in ("tag_place", "update_waypoint"):
             hint = "地图已更改，请重新加载地图" if action == "tag_place" else None
-            pose = self._localized_pose(map_id, map_changed_hint=hint)
+            pose = mapping_pose if mapping_pose is not None else self._localized_pose(map_id, map_changed_hint=hint)
         self.waypoint_db.parent.mkdir(parents=True, exist_ok=True)
         with self._waypoint_lock, closing(sqlite3.connect(self.waypoint_db)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -4496,8 +4506,8 @@ class ControlledSpatialPlugin:
                                     "ON CONFLICT (map_id, name) DO NOTHING",
                                     (*key, json.dumps(pose)))
                 _require(insert.rowcount == 1, f"地图 {map_id} 已有同名点位 {name!r}，请更换 waypoint_name 后再执行 tag_place")
-                db.execute("INSERT INTO waypoint_ids (map_id, name, waypoint_id) VALUES (?, ?, ?)",
-                           (*key, waypoint_id))
+                db.execute("INSERT INTO waypoint_ids (map_id, name, waypoint_id, description) VALUES (?, ?, ?, ?)",
+                           (*key, waypoint_id, description))
             else:
                 row = db.execute("SELECT i.waypoint_id FROM waypoints w "
                                  "JOIN waypoint_ids i USING (map_id, name) WHERE w.map_id = ? AND w.name = ?",
@@ -4511,7 +4521,7 @@ class ControlledSpatialPlugin:
                 db.execute("UPDATE waypoints SET pose = ? WHERE map_id = ? AND name = ?",
                            (json.dumps(pose), *key))
         return {"map_id": map_id, "name": name, "waypoint_id": waypoint_id,
-                "source": "recorded", "pose": pose}
+                "source": "recorded", "pose": pose, **({"description": description} if description else {})}
 
     @staticmethod
     def _nav_state_name(value):
@@ -4627,27 +4637,67 @@ class ControlledSpatialPlugin:
     def _dispatch_mapping(self, action, args):
         with self._nav_lock:
             _require(self._active_task_id is None, "导航进行中，请等待到达，或用 stop_nav 停止导航后重试")
-            if action == "start_mapping":
-                _require(self._global_relocalization_map is None, "地图正在定位，请等待本次定位结束后重试")
-                response = self.nodes.rpc.start_mapping()
-                self._building_new_map = True
-                self._clear_global_relocalization()
-                self._map_requires_relocalization = True
-                if self.on_mapping_changed:
-                    self.on_mapping_changed()
-                return jsonable(response)
-
-            map_name = self._name(args, "map_name") if action == "stop_save" else None
-            if map_name is not None:
-                _require(not self._maps_named(self._stored_maps(), map_name),
-                         f"已存在名为 {map_name!r} 的地图，请使用其他名称")
-            response = self.nodes.rpc.stop_mapping(map_name)
-            self._building_new_map = False
+            self.waypoint_db.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.waypoint_db)) as db, db:
+                db.execute("CREATE TABLE IF NOT EXISTS mapping_session "
+                           "(slot INTEGER PRIMARY KEY CHECK(slot=1), name TEXT NOT NULL, saved INTEGER NOT NULL)")
+                session = db.execute("SELECT name, saved FROM mapping_session").fetchone()
+                if action == "start_mapping":
+                    name = self._name(args, "map_name")
+                    _require(not session, "请先执行 stop_mapping 完成上次建图")
+                    _require(self._global_relocalization_map is None, "地图正在定位，请等待本次定位结束后重试")
+                    _require(not self._maps_named(self._stored_maps(), name), f"已存在名为 {name!r} 的地图，请使用其他名称")
+                    db.execute("INSERT INTO mapping_session VALUES (1, ?, 0)", (name,))
+                    response = self.nodes.rpc.start_mapping()
+                    db.commit()
+                    self._building_new_map = True
+                    self._clear_global_relocalization()
+                    self._map_requires_relocalization = True
+                else:
+                    _require(session or action == "stop_discard", "请先用 start_mapping 命名并开始建图")
+                    name, saved = session or (None, False)
+                    save = action == "stop_save"
+                    _require(save or not saved, "地图已保存，请用 stop_mapping 完成点位归档")
+                    response = {} if saved else self.nodes.rpc.stop_mapping(name if save else None)
+                    self._building_new_map = False
+                    if save:
+                        db.execute("UPDATE mapping_session SET saved=1")
+                        db.commit()  # Retrying tag assignment must not stop the robot twice.
+                    draft = "draft:" + (name or "")
+                    self._init_waypoint_db(db)
+                    if db.execute("SELECT 1 FROM waypoints WHERE map_id=? LIMIT 1", (draft,)).fetchone():
+                        if save:
+                            map_id = (response.get("data") or {}).get("map_id")
+                            if map_id in (None, "", 0, "0"):
+                                matches = self._maps_named(self._stored_maps(), name)
+                                _require(len(matches) == 1, "地图已保存，暂未确认新地图 ID，请稍后再次执行 stop_mapping 归档点位")
+                                map_id = self._id(matches[0], "map_id")
+                            response = self._map_response(response, map_id=map_id, map_name=name)
+                            for table in ("waypoints", "waypoint_ids"):
+                                db.execute(f"UPDATE {table} SET map_id=? WHERE map_id=?", (str(map_id), draft))
+                        else:
+                            for table in ("waypoints", "waypoint_ids"):
+                                db.execute(f"DELETE FROM {table} WHERE map_id=?", (draft,))
+                    db.execute("DELETE FROM mapping_session")
             if self.on_mapping_changed:
                 self.on_mapping_changed()
-            if map_name is not None:
-                return self._map_response(response, map_name=map_name)
+            if action == "stop_save":
+                return self._map_response(response, map_name=name)
             return jsonable(response)
+
+    def _draft_name(self):
+        with closing(sqlite3.connect(self.waypoint_db)) as db:
+            return db.execute("SELECT name FROM mapping_session WHERE saved=0").fetchone()[0]
+
+    def _mapping_pose(self):
+        live = self.nodes.rpc.get_realtime_map().get("data") or {}
+        pose = live.get("cur_pos") or {}
+        _require(isinstance(pose.get("position"), dict) and live.get("map_info"),
+                 "尚未收到建图位姿，请稍后再执行 tag_place")
+        robot = SpatialMapPlugin._decode_live_map({"map_info": live["map_info"], "cur_pos": pose})["robot"]
+        _require(robot is not None, "建图位姿无效，请稍后再执行 tag_place")
+        x, y, angle = robot
+        return {"position": {"x": x, "y": y}, "angle": angle}
 
     def _start_global_relocalization(self, args, *, load_map=False):
         with self._nav_lock:
@@ -4758,10 +4808,18 @@ class ControlledSpatialPlugin:
                     result = {"state": "ready", "map_id": map_id, "pose": pose}
             return self._with_map_name(result)
         if action == "list_waypoints":
-            result = self._with_map_name(self._list_waypoints(self._map_id(args)))
+            with self._nav_lock:
+                name = self._draft_name() if self._building_new_map else None
+                if name and args.get("map_id") in (None, "", 0, "0") and args.get("map_name") in (None, "", name):
+                    result = self._list_waypoints("draft:" + name, draft=True)
+                    result.update(map_id=None, map_name=name)
+                else:
+                    result = self._with_map_name(self._list_waypoints(self._map_id(args)))
             if requested_action == "list_tags":
                 points = result["waypoints"]
                 return {"tag_names": [point["name"] for point in points],
+                        "tags": [{"tag": p["name"], **({"description": p["description"]} if p.get("description") else {})}
+                                 for p in points],
                         "map_id": result["map_id"], "map_name": result["map_name"],
                         "native_points": [{"name": point["name"], "point_id": point["point_id"]}
                                           for point in points if point["point_id"] is not None]}
@@ -4769,8 +4827,16 @@ class ControlledSpatialPlugin:
         if action in ("tag_place", "update_waypoint", "delete_waypoint"):
             name = self._name(args, "waypoint_name")
             with self._nav_lock:
+                description = args.get("description") if action == "tag_place" else None
+                _require(description is None or isinstance(description, str), "description 必须是文本")
+                description = description.strip() if description else None
+                if self._building_new_map and action == "tag_place":
+                    map_name = self._draft_name()
+                    result = self._write_waypoint(action, name, "draft:" + map_name,
+                                                  description=description, mapping_pose=self._mapping_pose())
+                    return dict(result, map_id=None, map_name=map_name)
                 map_id = self._current_map_id() if action in ("tag_place", "update_waypoint") else self._map_id(args)
-                result = self._write_waypoint(action, name, map_id)
+                result = self._write_waypoint(action, name, map_id, description=description)
             return self._with_map_name(result)
         if action == "rename_map":
             new_name = self._name(args, "new_name")

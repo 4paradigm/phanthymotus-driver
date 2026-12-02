@@ -779,6 +779,10 @@ class RpcDispatchTests(unittest.TestCase):
         self.plugins, self.transport = build_bundle_plugins(self.config)
         self.nodes = next(iter(self.plugins.values())).nodes
 
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        find_plugin(self.plugins, "controlled_spatial").waypoint_db = Path(folder.name) / "waypoints.sqlite3"
+
     # -- mc_mode (MDU :56322, absorbs former mc_state queries + fixed FSM) --
 
     def test_mc_mode_set_action_hits_mdu_56322(self):
@@ -1919,23 +1923,52 @@ class RpcDispatchTests(unittest.TestCase):
 
     def test_controlled_spatial_mapping_start_and_save(self):
         spatial = find_plugin(self.plugins, "controlled_spatial")
-        spatial.dispatch("start_mapping", {})
+        for args in ({}, {"map_name": " "}):
+            with self.assertRaisesRegex(ValueError, "需要 map_name"):
+                spatial.dispatch("start_mapping", args)
+        self.assertFalse(self.transport.calls_to("MappingService", "StartMapping"))
+        spatial.dispatch("start_mapping", {"map_name": "lobby"})
         (url, body), = self.transport.calls_to("MappingService", "StartMapping")
         self.assertIn("10.42.10.11:50807", url)
         self.assertEqual(body["command"], "MappingCommand_START_MAPPING")
         self.assertFalse(body["no_realtime_data"])
         self.transport.responses["MappingService/StopMapping"] = {"data": {"map_id": "3"}}
-        saved = spatial.dispatch("stop_mapping", {"map_name": "lobby"})
+        saved = spatial.dispatch("stop_mapping", {})
         self.assertEqual(saved["data"], {"map_id": "3", "map_name": "lobby"})
         (_, save_body), = self.transport.calls_to("MappingService", "StopMapping")
         self.assertEqual(save_body["command"], "MappingCommand_SAVING_MAP")
         self.assertEqual(save_body["map_name"], "lobby")
-        with self.assertRaisesRegex(ValueError, "需要 map_name"):
-            spatial.dispatch("stop_save", {"map_name": " "})
+        with self.assertRaisesRegex(ValueError, "start_mapping"):
+            spatial.dispatch("stop_mapping", {})
         self.assertEqual(len(self.transport.calls_to("MappingService", "StopMapping")), 1)
         spatial.dispatch("stop_discard", {"map_name": "unused"})
         self.assertEqual(self.transport.calls_to("MappingService", "StopMapping")[-1][1],
                          {"command": "MappingCommand_STOP_MAPPING"})
+
+    def test_mapping_tag_uses_live_pose_and_follows_saved_map(self):
+        spatial = self._localized_spatial(3)
+        spatial.dispatch("start_mapping", {"map_name": "新馆"})
+        with self.assertRaisesRegex(ValueError, "建图位姿"):
+            spatial.dispatch("tag_place", {"waypoint_name": "入口"})
+        self.transport.responses["MappingService/GetRealtimeMapData"] = {"data": {
+            "map_info": {"resolution": 10, "origin": {"position": {"u": 1, "v": 2}}},
+            "cur_pos": {"position": {"u": 6, "v": 4}, "angle": 0.5}}}
+        tag = spatial.dispatch("tag_place", {"waypoint_name": "入口", "description": "前台"})
+        self.assertAlmostEqual(tag["pose"]["position"]["x"], .5)
+        self.assertAlmostEqual(tag["pose"]["position"]["y"], -.2)
+        self.assertAlmostEqual(tag["pose"]["angle"], -.5)
+        self.assertEqual(spatial.dispatch("list_tags", {})["tags"], [{"tag": "入口", "description": "前台"}])
+        self.assertEqual(spatial.dispatch("list_tags", {"map_id": 3})["tags"], [])
+        with self.assertRaisesRegex(ValueError, "归档点位"):
+            spatial.dispatch("stop_mapping", {})
+        self.transport.responses["MappingService/GetStoredMapNames"] = {
+            "data": {"map_lists": [{"map_name": "新馆", "map_id": "4"}]}}
+        saved = spatial.dispatch("stop_mapping", {})
+        self.assertEqual(saved["data"]["map_id"], 4)
+        self.assertEqual(len(self.transport.calls_to("MappingService", "StopMapping")), 1)
+        point, = spatial.dispatch("list_waypoints", {"map_id": 4})["waypoints"]
+        self.assertEqual((point["waypoint_id"], point["pose"], point["description"]),
+                         (tag["waypoint_id"], tag["pose"], "前台"))
 
     def test_controlled_spatial_mapping_actions_do_not_interrupt_navigation(self):
         spatial = find_plugin(self.plugins, "controlled_spatial")
@@ -1983,10 +2016,11 @@ class RpcDispatchTests(unittest.TestCase):
         ]}}
         with tempfile.TemporaryDirectory() as folder:
             spatial.waypoint_db = Path(folder) / "waypoints.sqlite3"
-            spatial.dispatch("tag_place", {"waypoint_name": "自录入口"})
+            spatial.dispatch("tag_place", {"waypoint_name": "自录入口", "description": "接待处"})
             result = spatial.dispatch("list_tags", {})
         self.assertEqual(next(iter(result)), "tag_names")
         self.assertEqual(result, {"tag_names": ["原生入口", "自录入口"], "map_id": 3,
+                                  "tags": [{"tag": "原生入口"}, {"tag": "自录入口", "description": "接待处"}],
                                   "map_name": None,
                                   "native_points": [{"name": "原生入口", "point_id": 1}]})
 
@@ -2206,7 +2240,8 @@ class RpcDispatchTests(unittest.TestCase):
             "update_tag", "navigate_to_tag", "navigate_to_pose",
             "stop_nav", "get_pose",
         })
-        self.assertEqual(actions["stop_mapping"]["required"], ["map_name"])
+        self.assertEqual(actions["start_mapping"]["required"], ["map_name"])
+        self.assertEqual(actions["stop_mapping"]["required"], [])
         self.assertEqual(actions["list_tags"]["params"], ["map_id", "map_name"])
         self.assertEqual(actions["navigate_to_tag"]["params"], ["map_id", "map_name", "waypoint_name"])
         self.assertEqual(actions["navigate_to_tag"]["required"], ["waypoint_name"])
@@ -2260,7 +2295,7 @@ class RpcDispatchTests(unittest.TestCase):
         catalog = [{"map_id": "3", "map_name": "展厅"}, {"map_id": 4, "map_name": "仓库"}]
         self.transport.responses["MappingService/GetStoredMapNames"] = {"data": {"map_lists": catalog}}
         with self.assertRaisesRegex(ValueError, "已存在"):
-            spatial.dispatch("stop_save", {"map_name": " 展厅 "})
+            spatial.dispatch("start_mapping", {"map_name": " 展厅 "})
         with self.assertRaisesRegex(ValueError, "已存在"):
             spatial.dispatch("rename_map", {"map_name": "仓库", "new_name": "展厅"})
         self.assertEqual(self.transport.calls_to("MappingService", "StopMapping"), [])
@@ -3392,6 +3427,10 @@ class SpatialMapTests(unittest.TestCase):
         self.nodes = next(iter(self.plugins.values())).nodes
         self.plugin = find_plugin(self.plugins, "spatial_map")
 
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        find_plugin(self.plugins, "controlled_spatial").waypoint_db = Path(folder.name) / "waypoints.sqlite3"
+
     def test_tool_declares_mapping_topic(self):
         definition = self.plugin.get_tool()
         self.assertEqual(definition["name"], "spatial_map")
@@ -3629,12 +3668,12 @@ class SpatialMapTests(unittest.TestCase):
         self.transport.responses["MappingService/GetRealtimeMapData"] = {"data": live}
         spatial = self.plugin.controlled_spatial
         with patch.object(device, "MAP_TRAJECTORY_POINTS", 2):
-            spatial.dispatch("start_mapping", {})
+            spatial.dispatch("start_mapping", {"map_name": "新地图"})
             for u in range(3):
                 live["cur_pos"]["position"]["u"] = u
                 self.plugin.dispatch("refresh", {})
             spatial.dispatch("stop_discard", {})
-            spatial.dispatch("start_mapping", {})
+            spatial.dispatch("start_mapping", {"map_name": "新地图"})
             self.plugin.dispatch("refresh", {})
         frames = self._decoded_frames()
         self.assertEqual([meta["trajectory_points"] for _, meta in frames], [1, 2, 2, 1])
@@ -3660,7 +3699,7 @@ class SpatialMapTests(unittest.TestCase):
             "map_info": {"width": 1, "height": 1, "resolution": 20},
             "map_data": self._png((1, 1), [127]),
         }}
-        self.plugin.controlled_spatial.dispatch("start_mapping", {})
+        self.plugin.controlled_spatial.dispatch("start_mapping", {"map_name": "新地图"})
         result = self.plugin.dispatch("refresh", {})
         self.assertTrue(result["published"])
         self.assertIsNone(result["map_id"])
@@ -3711,7 +3750,7 @@ class SpatialMapTests(unittest.TestCase):
                 patch.object(self.nodes.rpc, "get_realtime_map", side_effect=delayed_live):
             self.plugin.start()
             try:
-                spatial.dispatch("start_mapping", {})
+                spatial.dispatch("start_mapping", {"map_name": "新地图"})
                 self.assertTrue(reading.wait(2))
                 self.assertEqual(self._decoded_frames()[-1][1]["source"], "empty")
                 self.transport.responses[realtime] = {"data": {
@@ -3723,7 +3762,7 @@ class SpatialMapTests(unittest.TestCase):
                 self.assertEqual(self._decoded_frames()[-1][1]["source"], "live")
                 published.clear()
                 self.transport.responses[current] = {"data": {"map_id": "13"}}
-                spatial.dispatch("stop_mapping", {"map_name": "新地图"})
+                spatial.dispatch("stop_mapping", {})
                 self.assertTrue(published.wait(3))
                 points, meta = self._decoded_frames()[-1]
                 self.assertEqual((meta["source"], meta["active_map"], len(points)), ("saved", 13, 2))
@@ -3746,7 +3785,7 @@ class SpatialMapTests(unittest.TestCase):
             worker.start()
             try:
                 self.assertTrue(started.wait(2))
-                self.plugin.controlled_spatial.dispatch("start_mapping", {})
+                self.plugin.controlled_spatial.dispatch("start_mapping", {"map_name": "新地图"})
                 self.plugin.dispatch("refresh", {})
             finally:
                 release.set()
@@ -3755,7 +3794,7 @@ class SpatialMapTests(unittest.TestCase):
         self.assertEqual([meta["source"] for _, meta in self._decoded_frames()], ["empty"])
 
     def test_background_polling_publishes_live_frames(self):
-        self.plugin.controlled_spatial.dispatch("start_mapping", {})
+        self.plugin.controlled_spatial.dispatch("start_mapping", {"map_name": "新地图"})
         self.transport.responses["MappingService/GetRealtimeMapData"] = {"data": {
             "map_info": {"width": 1, "height": 1, "resolution": 20},
             "map_data": self._png((1, 1), [127]),
