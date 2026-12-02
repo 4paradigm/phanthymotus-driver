@@ -4,12 +4,19 @@ Exactly one visible person must be confirmed for 3 frames and .4 s before
 turning. Empty detections may coast for .3 s from the last confirmed person,
 with linearly reduced yaw speed. Multi-person, invalid or stale input stops it.
 Position and velocity low-pass filters, bounded phase lead and direction guard.
+Voice control subscribes to official DDS rt/audio_msg (String_).
+Start the card once in Canvas, then say STOP/START in Chinese.
+Voice stop pauses motion without destroying subscriptions. Voice start waits
+for new Pose frames and the original 3-frame/.4-second confirmation.
+This consumes ASR results; it does not install or start an ASR model/service.
+Canvas stop fully closes the card and cannot be undone by speech.
 Direct SDK commands are not supervised by SmartMotion's ongoing monitor.
 """
 import math
 import time
 import json
 import threading
+import unicodedata
 
 
 def _finite_number(value):
@@ -105,8 +112,8 @@ class FollowCard:
     X_PREDICT_S = .10         # bounded phase lead (seconds)
     MAX_DX = 3.0              # normalized image widths per second
     LEAD_LIMIT_RATIO = .70    # correction cannot reverse position sign
-    MAX_VYAW = .80           # rad/s; retains original speed limit
-    YAW_GAIN = .95
+    MAX_VYAW = .90           # rad/s; retains original speed limit
+    YAW_GAIN = .99
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
@@ -256,6 +263,57 @@ class FollowCard:
         return {"command": "none", "reason": self.reason}
 
 
+def parse_voice_command(raw, wall_now=None):
+    """Accept exact Chinese commands only; never trigger on a substring.
+
+    Supported ASR payloads: plain text, JSON string, or JSON objects containing
+    text/transcript/recognized_text/result/data (nested objects supported).
+    Unknown schemas are ignored. Explicit partial/failed/stale results ignored.
+    The official example does not specify a fixed JSON result schema.
+    """
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > 8192:
+        return None
+    value = raw.strip()
+    try:
+        value = json.loads(value)
+    except (ValueError, TypeError):
+        if value[:1] in ('{', '[', '"'):
+            return None
+    now = time.time() if wall_now is None else wall_now
+    for _ in range(5):
+        if isinstance(value, str):
+            text = ''.join(ch for ch in unicodedata.normalize('NFKC', value)
+                           if not ch.isspace() and
+                           not unicodedata.category(ch).startswith('P'))
+            return {'停止': 'stop', '停止跟随': 'stop',
+                    '启动': 'start', '启动跟随': 'start',
+                    '继续跟随': 'start'}.get(text)
+        if not isinstance(value, dict):
+            return None
+        if value.get('error'):
+            return None
+        for key in ('is_final', 'final', 'is_end', 'speech_final'):
+            if key in value and value[key] not in (True, 1, 'true', 'True', '1'):
+                return None
+        if value.get('type') in ('partial', 'interim') or value.get('status') in ('partial', 'interim', 'error', 'failed'):
+            return None
+        if 'timestamp' in value:
+            stamp = value['timestamp']
+            if not _finite_number(stamp):
+                return None
+            if stamp > 1e11:  # Unix milliseconds
+                stamp /= 1000.
+            if not -.1 <= now-stamp <= 2.:
+                return None
+        for key in ('text', 'transcript', 'recognized_text', 'result', 'data'):
+            if key in value:
+                value = value[key]
+                break
+        else:
+            return None
+    return None
+
+
 class StationaryFollowPlugin:
     """Canvas card with bounded turns, a pose watchdog and visible decisions."""
 
@@ -268,6 +326,12 @@ class StationaryFollowPlugin:
         self._lock = threading.RLock()
         self._controller = FollowCard(clock=clock)
         self._sdk = None
+        self._voice_sub = None
+        self._voice_generation = 0
+        self._voice_paused = False
+        self._voice_last_action = None
+        self._voice_last_at = None
+        self._voice_last_received = None
         self._motion = motion
         self._admission = admission
         self._base_lock = base_lock or threading.RLock()
@@ -299,7 +363,7 @@ class StationaryFollowPlugin:
     def get_tool(self):
         return {
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
-            "description": "G1 人体位置原地跟随（位置/速度滤波、相位补偿限幅、防反向保护）：连接 pose 的 poses/skeleton，通过官方 LocoClient 原地转向，无需人物 ID。已确认单人后，短暂断检最多缓冲0.3秒并降速；多人、坏帧和断流立即进入暂停逻辑。",
+            "description": "G1 人体位置原地跟随（位置/速度滤波、相位补偿限幅、防反向保护）：连接 pose 的 poses/skeleton，通过官方 LocoClient 原地转向，无需人物 ID。已确认单人后，短暂断检最多缓冲0.3秒并降速；多人、坏帧和断流立即进入暂停逻辑。启动卡片后可说“停止”暂停、“启动”恢复；订阅宇树 rt/audio_msg 识别结果。",
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
@@ -359,12 +423,28 @@ class StationaryFollowPlugin:
                                      history=HistoryPolicy.KEEP_LAST, depth=1)
                     node.create_subscription(String, topic, self._on_message, qos)
                     publisher = node.create_publisher(String, self._output, qos)
+                    from unitree_sdk2py.core.channel import ChannelSubscriber
+                    from unitree_sdk2py.idl.std_msgs.msg.dds_ import String_
+                    self._voice_generation += 1
+                    generation = self._voice_generation
+                    voice_sub = ChannelSubscriber("rt/audio_msg", String_)
+                    # No SDK queue: avoid retaining old speech commands.
+                    voice_sub.Init(lambda msg: self._on_voice_message(msg, generation), 0)
                     self._executor.add_node(node)
                 except Exception as exc:
+                    # Close asynchronously: the DDS callback can be waiting
+                    # on our lock while the reader is being destroyed.
+                    if "voice_sub" in locals():
+                        threading.Thread(target=self._close_voice_reader,
+                                         args=(voice_sub,), daemon=True).start()
                     if "node" in locals():
                         node.destroy_node()
-                    return {"state": "error", "error": f"无法订阅人物姿态流: {exc}"}
+                    return {"state": "error", "error": f"无法初始化 Pose/语音订阅: {exc}"}
                 self._sdk = sdk
+                self._voice_sub = voice_sub
+                self._voice_paused = False
+                self._voice_last_action = self._voice_last_at = None
+                self._voice_last_received = None
                 self._last_motion_at = 0.0
                 self._command_until = self._next_send = 0.0
                 self._stop_result = None
@@ -394,6 +474,7 @@ class StationaryFollowPlugin:
                         "stopping" if self._cleanup_in_progress else
                         "running" if self._node is not None else "idle",
                         "input": self._topic,
+                        "voice": self._voice_status(),
                         "cleanup_fault": self._cleanup_fault,
                         "input_error": self._input_error,
                         "source_resets": self._source_resets,
@@ -401,6 +482,45 @@ class StationaryFollowPlugin:
                         "topic_out": [{"topic": self._output, "format": "data/json"}],
                         "last_decision": dict(self._last_decision)}
         return None
+
+    @staticmethod
+    def _close_voice_reader(subscriber):
+        try:
+            subscriber.Close()
+        except Exception:
+            pass  # inactive session callbacks are rejected by generation/node
+
+    def _voice_status(self):
+        return {"topic": "rt/audio_msg", "subscribed": self._voice_sub is not None,
+                "paused": self._voice_paused,
+                "last_action": self._voice_last_action,
+                "last_received_monotonic": self._voice_last_received,
+                "requires_robot_asr_service": True}
+
+    def _on_voice_message(self, message, generation=None):
+        # A short state-only callback. The existing sole motion worker sends
+        # SetVelocity(0,0,0), preserving RPC serialization and error handling.
+        action = parse_voice_command(getattr(message, "data", None))
+        with self._lock:
+            if (self._node is None or self._shutdown.is_set() or
+                    self._cleanup_in_progress or self._cleanup_fault or
+                    generation is not None and generation != self._voice_generation):
+                return
+            now = self._clock()
+            self._voice_last_received = now
+            if action is None:
+                return
+            if (action == self._voice_last_action and self._voice_last_at is not None
+                    and 0 <= now-self._voice_last_at < .6):
+                return
+            self._voice_last_action, self._voice_last_at = action, now
+            if action == "stop":
+                self._voice_paused = True
+                self._last_decision = self._controller.stop("voice_stop")
+            elif self._voice_paused:
+                self._voice_paused = False
+                self._last_received = None  # old Pose must never resume motion
+                self._last_decision = self._controller.start()
 
     def _on_message(self, message):
         with self._lock:
@@ -447,6 +567,7 @@ class StationaryFollowPlugin:
             return
         payload = {"timestamp": time.time(), "decision": decision,
                    "motion_result": result, "motion_enabled": self._sdk is not None,
+                   "voice": self._voice_status(),
                    "stop_result": self._stop_result, "input_error": self._input_error,
                    "cleanup_fault": self._cleanup_fault, "source_resets": self._source_resets}
         self._publisher.publish(self._message_type(data=json.dumps(payload, ensure_ascii=False)))
@@ -459,6 +580,8 @@ class StationaryFollowPlugin:
         with self._lock:
             if self._shutdown.is_set():
                 return {"command": "stop_move", "reason": "manual_stop"}
+            if self._voice_paused:
+                return {"command": "stop_move", "reason": "voice_stop"}
             if self._last_received is None:
                 return {"command": "none", "reason": "waiting_for_pose"}
             watchdog = self._controller.tick(self._clock()-self._last_received)
@@ -566,6 +689,10 @@ class StationaryFollowPlugin:
         if self._cleanup_fault and self._owned:
             return {"state": "fault", "error": self._cleanup_fault,
                     "base_locked": True}
+        with self._lock:
+            voice_sub, self._voice_sub = self._voice_sub, None
+        if voice_sub is not None:
+            self._close_voice_reader(voice_sub)
         remaining = self._command_until-self._clock()
         if remaining > 0:
             time.sleep(min(remaining, self.COMMAND_S+.1))
@@ -593,6 +720,7 @@ class StationaryFollowPlugin:
                     return {"state": "fault" if self._cleanup_fault else "stopping",
                             "error": self._cleanup_fault, "base_locked": True}
             else:
+                self._voice_generation += 1
                 self._cleanup_in_progress = True
                 self._retired_node, self._node = self._node, None
                 self._topic = ""
