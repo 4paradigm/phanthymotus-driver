@@ -1,3 +1,4 @@
 aiohttp>=3.9,<4
+numpy>=1.21.5,<2
 PyYAML>=6,<7
 protobuf>=4.21,<7
