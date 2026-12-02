@@ -24,6 +24,17 @@ if [[ ! "$WORKER_PYTHON" =~ ^/[a-zA-Z0-9_./-]+$ || ! -x "$WORKER_PYTHON" ]]; the
 fi
 id "$WORKER_USER" >/dev/null
 
+# Container deploy bundles carry common beside the worker. Repository checkouts
+# use the canonical shared source; no maintained copy is introduced here.
+LOGSAFE_SOURCE="$SCRIPT_DIR/common/logsafe.py"
+if [[ ! -f "$LOGSAFE_SOURCE" ]]; then
+  LOGSAFE_SOURCE="$SCRIPT_DIR/../../../../common/logsafe.py"
+fi
+if [[ ! -f "$LOGSAFE_SOURCE" ]]; then
+  echo "Missing common/logsafe.py: copy it to deploy/worker/common/ with the worker bundle." >&2
+  exit 1
+fi
+
 PRIVILEGED=()
 if [[ "$EUID" -ne 0 ]]; then
   PRIVILEGED=(sudo)
@@ -50,6 +61,8 @@ fi
 
 # Sources belong to root, independently of the selected runtime account.
 ${PRIVILEGED[@]+"${PRIVILEGED[@]}"} install -d -o root -g root -m 0755 "$DEST"
+${PRIVILEGED[@]+"${PRIVILEGED[@]}"} install -d -o root -g root -m 0755 "$DEST/common"
+${PRIVILEGED[@]+"${PRIVILEGED[@]}"} install -o root -g root -m 0644 "$LOGSAFE_SOURCE" "$DEST/common/logsafe.py"
 for source in main.py behavior.py check_sdk.py; do
   ${PRIVILEGED[@]+"${PRIVILEGED[@]}"} install -o root -g root -m 0644 "$SCRIPT_DIR/$source" "$DEST/$source"
 done

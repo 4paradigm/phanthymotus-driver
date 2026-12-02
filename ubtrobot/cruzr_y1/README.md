@@ -40,7 +40,7 @@
 
 worker 使用**板端厂商已经提供的官方 SDK Python 环境**；安装器不下载 SDK、不执行 `uv sync`，也不创建或更新虚拟环境。先通过厂商支持的方式准备并验证 SDK，保留对应固件、SDK 版本/制品和解释器环境；导入检查通过不代表硬件兼容性已验证。
 
-将完整 `deploy/worker/` 目录复制到板端。指定实际服务账户和包含 SDK 的 Python **绝对路径**（可指向厂商虚拟环境；路径不含空格）：
+将完整 `deploy/worker/` 目录复制到板端，并将仓库的 `common/logsafe.py` 放入该目录的 `common/logsafe.py`。从仓库直接运行安装器时会自动使用共享源文件；镜像 `/deploy/worker/` 已包含该模块，不维护重复源码。指定实际服务账户和包含 SDK 的 Python **绝对路径**（可指向厂商虚拟环境；路径不含空格）：
 
 ```sh
 WORKER_USER=<实际账户> WORKER_PYTHON=/absolute/vendor-sdk-env/bin/python bash install.sh --check
@@ -71,6 +71,8 @@ CRUZR_Y1_CHASSIS_SERVICE_ID=chassis
 - 相机 `stream_id` 留空时按 get_device_info 的 supported_streams 查询；多路歧义时明确报错，需配置实际 ID / viewpoint，不猜 `color` / `depth`。深度查询 list_supported_stream_profiles 并选择支持的 640×480、16UC1 profile；不支持时明确报错，不误标图像。
 
 相机取帧使用每台相机自己的锁，不阻塞底盘制动。关闭 RGB 只关闭 RGB 流；最后一路流关闭后才关闭相机。worker 状态订阅有超时并释放订阅；RPC 超时取消对应 asyncio task，但不能据此断言硬件未执行。
+
+板端 worker 在导入帮助模块及 SDK 前安装共享 `common.logsafe`，使 Python stdout/stderr 按行原子输出、去除控制字符并限长。HTTP 访问/协议错误记录恢复为带 `[worker-http]` 前缀的日志，请求行使用 unicode_escape 转义并截取最多 200 字符；不记录 RPC 请求体。该 writer 保护 Python 输出，不能保证直接写操作系统 fd 的原生 SDK 日志也经过转换。
 
 ## 公开资料仍缺少的部分
 

@@ -3,6 +3,18 @@
 
 from __future__ import annotations
 
+# Install before importing the SDK, HTTP server or worker helpers. The installer
+# bundles the shared module beside this file; source checkouts use repo common.
+import sys
+from pathlib import Path
+
+_worker_root = Path(__file__).resolve().parent
+_logsafe_root = (_worker_root if (_worker_root / "common/logsafe.py").is_file()
+                 else Path(__file__).resolve().parents[4])
+sys.path.insert(0, str(_logsafe_root))
+from common import logsafe
+logsafe.install()
+
 import asyncio
 import base64
 import dataclasses
@@ -416,7 +428,8 @@ class RosaBackend:
 def make_handler(backend: RosaBackend, runner: AsyncRunner):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
-            return
+            safe = (fmt % args).encode("unicode_escape").decode("ascii")[:200]
+            print(f"[worker-http] {self.address_string()} {safe}", flush=True)
 
         def _send(self, status: int, payload: dict):
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
