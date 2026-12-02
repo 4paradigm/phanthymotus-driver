@@ -4629,8 +4629,11 @@ def build_plugins(config, namespace, ros2):
         from vision_capture import FRAME_KEY, VisionCapturePlugin
         stream = FRAME_KEY.replace("camera_", "", 1)
         if stream in selected_cameras:
+            # 录像在核心域（domain 42）订阅相机与 mic：/agibot_a3/ 下的话题都在
+            # 那里，所以把 executor_core 交给卡片。
             plugins["vision_capture"] = VisionCapturePlugin(
-                nodes, plugins_cfg.get("vision_capture", {}))
+                nodes, plugins_cfg.get("vision_capture", {}),
+                executor=getattr(ros2, "executor_core", None))
         else:
             # 卡片读的是相机镜像的缓存；相机流没选中就永远拍不到。启动时明说，
             # 不要让每次 capture_photo 在运行期空转 CAMERA_UNAVAILABLE。

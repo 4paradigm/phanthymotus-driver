@@ -29,8 +29,12 @@ RUN cd /tmp/a3_ws && \
     rm -rf src build log
 
 WORKDIR /work
+# vision_capture record_video muxes H.264 + AAC with ffmpeg (same apt flags as g1/go1).
+RUN apt-get -o Acquire::AllowInsecureRepositories=true update && \
+    apt-get install -y --no-install-recommends --allow-unauthenticated ffmpeg && \
+    rm -rf /var/lib/apt/lists/*
 COPY common/ /work/common/
-COPY main.py device.py vision_capture.py latest_frames.py domain_bridge.py config.yaml driver.yaml /work/agibot/A3/
+COPY main.py device.py vision_capture.py av_recording.py latest_frames.py domain_bridge.py config.yaml driver.yaml /work/agibot/A3/
 COPY zenoh_bridge.sh jazzy_relay.py jazzy_relay.sh /work/agibot/A3/
 RUN chmod 0755 /work/agibot/A3/zenoh_bridge.sh /work/agibot/A3/jazzy_relay.sh
 COPY resource/ /work/agibot/A3/resource/

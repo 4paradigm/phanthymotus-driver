@@ -108,8 +108,11 @@ class FakeQoSReliabilityPolicy:
 
 
 class FakeExecutor:
+    # rclpy executors expose `.context`; record_av creates its input node on
+    # `executor.context` because A3 never rclpy.init's the default context.
     def __init__(self, *args, **kwargs):
         self.nodes = []
+        self.context = kwargs.get("context")
 
     def add_node(self, node):
         self.nodes.append(node)
@@ -122,8 +125,8 @@ class FakeROS2:
     def __init__(self):
         self.ctx_robot = object()
         self.ctx_core = object()
-        self.executor_robot = FakeExecutor()
-        self.executor_core = FakeExecutor()
+        self.executor_robot = FakeExecutor(context=self.ctx_robot)
+        self.executor_core = FakeExecutor(context=self.ctx_core)
 
 
 def _install_ros_stubs():
@@ -785,7 +788,8 @@ class VisionCaptureTests(unittest.TestCase):
 
     KEY = "camera_chest_front_d457_rgb"
 
-    def _build(self, output_dir, relay=False, camera_streams=None, **capture_cfg):
+    def _build(self, output_dir, relay=False, camera_streams=None, ros2=None,
+               **capture_cfg):
         config = json.loads(json.dumps(BASE_CONFIG))
         camera = dict(FULL_PLUGINS["camera"])
         if camera_streams is not None:
@@ -802,9 +806,9 @@ class VisionCaptureTests(unittest.TestCase):
             }), \
                     patch.dict(sys.modules, {"rclpy.executors": executors}), \
                     patch.object(sys.modules["rclpy"], "executors", executors, create=True):
-                plugins, _ = build_bundle_plugins(config)
+                plugins, _ = build_bundle_plugins(config, ros2=ros2)
         else:
-            plugins, _ = build_bundle_plugins(config)
+            plugins, _ = build_bundle_plugins(config, ros2=ros2)
         return plugins, next(iter(plugins.values())).nodes
 
     def test_card_is_wired_and_gated_by_config(self):
@@ -828,6 +832,18 @@ class VisionCaptureTests(unittest.TestCase):
         names = {d["name"] for d in tool_definitions(plugins)}
         self.assertNotIn("vision_capture", names)
         self.assertEqual(nodes.latest_frames.registered_keys(), ())
+
+    def test_card_holds_the_core_executor_for_recording(self):
+        # record_video subscribes camera + mic on the core domain; the card
+        # only gets there if build_plugins hands over executor_core.  A3's
+        # runtime initialises named contexts and never the default one, so
+        # the recording node must hang off this executor's context too.
+        ros2 = FakeROS2()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plugins, _ = self._build(temp_dir, ros2=ros2)
+        card = find_plugin(plugins, "vision_capture")
+        self.assertIs(card._executor, ros2.executor_core)
+        self.assertIs(ros2.executor_core.context, ros2.ctx_core)
 
     def test_capture_reads_the_cache_and_writes_jpeg(self):
         with tempfile.TemporaryDirectory() as temp_dir:
