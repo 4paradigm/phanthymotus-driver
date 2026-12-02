@@ -926,6 +926,25 @@ class VisionCaptureTests(unittest.TestCase):
         self.assertIsNone(nodes.latest_frames.age("camera_head_left_fisheye"))
 
 
+class AudioTapTests(unittest.TestCase):
+    """The recorder's in-process tap delivers paced PCM and unregisters cleanly."""
+
+    def setUp(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"] = FULL_PLUGINS
+        self.plugins, _ = build_bundle_plugins(config)
+        self.nodes = next(iter(self.plugins.values())).nodes
+
+    def test_tap_receives_frames_and_unregisters(self):
+        tap = self.nodes.register_audio_tap()
+        frame = b"\x00\x01" * 512  # 32 ms at 16 kHz
+        self.nodes._fanout_audio_tap(frame)
+        self.assertEqual(tap.get_nowait(), frame)
+        self.nodes.unregister_audio_tap(tap)
+        self.nodes._fanout_audio_tap(b"after-unregister")
+        self.assertTrue(tap.empty())
+
+
 # ---------------------------------------------------------------------------
 # RPC payload / publisher dispatch tests
 # ---------------------------------------------------------------------------

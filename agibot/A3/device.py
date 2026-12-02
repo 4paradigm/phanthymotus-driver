@@ -1155,21 +1155,7 @@ class A3Nodes:
             # Fan out the same paced frame to in-process taps. Each tap is a
             # bounded queue; a slow consumer drops its oldest frame instead of
             # delaying the downstream publisher.
-            with self._audio_tap_lock:
-                taps = list(self._audio_taps)
-            for tap in taps:
-                frame = bytes(data)
-                try:
-                    tap.put_nowait(frame)
-                except queue.Full:
-                    try:
-                        tap.get_nowait()
-                    except queue.Empty:
-                        pass
-                    try:
-                        tap.put_nowait(frame)
-                    except queue.Full:
-                        pass
+            self._fanout_audio_tap(data)
             # Never catch up by publishing several old frames back-to-back.
             # Once late, restart the real-time clock and discard queued stale
             # frames through the bounded queue instead.
@@ -1177,6 +1163,38 @@ class A3Nodes:
             now = time.monotonic()
             if next_deadline < now - 0.020:
                 next_deadline = now
+
+    def register_audio_tap(self):
+        """Return a bounded queue of the same paced 32 ms PCM frames.
+
+        The recorder consumes this in-process stream instead of subscribing to
+        the bridge-published topic, which it cannot discover on the real robot.
+        """
+        tap = queue.Queue(maxsize=64)
+        with self._audio_tap_lock:
+            self._audio_taps.add(tap)
+        return tap
+
+    def unregister_audio_tap(self, tap):
+        with self._audio_tap_lock:
+            self._audio_taps.discard(tap)
+
+    def _fanout_audio_tap(self, data):
+        with self._audio_tap_lock:
+            taps = list(self._audio_taps)
+        frame = bytes(data)
+        for tap in taps:
+            try:
+                tap.put_nowait(frame)
+            except queue.Full:
+                try:
+                    tap.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    tap.put_nowait(frame)
+                except queue.Full:
+                    pass
 
     def hand_command_layout(self, hand_type):
         """Use the real channel names reported by the installed hand."""
