@@ -1,36 +1,36 @@
-"""Bounded A/V collection loop: spool JPEGs + PCM, validate deadlines.
+"""Bounded A/V collection: spool JPEGs + PCM, own the audio timeline.
 
-This module owns the 68-line collection loop: deadline management (5 s start
-timeout, duration_s window), audio idle detection with dynamic budget, video
-interruption detection (3 s), media clock drift validation (500 ms), spool
-byte limits (256 MB), frame ordering, and AudioTimeline completion.
+This module owns the collection loop — deadline management (5 s start timeout,
+duration_s window), audio idle detection with dynamic budget, video interruption
+detection (3 s), media clock drift validation (500 ms), spool byte limits
+(256 MB), frame ordering — and the primitives it validates against: the sample
+rate, gap budget, spool limit, ``RecordingError``, ``AudioTimeline`` and
+``AudioBurstAssembler``.
 
-Called by ``record_av()`` in ``av_recording.py``; unit-testable in isolation
-by passing an ``InputBuffer`` pre-loaded with fixtures.
+``av_recording`` imports this module one-way; nothing here imports
+``av_recording``.  The loop is unit-testable with the real ``InputBuffer`` or a
+fixture buffer.
 """
 
 from __future__ import annotations
 
+import sys
 import time
 import wave
+from array import array
 from collections import deque
 from pathlib import Path
 from typing import Protocol
 
-try:  # package import in the image; flat import in the offline tests
-    from .av_recording import (
-        MAX_GAP_S,
-        MAX_SPOOL_BYTES,
-        RATE,
-        RecordingError,
-    )
-except ImportError:  # pragma: no cover - exercised by tests/test_av_recording.py
-    from av_recording import (
-        MAX_GAP_S,
-        MAX_SPOOL_BYTES,
-        RATE,
-        RecordingError,
-    )
+RATE = 16000
+MAX_GAP_S = 0.25
+MAX_SPOOL_BYTES = 256 * 1024 * 1024
+
+
+class RecordingError(RuntimeError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
 
 
 class FrameBuffer(Protocol):
@@ -46,6 +46,138 @@ class CollectResult:
     def __init__(self, frames: list[tuple[float, str]], audio_info: dict):
         self.frames = frames  # [(relative_s, filename), …]
         self.audio_info = audio_info  # {audio_samples, audio_gap_s, …}
+
+
+class AudioTimeline:
+    """Place PCM on the video clock, trimming overlap and bounding gap fill."""
+
+    def __init__(self, wav, origin_ns, duration_s):
+        self.wav = wav
+        self.origin_ns = origin_ns
+        self.limit = round(duration_s * RATE)
+        self.position = 0
+        self.padded = 0
+        self.trimmed = 0
+        self.received = 0
+        self.last_stamp = None
+        self.has_signal = False
+        wav.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
+
+    def _pad(self, count):
+        if count > round(MAX_GAP_S * RATE):
+            raise RecordingError("AUDIO_INTERRUPTED", "Microphone PCM gap exceeded 250 ms")
+        self.wav.writeframesraw(b"\0\0" * count)
+        self.position += count
+        self.padded += count
+
+    def add(self, stamp_ns, pcm):
+        if not pcm or len(pcm) % 2 or len(pcm) > RATE * 2:
+            raise RecordingError("INVALID_AUDIO", "Expected bounded mono 16 kHz s16le PCM")
+        if self.last_stamp is not None and stamp_ns <= self.last_stamp:
+            raise RecordingError("INVALID_MEDIA_TIMESTAMP", "PCM timestamps moved backwards or repeated")
+        self.last_stamp = stamp_ns
+        samples = len(pcm) // 2
+        start = round((stamp_ns - self.origin_ns) * RATE / 1e9) - samples
+        end = min(start + samples, self.limit)
+        if end <= 0 or start >= self.limit:
+            return
+        start_clip = max(start, 0)
+        if start_clip > self.position:
+            self._pad(start_clip - self.position)
+        overlap = max(0, self.position - start_clip)
+        if overlap > round(MAX_GAP_S * RATE):
+            raise RecordingError("INVALID_MEDIA_TIMESTAMP", "PCM overlap exceeded 250 ms")
+        begin = max(self.position, start_clip)
+        if begin >= end:
+            return
+        chunk = pcm[(begin - start) * 2:(end - start) * 2]
+        values = array("h", chunk)
+        if sys.byteorder != "little":
+            values.byteswap()
+        self.has_signal = self.has_signal or any(values)
+        self.wav.writeframesraw(chunk)
+        self.received += len(chunk) // 2
+        self.trimmed += overlap
+        self.position = end
+
+    def finish(self):
+        if not self.received:
+            raise RecordingError("AUDIO_UNAVAILABLE", "No microphone PCM covered the recording")
+        self._pad(self.limit - self.position)
+        if self.padded > self.limit * 0.10:
+            raise RecordingError("AUDIO_INTERRUPTED", "More than 10% of audio samples were missing")
+        if not self.has_signal:
+            raise RecordingError("AUDIO_NO_SIGNAL", "Only zero PCM received; check microphone mute/capture")
+        return {"audio_samples": self.position, "audio_gap_s": self.padded / RATE,
+                "audio_overlap_trim_s": self.trimmed / RATE}
+
+
+class AudioBurstAssembler:
+    """Recover sample timing from A3's paced PCM publications.
+
+    A3's media node paces mic chunks at 32 ms with its own clock, so timestamps
+    advance roughly monotonically.  We keep the last stamp of each burst and
+    tolerate small host-clock scheduling jitter between complete bursts.
+    """
+
+    def __init__(self, timeline):
+        self.timeline = timeline
+        self.pending = bytearray()
+        self.last_stamp = None
+        self.adjusted_bursts = 0
+        self.max_adjust_s = 0.
+
+    @property
+    def position(self):
+        return self.timeline.position
+
+    @property
+    def received(self):
+        return self.timeline.received
+
+    @property
+    def pending_duration_s(self):
+        return len(self.pending) / (RATE * 2)
+
+    def add(self, stamp_ns, pcm):
+        if not pcm or len(pcm) % 2 or len(pcm) > RATE * 2:
+            raise RecordingError("INVALID_AUDIO", "Expected bounded mono 16 kHz s16le PCM")
+        if self.last_stamp is not None:
+            delta = (stamp_ns - self.last_stamp) / 1e9
+            if delta <= 0:
+                raise RecordingError("INVALID_MEDIA_TIMESTAMP", "PCM timestamps moved backwards or repeated")
+            if delta > 0.016:
+                self.flush()
+        if len(self.pending) + len(pcm) > RATE * 2:
+            raise RecordingError("INVALID_AUDIO", "PCM publication burst exceeded one second")
+        self.pending.extend(pcm)
+        self.last_stamp = stamp_ns
+
+    def flush(self):
+        if not self.pending:
+            return
+        t = self.timeline
+        samples = len(self.pending) // 2
+        stamp = self.last_stamp
+        start = round((stamp - t.origin_ns) * RATE / 1e9) - samples
+        adjustment = start - t.position
+        # Below a full 32 ms input chunk: do not hide a lost standard packet.
+        # Preserve the sample clock instead of inserting/trimming on each tiny
+        # scheduling fluctuation.
+        if t.received and abs(adjustment) <= round(.020 * RATE):
+            stamp = t.origin_ns + round((t.position + samples) * 1e9 / RATE)
+            if adjustment:
+                self.adjusted_bursts += 1
+                self.max_adjust_s = max(self.max_adjust_s, abs(adjustment) / RATE)
+        t.add(stamp, bytes(self.pending))
+        self.pending.clear()
+
+    def finish(self):
+        self.flush()
+        return {**self.timeline.finish(),
+                "audio_timestamp_mode": "paced_and_pcm_sample_clock",
+                "audio_adjusted_bursts": self.adjusted_bursts,
+                "audio_max_clock_adjust_s": self.max_adjust_s}
 
 
 def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel) -> CollectResult:
@@ -103,7 +235,7 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel) -> Co
                 origin = stamp_ns
                 origin_mono = received - age
                 deadline = origin_mono + duration_s
-                timeline = _make_timeline(wav, origin, duration_s)
+                timeline = AudioBurstAssembler(AudioTimeline(wav, origin, duration_s))
                 for stamp, pcm in pre_audio:
                     timeline.add(stamp, pcm)
                 pre_audio.clear()
@@ -147,13 +279,3 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel) -> Co
             )
         audio_info = timeline.finish()
     return CollectResult(frames, audio_info)
-
-
-def _make_timeline(wav, origin: int, duration_s: int):
-    """Construct AudioBurstAssembler-backed AudioTimeline."""
-    try:
-        from .av_recording import AudioBurstAssembler, AudioTimeline
-    except ImportError:  # pragma: no cover - flat import for offline tests
-        from av_recording import AudioBurstAssembler, AudioTimeline
-
-    return AudioBurstAssembler(AudioTimeline(wav, origin, duration_s))

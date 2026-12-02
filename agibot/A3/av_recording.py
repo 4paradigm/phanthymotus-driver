@@ -10,25 +10,23 @@ import subprocess
 import tempfile
 import threading
 import time
-from array import array
+from dataclasses import dataclass
+from typing import Callable
 from uuid import uuid4
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-import sys
+
+from common import snapshot_archive as sa
 
 
-RATE = 16000
-MAX_GAP_S = 0.25
+try:  # package import in the image; flat import in the offline tests
+    from .media_collect import AudioTimeline, RATE, RecordingError, collect
+except ImportError:  # pragma: no cover - flat import for offline tests
+    from media_collect import AudioTimeline, RATE, RecordingError, collect
+
 ENCODE_TIMEOUT_S = 30
 MAX_QUEUE_BYTES = 16 * 1024 * 1024
-MAX_SPOOL_BYTES = 256 * 1024 * 1024
-
-
-class RecordingError(RuntimeError):
-    def __init__(self, code, message):
-        super().__init__(message)
-        self.code = code
 
 
 class InputBuffer:
@@ -79,138 +77,6 @@ class InputBuffer:
             self.items.clear()
             self.bytes = 0
             self.condition.notify_all()
-
-
-class AudioTimeline:
-    """Place PCM on the video clock, trimming overlap and bounding gap fill."""
-
-    def __init__(self, wav, origin_ns, duration_s):
-        self.wav = wav
-        self.origin_ns = origin_ns
-        self.limit = round(duration_s * RATE)
-        self.position = 0
-        self.padded = 0
-        self.trimmed = 0
-        self.received = 0
-        self.last_stamp = None
-        self.has_signal = False
-        wav.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
-
-    def _pad(self, count):
-        if count > round(MAX_GAP_S * RATE):
-            raise RecordingError("AUDIO_INTERRUPTED", "Microphone PCM gap exceeded 250 ms")
-        self.wav.writeframesraw(b"\0\0" * count)
-        self.position += count
-        self.padded += count
-
-    def add(self, stamp_ns, pcm):
-        if not pcm or len(pcm) % 2 or len(pcm) > RATE * 2:
-            raise RecordingError("INVALID_AUDIO", "Expected bounded mono 16 kHz s16le PCM")
-        if self.last_stamp is not None and stamp_ns <= self.last_stamp:
-            raise RecordingError("INVALID_MEDIA_TIMESTAMP", "PCM timestamps moved backwards or repeated")
-        self.last_stamp = stamp_ns
-        samples = len(pcm) // 2
-        start = round((stamp_ns - self.origin_ns) * RATE / 1e9) - samples
-        end = min(start + samples, self.limit)
-        if end <= 0 or start >= self.limit:
-            return
-        start_clip = max(start, 0)
-        if start_clip > self.position:
-            self._pad(start_clip - self.position)
-        overlap = max(0, self.position - start_clip)
-        if overlap > round(MAX_GAP_S * RATE):
-            raise RecordingError("INVALID_MEDIA_TIMESTAMP", "PCM overlap exceeded 250 ms")
-        begin = max(self.position, start_clip)
-        if begin >= end:
-            return
-        chunk = pcm[(begin - start) * 2:(end - start) * 2]
-        values = array("h", chunk)
-        if sys.byteorder != "little":
-            values.byteswap()
-        self.has_signal = self.has_signal or any(values)
-        self.wav.writeframesraw(chunk)
-        self.received += len(chunk) // 2
-        self.trimmed += overlap
-        self.position = end
-
-    def finish(self):
-        if not self.received:
-            raise RecordingError("AUDIO_UNAVAILABLE", "No microphone PCM covered the recording")
-        self._pad(self.limit - self.position)
-        if self.padded > self.limit * 0.10:
-            raise RecordingError("AUDIO_INTERRUPTED", "More than 10% of audio samples were missing")
-        if not self.has_signal:
-            raise RecordingError("AUDIO_NO_SIGNAL", "Only zero PCM received; check microphone mute/capture")
-        return {"audio_samples": self.position, "audio_gap_s": self.padded / RATE,
-                "audio_overlap_trim_s": self.trimmed / RATE}
-
-
-class AudioBurstAssembler:
-    """Recover sample timing from A3's paced PCM publications.
-
-    A3's media node paces mic chunks at 32 ms with its own clock, so timestamps
-    advance roughly monotonically.  We keep the last stamp of each burst and
-    tolerate small host-clock scheduling jitter between complete bursts.
-    """
-
-    def __init__(self, timeline):
-        self.timeline = timeline
-        self.pending = bytearray()
-        self.last_stamp = None
-        self.adjusted_bursts = 0
-        self.max_adjust_s = 0.
-
-    @property
-    def position(self):
-        return self.timeline.position
-
-    @property
-    def received(self):
-        return self.timeline.received
-
-    @property
-    def pending_duration_s(self):
-        return len(self.pending) / (RATE * 2)
-
-    def add(self, stamp_ns, pcm):
-        if not pcm or len(pcm) % 2 or len(pcm) > RATE * 2:
-            raise RecordingError("INVALID_AUDIO", "Expected bounded mono 16 kHz s16le PCM")
-        if self.last_stamp is not None:
-            delta = (stamp_ns - self.last_stamp) / 1e9
-            if delta <= 0:
-                raise RecordingError("INVALID_MEDIA_TIMESTAMP", "PCM timestamps moved backwards or repeated")
-            if delta > 0.016:
-                self.flush()
-        if len(self.pending) + len(pcm) > RATE * 2:
-            raise RecordingError("INVALID_AUDIO", "PCM publication burst exceeded one second")
-        self.pending.extend(pcm)
-        self.last_stamp = stamp_ns
-
-    def flush(self):
-        if not self.pending:
-            return
-        t = self.timeline
-        samples = len(self.pending) // 2
-        stamp = self.last_stamp
-        start = round((stamp - t.origin_ns) * RATE / 1e9) - samples
-        adjustment = start - t.position
-        # Below a full 32 ms input chunk: do not hide a lost standard packet.
-        # Preserve the sample clock instead of inserting/trimming on each tiny
-        # scheduling fluctuation.
-        if t.received and abs(adjustment) <= round(.020 * RATE):
-            stamp = t.origin_ns + round((t.position + samples) * 1e9 / RATE)
-            if adjustment:
-                self.adjusted_bursts += 1
-                self.max_adjust_s = max(self.max_adjust_s, abs(adjustment) / RATE)
-        t.add(stamp, bytes(self.pending))
-        self.pending.clear()
-
-    def finish(self):
-        self.flush()
-        return {**self.timeline.finish(),
-                "audio_timestamp_mode": "paced_and_pcm_sample_clock",
-                "audio_adjusted_bursts": self.adjusted_bursts,
-                "audio_max_clock_adjust_s": self.max_adjust_s}
 
 
 def prepare_frames(directory, frames, duration_s):
@@ -283,43 +149,49 @@ def make_input_node(video_topic, audio_topic, buffer, context=None):
     return node
 
 
-def _load_collect():
-    """Import the collection loop from its own module (package or flat)."""
-    try:
-        from .media_collect import collect
-    except ImportError:
-        from media_collect import collect
-    return collect
+@dataclass(frozen=True)
+class RecordingHost:
+    """What the recorder needs from the card; the card supplies an adapter."""
+
+    output_dir: Path
+    camera_topic: str
+    audio_topic: str
+    executor: object
+    remove_partial: Callable[[object], object]
+    terminate_encoder: Callable[[object], None]
+
+    @property
+    def context(self):
+        return getattr(self.executor, "context", None)
 
 
-def record_av(plugin, active):
+def record_av(host, session):
     """Collect JPEG/PCM, then mux H.264+AAC through ffmpeg."""
     buffer = InputBuffer()
     node = process = path = temp = None
     complete = False
     try:
-        directory = plugin._output_dir / "videos"
+        directory = host.output_dir / "videos"
         directory.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".av-", dir=str(directory)) as tmp:
             tmp = Path(tmp)
             try:
-                node = make_input_node(plugin._camera_topic, plugin._audio_topic, buffer,
-                                       context=getattr(plugin._executor, "context", None))
-                plugin._executor.add_node(node)
-                result = _load_collect()(buffer, tmp, active["duration_s"], active["cancel_event"])
+                node = make_input_node(host.camera_topic, host.audio_topic, buffer,
+                                       context=host.context)
+                host.executor.add_node(node)
+                result = collect(buffer, tmp, session.duration_s, session.cancel_event)
                 frames, audio_info = result.frames, result.audio_info
             finally:
                 buffer.close()
                 if node is not None:
                     try:
-                        plugin._executor.remove_node(node)
+                        host.executor.remove_node(node)
                     finally:
                         node.destroy_node()
-            with plugin._recording_lock:
-                if active["cancel_event"].is_set():
-                    raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
-                active["state"] = "encoding"
-            images = prepare_frames(tmp, frames, active["duration_s"])
+            if session.cancelled:
+                raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
+            session.set_state("encoding")
+            images = prepare_frames(tmp, frames, session.duration_s)
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             path = directory / ("video_%s.mp4" % stamp)
             # Encode into a hidden temp file: a half-written MP4 must never be
@@ -330,17 +202,16 @@ def record_av(plugin, active):
             with temp.open("xb"):
                 pass
             with tempfile.TemporaryFile() as errors:
-                with plugin._recording_lock:
-                    active["path"] = str(temp)
-                    if active["cancel_event"].is_set():
-                        raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
-                    process = subprocess.Popen(
-                        encoder_command(images, tmp / "audio.wav", temp, active["duration_s"]),
-                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
-                    active["process"] = process
+                session.set_path(str(temp))
+                if session.cancelled:
+                    raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
+                process = subprocess.Popen(
+                    encoder_command(images, tmp / "audio.wav", temp, session.duration_s),
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
+                session.set_process(process)
                 encode_deadline = time.monotonic() + ENCODE_TIMEOUT_S
                 while True:
-                    if active["cancel_event"].wait(0.05):
+                    if session.cancel_event.wait(0.05):
                         raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
                     if time.monotonic() >= encode_deadline:
                         raise RecordingError("ENCODE_TIMEOUT", "FFmpeg exceeded the 30-second encode budget")
@@ -350,26 +221,24 @@ def record_av(plugin, active):
                             raise RecordingError("AV_ENCODE_FAILED", errors.read(4096).decode("utf-8", "replace"))
                         break
             try:
-                os.link(str(temp), str(path))
+                sa.publish_file(temp, path)
             except FileExistsError:
                 raise RecordingError("FILE_EXISTS", "A recording with this timestamp already exists")
             temp.unlink(missing_ok=True)
-            with plugin._recording_lock:
-                active["path"] = str(path)
+            session.set_path(str(path))
         complete = True
         return {"ok": True, "media_type": "video", "file_path": str(path),
                 "include_audio": True, "video_timing": "vfr", "audio_codec": "aac",
                 "timestamp_source": "ros_publish_header",
-                "recorded_duration_s": active["duration_s"], "frames": len(frames),
+                "recorded_duration_s": session.duration_s, "frames": len(frames),
                 "captured_at": datetime.now().astimezone().isoformat(timespec="seconds"),
                 **audio_info}
     except Exception as exc:
         return {"ok": False, "code": getattr(exc, "code", "AV_RECORD_FAILED"), "message": str(exc)}
     finally:
-        plugin._terminate_encoder(process)
-        with plugin._recording_lock:
-            active["process"] = None
+        host.terminate_encoder(process)
+        session.set_process(None)
         if not complete:
             for unfinished in (temp, path):
                 if unfinished is not None:
-                    plugin._remove_partial(unfinished)
+                    host.remove_partial(unfinished)

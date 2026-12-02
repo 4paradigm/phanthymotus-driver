@@ -189,6 +189,20 @@ def test_video_list_delete_and_channel_path(tmp_path):
     assert not clip.exists()
 
 
+def test_publish_file_is_exclusive_and_never_overwrites(tmp_path):
+    temporary = tmp_path / ".clip.mp4"
+    temporary.write_bytes(b"first")
+    destination = tmp_path / "clip.mp4"
+    sa.publish_file(temporary, destination)
+    assert destination.read_bytes() == b"first" and temporary.exists()
+
+    other = tmp_path / ".other.mp4"
+    other.write_bytes(b"second")
+    with pytest.raises(FileExistsError):
+        sa.publish_file(other, destination)
+    assert destination.read_bytes() == b"first"
+
+
 def test_list_all_orders_photos_and_videos_by_mtime(tmp_path):
     """Cross-directory listing is newest-first by mtime, not by filename."""
     for folder, name in (("photos", "photo.jpg"), ("videos", "video.mp4")):
@@ -469,14 +483,42 @@ def test_recording_reports_one_completed_event():
 def test_fields_reach_the_recorder():
     events, received = Events(), {}
 
-    def run(active):
-        received.update(active)
+    def run(session):
+        received.update(duration_s=session.duration_s,
+                        include_audio=session.include_audio,
+                        cancel_event=session.cancel_event)
         return {"ok": True}
 
     slot(events).start(run, duration_s=10, include_audio=True)
     events.wait()
     assert received["duration_s"] == 10 and received["include_audio"] is True
     assert isinstance(received["cancel_event"], threading.Event)
+
+
+def test_completion_waits_for_the_dispatch_response():
+    events = Events()
+    gate = sa.CompletionGate()
+    recorder = sa.RecordingSlot("vision_capture", notify=events, gate=gate)
+    admitted = recorder.start(lambda session: {"ok": True})
+    time.sleep(0.05)
+    assert events.items == []  # the worker finished, but the response is not out
+    gate.release(admitted["action_id"])
+    assert events.wait()[0] == admitted["action_id"]
+
+
+def test_completion_gate_timeout_still_notifies():
+    events = Events()
+    recorder = sa.RecordingSlot("vision_capture", notify=events,
+                                gate=sa.CompletionGate(), response_timeout_s=0.05)
+    admitted = recorder.start(lambda session: {"ok": True})
+    assert events.wait()[0] == admitted["action_id"]
+
+
+def test_release_after_timeout_is_a_no_op():
+    gate = sa.CompletionGate()
+    gate.open("aid")
+    assert gate.wait("aid", 0.01) is False
+    gate.release("aid")
 
 
 def test_only_one_recording_at_a_time_and_the_slot_frees_after_acp():
@@ -545,11 +587,10 @@ def test_stop_cancels_terminates_the_encoder_and_reports_cancelled():
 
     encoder = Encoder()
 
-    def run(active):
-        with recorder.lock:
-            active["process"] = encoder
+    def run(session):
+        session.set_process(encoder)
         entered.set()
-        assert active["cancel_event"].wait(3)
+        assert session.cancel_event.wait(3)
         return {"ok": False, "code": "RECORD_CANCELLED"}
 
     admitted = recorder.start(run)
@@ -577,7 +618,7 @@ def test_cancellation_wins_over_a_finished_encode_and_removes_its_file(tmp_path)
     stopper = threading.Thread(target=recorder.stop)
     stopper.start()
     for _ in range(300):  # 等 stop 先把取消信号打上
-        if recorder._active and recorder._active["cancel_event"].is_set():
+        if recorder._active and recorder._active.cancel_event.is_set():
             break
         threading.Event().wait(0.01)
     release.set()

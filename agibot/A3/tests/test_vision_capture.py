@@ -189,7 +189,8 @@ def test_unknown_action_returns_none(snapshot, latest_frames, tmp_path):
     card, _, _ = make_card(snapshot, latest_frames, tmp_path)
     # MCP 层把 None 翻成 -32601 Unknown tool；卡内不要再造一个错误形状。
     assert card.dispatch("move_base", {}) is None
-    assert card.dispatch("start", {}) is not None  # 生命周期动作保留
+    # start/stop 是 bundle 生命周期，不在 action table 里，但 dispatch 仍应答。
+    assert card.dispatch("start", {}) == {"ok": True, "state": "ready"}
     # 二期录像现在合法：同步返回 queued，不是 None。
     rv = card.dispatch("record_video", {})
     assert rv["ok"] is True
@@ -210,6 +211,18 @@ def test_tool_contract(snapshot, latest_frames):
     assert tool["inputSchema"]["properties"]["photo_name"]["deprecated"] is True
     # 拍照同步返回路径，不申报 x-completion；录像走异步 ACP（x-completion）
     assert "x-completion" in tool["inputSchema"]
+
+
+def test_schema_and_dispatch_share_the_action_table(snapshot, latest_frames, tmp_path):
+    card, _, _ = make_card(snapshot, latest_frames, tmp_path)
+    schema = card.get_tool()["inputSchema"]
+    actions = schema["properties"]["action"]["enum"]
+    assert actions == list(snapshot.ACTIONS)
+    assert set(schema["x-action-params"]) == set(actions)
+    declared = set(schema["properties"])
+    for name, spec in schema["x-action-params"].items():
+        assert set(spec["params"]) <= declared, name
+        assert callable(getattr(card, snapshot.ACTIONS[name]["handler"]))
 
 
 def test_channel_reply_path_follows_env(snapshot, latest_frames, tmp_path, monkeypatch):
@@ -235,17 +248,21 @@ def test_photo_name_alias_is_accepted(snapshot, latest_frames, tmp_path):
 class FakeAV:
     """Stands in for av_recording; each call blocks until the test releases it."""
 
+    class RecordingHost:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
     def __init__(self, outcome=None):
         self.entered = threading.Event()
         self.release = threading.Event()
         self.outcome = outcome or {"ok": True, "media_type": "video"}
         self.seen = []
 
-    def record_av(self, plugin, active):
-        self.seen.append(dict(active))
+    def record_av(self, host, session):
+        self.seen.append(session)
         self.entered.set()
         while not self.release.wait(0.01):
-            if active["cancel_event"].is_set():
+            if session.cancelled:
                 return {"ok": False, "code": "RECORD_CANCELLED", "message": "cancelled"}
         return dict(self.outcome)
 
@@ -273,7 +290,7 @@ def test_recording_is_queued_then_reported_once(snapshot, latest_frames, tmp_pat
     assert queued["include_audio"] is True
     card.response_sent(queued["action_id"])
     assert av.entered.wait(3)
-    assert av.seen[0]["duration_s"] == snapshot.DEFAULT_RECORD_DURATION_S
+    assert av.seen[0].duration_s == snapshot.DEFAULT_RECORD_DURATION_S
     av.release.set()
     event = acp.get(timeout=3)
     assert event["action_id"] == queued["action_id"]
@@ -328,12 +345,12 @@ def test_stop_cancels_the_recording(snapshot, latest_frames, tmp_path, monkeypat
     queued = card.dispatch("record_video", {})
     card.response_sent(queued["action_id"])
     assert av.entered.wait(3)
-    stopped = card.dispatch("stop", {})
+    stopped = card.stop()
     assert stopped["ok"] is True and stopped["action_id"] == queued["action_id"]
     event = acp.get(timeout=3)
     assert event["status"] == "cancelled"
     assert event["result"]["code"] == "RECORD_CANCELLED"
-    assert card.dispatch("stop", {}) == {"ok": True, "state": "idle"}
+    assert card.stop() == {"ok": True, "state": "idle"}
 
 
 def test_audio_option_is_validated(snapshot, latest_frames, tmp_path):
@@ -356,10 +373,10 @@ def test_early_failure_waits_for_the_dispatch_response(snapshot, latest_frames, 
 
 
 def test_record_av_callbacks_exist_on_the_plugin(snapshot, latest_frames, tmp_path):
-    # av_recording.record_av 回调这几个插件属性；改名会在真机录像时才炸。
+    # 卡片用这些属性组 RecordingHost；改名会在真机录像时才炸。
     card, _, _ = make_card(snapshot, latest_frames, tmp_path)
     for name in ("_output_dir", "_camera_topic", "_audio_topic", "_executor",
-                 "_recording_lock", "_terminate_encoder", "_remove_partial"):
+                 "_terminate_encoder", "_remove_partial"):
         assert hasattr(card, name), name
     assert card._camera_topic == "/agibot_a3/camera_chest_front_d457_rgb"
     assert card._audio_topic == "/agibot_a3/mic/audio"

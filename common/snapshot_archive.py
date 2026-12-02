@@ -220,6 +220,16 @@ def _requested_name(image_name, photo_name):
     return validate_filename(name)
 
 
+def publish_file(temporary, destination):
+    """Publish a finished file under *destination*; never overwrite.
+
+    ``os.link`` is atomic and exclusive on POSIX, so two publishers cannot both
+    win and no half-written file ever appears under the final name. The caller
+    removes *temporary* after a successful publish.
+    """
+    os.link(str(temporary), str(destination))
+
+
 def _publish(path, data):
     """Write *data* to a unique hidden temp file, fsync, then publish exclusively.
 
@@ -236,7 +246,7 @@ def _publish(path, data):
             tmp.write(data)
             tmp.flush()
             os.fsync(tmp.fileno())
-        os.link(str(temporary), str(path))
+        publish_file(temporary, path)
         temporary.unlink(missing_ok=True)
     except FileExistsError:
         temporary.unlink(missing_ok=True)
@@ -319,13 +329,101 @@ def terminate_process(process):
             pass
 
 
+class CompletionGate:
+    """Hold each async action's completion until its dispatch response is sent.
+
+    Agent Core registers the pending action only after the MCP response carries
+    its ``action_id``; a fast failure would otherwise race that response and the
+    completion would be lost.  The runtime releases the gate after writing the
+    response (via the plugin's ``response_sent`` hook).
+    """
+
+    def __init__(self):
+        self._events = {}
+        self._lock = threading.Lock()
+
+    def open(self, action_id):
+        with self._lock:
+            self._events[action_id] = threading.Event()
+
+    def release(self, action_id):
+        with self._lock:
+            event = self._events.pop(action_id, None)
+        if event is not None:
+            event.set()
+
+    def wait(self, action_id, timeout):
+        """Wait for the release; drop the entry either way so it cannot leak."""
+        with self._lock:
+            event = self._events.get(action_id)
+        if event is None:
+            return True
+        released = event.wait(timeout)
+        with self._lock:
+            self._events.pop(action_id, None)
+        return released
+
+    def close(self, action_id):
+        with self._lock:
+            self._events.pop(action_id, None)
+
+
+class RecordingSession:
+    """The adapter's view of one admitted recording.
+
+    The adapter reads ``duration_s`` / ``include_audio`` / ``cancelled`` and
+    calls ``set_process`` / ``set_path`` / ``set_state``.  Every state change
+    takes the slot's lock, so :meth:`RecordingSlot.stop` can terminate the
+    encoder without racing the adapter; the mutable dict it replaced had two
+    unowned halves.
+    """
+
+    def __init__(self, action_id, *, lock, duration_s, include_audio):
+        self.action_id = action_id
+        self.started_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        self.duration_s = duration_s
+        self.include_audio = include_audio
+        self.cancel_event = threading.Event()
+        self.state = "recording"
+        self.finished = False
+        self.thread = None
+        self._lock = lock
+        self._process = None
+        self._path = None
+
+    @property
+    def cancelled(self):
+        return self.cancel_event.is_set()
+
+    @property
+    def process(self):
+        with self._lock:
+            return self._process
+
+    def set_process(self, process):
+        with self._lock:
+            self._process = process
+
+    @property
+    def path(self):
+        with self._lock:
+            return self._path
+
+    def set_path(self, path):
+        with self._lock:
+            self._path = path
+
+    def set_state(self, state):
+        with self._lock:
+            self.state = state
+
+
 class RecordingSlot:
     """At most one recording at a time, from admission to exactly one ACP event.
 
-    The adapter passes ``run(active) -> result`` to :meth:`start`; it runs on a
-    daemon thread. ``run`` records and encodes, polls ``active["cancel_event"]``,
-    and may set ``active["process"]`` (so :meth:`stop` can terminate the encoder)
-    and ``active["path"]`` -- holding :attr:`lock` while it touches ``active``.
+    The adapter passes ``run(session) -> result`` to :meth:`start`; it runs on a
+    daemon thread. ``session`` owns the cancel event, the encoder process and the
+    output path; the adapter mutates it only through its methods.
 
     Cancellation wins until the terminal state is committed: output that finished
     encoding after a stop is deleted and reported as RECORD_CANCELLED. The slot
@@ -334,66 +432,76 @@ class RecordingSlot:
     """
 
     def __init__(self, tool, *, lock=None, failure_code="RECORD_FAILED", notify=None,
-                 notify_retries=2, join_timeout_s=6.0):
-        self.lock = lock if lock is not None else threading.Lock()
+                 notify_retries=2, gate=None, response_timeout_s=10.0, join_timeout_s=6.0):
+        # RLock: _run holds the lock while it commits the terminal state and the
+        # session methods it calls re-enter.
+        self.lock = lock if lock is not None else threading.RLock()
         self.last = None  # {"action_id", "status", "result"} of the latest terminal event
         self._tool = tool
         self._failure_code = failure_code
         self._notify = notify
         self._notify_retries = notify_retries
+        self._gate = gate
+        self._response_timeout_s = response_timeout_s
         self._join_timeout_s = join_timeout_s
         self._active = None
 
     def start(self, run, **fields):
-        """Admit one recording; *fields* are copied into ``active`` for ``run``."""
+        """Admit one recording; the adapter's ``run`` receives a session."""
+        duration_s = fields.pop("duration_s", None)
+        include_audio = fields.pop("include_audio", False)
+        if fields:
+            raise TypeError(f"unexpected recording fields: {sorted(fields)}")
         with self.lock:
             if self._active is not None:
                 return {**error("RECORD_IN_PROGRESS", "A video recording is already in progress"),
-                        "action_id": self._active["action_id"]}
-            active = {**fields,
-                      "action_id": f"{self._tool}_record_video_{uuid4().hex}",
-                      "state": "recording",
-                      "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-                      "cancel_event": threading.Event(), "process": None, "path": None,
-                      "finished": False}
-            thread = threading.Thread(target=self._run, args=(run, active), daemon=True,
+                        "action_id": self._active.action_id}
+            action_id = f"{self._tool}_record_video_{uuid4().hex}"
+            session = RecordingSession(
+                action_id, lock=self.lock,
+                duration_s=duration_s, include_audio=include_audio)
+            if self._gate is not None:
+                self._gate.open(action_id)
+            thread = threading.Thread(target=self._run, args=(run, session), daemon=True,
                                       name=f"{self._tool}_record_video")
-            active["thread"] = thread
-            self._active = active
+            session.thread = thread
+            self._active = session
             try:
                 thread.start()
             except Exception as exc:
                 # 线程没起来：释放槽位，不留一个永远“进行中”的录像。
                 self._active = None
+                if self._gate is not None:
+                    self._gate.close(action_id)
                 return error(self._failure_code, f"cannot start recording thread: {exc}")
-        return ok("queued", action_id=active["action_id"])
+        return ok("queued", action_id=session.action_id)
 
     def stop(self):
         """Cancel the running recording, terminate its encoder, wait briefly."""
         with self.lock:
-            active = self._active
-            if active is None:
+            session = self._active
+            if session is None:
                 return ok("idle")
-            if not active["finished"]:
-                active["state"] = "stopping"
-                active["cancel_event"].set()
-            process = active["process"]
+            if not session.finished:
+                session.state = "stopping"
+                session.cancel_event.set()
+            process = session._process
         terminate_process(process)
-        thread = active["thread"]
+        thread = session.thread
         if thread is not threading.current_thread():
             thread.join(timeout=self._join_timeout_s)
-        return ok("stopping" if thread.is_alive() else "idle", action_id=active["action_id"])
+        return ok("stopping" if thread.is_alive() else "idle", action_id=session.action_id)
 
-    def _run(self, run, active):
+    def _run(self, run, session):
         try:
-            result = run(active)
+            result = run(session)
         except Exception as exc:
             result = {"ok": False, "code": self._failure_code, "message": str(exc)}
         if not isinstance(result, dict):
             result = {"ok": False, "code": self._failure_code,
                       "message": f"recorder returned {type(result).__name__}, not a result"}
         with self.lock:
-            if active["cancel_event"].is_set():
+            if session.cancelled:
                 cleanup_error = None
                 if result.get("ok") and result.get("file_path"):
                     cleanup_error = remove_partial(result["file_path"])
@@ -403,26 +511,25 @@ class RecordingSlot:
                     result["cleanup_error"] = cleanup_error
             status = ("completed" if result.get("ok") else
                       "cancelled" if result.get("code") == "RECORD_CANCELLED" else "error")
-            self.last = {"action_id": active["action_id"], "status": status, "result": result}
-            active["state"] = status
-            active["finished"] = True
+            self.last = {"action_id": session.action_id, "status": status, "result": result}
+            session.state = status
+            session.finished = True
         try:
-            response_event = active.get("response_event")
-            if response_event is not None:
+            if self._gate is not None:
                 # Agent Core registers the pending action only after it receives
-                # the dispatch response carrying this action_id. Waiting here
-                # keeps a fast failure from racing that response.
-                if not response_event.wait(timeout=10):
-                    print(f"[{self._tool}] dispatch response not confirmed after 10 s; "
-                          f"notifying action {active['action_id']} anyway", flush=True)
+                # the dispatch response carrying this action_id.
+                if not self._gate.wait(session.action_id, self._response_timeout_s):
+                    print(f"[{self._tool}] dispatch response not confirmed after "
+                          f"{self._response_timeout_s:g} s; "
+                          f"notifying action {session.action_id} anyway", flush=True)
             if self._notify is not None:
-                self._notify(active["action_id"], status, result)
+                self._notify(session.action_id, status, result)
             else:
                 # A dropped completion holds Agent Core's x-completion barrier
                 # until timeout; retry transient HTTP failures a couple of times.
-                acp_notify(active["action_id"], status, result, self._tool,
+                acp_notify(session.action_id, status, result, self._tool,
                            retries=self._notify_retries)
         finally:
             with self.lock:
-                if self._active is active:
+                if self._active is session:
                     self._active = None

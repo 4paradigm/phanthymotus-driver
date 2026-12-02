@@ -208,7 +208,7 @@ def test_mp4_is_published_only_after_a_successful_encode(tmp_path, monkeypatch):
         return types.SimpleNamespace(
             frames=[(0.0, "000000.jpg")], audio_info={"audio_samples": 16000})
 
-    monkeypatch.setattr(av, "_load_collect", lambda: fake_collect)
+    monkeypatch.setattr(av, "collect", fake_collect)
     monkeypatch.setattr(av, "make_input_node", lambda *a, **k: types.SimpleNamespace(
         destroy_node=lambda: None))
     released = threading.Event()
@@ -231,19 +231,20 @@ def test_mp4_is_published_only_after_a_successful_encode(tmp_path, monkeypatch):
         return FakeProcess(cmd)
 
     monkeypatch.setattr(av.subprocess, "Popen", fake_popen)
-    plugin = types.SimpleNamespace(
-        _output_dir=tmp_path, _camera_topic="/cam", _audio_topic="/mic",
-        _executor=types.SimpleNamespace(context=object(),
-                                        add_node=lambda node: None,
-                                        remove_node=lambda node: None),
-        _recording_lock=threading.Lock(),
-        _terminate_encoder=lambda process: None,
-        _remove_partial=lambda path: Path(path).unlink(missing_ok=True))
-    active = {"duration_s": 1, "cancel_event": threading.Event(),
-              "state": "recording", "process": None, "path": None}
+    host = av.RecordingHost(
+        output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
+        executor=types.SimpleNamespace(context=object(),
+                                       add_node=lambda node: None,
+                                       remove_node=lambda node: None),
+        terminate_encoder=lambda process: None,
+        remove_partial=lambda path: Path(path).unlink(missing_ok=True))
+    session = types.SimpleNamespace(
+        duration_s=1, cancel_event=threading.Event(), cancelled=False,
+        set_state=lambda state: None, set_process=lambda process: None,
+        set_path=lambda path: None)
     result = {}
     worker = threading.Thread(
-        target=lambda: result.update(av.record_av(plugin, active)))
+        target=lambda: result.update(av.record_av(host, session)))
     worker.start()
     deadline = time.monotonic() + 3
     while "cmd" not in started and time.monotonic() < deadline:
@@ -274,15 +275,16 @@ def test_record_av_subscribes_in_the_core_domain(tmp_path, monkeypatch):
         raise RuntimeError("abort before collecting")
 
     monkeypatch.setattr(av, "make_input_node", fake_make_input_node)
-    plugin = types.SimpleNamespace(
-        _output_dir=tmp_path, _camera_topic="/cam", _audio_topic="/mic",
-        _executor=types.SimpleNamespace(context="core-domain-context"),
-        _recording_lock=threading.Lock(),
-        _terminate_encoder=lambda process: None,
-        _remove_partial=lambda path: None)
-    active = {"duration_s": 1, "cancel_event": threading.Event(),
-              "state": "recording", "process": None, "path": None}
-    result = av.record_av(plugin, active)
+    host = av.RecordingHost(
+        output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
+        executor=types.SimpleNamespace(context="core-domain-context"),
+        terminate_encoder=lambda process: None,
+        remove_partial=lambda path: None)
+    session = types.SimpleNamespace(
+        duration_s=1, cancel_event=threading.Event(), cancelled=False,
+        set_state=lambda state: None, set_process=lambda process: None,
+        set_path=lambda path: None)
+    result = av.record_av(host, session)
     assert seen["context"] == "core-domain-context"
     assert result["ok"] is False
     assert "abort before collecting" in result["message"]

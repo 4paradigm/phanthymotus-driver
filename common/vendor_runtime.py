@@ -299,9 +299,14 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
                     if result is None:
                         error(-32601, f"Unknown tool: {name}")
                     else:
-                        ok({"content": [{"type": "text", "text": json.dumps(jsonable(result), ensure_ascii=False)}]})
-                        if isinstance(result, dict) and result.get("action_id"):
-                            bundle.action_response_sent(result["action_id"])
+                        try:
+                            ok({"content": [{"type": "text", "text": json.dumps(jsonable(result), ensure_ascii=False)}]})
+                        finally:
+                            # Release even if writing the response failed; the
+                            # gate must not leak. The completion then proceeds
+                            # like any lost callback.
+                            if isinstance(result, dict) and result.get("action_id"):
+                                bundle.action_response_sent(result["action_id"])
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:

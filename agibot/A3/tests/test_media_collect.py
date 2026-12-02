@@ -156,6 +156,33 @@ class TestFrameOrdering:
 
 
 class TestCompletion:
+    def test_collect_uses_the_real_input_buffer(self, tmp_path):
+        # Real InputBuffer pacing: wall-clock stamps, 32 ms audio chunks.
+        from agibot.A3.av_recording import InputBuffer
+        pcm32 = b"\x00\x01" * 512  # 32 ms at 16 kHz, like the A3 media node
+        buf = InputBuffer()
+        stop = threading.Event()
+
+        def feed():
+            next_t = time.monotonic()
+            while not stop.is_set():
+                now = time.time_ns()
+                buf.put("video", now, JPEG)
+                buf.put("audio", now, pcm32)
+                next_t += 0.032
+                time.sleep(max(0, next_t - time.monotonic()))
+
+        thread = threading.Thread(target=feed, daemon=True)
+        thread.start()
+        try:
+            result = collect(buf, tmp_path, 1, threading.Event())
+        finally:
+            stop.set()
+            buf.close()
+            thread.join(1)
+        assert result.frames
+        assert result.audio_info["audio_samples"] > 0
+
     def test_successful_collect(self, tmp_path):
         origin = time.monotonic()
         items = [_frame("video", 0.0, origin), _frame("audio", 0.0, origin)]
