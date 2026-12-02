@@ -1763,9 +1763,9 @@ class LedPlugin:
     KEEPALIVE_INTERVAL_S = 0.5
     ERROR_HOLD_S = 3.0
     STATE_COLORS = {
-        "idle": (16, 16, 16),
-        "thinking": (0, 0, 160),
-        "error": (120, 0, 0),
+        "idle": (96, 96, 96),
+        "thinking": (0, 0, 255),
+        "error": (255, 0, 0),
     }
 
     def __init__(self, config, namespace, executor, proxy):
@@ -1773,6 +1773,7 @@ class LedPlugin:
         self._color = [0, 0, 0]
         self._lock = threading.RLock()
         self._mode = "auto"
+        self._state_colors = dict(self.STATE_COLORS)
         self._state = "idle"
         self._error_until = 0.0
         self._last_ret = None
@@ -1782,9 +1783,9 @@ class LedPlugin:
 
     def get_tool(self):
         return {"name": "led", "type": "actuator", "multiInstance": False,
-                "description": "AS2 RGB LED with interaction-state hooks (thinking, idle, error) and manual RGB control. These states do not indicate robot task outcomes.",
+                "description": "AS2 RGB LED with configurable interaction-state colors (thinking, idle, error) and manual RGB control. These states do not indicate robot task outcomes.",
                 "inputSchema": {"type": "object", "properties": {
-                    "action": {"type": "string", "enum": ["set_color", "off", "auto", "state", "info"]},
+                    "action": {"type": "string", "enum": ["set_color", "set_state_color", "off", "auto", "state", "info"]},
                     "state": {"type": "string", "enum": list(self.STATE_COLORS)},
                     "red": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Red channel 0-255; defaults to 0."},
                     "green": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Green channel 0-255; defaults to 0."},
@@ -1792,10 +1793,11 @@ class LedPlugin:
                     "required": ["action"],
                     "x-action-params": {
                         "set_color": {"params": ["red", "green", "blue"], "description": "Set manual RGB color until auto is selected."},
+                        "set_state_color": {"params": ["state", "red", "green", "blue"], "description": "Set automatic RGB for one interaction state in this driver session; keep the current mode."},
                         "off": {"params": [], "description": "Keep the LED off until auto is selected."},
                         "auto": {"params": [], "description": "Resume automatic interaction-state feedback."},
                         "state": {"params": ["state"], "description": "Update interaction state; manual mode keeps its color. Idle does not clear the 3-second error indication."},
-                        "info": {"params": [], "description": "Read mode, interaction state, selected color and last SDK result."}},
+                        "info": {"params": [], "description": "Read mode, interaction state, configured colors, selected color and last SDK result."}},
                     "x-hooks": {
                         "on_thinking": {"action": "state", "params": {"state": "thinking"}},
                         "on_idle": {"action": "state", "params": {"state": "idle"}},
@@ -1833,6 +1835,7 @@ class LedPlugin:
     def _info(self):
         return {"state": "error" if self._error else "ready",
                 "mode": self._mode, "interaction_state": self._current_state(),
+                "state_colors": {state: list(color) for state, color in self._state_colors.items()},
                 "color": list(self._color), "ret": self._last_ret,
                 "error": self._error}
 
@@ -1840,7 +1843,7 @@ class LedPlugin:
         # Caller holds the lock across the RPC: an old keepalive must never
         # overwrite a newer manual command or a newer interaction state.
         if self._mode == "auto":
-            self._color = list(self.STATE_COLORS[self._current_state()])
+            self._color = list(self._state_colors[self._current_state()])
         try:
             self._last_ret = self._proxy.Audio_LedControl(*self._color)
             self._error = None if self._last_ret == 0 else f"LedControl returned {self._last_ret}"
@@ -1889,7 +1892,7 @@ class LedPlugin:
                 return {**self._info(), "action": action}
         if action == "off":
             color = (0, 0, 0)
-        elif action == "set_color":
+        elif action in ("set_color", "set_state_color"):
             values = []
             try:
                 for key in ("red", "green", "blue"):
@@ -1905,8 +1908,17 @@ class LedPlugin:
             color = tuple(max(0, min(255, value)) for value in values)
         else:
             return None
-        effective_action = "off" if not any(color) else "set_color"
         with self._lock:
+            if action == "set_state_color":
+                state = args.get("state")
+                if not isinstance(state, str) or state not in self.STATE_COLORS:
+                    return {"ret": -1, "accepted": False, "error": "unknown interaction state"}
+                self._state_colors[state] = color
+                if self._mode == "auto":
+                    self._refresh()
+                    self.start(allow_black=True)
+                return {**self._info(), "action": action}
+            effective_action = "off" if not any(color) else "set_color"
             self._mode = "manual"
             self._color = list(color)
             self._refresh()

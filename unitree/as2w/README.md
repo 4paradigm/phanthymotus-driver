@@ -218,18 +218,28 @@ The LED card also declares the platform's existing interaction hooks:
 
 | Hook | `led.state` | Color (RGB) | Meaning |
 | --- | --- | --- | --- |
-| `on_thinking` | `thinking` | Blue `(0, 0, 160)` | A request is being processed. |
-| `on_idle` | `idle` | Dim white `(16, 16, 16)` | This processing turn has ended. |
-| `on_error` | `error` | Red `(120, 0, 0)` for 3 seconds | This processing turn raised an exception. |
+| `on_thinking` | `thinking` | Blue `(0, 0, 255)` | A request is being processed. |
+| `on_idle` | `idle` | White `(96, 96, 96)` | This processing turn has ended. |
+| `on_error` | `error` | Red `(255, 0, 0)` for 3 seconds | This processing turn raised an exception. |
 
 Automatic feedback is enabled initially, and starts sending colors when the
-first hook arrives. The existing 0.5-second keepalive also restores dim white
+first hook arrives. The existing 0.5-second keepalive also restores white
 after the error indication; an immediately following `on_idle` cannot erase
 the red indication. A new `on_thinking` starts the next request's blue light.
 `set_color` and `off` enter manual mode and keep their selected color despite
 hooks; `auto` resumes the latest interaction state. `info` reports `mode`,
 `interaction_state`, the selected `color`, and the last SDK `ret`/`error`.
 These are command results, not a physical LED readback.
+
+Use `set_state_color` with `state` (`thinking`, `idle`, or `error`) and
+`red`, `green`, `blue` (0-255) to customize each automatic color. For example,
+`state=thinking, red=0, green=255, blue=0` makes processing green. Missing or
+blank RGB fields default to 0, and values are clamped to 0-255, just like
+`set_color`. This keeps the current mode and interaction state: automatic
+mode immediately refreshes the active state's color; manual mode retains its
+selected color until `auto`. `info.state_colors` lists the configured palette.
+Colors are kept for the current driver session; restarting restores the
+defaults above. The error indication still lasts 3 seconds.
 
 This uses the existing `x-hooks` mechanism without platform changes. The colors
 describe interaction state only: `on_idle` also runs after exceptions and does
