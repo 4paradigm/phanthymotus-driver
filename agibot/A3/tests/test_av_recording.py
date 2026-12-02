@@ -197,6 +197,69 @@ def test_input_node_uses_the_given_context(monkeypatch):
     assert created == [("a3_av_capture", context)]
 
 
+def test_mp4_is_published_only_after_a_successful_encode(tmp_path, monkeypatch):
+    """ffmpeg writes a hidden temp; list/delete never see a partial MP4."""
+    import threading
+    import types
+
+    def fake_collect(buffer, directory, duration_s, cancel):
+        (directory / "000000.jpg").write_bytes(jpeg())
+        (directory / "audio.wav").write_bytes(b"RIFF")
+        return types.SimpleNamespace(
+            frames=[(0.0, "000000.jpg")], audio_info={"audio_samples": 16000})
+
+    monkeypatch.setattr(av, "_load_collect", lambda: fake_collect)
+    monkeypatch.setattr(av, "make_input_node", lambda *a, **k: types.SimpleNamespace(
+        destroy_node=lambda: None))
+    released = threading.Event()
+    started = {}
+
+    class FakeProcess:
+        def __init__(self, cmd):
+            self.cmd = cmd
+            self.returncode = None
+
+        def poll(self):
+            if not released.is_set():
+                return None
+            Path(self.cmd[-1]).write_bytes(b"mp4")
+            self.returncode = 0
+            return 0
+
+    def fake_popen(cmd, **kwargs):
+        started["cmd"] = cmd
+        return FakeProcess(cmd)
+
+    monkeypatch.setattr(av.subprocess, "Popen", fake_popen)
+    plugin = types.SimpleNamespace(
+        _output_dir=tmp_path, _camera_topic="/cam", _audio_topic="/mic",
+        _executor=types.SimpleNamespace(context=object(),
+                                        add_node=lambda node: None,
+                                        remove_node=lambda node: None),
+        _recording_lock=threading.Lock(),
+        _terminate_encoder=lambda process: None,
+        _remove_partial=lambda path: Path(path).unlink(missing_ok=True))
+    active = {"duration_s": 1, "cancel_event": threading.Event(),
+              "state": "recording", "process": None, "path": None}
+    result = {}
+    worker = threading.Thread(
+        target=lambda: result.update(av.record_av(plugin, active)))
+    worker.start()
+    deadline = time.monotonic() + 3
+    while "cmd" not in started and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert "cmd" in started, "encoder never started"
+    videos = tmp_path / "videos"
+    visible = [p.name for p in videos.iterdir() if not p.name.startswith(".")]
+    assert visible == []  # nothing published while ffmpeg is still running
+    released.set()
+    worker.join(3)
+    assert result["ok"] is True
+    published = Path(result["file_path"])
+    assert published.exists() and published.name.startswith("video_")
+    assert not any(p.name.endswith(".tmp") for p in videos.iterdir())
+
+
 def test_record_av_subscribes_in_the_core_domain(tmp_path, monkeypatch):
     """record_av must build its node on the executor's context, not the default."""
     import threading

@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 from array import array
+from uuid import uuid4
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -294,7 +295,7 @@ def _load_collect():
 def record_av(plugin, active):
     """Collect JPEG/PCM, then mux H.264+AAC through ffmpeg."""
     buffer = InputBuffer()
-    node = process = path = None
+    node = process = path = temp = None
     complete = False
     try:
         directory = plugin._output_dir / "videos"
@@ -321,15 +322,18 @@ def record_av(plugin, active):
             images = prepare_frames(tmp, frames, active["duration_s"])
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             path = directory / ("video_%s.mp4" % stamp)
-            with path.open("xb"):
+            # Encode into a hidden temp file: a half-written MP4 must never be
+            # visible to list/delete, and only a finished file gets published.
+            temp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+            with temp.open("xb"):
                 pass
             with tempfile.TemporaryFile() as errors:
                 with plugin._recording_lock:
-                    active["path"] = str(path)
+                    active["path"] = str(temp)
                     if active["cancel_event"].is_set():
                         raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
                     process = subprocess.Popen(
-                        encoder_command(images, tmp / "audio.wav", path, active["duration_s"]),
+                        encoder_command(images, tmp / "audio.wav", temp, active["duration_s"]),
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
                     active["process"] = process
                 encode_deadline = time.monotonic() + ENCODE_TIMEOUT_S
@@ -339,10 +343,17 @@ def record_av(plugin, active):
                     if time.monotonic() >= encode_deadline:
                         raise RecordingError("ENCODE_TIMEOUT", "FFmpeg exceeded the 30-second encode budget")
                     if process.poll() is not None:
-                        if process.returncode != 0 or not path.stat().st_size:
+                        if process.returncode != 0 or not temp.stat().st_size:
                             errors.seek(0)
                             raise RecordingError("AV_ENCODE_FAILED", errors.read(4096).decode("utf-8", "replace"))
                         break
+            try:
+                os.link(str(temp), str(path))
+            except FileExistsError:
+                raise RecordingError("FILE_EXISTS", "A recording with this timestamp already exists")
+            temp.unlink(missing_ok=True)
+            with plugin._recording_lock:
+                active["path"] = str(path)
         complete = True
         return {"ok": True, "media_type": "video", "file_path": str(path),
                 "include_audio": True, "video_timing": "vfr", "audio_codec": "aac",
@@ -356,5 +367,7 @@ def record_av(plugin, active):
         plugin._terminate_encoder(process)
         with plugin._recording_lock:
             active["process"] = None
-        if not complete and path is not None:
-            plugin._remove_partial(path)
+        if not complete:
+            for unfinished in (temp, path):
+                if unfinished is not None:
+                    plugin._remove_partial(unfinished)

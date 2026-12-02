@@ -306,6 +306,15 @@ def test_delete_refuses_anything_but_a_published_name(tmp_path, name):
     assert (folder / ".x.jpg.tmp").exists()
 
 
+@pytest.mark.parametrize("name", [".video_x.mp4.tmp", "video_x.tmp", "video_x.mp4.part"])
+def test_delete_by_ext_refuses_in_progress_recording_temp(tmp_path, name):
+    folder = tmp_path / "videos"
+    folder.mkdir()
+    (folder / name).write_bytes(b"in flight")
+    assert sa.delete_by_ext(tmp_path, name)["code"] == "INVALID_ARGUMENT"
+    assert (folder / name).exists()
+
+
 def test_delete_matches_the_suffix_case_insensitively(tmp_path):
     folder = tmp_path / "photos"
     folder.mkdir()
