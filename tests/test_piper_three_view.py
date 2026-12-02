@@ -90,6 +90,38 @@ class ThreeViewLiveTests(unittest.TestCase):
         self.node.destroy_node.assert_called_once()
         self.assertEqual(self.call("info")["state"], "idle")
 
+    def test_can_read_robot_domain_and_publish_on_core_domain(self):
+        source = Mock()
+        self.ros2.ctx_robot = object()
+        self.ros2.executor_robot = Mock()
+        node_factory = sys.modules["rclpy.node"].Node
+        node_factory.side_effect = [self.node, source]
+        plugin = ThreeViewLive("piper_test", self.ros2, {"sources": SOURCES, "source_domain": "robot"})
+        self.addCleanup(plugin.stop)
+
+        plugin.start()
+        self.assertEqual(node_factory.call_args_list, [
+            call("piper_three_view_piper_test", context=self.ros2.ctx_core),
+            call("piper_three_view_piper_test_source", context=self.ros2.ctx_robot),
+        ])
+        self.node.create_subscription.assert_not_called()
+        source.create_publisher.assert_not_called()
+        self.ros2.executor_robot.add_node.assert_called_once_with(source)
+        for view, subscription in zip(SOURCES, source.create_subscription.call_args_list, strict=True):
+            self.assertEqual(subscription.args[1], SOURCES[view])
+            sec, ms = divmod(NOW_MS, 1000)
+            message = SimpleNamespace(
+                header=SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=ms * 1_000_000)), data=JPEG,
+            )
+            subscription.args[2](message)
+            self.publishers[view].publish.assert_called_once_with(message)
+
+        plugin.stop()
+        self.ros2.executor_robot.remove_node.assert_called_once_with(source)
+        self.ros2.executor_core.remove_node.assert_called_once_with(self.node)
+        source.destroy_node.assert_called_once()
+        self.node.destroy_node.assert_called_once()
+
     def test_rejects_stale_or_invalid_frames(self):
         self.bundle.start_all()
         self.feed("front", -2001)
@@ -112,6 +144,8 @@ class ThreeViewLiveTests(unittest.TestCase):
             ThreeViewLive("piper_test", self.ros2, {})
         with self.assertRaisesRegex(ValueError, "right"):
             source_topics({"sources": {"front": "/a", "left": "/b"}})
+        with self.assertRaisesRegex(ValueError, "core or robot"):
+            ThreeViewLive("piper_test", self.ros2, {"sources": SOURCES, "source_domain": "unknown"})
         shipped = yaml.safe_load(PIPER_CONFIG.read_text(encoding="utf-8"))["three_view"]
         self.assertFalse(shipped["enabled"])
         self.assertEqual(set(source_topics(shipped)), set(LIVE_NAMES))

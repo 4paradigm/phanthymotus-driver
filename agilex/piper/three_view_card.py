@@ -1,5 +1,6 @@
 """Relay three existing JPEG camera streams as one live three-view sensor card."""
 
+from contextlib import ExitStack
 from threading import RLock
 from time import time_ns
 
@@ -26,12 +27,16 @@ class ThreeViewLive:
     def __init__(self, namespace, ros2, config=None):
         self.ros2 = ros2
         self.sources = source_topics(config)
+        self.source_domain = config.get("source_domain", "core")
+        if self.source_domain not in ("core", "robot"):
+            raise ValueError("three_view.source_domain must be core or robot")
         self.outputs = {
             view: f"/{namespace}/piper/three_view/{name}" for view, name in LIVE_NAMES.items()
         }
         self.node_name = f"piper_three_view_{namespace}"
         self._lock = RLock()
         self._node = None
+        self._cleanup = ExitStack()
         # Per view: frames relayed, frames dropped by reason, last relayed frame.
         self._stats = {view: {"relayed": 0, "dropped": {}, "last_ms": None} for view in LIVE_NAMES}
 
@@ -47,7 +52,7 @@ class ThreeViewLive:
         return definition
 
     def start(self):
-        with self._lock:
+        with self._lock, ExitStack() as cleanup:
             if self._node is not None or self.ros2 is None or self.ros2.ctx_core is None:
                 return
 
@@ -56,29 +61,32 @@ class ThreeViewLive:
             from sensor_msgs.msg import CompressedImage
 
             node = Node(self.node_name, context=self.ros2.ctx_core)
-            try:
-                for view, output in self.outputs.items():
-                    publisher = node.create_publisher(CompressedImage, output, qos_profile_sensor_data)
-                    node.create_subscription(
-                        CompressedImage, self.sources[view],
-                        lambda message, view=view, publisher=publisher:
-                            self._publish(node, view, publisher, message),
-                        qos_profile_sensor_data,
-                    )
-                self.ros2.executor_core.add_node(node)
-            except BaseException:
-                node.destroy_node()
-                raise
-            self._node = node
+            cleanup.callback(node.destroy_node)
+            source = node
+            if self.source_domain == "robot":
+                source = Node(f"{self.node_name}_source", context=self.ros2.ctx_robot)
+                cleanup.callback(source.destroy_node)
+
+            for view, output in self.outputs.items():
+                publisher = node.create_publisher(CompressedImage, output, qos_profile_sensor_data)
+                source.create_subscription(
+                    CompressedImage, self.sources[view],
+                    lambda message, view=view, publisher=publisher:
+                        self._publish(node, view, publisher, message),
+                    qos_profile_sensor_data,
+                )
+            cleanup.callback(self.ros2.executor_core.remove_node, node)
+            self.ros2.executor_core.add_node(node)
+            if source is not node:
+                cleanup.callback(self.ros2.executor_robot.remove_node, source)
+                self.ros2.executor_robot.add_node(source)
+            self._node, self._cleanup = node, cleanup.pop_all()
 
     def stop(self):
         with self._lock:
-            node, self._node = self._node, None
-        if node is not None:
-            try:
-                self.ros2.executor_core.remove_node(node)
-            finally:
-                node.destroy_node()
+            self._node = None
+            cleanup, self._cleanup = self._cleanup, ExitStack()
+        cleanup.close()
 
     @staticmethod
     def _reject_reason(message, now_ms):
