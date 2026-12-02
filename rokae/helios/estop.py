@@ -6,7 +6,7 @@ import threading
 import time
 
 from common.vendor_runtime import tool
-from .feedback import StreamFeedbackClient, validate_url
+from .feedback import StreamFeedbackClient
 
 
 SOURCE_TOPIC = "safety/estop_status"
@@ -81,8 +81,7 @@ class HeliosEstop:
         self._last_state = None
         self._last_publish_at = 0.0
         self._topics = [{"topic": f"/{namespace}/state/estop", "format": "data/json"}]
-        self._default_url = os.getenv("HELIOS_STATE_URL") or config.get("state_url")
-        self._state_url = self._default_url
+        self._state_url = os.getenv("HELIOS_STATE_URL") or config.get("state_url")
         self._clients = self._new_clients(self._state_url, client, power_client, uptime_client)
 
     def _new_clients(self, url, client=None, power_client=None, uptime_client=None):
@@ -108,11 +107,7 @@ class HeliosEstop:
             reconnect_delay_s=self._config.get("reconnect_delay_s", 1),
         )
 
-    def configure_state_url(self, value):
-        if not isinstance(value, str):
-            raise ValueError("state_url must be a string")
-        value = value.strip()
-        url = validate_url(self._default_url if value in ("", "default") else value)
+    def configure_state_url(self, url):
         with self._lock:
             if url == self._state_url:
                 return
@@ -206,11 +201,10 @@ class HeliosEstop:
         if action in ("estop", "read"):
             return {"data": self.payload(), "topic_out": self._topics}
         if action in ("start", "config"):
-            with self._lock:
-                if "state_url" in args:
-                    self.configure_state_url(args["state_url"])
-                if action == "start":
-                    self.start()
+            if "state_url" in args:
+                raise ValueError("Configure the shared state_url on the joints card")
+            if action == "start":
+                self.start()
             return {"state": "running" if action == "start" else "configured", "topic_out": self._topics}
         if action == "stop":
             self.stop()

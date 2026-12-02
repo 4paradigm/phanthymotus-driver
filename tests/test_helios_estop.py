@@ -111,7 +111,8 @@ def test_estop_canvas_stop_releases_ros_resources_and_can_restart(monkeypatch):
     second_node.destroy_node.assert_called_once_with()
 
 
-def test_estop_shared_state_url_switches_all_sources(monkeypatch):
+@pytest.mark.parametrize("use_env_override", [False, True])
+def test_estop_shared_state_url_switches_all_sources(monkeypatch, use_env_override):
     async def scenario():
         connections = {"primary": set(), "alternate": set()}
 
@@ -153,8 +154,11 @@ def test_estop_shared_state_url_switches_all_sources(monkeypatch):
         await site.start()
         base = f"ws://127.0.0.1:{runner.addresses[0][1]}"
         primary, alternate = f"{base}/primary", f"{base}/alternate"
-        monkeypatch.setenv("HELIOS_STATE_URL", primary)
-        config = {"state_url": f"{base}/unused"}
+        if use_env_override:
+            monkeypatch.setenv("HELIOS_STATE_URL", primary)
+        else:
+            monkeypatch.delenv("HELIOS_STATE_URL", raising=False)
+        config = {"state_url": f"{base}/unused" if use_env_override else primary}
         card = HeliosEstop(config)
         joints = HeliosJoints(config, on_state_url_change=card.configure_state_url)
         bundle = DriverBundle([joints, card])
@@ -183,6 +187,11 @@ def test_estop_shared_state_url_switches_all_sources(monkeypatch):
             await dispatch("start")
             await expect_source("primary", "alternate", False, 120)
 
+            for action in ("start", "config"):
+                with pytest.raises(ValueError, match="shared state_url on the joints card"):
+                    await dispatch(action, state_url=alternate)
+            await expect_source("primary", "alternate", False, 120)
+
             for invalid in ("https://localhost/invalid", 1):
                 with pytest.raises(ValueError, match="state_url"):
                     await dispatch("config", tool_name="joints", state_url=invalid)
@@ -205,7 +214,9 @@ def test_estop_shared_state_url_switches_all_sources(monkeypatch):
             await expect_source("primary", "alternate", False, 120)
 
             await dispatch("stop")
-            await dispatch("start", state_url=alternate)
+            await dispatch("start", tool_name="joints", state_url=alternate)
+            assert card.payload()["state"] == "idle"
+            await dispatch("start")
             await expect_source("alternate", "primary", True, 220)
         finally:
             await asyncio.to_thread(bundle.stop_all)
