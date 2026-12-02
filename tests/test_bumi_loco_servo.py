@@ -259,7 +259,8 @@ def test_whole_body_explicit_zero_stops_each_axis_without_slew_residue(velocity)
                "min_vx_mps": 0.45, "full_scale_wz_rads": 1.24}
     card = _card(high_ctrl=high_ctrl, loco=loco, whole_body_calibration=profile)
     loco._walking_mode = SimpleNamespace(
-        dispatch=lambda action, args: {"state": "completed", "mode_verified": True})
+        cancellation_epoch=lambda: 0,
+        dispatch=lambda action, args, **_kwargs: {"state": "completed", "mode_verified": True})
     assert card.dispatch("walking_mode", {"walking_model": "whole_body"})["state"] == "completed"
     assert card._descriptor.zero_immediate is True
     sink = _sink(card)
@@ -390,11 +391,11 @@ def test_canvas_stop_stream_allows_mode_change_and_restart_with_new_calibration(
                "min_wz_rads": 0.5, "min_wz_moving_rads": 0.38}
     card = _card(high_ctrl=high_ctrl, loco=loco, whole_body_calibration=profile)
 
-    def switch(_action, args):
+    def switch(_action, args, **_kwargs):
         high_ctrl.mode = 3 if args["walking_model"] == "whole_body" else 2
         return {"state": "completed", "mode_verified": True}
 
-    loco._walking_mode = SimpleNamespace(dispatch=switch)
+    loco._walking_mode = SimpleNamespace(dispatch=switch, cancellation_epoch=lambda: 0)
     card._executor = object()
     opened, destroyed = [], []
 
@@ -452,12 +453,12 @@ def test_canvas_stop_stream_cancels_inflight_mode_change():
                  whole_body_calibration=loco_servo.DEFAULTS)
     entered, cancelled = threading.Event(), threading.Event()
 
-    def switch(_action, _args):
+    def switch(_action, _args, **_kwargs):
         entered.set()
         assert cancelled.wait(2)
         return {"state": "error", "code": "cancelled", "mode_verified": False}
 
-    loco._walking_mode = SimpleNamespace(dispatch=switch)
+    loco._walking_mode = SimpleNamespace(dispatch=switch, cancellation_epoch=lambda: 0)
     loco._stop_move = cancelled.set
     results = []
     worker = threading.Thread(target=lambda: results.append(
@@ -483,7 +484,7 @@ def _streaming_gait_card(monkeypatch):
     card = _card(high_ctrl=controller, loco=loco, whole_body_calibration=profile)
     opened, destroyed = [], []
 
-    def switch(_action, args):
+    def switch(_action, args, **_kwargs):
         controller.mode = 3 if args["walking_model"] == "whole_body" else 2
         return {"state": "completed", "mode_verified": True}
 
@@ -492,7 +493,7 @@ def _streaming_gait_card(monkeypatch):
         opened.append(node)
         return node
 
-    loco._walking_mode = SimpleNamespace(dispatch=switch)
+    loco._walking_mode = SimpleNamespace(dispatch=switch, cancellation_epoch=lambda: 0)
     card._executor = object()
     monkeypatch.setattr(card, "_open", open_node)
     monkeypatch.setattr(card, "_destroy_node", destroyed.append)
@@ -647,7 +648,7 @@ def test_paused_mode_switch_blocks_resume_and_remains_cancellable(monkeypatch, c
     entered, cancelled = threading.Event(), threading.Event()
     original_sink = card._sink
 
-    def switch(_action, _args):
+    def switch(_action, _args, **_kwargs):
         entered.set()
         assert cancelled.wait(2)
         return {"state": "error", "code": "cancelled"}
@@ -726,6 +727,32 @@ def test_the_repeat_thread_publishes_nothing_in_dry_run():
     finally:
         card._stop_repeat()
     assert loco.published == []
+
+
+@pytest.mark.parametrize("initial_mode, observed_mode", [
+    (2, 3), (3, 2), (2, 26), (3, 30), (2, None),
+])
+def test_repeat_rechecks_gait_without_a_new_command(monkeypatch, initial_mode, observed_mode):
+    controller, loco = FakeHighCtrl(mode=initial_mode), FakeLoco()
+    card = _card(high_ctrl=controller, loco=loco,
+                 whole_body_calibration={**loco_servo.DEFAULTS,
+                                         "full_scale_vx_mps": 0.5, "min_vx_mps": 0.45})
+    card._select_walking_model("whole_body" if initial_mode == 3 else "lower_body")
+    card._running = True
+    card._sink = _sink(card)
+    card._on_message(SimpleNamespace(data=json.dumps(_command([0.45, 0, 0, 0, 0, 0]))))
+    assert card._target[0] > 0
+    before = len(loco.published)
+
+    controller.mode = observed_mode
+    controller._raises = observed_mode is None
+    # Run one actual repeat iteration, without timing or another input frame.
+    monkeypatch.setattr(card._repeat_stop, "wait", lambda _period: card._repeat_stop.set())
+    card._repeat_loop()
+
+    assert loco.published[before:] and set(loco.published[before:]) == {(0, 0, 0)}
+    assert card._target == (0, 0, 0)
+    assert card._last_command["verdict"] == "REJECTED"
 
 
 def test_a_refused_command_stops_the_robot_rather_than_leaving_it_walking():

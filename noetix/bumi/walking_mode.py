@@ -40,6 +40,7 @@ class WalkingModePlugin:
         self._discovery_timeout = _timeout(plugin_config, "discovery_timeout_s", 3.0)
         self._verify_timeout = _timeout(plugin_config, "verify_timeout_s", 4.0)
         self._cancel = threading.Event()
+        self._cancel_epoch = 0
         self._dispatch_lock = threading.Lock()
         self._state_lock = threading.Lock()
 
@@ -69,10 +70,16 @@ class WalkingModePlugin:
     def cancel_and_brake(self):
         """Serialize cancellation and braking with mode writes and completion."""
         with self._state_lock:
+            self._cancel_epoch += 1
             self._cancel.set()
             yield
 
-    def dispatch(self, action: str, args: dict) -> dict | None:
+    def cancellation_epoch(self) -> int:
+        """Snapshot stops before a shared card registers its request."""
+        with self._state_lock:
+            return self._cancel_epoch
+
+    def dispatch(self, action: str, args: dict, *, cancel_epoch: int | None = None) -> dict | None:
         if action != "walking_mode":
             return None
         model = args.get("walking_model")
@@ -83,9 +90,11 @@ class WalkingModePlugin:
                 "command_sent": False,
                 "error": "walking_model 必须为 lower_body 或 whole_body。",
             }
-        # Only the active request is cancelled. A later request can be made
-        # through either locomotion card without a separate start action.
+        # A stop after the shared card accepted this request must survive the
+        # cancellation reset here. Fresh later requests still need no start.
         with self._state_lock:
+            if cancel_epoch is not None and cancel_epoch != self._cancel_epoch:
+                return self._error("cancelled", model, "切换已取消。")
             if not self._dispatch_lock.acquire(blocking=False):
                 return self._error("busy", model, "已有模式切换正在执行。")
             self._cancel.clear()

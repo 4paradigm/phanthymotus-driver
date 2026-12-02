@@ -569,13 +569,16 @@ class LocoServoPlugin:
         if walking_mode is None:
             return {"state": "error", "command_sent": False,
                     "error": "行走模式切换未启用。"}
+        # Read outside the servo lock: braking takes the backend lock first.
+        cancel_epoch = walking_mode.cancellation_epoch()
         with self._lock:
             if self._mode_switching or (self._running and not self._paused):
                 return {"state": "error", "command_sent": False,
                         "error": "请先执行 pause 并确认机器人站稳，再切换行走模式。"}
             self._mode_switching = True
         try:
-            result = walking_mode.dispatch("walking_mode", {"walking_model": model})
+            result = walking_mode.dispatch("walking_mode", {"walking_model": model},
+                                           cancel_epoch=cancel_epoch)
             if result.get("state") == "completed":
                 with self._lock:
                     changed = model != self._walking_model
@@ -1079,7 +1082,11 @@ class LocoServoPlugin:
                     if self._sink is not None:
                         self._tick_watchdog(self._sink)
                     if not self._dry_run and not self._paused:
-                        self._publish(*self._target)
+                        posture = self._posture_problem() if any(self._target) else ""
+                        if posture:
+                            self._refuse_posture(posture)
+                        else:
+                            self._publish(*self._target)
             self._repeat_stop.wait(period)
 
     def _set_activity(self, state: str, event: str, reason: str = ""):

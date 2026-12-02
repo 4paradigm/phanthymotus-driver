@@ -446,6 +446,57 @@ def test_busy_request_cannot_clear_cancellation_before_write(make_backend):
         assert not loco.preemptions and not loco.reserved
 
 
+@pytest.mark.parametrize("cancel_action", ["pause", "stop", "stop_stream", "stop_move"])
+@pytest.mark.parametrize("initial_mode, model", [(2, "whole_body"), (3, "lower_body")])
+def test_stop_before_servo_enters_backend_preserves_cancellation(
+        make_backend, monkeypatch, cancel_action, initial_mode, model):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "noetix" / "bumi"))
+    from loco_servo import DEFAULTS, LocoServoPlugin
+
+    entered, release = threading.Event(), threading.Event()
+    with AppPeer(FakeHighController(initial_mode)) as peer, ThreadPoolExecutor(max_workers=1) as pool:
+        backend, loco = make_backend(peer)
+        loco._walking_mode = backend
+        monkeypatch.setattr(loco, "attach_servo", lambda _servo: None, raising=False)
+
+        def brake():
+            with backend.cancel_and_brake():
+                pass
+
+        loco._stop_move = brake
+        servo = LocoServoPlugin({"dry_run": True, "whole_body_calibration": DEFAULTS},
+                                "test", None, peer.high, loco_plugin=loco)
+        servo._select_walking_model("lower_body" if initial_mode == 2 else "whole_body")
+        servo._running = servo._paused = True
+        dispatch = backend.dispatch
+
+        def delayed_dispatch(*args, **kwargs):
+            entered.set()
+            assert release.wait(3)
+            return dispatch(*args, **kwargs)
+
+        monkeypatch.setattr(backend, "dispatch", delayed_dispatch)
+        # A previous stop must not permanently prevent fresh requests.
+        brake()
+        future = pool.submit(servo.dispatch, "walking_mode", {"walking_model": model})
+        try:
+            assert entered.wait(2)
+            if cancel_action == "stop_move":
+                brake()
+            else:
+                stopped = servo.dispatch(cancel_action, {})
+                assert stopped["state"] == ("paused" if cancel_action == "pause" else "idle")
+        finally:
+            release.set()
+        result = future.result(timeout=3)
+        assert result.get("code") == "cancelled"
+        assert result["command_sent"] is False and result["mode_verified"] is False
+        assert peer.requests == [] and peer.high.mode == initial_mode
+        retry = servo.dispatch("walking_mode", {"walking_model": model})
+        assert retry["state"] == "completed" and retry["mode_verified"] is True
+        servo.dispatch("stop", {})
+
+
 def test_cancel_during_second_confirmation_cannot_report_success_and_allows_retry(make_backend):
     entered, release = threading.Event(), threading.Event()
     with AppPeer() as peer, ThreadPoolExecutor(max_workers=1) as pool:
