@@ -1280,8 +1280,8 @@ class RpcDispatchTests(unittest.TestCase):
             result = tts.dispatch("speak", {"text": "你好"})
             tts.dispatch("stop_trace_id", {"trace_id": ""})
             time.sleep(0.5)
-            (action_id, status, _, tool_name), = captured
-            self.assertEqual(action_id, result["action_id"])
+            # Other asynchronous card tests can still be posting completions.
+            (_, status, _, tool_name), = [entry for entry in captured if entry[0] == result["action_id"]]
             self.assertEqual(status, "cancelled")
             self.assertEqual(tool_name, "tts")
         finally:
