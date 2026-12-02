@@ -17,11 +17,11 @@ COPY requirements.txt /driver/rokae/helios/requirements.txt
 ARG PYPI_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple
 RUN python3 -m pip install --no-cache-dir -i ${PYPI_MIRROR} -r /driver/rokae/helios/requirements.txt
 COPY common/__init__.py common/vendor_runtime.py common/logsafe.py common/camera_info.py /driver/common/
-COPY __init__.py main.py device.py model.py feedback.py battery.py camera.py camera_capture.py chassis_battery_pb2.py config.yaml driver.yaml /driver/rokae/helios/
+COPY __init__.py main.py device.py model.py feedback.py battery.py estop.py camera.py camera_capture.py chassis_battery_pb2.py config.yaml driver.yaml /driver/rokae/helios/
 COPY resource/ /driver/rokae/helios/resource/
 COPY deploy/ /deploy/
 ENV PYTHONPATH=/driver PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 videorate >/dev/null \
-    && /bin/bash -c 'source /opt/ros/humble/setup.bash && python3 -c "import rclpy; from rokae.helios.battery import HeliosBattery; from rokae.helios.device import HeliosJoints; from rokae.helios.camera import HeliosCamera"'
+    && /bin/bash -c 'source /opt/ros/humble/setup.bash && python3 -c "import rclpy; import rokae.helios.main"'
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && exec python3 -m rokae.helios.main"]
