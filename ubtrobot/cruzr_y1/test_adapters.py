@@ -439,3 +439,60 @@ class SkillLifecycleTests(unittest.TestCase):
                 self.assertEqual([], worker.calls)
                 self.assertIsNone(card.active)
                 self.assertIsNone(gate.owner)
+
+class LocoLifecycleTests(unittest.TestCase):
+    def test_canvas_stop_cancels_refresh_and_waits_for_physical_feedback(self):
+        driven, stop_feedback, done = threading.Event(), threading.Event(), threading.Event()
+        class Worker(MappingWorker):
+            def call(self, method, **params):
+                out = super().call(method, **params)
+                if method == 'chassis.drive':
+                    driven.set()
+                if method == 'chassis.status':
+                    return {'moving': not stop_feedback.is_set()}
+                return out
+        worker, gate, notifications = Worker({}), MotionGate(), []
+        def notify(*args):
+            notifications.append(args)
+            done.set()
+        card = TimedLocoPlugin({}, worker, gate, notify)
+        out = card.dispatch('move', {'vx': .05, 'vy': 0, 'vyaw': 0,
+                                     'duration': 60, 'confirm_motion': True})
+        try:
+            self.assertTrue(driven.wait(1))
+            stopped = card.dispatch('stop', {})
+            self.assertEqual('idle', stopped['state'])
+            self.assertEqual('stopping', stopped['physical_state'])
+            self.assertFalse(stopped['terminal_confirmed'])
+            self.assertEqual(out['action_id'], gate.owner)
+            self.assertFalse(done.is_set())
+            self.assertTrue(card._active[1].is_set())
+            stop_index = next(i for i, (method, _) in enumerate(worker.calls) if method == 'chassis.stop')
+        finally:
+            stop_feedback.set()
+            self.assertTrue(done.wait(2))
+        self.assertNotIn('chassis.drive', [method for method, _ in worker.calls[stop_index:]])
+        self.assertEqual('cancelled', notifications[0][1])
+        self.assertIsNone(gate.owner)
+
+    def test_stop_failure_retains_cancellation_and_ownership(self):
+        worker = MappingWorker({'chassis.stop': WorkerError('offline')})
+        gate = MotionGate()
+        card = TimedLocoPlugin({}, worker, gate)
+        cancelled = threading.Event()
+        card._active = ('cruzr_move_owned', cancelled)
+        gate.claim('cruzr_move_owned')
+        out = card.stop()
+        self.assertEqual('error', out['state'])
+        self.assertEqual('unknown', out['physical_state'])
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual('cruzr_move_owned', gate.owner)
+
+    def test_idle_lifecycle_stop_does_not_brake_another_cards_navigation(self):
+        worker, gate = MappingWorker({}), MotionGate()
+        card = TimedLocoPlugin({}, worker, gate)
+        self.assertEqual({'state': 'idle'}, card.dispatch('stop', {}))
+        gate.claim('cruzr_nav_owned')
+        self.assertEqual({'state': 'idle'}, card.stop())
+        self.assertEqual([], worker.calls)
+        self.assertEqual('cruzr_nav_owned', gate.owner)

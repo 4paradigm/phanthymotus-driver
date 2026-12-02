@@ -29,6 +29,7 @@
 ## 动作完成与冲突处理
 
 - `loco.move` 持续刷新底盘看门狗，到时或取消后发 stop，看到 `moving=false` 才完成 ACP。速度 admission cap 默认 0.1 m/s、0.2 rad/s；看门狗默认 100 ms。
+- `loco` 画布生命周期 stop 同样取消本卡限时移动并制动；idle 仅指卡片生命周期，physical_state/terminal_confirmed 表示停车反馈是否已确认。后台最终制动和 ACP 完成前保留运动资源，制动失败返回 error；空闲 loco 卡停止不会制动其他卡占用的导航工作流。
 - `arm.move_pos` / `set_positions` 返回 action_id，后台等待关节反馈进入 0.02 rad 容差后完成 ACP。SDK JointTarget 的未使用字段显式传 None。并发位置动作会拒绝，不偷偷排队。
 - `nav`、`localization`、`lift` 动态读取 `skill-catalog`，使用实际包 ID 和最高已注册版本；跨包同名时拒绝执行。仅允许 Navigation、Localization、Lift 三种技能。用官方 WorkflowRepository 创建本驱动工作流，再通过 WorkflowScheduler 启动和观察。
 - 只有 `succeeded`、`failed`、`stopped` 终态能结束对应物理动作。cancel 是请求，不能当成已停止。网络故障或超时保留 action_id / 工作流 ID，报告结果未知，可用 action_status / cancel 恢复核对。
