@@ -159,7 +159,8 @@ class InexHeadSession:
         if any(topic not in self.state or time.monotonic() - self.state[topic][0] > 1
                for topic in TOPICS):
             raise RuntimeError("Missing or stale iNex feedback")
-        if self.state[TOPICS[2]][1].get("estop_active") not in (0, False):
+        estop = self.state[TOPICS[2]][1].get("estop_active")
+        if estop is not False and not (type(estop) is int and estop == 0):
             raise RuntimeError("Emergency stop active or unknown")
         system = self.state[TOPICS[1]][1]
         power = system.get("powered_mask")
@@ -167,11 +168,13 @@ class InexHeadSession:
             raise RuntimeError("Invalid iNex power feedback")
         if require_power and not power & HEAD_POWER_MASK:
             raise RuntimeError("Head is not powered")
-        if system.get("profile") != JOINT_POSITION_PROFILE:
+        profile = system.get("profile")
+        if type(profile) is not int or profile != JOINT_POSITION_PROFILE:
             raise RuntimeError("iNex 当前未处于关节位置控制模式")
         allowed_states = ((CONTROLLER_READY, CONTROLLER_RUNNING) if require_power
                           else (CONTROLLER_IDLE, CONTROLLER_READY, CONTROLLER_RUNNING))
-        if system.get("state") not in allowed_states:
+        state = system.get("state")
+        if type(state) is not int or state not in allowed_states:
             raise RuntimeError("iNex 控制器当前未就绪")
         plan = self.state[TOPICS[3]][1]
         states = [plan.get(group, {}).get("planner_state")
@@ -179,16 +182,19 @@ class InexHeadSession:
         # This firmware can omit the head planner when idle.
         if "head" in plan:
             states.append(plan["head"].get("planner_state"))
-        if any(state not in (0, 1, 2, 3) for state in states):
+        if any(type(state) is not int or state not in (0, 1, 2, 3) for state in states):
             raise RuntimeError("Unknown or failed planner state")
         active = plan.get("global_active")
-        if active not in (0, 1):
+        if type(active) is not int or active not in (0, 1):
             raise RuntimeError("Unknown planner activity")
         return bool(active or any(state in (1, 2) for state in states))
 
     async def head_limits(self):
         reply = await self.rpc("robot/get_soft_limits", {"part": HEAD_MOTION_PART}, timeout=2)
-        if not isinstance(reply, dict) or reply.get("status") != 0 or reply.get("n") != 2:
+        if not isinstance(reply, dict):
+            raise RuntimeError("iNex 未返回有效的头部软限位")
+        status, axes = reply.get("status"), reply.get("n")
+        if type(status) is not int or status != 0 or type(axes) is not int or axes != 2:
             raise RuntimeError("iNex 未返回有效的头部软限位")
         lower, upper = reply.get("q_min_deg"), reply.get("q_max_deg")
         if (not isinstance(lower, list) or not isinstance(upper, list)
@@ -259,7 +265,8 @@ class InexHeadSession:
         self.motion_requested = True
         reply = await self.rpc("robot/start_movetojoint",
                                dict(positions, part=HEAD_MOTION_PART, speed_scale=speed))
-        if not isinstance(reply, dict) or reply.get("motion_active") != 1:
+        active = reply.get("motion_active") if isinstance(reply, dict) else None
+        if type(active) is not int or active != 1:
             raise RuntimeError("iNex did not start head motion")
         wait_seconds = max(8.0, 4.0 + 2 * travel_deg / (speed * HEAD_PTP_MAX_SPEED_DEG_S))
         deadline = time.monotonic() + wait_seconds

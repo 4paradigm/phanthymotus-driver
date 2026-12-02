@@ -236,6 +236,29 @@ def test_head_rejects_boolean_position_received_with_heartbeat(monkeypatch):
     assert not session.motion_requested
 
 
+@pytest.mark.parametrize(("topic", "field", "value", "message"), [
+    ("robot/system_status", "profile", True, "关节位置控制"),
+    ("robot/system_status", "state", True, "未就绪"),
+    ("plan/status", "global_active", False, "Unknown planner activity"),
+    ("plan/status", "left_arm", {"planner_state": False}, "Unknown or failed planner state"),
+    ("plan/status", "head", {"planner_state": False}, "Unknown or failed planner state"),
+    ("safety/estop_status", "estop_active", 0.0, "Emergency stop"),
+])
+def test_head_rejects_malformed_status_before_sending_motion(topic, field, value, message, monkeypatch):
+    session = InexHeadSession(None, threading.Event())
+    rpc = AsyncMock()
+    monkeypatch.setattr(session, "rpc", rpc)
+    readings = feedback()
+    readings[topic][field] = value
+    now = time.monotonic()
+    session.state = {name: (now, status) for name, status in readings.items()}
+
+    with pytest.raises(RuntimeError, match=message):
+        asyncio.run(session.move([0, 5], 0.4))
+
+    rpc.assert_not_awaited()
+
+
 @pytest.mark.parametrize(("interrupt", "power_case"), [
     (None, "already_powered"),
     ("stop", "already_powered"),
