@@ -249,72 +249,24 @@ shared IMU, joint, or battery subscription. `active` is an observation for
 future operator-takeover logic; this driver does not turn it into a motion
 command.
 
-`battery` is the single **Always-on** battery sensor (`data/json` at
-`/<namespace>/state/battery`). With
-`plugins.battery_power.enabled: true` (and the shared state plugin enabled),
-Driver startup automatically processes BMS samples and publishes Battery;
-Dashboard intelligent control and MCP `start` are not prerequisites.
-Canvas `start`/`stop` retain the existing running/idle action responses.
-They do not reset the average-power window or discharged energy and do not
-interrupt calculation or ROS publication. MCP `battery` with `action: info`
-adds calculator diagnostics, physical `stream_state`, and `always_on: true`.
-The existing `info` state remains `running` while the stream is available.
-
-While monitoring is enabled, ordinary `StatePlugin.stop()` also retains the
-shared node, so stopping another shared state card cannot interrupt battery
-monitoring. Driver Bundle shutdown is the physical teardown boundary: it
-stops processing and releases the shared DDS/ROS resources and worker. A newly
-created state node starts a new observation window; old-node batches are
-rejected, while process-lifetime discharged energy is retained. A new Driver
-process starts its own energy counter. Runtime estimation requires at least
-180 seconds of valid discharge observations with at least 90% time coverage;
-the full sliding window is 300 seconds. Stale, charging, and invalid-data
-handling clears the statistical window but preserves accumulated energy.
-
-The original `soc`, `current_ma` (mA), `cycle`, and all `temperature_N` fields
-retain their names, units, and types. The same JSON adds `voltage_v`,
-`soh_percent`, `power_w`, `average_power_w`, `average_power_duration_s`,
-`average_power_window_s`, `discharged_energy_wh`, `remaining_runtime_minutes`,
-`fresh`, `status`, `runtime_status`, and `timestamp_ms`. There is no separate
-Battery Power card, MCP tool, or output topic. Internal calculation settings
-remain under `plugins.battery_power`; disabling them retains legacy Battery.
-
-`average_power_duration_s` is the sum of valid integration intervals currently
-used by `average_power_w`, not Driver uptime or an uninterrupted wall-clock
-range. `average_power_window_s` is the configured upper bound (300 seconds by
-default). Continuous valid samples give approximately 30, 60, 180, and 300
-seconds after those observation durations; beyond 300 seconds the oldest
-intervals slide out. Before any valid interval the duration is 0 and average
-power is `null`. Charging, invalid/stale data, sequence gaps, and excessive
-receive-time gaps reset this duration with the average-power window.
-
-Legacy fields and the newest power sample come from the same received BMS
-generation; averages and energy include its preceding valid intervals. Status,
-freshness, and `timestamp_ms` refer to the power source sample (the timestamp
-is its local receive wall time in milliseconds). Without new samples, the
-worker publishes a complete Battery status update on expiry, retaining the
-last legacy values and receive timestamp; this is not a new BMS reading.
-Expired instantaneous power, average power, and runtime become `null`, with
-duration 0 and `fresh: false`. Calculation failures also leave legacy fields
-available, invalidate power statistics, and appear in MCP diagnostics.
-These are flat JSON telemetry fields using the existing `data/json` contract;
-Dashboard rendering requires frontend acceptance because its source is not
-included in this driver repository.
-
-Battery monitoring uses the confirmed AS2-W nominal battery capacity of **648 Wh
-(15000 mAh)** by default, in both `config.yaml` and `PowerConfig`. Override
-`capacity_wh` for a different battery, or explicitly set it to `null` (`None`
-in Python) to disable runtime estimates with `capacity_unconfigured`. Capacity
-is not scaled by SOH. Runtime minutes = capacity Wh × SOC / 100 /
-average discharge power W × 60, subject to the observation and coverage rules.
-
-Voltage uses `bmsvoltage[0]` in mV, cross-checked against the second field
-and the observed 12-cell layout. Array meanings and complete current-sign
-conventions still need hardware confirmation. SOH is only the BMS report.
-Discharge power is voltage times negative current magnitude; energy uses
-trapezoidal integration of consecutive valid receive-time samples. Charging,
-invalid data, stale data, missing sequences, and long gaps break continuity.
-Runtime reflects recent demand and does not guarantee future task duration.
+`battery` retains its MCP tool, `data/json` topic `/<namespace>/state/battery`,
+and original SOC, current (mA), cycle and temperature fields. With state and
+`plugins.battery_power.enabled` enabled, monitoring starts with the Driver;
+logical start/stop preserves statistics. Bundle shutdown releases the shared node.
+The same JSON adds voltage V, BMS SOH %, discharge/average power W, actual valid
+`average_power_duration_s`, configured `average_power_window_s`, discharged Wh,
+remaining runtime minutes, freshness/status, and the source receive timestamp.
+Each BMS callback integrates once using monotonic receive times; cached legacy
+and power values share a frame. Expiry invalidates power without inventing samples.
+Trapezoidal, time-weighted statistics use a 300 s window, require 180 valid seconds
+and 90% coverage for runtime, and reset after charging, invalid/stale data or gaps.
+Energy persists for this Driver process. Runtime = capacity Wh × SOC / 100 / mean W
+× 60; default capacity is 648 Wh (15000 mAh), with no SOH scaling. Null capacity
+turns runtime off. Invalid calculation configuration disables only the extension.
+Power errors leave legacy Battery available; MCP info reads cached diagnostics.
+Voltage assumes `bmsvoltage[0]` is pack mV, cross-checked against the observed
+12-cell layout. Voltage meanings and negative-current discharge convention still
+need manufacturer confirmation. Recent demand cannot guarantee future runtime.
 
 For a no-hardware check, run `python3 test_driver.py` in `as2w`. In a built
 container, verify the media tools with `ffmpeg -version` and

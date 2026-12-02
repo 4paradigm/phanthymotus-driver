@@ -1,8 +1,6 @@
 """Unitree As2W driver plugins (official AS2 SDK SportClient)."""
 import json
 import logging
-from collections import deque
-from copy import copy
 import math
 import struct
 import threading
@@ -11,9 +9,9 @@ from uuid import uuid4
 from contextlib import nullcontext
 
 try:
-    from battery_power import BatteryPower, PowerConfig
+    from battery_power import BatteryPower
 except ModuleNotFoundError:
-    from unitree.as2w.battery_power import BatteryPower, PowerConfig
+    from unitree.as2w.battery_power import BatteryPower
 
 from std_msgs.msg import String
 from unitree_sdk2py.core.channel import ChannelSubscriber
@@ -35,8 +33,6 @@ except ImportError:
     pass
 
 
-_BMS_QUEUE_CAPACITY = 64  # ~3.2 seconds at the observed 20 Hz; fixed memory bound.
-_POWER_ERROR_LOG_INTERVAL_S = 10.0
 _LOG = logging.getLogger(__name__)
 _STATE_PUBLISH_HZ = 60.0
 _REMOTE_PUBLISH_HZ = 10.0
@@ -214,7 +210,7 @@ class _StateNode:
     _ODOM_INTERVAL = 0.1
     _CLOSE_WAIT_S = 1.0
 
-    def __init__(self, namespace, executor):
+    def __init__(self, namespace, executor, battery_power=None):
         from rclpy.node import Node
         self.node = Node("as2w_state")
         self._executor = executor
@@ -241,13 +237,13 @@ class _StateNode:
         # fall behind the robot's LowState stream.  Keep only the newest
         # object and let a small publisher worker consume it.  This gives the
         # frontend the newest pose instead of an old queue of poses. BMS also
-        # retains a bounded FIFO for power integration; Battery publishes the
-        # newest immutable receive snapshot together with its power statistics.
+        # integrates each BMS callback before caching the same-frame telemetry.
         self._latest_lock = threading.Lock()
         self._latest_low = None
         self._latest_bms = None
-        self._bms_samples = deque(maxlen=_BMS_QUEUE_CAPACITY)
-        self._bms_queue_overflows = 0
+        self._power = battery_power
+        self._power_data = {}
+        self._power_errors = 0
         self._latest_sport = None
         self._low_generation = 0
         self._bms_generation = 0
@@ -308,12 +304,6 @@ class _StateNode:
             if self._cleanup_started:
                 return
             self._cleanup_started = True
-        card = getattr(self, '_battery_monitor', None)
-        if card is not None:
-            try:
-                card.detach(self)
-            except Exception:
-                _LOG.exception("AS2-W battery power detach failed")
         for subscriber in (self._low, self._bms, self._sport):
             try:
                 subscriber.Close()
@@ -359,24 +349,24 @@ class _StateNode:
         wait_for = 1.0 / _STATE_PUBLISH_HZ
         while not self._stop_event.is_set():
             with self._latest_lock:
+                if (self._power is not None and self._power.received is not None
+                        and time.monotonic() - self._power.received > self._power.config.stale_s):
+                    self._update_power()
                 low = self._latest_low
-                bms = self._latest_bms
+                bms = ({**self._latest_bms, **self._power_data}
+                       if self._latest_bms is not None else None)
                 sport = self._latest_sport
                 low_generation = self._low_generation
                 bms_generation = self._bms_generation
                 sport_generation = self._sport_generation
-                samples = tuple(self._bms_samples)
-                self._bms_samples.clear()
             if low is not None and low_generation != self._published_low_generation:
                 self._publish_low(low)
                 self._published_low_generation = low_generation
-            power = self._process_battery_power(samples)
-            status = ((power['status'], power['runtime_status'], power['fresh'])
-                      if power is not None else None)
+            status = (bms.get('status'), bms.get('runtime_status'), bms.get('fresh')) if bms else None
             if bms is not None and (
                     bms_generation != self._published_bms_generation
                     or status != self._published_battery_status):
-                self._publish_bms(bms, power)
+                self._publish_bms(bms)
                 self._published_bms_generation = bms_generation
                 self._published_battery_status = status
             if sport is not None and sport_generation != self._published_sport_generation:
@@ -386,14 +376,18 @@ class _StateNode:
             self._maybe_publish_remote()
             self._stop_event.wait(wait_for)
 
-    def _process_battery_power(self, samples):
-        monitor = getattr(self, '_battery_monitor', None)
-        if monitor is not None:
+    def _update_power(self, bms=None):
+        # Caller holds the existing cache lock; no DDS object survives this call.
+        if self._power is not None:
             try:
-                return monitor.tick_samples(self, samples)
-            except Exception as exc:
-                # Preserve legacy Battery and the other shared sensor streams.
-                return monitor.processing_failed(self, exc)
+                now = time.monotonic()
+                if bms is not None:
+                    self._power.update(bms, self._bms_generation, now, int(time.time() * 1000))
+                self._power_data = self._power.snapshot(now)
+            except Exception:
+                self._power.reset()
+                self._power_data = {}
+                self._power_errors += 1
 
     def _on_low(self, msg):
         latest_lock = getattr(self, "_latest_lock", None)
@@ -483,6 +477,8 @@ class _StateNode:
             self._publish_bms(bms)
             return
         with latest_lock:
+            if self._stop_event.is_set():
+                return
             # Legacy fields and calculation fields share one receive generation.
             # Do not retain mutable SDK objects while the worker is deferred.
             self._latest_bms = {
@@ -492,29 +488,11 @@ class _StateNode:
                 **self._flat("temperature", getattr(bms, "temperature", [])),
             }
             self._bms_generation += 1
-            received_mono = time.monotonic()
-            timestamp_ms = int(time.time() * 1000)
-            samples = getattr(self, '_bms_samples', None)
-            if samples is not None:
-                if len(samples) == samples.maxlen:
-                    self._bms_queue_overflows += 1
-                # Drop oldest on overflow. The retained sequence gap forces the
-                # calculator to break integration; no missing interval is bridged.
-                # Copy only calculation fields, not the SDK message or its
-                # mutable voltage arrays. Deferred samples own these values.
-                sample = {name: getattr(bms, name, None)
-                          for name in ('current', 'soc', 'soh')}
-                for name in ('bmsvoltage', 'cell_vol'):
-                    try:
-                        sample[name] = tuple(getattr(bms, name))
-                    except (AttributeError, TypeError):
-                        sample[name] = None
-                samples.append((sample, self._bms_generation,
-                                received_mono, timestamp_ms))
+            self._update_power(bms)
         if getattr(self, "_publisher_thread", None) is None:
             self._publish_bms(bms)
 
-    def _publish_bms(self, bms, power=None):
+    def _publish_bms(self, bms):
         # Unitree BmsState_.current is milliamps (mA).
         if isinstance(bms, dict):
             battery = dict(bms)
@@ -523,8 +501,6 @@ class _StateNode:
                        "current_ma": _number(getattr(bms, "current", 0)),
                        "cycle": int(getattr(bms, "cycle", 0))}
             battery.update(self._flat("temperature", getattr(bms, "temperature", [])))
-        if power is not None:
-            battery.update(power)
         self._publish(self.battery, battery)
 
     def _on_sport(self, msg):
@@ -658,87 +634,22 @@ class _StateNode:
             }
 
 
-class _BatteryMonitor:
-    """Internal always-on calculator; the state worker owns Battery publication."""
-
-    def __init__(self, config):
-        self._lock = threading.RLock()
-        self.core = BatteryPower(PowerConfig(**{
-            k: v for k, v in config.items() if k in PowerConfig.__dataclass_fields__}))
-        self.node = None
-        self.error_count = 0
-        self.last_error = None
-        self._last_error_log_mono = None
-
-    def bind(self, node):
-        with self._lock:
-            if self.node is node:
-                return
-            self.node = node
-            self.core.reset()  # Preserve process energy, break node epochs.
-            node._battery_monitor = self
-
-    def _record_error(self, exc):
-        self.error_count += 1
-        self.last_error = f"{type(exc).__name__}: {str(exc)[:160]}"
-        now = time.monotonic()
-        if (self._last_error_log_mono is None
-                or now - self._last_error_log_mono >= _POWER_ERROR_LOG_INTERVAL_S):
-            self._last_error_log_mono = now
-            _LOG.warning("battery power failure (total=%d): %r",
-                         self.error_count, self.last_error)
-
-    def processing_failed(self, node, exc):
-        with self._lock:
-            self._record_error(exc)
-            if self.node is node:
-                self.core.reset()
-
-    def detach(self, node):
-        with self._lock:
-            if self.node is node:
-                self.node = None
-                self.core.reset()
-
-    def tick_samples(self, node, samples):
-        # Serialize with physical detach. No shared cache lock during computation.
-        with self._lock:
-            if self.node is not node:
-                return None
-            # Drain this receive generation before checking freshness. Worker
-            # delays are not BMS gaps; update checks receive times and sequences.
-            for msg, sequence, received, stamp in samples:
-                if msg is not None and received is not None:
-                    self.core.update(msg, sequence, received, stamp)
-            return self.core.snapshot(time.monotonic())
-
-    def diagnostics(self):
-        with self._lock:
-            # MCP queries must not expire live statistics ahead of queued samples.
-            view = copy(self.core)
-            view.segments = self.core.segments.copy()
-            return {
-                **view.diagnostics(time.monotonic()),
-                "processing_error_count": self.error_count,
-                "last_processing_error": self.last_error,
-                "bms_queue_capacity": _BMS_QUEUE_CAPACITY,
-                "bms_queue_overflows": getattr(self.node, '_bms_queue_overflows', 0),
-            }
-
-
 class StatePlugin:
     PREFIX = "state"
     ODOM_AXES = ("vx", "vy", "wz")
     def __init__(self, config, namespace, executor, battery_power_config=None):
         self._lifecycle_lock = threading.RLock()
         self._shutdown = False
-        self._battery_monitor = (_BatteryMonitor(battery_power_config)
-                            if battery_power_config is not None and battery_power_config.get("enabled", True) else None)
+        self._power = None
+        if isinstance(battery_power_config, dict) and battery_power_config.get("enabled", True):
+            try:
+                self._power = BatteryPower(battery_power_config)
+            except (TypeError, ValueError, OverflowError):
+                _LOG.warning("Invalid battery power configuration; extension disabled")
         self._namespace = namespace
         self._executor = executor
-        self._state = _StateNode(namespace, executor)
-        if self._battery_monitor is not None:
-            self._battery_monitor.bind(self._state)
+        self._state = (_StateNode(namespace, executor, self._power) if self._power is not None
+                       else _StateNode(namespace, executor))
     def get_tools(self):
         specs = (("imu", "state/imu", "data/json", "As2W IMU state"),
                  ("joints", "state/joints", "sensor/skeleton", "As2W 12-joint leg skeleton for model animation"),
@@ -801,14 +712,18 @@ class StatePlugin:
             state = self._state
             stopped = getattr(state, '_stop_event', None)
             if state is None or (stopped is not None and stopped.is_set()):
-                self._state = _StateNode(self._namespace, self._executor)
-                if getattr(self, '_battery_monitor', None) is not None:
-                    self._battery_monitor.bind(self._state)
+                power = getattr(self, '_power', None)
+                if power is not None:
+                    if state is not None:
+                        with state._latest_lock:
+                            state._power = None  # Late callbacks cannot enter the new epoch.
+                    power.reset()
+                self._state = (_StateNode(self._namespace, self._executor, power)
+                               if power is not None else _StateNode(self._namespace, self._executor))
 
     def stop(self):
         with getattr(self, '_lifecycle_lock', nullcontext()):
-            card = getattr(self, '_battery_monitor', None)
-            if card is not None and not getattr(self, '_shutdown', False):
+            if getattr(self, '_power', None) is not None and not getattr(self, '_shutdown', False):
                 # Core may stop any card in this shared plugin. Keep the node
                 # alive for the always-on Battery stream.
                 # Each card's dispatch owns its logical state independently.
@@ -874,12 +789,20 @@ class StatePlugin:
                 path, fmt = paths[name]
                 if name == "loco_state":
                     return self._loco_state_info()
-                if name == "battery" and getattr(self, '_battery_monitor', None) is not None:
-                    return {"state": "running",
-                            "stream_state": "running" if self._battery_monitor.node is not None else "idle",
-                            "always_on": True,
-                            "topic_out": [{"topic": f"/{self._namespace}/{path}", "format": fmt}],
-                            "diagnostics": self._battery_monitor.diagnostics()}
+                if name == "battery" and self._state is not None and getattr(self, '_power', None) is not None:
+                    with self._state._latest_lock:
+                        data = self._state._power_data
+                        fresh = (self._power.received is not None
+                                 and 0 <= time.monotonic() - self._power.received <= self._power.config.stale_s
+                                 and data.get("fresh", False))
+                        return {"state": "running", "always_on": True,
+                                "topic_out": [{"topic": f"/{self._namespace}/{path}", "format": fmt}],
+                                "diagnostics": {"fresh": fresh,
+                                                "average_power_w": data.get("average_power_w") if fresh else None,
+                                                "valid_seconds": data.get("average_power_duration_s", 0) if fresh else 0,
+                                                "timestamp_ms": self._power.timestamp_ms,
+                                                "processing_error_count": self._state._power_errors,
+                                                "skipped_intervals": self._power.skipped_intervals}}
                 return {"state": "running", "topic_out": [{"topic": f"/{self._namespace}/{path}", "format": fmt}]}
             return {"state": "running"}
         if action in ("imu", "joints", "joint_state", "battery", "loco_state", "remote_controller"):

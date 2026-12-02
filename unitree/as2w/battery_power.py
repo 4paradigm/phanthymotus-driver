@@ -5,7 +5,7 @@ negative current is discharge. SOH is only a BMS report, never capacity.
 Plausibility tolerances are configurable software heuristics, NOT safety limits.
 """
 from collections import deque
-from dataclasses import dataclass
+from types import SimpleNamespace
 import math
 from numbers import Real
 
@@ -20,73 +20,27 @@ def field(msg, name):
     return msg.get(name) if isinstance(msg, dict) else getattr(msg, name, None)
 
 
-@dataclass(frozen=True)
-class PowerConfig:
-    # Confirmed AS2-W nominal capacity; override for other batteries.
-    # Explicit None disables runtime estimates. SOH is never applied.
-    capacity_wh: float | None = 648.0
-    window_s: float = 300.0
-    min_observation_s: float = 180.0
-    min_coverage: float = 0.9
-    max_gap_s: float = 0.25
-    stale_s: float = 1.0
-    min_power_w: float = 1.0
-    # Observed cell/pack difference <=93 mV.
-    voltage_tolerance_mv: float = 500.0
-    cell_min_mv: float = 1500.0
-    cell_max_mv: float = 4500.0
-    max_segments: int = 24000
-
-    def __post_init__(self):
-        for key in (
-            'window_s', 'min_observation_s', 'max_gap_s', 'stale_s',
-            'min_power_w', 'voltage_tolerance_mv', 'cell_min_mv',
-                'cell_max_mv'):
-            value = number(getattr(self, key))
-            if value is None or value <= 0:
-                raise ValueError(f'{key} must be finite and positive')
-        if (not 0 < self.min_coverage <= 1
-                or self.min_observation_s > self.window_s):
-            raise ValueError('invalid observation/coverage configuration')
-        if (self.cell_max_mv <= self.cell_min_mv
-                or self.max_gap_s > self.stale_s):
-            raise ValueError('invalid cell bounds or gap/stale configuration')
-        if (type(self.max_segments) is not int
-                or not 1 <= self.max_segments <= 100000):
-            raise ValueError('max_segments must be an integer in [1, 100000]')
-
-
 def parse_bms(msg, config):
-    errors = []
     voltage = None
     raw = field(msg, 'bmsvoltage')
     cells = field(msg, 'cell_vol')
     try:
         values = [number(v) for v in raw] if len(raw) == 3 else []
-        cell_values = [number(v) for v in cells] if len(cells) == 40 else []
+        cells = [number(v) for v in cells] if len(cells) == 40 else []
     except (TypeError, ValueError):
-        values, cell_values = [], []
-    layout_ok = (len(cell_values) == 40
-                 and all(v is not None
-                         and config.cell_min_mv <= v <= config.cell_max_mv
-                         for v in cell_values[:12])
-                 and all(v == 0 for v in cell_values[12:]))
-    if not layout_ok:
-        errors.append('cell_layout_or_voltage')
-    if (len(values) != 3 or any(v is None for v in values)
-            or values[0] <= 0 or values[1] <= 0 or values[2] != 0):
-        errors.append('pack_voltage_missing_or_invalid')
-    elif layout_ok:
-        cell_sum = sum(cell_values[:12])
+        values, cells = [], []
+    if (len(values) == 3 and all(v is not None for v in values)
+            and values[0] > 0 and values[1] > 0 and values[2] == 0
+            and len(cells) == 40
+            and all(v is not None and config.cell_min_mv <= v <= config.cell_max_mv
+                    for v in cells[:12]) and all(v == 0 for v in cells[12:])):
+        cell_sum = sum(cells[:12])
         if max(abs(values[0] - values[1]), abs(values[0] - cell_sum),
-               abs(values[1] - cell_sum)) > config.voltage_tolerance_mv:
-            errors.append('voltage_crosscheck')
-        else:
+               abs(values[1] - cell_sum)) <= config.voltage_tolerance_mv:
             voltage = values[0] / 1000
     current = number(field(msg, 'current'))
     if current is None or not -(2**31) <= current < 2**31:
         current = None
-        errors.append('current_invalid')
     else:
         current /= 1000
     soc, soh = number(field(msg, 'soc')), number(field(msg, 'soh'))
@@ -97,22 +51,34 @@ def parse_bms(msg, config):
               else 'charging' if current > 0 else 'idle')
     return dict(voltage_v=voltage, current_a=current, soc=soc, soh_percent=soh,
                 power_w=voltage * max(0, -current) if valid else None,
-                status=status, errors=errors,
-                voltage_raw_mv=values if values else None,
-                cell_sum_mv=sum(cell_values[:12]) if layout_ok else None)
+                status=status)
 
 
 class BatteryPower:
     """Caller serializes access. Each received sequence is processed at most once."""
 
     def __init__(self, config=None):
-        self.config = config or PowerConfig()
+        defaults = dict(capacity_wh=648.0, window_s=300.0,
+                        min_observation_s=180.0, min_coverage=0.9,
+                        max_gap_s=0.25, stale_s=1.0, min_power_w=1.0,
+                        voltage_tolerance_mv=500.0, cell_min_mv=1500.0,
+                        cell_max_mv=4500.0, max_segments=24000)
+        self.config = SimpleNamespace(**{
+            key: (config or {}).get(key, value) for key, value in defaults.items()})
+        for key in defaults.keys() - {'capacity_wh', 'max_segments'}:
+            value = number(getattr(self.config, key))
+            if value is None or value <= 0:
+                raise ValueError(f'invalid battery power {key}')
+        c = self.config
+        if (c.min_observation_s > c.window_s or c.min_coverage > 1
+                or c.max_gap_s > c.stale_s or c.cell_min_mv >= c.cell_max_mv
+                or type(c.max_segments) is not int or not 1 <= c.max_segments <= 100000):
+            raise ValueError('invalid battery power window or bounds')
         self.energy_wh = 0.0
         self.skipped_intervals = 0
         self.reset()
 
     def reset(self):
-        self.previous = None
         self.sequence = None
         self.received = None
         self.timestamp_ms = None
@@ -123,11 +89,11 @@ class BatteryPower:
         self.segments = deque()
         self.area = self.covered = 0.0
         self.window_start = None
-        self.previous = None
 
     def _trim(self, now):
         boundary = now - self.config.window_s
-        while self.segments and self.segments[0][1] <= boundary:
+        while self.segments and (self.segments[0][1] <= boundary
+                                 or len(self.segments) > self.config.max_segments):
             a, b, p, q = self.segments.popleft()
             self.area -= (p + q) * (b - a) / 2
             self.covered -= b - a
@@ -142,6 +108,7 @@ class BatteryPower:
         if self.sequence is not None and sequence <= self.sequence:
             return False
         sample = parse_bms(msg, self.config)
+        previous_sample = self.sample
         previous_sequence = self.sequence
         previous_time = self.received
         self.sequence, self.received = sequence, received_mono
@@ -157,20 +124,14 @@ class BatteryPower:
             self._clear_window()
             return True
         power = sample['power_w']
-        if continuous and self.previous is not None:
-            a, p = self.previous
-            area = (p + power) * (received_mono - a) / 2
+        if continuous and self.window_start is not None:
+            area = (previous_sample['power_w'] + power) * dt / 2
             self.energy_wh += area / 3600
-            self.segments.append((a, received_mono, p, power))
+            self.segments.append((previous_time, received_mono, previous_sample['power_w'], power))
             self.area += area
-            self.covered += received_mono - a
-            while len(self.segments) > self.config.max_segments:
-                x, y, v, w = self.segments.popleft()
-                self.area -= (v + w) * (y - x) / 2
-                self.covered -= y - x
+            self.covered += dt
         if self.window_start is None:
             self.window_start = received_mono
-        self.previous = (received_mono, power)
         self._trim(received_mono)
         return True
 
@@ -215,14 +176,3 @@ class BatteryPower:
                     remaining_runtime_minutes=runtime, fresh=fresh,
                     status=status, runtime_status=runtime_status,
                     timestamp_ms=self.timestamp_ms)
-
-    def diagnostics(self, now):
-        snapshot = self.snapshot(now)
-        return dict(
-            snapshot=snapshot, voltage_source='bmsvoltage[0]',
-            assumptions_pending_confirmation=['voltage_source',
-                                              'negative_current_is_discharge'],
-            raw=self.sample, config=vars(self.config),
-            valid_seconds=max(0, self.covered),
-            segment_count=len(self.segments),
-            skipped_intervals=self.skipped_intervals)
