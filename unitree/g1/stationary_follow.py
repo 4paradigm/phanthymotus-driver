@@ -105,8 +105,8 @@ class FollowCard:
     X_PREDICT_S = .10         # bounded phase lead (seconds)
     MAX_DX = 3.0              # normalized image widths per second
     LEAD_LIMIT_RATIO = .70    # correction cannot reverse position sign
-    MAX_VYAW = .60           # rad/s; retains original speed limit
-    YAW_GAIN = .80
+    MAX_VYAW = .80           # rad/s; retains original speed limit
+    YAW_GAIN = .95
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
