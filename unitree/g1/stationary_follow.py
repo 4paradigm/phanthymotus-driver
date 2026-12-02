@@ -3,6 +3,7 @@ Connect poses/skeleton (sensor/pose2d). No preselected or locked person ID.
 Exactly one visible person must be confirmed for 3 frames and .4 s before
 turning. Empty detections may coast for .3 s from the last confirmed person,
 with linearly reduced yaw speed. Multi-person, invalid or stale input stops it.
+Position and velocity low-pass filters, bounded phase lead and direction guard.
 Direct SDK commands are not supervised by SmartMotion's ongoing monitor.
 """
 import math
@@ -99,6 +100,13 @@ def pose2d_to_follow_frame(payload, received_at):
 
 class FollowCard:
     HOLD_S = .3
+    X_FILTER_TAU = .10        # position filter time constant (seconds)
+    D_FILTER_TAU = .15        # velocity filter time constant (seconds)
+    X_PREDICT_S = .10         # bounded phase lead (seconds)
+    MAX_DX = 3.0              # normalized image widths per second
+    LEAD_LIMIT_RATIO = .70    # correction cannot reverse position sign
+    MAX_VYAW = .60           # rad/s; retains original speed limit
+    YAW_GAIN = .80
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
@@ -112,6 +120,7 @@ class FollowCard:
         self._frames = 0
         self._last_person_at = None
         self._last_person_vyaw = 0.0
+        self._reset_filter()
 
     def start(self):
         self.enabled = True
@@ -131,9 +140,34 @@ class FollowCard:
         self._previous_x = None
         self._last_person_at = None
         self._last_person_vyaw = 0.0
+        self._reset_filter()
         return {"command": "stop_move", "reason": reason}
 
+    def _reset_filter(self):
+        self._filtered_x = None
+        self._filtered_dx = 0.0
+        self._last_x_at = None
+
+    def _filter_position(self, x, now):
+        dt = None if self._last_x_at is None else now-self._last_x_at
+        if self._filtered_x is None or dt is None or not .01 < dt < .25:
+            self._filtered_x = x
+            self._filtered_dx = 0.0
+        else:
+            previous = self._filtered_x
+            alpha_x = 1.0-math.exp(-dt/self.X_FILTER_TAU)
+            self._filtered_x += alpha_x*(x-self._filtered_x)
+            dx = max(-self.MAX_DX, min(self.MAX_DX,
+                                      (self._filtered_x-previous)/dt))
+            alpha_d = 1.0-math.exp(-dt/self.D_FILTER_TAU)
+            self._filtered_dx += alpha_d*(dx-self._filtered_dx)
+        self._last_x_at = now
+        return self._filtered_x
+
     def _hold_detection(self):
+        # Never differentiate across a detection gap. Preserve only the bounded
+        # decaying yaw command, with its original expiry time.
+        self._reset_filter()
         # Only an actually confirmed single-person frame establishes this clock.
         # Empty frames never extend the window or create a movement direction.
         if self._last_person_at is None:
@@ -183,18 +217,36 @@ class FollowCard:
             self.reason = "waiting_for_single_person_confirmation"
             return {"command": "stop_move", "reason": self.reason}
         x = position[0]
+        filtered_x = self._filter_position(x, now)
+        # Use current observed side for hysteresis and the direction guard;
+        # filter lag or phase lead must not command the opposite side.
         if abs(x) > .18:
             self.last_motion = True
         elif abs(x) < .08:
             self.last_motion = False
-        self.reason = "following" if self.last_motion else "centered"
         self._last_person_at = now
-        self._last_person_vyaw = -max(-.2, min(.2, x*.4)) if self.last_motion else 0.0
+        self._last_person_vyaw = 0.0
         if not self.last_motion:
+            self.reason = "centered"
+            self._filtered_x = x
+            self._filtered_dx = 0.0
             return {"command": "stop_move", "reason": self.reason}
+        if filtered_x*x <= 0:
+            self.reason = "direction_transition"
+            self._filtered_x = x
+            self._filtered_dx = 0.0
+            return {"command": "stop_move", "reason": self.reason}
+        correction = self.X_PREDICT_S*self._filtered_dx
+        limit = self.LEAD_LIMIT_RATIO*abs(filtered_x)
+        correction = max(-limit, min(limit, correction))
+        x_eff = max(-1.0, min(1.0, filtered_x+correction))
+        vyaw = -max(-self.MAX_VYAW, min(self.MAX_VYAW, x_eff*self.YAW_GAIN))
+        self.reason = "following"
+        self._last_person_vyaw = vyaw
         return {"command": "move", "vx": 0., "vy": 0.,
-                "vyaw": -max(-.2, min(.2, x*.4)), "duration": .25,
-                "reason": self.reason}
+                "vyaw": vyaw, "duration": .25, "reason": self.reason,
+                "raw_x": x, "filtered_x": filtered_x,
+                "filtered_dx": self._filtered_dx, "effective_x": x_eff}
 
     def tick(self, age_s):
         if self.enabled and age_s > .3:
@@ -247,7 +299,7 @@ class StationaryFollowPlugin:
     def get_tool(self):
         return {
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
-            "description": "G1 人体位置原地跟随：连接 pose 的 poses/skeleton，通过官方 LocoClient 原地转向，无需人物 ID。已确认单人后，短暂断检最多缓冲0.3秒并降速；多人、坏帧和断流立即进入暂停逻辑。",
+            "description": "G1 人体位置原地跟随（位置/速度滤波、相位补偿限幅、防反向保护）：连接 pose 的 poses/skeleton，通过官方 LocoClient 原地转向，无需人物 ID。已确认单人后，短暂断检最多缓冲0.3秒并降速；多人、坏帧和断流立即进入暂停逻辑。",
             "inputSchema": {
                 "type": "object", "required": ["action"],
                 "properties": {
