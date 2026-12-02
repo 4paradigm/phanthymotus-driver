@@ -50,8 +50,9 @@ timeout 5 ros2 topic echo /aima/hal/bms/state --once
 
 ### sound_direction 真机验证
 
-启动 sound_direction 后，在机身左侧持续发声时调用 mark_left，再从右侧调用 mark_right。
-两个参考值保存在当前进程内，重启后需重做。卡片独立读取 PulseAudio 原始帧，使用麦克风通道
-3–8 估计相对延迟；请在与标定不同的位置和距离交替测试左右各十次，并记录误判与 unknown。
-输出 /primebot_q1/sound_side 为 JSON，side 取 left、right、unknown，timestamp_ms 为发布时间。
-此实验卡只输出粗分侧，不能作为 ASR 的角度输入。服务停止或时间戳超过一秒时丢弃旧结果。
+画布上的 sound_direction 是只读传感器。启动采集后，输出 /primebot_q1/sound_side
+（data/json）：side 取 left、right 或 unknown，timestamp_ms 为发布时间。
+
+部署时将本机的两组延迟参考写入 config.yaml 的 mic.direction_references.left 和 right。
+每组是通道 4–8 相对通道 3 的五个采样延迟，必须来自已知左右位置的实际录音。
+驱动重启时重新载入。缺少参考、静音或方向不明确时输出 unknown。

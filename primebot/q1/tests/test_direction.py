@@ -40,6 +40,9 @@ class DirectionTests(unittest.TestCase):
             card = DirectionCard({}, "primebot_q1", MagicMock())
         bundle = DriverBundle([card])
         definition, = bundle.get_all_tools()
+        self.assertEqual(definition["inputSchema"]["properties"], {})
+        self.assertNotIn("configSchema", definition)
+        self.assertIsNone(bundle.dispatch("sound_direction", {"action": "mark_left"}))
         self.assertEqual(definition["name"], "sound_direction")
         self.assertEqual(definition["topic_out"],
                          [{"topic": "/primebot_q1/sound_side", "format": "data/json"}])

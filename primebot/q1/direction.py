@@ -52,40 +52,28 @@ class DirectionCard(PulseCapture):
         self.output = [{"topic": self.topic, "format": "data/json"}]
         self.message_type = String
         self.publisher = self.node.create_publisher(String, self.topic, qos_profile_sensor_data)
-        self.references = {}
-        self.latest = None
+        self.references = {side: np.asarray(values, dtype=float) for side, values in
+                           config.get("direction_references", {}).items()
+                           if side in ("left", "right") and np.shape(values) == (5,)
+                           and np.all(np.isfinite(values))}
         self.last_emit = 0
 
     def _converter(self):
         return DelayFrames()
 
     def get_tool(self):
-        from common.vendor_runtime import action_schema, tool
-        actions = {"info": ([], "查看采集和标定状态"),
-                   "mark_left": ([], "保存最近一秒内检测到的左侧声源样本"),
-                   "mark_right": ([], "保存最近一秒内检测到的右侧声源样本")}
-        return tool("sound_direction", "sensor", "Q1 实验性左右声向，需先标定两侧。",
-                    action_schema(actions, {}), topic_out=self.output)
+        from common.vendor_runtime import tool
+        return tool("sound_direction", "sensor", "启元 Q1 声音方向（左 / 右）。",
+                    topic_out=self.output)
 
     def dispatch(self, action, args):
-        if action in ("mark_left", "mark_right"):
-            with self.status_lock:
-                if self.state != "running" or not self.latest or time.monotonic() - self.latest[0] > 1:
-                    return {"error": "请在指定侧持续发声后立即标定"}
-                self.references[action.split("_")[1]] = self.latest[1].copy()
-        result = super().dispatch("info" if action.startswith("mark_") or action == "sound_direction" else action, args)
-        if result is not None:
-            with self.status_lock:
-                result["marked"] = sorted(self.references)
-        return result
+        return super().dispatch("info" if action == "sound_direction" else action, args)
 
     def _publish(self, signature):
         now = time.monotonic()
         with self.status_lock:
             self.last_frame = now
             self.state = "running"
-            if signature is not None:
-                self.latest = (now, signature)
             side = classify(signature, self.references)
         if now - self.last_emit >= 0.1 or (side != "unknown" and side != getattr(self, "last_side", None)):
             msg = self.message_type()
