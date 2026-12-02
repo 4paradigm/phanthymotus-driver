@@ -114,7 +114,9 @@ class _MountNode:
         return self.output.create_publisher(*args, **kwargs)
 
     def destroy_publisher(self, publisher):
-        return self.output.destroy_publisher(publisher)
+        if self.output.destroy_publisher(publisher) is False:
+            # Bridged publishers are not registered with the ROS output node.
+            publisher.destroy()
 
 
 _MIN_IMAGE_AGE_NS = -50_000_000
@@ -132,7 +134,7 @@ class RgbdCameraPlugin:
     def __init__(self, config, namespace, ros2, *, managed=False):
         import rclpy
         from rclpy.context import Context
-        from rclpy.executors import SingleThreadedExecutor
+        from rclpy.executors import MultiThreadedExecutor, SingleThreadedExecutor
         from rclpy.node import Node
         self.root = '/' + namespace + '/camera/rgbd'
         self.managed, self.clients = managed, {}
@@ -201,7 +203,9 @@ class RgbdCameraPlugin:
         self.body_mount = None
         self._camera_executor = None
         self.imu_node = None
-        self._source_executor = SingleThreadedExecutor(context=self._source_context)
+        # TF has its own callback group. An image callback waiting on a bridge
+        # write under self.lock must leave a worker available for native TF.
+        self._source_executor = MultiThreadedExecutor(num_threads=2, context=self._source_context)
         self._source_shutdown = threading.Event()
         self._source_executor.add_node(self.sub_node)
         self._source_context.on_shutdown(self._shutdown_source)
@@ -768,8 +772,7 @@ class RgbdCameraPlugin:
             zlib_compress = zlib.compress
             compression_backend = 'stdlib-zlib'
         while not self.stop_event.is_set():
-            with self.lock:
-                self.body_mount.retry_pending()
+            self.body_mount.retry_pending()
             try:
                 item = self.pending.get(timeout=.1)
                 color, depth = item[:2]

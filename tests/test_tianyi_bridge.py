@@ -600,3 +600,36 @@ def test_a_missing_bridge_is_survivable(sock_dir, monkeypatch):
 
     assert subscription._thread.is_alive()      # retrying, not dead
     subscription.destroy()
+
+
+def test_full_mount_socket_returns_backpressure_without_waiting_for_reader(bridge, monkeypatch):
+    state, server = bridge
+    # The socket really connects and sends its metadata before the peer stalls.
+    publisher = bp.BridgedPublisher(types.SimpleNamespace(), FakeMsg,
+        "/nvidia_desktop/camera/rgbd/body_mount", QOS.QoSProfile())
+    server.join(2)
+    sock = publisher._socket
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+    previous_timeout = sock.gettimeout()
+    sock.setblocking(False)
+    while True:
+        try:
+            sock.send(bytes(4096))
+        except BlockingIOError:
+            break
+    sock.settimeout(previous_timeout)
+    monkeypatch.setattr(bp, "serialize_message", lambda data: data)
+    done, results = threading.Event(), []
+    def send():
+        results.append(publisher.publish(b"measured mount"))
+        done.set()
+    sender = threading.Thread(target=send)
+    sender.start()
+    try:
+        assert done.wait(.2)
+        assert results == [False]
+        assert publisher._connected
+    finally:
+        state["conn"].close()
+        sender.join(3)
+        publisher.destroy()

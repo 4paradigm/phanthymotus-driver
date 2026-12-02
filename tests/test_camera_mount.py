@@ -3,6 +3,7 @@ import importlib
 import json
 import math
 import sys
+import threading
 from types import SimpleNamespace as NS
 
 import numpy as np
@@ -35,6 +36,9 @@ def transform(parent='base_link', child='optical', offset=.25):
 def source(monkeypatch):
     class Buffer:
         def __init__(self): self.calls = []; self.value = transform(); self.failure = None
+        def set_transform(self, value, authority):
+            self.value, self.failure = value, None
+        set_transform_static = set_transform
         def lookup_transform(self, target, child, stamp):
             self.calls.append((target, child, stamp.nanoseconds, stamp.clock_type))
             if self.failure: raise self.failure
@@ -53,7 +57,8 @@ def source(monkeypatch):
     node = Node()
     producer = module.BodyMountSource(node, '/camera', body_frame='base_link',
                                       camera_frame=lambda: 'optical', clock_id=lambda: 'capture')
-    return producer, node
+    yield producer, node
+    producer.close()
 
 
 def test_exact_capture_time_nonzero_transform_and_dynamic_change(source):
@@ -282,3 +287,118 @@ def test_frame_change_discards_earlier_tf_even_if_frame_name_returns(source):
         mount.camera_frame = frame
         assert not mount.publish(stamp)
         assert 'previous_measurement' not in node.messages[-1]
+
+
+@pytest.mark.parametrize('notify', ['set_transform', 'set_transform_static'])
+def test_native_tf_arrival_repairs_pending_capture_without_another_image(source, notify):
+    mount, node = source
+    mount.buffer.failure = LookupError('extrapolation into the future')
+    assert not mount.publish(100)
+    delivered = threading.Event()
+    publish = mount.publisher.publish
+    def receive(message):
+        publish(message)
+        delivered.set()
+    mount.publisher.publish = receive
+    getattr(mount.buffer, notify)(transform(offset=.75), 'native')
+    assert delivered.wait(1)
+    exact = node.messages[-1]
+    assert exact['stamp_ns'] == 100 and exact['epoch'] == mount.epoch
+    assert exact['matrix'][0][3] == .75 and exact['status'] == 'available'
+    mount.retry_pending()
+    assert len(node.messages) == 2
+
+
+@pytest.mark.parametrize('initially_available', [False, True])
+def test_bridge_rejection_retains_exact_mount_until_accepted(source, initially_available):
+    mount, node = source
+    publish = mount.publisher.publish
+    mount.publisher.publish = lambda message: False
+    mount.buffer.failure = None if initially_available else LookupError('extrapolation into the future')
+    assert not mount.publish(100)
+    mount.buffer.failure = None
+    mount.retry_pending()
+    assert mount.status()['status'] == 'unavailable'
+    if initially_available:
+        mount.buffer.failure = LookupError('TF cache no longer covers that measured capture')
+    mount.publisher.publish = publish  # A normal ROS publisher returns None on success.
+    mount.retry_pending()
+    mount.retry_pending()
+    assert [(p['status'], p['stamp_ns']) for p in node.messages] == [('available', 100)]
+
+
+def test_idle_tf_updates_leave_retry_worker_asleep(source, monkeypatch):
+    mount, _ = source
+    wakes = []
+    with monkeypatch.context() as patch:
+        patch.setattr(mount._tf_updated, 'set', lambda: wakes.append(True))
+        mount.buffer.set_transform(transform(), 'native')
+        mount.buffer.set_transform_static(transform(), 'native')
+    assert wakes == []
+
+
+def test_native_update_between_failed_lookup_and_registration_is_retried(source, monkeypatch):
+    mount, node = source
+    lookup = mount.buffer.lookup_transform
+    def missed(target, child, stamp):
+        mount.buffer.set_transform(transform(offset=.9), 'native')
+        monkeypatch.setattr(mount.buffer, 'lookup_transform', lookup)
+        raise LookupError('extrapolation into the future')
+    monkeypatch.setattr(mount.buffer, 'lookup_transform', missed)
+    recovered = threading.Event()
+    publish = mount.publisher.publish
+    def receive(message):
+        publish(message)
+        if node.messages[-1]['status'] == 'available':
+            recovered.set()
+    mount.publisher.publish = receive
+    assert not mount.publish(100)
+    assert recovered.wait(1)
+    assert node.messages[-1]['matrix'][0][3] == .9
+
+
+def test_close_waits_for_started_mount_write_and_old_tf_cannot_publish_after_close(source):
+    mount, node = source
+    mount.buffer.failure = LookupError('extrapolation into the future')
+    assert not mount.publish(100)
+    ingress = mount.buffer
+    entered, release, closed = (threading.Event() for _ in range(3))
+    publish = mount.publisher.publish
+    def slow_send(msg):
+        entered.set()
+        assert release.wait(2)
+        publish(msg)
+    mount.publisher.publish = slow_send
+    ingress.set_transform(transform(), 'native')
+    assert entered.wait(1)
+    def close():
+        mount.close()
+        closed.set()
+    stopping = threading.Thread(target=close)
+    stopping.start()
+    try:
+        assert not closed.wait(.03)
+        assert node.destroyed == []
+    finally:
+        release.set()
+        stopping.join(2)
+    assert closed.is_set()
+    assert not mount._retry_thread.is_alive()
+    ingress.set_transform(transform(), 'native')
+    assert len(node.messages) == 2
+
+
+def test_pending_future_does_not_block_later_already_measured_transport_retry(source):
+    mount, node = source
+    mount.buffer.failure = LookupError('extrapolation into the future')
+    assert not mount.publish(100)
+    publish = mount.publisher.publish
+    mount.publisher.publish = lambda message: False
+    # The newer exact matrix was measured before a temporary buffer reset.
+    mount.buffer.failure = None
+    assert not mount.publish(200)
+    mount.buffer.failure = LookupError('extrapolation into the future')
+    mount.publisher.publish = publish
+    mount.retry_pending()
+    assert [(p['stamp_ns'], p['status']) for p in node.messages] == [
+        (100, 'unavailable'), (200, 'available')]

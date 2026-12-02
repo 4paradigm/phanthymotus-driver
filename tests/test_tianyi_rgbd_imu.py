@@ -105,6 +105,7 @@ def source(monkeypatch, request):
     monkeypatch.setitem(sys.modules, 'rclpy', NS(init=lambda **kw: None))
     monkeypatch.setitem(sys.modules, 'rclpy.context', NS(Context=CameraContext))
     monkeypatch.setitem(sys.modules, 'rclpy.executors', NS(SingleThreadedExecutor=CallbackExecutor,
+        MultiThreadedExecutor=lambda *, context, num_threads: CallbackExecutor(context),
         ExternalShutdownException=type('ExternalShutdownException', (Exception,), {}),
         ShutdownException=type('ShutdownException', (Exception,), {})))
     ros = NS(ctx_tianyi=context, ctx_core=object(), executor_tianyi=NS(add_node=lambda n: None),

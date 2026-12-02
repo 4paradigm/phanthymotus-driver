@@ -90,6 +90,10 @@ class BridgedPublisher:
                     return False
 
                 self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                if self.topic.endswith("/camera/rgbd/body_mount"):
+                    # Exact mounts have their own bounded retry queue. Backpressure
+                    # on this socket must not stall image publication or card stop.
+                    self._socket.setblocking(False)
                 self._socket.connect(self.socket_path)
 
                 # Send topic metadata on first connect
@@ -161,8 +165,19 @@ class BridgedPublisher:
             # Send: [4-byte length][serialized message]
             # Use lock to prevent interleaving when multiple threads publish to same topic
             with self._send_lock:
-                self._socket.sendall(struct.pack("<I", len(serialized)))
-                self._socket.sendall(serialized)
+                header = struct.pack("<I", len(serialized))
+                if self.topic.endswith("/camera/rgbd/body_mount"):
+                    frame = header + serialized
+                    try:
+                        sent = self._socket.send(frame, socket.MSG_DONTWAIT)
+                    except BlockingIOError:
+                        return False
+                    if sent != len(frame):
+                        # Drop the partial stream before retrying a whole packet.
+                        raise ConnectionResetError("partial camera mount write")
+                else:
+                    self._socket.sendall(header)
+                    self._socket.sendall(serialized)
 
             self._msg_count += 1
 

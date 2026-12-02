@@ -4,6 +4,7 @@ Consumers must provide NumPy (already declared by the Tianyi image).
 """
 from collections import OrderedDict
 import json
+import threading
 import time
 import uuid
 
@@ -37,6 +38,9 @@ class BodyMountSource:
         self.node, self.topic = node, root + '/body_mount'
         self.body_frame, self.camera_frame, self.clock_id = body_frame, camera_frame, clock_id
         self.publisher = self.buffer = self.listener = None
+        self._lock = threading.RLock()
+        self._tf_updated = threading.Event()
+        self._retry_thread = None
         self._closed = False
         self._setup_reason = None
         self.reset()
@@ -48,8 +52,30 @@ class BodyMountSource:
             self._setup_reason = 'body mount publisher unavailable: ' + str(error)
         try:
             from tf2_ros import Buffer, TransformListener
-            self.buffer = Buffer()
+            if capture_evidence is None and self.publisher is not None:
+                # Only wake the publisher here. Never write to a bridge socket
+                # from the native TF listener's callback.
+                def wake_pending():
+                    if self._pending:
+                        self._tf_updated.set()
+
+                class CaptureBuffer(Buffer):
+                    def set_transform(self, transform, authority):
+                        super().set_transform(transform, authority)
+                        wake_pending()
+
+                    def set_transform_static(self, transform, authority):
+                        super().set_transform_static(transform, authority)
+                        wake_pending()
+
+                self.buffer = CaptureBuffer()
+            else:
+                self.buffer = Buffer()
             self.listener = TransformListener(self.buffer, node)
+            if capture_evidence is None and self.publisher is not None:
+                self._retry_thread = threading.Thread(target=self._retry_on_tf,
+                    name='capture_mount_retry', daemon=True)
+                self._retry_thread.start()
         except Exception as error:
             reason = 'body mount tf2_ros unavailable: ' + str(error)
             self._setup_reason = (self._setup_reason + '; ' + reason) if self._setup_reason else reason
@@ -100,9 +126,32 @@ class BodyMountSource:
             Time(nanoseconds=stamp, clock_type=ClockType.ROS_TIME))
         return _matrix(transform, packet['parent_frame'], packet['child_frame'], stamp)
 
+    def _retry_on_tf(self):
+        while self._tf_updated.wait():
+            self._tf_updated.clear()
+            with self._lock:
+                if self._closed:
+                    return
+                self._retry_pending()
+
     def retry_pending(self):
-        # Called by the image worker, serialized with publish/reset/close.
+        with self._lock:
+            self._retry_pending()
+
+    def _queue_pending(self, packet):
+        first = not self._pending
+        self._pending.setdefault(packet['stamp_ns'], (time.monotonic() + 2., dict(packet)))
+        if len(self._pending) > 128:
+            self._pending.popitem(last=False)
+        if first:
+            # TF may have arrived between the failed lookup and registration.
+            self._tf_updated.set()
+
+    def _retry_pending(self):
+        waiting_for_tf = False
         for stamp in sorted(self._pending):
+            if self._closed:
+                return
             deadline, packet = self._pending[stamp]
             if (time.monotonic() >= deadline or packet['parent_frame'] != self._value(self.body_frame)
                     or packet['child_frame'] != self._value(self.camera_frame)
@@ -110,17 +159,23 @@ class BodyMountSource:
                 del self._pending[stamp]
                 continue
             try:
-                matrix = self._lookup(packet)
+                if 'matrix' not in packet:
+                    if waiting_for_tf:
+                        continue
+                    packet['matrix'] = self._lookup(packet)
             except Exception as error:
                 if 'extrapolation into the future' in str(error).lower():
-                    # The buffer cannot cover any later capture on this chain yet.
-                    break
+                    # Later lookups must wait, but already measured packets may
+                    # only be waiting for the bridge to accept their bytes.
+                    waiting_for_tf = True
+                    continue
                 del self._pending[stamp]
                 continue
             from std_msgs.msg import String
             try:
-                measured = dict(packet, matrix=matrix, status='available', reason=None)
-                self.publisher.publish(String(data=json.dumps(measured, allow_nan=False)))
+                measured = dict(packet, status='available', reason=None)
+                if self.publisher.publish(String(data=json.dumps(measured, allow_nan=False))) is False:
+                    continue
                 self._remember_measurement(measured)
             except Exception:
                 continue  # Retry transport only within the original deadline.
@@ -134,6 +189,10 @@ class BodyMountSource:
             self._last_measurement = packet
 
     def publish(self, stamp_ns):
+        with self._lock:
+            return self._publish(stamp_ns)
+
+    def _publish(self, stamp_ns):
         if self._closed:
             return False
         # Keep the requested capture and the last successful measurement distinct.
@@ -166,9 +225,7 @@ class BodyMountSource:
             if (packet is not None and self.buffer is not None and self.capture_evidence is None and
                     'extrapolation into the future' in str(error).lower()):
                 waiting_for_tf = True
-                self._pending.setdefault(stamp_ns, (time.monotonic() + 2., dict(packet)))
-                if len(self._pending) > 128:
-                    self._pending.popitem(last=False)
+                self._queue_pending(packet)
             if not waiting_for_tf:
                 self._last_measurement = None
                 self._pending.clear()
@@ -183,27 +240,35 @@ class BodyMountSource:
             from std_msgs.msg import String
             if self.publisher is None:
                 return False
-            self.publisher.publish(String(data=json.dumps(packet, allow_nan=False)))
+            if self.publisher.publish(String(data=json.dumps(packet, allow_nan=False))) is False:
+                raise RuntimeError('bridge rejected body mount packet')
             if self._reason is None:
                 self._remember_measurement(packet)
                 self._pending.pop(stamp_ns, None)
         except Exception as error:
+            if packet is not None and 'matrix' in packet and self.capture_evidence is None:
+                self._queue_pending(packet)
             self._reason = 'body mount publish unavailable: ' + str(error)
         return self._reason is None
 
     def reset(self):
-        self._last_measurement = None
-        self._pending = OrderedDict()
-        self.epoch = uuid.uuid4().hex
-        self._stamp_ns = None
-        self._reason = self._setup_reason or 'waiting for capture-time body-camera TF'
+        with self._lock:
+            self._last_measurement = None
+            self._pending = OrderedDict()
+            self.epoch = uuid.uuid4().hex
+            self._stamp_ns = None
+            self._reason = self._setup_reason or 'waiting for capture-time body-camera TF'
 
     def close(self):
-        if self._closed:
-            return
-        self._pending.clear()
         self._closed = True
-        self._reason = 'body mount source stopped'
+        self._tf_updated.set()
+        if self._retry_thread is not None:
+            self._retry_thread.join(timeout=5)
+            if self._retry_thread.is_alive():
+                raise RuntimeError('body mount publisher did not stop')
+        with self._lock:
+            self._pending.clear()
+            self._reason = 'body mount source stopped'
         if self.listener is not None:
             try:
                 self.listener.unregister()
