@@ -32,6 +32,9 @@ rokae-helios:
   volumes:
     - /dev:/dev:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    # Optional head SDK: an absent host directory is mounted empty; the card reports
+    # the missing SDK when invoked, without preventing other cards from starting.
+    - ${HELIOS_INEX_SDK_DIR:-/opt/phanthy-motus/vendor/inex-sdk}:/opt/helios/inex-sdk:ro
     # SDK clients and the vendor RouDi create their request/reply sockets in /tmp.
     - /tmp:/tmp:rw
     - type: bind

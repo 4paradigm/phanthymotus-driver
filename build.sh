@@ -274,15 +274,6 @@ fi
 
 # ── 构建 ──────────────────────────────────────────────────────────────────
 declare -a BUILT_INDICES
-sdk_context=""
-cleanup_sdk_context() {
-    if [ -n "$sdk_context" ]; then
-        rm -f -- "$sdk_context/inex-sdk.tgz"
-        rmdir -- "$sdk_context"
-        sdk_context=""
-    fi
-}
-trap cleanup_sdk_context EXIT
 
 for idx in "${SELECTED_INDICES[@]}"; do
     dir="${DRIVER_DIRS[$idx]}"
@@ -290,16 +281,6 @@ for idx in "${SELECTED_INDICES[@]}"; do
     provider="${DRIVER_PROVIDERS[$idx]}"
     model="${DRIVER_MODELS[$idx]}"
     FULL_IMAGE="${REGISTRY}/${IMAGE_NAMESPACE}/${provider}/${model}:${TAG}"
-    driver_build_args=()
-    if [ "${provider}/${model}" = "rokae/helios-2.1" ]; then
-        if [ ! -r "${HELIOS_INEX_SDK_ARCHIVE:-}" ]; then
-            echo 'Set HELIOS_INEX_SDK_ARCHIVE to the vendor iNexus Client SDK 1.0.3 ARM64 archive.' >&2
-            exit 1
-        fi
-        sdk_context=$(mktemp -d)
-        cp -- "$HELIOS_INEX_SDK_ARCHIVE" "$sdk_context/inex-sdk.tgz"
-        driver_build_args+=(--build-context "helios_inex_sdk=$sdk_context")
-    fi
 
     echo ""
     echo "============================================"
@@ -340,14 +321,12 @@ for idx in "${SELECTED_INDICES[@]}"; do
         --platform linux/arm64 \
         ${NO_CACHE} \
         --build-arg "PYPI_MIRROR=${PYPI_MIRROR}" \
-        "${driver_build_args[@]}" \
         --file "${dir}Dockerfile" \
         --tag "${FULL_IMAGE}" \
         $(${PUSH_ENABLED} && echo "--push" || echo "--output=type=docker") \
         "${BUILD_CTX}"
 
     [ -n "${CLEANUP_CTX}" ] && rm -rf "${CLEANUP_CTX}"
-    cleanup_sdk_context
 
     BUILT_INDICES+=("${idx}")
     echo "完成：${FULL_IMAGE}"

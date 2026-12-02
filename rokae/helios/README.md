@@ -72,7 +72,7 @@
 
 ### 头部动作
 
-驱动通过机载 iNex 运行时执行动作。iNexus Client SDK 1.0.3 随驱动镜像交付。启动容器前，Helios 自带的 iNex 运行时须已启动并创建共享内存文件。
+驱动通过机载 iNex 运行时执行动作。头部卡使用机器人宿主机预装的 iNexus Client SDK 1.0.3 ARM64（Python 3.10），在首次执行动作时加载并检查版本。SDK 缺失、版本不同或无法加载时，头部动作返回明确错误，其他卡片仍可使用。
 
 在 Motus 左侧打开 `head_gesture` 的配置，选择「启用 iNex 头部控制」并保存。卡片通过本机 iNex WebSocket 申请操作权和读取安全反馈，默认地址为 `ws://127.0.0.1:8888/ws`，也可用 `HELIOS_HEAD_CONTROL_URL` 或 `config.yaml` 的 `head_control_url` 指定本机入口。SDK 负责读取限位、只给头部上电、下发位置目标和停止头部。选择「关闭」会禁止新动作并请求取消当前动作。
 
@@ -115,9 +115,11 @@ python scripts/check_service_yml.py rokae/helios
 
 ## 构建与部署
 
-将 `HELIOS_INEX_SDK_ARCHIVE` 指向从珞石获得的 iNexus Client SDK 1.0.3 ARM64 归档，再运行仓库标准构建命令 `bash build.sh rokae/helios`。Dockerfile 校验归档的 SHA-256，只将运行所需的 Python 3.10 扩展、动态库和协议定义打入驱动镜像。Dockerfile 使用仓库通用的 `ros-base` 基础镜像，使用系统 Python 3 安装 aiohttp、PyYAML 和 Protobuf。镜像只运行 Driver。
+使用仓库标准构建命令 `bash build.sh rokae/helios`，构建阶段无需 SDK 归档。Dockerfile 使用仓库通用的 `ros-base` 基础镜像，使用系统 Python 3 安装 aiohttp、PyYAML 和 Protobuf。镜像运行 Driver，构建时验证插件可以导入。
 
-`deploy/service.yml` 是标准 host 网络服务片段。Core 和 Driver 必须共享 loopback，并使用 domain 42 及同一 DDS loopback 配置。头部控制还需访问宿主机 loopback 上的 iNex 服务。容器以读写方式绑定宿主机 `/tmp`，供 SDK 客户端和 iNex 运行时创建通信套接字。容器使用独立的 IPC 命名空间，仅绑定 iNex 所需的两个宿主机共享内存文件 `/dev/shm/iceoryx_mgmt` 和 `/dev/shm/root`。容器根文件系统保持只读，设备访问沿用相机的 cgroup 规则。
+在机器人上按厂商交付方式安装 iNexus Client SDK 1.0.3 ARM64，并保留原始目录结构（含 `VERSION`、`lib/aarch64/` 和 `python/`）。部署默认从 `/opt/phanthy-motus/vendor/inex-sdk` 只读挂载到容器的 `/opt/helios/inex-sdk`。若 SDK 安装在其他目录，可在宿主机 Compose 项目 `.env` 中设置 `HELIOS_INEX_SDK_DIR` 并重新部署。SDK 与驱动镜像分别更新，其他卡片无需安装该 SDK。
+
+`deploy/service.yml` 是标准 host 网络服务片段。Core 和 Driver 必须共享 loopback，并使用 domain 42 及同一 DDS loopback 配置。头部控制还需访问宿主机 loopback 上的 iNex 服务。容器以读写方式绑定宿主机 `/tmp`，供 SDK 客户端和 iNex 运行时创建通信套接字。容器使用独立的 IPC 命名空间，仅绑定 iNex 所需的两个宿主机共享内存文件 `/dev/shm/iceoryx_mgmt` 和 `/dev/shm/root`。启动容器前，Helios 自带的 iNex 运行时须已启动并创建这两个文件。容器根文件系统保持只读，设备访问沿用相机的 cgroup 规则。
 
 已有 bridge 网络的 Core 可以使用 [deploy/compose.core-network.yml](deploy/compose.core-network.yml) 让 Driver 加入 Core 的网络命名空间。将该文件放在生成的 Compose 文件之后合并，并将 `HELIOS_CORE_CONTAINER` 设为运行中的 Core 容器名。重建 Core 后也要重建 Driver。此覆盖适用于无需访问宿主机 iNex 头部服务的部署。
 

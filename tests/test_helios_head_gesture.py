@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from common.vendor_runtime import DriverBundle
-from rokae.helios import head
+from rokae.helios import head, inex_sdk
 from rokae.helios.head import HeliosHead, InexHeadSession
 from rokae.helios.inex_sdk import InexSdk
 
@@ -166,6 +166,33 @@ def capture_completion(monkeypatch):
 
     monkeypatch.setattr(head, "notify_completion", record)
     return receipt
+
+
+@pytest.mark.parametrize(("version", "message"), [
+    (None, "未检测到已挂载"),
+    ("version=1.0.2\n", "版本不匹配"),
+    ("version=1.0.3\n", "不完整或无法加载"),
+])
+def test_unavailable_host_sdk_reports_error_without_contacting_controller(
+        monkeypatch, tmp_path, version, message):
+    monkeypatch.setattr(inex_sdk, "SDK_DIR", tmp_path)
+    if version is not None:
+        (tmp_path / "VERSION").write_text(version, encoding="utf-8")
+    load_library = Mock(side_effect=OSError("missing library"))
+    monkeypatch.setattr(inex_sdk.ctypes, "CDLL", load_library)
+    controller = Mock()
+    monkeypatch.setattr(head.aiohttp, "ClientSession", controller)
+    complete = capture_completion(monkeypatch)
+    driver = HeliosHead({"head_control_url": "ws://127.0.0.1:8888/ws"})
+
+    driver.start()
+    result = driver.dispatch("nod", {"confirm_motion": True})
+
+    action_id, status, receipt = complete()
+    assert (action_id, status) == (result["action_id"], "error")
+    assert message in receipt["error"]
+    assert load_library.called is (version == "version=1.0.3\n")
+    controller.assert_not_called()
 
 
 def feedback():

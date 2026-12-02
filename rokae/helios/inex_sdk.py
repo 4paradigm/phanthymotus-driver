@@ -1,9 +1,11 @@
 """Head motion over the iNexus Client SDK 1.0.3 binary RPC interface."""
 
 import asyncio
+import ctypes
 import os
 import struct
 import time
+from pathlib import Path
 
 
 # The Helios iNex 1.1 motion reply adds four padding bytes and a 16-byte token
@@ -11,6 +13,8 @@ import time
 SINGLE_POINT_REPLY_SUFFIX = "4x16s"
 SINGLE_POINT_HEARTBEAT = "robot/single_point_heartbeat"
 SINGLE_POINT_HEARTBEAT_FORMAT = "<16sQ"
+SDK_DIR = Path("/opt/helios/inex-sdk")
+SDK_VERSION = "1.0.3"
 
 
 class InexSdk:
@@ -18,10 +22,22 @@ class InexSdk:
         if any(os.environ.get(key) for key in ("INEX_CONNECT", "INEX_PEER_WHITELIST", "INEX_ZENOH_CONNECT")):
             raise RuntimeError("头部控制使用本机 iNexus SDK，请清除跨机连接配置")
         try:
+            version_info = (SDK_DIR / "VERSION").read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise RuntimeError(f"未检测到已挂载的 iNexus Client SDK {SDK_VERSION}，请检查 HELIOS_INEX_SDK_DIR") from exc
+        if f"version={SDK_VERSION}" not in version_info.splitlines():
+            raise RuntimeError(f"iNexus Client SDK 版本不匹配，需要 {SDK_VERSION}")
+        try:
+            # Load only the client library on demand. Adding the vendor library
+            # directory to LD_LIBRARY_PATH also shadows libraries used by ROS.
+            # The SDK Python extension normally supplies libacl symbols to the
+            # client library; load that system dependency before opening it.
+            self._acl = ctypes.CDLL("libacl.so.1", mode=ctypes.RTLD_GLOBAL)
+            self._native = ctypes.CDLL(str(SDK_DIR / "lib/aarch64/libinex_client.so"))
             from inex import Client
             import robot_wire
         except (ImportError, OSError) as exc:
-            raise RuntimeError("驱动镜像缺少 iNexus Client SDK 1.0.3") from exc
+            raise RuntimeError(f"iNexus Client SDK {SDK_VERSION} 不完整或无法加载，请检查 SDK 安装目录") from exc
         self.wire = robot_wire
         self.client = Client()
         status = self.client.connect(wait=True, timeout_ms=1800)
