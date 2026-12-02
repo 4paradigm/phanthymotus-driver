@@ -25,6 +25,9 @@ def final_payload(msg):
 
 
 def read_asr(domain, output, stopping):
+    from common import logsafe
+    logsafe.install(check_fd=False)
+
     import rclpy
     from aimdk_msgs.msg import AsrResult
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy

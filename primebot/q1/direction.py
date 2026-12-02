@@ -49,7 +49,7 @@ class DirectionCard(PulseCapture):
         self.node = Node("primebot_q1_sound_direction", context=ros.ctx_core)
         ros.executor_core.add_node(self.node)
         self.topic = f"/{namespace}/sound_side"
-        self.output = [{"topic": self.topic, "format": "state/json"}]
+        self.output = [{"topic": self.topic, "format": "data/json"}]
         self.message_type = String
         self.publisher = self.node.create_publisher(String, self.topic, qos_profile_sensor_data)
         self.references = {}

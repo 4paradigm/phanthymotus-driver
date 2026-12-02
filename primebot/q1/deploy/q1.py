@@ -38,7 +38,7 @@ def build(args):
         (context / "common").mkdir()
         for name in ("__init__.py", "vendor_runtime.py", "logsafe.py"):
             shutil.copyfile(common / name, context / "common" / name)
-        for name in ("Dockerfile", "main.py", "robot.py", "battery.py", "imu.py", "mic.py", "asr.py", "config.yaml"):
+        for name in ("Dockerfile", "main.py", "robot.py", "battery.py", "imu.py", "mic.py", "direction.py", "asr.py", "config.yaml"):
             shutil.copyfile(DRIVER / name, context / name)
         shutil.copytree(DRIVER / "vendor/audio_msgs", context / "vendor/audio_msgs")
         (context / "deploy").mkdir()
