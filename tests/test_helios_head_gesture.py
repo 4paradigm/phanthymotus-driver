@@ -31,11 +31,11 @@ def test_head_gesture_defaults(monkeypatch, action, waypoints):
     result = bundle.dispatch("head_gesture", {"action": action, "confirm_motion": True})
 
     assert result["state"] == "running"
-    assert result["requested_speed_deg_s"] == 30
-    assert result["applied_speed_limit_deg_s"] == 25
+    assert result["speed_deg_s"] == 25
     action_id, status, receipt = complete()
     assert (action_id, status) == (result["action_id"], "completed")
     assert receipt["targets_deg"] == [pose for pose, _ in waypoints]
+    assert receipt["speed_deg_s"] == 25
     execute.assert_awaited_once()
     assert execute.await_args.args[:2] == (waypoints, 25)
 
@@ -56,6 +56,35 @@ def test_head_gesture_schema_requires_confirmation_only_for_motion():
         assert "confirm_motion" in action_schema["params"]
         assert action_schema["required"] == ["confirm_motion"]
     assert schema["x-action-params"]["cancel"]["params"] == []
+
+
+@pytest.mark.parametrize(("action", "parameter", "value", "accepted"), [
+    ("nod", "nod_amplitude", 40, True),
+    ("nod", "nod_amplitude", 40.01, False),
+    ("nod", "nod_amplitude", 0.5, False),
+    ("shake", "shake_amplitude", 90, True),
+    ("shake", "shake_amplitude", 90.01, False),
+    ("scan", "scan_amplitude", 90, True),
+    ("scan", "scan_amplitude", 90.01, False),
+    ("reset", "speed", 0.25, True),
+    ("reset", "speed", 0.24, False),
+    ("reset", "speed", 25, True),
+    ("reset", "speed", 30, False),
+    ("reset", "speed", None, False),
+])
+def test_head_gesture_parameter_ranges(monkeypatch, action, parameter, value, accepted):
+    driver = HeliosHead({})
+    worker = Mock()
+    monkeypatch.setattr(head.threading, "Thread", worker)
+
+    result = driver.dispatch(action, {"confirm_motion": True, parameter: value})
+
+    if accepted:
+        assert result["state"] == "running"
+        worker.return_value.start.assert_called_once()
+    else:
+        assert parameter in result["error"]
+        worker.assert_not_called()
 
 
 @pytest.mark.parametrize("action", ["nod", "shake", "scan", "reset"])
@@ -173,6 +202,40 @@ def test_head_rejects_unsafe_feedback_before_sending_motion(condition, message, 
     rpc.assert_not_awaited()
 
 
+@pytest.mark.parametrize("group", ["head", "waist", "left_arm", "right_arm"])
+def test_head_rejects_boolean_position_feedback_before_sending_motion(group, monkeypatch):
+    session = InexHeadSession(None, threading.Event())
+    rpc = AsyncMock()
+    monkeypatch.setattr(session, "rpc", rpc)
+    readings = feedback()
+    readings["joint/state"]["pos"][group][0] = True
+    now = time.monotonic()
+    session.state = {topic: (now, value) for topic, value in readings.items()}
+
+    with pytest.raises(RuntimeError, match="Invalid iNex joint feedback"):
+        asyncio.run(session.move([0, 5], 0.4))
+
+    rpc.assert_not_awaited()
+
+
+def test_head_rejects_boolean_position_received_with_heartbeat(monkeypatch):
+    session = InexHeadSession(None, threading.Event())
+    readings = feedback()
+    now = time.monotonic()
+    session.state = {topic: (now, value) for topic, value in readings.items()}
+
+    async def receive_heartbeat(*_):
+        readings["joint/state"]["pos"]["waist"][0] = True
+
+    rpc = AsyncMock(side_effect=receive_heartbeat)
+    monkeypatch.setattr(session, "rpc", rpc)
+    with pytest.raises(RuntimeError, match="Invalid iNex joint feedback"):
+        asyncio.run(session.move([0, 5], 0.4))
+
+    rpc.assert_awaited_once_with("session/heartbeat", {"hold": True})
+    assert not session.motion_requested
+
+
 @pytest.mark.parametrize(("interrupt", "power_case"), [
     (None, "already_powered"),
     ("stop", "already_powered"),
@@ -182,6 +245,7 @@ def test_head_rejects_unsafe_feedback_before_sending_motion(condition, message, 
     (None, "rejected"),
     (None, "estop_on_power"),
     (None, "outside_limits"),
+    (None, "boolean_position"),
 ])
 @pytest.mark.parametrize("final_heartbeat_error", [None, "timeout", "rpc_error"])
 def test_head_socket_execution_reports_terminal_state_and_releases(
@@ -196,6 +260,8 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
     if power_case != "already_powered":
         # A different servo group is already on. Automatic power must target the head only.
         readings["robot/system_status"].update(powered_mask=1, state=0)
+    if power_case == "boolean_position":
+        readings["joint/state"]["pos"]["left_arm"][0] = True
     power_confirmed = False
 
     class Socket:
@@ -295,14 +361,15 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
     assert result["state"] == "running"
     assert action_id == result["action_id"]
     failure = {"rejected": "上电失败", "estop_on_power": "Emergency stop",
-               "outside_limits": "超出 iNex 允许范围"}.get(power_case)
+               "outside_limits": "超出 iNex 允许范围",
+               "boolean_position": "Invalid iNex joint feedback"}.get(power_case)
     assert status == ("error" if failure else "cancelled" if interrupt else "completed") == receipt["state"]
     if failure:
         assert failure in receipt["error"]
         assert not motions
     else:
         assert motions == ([[0, 12]] if interrupt else [[0, 12], [0, 0]])
-    assert sent.count("robot/power_on") == (power_case not in {"already_powered", "outside_limits"})
+    assert sent.count("robot/power_on") == (power_case in {"unpowered", "rejected", "estop_on_power"})
     assert ("robot/stop_motion" in sent) is bool(interrupt)
     assert sent[-2:] == ["session/heartbeat", "session/release"]
 

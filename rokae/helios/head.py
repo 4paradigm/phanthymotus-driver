@@ -24,17 +24,18 @@ HEAD_MOTION_PART = 3
 HEAD_POWER_MASK = 1 << 3
 JOINT_POSITION_PROFILE = 1
 CONTROLLER_IDLE, CONTROLLER_READY, CONTROLLER_RUNNING = 0, 1, 2
+# Nominal joint limits from the factory Helios-2.1 URDF, in yaw/pitch order.
+HEAD_MODEL_LIMITS_DEG = ((-90.0, 90.0), (-30.0, 40.0))
+HEAD_YAW_AMPLITUDE_MAX_DEG = min(-HEAD_MODEL_LIMITS_DEG[0][0], HEAD_MODEL_LIMITS_DEG[0][1])
 # head_joint_max_vel_deg_s in the Helios-2.1 iNex motion configuration.
 HEAD_PTP_MAX_SPEED_DEG_S = 25.0
-DEFAULT_SPEED_DEG_S = 30
-MAX_YAW_AMPLITUDE_DEG = 25
-MAX_PITCH_AMPLITUDE_DEG = 12
+HEAD_PTP_MIN_SPEED_DEG_S = HEAD_PTP_MAX_SPEED_DEG_S / 100  # iNex HMI minimum: 1%.
 MAX_SEQUENCE_SECONDS = 52.0
 LOCAL_HEAD_CONTROL_URL = "ws://127.0.0.1:8888/ws"
 AMPLITUDES = {
-    "nod": ("nod_amplitude", 12, MAX_PITCH_AMPLITUDE_DEG, "点头俯仰幅度（度）"),
-    "shake": ("shake_amplitude", 25, MAX_YAW_AMPLITUDE_DEG, "摇头每侧偏航幅度（度）"),
-    "scan": ("scan_amplitude", 25, MAX_YAW_AMPLITUDE_DEG, "左右观察每侧偏航幅度（度）"),
+    "nod": ("nod_amplitude", 12, HEAD_MODEL_LIMITS_DEG[1][1], "Nod pitch amplitude (degrees)"),
+    "shake": ("shake_amplitude", 25, HEAD_YAW_AMPLITUDE_MAX_DEG, "Shake yaw amplitude per side (degrees)"),
+    "scan": ("scan_amplitude", 25, HEAD_YAW_AMPLITUDE_MAX_DEG, "Scan yaw amplitude per side (degrees)"),
 }
 MOTION_ACTION_PARAMS = {
     "nod": ["nod_amplitude", "cycles", "speed"],
@@ -236,7 +237,9 @@ class InexHeadSession:
         positions = {}
         for source, (target, count) in GROUPS.items():
             values = raw[source]
-            if len(values) != count or not all(math.isfinite(value) for value in values):
+            if (not isinstance(values, list) or len(values) != count or
+                    any(type(value) not in (int, float) or not math.isfinite(value)
+                        for value in values)):
                 raise RuntimeError("Invalid iNex joint feedback")
             positions[target] = [math.degrees(value) for value in values]
         return positions
@@ -244,15 +247,15 @@ class InexHeadSession:
     async def move(self, target, speed):
         if self.check():
             raise RuntimeError("iNex planner is busy")
-        positions = self.positions()
-        current = positions["head"]
+        current = self.positions()["head"]
         travel_deg = max(abs(a - b) for a, b in zip(current, target))
         if travel_deg <= HEAD_TARGET_TOLERANCE_DEG:
             return
-        positions["head"] = target
         await self.rpc("session/heartbeat", {"hold": True})
         if self.check():
             raise RuntimeError("iNex planner became busy")
+        positions = self.positions()
+        positions["head"] = target
         self.motion_requested = True
         reply = await self.rpc("robot/start_movetojoint",
                                dict(positions, part=HEAD_MOTION_PART, speed_scale=speed))
@@ -314,16 +317,16 @@ class HeliosHead:
         return {
             "name": self.PREFIX,
             "type": "actuator",
-            "description": "Helios 头部动作：点头、摇头、左右观察、回正和取消",
+            "description": "Helios head gestures for nodding, shaking, scanning, recentering, and cancellation.",
             "configSchema": {
                 "type": "object",
                 "properties": {
                     "head_control": {
                         "type": "string", "scope": "shared", "x-sensitive": True,
-                        "title": "头部控制",
+                        "title": "Head Control",
                         "default": "enabled",
-                        "oneOf": [{"const": "disabled", "title": "关闭"},
-                                  {"const": "enabled", "title": "启用 iNex 头部控制"}],
+                        "oneOf": [{"const": "disabled", "title": "Disabled"},
+                                  {"const": "enabled", "title": "Enabled"}],
                     },
                 },
             },
@@ -333,15 +336,16 @@ class HeliosHead:
                 "properties": {
                     "action": {"type": "string", "enum": [*motion_actions, "cancel"], "default": "nod"},
                     "confirm_motion": {"type": "boolean", "const": True,
-                                       "description": "确认头部周围安全，允许头部上电和运动后填写 true"},
+                                       "description": "Set true after confirming the head can safely power on and move."},
                     "cycles": {"type": "integer", "minimum": 1, "maximum": 5, "default": 2,
-                               "description": "动作次数"},
-                    "speed": {"type": "number", "minimum": 5, "maximum": DEFAULT_SPEED_DEG_S,
-                              "default": DEFAULT_SPEED_DEG_S,
-                              "description": "请求角速度（度/秒）。默认 30，iNex 位置控制上限为 25"},
+                               "description": "Gesture cycles"},
+                    "speed": {"type": "number", "minimum": HEAD_PTP_MIN_SPEED_DEG_S,
+                              "maximum": HEAD_PTP_MAX_SPEED_DEG_S, "default": HEAD_PTP_MAX_SPEED_DEG_S,
+                              "description": "iNex head position-control speed (degrees per second)"},
                     "scan_hold": {"type": "number", "minimum": 0.2, "maximum": 3.0,
-                                  "default": 1.0, "description": "左右观察每侧到位后停留的秒数"},
-                    **{name: {"type": "number", "minimum": 5, "maximum": maximum,
+                                  "default": 1.0, "description": "Scan dwell after reaching each side (seconds)"},
+                    **{name: {"type": "number", "exclusiveMinimum": HEAD_TARGET_TOLERANCE_DEG,
+                              "maximum": maximum,
                               "default": default, "description": description}
                        for name, default, maximum, description in AMPLITUDES.values()},
                 },
@@ -391,25 +395,25 @@ class HeliosHead:
             values = {}
             for name in MOTION_ACTION_PARAMS[action]:
                 spec = properties[name]
-                value = args.get(name, spec.get("default"))
-                if value is None and name == "speed":
-                    value = spec["default"]
+                value = args.get(name, spec["default"])
+                exclusive = "exclusiveMinimum" in spec
+                minimum = spec["exclusiveMinimum"] if exclusive else spec["minimum"]
+                maximum = spec["maximum"]
                 if (type(value) not in (int, float) or
                         spec["type"] == "integer" and type(value) is not int or
-                        not spec["minimum"] <= value <= spec["maximum"]):
-                    raise ValueError(f"{name} 必须在 {spec['minimum']}–{spec['maximum']} 之间"
+                        not minimum <= value <= maximum or exclusive and value == minimum):
+                    lower_bound = "大于" if exclusive else "大于等于"
+                    raise ValueError(f"{name} 必须{lower_bound} {minimum:g} 且小于等于 {maximum:g}"
                                      + ("且为整数" if spec["type"] == "integer" else ""))
                 values[name] = value
             waypoints = self.build_waypoints(action, values)
         except ValueError as exc:
             return {"error": str(exc)}
 
-        requested_speed = values["speed"]
-        speed = min(requested_speed, HEAD_PTP_MAX_SPEED_DEG_S)
+        speed = values["speed"]
         result = {
             "targets_deg": [target for target, _ in waypoints],
-            "requested_speed_deg_s": requested_speed,
-            "applied_speed_limit_deg_s": speed,
+            "speed_deg_s": speed,
         }
         action_id = f"head_gesture_{uuid4().hex}"
         with self.lock:
@@ -497,9 +501,11 @@ class HeliosHead:
                     soft_limits = await session.head_limits()
                     # Never start this limited-range interface from a distant pose.
                     current = session.positions()["head"]
-                    limits = (MAX_YAW_AMPLITUDE_DEG, MAX_PITCH_AMPLITUDE_DEG)
-                    bounds = tuple((max(low, -limit), min(high, limit))
-                                   for (low, high), limit in zip(soft_limits, limits))
+                    bounds = tuple((max(low, model_low), min(high, model_high))
+                                   for (low, high), (model_low, model_high)
+                                   in zip(soft_limits, HEAD_MODEL_LIMITS_DEG))
+                    if any(low >= high for low, high in bounds):
+                        raise RuntimeError("iNex 头部软限位与原厂模型没有有效交集")
                     if any(not low - HEAD_TARGET_TOLERANCE_DEG <= value <= high + HEAD_TARGET_TOLERANCE_DEG
                            for value, (low, high) in zip(current, bounds)):
                         raise RuntimeError("Current head pose is outside the allowed start range")
