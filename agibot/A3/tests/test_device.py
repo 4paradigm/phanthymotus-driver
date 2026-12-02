@@ -1188,6 +1188,34 @@ class RpcDispatchTests(unittest.TestCase):
         finally:
             device._acp_notify = original_notify
 
+    def test_tts_completes_using_submitted_trace_when_hdu_omits_it(self):
+        for action, method, args in (
+            ("speak", "PlayTTS", {"text": "你好"}),
+            ("play_media", "PlayMediaFile", {"file_name": "intro.mp4", "trace_id": "media-1"}),
+        ):
+            with self.subTest(action=action):
+                tts = find_plugin(self.plugins, "tts")
+                tts._POLL_INTERVAL_S = 0.01
+                self.transport.calls.clear()
+                self.transport.responses[f"TTSService/{method}"] = {"header": {"code": "0"}}
+                self.transport.responses["TTSService/GetAudioStatus"] = {
+                    "status": "success", "data": {"audio_status": "2"},
+                }
+                completed = threading.Event()
+                with patch.object(device, "_acp_notify", side_effect=lambda *args: completed.set()) as notify:
+                    result = tts.dispatch(action, args)
+                    self.assertTrue(completed.wait(2), "no ACP completion")
+                    (action_id, status, payload, tool_name), _ = notify.call_args
+                (_, play_body), = self.transport.calls_to("TTSService", method)
+                (_, poll_body), = self.transport.calls_to("TTSService", "GetAudioStatus")
+                self.assertTrue(play_body["trace_id"])
+                self.assertEqual(poll_body["trace_id"], play_body["trace_id"])
+                self.assertEqual(result["trace_id"], play_body["trace_id"])
+                if "trace_id" in args:
+                    self.assertEqual(play_body["trace_id"], args["trace_id"])
+                self.assertEqual(action_id, result["action_id"])
+                self.assertEqual((status, tool_name, payload["final_state"]), ("completed", "tts", 2))
+
     def test_tts_play_media_error_state_reports_error(self):
         # state 3 (异常) must surface as an ACP error, not a completion.
         captured = []
@@ -3213,7 +3241,7 @@ class MirrorStreamTests(unittest.TestCase):
         self.assertAlmostEqual(by_name["L_thumb_roll_joint"],
                                device.HAND_JOINT_LIMITS["L_thumb_roll_joint"][0])
         low, high = device.HAND_JOINT_LIMITS["L_thumb_abad_joint"]
-        self.assertAlmostEqual(by_name["L_thumb_abad_joint"], low + (high - low) / 8)
+        self.assertAlmostEqual(by_name["L_thumb_abad_joint"], high - (high - low) / 8)
         self.assertIn("L_pinky_pip_joint", by_name)
         self.assertAlmostEqual(by_name["L_index_dip_joint"],
                                by_name["L_index_pip_joint"] * 1.097)

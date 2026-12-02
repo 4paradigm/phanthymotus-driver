@@ -3450,10 +3450,8 @@ class TtsPlugin:
     def _audio_state(self, response):
         """GetAudioStatus response → normalized play state int, or None.
 
-        The response shape could not be verified against the online dev guide, so
-        this accepts a top-level or `data`-nested `state`/`status`/`audio_status`
-        int (or enum name string: 未播/播报中/完成/异常 → 0..3). Unrecognized
-        shapes count as still-playing — the timeout is the backstop.
+        Accept numeric codes or known enum names in the playback payload
+        and fall back to top-level fields for unwrapped responses.
         """
         if not isinstance(response, dict):
             return None
@@ -3463,18 +3461,21 @@ class TtsPlugin:
                   "completed": TTS_AUDIO_DONE, "done": TTS_AUDIO_DONE,
                   "error": TTS_AUDIO_ERROR, "failed": TTS_AUDIO_ERROR,
                   "abnormal": TTS_AUDIO_ERROR}
-        scopes = [response]
-        if isinstance(response.get("data"), dict):
-            scopes.append(response["data"])
-        for scope in scopes:
-            for key in ("state", "status", "audio_status"):
+        for scope in (response.get("data"), response):
+            if not isinstance(scope, dict):
+                continue
+            for key in ("audio_status", "state", "status"):
                 value = scope.get(key)
                 if isinstance(value, bool):
                     continue
                 if isinstance(value, int) and 0 <= value <= 3:
                     return value
                 if isinstance(value, str):
-                    return _NAMES.get(value.strip().lower())
+                    value = value.strip().lower()
+                    if value in ("0", "1", "2", "3"):
+                        return int(value)
+                    if value in _NAMES:
+                        return _NAMES[value]
         return None
 
     def _play_worker(self, action_id, trace_id, action, detail):
@@ -3485,16 +3486,16 @@ class TtsPlugin:
         with self._play_lock:
             if self._play_action_id != action_id:
                 return
-        deadline = time.time() + TTS_COMPLETION_TIMEOUT_S
+        deadline = time.monotonic() + TTS_COMPLETION_TIMEOUT_S
         result = {"action": action, "trace_id": trace_id, **detail}
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             time.sleep(self._POLL_INTERVAL_S)
             with self._play_lock:
                 if self._play_action_id != action_id:
                     return
             try:
                 response = self.nodes.rpc.get_audio_status(trace_id)
-            except Exception as exc:  # noqa: BLE001 — notify and keep polling
+            except Exception as exc:  # noqa: BLE001
                 result["error"] = f"GetAudioStatus poll failed: {exc}"
                 self._finish(action_id, "error", result)
                 return
@@ -3521,6 +3522,14 @@ class TtsPlugin:
                 return  # 已被取消/顶替，终态由对方回报
             self._play_action_id = None
         _acp_notify(action_id, status, result, "tts")
+
+    @staticmethod
+    def _playback_trace_id(response, requested_trace):
+        data = response.get("data")
+        returned_trace = response.get("trace_id")
+        if not returned_trace and isinstance(data, dict):
+            returned_trace = data.get("trace_id")
+        return str(returned_trace or requested_trace)
 
     def _arm_completion(self, action, trace_id, detail):
         # 调用方须持有 _play_lock（speak/play_media 在锁内完成结算→物理打断
@@ -3570,13 +3579,14 @@ class TtsPlugin:
                         self.nodes.rpc.stop_tts_trace_id(prior[1])
                     except Exception:
                         pass
+                requested_trace = str(args.get("trace_id") or uuid4().hex)
                 response = self.nodes.rpc.play_tts(
                     text,
                     priority_level=priority if priority in TTS_PRIORITY_LEVELS.values() else TTS_PRIORITY_LEVELS[priority],
                     is_interrupted=bool(args.get("is_interrupted", True)),
-                    trace_id=str(args.get("trace_id") or ""),
+                    trace_id=requested_trace,
                 )
-                trace_id = response.get("trace_id", "") or (response.get("data") or {}).get("trace_id", "")
+                trace_id = self._playback_trace_id(response, requested_trace)
                 return self._arm_completion("speak", trace_id, {"text": text[:50]})
         if action == "play_media":
             file_name = args.get("file_name", "")
@@ -3588,8 +3598,9 @@ class TtsPlugin:
                         self.nodes.rpc.stop_tts_trace_id(prior[1])
                     except Exception:
                         pass
-                response = self.nodes.rpc.play_media_file(file_name, is_interrupted=True)
-                trace_id = response.get("trace_id", "") or (response.get("data") or {}).get("trace_id", "")
+                requested_trace = str(args.get("trace_id") or uuid4().hex)
+                response = self.nodes.rpc.play_media_file(file_name, is_interrupted=True, trace_id=requested_trace)
+                trace_id = self._playback_trace_id(response, requested_trace)
                 return self._arm_completion("play_media", trace_id,
                                             {"file_name": file_name, "response": response})
         if action == "status":
