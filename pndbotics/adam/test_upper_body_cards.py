@@ -1055,6 +1055,76 @@ class HeadGestureTests(RunningArmMixin, unittest.TestCase):
             self.assertEqual("INVALID_ARGUMENT", res["code"])
         self.assertIsNone(plugin.dispatch("nonexistent", {}))
 
+
+    def test_worker_target_failure_and_exception_report_error_status(self):
+        control = self.arm_plugin()
+        plugin = HeadGesturePlugin(control)
+        plugin._GESTURE_VELOCITY_RAD_S = 100.0
+        control._MAX_VELOCITY_RAD_S = 100.0
+        plugin._GESTURES = {
+            **plugin._GESTURES,
+            "nod": ("Nod", 15.0, 35.0, 0.02, 2),
+        }
+
+        orig_set = control._set_targets
+        calls = {"n": 0}
+
+        def failing_second_segment(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                return {"success": False, "code": "DDS_WRITE_FAILED", "message": "boom"}
+            return orig_set(*args, **kwargs)
+
+        control._set_targets = failing_second_segment
+        res = plugin.dispatch("nod", {"angle_deg": 10})
+        self.assertTrue(res["success"], res)
+        _, status, payload, _ = self._wait_for_completion(res["action_id"])
+        self.assertEqual("error", status)
+        self.assertIn("error", payload)
+
+        def exploding_second_segment(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                raise RuntimeError("unexpected failure")
+            return orig_set(*args, **kwargs)
+
+        calls["n"] = 0
+        control._set_targets = exploding_second_segment
+        res2 = plugin.dispatch("nod", {"angle_deg": 10})
+        self.assertTrue(res2["success"], res2)
+        _, status2, payload2, _ = self._wait_for_completion(res2["action_id"])
+        self.assertEqual("error", status2)
+        self.assertIn("unexpected failure", payload2["error"])
+
+    def test_short_duration_bounds_total_time_and_skips_extra_segment(self):
+        control = self.arm_plugin()
+        plugin = HeadGesturePlugin(control)
+        plugin._GESTURE_VELOCITY_RAD_S = 100.0
+        control._MAX_VELOCITY_RAD_S = 100.0
+        plugin._GESTURES = {
+            **plugin._GESTURES,
+            "shake": ("Shake", 20.0, 45.0, 0.25, 2),
+        }
+
+        segments = []
+        orig_set = control._set_targets
+
+        def record_set(targets, **kwargs):
+            segments.append(dict(targets))
+            return orig_set(targets, **kwargs)
+
+        control._set_targets = record_set
+        start_t = time.monotonic()
+        res = plugin.dispatch("shake", {"angle_deg": 15, "duration_s": 0.5})
+        self.assertTrue(res["success"], res)
+        _, status, _, _ = self._wait_for_completion(res["action_id"])
+        elapsed = time.monotonic() - start_t
+        self.assertEqual("completed", status)
+        self.assertLess(elapsed, 0.85)
+        # Only initial segment + return-to-hold segment (no extra full segment started past deadline)
+        self.assertEqual(2, len(segments))
+        self.assertEqual(75, plugin.get_tool()["inputSchema"]["x-completion"]["timeout"])
+
     def test_bundle_registers_head_gesture_when_enabled(self):
         disabled = {name: {"enabled": False} for name in (
             "state", "estop", "loco", "motion", "tracking_motion",

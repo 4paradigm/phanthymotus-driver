@@ -2434,7 +2434,7 @@ class HeadGesturePlugin:
     # Calm head-motion speed ceiling (~26 deg/s) so nods, shakes and scans
     # look natural and keep the head-mounted ZED camera stable.
     _GESTURE_VELOCITY_RAD_S = 0.45
-    _SEQUENCE_TIMEOUT_S = 70
+    _SEQUENCE_TIMEOUT_S = 75
 
     # action -> (title, default amplitude deg, max safe amplitude deg,
     #            default segment span s, default cycles)
@@ -2614,14 +2614,21 @@ class HeadGesturePlugin:
         right = dict(_head_target_radians("yaw", -angle_deg) for _ in (0,))
         return [(left, segment_span), (right, segment_span * 1.4)]
 
+    def _return_budget_s(self, angle_deg: float, segment_span: float) -> float:
+        """Conservative time needed to smoothly return from peak angle to hold."""
+        min_clamped = math.radians(angle_deg) / self._GESTURE_VELOCITY_RAD_S
+        return max(segment_span, min_clamped) + 0.1
+
     def _play_sequence(self, action: str, angle_deg: float, action_id: str,
                        first_span: float, cycle_steps: list[tuple[dict, float]],
                        segment_span: float, default_cycles: int,
-                       total_duration_s: float | None):
+                       total_duration_s: float | None,
+                       started_at: float):
         status = "completed"
         result = {"gesture": action, "angle_deg": angle_deg}
-        end_deadline = (time.monotonic() + total_duration_s
+        end_deadline = (started_at + total_duration_s
                         if total_duration_s is not None else None)
+        return_budget = self._return_budget_s(angle_deg, segment_span)
         try:
             if not self._hold_sequence(action_id, first_span):
                 status = "cancelled"
@@ -2643,7 +2650,7 @@ class HeadGesturePlugin:
                     )
                     actual_span = self._control._active_segment_span()
                 if error:
-                    status = "failed"
+                    status = "error"
                     result = {"gesture": action, "error": error}
                     return False
                 if not self._hold_sequence(action_id, actual_span):
@@ -2662,15 +2669,21 @@ class HeadGesturePlugin:
                         return
             else:
                 idx = 1 % len(cycle_steps)
-                while time.monotonic() < end_deadline:
+                while True:
                     targets, step_span = cycle_steps[idx]
+                    budget_left = end_deadline - return_budget - time.monotonic()
+                    if budget_left <= 0.05 or budget_left < step_span:
+                        break
                     if not _run_step(targets, step_span):
                         return
                     idx = (idx + 1) % len(cycle_steps)
 
-            _run_step(self._hold_head_targets(), segment_span)
+            final_span = segment_span
+            if end_deadline is not None:
+                final_span = max(0.05, min(segment_span, end_deadline - time.monotonic()))
+            _run_step(self._hold_head_targets(), final_span)
         except Exception as exc:
-            status = "failed"
+            status = "error"
             result = {"gesture": action, "error": str(exc)}
         finally:
             self._finish_sequence(action_id, status, result)
@@ -2713,11 +2726,14 @@ class HeadGesturePlugin:
         first_targets, first_preferred = cycle_steps[0]
         action_id = f"adam_head_{action}_{uuid.uuid4().hex[:8]}"
 
+        started_at = time.monotonic()
         with self._sequence_lock:
             self._sequence_id = None
+            first_budget = (min(first_preferred, max(0.05, total_duration_s * 0.5))
+                            if total_duration_s is not None else first_preferred)
             error = self._control._set_targets(
                 first_targets,
-                preferred_span=first_preferred,
+                preferred_span=first_budget,
                 velocity_limit=self._GESTURE_VELOCITY_RAD_S,
             )
             if error:
@@ -2728,7 +2744,7 @@ class HeadGesturePlugin:
         threading.Thread(
             target=self._play_sequence,
             args=(action, angle_deg, action_id, first_span, cycle_steps,
-                  segment_span, default_cycles, total_duration_s),
+                  segment_span, default_cycles, total_duration_s, started_at),
             daemon=True,
             name=f"adam_head_{action}",
         ).start()
