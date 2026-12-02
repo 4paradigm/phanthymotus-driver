@@ -39,6 +39,10 @@ from uuid import uuid4
 DEFAULT_CHANNEL_ROOT = "/work/resource/vision_capture"
 NAME_RULE = "文件名只能用 1-100 个字母、数字、'_' 或 '-'，不带扩展名"
 _STEM = r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}"
+# Per-writer hidden temp prefix; guarantees unique temp names so two captures
+# of the same image_name never share a temp inode (the race the previous
+# version had: both writers opened the same .dest.jpg.tmp).
+_TEMP_PREFIX = "."
 
 
 # -- result envelope ------------------------------------------------------------
@@ -134,7 +138,13 @@ def save_photo(source, output_dir, image_name=None, *, photo_name=None, auto_pre
 
 
 def list_files(output_dir, directory="photos", suffix=".jpg", mime="image/jpeg"):
-    """Published files in ``<output_dir>/<directory>``, newest first."""
+    """Published files in ``<output_dir>/<directory>``, newest first.
+
+    *directory* defaults to ``"photos"``, so the default call only returns
+    photos.  Callers passing ``directory="videos"`` and ``suffix=".mp4"`` get
+    recordings.  A convenience overload (below) returns both when called with
+    no ``directory``.
+    """
     output_dir = Path(output_dir)
     folder = output_dir / directory
     entries = []
@@ -155,6 +165,15 @@ def list_files(output_dir, directory="photos", suffix=".jpg", mime="image/jpeg")
     return ok("listed", files=[entry for _, entry in entries])
 
 
+def list_all(output_dir):
+    """List photos and videos in a single call (convenience for the card)."""
+    photos = list_files(output_dir, "photos", ".jpg", "image/jpeg")
+    videos = list_files(output_dir, "videos", ".mp4", "video/mp4")
+    all_files = list(photos.get("files", [])) + list(videos.get("files", []))
+    all_files.sort(key=lambda f: f.get("path", ""), reverse=True)
+    return ok("listed", files=all_files)
+
+
 def delete_file(output_dir, name, *, directory="photos", suffix=".jpg"):
     """Delete one published file by its complete name (stem + *suffix*)."""
     # 整名匹配：拒绝路径分隔符、相对路径和隐藏的临时文件。
@@ -170,6 +189,16 @@ def delete_file(output_dir, name, *, directory="photos", suffix=".jpg"):
     return ok("deleted", filename=name)
 
 
+def delete_by_ext(output_dir, name):
+    """Delete by filename without knowing the directory — tries .jpg then .mp4."""
+    ext = Path(name).suffix.lower()
+    if ext == ".jpg":
+        return delete_file(output_dir, name, directory="photos", suffix=".jpg")
+    if ext == ".mp4":
+        return delete_file(output_dir, name, directory="videos", suffix=".mp4")
+    return error("INVALID_ARGUMENT", "name must end with .jpg or .mp4")
+
+
 def _requested_name(image_name, photo_name):
     """``image_name``, with ``photo_name`` accepted as a transition alias."""
     if image_name and photo_name and image_name != photo_name:
@@ -181,27 +210,21 @@ def _requested_name(image_name, photo_name):
 
 
 def _publish(path, data):
-    """Write *data* to a hidden temp file, fsync, then publish exclusively.
+    """Write *data* to a unique hidden temp file, fsync, then publish exclusively.
 
-    The publish is *atomic*: either the destination appears with the correct
-    content, or nothing is written.  We use ``os.link(temp, dest)`` — which
-    is atomic on POSIX — so that a concurrent writer's ``replace()`` or
-    ``link()`` never silently overwrites a peer's photo.  If the exclusive
-    link wins, we unlink the temp file and the destination holds the data.
-    If it loses, we unlink the temp file and report ``FILE_EXISTS`` to the
-    caller.
+    Each writer gets a unique temp file via ``uuid4``, so two captures of the
+    same ``image_name`` never share a temp inode — the race the previous
+    version had.  The destination is published via ``os.link(temp, dest)``
+    which is atomic and exclusive on POSIX: only one link wins.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
+    unique = uuid4().hex
+    temporary = path.with_name(f"{_TEMP_PREFIX}{path.name}.{unique}.tmp")
     try:
         with temporary.open("wb") as tmp:
             tmp.write(data)
             tmp.flush()
             os.fsync(tmp.fileno())
-        # Hard-link temp → dest.  link() is atomic on POSIX; if dest already
-        # exists we get FileExistsError which translates to our FILE_EXISTS
-        # result.  On success the link gives us an independent reference to
-        # the data (the dest inode), so unlinking temp is safe.
         os.link(str(temporary), str(path))
         temporary.unlink(missing_ok=True)
     except FileExistsError:

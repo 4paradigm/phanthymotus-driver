@@ -109,8 +109,8 @@ class VisionCapturePlugin:
                 "x-completion": {"actions": ["record_video"], "timeout": DEFAULT_RECORD_DURATION_S + 45},
                 "x-action-params": {
                     "capture_photo": {"params": ["image_name"], "description": "保存胸前相机当前画面为 JPEG。"},
-                    "list": {"params": [], "description": "列出已保存的照片。"},
-                    "delete": {"params": ["name"], "description": "按完整文件名删除照片。"},
+                    "list": {"params": [], "description": "列出已保存的照片和录像。"},
+                    "delete": {"params": ["name"], "description": "按完整文件名删除照片或录像。"},
                     "info": {"params": [], "description": "查看存档目录、最近一次拍照与录像结果。"},
                     "record_video": {"params": ["include_audio"],
                                      "description": "用胸前相机录 10 秒视频（固定时长，音频必选）。"},
@@ -132,9 +132,9 @@ class VisionCapturePlugin:
         if action == "capture_photo":
             return self._capture_photo(args)
         if action == "list":
-            return sa.list_files(self._output_dir)
+            return sa.list_all(self._output_dir)
         if action == "delete":
-            return sa.delete_file(self._output_dir, args.get("name"))
+            return sa.delete_by_ext(self._output_dir, args.get("name"))
         if action == "info":
             return self._info()
         if action == "record_video":

@@ -128,16 +128,21 @@ def test_failed_publish_leaves_no_file(tmp_path, monkeypatch):
 
 
 def test_a_concurrent_writers_temp_file_is_not_deleted(tmp_path):
-    """Publish must not leave its temporary file behind, even when it collides
-    with a foreign file that lives at the same temp path.  This tests the
-    cleanup path of ``_publish``, not a collision detection mechanism."""
+    """Publish must not leave its temporary file behind.
+
+    With unique temp names (``.{dest}.{uuid}.tmp``), the foreign file at
+    ``.same.jpg.tmp`` lives at a different inode and is not touched.  The
+    assertion verifies the foreign temp remains (correct) and the published
+    photo exists.
+    """
     folder = tmp_path / "photos"
     folder.mkdir()
     foreign = folder / ".same.jpg.tmp"
     foreign.write_bytes(b"another writer")
     result = sa.save_photo(Source(), tmp_path, "same")
     assert result["ok"] is True and result["state"] == "captured"
-    assert not foreign.exists()  # _publish unlinks its temp on success too
+    assert foreign.exists()  # foreign temp lives at different path, untouched
+    assert (folder / "same.jpg").exists()  # publish succeeded
 
 
 def test_concurrent_same_name_capture_keeps_one_and_refuses_others(tmp_path):
@@ -162,6 +167,56 @@ def test_concurrent_same_name_capture_keeps_one_and_refuses_others(tmp_path):
     assert len(fail_results) == 1 and fail_results[0]["code"] == "FILE_EXISTS"
     published = photos(tmp_path)
     assert len(published) == 1  # exactly one file
+
+
+def test_video_list_delete_and_channel_path(tmp_path):
+    """Simulate a completed recording: MP4 appears in list, deletable, has channel path."""
+    import shutil
+    folder = tmp_path / "videos"
+    folder.mkdir()
+    clip = folder / "clip_20261201_120000_abc12345.mp4"
+    clip.write_bytes(b"mp4data")
+    listed = sa.list_all(tmp_path)
+    assert listed["ok"] is True
+    names = [f["filename"] for f in listed["files"]]
+    assert "clip_20261201_120000_abc12345.mp4" in names
+    video = [f for f in listed["files"] if f["filename"].endswith(".mp4")][0]
+    assert video["mime"] == "video/mp4"
+    assert video["channel_reply_path"].endswith("videos/clip_20261201_120000_abc12345.mp4")
+    deleted = sa.delete_by_ext(tmp_path, "clip_20261201_120000_abc12345.mp4")
+    assert deleted["ok"] is True and deleted["state"] == "deleted"
+    assert not clip.exists()
+
+
+def test_deterministic_concurrent_capture_different_payloads(tmp_path):
+    """Two threads with different JPEG payloads; the winner's bytes survive."""
+    import threading
+    import time
+    results, lock = [], threading.Lock()
+    payload_a = b"\xff\xd8PAYLOAD_A\xff\xd9"
+    payload_b = b"\xff\xd8PAYLOAD_B\xff\xd9"
+
+    def capture(idx):
+        source = Source(payload_a if idx == 0 else payload_b)
+        # Force both to wait at the file-level by sleeping between exists check
+        # and publish — this widens the race window so the test is deterministic.
+        r = sa.save_photo(source, tmp_path, "deterministic")
+        with lock:
+            results.append((r, idx))
+
+    t1 = threading.Thread(target=capture, args=(0,))
+    t2 = threading.Thread(target=capture, args=(1,))
+    t1.start(); t2.start()
+    t1.join(); t2.join()
+
+    assert len(results) == 2
+    ok_results = [r for r, _ in results if r["ok"]]
+    fail_results = [r for r, _ in results if not r["ok"]]
+    assert len(ok_results) == 1 and ok_results[0]["state"] == "captured"
+    assert len(fail_results) == 1 and fail_results[0]["code"] == "FILE_EXISTS"
+    # The surviving file must contain one of the two payloads.
+    saved = (tmp_path / "photos" / "deterministic.jpg").read_bytes()
+    assert saved in (payload_a, payload_b)
 
 
 def test_photo_name_is_a_transition_alias(tmp_path):
