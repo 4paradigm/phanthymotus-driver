@@ -20,6 +20,7 @@ Run: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest agibot/A3/tests -q
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -478,3 +479,105 @@ def test_worker_no_event_clears_the_angle(calibrated):
 
     assert json.loads(nodes.core.publisher.messages[-1]) == {"state": "no_event"}
     assert plugin._last_direction is None
+
+
+# ---- worker lifecycle ---------------------------------------------------
+#
+# The PR review flagged that stop() signalled only the Python worker, so an
+# `arecord` child could survive holding hw:2,0 -- and the config-save path
+# stops then immediately restarts the worker, so that orphan made the very
+# next open fail and the card dropped to unavailable.  These pin both halves
+# of the fix: the worker converts SIGTERM into a normal exit, and the plugin
+# signals the whole process group.
+
+
+class _FakeProcess:
+    """Just enough of subprocess.Popen for _terminate's bookkeeping."""
+
+    def __init__(self, ignore_term=False):
+        self.pid = 4321
+        self.signals = []
+        self.ignore_term = ignore_term
+        self.alive = True
+
+    def poll(self):
+        return None if self.alive else 0
+
+    def wait(self, timeout=None):
+        if (self.alive and self.ignore_term
+                and direction_card._SIGKILL not in self.signals):
+            raise subprocess.TimeoutExpired("worker", timeout)
+        self.alive = False
+        return 0
+
+    def kill(self):
+        self.signals.append(direction_card._SIGKILL)
+        self.alive = False
+
+    def terminate(self):
+        self.signals.append(direction_card._SIGTERM)
+        self.alive = False
+
+
+def test_worker_converts_sigterm_into_a_normal_exit():
+    # SystemExit is what lets the atexit hook run reader.close(); the default
+    # SIGTERM action would skip it and orphan arecord on hw:2,0.
+    with pytest.raises(SystemExit) as raised:
+        direction_card._exit_on_signal(direction_card._SIGTERM, None)
+    assert raised.value.code == 128 + direction_card._SIGTERM
+
+
+def test_terminate_signals_the_worker_and_waits(monkeypatch):
+    sent = []
+    monkeypatch.setattr(direction_card, "_signal_process_tree",
+                        lambda process, sig: sent.append(sig))
+    process = _FakeProcess()
+
+    direction_card._terminate(process)
+
+    assert sent == [direction_card._SIGTERM]
+    assert process.alive is False
+
+
+def test_terminate_escalates_to_sigkill_when_the_worker_ignores_term(monkeypatch):
+    sent = []
+    monkeypatch.setattr(direction_card, "_signal_process_tree",
+                        lambda process, sig: sent.append(sig))
+    process = _FakeProcess(ignore_term=True)
+
+    direction_card._terminate(process)
+
+    assert sent == [direction_card._SIGTERM, direction_card._SIGKILL]
+
+
+def test_terminate_leaves_an_already_dead_worker_alone(monkeypatch):
+    sent = []
+    monkeypatch.setattr(direction_card, "_signal_process_tree",
+                        lambda process, sig: sent.append(sig))
+    process = _FakeProcess()
+    process.alive = False
+
+    direction_card._terminate(process)
+
+    assert sent == []
+
+
+def test_stop_routes_through_terminate_and_reports_no_event(calibrated, monkeypatch):
+    nodes = _FakeNodes()
+    plugin = SoundDirectionPlugin(nodes, {})
+    process = _FakeProcess()
+    plugin._proc = process
+    killed = []
+    monkeypatch.setattr(direction_card, "_terminate", lambda p: killed.append(p))
+
+    plugin.stop()
+
+    assert killed == [process]
+    assert plugin._proc is None
+    assert json.loads(nodes.core.publisher.messages[-1]) == {"state": "no_event"}
+
+
+def test_worker_is_put_in_its_own_process_group_on_posix():
+    # The group is what lets stop() take `arecord` down with the worker.
+    assert direction_card._spawn_kwargs(posix=True) == {"start_new_session": True}
+    assert direction_card._spawn_kwargs(posix=False) == {}

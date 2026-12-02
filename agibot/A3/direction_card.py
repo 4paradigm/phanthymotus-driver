@@ -50,9 +50,12 @@ the window honestly needs an ALSA reader that can call
 
 from __future__ import annotations
 
+import atexit
 import json
 import math
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -91,6 +94,11 @@ WINDOW_FRAMES = 1024
 WINDOW_SAMPLES = CHANNELS * 1024
 NO_EVENT_SECONDS = 1.0
 _READY_LINE = "__A3_DIRECTION_READY__"
+# SIGKILL does not exist on Windows, where a test host imports this module.
+# The driver itself only ever runs on Linux; the fallbacks keep the module (and
+# its tests) importable off-robot without pretending those signals work there.
+_SIGTERM = getattr(signal, "SIGTERM", 15)
+_SIGKILL = getattr(signal, "SIGKILL", 9)
 _LEGACY_KEYS = ("onset_level", "onset_ratio", "burst_level", "burst_ratio",
                 "update_interval_ms")
 
@@ -256,6 +264,62 @@ def _emit(payload: dict) -> None:
     print(json.dumps(payload, separators=(",", ":")), flush=True)
 
 
+def _spawn_kwargs(posix=None) -> dict:
+    """Put the worker in its own process group on POSIX.
+
+    `start_new_session` exists only there, and the driver never runs on
+    Windows, so it is not passed elsewhere (a test host must still be able to
+    import this module).  `posix` is injectable so both branches are testable
+    without mutating `os.name` process-wide.
+    """
+    if posix is None:
+        posix = os.name == "posix"
+    return {"start_new_session": True} if posix else {}
+
+
+def _signal_process_tree(process, sig) -> None:
+    if os.name == "posix":
+        try:
+            os.killpg(os.getpgid(process.pid), sig)
+            return
+        except OSError:
+            pass        # already reaped, or not our group: fall through
+    try:
+        process.kill() if sig == _SIGKILL else process.terminate()
+    except OSError:
+        pass
+
+
+def _terminate(process) -> None:
+    """Stop the worker **and** the `arecord` it owns.
+
+    Signalling the worker alone is what the review flagged: SIGTERM used to
+    bypass the reader's only `close()` path and leave `arecord` holding
+    hw:2,0, which then broke the config-save restart.  The worker converts
+    SIGTERM into SystemExit so it runs its own atexit hook; killing the group
+    here is the backstop for a worker that is too wedged to get there, and
+    SIGKILL after the grace period covers the rest.
+    """
+    if process is None or process.poll() is not None:
+        return
+    _signal_process_tree(process, _SIGTERM)
+    try:
+        process.wait(timeout=2)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    _signal_process_tree(process, _SIGKILL)
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _exit_on_signal(signum, _frame):
+    """Turn SIGTERM/SIGINT into a normal exit so the ALSA child is released."""
+    raise SystemExit(128 + signum)
+
+
 def _direction_subprocess(namespace: str, device: str = DEFAULT_DEVICE) -> int:
     """Own the microphone and emit one JSON estimate per line on stdout.
 
@@ -267,7 +331,17 @@ def _direction_subprocess(namespace: str, device: str = DEFAULT_DEVICE) -> int:
 
     parameters = load_parameters()
     gate = SoundActivityGate(**SENSITIVITY_GATE_PARAMS[parameters["sensitivity"]])
-    reader = _ArecordPcm(device).open()
+    # A worker killed by SIGTERM without closing the reader leaves `arecord`
+    # alive and holding hw:2,0.  The config-save path stops and immediately
+    # restarts the worker, so that orphan makes the very next open fail and the
+    # card drops to unavailable.  Converting the signal into SystemExit runs the
+    # atexit hook; the plugin's process-group kill is the backstop for a worker
+    # too wedged to run it.  reader.close() is idempotent.
+    signal.signal(signal.SIGTERM, _exit_on_signal)
+    signal.signal(signal.SIGINT, _exit_on_signal)
+    reader = _ArecordPcm(device)
+    atexit.register(reader.close)
+    reader.open()
 
     recent: deque = deque(maxlen=8)   # Bumi's analysis window: at most 8 blocks
     next_check = 0.0
@@ -466,7 +540,8 @@ class SoundDirectionPlugin:
                  "from common import logsafe; logsafe.install(check_fd=False); "
                  "from direction_card import _direction_subprocess; "
                  f"_direction_subprocess({self._namespace!r}, {self._device!r})"],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                **_spawn_kwargs())
             self._proc = proc
             ready_event = threading.Event()
             ready = [False]
@@ -505,14 +580,11 @@ class SoundDirectionPlugin:
 
     def stop(self) -> None:
         with self._process_lock:
-            if self._proc is not None:
-                self._proc.terminate()
-                try:
-                    self._proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    self._proc.kill()
-                    self._proc.wait(timeout=2)
-                self._proc = None
+            process, self._proc = self._proc, None
+            if process is not None:
+                # Kills the process group, so the `arecord` this worker started
+                # is released with it -- see _terminate.
+                _terminate(process)
             self._last_direction = None
             self._last_direction_time = 0.0
             self._publish_observation({"state": "no_event"})
