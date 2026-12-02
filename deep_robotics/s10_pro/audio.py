@@ -34,7 +34,7 @@ FRAME_DURATION_NS = FRAME_BYTES * 1_000_000_000 // (16_000 * 2)
 CAPTURE_CHANNELS = 6
 DEFAULT_CAPTURE_CHANNEL = 0  # 0-based CH1: strongest speech-band pickup after fan suppression.
 CAPTURE_FRAME_BYTES = FRAME_BYTES * CAPTURE_CHANNELS
-DEFAULT_MIC_GAIN = 3.0
+DEFAULT_MIC_GAIN = 3.5
 MAX_AUDIO_FRAME_BYTES = 256 * 1024
 AUDIO_EOF_MAGIC = b"\x01\x00\xff\xff\x01\x00\xff\xff"
 MIC_BRIDGE_QUEUE_DEPTH = 4  # 128 ms at 32 ms per PCM frame.
@@ -147,8 +147,8 @@ class _StreamingFanDenoiser:
     BINS = FRAME_SAMPLES // 2 + 1
     SAMPLE_RATE = 16000.0
 
-    def __init__(self, *, output_gain=DEFAULT_MIC_GAIN, over_subtraction=1.8,
-                 gain_floor=0.015, dd_alpha=0.96, warmup_hops=12):
+    def __init__(self, *, output_gain=DEFAULT_MIC_GAIN, over_subtraction=1.25,
+                 gain_floor=0.04, dd_alpha=0.90, warmup_hops=12):
         self.output_gain = float(output_gain)
         self.over_subtraction = float(over_subtraction)
         self.gain_floor = float(gain_floor)
@@ -200,8 +200,8 @@ class _StreamingFanDenoiser:
         else:
             # Unbiased MMSE speech-presence-probability (Gerkmann-Hendriks) noise tracker:
             # symmetric EMA avoids downward collapse on stationary fan noise while
-            # freezing updates during speech bursts.
-            xi_h1 = 15.0
+            # freezing updates during moderate-to-strong speech bursts.
+            xi_h1 = 6.0
             snr_post = psd / (self._noise_psd + 1e-9)
             exponent = _np.minimum(snr_post * (xi_h1 / (1.0 + xi_h1)), 20.0)
             glrt = (1.0 / (1.0 + xi_h1)) * _np.exp(exponent)
@@ -229,7 +229,7 @@ class _StreamingFanDenoiser:
         full = _radix2_fft(windowed, inverse=False)
         self._hops += 1
         out_half = [0.0j] * self.BINS
-        xi_h1 = 15.0
+        xi_h1 = 6.0
         xi_scale = xi_h1 / (1.0 + xi_h1)
         inv_one_plus_xi = 1.0 / (1.0 + xi_h1)
         for k in range(self.BINS):
