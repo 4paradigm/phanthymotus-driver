@@ -1216,6 +1216,33 @@ class RpcDispatchTests(unittest.TestCase):
                 self.assertEqual(action_id, result["action_id"])
                 self.assertEqual((status, tool_name, payload["final_state"]), ("completed", "tts", 2))
 
+    def test_tts_reports_aimdk_playback_terminal_states(self):
+        tts = find_plugin(self.plugins, "tts")
+        tts._POLL_INTERVAL_S = 0.01
+        self.transport.responses["TTSService/PlayTTS"] = {"trace_id": "hdu-tts"}
+        for terminal, expected in (("TTSStatusType_End", "completed"),
+                                   ("TTSStatusType_Stop", "cancelled"),
+                                   ("TTSStatusType_Error", "error"),
+                                   (3, "completed")):
+            with self.subTest(terminal=terminal):
+                statuses = [
+                    {"tts_status": {"tts_status": "TTSStatusType_NOTInQue"}},
+                    {"tts_status": {"tts_status": "TTSStatusType_InQue"}},
+                    {"tts_status": {"tts_status": 2}},
+                    {"tts_status": {"tts_status": terminal, "error_message": "speaker unavailable"}},
+                ]
+                settled = threading.Event()
+                with patch.object(tts.nodes.rpc, "get_audio_status", side_effect=statuses) as poll, \
+                     patch.object(device, "_acp_notify", side_effect=lambda *args: settled.set()) as notify:
+                    play = tts.dispatch("speak", {"text": "你好"})
+                    self.assertTrue(settled.wait(2), "no ACP completion")
+                    (action_id, status, payload, tool_name), _ = notify.call_args
+                self.assertEqual(poll.call_count, len(statuses))
+                self.assertEqual((action_id, status, tool_name), (play["action_id"], expected, "tts"))
+                self.assertEqual(payload["last_status"], terminal)
+                if expected == "error":
+                    self.assertEqual(payload["error"], "speaker unavailable")
+
     def test_tts_play_media_error_state_reports_error(self):
         # state 3 (异常) must surface as an ACP error, not a completion.
         captured = []
@@ -1292,7 +1319,7 @@ class RpcDispatchTests(unittest.TestCase):
             self.transport.responses["TTSService/PlayTTS"] = {"trace_id": "t-active"}
             self.transport.responses["TTSService/GetAudioStatus"] = {"state": 1}
             result = tts.dispatch("speak", {"text": "长文本播报"})
-            tts.dispatch("stop", {})
+            self.assertEqual(tts.dispatch("stop", {})["state"], "idle")
             (url, body), = self.transport.calls_to("TTSService", "StopTTSTraceId")
             self.assertEqual(body["trace_id"], "t-active")
             time.sleep(0.5)

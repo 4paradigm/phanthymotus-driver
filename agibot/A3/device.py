@@ -310,8 +310,14 @@ MIC_SOURCES = {"internal": 0, "external": 1}
 # TTS priority levels (docs §7.2.1 PlayTTS): INTERACTION_L6 is the documented example.
 TTS_PRIORITY_LEVELS = {"background": "BACKGROUND_L1", "service": "SERVICE_L2", "interaction": "INTERACTION_L6"}
 TTS_MAX_TEXT_BYTES = 1024  # docs: text <= 1024 bytes (~200 chars)
-# GetAudioStatus states (docs §7.2.2): 0 未播 / 1 播报中 / 2 播报完成 / 3 异常。
-TTS_AUDIO_PLAYING, TTS_AUDIO_DONE, TTS_AUDIO_ERROR = 1, 2, 3
+# Normalized playback states, also used by the flat status response.
+TTS_AUDIO_PLAYING, TTS_AUDIO_DONE, TTS_AUDIO_ERROR, TTS_AUDIO_STOPPED = 1, 2, 3, 4
+# AimDK 3.2.0 TTSStatusType in GetTTSStatusResponse.tts_status.
+TTS_AIMDK_TERMINAL_STATES = {
+    "3": TTS_AUDIO_DONE, "ttsstatustype_end": TTS_AUDIO_DONE,
+    "4": TTS_AUDIO_STOPPED, "ttsstatustype_stop": TTS_AUDIO_STOPPED,
+    "5": TTS_AUDIO_ERROR, "ttsstatustype_error": TTS_AUDIO_ERROR,
+}
 # TTS 完成契约超时（tianyi2.0 tts speak 同款 180 s）：1024 字节文本播报远短于此，
 # 媒体文件播放留出充足裕量；轮询 GetAudioStatus，超时兜底。
 TTS_COMPLETION_TIMEOUT_S = 180
@@ -3370,18 +3376,18 @@ class TtsPlugin:
         BACKGROUND_L1 / SERVICE_L2 / INTERACTION_L6，is_interrupted 可打断）；
       - play_media：PlayMediaFile 播放音频/视频文件；
       - status：GetAudioStatus 按 trace_id 查询播报状态
-        （0 未播 / 1 播报中 / 2 播报完成 / 3 异常）；
+        （AimDK 返回 TTSStatusType）；
       - stop_trace_id：StopTTSByTraceId 按 trace_id 打断。
 
     speak / play_media 为长时间动作（tianyi2.0 tts 同款）：声明 ACP 完成契约，
-    后台线程轮询 GetAudioStatus（状态 2 完成 / 3 异常）判定播报真正结束后回报。
+    后台线程轮询 GetAudioStatus，收到 End / Stop / Error 后回报终态。
     """
 
     ACTIONS = {
         "speak": (["text"], "播报一段中文/英文文本（异步：返回 action_id，完成后回报 ACP）"),
         "play_media": (["file_name"], "播放媒体文件（audio 资源文件名，含扩展名；"
                                        "异步：返回 action_id，完成后回报 ACP）"),
-        "status": (["trace_id"], "查询播报状态（0 未播/1 播报中/2 播报完成/3 异常）"),
+        "status": (["trace_id"], "按 trace_id 查询 AimDK 播报状态"),
         "stop_trace_id": (["trace_id"], "按 trace_id 打断指定播报"),
     }
 
@@ -3448,13 +3454,9 @@ class TtsPlugin:
                 pass
 
     def _audio_state(self, response):
-        """GetAudioStatus response → normalized play state int, or None.
-
-        Accept numeric codes or known enum names in the playback payload
-        and fall back to top-level fields for unwrapped responses.
-        """
+        """Return the normalized state, vendor value, and error detail."""
         if not isinstance(response, dict):
-            return None
+            return None, None, None
         _NAMES = {"not_played": 0, "not_started": 0, "idle": 0,
                   "playing": TTS_AUDIO_PLAYING, "broadcasting": TTS_AUDIO_PLAYING,
                   "finished": TTS_AUDIO_DONE, "complete": TTS_AUDIO_DONE,
@@ -3464,19 +3466,25 @@ class TtsPlugin:
         for scope in (response.get("data"), response):
             if not isinstance(scope, dict):
                 continue
+            status = scope.get("tts_status")
+            if isinstance(status, dict):
+                value = status.get("tts_status")
+                state = TTS_AIMDK_TERMINAL_STATES.get(str(value).strip().lower())
+                return state, value, status.get("error_message")
             for key in ("audio_status", "state", "status"):
                 value = scope.get(key)
                 if isinstance(value, bool):
                     continue
                 if isinstance(value, int) and 0 <= value <= 3:
-                    return value
+                    return value, value, None
                 if isinstance(value, str):
+                    raw_value = value
                     value = value.strip().lower()
                     if value in ("0", "1", "2", "3"):
-                        return int(value)
+                        return int(value), raw_value, None
                     if value in _NAMES:
-                        return _NAMES[value]
-        return None
+                        return _NAMES[value], raw_value, None
+        return None, None, None
 
     def _play_worker(self, action_id, trace_id, action, detail):
         # Superseded guard: a newer speak/play_media or a stop took over — never
@@ -3499,20 +3507,22 @@ class TtsPlugin:
                 result["error"] = f"GetAudioStatus poll failed: {exc}"
                 self._finish(action_id, "error", result)
                 return
-            state = self._audio_state(response)
-            # state 0（未播）也按进行中处理：PlayTTS 刚受理、状态尚未翻转时
-            # 轮询到 0 是正常竞态，误报 error 会让 Agent Core 提前收尸。
-            if state is None or state == TTS_AUDIO_PLAYING or state == 0:
+            state, reported_state, error = self._audio_state(response)
+            if reported_state is not None:
+                result["last_status"] = reported_state
+            # NOTInQue can occur before enqueue or after removal.
+            if state in (None, 0, TTS_AUDIO_PLAYING):
                 continue
+            result["final_state"] = state
             if state == TTS_AUDIO_DONE:
-                result["final_state"] = state
                 self._finish(action_id, "completed", result)
+            elif state == TTS_AUDIO_STOPPED:
+                self._finish(action_id, "cancelled", result)
             else:
-                result["error"] = f"playback ended in state {state}"
-                result["final_state"] = state
+                result["error"] = error or f"playback ended in state {reported_state}"
                 self._finish(action_id, "error", result)
             return
-        result["error"] = f"playback not finished within {TTS_COMPLETION_TIMEOUT_S}s"
+        result["error"] = f"playback terminal state not observed within {TTS_COMPLETION_TIMEOUT_S}s"
         self._finish(action_id, "error", result)
 
     def _finish(self, action_id, status, result):
@@ -3562,7 +3572,7 @@ class TtsPlugin:
                                   "trace_id": self._play_trace_id or ""})
                 stop_trace = prior[1] or ""
             response = jsonable(self.nodes.rpc.stop_tts_trace_id(stop_trace))
-            return {"state": "stopped", "response": response}
+            return {"state": "idle", "response": response}
         if action == "info":
             return {"state": "ready"}
         if action == "speak":
