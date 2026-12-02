@@ -103,7 +103,7 @@ def test_capture_channel_layout_defaults_and_overrides(monkeypatch):
     monkeypatch.delenv("S10_AUDIO_MIC_GAIN", raising=False)
     assert audio._capture_channel_layout({}, "plughw:CARD=Speaker,DEV=0") == (6, 0)
     assert audio._capture_channel_layout({}, "plughw:CARD=USB,DEV=0") == (1, 0)
-    assert audio._denoise_settings({}, "plughw:CARD=Speaker,DEV=0") == (True, 3.5)
+    assert audio._denoise_settings({}, "plughw:CARD=Speaker,DEV=0") == (True, 20.0)
     assert audio._denoise_settings({}, "plughw:CARD=USB,DEV=0") == (False, 1.0)
 
     monkeypatch.setenv("S10_AUDIO_CAPTURE_CHANNELS", "6")
@@ -129,50 +129,57 @@ def test_streaming_fan_denoiser_suppresses_fan_and_preserves_speech(monkeypatch)
     audio = _load_audio(monkeypatch)
     # Explicitly verify the pure-Python FFT fallback path even when NumPy is installed.
     monkeypatch.setattr(audio, "_np", None)
-    denoiser = audio._StreamingFanDenoiser(output_gain=3.5)
+    denoiser = audio._StreamingFanDenoiser(output_gain=20.0)
     assert denoiser._use_numpy is False
     rng = random.Random(42)
 
-    def make_frame(frame_idx, *, speech_rms=0.0):
-        samples = []
+    def make_pair(frame_idx, *, speech_rms=0.0):
+        primary = []
+        reference = []
         base = frame_idx * audio.FRAME_SAMPLES
         for i in range(audio.FRAME_SAMPLES):
             t = (base + i) / 16000.0
-            # Simulate S10 dual-fan resonance (222 Hz + 232 Hz) + broadband airflow noise.
-            val = (
+            # Coherent dual-fan resonance (222 Hz + 232 Hz) + fan harmonic + independent airflow.
+            fan = (
                 5500.0 * math.sin(2.0 * math.pi * 222.0 * t)
                 + 5000.0 * math.sin(2.0 * math.pi * 232.0 * t)
-                + rng.gauss(0.0, 1400.0)
+                + 600.0 * math.sin(2.0 * math.pi * 666.0 * t)
             )
+            p_val = fan + rng.gauss(0.0, 1200.0)
+            r_val = 1.25 * fan + rng.gauss(0.0, 1400.0)
             if speech_rms > 0.0:
-                # Realistic multi-formant broadband speech across 350-3200 Hz.
-                val += sum(
-                    math.sin(2.0 * math.pi * (350.0 + k * 95.0) * t + k * 1.3)
-                    for k in range(30)
-                ) * (speech_rms / math.sqrt(15.0))
-            samples.append(max(-32768, min(32767, int(round(val)))))
-        return audio.struct.pack("<512h", *samples)
+                sp = sum(
+                    math.sin(2.0 * math.pi * (400.0 + k * 110.0) * t + k * 1.3)
+                    for k in range(25)
+                ) * (speech_rms / math.sqrt(12.5))
+                p_val += sp
+                r_val += 0.35 * sp
+            primary.append(max(-32768, min(32767, int(round(p_val)))))
+            reference.append(max(-32768, min(32767, int(round(r_val)))))
+        return audio.struct.pack("<512h", *primary), audio.struct.pack("<512h", *reference)
 
     quiet_rms_list = []
     speech_rms_list = []
-    for idx in range(240):  # 7.7 s continuous quiet fan noise to catch any noise-floor drift
-        out = denoiser.process_pcm(make_frame(idx, speech_rms=0.0))
+    for idx in range(200):  # 6.4 s continuous quiet fan noise
+        p_raw, r_raw = make_pair(idx, speech_rms=0.0)
+        out = denoiser.process_pcm(p_raw, reference_payload=r_raw)
         assert len(out) == audio.FRAME_BYTES
-        if idx >= 190:
+        if idx >= 160:
             vals = audio.struct.unpack("<512h", out)
             quiet_rms_list.append((sum(v * v for v in vals) / len(vals)) ** 0.5)
 
-    for idx in range(240, 270):  # ~1.0 s moderate broadband speech (0 dB raw broadband SNR)
-        out = denoiser.process_pcm(make_frame(idx, speech_rms=1500.0))
+    for idx in range(200, 230):  # ~1.0 s moderate broadband speech
+        p_raw, r_raw = make_pair(idx, speech_rms=1500.0)
+        out = denoiser.process_pcm(p_raw, reference_payload=r_raw)
         vals = audio.struct.unpack("<512h", out)
         speech_rms_list.append((sum(v * v for v in vals) / len(vals)) ** 0.5)
 
     quiet_rms = sum(quiet_rms_list) / len(quiet_rms_list)
     speech_rms = sum(speech_rms_list[3:]) / len(speech_rms_list[3:])
     lift_db = 20.0 * math.log10(max(speech_rms, 1e-9) / max(quiet_rms, 1e-9))
-    assert quiet_rms < 1100.0, f"steady-state quiet RMS too high: {quiet_rms:.1f}"
-    assert speech_rms > 3000.0, f"speech RMS too low: {speech_rms:.1f}"
-    assert lift_db > 10.0, f"SNR lift too low: {lift_db:.1f} dB"
+    assert quiet_rms < 1500.0, f"steady-state quiet RMS too high: {quiet_rms:.1f}"
+    assert speech_rms > 6000.0, f"speech RMS too low: {speech_rms:.1f}"
+    assert lift_db > 14.0, f"SNR lift too low: {lift_db:.1f} dB"
 
 
 def test_mic_capture_uses_bounded_latest_only_queue_and_reports_drops(monkeypatch):
@@ -222,7 +229,7 @@ def test_mic_capture_uses_bounded_latest_only_queue_and_reports_drops(monkeypatc
     assert status["capture_channels"] == 6
     assert status["capture_channel"] == 0
     assert status["denoise"] is True
-    assert status["mic_gain"] == 3.5
+    assert status["mic_gain"] == 20.0
     assert status["pcm_peak"] == 0
     assert status["pcm_rms"] == 0.0
     assert status["pcm_window_ms"] == 0
