@@ -149,6 +149,9 @@ class _StreamingFanDenoiser:
     HOP_SIZE = FRAME_SAMPLES // 2
     BINS = FRAME_SAMPLES // 2 + 1
     SAMPLE_RATE = 16000.0
+    # Monte Carlo equilibrium of Gerkmann-Hendriks MMSE-SPP (xi_h1=15) on pure
+    # exponential noise is N/M = 0.7207; multiplying by 1/0.7207 restores unbiased M.
+    SPP_BIAS_CORRECTION = 1.3876
 
     def __init__(self, *, output_gain=DEFAULT_MIC_GAIN, over_subtraction=1.45,
                  gain_floor=0.01, dd_alpha=0.95, warmup_hops=12):
@@ -163,9 +166,11 @@ class _StreamingFanDenoiser:
         if self._use_numpy:
             self._win = _np.array(win, dtype=_np.float64)
             self._mask = _np.array(mask, dtype=_np.float64)
+            self._speech_bins = self._mask >= 0.5
         else:
             self._win = win
             self._mask = mask
+            self._speech_bins = [k for k, w in enumerate(mask) if w >= 0.5]
         self.reset()
 
     @staticmethod
@@ -182,6 +187,8 @@ class _StreamingFanDenoiser:
 
     def reset(self):
         self._hops = 0
+        self._gate_gain = 0.25
+        self._gate_hangover = 0
         if self._use_numpy:
             self._in_tail = _np.zeros(self.HOP_SIZE, dtype=_np.float64)
             self._ref_tail = _np.zeros(self.HOP_SIZE, dtype=_np.float64)
@@ -244,12 +251,25 @@ class _StreamingFanDenoiser:
                 self._ref_psd = _np.maximum(self._ref_psd + ref_w * (ref_p - self._ref_psd), 1.0)
                 self._cross_psd = self._cross_psd + ref_w * (cross - self._cross_psd)
 
-        eff = self._noise_psd * self.over_subtraction + 1e-9
+        bias = 1.0 if self._hops <= self.warmup_hops else self.SPP_BIAS_CORRECTION
+        unbiased_noise = self._noise_psd * bias
+        eff = unbiased_noise * self.over_subtraction + 1e-9
         gamma = psd / eff
         xi = self.dd_alpha * (self._prev_clean_psd / eff) + (1.0 - self.dd_alpha) * _np.maximum(gamma - 1.0, 0.0)
         gain = _np.maximum(self.gain_floor, xi / (1.0 + xi))
-        out_spec = work_spec * (self._mask * gain)
-        self._prev_clean_psd = out_spec.real * out_spec.real + out_spec.imag * out_spec.imag
+        # Gentle frame-level silence expander (attenuates pure-fan silence by -12 dB
+        # without hard-muting; opens in 1 hop on speech with 300 ms hangover tail).
+        active = bool(float(_np.mean(gain[self._speech_bins])) > 0.045)
+        if active:
+            self._gate_hangover = 18  # ~288 ms at 16 ms/hop
+            self._gate_gain = min(1.0, self._gate_gain + 0.5)
+        elif self._gate_hangover > 0:
+            self._gate_hangover -= 1
+            self._gate_gain = min(1.0, self._gate_gain + 0.25)
+        else:
+            self._gate_gain = max(0.25, self._gate_gain * 0.85)
+        out_spec = work_spec * (self._mask * gain * self._gate_gain)
+        self._prev_clean_psd = (work_spec.real * gain) ** 2 + (work_spec.imag * gain) ** 2
         synth = _np.fft.irfft(out_spec, n=self.FFT_SIZE) * self._win
         out = self._ola_tail + synth[:self.HOP_SIZE]
         self._ola_tail = synth[self.HOP_SIZE:]
@@ -267,6 +287,9 @@ class _StreamingFanDenoiser:
         xi_h1 = 15.0
         xi_scale = xi_h1 / (1.0 + xi_h1)
         inv_one_plus_xi = 1.0 / (1.0 + xi_h1)
+        bias = 1.0 if self._hops <= self.warmup_hops else self.SPP_BIAS_CORRECTION
+        gains = [0.0] * self.BINS
+        work_bins = [0.0j] * self.BINS
         for k in range(self.BINS):
             c = full[k]
             if ref_full is not None:
@@ -285,6 +308,7 @@ class _StreamingFanDenoiser:
                 wc = c - h * rc
             else:
                 wc = c
+            work_bins[k] = wc
             p = wc.real * wc.real + wc.imag * wc.imag
             if self._hops <= self.warmup_hops:
                 pk = max(p, 1.0)
@@ -306,13 +330,24 @@ class _StreamingFanDenoiser:
                     rw = 0.02 * nw
                     self._ref_psd[k] = max(self._ref_psd[k] + rw * (rp - self._ref_psd[k]), 1.0)
                     self._cross_psd[k] = self._cross_psd[k] + rw * (cross - self._cross_psd[k])
-            eff = self._noise_psd[k] * self.over_subtraction + 1e-9
+            eff = self._noise_psd[k] * bias * self.over_subtraction + 1e-9
             gamma = p / eff
             xi = self.dd_alpha * (self._prev_clean_psd[k] / eff) + (1.0 - self.dd_alpha) * max(gamma - 1.0, 0.0)
             gain = max(self.gain_floor, xi / (1.0 + xi))
-            out_c = wc * (self._mask[k] * gain)
-            out_half[k] = out_c
-            self._prev_clean_psd[k] = out_c.real * out_c.real + out_c.imag * out_c.imag
+            gains[k] = gain
+            self._prev_clean_psd[k] = (wc.real * gain) ** 2 + (wc.imag * gain) ** 2
+        mean_speech_gain = sum(gains[k] for k in self._speech_bins) / len(self._speech_bins)
+        if mean_speech_gain > 0.045:
+            self._gate_hangover = 18
+            self._gate_gain = min(1.0, self._gate_gain + 0.5)
+        elif self._gate_hangover > 0:
+            self._gate_hangover -= 1
+            self._gate_gain = min(1.0, self._gate_gain + 0.25)
+        else:
+            self._gate_gain = max(0.25, self._gate_gain * 0.85)
+        gate_g = self._gate_gain
+        for k in range(self.BINS):
+            out_half[k] = work_bins[k] * (self._mask[k] * gains[k] * gate_g)
         full_out = [0.0j] * self.FFT_SIZE
         for k in range(self.BINS):
             full_out[k] = out_half[k]

@@ -177,9 +177,9 @@ def test_streaming_fan_denoiser_suppresses_fan_and_preserves_speech(monkeypatch)
     quiet_rms = sum(quiet_rms_list) / len(quiet_rms_list)
     speech_rms = sum(speech_rms_list[3:]) / len(speech_rms_list[3:])
     lift_db = 20.0 * math.log10(max(speech_rms, 1e-9) / max(quiet_rms, 1e-9))
-    assert quiet_rms < 1500.0, f"steady-state quiet RMS too high: {quiet_rms:.1f}"
+    assert quiet_rms < 400.0, f"steady-state quiet RMS too high: {quiet_rms:.1f}"
     assert speech_rms > 6000.0, f"speech RMS too low: {speech_rms:.1f}"
-    assert lift_db > 14.0, f"SNR lift too low: {lift_db:.1f} dB"
+    assert lift_db > 24.0, f"SNR lift too low: {lift_db:.1f} dB"
 
 
 def test_mic_capture_uses_bounded_latest_only_queue_and_reports_drops(monkeypatch):
