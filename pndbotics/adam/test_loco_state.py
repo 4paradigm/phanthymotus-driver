@@ -142,6 +142,20 @@ class PollerTests(unittest.TestCase):
         self.assertIn("grpc down", payload["errors"]["robot_state"])
         self.assertTrue(poller.snapshot()["stale"])
 
+    def test_failed_poll_after_success_stays_stale_in_snapshot(self):
+        """A fresh-looking age must not mask an unavailable current sample."""
+        client = _FakeClient(FULL_STATE)
+        poller = LocoStatePoller(client, stale_after_sec=2.0)
+        poller.poll_once()
+        self.assertFalse(poller.snapshot()["stale"])
+
+        client._state = {"success": False, "message": "controller gone"}
+        poller.poll_once()
+        snapshot = poller.snapshot()
+        self.assertFalse(snapshot["available"])
+        self.assertTrue(snapshot["stale"])
+        self.assertIsNotNone(snapshot["sample_age_ms"])
+
     def test_missing_client_reports_unavailable(self):
         poller = LocoStatePoller(None)
         payload = poller.poll_once()

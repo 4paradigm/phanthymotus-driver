@@ -1503,12 +1503,16 @@ class LocoStatePoller:
             last_ok = self._last_ok_ms
         payload["timestamp_ms"] = now_ms
         if last_ok is None:
-            payload["stale"] = True
             payload["sample_age_ms"] = None
         else:
-            age = max(0, now_ms - last_ok)
-            payload["sample_age_ms"] = age
-            payload["stale"] = age > int(self._stale_after_sec * 1000)
+            payload["sample_age_ms"] = max(0, now_ms - last_ok)
+        # Age alone cannot express freshness: the newest poll may have failed
+        # while the previous success is still inside the stale window.  With no
+        # current sample there is nothing fresh to report, so an unavailable
+        # payload is always stale.
+        age_stale = (last_ok is None
+                     or payload["sample_age_ms"] > int(self._stale_after_sec * 1000))
+        payload["stale"] = bool(age_stale or not payload.get("available", False))
         return payload
 
 
