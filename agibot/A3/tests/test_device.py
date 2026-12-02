@@ -1243,6 +1243,33 @@ class RpcDispatchTests(unittest.TestCase):
                 if expected == "error":
                     self.assertEqual(payload["error"], "speaker unavailable")
 
+    def test_tts_completes_when_playing_trace_leaves_queue(self):
+        tts = find_plugin(self.plugins, "tts")
+        tts._POLL_INTERVAL_S = 0.01
+        self.transport.responses["TTSService/PlayTTS"] = {"trace_id": "hdu-tts"}
+        statuses = [
+            ("hdu-tts", "TTSStatusType_NOTInQue"),
+            ("other-tts", "TTSStatusType_Playing"),
+            ("hdu-tts", "TTSStatusType_NOTInQue"),
+            ("hdu-tts", "TTSStatusType_NOTInQue"),
+            ("hdu-tts", "TTSStatusType_Playing"),
+            ("hdu-tts", "TTSStatusType_NOTInQue"),
+            ("hdu-tts", "TTSStatusType_Playing"),
+            ("hdu-tts", "TTSStatusType_NOTInQue"),
+            ("hdu-tts", 7),
+        ]
+        responses = [{"tts_status": {"trace_id": trace, "tts_status": state}}
+                     for trace, state in statuses]
+        settled = threading.Event()
+        with patch.object(tts.nodes.rpc, "get_audio_status", side_effect=responses) as poll, \
+             patch.object(device, "_acp_notify", side_effect=lambda *args: settled.set()) as notify:
+            play = tts.dispatch("speak", {"text": "你好"})
+            self.assertTrue(settled.wait(2), "no ACP completion")
+            (action_id, status, payload, _), _ = notify.call_args
+        self.assertEqual(poll.call_count, len(responses))
+        self.assertEqual((action_id, status), (play["action_id"], "completed"))
+        self.assertEqual(payload["completion_source"], "playing_then_not_in_queue")
+
     def test_tts_play_media_error_state_reports_error(self):
         # state 3 (异常) must surface as an ACP error, not a completion.
         captured = []

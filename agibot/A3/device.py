@@ -313,10 +313,13 @@ TTS_MAX_TEXT_BYTES = 1024  # docs: text <= 1024 bytes (~200 chars)
 # Normalized playback states, also used by the flat status response.
 TTS_AUDIO_PLAYING, TTS_AUDIO_DONE, TTS_AUDIO_ERROR, TTS_AUDIO_STOPPED = 1, 2, 3, 4
 # AimDK 3.2.0 TTSStatusType in GetTTSStatusResponse.tts_status.
-TTS_AIMDK_TERMINAL_STATES = {
+TTS_AUDIO_NOT_IN_QUEUE = 7
+TTS_AIMDK_STATES = {
+    "2": TTS_AUDIO_PLAYING, "ttsstatustype_playing": TTS_AUDIO_PLAYING,
     "3": TTS_AUDIO_DONE, "ttsstatustype_end": TTS_AUDIO_DONE,
     "4": TTS_AUDIO_STOPPED, "ttsstatustype_stop": TTS_AUDIO_STOPPED,
     "5": TTS_AUDIO_ERROR, "ttsstatustype_error": TTS_AUDIO_ERROR,
+    "7": TTS_AUDIO_NOT_IN_QUEUE, "ttsstatustype_notinque": TTS_AUDIO_NOT_IN_QUEUE,
 }
 # TTS 完成契约超时（tianyi2.0 tts speak 同款 180 s）：1024 字节文本播报远短于此，
 # 媒体文件播放留出充足裕量；轮询 GetAudioStatus，超时兜底。
@@ -3384,7 +3387,7 @@ class TtsPlugin:
     """
 
     ACTIONS = {
-        "speak": (["text"], "播报一段中文/英文文本（异步：返回 action_id，完成后回报 ACP）"),
+        "speak": (["text"], "播报一段中文/英文文本（异步：播完由 ACP 通知，无需重复查询 status）"),
         "play_media": (["file_name"], "播放媒体文件（audio 资源文件名，含扩展名；"
                                        "异步：返回 action_id，完成后回报 ACP）"),
         "status": (["trace_id"], "按 trace_id 查询 AimDK 播报状态"),
@@ -3453,7 +3456,7 @@ class TtsPlugin:
             except Exception:
                 pass
 
-    def _audio_state(self, response):
+    def _audio_state(self, response, trace_id):
         """Return the normalized state, vendor value, and error detail."""
         if not isinstance(response, dict):
             return None, None, None
@@ -3468,8 +3471,10 @@ class TtsPlugin:
                 continue
             status = scope.get("tts_status")
             if isinstance(status, dict):
+                if status.get("trace_id") and status["trace_id"] != trace_id:
+                    return None, None, None
                 value = status.get("tts_status")
-                state = TTS_AIMDK_TERMINAL_STATES.get(str(value).strip().lower())
+                state = TTS_AIMDK_STATES.get(str(value).strip().lower())
                 return state, value, status.get("error_message")
             for key in ("audio_status", "state", "status"):
                 value = scope.get(key)
@@ -3496,6 +3501,8 @@ class TtsPlugin:
                 return
         deadline = time.monotonic() + TTS_COMPLETION_TIMEOUT_S
         result = {"action": action, "trace_id": trace_id, **detail}
+        observed_playing = False
+        missing_polls = 0
         while time.monotonic() < deadline:
             time.sleep(self._POLL_INTERVAL_S)
             with self._play_lock:
@@ -3507,11 +3514,20 @@ class TtsPlugin:
                 result["error"] = f"GetAudioStatus poll failed: {exc}"
                 self._finish(action_id, "error", result)
                 return
-            state, reported_state, error = self._audio_state(response)
+            state, reported_state, error = self._audio_state(response, trace_id)
             if reported_state is not None:
                 result["last_status"] = reported_state
-            # NOTInQue can occur before enqueue or after removal.
-            if state in (None, 0, TTS_AUDIO_PLAYING):
+            if state == TTS_AUDIO_PLAYING:
+                observed_playing = True
+            missing_polls = missing_polls + 1 if state == TTS_AUDIO_NOT_IN_QUEUE else 0
+            # HDU may remove played items before the next poll can observe End.
+            # Only infer completion after seeing this trace play and then disappear.
+            if observed_playing and missing_polls >= 2:
+                result["final_state"] = TTS_AUDIO_DONE
+                result["completion_source"] = "playing_then_not_in_queue"
+                self._finish(action_id, "completed", result)
+                return
+            if state in (None, 0, TTS_AUDIO_PLAYING, TTS_AUDIO_NOT_IN_QUEUE):
                 continue
             result["final_state"] = state
             if state == TTS_AUDIO_DONE:
@@ -3522,6 +3538,7 @@ class TtsPlugin:
                 result["error"] = error or f"playback ended in state {reported_state}"
                 self._finish(action_id, "error", result)
             return
+        result["observed_playing"] = observed_playing
         result["error"] = f"playback terminal state not observed within {TTS_COMPLETION_TIMEOUT_S}s"
         self._finish(action_id, "error", result)
 
