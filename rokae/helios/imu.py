@@ -144,24 +144,27 @@ class HeliosImu:
         "with the same fields as other robots' IMUs: quaternion [w,x,y,z], gyroscope rad/s, "
         "accelerometer m/s² and rpy rad, each in its own camera frame. "
         f"Sampled at {IMU_HZ} Hz per camera and published at about {IMU_PUBLISH_HZ} Hz. "
-        "Roll and pitch follow gravity; yaw starts at zero and can drift. quaternion and rpy "
-        "are null until the filter initialises, and all measurements are null while a camera "
-        "is stopped or stale."
+        "Roll and pitch follow gravity. Yaw starts at zero and can drift. Quaternion and rpy "
+        "are null until the filter initialises. While the card is running, a stale camera keeps "
+        "publishing status with null measurements. Stopping the card ends publication on both topics."
     )
 
     def __init__(self, config, namespace, ros2, sdk_dir=SDK_DIR):
         self.ros2 = ros2
         self.configuration_error = None
         cameras = config.get("imu_cameras", {})
+        frame_ids = {side: cameras.get(side, {}).get("frame_id") for side in SIDES}
         try:
             uids = {side: camera_uid(cameras.get(side, {}).get("uid"), side) for side in SIDES}
             if uids["head"] == uids["chest"]:
                 raise ValueError("head and chest IMU must use different cameras")
+            for side, frame_id in frame_ids.items():
+                if not isinstance(frame_id, str) or not frame_id.strip():
+                    raise ValueError(f"imu_cameras.{side}.frame_id must be a non-empty string")
         except ValueError as exc:
             self.configuration_error = str(exc)
             uids = dict.fromkeys(SIDES, "")
-        self.streams = {side: _ImuStream(uids[side], sdk_dir, cameras.get(side, {}).get(
-            "frame_id", f"helios_gemini_{side}_imu_frame")) for side in SIDES}
+        self.streams = {side: _ImuStream(uids[side], sdk_dir, frame_ids[side]) for side in SIDES}
         self.topics = [{"topic": f"/{namespace}/state/imu/{side}", "format": "data/json"} for side in SIDES]
         self.lifecycle_lock = threading.Lock()
         self.publishing = False

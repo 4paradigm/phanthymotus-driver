@@ -92,9 +92,11 @@ Drag `imu` from `ROKAE Helios-2.1 Driver` onto the canvas, start the project and
 | `rpy` | Roll, pitch, yaw from `quaternion`, rad |
 | `frame_id`, `device_stamp_us`, `state`, `error` | Camera frame, device time and stream status |
 
-The two cameras sample and time independently. Gravity corrects roll and pitch; yaw starts at zero and can drift. A stopped or stale camera publishes null measurements.
+The two cameras sample and time independently. Gravity corrects roll and pitch. Yaw starts at zero and can drift. While the card is running, a stale camera keeps publishing `state: stale` with null measurements. Stopping the card ends publication on both topics. The `info` action then reports both cameras as `idle` with null measurements.
 
-Cameras are selected by GMSL2 link in `config.yaml` (`imu_cameras`: head `gmsl2-0`, chest `gmsl2-2`). Only the accelerometer and gyroscope streams are started, but the Orbbec SDK opens each camera's RGB, depth, metadata and subdevice nodes, which is why the cgroup also allows 81:41/42/43 (head) and 81:29/30/31 (chest). The official Orbbec SDK 2.9.3 library is built into the image; the robot needs no host install.
+Set each camera's GMSL2 link (`uid`) and coordinate frame (`frame_id`) in `config.yaml` under `imu_cameras`. The default links are `gmsl2-0` for the head and `gmsl2-2` for the chest. Custom configurations must define both fields for both cameras.
+
+The card starts the accelerometer and gyroscope streams. The Orbbec SDK also opens each camera's RGB, depth, metadata and subdevice nodes, so the cgroup allows 81:41/42/43 (head) and 81:29/30/31 (chest) in addition to the RGB nodes. The image includes Orbbec SDK 2.9.3.
 
 ## 本地验证
 
@@ -112,6 +114,8 @@ python scripts/check_service_yml.py rokae/helios
 使用仓库标准构建入口 `./build.sh rokae/helios`。Dockerfile 使用仓库通用的 `ros-base` 驱动基础镜像，使用系统 Python3 安装 aiohttp、PyYAML 和 Protobuf；不再携带 Core 应用及其虚拟环境。依赖安装使用 `--no-cache-dir`，源文件放在依赖层之后以便复用缓存。镜像只运行 Driver。
 
 `deploy/service.yml` 为 bot 提取的标准 host 网络服务片段。Core 和 Driver 必须共享 loopback，并使用 domain 42 及同一 DDS loopback 配置；只改变 HTTP 地址不能解决 DDS 隔离。
+
+部署片段通过 `/run/udev:/run/udev:ro` 将机器人宿主机的 udev 数据库只读挂载到容器内，供镜像内的 Orbbec SDK 枚举相机时读取设备属性。
 
 当前调试机器人上的 Core 使用 bridge 网络。为支持该布局，提供 [deploy/compose.core-network.yml](deploy/compose.core-network.yml)，在 bot 生成的 Compose 文件之后合并，设置 `HELIOS_CORE_CONTAINER` 为实际 Core 容器名；该覆盖只调整 Driver 的网络命名空间。重建 Core 后必须重建 Driver 以跟随新容器。正式部署前应评审完整合并配置，并停止旧 Driver，避免双实例注册。
 

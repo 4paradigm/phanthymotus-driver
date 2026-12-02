@@ -162,6 +162,24 @@ def test_invalid_or_shared_camera_links_refuse_to_start():
         assert card.dispatch("start", {})["state"] == "error"
 
 
+def test_imu_frame_ids_come_from_config():
+    cameras = {
+        "head": {"uid": "gmsl2-0", "frame_id": "custom_head_imu"},
+        "chest": {"uid": "gmsl2-2", "frame_id": "custom_chest_imu"},
+    }
+    card = HeliosImu({"imu_cameras": cameras}, "helios", None)
+    info = card.dispatch("info", {})
+    assert info["head"]["frame_id"] == "custom_head_imu"
+    assert info["chest"]["frame_id"] == "custom_chest_imu"
+
+    del cameras["chest"]["frame_id"]
+    card = HeliosImu({"imu_cameras": cameras}, "helios", None)
+    assert card.dispatch("start", {}) == {
+        "state": "error",
+        "message": "imu_cameras.chest.frame_id must be a non-empty string",
+    }
+
+
 def test_imu_uses_main_ros_context_and_only_opens_cameras_for_start(monkeypatch, tmp_path):
     context, added, removed, destroyed, captures = object(), [], [], [], []
     messages, callbacks = [], []
