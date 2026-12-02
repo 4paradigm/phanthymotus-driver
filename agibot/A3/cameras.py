@@ -1,7 +1,7 @@
 """A3 Ultra camera inventory and optics declarations, as data.
 
 The one place the A3 camera set is written down. `device.py` derives
-`CAMERA_TOPICS` from it and the `multi_camera` card offers its streams.
+`CAMERA_TOPICS` from it and the `ext_camera` card offers its streams.
 `jazzy_relay.py` keeps its own literal copy, because the relay is copied onto
 the host and run with the host's Jazzy Python, where this module is not
 importable. `tests/test_cameras.py` checks that the two lists agree.

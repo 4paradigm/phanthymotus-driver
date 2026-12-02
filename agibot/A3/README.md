@@ -14,15 +14,32 @@ represented by joint angles alone.
 The remaining camera preview streams are rate-limited before JPEG encoding.
 This bounds queue growth and keeps the latest frame available to the dashboard.
 
-## Cameras: `multi_camera`
+## Cameras: `ext_camera`
 
-`multi_camera` is one multi-instance sensor card for all ten streams in
+`ext_camera` is one multi-instance sensor card for all ten streams in
 `cameras.py` `STREAMS`. Each canvas card selects one stream in its settings
 (gear button, `stream`) and outputs that stream's topic. Two running cards
 cannot use the same stream. The selection is saved in
-`/opt/phanthy-motus/data/a3-multi-camera.json`. Raw camera subscriptions,
-encoding, and publishing are created when a `multi_camera` instance starts and
+`/opt/phanthy-motus/data/a3-ext-camera.json`. Raw camera subscriptions,
+encoding, and publishing are created when an `ext_camera` instance starts and
 destroyed when its instance stops.
+
+Notes on health, counters, and preview settings:
+
+- In relay mode (`A3_JAZZY_RELAY=1`), `frames_received` in `info()` counts
+  frames received from the host `jazzy_relay` (after relay rate-limiting and
+  JPEG/depth encoding), not raw HAL frames; `frames_published` counts frames
+  successfully published to the core domain.
+- `jazzy_relay.py` periodically writes a heartbeat file (`status.json` beside
+  `active_streams`, overridable via `A3_RELAY_STATUS_FILE`); `info()` reports
+  `relay_alive` and surfaces an error if the heartbeat times out. `jazzy_relay.sh`
+  runs the relay under a watchdog with exponential backoff.
+- Relay preview parameters are configurable via `A3_RELAY_MAX_DIMENSION`
+  (default `384`), `A3_RELAY_JPEG_QUALITY` (default `30`), and
+  `A3_RELAY_MAX_FPS` (default `6.0`), as well as `plugins.ext_camera.preview`
+  in `config.yaml` (including `local_jpeg_quality`, default `50`).
+- Depth unit is reported as `mm` (`depth_scale_m: 0.001`, assuming uint16
+  millimetres from HAL; verify on the physical robot).
 
 `info()` returns a `motus.camera/1` `camera_info` declaration for the stream:
 

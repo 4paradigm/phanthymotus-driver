@@ -206,9 +206,9 @@ FULL_PLUGINS = {
     "estop": {"enabled": True},
     # A path that never exists: inventory tests must not read or write the
     # robot's state file. Tests that exercise persistence pass their own.
-    "multi_camera": {"enabled": True,
-                     "state_file": str(Path(tempfile.gettempdir()) / "a3-multi-camera-unused" /
-                                       f"{os.getpid()}" / "state.json")},
+    "ext_camera": {"enabled": True,
+                   "state_file": str(Path(tempfile.gettempdir()) / "a3-ext-camera-unused" /
+                                     f"{os.getpid()}" / "state.json")},
     "mc_mode": {"enabled": True},
     "loco": {"enabled": True}, "arm_control": {"enabled": True},
     "hand_control": {"enabled": True}, "head_control": {"enabled": True},
@@ -392,7 +392,7 @@ class ToolInventoryTests(unittest.TestCase):
         by_name = {d["name"]: d["type"] for d in tool_definitions(plugins)}
         expected = load_driver_yaml_cards()
         # Legacy test configuration enables the multiplexed compatibility card;
-        # production config uses the multi_camera card instead.
+        # production config uses the ext_camera card instead.
         expected.pop("camera", None)
         if "camera" in by_name:
             by_name.pop("camera")
@@ -2879,30 +2879,33 @@ class SpatialMapTests(unittest.TestCase):
         self.assertEqual(point_count, 0)
 
 
-class MultiCameraTests(unittest.TestCase):
-    """multi_camera: one multi-instance card, one selected stream per instance."""
+class ExtCameraTests(unittest.TestCase):
+    """ext_camera: one multi-instance card, one selected stream per instance."""
 
     def setUp(self):
         self._temp = tempfile.TemporaryDirectory()
-        self.state_file = Path(self._temp.name) / "data" / "multi-camera.json"
+        self.state_file = Path(self._temp.name) / "data" / "ext-camera.json"
         self.plugins, _ = self._build()
-        self.card = self.plugins["multi_camera"]
+        self.card = self.plugins["ext_camera"]
 
     def tearDown(self):
         self._temp.cleanup()
 
-    def _build(self):
+    def _build(self, extra_cfg=None):
         config = json.loads(json.dumps(BASE_CONFIG))
-        config["plugins"] = dict(FULL_PLUGINS, multi_camera={
-            "enabled": True, "state_file": str(self.state_file)})
+        ext_cfg = {"enabled": True, "state_file": str(self.state_file)}
+        if extra_cfg:
+            ext_cfg.update(extra_cfg)
+        config["plugins"] = dict(FULL_PLUGINS, ext_camera=ext_cfg)
         return build_bundle_plugins(config)
 
     def _configure(self, instance_id, stream, card=None):
         return (card or self.card).dispatch(
-            "config", {"instance_id": instance_id, "stream": stream, "_tool_name": "multi_camera"})
+            "config", {"instance_id": instance_id, "stream": stream, "_tool_name": "ext_camera"})
 
     def test_tool_definition_is_multi_instance_with_instance_stream_choice(self):
         tool = self.card.get_tool()
+        self.assertEqual(tool["name"], "ext_camera")
         self.assertTrue(tool["multiInstance"])
         self.assertEqual(tool["type"], "sensor")
         stream = tool["configSchema"]["properties"]["stream"]
@@ -2912,8 +2915,8 @@ class MultiCameraTests(unittest.TestCase):
 
     def test_dispatch_through_bundle_routes_by_tool_name(self):
         bundle = DriverBundle(self.plugins)
-        result = bundle.dispatch("multi_camera", {"action": "config", "instance_id": "card-a",
-                                                  "stream": "head_rear_fisheye"})
+        result = bundle.dispatch("ext_camera", {"action": "config", "instance_id": "card-a",
+                                                "stream": "head_rear_fisheye"})
         self.assertEqual(result["stream"], "head_rear_fisheye")
 
     def test_unconfigured_instance_is_idle_and_start_fails(self):
@@ -2925,10 +2928,17 @@ class MultiCameraTests(unittest.TestCase):
         self.assertEqual(result["state"], "error")
         self.assertIn("选择相机流", result["error"])
 
-    def test_configured_instance_reports_topic_format_and_camera_info(self):
+    def test_configured_instance_reports_topic_format_output_params_and_camera_info(self):
         self._configure("card-a", "chest_front_d457_depth")
         started = self.card.dispatch("start", {"instance_id": "card-a"})
         self.assertEqual(started["state"], "running")
+        self.assertEqual(started["camera"], "chest_front_d457")
+        self.assertEqual(started["channel"], "depth")
+        self.assertEqual(started["encoding"], "16UC1")
+        self.assertEqual(started["unit"], "mm")
+        self.assertEqual(started["depth_scale_m"], 0.001)
+        self.assertIsNone(started["jpeg_quality"])
+        self.assertIsNone(started["max_dimension"])
         stream = self.card.nodes.streams["camera_chest_front_d457_depth"]
         self.assertEqual(started["topic_out"][0]["topic"], stream["topic"])
         self.assertEqual(started["topic_out"][0]["format"], "image/depth-zlib")
@@ -3001,13 +3011,15 @@ class MultiCameraTests(unittest.TestCase):
             self._configure("../etc", "head_left_fisheye")
         result = self.card.dispatch("start", {})
         self.assertEqual(result["state"], "error")
+        # Unknown action returns None (maps to standard JSON-RPC -32601).
+        self.assertIsNone(self.card.dispatch("unknown_action", {"instance_id": "card-a"}))
 
     def test_selection_survives_driver_restart(self):
         self._configure("card-a", "waist_front_d415_rgb")
         saved = json.loads(self.state_file.read_text(encoding="utf-8"))
         self.assertEqual(saved["instances"], {"card-a": {"stream": "waist_front_d415_rgb"}})
         plugins, _ = self._build()
-        restored = plugins["multi_camera"]
+        restored = plugins["ext_camera"]
         info = restored.dispatch("info", {"instance_id": "card-a"})
         self.assertEqual(info["stream"], "waist_front_d415_rgb")
         self.assertEqual(info["state"], "idle", "running state is not persisted")
@@ -3016,10 +3028,10 @@ class MultiCameraTests(unittest.TestCase):
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
         self.state_file.write_text("{not json", encoding="utf-8")
         plugins, _ = self._build()
-        self.assertEqual(plugins["multi_camera"].dispatch("info", {"instance_id": "x"})["state"], "idle")
+        self.assertEqual(plugins["ext_camera"].dispatch("info", {"instance_id": "x"})["state"], "idle")
 
     def test_unwritable_state_file_keeps_live_mapping(self):
-        card = device.MultiCameraPlugin(self.card.nodes, state_file="/proc/forbidden/state.json")
+        card = device.ExtCameraPlugin(self.card.nodes, state_file="/proc/forbidden/state.json")
         self._configure("card-a", "head_left_fisheye", card=card)
         self.assertEqual(card.dispatch("info", {"instance_id": "card-a"})["stream"], "head_left_fisheye")
 
@@ -3083,7 +3095,7 @@ class MultiCameraTests(unittest.TestCase):
                 self.assertNotIn(left_topic, subscribed_topics())
 
                 # Start card-a -> creates subscription only for head_left_fisheye.
-                self.card.dispatch("start", {"instance_id": "card-a", "_tool_name": "multi_camera"})
+                self.card.dispatch("start", {"instance_id": "card-a", "_tool_name": "ext_camera"})
                 self.assertEqual(set(nodes._camera_subs), {"head_left_fisheye"})
                 self.assertIn(left_topic, subscribed_topics())
                 self.assertNotIn(depth_topic, subscribed_topics())
@@ -3096,7 +3108,7 @@ class MultiCameraTests(unittest.TestCase):
                 self.assertEqual({t for t, _ in relay_node.subscriptions}, {left_topic})
 
                 # Start card-b -> both streams subscribed.
-                self.card.dispatch("start", {"instance_id": "card-b", "_tool_name": "multi_camera"})
+                self.card.dispatch("start", {"instance_id": "card-b", "_tool_name": "ext_camera"})
                 self.assertEqual(set(nodes._camera_subs), {"head_left_fisheye", "chest_front_d457_depth"})
                 self.assertIn(depth_topic, subscribed_topics())
                 self.assertEqual(
@@ -3110,7 +3122,7 @@ class MultiCameraTests(unittest.TestCase):
                 self.assertEqual({t for t, _ in relay_node.subscriptions}, {left_topic, depth_topic})
 
                 # Stop card-a -> destroys head_left_fisheye subscription, keeps card-b.
-                self.card.dispatch("stop", {"instance_id": "card-a", "_tool_name": "multi_camera"})
+                self.card.dispatch("stop", {"instance_id": "card-a", "_tool_name": "ext_camera"})
                 self.assertEqual(set(nodes._camera_subs), {"chest_front_d457_depth"})
                 self.assertNotIn(left_topic, subscribed_topics())
                 self.assertIn(left_topic, nodes.robot.destroyed_subscriptions)
@@ -3125,7 +3137,7 @@ class MultiCameraTests(unittest.TestCase):
                 self.assertIn(left_topic, relay_node.destroyed_subscriptions)
 
                 # Stop last active instance -> destroys all camera subscriptions.
-                self.card.dispatch("stop", {"instance_id": "card-b", "_tool_name": "multi_camera"})
+                self.card.dispatch("stop", {"instance_id": "card-b", "_tool_name": "ext_camera"})
                 self.assertEqual(nodes._camera_subs, {})
                 self.assertNotIn(depth_topic, subscribed_topics())
                 self.assertIn(depth_topic, nodes.robot.destroyed_subscriptions)
@@ -3138,7 +3150,7 @@ class MultiCameraTests(unittest.TestCase):
                 self.assertEqual(relay_node.subscriptions, [])
 
                 # Re-start card-a, then driver-level stop() tears everything down.
-                self.card.dispatch("start", {"instance_id": "card-a", "_tool_name": "multi_camera"})
+                self.card.dispatch("start", {"instance_id": "card-a", "_tool_name": "ext_camera"})
                 self.assertIn(left_topic, subscribed_topics())
                 self.card.stop()
                 self.assertEqual(nodes._camera_subs, {})
@@ -3148,7 +3160,7 @@ class MultiCameraTests(unittest.TestCase):
             nodes._jazzy_relay = previous_relay
 
     def test_service_yml_defaults_start_with_no_active_camera_streams(self):
-        """deploy/service.yml must not pre-activate camera streams before multi_camera start."""
+        """deploy/service.yml must not pre-activate camera streams before ext_camera start."""
         from agibot.A3 import jazzy_relay
         service = yaml.safe_load((DEVICE_DIR / "deploy" / "service.yml").read_text(encoding="utf-8"))
         env_entries = service["agibot-a3"].get("environment", [])
@@ -3196,9 +3208,182 @@ class MultiCameraTests(unittest.TestCase):
         finally:
             nodes._jazzy_relay = previous
 
+    def test_freshness_startup_timeout_stale_and_recovery(self):
+        self._configure("card-a", "head_left_fisheye")
+        now = [100.0]
+        with patch.object(device.time, "monotonic", side_effect=lambda: now[0]):
+            started = self.card.dispatch("start", {"instance_id": "card-a"})
+            self.assertEqual(started["state"], "running")
+            self.assertEqual(started["readiness"], "starting")
+            self.assertFalse(started["fresh"])
+            self.assertIsNone(started["last_frame_age_s"])
+            self.assertIsNone(started["error"])
+
+            # Exceed startup timeout without frames -> error.
+            now[0] = 100.0 + device.EXT_CAMERA_STARTUP_SECONDS + 0.1
+            timed_out = self.card.dispatch("info", {"instance_id": "card-a"})
+            self.assertEqual(timed_out["state"], "error")
+            self.assertEqual(timed_out["readiness"], "error")
+            self.assertFalse(timed_out["fresh"])
+            self.assertIn("启动超时", timed_out["error"])
+
+            # A frame is published -> recovers to running + fresh.
+            self.card.nodes._record_media_published("camera_head_left_fisheye")
+            now[0] += 0.5
+            live = self.card.dispatch("info", {"instance_id": "card-a"})
+            self.assertEqual(live["state"], "running")
+            self.assertEqual(live["readiness"], "running")
+            self.assertTrue(live["fresh"])
+            self.assertEqual(live["frames_published"], 1)
+            self.assertAlmostEqual(live["last_frame_age_s"], 0.5, places=3)
+            self.assertIsNone(live["error"])
+
+            # No new frames for STALE_SECONDS -> stalled error.
+            now[0] += device.EXT_CAMERA_STALE_SECONDS
+            stalled = self.card.dispatch("info", {"instance_id": "card-a"})
+            self.assertEqual(stalled["state"], "error")
+            self.assertEqual(stalled["readiness"], "error")
+            self.assertFalse(stalled["fresh"])
+            self.assertIn("断流", stalled["error"])
+
+            # New frame arrives -> auto-recovers.
+            self.card.nodes._record_media_published("camera_head_left_fisheye")
+            recovered = self.card.dispatch("info", {"instance_id": "card-a"})
+            self.assertEqual(recovered["state"], "running")
+            self.assertEqual(recovered["readiness"], "running")
+            self.assertTrue(recovered["fresh"])
+            self.assertEqual(recovered["frames_published"], 2)
+            self.assertIsNone(recovered["error"])
+
+    def test_encode_and_relay_errors_surface_and_separate_published_count(self):
+        nodes = self.card.nodes
+        self._configure("card-a", "head_left_fisheye")
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        pub = FakePublisher(FakeMsg, "/agibot_a3/camera_head_left_fisheye", 5)
+
+        # Encoder returns None -> records media error and does not increment published.
+        nodes._media_received["camera_head_left_fisheye"] = 1
+        nodes._encode_and_publish_frame(
+            lambda _m: None, FakeMsg(), pub, "/hal/head_left_fisheye_camera/rgb",
+            key="camera_head_left_fisheye",
+        )
+        info = self.card.dispatch("info", {"instance_id": "card-a"})
+        self.assertEqual(info["state"], "error")
+        self.assertEqual(info["frames_received"], 1)
+        self.assertEqual(info["frames_published"], 0)
+        self.assertIn("未产生有效帧", info["error"])
+
+        # Encoder succeeds -> clears error and increments frames_published.
+        nodes._media_received["camera_head_left_fisheye"] = 2
+        nodes._encode_and_publish_frame(
+            lambda _m: FakeMsg(), FakeMsg(), pub, "/hal/head_left_fisheye_camera/rgb",
+            key="camera_head_left_fisheye",
+        )
+        ok_info = self.card.dispatch("info", {"instance_id": "card-a"})
+        self.assertEqual(ok_info["state"], "running")
+        self.assertEqual(ok_info["readiness"], "running")
+        self.assertTrue(ok_info["fresh"])
+        self.assertEqual(ok_info["frames_received"], 2)
+        self.assertEqual(ok_info["frames_published"], 1)
+        self.assertIsNone(ok_info["error"])
+
+        # Relay control file failure surfaces in instance info and aggregate info.
+        previous_relay = nodes._jazzy_relay
+        try:
+            nodes._jazzy_relay = True
+            with patch.dict(os.environ, {"A3_RELAY_CONTROL_FILE": "/proc/forbidden/active_streams"}):
+                self.card._sync_streams()
+            err_info = self.card.dispatch("info", {"instance_id": "card-a"})
+            self.assertEqual(err_info["state"], "error")
+            self.assertIn("relay", err_info["error"])
+            agg = self.card.dispatch("info", {})
+            self.assertIn("relay", agg["relay_error"])
+        finally:
+            nodes._jazzy_relay = previous_relay
+            self.card._relay_error = None
+
+    def test_relay_heartbeat_detection_and_preview_output_params(self):
+        nodes = self.card.nodes
+        control_file = Path(self._temp.name) / "a3-relay" / "active_streams"
+        status_file = Path(self._temp.name) / "a3-relay" / "status.json"
+        previous_relay = nodes._jazzy_relay
+        try:
+            nodes._jazzy_relay = True
+            with patch.dict(os.environ, {
+                "A3_RELAY_CONTROL_FILE": str(control_file),
+                "A3_RELAY_STATUS_FILE": str(status_file),
+            }):
+                self._configure("card-a", "chest_front_d457_rgb")
+                self.card.dispatch("start", {"instance_id": "card-a"})
+
+                # Missing heartbeat file -> relay not running error.
+                missing = self.card.dispatch("info", {"instance_id": "card-a"})
+                self.assertEqual(missing["state"], "error")
+                self.assertFalse(missing["relay_alive"])
+                self.assertIn("relay 未运行", missing["error"])
+
+                # Fresh heartbeat -> relay alive and preview params reported.
+                status_file.parent.mkdir(parents=True, exist_ok=True)
+                status_file.write_text(json.dumps({
+                    "version": 1,
+                    "pid": 1234,
+                    "timestamp": time.time(),
+                    "active_streams": ["chest_front_d457_rgb"],
+                    "preview": {"max_dimension": 640, "jpeg_quality": 45, "max_fps": 10.0},
+                    "streams": {"chest_front_d457_rgb": {"emitted": 7, "failures": 1}},
+                }), encoding="utf-8")
+                alive = self.card.dispatch("info", {"instance_id": "card-a"})
+                self.assertEqual(alive["state"], "running")
+                self.assertTrue(alive["relay_alive"])
+                self.assertEqual(alive["relay_emitted"], 7)
+                self.assertEqual(alive["relay_failures"], 1)
+                self.assertEqual(alive["fps"], 10.0)
+                self.assertEqual(alive["jpeg_quality"], 45)
+                self.assertEqual(alive["max_dimension"], 640)
+                self.assertEqual(alive["encoding"], "jpeg")
+                self.assertEqual(alive["unit"], "color")
+                self.assertIsNone(alive["depth_scale_m"])
+
+                # Stale heartbeat -> relay timeout error.
+                status_file.write_text(json.dumps({
+                    "version": 1,
+                    "pid": 1234,
+                    "timestamp": time.time() - (device.RELAY_HEARTBEAT_TIMEOUT_SECONDS + 2.0),
+                    "active_streams": ["chest_front_d457_rgb"],
+                    "streams": {},
+                }), encoding="utf-8")
+                stale = self.card.dispatch("info", {"instance_id": "card-a"})
+                self.assertEqual(stale["state"], "error")
+                self.assertFalse(stale["relay_alive"])
+                self.assertIn("心跳超时", stale["error"])
+        finally:
+            nodes._jazzy_relay = previous_relay
+            self.card._relay_error = None
+
+    def test_preview_config_from_yaml_and_env_overrides(self):
+        plugins, _ = self._build(extra_cfg={
+            "preview": {"max_dimension": 512, "jpeg_quality": 40, "max_fps": 8, "local_jpeg_quality": 65}
+        })
+        card = plugins["ext_camera"]
+        self.assertEqual(card.nodes.camera_preview_config, {
+            "max_dimension": 512, "jpeg_quality": 40, "max_fps": 8.0, "local_jpeg_quality": 65,
+        })
+        with patch.dict(os.environ, {
+            "A3_RELAY_MAX_DIMENSION": "720",
+            "A3_RELAY_JPEG_QUALITY": "55",
+            "A3_RELAY_MAX_FPS": "12",
+            "A3_LOCAL_JPEG_QUALITY": "75",
+        }):
+            plugins_env, _ = self._build(extra_cfg={
+                "preview": {"max_dimension": 512, "jpeg_quality": 40, "max_fps": 8, "local_jpeg_quality": 65}
+            })
+            self.assertEqual(plugins_env["ext_camera"].nodes.camera_preview_config, {
+                "max_dimension": 720, "jpeg_quality": 55, "max_fps": 12.0, "local_jpeg_quality": 75,
+            })
+
 
 class LegacyCameraInfoTests(unittest.TestCase):
-    """README_dev: every camera tool's info() carries camera_info, not only multi_camera."""
+    """README_dev: every camera tool's info() carries camera_info, not only ext_camera."""
 
     def test_fixed_camera_cards_are_removed(self):
         config = json.loads(json.dumps(BASE_CONFIG))
@@ -3211,7 +3396,7 @@ class LegacyCameraInfoTests(unittest.TestCase):
         plugins, _ = build_bundle_plugins(config)
         for name in removed:
             self.assertNotIn(name, plugins)
-        self.assertIn("multi_camera", plugins)
+        self.assertIn("ext_camera", plugins)
 
     def test_multiplexed_camera_card_declares_selected_stream(self):
         config = json.loads(json.dumps(BASE_CONFIG))

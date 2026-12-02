@@ -39,7 +39,7 @@ agibot-a3:
     - ROS_DISCOVERY_SERVER=10.42.10.10:11811;10.42.10.12:11811
     - A3_JAZZY_RELAY=1
     # Offer all ten configured camera streams, but start with none active.
-    # MultiCameraPlugin._sync_streams() writes the control file when canvas
+    # ExtCameraPlugin._sync_streams() writes the control file when canvas
     # instances start/stop so idle deployments do not subscribe or encode raw
     # camera feeds.
     - A3_RELAY_STREAMS=head_left_fisheye,head_right_fisheye,head_rear_fisheye,head_stereo_left_fisheye,head_stereo_right_fisheye,armpit_right_fisheye,chest_front_d457_rgb,chest_front_d457_depth,waist_front_d415_rgb,waist_front_d415_depth

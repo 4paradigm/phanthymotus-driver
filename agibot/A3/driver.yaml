@@ -18,7 +18,7 @@ cards:
   - { name: joint_state,   type: sensor }
   - { name: imu,           type: sensor }
   # Multi-instance: one card per selected camera stream, with camera_info.
-  - { name: multi_camera,  type: sensor }
+  - { name: ext_camera,    type: sensor }
   - { name: lidar_cloud,   type: sensor }
   - { name: battery,       type: sensor }
   - { name: estop,         type: sensor }

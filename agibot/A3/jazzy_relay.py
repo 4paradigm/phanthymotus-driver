@@ -108,6 +108,92 @@ _source_sizes = {}
 _source_sizes_lock = threading.Lock()
 _source_sizes_failed = []
 
+_status_file = os.environ.get(
+    "A3_RELAY_STATUS_FILE",
+    os.path.join(os.path.dirname(_control_file), "status.json"),
+)
+_status_lock = threading.Lock()
+_status_failed = []
+HEARTBEAT_INTERVAL = 1.5
+
+DEFAULT_MAX_DIMENSION = 384
+DEFAULT_JPEG_QUALITY = 30
+DEFAULT_MAX_FPS = 6.0
+
+
+def _parse_int_env(name, default, minimum=None, maximum=None):
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return default
+    if minimum is not None:
+        value = max(minimum, value)
+    if maximum is not None:
+        value = min(maximum, value)
+    return value
+
+
+def _parse_float_env(name, default, minimum=None):
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        return default
+    if minimum is not None and value < minimum:
+        return default
+    return value
+
+
+def _preview_config():
+    """Runtime preview encoding parameters from environment variables."""
+    return {
+        "max_dimension": _parse_int_env("A3_RELAY_MAX_DIMENSION", DEFAULT_MAX_DIMENSION, minimum=0),
+        "jpeg_quality": _parse_int_env("A3_RELAY_JPEG_QUALITY", DEFAULT_JPEG_QUALITY, minimum=1, maximum=100),
+        "max_fps": _parse_float_env("A3_RELAY_MAX_FPS", DEFAULT_MAX_FPS, minimum=0.1),
+    }
+
+
+def _write_status(active_keys, emitted, failures, preview=None, path=None):
+    """Atomically publish relay heartbeat and per-stream counters for the driver."""
+    import json
+
+    target = path or os.environ.get(
+        "A3_RELAY_STATUS_FILE",
+        os.path.join(os.path.dirname(_control_file), "status.json"),
+    )
+    payload = {
+        "version": 1,
+        "pid": os.getpid(),
+        "timestamp": time.time(),
+        "active_streams": sorted(active_keys),
+        "preview": dict(preview if preview is not None else _preview_config()),
+        "streams": {
+            key: {
+                "emitted": int(emitted.get(key, 0)),
+                "failures": int(failures.get(key, 0)),
+            }
+            for key in CAMERAS
+        },
+    }
+    temporary = f"{target}.tmp.{os.getpid()}"
+    with _status_lock:
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            os.replace(temporary, target)
+            return True
+        except OSError as exc:
+            if not _status_failed:
+                _status_failed.append(True)
+                print(f"[relay] cannot write {target}: {exc}", flush=True)
+            return False
+
 
 def _depth_to_contract(depth):
     """Resize a (height, width) uint16 depth image to DEPTH_CONTRACT.
@@ -148,7 +234,7 @@ def _record_source_size(key, width, height):
                 print(f"[relay] cannot write {_source_sizes_file}: {exc}", flush=True)
 
 
-def _encode_image(msg, key):
+def _encode_image(msg, key, preview=None):
     from sensor_msgs.msg import CompressedImage
     out = CompressedImage()
     if key.endswith("_depth"):
@@ -175,14 +261,16 @@ def _encode_image(msg, key):
         # CPU and makes every callback arrive in bursts.  The dashboard only
         # needs a preview stream; bound the largest dimension before encoding.
         # cameras.declare() reports the resulting size, not the native one.
-        max_dimension = 384
+        cfg = preview if preview is not None else _preview_config()
+        max_dimension = int(cfg["max_dimension"])
+        jpeg_quality = int(cfg["jpeg_quality"])
         largest = max(image.shape[:2])
-        if largest > max_dimension:
+        if max_dimension > 0 and largest > max_dimension:
             scale = max_dimension / float(largest)
             image = cv2.resize(image, (max(1, int(image.shape[1] * scale)),
                                        max(1, int(image.shape[0] * scale))),
                                interpolation=cv2.INTER_AREA)
-        ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 30])
+        ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality])
         if not ok:
             return None
         out.format = "jpeg"
@@ -338,10 +426,11 @@ def _media_all():
     # The callback only replaces a pointer. JPEG work never runs in the DDS
     # callback, so a slow encoder cannot block discovery or state delivery.
     # Ten raw 30 FPS cameras cannot all be JPEG encoded at full rate on the
-    # ADU CPU. Keep a fresh latest-frame preview at a bounded 6 FPS per stream;
+    # ADU CPU. Keep a fresh latest-frame preview at a bounded rate per stream;
     # the one-slot pending map means this never accumulates latency.
-    min_interval = 1.0 / 6.0
-    active_state = {"keys": _active_streams(), "checked": 0.0}
+    preview = _preview_config()
+    min_interval = 1.0 / preview["max_fps"]
+    active_state = {"keys": _active_streams(), "checked": 0.0, "heartbeat": 0.0}
 
     def log_frame_failure(key, exc):
         with failure_lock:
@@ -381,10 +470,12 @@ def _media_all():
         keys = [key for index, key in enumerate(CAMERAS) if index % worker_count == worker_index]
         while rclpy.ok():
             sync_target = None
+            emit_heartbeat = False
+            heartbeat_keys = None
             msg = None
             stream_key = None
             with wake:
-                while msg is None and sync_target is None and rclpy.ok():
+                while msg is None and sync_target is None and not emit_heartbeat and rclpy.ok():
                     now = time.monotonic()
                     if now - active_state["checked"] >= 0.25:
                         # The control file is intentionally polled at low rate;
@@ -397,6 +488,11 @@ def _media_all():
                             pending[inactive] = None
                         sync_target = current
                         break
+                    if now - active_state["heartbeat"] >= HEARTBEAT_INTERVAL:
+                        active_state["heartbeat"] = now
+                        emit_heartbeat = True
+                        heartbeat_keys = set(active_state["keys"])
+                        break
                     for key in keys:
                         if key in active_state["keys"] and pending[key] is not None and now - last_emit[key] >= min_interval:
                             stream_key, msg = key, pending[key]
@@ -407,11 +503,16 @@ def _media_all():
             if sync_target is not None:
                 sync_subscriptions(sync_target)
                 continue
+            if emit_heartbeat:
+                with failure_lock:
+                    failures_snapshot = dict(failures)
+                _write_status(heartbeat_keys, emitted, failures_snapshot, preview=preview)
+                continue
             if msg is None or stream_key is None:
                 continue
             try:
                 last_emit[stream_key] = time.monotonic()
-                output = _encode_image(msg, stream_key)
+                output = _encode_image(msg, stream_key, preview=preview)
                 if output is not None:
                     emitted[stream_key] += 1
                     if emitted[stream_key] == 1 or emitted[stream_key] % 300 == 0:
@@ -435,6 +536,7 @@ def _media_all():
         publishers[key] = pub
         print(f"[relay] Jazzy input available key={key} topic={output_topic} domain=232", flush=True)
     sync_subscriptions(active_state["keys"])
+    _write_status(active_state["keys"], emitted, failures, preview=preview)
     for worker_index in range(worker_count):
         threading.Thread(target=worker, args=(worker_index,), daemon=True,
                          name=f"a3-camera-encoder-{worker_index}").start()
