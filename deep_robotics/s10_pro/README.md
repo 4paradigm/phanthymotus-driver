@@ -38,7 +38,7 @@ names differ. On each mic start against `CARD=Speaker`, the driver ensures
 `Mic Capture Switch` is enabled, captures all 6 native 16 kHz S16_LE hardware
 channels, extracts channel index `0` (1-based CH1, strongest measured
 speech-band pickup; CH5-CH6 are silent AEC references), and applies a built-in
-low-latency STFT high-pass + Decision-Directed Wiener fan denoiser with `3.5x`
+low-latency STFT high-pass + Decision-Directed Wiener fan denoiser with `3.0x`
 soft-limited makeup gain so S10's internal cooling fans (~88% power at
 220-245 Hz plus broadband airflow noise) do not mask speech or saturate ASR
 VAD. Override the capture layout or DSP with `S10_AUDIO_CAPTURE_CHANNELS`,

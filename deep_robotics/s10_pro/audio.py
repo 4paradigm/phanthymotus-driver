@@ -34,7 +34,7 @@ FRAME_DURATION_NS = FRAME_BYTES * 1_000_000_000 // (16_000 * 2)
 CAPTURE_CHANNELS = 6
 DEFAULT_CAPTURE_CHANNEL = 0  # 0-based CH1: strongest speech-band pickup after fan suppression.
 CAPTURE_FRAME_BYTES = FRAME_BYTES * CAPTURE_CHANNELS
-DEFAULT_MIC_GAIN = 3.5
+DEFAULT_MIC_GAIN = 3.0
 MAX_AUDIO_FRAME_BYTES = 256 * 1024
 AUDIO_EOF_MAGIC = b"\x01\x00\xff\xff\x01\x00\xff\xff"
 MIC_BRIDGE_QUEUE_DEPTH = 4  # 128 ms at 32 ms per PCM frame.
@@ -147,8 +147,8 @@ class _StreamingFanDenoiser:
     BINS = FRAME_SAMPLES // 2 + 1
     SAMPLE_RATE = 16000.0
 
-    def __init__(self, *, output_gain=DEFAULT_MIC_GAIN, over_subtraction=1.6,
-                 gain_floor=0.02, dd_alpha=0.96, warmup_hops=12):
+    def __init__(self, *, output_gain=DEFAULT_MIC_GAIN, over_subtraction=1.8,
+                 gain_floor=0.015, dd_alpha=0.96, warmup_hops=12):
         self.output_gain = float(output_gain)
         self.over_subtraction = float(over_subtraction)
         self.gain_floor = float(gain_floor)
@@ -167,13 +167,13 @@ class _StreamingFanDenoiser:
 
     @staticmethod
     def _band_weight(freq_hz):
-        if freq_hz <= 250.0 or freq_hz >= 8000.0:
+        if freq_hz <= 260.0 or freq_hz >= 5500.0:
             return 0.0
-        if freq_hz < 375.0:
-            t = (freq_hz - 250.0) / 125.0
+        if freq_hz < 380.0:
+            t = (freq_hz - 260.0) / 120.0
             return 0.5 * (1.0 - math.cos(math.pi * t))
-        if freq_hz > 7500.0:
-            t = (8000.0 - freq_hz) / 500.0
+        if freq_hz > 4500.0:
+            t = (5500.0 - freq_hz) / 1000.0
             return 0.5 * (1.0 - math.cos(math.pi * t))
         return 1.0
 
@@ -198,13 +198,16 @@ class _StreamingFanDenoiser:
             else:
                 self._noise_psd += (_np.maximum(psd, 1.0) - self._noise_psd) / self._hops
         else:
-            down = psd < self._noise_psd
-            slow_up = (~down) & (psd < 2.5 * self._noise_psd)
-            self._noise_psd = _np.where(
-                down, 0.90 * self._noise_psd + 0.10 * psd,
-                _np.where(slow_up, 0.992 * self._noise_psd + 0.008 * psd, self._noise_psd),
-            )
-            self._noise_psd = _np.maximum(self._noise_psd, 1.0)
+            # Unbiased MMSE speech-presence-probability (Gerkmann-Hendriks) noise tracker:
+            # symmetric EMA avoids downward collapse on stationary fan noise while
+            # freezing updates during speech bursts.
+            xi_h1 = 15.0
+            snr_post = psd / (self._noise_psd + 1e-9)
+            exponent = _np.minimum(snr_post * (xi_h1 / (1.0 + xi_h1)), 20.0)
+            glrt = (1.0 / (1.0 + xi_h1)) * _np.exp(exponent)
+            p_speech = glrt / (1.0 + glrt)
+            est_noise = (1.0 - p_speech) * psd + p_speech * self._noise_psd
+            self._noise_psd = _np.maximum(0.96 * self._noise_psd + 0.04 * est_noise, 1.0)
         eff = self._noise_psd * self.over_subtraction + 1e-9
         gamma = psd / eff
         xi = self.dd_alpha * (self._prev_clean_psd / eff) + (1.0 - self.dd_alpha) * _np.maximum(gamma - 1.0, 0.0)
@@ -226,6 +229,9 @@ class _StreamingFanDenoiser:
         full = _radix2_fft(windowed, inverse=False)
         self._hops += 1
         out_half = [0.0j] * self.BINS
+        xi_h1 = 15.0
+        xi_scale = xi_h1 / (1.0 + xi_h1)
+        inv_one_plus_xi = 1.0 / (1.0 + xi_h1)
         for k in range(self.BINS):
             c = full[k]
             p = c.real * c.real + c.imag * c.imag
@@ -237,10 +243,11 @@ class _StreamingFanDenoiser:
                     self._noise_psd[k] += (pk - self._noise_psd[k]) / self._hops
             else:
                 nk = self._noise_psd[k]
-                if p < nk:
-                    self._noise_psd[k] = max(0.90 * nk + 0.10 * p, 1.0)
-                elif p < 2.5 * nk:
-                    self._noise_psd[k] = max(0.992 * nk + 0.008 * p, 1.0)
+                snr_post = p / (nk + 1e-9)
+                glrt = inv_one_plus_xi * math.exp(min(snr_post * xi_scale, 20.0))
+                p_speech = glrt / (1.0 + glrt)
+                est_noise = (1.0 - p_speech) * p + p_speech * nk
+                self._noise_psd[k] = max(0.96 * nk + 0.04 * est_noise, 1.0)
             eff = self._noise_psd[k] * self.over_subtraction + 1e-9
             gamma = p / eff
             xi = self.dd_alpha * (self._prev_clean_psd[k] / eff) + (1.0 - self.dd_alpha) * max(gamma - 1.0, 0.0)

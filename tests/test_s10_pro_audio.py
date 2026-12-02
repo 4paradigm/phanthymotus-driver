@@ -103,7 +103,7 @@ def test_capture_channel_layout_defaults_and_overrides(monkeypatch):
     monkeypatch.delenv("S10_AUDIO_MIC_GAIN", raising=False)
     assert audio._capture_channel_layout({}, "plughw:CARD=Speaker,DEV=0") == (6, 0)
     assert audio._capture_channel_layout({}, "plughw:CARD=USB,DEV=0") == (1, 0)
-    assert audio._denoise_settings({}, "plughw:CARD=Speaker,DEV=0") == (True, 3.5)
+    assert audio._denoise_settings({}, "plughw:CARD=Speaker,DEV=0") == (True, 3.0)
     assert audio._denoise_settings({}, "plughw:CARD=USB,DEV=0") == (False, 1.0)
 
     monkeypatch.setenv("S10_AUDIO_CAPTURE_CHANNELS", "6")
@@ -127,7 +127,7 @@ def test_streaming_fan_denoiser_suppresses_fan_and_preserves_speech(monkeypatch)
     import random
 
     audio = _load_audio(monkeypatch)
-    denoiser = audio._StreamingFanDenoiser(output_gain=3.5)
+    denoiser = audio._StreamingFanDenoiser(output_gain=3.0)
     rng = random.Random(42)
 
     def make_frame(frame_idx, *, include_speech):
@@ -148,14 +148,14 @@ def test_streaming_fan_denoiser_suppresses_fan_and_preserves_speech(monkeypatch)
 
     quiet_rms_list = []
     speech_rms_list = []
-    for idx in range(50):  # 1.6 s quiet fan noise
+    for idx in range(300):  # 9.6 s continuous quiet fan noise to catch any noise-floor drift
         out = denoiser.process_pcm(make_frame(idx, include_speech=False))
         assert len(out) == audio.FRAME_BYTES
-        if idx >= 20:  # after warmup
+        if idx >= 240:  # check steady state near 8-9.6 s
             vals = audio.struct.unpack("<512h", out)
             quiet_rms_list.append((sum(v * v for v in vals) / len(vals)) ** 0.5)
 
-    for idx in range(50, 80):  # ~1.0 s speech burst over same fan noise
+    for idx in range(300, 330):  # ~1.0 s speech burst over same fan noise
         out = denoiser.process_pcm(make_frame(idx, include_speech=True))
         vals = audio.struct.unpack("<512h", out)
         speech_rms_list.append((sum(v * v for v in vals) / len(vals)) ** 0.5)
@@ -163,9 +163,9 @@ def test_streaming_fan_denoiser_suppresses_fan_and_preserves_speech(monkeypatch)
     quiet_rms = sum(quiet_rms_list) / len(quiet_rms_list)
     speech_rms = sum(speech_rms_list[3:]) / len(speech_rms_list[3:])
     lift_db = 20.0 * math.log10(max(speech_rms, 1e-9) / max(quiet_rms, 1e-9))
-    assert quiet_rms < 1200.0
-    assert speech_rms > 3000.0
-    assert lift_db > 12.0
+    assert quiet_rms < 500.0, f"steady-state quiet RMS too high: {quiet_rms:.1f}"
+    assert speech_rms > 3000.0, f"speech RMS too low: {speech_rms:.1f}"
+    assert lift_db > 18.0, f"SNR lift too low: {lift_db:.1f} dB"
 
 
 def test_mic_capture_uses_bounded_latest_only_queue_and_reports_drops(monkeypatch):
@@ -215,7 +215,7 @@ def test_mic_capture_uses_bounded_latest_only_queue_and_reports_drops(monkeypatc
     assert status["capture_channels"] == 6
     assert status["capture_channel"] == 0
     assert status["denoise"] is True
-    assert status["mic_gain"] == 3.5
+    assert status["mic_gain"] == 3.0
     assert status["pcm_peak"] == 0
     assert status["pcm_rms"] == 0.0
     assert status["pcm_window_ms"] == 0
