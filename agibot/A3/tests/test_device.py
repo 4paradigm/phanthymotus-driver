@@ -824,31 +824,21 @@ class AudioCardTests(unittest.TestCase):
                 self.transport.responses["ResourceService/GetResourceList"] = reply
                 self.assertEqual(self.call("list"), {"resources": expected})
 
-    def test_play_pcm_format_and_wav_header(self):
-        self.transport.responses["HalAudioService/PlayFile"] = {"isSuccess": True}
-        self.call("play", file_name="ring.PCM", channels=2, sample_rate=24000)
-        self.call("play", file_name="voice.pcm")
-        self.call("play", file_name="ring.wav")
-        stereo, mono, wav = [body for _, body in self.transport.calls_to("HalAudioService", "PlayFile")]
-        self.assertEqual((stereo["channles"], stereo["samplerate"]), (2, 24000))
-        self.assertEqual((mono["channles"], mono["samplerate"]), (1, 16000))
-        self.assertNotIn("samplerate", wav)
-        self.assertNotIn("channles", wav)
-        for args in ({"channels": 0}, {"sample_rate": -1}):
-            with self.subTest(args=args), self.assertRaises(ValueError):
-                self.call("play", file_name="bad.pcm", **args)
-        self.assertEqual(len(self.transport.calls), 3)
+    def test_canvas_exposes_resource_listing_and_volume_controls(self):
+        tool, = self.bundle.get_all_tools()
+        schema = tool["inputSchema"]
+        actions = {"list", "get_volume", "set_volume", "mute", "unmute"}
+        self.assertEqual(set(schema["properties"]["action"]["enum"]), actions)
+        self.assertEqual(set(schema["x-action-params"]), actions)
+        self.assertEqual(set(schema["properties"]), {"action", "volume"})
+        self.assertEqual(schema["x-action-params"]["set_volume"]["params"], ["volume"])
 
-    def test_play_and_stop_check_firmware_acknowledgment(self):
-        for method, action, args in (("PlayFile", "play", {"file_name": "missing.wav"}),
-                                     ("StopPlay", "stop_play", {})):
-            for reply in ({"is_success": False}, {}):
-                with self.subTest(method=method, reply=reply):
-                    self.transport.responses[f"HalAudioService/{method}"] = reply
-                    with self.assertRaisesRegex(device.RpcError, method):
-                        self.call(action, **args)
-        self.transport.responses["HalAudioService/StopPlay"] = {"is_success": True}
-        self.assertIs(self.call("stop_play")["is_success"], True)
+    def test_old_playback_actions_are_rejected_without_contacting_the_robot(self):
+        for action, args in (("play", {"file_name": "Ding.wav"}), ("stop_play", {})):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "audio: unknown action"):
+                self.call(action, **args)
+        self.assertEqual(self.call("stop"), {"state": "idle"})
+        self.assertEqual(self.transport.calls, [])
 
     @staticmethod
     def http_reply(status, body):
@@ -1250,7 +1240,7 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(msg.name, [f"left_hand_joint_{index}" for index in range(6)])
         self.assertEqual(msg.position, [0] * 6)
 
-    # -- HDU RPCs: tts (absorbs media_play) / audio (absorbs audio_play+volume) /
+    # -- HDU RPCs: tts (absorbs media_play) / audio (resources and volume) /
     #    interaction (absorbs mic_source) / resources --
 
     def test_tts_speak_posts_to_hdu_59301(self):
@@ -1493,14 +1483,6 @@ class RpcDispatchTests(unittest.TestCase):
         (url, body), = self.transport.calls_to("TTSService", "PlayMediaFile")
         self.assertIn("10.42.10.10:59301", url)
         self.assertEqual(body["file_name"], "welcome.mp3")
-
-    def test_audio_play_posts_play_file(self):
-        audio = find_plugin(self.plugins, "audio")
-        self.transport.responses["HalAudioService/PlayFile"] = {"is_success": True}
-        audio.dispatch("play", {"file_name": "ding.wav"})
-        (url, body), = self.transport.calls_to("HalAudioService", "PlayFile")
-        self.assertIn("10.42.10.10:56666", url)
-        self.assertEqual(body["file_name"], "ding.wav")
 
     def test_audio_volume_clamped_to_hard_max(self):
         audio = find_plugin(self.plugins, "audio")

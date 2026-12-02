@@ -9,7 +9,7 @@ control/query, plus rclpy topic mirroring for sensor streams, on top of the same
 
 Compute-unit layout (fixed internal IPs, dev guide §3.2):
   - HDU 10.42.10.10 — interaction: :59301 TTS/AgentControl/MicSource, :56666 HalAudio
-    volume/PlayFile/StopPlay, :51049 ResourceService
+    volume, :51049 ResourceService
   - ADU 10.42.10.11 — :50807 Mapping/Localization/Topo, :53176 PncService navigation,
     :50583 SLAM relocalization
   - MDU 10.42.10.12 — :56322 MotionControlAction/MotionService, :56444 MotionCommand,
@@ -1829,7 +1829,7 @@ class A3Rpc:
     def get_mic_source(self) -> dict:
         return self._unit(self.hdu_port, 59301).call("HalAudioService", "GetMicSourceRequest", {})
 
-    # -- HDU :56666 HalAudioService volume / PlayFile --------------------------------
+    # -- HDU :56666 HalAudioService volume -------------------------------------------
 
     def get_audio_volume(self) -> dict:
         return self._unit(self.hdu_port, 56666).call("HalAudioService", "GetAudioVolume", {})
@@ -1859,27 +1859,6 @@ class A3Rpc:
             raise RpcError(f"{reason}; GetAudioVolume returned volume={actual[0]}, mute={actual[1]}"
                            f" (requested volume={volume}, mute={is_mute})")
         return {**readback, "audio_volume": volume, "is_mute": is_mute, "confirmed_by": "GetAudioVolume"}
-
-    def _playback_request(self, method: str, payload: dict) -> dict:
-        response = self._unit(self.hdu_port, 56666).call("HalAudioService", method, payload)
-        # For PlayFile and StopPlay, unlike SetAudioVolume, this flag is the acknowledgment.
-        if response.get("is_success", response.get("isSuccess")) is not True:
-            raise RpcError(f"HalAudioService/{method}: playback request not accepted"
-                           f" (is_success != true), msg={(response.get('header') or {}).get('msg', '')!r}")
-        return response
-
-    def play_file(self, file_name: str, priority: str = "DEFAULT", *, channels=1, sample_rate=16000) -> dict:
-        payload = {"pkg_name": "", "file_name": file_name, "file_path": "",
-                   "priority": priority, "priority_weight": 0}
-        if file_name.lower().endswith(".pcm"):
-            # FileRequest spells the channel-count field "channles". WAV carries its own format.
-            for key, value in (("channels", channels), ("sample_rate", sample_rate)):
-                _require(type(value) is int and 1 <= value <= 0xffffffff, f"{key} 必须为正 uint32 整数")
-            payload.update(channles=channels, samplerate=sample_rate)
-        return self._playback_request("PlayFile", payload)
-
-    def stop_play(self) -> dict:
-        return self._playback_request("StopPlay", {})
 
     # -- HDU :51049 ResourceService ---------------------------------------------------
 
@@ -3511,12 +3490,10 @@ class TtsPlugin:
 
 
 class AudioPlugin:
-    """HDU audio resources, file playback and built-in speaker volume."""
+    """HDU audio resource listing and built-in speaker volume control."""
 
     ACTIONS = {
         "list": ([], "列出可用 audio 音频资源（GetResourceList audio 类）"),
-        "play": (["file_name", "channels", "sample_rate"], "播放 WAV 或裸 PCM 文件；PCM 可指定声道数和采样率"),
-        "stop_play": ([], "停止当前正在播放的音频（HalAudioService/StopPlay）"),
         "get_volume": ([], "查询扬声器音量和静音状态"),
         "set_volume": (["volume"], "设置扬声器音量并解除静音"),
         "mute": ([], "记住当前音量，将音量设为 0 并静音"),
@@ -3531,17 +3508,14 @@ class AudioPlugin:
 
     def get_tool(self):
         schema = action_schema(self.ACTIONS, {
-            "file_name": {"type": "string", "description": "HDU /agibot/data/var/hal_audio/file/ 下的文件名"},
-            "channels": {"type": "integer", "minimum": 1, "default": 1, "description": "裸 PCM 声道数"},
-            "sample_rate": {"type": "integer", "minimum": 1, "default": 16000, "description": "裸 PCM 采样率（Hz）"},
             "volume": {"type": "integer", "minimum": 0, "maximum": self.max_volume,
                        "description": f"目标音量 0~{self.max_volume}"},
         })
         # 与 tts 卡共用同一扬声器 —— 同一物理通道，两个工具需互相排队。
         schema["x-resource"] = "mouth"
-        return tool("audio", "actuator", f"音频播放与音量控制 + 音频资源列表（HalAudioService/ResourceService RPC；"
-                                          f"音量 0~{self.max_volume}，硬件上限 {VOLUME_HARD_MAX}，超限有损坏风险）",
-                    schema)
+        return tool("audio", "actuator",
+                    f"查询音频资源，控制内置扬声器的音量和静音状态（音量 0~{self.max_volume}，"
+                    f"硬件上限 {VOLUME_HARD_MAX}，超限有损坏风险）", schema)
 
     def start(self):
         pass
@@ -3582,13 +3556,6 @@ class AudioPlugin:
             response = self.nodes.rpc.resource_list("audio")
             listing = response if "resources" in response else response.get("data") or {}
             return {"resources": listing.get("resources", [])}
-        if action == "play":
-            file_name = args.get("file_name")
-            _require(isinstance(file_name, str) and file_name.strip(), "file_name 不能为空")
-            return self.nodes.rpc.play_file(file_name, channels=args.get("channels", 1),
-                                            sample_rate=args.get("sample_rate", 16000))
-        if action == "stop_play":
-            return self.nodes.rpc.stop_play()
         if action == "get_volume":
             return self.nodes.rpc.get_audio_volume()
         if action == "set_volume":
@@ -4655,8 +4622,8 @@ def build_plugins(config, namespace, ros2):
     hand_control / head_control / waist_control (tianyi2.0/q5_bundle style).
     Card consolidation: joints merges the three joint-state streams; mc_mode
     absorbs mc_state and enforces the fixed FSM transition map; arm_control
-    absorbs arm_compliance; tts absorbs media_play; audio absorbs audio_play +
-    volume + the audio resource list; interaction absorbs mic_source; motion_play /
+    absorbs arm_compliance; tts absorbs media_play; audio handles volume and
+    the audio resource list; interaction absorbs mic_source; motion_play /
     face_play / skill_play absorb their own resource-list queries (resource_list
     card dissolved); skill_play absorbs skill_status; controlled_spatial merges
     mapping + navigation + relocalization + map_get (incl. the map resource
