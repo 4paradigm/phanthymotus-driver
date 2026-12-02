@@ -881,7 +881,7 @@ class CommandEncodingTests(unittest.TestCase):
         self.nodes._pb = {"commands": {channel.DESCRIPTOR.name: channel}}
         loco = device.LocoPlugin(self.nodes)
         with patch.object(device.time, "time", return_value=123.25):
-            frame = loco._frame({"forward": 0.125, "lateral": -0.25, "angular": 30})
+            frame = loco._frame({"forward": 0.125, "lateral": -0.25, "angular": 30}, (-0.5, 0.3))
         wrapper = self.nodes._make_wrapper(topic, frame)
         decoded = channel.FromString(b"".join(wrapper.data))
         self.assertEqual(decoded.header.seq, 1)
@@ -891,7 +891,7 @@ class CommandEncodingTests(unittest.TestCase):
         self.assertEqual((stamp.seconds, stamp.nanos, stamp.ms_since_epoch), (123, 250000000, 123250))
         self.assertEqual(decoded.data.mode, 20)  # MotionControl_LocomotionMode_NAVIGATION
         self.assertEqual(decoded.data.forward_velocity, 0.125)
-        self.assertEqual(decoded.data.lateral_velocity, -0.25)
+        self.assertEqual(decoded.data.lateral_velocity, -0.5)
         self.assertAlmostEqual(decoded.data.angular_velocity, math.radians(30))
 
     def test_wrapper_carries_aimrt_context_and_humble_byte_sequence(self):
@@ -1326,6 +1326,144 @@ class RpcDispatchTests(unittest.TestCase):
     def _loco_payloads(self):
         return [json.loads(b"".join(msg.data)) for msg in self.nodes.locomotion_pub.published]
 
+    def _run_strafe(self, key, speed, response):
+        """Run the normal move/ROS/ACP path with a robot facing world +Y."""
+        loco = self.plugins["loco"]
+        self.transport.responses["MotionControlMotionService/GetVelocityLimitValue"] = {
+            "vel_limit_value": dict(FIRMWARE_VEL_LIMITS, lateral_velocity_limit_min=-0.5,
+                                    lateral_velocity_limit_max=0.3)}
+        odom = dict(self.nodes.robot.subscriptions)["/legged_odometry_node/legged_odometry"]
+        clock, world_x, world_y = 100.0, 3.0, 5.0
+        ratios, results = [], []
+        publish = self.nodes.publish_wrapper
+
+        def stamp_ns():
+            return round(clock * 1e9)
+
+        def feedback():
+            msg = FakeMsg()
+            msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp_ns(), 10**9)
+            msg.header.frame_id, msg.child_frame_id = "odom", "pelvis"
+            msg.pose.pose.position.x, msg.pose.pose.position.y = world_x, world_y
+            q = msg.pose.pose.orientation
+            q.x = q.y = 0
+            q.z = q.w = math.sqrt(0.5)
+            msg.twist.twist.angular.z = 0.0
+            odom(msg)
+
+        def send(attr, frame):
+            ratios.append(frame["data"]["lateral_velocity"])
+            self.assertEqual((frame["data"]["forward_velocity"], frame["data"]["angular_velocity"]), (0, 0))
+            publish(attr, frame)
+
+        def tick(dt):
+            nonlocal clock, world_x, world_y
+            clock += dt
+            self.assertLess(clock, 104, "timed strafe never settled")
+            ratio = ratios[-1]
+            step = ratio * (0.3 if ratio >= 0 else 0.5) * dt
+            if response == "track":
+                world_x -= step   # body +Y points along world -X
+            elif response == "forward_only":
+                world_y += step
+            elif response == "opposite":
+                world_x += step
+            elif response == "lean":
+                world_x = 2.96 if ratio else 3.0
+            feedback()
+            loco._state_at = clock
+
+        clock_api = types.SimpleNamespace(monotonic=lambda: clock, time=lambda: clock, time_ns=stamp_ns, sleep=tick)
+        ros_clock = types.SimpleNamespace(now=lambda: types.SimpleNamespace(nanoseconds=stamp_ns()))
+        with patch.object(self.nodes.robot, "get_clock", return_value=ros_clock, create=True), \
+                patch.object(device, "time", clock_api), patch.object(loco, "_start_stream"), \
+                patch.object(loco, "_monitor"), patch.object(self.nodes, "publish_wrapper", side_effect=send), \
+                patch.object(device, "_notify_async", side_effect=lambda *args: results.append(args)):
+            feedback()
+            reply = loco.dispatch("move", {key: speed, "duration": 1})
+            self.assertEqual(reply["state"], "accepted")
+            loco._stream()
+            self.assertEqual(loco.dispatch("status", {})["state"], "idle")
+        self.assertEqual(len(results), 1)
+        action_id, status, detail, tool = results[0]
+        self.assertEqual((action_id, tool), (reply["action_id"], "loco"))
+        self.assertEqual(detail["target"][key], speed)
+        self.assertEqual(ratios[-loco.STOP_FRAMES:], [0] * loco.STOP_FRAMES)
+        first_zero = ratios.index(0)
+        self.assertLessEqual(first_zero / loco.RATE_HZ, 1.0 + abs(speed) / loco.DECEL["lateral"] + 0.10)
+        self.assertTrue(all(v == 0 for v in ratios[first_zero:]))
+        return reply, ratios, status, detail
+
+    def test_loco_strafe_converts_signed_firmware_limits_and_verifies_body_y(self):
+        for key, speed, expected in (("axis_y", 0.2, 2 / 3), ("lateral", -0.2, -0.4)):
+            with self.subTest(speed=speed):
+                reply, ratios, status, detail = self._run_strafe(key, speed, "track")
+                self.assertAlmostEqual(reply["target_lateral_ratio"], expected)
+                self.assertAlmostEqual(max(ratios, key=abs), expected)
+                self.assertAlmostEqual(detail["target_lateral_ratio"], expected)
+                self.assertEqual(status, "completed")
+                self.assertGreater(detail["measured_lateral_m"] * math.copysign(1, speed), 0.1)
+
+    def test_loco_strafe_rejects_no_progress_wrong_direction_and_transient_lean(self):
+        for response in ("stationary", "forward_only", "opposite", "lean"):
+            with self.subTest(response=response):
+                _, _, status, detail = self._run_strafe("axis_y", 0.2, response)
+                self.assertEqual((status, detail["code"]), ("error", "LATERAL_NO_PROGRESS"))
+                self.assertLess(detail["measured_lateral_m"], detail["min_progress_m"])
+
+    def test_loco_strafe_needs_fresh_odometry_and_brakes_on_loss(self):
+        loco = self.plugins["loco"]
+        args = {"axis_y": 0.2, "duration": 1}
+        self.assertEqual(loco.dispatch("move", args)["code"], "NOT_READY")
+        self.nodes.loco_odometry = device.LocoOdometry(1, 0, ("odom", "pelvis"), 0, 0, 0, 0)
+        self.assertEqual(loco.dispatch("move", args)["code"], "NOT_READY")
+        self.assertFalse(self.nodes.locomotion_pub.published)
+        captured = self._capture_notifications()
+        self.nodes.loco_odometry = device.LocoOdometry(1, time.monotonic(), ("odom", "pelvis"), 0, 0, 0, 0)
+        reply = loco.dispatch("move", args)
+        self._wait_until(lambda: len(captured) == 1)
+        self.assertEqual(captured[0][:2], (reply["action_id"], "error"))
+        self.assertEqual(captured[0][2]["code"], "ODOM_UNAVAILABLE")
+        self.assertEqual(self._loco_payloads()[-1]["data"]["lateral_velocity"], 0)
+
+    def test_loco_strafe_rejects_invalid_position_and_odometry_resets(self):
+        initial = device.LocoOdometry(1_000_000_000, 1, ("odom", "pelvis"), 0, 0, 0, 0)
+        for stamp, frames, y, code in ((1, initial.frames, 0, "ODOM_DISCONTINUITY"),
+                                       (1_100_000_000, ("map", "pelvis"), 0, "ODOM_DISCONTINUITY"),
+                                       (1_100_000_000, initial.frames, 2, "ODOM_DISCONTINUITY"),
+                                       (initial.stamp_ns, initial.frames, 0.02, "ODOM_DISCONTINUITY"),
+                                       (1_100_000_000, initial.frames, math.nan, "ODOM_UNAVAILABLE")):
+            sample = device.LocoOdometry(stamp, 1.1, frames, 0, 0, 0, y)
+            travel = device.LateralTravel(initial, 0.2, 1)
+            ending = travel.update(sample, 1.1, 0.2, stopped=False)
+            self.assertEqual((ending[0], ending[1]["code"]), ("error", code))
+
+    def test_loco_recomputes_lateral_scale_and_clamps_takeover_to_new_limits(self):
+        loco = self.plugins["loco"]
+        args = {"axis_x": 0.05, "axis_y": -0.2, "duration": 1}
+        with patch.object(loco, "_start_stream"), patch.object(device, "_notify_async"):
+            for limit, ratio in ((-0.5, -0.4), (-0.25, -0.8)):
+                self.transport.responses["MotionControlMotionService/GetVelocityLimitValue"] = {
+                    "vel_limit_value": dict(FIRMWARE_VEL_LIMITS, lateral_velocity_limit_min=limit)}
+                self.assertAlmostEqual(loco.dispatch("move", args)["target_lateral_ratio"], ratio)
+            loco._velocity["lateral"] = -0.2
+            self.transport.responses["MotionControlMotionService/GetVelocityLimitValue"] = {
+                "vel_limit_value": dict(FIRMWARE_VEL_LIMITS, lateral_velocity_limit_min=0)}
+            self.assertEqual(loco.dispatch("move", args)["code"], "INVALID_ARG")
+            self.assertEqual(loco.dispatch("move", dict(args, axis_y=0))["state"], "accepted")
+            self.assertEqual(loco.dispatch("status", {})["velocity"]["axis_y"], 0.0)
+
+    def test_loco_stop_move_cancels_a_strafe_without_waiting_for_new_odometry(self):
+        loco = self.plugins["loco"]
+        captured = self._capture_notifications()
+        self.nodes.loco_odometry = device.LocoOdometry(1, time.monotonic(), ("odom", "pelvis"), 0, 0, 0, 0)
+        move = loco.dispatch("move", {"axis_y": 0.1, "duration": 30})
+        self._wait_until(lambda: any(p["data"]["lateral_velocity"] > 0 for p in self._loco_payloads()))
+        self.assertEqual(loco.dispatch("stop_move", {})["stopping"], move["action_id"])
+        loco.stop()
+        self.assertEqual([event[:2] for event in captured], [(move["action_id"], "cancelled")])
+        self.assertEqual(self._loco_payloads()[-1]["data"]["lateral_velocity"], 0.0)
+
     def test_canvas_move_xyz_maps_to_robot_axes_and_reports_same_keys(self):
         bundle = DriverBundle(self.plugins)
         captured = self._capture_notifications()
@@ -1337,7 +1475,7 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(captured[0][:2], (move["action_id"], "completed"))
         self.assertEqual(captured[0][2]["target"], axes)
         frames = [p["data"] for p in self._loco_payloads()]
-        self.assertTrue(any(f["forward_velocity"] == 0.05 and f["lateral_velocity"] == -0.05
+        self.assertTrue(any(f["forward_velocity"] == 0.05 and f["lateral_velocity"] == -0.1
                             and f["angular_velocity"] == math.radians(6) for f in frames))
 
     def test_canvas_move_rejects_conflicting_axis_aliases_and_applies_limits(self):
@@ -1378,10 +1516,12 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertIn(publisher.topic_name, reply["reason"])
         self.assertEqual(publisher.published, [])
         publisher.matched_subscribers = 1
+        self.nodes.loco_odometry = device.LocoOdometry(1, time.monotonic(), ("odom", "base"), 0, 0, 0, 0)
         self.assertEqual(bundle.dispatch("loco", args)["state"], "accepted")
 
     def test_loco_losing_last_subscriber_attempts_zero_and_reports_error(self):
         captured = self._capture_notifications()
+        self.nodes.loco_odometry = device.LocoOdometry(1, time.monotonic(), ("odom", "base"), 0, 0, 0, 0)
         pub = self.nodes.locomotion_pub
         publish = pub.publish
 
@@ -1460,6 +1600,7 @@ class RpcDispatchTests(unittest.TestCase):
             msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp_ns(), 10**9)
             msg.header.frame_id, msg.child_frame_id = "odom", "pelvis"
             q = msg.pose.pose.orientation
+            msg.pose.pose.position.x = msg.pose.pose.position.y = 0.0
             half_yaw = math.radians(yaw) / 2
             q.w, q.x, q.y, q.z = math.cos(half_yaw), 0, 0, math.sin(half_yaw)
             msg.twist.twist.angular.z = math.radians(body_rate)
@@ -1513,7 +1654,7 @@ class RpcDispatchTests(unittest.TestCase):
         captured = self._capture_notifications()
         self.assertEqual(loco.dispatch("move", {"angular": 45})["code"], "NOT_READY")
         self.assertEqual(self.nodes.locomotion_pub.published, [])
-        self.nodes.turn_heading = device.TurnHeading(1, time.monotonic(), ("odom", "base"), 20, 0)
+        self.nodes.loco_odometry = device.LocoOdometry(1, time.monotonic(), ("odom", "base"), 20, 0, 0, 0)
         reply = loco.dispatch("move", {"angular": 45})
         self._wait_until(lambda: len(captured) == 1)
         self.assertEqual(captured[0][:2], (reply["action_id"], "error"))
@@ -1521,16 +1662,16 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(self._loco_payloads()[-1]["data"]["angular_velocity"], 0.0)
 
     def test_relative_turn_rejects_reset_stall_and_frozen_feedback(self):
-        sample = device.TurnHeading(1_000_000_000, 1, ("odom", "pelvis"), 0, 0)
+        sample = device.LocoOdometry(1_000_000_000, 1, ("odom", "pelvis"), 0, 0, 0, 0)
         turn = device.RelativeTurn(45, sample, (-2, 3), 1)
         self.assertEqual(turn.update(sample, 1, True), (3, None))
         for stamp, frames, yaw in ((0, sample.frames, 0), (1_100_000_000, ("map", "base"), 0),
                                    (1_100_000_000, sample.frames, 60)):
-            bad = device.TurnHeading(stamp, 1.1, frames, yaw, 0)
+            bad = device.LocoOdometry(stamp, 1.1, frames, yaw, 0, 0, 0)
             self.assertEqual(turn.update(bad, 1.1, False)[1][1]["code"], "ODOM_DISCONTINUITY")
         for i in range(1, 33):
             now = 1 + i / 10
-            frozen_pose = device.TurnHeading(round(now * 1e9), now, sample.frames, 0, 0)
+            frozen_pose = device.LocoOdometry(round(now * 1e9), now, sample.frames, 0, 0, 0, 0)
             demand, ending = turn.update(frozen_pose, now, False)
         self.assertEqual((demand, ending[1]["code"]), (0, "TURN_STALLED"))
         self.assertEqual(turn.update(frozen_pose, now + 1, False)[1][1]["code"], "ODOM_UNAVAILABLE")

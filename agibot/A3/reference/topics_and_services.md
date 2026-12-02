@@ -37,6 +37,22 @@ duration field is accepted for an in-place turn. Its completion follows
 odometry, with a 60 s timeout. Wait for completion before issuing the next
 relative turn. Saved calls using `axis_z` for yaw or the earlier
 `forward`, `lateral` and `angular` inputs continue to work.
+
+For each move the driver reads the firmware's positive and negative lateral speed limits.
+It divides each ramped Y speed in m/s by the magnitude of the limit in that direction
+to encode the lateral fraction in the [A3 Ultra locomotion channel, §7.1.4](https://open.agibot.com/docs/aimdk/a3-ultra/v3_2/dev_guide/07-01-motion_control).
+For example, a request of +0.20 m/s with a firmware maximum of +0.30 m/s yields
+`target_lateral_ratio` +0.667. The card's ±0.30 m/s cap still applies to admission.
+
+A pure lateral move requires fresh leg odometry. At the duration deadline the driver
+ramps to zero and checks the net displacement along the initial body Y axis using
+feedback observed at least 0.30 s after zero demand. To report `completed`, progress
+in the requested direction must reach both 0.01 m and 20% of the integrated ramped
+command. This threshold detects gross motion. Short commands below the odometer's
+verification threshold can return `LATERAL_NO_PROGRESS`. The completion result and
+the driver log include the signed `measured_lateral_m` and `min_progress_m` for that
+action ID. Lost or discontinuous feedback also ends the move with an error.
+
 A move requires a matched ROS velocity subscriber. Losing the last
 match during a stream triggers a zero-frame attempt and a publish error.
 A subscriber count alone cannot confirm movement. Use `stop_move`
@@ -78,8 +94,8 @@ to end a move early. The `mc_mode` card exposes `stand`, `lie_down` and
 
 | Topic | Message | Driver tool | Notes |
 |---|---|---|---|
-| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. Translation accepts forward −0.3..0.6 m/s, lateral ±0.3 m/s and angular ±45 deg/s, further bounded by firmware. In-place turns regulate the angular channel from heading error. |
-| `/legged_odometry_node/legged_odometry` | nav_msgs/Odometry | `loco.move` in-place turns | Tracks relative yaw across ±180°. ACP completion requires a published zero command and fresh odometry within 2° with low yaw rate for 0.3 s. Feedback loss, a stall or a timeout ends the command with an error. |
+| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. Translation accepts forward −0.3..0.6 m/s, lateral ±0.3 m/s and angular ±45 deg/s, further bounded by firmware. Lateral input is encoded as a signed fraction. In-place turns regulate the angular channel from heading error. |
+| `/legged_odometry_node/legged_odometry` | nav_msgs/Odometry | `loco.move` pure lateral moves and in-place turns | Pure lateral moves verify signed displacement after braking. Turns track relative yaw across ±180° and require fresh odometry within 2° with low yaw rate for 0.3 s after zero demand. |
 | `/motion/control/move_waist` | RosMsgWrapper (pb `MoveWaist`) | `waist_control` | waist_pitch/waist_yaw rad, waist_height m |
 | `/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction` | RosMsgWrapper (pb `HFAEmoction`) | `face_play` | e_path/e_id/repeat/priority(440)/is_stop |
 | `/motion/control/arm_joint_command` | sensor_msgs/JointState | `arm_control` (`send`) | 100 Hz ≤30 ms gap, velocity/effort = 0, ≤4 rad/s |
