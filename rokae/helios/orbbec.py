@@ -146,7 +146,7 @@ def depth_reader(sdk):
     return read
 
 
-def capture(uid, stop, publish_frame):
+def capture(uid, stop, publish_frame, publish_fps):
     """Own one SDK depth stream for the lifetime of its capture thread."""
     sdk = SDK(SDK_DIR)
     with ExitStack() as stack:
@@ -165,6 +165,9 @@ def capture(uid, stop, publish_frame):
         stack.callback(sdk.bind("pipeline_stop", None, PTR), pipe)
         wait = sdk.bind("pipeline_wait_for_frameset", PTR, PTR, UINT)
         previous = 0
+        interval = 1 / publish_fps
+        tolerance = 1 / (4 * DEPTH_FPS)
+        next_publish = 0.0
         deadline = time.monotonic() + 6
         while not stop.is_set():
             if time.monotonic() > deadline:
@@ -175,9 +178,14 @@ def capture(uid, stop, publish_frame):
                     continue
                 sdk.own(frames, frame_set, "delete_frame")
                 captured = time.monotonic()
+                if captured + tolerance < next_publish:
+                    continue
                 sample = read(frames, frame_set)
             if sample is None or sample[0] <= previous:
                 continue
             previous, data = sample
+            # Allow frame-arrival jitter, but re-anchor after a stall instead of
+            # sending queued frames in a catch-up burst.
+            next_publish = max(next_publish, captured - tolerance) + interval
             deadline = time.monotonic() + 6
             publish_frame(captured, previous, data, geometry)

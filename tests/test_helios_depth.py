@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from common.camera_info import parse as parse_camera_info
+from rokae.helios import orbbec
 from rokae.helios.depth import DepthSensorCard, _DepthStream, create_depth_card
 from rokae.helios.orbbec import HEIGHT, WIDTH, encode_depth
 
@@ -53,6 +54,40 @@ def test_depth_rejects_invalid_frames(bad_layout):
     scale = 1.0 if bad_layout else float("nan")
     with pytest.raises(ValueError):
         encode_depth(raw, scale)
+
+
+def test_capture_skips_encoding_excess_frames_and_resumes_without_a_burst(monkeypatch):
+    arrivals = iter(enumerate((0, .033, .065, .098, .132, .50, .501, .535, .566), 1))
+    stop = threading.Event()
+    clock = 20.0
+    encoded, published = [], []
+
+    def wait(*_):
+        nonlocal clock
+        sample = next(arrivals, None)
+        if sample is None:
+            stop.set()
+            return None
+        frame, offset = sample
+        clock = 20.0 + offset
+        return frame
+
+    def read(_stack, frame):
+        encoded.append(frame)
+        return frame, b"depth"
+
+    sdk = SimpleNamespace(
+        device=lambda *_: 1, depth_profile=lambda *_: 1,
+        own=lambda _stack, handle, _release: handle,
+        bind=lambda name, *_: wait if name == "pipeline_wait_for_frameset" else lambda *_: 1,
+    )
+    monkeypatch.setattr(orbbec, "SDK", lambda _: sdk)
+    monkeypatch.setattr(orbbec, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(orbbec, "get_intrinsic", lambda *_: None)
+    monkeypatch.setattr(orbbec, "depth_reader", lambda _: read)
+    orbbec.capture("gmsl2-0", stop, lambda _captured, stamp, *_: published.append(stamp), 15)
+
+    assert encoded == published == [1, 3, 5, 6, 9]
 
 
 def test_depth_saves_configuration_and_reports_missing_camera_link_on_start():
@@ -104,7 +139,7 @@ def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch, dep
     head, chest = card.streams["head"], card.streams["chest"]
     assert (head.uid, chest.uid) == ("gmsl2-0", "gmsl2-2")
 
-    monkeypatch.setattr("rokae.helios.depth.capture", lambda _uid, stop, _publish: stop.wait())
+    monkeypatch.setattr("rokae.helios.depth.capture", lambda _uid, stop, _publish, _fps: stop.wait())
     definition = card.get_tool()
     assert definition["name"] == "camera_depth" and definition["type"] == "sensor"
     assert definition["multiInstance"]
@@ -164,6 +199,7 @@ def test_depth_card_publishes_independent_head_and_chest_frames(monkeypatch, dep
         assert info["camera_info"][0]["id"] == stream.camera_id
         assert info["camera_info"][0]["K"][0] == focal
         assert info["state"] == "online"
+        assert info["fps"] == 15
 
     assert card.dispatch("stop", chest_args) == {"state": "idle"}
     chest.join()
@@ -187,14 +223,19 @@ def test_depth_stop_releases_the_capture_worker_and_publisher(monkeypatch, depth
     ros2, _, active_nodes, destroyed = depth_ros
     started, released = threading.Event(), threading.Event()
 
-    def capture(uid, stop, _publish):
+    def capture(uid, stop, _publish, fps):
         assert uid == "gmsl2-0"
+        assert fps == 12
         started.set()
         if stop.wait(timeout=2):
             released.set()
 
     monkeypatch.setattr("rokae.helios.depth.capture", capture)
-    stream = _DepthStream(ros2, "/t", "frame", "gmsl2-0", "camera")
+    card = create_depth_card({
+        "depth_cameras": {"head": "gmsl2-0", "chest": "gmsl2-2"},
+        "depth_publish_fps": 12,
+    }, ros2, "test")
+    stream = card.streams["head"]
     stream.start()
     try:
         assert started.wait(timeout=1)

@@ -13,16 +13,18 @@ from .orbbec import DEPTH_FORMAT, DEPTH_FPS, HEIGHT, WIDTH, capture
 
 DEPTH_HINT = "image/depth-zlib"
 DEPTH_MAX_FRAME_AGE = .2
+DEFAULT_DEPTH_PUBLISH_FPS = 15
 
 
 class _DepthStream:
     """One capture worker and its latest sample."""
 
-    def __init__(self, ros2, topic, frame_id, uid, camera_id):
+    def __init__(self, ros2, topic, frame_id, uid, camera_id, publish_fps):
         self.uid = uid
         self.ros2, self.frame_id = ros2, frame_id
         self.topic = {"topic": topic, "format": DEPTH_HINT}
         self.camera_id = camera_id
+        self.publish_fps = publish_fps
         self.node = self.publisher = self.message_type = None
         self.lock = threading.RLock()
         self.thread = None
@@ -50,7 +52,7 @@ class _DepthStream:
                     "device_stamp_us": self.device_stamp if state == "online" else None,
                     "timestamp_ms": int(time.time() * 1000),
                     "error": self.error if active else None, "topic_out": [self.topic],
-                    "width": WIDTH, "height": HEIGHT, "fps": DEPTH_FPS, "unit": "mm"}
+                    "width": WIDTH, "height": HEIGHT, "fps": self.publish_fps, "unit": "mm"}
 
     def start(self):
         if not self.uid:
@@ -131,7 +133,7 @@ class _DepthStream:
     def _capture_loop(self):
         while not self.stop_capture.is_set():
             try:
-                capture(self.uid, self.stop_capture, self.publish_frame)
+                capture(self.uid, self.stop_capture, self.publish_frame, self.publish_fps)
             except (OSError, RuntimeError, ValueError) as exc:
                 # OSError includes capture timeouts, so a stalled camera also retries.
                 with self.lock:
@@ -160,8 +162,8 @@ class DepthSensorCard:
     CHEST_TOPIC_PATH = "camera/chest/depth/visual_depth"
     DESCRIPTION = (
         "Helios native depth camera. Each instance selects the head or chest camera. "
-        f"Captures on demand at {WIDTH}x{HEIGHT}, {DEPTH_FPS} fps and publishes zlib-compressed "
-        "millimetre depth; 0 means no valid measurement."
+        f"Captures on demand at {WIDTH}x{HEIGHT} and publishes zlib-compressed millimetre depth "
+        f"at {DEFAULT_DEPTH_PUBLISH_FPS} fps by default. Zero means no valid measurement."
     )
 
     def __init__(self, head, chest):
@@ -255,6 +257,9 @@ class DepthSensorCard:
 
 
 def create_depth_card(config, ros2, namespace):
+    fps = config.get("depth_publish_fps", DEFAULT_DEPTH_PUBLISH_FPS)
+    if type(fps) is not int or not 1 <= fps <= DEPTH_FPS:
+        raise ValueError(f"depth_publish_fps must be an integer from 1 to {DEPTH_FPS}")
     cameras = config.get("depth_cameras")
     head, chest = (cameras.get(side) if isinstance(cameras, dict) else None
                    for side in ("head", "chest"))
@@ -265,11 +270,11 @@ def create_depth_card(config, ros2, namespace):
         _DepthStream(
             ros2, f"/{namespace}/{DepthSensorCard.HEAD_TOPIC_PATH}",
             "helios_gemini_depth_optical_frame",
-            head, "rokae/helios-2.1/gemini335lg-depth",
+            head, "rokae/helios-2.1/gemini335lg-depth", fps,
         ),
         _DepthStream(
             ros2, f"/{namespace}/{DepthSensorCard.CHEST_TOPIC_PATH}",
             "helios_gemini_chest_depth_optical_frame",
-            chest, "rokae/helios-2.1/gemini335lg-chest-depth",
+            chest, "rokae/helios-2.1/gemini335lg-chest-depth", fps,
         ),
     )
