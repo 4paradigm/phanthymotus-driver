@@ -10,7 +10,6 @@ import subprocess
 import tempfile
 import threading
 import time
-import wave
 from array import array
 from collections import deque
 from datetime import datetime
@@ -283,74 +282,13 @@ def make_input_node(video_topic, audio_topic, buffer, context=None):
     return node
 
 
-def collect(buffer, directory, duration_s, cancel):
-    """Spool JPEGs/PCM on a worker; all memory/disk use is bounded."""
-    frames = []
-    pre_audio = deque(maxlen=64)
-    origin = origin_mono = timeline = None
-    last_audio_received = None
-    last_video_mono = time.monotonic()
-    deadline = last_video_mono + 5.0
-    total_bytes = 0
-    with wave.open(str(directory / "audio.wav"), "wb") as wav:
-        wav.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
-        while True:
-            if cancel.is_set():
-                raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
-            now = time.monotonic()
-            if now >= deadline:
-                break
-            if timeline is not None:
-                since = last_audio_received if last_audio_received is not None else origin_mono
-                idle_s = now - since
-                budget_s = MAX_GAP_S + 0.1 + timeline.pending_duration_s
-                if idle_s > budget_s:
-                    code = "AUDIO_INTERRUPTED" if last_audio_received is not None else "AUDIO_UNAVAILABLE"
-                    raise RecordingError(code, "No fresh microphone PCM during recording "
-                                         "(input idle %.3fs, budget %.3fs, buffered %.3fs)" %
-                                         (idle_s, budget_s, timeline.pending_duration_s))
-            if frames and now - last_video_mono > 3.0:
-                raise RecordingError("VIDEO_INTERRUPTED", "No camera frame received for 3 seconds")
-            item = buffer.get(min(0.05, deadline - now))
-            if item is None:
-                continue
-            kind, stamp_ns, data, received, age = item
-            if kind == "audio":
-                last_audio_received = received
-            if origin is None:
-                if kind == "audio":
-                    pre_audio.append((stamp_ns, data))
-                    continue
-                origin = stamp_ns
-                origin_mono = received - age
-                deadline = origin_mono + duration_s
-                timeline = AudioBurstAssembler(AudioTimeline(wav, origin, duration_s))
-                for stamp, pcm in pre_audio:
-                    timeline.add(stamp, pcm)
-                pre_audio.clear()
-            relative = (stamp_ns - origin) / 1e9
-            if abs(relative - (received - origin_mono)) > 0.5:
-                raise RecordingError("INVALID_MEDIA_TIMESTAMP", "Media clock jumped or delivery exceeded 500 ms")
-            if kind == "audio":
-                timeline.add(stamp_ns, data)
-                continue
-            if relative < 0 or relative >= duration_s - 0.001:
-                continue
-            if frames and relative <= frames[-1][0]:
-                raise RecordingError("INVALID_MEDIA_TIMESTAMP", "Video timestamps moved backwards or repeated")
-            total_bytes += len(data)
-            if total_bytes > MAX_SPOOL_BYTES or len(frames) >= 1000:
-                raise RecordingError("RECORD_SPOOL_LIMIT", "Recording temporary storage limit exceeded")
-            name = "%06d.jpg" % len(frames)
-            (directory / name).write_bytes(data)
-            frames.append((relative, name))
-            last_video_mono = received
-        if not frames:
-            raise RecordingError("VIDEO_UNAVAILABLE", "No timestamped RGB frame arrived within 5 seconds")
-        if time.monotonic() - last_video_mono > 3.0:
-            raise RecordingError("VIDEO_INTERRUPTED", "Camera stopped before recording ended")
-        audio_info = timeline.finish()
-    return frames, audio_info
+def _load_collect():
+    """Import the collection loop from its own module (package or flat)."""
+    try:
+        from .media_collect import collect
+    except ImportError:
+        from media_collect import collect
+    return collect
 
 
 def record_av(plugin, active):
@@ -367,7 +305,8 @@ def record_av(plugin, active):
                 node = make_input_node(plugin._camera_topic, plugin._audio_topic, buffer,
                                        context=getattr(plugin._executor, "context", None))
                 plugin._executor.add_node(node)
-                frames, audio_info = collect(buffer, tmp, active["duration_s"], active["cancel_event"])
+                result = _load_collect()(buffer, tmp, active["duration_s"], active["cancel_event"])
+                frames, audio_info = result.frames, result.audio_info
             finally:
                 buffer.close()
                 if node is not None:
