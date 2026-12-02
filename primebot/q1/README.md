@@ -47,3 +47,11 @@ timeout 5 ros2 topic echo /aima/hal/bms/state --once
 启元官方快速入门给出开发者模式、Ubuntu 22.04 / Humble 环境、网线直连和 BMS 读取步骤。电池消息字段与状态位可查接口手册。[SDK 快速入门与集成指南](https://github.com/PrimebotTech/primebot-q1-sdk/blob/main/docs/zh/SDK快速入门与集成指南.md) · [接口说明](https://raw.githubusercontent.com/PrimebotTech/primebot-q1-sdk/main/docs/zh/接口说明.md)
 
 本地集成测试及真机验证范围见[验证记录](验证记录.md)。
+
+### sound_direction 真机验证
+
+启动 sound_direction 后，在机身左侧持续发声时调用 mark_left，再从右侧调用 mark_right。
+两个参考值保存在当前进程内，重启后需重做。卡片独立读取 PulseAudio 原始帧，使用麦克风通道
+3–8 估计相对延迟；请在与标定不同的位置和距离交替测试左右各十次，并记录误判与 unknown。
+输出 /primebot_q1/sound_side 为 JSON，side 取 left、right、unknown，timestamp_ms 为发布时间。
+此实验卡只输出粗分侧，不能作为 ASR 的角度输入。服务停止或时间戳超过一秒时丢弃旧结果。

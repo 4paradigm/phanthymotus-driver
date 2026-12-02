@@ -70,20 +70,8 @@ class PcmConverter:
             yield struct.pack(f"<{OUTPUT_SAMPLES}h", *output)
 
 
-class MicCard:
-    def __init__(self, config, namespace, ros):
-        from audio_msgs.msg import AudioChunk
-        from rclpy.node import Node
-        from rclpy.qos import qos_profile_sensor_data
-
-        self.message_type = AudioChunk
-        self.topic = f"/{namespace}/mic/audio"
-        self.output = [{"topic": self.topic, "format": AUDIO_FORMAT}]
-        self.node = Node("primebot_q1_mic", context=ros.ctx_core)
-        self.publisher = self.node.create_publisher(AudioChunk, self.topic, qos_profile_sensor_data)
-        ros.executor_core.add_node(self.node)
-
-        self.channels = config.get("channels", (5, 6))
+class PulseCapture:
+    def __init__(self, config):
         self.source = os.environ.get("Q1_MIC_SOURCE") or config.get("source", PULSE_SOURCE)
         self.server = os.environ.get("PULSE_SERVER") or PULSE_SERVER
         self.lifecycle = Lock()
@@ -94,15 +82,6 @@ class MicCard:
         self.last_frame = None
         self.error = None
 
-    def get_tool(self):
-        from common.vendor_runtime import action_schema, tool
-
-        return tool(
-            "mic", "sensor", "启元 Q1 内置麦克风。向语音识别卡输出 16 kHz 单声道 PCM 音频。",
-            action_schema({"info": ([], "查看麦克风状态与输出话题")}, {}),
-            topic_out=self.output,
-        )
-
     def start(self):
         with self.lifecycle:
             if self.worker and self.worker.is_alive():
@@ -112,7 +91,7 @@ class MicCard:
                 self.state = "waiting"
                 self.last_frame = None
                 self.error = None
-            self.worker = Thread(target=self._capture, name="q1-mic-capture", daemon=True)
+            self.worker = Thread(target=self._capture, name=self.topic, daemon=True)
             self.worker.start()
 
     def stop(self):
@@ -129,7 +108,7 @@ class MicCard:
             self.start()
         elif action == "stop":
             self.stop()
-        elif action not in ("info", "mic"):
+        elif action not in ("info", self.topic.split("/")[2]):
             return None
         with self.status_lock:
             result = {"state": self.state, "topic_out": self.output}
@@ -142,7 +121,7 @@ class MicCard:
     def _capture(self):
         process = None
         try:
-            converter = PcmConverter(self.channels)
+            converter = self._converter()
             # Keep the vendor channel order rather than letting PulseAudio remix it.
             command = [
                 "parec", "--raw", "--format=s16le", f"--rate={SOURCE_RATE}",
@@ -185,6 +164,35 @@ class MicCard:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+
+
+
+class MicCard(PulseCapture):
+    def __init__(self, config, namespace, ros):
+        from audio_msgs.msg import AudioChunk
+        from rclpy.node import Node
+        from rclpy.qos import qos_profile_sensor_data
+
+        super().__init__(config)
+        self.channels = config.get("channels", (5, 6))
+        self.message_type = AudioChunk
+        self.topic = f"/{namespace}/mic/audio"
+        self.output = [{"topic": self.topic, "format": AUDIO_FORMAT}]
+        self.node = Node("primebot_q1_mic", context=ros.ctx_core)
+        self.publisher = self.node.create_publisher(AudioChunk, self.topic, qos_profile_sensor_data)
+        ros.executor_core.add_node(self.node)
+
+    def _converter(self):
+        return PcmConverter(self.channels)
+
+    def get_tool(self):
+        from common.vendor_runtime import action_schema, tool
+
+        return tool(
+            "mic", "sensor", "启元 Q1 内置麦克风。向语音识别卡输出 16 kHz 单声道 PCM 音频。",
+            action_schema({"info": ([], "查看麦克风状态与输出话题")}, {}),
+            topic_out=self.output,
+        )
 
     def _publish(self, frame):
         message = self.message_type()

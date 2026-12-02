@@ -4,6 +4,7 @@ from asr import AsrCard
 from battery import BatteryCard
 from imu import ImuCard
 from mic import MicCard
+from direction import DirectionCard
 
 
 def build_plugins(config, namespace, ros):
@@ -12,6 +13,7 @@ def build_plugins(config, namespace, ros):
         BatteryCard(namespace, ros, robot_domain),
         ImuCard(namespace, ros, robot_domain),
         MicCard(config.get("mic", {}), namespace, ros),
+        DirectionCard(config.get("mic", {}), namespace, ros),
         AsrCard(namespace, ros, robot_domain),
     ]
 
