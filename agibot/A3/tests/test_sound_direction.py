@@ -630,3 +630,84 @@ def test_worker_is_put_in_its_own_process_group_on_posix():
     # The group is what lets stop() take `arecord` down with the worker.
     assert direction_card._spawn_kwargs(posix=True) == {"start_new_session": True}
     assert direction_card._spawn_kwargs(posix=False) == {}
+
+
+# ---- start() handshake ------------------------------------------------
+#
+# The review asked for the launch handshake to be covered without hardware: the
+# helper lifecycle functions were tested, the path that actually spawns the
+# worker and waits for its READY line was not.
+
+
+class _FakeWorker:
+    """A Popen stand-in whose stdout is a fixed list of byte lines."""
+
+    def __init__(self, lines=(), exit_code=None):
+        self.stdout = iter(lines)
+        self._exit_code = exit_code
+        self.terminated = False
+        self.killed = False
+
+    def poll(self):
+        return self._exit_code
+
+    def wait(self, timeout=None):
+        return self._exit_code or 0
+
+    def terminate(self):
+        self.terminated = True
+        if self._exit_code is None:
+            self._exit_code = 0
+
+    def kill(self):
+        self.killed = True
+        self._exit_code = -9
+
+
+def test_start_returns_true_after_the_worker_announces_ready(calibrated, monkeypatch):
+    monkeypatch.setattr(direction_card.subprocess, "Popen",
+                        lambda argv, **kwargs: _FakeWorker([b"__A3_DIRECTION_READY__\n"]))
+    plugin = _plugin()
+
+    assert plugin.start() is True
+    assert plugin._proc is not None
+
+
+def test_start_returns_false_when_the_worker_dies_before_ready(calibrated, monkeypatch):
+    # The worker exits without ever printing READY: no stream, so the card must
+    # not report itself as running.
+    monkeypatch.setattr(direction_card.subprocess, "Popen",
+                        lambda argv, **kwargs: _FakeWorker([b"boom\n"], exit_code=1))
+    plugin = _plugin()
+
+    assert plugin.start() is False
+    assert plugin._proc is None
+
+
+def test_start_returns_false_when_the_worker_never_announces_ready(calibrated, monkeypatch):
+    # Still alive but its output ended without a READY line: the card must tear
+    # the worker down rather than leave a half-started sensor behind.
+    worker = _FakeWorker([])
+    monkeypatch.setattr(direction_card.subprocess, "Popen", lambda argv, **kwargs: worker)
+    plugin = _plugin()
+
+    assert plugin.start() is False
+    assert plugin._proc is None
+    assert worker.terminated or worker.killed
+
+
+def test_start_never_puts_the_password_on_the_command_line(calibrated, monkeypatch):
+    # `ps` inside the container would show argv to anyone with exec rights.
+    captured = {}
+
+    def fake_popen(argv, **kwargs):
+        captured["argv"] = argv
+        captured["env"] = kwargs.get("env") or {}
+        return _FakeWorker([b"__A3_DIRECTION_READY__\n"])
+
+    monkeypatch.setattr(direction_card.subprocess, "Popen", fake_popen)
+    plugin = _plugin(password="hunter2")
+    assert plugin.start() is True
+
+    assert "hunter2" not in " ".join(captured["argv"])
+    assert captured["env"][direction_card._PASSWORD_ENV] == "hunter2"

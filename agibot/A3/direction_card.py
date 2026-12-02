@@ -92,6 +92,9 @@ WINDOW_FRAMES = 1024
 WINDOW_SAMPLES = CHANNELS * 1024
 NO_EVENT_SECONDS = 1.0
 _READY_LINE = "__A3_DIRECTION_READY__"
+# The worker receives the HDU password through the environment, never argv:
+# `ps` inside the container would otherwise show it.
+_PASSWORD_ENV = "A3_SOUND_DIRECTION_SSH_PASSWORD"
 _LEGACY_KEYS = ("onset_level", "onset_ratio", "burst_level", "burst_ratio",
                 "update_interval_ms")
 # SIGKILL does not exist on Windows, where a test host imports this module.
@@ -344,7 +347,7 @@ def _exit_on_signal(signum, _frame):
 
 
 def _direction_subprocess(namespace: str, host: str = DEFAULT_SSH_HOST,
-                          user: str = DEFAULT_SSH_USER, password: str = "",
+                          user: str = DEFAULT_SSH_USER, password: str | None = None,
                           device: str = DEFAULT_DEVICE) -> int:
     """Own the SSH capture and emit one JSON estimate per line on stdout.
 
@@ -353,6 +356,9 @@ def _direction_subprocess(namespace: str, host: str = DEFAULT_SSH_HOST,
     """
     from common import logsafe
     logsafe.install(check_fd=False)
+
+    # Preferred over argv: `ps` inside the container must not show the password.
+    password = password or os.environ.get(_PASSWORD_ENV, "")
 
     parameters = load_parameters()
     gate = SoundActivityGate(**SENSITIVITY_GATE_PARAMS[parameters["sensitivity"]])
@@ -583,8 +589,9 @@ class SoundDirectionPlugin:
                  "from common import logsafe; logsafe.install(check_fd=False); "
                  "from direction_card import _direction_subprocess; "
                  f"_direction_subprocess({self._namespace!r}, {self._host!r}, "
-                 f"{self._user!r}, {self._password!r}, {self._device!r})"],
+                 f"{self._user!r}, None, {self._device!r})"],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                env={**os.environ, _PASSWORD_ENV: self._password},
                 **_spawn_kwargs())
             self._proc = proc
             ready_event = threading.Event()
