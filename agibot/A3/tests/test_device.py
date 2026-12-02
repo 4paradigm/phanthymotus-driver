@@ -729,9 +729,11 @@ class StartStopLifecycleTests(unittest.TestCase):
 
         spatial_map = find_plugin(plugins, "spatial_map")
         result = spatial_map.dispatch("start", {"_tool_name": "spatial_map"})
-        self.assertEqual(result["state"], "running")
+        self.assertEqual(result["state"], "ready")
+        self.assertEqual(spatial_map.dispatch("info", {})["state"], "ready")
         self.assertEqual(transport.calls, [], "card start must not issue any RPC")
-        spatial_map.stop()
+        self.assertEqual(spatial_map.dispatch("stop", {}), {"state": "idle"})
+        self.assertEqual(spatial_map.dispatch("info", {})["state"], "idle")
 
     def test_camera_activation_is_demand_driven_and_clears_stale_streams(self):
         from agibot.A3 import device

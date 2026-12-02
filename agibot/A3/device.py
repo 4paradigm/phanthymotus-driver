@@ -5559,16 +5559,15 @@ class SpatialMapPlugin:
         # dragging the card off stops the periodic Get2DWholeMap pulls, dragging
         # it back on restarts them.
         if action == "start":
-            if not self._running:
-                self.start()
-            return {"state": "running" if self._running else "idle"}
+            self.start()
+            return {"state": "ready"}
         if action == "stop":
             self.stop()
-            return {"state": "running" if self._running else "idle"}
+            return {"state": "idle"}
         if action == "info":
             # Agent Core 用 info 推断可订阅主题：与静态 topic_out 声明一致。
             with self._view_lock:
-                return {"state": "running" if self._running else "idle",
+                return {"state": "ready" if self._running else "idle",
                         "topic_out": [{"topic": self.topic, "format": "sensor/mapping"}],
                         "topic": self.topic, "map_id": None, "last_error": self._last_error,
                         **self._last_frame, "head_recording_enabled": self._recording_map is not None}
@@ -5576,7 +5575,7 @@ class SpatialMapPlugin:
             return self._cloud_action(action, args)
         if action in ("refresh", "clear_trajectory"):
             result = self._refresh_map(clear_trajectory=action == "clear_trajectory")
-            return {"state": "running" if self._running else "idle", "topic": self.topic, **result}
+            return {"state": "ready" if self._running else "idle", "topic": self.topic, **result}
         raise ValueError(f"spatial_map: unknown action {action!r}")
 
 
