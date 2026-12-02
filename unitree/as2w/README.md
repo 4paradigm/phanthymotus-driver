@@ -251,8 +251,9 @@ command.
 
 `battery` retains its MCP tool, `data/json` topic `/<namespace>/state/battery`,
 and original SOC, current (mA), cycle and temperature fields. With state and
-`plugins.battery_power.enabled` enabled, monitoring starts with the Driver;
-logical start/stop preserves statistics. Bundle shutdown releases the shared node.
+`plugins.battery_power.enabled` enabled, monitoring follows the original shared
+state node lifecycle. Stopping that node stops battery collection. Recreating it
+resets energy and the observation window, and runtime estimation warms up again.
 The same JSON adds voltage V, BMS SOH %, discharge/average power W, actual valid
 `average_power_duration_s`, configured `average_power_window_s`, discharged Wh,
 remaining runtime minutes, freshness/status, and the source receive timestamp.
@@ -260,7 +261,7 @@ Each BMS callback integrates once using monotonic receive times; cached legacy
 and power values share a frame. Expiry invalidates power without inventing samples.
 Trapezoidal, time-weighted statistics use a 300 s window, require 180 valid seconds
 and 90% coverage for runtime, and reset after charging, invalid/stale data or gaps.
-Energy persists for this Driver process. Runtime = capacity Wh × SOC / 100 / mean W
+Energy covers the current state-node instance. Runtime = capacity Wh × SOC / 100 / mean W
 × 60; default capacity is 648 Wh (15000 mAh), with no SOH scaling. This is the
 nominal capacity [specified by Unitree](https://www.unitree.com/As2-W/),
 not measured usable capacity. Null capacity

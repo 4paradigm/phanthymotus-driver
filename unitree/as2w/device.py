@@ -6,7 +6,6 @@ import struct
 import threading
 import time
 from uuid import uuid4
-from contextlib import nullcontext
 
 try:
     from battery_power import BatteryPower
@@ -208,12 +207,10 @@ def _acp_notify(action_id, status, result, tool="loco"):
 
 class _StateNode:
     _ODOM_INTERVAL = 0.1
-    _CLOSE_WAIT_S = 1.0
 
-    def __init__(self, namespace, executor, battery_power=None):
+    def __init__(self, namespace, executor, battery_power_config=None):
         from rclpy.node import Node
         self.node = Node("as2w_state")
-        self._executor = executor
         self.imu = self.node.create_publisher(String, f"/{namespace}/state/imu", _LOW_LAT_QOS or 1)
         self.joints = self.node.create_publisher(String, f"/{namespace}/state/joints", _LOW_LAT_QOS or 1)
         self.joint_state = self.node.create_publisher(String, f"/{namespace}/state/joint_state", _LOW_LAT_QOS or 1)
@@ -241,7 +238,12 @@ class _StateNode:
         self._latest_lock = threading.Lock()
         self._latest_low = None
         self._latest_bms = None
-        self._power = battery_power
+        self._power = None
+        if isinstance(battery_power_config, dict) and battery_power_config.get("enabled", True):
+            try:
+                self._power = BatteryPower(battery_power_config)
+            except (TypeError, ValueError, OverflowError):
+                _LOG.warning("Invalid battery power configuration; extension disabled")
         self._power_data = {}
         self._power_errors = 0
         self._latest_sport = None
@@ -258,11 +260,8 @@ class _StateNode:
         self._remote_enabled = True
         self._remote_last_publish_mono = 0.0
         self._stop_event = threading.Event()
-        self._close_lock = threading.Lock()
-        self._close_requested = False
-        self._cleanup_started = False
         self._publisher_thread = threading.Thread(
-            target=self._run_publisher, daemon=True, name="as2w-state-publish")
+            target=self._publish_loop, daemon=True, name="as2w-state-publish")
         # queueLen=1 in the bundled SDK rejects new samples when full; it is
         # not a latest-value queue. LowState is high-rate, so consume it
         # directly and let the callback replace the cached pointer.
@@ -273,52 +272,17 @@ class _StateNode:
         self._publisher_thread.start()
 
     def close(self):
-        with self._close_lock:
-            if self._close_requested:
-                return
-            self._close_requested = True
-            self._stop_event.set()
-        worker = self._publisher_thread
-        if worker is threading.current_thread():
-            return  # The worker's finally owns cleanup; never join ourselves.
-        if worker.is_alive():
-            worker.join(timeout=self._CLOSE_WAIT_S)
-        if not worker.is_alive():
-            self._finish_close()
-        # On timeout keep DDS/ROS resources alive. No reaper thread or repeated
-        # wait is needed: the existing worker cleans up after its last publish.
-
-    def _run_publisher(self):
-        try:
-            self._publish_loop()
-        except Exception:
-            _LOG.exception("AS2-W state publisher exited unexpectedly")
-        finally:
-            self._stop_event.set()
-            self._finish_close()
-
-    def _finish_close(self):
-        # Called after the publishing phase, either by its owning worker or by
-        # close() after the worker has exited. Nothing publishes after cleanup.
-        with self._close_lock:
-            if self._cleanup_started:
-                return
-            self._cleanup_started = True
         for subscriber in (self._low, self._bms, self._sport):
             try:
                 subscriber.Close()
             except Exception:
-                _LOG.exception("AS2-W state subscriber close failed")
-        remove_node = getattr(self._executor, 'remove_node', None)
-        if remove_node is not None:
-            try:
-                remove_node(self.node)
-            except Exception:
-                _LOG.exception("AS2-W state executor removal failed")
-        try:
-            self.node.destroy_node()
-        except Exception:
-            _LOG.exception("AS2-W state node destruction failed")
+                pass
+        self._stop_event.set()
+        publisher_thread = getattr(self, "_publisher_thread", None)
+        if publisher_thread is not None:
+            publisher_thread.join(timeout=1.0)
+        self.node.destroy_node()
+
 
     def _publish(self, publisher, value):
         message = String()
@@ -385,9 +349,12 @@ class _StateNode:
                     self._power.update(bms, self._bms_generation, now, int(time.time() * 1000))
                 self._power_data = self._power.snapshot(now)
             except Exception:
-                self._power.reset()
                 self._power_data = {}
                 self._power_errors += 1
+                try:
+                    self._power.reset()
+                except Exception:
+                    self._power = None
 
     def _on_low(self, msg):
         latest_lock = getattr(self, "_latest_lock", None)
@@ -638,23 +605,16 @@ class StatePlugin:
     PREFIX = "state"
     ODOM_AXES = ("vx", "vy", "wz")
     def __init__(self, config, namespace, executor, battery_power_config=None):
-        self._lifecycle_lock = threading.RLock()
-        self._shutdown = False
-        self._power = None
-        if isinstance(battery_power_config, dict) and battery_power_config.get("enabled", True):
-            try:
-                self._power = BatteryPower(battery_power_config)
-            except (TypeError, ValueError, OverflowError):
-                _LOG.warning("Invalid battery power configuration; extension disabled")
         self._namespace = namespace
         self._executor = executor
-        self._state = (_StateNode(namespace, executor, self._power) if self._power is not None
-                       else _StateNode(namespace, executor))
+        self._battery_power_config = battery_power_config
+        self._state = (_StateNode(namespace, executor, battery_power_config)
+                       if battery_power_config is not None else _StateNode(namespace, executor))
     def get_tools(self):
         specs = (("imu", "state/imu", "data/json", "As2W IMU state"),
                  ("joints", "state/joints", "sensor/skeleton", "As2W 12-joint leg skeleton for model animation"),
                  ("joint_state", "state/joint_state", "data/json", "As2W raw motor position, velocity, torque, and temperature"),
-                 ("battery", "state/battery", "data/json", "As2W BMS state, power and runtime; current_ma is mA. Monitoring continues across logical start/stop."),
+                 ("battery", "state/battery", "data/json", "As2W BMS state, power and runtime; current_ma is mA. Statistics reset when the shared state node is recreated."),
                  ("loco_state", "loco/state", "data/json", "As2W high-level locomotion state"),
                  ("remote_controller", "state/remote_controller", "data/json",
                   "Read-only Unitree remote buttons and joystick state"))
@@ -706,45 +666,19 @@ class StatePlugin:
                 pass
         return result
     def start(self):
-        with getattr(self, '_lifecycle_lock', nullcontext()):
-            if getattr(self, '_shutdown', False):
-                return
-            state = self._state
-            stopped = getattr(state, '_stop_event', None)
-            if state is None or (stopped is not None and stopped.is_set()):
-                power = getattr(self, '_power', None)
-                if power is not None:
-                    if state is not None:
-                        with state._latest_lock:
-                            state._power = None  # Late callbacks cannot enter the new epoch.
-                    power.reset()
-                self._state = (_StateNode(self._namespace, self._executor, power)
-                               if power is not None else _StateNode(self._namespace, self._executor))
+        # Follow the original shared Battery lifecycle; a new node owns new statistics.
+        if self._state is None:
+            config = getattr(self, '_battery_power_config', None)
+            self._state = (_StateNode(self._namespace, self._executor, config)
+                           if config is not None else _StateNode(self._namespace, self._executor))
 
     def stop(self):
-        with getattr(self, '_lifecycle_lock', nullcontext()):
-            if getattr(self, '_power', None) is not None and not getattr(self, '_shutdown', False):
-                # Core may stop any card in this shared plugin. Keep the node
-                # alive for the always-on Battery stream.
-                # Each card's dispatch owns its logical state independently.
-                return
-            if self._state is not None:
-                self._state.close()
-                self._state = None
-
-    def shutdown(self):
-        with self._lifecycle_lock:
-            self._shutdown = True
-            self.stop()
+        if self._state is not None:
+            self._state.close()
+            self._state = None
 
     def dispatch(self, action, args):
-        with getattr(self, '_lifecycle_lock', nullcontext()):
-            return self._dispatch(action, args)
-
-    def _dispatch(self, action, args):
         name = args.get("_tool_name")
-        if action == 'start' and getattr(self, '_shutdown', False):
-            return {"state": "idle", "error": "driver shutdown"}
         if name == "remote_controller":
             if action == "start":
                 if self._state is None:
@@ -789,20 +723,23 @@ class StatePlugin:
                 path, fmt = paths[name]
                 if name == "loco_state":
                     return self._loco_state_info()
-                if name == "battery" and self._state is not None and getattr(self, '_power', None) is not None:
-                    with self._state._latest_lock:
-                        data = self._state._power_data
-                        fresh = (self._power.received is not None
-                                 and 0 <= time.monotonic() - self._power.received <= self._power.config.stale_s
+                state = self._state
+                if name == "battery" and state is not None and (
+                        state._power is not None or state._power_errors):
+                    with state._latest_lock:
+                        data = state._power_data
+                        power = state._power
+                        fresh = (power is not None and power.received is not None
+                                 and 0 <= time.monotonic() - power.received <= power.config.stale_s
                                  and data.get("fresh", False))
-                        return {"state": "running", "always_on": True,
+                        return {"state": "running",
                                 "topic_out": [{"topic": f"/{self._namespace}/{path}", "format": fmt}],
                                 "diagnostics": {"fresh": fresh,
                                                 "average_power_w": data.get("average_power_w") if fresh else None,
                                                 "valid_seconds": data.get("average_power_duration_s", 0) if fresh else 0,
-                                                "timestamp_ms": self._power.timestamp_ms,
-                                                "processing_error_count": self._state._power_errors,
-                                                "skipped_intervals": self._power.skipped_intervals}}
+                                                "timestamp_ms": power.timestamp_ms if power is not None else None,
+                                                "processing_error_count": state._power_errors,
+                                                "skipped_intervals": power.skipped_intervals if power is not None else 0}}
                 return {"state": "running", "topic_out": [{"topic": f"/{self._namespace}/{path}", "format": fmt}]}
             return {"state": "running"}
         if action in ("imu", "joints", "joint_state", "battery", "loco_state", "remote_controller"):
