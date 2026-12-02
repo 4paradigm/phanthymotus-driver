@@ -249,6 +249,9 @@ def test_mp4_is_published_only_after_a_successful_encode(tmp_path, monkeypatch):
     while "cmd" not in started and time.monotonic() < deadline:
         time.sleep(0.01)
     assert "cmd" in started, "encoder never started"
+    # ffmpeg picks the muxer from the extension; the hidden temp must stay .mp4.
+    assert Path(started["cmd"][-1]).suffix == ".mp4"
+    assert Path(started["cmd"][-1]).name.startswith(".")
     videos = tmp_path / "videos"
     visible = [p.name for p in videos.iterdir() if not p.name.startswith(".")]
     assert visible == []  # nothing published while ffmpeg is still running
@@ -257,7 +260,7 @@ def test_mp4_is_published_only_after_a_successful_encode(tmp_path, monkeypatch):
     assert result["ok"] is True
     published = Path(result["file_path"])
     assert published.exists() and published.name.startswith("video_")
-    assert not any(p.name.endswith(".tmp") for p in videos.iterdir())
+    assert not any(p.name.startswith(".") for p in videos.iterdir())
 
 
 def test_record_av_subscribes_in_the_core_domain(tmp_path, monkeypatch):

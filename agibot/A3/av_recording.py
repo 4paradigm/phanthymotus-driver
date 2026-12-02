@@ -324,7 +324,9 @@ def record_av(plugin, active):
             path = directory / ("video_%s.mp4" % stamp)
             # Encode into a hidden temp file: a half-written MP4 must never be
             # visible to list/delete, and only a finished file gets published.
-            temp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+            # The name keeps the .mp4 suffix so ffmpeg can pick its muxer; the
+            # leading dot keeps list/delete from touching it.
+            temp = path.with_name(f".{path.stem}.{uuid4().hex}.mp4")
             with temp.open("xb"):
                 pass
             with tempfile.TemporaryFile() as errors:

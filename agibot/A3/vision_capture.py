@@ -214,5 +214,5 @@ def import_av_recording():
         return None
 
 
-def make_vision_capture(nodes, plugin_config):
-    return VisionCapturePlugin(nodes, plugin_config)
+def make_vision_capture(nodes, plugin_config, executor=None):
+    return VisionCapturePlugin(nodes, plugin_config, executor=executor)

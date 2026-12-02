@@ -306,7 +306,7 @@ def test_delete_refuses_anything_but_a_published_name(tmp_path, name):
     assert (folder / ".x.jpg.tmp").exists()
 
 
-@pytest.mark.parametrize("name", [".video_x.mp4.tmp", "video_x.tmp", "video_x.mp4.part"])
+@pytest.mark.parametrize("name", [".video_x.mp4", ".video_x.abc123.mp4", ".video_x.mp4.tmp"])
 def test_delete_by_ext_refuses_in_progress_recording_temp(tmp_path, name):
     folder = tmp_path / "videos"
     folder.mkdir()

@@ -277,6 +277,15 @@ def test_recording_is_queued_then_reported_once(snapshot, latest_frames, tmp_pat
     assert acp.empty()
 
 
+def test_factory_forwards_the_core_executor(snapshot, latest_frames, tmp_path):
+    cache = latest_frames.LatestFrameCache()
+    nodes = SimpleNamespace(latest_frames=cache)
+    executor = object()
+    card = snapshot.make_vision_capture(
+        nodes, {"output_dir": str(tmp_path / "cap")}, executor=executor)
+    assert card._executor is executor
+
+
 def test_completed_recording_event_has_file_metadata(snapshot, latest_frames, tmp_path, monkeypatch, acp):
     clip = tmp_path / "cap" / "videos" / "video_20261202_120000_000000.mp4"
     clip.parent.mkdir(parents=True)
