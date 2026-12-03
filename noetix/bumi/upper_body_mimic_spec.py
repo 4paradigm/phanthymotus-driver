@@ -326,8 +326,31 @@ def step_with_accel(pos_deg: float, vel_deg_s: float, target_deg: float,
             velocity = max(-max_vel_deg_s, min(max_vel_deg_s, landing_velocity))
             step = remaining
         else:
+            # The incoming speed is too high to stop inside the remaining
+            # distance — a physically unreachable state that only a stale or
+            # externally injected velocity can create. Do not snap position
+            # to the target while keeping a toward-target velocity: the next
+            # tick's direction flips at remaining==0 and integrates that stale
+            # velocity straight through the target (review High). Instead keep
+            # the bounded-deceleration step and clamp only the *position* to
+            # the target side; the velocity keeps converging under the bound.
             step = direction * distance
-    return pos + step, velocity
+    # Once at the target there is no distance left to travel. A residual
+    # velocity from a high-speed landing must decelerate in place, never push
+    # the commanded pose past the target: `direction` is arbitrarily +1 at
+    # remaining==0, so the generic trapezoid would integrate a stale negative
+    # velocity straight through it (review High).
+    if distance == 0.0:
+        return float(target_deg), velocity
+
+    new_pos = pos + step
+    # Belt-and-braces: no tick may carry the commanded pose across the target,
+    # regardless of how the landing branch resolved. Velocity is left intact
+    # and continues to decelerate within the bound.
+    if (direction * (float(target_deg) - pos) >= 0
+            and direction * (new_pos - float(target_deg)) > 0):
+        new_pos = float(target_deg)
+    return new_pos, velocity
 
 
 def accel_limited_targets(current_deg: dict, velocity_deg_s: dict,

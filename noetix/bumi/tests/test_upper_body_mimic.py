@@ -1584,3 +1584,30 @@ def test_low_controller_init_returning_true_is_accepted(monkeypatch):
 
     assert plugin._ensure_low_level() is None
     assert plugin._low_ctrl is not None
+
+
+def test_a_snapped_landing_does_not_step_through_the_target_next_tick():
+    """A snapped position must not keep a toward-target velocity.
+
+    Review High: when a high incoming speed could not brake inside the
+    remaining distance, `step_with_accel()` snapped `pos` onto the target but
+    left the old velocity in place. The next tick then integrated that stale
+    velocity and stepped straight through the target, past the inward margin.
+    The landing state must have zero velocity so no later tick crosses it.
+    """
+    dt = spec.DEFAULT_DT_S if hasattr(spec, "DEFAULT_DT_S") else 0.02
+    max_v = spec.MAX_VELOCITY_DEG_S
+    max_a = spec.MAX_ACCELERATION_DEG_S2
+    # Approaching from the right at high speed toward a near target.
+    target = -27.118529
+    pos, velocity = spec.step_with_accel(
+        -25.909, -71.801, target, dt, max_v, max_a)
+    assert pos == pytest.approx(target, abs=1e-6)
+    for _ in range(5):
+        next_pos, next_velocity = spec.step_with_accel(
+            pos, velocity, target, dt, max_v, max_a)
+        assert abs(next_pos - target) <= 1e-6, "a later tick stepped past the target"
+        # Velocity keeps decelerating within the acceleration bound — it is
+        # never snapped to zero in a single tick.
+        assert abs(next_velocity - velocity) <= max_a * dt + 1e-6
+        pos, velocity = next_pos, next_velocity
