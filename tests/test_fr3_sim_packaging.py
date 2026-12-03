@@ -61,7 +61,7 @@ def test_driver_image_copies_modules_but_no_local_model_assets():
     for material in ('alu_slat', 'cardboard_mat', 'pingpong_mat'):
         assert f'<material name="{material}"' in dockerfile
     assert 'size="0.64 0.48 0.025"' in dockerfile and 'for i in range(32)' in dockerfile
-    assert '--width 640 --height 480' in dockerfile
+    assert '--width 320 --height 240' in dockerfile
     assert '<texture name="cardboard_tex" type="2d" file="cardboard_tex.png"/>' in dockerfile
     assert dockerfile.count('name="flap_') == 4
     assert all('contype="0" conaffinity="0"' in line for line in dockerfile.splitlines() if 'name="flap_' in line)

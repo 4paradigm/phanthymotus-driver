@@ -3,13 +3,17 @@
 import argparse
 import base64
 import json
+import logging
 import math
 import os
 import re
 import signal
+import ssl
 import threading
 import time
 from http.server import ThreadingHTTPServer
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
 
 from common.camera_info import build as camera_info
@@ -85,6 +89,34 @@ def describe():
 
 def _numeric(value):
     return type(value) in (int, float) and math.isfinite(value)
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # Do not forward the callback or its TLS exception to another host.
+
+
+def _post_completion(action_id, status, result):
+    url = os.environ.get('AGENT_CORE_URL', '').strip().rstrip('/')
+    if not url:
+        return
+    parsed = urlsplit(url)
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        raise ValueError('Invalid Agent Core HTTP(S) URL')
+    handlers = [ProxyHandler({}), _NoRedirect()]
+    if parsed.scheme == 'https' and parsed.hostname in ('localhost', '127.0.0.1', '::1'):
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        handlers.append(HTTPSHandler(context=context))
+    body = dict(action_id=action_id, status='error' if status == 'failed' else status,
+                result=result, tool='vision_pick_and_drop', ts=time.time())
+    req = Request(url + '/api/acp/complete', data=json.dumps(body, allow_nan=False).encode(),
+                  headers={'Content-Type': 'application/json'}, method='POST')
+    with build_opener(*handlers).open(req, timeout=3) as response:
+        ack = json.load(response)
+    if not isinstance(ack, dict) or ack.get('ok') is not True or ack.get('action_id') != action_id:
+        raise RuntimeError('Agent Core did not acknowledge this action_id')
 
 
 class ServoState:
@@ -275,7 +307,7 @@ class PickPlaceCard:
                         raise ValueError('Observation ID does not match')
             except (ValueError, OverflowError) as exc:
                 return dict(state='error', message=str(exc))
-            timeout = 30 if action == 'observe' else 120
+            timeout = 15 if action == 'observe' else 120
             job = dict(id=uuid4().hex, action=action, params=params, event=threading.Event(),
                        phase='observe' if action == 'observe' or not state.pick_observation else 'plan',
                        deadline=time.monotonic()+timeout, ticks=0, target=None, width=None,
@@ -299,10 +331,13 @@ class SimBridge:
 
     def __init__(self, client, publish, *, state=None, clock_mode="realtime", steps_per_tick=20,
                  clock=lambda: time.monotonic_ns() // 1_000_000,
-                 wall_clock=lambda: time.time_ns() // 1_000_000):
+                 wall_clock=lambda: time.time_ns() // 1_000_000, completion_callback=None):
         self.client, self.publish = client, publish
         self.state = state if state is not None else ServoState()
         self.wall_clock = wall_clock
+        self.completion_callback = completion_callback
+        if completion_callback is None and os.environ.get('AGENT_CORE_URL', '').strip():
+            self.completion_callback = _post_completion
         self.steps_per_tick = steps_per_tick if clock_mode == "stepped" else 0
         self.descriptor = build_descriptor()
         self.points = []
@@ -391,6 +426,17 @@ class SimBridge:
                                    result=state.pick_result, **PickPlaceCard._ports(state.vpd_input_topics))
             state.pick_job = None
             job['event'].set()
+            terminal_result = state.pick_result
+        callback = self.completion_callback
+        if callback is not None and job['action'] in ('grab_to', 'grab_by'):
+            def notify():
+                try:
+                    callback(job['id'], 'error' if status == 'failed' else status, terminal_result)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning('ACP completion failed for %s: %s',
+                                                        job['id'], type(exc).__name__)
+
+            threading.Thread(target=notify, name='fr3-sim-acp', daemon=True).start()
 
     def _pick_tick(self, job, q, hand, stationary, objects, stamp, stamp_ns):
         width = hand['width']

@@ -24,6 +24,34 @@ from franka.fr3_sim import bridge as sim
 from test_fr3_sim_engine import FixtureRenderer, _engine_server, scene  # noqa: F401 (pytest fixture)
 
 
+@pytest.mark.parametrize('url, loopback', [('', False), ('https://localhost:15678/', True),
+    ('https://127.0.0.1:15678', True), ('https://[::1]:15678', True), ('https://core.example', False)])
+def test_post_completion_wire_contract(monkeypatch, url, loopback):
+    monkeypatch.setenv('AGENT_CORE_URL', f' {url} ')
+    response = Mock()
+    response.open.return_value.__enter__ = Mock(return_value=BytesIO(b'{"ok":true,"action_id":"job"}'))
+    response.open.return_value.__exit__ = Mock(return_value=False)
+    opener = Mock(return_value=response)
+    monkeypatch.setattr(sim, 'build_opener', opener)
+    sim._post_completion('job', 'failed', {'why': 'test'})
+    if not url:
+        opener.assert_not_called()
+        return
+    handlers = opener.call_args.args
+    assert handlers[0].proxies == {}
+    assert handlers[1].redirect_request(None) is None
+    tls = [handler for handler in handlers if isinstance(handler, sim.HTTPSHandler)]
+    assert bool(tls) == loopback
+    if loopback:
+        assert tls[0]._context.verify_mode == sim.ssl.CERT_NONE
+    request, = response.open.call_args.args
+    assert request.full_url == url.rstrip('/') + '/api/acp/complete'
+    assert request.method == 'POST' and response.open.call_args.kwargs == {'timeout': 3}
+    body = json.loads(request.data)
+    assert body.pop('ts') > 0
+    assert body == dict(action_id='job', status='error', result={'why': 'test'}, tool='vision_pick_and_drop')
+
+
 def test_bridge_main_installs_logsafe_before_describe(monkeypatch, capsys):
     def assert_no_output():
         assert capsys.readouterr() == ('', '')
@@ -172,8 +200,17 @@ def rig():
 
 
 @pytest.mark.parametrize('terminal', ['completed', 'cancelled', 'failed'])
-def test_pick_observe_grab_and_ownership(rig, monkeypatch, terminal):
+@pytest.mark.parametrize('action', ['grab_to', 'grab_by'])
+def test_pick_observe_grab_and_ownership(rig, monkeypatch, terminal, action):
     engine, bridge, tick = rig
+    completions = []
+    notified = threading.Event()
+
+    def complete(action_id, status, result):
+        completions.append((action_id, status, result, threading.current_thread().daemon))
+        notified.set()
+
+    bridge.completion_callback = complete
     bundle = sim.build_bundle(bridge.state)
     name = 'vision_pick_and_drop'
     assert bundle.dispatch(name, dict(action='start', input_topics=[
@@ -228,8 +265,9 @@ def test_pick_observe_grab_and_ownership(rig, monkeypatch, terminal):
     assert responses[0]['observation_id'] == 'frame'
     assert responses[0]['result']['observation']['objects'][0]['name'] == 'vop-ball'
     assert any(action['phase'] == 'observe' for action in engine.history(sim.VPD_ACTION))
-    call = dict(action='grab_to', confirm_motion=True, observation_id='frame',
-                start_point_x=0., start_point_y=0., target_point_x=.2, target_point_y=.3)
+    assert not completions
+    call = dict(action=action, confirm_motion=True, observation_id='frame', start_point_x=0., start_point_y=0.)
+    call.update(dict(target_point_x=.2, target_point_y=.3) if action == 'grab_to' else dict(delta_x=20, delta_y=30))
     started = bundle.dispatch(name, call)
     assert started['state'] == 'running'
     assert not bridge.submit(active).applied
@@ -258,6 +296,9 @@ def test_pick_observe_grab_and_ownership(rig, monkeypatch, terminal):
     info = bundle.dispatch(name, {'action': 'info'})
     assert info['observation_required'] and info['last_result']['action_id'] == started['action_id']
     assert info['last_result']['status'] == terminal
+    assert notified.wait(2)
+    assert completions == [(started['action_id'], 'error' if terminal == 'failed' else terminal,
+                            info['last_result'], True)]
     if terminal != 'completed':
         assert info['holding_object_possible'] and engine.grasped and engine.commands[-1] is None
     else:
