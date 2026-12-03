@@ -257,6 +257,24 @@ class _PoseEngine:
     def error(self):
         return self._error
 
+    def runtime_available(self) -> tuple:
+        """Quick import check for the pose runtime, with no model download.
+
+        `start` is an action and must return well inside the agent's ~3 s
+        threshold. Importing `ultralytics` is cheap; constructing the model and
+        verifying/downloading weights is not (a first download can block for
+        the 60 s urlopen timeout). So the action only checks that the runtime
+        exists, and the perception worker performs the real load off-action.
+        Returns (available, error_message).
+        """
+        if self._model is not None:
+            return True, ""
+        try:
+            import ultralytics  # noqa: F401 - presence is the whole check
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        return True, ""
+
     def load(self):
         if self._model is not None:
             return
@@ -746,20 +764,19 @@ class UpperBodyMimicPlugin:
         if error:
             return {"state": "error", "error": error}
 
-        # The default Bumi image has no ultralytics/torch: the perception
-        # worker used to import them lazily on its first frame, so `start`
-        # succeeded and the control worker held all 21 motors while perception
-        # failed forever. Load the pose runtime (and verify the pinned weight)
-        # here, before any subscription or worker exists. A failed start must
-        # never take ownership of the robot.
-        try:
-            self._engine.load()
-        except Exception as exc:  # noqa: BLE001 - surface the real import error
+        # The default Bumi image has no ultralytics/torch: `start` must refuse
+        # before any subscription or worker exists, so a card that cannot see
+        # never takes the 21 motors. Only check that the runtime is importable
+        # — constructing the model and verifying/downloading weights can take
+        # far longer than the agent's action timeout, so that happens on the
+        # perception worker, not inside this action.
+        available, reason = self._engine.runtime_available()
+        if not available:
             return {"state": "error",
                     "error": ("pose runtime unavailable: cannot drive the "
                               "robot without YOLO pose inference. Build with "
                               "INSTALL_POSE_DEPS=1 or supply a verified model. "
-                              f"{type(exc).__name__}: {exc}")}
+                              f"{reason}")}
 
         try:
             measured = self._measured_rad()
@@ -775,7 +792,15 @@ class UpperBodyMimicPlugin:
         if error is not None:
             return {"state": "error", "error": error}
 
-        self._teardown()
+        # A previous run may still be unwinding a blocked `set_joint()`. That
+        # teardown returns False and deliberately keeps ownership; starting a
+        # fresh worker here would let two controllers write the robot at once.
+        # Refuse and ask the caller to retry once the in-flight call returns.
+        if not self._teardown():
+            return {"state": "error",
+                    "error": ("previous run has not released the motors yet "
+                              "(a set_joint call is still in flight); retry "
+                              "start after it returns")}
 
         # Start from the pose the arm is already in. Without this the first
         # command would be the rate limiter's first step away from zero, which
@@ -1109,6 +1134,19 @@ class UpperBodyMimicPlugin:
                     self._node.get_logger().warning(
                         f"upper_body_mimic frame failed ({self._frame_failures}): "
                         f"{self._last_error}")
+                # A bad JPEG is recoverable, but a model that cannot load (bad
+                # download, corrupted weights) never will. Stop the whole card
+                # instead of holding all 21 motors while inference stays dead:
+                # that is the same ownership-without-perception hazard the
+                # start-time runtime gate exists to prevent.
+                engine = getattr(self, "_engine", None)
+                if engine is not None and engine.error and not engine.loaded:
+                    self._status = "error"
+                    self._last_error = (
+                        f"pose model failed to load; stopping: {engine.error}")
+                    self._node.get_logger().error(self._last_error)
+                    self._stop_event.set()
+                    break
             else:
                 if self._frame_failures:
                     self._node.get_logger().info(

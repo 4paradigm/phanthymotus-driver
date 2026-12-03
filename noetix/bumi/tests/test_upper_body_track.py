@@ -544,6 +544,7 @@ def test_start_subscribes_and_stop_releases_them(monkeypatch):
         plugin._engine._model = object()
         plugin._engine._error = None
     plugin._engine.load = _fake_engine_load
+    plugin._engine.runtime_available = lambda: (True, "")
     node = plugin._node
     # Constructing and bundle-starting must not subscribe: the camera topic is
     # supplied by the canvas only at dispatch("start").
@@ -941,3 +942,34 @@ def test_the_default_config_pins_the_official_digest():
     config = (root / "config.yaml").read_text(encoding="utf-8")
     assert ("model_sha256: "
             "869e83fcdffdc7371fa4e34cd8e51c838cc729571d1635e5141e3075e9319dc0") in config
+
+
+def test_runtime_check_does_not_construct_the_model_or_touch_weights(monkeypatch):
+    """The start action's runtime gate must stay far below the MCP timeout.
+
+    Constructing YOLO (and verifying a downloaded weight) can block for the
+    60 s urlopen timeout. `start` only checks that `ultralytics` is importable;
+    the real load happens on the perception worker. This asserts the cheap
+    check neither opens a weight nor calls YOLO.
+    """
+    card, calls = _engine_with_fake_yolo(monkeypatch)
+    engine = card._PoseEngine(model_path="yolo11n-pose.pt")
+    ok, reason = engine.runtime_available()
+    assert ok is True
+    assert reason == ""
+    assert calls == [], "runtime check must not construct YOLO"
+    assert engine.loaded is False, "runtime check must not load the model"
+
+
+def test_runtime_check_reports_a_missing_runtime(monkeypatch):
+    """No ultralytics in the image must be reported, not raised into a 500."""
+    import sys
+
+    card = _load_card_module(monkeypatch)
+    monkeypatch.delitem(sys.modules, "ultralytics", raising=False)
+    # Force the import to fail even if an installed copy is importable here.
+    monkeypatch.setitem(sys.modules, "ultralytics", None)
+    engine = card._PoseEngine()
+    ok, reason = engine.runtime_available()
+    assert ok is False
+    assert "ultralytics" in reason

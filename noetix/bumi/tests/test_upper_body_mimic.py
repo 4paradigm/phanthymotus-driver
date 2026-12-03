@@ -426,6 +426,7 @@ def _plugin(monkeypatch, *, mode=2, pose=None, config=None,
         plugin._engine._model = object()
         plugin._engine._error = None
     plugin._engine.load = _fake_engine_load
+    plugin._engine.runtime_available = lambda: (True, "")
     return card, plugin, high, low
 
 
@@ -518,10 +519,8 @@ def test_start_without_the_pose_runtime_refuses_and_sends_nothing(monkeypatch):
 
     card, plugin, _high, low = _plugin(monkeypatch)
 
-    def _missing_ultralytics():
-        raise ImportError("No module named 'ultralytics'")
-
-    plugin._engine.load = _missing_ultralytics
+    plugin._engine.runtime_available = lambda: (
+        False, "ModuleNotFoundError: No module named 'ultralytics'")
     result = plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     assert result["state"] == "error"
     assert "pose runtime unavailable" in result["error"]
@@ -1407,3 +1406,90 @@ def test_measure_tags_only_the_sides_it_solved(monkeypatch):
               "bbox": [10.0, 10.0, 110.0, 210.0]}
     payload = plugin._measure([person], 640, 480, time.monotonic(), 0.0)
     assert payload["measured_sides"] == ["left"], payload["measured_sides"]
+
+
+def test_a_model_that_cannot_load_stops_the_card_instead_of_holding_motors(monkeypatch):
+    """A dead inference engine must release the 21 motors, not hold them.
+
+    The model load was moved off the `start` action to keep it under the agent
+    timeout. If that deferred load fails (bad download, corrupt weights), the
+    perception worker must stop the whole card — otherwise `start` succeeded
+    and the control loop owns the robot with no perception, the exact hazard
+    the start-time runtime gate exists to prevent.
+    """
+    import time
+
+    _card, plugin, _high, low = _plugin(monkeypatch)
+    # runtime_available passed at start, but the deferred load then fails.
+    plugin._engine._error = "ValueError: downloaded weight digest mismatch"
+    plugin._engine._model = None
+    def _failed_process(*_args, **_kwargs):
+        raise RuntimeError("model load failed")
+    plugin._process = _failed_process
+    plugin._node.get_logger = lambda: types.SimpleNamespace(
+        warning=lambda *_: None, error=lambda *_: None,
+        info=lambda *_: None)
+
+    plugin._stop_event = __import__("threading").Event()
+    token = object()
+    plugin._run_token = token
+    plugin._generation = 0
+    plugin._stale_frames = 0
+    with plugin._frame_lock:
+        plugin._latest_jpeg = b"fake-jpeg"
+        plugin._latest_jpeg_at = time.monotonic()
+
+    plugin._perception_loop(0, token)
+
+    assert plugin._stop_event.is_set(), "card kept running with dead inference"
+    assert plugin._status == "error"
+    assert "pose model failed to load" in plugin._last_error
+
+
+def test_restart_is_refused_while_the_previous_set_joint_is_in_flight(monkeypatch):
+    """A `stopping` run must not be overwritten by a second `start`.
+
+    Review High: `_start()` ignored `_teardown()`'s False result and launched a
+    fresh control loop while the previous `set_joint()` was still blocked in
+    the SDK — two controllers writing the same robot. Start must be refused
+    until the in-flight call returns and teardown completes.
+    """
+    import threading
+    import time
+
+    class _BlockingLow:
+        def __init__(self):
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def set_joint(self, commands):
+            self.entered.set()
+            self.release.wait(8.0)
+
+    _card, plugin, _high, _low = _plugin(monkeypatch)
+    blocking = _BlockingLow()
+    plugin._low_ctrl = blocking
+
+    assert plugin.dispatch("start", {
+        "confirm": True, "input_topic": "/camera/image"})["state"] == "ready"
+    assert blocking.entered.wait(2.0), "control loop never reached set_joint"
+
+    # Stop while set_joint is blocked: teardown cannot finish, ownership stays.
+    stopped = {}
+    stopper = threading.Thread(
+        target=lambda: stopped.update(r=plugin.dispatch("stop", {})), daemon=True)
+    stopper.start()
+    time.sleep(0.1)
+
+    # A second start during teardown must be refused, not spawn a new writer.
+    again = plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
+    assert again["state"] == "error"
+    assert "has not released the motors" in again["error"]
+    # Only one control worker may exist during this window.
+    assert plugin._control_worker is not None
+
+    blocking.release.set()
+    stopper.join(timeout=5.0)
+    assert not stopper.is_alive(), "teardown never finished"
+    time.sleep(0.1)
+    assert plugin.is_driving() is False, "a writer survived teardown"
