@@ -16,6 +16,29 @@ from camera_rgb import CameraRgbCard
 
 
 class CameraLifecycleTest(unittest.TestCase):
+    def test_capture_retries_after_read_timeout(self):
+        card = CameraRgbCard.__new__(CameraRgbCard)
+        card.data_lock = Lock()
+        card.stopping = Event()
+        card.frame_generation = 0
+        card.pending_frame = b"old frame"
+        card.last_frame = time.monotonic()
+
+        with patch.object(card.stopping, "wait", return_value=False) as backoff:
+            def read_frame():
+                if not backoff.called:
+                    raise TimeoutError("camera read timed out")
+                self.assertEqual(card.error, "camera read timed out")
+                self.assertIsNone(card.pending_frame)
+                self.assertIsNone(card.last_frame)
+                card.stopping.set()
+
+            card._read_stream = read_frame
+            card._stream()
+
+        backoff.assert_called_once()
+        self.assertTrue(card.stopping.is_set())
+
     def test_capture_failure_can_clear_state_during_dds_publish(self):
         entered = Event()
         release = Event()

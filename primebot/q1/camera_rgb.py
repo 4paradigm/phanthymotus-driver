@@ -457,6 +457,7 @@ class CameraRgbCard:
             try:
                 self._read_stream()
             except (OSError, EOFError, ValueError, RuntimeError) as exc:
+                # OSError also catches the TimeoutError raised by both capture paths.
                 if not self.stopping.is_set():
                     self._clear_frame(str(exc) or type(exc).__name__)
                     self.stopping.wait(2)
