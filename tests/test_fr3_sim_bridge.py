@@ -64,7 +64,7 @@ def test_mcp_cards_and_topic_validation_without_ros():
             assert set(servo['inputSchema']['x-hooks']) == {'on_interrupt_motion', 'on_interrupt_all'}
             assert cameras['name'] == 'cameras' and cameras['topic_in'] == []
             info = call('info')
-            assert info['input'] == sim.INPUT and info['state'] == 'running'
+            assert info['input'] == sim.INPUT and info['state'] == 'ready'
             assert info['control_interface'] == info['control_descriptor'] == sim.build_descriptor()
             assert call('pause')['state'] == 'paused'
             for args in (dict(input_topic='relative'), dict(input_topic=sim.STATE),
@@ -73,15 +73,17 @@ def test_mcp_cards_and_topic_validation_without_ros():
                          dict(input_topic='/one', input_topics=['/two'])):
                 assert call('start', **args)['state'] == 'error'
                 assert call('info')['input'] == sim.INPUT and call('info')['state'] == 'paused'
-            assert call('resume')['state'] == 'running'
+            assert call('resume')['state'] == 'ready'
             for args in (dict(input_topic='/policy/direct'), dict(input_topics=['/policy/array']),
                          dict(input_topic='/policy/both', input_topics=['/policy/both'])):
                 active = call('start', **args)
                 assert active['topic_in'] == [{'topic': active['input'], 'format': 'control/joint'}]
                 assert active['input'] == (args['input_topic'] if 'input_topic' in args else args['input_topics'][0])
-            assert call('stop')['state'] == 'paused'
+            assert call('stop')['state'] == call('info')['state'] == 'idle'
             assert call('start')['input'] == '/policy/both'
             info = call('info', 'cameras')
+            assert call('stop', 'cameras')['state'] == 'idle'
+            assert call('start', 'cameras')['state'] == info['state'] == 'running'
             assert info['topic_out'] == cameras['topic_out']
             for key in ('camera_info', 'camera_map'):
                 assert info[key] == sim.describe()[key]
@@ -96,6 +98,8 @@ class Engine:
         self.commands, self.messages = [], []
         self.q, self.dq = [0., 0., 0., -1., 0., 1., 0.], [0.] * 7
         self.grasped = False
+        self.ball = [.4, .379, .020]
+        self.resets = 0
         self.stamp_ns = None
 
     def request(self, op, **args):
@@ -107,9 +111,14 @@ class Engine:
         if op == "apply_action":
             self.commands.append(args["action"])
             return {"applied": True}
+        if op == "reset":
+            self.ball = [.351, .379, .020]
+            self.resets += 1
+            return {}
         assert op == "read_obs"
         return dict(stamp_ns=self.capture_stamp, sim_time_ns=self.sim_ns, q=self.q[:], dq=self.dq[:],
                     images={"top": b"top JPEG fixture", "wrist": b"wrist JPEG fixture"},
+                    objects={'pingpong_ball': self.ball},
                     hand=dict(width=0. if self.grasped else .08, is_grasped=self.grasped,
                               closure=float(self.grasped)))
 
@@ -186,6 +195,26 @@ def test_pause_holds_and_cancels_active_generation(rig, resume_before_tick):
     fresh = command(engine, ready, chunk=2) | {'generation': 2}
     assert bridge.submit(fresh, topic=sim.INPUT).reason == 'FR3 simulation command input changed'
     assert bridge.submit(fresh, topic='/policy/new').applied
+
+
+def test_reset_on_tick_cancels_chunk_and_refreshes_scene_objects(rig):
+    engine, bridge, tick = rig
+    bundle = sim.build_bundle(bridge.state)
+    tick()
+    cmd = command(engine, tick())
+    assert bridge.submit(cmd).applied
+    tick()
+    result = bundle.dispatch('servo', {'action': 'reset'})
+    assert result['scene_objects']['pingpong_ball'] == [.4, .379, .020]
+    assert engine.resets == 0 and not bridge.submit(cmd).applied
+    assert not tick()['ready']
+    assert engine.resets == 1 and engine.commands == [cmd['values']]
+    assert not engine.history(sim.RECEIPT)
+    assert tick()['ready']
+    receipt, = engine.history(sim.RECEIPT)
+    assert receipt['status'] == 'aborted'
+    assert bundle.dispatch('servo', {'action': 'info'})['scene_objects']['pingpong_ball'] == [.351, .379, .020]
+    assert not bridge.submit(command(engine, tick(), chunk=2)).applied
 
 
 def test_full_descriptor_matches_servo_source_without_loading_hardware():

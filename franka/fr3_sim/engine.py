@@ -61,13 +61,14 @@ def _load_model(mj, scene_path, top_camera, wrist_camera, width, height):
         body.gravcomp = 1.0
         bodies.extend(body.bodies)
     if top_camera == 'top' and spec.camera('top') is None:
-        spec.worldbody.add_camera(name='top', pos=(.6, -.65, 1.35),
-                                  xyaxes=(1, 0, 0, 0, .89, .45), fovy=50)
+        spec.worldbody.add_camera(name='top', pos=(0, .32, 1.05),
+                                  xyaxes=(1, 0, 0, 0, 1, 0), fovy=50)
     if wrist_camera == 'wrist' and spec.camera('wrist') is None:
         hand = spec.body('hand_hand')
         if hand is None:
             raise ValueError('Missing hand_hand body for the default wrist camera')
-        hand.add_camera(name='wrist', pos=(.065, 0, .035), xyaxes=(0, 1, 0, .97, 0, .24), fovy=70)
+        hand.add_camera(name='wrist', pos=(.06264, -.00702, .03804),
+                        xyaxes=(-.02477, .99968, .00454, .89490, .02015, .44582), fovy=65)
     spec.visual.global_.offwidth = max(spec.visual.global_.offwidth, width)
     spec.visual.global_.offheight = max(spec.visual.global_.offheight, height)
     return spec.compile()
@@ -85,6 +86,8 @@ class Engine:
         self.mj = mj
         self.model = m = _load_model(mj, scene_path, top_camera, wrist_camera, width, height)
         self.data = mj.MjData(m)
+        self.objects = {name: bid for name in ('pingpong_ball', 'cardboard_box')
+                        if (bid := mj.mj_name2id(m, mj.mjtObj.mjOBJ_BODY, name)) >= 0}
         self._now_mono, self._now_epoch_ns = now_mono, now_epoch_ns
         self.clock_mode = 'realtime'
         self.stamp_ns = 0
@@ -241,11 +244,14 @@ class Engine:
             buf = BytesIO()
             Image.fromarray(self.renderer.render()).save(buf, 'JPEG')
             images[name] = buf.getvalue()
-        return {'q': self.data.qpos[self.qpos].tolist(), 'dq': self.data.qvel[self.qvel].tolist(),
-                'hand': {'width': width, 'closure': _closure(width),
-                         'is_grasped': self._is_grasped(width)},
-                'clock_mode': self.clock_mode, 'stamp_ns': self.stamp_ns, 'sim_time_ns': self._sim_ns(),
-                'images': images}
+        obs = {'q': self.data.qpos[self.qpos].tolist(), 'dq': self.data.qvel[self.qvel].tolist(),
+               'hand': {'width': width, 'closure': _closure(width),
+                        'is_grasped': self._is_grasped(width)},
+               'clock_mode': self.clock_mode, 'stamp_ns': self.stamp_ns, 'sim_time_ns': self._sim_ns(),
+               'images': images}
+        if self.objects:
+            obs['objects'] = {name: self.data.xpos[bid].tolist() for name, bid in self.objects.items()}
+        return obs
 
     def close(self):
         if self.renderer is not None:

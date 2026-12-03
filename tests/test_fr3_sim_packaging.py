@@ -50,7 +50,11 @@ def test_driver_image_copies_modules_but_no_local_model_assets():
     assert 'git fetch --depth=1 --filter=blob:none' in dockerfile
     assert 'test "$(git rev-parse HEAD)" = "$pin"' in dockerfile
     assert 'sha256sum -c' in dockerfile
-    assert 'assert (model.nq, model.nu) == (9, 8)' in dockerfile
+    assert 'assert (model.nq, model.nu) == (16, 8)' in dockerfile
+    assert "workcell.attach(left, prefix='left_'" in dockerfile
+    assert "ball.add_freejoint(name='pingpong_ball_joint')" in dockerfile
+    assert '<body name="cardboard_box" pos="0.190 0.361 0"' in dockerfile
+    assert 'mj_step(model, data, nstep=50)' in dockerfile
     assert 'pip3 install --no-cache-dir -i "${PYPI_MIRROR}" uv==0.9.18' in dockerfile
     assert 'uv pip install --default-index "${PYPI_MIRROR}" --only-binary=:all:' in dockerfile
     assert 'libegl1 libgl1 libopengl0' in dockerfile

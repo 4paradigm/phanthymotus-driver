@@ -68,22 +68,125 @@ from pathlib import Path
 from shutil import copyfile
 
 import mujoco
+import numpy as np
 
 arm_dir = Path('/opt/fr3-model/arm')
 hand_dir = Path(os.environ['PANDA_HAND'])
-arm = mujoco.MjSpec.from_file(str(arm_dir / 'scene.xml'))
-hand = mujoco.MjSpec.from_file(str(hand_dir / 'hand.xml'))
-arm.attach(hand, prefix='hand_', site=arm.site('attachment_site'))
-for mesh in hand.meshes:
+wrist = dict(name='wrist', pos=(.06264, -.00702, .03804),
+             xyaxes=(-.02477, .99968, .00454, .89490, .02015, .44582), fovy=65)
+contact = dict(friction=(1.5, .005, .0001), condim=4,
+               solref=(.004, 1), solimp=(.95, .99, .001, .5, 2))
+q_right = [.7870, .0160, .0336, -1.6527, -1.5613, 1.5522, -.7567]
+q_left = [-.7870, .0160, -.0336, -1.6527, 1.5613, 1.5522, .7567]
+ball_pos = (.351, .379, .020)
+
+def arm_with_hand():
+    arm = mujoco.MjSpec.from_file(str(arm_dir / 'fr3.xml'))
+    hand = mujoco.MjSpec.from_file(str(hand_dir / 'hand.xml'))
+    site = arm.site('attachment_site')
+    site.quat = (.9238795, 0, 0, -.3826834)
+    hand.body('hand').quat = (1, 0, 0, 0)
+    for key in list(arm.keys):
+        arm.delete(key)
+    arm.attach(hand, prefix='hand_', site=site)
+    return arm
+
+right = arm_with_hand()
+right.body('hand_hand').add_camera(**wrist)
+for pad in right.geoms:
+    if pad.classname.name.startswith('hand_fingertip_pad_collision_'):
+        for field, value in contact.items():
+            setattr(pad, field, value)
+
+left = arm_with_hand()
+left_model = left.compile()
+left_data = mujoco.MjData(left_model)
+left_data.qpos[:] = [*q_left, .04, .04]
+mujoco.mj_forward(left_model, left_data)
+for joint in list(left.joints):
+    body = joint.parent
+    bid = left_model.body(body.name).id
+    parent = left_model.body_parentid[bid]
+    inverse = np.empty(4)
+    local_pos, local_quat = np.empty(3), np.empty(4)
+    mujoco.mju_negQuat(inverse, left_data.xquat[parent])
+    mujoco.mju_rotVecQuat(local_pos, left_data.xpos[bid] - left_data.xpos[parent], inverse)
+    mujoco.mju_mulQuat(local_quat, inverse, left_data.xquat[bid])
+    body.pos, body.quat = local_pos, local_quat
+for entries in (left.keys, left.actuators, left.equalities, left.tendons, left.joints):
+    for entry in list(entries):
+        left.delete(entry)
+
+# Attach the right arm before adding the ball so qpos keeps the calibrated order.
+workcell = mujoco.MjSpec.from_string('''<mujoco model="FR3 pingpong workcell">
+  <compiler angle="radian" meshdir="assets"/>
+  <option integrator="implicitfast" timestep="0.002" gravity="0 0 -9.81" cone="elliptic" impratio="10"/>
+  <worldbody>
+    <light pos="0 0.3 2" dir="0 0 -1" type="directional" diffuse="0.9 0.9 0.9"/>
+    <geom name="floor" type="plane" pos="0 0 -0.75" size="3 3 0.05" rgba="0.18 0.18 0.18 1"/>
+    <body name="table">
+      <geom name="tabletop" type="box" pos="0 0.35 -0.025" size="0.70 0.50 0.025" friction="1 0.005 0.0001" rgba="0.35 0.36 0.37 1"/>
+    </body>
+    <body name="pedestal" pos="0 0 0.36">
+      <geom type="box" size="0.20 0.08 0.36" rgba="0.63 0.65 0.67 1"/>
+      <geom name="right_flange" type="box" pos="0.196 0 0.281" size="0.004 0.075 0.07" rgba="0.32 0.34 0.36 1"/>
+      <geom name="left_flange" type="box" pos="-0.196 0 0.281" size="0.004 0.075 0.07" rgba="0.32 0.34 0.36 1"/>
+    </body>
+    <site name="right_mount" pos="0.20 0 0.641" quat="0.651457 0.262649 0.663397 0.257922"/>
+    <site name="left_mount" pos="-0.20 0 0.641" quat="-0.269125 0.658819 0.274113 -0.646832"/>
+    <camera name="top" pos="0 0.32 1.05" xyaxes="1 0 0 0 1 0" fovy="50"/>
+    <body name="cardboard_box" pos="0.190 0.361 0" childclass="cardboard">
+      <geom pos="0 0 .002" size=".055 .065 .002"/>
+      <geom pos="-.0525 0 .0265" size=".0025 .065 .0225"/>
+      <geom pos=".0525 0 .0265" size=".0025 .065 .0225"/>
+      <geom pos="0 -.0625 .0265" size=".05 .0025 .0225"/>
+      <geom pos="0 .0625 .0265" size=".05 .0025 .0225"/>
+    </body>
+  </worldbody>
+  <default><default class="cardboard"><geom type="box" rgba="0.58 0.40 0.24 1"/></default></default>
+</mujoco>''')
+box = mujoco.mjtGeom.mjGEOM_BOX
+for i in range(35):
+    workcell.body('table').add_geom(type=box, pos=(-.68 + .04*i, .35, .0001),
+                                   size=(.017, .50, .0001), rgba=(.68, .70, .73, 1),
+                                   contype=0, conaffinity=0)
+workcell.attach(right, prefix='', site=workcell.site('right_mount'))
+workcell.attach(left, prefix='left_', site=workcell.site('left_mount'))
+ball = workcell.worldbody.add_body(name='pingpong_ball', pos=ball_pos)
+ball.add_freejoint(name='pingpong_ball_joint')
+ball.add_geom(type=mujoco.mjtGeom.mjGEOM_SPHERE, size=(.020, 0, 0), mass=.005,
+              rgba=(1., .45, .05, 1.), **contact)
+workcell.add_key(name='home', qpos=[*q_right, .04, .04, *ball_pos, 1, 0, 0, 0],
+                 ctrl=[*q_right, 255])
+
+# The serialized spec resolves both arms' and both hands' meshes from assets/.
+for mesh in mujoco.MjSpec.from_file(str(hand_dir / 'hand.xml')).meshes:
     name = Path(mesh.file).name
     target = arm_dir / 'assets' / name
     if target.exists():
         raise ValueError(f'FR3 and hand assets collide: {name}')
     copyfile(hand_dir / 'assets' / name, target)
 scene = arm_dir / 'fr3-with-hand.xml'
-scene.write_text(arm.to_xml())
+scene.write_text(workcell.to_xml())
 model = mujoco.MjModel.from_xml_path(str(scene))
-assert (model.nq, model.nu) == (9, 8)
+assert (model.nq, model.nu) == (16, 8)
+assert all(model.body(name).id >= 0 for name in ('pingpong_ball', 'cardboard_box', 'left_fr3_link0'))
+assert all(model.camera(name).id >= 0 for name in ('top', 'wrist'))
+assert [model.joint(i).name for i in range(model.njnt)] == [
+    *(f'fr3_joint{i}' for i in range(1, 8)), 'hand_finger_joint1', 'hand_finger_joint2', 'pingpong_ball_joint',
+]
+right_fingers = [model.body(f'hand_{side}_finger').id for side in ('left', 'right')]
+pads = np.flatnonzero(np.isin(model.geom_bodyid, right_fingers) & (model.geom_condim == 4))
+assert len(pads) == 10 and np.allclose(model.geom_friction[pads], contact['friction'])
+data = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, data, model.key('home').id)
+mujoco.mj_forward(model, data)
+mujoco.mj_step(model, data, nstep=50)
+mujoco.mj_forward(model, data)
+assert np.isfinite(data.qpos).all() and np.isfinite(data.xpos).all()
+assert .38 < data.body('hand_hand').xpos[2] < .56, data.body('hand_hand').xpos
+assert .018 < data.body('pingpong_ball').xpos[2] < .022, data.body('pingpong_ball').xpos
+assert np.allclose(data.body('pingpong_ball').xpos[:2], ball_pos[:2], atol=.001)
 PY
 rm -rf "$tmp"
 SH

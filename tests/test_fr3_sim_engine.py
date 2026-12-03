@@ -122,7 +122,8 @@ def test_actual_hand_hysteresis_arm_bounds_and_dual_jpeg(scene):
         start = e.read_obs()
         assert e.model.camera('top').pos.tolist() == [0, 0, 2]  # preserve authored camera
         assert e.model.camera('wrist').bodyid[0] == e.model.body('hand_hand').id
-        assert e.model.camera('wrist').pos[0] > 0 and e.model.camera('wrist').pos[1] == 0
+        assert e.model.camera('wrist').pos == pytest.approx((.06264, -.00702, .03804))
+        assert 'objects' not in start
         assert start['hand']['width'] == .08
         for label, pixel in (('top', 35), ('wrist', 215)):
             image = Image.open(BytesIO(start['images'][label]))
@@ -149,6 +150,28 @@ def test_actual_hand_hysteresis_arm_bounds_and_dual_jpeg(scene):
         assert reset['stamp_ns'] > obs['stamp_ns'] > start['stamp_ns']
     finally:
         e.close()
+
+
+def test_scene_objects_report_world_positions_and_reset(scene):
+    pytest.importorskip('PIL.Image')
+    text = scene.read_text().replace('</worldbody>', '''
+      <body name="pingpong_ball" pos=".351 .379 .020"><freejoint/>
+        <geom size=".020" mass=".005"/></body>
+      <body name="cardboard_box" pos=".190 .361 0"><geom size=".02"/></body>
+      </worldbody>''').replace('-.78 0 0"', '-.78 0 0 .351 .379 .020 1 0 0 0"')
+    scene.write_text(text)
+    engine = Engine(scene, width=32, height=24, renderer_factory=FixtureRenderer)
+    try:
+        engine.set_clock_mode('stepped')
+        start = engine.read_obs()['objects']
+        assert start['pingpong_ball'] == pytest.approx((.351, .379, .020))
+        assert start['cardboard_box'] == pytest.approx((.190, .361, 0))
+        engine.data.qpos[9] += .1
+        assert engine.read_obs()['objects']['pingpong_ball'][0] == pytest.approx(.451)
+        engine.reset()
+        assert engine.read_obs()['objects'] == start
+    finally:
+        engine.close()
 
 
 def test_cross_process_round_trip_and_ring_wrap(scene):

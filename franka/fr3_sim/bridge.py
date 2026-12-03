@@ -79,13 +79,15 @@ def _numeric(value):
 class ServoState:
     def __init__(self):
         self.lock = threading.Lock()
-        self.paused = self.pause_pending = False
+        self.paused = self.stopped = self.pause_pending = self.reset_pending = False
         self.input_topic = INPUT
+        self.scene_objects = {}
 
     def get_tools(self):
         schema = action_schema({
             "pause": ([], "Pause FR3 simulation servo and hold position."),
             "resume": ([], "Resume accepting sync_chunk commands."),
+            "reset": ([], "Cancel the active chunk and reset the simulation to home."),
         }, {"input_topic": {"type": "string"}, "input_topics": {
             "type": "array", "items": {"type": "string"}, "minItems": 1}})
         schema.update({"x-resource": ["arm", "gripper"], "x-hooks": {
@@ -94,7 +96,7 @@ class ServoState:
                      topic_in=[{"format": "control/joint"}], topic_out=[{"format": "state/joint"}])]
 
     def dispatch(self, action, args):
-        if action not in ("info", "start", "stop", "pause", "resume", "config"):
+        if action not in ("info", "start", "stop", "pause", "resume", "reset", "config"):
             return {"state": "error", "message": "Unsupported servo action"}
         with self.lock:
             if action == "start":
@@ -114,14 +116,18 @@ class ServoState:
             if action in ("pause", "stop"):
                 self.pause_pending |= not self.paused
                 self.paused = True
+                self.stopped = action == "stop"
             elif action in ("resume", "start"):
-                self.paused = False
-            paused, topic = self.paused, self.input_topic
+                self.paused = self.stopped = False
+            elif action == "reset":
+                self.reset_pending = self.pause_pending = True
+            lifecycle = "idle" if self.stopped else "paused" if self.paused else "ready"
+            topic, objects = self.input_topic, self.scene_objects
         descriptor = build_descriptor()
-        return {"state": "paused" if paused else "running", "simulation_only": True, "input": topic,
+        return {"state": lifecycle, "simulation_only": True, "input": topic,
                 "topic_in": [{"topic": topic, "format": "control/joint"}],
                 "topic_out": [{"topic": STATE, "format": "state/joint"}],
-                "control_interface": descriptor, "control_descriptor": descriptor}
+                "control_interface": descriptor, "control_descriptor": descriptor, "scene_objects": objects}
 
 
 def _valid_input(topic):
@@ -139,7 +145,7 @@ class CameraCard:
         if action not in ("info", "start", "stop", "config"):
             return {"state": "error", "message": "Unsupported cameras action"}
         metadata = describe()
-        return {"state": "running", "simulation_only": True, "topic_in": [],
+        return {"state": "idle" if action == "stop" else "running", "simulation_only": True, "topic_in": [],
                 "topic_out": self.get_tool()["topic_out"],
                 "camera_info": metadata["camera_info"], "camera_map": metadata["camera_map"]}
 
@@ -202,15 +208,20 @@ class SimBridge:
 
     def tick(self):
         with self.state.lock:
-            paused, stop = self.state.paused, self.state.pause_pending
-            self.state.pause_pending = False
+            paused, stop, reset = self.state.paused, self.state.pause_pending, self.state.reset_pending
+            self.state.pause_pending = self.state.reset_pending = False
         if stop:
             if self.active is not None:
-                self.sink.invalidate_sync(*self.active[:3], reason="FR3 simulation servo held")
+                self.sink.invalidate_sync(*self.active[:3], reason=("FR3 simulation reset" if reset
+                                                                    else "FR3 simulation servo held"))
             self.hold_pending = True
         # Age is steady/wall time, not model time; jumping a stepped world ahead
         # does not jump the watchdog, but a stalled bridge still expires.
         self.sink.tick()
+        if reset:
+            self.client.request("reset")
+            self.previous_width = None
+            self.hold_pending = False
         if self.hold_pending:
             self._hold()
         if self.steps_per_tick:
@@ -232,6 +243,8 @@ class SimBridge:
             return
         if stamp <= self.stamp or not 0 <= self.wall_clock() - stamp < WATCHDOG_MS:
             return
+        with self.state.lock:
+            self.state.scene_objects = obs.get("objects", {})
 
         arm_still = max(map(abs, dq)) <= .02
         hand_still = self.previous_width is not None and abs(width - self.previous_width) <= HAND_TOLERANCE
