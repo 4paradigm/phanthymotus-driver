@@ -207,6 +207,25 @@ class DriverBundle:
             return plugin.dispatch(action, args)
         return None
 
+    def action_response_sent(self, action_id):
+        """Tell plugins that the MCP response carrying *action_id* was sent.
+
+        Async actuators must not emit their ACP completion before Agent Core has
+        registered the pending action; an immediate failure otherwise races the
+        dispatch response and the completion is lost.
+        """
+        if not action_id:
+            return
+        for plugin in self.plugins:
+            hook = getattr(plugin, "response_sent", None)
+            if hook is None:
+                continue
+            try:
+                hook(action_id)
+            except Exception as exc:
+                print(f"[bundle] {type(plugin).__name__} response hook failed: {exc}",
+                      flush=True)
+
 
 def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, driver_id: str):
     class Handler(BaseHTTPRequestHandler):
@@ -277,10 +296,23 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
                 elif method == "tools/call":
                     name = params.get("name", "")
                     result = bundle.dispatch(name, params.get("arguments") or {})
+                    gate_id = None
+                    if isinstance(result, dict):
+                        # Only an admission response carries this marker; a
+                        # busy/stop response can mention the active action_id
+                        # without being allowed to release its gate.
+                        gate_id = result.pop("_release_completion_gate", None)
                     if result is None:
                         error(-32601, f"Unknown tool: {name}")
                     else:
-                        ok({"content": [{"type": "text", "text": json.dumps(jsonable(result), ensure_ascii=False)}]})
+                        try:
+                            ok({"content": [{"type": "text", "text": json.dumps(jsonable(result), ensure_ascii=False)}]})
+                        finally:
+                            # Release even if writing the response failed; the
+                            # gate must not leak. The completion then proceeds
+                            # like any lost callback.
+                            if gate_id:
+                                bundle.action_response_sent(gate_id)
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:

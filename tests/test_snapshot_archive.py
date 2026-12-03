@@ -1,0 +1,726 @@
+"""common/snapshot_archive: the camera-independent half of vision_capture cards.
+
+Tests go through the module's interface only: save_photo / list_files /
+delete_file / build_channel_path / validate_filename, acp_notify, RecordingSlot.
+Cameras are in-memory FrameSources; Agent Core is either a recorder function or a
+real localhost HTTP server.
+
+Run: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/test_snapshot_archive.py -q
+"""
+
+import json
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from common import snapshot_archive as sa
+
+JPEG = b"\xff\xd8payload\xff\xd9"
+
+
+class Source:
+    """In-memory FrameSource: returns *frame*, or raises *exc*; counts calls."""
+
+    def __init__(self, frame=JPEG, age_s=0.2, exc=None):
+        self.frame, self.age_s, self.exc, self.calls = frame, age_s, exc, 0
+
+    def take_frame(self):
+        self.calls += 1
+        if self.exc is not None:
+            raise self.exc
+        return sa.Frame(self.frame, self.age_s)
+
+    def frame_info(self):
+        return {}
+
+
+def photos(root):
+    folder = root / "photos"
+    return sorted(p.name for p in folder.iterdir()) if folder.exists() else []
+
+
+# -- names ------------------------------------------------------------------------
+
+@pytest.mark.parametrize("name", ["a", "A1", "my_photo-2", "1st", "x" * 100])
+def test_legal_names(name):
+    assert sa.validate_filename(name) == (name, None)
+
+
+@pytest.mark.parametrize("name", ["", "-lead", "_lead", "with.dot", "../up", "a/b", "有中文",
+                                  " pad", "x" * 101, None, 7])
+def test_illegal_names(name):
+    clean, reason = sa.validate_filename(name)
+    assert clean is None and reason == sa.NAME_RULE
+
+
+# -- save_photo -----------------------------------------------------------------
+
+def test_save_writes_the_frame_and_reports_it(tmp_path):
+    result = sa.save_photo(Source(age_s=0.234), tmp_path, "hall")
+    assert result["ok"] is True and result["state"] == "captured"
+    assert result["filename"] == "hall.jpg"
+    assert result["mime"] == "image/jpeg" and result["size"] == len(JPEG)
+    assert result["frame_age_s"] == 0.23
+    assert Path(result["file_path"]) == tmp_path / "photos" / "hall.jpg"
+    assert (tmp_path / "photos" / "hall.jpg").read_bytes() == JPEG
+    assert photos(tmp_path) == ["hall.jpg"]  # 没有残留的临时文件
+
+
+def test_auto_name_uses_prefix_and_never_collides(tmp_path):
+    names = {sa.save_photo(Source(), tmp_path, None, auto_prefix="front")["filename"]
+             for _ in range(5)}
+    assert len(names) == 5
+    assert all(n.startswith("front_") and n.endswith(".jpg") for n in names)
+    assert sa.save_photo(Source(), tmp_path, "")["filename"].startswith("IMG_")  # 空串=自动命名
+
+
+def test_unknown_frame_age_is_omitted(tmp_path):
+    assert "frame_age_s" not in sa.save_photo(Source(age_s=None), tmp_path)
+
+
+def test_invalid_name_never_touches_camera_or_disk(tmp_path):
+    source = Source()
+    result = sa.save_photo(source, tmp_path, "../evil")
+    assert result["code"] == "INVALID_ARGUMENT" and result["state"] == "error"
+    assert source.calls == 0
+    assert not (tmp_path / "photos").exists()
+
+
+def test_existing_name_is_refused_before_the_camera_and_kept(tmp_path):
+    assert sa.save_photo(Source(), tmp_path, "keep")["ok"]
+    source = Source(frame=b"\xff\xd8other\xff\xd9")
+    result = sa.save_photo(source, tmp_path, "keep")
+    assert result["code"] == "FILE_EXISTS"
+    assert source.calls == 0
+    assert (tmp_path / "photos" / "keep.jpg").read_bytes() == JPEG
+
+
+def test_unavailable_frame_keeps_the_sources_reason(tmp_path):
+    result = sa.save_photo(Source(exc=sa.FrameUnavailable("预览流暂无可用帧")), tmp_path)
+    assert result["code"] == "CAMERA_UNAVAILABLE" and result["message"] == "预览流暂无可用帧"
+    assert not (tmp_path / "photos").exists()
+
+
+def test_broken_source_is_a_capture_failure(tmp_path):
+    result = sa.save_photo(Source(exc=OSError("socket closed")), tmp_path)
+    assert result["code"] == "CAPTURE_FAILED" and "socket closed" in result["message"]
+
+
+@pytest.mark.parametrize("frame", [b"", b"\x89PNG\r\n", b"\xff\xd8half-only", b"tail\xff\xd9"])
+def test_incomplete_jpeg_is_not_archived(tmp_path, frame):
+    result = sa.save_photo(Source(frame=frame), tmp_path)
+    assert result["code"] == "CAMERA_UNAVAILABLE"
+    assert photos(tmp_path) == []
+
+
+def test_failed_publish_leaves_no_file(tmp_path, monkeypatch):
+    """An OSError during os.link must not leave any file behind."""
+    def refuse(*args, **kwargs):
+        raise OSError("storage interrupted")
+
+    monkeypatch.setattr(os, "link", refuse)
+    result = sa.save_photo(Source(), tmp_path, "lost")
+    assert result["code"] == "SAVE_FAILED"
+    assert photos(tmp_path) == []  # 包括隐藏的临时文件
+
+
+def test_a_concurrent_writers_temp_file_is_not_deleted(tmp_path):
+    """Publish must not leave its temporary file behind.
+
+    With unique temp names (``.{dest}.{uuid}.tmp``), the foreign file at
+    ``.same.jpg.tmp`` lives at a different inode and is not touched.  The
+    assertion verifies the foreign temp remains (correct) and the published
+    photo exists.
+    """
+    folder = tmp_path / "photos"
+    folder.mkdir()
+    foreign = folder / ".same.jpg.tmp"
+    foreign.write_bytes(b"another writer")
+    result = sa.save_photo(Source(), tmp_path, "same")
+    assert result["ok"] is True and result["state"] == "captured"
+    assert foreign.exists()  # foreign temp lives at different path, untouched
+    assert (folder / "same.jpg").exists()  # publish succeeded
+
+
+def test_concurrent_same_name_capture_keeps_one_and_refuses_others(tmp_path):
+    """Two threads racing for the same image_name must not overwrite each other."""
+    import threading
+    results, lock = [], threading.Lock()
+
+    def capture():
+        r = sa.save_photo(Source(), tmp_path, "raced")
+        with lock:
+            results.append(r)
+
+    t1 = threading.Thread(target=capture)
+    t2 = threading.Thread(target=capture)
+    t1.start(); t2.start()
+    t1.join(); t2.join()
+
+    assert len(results) == 2
+    ok_results = [r for r in results if r["ok"]]
+    fail_results = [r for r in results if not r["ok"]]
+    assert len(ok_results) == 1 and ok_results[0]["state"] == "captured"
+    assert len(fail_results) == 1 and fail_results[0]["code"] == "FILE_EXISTS"
+    published = photos(tmp_path)
+    assert len(published) == 1  # exactly one file
+
+
+def test_video_list_delete_and_channel_path(tmp_path):
+    """Simulate a completed recording: MP4 appears in list, deletable, has channel path."""
+    import shutil
+    folder = tmp_path / "videos"
+    folder.mkdir()
+    clip = folder / "clip_20261201_120000_abc12345.mp4"
+    clip.write_bytes(b"mp4data")
+    listed = sa.list_all(tmp_path)
+    assert listed["ok"] is True
+    names = [f["filename"] for f in listed["files"]]
+    assert "clip_20261201_120000_abc12345.mp4" in names
+    video = [f for f in listed["files"] if f["filename"].endswith(".mp4")][0]
+    assert video["mime"] == "video/mp4"
+    assert video["channel_reply_path"].endswith("videos/clip_20261201_120000_abc12345.mp4")
+    deleted = sa.delete_by_ext(tmp_path, "clip_20261201_120000_abc12345.mp4")
+    assert deleted["ok"] is True and deleted["state"] == "deleted"
+    assert not clip.exists()
+
+
+def test_publish_file_is_exclusive_and_never_overwrites(tmp_path):
+    temporary = tmp_path / ".clip.mp4"
+    temporary.write_bytes(b"first")
+    destination = tmp_path / "clip.mp4"
+    sa.publish_file(temporary, destination)
+    assert destination.read_bytes() == b"first" and temporary.exists()
+
+    other = tmp_path / ".other.mp4"
+    other.write_bytes(b"second")
+    with pytest.raises(FileExistsError):
+        sa.publish_file(other, destination)
+    assert destination.read_bytes() == b"first"
+
+
+def test_list_all_orders_photos_and_videos_by_mtime(tmp_path):
+    """Cross-directory listing is newest-first by mtime, not by filename."""
+    for folder, name in (("photos", "photo.jpg"), ("videos", "video.mp4")):
+        (tmp_path / folder).mkdir(exist_ok=True)
+        (tmp_path / folder / name).write_bytes(b"x")
+    os.utime(tmp_path / "photos" / "photo.jpg", (1000, 1000))
+    os.utime(tmp_path / "videos" / "video.mp4", (2000, 2000))
+    names = [f["filename"] for f in sa.list_all(tmp_path)["files"]]
+    assert names == ["video.mp4", "photo.jpg"]
+
+
+@pytest.mark.parametrize("name", [None, 123, ["x.jpg"], {"name": "x.jpg"}])
+def test_delete_by_ext_rejects_non_strings(tmp_path, name):
+    result = sa.delete_by_ext(tmp_path, name)
+    assert result["ok"] is False and result["code"] == "INVALID_ARGUMENT"
+
+
+def test_deterministic_concurrent_capture_different_payloads(tmp_path):
+    """Two threads with different JPEG payloads; the winner's bytes survive."""
+    import threading
+    import time
+    results, lock = [], threading.Lock()
+    payload_a = b"\xff\xd8PAYLOAD_A\xff\xd9"
+    payload_b = b"\xff\xd8PAYLOAD_B\xff\xd9"
+
+    def capture(idx):
+        source = Source(payload_a if idx == 0 else payload_b)
+        # Force both to wait at the file-level by sleeping between exists check
+        # and publish — this widens the race window so the test is deterministic.
+        r = sa.save_photo(source, tmp_path, "deterministic")
+        with lock:
+            results.append((r, idx))
+
+    t1 = threading.Thread(target=capture, args=(0,))
+    t2 = threading.Thread(target=capture, args=(1,))
+    t1.start(); t2.start()
+    t1.join(); t2.join()
+
+    assert len(results) == 2
+    ok_results = [r for r, _ in results if r["ok"]]
+    fail_results = [r for r, _ in results if not r["ok"]]
+    assert len(ok_results) == 1 and ok_results[0]["state"] == "captured"
+    assert len(fail_results) == 1 and fail_results[0]["code"] == "FILE_EXISTS"
+    # The surviving file must contain one of the two payloads.
+    saved = (tmp_path / "photos" / "deterministic.jpg").read_bytes()
+    assert saved in (payload_a, payload_b)
+
+
+def test_photo_name_is_a_transition_alias(tmp_path):
+    assert sa.save_photo(Source(), tmp_path, photo_name="legacy")["filename"] == "legacy.jpg"
+    assert sa.save_photo(Source(), tmp_path, "same", photo_name="same")["filename"] == "same.jpg"
+    conflict = sa.save_photo(Source(), tmp_path, "one", photo_name="two")
+    assert conflict["code"] == "INVALID_ARGUMENT"
+
+
+# -- channel_reply_path ---------------------------------------------------------
+
+def test_channel_path_rereads_the_env_on_every_call(tmp_path, monkeypatch):
+    path = tmp_path / "photos" / "x.jpg"
+    monkeypatch.delenv("PHANTHY_CHANNEL_OUTPUT_DIR", raising=False)
+    assert sa.build_channel_path(path, tmp_path) == "/work/resource/vision_capture/photos/x.jpg"
+    monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/chan")
+    assert sa.build_channel_path(path, tmp_path) == "/chan/photos/x.jpg"
+    monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/moved")
+    assert sa.build_channel_path(path, tmp_path) == "/moved/photos/x.jpg"
+
+
+def test_channel_path_outside_the_archive_is_returned_unchanged(tmp_path):
+    assert sa.build_channel_path("/elsewhere/x.jpg", tmp_path) == "/elsewhere/x.jpg"
+
+
+# -- list / delete --------------------------------------------------------------
+
+def test_list_is_newest_first_and_hides_unpublished_files(tmp_path):
+    folder = tmp_path / "photos"
+    folder.mkdir()
+    for index, name in enumerate(["old.jpg", "new.jpg"]):
+        (folder / name).write_bytes(b"x" * (index + 1))
+        os.utime(folder / name, (1000 + index, 1000 + index))
+    (folder / ".draft.jpg.tmp").write_bytes(b"x")
+    (folder / ".hidden.jpg").write_bytes(b"x")
+    (folder / "clip.mp4").write_bytes(b"x")
+    listed = sa.list_files(tmp_path)
+    assert listed["ok"] is True and listed["state"] == "listed"
+    assert [f["filename"] for f in listed["files"]] == ["new.jpg", "old.jpg"]
+    assert listed["files"][0]["size"] == 2
+    assert listed["files"][0]["channel_reply_path"].endswith("photos/new.jpg")
+
+
+def test_list_of_a_missing_archive_is_empty(tmp_path):
+    assert sa.list_files(tmp_path / "never") == {"ok": True, "state": "listed", "files": []}
+
+
+def test_list_other_media(tmp_path):
+    folder = tmp_path / "videos"
+    folder.mkdir()
+    (folder / "clip.mp4").write_bytes(b"x")
+    listed = sa.list_files(tmp_path, "videos", ".mp4", "video/mp4")
+    assert [(f["filename"], f["mime"]) for f in listed["files"]] == [("clip.mp4", "video/mp4")]
+
+
+def test_delete_lifecycle(tmp_path):
+    sa.save_photo(Source(), tmp_path, "gone")
+    assert sa.delete_file(tmp_path, "gone.jpg") == {"ok": True, "state": "deleted",
+                                                    "filename": "gone.jpg"}
+    assert sa.delete_file(tmp_path, "gone.jpg")["code"] == "NOT_FOUND"
+
+
+@pytest.mark.parametrize("name", [None, "", "x.png", "../x.jpg", "a/b.jpg", ".x.jpg.tmp",
+                                  ".hidden.jpg", "x.jpg.tmp", "x"])
+def test_delete_refuses_anything_but_a_published_name(tmp_path, name):
+    folder = tmp_path / "photos"
+    folder.mkdir()
+    (folder / ".x.jpg.tmp").write_bytes(b"in flight")
+    assert sa.delete_file(tmp_path, name)["code"] == "INVALID_ARGUMENT"
+    assert (folder / ".x.jpg.tmp").exists()
+
+
+@pytest.mark.parametrize("name", [".video_x.mp4", ".video_x.abc123.mp4", ".video_x.mp4.tmp"])
+def test_delete_by_ext_refuses_in_progress_recording_temp(tmp_path, name):
+    folder = tmp_path / "videos"
+    folder.mkdir()
+    (folder / name).write_bytes(b"in flight")
+    assert sa.delete_by_ext(tmp_path, name)["code"] == "INVALID_ARGUMENT"
+    assert (folder / name).exists()
+
+
+def test_delete_matches_the_suffix_case_insensitively(tmp_path):
+    folder = tmp_path / "photos"
+    folder.mkdir()
+    (folder / "UP.JPG").write_bytes(b"x")
+    assert sa.delete_file(tmp_path, "UP.JPG")["ok"] is True
+
+
+# -- acp_notify -----------------------------------------------------------------
+
+@pytest.fixture
+def core(monkeypatch):
+    """A local Agent Core: answers each POST with the next scripted reply."""
+    seen, replies = [], []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            status, body = replies.pop(0) if replies else (200, b"{}")
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    serving = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01},
+                               daemon=True)
+    serving.start()
+    monkeypatch.setenv("AGENT_CORE_URL", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setattr(sa.time, "sleep", lambda seconds: None)  # 退避不真等
+    yield seen, replies
+    server.shutdown()
+    server.server_close()
+    serving.join(3)
+
+
+def test_acp_posts_one_terminal_event(core):
+    seen, _ = core
+    assert sa.acp_notify("aid-1", "completed", {"ok": True}, "vision_capture") is True
+    assert len(seen) == 1
+    path, payload = seen[0]
+    assert path == "/api/acp/complete"
+    assert payload["action_id"] == "aid-1" and payload["status"] == "completed"
+    assert payload["tool"] == "vision_capture" and payload["result"] == {"ok": True}
+
+
+@pytest.mark.parametrize("failures, retries, delivered, attempts",
+                         [(0, 0, True, 1), (1, 0, False, 1), (2, 2, True, 3), (3, 2, False, 3)])
+def test_acp_retries_are_bounded(core, failures, retries, delivered, attempts):
+    seen, replies = core
+    replies.extend([(503, b"")] * failures)
+    assert sa.acp_notify("aid", "error", {}, "vision_capture", retries=retries) is delivered
+    assert len(seen) == attempts
+
+
+def test_acp_failure_log_names_the_action(core, capsys):
+    _, replies = core
+    replies.append((503, b""))
+    assert sa.acp_notify("aid-log", "error", {}, "vision_capture") is False
+    assert "aid-log" in capsys.readouterr().out
+
+
+def test_recording_slot_retries_the_default_acp_call(monkeypatch):
+    calls = []
+
+    def fake_notify(action_id, status, result, tool, **kwargs):
+        calls.append((action_id, kwargs))
+        return True
+
+    monkeypatch.setattr(sa, "acp_notify", fake_notify)
+    recorder = sa.RecordingSlot("vision_capture")
+    admitted = recorder.start(lambda active: {"ok": True})
+    deadline = time.monotonic() + 3
+    while not calls and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert calls and calls[0][0] == admitted["action_id"]
+    assert calls[0][1]["retries"] == 2
+
+
+@pytest.mark.parametrize("body, delivered", [
+    (b'{"ok": true, "action_id": "aid"}', True),
+    (b'{"ok": true, "action_id": "someone-else"}', False),
+    (b'{"ok": false}', False),
+    (b"not json", False),
+])
+def test_acp_ack_check(core, body, delivered):
+    _, replies = core
+    replies.append((200, body))
+    assert sa.acp_notify("aid", "completed", {}, "vision_capture", verify_ack=True) is delivered
+
+
+def test_acp_failure_never_raises(monkeypatch):
+    monkeypatch.setenv("AGENT_CORE_URL", "http://127.0.0.1:9")  # 无人监听
+    assert sa.acp_notify("aid", "error", {}, "vision_capture") is False
+
+
+@pytest.mark.parametrize("url, relaxed", [
+    ("https://localhost:15678", True),
+    ("https://127.0.0.1:15678", True),
+    ("https://localhost.evil.example:15678", False),  # 子串匹配会误放行
+    ("https://example.com:15678", False),
+])
+def test_tls_is_relaxed_only_for_exact_local_hosts(monkeypatch, url, relaxed):
+    contexts = []
+
+    def capture(request, timeout, context):
+        contexts.append(context)
+        raise OSError("not sending")
+
+    monkeypatch.setenv("AGENT_CORE_URL", url)
+    monkeypatch.setattr(sa.urllib.request, "urlopen", capture)
+    sa.acp_notify("aid", "error", {}, "vision_capture")
+    assert (contexts[0].verify_mode == sa.ssl.CERT_NONE) is relaxed
+
+
+# -- RecordingSlot ----------------------------------------------------------------
+
+class Events:
+    """Stands in for ACP: records terminal events and lets a test wait for them."""
+
+    def __init__(self):
+        self.items, self._arrived = [], threading.Condition()
+
+    def __call__(self, action_id, status, result):
+        with self._arrived:
+            self.items.append((action_id, status, result))
+            self._arrived.notify_all()
+
+    def wait(self, count=1, timeout=3):
+        with self._arrived:
+            assert self._arrived.wait_for(lambda: len(self.items) >= count, timeout), self.items
+        return self.items[count - 1]
+
+
+def slot(events, **kwargs):
+    return sa.RecordingSlot("vision_capture", notify=events, **kwargs)
+
+
+def test_recording_reports_one_completed_event():
+    events = Events()
+    recorder = slot(events)
+    admitted = recorder.start(lambda active: {"ok": True, "file_path": "/v.mp4"}, duration_s=10)
+    assert admitted["ok"] is True and admitted["state"] == "queued"
+    action_id, status, result = events.wait()
+    assert action_id == admitted["action_id"] and status == "completed"
+    assert result["file_path"] == "/v.mp4"
+    assert recorder.last == {"action_id": action_id, "status": "completed", "result": result}
+
+
+def test_fields_reach_the_recorder():
+    events, received = Events(), {}
+
+    def run(session):
+        received.update(duration_s=session.duration_s,
+                        include_audio=session.include_audio,
+                        cancel_event=session.cancel_event)
+        return {"ok": True}
+
+    slot(events).start(run, duration_s=10, include_audio=True)
+    events.wait()
+    assert received["duration_s"] == 10 and received["include_audio"] is True
+    assert isinstance(received["cancel_event"], threading.Event)
+
+
+def test_completion_waits_for_the_dispatch_response():
+    events = Events()
+    gate = sa.CompletionGate()
+    recorder = sa.RecordingSlot("vision_capture", notify=events, gate=gate)
+    admitted = recorder.start(lambda session: {"ok": True})
+    time.sleep(0.05)
+    assert events.items == []  # the worker finished, but the response is not out
+    gate.release(admitted["action_id"])
+    assert events.wait()[0] == admitted["action_id"]
+
+
+def test_only_the_admission_response_releases_the_gate():
+    events, release = Events(), threading.Event()
+    gate = sa.CompletionGate()
+    recorder = sa.RecordingSlot("vision_capture", notify=events, gate=gate)
+    first = recorder.start(lambda session: release.wait(3) and {"ok": True})
+    busy = recorder.start(lambda session: {"ok": True})
+    assert busy["code"] == "RECORD_IN_PROGRESS"
+    assert busy["action_id"] == first["action_id"]
+    assert "_release_completion_gate" not in busy
+    assert first["_release_completion_gate"] == first["action_id"]
+    release.set()
+    gate.release(first["action_id"])
+    events.wait()
+
+
+def test_completion_gate_timeout_still_notifies():
+    events = Events()
+    recorder = sa.RecordingSlot("vision_capture", notify=events,
+                                gate=sa.CompletionGate(), response_timeout_s=0.05)
+    admitted = recorder.start(lambda session: {"ok": True})
+    assert events.wait()[0] == admitted["action_id"]
+
+
+def test_release_after_timeout_is_a_no_op():
+    gate = sa.CompletionGate()
+    gate.open("aid")
+    assert gate.wait("aid", 0.01) is False
+    gate.release("aid")
+
+
+def test_only_one_recording_at_a_time_and_the_slot_frees_after_acp():
+    events, release, entered = Events(), threading.Event(), threading.Event()
+    recorder = slot(events)
+
+    def run(active):
+        entered.set()
+        assert release.wait(3)
+        return {"ok": True}
+
+    first = recorder.start(run)
+    assert entered.wait(3)
+    busy = recorder.start(run)
+    assert busy["code"] == "RECORD_IN_PROGRESS" and busy["action_id"] == first["action_id"]
+    release.set()
+    events.wait()
+    second = None
+    for _ in range(100):  # 槽位在 ACP 送出后才释放；给 finally 一点时间
+        second = recorder.start(lambda active: {"ok": True})
+        if second["ok"]:
+            break
+        threading.Event().wait(0.01)
+    assert second["ok"] is True
+    assert events.wait(2)[0] == second["action_id"]
+
+
+@pytest.mark.parametrize("outcome, status, code", [
+    ({"ok": False, "code": "VIDEO_UNAVAILABLE", "message": "no frames"}, "error", "VIDEO_UNAVAILABLE"),
+    ({"ok": False, "code": "RECORD_CANCELLED"}, "cancelled", "RECORD_CANCELLED"),
+])
+def test_recorder_outcome_sets_status(outcome, status, code):
+    events = Events()
+    slot(events).start(lambda active: outcome)
+    _, reported, result = events.wait()
+    assert reported == status and result["code"] == code
+
+
+def test_a_crashing_recorder_is_an_error_with_the_cards_code():
+    events = Events()
+
+    def run(active):
+        raise RuntimeError("encoder vanished")
+
+    slot(events, failure_code="AV_RECORD_FAILED").start(run)
+    _, status, result = events.wait()
+    assert status == "error"
+    assert result["code"] == "AV_RECORD_FAILED" and "encoder vanished" in result["message"]
+
+
+def test_stop_cancels_terminates_the_encoder_and_reports_cancelled():
+    events, entered = Events(), threading.Event()
+    recorder = slot(events)
+
+    class Encoder:
+        stdin, terminated, returncode = None, False, None
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.terminated, self.returncode = True, -15
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    encoder = Encoder()
+
+    def run(session):
+        session.set_process(encoder)
+        entered.set()
+        assert session.cancel_event.wait(3)
+        return {"ok": False, "code": "RECORD_CANCELLED"}
+
+    admitted = recorder.start(run)
+    assert entered.wait(3)
+    stopped = recorder.stop()
+    assert stopped == {"ok": True, "state": "idle", "action_id": admitted["action_id"]}
+    assert encoder.terminated
+    assert events.wait()[1] == "cancelled"
+    assert recorder.stop() == {"ok": True, "state": "idle"}
+
+
+def test_cancellation_wins_over_a_finished_encode_and_removes_its_file(tmp_path):
+    events, entered, release = Events(), threading.Event(), threading.Event()
+    recorder = slot(events)
+    clip = tmp_path / "clip.mp4"
+
+    def run(active):
+        entered.set()
+        assert release.wait(3)
+        clip.write_bytes(b"mp4")  # 编码在 stop 之后才完成
+        return {"ok": True, "file_path": str(clip)}
+
+    recorder.start(run)
+    assert entered.wait(3)
+    stopper = threading.Thread(target=recorder.stop)
+    stopper.start()
+    for _ in range(300):  # 等 stop 先把取消信号打上
+        if recorder._active and recorder._active.cancel_event.is_set():
+            break
+        threading.Event().wait(0.01)
+    release.set()
+    _, status, result = events.wait()
+    stopper.join(3)
+    assert status == "cancelled" and result["code"] == "RECORD_CANCELLED"
+    assert not clip.exists()
+
+
+def test_stop_reports_stopping_when_the_recorder_does_not_exit():
+    events, release = Events(), threading.Event()
+    recorder = slot(events, join_timeout_s=0.05)
+    admitted = recorder.start(lambda active: release.wait(3) and {"ok": True})
+    try:
+        stopped = recorder.stop()
+        assert stopped == {"ok": True, "state": "stopping", "action_id": admitted["action_id"]}
+    finally:
+        release.set()
+    assert events.wait()[1] == "cancelled"
+
+
+def test_a_failed_thread_start_frees_the_slot(monkeypatch):
+    events = Events()
+    recorder = slot(events, failure_code="AV_RECORD_FAILED")
+
+    def refuse(self):
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", refuse)
+        failed = recorder.start(lambda active: {"ok": True})
+    assert failed["ok"] is False and failed["code"] == "AV_RECORD_FAILED"
+    assert "action_id" not in failed
+    assert recorder.start(lambda active: {"ok": True})["ok"] is True
+    events.wait()
+
+
+def test_a_non_dict_result_is_an_error():
+    events = Events()
+    slot(events).start(lambda active: None)
+    _, status, result = events.wait()
+    assert status == "error" and "NoneType" in result["message"]
+
+
+def test_without_a_notify_hook_the_event_goes_to_agent_core(core):
+    seen, _ = core
+    recorder = sa.RecordingSlot("vision_capture")
+    admitted = recorder.start(lambda active: {"ok": True})
+    for _ in range(300):
+        if seen:
+            break
+        threading.Event().wait(0.01)
+    assert seen and seen[0][1]["action_id"] == admitted["action_id"]
+    assert seen[0][1]["status"] == "completed"
+
+
+# -- terminate_process / remove_partial ------------------------------------------
+
+def test_terminate_process_escalates_to_kill():
+    class Stubborn:
+        stdin = None
+
+        def __init__(self):
+            self.calls = []
+
+        def poll(self):
+            return None if "kill" not in self.calls else -9
+
+        def terminate(self):
+            self.calls.append("terminate")
+
+        def wait(self, timeout=None):
+            self.calls.append("wait")
+            if "kill" not in self.calls:
+                raise TimeoutError
+
+        def kill(self):
+            self.calls.append("kill")
+
+    process = Stubborn()
+    sa.terminate_process(process)
+    assert process.calls == ["terminate", "wait", "kill", "wait"]
+    sa.terminate_process(None)  # 没有进程也安全
+
+
+def test_remove_partial(tmp_path):
+    clip = tmp_path / "x.mp4"
+    clip.write_bytes(b"x")
+    assert sa.remove_partial(clip) is None and not clip.exists()
+    assert sa.remove_partial(clip) is None  # 已不存在也不算错

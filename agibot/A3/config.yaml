@@ -68,6 +68,13 @@ plugins:
     enabled: true
   estop:
     enabled: true
+  vision_capture:
+    enabled: true
+    # 拍照/录像卡（胸前 D457 RGB）：照片存 photos/（JPEG），录像存 videos/
+    # （固定 10 秒，H.264 + AAC，音频必选，需要镜像里的 ffmpeg 与 mic 流）。
+    output_dir: "/opt/phanthy-motus/data/vision_capture"
+    # 缓存帧超过这个秒数就拒绝拍照（预览流停了不能把旧画面当新照片存档）。
+    max_frame_age_s: 2.0
   # --- actuators ---
   mc_mode:
     enabled: true
