@@ -55,6 +55,11 @@ def test_driver_image_copies_modules_but_no_local_model_assets():
     assert "ball.add_freejoint(name='pingpong_ball_joint')" in dockerfile
     assert '<body name="cardboard_box" pos="0.190 0.361 0"' in dockerfile
     assert 'mj_step(model, data, nstep=50)' in dockerfile
+    assert '<headlight ambient="0.28 0.28 0.28"' in dockerfile
+    assert dockerfile.count('type="directional"') == 2
+    for material in ('alu_slat', 'cardboard_mat', 'pingpong_mat'):
+        assert f'<material name="{material}"' in dockerfile
+    assert 'size="0.64 0.48 0.025"' in dockerfile and 'for i in range(32)' in dockerfile
     assert 'pip3 install --no-cache-dir -i "${PYPI_MIRROR}" uv==0.9.18' in dockerfile
     assert 'uv pip install --default-index "${PYPI_MIRROR}" --only-binary=:all:' in dockerfile
     assert 'libegl1 libgl1 libopengl0' in dockerfile

@@ -6,9 +6,10 @@ hardware_model: fr3_sim
 image_name: franka-fr3-sim
 port: 15712
 mcp_url: "http://localhost:15712/mcp"
-description: "MuJoCo Franka FR3 simulation driver exposing servo (motus.control/1 and motus.sync_chunk/1) and cameras (top/wrist JPEG) via ROS 2 DDS and MCP."
+description: "MuJoCo Franka FR3 simulation driver exposing servo, top/wrist JPEG cameras and vision_pick_and_drop via ROS 2 DDS and MCP."
 build_context_extras:
   - ../../common
 cards:
   - {name: servo, type: actuator}
   - {name: cameras, type: sensor}
+  - {name: vision_pick_and_drop, type: actuator}

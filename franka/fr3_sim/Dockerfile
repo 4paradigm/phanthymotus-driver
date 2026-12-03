@@ -121,14 +121,23 @@ for entries in (left.keys, left.actuators, left.equalities, left.tendons, left.j
 workcell = mujoco.MjSpec.from_string('''<mujoco model="FR3 pingpong workcell">
   <compiler angle="radian" meshdir="assets"/>
   <option integrator="implicitfast" timestep="0.002" gravity="0 0 -9.81" cone="elliptic" impratio="10"/>
+  <visual>
+    <headlight ambient="0.28 0.28 0.28" diffuse="0.20 0.20 0.20" specular="0.06 0.06 0.06"/>
+  </visual>
+  <asset>
+    <material name="alu_slat" rgba="0.48 0.50 0.53 1" specular="0.25" shininess="0.35" reflectance="0.04"/>
+    <material name="cardboard_mat" rgba="0.46 0.31 0.18 1" specular="0.03" shininess="0.05"/>
+    <material name="pingpong_mat" rgba="0.96 0.42 0.04 1" specular="0.08" shininess="0.15"/>
+  </asset>
   <worldbody>
-    <light pos="0 0.3 2" dir="0 0 -1" type="directional" diffuse="0.9 0.9 0.9"/>
+    <light pos="0.4 0.85 2.0" dir="-0.15 -0.35 -0.92" type="directional" diffuse="0.45 0.45 0.45" specular="0.10 0.10 0.10" castshadow="true"/>
+    <light pos="-0.6 0.05 1.8" dir="0.25 0.15 -0.95" type="directional" diffuse="0.25 0.25 0.25" specular="0.05 0.05 0.05" castshadow="false"/>
     <geom name="floor" type="plane" pos="0 0 -0.75" size="3 3 0.05" rgba="0.18 0.18 0.18 1"/>
     <body name="table">
-      <geom name="tabletop" type="box" pos="0 0.35 -0.025" size="0.70 0.50 0.025" friction="1 0.005 0.0001" rgba="0.35 0.36 0.37 1"/>
+      <geom name="tabletop" type="box" pos="0 0.35 -0.025" size="0.64 0.48 0.025" friction="1 0.005 0.0001" rgba="0.16 0.17 0.19 1"/>
     </body>
     <body name="pedestal" pos="0 0 0.36">
-      <geom type="box" size="0.20 0.08 0.36" rgba="0.63 0.65 0.67 1"/>
+      <geom type="box" size="0.20 0.08 0.36" rgba="0.52 0.54 0.57 1"/>
       <geom name="right_flange" type="box" pos="0.196 0 0.281" size="0.004 0.075 0.07" rgba="0.32 0.34 0.36 1"/>
       <geom name="left_flange" type="box" pos="-0.196 0 0.281" size="0.004 0.075 0.07" rgba="0.32 0.34 0.36 1"/>
     </body>
@@ -143,19 +152,19 @@ workcell = mujoco.MjSpec.from_string('''<mujoco model="FR3 pingpong workcell">
       <geom pos="0 .0625 .0265" size=".05 .0025 .0225"/>
     </body>
   </worldbody>
-  <default><default class="cardboard"><geom type="box" rgba="0.58 0.40 0.24 1"/></default></default>
+  <default><default class="cardboard"><geom type="box" material="cardboard_mat"/></default></default>
 </mujoco>''')
 box = mujoco.mjtGeom.mjGEOM_BOX
-for i in range(35):
-    workcell.body('table').add_geom(type=box, pos=(-.68 + .04*i, .35, .0001),
-                                   size=(.017, .50, .0001), rgba=(.68, .70, .73, 1),
+for i in range(32):
+    workcell.body('table').add_geom(type=box, pos=(-.62 + .04*i, .35, .0002),
+                                   size=(.0175, .48, .0002), material='alu_slat',
                                    contype=0, conaffinity=0)
 workcell.attach(right, prefix='', site=workcell.site('right_mount'))
 workcell.attach(left, prefix='left_', site=workcell.site('left_mount'))
 ball = workcell.worldbody.add_body(name='pingpong_ball', pos=ball_pos)
 ball.add_freejoint(name='pingpong_ball_joint')
 ball.add_geom(type=mujoco.mjtGeom.mjGEOM_SPHERE, size=(.020, 0, 0), mass=.005,
-              rgba=(1., .45, .05, 1.), **contact)
+              material='pingpong_mat', **contact)
 workcell.add_key(name='home', qpos=[*q_right, .04, .04, *ball_pos, 1, 0, 0, 0],
                  ctrl=[*q_right, 255])
 

@@ -7,6 +7,9 @@ from io import BytesIO
 import math
 import os
 import time
+from uuid import uuid4
+
+import numpy as np
 
 # Same margin-adjusted limits as franka/fr3/servo.py; no hardware imports.
 LOWER = tuple(q + .01 for q in (-2.9007, -1.8361, -2.9007, -3.077, -2.8763, .4398, -3.0508))
@@ -15,6 +18,26 @@ ARM = tuple(f'fr3_joint{i}' for i in range(1, 8))
 FINGERS = ('hand_finger_joint1', 'hand_finger_joint2')
 HAND_OPEN = .08
 GRASP_ON, GRASP_OFF = .35, .15
+OBS_Q = tuple(math.radians(x) for x in (42.22, 17.33, -33.17, -143.85, -115.56, 138.58, 26.82))
+PINCH_LOCAL = (0., 0., .1034)
+
+
+def _unit(vector):
+    norm = np.linalg.norm(vector)
+    if not np.isfinite(norm) or norm < 1e-8:
+        raise ValueError('Degenerate projection direction')
+    return vector / norm
+
+
+def _bounded(value, limit):
+    return type(value) in (int, float) and -limit <= value <= limit
+
+
+def _pair(values, limit):
+    if not isinstance(values, (tuple, list)) or len(values) != 2 or not all(
+            _bounded(value, limit) for value in values):
+        raise ValueError(f'Expected two coordinates within ±{limit}')
+    return values
 
 
 def _require_egl():
@@ -86,6 +109,8 @@ class Engine:
         self.mj = mj
         self.model = m = _load_model(mj, scene_path, top_camera, wrist_camera, width, height)
         self.data = mj.MjData(m)
+        self.width, self.height = width, height
+        self.hand_body = mj.mj_name2id(m, mj.mjtObj.mjOBJ_BODY, 'hand_hand')
         self.objects = {name: bid for name in ('pingpong_ball', 'cardboard_box')
                         if (bid := mj.mj_name2id(m, mj.mjtObj.mjOBJ_BODY, name)) >= 0}
         self._now_mono, self._now_epoch_ns = now_mono, now_epoch_ns
@@ -107,6 +132,7 @@ class Engine:
         self.qpos = [int(m.jnt_qposadr[j]) for j in arm_joint]
         self.qvel = [int(m.jnt_dofadr[j]) for j in arm_joint]
         self.finger_qpos = [int(m.jnt_qposadr[j]) for j in finger_joint]
+        self.finger_bodies = set(m.jnt_bodyid[finger_joint])
         self.arm_ctrl = [self._position_actuator(j, lo, hi) for j, lo, hi in zip(arm_joint, LOWER, UPPER)]
         hand_actuators = [self._joint_actuators(j) for j in finger_joint]
         if all(hand_actuators):
@@ -183,6 +209,7 @@ class Engine:
                 self.mj.mj_step(self.model, self.data, nstep=min(ticks, max(1, int(.1 / dt))))
 
     def reset(self):
+        self._observation = None
         self.mj.mj_resetDataKeyframe(self.model, self.data, self.home)
         q = self.data.qpos[self.qpos]
         if not all(lo <= x <= hi for x, lo, hi in zip(q, LOWER, UPPER)):
@@ -216,7 +243,8 @@ class Engine:
             self.data.ctrl[self.arm_ctrl] = self.data.qpos[self.qpos].clip(LOWER, UPPER)
             width = self._width()
             self.closed_target = self._is_grasped(width)
-            self._set_width(width)
+            if not self.closed_target:
+                self._set_width(width)
         else:
             *q, closure = action
             self.data.ctrl[self.arm_ctrl] = q
@@ -251,6 +279,14 @@ class Engine:
                'images': images}
         if self.objects:
             obs['objects'] = {name: self.data.xpos[bid].tolist() for name, bid in self.objects.items()}
+            ball = self.objects.get('pingpong_ball')
+            fingers = set()
+            if ball is not None and self.closed_target:
+                for contact in self.data.contact:
+                    a, b = self.model.geom_bodyid[contact.geom]
+                    if contact.dist <= 0 and ball in (a, b):
+                        fingers.add(b if a == ball else a)
+            obs['hand']['grasped_object'] = 'pingpong_ball' if self.finger_bodies <= fingers else None
         return obs
 
     def close(self):
@@ -259,8 +295,128 @@ class Engine:
             self.renderer = None
         return {}
 
+    def capture_observation(self):
+        self._observation = None
+        self._tick()
+        self.mj.mj_forward(self.model, self.data)
+        renderer = self.renderer
+        if not hasattr(renderer, 'enable_depth_rendering'):
+            raise RuntimeError('Renderer does not support depth capture')
+        camera = self.cameras['wrist']
+        renderer.enable_depth_rendering()
+        try:
+            renderer.update_scene(self.data, camera=camera)
+            depth = renderer.render().copy()
+        finally:
+            renderer.disable_depth_rendering()
+        width, height = self.width, self.height
+        if depth.shape != (height, width):
+            raise ValueError('Unexpected wrist depth dimensions')
+        cid = self.model.camera(camera).id
+        cam_pos = self.data.cam_xpos[cid].copy()
+        cam_mat = self.data.cam_xmat[cid].reshape(3, 3).copy()
+        fovy = float(self.model.cam_fovy[cid])
+        focal = height / (2 * math.tan(math.radians(fovy) / 2))
+        objects = []
+        for name, bid in self.objects.items():
+            pt = self.data.xpos[bid]
+            x, y, z = cam_mat.T @ (pt - cam_pos)
+            if z >= 0:
+                continue
+            nx, ny = -2 * focal * x / (z * width), 2 * focal * y / (z * height)
+            if abs(nx) <= 1 and abs(ny) <= 1:
+                objects.append(dict(name=name, position=[round(float(nx), 3), round(float(ny), 3)],
+                                    confidence=1., world_xyz=pt.round(4).tolist()))
+        obs_id, q = uuid4().hex, self.data.qpos[self.qpos].copy()
+        self._observation = dict(id=obs_id, depth=depth, cam_pos=cam_pos, cam_mat=cam_mat,
+                                 fovy=fovy, width=width, height=height, q=q)
+        return dict(observation_id=obs_id, width=width, height=height,
+                    joint_deg=np.degrees(q).round(2).tolist(), objects=objects)
+
+    def plan_pick_place(self, *, mode, start_xy, target_xy=None, delta_xy_mm=None,
+                        rotation_deg=0., observation_id=None):
+        obs = self._observation
+        if obs is None or observation_id is not None and observation_id != obs['id']:
+            raise ValueError('A matching observation is required')
+        if mode not in ('grab_to', 'grab_by') or not _bounded(rotation_deg, 180):
+            raise ValueError('Invalid pick-and-place mode or rotation')
+        cam_pos, cam_mat = obs['cam_pos'], obs['cam_mat']
+        width, height = obs['width'], obs['height']
+        focal = height / (2 * math.tan(math.radians(obs['fovy']) / 2))
+
+        def surface(xy):
+            nx, ny = _pair(xy, 1)
+            x, y = min(round((nx + 1) * width / 2), width - 1), min(round((ny + 1) * height / 2), height - 1)
+            patch = obs['depth'][max(0, y-2):y+3, max(0, x-2):x+3]
+            valid = patch[(patch > 0) & (patch < 5)]
+            if valid.size < 3:
+                raise ValueError('Insufficient valid wrist depth')
+            z = float(np.median(valid))
+            return cam_pos + cam_mat @ np.array([(x+.5-width/2)*z/focal, -(y+.5-height/2)*z/focal, -z])
+
+        pick = surface(start_xy)
+        pick += .018 * _unit(pick - cam_pos)
+        pick[2] = np.clip(pick[2], .020, .30)
+        if mode == 'grab_to':
+            place = surface(target_xy)
+            place[2] = np.clip(place[2] + .055, .075, .35)
+        else:
+            dx, dy = _pair(delta_xy_mm, 500)
+            place = pick.copy()
+            place[:2] += (dx * _unit(cam_mat[:2, 0]) + dy * _unit(-cam_mat[:2, 1])) / 1000
+            place[2] = max(.075, pick[2] + .055)
+
+        if self.hand_body < 0:
+            raise ValueError('No wrist hand body for planning')
+        data = self.mj.MjData(self.model)
+        data.qpos[:] = self.data.qpos
+        data.qpos[self.qpos] = obs['q']
+        self.mj.mj_forward(self.model, data)
+        x = _unit(np.r_[data.xmat[self.hand_body].reshape(3, 3)[:2, 0], 0.])
+        z = np.array([0., 0., -1.])
+        down = np.column_stack((x, np.cross(z, x), z))
+        angle = -math.radians(rotation_deg)
+        c, s = math.cos(angle), math.sin(angle)
+        placed = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]]) @ down
+        points = {'pre_grasp': (pick + [0, 0, .12], down), 'grasp': (pick, down),
+                  'lift': (np.r_[pick[:2], max(pick[2]+.14, place[2]+.08)], down),
+                  'pre_place': (place + [0, 0, .10], placed), 'place': (place, placed),
+                  'retreat': (place + [0, 0, .12], placed)}
+        waypoints, max_err = {}, 0.
+        for name, (point, rotation) in points.items():
+            pos_err, rot_err = self._solve_pinch(data, point, rotation)
+            if not (pos_err <= .010 and rot_err <= math.radians(5)):
+                raise ValueError(f'IK failed at {name}: {pos_err*1000:.1f} mm, {math.degrees(rot_err):.1f} deg')
+            waypoints[name] = data.qpos[self.qpos].tolist()
+            max_err = max(max_err, pos_err)
+        return dict(pick_xyz=pick.tolist(), place_xyz=place.tolist(),
+                    max_ik_err_mm=round(float(max_err)*1000, 2), waypoints=waypoints)
+
+    def _solve_pinch(self, data, point, rotation):
+        mj, m, bid = self.mj, self.model, self.hand_body
+        seed = data.qpos[self.qpos].copy()
+        jp, jr = np.zeros((3, m.nv)), np.zeros((3, m.nv))
+        desired, error_rot = np.empty(4), np.empty(3)
+        mj.mju_mat2Quat(desired, rotation.ravel())
+        for i in range(81):
+            mj.mj_forward(m, data)
+            current = data.xmat[bid].reshape(3, 3)
+            pinch = data.xpos[bid] + current @ PINCH_LOCAL
+            mj.mju_subQuat(error_rot, desired, data.xquat[bid])
+            error = np.r_[point - pinch, current @ error_rot]
+            pos_err, rot_err = np.linalg.norm(error[:3]), np.linalg.norm(error[3:])
+            if i == 80 or pos_err < 5e-4 and rot_err < 5e-3:
+                return pos_err, rot_err
+            mj.mj_jac(m, data, jp, jr, pinch, bid)
+            jac = np.vstack((jp, jr))[:, self.qvel]
+            inverse = jac.T @ np.linalg.solve(jac @ jac.T + 1e-4 * np.eye(6), np.eye(6))
+            q = data.qpos[self.qpos]
+            step = inverse @ error + .05 * (np.eye(7) - inverse @ jac) @ (seed - q)
+            data.qpos[self.qpos] = np.clip(q + step / max(1., np.max(abs(step)) / .25), LOWER, UPPER)
+
     def handle(self, op, **args):
-        if op not in ('reset', 'set_clock_mode', 'apply_action', 'step', 'read_obs', 'close'):
+        from .ipc import OPS
+        if op not in OPS:
             raise ValueError('Unknown engine operation')
         return getattr(self, op)(**args)
 

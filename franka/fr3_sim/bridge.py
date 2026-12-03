@@ -9,6 +9,7 @@ import signal
 import threading
 import time
 from http.server import ThreadingHTTPServer
+from uuid import uuid4
 
 from common.camera_info import build as camera_info
 from common.control import ControlSink, Outcome, Verdict
@@ -34,6 +35,8 @@ UPPER = tuple(q - .01 for q in (2.9007, 1.8361, 2.9007, -.1169, 2.8763, 4.6216, 
 HZ, WATCHDOG_MS, ARM_SPEED = 14., 500, .5
 ARM_TOLERANCE, HAND_TOLERANCE = math.radians(.1), .001
 GRASP_ON, GRASP_OFF, HAND_OPEN = .35, .15, .08
+OBS_Q = tuple(math.radians(x) for x in (42.22, 17.33, -33.17, -143.85, -115.56, 138.58, 26.82))
+VPD_MAX_SPEED = .45
 
 
 def build_descriptor():
@@ -82,6 +85,9 @@ class ServoState:
         self.paused = self.stopped = self.pause_pending = self.reset_pending = False
         self.input_topic = INPUT
         self.scene_objects = {}
+        self.sync_active = False
+        self.pick_job = self.pick_result = self.pick_observation = None
+        self.holding_object_possible = False
 
     def get_tools(self):
         schema = action_schema({
@@ -151,7 +157,89 @@ class CameraCard:
 
 
 def build_bundle(state=None):
-    return DriverBundle([state if state is not None else ServoState(), CameraCard()])
+    state = state if state is not None else ServoState()
+    return DriverBundle([state, CameraCard(), PickPlaceCard(state)])
+
+
+class PickPlaceCard:
+    def __init__(self, state):
+        self.state = state
+
+    def get_tool(self):
+        start = ['start_point_x', 'start_point_y']
+        target = ['target_point_x', 'target_point_y']
+        delta = ['delta_x', 'delta_y']
+        def limits(bound):
+            return dict(type='number', minimum=-bound, maximum=bound)
+        schema = action_schema({
+            'observe': (['confirm_motion'], 'Move to the observation pose and capture wrist depth.'),
+            'grab_to': (start + target + ['rotation_deg', 'confirm_motion'], 'Pick and place in image coordinates.'),
+            'grab_by': (start + delta + ['rotation_deg', 'confirm_motion'], 'Pick and translate in millimetres.'),
+            'cancel': ([], 'Hold the arm without opening the gripper.'),
+        }, {'confirm_motion': {'type': 'boolean', 'const': True},
+            **{key: limits(1) for key in start + target},
+            **{key: limits(500) for key in delta}, 'rotation_deg': {**limits(180), 'default': 0},
+            'observation_id': {'type': 'string'}})
+        schema.update({'x-resource': ['arm', 'gripper'],
+                       'x-completion': {'actions': ['grab_to', 'grab_by'], 'timeout': 120},
+                       'x-hooks': {hook: {'action': 'cancel'} for hook in ('on_interrupt_motion', 'on_interrupt_all')},
+                       'allOf': [{'if': {'properties': {'action': {'enum': ['observe', 'grab_to', 'grab_by']}}},
+                                  'then': {'required': ['confirm_motion']}}]})
+        return {**tool('vision_pick_and_drop', 'actuator', 'MuJoCo wrist depth pick and place', schema),
+                'topic_in': [], 'topic_out': []}
+
+    def dispatch(self, action, args):
+        state = self.state
+        with state.lock:
+            active = state.pick_job
+            if action in ('info', 'start', 'config'):
+                return dict(state='running' if active else 'idle', phase=active['phase'] if active else None,
+                            observation_id=(state.pick_observation or {}).get('observation_id'),
+                            observation_required=state.pick_observation is None,
+                            last_result=state.pick_result, holding_object_possible=state.holding_object_possible)
+            if action in ('cancel', 'stop'):
+                if active:
+                    active['cancel'] = True
+                return dict(state='running' if active else 'idle')
+            if action not in ('observe', 'grab_to', 'grab_by') or args.get('confirm_motion') is not True:
+                return dict(state='error', message='A supported action and confirm_motion=true are required')
+            if active or state.sync_active or state.paused or state.pause_pending:
+                return dict(state='error', message='Simulation servo is busy or paused')
+            if state.holding_object_possible:
+                return dict(state='error', message='Gripper may be holding an object; reset the simulation first')
+            params = dict(mode=action, rotation_deg=args.get('rotation_deg', 0.))
+            try:
+                if action != 'observe':
+                    groups = [('start_xy', 'start_point_x', 'start_point_y', 1)]
+                    groups += [('target_xy', 'target_point_x', 'target_point_y', 1)] if action == 'grab_to' else [
+                        ('delta_xy_mm', 'delta_x', 'delta_y', 500)]
+                    for key, x, y, limit in groups:
+                        params[key] = [args.get(x), args.get(y)]
+                        if not all(_numeric(v) and abs(v) <= limit for v in params[key]):
+                            raise ValueError(f'Invalid {key}')
+                    rotation = params['rotation_deg']
+                    if not _numeric(rotation) or abs(rotation) > 180:
+                        raise ValueError('Invalid rotation_deg')
+                    if 'observation_id' in args and args['observation_id'] != (state.pick_observation or {}).get('observation_id'):
+                        raise ValueError('Observation ID does not match')
+            except (ValueError, OverflowError) as exc:
+                return dict(state='error', message=str(exc))
+            timeout = 30 if action == 'observe' else 120
+            job = dict(id=uuid4().hex, action=action, params=params, event=threading.Event(),
+                       phase='observe' if action == 'observe' or not state.pick_observation else 'plan',
+                       deadline=time.monotonic()+timeout, ticks=0, target=None, width=None,
+                       cancel=False, closed=False)
+            state.pick_job = job
+            if action == 'observe':
+                state.pick_observation = None
+        if action != 'observe':
+            return dict(state='running', action_id=job['id'])
+        if job['event'].wait(timeout):
+            return job['response']
+        with state.lock:
+            job['cancel'] = True
+        return dict(state='error', action='observe', action_id=job['id'], observation_id=None,
+                    observation_required=True, result={'status': 'timeout'})
 
 
 class SimBridge:
@@ -180,7 +268,9 @@ class SimBridge:
 
     def submit(self, payload, *, topic=None):
         with self.state.lock:
-            if self.state.paused or self.state.pause_pending:
+            if self.state.pick_job is not None:
+                return Outcome(Verdict.REJECTED, "Simulation pick-and-place owns the servo")
+            if self.state.paused or self.state.pause_pending or self.state.holding_object_possible:
                 return Outcome(Verdict.REJECTED, "FR3 simulation servo is paused")
             if topic is not None and topic != self.state.input_topic:
                 return Outcome(Verdict.REJECTED, "FR3 simulation command input changed")
@@ -193,6 +283,8 @@ class SimBridge:
         if outcome.applied and self.active is None:
             self.active = identity(payload)
             self.observed = tuple(payload["obs_state"])
+            self.state.sync_active = True
+            self.state.pick_observation = None
         if outcome.sync_token is not None:
             self.token = outcome.sync_token
         return outcome
@@ -206,10 +298,119 @@ class SimBridge:
         self._setpoint(None)
         self.hold_pending = False
 
+    def _finish_pick(self, job, status, **result):
+        with self.state.lock:
+            state = self.state
+            if status == 'completed' and (job['cancel'] or state.pause_pending or state.paused):
+                return  # The next tick holds and records the cancellation.
+            observation = result.get('observation') if status == 'completed' else None
+            state.pick_observation = observation
+            holding = job['closed']
+            state.holding_object_possible = holding
+            state.pick_result = dict(action_id=job['id'], action=job['action'], status=status,
+                                     holding_object_possible=holding, **result)
+            job['response'] = dict(state='ready' if status == 'completed' else 'error', action=job['action'],
+                                   action_id=job['id'], observation_required=observation is None,
+                                   observation_id=(observation or {}).get('observation_id'), result=state.pick_result)
+            state.pick_job = None
+            job['event'].set()
+
+    def _pick_tick(self, job, q, hand, stationary, objects):
+        width = hand['width']
+
+        def advance(phase):
+            with self.state.lock:
+                job.update(phase=phase, target=None, ticks=0, width=None)
+
+        def apply(q_target, closure):
+            with self.state.lock:
+                if job['cancel'] or self.state.pause_pending or self.state.paused or time.monotonic() >= job['deadline']:
+                    return False
+                self._setpoint([*q_target, closure])
+                return True
+
+        try:
+            phase = job['phase']
+            if not job['ticks'] and phase in ('observe', 'plan') and hand.get('grasped_object'):
+                job['closed'] = True
+                raise ValueError('Gripper is already holding an object')
+            if phase == 'plan':
+                with self.state.lock:
+                    observation = self.state.pick_observation
+                plan = self.client.request('plan_pick_place', **job['params'], observation_id=observation['observation_id'])
+                job['plan'] = plan
+                advance('pre_grasp')
+                return
+            if phase in ('close_gripper', 'open_gripper'):
+                closing = phase == 'close_gripper'
+                if not job['ticks']:
+                    if apply(q, float(closing)):
+                        job['closed'] = True
+                        job['ticks'] = 1
+                    return
+                job['ticks'] += 1
+                settled = job['width'] is not None and abs(width - job['width']) <= HAND_TOLERANCE
+                job['width'] = width
+                if closing and (job['ticks'] >= 18 or job['ticks'] >= 6 and settled):
+                    job['grasped_width_m'] = width
+                    job['grasped_object'] = hand.get('grasped_object')
+                    if 'pingpong_ball' in objects and not job['grasped_object']:
+                        raise ValueError('No bilateral finger contact with the ping-pong ball')
+                    advance('lift')
+                elif not closing and job['ticks'] >= 6 and abs(width - HAND_OPEN) <= HAND_TOLERANCE:
+                    job['closed'] = False
+                    advance('retreat')
+                elif not closing and job['ticks'] >= 14:
+                    job['closed'] = True
+                    raise ValueError('Gripper did not open')
+                return
+            goal = OBS_Q if phase in ('observe', 'return_observe') else job['plan']['waypoints'][phase]
+            if job['target'] is None:
+                job['target'] = q
+            target = job['target']
+            if list(goal) != target or not job['ticks']:
+                limit = VPD_MAX_SPEED / HZ
+                target = [g if abs(g-t) <= limit else t + math.copysign(limit, g-t) for g, t in zip(goal, target)]
+                if apply(target, float(job['closed'])):
+                    job['target'], job['ticks'] = target, 1
+                return
+            if not stationary or any(abs(a-b) > ARM_TOLERANCE for a, b in zip(q, goal)):
+                return
+            if phase == 'observe':
+                if abs(width - HAND_OPEN) > HAND_TOLERANCE:
+                    raise ValueError('Gripper is not open at the observation pose')
+                observation = self.client.request('capture_observation')
+                if job['action'] == 'observe':
+                    self._finish_pick(job, 'completed', observation=observation)
+                else:
+                    with self.state.lock:
+                        self.state.pick_observation = observation
+                    advance('plan')
+            elif phase == 'return_observe':
+                result = {k: v for k, v in job['plan'].items() if k != 'waypoints'}
+                self._finish_pick(job, 'completed', **result, grasped_width_m=job['grasped_width_m'],
+                                  grasped_object=job['grasped_object'], scene_objects=objects)
+            else:
+                advance({'pre_grasp': 'grasp', 'grasp': 'close_gripper', 'lift': 'pre_place',
+                         'pre_place': 'place', 'place': 'open_gripper', 'retreat': 'return_observe'}[phase])
+        except (ValueError, RuntimeError) as exc:
+            self._hold()
+            result = {k: job[k] for k in ('grasped_width_m', 'grasped_object') if k in job}
+            self._finish_pick(job, 'failed', message=str(exc), **result)
+
     def tick(self):
         with self.state.lock:
             paused, stop, reset = self.state.paused, self.state.pause_pending, self.state.reset_pending
             self.state.pause_pending = self.state.reset_pending = False
+            if reset:
+                self.state.pick_observation = None
+            job = self.state.pick_job
+            cancelled = job and (paused or stop or job['cancel'] or time.monotonic() >= job['deadline'])
+        if cancelled:
+            self._hold()
+            self._finish_pick(job, 'cancelled')
+            # A reset that interrupts a pick must not open the hand on the same tick.
+            reset = stop = False
         if stop:
             if self.active is not None:
                 self.sink.invalidate_sync(*self.active[:3], reason=("FR3 simulation reset" if reset
@@ -220,6 +421,8 @@ class SimBridge:
         self.sink.tick()
         if reset:
             self.client.request("reset")
+            with self.state.lock:
+                self.state.holding_object_possible = False
             self.previous_width = None
             self.hold_pending = False
         if self.hold_pending:
@@ -245,6 +448,8 @@ class SimBridge:
             return
         with self.state.lock:
             self.state.scene_objects = obs.get("objects", {})
+            if job is None and self.state.pick_job is not None:
+                job = self.state.pick_job
 
         arm_still = max(map(abs, dq)) <= .02
         hand_still = self.previous_width is not None and abs(width - self.previous_width) <= HAND_TOLERANCE
@@ -273,7 +478,9 @@ class SimBridge:
                 flags = {"token": self.token, "progress": True}
                 dispatch = self.index == 0 or at_goal
         observed_still = stationary and not flags.get("progress")
-        ready = not paused and observed_still and (
+        with self.state.lock:
+            pick_busy = self.state.pick_job is not None or self.state.holding_object_possible
+        ready = not paused and not pick_busy and observed_still and (
             self.active is None or flags.get("completed") or flags.get("aborted"))
         feedback = self.sink.sync_feedback(
             dict(schema=SYNC_SCHEMA, kind="state", stamp_ms=stamp, values=values,
@@ -293,6 +500,8 @@ class SimBridge:
             self.points.clear()
             self.active = self.token = self.observed = self.hand_goal = None
             self.index = 0
+            with self.state.lock:
+                self.state.sync_active = False
             for receipt in receipts:
                 self.publish(RECEIPT, receipt)
         elif dispatch and self.sink.sync_abort_token is None:
@@ -302,6 +511,8 @@ class SimBridge:
                     self._setpoint(list(point))
                     self.hand_goal = point[7] > GRASP_OFF if grasped else point[7] >= GRASP_ON
                     self.index += 1
+        if job is not None and not cancelled:
+            self._pick_tick(job, q, hand, stationary, obs.get('objects', {}))
 
 
 def main():
@@ -356,7 +567,7 @@ def main():
                 message = String(data=json.dumps(payload, allow_nan=False, separators=(",", ":")))
             writers[topic].publish(message)
 
-        client = Client(args.socket, timeout=.25)
+        client = Client(args.socket, timeout=1.5)
         state = ServoState()
         bundle = build_bundle(state)
         bridge = SimBridge(client, publish, state=state, clock_mode=args.clock_mode,

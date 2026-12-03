@@ -58,7 +58,10 @@ def test_mcp_cards_and_topic_validation_without_ros():
             with urlopen(base + '/health', timeout=3) as resp:
                 assert json.load(resp) == {'state': 'running', 'driver': sim.DRIVER_ID}
             assert rpc('initialize')['serverInfo']['name'] == 'franka-fr3-sim'
-            servo, cameras = rpc('tools/list')['tools']
+            servo, cameras, pick = rpc('tools/list')['tools']
+            assert pick['name'] == 'vision_pick_and_drop' and pick['type'] == 'actuator'
+            assert pick['inputSchema']['x-completion'] == {'actions': ['grab_to', 'grab_by'], 'timeout': 120}
+            assert call('observe', pick['name'])['state'] == 'error'
             assert servo['name'] == 'servo' and servo['topic_in'] == [{'format': 'control/joint'}]
             assert servo['inputSchema']['x-resource'] == ['arm', 'gripper']
             assert set(servo['inputSchema']['x-hooks']) == {'on_interrupt_motion', 'on_interrupt_all'}
@@ -153,6 +156,77 @@ def rig():
         return engine.history(sim.READY)[-1]
 
     return engine, bridge, tick
+
+
+@pytest.mark.parametrize('terminal', ['completed', 'cancelled', 'failed'])
+def test_pick_observe_grab_and_ownership(rig, monkeypatch, terminal):
+    engine, bridge, tick = rig
+    bundle = sim.build_bundle(bridge.state)
+    name = 'vision_pick_and_drop'
+    request = engine.request
+    captured = {'observation_id': 'frame', 'objects': []}
+    plan = dict(pick_xyz=[.35, .38, .02], place_xyz=[.19, .36, .075], max_ik_err_mm=.3,
+                waypoints={phase: [sim.OBS_Q[0] + .08, *sim.OBS_Q[1:]] for phase in
+                           ('pre_grasp', 'grasp', 'lift', 'pre_place', 'place', 'retreat')})
+
+    def execute(op, **args):
+        if op == 'capture_observation':
+            return captured
+        if op == 'plan_pick_place':
+            assert args['observation_id'] == 'frame'
+            return plan
+        result = request(op, **args)
+        if op == 'apply_action' and args['action'] is not None:
+            engine.goal_reached()
+        if op == 'read_obs' and engine.grasped:
+            result['hand'].update(width=.04, closure=.5,
+                                  grasped_object=None if terminal == 'failed' else 'pingpong_ball')
+        return result
+
+    monkeypatch.setattr(engine, 'request', execute)
+    monkeypatch.setattr(engine, 'q', list(sim.OBS_Q))
+    ready = tick(); ready = tick()
+    active = command(engine, ready)
+    assert bridge.submit(active).applied
+    assert bundle.dispatch(name, {'action': 'observe', 'confirm_motion': True})['state'] == 'error'
+    bundle.dispatch('servo', {'action': 'reset'})
+    tick(); tick()
+    # A synchronous MCP observe caller waits while only the executor drives the engine.
+    responses = []
+    with bridge.state.lock:
+        worker = threading.Thread(target=lambda: responses.append(bundle.dispatch(
+            name, {'action': 'observe', 'confirm_motion': True})), daemon=True)
+        worker.start()
+    for _ in range(80):
+        tick()
+        worker.join(.002)
+        if responses:
+            break
+    assert responses[0]['observation_id'] == 'frame'
+    call = dict(action='grab_to', confirm_motion=True, observation_id='frame',
+                start_point_x=0., start_point_y=0., target_point_x=.2, target_point_y=.3)
+    started = bundle.dispatch(name, call)
+    assert started['state'] == 'running'
+    assert not bridge.submit(active).applied
+    for _ in range(100):
+        info = bundle.dispatch(name, {'action': 'info'})
+        if terminal == 'cancelled' and engine.grasped:
+            bundle.dispatch(name, {'action': 'cancel'})
+            assert not tick()['ready']
+            assert engine.commands[-1] is None and engine.grasped
+            break
+        if info['state'] == 'idle':
+            break
+        assert not tick()['ready']
+    info = bundle.dispatch(name, {'action': 'info'})
+    assert info['observation_required'] and info['last_result']['action_id'] == started['action_id']
+    assert info['last_result']['status'] == terminal
+    if terminal != 'completed':
+        assert info['holding_object_possible'] and engine.grasped and engine.commands[-1] is None
+    else:
+        assert info['last_result']['status'] == 'completed'
+        assert info['last_result']['grasped_object'] == 'pingpong_ball'
+        assert info['last_result']['grasped_width_m'] == .04 and engine.q == list(sim.OBS_Q)
 
 
 def command(engine, observation, *, chunk=1, size=1, budget=3_000):

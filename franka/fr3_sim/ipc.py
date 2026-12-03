@@ -13,7 +13,8 @@ from pathlib import Path
 
 CAMERAS = ('top', 'wrist')
 HEADER = struct.Struct('<IQI')  # sequence @0, observation timestamp ns @4, payload bytes @12
-OPS = frozenset(('reset', 'set_clock_mode', 'apply_action', 'step', 'read_obs', 'close'))
+OPS = frozenset(('reset', 'set_clock_mode', 'apply_action', 'step', 'read_obs', 'close',
+                 'capture_observation', 'plan_pick_place'))
 SLOTS = 4
 CAPACITY = 1024 * 1024
 STRIDE = HEADER.size + CAPACITY

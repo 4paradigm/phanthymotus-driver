@@ -50,12 +50,21 @@ def scene(tmp_path):
 class FixtureRenderer:
     def __init__(self, mj, model, width, height):
         self.shape = (height, width, 3)
+        self.depth = False
+
+    def enable_depth_rendering(self):
+        self.depth = True
+
+    def disable_depth_rendering(self):
+        self.depth = False
 
     def update_scene(self, data, camera):
         self.color = 35 if camera == 'top' else 215
 
     def render(self):
         import numpy as np
+        if self.depth:
+            return np.full(self.shape[:2], .4, dtype=np.float32)
         return np.full(self.shape, self.color, dtype=np.uint8)
 
     def close(self):
@@ -70,6 +79,43 @@ def test_no_egl_rejects_before_engine_or_socket(monkeypatch):
     monkeypatch.delenv('MUJOCO_GL', raising=False)
     with pytest.raises(RuntimeError, match='requires MUJOCO_GL=egl and NVIDIA EGL'):
         Engine('does-not-exist.xml')
+
+
+def test_wrist_capture_and_plan_coordinates(scene, monkeypatch):
+    import numpy as np
+
+    engine = Engine(scene, width=32, height=24, renderer_factory=FixtureRenderer)
+    engine.set_clock_mode('stepped')
+    obs = engine.capture_observation()
+    assert len(obs['observation_id']) == 32 and (obs['width'], obs['height']) == (32, 24)
+    assert not engine.renderer.depth and 'depth' not in obs
+    engine._observation.update(cam_pos=np.array([0., 0., .4]), cam_mat=np.eye(3))
+    calls = []
+
+    def solve(data, point, rotation):
+        assert data is not engine.data
+        calls.append((point.copy(), rotation.copy()))
+        return .0003, .001
+
+    monkeypatch.setattr(engine, '_solve_pinch', solve)
+    args = dict(start_xy=[0., 0.], observation_id=obs['observation_id'])
+    plan = engine.plan_pick_place(mode='grab_to', target_xy=[.25, 0.], **args)
+    assert plan['pick_xyz'][2] == .020 and plan['place_xyz'][2] == .075
+    assert list(plan['waypoints']) == ['pre_grasp', 'grasp', 'lift', 'pre_place', 'place', 'retreat']
+    assert plan['max_ik_err_mm'] == .3 and len(calls) == 6
+    plan = engine.plan_pick_place(mode='grab_by', delta_xy_mm=[50, -20], **args)
+    assert np.subtract(plan['place_xyz'][:2], plan['pick_xyz'][:2]) == pytest.approx([.05, .02])
+    for invalid in ({'start_xy': [True, 0]}, {'observation_id': 'stale'}, {'rotation_deg': 181},
+                    {'delta_xy_mm': [501, 0]}):
+        with pytest.raises(ValueError):
+            engine.plan_pick_place(**(dict(mode='grab_by', delta_xy_mm=[0, 0], **args) | invalid))
+    engine._observation['depth'][:] = np.nan
+    with pytest.raises(ValueError, match='Insufficient'):
+        engine.plan_pick_place(mode='grab_to', target_xy=[0, 0], **args)
+    engine.reset()
+    with pytest.raises(ValueError, match='observation'):
+        engine.plan_pick_place(mode='grab_to', target_xy=[0, 0], **args)
+    engine.close()
 
 
 def test_engine_main_installs_logsafe_before_argparse(monkeypatch, capsys):
