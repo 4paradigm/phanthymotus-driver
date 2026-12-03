@@ -1,5 +1,6 @@
-"""Check camera lifecycle behavior without opening a V4L2 device."""
+"""Check camera lifecycle, metadata and framing without opening a device."""
 
+import os
 import sys
 import time
 import unittest
@@ -7,15 +8,56 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Condition, Event, Lock
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import yaml
+
+from common.camera_info import parse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import camera_rgb
-from camera_rgb import CameraRgbCard
+from camera_rgb import CameraRgbCard, MjpegPipe, jpeg_size
 
 
 class CameraLifecycleTest(unittest.TestCase):
+    def test_dispatch_reports_camera_metadata_and_state(self):
+        config_path = Path(camera_rgb.__file__).with_name("config.yaml")
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))["camera_rgb"]
+        ros = SimpleNamespace(ctx_core=None, executor_core=Mock())
+        modules = {
+            "rclpy.node": SimpleNamespace(Node=Mock()),
+            "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=Mock()),
+            "sensor_msgs.msg": SimpleNamespace(CompressedImage=Mock()),
+        }
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {"Q1_CAMERA_ISP_DEVICE": ""}):
+            card = CameraRgbCard("test_q1", ros, config)
+
+        with patch.object(camera_rgb, "Thread") as worker:
+            worker.return_value.is_alive.return_value = False
+            self.assertEqual(card.dispatch("start", {})["state"], "starting")
+            card.last_frame = time.monotonic()
+            card.dimensions = (640, 360)
+            info = card.dispatch("info", {})
+            self.assertEqual(info["state"], "running")
+            declaration = parse(info["camera_info"][0])
+            self.assertEqual((declaration.topic, declaration.format), ("/test_q1/camera_rgb", "image/jpeg"))
+            self.assertEqual((declaration.width, declaration.height), (640, 360))
+            self.assertEqual(card.dispatch("stop", {})["state"], "idle")
+
+    def test_mjpeg_framing_and_jpeg_dimensions(self):
+        jpeg = bytes.fromhex("ffd8 ffc0 000b 08 01d0 0280 01 011100 ffd9")
+        header = b"--ffmpeg\r\nContent-Type: image/jpeg\r\nContent-Length: "
+        pipe = MjpegPipe(-1, Event())
+        pipe.buffer.extend(header + str(len(jpeg)).encode() + b"\r\n\r\n" + jpeg)
+        self.assertEqual(jpeg_size(pipe.next_frame(0)), (640, 464))
+
+        pipe.buffer.extend(header + b"invalid\r\n\r\n")
+        with self.assertRaises(ValueError):
+            pipe.next_frame(0)
+        with self.assertRaises(ValueError):
+            jpeg_size(jpeg[:-2])
+
     def test_capture_retries_after_read_timeout(self):
         card = CameraRgbCard.__new__(CameraRgbCard)
         card.data_lock = Lock()

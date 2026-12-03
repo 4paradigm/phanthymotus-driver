@@ -50,10 +50,10 @@ DDS domain 0 with the vendor Fast DDS profile and reaches the robot network dire
 card publishes on domain 42 through the host's loopback profile. Core reaches the driver at
 `http://localhost:15748/mcp`.
 
-The image builds the `aimdk_msgs` package of the official PrimeBot SDK v1.1.8.0 (commit
-`618d995d4362f981ab5945624f8be9343c2cb68b`), downloaded from the
-[PrimeBot developer site](https://dev.primebot.com/download) and checked against its SHA-256.
-Build argument `Q1_SDK_URL` points to a mirror of the same ZIP.
+The build downloads PrimeBot SDK v1.1.8.0 (commit `618d995d4362f981ab5945624f8be9343c2cb68b`)
+from the project COS bucket and verifies its SHA-256. `Q1_SDK_URL` can point to another copy of
+the same ZIP. The build stage compiles `aimdk_msgs`. The runtime image receives the installed
+interfaces and includes FFmpeg for RTSP and GStreamer for onboard capture.
 
 To check the raw BMS message on a host connected to the Q1 with the vendor workspace sourced:
 
@@ -66,7 +66,7 @@ and [interface reference](https://github.com/PrimebotTech/primebot-q1-sdk/blob/m
 
 ## Tests
 
-Run the camera lifecycle tests without a robot with
+Run the camera tests without a robot with
 `PYTHONPATH=. python -m pytest primebot/q1/tests/test_camera_rgb.py` from the repository root.
 
 `tests/test_battery.py` runs inside the driver image with a local BMS publisher on isolated
