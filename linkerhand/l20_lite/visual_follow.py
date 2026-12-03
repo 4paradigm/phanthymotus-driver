@@ -50,7 +50,7 @@ import time
 from common.control import ControlSink, Verdict, parse_descriptor
 from common.vendor_runtime import action_schema, tool
 from modbus_client import JOINT_COUNT
-from pose2d_flexions import pose2d_flexions
+from pose2d_flexions import pose2d_flexions, HAND_SLICES
 from modbus_device import (L20LiteConnection, SPEED_RATIOS, _named,
                            confirm_motion_ok)
 
@@ -389,8 +389,11 @@ class VisualFollowPlugin:
         self._person_lock: dict = {}
         self._connections: dict = {}
         self._streams: dict = {}      # instance_id -> stream state
-        self._node = None
-        self._subscribed_topic = ""
+        # Per-instance subscriptions: a callback must only drive the stream
+        # whose topic it came from. A single shared node/callback let one
+        # card's pose2d feed move the other bound hand.
+        self._nodes: dict = {}
+        self._topics: dict = {}
         self._last_error = ""
         self._rejects: list = []
 
@@ -665,18 +668,25 @@ class VisualFollowPlugin:
                 except Exception:        # noqa: BLE001 -- unplug must not block stop
                     pass
             self._connections.clear()
-        self._close_node()
+        self._close_node()  # all instances
 
-    def _close_node(self):
-        node, self._node = self._node, None
-        self._subscribed_topic = ""
-        if node is None:
-            return
-        try:
-            if self._ros2 is not None and self._ros2.executor_core is not None:
-                self._ros2.executor_core.remove_node(node)
-        finally:
-            node.destroy_node()
+    def _close_node(self, instance_id: str | None = None):
+        """Close one instance's node, or all of them when no id is given."""
+        with self._lock:
+            if instance_id is None:
+                nodes = list(self._nodes.values())
+                self._nodes.clear()
+                self._topics.clear()
+            else:
+                node = self._nodes.pop(instance_id, None)
+                self._topics.pop(instance_id, None)
+                nodes = [node] if node is not None else []
+        for node in nodes:
+            try:
+                if self._ros2 is not None and self._ros2.executor_core is not None:
+                    self._ros2.executor_core.remove_node(node)
+            finally:
+                node.destroy_node()
 
     def _observed_thumb_range(self):
         """Learned thumb weight range of the first stream, for diagnostics."""
@@ -741,12 +751,12 @@ class VisualFollowPlugin:
                 "bound_side": side,
                 "detected_sides": list(found),
                 "detected_count": len(found),
-                "topic": self._subscribed_topic,
+                "topic": self._topics.get(instance_id, ""),
                 # The canvas treats info() as authoritative after wiring; it
                 # must see the bound input topic to confirm/preserve the link.
                 "topic_in": ([{"format": "sensor/pose2d",
-                               "topic": self._subscribed_topic}]
-                             if self._subscribed_topic else []),
+                               "topic": self._topics[instance_id]}]
+                             if instance_id in self._topics else []),
                 "control_stream": stream.get("sink").stats()
                 if stream.get("sink") is not None else None,
                 "calibrated_sides": list(self._calibration),
@@ -827,7 +837,7 @@ class VisualFollowPlugin:
                     on_abort=lambda iid=instance_id: self._sink_abort(iid),
                 )
             try:
-                self._subscribe(topic)
+                self._subscribe(topic, instance_id)
             except Exception as error:       # noqa: BLE001
                 self._stop_streams()
                 return {"state": "error", "error": f"subscribe failed: {error}"}
@@ -856,7 +866,7 @@ class VisualFollowPlugin:
 
     # ── stream ───────────────────────────────────────────────────────────────
 
-    def _subscribe(self, topic: str):
+    def _subscribe(self, topic: str, instance_id: str):
         from rclpy.node import Node
         from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
                                ReliabilityPolicy)
@@ -870,7 +880,11 @@ class VisualFollowPlugin:
             durability=DurabilityPolicy.VOLATILE,
         )
         node = Node("l20_lite_visual_follow", context=self._ros2.ctx_core)
-        node.create_subscription(String, topic, self._on_message, qos)
+        # Bind the callback to this instance so a message on this topic is
+        # applied only to this card's stream, never to another bound hand.
+        node.create_subscription(
+            String, topic,
+            lambda msg, iid=instance_id: self._on_message(msg, iid), qos)
         # A watchdog needs its own heartbeat: silence produces no callbacks.
         # Tick the shared sinks often enough that a watchdog release is not
         # delayed by a large fraction of the timeout window (a 5 s exhibition
@@ -878,8 +892,9 @@ class VisualFollowPlugin:
         # silence has actually lasted long enough.
         node.create_timer(0.5, self._on_watchdog)
         self._ros2.executor_core.add_node(node)
-        self._node = node
-        self._subscribed_topic = topic
+        with self._lock:
+            self._nodes[instance_id] = node
+            self._topics[instance_id] = topic
 
     def _reject(self, reason: str):
         with self._lock:
@@ -887,13 +902,13 @@ class VisualFollowPlugin:
             if len(self._rejects) > 50:
                 del self._rejects[:-50]
 
-    def _on_message(self, message):
+    def _on_message(self, message, instance_id):
         try:
             payload = json.loads(message.data)
         except Exception as error:           # noqa: BLE001
             self._reject(f"undecodable payload: {error}")
             return
-        self.accept(payload)
+        self.accept(payload, instance_id=instance_id)
 
     def _record_admitted(self, instance_id: str, values, gripper=None):
         """ControlSink.apply callback: stash the admitted (clamped) curls.
@@ -985,7 +1000,10 @@ class VisualFollowPlugin:
         # independent of the four fingers. Opt-out via config.
         thumb_override = None
         if self.thumb_from_landmarks:
-            raw_lm = payload.get("landmarks")
+            # Legacy motus.hand/1 carries `landmarks`; pose2d does not — its
+            # 21-point hand slice was stashed on the stream by accept(). Use
+            # either so landmark-based thumb opposition works on both inputs.
+            raw_lm = payload.get("landmarks") or stream.get("hand_landmarks")
             if raw_lm:
                 w = thumb_opposition_from_landmarks(raw_lm)
                 if self.thumb_adaptive:
@@ -1103,14 +1121,26 @@ class VisualFollowPlugin:
         self._person_lock[instance_id] = chosen.get("id")
         return chosen
 
-    def accept(self, payload: dict) -> bool:
+    def accept(self, payload: dict, instance_id: str | None = None) -> bool:
         """Admit one pose2d/hand sample via the shared ControlSink.
 
-        ROS-free and directly testable. Returns True only when a position
-        command was actually written.
+        `instance_id` is the owning subscription (passed by the per-instance
+        callback). A message is applied ONLY to that stream — never to every
+        live stream — so two cards on different pose topics cannot drive each
+        other's hand. When omitted (direct callers/tests), this is allowed
+        only if exactly one stream is live.
         """
         with self._lock:
-            streams = dict(self._streams)
+            if instance_id is not None:
+                stream = self._streams.get(instance_id)
+                streams = {instance_id: stream} if stream is not None else {}
+            elif len(self._streams) == 1:
+                streams = dict(self._streams)
+            elif len(self._streams) > 1:
+                self._reject("multiple streams: instance_id is required")
+                return False
+            else:
+                streams = {}
         if not streams:
             return False
         persons, pose_stamp = self._pose2d_persons(payload)
@@ -1140,6 +1170,14 @@ class VisualFollowPlugin:
                 # slice is the only source of curls for this stream.
                 person = self._select_person(instance_id, persons)
                 kps = person.get("keypoints") if person else None
+                # Keep this side's 21-point slice for the landmark-based thumb
+                # opposition in _apply_flexions — pose2d carries no flat
+                # `landmarks` field, only persons[i].keypoints[59].
+                if kps and len(kps) >= HAND_SLICES[side][1]:
+                    stream["hand_landmarks"] = list(
+                        kps[HAND_SLICES[side][0]:HAND_SLICES[side][1]])
+                else:
+                    stream.pop("hand_landmarks", None)
                 side_flexions = pose2d_flexions(kps, side)
                 if not side_flexions:
                     self._reject(f"pose2d: bound {side} hand not visible")

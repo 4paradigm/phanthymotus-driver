@@ -105,7 +105,7 @@ def start_with_fake_client(plugin, client=None):
         return made
 
     plugin._connection = connection
-    plugin._subscribe = lambda topic: None
+    plugin._subscribe = lambda topic, instance_id=None: None
     result = plugin.dispatch("start", {
         "instance_id": "card1", "input_topic": "/actucore/handdrive/keypoints",
         "confirm_motion": True,
@@ -160,7 +160,7 @@ def test_start_disarms_and_resume_is_the_confirmation_gate():
     assert "input_topic" in result["error"]
 
     plugin._connection = lambda i, s, p: FakeConnection(FakeClient(), s, p)
-    plugin._subscribe = lambda topic: None
+    plugin._subscribe = lambda topic, instance_id=None: None
     result = plugin.dispatch("start", {"instance_id": "card1",
                                        "input_topic": "/x"})
     assert result["state"] == "armed", result          # no confirm needed
@@ -258,7 +258,7 @@ def test_confirmation_accepts_canvas_string_but_nothing_else():
 def test_resume_accepts_canvas_string_confirmation():
     plugin = make_plugin()
     plugin._connection = lambda i, s, p: FakeConnection(FakeClient(), s, p)
-    plugin._subscribe = lambda topic: None
+    plugin._subscribe = lambda topic, instance_id=None: None
     plugin.dispatch("start", {"instance_id": "card1",
                               "input_topic": "/actucore/handdrive/keypoints"})
     result = plugin.dispatch("resume", {"instance_id": "card1",
@@ -271,7 +271,7 @@ def test_canvas_action_without_instance_id_finds_the_only_stream():
     plugin = make_plugin()
     client = FakeClient()
     plugin._connection = lambda i, s, p: FakeConnection(client, s, p)
-    plugin._subscribe = lambda topic: None
+    plugin._subscribe = lambda topic, instance_id=None: None
     plugin.dispatch("start", {"instance_id": "canvas-card-id",
                               "input_topic": "/actucore/handdrive/keypoints"})
     assert plugin.dispatch("info", {})["state"] == "armed"
@@ -319,7 +319,7 @@ def test_thumb_is_fully_independent_of_four_fingers():
         p2._connections[instance_id] = made
         return made
     p2._connection = connection
-    p2._subscribe = lambda topic: None
+    p2._subscribe = lambda topic, instance_id=None: None
     p2.dispatch('start', {'instance_id': 'card1', 'input_topic': '/x'})
     p2.dispatch('resume', {'instance_id': 'card1', 'confirm_motion': True})
 
@@ -378,7 +378,7 @@ def test_deadband_ignores_jitter_but_slow_drift_eventually_moves():
         p._connections[i] = made
         return made
     p._connection = connection
-    p._subscribe = lambda t: None
+    p._subscribe = lambda t, instance_id=None: None
     p.dispatch('start', {'instance_id': 'card1', 'input_topic': '/x'})
     p.dispatch('resume', {'instance_id': 'card1', 'confirm_motion': True})
 
@@ -442,7 +442,7 @@ def test_per_finger_deadband_keeps_jittering_finger_frozen():
         p._connections[i] = made
         return made
     p._connection = connection
-    p._subscribe = lambda t: None
+    p._subscribe = lambda t, instance_id=None: None
     p.dispatch('start', {'instance_id': 'card1', 'input_topic': '/x'})
     p.dispatch('resume', {'instance_id': 'card1', 'confirm_motion': True})
 
@@ -518,7 +518,7 @@ def test_accept_with_landmarks_drives_four_fingers_without_crashing():
         p._connections[instance_id] = made
         return made
     p._connection = connection
-    p._subscribe = lambda topic: None
+    p._subscribe = lambda topic, instance_id=None: None
     p.dispatch('start', {'instance_id': 'card1', 'input_topic': '/x'})
     p.dispatch('resume', {'instance_id': 'card1', 'confirm_motion': True})
 
@@ -1050,3 +1050,78 @@ def test_multihand_discovery_includes_external_connections():
 
     hand.unregister_external_connections(provider)
     assert owned not in hand._all_open_connections(), "provider not unregistered"
+
+
+def test_two_instances_isolate_their_input_streams():
+    """A pose2d sample on one card's topic must not drive the other hand."""
+    plugin = make_plugin(sides={"left": "/dev/l", "right": "/dev/r"})
+    client_l, client_r = FakeClient(), FakeClient()
+
+    def connection(instance_id, side, port):
+        c = FakeConnection(client_l if side == "left" else client_r, side, port)
+        plugin._connections[instance_id] = c
+        return c
+    plugin._connection = connection
+    subscribed = {}
+    def subscribe(topic, instance_id=None):
+        subscribed[instance_id] = topic
+    plugin._subscribe = subscribe
+
+    # Two cards, bound to different sides.
+    for iid, side in (("cardL", "left"), ("cardR", "right")):
+        plugin.dispatch("config", {"instance_id": iid, "bound_side": side})
+        assert plugin.dispatch("start", {"instance_id": iid,
+                                         "input_topic": f"/pose/{side}"})["state"] == "armed"
+        plugin.dispatch("resume", {"instance_id": iid, "confirm_motion": True})
+    assert subscribed["cardL"] == "/pose/left"
+    assert subscribed["cardR"] == "/pose/right"
+
+    # A left-side pose2d sample arrives on cardL's callback.
+    payload = _pose2d_payload(left_curl=1.0, right_curl=0.0)
+    before_l, before_r = len(client_l.writes), len(client_r.writes)
+    plugin.accept(payload, instance_id="cardL")
+    assert len(client_l.writes) > before_l, "owning hand must move"
+    assert len(client_r.writes) == before_r, "other hand must NOT move"
+
+    # Callback with no instance id and two live streams is refused.
+    assert plugin.accept(payload) is False
+
+
+def test_pose2d_landmarks_drive_thumb_opposition():
+    """With pose2d input, the 21-point hand slice must feed thumb geometry.
+
+    Two payloads with identical flexion curls but different thumb geometry
+    must produce different thumb targets; otherwise thumb_from_landmarks is
+    silently inactive on the declared sensor/pose2d input.
+    """
+    plugin = make_plugin(sides={"right": "/dev/fake"})
+    client = start_with_fake_client(plugin)
+    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    stream = plugin._streams["card1"]
+    # Isolate the landmarks effect: the normal deadband would filter a small
+    # thumb-only change, which is correct behaviour but not what this test
+    # checks.
+    plugin.deadband = 0.0
+
+    base = _pose2d_payload(left_curl=0.0, right_curl=0.5)
+    kps = base["persons"][0]["keypoints"]
+    # Right-hand slice starts at 38. Keep curls identical (already in kps);
+    # move thumb tip (index 4 within the slice = 42) far from vs near palm.
+    open_payload = dict(base, persons=[dict(base["persons"][0],
+                                            keypoints=list(kps))])
+    near_payload = dict(base, persons=[dict(base["persons"][0],
+                                            keypoints=list(kps))])
+    open_kps = open_payload["persons"][0]["keypoints"]
+    near_kps = near_payload["persons"][0]["keypoints"]
+    # Palm: wrist=38, index MCP=43, pinky MCP=55, middle MCP=47.
+    # Open: thumb tip far above palm; near: thumb tip near palm centre.
+    open_kps[42] = [100.0, -80.0, 0.9]
+    near_kps[42] = [46.0, 2.0, 0.9]
+
+    stream["last_command_monotonic"] = 0.0
+    assert plugin.accept(open_payload, instance_id="card1") is True
+    thumb_open = list(client.writes[-1])[0]
+    stream["last_command_monotonic"] = 0.0
+    assert plugin.accept(near_payload, instance_id="card1") is True
+    thumb_near = list(client.writes[-1])[0]
+    assert thumb_open != thumb_near, "thumb landmarks had no effect on pose2d input"
