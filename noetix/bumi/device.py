@@ -2334,7 +2334,7 @@ class SpeakerPlugin:
 
 # ── CameraPlugin (sensor, subprocess) ────────────────────────────────────────
 
-def _camera_subprocess(namespace: str, stabilize: bool = False):
+def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_config=None):
     """Camera subprocess — captures Realsense D435i color+depth, publishes to ROS2."""
     # Match the Q5 camera worker's child-process logging protection.
     # Idempotent when the launcher has already installed it before importing device.
@@ -2387,17 +2387,34 @@ def _camera_subprocess(namespace: str, stabilize: bool = False):
     color_pub = node.create_publisher(_CompressedImage, color_topic, _QOS)
     depth_pub = node.create_publisher(_CompressedImage, depth_topic, _QOS)
 
+    from collections import deque
     from std_msgs.msg import Bool
     stabilizer = None
+    pending_imu = deque(maxlen=256)
+    last_stabilization_status = {"mode": "off"}
+    status_stamp = -math.inf
 
     def set_stabilize(msg):
         nonlocal stabilize, stabilizer
         if stabilize != bool(msg.data):
             stabilize = bool(msg.data)
             stabilizer = None
+            pending_imu.clear()
 
     node.create_subscription(
         Bool, f"/{namespace}/camera/stabilize", set_stabilize, _CONTROL_QOS)
+
+    def on_imu(msg):
+        if stabilize:
+            try:
+                sample = json.loads(msg.data)
+                if isinstance(sample, dict):
+                    pending_imu.append(sample)
+            except (TypeError, ValueError):
+                pass
+
+    # Reuse the bundle's existing body IMU, without opening a second SDK client.
+    node.create_subscription(String, f"/{namespace}/state/imu", on_imu, _QOS)
 
     pipeline = rs.pipeline()
     config = rs.config()
@@ -2519,6 +2536,9 @@ def _camera_subprocess(namespace: str, stabilize: bool = False):
             # work so JPEG/Z16 encode time cannot manufacture a pair offset.
             # This is receipt time, not a measured hardware capture timestamp.
             frame_stamp = node.get_clock().now().to_msg()
+            # Pick up the newest gyro sample after waiting for the frame too.
+            _rclpy.spin_once(node, timeout_sec=0)
+            capture_stamp = frame_stamp.sec + frame_stamp.nanosec / 1e9
 
             frames = align_to_color.process(source_frames)
 
@@ -2534,9 +2554,32 @@ def _camera_subprocess(namespace: str, stabilize: bool = False):
                 else:
                     if stabilizer is None:
                         from camera_stabilization import CameraStabilizer
-                        stabilizer = CameraStabilizer()
+                        try:
+                            stabilizer = CameraStabilizer(
+                                _streams.get("color"), **(stabilization_config or {}))
+                        except (TypeError, ValueError) as exc:
+                            print(f"[camera_subprocess] invalid stabilization config: {exc}; "
+                                  "using uncalibrated defaults", flush=True)
+                            stabilization_config = {}
+                            stabilizer = CameraStabilizer(_streams.get("color"))
+                    while pending_imu:
+                        sample = pending_imu.popleft()
+                        stamp_ns = sample.get("stamp_ns")
+                        if (type(stamp_ns) is int
+                                and -1.5 <= stamp_ns / 1e9 - capture_stamp <= 0.1):
+                            stabilizer.add_imu(sample)
                     color_image, depth_image = stabilizer.process(
-                        color_image, depth_image, _time.monotonic())
+                        color_image, depth_image, _time.monotonic(),
+                        capture_stamp=capture_stamp)
+            status = (stabilizer.status if stabilize and stabilizer is not None
+                      else {"mode": "waiting" if stabilize else "off"})
+            now = _time.monotonic()
+            if status != last_stabilization_status and (
+                    now-status_stamp >= 1 or status["mode"] in ("off", "waiting")
+                    or last_stabilization_status["mode"] in ("off", "waiting")):
+                print("[camera_subprocess] STABILIZATION " + json.dumps(status), flush=True)
+                last_stabilization_status = dict(status)
+                status_stamp = now
             optical_frame = f"{namespace}_rgb_optical" + ("_stabilized" if stabilize else "")
             t_enc = 0.0
             if color_image is not None:
@@ -2653,6 +2696,8 @@ class CameraPlugin:
         executor.add_node(self._frame_node)
         from std_msgs.msg import Bool
         self._stabilize = plugin_config.get("stabilize", False) is True
+        self._stabilization_config = plugin_config.get("stabilization") or {}
+        self._stabilization_status = {"mode": "waiting" if self._stabilize else "off"}
         self._stabilize_pub = self._frame_node.create_publisher(
             Bool, f"/{namespace}/camera/stabilize",
             QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
@@ -2699,7 +2744,7 @@ class CameraPlugin:
                     "properties": {
                         "stabilize": {
                             "type": "boolean", "title": "相机防抖", "default": False,
-                            "description": "即时切换行走电子防抖；RGB 和深度同步变换，四边各裁约 12%，保持分辨率。",
+                            "description": "即时切换 RGB-D / IMU 辅助防抖；四边各裁约 9%，保持分辨率。",
                             "scope": "shared",
                         },
                     },
@@ -2724,8 +2769,9 @@ class CameraPlugin:
              # Protect import-time output as well as the child entry point.
              "import sys; sys.path.insert(0, '/work'); "
              "from common import logsafe; logsafe.install(check_fd=False); "
-             f"from device import _camera_subprocess; "
-             f"_camera_subprocess({self._namespace!r}, stabilize={self._stabilize!r})"],
+             f"from device import _camera_subprocess; import json; "
+             f"_camera_subprocess({self._namespace!r}, stabilize={self._stabilize!r}, "
+             f"stabilization_config=json.loads({json.dumps(self._stabilization_config)!r}))"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
         )
         def _fwd():
@@ -2743,6 +2789,15 @@ class CameraPlugin:
                         self._intrinsics = payload
                     print("[camera] adopted RealSense intrinsics for "
                           + ", ".join(sorted(payload)), flush=True)
+                marker = "[camera_subprocess] STABILIZATION "
+                if text.startswith(marker):
+                    try:
+                        status = json.loads(text[len(marker):])
+                        if isinstance(status, dict):
+                            with self._intrinsics_lock:
+                                self._stabilization_status = status
+                    except ValueError:
+                        pass
         threading.Thread(target=_fwd, daemon=True).start()
 
     def stop(self) -> None:
@@ -2762,6 +2817,8 @@ class CameraPlugin:
                 if type(args['stabilize']) is not bool:
                     return {"state": "error", "error": "stabilize must be a boolean"}
                 from std_msgs.msg import Bool
+                if self._stabilize != args['stabilize']:
+                    self._stabilization_status = {"mode": "waiting" if args['stabilize'] else "off"}
                 self._stabilize = args['stabilize']
                 self._stabilize_pub.publish(Bool(data=self._stabilize))
             return {"state": "configured", "stabilize": self._stabilize}
@@ -2779,6 +2836,8 @@ class CameraPlugin:
                 topic, fmt = topic_map[tool_name]
                 return {"state": "running",
                         "stabilize": self._stabilize,
+                        "stabilization": (dict(self._stabilization_status)
+                                          if self._stabilize else {"mode": "off"}),
                         "topic_out": [{"topic": topic, "format": fmt}],
                         "camera_info": self._camera_info(tool_name, topic, fmt)}
             return {"state": "running"}

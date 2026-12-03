@@ -189,20 +189,42 @@ sudo systemctl start noetix-video-capture.service
 保存后即时生效，无需重启。部署默认值也可在 `config.yaml` 的
 `plugins.camera.stabilize` 中设置。VOP 继续连接原来的 Camera 输出即可。
 
-防抖在现有相机子进程内、JPEG/Z16 编码之前执行，逐帧输出，不缓存未来帧。
-针对行走时的上下、左右跳动，使用分区背景特征、CLAHE、双向光流和 RANSAC
-估计运动，以恒速度 Kalman 滤波平滑相机轨迹，保留持续平移与转向；补偿量受
-裁边约束，并反馈给滤波器，避免大幅晃动后的补偿回跳。角点不足时，只有经
-背景区域验证的相位相关平移才被采用；短时估计失败则平缓释放已有补偿。
+防抖参考 [virtualgimbal_ros](https://github.com/yossato/virtualgimbal_ros) 的惯性虚拟相机、
+SO(3) 旋转平滑和裁边约束思路，在现有相机子进程中独立实现，继续使用 OpenCV / NumPy。
+处理位于 JPEG/Z16 编码之前，逐帧输出，不缓存未来帧，不引入 ROS1 / OpenCL。
 
-开启后四边各裁约 12%，输出仍为 640×480；较大的裁边为行走晃动提供补偿空间，
-代价是视野变窄。RGB 与对齐深度使用同一变换，深度采用最近邻采样，保持像素
-对应。关闭开关后恢复原图；切换、分辨率变化或超过 0.5 秒的帧间隔会重建轨迹。
-图像防抖不能恢复曝光模糊，也不补造目标检测结果。
+- **机体 IMU 辅助旋转**：复用 `/<namespace>/state/imu` 的时间戳和角速度，转换到
+  相机光学轴后按帧间区间积分，使用实际 RGB 内参投影俯仰、偏航和滚转补偿。
+  需要启用 `state` 插件；IMU 缺失、过期、断流或与视觉运动矛盾时退回视觉估计。
+- **深度辅助选背景**：对齐深度优先保留远处特征，减少近处移动人物对全局运动
+  估计的干扰。双向光流 / RANSAC 估计旋转以外的残余 XY 运动；角点不足时用经
+  背景区域验证的相位相关作为视觉后备。这不是完整的六自由度 RGB-D 重建。
+- **减轻采样变软**：四边基础裁切从 12% 降至约 9%，输出仍为 640×480；将旋转、
+  平移、裁边合成一次 RGB 三次插值采样。深度使用同一映射和最近邻采样，发生
+  俯仰、偏航时同步修正光轴 Z 值，保留无效深度空洞。不会反复变换上一张输出图。
 
-算法参考 [VidGear 在线 Kalman 防抖](https://github.com/abhiTronix/vidgear/tree/master/vidgear/gears/stabilizer)
-与 [OpenCV 的运动及裁剪约束](https://docs.opencv.org/4.x/d4/d2c/group__videostab__motion.html)。
-本模块独立实现，继续使用现有 OpenCV / NumPy 依赖。
+旋转采用因果 SO(3) 平滑，XY 补偿逐步衰减，持续转向会有跟随延迟。裁边空间不足
+时逐步限制补偿并反馈实际变换，避免积累无法实现的补偿。关闭后恢复原图；切换、
+分辨率变化或帧间隔超过 0.5 秒时重建轨迹。图像防抖不能恢复曝光模糊，也不补造检测结果。
+
+`plugins.camera.stabilization` 提供可选标定参数（修改后重新启动相机进程）：
+
+```yaml
+stabilization:
+  camera_to_body: [-0.5, 0.5, -0.5, 0.5]  # 光学轴到机体轴，xyzw
+  imu_time_offset_s: 0.0                   # image_time = imu_time + offset
+  imu_calibrated: false
+```
+
+默认外参只是水平前装约定，时间偏移也未经实测，因此 IMU 补偿需先通过分布充分的
+视觉特征验证；验证后只允许最多 0.3 秒的短时视觉失效接续。只有实测安装旋转和时间
+偏移后才设 `imu_calibrated: true`，以允许持续无视觉特征时使用有效陀螺仪数据。
+缺少匹配分辨率的真实内参或镜头畸变系数非零时使用视觉模式。配置无效时记录错误
+并退回未标定默认值，保持相机输出。
+
+`camera` / `depth` 的 `info.stabilization.mode` 报告最近的 `rgb`、`rgbd`、`rgb_imu` 或
+`rgbd_imu` 模式；`off` 表示关闭，`waiting` 表示等待首帧。运行模式变化最多每秒更新
+一次，开关状态即时更新；`imu_calibrated` 反映配置中的标定标志。
 
 开启时，两路输出使用同一个 `_stabilized` 光学坐标系；由于逐帧变换不具有
 固定内参，`camera_info` 使用独立的 `/stabilized` 标识，静态几何声明为
@@ -210,7 +232,9 @@ sudo systemctl start noetix-video-capture.service
 切换后重启以刷新声明。视觉里程计的原始 RGB-D 分支继续使用未经防抖的帧。
 
 RGB 与对齐深度使用同一 frameset 的接收时间戳和光学坐标系；这是编解码前的
-接收时间，不代表已测定硬件曝光时间或 RGB-D 物理同步精度。
+接收时间，机体 IMU 也使用读取完成时间。当前接入的是约 20 Hz 机体 IMU，未启用
+D435i 内置高频陀螺仪；尚不具备曝光级时间同步和逐行滚动快门补偿。请勿照搬
+virtualgimbal_ros 示例中的时间偏移、行延迟或镜头标定值。真机行走效果仍需验证。
 
 ## `camera` / `depth` 声明自己的镜头参数（`motus.camera/1`）
 
