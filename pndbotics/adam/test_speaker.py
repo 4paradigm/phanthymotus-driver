@@ -26,13 +26,13 @@ def speaker(monkeypatch):
     spec.loader.exec_module(module)
     plugin = module.SpeakerPlugin({"device": "hw:CARD=L16K6Ch,DEV=0"}, "adam", Mock())
     try:
-        yield plugin, node
+        yield plugin, node, module
     finally:
         plugin.stop()
 
 
 def test_canvas_discovers_wired_input_before_start(speaker):
-    plugin, node = speaker
+    plugin, node, _ = speaker
     card = plugin.get_tool()
     assert (plugin.PREFIX, card["name"], card["type"]) == ("speaker", "speaker", "actuator")
     endpoint = {"format": "audio/pcm-16k", "message_type": "audio_msgs/msg/AudioChunk"}
@@ -44,7 +44,7 @@ def test_canvas_discovers_wired_input_before_start(speaker):
 
 
 def test_canvas_start_waits_for_audio_and_stop_unsubscribes(speaker):
-    plugin, node = speaker
+    plugin, node, _ = speaker
     assert plugin.dispatch("start", {})["state"] == "error"
     args = {"input_topic": "/perception/tts"}
     result = plugin.dispatch("start", args)
@@ -56,3 +56,41 @@ def test_canvas_start_waits_for_audio_and_stop_unsubscribes(speaker):
     assert plugin.dispatch("stop", {}) == {"state": "idle"}
     node.destroy_subscription.assert_called_once_with(node.create_subscription.return_value)
     assert plugin.dispatch("info", {})["input_topic"] is None
+
+
+def test_audio_filters_invalid_chunks_and_finishes_on_eof(speaker, monkeypatch):
+    plugin, node, module = speaker
+    process = Mock()
+    popen = Mock(return_value=process)
+    monkeypatch.setattr(module.subprocess, "Popen", popen)
+    complete = module.threading.Event()
+
+    def wait_for_playback(**_):
+        complete.set()
+        return 0
+
+    process.wait.side_effect = wait_for_playback
+    plugin.dispatch("start", {"input_topic": "/perception/tts"})
+    receive = node.create_subscription.call_args.args[2]
+    pcm = b"\x00\x01" * 32
+    receive(SimpleNamespace(format="audio/other", data=pcm))
+    receive(SimpleNamespace(format=module.FORMAT, data=b"\x00"))
+    receive(SimpleNamespace(format=module.FORMAT, data=pcm))
+    receive(SimpleNamespace(format=module.FORMAT, data=module.EOF))
+    assert complete.wait(timeout=2)
+    plugin.stop()
+    popen.assert_called_once()
+    process.stdin.write.assert_called_once_with(pcm)
+    process.stdin.close.assert_called_once()
+    assert plugin.dispatch("info", {})["utterances_played"] == 1
+
+
+def test_queue_overflow_does_not_block_ros_callback(speaker, monkeypatch):
+    plugin, node, module = speaker
+    monkeypatch.setattr(plugin, "_play", lambda _queue, stopped: stopped.wait())
+    plugin.dispatch("start", {"input_topic": "/perception/tts"})
+    receive = node.create_subscription.call_args.args[2]
+    chunk = SimpleNamespace(format=module.FORMAT, data=b"\x00\x01")
+    for _ in range(129):
+        receive(chunk)
+    assert "queue full" in plugin.dispatch("info", {})["error"]
