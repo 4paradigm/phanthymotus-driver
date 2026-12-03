@@ -1,0 +1,159 @@
+"""Multi-instance Y1 camera card; instances share physical stream ownership."""
+import re
+import threading
+from device import CameraPlugin, DepthCameraPlugin
+from common.vendor_runtime import tool, action_schema
+
+DEVICES = {
+    'camera-head-rgbd': ('头部 RGB-D', ('rgb','depth'), None),
+    'camera-left-arm-rgbd': ('左腕 RGB-D', ('rgb','depth'), None),
+    'camera-right-arm-rgbd': ('右腕 RGB-D', ('rgb','depth'), None),
+    'camera-chassis-front-stereo': ('底盘前双目左目', ('rgb',), 'left'),
+    'camera-chassis-rear-stereo': ('底盘后双目左目', ('rgb',), 'left'),
+    'camera-chassis-left-tof': ('底盘左 ToF', ('depth',), None),
+    'camera-chassis-right-tof': ('底盘右 ToF', ('depth',), None),
+}
+FORMATS = {'rgb':'image/jpeg', 'depth':'image/depth-zlib'}
+
+
+class SharedStreams:
+    def __init__(self, worker):
+        self.worker, self.lock, self.streams = worker, threading.RLock(), {}
+
+    def handle(self, instance, config):
+        return StreamHandle(self, instance, config)
+
+
+class StreamHandle:
+    def __init__(self, shared, instance, config):
+        self.shared, self.instance, self.config = shared, instance, config
+        self.key = (config['device_path'], config['channel'])
+        self.closed = False
+
+    def call(self, method, **params):
+        if method == 'camera.start':
+            with self.shared.lock:
+                if self.closed: raise RuntimeError('camera_instance_stopped')
+                entry = self.shared.streams.get(self.key)
+                if entry is None:
+                    reply = self.shared.worker.call(method, **params)
+                    entry = {'reply':reply, 'owners':set()}
+                    self.shared.streams[self.key] = entry
+                entry['owners'].add(self.instance)
+                return entry['reply']
+        if method == 'camera.stop_streams':
+            return self.close()
+        return self.shared.worker.call(method, **params)
+
+    def close(self):
+        with self.shared.lock:
+            self.closed = True
+            entry = self.shared.streams.get(self.key)
+            if entry and self.instance in entry['owners']:
+                if entry['owners'] == {self.instance}:
+                    self.shared.worker.call('camera.stop_streams', camera_id=self.key[0], streams=entry['reply']['streams'])
+                    del self.shared.streams[self.key]
+                else:
+                    entry['owners'].remove(self.instance)
+            return {'accepted':True}
+
+
+class CameraCard:
+    def __init__(self, config, namespace, worker, ros2):
+        self.config, self.namespace, self.ros2 = config, namespace, ros2
+        self.shared, self.lock = SharedStreams(worker), threading.RLock()
+        self.nodes, self.configs = {}, {}
+
+    def get_tool(self):
+        out = tool('camera', 'sensor', 'Y1 多实例相机：选择设备与 RGB/深度通道，各实例独立启停。',
+                   action_schema({'config': (['instance_id','device_path','channel'], '配置实例，不启动采集。'),
+                                  'start': (['instance_id'], '启动所选流。'), 'stop': (['instance_id'], '停止实例；空实例表示全部。'),
+                                  'info': (['instance_id'], '读取实例配置与真实采集状态。')},
+                                 {'instance_id':{'type':'string'}, 'device_path':{'type':'string'},
+                                  'channel':{'type':'string','enum':['rgb','depth']}}),
+                   topic_out=[{'format':'image/jpeg'}])
+        out.update(multiInstance=True, configSchema={'type':'object','properties':{
+            'device_path':{'type':'string','scope':'instance','default':'camera-head-rgbd',
+                           'oneOf':[{'const':key,'title':value[0]} for key,value in DEVICES.items()]},
+            'channel':{'type':'string','scope':'instance','enum':['rgb','depth'],'default':'rgb'}}})
+        return out
+
+    def start(self):
+        return {'state':'idle'}
+
+    def _info(self, ident):
+        cfg = self.configs.get(ident, {'device_path':'camera-head-rgbd','channel':'rgb'})
+        state = self.nodes[ident][0]._state() if ident in self.nodes else {'state':'idle'}
+        topic = f"/{self.namespace}/camera/{ident.replace('-','_')}/{cfg['channel']}" if ident else ''
+        return {**state, **cfg, 'topic_out':[{'topic':topic,'format':FORMATS[cfg['channel']]}],
+                'active_instances':list(self.nodes),
+                'available_devices':[{'path':k,'name':v[0],'channels':list(v[1])} for k,v in DEVICES.items()]}
+
+    def _stop_one(self, ident):
+        if ident not in self.nodes: return
+        node, handle = self.nodes[ident]
+        node.stop()
+        handle.close()  # also covers a start that was still in flight
+        if node._thread is not None:
+            node._thread.join(timeout=1)
+            if node._thread.is_alive(): raise RuntimeError('camera_capture_worker_still_stopping')
+        if node._node is not None:
+            self.ros2.executor_core.remove_node(node._node)
+            node._node.destroy_node()
+        del self.nodes[ident]
+
+    def stop(self):
+        with self.lock:
+            errors = []
+            for ident in list(self.nodes):
+                try: self._stop_one(ident)
+                except Exception as exc: errors.append(ident+': '+str(exc))
+            if errors: raise RuntimeError('; '.join(errors))
+            return {'state':'idle'}
+
+    def dispatch(self, action, args):
+        ident = args.get('instance_id', '')
+        try:
+            with self.lock:
+                if action == 'info': return self._info(ident)
+                if action == 'stop':
+                    self._stop_one(ident) if ident else self.stop()
+                    return self._info(ident)
+                if action not in ('config','start'): raise ValueError('unknown_camera_action')
+                if not isinstance(ident,str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,127}',ident):
+                    raise ValueError('valid_instance_id_required')
+                if any(k != ident and k.replace('-','_') == ident.replace('-','_') for k in self.configs):
+                    raise ValueError('camera_instance_topic_collision')
+                previous = self.configs.get(ident, {})
+                device = args.get('device_path', previous.get('device_path', 'camera-head-rgbd'))
+                if device not in DEVICES: raise ValueError('unknown_camera_device')
+                channel = args.get('channel', previous.get('channel'))
+                if channel not in DEVICES[device][1]:
+                    if 'channel' in args: raise ValueError('channel_not_supported_by_camera')
+                    channel = DEVICES[device][1][0]
+                cfg = {'device_path':device,'channel':channel}
+                active = ident in self.nodes
+                if active and cfg != previous: self._stop_one(ident)
+                self.configs[ident] = cfg
+                if action == 'start' or active:
+                    if ident not in self.nodes:
+                        handle = self.shared.handle(ident,cfg)
+                        cls = CameraPlugin if channel == 'rgb' else DepthCameraPlugin
+                        node = cls({'name':'camera_'+ident.replace('-','_'), 'camera_id':device,
+                                    'viewpoint':DEVICES[device][2], 'hz':self.config.get('hz',5)},
+                                   self.namespace,handle,self.ros2)
+                        node._topic = f"/{self.namespace}/camera/{ident.replace('-','_')}/{channel}"
+                        self.nodes[ident] = node,handle
+                    try:
+                        self.nodes[ident][0].start()
+                    except Exception:
+                        # A failed admission must not leave a ROS node or a
+                        # stream running outside the lifecycle wrapper's set.
+                        self._stop_one(ident)
+                        raise
+                out = self._info(ident)
+                if ident in self.nodes:
+                    out['data_state'], out['state'] = out['state'], 'running'
+                return out
+        except Exception as exc:
+            return {'state':'error','error':str(exc)}

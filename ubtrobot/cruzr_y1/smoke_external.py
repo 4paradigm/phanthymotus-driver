@@ -24,7 +24,7 @@ def main():
         parser.error('port must be 1..65535 and timeout must be 0..120 seconds')
     from device import WorkerClient
     from reader_process import ReaderProcess
-    env = {'CRUZR_Y1_BACKEND': 'external_ros', 'CRUZR_Y1_ROBOT_INTERFACE': args.interface,
+    env = {'CRUZR_Y1_ROBOT_INTERFACE': args.interface,
            'CRUZR_Y1_ROBOT_IP': args.robot_ip, 'CRUZR_Y1_ROBOT_DOMAIN': str(args.domain),
            'CRUZR_Y1_WORKER_URL': f'http://127.0.0.1:{args.port}'}
     os.environ.update(env)

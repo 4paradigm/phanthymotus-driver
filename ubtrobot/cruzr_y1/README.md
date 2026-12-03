@@ -6,9 +6,9 @@
 
 Jetson `eno1` 配置未占用的 `192.168.1.x/24`，该接口不设置默认网关。导航板 `.4`、运控板 `.112`、Android 交互板 `.111`；本次 Jetson 使用 `.77`。互联网使用 Wi-Fi 或另一网口。
 
-使用 `deploy/service.yml`，默认 `CRUZR_Y1_BACKEND=external_ros`、`config.yaml:native_factory=true`。父进程仅在 loopback DDS domain 42 发布框架数据；独立 reader 用实际 eno1 地址加入机器人 domain 23，接收 `/odom`、`/imu`、`/scan` 和可选 `/slam/pose`。原生 gRPC 和运控板 rosbridge 补充相机、关节、状态及控制。动态服务端口由机器人注册中心发现，不硬编码临时端口。
+使用 `deploy/service.yml`，只使用已验证的外挂原生服务路径。父进程仅在 loopback DDS domain 42 发布框架数据；独立 reader 用实际 eno1 地址加入机器人 domain 23，接收 `/odom`、`/imu`、`/scan` 和可选 `/slam/pose`。原生 gRPC 和运控板 rosbridge 补充相机、关节、状态及控制。动态服务端口由机器人注册中心发现，不硬编码临时端口。
 
-`native_factory=false` 可退回三路 ROS 只读模式；`CRUZR_Y1_BACKEND=rosa_rpc` 保留先前官方 SDK worker 路径。后者要求厂商已经提供的 SDK 环境；安装器不下载此前无法访问的 SDK Git 仓库。SDK worker 与 reader 不可同时占用 18748。
+
 
 ### 卡片生命周期
 
@@ -31,11 +31,11 @@ systemctl --user status cruzr-y1-android.service
 
 交互桥仅用于 mic、speaker，不暴露屏幕/亮度卡。speaker 有 3 秒有界输入队列、session/sequence 校验及 2 秒断流租约，拒绝重放；Core/TTS 结束标记不作为声音播放。
 
-相机、关节、电池、模型及运动原生接口不需要 SSH 私钥。模型默认读取镜像内 `resource/cruzr_y1.urdf`；用户可用 `plugins.model.urdf_path` / `CRUZR_Y1_URDF_PATH` 覆盖，容器已挂载 `/opt/phanthy-motus/data/`。ADB 只用于 mic/speaker，不再承担模型读取。SSH 私钥仅在操作员维护或可选旧 SDK 隧道路径中需要。
+相机、关节、电池、模型及运动原生接口不需要 SSH 私钥。模型默认读取镜像内 `resource/cruzr_y1.urdf`；用户可用 `plugins.model.urdf_path` / `CRUZR_Y1_URDF_PATH` 覆盖，容器已挂载 `/opt/phanthy-motus/data/`。ADB 只用于 mic/speaker，不再承担模型读取。SSH 私钥只在操作员维护机器人时需要，正常驱动运行不需要。
 
 ## 卡片与验证范围
 
-默认注册 26 个工具；资源 model 可能不显示在传感器卡列表。卡片存在不表示硬件动作已经实测。
+默认注册 16 个工具；资源 model 可能不显示在传感器卡列表。卡片存在不表示硬件动作已经实测。
 
 | 卡片 | 默认原生模式实现及边界 |
 |---|---|
@@ -46,19 +46,15 @@ systemctl --user status cruzr-y1-android.service
 | `joints` | 原厂 `/mc/joint_states`，双臂和升降共15项；固定两口：`data/json` JointState + `sensor/skeleton` URDF关节图，同一采集样本 |
 | `model` | 默认打包原厂avatar_v1 URDF，15项实测关节名称均匹配；支持本地覆盖，不依赖SSH。关节图不加载mesh，完整外观另需mesh资产 |
 | `estop`、`chassis_state` | 原生急停及底盘模式、moving、fault；未知不伪装为正常 |
-| `camera_head`、`camera_depth` | 原厂头部彩色/深度流；已读取并验证编码 |
-| `camera_left_arm`、`camera_right_arm` 及 `_depth` | 订阅同一原厂 RGB-D 接口，独立启停；左右腕四路均已读取真实帧和 CameraInfo |
-| `camera_front`、`camera_rear` | 原生导航板双目左目彩色流；前后已读取，保留厂商已有流 |
-| `camera_left_depth`、`camera_right_depth` | 导航板左右 ToF，已读取真实 240×90 深度 |
+| `camera` | 多实例：头部/左右腕 RGB-D、前后双目左目、左右ToF；实例选择device_path和rgb/depth，独立topic和启停 |
 | `loco` | 限时速度 `move`、`stop_move`，及明确的 brake/park/free-drive；动作未实机执行 |
 | `nav`、`localization` | 原生 Navigation/Localization 工作流；目录和状态已读取，未发运动任务 |
 | `arm` | 原生 Motion 工作流 `execute(vendor_action_id,vendor_args,confirm_motion)`；不是任意七关节角度接口 |
 | `lift` | 原生 `joint-torso-lift` 绝对关节位置，单位米，设备配置限位 [-0.4,0.43]；实测位置已读，未执行升降 |
-| `light` | 尚未核实设备服务 ID，明确 unavailable，不假报灯控成功 |
 | `mic` | 交互板麦克风，输出标准 `audio/pcm-16k` AudioChunk，可直接连接 ASR；仅 start 后采集，stop 后恢复本卡开启的麦克风通路 |
 | `speaker` | 标准 `audio/pcm-16k` AudioChunk 输入，单声道 S16LE/16kHz，可连接 TTS；在主机转双声道适配 rk809，保留系统音量。静音传输验证通过不等于音质验收 |
 
-原生 arm 与旧 SDK 模式不同：SDK 模式仍提供 `move_pos(left_positions,right_positions)`；原生模式保留原厂 Motion 规划和控制器，不猜测关节命令话题。本机末端夹爪为机械结构，不需要控制卡。灯控暂不作为接入目标。
+arm保留原厂Motion规划和控制器，不猜测关节命令话题；旧SDK任意角度占位路径已删除。本机末端夹爪为机械结构，不需要控制卡。灯控暂不作为接入目标。
 
 ## 源数据与前端格式
 
@@ -80,17 +76,6 @@ systemctl --user status cruzr-y1-android.service
 `loco.move` 限速默认 0.1m/s、0.2rad/s，100ms 看门狗，结束后 stop 并等待 moving=false 才 ACP 完成。空闲 loco 的 stop/stop_move 不制动 nav/localization；显式 brake 仍为底盘制动。nav/localization/arm/lift 共享保守的资源门禁，避免本驱动多卡争用。
 
 工作流在创建后保存实际 ID，再提交启动；超时不重放命令。取消只表示请求，只有实际终态才能释放资源。lift 依实测位置稳定反馈完成，取消保持当前位置；反馈失败保留资源，后续 cancel 可重新核对。重启驱动后的未知物理动作不会自动恢复/重放，重启前应由操作员核对原厂工作流和硬件状态。
-
-## 可选 SDK worker
-
-`deploy/worker/install.sh` 要求板端已有兼容官方 SDK；用实际账号和 Python 绝对路径安装，不硬编码示例账户：
-
-```sh
-WORKER_USER=<账户> WORKER_PYTHON=/absolute/sdk-env/bin/python bash install.sh --check
-WORKER_USER=<账户> WORKER_PYTHON=/absolute/sdk-env/bin/python bash install.sh
-```
-
-从仓库运行可定位共享 logsafe；单独复制部署目录时需同时放入 `worker/common/logsafe.py`。环境覆写用 `/etc/default/cruzr-y1-rosa-worker`；默认 worker18748。跨板 worker 通过 `deploy/cruzr-y1-tunnel.service` 的 loopback SSH 隧道接入，不开放无认证 LAN HTTP。此路径不作为当前原生模式前置条件。
 
 ## 验证与镜像
 
@@ -123,8 +108,23 @@ PyYAML 用于配置、Pillow 用于 JPEG；原生模式新增固定版本 grpcio
 
 `/<ns>/state/joint_state` 是 `data/json`，包含 JointState 的 header/name/position/velocity/effort、源时间与单位；未测速度或力矩保留null。`/<ns>/state/joints` 是 `sensor/skeleton`，使用同一次测量的name/q。两个端口固定声明，不在启动后切换格式。模型缺失或名称不匹配时仅抑制骨架输出，原始反馈继续可用；不使用默认人形几何冒充Y1。升降实际值单位m，旋转关节为rad。
 
-已同步修正框架skeleton渲染器对prismatic/continuous关节的处理；旧版Core只显示旋转关节，需要更新对应前端才能看到真实升降平移。打包URDF为原厂资产，尚未独立验证所有几何标定，来源见resource/README.md。
+本次仅修改driver，已撤回之前本地与Jetson上的前端修改。参考Panther，骨架按真实URDF索引输出idx/name/q、关节类型、单位及模型SHA256；升降原始数值为米，不转换成虚假的旋转角度。现有前端不处理prismatic时，升降值可从JSON读取，关节图不保证实时平移，不能由driver伪造旋转来掩盖。
 
-运行时模型SSH读取、主机model RPC、无用的Android info RPC及反复模型获取已删除。原生主路径仍需要独立机器人DDS reader、ROS转发、固件gRPC适配、工作流终态与音频桥；这些分别处理不同协议或生命周期。`deploy/worker`、旧ArmPlugin等是可选SDK兼容代码，默认不接硬件，不把它们视为原生模式必需。当前保留该兼容路径及其回归，未做删除兼容能力的全量重写。
+删除了未验证SDK worker/安装器/隧道、旧角度控制、灯控占位、重复后端选择、无用RPC和对应过期测试。当前只保留已部署的原生gRPC、rosbridge、隔离DDS reader、音频ADB桥及必要的控制反馈/测试。
 
 arm当前仍是Motion预置工作流。板上找到了`MetaMove/follow_joint_space_trajectory`配置、`ArmTask(task_name,yaml_args)`和`/mc/manipulation`接口，以及只交付.so/示例程序的motion SDK；这些不足以证明任意角度控制的实时入参、取消与反馈流程已验证。没有执行原厂运动示例程序，也没有把向未知raw话题发送角度当作arm_control完成。
+
+
+### camera 多实例配置
+
+按 RealMan RM75 相机卡的方式，一张camera可创建多个实例；配置字段为`device_path`和`channel`，均为instance作用域。MCP调用示例：
+
+```json
+{"action":"config","instance_id":"head_rgb","device_path":"camera-head-rgbd","channel":"rgb"}
+{"action":"start","instance_id":"head_rgb"}
+{"action":"stop","instance_id":"head_rgb"}
+```
+
+config仅存配置，不开启相机；已运行实例修改配置会先停旧流再启动新流。RGB输出`image/jpeg`，depth输出`image/depth-zlib`；路径为`/<ns>/camera/<instance_id>/<channel>`。stop带instance_id只停该实例；无instance_id停止所有实例。原来camera_head/camera_depth等节点需要替换成camera实例。
+
+设备枚举来自已验证原厂实体ID，info列出每台设备支持的通道。头部/左右腕支持rgb和depth；前后双目选左目rgb；左右ToF只支持depth。多个实例选择相同设备/通道时共享底层流租用，最后一个停止才释放；RGB与深度仍各自独立。实例ID经验证并拒绝ROS topic规范化碰撞，实例停止后销毁ROS节点。

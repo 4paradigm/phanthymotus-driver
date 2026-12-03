@@ -9,7 +9,6 @@ ubtrobot-cruzr-y1:
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
-    - CRUZR_Y1_BACKEND=${CRUZR_Y1_BACKEND:-external_ros}
     - CRUZR_Y1_ROBOT_INTERFACE=${CRUZR_Y1_ROBOT_INTERFACE:-eno1}
     - CRUZR_Y1_ROBOT_IP=${CRUZR_Y1_ROBOT_IP:-192.168.1.4}
     - CRUZR_Y1_ROBOT_DOMAIN=${CRUZR_Y1_ROBOT_DOMAIN:-23}

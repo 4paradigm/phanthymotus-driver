@@ -104,8 +104,7 @@ class SnapshotBackend:
             return {'state': 'running' if method.endswith('start') else 'idle', 'read_only': True}
         source = self.METHODS.get(method)
         if source is None:
-            raise RuntimeError('sdk_required: external ROS backend supports only odometry, IMU and laser scan; '
-                               'configure rosa_rpc with an official SDK worker for this capability')
+            raise RuntimeError('unsupported_snapshot_method: '+method)
         with self.lock:
             sample = self.samples.get(source)
         if sample is None:
@@ -150,21 +149,12 @@ def main():
         from nav_msgs.msg import Odometry
         from geometry_msgs.msg import PoseStamped
         from sensor_msgs.msg import Imu, LaserScan
-        # The existing worker module supplies bounded, sampled RPC logging.
-        import sys
-        import importlib.util
-        worker_root = Path(__file__).parent / 'deploy/worker'
-        if not (worker_root / 'main.py').is_file():
-            worker_root = Path('/deploy/worker')  # Docker's existing worker bundle
-        sys.path.insert(0, str(worker_root))
-        spec = importlib.util.spec_from_file_location('cruzr_rpc_worker', worker_root / 'main.py')
-        rpc = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(rpc)
-        AsyncRunner, make_handler = rpc.AsyncRunner, rpc.make_handler
+        # Loopback RPC keeps bounded, sampled access logging.
+        from rpc import AsyncRunner, make_handler
         from http.server import ThreadingHTTPServer
         snapshots = SnapshotBackend(float(os.environ.get('CRUZR_Y1_SOURCE_MAX_AGE_S', '1.0')))
         from native_backend import NativeBackend
-        backend = NativeBackend(snapshots) if os.environ.get('CRUZR_Y1_NATIVE', '1') == '1' else snapshots
+        backend = NativeBackend(snapshots)
         port = int(os.environ.get('CRUZR_Y1_WORKER_PORT', '18748'))
         rclpy.init()
         node = rclpy.create_node('cruzr_y1_external_reader')

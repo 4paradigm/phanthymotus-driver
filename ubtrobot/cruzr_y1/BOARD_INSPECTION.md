@@ -136,3 +136,16 @@ loco/nav/localization/arm/lift已补原生协议与离线回归，但没有真�
 机械臂查到原厂MetaMove/follow_joint_space_trajectory配置（含14个目标角、durations、规划器开关）、ArmTask(task_name,yaml_args)、/mc/manipulation/action/service，以及librobot_motion_sdk.so等共享库/示例二进制。部署未提供可核实Y1目标角接口的完整SDK头文件/示例源码；直接JointControl服务目前仅有升降。没有运行可能立即运动的SDK示例，没有发布RawRobotCommand或切换controller。现有arm为Motion预置工作流，尚不能宣称arm_control任意角度完成；还需核实Y1在线任务schema、joint顺序/单位/限位、取消/反馈及原厂控制权协作。
 
 本轮热更新备份：`/home/nvidia/cruzr-y1-backups/20261204-014537-joints/`。驱动/主机桥已同步，Core仅更新skeleton.js静态资源，未重启其他框架服务；两路测试均已停止。
+
+
+## 仅driver的相机合并与代码精简
+
+用户要求不改框架：本地skeleton.js恢复原状、删除本轮前端测试；Jetson从`20261204-014537-joints/skeleton.js`备份恢复，两侧SHA256均为88f4cd74b9c932aa3002de580053bbeafa099cc7568aa4a3b605ecc48cbd5484。前述“同步前端补丁”属于已撤回的历史操作，当前交付仅driver。
+
+参考Panther的真实URDF索引/模型哈希约定，joints补idx、type、position_unit和model_sha256，升降始终保留米。Panther当前代码也未将平移伪装成角度；不承诺现有前端可实时画升降平移。
+
+参考RealMan的实例配置，合并为单一multiInstance camera，选择device_path/channel；共享流归属计数，最后一个实例才关闭流。Jetson实测16工具、camera.multiInstance=true、启动无活跃实例。head_a/head_b同RGB各13帧、depth14帧、front14帧、ToF15帧；停head_a后head_b继续增加5帧，config-only腕部保持idle，stop_all后活跃实例为空。
+
+移除未使用SDK worker/安装脚本/隧道及其测试、旧角度控制和灯控占位；RPC必要服务器部分保留为rpc.py。去除后端模式开关，只运行实际验证的原生服务路径。此次工具由26收敛为16，实际可用的传感器/控制/音频能力保留；未验证的任意角度控制不冒充可用。
+
+本轮备份：`/home/nvidia/cruzr-y1-backups/20261204-020248-compact/`。所有测试实例已停止，未执行运动。

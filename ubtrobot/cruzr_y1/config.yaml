@@ -10,9 +10,7 @@ external_ros:
   robot_ip: 192.168.1.4
   domain_id: 23
   max_age_s: 1.0
-native_factory: true
 worker:
-  backend: external_ros
   url: http://127.0.0.1:18748
   timeout_s: 50.0
 plugins:
@@ -30,32 +28,6 @@ plugins:
     watchdog_ms: 100
   arm:
     enabled: true
-  light:
-    enabled: true
-  camera_head:
-    enabled: true
-    name: camera_head
-    camera_id: camera-head-rgbd
-    stream_id: null
-    hz: 5
-  camera_left_arm:
-    enabled: true
-    name: camera_left_arm
-    camera_id: camera-left-arm-rgbd
-    stream_id: null
-    hz: 5
-  camera_left_arm_depth:
-    enabled: true
-    hz: 5
-  camera_right_arm:
-    enabled: true
-    name: camera_right_arm
-    camera_id: camera-right-arm-rgbd
-    stream_id: null
-    hz: 5
-  camera_right_arm_depth:
-    enabled: true
-    hz: 5
   joints:
     enabled: true
     hz: 10
@@ -65,9 +37,6 @@ plugins:
   estop:
     enabled: true
     hz: 10
-  camera_depth:
-    enabled: true
-    hz: 5
   laser_scan:
     enabled: true
     hz: 10
@@ -86,27 +55,9 @@ plugins:
     enabled: true
     direct_min_position_m: -0.4
     direct_max_position_m: 0.43
-    native_units_per_m: null
-    min_height_m: null
-    max_height_m: null
   model:
     enabled: true
     urdf_path: ''
-  camera_front:
+  camera:
     enabled: true
-    camera_id: camera-chassis-front-stereo
-    viewpoint: left
-    hz: 5
-  camera_rear:
-    enabled: true
-    camera_id: camera-chassis-rear-stereo
-    viewpoint: left
-    hz: 5
-  camera_left_depth:
-    enabled: true
-    camera_id: camera-chassis-left-tof
-    hz: 5
-  camera_right_depth:
-    enabled: true
-    camera_id: camera-chassis-right-tof
     hz: 5

@@ -5,6 +5,7 @@ import threading
 class CanvasCard:
     def __init__(self, card):
         self.card, self.started = card, False
+        self.instances = set()
         self.lock = threading.RLock()
 
     def get_tool(self):
@@ -20,6 +21,7 @@ class CanvasCard:
                 result = self.card.dispatch('stop', {})
                 if not isinstance(result, dict) or result.get('state') != 'error':
                     self.started = False
+                    self.instances.clear()
                 return result
             return {'state': 'idle'}
 
@@ -28,11 +30,14 @@ class CanvasCard:
             if action == 'stop':
                 result = self.card.dispatch(action, args) if self.started else {'state': 'idle'}
                 if result.get('state') != 'error':
-                    self.started = False
+                    if args.get('instance_id'): self.instances.discard(args['instance_id'])
+                    else: self.instances.clear()
+                    self.started = bool(self.instances)
                 return result
-            if action not in ('start', 'info', 'read', 'model') and not self.started:
+            if action not in ('start', 'config', 'info', 'read', 'model') and not self.started:
                 return {'state': 'error', 'error': 'card_not_started: enable intelligent control first'}
             result = self.card.dispatch(action, args)
             if action == 'start' and isinstance(result, dict) and result.get('state') in ('ready', 'running'):
+                self.instances.add(args.get('instance_id', 'single'))
                 self.started = True
             return result

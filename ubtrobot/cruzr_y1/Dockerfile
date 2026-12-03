@@ -9,7 +9,7 @@ COPY --from=audio-builder /opt/cruzr-y1-audio/ /opt/cruzr-y1-audio/
 
 WORKDIR /work
 COPY common/ /work/common/
-COPY main.py device.py cards.py lift.py interaction.py canvas_lifecycle.py firmware_rpc.py factory_ros.py native_backend.py native_skills.py telemetry.py external_ros.py reader_process.py smoke_external.py config.yaml driver.yaml requirements.txt /work/
+COPY main.py camera.py rpc.py device.py cards.py lift.py interaction.py canvas_lifecycle.py firmware_rpc.py factory_ros.py native_backend.py native_skills.py telemetry.py external_ros.py reader_process.py smoke_external.py config.yaml driver.yaml requirements.txt /work/
 
 RUN python3 -m pip install --no-cache-dir -r /work/requirements.txt
 
@@ -24,7 +24,7 @@ COPY dds-local.xml /opt/phanthy-motus/dds-local.xml
 COPY deploy/ /deploy/
 COPY protocol/ /work/protocol/
 COPY resource/cruzr_y1.urdf /work/resource/cruzr_y1.urdf
-COPY common/logsafe.py /deploy/worker/common/logsafe.py
+COPY common/logsafe.py /deploy/common/logsafe.py
 
 EXPOSE 15751
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /opt/cruzr-y1-audio/local_setup.bash && python3 /work/main.py"]

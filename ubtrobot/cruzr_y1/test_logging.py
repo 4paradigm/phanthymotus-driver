@@ -11,25 +11,19 @@ import unittest
 class WorkerLoggingTests(unittest.TestCase):
     def test_deployed_bundle_installs_writer_before_helpers_and_sanitizes_access(self):
         root = Path(__file__).resolve().parents[2]
-        source = Path(__file__).parent / 'deploy/worker'
+        source = Path(__file__).parent
         with tempfile.TemporaryDirectory() as folder:
             bundle = Path(folder)
-            shutil.copy(source / 'main.py', bundle / 'main.py')
+            shutil.copy(source / 'rpc.py', bundle / 'main.py')
             (bundle / 'common').mkdir()
             shutil.copy(root / 'common/logsafe.py', bundle / 'common/logsafe.py')
-            # This import executes before main's ordinary imports, proving startup ordering.
-            (bundle / 'behavior.py').write_text(
-                'import sys\n'
-                'from common import logsafe\n'
-                'assert isinstance(sys.stdout, logsafe.LineAtomicStream)\n'
-                'assert isinstance(sys.stderr, logsafe.LineAtomicStream)\n'
-                'print("helper-loaded")\n'
-                'BehaviorBridge = current = None\n')
             script = r'''
 import main
 import sys
 import threading
 from common import logsafe
+assert isinstance(sys.stdout, logsafe.LineAtomicStream)
+assert isinstance(sys.stderr, logsafe.LineAtomicStream)
 handler = main.make_handler(None, None).__new__(main.make_handler(None, None))
 handler.client_address = ('127.0.0.1', 1)
 handler.log_message('request %s', '\x00')
@@ -45,7 +39,6 @@ print('limit=' + str(logsafe.PIPE_BUF))
                                     env=env, capture_output=True, text=True)
             self.assertEqual(0, result.returncode, result.stderr)
             lines = result.stdout.splitlines()
-            self.assertEqual('helper-loaded', lines[0])
             access = [line for line in lines if line.startswith('[worker-http]')]
             self.assertEqual(2, len(access))
             self.assertIn(r'\x00\x1b', access[1])

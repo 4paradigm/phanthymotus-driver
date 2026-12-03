@@ -1,8 +1,4 @@
-"""Cruzr Y1 cards backed by an isolated read-only ROS reader or a ROSA worker.
-
-Only the optional SDK worker imports vendor modules. Cards use the same local
-RPC boundary in both modes; external ROS exposes only supported sensor cards.
-"""
+"""Y1 cards backed by the Jetson factory-service reader."""
 
 from __future__ import annotations
 
@@ -18,7 +14,6 @@ from io import BytesIO
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
-from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 from telemetry import source_timing, camera_timing, set_message_stamp
@@ -200,176 +195,6 @@ class LocoPlugin:
             return _failure(exc)
 
 
-_ARM_JOINTS = {
-    "left": [f"joint-l-{name}" for name in (
-        "shoulder-pitch", "shoulder-roll", "shoulder-yaw", "elbow-roll",
-        "elbow-yaw", "wrist-roll", "wrist-pitch")],
-    "right": [f"joint-r-{name}" for name in (
-        "shoulder-pitch", "shoulder-roll", "shoulder-yaw", "elbow-roll",
-        "elbow-yaw", "wrist-roll", "wrist-pitch")],
-}
-_ARM_LIMITS_DEG = ((-168, 168), (-7, 167), (-175, 145), (-74, 128),
-                   (-134, 134), (-60, 60), (-87, 87))
-
-
-def _validate_arm_positions(side: str, positions) -> list[float]:
-    if side not in _ARM_JOINTS:
-        raise ValueError("side must be left or right")
-    if not isinstance(positions, (list, tuple)) or len(positions) != 7:
-        raise ValueError(f"{side}_positions_deg must contain seven joint angles")
-    values = [_finite_number(value, f"{side}_positions_deg[{i}]")
-              for i, value in enumerate(positions)]
-    for i, (value, (low, high)) in enumerate(zip(values, _ARM_LIMITS_DEG)):
-        if not low <= value <= high:
-            raise ValueError(f"{side}_positions_deg[{i}] outside [{low}, {high}] degrees")
-    return values
-
-
-class ArmPlugin:
-    PREFIX = "arm"
-
-    def __init__(self, worker: WorkerClient, notify=None):
-        self._worker = worker
-        self._notify = notify or _acp_notify
-        self._dispatch_lock = threading.Lock()
-        self._active_action = None
-
-    def get_tool(self):
-        actions = {
-            "enable": (["confirm_motion"], "使能双臂关节。机械臂会抱持当前位置，需要显式确认。"),
-            "disable": ([], "去使能双臂关节；产品规格说明去使能后抱闸。"),
-            "set_positions": (["left_positions_deg", "right_positions_deg", "confirm_motion"],
-                              "向指定手臂下发绝对关节角度并等待关节状态反馈到达容差，顺序为肩 pitch/roll/yaw、肘 roll/yaw、腕 roll/pitch。需要显式确认。"),
-            "info": ([], "读取双臂关节组 ID 和 worker 状态。"),
-        }
-        array_schema = {"type": "array", "minItems": 7, "maxItems": 7,
-                        "items": {"type": "number"},
-                        "description": "七个角度，单位度；未指定的一侧保持不变。"}
-        props = {
-            "left_positions_deg": array_schema,
-            "right_positions_deg": array_schema,
-            "confirm_motion": {"type": "boolean", "description": "确认手臂运动范围内无人且急停可用。"},
-        }
-        schema = action_schema(actions, props)
-        schema.update({"x-resource": ["arm_l", "arm_r"], "x-is-dangerous": True})
-        schema["properties"]["action"]["enum"].append("move_pos")
-        schema["properties"].update(left_positions=array_schema, right_positions=array_schema)
-        schema["x-action-params"]["move_pos"] = {
-            "params": ["left_positions", "right_positions", "confirm_motion"],
-            "description": "绝对关节位置（度）；顺序以本机产品关节定义为准。"}
-        schema["x-completion"] = {"actions": ["set_positions", "move_pos"], "timeout": 60}
-        return tool("arm", "actuator", "Cruzr Y1 双臂 14 关节控制；位置以度输入，按产品关节顺序映射。", schema)
-
-    def start(self):
-        return None
-
-    def stop(self):
-        return None
-
-    def dispatch(self, action: str, args: dict):
-        if action == "move_pos":
-            args = dict(args)
-            for side in ("left", "right"):
-                if side + "_positions" in args:
-                    args[side + "_positions_deg"] = args[side + "_positions"]
-            action = "set_positions"
-        with self._dispatch_lock:
-            return self._dispatch(action, args)
-
-    def _dispatch(self, action: str, args: dict):
-        try:
-            if action == "start":
-                return {"state": "ready"}
-            if action == "stop":
-                return {"state": "idle"}
-            if action == "info":
-                return {"state": "ready", "worker": self._worker.health(),
-                        "joint_group": self._worker.call("arm.info")}
-            if action == "enable":
-                _require_confirmation(args)
-                return {"state": "enabled", **self._worker.call("arm.enable")}
-            if action == "disable":
-                return {"state": "disabled", **self._worker.call("arm.disable")}
-            if action == "set_positions":
-                if self._active_action is not None:
-                    raise ValueError("arm_action_active:" + self._active_action)
-                _require_confirmation(args)
-                positions = {}
-                for side in ("left", "right"):
-                    raw = args.get(f"{side}_positions_deg")
-                    if raw is not None:
-                        positions[side] = _validate_arm_positions(side, raw)
-                if not positions:
-                    raise ValueError("provide left_positions_deg or right_positions_deg")
-                action_id = f"cruzr_arm_{uuid4().hex}"
-                self._active_action = action_id
-                threading.Thread(target=self._complete_positions,
-                                 args=(action_id, positions), daemon=True,
-                                 name="cruzr-arm-action").start()
-                return {"state": "moving", "action_id": action_id,
-                        "feedback_expected": True}
-            return {"error": f"unknown action: {action}"}
-        except (ValueError, WorkerError) as exc:
-            return _failure(exc)
-
-    def _complete_positions(self, action_id: str, positions: dict) -> None:
-        try:
-            result = self._worker.call("arm.set_positions", positions_deg=positions)
-            self._notify(action_id, "completed", result, "arm")
-        except Exception as exc:
-            self._notify(action_id, "error", {"error": str(exc)}, "arm")
-        finally:
-            with self._dispatch_lock:
-                self._active_action = None
-
-
-class LightPlugin:
-    PREFIX = "light"
-    _EFFECTS = ("cyan_breathe", "off")
-
-    def __init__(self, worker: WorkerClient):
-        self._worker = worker
-
-    def get_tool(self):
-        actions = {
-            "set_effect": (["effect"], "设置底盘状态灯的受支持灯效。"),
-            "turn_off": ([], "关闭底盘状态灯。"),
-            "info": ([], "检查 ROSA worker 连通状态。"),
-        }
-        schema = action_schema(actions, {
-            "effect": {"type": "string", "enum": list(self._EFFECTS)},
-        })
-        schema["x-resource"] = "light"
-        return tool("light", "actuator", "Cruzr Y1 底盘四个状态指示灯控制。", schema)
-
-    def start(self):
-        return None
-
-    def stop(self):
-        return None
-
-    def dispatch(self, action: str, args: dict):
-        try:
-            if action == "start":
-                return {"state": "ready"}
-            if action == "stop":
-                return {"state": "idle"}
-            if action == "info":
-                return {"state": "ready", "worker": self._worker.health()}
-            if action == "turn_off":
-                return {"state": "completed", **self._worker.call("light.turn_off")}
-            if action == "set_effect":
-                effect = args.get("effect")
-                if effect not in self._EFFECTS:
-                    raise ValueError("unsupported light effect")
-                if effect == "off":
-                    return {"state": "completed", **self._worker.call("light.turn_off")}
-                return {"state": "completed", **self._worker.call("light.set_effect", effect=effect)}
-            return {"error": f"unknown action: {action}"}
-        except (ValueError, WorkerError) as exc:
-            return _failure(exc)
-
-
 def _sensor_ack(snapshot: dict, state: str) -> dict:
     """Lifecycle acknowledgement is separate from measured data readiness."""
     return {**snapshot, "data_state": snapshot["state"], "state": state}
@@ -432,8 +257,6 @@ class CameraPlugin:
             if self._thread is not None and self._thread.is_alive():
                 raise RuntimeError("previous_sensor_worker_still_stopping")
             self._camera_started = False
-            if not self._config.get('native'):
-                self._start_camera()
             self._stop_event = threading.Event()
             self._running = True
             self._frame_received_at = None
@@ -629,8 +452,6 @@ class DepthCameraPlugin(CameraPlugin):
             encoding = str(frame.get("encoding", ""))
             if encoding.upper() not in ("16UC1", "MONO16") or width <= 0 or height <= 0 or step < width * 2:
                 raise ValueError("camera_depth_requires_16UC1")
-            if (width, height) != (640, 480) and not self._config.get('native'):
-                raise ValueError("camera_depth_requires_640x480_16UC1")
             raw = base64.b64decode(frame["data_b64"], validate=True)
             if len(raw) < step * height:
                 raise ValueError("camera_depth_frame_truncated")
@@ -849,17 +670,16 @@ class JointsSensorPlugin(_JsonSensorPlugin):
 
     def stop(self):
         result = super().stop()
-        if self._config.get('native'):
-            try:
-                self._worker.call('joints.stop')
-                self._subscribed = False
-            except WorkerError as exc:
-                return {'state': 'error', 'error': str(exc), 'physical_state': 'subscription_stop_unconfirmed'}
+        try:
+            self._worker.call('joints.stop')
+            self._subscribed = False
+        except WorkerError as exc:
+            return {'state': 'error', 'error': str(exc), 'physical_state': 'subscription_stop_unconfirmed'}
         result['topic_out'] = self._topics()
         return result
 
     def _read(self):
-        if self._config.get('native') and not self._subscribed:
+        if not self._subscribed:
             self._worker.call('joints.start')
             self._subscribed = True
         try:
@@ -876,7 +696,12 @@ class JointsSensorPlugin(_JsonSensorPlugin):
         states = raw.get("states", [])
         joints = []
         for state in states:
-            joint = {"name": state['joint_id'], "q": state['position']}
+            name = state['joint_id']
+            kind = self._model.joint_types.get(name) if self._model else None
+            joint = {"name": name, "q": state['position'], 'type':kind,
+                     'position_unit':'m' if kind == 'prismatic' else 'rad'}
+            if self._model and name in self._model.joint_indices:
+                joint['idx'] = self._model.joint_indices[name]
             for source, target in (('velocity','dq'), ('effort','tau')):
                 if state.get(source) is not None: joint[target] = state[source]
             joints.append(joint)
@@ -889,7 +714,8 @@ class JointsSensorPlugin(_JsonSensorPlugin):
                  'timing': timing, 'timestamp_ms': timing['stamp_ns']//1_000_000}
         return {"joints": joints, "joint_state": state, "sequence": raw.get("sequence"),
                 "timestamp_ms": state['timestamp_ms'], "timing": timing, "coverage": raw.get("coverage"),
-                "all_joints": raw.get("all_joints", False)}
+                "all_joints": raw.get("all_joints", False),
+                "model_sha256": self._model.sha256 if self._model else None}
 
     def _make_message(self, payload):
         from std_msgs.msg import String
@@ -943,24 +769,7 @@ class EstopSensorPlugin(_JsonSensorPlugin):
         self._topic = f"/{namespace}/state/estop"
 
     def _read(self):
-        if self._config.get('native'):
-            return self._worker.call('estop.latest')
-        sources, errors = {}, {}
-        for name, method in (("chassis", "chassis.status"), ("joints", "joints.status")):
-            try:
-                sources[name] = self._worker.call(method)
-            except WorkerError as exc:
-                errors[name] = str(exc)
-        statuses = sources.get("joints", {}).get("statuses", [])
-        flags = [s.get("estop") for s in statuses if isinstance(s, dict)]
-        chassis_flag = sources.get("chassis", {}).get("estop")
-        known = [v for v in flags + [chassis_flag] if type(v) is bool]
-        complete = chassis_flag is not None and bool(flags) and not errors
-        # Missing feedback never means that the emergency stop is released.
-        active = True if True in known else False if complete else None
-        return {"estop": active, "available": complete, "sources": sources,
-                "errors": errors, "coverage": {"chassis": "chassis", "joints": sources.get("joints", {}).get("coverage")},
-                "timestamp_ms": int(time.time() * 1000)}
+        return self._worker.call('estop.latest')
 
 
 class LidarSensorPlugin:
@@ -1182,108 +991,31 @@ class BatterySensorPlugin(_JsonSensorPlugin):
         return self._worker.call('battery.latest')
 
 
-class UnavailableCard:
-    """Advertise the card and its real status without issuing SDK RPCs."""
-    def __init__(self, card):
-        self._tool = card.get_tool()
-        self.reason = ("external_ros 模式未接通此能力；当前原厂 container 模式与文档高层 ROSA SDK 不兼容。"
-                       "需完成专用桥接或提供兼容 SDK 后切换 rosa_rpc。")
-        self._tool = {**self._tool, "available": False,
-                      "description": "[未接通] " + self._tool.get("description", "") + " " + self.reason}
-
-    def get_tool(self):
-        return self._tool
-
-    def start(self):
-        return {"state": "error", "available": False, "error": self.reason}
-
-    def stop(self):
-        return {"state": "idle", "available": False}
-
-    def dispatch(self, action, args):
-        if action == "stop":
-            return self.stop()
-        return {"state": "unavailable" if action in ("info", "read") else "error",
-                "available": False, "error": self.reason, "backend": "external_ros_readonly"}
-
-
-def build_plugins(config: dict, _namespace: str, _ros2):
-    worker_config = config.get("worker", {})
-    worker = WorkerClient(
-        os.environ.get("CRUZR_Y1_WORKER_URL", worker_config.get("url", "http://127.0.0.1:18748")),
-        float(worker_config.get("timeout_s", 5.0)),
-    )
-    from cards import (ModelPlugin, MotionGate, TimedLocoPlugin, LocoStatePlugin,
-                       ChassisStatePlugin, BuiltinSkillPlugin, FactoryMotionPlugin)
-    plugins = {name: dict(value) for name, value in config.get("plugins", {}).items()}
-    backend = os.environ.get('CRUZR_Y1_BACKEND', worker_config.get('backend', 'external_ros'))
-    native = config.get('native_factory', False) and backend == 'external_ros'
-    if native:
-        for value in plugins.values():
-            value['native'] = True
-    if backend not in ("external_ros", "rosa_rpc"):
-        raise ValueError("unknown Cruzr Y1 backend")
-    result = []
-    model = ModelPlugin(plugins.get("model", {}))
-    gate = MotionGate()
-    for name, cls in (("loco", TimedLocoPlugin), ("arm", ArmPlugin), ("light", LightPlugin)):
-        if plugins.get(name, {}).get("enabled", True):
-            if name == 'arm' and native:
-                result.append(FactoryMotionPlugin(plugins.get(name, {}), worker, gate))
-            else:
-                result.append(cls(plugins.get(name, {}), worker, gate) if name == "loco" else cls(worker))
-    for camera_name in ("camera_head", "camera_left_arm", "camera_right_arm", "camera_front", "camera_rear"):
-        if plugins.get(camera_name, {}).get("enabled", False):
-            camera_config = dict(plugins[camera_name])
-            camera_config.setdefault("name", camera_name)
-            result.append(CameraPlugin(camera_config, _namespace, worker, _ros2))
-            depth_name = "camera_depth" if camera_name == "camera_head" else f"{camera_name}_depth"
-            if plugins.get(depth_name, {}).get("enabled", False):
-                depth_config = {**camera_config, **plugins[depth_name]}
-                result.append(DepthCameraPlugin(depth_config, _namespace, worker, _ros2))
-    for name in ("camera_left_depth", "camera_right_depth"):
-        if plugins.get(name, {}).get("enabled", False):
-            cfg = dict(plugins[name])
-            cfg["name"] = name.removesuffix("_depth")
-            result.append(DepthCameraPlugin(cfg, _namespace, worker, _ros2))
-    if plugins.get("joints", {}).get("enabled", False):
-        result.append(JointsSensorPlugin(plugins["joints"], _namespace, worker, _ros2, model))
-    if plugins.get("imu", {}).get("enabled", False):
-        result.append(ImuSensorPlugin(plugins["imu"], _namespace, worker, _ros2))
-    if plugins.get("estop", {}).get("enabled", False):
-        result.append(EstopSensorPlugin(plugins["estop"], _namespace, worker, _ros2))
-    if plugins.get("laser_scan", {}).get("enabled", False):
-        result.append(LidarSensorPlugin(plugins["laser_scan"], _namespace, worker, _ros2))
-    for name, cls in (("loco_state", LocoStatePlugin), ("chassis_state", ChassisStatePlugin)):
-        if plugins.get(name, {}).get("enabled", False):
-            result.append(cls(plugins[name], _namespace, worker, _ros2))
-    for name, skill, resource in (("nav", "Navigation", "base"),
-                                  ("localization", "Localization", "base"),
-                                  ("lift", "Lift", "torso")):
-        if plugins.get(name, {}).get("enabled", False):
-            if name == 'lift' and native:
-                from lift import LiftPlugin
-                result.append(LiftPlugin(plugins[name], worker, gate))
-            else:
-                result.append(BuiltinSkillPlugin(plugins[name], worker, name, skill, resource,
-                                                gate=gate if resource == "base" else None))
-    if plugins.get("model", {}).get("enabled", False):
-        result.append(model)
-    if plugins.get('battery', {}).get('enabled', False):
-        result.append(BatterySensorPlugin(plugins['battery'], _namespace, worker, _ros2))
-    if backend == "external_ros":
-        supported = {"imu", "laser_scan", "loco_state", "model"}
-        if native:
-            supported.update(('loco', 'arm', 'nav', 'localization', 'lift', 'joints', 'battery', 'estop', 'chassis_state',
-                              'camera_head', 'camera_depth', 'camera_left_arm', 'camera_left_arm_depth',
-                              'camera_right_arm', 'camera_right_arm_depth', 'camera_front', 'camera_rear',
-                              'camera_left_depth', 'camera_right_depth'))
-        result = [card if card.get_tool()["name"] in supported else UnavailableCard(card)
-                  for card in result]
-    if native and plugins.get('speaker', {}).get('enabled', False):
-        from interaction import SpeakerPlugin
-        result.append(SpeakerPlugin(_namespace, _ros2))
-    if native and plugins.get('mic', {}).get('enabled', False):
-        from interaction import MicPlugin
-        result.append(MicPlugin(_namespace, _ros2))
-    return result
+def build_plugins(config: dict, namespace: str, ros2):
+    from cards import ModelPlugin, MotionGate, TimedLocoPlugin, LocoStatePlugin, ChassisStatePlugin, BuiltinSkillPlugin, FactoryMotionPlugin
+    from lift import LiftPlugin
+    from camera import CameraCard
+    from interaction import MicPlugin, SpeakerPlugin
+    plugins = config.get('plugins', {})
+    def enabled(name): return plugins.get(name, {}).get('enabled', False)
+    worker_cfg = config.get('worker', {})
+    worker = WorkerClient(os.environ.get('CRUZR_Y1_WORKER_URL', worker_cfg.get('url', 'http://127.0.0.1:18748')),
+                          float(worker_cfg.get('timeout_s', 10)))
+    gate, model = MotionGate(), ModelPlugin(plugins.get('model', {}))
+    cards = []
+    if enabled('loco'): cards.append(TimedLocoPlugin(plugins.get('loco', {}), worker, gate))
+    if enabled('arm'): cards.append(FactoryMotionPlugin(plugins.get('arm', {}), worker, gate))
+    if enabled('camera'): cards.append(CameraCard(plugins.get('camera', {}), namespace, worker, ros2))
+    for name, cls in (('joints', JointsSensorPlugin), ('imu', ImuSensorPlugin), ('estop', EstopSensorPlugin),
+                      ('laser_scan', LidarSensorPlugin), ('loco_state', LocoStatePlugin),
+                      ('chassis_state', ChassisStatePlugin), ('battery', BatterySensorPlugin)):
+        if enabled(name):
+            cfg = plugins.get(name, {})
+            cards.append(cls(cfg, namespace, worker, ros2, model) if name == 'joints' else cls(cfg, namespace, worker, ros2))
+    for name, skill in (('nav', 'Navigation'), ('localization', 'Localization')):
+        if enabled(name): cards.append(BuiltinSkillPlugin(plugins.get(name, {}), worker, name, skill, 'base', gate=gate))
+    if enabled('lift'): cards.append(LiftPlugin(plugins.get('lift', {}), worker, gate))
+    if enabled('model'): cards.append(model)
+    if enabled('speaker'): cards.append(SpeakerPlugin(namespace, ros2))
+    if enabled('mic'): cards.append(MicPlugin(namespace, ros2))
+    return cards

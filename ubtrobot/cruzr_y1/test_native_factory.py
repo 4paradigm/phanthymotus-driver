@@ -1,18 +1,13 @@
 """Offline tests for the installed firmware adapters and canvas-only admission."""
-import asyncio
 import base64
-import json
 import threading
-import time
 import unittest
 from unittest.mock import Mock, patch
-from types import SimpleNamespace as Obj
 
 from canvas_lifecycle import CanvasCard
-from factory_ros import image_frame, joint_sample, FactorySensors
-from native_backend import NativeBackend, CHASSIS, CAMERA
-from native_skills import NativeSkills, CATALOG, STORE, SCHEDULER
-from device import BatterySensorPlugin
+from factory_ros import image_frame, joint_sample
+from native_backend import NativeBackend, CHASSIS
+from native_skills import NativeSkills
 
 
 class NativeFactoryTests(unittest.TestCase):
@@ -230,12 +225,3 @@ class NativeFactoryTests(unittest.TestCase):
         self.assertEqual('running', result['state'])
         thread.assert_called_once()
         self.assertEqual('known-action', thread.call_args.kwargs['args'][1]['actionId'])
-
-    def test_sdk_mode_does_not_select_native_motion_or_lift(self):
-        from device import build_plugins, ArmPlugin
-        from cards import BuiltinSkillPlugin
-        config = {'native_factory': True, 'worker': {'backend': 'rosa_rpc'},
-                  'plugins': {'arm': {'enabled': True}, 'lift': {'enabled': True}}}
-        plugins = {p.get_tool()['name']: p for p in build_plugins(config, 'test', None)}
-        self.assertIsInstance(plugins['arm'], ArmPlugin)
-        self.assertIsInstance(plugins['lift'], BuiltinSkillPlugin)

@@ -1,5 +1,4 @@
 """Behavioral adapter tests; SDK substitutes follow documented ROSA signatures."""
-import asyncio
 from pathlib import Path
 import tempfile
 import threading
@@ -9,27 +8,6 @@ from unittest.mock import patch
 
 from device import CameraPlugin, DepthCameraPlugin, EstopSensorPlugin, JointsSensorPlugin, WorkerError
 from cards import ModelPlugin, LocoStatePlugin, TimedLocoPlugin, MotionGate, BuiltinSkillPlugin
-from test_worker import worker_module
-from behavior import BehaviorBridge, current
-
-
-def success(value=None):
-    return Obj(value=value, error=None)
-
-
-class View:
-    def __init__(self, value):
-        self.value = value
-    def subscribe(self):
-        return self
-    async def __aenter__(self):
-        return self
-    async def __aexit__(self, *args):
-        pass
-    def __aiter__(self):
-        async def values():
-            yield Obj(kind="current", value=self.value)
-        return values()
 
 
 class MappingWorker:
@@ -73,7 +51,7 @@ class AdapterTests(unittest.TestCase):
             if urdf is None:
                 self.assertFalse(result["available"])
             else:
-                self.assertEqual({"urdf": urdf}, result)
+                self.assertEqual(urdf, result["urdf"])
 
     def test_odom_preserves_unknown_axes_and_covariance(self):
         raw = {"frame_id": "odom", "child_frame_id": "base_link",
@@ -88,23 +66,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual("state/odom", card.get_tool()["topic_out"][1]["format"])
         self.assertEqual(["vx", "vy", "wz"], card._state()["odom_interface"]["provides"])
 
-    def test_missing_estop_feedback_is_unknown(self):
-        card = EstopSensorPlugin({}, "test", MappingWorker({}), None)
-        self.assertIsNone(card._read()["estop"])
-        card._worker = MappingWorker({"chassis.status": {"estop": True},
-                                      "joints.status": WorkerError("offline")})
-        result = card._read()
-        self.assertIs(result["estop"], True)
-        self.assertFalse(result["available"])
-        self.assertIn("joints", result["errors"])
 
-    def test_estop_combines_chassis_and_joint_sources(self):
-        worker = MappingWorker({"chassis.status": {"estop": False},
-                                "joints.status": {"statuses": [{"joint_id": "a", "estop": False}]}})
-        card = EstopSensorPlugin({}, "test", worker, None)
-        self.assertIs(card._read()["estop"], False)
-        worker.replies["joints.status"]["statuses"][0]["estop"] = True
-        self.assertIs(card._read()["estop"], True)
 
     def test_model_missing_is_explicit_not_fake_geometry(self):
         model = ModelPlugin({"urdf_path": "/nonexistent/test-y1.urdf"})
@@ -138,21 +100,6 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(["depth"], worker.calls[-1][1]["streams"])
         self.assertEqual("camera_depth", depth.get_tool()["name"])
 
-    def test_skill_parameters_and_lift_units_fail_before_rpc(self):
-        worker = MappingWorker({})
-        lift = BuiltinSkillPlugin({}, worker, "lift", "Lift", "torso")
-        out = lift.dispatch("move", {"target_height": .4, "confirm_motion": True})
-        self.assertEqual("error", out["state"])
-        self.assertEqual([], worker.calls)
-        lift.config = {"native_units_per_m": 1000, "min_height_m": 0, "max_height_m": .85}
-        self.assertEqual({"targetHeight": 400}, lift._instruction({"target_height": .4}))
-        with self.assertRaises(ValueError):
-            lift._instruction({"target_height": 1})
-        nav = BuiltinSkillPlugin({}, worker, "nav", "Navigation", "base")
-        instruction = nav._instruction({"x": 1, "y": 2, "yaw": .3})
-        self.assertFalse(instruction["ignoreCollision"])
-        self.assertEqual(.1, instruction["linearSpeed"])
-        self.assertIn("move_to", nav.get_tool()["inputSchema"]["x-completion"]["actions"])
 
     def test_timed_move_finishes_only_after_stop_feedback(self):
         worker = MappingWorker({"chassis.status": {"moving": False}})
@@ -193,82 +140,6 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual([], worker.calls)
 
 
-class WorkerAdapterTests(unittest.IsolatedAsyncioTestCase):
-    def backend(self):
-        backend = worker_module.RosaBackend.__new__(worker_module.RosaBackend)
-        backend._camera_entities = {}
-        backend._camera_locks = {}
-        backend._camera_open = {}
-        backend._camera_streams = {}
-        backend._rosa_call_lock = asyncio.Lock()
-        return backend
-
-    async def test_camera_shared_rgb_depth_stop(self):
-        class Camera:
-            def __init__(self): self.calls = []
-            async def open(self): self.calls.append("open"); return success()
-            async def start_streams(self, ids): self.calls.append(("start", ids)); return success()
-            async def stop_streams(self, ids): self.calls.append(("stop", ids)); return success()
-            async def close(self): self.calls.append("close"); return success()
-        backend, camera = self.backend(), Camera()
-        backend._camera_entities["head"] = camera
-        await backend.dispatch("camera.start", {"camera_id": "head", "streams": ["color"]})
-        await backend.dispatch("camera.start", {"camera_id": "head", "streams": ["depth"]})
-        await backend.dispatch("camera.stop_streams", {"camera_id": "head", "streams": ["color"]})
-        self.assertTrue(backend._camera_open["head"])
-        self.assertEqual({"depth"}, backend._camera_streams["head"])
-        self.assertNotIn("close", camera.calls)
-        await backend.dispatch("camera.stop_streams", {"camera_id": "head", "streams": ["depth"]})
-        self.assertEqual("close", camera.calls[-1])
-
-    async def test_missing_state_times_out_and_closes_subscription(self):
-        closed = []
-        class Missing(View):
-            def __aiter__(self):
-                async def wait():
-                    await asyncio.Event().wait()
-                    yield None
-                return wait()
-            async def __aexit__(self, *args): closed.append(True)
-        with self.assertRaises(asyncio.TimeoutError):
-            await current(Missing(None), timeout=.01)
-        self.assertEqual([True], closed)
-
-    async def test_chassis_status_and_odometry_use_documented_views(self):
-        backend = self.backend()
-        backend._chassis = Obj(observe_status=lambda: View({"moving": False}),
-                               observe_odometry=lambda: View({"child_frame_id": "base"}))
-        self.assertEqual({"moving": False}, await backend.dispatch("chassis.status", {}))
-        self.assertEqual({"child_frame_id": "base"}, await backend.dispatch("chassis.odometry", {}))
-
-    async def test_behavior_discovers_version_and_waits_for_terminal(self):
-        bridge = BehaviorBridge.__new__(BehaviorBridge)
-        bridge.unwrap = worker_module.RosaBackend._unwrap
-        bridge.jsonable = worker_module._jsonable
-        bridge.jobs, bridge.lock = {}, asyncio.Lock()
-        bridge.SkillRef = bridge.CreateWorkflowInput = lambda **kwargs: Obj(**kwargs)
-        skills = [Obj(package_id="actual.vendor", metadata=Obj(skill_id="Navigation", version=2))]
-        async def list_skills(tags): return success(skills)
-        created, stopped = [], []
-        async def create(value): created.append(value); return success(Obj(id="wf1"))
-        async def start(ident): return success()
-        async def stop(ident): stopped.append(ident); return success()
-        state = Obj(skill_status=Obj(state=Obj(name="running"), result=None, progress=None))
-        bridge.catalog = Obj(list_skills=list_skills)
-        bridge.repository = Obj(create_workflow=create)
-        bridge.scheduler = Obj(start_workflow=start, stop_workflow=stop,
-                               pause_workflow=start, resume_workflow=start,
-                               observe_workflow_status=lambda ident: View(state))
-        out = await bridge.dispatch("skills.start", {"action_id": "a", "skill": "Navigation", "instruction": {"operation": "navigateTo"}})
-        self.assertEqual("running", out["state"])
-        self.assertEqual("actual.vendor", created[0].skill_ref.package_id)
-        self.assertEqual(2, created[0].skill_ref.version)
-        with self.assertRaises(RuntimeError):
-            await bridge.dispatch("skills.start", {"action_id": "b", "skill": "Navigation", "instruction": {}})
-        state.skill_status.state.name = "succeeded"
-        self.assertEqual("succeeded", (await bridge.dispatch("skills.status", {"action_id": "a"}))["state"])
-        with self.assertRaisesRegex(ValueError, "unknown_action_id"):
-            await bridge.dispatch("skills.stop", {"action_id": "foreign"})
 
 class ReferenceContractTests(unittest.TestCase):
     def test_shared_names_and_supported_actions_exist_in_reference_drivers(self):
@@ -289,7 +160,6 @@ class ReferenceContractTests(unittest.TestCase):
         from device import build_plugins
         root = Path(__file__).parent
         config = yaml.safe_load((root/'config.yaml').read_text())
-        config['worker']['backend'] = 'rosa_rpc'
         cards = [p.get_tool() for p in build_plugins(config, 'test', None)]
         names = [c['name'] for c in cards]
         self.assertEqual(len(names), len(set(names)))
@@ -301,59 +171,6 @@ class ReferenceContractTests(unittest.TestCase):
         self.assertEqual('actuator', roles['nav'])
         self.assertEqual('actuator', roles['lift'])
 
-class CameraProfileTests(unittest.IsolatedAsyncioTestCase):
-    async def test_depth_stream_discovery_uses_real_id_and_supported_profile(self):
-        class Camera:
-            def __init__(self): self.profile, self.started = None, None
-            async def get_device_info(self):
-                return success(Obj(supported_streams=[Obj(stream_id='native-depth', type=Obj(name='depth'), viewpoint=Obj(name='center'))]))
-            async def open(self): return success()
-            async def list_supported_stream_profiles(self):
-                return success([Obj(stream_id='native-depth', width=640, height=480, encoding='16UC1', frame_rate=15)])
-            async def set_stream_profile(self, profile): self.profile = profile; return success()
-            async def start_streams(self, streams): self.started = streams; return success()
-        backend, camera = WorkerAdapterTests.backend(self), Camera()
-        backend._camera_entities['head'] = camera
-        out = await backend.dispatch('camera.start', {'camera_id': 'head', 'stream_type': 'depth'})
-        self.assertEqual(['native-depth'], out['streams'])
-        self.assertEqual(['native-depth'], camera.started)
-        self.assertEqual(640, camera.profile.width)
-
-    async def test_unsupported_profile_closes_new_camera(self):
-        class Camera:
-            def __init__(self): self.closed = False
-            async def open(self): return success()
-            async def list_supported_stream_profiles(self): return success([])
-            async def close(self): self.closed = True; return success()
-        backend, camera = WorkerAdapterTests.backend(self), Camera()
-        backend._camera_entities['head'] = camera
-        with self.assertRaisesRegex(ValueError, 'no_supported'):
-            await backend.dispatch('camera.start', {'camera_id': 'head', 'streams': ['depth'], 'stream_type': 'depth'})
-        self.assertTrue(camera.closed)
-        self.assertFalse(backend._camera_open['head'])
-
-    async def test_camera_capture_wait_does_not_block_chassis_stop(self):
-        started, release = asyncio.Event(), asyncio.Event()
-        class Camera:
-            async def capture_frame(self, stream):
-                started.set()
-                await release.wait()
-                return success(Obj(data=b'x', width=1, height=1, step=1, encoding='mono8'))
-        backend = WorkerAdapterTests.backend(self)
-        backend._camera_entities['head'] = Camera()
-        backend._camera_for('head')
-        backend._camera_open['head'] = True
-        backend._camera_streams['head'] = {'color'}
-        async def stop(): return success()
-        backend._chassis = Obj(stop=stop)
-        task = asyncio.create_task(backend.dispatch('camera.capture_frame', {'camera_id': 'head', 'stream_id': 'color'}))
-        await started.wait()
-        try:
-            out = await asyncio.wait_for(backend.dispatch('chassis.stop', {}), timeout=.1)
-            self.assertTrue(out['accepted'])
-        finally:
-            release.set()
-            await task
 
 
 class SkillCancellationTests(unittest.TestCase):
@@ -375,13 +192,12 @@ class SkillCancellationTests(unittest.TestCase):
 class SkillLifecycleTests(unittest.TestCase):
     CASES = (('nav', 'Navigation', 'base', 'move_to', {'x': 1, 'y': 2, 'yaw': 0}),
              ('localization', 'Localization', 'base', 'localize', {}),
-             ('lift', 'Lift', 'torso', 'move', {'target_height': .4}))
+)
 
     def make_card(self, case, replies=None):
         name, skill, resource, _, _ = case
         worker, gate = MappingWorker(replies or {}), MotionGate()
-        card = BuiltinSkillPlugin({'native_units_per_m': 1000, 'min_height_m': 0,
-                                   'max_height_m': .85}, worker, name, skill, resource,
+        card = BuiltinSkillPlugin({}, worker, name, skill, resource,
                                   gate=gate, notify=lambda *args: None)
         return card, worker, gate
 
@@ -571,46 +387,6 @@ class SensorLifecycleTests(unittest.TestCase):
                     self.assertEqual('sensor disconnected', stopped['message'])
 
 
-class CameraStreamOwnershipTests(unittest.IsolatedAsyncioTestCase):
-    async def test_depth_first_rgb_second_owns_only_requested_stream(self):
-        class Camera:
-            async def open(self): return success()
-            async def set_stream_profile(self, profile): return success()
-            async def start_streams(self, streams): return success()
-            async def stop_streams(self, streams): return success()
-            async def close(self): return success()
-            async def list_supported_stream_profiles(self):
-                return success([Obj(stream_id='a-depth', width=640, height=480,
-                                    encoding='16UC1', frame_rate=5)])
-        backend = WorkerAdapterTests.backend(self)
-        backend._camera_entities['head'] = Camera()
-        replies = []
-        class Worker:
-            def call(self, method, **params):
-                return replies.pop(0)
-        worker = Worker()
-        depth = DepthCameraPlugin({'camera_id': 'head', 'depth_stream_id': 'a-depth'}, 'test', worker, None)
-        rgb = CameraPlugin({'camera_id': 'head', 'stream_id': 'z-rgb'}, 'test', worker, None)
-        for card in (depth, rgb):
-            response = await backend.dispatch('camera.start', {
-                'camera_id': 'head', 'streams': [card._stream_id], 'stream_type': card._stream_type})
-            replies.append(response)
-            with patch.object(card, '_ensure_ros'), patch('device.threading.Thread'):
-                card.start()
-        self.assertEqual('a-depth', depth._stream_id)
-        self.assertEqual('z-rgb', rgb._stream_id)
-        self.assertEqual({'a-depth', 'z-rgb'}, backend._camera_streams['head'])
-        # Stop RGB through the card, feeding the actual request into the worker.
-        calls = []
-        def stop_call(method, **params):
-            calls.append((method, params))
-            return {}
-        with patch.object(worker, 'call', side_effect=stop_call):
-            rgb.stop()
-        self.assertEqual(['z-rgb'], calls[0][1]['streams'])
-        await backend.dispatch(calls[0][0], calls[0][1])
-        self.assertEqual({'a-depth'}, backend._camera_streams['head'])
-        self.assertTrue(backend._camera_open['head'])
 
 class JointsDualOutputTests(unittest.TestCase):
     def test_bundled_model_matches_real_joint_names_without_network(self):

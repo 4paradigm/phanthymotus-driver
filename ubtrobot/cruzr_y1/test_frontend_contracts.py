@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from cards import LocoStatePlugin
-from device import ImuSensorPlugin, LidarSensorPlugin, UnavailableCard, build_plugins
+from device import ImuSensorPlugin, LidarSensorPlugin, build_plugins
 from test_adapters import MappingWorker
 
 
@@ -92,12 +92,6 @@ class FrontendContracts(unittest.TestCase):
         self.assertEqual([c['name'] for c in manifest['cards']], [c.get_tool()['name'] for c in cards])
         imu = next(c for c in cards if isinstance(c, ImuSensorPlugin))
         self.assertEqual(30, imu._hz)
-        for card in cards:
-            if isinstance(card, UnavailableCard):
-                self.assertFalse(card.get_tool()['available'])
-                self.assertFalse(card.dispatch('info', {})['available'])
-                self.assertEqual('error', card.dispatch('start', {})['state'])
-                self.assertEqual('error', card.dispatch('move', {'confirm_motion': True})['state'])
 
     def test_laser_acquisition_recovers_after_reader_startup_race(self):
         import threading

@@ -48,7 +48,7 @@ class ExternalReaderTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkerError, 'robot_source_stale'):
             client.call('chassis.odometry')
         for method in ('chassis.drive', 'camera.start', 'joints.latest', 'chassis.status', 'skills.start'):
-            with self.assertRaisesRegex(RuntimeError, 'sdk_required'):
+            with self.assertRaisesRegex(RuntimeError, 'unsupported_snapshot_method'):
                 call(method)
 
     def test_message_arrays_and_health(self):
@@ -63,27 +63,7 @@ class ExternalReaderTests(unittest.TestCase):
         self.assertFalse(backend.health()['control_available'])
         self.assertEqual(0.3, asyncio.run(backend.dispatch('imu.latest', {}))['measurement']['angular_velocity']['z'])
 
-    def test_external_cards_are_a_truthful_subset_of_sdk_cards(self):
-        import yaml
-        from device import build_plugins, UnavailableCard
-        config = yaml.safe_load(Path(__file__).with_name('config.yaml').read_text())
-        config['native_factory'] = False
-        with patch.dict(os.environ, {'CRUZR_Y1_BACKEND': 'external_ros'}):
-            cards = build_plugins(config, 'test', None)
-            names = {card.get_tool()['name'] for card in cards if not isinstance(card, UnavailableCard)}
-        self.assertEqual({'imu', 'laser_scan', 'loco_state', 'model'}, names)
-        self.assertIn('loco', {card.get_tool()['name'] for card in cards})
-        for card in cards:
-            if isinstance(card, UnavailableCard):
-                self.assertFalse(card.dispatch('info', {})['available'])
-                self.assertEqual('error', card.dispatch('move', {})['state'])
 
-    def test_external_partial_config_never_enables_actuators(self):
-        from device import build_plugins, UnavailableCard
-        with patch.dict(os.environ, {'CRUZR_Y1_BACKEND': 'external_ros'}):
-            names = {card.get_tool()['name'] for card in build_plugins(
-                {'plugins': {'imu': {'enabled': True}}}, 'test', None) if not isinstance(card, UnavailableCard)}
-        self.assertEqual({'imu'}, names)
 
     def test_parent_dds_environment_is_not_changed_and_rpc_mode_has_no_child(self):
         with patch.dict(os.environ, {'ROS_DOMAIN_ID': '42', 'FASTRTPS_DEFAULT_PROFILES_FILE': '/local.xml'}):
@@ -91,8 +71,6 @@ class ExternalReaderTests(unittest.TestCase):
             self.assertEqual('23', reader.env['CRUZR_Y1_ROBOT_DOMAIN'])
             self.assertEqual('42', os.environ['ROS_DOMAIN_ID'])
             self.assertEqual('/local.xml', os.environ['FASTRTPS_DEFAULT_PROFILES_FILE'])
-            with ReaderProcess({'worker': {'backend': 'rosa_rpc'}}) as rpc:
-                self.assertIsNone(rpc.thread)
         with self.assertRaises(ValueError):
             ReaderProcess({'worker': {'url': 'http://192.168.1.4:18748'}})
 
@@ -115,8 +93,8 @@ class ExternalReaderTests(unittest.TestCase):
             'sensor_msgs.msg': SimpleNamespace(Imu=object(), LaserScan=object()),
         }
         ros.spin.side_effect = modules['rclpy.executors'].ExternalShutdownException()
-        with patch.dict(sys.modules, modules), patch.dict(os.environ, {'ROS_DOMAIN_ID': '42', 'CRUZR_Y1_NATIVE': '0'}), \
-             patch('external_ros.network_settings', return_value=('192.168.1.254', '192.168.1.4', 23)), \
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {'ROS_DOMAIN_ID': '42'}), \
+             patch('native_backend.NativeBackend', side_effect=lambda s:s), patch('external_ros.network_settings', return_value=('192.168.1.254', '192.168.1.4', 23)), \
              patch('http.server.ThreadingHTTPServer', return_value=http) as server:
             main()
         self.assertEqual(['/odom', '/imu', '/scan', '/slam/pose'],

@@ -5,7 +5,7 @@ command -v adb >/dev/null || { echo 'Install host adb first: sudo apt-get instal
 worker_dir="$HOME/.local/share/phanthy-cruzr-y1-android"
 install -d -m 700 "$worker_dir/common" "$HOME/.config/systemd/user"
 install -m 644 "$root_dir/android_worker.py" "$worker_dir/android_worker.py"
-logsafe="$root_dir/worker/common/logsafe.py"
+logsafe="$root_dir/common/logsafe.py"
 [[ -f "$logsafe" ]] || logsafe="$root_dir/../../common/logsafe.py"
 [[ -f "$logsafe" ]] || logsafe="$root_dir/../../../common/logsafe.py"
 [[ -f "$logsafe" ]] || { echo 'Missing common/logsafe.py in source bundle' >&2; exit 1; }

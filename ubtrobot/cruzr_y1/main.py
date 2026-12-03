@@ -2,7 +2,7 @@
 """UBTECH Cruzr Y1 MCP driver entry point.
 
 The main process joins only Agent Core's isolated DDS domain. An independent
-reader receives robot ROS data, or a configured ROSA worker supplies SDK calls.
+reader receives robot ROS data and calls installed factory services.
 """
 
 from __future__ import annotations

@@ -1,5 +1,6 @@
 """Cross-driver card contracts and documented ROSA behavior adapters."""
 import os
+import hashlib
 from pathlib import Path
 import math
 import threading
@@ -23,6 +24,8 @@ class ModelPlugin:
         self.urdf = None
         self.joint_names = set()
         self.joint_types = {}
+        self.joint_indices = {}
+        self.sha256 = None
         self.error = "official_urdf_not_supplied; configure plugins.model.urdf_path"
         if self.path:
             try:
@@ -34,6 +37,8 @@ class ModelPlugin:
                 if not self.joint_names:
                     raise ValueError("URDF has no joints")
                 self.joint_types = {j.attrib["name"]: j.attrib.get("type", "unknown") for j in robot.findall("joint")}
+                self.joint_indices = {j.attrib["name"]:i for i,j in enumerate(robot.findall("joint"))}
+                self.sha256 = hashlib.sha256(source.encode()).hexdigest()
                 self.urdf, self.error = source, ""
             except (OSError, ValueError, ET.ParseError) as exc:
                 self.error = str(exc)
@@ -54,7 +59,7 @@ class ModelPlugin:
             return {"state": "idle"}
         if self.urdf is None:
             return {"state": "unavailable", "available": False, "error": self.error}
-        return {"urdf": self.urdf}
+        return {"urdf": self.urdf, "model_sha256": self.sha256, "source": self.path}
 
 
 class LocoStatePlugin(_JsonSensorPlugin):
@@ -292,7 +297,7 @@ class BuiltinSkillPlugin:
         self.started = False
 
     def _action_name(self):
-        return "move" if self.skill == "Lift" else "move_to" if self.skill == "Navigation" else "localize"
+        return "move_to" if self.skill == "Navigation" else "localize"
 
     def get_tool(self):
         action = self._action_name()
@@ -303,9 +308,8 @@ class BuiltinSkillPlugin:
                    "action_status": ([], "读取本卡工作流状态，恢复通信后确认终态。")}
         props = {"confirm_motion": {"type": "boolean"}, "x": {"type": "number"},
                  "y": {"type": "number"}, "yaw": {"type": "number", "description": "弧度"},
-                 "map_uuid": {"type": "string"}, "speed": {"type": "number"},
-                 "target_height": {"type": "number", "description": "高度（米）；需配置并确认技能原生单位换算。"}}
-        params = ["target_height", "confirm_motion"] if self.skill == "Lift" else ["x", "y", "yaw", "map_uuid", "speed", "confirm_motion"] if self.skill == "Navigation" else ["confirm_motion"]
+                 "map_uuid": {"type": "string"}, "speed": {"type": "number"}}
+        params = ["x", "y", "yaw", "map_uuid", "speed", "confirm_motion"] if self.skill == "Navigation" else ["confirm_motion"]
         actions[action] = (params, actions[action][1])
         schema = action_schema(actions, props)
         schema.update({"x-resource": self.resource, "x-completion": {"actions": [action], "timeout": 310}})
@@ -318,18 +322,6 @@ class BuiltinSkillPlugin:
         return self.dispatch("stop", {})
 
     def _instruction(self, args):
-        if self.skill == "Lift":
-            height = _finite_number(args.get("target_height"), "target_height")
-            scale = self.config.get("native_units_per_m")
-            if scale is None:
-                raise ValueError("configure lift.native_units_per_m after verifying targetHeight units")
-            scale = _finite_number(scale, "native_units_per_m")
-            if scale <= 0:
-                raise ValueError("native_units_per_m must be positive")
-            low, high = self.config.get("min_height_m"), self.config.get("max_height_m")
-            if low is None or high is None or not float(low) <= height <= float(high):
-                raise ValueError("target height outside verified configured limits")
-            return {"targetHeight": height * scale}
         if self.skill == "Localization":
             return {}
         x, y, yaw = [_finite_number(args.get(k), k) for k in ("x", "y", "yaw")]
