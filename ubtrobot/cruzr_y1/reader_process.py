@@ -16,6 +16,7 @@ class ReaderProcess:
         if self.mode not in ('external_ros', 'rosa_rpc'):
             raise ValueError('CRUZR_Y1_BACKEND must be external_ros or rosa_rpc')
         self.env = os.environ.copy()
+        self.env.setdefault('CRUZR_Y1_NATIVE', '1' if config.get('native_factory', False) else '0')
         settings = config.get('external_ros', {})
         for key, variable, default in (
                 ('interface', 'CRUZR_Y1_ROBOT_INTERFACE', 'eno1'),

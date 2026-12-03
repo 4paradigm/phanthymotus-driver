@@ -67,6 +67,7 @@ class ExternalReaderTests(unittest.TestCase):
         import yaml
         from device import build_plugins, UnavailableCard
         config = yaml.safe_load(Path(__file__).with_name('config.yaml').read_text())
+        config['native_factory'] = False
         with patch.dict(os.environ, {'CRUZR_Y1_BACKEND': 'external_ros'}):
             cards = build_plugins(config, 'test', None)
             names = {card.get_tool()['name'] for card in cards if not isinstance(card, UnavailableCard)}
@@ -114,7 +115,7 @@ class ExternalReaderTests(unittest.TestCase):
             'sensor_msgs.msg': SimpleNamespace(Imu=object(), LaserScan=object()),
         }
         ros.spin.side_effect = modules['rclpy.executors'].ExternalShutdownException()
-        with patch.dict(sys.modules, modules), patch.dict(os.environ, {'ROS_DOMAIN_ID': '42'}), \
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {'ROS_DOMAIN_ID': '42', 'CRUZR_Y1_NATIVE': '0'}), \
              patch('external_ros.network_settings', return_value=('192.168.1.254', '192.168.1.4', 23)), \
              patch('http.server.ThreadingHTTPServer', return_value=http) as server:
             main()

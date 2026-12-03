@@ -33,3 +33,5 @@ cards:
   - { name: localization, type: actuator }
   - { name: lift, type: actuator }
   - { name: model, type: resource }
+  - { name: battery, type: sensor }
+  - { name: speaker, type: actuator }

@@ -1,0 +1,73 @@
+"""Installed firmware workflow protocol; original controllers retain hardware."""
+import json
+import threading
+
+CATALOG = 'rosa.behavior.grpc.SkillCatalog'
+STORE = 'rosa.behavior.grpc.WorkflowStore'
+SCHEDULER = 'rosa.behavior.grpc.WorkflowScheduler'
+TERMINAL = ('succeeded', 'failed', 'stopped')
+
+
+class NativeSkills:
+    def __init__(self, rpc):
+        self.rpc, self.lock, self.jobs = rpc, threading.RLock(), {}
+
+    def assert_factory_idle(self):
+        state = self.rpc.call('discovered', SCHEDULER, 'InFlightWorkflowStatus')
+        if 'current_none' in state:
+            return
+        current = state.get('current')
+        if current and current.get('state') in ('WORKFLOW_STATE_SUCCEEDED', 'WORKFLOW_STATE_FAILED', 'WORKFLOW_STATE_STOPPED'):
+            return
+        raise RuntimeError('factory_workflow_busy_or_state_unknown; stop the operator workflow before taking control')
+
+    def call(self, method, params):
+        if method == 'skills.list':
+            skills = self.rpc.call('discovered', CATALOG, 'ListSkills')['ok']['value']
+            return {'skills': [s for s in skills if s['metadata']['skill_id'] in ('Navigation', 'Localization', 'Lift', 'Motion')]}
+        ident = params.get('action_id')
+        with self.lock:
+            if method == 'skills.start':
+                kind, instruction = params.get('skill'), params.get('instruction')
+                if kind not in ('Navigation', 'Localization', 'Lift', 'Motion') or not isinstance(instruction, dict):
+                    raise ValueError('unsupported_skill_or_instruction')
+                if not isinstance(ident, str) or not ident or ident in self.jobs:
+                    raise ValueError('invalid_or_duplicate_action_id')
+                if any(j['state'] not in TERMINAL for j in self.jobs.values()):
+                    raise RuntimeError('workflow_active_or_outcome_unknown')
+                matches = [s for s in self.call('skills.list', {})['skills'] if s['metadata']['skill_id'] == kind]
+                if not matches or len({s['package_id'] for s in matches}) != 1:
+                    raise RuntimeError('skill_missing_or_ambiguous')
+                self.assert_factory_idle()
+                chosen = max(matches, key=lambda s: s['metadata'].get('version', 0))
+                ref = {'package_id': chosen['package_id'], 'skill_id': kind,
+                       'version': chosen['metadata'].get('version', 0)}
+                created = self.rpc.call('discovered', STORE, 'CreateWorkflow', {'input': {
+                    'name': 'Phanthy Motus '+ident, 'description': 'Cruzr Y1 driver owned workflow',
+                    'spec': {'mode': 'WORKFLOW_MODE_SINGLE_SKILL', 'single_skill': {
+                        'skill_ref': ref, 'preset_instruction': json.dumps(instruction, allow_nan=False)}}}})['ok']
+                job = {'action_id': ident, 'workflow_id': created['id'], 'skill': kind, 'state': 'unknown'}
+                self.jobs[ident] = job
+                # Save workflow before submission; do not retry a timed out start.
+                self.rpc.call('discovered', SCHEDULER, 'StartWorkflow', {'workflow_id': job['workflow_id']})
+                job['state'] = 'running'
+                return dict(job)
+            if ident not in self.jobs:
+                raise ValueError('unknown_driver_workflow')
+            job = self.jobs[ident]
+            if method == 'skills.status':
+                if job['state'] in TERMINAL:
+                    return dict(job)
+                response = self.rpc.call('discovered', SCHEDULER, 'ObserveWorkflowStatus', {'workflow_id': job['workflow_id']})
+                if 'current' not in response:
+                    raise RuntimeError('workflow_status_stale')
+                status = response['current']
+                job['state'] = status['state'].removeprefix('WORKFLOW_STATE_').lower()
+                job['result'] = status.get('active_skill_status', {}).get('success_result') or status.get('failure')
+                job['progress'] = status.get('active_skill_status', {}).get('progress')
+                return dict(job)
+            operations = {'skills.stop': 'StopWorkflow', 'skills.pause': 'PauseWorkflow', 'skills.resume': 'ResumeWorkflow'}
+            if method not in operations:
+                raise ValueError('unsupported_skill_operation')
+            self.rpc.call('discovered', SCHEDULER, operations[method], {'workflow_id': job['workflow_id']})
+            return {**job, 'accepted': True}

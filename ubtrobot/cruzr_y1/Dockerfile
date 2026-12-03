@@ -1,9 +1,15 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
+FROM ${ROS_BASE_IMAGE} AS audio-builder
+WORKDIR /tmp/audio_ws
+COPY resource/audio_msgs/ src/audio_msgs/
+RUN . /opt/ros/humble/setup.sh && colcon build --merge-install --install-base /opt/cruzr-y1-audio --packages-select audio_msgs
+
 FROM ${ROS_BASE_IMAGE}
+COPY --from=audio-builder /opt/cruzr-y1-audio/ /opt/cruzr-y1-audio/
 
 WORKDIR /work
 COPY common/ /work/common/
-COPY main.py device.py cards.py telemetry.py external_ros.py reader_process.py smoke_external.py config.yaml driver.yaml requirements.txt /work/
+COPY main.py device.py cards.py lift.py interaction.py canvas_lifecycle.py firmware_rpc.py factory_ros.py native_backend.py native_skills.py telemetry.py external_ros.py reader_process.py smoke_external.py config.yaml driver.yaml requirements.txt /work/
 
 RUN python3 -m pip install --no-cache-dir -r /work/requirements.txt
 
@@ -16,7 +22,8 @@ ENV RCUTILS_COLORIZED_OUTPUT=0
 
 COPY dds-local.xml /opt/phanthy-motus/dds-local.xml
 COPY deploy/ /deploy/
+COPY protocol/ /work/protocol/
 COPY common/logsafe.py /deploy/worker/common/logsafe.py
 
 EXPOSE 15751
-CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && python3 /work/main.py"]
+CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /opt/cruzr-y1-audio/local_setup.bash && python3 /work/main.py"]

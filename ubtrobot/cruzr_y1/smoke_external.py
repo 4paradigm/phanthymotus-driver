@@ -41,7 +41,7 @@ def main():
         while time.monotonic() < deadline:
             try:
                 health = client.health()
-                if health.get('backend') != 'external_ros_readonly':
+                if health.get('backend') not in ('external_ros_readonly', 'external_ros_factory'):
                     raise RuntimeError('unexpected_worker_backend')
                 odom = client.call('chassis.odometry')
                 imu = client.call('imu.latest')['measurement']

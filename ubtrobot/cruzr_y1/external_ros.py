@@ -162,7 +162,9 @@ def main():
         spec.loader.exec_module(rpc)
         AsyncRunner, make_handler = rpc.AsyncRunner, rpc.make_handler
         from http.server import ThreadingHTTPServer
-        backend = SnapshotBackend(float(os.environ.get('CRUZR_Y1_SOURCE_MAX_AGE_S', '1.0')))
+        snapshots = SnapshotBackend(float(os.environ.get('CRUZR_Y1_SOURCE_MAX_AGE_S', '1.0')))
+        from native_backend import NativeBackend
+        backend = NativeBackend(snapshots) if os.environ.get('CRUZR_Y1_NATIVE', '1') == '1' else snapshots
         port = int(os.environ.get('CRUZR_Y1_WORKER_PORT', '18748'))
         rclpy.init()
         node = rclpy.create_node('cruzr_y1_external_reader')
@@ -170,7 +172,7 @@ def main():
         for source, message_type, topic in (('odom', Odometry, '/odom'), ('imu', Imu, '/imu'),
                                             ('scan', LaserScan, '/scan'), ('pose', PoseStamped, '/slam/pose')):
             subscriptions.append(node.create_subscription(message_type, topic,
-                lambda msg, source=source: backend.receive(source, msg), qos_profile_sensor_data))
+                lambda msg, source=source: snapshots.receive(source, msg), qos_profile_sensor_data))
         runner = AsyncRunner()
         server = ThreadingHTTPServer(('127.0.0.1', port), make_handler(backend, runner))
         server.daemon_threads = True
@@ -185,6 +187,8 @@ def main():
             server.shutdown()
             server.server_close()
             runner.close()
+            if hasattr(backend, 'close'):
+                backend.close()
             node.destroy_node()
             rclpy.try_shutdown()
 

@@ -431,10 +431,9 @@ class CameraPlugin:
             self._ensure_ros()
             if self._thread is not None and self._thread.is_alive():
                 raise RuntimeError("previous_sensor_worker_still_stopping")
-            response = self._worker.call("camera.start", camera_id=self._camera_id,
-                                         streams=[self._stream_id] if self._stream_id else None,
-                                         stream_type=self._stream_type, viewpoint=self._viewpoint)
-            self._stream_id = response["streams"][0]
+            self._camera_started = False
+            if not self._config.get('native'):
+                self._start_camera()
             self._stop_event = threading.Event()
             self._running = True
             self._frame_received_at = None
@@ -459,11 +458,20 @@ class CameraPlugin:
             self._last_error = str(exc)
         return _sensor_ack(self._state(), "idle")
 
+    def _start_camera(self):
+        response = self._worker.call("camera.start", camera_id=self._camera_id,
+                                     streams=[self._stream_id] if self._stream_id else None,
+                                     stream_type=self._stream_type, viewpoint=self._viewpoint)
+        self._stream_id = response["streams"][0]
+        self._camera_started = True
+
     def _capture_loop(self):
         interval = 1.0 / self._hz
         while not self._stop_event.is_set():
             started = time.monotonic()
             try:
+                if not self._camera_started:
+                    self._start_camera()
                 frame = self._worker.call("camera.capture_frame", camera_id=self._camera_id,
                                           stream_id=self._stream_id, timeout_ms=1000)
                 if not self._stop_event.is_set():
@@ -499,7 +507,8 @@ class CameraPlugin:
             self._metadata = {key: frame.get(key) for key in
                               ("stream_id", "frame_id", "timestamp", "width", "height",
                                "encoding", "step")}
-            self._metadata.update(timing=timing, computation=computation)
+            self._metadata.update(timing=timing, computation=computation,
+                                  camera_info_raw=frame.get('camera_info_raw'))
             self._last_capture_key = key
             self._frames += 1
             self._frame_received_at = time.monotonic()
@@ -512,6 +521,17 @@ class CameraPlugin:
         from PIL import Image
 
         encoding = encoding.lower()
+        if encoding in ("yuv422_yuy2", "yuyv", "yuy2"):
+            import numpy as np
+            packed = np.frombuffer(raw, dtype=np.uint8).reshape(height, step)[:, :width*2]
+            pairs = packed.reshape(height, width//2, 4).astype(np.float32)
+            y = np.empty((height, width), dtype=np.float32)
+            y[:, 0::2], y[:, 1::2] = pairs[:, :, 0], pairs[:, :, 2]
+            u, v = np.repeat(pairs[:, :, 1]-128, 2, axis=1), np.repeat(pairs[:, :, 3]-128, 2, axis=1)
+            y = 1.164 * (y-16)
+            rgb = np.stack((y+1.596*v, y-.392*u-.813*v, y+2.017*u), axis=-1)
+            raw = np.clip(rgb, 0, 255).astype(np.uint8).tobytes()
+            step, encoding = width*3, 'rgb8'
         if encoding == "rgb8":
             mode, raw_mode = "RGB", "RGB"
         elif encoding == "bgr8":
@@ -525,6 +545,32 @@ class CameraPlugin:
         image.save(output, format="JPEG", quality=85, optimize=False)
         return output.getvalue()
 
+    def _camera_info(self):
+        raw = self._metadata.get('camera_info_raw') or {}
+        if not raw:
+            return []
+        width, height = raw.get('width'), raw.get('height')
+        k = raw.get('k') or raw.get('K')
+        if not isinstance(k, list) or len(k) != 9 or not width or not height:
+            return []
+        transform = self._metadata.get('geometry_transform') or {}
+        sx, sy = transform.get('scale_x', 1), transform.get('scale_y', 1)
+        k = list(k)
+        k[0], k[2] = k[0]*sx, k[2]*sx+transform.get('offset_x', 0)
+        k[4], k[5] = k[4]*sy, k[5]*sy+transform.get('offset_y', 0)
+        from common.camera_info import build
+        model = raw.get('distortion_model', 'unknown')
+        canonical_model = model if model in ('pinhole', 'fisheye', 'equidistant') else 'unknown'
+        declaration = build(topic=self._topic, id='ubtrobot/cruzr_y1/'+self._name,
+                            format='image/depth-zlib' if self._stream_type == 'depth' else 'image/jpeg',
+                            width=transform.get('output_width', width), height=transform.get('output_height', height),
+                            K=k, D=raw.get('d') or raw.get('D'), distortion_model=canonical_model,
+                            source='derived-from-K', vendor={
+                                'native_distortion_model': model, 'rectified': False,
+                                'frame_id': (raw.get('header') or {}).get('frame_id') or raw.get('frame_id'),
+                                'geometry_transform': transform, 'registered_rgbd_validated': False})
+        return [declaration]
+
     def _state(self):
         age = None if self._frame_received_at is None else time.monotonic() - self._frame_received_at
         state = "error" if self._last_error else "idle"
@@ -533,7 +579,7 @@ class CameraPlugin:
         result = {"state": state, "age_s": age,
                   "topic_out": [{"topic": self._topic, "format": "image/jpeg"}],
                   "frames_published": self._frames,
-                  "metadata": dict(self._metadata)}
+                  "metadata": dict(self._metadata), "camera_info": self._camera_info()}
         if self._last_error:
             result["message"] = self._last_error
         return result
@@ -581,7 +627,9 @@ class DepthCameraPlugin(CameraPlugin):
             height = int(frame.get("height", 0))
             step = int(frame.get("step", 0))
             encoding = str(frame.get("encoding", ""))
-            if encoding != "16UC1" or width != 640 or height != 480 or step < width * 2:
+            if encoding.upper() not in ("16UC1", "MONO16") or width <= 0 or height <= 0 or step < width * 2:
+                raise ValueError("camera_depth_requires_16UC1")
+            if (width, height) != (640, 480) and not self._config.get('native'):
                 raise ValueError("camera_depth_requires_640x480_16UC1")
             raw = base64.b64decode(frame["data_b64"], validate=True)
             if len(raw) < step * height:
@@ -598,13 +646,29 @@ class DepthCameraPlugin(CameraPlugin):
             timing, computation = camera_timing(frame)
             set_message_stamp(msg.header, timing)
             msg.header.frame_id = str(frame.get("frame_id") or self._camera_id)
+            transform = {'source_width': width, 'source_height': height, 'output_width': 640, 'output_height': 480}
+            if (width, height) != (640, 480):
+                from PIL import Image
+                image = Image.frombytes('I;16', (width, height), pixels)
+                if width <= 640 and height <= 480:
+                    padded = Image.new('I;16', (640, 480), 0)
+                    left, top = (640-width)//2, (480-height)//2
+                    padded.paste(image, (left, top))
+                    image = padded
+                    transform.update(scale_x=1., scale_y=1., offset_x=left, offset_y=top)
+                else:
+                    image = image.resize((640, 480), Image.Resampling.NEAREST)
+                    transform.update(scale_x=640/width, scale_y=480/height, offset_x=0, offset_y=0)
+                pixels = image.tobytes()
             msg.format = "16UC1; compressedDepth zlib"
             msg.data = zlib.compress(pixels, level=1)
             self._publisher.publish(msg)
             self._metadata = {key: frame.get(key) for key in
                               ("stream_id", "frame_id", "timestamp", "width", "height",
                                "encoding", "step", "is_big_endian")}
-            self._metadata.update(timing=timing, computation=computation)
+            self._metadata.update(timing=timing, computation=computation,
+                                  camera_info_raw=frame.get('camera_info_raw'))
+            self._metadata["geometry_transform"] = transform
             self._last_capture_key = key
             self._frames += 1
             self._frame_received_at = time.monotonic()
@@ -620,7 +684,7 @@ class DepthCameraPlugin(CameraPlugin):
         result = {"state": state, "age_s": age,
                   "topic_out": [{"topic": self._topic, "format": "image/depth-zlib"}],
                   "frames_published": self._frames,
-                  "metadata": dict(self._metadata)}
+                  "metadata": dict(self._metadata), "camera_info": self._camera_info()}
         if self._last_error:
             result["message"] = self._last_error
         return result
@@ -753,18 +817,43 @@ class JointsSensorPlugin(_JsonSensorPlugin):
     def __init__(self, config, namespace, worker, ros2, model=None):
         super().__init__(config, namespace, worker, ros2)
         self._model = model
+        self._source_joint_stamp = None
         self.FORMAT = "sensor/skeleton" if model and model.urdf else "data/json"
         self._topic = f"/{namespace}/state/joints"
 
+    def start(self):
+        if self._config.get('native') and self._model:
+            self._model.ensure()
+            self.FORMAT = 'sensor/skeleton' if self._model.urdf else 'data/json'
+        return super().start()
+
     def _state(self):
         out = super()._state()
-        out["coverage"] = "dual-arms"
+        out["coverage"] = self._last.get('coverage') or 'dual-arms'
         if self.FORMAT != "sensor/skeleton":
             out["degraded"] = "official_urdf_not_supplied; publishing raw JSON to avoid wrong fallback geometry"
         return out
 
+    def stop(self):
+        result = super().stop()
+        if self._config.get('native'):
+            try:
+                self._worker.call('joints.stop')
+            except WorkerError:
+                pass
+        return result
+
     def _read(self):
+        if self._config.get('native'):
+            if self._model:
+                self._model.ensure()
+            self._worker.call('joints.start')
         raw = self._worker.call("joints.latest")
+        timing = source_timing(raw)
+        stamp = timing.get('source_stamp_ns')
+        if stamp is not None and stamp == self._source_joint_stamp:
+            return None
+        self._source_joint_stamp = stamp
         states = raw.get("states", []) if isinstance(raw, dict) else []
         joints = []
         for state in states:
@@ -779,7 +868,7 @@ class JointsSensorPlugin(_JsonSensorPlugin):
                 raise ValueError("URDF joint name mismatch:" + str(joint["name"]))
             joints.append(joint)
         return {"joints": joints, "sequence": raw.get("sequence"),
-                "timestamp_ms": int(time.time() * 1000), "coverage": raw.get("coverage"),
+                "timestamp_ms": timing['stamp_ns']//1_000_000, "timing": timing, "coverage": raw.get("coverage"),
                 "all_joints": raw.get("all_joints", False)}
 
 
@@ -826,6 +915,8 @@ class EstopSensorPlugin(_JsonSensorPlugin):
         self._topic = f"/{namespace}/state/estop"
 
     def _read(self):
+        if self._config.get('native'):
+            return self._worker.call('estop.latest')
         sources, errors = {}, {}
         for name, method in (("chassis", "chassis.status"), ("joints", "joints.status")):
             try:
@@ -1051,6 +1142,18 @@ class LidarSensorPlugin:
             return _failure(exc)
 
 
+class BatterySensorPlugin(_JsonSensorPlugin):
+    PREFIX = 'battery'
+    DESCRIPTION = 'Cruzr Y1 整机电池：实测电量/充电状态与厂商原始字段；不使用交互板 Android 伪电池值。'
+
+    def __init__(self, config, namespace, worker, ros2):
+        super().__init__({**config, 'hz': min(float(config.get('hz', 1)), 1)}, namespace, worker, ros2)
+        self._topic = f'/{namespace}/state/battery'
+
+    def _read(self):
+        return self._worker.call('battery.latest')
+
+
 class UnavailableCard:
     """Advertise the card and its real status without issuing SDK RPCs."""
     def __init__(self, card):
@@ -1083,17 +1186,24 @@ def build_plugins(config: dict, _namespace: str, _ros2):
         float(worker_config.get("timeout_s", 5.0)),
     )
     from cards import (ModelPlugin, MotionGate, TimedLocoPlugin, LocoStatePlugin,
-                       ChassisStatePlugin, BuiltinSkillPlugin)
-    plugins = config.get("plugins", {})
-    backend = os.environ.get("CRUZR_Y1_BACKEND", worker_config.get("backend", "external_ros"))
+                       ChassisStatePlugin, BuiltinSkillPlugin, FactoryMotionPlugin)
+    plugins = {name: dict(value) for name, value in config.get("plugins", {}).items()}
+    backend = os.environ.get('CRUZR_Y1_BACKEND', worker_config.get('backend', 'external_ros'))
+    native = config.get('native_factory', False) and backend == 'external_ros'
+    if native:
+        for value in plugins.values():
+            value['native'] = True
     if backend not in ("external_ros", "rosa_rpc"):
         raise ValueError("unknown Cruzr Y1 backend")
     result = []
-    model = ModelPlugin(plugins.get("model", {}))
+    model = ModelPlugin(plugins.get("model", {}), worker if native else None)
     gate = MotionGate()
     for name, cls in (("loco", TimedLocoPlugin), ("arm", ArmPlugin), ("light", LightPlugin)):
         if plugins.get(name, {}).get("enabled", True):
-            result.append(cls(plugins.get(name, {}), worker, gate) if name == "loco" else cls(worker))
+            if name == 'arm' and native:
+                result.append(FactoryMotionPlugin(plugins.get(name, {}), worker, gate))
+            else:
+                result.append(cls(plugins.get(name, {}), worker, gate) if name == "loco" else cls(worker))
     for camera_name in ("camera_head", "camera_left_arm", "camera_right_arm", "camera_front", "camera_rear"):
         if plugins.get(camera_name, {}).get("enabled", False):
             camera_config = dict(plugins[camera_name])
@@ -1123,12 +1233,26 @@ def build_plugins(config: dict, _namespace: str, _ros2):
                                   ("localization", "Localization", "base"),
                                   ("lift", "Lift", "torso")):
         if plugins.get(name, {}).get("enabled", False):
-            result.append(BuiltinSkillPlugin(plugins[name], worker, name, skill, resource,
-                                            gate=gate if resource == "base" else None))
+            if name == 'lift' and native:
+                from lift import LiftPlugin
+                result.append(LiftPlugin(plugins[name], worker, gate))
+            else:
+                result.append(BuiltinSkillPlugin(plugins[name], worker, name, skill, resource,
+                                                gate=gate if resource == "base" else None))
     if plugins.get("model", {}).get("enabled", False):
         result.append(model)
+    if plugins.get('battery', {}).get('enabled', False):
+        result.append(BatterySensorPlugin(plugins['battery'], _namespace, worker, _ros2))
     if backend == "external_ros":
         supported = {"imu", "laser_scan", "loco_state", "model"}
+        if native:
+            supported.update(('loco', 'arm', 'nav', 'localization', 'lift', 'joints', 'battery', 'estop', 'chassis_state',
+                              'camera_head', 'camera_depth', 'camera_left_arm', 'camera_left_arm_depth',
+                              'camera_right_arm', 'camera_right_arm_depth', 'camera_front', 'camera_rear',
+                              'camera_left_depth', 'camera_right_depth'))
         result = [card if card.get_tool()["name"] in supported else UnavailableCard(card)
                   for card in result]
+    if native and plugins.get('speaker', {}).get('enabled', False):
+        from interaction import SpeakerPlugin
+        result.append(SpeakerPlugin(_namespace, _ros2))
     return result

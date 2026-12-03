@@ -10,11 +10,17 @@ external_ros:
   robot_ip: 192.168.1.4
   domain_id: 23
   max_age_s: 1.0
+native_factory: true
 worker:
   backend: external_ros
   url: http://127.0.0.1:18748
   timeout_s: 50.0
 plugins:
+  speaker:
+    enabled: true
+  battery:
+    enabled: true
+    hz: 1
   loco:
     enabled: true
     max_linear_speed_mps: 0.1
@@ -76,6 +82,8 @@ plugins:
     enabled: true
   lift:
     enabled: true
+    direct_min_position_m: -0.4
+    direct_max_position_m: 0.43
     native_units_per_m: null
     min_height_m: null
     max_height_m: null

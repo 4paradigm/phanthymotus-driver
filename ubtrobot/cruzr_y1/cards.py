@@ -17,7 +17,10 @@ from device import (_JsonSensorPlugin, LocoPlugin, WorkerError, _finite_number,
 class ModelPlugin:
     PREFIX = "model"
 
-    def __init__(self, config):
+    def __init__(self, config, worker=None):
+        self.worker = worker
+        self._next_model_retry = 0.0
+        self.model_metadata = {}
         self.path = (os.environ.get("CRUZR_Y1_URDF_PATH") or config.get("urdf_path", ""))
         self.urdf = None
         self.joint_names = set()
@@ -35,6 +38,21 @@ class ModelPlugin:
             except (OSError, ValueError, ET.ParseError) as exc:
                 self.error = str(exc)
 
+    def ensure(self):
+        if self.urdf is not None or self.worker is None or time.monotonic() < self._next_model_retry:
+            return
+        self._next_model_retry = time.monotonic()+10
+        try:
+            raw = self.worker.call('model.latest')
+            robot = ET.fromstring(raw['urdf'])
+            names = {joint.attrib['name'] for joint in robot.findall('joint')}
+            if robot.tag != 'robot' or not names:
+                raise ValueError('factory_urdf_invalid')
+            self.urdf, self.joint_names, self.error = raw['urdf'], names, ''
+            self.model_metadata = {k:v for k,v in raw.items() if k != 'urdf'}
+        except Exception as exc:
+            self.error = str(exc)
+
     def get_tool(self):
         return tool("model", "resource", "Cruzr Y1 实际 URDF 模型；由部署配置提供，不使用其他机器人的模型。")
 
@@ -46,12 +64,14 @@ class ModelPlugin:
 
     def dispatch(self, action, args):
         if action == "start":
+            self.ensure()
             return {"state": "ready"}
         if action == "stop":
             return {"state": "idle"}
+        self.ensure()
         if self.urdf is None:
             return {"state": "unavailable", "available": False, "error": self.error}
-        return {"urdf": self.urdf}
+        return {"urdf": self.urdf, **self.model_metadata}
 
 
 class LocoStatePlugin(_JsonSensorPlugin):
@@ -288,8 +308,11 @@ class BuiltinSkillPlugin:
         self.cancel_requested = threading.Event()
         self.started = False
 
+    def _action_name(self):
+        return "move" if self.skill == "Lift" else "move_to" if self.skill == "Navigation" else "localize"
+
     def get_tool(self):
-        action = "move" if self.skill == "Lift" else "move_to" if self.skill == "Navigation" else "localize"
+        action = self._action_name()
         actions = {action: (["confirm_motion"], "调用机器人已注册的内置技能，终态通过 ACP 上报。"),
                    "info": ([], "查看当前 action_id 和执行状态。"),
                    "list": ([], "查询真实技能目录和指令 schema。"),
@@ -371,7 +394,7 @@ class BuiltinSkillPlugin:
                         self.active = None
                     self.latest = out
                     return out
-                expected = "move" if self.skill == "Lift" else "move_to" if self.skill == "Navigation" else "localize"
+                expected = self._action_name()
                 if action != expected:
                     return {"state": "error", "error": "unknown action:" + action}
                 _require_confirmation(args)
@@ -426,3 +449,30 @@ class BuiltinSkillPlugin:
                     self.active = None
             self.latest = result
             self.notify(ident, status, result, self.name)
+
+
+class FactoryMotionPlugin(BuiltinSkillPlugin):
+    """Use the registered Motion skill, not an invented joint passthrough mode."""
+    def __init__(self, config, worker, gate):
+        super().__init__(config, worker, 'arm', 'Motion', 'body', gate=gate)
+
+    def get_tool(self):
+        actions = {'execute': (['vendor_action_id', 'vendor_args', 'confirm_motion'],
+                               '通过原厂 Motion 技能执行已知动作 ID；保留原厂规划/反馈，不改控制器模式。'),
+                   'cancel': ([], '取消本卡创建的工作流，等待实际终态。'),
+                   'action_status': ([], '查询当前动作反馈。'),
+                   'list': ([], '读取 Motion 技能 schema。'), 'info': ([], '读取本卡当前动作。')}
+        schema = action_schema(actions, {'vendor_action_id': {'type': 'string', 'minLength': 1},
+                              'vendor_args': {'type': 'object'}, 'confirm_motion': {'type': 'boolean'}})
+        schema.update({'x-resource': ['base', 'torso', 'arm_l', 'arm_r'], 'x-is-dangerous': True,
+                       'x-completion': {'actions': ['execute'], 'timeout': 310}})
+        return tool('arm', 'actuator', 'Y1 原厂 Motion 工作流；任意关节位置 API 尚不能等同原厂动作规划接口。', schema)
+
+    def _instruction(self, args):
+        ident, payload = args.get('vendor_action_id'), args.get('vendor_args', {})
+        if not isinstance(ident, str) or not ident.strip() or len(ident) > 256 or not isinstance(payload, dict):
+            raise ValueError('valid_vendor_action_id_and_args_required')
+        return {'actionId': ident, 'args': payload, 'completionTimeoutMs': 30000}
+
+    def _action_name(self):
+        return 'execute'

@@ -86,3 +86,27 @@
 - 同步加入 reader 启动竞争恢复：laser_scan 不会因首次连接失败永久留在 idle。
 
 本次实测覆盖数值传输与格式/频率，不等于前端旧画布缓存已更新或 PR519 的相机计算能力已完成。已有 laser_scan 节点需要刷新/重新绑定 pointcloud 输出，已有 loco_state 节点需区分展示与 Navi 端口。未来相机的 registered RGB-D、真实 K/尺度/外参、源时钟和计算 IMU 能力仍需要单独验证。
+
+
+## 原厂原生接口适配与外挂板复测（本次补全）
+
+以下结果更新前述“仅三张传感器/依赖 SDK”的历史结论。检查通过外挂 Jetson 进入三板，没有切换原厂运行模式或执行真实运动。
+
+- 导航板原生 gRPC 的 protobuf 元数据来自当前 `0.10.0+build.78` 固件；反射未实现，静态接口加 ServiceResolver 注册发现可用。仅保留实际需要的五份裁剪 descriptor，不复制 SDK 或可执行文件。
+- ServiceResolver 使用显式空 `key={}` 列出服务；注册中心的 JointControl、Workflow 等端口动态分配，按精确 service_fqn 发现。Navigation v1/v2、Localization v1、Lift v1、Motion v1 存在；当前 InFlightWorkflowStatus 为 current_none。
+- 电池 PowerManager 实测 99%、charging=true；急停 false、底盘 autonomous/moving=false。电压/电流/温度原值单位未核实，Android 电池绝不是机器人电池。
+- 运控原厂 rosbridge `192.168.1.112:9090` 可以传递 Image512k 的固定容量 base64 字节；按 step×height 截断，不能把容量当图像长度。头部、左右腕 RGB/深度六路均收到真实 640×360，彩色 YUY2、深度16UC1，CameraInfo存在。关节收到15项，包含prismatic_joint。
+- 导航板前后双目彩色 1280×720，左右ToF深度240×90：读取、编码和按卡片启停均已验证。仅停止本驱动启动的流，保留原厂预先开启的流。
+- JointControlService 仅列出 joint-torso-lift；实测绝对关节位置0.3799996m。原厂配置限位[-0.4,0.43]；未发送SetTargets，不能宣称升降动作已验收。
+- 原厂 manipulation_controller 已拥有双臂/升降资源。`udoke-containers.sh stop` 删除原厂容器并改变自动启动策略，重建约数十秒，不做 start/stop 自动切换。arm 使用已注册 Motion 工作流，未猜测任意关节目标协议。
+- 当前原厂avatar_v1 URDF通过固定只读SSH命令获得28855字节、19个关节，实测15项关节名称均可匹配。没有复制mesh，完整视觉模型尚不保证；前端prismatic渲染能力也不等于关节反馈已接通。
+- 交互板 `.111:5555` ADB 已由操作员开启。rk809声卡只接受双声道；speaker标准输入仍为单声道S16LE/16kHz，主机复制为双声道，通过FIFO供tinyplay读取。直接打开ADB stdin的/proc/fd失败，已改为固定命名FIFO。主机RPC静音流实测64000字节、进程存活，stop后进程退出。没有播放可听声音，未验收音质/系统提示音并发。
+- 移除屏幕预览/亮度卡；speaker提供audio/pcm-16k AudioChunk输入，兼容Core pcm_16k_16bit_mono标识，过滤EOF魔数，session/sequence校验、有界队列、断流租约，不提供WAV文件工具、TTS或麦克风的虚假能力。
+- 现有驱动镜像缺少audio_msgs，已在Jetson用现成编译工具构建标准AudioChunk接口，产物约1000KB；定义与框架ros-base一致。Dockerfile用独立构建阶段，只复制安装产物，不新增apt包。
+- 新增grpcio/protobuf/websocket-client固定版本在ARM64 Python3.10实测可安装，临时目标目录含依赖约19MB；现有容器PyYAML5.4.1、Pillow12.3.0。完整新镜像构建/分层体积仍待CI，不把这些数值当镜像新增层精确大小。
+
+外挂容器更新前备份：`/home/nvidia/cruzr-y1-backups/20261204-010548/work`。只更新、重启Y1容器；原厂三板服务和框架其他容器未重启。
+
+生命周期复测：MCP列出25工具；进程启动后imu/camera_head/joints/battery/speaker均idle。显式start后13个被测采集卡均running、无错误；stop均idle。另一次domain42观察收到head22帧、head_depth22帧、front16帧、rear15帧、左右ToF19/20帧、joints26条、battery5条；标准AudioChunk静音输入speaker发送15块、error=null，stop返回idle。测试结束已停止所有测试卡片。
+
+loco/nav/localization/arm/lift已补原生协议与离线回归，但没有真实执行运动。原厂工作流空闲检查不是原子控制权租约；仍需操作员在场验证方向、限位、停车、取消与其他控制端互斥。light服务ID、夹爪协议、任意关节目标及完整mesh资产仍未确认。

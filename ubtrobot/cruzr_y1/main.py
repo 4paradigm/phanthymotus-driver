@@ -13,11 +13,16 @@ logsafe.install()
 from common.vendor_runtime import run_driver, load_config
 from reader_process import ReaderProcess
 from device import build_plugins
+from canvas_lifecycle import CanvasCard
+
+
+def canvas_plugins(config, namespace, ros2):
+    return [CanvasCard(card) for card in build_plugins(config, namespace, ros2)]
 
 
 def main() -> None:
     with ReaderProcess(load_config(__file__)):
-        run_driver(__file__, "ubtrobot-cruzr-y1-driver", "ubtrobot-cruzr-y1", build_plugins)
+        run_driver(__file__, "ubtrobot-cruzr-y1-driver", "ubtrobot-cruzr-y1", canvas_plugins)
 
 
 if __name__ == "__main__":

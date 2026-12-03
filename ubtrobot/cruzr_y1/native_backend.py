@@ -1,0 +1,202 @@
+"""Bridge the installed factory runtime without stopping vendor containers."""
+from __future__ import annotations
+import asyncio
+import base64
+import math
+import threading
+import time
+from factory_ros import CAMERAS, FactorySensors
+from firmware_rpc import FirmwareRpc
+from native_skills import NativeSkills
+
+CHASSIS = 'rosa.hardware.grpc.Chassis'
+CAMERA = 'rosa.hardware.grpc.CameraService'
+
+
+class NativeBackend:
+    def __init__(self, snapshots, rpc=None, factory=None):
+        self.snapshots = snapshots
+        self.rpc = rpc or FirmwareRpc()
+        self.factory = factory or FactorySensors()
+        self.skills = NativeSkills(self.rpc)
+        self.camera_lock = threading.RLock()
+        self.camera_streams = {}
+        self.opened_here = set()
+        self.requested_streams = {}
+        self._drive_checked_at = float("-inf")
+
+    def health(self):
+        return {**self.snapshots.health(), 'backend': 'external_ros_factory',
+                'control_available': True,
+                'capabilities': ['battery', 'joints', 'chassis', 'estop', 'factory_rgbd', 'navigation_cameras'],
+                'motion_hardware_validated': False}
+
+    async def dispatch(self, method, params):
+        if method in self.snapshots.METHODS or method in ('lidar.start', 'lidar.stop'):
+            return await self.snapshots.dispatch(method, params)
+        # Do not block the ROS reader or serialize camera frames behind status RPCs.
+        return await asyncio.to_thread(self.call, method, params)
+
+    def call(self, method, params):
+        if method in ('lift.status', 'lift.hold', 'lift.set_target'):
+            service = 'rosa.hardware.grpc.JointControlService'
+            ids = self.rpc.call('discovered', service, 'GetJointIds')['ok']['value']
+            if 'joint-torso-lift' not in ids:
+                raise RuntimeError('lift_joint_missing')
+            if method == 'lift.set_target':
+                target = params.get('target_height')
+                if isinstance(target, bool) or not isinstance(target, (int,float)) or not math.isfinite(target) or not -.4 <= target <= .43:
+                    raise ValueError('lift_target_outside_installed_limits')
+                self.skills.assert_factory_idle()
+                self.rpc.call('discovered', service, 'SetTargets', {'targets': [{'joint_id': 'joint-torso-lift', 'position': target}]})
+                return {'accepted': True}
+            raw = self.rpc.call('discovered', service, 'ObserveStates', {'joint_ids': ['joint-torso-lift']})
+            if 'current' not in raw:
+                raise RuntimeError('lift_state_stale')
+            states = raw['current'].get('states', [])
+            joint = next((s for s in states if s.get('joint_id') == 'joint-torso-lift'), None)
+            if joint is None or 'position' not in joint:
+                raise RuntimeError('lift_measured_position_missing')
+            position = float(joint['position'])
+            if not math.isfinite(position):
+                raise RuntimeError('lift_measured_position_invalid')
+            if method == 'lift.hold':
+                self.rpc.call('discovered', service, 'SetTargets', {'targets': [{'joint_id': 'joint-torso-lift', 'position': position}]})
+            return {'position': position, 'units': 'm', 'source': 'joint-torso-lift'}
+        if method == 'model.latest':
+            from interaction import android_call
+            return android_call('robot.model')
+        if method.startswith('skills.'):
+            return self.skills.call(method, params)
+        if method == 'battery.latest':
+            raw = self.rpc.call('navigation', 'rosanext.system.grpc.PowerManager', 'GetBatteryStatus')['value']
+            return {'available': True, 'soc_percent': raw.get('level'), 'charging': raw.get('charging'),
+                    'raw': raw, 'units': {'soc_percent': '%', 'voltage': 'vendor_raw_unverified',
+                                         'current': 'vendor_raw_unverified', 'temperature': 'vendor_raw_unverified'},
+                    'source': 'navigation.PowerManager'}
+        if method == 'estop.latest':
+            raw = self.rpc.call('navigation', 'rosanext.system.grpc.EStopControl', 'GetStatus')['value']
+            return {'estop': raw['is_active'], 'sources': raw.get('trigger_sources', []), 'available': True}
+        if method == 'chassis.info':
+            return self.rpc.call('navigation', CHASSIS, 'GetDeviceInfo')['ok']
+        if method == 'chassis.status':
+            reply = self.rpc.call('navigation', CHASSIS, 'ObserveStatus')
+            if 'current' not in reply:
+                raise RuntimeError('chassis_status_stale')
+            return reply['current']
+        if method == 'chassis.drive':
+            values = [params[k] for k in ('vx', 'vy', 'wz')]
+            if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in values):
+                raise ValueError('finite_velocity_required')
+            watchdog = params['watchdog_ms']
+            if type(watchdog) is not int or not 20 <= watchdog <= 1000:
+                raise ValueError('watchdog_ms_out_of_range')
+            if time.monotonic()-self._drive_checked_at > .3:
+                self.skills.assert_factory_idle()
+                self._drive_checked_at = time.monotonic()
+            self.rpc.call('navigation', CHASSIS, 'Drive', {'velocity': dict(zip(
+                ('linear_x', 'linear_y', 'angular_z'), values)), 'watchdog_timeout': watchdog*1_000_000})
+            return {'accepted': True}
+        if method in ('chassis.stop', 'chassis.park', 'chassis.enter_free_drive'):
+            self._drive_checked_at = float('-inf')
+            name = {'chassis.stop': 'Stop', 'chassis.park': 'Park', 'chassis.enter_free_drive': 'EnterFreeDrive'}[method]
+            self.rpc.call('navigation', CHASSIS, name)
+            return {'accepted': True}
+        if method == 'joints.start':
+            return self.factory.start()
+        if method == 'joints.stop':
+            return self.factory.stop()
+        if method == 'joints.latest':
+            return self.factory.read()
+        if method.startswith('camera.'):
+            return self._camera(method, params)
+        raise RuntimeError('native_method_not_yet_available: '+method)
+
+    def _camera(self, method, params):
+        camera = params.get('camera_id', 'camera-head-rgbd')
+        stream = params.get('stream_id') or (params.get('streams') or [params.get('stream_type', 'color')])[0]
+        if camera in CAMERAS:
+            if method == 'camera.start':
+                return self.factory.start(camera, params.get('stream_type', 'color'))
+            if method == 'camera.capture_frame':
+                return self.factory.read(camera, stream)
+            if method == 'camera.stop_streams':
+                for stream in params.get('streams') or []:
+                    self.factory.stop(camera, stream)
+                return {'accepted': True}
+            if method == 'camera.info':
+                return {'camera_id': camera, 'source': 'existing_factory_rosbridge',
+                        'streams': ['color', 'depth']}
+            raise ValueError('unsupported_camera_operation')
+        # Navigation-board cameras already exist as native gRPC services.
+        if method == 'camera.info':
+            return {'device': self.rpc.call('navigation', CAMERA, 'GetDeviceInfo', {'camera_id': camera})['ok'],
+                    'profiles': self.rpc.call('navigation', CAMERA, 'ListSupportedStreamProfiles', {'camera_id': camera})['ok']['value']}
+        if method == 'camera.start':
+            with self.camera_lock:
+                profiles = self.rpc.call('navigation', CAMERA, 'ListSupportedStreamProfiles', {'camera_id': camera})['ok']['value']
+                kind = params.get('stream_type', 'color').upper()
+                viewpoint = params.get('viewpoint')
+                candidates = [p['stream_id'] for p in profiles
+                              if p['type'] == 'STREAM_TYPE_'+kind and
+                              (not viewpoint or p['viewpoint'] == 'VIEWPOINT_'+viewpoint.upper())]
+                requested = params.get('streams') or sorted(set(candidates))
+                if not requested or len(requested) != 1:
+                    raise ValueError('camera_stream_missing_or_ambiguous')
+                status = self.rpc.call('navigation', CAMERA, 'ObserveStatus', {'camera_id': camera})
+                current = status.get('current')
+                if current is None:
+                    raise RuntimeError('camera_status_stale')
+                # Never close or stop streams which were already owned by vendor.
+                opened = current['state'] in ('CAMERA_STATE_OPEN', 'CAMERA_STATE_STREAMING') if current.get('state') else None
+                if opened is None:
+                    raise RuntimeError('camera_open_state_unknown')
+                if not opened:
+                    self.opened_here.add(camera)
+                    self.requested_streams.setdefault(camera, set())
+                    self.rpc.call('navigation', CAMERA, 'Open', {'camera_id': camera})
+                inherited = set(current.get('active_streams') or [])
+                new_streams = set(requested)-inherited
+                # Retain ownership before RPC: a timeout may have started streams.
+                # Explicit stop/close can then reconcile them without touching
+                # streams inherited from the factory application.
+                self.camera_streams.setdefault(camera, set()).update(new_streams)
+                self.requested_streams.setdefault(camera, set()).update(requested)
+                if new_streams:
+                    self.rpc.call('navigation', CAMERA, 'StartStreams', {'camera_id': camera, 'stream_ids': sorted(new_streams)})
+                return {'streams': requested}
+        if method == 'camera.capture_frame':
+            with self.camera_lock:
+                if stream not in self.requested_streams.get(camera, set()):
+                    raise RuntimeError('camera_not_started')
+            frame = self.rpc.call('navigation', CAMERA, 'CaptureFrame', {'camera_id': camera, 'stream_id': stream})['ok']
+            frame['data_b64'] = frame.pop('data')
+            # Firmware source defines nanoseconds (same SDK Timestamp contract),
+            # retain raw timestamp too; mapping to Jetson wall time is unverified.
+            frame['source_stamp_ns'] = int(frame['timestamp'])
+            calibration = self.rpc.call('navigation', CAMERA, 'ListCalibrations', {'camera_id': camera})['ok']['value']
+            frame['camera_info_raw'] = next((c for c in calibration if c.get('stream_id') == stream), None)
+            return frame
+        if method == 'camera.stop_streams':
+            with self.camera_lock:
+                requested = set(params.get('streams') or []) & self.camera_streams.get(camera, set())
+                if requested:
+                    self.rpc.call('navigation', CAMERA, 'StopStreams', {'camera_id': camera, 'stream_ids': sorted(requested)})
+                    self.camera_streams[camera].difference_update(requested)
+                self.requested_streams.get(camera, set()).difference_update(params.get('streams') or [])
+                if not self.requested_streams.get(camera) and camera in self.opened_here:
+                    self.rpc.call('navigation', CAMERA, 'Close', {'camera_id': camera})
+                    self.opened_here.remove(camera)
+                return {'accepted': True}
+        raise ValueError('unsupported_camera_operation')
+
+    def close(self):
+        self.factory.close()
+        try:
+            for camera, streams in list(self.requested_streams.items()):
+                try:
+                    self._camera('camera.stop_streams', {'camera_id': camera, 'streams': list(streams)})
+                except Exception as exc:
+                    print('[native-camera] cleanup failed: '+type(exc).__name__, flush=True)
+        finally:
+            self.rpc.close()

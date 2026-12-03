@@ -1,0 +1,84 @@
+"""Exact native gRPC wire definitions from installed Y1 firmware 0.10.
+
+No reflection or SDK downloads at runtime; methods are explicitly selected by
+adapters. Timeouts never replay commands. Source notes: protocol/README.md.
+"""
+from __future__ import annotations
+import base64
+import json
+from pathlib import Path
+import threading
+
+
+class FirmwareRpc:
+    def __init__(self, endpoints=None):
+        import grpc
+        from google.protobuf import descriptor_pb2, descriptor_pool, message_factory, json_format
+        self.grpc, self.factory, self.json = grpc, message_factory, json_format
+        self.pool = descriptor_pool.DescriptorPool()
+        files = {n: descriptor_pb2.FileDescriptorProto.FromString(base64.b64decode(v))
+                 for n, v in json.loads(Path(__file__).with_name('protocol').joinpath('firmware-0.10.json').read_text()).items()}
+        while files:
+            before = len(files)
+            for n, descriptor in list(files.items()):
+                try:
+                    self.pool.Add(descriptor)
+                except Exception:
+                    continue
+                del files[n]
+            if len(files) == before:
+                raise RuntimeError('firmware_schema_dependencies_missing: ' + ','.join(files))
+        self.endpoints = endpoints or {'navigation': '192.168.1.4:3000',
+                                       'motion': '192.168.1.112:3000', 'interaction': '192.168.1.111:3000',
+                                       'registry': '192.168.1.4:50060'}
+        self.lock = threading.RLock()
+        self.closed = False
+        self.channels = {k: grpc.insecure_channel(v, options=[('grpc.max_receive_message_length', 16*1024*1024)])
+                         for k, v in self.endpoints.items()}
+
+    def discover(self, service):
+        # An explicit empty key is the firmware's read-only list-all query.
+        result = self.call('registry', 'rosa.service.grpc.ServiceResolver', 'ResolveServices', {'key': {}})
+        endpoints = [endpoint['grpc'] for entry in result.get('ok', {}).get('value', [])
+                     for endpoint in entry.get('endpoints', [])
+                     if endpoint.get('grpc', {}).get('service_fqn') == service]
+        if len(endpoints) != 1:
+            raise RuntimeError('native_service_missing_or_ambiguous: '+service)
+        endpoint = endpoints[0]
+        # This robot's providers must stay on its LAN, never follow arbitrary registry hosts.
+        if endpoint['host'] not in ('192.168.1.4', '192.168.1.112', '192.168.1.111'):
+            raise RuntimeError('native_service_outside_robot_subnet')
+        key = endpoint['host']+':'+str(endpoint['port'])
+        with self.lock:
+            if self.closed:
+                raise RuntimeError('firmware_rpc_closed')
+            if key not in self.channels:
+                self.channels[key] = self.grpc.insecure_channel(key, options=[('grpc.max_receive_message_length', 16*1024*1024)])
+        return key
+
+    def call(self, board, service, method, args=None, timeout=3):
+        descriptor = self.pool.FindServiceByName(service).methods_by_name[method]
+        request = self.factory.GetMessageClass(descriptor.input_type)()
+        self.json.ParseDict(args or {}, request)
+        response = self.factory.GetMessageClass(descriptor.output_type)
+        channel = self.channels[self.discover(service)] if board == 'discovered' else self.channels[board]
+        factory = channel.unary_stream if descriptor.server_streaming else channel.unary_unary
+        value = factory('/'+service+'/'+method, request_serializer=lambda x: x.SerializeToString(),
+                        response_deserializer=response.FromString)(request, timeout=timeout)
+        if descriptor.server_streaming:
+            stream = value
+            try:
+                value = next(stream)
+            finally:
+                stream.cancel()
+        if 'error' in value.DESCRIPTOR.fields_by_name and value.HasField('error'):
+            raise RuntimeError('firmware_error: ' + str(value.error)[:400])
+        return self.json.MessageToDict(value, preserving_proto_field_name=True,
+                                       always_print_fields_with_no_presence=True)
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            channels = list(self.channels.values())
+        for channel in channels:
+            channel.close()

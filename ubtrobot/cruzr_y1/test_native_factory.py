@@ -1,0 +1,241 @@
+"""Offline tests for the installed firmware adapters and canvas-only admission."""
+import asyncio
+import base64
+import json
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+from types import SimpleNamespace as Obj
+
+from canvas_lifecycle import CanvasCard
+from factory_ros import image_frame, joint_sample, FactorySensors
+from native_backend import NativeBackend, CHASSIS, CAMERA
+from native_skills import NativeSkills, CATALOG, STORE, SCHEDULER
+from device import BatterySensorPlugin
+
+
+class NativeFactoryTests(unittest.TestCase):
+    def test_runtime_boot_does_not_start_canvas_card_or_allow_motion(self):
+        original = Mock()
+        original.dispatch.return_value = {'state': 'ready'}
+        card = CanvasCard(original)
+        card.start()
+        original.start.assert_not_called()
+        original.dispatch.assert_not_called()
+        self.assertEqual('error', card.dispatch('move', {'confirm_motion': True})['state'])
+        self.assertEqual('ready', card.dispatch('start', {})['state'])
+        card.dispatch('move', {'confirm_motion': True})
+        original.dispatch.assert_called_with('move', {'confirm_motion': True})
+        original.dispatch.return_value = {'state': 'idle'}
+        card.dispatch('stop', {})
+        self.assertEqual('error', card.dispatch('move', {})['state'])
+
+    def test_source_factory_fixed_strings_and_truncated_frames(self):
+        def field(text):
+            return {'data': base64.b64encode(text.encode()+b'\0'*10).decode(), 'size': len(text)}
+        message = {'header': {'frame_id': field('optical'), 'stamp': {'sec': 12, 'nanosec': 3}},
+                   'encoding': field('yuv422_yuy2'), 'width': 2, 'height': 1, 'step': 4,
+                   'data': base64.b64encode(b'\x10\x80\x10\x80'+b'\0'*100).decode()}
+        frame = image_frame(message, 'color')
+        self.assertEqual('optical', frame['frame_id'])
+        self.assertEqual('yuv422_yuy2', frame['encoding'])
+        self.assertEqual(4, len(base64.b64decode(frame['data_b64'])))
+        self.assertEqual(12_000_000_003, frame['timing']['stamp_ns'])
+        message['data'] = ''
+        with self.assertRaises(ValueError):
+            image_frame(message, 'color')
+
+    def test_factory_joints_keep_names_units_and_partial_arrays(self):
+        result = joint_sample({'name': ['L_elbow_roll_joint', 'prismatic_joint'],
+                               'position': [.1, .38], 'velocity': [.2], 'effort': [3, 4]})
+        self.assertEqual('prismatic_joint', result['states'][1]['joint_id'])
+        self.assertEqual(.38, result['states'][1]['position'])
+        self.assertNotIn('velocity', result['states'][1])
+        self.assertEqual(4, result['states'][1]['effort'])
+        with self.assertRaises(ValueError):
+            joint_sample({'name': ['joint'], 'position': []})
+
+    def test_native_battery_never_uses_android_battery_or_guesses_units(self):
+        rpc, factory = Mock(), Mock()
+        rpc.call.return_value = {'value': {'level': 99, 'charging': True, 'voltage': 516}}
+        backend = NativeBackend(Mock(), rpc, factory)
+        result = backend.call('battery.latest', {})
+        rpc.call.assert_called_once_with('navigation', 'rosanext.system.grpc.PowerManager', 'GetBatteryStatus')
+        self.assertEqual(99, result['soc_percent'])
+        self.assertEqual(516, result['raw']['voltage'])
+        self.assertEqual('vendor_raw_unverified', result['units']['voltage'])
+        factory.start.assert_not_called()
+
+    def test_chassis_watchdog_uses_documented_nanoseconds_and_no_retry(self):
+        rpc = Mock()
+        backend = NativeBackend(Mock(), rpc, Mock())
+        backend.skills.assert_factory_idle = Mock()
+        backend.call('chassis.drive', {'vx': .1, 'vy': 0, 'wz': .2, 'watchdog_ms': 100})
+        rpc.call.assert_called_once_with('navigation', CHASSIS, 'Drive',
+            {'velocity': {'linear_x': .1, 'linear_y': 0, 'angular_z': .2}, 'watchdog_timeout': 100_000_000})
+        rpc.call.reset_mock();rpc.call.side_effect = TimeoutError('unknown_outcome')
+        with self.assertRaises(TimeoutError):
+            backend.call('chassis.stop', {})
+        self.assertEqual(1, rpc.call.call_count)
+
+    def test_factory_camera_start_stop_is_subscription_only(self):
+        factory = Mock()
+        backend = NativeBackend(Mock(), Mock(), factory)
+        backend.call('camera.start', {'camera_id': 'camera-head-rgbd', 'stream_type': 'depth'})
+        factory.start.assert_called_once_with('camera-head-rgbd', 'depth')
+        backend.rpc.call.assert_not_called()
+        backend.call('camera.stop_streams', {'camera_id': 'camera-head-rgbd', 'streams': ['depth']})
+        factory.stop.assert_called_once_with('camera-head-rgbd', 'depth')
+
+    def test_inherited_navigation_camera_stream_is_not_stopped(self):
+        rpc = Mock()
+        def call(board, service, method, args=None):
+            if method == 'ListSupportedStreamProfiles':
+                return {'ok': {'value': [{'stream_id': 'left', 'type': 'STREAM_TYPE_COLOR', 'viewpoint': 'VIEWPOINT_LEFT'}]}}
+            if method == 'ObserveStatus':
+                return {'current': {'state': 'CAMERA_STATE_STREAMING', 'active_streams': ['left']}}
+            return {}
+        rpc.call.side_effect = call
+        backend = NativeBackend(Mock(), rpc, Mock())
+        backend.call('camera.start', {'camera_id': 'front', 'stream_type': 'color', 'viewpoint': 'left'})
+        backend.call('camera.stop_streams', {'camera_id': 'front', 'streams': ['left']})
+        self.assertFalse(any(c.args[2] in ('Open', 'Close', 'StopStreams', 'StartStreams') for c in rpc.call.call_args_list))
+
+    def test_native_workflow_uses_actual_spec_and_retains_unknown_submission(self):
+        rpc = Mock()
+        def call(board, service, method, args=None):
+            if method == 'ListSkills':
+                return {'ok': {'value': [{'package_id': 'atomic', 'metadata': {'skill_id': 'Navigation', 'version': 2}}]}}
+            if method == 'InFlightWorkflowStatus':
+                return {'current_none': {}}
+            if method == 'CreateWorkflow':
+                self.assertEqual('WORKFLOW_MODE_SINGLE_SKILL', args['input']['spec']['mode'])
+                self.assertEqual('Navigation', args['input']['spec']['single_skill']['skill_ref']['skill_id'])
+                return {'ok': {'id': 'created-by-driver'}}
+            if method == 'StartWorkflow':
+                raise TimeoutError('may_have_started')
+        rpc.call.side_effect = call
+        skills = NativeSkills(rpc)
+        with self.assertRaises(TimeoutError):
+            skills.call('skills.start', {'action_id': 'one', 'skill': 'Navigation', 'instruction': {'operation': 'navigateTo'}})
+        self.assertEqual('unknown', skills.jobs['one']['state'])
+        with self.assertRaises(RuntimeError):
+            skills.call('skills.start', {'action_id': 'two', 'skill': 'Navigation', 'instruction': {}})
+        self.assertEqual(1, sum(c.args[2] == 'StartWorkflow' for c in rpc.call.call_args_list))
+        with self.assertRaises(ValueError):
+            skills.call('skills.stop', {'action_id': 'operator-workflow'})
+
+    def test_canvas_stop_failure_keeps_admission_for_retry(self):
+        original = Mock()
+        original.dispatch.return_value = {'state': 'ready'}
+        card = CanvasCard(original)
+        card.dispatch('start', {})
+        original.dispatch.return_value = {'state': 'error', 'error': 'stop_not_confirmed'}
+        card.stop()
+        self.assertTrue(card.started)
+        original.dispatch.return_value = {'state': 'idle'}
+        card.stop()
+        self.assertFalse(card.started)
+
+    def test_direct_lift_validates_bounds_and_requires_measured_feedback(self):
+        rpc = Mock()
+        def call(board, service, method, args=None):
+            if method == 'GetJointIds':
+                return {'ok': {'value': ['joint-torso-lift']}}
+            if method == 'ObserveStates':
+                return {'current': {'states': [{'joint_id': 'joint-torso-lift', 'position': .38}]}}
+            return {}
+        rpc.call.side_effect = call
+        backend = NativeBackend(Mock(), rpc, Mock())
+        self.assertEqual(.38, backend.call('lift.status', {})['position'])
+        backend.call('lift.hold', {})
+        targets = [c for c in rpc.call.call_args_list if c.args[2] == 'SetTargets']
+        self.assertEqual(.38, targets[0].args[3]['targets'][0]['position'])
+        rpc.call.reset_mock()
+        with self.assertRaises(ValueError):
+            backend.call('lift.set_target', {'target_height': .5})
+        self.assertFalse(any(c.args[2] == 'SetTargets' for c in rpc.call.call_args_list))
+
+    def test_direct_lift_completion_waits_for_stable_measured_position(self):
+        from lift import LiftPlugin
+        from cards import MotionGate
+        done = threading.Event()
+        class Worker:
+            def __init__(self): self.calls = [];self.positions=iter([.0, .05, .1, .1, .1])
+            def call(self, method, **args):
+                self.calls.append((method, args))
+                return {'position': next(self.positions)} if method == 'lift.status' else {}
+        worker, gate = Worker(), MotionGate()
+        plugin = LiftPlugin({'direct_min_position_m': -.4, 'direct_max_position_m': .43}, worker, gate)
+        with patch('lift._acp_notify', side_effect=lambda *args: done.set()), patch('lift.time.sleep'):
+            out = plugin.dispatch('move', {'target_height': .1, 'confirm_motion': True})
+            self.assertTrue(done.wait(1))
+        self.assertEqual('moving', out['state'])
+        self.assertEqual('completed', plugin.latest['status'])
+        self.assertIsNone(gate.owner)
+        self.assertGreaterEqual(sum(m == 'lift.status' for m, _ in worker.calls), 5)
+
+    def test_native_takeover_refuses_running_operator_workflow(self):
+        rpc = Mock()
+        rpc.call.return_value = {'current': {'state': 'WORKFLOW_STATE_RUNNING', 'workflow_id': 'operator-job'}}
+        backend = NativeBackend(Mock(), rpc, Mock())
+        with self.assertRaisesRegex(RuntimeError, 'factory_workflow_busy'):
+            backend.call('chassis.drive', {'vx': .1, 'vy': 0, 'wz': 0, 'watchdog_ms': 100})
+        self.assertFalse(any(c.args[2] in ('Drive', 'StopWorkflow', 'CreateWorkflow') for c in rpc.call.call_args_list))
+
+    def test_unknown_camera_start_retains_only_driver_stream_for_cleanup(self):
+        rpc = Mock()
+        def call(board, service, method, args=None):
+            if method == 'ListSupportedStreamProfiles':
+                return {'ok': {'value': [{'stream_id': 'left', 'type': 'STREAM_TYPE_COLOR', 'viewpoint': 'VIEWPOINT_LEFT'}]}}
+            if method == 'ObserveStatus':
+                return {'current': {'state': 'CAMERA_STATE_CLOSED', 'active_streams': []}}
+            if method == 'StartStreams':
+                raise TimeoutError('may_have_started')
+            return {}
+        rpc.call.side_effect = call
+        backend = NativeBackend(Mock(), rpc, Mock())
+        with self.assertRaises(TimeoutError):
+            backend.call('camera.start', {'camera_id': 'front', 'viewpoint': 'left'})
+        backend.close()
+        stops = [c for c in rpc.call.call_args_list if c.args[2] == 'StopStreams']
+        self.assertEqual(['left'], stops[0].args[3]['stream_ids'])
+        self.assertTrue(any(c.args[2] == 'Close' for c in rpc.call.call_args_list))
+
+    def test_lift_cancel_recovers_feedback_after_unknown_outcome(self):
+        from lift import LiftPlugin
+        from cards import MotionGate
+        gate, worker = MotionGate(), Mock()
+        gate.claim('cruzr_lift_unknown')
+        worker.call.return_value = {'position': .38}
+        plugin = LiftPlugin({'direct_min_position_m': -.4, 'direct_max_position_m': .43}, worker, gate)
+        plugin.active = 'cruzr_lift_unknown'
+        plugin.latest = {'status': 'error'}
+        done = threading.Event()
+        with patch('lift._acp_notify', side_effect=lambda *args: done.set()), patch('lift.time.sleep'):
+            result = plugin.dispatch('cancel', {})
+            self.assertFalse(result['terminal_confirmed'])
+            self.assertTrue(done.wait(1))
+        self.assertEqual('cancelled', plugin.latest['status'])
+        self.assertIsNone(gate.owner)
+        self.assertIsNone(plugin.active)
+
+    def test_native_motion_execute_enters_workflow_path(self):
+        from cards import FactoryMotionPlugin, MotionGate
+        card = FactoryMotionPlugin({}, Mock(), MotionGate())
+        with patch('cards.threading.Thread') as thread:
+            result = card.dispatch('execute', {'vendor_action_id': 'known-action',
+                'vendor_args': {}, 'confirm_motion': True})
+        self.assertEqual('running', result['state'])
+        thread.assert_called_once()
+        self.assertEqual('known-action', thread.call_args.kwargs['args'][1]['actionId'])
+
+    def test_sdk_mode_does_not_select_native_motion_or_lift(self):
+        from device import build_plugins, ArmPlugin
+        from cards import BuiltinSkillPlugin
+        config = {'native_factory': True, 'worker': {'backend': 'rosa_rpc'},
+                  'plugins': {'arm': {'enabled': True}, 'lift': {'enabled': True}}}
+        plugins = {p.get_tool()['name']: p for p in build_plugins(config, 'test', None)}
+        self.assertIsInstance(plugins['arm'], ArmPlugin)
+        self.assertIsInstance(plugins['lift'], BuiltinSkillPlugin)

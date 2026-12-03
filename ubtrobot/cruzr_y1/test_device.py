@@ -59,7 +59,6 @@ class CardContractTests(unittest.TestCase):
     def test_driver_manifest_matches_enabled_cards(self):
         root = Path(__file__).parent
         config = yaml.safe_load((root / "config.yaml").read_text())
-        config["worker"]["backend"] = "rosa_rpc"
         manifest = yaml.safe_load((root / "driver.yaml").read_text())
         # build.sh parses this list with awk, so valid YAML alone is insufficient.
         build_script = (root.parents[1] / "build.sh").read_text()
