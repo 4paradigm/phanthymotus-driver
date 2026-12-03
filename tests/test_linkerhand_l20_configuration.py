@@ -29,7 +29,7 @@ def test_manifest_matches_enabled_runtime_cards_without_opening_can():
     assert actual == {d["name"]: d["type"] for d in manifest["cards"]}
     assert actual == {"hand": "actuator", "hand_gesture": "actuator",
                       "hand_grasp": "actuator", "hand_tactile": "sensor",
-                      "joints": "sensor", "model": "resource"}
+                      "servo": "actuator", "joints": "sensor", "model": "resource"}
     assert config["plugins"]["hand"]["enabled"]  # Sensor shares this controller.
 
 
@@ -78,7 +78,14 @@ def test_tactile_defaults_produce_the_declared_sensor_topic():
 def test_tactile_uses_core_renderer_without_image_dependencies():
     assert 'tactile_heatmap.py' not in (DRIVER / 'Dockerfile').read_text()
     requirements = (DRIVER / 'requirements.txt').read_text().lower()
-    assert 'pillow' not in requirements and 'numpy' not in requirements
+    assert 'pillow' not in requirements
+    import ast
+    source = ast.parse((DRIVER / 'tactile_device.py').read_text())
+    imports = {alias.name.split('.')[0] for node in ast.walk(source)
+               if isinstance(node, ast.Import) for alias in node.names}
+    imports.update(node.module.split('.')[0] for node in ast.walk(source)
+                   if isinstance(node, ast.ImportFrom) and node.module)
+    assert not {'PIL', 'numpy'}.intersection(imports)
 
 
 def test_actuator_shared_can_change_does_not_rewrite_sensor_target_or_topics():

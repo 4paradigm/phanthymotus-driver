@@ -1,4 +1,4 @@
-# LinkerHand L20 USB-CAN 驱动与五张卡片
+# LinkerHand L20 USB-CAN 驱动与六张卡片
 
 本目录适配第四范式 Agent Core / PhanthyMotus，当前开发和实测设备为 **L20-10**：16 个主动关节、USB-CAN、五指指尖触觉反馈。L20 Lite（又称 L10）的 RS-485/Modbus 驱动位于相邻的 `l20_lite` 目录。
 
@@ -8,9 +8,22 @@
 | `hand_gesture` | `actuator` | 预置手势、0–9 数字及已调试的拇指避碰路径 |
 | `hand_grasp` | `actuator` | 自适应接触停止抓取、释放和状态读取 |
 | `hand_tactile` | `sensor` | 按卡片选择采集左右手触觉，发布供 Core 渲染的实时触觉数据 |
+| `servo` | `actuator` | 消费 pose 的 `sensor/pose2d` 骨架，连续视觉伺服五指；不改 pose 卡 |
 | `joints` | `sensor` | 每张卡片选择左手或右手，CAN 接口自动匹配，持续读取 16 主动关节实测位置，只输出该手的实时骨架 |
 
 另有 `model`（`resource`）向 Core 提供左右手骨架 URDF，不是画布卡片。
+
+### 视觉伺服卡 `servo`
+
+`servo` 只消费 pose 卡原有的 `sensor/pose2d` 骨架，不修改 pose 卡。它保留投影角度映射作为参考，并在驱动侧增加：
+
+- 连续捏合意图：四指分别与拇指建立稳定候选，联合求解主动关节与同电机耦合的 PIP/DIP、MCP/IP。
+- 完整 URDF 正向运动学、约束限位、阻尼最小二乘和参考姿态正则化；其他三指不参与每次求解。
+- 采集时间戳 Kalman 角度/角速度估计、EWMA、有限预测、速度/加速度/原始步长限制和到位死区。
+- 四指固定竖直，不做侧摆；手背视角丢失指尖时用 MCP 弯曲比例补全，四指 MCP 同时弯曲时补全握拳。
+- 点赞时拇指按 `thumb_up_gesture` 外翻；同侧手才驱动同侧机械手，默认不做跨手回退。
+
+`mapping_mode: kinematic` 为当前模式；`calibrated` 保留原投影/手势锚点路径，`legacy` 保留旧弯曲量路径。离线回归覆盖耦合求解、限位、镜像、滤波、死区、握拳补全和 CAN 失败恢复，但不代表真实接触点或深度精度已标定。
 
 `hand_grasp` 使用指尖触觉阵列峰值停止进给，不进行恒压调节，也不判断物体是否抓稳。当前触觉读数没有力值标定关系，原始值不能直接换算为牛顿。
 
