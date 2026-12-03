@@ -7,11 +7,8 @@ STATES = {
     'settling': 'WAITING FOR STABLE FEEDBACK',
     'unavailable': 'UNAVAILABLE',
 }
-ROW_LABELS = {'in_tolerance': 'OK', 'outside_tolerance': 'Outside', 'unavailable': 'No data'}
-
-
 def signed(value):
-    return '--' if value is None else f'{value:+.3f}'
+    return '--' if value is None else f'{value:+.2f}'
 
 
 def explain(blocker):
@@ -26,7 +23,7 @@ def explain(blocker):
     if reason == 'feedback_unsynchronized':
         return 'Feedback timestamps do not align'
     if reason == 'controller_status':
-        return f'{side} controller or gripper reports an abnormal state'
+        return f'{side} controller or gripper fault'
     return reason.replace('_', ' ')
 
 
@@ -34,59 +31,54 @@ def render_dashboard(status):
     import cv2
     import numpy as np
 
-    width, height = 900, 390
-    ink, muted = (39, 34, 26), (99, 86, 71)
-    green, amber, red = (68, 112, 25), (22, 107, 167), (49, 48, 171)
-    image = np.full((height, width, 3), (247, 246, 243), dtype=np.uint8)
+    width, height = 760, 575
+    ink, muted = (34, 30, 24), (91, 78, 64)
+    green, amber, red = (55, 94, 23), (15, 80, 139), (35, 37, 160)
+    image = np.full((height, width, 3), (249, 247, 243), dtype=np.uint8)
 
-    def text(value, x, y, scale=0.48, color=ink, weight=1):
+    def text(value, x, y, scale=0.82, color=ink, weight=2):
         cv2.putText(image, str(value), (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale,
                     color, weight, cv2.LINE_AA)
 
     readiness = status['readiness']
     status_color = {'ready': green, 'not_ready': red, 'settling': amber}.get(readiness, muted)
-    text('PiPER Dual-Arm Start Readiness', 22, 36, 0.83, weight=2)
-    text(f'Profile: {status["profile"]}', 23, 62, color=muted)
-    text(STATES[readiness], 23, 93, 0.63, status_color, 2)
+    text('PiPER Dual-Arm Start Pose', 18, 38, 1.1)
+    text(STATES[readiness], 18, 83, 1.05, status_color)
     blockers = status['blockers']
     if blockers:
-        details = ' | '.join(explain(blocker) for blocker in blockers[:2])
-        if len(blockers) > 2:
-            details += f' | +{len(blockers) - 2} more'
+        details = explain(blockers[0])
+        if len(blockers) > 1:
+            details += f'  (+{len(blockers) - 1} more)'
     else:
-        details = 'Both followers and grippers are within tolerance' if status['ready'] else 'Waiting for fresh samples'
-    text(details, 23, 117, 0.48, status_color)
-
-    for index, (side, arm) in enumerate(status['arms'].items()):
-        x = 15 + index * 443
-        cv2.rectangle(image, (x, 135), (x + 427, 375), (255, 255, 255), -1)
-        text(f'{side.title()} follower', x + 12, 162, 0.62, weight=2)
+        details = 'All joints and grippers in tolerance' if status['ready'] else 'Waiting for fresh samples'
+    text(details, 18, 113, 0.72, status_color)
+    arms = status['arms']
+    left = arms['left']
+    text('Axis', 18, 163, color=muted)
+    for i, side in enumerate(('left', 'right')):
+        arm = arms[side]
         age = arm['feedback_age_ms']
-        subtitle = 'No fresh feedback' if age is None else f'Oldest retained sample {age} ms'
-        text(subtitle, x + 12, 182, 0.40, muted)
-        columns = (12, 64, 126, 194, 265, 347)
-        for offset, label in zip(columns, ('Item', 'Target', 'Actual', 'Delta', 'Tolerance', 'Result')):
-            text(label, x + offset, 205, 0.43, muted)
-        for row_index, row in enumerate((*arm['joints'], arm['gripper'])):
-            y = 228 + row_index * 21
-            result = row['state']
-            color = red if result == 'outside_tolerance' else muted if result == 'unavailable' else ink
-            if result == 'outside_tolerance':
-                cv2.rectangle(image, (x + 5, y - 14), (x + 421, y + 4), (233, 236, 255), -1)
-            name = row['name']
-            unit = 'mm' if name == 'gripper' else 'deg'
-            for offset, value in zip(columns, (
-                'Grip' if name == 'gripper' else name,
-                f'{row["target"]:.3f}',
-                '--' if row['actual'] is None else f'{row["actual"]:.3f}',
-                signed(row['deviation']),
-                f'{row["tolerance"]:g} {unit}',
-                ROW_LABELS[result],
-            )):
-                text(value, x + offset, y, 0.43, color)
-        text('Joint angles in deg / Gripper stroke in mm', x + 12, 368, 0.37, muted)
+        x = 112 + 323 * i
+        age_label = 'no data' if age is None else f'{age} ms'
+        text(f'{side.title()}  {age_label}', x, 158, 0.88)
+        columns = (8, 108, 208)
+        for offset, label in zip(columns, ('Target', 'Actual', 'Delta')):
+            text(label, x + offset, 194, 0.73, muted)
+        for j, row in enumerate((*arm['joints'], arm['gripper'])):
+            y = 235 + 42 * j
+            error = row['state'] == 'outside_tolerance'
+            background = (230, 228, 255) if error else (255, 255, 255) if j % 2 else (244, 241, 235)
+            cv2.rectangle(image, (x, y - 29), (x + 307, y + 9), background, -1)
+            actual = '--' if row['actual'] is None else f'{row["actual"]:.2f}'
+            for offset, value in zip(columns, (f'{row["target"]:.2f}', actual, signed(row['deviation']))):
+                text(value, x + offset, y, 0.82, red if error else ink)
+    for j, row in enumerate((*left['joints'], left['gripper'])):
+        text('Grip' if row['name'] == 'gripper' else row['name'], 18, 235 + 42 * j)
+    text(f'Tolerance: {left["joints"][0]["tolerance"]:g} deg / {left["gripper"]["tolerance"]:g} mm'
+         '    Red: outside tolerance', 18, 537, 0.64, muted)
+    text(f'Profile: {status["profile"]}', 18, 561, 0.53, muted, 1)
 
-    ok, encoded = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    ok, encoded = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, 80])
     if not ok:
         raise RuntimeError('Could not encode the readiness dashboard')
     return encoded.tobytes()

@@ -1,12 +1,16 @@
 """Read-only PiPER follower feedback for a shared task start profile."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
+import os
+from pathlib import Path
 import re
 import struct
+import tempfile
 import threading
 import time
+from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 
@@ -17,6 +21,9 @@ ARM_STATUS = 0x2A1
 JOINT_PAIRS = (0x2A5, 0x2A6, 0x2A7)
 GRIPPER = 0x2A8
 FEEDBACK_IDS = (ARM_STATUS, *JOINT_PAIRS, GRIPPER)
+DASHBOARD_FPS = 20
+VERIFY = '核验当前是否到位'
+RECORD = '记录当前位置为起始姿态'
 
 
 def bounded(value, low, high, name):
@@ -196,7 +203,7 @@ class Readiness:
 
 
 class StartReadiness:
-    def __init__(self, config, namespace, ros2):
+    def __init__(self, config, namespace, ros2, data_dir=None):
         namespace = namespace.strip('/')
         base = f'/{namespace}/{NAME}'
         self.node_name = f'{NAME}_{namespace.split("/", 1)[0]}'
@@ -204,31 +211,51 @@ class StartReadiness:
                        {'topic': f'{base}/dashboard', 'format': 'image/jpeg'}]
         self.ros2 = ros2
         self.enabled = config.get('enabled') is True
+        self.pose_file = (Path(data_dir) / 'start-readiness-pose.json'
+                          if data_dir is not None and config.get('allow_pose_recording') is True else None)
         self.configuration_error = None
         self.monitor = None
         if self.enabled:
             try:
-                self.monitor = Readiness(Settings.from_config(config))
-            except ValueError as exc:
+                settings = Settings.from_config(config)
+                if self.pose_file is not None and self.pose_file.exists():
+                    settings = self._load_pose(config, settings)
+                self.monitor = Readiness(settings)
+            except (OSError, TypeError, ValueError) as exc:
                 self.configuration_error = str(exc)
         self.lifecycle_lock = threading.RLock()
         self.data_lock = threading.Lock()
         self.stopped = threading.Event()
         self.node = None
         self.workers = []
+        self.record_lock = threading.Lock()
+
+    def _load_pose(self, config, settings):
+        saved = json.loads(self.pose_file.read_text())
+        recorded = Settings.from_config({**config, **saved})
+        if any(recorded.arms[side].interface != settings.arms[side].interface for side in SIDES):
+            raise ValueError('Saved start pose belongs to a different follower CAN mapping')
+        return replace(settings, profile=recorded.profile, arms=recorded.arms)
 
     def get_tool(self):
-        schema = action_schema({
+        actions = {
+            VERIFY: ([], 'Check the current pose against the active start pose'),
             'info': ([], 'Read current monitor state and stream topics'),
             'start': ([], 'Start read-only follower feedback monitoring'),
             'stop': ([], 'Stop monitoring'),
-            'check': (['profile'], 'Check live dual-arm readiness for the named task profile'),
-        }, {'profile': {'type': 'string', 'title': 'Task start profile'}})
+        }
+        if self.pose_file is not None:
+            actions[RECORD] = ([], 'Record the current stationary pose as the reference. Does not move the arms.')
+        actions['check'] = (['profile'], 'Check live dual-arm readiness for the named task profile')
+        schema = action_schema(actions, {'profile': {'type': 'string', 'title': '任务配置编号'}})
+        schema['properties']['action'].update(
+            title='操作', oneOf=[{'const': action, 'title': '按配置编号核验（自动化）' if action == 'check' else action}
+                               for action in actions])
         definition = tool(NAME, 'sensor',
                           'Verify both PiPER followers and grippers against a shared capture '
                           'and inference start profile. View deviations and blockers in Monitor.',
                           schema, topic_out=self.topics)
-        definition['title'] = 'PiPER Dual-Arm Start Readiness'
+        definition['title'] = 'PiPER 双臂起始姿态核验'
         return definition
 
     def start(self):
@@ -249,7 +276,7 @@ class StartReadiness:
                 state = node.create_publisher(String, self.topics[0]['topic'], 10)
                 image = node.create_publisher(CompressedImage, self.topics[1]['topic'], 1)
                 node.create_timer(0.2, lambda: self._publish_state(node, state, String))
-                node.create_timer(0.5, lambda: self._publish_dashboard(node, image, CompressedImage))
+                node.create_timer(1 / DASHBOARD_FPS, lambda: self._publish_dashboard(node, image, CompressedImage))
                 self.ros2.executor_core.add_node(node)
             except Exception:
                 node.destroy_node()
@@ -342,11 +369,73 @@ class StartReadiness:
                 message.format, message.data = 'jpeg', image
                 publisher.publish(message)
 
+    def _record_feedback(self):
+        result = self.info()
+        if result['readiness'] == 'unavailable' or any(
+                item['code'] == 'controller_status' for item in result['blockers']):
+            raise ValueError('双臂反馈缺失、不同步或有故障，未记录位置。')
+        return {side: Target(arm['interface'], tuple(joint['actual'] for joint in arm['joints']),
+                             arm['gripper']['actual']) for side, arm in result['arms'].items()}
+
+    def record(self):
+        if self.pose_file is None:
+            raise ValueError('当前配置未启用记录位置。')
+        with self.record_lock:
+            with self.lifecycle_lock:
+                node = self.node
+                first = self._record_feedback()
+            deadline = time.monotonic() + 0.3
+            while True:
+                time.sleep(0.05)
+                latest = self._record_feedback()
+                for side, arm in latest.items():
+                    initial = first[side]
+                    if (any(abs(deviation(a, b)) > 0.2 for a, b in zip(arm.joints_deg, initial.joints_deg))
+                            or abs(deviation(arm.gripper_mm, initial.gripper_mm)) > 0.5):
+                        raise ValueError('请保持两台从臂和夹爪静止后再记录位置。')
+                if time.monotonic() >= deadline:
+                    break
+            with self.lifecycle_lock, self.data_lock:
+                if self.node is not node:
+                    raise ValueError('监控已重启，请重新记录位置。')
+                profile = f'pose-{uuid4().hex[:24]}'
+                saved = {'profile': profile, **{side: {'interface': arm.interface,
+                                                        'joints_deg': arm.joints_deg, 'gripper_mm': arm.gripper_mm}
+                                                 for side, arm in latest.items()}}
+                self._save_pose(saved)
+                self.monitor.settings = replace(self.monitor.settings, profile=profile, arms=latest)
+                self.monitor.stable_since = None
+            return {'status': '已记录当前位置为起始姿态', 'profile': profile}
+
+    def _save_pose(self, saved):
+        path = self.pose_file
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile('w', dir=path.parent, prefix='.start-readiness-', delete=False) as stream:
+                temporary = Path(stream.name)
+                json.dump(saved, stream, allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(path)
+        except OSError as exc:
+            raise ValueError('无法保存起始姿态，请检查工位存储。') from exc
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
     def dispatch(self, action, args):
         if action == 'start':
             return self.start()
         if action == 'stop':
             return self.stop()
+        if action == RECORD:
+            return self.record()
+        if action == VERIFY:
+            result = self.info()
+            messages = {'ready': '双臂已到达起始姿态', 'not_ready': '双臂尚未到位，请查看监控',
+                        'settling': '等待双臂反馈稳定', 'unavailable': '暂时无法核验，请查看监控'}
+            return {'status': messages[result['readiness']], 'ready': result['ready'],
+                    'blockers': result['blockers']}
         if action == 'check':
             profile = args.get('profile')
             if not isinstance(profile, str) or not profile:

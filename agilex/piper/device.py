@@ -236,4 +236,5 @@ def build_plugins(config, namespace, ros2):
     plugins = add_intent_monitor([UnifiedControlPlugin(config, namespace, ros2)], config, ros2, joints_card=True)
     plugins = add_camera_live(plugins, config, ros2, sensor_card=True)
     readiness = config.get('start_readiness')
-    return [*plugins, StartReadiness(readiness if isinstance(readiness, dict) else {}, namespace, ros2)]
+    return [*plugins, StartReadiness(readiness if isinstance(readiness, dict) else {}, namespace, ros2,
+                                    config.get('data_dir', '/opt/phanthy-motus/data/piper'))]

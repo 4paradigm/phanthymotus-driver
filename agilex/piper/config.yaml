@@ -49,6 +49,8 @@ ros:
 
 start_readiness:
   enabled: false
+  # When enabled, the Card can save the stationary pose locally with a new profile ID.
+  allow_pose_recording: false
   profile: aloha-start-v1
   # Bind each physical follower and use its signed SDK gripper stroke (mm) as the task target.
   left: {interface: null, joints_deg: [0, 0, 0, 0, 0, 0], gripper_mm: null}

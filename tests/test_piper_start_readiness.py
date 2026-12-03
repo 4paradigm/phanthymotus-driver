@@ -11,8 +11,10 @@ from agilex.piper.start_readiness import (
     GRIPPER,
     JOINT_PAIRS,
     Readiness,
+    RECORD,
     Settings,
     StartReadiness,
+    VERIFY,
     decode_feedback,
 )
 from agilex.piper.start_readiness_dashboard import render_dashboard
@@ -180,5 +182,36 @@ def test_monitor_jpeg_retains_two_tables_on_partial_feedback(config):
     feed(monitor, 10, 'left', width=12.0)
     result = monitor.snapshot(10.01)
     jpeg = render_dashboard(result)
-    assert cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR).shape == (390, 900, 3)
+    assert cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR).shape == (575, 760, 3)
     assert json.loads(json.dumps(result, allow_nan=False))['arms']['right']['gripper']['actual'] is None
+
+
+def test_operator_records_pose_without_reusing_automation_profile(config, tmp_path, monkeypatch):
+    config['allow_pose_recording'] = True
+    plugin = StartReadiness(config, 'test', None, tmp_path)
+    assert plugin.get_tool()['inputSchema']['x-action-params'][VERIFY]['params'] == []
+    plugin.node = object()
+    clock = [10.0]
+    movement = [0]
+    monkeypatch.setattr('agilex.piper.start_readiness.time.monotonic', lambda: clock[0])
+
+    def sample(seconds):
+        clock[0] += seconds
+        feed_both(plugin.monitor, clock[0], joints=[3 + movement[0], 0, 0, 0, 0, 0])
+
+    sample(0)
+    monkeypatch.setattr('agilex.piper.start_readiness.time.sleep', sample)
+    assert not plugin.dispatch(VERIFY, {})['ready']
+    recorded = plugin.dispatch(RECORD, {})
+    assert recorded['profile'] != config['profile']
+    assert plugin.dispatch('check', {'profile': config['profile']})['blockers'][-1]['code'] == 'profile_mismatch'
+    reloaded = StartReadiness(config, 'test', None, tmp_path)
+    assert reloaded.monitor.settings.profile == recorded['profile']
+    assert reloaded.monitor.settings.arms['right'].joints_deg[0] == 3
+    movement[0] = 1
+    with pytest.raises(ValueError, match='静止'):
+        plugin.dispatch(RECORD, {})
+    assert plugin.monitor.settings.profile == recorded['profile']
+    clock[0] += 1
+    with pytest.raises(ValueError, match='反馈'):
+        plugin.dispatch(RECORD, {})
