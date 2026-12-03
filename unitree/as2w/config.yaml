@@ -74,7 +74,7 @@ plugins:
   # 并确认权重已预下载）；识别到红/黄/绿状态变化后经 traffic_light/audio 发布提醒
   # 语音（画布连到 speaker）并在 traffic_light/event 发布事件（画布连到监控/Agent）。
   traffic_light:
-    enabled: false
+    enabled: true
     # YOLOv8n 官方 COCO 权重（检测 traffic light 类别）。首次运行自动下载，离线
     # 机器人请预先下载后填绝对路径。
     model_path: yolov8n.pt
