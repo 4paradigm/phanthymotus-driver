@@ -18,40 +18,45 @@ def hand(monkeypatch):
     from pnp_gripper import install_gripper_goto
 
     class Hand:
-        def __init__(self, maximum):
+        def __init__(self, **fields):
+            self.__dict__.update(fields)
             self.grpc_connection = Mock()
-            self.grpc_connection.GetState.return_value = SimpleNamespace(max_width=maximum)
+            self.grpc_connection.GetState.side_effect = AssertionError("Follow must use metadata, not GetState")
 
     def command(**fields):
         return SimpleNamespace(timestamp=Mock(), **fields)
 
-    install_gripper_goto(Hand, SimpleNamespace(Empty=lambda: "get-state", GripperCommand=command))
+    install_gripper_goto(Hand, SimpleNamespace(GripperCommand=command))
     return Hand
 
 
 def test_first_frame_and_exact_hysteresis_use_fixed_rpc_parameters(hand):
-    gripper = hand(.08)
+    gripper = hand(metadata=SimpleNamespace(max_width=.08))
     rpc = gripper.grpc_connection
     # Widths are in metres; .052 means 35% closed, .068 means 15%.
     for width, expected_calls in ((.08, 1), (.0521, 1), (.052, 2), (.047, 2),
                                   (.0679, 2), (.068, 3), (.0681, 3), (.052, 4)):
-        gripper.goto(width, speed=.03, force=50, blocking=False)
+        gripper.goto(width, speed=.03, force=50, blocking=False, epsilon_inner=.001, epsilon_outer=.002)
         assert rpc.Goto.call_count == expected_calls, (width, expected_calls)
-    rpc.GetState.assert_called_once_with("get-state", timeout=2.)
+    rpc.GetState.assert_not_called()
     for call, grasp in zip(rpc.Goto.call_args_list, (False, True, False, True)):
         command, = call.args
         assert call.kwargs == {"timeout": 2.}
         command.timestamp.GetCurrentTime.assert_called_once_with()
         assert (command.width, command.speed, command.force, command.grasp) == (
             0. if grasp else .08, .1, 30., grasp)
-        if grasp:
-            assert (command.epsilon_inner, command.epsilon_outer) == (.08, .08)
+        assert (command.epsilon_inner, command.epsilon_outer) == ((.08, .08) if grasp else (0., 0.))
 
 
-@pytest.mark.parametrize(("measured", "calibrated"), [(.076, .076), (.09, .08), (0, .08),
-                                                     (-.01, .08), (float("nan"), .08)])
-def test_finite_widths_clamp_to_calibration_and_invalid_widths_do_not_probe(hand, measured, calibrated):
-    gripper = hand(measured)
+@pytest.mark.parametrize(("metadata_fields", "calibrated"), [
+    pytest.param({}, .08, id="metadata-missing"),
+    pytest.param({"metadata": SimpleNamespace()}, .08, id="max-width-missing"),
+    *(pytest.param({"metadata": SimpleNamespace(max_width=maximum)}, expected, id=str(maximum))
+      for maximum, expected in [(.076, .076), (.09, .08), (0, .08), (-.01, .08),
+                                 (float("nan"), .08), (float("inf"), .08), ("invalid", .08)]),
+])
+def test_finite_widths_clamp_to_metadata_and_invalid_widths_do_not_send(hand, metadata_fields, calibrated):
+    gripper = hand(**metadata_fields)
     rpc = gripper.grpc_connection
     for bad in (float("nan"), float("inf"), float("-inf"), None, "not a width"):
         gripper.goto(bad, .1, 30.)
@@ -59,15 +64,14 @@ def test_finite_widths_clamp_to_calibration_and_invalid_widths_do_not_probe(hand
     rpc.Goto.assert_not_called()
     gripper.goto(1., .1, 30.)
     gripper.goto(-1., .1, 30.)
-    rpc.GetState.assert_called_once_with("get-state", timeout=2.)
+    rpc.GetState.assert_not_called()
     assert [(c.args[0].width, c.args[0].grasp) for c in rpc.Goto.call_args_list] == [
         (calibrated, False), (0., True)]
 
 
-def test_goto_failure_does_not_latch_unsent_state_and_calibration_timeout_falls_back(hand):
-    gripper = hand(.076)
+def test_goto_failure_does_not_latch_unsent_state(hand):
+    gripper = hand(metadata=SimpleNamespace(max_width=.076))
     rpc = gripper.grpc_connection
-    rpc.GetState.side_effect = TimeoutError("calibration unavailable")
     rpc.Goto.side_effect = [TimeoutError("hand command timeout"), "sent", "released"]
     with pytest.raises(TimeoutError, match="hand command timeout"):
         gripper.goto(.02, .1, 30.)
@@ -75,8 +79,8 @@ def test_goto_failure_does_not_latch_unsent_state_and_calibration_timeout_falls_
     assert gripper.goto(.02, .1, 30.) is None
     assert gripper.goto(.08, .1, 30.) == "released"
     assert [(c.args[0].width, c.args[0].grasp) for c in rpc.Goto.call_args_list] == [
-        (0., True), (0., True), (.08, False)]
-    rpc.GetState.assert_called_once_with("get-state", timeout=2.)
+        (0., True), (0., True), (.076, False)]
+    rpc.GetState.assert_not_called()
 
 
 def test_pnp_packaging_ships_and_compiles_replacement_without_rewriting_vendor_binary():

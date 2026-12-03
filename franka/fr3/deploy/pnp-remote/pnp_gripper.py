@@ -16,25 +16,20 @@ def install_gripper_goto(gripper_class=None, pb=None):
     if pb is None:
         import polymetis_pb2 as pb
 
-    def goto(self, width, speed, force, blocking=True):
+    def goto(self, width, speed, force, blocking=True, **kwargs):
         try:
             width = float(width)
         except (TypeError, ValueError, OverflowError):
             return None
         if not math.isfinite(width):
             return None
-        backend = self.grpc_connection
-        if not hasattr(self, "_fr3_follow_open_width"):
-            maximum = HAND_OPEN
-            try:
-                measured = float(backend.GetState(pb.Empty(), timeout=2.).max_width)
-                if math.isfinite(measured) and measured > 0:
-                    maximum = min(HAND_OPEN, measured)
-            except Exception:
-                # Older servers may not report max_width; probe just once per instance.
-                pass
-            self._fr3_follow_open_width = maximum
-        maximum = self._fr3_follow_open_width
+        maximum = HAND_OPEN
+        try:
+            measured = float(getattr(getattr(self, "metadata", None), "max_width", None))
+        except (TypeError, ValueError, OverflowError):
+            measured = 0.
+        if math.isfinite(measured) and measured > 0.:
+            maximum = min(HAND_OPEN, measured)
         width = min(maximum, max(0., width))
         sent = getattr(self, "_fr3_follow_grasp", None)
         # Use equivalent width cutoffs to avoid subtraction noise at the boundaries.
@@ -46,7 +41,7 @@ def install_gripper_goto(gripper_class=None, pb=None):
                                     epsilon_inner=EPSILON_INNER if grasp else 0.,
                                     epsilon_outer=EPSILON_OUTER if grasp else 0.)
         command.timestamp.GetCurrentTime()
-        result = backend.Goto(command, timeout=2.)
+        result = self.grpc_connection.Goto(command, timeout=2.)
         self._fr3_follow_grasp = grasp
         return result
 
