@@ -76,7 +76,8 @@ plugins:
     # Completion reported via ACP.
   loco:
     enabled: true
-    # axis_x 前后、axis_y 左右（m/s）。有平移时 yaw_z 为度/秒，duration ∈ (0,60] 秒。原地时 yaw_z 为相对转角（度），
+    # vx 前后（±1 m/s）、vy 左右（±0.3 m/s），实际速度范围受当次固件限速约束。
+    # 有平移时 vyaw 为角速度（±45°/s），duration ∈ (0,60] 秒。纯转向时 vyaw 为相对转角（±180°），
     # 由腿部里程计确认到位、停稳后回报 ACP。速度帧使用 SAFE / NAVIGATION / 20 Hz。
   arm_control:
     enabled: true

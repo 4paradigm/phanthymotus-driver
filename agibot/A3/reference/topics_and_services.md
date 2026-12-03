@@ -29,13 +29,17 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 ## Wired into this driver
 
 In existing A3 canvases and skills, change the `loco` action from `walk`
-to `move`. The canvas uses body-frame inputs `axis_x` (forward positive)
-and `axis_y` (left positive) in m/s. With either translation input nonzero,
-`yaw_z` is a yaw rate in degrees/s and duration is required. With both set
-to zero, a nonzero `yaw_z` requests a relative turn of up to ±180° (positive
+to `move`. The canvas uses body-frame velocities `vx` (positive forward,
+−1 to +1 m/s) and `vy` (positive left, −0.3 to +0.3 m/s). Each move also
+applies the current firmware limits. With either translation input nonzero,
+`vyaw` is a yaw rate (±45°/s) and duration is required. With both set
+to zero, a nonzero `vyaw` requests a relative turn of up to ±180° (positive
 left). The driver accepts `duration` from existing canvases and applies a 60 s
-timeout to the turn. Saved calls using `axis_z` for yaw or the earlier
-`forward`, `lateral` and `angular` inputs continue to work.
+timeout to the turn. Saved calls can use `axis_x` or `forward` for `vx`,
+`axis_y` or `lateral` for `vy`, and `yaw_z`, `axis_z` or `angular` for
+`vyaw`. When multiple names for the same axis are supplied, their numeric
+values must agree. Using any current name selects `vx`, `vy` and `vyaw`
+for the axis fields in the reply.
 
 During a yaw-only turn the driver commands zero forward and lateral velocity.
 Once angular demand reaches zero, fresh leg odometry must show a heading
@@ -106,7 +110,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 
 | Topic | Message | Driver tool | Notes |
 |---|---|---|---|
-| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. Translation accepts forward −0.3..0.6 m/s, lateral ±0.3 m/s and angular ±45 deg/s, further bounded by firmware. Lateral input is encoded as a signed fraction. Yaw-only turns regulate the angular channel from heading error and keep both translation channels at zero. |
+| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. Translation accepts `vx` ±1 m/s, `vy` ±0.3 m/s and `vyaw` ±45 deg/s, further bounded by firmware. Lateral input is encoded as a signed fraction. Yaw-only turns regulate the angular channel from heading error and keep both translation channels at zero. |
 | `/legged_odometry_node/legged_odometry` | nav_msgs/Odometry | `loco.move` pure lateral moves and yaw-only turns | Pure lateral moves verify signed displacement after braking. Turns track relative yaw across the ±180° boundary and use heading and yaw-rate feedback for completion. |
 | `/motion/control/move_waist` | RosMsgWrapper (pb `MoveWaist`) | `waist_control` | waist_pitch/waist_yaw rad, waist_height m |
 | `/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction` | RosMsgWrapper (pb `HFAEmoction`) | `face_play` | e_path/e_id/repeat/priority(440)/is_stop |
