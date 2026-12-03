@@ -49,6 +49,7 @@ import re
 import threading
 import time
 
+from common.control import ControlSink, SCHEMA, parse_descriptor
 from common.vendor_runtime import action_schema, tool
 from can_client import validate_position_vector
 from hand_device import (
@@ -304,6 +305,33 @@ def target_from_flexions(flexions, open_pose, fist_pose, *, gamma=1.0,
     return target
 
 
+def build_descriptor(config: dict) -> dict:
+    """Declare the 20-value raw L20 position space to the shared sink."""
+    max_step = int(config.get("max_step", 10))
+    max_hz = float(config.get("max_hz", 25))
+    return {
+        "control_interface": SCHEMA,
+        "mode": "joint_position",
+        "dof": 20,
+        "joint_names": [f"l20_{i:02d}" for i in range(20)],
+        "units": {"position": "raw_u8", "time": "s"},
+        "limits": {
+            "lower": [0.0] * 20,
+            "upper": [255.0] * 20,
+            "max_delta_per_step": [float(max_step)] * 20,
+        },
+        "frame": "hand_base_link",
+        "rate": {
+            "max_hz": max_hz,
+            "expected_hz": max_hz,
+            "watchdog_ms": int(config.get("watchdog_ms", 1000)),
+            "max_obs_age_ms": int(config.get("max_obs_age_ms", 500)),
+        },
+        "force_torque": None,
+        "urdf_ref": "model",
+    }
+
+
 # ── plugin ───────────────────────────────────────────────────────────────────
 
 class ServoPlugin:
@@ -402,6 +430,8 @@ class ServoPlugin:
             )
         if not self._calibration:
             raise ValueError("servo needs left/right open_pose and fist_pose")
+        self._descriptor_raw = build_descriptor(self.config)
+        self._descriptor = parse_descriptor(self._descriptor_raw)
         self._retargeter = None
         self._trajectory = None
         mapping_mode = self.config.get("mapping_mode", "legacy")
@@ -551,16 +581,64 @@ class ServoPlugin:
             ctrl.get().set_speeds([speed] * 5)
             ctrl.get().set_currents([self.torque] * 5)
 
+    def _apply_values(self, instance_id: str, values) -> None:
+        with self._lock:
+            stream = self._streams.get(instance_id)
+        if stream is None:
+            return
+        if stream.get("starved"):
+            self._energize(instance_id)
+            stream["starved"] = False
+            with self._lock:
+                self._last_error = ""
+        with self.hand._bus_lock:
+            ctrl = self._controllers.get(instance_id)
+            if ctrl is None:
+                raise RuntimeError("controller missing")
+            client = ctrl.get()
+            current = client.get_positions_vector()
+            if len(current) != 20:
+                raise RuntimeError(f"device returned {len(current)} positions")
+            command = self._staged_command(stream, current, list(values), time.monotonic())
+            client.set_joint_positions(command)
+            if "pending_trajectory" in stream:
+                stream["trajectory"] = stream.pop("pending_trajectory")
+        stream["can_timeouts"] = 0
+
+    def _submit(self, instance_id: str, stream: dict, target, obs_ms: int,
+                stamp_ms: int | None = None) -> bool:
+        sink = stream.get("sink")
+        if sink is None:
+            return False
+        seq = stream.get("seq", 0) + 1
+        # Advance before admission: the sink records a sequence during
+        # arbitration, even when the subsequent apply raises and retries.
+        stream["seq"] = seq
+        now_ms = int(time.time() * 1000)
+        message = {
+            "schema": SCHEMA, "mode": "joint_position", "dof": 20,
+            "seq": seq, "stamp_ms": now_ms if stamp_ms is None else int(stamp_ms),
+            "obs_stamp_ms": int(obs_ms), "ttl_ms": self.max_obs_age_ms,
+            "source": f"servo:{instance_id}",
+            "values": [float(v) for v in target],
+        }
+        outcome = sink.submit(message)
+        if outcome.applied:
+            return True
+        self._reject(f"{outcome.verdict.value}: {outcome.reason}")
+        return False
+
     def _stop_stream(self, instance_id: str) -> bool:
         with self._lock:
             stream = self._streams.pop(instance_id, None)
         if stream is None:
             return False
-        self._release(instance_id)
-        stream_owner = (id(self), instance_id)
-        ctrl = self._controllers.get(instance_id)
-        if ctrl is not None:
-            release_motion(ctrl, stream_owner)
+        with stream.setdefault("command_lock", threading.RLock()):
+            self._release(instance_id)
+            stream_owner = (id(self), instance_id)
+            ctrl = self._controllers.get(instance_id)
+            if ctrl is not None:
+                release_motion(ctrl, stream_owner)
         self._close_node(instance_id)
         return True
 
@@ -696,6 +774,7 @@ class ServoPlugin:
                 "drive_yaw": self.drive_yaw,
                 "thumb_yaw_enabled": self.thumb_yaw_enabled,
                 "mapping_mode": self.config.get("mapping_mode", "legacy"),
+                "control_interface": self._descriptor_raw,
                 "mapping": dict(stream.get("mapping", {})),
                 "handedness_fallback": bool(stream.get("handedness_fallback")),
                 "can_timeouts": int(stream.get("can_timeouts", 0)),
@@ -773,7 +852,13 @@ class ServoPlugin:
                     "paused": True, "starved": False,
                     "last_data_monotonic": time.monotonic(),
                     "last_command_monotonic": 0.0, "last_command_ms": 0,
-                    "commands": 0,
+                    "commands": 0, "seq": 0,
+                    "command_lock": threading.RLock(),
+                    "sink": ControlSink(
+                        self._descriptor,
+                        lambda values, gripper, i=instance_id: self._apply_values(i, values),
+                        on_watchdog=lambda i=instance_id: self._release(i),
+                        on_abort=lambda i=instance_id: self._stop_stream(i)),
                 }
                 self._last_error = ""
                 self._rejects.clear()
@@ -1121,27 +1206,11 @@ class ServoPlugin:
                     continue
 
             try:
-                if stream.get("starved"):
-                    self._energize(instance_id)
-                    stream["starved"] = False
-                    with self._lock:
-                        self._last_error = ""
-                with self.hand._bus_lock:
-                    ctrl = self._controllers.get(instance_id)
-                    if ctrl is None:
-                        self._reject("controller missing")
+                with stream["command_lock"]:
+                    if self._streams.get(instance_id) is not stream:
                         continue
-                    client = ctrl.get()
-                    current = client.get_positions_vector()
-                    if len(current) != 20:
-                        self._reject(f"device returned {len(current)} positions")
-                        continue
-                    command = self._staged_command(stream, current, target, now)
-                    client.set_joint_positions(command)
-                    if "pending_trajectory" in stream:
-                        stream["trajectory"] = stream.pop("pending_trajectory")
-                    wrote = True
-                stream["can_timeouts"] = 0
+                    wrote = self._submit(instance_id, stream, target,
+                                         int(sample["obs_ms"])) or wrote
             except TimeoutError as error:
                 # One missed feedback frame is normal on this bus. Hold the
                 # previous command and skip this tick instead of ending the
@@ -1225,17 +1294,23 @@ class ServoPlugin:
             if ctrl is None:
                 continue
             try:
-                with self.hand._bus_lock:
-                    client = ctrl.get()
-                    current = client.get_positions_vector()
-                    if len(current) != 20:
+                with stream.setdefault("command_lock", threading.RLock()):
+                    if self._streams.get(instance_id) is not stream:
                         continue
-                    client.set_joint_positions(
-                        self._staged_command(stream, current, target, now))
-                    if "pending_trajectory" in stream:
-                        stream["trajectory"] = stream.pop("pending_trajectory")
-                stream["last_command_monotonic"] = now
-                stream["can_timeouts"] = 0
+                    sink = stream.get("sink")
+                    if sink is not None:
+                        outcome = sink.tick()
+                        if outcome is not None:
+                            self._reject(f"{outcome.verdict.value}: {outcome.reason}")
+                        applied = self._submit(
+                            instance_id, stream, target,
+                            int(stream.get("last_obs_ms", int(time.time() * 1000))),
+                            stamp_ms=int(time.time() * 1000))
+                    else:
+                        self._apply_values(instance_id, target)
+                        applied = True
+                    if applied:
+                        stream["last_command_monotonic"] = now
             except TimeoutError as error:
                 # Timer writes must share the same failure budget as incoming
                 # pose writes; a broken bus cannot retry forever here.

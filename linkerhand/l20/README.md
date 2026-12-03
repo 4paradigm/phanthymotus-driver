@@ -23,7 +23,7 @@
 - 四指固定竖直，不做侧摆；手背视角丢失指尖时用 MCP 弯曲比例补全，四指 MCP 同时弯曲时补全握拳。
 - 点赞时拇指按 `thumb_up_gesture` 外翻；同侧手才驱动同侧机械手，默认不做跨手回退。
 
-`mapping_mode: kinematic` 为当前模式；`calibrated` 保留原投影/手势锚点路径，`legacy` 保留旧弯曲量路径。离线回归覆盖耦合求解、限位、镜像、滤波、死区、握拳补全和 CAN 失败恢复，但不代表真实接触点或深度精度已标定。
+`mapping_mode: kinematic` 为当前模式；`calibrated` 保留原投影/手势锚点路径，`legacy` 保留旧弯曲量路径。映射后的 20 维原始位置会先转换为 `motus.control/1` 的 `joint_position` 命令，经共享 `common.control.ControlSink` 检查新鲜度、序号、步长、硬限位与看门狗后才写入电机；`info.control_interface` 返回同一 descriptor（`force_torque: null`）。离线回归覆盖耦合求解、限位、镜像、滤波、死区、握拳补全、CAN 失败恢复和停止/回调竞争，但不代表真实接触点或深度精度已标定。
 
 `hand_grasp` 使用指尖触觉阵列峰值停止进给，不进行恒压调节，也不判断物体是否抓稳。当前触觉读数没有力值标定关系，原始值不能直接换算为牛顿。
 

@@ -396,6 +396,38 @@ def test_timeout_in_one_instance_does_not_stop_the_other():
     assert healthy.get().writes
 
 
+def test_stop_blocks_an_inflight_callback_and_it_cannot_write_after_stop():
+    plugin = make_plugin()
+    start(plugin)
+    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    stream = plugin._streams["card1"]
+    lock = stream["command_lock"]
+    lock.acquire()
+    before = len(plugin.hand.client.writes)
+    errors = []
+
+    def callback():
+        try:
+            plugin.accept(pose_payload(curled=True), "card1")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=callback)
+    thread.start()
+    time.sleep(.05)
+    stopper = threading.Thread(
+        target=lambda: plugin.dispatch("stop", {"instance_id": "card1"}))
+    stopper.start()
+    time.sleep(.05)
+    lock.release()
+    thread.join(2)
+    stopper.join(2)
+    assert not thread.is_alive() and not stopper.is_alive()
+    assert not errors
+    assert "card1" not in plugin._streams
+    assert len(plugin.hand.client.writes) == before
+
+
 def test_each_subscription_accepts_only_its_own_instance():
     plugin = make_plugin()
     plugin._subscribe = lambda *_args, **_kwargs: None
@@ -551,7 +583,7 @@ def test_watchdog_releases_and_fresh_data_recovers():
     assert plugin.hand.client.currents[-1] == [0] * 5
     stream["last_command_monotonic"] = 0.0
     # Different pose, otherwise the per-finger deadband correctly ignores it.
-    assert plugin.accept(pose_payload(curled=False)) is True
+    assert plugin.accept(pose_payload(curled=False)) is True, plugin._rejects[-5:]
     assert stream["starved"] is False
 
 
