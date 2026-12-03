@@ -32,8 +32,9 @@ Safety gates mirror the Lite card:
   fighting it.
 * One person (and one hand of that person) must be unambiguous. With more,
   configure ``person_id``; otherwise the sample is rejected.
-* No fresh sample for ``watchdog_ms`` releases torque. Fresh data re-energizes
-  automatically without a second confirmation, matching the Lite card.
+* No fresh sample for ``watchdog_ms`` releases torque and pauses the stream.
+  Fresh pose data does **not** re-energize: an explicit ``resume`` with
+  ``confirm_motion: true`` is required after an operator has approached the hand.
 * Every command is clamped to ``max_step`` raw units per joint.
 
 Opposing the thumb is limited to pitch and tip by default. L20's yaw and
