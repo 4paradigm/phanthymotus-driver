@@ -124,7 +124,7 @@ class Bundle:
         from slam_mapping import SlamMappingPlugin
         p = cfg.get("plugins", {})
         self.plugins = []
-        if dds_ready and p.get("state", {}).get("enabled", True): self.plugins.append(StatePlugin(p.get("state", {}), namespace, executor, battery_power_config=p.get("battery_power")))
+        if dds_ready and p.get("state", {}).get("enabled", True): self.plugins.append(StatePlugin(p.get("state", {}), namespace, executor))
         loco = None
         loco_servo = None
         special_motion = None

@@ -249,35 +249,6 @@ shared IMU, joint, or battery subscription. `active` is an observation for
 future operator-takeover logic; this driver does not turn it into a motion
 command.
 
-`battery` retains its MCP tool, `data/json` topic `/<namespace>/state/battery`,
-and original SOC, current (mA), cycle and temperature fields. With state and
-`plugins.battery_power.enabled` enabled, monitoring follows the original shared
-state node lifecycle. Stopping that node stops battery collection. Recreating it
-resets energy and the observation window, and runtime estimation warms up again.
-The same JSON adds voltage V, BMS SOH %, discharge power W, average power
-`average_power_w_<window>s` (default `average_power_w_180s`), actual valid
-`average_power_duration_s`, discharged Wh, remaining runtime minutes,
-freshness/status, and the source receive timestamp. The configured window fixes
-the average-power field name; it is not a separate Topic field. Consumers of the
-former Topic fields must adapt; MCP diagnostics retain `average_power_w`.
-Refresh or remount existing Dashboard cards after upgrading or changing the window
-to remove field labels retained from earlier messages.
-Each BMS callback integrates once using monotonic receive times; cached legacy
-and power values share a frame. Expiry invalidates power without inventing samples.
-Trapezoidal, time-weighted statistics use a 180 s window, require 180 valid seconds
-and 90% coverage for runtime, and reset after charging, invalid/stale data or gaps.
-Energy covers the current state-node instance. Runtime = capacity Wh × SOC / 100 / mean W
-× 60; default capacity is 648 Wh (15000 mAh), with no SOH scaling. This is the
-nominal capacity [specified by Unitree](https://www.unitree.com/As2-W/),
-not measured usable capacity. Null capacity
-turns runtime off. Invalid calculation configuration disables only the extension.
-Power errors explicitly invalidate the extension fields while legacy Battery remains
-available. If reset also fails, the extension stays invalid until node recreation.
-MCP info reads cached diagnostics.
-Voltage uses `bmsvoltage[0]` in pack mV, cross-checked against the observed
-12-cell layout; negative current indicates discharge. Recent demand cannot
-guarantee future runtime.
-
 For a no-hardware check, run `python3 test_driver.py` in `as2w`. In a built
 container, verify the media tools with `ffmpeg -version` and
 `ffprobe -version`. On an AS2W host, inspect the shared inputs and outputs with
