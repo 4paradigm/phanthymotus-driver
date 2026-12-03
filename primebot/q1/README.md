@@ -46,6 +46,15 @@ The image builds the `aimdk_msgs` package of the official PrimeBot SDK v1.1.8.0 
 [PrimeBot developer site](https://dev.primebot.com/download) and checked against its SHA-256.
 Build argument `Q1_SDK_URL` points to a mirror of the same ZIP.
 
+The Dockerfile pins the ARM64 team `ros-base` image. Its package database already
+contains curl (SDK download), colcon and rosidl generators (interface build),
+nav_msgs and sensor_msgs (SDK message dependencies), PyYAML (driver config), and
+the Fast DDS RMW (transport). Both stages use this base with zero additional apt
+packages. A custom `ROS_BASE_IMAGE` must provide the same build and runtime tools.
+The runtime copies the colcon install tree, including the Python messages, ROS type
+support libraries and the vendor Fast DDS profile. SDK sources, build logs, headers
+and CMake exports stay out of the runtime image.
+
 To check the raw BMS message on a host connected to the Q1 with the vendor workspace sourced:
 
 ```bash
