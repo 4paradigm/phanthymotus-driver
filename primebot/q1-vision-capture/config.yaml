@@ -7,4 +7,7 @@ ros:
 
 vision_capture:
   rtsp_url: "rtsp://127.0.0.1:2554/live_head_monocular_centra"
+  # Match the driver bind mount when changing this directory.
+  output_dir: "/opt/phanthy-motus/data/images"
+  # channel_output_dir: "/work/resource/images"
   default_video_seconds: 5

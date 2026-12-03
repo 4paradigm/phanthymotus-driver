@@ -6,7 +6,7 @@ import os
 import re
 import ssl
 import subprocess
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock, Thread
@@ -16,6 +16,16 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
+
+
+BEIJING_TIME = timezone(timedelta(hours=8), name="UTC+08:00")
+MEDIA_ROOT = Path("/opt/phanthy-motus/data")
+CHANNEL_ROOT = Path("/work/resource")
+
+
+def media_timestamp() -> str:
+    """Generate a Beijing-time media timestamp independently of the container timezone."""
+    return f"{datetime.now(BEIJING_TIME):%Y%m%d_%H%M%S_%f}"
 
 def capture_image(rtsp_url: str, output_path: Path) -> None:
     """Read one video frame over RTSP/TCP and save it as a JPEG."""
@@ -148,7 +158,12 @@ class VisionCaptureCard:
     def __init__(self, config: dict) -> None:
         self.rtsp_url = config["rtsp_url"]
         self.default_video_seconds = config.get("default_video_seconds", 5)
-        self.output_dir = Path("/opt/phanthy-motus/data/q1-vision-capture")
+        self.output_dir = Path(config.get("output_dir", MEDIA_ROOT / "images"))
+        channel_dir = os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR") or config.get("channel_output_dir")
+        self.channel_dir = (
+            Path(channel_dir) if channel_dir
+            else CHANNEL_ROOT / self.output_dir.relative_to(MEDIA_ROOT)
+        )
         self.enabled = False
         self.recording_lock = Lock()
         self.recording = None
@@ -195,7 +210,7 @@ class VisionCaptureCard:
         ) or image_name.lower().endswith((".jpg", ".jpeg")):
             return {"error": "image_name 必须是 1–100 字符的文件名，不含图片扩展名"}
 
-        path = self.output_dir / f"{image_name}_{datetime.now():%Y%m%d_%H%M%S_%f}.jpg"
+        path = self.output_dir / f"{image_name}_{media_timestamp()}.jpg"
         try:
             self.output_dir.mkdir(parents=True, exist_ok=True)
             with TemporaryDirectory(dir=self.output_dir) as temp_dir:
@@ -208,6 +223,7 @@ class VisionCaptureCard:
                 "state": "captured",
                 "filename": path.name,
                 "path": str(path),
+                "channel_reply_path": str(self.channel_dir / path.name),
                 "mime": "image/jpeg",
                 "size": path.stat().st_size,
             }
@@ -263,7 +279,7 @@ class VisionCaptureCard:
         ):
             return {"error": "video_name 必须是 1–100 字符的文件名，不含 .mp4"}
 
-        path = self.output_dir / f"{video_name}_{datetime.now():%Y%m%d_%H%M%S_%f}.mp4"
+        path = self.output_dir / f"{video_name}_{media_timestamp()}.mp4"
         try:
             self.output_dir.mkdir(parents=True, exist_ok=True)
             with TemporaryDirectory(dir=self.output_dir) as temp_dir:
@@ -282,6 +298,7 @@ class VisionCaptureCard:
             "state": "recorded",
             "filename": path.name,
             "path": str(path),
+            "channel_reply_path": str(self.channel_dir / path.name),
             "mime": "video/mp4",
             "size": size,
             "duration": duration,
@@ -297,7 +314,7 @@ class VisionCaptureCard:
         ):
             return {"error": "video_name 必须是 1–100 字符的文件名，不含 .mp4"}
 
-        filename = f"{video_name}_{datetime.now():%Y%m%d_%H%M%S_%f}.mp4"
+        filename = f"{video_name}_{media_timestamp()}.mp4"
         with self.recording_lock:
             if not self.enabled:
                 return {"error": "vision_capture is stopped"}
@@ -336,6 +353,7 @@ class VisionCaptureCard:
                     "state": "recorded",
                     "filename": path.name,
                     "path": str(path),
+                    "channel_reply_path": str(self.channel_dir / path.name),
                     "mime": "video/mp4",
                     "size": size,
                 }

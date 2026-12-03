@@ -3,7 +3,7 @@ primebot-q1-vision-capture:
   container_name: embodied-primebot-q1-vision-capture
   network_mode: host
   volumes:
-    - /opt/phanthy-motus/data/q1-vision-capture:/opt/phanthy-motus/data/q1-vision-capture
+    - /opt/phanthy-motus/data/images:/opt/phanthy-motus/data/images
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
   environment:
     FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
