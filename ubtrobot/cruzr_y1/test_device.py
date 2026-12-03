@@ -59,6 +59,7 @@ class CardContractTests(unittest.TestCase):
     def test_driver_manifest_matches_enabled_cards(self):
         root = Path(__file__).parent
         config = yaml.safe_load((root / "config.yaml").read_text())
+        config["worker"]["backend"] = "rosa_rpc"
         manifest = yaml.safe_load((root / "driver.yaml").read_text())
         # build.sh parses this list with awk, so valid YAML alone is insufficient.
         build_script = (root.parents[1] / "build.sh").read_text()
@@ -151,13 +152,13 @@ class CardContractTests(unittest.TestCase):
 
     def test_worker_client_rejects_non_loopback_urls(self):
         with self.assertRaises(ValueError):
-            WorkerClient("http://192.168.1.4:15741")
+            WorkerClient("http://192.168.1.4:18748")
 
     def test_worker_client_checks_response_id_and_errors(self):
-        client = WorkerClient("http://127.0.0.1:15741", transport=lambda *_: {
+        client = WorkerClient("http://127.0.0.1:18748", transport=lambda *_: {
             "id": 1, "result": {"accepted": True}})
         self.assertEqual({"accepted": True}, client.call("chassis.stop"))
-        bad = WorkerClient("http://127.0.0.1:15741", transport=lambda *_: {
+        bad = WorkerClient("http://127.0.0.1:18748", transport=lambda *_: {
             "id": 4, "result": {}})
         with self.assertRaises(WorkerError):
             bad.call("chassis.stop")
@@ -172,7 +173,7 @@ class CardContractTests(unittest.TestCase):
                 self.assertTrue(release_first.wait(timeout=1))
             return {"id": payload["id"], "result": {"method": payload["method"]}}
 
-        client = WorkerClient("http://127.0.0.1:15741", transport=transport)
+        client = WorkerClient("http://127.0.0.1:18748", transport=transport)
         with ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(client.call, "first")
             self.assertTrue(first_waiting.wait(timeout=1))

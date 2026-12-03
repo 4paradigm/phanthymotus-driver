@@ -468,7 +468,8 @@ def make_handler(backend: RosaBackend, runner: AsyncRunner):
 
         def do_GET(self):
             if self.path == "/health":
-                self._send(200, {"state": "ready", "backend": "rosa", "api_version": "cruzry1"})
+                self._send(200, backend.health() if hasattr(backend, "health") else
+                           {"state": "ready", "backend": "rosa", "api_version": "cruzry1"})
             else:
                 self._send(404, {"error": "not_found"})
 
@@ -501,7 +502,7 @@ def main():
     import rosa
 
     host = os.environ.get("CRUZR_Y1_WORKER_HOST", "127.0.0.1")
-    port = int(os.environ.get("CRUZR_Y1_WORKER_PORT", "15741"))
+    port = int(os.environ.get("CRUZR_Y1_WORKER_PORT", "18748"))
     if host not in ("127.0.0.1", "::1", "localhost"):
         raise RuntimeError("worker_must_bind_loopback_only")
     rosa.init()

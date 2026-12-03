@@ -1,8 +1,7 @@
-"""Cruzr Y1 Agent Core cards backed by the board-side ROSA worker.
+"""Cruzr Y1 cards backed by an isolated read-only ROS reader or a ROSA worker.
 
-The worker is the only component that imports ``cruzry1``. This keeps the
-container's public interface testable without the vendor SDK and prevents this
-driver from guessing robot-side ROS topic names.
+Only the optional SDK worker imports vendor modules. Cards use the same local
+RPC boundary in both modes; external ROS exposes only supported sensor cards.
 """
 
 from __future__ import annotations
@@ -78,6 +77,11 @@ class WorkerClient:
         result = response.get("result")
         if not isinstance(result, dict):
             raise WorkerError("worker_protocol_error: result must be an object")
+        if result.get("source_state") in ("loading", "stale"):
+            # Missing telemetry is normal during discovery/link loss. Keep it out
+            # of the worker's unthrottled RPC-error access log while refusing to
+            # publish it as a fresh measurement.
+            raise WorkerError(f"robot_source_{result['source_state']}: {result.get('source', 'unknown')}")
         return result
 
 
@@ -950,12 +954,22 @@ class LidarSensorPlugin:
 def build_plugins(config: dict, _namespace: str, _ros2):
     worker_config = config.get("worker", {})
     worker = WorkerClient(
-        os.environ.get("CRUZR_Y1_WORKER_URL", worker_config.get("url", "http://127.0.0.1:15741")),
+        os.environ.get("CRUZR_Y1_WORKER_URL", worker_config.get("url", "http://127.0.0.1:18748")),
         float(worker_config.get("timeout_s", 5.0)),
     )
     from cards import (ModelPlugin, MotionGate, TimedLocoPlugin, LocoStatePlugin,
                        ChassisStatePlugin, BuiltinSkillPlugin)
     plugins = config.get("plugins", {})
+    backend = os.environ.get("CRUZR_Y1_BACKEND", worker_config.get("backend", "external_ros"))
+    if backend not in ("external_ros", "rosa_rpc"):
+        raise ValueError("unknown Cruzr Y1 backend")
+    if backend == "external_ros":
+        # Do not advertise unsupported control or poll unavailable SDK-only sensors.
+        supported = {"imu", "laser_scan", "loco_state", "model"}
+        plugins = {name: {**settings, "enabled": settings.get("enabled", False) and name in supported}
+                   for name, settings in plugins.items()}
+        for name in ("loco", "arm", "light"):
+            plugins[name] = {"enabled": False}
     result = []
     model = ModelPlugin(plugins.get("model", {}))
     gate = MotionGate()

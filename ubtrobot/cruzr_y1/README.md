@@ -1,8 +1,75 @@
 # Cruzr Y1 驱动
 
-通过板端官方 ROSA Python SDK worker 接入硬件，容器复用 `common.vendor_runtime` 暴露 MCP，并仅在 loopback DDS domain 42 发布 Agent Core 数据。worker 默认监听 `127.0.0.1:15741`，容器使用 host 网络。使用标准 RPC 接口，不猜测机器人内部 ROS topic。
+框架与驱动容器部署在外挂 Jetson，容器复用 `common.vendor_runtime` 暴露 MCP，仅在 loopback DDS domain 42 发布 Agent Core 数据。默认 `external_ros` 模式在独立子进程中接收机器人原生 ROS 数据，不依赖 ROSA Python SDK；`rosa_rpc` 模式保留完整 SDK 卡片及 ACP 控制路径。两种模式共用 loopback RPC，默认端口 **18748**，避开框架 ModelHub 的 15741 及 Kuavo 驱动的 15749。
 
-## 卡片与功能边界
+## 外挂 Jetson（默认模式）
+
+接线：Jetson `eno1` → 机器人有线网络；导航板 `192.168.1.4`。Jetson 另用 Wi-Fi/另一网口上网，机器人网口不设置默认网关，不修改机器人原有网络或服务。配置一个未占用的 `192.168.1.x/24` 地址；本次读取的机器人 FastDDS 配置将 `192.168.1.254` 列为发现 peer，建议在确认未占用后优先使用该地址。不要占用导航板 `.4`、运控 `.112`、Android `.111`。
+
+在 Jetson 上先确认接口名、链路、地址及路由：
+
+```sh
+ip -br link
+ip -4 addr show dev eno1
+ip route get 192.168.1.4
+ping -c 3 192.168.1.4
+```
+
+通过 Jetson 的网络管理工具持久设置地址；驱动不自动更改主机网络。无需挂载 SSH 私钥，也无需在机器人安装 Docker 或本驱动。部署原有 `deploy/service.yml` 即可，默认网络参数如下（可通过 Compose 环境覆盖）：
+
+```sh
+CRUZR_Y1_BACKEND=external_ros
+CRUZR_Y1_ROBOT_INTERFACE=eno1
+CRUZR_Y1_ROBOT_IP=192.168.1.4
+CRUZR_Y1_ROBOT_DOMAIN=23
+```
+
+驱动启动独立 reader 进程，基于 `eno1` 实际 IPv4 生成专用 FastDDS UDP 配置，单独加入 domain 23。读取 BEST_EFFORT、有限队列的 `/odom`、`/imu`、`/scan`；父进程保持原有 loopback domain 42 和共享 DDS profile。reader 异常退出每 5 秒重试，驱动退出时回收子进程。源地址必须与机器人处于同一 /24 子网，禁止使用 domain 42 接入机器人网络。无需 privileged 容器、SSH、ROS discovery server 或额外 Python 依赖。
+
+默认只注册 `loco_state`、`imu`、`laser_scan`、`model` 四张卡；其中 `model` 仍需提供真实 URDF。其他卡不会被作为已接通能力注册，避免持续轮询不存在的 SDK。manifest 保留完整 SDK 模式的卡片定义。数据缓存每路只保留最新一份，默认超过 1 秒未更新即报 stale；尚未收到则报 loading，不生成零值、假急停状态或控制命令。loading/stale 以正常 RPC 数据状态传输并由卡片客户端拒绝作为新样本，避免断线期间高频轮询产生大量访问错误日志；真正的 RPC 错误仍逐次记录。`/health` 展示后端、实际收到的源及数据年龄；ready 表示三路数据均新鲜，不代表具备运动控制能力。
+
+```sh
+curl -fsS http://127.0.0.1:18748/health
+```
+
+2026-12-03 对导航板的只读检查确认：固件 `0.10.0+build.78`，原生 `ros-adapter.service` 启用 domain 23，配置中打开 IMU、odom、ToF 等桥接；二进制包含 `/odom`、`/imu`、`/scan` 标准消息接口。本实现只使用上述三个确认的标准 topic；后续已在运控板原厂 ROS 容器通过单播探测收到三路数据（10 秒内 odom 496 条、IMU 2023 条、scan 152 条）；Jetson 端仍待接入验证。没有根据二进制方法名猜测控制协议。
+
+导航板系统 Python 3.11 与 `/opt/python3.12` 均未找到可导入的 `rosa` / `cruzry1`。后续运控板检查在原厂容器中找到 `rosa_py 2.0.0`，但缺少本 worker 所需的 `RobotAppContext` / `rosa.hardware`；还找到多套模型候选，尚未确认哪套与当前 Y1 实机一致。详见 [两板检查记录](BOARD_INSPECTION.md)。相机、关节、电池/急停/底盘状态、导航及运动控制仍需官方 SDK 与实际服务发现；只把私钥放入 Jetson 并不能自动提供这些能力。
+
+## 上板验证
+
+启动驱动容器后，先检查 `http://127.0.0.1:18748/health`：应显示 `backend=external_ros_readonly`、三路 `sources_age_s` 均小于 1 秒、`state=ready`，并明确 `control_available=false`。然后在框架检查 `loco_state`、`imu`、`laser_scan` 三张卡的数据。默认模型卡没有提供 URDF 时返回 unavailable，这是当前已知限制。
+
+镜像内提供只读烟测脚本，可独立验证机器人→RPC→卡片→本机 DDS 全链路；使用临时 RPC 18749 和独立测试 namespace，不发出运动指令、不向框架注册新驱动：
+
+```sh
+docker exec embodied-ubtrobot-cruzr-y1 bash -lc \
+  'source /opt/ros/humble/setup.bash && python3 /work/smoke_external.py --interface eno1 --check-core'
+```
+
+成功会输出 `result=PASS`，`core.received` 三项均大于零，随后回收临时 reader。更换网口名时同时修改部署参数和命令中的 `--interface`。错误中出现 `robot_source_loading/stale` 时，先检查网口地址、链路、导航板 `ros-adapter.service` 和 domain 23；不要把框架的 domain 42/profile 改成机器人网络配置。
+
+本次在运控板原厂 ROS Humble 容器上运行了同一份 reader、WorkerClient 和卡片代码，验证三路消息都能转发到 loopback domain 42。仍未在尚未接入的外挂 Jetson 上构建、运行完整镜像，因此 JetPack/基础镜像兼容性与该板的网卡配置需在现场确认。
+
+## 可选：SDK worker 与 SSH 转发
+
+拿到与固件匹配的官方 SDK 后，可在 Jetson 上验证 SDK 跨板发现能力并本地运行 worker，或将 worker 放在已具备 SDK 的机器人板上。后者使用 SSH 只转发 loopback 端口，禁止将无认证的 HTTP worker 绑定到机器人 LAN。`deploy/worker/install.sh` 仍用于该可选路径，不是默认部署的前置步骤。
+
+私钥留在 Jetson 主机 `~/.ssh/3rbadm_id`，权限 600。先通过可信来源核对机器人 SSH 指纹并写入主机 known_hosts。单独启动隧道（默认连接机器人有线地址）：
+
+```sh
+chmod 600 ~/.ssh/3rbadm_id
+ssh -NT -i ~/.ssh/3rbadm_id -o BatchMode=yes -o IdentitiesOnly=yes \
+  -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+  -L 127.0.0.1:18748:127.0.0.1:18748 3rbadm@192.168.1.4
+```
+
+可选 `deploy/cruzr-y1-tunnel.service` 是 Jetson 的 systemd **用户服务**模板；确认账户、地址、私钥、known_hosts 和远端 worker 均正确后再安装。容器继续使用 host 网络，无需访问私钥。随后将 Compose 环境设为 `CRUZR_Y1_BACKEND=rosa_rpc` 并重新创建驱动容器。该模式不启动只读 reader，恢复下表全部已配置卡片；SDK/远端不可用会明确报错，不能以卡片存在作为实机能力已验证的证据。隧道只承载 JSON RPC，相机带宽/延迟需实测；也可在 Jetson 本地运行经过验证的 SDK worker 避免相机走 SSH。
+
+旧 worker 使用 15741 时需同步迁移到 18748（远端 `/etc/default/cruzr-y1-rosa-worker` 设置 `CRUZR_Y1_WORKER_PORT=18748` 并重启）。不要在本机同时启动只读 reader 和隧道/SDK worker 占用同一端口。
+
+## SDK 模式卡片与功能边界
 
 | 卡片 | 类型与能力 | 对齐方式 |
 |---|---|---|
@@ -39,7 +106,7 @@
 - 本地速度动作与导航、定位共用底盘所有权；未知结果时保留占用。独立物理急停始终由操作员掌握。工作流记录会保留在机器人仓库，便于排查；不会删除操作员的工作流。
 - `list` 查询真实技能目录及其 schema。运动操作要求 `confirm_motion: true`。lift 的单位及上下限未由公开 schema 明确，必须先配置下述已验证值，未配置时拒绝发出运动请求。
 
-## 部署与配置
+## SDK worker 部署与配置（可选）
 
 worker 使用**板端厂商已经提供的官方 SDK Python 环境**；安装器不下载 SDK、不执行 `uv sync`，也不创建或更新虚拟环境。先通过厂商支持的方式准备并验证 SDK，保留对应固件、SDK 版本/制品和解释器环境；导入检查通过不代表硬件兼容性已验证。
 

@@ -1,0 +1,177 @@
+"""Read-only robot DDS reader. Runs in a separate process from domain 42."""
+from __future__ import annotations
+
+import ipaddress
+import math
+import os
+import socket
+import struct
+import threading
+import time
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+
+def network_settings(environ=None, address_lookup=None):
+    env = os.environ if environ is None else environ
+    interface = env.get('CRUZR_Y1_ROBOT_INTERFACE', 'eno1')
+    if not interface or len(interface.encode()) > 15 or not interface.replace('_', '').replace('-', '').replace('.', '').isalnum():
+        raise ValueError('invalid_robot_interface')
+    if address_lookup is None:
+        def address_lookup(name):
+            import fcntl
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                return socket.inet_ntoa(fcntl.ioctl(sock.fileno(), 0x8915,
+                    struct.pack('256s', name.encode()))[20:24])
+    local = ipaddress.IPv4Address(address_lookup(interface))
+    peer = ipaddress.IPv4Address(env.get('CRUZR_Y1_ROBOT_IP', '192.168.1.4'))
+    network = ipaddress.IPv4Network(f'{peer}/24', strict=False)
+    if (local not in network or local == peer or local in (network.network_address, network.broadcast_address)
+            or local.is_loopback or peer.is_loopback or peer.is_multicast):
+        raise ValueError('robot_interface_requires_distinct_same_subnet_ipv4')
+    domain = int(env.get('CRUZR_Y1_ROBOT_DOMAIN', '23'))
+    if not 0 <= domain <= 232 or domain == 42:
+        raise ValueError('robot_domain_must_be_valid_and_isolated_from_42')
+    return str(local), str(peer), domain
+
+
+def dds_profile(local, peer):
+    local, peer = escape(str(ipaddress.IPv4Address(local))), escape(str(ipaddress.IPv4Address(peer)))
+    return f'''<?xml version="1.0" encoding="UTF-8"?>
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <transport_descriptors><transport_descriptor><transport_id>robot_wired</transport_id>
+    <type>UDPv4</type><interfaceWhiteList><address>{local}</address></interfaceWhiteList>
+  </transport_descriptor></transport_descriptors>
+  <participant profile_name="cruzr_external" is_default_profile="true"><rtps>
+    <userTransports><transport_id>robot_wired</transport_id></userTransports>
+    <useBuiltinTransports>false</useBuiltinTransports><builtin>
+      <metatrafficUnicastLocatorList><locator><udpv4><address>{local}</address></udpv4></locator></metatrafficUnicastLocatorList>
+      <initialPeersList><locator><udpv4><address>{peer}</address></udpv4></locator></initialPeersList>
+    </builtin>
+    <defaultUnicastLocatorList><locator><udpv4><address>{local}</address></udpv4></locator></defaultUnicastLocatorList>
+  </rtps></participant>
+</profiles>'''
+
+
+def message_dict(value):
+    """ROS messages and array.array -> JSON values, without importing ROS here."""
+    if hasattr(value, 'get_fields_and_field_types'):
+        return {name: message_dict(getattr(value, name)) for name in value.get_fields_and_field_types()}
+    if isinstance(value, (str, int, bool)) or value is None:
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {name: message_dict(item) for name, item in value.items()}
+    return [message_dict(item) for item in value]
+
+
+class SnapshotBackend:
+    METHODS = {'chassis.odometry': 'odom', 'imu.latest': 'imu', 'lidar.latest': 'scan'}
+
+    def __init__(self, max_age_s=1.0, clock=time.monotonic):
+        self.max_age_s = float(max_age_s)
+        if not math.isfinite(self.max_age_s) or self.max_age_s <= 0:
+            raise ValueError('max_age_s_must_be_positive')
+        self.clock, self.lock, self.samples, self.sequence = clock, threading.Lock(), {}, 0
+
+    def receive(self, source, message):
+        data = message_dict(message)
+        with self.lock:
+            self.sequence += 1
+            self.samples[source] = (self.clock(), self.sequence, data)
+
+    def health(self):
+        with self.lock:
+            ages = {name: max(0, self.clock() - item[0]) for name, item in self.samples.items()}
+        return {'state': 'ready' if all(name in ages and ages[name] <= self.max_age_s
+                                      for name in ('odom', 'imu', 'scan')) else 'loading',
+                'backend': 'external_ros_readonly', 'control_available': False,
+                'sources_age_s': ages, 'max_age_s': self.max_age_s,
+                'capabilities': list(self.METHODS)}
+
+    async def dispatch(self, method, params):
+        # These calls control only the local subscription consumer, never the robot.
+        if method in ('lidar.start', 'lidar.stop'):
+            return {'state': 'running' if method.endswith('start') else 'idle', 'read_only': True}
+        source = self.METHODS.get(method)
+        if source is None:
+            raise RuntimeError('sdk_required: external ROS backend supports only odometry, IMU and laser scan; '
+                               'configure rosa_rpc with an official SDK worker for this capability')
+        with self.lock:
+            sample = self.samples.get(source)
+        if sample is None:
+            return {'source_state': 'loading', 'source': source}
+        received, sequence, data = sample
+        if self.clock() - received > self.max_age_s:
+            return {'source_state': 'stale', 'source': source, 'age_s': self.clock() - received}
+        if source == 'odom':
+            # Receipt sequence works even for firmware which publishes a zero stamp.
+            return {**data, 'timestamp': sequence, 'source_header': data.get('header'),
+                    'source': 'ros-adapter'}
+        if source == 'imu':
+            return {'measurement': data}
+        return {'scan': {**data, 'frame_id': data.get('header', {}).get('frame_id', '')}}
+
+
+def main():
+    from common import logsafe
+    logsafe.install()
+    # Set the transport before importing rclpy. This process never joins core DDS.
+    local, peer, domain = network_settings()
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='cruzr-dds-') as directory:
+        profile = Path(directory) / 'robot.xml'
+        profile.write_text(dds_profile(local, peer))
+        os.environ['ROS_DOMAIN_ID'] = str(domain)
+        os.environ['RMW_IMPLEMENTATION'] = 'rmw_fastrtps_cpp'
+        os.environ['FASTRTPS_DEFAULT_PROFILES_FILE'] = str(profile)
+        os.environ['FASTDDS_DEFAULT_PROFILES_FILE'] = str(profile)
+        os.environ.pop('ROS_LOCALHOST_ONLY', None)
+        os.environ.pop('FASTDDS_BUILTIN_TRANSPORTS', None)
+        import rclpy
+        from rclpy.qos import qos_profile_sensor_data
+        from rclpy.executors import ExternalShutdownException
+        from nav_msgs.msg import Odometry
+        from sensor_msgs.msg import Imu, LaserScan
+        # The existing worker module supplies bounded, sampled RPC logging.
+        import sys
+        import importlib.util
+        worker_root = Path(__file__).parent / 'deploy/worker'
+        if not (worker_root / 'main.py').is_file():
+            worker_root = Path('/deploy/worker')  # Docker's existing worker bundle
+        sys.path.insert(0, str(worker_root))
+        spec = importlib.util.spec_from_file_location('cruzr_rpc_worker', worker_root / 'main.py')
+        rpc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rpc)
+        AsyncRunner, make_handler = rpc.AsyncRunner, rpc.make_handler
+        from http.server import ThreadingHTTPServer
+        backend = SnapshotBackend(float(os.environ.get('CRUZR_Y1_SOURCE_MAX_AGE_S', '1.0')))
+        port = int(os.environ.get('CRUZR_Y1_WORKER_PORT', '18748'))
+        rclpy.init()
+        node = rclpy.create_node('cruzr_y1_external_reader')
+        subscriptions = []
+        for source, message_type, topic in (('odom', Odometry, '/odom'), ('imu', Imu, '/imu'),
+                                            ('scan', LaserScan, '/scan')):
+            subscriptions.append(node.create_subscription(message_type, topic,
+                lambda msg, source=source: backend.receive(source, msg), qos_profile_sensor_data))
+        runner = AsyncRunner()
+        server = ThreadingHTTPServer(('127.0.0.1', port), make_handler(backend, runner))
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        print(f'[external-ros] {local} -> {peer} domain={domain}; read-only RPC 127.0.0.1:{port}', flush=True)
+        try:
+            rclpy.spin(node)
+        except (KeyboardInterrupt, ExternalShutdownException):
+            pass
+        finally:
+            server.shutdown()
+            server.server_close()
+            runner.close()
+            node.destroy_node()
+            rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

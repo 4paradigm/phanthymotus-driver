@@ -1,0 +1,13 @@
+# Optional systemd USER unit on Jetson, only after a real board SDK worker exists.
+# Copy to ~/.config/systemd/user/; verify the robot's host key separately first.
+[Unit]
+Description=Cruzr Y1 loopback ROSA worker SSH tunnel
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ssh -NT -i %h/.ssh/3rbadm_id -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -L 127.0.0.1:18748:127.0.0.1:18748 3rbadm@192.168.1.4
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

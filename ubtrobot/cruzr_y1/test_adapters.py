@@ -288,7 +288,9 @@ class ReferenceContractTests(unittest.TestCase):
         import yaml
         from device import build_plugins
         root = Path(__file__).parent
-        cards = [p.get_tool() for p in build_plugins(yaml.safe_load((root/'config.yaml').read_text()), 'test', None)]
+        config = yaml.safe_load((root/'config.yaml').read_text())
+        config['worker']['backend'] = 'rosa_rpc'
+        cards = [p.get_tool() for p in build_plugins(config, 'test', None)]
         names = [c['name'] for c in cards]
         self.assertEqual(len(names), len(set(names)))
         self.assertNotIn('camera_head_depth', names)

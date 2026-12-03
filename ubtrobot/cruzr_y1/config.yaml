@@ -5,8 +5,14 @@ ros:
   robot_domain_id: 42
   core_domain_id: 42
   robot_interface: lo
+external_ros:
+  interface: eno1
+  robot_ip: 192.168.1.4
+  domain_id: 23
+  max_age_s: 1.0
 worker:
-  url: http://127.0.0.1:15741
+  backend: external_ros
+  url: http://127.0.0.1:18748
   timeout_s: 50.0
 plugins:
   loco:
