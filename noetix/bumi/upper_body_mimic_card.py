@@ -360,8 +360,11 @@ def _probe_low_level(timeout_s: float = 10.0) -> tuple[bool, str]:
         "import sys;"
         f"sys.path.insert(0, {_SDK_PATH!r});"
         "from lowcontrol_py import LowController;"
-        "LowController.instance().init();"
-        "print('OK')"
+        # init() returns a bool: a False means the controller did not come up
+        # even though no exception was raised. Never report OK in that case or
+        # `start` would drive an uninitialised controller at 50 Hz.
+        "ok = LowController.instance().init();"
+        "print('OK' if ok is not False else 'INIT_RETURNED_FALSE')"
     )
     try:
         result = subprocess.run(
@@ -1024,9 +1027,14 @@ class UpperBodyMimicPlugin:
             return why
         try:
             ctrl = LowController.instance()
-            ctrl.init()
+            initialized = ctrl.init()
         except Exception as exc:  # noqa: BLE001
             return f"LowController.init() failed: {exc}"
+        # init() reports failure by returning False as well as by raising.
+        # Storing a controller that said "no" would start the 50 Hz loop
+        # against an uninitialised SDK — the same as ignoring a probe failure.
+        if initialized is False:
+            return "LowController.init() returned False; controller not ready"
         self._low_ctrl = ctrl
         self._motor_cmd_cls = MotorCmd
         return None

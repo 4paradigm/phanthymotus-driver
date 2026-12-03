@@ -1521,3 +1521,66 @@ def test_a_worker_error_at_startup_is_not_overwritten_by_running(monkeypatch):
     info = plugin.dispatch("info", {})
     assert info["state"] == "error", "a safety stop was overwritten by running"
     plugin.dispatch("stop", {})
+
+
+def test_low_controller_init_returning_false_refuses_to_arm(monkeypatch):
+    """`init()` reports failure by returning False, not only by raising.
+
+    Review High: both the subprocess probe and the real init discarded the
+    boolean result. A controller that returned False was stored and then
+    driven at 50 Hz. Storing must not happen on a False result.
+    """
+    card = _load_card_module(monkeypatch)
+
+    class _Controller:
+        initialized = False
+
+        @classmethod
+        def instance(cls):
+            return cls()
+
+        def init(self):
+            return False
+
+        def set_joint(self, _commands):
+            raise AssertionError("must never command an uninitialised controller")
+
+    monkeypatch.setattr(card, "_load_low_level",
+                        lambda: (_Controller, _FakeMotorCmd))
+    monkeypatch.setattr(card, "_probe_low_level", lambda *_a, **_k: (True, ""))
+    plugin = card.UpperBodyMimicPlugin(
+        {"dds_contention_verified": True}, "bumi",
+        types.SimpleNamespace(add_node=lambda *_: None),
+        high_ctrl=_FakeHighCtrl())
+
+    error = plugin._ensure_low_level()
+    assert error is not None
+    assert "init() returned False" in error
+    assert plugin._low_ctrl is None
+
+
+def test_low_controller_init_returning_true_is_accepted(monkeypatch):
+    """A successful boolean init still stores the controller."""
+    card = _load_card_module(monkeypatch)
+
+    class _Controller:
+        @classmethod
+        def instance(cls):
+            return cls()
+
+        def init(self):
+            return True
+
+        def set_joint(self, _commands):
+            pass
+
+    monkeypatch.setattr(card, "_load_low_level",
+                        lambda: (_Controller, _FakeMotorCmd))
+    monkeypatch.setattr(card, "_probe_low_level", lambda *_a, **_k: (True, ""))
+    plugin = card.UpperBodyMimicPlugin(
+        {"dds_contention_verified": True}, "bumi",
+        types.SimpleNamespace(add_node=lambda *_: None),
+        high_ctrl=_FakeHighCtrl())
+
+    assert plugin._ensure_low_level() is None
+    assert plugin._low_ctrl is not None
