@@ -873,3 +873,38 @@ def test_servo_exposes_bound_side_instance_config():
     bs = props.get("bound_side")
     assert bs is not None and bs.get("scope") == "instance"
     assert set(bs.get("enum", [])) == {"left", "right"}
+
+
+def test_thumb_roll_leads_root_bend_toward_pinch():
+    """L20-style pinch order: roll/sway turn toward the index before root bends.
+
+    With the lead curve, at a half curl the roll/sway are closer to their
+    opposition endpoints (relative to their own travel) than the root is to
+    its fist endpoint. Endpoints and all four fingers stay unchanged.
+    """
+    import visual_follow as vf
+    half = {n: 0.5 for n in vf.FLEXION_JOINTS}
+    common = dict(thumb_root_fist=0, thumb_override=0.5,
+                  thumb_travel=1.0, thumb_sway_travel=1.0,
+                  thumb_roll_travel=1.0)
+    linear = vf.target_from_flexions(half, OPEN, FIST, **common,
+                                     thumb_roll_lead=0.0)
+    lead = vf.target_from_flexions(half, OPEN, FIST, **common,
+                                   thumb_roll_lead=0.5)
+    # More lead -> roll/sway pulled further toward opposition (lower numbers).
+    assert lead[9] < linear[9], (lead[9], linear[9])
+    assert lead[1] < linear[1], (lead[1], linear[1])
+    # Root bend is unchanged by the lead setting.
+    assert lead[0] == linear[0]
+    # Four fingers byte-identical.
+    for i in (2, 3, 4, 5, 6, 7, 8):
+        assert lead[i] == linear[i]
+    # Endpoints stay exact: weight=1 -> opposition for every lead setting.
+    full = {n: 1.0 for n in vf.FLEXION_JOINTS}
+    end_common = dict(common, thumb_override=1.0)
+    lim = vf.target_from_flexions(full, OPEN, FIST, **end_common,
+                                  thumb_roll_lead=0.5)
+    for lead_v in (0.0, 0.5, 1.0):
+        e = vf.target_from_flexions(full, OPEN, FIST, **end_common,
+                                    thumb_roll_lead=lead_v)
+        assert e[0] == lim[0] and e[1] == lim[1] and e[9] == lim[9]

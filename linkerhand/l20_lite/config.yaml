@@ -102,6 +102,9 @@ plugins:
     # OK 手势指尖重叠就调小 roll_travel（如 0.3）；够不到就调大（如 0.5）。
     thumb_sway_travel: 0.35
     thumb_roll_travel: 0.25
+    # 借鉴 L20 的 OK 捏合顺序：roll/sway 先于 root 到位（指腹先转向食指再捏合）。
+    # 0=旧的线性同步；0.5=sqrt 提前量（默认）；1=最大提前量。端点不变，四指不受影响。
+    thumb_roll_lead: 0.5
     # 拇指对掌判定阈值（按掌宽归一化的距离比，真机 mock 标定）：
     # 张开时最近指尖≈1.35/掌心≈2.06，握拳时≈0.12/0.57。
     thumb_from_landmarks: true

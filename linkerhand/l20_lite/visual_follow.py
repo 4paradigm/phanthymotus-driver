@@ -239,7 +239,8 @@ def target_from_flexions(flexions: dict, open_pose: list, fist_pose: list,
                          thumb_override: float | None = None,
                          thumb_travel: float = 1.0,
                          thumb_sway_travel: float | None = None,
-                         thumb_roll_travel: float | None = None) -> list:
+                         thumb_roll_travel: float | None = None,
+                         thumb_roll_lead: float = 0.5) -> list:
     """Map five 0..1 curls onto a full raw 10-joint target.
 
     Interpolating between the operator-calibrated poses keeps this card from
@@ -311,10 +312,21 @@ def target_from_flexions(flexions: dict, open_pose: list, fist_pose: list,
     # it after the first step and the gear would move once then stop.
     sway_end = open_pose[1] + sway_travel * (THUMB_OPPOSE_SWAY - open_pose[1])
     roll_end = open_pose[9] + roll_travel * (THUMB_OPPOSE_ROLL - open_pose[9])
+    # L20's OK/pinch sequence moves the thumb roll/sway into opposition BEFORE
+    # the root bends down to meet the index finger ("thumb makes way, four
+    # fingers arrive, thumb finishes"). On L20 Lite there is no discrete
+    # gesture switch — this is a continuous visual follow — so the same order
+    # is expressed as a lead curve: roll/sway advance ahead of the root curl
+    # (sqrt-like), letting the thumb pad turn toward the index before the
+    # root closes. Endpoints stay exact (0->open, 1->oppose), so calibration
+    # and travel limits are unchanged. `thumb_roll_lead` in 0..1 blends from
+    # the old linear coupling (0) to the full lead curve (1).
+    lead = max(0.0, min(1.0, float(thumb_roll_lead)))
+    oppose_weight = (1.0 - lead) * thumb_weight + lead * (thumb_weight ** 0.5)
     target[1] = max(0, min(255, round(
-        open_pose[1] + thumb_weight * (sway_end - open_pose[1]))))
+        open_pose[1] + oppose_weight * (sway_end - open_pose[1]))))
     target[9] = max(0, min(255, round(
-        open_pose[9] + thumb_weight * (roll_end - open_pose[9]))))
+        open_pose[9] + oppose_weight * (roll_end - open_pose[9]))))
     return target
 
 
@@ -414,6 +426,11 @@ class VisualFollowPlugin:
         # folding on top of it. None -> follow thumb_travel.
         self.thumb_sway_travel = config.get("thumb_sway_travel", None)
         self.thumb_roll_travel = config.get("thumb_roll_travel", None)
+        # How far roll/sway lead the root bend (L20-style "make way first").
+        # 0 = old linear coupling; 0.5 = sqrt lead; 1 = full lead.
+        self.thumb_roll_lead = float(config.get("thumb_roll_lead", 0.5))
+        if not 0.0 <= self.thumb_roll_lead <= 1.0:
+            raise ValueError("thumb_roll_lead must be in 0..1")
         for key, value in (("thumb_sway_travel", self.thumb_sway_travel),
                            ("thumb_roll_travel", self.thumb_roll_travel)):
             if value is not None and not 0.0 <= float(value) <= 1.0:
@@ -756,6 +773,7 @@ class VisualFollowPlugin:
                     "thumb_travel": self.thumb_travel,
                     "thumb_sway_travel": self.thumb_sway_travel,
                     "thumb_roll_travel": self.thumb_roll_travel,
+                    "thumb_roll_lead": self.thumb_roll_lead,
                     "angle_deadband_deg": self.angle_deadband_deg,
                     "speed_ratio": self.speed_ratio,
                     "flexion_gain": self.flexion_gain,
@@ -923,7 +941,8 @@ class VisualFollowPlugin:
                 thumb_override=thumb_override,
                 thumb_travel=self.thumb_travel,
                 thumb_sway_travel=self.thumb_sway_travel,
-                thumb_roll_travel=self.thumb_roll_travel)
+                thumb_roll_travel=self.thumb_roll_travel,
+                thumb_roll_lead=self.thumb_roll_lead)
         except ValueError as error:
             self._reject(str(error))
             return False
