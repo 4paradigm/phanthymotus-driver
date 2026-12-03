@@ -28,6 +28,8 @@ def _terminate(process):
 
 
 class SpeakerPlugin:
+    PREFIX = "speaker"
+
     def __init__(self, config, namespace, executor):
         self.device = config["device"]
         self.executor = executor
@@ -44,11 +46,18 @@ class SpeakerPlugin:
 
     def get_tool(self):
         schema = action_schema({"start": (["input_topic"], "启动音频流"),
-                                "stop": ([], "停止音频流"), "info": ([], "读取音频流状态")},
+                                "stop": ([], "停止音频流"), "info": (["input_topic"], "读取音频流状态")},
                                {"input_topic": {"type": "string", "description": "画布连接的 TTS 音频话题"}})
         schema["x-resource"] = "mouth"
-        return tool("speaker", "actuator", "Adam Pro 扬声器：播放连接的 TTS PCM 音频。", schema,
-                    topic_in=[{"format": FORMAT, "message_type": MESSAGE_TYPE}])
+        return tool(self.PREFIX, "actuator", "Adam Pro 扬声器：播放连接的 TTS PCM 音频。", schema,
+                    topic_in=self._topic_in())
+
+    @staticmethod
+    def _topic_in(topic=None):
+        endpoint = {"format": FORMAT, "message_type": MESSAGE_TYPE}
+        if topic:
+            endpoint["topic"] = topic
+        return [endpoint]
 
     def start(self):
         pass  # The canvas starts each audio card when connected.
@@ -107,7 +116,7 @@ class SpeakerPlugin:
             return {"state": "error", "error": "input_topic is required"}
         topic = topic.strip()
         if self.speaker and self.speaker[0] == topic and self.speaker[3].is_alive():
-            return {"state": "running", "input_topic": topic}
+            return {"state": "ready", "input_topic": topic, "topic_in": self._topic_in(topic)}
         self._stop_speaker()
         pcm_queue, stopped = queue.Queue(maxsize=128), threading.Event()
 
@@ -125,7 +134,7 @@ class SpeakerPlugin:
         self.utterances_played = 0
         self.speaker = (topic, subscription, stopped, worker)
         worker.start()
-        return {"state": "running", "input_topic": topic}
+        return {"state": "ready", "input_topic": topic, "topic_in": self._topic_in(topic)}
 
     def _stop_speaker(self):
         if self.speaker:
@@ -147,8 +156,11 @@ class SpeakerPlugin:
                 if action == "stop":
                     return self._stop_speaker()
                 if action == "info":
-                    return {"state": "running" if self.speaker and self.speaker[3].is_alive() else "idle",
-                            "input_topic": self.speaker[0] if self.speaker else None,
+                    configured_topic = args.get("input_topic")
+                    topic = configured_topic.strip() if isinstance(configured_topic, str) else ""
+                    topic = topic or (self.speaker[0] if self.speaker else None)
+                    return {"state": "ready" if self.speaker and self.speaker[3].is_alive() else "idle",
+                            "input_topic": topic, "topic_in": self._topic_in(topic),
                             "frames_played": self.speaker_frames, "utterances_played": self.utterances_played,
                             "error": self.speaker_error}
         except (OSError, ValueError) as exc:

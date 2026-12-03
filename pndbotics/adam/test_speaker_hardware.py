@@ -26,7 +26,7 @@ def main():
     thread.start()
     try:
         args = {"_tool_name": "speaker", "input_topic": "/adam_audio_smoke/tts"}
-        assert plugin.dispatch("start", args)["state"] == "running"
+        assert plugin.dispatch("start", args)["state"] == "ready"
         deadline = time.monotonic() + 5
         while tts.get_subscription_count() != 1 and time.monotonic() < deadline:
             time.sleep(0.05)
