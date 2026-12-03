@@ -211,6 +211,7 @@ class StartReadiness:
                        {'topic': f'{base}/dashboard', 'format': 'image/jpeg'}]
         self.ros2 = ros2
         self.enabled = config.get('enabled') is True
+        self.chinese_ui = config.get('ui_language') == 'zh'
         self.pose_file = (Path(data_dir) / 'start-readiness-pose.json'
                           if data_dir is not None and config.get('allow_pose_recording') is True else None)
         self.configuration_error = None
@@ -238,24 +239,25 @@ class StartReadiness:
         return replace(settings, profile=recorded.profile, arms=recorded.arms)
 
     def get_tool(self):
+        verify = VERIFY if self.chinese_ui else 'Verify start pose'
+        record = RECORD if self.chinese_ui else 'Record current pose'
         actions = {
-            VERIFY: ([], 'Check the current pose against the active start pose'),
+            verify: ([], 'Check the current pose against the active start pose'),
             'info': ([], 'Read current monitor state and stream topics'),
             'start': ([], 'Start read-only follower feedback monitoring'),
             'stop': ([], 'Stop monitoring'),
         }
         if self.pose_file is not None:
-            actions[RECORD] = ([], 'Record the current stationary pose as the reference. Does not move the arms.')
+            actions[record] = ([], 'Record the current stationary pose as the reference. Does not move the arms.')
         actions['check'] = (['profile'], 'Check live dual-arm readiness for the named task profile')
-        schema = action_schema(actions, {'profile': {'type': 'string', 'title': '任务配置编号'}})
-        schema['properties']['action'].update(
-            title='操作', oneOf=[{'const': action, 'title': '按配置编号核验（自动化）' if action == 'check' else action}
-                               for action in actions])
+        schema = action_schema(actions, {'profile': {'type': 'string',
+                                                     'title': '任务配置编号' if self.chinese_ui else 'Task start profile'}})
+        schema['properties']['action']['title'] = '操作' if self.chinese_ui else 'Action'
         definition = tool(NAME, 'sensor',
                           'Verify both PiPER followers and grippers against a shared capture '
                           'and inference start profile. View deviations and blockers in Monitor.',
                           schema, topic_out=self.topics)
-        definition['title'] = 'PiPER 双臂起始姿态核验'
+        definition['title'] = 'PiPER 双臂起始姿态核验' if self.chinese_ui else 'PiPER Dual-Arm Start Readiness'
         return definition
 
     def start(self):
@@ -428,9 +430,9 @@ class StartReadiness:
             return self.start()
         if action == 'stop':
             return self.stop()
-        if action == RECORD:
+        if action in (RECORD, 'Record current pose'):
             return self.record()
-        if action == VERIFY:
+        if action in (VERIFY, 'Verify start pose'):
             result = self.info()
             messages = {'ready': '双臂已到达起始姿态', 'not_ready': '双臂尚未到位，请查看监控',
                         'settling': '等待双臂反馈稳定', 'unavailable': '暂时无法核验，请查看监控'}

@@ -188,6 +188,7 @@ def test_monitor_jpeg_retains_two_tables_on_partial_feedback(config):
 
 def test_operator_records_pose_without_reusing_automation_profile(config, tmp_path, monkeypatch):
     config['allow_pose_recording'] = True
+    config['ui_language'] = 'zh'
     plugin = StartReadiness(config, 'test', None, tmp_path)
     assert plugin.get_tool()['inputSchema']['x-action-params'][VERIFY]['params'] == []
     plugin.node = object()
