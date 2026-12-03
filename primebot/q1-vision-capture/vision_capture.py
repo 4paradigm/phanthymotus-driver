@@ -1,0 +1,346 @@
+"""Capture photos and videos from the PrimeBot Q1 head camera."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import ssl
+import subprocess
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Lock, Thread
+from time import time
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+from uuid import uuid4
+
+from common.vendor_runtime import action_schema, tool
+
+def capture_image(rtsp_url: str, output_path: Path) -> None:
+    """Read one video frame over RTSP/TCP and save it as a JPEG."""
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-n",
+            "-rtsp_transport", "tcp",
+            "-i", rtsp_url,
+            "-map", "0:v:0",
+            "-frames:v", "1",
+            "-update", "1",
+            str(output_path),
+        ],
+        check=True,
+        timeout=15,
+        capture_output=True,
+        text=True,
+    )
+
+def record_video(rtsp_url: str, output_path: Path, duration: float) -> None:
+    """Save a timed recording from the Q1 RTSP stream as an MP4."""
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-n",
+            "-rtsp_transport", "tcp",
+            "-i", rtsp_url,
+            "-map", "0:v:0",
+            "-t", str(duration),
+            "-c:v", "copy",
+            "-movflags", "+faststart",
+            str(output_path),
+        ],
+        check=True,
+        timeout=duration + 15,
+        capture_output=True,
+        text=True,
+    )
+
+def start_video_process(rtsp_url: str, output_path: Path) -> subprocess.Popen:
+    """Start recording until the caller asks FFmpeg to stop."""
+    return subprocess.Popen(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-n",
+            "-rtsp_transport", "tcp",
+            "-i", rtsp_url,
+            "-map", "0:v:0",
+            "-c:v", "copy",
+            "-movflags", "+faststart",
+            str(output_path),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def stop_video_process(process: subprocess.Popen) -> None:
+    """Ask FFmpeg to finalize the MP4 and exit."""
+    try:
+        process.communicate(input=b"q\n", timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        raise RuntimeError("停止录像超时，MP4 未确认保存") from None
+
+    if process.returncode != 0:
+        raise RuntimeError(f"FFmpeg 录像失败，退出码：{process.returncode}")
+
+def notify_recording_complete(action_id: str, result: dict) -> None:
+    url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+    context = ssl.create_default_context()
+    if urlsplit(url).hostname in {"localhost", "127.0.0.1", "::1"}:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    payload = json.dumps({
+        "action_id": action_id,
+        "status": "completed" if result.get("state") == "recorded" else "error",
+        "result": result,
+        "tool": "vision_capture",
+        "ts": time(),
+    }).encode()
+    request = Request(
+        f"{url}/api/acp/complete", data=payload,
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    try:
+        with urlopen(request, timeout=5, context=context):
+            pass
+    except (OSError, ValueError) as exc:
+        print(f"[vision_capture] completion for {action_id} failed: {type(exc).__name__}", flush=True)
+
+
+class VisionCaptureCard:
+    def get_tool(self) -> dict:
+        definition = tool(
+            "vision_capture",
+            "actuator",
+            "拍摄 Q1 头部相机的照片或定时录制视频。",
+            action_schema(
+                {
+                    "capture_image": (["image_name"], "抓拍一张 JPEG"),
+                    "record_video": (["video_name", "duration"], "录制一段 MP4"),
+                    "start_recording": (["video_name"], "开始持续录像"),
+                    "stop_recording": ([], "停止录像并保存 MP4"),
+                    "info": ([], "查询拍照卡状态"),
+                    "start": ([], "启用拍照卡"),
+                    "stop": ([], "停用拍照卡"),
+                },
+                {
+                    "image_name": {"type": "string", "description": "照片文件名，不含 .jpg"},
+                    "video_name": {"type": "string", "description": "视频文件名，不含 .mp4"},
+                    "duration": {"type": "number", "description": "录像时长（秒），默认 5"},
+                },
+            ),
+        )
+        definition["inputSchema"]["x-completion"] = {"actions": ["record_video"], "timeout": 85}
+        return definition
+
+    def __init__(self, config: dict) -> None:
+        self.rtsp_url = config["rtsp_url"]
+        self.default_video_seconds = config.get("default_video_seconds", 5)
+        self.output_dir = Path("/opt/phanthy-motus/data/q1-vision-capture")
+        self.enabled = False
+        self.recording_lock = Lock()
+        self.recording = None
+        self.timed_action_id = None
+
+    def start(self) -> None:
+        with self.recording_lock:
+            self.enabled = True
+
+    def stop(self) -> dict:
+        with self.recording_lock:
+            self.enabled = False
+        return self._stop_recording()
+
+    def dispatch(self, action: str, args: dict) -> dict:
+        if action == "start":
+            self.start()
+            return {"state": "ready"}
+        if action == "stop":
+            result = self.stop()
+            return {"state": "idle", **{k: v for k, v in result.items() if k != "state"}}
+        if action == "info":
+            with self.recording_lock:
+                if self.recording or self.timed_action_id:
+                    return {"state": "recording"}
+                return {"state": "ready" if self.enabled else "idle"}
+        if action == "capture_image":
+            if not self.enabled:
+                return {"error": "vision_capture is stopped"}
+            return self._capture_photo(args.get("image_name"))
+        if action == "start_recording":
+            return self._start_recording(args.get("video_name"))
+        if action == "stop_recording":
+            return self._stop_recording()
+        if action == "record_video":
+            return self._start_timed_recording(args)
+        return {"error": f"unsupported action: {action}"}
+
+    def _capture_photo(self, image_name: str | None) -> dict:
+        if image_name is None or image_name == "":
+            image_name = "IMG"
+        if not isinstance(image_name, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", image_name
+        ) or image_name.lower().endswith((".jpg", ".jpeg")):
+            return {"error": "image_name 必须是 1–100 字符的文件名，不含图片扩展名"}
+
+        path = self.output_dir / f"{image_name}_{datetime.now():%Y%m%d_%H%M%S_%f}.jpg"
+        try:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=self.output_dir) as temp_dir:
+                temporary_photo = Path(temp_dir) / "photo.jpg"
+                capture_image(self.rtsp_url, temporary_photo)
+                if temporary_photo.stat().st_size == 0:
+                    return {"error": "FFmpeg 没有生成有效的照片"}
+                os.link(temporary_photo, path)
+            return {
+                "state": "captured",
+                "filename": path.name,
+                "path": str(path),
+                "mime": "image/jpeg",
+                "size": path.stat().st_size,
+            }
+        except FileExistsError:
+            return {"error": f"照片已存在：{path.name}"}
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"error": f"拍照失败：{exc}"}
+    def _start_timed_recording(self, args: dict) -> dict:
+        with self.recording_lock:
+            if not self.enabled or self.recording or self.timed_action_id:
+                return {"error": "拍照卡未启用或已有录像在进行"}
+            action_id = f"q1_vision_{uuid4().hex}"
+            self.timed_action_id = action_id
+            worker = Thread(
+                target=self._finish_timed_recording,
+                args=(action_id, dict(args)),
+                name="q1-vision-recording",
+                daemon=True,
+            )
+            try:
+                worker.start()
+            except RuntimeError:
+                self.timed_action_id = None
+                return {"error": "无法启动定时录像"}
+        return {"state": "recording", "action_id": action_id}
+
+    def _finish_timed_recording(self, action_id: str, args: dict) -> None:
+        try:
+            result = self._save_video(args)
+        except Exception as exc:
+            result = {"error": f"录像失败：{type(exc).__name__}"}
+        finally:
+            with self.recording_lock:
+                self.timed_action_id = None
+        notify_recording_complete(action_id, result)
+
+    def _save_video(self, args: dict) -> dict:
+        duration = args.get("duration", self.default_video_seconds)
+        if (
+            isinstance(duration, bool)
+            or not isinstance(duration, (int, float))
+            or not 1 <= duration <= 60
+        ):
+            return {"error": "录像时长必须在 1–60 秒之间"}
+
+        video_name = args.get("video_name")
+        if video_name is None or video_name == "":
+            video_name = "VID"
+        if (
+            not isinstance(video_name, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", video_name)
+            or video_name.lower().endswith(".mp4")
+        ):
+            return {"error": "video_name 必须是 1–100 字符的文件名，不含 .mp4"}
+
+        path = self.output_dir / f"{video_name}_{datetime.now():%Y%m%d_%H%M%S_%f}.mp4"
+        try:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=self.output_dir) as temp_dir:
+                temporary_video = Path(temp_dir) / "video.mp4"
+                record_video(self.rtsp_url, temporary_video, duration)
+                size = temporary_video.stat().st_size
+                if size == 0:
+                    return {"error": "FFmpeg 没有生成有效的录像"}
+                os.link(temporary_video, path)
+        except FileExistsError:
+            return {"error": f"录像已存在：{path.name}"}
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"error": f"录像失败：{exc}"}
+
+        return {
+            "state": "recorded",
+            "filename": path.name,
+            "path": str(path),
+            "mime": "video/mp4",
+            "size": size,
+            "duration": duration,
+        }
+
+    def _start_recording(self, video_name: str | None) -> dict:
+        if video_name is None or video_name == "":
+            video_name = "VID"
+        if (
+            not isinstance(video_name, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", video_name)
+            or video_name.lower().endswith(".mp4")
+        ):
+            return {"error": "video_name 必须是 1–100 字符的文件名，不含 .mp4"}
+
+        filename = f"{video_name}_{datetime.now():%Y%m%d_%H%M%S_%f}.mp4"
+        with self.recording_lock:
+            if not self.enabled:
+                return {"error": "vision_capture is stopped"}
+            if self.recording is not None or self.timed_action_id:
+                return {"error": "已有一段录像正在进行"}
+
+            try:
+                self.output_dir.mkdir(parents=True, exist_ok=True)
+                directory = TemporaryDirectory(dir=self.output_dir)
+                temporary_path = Path(directory.name) / "video.mp4"
+                try:
+                    process = start_video_process(self.rtsp_url, temporary_path)
+                except OSError:
+                    directory.cleanup()
+                    raise
+            except OSError as exc:
+                return {"error": f"启动录像失败：{exc}"}
+
+            self.recording = (process, directory, temporary_path, filename)
+        return {"state": "recording", "filename": filename}
+
+    def _stop_recording(self) -> dict:
+        with self.recording_lock:
+            if self.recording is None:
+                return {"state": "idle", "message": "当前没有录像"}
+
+            process, directory, temporary_path, filename = self.recording
+            path = self.output_dir / filename
+            try:
+                stop_video_process(process)
+                size = temporary_path.stat().st_size
+                if size == 0:
+                    return {"error": "FFmpeg 没有生成有效的录像"}
+                os.link(temporary_path, path)
+                return {
+                    "state": "recorded",
+                    "filename": path.name,
+                    "path": str(path),
+                    "mime": "video/mp4",
+                    "size": size,
+                }
+            except (OSError, RuntimeError) as exc:
+                return {"error": f"保存录像失败：{exc}"}
+            finally:
+                self.recording = None
+                directory.cleanup()

@@ -1,0 +1,10 @@
+name: Q1 Vision Capture
+mcp_port: 15848
+ros_namespace: primebot_q1_vision_capture
+ros:
+  robot_domain_id: 42
+  core_domain_id: null
+
+vision_capture:
+  rtsp_url: "rtsp://127.0.0.1:2554/live_head_monocular_centra"
+  default_video_seconds: 5
