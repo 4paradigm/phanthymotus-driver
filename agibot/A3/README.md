@@ -34,10 +34,21 @@ Notes on health, counters, and preview settings:
   `active_streams`, overridable via `A3_RELAY_STATUS_FILE`); `info()` reports
   `relay_alive` and surfaces an error if the heartbeat times out. `jazzy_relay.sh`
   runs the relay under a watchdog with exponential backoff.
-- Relay preview parameters are configurable via `A3_RELAY_MAX_DIMENSION`
-  (default `384`), `A3_RELAY_JPEG_QUALITY` (default `30`), and
-  `A3_RELAY_MAX_FPS` (default `6.0`), as well as `plugins.ext_camera.preview`
-  in `config.yaml` (including `local_jpeg_quality`, default `50`).
+- Relay preview parameters (relay mode, `A3_JAZZY_RELAY=1`) are set **only**
+  by environment variables on the driver container, which the host relay
+  inherits: `A3_RELAY_MAX_DIMENSION` (default `384`, `0` disables resizing),
+  `A3_RELAY_JPEG_QUALITY` (default `30`), and `A3_RELAY_MAX_FPS` (default
+  `6.0`). Set them in `deploy/service.yml` and recreate the container.
+  The relay does not read `config.yaml`, so editing
+  `plugins.ext_camera.preview.max_dimension` / `jpeg_quality` / `max_fps`
+  does **not** change relay output. In relay mode, `info()` reports the values
+  from the relay heartbeat (`status.json` `preview`), that is, what the relay
+  actually uses.
+- `plugins.ext_camera.preview` in `config.yaml` only affects the driver
+  process: `local_jpeg_quality` (default `50`, overridable by
+  `A3_LOCAL_JPEG_QUALITY`) is the JPEG quality of the local encoder when the
+  relay is off. The other three keys are only the fallback values `info()`
+  reports when no relay heartbeat is available.
 - Depth unit is reported as `mm` (`depth_scale_m: 0.001`, assuming uint16
   millimetres from HAL; verify on the physical robot).
 

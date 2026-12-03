@@ -1,37 +1,8 @@
-"""A3 Ultra camera inventory and optics declarations, as data.
+"""A3 Ultra camera inventory, depth contract resize, and motus.camera/1 declarations.
 
-The one place the A3 camera set is written down. `device.py` derives
-`CAMERA_TOPICS` from it and the `ext_camera` card offers its streams.
-`jazzy_relay.py` keeps its own literal copy, because the relay is copied onto
-the host and run with the host's Jazzy Python, where this module is not
-importable. `tests/test_cameras.py` checks that the two lists agree.
-
-Separate from `device.py` for the same reason as `unitree/r1/camera_specs.py`:
-that module imports `rclpy`, and these numbers must be testable on a laptop.
-
-**What is known and what is not.** No intrinsics, distortion coefficients or
-native resolutions of any A3 camera are recorded anywhere in this repository,
-and the HAL publishes no `camera_info` topic. So, per README_dev § Camera
-Parameters:
-
-* `K` and `D` are null for every stream.
-* RGB `width`/`height` are what this driver has *observed* on the published
-  topic (the relay resizes RGB to a 384 px long side), and null until a frame
-  has been seen. Depth is always 640x480: both encoders stretch it to the
-  `image/depth-zlib` contract.
-* The native size of each raw frame is reported by the relay (or read from the
-  raw message without it) and carried as `vendor.source_size`.
-* `half_fov_rad` is filled only for the two RealSense units, from Intel's
-  datasheet (`source: vendor-spec`), and only while the native frame has an
-  aspect ratio the datasheet value applies to. A D4xx in a different mode crops
-  the sensor, and the datasheet angle would then be the wrong number.
-  Fisheye lenses have no published spec and stay `unknown`.
-* The head cameras are matched to URDF links by name. The armpit, chest and
-  waist cameras have no link in `resource/a3_ultra.urdf`.
-
-Replace any of these with measured values (`phanthymotus/actucore/tools/
-measure_fov.py`) and change `source` to `measured` when a lens is measured on
-the robot.
+Pure Python (no rclpy) so tests run without ROS. `jazzy_relay.py` keeps its own
+copy of the stream map and depth resize because it runs under host Jazzy Python;
+`tests/test_cameras.py` verifies both stay in sync.
 """
 from __future__ import annotations
 
@@ -40,16 +11,7 @@ import struct
 
 VENDOR_ID = "agibot/a3"
 
-# Physical cameras. `lens` decides the distortion model; `datasheet` holds the
-# vendor's full horizontal FOV, per channel, and the aspect ratios it is valid at.
-#
-# Intel RealSense D400 series datasheet:
-#   D415: depth 65 x 40 deg at 1280x720 (16:9); RGB 69 x 42 deg at 1920x1080 (16:9).
-#   D457 (D450 optics, same as D455): depth 87 x 58 deg at 1280x720 (16:9);
-#         RGB 90 x 65 deg at 1280x800 (16:10).
-# The aspect check is a guard, not a proof. A frame scaled down by the HAL or
-# the relay keeps the angle. A centre crop with the same aspect would not, and
-# nothing in the frame can show that. Measure before relying on these.
+# Physical cameras and Intel D400 datasheet HFOV (valid only at listed aspects).
 PHYSICAL = {
     "head_left_fisheye": {
         "title": "头部左鱼眼", "lens": "fisheye", "model": None,
@@ -63,8 +25,6 @@ PHYSICAL = {
         "title": "头部后鱼眼", "lens": "fisheye", "model": None,
         "urdf_link": "ultra_head_fisheye_camera_back_Link",
     },
-    # Both stereo sensors sit in one module, and the URDF has one link for the
-    # whole module. The baseline between the two lenses is not recorded.
     "head_stereo_left_fisheye": {
         "title": "头部双目左", "lens": "fisheye", "model": None,
         "urdf_link": "ultra_head_stereo_camera_Link",
@@ -98,10 +58,7 @@ def _stream(camera, channel, robot_topic, title):
             "format": _FORMATS[channel], "title": title}
 
 
-# Streams, keyed by the names config.yaml `plugins.camera.streams`, the relay
-# and the published topics `/<ns>/camera_<key>` already use.
-# The wrist D405 pair is advertised by the HAL but emits no frames on the
-# inspected unit (README.md), so it is intentionally absent.
+# 10 active A3 camera streams (wrist D405 pair emits no frames, omitted).
 STREAMS = {
     "head_left_fisheye": _stream(
         "head_left_fisheye", "rgb", "/hal/head_left_fisheye_camera/rgb", "头部左鱼眼相机 RGB"),
@@ -127,20 +84,11 @@ STREAMS = {
         "waist_front_d415", "depth", "/hal/waist_front_d415_camera/depth", "腰前 D415 相机深度"),
 }
 
-# README_dev § Depth Rendering: image/depth-zlib is a fixed 640x480 contract.
-# Both encoders (jazzy_relay._depth_to_contract and depth_to_contract below)
-# stretch every depth frame to this size before compression.
 DEPTH_CONTRACT = (640, 480)
 
 
 def depth_to_contract(depth):
-    """Resize a (height, width) uint16 depth image to DEPTH_CONTRACT.
-
-    Same algorithm as jazzy_relay._depth_to_contract, which cannot import this
-    module. Nearest neighbour, never interpolation: averaging two depths across
-    an object edge invents a surface between them. The whole frame is
-    stretched, not cropped, so the horizontal field of view is unchanged.
-    """
+    """Nearest-neighbour stretch of a (H, W) uint16 depth frame to DEPTH_CONTRACT."""
     import numpy as np
     height, width = depth.shape
     out_w, out_h = DEPTH_CONTRACT
@@ -152,13 +100,12 @@ def depth_to_contract(depth):
 
 
 def stream_id(key: str) -> str:
-    """Stable `<vendor>/<model>/<port>` id: same on every A3 Ultra and every boot."""
     spec = STREAMS[key]
     return f"{VENDOR_ID}/{spec['camera']}/{spec['channel']}"
 
 
 def jpeg_size(data) -> tuple | None:
-    """(width, height) from a JPEG's SOF marker, or None if not found."""
+    """Return (width, height) from a JPEG SOF marker, or None."""
     data = bytes(data)
     if len(data) < 4 or data[:2] != b"\xff\xd8":
         return None
@@ -172,7 +119,6 @@ def jpeg_size(data) -> tuple | None:
             i += 1 if marker == 0xFF else 2
             continue
         (length,) = struct.unpack(">H", data[i + 2:i + 4])
-        # SOF0..SOF15, minus DHT (C4), JPG (C8) and DAC (CC).
         if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
             if i + 9 > len(data):
                 return None
@@ -183,23 +129,13 @@ def jpeg_size(data) -> tuple | None:
 
 
 def _matches_aspect(size, aspects, tolerance=0.01) -> bool:
-    width, height = size
-    ratio = width / float(height)
+    ratio = size[0] / float(size[1])
     return any(abs(ratio - a / float(b)) <= tolerance * (a / float(b)) for a, b in aspects)
 
 
 def declare(key: str, topic: str, observed: tuple | None = None,
             source_size: tuple | None = None, pipeline_extra=()) -> list:
-    """The `motus.camera/1` declaration for one stream's published topic.
-
-    `observed` is the (width, height) this driver has seen on `topic`, or None
-    before the first frame. `source_size` is the native size of the raw HAL
-    frame, or None while unknown. Neither changes the optics; they only decide
-    which of the fixed facts above can be stated.
-
-    Depth is always published at DEPTH_CONTRACT: both encoders stretch the
-    whole frame to it, so that is its size whatever was observed.
-    """
+    """Return the `motus.camera/1` declaration list for one published stream."""
     from common.camera_info import build
 
     spec = STREAMS[key]
@@ -209,65 +145,36 @@ def declare(key: str, topic: str, observed: tuple | None = None,
     if channel == "depth":
         observed = DEPTH_CONTRACT
     width, height = observed if observed else (None, None)
-    # Only the native HAL frame size can validate a datasheet FOV. A resized
-    # preview (RGB or depth) does not establish the native sensor mode or rule
-    # out a crop, so leave FOV unknown until source_size is known.
-    aspect_size = source_size
 
-    half_fov = None
-    source = "unknown"
+    half_fov, source = None, "unknown"
     vendor = {
         "camera": camera["title"],
         "stream": key,
         "robot_topic": spec["robot_topic"],
-        "mounting": {"urdf_link": camera["urdf_link"],
-                     "note": ("matched to the URDF link by name; extrinsics come from "
-                              "resource/a3_ultra.urdf") if camera["urdf_link"] else
-                             "no link for this camera in resource/a3_ultra.urdf"},
-        "size": ("fixed by the image/depth-zlib contract" if channel == "depth" else
-                 "observed on the published topic" if observed else "no frame observed yet"),
+        "mounting": {"urdf_link": camera["urdf_link"]},
         "source_size": list(source_size) if source_size else None,
     }
     if camera["model"]:
         vendor["model"] = camera["model"]
     if channel == "depth" and source_size and tuple(source_size) != DEPTH_CONTRACT:
-        vendor["resized"] = (
-            f"native {source_size[0]}x{source_size[1]} stretched to "
-            f"{DEPTH_CONTRACT[0]}x{DEPTH_CONTRACT[1]} (nearest neighbour, no crop): "
-            "horizontal FOV is unchanged, pixels are no longer square")
+        vendor["resized"] = f"{source_size[0]}x{source_size[1]} -> {DEPTH_CONTRACT[0]}x{DEPTH_CONTRACT[1]}"
 
     datasheet = (camera.get("datasheet") or {}).get(channel)
     if datasheet:
         vendor["datasheet_hfov_deg"] = datasheet["hfov_deg"]
-        if aspect_size and _matches_aspect(aspect_size, datasheet["aspects"]):
+        if source_size and _matches_aspect(source_size, datasheet["aspects"]):
             half_fov = math.radians(datasheet["hfov_deg"] / 2.0)
             source = "vendor-spec"
         else:
-            vendor["note"] = (
-                "datasheet FOV not applied: it is valid at aspect "
-                + " or ".join(f"{a}:{b}" for a, b in datasheet["aspects"])
-                + (f", the native frame is {aspect_size[0]}x{aspect_size[1]}" if aspect_size
-                   else ", and the native frame size is not known yet")
-                + ". Measure the lens on the robot before relying on it")
+            detail = f"native {source_size[0]}x{source_size[1]}" if source_size else "native size not known yet"
+            vendor["note"] = f"datasheet FOV skipped ({detail})"
     else:
-        vendor["note"] = ("fisheye lens without a published spec; FOV and distortion "
-                          "coefficients have to be measured on the robot")
+        vendor["note"] = "fisheye lens without published spec"
 
-    # A D4xx depth image is computed from rectified stereo, so it is pinhole.
-    # The D4xx colour sensor has a small Brown-Conrady distortion whose
-    # coefficients are not known here, so it is not declared as pinhole.
-    if camera["lens"] == "fisheye":
-        distortion = "fisheye"
-    elif channel == "depth":
-        distortion = "pinhole"
-    else:
-        distortion = "unknown"
+    distortion = "fisheye" if camera["lens"] == "fisheye" else ("pinhole" if channel == "depth" else "unknown")
     pipeline = [ident, *pipeline_extra]
     if "resized" in vendor:
         pipeline.append(f"{VENDOR_ID}/depth_to_{DEPTH_CONTRACT[0]}x{DEPTH_CONTRACT[1]}")
     return [build(topic=topic, format=spec["format"], id=ident,
-                  width=width, height=height,
-                  distortion_model=distortion,
-                  half_fov_rad=half_fov, source=source,
-                  pipeline=pipeline,
-                  vendor=vendor)]
+                  width=width, height=height, distortion_model=distortion,
+                  half_fov_rad=half_fov, source=source, pipeline=pipeline, vendor=vendor)]

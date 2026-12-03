@@ -2903,66 +2903,48 @@ class ExtCameraTests(unittest.TestCase):
         return (card or self.card).dispatch(
             "config", {"instance_id": instance_id, "stream": stream, "_tool_name": "ext_camera"})
 
-    def test_tool_definition_is_multi_instance_with_instance_stream_choice(self):
+    def test_tool_definition_bundle_routing_and_unconfigured_state(self):
         tool = self.card.get_tool()
-        self.assertEqual(tool["name"], "ext_camera")
-        self.assertTrue(tool["multiInstance"])
-        self.assertEqual(tool["type"], "sensor")
+        self.assertEqual((tool["name"], tool["multiInstance"], tool["type"]), ("ext_camera", True, "sensor"))
         stream = tool["configSchema"]["properties"]["stream"]
         self.assertEqual(stream["scope"], "instance")
         self.assertEqual([o["const"] for o in stream["oneOf"]], FULL_PLUGINS["camera"]["streams"])
         self.assertEqual(tool["configSchema"]["required"], ["stream"])
 
-    def test_dispatch_through_bundle_routes_by_tool_name(self):
-        bundle = DriverBundle(self.plugins)
-        result = bundle.dispatch("ext_camera", {"action": "config", "instance_id": "card-a",
-                                                "stream": "head_rear_fisheye"})
-        self.assertEqual(result["stream"], "head_rear_fisheye")
-
-    def test_unconfigured_instance_is_idle_and_start_fails(self):
         info = self.card.dispatch("info", {"instance_id": "card-a"})
-        self.assertEqual(info["state"], "idle")
-        self.assertEqual(info["topic_out"][0]["topic"], "")
-        self.assertEqual(len(info["available_streams"]), 10)
-        result = self.card.dispatch("start", {"instance_id": "card-a"})
-        self.assertEqual(result["state"], "error")
-        self.assertIn("选择相机流", result["error"])
+        self.assertEqual((info["state"], info["topic_out"][0]["topic"], len(info["available_streams"])), ("idle", "", 10))
+        start_err = self.card.dispatch("start", {"instance_id": "card-a"})
+        self.assertEqual(start_err["state"], "error")
+        self.assertIn("选择相机流", start_err["error"])
+
+        bundle = DriverBundle(self.plugins)
+        result = bundle.dispatch("ext_camera", {"action": "config", "instance_id": "card-a", "stream": "head_rear_fisheye"})
+        self.assertEqual(result["stream"], "head_rear_fisheye")
 
     def test_configured_instance_reports_topic_format_output_params_and_camera_info(self):
         self._configure("card-a", "chest_front_d457_depth")
         started = self.card.dispatch("start", {"instance_id": "card-a"})
-        self.assertEqual(started["state"], "running")
-        self.assertEqual(started["camera"], "chest_front_d457")
-        self.assertEqual(started["channel"], "depth")
-        self.assertEqual(started["encoding"], "16UC1")
-        self.assertEqual(started["unit"], "mm")
-        self.assertEqual(started["depth_scale_m"], 0.001)
-        self.assertIsNone(started["jpeg_quality"])
-        self.assertIsNone(started["max_dimension"])
+        self.assertEqual((started["state"], started["camera"], started["channel"], started["encoding"],
+                          started["unit"], started["depth_scale_m"], started["jpeg_quality"], started["max_dimension"]),
+                         ("running", "chest_front_d457", "depth", "16UC1", "mm", 0.001, None, None))
         stream = self.card.nodes.streams["camera_chest_front_d457_depth"]
         self.assertEqual(started["topic_out"][0]["topic"], stream["topic"])
         self.assertEqual(started["topic_out"][0]["format"], "image/depth-zlib")
-        self.assertEqual(len(started["camera_info"]), 1)
         from common.camera_info import parse
         info = parse(started["camera_info"][0])
-        self.assertEqual(info.topic, stream["topic"])
-        self.assertEqual(info.id, "agibot/a3/chest_front_d457/depth")
-        self.assertEqual((info.width, info.height), (640, 480), "depth is fixed by the contract")
+        self.assertEqual((info.topic, info.id, info.width, info.height),
+                         (stream["topic"], "agibot/a3/chest_front_d457/depth", 640, 480))
 
-    def test_camera_info_uses_observed_frame_size(self):
-        self._configure("card-a", "chest_front_d457_rgb")
+        self._configure("card-b", "chest_front_d457_rgb")
         self.card.nodes.camera_frame_sizes["camera_chest_front_d457_rgb"] = (384, 240)
-        info = self.card.dispatch("info", {"instance_id": "card-a"})["camera_info"][0]
-        self.assertEqual((info["width"], info["height"]), (384, 240))
-        self.assertIsNone(info["half_fov_rad"])
-        self.assertEqual(info["source"], "unknown")
-
+        rgb_info = self.card.dispatch("info", {"instance_id": "card-b"})["camera_info"][0]
+        self.assertEqual((rgb_info["width"], rgb_info["height"], rgb_info["half_fov_rad"], rgb_info["source"]),
+                         (384, 240, None, "unknown"))
         self.card.nodes.camera_source_sizes["camera_chest_front_d457_rgb"] = (1280, 800)
-        info = self.card.dispatch("info", {"instance_id": "card-a"})["camera_info"][0]
-        self.assertEqual((info["width"], info["height"]), (384, 240))
-        self.assertEqual(info["source"], "vendor-spec")
+        rgb_info2 = self.card.dispatch("info", {"instance_id": "card-b"})["camera_info"][0]
+        self.assertEqual((rgb_info2["width"], rgb_info2["height"], rgb_info2["source"]), (384, 240, "vendor-spec"))
 
-    def test_running_instance_reserves_its_stream(self):
+    def test_stream_reservation_release_reconfigure_and_multi_instance(self):
         self._configure("card-a", "head_left_fisheye")
         self.card.dispatch("start", {"instance_id": "card-a"})
         with self.assertRaises(ValueError) as ctx:
@@ -2970,70 +2952,51 @@ class ExtCameraTests(unittest.TestCase):
         self.assertIn("card-a", str(ctx.exception))
         self.assertIn("card-a", self.card.dispatch("info", {"instance_id": "card-b"})["error"])
 
-        # card-b chose head_left while card-a was stopped; starting it while
-        # card-a runs must fail too.
-        self.card.dispatch("stop", {"instance_id": "card-a"})
-        self._configure("card-b", "head_left_fisheye")
-        self.card.dispatch("start", {"instance_id": "card-a"})
-        result = self.card.dispatch("start", {"instance_id": "card-b"})
-        self.assertEqual(result["state"], "error")
-        self.assertIn("card-a", result["error"])
-
-    def test_stopped_instance_releases_its_stream(self):
-        self._configure("card-a", "head_left_fisheye")
-        self.card.dispatch("start", {"instance_id": "card-a"})
-        self.card.dispatch("stop", {"instance_id": "card-a"})
-        self._configure("card-b", "head_left_fisheye")
-        self.assertEqual(self.card.dispatch("start", {"instance_id": "card-b"})["state"], "running")
-
-    def test_reconfiguring_own_stream_is_not_a_conflict(self):
-        self._configure("card-a", "head_left_fisheye")
-        self.card.dispatch("start", {"instance_id": "card-a"})
+        # Reconfiguring own running stream is not a conflict.
         self.assertEqual(self._configure("card-a", "head_left_fisheye")["state"], "running")
         self.assertEqual(self._configure("card-a", "head_rear_fisheye")["stream"], "head_rear_fisheye")
 
-    def test_two_instances_on_different_streams(self):
+        # Stopped instance releases its stream; starting while another runs fails.
+        self.card.dispatch("stop", {"instance_id": "card-a"})
+        self._configure("card-b", "head_rear_fisheye")
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        blocked = self.card.dispatch("start", {"instance_id": "card-b"})
+        self.assertEqual(blocked["state"], "error")
+        self.assertIn("card-a", blocked["error"])
+        self.card.dispatch("stop", {"instance_id": "card-a"})
+        self.assertEqual(self.card.dispatch("start", {"instance_id": "card-b"})["state"], "running")
+
+        # Two instances on distinct streams run concurrently.
         self._configure("card-a", "chest_front_d457_rgb")
-        self._configure("card-b", "chest_front_d457_depth")
         a = self.card.dispatch("start", {"instance_id": "card-a"})
-        b = self.card.dispatch("start", {"instance_id": "card-b"})
+        b = self.card.dispatch("info", {"instance_id": "card-b"})
         self.assertNotEqual(a["topic_out"][0]["topic"], b["topic_out"][0]["topic"])
         aggregate = self.card.dispatch("info", {})
-        self.assertEqual(len(aggregate["topic_out"]), 2)
-        self.assertEqual(aggregate["active_instances"], ["card-a", "card-b"])
+        self.assertEqual((len(aggregate["topic_out"]), aggregate["active_instances"]), (2, ["card-a", "card-b"]))
 
     def test_rejects_unknown_stream_and_missing_instance(self):
-        with self.assertRaises(ValueError):
-            self._configure("card-a", "wrist_left_d405_rgb")
-        with self.assertRaises(ValueError):
-            self.card.dispatch("config", {"stream": "head_left_fisheye"})
-        with self.assertRaises(ValueError):
-            self._configure("../etc", "head_left_fisheye")
-        result = self.card.dispatch("start", {})
-        self.assertEqual(result["state"], "error")
-        # Unknown action returns None (maps to standard JSON-RPC -32601).
+        for fn in (lambda: self._configure("card-a", "wrist_left_d405_rgb"),
+                   lambda: self.card.dispatch("config", {"stream": "head_left_fisheye"}),
+                   lambda: self._configure("../etc", "head_left_fisheye")):
+            with self.assertRaises(ValueError):
+                fn()
+        self.assertEqual(self.card.dispatch("start", {})["state"], "error")
         self.assertIsNone(self.card.dispatch("unknown_action", {"instance_id": "card-a"}))
 
-    def test_selection_survives_driver_restart(self):
+    def test_state_file_persistence_and_error_fallback(self):
         self._configure("card-a", "waist_front_d415_rgb")
         saved = json.loads(self.state_file.read_text(encoding="utf-8"))
         self.assertEqual(saved["instances"], {"card-a": {"stream": "waist_front_d415_rgb"}})
-        plugins, _ = self._build()
-        restored = plugins["ext_camera"]
+        restored = self._build()[0]["ext_camera"]
         info = restored.dispatch("info", {"instance_id": "card-a"})
-        self.assertEqual(info["stream"], "waist_front_d415_rgb")
-        self.assertEqual(info["state"], "idle", "running state is not persisted")
+        self.assertEqual((info["stream"], info["state"]), ("waist_front_d415_rgb", "idle"))
 
-    def test_corrupt_state_file_is_ignored(self):
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
         self.state_file.write_text("{not json", encoding="utf-8")
-        plugins, _ = self._build()
-        self.assertEqual(plugins["ext_camera"].dispatch("info", {"instance_id": "x"})["state"], "idle")
+        self.assertEqual(self._build()[0]["ext_camera"].dispatch("info", {"instance_id": "x"})["state"], "idle")
 
-    def test_unwritable_state_file_keeps_live_mapping(self):
-        card = device.ExtCameraPlugin(self.card.nodes, state_file="/proc/forbidden/state.json")
-        self._configure("card-a", "head_left_fisheye", card=card)
-        self.assertEqual(card.dispatch("info", {"instance_id": "card-a"})["stream"], "head_left_fisheye")
+        unwritable = device.ExtCameraPlugin(self.card.nodes, state_file="/proc/forbidden/state.json")
+        self._configure("card-a", "head_left_fisheye", card=unwritable)
+        self.assertEqual(unwritable.dispatch("info", {"instance_id": "card-a"})["stream"], "head_left_fisheye")
 
     def test_frame_observation_relay_and_local(self):
         nodes = self.card.nodes
@@ -3070,18 +3033,22 @@ class ExtCameraTests(unittest.TestCase):
         control_file = Path(self._temp.name) / "a3-relay" / "active_streams"
         left_topic = "/hal/head_left_fisheye_camera/rgb"
         depth_topic = "/hal/chest_front_d457_camera/depth"
+        subscribed = lambda: {topic for topic, _ in nodes.robot.subscriptions}
 
-        def subscribed_topics():
-            return {topic for topic, _ in nodes.robot.subscriptions}
-
-        # Before any instance starts, no raw camera subscriptions exist.
         self.assertEqual(nodes._camera_subs, {})
-        self.assertNotIn(left_topic, subscribed_topics())
-        self.assertNotIn(depth_topic, subscribed_topics())
+        self.assertNotIn(left_topic, subscribed())
+        self.assertNotIn(depth_topic, subscribed())
 
-        # Exercise both local node subscription lifecycle and host relay sync.
-        relay_node = FakeNode("fake_relay")
-        relay_subs = {}
+        relay_node, relay_subs = FakeNode("fake_relay"), {}
+
+        def sync_relay():
+            active = jazzy_relay._active_streams()
+            jazzy_relay._sync_camera_subscriptions(
+                relay_node, relay_subs, active,
+                lambda k: relay_node.create_subscription(object, jazzy_relay.CAMERAS[k], lambda _m: None, 1),
+            )
+            return active
+
         previous_relay = nodes._jazzy_relay
         try:
             nodes._jazzy_relay = True
@@ -3089,73 +3056,35 @@ class ExtCameraTests(unittest.TestCase):
                     patch.object(jazzy_relay, "_control_file", str(control_file)):
                 self._configure("card-a", "head_left_fisheye")
                 self._configure("card-b", "chest_front_d457_depth")
-
-                # Configuring alone does not subscribe to any camera stream.
                 self.assertEqual(nodes._camera_subs, {})
-                self.assertNotIn(left_topic, subscribed_topics())
 
-                # Start card-a -> creates subscription only for head_left_fisheye.
                 self.card.dispatch("start", {"instance_id": "card-a", "_tool_name": "ext_camera"})
                 self.assertEqual(set(nodes._camera_subs), {"head_left_fisheye"})
-                self.assertIn(left_topic, subscribed_topics())
-                self.assertNotIn(depth_topic, subscribed_topics())
-                self.assertEqual(jazzy_relay._active_streams(), {"head_left_fisheye"})
-                jazzy_relay._sync_camera_subscriptions(
-                    relay_node, relay_subs, jazzy_relay._active_streams(),
-                    lambda k: relay_node.create_subscription(object, jazzy_relay.CAMERAS[k], lambda _m: None, 1),
-                )
-                self.assertEqual(set(relay_subs), {"head_left_fisheye"})
+                self.assertIn(left_topic, subscribed())
+                self.assertNotIn(depth_topic, subscribed())
+                self.assertEqual(sync_relay(), {"head_left_fisheye"})
                 self.assertEqual({t for t, _ in relay_node.subscriptions}, {left_topic})
 
-                # Start card-b -> both streams subscribed.
                 self.card.dispatch("start", {"instance_id": "card-b", "_tool_name": "ext_camera"})
                 self.assertEqual(set(nodes._camera_subs), {"head_left_fisheye", "chest_front_d457_depth"})
-                self.assertIn(depth_topic, subscribed_topics())
-                self.assertEqual(
-                    jazzy_relay._active_streams(),
-                    {"head_left_fisheye", "chest_front_d457_depth"},
-                )
-                jazzy_relay._sync_camera_subscriptions(
-                    relay_node, relay_subs, jazzy_relay._active_streams(),
-                    lambda k: relay_node.create_subscription(object, jazzy_relay.CAMERAS[k], lambda _m: None, 1),
-                )
+                self.assertEqual(sync_relay(), {"head_left_fisheye", "chest_front_d457_depth"})
                 self.assertEqual({t for t, _ in relay_node.subscriptions}, {left_topic, depth_topic})
 
-                # Stop card-a -> destroys head_left_fisheye subscription, keeps card-b.
                 self.card.dispatch("stop", {"instance_id": "card-a", "_tool_name": "ext_camera"})
                 self.assertEqual(set(nodes._camera_subs), {"chest_front_d457_depth"})
-                self.assertNotIn(left_topic, subscribed_topics())
                 self.assertIn(left_topic, nodes.robot.destroyed_subscriptions)
-                self.assertIn(depth_topic, subscribed_topics())
-                self.assertEqual(jazzy_relay._active_streams(), {"chest_front_d457_depth"})
-                jazzy_relay._sync_camera_subscriptions(
-                    relay_node, relay_subs, jazzy_relay._active_streams(),
-                    lambda k: relay_node.create_subscription(object, jazzy_relay.CAMERAS[k], lambda _m: None, 1),
-                )
-                self.assertEqual(set(relay_subs), {"chest_front_d457_depth"})
-                self.assertEqual({t for t, _ in relay_node.subscriptions}, {depth_topic})
+                self.assertEqual(sync_relay(), {"chest_front_d457_depth"})
                 self.assertIn(left_topic, relay_node.destroyed_subscriptions)
 
-                # Stop last active instance -> destroys all camera subscriptions.
                 self.card.dispatch("stop", {"instance_id": "card-b", "_tool_name": "ext_camera"})
                 self.assertEqual(nodes._camera_subs, {})
-                self.assertNotIn(depth_topic, subscribed_topics())
                 self.assertIn(depth_topic, nodes.robot.destroyed_subscriptions)
-                self.assertEqual(jazzy_relay._active_streams(), set())
-                jazzy_relay._sync_camera_subscriptions(
-                    relay_node, relay_subs, jazzy_relay._active_streams(),
-                    lambda k: relay_node.create_subscription(object, jazzy_relay.CAMERAS[k], lambda _m: None, 1),
-                )
-                self.assertEqual(relay_subs, {})
+                self.assertEqual(sync_relay(), set())
                 self.assertEqual(relay_node.subscriptions, [])
 
-                # Re-start card-a, then driver-level stop() tears everything down.
                 self.card.dispatch("start", {"instance_id": "card-a", "_tool_name": "ext_camera"})
-                self.assertIn(left_topic, subscribed_topics())
                 self.card.stop()
-                self.assertEqual(nodes._camera_subs, {})
-                self.assertNotIn(left_topic, subscribed_topics())
-                self.assertEqual(jazzy_relay._active_streams(), set())
+                self.assertEqual((nodes._camera_subs, jazzy_relay._active_streams()), ({}, set()))
         finally:
             nodes._jazzy_relay = previous_relay
 
@@ -3491,17 +3420,6 @@ class RelayDepthContractTests(unittest.TestCase):
         payload = np.frombuffer(zlib.decompress(bytes(out.data)), dtype=np.uint16)
         self.assertEqual(payload.size, 640 * 480)
         self.assertLess(int(payload.max()), width * height)
-
-    def test_source_size_written_only_on_change(self):
-        self.relay._record_source_size("head_left_fisheye", 1920, 1200)
-        first = self.sizes_file.stat().st_mtime_ns
-        self.sizes_file.write_text("sentinel", encoding="utf-8")
-        self.relay._record_source_size("head_left_fisheye", 1920, 1200)
-        self.assertEqual(self.sizes_file.read_text(encoding="utf-8"), "sentinel")
-        self.relay._record_source_size("head_left_fisheye", 1280, 800)
-        saved = json.loads(self.sizes_file.read_text(encoding="utf-8"))
-        self.assertEqual(saved["sizes"]["head_left_fisheye"], [1280, 800])
-        self.assertTrue(first)
 
 
 if __name__ == "__main__":

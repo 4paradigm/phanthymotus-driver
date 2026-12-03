@@ -108,10 +108,6 @@ _source_sizes = {}
 _source_sizes_lock = threading.Lock()
 _source_sizes_failed = []
 
-_status_file = os.environ.get(
-    "A3_RELAY_STATUS_FILE",
-    os.path.join(os.path.dirname(_control_file), "status.json"),
-)
 _status_lock = threading.Lock()
 _status_failed = []
 HEARTBEAT_INTERVAL = 1.5
@@ -121,40 +117,27 @@ DEFAULT_JPEG_QUALITY = 30
 DEFAULT_MAX_FPS = 6.0
 
 
-def _parse_int_env(name, default, minimum=None, maximum=None):
+def _parse_env(name, default, cast, minimum=None, maximum=None):
     raw = os.environ.get(name)
     if raw is None or not str(raw).strip():
         return default
     try:
-        value = int(str(raw).strip())
-    except ValueError:
-        return default
-    if minimum is not None:
-        value = max(minimum, value)
-    if maximum is not None:
-        value = min(maximum, value)
-    return value
-
-
-def _parse_float_env(name, default, minimum=None):
-    raw = os.environ.get(name)
-    if raw is None or not str(raw).strip():
-        return default
-    try:
-        value = float(str(raw).strip())
+        value = cast(str(raw).strip())
     except ValueError:
         return default
     if minimum is not None and value < minimum:
-        return default
+        return default if cast is float else minimum
+    if maximum is not None and value > maximum:
+        return maximum
     return value
 
 
 def _preview_config():
     """Runtime preview encoding parameters from environment variables."""
     return {
-        "max_dimension": _parse_int_env("A3_RELAY_MAX_DIMENSION", DEFAULT_MAX_DIMENSION, minimum=0),
-        "jpeg_quality": _parse_int_env("A3_RELAY_JPEG_QUALITY", DEFAULT_JPEG_QUALITY, minimum=1, maximum=100),
-        "max_fps": _parse_float_env("A3_RELAY_MAX_FPS", DEFAULT_MAX_FPS, minimum=0.1),
+        "max_dimension": _parse_env("A3_RELAY_MAX_DIMENSION", DEFAULT_MAX_DIMENSION, int, minimum=0),
+        "jpeg_quality": _parse_env("A3_RELAY_JPEG_QUALITY", DEFAULT_JPEG_QUALITY, int, minimum=1, maximum=100),
+        "max_fps": _parse_env("A3_RELAY_MAX_FPS", DEFAULT_MAX_FPS, float, minimum=0.1),
     }
 
 
