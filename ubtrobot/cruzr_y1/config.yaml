@@ -53,7 +53,7 @@ plugins:
     hz: 10
   imu:
     enabled: true
-    hz: 50
+    hz: 30
   estop:
     enabled: true
     hz: 10

@@ -71,3 +71,18 @@
 - 旧版 ROSA 相机话题确认是 `shm_msgs/msg/Image512k`，位于 `/sensor/camera/{head_front_rgbd,wrist_left_rgbd,wrist_right_rgbd}/{color,depth}/raw`。它们不是当前外挂标准 ROS reader 可直接订阅的 `sensor_msgs/Image`，也不能把共享内存地址当成跨机图像数据。
 
 现阶段无法确认完整控制与相机能力已完成；剩余接入需要厂商提供兼容高层 SDK，或针对旧版原厂运行栈实现并验证专用适配器。默认外挂模式只注册可可靠提供的三张传感器卡及可选模型卡，SDK 模式保留现有完整卡片定义。
+
+
+## 外挂 Jetson 卡片格式与时间语义复测
+
+外挂板 `192.168.123.15`，机器人网卡 `eno1=192.168.1.77/24`。现有 Y1 容器更新前的 `/work` 备份到 `/home/nvidia/cruzr-y1-backups/20261203-232304/work`。通过独立临时 reader 先验证新代码，再更新 Y1 容器；未修改机器人两板服务或发出运动命令。
+
+- Kuavo5-w 格式：laser_scan 首口为 `sensor/pointcloud`/UInt8MultiArray，第二口为 `data/json`/String。原生 LaserScan 的 `/scan` 保留但不再冒充 JSON 可视化端口。
+- 5 秒直接订阅测得 IMU 150 条（30Hz）、激光点云 50 条、原始扫描 JSON 50 条、位姿展示 50 条、motus.odom/1 50 条。
+- 抽查点云 envelope 为 `(point_step=16, count=1298)`，保持二维扫描 z=0、真实 laser 轴。
+- 源 ROS 整数纳秒时间与 Jetson 接收时间分别保存，未宣称时钟映射经过验证。重复/倒退采集时间不能刷新缓存年龄。
+- `/slam/pose` 尚无有效样本；单独只读探测 `/tf` 也只收到机械臂/升降链，没有有效 map→base_link。当前显示明确标记 `pose_source=odometry, frame_id=odom, localization_state=loading`，不能宣称已接通 map 定位。
+- MCP 能列出 23 个工具；未接通的 SDK 相机/执行卡返回 unavailable，动作拦截，不会因为恢复可见而启用物理控制。model 是资源工具，可能不显示在传感器卡片列表。
+- 同步加入 reader 启动竞争恢复：laser_scan 不会因首次连接失败永久留在 idle。
+
+本次实测覆盖数值传输与格式/频率，不等于前端旧画布缓存已更新或 PR519 的相机计算能力已完成。已有 laser_scan 节点需要刷新/重新绑定 pointcloud 输出，已有 loco_state 节点需区分展示与 Navi 端口。未来相机的 registered RGB-D、真实 K/尺度/外参、源时钟和计算 IMU 能力仍需要单独验证。

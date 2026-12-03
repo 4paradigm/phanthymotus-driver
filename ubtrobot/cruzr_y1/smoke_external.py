@@ -72,25 +72,35 @@ def check_core(timeout):
     from common.vendor_runtime import DualDomainROS2
     from device import build_plugins
     from rclpy.node import Node
-    from std_msgs.msg import String
+    from rclpy.qos import qos_profile_sensor_data
+    from std_msgs.msg import String, UInt8MultiArray
     from sensor_msgs.msg import LaserScan
     namespace = 'cruzr_y1_smoke_' + str(os.getpid())
     ros = DualDomainROS2(42, 42)
     plugins = build_plugins({'plugins': {name: {'enabled': True, 'hz': 10}
                                           for name in ('imu', 'laser_scan', 'loco_state')}},
                             namespace, ros)
-    counts = {'imu': 0, 'laser_scan': 0, 'loco_state': 0}
+    counts = {'imu': 0, 'laser_scan': 0, 'loco_state': 0, 'loco_display': 0, 'laser_points': 0, 'laser_json': 0}
     node = Node(namespace + '_observer', context=ros.ctx_core)
     subscriptions = []
     def received(name, message):
-        if name != 'laser_scan':
+        if name == 'laser_points':
+            import struct
+            step, count = struct.unpack_from('<II', bytes(message.data))
+            if step != 16 or len(message.data) != 8 + step * count:
+                raise ValueError('pointcloud_preview_envelope_invalid')
+        elif name != 'laser_scan':
             json.loads(message.data)  # Require actual JSON, not just a message.
         counts[name] += 1
     for name, kind, suffix in (('imu', String, 'state/imu'),
                                 ('loco_state', String, 'state/odom'),
-                                ('laser_scan', LaserScan, 'scan')):
+                                ('laser_scan', LaserScan, 'scan'),
+                                ('loco_display', String, 'loco/state'),
+                                ('laser_points', UInt8MultiArray, 'state/laser_scan/points'),
+                                ('laser_json', String, 'state/laser_scan')):
         subscriptions.append(node.create_subscription(kind, '/' + namespace + '/' + suffix,
-                              lambda msg, name=name: received(name, msg), 10))
+                              lambda msg, name=name: received(name, msg),
+                              qos_profile_sensor_data))
     ros.executor_core.add_node(node)
     ros.start_spin()
     try:

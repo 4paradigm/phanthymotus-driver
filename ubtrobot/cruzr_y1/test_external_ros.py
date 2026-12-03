@@ -65,17 +65,23 @@ class ExternalReaderTests(unittest.TestCase):
 
     def test_external_cards_are_a_truthful_subset_of_sdk_cards(self):
         import yaml
-        from device import build_plugins
+        from device import build_plugins, UnavailableCard
         config = yaml.safe_load(Path(__file__).with_name('config.yaml').read_text())
         with patch.dict(os.environ, {'CRUZR_Y1_BACKEND': 'external_ros'}):
-            names = {card.get_tool()['name'] for card in build_plugins(config, 'test', None)}
+            cards = build_plugins(config, 'test', None)
+            names = {card.get_tool()['name'] for card in cards if not isinstance(card, UnavailableCard)}
         self.assertEqual({'imu', 'laser_scan', 'loco_state', 'model'}, names)
+        self.assertIn('loco', {card.get_tool()['name'] for card in cards})
+        for card in cards:
+            if isinstance(card, UnavailableCard):
+                self.assertFalse(card.dispatch('info', {})['available'])
+                self.assertEqual('error', card.dispatch('move', {})['state'])
 
     def test_external_partial_config_never_enables_actuators(self):
-        from device import build_plugins
+        from device import build_plugins, UnavailableCard
         with patch.dict(os.environ, {'CRUZR_Y1_BACKEND': 'external_ros'}):
             names = {card.get_tool()['name'] for card in build_plugins(
-                {'plugins': {'imu': {'enabled': True}}}, 'test', None)}
+                {'plugins': {'imu': {'enabled': True}}}, 'test', None) if not isinstance(card, UnavailableCard)}
         self.assertEqual({'imu'}, names)
 
     def test_parent_dds_environment_is_not_changed_and_rpc_mode_has_no_child(self):
@@ -103,6 +109,7 @@ class ExternalReaderTests(unittest.TestCase):
         modules = {
             'rclpy': ros, 'rclpy.executors': SimpleNamespace(ExternalShutdownException=type('ExternalShutdownException', (Exception,), {})), 'rclpy.qos': SimpleNamespace(qos_profile_sensor_data=object()),
             'nav_msgs': SimpleNamespace(), 'nav_msgs.msg': SimpleNamespace(Odometry=object()),
+            'geometry_msgs': SimpleNamespace(), 'geometry_msgs.msg': SimpleNamespace(PoseStamped=object()),
             'sensor_msgs': SimpleNamespace(),
             'sensor_msgs.msg': SimpleNamespace(Imu=object(), LaserScan=object()),
         }
@@ -111,7 +118,7 @@ class ExternalReaderTests(unittest.TestCase):
              patch('external_ros.network_settings', return_value=('192.168.1.254', '192.168.1.4', 23)), \
              patch('http.server.ThreadingHTTPServer', return_value=http) as server:
             main()
-        self.assertEqual(['/odom', '/imu', '/scan'],
+        self.assertEqual(['/odom', '/imu', '/scan', '/slam/pose'],
                          [call.args[1] for call in node.create_subscription.call_args_list])
         self.assertEqual(('127.0.0.1', 18748), server.call_args.args[0])
         http.shutdown.assert_called_once()

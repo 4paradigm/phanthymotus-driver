@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 from uuid import uuid4
 
 from common.odom import build_interface, build_sample
+from telemetry import source_timing
 from common.vendor_runtime import action_schema, tool
 from device import (_JsonSensorPlugin, LocoPlugin, WorkerError, _finite_number,
                     _require_confirmation, _acp_notify)
@@ -55,34 +56,89 @@ class ModelPlugin:
 
 class LocoStatePlugin(_JsonSensorPlugin):
     PREFIX = "loco_state"
-    DESCRIPTION = "Cruzr Y1 实测底盘里程计，body 坐标速度与原始位姿/协方差。"
+    DESCRIPTION = "Cruzr Y1 当前位姿展示 + Navi motus.odom/1 里程计；明确区分 map 定位与 odom。"
     FORMAT = "state/odom"
 
     def __init__(self, config, namespace, worker, ros2):
         super().__init__(config, namespace, worker, ros2)
         self._topic = f"/{namespace}/state/odom"
+        self._display_topic = f"/{namespace}/loco/state"
+        self._display_publisher = None
         self._source_stamp = object()
+
+    def _topics(self):
+        return [{"topic": self._display_topic, "format": "data/json",
+                 "desc": "当前位姿、朝向和速度；标明定位来源与坐标系"},
+                {"topic": self._topic, "format": "state/odom",
+                 "desc": "Navi 速度反馈，motus.odom/1，body SI 单位"}]
+
+    def get_tool(self):
+        out = super().get_tool()
+        out["topic_out"] = self._topics()
+        return out
+
+    def _ensure_ros(self):
+        super()._ensure_ros()
+        if self._display_publisher is None:
+            from std_msgs.msg import String
+            self._display_publisher = self._node.create_publisher(String, self._display_topic, 1)
 
     def _read(self):
         raw = self._worker.call("chassis.odometry")
         stamp = raw.get("timestamp")
         if stamp is not None and stamp == self._source_stamp:
             return None
-        self._source_stamp = stamp
+        if stamp is not None:
+            self._source_stamp = stamp
         twist = (raw.get("twist") or {}).get("twist") or {}
         linear, angular = twist.get("linear") or {}, twist.get("angular") or {}
         def finite(value):
             return value if isinstance(value, (int, float)) and math.isfinite(value) else None
         values = [finite(linear.get("x")), finite(linear.get("y")), None,
                   None, None, finite(angular.get("z"))]
-        return build_sample(stamp_ms=int(time.time() * 1000), twist=values,
-                            pose=raw.get("pose"), vendor=raw)
+        timing = source_timing(raw)
+        sample = build_sample(stamp_ms=timing['stamp_ns'] // 1_000_000, twist=values,
+                              pose=raw.get("pose"), vendor={**raw, 'timing': timing})
+        # A separately received map pose may be absent/stale. Never relabel wheel
+        # odometry as localization or inject map-frame position into body twist.
+        localization = raw.get("localization") or {}
+        localized = localization.get("source_state") == "running"
+        pose = localization.get("pose") if localized else (raw.get("pose") or {}).get("pose")
+        header = localization.get("header", {}) if localized else raw.get("header", {})
+        frame = header.get("frame_id") or raw.get("frame_id") or "odom"
+        position = (pose or {}).get("position")
+        orientation = (pose or {}).get("orientation")
+        yaw = None
+        if orientation and all(finite(orientation.get(k)) is not None for k in ("x", "y", "z", "w")):
+            x, y, z, w = [orientation[k] for k in ("x", "y", "z", "w")]
+            if x*x+y*y+z*z+w*w > 0:
+                yaw = math.atan2(2*(w*z+x*y), 1-2*(y*y+z*z))
+        pose_timing = source_timing(localization) if localized else timing
+        self._display = {"timestamp_ms": pose_timing['stamp_ns'] // 1_000_000,
+                         "timing": pose_timing, "odom_timing": timing, "frame_id": frame,
+                         "pose_source": "slam" if localized else "odometry",
+                         "localization_state": localization.get("source_state", "unavailable"),
+                         "position": position, "orientation": orientation,
+                         "yaw_rad": yaw, "velocity_body_mps": {"x": values[0], "y": values[1]},
+                         "yaw_rate_rad_s": values[5]}
+        return sample
+
+    def _make_message(self, payload):
+        message = super()._make_message(payload)
+        if self._display_publisher is not None:
+            self._display_publisher.publish(super()._make_message(self._display))
+        return message
 
     def _state(self):
         out = super()._state()
+        out["topic_out"] = self._topics()
+        out["display"] = getattr(self, "_display", {})
         out["odom_interface"] = build_interface(
             provides=["vx", "vy", "wz"], rate_hz=self._hz,
-            pose_drift="unbounded", timing={"stamp_source": "received"})
+            pose_drift="unbounded", timing={"stamp_source": "robot" if
+                ((self._last.get('vendor') or {}).get('timing') or {}).get('source_stamp_ns') else "received"})
+        out['source_timing'] = ((self._last.get('vendor') or {}).get('timing') or {})
+        out["odom_interface"]["topic"] = self._topic
         return out
 
 

@@ -10,6 +10,7 @@ import threading
 import time
 from pathlib import Path
 from xml.sax.saxutils import escape
+from telemetry import header_stamp_ns, source_timing
 
 
 def network_settings(environ=None, address_lookup=None):
@@ -74,10 +75,17 @@ class SnapshotBackend:
         if not math.isfinite(self.max_age_s) or self.max_age_s <= 0:
             raise ValueError('max_age_s_must_be_positive')
         self.clock, self.lock, self.samples, self.sequence = clock, threading.Lock(), {}, 0
+        self.source_stamps = {}
 
     def receive(self, source, message):
         data = message_dict(message)
+        stamp = header_stamp_ns(data.get('header'))
         with self.lock:
+            if stamp is not None and stamp <= self.source_stamps.get(source, -1):
+                return  # Repeated/regressed captures never renew sample freshness.
+            if stamp is not None:
+                self.source_stamps[source] = stamp
+            data['timing'] = source_timing(data)
             self.sequence += 1
             self.samples[source] = (self.clock(), self.sequence, data)
 
@@ -106,11 +114,18 @@ class SnapshotBackend:
         if self.clock() - received > self.max_age_s:
             return {'source_state': 'stale', 'source': source, 'age_s': self.clock() - received}
         if source == 'odom':
+            with self.lock:
+                pose_sample = self.samples.get('pose')
+            localization = {'source_state': 'loading'}
+            if pose_sample is not None:
+                age = self.clock() - pose_sample[0]
+                localization = ({**pose_sample[2], 'source_state': 'running', 'age_s': age}
+                                if age <= self.max_age_s else {'source_state': 'stale', 'age_s': age})
             # Receipt sequence works even for firmware which publishes a zero stamp.
             return {**data, 'timestamp': sequence, 'source_header': data.get('header'),
-                    'source': 'ros-adapter'}
+                    'source': 'ros-adapter', 'localization': localization}
         if source == 'imu':
-            return {'measurement': data}
+            return {'measurement': data, 'timestamp': sequence, 'timing': data['timing']}
         return {'scan': {**data, 'frame_id': data.get('header', {}).get('frame_id', '')}}
 
 
@@ -133,6 +148,7 @@ def main():
         from rclpy.qos import qos_profile_sensor_data
         from rclpy.executors import ExternalShutdownException
         from nav_msgs.msg import Odometry
+        from geometry_msgs.msg import PoseStamped
         from sensor_msgs.msg import Imu, LaserScan
         # The existing worker module supplies bounded, sampled RPC logging.
         import sys
@@ -152,7 +168,7 @@ def main():
         node = rclpy.create_node('cruzr_y1_external_reader')
         subscriptions = []
         for source, message_type, topic in (('odom', Odometry, '/odom'), ('imu', Imu, '/imu'),
-                                            ('scan', LaserScan, '/scan')):
+                                            ('scan', LaserScan, '/scan'), ('pose', PoseStamped, '/slam/pose')):
             subscriptions.append(node.create_subscription(message_type, topic,
                 lambda msg, source=source: backend.receive(source, msg), qos_profile_sensor_data))
         runner = AsyncRunner()

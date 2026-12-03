@@ -84,8 +84,8 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual([.1, .2, None, None, None, .3], data["twist"])
         self.assertEqual("motus.odom/1", data["schema"])
         self.assertEqual(raw["pose"], data["pose"])
-        self.assertEqual(raw, data["vendor"])
-        self.assertEqual("state/odom", card.get_tool()["topic_out"][0]["format"])
+        self.assertEqual(raw, {k: v for k, v in data["vendor"].items() if k != "timing"})
+        self.assertEqual("state/odom", card.get_tool()["topic_out"][1]["format"])
         self.assertEqual(["vx", "vy", "wz"], card._state()["odom_interface"]["provides"])
 
     def test_missing_estop_feedback_is_unknown(self):

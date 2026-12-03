@@ -21,6 +21,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
+from telemetry import source_timing, camera_timing, set_message_stamp
 
 
 class WorkerError(RuntimeError):
@@ -399,6 +400,7 @@ class CameraPlugin:
         self._frame_received_at = None
         self._last_error = ""
         self._metadata = {}
+        self._last_capture_key = None
 
     def get_tool(self):
         return tool(
@@ -436,6 +438,7 @@ class CameraPlugin:
             self._stop_event = threading.Event()
             self._running = True
             self._frame_received_at = None
+            self._last_capture_key = None
             self._last_error = ""
             self._thread = threading.Thread(target=self._capture_loop,
                                             name="cruzr-y1-camera-head", daemon=True)
@@ -473,6 +476,9 @@ class CameraPlugin:
         from std_msgs.msg import Header
         from sensor_msgs.msg import CompressedImage
         try:
+            key = (frame.get('stream_id'), frame.get('source_stamp_ns', frame.get('timestamp')))
+            if key[1] is not None and key == self._last_capture_key:
+                return
             width = int(frame.get("width", 0))
             height = int(frame.get("height", 0))
             step = int(frame.get("step", 0))
@@ -484,8 +490,8 @@ class CameraPlugin:
             msg = CompressedImage()
             msg.header = Header()
             now = time.time()
-            msg.header.stamp.sec = int(now)
-            msg.header.stamp.nanosec = int((now - int(now)) * 1_000_000_000)
+            timing, computation = camera_timing(frame)
+            set_message_stamp(msg.header, timing)
             msg.header.frame_id = str(frame.get("frame_id") or self._camera_id)
             msg.format = "jpeg"
             msg.data = jpeg
@@ -493,6 +499,8 @@ class CameraPlugin:
             self._metadata = {key: frame.get(key) for key in
                               ("stream_id", "frame_id", "timestamp", "width", "height",
                                "encoding", "step")}
+            self._metadata.update(timing=timing, computation=computation)
+            self._last_capture_key = key
             self._frames += 1
             self._frame_received_at = time.monotonic()
             self._last_error = ""
@@ -566,6 +574,9 @@ class DepthCameraPlugin(CameraPlugin):
         from std_msgs.msg import Header
         from sensor_msgs.msg import CompressedImage
         try:
+            key = (frame.get('stream_id'), frame.get('source_stamp_ns', frame.get('timestamp')))
+            if key[1] is not None and key == self._last_capture_key:
+                return
             width = int(frame.get("width", 0))
             height = int(frame.get("height", 0))
             step = int(frame.get("step", 0))
@@ -584,8 +595,8 @@ class DepthCameraPlugin(CameraPlugin):
             msg = CompressedImage()
             msg.header = Header()
             now = time.time()
-            msg.header.stamp.sec = int(now)
-            msg.header.stamp.nanosec = int((now - int(now)) * 1_000_000_000)
+            timing, computation = camera_timing(frame)
+            set_message_stamp(msg.header, timing)
             msg.header.frame_id = str(frame.get("frame_id") or self._camera_id)
             msg.format = "16UC1; compressedDepth zlib"
             msg.data = zlib.compress(pixels, level=1)
@@ -593,6 +604,8 @@ class DepthCameraPlugin(CameraPlugin):
             self._metadata = {key: frame.get(key) for key in
                               ("stream_id", "frame_id", "timestamp", "width", "height",
                                "encoding", "step", "is_big_endian")}
+            self._metadata.update(timing=timing, computation=computation)
+            self._last_capture_key = key
             self._frames += 1
             self._frame_received_at = time.monotonic()
             self._last_error = ""
@@ -772,20 +785,36 @@ class JointsSensorPlugin(_JsonSensorPlugin):
 
 class ImuSensorPlugin(_JsonSensorPlugin):
     PREFIX = "imu"
-    DESCRIPTION = "Cruzr Y1 底盘前侧 IMU：线加速度、角速度以及设备支持的姿态/磁场字段。"
+    DESCRIPTION = "Cruzr Y1 底盘 IMU 原始测量与源时间，展示最高 30Hz；不冒充相机 IMU。"
 
     def __init__(self, config, namespace, worker, ros2):
         super().__init__(config, namespace, worker, ros2)
+        self._hz = min(self._hz, 30.0)
         self._topic = f"/{namespace}/state/imu"
+        self._source_stamp = None
 
     def _read(self):
         raw = self._worker.call("imu.latest")
         measurement = raw.get("measurement") if isinstance(raw, dict) else None
         if measurement is None:
-            return {"available": False, "sensor_id": "imu-chassis-front",
-                    "timestamp_ms": int(time.time() * 1000)}
-        return {"available": True, "sensor_id": "imu-chassis-front",
-                "measurement": measurement, "timestamp_ms": int(time.time() * 1000)}
+            return {"available": False, "sensor_id": "imu-chassis-front"}
+        timing = source_timing(raw if raw.get('timing') else measurement)
+        stamp = timing.get('source_stamp_ns')
+        if stamp is not None and self._source_stamp is not None and stamp <= self._source_stamp:
+            return None
+        if stamp is not None:
+            self._source_stamp = stamp
+        return {"available": True, "sensor_id": "imu-chassis-front", "measurement": measurement,
+                "timestamp_ms": timing['stamp_ns'] // 1_000_000, "timing": timing,
+                "computation": {"available": False,
+                                "reason": "body_imu_camera_rotation_and_sensor_origins_not_verified"}}
+
+    def _state(self):
+        out = super()._state()
+        out['display_rate_hz'] = self._hz
+        out['camera_imu'] = {'available': False,
+                             'reason': 'no_verified_camera_from_body_imu_rotation_or_sensor_origins'}
+        return out
 
 
 class EstopSensorPlugin(_JsonSensorPlugin):
@@ -826,6 +855,9 @@ class LidarSensorPlugin:
         self._ros2 = ros2
         self._hz = max(1.0, min(float(config.get("hz", 10.0)), 30.0))
         self._topic = f"/{namespace}/scan"
+        self._json_topic = f"/{namespace}/state/laser_scan"
+        self._points_topic = f"/{namespace}/state/laser_scan/points"
+        self._json_publisher = self._points_publisher = None
         self._running = False
         self._stop_event = threading.Event()
         self._thread = None
@@ -840,7 +872,12 @@ class LidarSensorPlugin:
     def get_tool(self):
         return tool(self.PREFIX, "sensor", self.DESCRIPTION,
                     {"type": "object", "properties": {}},
-                    topic_out=[{"topic": self._topic, "format": "sensor/lidar"}])
+                    topic_out=self._topics())
+
+    def _topics(self):
+        return [{"topic": self._points_topic, "format": "sensor/pointcloud",
+                 "desc": "二维雷达扫描转 XYZ 点云，z=0；laser 坐标系，非三维雷达"},
+                {"topic": self._json_topic, "format": "data/json", "desc": "原始测距与角度，米/弧度"}]
 
     def _ensure_ros(self):
         if self._ros2 is None or self._ros2.ctx_core is None:
@@ -849,11 +886,16 @@ class LidarSensorPlugin:
             return
         from rclpy.node import Node
         from sensor_msgs.msg import LaserScan
+        from std_msgs.msg import String, UInt8MultiArray
+        from rclpy.qos import QoSProfile, ReliabilityPolicy
 
         self._node = Node("cruzr_y1_lidar", namespace=self._namespace,
                           context=self._ros2.ctx_core)
         self._ros2.executor_core.add_node(self._node)
-        self._publisher = self._node.create_publisher(LaserScan, self._topic, 10)
+        self._publisher = self._node.create_publisher(LaserScan, self._topic, 1)
+        self._json_publisher = self._node.create_publisher(String, self._json_topic, 1)
+        self._points_publisher = self._node.create_publisher(
+            UInt8MultiArray, self._points_topic, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
 
     def start(self):
         with self._lock:
@@ -862,7 +904,9 @@ class LidarSensorPlugin:
             self._ensure_ros()
             if self._thread is not None and self._thread.is_alive():
                 raise RuntimeError("previous_sensor_worker_still_stopping")
-            self._worker.call("lidar.start")
+            # Startup races the independent reader. Retry acquisition from the
+            # polling thread rather than leaving this card permanently idle.
+            self._source_started = False
             self._stop_event = threading.Event()
             self._running = True
             self._received_at = None
@@ -890,6 +934,9 @@ class LidarSensorPlugin:
         while not self._stop_event.is_set():
             started = time.monotonic()
             try:
+                if not self._source_started:
+                    self._worker.call("lidar.start")
+                    self._source_started = True
                 raw = self._worker.call("lidar.latest")
                 scan = raw.get("scan") if isinstance(raw, dict) else None
                 if scan is not None and not self._stop_event.is_set():
@@ -906,8 +953,7 @@ class LidarSensorPlugin:
         msg = LaserScan()
         msg.header = Header()
         now = time.time()
-        msg.header.stamp.sec = int(now)
-        msg.header.stamp.nanosec = int((now - int(now)) * 1_000_000_000)
+        set_message_stamp(msg.header, source_timing(scan))
         msg.header.frame_id = str(scan.get("frame_id") or "lidar-chassis-front")
         for field in ("angle_min", "angle_max", "angle_increment", "time_increment",
                       "scan_time", "range_min", "range_max"):
@@ -918,12 +964,65 @@ class LidarSensorPlugin:
         if scan.get("intensities"):
             msg.intensities = [float("nan") if value is None else float(value)
                                for value in scan["intensities"]]
+        payload = self.scan_payload(scan)
         self._publisher.publish(msg)
+        # Agent Core's sensor/data formats subscribe to String, not LaserScan.
+        # Keep native /scan for ROS consumers and declare matching preview topics.
+        if self._json_publisher is not None:
+            from std_msgs.msg import String
+            raw = String()
+            raw.data = json.dumps({k: v for k, v in payload.items() if k != "points"},
+                                  allow_nan=False, separators=(",", ":"))
+            self._json_publisher.publish(raw)
+        if self._points_publisher is not None:
+            from std_msgs.msg import UInt8MultiArray
+            from array import array
+            cloud = UInt8MultiArray()
+            cloud.data = array('B', self.pointcloud_bytes(payload))
+            self._points_publisher.publish(cloud)
         self._last = {"frame_id": msg.header.frame_id, "ranges": len(msg.ranges),
                       "timestamp_ms": int(now * 1000)}
         self._scans += 1
         self._received_at = time.monotonic()
         self._last_error = ""
+
+    @staticmethod
+    def scan_payload(scan):
+        ranges_in = scan.get("ranges")
+        fields = [scan.get(k) for k in ("angle_min", "angle_increment", "range_min", "range_max")]
+        if (not isinstance(ranges_in, list) or not 1 <= len(ranges_in) <= 20000 or
+                not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                        for v in fields) or fields[1] <= 0 or not 0 <= fields[2] < fields[3] or
+                abs(fields[0]) > 2 * math.pi or fields[1] * (len(ranges_in)-1) > 4*math.pi):
+            raise ValueError("lidar_scan_invalid")
+        minimum, maximum = scan.get("range_min"), scan.get("range_max")
+        low = float(minimum) if minimum is not None else 0.0
+        high = float(maximum) if maximum is not None else float("inf")
+        angle_min = float(scan.get("angle_min") or 0)
+        increment = float(scan.get("angle_increment") or 0)
+        points = []
+        ranges = []
+        for index, value in enumerate(scan.get("ranges") or []):
+            valid = (isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and
+                     value > 0 and low <= value <= high)
+            ranges.append(float(value) if valid else None)
+            if valid:
+                angle = angle_min + index * increment
+                points.append({"x": value * math.cos(angle), "y": value * math.sin(angle)})
+        return {"valid": True, "units": {"range": "m", "angle": "rad"},
+                "header": scan.get('header'), "timing": source_timing(scan),
+                "frame_id": scan.get("frame_id", "laser"), "angle_min": angle_min,
+                "angle_increment": increment, "range_min": minimum, "range_max": maximum,
+                "ranges": ranges, "points": points, "valid_points": len(points)}
+
+    @staticmethod
+    def pointcloud_bytes(payload):
+        # Same native envelope as kuavo5-w: uint32 step/count, then float32
+        # x/y/z/intensity. Distances stay in the actual laser frame, z=0.
+        import struct
+        points = payload["points"]
+        return struct.pack('<II', 16, len(points)) + b''.join(
+            struct.pack('<ffff', p["x"], p["y"], 0., 0.) for p in points)
 
     def _state(self):
         age = None if self._received_at is None else time.monotonic() - self._received_at
@@ -931,7 +1030,8 @@ class LidarSensorPlugin:
         if self._running and not self._last_error:
             state = "loading" if age is None else "stale" if age > 3 else "running"
         result = {"state": state, "age_s": age,
-                  "topic_out": [{"topic": self._topic, "format": "sensor/lidar"}],
+                  "topic_out": self._topics(),
+                  "native_topic": {"topic": self._topic, "type": "sensor_msgs/msg/LaserScan"},
                   "scans_published": self._scans, "latest": self._last}
         if self._last_error:
             result["message"] = self._last_error
@@ -951,6 +1051,31 @@ class LidarSensorPlugin:
             return _failure(exc)
 
 
+class UnavailableCard:
+    """Advertise the card and its real status without issuing SDK RPCs."""
+    def __init__(self, card):
+        self._tool = card.get_tool()
+        self.reason = ("external_ros 模式未接通此能力；当前原厂 container 模式与文档高层 ROSA SDK 不兼容。"
+                       "需完成专用桥接或提供兼容 SDK 后切换 rosa_rpc。")
+        self._tool = {**self._tool, "available": False,
+                      "description": "[未接通] " + self._tool.get("description", "") + " " + self.reason}
+
+    def get_tool(self):
+        return self._tool
+
+    def start(self):
+        return {"state": "error", "available": False, "error": self.reason}
+
+    def stop(self):
+        return {"state": "idle", "available": False}
+
+    def dispatch(self, action, args):
+        if action == "stop":
+            return self.stop()
+        return {"state": "unavailable" if action in ("info", "read") else "error",
+                "available": False, "error": self.reason, "backend": "external_ros_readonly"}
+
+
 def build_plugins(config: dict, _namespace: str, _ros2):
     worker_config = config.get("worker", {})
     worker = WorkerClient(
@@ -963,13 +1088,6 @@ def build_plugins(config: dict, _namespace: str, _ros2):
     backend = os.environ.get("CRUZR_Y1_BACKEND", worker_config.get("backend", "external_ros"))
     if backend not in ("external_ros", "rosa_rpc"):
         raise ValueError("unknown Cruzr Y1 backend")
-    if backend == "external_ros":
-        # Do not advertise unsupported control or poll unavailable SDK-only sensors.
-        supported = {"imu", "laser_scan", "loco_state", "model"}
-        plugins = {name: {**settings, "enabled": settings.get("enabled", False) and name in supported}
-                   for name, settings in plugins.items()}
-        for name in ("loco", "arm", "light"):
-            plugins[name] = {"enabled": False}
     result = []
     model = ModelPlugin(plugins.get("model", {}))
     gate = MotionGate()
@@ -1009,4 +1127,8 @@ def build_plugins(config: dict, _namespace: str, _ros2):
                                             gate=gate if resource == "base" else None))
     if plugins.get("model", {}).get("enabled", False):
         result.append(model)
+    if backend == "external_ros":
+        supported = {"imu", "laser_scan", "loco_state", "model"}
+        result = [card if card.get_tool()["name"] in supported else UnavailableCard(card)
+                  for card in result]
     return result

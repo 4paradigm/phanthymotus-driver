@@ -26,13 +26,13 @@ CRUZR_Y1_ROBOT_DOMAIN=23
 
 驱动启动独立 reader 进程，基于 `eno1` 实际 IPv4 生成专用 FastDDS UDP 配置，单独加入 domain 23。读取 BEST_EFFORT、有限队列的 `/odom`、`/imu`、`/scan`；父进程保持原有 loopback domain 42 和共享 DDS profile。reader 异常退出每 5 秒重试，驱动退出时回收子进程。源地址必须与机器人处于同一 /24 子网，禁止使用 domain 42 接入机器人网络。无需 privileged 容器、SSH、ROS discovery server 或额外 Python 依赖。
 
-默认只注册 `loco_state`、`imu`、`laser_scan`、`model` 四张卡；其中 `model` 仍需提供真实 URDF。其他卡不会被作为已接通能力注册，避免持续轮询不存在的 SDK。manifest 保留完整 SDK 模式的卡片定义。数据缓存每路只保留最新一份，默认超过 1 秒未更新即报 stale；尚未收到则报 loading，不生成零值、假急停状态或控制命令。loading/stale 以正常 RPC 数据状态传输并由卡片客户端拒绝作为新样本，避免断线期间高频轮询产生大量访问错误日志；真正的 RPC 错误仍逐次记录。`/health` 展示后端、实际收到的源及数据年龄；ready 表示三路数据均新鲜，不代表具备运动控制能力。
+默认注册完整卡片列表。`loco_state`、`imu`、`laser_scan` 接入原生 ROS 数据，`model` 仍需提供真实 URDF（资源工具可能不显示在传感器卡片列表）。其他卡片以 `[未接通]` 描述和 `available=false` 明确说明 SDK/运行模式限制，info 返回 unavailable，start/运动请求报错且不会发送硬件 RPC；停止返回 idle。卡片可见不表示能力已接通，也不会轮询不存在的 SDK。数据缓存每路只保留最新一份，默认超过 1 秒未更新即报 stale；尚未收到则报 loading，不生成零值、假急停状态或控制命令。loading/stale 以正常 RPC 数据状态传输并由卡片客户端拒绝作为新样本，避免断线期间高频轮询产生大量访问错误日志；真正的 RPC 错误仍逐次记录。`/health` 展示后端、实际收到的源及数据年龄；ready 表示三路数据均新鲜，不代表具备运动控制能力。
 
 ```sh
 curl -fsS http://127.0.0.1:18748/health
 ```
 
-2026-12-03 对导航板的只读检查确认：固件 `0.10.0+build.78`，原生 `ros-adapter.service` 启用 domain 23，配置中打开 IMU、odom、ToF 等桥接；二进制包含 `/odom`、`/imu`、`/scan` 标准消息接口。本实现只使用上述三个确认的标准 topic；后续已在运控板原厂 ROS 容器通过单播探测收到三路数据（10 秒内 odom 496 条、IMU 2023 条、scan 152 条）；Jetson 端仍待接入验证。没有根据二进制方法名猜测控制协议。
+2026-12-03 对导航板的只读检查确认：固件 `0.10.0+build.78`，原生 `ros-adapter.service` 启用 domain 23，配置中打开 IMU、odom、ToF 等桥接；二进制包含 `/odom`、`/imu`、`/scan` 标准消息接口。本实现使用三路标准传感器 topic，并可选接收 `/slam/pose` 供定位展示；后续已在运控板原厂 ROS 容器通过单播探测收到三路数据（10 秒内 odom 496 条、IMU 2023 条、scan 152 条）；后续也已在外挂 Jetson 上验证原生数据、预览端口与框架本机 DDS 输出。没有根据二进制方法名猜测控制协议。
 
 导航板系统 Python 3.11 与 `/opt/python3.12` 均未找到可导入的 `rosa` / `cruzry1`。后续运控板检查在原厂容器中找到 `rosa_py 2.0.0`，但缺少本 worker 所需的 `RobotAppContext` / `rosa.hardware`；还找到多套模型候选，尚未确认哪套与当前 Y1 实机一致。详见 [两板检查记录](BOARD_INSPECTION.md)。相机、关节、电池/急停/底盘状态、导航及运动控制仍需官方 SDK 与实际服务发现；只把私钥放入 Jetson 并不能自动提供这些能力。
 
@@ -49,7 +49,7 @@ docker exec embodied-ubtrobot-cruzr-y1 bash -lc \
 
 成功会输出 `result=PASS`，`core.received` 三项均大于零，随后回收临时 reader。更换网口名时同时修改部署参数和命令中的 `--interface`。错误中出现 `robot_source_loading/stale` 时，先检查网口地址、链路、导航板 `ros-adapter.service` 和 domain 23；不要把框架的 domain 42/profile 改成机器人网络配置。
 
-本次在运控板原厂 ROS Humble 容器上运行了同一份 reader、WorkerClient 和卡片代码，验证三路消息都能转发到 loopback domain 42。仍未在尚未接入的外挂 Jetson 上构建、运行完整镜像，因此 JetPack/基础镜像兼容性与该板的网卡配置需在现场确认。
+已在运控板原厂 ROS Humble 容器及外挂 Jetson 上运行同一份 reader、WorkerClient 和卡片代码，验证原生三路数据、激光点云/JSON、位姿展示/odom 都能到达 loopback domain 42。Jetson 上的测试修复先备份后更新到现有容器；这不代替新镜像的 CI 构建验证，重新创建旧镜像容器会丢失热修复。
 
 ## 可选：SDK worker 与 SSH 转发
 
@@ -80,12 +80,12 @@ ssh -NT -i ~/.ssh/3rbadm_id -o BatchMode=yes -o IdentitiesOnly=yes \
 | `camera_left_arm`、`camera_right_arm` 及各自 `_depth` | 传感器；左右腕 RGB-D | 位置命名明确，两路流独立启停 |
 | `camera_front`、`camera_rear` | 传感器；底盘前后双目中的左目彩色流 | 根据设备报告的流类型和 viewpoint 查询实际 ID |
 | `camera_left_depth`、`camera_right_depth` | 传感器；底盘左右 ToF 深度 | 查询设备实际深度流，要求支持标准深度 profile |
-| `laser_scan` | 传感器；前侧二维扫描 `sensor_msgs/LaserScan` / `sensor/lidar` | 使用 Tianyi 二维扫描卡名称，不与 G1 的 `lidar_cloud` 三维点云混淆 |
+| `laser_scan` | 传感器；首口 `sensor/pointcloud`、次口 `data/json`，保留原生 ROS `/scan` | 对齐 Kuavo5-w：`UInt8MultiArray`，小端 step/count + float32 XYZI，z=0；不是三维雷达 |
 | `joints` | 传感器；实测位置、可选速度和力矩 | 提供实际 URDF 后输出 `sensor/skeleton`；无模型时明确降级 `data/json`，避免显示错误的默认人形几何 |
 | `model` | 资源；返回实际 URDF | 与 Tianyi/G1 的 `model` 资源契约一致；无资产则返回 unavailable，不伪造模型 |
-| `imu` | 传感器；底盘前侧测量 JSON | 与成熟驱动同名；保留 ROSA 的可用字段，不补零伪造姿态 |
+| `imu` | 传感器；底盘原始测量 JSON，最高 30Hz | 对齐 PR519 的源时间/采集语义；源时钟未验证，不冒充相机 IMU 计算口 |
 | `estop` | 传感器；底盘及关节急停反馈 | 缺失反馈时返回 `null` / 不完整覆盖；不会把未知报告成急停已解除 |
-| `loco_state` | 传感器；底盘里程计 `state/odom` | 使用 `common.odom` 的 `motus.odom/1`、`odom_interface`；保留原始位姿/协方差，未测轴为 null |
+| `loco_state` | 传感器；首口当前位姿 `data/json`，次口 Navi `state/odom` | 展示可选 map 定位，缺失时明确回退 odom；Navi 保持 body 速度与 `motus.odom/1`，不混入 map 位姿时间 |
 | `chassis_state` | 传感器；底盘模式、moving、estop、fault | 与里程计、运动命令职责分开 |
 | `nav` | 执行；`move_to(x,y,yaw,map_uuid,speed)`、`cancel`、`action_status` | 使用 Tianyi 导航卡名称及 move_to/cancel 动作；速度明确为 m/s，yaw 为 rad |
 | `localization` | 执行；`localize`、`cancel`、`action_status` | 调用内置 Localization 技能，可能重新定位；不是轮速里程计 |
@@ -94,6 +94,18 @@ ssh -NT -i ~/.ssh/3rbadm_id -o BatchMode=yes -o IdentitiesOnly=yes \
 所有传感器支持 `start`、`stop`、`info`。以上是共享语义的对齐，不宣称 Y1 支持 G1 的步态、预置手势、遥操控制权交接或其他硬件专有动作。
 
 传感器 start/stop 分别确认生命周期 running/idle；data_state 和 info 的动态 state 保留 loading、stale、error 等真实采集状态。运行确认不表示已有有效样本。相机启动 RPC 的 streams 只返回本次请求解析出的流，active_streams 单独列出整台设备已启用的流，卡片只采集和关闭自己请求的流，与 RGB/深度启动顺序无关。
+
+
+## 展示与空间计算输入（参照 PR519）
+
+本驱动参考 [Tianyi PR519](https://github.com/4paradigm/phanthymotus-driver/pull/519) 的生产者语义：展示口与计算口分开；原始 ROS `header.stamp` 保留为整数纳秒，单独保留接收时间，不在轮询时刷新测量时间。重复或倒退的非零源时间不更新 reader 缓存；这类来源需要恢复时间递增或重启 reader 建立新会话。缺失源时间时明确标记 read_completion，不凭 SDK timestamp 数值大小猜时间单位。`clock_mapping.verified=false` 表示未完成跨板时钟标定，不能据此声称硬件同步。
+
+- IMU 展示从原来的 50Hz 降到最高 30Hz，保留原始测量与协方差，重复源样本不重发。当前是底盘 IMU；缺少真实 camera_from_sensor 旋转、传感器原点和平移，不声明 PR519 的相机 `sensor/imu` 计算口，也不填单位矩阵/零杆臂。info 明确返回 camera_imu unavailable。
+- `loco_state` 提供 `/<ns>/loco/state`（data/json）和 `/<ns>/state/odom`（state/odom）。展示口包含 position、orientation、yaw_rad、body 速度及明确的 frame/来源；存在新鲜 `/slam/pose` 时使用其独立源时间，否则明确显示 odometry/loading/stale。Navi 的速度与时间来自底盘 odom，不会用另一时刻的 map 定位替换。未测轴保持 null。
+- 激光按 Kuavo5-w 输出 `/<ns>/state/laser_scan/points`（sensor/pointcloud）和 `/<ns>/state/laser_scan`（data/json）；原生 `/<ns>/scan`（LaserScan）继续供 ROS 消费者使用，不再错误声明为前端 JSON 格式。点云保持真实 laser 轴，不捏造安装到 body 的变换。启动阶段 reader 暂未就绪会自动重试。
+- SDK 相机 display header 优先保留明确的源时间；未知 timestamp 单位不猜测，缺失时仅标记展示读取时间。重复帧标识不重复编码/发布。相机 info 的 `metadata.computation` 明确表明尚未验证 registered RGB-D 几何与 capture clock，不声明已提供 PR519 的校准计算输入。当前相机仍未接通；后续接入需要同一采集 owner、真实 K/深度单位、共享 RGB-D 时钟及真实外参，不能用这次格式修复代替这些验证。
+
+升级后需刷新驱动工具列表。旧画布激光节点如果仍保存 `sensor/lidar` 或旧 `/scan` 端口，应重新添加该卡或重新绑定到新 pointcloud 输出；`loco_state` 的展示和 Navi 连接也应分别选择对应的新端口。
 
 ## 动作完成与冲突处理
 
