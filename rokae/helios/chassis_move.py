@@ -5,9 +5,8 @@ explicit duration, an immediate `stop`, `x-completion` via Agent Core ACP and
 `x-resource: base`. Speed reaches the chassis through the vendor VMR AMR SDK
 third-party speed control (`nav.set_third_speed_ctrl` /
 `send_third_expected_speed` / `close_third_speed_ctrl`), which runs in a
-separate worker process (see chassis_sdk_worker.py). The vendor SDK is not part
-of this repository or the image; it is installed on the robot and mounted
-read-only (deploy/service.yml), as for the Helios odometry and spatial-map cards.
+separate worker process (see chassis_sdk_worker.py). The vendor SDK binaries are not committed to this repository. The image build
+downloads the pinned SDK and CPython 3.12 runtime and verifies their SHA256 values.
 """
 
 from __future__ import annotations
@@ -106,7 +105,7 @@ class SdkWorkerLink:
         sdk_dir = self._config.get("chassis_sdk_dir", "")
         lib_dir = os.path.join(sdk_dir, self._config.get("chassis_sdk_lib_subdir", "lib"))
         if not sdk_dir or not os.path.isdir(lib_dir):
-            return False, f"vendor chassis SDK not mounted at {lib_dir}"
+            return False, f"vendor chassis SDK missing from image at {lib_dir}; rebuild the driver image with the pinned SDK"
         return True, lib_dir
 
     def ensure_started(self, timeout_s=WORKER_READY_TIMEOUT_S):

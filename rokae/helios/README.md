@@ -59,7 +59,17 @@
 
 速度经厂家 VMR AMR SDK 的第三方控速下发（`set_third_speed_ctrl` → 50 Hz `send_third_expected_speed` → 零速 → `close_third_speed_ctrl`），在独立 worker 进程内运行：每次移动自带截止时间，Driver 退出或 worker 被杀时底盘因收不到速度指令自动停车（厂家示例说明）。`info` 与每次移动结果附带里程计实测位移（前进/左移/转角）。
 
-厂家 SDK 只有 CPython 3.12 版，而 ROS Humble 是 3.10，所以 SDK 在独立的 3.12 worker 进程中运行。厂家 SDK 和它的 Python 3.12 都不进 Git、不进镜像：与 Helios 里程计、地图卡相同，安装在机器人本体上，由 `deploy/service.yml` 只读挂载到 `/opt/vmr-sdk` 和 `/opt/sdk-python`（宿主机路径用 `HELIOS_VMR_SDK_DIR` / `HELIOS_SDK_PYTHON_DIR` 设置，默认 `/home/admin/helios-dev/native-odom-runtime/{vmr-sdk,sdk-python}`）。未挂载时镜像照常启动，卡片照常注册，`info` 显示 SDK 不可用，`move` 明确报错，其他卡不受影响。
+### Vendor SDK distribution
+
+The image downloads [VMR AMR SDK 2.1.51](https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/rokae/VMR_AMR_SDK_arm_SDK-2.1.51_e22f4_py312_20261027084829.zip) at build time and verifies SHA256 `1f0f875c91455ce6bd274060cf2e435cfec94aabeb7019546290c54235f13784` before extraction. Only `base_sdk/lib/` is installed in `/opt/vmr-sdk/lib/`; examples, backend and documentation are excluded. Archives are removed in the same build layer. Vendor binaries remain outside Git.
+
+The worker uses bundled python-build-standalone CPython 3.12.16 aarch64 (`20261110`, `install_only_stripped`) in `/opt/sdk-python`. Downloads use [npmmirror](https://registry.npmmirror.com/-/binary/python-build-standalone/20261110/cpython-3.12.16%2B20261110-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz), with a [GitHub fallback](https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.12.16%2B20261110-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz), and verify SHA256 `b6a41defec4975d94b4ff1950236e7383e5c02ba40ea48c9ec33c66087a35aab`.
+
+Downloads have socket and attempt timeouts, retries and progress output. The build checks the Python version and imports `nav`, `py_client_common`, `odometry` and `exception` with the SDK library paths set. Missing runtime files report an image rebuild error. The existing GStreamer and Orbbec layers are unchanged; the new layer follows them.
+
+Verified archive contents add **137,028,618 bytes (130.68 MiB) of regular-file content**: 55,880,284 bytes of SDK libraries and 81,148,334 bytes of Python runtime. This is not a measured Docker image or compressed-layer delta: local Docker socket access was denied, so the ARM64 image build, imports and actual image size await bot validation. The larger image removes manual SDK installation on each robot and pins the same runtime bytes by hash.
+
+`deploy/service.yml` no longer mounts the host SDK/Python directories. Configuration paths remain `/opt/vmr-sdk` and `/opt/sdk-python/bin/python3.12`. The spatial-map card (#614) can independently keep its read-only host mounts; these deployment choices do not conflict. Motion and lateral opt-ins are unchanged. iNex SDK is not downloaded or included by this image.
 
 **默认关闭**：移动功能需部署时显式开启（`HELIOS_CHASSIS_MOTION_ENABLED=1`；bot 测试脚本用 `curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo HELIOS_CHASSIS_MOTION_ENABLED=1 bash -s -- <镜像>`，网页控制台部署则写入 `/opt/phanthy-motus/.env`），未开启时 `move` 被拒绝。底盘异常状态未知（worker 启动后尚未收到首条异常上报，或 SDK 无异常设备）时同样拒绝移动。
 
@@ -85,7 +95,7 @@
 
 默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
 
-`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。关节和电池通过 WebSocket 只读订阅。镜像不包含厂家 SDK；`base_drive` 的 worker 进程运行从机器人本体只读挂载的底盘 SDK（见上文移动卡说明），未挂载时仅该卡不可用。
+`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。关节和电池通过 WebSocket 只读订阅。`base_drive` 的 worker 使用镜像内经哈希校验的底盘 SDK 和独立 Python 3.12；分发方式与构建验证限制见上文。
 
 ## RGB 相机
 
@@ -138,4 +148,4 @@ python scripts/check_service_yml.py rokae/helios
 
 正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。已有手工调试部署不能替代 bot 镜像验证。此分支尚未完成正式构建、部署或验收，检查范围见 [VALIDATION.md](VALIDATION.md)。
 
-模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。本次不包含 STL、原厂 SDK 二进制、机器人访问令牌或机器专用的开机服务。
+模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。Git 中不包含 STL、原厂 SDK 二进制、机器人访问令牌或机器专用的开机服务。

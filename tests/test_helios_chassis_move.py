@@ -389,11 +389,11 @@ def test_move_refused_when_disabled_sdk_missing_or_chassis_in_exception(monkeypa
     monkeypatch.delenv("HELIOS_CHASSIS_MOTION_ENABLED")
 
     move, link, _ = card()
-    link.available = (False, "vendor chassis SDK not mounted at /opt/vmr-sdk/lib")
-    with pytest.raises(RuntimeError, match="not mounted"):
+    link.available = (False, "vendor chassis SDK missing from image at /opt/vmr-sdk/lib; rebuild the driver image")
+    with pytest.raises(RuntimeError, match="missing from image"):
         move.dispatch("move", {"vx": 0.1, "duration_s": 1})
     info = move.dispatch("info", {})
-    assert info["sdk_available"] is False and "not mounted" in info["sdk_detail"]
+    assert info["sdk_available"] is False and "missing from image" in info["sdk_detail"]
 
     move, link, _ = card()
     link.exception_level = 1
@@ -607,8 +607,8 @@ def test_missing_sdk_is_reported_without_starting_a_process(tmp_path):
     link = SdkWorkerLink({"chassis_sdk_dir": str(tmp_path / "absent")}, lambda *e: None,
                          popen=lambda *a, **k: pytest.fail("must not spawn"))
     available, detail = link.sdk_status()
-    assert not available and "not mounted" in detail
-    with pytest.raises(RuntimeError, match="not mounted"):
+    assert not available and "missing from image" in detail
+    with pytest.raises(RuntimeError, match="missing from image"):
         link.ensure_started()
 
 
@@ -752,17 +752,21 @@ def test_wake_brake_is_tolerated_only_before_motion_and_only_briefly():
     assert worker._blocked() == "chassis exception level 1"
 
 
-def test_vendor_sdk_is_mounted_from_the_robot_not_built_into_the_image():
+def test_vendor_sdk_is_hash_pinned_in_image_without_host_mounts():
     from pathlib import Path
     root = Path(__file__).parents[1] / "rokae/helios"
     dockerfile = (root / "Dockerfile").read_text()
-    assert "VMR_SDK_URL" not in dockerfile and "sdk-python" not in dockerfile.split("# Vendor chassis SDK")[0]
-    assert not any(line.startswith(("RUN", "COPY", "ADD")) and ("vmr-sdk" in line or "sdk-python" in line)
-                   for line in dockerfile.splitlines())
+    assert "ARG VMR_SDK_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/rokae/" in dockerfile
+    assert "ARG VMR_SDK_SHA256=1f0f875c91455ce6bd274060cf2e435cfec94aabeb7019546290c54235f13784" in dockerfile
+    assert "ARG SDK_PYTHON_SHA256=b6a41defec4975d94b4ff1950236e7383e5c02ba40ea48c9ec33c66087a35aab" in dockerfile
+    assert "registry.npmmirror.com" in dockerfile and "github.com/astral-sh/python-build-standalone" in dockerfile
+    assert 'sha256sum -c -' in dockerfile
+    assert 'build_extract.py /tmp/vmr-sdk.zip /opt/vmr-sdk/lib' in dockerfile
+    assert 'import nav, py_client_common, odometry, exception' in dockerfile
     service = (root / "deploy/service.yml").read_text()
-    # Same variables and container paths as the Helios spatial-map card, read-only.
-    assert "${HELIOS_SDK_PYTHON_DIR:-/home/admin/helios-dev/native-odom-runtime/sdk-python}:/opt/sdk-python:ro" in service
-    assert "${HELIOS_VMR_SDK_DIR:-/home/admin/helios-dev/native-odom-runtime/vmr-sdk}:/opt/vmr-sdk:ro" in service
+    assert "HELIOS_SDK_PYTHON_DIR" not in service and "HELIOS_VMR_SDK_DIR" not in service
+    assert ":/opt/sdk-python" not in service and ":/opt/vmr-sdk" not in service
+    assert "HELIOS_CHASSIS_MOTION_ENABLED" in service and "HELIOS_CHASSIS_ALLOW_LATERAL" in service
     import yaml
     config = yaml.safe_load((root / "config.yaml").read_text())
     assert config["chassis_sdk_dir"] == "/opt/vmr-sdk" and config["chassis_sdk_python"] == "/opt/sdk-python/bin/python3.12"

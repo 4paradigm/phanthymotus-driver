@@ -14,7 +14,7 @@ camera_publish_fps: 15
 imu_cameras:
   head: {uid: gmsl2-0, frame_id: helios_gemini_head_imu_frame}
   chest: {uid: gmsl2-2, frame_id: helios_gemini_chest_imu_frame}
-# Chassis movement (base_drive) via the vendor VMR AMR SDK (mounted from the robot, see deploy/service.yml).
+# Chassis movement (base_drive) via the vendor VMR AMR SDK (bundled in the image; see Dockerfile).
 chassis_motion_enabled: false  # opt in per deployment: HELIOS_CHASSIS_MOTION_ENABLED=1
 chassis_sdk_dir: /opt/vmr-sdk
 chassis_sdk_lib_subdir: lib
