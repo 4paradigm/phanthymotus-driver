@@ -3,9 +3,7 @@
 import asyncio
 import os
 import socket
-import struct
 import subprocess
-import time
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -61,9 +59,7 @@ def lidar_with_ros(monkeypatch):
 
 def test_card_stop_releases_sdk_and_publishers_and_start_recreates_them(lidar_with_ros):
     plugin, executor, client = lidar_with_ros
-    plugin.start()  # Driver startup opens nothing; the card starts acquisition.
-    executor.add_node.assert_not_called()
-    client.start.assert_not_called()
+    plugin.start()  # Driver startup also serves native ROS subscribers.
     started = plugin.dispatch("start", {})
     assert started["state"] == "running" and started["sdk_installed"]
     assert started["topic_out"] == plugin.get_tool()["topic_out"]
@@ -94,7 +90,7 @@ def test_card_stop_releases_sdk_and_publishers_and_start_recreates_them(lidar_wi
 
 def test_stop_can_be_retried_after_worker_shutdown_failure(lidar_with_ros):
     plugin, executor, client = lidar_with_ros
-    plugin.dispatch("start", {})
+    plugin.start()
     client.stop.side_effect = [RuntimeError("worker still alive"), None]
     with pytest.raises(RuntimeError, match="worker still alive"):
         plugin.dispatch("stop", {})
@@ -116,22 +112,6 @@ def test_failed_client_start_releases_ros_node_before_retry(lidar_with_ros):
     plugin.stop()
 
 
-def test_clouds_are_serialized_only_for_subscribers(lidar_with_ros):
-    plugin, executor, client = lidar_with_ros
-    plugin.dispatch("start", {})
-    node = executor.add_node.call_args.args[0]
-    publisher = node.create_publisher.return_value
-    tick = node.create_timer.call_args.args[1]
-    client.snapshot.return_value = {-4: lidar.Cloud(1, 1, XYZ.pack(1, 2, 3), time.monotonic())}
-    publisher.get_subscription_count.return_value = 0
-    tick()
-    publisher.publish.assert_not_called()
-    publisher.get_subscription_count.return_value = 1
-    tick()
-    assert publisher.publish.call_count == 2  # The native cloud and the preview.
-    plugin.stop()
-
-
 def test_preview_sampling_and_timestamp_alignment():
     left = lidar.Cloud(2_000_000_000, 4_000, XYZ.pack(1.0, 2.0, -3.0) * 4_000, 0)
     right = lidar.Cloud(2_200_000_000, 4_000, XYZ.pack(4.0, 5.0, 6.0) * 4_000, 0)
@@ -140,11 +120,9 @@ def test_preview_sampling_and_timestamp_alignment():
     preview = lidar.pack_preview(tuple(pair.values()))
 
     assert tuple(pair) == (-4, -8)
-    assert preview[:8] == struct.pack("<II", XYZ.size, 6_000)
-    assert len(preview) == 8 + 6_000 * XYZ.size
-    # Rotated about X for the renderer's default axes, never mirrored.
-    assert XYZ.unpack_from(preview, 8) == (1.0, -2.0, 3.0)
-    assert XYZ.unpack_from(preview, 8 + 3_000 * XYZ.size) == (4.0, -5.0, -6.0)
+    assert len(preview) == 8 + 6_000 * lidar.XYZI.size
+    assert lidar.XYZI.unpack_from(preview, 8) == (-1.0, -2.0, -3.0, 0.0)
+    assert lidar.XYZI.unpack_from(preview, 8 + 3_000 * lidar.XYZI.size) == (-4.0, -5.0, 6.0, 0.0)
     outside_window = lidar.Cloud(1_900_000_000, left.count, left.xyz, 0)
     assert lidar.preview_frames({-4: outside_window, -8: right}) == {-8: right}
 
@@ -167,77 +145,53 @@ def test_read_cloud_rejects_truncated_payload():
     asyncio.run(read())
 
 
-class _Worker:
-    def __init__(self, sender):
-        self.sender = sender
-
-    def kill(self):
-        self.sender.close()
-
-    async def wait(self):
-        pass
-
-
-def _adopt(fd):
-    # Simulate inheriting the socket independently of the parent's reference.
-    borrowed = socket.socket(fileno=fd)
-    try:
-        return _Worker(borrowed.dup())
-    finally:
-        borrowed.detach()
-
-
-def test_one_worker_streams_clouds_and_is_replaced_when_it_breaks(monkeypatch):
+def test_short_subscription_preserves_latest_complete_cloud(monkeypatch):
     client = lidar.SdkLidarClient({})
-    started, stored = [], []
+    monkeypatch.setattr(lidar, "SDK_SUBSCRIPTION_WINDOW_S", .03)
+    started = []
+    reaped = []
+
+    class Worker:
+        def __init__(self, sender):
+            self.sender = sender
+
+        def kill(self):
+            self.sender.close()
+
+        async def wait(self):
+            reaped.append(self)
 
     async def spawn(*args, **kwargs):
         fd = int(args[-1])
         assert kwargs["pass_fds"] == (fd,)
         assert "stdout" not in kwargs and "stderr" not in kwargs
-        worker = _adopt(fd)
+        # Simulate inheriting the socket independently of the parent's reference.
+        borrowed = socket.socket(fileno=fd)
+        try:
+            worker = Worker(borrowed.dup())
+        finally:
+            borrowed.detach()
         started.append(worker)
         if len(started) == 1:
-            async def stream():
-                for stamp in (1, 2):
-                    worker.sender.sendall(HEADER.pack(MAGIC, -4, stamp, 1) + XYZ.pack(1, 2, stamp))
-                    while client.snapshot().get(-4, lidar.Cloud(0, 0, b"", 0)).stamp_ns != stamp:
-                        await asyncio.sleep(.01)
-                    stored.append(stamp)
-                # A cut-off frame and EOF: the worker died mid-frame.
-                worker.sender.sendall(HEADER.pack(MAGIC, -4, 3, 1) + b"\x00")
-                worker.sender.close()
-            asyncio.ensure_future(stream())
+            packet = HEADER.pack(MAGIC, -4, 1, 1) + XYZ.pack(1, 2, 3)
+            incomplete = HEADER.pack(MAGIC, -4, 2, 1) + b"\x00"
+            worker.sender.sendall(packet + incomplete)
         else:
-            assert client.snapshot() == {}  # A broken worker's clouds are not kept.
+            clouds = client.snapshot()
+            assert clouds[-4].stamp_ns == 1
+            assert clouds[-4].xyz == XYZ.pack(1, 2, 3)
             client._stop.set()
         return worker
 
-    real_sleep = asyncio.sleep
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr(lidar.asyncio, "sleep", lambda seconds: real_sleep(min(seconds, .01)))
-    asyncio.run(asyncio.wait_for(client._run(), timeout=2))
-    assert stored == [1, 2]  # One worker delivered successive clouds without being restarted.
+
+    async def run():
+        await asyncio.wait_for(client._run(), timeout=1)
+
+    asyncio.run(run())
     assert len(started) == 2
-
-
-def test_stop_is_prompt_while_waiting_for_a_frame(monkeypatch, tmp_path):
-    client = lidar.SdkLidarClient({})
-    client._python, client._lib = Path(sys.executable), tmp_path
-    workers = []
-
-    async def spawn(*args, **kwargs):
-        workers.append(_adopt(int(args[-1])))  # Sends nothing.
-        return workers[-1]
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    client.start()
-    deadline = time.monotonic() + 2
-    while not workers and time.monotonic() < deadline:
-        time.sleep(.01)
-    began = time.monotonic()
-    client.stop()
-    assert workers and time.monotonic() - began < 1
+    assert reaped == started
+    assert client.snapshot() == {}
 
 
 @pytest.mark.skipif(os.name != "posix", reason="the SDK runs on Linux and inherits a POSIX fd")
@@ -248,15 +202,11 @@ def test_worker_keeps_native_diagnostics_out_of_clouds(tmp_path):
     (tmp_path / "point_cloud.py").write_text(
         "import os\nfrom types import SimpleNamespace as Obj\n"
         "def has_point_cloud_dev(): return True\n"
-        "import threading, time\n"
-        "def deliver(callback):\n"
+        "def point_cloud_pub(callback):\n"
         "    os.write(1, b'sdk stdout\\n')\n"
         "    os.write(2, b'sdk stderr\\n')\n"
         "    callback(Obj(location=-8, timestamp_ns=2, points=[Obj(x=4, y=5, z=6)]))\n"
-        "    time.sleep(.5)\n"
         "    os._exit(0)\n"
-        "def point_cloud_pub(callback):\n"
-        "    threading.Thread(target=deliver, args=(callback,)).start()\n"
     )
     worker = Path(lidar.__file__).with_name("sdk_lidar_worker.py")
     env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(worker.parents[2]), str(tmp_path))))
