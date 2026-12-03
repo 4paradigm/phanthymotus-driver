@@ -115,3 +115,7 @@ This was a locally built preview image, not the bot image; the bot-image test fo
 - The controller's own command timeout and whether obstacle avoidance applies during SDK speed control are not documented by the vendor.
 - Charging interlock: the card does not yet refuse moves while charging; a reliable charging signal still has to be identified.
 - Whether `exception_state` always delivers the current level on subscription. On the robot it arrived right after the worker started; if it ever does not, moves are refused until the next report.
+
+## Stop acknowledgement and timeout
+
+For an active move, `stop_move` / `stop` returns `stop_requested: true`, `stopped: false`, `state: stopping`; this is a request acknowledgement, not proof of standstill. Normal `move_done(cancelled)` completes cancellation. If it is missing for 2 s (including a vendor SDK send that blocks), the driver kills the worker and waits for process exit before clearing the active action. The terminal result is `error` with `stop_reason: stop_timeout`; it does not claim physical standstill. The vendor's missing-command timeout then applies. An old stop timer checks the action ID and cannot terminate a later action's worker. Old worker EOF notifications also carry their original action ID; an exit before move_started is handled by the watchdog. With no active move, the response remains idle/stopped.

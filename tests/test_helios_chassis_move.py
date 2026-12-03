@@ -681,7 +681,8 @@ def test_stop_move_is_a_public_canvas_action_and_stops_like_stop():
     assert "stop_move" in schema["x-action-params"]
     active = move.dispatch("move", {"vx": 0.1, "duration_s": 5})
     result = move.dispatch("stop_move", {})
-    assert result["state"] == "idle" and result["cancelled_move"] == active["action_id"]
+    assert result["state"] == "stopping" and result["stopped"] is False
+    assert result["stop_requested"] and result["cancelled_move"] == active["action_id"]
     assert link.sent[-1] == {"op": "stop"}
 
 
@@ -1012,3 +1013,91 @@ def test_correction_terminal_details_reach_acp_and_info(status, message):
         assert notes[0][2]["target"] == target
     finally:
         move.stop()
+
+
+class DeferredStopTimer:
+    pending = []
+
+    def __init__(self, interval, function, args=(), kwargs=None):
+        self.function, self.args, self.kwargs = function, args, kwargs or {}
+
+    def start(self):
+        self.pending.append(self)
+
+    def fire(self):
+        self.function(*self.args, **self.kwargs)
+
+
+def test_stop_timeout_kills_blocked_sdk_before_terminal_result(tmp_path, monkeypatch):
+    sdk = fake_sdk(tmp_path)
+    nav_path = sdk / "lib/nav.py"
+    with nav_path.open("a") as f:
+        f.write("\n_original_send = send_third_expected_speed\n"
+                "def send_third_expected_speed(t):\n"
+                "    _original_send(t)\n"
+                "    if t.linear.x != 0:\n"
+                "        import time\n"
+                "        while True: time.sleep(1)\n"
+                "    return True\n")
+    log = tmp_path / "blocked-nav.log"
+    monkeypatch.setenv("FAKE_NAV_LOG", str(log))
+    notes = []
+    move = HeliosChassisMove({**CONFIG, "chassis_sdk_dir": str(sdk),
+                             "chassis_sdk_host": "127.0.0.1", "chassis_sdk_port": 9003,
+                             "chassis_sdk_python": sys.executable},
+                            notify=lambda *args: notes.append((args, proc.poll())))
+    proc = None
+    try:
+        result = move.dispatch("move", {"vx": 0.1, "duration_s": 120})
+        proc = move.link._proc
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if any(row[0] == "speed" and row[1] != 0 for row in read_log(log)):
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("fake SDK never entered the blocking send")
+        DeferredStopTimer.pending = []
+        monkeypatch.setattr("rokae.helios.chassis_move.threading.Timer", DeferredStopTimer)
+        move.dispatch("stop_move", {})
+        assert move._active is not None and not notes
+        DeferredStopTimer.pending[-1].fire()
+        assert proc.poll() is not None, "stop fallback must terminate the blocked worker before completion"
+        assert notes and notes[0][0][:2] == (result["action_id"], "error")
+        assert notes[0][1] is not None
+        assert move._last_move["stop_reason"] == "stop_timeout"
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3)
+        move.stop()
+
+
+def test_old_stop_timer_does_not_kill_a_later_move(monkeypatch):
+    DeferredStopTimer.pending = []
+    monkeypatch.setattr("rokae.helios.chassis_move.threading.Timer", DeferredStopTimer)
+    move, link, notes = card()
+    first = move.dispatch("move", {"vx": 0.1, "duration_s": 5})
+    move.dispatch("stop_move", {})
+    timer = DeferredStopTimer.pending[-1]
+    move._on_move_done(first["action_id"], "cancelled", "")
+    second = move.dispatch("move", {"vx": 0.1, "duration_s": 5})
+    timer.fire()
+    assert link.killed == 0 and move._active["id"] == second["action_id"]
+    assert len(notes) == 1
+    move._on_move_done(second["action_id"], "completed", "")
+    move.stop()
+
+
+def test_old_worker_eof_cannot_finish_a_new_move():
+    import io
+    move, _, notes = card()
+    first = move.dispatch("move", {"vx": 0.1, "duration_s": 5})
+    move._on_move_done(first["action_id"], "cancelled", "")
+    second = move.dispatch("move", {"vx": 0.1, "duration_s": 5})
+    old_reader = SdkWorkerLink({}, move._on_move_done)
+    old_reader._read_events(io.StringIO(json.dumps({"event": "move_started", "id": first["action_id"]}) + "\n"))
+    assert move._active is not None and move._active["id"] == second["action_id"]
+    assert len(notes) == 1
+    move._on_move_done(second["action_id"], "completed", "")
+    move.stop()

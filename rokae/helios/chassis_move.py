@@ -164,13 +164,16 @@ class SdkWorkerLink:
             raise RuntimeError(self._fatal)
 
     def _read_events(self, events):
+        last_move_id = None
         for line in events:
             try:
                 event = json.loads(line)
             except ValueError:
                 continue
             kind = event.get("event")
-            if kind == "ready":
+            if kind == "move_started":
+                last_move_id = event.get("id")
+            elif kind == "ready":
                 self.exception_supported = bool(event.get("exception_state"))
                 self._ready.set()
             elif kind == "fatal":
@@ -196,8 +199,10 @@ class SdkWorkerLink:
                 self._on_move_done(event.get("id"), event.get("status", "error"), event.get("message", ""),
                                    event.get("odometry"), event.get("start_delay_s"), event.get("stats"),
                                    {key: event[key] for key in ("target", "stop_reason", "error") if key in event})
-        # Worker exited: the chassis stops on missing speed commands.
-        self._on_move_done(None, "error", self._fatal or "chassis SDK worker exited")
+        # Correlate EOF with this worker's move; a late EOF must not finish a new
+        # worker's action. If it died before move_started, the watchdog handles it.
+        if last_move_id is not None:
+            self._on_move_done(last_move_id, "error", self._fatal or "chassis SDK worker exited")
 
     def wait_exception_state(self, timeout_s=EXCEPTION_STATE_TIMEOUT_S):
         """True once the chassis has reported its exception level since the worker started."""
@@ -237,9 +242,12 @@ class SdkWorkerLink:
     def kill(self):
         """Last resort: the vendor stops the base when commands stop arriving."""
         with self._lock:
-            proc, self._proc = self._proc, None
-        if proc is not None and proc.poll() is None:
-            proc.kill()
+            proc = self._proc
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+            # Do not discard a live process if termination/wait failed.
+            self._proc = None
 
     def close(self):
         with self._lock:
@@ -330,7 +338,8 @@ class HeliosChassisMove:
         if action == "start":
             return {"state": "ready"}
         if action in ("stop", "stop_move"):
-            return {**self._stop_motion("stop requested"), "state": "idle"}
+            result = self._stop_motion("stop requested")
+            return {**result, "state": "idle" if result["stopped"] else "stopping"}
         if action == "info":
             return self._info()
         if action == "move":
@@ -427,6 +436,10 @@ class HeliosChassisMove:
             active = self._active
             if active is None or (action_id is not None and active["id"] != action_id):
                 return
+            if active.get("stop_timeout"):
+                status = "error"
+                result.update(error="stop completion timed out; SDK worker terminated",
+                              stop_reason="stop_timeout")
             result.setdefault("target", active["target"])
             result.setdefault("stop_reason", status)
             self._active = None
@@ -474,9 +487,22 @@ class HeliosChassisMove:
         except Exception:
             self.link.kill()
         if active is not None:
-            # The worker reports move_done(cancelled); this is the fallback.
-            threading.Timer(2.0, self._finish, args=(active["id"], "cancelled", {"message": reason})).start()
-        return {"stopped": True, "cancelled_move": active["id"] if active else None}
+            # Keep the action/watchdog alive until move_done or confirmed process exit.
+            timer = threading.Timer(2.0, self._stop_timeout, args=(active["id"],))
+            timer.daemon = True
+            timer.start()
+        return {"stopped": active is None, "stop_requested": True,
+                "cancelled_move": active["id"] if active else None}
+
+    def _stop_timeout(self, action_id):
+        with self._lock:
+            if self._active is None or self._active["id"] != action_id:
+                return  # A late timer must never kill a subsequent move's worker.
+            self._active["stop_timeout"] = True
+            # Hold the action lock through kill/wait so EOF cannot report completion
+            # before the process has exited. If kill fails, keep the watchdog active.
+            self.link.kill()
+        self._finish(action_id, "error", {})
 
     def _ensure_watchdog(self):
         if self._watchdog is not None and self._watchdog.is_alive():
