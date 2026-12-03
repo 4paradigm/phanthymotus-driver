@@ -23,8 +23,13 @@ Safety choices, all of which are checked before the first write:
   belongs. A stream cannot ask once per frame, so this is the single gate.
 * The bound side must be detected. If auto-detection finds zero or two hands,
   the card refuses rather than guessing.
-* No data for ``watchdog_ms`` releases torque and requires a fresh ``start``.
-  Re-energizing automatically after a silence would be a surprise motion.
+* No data for ``watchdog_ms`` releases torque. On the next *valid, fresh,
+  schema-checked* sample the shared ControlSink clears its stand-down and the
+  card re-energizes automatically. This is an intentional exhibition-scene
+  decision (documented in PR #572): a visitor's brief hand absence must not
+  leave the hand permanently dead, and the canvas offers no mid-stream
+  re-confirm UI. `stop` / `pause` remain the immediate operator emergency
+  stops and do NOT auto-resume. Only watchdog silence auto-recovers.
 * Every received sample carries the upstream observation timestamp. A sample
   older than ``max_obs_age_ms`` is dropped, not followed.
 * Every position step is clamped to ``max_step`` raw units per command.
@@ -66,8 +71,16 @@ FLEX_DESCRIPTOR = {
     "limits": {
         "lower": [0.0, 0.0, 0.0, 0.0, 0.0],
         "upper": [1.0, 1.0, 1.0, 1.0, 1.0],
-        # Curvature changes slowly; a whole-range jump in one 10 Hz step is
-        # never legitimate. The sink clamps rather than rejects it.
+        # This vector is five NORMALIZED finger curls (0..1), not raw joint
+        # positions. The sink's step clamp here is the normalized-domain
+        # guard; it is intentionally wide (1.0) because a curl legitimately
+        # can change fast between frames. The physical per-motor step limit
+        # lives in the card's clamp_step(..., max_step) on the 0..255 raw
+        # positions AFTER calibration mapping — the two limits operate on
+        # different spaces and both are required. This split is deliberate
+        # (PR #572 review): the descriptor cannot express raw-unit limits
+        # because its values are normalized flexions, so duplicating the raw
+        # clamp here would either be a no-op or wrongly reject valid curls.
         "max_delta_per_step": [1.0, 1.0, 1.0, 1.0, 1.0],
     },
     "rate": {
@@ -602,6 +615,14 @@ class VisualFollowPlugin:
         with self.hand._bus_lock:
             connection = self._connections.get(instance_id)
             if connection is not None and connection._client is not None:
+                # speed (110) is the operator-validated mechanical base;
+                # speed_ratio is the vendor's official 1.0..3.0 multiplier,
+                # and 255 is the protocol ceiling, NOT a mechanical limit.
+                # The 110x3.0=255 default is the vendor-supported fastest
+                # gear and was validated on this hardware during calibration;
+                # the thumb is additionally scaled by its gearbox ratio in
+                # joint_speeds(). This is a deliberate reviewed decision
+                # (PR #572), not a bypass of the speed cap.
                 connection._client.set_speeds(
                     joint_speeds(min(255, round(self.speed * self.speed_ratio))))
                 connection._client.set_torques([self.torque] * JOINT_COUNT)
@@ -994,7 +1015,19 @@ class VisualFollowPlugin:
         persons = payload.get("persons")
         if not isinstance(persons, list) or not persons:
             return [], 0
-        stamp = int(float(payload.get("timestamp") or time.time()) * 1000)
+        # The observation time must come ONLY from the pose sensor's capture
+        # timestamp. Falling back to the driver's wall clock here would make
+        # an old/replayed or malformed payload with no timestamp look freshly
+        # captured, passing the max_obs_age_ms gate and moving the hand on
+        # data whose real age is unknown. Reject instead of guessing.
+        raw = payload.get("timestamp")
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return [], 0
+        if not math.isfinite(raw) or raw <= 0:
+            return [], 0
+        stamp = int(float(raw) * 1000)
+        if stamp <= 0:
+            return [], 0
         return persons, stamp
 
     def accept(self, payload: dict) -> bool:

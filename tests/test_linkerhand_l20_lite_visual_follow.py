@@ -908,3 +908,29 @@ def test_thumb_roll_leads_root_bend_toward_pinch():
         e = vf.target_from_flexions(full, OPEN, FIST, **end_common,
                                     thumb_roll_lead=lead_v)
         assert e[0] == lim[0] and e[1] == lim[1] and e[9] == lim[9]
+
+
+def test_pose2d_without_timestamp_is_rejected():
+    """A pose2d payload with no/malformed capture time must never move the hand.
+
+    Falling back to the driver's wall clock would treat an old or replayed
+    payload as freshly captured and pass the max_obs_age_ms gate.
+    """
+    plugin = make_plugin(sides={"right": "/dev/fake"})
+    client = start_with_fake_client(plugin)
+    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    before = len(client.writes)
+
+    good = _pose2d_payload(right_curl=1.0)
+    for bad_ts in (None, 0, -1, float("nan"), float("inf"), "123", True):
+        payload = dict(good)
+        if bad_ts is None:
+            payload.pop("timestamp", None)
+        else:
+            payload["timestamp"] = bad_ts
+        assert plugin.accept(payload) is False, f"accepted bad timestamp {bad_ts!r}"
+    assert len(client.writes) == before, "a timestamp-less payload moved the hand"
+
+    # A valid capture timestamp still drives normally.
+    plugin._streams["card1"]["last_command_monotonic"] = 0.0
+    assert plugin.accept(_pose2d_payload(right_curl=1.0)) is True
