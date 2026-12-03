@@ -518,6 +518,21 @@ class VisualFollowPlugin:
                        "desc": "pose 卡的人体骨架（hands:true 时含左右手 21 点）"}],
         )
         definition["title"] = "L20 Lite 视觉跟随"
+        # The canvas only renders an instance-config button when the schema
+        # declares an instance-scoped field. Without this, bound_side can
+        # never be set from the canvas and start() refuses whenever USB
+        # discovery sees other than exactly one hand.
+        definition["multiInstance"] = True
+        definition["configSchema"] = {
+            "type": "object",
+            "properties": {
+                "bound_side": {
+                    "type": "string", "enum": ["left", "right"],
+                    "scope": "instance", "title": "绑定灵巧手",
+                    "description": "这张卡绑定左手或右手；pose2d 里只有这只手的点在动时才驱动，另一只手不动",
+                },
+            },
+        }
         return definition
 
     def start(self):

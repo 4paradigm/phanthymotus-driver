@@ -857,3 +857,19 @@ def test_pose2d_missing_bound_hand_does_not_drive():
                "image_size": [640, 480], "persons": []}
     assert plugin.accept(payload) is False
     assert len(client.writes) == before
+
+
+def test_servo_exposes_bound_side_instance_config():
+    """Canvas needs configSchema with an instance-scoped bound_side.
+
+    Without it the card shows no instance-config button, bound_side can never
+    be set, and start() refuses whenever USB discovery sees other than
+    exactly one hand.
+    """
+    plugin = make_plugin()
+    d = plugin.get_tool()
+    assert d.get("multiInstance") is True
+    props = d.get("configSchema", {}).get("properties", {})
+    bs = props.get("bound_side")
+    assert bs is not None and bs.get("scope") == "instance"
+    assert set(bs.get("enum", [])) == {"left", "right"}
