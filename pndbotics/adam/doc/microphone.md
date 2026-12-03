@@ -51,13 +51,15 @@ plugins:
 
 ## 容器要求
 
-驱动容器需要能访问宿主声卡：`--device /dev/snd`（本仓库 `deploy/service.yml` 已挂载 `/dev` 且容器为 privileged，无需额外改动）。容器里还需要 `arecord`（alsa-utils）用于设备探测；没有时卡片会返回 `state: error` 并提示改用显式 `device`。
+驱动容器需要能访问宿主声卡：`--device /dev/snd`（本仓库 `deploy/service.yml` 已挂载 `/dev` 且容器为 privileged，无需额外改动）。
+
+**不需要** `alsa-utils`：卡片优先用 `arecord -l` 探测，但镜像里本来没有这个命令，所以探测失败时会自动退到解析 `/proc/asound/cards`——两者都能识别出 DJI 接收器，不会因为缺 `arecord` 而失败。
 
 ## 排错
 
 | 现象 | 原因 / 处理 |
 |---|---|
-| `info` 返回 `no capture device found` | 接收器没插好，或 `arecord -l` 里没有 DJI；用显式 `device` |
+| `info` 返回 `no capture device found` | 接收器没插好，或 `/proc/asound/cards` 里没有 DJI；用显式 `device` |
 | `frames` 一直是 0 | ffmpeg 启动失败（设备被占用 / 采样率不支持），看容器日志 |
 | `error` 出现 `ffmpeg capture exited` | 采集进程退出，通常是接收器被拔掉或发射器关机 |
 | 有数据但 ASR 没反应 | 检查画布连线与 ASR 的输入格式是否 `audio/pcm-16k` |

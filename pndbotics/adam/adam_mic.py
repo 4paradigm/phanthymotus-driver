@@ -32,6 +32,8 @@ def _terminate(process):
 
 
 class MicPlugin:
+    PREFIX = "mic"
+
     def __init__(self, config, namespace, executor):
         self.config = config
         self.device = config.get("device") or ""
