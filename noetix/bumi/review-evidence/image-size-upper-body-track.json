@@ -1,8 +1,8 @@
 {
   "date": "2026-11-23",
-  "scope": "opt-in INSTALL_POSE_DEPS=1 build; default Bumi image unchanged",
+  "scope": "opt-in INSTALL_POSE_DEPS=1 pose-dependency delta only. This measures the dominant torch/torchvision/ultralytics wheels; it does NOT measure the default-image delta. The default image is NOT unchanged: this PR also builds and retains lowcontrol_py*.so and copies upper_body_track_spec.py, upper_body_mimic_spec.py and upper_body_mimic_card.py. That default-image delta is unmeasured.",
   "method": "PyPI JSON API wheel download size, pinned versions, cp310 aarch64 (Bumi interpreter/arch)",
-  "limitation": "prepared on x86_64 host without a Docker daemon; no end-to-end ARM64 image build performed here, so this is wheel-level evidence with a reproduction procedure for the whole-image delta, not a measured docker inspect delta",
+  "limitation": "prepared on x86_64 host without a Docker daemon; no end-to-end ARM64 image build performed here, so this is wheel-level evidence with a reproduction procedure for the whole-image delta, not a measured docker inspect delta. The default-image delta from the low-level binding and three copied modules is likewise unmeasured and must be reported before release.",
   "wheels": [
     {
       "package": "torch",

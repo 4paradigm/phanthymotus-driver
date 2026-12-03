@@ -537,6 +537,13 @@ def test_start_subscribes_and_stop_releases_them(monkeypatch):
         {"dds_contention_verified": True}, "bumi", executor, high_ctrl=high)
     plugin._low_ctrl = low
     plugin._motor_cmd_cls = object
+    # The default SDK has no ultralytics; `_start` now verifies the pose
+    # runtime before arming, so make this subscription-contract test's engine
+    # "load" without the real YOLO dependency.
+    def _fake_engine_load():
+        plugin._engine._model = object()
+        plugin._engine._error = None
+    plugin._engine.load = _fake_engine_load
     node = plugin._node
     # Constructing and bundle-starting must not subscribe: the camera topic is
     # supplied by the canvas only at dispatch("start").

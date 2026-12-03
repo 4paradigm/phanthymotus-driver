@@ -101,7 +101,7 @@ RUN apt-get update && \
 RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} \
     pyyaml netifaces numpy opencv-python-headless pyrealsense2 pybind11
 
-# `upper_body_track` card: optional YOLO11-pose inference. ultralytics pulls
+# `upper_body_mimic` card: optional YOLO11-pose inference. ultralytics pulls
 # torch and torchvision, which adds several hundred MB to the image. Docker
 # layers cannot be conditional at runtime, so keeping that cost out of default
 # Bumi images requires a build-time switch: pass --build-arg INSTALL_POSE_DEPS=1
@@ -119,7 +119,7 @@ RUN if [ "$INSTALL_POSE_DEPS" = "1" ]; then \
       pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /work/pose-requirements.txt && \
       python3 -c 'import ultralytics, torch, torchvision; from ultralytics import YOLO'; \
     else \
-      echo "upper_body_track pose deps not installed (INSTALL_POSE_DEPS != 1)"; \
+      echo "upper_body_mimic pose deps not installed (INSTALL_POSE_DEPS != 1)"; \
     fi
 
 # The bundle image must be able to start the estimator child and this card's

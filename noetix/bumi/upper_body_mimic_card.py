@@ -738,6 +738,21 @@ class UpperBodyMimicPlugin:
         if error:
             return {"state": "error", "error": error}
 
+        # The default Bumi image has no ultralytics/torch: the perception
+        # worker used to import them lazily on its first frame, so `start`
+        # succeeded and the control worker held all 21 motors while perception
+        # failed forever. Load the pose runtime (and verify the pinned weight)
+        # here, before any subscription or worker exists. A failed start must
+        # never take ownership of the robot.
+        try:
+            self._engine.load()
+        except Exception as exc:  # noqa: BLE001 - surface the real import error
+            return {"state": "error",
+                    "error": ("pose runtime unavailable: cannot drive the "
+                              "robot without YOLO pose inference. Build with "
+                              "INSTALL_POSE_DEPS=1 or supply a verified model. "
+                              f"{type(exc).__name__}: {exc}")}
+
         try:
             measured = self._measured_rad()
         except Exception as exc:  # noqa: BLE001

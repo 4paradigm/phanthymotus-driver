@@ -419,6 +419,13 @@ def _plugin(monkeypatch, *, mode=2, pose=None, config=None,
     card._probe_low_level = lambda *_a, **_k: (True, "")
     plugin._low_ctrl = low
     plugin._motor_cmd_cls = _FakeMotorCmd
+    # A developer laptop has no ultralytics/torch. `_start` now verifies the
+    # pose runtime before arming, so make the fake engine "load" for the
+    # drive-loop tests; the missing-runtime path has its own regression below.
+    def _fake_engine_load():
+        plugin._engine._model = object()
+        plugin._engine._error = None
+    plugin._engine.load = _fake_engine_load
     return card, plugin, high, low
 
 
@@ -497,6 +504,37 @@ def test_start_refuses_without_a_controller(monkeypatch):
     result = plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     assert result["state"] == "error"
     assert "controller" in result["error"]
+
+
+def test_start_without_the_pose_runtime_refuses_and_sends_nothing(monkeypatch):
+    """A default image (no ultralytics) must never take over the motors.
+
+    The perception worker used to import YOLO lazily on its first frame, so
+    `start` succeeded and the control worker held all 21 motors while pose
+    inference failed forever. Verify the runtime before any worker or
+    subscription exists; a failed start sends no `set_joint` and owns nothing.
+    """
+    import time
+
+    card, plugin, _high, low = _plugin(monkeypatch)
+
+    def _missing_ultralytics():
+        raise ImportError("No module named 'ultralytics'")
+
+    plugin._engine.load = _missing_ultralytics
+    result = plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
+    assert result["state"] == "error"
+    assert "pose runtime unavailable" in result["error"]
+    assert "INSTALL_POSE_DEPS" in result["error"]
+    assert low.calls == []
+    assert plugin._control_worker is None
+    assert plugin._perception_worker is None
+    assert plugin._node.subscriptions == []
+    info = plugin.dispatch("info", {})
+    assert info["state"] != "running"
+    assert info["driving"] is False
+    time.sleep(0.1)
+    assert low.calls == [], "a late worker took the motors after a refused start"
 
 
 def test_start_begins_from_the_current_pose_without_a_jump(monkeypatch):
