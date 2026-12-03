@@ -1764,9 +1764,14 @@ class LedPlugin:
     ERROR_HOLD_S = 3.0
     STATE_COLORS = {
         "idle": (96, 96, 96),
+        "hearing": (0, 255, 80),
         "thinking": (0, 0, 255),
+        "speaking": (129, 216, 208),
         "error": (255, 0, 0),
     }
+    _PRIORITY = {"idle": 0, "hearing": 1, "thinking": 3, "speaking": 4, "error": 5}
+    _TIMEOUT = {"idle": None, "hearing": 1.2, "thinking": 60.0,
+                "speaking": 120.0, "error": ERROR_HOLD_S}
 
     def __init__(self, config, namespace, executor, proxy):
         self._proxy = proxy
@@ -1777,7 +1782,7 @@ class LedPlugin:
         self._mode = "auto"
         self._state_colors = dict(self.STATE_COLORS)
         self._state = "idle"
-        self._error_until = 0.0
+        self._state_ts = 0.0
         self._last_ret = None
         self._error = None
         self._keepalive_stop = threading.Event()
@@ -1786,25 +1791,23 @@ class LedPlugin:
 
     def get_tool(self):
         return {"name": "led", "type": "actuator", "multiInstance": False,
-                "description": "AS2 RGB LED with configurable interaction-state colors (thinking, idle, error) and manual RGB control. These states do not indicate robot task outcomes.",
+                "description": "AS2 RGB LED with configurable interaction-state colors (idle, hearing, thinking, speaking, error), state priority/timeouts and manual RGB control. These states do not indicate robot task outcomes.",
                 "inputSchema": {"type": "object", "properties": {
                     "action": {"type": "string", "enum": ["set_color", "off", "auto", "state", "info"]},
-                    "target": {"type": "string", "enum": ["default", *self.STATE_COLORS], "default": "default", "description": "default sets manual RGB; idle/thinking/error save the color and request an asynchronous preview in automatic mode."},
+                    "target": {"type": "string", "enum": ["default", *self.STATE_COLORS], "default": "default", "description": "default sets manual RGB; other targets save the color and request an asynchronous state preview in automatic mode."},
                     "state": {"type": "string", "enum": list(self.STATE_COLORS)},
                     "red": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Red channel 0-255; defaults to 0."},
                     "green": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Green channel 0-255; defaults to 0."},
                     "blue": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Blue channel 0-255; defaults to 0."}},
                     "required": ["action"],
                     "x-action-params": {
-                        "set_color": {"params": ["target", "red", "green", "blue"], "description": "Set RGB for a target: default (also when omitted) sets manual color; idle/thinking/error save the color and request an asynchronous preview, enabling automatic feedback."},
-                        "off": {"params": [], "description": "Keep the LED off in manual mode."},
+                        "set_color": {"params": ["target", "red", "green", "blue"], "description": "Set RGB for a target: default (also when omitted) sets manual color; other targets save the color and explicitly preview that state, enabling automatic feedback."},
+                        "off": {"params": [], "description": "Keep the LED off in manual mode; an error hook can preempt it."},
                         "auto": {"params": [], "description": "Resume automatic interaction-state feedback."},
-                        "state": {"params": ["state"], "description": "Request an interaction state asynchronously; manual or stopped output stays unchanged. Idle preserves the 3-second error hold."},
+                        "state": {"params": ["state"], "description": "Request an interaction state asynchronously with priority and timeouts. Ordinary states preserve manual output; error preempts it for 3 seconds. Stopped output ignores hooks."},
                         "info": {"params": [], "description": "Read mode, interaction state, configured colors, selected color and last SDK result."}},
-                    "x-hooks": {
-                        "on_thinking": {"action": "state", "params": {"state": "thinking"}},
-                        "on_idle": {"action": "state", "params": {"state": "idle"}},
-                        "on_error": {"action": "state", "params": {"state": "error"}}}}}
+                    "x-hooks": {f"on_{state}": {"action": "state", "params": {"state": state}}
+                                for state in self.STATE_COLORS}}}
 
     def start(self, allow_black=False):
         # Avoid occupying the audio RPC worker with black refreshes during
@@ -1839,9 +1842,10 @@ class LedPlugin:
             thread.join(timeout=1)
 
     def _current_state(self):
-        if time.monotonic() < self._error_until:
-            return "error"
-        return "idle" if self._state == "error" else self._state
+        timeout = self._TIMEOUT[self._state]
+        if timeout is not None and time.monotonic() - self._state_ts >= timeout:
+            return "idle"
+        return self._state
 
     def _info(self):
         return {"state": "idle" if not self._enabled else "error" if self._error else "ready",
@@ -1897,13 +1901,20 @@ class LedPlugin:
                     state = args.get("state")
                     if not isinstance(state, str) or state not in self.STATE_COLORS:
                         return {"ret": -1, "accepted": False, "error": "unknown interaction state"}
-                    self._state = state
-                    if state == "error":
-                        self._error_until = time.monotonic() + self.ERROR_HOLD_S
-                    elif state == "thinking":
-                        self._error_until = 0.0  # A new request takes over.
-                    if not self._enabled or self._mode == "manual":
+                    if not self._enabled or (self._mode == "manual" and state != "error"):
                         return {**self._info(), "accepted": True, "applied": False}
+                    now = time.monotonic()
+                    current = self._current_state()
+                    # Follow G1's priority rules while retaining AS2W's error hold.
+                    if ((current == "error" and state != "error")
+                            or (current == "speaking" and state == "idle"
+                                and now - self._state_ts < 1.0)
+                            or (state not in ("idle", "error")
+                                and self._PRIORITY[state] <= self._PRIORITY[current])):
+                        return {**self._info(), "accepted": True, "applied": False}
+                    self._state = state
+                    self._state_ts = now
+                    self._mode = "auto"
                 else:
                     self._mode = "auto"
                     self._enabled = True
@@ -1936,11 +1947,10 @@ class LedPlugin:
         with self._lock:
             if action == "set_color" and target != "default":
                 self._state_colors[target] = color
-                self._mode = "auto"
-                self._enabled = True
-                # An explicit preview replaces an earlier error indication.
-                self._error_until = 0.0
-                return {**self.dispatch("state", {"state": target}), "action": action}
+                # Explicit previews bypass hook priority and replace any hold.
+                self._state = target
+                self._state_ts = time.monotonic()
+                return {**self.dispatch("auto", {}), "action": action}
             effective_action = "off" if not any(color) else "set_color"
             self._mode = "manual"
             self._enabled = True

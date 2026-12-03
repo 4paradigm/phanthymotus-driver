@@ -212,26 +212,40 @@ and `stop` response makes that split explicit with `always_on=true`,
 
 For `led.set_color`, omitted or blank RGB fields default to `0`; values are
 clamped to 0-255. With `target=default` (also when omitted), RGB is held in
-manual mode despite hooks; `0,0,0` is treated as `off` and kept alive as black.
+manual mode despite ordinary hooks; `0,0,0` is treated as `off` and kept alive
+as black. An error hook can preempt either manual RGB or `off`.
 
 Automatic interaction feedback uses the platform's existing hooks:
 
-| Hook | State | Default RGB |
-| --- | --- | --- |
-| `on_thinking` | `thinking` | Blue `(0, 0, 255)` |
-| `on_idle` | `idle` | White `(96, 96, 96)` |
-| `on_error` | `error` | Red `(255, 0, 0)` |
+| Hook | State | Default RGB | Timeout to idle |
+| --- | --- | --- | --- |
+| `on_idle` | `idle` | White `(96, 96, 96)` | None |
+| `on_hearing` | `hearing` | Green `(0, 255, 80)` | 1.2 seconds |
+| `on_thinking` | `thinking` | Blue `(0, 0, 255)` | 60 seconds |
+| `on_speaking` | `speaking` | Cyan `(129, 216, 208)` | 120 seconds |
+| `on_error` | `error` | Red `(255, 0, 0)` | 3 seconds |
 
-Feedback is enabled initially and starts with the first hook. The error
-selection has a 3-second hold from receipt: `on_idle` preserves it, while a
-new `on_thinking` takes precedence. These are interaction states, not robot
-task success/failure indicators.
+Feedback is enabled initially and starts with the first hook. State scheduling
+follows G1's priority order: `error > speaking > thinking > hearing > idle`.
+Lower-priority ordinary states and repeated ordinary states are ignored until
+the current state ends or expires; repeated events do not extend its timeout.
+`idle` ends a state except during the first second of `speaking` or the
+3-second error hold. Error preemption enables automatic feedback; after its
+hold the LED returns to idle. These are interaction states, not robot task
+success/failure indicators.
 
-`set_color.target=idle/thinking/error` saves that state's RGB, selects it for
-preview, and enables automatic feedback. `auto` resumes the latest interaction
-state; `off` enters manual mode and keeps black alive. `stop` disables refreshing
-and hooks cannot restart it; `start`, `auto`, `set_color`, or `off` restores
-output. Color settings last until the driver restarts.
+Hook registration and invocation reuse the platform mechanism. Automatic
+`hearing`/`speaking` feedback requires the platform to emit those events; the
+driver declarations alone do not create speech events. Both states can also
+be selected through `state` or previewed through `set_color`.
+
+`set_color.target=idle/hearing/thinking/speaking/error` saves that state's RGB,
+selects it for preview regardless of current priority, and enables automatic
+feedback. `auto` resumes the unexpired interaction state; `off` enters manual
+mode and keeps black alive unless an error preempts it. `stop` disables
+refreshing and all hooks, including errors, cannot restart it; `start`, `auto`,
+`set_color`, or `off` restores output. Color settings last until the driver
+restarts.
 
 `info` reports mode, interaction state, palette, selected color and the last SDK
 result. Automatic updates and previews are asynchronous and may skip intermediate
