@@ -10,4 +10,5 @@ description: PrimeBot Q1 Explorer Bundle — Live battery state of charge (SOC),
 build_context_extras:
   - ../../common
 cards:
+  - { name: loco_state, type: sensor }
   - { name: battery, type: sensor }

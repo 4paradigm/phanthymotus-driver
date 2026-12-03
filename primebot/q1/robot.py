@@ -18,7 +18,7 @@ def battery_state(msg):
     }
 
 
-def read_robot(domain, output, stopping):
+def read_robot(domain, output, stopping, loco_state_output=None):
     from common import logsafe
     logsafe.install(check_fd=False)
 
@@ -37,6 +37,11 @@ def read_robot(domain, output, stopping):
         lambda msg: output.send((time.monotonic(), battery_state(msg))),
         qos_profile_sensor_data,
     )
+    if loco_state_output is not None:
+        from aimdk_msgs.msg import McCommonState
+        from loco_state import LocoStateReader
+        reader = LocoStateReader(node, loco_state_output)
+        node.create_subscription(McCommonState, "/aima/mc/common/state", reader.observe_motion, qos_profile_sensor_data)
     try:
         while not stopping.is_set() and rclpy.ok():
             rclpy.spin_once(node, timeout_sec=0.2)

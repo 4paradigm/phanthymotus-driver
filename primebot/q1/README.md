@@ -53,3 +53,7 @@ docker run --rm --network none \
   <driver image> bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash &&
     /usr/bin/python3 /work/primebot/q1/tests/test_battery.py'
 ```
+
+## Walking state and odometry
+
+The read-only `loco_state` card samples the native `/odom` and motion state on the robot DDS domain. The 10 Hz display stream `/primebot_q1/loco/state` includes body pose and walking mode. The standard `/primebot_q1/state/odom` output carries `motus.odom/1` base odometry. See the [field measurements](里程计验证事项.md).
