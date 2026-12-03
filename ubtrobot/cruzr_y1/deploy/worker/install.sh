@@ -74,5 +74,5 @@ ${PRIVILEGED[@]+"${PRIVILEGED[@]}"} systemctl daemon-reload
 ${PRIVILEGED[@]+"${PRIVILEGED[@]}"} systemctl enable cruzr-y1-rosa-worker.service
 # restart starts a new install and reloads an already running worker on upgrade.
 ${PRIVILEGED[@]+"${PRIVILEGED[@]}"} systemctl restart cruzr-y1-rosa-worker.service
-curl --fail --silent --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:15741/health
+curl --fail --silent --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:18748/health
 printf '\n'

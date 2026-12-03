@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import pwd
+import ast
+import re
 import subprocess
 import sys
 import tempfile
@@ -61,6 +63,22 @@ class InstallerTests(unittest.TestCase):
             self.assertNotIn('/home/3rbadm', result.stdout)
             self.assertIn('EnvironmentFile=-/etc/default/cruzr-y1-rosa-worker', result.stdout)
             self.assertNotIn('Environment=CRUZR_Y1_CHASSIS_SERVICE_ID=', result.stdout)
+
+    def test_post_install_health_endpoint_matches_worker_default(self):
+        # Parse the default without importing/initializing the SDK or starting a service.
+        tree = ast.parse((WORKER / 'main.py').read_text())
+        defaults = [node.args[1].value for node in ast.walk(tree)
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == 'get' and len(node.args) == 2
+                    and isinstance(node.args[0], ast.Constant)
+                    and node.args[0].value == 'CRUZR_Y1_WORKER_PORT'
+                    and isinstance(node.args[1], ast.Constant)]
+        self.assertEqual(1, len(defaults))
+        installer = (WORKER / 'install.sh').read_text()
+        endpoint = re.search(r'(?m)^curl[^\n]* (http://[^\s]+/health)$', installer)
+        self.assertIsNotNone(endpoint)
+        self.assertEqual(f'http://127.0.0.1:{defaults[0]}/health', endpoint[1])
+        self.assertGreater(endpoint.start(), installer.index('systemctl restart'))
 
     def test_invalid_interpreter_fails_before_sdk_or_install(self):
         env = {**os.environ, 'WORKER_PYTHON': '/no/such/sdk/python'}
