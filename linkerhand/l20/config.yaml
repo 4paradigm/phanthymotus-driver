@@ -111,13 +111,13 @@ plugins:
     enabled: true
     # Continuous projection, coupled URDF pinch IK and angle/velocity estimation.
     # This mode does not replace a live pose with a discrete number-gesture preset.
-    # The supplied tables/URDF are G20 assets, not verified L20-10 assets.
-    # Keep the card useful but do not load model limits until provenance is verified.
-    mapping_mode: legacy
-    calibration_verified: false
-    # Set true only after replacing calibration/linkerhand_g20_right.urdf with a
-    # traceable L20-10 right model; required for mapping_mode: kinematic.
-    right_urdf_verified: false
+    # resource/SOURCE.md: the vendor confirmed G20/L20_10 alias and these
+    # assets are the correct L20-10 model (2026-11-16).
+    mapping_mode: kinematic
+    calibration_verified: true
+    # The right export's internal SolidWorks name is L25NS; resource/SOURCE.md
+    # records the vendor confirmation that it is the correct L20-10 model.
+    right_urdf_verified: true
     ik_iterations: 12
     ik_hz: 10
     # Estimated model-tip clearance, not a calibrated physical contact threshold.

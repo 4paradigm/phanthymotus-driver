@@ -4,8 +4,8 @@
 motor indices and sample serial numbers supplied with the L20 hand bundle.
 They are model/table data, not per-unit calibration records.
 
-The right URDF currently identifies its robot as `linkerhand_L25NS_right.urdf`
-even though the file is named `linkerhand_g20_right.urdf`. Do not use the
-coupled fingertip solver (`mapping_mode: kinematic`) with this right model until
-it is replaced by a traceable L20-10 right URDF and the passive-joint tables are
-re-verified. The shipped default is `mapping_mode: legacy`, which parses no calibration URDF. `calibrated` requires `calibration_verified: true`; `kinematic` additionally requires `right_urdf_verified: true` after replacing this right model and re-checking the passive tables.
+The right URDF identifies its SolidWorks export as `linkerhand_L25NS_right.urdf`.
+Per `resource/SOURCE.md`, the vendor confirmed that `L20_10`/`L20_11` alias `G20`
+and that these files are the correct L20-10 model (2026-11-16). The shipped
+default is `mapping_mode: kinematic` with `calibration_verified: true` and
+`right_urdf_verified: true`.
