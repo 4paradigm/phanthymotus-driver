@@ -530,7 +530,7 @@ def build_plugins(config: dict, _namespace: str, _ros2) -> list:
     if gesture_config.get("enabled", False):
         from gesture_device import GesturePlugin
         plugins.append(GesturePlugin(hand, gesture_config))
-    follow_config = config.get("plugins", {}).get("hand_visual_follow", {})
+    follow_config = config.get("plugins", {}).get("servo", {})
     if follow_config.get("enabled", False):
         from visual_follow import VisualFollowPlugin
         plugins.append(VisualFollowPlugin(hand, follow_config, _ros2))

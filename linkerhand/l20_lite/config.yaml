@@ -77,7 +77,7 @@ plugins:
   # 连续视觉跟随：订阅 actucore handdrive 的 motus.hand/1 data/json。
   # 这不是 LLM 调用式动作：start/resume 时各确认一次安全，之后按帧流驱动；
   # 数据超时会释放力矩并要求重新 start。位置值仍是 0..255 原始协议值。
-  hand_visual_follow:
+  servo:
     enabled: true
     # 110 = 操作员在这台硬件上验证过的 firm 抓握速度，是本项目已知的最大
     # 安全值；255 只是协议上限，不是机械安全上限，代码会拒绝超过 110。

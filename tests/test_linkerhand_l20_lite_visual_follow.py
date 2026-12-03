@@ -116,14 +116,15 @@ def start_with_fake_client(plugin, client=None):
 
 # ── registration and geometry ───────────────────────────────────────────────
 
-def test_card_is_registered_with_a_control_input():
+def test_card_is_registered_with_a_pose2d_input():
     full = load_config(DRIVER / "config.yaml")
     plugins = build_plugins(full, "", None)
     tools = {item["name"]: item for item in DriverBundle(plugins).get_all_tools()}
-    assert "hand_visual_follow" in tools
-    tool = tools["hand_visual_follow"]
+    assert "servo" in tools
+    assert "hand_visual_follow" not in tools
+    tool = tools["servo"]
     assert tool["type"] == "actuator"
-    assert tool["topic_in"][0]["format"] == "control/hand_flex"
+    assert tool["topic_in"][0]["format"] == "sensor/pose2d"
     assert tool["inputSchema"]["x-is-dangerous"] is True
     enum = tool["inputSchema"]["properties"]["action"]["enum"]
     assert "start" in enum and "stop" in enum and "info" in enum
@@ -595,13 +596,13 @@ def test_sway_roll_travel_are_independent_and_spare_fingers():
         assert t_a[i] == t_b[i], "four fingers must be untouched"
 
 
-def test_input_declares_control_hand_flex_format():
-    """Driver must declare the same control format as hand_landmarks output."""
+def test_input_declares_pose2d_format():
+    """Servo card declares pose2d input, matching the pose card's output."""
     plugin = make_plugin()
     definition = plugin.get_tool()
     tin = definition.get('topic_in', [])
-    assert any(t.get('format') == 'control/hand_flex' for t in tin), tin
-    assert not any(t.get('format') == 'data/json' for t in tin)
+    assert any(t.get('format') == 'sensor/pose2d' for t in tin), tin
+    assert not any(t.get('format') in ('data/json', 'control/hand_flex') for t in tin)
 
 
 # ── tactile read path (regression: deleted MultiHandPlugin.read_tactile) ────
@@ -792,3 +793,67 @@ def test_exhibition_full_cycle_through_control_sink():
     stream["last_command_monotonic"] = 0.0
     assert plugin.accept(sample()) is True
     assert client.torques[-1] != [0] * 10
+
+
+# ── pose2d input (servo card) ───────────────────────────────────────────────
+
+def _pose2d_payload(*, left_curl=0.0, right_curl=0.0, stamp=None):
+    """Build a 59-point pose2d skeleton: 17 body + 21 left + 21 right.
+
+    Left/right hand slices get a synthetic geometry whose curl roughly tracks
+    the requested value, so the test can assert per-side gating.
+    """
+    import time as _t
+    kps = [[float(i), float(i), 0.9] for i in range(17)]
+    def hand_points(base, curl):
+        pts = []
+        for j in range(21):
+            pts.append([float(base + j), float(j % 3), 0.9])
+        # Thumb tip (4) pulled toward pinky mcp (17) as curl rises -> opposition
+        pts[4][0] = float(base + 4 - 3 * curl)
+        return pts
+    kps += hand_points(100, left_curl) + hand_points(200, right_curl)
+    return {
+        "timestamp": (stamp if stamp is not None else _t.time()),
+        "count": 1,
+        "image_size": [640, 480],
+        "persons": [{"id": 0, "score": 0.9, "keypoints": kps}],
+    }
+
+
+def test_pose2d_drives_bound_hand_and_rejects_the_other():
+    """bound_side is a safety gate: only that hand's keypoints are used."""
+    plugin = make_plugin(sides={"right": "/dev/fake"})
+    client = start_with_fake_client(plugin)
+    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    stream = plugin._streams["card1"]
+    assert stream["side"] == "right"
+
+    # Simulate ONLY the left hand present: the right 21-point slice is absent
+    # (invisible). The bound-right card must not move from the left hand.
+    payload = _pose2d_payload(left_curl=1.0, right_curl=0.0)
+    for kp in payload["persons"][0]["keypoints"][38:59]:
+        kp[2] = 0.0                      # right hand invisible
+    before = len(client.writes)
+    assert plugin.accept(payload) is False
+    assert len(client.writes) == before
+
+    # Bound RIGHT hand becomes visible and curls: it must move.
+    payload = _pose2d_payload(left_curl=0.0, right_curl=1.0)
+    for kp in payload["persons"][0]["keypoints"][17:38]:
+        kp[2] = 0.0                      # left hand invisible
+    stream["last_command_monotonic"] = 0.0
+    assert plugin.accept(payload) is True
+    assert len(client.writes) > before
+
+
+def test_pose2d_missing_bound_hand_does_not_drive():
+    """No hand keypoints at all -> no command (hand stays as-is)."""
+    plugin = make_plugin(sides={"right": "/dev/fake"})
+    client = start_with_fake_client(plugin)
+    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    before = len(client.writes)
+    payload = {"timestamp": __import__("time").time(), "count": 0,
+               "image_size": [640, 480], "persons": []}
+    assert plugin.accept(payload) is False
+    assert len(client.writes) == before

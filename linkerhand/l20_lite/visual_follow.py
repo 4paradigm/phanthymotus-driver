@@ -5,7 +5,7 @@ completion, a halfway pause and a poll to the target. That is the right shape
 for an LLM deciding to close a hand, and the wrong shape for a vision model
 emitting a new hand shape several times a second.
 
-This card is the stream-shaped path. It subscribes to ``control/hand_flex`` from the
+This card is the stream-shaped path. It subscribes to ``sensor/pose2d`` from the
 ActuCore hand-vision card, maps five normalized finger curls onto the L20 Lite's
 *own calibrated* open/fist poses, limits the step per tick, and writes raw
 0..255 positions over the same Modbus connection. It is deliberately a driver
@@ -44,10 +44,11 @@ import time
 from common.control import ControlSink, Verdict, parse_descriptor
 from common.vendor_runtime import action_schema, tool
 from modbus_client import JOINT_COUNT
+from pose2d_flexions import pose2d_flexions
 from modbus_device import (L20LiteConnection, SPEED_RATIOS, _named,
                            confirm_motion_ok)
 
-PREFIX = "hand_visual_follow"
+PREFIX = "servo"
 
 # The shared control contract for the five normalized finger curls. The card
 # consumes `values` = (thumb, index, middle, ring, pinky) in 0..1 and maps them
@@ -365,7 +366,7 @@ class VisualFollowPlugin:
         self.speed = self._setting(config.get("speed", MAX_VERIFIED_SPEED), "speed")
         if self.speed > MAX_VERIFIED_SPEED:
             raise ValueError(
-                f"hand_visual_follow.speed {self.speed} exceeds the "
+                f"servo.speed {self.speed} exceeds the "
                 f"operator-verified maximum {MAX_VERIFIED_SPEED}; higher "
                 "values are not known safe for this thumb gearbox")
         # speed_ratio uses the official multiplier (1.0..3.0x) applied on
@@ -377,10 +378,10 @@ class VisualFollowPlugin:
         self.torque = self._setting(config.get("torque", 100), "torque")
         self.max_hz = float(config.get("max_hz", 10))
         if not 0 < self.max_hz <= 20:
-            raise ValueError("hand_visual_follow.max_hz must be in (0, 20]")
+            raise ValueError("servo.max_hz must be in (0, 20]")
         self.max_step = int(config.get("max_step", 8))
         if not 1 <= self.max_step <= 255:
-            raise ValueError("hand_visual_follow.max_step must be in 1..255")
+            raise ValueError("servo.max_step must be in 1..255")
         # Independent fist-end for the thumb BEND motor (joint 0), so it can
         # be tuned on the real hardware without touching the shared fist_pose
         # or the sway/roll gear. None = use the calibrated fist_pose[0].
@@ -402,12 +403,12 @@ class VisualFollowPlugin:
                 raise ValueError("thumb_root_fist must be 0..255")
         self.thumb_gain = float(config.get("thumb_gain", 1.0))
         if not 1.0 <= self.thumb_gain <= 10.0:
-            raise ValueError("hand_visual_follow.thumb_gain must be in 1..10")
+            raise ValueError("servo.thumb_gain must be in 1..10")
         # Thumb travel limit: shrink the three thumb joints' range to avoid
         # colliding with the other fingers. 1.0 = full range, 0.6 = 60%.
         self.thumb_travel = float(config.get("thumb_travel", 0.6))
         if not 0.0 <= self.thumb_travel <= 1.0:
-            raise ValueError("hand_visual_follow.thumb_travel must be in 0..1")
+            raise ValueError("servo.thumb_travel must be in 0..1")
         # Independent sway/roll limits: smaller = less across-palm sweep / less
         # roll, so the thumb tip rests against the index tip (OK) instead of
         # folding on top of it. None -> follow thumb_travel.
@@ -416,33 +417,33 @@ class VisualFollowPlugin:
         for key, value in (("thumb_sway_travel", self.thumb_sway_travel),
                            ("thumb_roll_travel", self.thumb_roll_travel)):
             if value is not None and not 0.0 <= float(value) <= 1.0:
-                raise ValueError(f"hand_visual_follow.{key} must be in 0..1")
+                raise ValueError(f"servo.{key} must be in 0..1")
         # Four finger-root joints (index/middle/ring/pinky) get their own gain:
         # whole-frame RTMPose under-reports their curl just as it does the
         # thumb, and without this the proximal joints barely bend.
         self.fist_reference = float(config.get("fist_reference", 0.6))
         if not 0.05 <= self.fist_reference <= 1.0:
-            raise ValueError("hand_visual_follow.fist_reference must be in 0.05..1.0")
+            raise ValueError("servo.fist_reference must be in 0.05..1.0")
         self.synergy_weight = float(config.get("synergy_weight", 0.0))
         if not 0.0 <= self.synergy_weight <= 1.0:
-            raise ValueError("hand_visual_follow.synergy_weight must be in 0..1")
+            raise ValueError("servo.synergy_weight must be in 0..1")
         self.flexion_gain = float(config.get("flexion_gain", 1.0))
         if not 1.0 <= self.flexion_gain <= 10.0:
-            raise ValueError("hand_visual_follow.flexion_gain must be in 1..10")
+            raise ValueError("servo.flexion_gain must be in 1..10")
         self.flexion_gamma = float(config.get("flexion_gamma", 1.0))
         if not 0.05 <= self.flexion_gamma <= 2.0:
-            raise ValueError("hand_visual_follow.flexion_gamma must be in 0.05..2.0")
+            raise ValueError("servo.flexion_gamma must be in 0.05..2.0")
         self.angle_deadband_deg = float(config.get("angle_deadband_deg", 10.0))
         if not 0.0 <= self.angle_deadband_deg <= 45.0:
-            raise ValueError("hand_visual_follow.angle_deadband_deg must be in 0..45")
+            raise ValueError("servo.angle_deadband_deg must be in 0..45")
         # flexion is (pi - angle)/pi, so N degrees equals N/180 in flexion units.
         self.deadband = self.angle_deadband_deg / 180.0
         self.watchdog_ms = int(config.get("watchdog_ms", 600))
         if not 100 <= self.watchdog_ms <= 5000:
-            raise ValueError("hand_visual_follow.watchdog_ms must be in 100..5000")
+            raise ValueError("servo.watchdog_ms must be in 100..5000")
         self.max_obs_age_ms = int(config.get("max_obs_age_ms", 500))
         if not 50 <= self.max_obs_age_ms <= 5000:
-            raise ValueError("hand_visual_follow.max_obs_age_ms must be in 50..5000")
+            raise ValueError("servo.max_obs_age_ms must be in 50..5000")
         # The shared sink's timing must match this card's configured window;
         # a hard-coded descriptor would make the watchdog fire at the wrong
         # time (and silently ignore the operator's exhibition setting).
@@ -465,7 +466,7 @@ class VisualFollowPlugin:
                 _raw_pose(fist_pose, f"{side}_fist_pose"),
             )
         if not self._calibration:
-            raise ValueError("hand_visual_follow needs left_open_pose/fist_pose or right_open_pose/fist_pose")
+            raise ValueError("servo needs left_open_pose/fist_pose or right_open_pose/fist_pose")
 
     @staticmethod
     def _setting(value, name):
@@ -488,7 +489,7 @@ class VisualFollowPlugin:
                 "confirm_motion": {"type": "boolean", "enum": [True, False],
                                    "description": "确认手及周围安全后选 true；只有 resume 需要"},
                 "input_topic": {"type": "string",
-                                "description": "ROS2 话题，需连接上游 hand_landmarks 的 control/hand_flex 输出"},
+                                "description": "ROS2 话题，需连接上游 pose 卡的 sensor/pose2d 骨架输出（pose 需开 hands）"},
                 "bound_side": {"type": "string", "enum": ["left", "right"]},
                 "instance_id": {"type": "string"},
             },
@@ -513,8 +514,8 @@ class VisualFollowPlugin:
             PREFIX, "actuator",
             "手部视觉连续跟随：把 0..1 的五指弯曲量按已标定姿态映射到 L20 Lite 原始关节位置。",
             schema,
-            topic_in=[{"format": "control/hand_flex",
-                       "desc": "control/hand_flex 五指弯曲量指令流（motus.hand/1 payload）"}],
+            topic_in=[{"format": "sensor/pose2d",
+                       "desc": "pose 卡的人体骨架（hands:true 时含左右手 21 点）"}],
         )
         definition["title"] = "L20 Lite 视觉跟随"
         return definition
@@ -646,7 +647,7 @@ class VisualFollowPlugin:
                 "topic": self._subscribed_topic,
                 # The canvas treats info() as authoritative after wiring; it
                 # must see the bound input topic to confirm/preserve the link.
-                "topic_in": ([{"format": "control/hand_flex",
+                "topic_in": ([{"format": "sensor/pose2d",
                                "topic": self._subscribed_topic}]
                              if self._subscribed_topic else []),
                 "control_stream": stream.get("sink").stats()
@@ -697,7 +698,7 @@ class VisualFollowPlugin:
             # stays torque-free until a human picks "resume" and confirms.
             topic = str(args.get("input_topic") or "")
             if not topic:
-                return {"state": "error", "error": "input_topic is required; wire a control/hand_flex source"}
+                return {"state": "error", "error": "input_topic is required; wire a sensor/pose2d source"}
             side, port = self._side_for(instance_id)
             connection = self._connection(instance_id, side, port)
             with self.hand._bus_lock:
@@ -825,7 +826,8 @@ class VisualFollowPlugin:
         self._stop_streams()
 
     def _apply_flexions(self, instance_id: str, stream: dict, payload: dict,
-                        values, now: float, now_ms: int) -> bool:
+                        values, now: float, now_ms: int,
+                        side_flexions: dict | None = None) -> bool:
         """Card-specific work after the shared sink admitted this sample.
 
         `values` are the five admitted (clamped) curls from ControlSink. All
@@ -936,17 +938,33 @@ class VisualFollowPlugin:
 
         with self._lock:
             stream.update({
-        "target": target,
-        "flexions": dict(payload.get("flexions") or {}),
-        "last_data_monotonic": now,
-        "last_command_monotonic": now,
-        "last_command_ms": now_ms,
-        "commands": stream.get("commands", 0) + 1,
+                "target": target,
+                "flexions": dict(side_flexions if side_flexions is not None else flexions),
+                "last_data_monotonic": now,
+                "last_command_monotonic": now,
+                "last_command_ms": now_ms,
+                "commands": stream.get("commands", 0) + 1,
             })
         return wrote
 
+    @staticmethod
+    def _pose2d_persons(payload: dict) -> tuple[list, int]:
+        """Extract (persons, stamp_ms) from a pose2d skeleton payload.
+
+        pose2d publishes a String of JSON: {"timestamp": <seconds>,
+        "persons": [{"keypoints": [[x,y,v], ...59]}]}. Returns ([], 0)
+        for anything else so accept() can use the legacy hand path.
+        """
+        if not isinstance(payload, dict):
+            return [], 0
+        persons = payload.get("persons")
+        if not isinstance(persons, list) or not persons:
+            return [], 0
+        stamp = int(float(payload.get("timestamp") or time.time()) * 1000)
+        return persons, stamp
+
     def accept(self, payload: dict) -> bool:
-        """Admit one control/hand_flex sample via the shared ControlSink.
+        """Admit one pose2d/hand sample via the shared ControlSink.
 
         ROS-free and directly testable. Returns True only when a position
         command was actually written.
@@ -955,27 +973,45 @@ class VisualFollowPlugin:
             streams = dict(self._streams)
         if not streams:
             return False
-        if not isinstance(payload, dict) or payload.get("schema") != "motus.hand/1":
-            self._reject("payload is not motus.hand/1")
+        persons, pose_stamp = self._pose2d_persons(payload)
+        stamp_ms = int(time.time() * 1000)
+        obs_ms = stamp_ms
+        handedness = ""
+        if persons:
+            source_kind = "pose2d"
+            stamp_ms = pose_stamp
+            obs_ms = pose_stamp
+        elif isinstance(payload, dict) and payload.get("schema") == "motus.hand/1":
+            source_kind = "hand"
+            handedness = str(payload.get("handedness") or "").lower()
+            obs_ms = int(payload.get("obs_stamp_ms") or payload.get("stamp_ms") or stamp_ms)
+            stamp_ms = int(payload.get("stamp_ms") or obs_ms)
+        else:
+            self._reject("payload is neither pose2d nor motus.hand/1")
             return False
-        flexions_in = payload.get("flexions") or {}
-        if not isinstance(flexions_in, dict):
-            self._reject("flexions must be an object")
-            return False
-        # The five curls in descriptor order. ControlSink enforces 0..1 hard
-        # limits, step bounds, source arbitration and freshness on these.
-        values = [flexions_in.get(n, 0.0) for n in
-                  ("thumb", "index", "middle", "ring", "pinky")]
-        handedness = str(payload.get("handedness") or "").lower()
-        obs_ms = int(payload.get("obs_stamp_ms") or payload.get("stamp_ms") or 0)
-        stamp_ms = int(payload.get("stamp_ms") or obs_ms)
         wrote = False
         for instance_id, stream in streams.items():
             if stream.get("paused"):
                 continue
-            if self.require_handedness and handedness and handedness != stream["side"]:
-                self._reject(f"handedness {handedness} does not match {stream['side']}")
-                continue
+            side = stream["side"]
+            if source_kind == "pose2d":
+                # Drive only the hand bound to this card. A different hand
+                # moving must not move this one: the bound side's 21-point
+                # slice is the only source of curls for this stream.
+                kps = next((p.get("keypoints") for p in persons
+                            if isinstance(p, dict)), None)
+                side_flexions = pose2d_flexions(kps, side)
+                if not side_flexions:
+                    self._reject(f"pose2d: bound {side} hand not visible")
+                    continue
+            else:
+                side_flexions = dict(payload.get("flexions") or {})
+                if self.require_handedness and handedness and handedness != side:
+                    self._reject(f"handedness {handedness} does not match {side}")
+                    continue
+            # Five curls in descriptor order for the shared ControlSink.
+            values = [side_flexions.get(n, 0.0) for n in
+                      ("thumb", "index", "middle", "ring", "pinky")]
             sink = stream.get("sink")
             if sink is None:
                 self._reject("control sink not initialized")
@@ -1015,7 +1051,7 @@ class VisualFollowPlugin:
                 self._reject("throttled")
                 continue
             if self._apply_flexions(instance_id, stream, payload,
-                                    admitted, now, now_ms):
+                                    admitted, now, now_ms, side_flexions):
                 wrote = True
         return wrote
 
