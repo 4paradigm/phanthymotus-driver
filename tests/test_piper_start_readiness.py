@@ -190,7 +190,12 @@ def test_operator_records_pose_without_reusing_automation_profile(config, tmp_pa
     config['allow_pose_recording'] = True
     config['ui_language'] = 'zh'
     plugin = StartReadiness(config, 'test', None, tmp_path)
-    assert plugin.get_tool()['inputSchema']['x-action-params'][VERIFY]['params'] == []
+    tool = plugin.get_tool()
+    assert tool['title'] == 'PiPER Dual-Arm Start Readiness'
+    schema = tool['inputSchema']
+    assert schema['x-action-params'][VERIFY]['params'] == []
+    assert 'check' not in schema['properties']['action']['enum']
+    assert schema['x-action-params']['info']['params'] == ['profile']
     plugin.node = object()
     clock = [10.0]
     movement = [0]
@@ -205,7 +210,9 @@ def test_operator_records_pose_without_reusing_automation_profile(config, tmp_pa
     assert not plugin.dispatch(VERIFY, {})['ready']
     recorded = plugin.dispatch(RECORD, {})
     assert recorded['profile'] != config['profile']
-    assert plugin.dispatch('check', {'profile': config['profile']})['blockers'][-1]['code'] == 'profile_mismatch'
+    old_profile = {'profile': config['profile']}
+    for action in ('info', 'check'):
+        assert plugin.dispatch(action, old_profile)['blockers'][-1]['code'] == 'profile_mismatch'
     reloaded = StartReadiness(config, 'test', None, tmp_path)
     assert reloaded.monitor.settings.profile == recorded['profile']
     assert reloaded.monitor.settings.arms['right'].joints_deg[0] == 3

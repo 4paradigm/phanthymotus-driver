@@ -81,7 +81,7 @@ readiness result that both workflows can consume.
 Select **Verify start pose** on the Card for a manual check without entering a
 profile ID. With `allow_pose_recording: true`, **Record current pose** saves
 stationary follower readings as a new local reference and assigns a new
-profile ID. Both workflow callers still supply that ID to MCP `check`. The
+profile ID. Workflow callers supply that ID to the profile-bound MCP query. The
 dashboard publishes at 20 Hz while a subscriber is connected.
 
 In the workcell configuration, enable `start_readiness` and set a profile ID,
@@ -107,10 +107,12 @@ machine-readable result. The card is listed in the distributed config and
 remains idle until workcell monitoring is enabled.
 
 For both the recorder and the policy runner, call the read-only MCP
-`piper_start_readiness` action `check` with the same expected `profile`
+`piper_start_readiness` action `info` with the same expected `profile`
 immediately before enabling recording or submitting the first model action.
 Proceed only on a fresh `ready: true` response for the expected profile. A
-workcell Python workflow can use the included helper on the same host:
+workcell Python workflow can use the included helper on the same host. The
+helper uses the compatible `check` alias, which is handled by the driver API
+and omitted from the Card actions:
 
 ```python
 from agilex.piper.start_readiness_gate import require_ready

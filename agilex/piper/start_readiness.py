@@ -243,13 +243,12 @@ class StartReadiness:
         record = RECORD if self.chinese_ui else 'Record current pose'
         actions = {
             verify: ([], 'Check the current pose against the active start pose'),
-            'info': ([], 'Read current monitor state and stream topics'),
+            'info': (['profile'], 'Read monitor state, optionally checking the expected task profile'),
             'start': ([], 'Start read-only follower feedback monitoring'),
             'stop': ([], 'Stop monitoring'),
         }
         if self.pose_file is not None:
             actions[record] = ([], 'Record the current stationary pose as the reference. Does not move the arms.')
-        actions['check'] = (['profile'], 'Check live dual-arm readiness for the named task profile')
         schema = action_schema(actions, {'profile': {'type': 'string',
                                                      'title': '任务配置编号' if self.chinese_ui else 'Task start profile'}})
         schema['properties']['action']['title'] = '操作' if self.chinese_ui else 'Action'
@@ -257,7 +256,7 @@ class StartReadiness:
                           'Verify both PiPER followers and grippers against a shared capture '
                           'and inference start profile. View deviations and blockers in Monitor.',
                           schema, topic_out=self.topics)
-        definition['title'] = 'PiPER 双臂起始姿态核验' if self.chinese_ui else 'PiPER Dual-Arm Start Readiness'
+        definition['title'] = 'PiPER Dual-Arm Start Readiness'
         return definition
 
     def start(self):
@@ -438,10 +437,10 @@ class StartReadiness:
                         'settling': '等待双臂反馈稳定', 'unavailable': '暂时无法核验，请查看监控'}
             return {'status': messages[result['readiness']], 'ready': result['ready'],
                     'blockers': result['blockers']}
-        if action == 'check':
+        if action == 'check' or (action == 'info' and 'profile' in args):
             profile = args.get('profile')
             if not isinstance(profile, str) or not profile:
-                raise ValueError('check requires the expected task profile')
+                raise ValueError('Expected task profile must be a nonempty string')
             result = self.info()
             if result['profile'] != profile:
                 result.update(ready=False, readiness='unavailable')
