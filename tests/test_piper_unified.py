@@ -17,6 +17,8 @@ from agilex.piper.preset import capture_position
 from common.vendor_runtime import DriverBundle
 from test_piper_intent import IntentDriver, FastClock
 
+THREE_VIEW_SOURCES = {view: f"/cam/{view}/jpeg" for view in ("front", "left", "right")}
+
 
 def fast_execute(*args, **kwargs):
     clock = FastClock()
@@ -102,8 +104,11 @@ class UnifiedTests(unittest.TestCase):
         import yaml
         from pathlib import Path
         definition = yaml.safe_load((Path(__file__).resolve().parents[1] / 'agilex/piper/driver.yaml').read_text())
+        config = {**self.config, 'three_view': {'enabled': True, 'sources': THREE_VIEW_SOURCES}}
+        bundle = DriverBundle(build_plugins(config, 'piper_arm1', None))
+        self.addCleanup(bundle.stop_all)
         self.assertEqual({(card['name'], card['type']) for card in definition['cards']},
-                         {(tool['name'], tool['type']) for tool in self.bundle.get_all_tools()})
+                         {(tool['name'], tool['type']) for tool in bundle.get_all_tools()})
 
     def test_start_status_and_default_selection_are_passive(self):
         self.call('start')

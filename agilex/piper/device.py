@@ -236,8 +236,13 @@ def build_plugins(config, namespace, ros2):
 
     runtime = UnifiedControlPlugin(config, namespace, ros2)
     plugins = add_intent_monitor([runtime], config, ros2, joints_card=True)
-    plugins = add_camera_live(plugins, config, ros2, sensor_card=True)
+    plugins = [*add_camera_live(plugins, config, ros2, sensor_card=True), PiperCameraDepth(runtime, ros2)]
+    three_view = config.get('three_view') or {}
+    if three_view.get('enabled', False):
+        from agilex.piper.three_view_card import ThreeViewLive
+
+        plugins.append(ThreeViewLive(namespace, ros2, three_view))
     readiness = config.get('start_readiness')
-    return [*plugins, PiperCameraDepth(runtime, ros2),
-            StartReadiness(readiness if isinstance(readiness, dict) else {}, namespace, ros2,
-                           config.get('data_dir', '/opt/phanthy-motus/data/piper'))]
+    plugins.append(StartReadiness(readiness if isinstance(readiness, dict) else {}, namespace, ros2,
+                                  config.get('data_dir', '/opt/phanthy-motus/data/piper')))
+    return plugins
