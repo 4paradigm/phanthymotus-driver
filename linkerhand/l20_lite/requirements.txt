@@ -1,4 +1,4 @@
 pyserial==3.5
 # pose2d_flexions.py (servo card) uses numpy for hand-geometry math.
 # Declared explicitly so a base-image refresh cannot silently drop it.
-numpy>=1.24
+numpy==1.26.4

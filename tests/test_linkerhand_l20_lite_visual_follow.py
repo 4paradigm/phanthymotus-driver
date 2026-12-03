@@ -934,3 +934,27 @@ def test_pose2d_without_timestamp_is_rejected():
     # A valid capture timestamp still drives normally.
     plugin._streams["card1"]["last_command_monotonic"] = 0.0
     assert plugin.accept(_pose2d_payload(right_curl=1.0)) is True
+
+
+def test_two_cards_cannot_bind_the_same_live_hand():
+    """Exclusive ownership: a second live/armed card must not steal a side."""
+    plugin = make_plugin(sides={"right": "/dev/fake"})
+    # First card binds right and starts (has a live stream).
+    assert plugin.dispatch("config", {"instance_id": "card1",
+                                      "bound_side": "right"})["state"] == "configured"
+    # Simulate card1 being armed: put a stream in place.
+    with plugin._lock:
+        plugin._streams["card1"] = {"side": "right", "paused": True,
+                                    "starved": False, "sink": None}
+    # Second card tries to bind the same side -> refused.
+    with pytest.raises(ValueError, match="already bound"):
+        plugin.dispatch("config", {"instance_id": "card2",
+                                   "bound_side": "right"})
+    # A different side is fine.
+    assert plugin.dispatch("config", {"instance_id": "card2",
+                                      "bound_side": "left"})["state"] == "configured"
+    # Once card1 is stopped (no stream), its side can be taken over.
+    with plugin._lock:
+        plugin._streams.pop("card1", None)
+    assert plugin.dispatch("config", {"instance_id": "card2",
+                                      "bound_side": "right"})["state"] == "configured"

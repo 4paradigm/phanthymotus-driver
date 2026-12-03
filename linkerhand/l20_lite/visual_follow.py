@@ -684,6 +684,18 @@ class VisualFollowPlugin:
             with self._lock:
                 if instance_id in self._streams:
                     raise RuntimeError("cannot change binding while following")
+                # Exclusive ownership: two live/armed cards must not drive the
+                # same physical hand. accept() iterates every stream and each
+                # would independently write that one hand with its own
+                # calibration/input state. A card that has been stopped (no
+                # stream) can be taken over — that is the canvas delete/recreate
+                # flow — but an armed or running one cannot be stolen.
+                other = next((iid for iid, bound in self._bindings.items()
+                              if iid != instance_id and bound == side
+                              and iid in self._streams), None)
+                if other is not None:
+                    raise ValueError(
+                        f"{side} hand is already bound to another live card")
                 self._bindings[instance_id] = side
             return {"state": "configured", "instance_id": instance_id, "bound_side": side}
 
