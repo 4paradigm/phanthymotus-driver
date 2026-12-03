@@ -71,7 +71,7 @@ def render_dashboard(status):
             cv2.rectangle(image, (x, y - 29), (x + 307, y + 9), background, -1)
             actual = '--' if row['actual'] is None else f'{row["actual"]:.2f}'
             for offset, value in zip(columns, (f'{row["target"]:.2f}', actual, signed(row['deviation']))):
-                text(value, x + offset, y, 0.82, red if error else ink)
+                text(value, x + offset, y, 0.72, red if error else ink)
     for j, row in enumerate((*left['joints'], left['gripper'])):
         text('Grip' if row['name'] == 'gripper' else row['name'], 18, 235 + 42 * j)
     text(f'Tolerance: {left["joints"][0]["tolerance"]:g} deg / {left["gripper"]["tolerance"]:g} mm'
