@@ -1323,3 +1323,87 @@ def test_safety_flags_reject_non_boolean_values(monkeypatch):
                 card.UpperBodyMimicPlugin(
                     {key: bad}, "bumi",
                     types.SimpleNamespace(add_node=lambda *_: None))
+
+
+def test_an_occluded_side_is_driven_to_safe_pose_not_its_held_angle(monkeypatch):
+    """A held angle is for display, not a command the actuator may follow.
+
+    Review High: `AngleBank` deliberately retains the last filtered angles for
+    a side that disappears, so a one-arm occlusion still produced a
+    `tracked: true` payload with both sides populated — and the control loop
+    kept moving the invisible arm to a stale human pose. The perception
+    pipeline now tags which sides it solved this frame; `_handoff` must drive
+    any unmeasured side to the safe pose while leaving the measured side free.
+    """
+    _card, plugin, _high, _low = _plugin(monkeypatch)
+    payload = {
+        "tracked": True,
+        "measured_sides": ["left"],
+        # left (measured) really moved; right (occluded) holds a stale pose.
+        "l_pitch_deg": 55.0, "l_roll_deg": 20.0, "l_elbow_deg": -30.0,
+        "r_pitch_deg": 80.0, "r_roll_deg": -40.0, "r_elbow_deg": -70.0,
+    }
+    plugin._handoff(payload)
+    with plugin._lock:
+        assert plugin._latest_targets["l_pitch"] == pytest.approx(55.0)
+        assert plugin._latest_targets["l_roll"] == pytest.approx(20.0)
+        assert plugin._latest_targets["l_elbow"] == pytest.approx(-30.0)
+        for axis in spec.OBSERVABLE_AXES:
+            key = spec.arm_key("right", axis)
+            assert plugin._latest_targets[key] == pytest.approx(0.0), \
+                "occluded side kept following a stale human pose"
+
+
+def test_both_sides_occluded_drive_to_safe_pose(monkeypatch):
+    """No side measured this frame means neither arm may follow held angles."""
+    _card, plugin, _high, _low = _plugin(monkeypatch)
+    payload = {
+        "tracked": True,
+        "measured_sides": [],
+        "l_pitch_deg": 55.0, "l_roll_deg": 20.0, "l_elbow_deg": -30.0,
+        "r_pitch_deg": 80.0, "r_roll_deg": -40.0, "r_elbow_deg": -70.0,
+    }
+    plugin._handoff(payload)
+    with plugin._lock:
+        for key in spec.ZERO_TARGETS_DEG:
+            assert plugin._latest_targets[key] == pytest.approx(0.0)
+
+
+def test_legacy_payload_without_the_marker_keeps_its_angles(monkeypatch):
+    """Injected callers that predate `measured_sides` are not broken."""
+    _card, plugin, _high, _low = _plugin(monkeypatch)
+    payload = {
+        "tracked": True,
+        "l_pitch_deg": 55.0, "l_roll_deg": 20.0, "l_elbow_deg": -30.0,
+        "r_pitch_deg": 80.0, "r_roll_deg": -40.0, "r_elbow_deg": -70.0,
+    }
+    plugin._handoff(payload)
+    with plugin._lock:
+        assert plugin._latest_targets["r_pitch"] == pytest.approx(80.0)
+
+
+def test_measure_tags_only_the_sides_it_solved(monkeypatch):
+    """The marker must reflect this frame, not the bank's held history."""
+    import time
+
+    card = _load_card_module(monkeypatch)
+    plugin = object.__new__(card.UpperBodyMimicPlugin)
+    plugin._min_kp_conf = 0.4
+    plugin._focal_setting = 460.0
+    plugin._signs = {"pitch_sign": 1.0, "roll_sign": 1.0, "elbow_sign": 1.0}
+    plugin._bank = card.track_spec.AngleBank()
+    plugin._depth_cache = types.SimpleNamespace(
+        decode=lambda: (None, None, None), age_s=lambda: None)
+
+    points = [[0.0, 0.0, 0.0] for _ in range(17)]
+    # Person's RIGHT arm (drives robot left) visible and well-formed; the
+    # left arm stays at zero confidence, so only the robot's left is solved.
+    points[card.track_spec.R_SHOULDER] = [280.0, 200.0, 0.9]
+    points[card.track_spec.R_ELBOW] = [240.0, 200.0, 0.9]
+    points[card.track_spec.R_WRIST] = [200.0, 200.0, 0.9]
+    points[card.track_spec.L_HIP] = [350.0, 400.0, 0.9]
+    points[card.track_spec.R_HIP] = [290.0, 400.0, 0.9]
+    person = {"keypoints": points, "confidence": 0.9,
+              "bbox": [10.0, 10.0, 110.0, 210.0]}
+    payload = plugin._measure([person], 640, 480, time.monotonic(), 0.0)
+    assert payload["measured_sides"] == ["left"], payload["measured_sides"]

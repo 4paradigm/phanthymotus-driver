@@ -1047,6 +1047,20 @@ class UpperBodyMimicPlugin:
         """
         targets = spec.targets_from_payload(payload)
         tracked = bool(payload.get("tracked"))
+        # AngleBank holds an occluded side's last angles so the payload never
+        # jumps to a sentinel. That hold is for display/smoothing only — the
+        # actuator must not keep following a pose nobody can see. When the
+        # perception pipeline marks which sides it solved this frame, force
+        # every unmeasured side to the safe pose. Payloads injected by legacy
+        # callers without the marker keep the previous behaviour.
+        measured = payload.get("measured_sides")
+        if measured is not None:
+            measured_set = set(measured)
+            for side in ("left", "right"):
+                if side not in measured_set:
+                    for axis in spec.OBSERVABLE_AXES:
+                        key = spec.arm_key(side, axis)
+                        targets[key] = spec.ZERO_TARGETS_DEG[key]
         with self._lock:
             self._latest_targets = targets
             self._latest_tracked = tracked
@@ -1147,25 +1161,36 @@ class UpperBodyMimicPlugin:
     def _measure(self, persons, width, height, started, frame_age_s,
                  rgb_received_at=None):
         """One frame's worth of retargeting, including every reason it may be junk."""
+
+        def _tag(payload, sides):
+            # Which sides were actually solved from *this* frame. AngleBank
+            # holds the last filtered angles for an occluded side so the
+            # payload never jumps to -999, but holding is a display/smoothing
+            # decision — the actuator must not keep following a pose nobody
+            # can see. `_handoff` uses this list to drive an unmeasured side
+            # back to the safe pose instead.
+            payload["measured_sides"] = list(sides)
+            return payload
+
         person = track_spec.pick_person(persons, self._min_kp_conf)
         target_id = next(
             (index for index, candidate in enumerate(persons) if candidate is person),
             None)
         if person is None:
-            return track_spec.build_angles_payload(
+            return _tag(track_spec.build_angles_payload(
                 tracked=False, person_count=len(persons), target_id=None,
                 angles_by_side=self._held_angles(), clamped_by_side=None,
                 depth_used=False,
                 depth_coverage=0.0, focal_px=self._numeric_focal(),
                 latency_ms=(time.monotonic() - started) * 1000.0,
                 frame_age_ms=frame_age_s * 1000.0, reach=None,
-                **self._signs, degraded="no_person" if not persons else "low_confidence")
+                **self._signs, degraded="no_person" if not persons else "low_confidence"), [])
 
         points = track_spec.keypoints_of(person)
         left_ok = track_spec.upper_body_visible(points, _PERSON_LEFT, self._min_kp_conf)
         right_ok = track_spec.upper_body_visible(points, _PERSON_RIGHT, self._min_kp_conf)
         if not left_ok and not right_ok:
-            return track_spec.build_angles_payload(
+            return _tag(track_spec.build_angles_payload(
                 tracked=False, person_count=len(persons),
                 target_id=target_id,
                 angles_by_side=self._held_angles(), clamped_by_side=None,
@@ -1173,7 +1198,7 @@ class UpperBodyMimicPlugin:
                 depth_coverage=0.0, focal_px=self._numeric_focal(),
                 latency_ms=(time.monotonic() - started) * 1000.0,
                 frame_age_ms=frame_age_s * 1000.0, reach=None,
-                **self._signs, degraded="upper_body_occluded")
+                **self._signs, degraded="upper_body_occluded"), [])
 
         depth_frame, _, _ = self._depth_cache.decode()
         if rgb_received_at is None:
@@ -1218,7 +1243,7 @@ class UpperBodyMimicPlugin:
             clamped_by_side[side] = clamped
 
         if not angles_by_side:
-            return track_spec.build_angles_payload(
+            return _tag(track_spec.build_angles_payload(
                 tracked=False, person_count=len(persons),
                 target_id=target_id,
                 angles_by_side=self._held_angles(), clamped_by_side=None,
@@ -1226,7 +1251,7 @@ class UpperBodyMimicPlugin:
                 depth_coverage=coverage, focal_px=focal_px,
                 latency_ms=(time.monotonic() - started) * 1000.0,
                 frame_age_ms=frame_age_s * 1000.0, reach=None,
-                **self._signs, degraded="degenerate_projection")
+                **self._signs, degraded="degenerate_projection"), [])
 
         smoothed = self._bank.update(angles_by_side, time.monotonic())
         angles_out = {}
@@ -1255,7 +1280,7 @@ class UpperBodyMimicPlugin:
         elif len(angles_by_side) < 2:
             degraded = "one_arm_only"
 
-        return track_spec.build_angles_payload(
+        return _tag(track_spec.build_angles_payload(
             tracked=True, person_count=len(persons),
             target_id=target_id,
             angles_by_side=angles_out, clamped_by_side=clamped_by_side,
@@ -1263,7 +1288,7 @@ class UpperBodyMimicPlugin:
             focal_px=focal_px,
             latency_ms=(time.monotonic() - started) * 1000.0,
             frame_age_ms=frame_age_s * 1000.0, reach=reach,
-            **self._signs, degraded=degraded)
+            **self._signs, degraded=degraded), angles_by_side.keys())
 
     # ── Depth helpers ────────────────────────────────────────────────────────
 

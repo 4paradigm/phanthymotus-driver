@@ -171,7 +171,7 @@ def test_existing_bumi_plugin_loading_is_unchanged(bundle_module):
         "loco", "loco_servo", "speaker"]
 
 
-def test_upper_body_mimic_is_skipped_when_disabled(bundle_module):
+def test_upper_body_mimic_is_skipped_without_a_controller(bundle_module):
     config = _config(loco=False, loco_servo=False)
     config["plugins"]["upper_body_mimic"] = {"enabled": False}
 
