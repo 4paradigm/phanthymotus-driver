@@ -1785,11 +1785,22 @@ class LedPlugin:
         return {"name": "led", "type": "actuator", "multiInstance": False,
                 "description": "AS2 RGB LED with configurable interaction-state colors (thinking, idle, error) and manual RGB control. These states do not indicate robot task outcomes.",
                 "inputSchema": {"type": "object", "properties": {
-                    "action": {"type": "string", "enum": ["set_color", "set_state_color", "off", "auto", "state", "info"]},
-                    "state": {"type": "string", "enum": list(self.STATE_COLORS)},
-                    "red": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Red channel 0-255; defaults to 0."},
-                    "green": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Green channel 0-255; defaults to 0."},
-                    "blue": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Blue channel 0-255; defaults to 0."}},
+                    "action": {"type": "string", "enum": ["auto", "set_state_color", "set_color", "off", "state", "info"],
+                        "oneOf": [
+                            {"const": "auto", "title": "自动状态反馈"},
+                            {"const": "set_state_color", "title": "设置状态颜色"},
+                            {"const": "set_color", "title": "手动常亮"},
+                            {"const": "off", "title": "关闭灯光"},
+                            {"const": "state", "title": "测试状态灯（自动模式）"},
+                            {"const": "info", "title": "查看灯光状态"}]},
+                    "state": {"type": "string", "enum": list(self.STATE_COLORS),
+                        "oneOf": [
+                            {"const": "idle", "title": "本轮结束（空闲）"},
+                            {"const": "thinking", "title": "处理中"},
+                            {"const": "error", "title": "异常提示（3 秒）"}]},
+                    "red": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "红色强度：0～255；留空为 0。"},
+                    "green": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "绿色强度：0～255；留空为 0。"},
+                    "blue": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "蓝色强度：0～255；留空为 0。"}},
                     "required": ["action"],
                     "x-action-params": {
                         "set_color": {"params": ["red", "green", "blue"], "description": "Set manual RGB color until auto is selected."},

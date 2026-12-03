@@ -241,6 +241,13 @@ selected color until `auto`. `info.state_colors` lists the configured palette.
 Colors are kept for the current driver session; restarting restores the
 defaults above. The error indication still lasts 3 seconds.
 
+The canvas uses Chinese dropdown labels through the existing `oneOf` titles:
+`auto` is “自动状态反馈” and appears first; `set_state_color` is “设置状态颜色”;
+`set_color` is “手动常亮”; `off` is “关闭灯光”; and `state` is
+“测试状态灯（自动模式）”. State choices and RGB help are also in Chinese.
+The `info` action remains available through the card's existing details button.
+The action values, RGB defaults, and hook mappings are unchanged.
+
 This uses the existing `x-hooks` mechanism without platform changes. The colors
 describe interaction state only: `on_idle` also runs after exceptions and does
 not mean a robot task succeeded; `on_error` does not cover every failed robot
