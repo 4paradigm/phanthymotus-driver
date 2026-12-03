@@ -1786,14 +1786,14 @@ class LedPlugin:
                 "description": "AS2 RGB LED with configurable interaction-state colors (thinking, idle, error) and manual RGB control. These states do not indicate robot task outcomes.",
                 "inputSchema": {"type": "object", "properties": {
                     "action": {"type": "string", "enum": ["set_color", "off", "auto", "state", "info"]},
-                    "target": {"type": "string", "enum": ["default", *self.STATE_COLORS], "default": "default", "description": "default sets manual RGB; idle/thinking/error configure automatic feedback colors for this driver session."},
+                    "target": {"type": "string", "enum": ["default", *self.STATE_COLORS], "default": "default", "description": "default sets manual RGB; idle/thinking/error save the color and immediately preview that state in automatic mode."},
                     "state": {"type": "string", "enum": list(self.STATE_COLORS)},
                     "red": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Red channel 0-255; defaults to 0."},
                     "green": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Green channel 0-255; defaults to 0."},
                     "blue": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Blue channel 0-255; defaults to 0."}},
                     "required": ["action"],
                     "x-action-params": {
-                        "set_color": {"params": ["target", "red", "green", "blue"], "description": "Set RGB for a target: default (also when omitted) sets manual color; idle/thinking/error customize automatic feedback without changing mode."},
+                        "set_color": {"params": ["target", "red", "green", "blue"], "description": "Set RGB for a target: default (also when omitted) sets manual color; idle/thinking/error save and preview that state, enabling automatic feedback."},
                         "off": {"params": [], "description": "Keep the LED off until auto is selected."},
                         "auto": {"params": [], "description": "Resume automatic interaction-state feedback."},
                         "state": {"params": ["state"], "description": "Update interaction state; manual mode keeps its color. Idle does not clear the 3-second error indication."},
@@ -1915,10 +1915,10 @@ class LedPlugin:
         with self._lock:
             if action == "set_color" and target != "default":
                 self._state_colors[target] = color
-                if self._mode == "auto":
-                    self._refresh()
-                    self.start(allow_black=True)
-                return {**self._info(), "action": action}
+                self._mode = "auto"
+                # An explicit preview replaces an earlier error indication.
+                self._error_until = 0.0
+                return {**self.dispatch("state", {"state": target}), "action": action}
             effective_action = "off" if not any(color) else "set_color"
             self._mode = "manual"
             self._color = list(color)

@@ -239,15 +239,17 @@ Use the `set_color` action's `target` dropdown with `red`, `green`, `blue`
 | `target` | Effect |
 | --- | --- |
 | `default` | Set manual RGB, preserving the original behavior when `target` is omitted. |
-| `idle` | Configure the color for the end of a processing turn. |
-| `thinking` | Configure the color while processing a request. |
-| `error` | Configure the 3-second error indication color. |
+| `idle` | Save and immediately preview the idle color in automatic mode. |
+| `thinking` | Save and immediately preview the processing color in automatic mode. |
+| `error` | Save and immediately preview the error color for 3 seconds in automatic mode. |
 
 For example, `target=thinking, red=0, green=255, blue=0` makes processing
 green. Missing or blank RGB fields default to 0, and values are clamped to
-0-255. The three interaction-state targets keep the current mode and
-interaction state: automatic mode immediately refreshes the active state's
-color; manual mode retains its selected color until `auto`.
+0-255. The three interaction-state targets enable automatic feedback and
+immediately preview the selected state, even after manual RGB or `off`.
+The preview reuses the `state` action: an error preview returns to idle after
+3 seconds, and subsequent hooks control the feedback normally. Explicitly
+setting another color target replaces the previous indication immediately.
 `info.state_colors` lists the configured palette. Colors are kept for the
 current driver session; restarting restores the defaults above. The `state`
 action still accepts only `idle`, `thinking`, or `error` for hooks and testing.
