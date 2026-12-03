@@ -1,6 +1,7 @@
 """Read-only PiPER follower feedback for a shared task start profile."""
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
+from hashlib import sha256
 import json
 import math
 import os
@@ -24,6 +25,8 @@ FEEDBACK_IDS = (ARM_STATUS, *JOINT_PAIRS, GRIPPER)
 DASHBOARD_FPS = 20
 VERIFY = '核验当前是否到位'
 RECORD = '记录当前位置为起始姿态'
+VERIFY_ACTIONS = ('Verify start pose', VERIFY)
+RECORD_ACTIONS = ('Record current pose', RECORD)
 
 
 def bounded(value, low, high, name):
@@ -70,13 +73,19 @@ class Settings:
                                 bounded(arm.get('gripper_mm'), -100, 100, f'{side}.gripper_mm'))
         if arms['left'].interface == arms['right'].interface:
             raise ValueError('left and right followers require distinct CAN interfaces')
-        stale_ms = bounded(config.get('stale_ms', 350), 100, 2000, 'stale_ms')
-        return cls(profile, arms,
-                   bounded(config.get('joint_tolerance_deg', 0.5), 0.01, 20, 'joint_tolerance_deg'),
-                   bounded(config.get('gripper_tolerance_mm', 1), 0.01, 20, 'gripper_tolerance_mm'),
-                   stale_ms / 1000,
-                   bounded(config.get('max_skew_ms', 100), 10, stale_ms, 'max_skew_ms') / 1000,
-                   bounded(config.get('settle_ms', 300), 50, 5000, 'settle_ms') / 1000)
+        def number(name, default, low, high):
+            return bounded(config.get(name, default), low, high, name)
+
+        stale_ms = number('stale_ms', 350, 100, 2000)
+        return cls(profile, arms, number('joint_tolerance_deg', 0.5, 0.01, 20),
+                   number('gripper_tolerance_mm', 1, 0.01, 20), stale_ms / 1000,
+                   number('max_skew_ms', 100, 10, stale_ms) / 1000,
+                   number('settle_ms', 300, 50, 5000) / 1000)
+
+    def with_recorded_pose(self, profile, arms):
+        recorded = replace(self, profile=profile, arms=arms)
+        identity = sha256(json.dumps(asdict(recorded), sort_keys=True).encode()).hexdigest()
+        return replace(recorded, profile=f'pose-{identity[:24]}')
 
 
 def open_receiver(interface):
@@ -168,9 +177,9 @@ class Readiness:
                      if 0 <= now - sample[0] <= self.settings.stale_s}
             stamps.extend(sample[0] for sample in fresh.values())
             pairs = [fresh[frame][1] if frame in fresh else (None, None) for frame in JOINT_PAIRS]
-            joints = [metric(f'J{index + 1}', desired, actual, self.settings.joint_tolerance_deg)
+            joints = [metric(f'J{index}', desired, actual, self.settings.joint_tolerance_deg)
                       for index, (desired, actual) in
-                      enumerate(zip(target.joints_deg, (value for pair in pairs for value in pair)))]
+                      enumerate(zip(target.joints_deg, (value for pair in pairs for value in pair)), 1)]
             width, gripper_fault = fresh[GRIPPER][1] if GRIPPER in fresh else (None, None)
             gripper = metric('gripper', target.gripper_mm, width, self.settings.gripper_tolerance_mm)
             arm_status = fresh[ARM_STATUS][1] if ARM_STATUS in fresh else None
@@ -236,11 +245,11 @@ class StartReadiness:
         recorded = Settings.from_config({**config, **saved})
         if any(recorded.arms[side].interface != settings.arms[side].interface for side in SIDES):
             raise ValueError('Saved start pose belongs to a different follower CAN mapping')
-        return replace(settings, profile=recorded.profile, arms=recorded.arms)
+        return settings.with_recorded_pose(recorded.profile, recorded.arms)
 
     def get_tool(self):
-        verify = VERIFY if self.chinese_ui else 'Verify start pose'
-        record = RECORD if self.chinese_ui else 'Record current pose'
+        verify = VERIFY if self.chinese_ui else VERIFY_ACTIONS[0]
+        record = RECORD if self.chinese_ui else RECORD_ACTIONS[0]
         actions = {
             verify: ([], 'Check the current pose against the active start pose'),
             'info': (['profile'], 'Read monitor state, optionally checking the expected task profile'),
@@ -273,17 +282,13 @@ class StartReadiness:
             self.monitor = Readiness(self.monitor.settings)
             self.stopped.clear()
             node = self.ros2.rclpy.create_node(self.node_name, context=self.ros2.ctx_core)
+            self.node = node
             try:
                 state = node.create_publisher(String, self.topics[0]['topic'], 10)
                 image = node.create_publisher(CompressedImage, self.topics[1]['topic'], 1)
                 node.create_timer(0.2, lambda: self._publish_state(node, state, String))
                 node.create_timer(1 / DASHBOARD_FPS, lambda: self._publish_dashboard(node, image, CompressedImage))
                 self.ros2.executor_core.add_node(node)
-            except Exception:
-                node.destroy_node()
-                raise
-            self.node = node
-            try:
                 for side, target in self.monitor.settings.arms.items():
                     worker = threading.Thread(target=self._receive, args=(side, target.interface),
                                               name=f'{NAME}_{side}', daemon=True)
@@ -375,8 +380,9 @@ class StartReadiness:
         if result['readiness'] == 'unavailable' or any(
                 item['code'] == 'controller_status' for item in result['blockers']):
             raise ValueError('双臂反馈缺失、不同步或有故障，未记录位置。')
-        return {side: Target(arm['interface'], tuple(joint['actual'] for joint in arm['joints']),
-                             arm['gripper']['actual']) for side, arm in result['arms'].items()}
+        return {side: Target(arm['interface'], tuple(float(joint['actual']) for joint in arm['joints']),
+                             float(arm['gripper']['actual']))
+                for side, arm in result['arms'].items()}
 
     def record(self):
         if self.pose_file is None:
@@ -400,13 +406,12 @@ class StartReadiness:
                 if self.node is not node:
                     raise ValueError('监控已重启，请重新记录位置。')
                 profile = f'pose-{uuid4().hex[:24]}'
-                saved = {'profile': profile, **{side: {'interface': arm.interface,
-                                                        'joints_deg': arm.joints_deg, 'gripper_mm': arm.gripper_mm}
-                                                 for side, arm in latest.items()}}
+                saved = {'profile': profile, **{side: asdict(arm) for side, arm in latest.items()}}
+                settings = self.monitor.settings.with_recorded_pose(profile, latest)
                 self._save_pose(saved)
-                self.monitor.settings = replace(self.monitor.settings, profile=profile, arms=latest)
+                self.monitor.settings = settings
                 self.monitor.stable_since = None
-            return {'status': '已记录当前位置为起始姿态', 'profile': profile}
+            return {'status': '已记录当前位置为起始姿态', 'profile': settings.profile}
 
     def _save_pose(self, saved):
         path = self.pose_file
@@ -429,23 +434,22 @@ class StartReadiness:
             return self.start()
         if action == 'stop':
             return self.stop()
-        if action in (RECORD, 'Record current pose'):
+        if action in RECORD_ACTIONS:
             return self.record()
-        if action in (VERIFY, 'Verify start pose'):
-            result = self.info()
+        if action not in (*VERIFY_ACTIONS, 'check', 'info', NAME):
+            raise ValueError('Start readiness supports only read-only checks and monitor lifecycle')
+
+        check_profile = action == 'check' or (action == 'info' and 'profile' in args)
+        profile = args.get('profile') if check_profile else None
+        if check_profile and (not isinstance(profile, str) or not profile):
+            raise ValueError('Expected task profile must be a nonempty string')
+        result = self.info()
+        if action in VERIFY_ACTIONS:
             messages = {'ready': '双臂已到达起始姿态', 'not_ready': '双臂尚未到位，请查看监控',
                         'settling': '等待双臂反馈稳定', 'unavailable': '暂时无法核验，请查看监控'}
             return {'status': messages[result['readiness']], 'ready': result['ready'],
                     'blockers': result['blockers']}
-        if action == 'check' or (action == 'info' and 'profile' in args):
-            profile = args.get('profile')
-            if not isinstance(profile, str) or not profile:
-                raise ValueError('Expected task profile must be a nonempty string')
-            result = self.info()
-            if result['profile'] != profile:
-                result.update(ready=False, readiness='unavailable')
-                result['blockers'].append({'code': 'profile_mismatch', 'expected_profile': profile})
-            return result
-        if action not in ('info', NAME):
-            raise ValueError('Start readiness supports only read-only checks and monitor lifecycle')
-        return self.info()
+        if check_profile and result['profile'] != profile:
+            result.update(ready=False, readiness='unavailable')
+            result['blockers'].append({'code': 'profile_mismatch', 'expected_profile': profile})
+        return result

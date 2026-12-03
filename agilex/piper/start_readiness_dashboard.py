@@ -7,6 +7,7 @@ STATES = {
     'settling': 'WAITING FOR STABLE FEEDBACK',
     'unavailable': 'UNAVAILABLE',
 }
+
 def signed(value):
     return '--' if value is None else f'{value:+.2f}'
 
@@ -55,13 +56,13 @@ def render_dashboard(status):
     arms = status['arms']
     left = arms['left']
     text('Axis', 18, 163, color=muted)
+    columns = (8, 108, 208)
     for i, side in enumerate(('left', 'right')):
         arm = arms[side]
         age = arm['feedback_age_ms']
         x = 112 + 323 * i
         age_label = 'no data' if age is None else f'{age} ms'
         text(f'{side.title()}  {age_label}', x, 158, 0.88)
-        columns = (8, 108, 208)
         for offset, label in zip(columns, ('Target', 'Actual', 'Delta')):
             text(label, x + offset, 194, 0.73, muted)
         for j, row in enumerate((*arm['joints'], arm['gripper'])):
@@ -72,8 +73,8 @@ def render_dashboard(status):
             actual = '--' if row['actual'] is None else f'{row["actual"]:.2f}'
             for offset, value in zip(columns, (f'{row["target"]:.2f}', actual, signed(row['deviation']))):
                 text(value, x + offset, y, 0.72, red if error else ink)
-    for j, row in enumerate((*left['joints'], left['gripper'])):
-        text('Grip' if row['name'] == 'gripper' else row['name'], 18, 235 + 42 * j)
+            if side == 'left':
+                text('Grip' if row['name'] == 'gripper' else row['name'], 18, y)
     text(f'Tolerance: {left["joints"][0]["tolerance"]:g} deg / {left["gripper"]["tolerance"]:g} mm'
          '    Red: outside tolerance', 18, 537, 0.64, muted)
     text(f'Profile: {status["profile"]}', 18, 561, 0.53, muted, 1)

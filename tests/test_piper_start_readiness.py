@@ -223,3 +223,41 @@ def test_operator_records_pose_without_reusing_automation_profile(config, tmp_pa
     clock[0] += 1
     with pytest.raises(ValueError, match='反馈'):
         plugin.dispatch(RECORD, {})
+
+    widened = StartReadiness({**config, 'joint_tolerance_deg': 2}, 'test', None, tmp_path)
+    for instance in (reloaded, widened):
+        instance.node = object()
+        for stamp in (20.0, 20.2, 20.4):
+            feed_both(instance.monitor, stamp, joints=[4, 0, 0, 0, 0, 0])
+            instance.monitor.snapshot(stamp + 0.01)
+    clock[0] = 20.41
+    old_id = {'profile': recorded['profile']}
+    assert reloaded.dispatch('check', old_id)['readiness'] == 'not_ready'
+    refused = widened.dispatch('check', old_id)
+    assert not refused['ready'] and refused['blockers'][-1]['code'] == 'profile_mismatch'
+    assert widened.dispatch('check', {'profile': widened.info()['profile']})['ready']
+
+
+@pytest.mark.parametrize('override', [
+    {'joint_tolerance_deg': 1},
+    {'gripper_tolerance_mm': 2},
+    {'stale_ms': 500},
+    {'max_skew_ms': 150},
+    {'settle_ms': 400},
+])
+def test_legacy_recorded_pose_is_bound_to_effective_policy(config, tmp_path, override):
+    config['allow_pose_recording'] = True
+    path = tmp_path / 'start-readiness-pose.json'
+    legacy = {'profile': 'pose-legacy', 'left': {**config['left'], 'gripper_mm': -3.1},
+              'right': {**config['right'], 'joints_deg': [0] * 6}}
+    path.write_text(json.dumps(legacy))
+
+    original = StartReadiness(config, 'test', None, tmp_path).monitor.settings
+    reloaded = StartReadiness(config, 'test', None, tmp_path).monitor.settings
+    changed = StartReadiness({**config, **override}, 'test', None, tmp_path).monitor.settings
+
+    assert original.profile == reloaded.profile != legacy['profile']
+    assert changed.profile != original.profile
+    assert changed.arms == original.arms
+    assert original.arms['left'].gripper_mm == -3.1
+    assert json.loads(path.read_text()) == legacy

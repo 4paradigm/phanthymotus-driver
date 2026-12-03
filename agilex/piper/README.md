@@ -105,8 +105,11 @@ In the workcell configuration, enable `start_readiness` and set a profile ID,
 the two verified, distinct follower SocketCAN interfaces, each arm's six target
 angles in degrees, and each gripper's target opening in millimetres. The sample
 configuration uses six zero-degree targets. Use the actual capture starting
-pose if it differs. Choose the tolerances for the task. Give a changed set of
-targets or tolerances a new profile ID and update both workflow callers.
+pose if it differs. For a configured profile, give changed targets or checks a
+new ID. For a recorded profile, the driver derives the ID from its targets,
+follower CAN interfaces, tolerances, feedback timing and settling interval.
+Upgrading an older recording preserves its pose and generates a new ID. Update
+both workflow callers whenever the active ID changes.
 
 The card uses the [AgileX V2 feedback format](https://github.com/agilexrobotics/piper_sdk/blob/8d4dc29bd6e753066dedee235c008e90ecb2ab4a/piper_sdk/protocol/protocol_v2/piper_protocol_v2.py)
 for external, standard-ID status, joint and width-mode gripper feedback.
