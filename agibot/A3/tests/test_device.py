@@ -944,6 +944,30 @@ class AudioTapTests(unittest.TestCase):
         self.nodes._fanout_audio_tap(1, b"after-unregister")
         self.assertTrue(tap.empty())
 
+    def test_tap_carries_the_capture_stamp_not_the_wall_clock(self):
+        # The recorder lines audio up with the camera by capture time; a tap
+        # stamped with time.time_ns() would put them on different clocks.
+        class Publisher:
+            def publish(self, _msg):
+                pass
+
+        tap = self.nodes.register_audio_tap()
+        frame = b"\x00\x01" * 16
+        self.nodes._queue_audio_payload(Publisher(), "mic", frame, 987654321)
+        self.assertEqual(tap.get_nowait(), (987654321, frame))
+        self.nodes.unregister_audio_tap(tap)
+
+    def test_capture_stamp_reads_audio_capture_stamps(self):
+        class Stamps:
+            sec = 12
+            nanosec = 345
+
+        class Message:
+            stamps = Stamps()
+
+        self.assertEqual(self.nodes._capture_stamp_ns(Message()), 12_000_000_345)
+        self.assertIsNone(self.nodes._capture_stamp_ns(object()))
+
 
 # ---------------------------------------------------------------------------
 # RPC payload / publisher dispatch tests

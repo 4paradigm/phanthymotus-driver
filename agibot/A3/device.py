@@ -1067,7 +1067,22 @@ class A3Nodes:
         """Queue PCM and publish ASR-sized 32 ms frames at real-time speed."""
         chunk = self._audio_chunk(msg)
         payload = bytes(getattr(chunk, "data", ()))
-        self._queue_audio_payload(publisher, key, payload)
+        self._queue_audio_payload(publisher, key, payload, self._capture_stamp_ns(msg))
+
+    @staticmethod
+    def _capture_stamp_ns(msg):
+        """AudioCapture's capture stamp in nanoseconds, or None when unset.
+
+        The recorder aligns this stream with the camera by capture time, so
+        the tap must carry the HAL's stamp -- the local wall clock would put
+        audio and video on two different clocks.
+        """
+        stamps = getattr(msg, "stamps", None)
+        if stamps is None:
+            return None
+        stamp_ns = (int(getattr(stamps, "sec", 0) or 0) * 1_000_000_000
+                    + int(getattr(stamps, "nanosec", 0) or 0))
+        return stamp_ns or None
 
     def _publish_processed_audio(self, msg):
         """Decode the documented A3 processed-audio stream by stream_id."""
@@ -1088,7 +1103,7 @@ class A3Nodes:
         if publisher is not None:
             self._queue_audio_payload(publisher, key, payload)
 
-    def _queue_audio_payload(self, publisher, key, payload):
+    def _queue_audio_payload(self, publisher, key, payload, stamp_ns=None):
         """Queue already-normalized mono 16 kHz PCM with bounded latency."""
         if not payload:
             return
@@ -1098,7 +1113,9 @@ class A3Nodes:
         if key == "mic":
             # Recording needs every sample, so tap the raw capture payload
             # before the bounded buffer below drops old audio for live ASR.
-            self._fanout_audio_tap(time.time_ns(), payload)
+            # Prefer the HAL capture stamp so the tap shares the camera clock;
+            # only fall back to the wall clock when the message carries none.
+            self._fanout_audio_tap(stamp_ns if stamp_ns is not None else time.time_ns(), payload)
         with self._audio_lock:
             buffer = self._audio_buffers.setdefault(key, bytearray())
             buffer.extend(payload)
