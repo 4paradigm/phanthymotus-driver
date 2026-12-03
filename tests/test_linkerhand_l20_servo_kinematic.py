@@ -19,7 +19,7 @@ from retarget import ACTIVE, Calibration
 from task_space import HandKinematics
 from test_linkerhand_l20_retarget import full_hand_points, signature
 import retarget as rt
-from test_linkerhand_l20_servo import make_plugin, start, pose_payload
+from test_linkerhand_l20_servo import make_plugin, start, pose_payload, expire_sink
 import servo as servo_module
 
 
@@ -331,7 +331,7 @@ def test_lost_geometry_never_extends_watchdog(monkeypatch):
     payload['persons'][0]['keypoints'][38:] = [[10., 10., 1.]] * 21
     assert not plugin.accept(payload)
     assert stream['last_data_monotonic'] == valid
-    monkeypatch.setattr(servo_module.time, 'monotonic', lambda: valid + .7)
+    expire_sink(stream)
     plugin._on_watchdog()
     assert stream['starved']
     assert plugin.hand.client.currents[-1] == [0] * 5

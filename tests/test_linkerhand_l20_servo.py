@@ -141,9 +141,17 @@ def make_plugin(sides=None, **changes):
         "thumb_motion_limit": 1.0, "thumb_from_landmarks": False,
     }
     cfg.update(changes)
+    if cfg.get("mapping_mode") in ("calibrated", "kinematic"):
+        cfg.setdefault("calibration_verified", True)
     if cfg.get("mapping_mode") == "kinematic":
         cfg.setdefault("right_urdf_verified", True)
     return ServoPlugin(FakeHand(sides), cfg, global_config={"can_channel": "can0"})
+
+
+def expire_sink(stream, ms=2000):
+    sink = stream["sink"]
+    sink._active = True
+    sink._last_apply_ms = int(time.monotonic() * 1000) - ms
 
 
 @pytest.fixture(autouse=True)
@@ -235,6 +243,7 @@ def test_calibrated_partial_hand_reaches_output_and_loss_keeps_watchdog():
     assert not plugin.accept(payload)
     assert stream["last_data_monotonic"] == old_time
     assert len(plugin.hand.client.writes) == count
+    expire_sink(stream)
     plugin._on_watchdog()
     assert stream["starved"]
     assert plugin.hand.client.currents[-1] == [0]*5
@@ -463,6 +472,11 @@ def test_descriptor_pins_reserved_slots_and_sink_rejects_them():
     assert not applied
 
 
+def test_model_modes_require_verified_calibration_assets():
+    with pytest.raises(ValueError, match="calibration_verified"):
+        make_plugin(mapping_mode="calibrated", calibration_verified=False)
+
+
 def test_pose2d_without_optional_timestamp_uses_receipt_time():
     plugin = make_plugin()
     start(plugin)
@@ -598,11 +612,15 @@ def test_watchdog_releases_and_fresh_data_recovers():
     assert plugin.accept(pose_payload(curled=True)) is True
     stream = plugin._streams["card1"]
     stream["last_data_monotonic"] = time.monotonic() - 2.0
+    expire_sink(stream)
     plugin._on_watchdog()
     assert stream["starved"] is True
+    assert stream["paused"] is True
     assert plugin.hand.client.currents[-1] == [0] * 5
+    # A watchdog release requires a fresh explicit resume.
+    assert plugin.accept(pose_payload(curled=False)) is False
+    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
     stream["last_command_monotonic"] = 0.0
-    # Different pose, otherwise the per-finger deadband correctly ignores it.
     assert plugin.accept(pose_payload(curled=False)) is True, plugin._rejects[-5:]
     assert stream["starved"] is False
 

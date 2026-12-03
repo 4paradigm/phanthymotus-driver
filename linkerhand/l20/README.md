@@ -23,7 +23,7 @@
 - 四指固定竖直，不做侧摆；手背视角丢失指尖时用 MCP 弯曲比例补全，四指 MCP 同时弯曲时补全握拳。
 - 点赞时拇指按 `thumb_up_gesture` 外翻；同侧手才驱动同侧机械手，默认不做跨手回退。
 
-`mapping_mode: calibrated` 是随包默认值：右侧 URDF 仍标为 L25NS，尚未完成 L20-10 右侧模型/标定核验。默认 calibrated 路径对右侧只使用已验证的左侧 G20 URDF 限位，完全不解析右侧 L25NS URDF；耦合指尖求解不默认启用。替换右侧 URDF 并设置 `right_urdf_verified: true` 后才可改 `kinematic`；`legacy` 保留旧弯曲量路径。映射后的 20 维原始位置会先转换为 `motus.control/1` 的 `joint_position` 命令，经共享 `common.control.ControlSink` 检查新鲜度、序号、步长、硬限位与看门狗后才写入电机；`info.control_interface` 返回同一 descriptor（`force_torque: null`）。保留槽位 11–14 在 descriptor 中固定为 `[0,0]`，并在提交前清零，避免上游误以为可驱动。Jetson 实测单次捏合求解 20–33 ms、CAN 写约 15 ms、控制周期 33 ms；观测 250 ms、看门狗 750 ms 是在此基础上为 pose 传输留出的保守上限，尚未完成相机到 pose 的端到端时延标定。离线回归覆盖耦合求解、限位、镜像、滤波、死区、握拳补全、CAN 失败恢复和停止/回调竞争，但不代表真实接触点或深度精度已标定。
+`mapping_mode: legacy` 是随包默认值：随包 JSON/URDF 仍标 G20/L25NS，尚未完成 L20-10 标定资产核验，因此启动时不解析任何校准 URDF。`calibrated` 需要 `calibration_verified: true`，`kinematic` 还需要 `right_urdf_verified: true`；两个标志只能在替换为可追溯 L20-10 资产并复核后设置。映射后的 20 维原始位置会先转换为 `motus.control/1` 的 `joint_position` 命令，经共享 `common.control.ControlSink` 检查新鲜度、序号、步长、硬限位与看门狗后才写入电机；`info.control_interface` 返回同一 descriptor（`force_torque: null`）。保留槽位 11–14 在 descriptor 中固定为 `[0,0]`，并在提交前清零，避免上游误以为可驱动。Jetson 实测单次捏合求解 20–33 ms、CAN 写约 15 ms、控制周期 33 ms；观测 250 ms、看门狗 750 ms 是在此基础上为 pose 传输留出的保守上限，尚未完成相机到 pose 的端到端时延标定。离线回归覆盖耦合求解、限位、镜像、滤波、死区、握拳补全、CAN 失败恢复和停止/回调竞争，但不代表真实接触点或深度精度已标定。
 
 `hand_grasp` 使用指尖触觉阵列峰值停止进给，不进行恒压调节，也不判断物体是否抓稳。当前触觉读数没有力值标定关系，原始值不能直接换算为牛顿。
 
@@ -31,7 +31,7 @@
 
 ## 标定文件来源
 
-`calibration/` 中的 JSON 是双手的 256 点角度表和示例序列号，不是逐台实测序列号；URDF 是随包模型数据。右侧 `linkerhand_g20_right.urdf` 内部 robot 名称仍为 `linkerhand_L25NS_right.urdf`，说明该文件来自 L25NS 导出，不能视作已验证的 L20-10 右侧模型。默认 `calibrated` 模式不解析该右侧 URDF，右侧限位取自已验证的左侧 G20 模型；启用 `kinematic` 前必须替换为可追溯的 L20-10 右侧 URDF、设置 `right_urdf_verified: true` 并重新核对被动关节表。
+`calibration/` 中的 JSON 是双手的 256 点角度表和示例序列号，不是逐台实测序列号；URDF 是随包模型数据。右侧 `linkerhand_g20_right.urdf` 内部 robot 名称仍为 `linkerhand_L25NS_right.urdf`，说明该文件来自 L25NS 导出，不能视作已验证的 L20-10 右侧模型。默认 `legacy` 模式不解析任何校准 URDF。`calibrated` 仅在 `calibration_verified: true` 后加载；启用 `kinematic` 前还必须替换为可追溯的 L20-10 右侧 URDF、设置 `right_urdf_verified: true` 并重新核对被动关节表。
 
 ## 1. 硬件连接与关节映射
 

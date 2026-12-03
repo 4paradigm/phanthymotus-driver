@@ -441,6 +441,10 @@ class ServoPlugin:
         if mapping_mode not in ("legacy", "calibrated", "kinematic"):
             raise ValueError("servo.mapping_mode must be legacy/calibrated/kinematic")
         if mapping_mode in ("calibrated", "kinematic"):
+            if not bool(self.config.get("calibration_verified", False)):
+                raise ValueError(
+                    "servo.mapping_mode requires calibration_verified=true after "
+                    "the G20/L25NS assets are replaced with verified L20-10 data")
             mapping_config = dict(self.global_config)
             plugins = dict(mapping_config.get("plugins") or {})
             plugins["servo"] = self.config
@@ -588,16 +592,27 @@ class ServoPlugin:
             ctrl.get().set_speeds([speed] * 5)
             ctrl.get().set_currents([self.torque] * 5)
 
+    def _sink_watchdog(self, instance_id: str) -> None:
+        self._release(instance_id)
+        with self._lock:
+            stream = self._streams.get(instance_id)
+            if stream is not None:
+                stream["starved"] = True
+                # Do not auto-resume. An operator who approaches the hand
+                # after the watchdog must confirm resume explicitly.
+                stream["paused"] = True
+                self._last_error = (
+                    f"pose 数据超过 {self.watchdog_ms} ms 未更新，"
+                    "已释放力矩；需重新 confirm_motion 恢复")
+        self._reject("watchdog")
+
     def _apply_values(self, instance_id: str, values) -> None:
         with self._lock:
             stream = self._streams.get(instance_id)
         if stream is None:
             return
-        if stream.get("starved"):
-            self._energize(instance_id)
-            stream["starved"] = False
-            with self._lock:
-                self._last_error = ""
+        if stream.get("paused") or stream.get("starved"):
+            return
         with self.hand._bus_lock:
             ctrl = self._controllers.get(instance_id)
             if ctrl is None:
@@ -822,6 +837,9 @@ class ServoPlugin:
                 stream.pop("trajectory", None)
                 stream.pop("target", None)
                 stream.pop("last_mapping_monotonic", None)
+                sink = stream.get("sink")
+                if sink is not None:
+                    sink.reset()
             self._energize(instance_id)
             return {"state": "running", "side": stream["side"]}
 
@@ -866,7 +884,7 @@ class ServoPlugin:
                     "sink": ControlSink(
                         self._descriptor,
                         lambda values, gripper, i=instance_id: self._apply_values(i, values),
-                        on_watchdog=lambda i=instance_id: self._release(i),
+                        on_watchdog=lambda i=instance_id: self._sink_watchdog(i),
                         on_abort=lambda i=instance_id: self._stop_stream(i)),
                 }
                 self._last_error = ""
@@ -1280,37 +1298,32 @@ class ServoPlugin:
                            thumb_last=self.thumb_last_step, stage=active)
 
     def _control_tick(self):
-        """Fill the gap between sparse pose updates with small steady steps.
-
-        Without this, a target only moves when a new hand sample arrives. When
-        the pose card detects hands a few times a second, the hand receives a
-        few large jumps and looks like it is stuttering.
-        """
+        """Tick the shared sink and fill gaps between sparse pose updates."""
         now = time.monotonic()
         with self._lock:
             streams = dict(self._streams)
         for instance_id, stream in streams.items():
-            if stream.get("paused") or stream.get("starved"):
-                continue
-            target = stream.get("target")
-            if target is None:
-                continue
-            if now - stream.get("last_data_monotonic", 0.0) > self.watchdog_ms / 1000.0:
-                continue
-            if now - stream.get("last_command_monotonic", 0.0) < 1.0 / self.max_hz:
-                continue
-            ctrl = self._controllers.get(instance_id)
-            if ctrl is None:
-                continue
             try:
                 with stream.setdefault("command_lock", threading.RLock()):
                     if self._streams.get(instance_id) is not stream:
                         continue
                     sink = stream.get("sink")
                     if sink is not None:
+                        # Watchdog ticks independently of pose freshness and
+                        # paused state; its callback owns release/resume.
                         outcome = sink.tick()
                         if outcome is not None:
                             self._reject(f"{outcome.verdict.value}: {outcome.reason}")
+                    if stream.get("paused") or stream.get("starved"):
+                        continue
+                    target = stream.get("target")
+                    if target is None:
+                        continue
+                    if now - stream.get("last_data_monotonic", 0.0) > self.watchdog_ms / 1000.0:
+                        continue
+                    if now - stream.get("last_command_monotonic", 0.0) < 1.0 / self.max_hz:
+                        continue
+                    if sink is not None:
                         applied = self._submit(
                             instance_id, stream, target,
                             int(stream.get("last_obs_ms", int(time.time() * 1000))),
@@ -1321,8 +1334,6 @@ class ServoPlugin:
                     if applied:
                         stream["last_command_monotonic"] = now
             except TimeoutError as error:
-                # Timer writes must share the same failure budget as incoming
-                # pose writes; a broken bus cannot retry forever here.
                 failures = stream.get("can_timeouts", 0) + 1
                 stream["can_timeouts"] = failures
                 if failures >= self.max_can_timeouts:
@@ -1335,17 +1346,20 @@ class ServoPlugin:
                 continue
 
     def _on_watchdog(self):
-        now = time.monotonic()
+        # Separate timer kept for compatibility with lifecycle tests; actual
+        # hold/escalation state lives in ControlSink and is ticked here.
         with self._lock:
             streams = dict(self._streams)
         for instance_id, stream in streams.items():
-            if stream.get("paused") or stream.get("starved"):
-                continue
-            if now - stream["last_data_monotonic"] > self.watchdog_ms / 1000.0:
-                self._release(instance_id)
-                with self._lock:
-                    stream["starved"] = True
-                    self._last_error = (
-                        f"pose 数据超过 {self.watchdog_ms} ms 未更新，"
-                        "已临时释放力矩；数据恢复后自动继续")
-                self._reject("watchdog")
+            with stream.setdefault("command_lock", threading.RLock()):
+                if self._streams.get(instance_id) is not stream:
+                    continue
+                sink = stream.get("sink")
+                if sink is not None:
+                    outcome = sink.tick()
+                    if outcome is not None:
+                        self._reject(f"{outcome.verdict.value}: {outcome.reason}")
+                elif (not stream.get("paused") and
+                      not stream.get("starved") and
+                      time.monotonic() - stream["last_data_monotonic"] > self.watchdog_ms / 1000.0):
+                    self._sink_watchdog(instance_id)

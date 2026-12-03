@@ -77,7 +77,8 @@ def test_tactile_defaults_produce_the_declared_sensor_topic():
 
 def test_servo_ships_calibrated_until_right_urdf_is_verified():
     config = load("config.yaml")
-    assert config["plugins"]["servo"]["mapping_mode"] == "calibrated"
+    assert config["plugins"]["servo"]["mapping_mode"] == "legacy"
+    assert config["plugins"]["servo"]["calibration_verified"] is False
     assert "numpy" in (DRIVER / "requirements.txt").read_text().lower()
 
 
