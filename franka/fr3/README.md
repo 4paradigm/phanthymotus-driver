@@ -120,11 +120,11 @@ sample freshness.
 
 ## Action States（录制）
 
-添加只读的 `action_states` 卡片，选择同一套机械臂和 Franka Hand：有受信 PNP 工作站时用 `arm: left|right`，独立模式用 `robot_ip`（手动选择时填写 `manual_robot_ip`）。卡片不建立硬件会话，也不下发动作；只有同一 IP 已有本地 arm 和 Hand 会话、且采样有效、新鲜时才发布。无本地会话或数据失鲜时不补造数据。默认采样频率为 14 Hz。
+添加只读的 `action_states` 卡片。有受信 PNP 工作站时选择 `arm: left|right`，独立模式用 `robot_ip`（手动选择时填写 `manual_robot_ip`）。卡片不建立硬件会话、不下发动作。默认以 14 Hz 采样，支持 Orin 上已有的本地 FCI 会话、PNP Teach 的 Follow 遥操和运行中的轨迹回放，不采集回放的对齐、逼近或暂停阶段。
 
-用实例 `info` 确认实际话题，把 `state/joint` 和 `control/joint` 两路接入 Perception Recorder 的同一个输入。**这里的 `control/joint` 仅供录制，不是可执行命令；不要接到执行器。** 两路均为 8 维：前七维是关节角（rad），第八维是夹爪闭合度（0 全开，1 全闭）。状态来自实测关节角和开度；动作取后端的关节目标 `q_d` 和 Hand 的命令记录（包括已提交但尚未完成的命令）。没有有效 Hand 命令记录时，按实测 `is_grasped` 回退为 0 或 1。上述接线未做真实 MCAP 录制验证。
+用实例 `info` 确认话题，把 `state/joint` 和 `control/joint` 接入 Perception Recorder 同一个输入。**不要把录制用的 `control/joint` 接到执行器。** 两路都是单臂 8 维：前七维为关节角（rad），末维为夹爪闭合度 `closure`（0 = 全开 0.08 m，1 = 全闭 0 m）。本地 FCI 仍使用实测关节/开度与原生 `q_d`/Hand 目标；PNP 使用远端实测值与本步目标。两种来源若同时新鲜则报告冲突并停止发布；两边均无新数据时也不发布。
 
-PNP Teach 的 vendor SDK 运行在远端工作站，不会在本地 Driver 中创建上述两类会话；此卡也不转发远端 UDP 遥测，因此不能用它录制 PNP Teach 动作。旧的 `joint_states` 监测和 Teach 自带录制不变。
+升级后通过 `teach` 的初始化操作同步远端支持包。PNP 通过本机 Unix datagram 和受控 SSH 只读流采集；远端未升级或断连时不影响本地 FCI。原 `joint_states` 监测和 Teach 自带录制不变。本次只验证离线数据与录制契约，未做真机或真实 DDS 录制验收。
 
 ## Shared controller configuration
 

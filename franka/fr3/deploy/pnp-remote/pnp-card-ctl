@@ -2,6 +2,10 @@
 set -eu
 unit=pnp-fr3-right-teleop.service
 runtime="$HOME/.local/lib/fr3-pnp"
+case "${SSH_ORIGINAL_COMMAND:-}" in
+  'pnp-stream-telemetry left') exec python3 "$runtime/pnp_telemetry.py" stream left ;;
+  'pnp-stream-telemetry right') exec python3 "$runtime/pnp_telemetry.py" stream right ;;
+esac
 exec 9>"$runtime/control.lock"
 flock -x 9
 case "${SSH_ORIGINAL_COMMAND:-}" in

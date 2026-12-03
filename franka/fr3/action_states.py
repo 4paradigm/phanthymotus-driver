@@ -5,15 +5,20 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
+import selectors
+import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from common.control import SCHEMA
 from common.vendor_runtime import tool
 from franka.fr3.arm_ips import mapping
 from franka.fr3.device import FrankaPlugin, JOINT_NAMES as ARM_NAMES
+from hardware import canonical_ip
 
 
 log = logging.getLogger(__name__)
@@ -22,6 +27,9 @@ PUBLISH_HZ = 14.0
 STALE_MS = 500
 HAND_OPEN = .08
 GRIPPER_CONVENTION = "closure_0_open_1_closed"
+PNP_SCHEMA = "fr3.pnp_telemetry/1"
+PNP_SOURCES = {"following": "pnp_teleop_follow", "playback_running": "pnp_playback"}
+MAX_PNP_LINE = 4096
 
 
 def _finite(value):
@@ -72,6 +80,164 @@ def _stamp(sample, capture_key, wall_ms, mono_ns):
     return stamp if stamp > 0 and 0 <= wall_ms - stamp < STALE_MS else None
 
 
+class _PnpStream:
+    """A single supervised, read-only SSH reader for one remote emitter."""
+
+    def __init__(self, host, side, address, wall, mono, process_factory):
+        self.host, self.side, self.address = host, side, address
+        self._wall, self._mono, self._popen = wall, mono, process_factory
+        self.users = 0
+        self.cancel = threading.Event()
+        self._lock = threading.Lock()
+        self._sample = None
+        self._status = "waiting"
+        self._process = None
+        self.thread = threading.Thread(target=self._run, name=f"fr3-pnp-telemetry-{side}", daemon=True)
+
+    def _accept_line(self, line):
+        line = line.removesuffix(b"\n")
+        if not 0 < len(line) <= MAX_PNP_LINE or b"\n" in line or b"\r" in line:
+            return False
+        try:
+            data = json.loads(line.decode("utf-8"))
+            if not isinstance(data, dict) or data.get("schema") != PNP_SCHEMA or data.get("side") != self.side:
+                return False
+            if "robot_ip" in data and canonical_ip(data["robot_ip"]) != self.address:
+                return False
+            phase = data.get("phase")
+            mode = PNP_SOURCES.get(phase) if isinstance(phase, str) else None
+            if (mode is None or data.get("source_mode") != mode or
+                    data.get("gripper_convention") != GRIPPER_CONVENTION):
+                return False
+            if any(type(data.get(k)) is not int or data[k] <= 0 for k in ("seq", "observed_ns", "wall_ms")):
+                return False
+            q, action = data.get("q"), data.get("action_q")
+            closure, action_closure = data.get("gripper_closure"), data.get("action_gripper_closure")
+            if (not (_joints(q) and _joints(action)) or not all(
+                    _finite(value) and 0 <= value <= 1 for value in (closure, action_closure))):
+                return False
+        except (ValueError, RecursionError):
+            return False
+        received_ns, wall_ms = int(self._mono() * 1e9), int(self._wall() * 1000)
+        with self._lock:
+            if self.cancel.is_set():
+                return False
+            self._sample = received_ns, wall_ms, mode, (*q, closure), (*action, action_closure)
+        return True
+
+    def snapshot(self):
+        with self._lock:
+            status, sample = self._status, self._sample
+        if self.cancel.is_set():
+            return "unconfigured", None
+        if sample is None:
+            return status, None
+        received_ns, wall_ms, source, q, action = sample
+        if not 0 <= int(self._mono() * 1e9) - received_ns < STALE_MS * 1_000_000:
+            return "stale", None
+        return "fresh", (wall_ms, source, q, action)
+
+    def _set_status(self, status, *, clear=False):
+        with self._lock:
+            self._status = status
+            if clear:
+                self._sample = None
+
+    def _command(self):
+        from franka.fr3.pnp_initialize import paths
+
+        key, known = paths()
+        if not key.is_file() or not known.is_file():
+            base = Path("/run/fr3-pnp-ssh")
+            key, known = base / "id_ed25519", base / "known_hosts"
+        if not key.is_file() or not known.is_file():
+            return None
+        return ["ssh", "-i", str(key), "-o", "IdentitiesOnly=yes", "-o", f"UserKnownHostsFile={known}",
+                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=4",
+                "-o", "ServerAliveInterval=2", "-o", "ServerAliveCountMax=2", "--", self.host,
+                "pnp-stream-telemetry", self.side]
+
+    def _read(self, stdout):
+        """Discard the entire oversized line, including any valid-looking suffix."""
+        line = bytearray()
+        oversized = False
+        accepted = False
+        with selectors.DefaultSelector() as selector:
+            selector.register(stdout, selectors.EVENT_READ)
+            while not self.cancel.is_set():
+                if not selector.select(.2):
+                    continue
+                chunk = os.read(stdout.fileno(), MAX_PNP_LINE)
+                if not chunk:
+                    break
+                parts = chunk.split(b"\n")
+                for part in parts[:-1]:
+                    if not oversized and len(line) + len(part) <= MAX_PNP_LINE:
+                        accepted |= self._accept_line(bytes(line) + part)
+                    line.clear()
+                    oversized = False
+                tail = parts[-1]
+                if len(line) + len(tail) > MAX_PNP_LINE:
+                    oversized = True
+                    line.clear()
+                elif not oversized:
+                    line.extend(tail)
+        return accepted
+
+    @staticmethod
+    def _reap(process):
+        try:
+            if process.stdin is not None:
+                try:
+                    process.stdin.close()  # EOF lets the remote command retire its socket.
+                except OSError:
+                    pass  # A closed pipe must not skip wait/terminate/kill.
+            try:
+                process.wait(timeout=.5)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.wait(timeout=.5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=.5)
+        finally:
+            if process.stdout is not None:
+                process.stdout.close()
+
+    def _run(self):
+        delay = 1
+        while not self.cancel.is_set():
+            process = None
+            accepted = False
+            try:
+                command = self._command()
+                if command is None:
+                    self._set_status("missing_keys")
+                elif not self.cancel.is_set():
+                    self._set_status("waiting")
+                    process = self._process = self._popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                          stderr=subprocess.DEVNULL)
+                    accepted = self._read(process.stdout)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                self._set_status("reconnecting", clear=True)
+            finally:
+                if process is not None:
+                    self._set_status("reconnecting", clear=True)
+                    try:
+                        self._reap(process)
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        # Preserve the registry slot rather than start a second reader over this one.
+                        self._set_status("cleanup_failed", clear=True)
+                        log.warning("FR3 PNP telemetry process could not be reaped", exc_info=True)
+                        return
+                    self._process = None
+            if accepted:
+                delay = 1
+            self.cancel.wait(delay)
+            delay = min(10, delay * 2)
+
+
 @dataclass
 class _Run:
     address: str
@@ -81,6 +247,10 @@ class _Run:
     publish: tuple = ()
     sample_lock: object = field(default_factory=threading.Lock)
     observing: bool = False
+    stream: _PnpStream | None = None
+    telemetry_source: str | None = None
+    local_fci_status: str = "unavailable"
+    pnp_stream_status: str = "unconfigured"
 
 
 @dataclass
@@ -99,11 +269,15 @@ class FrankaActionStatesPlugin:
 
     def __init__(self, config, namespace, ros2, *, arm_manager, gripper_manager,
                  discovery=None, controller_configuration=None,
-                 wall_clock=time.time, monotonic_clock=time.monotonic):
+                 wall_clock=time.time, monotonic_clock=time.monotonic,
+                 pnp_teleop=None, process_factory=None):
         self._namespace = namespace.strip("/") or "franka"
         self._ros2 = ros2
         self._arm_manager, self._gripper_manager = arm_manager, gripper_manager
         self._discovery, self._controller = discovery, controller_configuration
+        self._teach = pnp_teleop
+        self._popen = process_factory if process_factory is not None else subprocess.Popen
+        self._pnp_streams = {}
         self._wall, self._mono = wall_clock, monotonic_clock
         self._lock = threading.Lock()
         self._cards = {}
@@ -154,16 +328,60 @@ class FrankaActionStatesPlugin:
             raise ValueError("Select left or right arm")
         return config
 
-    def _address(self, config):
+    def _binding(self, config):
+        # Teach holds its own lock across SSH actions; only copy locally cached settings.
+        hosts = dict(getattr(self._teach, "_hosts", {}))
         if self._controller is not None:
             side = config.get("arm")
             if side is None:
                 raise ValueError("Select left or right arm before starting")
-            return mapping(self._controller.snapshot()[1])[side]
+            host, arms, user, _ = self._controller.snapshot()
+            address = mapping(arms)[side]
+            # The confirmed controller is the primary host. Teach may have a
+            # separately configured left master, but its cached primary can be stale.
+            binding = (hosts.get("left") if side == "left" else None) or (f"{user}@{host}" if user and host else None)
+            return address, (binding, side) if binding else None
         address = config.get("robot_ip")
         if not address:
             raise ValueError("Configure robot_ip before starting")
-        return address
+        settings = dict(getattr(self._teach, "_settings", {}))
+        for side in ("left", "right"):
+            try:
+                matches = canonical_ip(settings.get(f"{side}_slave_ip")) == address
+            except ValueError:
+                continue
+            host = hosts.get(side) or hosts.get("right")
+            if matches and host:
+                return address, (host, side)
+        return address, None
+
+    def _attach_pnp(self, key, address):
+        if key is None:
+            return None
+        stream = self._pnp_streams.get(key)
+        if stream is None:
+            stream = _PnpStream(*key, address, self._wall, self._mono, self._popen)
+            stream.thread.start()
+            self._pnp_streams[key] = stream
+        elif stream.cancel.is_set() or stream.address != address:
+            return None  # Never replace a shared stream or consume data for a different address.
+        stream.users += 1
+        return stream
+
+    def _detach_pnp(self, stream):
+        if stream is None:
+            return
+        with self._lock:
+            stream.users -= 1
+            if stream.users:
+                return
+            stream.cancel.set()
+        stream.thread.join(timeout=2)
+        if stream.thread.is_alive() or stream._process is not None:
+            log.warning("FR3 PNP telemetry reader did not retire before its stop deadline")
+            return
+        with self._lock:
+            del self._pnp_streams[(stream.host, stream.side)]
 
     def _info(self, key, card):
         run, cfg = card.run, card.config
@@ -172,8 +390,21 @@ class FrankaActionStatesPlugin:
                   "topic_in": [], "topic_out": self._topics(key)}
         target = self._fields[0]
         result[target] = cfg.get(target)
+        pnp_status = run.pnp_stream_status if run else "unconfigured"
+        if run and run.stream and pnp_status != "binding_changed":
+            pnp_status = run.stream.snapshot()[0]
+        result.update(telemetry_source=run.telemetry_source if run else None,
+                      local_fci_status=run.local_fci_status if run else "unavailable",
+                      pnp_stream_status=pnp_status)
         if run is not None and not run.observing:
-            result["message"] = "Waiting for fresh state from active local FR3 arm and Hand sessions"
+            if run.local_fci_status == run.pnp_stream_status == "fresh":
+                result["message"] = "Telemetry source conflict: local FCI and PNP are both fresh for this arm"
+            elif pnp_status == "binding_changed":
+                result["message"] = "PNP telemetry binding changed; restart this card to observe the new endpoint"
+            elif run.stream is not None:
+                result["message"] = "Waiting for fresh state from active local FR3 arm and Hand sessions or PNP telemetry"
+            else:
+                result["message"] = "Waiting for fresh state from active local FR3 arm and Hand sessions"
         return result
 
     def start(self):
@@ -213,17 +444,19 @@ class FrankaActionStatesPlugin:
                     if card.run is not None and cfg != card.config:
                         raise ValueError("Stop the card before changing its target or publish rate")
                     if action == "start" and card.run is None:
-                        address = self._address(cfg)
+                        address, pnp_key = self._binding(cfg)
                         run = _Run(address, epoch)
                         if self._ros2 is not None:
                             self._open_ros(key, card, run, cfg["publish_hz"])
-                        with self._lock:
-                            enabled = not self._closed and card.epoch == epoch and not card.pending_stops
-                            if enabled:
+                        try:
+                            with self._lock:
+                                if self._closed or card.epoch != epoch or card.pending_stops:
+                                    raise RuntimeError("Card start was stopped")
+                                run.stream = self._attach_pnp(pnp_key, address)
                                 card.run = run
-                        if not enabled:
+                        except Exception:
                             self._close_ros(run)
-                            raise RuntimeError("Card start was stopped")
+                            raise
                     card.selection, card.config = selection, cfg
                 return self._info(key, card)
         except (RuntimeError, ValueError) as exc:
@@ -274,12 +507,17 @@ class FrankaActionStatesPlugin:
             return not self._closed and card.epoch == epoch and not card.pending_stops
 
     def _stop_card(self, key, card):
-        with card.lock:
-            try:
+        run = None
+        try:
+            with card.lock:
                 run, card.run = card.run, None
                 if run is not None:
                     self._close_ros(run)
                 return self._info(key, card)
+        finally:
+            try:
+                if run is not None:
+                    self._detach_pnp(run.stream)
             finally:
                 with self._lock:
                     card.pending_stops -= 1
@@ -306,23 +544,39 @@ class FrankaActionStatesPlugin:
         if not self._current(card, run.epoch) or not run.sample_lock.acquire(blocking=False):
             return None
         try:
+            local, pnp = None, None
+            pnp_status = "unconfigured"
             try:
-                if self._controller is not None and self._address(card.config) != run.address:
-                    raise ValueError("Controller mapping changed; restart this card")
-                arm = self._arm_manager.read_active_state(run.address)
-                hand = self._gripper_manager.read_active_state(run.address)
-                pair = self._pair(arm, hand)
+                address, pnp_key = self._binding(card.config)
             except (RuntimeError, ValueError):
-                pair = None
+                address, pnp_key = None, None
+            if address == run.address:
+                try:
+                    arm = self._arm_manager.read_active_state(run.address)
+                    hand = self._gripper_manager.read_active_state(run.address)
+                    local = self._local_sample(arm, hand)
+                except (RuntimeError, ValueError):
+                    pass  # A local reader failure does not invalidate a trusted PNP frame.
+            if run.stream and (address != run.address or pnp_key != (run.stream.host, run.stream.side)):
+                pnp_status = "binding_changed"
+            elif run.stream:
+                # Use the latest buffered packet only after potentially delayed local reads.
+                pnp_status, pnp = run.stream.snapshot()
+            # Two simultaneously fresh authorities indicate a binding conflict.
+            sample = None if local is not None and pnp is not None else local or pnp
             # Do not block teardown on a callback whose reads or lock entry were delayed.
             if not card.lock.acquire(blocking=False):
                 return None
             try:
                 if card.run is not run or not self._current(card, run.epoch):
                     return None
-                run.observing = pair is not None
-                if pair is None:
+                run.observing = sample is not None
+                run.local_fci_status = "fresh" if local else "unavailable"
+                run.pnp_stream_status = pnp_status
+                run.telemetry_source = sample[1] if sample is not None else None
+                if sample is None:
                     return None
+                pair = self._pair(sample)
                 state, action = pair
                 card.seq += 1
                 action["seq"] = card.seq
@@ -341,7 +595,7 @@ class FrankaActionStatesPlugin:
         finally:
             run.sample_lock.release()
 
-    def _pair(self, arm, hand):
+    def _local_sample(self, arm, hand):
         wall_ms, mono_ns = int(self._wall() * 1000), int(self._mono() * 1_000_000_000)
         arm_stamp = _stamp(arm, "captured_ns", wall_ms, mono_ns)
         hand_stamp = _stamp(hand, "sdk_received_ns", wall_ms, mono_ns)
@@ -350,12 +604,16 @@ class FrankaActionStatesPlugin:
         width, maximum, grasped = hand.get("width"), hand.get("max_width"), hand.get("is_grasped")
         if not (_finite(width) and width >= -.002 and _finite(maximum) and maximum > 0 and type(grasped) is bool):
             return None
-        obs = min(arm_stamp, hand_stamp)
+        return (min(arm_stamp, hand_stamp), "local_fci", [*arm["q"], _closure(width)],
+                [*arm["q_d"], _gripper_action_closure(hand)])
+
+    def _pair(self, sample):
+        obs, source, measured, desired = sample
         fields = dict(schema=SCHEMA, dof=len(JOINT_NAMES), joint_names=list(JOINT_NAMES),
-                      gripper_convention=GRIPPER_CONVENTION)
-        state = dict(fields, kind="joint_state", stamp_ms=obs, values=[*arm["q"], _closure(width)])
-        action = dict(fields, stamp_ms=max(wall_ms, obs), obs_stamp_ms=obs,
+                      gripper_convention=GRIPPER_CONVENTION, telemetry_source=source)
+        state = dict(fields, kind="joint_state", stamp_ms=obs, values=list(measured))
+        action = dict(fields, stamp_ms=max(int(self._wall() * 1000), obs), obs_stamp_ms=obs,
                       ttl_ms=STALE_MS, source="fr3.action_states", priority=50, mode="joint_position",
-                      names=list(JOINT_NAMES), values=[*arm["q_d"], _gripper_action_closure(hand)],
-                      action_source="native_qd_and_gripper_command")
+                      names=list(JOINT_NAMES), values=list(desired),
+                      action_source="native_qd_and_gripper_command" if source == "local_fci" else source)
         return state, action

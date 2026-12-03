@@ -3,7 +3,11 @@
 import importlib
 import importlib.util
 import json
+import os
 import re
+import socket
+import subprocess
+import time
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -92,7 +96,7 @@ def modules(monkeypatch):
 
 
 class Recorder:
-    def __init__(self, action_states, ros, controller=None):
+    def __init__(self, action_states, ros, controller=None, **options):
         self.arm, self.hand = ReadOnly(), ReadOnly()
         self.wall = 1_780_000_000_000
         self.mono = 10_000_000_000
@@ -102,6 +106,7 @@ class Recorder:
             discovery=SimpleNamespace(snapshot=lambda: {"robots": []}), controller_configuration=controller,
             wall_clock=lambda: (self.wall + .25) / 1000,
             monotonic_clock=lambda: self.mono / 1e9,
+            **options,
         )
         self.plugin.start()
         self.bundle = DriverBundle([self.plugin])
@@ -213,12 +218,12 @@ def test_wire_fields_share_earliest_observation_but_q_is_not_qd(active):
     action, = active.actions
     assert state == dict(schema="motus.control/1", kind="joint_state", dof=8, joint_names=NAMES,
                          stamp_ms=active.wall - 30, values=pytest.approx([*Q, .525]),
-                         gripper_convention=CONVENTION)
+                         gripper_convention=CONVENTION, telemetry_source="local_fci")
     assert action == dict(schema="motus.control/1", seq=1, stamp_ms=active.wall,
                           obs_stamp_ms=state["stamp_ms"], ttl_ms=500, source="fr3.action_states",
                           priority=50, mode="joint_position", dof=8, names=NAMES, joint_names=NAMES,
                           values=[*QD, 1.], action_source="native_qd_and_gripper_command",
-                          gripper_convention=CONVENTION)
+                          gripper_convention=CONVENTION, telemetry_source="local_fci")
     active.wall += 80
     active.mono += 80_000_000
     active.sample()
@@ -438,3 +443,366 @@ def test_real_bundle_registers_readonly_recorder_and_shares_managers(modules, ro
     cards = yaml.safe_load((DRIVER / "driver.yaml").read_text())["cards"]
     assert [row for row in cards if row["name"] == "action_states"] == [
         {"name": "action_states", "type": "sensor"}]
+
+
+HOST = "pnp@192.0.2.10"
+PNP_MODES = [("following", "pnp_teleop_follow"), ("playback_running", "pnp_playback")]
+
+
+def pnp_frame(**fields):
+    return dict(schema="fr3.pnp_telemetry/1", side="right", robot_ip=IP, phase="following",
+                source_mode="pnp_teleop_follow", seq=1, observed_ns=1, wall_ms=9_000_000_000_000,
+                q=Q, gripper_closure=.525, action_q=QD, action_gripper_closure=.9,
+                gripper_convention=CONVENTION) | fields
+
+
+def wait_for_observation(check):
+    deadline = time.monotonic() + 2
+    while not check():
+        assert time.monotonic() < deadline, "local fixture did not reach expected state"
+        time.sleep(.002)
+
+
+class PipeProcess:
+    """No subprocess or SSH: read the real PNP parser's end of a local pipe."""
+
+    def __init__(self):
+        reader, self.writer = os.pipe()
+        self.stdout = os.fdopen(reader, "rb", buffering=0)
+        self.stdin = Mock()
+        self.returncode = None
+        self.waited = False
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.disconnect()
+
+    def kill(self):
+        self.disconnect()
+
+    def disconnect(self):
+        if self.returncode is None:
+            os.close(self.writer)
+            self.returncode = 0
+
+    def wait(self, timeout=None):
+        self.waited = True
+        return self.returncode
+
+
+@pytest.fixture
+def pnp_recorder(modules, ros, monkeypatch):
+    def make(*, keys=True, pnp_config=False):
+        auth = importlib.import_module("franka.fr3.pnp_initialize")
+        identity = SimpleNamespace(is_file=lambda: keys)
+        monkeypatch.setattr(auth, "paths", lambda: (identity, identity))
+        teach = SimpleNamespace(_hosts={"right": HOST}, _settings={"left_slave_ip": RIGHT, "right_slave_ip": IP})
+        controller = SimpleNamespace(snapshot=lambda: ("192.0.2.10", {"left": RIGHT, "right": IP}, "pnp", "")) if pnp_config else None
+        process = PipeProcess() if keys else None
+        factory = Mock(return_value=process, side_effect=None if keys else AssertionError("unexpected SSH"))
+        if process:
+            def close():
+                process.disconnect()
+                process.stdout.close()
+            monkeypatch.setattr(process.stdin, "close", process.disconnect)
+        recorder = Recorder(modules[1], ros, controller, pnp_teleop=teach, process_factory=factory)
+        try:
+            yield recorder, process, factory
+        finally:
+            recorder.plugin.stop()
+            if process:
+                close()
+
+    from contextlib import contextmanager
+    return contextmanager(make)
+
+
+@pytest.mark.parametrize(("phase", "source"), PNP_MODES)
+@pytest.mark.parametrize("with_ip", [False, True])
+def test_pnp_modes_map_exact_recorder_pair_and_use_local_time(pnp_recorder, phase, source, with_ip):
+    with pnp_recorder(pnp_config=with_ip) as (card, _, factory):
+        assert card.call("start", **({"arm": "right"} if with_ip else {"robot_ip": IP}))["state"] == "running"
+        wait_for_observation(lambda: factory.called)
+        stream = card.plugin._pnp_streams[(HOST, "right")]
+        frame = pnp_frame(phase=phase, source_mode=source)
+        if not with_ip:
+            del frame["robot_ip"]
+        assert stream._accept_line(json.dumps(frame).encode())
+        received = card.wall
+        card.tick(advance=5)
+        assert card.states == [dict(schema="motus.control/1", kind="joint_state", dof=8, joint_names=NAMES,
+                                    gripper_convention=CONVENTION, telemetry_source=source,
+                                    stamp_ms=received, values=[*Q, .525])]
+        assert card.actions == [dict(schema="motus.control/1", mode="joint_position", dof=8, names=NAMES,
+                                     joint_names=NAMES, gripper_convention=CONVENTION, telemetry_source=source,
+                                     action_source=source, source="fr3.action_states", priority=50, ttl_ms=500,
+                                     seq=1, stamp_ms=card.wall, obs_stamp_ms=received, values=[*QD, .9])]
+        assert card.call("info")["telemetry_source"] == source
+
+
+@pytest.mark.parametrize("bad", [
+    b"", b"not json", b" " * 4097, dict(side="left"), dict(robot_ip=""), dict(robot_ip="172.016.0.2"),
+    dict(phase="playback_paused"), dict(source_mode="pnp_playback"), dict(schema="other"),
+    dict(q=[True] * 7), dict(q=Q[:6]), dict(action_q=[float("inf")] * 7), dict(gripper_closure=1.1),
+    dict(action_gripper_closure=-.001), dict(gripper_convention="wrong"), dict(seq=True),
+])
+def test_pnp_parser_rejects_bad_records_without_publishing(pnp_recorder, bad):
+    with pnp_recorder() as (card, _, factory):
+        assert card.call("start", robot_ip=IP)["state"] == "running"
+        wait_for_observation(lambda: factory.called)
+        line = bad if isinstance(bad, bytes) else json.dumps(pnp_frame(**bad)).encode()
+        assert not card.plugin._pnp_streams[(HOST, "right")]._accept_line(line)
+        assert card.tick() is None
+        assert card.states == card.actions == []
+
+
+def test_pnp_conflict_no_pair_and_stale_stream_returns_to_local(pnp_recorder):
+    with pnp_recorder() as (card, _, factory):
+        assert card.call("start", robot_ip=IP)["state"] == "running"
+        wait_for_observation(lambda: factory.called)
+        stream = card.plugin._pnp_streams[(HOST, "right")]
+        assert not stream._accept_line(json.dumps(pnp_frame(robot_ip=RIGHT)).encode())
+        assert card.tick() is None  # A valid frame for the wrong robot is not our sample.
+        assert stream._accept_line(json.dumps(pnp_frame(seq=2)).encode())
+        card.tick(advance=499)
+        assert len(card.actions) == 1
+        card.sample()
+        assert card.tick() is None
+        assert card.call("info")["telemetry_source"] is None
+        card.tick(advance=1)
+        assert [action["telemetry_source"] for action in card.actions] == ["pnp_teleop_follow", "local_fci"]
+        card.tick(advance=500)
+        assert len(card.actions) == len(card.states) == 2
+
+
+def test_pnp_ssh_is_pinned_readonly_and_one_process_lives_until_last_card(pnp_recorder):
+    with pnp_recorder() as (card, process, factory):
+        for name in (INSTANCE, "other"):
+            assert card.call("start", instance=name, robot_ip=IP)["state"] == "running"
+        wait_for_observation(lambda: factory.called)
+        factory.assert_called_once()
+        cmd, = factory.call_args.args
+        assert cmd[0] == "ssh" and cmd[-4:] == ["--", HOST, "pnp-stream-telemetry", "right"]
+        assert {"IdentitiesOnly=yes", "BatchMode=yes", "StrictHostKeyChecking=yes", "ConnectTimeout=4",
+                "ServerAliveInterval=2", "ServerAliveCountMax=2"} <= set(cmd)
+        assert cmd.count("-i") == 1 and any(x.startswith("UserKnownHostsFile=") for x in cmd)
+        for name in ("stdin", "stdout"):
+            assert factory.call_args.kwargs[name] == subprocess.PIPE
+        assert factory.call_args.kwargs["stderr"] == subprocess.DEVNULL
+        assert not factory.call_args.kwargs.get("shell", False)
+        card.call("stop")
+        assert process.poll() is None and (HOST, "right") in card.plugin._pnp_streams
+        card.call("stop", instance="other")
+        assert (HOST, "right") not in card.plugin._pnp_streams
+        assert process.poll() is not None and process.waited
+
+
+def test_pnp_missing_keys_does_not_spawn_ssh(pnp_recorder):
+    with pnp_recorder(keys=False) as (card, _, factory):
+        assert card.call("start", robot_ip=IP)["state"] == "running"
+        wait_for_observation(lambda: card.call("info")["pnp_stream_status"] == "missing_keys")
+        factory.assert_not_called()
+        assert card.tick() is None
+
+
+@pytest.fixture
+def deployment_modules(monkeypatch):
+    monkeypatch.syspath_prepend(str(DRIVER / "deploy" / "pnp-remote"))
+    return importlib.import_module
+
+
+def test_remote_telemetry_converts_and_emits_compact_datagrams(deployment_modules, monkeypatch):
+    import numpy as np
+
+    telem = deployment_modules("pnp_telemetry")
+    datagram = Mock()
+    monkeypatch.setattr(telem.socket, "socket", Mock(return_value=datagram))
+    emitter = telem.TelemetryEmitter("right", IP, "following")
+    assert telem.closure_from_openness(np.float32(.75)) == .25
+    assert telem.closure_from_width(np.float64(.038)) == pytest.approx(.525)
+    assert telem.closure_from_command(np.float32(.75)) == .75
+    assert telem.closure_from_openness(-.02) == 1
+    assert telem.closure_from_width(.085) == 0
+    assert telem.closure_from_command(1.02) == 1
+    for fn, value in ((telem.closure_from_openness, -.021), (telem.closure_from_width, -.0021),
+                      (telem.closure_from_command, 1.021), (telem.closure_from_command, float("nan"))):
+        with pytest.raises(ValueError):
+            fn(value)
+    assert emitter.emit(np.array(Q), .525, np.array(QD), .9, observed_ns=2, wall_ms=3)
+    packet, path = datagram.sendto.call_args.args
+    assert path.endswith("telemetry-right.sock")
+    assert b"\n" not in packet and len(packet) <= 4096
+    assert json.loads(packet) == pnp_frame(observed_ns=2, wall_ms=3)
+    datagram.setblocking.assert_called_once_with(False)
+    assert not emitter.emit(Q[:6], 0, QD, 1)
+    assert not emitter.emit(Q, 0, [float("nan")] * 7, 1)
+    assert not emitter.emit(Q, -1, QD, 1)
+    datagram.sendto.assert_called_once()
+    datagram.sendto.side_effect = BlockingIOError()
+    assert not emitter.emit(Q, 0, QD, 1)
+
+
+def test_generated_follow_emits_after_step_without_enabling_recording(deployment_modules, monkeypatch):
+    prepare = deployment_modules("prepare_vendor_follow").prepare
+    # Include the real upstream patch anchors; only the Follow loop is executed.
+    source = '''def untouched(start_pos, joints, env, action, obs, command_joints, np):
+    abs_deltas = np.abs(start_pos - joints)
+    return (
+            start_pos[id_mask],
+            joints[id_mask],
+    )
+    for _ in range(1):
+        current_joints = obs["joint_positions"]
+        delta = command_joints - current_joints
+    if (action - joints > 0.5).any():
+        joint_index = np.where(action - joints > 0.8)
+
+def follow(env, agent, args, action):
+    save_path = None
+    start_time = time.time()
+    for _ in range(1):
+        obs = env.step(action)
+    return obs
+'''
+    report = Mock(return_value=True)
+    telem = deployment_modules("pnp_telemetry")
+    monkeypatch.setattr(telem.TelemetryEmitter, "emit", report)
+    monkeypatch.setitem(sys.modules, "vendor_alignment", SimpleNamespace(wait_for_follow=Mock()))
+    record = Mock()
+    monkeypatch.setitem(sys.modules, "vendor_recordings",
+                        SimpleNamespace(start_recording=lambda *_: None, record_frame=record))
+    monkeypatch.setenv("FR3_ARM_SIDE", "right")
+    monkeypatch.setenv("FR3_ROBOT_IP", IP)
+    scope = {"time": time}
+    exec(compile(prepare(source), "<vendor-fixture>", "exec"), scope)
+    obs = {"joint_positions": [*Q, .25]}
+    env = SimpleNamespace(get_obs=lambda: obs, step=Mock(return_value=obs))
+    scope["follow"](env, object(), SimpleNamespace(data_dir="unused"), [*QD, .9])
+    env.step.assert_called_once_with([*QD, .9])
+    record.assert_not_called()
+    report.assert_called_once()
+    assert list(report.call_args.args[0]) == Q and report.call_args.args[1] == .75
+    assert list(report.call_args.args[2]) == QD and report.call_args.args[3] == .9
+
+
+def test_playback_hand_rpc_never_blocks_and_drops_timeout_or_stale(deployment_modules, monkeypatch):
+    playback = deployment_modules("playback")
+    monkeypatch.setattr(playback, "_fresh", lambda stamp: stamp == "fresh")
+    timeout, stale, ready, pending = (Mock() for _ in range(4))
+    timeout.done.side_effect = [False, True]
+    timeout.result.side_effect = TimeoutError()
+    stale.result.return_value = SimpleNamespace(timestamp="old", width=.038)
+    ready.result.return_value = SimpleNamespace(timestamp="fresh", width=.038)
+    query = Mock()
+    query.future.side_effect = [timeout, stale, ready, pending]
+    probe = playback._HandTelemetry(query, lambda: "empty-rpc")
+    assert probe.poll() is None  # Launch first RPC.
+    assert probe.poll() is None  # Still pending; do not start another or block.
+    assert query.future.call_count == 1
+    timeout.result.assert_not_called()
+    assert probe.poll() is None  # Timeout.
+    assert probe.poll() is None  # Stale.
+    assert probe.poll() == pytest.approx(.525)
+    assert query.future.call_count == 4
+    assert all(call.args == ("empty-rpc",) and call.kwargs == {"timeout": .05}
+               for call in query.future.call_args_list)
+    for future in (timeout, stale, ready):
+        future.result.assert_called_once_with(timeout=0)
+
+
+def test_playback_emits_only_advancing_unpaused_frames(deployment_modules, monkeypatch):
+    import numpy as np
+
+    playback = deployment_modules("playback")
+    clock = [0.]
+    monkeypatch.setattr(playback, "time", SimpleNamespace(monotonic=lambda: clock[0],
+        monotonic_ns=lambda: int(clock[0] * 1e9), sleep=lambda delay: clock.__setitem__(0, clock[0] + delay)))
+    monkeypatch.setattr(playback, "_start_backends", Mock())
+    monkeypatch.setattr(playback, "stop_vendor", Mock())
+    monkeypatch.setattr(playback, "_check_backends", Mock())
+    monkeypatch.setattr(playback, "_ready_joints", lambda _: True)
+    pause = SimpleNamespace(exists=lambda: .13 < clock[0] < .9)
+    monkeypatch.setattr(playback, "PAUSE", pause)
+    monkeypatch.setattr(playback, "APPROACH", SimpleNamespace(read_text=lambda: "0"))
+    monkeypatch.setattr(playback, "START", SimpleNamespace(read_text=lambda: ".12"))
+    report, robot, hand = Mock(), Mock(), Mock()
+    robot.grpc_connection.GetRobotState.return_value = SimpleNamespace(joint_positions=Q, joint_velocities=[0.] * 7)
+    monkeypatch.setattr(playback, "report", report)
+    for name, module in {
+        "grpc": SimpleNamespace(insecure_channel=Mock()),
+        "polymetis_pb2_grpc": SimpleNamespace(GripperServerStub=Mock()),
+        "polymetis_pb2": SimpleNamespace(Empty=Mock()),
+        "polymetis": SimpleNamespace(RobotInterface=lambda **_: robot, GripperInterface=lambda **_: hand),
+        "torch": SimpleNamespace(tensor=lambda q, **_: SimpleNamespace(numpy=lambda: np.array(q), tolist=lambda: list(q)),
+                                 float32="float32"),
+        "torchcontrol.planning": SimpleNamespace(generate_joint_space_min_jerk=lambda **_: []),
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    emitted = []
+
+    def emit(*args, **kwargs):
+        assert not pause.exists() and clock[0] >= .12
+        emitted.append((clock[0], args))
+
+    emitter = Mock(emit=emit)
+    monkeypatch.setattr(deployment_modules("pnp_telemetry"), "Emitter", Mock(return_value=emitter))
+    monkeypatch.setattr(playback, "_HandTelemetry", Mock(return_value=Mock(poll=lambda: .525)))
+    playback.run(SimpleNamespace(side="right", robot_ip=IP, arm_port=5000, hand_port=5001),
+                 np.array([0., 1.]), np.array([[*Q, .9], [*Q, .9]]))
+    assert emitted and all(t < .13 or t >= .9 for t, _ in emitted)
+    assert any(call.args == ("playback_paused",) for call in report.call_args_list)
+    assert all(list(actual) == Q and closure == .525 and action == Q and action_closure == pytest.approx(.9)
+               for _, (actual, closure, action, action_closure) in emitted)
+    emitter.close.assert_called_once()
+
+
+def test_remote_unix_stream_bounds_lines_and_cleans_up_on_eof():
+    import errno
+    import selectors
+    import stat
+    import tempfile
+
+    # A short pathname fits AF_UNIX on both Linux and macOS.
+    with tempfile.TemporaryDirectory(prefix="fr3-", dir="/tmp") as base:
+        import pathlib
+
+        path = pathlib.Path(base) / "telemetry-right.sock"
+        args = [sys.executable, "-B", "-c", "import sys; from pnp_telemetry import stream; stream('right', root=sys.argv[1])", base]
+        with subprocess.Popen(args, cwd=DRIVER / "deploy" / "pnp-remote", stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                wait_for_observation(path.exists)
+                assert stat.S_IMODE(path.stat().st_mode) == 0o600
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+                    for packet in (b"", b"too\nmany", b"a" * 4097, b'{"ok":true}'):
+                        try:
+                            sender.sendto(packet, str(path))
+                        except OSError as exc:
+                            assert len(packet) == 4097 and exc.errno == errno.EMSGSIZE
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    assert selector.select(2)
+                    assert process.stdout.readline() == b'{"ok":true}\n'
+                process.stdin.close()
+                assert process.wait(timeout=2) == 0
+                assert not path.exists()
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+
+def test_pnp_pipe_eof_invalidates_cached_telemetry(pnp_recorder):
+    with pnp_recorder() as (card, process, factory):
+        assert card.call("start", robot_ip=IP)["state"] == "running"
+        wait_for_observation(lambda: factory.called)
+        os.write(process.writer, b" " * 4097 + json.dumps(pnp_frame(seq=9)).encode() + b"\n"
+                 + json.dumps(pnp_frame(seq=1, action_gripper_closure=.42)).encode() + b"\n")
+        wait_for_observation(lambda: card.call("info")["pnp_stream_status"] == "fresh")
+        card.tick()
+        assert card.actions[-1]["values"][-1] == .42
+        process.disconnect()
+        wait_for_observation(lambda: card.call("info")["pnp_stream_status"] == "reconnecting")
+        assert card.tick() is None
+        assert len(card.states) == len(card.actions) == 1
