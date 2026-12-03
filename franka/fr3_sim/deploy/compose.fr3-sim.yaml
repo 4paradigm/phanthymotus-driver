@@ -18,6 +18,15 @@ services:
     environment:
       <<: *sim-ros
       NVIDIA_DRIVER_CAPABILITIES: graphics,utility
+      NVIDIA_VISIBLE_DEVICES: all
+      __EGL_VENDOR_LIBRARY_FILENAMES: /usr/share/glvnd/egl_vendor.d/10_nvidia.json
+    volumes:
+      - type: bind
+        source: /usr/share/glvnd/egl_vendor.d/10_nvidia.json
+        target: /usr/share/glvnd/egl_vendor.d/10_nvidia.json
+        read_only: true
+        bind:
+          create_host_path: false
     configs:
       - source: sim_dds
         target: /run/fr3_sim_dds.xml

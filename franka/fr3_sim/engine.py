@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from ctypes import cast, c_void_p
 from io import BytesIO
 import math
 import os
@@ -30,10 +31,17 @@ def _nvidia_renderer(mj, model, width, height):
             raise RuntimeError('Classic MuJoCo Renderer did not create an EGL context')
         context.make_current()
         from OpenGL import EGL, GL
+        expected = cast(context._context, c_void_p).value
+        if not expected or cast(EGL.eglGetCurrentContext(), c_void_p).value != expected:
+            raise RuntimeError('Classic MuJoCo EGL context is not current')
         egl_vendor = EGL.eglQueryString(EGL.eglGetCurrentDisplay(), EGL.EGL_VENDOR)
         gl_vendor = GL.glGetString(GL.GL_VENDOR)
         if not all(b'NVIDIA' in (vendor or b'').upper() for vendor in (egl_vendor, gl_vendor)):
             raise RuntimeError(f'Expected NVIDIA EGL/GL, got {egl_vendor!r}/{gl_vendor!r}')
+        gl_renderer = (GL.glGetString(GL.GL_RENDERER) or b'').strip().lower()
+        if not gl_renderer or any(name in gl_renderer for name in (
+                b'llvmpipe', b'softpipe', b'swrast', b'swiftshader', b'software', b'lavapipe')):
+            raise RuntimeError(f'Expected a hardware GL renderer, got {gl_renderer!r}')
         return renderer
     except BaseException:
         renderer.close()
@@ -46,6 +54,12 @@ def _closure(width):
 
 def _load_model(mj, scene_path, top_camera, wrist_camera, width, height):
     spec = mj.MjSpec.from_file(str(scene_path))
+    # Match FCI gravity compensation without compensating separate scene objects.
+    bodies = [joint.parent for name in (*ARM, *FINGERS) if (joint := spec.joint(name)) is not None]
+    while bodies:
+        body = bodies.pop()
+        body.gravcomp = 1.0
+        bodies.extend(body.bodies)
     if top_camera == 'top' and spec.camera('top') is None:
         spec.worldbody.add_camera(name='top', pos=(.6, -.65, 1.35),
                                   xyaxes=(1, 0, 0, 0, .89, .45), fovy=50)
@@ -142,6 +156,9 @@ class Engine:
         # Each prismatic joint measures travel from its calibrated closed position.
         return min(HAND_OPEN, max(0., float(sum(self.data.qpos[self.finger_qpos]))))
 
+    def _is_grasped(self, width):
+        return self.closed_target and _closure(width) >= GRASP_ON
+
     def _set_width(self, width):
         if len(self.hand_ctrl) == 2:
             self.data.ctrl[self.hand_ctrl] = width / 2
@@ -194,7 +211,9 @@ class Engine:
         self._tick()
         if action is None:
             self.data.ctrl[self.arm_ctrl] = self.data.qpos[self.qpos].clip(LOWER, UPPER)
-            self._set_width(self._width())
+            width = self._width()
+            self.closed_target = self._is_grasped(width)
+            self._set_width(width)
         else:
             *q, closure = action
             self.data.ctrl[self.arm_ctrl] = q
@@ -224,7 +243,7 @@ class Engine:
             images[name] = buf.getvalue()
         return {'q': self.data.qpos[self.qpos].tolist(), 'dq': self.data.qvel[self.qvel].tolist(),
                 'hand': {'width': width, 'closure': _closure(width),
-                         'is_grasped': self.closed_target and _closure(width) >= GRASP_ON},
+                         'is_grasped': self._is_grasped(width)},
                 'clock_mode': self.clock_mode, 'stamp_ns': self.stamp_ns, 'sim_time_ns': self._sim_ns(),
                 'images': images}
 

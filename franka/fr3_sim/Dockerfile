@@ -3,6 +3,7 @@ ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
 FROM ghcr.io/astral-sh/uv:0.9.18 AS uv
 FROM ${ROS_BASE_IMAGE}
 
+ARG UV_INDEX_URL=""
 COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python \
     UV_CACHE_DIR=/tmp/fr3-uv-cache \
@@ -10,9 +11,12 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python \
     PYTHONUNBUFFERED=1 \
     MUJOCO_GL=egl \
     PYOPENGL_PLATFORM=egl
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libegl1 libgl1 libopengl0 \
+    && rm -rf /var/lib/apt/lists/*
 RUN uv python install 3.11.14 \
     && uv venv /opt/fr3-engine --python 3.11.14 \
-    && uv pip install --python /opt/fr3-engine/bin/python 'mujoco==4.1.0' 'Pillow==13.0.0' \
+    && uv pip install ${UV_INDEX_URL:+--default-index "$UV_INDEX_URL"} --python /opt/fr3-engine/bin/python 'mujoco==4.1.0' 'Pillow==13.0.0' \
     && uv cache clean \
     && /usr/bin/python3 -c 'import sys; assert sys.version_info[:2] == (3, 10)'
 

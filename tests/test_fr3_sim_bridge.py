@@ -14,7 +14,7 @@ from common.camera_info import parse
 from common.control import Verdict
 from common.control.descriptor import SYNC_SCHEMA
 from franka.fr3_sim import bridge as sim
-from test_fr3_sim_engine import _engine_server, scene  # noqa: F401 (pytest fixture)
+from test_fr3_sim_engine import FixtureRenderer, _engine_server, scene  # noqa: F401 (pytest fixture)
 
 
 class Engine:
@@ -198,6 +198,18 @@ def test_cross_process_bridge_completes_with_measured_joints_and_both_jpegs(scen
     from franka.fr3_sim.ipc import Client
 
     image = pytest.importorskip("PIL.Image")
+    # Horizontal hinge axes give gravity a lever arm; dry friction is on the arm joints.
+    scene.write_text(scene.read_text().replace('gravity="0 0 0"', 'gravity="0 0 -9.81"')
+                     .replace('<joint name="fr3_joint', '<joint axis="0 1 0" frictionloss=".01" name="fr3_joint')
+                     .replace('</worldbody>', '<body name="prop" pos="3 0 2"><freejoint/>'
+                              '<geom size=".02" mass=".1"/></body></worldbody>')
+                     .replace('-.78 0 0"', '-.78 0 0 3 0 2 1 0 0 0"'))
+    from franka.fr3_sim.engine import _load_model
+    import mujoco
+
+    model = _load_model(mujoco, scene, 'top', 'wrist', 32, 24)
+    assert model.body_gravcomp[model.body('hand_hand').id] == 1
+    assert model.body_gravcomp[model.body('prop').id] == 0
     frames = {}
     receipts = []
 
@@ -269,3 +281,42 @@ def test_cross_process_bridge_completes_with_measured_joints_and_both_jpegs(scen
             if proc.is_alive():
                 proc.terminate()
                 proc.join(5)
+
+
+def test_deadband_command_completes_after_holding_a_partial_grasp(scene):
+    from franka.fr3_sim.engine import Engine
+
+    pytest.importorskip('PIL.Image')
+    wall = 1_700_000_000_000
+    engine = Engine(scene, width=32, height=24, renderer_factory=FixtureRenderer,
+                    now_epoch_ns=lambda: wall * 1_000_000)
+    frames = {}
+
+    def tick():
+        nonlocal wall
+        wall += 72
+        bridge.tick()
+
+    try:
+        bridge = sim.SimBridge(SimpleNamespace(request=engine.handle), frames.__setitem__,
+                               clock_mode='stepped', steps_per_tick=100,
+                               clock=lambda: wall, wall_clock=lambda: wall)
+        q = engine.read_obs()['q']
+        engine.apply_action([*q, 1.])
+        # Interrupt at a measured 60 mm opening, before the grasp-on threshold.
+        engine.data.qpos[engine.finger_qpos] = .03
+        engine.apply_action(None)
+        for _ in range(3):
+            tick()
+        ready = frames[sim.READY]
+        assert ready['ready'] and ready['values'][7] == pytest.approx(.25)
+        move = command(SimpleNamespace(q=q, wall=wall), ready) | {'values': [*q, .25]}
+        assert bridge.submit(move).applied
+        for _ in range(40):
+            tick()
+            if sim.RECEIPT in frames:
+                break
+        assert frames[sim.RECEIPT]['status'] == 'completed'
+        assert frames[sim.STATE]['values'][7] == pytest.approx(0., abs=.0125)
+    finally:
+        engine.close()

@@ -18,6 +18,12 @@ def test_compose_keeps_simulation_isolated_and_only_enables_recorder():
         assert not {'network_mode', 'ipc', 'ports', 'privileged', 'devices'} & service.keys()
         assert service['environment']['ROS_DOMAIN_ID'] == '87'
     assert services['fr3-sim']['runtime'] == 'nvidia'
+    manifest_path = '/usr/share/glvnd/egl_vendor.d/10_nvidia.json'
+    sim = services['fr3-sim']
+    assert sim['environment']['NVIDIA_VISIBLE_DEVICES'] == 'all'
+    assert sim['environment']['__EGL_VENDOR_LIBRARY_FILENAMES'] == manifest_path
+    assert sim['volumes'] == [{'type': 'bind', 'source': manifest_path, 'target': manifest_path,
+                               'read_only': True, 'bind': {'create_host_path': False}}]
     assert services['actucore-lite']['environment']['CONFIG_PATH'] == '/run/fr3_sim_actucore.yaml'
     plugins = yaml.safe_load(spec['configs']['recorder_only']['content'])['plugins']
     assert {name for name, cfg in plugins.items() if cfg['enabled']} == {'vla_recorder'}
@@ -42,3 +48,6 @@ def test_driver_image_copies_modules_but_no_local_model_assets():
     assert '/usr/bin/python3 -m franka.fr3_sim.bridge' in dockerfile
     assert '/dev/shm/fr3-sim.' in dockerfile
     assert 'sha256sum -c' in dockerfile
+    assert 'ARG UV_INDEX_URL=""' in dockerfile
+    assert 'uv pip install ${UV_INDEX_URL:+--default-index "$UV_INDEX_URL"}' in dockerfile
+    assert 'apt-get install -y --no-install-recommends libegl1 libgl1 libopengl0' in dockerfile

@@ -1,15 +1,19 @@
 """Local IPC and actual MuJoCo physics; no GPU or robot required."""
 from io import BytesIO
+from ctypes import c_void_p
 import multiprocessing
 from pathlib import Path
 import socket
+import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from franka.fr3_sim.engine import ARM, LOWER, UPPER, Engine
+from franka.fr3_sim.engine import ARM, LOWER, UPPER, Engine, _nvidia_renderer
 from franka.fr3_sim.ipc import Client, SLOTS, STRIDE, serve
 
 
@@ -65,6 +69,33 @@ def test_no_egl_rejects_before_engine_or_socket(monkeypatch):
     monkeypatch.delenv('MUJOCO_GL', raising=False)
     with pytest.raises(RuntimeError, match='requires MUJOCO_GL=egl and NVIDIA EGL'):
         Engine('does-not-exist.xml')
+
+
+@pytest.mark.parametrize('current, name, error', [
+    (12, b'NVIDIA Tegra', 'context is not current'),
+    (11, None, 'hardware GL renderer'),
+    *((11, f'NVIDIA {software}'.encode(), 'hardware GL renderer') for software in (
+        'llvmpipe', 'softpipe', 'swrast', 'SwiftShader', 'software', 'lavapipe')),
+    (11, b'NVIDIA Tegra', None),
+])
+def test_renderer_rejects_wrong_context_and_software(monkeypatch, current, name, error):
+    context = Mock(_context=c_void_p(11))
+    renderer = Mock(_gl_context=context)
+    monkeypatch.setitem(sys.modules, 'mujoco.egl', SimpleNamespace(GLContext=type(context)))
+    monkeypatch.setitem(sys.modules, 'OpenGL', SimpleNamespace(
+        EGL=SimpleNamespace(EGL_VENDOR=1, eglGetCurrentContext=lambda: c_void_p(current),
+                            eglGetCurrentDisplay=lambda: None, eglQueryString=lambda *_: b'NVIDIA'),
+        GL=SimpleNamespace(GL_VENDOR=1, GL_RENDERER=2,
+                           glGetString=lambda field: b'NVIDIA' if field == 1 else name),
+    ))
+    mj = SimpleNamespace(Renderer=lambda *args, **kwargs: renderer)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            _nvidia_renderer(mj, None, 32, 24)
+        renderer.close.assert_called_once_with()
+    else:
+        assert _nvidia_renderer(mj, None, 32, 24) is renderer
+        renderer.close.assert_not_called()
 
 
 def test_actual_hand_hysteresis_arm_bounds_and_dual_jpeg(scene):
