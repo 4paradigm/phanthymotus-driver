@@ -348,8 +348,12 @@ class PiperRuntime:
             try:
                 grip = self.driver.get_gripper()
                 values = (grip.width_mm, grip.effort_nm, grip.feedback_time)
-                if not all(math.isfinite(value) for value in values) or abs(time.time() - grip.feedback_time) > .5:
-                    raise RuntimeError("夹爪反馈无效或超过 0.5 秒未更新")
+                if not all(math.isfinite(value) for value in values):
+                    raise RuntimeError("Gripper feedback contains non-finite values.")
+                age = time.time() - grip.feedback_time
+                if not 0 <= age <= .5:
+                    raise RuntimeError("Gripper feedback timestamp is in the future." if age < 0
+                                       else "Gripper feedback is stale.")
                 result["gripper"] = asdict(grip)
             except Exception as exc:
                 result["reasons"]["gripper"] = str(exc)

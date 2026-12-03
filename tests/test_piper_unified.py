@@ -86,8 +86,7 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual(tools['joints']['topic_out'][0]['format'], 'sensor/skeleton')
         self.assertEqual(tools['joints']['title'], 'Joints')
         self.assertEqual(tools['joints']['type'], 'sensor')
-        self.assertEqual(tools['joints']['topic_out'][1:],
-                         [{'topic': '/piper_arm1/piper/state/gripper', 'format': 'data/json'}])
+        self.assertFalse(any(t['format'] == 'data/json' for tool in tools.values() for t in tool.get('topic_out', [])))
         self.assertIn('tip-relative', arm['description'])
         self.assertIn('Every control action first exits', arm['description'])
         for old in ('move_forward', 'exit_teaching_and_hold', 'enable', 'switch', 'move_joint', 'set_position', 'open_gripper', 'close_gripper'):
@@ -120,48 +119,6 @@ class UnifiedTests(unittest.TestCase):
         self.assertGreaterEqual(result['feedback_age_ms'], 0)
         self.assertEqual(self.sdk.calls, [])
 
-    def test_joints_publishes_gripper_feedback_independently_of_arm_control(self):
-        self.runtime.motion_enabled = False
-        monitor = self.background.monitor
-        monitor._ros2 = object()
-        topics = [{'topic': '/piper_arm1/piper/state/joints', 'format': 'sensor/skeleton'},
-                  {'topic': '/piper_arm1/piper/state/gripper', 'format': 'data/json'}]
-        with patch.object(monitor, '_publisher_factory') as publisher:
-            info = self.bundle.dispatch('joints', {'action': 'start'})
-            self.assertEqual(info['topic_out'], topics)
-            tick = publisher.call_args.args[4]
-            stream = publisher.return_value
-            self.assertEqual(publisher.call_args.args[2:4], (topics, .1))
-            self.assertEqual(self.call('info', input_topic='')['topic_out'], [])
-            self.assertNotIn('topic_out', self.call('start'))
-            publisher.assert_called_once()
-            self.call('stop')
-            tick()
-            (fmt, frame), (skeleton, _) = (call.args for call in stream.publish.call_args_list)
-            self.assertEqual(fmt, 'data/json')
-            self.assertEqual(skeleton, 'sensor/skeleton')
-            self.assertEqual(frame['width_mm'], self.sdk.width)
-            self.assertEqual(frame['state'], 'ok')
-            self.sdk.frozen = True
-            tick()
-            self.assertIsNone(stream.publish.call_args.args[1]['width_mm'])
-            self.assertEqual(stream.publish.call_args.args[1]['state'], 'unavailable')
-            self.assertEqual(self.sdk.calls, [])
-            self.sdk.frozen = False
-            with patch.object(stream, 'publish', side_effect=[RuntimeError('transport failed'), None]) as publish:
-                tick()
-                self.assertEqual(publish.call_args.args[0], 'sensor/skeleton')
-            self.assertEqual(self.background.info()['publish_error'], 'transport failed')
-            stream.publish.reset_mock()
-            tick()
-            self.assertEqual(stream.publish.call_count, 2)
-            self.assertIsNone(self.background.info()['publish_error'])
-            self.bundle.dispatch('joints', {'action': 'stop'})
-            stream.close.assert_called_once()
-            stream.publish.reset_mock()
-            tick()
-            stream.publish.assert_not_called()
-
     def test_read_feedback_reports_missing_or_stale_samples(self):
         self.sdk.frozen = True
         self.assertIn('stale', self.call('read_feedback')['reason'])
@@ -172,6 +129,17 @@ class UnifiedTests(unittest.TestCase):
             result = self.call('read_feedback')
             self.assertIsNone(result['gripper'])
             self.assertIn('CAN connection', result['reason'])
+
+    def test_read_feedback_rejects_a_future_timestamp(self):
+        msg = self.sdk.GetArmGripperMsgs()
+        now = msg.time_stamp
+        msg.time_stamp = now + .1
+        with patch('agilex.piper.runtime.time.time', return_value=now), \
+                patch.object(self.sdk, 'GetArmGripperMsgs', return_value=msg):
+            result = self.call('read_feedback')
+        self.assertEqual(result['state'], 'unavailable')
+        self.assertIsNone(result['gripper'])
+        self.assertIn('future', result['reason'])
 
     def test_start_status_and_default_selection_are_passive(self):
         self.call('start')

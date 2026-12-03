@@ -23,7 +23,6 @@ from common.vendor_runtime import action_schema, tool
 UNAVAILABLE = "不可用"
 MAX_FEEDBACK_AGE = 0.5
 JOINT_NAMES = tuple(f"joint{i}" for i in range(1, 7))
-GRIPPER_FIELDS = ("width_mm", "effort_nm", "enabled", "error_code", "feedback_time")
 RESOURCE_DIR = Path(__file__).with_name("resource")
 SOURCE_COMMIT = "ac41fcbcdda598f01b51cf6175ed9a24d0dacadc"
 
@@ -175,7 +174,6 @@ class MonitorSnapshot(TypedDict, total=False):
     busy: bool
     active_card: str | None
     completed_actions: dict
-    reasons: dict
     # Names used by plan one's deployed read_monitor_snapshot(); accepted aliases.
     fresh: bool
     faults: dict
@@ -221,17 +219,6 @@ def _timestamp(value):
         return datetime.fromtimestamp(value, timezone.utc).isoformat(timespec="milliseconds")
     except (ValueError, OverflowError, OSError):
         return UNAVAILABLE
-
-
-def gripper_feedback(snapshot: Mapping, now: float):
-    """Format the gripper sample already validated by the runtime."""
-    grip = snapshot.get("gripper")
-    if grip is None:
-        reasons = snapshot.get("reasons", {})
-        reason = reasons.get("gripper") or reasons.get("connection") or "No fresh gripper feedback."
-        return {"state": "unavailable", "gripper": None, "reason": reason}
-    return {"state": "ok", "gripper": grip,
-            "feedback_age_ms": max(0, round((now - grip["feedback_time"]) * 1000))}
 
 
 def monitor_frame(snapshot: Mapping, *, now: float, device_name: str,
@@ -393,12 +380,12 @@ class PiperMonitorPlugin:
     def __init__(self, read_monitor_snapshot: Callable[[], MonitorSnapshot], *, namespace: str,
                  device_name: str, ros2=None, publish_hz: float = 10,
                  clock: Callable[[], float] = time.time, publisher_factory=None, language='zh',
-                 publish_parameters: bool = True, publish_gripper: bool = False):
+                 publish_parameters: bool = True):
         if not callable(read_monitor_snapshot):
             raise TypeError("read_monitor_snapshot must be callable")
         if type(publish_parameters) is not bool:
             raise TypeError('publish_parameters must be a boolean')
-        self._json_frame = "gripper" if publish_gripper else ("parameters" if publish_parameters else None)
+        self._publish_parameters = publish_parameters
         namespace = namespace.strip("/")
         if not namespace or not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", part) for part in namespace.split("/")):
             raise ValueError("namespace must contain valid, explicit ROS name segments")
@@ -424,8 +411,8 @@ class PiperMonitorPlugin:
 
     def _topics(self):
         topics = [{"topic": f"/{self._namespace}/state/joints", "format": "sensor/skeleton"}]
-        if self._json_frame:
-            topics.append({"topic": f"/{self._namespace}/state/{self._json_frame}", "format": "data/json"})
+        if self._publish_parameters:
+            topics.append({"topic": f"/{self._namespace}/state/parameters", "format": "data/json"})
         return topics
 
     def get_tools(self):
@@ -479,24 +466,16 @@ class PiperMonitorPlugin:
         except Exception as exc:
             snapshot = {}
             error = str(exc).replace("\n", " ").replace("\r", " ")[:200] or type(exc).__name__
-        now = self._clock()
         with self._lock:
             skeleton, parameters, last_valid_time = monitor_frame(
-                snapshot, now=now, device_name=self._device_name,
+                snapshot, now=self._clock(), device_name=self._device_name,
                 last_valid_time=self._last_valid_time, error=error)
             if self._language == 'en':
                 parameters = english_parameters(parameters, snapshot)
             if generation is None or generation == self._generation:
                 self._last_parameters = parameters
                 self._last_valid_time = last_valid_time
-        frame = {"skeleton": skeleton, "parameters": parameters}
-        if self._json_frame == "gripper":
-            feedback = gripper_feedback(snapshot, now)
-            grip = feedback["gripper"] or {}
-            frame["gripper"] = {field: grip.get(field) for field in GRIPPER_FIELDS}
-            frame["gripper"].update(state=feedback["state"], feedback_age_ms=feedback.get("feedback_age_ms"),
-                                    reason=error or feedback.get("reason"))
-        return frame
+        return {"skeleton": skeleton, "parameters": parameters}
 
     def read(self):
         if not self._sample_lock.acquire(blocking=False):
@@ -517,14 +496,14 @@ class PiperMonitorPlugin:
             with self._lock:
                 if not self._running or generation != self._generation or self._transport is None:
                     return
-                self._publish_error = None
-                for fmt, key in (("data/json", self._json_frame), ("sensor/skeleton", "skeleton")):
-                    data = frame.get(key)
-                    if data is not None:
-                        try:
-                            self._transport.publish(fmt, data)
-                        except Exception as exc:
-                            self._publish_error = str(exc).replace("\n", " ").replace("\r", " ")[:200]
+                try:
+                    if self._publish_parameters:
+                        self._transport.publish("data/json", frame["parameters"])
+                    if frame["skeleton"] is not None:
+                        self._transport.publish("sensor/skeleton", frame["skeleton"])
+                    self._publish_error = None
+                except Exception as exc:
+                    self._publish_error = str(exc).replace("\n", " ").replace("\r", " ")[:200]
         finally:
             self._sample_lock.release()
 

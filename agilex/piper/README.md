@@ -14,7 +14,7 @@ motor state, faults, capabilities and actual task outcomes.
 | Set joints | Six `joints_deg`, with absolute or relative degree mode |
 | Reset | Configured `intent_control.reset_joints_deg`; otherwise the official six-zero target; joint trajectory, gripper unchanged |
 | Set gripper | `set_gripper_opening`, `width_mm`, effective SDK/deployment bounds, normally 0–70 mm, default 20 mm adjusted to bounds |
-| Read feedback | `read_feedback`, no inputs. Returns measured opening (mm), signed torque (N·m), enable state, fault code, timestamp and sample age (ms). Stale or missing feedback returns `unavailable`. |
+| Read feedback | `read_feedback`, no inputs. Returns measured opening (mm), signed torque (N·m), enable state, fault code, timestamp and sample age (ms). Missing, stale or future-dated feedback returns `unavailable`. |
 | Stop | Cancel current preparation/movement and attempt a measured hold; retain motor torque |
 | Get status | Passive actual feedback and per-action task/completion-delivery records |
 
@@ -60,12 +60,6 @@ many frames were relayed and dropped by reason, so a source on a different
 clock shows up there instead of as a silently empty feed.
 
 ## Monitoring and ACP
-
-With **Joints** on the canvas, open **Monitor** and select the `gripper` feed.
-Joints publishes read-only gripper feedback at 10 Hz on
-`/{namespace}/piper/state/gripper` (`data/json`), including when motion is disabled.
-The feed shares the same gripper feedback as **Arm control → Read feedback** and
-reports `unavailable` with a reason when data is missing or stale.
 
 Joints publishes the official PiPER chain at 10 Hz, with measured radians and
 stale-feedback freezing. `model` returns `{"urdf":"..."}`. Finger translation is

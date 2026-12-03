@@ -11,7 +11,8 @@ This update has not been run through automated or physical tests, at the user’
 The default canvas bundle is now Arm control + Joints + On camera. The camera
 keeps the `piper_camera_live` interface and existing JPEG topic, but is a sensor
 with an empty user-parameter schema, just like Joints. Core supplies its lifecycle
-and view controls. Legacy camera bundles retain their resource schema. Parameters remains absent; optional photo/model
+and view controls. Arm control declares no output stream. Legacy camera bundles
+retain their resource schema. Parameters remains absent; optional photo/model
 interfaces are unchanged. No CAN or robot-control path was added to the camera.
 
 Read-only examination of the October 16 review actions found acknowledged ACP
@@ -32,8 +33,9 @@ retries. It now records Core receipt state (matched/cached/duplicate/legacy
 received) in action_completions and makes the immediate-return reminder explicit.
 Fast synchronous/no-op results still do not create false pending work.
 
-Deployment must refresh tool definitions and add the piper_camera_live sensor
-card. Do not overwrite unrelated cards, settings or the recorded Reset configuration. Existing saved
+Deployment must refresh tool definitions, remove stale Arm control topicOut
+from the saved canvas and add the piper_camera_live sensor card. Do not overwrite
+unrelated cards, settings or the recorded Reset configuration. Existing saved
 layout output ports take precedence over new static tool definitions in Core.
 On October 16 the operator authorized a local ARM64 acceptance deployment on
 Jetson arm 1. No commit/PR update was made. Live image/skeleton and passive checks
@@ -92,11 +94,9 @@ Starting only Joints connects a read receiver and sends no control command.
 Stopping Arm control leaves the receiver, Joints and live camera available.
 The whole driver owns final shutdown. Namespaces remain isolated per device.
 
-Joints exposes a `data/json` gripper stream at `/{namespace}/piper/state/gripper`
-for the Monitor page. It uses the same read-only feedback as Read feedback.
-If an older preview saved a gripper output on Arm control, refresh that card's
-tool definition and re-add the card if the old port persists.
-The On camera sensor owns the live image topic. Internal snapshots/Info and Get status keep
+`arm_control.topic_out` is empty; the independent On camera sensor owns the live image topic.
+No public tool in the new bundle declares `state/parameters` or a JSON stream;
+the new monitor does not publish one. Internal snapshots/Info and Get status keep
 faults, mode, enable state, gripper width, limits, freshness and task results.
 Legacy monitor construction retains parameter publication by default.
 `model` still returns ordinary `{"urdf":"..."}` with the unchanged PiPER chain.

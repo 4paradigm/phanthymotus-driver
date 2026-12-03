@@ -12,7 +12,6 @@ from agilex.piper.intent_control import CONTROL, IntentControlPlugin, public_err
 from agilex.piper.intent_motion import (DirectionUnavailable, checked_state, cartesian_start_check,
                                        end_pose, JOG_SPEED_PERCENT)
 from agilex.piper.intent_teaching import exit_teaching_and_hold
-from agilex.piper.monitor import gripper_feedback
 from agilex.piper.path_capability import path_capability, adapter_serial
 from agilex.piper.completion import ActionCompletions, run_async
 from agilex.piper.user_motion import (vector, target_pose, joint_target, execute_target,
@@ -153,6 +152,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
                        'x-completion': {'actions': sorted(USER_TASKS.intersection(actions)), 'timeout': 90}})
         schema['x-action-params'].pop('select_action')
         arm['inputSchema'] = schema
+        # Each sensor card owns its own stream; Arm control has no data output.
         arm['topic_out'] = []
         arm['description'] = ('One arm: tool-relative Move, absolute/relative joint targets, gripper, Stop and Get status. '
                               'Every control action first exits stationary teaching and holds measured joints when supported, '
@@ -229,16 +229,19 @@ class UnifiedControlPlugin(IntentControlPlugin):
             if action == 'get_status':
                 return super().dispatch_sync('info', args)
             if action == 'read_feedback':
-                result = gripper_feedback(self.read_gripper_snapshot(), time.time())
-                grip = result['gripper']
-                if grip is None:
-                    result['reason'] = public_error(result['reason'])
-                else:
-                    result['message'] = f"Opening {grip['width_mm']:g} mm, torque {grip['effort_nm']:+g} N·m"
-                return result
-            if action == 'info':
-                return {**super().dispatch_sync(action, args), 'topic_out': []}
+                return self._read_gripper_feedback()
         return super().dispatch_sync(action, args)
+
+    def _read_gripper_feedback(self):
+        snapshot = self.read_gripper_snapshot()
+        grip = snapshot['gripper']
+        if grip is None:
+            reasons = snapshot['reasons']
+            reason = reasons.get('gripper') or reasons.get('connection') or 'No fresh gripper feedback.'
+            return {'state': 'unavailable', 'gripper': None, 'reason': public_error(reason)}
+        return {'state': 'ok', 'gripper': grip,
+                'message': f"Opening {grip['width_mm']:g} mm, torque {grip['effort_nm']:+g} N·m",
+                'feedback_age_ms': max(0, round((time.time() - grip['feedback_time']) * 1000))}
 
     def _enter_action_control(self, driver):
         """One guarded takeover before resolving any user movement/gripper target.
