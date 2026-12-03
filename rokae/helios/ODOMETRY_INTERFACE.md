@@ -22,22 +22,21 @@ SDK. Time alignment across the two sources is not validated.
 
 ## SDK runtime
 
-The image carries only the Python adapter. The [service fragment](deploy/service.yml) mounts
-the robot's VMR SDK and the Python interpreter that matches it, read-only. The SDK runs in a
-child process on that interpreter; the ROS 2 driver keeps the image's Python.
+The Bot image includes the ARM64 VMR odometry client in `/opt/vmr-sdk/lib` and a dedicated
+CPython 3.12.16 interpreter at `/opt/sdk-python/bin/python3.12`. The [Dockerfile](Dockerfile)
+verifies both downloads against pinned SHA-256 digests. The odometry worker runs on this
+interpreter while the ROS 2 driver runs on the system Python.
+[VMR runtime release](https://github.com/Ls12325/phanthymotus-driver/releases/tag/helios-vmr-runtime-a3e880509086)
+· [CPython runtime release](https://github.com/astral-sh/python-build-standalone/releases/tag/20261110)
 
-| Compose variable | Default host directory | Required inside the container |
-|---|---|---|
-| `HELIOS_SDK_PYTHON_DIR` | `/home/admin/helios-dev/native-odom-runtime/sdk-python` | `/opt/sdk-python/bin/python3.12` |
-| `HELIOS_VMR_SDK_DIR` | `/home/admin/helios-dev/native-odom-runtime/vmr-sdk` | `/opt/vmr-sdk/lib` |
+Deploy the image using the Bot's **Try it** command. No SDK directory or Python installation is
+required on the robot's host. The worker connects to the chassis at `192.168.0.100:9003` by
+default. Set `odometry_sdk_host` and `odometry_sdk_port` in `config.yaml` if the chassis uses
+another address.
 
-Set these variables where Compose runs when the SDK is installed elsewhere. The SDK connects
-to the chassis at `192.168.0.100:9003`, set by `odometry_sdk_host`/`odometry_sdk_port` in
-`config.yaml`.
-
-Without the SDK, `loco/state` reports `pose_state=sdk_unavailable` and the standard `pose` is
-null, while velocity keeps publishing. With the SDK installed but no valid pose yet, it reports
-`waiting`.
+In Core, `loco/state` reports `pose_state=online` when the worker receives valid x, y and yaw.
+While waiting for a pose, it reports `waiting` and the standard `pose` is null. Velocity can
+still arrive over the separate WebSocket.
 
 See [Tianyi loco_state](../../x-humanoid/tianyi2.0/loco_state.py) and the
 [odometry format](../../README_dev.md#robot-odometry-motusodom1).
