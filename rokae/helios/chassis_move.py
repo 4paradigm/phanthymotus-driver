@@ -27,7 +27,8 @@ from uuid import uuid4
 from common.vendor_runtime import tool
 
 MOVE_MIN_DURATION_S = 0.05
-MOVE_COMPLETION_TIMEOUT_S = 20
+MOVE_COMPLETION_TIMEOUT_S = 3600
+MOVE_COMPLETION_GRACE_S = 10.0
 HARD_MAX_LINEAR_M_S = 3.0
 HARD_MAX_ANGULAR_DEG_S = 180.0
 WORKER_READY_TIMEOUT_S = 8.0
@@ -41,6 +42,9 @@ ACQUIRE_BUDGET_S = 10.0
 # After acquisition the worker may wait up to this long for idle motors to wake and the
 # steerable wheels to turn before the move's duration starts (worker START_GRACE_S).
 START_GRACE_S = 5.0
+# Reserve acquisition, steering, watchdog and ACP delivery time within Core's one-hour barrier.
+MOVE_MAX_DURATION_S = (MOVE_COMPLETION_TIMEOUT_S - ACQUIRE_BUDGET_S - START_GRACE_S
+                       - WATCHDOG_MARGIN_S - MOVE_COMPLETION_GRACE_S)
 
 
 def acp_notify(action_id, status, result):
@@ -278,8 +282,8 @@ class HeliosChassisMove:
             **({"vy": vy} if self._allow_lateral else {}),
             "vyaw": {"type": "number", "minimum": -ang, "maximum": ang, "default": 0,
                      "description": "Yaw rate in degrees/s (positive = counter-clockwise / left)"},
-            "duration_s": {"type": "number", "minimum": MOVE_MIN_DURATION_S,
-                           "description": "Finite move duration in seconds (at least 0.05); the base stops when it elapses"},
+            "duration_s": {"type": "number", "minimum": MOVE_MIN_DURATION_S, "maximum": MOVE_MAX_DURATION_S,
+                           "description": "Move duration in seconds (0.05 to 3572); the base stops when it elapses"},
         }
         move_params = ["vx", "vy", "vyaw", "duration_s"] if self._allow_lateral else ["vx", "vyaw", "duration_s"]
         schema = {
@@ -293,11 +297,12 @@ class HeliosChassisMove:
                 "stop": {"params": [], "description": "Stop the base immediately"},
                 "info": {"params": [], "description": "Limits, SDK link and chassis exception state"},
             },
-            "x-completion": {"actions": ["move"], "timeout": MOVE_COMPLETION_TIMEOUT_S},
+            "x-completion": {"actions": ["move"], "timeout": MOVE_COMPLETION_TIMEOUT_S,
+                             "grace": MOVE_COMPLETION_GRACE_S},
             "x-resource": "base",
         }
         return [tool("base_drive", "actuator",
-                     f"Helios 底盘移动：限时低速前进/后退/旋转（≤{lin:g} m/s、≤{ang:g}°/s），"
+                     f"Helios 底盘移动：限时低速前进/后退/旋转（≤{lin:g} m/s、≤{ang:g}°/s、≤{MOVE_MAX_DURATION_S:g} s），"
                      "到时自动停车；stop_move 立即停车。经厂家 SDK 第三方控速下发，断线/异常时底盘自动停止。",
                      schema)]
 
@@ -347,15 +352,15 @@ class HeliosChassisMove:
             "chassis_exception_history": getattr(self.link, "exception_history", []),
             "odometry": self._odometry(),
             "limits": {"max_linear_m_s": self._max_linear, "max_angular_deg_s": self._max_angular_deg,
-                       "max_duration_s": None, "lateral_enabled": self._allow_lateral},
+                       "max_duration_s": MOVE_MAX_DURATION_S, "lateral_enabled": self._allow_lateral},
             "active_move": active["id"] if active else None,
             "last_move": self._last_move,
         }
 
     def _validate(self, args):
         duration = _number(args, "duration_s", None) if args.get("duration_s") is not None else None
-        if duration is None or duration < MOVE_MIN_DURATION_S:
-            raise ValueError(f"duration_s is required, finite and at least {MOVE_MIN_DURATION_S:g} s")
+        if duration is None or not MOVE_MIN_DURATION_S <= duration <= MOVE_MAX_DURATION_S:
+            raise ValueError(f"duration_s is required, finite and between {MOVE_MIN_DURATION_S:g} and {MOVE_MAX_DURATION_S:g} s")
         vx = _limit(_number(args, "vx"), self._max_linear, "vx", "m/s")
         vy = _number(args, "vy")
         if vy and not self._allow_lateral:

@@ -305,6 +305,8 @@ def test_lateral_follows_deployment_variable(monkeypatch):
     ({"vx": 0.1}, "duration_s"),
     ({"vx": 0.1, "duration_s": 0}, "duration_s"),
     ({"vx": 0.1, "duration_s": 0.049}, "duration_s"),
+    ({"vx": 0.1, "duration_s": 3572.001}, "duration_s"),
+    ({"vyaw": 10, "duration_s": 3600}, "duration_s"),
     ({"vx": 0.1, "duration_s": float("inf")}, "finite"),
     ({"vx": 0.1, "duration_s": float("nan")}, "finite"),
     ({"vx": 0.1, "duration_s": True}, "finite"),
@@ -331,16 +333,19 @@ def test_hard_limit_cannot_be_raised_by_config():
 
 @pytest.mark.parametrize("velocity", [{"vx": 0.1}, {"vy": -0.1}, {"vyaw": 10},
                                       {"vx": 0.1, "vy": 0.1, "vyaw": 10}])
-@pytest.mark.parametrize("duration", [0.05, 36, 120])
+@pytest.mark.parametrize("duration", [0.05, 36, 120, 3572])
 def test_all_directions_accept_finite_long_moves(velocity, duration):
     move, link, notes = card({**CONFIG, "chassis_allow_lateral": True})
     try:
         schema = move.get_tools()[0]["inputSchema"]
-        assert "maximum" not in schema["properties"]["duration_s"]
-        assert move.dispatch("info", {})["limits"]["max_duration_s"] is None
+        assert schema["properties"]["duration_s"]["maximum"] == 3572
+        assert move.dispatch("info", {})["limits"]["max_duration_s"] == 3572
         result = move.dispatch("move", {**velocity, "duration_s": duration})
         assert link.sent[-1]["duration_s"] == duration
         assert result["expected_duration_s"] == duration + 18
+        completion = schema["x-completion"]
+        assert completion["timeout"] == 3600
+        assert result["expected_duration_s"] + completion["grace"] <= completion["timeout"]
         move._on_move_done(result["action_id"], "completed", "")
         assert notes[-1][:2] == (result["action_id"], "completed")
     finally:
