@@ -20,14 +20,13 @@ FIELDS = {
     "vyaw": ("左转角速度（°/s，负值右转）", -MAX_YAW_DEG_S, MAX_YAW_DEG_S, 0),
     "duration": ("持续时间（秒）", 0.1, 5, 1),
 }
-TARGETS = {
-    "move_distance": ("distance_m", "前进距离（m，负值后退）", 1.0, 0.10),
-    "rotate": ("angle_deg", "左转角度（°，负值右转）", 180.0, 5.0),
-}
-ACTIONS = {
-    "move": (list(FIELDS), "定时移动"),
-    "move_distance": (["distance_m"], "前后定距"),
+RELATIVE_TOOL = "loco_relative_move"
+TIMED = {"move": (list(FIELDS), "定时移动")}
+RELATIVE = {
+    "move_distance": (["x_m", "y_m"], "保持朝向，移动到相对目标点"),
     "rotate": (["angle_deg"], "原地定角"),
+}
+CONTROLS = {
     "stop_move": ([], "停止本卡移动"),
     "status": ([], "查看移动状态"),
     "info": ([], "查看移动指令状态"),
@@ -52,7 +51,7 @@ def move_parameters(args):
     return values
 
 
-def report_completion(receiver, action_id, action):
+def report_completion(receiver, action_id, tool_name, action):
     # The motion worker owns the only writer after acceptance. EOF also reports
     # a reader-process exit to Core, which is waiting in a separate process.
     with receiver:
@@ -62,7 +61,7 @@ def report_completion(receiver, action_id, action):
             result = {"state": "failed", "busy": False, "action": action,
                       "message": "Q1 运控进程在返回动作结果前退出"}
     status = {"completed": "completed", "stopped": "cancelled", "failed": "error"}[result["state"]]
-    payload = {"tool": "loco", "action_id": action_id, "status": status,
+    payload = {"tool": tool_name, "action_id": action_id, "status": status,
                "result": result, "ts": time.time()}
     endpoint = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
     req = urllib.request.Request(endpoint + "/api/acp/complete", data=json.dumps(payload).encode(),
@@ -83,17 +82,24 @@ class LocoCard:
         self.lock = Lock()
         self.request_id = 0
 
-    def get_tool(self):
-        schema = action_schema(ACTIONS, {
+    def get_tools(self):
+        timed = action_schema({**TIMED, **CONTROLS}, {
             key: {"type": "number", "description": label, "minimum": low, "maximum": high, "default": default}
             for key, (label, low, high, default) in FIELDS.items()
         })
-        schema["x-resource"] = "base"
-        schema["x-completion"] = {"actions": ["move", *TARGETS], "timeout": 90}
-        for field, label, limit, minimum in TARGETS.values():
-            schema["properties"][field] = {"type": "number", "description": f"{label}，绝对值至少 {minimum:g}",
-                                           "minimum": -limit, "maximum": limit}
-        return tool(self.PREFIX, "actuator", "Q1 定时移动、前后定距和原地定角：稳定站立时自动准备行走模式，折叠或未就绪时返回原因。动作结束后自动上报结果，可用 status 查询或用 stop_move 中止。", schema)
+        relative = action_schema({**RELATIVE, **CONTROLS}, {
+            "x_m": {"type": "number", "description": "起步机身系前后目标（m，正前负后）",
+                    "minimum": -1, "maximum": 1, "default": 0},
+            "y_m": {"type": "number", "description": "起步机身系左右目标（m，正左负右）",
+                    "minimum": -1, "maximum": 1, "default": 0},
+            "angle_deg": {"type": "number", "description": "原地旋转角度（°，正左负右，绝对值至少 5）",
+                          "minimum": -180, "maximum": 180},
+        })
+        for schema, actions in ((timed, TIMED), (relative, RELATIVE)):
+            schema["x-resource"] = "base"
+            schema["x-completion"] = {"actions": list(actions), "timeout": 90}
+        return [tool("loco", "actuator", "Q1 速度与时间开环移动，收步后上报完成。", timed),
+                tool(RELATIVE_TOOL, "actuator", "Q1 里程计闭环平移（直线目标距离 0.10–1.00 m）与原地转向。", relative)]
 
     def start(self):
         pass
@@ -105,31 +111,38 @@ class LocoCard:
             self.robot_end.close()
 
     def dispatch(self, action, args):
-        if action in (self.PREFIX, "status"):
+        tool_name = args["_tool_name"]
+        if action in (tool_name, "status"):
             action = "info"
-        if action not in ACTIONS:
+        if action in CONTROLS:
+            return self.request(action, {"_tool_name": tool_name})
+        if tool_name == self.PREFIX and action in TIMED:
+            values = move_parameters(args)
+        elif tool_name == RELATIVE_TOOL and action == "rotate":
+            angle = args.get("angle_deg")
+            if type(angle) not in (int, float) or not 5 <= abs(angle) <= 180:
+                raise ValueError("原地转角的绝对值应在 5 到 180 度之间")
+            values = {"angle_deg": angle}
+        elif tool_name == RELATIVE_TOOL and action == "move_distance":
+            x, y = args.get("x_m", 0), args.get("y_m", 0)
+            if (type(x) not in (int, float) or type(y) not in (int, float)
+                    or not 0.10 <= math.hypot(x, y) <= 1.0):
+                raise ValueError("目标点 (x_m, y_m) 到起点的直线距离应在 0.10 到 1.00 米之间")
+            values = {"x_m": x, "y_m": y}
+        else:
             return None
-        values = move_parameters(args) if action == "move" else {}
-        if action in TARGETS:
-            field, label, limit, minimum = TARGETS[action]
-            value = args.get(field)
-            if type(value) not in (int, float) or not minimum <= abs(value) <= limit:
-                raise ValueError(f"{label}的绝对值应在 {minimum:g} 到 {limit:g} 之间")
-            values = {field: float(value)}
-        if action != "move" and action not in TARGETS:
-            return self.request(action, values)
 
         receiver, sender = multiprocessing.Pipe(duplex=False)
         try:
             with sender:
-                reply = self.request(action, {**values, "_completion": sender})
+                reply = self.request(action, {**values, "_tool_name": tool_name, "_completion": sender})
             if reply.get("accepted"):
-                action_id = f"q1_loco_{uuid4().hex}"
+                action_id = f"q1_{tool_name}_{uuid4().hex}"
                 def start_notifier():
                     try:
-                        Thread(target=report_completion, args=(receiver, action_id, action), daemon=False).start()
+                        Thread(target=report_completion, args=(receiver, action_id, tool_name, action), daemon=False).start()
                     except RuntimeError:
-                        report_completion(receiver, action_id, action)
+                        report_completion(receiver, action_id, tool_name, action)
 
                 after_mcp_response(start_notifier)
                 return {**reply, "action_id": action_id}

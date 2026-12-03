@@ -9,6 +9,28 @@ def angle_delta(end, start):
     return math.remainder(end - start, 360.0)
 
 
+def displacement(start, end):
+    heading = math.radians(start[4])
+    dx, dy = end[2] - start[2], end[3] - start[3]
+    return (dx * math.cos(heading) + dy * math.sin(heading),
+            -dx * math.sin(heading) + dy * math.cos(heading))
+
+
+def translation_velocity(x, y, turned, along, length, ux, uy):
+    # Follow a point 6 cm ahead on the requested line. The Q1 accepts either
+    # zero or at least 0.2 m/s per axis; the deadband keeps shallow paths on line.
+    lead = min(length, max(0.0, along) + 0.06)
+    ex, ey = ux * lead - x, uy * lead - y
+    yaw = math.radians(turned)
+    body_x = ex * math.cos(yaw) + ey * math.sin(yaw)
+    body_y = -ex * math.sin(yaw) + ey * math.cos(yaw)
+    speed = min(0.25, max(0.2, length - along))
+    def command(error):
+        return math.copysign(speed, error) if abs(error) >= 0.010 else 0.0
+    yaw_rate = -math.copysign(0.2, turned) if abs(turned) > 3 else 0.0
+    return command(body_x), command(body_y), yaw_rate
+
+
 class RelativeMotion:
     def __init__(self):
         self.pose = None
@@ -48,13 +70,15 @@ class RelativeMotion:
         from motion import SOURCE, WALK, ZERO, McActionStatus
 
         turning = action == "rotate"
-        field = "angle_deg" if turning else "distance_m"
-        target = args[field]
+        if turning:
+            target = args["angle_deg"]
+        else:
+            target = math.hypot(args["x_m"], args["y_m"])
+            ux, uy = args["x_m"] / target, args["y_m"] / target
         sign = math.copysign(1, target)
         tolerance = 3.0 if turning else 0.035
         start = previous = self.current()
         initial_imu = self.imu_yaw()
-        heading = math.radians(start[4])
         turned = 0.0
         started = last_progress = time.monotonic()
         best = 0.0
@@ -83,13 +107,20 @@ class RelativeMotion:
                 raise RuntimeError("里程计位姿不连续")
             turned += step_yaw
             previous = pose
-            dx, dy = x - start[2], y - start[3]
-            forward = dx * math.cos(heading) + dy * math.sin(heading)
-            lateral = -dx * math.sin(heading) + dy * math.cos(heading)
-            measured = turned if turning else forward
+            forward, lateral = displacement(start, pose)
+            result = {**args, "odom_forward_m": forward, "odom_left_m": lateral, "odom_turn_deg": turned}
+            if turning:
+                measured = turned
+                result["error_deg"] = turned - target
+                endpoint_error = abs(turned - target)
+            else:
+                measured = forward * ux + lateral * uy
+                cross_track = -forward * uy + lateral * ux
+                ex, ey = forward - args["x_m"], lateral - args["y_m"]
+                endpoint_error = math.hypot(ex, ey)
+                result.update(error_x_m=ex, error_y_m=ey, position_error_m=endpoint_error,
+                              error_m=measured - target, cross_track_m=cross_track)
             remaining = sign * (target - measured)
-            result = {field: target, "odom_forward_m": forward, "odom_left_m": lateral,
-                      "odom_turn_deg": turned, "error_" + ("deg" if turning else "m"): measured - target}
             end_imu = self.imu_yaw()
             if initial_imu is not None and end_imu is not None:
                 imu_delta = angle_delta(end_imu, initial_imu)
@@ -97,7 +128,7 @@ class RelativeMotion:
             # Allow one odometry interval for the next sample and braking command.
             step = abs(step_yaw) if turning else step_m
             brake_distance = min(tolerance, (1.5 if turning else 0.02) + step)
-            if brake_time is None and remaining <= brake_distance:
+            if brake_time is None and (endpoint_error <= brake_distance or remaining <= 0):
                 brake_time = next_publish = now
             velocity = ZERO
             if brake_time is not None:
@@ -107,7 +138,7 @@ class RelativeMotion:
                       or abs(angle_delta(yaw, quiet_pose[4])) > 1.0):
                     quiet_pose = pose
                 if quiet_pose is not None and pose[0] - quiet_pose[0] >= 0.6:
-                    if abs(remaining) > tolerance or (not turning and abs(lateral) > 0.05):
+                    if endpoint_error > tolerance or (not turning and abs(turned) > 3):
                         result["message"] = "停稳后的里程计偏差超出容差"
                     return result
                 if now - brake_time > 4:
@@ -120,10 +151,9 @@ class RelativeMotion:
                 if turning:
                     velocity = (0.0, 0.0, sign * min(0.5, max(0.2, math.radians(remaining))))
                 else:
-                    if abs(turned) > 25 or abs(lateral) > 0.12:
+                    if abs(turned) > 25 or abs(cross_track) > 0.12:
                         return {**result, "message": "直行方向偏离目标"}
-                    correction = -math.copysign(0.2, turned) if abs(turned) > 3 else 0.0
-                    velocity = (sign * min(0.25, max(0.2, remaining)), 0.0, correction)
+                    velocity = translation_velocity(forward, lateral, turned, measured, target, ux, uy)
             with controller.lock:
                 if controller.cancel.is_set():
                     break

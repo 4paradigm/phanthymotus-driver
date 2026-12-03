@@ -3,7 +3,7 @@ import math
 import time
 from threading import Event, Lock, Thread
 
-from relative_motion import RelativeMotion
+from relative_motion import RelativeMotion, displacement
 
 import rclpy
 from aimdk_msgs.msg import CommonState, McActionStatus, McFormState, McInputAction, McLocomotionVelocity
@@ -33,7 +33,8 @@ class MotionController:
         self.lock = Lock()
         self.cancel = Event()
         self.worker = None
-        self.enabled = True
+        self.disabled_tools = set()
+        self.active_tool = None
         self.cleanup_source = True
         self.state = {"state": "idle", "busy": False}
 
@@ -64,16 +65,17 @@ class MotionController:
         return info
 
     def handle(self, action, args, completion=None):
+        tool_name = args.pop("_tool_name")
         with self.lock:
             if action == "info":
                 mode = self.sample[1].action_info.action_desc if self.sample else None
-                return {**self.state, "last_mode": mode}
+                return {**self.state, "last_mode": mode, "tool": self.active_tool}
             if action == "start":
-                self.enabled = True
+                self.disabled_tools.discard(tool_name)
                 return {"state": "ready"}
             if action == "stop":
-                self.enabled = False
-                if self.state["busy"]:
+                self.disabled_tools.add(tool_name)
+                if self.active_tool == tool_name and self.state["busy"]:
                     self.cancel.set()
                     self.state = {**self.state, "state": "stopping"}
                 return {"state": "idle"}
@@ -82,10 +84,11 @@ class MotionController:
                     self.cancel.set()
                     self.state = {**self.state, "state": "stopping"}
                 return dict(self.state)
-            if not self.enabled:
+            if tool_name in self.disabled_tools:
                 return {"error": "移动卡已停用", "state": "idle"}
             if self.state["busy"]:
                 return {"error": "上一条指令仍在执行", **self.state}
+            self.active_tool = tool_name
             try:
                 self.standing_mode()
             except ValueError as exc:
@@ -114,7 +117,7 @@ class MotionController:
             if self.cancel.is_set() and outcome["state"] != "failed":
                 outcome["state"] = "stopped"
             self.state = {**self.state, **outcome, "action": action}
-            final = self.state
+            final = {**self.state, "tool": self.active_tool}
         with completion:
             try:
                 completion.send(final)
@@ -211,6 +214,9 @@ class MotionController:
             if action != "move":
                 return self.feedback.run(self, action, args)
             velocity = (args["vx"], args["vy"], math.radians(args["vyaw"]))
+            start_pose = self.feedback.pose
+            if start_pose and time.monotonic() - start_pose[0] > 0.5:
+                start_pose = None
             deadline = time.monotonic() + args["duration"]
             while time.monotonic() < deadline:
                 with self.lock:
@@ -227,6 +233,14 @@ class MotionController:
                 self.cleanup_source = False
         if not self.cancel.is_set():
             self.wait_for_standstill()
+            if args["vyaw"] == 0 and not self.cancel.is_set():
+                expected_x, expected_y = args["vx"] * args["duration"], args["vy"] * args["duration"]
+                result = {"commanded_x_m": expected_x, "commanded_y_m": expected_y}
+                end_pose = self.feedback.pose
+                if start_pose and end_pose and end_pose[1] > start_pose[1] and time.monotonic() - end_pose[0] <= 0.5:
+                    x, y = displacement(start_pose, end_pose)
+                    result.update(odom_forward_m=x, odom_left_m=y, error_x_m=x - expected_x, error_y_m=y - expected_y)
+                return result
 
     def wait_for_standstill(self):
         started = time.monotonic()

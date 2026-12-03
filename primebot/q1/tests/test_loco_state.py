@@ -91,7 +91,7 @@ class LocoStateTest(unittest.TestCase):
         motion.is_moving = True
         bundle = DriverBundle(build_plugins({"ros": {"robot_domain_id": 91}}, "test_q1", ros))
         tools = {entry["name"]: entry for entry in bundle.get_all_tools()}
-        self.assertEqual(set(tools), {"battery", "loco_state", "loco"})
+        self.assertEqual(set(tools), {"battery", "loco_state", "loco", "loco_relative_move"})
         self.assertEqual(tools["loco_state"]["type"], "sensor")
         ports = tools["loco_state"]["topic_out"]
         self.assertEqual(ports, [{"topic": "/test_q1/loco/state", "format": "data/json"},

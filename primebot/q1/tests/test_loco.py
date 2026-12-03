@@ -14,6 +14,7 @@ from unittest.mock import patch
 from aimdk_msgs.msg import Bms, CommonState, McActionStatus, McCommonState, McFormState, McInputAction, McLocomotionVelocity
 from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcInputSource
 from nav_msgs.msg import Odometry
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 
@@ -44,6 +45,9 @@ class LocoTest(unittest.TestCase):
         core_env.start()
         self.addCleanup(core_env.stop)
         ros = DualDomainROS2(87, 88)
+        # All simulated robot callbacks belong to one mutually exclusive group.
+        ros.executor_robot.shutdown()
+        ros.executor_robot = SingleThreadedExecutor(context=ros.ctx_robot)
         self.robot = Node("simulated_q1", context=ros.ctx_robot)
         ros.executor_robot.add_node(self.robot)
         self.mode = "BIPED_STAND_DEFAULT"
@@ -121,7 +125,8 @@ class LocoTest(unittest.TestCase):
             time.sleep(0.06)
 
     def call(self, action, **args):
-        return self.bundle.dispatch("loco", {"action": action, **args})
+        card = "loco_relative_move" if action in ("rotate", "move_distance") else "loco"
+        return self.bundle.dispatch(card, {"action": action, **args})
 
     def finish(self, state):
         self.wait(lambda: not self.call("status").get("busy", True))
@@ -136,14 +141,14 @@ class LocoTest(unittest.TestCase):
         result = self.finish(state)
         path, body = self.callbacks.get(timeout=4)
         self.assertEqual(path, "/api/acp/complete")
-        self.assertEqual((body["action_id"], body["tool"]), (reply["action_id"], "loco"))
+        self.assertEqual((body["action_id"], body["tool"]), (reply["action_id"], result["tool"]))
         self.assertEqual(body["status"], {"completed": "completed", "stopped": "cancelled", "failed": "error"}[state])
         self.assertEqual(body["result"], {k: v for k, v in result.items() if k != "last_mode"})
         return result
 
     def test_completion_and_lifecycle(self):
         schema = next(tool["inputSchema"] for tool in self.bundle.get_all_tools() if tool["name"] == "loco")
-        self.assertEqual(set(schema["x-completion"]["actions"]), {"move", "move_distance", "rotate"})
+        self.assertEqual(set(schema["x-completion"]["actions"]), {"move"})
         self.assertEqual(self.call("start"), {"state": "ready"})
 
         self.refuse = True
@@ -229,9 +234,9 @@ class LocoTest(unittest.TestCase):
             now = time.monotonic()
             dt, previous = now - previous, now
             if self.frames:
-                _, vx, _, omega = self.frames[-1]
-                x += vx * math.cos(yaw) * dt
-                y += vx * math.sin(yaw) * dt
+                _, vx, vy, omega = self.frames[-1]
+                x += (vx * math.cos(yaw) - vy * math.sin(yaw)) * dt
+                y += (vx * math.sin(yaw) + vy * math.cos(yaw)) * dt
                 yaw += omega * dt
             msg = Odometry()
             msg.header.stamp = self.robot.get_clock().now().to_msg()
@@ -284,9 +289,9 @@ class LocoTest(unittest.TestCase):
         self.simulate_odometry()
         self.wait(lambda: self.bundle.dispatch("loco_state", {"action": "info"})["source_state"] == "live")
         for field, target, action, measured in (
-                ("distance_m", .4, "move_distance", "odom_forward_m"),
-                ("distance_m", 1., "move_distance", "odom_forward_m"),
-                ("distance_m", -.15, "move_distance", "odom_forward_m"),
+                ("x_m", .4, "move_distance", "odom_forward_m"),
+                ("x_m", 1., "move_distance", "odom_forward_m"),
+                ("x_m", -.15, "move_distance", "odom_forward_m"),
                 ("angle_deg", 15, "rotate", "odom_turn_deg"),
                 ("angle_deg", -15, "rotate", "odom_turn_deg")):
             reply = self.call(action, **{field: target})
@@ -295,15 +300,33 @@ class LocoTest(unittest.TestCase):
             self.assertAlmostEqual(result["imu_turn_deg"], result["odom_turn_deg"], delta=2)
             self.wait(lambda: self.frames[-1][1:] == (0., 0., 0.))
 
-        reply = self.call("move_distance", distance_m=1.)
+        reply = self.call("move_distance", x_m=1.)
         self.wait(lambda: self.call("info")["state"] == "publishing")
         self.call("stop_move")
         self.expect_status(reply, "stopped")
-        reply = self.call("move_distance", distance_m=1.)
+        reply = self.call("move_distance", x_m=1.)
         self.wait(lambda: self.call("status").get("odom_forward_m", 0) > 0.04)
         self.publish_pose = False
         self.assertIn("odom", self.expect_status(reply, "failed")["message"])
         self.wait(lambda: self.frames[-1][1:] == (0., 0., 0.))
+
+    def test_lateral_diagonal_and_timed_measurements(self):
+        self.simulate_odometry()
+        self.wait(lambda: self.bundle.dispatch("loco_state", {"action": "info"})["source_state"] == "live")
+        for x, y in ((0, .20), (0, -.20), (.25, .25), (-.30, .12), (.30, -.06)):
+            reply = self.call("move_distance", x_m=x, y_m=y)
+            result = self.expect_status(reply, "completed")
+            self.assertLessEqual(math.hypot(result["odom_forward_m"] - x, result["odom_left_m"] - y), .035)
+            self.assertLessEqual(abs(result["odom_turn_deg"]), 3)
+            self.assertEqual(result["tool"], "loco_relative_move")
+
+        reply = self.call("move", vx=.25, duration=.4)
+        self.assertIn("error", self.call("move_distance", x_m=.2))
+        self.bundle.dispatch("loco_relative_move", {"action": "stop"})
+        result = self.expect_status(reply, "completed")
+        self.assertAlmostEqual(result["commanded_x_m"], .1)
+        self.assertAlmostEqual(result["error_x_m"], result["odom_forward_m"] - .1)
+        self.assertIn("error", self.call("move_distance", y_m=.2))
 
     def test_canvas_motion(self):
         tools = {tool["name"]: tool for tool in self.bundle.get_all_tools()}
@@ -313,7 +336,16 @@ class LocoTest(unittest.TestCase):
         self.assertNotIn("x-workbench", schema)
         actions = schema["properties"]["action"]
         self.assertEqual([a for a in actions["enum"] if a not in ("start", "stop", "info")],
-                         ["move", "move_distance", "rotate", "stop_move", "status"])
+                         ["move", "stop_move", "status"])
+        relative = tools["loco_relative_move"]["inputSchema"]
+        self.assertEqual(relative["x-action-params"]["move_distance"]["params"], ["x_m", "y_m"])
+        self.assertEqual(set(relative["x-completion"]["actions"]), {"move_distance", "rotate"})
+        self.assertEqual(relative["x-resource"], schema["x-resource"])
+        self.assertIsNone(self.bundle.dispatch("loco", {"action": "rotate", "angle_deg": 10}))
+        self.assertIsNone(self.bundle.dispatch("loco_relative_move", {"action": "move", "vx": .25}))
+        for x, y in ((0, 0), (.04, .04), (.8, .8), (float("nan"), .2)):
+            with self.assertRaises(ValueError):
+                self.call("move_distance", x_m=x, y_m=y)
         self.assertNotIn("oneOf", actions)
         self.assertEqual(schema["x-action-params"]["move"]["params"], ["vx", "vy", "vyaw", "duration"])
         for action in ("stop_move", "status"):

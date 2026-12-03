@@ -60,4 +60,12 @@ The read-only `loco_state` card samples the native `/odom` and motion state on t
 
 ## Locomotion
 
-Use the `loco` card on the canvas. The timed `move(vx, vy, vyaw, duration)` accepts body velocities in m/s and degrees/s for 0.1–5 s. Select `move_distance(distance_m)` for forward or backward travel (positive forward), or `rotate(angle_deg)` for an in-place turn (positive left). Select `stop_move` to cancel. An accepted movement returns a unique `action_id` immediately. When execution ends, the driver posts the result to Agent Core via ACP: `completed`, `cancelled`, or `error`. The same card’s `status` action remains available for manual inspection. A new movement is rejected while one is running. Relative actions compare the settled base pose to the target and report the signed odometry error. Torso IMU rotation is reported as a diagnostic when available. See the [motion limits and field procedure](移动控制验证事项.md).
+The canvas exposes two locomotion actuators. Both use the Q1 base and return an `action_id` on acceptance. Agent Core receives the terminal result through ACP. Either card can query the current base motion with `status` or interrupt it with `stop_move`.
+
+| Card | Action | Input and result |
+|---|---|---|
+| `loco` | `move` | Body-frame `vx`, `vy` (m/s), `vyaw` (°/s) and `duration` (0.1–5 s). After translation with zero yaw rate, the result includes commanded displacement and, when odometry is available, measured displacement and per-axis error. |
+| `loco_relative_move` | `move_distance` | `x_m` forward, `y_m` left, relative to the starting pose. Negative values move backward or right. Both axes can be set for diagonal travel while holding the starting heading. Target length is 0.10–1.00 m. |
+| `loco_relative_move` | `rotate` | Signed in-place `angle_deg` (positive left, absolute range 5–180°). |
+
+Closed-loop translation reports per-axis error and Euclidean endpoint error (`position_error_m`). Rotation reports signed angular error and the optional torso IMU comparison. See the [motion limits and field procedure](移动控制验证事项.md).
