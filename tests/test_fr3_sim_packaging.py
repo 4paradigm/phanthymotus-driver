@@ -1,44 +1,39 @@
 from pathlib import Path
-from xml.etree import ElementTree
+import subprocess
+import sys
 
 import yaml
 
-ROOT = Path(__file__).resolve().parents[1] / 'franka/fr3_sim'
+from franka.fr3_sim.bridge import build_bundle
+
+REPO = Path(__file__).resolve().parents[1]
+ROOT = REPO / 'franka/fr3_sim'
 
 
-def test_compose_keeps_simulation_isolated_and_only_enables_recorder():
-    spec = yaml.safe_load((ROOT / 'deploy/compose.fr3-sim.yaml').read_text())
-    services = spec['services']
-    assert {k: v['mem_limit'] for k, v in services.items()} == {
-        'fr3-sim': '2.5g', 'agent-core': '1g', 'perception': '1g', 'actucore-lite': '1.5g',
-    }
-    assert spec['networks']['sim']['internal'] is True
-    for service in services.values():
-        assert service['networks'] == ['sim']
-        assert not {'network_mode', 'ipc', 'ports', 'privileged', 'devices'} & service.keys()
-        assert service['environment']['ROS_DOMAIN_ID'] == '87'
-    assert services['fr3-sim']['runtime'] == 'nvidia'
+def test_service_follows_fleet_contract_without_raw_devices():
+    assert not (ROOT / 'deploy/compose.fr3-sim.yaml').exists()
+    subprocess.run([sys.executable, '-B', 'scripts/check_service_yml.py', 'franka/fr3_sim'],
+                   cwd=REPO, check=True, timeout=10)
+    sim = yaml.safe_load((ROOT / 'deploy/service.yml').read_text())['franka-fr3-sim']
+    assert sim['image'] == '__IMAGE__'
+    assert sim['network_mode'] == 'host' and sim['runtime'] == 'nvidia'
+    assert sim['mem_limit'] == '2.5g' and sim['init'] is True and sim['restart'] == 'always'
+    assert not {'privileged', 'devices', 'device_cgroup_rules', 'ports'} & sim.keys()
+    assert sim['logging'] == {'driver': 'local', 'options': {'max-size': '10m', 'max-file': '3'}}
+    profile = '/opt/phanthy-motus/dds-local.xml'
     manifest_path = '/usr/share/glvnd/egl_vendor.d/10_nvidia.json'
-    sim = services['fr3-sim']
-    assert sim['environment']['NVIDIA_VISIBLE_DEVICES'] == 'all'
-    assert sim['environment']['__EGL_VENDOR_LIBRARY_FILENAMES'] == manifest_path
-    assert sim['volumes'] == [{'type': 'bind', 'source': manifest_path, 'target': manifest_path,
-                               'read_only': True, 'bind': {'create_host_path': False}}]
-    assert services['actucore-lite']['environment']['CONFIG_PATH'] == '/run/fr3_sim_actucore.yaml'
-    plugins = yaml.safe_load(spec['configs']['recorder_only']['content'])['plugins']
-    assert {name for name, cfg in plugins.items() if cfg['enabled']} == {'vla_recorder'}
-    assert plugins['vla_recorder']['state_names'] == plugins['vla_recorder']['action_names'] == [
-        *(f'fr3_joint{i}' for i in range(1, 8)), 'fr3_gripper',
-    ]
-    dds = ElementTree.fromstring(spec['configs']['sim_dds']['content'])
-    assert dds.find('.//{*}useBuiltinTransports').text == 'false'
-    assert dds.find('.//{*}type').text == 'UDPv4'
+    assert set(sim['volumes']) == {f'{path}:{path}:ro' for path in (profile, manifest_path)}
+    assert {'ROS_DOMAIN_ID=42', f'FASTRTPS_DEFAULT_PROFILES_FILE={profile}',
+            'NVIDIA_VISIBLE_DEVICES=all', f'__EGL_VENDOR_LIBRARY_FILENAMES={manifest_path}'} <= set(sim['environment'])
 
 
 def test_driver_image_copies_modules_but_no_local_model_assets():
     manifest = yaml.safe_load((ROOT / 'driver.yaml').read_text())
     assert manifest['build_context_extras'] == ['../../common']
-    assert 'mcp_url' not in manifest
+    assert manifest['port'] == 15712
+    assert manifest['mcp_url'] == 'http://localhost:15712/mcp'
+    assert manifest['cards'] == [{key: item[key] for key in ('name', 'type')}
+                                 for item in build_bundle().get_all_tools()]
     dockerfile = (ROOT / 'Dockerfile').read_text()
     files = {'__init__.py', 'ipc.py', 'engine.py', 'bridge.py', 'driver.yaml'}
     image_copy = next(line.split() for line in dockerfile.splitlines() if line.endswith('/work/franka/fr3_sim/'))
@@ -59,3 +54,8 @@ def test_driver_image_copies_modules_but_no_local_model_assets():
     assert 'pip3 install --no-cache-dir -i "${PYPI_MIRROR}" uv==0.9.18' in dockerfile
     assert 'uv pip install --default-index "${PYPI_MIRROR}" --only-binary=:all:' in dockerfile
     assert 'libegl1 libgl1 libopengl0' in dockerfile
+    for snippet in ('COPY deploy/ /deploy/', 'EXPOSE 15712', '--mcp-port',
+                    'ln -sf /bin/true /usr/sbin/ldconfig',
+                    'mv /tmp/ldconfig.masked-orig /usr/sbin/ldconfig',
+                    'test -x /usr/sbin/ldconfig.real', 'stat -c %s /usr/sbin/ldconfig.real'):
+        assert snippet in dockerfile

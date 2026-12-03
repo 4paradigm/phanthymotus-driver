@@ -11,6 +11,9 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python \
     UV_CACHE_DIR=/tmp/fr3-uv-cache \
     PYTHONPATH=/work \
     PYTHONUNBUFFERED=1 \
+    RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+    ROS_LOCALHOST_ONLY=0 \
+    RCUTILS_COLORIZED_OUTPUT=0 \
     MUJOCO_GL=egl \
     PYOPENGL_PLATFORM=egl
 RUN if [ -f /etc/apt/sources.list ]; then \
@@ -18,9 +21,17 @@ RUN if [ -f /etc/apt/sources.list ]; then \
     fi \
     && find -L /etc/apt/sources.list.d -type f \( -name '*.list' -o -name '*.sources' \) \
         -exec sed -i --follow-symlinks -E "s|https?://packages\.ros\.org/ros2/ubuntu|${ROS_APT_MIRROR}|g" {} + \
+    && if [ -e /usr/sbin/ldconfig ]; then \
+        cp -a /usr/sbin/ldconfig /tmp/ldconfig.masked-orig && ln -sf /bin/true /usr/sbin/ldconfig; \
+    fi \
     && apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git python3-pip libegl1 libgl1 libopengl0 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && if [ -e /tmp/ldconfig.masked-orig ]; then \
+        mv /tmp/ldconfig.masked-orig /usr/sbin/ldconfig; \
+    fi \
+    && test -x /usr/sbin/ldconfig && test -x /usr/sbin/ldconfig.real \
+    && test "$(stat -c %s /usr/sbin/ldconfig.real)" -gt 100000
 RUN pip3 install --no-cache-dir -i "${PYPI_MIRROR}" uv==0.9.18 \
     && UV_PYTHON_INSTALL_MIRROR="${UV_PYTHON_INSTALL_MIRROR}" uv python install 3.11.14 \
     && uv venv /opt/fr3-engine --python 3.11.14 \
@@ -80,7 +91,9 @@ SH
 WORKDIR /work
 COPY common/ /work/common/
 COPY __init__.py ipc.py engine.py bridge.py driver.yaml /work/franka/fr3_sim/
+COPY deploy/ /deploy/
 ENV FR3_SIM_SCENE=/opt/fr3-model/arm/fr3-with-hand.xml
+EXPOSE 15712
 
 # Don't open a probe connection: the bridge is the engine's only client.
-CMD ["/bin/bash", "-c", "set -e; source /opt/ros/humble/setup.bash; umask 077; dir=$(mktemp -d /dev/shm/fr3-sim.XXXXXX); sock=$dir/engine.sock; bridge=; /opt/fr3-engine/bin/python -m franka.fr3_sim.engine --socket \"$sock\" --scene-path \"$FR3_SIM_SCENE\" --width 320 --height 240 & engine=$!; trap 'kill $engine ${bridge:+$bridge} 2>/dev/null || :; wait' EXIT; trap 'exit 143' TERM INT; for i in {1..200}; do [[ -S $sock ]] && break; kill -0 $engine; sleep 0.1; done; [[ -S $sock ]]; /usr/bin/python3 -m franka.fr3_sim.bridge --socket \"$sock\" --clock-mode realtime & bridge=$!; wait -n \"$engine\" \"$bridge\""]
+CMD ["/bin/bash", "-c", "set -e; source /opt/ros/humble/setup.bash; umask 077; dir=$(mktemp -d /dev/shm/fr3-sim.XXXXXX); sock=$dir/engine.sock; bridge=; /opt/fr3-engine/bin/python -m franka.fr3_sim.engine --socket \"$sock\" --scene-path \"$FR3_SIM_SCENE\" --width 320 --height 240 & engine=$!; trap 'kill $engine ${bridge:+$bridge} 2>/dev/null || :; wait' EXIT; trap 'exit 143' TERM INT; for i in {1..200}; do [[ -S $sock ]] && break; kill -0 $engine; sleep 0.1; done; [[ -S $sock ]]; /usr/bin/python3 -m franka.fr3_sim.bridge --socket \"$sock\" --clock-mode realtime --mcp-port \"${FR3_SIM_MCP_PORT:-15712}\" & bridge=$!; wait -n \"$engine\" \"$bridge\""]

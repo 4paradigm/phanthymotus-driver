@@ -67,7 +67,7 @@ def _load_model(mj, scene_path, top_camera, wrist_camera, width, height):
         hand = spec.body('hand_hand')
         if hand is None:
             raise ValueError('Missing hand_hand body for the default wrist camera')
-        hand.add_camera(name='wrist', pos=(0, -.08, .025), xyaxes=(1, 0, 0, 0, -1, .5), fovy=70)
+        hand.add_camera(name='wrist', pos=(.065, 0, .035), xyaxes=(0, 1, 0, .97, 0, .24), fovy=70)
     spec.visual.global_.offwidth = max(spec.visual.global_.offwidth, width)
     spec.visual.global_.offheight = max(spec.visual.global_.offheight, height)
     return spec.compile()
@@ -260,6 +260,9 @@ class Engine:
 
 
 def main():
+    from common import logsafe
+    logsafe.install(check_fd=False)
+
     from .ipc import serve
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--socket', required=True)

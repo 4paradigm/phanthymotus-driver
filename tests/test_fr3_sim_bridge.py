@@ -2,19 +2,92 @@
 
 import ast
 from io import BytesIO
+from http.server import ThreadingHTTPServer
+import json
 import multiprocessing
 from pathlib import Path
 import tempfile
+import sys
+import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
+from urllib.request import Request, urlopen
 
 import pytest
 
 from common.camera_info import parse
+from common import logsafe
 from common.control import Verdict
 from common.control.descriptor import SYNC_SCHEMA
 from franka.fr3_sim import bridge as sim
 from test_fr3_sim_engine import FixtureRenderer, _engine_server, scene  # noqa: F401 (pytest fixture)
+
+
+def test_bridge_main_installs_logsafe_before_describe(monkeypatch, capsys):
+    def assert_no_output():
+        assert capsys.readouterr() == ('', '')
+
+    install = Mock(side_effect=assert_no_output)
+    monkeypatch.setattr(logsafe, 'install', install)
+    monkeypatch.setattr(sys, 'argv', ['bridge', '--describe'])
+    sim.main()
+    install.assert_called_once_with()
+    assert json.loads(capsys.readouterr().out) == sim.describe()
+
+
+def test_mcp_cards_and_topic_validation_without_ros():
+    bundle = sim.build_bundle()
+    handler = sim.make_handler(lambda: bundle, 'franka-fr3-sim', sim.DRIVER_ID)
+    with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f'http://127.0.0.1:{server.server_port}'
+
+        def rpc(method, **params):
+            req = Request(base + '/mcp', data=json.dumps(dict(jsonrpc='2.0', id=1,
+                          method=method, params=params)).encode())
+            with urlopen(req, timeout=3) as resp:
+                return json.load(resp)['result']
+
+        def call(action, name='servo', **args):
+            result = rpc('tools/call', name=name, arguments=dict(action=action, **args))
+            return json.loads(result['content'][0]['text'])
+
+        try:
+            with urlopen(base + '/health', timeout=3) as resp:
+                assert json.load(resp) == {'state': 'running', 'driver': sim.DRIVER_ID}
+            assert rpc('initialize')['serverInfo']['name'] == 'franka-fr3-sim'
+            servo, cameras = rpc('tools/list')['tools']
+            assert servo['name'] == 'servo' and servo['topic_in'] == [{'format': 'control/joint'}]
+            assert servo['inputSchema']['x-resource'] == ['arm', 'gripper']
+            assert set(servo['inputSchema']['x-hooks']) == {'on_interrupt_motion', 'on_interrupt_all'}
+            assert cameras['name'] == 'cameras' and cameras['topic_in'] == []
+            info = call('info')
+            assert info['input'] == sim.INPUT and info['state'] == 'running'
+            assert info['control_interface'] == info['control_descriptor'] == sim.build_descriptor()
+            assert call('pause')['state'] == 'paused'
+            for args in (dict(input_topic='relative'), dict(input_topic=sim.STATE),
+                         dict(input_topic='/bad/2segment'), dict(input_topics=[]),
+                         dict(input_topics=['/valid', sim.READY]),
+                         dict(input_topic='/one', input_topics=['/two'])):
+                assert call('start', **args)['state'] == 'error'
+                assert call('info')['input'] == sim.INPUT and call('info')['state'] == 'paused'
+            assert call('resume')['state'] == 'running'
+            for args in (dict(input_topic='/policy/direct'), dict(input_topics=['/policy/array']),
+                         dict(input_topic='/policy/both', input_topics=['/policy/both'])):
+                active = call('start', **args)
+                assert active['topic_in'] == [{'topic': active['input'], 'format': 'control/joint'}]
+                assert active['input'] == (args['input_topic'] if 'input_topic' in args else args['input_topics'][0])
+            assert call('stop')['state'] == 'paused'
+            assert call('start')['input'] == '/policy/both'
+            info = call('info', 'cameras')
+            assert info['topic_out'] == cameras['topic_out']
+            for key in ('camera_info', 'camera_map'):
+                assert info[key] == sim.describe()[key]
+        finally:
+            server.shutdown()
+            thread.join(3)
 
 
 class Engine:
@@ -80,6 +153,39 @@ def command(engine, observation, *, chunk=1, size=1, budget=3_000):
                 obs_stamp_ms=observation["stamp_ms"], obs_state=observation["values"],
                 chunk=dict(index=0, size=size), chunk_deadline_ms=engine.wall + budget,
                 values=[engine.q[0] + .01, *engine.q[1:], 0.])
+
+
+@pytest.mark.parametrize('resume_before_tick', [False, True])
+def test_pause_holds_and_cancels_active_generation(rig, resume_before_tick):
+    engine, bridge, tick = rig
+    bundle = sim.build_bundle(bridge.state)
+    tick()
+    cmd = command(engine, tick())
+    assert bridge.submit(cmd).applied
+    tick()
+    assert engine.commands == [cmd['values']]
+    bundle.dispatch('servo', {'action': 'pause'})
+    assert bridge.submit(cmd).reason == 'FR3 simulation servo is paused'
+    if resume_before_tick:
+        bundle.dispatch('servo', {'action': 'resume'})
+    assert not tick()['ready']
+    assert engine.commands == [cmd['values'], None]
+    ready = tick()
+    receipt, = engine.history(sim.RECEIPT)
+    assert receipt['status'] == 'aborted' and ready['holder'] is None
+    if not resume_before_tick:
+        assert not ready['ready']
+        bundle.dispatch('servo', {'action': 'resume'})
+    ready = tick()
+    assert ready['ready'] and engine.commands == [cmd['values'], None]
+    new_cmd = command(engine, ready, chunk=2)
+    assert not bridge.submit(new_cmd).applied
+    bundle.dispatch('servo', {'action': 'start', 'input_topic': '/policy/new'})
+    tick()
+    ready = tick()
+    fresh = command(engine, ready, chunk=2) | {'generation': 2}
+    assert bridge.submit(fresh, topic=sim.INPUT).reason == 'FR3 simulation command input changed'
+    assert bridge.submit(fresh, topic='/policy/new').applied
 
 
 def test_full_descriptor_matches_servo_source_without_loading_hardware():

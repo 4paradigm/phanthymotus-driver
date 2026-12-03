@@ -13,7 +13,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from franka.fr3_sim.engine import ARM, LOWER, UPPER, Engine, _nvidia_renderer
+from common import logsafe
+from franka.fr3_sim.engine import ARM, LOWER, UPPER, Engine, _nvidia_renderer, main
 from franka.fr3_sim.ipc import Client, SLOTS, STRIDE, serve
 
 
@@ -71,6 +72,20 @@ def test_no_egl_rejects_before_engine_or_socket(monkeypatch):
         Engine('does-not-exist.xml')
 
 
+def test_engine_main_installs_logsafe_before_argparse(monkeypatch, capsys):
+    install = Mock(side_effect=lambda **_: assert_no_output())
+
+    def assert_no_output():
+        assert capsys.readouterr() == ('', '')
+
+    monkeypatch.setattr(logsafe, 'install', install)
+    monkeypatch.setattr(sys, 'argv', ['engine', '--help'])
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+    assert exit_info.value.code == 0
+    install.assert_called_once_with(check_fd=False)
+
+
 @pytest.mark.parametrize('current, name, error', [
     (12, b'NVIDIA Tegra', 'context is not current'),
     (11, None, 'hardware GL renderer'),
@@ -107,6 +122,7 @@ def test_actual_hand_hysteresis_arm_bounds_and_dual_jpeg(scene):
         start = e.read_obs()
         assert e.model.camera('top').pos.tolist() == [0, 0, 2]  # preserve authored camera
         assert e.model.camera('wrist').bodyid[0] == e.model.body('hand_hand').id
+        assert e.model.camera('wrist').pos[0] > 0 and e.model.camera('wrist').pos[1] == 0
         assert start['hand']['width'] == .08
         for label, pixel in (('top', 35), ('wrist', 215)):
             image = Image.open(BytesIO(start['images'][label]))

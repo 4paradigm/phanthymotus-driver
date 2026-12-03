@@ -4,7 +4,9 @@ category: driver
 hardware_provider: franka
 hardware_model: fr3_sim
 image_name: franka-fr3-sim
-description: "Simulation-only ROS 2 transport. No hardware connection or MCP server. Discover the DDS contract with python3 -m franka.fr3_sim.bridge --describe."
+port: 15712
+mcp_url: "http://localhost:15712/mcp"
+description: "MuJoCo Franka FR3 simulation driver exposing servo (motus.control/1 and motus.sync_chunk/1) and cameras (top/wrist JPEG) via ROS 2 DDS and MCP."
 build_context_extras:
   - ../../common
 cards:
