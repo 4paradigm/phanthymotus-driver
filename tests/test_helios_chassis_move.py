@@ -73,6 +73,24 @@ def test_session_rate_must_exceed_vendor_minimum():
         SpeedSession(FakeNav(), 20)
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_long_session_stops_at_deadline_or_on_cancel(cancel):
+    nav = FakeNav()
+    speed, clock = session(nav)
+    stop = threading.Event()
+
+    def blocked():
+        if cancel and clock.now >= 12:
+            stop.set()
+        return None
+
+    status, _ = speed.run(0.1, 0.1, 0.2, 36, stop, blocked=blocked)
+    assert status == ("cancelled" if cancel else "completed")
+    assert 12 <= clock.now < 13 if cancel else 36 <= clock.now < 37
+    assert nav.sent[-5:] == [(0.0, 0.0, 0.0)] * 5
+    assert nav.calls[-1] == "release"
+
+
 def test_session_refuses_without_speed_control_and_never_sends():
     nav = FakeNav(acquire=False)
     speed, _ = session(nav)
@@ -286,7 +304,10 @@ def test_lateral_follows_deployment_variable(monkeypatch):
 @pytest.mark.parametrize("args, match", [
     ({"vx": 0.1}, "duration_s"),
     ({"vx": 0.1, "duration_s": 0}, "duration_s"),
-    ({"vx": 0.1, "duration_s": 11}, "duration_s"),
+    ({"vx": 0.1, "duration_s": 0.049}, "duration_s"),
+    ({"vx": 0.1, "duration_s": float("inf")}, "finite"),
+    ({"vx": 0.1, "duration_s": float("nan")}, "finite"),
+    ({"vx": 0.1, "duration_s": True}, "finite"),
     ({"vx": 0.3, "duration_s": 1}, "exceeds"),
     ({"vyaw": -20, "duration_s": 1}, "exceeds"),
     ({"vx": float("nan"), "duration_s": 1}, "finite"),
@@ -306,6 +327,24 @@ def test_hard_limit_cannot_be_raised_by_config():
         card({"chassis_max_linear_m_s": 3.5})
     with pytest.raises(ValueError):
         card({"chassis_max_angular_deg_s": 200})
+
+
+@pytest.mark.parametrize("velocity", [{"vx": 0.1}, {"vy": -0.1}, {"vyaw": 10},
+                                      {"vx": 0.1, "vy": 0.1, "vyaw": 10}])
+@pytest.mark.parametrize("duration", [0.05, 36, 120])
+def test_all_directions_accept_finite_long_moves(velocity, duration):
+    move, link, notes = card({**CONFIG, "chassis_allow_lateral": True})
+    try:
+        schema = move.get_tools()[0]["inputSchema"]
+        assert "maximum" not in schema["properties"]["duration_s"]
+        assert move.dispatch("info", {})["limits"]["max_duration_s"] is None
+        result = move.dispatch("move", {**velocity, "duration_s": duration})
+        assert link.sent[-1]["duration_s"] == duration
+        assert result["expected_duration_s"] == duration + 18
+        move._on_move_done(result["action_id"], "completed", "")
+        assert notes[-1][:2] == (result["action_id"], "completed")
+    finally:
+        move.stop()
 
 
 def test_default_limits_leave_speed_to_the_chassis():
@@ -424,11 +463,12 @@ def test_watchdog_allows_motor_wake_up_until_speed_control_is_acquired():
     assert link.killed == 1 and notes[-1][:2] == (result["action_id"], "error")
 
 
-def test_watchdog_kills_worker_when_completion_never_arrives():
+@pytest.mark.parametrize("duration", [1, 36])
+def test_watchdog_kills_worker_when_completion_never_arrives(duration):
     clock = FakeClock()
     move, link, notes = card(clock=clock)
-    result = move.dispatch("move", {"vx": 0.1, "duration_s": 1})
-    clock.now = 30.0
+    result = move.dispatch("move", {"vx": 0.1, "duration_s": duration})
+    clock.now = duration + 30.0
     for _ in range(50):
         if notes:
             break

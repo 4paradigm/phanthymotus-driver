@@ -55,7 +55,7 @@
 
 ## 底盘移动 `base_drive`
 
-与 AgileX Bunker 的 `base_drive` 同一契约：`move(vx, vy, vyaw, duration_s)` 必须给时长，到时自动停车；`stop_move` 立即停车（画布可见；Core 会隐藏系统动作 `stop`，`stop` 仍保留供项目停止时调用）；`info` 返回限速、SDK 连接与底盘异常等级。`x-completion` 经 Agent Core ACP 回报 completed / cancelled / error，`x-resource: base`。卡片上限 3.0 m/s、180°/s、10 s（代码硬上限，配置只能调低），实际速度由底盘自身的物理限速决定；每次运动结果带里程计实测位移和最高速度（`peak_vx_m_s` / `peak_vy_m_s` / `peak_yaw_deg_s`）；横移 `vy` 默认关闭，部署时用 `HELIOS_CHASSIS_ALLOW_LATERAL=1` 开启（与运动开关传法相同，例如 `curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo HELIOS_CHASSIS_MOTION_ENABLED=1 HELIOS_CHASSIS_ALLOW_LATERAL=1 bash -s -- <镜像>`），开启后卡片才显示 VY。
+与 AgileX Bunker 的 `base_drive` 同一契约：`move(vx, vy, vyaw, duration_s)` 必须给时长，到时自动停车；`stop_move` 立即停车（画布可见；Core 会隐藏系统动作 `stop`，`stop` 仍保留供项目停止时调用）；`info` 返回限速、SDK 连接与底盘异常等级。`x-completion` 经 Agent Core ACP 回报 completed / cancelled / error，`x-resource: base`。卡片速度上限 3.0 m/s、180°/s（代码硬上限，配置只能调低）；所有方向均要求填写至少 0.05 s 的有限时长，无卡片时长上限，`info.limits.max_duration_s` 为 `null`，实际速度由底盘自身的物理限速决定；每次运动结果带里程计实测位移和最高速度（`peak_vx_m_s` / `peak_vy_m_s` / `peak_yaw_deg_s`）；横移 `vy` 默认关闭，部署时用 `HELIOS_CHASSIS_ALLOW_LATERAL=1` 开启（与运动开关传法相同，例如 `curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo HELIOS_CHASSIS_MOTION_ENABLED=1 HELIOS_CHASSIS_ALLOW_LATERAL=1 bash -s -- <镜像>`），开启后卡片才显示 VY。
 
 速度经厂家 VMR AMR SDK 的第三方控速下发（`set_third_speed_ctrl` → 50 Hz `send_third_expected_speed` → 零速 → `close_third_speed_ctrl`），在独立 worker 进程内运行：每次移动自带截止时间，Driver 退出或 worker 被杀时底盘因收不到速度指令自动停车（厂家示例说明）。`info` 与每次移动结果附带里程计实测位移（前进/左移/转角）。
 
