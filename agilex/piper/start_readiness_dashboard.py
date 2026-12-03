@@ -7,7 +7,6 @@ STATES = {
     'settling': 'WAITING FOR STABLE FEEDBACK',
     'unavailable': 'UNAVAILABLE',
 }
-
 def signed(value):
     return '--' if value is None else f'{value:+.2f}'
 
@@ -19,13 +18,10 @@ def explain(blocker):
         name = blocker['name']
         unit = 'mm' if name == 'gripper' else 'deg'
         return f'{side} {name} {signed(blocker["deviation"])} {unit}'
-    if reason == 'feedback_unavailable':
-        return f'{side} feedback missing or stale'
-    if reason == 'feedback_unsynchronized':
-        return 'Feedback timestamps do not align'
-    if reason == 'controller_status':
-        return f'{side} controller or gripper fault'
-    return reason.replace('_', ' ')
+    labels = {'feedback_unavailable': f'{side} feedback missing or stale',
+              'feedback_unsynchronized': 'Feedback timestamps do not align',
+              'controller_status': f'{side} controller or gripper fault'}
+    return labels.get(reason, reason.replace('_', ' '))
 
 
 def render_dashboard(status):
@@ -48,19 +44,17 @@ def render_dashboard(status):
     blockers = status['blockers']
     if blockers:
         details = explain(blockers[0])
-        if len(blockers) > 1:
-            details += f'  (+{len(blockers) - 1} more)'
     else:
         details = 'All joints and grippers in tolerance' if status['ready'] else 'Waiting for fresh samples'
+    if len(blockers) > 1:
+        details += f'  (+{len(blockers) - 1} more)'
     text(details, 18, 113, 0.72, status_color)
     arms = status['arms']
-    left = arms['left']
     text('Axis', 18, 163, color=muted)
     columns = (8, 108, 208)
-    for i, side in enumerate(('left', 'right')):
+    for x, side in ((112, 'left'), (435, 'right')):
         arm = arms[side]
         age = arm['feedback_age_ms']
-        x = 112 + 323 * i
         age_label = 'no data' if age is None else f'{age} ms'
         text(f'{side.title()}  {age_label}', x, 158, 0.88)
         for offset, label in zip(columns, ('Target', 'Actual', 'Delta')):
@@ -75,6 +69,7 @@ def render_dashboard(status):
                 text(value, x + offset, y, 0.72, red if error else ink)
             if side == 'left':
                 text('Grip' if row['name'] == 'gripper' else row['name'], 18, y)
+    left = arms['left']
     text(f'Tolerance: {left["joints"][0]["tolerance"]:g} deg / {left["gripper"]["tolerance"]:g} mm'
          '    Red: outside tolerance', 18, 537, 0.64, muted)
     text(f'Profile: {status["profile"]}', 18, 561, 0.53, muted, 1)

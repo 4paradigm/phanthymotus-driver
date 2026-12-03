@@ -14,15 +14,10 @@ def require_ready(profile: str, port: int = 15741, *, timeout: float = 2.0) -> d
         raise ValueError('A task start profile is required')
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError('port must be a valid local PiPER MCP port')
-    request = urllib.request.Request(
-        f'http://127.0.0.1:{port}/mcp',
-        data=json.dumps({
-            'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
-            'params': {'name': 'piper_start_readiness', 'arguments': {'action': 'check', 'profile': profile}},
-        }).encode('utf-8'),
-        headers={'Content-Type': 'application/json'},
-        method='POST',
-    )
+    params = {'name': 'piper_start_readiness', 'arguments': {'action': 'check', 'profile': profile}}
+    data = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': params}).encode()
+    request = urllib.request.Request(f'http://127.0.0.1:{port}/mcp', data=data,
+                                     headers={'Content-Type': 'application/json'}, method='POST')
     try:
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=timeout) as response:
             envelope = json.load(response)

@@ -6,7 +6,7 @@ hardware_model: piper
 image_name: agilex-piper
 port: 15741
 mcp_url: "http://localhost:15741/mcp"
-description: "PiPER Arm control with Joints, color and depth cameras, and optional dual-arm start readiness."
+description: "PiPER Arm control with Joints, color camera and RealSense depth sensor cards."
 build_context_extras:
   - ../../common
 cards:

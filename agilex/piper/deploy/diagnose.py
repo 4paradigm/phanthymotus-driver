@@ -73,13 +73,12 @@ def diagnose(endpoint, photos=0):
 
     check("server", lambda: rpc(endpoint,"initialize"))
     def check_cards():
-        definitions = {t["name"]: t for t in rpc(endpoint,"tools/list")["tools"]}
-        cards = list(definitions)
+        tools = rpc(endpoint,"tools/list")["tools"]
+        cards = [t["name"] for t in tools]
         expected = {"arm_control", "joints", "model", "piper_photo", "piper_camera_live", "piper_camera_depth"}
-        optional = "piper_start_readiness"
-        if set(cards) - {optional} != expected:
+        if set(cards) - {"piper_start_readiness"} != expected:
             raise RuntimeError(f"Production tools mismatch: expected {sorted(expected)}, received {sorted(cards)}")
-        if optional in definitions and definitions[optional].get("type") != "sensor":
+        if any(t["name"] == "piper_start_readiness" and t.get("type") != "sensor" for t in tools):
             raise RuntimeError("PiPER start readiness must be a passive sensor")
         return cards
     cards = check("cards", check_cards)
