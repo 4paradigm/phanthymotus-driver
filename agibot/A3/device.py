@@ -42,8 +42,10 @@ from uuid import uuid4
 
 from common.vendor_runtime import action_schema, jsonable, tool
 try:
+    from .aimrt_mqtt import AimrtMqttRpc
     from .domain_bridge import BridgePublisher, CoreBridge
 except ImportError:  # main.py loads this module as a top-level file in the image
+    from aimrt_mqtt import AimrtMqttRpc
     from domain_bridge import BridgePublisher, CoreBridge
 
 
@@ -455,20 +457,20 @@ class RpcClient:
         else:
             import requests
             response = requests.post(url, json=body, timeout=self.timeout).json()
-        if not isinstance(response, dict):
-            raise ValueError(f"{service}/{method}: non-dict response {response!r}")
-        # Vendor protocol signals failures via header.code — an HTTP 200 with a
-        # nonzero code means the robot REJECTED the command. Raising here keeps
-        # callers from treating the rejection as success (e.g. motion_play must
-        # not arm its completion worker and later report completed for a motion
-        # the robot never started).
-        if not _header_ok(response):
-            header = response.get("header") or {}
-            message = header.get("msg") or header.get("message") or ""
-            raise RpcError(
-                f"{service}/{method} 拒绝请求: header.code={header.get('code')!r}"
-                f" msg={message!r}")
-        return response
+        return _checked_rpc_response(service, method, response)
+
+
+def _checked_rpc_response(service, method, response):
+    if not isinstance(response, dict):
+        raise ValueError(f"{service}/{method}: non-dict response {response!r}")
+    # The transport can succeed while the robot rejects the command.
+    if not _header_ok(response):
+        header = response.get("header") or {}
+        message = header.get("msg") or header.get("message") or ""
+        raise RpcError(
+            f"{service}/{method} 拒绝请求: header.code={header.get('code')!r}"
+            f" msg={message!r}")
+    return response
 
 
 def _header_ok(response: dict) -> bool:
@@ -1719,6 +1721,11 @@ class A3Rpc:
         self.mdu_port = mdu
         self.timeout = timeout
         self.transport = transport
+        skill_pilot = rpc_cfg.get("skill_pilot_mqtt", {})
+        self.skill_pilot_mqtt = AimrtMqttRpc(
+            skill_pilot.get("host", mdu), int(skill_pilot.get("port", 1883)),
+            timeout, skill_pilot.get("server_id", ""),
+        )
 
     def _unit(self, host, port):
         return RpcClient(f"{host}:{port}", self.timeout, self.transport)
@@ -1861,7 +1868,7 @@ class A3Rpc:
     def navi_state(self, task_id: int = 0) -> dict:
         return self._unit(self.adu_port, 53176).call("PncService", "ActionGetState", {"task_id": int(task_id)})
 
-    # -- ADU :50583 SLAMRelocalization / SkillPilotService ------------------------------
+    # -- ADU :50583 SLAMRelocalization ------------------------------------------------
 
     def slam_start_normal_relocalization(self, related_map_dir: str) -> dict:
         payload = {"header": {}, "related_map_dir": related_map_dir}
@@ -1873,7 +1880,8 @@ class A3Rpc:
 
     def auto_charging(self, command: str, trigger: str) -> dict:
         payload = {"header": create_header(), "command": command, "trigger": trigger}
-        return self._unit(self.adu_port, 50583).call("SkillPilotService", "AutoCharging", payload)
+        response = self.skill_pilot_mqtt.call("SkillPilotService", "AutoCharging", payload)
+        return _checked_rpc_response("SkillPilotService", "AutoCharging", response)
 
     def skill_package(self, command: str, path: str, session_id: str = "") -> dict:
         payload = {"source": "custom", "command": command, "path": path, "session_id": session_id}
@@ -4306,12 +4314,12 @@ class ControlledSpatialPlugin:
 
 
 class AutoChargingPlugin:
-    """auto_charging 卡片：自主充电控制（config 门控，默认关闭）。
+    """auto_charging 卡片：通过原厂 AimRT MQTT RPC 控制自主充电。
 
-    对应 ADU SkillPilotService/AutoCharging。command 取
+    对应 SkillPilotService/AutoCharging。command 取
     AutoChargingCommand_START/STOP/RESET；trigger 为触发来源
     （AGENT=1 智能体发起 / AIMMASTER=2 App 手动 / LOW_POWER=3 / IDLE_TIMEOUT=4）。
-    失败后先 STOP 再 RESET 复位（不调用则 10s 自动恢复 Idle）。
+    失败后先 STOP 再 RESET 复位。
     """
 
     ACTIONS = {
@@ -4332,8 +4340,8 @@ class AutoChargingPlugin:
         schema = action_schema(self.ACTIONS, {})
         # 自主充电会驱动底盘导航到充电桩 —— 与 loco/controlled_spatial 同通道。
         schema["x-resource"] = "base"
-        return tool("auto_charging", "actuator", "自主充电控制（SkillPilotService AutoCharging RPC；config 门控模块，"
-                                                "默认关闭；失败后先 stop 再 reset 复位）",
+        return tool("auto_charging", "actuator", "自主充电控制（SkillPilotService AutoCharging MQTT RPC；"
+                                                "失败后先 charge_stop 再 reset 复位）",
                     schema)
 
     def start(self):
