@@ -29,6 +29,7 @@ except ImportError:
 
 _STATE_PUBLISH_HZ = 60.0
 _BATTERY_WINDOW_S = 180.0
+_BATTERY_MAX_SAMPLE_HZ = 200
 _BATTERY_UNAVAILABLE = dict(voltage_v=None, soh_percent=None, power_w=None, fresh=False,
                             average_power_duration_s=0.0, average_power_w_180s=None, remaining_runtime_minutes=None)
 _REMOTE_PUBLISH_HZ = 10.0
@@ -236,7 +237,9 @@ class _StateNode:
         self._latest_bms = None
         self._bms_received = None
         self._bms_last_publish_mono = 0.0
-        self._battery_samples = deque(maxlen=24000)
+        # Size for the full window at this rate, including the interpolation endpoints.
+        self._battery_samples = deque(
+            maxlen=math.ceil(_BATTERY_WINDOW_S * _BATTERY_MAX_SAMPLE_HZ) + 2)
         self._latest_sport = None
         self._low_generation = 0
         self._bms_generation = 0
