@@ -2699,7 +2699,7 @@ class CameraPlugin:
                     "properties": {
                         "stabilize": {
                             "type": "boolean", "title": "相机防抖", "default": False,
-                            "description": "即时切换电子防抖；RGB 和深度同步变换，四边各裁约 6%，保持分辨率。",
+                            "description": "即时切换行走电子防抖；RGB 和深度同步变换，四边各裁约 12%，保持分辨率。",
                             "scope": "shared",
                         },
                     },

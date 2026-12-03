@@ -189,11 +189,20 @@ sudo systemctl start noetix-video-capture.service
 保存后即时生效，无需重启。部署默认值也可在 `config.yaml` 的
 `plugins.camera.stabilize` 中设置。VOP 继续连接原来的 Camera 输出即可。
 
-防抖在现有相机子进程内、JPEG/Z16 编码之前执行：使用光流、RANSAC 和
-150 ms 因果轨迹平滑，补偿平移与小角度旋转；四边各裁约 6%，输出仍为
-640×480。RGB 与对齐深度使用同一变换，深度采用最近邻采样，保持像素对应。
-关闭开关后恢复原图；切换、丢帧或光流丢失时重新建立轨迹。算法不增加目标
-跟踪或补造检测结果，也不能恢复曝光模糊。
+防抖在现有相机子进程内、JPEG/Z16 编码之前执行，逐帧输出，不缓存未来帧。
+针对行走时的上下、左右跳动，使用分区背景特征、CLAHE、双向光流和 RANSAC
+估计运动，以恒速度 Kalman 滤波平滑相机轨迹，保留持续平移与转向；补偿量受
+裁边约束，并反馈给滤波器，避免大幅晃动后的补偿回跳。角点不足时，只有经
+背景区域验证的相位相关平移才被采用；短时估计失败则平缓释放已有补偿。
+
+开启后四边各裁约 12%，输出仍为 640×480；较大的裁边为行走晃动提供补偿空间，
+代价是视野变窄。RGB 与对齐深度使用同一变换，深度采用最近邻采样，保持像素
+对应。关闭开关后恢复原图；切换、分辨率变化或超过 0.5 秒的帧间隔会重建轨迹。
+图像防抖不能恢复曝光模糊，也不补造目标检测结果。
+
+算法参考 [VidGear 在线 Kalman 防抖](https://github.com/abhiTronix/vidgear/tree/master/vidgear/gears/stabilizer)
+与 [OpenCV 的运动及裁剪约束](https://docs.opencv.org/4.x/d4/d2c/group__videostab__motion.html)。
+本模块独立实现，继续使用现有 OpenCV / NumPy 依赖。
 
 开启时，两路输出使用同一个 `_stabilized` 光学坐标系；由于逐帧变换不具有
 固定内参，`camera_info` 使用独立的 `/stabilized` 标识，静态几何声明为
