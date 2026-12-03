@@ -11,7 +11,7 @@ RUN find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
     && apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 \
        -o Acquire::https::Timeout=20 -o APT::Update::Error-Mode=any update \
     && apt-get install -y --no-install-recommends \
-    curl gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+    gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
     && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /driver/rokae/helios/requirements.txt
 ARG PYPI_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple
@@ -29,18 +29,18 @@ RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${ORBBEC_SDK_
 # The VMR bindings require CPython 3.12 on arm64; the ROS process uses the base interpreter.
 ARG SDK_PYTHON_ARCHIVE=cpython-3.12.16%2B20261110-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz
 ARG SDK_PYTHON_SHA256=b6a41defec4975d94b4ff1950236e7383e5c02ba40ea48c9ec33c66087a35aab
-RUN (curl -fL --connect-timeout 10 --max-time 120 -o /tmp/sdk-python.tar.gz \
-         "https://registry.npmmirror.com/-/binary/python-build-standalone/20261110/${SDK_PYTHON_ARCHIVE}" || \
-     curl -fL --connect-timeout 10 --max-time 180 -o /tmp/sdk-python.tar.gz \
-         "https://github.com/astral-sh/python-build-standalone/releases/download/20261110/${SDK_PYTHON_ARCHIVE}") \
-    && echo "${SDK_PYTHON_SHA256}  /tmp/sdk-python.tar.gz" | sha256sum -c - \
+RUN --mount=type=bind,source=build_fetch.py,target=/tmp/build_fetch.py \
+    python3 /tmp/build_fetch.py /tmp/sdk-python.tar.gz "${SDK_PYTHON_SHA256}" \
+        "https://registry.npmmirror.com/-/binary/python-build-standalone/20261110/${SDK_PYTHON_ARCHIVE}" \
+        "https://github.com/astral-sh/python-build-standalone/releases/download/20261110/${SDK_PYTHON_ARCHIVE}" \
     && mkdir -p /opt/sdk-python \
     && tar -xzf /tmp/sdk-python.tar.gz -C /opt/sdk-python --strip-components=1 \
     && rm /tmp/sdk-python.tar.gz
 ARG VMR_SDK_URL=https://github.com/Ls12325/phanthymotus-driver/releases/download/helios-vmr-runtime-a3e880509086/vmr-runtime-linux-aarch64-cp312.tar.gz
 ARG VMR_SDK_SHA256=a3e880509086ef4624eb0156e4ab7f90ca5f3a0115c8e3bf5c9eefa2319de630
-RUN curl -fL --retry 2 --connect-timeout 10 --max-time 60 -o /tmp/vmr-sdk.tar.gz "${VMR_SDK_URL}" \
-    && echo "${VMR_SDK_SHA256}  /tmp/vmr-sdk.tar.gz" | sha256sum -c - \
+RUN --mount=type=bind,source=build_fetch.py,target=/tmp/build_fetch.py \
+    python3 /tmp/build_fetch.py /tmp/vmr-sdk.tar.gz "${VMR_SDK_SHA256}" "${VMR_SDK_URL}" \
+        "https://api.github.com/repos/Ls12325/phanthymotus-driver/releases/assets/825214395" \
     && mkdir -p /opt/vmr-sdk \
     && tar -xzf /tmp/vmr-sdk.tar.gz -C /opt/vmr-sdk \
     && rm /tmp/vmr-sdk.tar.gz \
