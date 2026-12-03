@@ -18,14 +18,20 @@ COPY audio_msgs/ /audio_ws/src/audio_msgs/
 RUN . /opt/ros/humble/setup.sh && cd /audio_ws && colcon build --packages-select audio_msgs && rm -rf build log src
 
 FROM ${ROS_BASE_IMAGE}
-ARG UBUNTU_MIRROR
 WORKDIR /driver
+ARG UBUNTU_MIRROR
 RUN find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
     -exec sed -i -e "s|https\?://mirrors.tencentyun.com/ubuntu-ports|${UBUNTU_MIRROR}|g" {} + \
     && apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 \
        -o Acquire::https::Timeout=20 -o APT::Update::Error-Mode=any update \
     && apt-get install -y --no-install-recommends \
-    gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good alsa-utils \
+    gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+    && rm -rf /var/lib/apt/lists/*
+# ALSA tools for the mic/speaker cards, in their own layer so the camera layer above stays
+# identical to (and cached with) the camera build.
+RUN apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 \
+       -o Acquire::https::Timeout=20 -o APT::Update::Error-Mode=any update \
+    && apt-get install -y --no-install-recommends alsa-utils \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=audio-msgs /audio_ws/install /audio_ws/install
 COPY requirements.txt /driver/rokae/helios/requirements.txt
