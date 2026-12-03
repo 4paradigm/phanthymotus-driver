@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import time
 
@@ -318,8 +319,8 @@ class ServoPlugin:
         self._default_binding: dict = {}
         self._controllers: dict = {}
         self._streams: dict = {}
-        self._node = None
-        self._subscribed_topic = ""
+        self._nodes: dict = {}
+        self._topics: dict = {}
         self._last_error = ""
         self._rejects: list = []
 
@@ -560,18 +561,26 @@ class ServoPlugin:
             ctrl = self._controllers.get(instance_id)
             if ctrl is not None:
                 release_motion(ctrl, stream_owner)
+            self._close_node(instance_id)
         self._close_node()
 
-    def _close_node(self):
-        node, self._node = self._node, None
-        self._subscribed_topic = ""
-        if node is None:
-            return
-        try:
-            if self._ros2 is not None and self._ros2.executor_core is not None:
-                self._ros2.executor_core.remove_node(node)
-        finally:
-            node.destroy_node()
+    def _close_node(self, instance_id: str | None = None):
+        if instance_id is None:
+            with self._lock:
+                nodes = list(self._nodes.values())
+                self._nodes.clear()
+                self._topics.clear()
+        else:
+            with self._lock:
+                node = self._nodes.pop(instance_id, None)
+                self._topics.pop(instance_id, None)
+                nodes = [] if node is None else [node]
+        for node in nodes:
+            try:
+                if self._ros2 is not None and self._ros2.executor_core is not None:
+                    self._ros2.executor_core.remove_node(node)
+            finally:
+                node.destroy_node()
 
     def _resolve_instance(self, instance_id: str) -> str:
         if instance_id and instance_id in self._streams:
@@ -664,7 +673,7 @@ class ServoPlugin:
                 "person_id": binding.get("person_id", self.person_id),
                 "detected_sides": list(found),
                 "detected_channels": found,
-                "topic": self._subscribed_topic,
+                "topic": self._topics.get(instance_id, ""),
                 "calibrated_sides": list(self._calibration),
                 "last_target": stream.get("target"),
                 "last_flexions": stream.get("flexions"),
@@ -758,7 +767,7 @@ class ServoPlugin:
                 self._last_error = ""
                 self._rejects.clear()
             try:
-                self._subscribe(topic)
+                self._subscribe(topic, instance_id)
             except Exception as error:  # noqa: BLE001
                 self._stop_streams()
                 return {"state": "error", "error": f"subscribe failed: {error}"}
@@ -770,7 +779,7 @@ class ServoPlugin:
 
     # ── pose stream ──────────────────────────────────────────────────────────
 
-    def _subscribe(self, topic: str):
+    def _subscribe(self, topic: str, instance_id: str = "_default"):
         from rclpy.node import Node
         from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
                                ReliabilityPolicy)
@@ -783,13 +792,22 @@ class ServoPlugin:
             history=HistoryPolicy.KEEP_LAST, depth=1,
             durability=DurabilityPolicy.VOLATILE,
         )
-        node = Node("l20_servo", context=self._ros2.ctx_core)
+        safe = re.sub(r"[^A-Za-z0-9_]", "_", instance_id)[:40] or "default"
+        with self._lock:
+            old = self._nodes.pop(instance_id, None)
+            self._topics[instance_id] = topic
+        if old is not None:
+            try:
+                self._ros2.executor_core.remove_node(old)
+            finally:
+                old.destroy_node()
+        node = Node(f"l20_servo_{safe}", context=self._ros2.ctx_core)
         node.create_subscription(String, topic, self._on_message, qos)
         node.create_timer(self.watchdog_ms / 2000.0, self._on_watchdog)
         node.create_timer(1.0 / self.control_hz, self._control_tick)
         self._ros2.executor_core.add_node(node)
-        self._node = node
-        self._subscribed_topic = topic
+        with self._lock:
+            self._nodes[instance_id] = node
 
     def _reject(self, reason: str):
         with self._lock:
@@ -836,8 +854,12 @@ class ServoPlugin:
             raise ValueError("expected sensor/pose2d payload with persons[]")
         timestamp = payload.get("timestamp")
         if timestamp is None:
-            raise ValueError("pose payload has no timestamp")
-        obs_ms = int(float(timestamp) * 1000)
+            # sensor/pose2d requires persons[] but treats timestamps as an
+            # optional extension. Use receipt time so a compliant producer
+            # without timestamps is still driven; the age gate remains local.
+            obs_ms = int(time.time() * 1000)
+        else:
+            obs_ms = int(float(timestamp) * 1000)
 
         names = payload.get("keypoint_names") or []
         offsets = {}

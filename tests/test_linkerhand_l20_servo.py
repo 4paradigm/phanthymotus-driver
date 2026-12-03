@@ -150,7 +150,7 @@ def no_can_ownership(monkeypatch):
 
 
 def start(plugin, topic="/camera/poses/skeleton", **args):
-    plugin._subscribe = lambda _topic: None
+    plugin._subscribe = lambda *_args, **_kwargs: None
     result = plugin.dispatch("start", {"instance_id": "card1",
                                        "input_topic": topic, **args})
     assert result["state"] == "armed", result
@@ -296,7 +296,7 @@ def test_config_and_start_work_without_canvas_instance_id():
     configured = plugin.dispatch("config", {"bound_side": "right"})
     assert configured["state"] == "configured"
     assert configured["instance_id"] == "_default"
-    plugin._subscribe = lambda _topic: None
+    plugin._subscribe = lambda *_args, **_kwargs: None
     started = plugin.dispatch("start", {"input_topic": "/camera/poses/skeleton"})
     assert started["state"] == "armed"
     assert "_default" in plugin._streams
@@ -326,7 +326,7 @@ def test_defaults_do_not_count_as_an_extra_card():
 def test_start_reuses_binding_saved_without_canvas_instance_id():
     plugin = make_plugin()
     plugin.dispatch("config", {"bound_side": "right"})
-    plugin._subscribe = lambda _topic: None
+    plugin._subscribe = lambda *_args, **_kwargs: None
     result = plugin.dispatch("start", {"instance_id": "canvas-card-id",
                                        "input_topic": "/camera/poses/skeleton"})
     assert result["state"] == "armed", result
@@ -348,6 +348,40 @@ def test_accept_writes_clamped_l20_command_from_pose2d():
     assert command[16] == OPEN[16] - 32        # index tip follows too
     assert command[10] == OPEN[10]             # thumb roll held
     assert plugin._streams["card1"]["target"][1] == FIST[1]
+
+
+def test_pose2d_without_optional_timestamp_uses_receipt_time():
+    plugin = make_plugin()
+    start(plugin)
+    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    payload = pose_payload()
+    payload.pop("timestamp")
+    assert plugin.accept(payload) is True
+    assert plugin._streams["card1"]["last_command_ms"] > 0
+
+
+def test_servo_nodes_are_torn_down_by_instance():
+    plugin = make_plugin()
+    class Node:
+        def __init__(self, name):
+            self.name = name
+            self.destroyed = False
+        def destroy_node(self):
+            self.destroyed = True
+    class Executor:
+        def __init__(self):
+            self.removed = []
+        def remove_node(self, node):
+            self.removed.append(node.name)
+    plugin._ros2 = type("Ros", (), {"executor_core": Executor()})()
+    a, b = Node("a"), Node("b")
+    plugin._nodes = {"a": a, "b": b}
+    plugin._topics = {"a": "/old", "b": "/new"}
+    plugin._close_node("a")
+    assert set(plugin._nodes) == {"b"}
+    assert plugin._topics == {"b": "/new"}
+    assert a.destroyed and not b.destroyed
+    assert plugin._ros2.executor_core.removed == ["a"]
 
 
 def test_wrong_side_old_data_and_absent_hand_are_rejected():
