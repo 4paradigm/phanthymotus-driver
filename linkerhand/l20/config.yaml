@@ -111,7 +111,9 @@ plugins:
     enabled: true
     # Continuous projection, coupled URDF pinch IK and angle/velocity estimation.
     # This mode does not replace a live pose with a discrete number-gesture preset.
-    mapping_mode: kinematic
+    # The shipped right URDF still identifies itself as L25NS, so the coupled
+    # fingertip solver is opt-in until an L20-10 right URDF/calibration is verified.
+    mapping_mode: calibrated
     ik_iterations: 12
     ik_hz: 10
     # Estimated model-tip clearance, not a calibrated physical contact threshold.

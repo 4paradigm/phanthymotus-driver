@@ -75,6 +75,12 @@ def test_tactile_defaults_produce_the_declared_sensor_topic():
         {"topic": f"/{namespace}/hand/{config['side']}/tactile", "format": "sensor/tactile"}]
 
 
+def test_servo_ships_calibrated_until_right_urdf_is_verified():
+    config = load("config.yaml")
+    assert config["plugins"]["servo"]["mapping_mode"] == "calibrated"
+    assert "numpy" in (DRIVER / "requirements.txt").read_text().lower()
+
+
 def test_tactile_uses_core_renderer_without_image_dependencies():
     assert 'tactile_heatmap.py' not in (DRIVER / 'Dockerfile').read_text()
     requirements = (DRIVER / 'requirements.txt').read_text().lower()
