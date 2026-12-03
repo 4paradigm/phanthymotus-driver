@@ -598,7 +598,10 @@ class UpperBodyMimicPlugin:
                         ),
                     },
                     "focal_px": {
-                        "type": "number",
+                        "oneOf": [
+                            {"type": "number"},
+                            {"type": "string", "const": "auto"},
+                        ],
                         "description": "相机焦距（像素）；按本机 URDF 标定，一般不改；也可传 'auto' 由肩宽估算",
                     },
                     "pitch_sign": {
@@ -1099,12 +1102,14 @@ class UpperBodyMimicPlugin:
         self._low_ctrl.set_joint(payload)
 
     def _send_if_current(self, token, commands: list) -> bool:
-        """Send one tick only if this run still owns the motors, atomically.
+        """Send one tick only while this run still owns the motors.
 
-        The token check and `set_joint()` share `_send_lock` with `_teardown()`.
-        Without it, a stop between the check and the call could revoke the
-        token yet still let one more whole-body command reach the robot after
-        the operator asked it to stop.
+        The lock serialises ticks so two overlapping writes cannot occur, and
+        the token/event are re-checked under it immediately before `set_joint`.
+        Teardown revokes those flags without taking this lock (a stuck SDK call
+        must not hang stop), then joins with a timeout — so no tick can begin a
+        new write once stop is requested, and any in-flight write has finished
+        (or is fenced) before stop returns.
         """
         # A few tests build a state-only plugin without the full constructor;
         # those have no motors to fence, so a null context keeps them working.
@@ -1564,14 +1569,15 @@ class UpperBodyMimicPlugin:
         out, and the caller must not be told "idle" while that call may still
         return and write: that is why the result is reported instead of assumed.
         """
-        # Revoke the token under the send lock: a tick already inside the
-        # final-check/set_joint section finishes first, and no tick can enter
-        # it after the token is cleared. This closes the check-act window
-        # where a stop could otherwise let one more command out.
-        lock = getattr(self, "_send_lock", None)
-        with lock if lock is not None else nullcontext():
-            self._run_token = None
-            self._stop_event.set()
+        # Publish cancellation WITHOUT taking the send lock. `_send_if_current`
+        # holds that lock across a potentially blocking `set_joint()`; waiting
+        # for it here would hang `stop()` (and an interrupt takeover) behind a
+        # stuck SDK call. The token/event are atomic flags, so revoking them
+        # lock-free is safe; the control loop re-checks them under the send
+        # lock before every write, so no tick can start a new command after
+        # this point. A tick already sending is fenced by the token on return.
+        self._run_token = None
+        self._stop_event.set()
         workers = [w for w in (getattr(self, "_control_worker", None),
                                getattr(self, "_perception_worker", None))
                    if w is not None]

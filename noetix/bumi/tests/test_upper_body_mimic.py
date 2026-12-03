@@ -1714,3 +1714,50 @@ def test_stop_does_not_let_one_more_command_escape(monkeypatch):
     time.sleep(0.1)
     assert len(blocking.calls) == first_count, \
         "a command escaped after stop invalidated the token"
+
+
+def test_stop_is_bounded_when_set_joint_hangs(monkeypatch):
+    """A stuck SDK call must not hang `stop()` past its join budget.
+
+    Review High: holding the send lock across `set_joint()` and taking it in
+    teardown made `stop()` block forever on a hung write, so an interrupt or
+    explicit locomotion command could never take over. Cancellation is now
+    published lock-free and teardown joins with a fixed timeout, returning
+    `stopping` rather than waiting indefinitely.
+    """
+    import threading
+    import time
+
+    class _HungLow:
+        def __init__(self):
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def set_joint(self, commands):
+            self.entered.set()
+            self.release.wait(6.0)
+
+    _card, plugin, _high, _low = _plugin(monkeypatch)
+    hung = _HungLow()
+    plugin._low_ctrl = hung
+    assert plugin.dispatch("start", {
+        "confirm": True, "input_topic": "/camera/image"})["state"] == "ready"
+    assert hung.entered.wait(2.0)
+
+    tick = time.monotonic()
+    result = plugin.dispatch("stop", {})
+    elapsed = time.monotonic() - tick
+    hung.release.set()
+    assert result["state"] in ("stopping", "idle")
+    assert elapsed < 4.5, f"stop hung for {elapsed:.2f}s on a blocked write"
+
+
+def test_focal_px_schema_accepts_the_auto_option(monkeypatch):
+    """The advertised 'auto' focal option must survive schema validation."""
+    _card, plugin, _high, _low = _plugin(monkeypatch)
+    props = plugin.get_tool()["inputSchema"]["properties"]
+    focal = props["focal_px"]
+    assert "oneOf" in focal, "schema forbids the documented 'auto' string"
+    forms = [branch.get("const") or branch.get("type") for branch in focal["oneOf"]]
+    assert "auto" in forms
+    assert "number" in forms

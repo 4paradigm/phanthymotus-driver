@@ -301,6 +301,20 @@ for idx in "${SELECTED_INDICES[@]}"; do
     echo "构建 ${name}  →  ${FULL_IMAGE}"
     echo "============================================"
 
+    # INSTALL_POSE_DEPS is Bumi-specific. Only forward it to a Dockerfile that
+    # actually declares that ARG; sending it to an unrelated driver would add
+    # a component-specific argument to the shared builder's public surface.
+    if [[ ${#EXTRA_BUILD_ARGS[@]} -gt 0 ]]; then
+        for ((a = 0; a < ${#EXTRA_BUILD_ARGS[@]}; a++)); do
+            if [[ "${EXTRA_BUILD_ARGS[$a]}" == "INSTALL_POSE_DEPS"* ]]; then
+                if ! grep -q '^ARG INSTALL_POSE_DEPS=' "${dir}Dockerfile"; then
+                    echo "错误：INSTALL_POSE_DEPS 只适用于声明该 ARG 的驱动（bumi），当前目标 ${name} 不支持"
+                    exit 1
+                fi
+            fi
+        done
+    fi
+
     # If driver.yaml has build_context_extras, create a temp context with those dirs copied in
     yaml_file="${dir}driver.yaml"
     extras=()

@@ -652,6 +652,9 @@ the ARM64 torch wheel is already the smallest official build,
 and the commands to measure the full-image delta on an ARM64 builder. **That
 whole-image delta has not been measured yet: do not publish a
 `INSTALL_POSE_DEPS=1` image until the ARM64 `docker inspect` numbers are
-recorded in that file.** Publishing the default image only needs its small
-actuator delta recorded too; it never gains torch.
+recorded in that file.** The same release gate applies to the default image:
+before publishing it, record its ARM64 `docker inspect` delta too (the
+`lowcontrol_py*.so` binding plus the three actuator modules). It never gains
+torch, but its growth is real and is still unmeasured here. Neither image
+variant should be published until its own delta is recorded.
 
