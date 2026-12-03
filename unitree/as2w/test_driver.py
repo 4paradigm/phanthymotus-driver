@@ -2723,7 +2723,10 @@ class TestDriverContracts(unittest.TestCase):
                 node._on_bms(sample)
             self._publish_state_ticks(node)
             valid = json.loads(node.battery.publish.call_args.args[0].data)
-            self.assertGreater(valid["remaining_runtime_minutes"], 0)
+            self.assertEqual(120.0, valid["power_w"])
+            self.assertEqual(120.0, valid["average_power_w_180s"])
+            self.assertEqual(6.0, valid["discharged_energy_wh"])
+            self.assertAlmostEqual(259.2, valid["remaining_runtime_minutes"])
             with patch.object(node, "_battery_power", side_effect=fail_after_calculation):
                 for soc in range(79, 67, -1):
                     now += 0.25

@@ -28,6 +28,7 @@ except ImportError:
 
 
 _STATE_PUBLISH_HZ = 60.0
+_BATTERY_WINDOW_S = 180.0
 _REMOTE_PUBLISH_HZ = 10.0
 _REMOTE_FRESH_S = 0.5
 _REMOTE_DEADZONE = 0.1
@@ -458,7 +459,7 @@ class _StateNode:
             previous_time, previous_power, _ = samples[-1] if samples else (now, power, 0.0)
             self._discharged_ws += (previous_power + power) * (now - previous_time) / 2
             samples.append((now, power, self._discharged_ws))
-        cutoff = now - 180.0
+        cutoff = now - _BATTERY_WINDOW_S
         while len(samples) > 1 and samples[1][0] <= cutoff:
             samples.popleft()
         start, start_power, start_ws = samples[0] if samples else (now, 0.0, self._discharged_ws)
@@ -466,11 +467,11 @@ class _StateNode:
             end, end_power, _ = samples[1]
             cutoff_power = start_power + (end_power - start_power) * (cutoff - start) / (end - start)
             start_ws += (start_power + cutoff_power) * (cutoff - start) / 2
-        duration = min(180.0, now - start)
+        duration = min(_BATTERY_WINDOW_S, now - start)
         average = (self._discharged_ws - start_ws) / duration if duration else None
         soc, soh = getattr(bms, "soc", 255), _number(getattr(bms, "soh", None), 255)
         runtime = 648.0 * soc / 100 / average * 60 if (
-            duration == 180.0 and average >= 1.0 and 0 <= soc <= 100) else None
+            duration == _BATTERY_WINDOW_S and average >= 1.0 and 0 <= soc <= 100) else None
         return dict(voltage_v=voltage if power is not None else None,
                     soh_percent=soh if 0 <= soh <= 100 else None, power_w=power, fresh=power is not None,
                     average_power_duration_s=duration, average_power_w_180s=average,
