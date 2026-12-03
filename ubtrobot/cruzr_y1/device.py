@@ -812,26 +812,39 @@ class _JsonSensorPlugin:
 
 class JointsSensorPlugin(_JsonSensorPlugin):
     PREFIX = "joints"
-    DESCRIPTION = "Cruzr Y1 双臂关节实时状态；位置、速度和力矩保持 ROSA 的实际可用字段。"
+    DESCRIPTION = "Y1 实测关节双输出：JointState JSON 与基于真实 URDF 的关节图；角度 rad、升降 m。"
 
     def __init__(self, config, namespace, worker, ros2, model=None):
         super().__init__(config, namespace, worker, ros2)
         self._model = model
         self._source_joint_stamp = None
-        self.FORMAT = "sensor/skeleton" if model and model.urdf else "data/json"
-        self._topic = f"/{namespace}/state/joints"
+        self._subscribed = False
+        self._topic = f"/{namespace}/state/joint_state"
+        self._skeleton_topic = f"/{namespace}/state/joints"
+        self._skeleton_publisher = None
+        self._skeleton_error = ""
 
-    def start(self):
-        if self._config.get('native') and self._model:
-            self._model.ensure()
-            self.FORMAT = 'sensor/skeleton' if self._model.urdf else 'data/json'
-        return super().start()
+    def _topics(self):
+        return [{"topic": self._topic, "format": "data/json", "desc": "实测 JointState，保留实际名称和源时间"},
+                {"topic": self._skeleton_topic, "format": "sensor/skeleton", "desc": "URDF 关节图，同一次采集的实际位置"}]
+
+    def get_tool(self):
+        out = super().get_tool()
+        out['topic_out'] = self._topics()
+        return out
+
+    def _ensure_ros(self):
+        super()._ensure_ros()
+        if self._skeleton_publisher is None:
+            from std_msgs.msg import String
+            self._skeleton_publisher = self._node.create_publisher(String, self._skeleton_topic, 1)
 
     def _state(self):
         out = super()._state()
-        out["coverage"] = self._last.get('coverage') or 'dual-arms'
-        if self.FORMAT != "sensor/skeleton":
-            out["degraded"] = "official_urdf_not_supplied; publishing raw JSON to avoid wrong fallback geometry"
+        out.update(topic_out=self._topics(), coverage=self._last.get('coverage'),
+                   skeleton_available=bool(self._model and self._model.urdf and not self._skeleton_error))
+        if self._skeleton_error or not (self._model and self._model.urdf):
+            out['degraded'] = self._skeleton_error or 'urdf_unavailable; raw JointState remains available'
         return out
 
     def stop(self):
@@ -839,37 +852,52 @@ class JointsSensorPlugin(_JsonSensorPlugin):
         if self._config.get('native'):
             try:
                 self._worker.call('joints.stop')
-            except WorkerError:
-                pass
+                self._subscribed = False
+            except WorkerError as exc:
+                return {'state': 'error', 'error': str(exc), 'physical_state': 'subscription_stop_unconfirmed'}
+        result['topic_out'] = self._topics()
         return result
 
     def _read(self):
-        if self._config.get('native'):
-            if self._model:
-                self._model.ensure()
+        if self._config.get('native') and not self._subscribed:
             self._worker.call('joints.start')
-        raw = self._worker.call("joints.latest")
+            self._subscribed = True
+        try:
+            raw = self._worker.call("joints.latest")
+        except WorkerError:
+            self._subscribed = False  # read-only subscription can be re-established
+            raise
         timing = source_timing(raw)
         stamp = timing.get('source_stamp_ns')
         if stamp is not None and stamp == self._source_joint_stamp:
             return None
-        self._source_joint_stamp = stamp
-        states = raw.get("states", []) if isinstance(raw, dict) else []
+        if stamp is not None:
+            self._source_joint_stamp = stamp
+        states = raw.get("states", [])
         joints = []
         for state in states:
-            if not isinstance(state, dict):
-                continue
-            joint = {"name": state.get("joint_id"), "q": state.get("position")}
-            if state.get("velocity") is not None:
-                joint["dq"] = state["velocity"]
-            if state.get("effort") is not None:
-                joint["tau"] = state["effort"]
-            if self._model and self._model.urdf and joint["name"] not in self._model.joint_names:
-                raise ValueError("URDF joint name mismatch:" + str(joint["name"]))
+            joint = {"name": state['joint_id'], "q": state['position']}
+            for source, target in (('velocity','dq'), ('effort','tau')):
+                if state.get(source) is not None: joint[target] = state[source]
             joints.append(joint)
-        return {"joints": joints, "sequence": raw.get("sequence"),
-                "timestamp_ms": timing['stamp_ns']//1_000_000, "timing": timing, "coverage": raw.get("coverage"),
+        names = [j['name'] for j in joints]
+        missing = set(names) - self._model.joint_names if self._model and self._model.urdf else set()
+        self._skeleton_error = 'URDF joint name mismatch: '+','.join(sorted(missing)) if missing else ''
+        state = {'header': raw.get('header'), 'name': names, 'position': [j['q'] for j in joints],
+                 'velocity': [j.get('dq') for j in joints], 'effort': [j.get('tau') for j in joints],
+                 'units': {'revolute_position': 'rad', 'prismatic_position': 'm'},
+                 'timing': timing, 'timestamp_ms': timing['stamp_ns']//1_000_000}
+        return {"joints": joints, "joint_state": state, "sequence": raw.get("sequence"),
+                "timestamp_ms": state['timestamp_ms'], "timing": timing, "coverage": raw.get("coverage"),
                 "all_joints": raw.get("all_joints", False)}
+
+    def _make_message(self, payload):
+        from std_msgs.msg import String
+        if self._model and self._model.urdf and not self._skeleton_error:
+            skeleton = String()
+            skeleton.data = json.dumps({k:v for k,v in payload.items() if k != 'joint_state'}, separators=(',', ':'))
+            self._skeleton_publisher.publish(skeleton)
+        return super()._make_message(payload['joint_state'])
 
 
 class ImuSensorPlugin(_JsonSensorPlugin):
@@ -1196,7 +1224,7 @@ def build_plugins(config: dict, _namespace: str, _ros2):
     if backend not in ("external_ros", "rosa_rpc"):
         raise ValueError("unknown Cruzr Y1 backend")
     result = []
-    model = ModelPlugin(plugins.get("model", {}), worker if native else None)
+    model = ModelPlugin(plugins.get("model", {}))
     gate = MotionGate()
     for name, cls in (("loco", TimedLocoPlugin), ("arm", ArmPlugin), ("light", LightPlugin)):
         if plugins.get(name, {}).get("enabled", True):

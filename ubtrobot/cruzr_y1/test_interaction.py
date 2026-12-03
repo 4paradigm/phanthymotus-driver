@@ -12,16 +12,9 @@ spec.loader.exec_module(worker)
 
 
 class InteractionTests(unittest.TestCase):
-    def test_info_never_exposes_android_battery_as_robot_battery(self):
-        with patch.object(worker, 'adb', return_value='actual_device') as adb:
-            result = worker.dispatch('android.info', {})
-        self.assertNotIn('battery', result)
-        self.assertFalse(result['volume_control']['available'])
-        self.assertFalse(any('dumpsys' in c.args for c in adb.call_args_list))
-
     def test_removed_screen_and_wav_actions_are_not_exposed(self):
         with patch.object(worker, 'adb') as adb:
-            for method in ('screen.capture', 'screen.brightness', 'speaker.play_wav', 'shell'):
+            for method in ('screen.capture', 'screen.brightness', 'speaker.play_wav', 'shell', 'robot.model', 'android.info'):
                 with self.assertRaises(ValueError):
                     worker.dispatch(method, {})
             adb.assert_not_called()
@@ -62,16 +55,6 @@ class InteractionTests(unittest.TestCase):
         card._chunk(SimpleNamespace(data=b'x', format='audio/pcm-16k'), 'current')
         self.assertTrue(card.event.is_set())
         self.assertEqual('error', card.dispatch('start', {})['state'])
-
-    def test_model_is_fixed_read_only_ssh_command_and_pinned_host_check(self):
-        with patch.object(worker.subprocess, 'run', return_value=Mock(stdout=b'<robot/>')) as run:
-            result = worker.dispatch('robot.model', {'path': '/etc/shadow'})
-        args = run.call_args.args[0]
-        self.assertIn('StrictHostKeyChecking=yes', args)
-        self.assertIn('3rbadm@192.168.1.112', args)
-        self.assertIn('avatar_v1.urdf', args[-1])
-        self.assertNotIn('/etc/shadow', ' '.join(args))
-        self.assertFalse(result['meshes_available'])
 
     def test_android_installer_finds_shared_logsafe_in_source_bundle(self):
         import os

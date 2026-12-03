@@ -1,7 +1,6 @@
 """Bridge the installed factory runtime without stopping vendor containers."""
 from __future__ import annotations
 import asyncio
-import base64
 import math
 import threading
 import time
@@ -63,9 +62,6 @@ class NativeBackend:
             if method == 'lift.hold':
                 self.rpc.call('discovered', service, 'SetTargets', {'targets': [{'joint_id': 'joint-torso-lift', 'position': position}]})
             return {'position': position, 'units': 'm', 'source': 'joint-torso-lift'}
-        if method == 'model.latest':
-            from interaction import android_call
-            return android_call('robot.model')
         if method.startswith('skills.'):
             return self.skills.call(method, params)
         if method == 'battery.latest':

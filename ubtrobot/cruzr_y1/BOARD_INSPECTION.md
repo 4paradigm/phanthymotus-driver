@@ -121,3 +121,18 @@ loco/nav/localization/arm/lift已补原生协议与离线回归，但没有真�
 完整框架DDS验证4秒收到38帧/121600字节，帧长度3200、格式audio/pcm-16k，invalid=0，peak=96，dropped=0；stop返回idle后1秒内新增帧0，tinycap进程退出且通路恢复MIC OFF。进程启动后mic为idle；断流租约、缓冲丢旧、重复帧拒绝、PCM混音与通路恢复有离线覆盖。仅验证收音链路，未做说话识别率、远场和回声消除验收。
 
 更新前备份：`/home/nvidia/cruzr-y1-backups/20261204-012337-mic/`。默认工具数增加为26；结束测试时mic已停止。麦克风通路是Android共享状态，恢复只针对本卡从OFF修改且仍为Main Mic的情况；不是系统独占的控制权租约。
+
+
+## joints 双输出、本地模型与必要性复核
+
+按当前需求，灯控不急，机械夹爪无需控制，不再把夹爪列为待补的软件能力。
+
+原实现仅一个端口且在JSON/skeleton之间切换，并依赖Jetson主机SSH读取URDF；这不满足本次确认的双输出要求。现已固定声明`state/joint_state`（JointState data/json）与`state/joints`（sensor/skeleton），从同一实测快照输出；模型缺失或名称不匹配时仅抑制关节图，原始反馈不中断。URDF原样打包resource/cruzr_y1.urdf，19关节，与15项实测名称匹配，mesh未打包。此名称/关节树验证不等于所有几何/标定均已验证，安装内还有规划用球形URDF。
+
+实机复测：MCP模型从本地读取，无SSH；两路各20条，15关节，末帧timestamp_ms一致，prismatic_joint两路均0.379999995m。stop后1秒新增(0,0)。Core原前端只注册revolute且仅旋转，已在本地框架及外挂Core静态文件补充prismatic平移、continuous旋转及无效值拒绝；前端Node行为回归通过。无需网格即可画URDF关节链；完整外观模型才需要mesh。升级后需刷新画布端口/页面缓存。
+
+清理了运行时模型SSH、model RPC、Android info RPC、重复模型重试/每轮订阅、无用导入和无用音频停止记录；保留SDK兼容路径，不声称默认部署需要这些兼容代码。独立DDS reader隔离机器人domain23与框架domain42，其余gRPC/rosbridge/ADB分别服务不同原厂接口，不能只为减少文件数把它们去掉。
+
+机械臂查到原厂MetaMove/follow_joint_space_trajectory配置（含14个目标角、durations、规划器开关）、ArmTask(task_name,yaml_args)、/mc/manipulation/action/service，以及librobot_motion_sdk.so等共享库/示例二进制。部署未提供可核实Y1目标角接口的完整SDK头文件/示例源码；直接JointControl服务目前仅有升降。没有运行可能立即运动的SDK示例，没有发布RawRobotCommand或切换controller。现有arm为Motion预置工作流，尚不能宣称arm_control任意角度完成；还需核实Y1在线任务schema、joint顺序/单位/限位、取消/反馈及原厂控制权协作。
+
+本轮热更新备份：`/home/nvidia/cruzr-y1-backups/20261204-014537-joints/`。驱动/主机桥已同步，Core仅更新skeleton.js静态资源，未重启其他框架服务；两路测试均已停止。

@@ -29,9 +29,9 @@ systemctl --user status cruzr-y1-android.service
 
 该脚本安装 Jetson systemd 用户服务，不修改机器人 APK，不在容器中安装 adb。主机需要在退出登录后继续运行时，可由管理员配置 `sudo loginctl enable-linger "$USER"`。bridge 仅开放固定方法，不提供任意 shell。
 
-交互桥用于 mic、speaker 和只读模型获取，不暴露屏幕/亮度卡。speaker 有 3 秒有界输入队列、session/sequence 校验及 2 秒断流租约，拒绝重放；Core/TTS 结束标记不作为声音播放。
+交互桥仅用于 mic、speaker，不暴露屏幕/亮度卡。speaker 有 3 秒有界输入队列、session/sequence 校验及 2 秒断流租约，拒绝重放；Core/TTS 结束标记不作为声音播放。
 
-相机、关节、电池及运动原生接口不需要 SSH 私钥。**模型读取**通过主机桥以固定只读 SSH 命令从原厂运控容器读取真实 URDF，需要 Jetson 主机 `~/.ssh/3rbadm_id`（600）及已经核验的 known_hosts；私钥不放驱动容器。也可配置 `plugins.model.urdf_path` / `CRUZR_Y1_URDF_PATH` 提供 URDF，避免 SSH 读取。容器已挂载 `/opt/phanthy-motus/data/`。
+相机、关节、电池、模型及运动原生接口不需要 SSH 私钥。模型默认读取镜像内 `resource/cruzr_y1.urdf`；用户可用 `plugins.model.urdf_path` / `CRUZR_Y1_URDF_PATH` 覆盖，容器已挂载 `/opt/phanthy-motus/data/`。ADB 只用于 mic/speaker，不再承担模型读取。SSH 私钥仅在操作员维护或可选旧 SDK 隧道路径中需要。
 
 ## 卡片与验证范围
 
@@ -43,8 +43,8 @@ systemctl --user status cruzr-y1-android.service
 | `laser_scan` | 对齐 Kuavo5-w：首口 `sensor/pointcloud`，次口 JSON，另保留原生 LaserScan |
 | `loco_state` | 当前位姿 JSON 与 Navi `state/odom` 两口；map 展示可回退 odom，导航速度仍来自原始 odom |
 | `battery` | 原生 PowerManager 电量百分比及充电状态；电压/电流/温度保留厂商原值，单位未核实 |
-| `joints` | 原厂 `/mc/joint_states`，实测收到双臂和升降共 15 项；有匹配 URDF 时 skeleton，否则 JSON |
-| `model` | 从当前原厂 avatar_v1 获取真实 URDF，或加载用户提供模型；未打包 mesh，不能保证完整外观 |
+| `joints` | 原厂 `/mc/joint_states`，双臂和升降共15项；固定两口：`data/json` JointState + `sensor/skeleton` URDF关节图，同一采集样本 |
+| `model` | 默认打包原厂avatar_v1 URDF，15项实测关节名称均匹配；支持本地覆盖，不依赖SSH。关节图不加载mesh，完整外观另需mesh资产 |
 | `estop`、`chassis_state` | 原生急停及底盘模式、moving、fault；未知不伪装为正常 |
 | `camera_head`、`camera_depth` | 原厂头部彩色/深度流；已读取并验证编码 |
 | `camera_left_arm`、`camera_right_arm` 及 `_depth` | 订阅同一原厂 RGB-D 接口，独立启停；左右腕四路均已读取真实帧和 CameraInfo |
@@ -58,7 +58,7 @@ systemctl --user status cruzr-y1-android.service
 | `mic` | 交互板麦克风，输出标准 `audio/pcm-16k` AudioChunk，可直接连接 ASR；仅 start 后采集，stop 后恢复本卡开启的麦克风通路 |
 | `speaker` | 标准 `audio/pcm-16k` AudioChunk 输入，单声道 S16LE/16kHz，可连接 TTS；在主机转双声道适配 rk809，保留系统音量。静音传输验证通过不等于音质验收 |
 
-原生 arm 与旧 SDK 模式不同：SDK 模式仍提供 `move_pos(left_positions,right_positions)`；原生模式保留原厂 Motion 规划和控制器，不猜测关节命令话题。末端夹爪缺少可核实控制协议，未伪造手部卡。
+原生 arm 与旧 SDK 模式不同：SDK 模式仍提供 `move_pos(left_positions,right_positions)`；原生模式保留原厂 Motion 规划和控制器，不猜测关节命令话题。本机末端夹爪为机械结构，不需要控制卡。灯控暂不作为接入目标。
 
 ## 源数据与前端格式
 
@@ -117,3 +117,14 @@ PyYAML 用于配置、Pillow 用于 JPEG；原生模式新增固定版本 grpcio
 主机缓冲最多1秒，超出丢弃旧帧并统计 dropped；停止消费2秒会结束采集并恢复通路。断线不自动重开麦克风，需重新start。tinycap通过FIFO实时输出，末尾WAV头不作为PCM发布，不落盘录音。时间标记是Jetson读取完成时间，未宣称硬件采集时钟同步。
 
 已实测主机20帧/64000字节非零PCM，以及ROS输出、停止和通路恢复。该结果证明采集链路，不代表远场收音、回声消除、说话识别率或ASR端到端验收；info提供peak/RMS供现场排查。
+
+
+### joints 双输出与代码范围
+
+`/<ns>/state/joint_state` 是 `data/json`，包含 JointState 的 header/name/position/velocity/effort、源时间与单位；未测速度或力矩保留null。`/<ns>/state/joints` 是 `sensor/skeleton`，使用同一次测量的name/q。两个端口固定声明，不在启动后切换格式。模型缺失或名称不匹配时仅抑制骨架输出，原始反馈继续可用；不使用默认人形几何冒充Y1。升降实际值单位m，旋转关节为rad。
+
+已同步修正框架skeleton渲染器对prismatic/continuous关节的处理；旧版Core只显示旋转关节，需要更新对应前端才能看到真实升降平移。打包URDF为原厂资产，尚未独立验证所有几何标定，来源见resource/README.md。
+
+运行时模型SSH读取、主机model RPC、无用的Android info RPC及反复模型获取已删除。原生主路径仍需要独立机器人DDS reader、ROS转发、固件gRPC适配、工作流终态与音频桥；这些分别处理不同协议或生命周期。`deploy/worker`、旧ArmPlugin等是可选SDK兼容代码，默认不接硬件，不把它们视为原生模式必需。当前保留该兼容路径及其回归，未做删除兼容能力的全量重写。
+
+arm当前仍是Motion预置工作流。板上找到了`MetaMove/follow_joint_space_trajectory`配置、`ArmTask(task_name,yaml_args)`和`/mc/manipulation`接口，以及只交付.so/示例程序的motion SDK；这些不足以证明任意角度控制的实时入参、取消与反馈流程已验证。没有执行原厂运动示例程序，也没有把向未知raw话题发送角度当作arm_control完成。

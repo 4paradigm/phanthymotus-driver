@@ -17,13 +17,12 @@ from device import (_JsonSensorPlugin, LocoPlugin, WorkerError, _finite_number,
 class ModelPlugin:
     PREFIX = "model"
 
-    def __init__(self, config, worker=None):
-        self.worker = worker
-        self._next_model_retry = 0.0
-        self.model_metadata = {}
-        self.path = (os.environ.get("CRUZR_Y1_URDF_PATH") or config.get("urdf_path", ""))
+    def __init__(self, config):
+        self.path = (os.environ.get("CRUZR_Y1_URDF_PATH") or config.get("urdf_path")
+                     or str(Path(__file__).with_name("resource") / "cruzr_y1.urdf"))
         self.urdf = None
         self.joint_names = set()
+        self.joint_types = {}
         self.error = "official_urdf_not_supplied; configure plugins.model.urdf_path"
         if self.path:
             try:
@@ -34,24 +33,10 @@ class ModelPlugin:
                 self.joint_names = {j.attrib["name"] for j in robot.findall("joint")}
                 if not self.joint_names:
                     raise ValueError("URDF has no joints")
+                self.joint_types = {j.attrib["name"]: j.attrib.get("type", "unknown") for j in robot.findall("joint")}
                 self.urdf, self.error = source, ""
             except (OSError, ValueError, ET.ParseError) as exc:
                 self.error = str(exc)
-
-    def ensure(self):
-        if self.urdf is not None or self.worker is None or time.monotonic() < self._next_model_retry:
-            return
-        self._next_model_retry = time.monotonic()+10
-        try:
-            raw = self.worker.call('model.latest')
-            robot = ET.fromstring(raw['urdf'])
-            names = {joint.attrib['name'] for joint in robot.findall('joint')}
-            if robot.tag != 'robot' or not names:
-                raise ValueError('factory_urdf_invalid')
-            self.urdf, self.joint_names, self.error = raw['urdf'], names, ''
-            self.model_metadata = {k:v for k,v in raw.items() if k != 'urdf'}
-        except Exception as exc:
-            self.error = str(exc)
 
     def get_tool(self):
         return tool("model", "resource", "Cruzr Y1 实际 URDF 模型；由部署配置提供，不使用其他机器人的模型。")
@@ -64,14 +49,12 @@ class ModelPlugin:
 
     def dispatch(self, action, args):
         if action == "start":
-            self.ensure()
             return {"state": "ready"}
         if action == "stop":
             return {"state": "idle"}
-        self.ensure()
         if self.urdf is None:
             return {"state": "unavailable", "available": False, "error": self.error}
-        return {"urdf": self.urdf, **self.model_metadata}
+        return {"urdf": self.urdf}
 
 
 class LocoStatePlugin(_JsonSensorPlugin):

@@ -8,7 +8,6 @@ import base64
 import json
 import os
 import re
-from pathlib import Path
 import subprocess
 import threading
 import queue
@@ -37,7 +36,6 @@ class PcmPlayback:
     def __init__(self):
         self.lock = threading.RLock()
         self.session = None
-        self.stopped_session = None
         self.process = self.thread = None
         self.event = threading.Event()
         self.buffer = queue.Queue(maxsize=30)  # three seconds at 100ms/chunk
@@ -65,7 +63,6 @@ class PcmPlayback:
         if thread and thread.is_alive():
             raise RuntimeError('speaker_writer_stop_not_confirmed')
         if process and process.stdin: process.stdin.close()
-        self.stopped_session = self.session
         self.session = self.process = self.thread = None
         self.buffer = queue.Queue(maxsize=30)
         return {'state': 'idle'}
@@ -173,7 +170,7 @@ class PcmCapture:
 
     def __init__(self):
         self.lock = threading.RLock()
-        self.session = self.stopped_session = None
+        self.session = None
         self.process = self.thread = None
         self.event = threading.Event()
         self.buffer = queue.Queue(maxsize=10)
@@ -209,7 +206,6 @@ class PcmCapture:
             self.thread.join(timeout=7)
             if self.thread.is_alive(): raise RuntimeError('microphone_stop_unconfirmed')
         if self.process and self.process.stdout: self.process.stdout.close()
-        self.stopped_session = self.session
         self.session = self.thread = self.process = None
         self.buffer = queue.Queue(maxsize=10)
         return {'state': 'idle'}
@@ -308,22 +304,6 @@ MIC = PcmCapture()
 
 
 def dispatch(method, args):
-    if method == 'robot.model':
-        result = subprocess.run(['ssh', '-i', str(Path.home()/'.ssh/3rbadm_id'), '-o', 'BatchMode=yes',
-                                 '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=5',
-                                 '3rbadm@192.168.1.112',
-                                 'sudo -n docker exec walker-motion.hw-1 cat /opt/walker/avatar_description/share/avatar_description/urdf/avatar_v1/avatar_v1.urdf'],
-                                capture_output=True, timeout=10, check=True)
-        if len(result.stdout) > 1024*1024:
-            raise ValueError('model_too_large')
-        return {'urdf': result.stdout.decode(), 'source': 'active_factory_avatar_v1_description',
-                'meshes_available': False}
-    if method == 'android.info':
-        return {'model': adb('shell', 'getprop', 'ro.product.model'),
-                'android': adb('shell', 'getprop', 'ro.build.version.release'),
-                'brightness': adb('shell', 'settings', 'get', 'system', 'screen_brightness'),
-                'audio_devices': adb('shell', 'cat', '/proc/asound/pcm'),
-                'volume_control': {'available': False, 'reason': 'tablet_media_session_volume_command_not_confirmed'}}
     if method.startswith('mic.'):
         return MIC.call(method.removeprefix('mic.'), args)
     if method.startswith('speaker.'):

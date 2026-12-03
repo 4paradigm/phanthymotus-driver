@@ -64,7 +64,7 @@ class AdapterTests(unittest.TestCase):
         self.assertIsNotNone(card._read())
 
     def test_model_lifecycle_is_separate_from_resource_fetch(self):
-        model = ModelPlugin({})
+        model = ModelPlugin({"urdf_path": "/nonexistent/test-y1.urdf"})
         for urdf in (None, '<robot name="test"/>'):
             model.urdf = urdf
             self.assertEqual({"state": "ready"}, model.dispatch("start", {}))
@@ -107,7 +107,7 @@ class AdapterTests(unittest.TestCase):
         self.assertIs(card._read()["estop"], True)
 
     def test_model_missing_is_explicit_not_fake_geometry(self):
-        model = ModelPlugin({})
+        model = ModelPlugin({"urdf_path": "/nonexistent/test-y1.urdf"})
         self.assertFalse(model.dispatch("model", {})["available"])
         card = JointsSensorPlugin({}, "test", MappingWorker({}), None, model)
         self.assertEqual("data/json", card.get_tool()["topic_out"][0]["format"])
@@ -120,13 +120,13 @@ class AdapterTests(unittest.TestCase):
             model = ModelPlugin({"urdf_path": str(path)})
             worker = MappingWorker({"joints.latest": {"states": [{"joint_id": "joint", "position": .4, "velocity": None}]}})
             card = JointsSensorPlugin({}, "test", worker, None, model)
-            self.assertEqual("sensor/skeleton", card.get_tool()["topic_out"][0]["format"])
+            self.assertEqual(["data/json", "sensor/skeleton"], [p["format"] for p in card.get_tool()["topic_out"]])
             joint = card._read()["joints"][0]
             self.assertEqual(.4, joint["q"])
             self.assertNotIn("dq", joint)
             worker.replies["joints.latest"]["states"][0]["joint_id"] = "wrong"
-            with self.assertRaisesRegex(ValueError, "mismatch"):
-                card._read()
+            self.assertEqual("wrong", card._read()["joint_state"]["name"][0])
+            self.assertIn("mismatch", card._state()["degraded"])
 
     def test_camera_stop_only_releases_its_own_stream(self):
         worker = MappingWorker({})
@@ -611,3 +611,41 @@ class CameraStreamOwnershipTests(unittest.IsolatedAsyncioTestCase):
         await backend.dispatch(calls[0][0], calls[0][1])
         self.assertEqual({'a-depth'}, backend._camera_streams['head'])
         self.assertTrue(backend._camera_open['head'])
+
+class JointsDualOutputTests(unittest.TestCase):
+    def test_bundled_model_matches_real_joint_names_without_network(self):
+        model = ModelPlugin({})
+        self.assertIsNotNone(model.urdf)
+        self.assertEqual('prismatic', model.joint_types['prismatic_joint'])
+        self.assertEqual(19, len(model.joint_names))
+        self.assertIn('L_wrist_roll_joint', model.joint_names)
+        self.assertTrue(Path(model.path).is_file())
+
+    def test_dual_ports_share_measurement_time_and_raw_survives_bad_model(self):
+        import json
+        import sys
+        from unittest.mock import Mock
+        worker = MappingWorker({'joints.latest': {'header': {'stamp': {'sec': 1, 'nanosec': 7}},
+            'states': [{'joint_id': 'L_elbow_roll_joint', 'position': .4, 'velocity': .2},
+                       {'joint_id': 'prismatic_joint', 'position': .38}]}})
+        model = ModelPlugin({})
+        card = JointsSensorPlugin({}, 'test', worker, None, model)
+        card._skeleton_publisher = Mock()
+        payload = card._read()
+        with patch.dict(sys.modules, {'std_msgs.msg': Obj(String=lambda: Obj(data=''))}):
+            raw = json.loads(card._make_message(payload).data)
+            skeleton = json.loads(card._skeleton_publisher.publish.call_args.args[0].data)
+        self.assertEqual(['data/json','sensor/skeleton'], [p['format'] for p in card.get_tool()['topic_out']])
+        self.assertEqual(raw['timestamp_ms'], skeleton['timestamp_ms'])
+        self.assertEqual([.4,.38], raw['position'])
+        self.assertEqual([.2,None], raw['velocity'])
+        self.assertEqual(.38, skeleton['joints'][1]['q'])
+        model.joint_names = {'wrong_model'}
+        card._skeleton_publisher.reset_mock()
+        payload = card._read()  # duplicate real source sample is intentionally suppressed
+        worker.replies['joints.latest']['header']['stamp']['nanosec'] = 8
+        payload = card._read()
+        with patch.dict(sys.modules, {'std_msgs.msg': Obj(String=lambda: Obj(data=''))}):
+            raw = json.loads(card._make_message(payload).data)
+        card._skeleton_publisher.publish.assert_not_called()
+        self.assertEqual([.4,.38], raw['position'])

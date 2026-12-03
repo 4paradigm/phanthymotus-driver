@@ -23,6 +23,7 @@ ENV RCUTILS_COLORIZED_OUTPUT=0
 COPY dds-local.xml /opt/phanthy-motus/dds-local.xml
 COPY deploy/ /deploy/
 COPY protocol/ /work/protocol/
+COPY resource/cruzr_y1.urdf /work/resource/cruzr_y1.urdf
 COPY common/logsafe.py /deploy/worker/common/logsafe.py
 
 EXPOSE 15751
