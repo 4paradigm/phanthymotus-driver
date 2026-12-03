@@ -46,6 +46,7 @@ COPY main.py        /work/main.py
 COPY device.py      /work/device.py
 COPY estop.py       /work/estop.py
 COPY battery_status.py /work/battery_status.py
+COPY adam_speaker.py /work/adam_speaker.py
 COPY grpc_client.py /work/grpc_client.py
 COPY config.yaml    /work/config.yaml
 COPY deploy/        /deploy/
