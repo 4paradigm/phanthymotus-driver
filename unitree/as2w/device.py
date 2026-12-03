@@ -408,9 +408,12 @@ class _StateNode:
 
     def _on_bms(self, bms):
         battery = dict(soc=bms.soc, current_ma=_number(bms.current), cycle=bms.cycle,
-                       **self._flat("temperature", bms.temperature), timestamp_ms=int(time.time() * 1000))
+                       **self._flat("temperature", bms.temperature))
+        if getattr(self, "_latest_lock", None) is None:
+            return self._publish(self.battery, battery)
         with self._latest_lock:
             now = time.monotonic()
+            battery["timestamp_ms"] = int(time.time() * 1000)
             energy_wh = self._latest_bms["discharged_energy_wh"] if self._latest_bms else 0.0
             try:
                 battery.update(self._battery_power(bms, now, energy_wh))
