@@ -4,7 +4,7 @@ import multiprocessing
 import time
 from threading import Lock
 
-from common.vendor_runtime import action_schema, after_mcp_response, tool
+from common.vendor_runtime import action_schema, tool
 
 MIN_YAW_DEG_S = math.degrees(0.2)
 MAX_YAW_DEG_S = math.degrees(1.0)
@@ -63,7 +63,6 @@ class LocoCard:
         for field, label, limit, minimum in TARGETS.values():
             schema["properties"][field] = {"type": "number", "description": f"{label}，绝对值至少 {minimum:g}",
                                            "minimum": -limit, "maximum": limit}
-        schema["x-completion"] = {"actions": ["move", *TARGETS], "timeout": 75}
         return tool(self.PREFIX, "actuator", "Q1 定时移动、前后定距和原地定角：稳定站立时自动准备行走模式，折叠或未就绪时返回原因。", schema)
 
     def start(self):
@@ -74,10 +73,6 @@ class LocoCard:
         with self.lock:
             self.commands.close()
             self.robot_end.close()
-
-    def acknowledge(self, action_id):
-        with self.lock:
-            self.commands.send((0, 0, "response_sent", action_id))
 
     def dispatch(self, action, args):
         if action in (self.PREFIX, "status"):
@@ -99,11 +94,7 @@ class LocoCard:
                 while self.commands.poll(max(0, deadline - time.monotonic())):
                     request_id, result = self.commands.recv()
                     if request_id == self.request_id:
-                        break
-                else:
-                    return {"error": "等待 Q1 运控进程超时，请查看 info"}
+                        return result
             except (EOFError, OSError):
                 return {"error": "Q1 运控进程已断开"}
-        if "action_id" in result:
-            after_mcp_response(lambda: self.acknowledge(result["action_id"]))
-        return result
+            return {"error": "等待 Q1 运控进程超时，请查看 info"}

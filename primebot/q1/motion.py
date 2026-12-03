@@ -1,13 +1,7 @@
 """Q1 SDK walking mode and velocity commands, on the vendor DDS participant."""
-import json
 import math
-import os
-import ssl
-import sys
 import time
-import urllib.request
 from threading import Event, Lock, Thread
-from uuid import uuid4
 
 from relative_motion import RelativeMotion
 
@@ -21,21 +15,6 @@ WALK = "BIPED_WALK_RUN"
 STANDING_MODES = {"BIPED_STAND_DEFAULT", "BIPED_WHOLE_BODY_CTRL", "BIPED_CUSTOM_UPPER",
                   "BIPED_WALK_RUN_DEFAULT", "BIPED_BLIND_TERRAIN", "BIPED_RUN"}
 ZERO = (0.0, 0.0, 0.0)
-
-
-def notify_completion(action_id, status, result):
-    endpoint = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
-    payload = {"action_id": action_id, "tool": "loco", "ts": time.time(),
-               "status": status, "result": result}
-    req = urllib.request.Request(endpoint + "/api/acp/complete", data=json.dumps(payload).encode(),
-                                 headers={"Content-Type": "application/json"})
-    # Same-host Core uses a self-signed certificate on its HTTPS listener.
-    context = ssl._create_unverified_context() if endpoint.startswith("https://") else None
-    try:
-        with urllib.request.urlopen(req, timeout=3, context=context):
-            pass
-    except OSError as exc:
-        print(f"[loco] ACP {action_id}: {exc}", file=sys.stderr, flush=True)
 
 
 class MotionCancelled(Exception):
@@ -54,7 +33,6 @@ class MotionController:
         self.lock = Lock()
         self.cancel = Event()
         self.worker = None
-        self.pending_reply = None
         self.enabled = True
         self.cleanup_source = True
         self.state = {"state": "idle", "busy": False}
@@ -97,12 +75,12 @@ class MotionController:
                 self.enabled = False
                 if self.state["busy"]:
                     self.cancel.set()
-                    self.state = {"state": "stopping", "busy": True}
+                    self.state = {**self.state, "state": "stopping"}
                 return {"state": "idle"}
             if action == "stop_move":
                 if self.state["state"] in ("preparing", "publishing"):
                     self.cancel.set()
-                    self.state = {"state": "stopping", "busy": True}
+                    self.state = {**self.state, "state": "stopping"}
                 return dict(self.state)
             if not self.enabled:
                 return {"error": "移动卡已停用", "state": "idle"}
@@ -114,35 +92,18 @@ class MotionController:
                 self.state = {"state": "failed", "busy": False, "message": str(exc)}
                 return {"error": str(exc), **self.state}
             self.cancel.clear()
-            self.state = {"state": "preparing", "busy": True}
-            action_id = f"q1_{action}_{uuid4().hex}"
-            published = Event()
-            self.pending_reply = (action_id, published)
-            self.worker = Thread(target=self.run, args=(action_id, action, args, published), daemon=True)
+            self.state = {"state": "preparing", "busy": True, "action": action}
+            self.worker = Thread(target=self.run, args=(action, args), daemon=True)
             try:
                 self.worker.start()
             except RuntimeError as exc:
                 self.worker = None
                 self.state = {"state": "failed", "busy": False, "message": str(exc)}
                 return {"error": str(exc), **self.state}
-            return {**self.state, "action_id": action_id}
+            return {**self.state, "accepted": True}
 
-    def response_sent(self, action_id):
-        with self.lock:
-            if self.pending_reply and self.pending_reply[0] == action_id:
-                self.pending_reply[1].set()
-
-    def run(self, action_id, action, args, published):
-        if not published.wait(5):
-            with self.lock:
-                self.pending_reply = None
-                self.state = {"state": "failed", "busy": False, "message": "移动请求未确认送达"}
-            return
-        # Give Core time to register the action ID from the flushed HTTP response.
-        time.sleep(0.1)
+    def run(self, action, args):
         try:
-            if self.cancel.is_set():
-                raise MotionCancelled()
             result = self.move(action, args) or {}
             outcome = {"state": "failed" if result.get("message") else "completed", "busy": False, **result}
         except MotionCancelled:
@@ -152,10 +113,7 @@ class MotionController:
         with self.lock:
             if self.cancel.is_set() and outcome["state"] != "failed":
                 outcome["state"] = "stopped"
-            self.state = outcome
-            self.pending_reply = None
-        status = {"stopped": "cancelled", "failed": "error"}.get(outcome["state"], "completed")
-        notify_completion(action_id, status, {"action": action, **outcome})
+            self.state = {**self.state, **outcome, "action": action}
 
     def call(self, client, request):
         if not client.wait_for_service(timeout_sec=1):
@@ -253,7 +211,7 @@ class MotionController:
                     if self.cancel.is_set():
                         break
                     self.publish(velocity)
-                    self.state = {"state": "publishing", "busy": True}
+                    self.state = {"state": "publishing", "busy": True, "action": action}
                 self.cancel.wait(min(0.02, max(0, deadline - time.monotonic())))
         finally:
             try:

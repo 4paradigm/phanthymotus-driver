@@ -1,15 +1,10 @@
 """Exercise the production card bundle against Q1 SDK services on isolated domains."""
-import json
 import math
-import os
-import queue
 import sys
 import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from unittest.mock import patch
 
 from aimdk_msgs.msg import Bms, CommonState, McActionStatus, McCommonState, McFormState, McInputAction, McLocomotionVelocity
 from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcInputSource
@@ -25,24 +20,6 @@ from loco import move_parameters
 
 class LocoTest(unittest.TestCase):
     def setUp(self):
-        self.callbacks = queue.Queue()
-        callbacks = self.callbacks
-
-        class Core(BaseHTTPRequestHandler):
-            def do_POST(self):
-                data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                callbacks.put((self.path, data))
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(b'{"ok":true}')
-
-        core = HTTPServer(("127.0.0.1", 0), Core)
-        threading.Thread(target=core.serve_forever, daemon=True).start()
-        self.addCleanup(core.server_close)
-        self.addCleanup(core.shutdown)
-        core_env = patch.dict(os.environ, AGENT_CORE_URL=f"http://127.0.0.1:{core.server_port}")
-        core_env.start()
-        self.addCleanup(core_env.stop)
         ros = DualDomainROS2(87, 88)
         self.robot = Node("simulated_q1", context=ros.ctx_robot)
         ros.executor_robot.add_node(self.robot)
@@ -116,47 +93,43 @@ class LocoTest(unittest.TestCase):
         while not condition():
             if time.monotonic() >= deadline:
                 self.fail("Timed out waiting for simulator or motion worker")
-            time.sleep(0.02)
+            time.sleep(0.06)
 
     def call(self, action, **args):
         return self.bundle.dispatch("loco", {"action": action, **args})
 
     def finish(self, state):
-        self.wait(lambda: not self.call("info")["busy"])
-        result = self.call("info")
+        self.wait(lambda: not self.call("status").get("busy", True))
+        result = self.call("status")
         self.assertEqual(result["state"], state, result)
 
-    def expect_callback(self, reply, status, state):
-        path, data = self.callbacks.get(timeout=8)
-        self.assertEqual(path, "/api/acp/complete")
-        self.assertEqual((data["action_id"], data["tool"], data["status"]),
-                         (reply["action_id"], "loco", status))
-        self.assertEqual(data["result"]["state"], state)
-        self.assertIsInstance(data["ts"], (int, float))
-        return data["result"]
+        return result
+
+    def expect_status(self, reply, state):
+        self.assertTrue(reply["accepted"], reply)
+        self.assertTrue(reply["busy"])
+        self.assertNotIn("action_id", reply)
+        return self.finish(state)
 
     def test_completion_and_lifecycle(self):
         schema = next(tool["inputSchema"] for tool in self.bundle.get_all_tools() if tool["name"] == "loco")
-        self.assertEqual(set(schema["x-completion"]["actions"]), {"move", "move_distance", "rotate"})
-        self.assertGreater(schema["x-completion"]["timeout"], 30)
+        self.assertNotIn("x-completion", schema)
         self.assertEqual(self.call("start"), {"state": "ready"})
 
         self.refuse = True
         failed = self.call("move", vx=.25)
-        self.assertIn("message", self.expect_callback(failed, "error", "failed"))
+        self.assertIn("message", self.expect_status(failed, "failed"))
         self.refuse = False
         moved = self.call("move", vx=.25, duration=.15)
-        self.expect_callback(moved, "completed", "completed")
+        self.expect_status(moved, "completed")
         stopping = self.call("move", vx=.25, duration=5)
         self.wait(lambda: self.call("info")["state"] == "publishing")
-        self.assertNotIn("action_id", self.call("move", vx=.25))
+        self.assertIn("error", self.call("move", vx=.25))
         self.assertEqual(self.call("stop"), {"state": "idle"})
-        self.expect_callback(stopping, "cancelled", "stopped")
-        self.assertNotIn("action_id", self.call("move", vx=.25))
+        self.expect_status(stopping, "stopped")
+        self.assertIn("error", self.call("move", vx=.25))
         self.assertEqual(self.sources[-1][0], McInputAction.INPUTACTION_DELETE)
         self.assertEqual(self.call("start"), {"state": "ready"})
-        self.assertEqual(len({r["action_id"] for r in (failed, moved, stopping)}), 3)
-        self.assertTrue(self.callbacks.empty())
 
     def test_folded_or_unready_move_is_rejected_inline(self):
         for mode in ("STORE_DEFAULT", "BIPED_GROUND_POSE", "STAND_UP", "LYING_DEFAULT", "DAMPING_DEFAULT"):
@@ -177,20 +150,19 @@ class LocoTest(unittest.TestCase):
         time.sleep(.65)
         self.assertIn("新鲜", self.call("move", vx=.25)["error"])
         self.assertEqual((self.mode_requests, self.sources, self.frames), ([], [], []))
-        self.assertTrue(self.callbacks.empty())
 
     def test_stop_while_switching_never_publishes_velocity(self):
         self.delay_switch = True
         move = self.call("move", vyaw=30)
         self.wait(lambda: self.mode_requests == ["BIPED_WALK_RUN"])
         self.assertEqual(self.call("stop_move")["state"], "stopping")
-        self.expect_callback(move, "cancelled", "stopped")
+        self.expect_status(move, "stopped")
         self.assertEqual((self.sources, self.frames), ([], []))
 
     def test_rpc_mode_conflict_prevents_switch(self):
         self.rpc_mode = "STORE_DEFAULT"
         move = self.call("move", vx=.25)
-        self.expect_callback(move, "error", "failed")
+        self.expect_status(move, "failed")
         self.assertEqual((self.mode_requests, self.sources, self.frames), ([], [], []))
 
     def simulate_odometry(self):
@@ -223,40 +195,6 @@ class LocoTest(unittest.TestCase):
 
         return self.robot.create_timer(.02, step)
 
-    def test_fast_failure_waits_for_acceptance_response(self):
-        import urllib.request
-        from concurrent.futures import ThreadPoolExecutor
-        from common.vendor_runtime import make_handler
-
-        writing, release = threading.Event(), threading.Event()
-        self.refuse = True
-
-        class SlowReply(make_handler(lambda: self.bundle, "test-q1", "test-q1")):
-            def send_json(handler, status, payload):
-                writing.set()
-                release.wait(3)
-                super().send_json(status, payload)
-
-        server = HTTPServer(("127.0.0.1", 0), SlowReply)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        request = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/mcp",
-            data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                             "params": {"name": "loco", "arguments": {"action": "move", "vx": .25}}}).encode())
-        with ThreadPoolExecutor(1) as pool:
-            response = pool.submit(urllib.request.urlopen, request, timeout=6)
-            try:
-                self.assertTrue(writing.wait(3))
-                with self.assertRaises(queue.Empty):
-                    self.callbacks.get(timeout=.25)
-                self.assertFalse(self.sources)
-            finally:
-                release.set()
-            with response.result() as stream:
-                reply = json.loads(json.load(stream)["result"]["content"][0]["text"])
-        self.expect_callback(reply, "error", "failed")
-
     def test_relative_motion(self):
         self.simulate_odometry()
         self.wait(lambda: self.bundle.dispatch("loco_state", {"action": "info"})["source_state"] == "live")
@@ -267,7 +205,7 @@ class LocoTest(unittest.TestCase):
                 ("angle_deg", 15, "rotate", "odom_turn_deg"),
                 ("angle_deg", -15, "rotate", "odom_turn_deg")):
             reply = self.call(action, **{field: target})
-            result = self.expect_callback(reply, "completed", "completed")
+            result = self.expect_status(reply, "completed")
             self.assertAlmostEqual(result[measured], target, delta=3 if action == "rotate" else .035)
             self.assertAlmostEqual(result["imu_turn_deg"], result["odom_turn_deg"], delta=2)
             self.wait(lambda: self.frames[-1][1:] == (0., 0., 0.))
@@ -275,11 +213,11 @@ class LocoTest(unittest.TestCase):
         reply = self.call("move_distance", distance_m=1.)
         self.wait(lambda: self.call("info")["state"] == "publishing")
         self.call("stop_move")
-        self.expect_callback(reply, "cancelled", "stopped")
+        self.expect_status(reply, "stopped")
         reply = self.call("move_distance", distance_m=1.)
         self.wait(lambda: self.call("info")["state"] == "publishing")
         self.publish_pose = False
-        self.assertIn("odom", self.expect_callback(reply, "error", "failed")["message"])
+        self.assertIn("odom", self.expect_status(reply, "failed")["message"])
         self.wait(lambda: self.frames[-1][1:] == (0., 0., 0.))
 
     def test_canvas_motion(self):

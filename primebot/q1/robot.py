@@ -67,9 +67,6 @@ def read_robot(domain, output, stopping, commands=None, loco_state_output=None):
                     request_id, expiry, action, args = commands.recv()
                 except EOFError:
                     break
-                if request_id == 0 and action == "response_sent":
-                    motion.response_sent(args)
-                    continue
                 if time.monotonic() > expiry:
                     reply = {"error": "移动卡请求已超时"}
                 else:

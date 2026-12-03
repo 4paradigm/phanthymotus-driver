@@ -60,6 +60,7 @@ class RelativeMotion:
         best = 0.0
         brake_time = quiet_pose = None
         owns_input = False
+        next_publish = started
         while not controller.cancel.is_set():
             now = time.monotonic()
             pose = self.current()
@@ -94,7 +95,7 @@ class RelativeMotion:
                 imu_delta = angle_delta(end_imu, initial_imu)
                 result["imu_turn_deg"] = turned + angle_delta(imu_delta, turned)
             if brake_time is None and remaining <= (1.5 if turning else 0.02):
-                brake_time = now
+                brake_time = next_publish = now
             velocity = ZERO
             if brake_time is not None:
                 if state.is_moving:
@@ -123,7 +124,10 @@ class RelativeMotion:
             with controller.lock:
                 if controller.cancel.is_set():
                     break
-                controller.publish(velocity)
-                controller.state = {"state": "publishing", "busy": True, **result}
+                # Refresh the setpoint at 10 Hz; issue the first braking zero immediately.
+                if now >= next_publish:
+                    controller.publish(velocity)
+                    next_publish = now + 0.1
+                controller.state = {"state": "publishing", "busy": True, "action": action, **result}
             controller.cancel.wait(0.02)
         return {}
