@@ -4,8 +4,8 @@ category: driver
 hardware_provider: primebot
 hardware_model: q1
 image_name: primebot-q1-vision-capture
-port: 15848
-mcp_url: "http://localhost:15848/mcp"
+port: 15798
+mcp_url: "http://localhost:15798/mcp"
 description: Capture JPEG photos and MP4 recordings from the Q1 head camera.
 build_context_extras:
   - ../../common

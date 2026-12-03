@@ -1,5 +1,5 @@
 name: Q1 Vision Capture
-mcp_port: 15848
+mcp_port: 15798
 ros_namespace: primebot_q1_vision_capture
 ros:
   robot_domain_id: 42

@@ -22,6 +22,72 @@ class VisionCaptureTests(unittest.TestCase):
         self.card.start()
         self.addCleanup(self.card.stop)
 
+    def test_capture_image_publishes_jpeg_and_metadata(self):
+        jpeg = b"jpeg fixture"
+
+        def capture(url, path):
+            self.assertEqual(url, self.card.rtsp_url)
+            self.assertNotEqual(path.parent, self.card.output_dir)
+            path.write_bytes(jpeg)
+
+        with patch.object(vision, "capture_image", side_effect=capture), patch.object(
+            vision, "media_timestamp", return_value="20261203_160000_000001"
+        ):
+            result = self.card.dispatch("capture_image", {"image_name": "arrival"})
+
+        filename = "arrival_20261203_160000_000001.jpg"
+        path = self.card.output_dir / filename
+        self.assertEqual(result, {
+            "state": "captured",
+            "filename": filename,
+            "path": str(path),
+            "channel_reply_path": str(self.card.channel_dir / filename),
+            "mime": "image/jpeg",
+            "size": len(jpeg),
+        })
+        self.assertEqual(path.read_bytes(), jpeg)
+        self.assertEqual(list(self.card.output_dir.iterdir()), [path])
+
+    def test_manual_recording_publishes_mp4_only_after_stop(self):
+        process = MagicMock()
+        mp4 = b"mp4 fixture"
+        temporary_paths = []
+
+        def start(url, path, duration):
+            self.assertEqual(url, self.card.rtsp_url)
+            self.assertIsNone(duration)
+            temporary_paths.append(path)
+            return process
+
+        def finish(active_process):
+            self.assertIs(active_process, process)
+            temporary_paths[0].write_bytes(mp4)
+
+        with patch.object(vision, "start_video_process", side_effect=start), patch.object(
+            vision, "stop_video_process", side_effect=finish
+        ), patch.object(vision, "media_timestamp", return_value="20261203_160000_000001"), patch.object(
+            vision, "notify_recording_complete"
+        ) as notify:
+            filename = "arrival_20261203_160000_000001.mp4"
+            path = self.card.output_dir / filename
+            self.assertEqual(self.card.dispatch("start_recording", {"video_name": "arrival"}), {
+                "state": "recording",
+                "filename": filename,
+            })
+            self.assertFalse(path.exists())
+            self.assertEqual(self.card.dispatch("stop_recording", {}), {
+                "state": "recorded",
+                "filename": filename,
+                "path": str(path),
+                "channel_reply_path": str(self.card.channel_dir / filename),
+                "mime": "video/mp4",
+                "size": len(mp4),
+            })
+            notify.assert_not_called()
+
+        self.assertEqual(path.read_bytes(), mp4)
+        self.assertEqual(list(self.card.output_dir.iterdir()), [path])
+
     def test_invalid_inputs_do_not_launch_ffmpeg(self):
         with patch.object(vision, "start_video_process") as start:
             for duration in (0, 61, True, "5", float("nan")):
