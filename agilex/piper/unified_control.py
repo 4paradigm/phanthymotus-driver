@@ -14,7 +14,7 @@ from agilex.piper.intent_control import CONTROL, IntentControlPlugin, public_err
 from agilex.piper.intent_motion import (DirectionUnavailable, checked_state, cartesian_start_check,
                                        end_pose, JOG_SPEED_PERCENT)
 from agilex.piper.intent_teaching import exit_teaching_and_hold
-from agilex.piper.monitor import _RosPublisher
+from agilex.piper.monitor import RosJsonPublisher
 from agilex.piper.path_capability import path_capability, adapter_serial
 from agilex.piper.completion import ActionCompletions, run_async
 from agilex.piper.user_motion import (vector, target_pose, joint_target, execute_target,
@@ -45,7 +45,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
         self.completions = ActionCompletions(self)
         self._gripper_stream_lock = Lock()
         self._gripper_stream = None
-        self._gripper_stream_generation = 0
+        self._gripper_stream_token = None
         self._gripper_stream_failed = False
 
     def run_async(self, name, action, args):
@@ -62,22 +62,28 @@ class UnifiedControlPlugin(IntentControlPlugin):
 
     def start(self, name=None):
         result = super().start(name)
+        if name is None:
+            self._ensure_gripper_stream(driver_start=True)
         if name == CONTROL:
-            return {**result, 'topic_out': self._gripper_topics()}
-        topics = self._gripper_topics() if name is None else []
-        if topics:
-            with self._gripper_stream_lock:
-                if self._gripper_stream is None:
-                    self._gripper_stream_generation += 1
-                    generation = self._gripper_stream_generation
-                    self._gripper_stream_failed = False
-                    namespace = self.topic.rsplit('/', 1)[0].strip('/')
-                    self._gripper_stream = _RosPublisher(self.ros2, f'{namespace}/gripper', topics, .1,
-                                                        lambda: self._publish_gripper(generation))
+            return {**result, 'topic_out': self._gripper_topics() if self._gripper_stream is not None else []}
         return result
+
+    def _ensure_gripper_stream(self, *, driver_start=False):
+        topics = self._gripper_topics()
+        with self._gripper_stream_lock:
+            if not topics or (not driver_start and self._gripper_stream_token is None):
+                return []
+            if self._gripper_stream is None:
+                token = self._gripper_stream_token = object()
+                namespace = self.topic.rsplit('/', 1)[0].strip('/')
+                self._gripper_stream = RosJsonPublisher(self.ros2, f'{namespace}/gripper', topics, .1,
+                                                        lambda: self._publish_gripper(token))
+                self._gripper_stream_failed = False
+            return topics
 
     def stop(self):
         with self._gripper_stream_lock:
+            self._gripper_stream_token = None
             stream, self._gripper_stream = self._gripper_stream, None
         try:
             if stream is not None:
@@ -86,9 +92,9 @@ class UnifiedControlPlugin(IntentControlPlugin):
             super().stop()
             self.completions.wait()
 
-    def _publish_gripper(self, generation):
+    def _publish_gripper(self, token):
         with self._gripper_stream_lock:
-            if self._gripper_stream is None or generation != self._gripper_stream_generation:
+            if self._gripper_stream is None or token is not self._gripper_stream_token:
                 return
             try:
                 sample = self._read_gripper_feedback()
@@ -285,7 +291,12 @@ class UnifiedControlPlugin(IntentControlPlugin):
             if action == 'read_feedback':
                 return self._read_gripper_feedback()
             if action == 'info':
-                return {**super().dispatch_sync(action, args), 'topic_out': self._gripper_topics()}
+                result = super().dispatch_sync(action, args)
+                try:
+                    result['topic_out'] = self._ensure_gripper_stream()
+                except Exception as exc:
+                    result.update(topic_out=[], stream_error=str(exc) or type(exc).__name__)
+                return result
         return super().dispatch_sync(action, args)
 
     def _read_gripper_feedback(self):

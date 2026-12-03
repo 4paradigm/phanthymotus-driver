@@ -343,7 +343,7 @@ class PiperRuntime:
             return result
         try:
             if self.driver is None or self.closed:
-                result["reasons"]["connection"] = "尚未连接或驱动已停止；监控不会另开 CAN"
+                result["reasons"]["connection"] = "驱动已停止" if self.closed else "尚未连接；监控不会另开 CAN"
                 return result
             try:
                 grip = self.driver.get_gripper()

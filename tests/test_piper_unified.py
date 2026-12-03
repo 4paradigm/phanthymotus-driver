@@ -123,7 +123,7 @@ class UnifiedTests(unittest.TestCase):
         self.runtime.motion_enabled = False
         self.runtime.ros2 = SimpleNamespace(ctx_core=object())
         topic = [{'topic': '/piper_arm1/piper/state/gripper', 'format': 'data/json'}]
-        with patch('agilex.piper.unified_control._RosPublisher') as publisher:
+        with patch('agilex.piper.unified_control.RosJsonPublisher') as publisher:
             self.runtime.start()
             tick = publisher.call_args.args[4]
             stream = publisher.return_value
@@ -155,6 +155,25 @@ class UnifiedTests(unittest.TestCase):
             tick()
             stream.publish.assert_not_called()
 
+    def test_info_recovers_gripper_stream_without_gating_control_lifecycle(self):
+        self.runtime.ros2 = SimpleNamespace(ctx_core=object())
+        with patch('agilex.piper.unified_control.RosJsonPublisher') as publisher:
+            publisher.side_effect = RuntimeError('DDS unavailable')
+            with self.assertRaisesRegex(RuntimeError, 'DDS unavailable'):
+                self.runtime.start()
+            self.assertEqual(self.call('start')['topic_out'], [])
+            self.assertEqual(self.call('read_feedback')['state'], 'ok')
+            info = self.call('info')
+            self.assertEqual((info['topic_out'], info['stream_error']), ([], 'DDS unavailable'))
+            publisher.side_effect = None
+            topic = [{'topic': '/piper_arm1/piper/state/gripper', 'format': 'data/json'}]
+            self.assertEqual(self.call('info')['topic_out'], topic)
+            publisher.call_args.args[4]()
+            publisher.return_value.publish.assert_called_once()
+            self.runtime.stop()
+            self.assertEqual(self.call('info')['topic_out'], [])
+            self.assertEqual(publisher.call_count, 3)
+
     def test_read_feedback_reports_missing_or_stale_samples(self):
         self.sdk.frozen = True
         self.assertIn('stale', self.call('read_feedback')['reason'])
@@ -162,7 +181,9 @@ class UnifiedTests(unittest.TestCase):
             self.assertEqual(self.call('read_feedback')['state'], 'unavailable')
         self.runtime.disconnect()
         with patch.object(self.runtime, 'connected', side_effect=AssertionError('reconnect')):
-            self.assertIsNone(self.call('read_feedback')['gripper'])
+            result = self.call('read_feedback')
+            self.assertIsNone(result['gripper'])
+            self.assertIn('CAN connection', result['reason'])
 
     def test_start_status_and_default_selection_are_passive(self):
         self.call('start')

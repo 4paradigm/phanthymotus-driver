@@ -65,7 +65,9 @@ Open **View data stream** on **Arm control** to watch the read-only gripper
 feedback at 10 Hz on `/{namespace}/piper/state/gripper` (`data/json`).
 The stream shares the same feedback as **Read feedback** and reports
 `unavailable` with a reason when data is missing or stale.
-It is available while the driver runs, including when motion is disabled.
+It starts with the driver when Core DDS is configured, including when motion is disabled.
+If publisher setup fails, `info` retries it and returns an empty `topic_out` and
+`stream_error` if it still fails. Single-sample reads remain available.
 The canvas button requires an Agent Core version that shows streams on actuator cards.
 
 Joints publishes the official PiPER chain at 10 Hz, with measured radians and
