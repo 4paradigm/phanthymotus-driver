@@ -215,7 +215,7 @@ class LocoTest(unittest.TestCase):
         self.call("stop_move")
         self.expect_status(reply, "stopped")
         reply = self.call("move_distance", distance_m=1.)
-        self.wait(lambda: self.call("info")["state"] == "publishing")
+        self.wait(lambda: self.call("status").get("odom_forward_m", 0) > 0.04)
         self.publish_pose = False
         self.assertIn("odom", self.expect_status(reply, "failed")["message"])
         self.wait(lambda: self.frames[-1][1:] == (0., 0., 0.))

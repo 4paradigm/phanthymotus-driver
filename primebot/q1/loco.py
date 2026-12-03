@@ -63,7 +63,7 @@ class LocoCard:
         for field, label, limit, minimum in TARGETS.values():
             schema["properties"][field] = {"type": "number", "description": f"{label}，绝对值至少 {minimum:g}",
                                            "minimum": -limit, "maximum": limit}
-        return tool(self.PREFIX, "actuator", "Q1 定时移动、前后定距和原地定角：稳定站立时自动准备行走模式，折叠或未就绪时返回原因。", schema)
+        return tool(self.PREFIX, "actuator", "Q1 定时移动、前后定距和原地定角：稳定站立时自动准备行走模式，折叠或未就绪时返回原因。受理后查询 status，等 busy=false 且 state=completed 再继续工作流。", schema)
 
     def start(self):
         pass

@@ -73,7 +73,7 @@ class RelativeMotion:
                     or state.action_info.status.value != McActionStatus.RUNNING):
                 raise RuntimeError("行走模式或姿态已改变")
             if state.input_source.name == SOURCE:
-                owns_input = True
+                owns_input = owns_input or native[0] >= started
             elif brake_time is None and (owns_input or now - started > 1.0):
                 raise RuntimeError("移动卡未持有运控输入源")
             step_yaw = angle_delta(yaw, previous[4])
@@ -94,7 +94,10 @@ class RelativeMotion:
             if initial_imu is not None and end_imu is not None:
                 imu_delta = angle_delta(end_imu, initial_imu)
                 result["imu_turn_deg"] = turned + angle_delta(imu_delta, turned)
-            if brake_time is None and remaining <= (1.5 if turning else 0.02):
+            # Allow one odometry interval for the next sample and braking command.
+            step = abs(step_yaw) if turning else step_m
+            brake_distance = min(tolerance, (1.5 if turning else 0.02) + step)
+            if brake_time is None and remaining <= brake_distance:
                 brake_time = next_publish = now
             velocity = ZERO
             if brake_time is not None:
