@@ -85,9 +85,10 @@ class CoupledModel(HandKinematics):
                              (1 - math.cos(angle)) * cosine)
         return (frame @ self.tip_points[finger])[:3]
 
-    def pose_points(self, commands):
+    def pose_points(self, commands, finger=None):
         result = {}
-        for finger in FINGERS:
+        fingers = (finger,) if finger is not None else FINGERS
+        for finger in fingers:
             frame = np.eye(4)
             points = []
             for name, motor, origin, sine, cosine in self.chains[finger]:
@@ -117,7 +118,7 @@ class CoupledModel(HandKinematics):
             return v / n if n > 1e-9 else v
 
         def residual(values):
-            pts = self.pose_points(values)[finger]
+            pts = self.pose_points(values, finger)[finger]
             robot = []
             for i in range(3):
                 a = pts[indices[i]][[1, 2]].copy()
@@ -296,6 +297,8 @@ class ServoRetargeter:
         self.fist_assist = bool(config.get('fist_assist', True))
         self.vector_thumb = bool(config.get('vector_thumb', True))
         self.vector_fingers = bool(config.get('vector_fingers', True))
+        self.vector_iterations = int(finite_setting(
+            config, 'vector_iterations', 6, 1, 20))
         self.thumb_spread_gain = finite_setting(config, 'thumb_spread_gain', 1., 0., 2.)
         self.deadband = math.radians(finite_setting(
             config, 'angle_deadband_deg', 2., 0., 45.))
@@ -379,7 +382,7 @@ class ServoRetargeter:
                     if self.vector_thumb and visible(points, (1, 2, 3, 4)):
                         dirs = human_dirs((1, 2, 3, 4))
                         if all(np.linalg.norm(d) > .5 for d in dirs):
-                            target = model.solve_thumb(target, dirs, flip_y=True)
+                            target = model.solve_thumb(target, dirs, iterations=self.vector_iterations, flip_y=True)
                             observed.update((0, 5, 10, 15))
                     if self.vector_fingers:
                         for finger, base in zip(FINGERS[1:], (5, 9, 13, 17)):
@@ -393,7 +396,7 @@ class ServoRetargeter:
                             variables = (1 + offset, 6 + offset, 16 + offset)
                             target = model.solve_directions(
                                 target, finger, variables, (1, 2, 3, 4),
-                                dirs, flip_y=True)
+                                dirs, iterations=self.vector_iterations, flip_y=True)
                             observed.update(variables)
         # Without the per-finger vector path, keep the four fingers vertical.
         if not self.vector_fingers:

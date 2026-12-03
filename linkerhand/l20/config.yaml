@@ -139,6 +139,7 @@ plugins:
     vector_thumb: true
     # Somehand-style direction solve for each non-thumb finger as well.
     vector_fingers: true
+    vector_iterations: 6
     # 是哪只手就驱动哪只手；跨手回退关闭，避免右手演示误动左手。
     handedness_fallback: false
     # 单帧 CAN 位置反馈超时不结束会话；连续超过该次数才停止并卸力。
