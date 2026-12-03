@@ -54,6 +54,7 @@ import threading
 import time
 import urllib.request
 import zlib
+from contextlib import nullcontext
 
 import cv2
 import numpy as np
@@ -463,6 +464,10 @@ class UpperBodyMimicPlugin:
 
         # ── shared state between the two threads ────────────────────────────
         self._lock = threading.Lock()
+        # Serialises the final token check with the actual set_joint() call so
+        # a stop() cannot invalidate the token in between and still let one
+        # more 21-motor command escape (review High).
+        self._send_lock = threading.Lock()
         self._latest_targets = dict(spec.ZERO_TARGETS_DEG)
         self._latest_tracked = False
         self._latest_at = 0.0
@@ -802,6 +807,17 @@ class UpperBodyMimicPlugin:
         if error is not None:
             return {"state": "error", "error": error}
 
+        # A stop may already be in progress with a blocked `set_joint()`; its
+        # teardown holds the send lock. Do not block behind it — refuse this
+        # start immediately and let the caller retry once the run has settled.
+        send_lock = getattr(self, "_send_lock", None)
+        if (self._stop_event.is_set()
+                and getattr(self, "_control_worker", None) is not None) \
+                or (send_lock is not None and send_lock.locked()):
+            return {"state": "error",
+                    "error": ("a stop or motor write is still in progress; "
+                              "retry start after the current run has released "
+                              "the motors")}
         # A previous run may still be unwinding a blocked `set_joint()`. That
         # teardown returns False and deliberately keeps ownership; starting a
         # fresh worker here would let two controllers write the robot at once.
@@ -1081,6 +1097,23 @@ class UpperBodyMimicPlugin:
             cmd.motor_id = command["motor_id"]
             payload.append(cmd)
         self._low_ctrl.set_joint(payload)
+
+    def _send_if_current(self, token, commands: list) -> bool:
+        """Send one tick only if this run still owns the motors, atomically.
+
+        The token check and `set_joint()` share `_send_lock` with `_teardown()`.
+        Without it, a stop between the check and the call could revoke the
+        token yet still let one more whole-body command reach the robot after
+        the operator asked it to stop.
+        """
+        # A few tests build a state-only plugin without the full constructor;
+        # those have no motors to fence, so a null context keeps them working.
+        lock = getattr(self, "_send_lock", None)
+        with lock if lock is not None else nullcontext():
+            if self._stop_event.is_set() or token is not self._run_token:
+                return False
+            self._send(commands)
+            return True
 
     # ── perception loop (produces angles, no topic publish) ──────────────────
 
@@ -1502,9 +1535,10 @@ class UpperBodyMimicPlugin:
                     arm_kp=self._arm_kp, arm_kd=self._arm_kd,
                 )
                 # Fence immediately before the only call that moves the robot.
-                if self._stop_event.is_set() or token is not self._run_token:
+                # The check and the send are one atomic section against
+                # teardown, so a stop cannot slip in between them.
+                if not self._send_if_current(token, commands):
                     break
-                self._send(commands)
             except Exception as exc:  # noqa: BLE001 - stop rather than keep writing
                 self._last_error = f"{type(exc).__name__}: {exc}"
                 self._status = "error"
@@ -1530,16 +1564,23 @@ class UpperBodyMimicPlugin:
         out, and the caller must not be told "idle" while that call may still
         return and write: that is why the result is reported instead of assumed.
         """
-        self._run_token = None
-        self._stop_event.set()
+        # Revoke the token under the send lock: a tick already inside the
+        # final-check/set_joint section finishes first, and no tick can enter
+        # it after the token is cleared. This closes the check-act window
+        # where a stop could otherwise let one more command out.
+        lock = getattr(self, "_send_lock", None)
+        with lock if lock is not None else nullcontext():
+            self._run_token = None
+            self._stop_event.set()
         workers = [w for w in (getattr(self, "_control_worker", None),
                                getattr(self, "_perception_worker", None))
                    if w is not None]
         stopped = True
         for worker in workers:
             if worker.is_alive():
-                # Perception may be inside a multi-second YOLO predict(); give it
-                # longer than the control loop, but both are fenced on the token.
+                # Perception may be inside a multi-second YOLO predict(); give
+                # it longer than the control loop, but both are fenced on the
+                # token.
                 worker.join(timeout=3.0)
                 stopped = stopped and not worker.is_alive()
         # Only drop the references once join confirms the threads are gone.

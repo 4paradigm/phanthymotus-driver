@@ -1484,7 +1484,7 @@ def test_restart_is_refused_while_the_previous_set_joint_is_in_flight(monkeypatc
     # A second start during teardown must be refused, not spawn a new writer.
     again = plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
     assert again["state"] == "error"
-    assert "has not released the motors" in again["error"]
+    assert "released the motors" in again["error"]
     # Only one control worker may exist during this window.
     assert plugin._control_worker is not None
 
@@ -1668,3 +1668,49 @@ def test_a_stalled_in_process_init_is_bounded_and_refused(monkeypatch):
     assert "did not return within" in error
     assert elapsed < 1.0, f"init blocked start for {elapsed:.2f}s"
     assert plugin._low_ctrl is None
+
+
+def test_stop_does_not_let_one_more_command_escape(monkeypatch):
+    """A stop between the final token check and set_joint sends nothing extra.
+
+    Review High: the control thread checked the token and then called
+    `_send()` outside any lock; a stop in that window revoked the token yet a
+    final 21-motor command still went out. The check and the send now share a
+    lock with teardown. A deterministic interleaving: block inside the first
+    set_joint, request stop, then release — no second command may be sent.
+    """
+    import threading
+    import time
+
+    class _BlockingLow:
+        def __init__(self):
+            self.calls = []
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def set_joint(self, commands):
+            self.calls.append(commands)
+            if self.entered.is_set():
+                return
+            self.entered.set()
+            self.release.wait(8.0)
+
+    _card, plugin, _high, _low = _plugin(monkeypatch)
+    blocking = _BlockingLow()
+    plugin._low_ctrl = blocking
+
+    assert plugin.dispatch("start", {
+        "confirm": True, "input_topic": "/camera/image"})["state"] == "ready"
+    assert blocking.entered.wait(2.0), "control loop never reached set_joint"
+    first_count = len(blocking.calls)
+
+    stopper = threading.Thread(
+        target=lambda: plugin.dispatch("stop", {}), daemon=True)
+    stopper.start()
+    time.sleep(0.05)
+    blocking.release.set()
+    stopper.join(timeout=5.0)
+    assert not stopper.is_alive(), "teardown did not finish"
+    time.sleep(0.1)
+    assert len(blocking.calls) == first_count, \
+        "a command escaped after stop invalidated the token"
