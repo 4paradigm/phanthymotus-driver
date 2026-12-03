@@ -1,6 +1,6 @@
 """Offline AS2-W BMS calculations. No ROS/DDS dependencies.
 
-V1 assumptions pending hardware confirmation: bmsvoltage[0] is pack mV;
+BMS bmsvoltage[0] is pack mV;
 negative current is discharge. SOH is only a BMS report, never capacity.
 Plausibility tolerances are configurable software heuristics, NOT safety limits.
 """
@@ -58,7 +58,7 @@ class BatteryPower:
     """Caller serializes access. Each received sequence is processed at most once."""
 
     def __init__(self, config=None):
-        defaults = dict(capacity_wh=648.0, window_s=300.0,
+        defaults = dict(capacity_wh=648.0, window_s=180.0,
                         min_observation_s=180.0, min_coverage=0.9,
                         max_gap_s=0.25, stale_s=1.0, min_power_w=1.0,
                         voltage_tolerance_mv=500.0, cell_min_mv=1500.0,
@@ -170,7 +170,7 @@ class BatteryPower:
                     soh_percent=s.get('soh_percent') if not stale else None,
                     power_w=s.get('power_w') if fresh else None,
                     average_power_w=average,
-                    average_power_duration_s=max(0, self.covered),
+                    average_power_duration_s=min(self.config.window_s, max(0, self.covered)),
                     average_power_window_s=self.config.window_s,
                     discharged_energy_wh=self.energy_wh,
                     remaining_runtime_minutes=runtime, fresh=fresh,

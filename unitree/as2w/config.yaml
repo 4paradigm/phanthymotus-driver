@@ -62,7 +62,7 @@ plugins:
     # Source: https://www.unitree.com/As2-W/
     # Change for other batteries; null disables runtime estimates. No SOH scaling.
     capacity_wh: 648.0
-    window_s: 300.0
+    window_s: 180.0
     min_observation_s: 180.0
   lidar:
     enabled: true

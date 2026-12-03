@@ -349,7 +349,14 @@ class _StateNode:
                     self._power.update(bms, self._bms_generation, now, int(time.time() * 1000))
                 self._power_data = self._power.snapshot(now)
             except Exception:
-                self._power_data = {}
+                # Explicit nulls overwrite stale cells in the Dashboard latest view.
+                self._power_data = dict(
+                    voltage_v=None, soh_percent=None, power_w=None,
+                    average_power_w=None, average_power_duration_s=0,
+                    average_power_window_s=self._power.config.window_s,
+                    discharged_energy_wh=None, remaining_runtime_minutes=None,
+                    fresh=False, status="invalid", runtime_status="invalid",
+                    timestamp_ms=None)
                 self._power_errors += 1
                 try:
                     self._power.reset()

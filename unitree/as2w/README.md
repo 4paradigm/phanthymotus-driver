@@ -259,17 +259,19 @@ The same JSON adds voltage V, BMS SOH %, discharge/average power W, actual valid
 remaining runtime minutes, freshness/status, and the source receive timestamp.
 Each BMS callback integrates once using monotonic receive times; cached legacy
 and power values share a frame. Expiry invalidates power without inventing samples.
-Trapezoidal, time-weighted statistics use a 300 s window, require 180 valid seconds
+Trapezoidal, time-weighted statistics use a 180 s window, require 180 valid seconds
 and 90% coverage for runtime, and reset after charging, invalid/stale data or gaps.
 Energy covers the current state-node instance. Runtime = capacity Wh × SOC / 100 / mean W
 × 60; default capacity is 648 Wh (15000 mAh), with no SOH scaling. This is the
 nominal capacity [specified by Unitree](https://www.unitree.com/As2-W/),
 not measured usable capacity. Null capacity
 turns runtime off. Invalid calculation configuration disables only the extension.
-Power errors leave legacy Battery available; MCP info reads cached diagnostics.
-Voltage assumes `bmsvoltage[0]` is pack mV, cross-checked against the observed
-12-cell layout. Voltage meanings and negative-current discharge convention still
-need manufacturer confirmation. Recent demand cannot guarantee future runtime.
+Power errors explicitly invalidate the extension fields while legacy Battery remains
+available. If reset also fails, the extension stays invalid until node recreation.
+MCP info reads cached diagnostics.
+Voltage uses `bmsvoltage[0]` in pack mV, cross-checked against the observed
+12-cell layout; negative current indicates discharge. Recent demand cannot
+guarantee future runtime.
 
 For a no-hardware check, run `python3 test_driver.py` in `as2w`. In a built
 container, verify the media tools with `ffmpeg -version` and
