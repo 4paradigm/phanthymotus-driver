@@ -307,15 +307,15 @@ properties for a planner to consume, not operator tuning knobs. Tianyi leaves
 the block absent until the response has been measured or obtained from a
 traceable vendor specification; it does not publish guessed timing values.
 
-The 1200 ms admission limit covers the observation ages seen on the Tianyi
-navigation command topic. In two November 24, 2026 recordings, 413 of 800
+Tianyi admits observations up to 600 ms old. In two November 24, 2026
+recordings of the navigation command topic, 413 of 800
 and 37 of 119 nonzero commands used observations older than 600 ms.
 The largest ages were 1195.65 ms and 1148.99 ms, respectively. Age here is
 the DDS command source timestamp minus the command's `obs_stamp_ms`.
 These measurements characterize the input delay. Physical stopping distance
 requires a separate measurement.
 
-Input TTL and observation age (1200ms) are admission checks: an already-stale
+Input TTL and observation age (600ms) are admission checks: an already-stale
 command is dropped and cannot resume motion or renew the watchdog. Once
 admitted, a command no longer stops motion at its producer's per-frame TTL
 (commonly 200ms). Its execution deadline ends 500ms after the original
@@ -329,9 +329,9 @@ without cancelling the held SDK action or its firmware heartbeat. A fresh
 accepted frame can then update the same action directly. If no new valid frame
 arrives for 1000ms, the action is cancelled and its heartbeat stops.
 IPC, local queue and SDK reply time consume the original receive budgets,
-never renew them. A detection older than 1200ms is never admitted, however
+never renew them. A detection older than 600ms is never admitted, however
 many new packets reuse it. `control_interface.rate.watchdog_ms` reports 500 and
-`max_obs_age_ms` reports 1200 (admission). Navi sets its velocity-feedback gap
+`max_obs_age_ms` reports 600 (admission). Navi sets its velocity-feedback gap
 from its own configuration, which defaults to 300ms. Deploy Python and the native
 worker together; staged stopping requires the worker's advertised capability.
 Python uses the original monotonic receipt time for its silence watchdog; the
@@ -495,7 +495,7 @@ live lease updates the held SDK action to zero without cancelling it, so a
 following fresh command can update the same action. A zero received while idle
 is a no-op. Lifecycle stop/pause/handover still cancels immediately; the 500ms
 receive watchdog first commands zero and the one-second cancellation deadline
-then cancels a silent stream. The 1200ms observation admission limit still
+then cancels a silent stream. The 600ms observation admission limit still
 rejects stale commands.
 
 Configure loco_servo exposes live settings via `action: config`:
@@ -1174,14 +1174,11 @@ remain in global time mode throughout.
 
 ### Capture helper packaging
 
-`common/camera_mount.py` contains the capture-time TF validation/publication
-shared by the Tianyi camera paths; it requires the consumer to supply NumPy,
-already present in this image. `common/capture_clock.py` is a stdlib-only helper
-for host clock/boot identity. Both are small Python sources copied with `common/`;
-they add source bytes but no new packages to other drivers. The Tianyi-only
-`ros-humble-tf2-ros` dependency supports `rgbd_camera.py` and
-`estimated_body_tf.py`; its image growth is limited to this driver, with
-`--no-install-recommends` and apt-list cleanup retained.
+The Tianyi Dockerfile copies `x-humanoid/tianyi2.0/camera_mount.py` and
+`x-humanoid/tianyi2.0/capture_clock.py` into `/work/` alongside their consumers.
+The camera paths use `camera_mount.py` for capture-time TF validation and
+publication. RGB-D and odometry use `capture_clock.py` for host clock/boot
+identity. The Tianyi image supplies NumPy and `ros-humble-tf2-ros`.
 
 The standalone estimated-TF companion installs `common.logsafe` before loading
 NumPy or ROS, just as the bundle entry point does. Importing its helpers leaves

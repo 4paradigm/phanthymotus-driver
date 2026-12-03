@@ -1,5 +1,5 @@
 """Capture-time body-camera TF contract, without ROS or hardware."""
-import importlib
+from pathlib import Path
 import json
 import math
 import sys
@@ -8,6 +8,10 @@ from types import SimpleNamespace as NS
 
 import numpy as np
 import pytest
+
+with pytest.MonkeyPatch.context() as patch:
+    patch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "x-humanoid/tianyi2.0"))
+    from camera_mount import BodyMountSource
 
 
 class Node:
@@ -53,9 +57,8 @@ def source(monkeypatch):
     monkeypatch.setitem(sys.modules, 'rclpy.qos', NS(qos_profile_sensor_data=object()))
     monkeypatch.setitem(sys.modules, 'std_msgs.msg', NS(String=lambda **kw: NS(**kw)))
     monkeypatch.setitem(sys.modules, 'tf2_ros', NS(Buffer=Buffer, TransformListener=Listener))
-    module = importlib.import_module('common.camera_mount')
     node = Node()
-    producer = module.BodyMountSource(node, '/camera', body_frame='base_link',
+    producer = BodyMountSource(node, '/camera', body_frame='base_link',
                                       camera_frame=lambda: 'optical', clock_id=lambda: 'capture')
     yield producer, node
     producer.close()
@@ -118,8 +121,7 @@ def test_invalid_capture_time_never_queries_tf(source, stamp):
 def test_missing_tf_package_still_publishes_unavailable_diagnostic(source, monkeypatch):
     _, node = source
     monkeypatch.setitem(sys.modules, 'tf2_ros', None)
-    module = importlib.import_module('common.camera_mount')
-    mount = module.BodyMountSource(node, '/camera', body_frame='base_link', camera_frame='optical', clock_id='capture')
+    mount = BodyMountSource(node, '/camera', body_frame='base_link', camera_frame='optical', clock_id='capture')
     assert mount.publish(123) is False
     assert node.messages[-1]['status'] == 'unavailable' and 'tf2' in node.messages[-1]['reason']
     assert mount.declaration()['child_frame'] == 'optical'
@@ -161,8 +163,7 @@ def test_publisher_constructor_failure_does_not_raise(source):
     _, node = source
     def fail(*args): raise RuntimeError('publisher allocation failed')
     node.create_publisher = fail
-    module = importlib.import_module('common.camera_mount')
-    mount = module.BodyMountSource(node, '/camera', body_frame='base_link', camera_frame='optical', clock_id='capture')
+    mount = BodyMountSource(node, '/camera', body_frame='base_link', camera_frame='optical', clock_id='capture')
     assert mount.publish(123) is False
     assert mount.declaration()['status'] == 'unavailable'
     assert 'publisher allocation' in mount.status()['reason']

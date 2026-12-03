@@ -19,9 +19,11 @@ The bridge process handles:
 
 import json
 import os
+import select
 import socket
 import struct
 import threading
+import time
 from typing import Type, Any
 from rclpy.node import Node
 from rclpy.publisher import Publisher
@@ -67,7 +69,7 @@ class BridgedPublisher:
         # All publishers connect to the same main socket
         self.socket_path = os.path.join(self.SOCKET_DIR, self.MAIN_SOCKET)
 
-        # Try to connect (non-blocking, will retry on publish if fails)
+        # Try to connect, retrying on publish if the bridge is unavailable.
         self._try_connect()
 
     def _try_connect(self) -> bool:
@@ -90,10 +92,9 @@ class BridgedPublisher:
                     return False
 
                 self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                if self.topic.endswith("/camera/rgbd/body_mount"):
-                    # Exact mounts have their own bounded retry queue. Backpressure
-                    # on this socket must not stall image publication or card stop.
-                    self._socket.setblocking(False)
+                mount_topic = self.topic.endswith("/camera/rgbd/body_mount")
+                if mount_topic:
+                    self._socket.settimeout(0.5)
                 self._socket.connect(self.socket_path)
 
                 # Send topic metadata on first connect
@@ -126,6 +127,8 @@ class BridgedPublisher:
                 metadata_bytes = json.dumps(metadata).encode("utf-8")
                 self._socket.sendall(struct.pack("<I", len(metadata_bytes)))
                 self._socket.sendall(metadata_bytes)
+                if mount_topic:
+                    self._socket.setblocking(False)
 
                 # Only mark connected after metadata is successfully sent
                 self._connected = True
@@ -167,14 +170,24 @@ class BridgedPublisher:
             with self._send_lock:
                 header = struct.pack("<I", len(serialized))
                 if self.topic.endswith("/camera/rgbd/body_mount"):
-                    frame = header + serialized
-                    try:
-                        sent = self._socket.send(frame, socket.MSG_DONTWAIT)
-                    except BlockingIOError:
-                        return False
-                    if sent != len(frame):
-                        # Drop the partial stream before retrying a whole packet.
-                        raise ConnectionResetError("partial camera mount write")
+                    frame = memoryview(header + serialized)
+                    offset = 0
+                    deadline = time.monotonic() + 0.05
+                    while offset < len(frame):
+                        if offset:
+                            # Finish this partial frame before another header can be sent.
+                            timeout = deadline - time.monotonic()
+                            if timeout <= 0 or not select.select([], [self._socket], [], timeout)[1]:
+                                raise ConnectionResetError("partial camera mount write timed out")
+                        try:
+                            sent = self._socket.send(frame[offset:])
+                        except BlockingIOError:
+                            if offset == 0:
+                                return False
+                            continue
+                        if sent == 0:
+                            raise ConnectionResetError("camera mount socket closed")
+                        offset += sent
                 else:
                     self._socket.sendall(header)
                     self._socket.sendall(serialized)

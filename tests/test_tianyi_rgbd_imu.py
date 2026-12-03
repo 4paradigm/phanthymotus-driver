@@ -15,7 +15,9 @@ import pytest
 PATH = Path(__file__).resolve().parents[1] / 'x-humanoid/tianyi2.0/rgbd_camera.py'
 SPEC = importlib.util.spec_from_file_location('tianyi_rgbd_imu', PATH)
 m = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(m)
+with pytest.MonkeyPatch.context() as patch:
+    patch.syspath_prepend(str(PATH.parent))
+    SPEC.loader.exec_module(m)
 NOW = 10_000_000_000
 
 

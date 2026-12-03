@@ -334,7 +334,7 @@ def main():
     from std_msgs.msg import String
     from geometry_msgs.msg import TransformStamped
     from tf2_ros import Buffer, TransformListener, TransformBroadcaster
-    from common.camera_mount import _matrix
+    from camera_mount import _matrix
 
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', default=str(Path(__file__).parent/'resource/body_tf_estimate.json'))

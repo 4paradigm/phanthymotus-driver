@@ -17,8 +17,8 @@ import zlib
 
 import numpy as np
 
-from common.camera_mount import BodyMountSource
-from common.capture_clock import host_clock_reference
+from camera_mount import BodyMountSource
+from capture_clock import host_clock_reference
 
 
 def make_geometry(color, depth, *, registered):

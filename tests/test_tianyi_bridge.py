@@ -633,3 +633,74 @@ def test_full_mount_socket_returns_backpressure_without_waiting_for_reader(bridg
         state["conn"].close()
         sender.join(3)
         publisher.destroy()
+
+
+def test_mount_handshake_has_timeout_until_metadata_is_sent(bridge, monkeypatch):
+    state, server = bridge
+    connect, sendall = socket.socket.connect, socket.socket.sendall
+    timeouts = []
+
+    def record_connect(sock, path):
+        timeouts.append(sock.gettimeout())
+        return connect(sock, path)
+
+    def record_sendall(sock, data):
+        timeouts.append(sock.gettimeout())
+        return sendall(sock, data)
+
+    monkeypatch.setattr(socket.socket, "connect", record_connect)
+    monkeypatch.setattr(socket.socket, "sendall", record_sendall)
+    topic = "/nvidia_desktop/camera/rgbd/body_mount"
+    publisher = bp.BridgedPublisher(None, FakeMsg, topic, QOS.QoSProfile())
+    try:
+        server.join(2)
+        assert state["metadata"]["topic"] == topic
+        assert len(timeouts) >= 2 and all(0 < t <= 0.5 for t in timeouts)
+        assert publisher._socket.gettimeout() == 0
+    finally:
+        publisher.destroy()
+
+
+@pytest.mark.parametrize("reader_stalls", [False, True])
+def test_mount_short_write_uses_one_deadline(bridge, monkeypatch, reader_stalls):
+    import select
+
+    state, server = bridge
+    publisher = bp.BridgedPublisher(None, FakeMsg, "/camera/rgbd/body_mount", 1)
+    server.join(2)
+    peer = state["conn"]
+    peer.settimeout(1)
+    send, select_ready = socket.socket.send, select.select
+    writes = []
+    waits = []
+
+    def short_send(sock, data, flags=0):
+        if len(writes) == 1:
+            writes.append(0)
+            raise BlockingIOError
+        count = send(sock, data[:2], flags)
+        writes.append(count)
+        return count
+
+    def wait(read, write, error, timeout):
+        assert write == [publisher._socket]
+        assert 0 < timeout <= 0.5
+        waits.append(timeout)
+        if reader_stalls and len(waits) == 2:
+            return select_ready([], [], [], timeout)
+        return select_ready(read, write, error, timeout)
+
+    monkeypatch.setattr(socket.socket, "send", short_send)
+    monkeypatch.setattr(select, "select", wait)
+    monkeypatch.setattr(bp, "serialize_message", lambda data: data)
+    frame = struct.pack("<I", 5) + b"mount"
+    try:
+        assert publisher.publish(b"mount") is (not reader_stalls)
+        assert publisher._connected is (not reader_stalls)
+        assert len(waits) >= 2 and waits[-1] < waits[0]
+        expected = frame[:2] if reader_stalls else frame
+        assert peer.recv(len(expected), socket.MSG_WAITALL) == expected
+        if reader_stalls:
+            assert peer.recv(1) == b""
+    finally:
+        publisher.destroy()

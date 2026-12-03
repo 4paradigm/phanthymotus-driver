@@ -16,7 +16,7 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from common.capture_clock import host_clock_reference
+from capture_clock import host_clock_reference
 from clock_probe import ClockProbe, sample_host_clocks
 
 TOPIC = 'base/deadreckon_with_gyro_yaw'

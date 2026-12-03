@@ -1,5 +1,11 @@
 """Host identity is observed, never guessed from platform names or timestamps."""
-from common import capture_clock
+from pathlib import Path
+
+import pytest
+
+with pytest.MonkeyPatch.context() as patch:
+    patch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "x-humanoid/tianyi2.0"))
+    import capture_clock
 
 
 def test_reference_uses_actual_kernel_boot_identity(monkeypatch):

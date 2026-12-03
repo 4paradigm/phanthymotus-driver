@@ -7,7 +7,10 @@ import pytest
 
 PATH=Path(__file__).resolve().parents[1]/'x-humanoid/tianyi2.0/rgbd_camera.py'
 SPEC=importlib.util.spec_from_file_location('tianyi_rgbd',PATH)
-m=importlib.util.module_from_spec(SPEC);SPEC.loader.exec_module(m)
+m=importlib.util.module_from_spec(SPEC)
+with pytest.MonkeyPatch.context() as patch:
+    patch.syspath_prepend(str(PATH.parent))
+    SPEC.loader.exec_module(m)
 
 
 def info(focal=400, distortion=None, frame='optical', width=640, height=480):
