@@ -11,8 +11,15 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from common.vendor_runtime import DriverBundle
 from rokae.helios import lidar
 from rokae.helios.sdk_lidar_worker import HEADER, MAGIC, XYZ, pack_points
+
+
+def test_unknown_lidar_action_returns_none():
+    plugin = lidar.HeliosLidar({}, "rokae_helios", None)
+    bundle = DriverBundle([plugin])
+    assert bundle.dispatch("lidar_cloud", {"action": "unknown"}) is None
 
 
 def test_cloud_registration_without_sdk(monkeypatch, tmp_path):

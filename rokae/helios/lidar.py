@@ -301,4 +301,4 @@ class HeliosLidar:
                            1000 * (now - clouds[source].received_s))} if source in clouds else {})}
                 for source, name in SOURCES.items()
             }}
-        raise ValueError(f"unsupported {self.NAME} action: {action}")
+        return None
