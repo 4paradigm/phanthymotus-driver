@@ -10,3 +10,7 @@ stale_timeout_s: 1.0
 connect_timeout_s: 3.0
 reconnect_delay_s: 1.0
 camera_publish_fps: 15
+# Gemini 335Lg IMUs, selected by their GMSL2 link (stable across boots and units).
+imu_cameras:
+  head: {uid: gmsl2-0, frame_id: helios_gemini_head_imu_frame}
+  chest: {uid: gmsl2-2, frame_id: helios_gemini_chest_imu_frame}
