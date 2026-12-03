@@ -562,6 +562,10 @@ class MultiHandPlugin:
         self._controllers: dict[str, HandPlugin] = {}
         self._stopped_instances: set[str] = set()
         self._legacy_owner: str | None = None
+        # External cards (e.g. visual-follow servo) own their own
+        # L20LiteConnection. Discovery must see them so it never opens a
+        # second descriptor on the same RS-485 TTY to probe it.
+        self._external_connection_providers: list = []
         self._legacy = HandPlugin(L20LiteConnection(config), hand_config,
                                   motion_lock=self._bus_lock)
 
@@ -613,6 +617,28 @@ class MultiHandPlugin:
                 ports.append(path)
         return ports
 
+    def register_external_connections(self, provider) -> None:
+        """Register a callable returning live connections owned by another card."""
+        with self._bus_lock:
+            if provider not in self._external_connection_providers:
+                self._external_connection_providers.append(provider)
+
+    def unregister_external_connections(self, provider) -> None:
+        with self._bus_lock:
+            if provider in self._external_connection_providers:
+                self._external_connection_providers.remove(provider)
+
+    def _all_open_connections(self) -> list:
+        """Every live connection on this bus, including externally owned ones."""
+        owned = [c.connection for c in [self._legacy, *self._controllers.values()]
+                 if c.connection is not None]
+        for provider in list(self._external_connection_providers):
+            try:
+                owned.extend(provider())
+            except Exception:        # noqa: BLE001 -- a dead card must not block discovery
+                pass
+        return [c for c in owned if getattr(c, "_client", None) is not None]
+
     def _discover(self, *, deadline: float | None = None) -> dict[str, str]:
         """Read only: side -> serial path. Duplicate side is never guessed."""
         with self._bus_lock:
@@ -620,10 +646,9 @@ class MultiHandPlugin:
             for port in self._ports():
                 if deadline is not None:
                     _remaining_time(deadline)
-                existing = next((controller.connection for controller in
-                                 [self._legacy, *self._controllers.values()]
-                                 if controller.connection._client is not None
-                                 and os.path.realpath(controller.connection.port) == port), None)
+                existing = next((connection for connection in
+                                 self._all_open_connections()
+                                 if os.path.realpath(connection.port) == port), None)
                 connection = existing or L20LiteConnection({**self.config, "serial_port": port})
                 try:
                     sides = connection.detect_sides(deadline=deadline)

@@ -987,3 +987,66 @@ def test_pose2d_locks_highest_score_person_and_does_not_jump():
 
     # No valid persons -> None (hand stays as-is).
     assert plugin._select_person("card1", []) is None
+
+
+def test_servo_registers_connection_ownership_and_restart_rebuilds():
+    """Discovery must see the servo's open port; stop releases it cleanly."""
+    plugin = make_plugin(sides={"right": "/dev/fake"})
+    # Use a hand that implements the ownership registry (like MultiHandPlugin).
+    class OwningHand(type(plugin.hand)):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.registered = []
+        def register_external_connections(self, provider):
+            self.registered.append(provider)
+        def unregister_external_connections(self, provider):
+            if provider in self.registered:
+                self.registered.remove(provider)
+    owning = OwningHand(plugin.hand.sides)
+    plugin2 = VisualFollowPlugin(owning, {
+        "right_open_pose": OPEN, "right_fist_pose": FIST,
+        "left_open_pose": OPEN, "left_fist_pose": FIST,
+        "max_hz": 10, "max_step": 8, "watchdog_ms": 600,
+        "max_obs_age_ms": 500,
+    })
+    client = start_with_fake_client(plugin2)
+    plugin2.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    assert plugin2.accept(sample()) is True
+    # Ownership registered and discovery sees the servo connection.
+    assert owning.registered, "servo did not register connection ownership"
+    conn = plugin2._connections["card1"]
+    assert conn in list(owning.registered[0]()), "discovery cannot see servo port"
+
+    # Stop unregisters and closes; a fresh start rebuilds the connection.
+    plugin2.dispatch("stop", {"instance_id": "card1"})
+    assert not owning.registered, "ownership not released on stop"
+    assert not plugin2._connections, "connections not cleared on stop"
+    client2 = start_with_fake_client(plugin2)
+    plugin2.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    assert plugin2.accept(sample()) is True
+    assert "card1" in plugin2._connections, "connection not rebuilt on restart"
+
+
+def test_multihand_discovery_includes_external_connections():
+    """The shared discovery must not open a second FD on a port servo owns."""
+    from modbus_device import MultiHandPlugin
+    full = load_config(DRIVER / "config.yaml")
+    plugins_cfg = full.get("plugins", {})
+    hand = MultiHandPlugin(plugins_cfg, plugins_cfg.get("hand", {}))
+
+    class FakeConn:
+        def __init__(self, port):
+            self.port = port
+            self._client = object()
+
+    owned = FakeConn("/dev/ttyUSB_SERVO")
+    provider = lambda: [owned]
+    hand.register_external_connections(provider)
+    assert owned in hand._all_open_connections(), "external servo connection invisible"
+
+    # A different provider object cannot unregister it.
+    hand.unregister_external_connections(lambda: [owned])
+    assert owned in hand._all_open_connections()
+
+    hand.unregister_external_connections(provider)
+    assert owned not in hand._all_open_connections(), "provider not unregistered"

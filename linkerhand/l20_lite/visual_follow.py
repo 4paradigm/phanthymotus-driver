@@ -42,6 +42,7 @@ The card makes no claim about grip force or collision safety.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import threading
 import time
@@ -54,6 +55,7 @@ from modbus_device import (L20LiteConnection, SPEED_RATIOS, _named,
                            confirm_motion_ok)
 
 PREFIX = "servo"
+logger = logging.getLogger("linkerhand.l20_lite.servo")
 
 # The shared control contract for the five normalized finger curls. The card
 # consumes `values` = (thumb, index, middle, ring, pinky) in 0..1 and maps them
@@ -589,6 +591,22 @@ class VisualFollowPlugin:
                 self._connections[instance_id] = connection
             return connection
 
+    def _external_connections(self) -> list:
+        """Live connections this card owns, for the shared discovery check."""
+        with self._lock:
+            return [c for c in self._connections.values()
+                    if getattr(c, "_client", None) is not None]
+
+    def _register_ownership(self) -> None:
+        register = getattr(self.hand, "register_external_connections", None)
+        if register is not None:
+            register(self._external_connections)
+
+    def _unregister_ownership(self) -> None:
+        unregister = getattr(self.hand, "unregister_external_connections", None)
+        if unregister is not None:
+            unregister(self._external_connections)
+
     def _side_for(self, instance_id: str):
         side = self._bindings.get(instance_id)
         found = self.hand._discover()
@@ -639,6 +657,14 @@ class VisualFollowPlugin:
             self._person_lock.clear()
         for instance_id in streams:
             self._release(instance_id)
+        self._unregister_ownership()
+        with self._lock:
+            for connection in self._connections.values():
+                try:
+                    connection.close()
+                except Exception:        # noqa: BLE001 -- unplug must not block stop
+                    pass
+            self._connections.clear()
         self._close_node()
 
     def _close_node(self):
@@ -805,6 +831,7 @@ class VisualFollowPlugin:
             except Exception as error:       # noqa: BLE001
                 self._stop_streams()
                 return {"state": "error", "error": f"subscribe failed: {error}"}
+            self._register_ownership()
             return {"state": "armed", "input": topic, "side": side,
                     "message": "已订阅并待命，手未通电；确认安全后执行 resume 开始跟随",
                     "max_hz": self.max_hz, "watchdog_ms": self.watchdog_ms,
@@ -1154,6 +1181,13 @@ class VisualFollowPlugin:
             now_ms = int(time.time() * 1000)
             # Fresh data that passed the shared chain ended a watchdog hold.
             if stream.get("starved"):
+                # Watchdog recovery physically re-energizes the hand. Emit a
+                # one-shot, bounded activity log on this state transition so
+                # operators can see the machine started moving again — not on
+                # every frame. Per-frame logging stays absent.
+                logger.info("servo[%s] watchdog recovery: torque re-applied on "
+                            "bound %s after fresh pose2d data",
+                            instance_id, stream.get("side"))
                 self._energize(instance_id)
                 stream["starved"] = False
                 with self._lock:
