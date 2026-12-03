@@ -243,8 +243,10 @@ class _Run:
     address: str
     epoch: int
     node: object = None
-    timer: object = None
     publish: tuple = ()
+    publisher_stop: threading.Event = field(default_factory=threading.Event)
+    publisher_thread: threading.Thread | None = None
+    close_on_exit: bool = False
     sample_lock: object = field(default_factory=threading.Lock)
     observing: bool = False
     stream: _PnpStream | None = None
@@ -255,7 +257,7 @@ class _Run:
 
 @dataclass
 class _Card:
-    lock: object = field(default_factory=threading.Lock)
+    lock: object = field(default_factory=threading.RLock)
     selection: dict = field(default_factory=dict)
     config: dict = field(default_factory=dict)
     run: _Run | None = None
@@ -453,11 +455,13 @@ class FrankaActionStatesPlugin:
                                 if self._closed or card.epoch != epoch or card.pending_stops:
                                     raise RuntimeError("Card start was stopped")
                                 run.stream = self._attach_pnp(pnp_key, address)
+                                card.selection, card.config = selection, cfg
                                 card.run = run
                         except Exception:
                             self._close_ros(run)
                             raise
-                    card.selection, card.config = selection, cfg
+                    else:
+                        card.selection, card.config = selection, cfg
                 return self._info(key, card)
         except (RuntimeError, ValueError) as exc:
             return {"state": "error", "adapter_ok": False, "message": str(exc)}
@@ -479,48 +483,75 @@ class FrankaActionStatesPlugin:
                 pub.publish(msg)
 
             run.publish = (send, *pubs)
-            run.timer = node.create_timer(1 / hz, lambda: self._tick(card, run))
-            self._ros2.executor_core.add_node(node)
+            worker = threading.Thread(target=self._publish_loop, args=(card, run, 1 / hz),
+                                      name=f"fr3-action-states-{self._slug(key)}", daemon=True)
+            worker.start()
+            run.publisher_thread = worker
         except Exception:
             self._close_ros(run)
             raise
 
-    def _close_ros(self, run):
-        if run.node is None:
-            return
+    def _publish_loop(self, card, run, period):
         try:
-            if run.timer is not None:
-                run.timer.cancel()
+            while not run.publisher_stop.wait(period):
+                if card.run is not run:
+                    continue  # Start may not yet have committed the run.
+                try:
+                    self._tick(card, run)
+                except Exception:
+                    log.exception("FR3 action_states publisher tick failed")
         finally:
-            try:
-                self._ros2.executor_core.remove_node(run.node)
-            finally:
+            if run.close_on_exit:
+                try:
+                    self._finish_stop(card, run)
+                except Exception:
+                    log.exception("FR3 action_states publisher self-stop cleanup failed")
+
+    def _close_ros(self, run):
+        run.publisher_stop.set()
+        worker = run.publisher_thread
+        if worker is not None and worker is not threading.current_thread():
+            worker.join()
+        try:
+            if run.node is not None:
                 run.node.destroy_node()
+        finally:
+            run.node = None
+            run.publish = ()
 
     @staticmethod
     def _gate_stop(card):
         card.epoch += 1
         card.pending_stops += 1
+        run = card.run
+        if run is not None:
+            run.publisher_stop.set()
 
     def _current(self, card, epoch):
         with self._lock:
             return not self._closed and card.epoch == epoch and not card.pending_stops
 
     def _stop_card(self, key, card):
-        run = None
-        try:
-            with card.lock:
-                run, card.run = card.run, None
-                if run is not None:
-                    self._close_ros(run)
+        with card.lock:
+            run, card.run = card.run, None
+            if run is not None and run.publisher_thread is threading.current_thread():
+                # Finish the callback before destroying its publisher. Keep the restart gate closed.
+                run.close_on_exit = True
                 return self._info(key, card)
-        finally:
-            try:
-                if run is not None:
+        self._finish_stop(card, run)
+        return self._info(key, card)
+
+    def _finish_stop(self, card, run):
+        # Keep pending_stops set, but do not hold the card lock across join.
+        try:
+            if run is not None:
+                try:
+                    self._close_ros(run)
+                finally:
                     self._detach_pnp(run.stream)
-            finally:
-                with self._lock:
-                    card.pending_stops -= 1
+        finally:
+            with self._lock:
+                card.pending_stops -= 1
 
     def stop(self):
         with self._lock:
@@ -583,6 +614,8 @@ class FrankaActionStatesPlugin:
                 if run.publish:
                     send, state_pub, action_pub = run.publish
                     send(state_pub, state)
+                    if not self._current(card, run.epoch):
+                        return None  # A STOP from inside publish must not send the second frame.
                     send(action_pub, action)
                 return pair
             except Exception:

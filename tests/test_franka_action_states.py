@@ -43,14 +43,13 @@ class ReadOnly:
 
 
 @pytest.fixture
-def ros(monkeypatch):
+def ros(monkeypatch, request):
     nodes = []
 
     class Node:
         def __init__(self, *_args, **_kwargs):
             self.frames = {}
             self.profiles = {}
-            self.timers = []
             self.destroyed = False
             nodes.append(self)
 
@@ -58,11 +57,11 @@ def ros(monkeypatch):
             assert msg_type is String
             frames = self.frames.setdefault(topic, [])
             self.profiles[topic] = qos
-            return SimpleNamespace(publish=lambda msg: frames.append(json.loads(msg.data)))
+            def publish(msg):
+                assert not self.destroyed, "late publication through a destroyed node"
+                frames.append(json.loads(msg.data))
 
-        def create_timer(self, period, callback):
-            self.timers.append((period, callback))
-            return SimpleNamespace(cancel=lambda: None)
+            return SimpleNamespace(publish=publish)
 
         def destroy_node(self):
             self.destroyed = True
@@ -81,18 +80,23 @@ def ros(monkeypatch):
         stub = ModuleType(name)
         vars(stub).update(attrs)
         monkeypatch.setitem(sys.modules, name, stub)
-    return SimpleNamespace(ctx_core=None, executor_core=Mock(), nodes=nodes)
+    return SimpleNamespace(ctx_core=None, nodes=nodes, live_worker=getattr(request, "param", False))
 
 
 @pytest.fixture
-def modules(monkeypatch):
+def modules(monkeypatch, ros):
     monkeypatch.setitem(sys.modules, "hardware", hardware)
     monkeypatch.setitem(sys.modules, "discovery", discovery)
     spec = importlib.util.spec_from_file_location("fr3_device_for_action_test", DRIVER / "device.py")
     device = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, "device", device)
     spec.loader.exec_module(device)
-    return device, importlib.import_module("franka.fr3.action_states")
+    action_states = importlib.import_module("franka.fr3.action_states")
+    if not ros.live_worker:
+        # Exact wire tests drive tick directly, without concurrent background samples.
+        monkeypatch.setattr(action_states.FrankaActionStatesPlugin, "_publish_loop",
+                            lambda self, card, run, period: run.publisher_stop.wait())
+    return device, action_states
 
 
 class Recorder:
@@ -154,31 +158,115 @@ def active(sensor):
     return sensor
 
 
-def test_starts_without_data_and_makes_two_recorder_outputs_on_one_timer(active):
+def test_starts_without_data_and_makes_two_recorder_outputs(active):
     info = active.call("info")
     assert info["state"] == "running" and info["observing"] is False
-    assert info["robot_type"] == "franka"
+    assert info["robot_type"] == "franka" and info["publish_hz"] == 14.0
     assert isinstance(info.get("message"), str) and info["message"].strip()
     assert {(item["topic"], item["format"]) for item in info["topic_out"]} == {
         (TOPIC + "/state/joints", "state/joint"), (TOPIC + "/action/joints", "control/joint")}
     for output in info["topic_out"]:
         assert re.fullmatch(r"(/[A-Za-z_][A-Za-z0-9_]*)+", output["topic"])
     node, = active.ros.nodes
-    (period, callback), = node.timers
-    assert period == pytest.approx(1 / 14)
     for qos in node.profiles.values():
         assert (qos.depth, qos.reliability, qos.history, qos.durability) == (
             1, "best_effort", "keep_last", "volatile")
-    callback()
+    active.tick()
     assert active.states == active.actions == []
     active.sample()
-    callback()
+    active.tick()
     assert len(active.states) == len(active.actions) == 1
     assert active.call("info")["observing"] is True
     assert active.call("stop")["state"] == "idle"
     assert node.destroyed
-    callback()
+    assert active.tick() is None
     assert len(active.states) == len(active.actions) == 1
+
+
+@pytest.mark.parametrize("ros", [True], indirect=True)
+def test_real_publisher_recovers_and_joins_before_destroying_node(sensor, monkeypatch, caplog):
+    entered, release = Event(), Event()
+    real_tick = sensor.plugin._tick
+    attempts = 0
+
+    def sample_after_transient_error(card, run):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("unexpected test sampling failure")
+        if attempts == 3:
+            entered.set()
+            assert release.wait(2)
+        return real_tick(card, run)
+
+    monkeypatch.setattr(sensor.plugin, "_tick", sample_after_transient_error)
+    sensor.sample()
+    assert sensor.call("start", robot_ip=IP, publish_hz=30)["state"] == "running"
+    run = sensor.plugin._cards[INSTANCE].run
+    assert run.publisher_thread.daemon
+    node, = sensor.ros.nodes
+    destroy = node.destroy_node
+
+    def destroy_after_join():
+        assert not run.publisher_thread.is_alive()
+        destroy()
+
+    monkeypatch.setattr(node, "destroy_node", destroy_after_join)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            assert entered.wait(2)
+            assert len(sensor.states) == len(sensor.actions) == 1
+            stopped = pool.submit(sensor.call, "stop")
+            assert run.publisher_stop.wait(1)
+            assert not stopped.done() and not node.destroyed
+            assert sensor.call("start", robot_ip=IP)["state"] == "error"
+        finally:
+            release.set()
+        assert stopped.result(timeout=2)["state"] == "idle"
+    assert node.destroyed and not run.publisher_thread.is_alive()
+    assert len(sensor.states) == len(sensor.actions) == 1
+    assert "unexpected test sampling failure" in caplog.text
+    assert sensor.call("start", robot_ip=IP, publish_hz=30)["state"] == "running"
+    new_run = sensor.plugin._cards[INSTANCE].run
+    assert new_run.publisher_thread is not run.publisher_thread
+    wait_for_observation(lambda: len(sensor.actions) >= 2)
+    assert sensor.actions[1]["seq"] == 2
+    assert len(node.frames[TOPIC + "/action/joints"]) == 1
+
+
+@pytest.mark.parametrize("ros", [True], indirect=True)
+def test_worker_self_stop_defers_cleanup_and_suppresses_second_publish(sensor, monkeypatch):
+    sensor.sample()
+    stopped = Event()
+    result = []
+    cls = sys.modules["rclpy.node"].Node
+    create = cls.create_publisher
+
+    def create_stopping_publisher(node, msg_type, topic, qos):
+        publisher = create(node, msg_type, topic, qos)
+        if topic.endswith("/state/joints"):
+            publish = publisher.publish
+
+            def stop_from_publish(message):
+                publish(message)
+                result.append(sensor.call("stop")["state"])
+                assert not node.destroyed
+                assert sensor.call("start", robot_ip=IP)["state"] == "error"
+                stopped.set()
+
+            publisher.publish = stop_from_publish
+        return publisher
+
+    monkeypatch.setattr(cls, "create_publisher", create_stopping_publisher)
+    assert sensor.call("start", robot_ip=IP, publish_hz=10)["state"] == "running"
+    run = sensor.plugin._cards[INSTANCE].run
+    assert stopped.wait(2)
+    run.publisher_thread.join(timeout=1)
+    assert not run.publisher_thread.is_alive()
+    assert sensor.ros.nodes[0].destroyed
+    assert run.node is None and not run.publish
+    assert result == ["idle"]
+    assert len(sensor.states) == 1 and not sensor.actions
 
 
 def test_stop_retires_a_tick_waiting_on_a_snapshot(active, monkeypatch):
@@ -679,8 +767,10 @@ def follow(env, agent, args, action):
     exec(compile(prepare(source), "<vendor-fixture>", "exec"), scope)
     obs = {"joint_positions": [*Q, .25]}
     env = SimpleNamespace(get_obs=lambda: obs, step=Mock(return_value=obs))
-    scope["follow"](env, object(), SimpleNamespace(data_dir="unused"), [*QD, .9])
+    raw_action = [*QD, .9]
+    scope["follow"](env, object(), SimpleNamespace(data_dir="unused"), raw_action)
     env.step.assert_called_once_with([*QD, .9])
+    assert env.step.call_args.args[0] is raw_action and raw_action == [*QD, .9]
     record.assert_not_called()
     report.assert_called_once()
     assert list(report.call_args.args[0]) == Q and report.call_args.args[1] == .75
