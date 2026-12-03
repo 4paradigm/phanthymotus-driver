@@ -1,0 +1,12 @@
+id: franka-fr3-sim-driver
+name: Franka FR3 Simulation Driver
+category: driver
+hardware_provider: franka
+hardware_model: fr3_sim
+image_name: franka-fr3-sim
+description: "Simulation-only ROS 2 transport. No hardware connection or MCP server. Discover the DDS contract with python3 -m franka.fr3_sim.bridge --describe."
+build_context_extras:
+  - ../../common
+cards:
+  - {name: servo, type: actuator}
+  - {name: cameras, type: sensor}

@@ -1,0 +1,193 @@
+"""Local IPC and actual MuJoCo physics; no GPU or robot required."""
+from io import BytesIO
+import multiprocessing
+from pathlib import Path
+import socket
+import tempfile
+import threading
+import time
+
+import pytest
+
+from franka.fr3_sim.engine import ARM, LOWER, UPPER, Engine
+from franka.fr3_sim.ipc import Client, SLOTS, STRIDE, serve
+
+
+@pytest.fixture
+def scene(tmp_path):
+    pytest.importorskip('mujoco')
+    path = tmp_path / 'scene.xml'
+    arms = ''.join(
+        f'<body pos="0 0 .1"><joint name="{j}" range="{lo} {hi}"/>'
+        '<geom size=".02" mass=".2"/>' for j, lo, hi in zip(ARM, LOWER, UPPER))
+    fingers = ''.join(
+        f'<body pos="0 {offset} 0"><joint name="hand_finger_joint{i}" '
+        f'type="slide" axis="0 {axis} 0" range="0 .04"/><geom size=".01" mass=".02"/></body>'
+        for i, offset, axis in ((1, '.02', '1'), (2, '-.02', '-1')))
+    motors = ''.join(f'<position joint="{j}" kp="100" kv="10"/>' for j in ARM)
+    path.write_text(f'''<mujoco>
+      <compiler angle="radian"/>
+      <option gravity="0 0 0" integrator="implicitfast" timestep=".002"/>
+      <default><joint damping="1" armature=".01"/></default>
+      <worldbody><camera name="top" pos="0 0 2"/>
+        {arms}<body name="hand_hand">{fingers}</body>{'</body>' * 7}
+      </worldbody>
+      <tendon><fixed name="fingers"><joint joint="hand_finger_joint1" coef=".5"/>
+        <joint joint="hand_finger_joint2" coef=".5"/></fixed></tendon>
+      <equality><joint joint1="hand_finger_joint1" joint2="hand_finger_joint2"/></equality>
+      <actuator>{motors}<general name="hand_actuator8" tendon="fingers" ctrlrange="0 255"
+        gainprm=".01568627450980392" biasprm="0 -100 -2" biastype="affine"/></actuator>
+      <keyframe><key name="home" qpos="0 0 0 -1.57 0 1.57 -.78 0 0"/></keyframe>
+    </mujoco>''')
+    return path
+
+
+class FixtureRenderer:
+    def __init__(self, mj, model, width, height):
+        self.shape = (height, width, 3)
+
+    def update_scene(self, data, camera):
+        self.color = 35 if camera == 'top' else 215
+
+    def render(self):
+        import numpy as np
+        return np.full(self.shape, self.color, dtype=np.uint8)
+
+    def close(self):
+        pass
+
+
+def _engine_server(path, scene):
+    serve(path, Engine(scene, width=32, height=24, renderer_factory=FixtureRenderer))
+
+
+def test_no_egl_rejects_before_engine_or_socket(monkeypatch):
+    monkeypatch.delenv('MUJOCO_GL', raising=False)
+    with pytest.raises(RuntimeError, match='requires MUJOCO_GL=egl and NVIDIA EGL'):
+        Engine('does-not-exist.xml')
+
+
+def test_actual_hand_hysteresis_arm_bounds_and_dual_jpeg(scene):
+    Image = pytest.importorskip('PIL.Image')
+    e = Engine(scene, width=32, height=24, renderer_factory=FixtureRenderer,
+               now_epoch_ns=lambda: 1_800_000_000_000_000_000)
+    try:
+        e.set_clock_mode('stepped')
+        start = e.read_obs()
+        assert e.model.camera('top').pos.tolist() == [0, 0, 2]  # preserve authored camera
+        assert e.model.camera('wrist').bodyid[0] == e.model.body('hand_hand').id
+        assert start['hand']['width'] == .08
+        for label, pixel in (('top', 35), ('wrist', 215)):
+            image = Image.open(BytesIO(start['images'][label]))
+            assert image.format == 'JPEG' and image.size == (32, 24)
+            assert image.getpixel((0, 0)) == (pixel,) * 3
+        q = start['q']
+        target = [q[0] + .15, *q[1:]]
+        with pytest.raises(ValueError, match='within limits'):
+            e.apply_action([UPPER[0] + .01, *q[1:], 0.])
+        for closure, expected in ((.34, False), (.35, True), (.16, True), (.15, False)):
+            previous = e.read_obs()
+            e.apply_action([*target, closure])
+            assert e.read_obs()['q'] == previous['q']  # setpoints must not teleport positions
+            e.step(500)
+            obs = e.read_obs()
+            assert obs['q'][0] == pytest.approx(target[0], abs=.015)
+            assert obs['hand']['is_grasped'] is expected
+            assert obs['hand']['width'] == pytest.approx(0. if expected else .08, abs=.001)
+            assert obs['hand']['closure'] == pytest.approx(1. - obs['hand']['width'] / .08)
+            assert obs['sim_time_ns'] - previous['sim_time_ns'] == 1_000_000_000
+        e.reset()
+        reset = e.read_obs()
+        assert reset['sim_time_ns'] == 0 < obs['sim_time_ns']
+        assert reset['stamp_ns'] > obs['stamp_ns'] > start['stamp_ns']
+    finally:
+        e.close()
+
+
+def test_cross_process_round_trip_and_ring_wrap(scene):
+    pytest.importorskip('PIL.Image')
+    with tempfile.TemporaryDirectory(prefix='fr3-ipc-', dir='/tmp') as root:
+        path = Path(root) / 'engine.sock'
+        proc = multiprocessing.get_context('spawn').Process(target=_engine_server, args=(path, scene))
+        proc.start()
+        try:
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    client = Client(path, timeout=2)
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    # Wait for startup only; no in-flight operation can be replayed.
+                    if not proc.is_alive() or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.01)
+            try:
+                assert client.request('reset')['sim_time_ns'] == 0
+                assert client.request('set_clock_mode', mode='stepped')['timestep_ns'] == 2_000_000
+                start = client.request('read_obs')
+                observations = [start]
+                for index in range(1, SLOTS + 4):
+                    q_target = [start['q'][0] + (.12 if index % 2 else -.12), *start['q'][1:]]
+                    assert client.request('apply_action', action=[*q_target, 0.])['applied'] is True
+                    assert client.request('step', steps=500)['sim_time_ns'] == index * 1_000_000_000
+                    obs = client.request('read_obs')
+                    assert obs['q'] == pytest.approx(q_target, abs=.015)
+                    observations.append(obs)
+                    assert set(obs['images']) == {'top', 'wrist'}
+                    for name, ring in client._rings.items():
+                        offset = ((index + 1) % SLOTS) * STRIDE
+                        header = ring[offset:offset + 16]
+                        assert int.from_bytes(header[0:4], 'little') == index + 1
+                        assert int.from_bytes(header[4:12], 'little') == obs['stamp_ns']
+                        assert int.from_bytes(header[12:16], 'little') == len(obs['images'][name])
+                assert all(a['stamp_ns'] < b['stamp_ns'] for a, b in zip(observations, observations[1:]))
+                assert observations[0]['images'] == observations[-1]['images']
+                client.request('close')
+            finally:
+                client.close()
+            proc.join(5)
+            assert proc.exitcode == 0
+            assert not list(path.parent.iterdir())
+        finally:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(5)
+
+
+def test_timeout_closes_socket_without_replaying_request():
+    entered, resume = threading.Event(), threading.Event()
+    ops = []
+
+    class BlockedEngine:
+        def handle(self, op, **args):
+            ops.append(op)
+            if op == 'apply_action':
+                entered.set()
+                assert resume.wait(2)
+            return {}
+
+    with tempfile.TemporaryDirectory(prefix='fr3-ipc-', dir='/tmp') as root:
+        path = Path(root) / 'engine.sock'
+        worker = threading.Thread(target=serve, args=(path, BlockedEngine()), daemon=True)
+        worker.start()
+        deadline = time.monotonic() + 2
+        try:
+            while True:
+                try:
+                    client = Client(path, timeout=.2)
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.01)
+            with pytest.raises(socket.timeout):
+                client.request('apply_action', action=None)
+            assert entered.is_set()
+            with pytest.raises(ConnectionError, match='closed'):
+                client.request('apply_action', action=None)
+        finally:
+            resume.set()
+            worker.join(3)
+        assert not worker.is_alive()
+        assert ops == ['apply_action', 'close']
+        assert not list(path.parent.iterdir())
