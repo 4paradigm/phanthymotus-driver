@@ -444,6 +444,12 @@ class SkillLifecycleTests(unittest.TestCase):
 
 class LocoLifecycleTests(unittest.TestCase):
     def test_canvas_stop_cancels_refresh_and_waits_for_physical_feedback(self):
+        self._assert_stop_cancels_refresh('stop')
+
+    def test_stop_move_cancels_refresh_and_waits_for_physical_feedback(self):
+        self._assert_stop_cancels_refresh('stop_move')
+
+    def _assert_stop_cancels_refresh(self, action):
         driven, stop_feedback, done = threading.Event(), threading.Event(), threading.Event()
         class Worker(MappingWorker):
             def call(self, method, **params):
@@ -462,10 +468,13 @@ class LocoLifecycleTests(unittest.TestCase):
                                      'duration': 60, 'confirm_motion': True})
         try:
             self.assertTrue(driven.wait(1))
-            stopped = card.dispatch('stop', {})
-            self.assertEqual('idle', stopped['state'])
-            self.assertEqual('stopping', stopped['physical_state'])
-            self.assertFalse(stopped['terminal_confirmed'])
+            stopped = card.dispatch(action, {})
+            if action == 'stop':
+                self.assertEqual('idle', stopped['state'])
+                self.assertEqual('stopping', stopped['physical_state'])
+                self.assertFalse(stopped['terminal_confirmed'])
+            else:
+                self.assertEqual('stopped', stopped['state'])
             self.assertEqual(out['action_id'], gate.owner)
             self.assertFalse(done.is_set())
             self.assertTrue(card._active[1].is_set())
@@ -498,6 +507,42 @@ class LocoLifecycleTests(unittest.TestCase):
         self.assertEqual({'state': 'idle'}, card.stop())
         self.assertEqual([], worker.calls)
         self.assertEqual('cruzr_nav_owned', gate.owner)
+
+    def test_idle_stop_move_does_not_brake_another_cards_workflow(self):
+        for owner in (None, 'cruzr_nav_owned', 'cruzr_localization_owned'):
+            with self.subTest(owner=owner):
+                worker, gate = MappingWorker({}), MotionGate()
+                card = TimedLocoPlugin({}, worker, gate)
+                if owner is not None:
+                    gate.claim(owner)
+                self.assertEqual({'state': 'idle'}, card.dispatch('stop_move', {}))
+                self.assertEqual([], worker.calls)
+                self.assertEqual(owner, gate.owner)
+
+    def test_stale_active_record_does_not_override_another_cards_ownership(self):
+        for action in ('stop', 'stop_move'):
+            with self.subTest(action=action):
+                worker, gate = MappingWorker({}), MotionGate()
+                card = TimedLocoPlugin({}, worker, gate)
+                cancelled = threading.Event()
+                card._active = ('cruzr_move_already_completed', cancelled)
+                gate.claim('cruzr_nav_owned')
+                self.assertEqual({'state': 'idle'}, card.dispatch(action, {}))
+                self.assertFalse(cancelled.is_set())
+                self.assertEqual([], worker.calls)
+                self.assertEqual('cruzr_nav_owned', gate.owner)
+
+    def test_stop_move_failure_retains_cancellation_and_ownership(self):
+        worker, gate = MappingWorker({'chassis.stop': WorkerError('offline')}), MotionGate()
+        card = TimedLocoPlugin({}, worker, gate)
+        cancelled = threading.Event()
+        card._active = ('cruzr_move_owned', cancelled)
+        gate.claim('cruzr_move_owned')
+        out = card.dispatch('stop_move', {})
+        self.assertEqual('error', out['state'])
+        self.assertFalse(out['terminal_confirmed'])
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual('cruzr_move_owned', gate.owner)
 
 class SensorLifecycleTests(unittest.TestCase):
     def test_start_ack_is_running_while_info_preserves_loading_or_error(self):

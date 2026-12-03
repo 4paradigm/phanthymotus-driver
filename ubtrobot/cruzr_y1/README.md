@@ -1,6 +1,6 @@
 # Cruzr Y1 驱动
 
-框架与驱动容器部署在外挂 Jetson，容器复用 `common.vendor_runtime` 暴露 MCP，仅在 loopback DDS domain 42 发布 Agent Core 数据。默认 `external_ros` 模式在独立子进程中接收机器人原生 ROS 数据，不依赖 ROSA Python SDK；`rosa_rpc` 模式保留完整 SDK 卡片及 ACP 控制路径。两种模式共用 loopback RPC，默认端口 **18748**，避开框架 ModelHub 的 15741 及 Kuavo 驱动的 15749。
+框架与驱动容器部署在外挂 Jetson，容器复用 `common.vendor_runtime` 暴露 MCP，仅在 loopback DDS domain 42 发布 Agent Core 数据。默认 `external_ros` 模式在独立子进程中接收机器人原生 ROS 数据，不依赖 ROSA Python SDK；`rosa_rpc` 模式保留完整 SDK 卡片及 ACP 控制路径。两种模式共用 loopback RPC，默认端口 **18748**，避开框架 ModelHub 的 15741 及 Kuavo 驱动的 15749。MCP 使用 **15751**（`http://localhost:15751/mcp`），避开 PrimeBot Q1 的 15748；升级后需重新创建驱动容器以应用新的 MCP 配置。
 
 ## 外挂 Jetson（默认模式）
 
@@ -98,6 +98,7 @@ ssh -NT -i ~/.ssh/3rbadm_id -o BatchMode=yes -o IdentitiesOnly=yes \
 ## 动作完成与冲突处理
 
 - `loco.move` 持续刷新底盘看门狗，到时或取消后发 stop，看到 `moving=false` 才完成 ACP。速度 admission cap 默认 0.1 m/s、0.2 rad/s；看门狗默认 100 ms。
+- `loco.stop_move` 与画布生命周期 stop 只取消本卡持有底盘资源的限时移动；空闲或底盘由 nav/localization 占用时返回 idle，不发送制动。归属检查与制动持有同一把资源锁。显式 `brake` 仍是全底盘制动命令。
 - `loco` 画布生命周期 stop 同样取消本卡限时移动并制动；idle 仅指卡片生命周期，physical_state/terminal_confirmed 表示停车反馈是否已确认。后台最终制动和 ACP 完成前保留运动资源，制动失败返回 error；空闲 loco 卡停止不会制动其他卡占用的导航工作流。
 - `arm.move_pos` / `set_positions` 返回 action_id，后台等待关节反馈进入 0.02 rad 容差后完成 ACP。SDK JointTarget 的未使用字段显式传 None。并发位置动作会拒绝，不偷偷排队。
 - `nav`、`localization`、`lift` 动态读取 `skill-catalog`，使用实际包 ID 和最高已注册版本；跨包同名时拒绝执行。仅允许 Navigation、Localization、Lift 三种技能。用官方 WorkflowRepository 创建本驱动工作流，再通过 WorkflowScheduler 启动和观察。
@@ -166,4 +167,4 @@ PYTHONPYCACHEPREFIX=/tmp/cruzr-pycache python3 -m compileall -q ubtrobot/cruzr_y
 
 官方文档引用的 `cruzry1` SDK 仓库在此前开发环境返回 Repository not found，因此本驱动已移除该 Git 安装依赖，要求使用板端厂商预置/交付的 SDK 环境。真实 SDK 版本与固件兼容性、镜像构建、跨板通信、硬件方向、单位、限位和急停行为仍需验证。容器本身不安装该 SDK，镜像构建与板端环境验证是两项独立事项。
 
-镜像依赖说明：PyYAML 用于配置加载，Pillow 用于 RGB 转 JPEG；两者可能增加镜像体积，`--no-cache-dir` 仅避免保留 pip 下载缓存。当前尚未测量基础镜像已有版本及新增层大小，不能给出可靠的 MB 数值。现有依赖约束也不是完整锁定；需在可运行的 ARM64 构建环境验证具体版本与基础镜像后固定，而不是随意指定未经测试的版本。本次生命周期修复未增加镜像依赖或修改 Dockerfile。
+镜像依赖说明：PyYAML 用于配置加载，Pillow 用于 RGB 转 JPEG；两者可能增加镜像体积，`--no-cache-dir` 仅避免保留 pip 下载缓存。当前尚未测量基础镜像已有版本及新增层大小，不能给出可靠的 MB 数值。现有依赖约束也不是完整锁定；需在可运行的 ARM64 构建环境验证具体版本与基础镜像后固定，而不是随意指定未经测试的版本。本次资源隔离修复与 MCP 端口迁移不新增依赖；Dockerfile 仅同步更新 EXPOSE 端口，不增加构建层。

@@ -75,6 +75,22 @@ class CardContractTests(unittest.TestCase):
         self.assertEqual([card["type"] for card in manifest["cards"]],
                          [item["type"] for item in definitions])
 
+    def test_mcp_port_is_consistent_and_not_used_by_another_driver(self):
+        root = Path(__file__).parent
+        config = yaml.safe_load((root / 'config.yaml').read_text())
+        manifest = yaml.safe_load((root / 'driver.yaml').read_text())
+        port = config['mcp_port']
+        self.assertTrue(15700 <= port <= 15799)
+        self.assertEqual(port, manifest['port'])
+        self.assertEqual(f'http://localhost:{port}/mcp', manifest['mcp_url'])
+        self.assertRegex((root / 'Dockerfile').read_text(), rf'(?m)^EXPOSE {port}$')
+        for path in root.parents[1].glob('*/*/driver.yaml'):
+            if path.resolve() == (root / 'driver.yaml').resolve():
+                continue
+            match = re.search(r'(?m)^port:\s*(\d+)\s*$', path.read_text())
+            if match:
+                self.assertNotEqual(port, int(match[1]), f'MCP port collision: {path}')
+
     def test_loco_requires_confirmation_and_applies_caps(self):
         worker = FakeWorker()
         card = LocoPlugin({"max_linear_speed_mps": 0.1,

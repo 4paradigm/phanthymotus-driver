@@ -140,29 +140,31 @@ class TimedLocoPlugin(LocoPlugin):
         with self._lock:
             try:
                 if action in ("stop", "brake", "stop_move"):
-                    owner = self.gate.owner
-                    if action == "stop" and not self._active and not (
-                            owner and owner.startswith("cruzr_move_")):
-                        # Stopping this idle card must not brake a navigation
-                        # workflow owned by a different card.
-                        return {"state": "idle"}
-                    ident = self._active[0] if self._active else owner
-                    if self._active:
-                        self._active[1].set()
-                    result = super().dispatch("brake", args)
-                    if result.get("state") == "error":
-                        return {**result, "action_id": ident, "physical_state": "unknown",
-                                "terminal_confirmed": False}
-                    stationary = self._worker.call("chassis.status").get("moving") is False
-                    if stationary and not self._active and owner and owner.startswith("cruzr_move_"):
-                        # An active thread still owes its final stop and ACP;
-                        # do not let another move start before those finish.
-                        self.gate.release(owner)
-                    if action == "stop":
-                        return {"state": "idle", "action_id": ident,
-                                "physical_state": "stopped" if stationary else "stopping",
-                                "terminal_confirmed": stationary}
-                    return result
+                    with self.gate.lock:
+                        owner = self.gate.owner
+                        owns_move = bool(owner and owner.startswith("cruzr_move_") and
+                                         (self._active is None or self._active[0] == owner))
+                        if action in ("stop", "stop_move") and not owns_move:
+                            # Card-local cancellation must not brake another card.
+                            # Explicit brake remains a chassis-wide command.
+                            return {"state": "idle"}
+                        ident = self._active[0] if self._active else owner
+                        if self._active:
+                            self._active[1].set()
+                        result = super().dispatch("brake", args)
+                        if result.get("state") == "error":
+                            return {**result, "action_id": ident, "physical_state": "unknown",
+                                    "terminal_confirmed": False}
+                        stationary = self._worker.call("chassis.status").get("moving") is False
+                        if stationary and not self._active and owner and owner.startswith("cruzr_move_"):
+                            # An active thread still owes its final stop and ACP;
+                            # do not let another move start before those finish.
+                            self.gate.release(owner)
+                        if action == "stop":
+                            return {"state": "idle", "action_id": ident,
+                                    "physical_state": "stopped" if stationary else "stopping",
+                                    "terminal_confirmed": stationary}
+                        return result
                 if action == "move":
                     _require_confirmation(args)
                     duration = _finite_number(args.get("duration"), "duration")

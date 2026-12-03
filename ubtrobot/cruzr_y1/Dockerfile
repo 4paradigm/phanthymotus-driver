@@ -18,5 +18,5 @@ COPY dds-local.xml /opt/phanthy-motus/dds-local.xml
 COPY deploy/ /deploy/
 COPY common/logsafe.py /deploy/worker/common/logsafe.py
 
-EXPOSE 15748
+EXPOSE 15751
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && python3 /work/main.py"]
