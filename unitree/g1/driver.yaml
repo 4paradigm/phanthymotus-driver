@@ -15,8 +15,6 @@ build_context_extras:
 # its tools (pos_tag, slam_mapping, slam_cloud, spatial) are excluded.
 # `smart_motion` and `safety_harness` are on by default even though absent
 # from config.yaml's plugins block (main.py defaults them to enabled=True).
-# Optional g1_directional_pointing is disabled in config.yaml, so it is not
-# listed in this default catalog. Enabling it exposes point/stop on the canvas.
 cards:
   - { name: mic,                    type: sensor }
   - { name: tts,                    type: actuator }

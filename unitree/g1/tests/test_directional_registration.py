@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 import io
 from pathlib import Path
 import sys
+import threading
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -96,9 +97,9 @@ class Registration(unittest.TestCase):
         self.patcher.start()
         self.addCleanup(self.patcher.stop)
 
-    def make_bundle(self):
+    def make_bundle(self, loco_client=None):
         with redirect_stdout(io.StringIO()):
-            return bundle_class()(self.config, 'g1', self.executor, None, None, None, None)
+            return bundle_class()(self.config, 'g1', self.executor, None, loco_client, None, None)
 
     def test_catalog_start_uses_shared_owner_without_output(self):
         instance = self.make_bundle()
@@ -107,7 +108,7 @@ class Registration(unittest.TestCase):
         self.assertIs(card.backend.motion.executor, arm._stream)
         self.assertIs(card.notify, self.notify)
         schema = card.get_tool()['inputSchema']
-        self.assertEqual(schema['x-resource'], ['arm_l', 'arm_r'])
+        self.assertEqual(schema['x-resource'], ['arm_l', 'arm_r', 'base'])
         self.assertEqual(schema['x-completion']['actions'], ['point'])
         with redirect_stdout(io.StringIO()):
             instance.start_all()
@@ -124,6 +125,107 @@ class Registration(unittest.TestCase):
                          {'state': 'idle'})
         self.assertEqual(instance.dispatch('g1_directional_pointing', {'action': 'start'}),
                          {'state': 'ready'})
+
+    def test_point_fails_closed_before_planning_when_base_is_owned_or_unknown(self):
+        for loco in (None, SimpleNamespace(MotionIdle=lambda: {'available': False}),
+                     SimpleNamespace(MotionIdle=lambda: {})):
+            instance = self.make_bundle(loco)
+            result = instance.dispatch('g1_directional_pointing', {'action': 'point', 'yaw_deg': 0, 'pitch_deg': 0})
+            self.assertEqual(result['error'], 'directional_base_owned_or_unconfirmed')
+            self.assertNotIn('action_id', result)
+        instance = self.make_bundle(SimpleNamespace(MotionIdle=lambda: {'available': True}))
+        for busy, faulted in ((True, False), (False, True)):
+            instance._point_card = SimpleNamespace(busy=busy, faulted=faulted)
+            result = instance.dispatch('g1_directional_pointing', {'action': 'point', 'yaw_deg': 0, 'pitch_deg': 0})
+            self.assertEqual(result['error'], 'directional_base_owned_or_unconfirmed')
+
+    def test_base_move_excluded_through_point_handback_and_stop_still_available(self):
+        instance = self.make_bundle(SimpleNamespace(MotionIdle=lambda: {'available': True}))
+        card = instance._directional_pointing
+        started, released = threading.Event(), threading.Event()
+        card.backend.plan = lambda *_: {'target_q_rad': [0.]*5, 'start_q_rad': [0.]*5}
+
+        def execute(joints, hold, stop, observe, **kwargs):
+            started.set()
+            released.wait(3)
+            raise RuntimeError('cancelled')
+
+        card.backend.execute = execute
+        try:
+            ticket = instance.dispatch('g1_directional_pointing', {'action': 'point', 'yaw_deg': 0, 'pitch_deg': 0})
+            self.assertEqual(ticket['state'], 'accepted')
+            self.assertTrue(started.wait(2))
+            self.assertEqual(instance.dispatch('loco', {'action': 'move'}), {'error': 'directional_base_reserved'})
+            self.assertEqual(instance.dispatch('g1_directional_pointing', {'action': 'stop'})['state'], 'stopping')
+            self.assertEqual(instance.dispatch('loco', {'action': 'move'}), {'error': 'directional_base_reserved'})
+            for verb in ('get_fsm_id', 'stop_move', 'emergency_stop'):
+                self.assertEqual(instance.dispatch('loco', {'action': verb}), {'plugin': 'loco', 'action': verb})
+        finally:
+            released.set()
+            card.stop()
+        self.assertEqual(instance.dispatch('loco', {'action': 'move'}), {'plugin': 'loco', 'action': 'move'})
+
+    def test_point_base_reservation_prevents_competing_move_at_admission(self):
+        instance = self.make_bundle(SimpleNamespace(MotionIdle=lambda: {'available': True}))
+        card = instance._directional_pointing
+        planning, finish_plan, move_entered, release = (threading.Event() for _ in range(4))
+        results = {}
+
+        def plan(*_):
+            planning.set()
+            finish_plan.wait(3)
+            return {'target_q_rad': [0.]*5, 'start_q_rad': [0.]*5}
+
+        def start_point():
+            results['point'] = instance.dispatch(card.PREFIX, {'action': 'point', 'yaw_deg': 0, 'pitch_deg': 0})
+
+        def start_move():
+            move_entered.set()
+            results['move'] = instance.dispatch('loco', {'action': 'move'})
+
+        card.backend.plan = plan
+        card.backend.execute = lambda *args, **kwargs: release.wait(3)
+        point_thread, move_thread = threading.Thread(target=start_point), threading.Thread(target=start_move)
+        point_thread.start()
+        try:
+            self.assertTrue(planning.wait(2))
+            move_thread.start()
+            self.assertTrue(move_entered.wait(2))
+            self.assertEqual(instance.dispatch('loco', {'action': 'emergency_stop'})['action'], 'emergency_stop')
+            finish_plan.set()
+            move_thread.join(2)
+            point_thread.join(2)
+            self.assertEqual(results['point']['state'], 'accepted')
+            self.assertEqual(results['move'], {'error': 'directional_base_reserved'})
+        finally:
+            finish_plan.set()
+            release.set()
+            point_thread.join()
+            if move_thread.ident is not None:
+                move_thread.join()
+            card.stop()
+
+    def test_unconfirmed_handback_keeps_base_reserved_after_acp_error(self):
+        instance = self.make_bundle(SimpleNamespace(MotionIdle=lambda: {'available': True}))
+        card = instance._directional_pointing
+        done = threading.Event()
+        card.notify = lambda *args, **kwargs: done.set()
+        card.backend.plan = lambda *_: {'target_q_rad': [0.]*5, 'start_q_rad': [0.]*5}
+        status = {'ownership_held': True, 'output_active': False, 'release': {'state': 'unknown'}}
+        card.backend.arm = SimpleNamespace(status=lambda: status)
+
+        def failed_release(*args, **kwargs):
+            error = RuntimeError('directional_release_unconfirmed')
+            error.release_failure = {'state': 'unknown'}
+            raise error
+
+        card.backend.execute = failed_release
+        self.assertEqual(instance.dispatch(card.PREFIX, {'action': 'point', 'yaw_deg': 0, 'pitch_deg': 0})['state'], 'accepted')
+        self.assertTrue(done.wait(2))
+        self.assertEqual(instance.dispatch('loco', {'action': 'move'}), {'error': 'directional_base_reserved'})
+        self.assertEqual(instance.dispatch('loco', {'action': 'stop_move'})['action'], 'stop_move')
+        status.update(ownership_held=False, release={'state': 'completed', 'handback_confirmed': True})
+        self.assertEqual(instance.dispatch('loco', {'action': 'move'})['action'], 'move')
 
     def test_disabled_point_leaves_other_catalog_unchanged(self):
         enabled = self.make_bundle()

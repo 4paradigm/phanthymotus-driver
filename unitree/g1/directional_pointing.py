@@ -17,7 +17,7 @@ class DirectionalPointing:
     MAX_HOLD_S = 5.0
     HISTORY_SIZE = 32
 
-    def __init__(self, backend, notify=None):
+    def __init__(self, backend, notify=None, *, base_available=None):
         self.model = backend.kinematics
         self.tolerance = self.model.angular_tolerance_deg
         self.backend = backend
@@ -37,12 +37,14 @@ class DirectionalPointing:
                 raise ValueError('directional_empty_yaw_sector')
         self.receipt_directory = getattr(backend, 'config', {}).get('receipt_directory')
         self.notify = notify
+        self.base_available = base_available
         self._lock = threading.RLock()
         self._active = None
         self._project_stop = None
         self._history = OrderedDict()
         self._enabled = True
         self._closed = False
+        self._handback_pending = False
 
     def get_tool(self):
         tool = {
@@ -84,13 +86,13 @@ class DirectionalPointing:
             props['pitch_deg'].update(minimum=pitch_min, maximum=pitch_max,
                                       description=f'俯仰角 {pitch_min:g} 到 {pitch_max:g} 度，水平为 0，向上为正。')
             props['hold_s']['description'] = '达到指向姿态后保持的秒数，默认 1 秒。'
-            tool['description'] = ('常规运控模式下，G1_23 用固定右手按输入角度指向，'
+            tool['description'] = ('G1_23 在常规运控模式下保持底盘静止，用固定右手按输入角度指向，'
                                    '左臂保持调用起始时的实测姿态。每次从当前姿态规划，'
-                                   '方向相对 torso_link，随躯干朝向变化。任务占用双臂，'
+                                   '方向相对 torso_link。任务占用底盘与双臂，'
                                    f'反馈指向误差不超过 {self.model.angular_tolerance_deg:g} 度'
                                    '并连续保持 hold_s 后完成，'
                                    '通过 ACP 回报指向误差、左臂保持偏差和执行结果。')
-            tool['inputSchema']['x-resource'] = ['arm_l', 'arm_r']
+            tool['inputSchema']['x-resource'] = ['arm_l', 'arm_r', 'base']
         elif self.trial:
             tool['description'] = ('G1_23 现场单次试跑。指定右手方向，保持 1 秒；'
                                    '指向精度待外测。需要现场操作员提供一次性试跑码。')
@@ -108,6 +110,32 @@ class DirectionalPointing:
 
     def stop(self):
         self._stop_active(shutdown=True)
+
+    def _base_reserved(self):
+        # A terminal ACP error can precede the executor confirming handback.
+        if self._handback_pending:
+            try:
+                state = self.backend.arm.status()
+                release = state.get('release') or {}
+                if (state.get('ownership_held') is False and state.get('output_active') is False
+                        and release.get('state') == 'completed' and release.get('handback_confirmed') is True):
+                    self._handback_pending = False
+            except Exception:
+                pass
+        return self._active is not None or self._handback_pending
+
+    def dispatch_base(self, dispatch, action, args):
+        # Queries, lifecycle calls and physical stops must be available even
+        # while IK planning holds the point admission lock.
+        if (action in ('start', 'stop', 'info', 'status', 'check', 'list', 'stop_move',
+                       'emergency_stop', 'interrupt_motion', 'stop_nav', 'pause_nav')
+                or action.startswith(('get_', 'list_'))
+                or (action == 'switch_mode' and args.get('mode') in ('emergency_stop', 'get_current_mode'))):
+            return dispatch(action, args)
+        with self._lock:
+            if self._base_reserved():
+                return {'error': 'directional_base_reserved'}
+            return dispatch(action, args)
 
     def _project_state(self):
         job = self._project_stop
@@ -207,10 +235,14 @@ class DirectionalPointing:
                 return {'error': 'card is stopped'}
             if self._active:
                 return {'error': 'pointing already active'}
+            if self._base_reserved():
+                return {'error': 'directional_handback_pending'}
             try:
                 hold = args.get('hold_s', 1.0)
                 if type(hold) not in (float, int) or not 0.1 <= hold <= self.MAX_HOLD_S:
                     raise ValueError('hold_s must be a number between 0.1 and 5')
+                if self.base_available is not None and self.base_available() is not True:
+                    raise ValueError('directional_base_owned_or_unconfirmed')
                 plan = self._plan(args, hold)
                 if 'start_q_rad' not in plan:
                     self.backend.check_ready(plan['target_q_rad'], hold)
@@ -402,6 +434,9 @@ class DirectionalPointing:
                 logging.getLogger(__name__).error('Point terminal persistence failed for %s (%s)',
                                                   job['id'], type(exc).__name__)
         with self._lock:
+            if lifecycle_evidence.get('release_failure') and not (
+                    isinstance(outcome, dict) and outcome.get('handback_completed') is True):
+                self._handback_pending = True
             self._active = None
             job['done'].set()
         if self.notify:

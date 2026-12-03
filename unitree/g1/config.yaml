@@ -33,7 +33,7 @@ plugins:
       angle_jump_slack_deg: 10
   arm:
     enabled: true
-  # Optional G1_23 fixed-hand pointing through the shared dual-arm executor.
+  # G1_23 fixed-hand pointing requires a stationary base and the shared dual-arm executor.
   # See README before enabling; registration/start never acquires the arms.
   g1_directional_pointing:
     enabled: false

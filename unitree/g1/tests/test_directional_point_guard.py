@@ -1,120 +1,177 @@
-"""Mode gating uses live FSM data and never infers standing from a mode match."""
-import importlib.util
+"""Stationary admission and execution evidence from the existing G1 publishers."""
 import json
-from pathlib import Path
+import math
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-
 import _point_test_helpers
 import directional_stationary as MODULE
-Guard = MODULE.DirectionalStationaryGuard
 
 
-class ModeGuardTests(unittest.TestCase):
+class StationaryGuardTests(unittest.TestCase):
     def setUp(self):
         self.now = 1000.
         self.wall = 1700001000.
-        low_state = SimpleNamespace(snapshot=self.unexpected_lowstate_read)
-        self.guard = Guard(low_state, {'hold_s': .5}, clock=lambda: self.now,
-                           wall_clock=lambda: self.wall)
+        self.guard = MODULE.DirectionalStationaryGuard(
+            None, clock=lambda: self.now, wall_clock=lambda: self.wall)
 
-    def unexpected_lowstate_read(self):
-        self.fail('mode guard read body feedback')
+    def advance(self, delta=.125):
+        self.now += delta
+        self.wall += delta
 
-    def mode(self, fsm_id=500, fsm_mode=0, **extra):
-        self.guard.update_fsm(dict(fsm_id=fsm_id, fsm_mode=fsm_mode, ts=self.wall, **extra))
+    def fsm(self, mode=0, fsm_id=500):
+        self.guard.update_fsm(dict(fsm_id=fsm_id, fsm_mode=mode, ts=self.wall))
+
+    @staticmethod
+    def odom(**changes):
+        return dict({'velocity': [0., 0., 0.], 'position': [1., 2., 3.],
+                     'imu': {'rpy': [0., 0., 0.]}, 'yaw_speed': 0.}, **changes)
+
+    def frame(self, **changes):
+        self.fsm()
+        self.guard.update_odom(self.odom(**changes))
         return self.guard.check()
 
-    def test_first_mode_sample_admits_both_normal_submodes_without_dwell(self):
-        for submode in (0, 1):
-            with self.subTest(submode=submode):
+    def settle(self, **changes):
+        self.frame(**changes)
+        for _ in range(4):
+            self.advance()
+            state = self.frame(**changes)
+        self.assertTrue(state['stationary'], state)
+        return state
+
+    def test_requires_fresh_fsm_and_independently_advancing_odometry(self):
+        self.assertEqual(self.guard.check()['reason'], 'fsm_missing')
+        self.fsm()
+        self.assertEqual(self.guard.check()['reason'], 'odometry_missing')
+        self.guard.update_odom(self.odom())
+        self.assertEqual(self.guard.check()['reason'], 'settling')
+        self.advance(.25)
+        self.fsm()
+        self.assertEqual(self.guard.check()['dwell_s'], 0.)
+        self.advance(.001)
+        self.assertEqual(self.guard.check()['reason'], 'odometry_stale')
+
+    def test_admits_static_normal_mode_after_observed_dwell(self):
+        self.assertEqual(self.settle()['reason'], 'stationary_observed')
+        self.assertEqual(self.guard.check()['dwell_s'], .5)
+
+    def test_old_zero_dwell_profiles_still_require_stationarity_evidence(self):
+        self.guard = MODULE.DirectionalStationaryGuard(
+            None, {'hold_s': 0}, clock=lambda: self.now, wall_clock=lambda: self.wall)
+        self.assertEqual(self.frame()['reason'], 'settling')
+        self.assertEqual(self.guard.check()['required_dwell_s'], .5)
+
+    def test_dwell_is_interrupted_by_each_motion_or_pose_limit(self):
+        cases = [
+            ({'velocity': [0., -.05, 0.]}, 'base_moving'),
+            ({'velocity': [.015, .015, 0.]}, 'base_moving'),
+            ({'velocity': [0., 0., .04]}, 'base_moving'),
+            ({'yaw_speed': -.05}, 'base_turning'),
+            ({'imu': {'rpy': [0., math.radians(15), 0.]}}, 'odometry_tilt'),
+            ({'position': [1., 2.03, 3.]}, 'base_drift'),
+            ({'imu': {'rpy': [0., 0., -.04]}}, 'base_yaw_drift'),
+        ]
+        for changes, reason in cases:
+            with self.subTest(reason=reason, changes=changes):
                 self.setUp()
-                result = self.mode(fsm_mode=submode)
-                self.assertTrue(result['stationary'])
-                self.assertTrue(result['mode_allowed'])
-                self.assertEqual(result['guard_kind'], 'locomotion_mode')
-                self.assertEqual(result['reason'], 'normal_loco_mode')
-                self.assertEqual(result['fsm_mode'], submode)
+                self.settle()
+                self.advance()
+                self.assertEqual(self.frame(**changes)['reason'], reason)
+                self.advance()
+                self.assertEqual(self.frame()['reason'], 'settling')
 
-    def test_walking_turning_and_absent_body_feedback_do_not_veto_mode(self):
-        self.assertTrue(self.mode()['mode_allowed'])
-        for odometry in ({'position': [4., 5., 0.], 'velocity': [1., .5, 0.],
-                          'yaw_speed': .7, 'imu': {'rpy': [.3, .3, .3]}}, {}, None):
-            self.guard.update_odom(odometry)
-            self.assertTrue(self.guard.check()['mode_allowed'])
+    def test_small_heading_difference_across_wrap_stays_eligible(self):
+        self.settle(imu={'rpy': [0., 0., math.pi-.001]})
+        self.advance()
+        self.assertTrue(self.frame(imu={'rpy': [0., 0., -math.pi+.001]})['stationary'])
 
-    def test_switching_out_of_allowed_mode_rejects_current_call(self):
-        for fsm_id, mode in ((0, 0), (4, 0), (501, 0), (500, 2)):
-            self.setUp()
-            self.assertTrue(self.mode()['mode_allowed'])
-            self.now += .01
-            self.wall += .01
-            result = self.mode(fsm_id, mode)
-            self.assertFalse(result['stationary'])
-            self.assertEqual(result['reason'], 'fsm_not_operational')
+    def test_dynamic_and_foreign_modes_revoke_immediately_and_reset_the_dwell(self):
+        for fsm_id, mode in [(500, 1), (500, 2), (0, 0), (501, 0)]:
+            with self.subTest(fsm=(fsm_id, mode)):
+                self.setUp()
+                self.settle()
+                self.advance()
+                self.fsm(fsm_id=fsm_id, mode=mode)
+                self.assertEqual(self.guard.check()['reason'], 'fsm_not_operational')
+                self.advance()
+                self.assertEqual(self.frame()['reason'], 'settling')
 
-    def test_missing_mode_has_no_permission(self):
-        result = self.guard.check()
-        self.assertFalse(result['stationary'])
-        self.assertEqual(result['reason'], 'fsm_missing')
+    def test_invalid_odometry_revokes_previous_observation(self):
+        for frame in [None, {}, self.odom(velocity=[True, 0., 0.]),
+                      self.odom(position=[0., 1.]), self.odom(velocity=[float('inf'), 0., 0.]),
+                      self.odom(imu={'rpy': [0., None, 0.]}), self.odom(yaw_speed='0')]:
+            with self.subTest(frame=frame):
+                self.setUp()
+                self.settle()
+                self.guard.update_odom(frame)
+                self.assertEqual(self.guard.check()['reason'], 'odometry_invalid')
 
-    def test_receipt_and_source_clocks_each_expire_the_sample(self):
+    def test_receipt_and_source_clocks_each_expire_mode(self):
         for local_delta, source_delta in ((.251, .1), (.1, .251), (-.01, 0.), (0., -.01)):
             self.setUp()
-            self.mode()
+            self.settle()
             self.now += local_delta
             self.wall += source_delta
-            self.assertFalse(self.guard.check()['stationary'])
             self.assertEqual(self.guard.check()['reason'], 'fsm_stale')
 
-    def test_exact_timeout_is_inclusive_and_polling_cannot_refresh_it(self):
-        self.mode()
-        self.now += .25
-        self.wall += .25
-        self.assertTrue(self.guard.check()['stationary'])
-        self.now += .001
-        self.assertFalse(self.guard.check()['stationary'])
-
-    def test_repeat_and_older_timestamp_invalidate_until_an_advancing_frame(self):
-        for delta in (0., -.01):
+    def test_discontinuity_in_either_input_requires_new_dwell_even_without_polling(self):
+        for update in ('odom', 'fsm'):
             self.setUp()
-            self.mode()
-            self.guard.update_fsm(dict(fsm_id=500, fsm_mode=1, ts=self.wall+delta))
-            self.assertEqual(self.guard.check()['reason'], 'fsm_time_not_advancing')
-            self.now += .01
-            self.wall += .01
-            self.assertTrue(self.mode(fsm_mode=1)['stationary'])
+            self.settle()
+            for _ in range(3):
+                self.advance()
+                if update == 'odom':
+                    self.guard.update_odom(self.odom())
+                else:
+                    self.fsm()
+            self.advance()
+            self.assertEqual(self.frame()['reason'], 'settling')
 
-    def test_future_timestamp_does_not_block_recovery_by_valid_frame(self):
-        self.guard.update_fsm(dict(fsm_id=500, fsm_mode=0, ts=self.wall+100))
+    def test_tighter_gap_applies_immediately_during_feedback_silence(self):
+        self.guard = MODULE.DirectionalStationaryGuard(
+            None, {'max_sample_gap_s': .125}, clock=lambda: self.now, wall_clock=lambda: self.wall)
+        self.settle()
+        self.advance(.126)
         self.assertEqual(self.guard.check()['reason'], 'fsm_stale')
-        self.assertTrue(self.mode()['stationary'])
+        self.fsm()
+        self.assertEqual(self.guard.check()['reason'], 'odometry_stale')
 
-    def test_invalid_fields_revoke_previous_permission(self):
-        for fields in ({}, None, {'fsm_id': '500', 'fsm_mode': 0, 'ts': self.wall},
-                       {'fsm_id': 500, 'fsm_mode': False, 'ts': self.wall},
-                       {'fsm_id': 500, 'fsm_mode': 0, 'ts': float('nan')},
-                       {'fsm_id': 500, 'fsm_mode': 0, 'ts': True}):
+    def test_expired_source_data_cannot_bridge_dwell_between_fresh_receipts(self):
+        self.settle()
+        for _ in range(3):
+            self.advance(.125)
+            self.guard.update_fsm(dict(fsm_id=500, fsm_mode=0, ts=self.wall-.05*(_+1)))
+            self.guard.update_odom(self.odom())
+        self.assertTrue(self.guard.check()['stationary'])
+        self.advance(.125)
+        self.guard.update_fsm(dict(fsm_id=500, fsm_mode=0, ts=self.wall-.15))
+        self.guard.update_odom(self.odom())
+        self.assertEqual(self.guard.check()['reason'], 'settling')
+
+    def test_bad_fsm_frames_revoke_dwell(self):
+        for diff, reason in ((0., 'fsm_time_not_advancing'), (-.01, 'fsm_time_not_advancing'),
+                             (.25, 'fsm_stale'), (float('nan'), 'fsm_invalid')):
             self.setUp()
-            self.mode()
-            self.guard.update_fsm(fields)
-            self.assertFalse(self.guard.check()['stationary'])
-            self.assertEqual(self.guard.check()['reason'], 'fsm_invalid')
+            self.settle()
+            self.guard.update_fsm(dict(fsm_id=500, fsm_mode=0, ts=self.wall+diff))
+            self.assertEqual(self.guard.check()['reason'], reason)
+            self.advance()
+            self.assertEqual(self.frame()['reason'], 'settling')
+        self.guard.update_fsm({'fsm_id': True})
+        self.assertEqual(self.guard.check()['reason'], 'fsm_invalid')
 
     def test_close_is_final(self):
-        self.mode()
+        self.settle()
         self.guard.close()
-        self.now += .01
-        self.wall += .01
-        self.mode()
-        self.assertEqual(self.guard.check()['reason'], 'closed')
-        self.assertFalse(self.guard.check()['stationary'])
+        self.advance()
+        self.assertEqual(self.frame()['reason'], 'closed')
 
-    def test_node_subscribes_only_to_existing_mode_topic(self):
-        subscriptions = []
-        node = SimpleNamespace(create_subscription=lambda *args: subscriptions.append(args))
+    def test_node_wires_both_inputs_and_invalidates_malformed_frames(self):
+        subscriptions = {}
+        node = SimpleNamespace(create_subscription=lambda typ, topic, callback, qos:
+                               subscriptions.update({topic: callback}))
         modules = {
             'rclpy.node': SimpleNamespace(Node=lambda name: node),
             'rclpy.qos': SimpleNamespace(QoSProfile=lambda **kwargs: kwargs,
@@ -125,13 +182,18 @@ class ModeGuardTests(unittest.TestCase):
         }
         with patch.dict('sys.modules', modules):
             self.assertIs(MODULE.create_stationary_node('ubuntu', self.guard), node)
-        self.assertEqual(len(subscriptions), 1)
-        self.assertEqual(subscriptions[0][1], '/ubuntu/loco/motion_state')
-        receive = subscriptions[0][2]
-        receive(SimpleNamespace(data=json.dumps(dict(fsm_id=500, fsm_mode=1, ts=self.wall))))
-        self.assertTrue(self.guard.check()['mode_allowed'])
-        receive(SimpleNamespace(data='broken json'))
-        self.assertFalse(self.guard.check()['mode_allowed'])
+        self.assertEqual(set(subscriptions), {'/ubuntu/loco/motion_state', '/ubuntu/loco/state'})
+        send_mode = subscriptions['/ubuntu/loco/motion_state']
+        send_odom = subscriptions['/ubuntu/loco/state']
+        for _ in range(5):
+            self.advance()
+            send_mode(SimpleNamespace(data=json.dumps(dict(fsm_id=500, fsm_mode=0, ts=self.wall))))
+            send_odom(SimpleNamespace(data=json.dumps(self.odom())))
+        self.assertTrue(self.guard.check()['stationary'])
+        send_odom(SimpleNamespace(data='not JSON'))
+        self.assertEqual(self.guard.check()['reason'], 'odometry_invalid')
+        send_mode(SimpleNamespace(data='[]'))
+        self.assertEqual(self.guard.check()['reason'], 'fsm_invalid')
 
 
 if __name__ == '__main__':

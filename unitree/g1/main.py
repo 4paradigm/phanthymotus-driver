@@ -89,6 +89,7 @@ class G1DeviceBundle:
         plugins_cfg = cfg.get("plugins", {})
         pointing_cfg = plugins_cfg.get('g1_directional_pointing', {})
         self._directional_monitor = None
+        self._directional_pointing = None
         if pointing_cfg.get('enabled', False):
             if (not plugins_cfg.get('arm', {}).get('enabled', False)
                     or not plugins_cfg.get('loco', {}).get('enabled', False)
@@ -225,7 +226,18 @@ class G1DeviceBundle:
             from directional_stationary import DirectionalStationaryGuard, create_stationary_node
             guard = DirectionalStationaryGuard(self._low_state, pointing_cfg.get('stationary', {}))
             backend = DirectionalBackend(motion, stationary=guard.check, config=pointing_cfg)
-            card = DirectionalPointing(backend, notify=_loco_acp_notify)
+            def directional_base_available():
+                relative = getattr(self, '_point_card', None)
+                try:
+                    if relative is not None:
+                        return not (relative.busy or relative.faulted) and relative.can_start().get('available') is True
+                    if smart_motion is not None:
+                        return smart_motion.get_state().get('base_available') is True
+                    return loco_client.MotionIdle().get('available') is True
+                except Exception:
+                    return False
+
+            card = DirectionalPointing(backend, notify=_loco_acp_notify, base_available=directional_base_available)
             monitor = create_stationary_node(namespace, guard)
             try:
                 executor.add_node(monitor)
@@ -234,6 +246,7 @@ class G1DeviceBundle:
                 monitor.destroy_node()
                 raise
             self._directional_monitor = (guard, monitor, executor)
+            self._directional_pointing = card
             self._plugins.append(card)
             print('[bundle] DirectionalPointing loaded (shared arm executor)')
 
@@ -390,17 +403,22 @@ class G1DeviceBundle:
                     args['_tool_name'] = tool_name  # let multi-tool plugins know which tool was called
                     if tool_name == "g1_directional_pointing":
                         # Preserve scoped stop failures and this card's asynchronous
-                        # lifecycle acknowledgements. Point owns arms, not the base.
+                        # lifecycle acknowledgements, including during handback.
                         return p.dispatch(action, args)
                     point = getattr(self, "_point_card", None)
                     resource = tool_def.get("inputSchema", {}).get("x-resource")
                     is_base = (resource == "base" or isinstance(resource, list) and "base" in resource
                                or tool_name in ("loco", "switch_mode", "switch_mode_expert", "spatial"))
                     interrupts_motion = tool_name == "smart_motion" and action == "interrupt_motion"
-                    if point and tool_name != "loco_relative_move" and (is_base or interrupts_motion) and tool_def["type"] == "actuator":
-                        result = point.dispatch_base(p, action, args)
+                    base_call = (is_base or interrupts_motion) and tool_def["type"] == "actuator"
+                    dispatch = p.dispatch
+                    if base_call and point and tool_name != "loco_relative_move":
+                        dispatch = lambda verb, params: point.dispatch_base(p, verb, params)
+                    directional = getattr(self, '_directional_pointing', None)
+                    if base_call and directional is not None:
+                        result = directional.dispatch_base(dispatch, action, args)
                     else:
-                        result = p.dispatch(action, args)
+                        result = dispatch(action, args)
                     # A plugin that only knows its own verbs declines these
                     # rather than failing at them — see common/lifecycle.py.
                     if action in _lifecycle.LIFECYCLE_ACTIONS and _lifecycle.is_declined(result):

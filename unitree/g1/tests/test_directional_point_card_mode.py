@@ -1,29 +1,27 @@
-import _point_test_helpers
-"""Mode-gated point schema and synthetic executor integration."""
+"""Stationary point schema and synthetic executor integration."""
 import json
 import threading
 from types import SimpleNamespace
 
 import pytest
 
+from _point_test_helpers import Backend, setup
 from directional_pointing import DirectionalPointing
 from directional_stationary import DirectionalStationaryGuard
-from _point_test_helpers import setup
-from _point_test_helpers import Backend
 
 
-def test_walking_schema_reserves_both_arms_and_preserves_point_stop_contract():
+def test_stationary_schema_reserves_base_and_both_arms_and_preserves_point_stop_contract():
     backend = SimpleNamespace(config={}, kinematics=SimpleNamespace(
         solver_mode='bounded_ik', angular_tolerance_deg=3.,
         yaw_limits_deg=(-20., 20.), pitch_limits_deg=(-5., 25.)))
     card = DirectionalPointing(backend)
     tool = card.get_tool()
     schema = tool['inputSchema']
-    assert schema['x-resource'] == ['arm_l', 'arm_r']
+    assert schema['x-resource'] == ['arm_l', 'arm_r', 'base']
     assert '常规运控模式' in tool['description']
     assert 'torso_link' in tool['description']
     assert '左臂保持' in tool['description']
-    assert '静止' not in tool['description']
+    assert '静止' in tool['description']
     assert schema['properties']['action']['enum'] == ['point', 'stop']
     assert schema['x-action-params']['point']['params'] == ['yaw_deg', 'pitch_deg', 'hold_s']
     assert schema['x-action-params']['stop']['required'] == ['action_id']
@@ -31,7 +29,7 @@ def test_walking_schema_reserves_both_arms_and_preserves_point_stop_contract():
     assert schema['x-hooks']['on_interrupt_all']['params'] == {'_interrupt_active': True}
 
 
-def test_walking_card_repeated_calls_have_independent_ids_starts_and_receipts(tmp_path):
+def test_card_repeated_calls_have_independent_ids_starts_and_receipts(tmp_path):
     backend = Backend(str(tmp_path))
     notices = []
     done = threading.Event()
@@ -59,54 +57,68 @@ def test_walking_card_repeated_calls_have_independent_ids_starts_and_receipts(tm
         card.stop()
 
 
-def mode_plant(tmp_path, monkeypatch, submode):
-    backend, arm, sample, channel, stop, _, _, writes, _ = setup(tmp_path, monkeypatch)
+def stationary_plant(tmp_path, monkeypatch):
+    backend, arm, _, channel, stop, _, _, writes, advance = setup(tmp_path, monkeypatch)
     guard = DirectionalStationaryGuard(None, clock=lambda: arm.clock()/1e9,
                                       wall_clock=lambda: 1000.+arm.clock()/1e9)
-    mode = [500, submode]
+    signals = dict(mode=0, vx=0., yaw_rate=0., publish_odom=True)
     last = [None]
-    base_frames = []
 
-    def mode_sample():
+    def observe_base():
         now = arm.clock()
         if now != last[0]:
-            guard.update_fsm({'fsm_id': mode[0], 'fsm_mode': mode[1], 'ts': 1000.+now/1e9})
-            frame = {'velocity': [.4, 0., 0.], 'yaw_speed': .2,
-                     'position': [now/1e9*.4, 0., 0.], 'yaw': now/1e9*.2}
-            guard.update_odom(frame)
-            base_frames.append(frame)
+            guard.update_fsm({'fsm_id': 500, 'fsm_mode': signals['mode'], 'ts': 1000.+now/1e9})
+            if signals['publish_odom']:
+                guard.update_odom({'position': [0., 0., 0.], 'velocity': [signals['vx'], 0., 0.],
+                                   'yaw_speed': signals['yaw_rate'], 'imu': {'rpy': [0., 0., 0.]}})
             last[0] = now
         return guard.check()
 
-    backend.stationary = mode_sample
-    return backend, arm, channel, stop, writes, mode, base_frames
+    backend.stationary = observe_base
+    for _ in range(7):
+        observe_base()
+        advance(.1)
+    assert observe_base()['stationary']
+    return backend, arm, channel, stop, writes, signals, advance
 
 
-@pytest.mark.parametrize('submode', [0, 1])
-def test_mode_allows_synthetic_point_with_walking_base_feedback(tmp_path, monkeypatch, submode):
-    backend, arm, channel, stop, writes, _, base_frames = mode_plant(tmp_path, monkeypatch, submode)
+def test_stationary_base_can_complete_point_and_hand_back(tmp_path, monkeypatch):
+    backend, arm, channel, stop, writes, _, _ = stationary_plant(tmp_path, monkeypatch)
     phases = []
     backend.execute([.1, 0., 0., .1, 0.], .2, stop, lambda phase, q: phases.append(phase))
     assert 'moving' in phases and 'holding' in phases
-    assert len(base_frames) > 100 and base_frames[-1]['position'][0] > base_frames[0]['position'][0]
     assert any(weight > 0. and q[5] > .05 for _, q, weight in writes)
     assert channel.closed and arm.status()['release']['authority_released']
 
 
-def test_operational_mode_loss_during_point_releases_without_new_trajectory(tmp_path, monkeypatch):
-    backend, arm, channel, stop, writes, mode, _ = mode_plant(tmp_path, monkeypatch, 0)
+@pytest.mark.parametrize('signal,value', [('vx', .4), ('yaw_rate', .2), ('mode', 1),
+                                          ('publish_odom', False)])
+def test_point_rejects_unconfirmed_stationarity_before_claim(tmp_path, monkeypatch, signal, value):
+    backend, arm, _, _, writes, signals, advance = stationary_plant(tmp_path, monkeypatch)
+    signals[signal] = value
+    advance(.26 if signal == 'publish_odom' else .004)
+    with pytest.raises(ValueError, match='directional_not_stationary:'):
+        backend.plan([1., 0., 0.], .2)
+    assert arm.session_id is None and not writes
+
+
+@pytest.mark.parametrize('signal,value', [('vx', .4), ('yaw_rate', .2), ('mode', 1),
+                                          ('publish_odom', False)])
+def test_base_motion_or_feedback_loss_releases_point(tmp_path, monkeypatch, signal, value):
+    backend, arm, channel, stop, writes, signals, _ = stationary_plant(tmp_path, monkeypatch)
     transition = []
 
     def observe(phase, q):
         if phase == 'moving' and not transition:
-            mode[:] = [0, 0]
+            signals[signal] = value
             transition.append(len(writes))
 
-    with pytest.raises(RuntimeError, match='fsm_not_operational'):
+    with pytest.raises((RuntimeError, ValueError), match='directional_not_stationary:'):
         backend.execute([.1, 0., 0., .1, 0.], .2, stop, observe)
     assert transition
-    last_q = writes[transition[0]-1][1]
-    assert all(q == last_q for _, q, _ in writes[transition[0]:])
+    if signal != 'publish_odom':
+        last_q = writes[transition[0]-1][1]
+        assert all(q == last_q for _, q, _ in writes[transition[0]:])
     assert channel.closed and arm.status()['release']['authority_released']
 
 
