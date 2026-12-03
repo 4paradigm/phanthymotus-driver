@@ -23,6 +23,9 @@ plugins:
     enabled: false  # merged into robot_status
   battery:
     enabled: true
+  imu:
+    enabled: true
+    publish_rate_hz: 10.0
   system_health:
     enabled: false  # merged into robot_status
   hand_state:
