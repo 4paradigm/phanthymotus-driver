@@ -62,6 +62,15 @@ plugins:
     enabled: true
   camera_waist_depth:
     enabled: true
+  vision_capture:
+    enabled: true
+    output_dir: "/opt/phanthy-motus/data/vision_capture"
+    # Matches Q5's vision_capture defaults: 15 fps, up to 30 s per clip.
+    fps: 15
+    max_duration_s: 30
+    # The relay keeps publishing the last decoded frame even after a camera
+    # stops, so a capture must say how old the frame is and refuse past this.
+    max_frame_age_s: 3.0
   lidar_cloud:
     enabled: true
   battery:

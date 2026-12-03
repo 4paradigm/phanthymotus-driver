@@ -693,6 +693,16 @@ class A3Nodes:
                                 durability=QoSDurabilityPolicy.VOLATILE)
 
         self.streams = {}
+        # One frame per camera stream, kept for vision_capture.  The relay has
+        # already decoded these bytes for the canvas, so a capture is a copy of
+        # work that was done anyway -- not a second subscription that would
+        # double the DDS load and could disagree with what the operator saw.
+        # Only the newest frame is retained: a capture must never build a
+        # backlog, and an old frame is reported as old rather than handed out
+        # as if it were current.
+        self._latest_frames = {}
+        self._latest_frames_lock = threading.Lock()
+        self._key_by_robot_topic = {}
         self._joint_cache = {}
         self._joint_cache_lock = threading.RLock()
         # Joint feedback can be high-rate. Give it a separate mutually
@@ -779,6 +789,7 @@ class A3Nodes:
                             pub.publish(output)
                     return
                 if self._jazzy_relay and key.startswith("camera_"):
+                    self._remember_frame(key, bytes(msg.data))
                     pub.publish(msg)
                     return
                 if re_encode is not None:
@@ -834,6 +845,7 @@ class A3Nodes:
                 # Test doubles and old rclpy releases may not expose callback_group.
                 subscription_node.create_subscription(msg_type, robot_topic, callback, qos or sensor_qos)
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
+            self._key_by_robot_topic[robot_topic] = key
 
         self._encode_and_publish = self._encode_and_publish_frame
 
@@ -1606,10 +1618,44 @@ class A3Nodes:
         output.data = json.dumps(payload, ensure_ascii=False)
         self._imu_pub.publish(output)
 
+    def _remember_frame(self, key, jpeg):
+        """Keep the newest JPEG for a camera stream; ignore anything unwritable.
+
+        Depth streams share this encode path but carry zlib, not JPEG, so the
+        format check is what keeps a depth frame from being written out as a
+        .jpg that is not an image at all.
+        """
+        if not key or not jpeg:
+            return
+        if (self.streams.get(key) or {}).get("format") != "image/jpeg":
+            return
+        with self._latest_frames_lock:
+            entry = self._latest_frames.get(key)
+            # Monotonic per-stream counter: a recorder must prove it encoded a
+            # NEW frame, otherwise a slow camera makes it write the same JPEG
+            # at the requested fps and the video lies about its frame rate.
+            sequence = 1 if entry is None else entry["seq"] + 1
+            self._latest_frames[key] = {"jpeg": bytes(jpeg), "at": time.monotonic(),
+                                        "seq": sequence}
+
+    def latest_frame(self, key):
+        """Newest JPEG for ``key`` as ``(bytes, age_seconds, sequence)``."""
+        with self._latest_frames_lock:
+            entry = self._latest_frames.get(key)
+        if entry is None:
+            return None, None, None
+        return entry["jpeg"], max(0.0, time.monotonic() - entry["at"]), entry["seq"]
+
+    def camera_stream_keys(self):
+        """JPEG camera stream keys currently mirrored, in config order."""
+        return [k for k, stream in self.streams.items()
+                if k.startswith("camera_") and stream.get("format") == "image/jpeg"]
+
     def _encode_and_publish_frame(self, encoder, msg, pub, topic):
         try:
             out = encoder(msg)
             if out is not None:
+                self._remember_frame(self._key_by_robot_topic.get(topic), bytes(out.data))
                 pub.publish(out)
             elif topic not in self._media_failures:
                 self._media_failures.add(topic)
@@ -4661,4 +4707,15 @@ def build_plugins(config, namespace, ros2):
         plugins["spatial_map"] = SpatialMapPlugin(nodes, namespace)
     if enabled("auto_charging"):
         plugins["auto_charging"] = AutoChargingPlugin(nodes)
+    # vision_capture reuses the frames the relay already decoded
+    # (A3Nodes._remember_frame), so it needs no codec of its own and stays
+    # available even where the local re-encode fallback would not work.
+    if enabled("vision_capture"):
+        try:
+            from vision_capture import VisionCapturePlugin
+
+            plugins["vision_capture"] = VisionCapturePlugin(
+                nodes, plugins_cfg.get("vision_capture", {}), acp_notify=_acp_notify)
+        except Exception as exc:
+            print(f"[bundle] vision_capture withheld: {exc}", flush=True)
     return plugins

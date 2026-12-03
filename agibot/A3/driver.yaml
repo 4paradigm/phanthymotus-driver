@@ -27,6 +27,7 @@ cards:
   - { name: camera_chest_depth, type: sensor }
   - { name: camera_waist_rgb, type: sensor }
   - { name: camera_waist_depth, type: sensor }
+  - { name: vision_capture, type: actuator }
   - { name: lidar_cloud,   type: sensor }
   - { name: battery,       type: sensor }
   - { name: estop,         type: sensor }

@@ -205,6 +205,7 @@ FULL_PLUGINS = {
     "skill_play": {"enabled": True},
     "controlled_spatial": {"enabled": True}, "spatial_map": {"enabled": True},
     "auto_charging": {"enabled": True},
+    "vision_capture": {"enabled": True},
 }
 
 
@@ -2850,6 +2851,73 @@ class SpatialMapTests(unittest.TestCase):
         buf = bytes(msg.data)
         *_, point_count = struct.unpack_from("<fffBI", buf, 0)
         self.assertEqual(point_count, 0)
+
+
+class VisionCaptureFrameCacheTests(unittest.TestCase):
+    """Only JPEG streams may feed vision_capture.
+
+    Depth streams share the camera encode path but carry zlib; caching one and
+    handing it to the capture card would write a .jpg that is not an image.
+    """
+
+    def _nodes(self):
+        nodes = device.A3Nodes.__new__(device.A3Nodes)
+        nodes.streams = {
+            "camera_chest_front_d457_rgb": {"topic": "/n/camera_chest_rgb", "format": "image/jpeg"},
+            "camera_chest_front_d457_depth": {"topic": "/n/camera_chest_depth", "format": "image/depth-zlib"},
+        }
+        nodes._latest_frames = {}
+        nodes._latest_frames_lock = threading.Lock()
+        nodes._key_by_robot_topic = {
+            "/hal/chest_front_d457_camera/rgb": "camera_chest_front_d457_rgb",
+            "/hal/chest_front_d457_camera/depth": "camera_chest_front_d457_depth",
+        }
+        return nodes
+
+    def test_depth_stream_is_never_cached_as_a_jpeg(self):
+        nodes = self._nodes()
+        nodes._remember_frame("camera_chest_front_d457_depth", b"\x78\x9cnot-a-jpeg")
+        jpeg, age, sequence = nodes.latest_frame("camera_chest_front_d457_depth")
+        self.assertIsNone(jpeg)
+        self.assertIsNone(age)
+        self.assertIsNone(sequence)
+
+    def test_jpeg_stream_is_cached_with_an_age_and_a_sequence(self):
+        nodes = self._nodes()
+        nodes._remember_frame("camera_chest_front_d457_rgb", b"\xff\xd8jpeg")
+        jpeg, age, sequence = nodes.latest_frame("camera_chest_front_d457_rgb")
+        self.assertEqual(jpeg, b"\xff\xd8jpeg")
+        self.assertIsNotNone(age)
+        self.assertGreaterEqual(age, 0.0)
+        self.assertEqual(sequence, 1)
+        # A recorder must be able to prove it encoded a NEW frame.
+        nodes._remember_frame("camera_chest_front_d457_rgb", b"\xff\xd8second")
+        self.assertEqual(nodes.latest_frame("camera_chest_front_d457_rgb")[2], 2)
+
+    def test_encode_path_maps_robot_topic_back_to_the_stream_key(self):
+        nodes = self._nodes()
+        published = []
+
+        class _Pub:
+            def publish(self, msg):
+                published.append(msg)
+
+        class _Out:
+            data = b"\xff\xd8encoded"
+
+        nodes._encode_and_publish_frame(lambda msg: _Out(), object(), _Pub(),
+                                        "/hal/chest_front_d457_camera/rgb")
+        self.assertEqual(nodes.latest_frame("camera_chest_front_d457_rgb")[0], b"\xff\xd8encoded")
+        self.assertEqual(len(published), 1)
+
+        # The depth topic must not reach the cache even through the same path.
+        nodes._encode_and_publish_frame(lambda msg: _Out(), object(), _Pub(),
+                                        "/hal/chest_front_d457_camera/depth")
+        self.assertIsNone(nodes.latest_frame("camera_chest_front_d457_depth")[0])
+
+    def test_camera_stream_keys_lists_only_jpeg_cameras(self):
+        nodes = self._nodes()
+        self.assertEqual(nodes.camera_stream_keys(), ["camera_chest_front_d457_rgb"])
 
 
 if __name__ == "__main__":

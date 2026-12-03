@@ -16,6 +16,12 @@ ARG A3_AIMDK_SHA256=2ce4ede82a5e82f4724414c0cb82f9966538b7232eef6cf70c96c1b6dd55
 # service, so image codec wheels are intentionally not installed in this image.
 # A manually selected non-relay development run must provide numpy/OpenCV in
 # that interpreter before using the local re-encoding fallback.
+#
+# ffmpeg is still needed: vision_capture records video by piping the relayed
+# JPEG frames into it, exactly as Q5's vision_capture does. That is a container
+# (muxer) tool, not an image codec, so it does not reintroduce the relay's job.
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /tmp/agibot-a3-requirements.txt
 RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${A3_AIMDK_URL}', '/tmp/a3_aimdk-3.2.0-py3-none-any.whl')" && \
     echo "${A3_AIMDK_SHA256}  /tmp/a3_aimdk-3.2.0-py3-none-any.whl" | sha256sum -c - && \
@@ -30,7 +36,7 @@ RUN cd /tmp/a3_ws && \
 
 WORKDIR /work
 COPY common/ /work/common/
-COPY main.py device.py domain_bridge.py config.yaml driver.yaml /work/agibot/A3/
+COPY main.py device.py domain_bridge.py vision_capture.py config.yaml driver.yaml /work/agibot/A3/
 COPY zenoh_bridge.sh jazzy_relay.py jazzy_relay.sh /work/agibot/A3/
 RUN chmod 0755 /work/agibot/A3/zenoh_bridge.sh /work/agibot/A3/jazzy_relay.sh
 COPY resource/ /work/agibot/A3/resource/
