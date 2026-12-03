@@ -2,11 +2,13 @@
 from __future__ import annotations
 import asyncio
 import math
+import os
 import threading
 import time
 from factory_ros import CAMERAS, FactorySensors
 from firmware_rpc import FirmwareRpc
 from native_skills import NativeSkills
+from spatial_backend import SpatialBackend,MapTags
 
 CHASSIS = 'rosa.hardware.grpc.Chassis'
 CAMERA = 'rosa.hardware.grpc.CameraService'
@@ -18,11 +20,13 @@ class NativeBackend:
         self.rpc = rpc or FirmwareRpc()
         self.factory = factory or FactorySensors()
         self.skills = NativeSkills(self.rpc)
+        self.spatial = SpatialBackend(self.rpc,self.skills,MapTags(os.environ.get('CRUZR_Y1_TAGS_PATH','/opt/phanthy-motus/data/cruzr_y1/tags.json')))
         self.camera_lock = threading.RLock()
         self.camera_streams = {}
         self.opened_here = set()
         self.requested_streams = {}
         self._drive_checked_at = float("-inf")
+        self._drive_active=False
 
     def health(self):
         return {**self.snapshots.health(), 'backend': 'external_ros_factory',
@@ -37,6 +41,8 @@ class NativeBackend:
         return await asyncio.to_thread(self.call, method, params)
 
     def call(self, method, params):
+        if method.startswith('spatial.'):
+            return self.spatial.call(method,params)
         if method in ('lift.status', 'lift.hold', 'lift.set_target'):
             service = 'rosa.hardware.grpc.JointControlService'
             ids = self.rpc.call('discovered', service, 'GetJointIds')['ok']['value']
@@ -88,15 +94,28 @@ class NativeBackend:
             if type(watchdog) is not int or not 20 <= watchdog <= 1000:
                 raise ValueError('watchdog_ms_out_of_range')
             if time.monotonic()-self._drive_checked_at > .3:
-                self.skills.assert_factory_idle()
+                self.spatial.idle()
                 self._drive_checked_at = time.monotonic()
+            expiry=params.get('expires_wall_ms')
+            if expiry is not None:
+                if isinstance(expiry,bool) or not isinstance(expiry,(int,float)) or not math.isfinite(expiry):
+                    raise ValueError('invalid_command_expiry')
+                remaining=int(expiry-time.time()*1000)
+                if remaining<20:
+                    if self._drive_active:self.call('chassis.stop',{'if_driver_owned':True})
+                    return {'accepted':False,'expired':True}
+                watchdog=min(watchdog,remaining)
+            self._drive_active=True  # a timeout may still have delivered the command
             self.rpc.call('navigation', CHASSIS, 'Drive', {'velocity': dict(zip(
                 ('linear_x', 'linear_y', 'angular_z'), values)), 'watchdog_timeout': watchdog*1_000_000})
             return {'accepted': True}
         if method in ('chassis.stop', 'chassis.park', 'chassis.enter_free_drive'):
+            if method=='chassis.stop' and params.get('if_driver_owned') and not self._drive_active:
+                return {'accepted':True,'not_driver_owned':True}
             self._drive_checked_at = float('-inf')
             name = {'chassis.stop': 'Stop', 'chassis.park': 'Park', 'chassis.enter_free_drive': 'EnterFreeDrive'}[method]
             self.rpc.call('navigation', CHASSIS, name)
+            self._drive_active=False
             return {'accepted': True}
         if method == 'joints.start':
             return self.factory.start()

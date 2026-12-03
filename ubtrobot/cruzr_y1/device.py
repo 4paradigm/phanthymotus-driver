@@ -117,8 +117,8 @@ def _acp_notify(action_id: str, status: str, result: dict, tool_name: str) -> No
         print(f"[ACP] arm completion failed ({type(exc).__name__})", flush=True)
 
 
-class LocoPlugin:
-    PREFIX = "loco"
+class BaseDriveAdapter:
+    PREFIX = "base_drive"
 
     def __init__(self, config: dict, worker: WorkerClient):
         self._config = config
@@ -150,7 +150,7 @@ class LocoPlugin:
         }
         schema = action_schema(actions, props)
         schema.update({"x-resource": "base", "x-is-dangerous": True})
-        return tool("loco", "actuator", "Cruzr Y1 全向底盘控制；速度仅在保守软件上限内接受。", schema)
+        return tool("base_drive", "actuator", "Cruzr Y1 全向底盘控制；速度仅在保守软件上限内接受。", schema)
 
     def start(self):
         return None
@@ -184,7 +184,7 @@ class LocoPlugin:
                                            watchdog_ms=self._watchdog_ms)
                 return {"state": "accepted", "watchdog_ms": self._watchdog_ms, **result}
             if action == "brake":
-                return {"state": "stopped", **self._worker.call("chassis.stop")}
+                return {"state": "stopped", **self._worker.call("chassis.stop", if_driver_owned=args.get("if_driver_owned",False))}
             if action == "park":
                 return {"state": "accepted", **self._worker.call("chassis.park")}
             if action == "enter_free_drive":
@@ -992,8 +992,10 @@ class BatterySensorPlugin(_JsonSensorPlugin):
 
 
 def build_plugins(config: dict, namespace: str, ros2):
-    from cards import ModelPlugin, MotionGate, TimedLocoPlugin, LocoStatePlugin, ChassisStatePlugin, BuiltinSkillPlugin, FactoryMotionPlugin
+    from cards import ModelPlugin, MotionGate, BaseDrivePlugin, LocoStatePlugin, ChassisStatePlugin, FactoryMotionPlugin
     from lift import LiftPlugin
+    from base_servo import BaseServoPlugin
+    from controlled_spatial import ControlledSpatial
     from camera import CameraCard
     from interaction import MicPlugin, SpeakerPlugin
     plugins = config.get('plugins', {})
@@ -1003,7 +1005,8 @@ def build_plugins(config: dict, namespace: str, ros2):
                           float(worker_cfg.get('timeout_s', 10)))
     gate, model = MotionGate(), ModelPlugin(plugins.get('model', {}))
     cards = []
-    if enabled('loco'): cards.append(TimedLocoPlugin(plugins.get('loco', {}), worker, gate))
+    if enabled('base_drive'): cards.append(BaseDrivePlugin(plugins.get('base_drive', {}), worker, gate))
+    if enabled('base_servo'): cards.append(BaseServoPlugin(plugins.get('base_servo',{}),plugins.get('base_drive',{}),namespace,ros2,worker,gate))
     if enabled('arm'): cards.append(FactoryMotionPlugin(plugins.get('arm', {}), worker, gate))
     if enabled('camera'): cards.append(CameraCard(plugins.get('camera', {}), namespace, worker, ros2))
     for name, cls in (('joints', JointsSensorPlugin), ('imu', ImuSensorPlugin), ('estop', EstopSensorPlugin),
@@ -1012,8 +1015,7 @@ def build_plugins(config: dict, namespace: str, ros2):
         if enabled(name):
             cfg = plugins.get(name, {})
             cards.append(cls(cfg, namespace, worker, ros2, model) if name == 'joints' else cls(cfg, namespace, worker, ros2))
-    for name, skill in (('nav', 'Navigation'), ('localization', 'Localization')):
-        if enabled(name): cards.append(BuiltinSkillPlugin(plugins.get(name, {}), worker, name, skill, 'base', gate=gate))
+    if enabled('controlled_spatial'): cards.append(ControlledSpatial(plugins.get('controlled_spatial',{}),worker,gate))
     if enabled('lift'): cards.append(LiftPlugin(plugins.get('lift', {}), worker, gate))
     if enabled('model'): cards.append(model)
     if enabled('speaker'): cards.append(SpeakerPlugin(namespace, ros2))

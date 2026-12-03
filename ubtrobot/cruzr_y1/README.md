@@ -47,8 +47,9 @@ systemctl --user status cruzr-y1-android.service
 | `model` | 默认打包原厂avatar_v1 URDF，15项实测关节名称均匹配；支持本地覆盖，不依赖SSH。关节图不加载mesh，完整外观另需mesh资产 |
 | `estop`、`chassis_state` | 原生急停及底盘模式、moving、fault；未知不伪装为正常 |
 | `camera` | 多实例：头部/左右腕 RGB-D、前后双目左目、左右ToF；实例选择device_path和rgb/depth，独立topic和启停 |
-| `loco` | 限时速度 `move`、`stop_move`，及明确的 brake/park/free-drive；动作未实机执行 |
-| `nav`、`localization` | 原生 Navigation/Localization 工作流；目录和状态已读取，未发运动任务 |
+| `base_drive` | 限时速度 `move`、`stop_move`，及明确的 brake/park/free-drive；动作未实机执行 |
+| `controlled_spatial` | 原厂建图/保存/选图、按地图UUID打点、重定位、导航一体；地图和状态读取已实测，修改地图及运动未实测 |
+| `base_servo` | 接Navi control/velocity，motus.control/1 六维body twist；默认dry_run，空跑链路已实测 |
 | `arm` | 原生 Motion 工作流 `execute(vendor_action_id,vendor_args,confirm_motion)`；不是任意七关节角度接口 |
 | `lift` | 原生 `joint-torso-lift` 绝对关节位置，单位米，设备配置限位 [-0.4,0.43]；实测位置已读，未执行升降 |
 | `mic` | 交互板麦克风，输出标准 `audio/pcm-16k` AudioChunk，可直接连接 ASR；仅 start 后采集，stop 后恢复本卡开启的麦克风通路 |
@@ -73,7 +74,7 @@ arm保留原厂Motion规划和控制器，不猜测关节命令话题；旧SDK�
 
 原生控制复用现有服务；执行前检查原厂工作流是否空闲，发现操作员任务或未知状态即拒绝接管，不取消他人的任务。该检查不是厂商提供的原子控制权租约，无法阻止其他控制端在检查后同时发送指令；实机测试时应停用其他控制入口。所有运动要求 `confirm_motion=true`，卡片未 start 拒绝动作。
 
-`loco.move` 限速默认 0.1m/s、0.2rad/s，100ms 看门狗，结束后 stop 并等待 moving=false 才 ACP 完成。空闲 loco 的 stop/stop_move 不制动 nav/localization；显式 brake 仍为底盘制动。nav/localization/arm/lift 共享保守的资源门禁，避免本驱动多卡争用。
+`base_drive.move` 限速默认 0.1m/s、0.2rad/s，100ms 看门狗，结束后 stop 并等待 moving=false 才 ACP 完成。空闲 base_drive 的 stop/stop_move 不制动 controlled_spatial；显式 brake 仍为底盘制动。base_drive/base_servo/controlled_spatial/arm/lift 共享保守的资源门禁，避免本驱动多卡争用。
 
 工作流在创建后保存实际 ID，再提交启动；超时不重放命令。取消只表示请求，只有实际终态才能释放资源。lift 依实测位置稳定反馈完成，取消保持当前位置；反馈失败保留资源，后续 cancel 可重新核对。重启驱动后的未知物理动作不会自动恢复/重放，重启前应由操作员核对原厂工作流和硬件状态。
 
@@ -128,3 +129,26 @@ arm当前仍是Motion预置工作流。板上找到了`MetaMove/follow_joint_spa
 config仅存配置，不开启相机；已运行实例修改配置会先停旧流再启动新流。RGB输出`image/jpeg`，depth输出`image/depth-zlib`；路径为`/<ns>/camera/<instance_id>/<channel>`。stop带instance_id只停该实例；无instance_id停止所有实例。原来camera_head/camera_depth等节点需要替换成camera实例。
 
 设备枚举来自已验证原厂实体ID，info列出每台设备支持的通道。头部/左右腕支持rgb和depth；前后双目选左目rgb；左右ToF只支持depth。多个实例选择相同设备/通道时共享底层流租用，最后一个停止才释放；RGB与深度仍各自独立。实例ID经验证并拒绝ROS topic规范化碰撞，实例停止后销毁ROS节点。
+
+
+## 底盘命名、Navi 伺服和一体化空间卡
+
+执行底盘卡改名 `base_drive`，取消旧 `loco` 别名；`loco_state` 是已有的里程计/位姿反馈卡，继续保留。`base_servo` 是独立的连续速度输入卡，不通过MCP逐帧下发速度。两者与controlled_spatial、arm、lift共用资源门禁；显式brake仍为全底盘制动。
+
+将Navi的`control/velocity`连接base_servo，启动时传入`input_topic`，默认`/actucore/navi/cmd`。descriptor在工具、start和info中声明`motus.control/1`、twist、6轴`[vx,vy,vz,wx,wy,wz]`、base_link及m/s/rad/s。Y1仅执行vx/vy/wz，其余轴必须为0；默认上限0.1m/s、0.2rad/s，与base_drive一致，不宣称已验证实机最高速度。
+
+默认`dry_run=true`：接收并校验但不发硬件RPC，便于先检查Navi输出；在配置中显式改为false并start后才执行实际速度。Navi输入按expected_hz（默认10Hz）取最新指令，使用共享ControlSink检查schema、轴数、值、序列/仲裁、生成时间、观测时间、TTL、限幅和步长。观测最大500ms、TTL最大500ms、未来时间容差50ms；300ms指令看门狗和100ms底盘硬件看门狗共同保护；后台最多20Hz刷新硬件看门狗，但不延长原指令TTL。命令过期立即停车，恢复仅接受resume之后的新指令，不重放暂停期间缓存。停车未确认保留资源，不伪报可交接。空闲stop不制动原厂任务；发送过可能到达硬件的速度请求才承担隐式停车责任。每次接管检查同时核对原厂工作流和Navigator状态，拒绝原厂正在导航时接管。
+
+`controlled_spatial`替代独立的nav和localization卡，采用天轶同类动作命名，实际调用Y1协议：
+
+- `start_mapping(map_name,confirm=true)`启动原厂Mapper；使用base_drive/servo手动带动采集。
+- 停止底盘卡后，`stop_mapping(confirm=true)`完成并保存；保存未确认时返回saving/unknown，不伪报完成。卡片stop不会静默丢弃正在采集的地图，需显式stop_mapping。
+- `list_maps`读取真实地图UUID；`load_map(map_uuid,confirm=true)`通过原厂SaveDefaultMapUuid请求选图，再读取活动UUID。返回loading表示尚未确认活动地图，不能当作已定位。
+- `tag_place`、`list_tags`、`untag_place`操作Jetson持久化点，按真实地图UUID隔离。默认`/opt/phanthy-motus/data/cruzr_y1/tags.json`，可用`CRUZR_Y1_TAGS_PATH`覆盖。未指定x/y/yaw时必须有选中地图中的有效tracking定位；不会把odom或MAP_LOADING里的未初始化位姿作为打点坐标。此版本不改原厂marker类型、虚拟墙或道路网络。
+- `relocalize`调用原厂Localization工作流，可选x/y/yaw初始估计及timeout_ms（默认30秒）。它在已有地图上重新估计位姿，不是建立新地图，也不是清零里程计。原技能不支持pause；取消与实际终态通过工作流核对，不能把取消请求当停止完成。
+- `navigate_to_tag`、`navigate_to_pose`使用原厂Navigation工作流，要求选中地图有有效tracking位姿；返回action_id，经ACP报告真实终态。`stop_nav`只取消本卡任务，`action_status`可核对超时后的未知结果。运动要求confirm_motion=true。
+- `get_pose`仅输出有效地图位姿；`get_localization_quality`输出原厂状态枚举，不编造置信度分数。
+
+原厂SLAM三个服务位于导航板3005，Navigator位于3004，与板端配置一致。此版本实测FindAllMaps为空、活动UUID为空、Mapper IDLE、Navigator STOPPED、Localizer MAP_LOADING；因此只确认只读服务连通，未执行建图/保存/选图、打点写入、重定位和导航实机闭环。原厂MAP_LOADING里曾出现未初始化巨大坐标，已过滤。
+
+升级需删除旧loco/nav/localization节点，替换base_drive/controlled_spatial，并根据需要添加base_servo；刷新工具列表后重新开启智能控制。所有能力仍由卡片start显式启用，框架源码和前端未修改。

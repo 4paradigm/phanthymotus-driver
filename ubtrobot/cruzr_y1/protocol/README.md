@@ -1,9 +1,9 @@
 # Installed-firmware gRPC schemas
 
 `firmware-0.10.json` contains base64 FileDescriptorProto records read from the
-installed navigation executable on the user's Cruzr Y1 (firmware
+installed hardware-navigation and SLAM executables on the user's Cruzr Y1 (firmware
 `0.10.0+build.78`). These are protobuf interface metadata, not executable code,
-SDK binaries, credentials or recorded robot data. Only the five descriptor files needed by these adapters are retained; unused
+SDK binaries, credentials or recorded robot data. Only the six descriptor files needed by these adapters are retained; unused
 services/messages and their dependencies have been removed without changing
 field numbers, wire types or retained enum/oneof definitions.
 
@@ -24,3 +24,11 @@ The tablet's Android battery service is not the robot power source. The robot
 PowerManager battery level and charging fields have been read successfully;
 voltage/current/temperature are preserved as raw vendor fields until their
 units are independently verified.
+
+Navigation protocol metadata comes from the installed SLAM executable. The
+read-only GetStatus/FindAllMaps/GetActiveMapUuid calls were verified on ports
+3005 (Mapper, Localizer, MapRepository) and 3004 (Navigator), matching the board
+configuration. Mutating mapping/map-selection calls have offline coverage but
+have not been exercised against the user's live maps. A populated typed
+`mapping_error`, `localization_error`, `navigation_error` or
+`map_manipulation_error` is a failure even when the RPC transport succeeded.

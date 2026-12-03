@@ -7,7 +7,7 @@ from types import SimpleNamespace as Obj
 from unittest.mock import patch
 
 from device import CameraPlugin, DepthCameraPlugin, EstopSensorPlugin, JointsSensorPlugin, WorkerError
-from cards import ModelPlugin, LocoStatePlugin, TimedLocoPlugin, MotionGate, BuiltinSkillPlugin
+from cards import ModelPlugin, LocoStatePlugin, BaseDrivePlugin, MotionGate, BuiltinSkillPlugin
 
 
 class MappingWorker:
@@ -108,7 +108,7 @@ class AdapterTests(unittest.TestCase):
             notifications.append(args)
             done.set()
         gate = MotionGate()
-        card = TimedLocoPlugin({}, worker, gate, notify)
+        card = BaseDrivePlugin({}, worker, gate, notify)
         out = card.dispatch("move", {"vx": .05, "vy": 0, "vyaw": 0,
                                      "duration": .03, "confirm_motion": True})
         self.assertEqual("moving", out["state"])
@@ -124,7 +124,7 @@ class AdapterTests(unittest.TestCase):
             notifications.append(args)
             done.set()
         gate = MotionGate()
-        card = TimedLocoPlugin({}, worker, gate, notify)
+        card = BaseDrivePlugin({}, worker, gate, notify)
         card.dispatch("move", {"vx": 0, "vy": 0, "vyaw": 0, "duration": .01, "confirm_motion": True})
         self.assertTrue(done.wait(2))
         self.assertEqual("error", notifications[0][1])
@@ -134,7 +134,7 @@ class AdapterTests(unittest.TestCase):
         gate = MotionGate()
         gate.claim("nav_action")
         worker = MappingWorker({})
-        card = TimedLocoPlugin({}, worker, gate)
+        card = BaseDrivePlugin({}, worker, gate)
         out = card.dispatch("drive", {"vx": 0, "vy": 0, "wz": 0, "confirm_motion": True})
         self.assertEqual("error", out["state"])
         self.assertEqual([], worker.calls)
@@ -168,7 +168,7 @@ class ReferenceContractTests(unittest.TestCase):
         roles = {c['name']: c['type'] for c in cards}
         self.assertEqual('resource', roles['model'])
         self.assertEqual('sensor', roles['loco_state'])
-        self.assertEqual('actuator', roles['nav'])
+        self.assertEqual('actuator', roles['controlled_spatial'])
         self.assertEqual('actuator', roles['lift'])
 
 
@@ -279,7 +279,7 @@ class LocoLifecycleTests(unittest.TestCase):
         def notify(*args):
             notifications.append(args)
             done.set()
-        card = TimedLocoPlugin({}, worker, gate, notify)
+        card = BaseDrivePlugin({}, worker, gate, notify)
         out = card.dispatch('move', {'vx': .05, 'vy': 0, 'vyaw': 0,
                                      'duration': 60, 'confirm_motion': True})
         try:
@@ -305,7 +305,7 @@ class LocoLifecycleTests(unittest.TestCase):
     def test_stop_failure_retains_cancellation_and_ownership(self):
         worker = MappingWorker({'chassis.stop': WorkerError('offline')})
         gate = MotionGate()
-        card = TimedLocoPlugin({}, worker, gate)
+        card = BaseDrivePlugin({}, worker, gate)
         cancelled = threading.Event()
         card._active = ('cruzr_move_owned', cancelled)
         gate.claim('cruzr_move_owned')
@@ -317,7 +317,7 @@ class LocoLifecycleTests(unittest.TestCase):
 
     def test_idle_lifecycle_stop_does_not_brake_another_cards_navigation(self):
         worker, gate = MappingWorker({}), MotionGate()
-        card = TimedLocoPlugin({}, worker, gate)
+        card = BaseDrivePlugin({}, worker, gate)
         self.assertEqual({'state': 'idle'}, card.dispatch('stop', {}))
         gate.claim('cruzr_nav_owned')
         self.assertEqual({'state': 'idle'}, card.stop())
@@ -328,7 +328,7 @@ class LocoLifecycleTests(unittest.TestCase):
         for owner in (None, 'cruzr_nav_owned', 'cruzr_localization_owned'):
             with self.subTest(owner=owner):
                 worker, gate = MappingWorker({}), MotionGate()
-                card = TimedLocoPlugin({}, worker, gate)
+                card = BaseDrivePlugin({}, worker, gate)
                 if owner is not None:
                     gate.claim(owner)
                 self.assertEqual({'state': 'idle'}, card.dispatch('stop_move', {}))
@@ -339,7 +339,7 @@ class LocoLifecycleTests(unittest.TestCase):
         for action in ('stop', 'stop_move'):
             with self.subTest(action=action):
                 worker, gate = MappingWorker({}), MotionGate()
-                card = TimedLocoPlugin({}, worker, gate)
+                card = BaseDrivePlugin({}, worker, gate)
                 cancelled = threading.Event()
                 card._active = ('cruzr_move_already_completed', cancelled)
                 gate.claim('cruzr_nav_owned')
@@ -350,7 +350,7 @@ class LocoLifecycleTests(unittest.TestCase):
 
     def test_stop_move_failure_retains_cancellation_and_ownership(self):
         worker, gate = MappingWorker({'chassis.stop': WorkerError('offline')}), MotionGate()
-        card = TimedLocoPlugin({}, worker, gate)
+        card = BaseDrivePlugin({}, worker, gate)
         cancelled = threading.Event()
         card._active = ('cruzr_move_owned', cancelled)
         gate.claim('cruzr_move_owned')

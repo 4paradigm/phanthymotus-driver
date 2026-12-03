@@ -149,3 +149,20 @@ loco/nav/localization/arm/lift已补原生协议与离线回归，但没有真�
 移除未使用SDK worker/安装脚本/隧道及其测试、旧角度控制和灯控占位；RPC必要服务器部分保留为rpc.py。去除后端模式开关，只运行实际验证的原生服务路径。此次工具由26收敛为16，实际可用的传感器/控制/音频能力保留；未验证的任意角度控制不冒充可用。
 
 本轮备份：`/home/nvidia/cruzr-y1-backups/20261204-020248-compact/`。所有测试实例已停止，未执行运动。
+
+
+## base_drive / controlled_spatial / base_servo
+
+执行loco更名base_drive；nav和localization合并controlled_spatial，新增Navi伺服base_servo，仍16张工具。loco_state是反馈卡，名称及双端口保持。
+
+从SLAM当前可执行文件提取导航proto元数据，只保留接口定义。配置明确MapRepository为127.0.0.1:3005、Navigator为3004；外挂Jetson只读探测确认Mapper/Localizer/MapRepository均在3005，Navigator在3004。当前FindAllMaps=[]，GetActiveMapUuid空，Mapper IDLE，Navigator STOPPED，Localizer MAP_LOADING。MAP_LOADING中的pose竟有约7.39e20/1.65e19坐标，故非tracking位姿不交付给打点/导航。
+
+Localization v1的instruction schema为可选timeoutMs和pose(position.x/y,rotation)，supports_pause=false，supports_restore=false；其职责是已有地图上定位/重定位，不是odom reset。Navigation v2支持navigateTo/moveLineTo、mapUuid、destination、linearSpeed等，使用原厂工作流核对终态。
+
+controlled_spatial接入建图完成保存、地图列举/选择/删除、按UUID持久打点、重定位、导航到点/坐标及状态/取消。打点存Jetson数据目录，不猜测厂商Marker.type整数含义，不覆盖原厂墙线/路网。地图服务具名错误字段已按存在性解析为失败。地图/动作超时不重放命令，不报告假终态；地图加载请求与活动UUID确认明确区分。
+
+base_servo使用共享ControlSink的motus.control/1检查链和独立线程的过期/看门狗；只有显式start且dry_run=false才发速度。实际ROS域42空跑收到20条Navi格式指令，accepted20/rejected0，pause/resume/stop正常，未执行真实运动。后续补expected_hz限制接收检查频率、恢复清空旧队列，避免高频输入放大步长或重放暂停命令。
+
+本轮备份`/home/nvidia/cruzr-y1-backups/20261204-022135-base-spatial/`。未写入原厂地图、未建图、未发导航/重定位/底盘运动命令；实际地图闭环需在有地图和操作员在场时验收。framework仓库未修改。
+
+最终回归110项通过；无效位姿过滤后，controlled_spatial start/list_maps/get_pose/get_localization_quality/stop实机只读复测正常，get_pose明确available=false。最终base_servo空跑再次accepted20/rejected0，暂停恢复及停止正常，所有被检查传感器保持idle。新增原厂Navigator忙态检查和按本驱动实际速度请求归属的隐式停车，拒绝接管后不制动其他任务。未改framework。

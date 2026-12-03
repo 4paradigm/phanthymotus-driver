@@ -30,7 +30,8 @@ class FirmwareRpc:
                 raise RuntimeError('firmware_schema_dependencies_missing: ' + ','.join(files))
         self.endpoints = endpoints or {'navigation': '192.168.1.4:3000',
                                        'motion': '192.168.1.112:3000', 'interaction': '192.168.1.111:3000',
-                                       'registry': '192.168.1.4:50060'}
+                                       'registry': '192.168.1.4:50060',
+                                       'slam':'192.168.1.4:3005','navigator':'192.168.1.4:3004'}
         self.lock = threading.RLock()
         self.closed = False
         self.channels = {k: grpc.insecure_channel(v, options=[('grpc.max_receive_message_length', 16*1024*1024)])
@@ -71,8 +72,9 @@ class FirmwareRpc:
                 value = next(stream)
             finally:
                 stream.cancel()
-        if 'error' in value.DESCRIPTOR.fields_by_name and value.HasField('error'):
-            raise RuntimeError('firmware_error: ' + str(value.error)[:400])
+        for field in value.DESCRIPTOR.fields:
+            if field.message_type and (field.name == 'error' or field.name.endswith('_error')) and value.HasField(field.name):
+                raise RuntimeError('firmware_error: ' + str(getattr(value,field.name))[:400])
         return self.json.MessageToDict(value, preserving_proto_field_name=True,
                                        always_print_fields_with_no_presence=True)
 

@@ -10,7 +10,8 @@ description: 优必选 Cruzr Y1：底盘、双臂、RGB-D 相机、关节、IMU�
 build_context_extras:
   - ../../common
 cards:
-  - { name: loco, type: actuator }
+  - { name: base_drive, type: actuator }
+  - { name: base_servo, type: actuator }
   - { name: arm, type: actuator }
   - { name: camera, type: sensor }
   - { name: joints, type: sensor }
@@ -20,8 +21,7 @@ cards:
   - { name: loco_state, type: sensor }
   - { name: chassis_state, type: sensor }
   - { name: battery, type: sensor }
-  - { name: nav, type: actuator }
-  - { name: localization, type: actuator }
+  - { name: controlled_spatial, type: actuator }
   - { name: lift, type: actuator }
   - { name: model, type: resource }
   - { name: speaker, type: actuator }

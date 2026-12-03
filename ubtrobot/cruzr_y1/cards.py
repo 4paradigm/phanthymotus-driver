@@ -11,7 +11,7 @@ from uuid import uuid4
 from common.odom import build_interface, build_sample
 from telemetry import source_timing
 from common.vendor_runtime import action_schema, tool
-from device import (_JsonSensorPlugin, LocoPlugin, WorkerError, _finite_number,
+from device import (_JsonSensorPlugin, BaseDriveAdapter, WorkerError, _finite_number,
                     _require_confirmation, _acp_notify)
 
 
@@ -180,7 +180,7 @@ class MotionGate:
                 self.owner = None
 
 
-class TimedLocoPlugin(LocoPlugin):
+class BaseDrivePlugin(BaseDriveAdapter):
     def __init__(self, config, worker, gate, notify=None):
         super().__init__(config, worker)
         self.gate = gate
@@ -215,7 +215,7 @@ class TimedLocoPlugin(LocoPlugin):
                         ident = self._active[0] if self._active else owner
                         if self._active:
                             self._active[1].set()
-                        result = super().dispatch("brake", args)
+                        result = super().dispatch("brake", {**args,"if_driver_owned": action != "brake"})
                         if result.get("state") == "error":
                             return {**result, "action_id": ident, "physical_state": "unknown",
                                     "terminal_confirmed": False}
@@ -262,7 +262,7 @@ class TimedLocoPlugin(LocoPlugin):
                         break
                     self._worker.call("chassis.drive", **velocity, watchdog_ms=self._watchdog_ms)
                 cancelled.wait(min(self._watchdog_ms / 3000.0, max(0, deadline-time.monotonic())))
-            self._worker.call("chassis.stop")
+            self._worker.call("chassis.stop", if_driver_owned=True)
             stationary_deadline = time.monotonic() + 5
             while self._worker.call("chassis.status").get("moving") is not False:
                 if time.monotonic() >= stationary_deadline:
@@ -273,13 +273,13 @@ class TimedLocoPlugin(LocoPlugin):
         except Exception as exc:
             status, result = "error", {"error": str(exc), "physical_outcome": "unknown"}
             try:
-                self._worker.call("chassis.stop")
+                self._worker.call("chassis.stop", if_driver_owned=True)
             except Exception:
                 pass
         finally:
             with self._lock:
                 self._active = None
-            self.notify(ident, status, result, "loco")
+            self.notify(ident, status, result, "base_drive")
 
     def stop(self):
         return self.dispatch("stop", {})

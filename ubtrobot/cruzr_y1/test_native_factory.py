@@ -65,7 +65,7 @@ class NativeFactoryTests(unittest.TestCase):
     def test_chassis_watchdog_uses_documented_nanoseconds_and_no_retry(self):
         rpc = Mock()
         backend = NativeBackend(Mock(), rpc, Mock())
-        backend.skills.assert_factory_idle = Mock()
+        backend.spatial.idle = Mock()
         backend.call('chassis.drive', {'vx': .1, 'vy': 0, 'wz': .2, 'watchdog_ms': 100})
         rpc.call.assert_called_once_with('navigation', CHASSIS, 'Drive',
             {'velocity': {'linear_x': .1, 'linear_y': 0, 'angular_z': .2}, 'watchdog_timeout': 100_000_000})

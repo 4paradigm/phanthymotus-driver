@@ -11,7 +11,7 @@ from pathlib import Path
 
 import yaml
 
-from device import CameraPlugin, LocoPlugin, WorkerClient, WorkerError, build_plugins
+from device import CameraPlugin, BaseDriveAdapter, WorkerClient, WorkerError, build_plugins
 
 
 class FakeWorker:
@@ -69,7 +69,7 @@ class CardContractTests(unittest.TestCase):
 
     def test_loco_requires_confirmation_and_applies_caps(self):
         worker = FakeWorker()
-        card = LocoPlugin({"max_linear_speed_mps": 0.1,
+        card = BaseDriveAdapter({"max_linear_speed_mps": 0.1,
                            "max_angular_speed_rad_s": 0.2,
                            "watchdog_ms": 100}, worker)
         denied = card.dispatch("drive", {"vx": 0.05, "vy": 0.0, "wz": 0.0})
@@ -87,7 +87,7 @@ class CardContractTests(unittest.TestCase):
 
     def test_loco_brake_is_distinct_from_canvas_stop_lifecycle(self):
         worker = FakeWorker()
-        card = LocoPlugin({}, worker)
+        card = BaseDriveAdapter({}, worker)
         self.assertEqual("idle", card.dispatch("stop", {})["state"])
         self.assertEqual("stopped", card.dispatch("brake", {})["state"])
         self.assertEqual("chassis.stop", worker.calls[0][0])
