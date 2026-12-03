@@ -503,6 +503,16 @@ def test_pose2d_without_capture_timestamp_is_rejected_without_motion():
     assert "capture timestamp" in plugin._rejects[-1]
 
 
+def test_sink_values_are_converted_to_raw_integers_before_can():
+    plugin = make_plugin()
+    start(plugin)
+    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    assert plugin.accept(pose_payload(curled=True)) is True
+    assert plugin.hand.client.writes
+    assert all(type(v) is int and 0 <= v <= 255
+               for v in plugin.hand.client.writes[-1])
+
+
 def test_servo_nodes_are_torn_down_by_instance():
     plugin = make_plugin()
     class Node:

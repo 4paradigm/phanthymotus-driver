@@ -622,7 +622,8 @@ class ServoPlugin:
             current = client.get_positions_vector()
             if len(current) != 20:
                 raise RuntimeError(f"device returned {len(current)} positions")
-            command = self._staged_command(stream, current, list(values), time.monotonic())
+            target = [int(max(0, min(255, round(float(v))))) for v in values]
+            command = self._staged_command(stream, current, target, time.monotonic())
             client.set_joint_positions(command)
             if "pending_trajectory" in stream:
                 stream["trajectory"] = stream.pop("pending_trajectory")
