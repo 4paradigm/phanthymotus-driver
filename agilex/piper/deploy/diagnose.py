@@ -75,7 +75,7 @@ def diagnose(endpoint, photos=0):
     def check_cards():
         definitions = {t["name"]: t for t in rpc(endpoint,"tools/list")["tools"]}
         cards = list(definitions)
-        expected = {"arm_control", "joints", "model", "piper_photo", "piper_camera_live"}
+        expected = {"arm_control", "joints", "model", "piper_photo", "piper_camera_live", "piper_camera_depth"}
         optional = "piper_start_readiness"
         if set(cards) - {optional} != expected:
             raise RuntimeError(f"Production tools mismatch: expected {sorted(expected)}, received {sorted(cards)}")
@@ -110,6 +110,7 @@ def diagnose(endpoint, photos=0):
                 report["can"] = host_check(["ip","-details","link","show",interface])
         check("model", check_model)
         check("camera", lambda: call(endpoint, "piper_camera_live", "info"))
+        check("depth", lambda: call(endpoint, "piper_camera_depth", "info"))
         for index in range(photos):
             photo = check(f"photo_{index+1}", lambda: finish_photo(endpoint,
                          call(endpoint,"piper_photo","capture", capture_confirmed=True)))

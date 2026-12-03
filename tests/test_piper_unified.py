@@ -71,7 +71,8 @@ class UnifiedTests(unittest.TestCase):
         self.config['camera'] = {'live': {'enabled': True}}
         tools = {t['name']: t for t in self.bundle.get_all_tools()}
         self.assertEqual(set(tools), {
-            'arm_control', 'joints', 'model', 'piper_photo', 'piper_camera_live', 'piper_start_readiness',
+            'arm_control', 'joints', 'model', 'piper_photo', 'piper_camera_live',
+            'piper_camera_depth', 'piper_start_readiness',
         })
         arm = tools['arm_control']
         self.assertEqual(arm['title'], 'Arm control')

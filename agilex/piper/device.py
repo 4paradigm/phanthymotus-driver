@@ -231,10 +231,13 @@ def build_plugins(config, namespace, ros2):
     from agilex.piper.unified_control import UnifiedControlPlugin
     from agilex.piper.intent_monitor import add_intent_monitor
     from agilex.piper.camera_live import add_camera_live
+    from agilex.piper.camera_depth import PiperCameraDepth
     from agilex.piper.start_readiness import StartReadiness
 
-    plugins = add_intent_monitor([UnifiedControlPlugin(config, namespace, ros2)], config, ros2, joints_card=True)
+    runtime = UnifiedControlPlugin(config, namespace, ros2)
+    plugins = add_intent_monitor([runtime], config, ros2, joints_card=True)
     plugins = add_camera_live(plugins, config, ros2, sensor_card=True)
     readiness = config.get('start_readiness')
-    return [*plugins, StartReadiness(readiness if isinstance(readiness, dict) else {}, namespace, ros2,
-                                    config.get('data_dir', '/opt/phanthy-motus/data/piper'))]
+    return [*plugins, PiperCameraDepth(runtime, ros2),
+            StartReadiness(readiness if isinstance(readiness, dict) else {}, namespace, ros2,
+                           config.get('data_dir', '/opt/phanthy-motus/data/piper'))]

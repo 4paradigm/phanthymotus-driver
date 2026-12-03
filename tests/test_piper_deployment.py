@@ -86,7 +86,7 @@ class PiperDiagnosticTests(unittest.TestCase):
             self.assertEqual(method, 'tools/call')
             name, args = params['name'], params['arguments']
             self.assertIn((name, args.get('action')),
-                          [('arm_control', 'info'), ('model', None), ('piper_camera_live', 'info'),
+                          [('arm_control', 'info'), ('model', None), ('piper_camera_live', 'info'), ('piper_camera_depth', 'info'),
                            ('piper_photo', 'capture'), ('piper_photo', 'info')])
             value = self.bundle.dispatch(name, args)
             if name == 'arm_control':
@@ -106,13 +106,15 @@ class PiperDiagnosticTests(unittest.TestCase):
                 result = diagnose.diagnose('http://fake/mcp')
                 self.assertTrue(result['passed'], result['errors'])
                 self.assertEqual(set(result['cards']), {
-                    'arm_control', 'joints', 'model', 'piper_photo', 'piper_camera_live', 'piper_start_readiness',
+                    'arm_control', 'joints', 'model', 'piper_photo', 'piper_camera_live',
+                    'piper_camera_depth', 'piper_start_readiness',
                 })
                 calls = [p for method, p in self.requests if method == 'tools/call']
                 self.assertEqual(calls, [
                     {'name': 'arm_control', 'arguments': {'action': 'info'}},
                     {'name': 'model', 'arguments': {}},
                     {'name': 'piper_camera_live', 'arguments': {'action': 'info'}},
+                    {'name': 'piper_camera_depth', 'arguments': {'action': 'info'}},
                     {'name': 'arm_control', 'arguments': {'action': 'info'}}])
                 self.host.assert_any_call(['ip', '-details', 'link', 'show', 'can1'])
                 self.assertTrue(result['unchanged'])
