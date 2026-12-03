@@ -316,9 +316,12 @@ def build_descriptor(config: dict) -> dict:
         "joint_names": [f"l20_{i:02d}" for i in range(20)],
         "units": {"position": "raw_u8", "time": "s"},
         "limits": {
+            # 11..14 are protocol-reserved and never serialized. Pin them so a
+            # producer cannot receive an applied verdict for an unactuated axis.
             "lower": [0.0] * 20,
-            "upper": [255.0] * 20,
-            "max_delta_per_step": [float(max_step)] * 20,
+            "upper": [0.0 if i in range(11, 15) else 255.0 for i in range(20)],
+            "max_delta_per_step": [1.0 if i in range(11, 15) else float(max_step)
+                                   for i in range(20)],
         },
         "frame": "hand_base_link",
         "rate": {
@@ -622,6 +625,8 @@ class ServoPlugin:
             "source": f"servo:{instance_id}",
             "values": [float(v) for v in target],
         }
+        # Reserved slots are zero in the 20-vector and cannot be commanded.
+        message["values"][11:15] = [0.0] * 4
         outcome = sink.submit(message)
         if outcome.applied:
             return True

@@ -151,8 +151,10 @@ plugins:
     # 避免某指受阻时拇指永远不动。
     thumb_last_step: false
     stage_window_s: 1.2
-    watchdog_ms: 1000
-    max_obs_age_ms: 500
+    # Jetson IK 20-33 ms, CAN write ~15 ms, control period 33 ms; these bounds
+    # leave margin for pose transport while refusing a half-second-old image.
+    watchdog_ms: 750
+    max_obs_age_ms: 250
     fist_reference: 0.6
     flexion_gain: 1.0
     flexion_gamma: 1.0

@@ -443,6 +443,24 @@ def test_each_subscription_accepts_only_its_own_instance():
     assert plugin._streams["b"]["commands"] == 0
 
 
+def test_descriptor_pins_reserved_slots_and_sink_rejects_them():
+    from common.control import ControlSink, Verdict, parse_descriptor
+    plugin = make_plugin()
+    descriptor = plugin._descriptor
+    assert descriptor.lower[11:15] == (0.0,) * 4
+    assert descriptor.upper[11:15] == (0.0,) * 4
+    applied = []
+    sink = ControlSink(descriptor, lambda values, gripper: applied.append(values))
+    values = [128.0] * 20
+    values[12] = 1.0
+    outcome = sink.submit({"schema": "motus.control/1", "mode": "joint_position",
+        "dof": 20, "seq": 1, "stamp_ms": int(time.time() * 1000),
+        "obs_stamp_ms": int(time.time() * 1000), "ttl_ms": 200,
+        "source": "test", "values": values})
+    assert outcome.verdict == Verdict.REJECTED
+    assert not applied
+
+
 def test_pose2d_without_optional_timestamp_uses_receipt_time():
     plugin = make_plugin()
     start(plugin)
