@@ -78,7 +78,7 @@ class MotionController:
                     self.state = {**self.state, "state": "stopping"}
                 return {"state": "idle"}
             if action == "stop_move":
-                if self.state["state"] in ("preparing", "publishing"):
+                if self.state["busy"]:
                     self.cancel.set()
                     self.state = {**self.state, "state": "stopping"}
                 return dict(self.state)
@@ -93,16 +93,18 @@ class MotionController:
                 return {"error": str(exc), **self.state}
             self.cancel.clear()
             self.state = {"state": "preparing", "busy": True, "action": action}
-            self.worker = Thread(target=self.run, args=(action, args), daemon=True)
+            completion = args.pop("_completion")
+            self.worker = Thread(target=self.run, args=(action, args, completion), daemon=True)
             try:
                 self.worker.start()
             except RuntimeError as exc:
+                completion.close()
                 self.worker = None
                 self.state = {"state": "failed", "busy": False, "message": str(exc)}
                 return {"error": str(exc), **self.state}
             return {**self.state, "accepted": True}
 
-    def run(self, action, args):
+    def run(self, action, args, completion):
         try:
             result = self.move(action, args) or {}
             outcome = {"state": "failed" if result.get("message") else "completed", "busy": False, **result}
@@ -114,6 +116,12 @@ class MotionController:
             if self.cancel.is_set() and outcome["state"] != "failed":
                 outcome["state"] = "stopped"
             self.state = {**self.state, **outcome, "action": action}
+            final = self.state
+        with completion:
+            try:
+                completion.send(final)
+            except (BrokenPipeError, OSError) as exc:
+                print(f"[loco] terminal {action}: {exc}", flush=True)
 
     def call(self, client, request):
         if not client.wait_for_service(timeout_sec=1):
@@ -219,6 +227,34 @@ class MotionController:
             finally:
                 self.input_source(McInputAction.INPUTACTION_DELETE)
                 self.cleanup_source = False
+        if not self.cancel.is_set():
+            self.wait_for_standstill()
+
+    def wait_for_standstill(self):
+        started = time.monotonic()
+        quiet_since = None
+        with self.lock:
+            if self.cancel.is_set():
+                return
+            self.state = {**self.state, "state": "settling"}
+        while not self.cancel.is_set():
+            now = time.monotonic()
+            sample = self.sample
+            if not sample or now - sample[0] > 0.5:
+                raise RuntimeError("收步期间运控状态过期")
+            received, native = sample
+            if native.is_fallen or native.lift_state.is_lifted or native.action_info.action_desc != WALK:
+                raise RuntimeError("收步期间姿态或行走模式已改变")
+            if received > started and not native.is_moving:
+                if quiet_since is None:
+                    quiet_since = received
+                if received - quiet_since >= 0.6:
+                    return
+            else:
+                quiet_since = None
+            if now - started > 4:
+                raise RuntimeError("等待机器人收步超时")
+            self.cancel.wait(0.02)
 
     def close(self):
         self.cancel.set()

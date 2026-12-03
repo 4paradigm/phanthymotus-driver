@@ -1,10 +1,15 @@
 """Motus actions for the Q1 walking controller."""
+import json
 import math
 import multiprocessing
+import os
+import ssl
 import time
-from threading import Lock
+import urllib.request
+from threading import Lock, Thread
+from uuid import uuid4
 
-from common.vendor_runtime import action_schema, tool
+from common.vendor_runtime import action_schema, after_mcp_response, tool
 
 MIN_YAW_DEG_S = math.degrees(0.2)
 MAX_YAW_DEG_S = math.degrees(1.0)
@@ -47,6 +52,29 @@ def move_parameters(args):
     return values
 
 
+def report_completion(receiver, action_id, action):
+    # The motion worker owns the only writer after acceptance. EOF also reports
+    # a reader-process exit to Core, which is waiting in a separate process.
+    with receiver:
+        try:
+            result = receiver.recv()
+        except (EOFError, OSError):
+            result = {"state": "failed", "busy": False, "action": action,
+                      "message": "Q1 运控进程在返回动作结果前退出"}
+    status = {"completed": "completed", "stopped": "cancelled", "failed": "error"}[result["state"]]
+    payload = {"tool": "loco", "action_id": action_id, "status": status,
+               "result": result, "ts": time.time()}
+    endpoint = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
+    req = urllib.request.Request(endpoint + "/api/acp/complete", data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=3, context=ssl._create_unverified_context()) as response:
+            if json.load(response).get("ok") is not True:
+                raise ValueError("Core did not accept completion")
+    except (OSError, ValueError) as exc:
+        print(f"[loco] ACP {action_id}: {exc}", flush=True)
+
+
 class LocoCard:
     PREFIX = "loco"
 
@@ -60,10 +88,12 @@ class LocoCard:
             key: {"type": "number", "description": label, "minimum": low, "maximum": high, "default": default}
             for key, (label, low, high, default) in FIELDS.items()
         })
+        schema["x-resource"] = "base"
+        schema["x-completion"] = {"actions": ["move", *TARGETS], "timeout": 90}
         for field, label, limit, minimum in TARGETS.values():
             schema["properties"][field] = {"type": "number", "description": f"{label}，绝对值至少 {minimum:g}",
                                            "minimum": -limit, "maximum": limit}
-        return tool(self.PREFIX, "actuator", "Q1 定时移动、前后定距和原地定角：稳定站立时自动准备行走模式，折叠或未就绪时返回原因。受理后查询 status，等 busy=false 且 state=completed 再继续工作流。", schema)
+        return tool(self.PREFIX, "actuator", "Q1 定时移动、前后定距和原地定角：稳定站立时自动准备行走模式，折叠或未就绪时返回原因。动作结束后自动上报结果，可用 status 查询或用 stop_move 中止。", schema)
 
     def start(self):
         pass
@@ -86,6 +116,25 @@ class LocoCard:
             if type(value) not in (int, float) or not minimum <= abs(value) <= limit:
                 raise ValueError(f"{label}的绝对值应在 {minimum:g} 到 {limit:g} 之间")
             values = {field: float(value)}
+        if action != "move" and action not in TARGETS:
+            return self.request(action, values)
+
+        receiver, sender = multiprocessing.Pipe(duplex=False)
+        try:
+            with sender:
+                reply = self.request(action, {**values, "_completion": sender})
+            if reply.get("accepted"):
+                action_id = f"q1_loco_{uuid4().hex}"
+                notifier = Thread(target=report_completion, args=(receiver, action_id, action), daemon=False)
+                after_mcp_response(notifier.start)
+                return {**reply, "action_id": action_id}
+        except BaseException:
+            receiver.close()
+            raise
+        receiver.close()
+        return reply
+
+    def request(self, action, values):
         with self.lock:
             self.request_id += 1
             deadline = time.monotonic() + 2

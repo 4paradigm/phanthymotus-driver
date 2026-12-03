@@ -1,10 +1,15 @@
 """Exercise the production card bundle against Q1 SDK services on isolated domains."""
+import json
 import math
+import os
+import queue
 import sys
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from aimdk_msgs.msg import Bms, CommonState, McActionStatus, McCommonState, McFormState, McInputAction, McLocomotionVelocity
 from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcInputSource
@@ -20,6 +25,24 @@ from loco import move_parameters
 
 class LocoTest(unittest.TestCase):
     def setUp(self):
+        self.callbacks = queue.Queue()
+        callbacks = self.callbacks
+
+        class Core(BaseHTTPRequestHandler):
+            def do_POST(self):
+                data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                callbacks.put((self.path, data))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        core = HTTPServer(("127.0.0.1", 0), Core)
+        threading.Thread(target=core.serve_forever, daemon=True).start()
+        self.addCleanup(core.server_close)
+        self.addCleanup(core.shutdown)
+        core_env = patch.dict(os.environ, AGENT_CORE_URL=f"http://127.0.0.1:{core.server_port}")
+        core_env.start()
+        self.addCleanup(core_env.stop)
         ros = DualDomainROS2(87, 88)
         self.robot = Node("simulated_q1", context=ros.ctx_robot)
         ros.executor_robot.add_node(self.robot)
@@ -28,6 +51,7 @@ class LocoTest(unittest.TestCase):
         self.allow_switch = True
         self.delay_switch = False
         self.lifted = False
+        self.moving = False
         self.publish_native = True
         self.rpc_mode = None
         self.sources = []
@@ -73,6 +97,7 @@ class LocoTest(unittest.TestCase):
                 native.input_source.name = "phanthymotus_q1" if self.sources and self.sources[-1][0] == 1001 else "rc"
                 native.action_info.switch_ready = self.allow_switch
                 native.lift_state.is_lifted = self.lifted
+                native.is_moving = self.moving
                 native_pub.publish(native)
 
         self.robot.create_timer(.04, publish_mode)
@@ -108,12 +133,17 @@ class LocoTest(unittest.TestCase):
     def expect_status(self, reply, state):
         self.assertTrue(reply["accepted"], reply)
         self.assertTrue(reply["busy"])
-        self.assertNotIn("action_id", reply)
-        return self.finish(state)
+        result = self.finish(state)
+        path, body = self.callbacks.get(timeout=4)
+        self.assertEqual(path, "/api/acp/complete")
+        self.assertEqual((body["action_id"], body["tool"]), (reply["action_id"], "loco"))
+        self.assertEqual(body["status"], {"completed": "completed", "stopped": "cancelled", "failed": "error"}[state])
+        self.assertEqual(body["result"], {k: v for k, v in result.items() if k != "last_mode"})
+        return result
 
     def test_completion_and_lifecycle(self):
         schema = next(tool["inputSchema"] for tool in self.bundle.get_all_tools() if tool["name"] == "loco")
-        self.assertNotIn("x-completion", schema)
+        self.assertEqual(set(schema["x-completion"]["actions"]), {"move", "move_distance", "rotate"})
         self.assertEqual(self.call("start"), {"state": "ready"})
 
         self.refuse = True
@@ -122,6 +152,7 @@ class LocoTest(unittest.TestCase):
         self.refuse = False
         moved = self.call("move", vx=.25, duration=.15)
         self.expect_status(moved, "completed")
+        self.assertNotEqual(moved["action_id"], failed["action_id"])
         stopping = self.call("move", vx=.25, duration=5)
         self.wait(lambda: self.call("info")["state"] == "publishing")
         self.assertIn("error", self.call("move", vx=.25))
@@ -130,6 +161,27 @@ class LocoTest(unittest.TestCase):
         self.assertIn("error", self.call("move", vx=.25))
         self.assertEqual(self.sources[-1][0], McInputAction.INPUTACTION_DELETE)
         self.assertEqual(self.call("start"), {"state": "ready"})
+
+    def test_timed_completion_waits_for_robot_to_stop(self):
+        reply = self.call("move", vx=.25, duration=.4)
+        self.wait(lambda: bool(self.frames))
+        self.moving = True
+        self.wait(lambda: self.call("status")["state"] == "settling")
+        with self.assertRaises(queue.Empty):
+            self.callbacks.get(timeout=.7)
+        self.moving = False
+        self.expect_status(reply, "completed")
+
+    def test_reader_exit_reports_error_for_accepted_move(self):
+        self.delay_switch = True
+        reply = self.call("move", vx=.25)
+        self.assertTrue(reply["accepted"])
+        self.wait(lambda: bool(self.mode_requests))
+        reader = next(plugin.reader for plugin in self.bundle.plugins if plugin.PREFIX == "battery")
+        reader.kill()
+        reader.join(3)
+        _, completion = self.callbacks.get(timeout=4)
+        self.assertEqual((completion["action_id"], completion["status"]), (reply["action_id"], "error"))
 
     def test_folded_or_unready_move_is_rejected_inline(self):
         for mode in ("STORE_DEFAULT", "BIPED_GROUND_POSE", "STAND_UP", "LYING_DEFAULT", "DAMPING_DEFAULT"):
@@ -194,6 +246,39 @@ class LocoTest(unittest.TestCase):
             imu.publish(msg)
 
         return self.robot.create_timer(.02, step)
+
+    def test_fast_failure_waits_for_acceptance_response(self):
+        import urllib.request
+        from concurrent.futures import ThreadPoolExecutor
+        from common.vendor_runtime import make_handler
+
+        writing, release = threading.Event(), threading.Event()
+        self.refuse = True
+
+        class SlowReply(make_handler(lambda: self.bundle, "test-q1", "test-q1")):
+            def send_json(handler, status, payload):
+                writing.set()
+                release.wait(3)
+                super().send_json(status, payload)
+
+        server = HTTPServer(("127.0.0.1", 0), SlowReply)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        request = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/mcp",
+            data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                             "params": {"name": "loco", "arguments": {"action": "move", "vx": .25}}}).encode())
+        with ThreadPoolExecutor(1) as pool:
+            response = pool.submit(urllib.request.urlopen, request, timeout=6)
+            try:
+                self.assertTrue(writing.wait(3))
+                self.finish("failed")
+                self.assertTrue(self.callbacks.empty())
+            finally:
+                release.set()
+            with response.result() as stream:
+                reply = json.loads(json.load(stream)["result"]["content"][0]["text"])
+        self.expect_status(reply, "failed")
 
     def test_relative_motion(self):
         self.simulate_odometry()

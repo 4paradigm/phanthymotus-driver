@@ -71,6 +71,9 @@ def read_robot(domain, output, stopping, commands=None, loco_state_output=None):
                     reply = {"error": "移动卡请求已超时"}
                 else:
                     reply = motion.handle(action, args)
+                completion = args.pop("_completion", None)
+                if completion is not None:
+                    completion.close()
                 commands.send((request_id, reply))
     finally:
         if motion:
