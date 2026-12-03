@@ -34,6 +34,7 @@ def source(monkeypatch):
             self.publishers[topic] = NS(publish=publish)
             return self.publishers[topic]
         def destroy_publisher(self, publisher): self.destroyed.append(publisher)
+        def destroy_node(self): pass
         def create_subscription(self, *args): return args
         def create_client(self, *args): return NS(service_is_ready=lambda: False)
         def create_timer(self, *args): pass
@@ -46,7 +47,10 @@ def source(monkeypatch):
             return NS(header=NS(frame_id=target, stamp=NS(sec=stamp.nanoseconds//10**9, nanosec=stamp.nanoseconds%10**9)), child_frame_id=child,
                       transform=NS(translation=NS(x=.2, y=.1, z=1.), rotation=NS(x=0., y=0., z=s, w=s)))
     class Listener:
-        def __init__(self, buffer, node): self.context = node.context; self.closed = False
+        def __init__(self, buffer, node):
+            self.node = node
+            self.context = node.context
+            self.closed = False
         def unregister(self): self.closed = True
     class Image:
         def __init__(self): self.header = NS()
@@ -306,6 +310,62 @@ def test_missing_tf_dependency_preserves_real_image_worker(source, monkeypatch):
     assert source.running and source.count == 1 and source.error is None
     packet = json.loads(source.events[0][1].data)
     assert packet['status'] == 'unavailable' and 'tf2' in packet['reason']
+
+
+def test_last_card_stop_with_a_queued_tf_callback_can_restart_both_cards(source, monkeypatch):
+    source.managed = True
+    source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
+    color, depth = (m.RgbdInputCard(source, kind) for kind in ('color', 'depth'))
+    color.start()
+    depth.start()
+    color.stop()
+    assert source.running
+
+    entered, release = threading.Event(), threading.Event()
+    listener = source.body_mount.listener
+    def take_tf():
+        entered.set()
+        assert release.wait(2)
+        if listener.closed:
+            raise RuntimeError('cannot use Destroyable because destruction was requested')
+
+    listener.node.executor.jobs.put(take_tf)
+    assert entered.wait(1)
+    stopper = threading.Thread(target=depth.stop)
+    stopper.start()
+    try:
+        assert source.stop_event.wait(1)
+        stopper.join(.1)
+    finally:
+        release.set()
+        stopper.join(2)
+    assert not stopper.is_alive()
+    # Drain a later image callback to observe any pending executor failure.
+    drained = threading.Event()
+    source._source_executor.jobs.put(drained.set)
+    assert drained.wait(1), source.error
+    geometry = source.geometry
+    with monkeypatch.context() as patch:
+        patch.setattr(source, '_work', lambda: None)
+        depth.start()
+        color.start()
+    source.geometry, source.registered = geometry, True
+    emit(source, STAMP+1)
+    assert [topic for topic, _ in source.events] == [source.root+'/body_mount', source.color_topic, source.depth_topic]
+
+
+def test_tf_executor_fault_invalidates_mount_while_images_continue(source):
+    mount = source.body_mount
+    def fail_tf():
+        raise RuntimeError('TF receive failure')
+
+    mount.listener.node.executor.jobs.put(fail_tf)
+    mount._tf_thread.join(1)
+    assert not mount._tf_thread.is_alive()
+    emit(source)
+    packet = json.loads(source.events[0][1].data)
+    assert packet['status'] == 'unavailable' and 'TF receive failure' in packet['reason']
+    assert 'matrix' not in packet and source.count == 1
 
 
 def test_restart_closes_listener_and_changes_epoch_with_driver_body_frame_override(source, monkeypatch):

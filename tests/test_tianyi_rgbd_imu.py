@@ -45,6 +45,7 @@ class Node:
         self.subscriptions[topic] = callback
         self.subscription_qos[topic] = qos
         return callback
+    def destroy_node(self): pass
     def create_client(self, *args): return NS(service_is_ready=lambda: False)
     def create_timer(self, *args): pass
     def get_clock(self): return NS(now=lambda: NS(nanoseconds=self.now_ns))
@@ -71,7 +72,9 @@ class CallbackExecutor:
     def __init__(self, context):
         self.context = context; self.nodes = []; self.stopped = threading.Event(); self.error = None
         self.jobs = queue.Queue()
-    def add_node(self, node): self.nodes.append(node)
+    def add_node(self, node):
+        self.nodes.append(node)
+        node.executor = self
     def spin_once(self, timeout_sec):
         if self.error: raise RuntimeError(self.error)
         try: job = self.jobs.get(timeout=timeout_sec)

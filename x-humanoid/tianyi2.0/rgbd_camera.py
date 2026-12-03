@@ -119,6 +119,45 @@ class _MountNode:
             publisher.destroy()
 
 
+class _TianyiBodyMount(BodyMountSource):
+    """Release TF subscriptions only after their executor has finished taking messages."""
+    def __init__(self, context, output, root, **kwargs):
+        from rclpy.executors import SingleThreadedExecutor
+        from rclpy.node import Node
+        source = Node('tianyi_body_mount_tf', context=context)
+        super().__init__(_MountNode(source, output), root, **kwargs)
+        self._executor = SingleThreadedExecutor(context=context)
+        self._executor.add_node(source)
+        self._stop_tf = threading.Event()
+        self._tf_thread = threading.Thread(target=self._spin_tf, name='tianyi_body_mount_tf', daemon=True)
+        self._tf_thread.start()
+
+    def _spin_tf(self):
+        from rclpy.executors import ExternalShutdownException, ShutdownException
+        try:
+            while not self._stop_tf.is_set() and self.node.context.ok():
+                self._executor.spin_once(timeout_sec=.05)
+        except (ExternalShutdownException, ShutdownException):
+            pass
+        except Exception as error:
+            with self._lock:
+                self._setup_reason = f'body mount TF callbacks: {error}'
+                self.reset()
+
+    def close(self):
+        if self._executor is None:
+            return
+        self._stop_tf.set()
+        self._executor.wake()
+        self._tf_thread.join(timeout=5)
+        if self._tf_thread.is_alive():
+            raise RuntimeError('body mount TF callbacks did not stop')
+        self._executor.shutdown()
+        super().close()
+        self.node.source.destroy_node()
+        self._executor = None
+
+
 _MIN_IMAGE_AGE_NS = -50_000_000
 _MAX_IMAGE_AGE_NS = 500_000_000
 _STARTUP_CLOCK_MIN_FRAMES = 15
@@ -134,7 +173,7 @@ class RgbdCameraPlugin:
     def __init__(self, config, namespace, ros2, *, managed=False):
         import rclpy
         from rclpy.context import Context
-        from rclpy.executors import MultiThreadedExecutor, SingleThreadedExecutor
+        from rclpy.executors import SingleThreadedExecutor
         from rclpy.node import Node
         self.root = '/' + namespace + '/camera/rgbd'
         self.managed, self.clients = managed, {}
@@ -203,9 +242,7 @@ class RgbdCameraPlugin:
         self.body_mount = None
         self._camera_executor = None
         self.imu_node = None
-        # TF has its own callback group. An image callback waiting on a bridge
-        # write under self.lock must leave a worker available for native TF.
-        self._source_executor = MultiThreadedExecutor(num_threads=2, context=self._source_context)
+        self._source_executor = SingleThreadedExecutor(context=self._source_context)
         self._source_shutdown = threading.Event()
         self._source_executor.add_node(self.sub_node)
         self._source_context.on_shutdown(self._shutdown_source)
@@ -450,7 +487,7 @@ class RgbdCameraPlugin:
                 self._attach_imu()
                 if self.body_mount is not None:
                     self.body_mount.close()
-                self.body_mount = BodyMountSource(_MountNode(self.sub_node, self.pub_node), self.root,
+                self.body_mount = _TianyiBodyMount(self._source_context, self.pub_node, self.root,
                     body_frame=os.environ.get('CAMERA_BODY_FRAME', 'base_link'),
                     camera_frame=lambda: self.geometry['frame_id'] if self.geometry is not None else None,
                     clock_id=lambda: self.clock, capture_evidence=self.estimate_evidence)
