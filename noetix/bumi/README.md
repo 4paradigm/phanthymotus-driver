@@ -183,6 +183,26 @@ sudo systemctl enable noetix-video-capture.service
 sudo systemctl start noetix-video-capture.service
 ```
 
+## Camera 实时防抖开关
+
+在 `camera` Card 的齿轮配置中开启“相机防抖”（`stabilize`，默认关闭），
+保存后即时生效，无需重启。部署默认值也可在 `config.yaml` 的
+`plugins.camera.stabilize` 中设置。VOP 继续连接原来的 Camera 输出即可。
+
+防抖在现有相机子进程内、JPEG/Z16 编码之前执行：使用光流、RANSAC 和
+150 ms 因果轨迹平滑，补偿平移与小角度旋转；四边各裁约 6%，输出仍为
+640×480。RGB 与对齐深度使用同一变换，深度采用最近邻采样，保持像素对应。
+关闭开关后恢复原图；切换、丢帧或光流丢失时重新建立轨迹。算法不增加目标
+跟踪或补造检测结果，也不能恢复曝光模糊。
+
+开启时，两路输出使用同一个 `_stabilized` 光学坐标系；由于逐帧变换不具有
+固定内参，`camera_info` 使用独立的 `/stabilized` 标识，静态几何声明为
+`unknown`，避免消费者继续套用原镜头标定。依赖相机几何的下游 Card 应在
+切换后重启以刷新声明。视觉里程计的原始 RGB-D 分支继续使用未经防抖的帧。
+
+RGB 与对齐深度使用同一 frameset 的接收时间戳和光学坐标系；这是编解码前的
+接收时间，不代表已测定硬件曝光时间或 RGB-D 物理同步精度。
+
 ## `camera` / `depth` 声明自己的镜头参数（`motus.camera/1`）
 
 两张卡片的 `info()` 各带一份 `camera_info`。消费者按**自己绑的那个话题**去查，

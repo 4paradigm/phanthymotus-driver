@@ -2334,7 +2334,7 @@ class SpeakerPlugin:
 
 # ── CameraPlugin (sensor, subprocess) ────────────────────────────────────────
 
-def _camera_subprocess(namespace: str):
+def _camera_subprocess(namespace: str, stabilize: bool = False):
     """Camera subprocess — captures Realsense D435i color+depth, publishes to ROS2."""
     # Match the Q5 camera worker's child-process logging protection.
     # Idempotent when the launcher has already installed it before importing device.
@@ -2386,6 +2386,18 @@ def _camera_subprocess(namespace: str):
     depth_topic = f"/{namespace}/camera/depth"
     color_pub = node.create_publisher(_CompressedImage, color_topic, _QOS)
     depth_pub = node.create_publisher(_CompressedImage, depth_topic, _QOS)
+
+    from std_msgs.msg import Bool
+    stabilizer = None
+
+    def set_stabilize(msg):
+        nonlocal stabilize, stabilizer
+        if stabilize != bool(msg.data):
+            stabilize = bool(msg.data)
+            stabilizer = None
+
+    node.create_subscription(
+        Bool, f"/{namespace}/camera/stabilize", set_stabilize, _CONTROL_QOS)
 
     pipeline = rs.pipeline()
     config = rs.config()
@@ -2503,28 +2515,47 @@ def _camera_subprocess(namespace: str):
             t0 = _time.monotonic()
             source_frames = pipeline.wait_for_frames(timeout_ms=1000)
             t_wait = _time.monotonic() - t0
+            # Both media messages describe this frameset. Stamp before codec
+            # work so JPEG/Z16 encode time cannot manufacture a pair offset.
+            # This is receipt time, not a measured hardware capture timestamp.
+            frame_stamp = node.get_clock().now().to_msg()
 
             frames = align_to_color.process(source_frames)
 
             color_frame = frames.get_color_frame()
-            if color_frame:
-                color_image = _np.asanyarray(color_frame.get_data())
+            depth_frame = frames.get_depth_frame()
+            color_image = _np.asanyarray(color_frame.get_data()) if color_frame else None
+            depth_image = _np.asanyarray(depth_frame.get_data()) if depth_frame else None
+            if stabilize:
+                if color_image is None:
+                    # No RGB motion estimate: do not mix an unwarped depth
+                    # frame into the stabilized pixel grid.
+                    depth_image, stabilizer = None, None
+                else:
+                    if stabilizer is None:
+                        from camera_stabilization import CameraStabilizer
+                        stabilizer = CameraStabilizer()
+                    color_image, depth_image = stabilizer.process(
+                        color_image, depth_image, _time.monotonic())
+            optical_frame = f"{namespace}_rgb_optical" + ("_stabilized" if stabilize else "")
+            t_enc = 0.0
+            if color_image is not None:
                 t1 = _time.monotonic()
                 jpeg_bytes = encode_jpeg(color_image)
                 t_enc = _time.monotonic() - t1
                 msg = _CompressedImage()
-                msg.header.stamp = node.get_clock().now().to_msg()
+                msg.header.stamp = frame_stamp
+                msg.header.frame_id = optical_frame
                 msg.format = "jpeg"
                 msg.data = array('B', jpeg_bytes)
                 color_pub.publish(msg)
 
-            depth_frame = frames.get_depth_frame()
-            if depth_frame:
-                depth_image = _np.asanyarray(depth_frame.get_data())
+            if depth_image is not None:
                 import zlib as _zlib
                 compressed = _zlib.compress(depth_image.tobytes(), 1)
                 msg = _CompressedImage()
-                msg.header.stamp = node.get_clock().now().to_msg()
+                msg.header.stamp = frame_stamp
+                msg.header.frame_id = optical_frame
                 msg.format = "16UC1; compressedDepth zlib"
                 msg.data = array('B', compressed)
                 depth_pub.publish(msg)
@@ -2620,6 +2651,13 @@ class CameraPlugin:
         self._proc: subprocess.Popen | None = None
         self._frame_node = _CameraFrameNode(self._color_topic)
         executor.add_node(self._frame_node)
+        from std_msgs.msg import Bool
+        self._stabilize = plugin_config.get("stabilize", False) is True
+        self._stabilize_pub = self._frame_node.create_publisher(
+            Bool, f"/{namespace}/camera/stabilize",
+            QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
+                       history=HistoryPolicy.KEEP_LAST, depth=1,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL))
         # What the RealSense reported about itself, keyed by stream name. Filled
         # in by the stdout forwarder below once the pipeline negotiates a
         # profile; empty until then, which is why `camera_specs` also carries a
@@ -2640,7 +2678,7 @@ class CameraPlugin:
         with self._intrinsics_lock:
             intrinsics = dict(self._intrinsics)
         try:
-            return declare(tool_name, topic, fmt, intrinsics)
+            return declare(tool_name, topic, fmt, intrinsics, stabilize=self._stabilize)
         except Exception as exc:                              # noqa: BLE001
             # A declaration this driver cannot build is a bug in this driver,
             # and it must not take the camera's `info()` down with it — the
@@ -2656,6 +2694,16 @@ class CameraPlugin:
                 "multiInstance": False,
                 "description": f"Bumi Realsense D435i color camera — 640x480 JPEG @ 30fps. Publishes to {self._color_topic}",
                 "inputSchema": {"type": "object", "properties": {}},
+                "configSchema": {
+                    "type": "object",
+                    "properties": {
+                        "stabilize": {
+                            "type": "boolean", "title": "相机防抖", "default": False,
+                            "description": "即时切换电子防抖；RGB 和深度同步变换，四边各裁约 6%，保持分辨率。",
+                            "scope": "shared",
+                        },
+                    },
+                },
                 "topic_out": [{"topic": self._color_topic, "format": "image/jpeg"}],
             },
             {
@@ -2676,7 +2724,8 @@ class CameraPlugin:
              # Protect import-time output as well as the child entry point.
              "import sys; sys.path.insert(0, '/work'); "
              "from common import logsafe; logsafe.install(check_fd=False); "
-             f"from device import _camera_subprocess; _camera_subprocess({self._namespace!r})"],
+             f"from device import _camera_subprocess; "
+             f"_camera_subprocess({self._namespace!r}, stabilize={self._stabilize!r})"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
         )
         def _fwd():
@@ -2708,6 +2757,14 @@ class CameraPlugin:
         return self._frame_node.wait_for_frame(after_sequence, timeout_s)
 
     def dispatch(self, action: str, args: dict) -> dict | None:
+        if action == "config" and args.get('_tool_name', 'camera') == 'camera':
+            if 'stabilize' in args:
+                if type(args['stabilize']) is not bool:
+                    return {"state": "error", "error": "stabilize must be a boolean"}
+                from std_msgs.msg import Bool
+                self._stabilize = args['stabilize']
+                self._stabilize_pub.publish(Bool(data=self._stabilize))
+            return {"state": "configured", "stabilize": self._stabilize}
         if action == "start":
             return {"state": "running"}
         if action == "stop":
@@ -2721,6 +2778,7 @@ class CameraPlugin:
             if tool_name in topic_map:
                 topic, fmt = topic_map[tool_name]
                 return {"state": "running",
+                        "stabilize": self._stabilize,
                         "topic_out": [{"topic": topic, "format": fmt}],
                         "camera_info": self._camera_info(tool_name, topic, fmt)}
             return {"state": "running"}
