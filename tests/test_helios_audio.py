@@ -313,11 +313,14 @@ def test_speaker_prerolls_silence_only_after_a_pause():
         HeliosSpeaker({"speaker_preroll_ms": 5000}, ros=FakeRos(), mixer=FakeMixer())
 
 
-def test_service_allows_only_alsa_through_a_read_only_dev_bind():
+def test_service_allows_alsa_through_a_read_only_dev_bind():
     import re
     from pathlib import Path
     service = (Path(__file__).resolve().parents[1] / "rokae/helios/deploy/service.yml").read_text()
-    assert re.findall(r'"c (\d+:[\d*]+) rw"', service) == ["116:*"]
+    rules = re.findall(r'"c (\d+:[\d*]+) rw"', service)
+    assert "116:*" in rules  # every ALSA card: the USB mic array enumerates late and renumbers
+    # Besides ALSA only the camera/IMU V4L2 nodes and capture-vi channels (tested in test_helios_camera).
+    assert {rule.split(":")[0] for rule in rules} == {"81", "504", "116"}
     assert "- /dev:/dev:ro" in service
     assert not re.search(r"^\s*(devices|privileged|cap_add):", service, re.M)
 

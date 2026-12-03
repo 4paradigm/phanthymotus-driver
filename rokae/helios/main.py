@@ -13,6 +13,8 @@ from types import SimpleNamespace
 from common.vendor_runtime import DriverBundle, load_config, make_handler, resolve_namespace, start_registration
 from .device import HeliosJoints
 from .battery import HeliosBattery
+from .camera import HeliosCamera
+from .imu import HeliosImu
 from .audio import HeliosMic, HeliosSpeaker
 
 
@@ -26,9 +28,12 @@ def main():
     rclpy.init(context=context, domain_id=int(os.environ.get("ROS_DOMAIN_ID", "42")))
     executor = SingleThreadedExecutor(context=context)
     ros2 = SimpleNamespace(ctx_core=context, executor_core=executor)
-    plugins = [HeliosJoints(config, resolve_namespace(config), ros2),
-               HeliosBattery(config, resolve_namespace(config), ros2),
-               HeliosMic(config, resolve_namespace(config), ros2),
+    namespace = resolve_namespace(config)
+    plugins = [HeliosJoints(config, namespace, ros2),
+               HeliosBattery(config, namespace, ros2),
+               HeliosCamera(config, namespace, ros2),
+               HeliosImu(config, namespace, ros2),
+               HeliosMic(config, namespace, ros2),
                HeliosSpeaker(config, ros2)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
@@ -48,7 +53,7 @@ def main():
         spin = threading.Thread(target=executor.spin, daemon=True)
         spin.start()
         start_registration(port, config, "rokae-helios-driver")
-        print(f"[helios] joints/battery/mic/speaker MCP listening on 127.0.0.1:{port}", flush=True)
+        print(f"[helios] joints/battery/camera/imu/mic/speaker MCP listening on 127.0.0.1:{port}", flush=True)
         server.serve_forever()
     finally:
         executor.shutdown()
