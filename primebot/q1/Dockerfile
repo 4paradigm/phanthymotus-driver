@@ -24,7 +24,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=interface-builder /q1_ws/install/ /q1_ws/install/
 COPY deploy/service.yml /deploy/service.yml
 COPY common/ common/
-COPY main.py battery.py camera_rgb.py robot.py config.yaml primebot/q1/
+COPY main.py battery.py camera_rgb.py robot.py config.yaml /work/primebot/q1/
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 EXPOSE 15748
 ENTRYPOINT []
