@@ -382,13 +382,6 @@ class IntentControlPlugin(PiperPlugin):
         return {'state': 'stopping' if affected else 'stopped', 'operation_stopping': affected,
                 'motor_torque_released': False}
 
-    def read_gripper_snapshot(self):
-        snapshot = super().read_gripper_snapshot()
-        with self.task_lock:
-            snapshot['task'] = {'task_id': self.task.get('task_id')}
-        snapshot['reasons'] = english_values(snapshot['reasons'])
-        return snapshot
-
     def read_monitor_snapshot(self):
         result = super().read_monitor_snapshot()
         with self.task_lock:

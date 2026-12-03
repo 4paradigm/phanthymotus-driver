@@ -5,6 +5,8 @@ is retained through IntentControlPlugin; hardware commands remain PiPER SDK.
 """
 from copy import deepcopy
 from dataclasses import asdict
+import logging
+from threading import Lock
 import time
 
 from common.vendor_runtime import action_schema
@@ -12,6 +14,7 @@ from agilex.piper.intent_control import CONTROL, IntentControlPlugin, public_err
 from agilex.piper.intent_motion import (DirectionUnavailable, checked_state, cartesian_start_check,
                                        end_pose, JOG_SPEED_PERCENT)
 from agilex.piper.intent_teaching import exit_teaching_and_hold
+from agilex.piper.monitor import _RosPublisher
 from agilex.piper.path_capability import path_capability, adapter_serial
 from agilex.piper.completion import ActionCompletions, run_async
 from agilex.piper.user_motion import (vector, target_pose, joint_target, execute_target,
@@ -20,6 +23,7 @@ from agilex.piper.user_motion import (vector, target_pose, joint_target, execute
 
 USER_TASKS = {'move', 'pose', 'set_joints', 'reset', 'set_gripper_opening'}
 OFFICIAL_ZERO_JOINTS = (0., 0., 0., 0., 0., 0.)
+GRIPPER_FIELDS = ('width_mm', 'effort_nm', 'enabled', 'error_code', 'feedback_time')
 
 
 def array_property(title, description, size, default=None, *, allow_null=False):
@@ -39,6 +43,10 @@ class UnifiedControlPlugin(IntentControlPlugin):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.completions = ActionCompletions(self)
+        self._gripper_stream_lock = Lock()
+        self._gripper_stream = None
+        self._gripper_stream_generation = 0
+        self._gripper_stream_failed = False
 
     def run_async(self, name, action, args):
         return run_async(self, name, action, args, error_text=public_error)
@@ -46,9 +54,56 @@ class UnifiedControlPlugin(IntentControlPlugin):
     def acp_complete(self, action_id, status, result, name):
         return self.completions.send(action_id, status, result, name)
 
+    def _gripper_topics(self):
+        if self.ros2 is None or self.ros2.ctx_core is None:
+            return []
+        namespace = self.topic.rsplit('/', 1)[0]
+        return [{'topic': f'{namespace}/state/gripper', 'format': 'data/json'}]
+
+    def start(self, name=None):
+        result = super().start(name)
+        if name == CONTROL:
+            return {**result, 'topic_out': self._gripper_topics()}
+        topics = self._gripper_topics() if name is None else []
+        if topics:
+            with self._gripper_stream_lock:
+                if self._gripper_stream is None:
+                    self._gripper_stream_generation += 1
+                    generation = self._gripper_stream_generation
+                    self._gripper_stream_failed = False
+                    namespace = self.topic.rsplit('/', 1)[0].strip('/')
+                    self._gripper_stream = _RosPublisher(self.ros2, f'{namespace}/gripper', topics, .1,
+                                                        lambda: self._publish_gripper(generation))
+        return result
+
     def stop(self):
-        super().stop()
-        self.completions.wait()
+        with self._gripper_stream_lock:
+            stream, self._gripper_stream = self._gripper_stream, None
+        try:
+            if stream is not None:
+                stream.close()
+        finally:
+            super().stop()
+            self.completions.wait()
+
+    def _publish_gripper(self, generation):
+        with self._gripper_stream_lock:
+            if self._gripper_stream is None or generation != self._gripper_stream_generation:
+                return
+            try:
+                sample = self._read_gripper_feedback()
+                gripper = sample['gripper'] or {}
+                frame = {field: gripper.get(field) for field in GRIPPER_FIELDS}
+                frame.update(state=sample['state'], feedback_age_ms=sample.get('feedback_age_ms'),
+                             reason=sample.get('reason'))
+                self._gripper_stream.publish('data/json', frame)
+            except Exception as exc:
+                # Keep failures on this timer from stopping the shared ROS executor.
+                if not self._gripper_stream_failed:
+                    logging.getLogger(__name__).warning('Gripper feedback stream failed: %s', exc)
+                self._gripper_stream_failed = True
+            else:
+                self._gripper_stream_failed = False
 
     def return_preset(self):
         # Only an explicitly recorded new preset overrides the SDK zero target.
@@ -152,8 +207,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
                        'x-completion': {'actions': sorted(USER_TASKS.intersection(actions)), 'timeout': 90}})
         schema['x-action-params'].pop('select_action')
         arm['inputSchema'] = schema
-        # Each sensor card owns its own stream; Arm control has no data output.
-        arm['topic_out'] = []
+        arm['topic_out'] = self._gripper_topics()
         arm['description'] = ('One arm: tool-relative Move, absolute/relative joint targets, gripper, Stop and Get status. '
                               'Every control action first exits stationary teaching and holds measured joints when supported, '
                               'then computes and executes the requested target. Failed takeover cancels the action. '
@@ -185,7 +239,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
         allowed = set(schema['x-action-params'].get(action, {}).get('params', []))
         declared = set(schema['properties']) | {'rotation_deg', 'pose_mm_deg', 'motion_mode'}
         unknown = set(args) - declared - {'action', '_tool_name', 'instance_id'}
-        if action in {'info', 'get_status'} and args.get('input_topic') == '':
+        if action in {'info', 'get_status', 'read_feedback'} and args.get('input_topic') == '':
             unknown.discard('input_topic')
         if unknown:
             raise ValueError('Unexpected parameters for this action: ' + ', '.join(sorted(unknown)))
@@ -229,16 +283,21 @@ class UnifiedControlPlugin(IntentControlPlugin):
             if action == 'get_status':
                 return super().dispatch_sync('info', args)
             if action == 'read_feedback':
-                snapshot = self.read_gripper_snapshot()
-                grip = snapshot['gripper']
-                if grip is None:
-                    reasons = snapshot['reasons']
-                    reason = reasons.get('gripper') or reasons.get('connection') or 'No fresh gripper feedback.'
-                    return {'state': 'unavailable', 'gripper': None, 'reason': public_error(reason)}
-                return {'state': 'ok', 'gripper': grip,
-                        'message': f"Opening {grip['width_mm']:g} mm, torque {grip['effort_nm']:+g} N·m",
-                        'feedback_age_ms': max(0, round((time.time() - grip['feedback_time']) * 1000))}
+                return self._read_gripper_feedback()
+            if action == 'info':
+                return {**super().dispatch_sync(action, args), 'topic_out': self._gripper_topics()}
         return super().dispatch_sync(action, args)
+
+    def _read_gripper_feedback(self):
+        snapshot = self.read_gripper_snapshot()
+        grip = snapshot['gripper']
+        if grip is None:
+            reasons = snapshot['reasons']
+            reason = reasons.get('gripper') or reasons.get('connection') or 'No fresh gripper feedback.'
+            return {'state': 'unavailable', 'gripper': None, 'reason': public_error(reason)}
+        return {'state': 'ok', 'gripper': grip,
+                'message': f"Opening {grip['width_mm']:g} mm, torque {grip['effort_nm']:+g} N·m",
+                'feedback_age_ms': max(0, round((time.time() - grip['feedback_time']) * 1000))}
 
     def _enter_action_control(self, driver):
         """One guarded takeover before resolving any user movement/gripper target.

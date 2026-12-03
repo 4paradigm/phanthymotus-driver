@@ -72,8 +72,7 @@ class UnifiedTests(unittest.TestCase):
     def test_three_card_schema_topics_and_legacy_request_rejection(self):
         self.config['camera'] = {'live': {'enabled': True}}
         tools = {t['name']: t for t in self.bundle.get_all_tools()}
-        self.assertEqual(set(tools), {'arm_control', 'joints', 'model', 'piper_photo',
-                                     'piper_camera_live', 'piper_camera_depth', 'piper_grasp_check'})
+        self.assertEqual(set(tools), {'arm_control', 'joints', 'model', 'piper_photo', 'piper_camera_live', 'piper_camera_depth'})
         arm = tools['arm_control']
         self.assertEqual(arm['title'], 'Arm control')
         schema = arm['inputSchema']
@@ -105,22 +104,65 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual({(card['name'], card['type']) for card in definition['cards']},
                          {(tool['name'], tool['type']) for tool in bundle.get_all_tools()})
 
-    def test_grasp_feedback_uses_shared_receiver_without_reconnecting(self):
-        with patch.object(self.runtime, 'connected', side_effect=AssertionError('connect')):
-            tool = 'piper_grasp_check'
-            result = self.bundle.dispatch(tool, {'action': 'read_feedback'})
-            self.assertEqual(result['state'], 'ok')
-            self.assertEqual(result['gripper']['width_mm'], self.sdk.width)
-            self.runtime.disconnect()
-            result = self.bundle.dispatch(tool, {'action': 'read_feedback'})
-            self.assertEqual(result['state'], 'unavailable')
-            self.assertIsNone(result['gripper'])
-            self.assertEqual(self.sdk.calls, [])
+    def test_read_feedback_uses_only_the_connected_gripper(self):
+        self.runtime.motion_enabled = False
+        schema = self.runtime.get_tools()[0]['inputSchema']
+        self.assertEqual(schema['x-action-params']['read_feedback']['params'], [])
+        msg = self.sdk.GetArmGripperMsgs()
+        msg.gripper_state.grippers_effort = -175
+        with patch.object(self.sdk, 'GetArmGripperMsgs', return_value=msg), patch.object(self.driver, 'get_state') as arm_state:
+            result = self.call('read_feedback', width_mm=50, input_topic='')
+        arm_state.assert_not_called()
+        self.assertEqual(result['state'], 'ok')
+        self.assertEqual(result['gripper']['width_mm'], self.sdk.width)
+        self.assertEqual(result['gripper']['effort_nm'], -0.175)
+        self.assertGreaterEqual(result['feedback_age_ms'], 0)
+        self.assertEqual(self.sdk.calls, [])
 
-    def test_incomplete_gripper_message_reads_as_unavailable(self):
-        with patch.object(self.runtime.driver, 'get_gripper', side_effect=AttributeError('time_stamp')):
-            result = self.bundle.dispatch('piper_grasp_check', {'action': 'read_feedback'})
-        self.assertEqual(result['state'], 'unavailable')
+    def test_gripper_stream_exposes_the_arm_topic_and_stops_with_the_driver(self):
+        self.runtime.motion_enabled = False
+        self.runtime.ros2 = SimpleNamespace(ctx_core=object())
+        topic = [{'topic': '/piper_arm1/piper/state/gripper', 'format': 'data/json'}]
+        with patch('agilex.piper.unified_control._RosPublisher') as publisher:
+            self.runtime.start()
+            tick = publisher.call_args.args[4]
+            stream = publisher.return_value
+            self.assertEqual(publisher.call_args.args[2:4], (topic, .1))
+            self.assertEqual(self.runtime.get_tools()[0]['topic_out'], topic)
+            self.assertEqual(self.call('info', input_topic='')['topic_out'], topic)
+            self.assertEqual(self.call('start')['topic_out'], topic)
+            publisher.assert_called_once()
+            tick()
+            fmt, frame = stream.publish.call_args.args
+            self.assertEqual(fmt, 'data/json')
+            self.assertEqual(frame['width_mm'], self.sdk.width)
+            self.assertEqual(frame['state'], 'ok')
+            self.sdk.frozen = True
+            tick()
+            self.assertIsNone(stream.publish.call_args.args[1]['width_mm'])
+            self.assertEqual(stream.publish.call_args.args[1]['state'], 'unavailable')
+            self.assertEqual(self.sdk.calls, [])
+            with patch.object(stream, 'publish', side_effect=RuntimeError('transport failed')):
+                with self.assertLogs('agilex.piper.unified_control', level='WARNING'):
+                    tick()
+            stream.publish.reset_mock()
+            tick()
+            stream.publish.assert_called_once()
+            self.runtime.stop()
+            stream.close.assert_called_once()
+            self.runtime.start()
+            stream.publish.reset_mock()
+            tick()
+            stream.publish.assert_not_called()
+
+    def test_read_feedback_reports_missing_or_stale_samples(self):
+        self.sdk.frozen = True
+        self.assertIn('stale', self.call('read_feedback')['reason'])
+        with patch.object(self.driver, 'get_gripper', side_effect=AttributeError('time_stamp')):
+            self.assertEqual(self.call('read_feedback')['state'], 'unavailable')
+        self.runtime.disconnect()
+        with patch.object(self.runtime, 'connected', side_effect=AssertionError('reconnect')):
+            self.assertIsNone(self.call('read_feedback')['gripper'])
 
     def test_start_status_and_default_selection_are_passive(self):
         self.call('start')
