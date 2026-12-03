@@ -1905,15 +1905,17 @@ class LedPlugin:
                         return {**self._info(), "accepted": True, "applied": False}
                     now = time.monotonic()
                     current = self._current_state()
-                    # Follow G1's priority rules while retaining AS2W's error hold.
+                    # Idle bypasses ordinary priority, except for the holds below.
                     if ((current == "error" and state != "error")
                             or (current == "speaking" and state == "idle"
                                 and now - self._state_ts < 1.0)
                             or (state not in ("idle", "error")
                                 and self._PRIORITY[state] <= self._PRIORITY[current])):
                         return {**self._info(), "accepted": True, "applied": False}
-                    self._state = state
-                    self._state_ts = now
+                    # Reasserting an active error must not renew its deadline.
+                    if state != "error" or current != "error":
+                        self._state = state
+                        self._state_ts = now
                     self._mode = "auto"
                 else:
                     self._mode = "auto"

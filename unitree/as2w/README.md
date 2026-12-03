@@ -230,9 +230,10 @@ follows G1's priority order: `error > speaking > thinking > hearing > idle`.
 Lower-priority ordinary states and repeated ordinary states are ignored until
 the current state ends or expires; repeated events do not extend its timeout.
 `idle` ends a state except during the first second of `speaking` or the
-3-second error hold. Error preemption enables automatic feedback; after its
-hold the LED returns to idle. These are interaction states, not robot task
-success/failure indicators.
+3-second error hold. Repeated errors within an active hold retain the first
+error's timestamp; an error received after expiry starts a new hold. Error
+preemption enables automatic feedback; after its hold the LED returns to idle.
+These are interaction states, not robot task success/failure indicators.
 
 Hook registration and invocation reuse the platform mechanism. Automatic
 `hearing`/`speaking` feedback requires the platform to emit those events; the
