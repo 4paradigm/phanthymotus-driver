@@ -235,4 +235,10 @@ def build_plugins(config, namespace, ros2):
 
     runtime = UnifiedControlPlugin(config, namespace, ros2)
     plugins = add_intent_monitor([runtime], config, ros2, joints_card=True)
-    return [*add_camera_live(plugins, config, ros2, sensor_card=True), PiperCameraDepth(runtime, ros2)]
+    plugins = [*add_camera_live(plugins, config, ros2, sensor_card=True), PiperCameraDepth(runtime, ros2)]
+    three_view = config.get('three_view') or {}
+    if three_view.get('enabled', False):
+        from agilex.piper.three_view_card import ThreeViewLive
+
+        plugins.append(ThreeViewLive(namespace, ros2, three_view))
+    return plugins
