@@ -302,7 +302,10 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
                             ok({"content": [{"type": "text", "text": json.dumps(jsonable(result), ensure_ascii=False)}]})
                         finally:
                             for callback in callbacks:
-                                callback()
+                                try:
+                                    callback()
+                                except Exception as exc:
+                                    print(f"[mcp] {name} post-response callback failed: {exc}", flush=True)
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:

@@ -63,7 +63,7 @@ class MotionController:
             raise ValueError("运控尚未就绪，请等机器人站稳且模式可切换后再试")
         return info
 
-    def handle(self, action, args):
+    def handle(self, action, args, completion=None):
         with self.lock:
             if action == "info":
                 mode = self.sample[1].action_info.action_desc if self.sample else None
@@ -93,12 +93,10 @@ class MotionController:
                 return {"error": str(exc), **self.state}
             self.cancel.clear()
             self.state = {"state": "preparing", "busy": True, "action": action}
-            completion = args.pop("_completion")
             self.worker = Thread(target=self.run, args=(action, args, completion), daemon=True)
             try:
                 self.worker.start()
             except RuntimeError as exc:
-                completion.close()
                 self.worker = None
                 self.state = {"state": "failed", "busy": False, "message": str(exc)}
                 return {"error": str(exc), **self.state}

@@ -67,12 +67,12 @@ def read_robot(domain, output, stopping, commands=None, loco_state_output=None):
                     request_id, expiry, action, args = commands.recv()
                 except EOFError:
                     break
+                completion = args.pop("_completion", None)
                 if time.monotonic() > expiry:
                     reply = {"error": "移动卡请求已超时"}
                 else:
-                    reply = motion.handle(action, args)
-                completion = args.pop("_completion", None)
-                if completion is not None:
+                    reply = motion.handle(action, args, completion)
+                if completion is not None and not reply.get("accepted"):
                     completion.close()
                 commands.send((request_id, reply))
     finally:

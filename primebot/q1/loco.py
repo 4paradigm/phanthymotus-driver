@@ -125,8 +125,13 @@ class LocoCard:
                 reply = self.request(action, {**values, "_completion": sender})
             if reply.get("accepted"):
                 action_id = f"q1_loco_{uuid4().hex}"
-                notifier = Thread(target=report_completion, args=(receiver, action_id, action), daemon=False)
-                after_mcp_response(notifier.start)
+                def start_notifier():
+                    try:
+                        Thread(target=report_completion, args=(receiver, action_id, action), daemon=False).start()
+                    except RuntimeError:
+                        report_completion(receiver, action_id, action)
+
+                after_mcp_response(start_notifier)
                 return {**reply, "action_id": action_id}
         except BaseException:
             receiver.close()
