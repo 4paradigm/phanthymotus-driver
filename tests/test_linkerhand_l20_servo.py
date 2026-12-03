@@ -477,14 +477,16 @@ def test_model_modes_require_verified_calibration_assets():
         make_plugin(mapping_mode="calibrated", calibration_verified=False)
 
 
-def test_pose2d_without_optional_timestamp_uses_receipt_time():
+def test_pose2d_without_capture_timestamp_is_rejected_without_motion():
     plugin = make_plugin()
     start(plugin)
     plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
     payload = pose_payload()
     payload.pop("timestamp")
-    assert plugin.accept(payload) is True
-    assert plugin._streams["card1"]["last_command_ms"] > 0
+    before = len(plugin.hand.client.writes)
+    assert plugin.accept(payload) is False
+    assert len(plugin.hand.client.writes) == before
+    assert "capture timestamp" in plugin._rejects[-1]
 
 
 def test_servo_nodes_are_torn_down_by_instance():

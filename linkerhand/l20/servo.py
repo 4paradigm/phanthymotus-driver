@@ -966,8 +966,9 @@ class ServoPlugin:
             landmarks = payload.get("landmarks")
             if landmarks is None:
                 raise ValueError("motus.hand/1 payload has no landmarks")
-            stamp = payload.get("obs_stamp_ms") or payload.get("stamp_ms") \
-                or int(time.time() * 1000)
+            stamp = payload.get("obs_stamp_ms") or payload.get("stamp_ms")
+            if stamp is None:
+                raise ValueError("motus.hand/1 payload has no capture timestamp")
             return [{
                 "handedness": str(payload.get("handedness") or ""),
                 "landmarks": landmarks,
@@ -980,12 +981,10 @@ class ServoPlugin:
             raise ValueError("expected sensor/pose2d payload with persons[]")
         timestamp = payload.get("timestamp")
         if timestamp is None:
-            # sensor/pose2d requires persons[] but treats timestamps as an
-            # optional extension. Use receipt time so a compliant producer
-            # without timestamps is still driven; the age gate remains local.
-            obs_ms = int(time.time() * 1000)
-        else:
-            obs_ms = int(float(timestamp) * 1000)
+            # Receipt time is not observation time: a queued/delayed frame
+            # would look fresh and could move the hand. Refuse motion instead.
+            raise ValueError("sensor/pose2d payload has no capture timestamp")
+        obs_ms = int(float(timestamp) * 1000)
 
         names = payload.get("keypoint_names") or []
         offsets = {}
