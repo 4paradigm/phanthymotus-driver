@@ -23,7 +23,7 @@ COPY --from=sdk_builder /q1_ws/install/ /q1_ws/install/
 WORKDIR /work
 COPY deploy/service.yml /deploy/service.yml
 COPY common/ common/
-COPY main.py battery.py robot.py loco_state.py config.yaml primebot/q1/
+COPY main.py battery.py robot.py loco.py motion.py relative_motion.py loco_state.py config.yaml primebot/q1/
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 EXPOSE 15748
 ENTRYPOINT []

@@ -34,10 +34,11 @@ def source_state(sample, now_ms):
 
 
 class LocoStateReader:
-    def __init__(self, node, output):
+    def __init__(self, node, output, observe_pose=None):
         from nav_msgs.msg import Odometry
         from rclpy.qos import qos_profile_sensor_data
 
+        self.observe_pose = observe_pose
         self.output = output
         self.readings = []
         self.motion = None
@@ -61,6 +62,8 @@ class LocoStateReader:
 
         stamp = msg.header.stamp
         source_stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        if self.observe_pose is not None:
+            self.observe_pose(source_stamp_ns, pose, twist)
         self.readings.append((wall_time_ms(), source_stamp_ns, pose, twist))
 
     def observe_motion(self, msg):

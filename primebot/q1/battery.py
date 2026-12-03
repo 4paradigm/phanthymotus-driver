@@ -16,7 +16,7 @@ RESTART_DELAY_S = 5
 class BatteryCard:
     PREFIX = "battery"
 
-    def __init__(self, namespace, ros, robot_domain, loco_state_output=None):
+    def __init__(self, namespace, ros, robot_domain, commands=None, loco_state_output=None):
         self.topic = f"/{namespace}/{self.PREFIX}"
         self.output = [{"topic": self.topic, "format": "data/json"}]
         self.node = Node("primebot_q1_battery", context=ros.ctx_core)
@@ -27,6 +27,7 @@ class BatteryCard:
         self.active = True
         # Fast DDS profiles are process-wide. Only the vendor reader uses the physical LAN.
         self.robot_domain = robot_domain
+        self.commands = commands
         self.loco_state_output = loco_state_output
         self.mp = multiprocessing.get_context("spawn")
         self.stopping = self.mp.Event()
@@ -54,7 +55,7 @@ class BatteryCard:
 
     def spawn_reader(self):
         self.receiver, sender = self.mp.Pipe(duplex=False)
-        self.reader = self.mp.Process(target=read_robot, args=(self.robot_domain, sender, self.stopping, self.loco_state_output),
+        self.reader = self.mp.Process(target=read_robot, args=(self.robot_domain, sender, self.stopping, self.commands, self.loco_state_output),
                                       daemon=True)
         self.reader.start()
         sender.close()

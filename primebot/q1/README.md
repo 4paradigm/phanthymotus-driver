@@ -57,3 +57,7 @@ docker run --rm --network none \
 ## Walking state and odometry
 
 The read-only `loco_state` card samples the native `/odom` and motion state on the robot DDS domain. The 10 Hz display stream `/primebot_q1/loco/state` includes body pose and walking mode. The standard `/primebot_q1/state/odom` output carries `motus.odom/1` base odometry. See the [field measurements](里程计验证事项.md).
+
+## Locomotion
+
+Use the `loco` card on the canvas. The timed `move(vx, vy, vyaw, duration)` accepts body velocities in m/s and degrees/s for 0.1–5 s. Select `move_distance(distance_m)` for forward or backward travel (positive forward), or `rotate(angle_deg)` for an in-place turn (positive left). Select `stop_move` to cancel. Relative actions compare the settled base pose to the target and report the signed odometry error. Torso IMU rotation is reported as a diagnostic when available. See the [motion limits and field procedure](移动控制验证事项.md).

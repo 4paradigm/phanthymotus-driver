@@ -1,0 +1,321 @@
+"""Exercise the production card bundle against Q1 SDK services on isolated domains."""
+import json
+import math
+import os
+import queue
+import sys
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from aimdk_msgs.msg import Bms, CommonState, McActionStatus, McCommonState, McFormState, McInputAction, McLocomotionVelocity
+from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcInputSource
+from nav_msgs.msg import Odometry
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from common.vendor_runtime import DriverBundle, DualDomainROS2
+from main import build_plugins
+from loco import move_parameters
+
+
+class LocoTest(unittest.TestCase):
+    def setUp(self):
+        self.callbacks = queue.Queue()
+        callbacks = self.callbacks
+
+        class Core(BaseHTTPRequestHandler):
+            def do_POST(self):
+                data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                callbacks.put((self.path, data))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        core = HTTPServer(("127.0.0.1", 0), Core)
+        threading.Thread(target=core.serve_forever, daemon=True).start()
+        self.addCleanup(core.server_close)
+        self.addCleanup(core.shutdown)
+        core_env = patch.dict(os.environ, AGENT_CORE_URL=f"http://127.0.0.1:{core.server_port}")
+        core_env.start()
+        self.addCleanup(core_env.stop)
+        ros = DualDomainROS2(87, 88)
+        self.robot = Node("simulated_q1", context=ros.ctx_robot)
+        ros.executor_robot.add_node(self.robot)
+        self.mode = "BIPED_STAND_DEFAULT"
+        self.mode_requests = []
+        self.allow_switch = True
+        self.delay_switch = False
+        self.lifted = False
+        self.publish_native = True
+        self.rpc_mode = None
+        self.sources = []
+        self.frames = []
+        self.refuse = False
+        self.add_started = threading.Event()
+        self.allow_add = threading.Event()
+        self.allow_add.set()
+
+        def get_mode(req, res):
+            res.info.status.value = McActionStatus.RUNNING
+            res.info.action_desc = self.rpc_mode or self.mode
+            return res
+
+        def set_mode(req, res):
+            self.mode_requests.append(req.command.action_desc)
+            if not self.delay_switch:
+                self.mode = req.command.action_desc
+            res.response.state.value = CommonState.SUCCESS
+            return res
+
+        def source(req, res):
+            self.sources.append((req.action.value, req.input_source.name, req.input_source.priority, req.input_source.timeout))
+            if req.action.value == McInputAction.INPUTACTION_ADD:
+                self.add_started.set()
+                self.allow_add.wait(1.5)
+            res.response.state.value = CommonState.FAILURE if self.refuse else CommonState.SUCCESS
+            return res
+
+        for service, callback in ((GetMcAction, get_mode), (SetMcAction, set_mode), (SetMcInputSource, source)):
+            self.robot.create_service(service, "/aimdk_5Fmsgs/srv/" + service.__name__, callback)
+        self.robot.create_subscription(McLocomotionVelocity, "/aima/mc/locomotion/velocity",
+                                       lambda msg: self.frames.append((msg.source, msg.forward_velocity,
+                                                                       msg.lateral_velocity, msg.angular_velocity)), 10)
+        native_pub = self.robot.create_publisher(McCommonState, "/aima/mc/common/state", qos_profile_sensor_data)
+
+        def publish_mode():
+            if self.publish_native:
+                native = McCommonState()
+                native.form_state.current_form = McFormState.BIPEDAL
+                native.action_info.action_desc = self.mode
+                native.action_info.status.value = McActionStatus.RUNNING
+                native.input_source.name = "phanthymotus_q1" if self.sources and self.sources[-1][0] == 1001 else "rc"
+                native.action_info.switch_ready = self.allow_switch
+                native.lift_state.is_lifted = self.lifted
+                native_pub.publish(native)
+
+        self.robot.create_timer(.04, publish_mode)
+        battery = self.robot.create_publisher(Bms, "/aima/hal/bms/state", qos_profile_sensor_data)
+        self.robot.create_timer(0.1, lambda: battery.publish(Bms(remaining_capacity_percentage=73)))
+        self.bundle = DriverBundle(build_plugins({"ros": {"robot_domain_id": 87}}, "test_q1", ros))
+        ros.start_spin()
+        self.bundle.start_all()
+        self.addCleanup(ros.shutdown)
+        self.addCleanup(self.robot.destroy_node)
+        self.addCleanup(self.bundle.stop_all)
+        self.wait(lambda: self.bundle.dispatch("battery", {"action": "info"})["data"]["battery"]["state"] == "live")
+
+        self.wait(lambda: self.call("info")["last_mode"] == self.mode)
+
+    def wait(self, condition, timeout=8):
+        deadline = time.monotonic() + timeout
+        while not condition():
+            if time.monotonic() >= deadline:
+                self.fail("Timed out waiting for simulator or motion worker")
+            time.sleep(0.02)
+
+    def call(self, action, **args):
+        return self.bundle.dispatch("loco", {"action": action, **args})
+
+    def finish(self, state):
+        self.wait(lambda: not self.call("info")["busy"])
+        result = self.call("info")
+        self.assertEqual(result["state"], state, result)
+
+    def expect_callback(self, reply, status, state):
+        path, data = self.callbacks.get(timeout=8)
+        self.assertEqual(path, "/api/acp/complete")
+        self.assertEqual((data["action_id"], data["tool"], data["status"]),
+                         (reply["action_id"], "loco", status))
+        self.assertEqual(data["result"]["state"], state)
+        self.assertIsInstance(data["ts"], (int, float))
+        return data["result"]
+
+    def test_completion_and_lifecycle(self):
+        schema = next(tool["inputSchema"] for tool in self.bundle.get_all_tools() if tool["name"] == "loco")
+        self.assertEqual(set(schema["x-completion"]["actions"]), {"move", "move_distance", "rotate"})
+        self.assertGreater(schema["x-completion"]["timeout"], 30)
+        self.assertEqual(self.call("start"), {"state": "ready"})
+
+        self.refuse = True
+        failed = self.call("move", vx=.25)
+        self.assertIn("message", self.expect_callback(failed, "error", "failed"))
+        self.refuse = False
+        moved = self.call("move", vx=.25, duration=.15)
+        self.expect_callback(moved, "completed", "completed")
+        stopping = self.call("move", vx=.25, duration=5)
+        self.wait(lambda: self.call("info")["state"] == "publishing")
+        self.assertNotIn("action_id", self.call("move", vx=.25))
+        self.assertEqual(self.call("stop"), {"state": "idle"})
+        self.expect_callback(stopping, "cancelled", "stopped")
+        self.assertNotIn("action_id", self.call("move", vx=.25))
+        self.assertEqual(self.sources[-1][0], McInputAction.INPUTACTION_DELETE)
+        self.assertEqual(self.call("start"), {"state": "ready"})
+        self.assertEqual(len({r["action_id"] for r in (failed, moved, stopping)}), 3)
+        self.assertTrue(self.callbacks.empty())
+
+    def test_folded_or_unready_move_is_rejected_inline(self):
+        for mode in ("STORE_DEFAULT", "BIPED_GROUND_POSE", "STAND_UP", "LYING_DEFAULT", "DAMPING_DEFAULT"):
+            self.mode = mode
+            self.wait(lambda: self.call("info")["last_mode"] == mode)
+            result = self.call("move", vx=.25)
+            self.assertIn("站", result["error"])
+            self.assertNotIn("action_id", result)
+        self.allow_switch = False
+        self.mode = "BIPED_STAND_DEFAULT"
+        self.wait(lambda: self.call("info")["last_mode"] == self.mode)
+        self.assertIn("就绪", self.call("move", vx=.25)["error"])
+        self.lifted = True
+        self.mode = "BIPED_WALK_RUN"
+        self.wait(lambda: self.call("info")["last_mode"] == self.mode)
+        self.assertIn("着地", self.call("move", vx=.25)["error"])
+        self.publish_native = False
+        time.sleep(.65)
+        self.assertIn("新鲜", self.call("move", vx=.25)["error"])
+        self.assertEqual((self.mode_requests, self.sources, self.frames), ([], [], []))
+        self.assertTrue(self.callbacks.empty())
+
+    def test_stop_while_switching_never_publishes_velocity(self):
+        self.delay_switch = True
+        move = self.call("move", vyaw=30)
+        self.wait(lambda: self.mode_requests == ["BIPED_WALK_RUN"])
+        self.assertEqual(self.call("stop_move")["state"], "stopping")
+        self.expect_callback(move, "cancelled", "stopped")
+        self.assertEqual((self.sources, self.frames), ([], []))
+
+    def test_rpc_mode_conflict_prevents_switch(self):
+        self.rpc_mode = "STORE_DEFAULT"
+        move = self.call("move", vx=.25)
+        self.expect_callback(move, "error", "failed")
+        self.assertEqual((self.mode_requests, self.sources, self.frames), ([], [], []))
+
+    def simulate_odometry(self):
+        odom = self.robot.create_publisher(Odometry, "/odom", qos_profile_sensor_data)
+        imu = self.robot.create_publisher(Odometry, "/torso_imu_orientation", qos_profile_sensor_data)
+        x, y, yaw = 2.0, -3.0, math.radians(175)
+        previous = time.monotonic()
+        self.publish_pose = True
+
+        def step():
+            nonlocal x, y, yaw, previous
+            now = time.monotonic()
+            dt, previous = now - previous, now
+            if self.frames:
+                _, vx, _, omega = self.frames[-1]
+                x += vx * math.cos(yaw) * dt
+                y += vx * math.sin(yaw) * dt
+                yaw += omega * dt
+            msg = Odometry()
+            msg.header.stamp = self.robot.get_clock().now().to_msg()
+            msg.header.frame_id, msg.child_frame_id = "odom", "base_link"
+            msg.pose.pose.position.x, msg.pose.pose.position.y = x, y
+            msg.pose.pose.orientation.z = math.sin(yaw / 2)
+            msg.pose.pose.orientation.w = math.cos(yaw / 2)
+            if self.publish_pose:
+                odom.publish(msg)
+            msg.pose.pose.orientation.z = math.sin((yaw + 1.4) / 2)
+            msg.pose.pose.orientation.w = math.cos((yaw + 1.4) / 2)
+            imu.publish(msg)
+
+        return self.robot.create_timer(.02, step)
+
+    def test_relative_motion(self):
+        self.simulate_odometry()
+        self.wait(lambda: self.bundle.dispatch("loco_state", {"action": "info"})["source_state"] == "live")
+        for field, target, action, measured in (
+                ("distance_m", .4, "move_distance", "odom_forward_m"),
+                ("distance_m", 1., "move_distance", "odom_forward_m"),
+                ("distance_m", -.15, "move_distance", "odom_forward_m"),
+                ("angle_deg", 15, "rotate", "odom_turn_deg"),
+                ("angle_deg", -15, "rotate", "odom_turn_deg")):
+            reply = self.call(action, **{field: target})
+            result = self.expect_callback(reply, "completed", "completed")
+            self.assertAlmostEqual(result[measured], target, delta=3 if action == "rotate" else .035)
+            self.assertAlmostEqual(result["imu_turn_deg"], result["odom_turn_deg"], delta=2)
+            self.assertEqual(self.frames[-1][1:], (0., 0., 0.))
+
+        reply = self.call("move_distance", distance_m=1.)
+        self.wait(lambda: self.call("info")["state"] == "publishing")
+        self.call("stop_move")
+        self.expect_callback(reply, "cancelled", "stopped")
+        reply = self.call("move_distance", distance_m=1.)
+        self.wait(lambda: self.call("info")["state"] == "publishing")
+        self.publish_pose = False
+        self.assertIn("odom", self.expect_callback(reply, "error", "failed")["message"])
+        self.assertEqual(self.frames[-1][1:], (0., 0., 0.))
+
+    def test_canvas_motion(self):
+        tools = {tool["name"]: tool for tool in self.bundle.get_all_tools()}
+        self.assertEqual((tools["battery"]["type"], tools["loco"]["type"]), ("sensor", "actuator"))
+        loco = tools["loco"]
+        schema = loco["inputSchema"]
+        self.assertNotIn("x-workbench", schema)
+        actions = schema["properties"]["action"]
+        self.assertEqual([a for a in actions["enum"] if a not in ("start", "stop", "info")],
+                         ["move", "move_distance", "rotate", "stop_move", "status"])
+        self.assertNotIn("oneOf", actions)
+        self.assertEqual(schema["x-action-params"]["move"]["params"], ["vx", "vy", "vyaw", "duration"])
+        for action in ("stop_move", "status"):
+            self.assertEqual(schema["x-action-params"][action]["params"], [])
+        self.assertEqual(self.call("status"), self.call("info"))
+        self.assertIsNone(self.call("unknown"))
+        yaw = schema["properties"]["vyaw"]
+        self.assertIn("°/s", yaw["description"])
+        self.assertAlmostEqual(yaw["maximum"], 180 / math.pi)
+        self.assertEqual(yaw["minimum"], -yaw["maximum"])
+        for value in (math.degrees(.2), -math.degrees(.2), yaw["minimum"], yaw["maximum"]):
+            self.assertEqual(move_parameters({"vyaw": value})["vyaw"], value)
+        for args in ({"vx": .1}, {"vy": .6}, {"vyaw": float("nan")}, {"vyaw": 11},
+                     {"vyaw": -58}, {"vx": .25, "duration": 0}, {}):
+            with self.assertRaises(ValueError):
+                self.call("move", **args)
+        self.assertIsNone(self.call("enter_walk"))
+        self.call("move", vx=-.25, vy=.3, vyaw=-30, duration=.3)
+        self.finish("completed")
+        self.assertEqual(self.mode_requests, ["BIPED_WALK_RUN"])
+        zero = ("phanthymotus_q1", 0., 0., 0.)
+        self.wait(lambda: self.frames and self.frames[-1] == zero)
+        self.assertGreaterEqual(len(self.frames), 3)
+        self.assertEqual(set(self.frames[:-1]), {("phanthymotus_q1", -.25, .3, -math.pi / 6)})
+        self.assertEqual(self.sources[-2:], [(1001, zero[0], 60, 1000), (1003, zero[0], 0, 0)])
+
+        self.frames.clear()
+        self.call("move", vyaw=45, duration=.2)
+        self.finish("completed")
+        self.wait(lambda: self.frames and self.frames[-1] == zero)
+        self.assertEqual(set(self.frames[:-1]), {("phanthymotus_q1", 0., 0., math.pi / 4)})
+
+        self.assertEqual(self.mode_requests, ["BIPED_WALK_RUN"])
+        self.frames.clear()
+        self.call("move", vx=.25, duration=5)
+        self.wait(lambda: bool(self.frames))
+        self.assertIn("error", self.call("move", vx=.25))
+        self.assertEqual(self.call("stop_move")["state"], "stopping")
+        self.finish("stopped")
+        self.wait(lambda: self.frames[-1] == zero)
+        self.assertEqual(self.sources[-1][0], 1003)
+
+        self.add_started.clear()
+        self.allow_add.clear()
+        self.frames.clear()
+        self.call("move", vx=.25)
+        self.assertTrue(self.add_started.wait(2))
+        self.assertEqual(self.call("stop")["state"], "idle")
+        self.allow_add.set()
+        self.finish("stopped")
+        self.wait(lambda: self.frames == [zero])
+        self.frames.clear()
+        self.call("start")
+        self.refuse = True
+        self.call("move", vx=.25)
+        self.finish("failed")
+        self.assertFalse(self.frames)
+        self.assertEqual(self.bundle.dispatch("battery", {"action": "info"})["data"]["battery"]["percentage"], 73)
+
+
+if __name__ == "__main__":
+    unittest.main()

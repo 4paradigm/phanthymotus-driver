@@ -18,14 +18,14 @@ def battery_state(msg):
     }
 
 
-def read_robot(domain, output, stopping, loco_state_output=None):
+def read_robot(domain, output, stopping, commands=None, loco_state_output=None):
     from common import logsafe
     logsafe.install(check_fd=False)
 
     from ament_index_python.packages import get_package_share_directory
     import rclpy
     from rclpy.qos import qos_profile_sensor_data
-    from aimdk_msgs.msg import Bms
+    from aimdk_msgs.msg import Bms, McCommonState
 
     profile = Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_profiles.xml"
     for key in ("FASTRTPS_DEFAULT_PROFILES_FILE", "FASTDDS_DEFAULT_PROFILES_FILE"):
@@ -37,15 +37,46 @@ def read_robot(domain, output, stopping, loco_state_output=None):
         lambda msg: output.send((time.monotonic(), battery_state(msg))),
         qos_profile_sensor_data,
     )
+    from rclpy.executors import SingleThreadedExecutor
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    motion = None
+    if commands is not None:
+        from motion import MotionController
+        motion = MotionController()
+    loco_state = None
     if loco_state_output is not None:
-        from aimdk_msgs.msg import McCommonState
         from loco_state import LocoStateReader
-        reader = LocoStateReader(node, loco_state_output)
-        node.create_subscription(McCommonState, "/aima/mc/common/state", reader.observe_motion, qos_profile_sensor_data)
+        loco_state = LocoStateReader(node, loco_state_output, motion.feedback.observe if motion else None)
+    if motion is not None:
+        from nav_msgs.msg import Odometry
+        node.create_subscription(Odometry, "/torso_imu_orientation", motion.feedback.observe_imu, qos_profile_sensor_data)
+    if motion is not None or loco_state is not None:
+        def observe_motion(msg):
+            if motion is not None:
+                motion.observe(msg)
+            if loco_state is not None:
+                loco_state.observe_motion(msg)
+
+        node.create_subscription(McCommonState, "/aima/mc/common/state", observe_motion, qos_profile_sensor_data)
     try:
         while not stopping.is_set() and rclpy.ok():
-            rclpy.spin_once(node, timeout_sec=0.2)
+            executor.spin_once(timeout_sec=0.02 if motion else 0.2)
+            if motion and commands.poll():
+                try:
+                    request_id, expiry, action, args = commands.recv()
+                except EOFError:
+                    break
+                if time.monotonic() > expiry:
+                    reply = {"error": "移动卡请求已超时"}
+                else:
+                    reply = motion.handle(action, args)
+                commands.send((request_id, reply))
     finally:
+        if motion:
+            motion.close()
+            commands.close()
+        executor.shutdown()
         output.close()
         node.destroy_node()
         rclpy.try_shutdown()
