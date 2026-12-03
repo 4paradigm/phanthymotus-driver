@@ -1,0 +1,6 @@
+name: 启元 Q1 状态卡调试（只读）
+mcp_port: 15759
+ros_namespace: primebot_q1_motion_debug
+ros:
+  robot_domain_id: 0
+  core_domain_id: 42
