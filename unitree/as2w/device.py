@@ -475,6 +475,9 @@ class _StateNode:
                        "current_ma": _number(getattr(bms, "current", 0)),
                        "cycle": int(getattr(bms, "cycle", 0))}
             battery.update(self._flat("temperature", getattr(bms, "temperature", [])))
+        if "average_power_window_s" in battery:
+            window = str(battery.pop("average_power_window_s")).removesuffix(".0")
+            battery[f"average_power_w_{window}s"] = battery.pop("average_power_w")
         self._publish(self.battery, battery)
 
     def _on_sport(self, msg):

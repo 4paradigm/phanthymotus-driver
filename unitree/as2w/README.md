@@ -254,9 +254,14 @@ and original SOC, current (mA), cycle and temperature fields. With state and
 `plugins.battery_power.enabled` enabled, monitoring follows the original shared
 state node lifecycle. Stopping that node stops battery collection. Recreating it
 resets energy and the observation window, and runtime estimation warms up again.
-The same JSON adds voltage V, BMS SOH %, discharge/average power W, actual valid
-`average_power_duration_s`, configured `average_power_window_s`, discharged Wh,
-remaining runtime minutes, freshness/status, and the source receive timestamp.
+The same JSON adds voltage V, BMS SOH %, discharge power W, average power
+`average_power_w_<window>s` (default `average_power_w_180s`), actual valid
+`average_power_duration_s`, discharged Wh, remaining runtime minutes,
+freshness/status, and the source receive timestamp. The configured window fixes
+the average-power field name; it is not a separate Topic field. Consumers of the
+former Topic fields must adapt; MCP diagnostics retain `average_power_w`.
+Refresh or remount existing Dashboard cards after upgrading or changing the window
+to remove field labels retained from earlier messages.
 Each BMS callback integrates once using monotonic receive times; cached legacy
 and power values share a frame. Expiry invalidates power without inventing samples.
 Trapezoidal, time-weighted statistics use a 180 s window, require 180 valid seconds
