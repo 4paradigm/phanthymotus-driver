@@ -210,55 +210,32 @@ and `stop` response makes that split explicit with `always_on=true`,
 `lifecycle=logical`, `stop_behavior=detach_only`, the independent
 `stream_state`, and `physical_shutdown=driver_bundle_stop`.
 
-For `led.set_color`, omitted or blank RGB fields use the schema default `0`.
-With `target=default` (also used when omitted), an effective `0,0,0` request
-is normalized to `off`, sent to the robot, and kept alive as black so firmware
-timeout cannot restore its default LED state.
+For `led.set_color`, omitted or blank RGB fields default to `0`; values are
+clamped to 0-255. With `target=default` (also when omitted), RGB is held in
+manual mode despite hooks; `0,0,0` is treated as `off` and kept alive as black.
 
-The LED card also declares the platform's existing interaction hooks:
+Automatic interaction feedback uses the platform's existing hooks:
 
-| Hook | `led.state` | Color (RGB) | Meaning |
-| --- | --- | --- | --- |
-| `on_thinking` | `thinking` | Blue `(0, 0, 255)` | A request is being processed. |
-| `on_idle` | `idle` | White `(96, 96, 96)` | This processing turn has ended. |
-| `on_error` | `error` | Red `(255, 0, 0)` for 3 seconds | This processing turn raised an exception. |
+| Hook | State | Default RGB |
+| --- | --- | --- |
+| `on_thinking` | `thinking` | Blue `(0, 0, 255)` |
+| `on_idle` | `idle` | White `(96, 96, 96)` |
+| `on_error` | `error` | Red `(255, 0, 0)` |
 
-Automatic feedback is enabled initially, and starts sending colors when the
-first hook arrives. The existing 0.5-second keepalive also restores white
-after the error indication; an immediately following `on_idle` cannot erase
-the red indication. A new `on_thinking` starts the next request's blue light.
-`set_color` with `target=default` and `off` enter manual mode and keep their
-selected color despite hooks; `auto` resumes the latest interaction state.
-`info` reports `mode`, `interaction_state`, the selected `color`, and the last
-SDK `ret`/`error`.
-These are command results, not a physical LED readback.
+Feedback is enabled initially and starts with the first hook. The error
+selection has a 3-second hold from receipt: `on_idle` preserves it, while a
+new `on_thinking` takes precedence. These are interaction states, not robot
+task success/failure indicators.
 
-Use the `set_color` action's `target` dropdown with `red`, `green`, `blue`
-(0-255) for all color settings:
+`set_color.target=idle/thinking/error` saves that state's RGB, selects it for
+preview, and enables automatic feedback. `auto` resumes the latest interaction
+state; `off` enters manual mode and keeps black alive. `stop` disables refreshing
+and hooks cannot restart it; `start`, `auto`, `set_color`, or `off` restores
+output. Color settings last until the driver restarts.
 
-| `target` | Effect |
-| --- | --- |
-| `default` | Set manual RGB, preserving the original behavior when `target` is omitted. |
-| `idle` | Save and immediately preview the idle color in automatic mode. |
-| `thinking` | Save and immediately preview the processing color in automatic mode. |
-| `error` | Save and immediately preview the error color for 3 seconds in automatic mode. |
-
-For example, `target=thinking, red=0, green=255, blue=0` makes processing
-green. Missing or blank RGB fields default to 0, and values are clamped to
-0-255. The three interaction-state targets enable automatic feedback and
-immediately preview the selected state, even after manual RGB or `off`.
-The preview reuses the `state` action: an error preview returns to idle after
-3 seconds, and subsequent hooks control the feedback normally. Explicitly
-setting another color target replaces the previous indication immediately.
-`info.state_colors` lists the configured palette. Colors are kept for the
-current driver session; restarting restores the defaults above. The `state`
-action still accepts only `idle`, `thinking`, or `error` for hooks and testing.
-
-This uses the existing `x-hooks` mechanism without platform changes. The colors
-describe interaction state only: `on_idle` also runs after exceptions and does
-not mean a robot task succeeded; `on_error` does not cover every failed robot
-action. This version does not infer executing, waiting, success or failure
-from conversation turns.
+`info` reports mode, interaction state, palette, selected color and the last SDK
+result. Automatic updates and previews are asynchronous and may skip intermediate
+states; returned colors describe the selected command, not a physical readback.
 
 `vision_capture` subscribes to that existing
 `/<namespace>/camera/front` JPEG stream; it never creates another Unitree
