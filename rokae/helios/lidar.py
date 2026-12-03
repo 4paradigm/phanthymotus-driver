@@ -290,7 +290,7 @@ class HeliosLidar:
                 if action == "start":
                     self.start()
                     if self._node is None:
-                        raise ValueError("Helios lidar SDK unavailable: check the Python runtime and VMR SDK mounts")
+                        raise ValueError("Helios lidar SDK unavailable: check the bundled Python and VMR SDK paths")
                 clouds = self._client.snapshot() if self._node is not None else {}
                 state = "running" if self._node is not None else "idle"
             now = time.monotonic()

@@ -24,7 +24,7 @@ def test_cloud_registration_without_sdk(monkeypatch, tmp_path):
 
     assert status["state"] == "idle"
     assert not status["sdk_installed"]
-    with pytest.raises(ValueError, match="VMR SDK mounts"):
+    with pytest.raises(ValueError, match="bundled Python and VMR SDK"):
         plugin.dispatch("start", {})
     assert status["preview_sources"] == []
     assert {source["available"] for source in status["sources"].values()} == {False}

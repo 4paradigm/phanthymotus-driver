@@ -26,6 +26,26 @@ RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${ORBBEC_SDK_
     && tar -xzf /tmp/orbbec-sdk.tar.gz -C /opt/orbbec-sdk --strip-components=2 --wildcards \
        '*/lib/libOrbbecSDK.so.2.9.3' '*/lib/OrbbecSDKConfig.xml' \
     && rm /tmp/orbbec-sdk.tar.gz
+# The VMR bindings require CPython 3.12 on arm64; the ROS process uses the base interpreter.
+ARG SDK_PYTHON_ARCHIVE=cpython-3.12.16%2B20261110-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz
+ARG SDK_PYTHON_SHA256=b6a41defec4975d94b4ff1950236e7383e5c02ba40ea48c9ec33c66087a35aab
+RUN --mount=type=bind,source=build_fetch.py,target=/tmp/build_fetch.py \
+    python3 /tmp/build_fetch.py /tmp/sdk-python.tar.gz "${SDK_PYTHON_SHA256}" \
+        "https://registry.npmmirror.com/-/binary/python-build-standalone/20261110/${SDK_PYTHON_ARCHIVE}" \
+        "https://github.com/astral-sh/python-build-standalone/releases/download/20261110/${SDK_PYTHON_ARCHIVE}" \
+    && mkdir -p /opt/sdk-python \
+    && tar -xzf /tmp/sdk-python.tar.gz -C /opt/sdk-python --strip-components=1 \
+    && rm /tmp/sdk-python.tar.gz
+ARG VMR_LIDAR_URL=https://github.com/Ls12325/phanthymotus-driver/releases/download/helios-vmr-lidar-8f63c18a6bc9/vmr-lidar-runtime-linux-aarch64-cp312.tar.gz
+ARG VMR_LIDAR_SHA256=8f63c18a6bc99f61d062cdd10506ac24df0ad6fa2928faf526337906c2018477
+RUN --mount=type=bind,source=build_fetch.py,target=/tmp/build_fetch.py \
+    python3 /tmp/build_fetch.py /tmp/vmr-lidar.tar.gz "${VMR_LIDAR_SHA256}" "${VMR_LIDAR_URL}" \
+        "https://api.github.com/repos/Ls12325/phanthymotus-driver/releases/assets/825319663" \
+    && mkdir -p /opt/vmr-sdk \
+    && tar -xzf /tmp/vmr-lidar.tar.gz -C /opt/vmr-sdk \
+    && rm /tmp/vmr-lidar.tar.gz \
+    && PYTHONPATH=/opt/vmr-sdk/lib LD_LIBRARY_PATH=/opt/vmr-sdk/lib /opt/sdk-python/bin/python3.12 -BP \
+       -c 'from point_cloud import has_point_cloud_dev, point_cloud_pub; from py_client_common import ClientConfig, init_client'
 COPY common/__init__.py common/vendor_runtime.py common/logsafe.py common/camera_info.py /driver/common/
 COPY __init__.py main.py device.py model.py feedback.py battery.py camera.py camera_capture.py chassis_battery_pb2.py config.yaml driver.yaml /driver/rokae/helios/
 COPY imu.py imu_orbbec.py imu_orientation.py /driver/rokae/helios/

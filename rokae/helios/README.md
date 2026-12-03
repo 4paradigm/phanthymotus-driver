@@ -65,13 +65,13 @@
 
 卡片的 `topic_out` 只登记拼接预览，供 Core 监控显示。`info` 的 `native_topics` 列出两路原生输出的 `topic` 和 `message_type`，供下游直接订阅 ROS 2 话题。
 
-机身已安装 SDK 时，Driver 启动后即可订阅原生点云。在 Core 停止此卡片会结束 SDK 采集并释放三个 ROS 发布器，返回 `idle`。再次启动会恢复采集和发布，返回 `running`。可通过 `status.sources` 中各路的 `available` 检查是否已收到新帧。SDK 子进程使用独立通道传输点云，厂家诊断可通过 `docker logs embodied-rokae-helios` 查看。
+Driver 启动后即可订阅原生点云。在 Core 停止此卡片会结束 SDK 采集并释放三个 ROS 发布器，返回 `idle`。再次启动会恢复采集和发布，返回 `running`。可通过 `status.sources` 中各路的 `available` 检查是否已收到新帧。SDK 子进程使用独立通道传输点云，厂家诊断可通过 `docker logs embodied-rokae-helios` 查看。
 
 现场验收以蓝色轴为机身正前方（+X）、橙色轴为横向（+Y）、绿色轴为上方（+Z）。Driver 将厂家点 `(x, y, z)` 打包为预览输入 `(-x, -y, z)`。该机身已保存的 Core 预览映射为场景 `(X, Y, Z) = (-Y_data, +Z_data, -X_data)`，两步合成后，厂家点显示在场景 `(y, z, x)`。新画布如需复现相同视图，可在 `lidar_cloud` 的轴向设置中使用此映射。两路原生 `PointCloud2` 始终使用厂家坐标。
 
 原生输出保留每帧有效 XYZ，单位为米，沿用厂家底盘坐标与采样时间戳。使用传感器数据 QoS（Best Effort，队列深度 1）。Core 预览叠加采样时间相差不超过 250 ms 的两帧，时间差更大时显示较新的一路。SDK 每 1.48 秒重新订阅以跳过积压，刷新率随链路和点量变化。
 
-在验收机上直接运行 PR Bot 的 **Try it** 命令即可。标准部署会从 `/home/admin/helios-dev/native-odom-runtime/` 只读挂载 `sdk-python` 和 `vmr-sdk`，容器内分别使用 `/opt/sdk-python/bin/python3.12` 和 `/opt/vmr-sdk/lib`。其他机身若使用不同的安装目录，可在执行部署命令的环境中通过 `HELIOS_SDK_PYTHON_DIR` 和 `HELIOS_VMR_SDK_DIR` 指定各自的宿主目录。缺少运行时时，卡片状态返回 `sdk_installed: false`，关节和电池仍可使用。底盘 SDK 地址和端口由 `config.yaml` 中的 `lidar_sdk_host`、`lidar_sdk_port` 配置。
+在同型号 Helios 上运行 PR Bot 的 **Try it** 命令即可。镜像内置雷达所需的 VMR 客户端库和配套的 ARM64 CPython 3.12。雷达子进程使用 `/opt/sdk-python/bin/python3.12` 从 `/opt/vmr-sdk/lib` 加载客户端库，ROS 2 Driver 继续使用系统 Python。机身无需预装 SDK 或创建挂载目录。底盘 SDK 地址和端口由 `config.yaml` 中的 `lidar_sdk_host`、`lidar_sdk_port` 配置。 [VMR SDK Release](https://github.com/Ls12325/phanthymotus-driver/releases/tag/helios-vmr-lidar-8f63c18a6bc9)
 
 验收时打开 Core 中的 `lidar_cloud` 预览，检查卡片 `status` 返回 `sdk_installed: true` 且 `preview_sources` 同时出现 `left_front` 和 `right_rear`。再以 Best Effort QoS 订阅上表两条原生话题，确认各自的点数大于零、采样时间戳持续递增。
 
@@ -126,7 +126,7 @@ The card starts the accelerometer and gyroscope streams. The Orbbec SDK also ope
 仓库根目录安装本 Driver 的 requirements 及 pytest 后执行：
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_camera.py tests/test_helios_dual_imu.py tests/test_helios_lidar.py tests/test_helios_sdk_deploy.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_camera.py tests/test_helios_dual_imu.py tests/test_helios_lidar.py tests/test_helios_sdk_deploy.py tests/test_helios_lidar_deploy.py
 python scripts/check_service_yml.py rokae/helios
 ```
 
@@ -144,4 +144,4 @@ python scripts/check_service_yml.py rokae/helios
 
 正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。已有手工调试部署不能替代 bot 镜像验证。此分支尚未完成正式构建、部署或验收，检查范围见 [VALIDATION.md](VALIDATION.md)。
 
-模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。本次不包含 STL、原厂 SDK 二进制、机器人访问令牌或机器专用的开机服务。
+模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。源码仓库不包含 STL、原厂 SDK 二进制、机器人访问令牌或机器专用的开机服务。
