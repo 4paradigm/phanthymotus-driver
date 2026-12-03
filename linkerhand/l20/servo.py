@@ -551,17 +551,24 @@ class ServoPlugin:
             ctrl.get().set_speeds([speed] * 5)
             ctrl.get().set_currents([self.torque] * 5)
 
+    def _stop_stream(self, instance_id: str) -> bool:
+        with self._lock:
+            stream = self._streams.pop(instance_id, None)
+        if stream is None:
+            return False
+        self._release(instance_id)
+        stream_owner = (id(self), instance_id)
+        ctrl = self._controllers.get(instance_id)
+        if ctrl is not None:
+            release_motion(ctrl, stream_owner)
+        self._close_node(instance_id)
+        return True
+
     def _stop_streams(self):
         with self._lock:
             streams = list(self._streams)
-            self._streams.clear()
         for instance_id in streams:
-            self._release(instance_id)
-            stream_owner = (id(self), instance_id)
-            ctrl = self._controllers.get(instance_id)
-            if ctrl is not None:
-                release_motion(ctrl, stream_owner)
-            self._close_node(instance_id)
+            self._stop_stream(instance_id)
         self._close_node()
 
     def _close_node(self, instance_id: str | None = None):
@@ -697,8 +704,12 @@ class ServoPlugin:
             }
 
         if action == "stop":
-            self._stop_streams()
-            return {"state": "idle", "torque_released": True}
+            if not self._stop_stream(instance_id):
+                if self._streams:
+                    raise ValueError("多张 servo 卡时必须传 instance_id")
+                return {"state": "idle", "torque_released": True}
+            return {"state": "idle", "torque_released": True,
+                    "instance_id": instance_id}
 
         if action == "pause":
             with self._lock:
@@ -769,7 +780,7 @@ class ServoPlugin:
             try:
                 self._subscribe(topic, instance_id)
             except Exception as error:  # noqa: BLE001
-                self._stop_streams()
+                self._stop_stream(instance_id)
                 return {"state": "error", "error": f"subscribe failed: {error}"}
             return {"state": "armed", "input": topic, "side": side,
                     "message": "已订阅并待命，手未通电；确认安全后执行 resume 开始跟随",
@@ -802,7 +813,9 @@ class ServoPlugin:
             finally:
                 old.destroy_node()
         node = Node(f"l20_servo_{safe}", context=self._ros2.ctx_core)
-        node.create_subscription(String, topic, self._on_message, qos)
+        node.create_subscription(
+            String, topic,
+            lambda message, i=instance_id: self._on_message(message, i), qos)
         node.create_timer(self.watchdog_ms / 2000.0, self._on_watchdog)
         node.create_timer(1.0 / self.control_hz, self._control_tick)
         self._ros2.executor_core.add_node(node)
@@ -815,13 +828,13 @@ class ServoPlugin:
             if len(self._rejects) > 50:
                 del self._rejects[:-50]
 
-    def _on_message(self, message):
+    def _on_message(self, message, instance_id: str | None = None):
         try:
             payload = json.loads(message.data)
         except Exception as error:  # noqa: BLE001
             self._reject(f"undecodable payload: {error}")
             return
-        self.accept(payload)
+        self.accept(payload, instance_id)
 
     def _pose_candidates(self, payload: dict) -> list:
         """Return one sample per visible hand from a sensor/pose2d payload.
@@ -919,13 +932,18 @@ class ServoPlugin:
                 "enable hands=true on the pose card")
         return candidates
 
-    def accept(self, payload: dict) -> bool:
+    def accept(self, payload: dict, instance_id: str | None = None) -> bool:
         """Admit one pose sample. ROS-free, so it is directly testable.
 
-        Returns True only when a CAN position command was actually written.
+        ``instance_id`` is supplied by the per-subscription callback. Without
+        it, direct callers/tests retain the legacy all-stream behavior.
         """
         with self._lock:
-            streams = dict(self._streams)
+            if instance_id is None:
+                streams = dict(self._streams)
+            else:
+                stream = self._streams.get(instance_id)
+                streams = {} if stream is None else {instance_id: stream}
         if not streams:
             return False
 
@@ -1074,8 +1092,8 @@ class ServoPlugin:
                         except Exception as error:
                             with self._lock:
                                 self._last_error = f"position reference failed: {error}"
-                            self._stop_streams()
-                            return False
+                            self._stop_stream(instance_id)
+                            continue
                     target = self._retargeter.map(
                         sample["landmarks"], side, mapping,
                         now, mapping["reference"],
@@ -1135,17 +1153,15 @@ class ServoPlugin:
                     continue
                 with self._lock:
                     self._last_error = f"连续 {failures} 次位置反馈超时：{error}"
-                self._release(instance_id)
-                self._stop_streams()
+                self._stop_stream(instance_id)
                 self._reject(f"write failed after {failures} timeouts: {error}")
-                return False
+                continue
             except Exception as error:  # noqa: BLE001
                 with self._lock:
                     self._last_error = f"{type(error).__name__}: {error}"
-                self._release(instance_id)
-                self._stop_streams()
+                self._stop_stream(instance_id)
                 self._reject(f"write failed: {error}")
-                return False
+                continue
 
             stream.update({
                 "target": target,
@@ -1227,14 +1243,12 @@ class ServoPlugin:
                 stream["can_timeouts"] = failures
                 if failures >= self.max_can_timeouts:
                     self._last_error = f"连续 {failures} 次位置反馈超时：{error}"
-                    self._release(instance_id)
-                    self._stop_streams()
-                    return
+                    self._stop_stream(instance_id)
+                    continue
             except Exception as error:  # noqa: BLE001
                 self._last_error = f"{type(error).__name__}: {error}"
-                self._release(instance_id)
-                self._stop_streams()
-                return
+                self._stop_stream(instance_id)
+                continue
 
     def _on_watchdog(self):
         now = time.monotonic()

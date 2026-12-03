@@ -6,9 +6,11 @@ and the controller is injected.
 
 from __future__ import annotations
 
+import json
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -348,6 +350,65 @@ def test_accept_writes_clamped_l20_command_from_pose2d():
     assert command[16] == OPEN[16] - 32        # index tip follows too
     assert command[10] == OPEN[10]             # thumb roll held
     assert plugin._streams["card1"]["target"][1] == FIST[1]
+
+
+def test_stop_one_instance_preserves_the_other_stream_and_node():
+    plugin = make_plugin(sides={"left": "can0", "right": "can0"})
+    plugin._subscribe = lambda *_args, **_kwargs: None
+    for instance, side in (("a", "left"), ("b", "right")):
+        plugin.dispatch("config", {"instance_id": instance, "bound_side": side})
+        assert plugin.dispatch("start", {"instance_id": instance,
+            "input_topic": f"/camera/{instance}"})["state"] == "armed"
+        plugin.dispatch("resume", {"instance_id": instance, "confirm_motion": True})
+    class Node:
+        def __init__(self): self.destroyed = False
+        def destroy_node(self): self.destroyed = True
+    a, b = Node(), Node()
+    plugin._nodes = {"a": a, "b": b}
+    plugin._topics = {"a": "/camera/a", "b": "/camera/b"}
+    result = plugin.dispatch("stop", {"instance_id": "a"})
+    assert result["state"] == "idle" and result["instance_id"] == "a"
+    assert set(plugin._streams) == {"b"}
+    assert set(plugin._nodes) == {"b"} and plugin._topics == {"b": "/camera/b"}
+    assert a.destroyed and not b.destroyed
+
+
+def test_timeout_in_one_instance_does_not_stop_the_other():
+    plugin = make_plugin(max_can_timeouts=1)
+    class TimeoutClient(FakeClient):
+        def get_positions_vector(self):
+            raise TimeoutError("no feedback")
+    timeout, healthy = FakeController(TimeoutClient()), FakeController(FakeClient())
+    plugin._controllers = {"a": timeout, "b": healthy}
+    now = time.monotonic()
+    plugin._streams = {
+        "a": {"side": "right", "paused": False, "starved": False,
+              "target": list(OPEN), "last_data_monotonic": now,
+              "last_command_monotonic": 0, "can_timeouts": 0},
+        "b": {"side": "right", "paused": False, "starved": False,
+              "target": list(FIST), "last_data_monotonic": now,
+              "last_command_monotonic": 0, "can_timeouts": 0,
+              "commands": 0},
+    }
+    plugin._control_tick()
+    assert set(plugin._streams) == {"b"}
+    assert plugin._streams["b"]["can_timeouts"] == 0
+    assert healthy.get().writes
+
+
+def test_each_subscription_accepts_only_its_own_instance():
+    plugin = make_plugin()
+    plugin._subscribe = lambda *_args, **_kwargs: None
+    for instance in ("a", "b"):
+        plugin.dispatch("config", {"instance_id": instance, "bound_side": "right"})
+        assert plugin.dispatch("start", {"instance_id": instance,
+            "input_topic": f"/camera/{instance}"})["state"] == "armed"
+        plugin.dispatch("resume", {"instance_id": instance, "confirm_motion": True})
+    payload = pose_payload(side="right")
+    message = SimpleNamespace(data=json.dumps(payload))
+    plugin._on_message(message, "a")
+    assert plugin._streams["a"]["commands"] == 1
+    assert plugin._streams["b"]["commands"] == 0
 
 
 def test_pose2d_without_optional_timestamp_uses_receipt_time():
