@@ -59,7 +59,7 @@
 
 | 话题 | 类型 / 用途 |
 |---|---|
-| `/rokae_helios/lidar/preview` | Core `sensor/pointcloud` 预览，合计最多 6000 点 |
+| `/rokae_helios/lidar/preview` | Core `sensor/pointcloud` 预览，每点 12 字节（XYZ，三个 float32），合计最多 6000 点 |
 | `/rokae_helios/lidar/left_front/points` | 左前 `sensor_msgs/msg/PointCloud2` |
 | `/rokae_helios/lidar/right_rear/points` | 右后 `sensor_msgs/msg/PointCloud2` |
 
@@ -69,7 +69,7 @@ Driver 启动后即可订阅原生点云。在 Core 停止此卡片会结束 SDK
 
 现场验收以蓝色轴为机身正前方（+X）、橙色轴为横向（+Y）、绿色轴为上方（+Z）。Driver 将厂家点 `(x, y, z)` 打包为预览输入 `(-x, -y, z)`。该机身已保存的 Core 预览映射为场景 `(X, Y, Z) = (-Y_data, +Z_data, -X_data)`，两步合成后，厂家点显示在场景 `(y, z, x)`。新画布如需复现相同视图，可在 `lidar_cloud` 的轴向设置中使用此映射。两路原生 `PointCloud2` 始终使用厂家坐标。
 
-原生输出保留每帧有效 XYZ，单位为米，沿用厂家底盘坐标与采样时间戳。使用传感器数据 QoS（Best Effort，队列深度 1）。Core 预览叠加采样时间相差不超过 250 ms 的两帧，时间差更大时显示较新的一路。SDK 每 1.48 秒重新订阅以跳过积压，刷新率随链路和点量变化。
+左前和右后话题各自在有订阅者时才构造并发布原生 `PointCloud2`。消息保留每帧有效 XYZ，单位为米，沿用厂家底盘坐标与采样时间戳，使用传感器数据 QoS（Best Effort，队列深度 1）。Core 可单独订阅拼接预览。预览叠加采样时间相差不超过 250 ms 的两帧，时间差更大时显示较新的一路。SDK 每 1.48 秒重新订阅以跳过积压，刷新率随链路和点量变化。
 
 在同型号 Helios 上运行 PR Bot 的 **Try it** 命令即可。镜像内置雷达所需的 VMR 客户端库和配套的 ARM64 CPython 3.12。雷达子进程使用 `/opt/sdk-python/bin/python3.12` 从 `/opt/vmr-sdk/lib` 加载客户端库，ROS 2 Driver 继续使用系统 Python。机身无需预装 SDK 或创建挂载目录。底盘 SDK 地址和端口由 `config.yaml` 中的 `lidar_sdk_host`、`lidar_sdk_port` 配置。 [VMR SDK Release](https://github.com/Ls12325/phanthymotus-driver/releases/tag/helios-vmr-lidar-8f63c18a6bc9)
 

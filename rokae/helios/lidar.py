@@ -18,7 +18,6 @@ STALE_S = 2
 SDK_SUBSCRIPTION_WINDOW_S = 1.48
 PREVIEW_POINTS = 6000
 PREVIEW_MAX_SKEW_NS = 250_000_000
-XYZI = struct.Struct("<ffff")
 
 
 @dataclass(frozen=True)
@@ -50,16 +49,16 @@ def pack_preview(clouds):
     budget = PREVIEW_POINTS // len(clouds)
     counts = [min(cloud.count, budget) for cloud in clouds]
     point_count = sum(counts)
-    data = bytearray(8 + point_count * XYZI.size)
-    struct.pack_into("<II", data, 0, XYZI.size, point_count)
+    data = bytearray(8 + point_count * XYZ.size)
+    struct.pack_into("<II", data, 0, XYZ.size, point_count)
     offset = 8
     for cloud, count in zip(clouds, counts):
         for index in range(count):
             point = index * cloud.count // count
             x, y, z = XYZ.unpack_from(cloud.xyz, point * XYZ.size)
             # The Helios Core view maps preview (-Y, +Z, -X) to scene axes.
-            XYZI.pack_into(data, offset, -x, -y, z, 0.0)
-            offset += XYZI.size
+            XYZ.pack_into(data, offset, -x, -y, z)
+            offset += XYZ.size
     return data
 
 
@@ -225,14 +224,15 @@ class HeliosLidar:
                 nonlocal displayed
                 clouds = self._client.snapshot()
                 for source, cloud in clouds.items():
-                    if last_sent.get(source) == cloud.stamp_ns:
+                    publisher = native[source]
+                    if last_sent.get(source) == cloud.stamp_ns or publisher.get_subscription_count() == 0:
                         continue
                     msg = PointCloud2(height=1, width=cloud.count, fields=fields, is_dense=True,
                                       point_step=XYZ.size, row_step=len(cloud.xyz))
                     msg.header.frame_id = self._frame_id
                     msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(cloud.stamp_ns, 1_000_000_000)
                     msg.data = array("B", cloud.xyz)
-                    native[source].publish(msg)
+                    publisher.publish(msg)
                     last_sent[source] = cloud.stamp_ns
                 frames = preview_frames(clouds) if preview.get_subscription_count() else {}
                 frame_ids = tuple((source, cloud.received_s) for source, cloud in frames.items())

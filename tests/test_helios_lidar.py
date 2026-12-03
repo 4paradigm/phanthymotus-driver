@@ -3,6 +3,7 @@
 import asyncio
 import os
 import socket
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -119,6 +120,60 @@ def test_failed_client_start_releases_ros_node_before_retry(lidar_with_ros):
     plugin.stop()
 
 
+def test_native_publishers_follow_their_own_subscribers(lidar_with_ros):
+    plugin, _, client = lidar_with_ros
+    preview, left, right = Mock(), Mock(), Mock()
+    publishers = {
+        "/rokae_helios/lidar/preview": preview,
+        "/rokae_helios/lidar/left_front/points": left,
+        "/rokae_helios/lidar/right_rear/points": right,
+    }
+    node = Mock()
+    node.create_publisher.side_effect = lambda kind, topic, qos: publishers[topic]
+    sys.modules["rclpy.node"].Node.side_effect = lambda *args, **kwargs: node
+    point_cloud = sys.modules["sensor_msgs.msg"].PointCloud2
+    point_cloud.side_effect = lambda **kwargs: SimpleNamespace(
+        header=SimpleNamespace(stamp=SimpleNamespace()), **kwargs)
+    point_field = sys.modules["sensor_msgs.msg"].PointField
+    point_field.FLOAT32 = 7
+    point_field.side_effect = SimpleNamespace
+
+    left_cloud = lidar.Cloud(2_000_000_123, 2, XYZ.pack(1, 2, 3) + XYZ.pack(-4, 5, 6), 1)
+    right_cloud = lidar.Cloud(2_010_000_456, 1, XYZ.pack(7, 8, 9), 1)
+    client.snapshot.return_value = {-4: left_cloud, -8: right_cloud}
+    preview.get_subscription_count.return_value = 1
+    left.get_subscription_count.return_value = right.get_subscription_count.return_value = 0
+    plugin.start()
+    tick = node.create_timer.call_args.args[1]
+    tick()
+    preview.publish.assert_called_once()
+    point_cloud.assert_not_called()
+
+    left.get_subscription_count.return_value = 1
+    tick()
+    left.publish.assert_called_once()
+    right.publish.assert_not_called()
+    assert point_cloud.call_count == 1
+    msg = left.publish.call_args.args[0]
+    assert (msg.height, msg.width, msg.point_step, msg.row_step) == (1, 2, 12, 24)
+    assert [(f.name, f.offset, f.datatype, f.count) for f in msg.fields] == [
+        ("x", 0, 7, 1), ("y", 4, 7, 1), ("z", 8, 7, 1),
+    ]
+    assert msg.header.frame_id == "rokae_helios/chassis_cloud"
+    assert (msg.header.stamp.sec, msg.header.stamp.nanosec) == (2, 123)
+    assert bytes(msg.data) == left_cloud.xyz
+
+    left.get_subscription_count.return_value = 0
+    right.get_subscription_count.return_value = 1
+    client.snapshot.return_value[-4] = lidar.Cloud(2_020_000_000, 1, XYZ.pack(10, 11, 12), 2)
+    tick()
+    tick()
+    left.publish.assert_called_once()
+    right.publish.assert_called_once()
+    assert bytes(right.publish.call_args.args[0].data) == right_cloud.xyz
+    assert point_cloud.call_count == 2
+
+
 def test_preview_sampling_and_timestamp_alignment():
     left = lidar.Cloud(2_000_000_000, 4_000, XYZ.pack(1.0, 2.0, -3.0) * 4_000, 0)
     right = lidar.Cloud(2_200_000_000, 4_000, XYZ.pack(4.0, 5.0, 6.0) * 4_000, 0)
@@ -127,9 +182,10 @@ def test_preview_sampling_and_timestamp_alignment():
     preview = lidar.pack_preview(tuple(pair.values()))
 
     assert tuple(pair) == (-4, -8)
-    assert len(preview) == 8 + 6_000 * lidar.XYZI.size
-    assert lidar.XYZI.unpack_from(preview, 8) == (-1.0, -2.0, -3.0, 0.0)
-    assert lidar.XYZI.unpack_from(preview, 8 + 3_000 * lidar.XYZI.size) == (-4.0, -5.0, 6.0, 0.0)
+    assert struct.unpack_from("<II", preview) == (12, 6_000)
+    assert len(preview) == 8 + 6_000 * 12
+    assert XYZ.unpack_from(preview, 8) == (-1.0, -2.0, -3.0)
+    assert XYZ.unpack_from(preview, 8 + 3_000 * 12) == (-4.0, -5.0, 6.0)
     outside_window = lidar.Cloud(1_900_000_000, left.count, left.xyz, 0)
     assert lidar.preview_frames({-4: outside_window, -8: right}) == {-8: right}
 
