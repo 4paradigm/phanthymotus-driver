@@ -34,6 +34,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 
@@ -183,8 +184,11 @@ class VisionCapturePlugin:
             return error
         jpeg, age = frame
         self._photos_dir.mkdir(parents=True, exist_ok=True)
+        # Millisecond stamps collide under concurrent captures, and a shared
+        # .part name would let one request replace another's bytes. The uuid
+        # makes both the temp name and the final path unique per call.
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-        path = self._photos_dir / f"photo_{stamp}.jpg"
+        path = self._photos_dir / f"photo_{stamp}_{uuid4().hex[:8]}.jpg"
         # Write beside the target then rename: a reader must never see half a file.
         partial = path.with_name(path.name + ".part")
         partial.write_bytes(jpeg)
@@ -205,28 +209,30 @@ class VisionCapturePlugin:
             return {"ok": False, "code": "ENCODER_UNAVAILABLE",
                     "message": "ffmpeg 不在镜像里，无法录制视频"}
 
-        with self._recording_lock:
-            existing = self._active
-        if existing is not None:
-            return {"ok": False, "code": "RECORD_IN_PROGRESS",
-                    "message": "已经有一段视频在录制", "action_id": existing["action_id"]}
-
         frame, error = self._fresh_frame(camera)
         if error:
             return error
         self._videos_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-        path = self._videos_dir / f"video_{stamp}.mp4"
+        path = self._videos_dir / f"video_{stamp}_{uuid4().hex[:8]}.mp4"
         action_id = f"vision_capture_record_video_{int(time.time() * 1000)}"
         active = {"action_id": action_id, "camera": camera, "duration_s": requested,
                   "path": str(path), "frames": 0, "started_at": time.time(),
-                  "cancel": threading.Event(), "thread": None}
+                  "cancel": threading.Event(), "thread": None, "process": None}
         thread = threading.Thread(target=self._run_recording, args=(active,),
                                   daemon=True, name="a3-vision-capture")
         active["thread"] = thread
+        # Admission, slot assignment and thread start are ONE critical section.
+        # Checking _active and assigning it in separate acquisitions lets two
+        # concurrent record_video calls each find the slot free and each start
+        # an encoder -- then only one of them is ever visible to stop/info.
         with self._recording_lock:
+            if self._active is not None:
+                return {"ok": False, "code": "RECORD_IN_PROGRESS",
+                        "message": "已经有一段视频在录制",
+                        "action_id": self._active["action_id"]}
             self._active = active
-        thread.start()
+            thread.start()
         return {"ok": True, "state": "queued", "action_id": action_id,
                 "media_type": "video", "file_path": str(path),
                 "duration_s": requested, "camera": camera}
@@ -240,13 +246,24 @@ class VisionCapturePlugin:
                 ["ffmpeg", "-y", "-loglevel", "error", "-f", "mjpeg", "-r", str(self._fps),
                  "-i", "-", "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", active["path"]],
                 stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-            frames, deadline = 0, time.monotonic() + active["duration_s"]
+            # stop() must be able to terminate an encoder blocked in write().
+            active["process"] = process
+            frames, tick = 0, 1.0 / self._fps
+            deadline = time.monotonic() + active["duration_s"]
             while time.monotonic() < deadline and not cancel.is_set():
+                tick_started = time.monotonic()
                 jpeg, sequence = self._next_frame(
-                    camera, sequence, timeout_s=max(0.25, 2.0 / self._fps))
+                    camera, sequence, timeout_s=max(0.25, 2.0 * tick))
                 process.stdin.write(jpeg)
                 frames += 1
                 active["frames"] = frames
+                # Pace the encoder.  ffmpeg is told the input is "-r fps", so the
+                # NUMBER of frames written is the clip length: feeding a 30 Hz
+                # camera unpaced turns a 5 s request into a 10 s video, and a
+                # 5 Hz camera into a 1.7 s one.  Q5 paces for the same reason.
+                remaining = tick - (time.monotonic() - tick_started)
+                if remaining > 0:
+                    time.sleep(min(remaining, max(0.0, deadline - time.monotonic())))
             process.stdin.close()
             stderr = process.stderr.read().decode("utf-8", "replace")
             if process.wait(timeout=10) != 0 or not Path(active["path"]).exists():
@@ -261,9 +278,18 @@ class VisionCapturePlugin:
                           "recorded_duration_s": active["duration_s"], "frames": frames,
                           "captured_at": datetime.now().isoformat(timespec="seconds")}
         except Exception as exc:
-            status = "error"
-            result = {"ok": False, "code": "RECORD_FAILED", "message": str(exc),
-                      "file_path": active.get("path"), "frames": active.get("frames", 0)}
+            # stop() terminates the encoder, which surfaces here as a broken
+            # pipe.  Calling that RECORD_FAILED would blame the camera for a
+            # cancellation the caller asked for.
+            if cancel.is_set():
+                status = "cancelled"
+                result = {"ok": False, "code": "RECORD_CANCELLED", "media_type": "video",
+                          "file_path": active.get("path"), "frames": active.get("frames", 0),
+                          "message": f"录制被停止：{exc}"}
+            else:
+                status = "error"
+                result = {"ok": False, "code": "RECORD_FAILED", "message": str(exc),
+                          "file_path": active.get("path"), "frames": active.get("frames", 0)}
             self._terminate(process)
         finally:
             with self._recording_lock:
@@ -278,15 +304,24 @@ class VisionCapturePlugin:
     def _stop_recording(self):
         with self._recording_lock:
             active = self._active
-            self._active = None
         if active is None:
             return {"state": "idle", "message": "没有正在进行的录制"}
         active["cancel"].set()
+        # Terminate the encoder as well as the worker: a worker blocked inside
+        # stdin.write() would otherwise outlive the stop and keep writing after
+        # a second recording had been admitted.
+        self._terminate(active.get("process"))
         thread = active.get("thread")
         if thread is not None:
             thread.join(timeout=5.0)
-        return {"ok": True, "state": "idle", "action_id": active["action_id"],
-                "file_path": active.get("path"), "frames": active.get("frames", 0)}
+        # The slot is released by the worker's own finally, not here.  Until the
+        # terminal ACP has been posted, admitting another recording would mean
+        # two live encoders and two completions for one card.
+        finished = self._active is not active
+        return {"ok": True, "state": "idle" if finished else "stopping",
+                "action_id": active["action_id"], "file_path": active.get("path"),
+                "frames": active.get("frames", 0),
+                "message": "录制已停止" if finished else "编码器仍在退出，稍后用 info 再查"}
 
     def _list_cameras(self):
         cameras = []

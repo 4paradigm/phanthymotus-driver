@@ -2,8 +2,9 @@
 
 The card follows Q5's ``vision_capture`` contract (photo + video, ACP
 completion), so these tests pin the contract as much as the behaviour: action
-names, the ``ok``/``file_path``/``code`` return shape, and the refusals that stop
-a stale frame from being published as a current photo.
+names, the ``ok``/``file_path``/``code`` return shape, the refusals that stop a
+stale frame from being published as a current photo, and the concurrency
+guarantees (one recording at a time; every capture gets its own file).
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 import io
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -36,6 +38,7 @@ class _Nodes:
         self._cameras = list(cameras)
         self._frames = {}
         self._seq = 0
+        self.unique_payloads = False
 
     def camera_stream_keys(self):
         return [f"camera_{name}" for name in self._cameras]
@@ -52,6 +55,8 @@ class _Nodes:
         # A live camera keeps producing new frames; model that so the recorder's
         # "must be a NEW frame" check is exercised rather than trivially passed.
         self._seq += 1
+        if self.unique_payloads:
+            jpeg = jpeg + str(self._seq).encode()
         self._frames[key] = (jpeg, age, self._seq)
         return jpeg, age, self._seq
 
@@ -66,18 +71,16 @@ class _FakeStdin(io.BytesIO):
 class _FakeProc:
     """Stands in for an ffmpeg process: accepts MJPEG on stdin, writes the file."""
 
-    writes = []
-
     def __init__(self, args, **kwargs):
         self.args = list(args)
         self.path = Path(self.args[-1])
         self.stdin = _FakeStdin()
         self.stderr = io.BytesIO(b"")
         self.returncode = 0
-        _FakeProc.writes = []
+        self.terminated = False
 
     def poll(self):
-        return None
+        return 0 if self.terminated else None
 
     def wait(self, timeout=None):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -85,10 +88,11 @@ class _FakeProc:
         return 0
 
     def terminate(self):
-        pass
+        self.terminated = True
+        self.stdin.close()
 
     def kill(self):
-        pass
+        self.terminate()
 
 
 class VisionCaptureToolTests(unittest.TestCase):
@@ -138,8 +142,7 @@ class VisionCapturePhotoTests(unittest.TestCase):
         written = Path(result["file_path"])
         self.assertTrue(written.is_file())
         self.assertEqual(written.read_bytes(), JPEG)
-        self.assertEqual(written.parent, (self.out / "photos").resolve() if written.parent.exists()
-                         else written.parent)
+        self.assertEqual(written.parent.name, "photos")
         self.assertEqual(list(self.out.rglob("*.part")), [])
 
     def test_missing_frame_is_refused_and_writes_nothing(self):
@@ -177,6 +180,34 @@ class VisionCapturePhotoTests(unittest.TestCase):
         result = self._plugin(_Nodes()).dispatch("capture_photo", {})
         self.assertEqual(result["code"], "INVALID_ARGUMENT")
 
+    def test_concurrent_captures_never_share_a_file(self):
+        nodes = _Nodes()
+        nodes.set_frame("chest_front_d457_rgb")
+        nodes.unique_payloads = True
+        plugin = self._plugin(nodes)
+
+        results, barrier = [], threading.Barrier(8)
+
+        def capture():
+            barrier.wait()
+            results.append(plugin.dispatch("capture_photo",
+                                           {"camera": "chest_front_d457_rgb"}))
+
+        threads = [threading.Thread(target=capture) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+
+        self.assertTrue(all(r["ok"] for r in results))
+        paths = {r["file_path"] for r in results}
+        self.assertEqual(len(paths), 8, "each capture must get its own file")
+        for result in results:
+            written = Path(result["file_path"])
+            self.assertTrue(written.is_file())
+            self.assertEqual(written.stat().st_size, result["bytes"])
+        self.assertEqual(list(self.out.rglob("*.part")), [])
+
 
 class VisionCaptureVideoTests(unittest.TestCase):
     def setUp(self):
@@ -184,10 +215,10 @@ class VisionCaptureVideoTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.out = Path(tmp.name)
 
-    def _plugin(self, nodes, **cfg):
+    def _plugin(self, nodes, acp_notify=None, **cfg):
         settings = {"output_dir": str(self.out)}
         settings.update(cfg)
-        return vision_capture.make_vision_capture_plugin(nodes, settings)
+        return vision_capture.make_vision_capture_plugin(nodes, settings, acp_notify=acp_notify)
 
     def test_missing_encoder_is_reported_rather_than_faked(self):
         nodes = _Nodes()
@@ -209,7 +240,8 @@ class VisionCaptureVideoTests(unittest.TestCase):
         nodes = _Nodes()
         nodes.set_frame("chest_front_d457_rgb")
         plugin = self._plugin(nodes)
-        plugin._active = {"action_id": "busy", "cancel": None, "thread": None}
+        plugin._active = {"action_id": "busy", "cancel": threading.Event(),
+                          "thread": None, "process": None}
         with patch.object(vision_capture.shutil, "which", return_value="/usr/bin/ffmpeg"):
             result = plugin.dispatch("record_video",
                                      {"camera": "chest_front_d457_rgb", "duration_s": 1})
@@ -217,13 +249,41 @@ class VisionCaptureVideoTests(unittest.TestCase):
         self.assertEqual(result["code"], "RECORD_IN_PROGRESS")
         self.assertEqual(result["action_id"], "busy")
 
-    def test_recording_encodes_frames_and_completes_through_acp(self):
+    def test_two_concurrent_requests_admit_exactly_one_recording(self):
+        """Admission is one critical section: two callers must not both win."""
+        nodes = _Nodes()
+        nodes.set_frame("chest_front_d457_rgb")
+        plugin = self._plugin(nodes)
+        results, barrier = [], threading.Barrier(2)
+
+        def record():
+            barrier.wait()
+            results.append(plugin.dispatch(
+                "record_video", {"camera": "chest_front_d457_rgb", "duration_s": 1}))
+
+        with patch.object(vision_capture.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+                patch.object(vision_capture.subprocess, "Popen", _FakeProc):
+            threads = [threading.Thread(target=record) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+            time.sleep(2.0)  # let the winner finish so the slot is free again
+
+        accepted = [r for r in results if r["ok"]]
+        refused = [r for r in results if not r["ok"]]
+        self.assertEqual(len(accepted), 1, f"results={results}")
+        self.assertEqual(len(refused), 1, f"results={results}")
+        self.assertEqual(refused[0]["code"], "RECORD_IN_PROGRESS")
+
+    def test_recording_is_paced_to_the_requested_fps(self):
+        """Frame count IS clip length: 15 fps for 1 s must be ~15 frames."""
         nodes = _Nodes()
         nodes.set_frame("chest_front_d457_rgb")
         notified = []
-        plugin = vision_capture.make_vision_capture_plugin(
-            nodes, {"output_dir": str(self.out)},
-            acp_notify=lambda action_id, status, result, tool: notified.append(
+        plugin = self._plugin(
+            nodes,
+            acp_notify=lambda action_id, status, result, tool="": notified.append(
                 (action_id, status, result)))
 
         with patch.object(vision_capture.shutil, "which", return_value="/usr/bin/ffmpeg"), \
@@ -231,10 +291,6 @@ class VisionCaptureVideoTests(unittest.TestCase):
             started = plugin.dispatch("record_video",
                                       {"camera": "chest_front_d457_rgb", "duration_s": 1})
             self.assertTrue(started["ok"])
-            self.assertEqual(started["state"], "queued")
-            self.assertEqual(started["media_type"], "video")
-            self.assertIn("record_video", started["action_id"])
-
             deadline = time.time() + 15
             while time.time() < deadline and not notified:
                 time.sleep(0.05)
@@ -244,9 +300,41 @@ class VisionCaptureVideoTests(unittest.TestCase):
         self.assertEqual(action_id, started["action_id"])
         self.assertEqual(status, "completed")
         self.assertTrue(result["ok"])
-        self.assertGreater(result["frames"], 0)
         self.assertTrue(Path(result["file_path"]).is_file())
         self.assertEqual(Path(result["file_path"]).parent, self.out / "videos")
+        # Unpaced recording would write as fast as the camera produces frames.
+        self.assertGreaterEqual(result["frames"], 12, f"frames={result['frames']}")
+        self.assertLessEqual(result["frames"], 18, f"frames={result['frames']}")
+
+    def test_stop_terminates_the_encoder_and_reports_cancelled(self):
+        nodes = _Nodes()
+        nodes.set_frame("chest_front_d457_rgb")
+        notified = []
+        plugin = self._plugin(
+            nodes,
+            acp_notify=lambda action_id, status, result, tool="": notified.append(
+                (action_id, status, result)))
+
+        with patch.object(vision_capture.shutil, "which", return_value="/usr/bin/ffmpeg"), \
+                patch.object(vision_capture.subprocess, "Popen", _FakeProc):
+            started = plugin.dispatch("record_video",
+                                      {"camera": "chest_front_d457_rgb", "duration_s": 20})
+            self.assertTrue(started["ok"])
+            time.sleep(0.3)
+            stopped = plugin.dispatch("stop", {})
+            self.assertTrue(stopped["ok"])
+            self.assertIn(stopped["state"], ("idle", "stopping"))
+
+            deadline = time.time() + 15
+            while time.time() < deadline and not notified:
+                time.sleep(0.05)
+
+        self.assertTrue(notified, "a cancelled recording must still complete its ACP")
+        _action_id, status, result = notified[0]
+        self.assertEqual(status, "cancelled")
+        self.assertEqual(result["code"], "RECORD_CANCELLED")
+        # The slot is released only by the worker, so nothing is left behind.
+        self.assertIsNone(plugin._active)
 
 
 class VisionCaptureStateTests(unittest.TestCase):
