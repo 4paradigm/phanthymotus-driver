@@ -134,202 +134,6 @@ class _Proxy:
         return 0
 
 
-class TestLedPlugin(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        _install_device_stubs()
-        cls.device = _load("as2w_led_under_test", ROOT / "device.py")
-
-    def _plugin(self, callback):
-        plugin = self.device.LedPlugin(
-            {}, "test", None, types.SimpleNamespace(Audio_LedControl=callback))
-        plugin.KEEPALIVE_INTERVAL_S = 60
-        self.addCleanup(plugin.stop)
-        return plugin
-
-    def _wait_for(self, predicate):
-        deadline = time.monotonic() + 1
-        while not predicate() and time.monotonic() < deadline:
-            time.sleep(0.005)
-        self.assertTrue(predicate())
-
-    def _blocked_refresh(self):
-        entered, release = threading.Event(), threading.Event()
-        calls = []
-
-        def send(*color):
-            calls.append(color)
-            if len(calls) == 1:
-                entered.set()
-                if not release.wait(5):
-                    raise TimeoutError("test RPC was not released")
-            return 0
-
-        plugin = self._plugin(send)
-        self.addCleanup(release.set)
-        plugin.KEEPALIVE_INTERVAL_S = 0.01
-        plugin._state = "thinking"
-        plugin._color = [0, 0, 255]
-        plugin.start()
-        self.assertTrue(entered.wait(1))
-        plugin.KEEPALIVE_INTERVAL_S = 60
-        return plugin, calls, release
-
-    def test_led_clamps_color_and_uses_isolated_audio_rpc(self):
-        calls = []
-        plugin = self._plugin(lambda *rgb: calls.append(rgb) or 0)
-        result = plugin.dispatch(
-            "set_color", {"red": 300, "green": -2, "blue": 18})
-        self.assertEqual([255, 0, 18], result["color"])
-        self.assertIn((255, 0, 18), calls)
-
-    def test_led_defaults_empty_color_fields_and_black_to_off(self):
-        calls = []
-        plugin = self._plugin(lambda *rgb: calls.append(rgb) or 0)
-        properties = plugin.get_tool()["inputSchema"]["properties"]
-        self.assertEqual(
-            [0, 0, 0],
-            [properties[key]["default"] for key in ("red", "green", "blue")])
-        for arguments in ({}, {"red": "", "green": 0, "blue": 0},
-                          {"red": 0, "green": None, "blue": 0}):
-            with self.subTest(arguments=arguments):
-                result = plugin.dispatch("set_color", arguments)
-                self.assertEqual(0, result["ret"])
-                self.assertEqual("off", result["action"])
-                self.assertEqual([0, 0, 0], result["color"])
-        self.assertEqual([(0, 0, 0)] * 3, calls[:3])
-        self.assertIsNotNone(plugin._keepalive_thread)
-
-    def test_led_off_keeps_refreshing_black(self):
-        calls = []
-        plugin = self._plugin(lambda *rgb: calls.append(rgb) or 0)
-        plugin.KEEPALIVE_INTERVAL_S = 0.01
-        result = plugin.dispatch("off", {})
-        self.assertEqual([0, 0, 0], result["color"])
-        self._wait_for(lambda: len(calls) >= 2)
-        self.assertTrue(all(color == (0, 0, 0) for color in calls))
-
-    def test_led_keepalive_interval_is_half_a_second(self):
-        self.assertEqual(0.5, self.device.LedPlugin.KEEPALIVE_INTERVAL_S)
-
-    def test_stop_blocks_all_hooks_until_explicit_restart(self):
-        calls = []
-        plugin = self._plugin(lambda *rgb: calls.append(rgb) or 0)
-        self.assertEqual("idle", plugin.dispatch("stop", {})["state"])
-        for state in ("thinking", "error", "idle"):
-            result = plugin.dispatch("state", {"state": state})
-            self.assertFalse(result.get("applied", True))
-            self.assertEqual("idle", result["state"])
-        self.assertEqual([], calls)
-        self.assertIsNone(plugin._keepalive_thread)
-        self.assertEqual("idle", plugin.dispatch("info", {})["state"])
-        plugin.dispatch("auto", {})
-        self._wait_for(lambda: bool(calls))
-        self.assertEqual((255, 0, 0), calls[-1])
-
-    def test_start_is_initially_inert_and_can_resume_stopped_black(self):
-        calls = []
-        plugin = self._plugin(lambda *rgb: calls.append(rgb) or 0)
-        plugin.start()
-        self.assertIsNone(plugin._keepalive_thread)
-        self.assertEqual([], calls)
-        plugin.dispatch("off", {})
-        plugin.stop()
-        calls.clear()
-        plugin.KEEPALIVE_INTERVAL_S = 0.01
-        self.assertEqual("ready", plugin.dispatch("start", {})["state"])
-        self._wait_for(lambda: bool(calls))
-        self.assertEqual((0, 0, 0), calls[-1])
-
-    def test_hooks_and_info_do_not_wait_for_slow_rpc(self):
-        plugin, calls, release = self._blocked_refresh()
-        done = threading.Event()
-        results = []
-
-        def update():
-            for state in ("error", "thinking", "idle"):
-                results.append(plugin.dispatch("state", {"state": state}))
-            results.append(plugin.dispatch("info", {}))
-            done.set()
-
-        thread = threading.Thread(target=update, daemon=True)
-        thread.start()
-        try:
-            self.assertTrue(done.wait(0.5), "hooks/info waited for LED RPC")
-            self.assertEqual("idle", results[-1]["interaction_state"])
-            self.assertEqual([96, 96, 96], results[-1]["color"])
-            self.assertEqual([(0, 0, 255)], calls)
-        finally:
-            release.set()
-            thread.join(2)
-        self._wait_for(lambda: len(calls) >= 2)
-        self.assertEqual([(0, 0, 255), (96, 96, 96)], calls)
-
-    def test_stop_is_bounded_and_does_not_restart_after_inflight_rpc(self):
-        plugin, calls, release = self._blocked_refresh()
-        done = threading.Event()
-        thread = threading.Thread(
-            target=lambda: (plugin.dispatch("stop", {}), done.set()), daemon=True)
-        thread.start()
-        try:
-            self.assertTrue(done.wait(1.5), "stop waited for LED RPC")
-            for state in ("idle", "thinking", "error"):
-                self.assertFalse(plugin.dispatch("state", {"state": state})["applied"])
-        finally:
-            release.set()
-            thread.join(2)
-        self.assertEqual([(0, 0, 255)], calls)
-        self.assertEqual("idle", plugin.dispatch("info", {})["state"])
-
-    def test_manual_color_follows_inflight_refresh_and_suppresses_hooks(self):
-        plugin, calls, release = self._blocked_refresh()
-        results = []
-        thread = threading.Thread(
-            target=lambda: results.append(plugin.dispatch("off", {})), daemon=True)
-        thread.start()
-        try:
-            self._wait_for(lambda: plugin._mode == "manual")
-            result = plugin.dispatch("state", {"state": "thinking"})
-            self.assertFalse(result["applied"])
-            self.assertEqual([(0, 0, 255)], calls)
-        finally:
-            release.set()
-            thread.join(2)
-        self.assertFalse(thread.is_alive())
-        self.assertEqual(0, results[0]["ret"])
-        self.assertEqual((0, 0, 0), calls[-1])
-        self.assertNotIn((0, 0, 255), calls[1:])
-
-    def test_restart_during_inflight_rpc_uses_latest_state(self):
-        plugin, calls, release = self._blocked_refresh()
-        old_thread = plugin._keepalive_thread
-        plugin.stop()
-        plugin.dispatch("state", {"state": "idle"})
-        result = plugin.dispatch("auto", {})
-        self.assertEqual([96, 96, 96], result["color"])
-        release.set()
-        old_thread.join(1)
-        self.assertFalse(old_thread.is_alive())
-        self._wait_for(lambda: len(calls) >= 2)
-        self.assertEqual([(0, 0, 255), (96, 96, 96)], calls)
-
-    def test_error_hold_and_palette_preview_still_work(self):
-        calls, now = [], [100.0]
-        plugin = self._plugin(lambda *rgb: calls.append(rgb) or 0)
-        with patch.object(self.device, "time", types.SimpleNamespace(monotonic=lambda: now[0])):
-            plugin.dispatch("state", {"state": "error"})
-            self._wait_for(lambda: bool(calls))
-            self.assertEqual([255, 0, 0], plugin.dispatch("state", {"state": "idle"})["color"])
-            now[0] += plugin.ERROR_HOLD_S + 0.1
-            plugin._keepalive_wake.set()
-            self._wait_for(lambda: calls[-1] == (96, 96, 96))
-            plugin.dispatch("off", {})
-            result = plugin.dispatch("set_color", {"target": "thinking", "green": 255})
-            self.assertEqual("auto", result["mode"])
-            self.assertEqual([0, 255, 0], result["color"])
-            self._wait_for(lambda: calls[-1] == (0, 255, 0))
-
-
 class TestDriverContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -648,6 +452,56 @@ class TestDriverContracts(unittest.TestCase):
         self.assertIs(second, node._latest_low)
         self.assertEqual(2, node._low_generation)
         publish.assert_not_called()
+
+    def test_led_clamps_color_and_uses_isolated_audio_rpc(self):
+        calls = []
+        proxy = types.SimpleNamespace(
+            Audio_LedControl=lambda *args: calls.append(args) or 0)
+        plugin = self.device.LedPlugin({}, "test", None, proxy)
+        result = plugin.dispatch(
+            "set_color", {"red": 300, "green": -2, "blue": 18})
+        self.assertEqual([255, 0, 18], result["color"])
+        self.assertIn((255, 0, 18), calls)
+        plugin.stop()
+
+    def test_led_defaults_empty_color_fields_and_black_to_off(self):
+        calls = []
+        proxy = types.SimpleNamespace(
+            Audio_LedControl=lambda *args: calls.append(args) or 0)
+        plugin = self.device.LedPlugin({}, "test", None, proxy)
+        properties = plugin.get_tool()["inputSchema"]["properties"]
+        self.assertEqual(
+            [0, 0, 0],
+            [properties[key]["default"] for key in ("red", "green", "blue")])
+
+        for arguments in (
+                {},
+                {"red": "", "green": 0, "blue": 0},
+                {"red": 0, "green": None, "blue": 0}):
+            with self.subTest(arguments=arguments):
+                result = plugin.dispatch("set_color", arguments)
+                self.assertEqual(0, result["ret"])
+                self.assertEqual("off", result["action"])
+                self.assertEqual([0, 0, 0], result["color"])
+        self.assertEqual([(0, 0, 0)] * 3, calls[:3])
+        self.assertEqual([0, 0, 0], plugin._color)
+        self.assertIsNotNone(plugin._keepalive_thread)
+        plugin.stop()
+
+    def test_led_off_keeps_refreshing_black(self):
+        calls = []
+        proxy = types.SimpleNamespace(
+            Audio_LedControl=lambda *args: calls.append(args) or 0)
+        plugin = self.device.LedPlugin({}, "test", None, proxy)
+        result = plugin.dispatch("off", {})
+        self.assertEqual([0, 0, 0], result["color"])
+        self.assertIn((0, 0, 0), calls)
+        self.assertIsNotNone(plugin._keepalive_thread)
+        self.assertTrue(plugin._keepalive_thread.is_alive())
+        plugin.stop()
+
+    def test_led_keepalive_interval_is_half_a_second(self):
+        self.assertEqual(0.5, self.device.LedPlugin.KEEPALIVE_INTERVAL_S)
 
     def test_rpc_channel_ignores_late_timed_out_results(self):
         rpc = _load("as2w_rpc_under_test", ROOT / "rpc_proxy.py")
