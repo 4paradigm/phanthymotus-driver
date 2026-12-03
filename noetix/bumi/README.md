@@ -189,6 +189,12 @@ sudo systemctl start noetix-video-capture.service
 保存后即时生效，无需重启。部署默认值也可在 `config.yaml` 的
 `plugins.camera.stabilize` 中设置。VOP 继续连接原来的 Camera 输出即可。
 
+适配目标为 Bumi EDU MAX 的 Orin NX / RealSense D435i，依据
+[松延动力官方 FAQ](https://web.noetixrobotics.com/docs/en/其他使用文档/小布米常见问题FAQ)
+中的算力板、EDU 相机及直连访问说明（2026-12-03 核对）。沿用本地 `main`
+已有的单相机 pipeline、RGB-D 对齐、真实内参和 `StatePlugin` IMU 话题；
+时钟映射与四元数转换复用 `visual_odometry_contract.py` 的 `ClockMap` / `quat_matrix`。
+
 防抖参考 [virtualgimbal_ros](https://github.com/yossato/virtualgimbal_ros) 的惯性虚拟相机、
 SO(3) 旋转平滑和裁边约束思路，在现有相机子进程中独立实现，继续使用 OpenCV / NumPy。
 处理位于 JPEG/Z16 编码之前，逐帧输出，不缓存未来帧，不引入 ROS1 / OpenCL。
@@ -204,7 +210,8 @@ SO(3) 旋转平滑和裁边约束思路，在现有相机子进程中独立实�
   俯仰、偏航时同步修正光轴 Z 值，保留无效深度空洞。不会反复变换上一张输出图。
 
 旋转采用因果 SO(3) 平滑，XY 补偿逐步衰减，持续转向会有跟随延迟。裁边空间不足
-时逐步限制补偿并反馈实际变换，避免积累无法实现的补偿。关闭后恢复原图；切换、
+时按边界约束直接计算 XY 范围，仅超限旋转需要二分收缩，并反馈实际变换。
+IMU 消息直接进入算法缓冲区，积分后释放已经使用的历史样本。关闭后恢复原图；切换、
 分辨率变化或帧间隔超过 0.5 秒时重建轨迹。图像防抖不能恢复曝光模糊，也不补造检测结果。
 
 `plugins.camera.stabilization` 提供可选标定参数（修改后重新启动相机进程）：
@@ -231,9 +238,12 @@ stabilization:
 `unknown`，避免消费者继续套用原镜头标定。依赖相机几何的下游 Card 应在
 切换后重启以刷新声明。视觉里程计的原始 RGB-D 分支继续使用未经防抖的帧。
 
-RGB 与对齐深度使用同一 frameset 的接收时间戳和光学坐标系；这是编解码前的
-接收时间，机体 IMU 也使用读取完成时间。当前接入的是约 20 Hz 机体 IMU，未启用
-D435i 内置高频陀螺仪；尚不具备曝光级时间同步和逐行滚动快门补偿。请勿照搬
+RGB 与对齐深度消息仍使用同一 frameset 的接收时间戳。防抖内部改用 RGB 设备时间，
+经 `ClockMap` 映射到 ROS 时钟，减少 USB 传输及处理延迟波动对积分与平滑的影响；
+设备时钟重置、域切换或映射异常时重建轨迹，当帧使用接收时间。硬件时钟的初始
+偏移仍由到达时间估计，机体 IMU 仍是读取完成时间，标定参数中的 `image_time`
+指映射后的设备时间。当前接入约 20 Hz 机体 IMU，尚不具备曝光级时间同步、
+D435i 内置高频陀螺仪接入和逐行滚动快门补偿。请勿照搬
 virtualgimbal_ros 示例中的时间偏移、行延迟或镜头标定值。真机行走效果仍需验证。
 
 ## `camera` / `depth` 声明自己的镜头参数（`motus.camera/1`）

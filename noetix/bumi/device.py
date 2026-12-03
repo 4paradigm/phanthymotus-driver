@@ -2387,29 +2387,31 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
     color_pub = node.create_publisher(_CompressedImage, color_topic, _QOS)
     depth_pub = node.create_publisher(_CompressedImage, depth_topic, _QOS)
 
-    from collections import deque
     from std_msgs.msg import Bool
+    from visual_odometry_contract import ClockMap
     stabilizer = None
-    pending_imu = deque(maxlen=256)
+    camera_clock = ClockMap()
     last_stabilization_status = {"mode": "off"}
     status_stamp = -math.inf
 
     def set_stabilize(msg):
-        nonlocal stabilize, stabilizer
+        nonlocal stabilize, stabilizer, camera_clock
         if stabilize != bool(msg.data):
             stabilize = bool(msg.data)
             stabilizer = None
-            pending_imu.clear()
+            camera_clock = ClockMap()
 
     node.create_subscription(
         Bool, f"/{namespace}/camera/stabilize", set_stabilize, _CONTROL_QOS)
 
     def on_imu(msg):
-        if stabilize:
+        if stabilizer is not None:
             try:
                 sample = json.loads(msg.data)
-                if isinstance(sample, dict):
-                    pending_imu.append(sample)
+                stamp_ns = sample.get("stamp_ns") if isinstance(sample, dict) else None
+                if (type(stamp_ns) is int and
+                        -1_500_000_000 <= stamp_ns-node.get_clock().now().nanoseconds <= 100_000_000):
+                    stabilizer.add_imu(sample)
             except (TypeError, ValueError):
                 pass
 
@@ -2552,6 +2554,16 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                     # frame into the stabilized pixel grid.
                     depth_image, stabilizer = None, None
                 else:
+                    try:
+                        # Reuse main's device-clock mapping to avoid USB/codec
+                        # arrival jitter in gyro integration and smoothing dt.
+                        capture_stamp = camera_clock.convert(
+                            float(color_frame.get_timestamp()),
+                            str(color_frame.get_frame_timestamp_domain()).rsplit('.', 1)[-1],
+                            frame_stamp.sec*10**9 + frame_stamp.nanosec) / 1e9
+                    except (RuntimeError, ValueError):
+                        camera_clock = ClockMap()
+                        stabilizer = None  # Rebase after a clock reset/delay.
                     if stabilizer is None:
                         from camera_stabilization import CameraStabilizer
                         try:
@@ -2562,12 +2574,6 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                                   "using uncalibrated defaults", flush=True)
                             stabilization_config = {}
                             stabilizer = CameraStabilizer(_streams.get("color"))
-                    while pending_imu:
-                        sample = pending_imu.popleft()
-                        stamp_ns = sample.get("stamp_ns")
-                        if (type(stamp_ns) is int
-                                and -1.5 <= stamp_ns / 1e9 - capture_stamp <= 0.1):
-                            stabilizer.add_imu(sample)
                     color_image, depth_image = stabilizer.process(
                         color_image, depth_image, _time.monotonic(),
                         capture_stamp=capture_stamp)
