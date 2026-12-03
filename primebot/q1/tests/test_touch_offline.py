@@ -185,12 +185,20 @@ class TouchTest(unittest.TestCase):
     def test_sdk_clicks_are_visible_without_release_input(self):
         self.build(None)
         self.assertEqual(set(self.subscriptions), {BMS, SDK_TOUCH})
-        self.assertEqual(self.info()["data"]["raw"]["state"], "waiting")
+        stopped = self.bundle.dispatch("touch", {"action": "stop"})
+        self.assertEqual((stopped["state"], stopped["data"]["raw"]["state"]), ("idle", "idle"))
+        started = self.bundle.dispatch("touch", {"action": "start"})
+        self.assertEqual((started["state"], started["data"]["raw"]["state"]), ("running", "waiting"))
+        for result in (stopped, started):
+            cycle = result["data"]["cycle"]
+            self.assertEqual(cycle["state"], "unavailable")
+            self.assertIn("松手", cycle["reason"])
+            self.assertEqual(cycle["reason"], result["data"]["reason"])
         self.raw_touch(15)
         self.raw_touch(16)
         self.tick()
-        self.assertEqual(self.info()["state"], "unavailable")
-        self.assertTrue(self.info()["data"]["reason"])
+        self.assertEqual(self.info()["state"], "running")
+        self.assertEqual(self.info()["data"]["cycle"], started["data"]["cycle"])
         self.assert_count(0)
         self.assertIsNone(self.info()["data"]["last_event"])
         events = self.raw_frames()
@@ -266,13 +274,18 @@ class TouchTest(unittest.TestCase):
         self.battery.receiver.poll = Mock(return_value=True)
         self.battery.receiver.recv = Mock(side_effect=EOFError)
         self.tick()
-        self.assertEqual(self.info()["state"], "error")
+        info = self.info()
+        self.assertEqual(info["state"], "running")
+        self.assertEqual(info["data"]["cycle"]["state"], "error")
+        self.assertEqual(info["data"]["cycle"]["reason"], info["data"]["reason"])
+        self.assertEqual(info["data"]["raw"]["state"], "error")
         self.battery.receiver.poll = lambda: bool(self.handoff)
         self.battery.receiver.recv = self.handoff.popleft
         self.handoff.append(("ready", None, None))
         self.raw_touch(1)
         self.tick()
         self.assertEqual(self.info()["state"], "running")
+        self.assertEqual(self.info()["data"]["cycle"], {"state": "running"})
         self.assertEqual(len(self.raw_frames()), 1)
 
 

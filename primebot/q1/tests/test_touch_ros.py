@@ -81,12 +81,14 @@ class TouchRosTest(unittest.TestCase):
             self.assertEqual((frame["sensor_id"], frame["event_type"], frame["sequence"],
                               frame["stamp_sec"], frame["stamp_nanosec"]), (1, 1, seq, 123, 3_000 + seq))
         state = bundle.dispatch("touch", {"action": "info"})
+        self.assertEqual(state["state"], "running")
         self.assertEqual(state["data"]["published_count"], 0)
         self.assertEqual(state["data"]["raw"]["published_count"], 2)
         with self.assertRaises(queue.Empty):
             received.get(timeout=0.7)
         if source is None:
-            self.assertEqual(state["state"], "unavailable")
+            self.assertEqual(state["data"]["cycle"]["state"], "unavailable")
+            self.assertTrue(state["data"]["cycle"]["reason"])
             return
 
         # Already held at startup, then two new, complete contacts. Send every

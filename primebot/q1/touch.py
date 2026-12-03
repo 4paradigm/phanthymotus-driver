@@ -105,11 +105,12 @@ class TouchCard:
                 raw.update(state="error", reason=self.raw_error)
             elif state == "running" and self.raw_count == 0:
                 raw["state"] = "waiting"
-            data = {"published_count": self.count, "last_event": self.last_event, "raw": raw}
+            cycle = {"state": state}
             if not self.contact_topic:
-                state = "unavailable"
-                data["reason"] = NO_RELEASE_INPUT
+                cycle.update(state="unavailable", reason=NO_RELEASE_INPUT)
             elif self.reader_error and not self.closed:
-                state = "error"
-                data["reason"] = self.reader_error
+                cycle.update(state="error", reason=self.reader_error)
+            data = {"published_count": self.count, "last_event": self.last_event, "raw": raw, "cycle": cycle}
+            if "reason" in cycle:
+                data["reason"] = cycle["reason"]  # Existing clients read the cycle reason here.
             return {"state": state, "topic_out": self.output, "data": data}
