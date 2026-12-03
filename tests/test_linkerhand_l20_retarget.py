@@ -48,6 +48,19 @@ def test_pinch_and_hook_are_not_inferred_from_finger_count():
     assert rt.classify(a, e, p) is None
 
 
+def test_default_calibrated_never_parses_unverified_right_urdf(monkeypatch):
+    config = yaml.safe_load((DRIVER / "config.yaml").read_text())
+    paths = []
+    original = rt.ET.parse
+    def recording_parse(path):
+        paths.append(str(path))
+        return original(path)
+    monkeypatch.setattr(rt.ET, "parse", recording_parse)
+    rt.Retargeter(config)
+    assert paths
+    assert all("linkerhand_g20_right.urdf" not in path for path in paths)
+
+
 def test_calibration_indices_and_inverse_respect_urdf():
     for side in ("left", "right"):
         c = rt.Calibration(side)

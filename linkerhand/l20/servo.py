@@ -446,6 +446,10 @@ class ServoPlugin:
             plugins["servo"] = self.config
             mapping_config["plugins"] = plugins
             if mapping_mode == "kinematic":
+                if not bool(self.config.get("right_urdf_verified", False)):
+                    raise ValueError(
+                        "servo.mapping_mode=kinematic requires right_urdf_verified=true "
+                        "after replacing the L25NS right URDF with a traceable L20-10 model")
                 from servo_retarget import ServoRetargeter, AngleTrajectory
                 self._retargeter = ServoRetargeter(mapping_config)
                 self._trajectory = AngleTrajectory(self._retargeter, self.config)

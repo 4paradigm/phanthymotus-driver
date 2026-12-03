@@ -114,6 +114,9 @@ plugins:
     # The shipped right URDF still identifies itself as L25NS, so the coupled
     # fingertip solver is opt-in until an L20-10 right URDF/calibration is verified.
     mapping_mode: calibrated
+    # Set true only after replacing calibration/linkerhand_g20_right.urdf with a
+    # traceable L20-10 right model; required for mapping_mode: kinematic.
+    right_urdf_verified: false
     ik_iterations: 12
     ik_hz: 10
     # Estimated model-tip clearance, not a calibrated physical contact threshold.

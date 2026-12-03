@@ -141,6 +141,8 @@ def make_plugin(sides=None, **changes):
         "thumb_motion_limit": 1.0, "thumb_from_landmarks": False,
     }
     cfg.update(changes)
+    if cfg.get("mapping_mode") == "kinematic":
+        cfg.setdefault("right_urdf_verified", True)
     return ServoPlugin(FakeHand(sides), cfg, global_config={"can_channel": "can0"})
 
 

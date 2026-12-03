@@ -174,10 +174,14 @@ def thumb_axes(points):
 
 
 class Calibration:
-    def __init__(self, side, directory=None):
+    def __init__(self, side, directory=None, urdf_side=None):
         directory = Path(directory or Path(__file__).with_name("calibration"))
         data = json.loads((directory / f"g20_{side}_G20.json").read_text())
-        root = ET.parse(directory / f"linkerhand_g20_{side}.urdf").getroot()
+        # The right L25NS export is not a verified L20-10 model. Calibrated
+        # mapping may use the verified left URDF limits for the right table;
+        # only the coupled kinematic solver needs the side-specific geometry.
+        limit_side = urdf_side or side
+        root = ET.parse(directory / f"linkerhand_g20_{limit_side}.urdf").getroot()
         self.joints = data["joints"]
         self.limits = {j.attrib["name"]: (float(j.find("limit").attrib["lower"]), float(j.find("limit").attrib["upper"]))
                        for j in root.findall("joint") if j.find("limit") is not None}
@@ -216,7 +220,12 @@ class Retargeter:
         plugins = global_config.get("plugins", {})
         gesture = plugins.get("hand_gesture", {})
         servo = plugins.get("servo", {})
-        self.calibrations = {side: Calibration(side, calibration_dir) for side in ("left", "right")}
+        right_verified = bool(servo.get("right_urdf_verified", False))
+        self.calibrations = {}
+        for side in ("left", "right"):
+            limit_side = side if side == "left" or right_verified else "left"
+            self.calibrations[side] = Calibration(
+                side, calibration_dir, urdf_side=limit_side)
         self.anchors = {}
         self.references = {}
         self.smoothing_s = max(0.02, float(servo.get("smoothing_s", 0.15)))
