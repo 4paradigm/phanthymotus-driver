@@ -1155,6 +1155,71 @@ def test_an_explicit_command_preempts_a_running_mimic(monkeypatch):
         plugin.dispatch("stop", {})
 
 
+def test_handoff_stays_refused_while_a_set_joint_is_in_flight(monkeypatch):
+    """A blocked set_joint() still owns the motors until the worker exits.
+
+    Review High: `_teardown()` used to clear the worker references before the
+    join, so `is_driving()` went false while a LowController.set_joint() was
+    still inside the SDK. `loco_servo` reads that flag to decide whether it may
+    publish through HighController; a false there let two controllers write
+    the same robot at once. Ownership must stay reported until the fenced
+    worker really returns.
+    """
+    import threading
+    import time
+
+    class _BlockingLow:
+        def __init__(self):
+            self.calls = []
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def set_joint(self, commands):
+            self.calls.append(commands)
+            self.entered.set()
+            self.release.wait(8.0)
+
+    class _OtherWriter:
+        """Stands in for loco_servo: refuses to start while mimic owns motors."""
+
+        def __init__(self, mimic):
+            self.mimic = mimic
+
+        def may_take_motors(self):
+            return not self.mimic.is_driving()
+
+    _card, plugin, _high, _low = _plugin(monkeypatch)
+    blocking = _BlockingLow()
+    plugin._low_ctrl = blocking
+    other = _OtherWriter(plugin)
+
+    assert plugin.dispatch("start", {
+        "confirm": True, "input_topic": "/camera/image"})["state"] == "ready"
+    assert blocking.entered.wait(2.0), "control loop never reached set_joint"
+
+    # Stop while set_joint() is blocked inside the fake SDK. The stop event is
+    # set, but the write is still in flight; ownership must not be released.
+    stopped = {}
+    stopper = threading.Thread(
+        target=lambda: stopped.update(r=plugin.dispatch("stop", {})), daemon=True)
+    stopper.start()
+    time.sleep(0.1)
+    assert plugin.is_driving() is True, "released the motors mid set_joint"
+    assert other.may_take_motors() is False, "another writer could take over"
+    commands_during_stop = len(blocking.calls)
+
+    # Let the in-flight write finish; the fenced worker then exits and teardown
+    # reports idle. Only now may the other writer take the motors.
+    blocking.release.set()
+    stopper.join(timeout=5.0)
+    assert not stopper.is_alive(), "teardown never finished"
+    assert stopped["r"]["state"] == "idle"
+    time.sleep(0.1)
+    assert plugin.is_driving() is False, "ownership not released after exit"
+    assert other.may_take_motors() is True
+    assert len(blocking.calls) == commands_during_stop, "wrote after set_joint returned"
+
+
 def test_info_reports_the_arbitration_state(monkeypatch):
     _card, plugin, _high, _low = _plugin(monkeypatch)
     info = plugin.dispatch("info", {})

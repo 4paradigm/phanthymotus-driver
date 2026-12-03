@@ -656,10 +656,18 @@ class UpperBodyMimicPlugin:
     # ── arbitration with the call-shaped and stream-shaped chassis cards ────
 
     def is_driving(self) -> bool:
-        """Whether the 21-motor loop is really writing (for other cards)."""
+        """Whether a 21-motor write may still be in flight (for other cards).
+
+        `loco_servo` and the explicit-action path use this to decide whether
+        they may take the motors. A `stop()` only sets the event — it does not
+        unwind a `LowController.set_joint()` already blocked inside the SDK.
+        Report ownership for as long as the worker thread is alive, including
+        the whole teardown window, so a second writer cannot publish while a
+        low-level write is still in flight. The run token already guarantees
+        that fenced worker cannot write again once it returns.
+        """
         worker = self._control_worker
-        return bool(worker is not None and worker.is_alive()
-                    and not self._stop_event.is_set())
+        return bool(worker is not None and worker.is_alive())
 
     def pause_for_explicit_command(self, reason: str = "") -> bool:
         """Give up the motors to an explicit loco/posture action.
@@ -1425,8 +1433,6 @@ class UpperBodyMimicPlugin:
         workers = [w for w in (getattr(self, "_control_worker", None),
                                getattr(self, "_perception_worker", None))
                    if w is not None]
-        self._control_worker = None
-        self._perception_worker = None
         stopped = True
         for worker in workers:
             if worker.is_alive():
@@ -1434,6 +1440,14 @@ class UpperBodyMimicPlugin:
                 # longer than the control loop, but both are fenced on the token.
                 worker.join(timeout=3.0)
                 stopped = stopped and not worker.is_alive()
+        # Only drop the references once join confirms the threads are gone.
+        # Clearing them before the join made is_driving() false while a
+        # set_joint() was still in flight, letting another card take the
+        # motors mid-write. Until here `is_driving()` must keep reporting the
+        # ownership that loco_servo / explicit actions rely on.
+        if stopped:
+            self._control_worker = None
+            self._perception_worker = None
 
         for attr in ("_color_sub", "_depth_sub"):
             sub = getattr(self, attr)
