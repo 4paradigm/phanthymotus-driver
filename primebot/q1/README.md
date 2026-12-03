@@ -60,7 +60,7 @@ The read-only `loco_state` card samples the native `/odom` and motion state on t
 
 ## Locomotion
 
-The canvas exposes two locomotion actuators. Both use the Q1 base and return an `action_id` on acceptance. Agent Core receives the terminal result through ACP. Either card can query the current base motion with `status` or interrupt it with `stop_move`.
+The canvas exposes two locomotion actuators. Both use the Q1 base and return an `action_id` on acceptance. Agent Core receives the terminal result through ACP. Agent-dispatched actions that need the same base wait for completion.
 
 | Card | Action | Input and result |
 |---|---|---|
@@ -69,3 +69,14 @@ The canvas exposes two locomotion actuators. Both use the Q1 base and return an 
 | `loco_relative_move` | `rotate` | Signed in-place `angle_deg` (positive left, absolute range 5–180°). |
 
 Closed-loop translation reports per-axis error and Euclidean endpoint error (`position_error_m`). Rotation reports signed angular error and the optional torso IMU comparison. See the [motion limits and field procedure](移动控制验证事项.md).
+
+### Check or stop a move from the canvas
+
+While a motion is running, select `status` or `stop_move` on either Q1 locomotion card and click **Execute**. Both cards control the same base. The canvas calls the local driver directly through `POST /api/mcp/{mcp_id}/call`, so these controls are available while Agent Core is waiting for the original motion. Use the ID of the registered **PrimeBot Q1 Explorer Bundle** for `{mcp_id}`.
+
+| Control | JSON request body | Expected result during motion |
+|---|---|---|
+| Read status | `{"tool":"loco","arguments":{"action":"status"}}` | `busy: true` and the current motion phase |
+| Request a stop | `{"tool":"loco_relative_move","arguments":{"action":"stop_move"}}` | `state: "stopping"`, followed by a terminal result |
+
+After a successful stop, the originating card reports `cancelled` to Core using the original `action_id`. The card status becomes `stopped`. An ordinary agent-issued actuator call on the occupied base goes through the ACP barrier; use the canvas control above for an immediate operator stop.
