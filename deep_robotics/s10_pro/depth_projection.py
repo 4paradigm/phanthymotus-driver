@@ -21,7 +21,7 @@ MAX_SOURCE_POINTS = 2_000_000
 _TRANSFORM_TOLERANCE = 1e-4
 
 
-def _number(value, label):
+def finite_number(value, label):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f'{label} must be a finite number')
     try:
@@ -49,7 +49,7 @@ def validate_transform(value):
     if (not isinstance(value, (list, tuple)) or len(value) != 4
             or any(not isinstance(row, (list, tuple)) or len(row) != 4 for row in value)):
         raise ValueError('camera_optical_from_cloud must be an explicit 4x4 matrix')
-    matrix = [[_number(entry, 'transform entry') for entry in row] for row in value]
+    matrix = [[finite_number(entry, 'transform entry') for entry in row] for row in value]
     tol = _TRANSFORM_TOLERANCE
     if any(abs(actual - expected) > tol for actual, expected in zip(matrix[3], (0, 0, 0, 1))):
         raise ValueError('transform bottom row must be [0, 0, 0, 1]')
@@ -70,7 +70,7 @@ def validate_transform(value):
 def _intrinsics(value):
     if not isinstance(value, (list, tuple)) or len(value) != 9:
         raise ValueError('K must contain nine finite pinhole entries')
-    k = [_number(entry, 'K entry') for entry in value]
+    k = [finite_number(entry, 'K entry') for entry in value]
     if k[0] <= 0 or k[4] <= 0 or any(k[i] != 0 for i in (1, 3, 6, 7)) or k[8] != 1:
         raise ValueError('K must be a pinhole matrix with positive focal lengths')
     return k
@@ -162,8 +162,8 @@ def project_depth_mm(cloud, K, camera_optical_from_cloud, *, min_depth_m=0.1,
     """
     import numpy as np
 
-    minimum = _number(min_depth_m, 'min_depth_m')
-    maximum = _number(max_depth_m, 'max_depth_m')
+    minimum = finite_number(min_depth_m, 'min_depth_m')
+    maximum = finite_number(max_depth_m, 'max_depth_m')
     if minimum < 0 or maximum <= minimum:
         raise ValueError('depth range requires 0 <= min_depth_m < max_depth_m')
     max_points = _integer(max_points, 'max_points', 1, MAX_SOURCE_POINTS)

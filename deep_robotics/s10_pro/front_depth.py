@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import copy
 import json
-import math
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -21,7 +20,8 @@ import time
 from common.camera_info import build as build_camera_info
 from common.vendor_runtime import action_schema, tool
 from deep_robotics.s10_pro.depth_projection import (
-    depth_intrinsics, fill_depth_holes_mm, project_depth_mm, validate_cloud_layout, validate_transform,
+    depth_intrinsics, fill_depth_holes_mm, finite_number, project_depth_mm,
+    validate_cloud_layout, validate_transform,
 )
 from deep_robotics.s10_pro.undistortion import CameraUndistortion, half_fov
 from deep_robotics.s10_pro.cloud_relay import CloudRelay
@@ -75,15 +75,7 @@ def _settings(values):
     out["camera_optical_from_cloud"] = (None if matrix is None or matrix == "" else
                                         validate_transform(matrix))
     for key in ("min_depth_m", "max_depth_m", "rate_hz"):
-        number = out[key]
-        if isinstance(number, bool) or not isinstance(number, (int, float)):
-            raise ValueError(f"{key} must be a finite number")
-        try:
-            out[key] = float(number)
-        except OverflowError as exc:
-            raise ValueError(f"{key} must be a finite number") from exc
-        if not math.isfinite(out[key]):
-            raise ValueError(f"{key} must be a finite number")
+        out[key] = finite_number(out[key], key)
     if not 0 <= out["min_depth_m"] < out["max_depth_m"] <= 65.535:
         raise ValueError("depth range must satisfy 0 <= min_depth_m < max_depth_m <= 65.535")
     if not 0 < out["rate_hz"] <= 15:

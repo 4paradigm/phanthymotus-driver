@@ -80,22 +80,6 @@ def build_descriptor(expected_hz=10.0, settings=None):
     }
 
 
-class _VelocitySink(ControlSink):
-    """S10-only velocity stops and confirmed-output slew baseline.
-
-    Rebasing updates the velocity baseline and preserves sequence, arbitration
-    and watchdog state.
-    """
-    def rebase(self, actual_values):
-        self._last_values = tuple(float(value) for value in actual_values)
-
-    def _clamp_step(self, values):
-        limited, names = super()._clamp_step(values)
-        return (tuple(0. if requested == 0 else value
-                      for requested, value in zip(values, limited)),
-                [name for name in names if values[AXES.index(name)] != 0])
-
-
 class S10LocoServoPlugin:
     PREFIX = "loco_servo"
 
@@ -255,8 +239,8 @@ class S10LocoServoPlugin:
                 raise RuntimeError(f"native command rejected: {result['ErrorCode']}")
 
     def _new_sink(self):
-        self._sink = _VelocitySink(self._descriptor, self._apply, on_watchdog=self._hold,
-                                   on_abort=self._hold, hold_on_command_expiry=True)
+        self._sink = ControlSink(self._descriptor, self._apply, on_watchdog=self._hold,
+                                 on_abort=self._hold, hold_on_command_expiry=True)
         self._last_output = [0.] * 6
         self._sink.rebase(self._last_output)
 
@@ -405,7 +389,8 @@ class S10LocoServoPlugin:
                 self._sink.tick()
 
     def _apply(self, values, _gripper=None):
-        values = list(values)
+        # Keep signed zeros identical in native commands and status reports.
+        values = [0.0 if value == 0 else value for value in values]
         if self._settings["rotate_only"]:
             values[0] = values[1] = 0.
         values[5] = max(-self._settings["wz_limit"], min(self._settings["wz_limit"], values[5]))

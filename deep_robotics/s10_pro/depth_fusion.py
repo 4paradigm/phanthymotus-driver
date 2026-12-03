@@ -57,13 +57,15 @@ def fuse_depth_mm(raw_mm, local_mm, monocular_mm, *, min_depth_m=.1, max_depth_m
     reference = (measured >= max(.001, min_depth_m)) & (measured <= max_depth_m) & (mono_mm != 0)
     train = reference & ~_HOLDOUT
     holdout = reference & _HOLDOUT
-    rows, columns = np.nonzero(train)
+    indices = np.flatnonzero(train)
+    train_count = indices.size
+    holdout_count = np.count_nonzero(holdout)
+    rows, columns = divmod(indices, train.shape[1])
     cells = np.unique((rows // 80) * 8 + columns // 80)
-    if train.sum() < 64 or holdout.sum() < 16 or len(cells) < 6:
+    if train_count < 64 or holdout_count < 16 or len(cells) < 6:
         raise ValueError('insufficient distributed LiDAR reference points for depth calibration')
 
     log_mono = _LOG_METRES[mono_mm]
-    indices = np.flatnonzero(train)
     if len(indices) > 4096:
         indices = indices[np.linspace(0, len(indices) - 1, 4096, dtype=int)]
     predicted = log_mono.ravel()[indices]
@@ -119,8 +121,8 @@ def fuse_depth_mm(raw_mm, local_mm, monocular_mm, *, min_depth_m=.1, max_depth_m
     published = output != 0
     return zlib.compress(output.tobytes(), level=1), {
         'calibration_a': float(a), 'calibration_b': float(b),
-        'calibration_reference_pixels': int(reference.sum()),
-        'calibration_holdout_pixels': int(holdout.sum()),
+        'calibration_reference_pixels': train_count + holdout_count,
+        'calibration_holdout_pixels': holdout_count,
         'calibration_median_relative_error': float(median),
         'calibration_p90_relative_error': float(p90),
         'filled_pixels': int(np.count_nonzero(from_local & ~observed & published)),
