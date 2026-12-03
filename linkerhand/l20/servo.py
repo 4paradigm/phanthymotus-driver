@@ -865,7 +865,9 @@ class ServoPlugin:
             ctrl = self._controller(instance_id, side, channel)
             owner = (id(self), instance_id)
             try:
-                claim_motion(ctrl, owner, config=self.global_config)
+                # The channel was resolved by discovery. The top-level config
+                # may still name the old interface; use the resolved one.
+                claim_motion(ctrl, owner, config={"can_channel": channel})
                 with self.hand._bus_lock:
                     verify_hand_connection(ctrl.get())
             except Exception as error:  # noqa: BLE001

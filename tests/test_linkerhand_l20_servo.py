@@ -291,6 +291,20 @@ def test_clamp_step_limits_all_twenty_joints():
 
 # ── stream admission ────────────────────────────────────────────────────────
 
+def test_start_claims_the_discovered_channel_not_the_stale_global_one(monkeypatch):
+    captured = {}
+    def claim(ctrl, owner, *, config=None):
+        captured["channel"] = config["can_channel"]
+    monkeypatch.setattr(servo_module, "claim_motion", claim)
+    plugin = make_plugin(sides={"right": "can1"})
+    plugin.global_config["can_channel"] = "can0"
+    plugin._subscribe = lambda *_args, **_kwargs: None
+    result = plugin.dispatch("start", {"instance_id": "card1",
+        "input_topic": "/camera/poses/skeleton", "bound_side": "right"})
+    assert result["state"] == "armed", result
+    assert captured["channel"] == "can1"
+
+
 def test_start_disarms_and_resume_is_the_only_confirmation_gate():
     plugin = make_plugin()
     result = plugin.dispatch("start", {"instance_id": "card1"})
