@@ -21,12 +21,17 @@ from common import snapshot_archive as sa
 
 
 try:  # package import in the image; flat import in the offline tests
-    from .media_collect import AudioTimeline, RATE, RecordingError, collect
+    from .media_collect import RATE, RecordingError, collect
 except ImportError:  # pragma: no cover - flat import for offline tests
-    from media_collect import AudioTimeline, RATE, RecordingError, collect
+    from media_collect import RATE, RecordingError, collect
 
 ENCODE_TIMEOUT_S = 30
 MAX_QUEUE_BYTES = 16 * 1024 * 1024
+# The media callback pauses for ~0.55 s shortly after the recording node is
+# created (measured 2026-12-02).  Collect reads both streams for this long
+# before it lets the first video frame set the window origin, so the pause
+# lands before the window instead of inside it.
+RECORD_START_DELAY_S = 1.2
 
 
 class InputBuffer:
@@ -190,16 +195,76 @@ def _pump_audio_tap(tap, buffer, stop):
         buffer.put("audio", stamp_ns, data)
 
 
+def _open_node(host, buffer):
+    """Create and attach the video node before any audio is consumed."""
+    node = make_input_node(host.camera_topic, host.audio_topic, buffer,
+                           context=host.context,
+                           subscribe_audio=host.audio_tap_register is None)
+    host.executor.add_node(node)
+    return node
+
+
+def _close_node(host, node, buffer):
+    """Close the buffer first so no writer outlives the node it feeds."""
+    buffer.close()
+    if node is None:
+        return
+    try:
+        host.executor.remove_node(node)
+    finally:
+        node.destroy_node()
+
+
+def _encode(session, spool_dir, frames, output_dir):
+    """Encode the spooled frames into a hidden temp MP4.
+
+    Returns ``(final_path, temp_path)``; the caller publishes *temp_path* under
+    *final_path*.  The encoder process is registered on the session so
+    :meth:`RecordingSlot.stop` can terminate it.
+    """
+    if session.cancelled:
+        raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
+    session.set_state("encoding")
+    images = prepare_frames(spool_dir, frames, session.duration_s)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    path = output_dir / ("video_%s.mp4" % stamp)
+    # Encode into a hidden temp file: a half-written MP4 must never be visible
+    # to list/delete, and only a finished file gets published.  The name keeps
+    # the .mp4 suffix so ffmpeg can pick its muxer; the leading dot keeps
+    # list/delete from touching it.  Do not pre-create it: let ffmpeg create
+    # the destination itself so its overwrite policy never rejects an empty file.
+    temp = path.with_name(f".{path.stem}.{uuid4().hex}.mp4")
+    with tempfile.TemporaryFile() as errors:
+        session.set_path(str(temp))
+        if session.cancelled:
+            raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
+        process = subprocess.Popen(
+            encoder_command(images, spool_dir / "audio.wav", temp, session.duration_s),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
+        session.set_process(process)
+        encode_deadline = time.monotonic() + ENCODE_TIMEOUT_S
+        while True:
+            if session.cancel_event.wait(0.05):
+                raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
+            if time.monotonic() >= encode_deadline:
+                raise RecordingError("ENCODE_TIMEOUT", "FFmpeg exceeded the 30-second encode budget")
+            if process.poll() is not None:
+                if process.returncode != 0 or not temp.stat().st_size:
+                    errors.seek(0)
+                    raise RecordingError("AV_ENCODE_FAILED", errors.read(4096).decode("utf-8", "replace"))
+                return path, temp
+
+
 def record_av(host, session):
     """Collect JPEG/PCM, then mux H.264+AAC through ffmpeg."""
     buffer = InputBuffer()
-    node = process = path = temp = None
-    tap = tap_thread = None
+    node = tap = tap_thread = None
     tap_stop = threading.Event()
     complete = False
     try:
         directory = host.output_dir / "videos"
         directory.mkdir(parents=True, exist_ok=True)
+        node = _open_node(host, buffer)
         if host.audio_tap_register is not None:
             tap = host.audio_tap_register()
             tap_thread = threading.Thread(
@@ -208,59 +273,17 @@ def record_av(host, session):
             tap_thread.start()
         with tempfile.TemporaryDirectory(prefix=".av-", dir=str(directory)) as tmp:
             tmp = Path(tmp)
-            try:
-                node = make_input_node(host.camera_topic, host.audio_topic, buffer,
-                                       context=host.context,
-                                       subscribe_audio=host.audio_tap_register is None)
-                host.executor.add_node(node)
-                result = collect(buffer, tmp, session.duration_s, session.cancel_event)
-                frames, audio_info = result.frames, result.audio_info
-            finally:
-                buffer.close()
-                if node is not None:
-                    try:
-                        host.executor.remove_node(node)
-                    finally:
-                        node.destroy_node()
-            if session.cancelled:
-                raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
-            session.set_state("encoding")
-            images = prepare_frames(tmp, frames, session.duration_s)
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            path = directory / ("video_%s.mp4" % stamp)
-            # Encode into a hidden temp file: a half-written MP4 must never be
-            # visible to list/delete, and only a finished file gets published.
-            # The name keeps the .mp4 suffix so ffmpeg can pick its muxer; the
-            # leading dot keeps list/delete from touching it.
-            # Do not pre-create it: let ffmpeg create the destination itself so
-            # its overwrite policy never rejects an existing empty file.
-            temp = path.with_name(f".{path.stem}.{uuid4().hex}.mp4")
-            with tempfile.TemporaryFile() as errors:
-                session.set_path(str(temp))
-                if session.cancelled:
-                    raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
-                process = subprocess.Popen(
-                    encoder_command(images, tmp / "audio.wav", temp, session.duration_s),
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
-                session.set_process(process)
-                encode_deadline = time.monotonic() + ENCODE_TIMEOUT_S
-                while True:
-                    if session.cancel_event.wait(0.05):
-                        raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
-                    if time.monotonic() >= encode_deadline:
-                        raise RecordingError("ENCODE_TIMEOUT", "FFmpeg exceeded the 30-second encode budget")
-                    if process.poll() is not None:
-                        if process.returncode != 0 or not temp.stat().st_size:
-                            errors.seek(0)
-                            raise RecordingError("AV_ENCODE_FAILED", errors.read(4096).decode("utf-8", "replace"))
-                        break
+            result = collect(buffer, tmp, session.duration_s, session.cancel_event,
+                             origin_delay_s=RECORD_START_DELAY_S)
+            frames, audio_info = result.frames, result.audio_info
+            path, temp = _encode(session, tmp, frames, directory)
             try:
                 sa.publish_file(temp, path)
             except FileExistsError:
                 raise RecordingError("FILE_EXISTS", "A recording with this timestamp already exists")
             temp.unlink(missing_ok=True)
             session.set_path(str(path))
-        complete = True
+            complete = True
         return {"ok": True, "media_type": "video", "file_path": str(path),
                 "include_audio": True, "video_timing": "vfr", "audio_codec": "aac",
                 "timestamp_source": "ros_publish_header",
@@ -270,14 +293,16 @@ def record_av(host, session):
     except Exception as exc:
         return {"ok": False, "code": getattr(exc, "code", "AV_RECORD_FAILED"), "message": str(exc)}
     finally:
+        _close_node(host, node, buffer)
         tap_stop.set()
         if tap is not None and host.audio_tap_unregister is not None:
             host.audio_tap_unregister(tap)
         if tap_thread is not None:
             tap_thread.join(0.5)
-        host.terminate_encoder(process)
+        host.terminate_encoder(session.process)
         session.set_process(None)
         if not complete:
-            for unfinished in (temp, path):
-                if unfinished is not None:
-                    host.remove_partial(unfinished)
+            # Only the hidden temp is ours.  The final name may already belong
+            # to an earlier recording, so a failed publish must not unlink it.
+            if session.path is not None:
+                host.remove_partial(Path(session.path))

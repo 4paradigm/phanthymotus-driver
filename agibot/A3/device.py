@@ -1839,10 +1839,16 @@ class A3Rpc:
         return self._unit(self.hdu_port, 59301).call("AgentControlService", "GetAgentPropertiesRequest", {"property_ids": [2]})
 
     def set_mic_source(self, source: int) -> dict:
-        return self._unit(self.hdu_port, 59301).call("HalAudioService", "SetMicSourceRequest", {"mic_source": int(source)})
+        # Measured 2026-12-02: HalAudioService answers on :56666 (the volume
+        # service port), not :59301 as the SDK table lists.  A :59301 call
+        # returns 404 with an empty body, which surfaced as the opaque
+        # "-32602 Expecting value: line 1 column 1" on every interaction
+        # mic_get / mic_internal / mic_external.
+        payload = {"header": create_header(), "mic_source": int(source)}
+        return self._unit(self.hdu_port, 56666).call("HalAudioService", "SetMicSourceRequest", payload)
 
     def get_mic_source(self) -> dict:
-        return self._unit(self.hdu_port, 59301).call("HalAudioService", "GetMicSourceRequest", {})
+        return self._unit(self.hdu_port, 56666).call("HalAudioService", "GetMicSourceRequest", {})
 
     # -- HDU :56666 HalAudioService volume / PlayFile --------------------------------
 

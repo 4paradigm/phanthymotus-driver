@@ -1,18 +1,42 @@
 """Offline A/V timing, failure isolation, and real FFmpeg muxing checks.
 
-A3 的 av_recording 与 G1 同源（`unitree/g1/av_recording.py` 为原始实现），但
-A3 没有 burst 合并——媒体节点已经按 32ms 块 pacing，header.stamp 已在 ROS 域
-上对齐。本文件只测离线时间线 + 编码命令，不接 ROS。
+A3 的 av_recording 与 G1 同源（`unitree/g1/av_recording.py` 为原始实现）。
+A3 的 capture 端点标称 16 kHz，实际每 10 ms 只给 128 个采样（12.8 kHz），
+burst 合并因此除了对齐时钟还要把采样补齐到墙钟（见 media_collect 的
+AudioBurstAssembler）。本文件只测离线时间线 + 编码命令，不接 ROS。
 """
 
 from array import array
 from pathlib import Path
 import queue
 import sys
+import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import av_recording as av
+import media_collect as mc
+
+
+class StubSession:
+    """The RecordingSession surface record_av touches, without the slot."""
+
+    def __init__(self, duration_s=1, cancelled=False):
+        self.duration_s = duration_s
+        self.cancel_event = threading.Event()
+        self.cancelled = cancelled
+        self.state = None
+        self.path = None
+        self.process = None
+
+    def set_state(self, state):
+        self.state = state
+
+    def set_process(self, process):
+        self.process = process
+
+    def set_path(self, path):
+        self.path = path
 
 
 def pcm(count, value=1000):
@@ -32,7 +56,7 @@ def test_fixed_duration_limits_samples():
     import wave
     raw = io.BytesIO()
     wav = wave.open(raw, "wb")
-    t = av.AudioTimeline(wav, 10_000_000_000, 10)
+    t = mc.AudioTimeline(wav, 10_000_000_000, 10)
     for i in range(120):
         t.add(10_000_000_000 + i * 100_000_000, pcm(1600))
     info = t.finish()
@@ -45,7 +69,7 @@ def test_audio_gap_detection():
     import wave
     raw = io.BytesIO()
     wav = wave.open(raw, "wb")
-    t = av.AudioTimeline(wav, 10_000_000_000, 10)
+    t = mc.AudioTimeline(wav, 10_000_000_000, 10)
     t.add(10_000_000_000, pcm(1600))
     try:
         t.add(10_000_000_000 + int(0.5e9), pcm(1600))  # 500ms 间隔 > 250ms
@@ -61,7 +85,7 @@ def test_missing_audio_fails():
     import wave
     raw = io.BytesIO()
     wav = wave.open(raw, "wb")
-    t = av.AudioTimeline(wav, 10_000_000_000, 10)
+    t = mc.AudioTimeline(wav, 10_000_000_000, 10)
     try:
         t.finish()
     except av.RecordingError as e:
@@ -76,7 +100,7 @@ def test_all_zero_audio_fails():
     import wave
     raw = io.BytesIO()
     wav = wave.open(raw, "wb")
-    t = av.AudioTimeline(wav, 10_000_000_000, 10)
+    t = mc.AudioTimeline(wav, 10_000_000_000, 10)
     for i in range(120):
         t.add(10_000_000_000 + i * 100_000_000, pcm(1600, 0))
     try:
@@ -93,7 +117,7 @@ def test_overlapping_packet_trimmed():
     import wave
     raw = io.BytesIO()
     wav = wave.open(raw, "wb")
-    t = av.AudioTimeline(wav, 10_000_000_000, 1)
+    t = mc.AudioTimeline(wav, 10_000_000_000, 1)
     for i in range(32):
         t.add(10_000_000_000 + i * 32_000_000, pcm(512))  # 0–1.024s 连续 32ms 块
     info = t.finish()
@@ -109,7 +133,7 @@ def test_backwards_stamp_rejected():
     import wave
     raw = io.BytesIO()
     wav = wave.open(raw, "wb")
-    t = av.AudioTimeline(wav, 10_000_000_000, 1)
+    t = mc.AudioTimeline(wav, 10_000_000_000, 1)
     t.add(10_032_000_000, pcm(512))
     try:
         t.add(10_000_000_000, pcm(512))  # 倒退 32ms
@@ -203,7 +227,7 @@ def test_mp4_is_published_only_after_a_successful_encode(tmp_path, monkeypatch):
     import threading
     import types
 
-    def fake_collect(buffer, directory, duration_s, cancel):
+    def fake_collect(buffer, directory, duration_s, cancel, **kwargs):
         (directory / "000000.jpg").write_bytes(jpeg())
         (directory / "audio.wav").write_bytes(b"RIFF")
         return types.SimpleNamespace(
@@ -246,10 +270,7 @@ def test_mp4_is_published_only_after_a_successful_encode(tmp_path, monkeypatch):
         remove_partial=lambda path: Path(path).unlink(missing_ok=True),
         audio_tap_register=lambda: tap,
         audio_tap_unregister=lambda q: started.setdefault("tap_unregistered", True))
-    session = types.SimpleNamespace(
-        duration_s=1, cancel_event=threading.Event(), cancelled=False,
-        set_state=lambda state: None, set_process=lambda process: None,
-        set_path=lambda path: None)
+    session = StubSession()
     result = {}
     worker = threading.Thread(
         target=lambda: result.update(av.record_av(host, session)))
@@ -273,6 +294,41 @@ def test_mp4_is_published_only_after_a_successful_encode(tmp_path, monkeypatch):
     # The tap replaces the audio subscription; it is released on the way out.
     assert started["subscribe_audio"] is False
     assert started.get("tap_unregistered") is True
+
+
+def test_publish_failure_keeps_the_existing_recording(tmp_path, monkeypatch):
+    """A colliding final name belongs to someone else; only the temp is ours."""
+    import types
+    videos = tmp_path / "videos"
+    videos.mkdir()
+    existing = videos / "video_20261202_000000_000000.mp4"
+    existing.write_bytes(b"earlier recording")
+    temp = videos / ".video_20261202_000000_000000.deadbeef.mp4"
+    temp.write_bytes(b"finished encode")
+
+    def fake_encode(session, spool_dir, frames, output_dir):
+        session.set_path(str(temp))
+        return existing, temp
+
+    def fail_publish(temporary, destination):
+        raise FileExistsError
+
+    monkeypatch.setattr(av, "collect", lambda *a, **k: types.SimpleNamespace(
+        frames=[], audio_info={}))
+    monkeypatch.setattr(av, "make_input_node", lambda *a, **k: types.SimpleNamespace(
+        destroy_node=lambda: None))
+    monkeypatch.setattr(av, "_encode", fake_encode)
+    monkeypatch.setattr(av.sa, "publish_file", fail_publish)
+    host = av.RecordingHost(
+        output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
+        executor=types.SimpleNamespace(context=None, add_node=lambda node: None,
+                                       remove_node=lambda node: None),
+        terminate_encoder=lambda process: None,
+        remove_partial=lambda path: Path(path).unlink(missing_ok=True))
+    result = av.record_av(host, StubSession())
+    assert result["ok"] is False and result["code"] == "FILE_EXISTS"
+    assert existing.read_bytes() == b"earlier recording"
+    assert not temp.exists()
 
 
 def test_audio_tap_feeds_the_input_buffer():
@@ -311,10 +367,7 @@ def test_record_av_subscribes_in_the_core_domain(tmp_path, monkeypatch):
         executor=types.SimpleNamespace(context="core-domain-context"),
         terminate_encoder=lambda process: None,
         remove_partial=lambda path: None)
-    session = types.SimpleNamespace(
-        duration_s=1, cancel_event=threading.Event(), cancelled=False,
-        set_state=lambda state: None, set_process=lambda process: None,
-        set_path=lambda path: None)
+    session = StubSession()
     result = av.record_av(host, session)
     assert seen["context"] == "core-domain-context"
     assert result["ok"] is False

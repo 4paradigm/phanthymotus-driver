@@ -124,8 +124,8 @@ class AudioBurstAssembler:
         self.timeline = timeline
         self.pending = bytearray()
         self.last_stamp = None
-        self.adjusted_bursts = 0
-        self.max_adjust_s = 0.
+        self.stretched_bursts = 0
+        self.stretch_ratio = 1.0
 
     @property
     def position(self):
@@ -152,36 +152,63 @@ class AudioBurstAssembler:
             raise RecordingError("INVALID_AUDIO", "PCM publication burst exceeded one second")
         self.pending.extend(pcm)
         self.last_stamp = stamp_ns
+        # A steady stream whose inter-arrival jitter never exceeds the burst
+        # threshold must not grow without bound: the timeline can only take
+        # one second at a time, so flush at half a second.
+        if len(self.pending) >= RATE:
+            self.flush()
+
+    @staticmethod
+    def _stretch(pcm, target_samples):
+        """Nearest-neighbour upsample; keeps the stream's real duration."""
+        values = array("h", pcm)
+        if sys.byteorder != "little":
+            values.byteswap()
+        count = len(values)
+        stretched = array("h", (
+            values[min(count - 1, int(i * count / target_samples))]
+            for i in range(target_samples)))
+        if sys.byteorder != "little":
+            stretched.byteswap()
+        return stretched.tobytes()
 
     def flush(self):
         if not self.pending:
             return
         t = self.timeline
         samples = len(self.pending) // 2
+        payload = bytes(self.pending)
         stamp = self.last_stamp
-        start = round((stamp - t.origin_ns) * RATE / 1e9) - samples
-        adjustment = start - t.position
-        # Below a full 32 ms input chunk: do not hide a lost standard packet.
-        # Preserve the sample clock instead of inserting/trimming on each tiny
-        # scheduling fluctuation.
-        if t.received and abs(adjustment) <= round(.020 * RATE):
+        # Place the burst by the wall clock.  The A3 capture endpoint reports
+        # 16 kHz while delivering 128 samples every 10 ms (12.8 kHz): trusting
+        # the sample count alone leaves a 20% hole that accumulates until the
+        # timeline pads past its limit.  Fill up to the clock, but never more
+        # than half a burst — beyond that the microphone really stopped, and
+        # the gap check must still see it.
+        expected = round((stamp - t.origin_ns) * RATE / 1e9) - t.position
+        if samples * 1.02 <= expected <= round(samples * 1.5):
+            payload = self._stretch(payload, expected)
+            self.stretched_bursts += 1
+            self.stretch_ratio = expected / samples
+            samples = expected
             stamp = t.origin_ns + round((t.position + samples) * 1e9 / RATE)
-            if adjustment:
-                self.adjusted_bursts += 1
-                self.max_adjust_s = max(self.max_adjust_s, abs(adjustment) / RATE)
-        t.add(stamp, bytes(self.pending))
+        t.add(stamp, payload)
         self.pending.clear()
 
     def finish(self):
         self.flush()
         return {**self.timeline.finish(),
                 "audio_timestamp_mode": "paced_and_pcm_sample_clock",
-                "audio_adjusted_bursts": self.adjusted_bursts,
-                "audio_max_clock_adjust_s": self.max_adjust_s}
+                "audio_stretched_bursts": self.stretched_bursts,
+                "audio_stretch_ratio": self.stretch_ratio}
 
 
-def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel) -> CollectResult:
+def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel,
+            origin_delay_s: float = 0.0) -> CollectResult:
     """Spool JPEGs and PCM, validate all timing constraints.
+
+    *origin_delay_s* opens the window only after that many seconds of reading,
+    so a known startup stall in the media stream falls outside the recording.
 
     Returns a :class:`CollectResult`.  Raises :class:`RecordingError` on any
     violation: cancelled, unvailable, interrupted, clock jump, spool limit.
@@ -191,6 +218,7 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel) -> Co
     origin = origin_mono = timeline = None
     last_audio_received = None
     last_video_mono = time.monotonic()
+    origin_after = last_video_mono + origin_delay_s
     deadline = last_video_mono + 5.0  # 5 s start timeout
     total_bytes = 0
 
@@ -234,6 +262,8 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel) -> Co
             if origin is None:
                 if kind == "audio":
                     pre_audio.append((stamp_ns, data))
+                    continue
+                if origin_delay_s > 0 and received < origin_after:
                     continue
                 origin = stamp_ns
                 origin_mono = received - age

@@ -15,8 +15,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import agibot.A3.media_collect as media_collect
-from agibot.A3.media_collect import collect, CollectResult
-from agibot.A3.av_recording import RecordingError
+from agibot.A3.media_collect import collect, CollectResult, RecordingError
 
 
 JPEG = b"\xff\xd8payload\xff\xd9"
@@ -195,3 +194,49 @@ class TestCompletion:
         assert isinstance(result, CollectResult)
         assert len(result.frames) == 60
         assert result.audio_info["audio_samples"] > 0
+
+
+class TestAudioRateMismatch:
+    """The A3 internal mic delivers 12.8 kHz in a stream labelled 16 kHz."""
+
+    def _run(self, tmp_path, samples_per_chunk, interval_s, duration_s):
+        import wave
+        from agibot.A3.media_collect import AudioBurstAssembler, AudioTimeline
+        origin = 1_700_000_000_000_000_000
+        with wave.open(str(tmp_path / "a.wav"), "wb") as wav:
+            timeline = AudioTimeline(wav, origin, duration_s)
+            assembler = AudioBurstAssembler(timeline)
+            pcm = b"\x01\x00" * samples_per_chunk
+            count = int(duration_s / interval_s)
+            for i in range(count):
+                assembler.add(origin + int(i * interval_s * 1e9), pcm)
+            return assembler.finish()
+
+    def test_128_samples_per_10ms_is_stretched_to_the_clock(self, tmp_path):
+        info = self._run(tmp_path, 128, 0.010, 2.0)
+        assert info["audio_stretched_bursts"] > 0
+        assert 1.20 <= info["audio_stretch_ratio"] <= 1.30
+        assert info["audio_gap_s"] < 0.05
+
+    def test_16khz_stream_is_not_stretched(self, tmp_path):
+        info = self._run(tmp_path, 160, 0.010, 1.0)
+        assert info["audio_stretched_bursts"] == 0
+        assert info["audio_gap_s"] < 0.05
+
+    def test_jittery_short_bursts_still_stretch(self, tmp_path):
+        # Real host scheduling splits the stream into 1-2 chunk bursts: a
+        # per-burst estimate is noise there, the session estimate is not.
+        import wave
+        from agibot.A3.media_collect import AudioBurstAssembler, AudioTimeline
+        origin = 1_700_000_000_000_000_000
+        with wave.open(str(tmp_path / "a.wav"), "wb") as wav:
+            timeline = AudioTimeline(wav, origin, 2.0)
+            assembler = AudioBurstAssembler(timeline)
+            pcm = b"\x01\x00" * 128
+            t = 0.0
+            for i in range(200):
+                assembler.add(origin + int(t * 1e9), pcm)
+                t += 0.002 if i % 2 else 0.018   # averages 10 ms, flushes often
+            info = assembler.finish()
+        assert info["audio_stretched_bursts"] > 0
+        assert info["audio_gap_s"] < 0.10

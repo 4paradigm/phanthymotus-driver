@@ -1570,6 +1570,8 @@ class RpcDispatchTests(unittest.TestCase):
         interaction = find_plugin(self.plugins, "interaction")
         interaction.dispatch("mic_external", {})
         (url, body), = self.transport.calls_to("HalAudioService", "SetMicSourceRequest")
+        # :59301 returned 404 with an empty body; the service lives on :56666.
+        self.assertIn("10.42.10.10:56666", url)
         self.assertEqual(body["mic_source"], 1)
 
     def test_interaction_mode_set(self):
