@@ -381,6 +381,10 @@ class VisualFollowPlugin:
         self._ros2 = ros2
         self._lock = threading.RLock()
         self._bindings: dict = {}
+        # pose2d person lock: instance_id -> locked person id. Keeps the card
+        # following one person even if another briefly scores higher, so a
+        # bystander cannot steal the hand mid-demo.
+        self._person_lock: dict = {}
         self._connections: dict = {}
         self._streams: dict = {}      # instance_id -> stream state
         self._node = None
@@ -631,6 +635,8 @@ class VisualFollowPlugin:
         with self._lock:
             streams = list(self._streams)
             self._streams.clear()
+            # A fresh start must not inherit a stale person lock.
+            self._person_lock.clear()
         for instance_id in streams:
             self._release(instance_id)
         self._close_node()
@@ -1042,6 +1048,34 @@ class VisualFollowPlugin:
             return [], 0
         return persons, stamp
 
+    def _select_person(self, instance_id: str, persons: list) -> dict | None:
+        """Pick one person to follow, stably.
+
+        First choice is the highest-confidence detection. Once locked to a
+        person id, keep following that id while it remains in frame (even if
+        a bystander scores higher), so detector ordering jitter cannot make
+        the hand jump between people. Re-lock only when the tracked person
+        disappears.
+        """
+        valid = [p for p in persons if isinstance(p, dict)
+                 and isinstance(p.get("keypoints"), list)]
+        if not valid:
+            return None
+
+        def score(p):
+            s = p.get("score", 0.0)
+            return float(s) if isinstance(s, (int, float)) and not isinstance(s, bool) else 0.0
+
+        locked_id = self._person_lock.get(instance_id)
+        if locked_id is not None:
+            for p in valid:
+                if p.get("id") == locked_id:
+                    return p
+        # No lock (or locked person gone): choose highest score, lock its id.
+        chosen = max(valid, key=score)
+        self._person_lock[instance_id] = chosen.get("id")
+        return chosen
+
     def accept(self, payload: dict) -> bool:
         """Admit one pose2d/hand sample via the shared ControlSink.
 
@@ -1077,8 +1111,8 @@ class VisualFollowPlugin:
                 # Drive only the hand bound to this card. A different hand
                 # moving must not move this one: the bound side's 21-point
                 # slice is the only source of curls for this stream.
-                kps = next((p.get("keypoints") for p in persons
-                            if isinstance(p, dict)), None)
+                person = self._select_person(instance_id, persons)
+                kps = person.get("keypoints") if person else None
                 side_flexions = pose2d_flexions(kps, side)
                 if not side_flexions:
                     self._reject(f"pose2d: bound {side} hand not visible")

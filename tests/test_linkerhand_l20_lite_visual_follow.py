@@ -958,3 +958,32 @@ def test_two_cards_cannot_bind_the_same_live_hand():
         plugin._streams.pop("card1", None)
     assert plugin.dispatch("config", {"instance_id": "card2",
                                       "bound_side": "right"})["state"] == "configured"
+
+
+def test_pose2d_locks_highest_score_person_and_does_not_jump():
+    """Among multiple people, follow the highest-scoring one stably.
+
+    Detector ordering/score can jitter; the card must keep the locked person
+    (while present) instead of jumping to a bystander who briefly scores
+    higher. This prevents the hand from following an unrelated person.
+    """
+    plugin = make_plugin(sides={"right": "/dev/fake"})
+    # Directly exercise the selector (no hardware needed).
+    person_a = {"id": 10, "score": 0.9, "keypoints": [[0., 0., 0.9]] * 59}
+    person_b = {"id": 20, "score": 0.7, "keypoints": [[1., 1., 0.9]] * 59}
+
+    chosen = plugin._select_person("card1", [person_b, person_a])
+    assert chosen["id"] == 10, "should pick highest score, not list order"
+
+    # B now scores higher, but A is still present -> stay locked to A.
+    person_a2 = {"id": 10, "score": 0.6, "keypoints": [[0., 0., 0.9]] * 59}
+    person_b2 = {"id": 20, "score": 0.95, "keypoints": [[1., 1., 0.9]] * 59}
+    chosen2 = plugin._select_person("card1", [person_b2, person_a2])
+    assert chosen2["id"] == 10, "must not jump to a higher-scoring bystander"
+
+    # A disappears -> re-lock to B.
+    chosen3 = plugin._select_person("card1", [person_b2])
+    assert chosen3["id"] == 20, "re-lock when tracked person leaves"
+
+    # No valid persons -> None (hand stays as-is).
+    assert plugin._select_person("card1", []) is None
