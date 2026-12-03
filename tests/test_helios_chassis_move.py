@@ -374,7 +374,7 @@ def test_move_sends_radians_and_completes_via_acp():
     assert sent["wz"] == pytest.approx(math.radians(10)) and sent["duration_s"] == 2
     assert move.dispatch("move", {"vx": 0.1, "duration_s": 1})["error"].startswith("a timed base move")
     move._on_move_done(result["action_id"], "completed", "")
-    assert notes == [(result["action_id"], "completed", {})]
+    assert notes == [(result["action_id"], "completed", {"target": result["target"], "stop_reason": "completed"})]
     assert move.dispatch("info", {})["state"] == "ready"
 
 
@@ -573,7 +573,7 @@ def test_worker_process_moves_completes_and_stops_on_parent_exit(tmp_path, monke
     assert link.running() and link.exception_supported
     assert link.wait_exception_state(2) and link.exception_level == 0
     link.send({"op": "move", "id": "m1", "vx": 0.1, "vy": 0.0, "wz": 0.1, "duration_s": 0.3})
-    for _ in range(100):
+    for _ in range(175):
         if done:
             break
         time.sleep(0.02)
@@ -776,18 +776,24 @@ def test_acp_failure_log_names_the_action(monkeypatch, capsys):
     assert "action_id=helios_move_abc123" in out and "status=completed" in out and "/api/acp/complete" in out
 
 
-def test_move_done_reports_displacement_and_peak_speed():
+def test_move_done_reports_displacement_and_peak_speed(monkeypatch):
     events = []
     worker = Worker(FakeNav(), events.append, 50, odom=OdomTracker(events.append))
     feed = lambda x, vx: worker._odom.on_odom(
         type("O", (), {"x": x, "y": 0.0, "theta": 0.0, "vx": vx, "vy": 0.0, "w": 0.0})())
     feed(0.0, 0.0)
 
-    def run(vx, vy, wz, duration_s, stop_event, blocked, on_acquired=None, moving=None):
+    def run(vx, vy, wz, duration_s, stop_event, blocked, on_acquired=None, moving=None, correction=None):
+        correction.begin()
         for x, v in ((0.2, 0.6), (0.9, 1.4), (1.6, 1.1), (1.9, 0.0)):
             feed(x, v)
         return "completed", ""
     worker._session.run = run
+    original_sleep = time.sleep
+    def fresh_sleep(seconds):
+        original_sleep(seconds)
+        feed(1.9, 0.0)
+    worker._session._sleep = fresh_sleep
     worker._run("m1", threading.Event(), 2.0, 0.0, 0.0, 2.0)
     done = [e for e in events if e.get("event") == "move_done"][-1]
     assert done["odometry"]["forward_m"] == pytest.approx(1.9) and done["odometry"]["peak_vx_m_s"] == 1.4
@@ -805,10 +811,204 @@ def test_vendor_stdout_noise_cannot_corrupt_worker_events(tmp_path, monkeypatch,
     link.ensure_started(timeout_s=5)  # the noise precedes "ready" without a newline
     assert link.wait_exception_state(2) and link.exception_level == 0
     link.send({"op": "move", "id": "n1", "vx": 0.1, "vy": 0.0, "wz": 0.0, "duration_s": 0.2})
-    for _ in range(100):
+    for _ in range(175):
         if done:
             break
         time.sleep(0.02)
     link.close()
     assert done and done[0][:2] == ("n1", "completed")
     assert "[client] connecting" in capfd.readouterr().out  # vendor output still reaches the logs
+
+
+class SimulatedChassis(FakeNav):
+    """Body-frame velocity response, world pose integration and zero-command braking."""
+
+    def __init__(self, gain=1.3, response_s=0.12):
+        super().__init__()
+        self.clock = FakeClock()
+        self.gain = gain
+        self.response_s = response_s
+        self.command = [0.0, 0.0, 0.0]
+        self.velocity = [0.0, 0.0, 0.0]
+        self.pose = [0.0, 0.0, 0.0]
+        self.tracker = OdomTracker(lambda event: None, clock=self.clock)
+        self.first_zero = None
+        self.stop_event = threading.Event()
+        self.cancel_at = None
+        self.odom_until = float("inf")
+        self.publish()
+
+    def publish(self):
+        if self.clock.now <= self.odom_until:
+            from types import SimpleNamespace
+            x, y, yaw = self.pose
+            self.tracker.on_odom(SimpleNamespace(
+                x=x, y=y, theta=math.atan2(math.sin(yaw), math.cos(yaw)),
+                vx=self.velocity[0], vy=self.velocity[1], w=self.velocity[2]))
+
+    def send_third_expected_speed(self, twist):
+        super().send_third_expected_speed(twist)
+        self.command = [twist.linear.x, twist.linear.y, twist.angular.z]
+        if self.command == [0, 0, 0] and self.first_zero is None:
+            self.first_zero = (self.clock.now, list(self.pose), list(self.velocity))
+        return True
+
+    def sleep(self, seconds):
+        # Integrate at 500 Hz so tests do not alias the worker's 50 Hz loop.
+        steps = max(1, math.ceil(seconds / 0.002))
+        dt = seconds / steps
+        for _ in range(steps):
+            for axis, decel in enumerate((0.5, 0.5, math.radians(60))):
+                speed = self.velocity[axis]
+                if self.command[axis] == 0:
+                    self.velocity[axis] = math.copysign(max(0, abs(speed) - decel * dt), speed)
+                else:
+                    goal = self.command[axis] * self.gain
+                    self.velocity[axis] += (goal - speed) * (1 - math.exp(-dt / self.response_s))
+            vx, vy, wz = self.velocity
+            c, s = math.cos(self.pose[2]), math.sin(self.pose[2])
+            self.pose[0] += (c * vx - s * vy) * dt
+            self.pose[1] += (s * vx + c * vy) * dt
+            self.pose[2] += wz * dt
+            self.clock.sleep(dt)
+            self.publish()
+            if self.cancel_at is not None and self.clock.now >= self.cancel_at:
+                self.stop_event.set()
+
+
+def simulate_corrected_move(monkeypatch, vx=0, vy=0, degrees=0, duration=3,
+                            gain=1.3, response_s=0.12, odom=True, cancel_at=None,
+                            odom_until=float("inf")):
+    nav = SimulatedChassis(gain, response_s)
+    nav.cancel_at, nav.odom_until = cancel_at, odom_until
+    events = []
+    worker = Worker(nav, events.append, 50, odom=nav.tracker if odom else None, clock=nav.clock)
+    worker._session = SpeedSession(nav, 50, clock=nav.clock, sleep=nav.sleep)
+    monkeypatch.setattr("rokae.helios.chassis_sdk_worker.time.sleep", nav.sleep)
+    worker._run("simulation", nav.stop_event, vx, vy, math.radians(degrees), duration)
+    return nav, worker, events[-1]
+
+
+@pytest.mark.parametrize("degrees,duration", [(10, 9), (30, 3), (-30, 3), (10, 36), (-30, 24), (60, 1.5)])
+def test_correction_rotation_model_reaches_nominal_angle(monkeypatch, degrees, duration):
+    nav, _, result = simulate_corrected_move(monkeypatch, degrees=degrees, duration=duration)
+    assert abs(math.degrees(nav.pose[2]) - degrees * duration) <= 2
+    assert result["status"] == "completed"
+    assert result["stop_reason"] == "target_reached"
+    assert result["target"]["yaw_deg"] == degrees * duration
+    assert result["error"]["yaw_deg"] == pytest.approx(math.degrees(nav.pose[2]) - degrees * duration, abs=0.1)
+
+
+@pytest.mark.parametrize("vx,vy,duration", [(0.5, 0, 2), (-0.5, 0, 2), (0, 0.3, 5/3), (0, -0.3, 5/3)])
+def test_correction_translation_model(monkeypatch, vx, vy, duration):
+    nav, _, result = simulate_corrected_move(monkeypatch, vx=vx, vy=vy, duration=duration)
+    assert abs(nav.pose[0] - vx * duration) <= 0.03
+    assert abs(nav.pose[1] - vy * duration) <= 0.03
+    assert result["stop_reason"] == "target_reached"
+    assert result["stats"]["settled"] is True
+
+
+def test_correction_combination_waits_for_slowest_axis(monkeypatch):
+    nav, _, result = simulate_corrected_move(monkeypatch, vx=0.3, degrees=10, duration=3)
+    assert result["stop_reason"] == "target_reached"
+    assert nav.pose[0] >= 0.87
+    assert math.degrees(nav.pose[2]) >= 28
+    assert result["target"] == {"forward_m": 0.9, "left_m": 0.0, "yaw_deg": 30.0}
+
+
+def test_correction_slow_acceleration_uses_bounded_extension(monkeypatch):
+    nav, _, result = simulate_corrected_move(monkeypatch, vx=0.5, duration=2, gain=1, response_s=0.8)
+    start_delay = result["start_delay_s"]
+    assert 2 < nav.first_zero[0] - start_delay <= 2.52
+    assert result["stop_reason"] in ("target_reached", "time_limit")
+    assert result["stats"]["extension_s"] <= 0.5
+
+
+@pytest.mark.parametrize("odom,odom_until", [(False, float("inf")), (True, 0.2)])
+def test_correction_missing_or_stale_odometry_uses_original_time(monkeypatch, odom, odom_until):
+    nav, _, result = simulate_corrected_move(monkeypatch, vx=0.5, duration=2,
+                                             odom=odom, odom_until=odom_until)
+    assert nav.first_zero[0] - result["start_delay_s"] == pytest.approx(2, abs=0.03)
+    assert result["stop_reason"] == "no_odometry"
+    assert result["error"] is None
+
+
+def test_correction_cancel_zeroes_without_extension(monkeypatch):
+    nav, _, result = simulate_corrected_move(monkeypatch, vx=0.5, duration=10, cancel_at=1)
+    assert nav.first_zero[0] <= 1.03
+    assert result["status"] == "cancelled"
+    assert result["stop_reason"] == "cancelled"
+    assert nav.calls[-1] == "release"
+
+
+@pytest.mark.parametrize("duration", [2, 8])
+def test_correction_unreachable_target_stops_at_extension_cap(monkeypatch, duration):
+    nav, _, result = simulate_corrected_move(monkeypatch, vx=0.5, duration=duration, gain=0.1)
+    assert result["stop_reason"] == "time_limit"
+    extension = min(0.25 * duration, 1)
+    assert nav.first_zero[0] - result["start_delay_s"] == pytest.approx(duration + extension, abs=0.02)
+    assert result["stats"]["extension_s"] == pytest.approx(extension, abs=0.001)
+    assert nav.clock.now < result["start_delay_s"] + duration + 3
+
+
+def test_correction_calibration_uses_measured_zero_speed_and_coast(monkeypatch):
+    _, _, result = simulate_corrected_move(monkeypatch, vx=0.5, duration=3)
+    stats = result["stats"]
+    assert stats["settled"]
+    speed, coast = stats["zero_velocity"]["forward_m_s"], stats["coast"]["forward_m"]
+    assert speed > 0.5 and coast > 0
+    assert speed ** 2 / (2 * coast) == pytest.approx(0.5, abs=0.01)
+
+
+def test_correction_stale_quiet_sample_does_not_confirm_settled():
+    from types import SimpleNamespace
+    clock = FakeClock()
+    tracker = OdomTracker(lambda event: None, clock=clock)
+    tracker.on_odom(SimpleNamespace(x=0, y=0, theta=0, vx=0, vy=0, w=0))
+    events = []
+    worker = Worker(FakeNav(), events.append, 50, odom=tracker, clock=clock)
+    worker._session = SpeedSession(FakeNav(), 50, clock=clock, sleep=clock.sleep)
+    def run(*args, correction=None, **kwargs):
+        if correction is not None:
+            correction.begin()
+        worker._session.stats = {}
+        return "completed", ""
+    worker._session.run = run
+    worker._run("quiet", threading.Event(), 0.1, 0, 0, 1)
+    assert events[-1]["stats"].get("settled", True) is False
+    assert events[-1]["error"] is None
+
+
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf"), True])
+@pytest.mark.parametrize("key", ["chassis_linear_decel_m_s2", "chassis_angular_decel_deg_s2"])
+def test_correction_invalid_deceleration_rejected(key, value):
+    with pytest.raises(ValueError):
+        HeliosChassisMove({key: value})
+
+
+@pytest.mark.parametrize("status,message", [("completed", ""), ("error", "chassis exception")])
+def test_correction_terminal_details_reach_acp_and_info(status, message):
+    import io
+    move, _, notes = card()
+    try:
+        response = move.dispatch("move", {"vx": 0.1, "duration_s": 1})
+        target = {"forward_m": 0.1, "left_m": 0, "yaw_deg": 0}
+        error = {"forward_m": 0.01, "left_m": 0, "yaw_deg": 0}
+        assert response["target"] == target
+        event = {"event": "move_done", "id": response["action_id"], "status": status,
+                 "message": message, "target": target, "error": error,
+                 "stop_reason": "target_reached" if status == "completed" else "chassis_exception",
+                 "stats": {"settled": True, "extension_s": 0}, "odometry": {"forward_m": 0.11}}
+        reader = SdkWorkerLink({}, move._on_move_done)
+        reader._read_events(io.StringIO(json.dumps(event) + "\n"))
+        last = move.dispatch("info", {})["last_move"]
+        assert last["target"] == target
+        assert last["stop_reason"] == event["stop_reason"]
+        assert last["diagnostics"] == event["stats"]
+        assert last["error" if status == "completed" else "tracking_error"] == error
+        if status == "error":
+            assert last["error"] == message
+        assert len(notes) == 1 and notes[0][1] == status
+        assert notes[0][2]["target"] == target
+    finally:
+        move.stop()

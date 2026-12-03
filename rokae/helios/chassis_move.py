@@ -35,6 +35,8 @@ WORKER_READY_TIMEOUT_S = 8.0
 # The vendor SDK has no synchronous getter for the exception level, only the
 # exception_state subscription; a move waits this long for its first report.
 EXCEPTION_STATE_TIMEOUT_S = 3.0
+# This existing margin includes <=1 s correction extension, ~0.1 s zero
+# commands and <=1.5 s settling. expected_duration_s already reserves all three.
 WATCHDOG_MARGIN_S = 3.0
 # Before the worker reports move_acquired it may still be retrying set_third_speed_ctrl
 # while the chassis wakes its motors (3 attempts x 3 s RPC timeout, see the worker).
@@ -126,6 +128,8 @@ class SdkWorkerLink:
                 "host": os.environ.get("HELIOS_CHASSIS_SDK_HOST", self._config["chassis_sdk_host"]),
                 "port": int(os.environ.get("HELIOS_CHASSIS_SDK_PORT", self._config["chassis_sdk_port"])),
                 "rate_hz": float(self._config.get("chassis_command_hz", 50)),
+                "linear_decel": float(self._config.get("chassis_linear_decel_m_s2", 0.5)),
+                "angular_decel": float(self._config.get("chassis_angular_decel_deg_s2", 60.0)),
             })
             python = self._config.get("chassis_sdk_python") or sys.executable
             if not (os.path.isfile(python) or shutil.which(python)):
@@ -190,7 +194,8 @@ class SdkWorkerLink:
                 self._on_move_acquired(event.get("id"))
             elif kind == "move_done":
                 self._on_move_done(event.get("id"), event.get("status", "error"), event.get("message", ""),
-                                   event.get("odometry"), event.get("start_delay_s"), event.get("stats"))
+                                   event.get("odometry"), event.get("start_delay_s"), event.get("stats"),
+                                   {key: event[key] for key in ("target", "stop_reason", "error") if key in event})
         # Worker exited: the chassis stops on missing speed commands.
         self._on_move_done(None, "error", self._fatal or "chassis SDK worker exited")
 
@@ -266,6 +271,10 @@ class HeliosChassisMove:
         # Off unless the deployment opts in: charging interlock, controller command timeout and
         # obstacle-avoidance behaviour under SDK speed control are not yet verified.
         self._enabled = (enabled == "1") if enabled is not None else bool(config.get("chassis_motion_enabled", False))
+        for key, default in (("chassis_linear_decel_m_s2", 0.5), ("chassis_angular_decel_deg_s2", 60.0)):
+            value = _number(config, key, default)
+            if value <= 0:
+                raise ValueError(f"{key} must be positive")
         self.link = link or SdkWorkerLink(config, self._on_move_done, on_move_acquired=self._on_move_acquired)
 
     # ── tool definition ──────────────────────────────────────────────────
@@ -283,7 +292,7 @@ class HeliosChassisMove:
             "vyaw": {"type": "number", "minimum": -ang, "maximum": ang, "default": 0,
                      "description": "Yaw rate in degrees/s (positive = counter-clockwise / left)"},
             "duration_s": {"type": "number", "minimum": MOVE_MIN_DURATION_S, "maximum": MOVE_MAX_DURATION_S,
-                           "description": "Move duration in seconds (0.05 to 3572); the base stops when it elapses"},
+                           "description": "Nominal duration in seconds (0.05 to 3572); endpoint correction may stop early or extend by up to min(25%, 1 s)"},
         }
         move_params = ["vx", "vy", "vyaw", "duration_s"] if self._allow_lateral else ["vx", "vyaw", "duration_s"]
         schema = {
@@ -395,6 +404,8 @@ class HeliosChassisMove:
                 return {"error": "a timed base move is already running; send stop first"}
             # Until the worker holds speed control, allow for the chassis waking its motors.
             self._active = {"id": action_id, "duration": duration,
+                            "target": {"forward_m": round(vx * duration, 8), "left_m": round(vy * duration, 8),
+                                       "yaw_deg": round(vyaw * duration, 8)},
                             "deadline": self._clock() + ACQUIRE_BUDGET_S + START_GRACE_S + duration
                             + WATCHDOG_MARGIN_S}
         try:
@@ -407,6 +418,8 @@ class HeliosChassisMove:
         self._ensure_watchdog()
         return {"state": "running", "action_id": action_id, "duration_s": duration,
                 "expected_duration_s": duration + ACQUIRE_BUDGET_S + START_GRACE_S + WATCHDOG_MARGIN_S,
+                "target": {"forward_m": round(vx * duration, 8), "left_m": round(vy * duration, 8),
+                           "yaw_deg": round(vyaw * duration, 8)},
                 "vx_m_s": vx, "vy_m_s": vy, "vyaw_deg_s": vyaw}
 
     def _finish(self, action_id, status, result):
@@ -414,6 +427,8 @@ class HeliosChassisMove:
             active = self._active
             if active is None or (action_id is not None and active["id"] != action_id):
                 return
+            result.setdefault("target", active["target"])
+            result.setdefault("stop_reason", status)
             self._active = None
             self._last_move = {"action_id": active["id"], "status": status,
                                "finished": time.strftime("%H:%M:%S"), **result}
@@ -435,8 +450,10 @@ class HeliosChassisMove:
             if active is not None and active["id"] == action_id:
                 active["deadline"] = self._clock() + START_GRACE_S + active["duration"] + WATCHDOG_MARGIN_S
 
-    def _on_move_done(self, action_id, status, message, odometry=None, start_delay_s=None, stats=None):
+    def _on_move_done(self, action_id, status, message, odometry=None, start_delay_s=None, stats=None, details=None):
         result = {"message": message} if message else {}
+        if details:
+            result.update(details)
         if odometry:
             result["odometry"] = odometry
         if start_delay_s:  # time spent waking/turning before the move's duration started
@@ -444,6 +461,7 @@ class HeliosChassisMove:
         if stats:
             result["diagnostics"] = stats
         if status == "error" and message:
+            result["tracking_error"] = result.get("error")
             result["error"] = message
         self._finish(action_id, status, result)
 

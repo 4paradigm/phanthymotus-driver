@@ -15,7 +15,7 @@ Vendor VMR AMR SDK 2.1.51 (`VMR_AMR_SDK_arm_SDK-2.1.51_e22f4_py312`), module `na
 
 - Card contract follows `agilex/bunker-mini` `base_drive`: bounded `move`, `stop`, ACP completion, `x-resource: base`. `vyaw` is degrees/s on the card and converted to rad/s for the SDK.
 - The vendor Python extension is ABI-specific and is loaded only in `chassis_sdk_worker.py`, started on the first `move` (not at Driver start). The worker owns the 50 Hz loop and the per-move deadline, and on every exit path sends zero five times and releases speed control. stdin EOF stops it. Commands go to the worker on stdin and events come back on a dedicated pipe (`event_fd`), not stdout: the vendor's native code writes diagnostics such as `Operation aborted` straight to fd 1, sometimes without a newline, which would corrupt a protocol line; stdout is left to the container log.
-- The Driver keeps one active move; a second `move` is refused until `stop`. Acquiring SDK speed control is retried up to 3 times (each bounded by the 3 s RPC timeout): after a restart the first `set_third_speed_ctrl` timed out while the chassis woke its idle motors. The worker reports `move_acquired`, and the watchdog then kills the worker if completion is not reported within duration + 3 s; before that it allows a further 10 s for acquisition. An exception in the move thread is still reported as a failed move.
+- The Driver keeps one active move; a second `move` is refused until `stop`. Acquiring SDK speed control is retried up to 3 times (each bounded by the 3 s RPC timeout): after a restart the first `set_third_speed_ctrl` timed out while the chassis woke its idle motors. The worker reports `move_acquired`, and the watchdog then kills the worker if completion is not reported within steering grace + duration + 3 s; before that it allows a further 10 s for acquisition. An exception in the move thread is still reported as a failed move.
 - Movement is **off by default**. A deployment opts in with `HELIOS_CHASSIS_MOTION_ENABLED=1` (or `chassis_motion_enabled: true`); until then `move` is refused and `info` shows `motion_enabled: false`. With the bot's quick-test script the variable is passed through `sudo`, which `docker compose` interpolates into the service fragment:
 
   ```bash
@@ -44,7 +44,34 @@ Verified on the robot on 2026-11-23 (files in /tmp, removed afterwards; no speed
 
 ## Odometry feedback
 
-The worker subscribes to `odometry.odom_state` (x/y m, theta rad, vx/vy m/s, w rad/s) and forwards it to the Driver at ~2 Hz; `info` shows it with its age. Each move result carries the measured displacement in the start pose's body frame (`forward_m`, `left_m`, `distance_m`, `yaw_deg`), taken 0.3 s after zero speed, so a commanded move can be checked against what the base actually did. It also carries the largest measured speeds during the move (`peak_vx_m_s`, `peak_vy_m_s`, `peak_yaw_deg_s`, signed): when a higher command no longer raises the peak, the chassis has reached its physical limit. Over a short move the distance is less than speed × duration because of acceleration and deceleration.
+The worker subscribes to `odometry.odom_state` (x/y m, theta rad, vx/vy m/s, w rad/s) and forwards it to the Driver at ~2 Hz; `info` shows it with its age. Each move result carries the measured displacement in the start pose's body frame (`forward_m`, `left_m`, `distance_m`, `yaw_deg`), sampled after bounded settling (see Endpoint correction), so a commanded move can be checked against what the base actually did. It also carries the largest measured speeds during the move (`peak_vx_m_s`, `peak_vy_m_s`, `peak_yaw_deg_s`, signed): when a higher command no longer raises the peak, the chassis has reached its physical limit. Over a short move the distance is less than speed × duration because of acceleration and deceleration.
+
+## Endpoint correction
+
+`move` keeps its parameters, units, defaults and speed commands. At acquisition, before the first nonzero speed command, the worker captures the origin and sets `target = {forward_m: vx*T, left_m: vy*T, yaw_deg: vyaw*T}` in that initial body frame. Progress includes motion before the existing 1 cm / 1.5 degree startup threshold; the duration clock still starts at that threshold, or after the existing 5 s grace.
+
+At 50 Hz, fresh odometry supplies displacement and measured velocity projected into the initial frame. For each nonzero target axis the predicted signed stopping displacement is progress plus `v*abs(v)/(2*a)` along the requested direction. The minimum ratio across those axes must reach 1 before sending zero. Opposite velocity contributes negative coast. This does not reduce or otherwise reshape the requested speed. Continuous yaw is unwrapped across consecutive samples, so turns beyond 180 degrees and multiple turns are measured correctly.
+
+If the nominal endpoint has not been predicted by time T, the same command may continue for at most `min(0.25*T, 1.0)` seconds. This extension uses the existing 3 s watchdog margin: at most 1 s extension + approximately 0.1 s for five zero commands + at most 1.5 s of settling observation, leaving approximately 0.4 s for scheduling and event delivery at the default 50 Hz. It adds no new timeout budget. The watchdog remains authoritative if an SDK call stalls. `expected_duration_s = T + 10 + 5 + 3`, the 3572 s duration limit and Core's 3600 s completion timeout / 10 s grace remain unchanged.
+
+If odometry is missing, older than 0.5 s, lacks velocity, or has a gap that invalidates yaw unwrapping, correction is disabled for that move. The original startup and timed-stop behavior is used without extension. A fresh pose can still report displacement when only velocity is unavailable; a stale pose or yaw gap produces no displacement/error estimate. No odometry recovery is used to resume correction mid-command.
+
+Combined translation and rotation follow a curved path at constant body-frame speed. The initial-frame component targets `vx*T`, `vy*T` and `vyaw*T` are not necessarily jointly reachable. The minimum-axis rule can overshoot one axis while waiting for another; the time cap bounds this attempt. `target_reached` means a predicted stopping point, not a guarantee of physical pose accuracy. Wheel odometry bias, slip and an inaccurate braking model still require external measurement. Precise relative positioning is outside this card's contract.
+
+### Results and calibration
+
+The immediate running response adds `target`. Terminal ACP results and `info.last_move` add:
+
+- `target`: `forward_m`, `left_m`, `yaw_deg`.
+- `stop_reason`: `target_reached`, `time_limit`, `no_odometry`, `cancelled`, `chassis_exception` or `error`; driver watchdog failures retain their terminal status as fallback reason.
+- `error`: measured minus target with the same three fields, or null when measurement is unavailable. On failed actions, the existing textual `error` remains compatible; the displacement residual is then in `tracking_error`.
+- `diagnostics.extension_s`, `extension_limit_s`, `settled`, `zero_velocity` (`forward_m_s`, `left_m_s`, `yaw_deg_s`) and `coast` (`forward_m`, `left_m`, `yaw_deg`). Existing odometry, signed peak speeds, startup delay and streaming diagnostics remain.
+
+Zero commands and control release precede settling observation. The worker observes for at most 1.5 s, requiring new odometry samples spanning at least 0.1 s with translation speed below 0.005 m/s and angular speed below 0.5 degrees/s. Re-reading one quiet sample cannot confirm settling. If `settled` is false, reported displacement and coast are provisional; a fast move can still be coasting after observation ends. Do not use such a result to calibrate braking or as proof of standstill.
+
+Defaults in `config.yaml` are `chassis_linear_decel_m_s2: 0.5` and `chassis_angular_decel_deg_s2: 60.0`; both must be finite and positive. These are estimates, not calibrated robot values. With an operator supervising on site, use the canvas to run separate `vx=0.5, vy=0, vyaw=0, duration_s=3` and `vx=0, vy=0, vyaw=30, duration_s=3` trials. For fresh, settled, same-direction results with measurable coast, compute `a = abs(zero_velocity)^2 / (2*abs(coast))`: m/s squared divided by metres for linear deceleration, degrees/s squared divided by degrees for angular deceleration. Repeat three times, compare with tape/protractor measurements, and document the samples before changing configuration. Reject tiny/noisy coast or unsettled results. A persistent mismatch between physical and wheel-odometry angles cannot be fixed by this braking estimate alone.
+
+Local simulation uses first-order velocity response, configurable gain and constant zero-command braking. This validates correction logic, not physical accuracy. Bot-image deployment and supervised external measurement remain required.
 
 ## Steerable wheels and move timing
 
