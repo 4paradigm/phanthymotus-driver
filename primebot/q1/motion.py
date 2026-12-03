@@ -54,6 +54,7 @@ class MotionController:
         self.lock = Lock()
         self.cancel = Event()
         self.worker = None
+        self.pending_reply = None
         self.enabled = True
         self.cleanup_source = True
         self.state = {"state": "idle", "busy": False}
@@ -115,7 +116,9 @@ class MotionController:
             self.cancel.clear()
             self.state = {"state": "preparing", "busy": True}
             action_id = f"q1_{action}_{uuid4().hex}"
-            self.worker = Thread(target=self.run, args=(action_id, action, args), daemon=True)
+            published = Event()
+            self.pending_reply = (action_id, published)
+            self.worker = Thread(target=self.run, args=(action_id, action, args, published), daemon=True)
             try:
                 self.worker.start()
             except RuntimeError as exc:
@@ -124,8 +127,22 @@ class MotionController:
                 return {"error": str(exc), **self.state}
             return {**self.state, "action_id": action_id}
 
-    def run(self, action_id, action, args):
+    def response_sent(self, action_id):
+        with self.lock:
+            if self.pending_reply and self.pending_reply[0] == action_id:
+                self.pending_reply[1].set()
+
+    def run(self, action_id, action, args, published):
+        if not published.wait(5):
+            with self.lock:
+                self.pending_reply = None
+                self.state = {"state": "failed", "busy": False, "message": "移动请求未确认送达"}
+            return
+        # Give Core time to register the action ID from the flushed HTTP response.
+        time.sleep(0.1)
         try:
+            if self.cancel.is_set():
+                raise MotionCancelled()
             result = self.move(action, args) or {}
             outcome = {"state": "failed" if result.get("message") else "completed", "busy": False, **result}
         except MotionCancelled:
@@ -136,6 +153,7 @@ class MotionController:
             if self.cancel.is_set() and outcome["state"] != "failed":
                 outcome["state"] = "stopped"
             self.state = outcome
+            self.pending_reply = None
         status = {"stopped": "cancelled", "failed": "error"}.get(outcome["state"], "completed")
         notify_completion(action_id, status, {"action": action, **outcome})
 

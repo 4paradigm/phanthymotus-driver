@@ -4,7 +4,7 @@ import multiprocessing
 import time
 from threading import Lock
 
-from common.vendor_runtime import action_schema, tool
+from common.vendor_runtime import action_schema, after_mcp_response, tool
 
 MIN_YAW_DEG_S = math.degrees(0.2)
 MAX_YAW_DEG_S = math.degrees(1.0)
@@ -75,6 +75,10 @@ class LocoCard:
             self.commands.close()
             self.robot_end.close()
 
+    def acknowledge(self, action_id):
+        with self.lock:
+            self.commands.send((0, 0, "response_sent", action_id))
+
     def dispatch(self, action, args):
         if action in (self.PREFIX, "status"):
             action = "info"
@@ -95,7 +99,11 @@ class LocoCard:
                 while self.commands.poll(max(0, deadline - time.monotonic())):
                     request_id, result = self.commands.recv()
                     if request_id == self.request_id:
-                        return result
+                        break
+                else:
+                    return {"error": "等待 Q1 运控进程超时，请查看 info"}
             except (EOFError, OSError):
                 return {"error": "Q1 运控进程已断开"}
-            return {"error": "等待 Q1 运控进程超时，请查看 info"}
+        if "action_id" in result:
+            after_mcp_response(lambda: self.acknowledge(result["action_id"]))
+        return result
