@@ -71,6 +71,20 @@ def test_pair_distance_is_continuous_and_can_open_again(config):
     assert abs(status['after_gap_mm'] - 35) < 3
 
 
+def test_moving_index_does_not_move_the_other_fingers(config):
+    mapper = ServoRetargeter(config)
+    points = full_hand_points()
+    reference = config['plugins']['servo']['right_open_pose']
+    open_result = mapper.map(points, 'right', {}, 0, reference)
+    bent = full_hand_points()
+    bent[6][:2] = [bent[6][0], 10]
+    bent_result = mapper.map(bent, 'right', {}, 0, reference)
+    # Index pitch/tip move; middle/ring/pinky pitch, yaw and tip stay put.
+    assert bent_result[1] != open_result[1]
+    for motor in (2, 3, 4, 7, 8, 9, 17, 18, 19):
+        assert bent_result[motor] == open_result[motor]
+
+
 def test_dorsal_mapping_is_mirror_rotation_invariant_and_has_no_gesture_takeover(config):
     mapper = ServoRetargeter(config)
     points = full_hand_points()

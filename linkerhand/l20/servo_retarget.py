@@ -99,10 +99,9 @@ class CoupledModel(HandKinematics):
             result[finger] = points
         return result
 
-    def solve_thumb(self, reference, target_dirs, iterations=10, flip_y=False):
-        """Vector-direction solve for the four thumb motors on the L20 URDF."""
-        variables = (0, 5, 10, 15)
-        indices = (2, 3, 4, 5)  # cmc_pitch, mcp, ip, tip
+    def solve_directions(self, reference, finger, variables, indices,
+                         target_dirs, iterations=10, flip_y=False):
+        """Somehand-style bone-direction objective on one URDF finger chain."""
         x = np.asarray(reference, dtype=float)
         anchor = x.copy()
 
@@ -118,7 +117,7 @@ class CoupledModel(HandKinematics):
             return v / n if n > 1e-9 else v
 
         def residual(values):
-            pts = self.pose_points(values)['thumb']
+            pts = self.pose_points(values)[finger]
             robot = []
             for i in range(3):
                 a = pts[indices[i]][[1, 2]].copy()
@@ -127,13 +126,14 @@ class CoupledModel(HandKinematics):
                     a[0] = -a[0]; b[0] = -b[0]
                 robot.append(unit(b - a))
             loss = sum(1.0 - float(np.dot(robot[i], target_dirs[i])) for i in range(3))
-            prior = .00001 * np.sum((values[list(variables)] - anchor[list(variables)]) ** 2)
+            prior = .00001 * sum(
+                (values[motor] - anchor[motor]) ** 2 for motor in variables)
             return np.asarray([loss + prior])
 
         x = project_continuous(x)
         for _ in range(iterations):
             r = residual(x)
-            jac = np.empty(4)
+            jac = np.empty(len(variables))
             for j, motor in enumerate(variables):
                 plus, minus = x.copy(), x.copy()
                 plus[motor] += 1
@@ -153,6 +153,11 @@ class CoupledModel(HandKinematics):
                 break
             x = best
         return self.project(x)
+
+    def solve_thumb(self, reference, target_dirs, iterations=10, flip_y=False):
+        return self.solve_directions(
+            reference, 'thumb', (0, 5, 10, 15), (2, 3, 4, 5),
+            target_dirs, iterations=iterations, flip_y=flip_y)
 
     def fit_pair(self, reference, finger, gap, previous=None, iterations=12):
         """Damped least squares with line search and table/URDF constraints.
@@ -290,6 +295,7 @@ class ServoRetargeter:
         self.distal_from_mcp = bool(config.get('distal_from_mcp', True))
         self.fist_assist = bool(config.get('fist_assist', True))
         self.vector_thumb = bool(config.get('vector_thumb', True))
+        self.vector_fingers = bool(config.get('vector_fingers', True))
         self.thumb_spread_gain = finite_setting(config, 'thumb_spread_gain', 1., 0., 2.)
         self.deadband = math.radians(finite_setting(
             config, 'angle_deadband_deg', 2., 0., 45.))
@@ -343,10 +349,9 @@ class ServoRetargeter:
         raw_state = state.setdefault('projection', {})
         target = self.base.map(points, side, raw_state, now, reference)
         observed = set(raw_state['observed_indices'])
-        # Somehand-style vector direction solve: use the L20 URDF thumb chain
-        # against the projected human thumb bones instead of a fixed preset.
-        if (self.vector_thumb and raw_state.get('gesture') != 'thumb_up_gesture'
-                and visible(points, (1, 2, 3, 4))):
+        # Somehand-style vector direction solve: use the L20 URDF chains
+        # against projected human bone directions.
+        if raw_state.get('gesture') != 'thumb_up_gesture':
             lateral = np.asarray(points[17][:2], dtype=float) - points[5][:2]
             forward = np.asarray(points[9][:2], dtype=float) - points[0][:2]
             width = float(np.linalg.norm(lateral))
@@ -357,21 +362,44 @@ class ServoRetargeter:
                 if length >= .15 * width:
                     forward /= length
                     origin = np.asarray(points[0][:2], dtype=float)
-                    thumb_2d = []
-                    for index in (1, 2, 3, 4):
-                        delta = np.asarray(points[index][:2], dtype=float) - origin
-                        thumb_2d.append(np.asarray([
-                            float(np.dot(delta, lateral)), float(np.dot(delta, forward))]))
-                    dirs = []
-                    for a, b in zip(thumb_2d, thumb_2d[1:]):
-                        n = float(np.linalg.norm(b - a))
-                        dirs.append((b - a) / n if n > 1e-9 else np.zeros(2))
-                    if all(np.linalg.norm(d) > .5 for d in dirs):
-                        # Robot +y is opposite the anatomical index->pinky
-                        # lateral direction for both hands; use a fixed sign so
-                        # image mirroring does not change the solve.
-                        target = model.solve_thumb(target, dirs, flip_y=True)
-                        observed.update((0, 5, 10, 15))
+
+                    def human_dirs(indices):
+                        pts = []
+                        for index in indices:
+                            delta = np.asarray(points[index][:2], dtype=float) - origin
+                            pts.append(np.asarray([
+                                float(np.dot(delta, lateral)),
+                                float(np.dot(delta, forward))]))
+                        dirs = []
+                        for a, b in zip(pts, pts[1:]):
+                            n = float(np.linalg.norm(b - a))
+                            dirs.append((b - a) / n if n > 1e-9 else np.zeros(2))
+                        return dirs
+
+                    if self.vector_thumb and visible(points, (1, 2, 3, 4)):
+                        dirs = human_dirs((1, 2, 3, 4))
+                        if all(np.linalg.norm(d) > .5 for d in dirs):
+                            target = model.solve_thumb(target, dirs, flip_y=True)
+                            observed.update((0, 5, 10, 15))
+                    if self.vector_fingers:
+                        for finger, base in zip(FINGERS[1:], (5, 9, 13, 17)):
+                            indices = (base, base + 1, base + 2, base + 3)
+                            if not visible(points, indices):
+                                continue
+                            dirs = human_dirs(indices)
+                            if not all(np.linalg.norm(d) > .5 for d in dirs):
+                                continue
+                            offset = FINGERS.index(finger) - 1
+                            variables = (1 + offset, 6 + offset, 16 + offset)
+                            target = model.solve_directions(
+                                target, finger, variables, (1, 2, 3, 4),
+                                dirs, flip_y=True)
+                            observed.update(variables)
+        # Without the per-finger vector path, keep the four fingers vertical.
+        if not self.vector_fingers:
+            for motor in (6, 7, 8, 9):
+                target[motor] = self.static_yaw
+                observed.add(motor)
         # The four fingers stay vertical: lateral splay is intentionally not
         # mapped. Command 127 is the zero-angle centre of the roll table.
         for motor in (6, 7, 8, 9):
