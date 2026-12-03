@@ -69,7 +69,8 @@ targets, default speed/ranges and no-op handling retain their existing behavior.
 Official Core retains some inactive hidden fields in requests; the driver ignores
 only declared inactive fields and still validates active values strictly.
 
-Only one gripper action is public: Set gripper, using millimetres, normally 0–70.
+Set gripper sets the opening in millimetres, normally 0–70. Read feedback
+reads one sample from the connected gripper without sending a control command.
 Open/Close and Set position are absent from schema, descriptions and completion
 metadata. Direct legacy requests fail before taking control. Reset uses an
 explicitly recorded `intent_control.reset_joints_deg` target when configured;

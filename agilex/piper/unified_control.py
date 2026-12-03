@@ -111,6 +111,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
                       + str(self.return_preset()['joints_deg']) + ' deg. This does not clear controller faults. Verify the return path on site. Gripper unchanged.'),
             'stop_motion': ([], 'Cancel preparation or motion; keep motor torque.'),
             'set_gripper_opening': (['width_mm'], 'Set gripper opening in millimetres.'),
+            'read_feedback': ([], 'Read current gripper opening, signed torque, enable state and fault code.'),
             'get_status': ([], 'Read actual pose, joints, limits, mode, faults and the task result; no control commands.'),
             'start': ([], 'Connect and read; no mode, enable or motion commands.'),
             'stop': ([], 'Stop the card and cancel its current task.'),
@@ -141,7 +142,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
                 'oneOf': [{'const': p, 'title': 'Linear' if p == 'linear' else 'Point-to-point'} for p in paths]}
         schema = action_schema(actions, props)
         labels = {'select_action': 'Choose an action', 'move': 'Move relative', 'pose': 'Move to pose', 'set_joints': 'Set joints',
-                  'reset': 'Reset', 'stop_motion': 'Stop', 'set_gripper_opening': 'Set gripper',
+                  'reset': 'Reset', 'stop_motion': 'Stop', 'set_gripper_opening': 'Set gripper', 'read_feedback': 'Read feedback',
                   'get_status': 'Get status', 'start': 'Start', 'stop': 'Stop card', 'info': 'Info'}
         schema['properties']['action'].update(title='Action', default='select_action',
             oneOf=[{'const': a, 'title': labels[a]} for a in actions])
@@ -224,8 +225,19 @@ class UnifiedControlPlugin(IntentControlPlugin):
         return result
 
     def dispatch_sync(self, action, args):
-        if args.get('_tool_name', CONTROL) == CONTROL and action == 'get_status':
-            return super().dispatch_sync('info', args)
+        if args.get('_tool_name', CONTROL) == CONTROL:
+            if action == 'get_status':
+                return super().dispatch_sync('info', args)
+            if action == 'read_feedback':
+                snapshot = self.read_gripper_snapshot()
+                grip = snapshot['gripper']
+                if grip is None:
+                    reasons = snapshot['reasons']
+                    reason = reasons.get('gripper') or reasons.get('connection') or 'No fresh gripper feedback.'
+                    return {'state': 'unavailable', 'gripper': None, 'reason': public_error(reason)}
+                return {'state': 'ok', 'gripper': grip,
+                        'message': f"Opening {grip['width_mm']:g} mm, torque {grip['effort_nm']:+g} N·m",
+                        'feedback_age_ms': max(0, round((time.time() - grip['feedback_time']) * 1000))}
         return super().dispatch_sync(action, args)
 
     def _enter_action_control(self, driver):
