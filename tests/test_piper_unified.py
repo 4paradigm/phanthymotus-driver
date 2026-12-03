@@ -86,7 +86,8 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual(tools['joints']['topic_out'][0]['format'], 'sensor/skeleton')
         self.assertEqual(tools['joints']['title'], 'Joints')
         self.assertEqual(tools['joints']['type'], 'sensor')
-        self.assertFalse(any(t['format'] == 'data/json' for tool in tools.values() for t in tool.get('topic_out', [])))
+        self.assertEqual(tools['joints']['topic_out'][1:],
+                         [{'topic': '/piper_arm1/piper/state/gripper', 'format': 'data/json'}])
         self.assertIn('tip-relative', arm['description'])
         self.assertIn('Every control action first exits', arm['description'])
         for old in ('move_forward', 'exit_teaching_and_hold', 'enable', 'switch', 'move_joint', 'set_position', 'open_gripper', 'close_gripper'):
@@ -119,22 +120,26 @@ class UnifiedTests(unittest.TestCase):
         self.assertGreaterEqual(result['feedback_age_ms'], 0)
         self.assertEqual(self.sdk.calls, [])
 
-    def test_gripper_stream_exposes_the_arm_topic_and_stops_with_the_driver(self):
+    def test_joints_publishes_gripper_feedback_independently_of_arm_control(self):
         self.runtime.motion_enabled = False
-        self.runtime.ros2 = SimpleNamespace(ctx_core=object())
-        topic = [{'topic': '/piper_arm1/piper/state/gripper', 'format': 'data/json'}]
-        with patch('agilex.piper.unified_control.RosJsonPublisher') as publisher:
-            self.runtime.start()
+        monitor = self.background.monitor
+        monitor._ros2 = object()
+        topics = [{'topic': '/piper_arm1/piper/state/joints', 'format': 'sensor/skeleton'},
+                  {'topic': '/piper_arm1/piper/state/gripper', 'format': 'data/json'}]
+        with patch.object(monitor, '_publisher_factory') as publisher:
+            info = self.bundle.dispatch('joints', {'action': 'start'})
+            self.assertEqual(info['topic_out'], topics)
             tick = publisher.call_args.args[4]
             stream = publisher.return_value
-            self.assertEqual(publisher.call_args.args[2:4], (topic, .1))
-            self.assertEqual(self.runtime.get_tools()[0]['topic_out'], topic)
-            self.assertEqual(self.call('info', input_topic='')['topic_out'], topic)
-            self.assertEqual(self.call('start')['topic_out'], topic)
+            self.assertEqual(publisher.call_args.args[2:4], (topics, .1))
+            self.assertEqual(self.call('info', input_topic='')['topic_out'], [])
+            self.assertNotIn('topic_out', self.call('start'))
             publisher.assert_called_once()
+            self.call('stop')
             tick()
-            fmt, frame = stream.publish.call_args.args
+            (fmt, frame), (skeleton, _) = (call.args for call in stream.publish.call_args_list)
             self.assertEqual(fmt, 'data/json')
+            self.assertEqual(skeleton, 'sensor/skeleton')
             self.assertEqual(frame['width_mm'], self.sdk.width)
             self.assertEqual(frame['state'], 'ok')
             self.sdk.frozen = True
@@ -142,37 +147,20 @@ class UnifiedTests(unittest.TestCase):
             self.assertIsNone(stream.publish.call_args.args[1]['width_mm'])
             self.assertEqual(stream.publish.call_args.args[1]['state'], 'unavailable')
             self.assertEqual(self.sdk.calls, [])
-            with patch.object(stream, 'publish', side_effect=RuntimeError('transport failed')):
-                with self.assertLogs('agilex.piper.unified_control', level='WARNING'):
-                    tick()
+            self.sdk.frozen = False
+            with patch.object(stream, 'publish', side_effect=[RuntimeError('transport failed'), None]) as publish:
+                tick()
+                self.assertEqual(publish.call_args.args[0], 'sensor/skeleton')
+            self.assertEqual(self.background.info()['publish_error'], 'transport failed')
             stream.publish.reset_mock()
             tick()
-            stream.publish.assert_called_once()
-            self.runtime.stop()
+            self.assertEqual(stream.publish.call_count, 2)
+            self.assertIsNone(self.background.info()['publish_error'])
+            self.bundle.dispatch('joints', {'action': 'stop'})
             stream.close.assert_called_once()
-            self.runtime.start()
             stream.publish.reset_mock()
             tick()
             stream.publish.assert_not_called()
-
-    def test_info_recovers_gripper_stream_without_gating_control_lifecycle(self):
-        self.runtime.ros2 = SimpleNamespace(ctx_core=object())
-        with patch('agilex.piper.unified_control.RosJsonPublisher') as publisher:
-            publisher.side_effect = RuntimeError('DDS unavailable')
-            with self.assertRaisesRegex(RuntimeError, 'DDS unavailable'):
-                self.runtime.start()
-            self.assertEqual(self.call('start')['topic_out'], [])
-            self.assertEqual(self.call('read_feedback')['state'], 'ok')
-            info = self.call('info')
-            self.assertEqual((info['topic_out'], info['stream_error']), ([], 'DDS unavailable'))
-            publisher.side_effect = None
-            topic = [{'topic': '/piper_arm1/piper/state/gripper', 'format': 'data/json'}]
-            self.assertEqual(self.call('info')['topic_out'], topic)
-            publisher.call_args.args[4]()
-            publisher.return_value.publish.assert_called_once()
-            self.runtime.stop()
-            self.assertEqual(self.call('info')['topic_out'], [])
-            self.assertEqual(publisher.call_count, 3)
 
     def test_read_feedback_reports_missing_or_stale_samples(self):
         self.sdk.frozen = True

@@ -92,8 +92,10 @@ Starting only Joints connects a read receiver and sends no control command.
 Stopping Arm control leaves the receiver, Joints and live camera available.
 The whole driver owns final shutdown. Namespaces remain isolated per device.
 
-Arm control exposes a `data/json` gripper stream at `/{namespace}/piper/state/gripper`.
-It runs with the driver and uses the same read-only feedback as Read feedback.
+Joints exposes a `data/json` gripper stream at `/{namespace}/piper/state/gripper`
+for the Monitor page. It uses the same read-only feedback as Read feedback.
+If an older preview saved a gripper output on Arm control, refresh that card's
+tool definition and re-add the card if the old port persists.
 The On camera sensor owns the live image topic. Internal snapshots/Info and Get status keep
 faults, mode, enable state, gripper width, limits, freshness and task results.
 Legacy monitor construction retains parameter publication by default.
