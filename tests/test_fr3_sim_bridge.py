@@ -62,7 +62,12 @@ def test_mcp_cards_and_topic_validation_without_ros():
             assert pick['name'] == 'vision_pick_and_drop' and pick['type'] == 'actuator'
             port = [{'topic': sim.VPD_ACTION, 'format': 'control/joint'}]
             assert pick['topic_out'] == port
-            assert call('start', pick['name'])['state'] == 'ready'
+            topics = [sim.WRIST_DEPTH, sim.CAMERAS['wrist'], sim.CAMERAS['wrist'] + '/objects']
+            assert call('start', pick['name'])['state'] == 'error'
+            assert call('start', pick['name'], input_topics=[*topics[:2], '/other/rgb/objects'])['state'] == 'error'
+            started = call('start', pick['name'], input_topics=topics[::-1])
+            assert started['state'] == 'ready'
+            assert [port['topic'] for port in started['topic_in']] == topics
             assert call('stop', pick['name'])['state'] == 'idle'
             assert call('info', pick['name'])['topic_out'] == port
             assert call('observe', pick['name'], confirm_motion=True)['state'] == 'error'
@@ -128,7 +133,7 @@ class Engine:
             return {}
         assert op == "read_obs"
         return dict(stamp_ns=self.capture_stamp, sim_time_ns=self.sim_ns, q=self.q[:], dq=self.dq[:],
-                    images={"top": b"top JPEG fixture", "wrist": b"wrist JPEG fixture"},
+                    images={"top": b"top JPEG fixture", "wrist": b"wrist JPEG fixture", "wrist_depth": b"depth fixture"},
                     objects={'pingpong_ball': self.ball},
                     hand=dict(width=0. if self.grasped else .08, is_grasped=self.grasped,
                               closure=float(self.grasped)))
@@ -171,6 +176,8 @@ def test_pick_observe_grab_and_ownership(rig, monkeypatch, terminal):
     engine, bridge, tick = rig
     bundle = sim.build_bundle(bridge.state)
     name = 'vision_pick_and_drop'
+    assert bundle.dispatch(name, dict(action='start', input_topics=[
+        sim.WRIST_DEPTH, sim.CAMERAS['wrist'], sim.CAMERAS['wrist'] + '/objects']))['state'] == 'ready'
     request = engine.request
     captured = {'observation_id': 'frame', 'objects': []}
     plan = dict(pick_xyz=[.35, .38, .02], place_xyz=[.19, .36, .075], max_ik_err_mm=.3,
@@ -182,6 +189,7 @@ def test_pick_observe_grab_and_ownership(rig, monkeypatch, terminal):
             return captured
         if op == 'plan_pick_place':
             assert args['observation_id'] == 'frame'
+            assert sim.base64.b64decode(args['depth_zlib_b64']) == b'ros-depth'
             return plan
         result = request(op, **args)
         if op == 'apply_action' and args['action'] is not None:
@@ -206,6 +214,9 @@ def test_pick_observe_grab_and_ownership(rig, monkeypatch, terminal):
             name, {'action': 'observe', 'confirm_motion': True})), daemon=True)
         worker.start()
     for _ in range(80):
+        bridge.receive_vpd_input('rgb', b'ros-rgb')
+        bridge.receive_vpd_input('depth', b'ros-depth')
+        bridge.receive_vpd_input('objects', {'objects': [{'name': 'vop-ball', 'position': [.1, .2], 'confidence': .9}]})
         observing = bundle.dispatch(name, {'action': 'info'})['state'] == 'running'
         before = len(engine.history(sim.VPD_ACTION))
         tick()
@@ -215,6 +226,7 @@ def test_pick_observe_grab_and_ownership(rig, monkeypatch, terminal):
         if responses:
             break
     assert responses[0]['observation_id'] == 'frame'
+    assert responses[0]['result']['observation']['objects'][0]['name'] == 'vop-ball'
     assert any(action['phase'] == 'observe' for action in engine.history(sim.VPD_ACTION))
     call = dict(action='grab_to', confirm_motion=True, observation_id='frame',
                 start_point_x=0., start_point_y=0., target_point_x=.2, target_point_y=.3)
@@ -253,6 +265,33 @@ def test_pick_observe_grab_and_ownership(rig, monkeypatch, terminal):
         assert info['last_result']['grasped_object'] == 'pingpong_ball'
         assert info['last_result']['grasped_width_m'] == .04 and engine.q == list(sim.OBS_Q)
         assert {a['phase'] for a in engine.history(sim.VPD_ACTION)} >= {'close_gripper', 'lift', 'open_gripper'}
+
+
+@pytest.mark.parametrize('missing', ['VOP objects', 'matching RGB/depth timestamps'])
+def test_observe_requires_fresh_synchronized_inputs(rig, monkeypatch, missing):
+    engine, bridge, tick = rig
+    now = 10.
+    monkeypatch.setattr(sim.time, 'monotonic', lambda: now)
+    bundle = sim.build_bundle(bridge.state)
+    name = 'vision_pick_and_drop'
+    assert bundle.dispatch(name, dict(action='start', input_topics=[
+        sim.WRIST_DEPTH, sim.CAMERAS['wrist'], sim.CAMERAS['wrist'] + '/objects']))['state'] == 'ready'
+    engine.q = list(sim.OBS_Q)
+    assert bundle.dispatch(name, dict(action='grab_to', confirm_motion=True,
+        start_point_x=0, start_point_y=0, target_point_x=0, target_point_y=0))['state'] == 'running'
+    bridge.receive_vpd_input('objects', {'objects': []}, mono_ts=now - 1)
+    tick()
+    tick()
+    tick()
+    assert bundle.dispatch(name, {'action': 'info'})['phase'] == 'observe'
+    now += 4.1
+    bridge.receive_vpd_input('rgb', b'rgb', stamp_ns=2)
+    bridge.receive_vpd_input('depth', b'depth', stamp_ns=2 if missing == 'VOP objects' else 3)
+    if missing != 'VOP objects':
+        bridge.receive_vpd_input('objects', {'objects': []})
+    tick()
+    result = bundle.dispatch(name, {'action': 'info'})['last_result']
+    assert result['status'] == 'failed' and result['message'] == 'Timed out waiting for fresh ' + missing
 
 
 def test_reset_passes_valid_options_only(rig):

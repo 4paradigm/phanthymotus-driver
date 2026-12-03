@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 from ctypes import cast, c_void_p
 from io import BytesIO
 import math
@@ -9,6 +11,7 @@ import os
 import random
 import time
 from uuid import uuid4
+import zlib
 
 import numpy as np
 
@@ -292,6 +295,10 @@ class Engine:
             buf = BytesIO()
             Image.fromarray(self.renderer.render()).save(buf, 'JPEG')
             images[name] = buf.getvalue()
+        depth = self._render_depth()
+        mm = np.rint(depth.astype(np.float64) * 1000.)
+        mm[~np.isfinite(mm) | (mm < 1) | (mm > 65535)] = 0
+        images['wrist_depth'] = zlib.compress(mm.astype('<u2').tobytes(), 1)
         obs = {'q': self.data.qpos[self.qpos].tolist(), 'dq': self.data.qvel[self.qvel].tolist(),
                'hand': {'width': width, 'closure': _closure(width),
                         'is_grasped': self._is_grasped(width)},
@@ -315,46 +322,38 @@ class Engine:
             self.renderer = None
         return {}
 
-    def capture_observation(self):
-        self._observation = None
-        self._tick()
-        self.mj.mj_forward(self.model, self.data)
+    def _render_depth(self):
         renderer = self.renderer
         if not hasattr(renderer, 'enable_depth_rendering'):
-            raise RuntimeError('Renderer does not support depth capture')
-        camera = self.cameras['wrist']
+            return np.zeros((self.height, self.width), dtype=np.uint16)
         renderer.enable_depth_rendering()
         try:
-            renderer.update_scene(self.data, camera=camera)
+            renderer.update_scene(self.data, camera=self.cameras['wrist'])
             depth = renderer.render().copy()
         finally:
             renderer.disable_depth_rendering()
-        width, height = self.width, self.height
-        if depth.shape != (height, width):
+        if depth.shape != (self.height, self.width):
             raise ValueError('Unexpected wrist depth dimensions')
-        cid = self.model.camera(camera).id
+        return depth
+
+    def capture_observation(self, *, cache_depth=True):
+        self._observation = None
+        self._tick()
+        self.mj.mj_forward(self.model, self.data)
+        width, height = self.width, self.height
+        cid = self.model.camera(self.cameras['wrist']).id
         cam_pos = self.data.cam_xpos[cid].copy()
         cam_mat = self.data.cam_xmat[cid].reshape(3, 3).copy()
         fovy = float(self.model.cam_fovy[cid])
-        focal = height / (2 * math.tan(math.radians(fovy) / 2))
-        objects = []
-        for name, bid in self.objects.items():
-            pt = self.data.xpos[bid]
-            x, y, z = cam_mat.T @ (pt - cam_pos)
-            if z >= 0:
-                continue
-            nx, ny = -2 * focal * x / (z * width), 2 * focal * y / (z * height)
-            if abs(nx) <= 1 and abs(ny) <= 1:
-                objects.append(dict(name=name, position=[round(float(nx), 3), round(float(ny), 3)],
-                                    confidence=1., world_xyz=pt.round(4).tolist()))
         obs_id, q = uuid4().hex, self.data.qpos[self.qpos].copy()
-        self._observation = dict(id=obs_id, depth=depth, cam_pos=cam_pos, cam_mat=cam_mat,
+        self._observation = dict(id=obs_id, depth=self._render_depth() if cache_depth else None,
+                                 cam_pos=cam_pos, cam_mat=cam_mat,
                                  fovy=fovy, width=width, height=height, q=q)
-        return dict(observation_id=obs_id, width=width, height=height,
-                    joint_deg=np.degrees(q).round(2).tolist(), objects=objects)
+        return dict(observation_id=obs_id, width=width, height=height, fovy=fovy,
+                    joint_deg=np.degrees(q).round(2).tolist())
 
     def plan_pick_place(self, *, mode, start_xy, target_xy=None, delta_xy_mm=None,
-                        rotation_deg=0., observation_id=None):
+                        rotation_deg=0., observation_id=None, depth_zlib_b64=None):
         obs = self._observation
         if obs is None or observation_id is not None and observation_id != obs['id']:
             raise ValueError('A matching observation is required')
@@ -362,12 +361,27 @@ class Engine:
             raise ValueError('Invalid pick-and-place mode or rotation')
         cam_pos, cam_mat = obs['cam_pos'], obs['cam_mat']
         width, height = obs['width'], obs['height']
+        depth = obs['depth']
+        if depth_zlib_b64 is not None:
+            size = width * height * 2
+            try:
+                if not isinstance(depth_zlib_b64, str) or len(depth_zlib_b64) > 1_000_000:
+                    raise ValueError('Invalid wrist depth payload')
+                decoder = zlib.decompressobj()
+                raw = decoder.decompress(base64.b64decode(depth_zlib_b64, validate=True), size + 1)
+                if len(raw) != size or not decoder.eof or decoder.unused_data:
+                    raise ValueError('Unexpected wrist depth dimensions or stream')
+                depth = np.frombuffer(raw, dtype='<u2').reshape(height, width) / 1000.
+            except (binascii.Error, zlib.error) as exc:
+                raise ValueError('Invalid wrist depth-zlib payload') from exc
+        if depth is None:
+            raise ValueError('Wrist depth-zlib input is required')
         focal = height / (2 * math.tan(math.radians(obs['fovy']) / 2))
 
         def surface(xy):
             nx, ny = _pair(xy, 1)
             x, y = min(round((nx + 1) * width / 2), width - 1), min(round((ny + 1) * height / 2), height - 1)
-            patch = obs['depth'][max(0, y-2):y+3, max(0, x-2):x+3]
+            patch = depth[max(0, y-2):y+3, max(0, x-2):x+3]
             valid = patch[(patch > 0) & (patch < 5)]
             if valid.size < 3:
                 raise ValueError('Insufficient valid wrist depth')

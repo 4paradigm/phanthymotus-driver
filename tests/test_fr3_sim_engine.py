@@ -1,4 +1,5 @@
 """Local IPC and actual MuJoCo physics; no GPU or robot required."""
+import base64
 from io import BytesIO
 from ctypes import c_void_p
 import multiprocessing
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -88,7 +90,8 @@ def test_wrist_capture_and_plan_coordinates(scene, monkeypatch):
     engine.set_clock_mode('stepped')
     obs = engine.capture_observation()
     assert len(obs['observation_id']) == 32 and (obs['width'], obs['height']) == (32, 24)
-    assert not engine.renderer.depth and 'depth' not in obs
+    assert not engine.renderer.depth and 'depth' not in obs and 'objects' not in obs
+    assert obs['fovy'] == 65
     engine._observation.update(cam_pos=np.array([0., 0., .4]), cam_mat=np.eye(3))
     calls = []
 
@@ -110,6 +113,13 @@ def test_wrist_capture_and_plan_coordinates(scene, monkeypatch):
         with pytest.raises(ValueError):
             engine.plan_pick_place(**(dict(mode='grab_by', delta_xy_mm=[0, 0], **args) | invalid))
     engine._observation['depth'][:] = np.nan
+    transmitted = engine.read_obs()['images']['wrist_depth']
+    assert np.all(np.frombuffer(zlib.decompress(transmitted), dtype='<u2') == 400)
+    assert engine.plan_pick_place(mode='grab_to', target_xy=[0, 0], **args,
+                                  depth_zlib_b64=base64.b64encode(transmitted).decode())['pick_xyz'][2] == .020
+    for invalid in ('not/base64!', base64.b64encode(zlib.compress(b'\0' * 3000)).decode()):
+        with pytest.raises(ValueError, match='depth'):
+            engine.plan_pick_place(mode='grab_to', target_xy=[0, 0], **args, depth_zlib_b64=invalid)
     with pytest.raises(ValueError, match='Insufficient'):
         engine.plan_pick_place(mode='grab_to', target_xy=[0, 0], **args)
     engine.reset()
@@ -254,7 +264,7 @@ def test_cross_process_round_trip_and_ring_wrap(scene):
                     obs = client.request('read_obs')
                     assert obs['q'] == pytest.approx(q_target, abs=.015)
                     observations.append(obs)
-                    assert set(obs['images']) == {'top', 'wrist'}
+                    assert set(obs['images']) == {'top', 'wrist', 'wrist_depth'}
                     for name, ring in client._rings.items():
                         offset = ((index + 1) % SLOTS) * STRIDE
                         header = ring[offset:offset + 16]

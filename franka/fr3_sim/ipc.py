@@ -11,7 +11,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 
-CAMERAS = ('top', 'wrist')
+CAMERAS = ('top', 'wrist', 'wrist_depth')
 HEADER = struct.Struct('<IQI')  # sequence @0, observation timestamp ns @4, payload bytes @12
 OPS = frozenset(('reset', 'set_clock_mode', 'apply_action', 'step', 'read_obs', 'close',
                  'capture_observation', 'plan_pick_place'))

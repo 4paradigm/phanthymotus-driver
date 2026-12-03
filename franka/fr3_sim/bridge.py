@@ -1,6 +1,7 @@
 """DDS-facing FR3 simulation only. The engine is reached solely via its Unix socket."""
 
 import argparse
+import base64
 import json
 import math
 import os
@@ -17,7 +18,7 @@ from common.control.descriptor import SYNC_SCHEMA
 from common.control.sync_chunk import identity
 from common.vendor_runtime import DriverBundle, action_schema, make_handler, start_registration, tool
 
-from .ipc import validate_reset
+from .ipc import CAPACITY, validate_reset
 
 
 PREFIX = "/fr3_sim"
@@ -26,7 +27,11 @@ STATE = PREFIX + "/servo/state/joint"
 READY = PREFIX + "/servo/sync/ready"
 RECEIPT = PREFIX + "/servo/sync/receipt"
 VPD_ACTION = PREFIX + "/vision_pick_and_drop/control/joint"
-CAMERAS = {name: PREFIX + f"/camera/{name}/compressed" for name in ("top", "wrist")}
+CAMERAS = {name: PREFIX + f"/camera/{name}/rgb" for name in ("top", "wrist")}
+WRIST_DEPTH = PREFIX + '/camera/wrist/depth'
+VPD_INPUTS = (('depth', 'image/depth-zlib', 'Depth image'), ('rgb', 'image/jpeg', 'RGB image'),
+              ('objects', 'data/json', 'VOP objects'))
+CAMERA_OUTPUTS = (*((topic, 'image/jpeg') for topic in CAMERAS.values()), (WRIST_DEPTH, 'image/depth-zlib'))
 DRIVER_ID = "franka-fr3-sim-driver"
 TOPIC = re.compile(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+")
 
@@ -71,7 +76,7 @@ def describe():
         "topic_in": [{"format": "control/joint", "topic": INPUT}],
         "topic_out": [{"format": fmt, "topic": topic} for fmt, topic in (
             ("state/joint", STATE), ("sync/ready", READY), ("sync/receipt", RECEIPT), ("control/joint", VPD_ACTION),
-            *(("image/jpeg", topic) for topic in CAMERAS.values()))],
+            *((fmt, topic) for topic, fmt in CAMERA_OUTPUTS))],
         "camera_info": cameras,
         "camera_map": [{"camera_id": entry["id"], "role": role, "cam_key": key}
                        for entry, role, key in zip(cameras, ("top", "wrist"), ("cam0", "cam1"))],
@@ -91,7 +96,10 @@ class ServoState:
         self.scene_objects = {}
         self.sync_active = False
         self.pick_job = self.pick_result = self.pick_observation = None
-        self.pick_enabled = True
+        self.pick_enabled = False
+        self.vpd_input_topics = {}
+        self.vpd_inputs = {}
+        self.pick_observation_depth = None
         self.holding_object_possible = False
 
     def get_tools(self):
@@ -153,12 +161,12 @@ class ServoState:
 
 def _valid_input(topic):
     return (isinstance(topic, str) and TOPIC.fullmatch(topic) is not None
-            and topic not in (STATE, READY, RECEIPT, VPD_ACTION, *CAMERAS.values()))
+            and topic not in (STATE, READY, RECEIPT, VPD_ACTION, WRIST_DEPTH, *CAMERAS.values()))
 
 
 class CameraCard:
     def get_tool(self):
-        outputs = [{"topic": topic, "format": "image/jpeg"} for topic in CAMERAS.values()]
+        outputs = [{"topic": topic, "format": fmt} for topic, fmt in CAMERA_OUTPUTS]
         return {**tool("cameras", "sensor", "FR3 simulation top and wrist JPEG streams",
                        topic_out=outputs), "topic_in": []}
 
@@ -181,8 +189,10 @@ class PickPlaceCard:
         self.state = state
 
     @staticmethod
-    def _ports():
-        return dict(topic_in=[], topic_out=[{'topic': VPD_ACTION, 'format': 'control/joint'}])
+    def _ports(topics=None):
+        return dict(topic_in=[{'format': fmt, 'desc': desc, **({'topic': topics[key]} if topics else {})}
+                              for key, fmt, desc in VPD_INPUTS],
+                    topic_out=[{'topic': VPD_ACTION, 'format': 'control/joint'}])
 
     def get_tool(self):
         start = ['start_point_x', 'start_point_y']
@@ -213,14 +223,29 @@ class PickPlaceCard:
             active = state.pick_job
             if action in ('info', 'start', 'stop', 'config', 'cancel'):
                 if action == 'start':
+                    topics = state.vpd_input_topics
+                    if 'input_topics' in args:
+                        supplied = args['input_topics']
+                        topics = {key: topic for key, _, _ in VPD_INPUTS
+                                  for topic in supplied if isinstance(topic, str) and TOPIC.fullmatch(topic)
+                                  and topic.endswith('/' + key)} if isinstance(supplied, list) and len(supplied) == 3 else {}
+                    if len(topics) != 3 or topics['objects'] != topics['rgb'] + '/objects':
+                        return dict(state='error', message='Connect RGB, depth and VOP objects inputs')
+                    if topics != state.vpd_input_topics:
+                        if active:
+                            return dict(state='error', message='Cannot rebind inputs during pick-and-place')
+                        state.vpd_input_topics = topics
+                        state.vpd_inputs.clear()
+                        state.pick_observation = state.pick_observation_depth = None
                     state.pick_enabled = True
                 elif action == 'stop':
                     state.pick_enabled = False
-                    state.pick_observation = None
+                    state.vpd_inputs.clear()
+                    state.pick_observation = state.pick_observation_depth = None
                 if active and action in ('cancel', 'stop'):
                     active['cancel'] = True
                 return dict(state='running' if active else 'ready' if state.pick_enabled else 'idle',
-                            simulation_only=True, scene_objects=state.scene_objects, **self._ports(),
+                            simulation_only=True, scene_objects=state.scene_objects, **self._ports(state.vpd_input_topics),
                             phase=active['phase'] if active else None,
                             observation_id=(state.pick_observation or {}).get('observation_id'),
                             observation_required=state.pick_observation is None,
@@ -257,9 +282,10 @@ class PickPlaceCard:
                        cancel=False, closed=False)
             state.pick_job = job
             if action == 'observe':
-                state.pick_observation = None
+                state.pick_observation = state.pick_observation_depth = None
+            ports = self._ports(state.vpd_input_topics)
         if action != 'observe':
-            return dict(state='running', action_id=job['id'], **self._ports())
+            return dict(state='running', action_id=job['id'], **ports)
         if job['event'].wait(timeout):
             return job['response']
         with state.lock:
@@ -292,6 +318,28 @@ class SimBridge:
     def _schedule_hold(self):
         self.hold_pending = True
 
+    def receive_vpd_input(self, kind, payload, mono_ts=None, *, topic=None, stamp_ns=None):
+        if kind in ('rgb', 'depth'):
+            if not isinstance(payload, bytes) or not 0 < len(payload) <= CAPACITY:
+                return
+        elif kind == 'objects':
+            objects = payload.get('objects') if isinstance(payload, dict) else None
+            if not isinstance(objects, list) or len(objects) > 1000 or not all(
+                    isinstance(obj, dict) and isinstance(obj.get('name'), str) and obj['name']
+                    and isinstance(obj.get('position'), list) and len(obj['position']) == 2
+                    and all(type(v) in (int, float) and -1 <= v <= 1 for v in obj['position'])
+                    and type(obj.get('confidence')) in (int, float) and 0 <= obj['confidence'] <= 1
+                    for obj in objects):
+                return
+        else:
+            return
+        with self.state.lock:
+            state = self.state
+            if state.pick_enabled and kind in state.vpd_input_topics and (
+                    topic is None or topic == state.vpd_input_topics[kind]):
+                ts = time.monotonic() if mono_ts is None else mono_ts
+                state.vpd_inputs[kind] = (ts, payload, stamp_ns)
+
     def submit(self, payload, *, topic=None):
         with self.state.lock:
             if self.state.pick_job is not None:
@@ -310,7 +358,7 @@ class SimBridge:
             self.active = identity(payload)
             self.observed = tuple(payload["obs_state"])
             self.state.sync_active = True
-            self.state.pick_observation = None
+            self.state.pick_observation = self.state.pick_observation_depth = None
         if outcome.sync_token is not None:
             self.token = outcome.sync_token
         return outcome
@@ -331,6 +379,8 @@ class SimBridge:
                 return  # The next tick holds and records the cancellation.
             observation = result.get('observation') if status == 'completed' else None
             state.pick_observation = observation
+            if observation is None:
+                state.pick_observation_depth = None
             holding = job['closed']
             state.holding_object_possible = holding
             state.pick_result = dict(action_id=job['id'], action=job['action'], status=status,
@@ -338,7 +388,7 @@ class SimBridge:
             job['response'] = dict(state='ready' if status == 'completed' else 'error', action=job['action'],
                                    action_id=job['id'], observation_required=observation is None,
                                    observation_id=(observation or {}).get('observation_id'),
-                                   result=state.pick_result, **PickPlaceCard._ports())
+                                   result=state.pick_result, **PickPlaceCard._ports(state.vpd_input_topics))
             state.pick_job = None
             job['event'].set()
 
@@ -368,7 +418,11 @@ class SimBridge:
             if phase == 'plan':
                 with self.state.lock:
                     observation = self.state.pick_observation
-                plan = self.client.request('plan_pick_place', **job['params'], observation_id=observation['observation_id'])
+                    depth = self.state.pick_observation_depth
+                if not observation or not depth:
+                    raise ValueError('A fresh RGB-D and VOP observation is required')
+                plan = self.client.request('plan_pick_place', **job['params'], observation_id=observation['observation_id'],
+                                           depth_zlib_b64=base64.b64encode(depth).decode('ascii'))
                 job['plan'] = plan
                 advance('pre_grasp')
                 return
@@ -407,11 +461,26 @@ class SimBridge:
                     job['target'], job['ticks'] = target, 1
                 return
             if not stationary or any(abs(a-b) > ARM_TOLERANCE for a, b in zip(q, goal)):
+                job.pop('settled_at', None)
                 return
             if phase == 'observe':
                 if abs(width - HAND_OPEN) > HAND_TOLERANCE:
                     raise ValueError('Gripper is not open at the observation pose')
-                observation = self.client.request('capture_observation')
+                settled = job.setdefault('settled_at', time.monotonic())
+                with self.state.lock:
+                    fresh = {kind: frame for kind, frame in self.state.vpd_inputs.items() if frame[0] >= settled}
+                missing = [label for kind, label in (('rgb', 'RGB'), ('depth', 'depth-zlib'), ('objects', 'VOP objects'))
+                           if kind not in fresh]
+                if not missing and fresh['rgb'][2] != fresh['depth'][2]:
+                    missing = ['matching RGB/depth timestamps']
+                if missing:
+                    if time.monotonic() - settled >= 4.:
+                        raise ValueError('Timed out waiting for fresh ' + ', '.join(missing))
+                    return
+                observation = self.client.request('capture_observation', cache_depth=False)
+                observation['objects'] = fresh['objects'][1]['objects']
+                with self.state.lock:
+                    self.state.pick_observation_depth = fresh['depth'][1]
                 if job['action'] == 'observe':
                     self._finish_pick(job, 'completed', observation=observation)
                 else:
@@ -440,7 +509,7 @@ class SimBridge:
             reset_args = self.state.reset_args
             self.state.pause_pending = self.state.reset_pending = False
             if reset:
-                self.state.pick_observation = None
+                self.state.pick_observation = self.state.pick_observation_depth = None
             job = self.state.pick_job
             cancelled = job and (paused or stop or job['cancel'] or time.monotonic() >= job['deadline'])
         if cancelled:
@@ -477,7 +546,8 @@ class SimBridge:
             images = obs["images"]
             if (len(q) != 7 or len(dq) != 7 or not all(map(_numeric, (*q, *dq, width, closure)))
                     or width < 0 or not 0 <= closure <= 1 or type(grasped) is not bool
-                    or any(not isinstance(images[name], bytes) or not images[name] for name in CAMERAS)):
+                     or any(not isinstance(images[name], bytes) or not images[name]
+                            for name in (*CAMERAS, 'wrist_depth'))):
                 return
         except (KeyError, TypeError, OverflowError):
             return
@@ -532,6 +602,7 @@ class SimBridge:
         self.publish(READY, {**feedback, "seq": self.seq})
         for name, topic in CAMERAS.items():
             self.publish(topic, (stamp_ns, images[name]))
+        self.publish(WRIST_DEPTH, (stamp_ns, images['wrist_depth']))
         receipts = self.sink.drain_receipts()
         if receipts:
             self.points.clear()
@@ -591,15 +662,18 @@ def main():
         writers = {topic: node.create_publisher(String, topic, receipt_qos if topic == RECEIPT else best_effort)
                    for topic in (STATE, READY, RECEIPT, VPD_ACTION)}
         writers.update({topic: node.create_publisher(CompressedImage, topic, best_effort)
-                        for topic in CAMERAS.values()})
+                        for topic, _ in CAMERA_OUTPUTS})
         frames = {topic: f"fr3_sim_{name}_rgb_optical" for name, topic in CAMERAS.items()}
+        frames[WRIST_DEPTH] = 'fr3_sim_wrist_depth_optical'
 
         def publish(topic, payload):
             if topic in frames:
                 stamp, data = payload
                 message = CompressedImage()
                 message.header.stamp.sec, message.header.stamp.nanosec = divmod(stamp, 1_000_000_000)
-                message.header.frame_id, message.format, message.data = frames[topic], "jpeg", data
+                message.header.frame_id = frames[topic]
+                message.format = 'depth-zlib' if topic == WRIST_DEPTH else 'jpeg'
+                message.data = data
             else:
                 message = String(data=json.dumps(payload, allow_nan=False, separators=(",", ":")))
             writers[topic].publish(message)
@@ -622,15 +696,43 @@ def main():
 
         active_topic = INPUT
         subscription = subscribe(active_topic)
+        vpd_subscriptions = []
+        vpd_topics = {}
+
+        def receive_vpd(message, kind, topic):
+            if kind == 'objects':
+                try:
+                    if len(message.data) > CAPACITY:
+                        return
+                    payload = json.loads(message.data)
+                except (ValueError, RecursionError):
+                    return
+                stamp = None
+            else:
+                if kind == 'depth' and message.format != 'depth-zlib':
+                    return
+                payload = bytes(message.data)
+                stamp = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
+            bridge.receive_vpd_input(kind, payload, topic=topic, stamp_ns=stamp)
+
+        def subscribe_vpd(kind, topic):
+            return node.create_subscription(String if kind == 'objects' else CompressedImage,
+                                            topic, lambda msg: receive_vpd(msg, kind, topic), best_effort)
 
         def tick():
-            nonlocal active_topic, subscription
+            nonlocal active_topic, subscription, vpd_topics, vpd_subscriptions
             with state.lock:
                 topic = state.input_topic
+                selected = state.vpd_input_topics if state.pick_enabled else {}
             if topic != active_topic:
                 new_subscription = subscribe(topic)
                 node.destroy_subscription(subscription)
                 active_topic, subscription = topic, new_subscription
+            if selected != vpd_topics:
+                for sub in vpd_subscriptions:
+                    node.destroy_subscription(sub)
+                vpd_subscriptions = [subscribe_vpd(kind, topic) for kind, topic in selected.items()]
+                vpd_topics = selected
             bridge.tick()
 
         node.create_timer(1 / HZ, tick)

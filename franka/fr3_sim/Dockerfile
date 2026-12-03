@@ -69,6 +69,7 @@ from shutil import copyfile
 
 import mujoco
 import numpy as np
+from PIL import Image, ImageDraw
 
 arm_dir = Path('/opt/fr3-model/arm')
 hand_dir = Path(os.environ['PANDA_HAND'])
@@ -79,6 +80,16 @@ contact = dict(friction=(1.5, .005, .0001), condim=4,
 q_right = [.7870, .0160, .0336, -1.6527, -1.5613, 1.5522, -.7567]
 q_left = [-.7870, .0160, -.0336, -1.6527, 1.5613, 1.5522, .7567]
 ball_pos = (.351, .379, .020)
+
+rng = np.random.default_rng(42)
+rows = np.arange(256)[:, None]
+grain = rng.normal(0, 2.4, (256, 256)) + 2.5 * np.sin(rows * np.pi / 4)
+texture = Image.fromarray(np.uint8(np.clip(np.array([186, 140, 88]) + grain[..., None], 0, 255)))
+draw = ImageDraw.Draw(texture, 'RGBA')
+draw.rectangle((0, 106, 255, 133), fill=(229, 197, 140, 62))
+for y in (3, 104, 135, 252):
+    draw.line((0, y, 255, y), fill=(97, 60, 27, 80), width=1)
+texture.save(arm_dir / 'assets/cardboard_tex.png')
 
 def arm_with_hand():
     arm = mujoco.MjSpec.from_file(str(arm_dir / 'fr3.xml'))
@@ -119,14 +130,15 @@ for entries in (left.keys, left.actuators, left.equalities, left.tendons, left.j
 
 # Attach the right arm before adding the ball so qpos keeps the calibrated order.
 workcell = mujoco.MjSpec.from_string('''<mujoco model="FR3 pingpong workcell">
-  <compiler angle="radian" meshdir="assets"/>
+  <compiler angle="radian" meshdir="assets" texturedir="assets"/>
   <option integrator="implicitfast" timestep="0.002" gravity="0 0 -9.81" cone="elliptic" impratio="10"/>
   <visual>
     <headlight ambient="0.28 0.28 0.28" diffuse="0.20 0.20 0.20" specular="0.06 0.06 0.06"/>
   </visual>
   <asset>
     <material name="alu_slat" rgba="0.48 0.50 0.53 1" specular="0.25" shininess="0.35" reflectance="0.04"/>
-    <material name="cardboard_mat" rgba="0.46 0.31 0.18 1" specular="0.03" shininess="0.05"/>
+    <texture name="cardboard_tex" type="2d" file="cardboard_tex.png"/>
+    <material name="cardboard_mat" texture="cardboard_tex" texrepeat="1 1" specular="0.04" shininess="0.05"/>
     <material name="pingpong_mat" rgba="0.96 0.42 0.04 1" specular="0.08" shininess="0.15"/>
   </asset>
   <worldbody>
@@ -150,10 +162,14 @@ workcell = mujoco.MjSpec.from_string('''<mujoco model="FR3 pingpong workcell">
       <geom pos=".0525 0 .0265" size=".0025 .065 .0225"/>
       <geom pos="0 -.0625 .0265" size=".05 .0025 .0225"/>
       <geom pos="0 .0625 .0265" size=".05 .0025 .0225"/>
+      <geom name="flap_left" pos="-.068 0 .058" size=".018 .065 .001" euler="0 .61 0" contype="0" conaffinity="0"/>
+      <geom name="flap_right" pos=".068 0 .058" size=".018 .065 .001" euler="0 -.61 0" contype="0" conaffinity="0"/>
+      <geom name="flap_near" pos="0 -.078 .058" size=".05 .018 .001" euler="-.61 0 0" contype="0" conaffinity="0"/>
+      <geom name="flap_far" pos="0 .078 .058" size=".05 .018 .001" euler=".61 0 0" contype="0" conaffinity="0"/>
     </body>
   </worldbody>
   <default><default class="cardboard"><geom type="box" material="cardboard_mat"/></default></default>
-</mujoco>''')
+</mujoco>''', assets={'cardboard_tex.png': (arm_dir / 'assets/cardboard_tex.png').read_bytes()})
 box = mujoco.mjtGeom.mjGEOM_BOX
 for i in range(32):
     workcell.body('table').add_geom(type=box, pos=(-.62 + .04*i, .35, .0002),
@@ -208,4 +224,4 @@ ENV FR3_SIM_SCENE=/opt/fr3-model/arm/fr3-with-hand.xml
 EXPOSE 15712
 
 # Don't open a probe connection: the bridge is the engine's only client.
-CMD ["/bin/bash", "-c", "set -e; source /opt/ros/humble/setup.bash; umask 077; dir=$(mktemp -d /dev/shm/fr3-sim.XXXXXX); sock=$dir/engine.sock; bridge=; /opt/fr3-engine/bin/python -m franka.fr3_sim.engine --socket \"$sock\" --scene-path \"$FR3_SIM_SCENE\" --width 320 --height 240 & engine=$!; trap 'kill $engine ${bridge:+$bridge} 2>/dev/null || :; wait' EXIT; trap 'exit 143' TERM INT; for i in {1..200}; do [[ -S $sock ]] && break; kill -0 $engine; sleep 0.1; done; [[ -S $sock ]]; /usr/bin/python3 -m franka.fr3_sim.bridge --socket \"$sock\" --clock-mode realtime --mcp-port \"${FR3_SIM_MCP_PORT:-15712}\" & bridge=$!; wait -n \"$engine\" \"$bridge\""]
+CMD ["/bin/bash", "-c", "set -e; source /opt/ros/humble/setup.bash; umask 077; dir=$(mktemp -d /dev/shm/fr3-sim.XXXXXX); sock=$dir/engine.sock; bridge=; /opt/fr3-engine/bin/python -m franka.fr3_sim.engine --socket \"$sock\" --scene-path \"$FR3_SIM_SCENE\" --width 640 --height 480 & engine=$!; trap 'kill $engine ${bridge:+$bridge} 2>/dev/null || :; wait' EXIT; trap 'exit 143' TERM INT; for i in {1..200}; do [[ -S $sock ]] && break; kill -0 $engine; sleep 0.1; done; [[ -S $sock ]]; /usr/bin/python3 -m franka.fr3_sim.bridge --socket \"$sock\" --clock-mode realtime --mcp-port \"${FR3_SIM_MCP_PORT:-15712}\" & bridge=$!; wait -n \"$engine\" \"$bridge\""]
