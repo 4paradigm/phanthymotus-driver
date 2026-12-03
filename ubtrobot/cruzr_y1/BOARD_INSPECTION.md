@@ -110,3 +110,14 @@
 生命周期复测：MCP列出25工具；进程启动后imu/camera_head/joints/battery/speaker均idle。显式start后13个被测采集卡均running、无错误；stop均idle。另一次domain42观察收到head22帧、head_depth22帧、front16帧、rear15帧、左右ToF19/20帧、joints26条、battery5条；标准AudioChunk静音输入speaker发送15块、error=null，stop返回idle。测试结束已停止所有测试卡片。
 
 loco/nav/localization/arm/lift已补原生协议与离线回归，但没有真实执行运动。原厂工作流空闲检查不是原子控制权租约；仍需操作员在场验证方向、限位、停车、取消与其他控制端互斥。light服务ID、夹爪协议、任意关节目标及完整mesh资产仍未确认。
+
+
+## mic 卡补全
+
+交互板采集设备为card0/device0，支持双声道S16LE/16000Hz；原始 Capture MIC Path 为 MIC OFF，直接tinycap获得全零。临时选择Main Mic后1秒录音出现非零样本；探测录音已删除、通路恢复。
+
+实现mic按需采集：主机tinycap→命名FIFO→双声道取平均→mono PCM16k→loopback RPC→ROS AudioChunk。实机证实tinycap在FIFO末尾写44字节WAV头，因此采集器始终保留末尾44字节，不将其发布为声音。无录音文件落盘，无新增依赖。
+
+完整框架DDS验证4秒收到38帧/121600字节，帧长度3200、格式audio/pcm-16k，invalid=0，peak=96，dropped=0；stop返回idle后1秒内新增帧0，tinycap进程退出且通路恢复MIC OFF。进程启动后mic为idle；断流租约、缓冲丢旧、重复帧拒绝、PCM混音与通路恢复有离线覆盖。仅验证收音链路，未做说话识别率、远场和回声消除验收。
+
+更新前备份：`/home/nvidia/cruzr-y1-backups/20261204-012337-mic/`。默认工具数增加为26；结束测试时mic已停止。麦克风通路是Android共享状态，恢复只针对本卡从OFF修改且仍为Main Mic的情况；不是系统独占的控制权租约。

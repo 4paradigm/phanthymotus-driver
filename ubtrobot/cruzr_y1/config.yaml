@@ -16,6 +16,8 @@ worker:
   url: http://127.0.0.1:18748
   timeout_s: 50.0
 plugins:
+  mic:
+    enabled: true
   speaker:
     enabled: true
   battery:

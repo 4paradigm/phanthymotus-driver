@@ -35,3 +35,4 @@ cards:
   - { name: model, type: resource }
   - { name: battery, type: sensor }
   - { name: speaker, type: actuator }
+  - { name: mic, type: sensor }

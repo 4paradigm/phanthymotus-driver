@@ -1255,4 +1255,7 @@ def build_plugins(config: dict, _namespace: str, _ros2):
     if native and plugins.get('speaker', {}).get('enabled', False):
         from interaction import SpeakerPlugin
         result.append(SpeakerPlugin(_namespace, _ros2))
+    if native and plugins.get('mic', {}).get('enabled', False):
+        from interaction import MicPlugin
+        result.append(MicPlugin(_namespace, _ros2))
     return result

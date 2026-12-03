@@ -139,3 +139,106 @@ class SpeakerPlugin:
                 try: self.stop()
                 except Exception: pass
             return {'state': 'error', 'error': self.error}
+
+
+class MicPlugin:
+    def __init__(self, namespace, ros2):
+        self.namespace, self.ros2 = namespace, ros2
+        self.topic = f'/{namespace}/mic/audio'
+        self.lock = threading.RLock()
+        self.node = self.publisher = self.thread = self.session = None
+        self.event = threading.Event()
+        self.error = None
+        self.chunks = self.dropped = self.peak = 0
+        self.rms = 0.0
+        self.received_at = None
+
+    def get_tool(self):
+        return tool('mic', 'sensor', '交互板麦克风；单声道 PCM S16LE/16kHz，start 后采集，stop 恢复原通路。',
+                    action_schema({'start': ([], '开启麦克风采集。'), 'stop': ([], '停止采集并恢复本卡修改的通路。'),
+                                   'info': ([], '读取帧数、峰值、RMS 与采集状态。')}, {}),
+                    topic_out=[{'topic': self.topic, 'format': 'audio/pcm-16k',
+                                'message_type': 'audio_msgs/msg/AudioChunk'}])
+
+    def start(self):
+        return {'state': 'idle'}
+
+    def stop(self):
+        with self.lock:
+            self.event.set()
+            if self.session: android_call('mic.stop', session=self.session)
+            if self.thread:
+                self.thread.join(timeout=13)
+                if self.thread.is_alive(): raise RuntimeError('mic_reader_stop_unconfirmed')
+            self.session = self.thread = None
+            return {'state': 'idle'}
+
+    def dispatch(self, action, args):
+        try:
+            with self.lock:
+                if action == 'info':
+                    age = None if self.received_at is None else time.monotonic()-self.received_at
+                    state = 'idle' if not self.session else 'error' if self.error else 'loading' if age is None else 'stale' if age > 1.5 else 'running'
+                    return {'state': state, 'error': self.error, 'chunks': self.chunks, 'dropped': self.dropped,
+                            'peak': self.peak, 'rms': self.rms, 'age_s': age, 'acoustically_verified': False,
+                            'timestamp_basis': 'jetson_read_completion; hardware_clock_unverified',
+                            'topic_out': self.get_tool()['topic_out']}
+                if action == 'stop': return self.stop()
+                if action != 'start': raise ValueError('unknown_mic_action')
+                if self.session and not self.event.is_set(): return {'state': 'running', 'topic_out': self.get_tool()['topic_out']}
+                self.stop()
+                from audio_msgs.msg import AudioChunk
+                from rclpy.node import Node
+                from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
+                if self.node is None:
+                    self.node = Node('cruzr_y1_mic', namespace=self.namespace, context=self.ros2.ctx_core)
+                    self.ros2.executor_core.add_node(self.node)
+                    self.publisher = self.node.create_publisher(AudioChunk, self.topic, QoSProfile(depth=5,
+                        reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.VOLATILE))
+                self.session = uuid4().hex
+                android_call('mic.start', session=self.session)
+                self.event, self.error, self.received_at = threading.Event(), None, None
+                self.chunks = self.dropped = self.peak = 0; self.rms = 0.0
+                self.thread = threading.Thread(target=self._run, args=(self.session,self.event,AudioChunk), daemon=True)
+                self.thread.start()
+                return {'state': 'running', 'topic_out': self.get_tool()['topic_out']}
+        except Exception as exc:
+            self.error = type(exc).__name__+': '+str(exc)[:160]
+            if action == 'start':
+                try: self.stop()
+                except Exception: pass
+            return {'state': 'error', 'error': self.error}
+
+    def _run(self, session, event, message_type):
+        import math
+        import struct
+        previous = -1
+        try:
+            while not event.is_set():
+                frame = android_call('mic.pull', session=session)
+                if event.is_set(): break
+                if frame.get('state') == 'loading': continue
+                sequence = frame.get('sequence')
+                raw = base64.b64decode(frame['pcm_b64'], validate=True)
+                if type(sequence) is not int or sequence <= previous or len(raw) != 3200:
+                    raise ValueError('invalid_or_replayed_mic_frame')
+                previous = sequence
+                values = struct.unpack('<1600h', raw)
+                message = message_type()
+                message.header.stamp.sec, message.header.stamp.nanosec = divmod(frame['stamp_ns'], 1_000_000_000)
+                message.header.frame_id = 'interaction_mic'
+                message.format, message.data = 'audio/pcm-16k', raw
+                # stop joins this thread; no publication can occur after stop returns.
+                if event.is_set(): break
+                self.publisher.publish(message)
+                self.chunks += 1
+                self.dropped = frame.get('dropped', 0)
+                self.peak, self.rms = max(map(abs, values)), math.sqrt(sum(v*v for v in values)/len(values))
+                self.received_at = time.monotonic()
+        except Exception as exc:
+            if not event.is_set(): self.error = type(exc).__name__+': '+str(exc)[:160]
+            event.set()
+        finally:
+            try: android_call('mic.stop', session=session)
+            except Exception as exc:
+                self.error = self.error or 'mic_stop_unconfirmed: '+str(exc)[:120]

@@ -29,13 +29,13 @@ systemctl --user status cruzr-y1-android.service
 
 该脚本安装 Jetson systemd 用户服务，不修改机器人 APK，不在容器中安装 adb。主机需要在退出登录后继续运行时，可由管理员配置 `sudo loginctl enable-linger "$USER"`。bridge 仅开放固定方法，不提供任意 shell。
 
-交互桥当前仅用于 speaker 和只读模型获取，不暴露屏幕/亮度卡。speaker 有 3 秒有界输入队列、session/sequence 校验及 2 秒断流租约，拒绝重放；Core/TTS 结束标记不作为声音播放。
+交互桥用于 mic、speaker 和只读模型获取，不暴露屏幕/亮度卡。speaker 有 3 秒有界输入队列、session/sequence 校验及 2 秒断流租约，拒绝重放；Core/TTS 结束标记不作为声音播放。
 
 相机、关节、电池及运动原生接口不需要 SSH 私钥。**模型读取**通过主机桥以固定只读 SSH 命令从原厂运控容器读取真实 URDF，需要 Jetson 主机 `~/.ssh/3rbadm_id`（600）及已经核验的 known_hosts；私钥不放驱动容器。也可配置 `plugins.model.urdf_path` / `CRUZR_Y1_URDF_PATH` 提供 URDF，避免 SSH 读取。容器已挂载 `/opt/phanthy-motus/data/`。
 
 ## 卡片与验证范围
 
-默认注册 25 个工具；资源 model 可能不显示在传感器卡列表。卡片存在不表示硬件动作已经实测。
+默认注册 26 个工具；资源 model 可能不显示在传感器卡列表。卡片存在不表示硬件动作已经实测。
 
 | 卡片 | 默认原生模式实现及边界 |
 |---|---|
@@ -55,6 +55,7 @@ systemctl --user status cruzr-y1-android.service
 | `arm` | 原生 Motion 工作流 `execute(vendor_action_id,vendor_args,confirm_motion)`；不是任意七关节角度接口 |
 | `lift` | 原生 `joint-torso-lift` 绝对关节位置，单位米，设备配置限位 [-0.4,0.43]；实测位置已读，未执行升降 |
 | `light` | 尚未核实设备服务 ID，明确 unavailable，不假报灯控成功 |
+| `mic` | 交互板麦克风，输出标准 `audio/pcm-16k` AudioChunk，可直接连接 ASR；仅 start 后采集，stop 后恢复本卡开启的麦克风通路 |
 | `speaker` | 标准 `audio/pcm-16k` AudioChunk 输入，单声道 S16LE/16kHz，可连接 TTS；在主机转双声道适配 rk809，保留系统音量。静音传输验证通过不等于音质验收 |
 
 原生 arm 与旧 SDK 模式不同：SDK 模式仍提供 `move_pos(left_positions,right_positions)`；原生模式保留原厂 Motion 规划和控制器，不猜测关节命令话题。末端夹爪缺少可核实控制协议，未伪造手部卡。
@@ -105,3 +106,14 @@ curl -fsS http://127.0.0.1:18748/health
 PyYAML 用于配置、Pillow 用于 JPEG；原生模式新增固定版本 grpcio/protobuf/websocket-client。在 Jetson ARM64 Python3.10 安装目标中，新增依赖合计约 19MB（不含原有 PyYAML/Pillow）；这不是完整 Docker 层测量。标准 AudioChunk 定义与框架一致，在独立构建阶段编译，ARM64 安装产物约 1000KB；编译工具不额外复制到运行镜像。无新增容器 apt 包，`--no-cache-dir` 避免 pip 缓存；完整 ARM64 镜像构建及新增层体积尚未验证，不声称镜像零增长。主机 adb 单独安装，不进入驱动镜像。
 
 容器内热更新仅供实机试验，重建旧镜像会丢失；应使用包含本次提交的新 CI 镜像。原生运动、升降、工作流、音频播放及紧急停止效果仍需操作员在场的受控实测。
+
+
+### mic 接线与采集边界
+
+前端将 `mic` 的 `audio/pcm-16k` 输出连接 ASR 输入，再开启智能控制。输出是单声道、16000Hz、S16LE，100ms/3200字节一帧；交互板实际双声道输入取平均，不改变原厂系统音量。topic为 `/<ns>/mic/audio`。
+
+复用已部署的 Jetson ADB 主机桥，无新增镜像依赖。升级需要同步重新运行 `deploy/install_android.sh` 更新主机 worker。麦克风原通路 `MIC OFF` 时，本卡临时选择 Main Mic，停止后仅在通路仍为 Main Mic 时恢复 OFF；原先已有 Main Mic/Hands Free Mic 时复用并保持原状态。不会停止原厂录音进程；设备被占用或通路未知时明确报错。
+
+主机缓冲最多1秒，超出丢弃旧帧并统计 dropped；停止消费2秒会结束采集并恢复通路。断线不自动重开麦克风，需重新start。tinycap通过FIFO实时输出，末尾WAV头不作为PCM发布，不落盘录音。时间标记是Jetson读取完成时间，未宣称硬件采集时钟同步。
+
+已实测主机20帧/64000字节非零PCM，以及ROS输出、停止和通路恢复。该结果证明采集链路，不代表远场收音、回声消除、说话识别率或ASR端到端验收；info提供peak/RMS供现场排查。
