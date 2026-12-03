@@ -25,7 +25,6 @@ import subprocess
 import threading
 import time
 import uuid
-from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from datetime import datetime
 from typing import Any
@@ -127,6 +126,23 @@ def _get_control_cmd(name: str):
 def _get_default_cmd():
     """Get DEFAULT command."""
     return _get_control_cmd("DEFAULT")
+
+
+# Gait selected by loco.walking_mode: (SDK edge command, resulting workmode).
+# The same two commands the vendor App sends ("walk" / "run").
+_WALKING_MODELS = {"lower_body": ("WALK", 2), "whole_body": ("RUN", 3)}
+_WALKING_WORKMODES = {2, 3}
+
+
+def _velocity_cmd(workmode):
+    """Command field for a velocity frame in the given walking workmode.
+
+    Whole-body walking takes its velocity on RUN frames, lower-body on DEFAULT.
+    RUN is also the edge that enters whole-body walking, so callers pass a
+    workmode they have just read as 3, and zero/brake frames stay on DEFAULT.
+    """
+    return _get_control_cmd("RUN") if workmode == 3 else _get_default_cmd()
+
 
 _WORKMODE_NAMES = {
     0: "enabled", 1: "ready", 2: "walking", 3: "whole_body_walking", 5: "dance",
@@ -380,25 +396,13 @@ class StatePlugin:
 class LocoPlugin:
     PREFIX = "loco"
 
-    def __init__(self, plugin_config: dict, namespace: str, executor, high_ctrl, *,
-                 velocity_config: dict | None = None):
+    def __init__(self, plugin_config: dict, namespace: str, executor, high_ctrl):
         self._high_ctrl = high_ctrl
-        # Target walking only uses forward speed. Snapshot shared calibration
-        # without depending on the optional streaming plugin's lifecycle.
-        from imu_distance_control import FULL_SCALE_MPS
-        velocity_config = velocity_config or {}
-        whole_body = velocity_config.get("whole_body_calibration")
-        self._distance_full_scales = {
-            "lower_body": velocity_config.get("full_scale_vx_mps", FULL_SCALE_MPS["forward"]),
-            "whole_body": (whole_body.get("full_scale_vx_mps")
-                           if isinstance(whole_body, dict) else None),
-        }
         self._namespace = namespace
         self._lock = threading.Lock()
         self._last_cmd_time: float = 0.0
         self._move_thread: threading.Thread | None = None
         self._move_stop_event = threading.Event()
-        self._walking_workmode = None
         # loco_relative_move rotate bookkeeping, read by _rotate_status.
         self._rotate_lock = threading.Lock()
         self._rotate_stop_event = threading.Event()
@@ -414,14 +418,6 @@ class LocoPlugin:
         # apply to every following move until changed again.
         from leg_odometry import LEG_SLIP_SCALE
         self._slip_scales = dict(LEG_SLIP_SCALE)
-        self._whole_body_slip_forward = 1.15
-        self._whole_body_stop_advance_m = 0.33
-        result = self._apply_distance_config({
-            key: plugin_config[key] for key in
-            ("whole_body_slip_forward", "whole_body_stop_advance_m")
-            if key in plugin_config})
-        if result["state"] == "error":
-            raise ValueError(result["error"])
         for direction in self._slip_scales:
             raw = plugin_config.get(f'slip_{direction}')
             if raw is not None:
@@ -433,30 +429,19 @@ class LocoPlugin:
         # Set by LocoServoPlugin at construction. `loco` is built first, so the
         # link cannot be a constructor argument in this direction.
         self._servo = None
-        self._walking_mode = None
 
     def attach_servo(self, servo) -> None:
         """Let the streaming chassis card be paused before we drive it ourselves."""
         self._servo = servo
 
-    def attach_walking_mode(self, walking_mode) -> None:
-        """Share one mode-switch backend between both locomotion tools."""
-        self._walking_mode = walking_mode
-
     def _distance_full_scale(self):
-        """Validate this gait's independent forward-travel cross-check scale."""
-        model = "whole_body" if self._walking_workmode == 3 else "lower_body"
-        raw = self._distance_full_scales[model]
-        try:
-            value = float(raw)
-        except (TypeError, ValueError, OverflowError):
-            value = float("nan")
-        if isinstance(raw, bool) or not math.isfinite(value) or value <= 0:
-            prefix = "whole_body_calibration." if model == "whole_body" else ""
-            raise ValueError(f"{model} target movement requires "
-                             f"plugins.loco_servo.{prefix}full_scale_vx_mps "
-                             "to be positive and finite (m/s), even when loco_servo is disabled")
-        return {"forward": value}
+        """Measured normalised-command-to-m/s calibration from the servo card.
+
+        The pure-IMU distance worker uses it for an independent travel bound;
+        without the servo card it falls back to the module's documented values.
+        """
+        getter = getattr(self._servo, 'distance_full_scale', None)
+        return getter() if getter is not None else None
 
     def is_moving(self) -> bool:
         """Whether a move thread or reserved destination turn owns the chassis.
@@ -470,40 +455,15 @@ class LocoPlugin:
         return bool((thread is not None and thread.is_alive())
                     or self._rotate_state["state"] == "running" or self._body_action)
 
-    @contextmanager
-    def reserve_walking_mode(self):
-        """Exclude moves, rotations, body actions and servo resume atomically."""
-        with self._rotate_lock:
-            if self.is_moving():
-                raise RuntimeError("底盘已有动作，请停止移动或等待动作结束后再切换模式。")
-            self._body_action = "walking_mode"
-        try:
-            yield
-        finally:
-            with self._rotate_lock:
-                self._body_action = None
-
-    def publish_velocity(self, x: float, y: float, z: float, *,
-                         workmode: int | None = None,
-                         cancel_event: threading.Event | None = None) -> None:
+    def publish_velocity(self, x: float, y: float, z: float) -> None:
         """One normalised velocity command, through this plugin's rate limiter.
 
         `loco_servo` routes through here rather than holding `high_ctrl` itself
         so that both cards share one lock and one >=2 ms spacing. Two writers
         with separate limiters can interleave inside a single publish, and the
         SDK has no way to tell us that happened.
-
-        Pass a freshly checked workmode to keep validation and command
-        selection on the same observation. Zero refreshes read live feedback.
         """
-        # Match the App's whole-body command, including zero velocity. Read
-        # actual mode so a stop cannot re-enter walking after an external stop.
-        try:
-            mode = self._high_ctrl.get_mode() if workmode is None else workmode
-        except Exception:
-            mode = None
-        command = _get_control_cmd("RUN") if mode == 3 else _get_default_cmd()
-        self._publish_cmd(x, y, z, command, 0, cancel_event=cancel_event)
+        self._publish_cmd(x, y, z, _get_default_cmd(), 0)
 
     def _preempt_servo(self, reason: str) -> bool:
         """An explicit action outranks a streaming policy.
@@ -529,17 +489,13 @@ class LocoPlugin:
             self._servo.set_explicit_velocity_owner(owned)
 
     def get_tools(self) -> list:
-        tools = [
+        return [
             self._loco_tool(),
             self._loco_relative_move_tool(),
             self._stand_up_lie_prone_tool(),
             self._semantic_action_tool(),
             self._action_recording_tool(),
         ]
-        if self._walking_mode is not None:
-            for tool in tools[:2]:
-                self._walking_mode.add_to_tool(tool)
-        return tools
 
     def _loco_tool(self) -> dict:
         return {
@@ -552,11 +508,15 @@ class LocoPlugin:
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["move", "stop_move"],
+                        "enum": ["move", "stop_move", "walking_mode"],
+                    },
+                    "walking_model": {
+                        "type": "string", "enum": list(_WALKING_MODELS),
+                        "description": "lower_body=仅腿部行走（workmode 2）；whole_body=全身行走（workmode 3）",
                     },
                     "vx": {
                         "type": "number",
-                        "description": "Forward input [-1, 1] (>0 forward, not metres or m/s); whole-body positive inputs below 0.9 use 0.9 to start walking",
+                        "description": "Forward velocity [-1, 1] (>0 forward)",
                         "minimum": -1, "maximum": 1,
                     },
                     "vy": {
@@ -579,7 +539,11 @@ class LocoPlugin:
                 "x-action-params": {
                     "move": {
                         "params": ["vx", "vy", "vyaw", "duration"],
-                        "description": "Move with specified velocities in lower-body or whole-body walking mode.",
+                        "description": "Move with specified velocities in either walking mode. Whole-body walking needs vx >= 0.9 to start stepping.",
+                    },
+                    "walking_mode": {
+                        "params": ["walking_model"],
+                        "description": "切换仅腿部/全身行走。只在两种行走模式之间切换；先停止移动，确认机器人平稳站立且周围无人无障碍。",
                     },
                     "stop_move": {
                         "params": [],
@@ -593,7 +557,7 @@ class LocoPlugin:
     def _loco_relative_move_tool(self) -> dict:
         return {
             "name": "loco_relative_move", "type": "actuator", "multiInstance": False,
-            "description": "Bumi 目标运动：按 x/y 目标点前进+转弯走过去，或按 IMU 航向原地旋转指定角度。目标移动前须保持机器人静止以标定；位置估计存在打滑与漂移，实际精度未经验证。旋转容差 ±2°。须已处于仅腿部或全身行走模式，地面平坦防滑，运动区域无人无障碍。",
+            "description": "Bumi 目标运动：按 x/y 目标点前进+转弯走过去，或按 IMU 航向原地旋转指定角度。目标移动前须保持机器人静止以标定；位置估计存在打滑与漂移，实际精度未经验证。旋转容差 ±2°。须已处于行走模式，地面平坦防滑，运动区域无人无障碍。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -622,13 +586,7 @@ class LocoPlugin:
                 "properties": {
                     "slip_forward": {"type": "number", "default": 1.7, "minimum": 1.0,
                                      "maximum": 10.0,
-                                     "description": "仅腿部 target 走段的打滑系数（默认 1.7）。"},
-                    "whole_body_slip_forward": {"type": "number", "default": 1.15,
-                                     "minimum": 1.0, "maximum": 10.0,
-                                     "description": "全身 target 走段独立的打滑系数；改后对后续全身移动生效。"},
-                    "whole_body_stop_advance_m": {"type": "number", "default": 0.33,
-                                     "minimum": 0.0, "maximum": 0.5,
-                                     "description": "全身 target 提前刹停距离（米），与仅腿部参数独立。"},
+                                     "description": "target 走段的实测打滑系数（默认 1.7）。改后对之后所有 target 移动生效。"},
                 },
             },
             "topic_out": [],
@@ -769,24 +727,8 @@ class LocoPlugin:
 
         tool_name = args.pop('_tool_name', '')
 
-        if action == "walking_mode" and tool_name in ("loco", "loco_relative_move"):
-            if self._walking_mode is None:
-                return {"state": "error", "code": "walking_mode_disabled",
-                        "command_sent": False, "error": "行走模式切换未启用。"}
-            # Return the final mode result to this call. An ACP callback from a
-            # manual canvas call also wakes the decision core on deployed cores.
-            result = self._walking_mode.dispatch(
-                action, {"walking_model": args.get("walking_model")})
-            return {"action": action, **result}
-
         handler = None
         if tool_name == "loco" and action == "move":
-            # Validate before the common preemption path below.  An invalid
-            # request must not pause loco_servo or otherwise disturb a move
-            # that is already running.
-            validation_error = self._validate_loco_move_args(args)
-            if validation_error is not None:
-                return validation_error
             handler = lambda: self._do_move(args)
         elif tool_name == "loco_relative_move" and action == "rotate":
             return self._do_rotate(args)
@@ -798,6 +740,8 @@ class LocoPlugin:
             handler = self._stop_move
         elif tool_name == "loco" and action == "stop_move":
             handler = self._stop_move
+        elif tool_name == "loco" and action == "walking_mode":
+            handler = lambda: self._do_walking_mode(args)
         elif tool_name == "stand_up_lie_prone" and action in _POSTURE_ACTIONS:
             handler = lambda: self._do_posture_action(action, args)
         elif tool_name == "semantic_action" and action in _PRESET_ACTIONS:
@@ -811,7 +755,8 @@ class LocoPlugin:
         # policy's next one race, and which one the robot ends up obeying
         # depends on timing nobody controls. Every action reachable from here
         # moves the body, so every one of them preempts.
-        body_action = tool_name in ("stand_up_lie_prone", "semantic_action", "action_recording")
+        body_action = (tool_name in ("stand_up_lie_prone", "semantic_action", "action_recording")
+                       or action == "walking_mode")
         if body_action:
             with self._rotate_lock:
                 if self._body_action:
@@ -865,28 +810,15 @@ class LocoPlugin:
             return self._do_move_impl(args)
 
     def _do_move_impl(self, args: dict) -> dict:
-        # Keep the worker-side entry safe for direct callers too; this check
-        # must precede mode feedback and all move-thread/SDK side effects.
-        validation_error = self._validate_loco_move_args(args)
-        if validation_error is not None:
-            return validation_error
-
-        mode_error = self._rotate_mode_error()
+        mode = int(self._high_ctrl.get_mode())
+        mode_error = self._rotate_mode_error(mode)
         if mode_error is not None:
             return mode_error
-        workmode = self._walking_workmode
 
         vx = float(args.get("vx", 0))
         vy = float(args.get("vy", 0))
         vyaw = float(args.get("vyaw", 0))
         duration = float(args.get("duration", 0))
-
-        # Match the measured whole-body forward startup input used by target
-        # moves. Zero, reverse, lateral and yaw commands keep their old values.
-        if workmode == 3:
-            from imu_distance_control import WHOLE_BODY_FORWARD_INPUT
-            if 0 < vx < WHOLE_BODY_FORWARD_INPUT:
-                vx = WHOLE_BODY_FORWARD_INPUT
 
         # Stop any existing move thread
         self._move_stop_event.set()
@@ -895,33 +827,27 @@ class LocoPlugin:
 
         self._move_stop_event.clear()
         default_cmd = _get_default_cmd()
+        move_cmd = _velocity_cmd(mode)
+
+        def _publish_move():
+            # A gait change mid-move ends it: RUN frames into lower-body
+            # walking would switch the robot back.
+            if int(self._high_ctrl.get_mode()) != mode:
+                return False
+            self._publish_cmd(vx, vy, vyaw, move_cmd, 0)
+            return True
+
         # The servo keeps refreshing zero until this point.  From here until
         # this move's final zero, this loop is the sole velocity publisher.
         self._set_servo_velocity_owner(True)
-
-        def _publish_move():
-            if not (vx or vy or vyaw):
-                self._publish_cmd(0, 0, 0, default_cmd, 0)
-                return True
-            try:
-                mode = int(self._high_ctrl.get_mode())
-            except Exception:
-                return False
-            # The command, including startup compensation, belongs to one gait.
-            if mode != workmode:
-                return False
-            self.publish_velocity(vx, vy, vyaw, workmode=mode,
-                                  cancel_event=self._move_stop_event)
-            return True
 
         if duration > 0:
             # Timed move
             def _move_timed():
                 try:
                     end_time = time.monotonic() + duration
-                    while not self._move_stop_event.is_set() and time.monotonic() < end_time:
-                        if not _publish_move():
-                            break
+                    while (not self._move_stop_event.is_set() and time.monotonic() < end_time
+                           and _publish_move()):
                         time.sleep(0.02)  # 50 Hz
                 finally:
                     # Stop before returning zero refresh to the paused servo,
@@ -939,9 +865,8 @@ class LocoPlugin:
             def _move_continuous():
                 try:
                     watchdog_end = time.monotonic() + 5.0
-                    while not self._move_stop_event.is_set() and time.monotonic() < watchdog_end:
-                        if not _publish_move():
-                            break
+                    while (not self._move_stop_event.is_set() and time.monotonic() < watchdog_end
+                           and _publish_move()):
                         time.sleep(0.02)
                 finally:
                     try:
@@ -953,46 +878,14 @@ class LocoPlugin:
             self._move_thread.start()
             return {"state": "moving", "vx": vx, "vy": vy, "vyaw": vyaw, "duration": "continuous (5s watchdog)"}
 
-    @staticmethod
-    def _validate_loco_move_args(args: dict) -> dict | None:
-        """Reject malformed velocity/duration inputs before touching hardware."""
-        for field in ("vx", "vy", "vyaw"):
-            if field not in args:
-                continue
-            raw = args[field]
-            try:
-                value = float(raw)
-            except (TypeError, ValueError, OverflowError):
-                return {"state": "error",
-                        "error": f"{field} must be a finite number in [-1, 1]"}
-            if (isinstance(raw, bool) or not math.isfinite(value)
-                    or not -1.0 <= value <= 1.0):
-                return {"state": "error",
-                        "error": f"{field} must be a finite number in [-1, 1]"}
-
-        if "duration" in args:
-            raw = args["duration"]
-            try:
-                value = float(raw)
-            except (TypeError, ValueError, OverflowError):
-                return {"state": "error",
-                        "error": "duration must be a finite number >= 0"}
-            if isinstance(raw, bool) or not math.isfinite(value) or value < 0:
-                return {"state": "error",
-                        "error": "duration must be a finite number >= 0"}
-        return None
-
     def _stop_move(self) -> dict:
-        walking_mode = getattr(self, "_walking_mode", None)
-        guard = walking_mode.cancel_and_brake() if walking_mode is not None else nullcontext()
-        with guard:
-            self._rotate_stop_event.set()
-            self._move_stop_event.set()
-            if self._move_thread and self._move_thread.is_alive():
-                self._move_thread.join(timeout=1)
-            if self._high_ctrl is not None:
-                self._publish_cmd(0, 0, 0, _get_default_cmd(), 0)
-            self._set_servo_velocity_owner(False)
+        self._rotate_stop_event.set()
+        self._move_stop_event.set()
+        if self._move_thread and self._move_thread.is_alive():
+            self._move_thread.join(timeout=1)
+        if self._high_ctrl is not None:
+            self._publish_cmd(0, 0, 0, _get_default_cmd(), 0)
+        self._set_servo_velocity_owner(False)
         return {"state": "stopped"}
 
     def _do_rotate(self, args: dict) -> dict:
@@ -1121,20 +1014,25 @@ class LocoPlugin:
             return angle_deg, None
         return angle_deg, self._rotate_mode_error()
 
-    def _rotate_mode_error(self) -> dict | None:
-        """Shared mode check for velocity moves, target moves and rotations."""
+    def _rotate_mode_error(self, workmode: int | None = None) -> dict | None:
+        """Refuse motion outside the walking modes, or outside `workmode`.
+
+        A running move passes the mode it started in: its commands and
+        calibration belong to that gait, so a switch mid-move is an error.
+        """
         mode = int(self._high_ctrl.get_mode())
-        self._walking_workmode = mode
         if mode == 26:
             return {"state": "error", "error": "Robot in protection mode, cannot move"}
-        if mode not in (2, 3):
+        if workmode is not None and mode in _WALKING_WORKMODES and mode != workmode:
+            return {"state": "error", "error": (
+                f"walking mode changed from {workmode} to {mode} during the move")}
+        if mode not in _WALKING_WORKMODES:
             return {
                 "state": "error",
                 "error": (
-                    "movement requires workmode=2 (walking) or 3 (whole_body_walking). "
-                    "Current mode is "
-                    f"{mode} ({_WORKMODE_NAMES.get(mode, 'unknown')}). "
-                    "Select lower_body or whole_body using action=walking_mode."
+                    f"movement requires workmode=2 (walking) or 3 (whole_body_walking); "
+                    f"current mode is {mode} ({_WORKMODE_NAMES.get(mode, 'unknown')}). "
+                    "Stand the robot up with stand_up_lie_prone first."
                 ),
             }
         return None
@@ -1146,23 +1044,18 @@ class LocoPlugin:
         """The 21 SDK joint positions used by the leg-odometry distance estimate."""
         return self._high_ctrl.get_joint_state()
 
-    def _distance_publish(self, vx, vyaw=0, *, vy=0):
-        if vx or vy or vyaw:
-            self.publish_velocity(vx, vy, vyaw, workmode=self._walking_workmode,
-                                  cancel_event=self._rotate_stop_event)
-        else:
-            self._publish_cmd(0, 0, 0, _get_default_cmd(), 0)
+    def _distance_publish(self, vx, vyaw=0, *, vy=0, workmode=None):
+        moving = bool(vx or vy or vyaw)
+        self._publish_cmd(vx, vy, vyaw,
+                          _velocity_cmd(workmode) if moving else _get_default_cmd(), 0,
+                          cancel_event=self._rotate_stop_event if moving else None)
 
-    _DISTANCE_CONFIG_BOUNDS = {
-        'slip_forward': (1.0, 10.0),
-        'whole_body_slip_forward': (1.0, 10.0),
-        'whole_body_stop_advance_m': (0.0, 0.5),
-    }
+    _SLIP_CONFIG_FIELDS = {'slip_forward': 'forward'}
 
     def _apply_distance_config(self, args: dict) -> dict:
-        """Validate both gait profiles before changing parameters for later moves."""
+        """Card config: change the per-direction slip factors for later moves."""
         changes = {}
-        for field, (minimum, maximum) in self._DISTANCE_CONFIG_BOUNDS.items():
+        for field, direction in self._SLIP_CONFIG_FIELDS.items():
             if field not in args:
                 continue
             raw = args[field]
@@ -1170,18 +1063,12 @@ class LocoPlugin:
                 value = float(raw)
             except (TypeError, ValueError):
                 value = float('nan')
-            if isinstance(raw, bool) or not math.isfinite(value) or not minimum <= value <= maximum:
+            if isinstance(raw, bool) or not math.isfinite(value) or not 1.0 <= value <= 10.0:
                 return {"state": "error",
-                        "error": f"{field} must be a finite number from {minimum:g} to {maximum:g}"}
-            changes[field] = value
-        for field, value in changes.items():
-            if field == 'slip_forward':
-                self._slip_scales['forward'] = value
-            else:
-                setattr(self, f"_{field}", value)
-        return {"state": "configured", "slip_scales": dict(self._slip_scales),
-                "whole_body_slip_forward": self._whole_body_slip_forward,
-                "whole_body_stop_advance_m": self._whole_body_stop_advance_m}
+                        "error": f"{field} must be a finite number from 1.0 to 10.0"}
+            changes[direction] = value
+        self._slip_scales.update(changes)
+        return {"state": "configured", "slip_scales": dict(self._slip_scales)}
 
     def _target_preflight(self, args):
         raw_x, raw_y = args.get('x_m'), args.get('y_m')
@@ -1203,14 +1090,23 @@ class LocoPlugin:
         if problem is not None:
             return None, problem
         from imu_distance_control import decode_imu
-        if (self._walking_workmode == 3
-                and math.hypot(x, y) <= self._whole_body_stop_advance_m):
-            return None, {"state": "error", "error": (
-                f"Whole-body targets must exceed {self._whole_body_stop_advance_m:g} m; "
-                "shorter target moves are not calibrated.")}
-        self._distance_full_scale()
         decode_imu(self._read_distance_imu())
         return math.hypot(x, y), None
+
+    def _target_gait(self, workmode):
+        """The target-walk profile for `workmode`, with this card's settings.
+
+        `slip_forward` and the servo's `full_scale_vx_mps` were measured on
+        lower-body walking; whole-body walking keeps its own table values.
+        """
+        from imu_distance_control import TARGET_GAITS
+        gait = dict(TARGET_GAITS[workmode])
+        if workmode == 2:
+            gait['slip'] = self._slip_scales['forward']
+            full_scale = self._distance_full_scale()
+            if full_scale is not None:
+                gait['full_scale'] = full_scale['forward']
+        return gait
 
     def _do_target_impl(self, args):
         from imu_distance_control import run_target
@@ -1221,11 +1117,7 @@ class LocoPlugin:
                 return {"state": "error", "error": "previous move has not stopped"}
         self._set_servo_velocity_owner(True)
         result = run_target(self, float(args['x_m']), float(args['y_m']),
-                            full_scale=self._distance_full_scale(),
-                            slip_scale=(self._whole_body_slip_forward if self._walking_workmode == 3
-                                        else self._slip_scales['forward']),
-                            whole_body=self._walking_workmode == 3,
-                            stop_advance_m=self._whole_body_stop_advance_m)
+                            self._target_gait(int(self._high_ctrl.get_mode())))
         result['estimated_quality'] = 'experimental_unvalidated'
         return result
 
@@ -1252,7 +1144,6 @@ class LocoPlugin:
                     "start_yaw_deg": yaw, "end_yaw_deg": yaw, "turned_deg": 0.0,
                     "final_error_deg": 0.0, "elapsed_s": 0.0,
                     "tolerance_deg": _ROTATE_TOL_DEG}
-        workmode = self._walking_workmode
 
         # (Mode checks live in _rotate_preflight, shared with the sync
         # dispatch path so refusals return before any action_id exists.)
@@ -1269,6 +1160,8 @@ class LocoPlugin:
         # otherwise that finalizer can re-enable servo zero refresh mid-turn.
         self._set_servo_velocity_owner(True)
         default_cmd = _get_default_cmd()
+        workmode = int(self._high_ctrl.get_mode())
+        move_cmd = _velocity_cmd(workmode)
         start_yaw, _ = self._read_rotate_imu()
         start_time = time.monotonic()
         # Timeout budget covers the whole request, every segment included.
@@ -1324,11 +1217,9 @@ class LocoPlugin:
                 if self._rotate_stop_event.is_set():
                     result_state = "stopped"
                     break
-                mode_error = self._rotate_mode_error()
+                mode_error = self._rotate_mode_error(workmode)
                 if mode_error is not None:
                     return mode_error
-                if self._walking_workmode != workmode:
-                    return {"state": "error", "error": "walking mode changed during rotation"}
                 cur_yaw, wz = self._read_rotate_imu()
                 turned_deg += _wrap180(cur_yaw - prev_yaw)
                 prev_yaw = cur_yaw
@@ -1374,10 +1265,10 @@ class LocoPlugin:
                     # the stick-slip end-phase jitter seen on hardware.
                     # _fine_vyaw caps at full speed above the exit angle and
                     # signs with err; _ROTATE_VYAW_SIGN is the axis calibration.
-                    self.publish_velocity(0.0, 0.0,
-                                          _ROTATE_VYAW_SIGN * _fine_vyaw(err),
-                                          workmode=workmode,
-                                          cancel_event=self._rotate_stop_event)
+                    self._publish_cmd(0.0, 0.0,
+                                      _ROTATE_VYAW_SIGN * _fine_vyaw(err),
+                                      move_cmd, 0,
+                                      cancel_event=self._rotate_stop_event)
                 else:
                     if stage == "cruise":
                         stage = "brake"
@@ -1410,9 +1301,8 @@ class LocoPlugin:
                         if ((not pulse_motion_started or now < pulse_end)
                                 and abs(err) > _ROTATE_TOL_DEG
                                 and err * err_at_pulse > 0):
-                            self.publish_velocity(0.0, 0.0, pulse_cmd,
-                                                  workmode=workmode,
-                                                  cancel_event=self._rotate_stop_event)
+                            self._publish_cmd(0.0, 0.0, pulse_cmd, move_cmd, 0,
+                                              cancel_event=self._rotate_stop_event)
                         else:
                             # Reaching the band brakes early, but never skips
                             # observation when a subsequent sample drifts out.
@@ -1479,9 +1369,8 @@ class LocoPlugin:
                                 pulse_cmd = (_ROTATE_VYAW_SIGN * math.copysign(
                                     amplitude, err_at_pulse))
                                 pulse_phase = "pulse"
-                                self.publish_velocity(0.0, 0.0, pulse_cmd,
-                                                      workmode=workmode,
-                                                      cancel_event=self._rotate_stop_event)
+                                self._publish_cmd(0.0, 0.0, pulse_cmd, move_cmd, 0,
+                                                  cancel_event=self._rotate_stop_event)
                 time.sleep(0.02)  # 50 Hz
         finally:
             # Every exit path — including exceptions — brakes to zero velocity.
@@ -1600,6 +1489,34 @@ class LocoPlugin:
             action, command_name, expected_modes, steps, safety,
             index=recording_id or 0, recording_id=recording_id)
 
+    def _do_walking_mode(self, args: dict) -> dict:
+        model = args.get("walking_model")
+        if model not in _WALKING_MODELS:
+            return {"state": "error", "command_sent": False,
+                    "error": f"walking_model must be one of {list(_WALKING_MODELS)}"}
+        command_name, target = _WALKING_MODELS[model]
+        self._stop_move()
+        mode = int(self._high_ctrl.get_mode())
+        if mode == 26:
+            return self._protection_error("walking_mode", [], mode)
+        result = {"requested_walking_model": model, "workmode": mode,
+                  "workmode_name": _WORKMODE_NAMES.get(mode, "unknown")}
+        if mode == target:
+            return {"state": "completed", "command_sent": False, **result}
+        if mode not in _WALKING_WORKMODES:
+            return {"state": "error", "command_sent": False, **result,
+                    "error": "walking_mode only switches between the two walking modes; "
+                             "stand the robot up first."}
+        observed = self._send_edge_and_wait(
+            _get_control_cmd(command_name), {target, 26}, timeout_s=3.0)
+        if observed == 26:
+            return self._protection_error("walking_mode", [], observed, command_sent=True)
+        return {"state": "completed" if observed == target else "error", "command_sent": True,
+                **result, "workmode": observed,
+                "workmode_name": _WORKMODE_NAMES.get(observed, "unknown"),
+                **({} if observed == target else {
+                    "error": f"{command_name} was sent but workmode {target} was not observed within 3 s"})}
+
     def _do_semantic_reset(self, safety: str) -> dict:
         self._move_stop_event.set()
         if self._move_thread and self._move_thread.is_alive():
@@ -1711,7 +1628,7 @@ class LocoPlugin:
         if mode == 26:
             return self._protection_error(requested_action, steps, mode)
 
-        stable_modes = {0, 1, 2, 30}
+        stable_modes = {0, 1, 2, 3, 30}
         if mode not in stable_modes:
             mode = self._wait_for_workmode(stable_modes, timeout_s=15.0)
             steps.append({
@@ -1745,7 +1662,7 @@ class LocoPlugin:
                 return self._preparation_error(requested_action, steps, mode, "The robot did not enter the ready mode required for standing up.")
             return {"state": "completed", "steps": steps, "workmode": mode}
 
-        if mode == 1:
+        if mode in (1, 3):
             mode = self._run_preparation_step("enter_walking", "WALK", {2}, steps)
         if mode == 26:
             return self._protection_error(requested_action, steps, mode)
@@ -2898,6 +2815,15 @@ class CameraPlugin:
 # These cards intentionally live in device.py with the base device plugins so
 # the Bumi bundle has a single implementation module.
 
+
+_WORKMODE_NAMES = {
+    0: "enabled", 1: "ready", 2: "walking", 3: "whole_body_walking", 5: "dance",
+    8: "greet", 9: "shake", 10: "cheer", 11: "start_teach",
+    12: "end_teach", 14: "save_teach_1", 23: "play_teach",
+    26: "protection", 27: "fall_to_stand", 28: "stand_to_fall",
+    29: "save_teach_2", 30: "disabled", 31: "dance1", 32: "dance2",
+    33: "tear",
+}
 
 _MOTOR_ERROR_NAMES = {
     0x02: "overcurrent",

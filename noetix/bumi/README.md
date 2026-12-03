@@ -367,7 +367,8 @@ m/s 与 rad/s）驱动底盘。给 actucore 的 `navi` 这类策略用 —— �
 反过来，`loco` 有动作在飞时这张卡片拒绝启动。人和 LLM 的显式指令优先于正在跑的
 策略，这个方向不能反。
 
-姿态门槛与所选步态一致（仅腿部为模式 2、全身为模式 3），**按每条指令检查**而不是在 `start` 时：
+姿态门槛是 `workmode == 2`（walking），**按每条指令检查**而不是在 `start` 时
+（速度标定只在仅腿部行走上做过，全身行走 `workmode 3` 下同样拒绝）：
 启动是接线事件，机器人那一刻常常是趴着的，拒绝启动会连累整张画布。
 
 `dry_run` / `rotate_only` / `require_standing` 三个开关在卡片上就能改（`configSchema`），
@@ -406,72 +407,6 @@ navi 流水线时仍保留 `dry_run: true`，用于核对视觉控制方向。�
 
 `footprint` 的出错方向是单边的（以为自己更宽只是多减速，以为更窄就是把肩膀送进
 门框），所以默认值刻意偏宽；死区不是，所以它宁可声明成估计值也不写零。
-
-## 运动卡片中的行走模式切换
-
-在 `loco` 或 `loco_relative_move` 的 `ACTION` 中选择 `walking_mode`，
-再选择 `walking_model` 的 `lower_body`（仅腿部）或 `whole_body`（全身）。
-
-```json
-{"name":"loco","arguments":{"action":"walking_mode","walking_model":"whole_body"}}
-```
-
-`loco.move` 和 `loco_relative_move` 的移动、旋转均支持两种模式。
-非零运动指令按实际反馈模式选择：全身模式 3 使用 SDK `RUN`，仅腿部模式保留 `DEFAULT`。
-动作结束归零、目标移动刹停及显式 `stop_move` 保留直接发送 `DEFAULT` 零速的路径。
-`loco.move` 的 `vx` 是归一化输入，`duration` 是秒，均不是目标距离。
-`vx`、`vy`、`vyaw` 须为 `[-1, 1]` 内的有限数，`duration` 须为不小于 0 的有限数；
-越界、布尔值或非法输入直接报错，不抢占现有运动，也不发送运动指令。`duration=0` 保留连续模式。
-全身模式下 `0 < vx < 0.9` 按 `0.9` 下发，结果中的 `vx` 为实际输入；`vx=0` 仍为零，
-仅腿部、倒退、横移与转向输入不变。此补偿用于起步，不保证两种模式速度相同。
-相对移动需要同时填写 `x_m`、`y_m`，直行时 `y_m` 填 0。
-目标移动的前进输入按模式区分：仅腿部使用 `0.6/0.5`，全身使用 `0.9`，停止仍为 `0`。
-目标移动在初始化时直接读取 `plugins.loco_servo.full_scale_vx_mps` 及
-`plugins.loco_servo.whole_body_calibration.full_scale_vx_mps`，不依赖 servo 是否启用；
-禁用 servo 时仍须保留全身速度配置，缺失或无效时在接受动作前报错。
-默认全身满舵系数为 `0.50 m/s`，输入 `0.9` 按约 `0.45 m/s` 核对行程。
-仅腿部 `slip_forward` 与全身 `whole_body_slip_forward` 独立配置；全身的
-`whole_body_stop_advance_m` 默认提前 `0.33 m` 刹停，目标须大于此提前量。
-全身默认打滑系数为 `1.15`，按较低的支撑脚与实际采样间隔估计位移；仅腿部保留原算法及 `1.7`。
-这些参数只影响后续对应模式的目标移动，距离精度仍需实测确认。
-切换前须平稳站立并停止移动，已有底盘动作或非行走状态会拒绝切换。
-原地旋转中途检测到步态变化会结束动作并归零，不会沿用原步态的转向输入。
-切换只发送一次，经服务端与 SDK 反馈确认后同步返回最终结果。
-两张卡片的 `stop_move` 均可取消本次切换，后续请求可直接通过任一卡片发起。
-
-`plugins.loco.enabled` 和 `plugins.walking_mode.enabled` 默认均为 `true`。
-`plugins.walking_mode.app_host` 默认直连 SDK 运动板 `192.168.55.102`，跳过 UDP 发现。
-手机 App 交替控制时，发现广播可能暂停；保留直连地址可避免等待这段广播。
-机器人运动板地址不同时应修改此项；省略时沿用 `discovery_source_ip`。
-显式留空才按 `discovery_source_ip` 监听 UDP 9090，端口无法共享或收不到广播时需指定 `app_host`。
-发现、查询和确认超时分别由 `discovery_timeout_s`、`query_timeout_s`、
-`verify_timeout_s` 控制，默认 3、1、4 秒。整次网络等待最多 20 秒，
-调用方超时应长于此值，Agent Core 的 actuator 默认调用超时为 60 秒。
-命令写入单独限制为 100 毫秒，停止请求等待当前写入结束后刹停。
-超时、保护或断连会返回错误，发送中断时保留 `command_may_have_been_sent`。
-该功能依赖机器人模式服务的网络可达性及固件支持。
-
-`loco_servo` 也提供同一 `walking_mode` 动作，并同步选择速度标定。保持工程运行，在 servo
-执行 `pause`，待机器人站稳后执行 `walking_mode`，最后执行 `resume`。切换期间保留订阅与
-后台线程，不会自动恢复运动，无需 `stop_stream`、重启智能控制或更新 navi。
-建立速度订阅前会只读核对实际模式 2/3，恢复对应的已有标定，不发送模式切换命令。
-读取失败、缺少对应标定或处于其他模式时，仍由逐条指令的模式检查拒绝不匹配的运动。
-两种步态对上游固定公布共有速度范围：默认非零前进为 `0.45–0.50 m/s`，转向上限为
-`0.83 rad/s`、站立/行进转向门槛为 `0.50/0.38 rad/s`。内部仍用各自标定换算 SDK 输入；
-代价是 navi 不再使用仅腿部的较低速度或全身的较高转速。单独使用 `loco` 不受此范围影响。
-切换后 navi 的限值保持不变是正常的；如原导航任务已超时或结束，重新执行 `navigate_to` 即可。
-`stop_stream` 继续用于释放订阅，执行后单独 `resume` 不会重新建立连接。
-仅腿部保留 `plugins.loco_servo` 原有七项速度参数，全身使用独立的
-`whole_body_calibration`（七项均须填写），不自动套用仅腿部标定。
-`info.walking_model` 和 `info.calibration` 反映当前步态与实际换算参数；
-`control_interface.calibration.profiles` 列出两套标定，`limits` 是固定共有范围。
-全身流式零速仍直接生效，仅腿部保留原有停止方式；非零输入仍受各自步长限制。
-流式发送按实际模式选取指令：全身模式 3 使用 SDK `RUN`（含零速），其余模式保留 `DEFAULT`；
-显式 `stop_move` 保留原有直接刹停路径。
-外部改变机器人模式后，流式指令会被拒绝并清零，须重新选择对应步态。
-全身前进的初始样本为归一化 `1.0/0.9` 持续 1 秒、约前进 `0.50/0.45 m`；
-`0.8` 起步不稳定。全身左右满舵转向稳定段约 `1.29/1.25 rad/s`，采用较慢方向。
-横移、移动中转向门槛及其他机器人的速度需独立实测，整套参数保留 `estimate`。
 
 ## Direct action cards
 
@@ -513,8 +448,23 @@ playback, use `action_recording.stop_playback`; it is accepted only from
 play-teach mode and confirms the return to walking.
 
 `finish_and_save_recording` maps to the supported `SAVETEACH` command. The
-vendor-deprecated `ENDTEACH` command and unavailable `RUN` command remain
-unexposed.
+vendor-deprecated `ENDTEACH` command remains unexposed.
+
+### Walking mode: `loco.walking_mode`
+
+`walking_model=lower_body` sends the SDK `WALK` edge (workmode 2) and
+`whole_body` sends `RUN` (workmode 3) — the same two commands the vendor App
+sends. It switches only between the two walking modes, stops any running move
+first, and reports the workmode observed within 3 s. A preset or teaching
+action started from whole-body walking returns to workmode 2 first.
+
+`loco.move`, `loco_relative_move` and the rotation accept either walking mode.
+Velocity frames carry `RUN` in workmode 3 and `DEFAULT` in workmode 2, and a
+move or rotation ends with an error if the mode changes under it. Whole-body
+walking needs forward input `vx >= 0.9` to start stepping. Target moves use
+the per-gait calibration in `imu_distance_control.TARGET_GAITS`; the
+whole-body row was measured on one robot and brakes 0.33 m early, so its
+targets must be longer than that. `loco_servo` stays lower-body only.
 
 ## `speaker`
 

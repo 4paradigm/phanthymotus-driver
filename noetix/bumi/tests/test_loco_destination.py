@@ -155,7 +155,6 @@ class FakeHighCtrl:
         self.plant = plant
         self.mode, self.yaw, self.gain = mode, yaw0, gain_deg_per_tick
         self.cmds = []          # (x, y, z) 每次 publish_cmd 记录
-        self.actions = []
         self.wz_dps = 0.0       # realistic 内部速度状态（°/s）；ideal 恒 0
     def get_mode(self): return self.mode
     def get_joint_state(self):
@@ -175,7 +174,6 @@ class FakeHighCtrl:
             linear_acc=[0.0, 0.0, 9.8])
     def publish_cmd(self, x, y, z, action_cmd, index=0):
         self.cmds.append((x, y, z))
-        self.actions.append(action_cmd)
         if self.plant == "realistic":
             target = 0.0 if abs(z) < 0.4 else 45.0 * z      # stiction 死区
             self.wz_dps += (target - self.wz_dps) * (0.02 / 0.15)  # τ=0.15s
@@ -184,319 +182,11 @@ class FakeHighCtrl:
             self.yaw += z * self.gain          # z 即 vyaw
 
 
-def _rotate_plugin(module, monkeypatch, fake, *, velocity_config=None):
+def _rotate_plugin(module, monkeypatch, fake):
     """装配：绕开 highcontrol_py 懒加载 + 建 LocoPlugin（同上装配法）。"""
     monkeypatch.setattr(module, '_get_control_cmd', lambda name: name)
     return module.LocoPlugin(
-        {}, 'robot', types.SimpleNamespace(add_node=lambda n: None), fake,
-        velocity_config=velocity_config)
-
-
-@pytest.mark.parametrize("mode, command", [(2, "DEFAULT"), (3, "RUN")])
-def test_stream_velocity_and_zero_follow_observed_mode(monkeypatch, mode, command):
-    module, _ = _load_device(monkeypatch)
-    fake = FakeHighCtrl(mode=mode)
-    sent = []
-    fake.publish_cmd = lambda *args: sent.append(args)
-    plugin = _rotate_plugin(module, monkeypatch, fake)
-    plugin.publish_velocity(0.9, 0, 0)
-    plugin.publish_velocity(0, 0, 0)
-    assert sent == [(0.9, 0, 0, command, 0), (0, 0, 0, command, 0)]
-
-    # An external stop or mode change must not be undone by a cached RUN.
-    fake.mode = 30
-    plugin.publish_velocity(0, 0, 0)
-    assert sent[-1] == (0, 0, 0, "DEFAULT", 0)
-    # Explicit stop keeps its direct, feedback-independent brake path.
-    plugin._stop_move()
-    assert sent[-1] == (0, 0, 0, "DEFAULT", 0)
-
-
-def test_stream_zero_still_sends_when_mode_feedback_fails(monkeypatch):
-    module, _ = _load_device(monkeypatch)
-    fake = FakeHighCtrl(mode=3)
-    sent = []
-    fake.publish_cmd = lambda *args: sent.append(args)
-    plugin = _rotate_plugin(module, monkeypatch, fake)
-
-    def unavailable():
-        raise OSError("mode feedback unavailable")
-
-    fake.get_mode = unavailable
-    plugin.publish_velocity(0, 0, 0)
-    assert sent == [(0, 0, 0, "DEFAULT", 0)]
-
-
-@pytest.mark.parametrize("mode, command", [(2, "DEFAULT"), (3, "RUN")])
-@pytest.mark.parametrize("duration", [0.04, 0])
-def test_move_action_command_and_final_brake(monkeypatch, mode, command, duration):
-    module, _ = _load_device(monkeypatch)
-    fake = FakeHighCtrl(mode=mode)
-    plugin = _rotate_plugin(module, monkeypatch, fake)
-    published = threading.Event()
-    publish = fake.publish_cmd
-
-    def record(*args):
-        publish(*args)
-        if any(args[:3]):
-            published.set()
-
-    fake.publish_cmd = record
-    try:
-        result = plugin.dispatch('move', {'_tool_name': 'loco', 'vx': 0.9,
-                                          'duration': duration})
-        assert result['state'] == 'moving'
-        assert published.wait(2)
-        if duration == 0:
-            assert plugin.dispatch('stop_move', {'_tool_name': 'loco'}) == {'state': 'stopped'}
-        plugin._move_thread.join(2)
-        assert not plugin._move_thread.is_alive()
-    finally:
-        plugin._stop_move()
-
-    assert all(action == command for values, action in zip(fake.cmds, fake.actions) if any(values))
-    assert all(action == 'DEFAULT' for values, action in zip(fake.cmds, fake.actions) if not any(values))
-    assert fake.cmds[-1] == (0, 0, 0)
-
-
-@pytest.mark.parametrize("mode, command", [(2, "DEFAULT"), (3, "RUN")])
-@pytest.mark.parametrize("route", ["shared", "standalone"])
-@pytest.mark.parametrize("path", ["message", "repeat"])
-def test_servo_checks_and_sends_one_mode_snapshot(monkeypatch, mode, command, route, path):
-    module, _ = _load_device(monkeypatch)
-    from common.control import ControlSink
-    from loco_servo import DEFAULTS, LocoServoPlugin
-
-    fake = FakeHighCtrl(mode=mode)
-    monkeypatch.setitem(sys.modules, "highcontrol_py", types.SimpleNamespace(
-        ControlCmd=types.SimpleNamespace(DEFAULT="DEFAULT", RUN="RUN")))
-    loco = _rotate_plugin(module, monkeypatch, fake) if route == "shared" else None
-    servo = LocoServoPlugin({"dry_run": False, "whole_body_calibration": {
-        **DEFAULTS, "full_scale_vx_mps": 0.5, "min_vx_mps": 0.45}},
-        "test", None, fake, loco_plugin=loco)
-    servo._select_walking_model("whole_body" if mode == 3 else "lower_body")
-    servo._apply([0.45, 0, 0, 0, 0, 0])
-    fake.cmds.clear()
-    fake.actions.clear()
-    reads = []
-
-    def changing_mode():
-        observed = mode if not reads else 5 - mode
-        reads.append(observed)
-        return observed
-
-    fake.get_mode = changing_mode
-    sink = ControlSink(servo._descriptor, servo._apply)
-    frame = {"schema": "motus.control/1", "seq": 1, "stamp_ms": int(time.time() * 1000),
-             "ttl_ms": 200, "source": "test", "priority": 50, "mode": "twist",
-             "dof": 6, "values": [0.45, 0, 0, 0, 0, 0]}
-
-    def send():
-        if path == "message":
-            return servo._submit(sink, frame)
-        servo._repeat_stop.clear()
-        monkeypatch.setattr(servo._repeat_stop, "wait", lambda _period: servo._repeat_stop.set())
-        servo._repeat_loop()
-
-    send()
-    assert reads == [mode], "validation and SDK command selection must share one read"
-    assert fake.actions == [command] and fake.cmds[0][0] > 0
-    fake.cmds.clear()
-    fake.actions.clear()
-    frame["seq"] += 1
-    outcome = send()
-    assert fake.cmds and all(values == (0, 0, 0) for values in fake.cmds)
-    assert servo._target == (0, 0, 0)
-    assert servo._last_command["verdict"] == "REJECTED"
-    if path == "message":
-        assert not outcome.applied and sink.counters.get("applied") == 1
-
-
-@pytest.mark.parametrize("duration", [0.5, 0])
-@pytest.mark.parametrize("mode, command, vx", [(3, "RUN", 0.9), (2, "DEFAULT", 0.1)])
-@pytest.mark.parametrize("transition", ["other_gait", "unreadable"])
-def test_move_stops_instead_of_carrying_input_into_a_new_gait(
-        monkeypatch, duration, mode, command, vx, transition):
-    module, _ = _load_device(monkeypatch)
-    fake = FakeHighCtrl(mode=mode)
-    plugin = _rotate_plugin(module, monkeypatch, fake)
-    publish = fake.publish_cmd
-    moving = []
-
-    def record(*args):
-        publish(*args)
-        if any(args[:3]):
-            moving.append(args)
-            if len(moving) > 1:
-                plugin._move_stop_event.set()  # bound the failing implementation
-            elif transition == "other_gait":
-                fake.mode = 5 - mode
-            else:
-                def unavailable():
-                    raise OSError("mode feedback unavailable")
-                fake.get_mode = unavailable
-
-    fake.publish_cmd = record
-    try:
-        result = plugin.dispatch("move", {"_tool_name": "loco", "vx": 0.1,
-                                          "duration": duration})
-        assert result["vx"] == vx
-        plugin._move_thread.join(2)
-        assert not plugin._move_thread.is_alive()
-        assert moving == [(vx, 0, 0, command, 0)]
-        assert fake.cmds[-1] == (0, 0, 0) and fake.actions[-1] == "DEFAULT"
-    finally:
-        plugin._stop_move()
-
-
-class _ServoProbe:
-    def __init__(self):
-        self.pause_calls = []
-        self.owner_changes = []
-
-    def pause_for_explicit_command(self, reason):
-        self.pause_calls.append(reason)
-        return True
-
-    def set_explicit_velocity_owner(self, owned):
-        self.owner_changes.append(owned)
-
-
-@pytest.mark.parametrize("field, value", [
-    ("vx", -1.01), ("vy", 1.01), ("vyaw", float("nan")),
-    ("vx", float("inf")), ("vy", True), ("vyaw", None),
-    ("duration", -0.01), ("duration", float("inf")),
-    ("duration", False), ("duration", ""), ("duration", "not-a-number"),
-])
-def test_loco_move_rejects_invalid_inputs_before_servo_or_sdk(monkeypatch, field, value):
-    module, _ = _load_device(monkeypatch)
-    fake = FakeHighCtrl(mode=3)
-    plugin = _rotate_plugin(module, monkeypatch, fake)
-    servo = _ServoProbe()
-    plugin.attach_servo(servo)
-
-    def unexpected_mode_read():
-        raise AssertionError("invalid move must not read SDK mode")
-
-    fake.get_mode = unexpected_mode_read
-    result = plugin.dispatch("move", {"_tool_name": "loco", field: value})
-
-    assert result["state"] == "error"
-    assert field in result["error"]
-    assert plugin._move_thread is None
-    assert servo.pause_calls == []
-    assert servo.owner_changes == []
-    assert fake.cmds == []
-
-
-def test_loco_move_accepts_numeric_strings_without_changing_startup_compensation(monkeypatch):
-    module, _ = _load_device(monkeypatch)
-    fake = FakeHighCtrl(mode=3)
-    plugin = _rotate_plugin(module, monkeypatch, fake)
-    try:
-        result = plugin.dispatch("move", {
-            "_tool_name": "loco", "vx": "0.5", "vy": "-0.2",
-            "vyaw": "0.1", "duration": "0.04",
-        })
-        assert result == {
-            "state": "moving", "vx": 0.9, "vy": -0.2,
-            "vyaw": 0.1, "duration": 0.04,
-        }
-        plugin._move_thread.join(2)
-        assert not plugin._move_thread.is_alive()
-        assert any(cmd[:3] == (0.9, -0.2, 0.1) for cmd in fake.cmds)
-    finally:
-        plugin._stop_move()
-
-
-@pytest.mark.parametrize("mode, command", [(2, "DEFAULT"), (3, "RUN")])
-def test_target_motion_command_and_feedback_independent_brake(monkeypatch, mode, command):
-    module, _ = _load_device(monkeypatch)
-    fake = FakeHighCtrl(mode=mode)
-    plugin = _rotate_plugin(module, monkeypatch, fake)
-    plugin._distance_publish(0.9, 0.2, vy=0.1)
-
-    def unavailable():
-        raise AssertionError('target braking must not query mode feedback')
-
-    fake.get_mode = unavailable
-    plugin._rotate_stop_event.set()
-    plugin._distance_publish(0)
-    assert fake.cmds == [(0.9, 0.1, 0.2), (0, 0, 0)]
-    assert fake.actions == [command, 'DEFAULT']
-
-
-@pytest.mark.parametrize("mode, command", [(2, "DEFAULT"), (3, "RUN")])
-def test_rotate_action_command_and_final_brake(monkeypatch, mode, command):
-    module, _ = _load_device(monkeypatch)
-    fake = FakeHighCtrl(mode=mode)
-    plugin = _rotate_plugin(module, monkeypatch, fake)
-    result = plugin._do_rotate_impl({'angle_deg': 30})
-    assert result['state'] == 'done'
-    assert any(any(values) for values in fake.cmds)
-    assert all(action == command for values, action in zip(fake.cmds, fake.actions) if any(values))
-    assert all(action == 'DEFAULT' for values, action in zip(fake.cmds, fake.actions) if not any(values))
-    assert fake.cmds[-1] == (0, 0, 0)
-
-
-@pytest.mark.parametrize("duration", [0.04, 0])
-def test_move_cancelled_during_mode_selection_does_not_publish_motion(monkeypatch, duration):
-    module, _ = _load_device(monkeypatch)
-    fake = FakeHighCtrl(mode=3)
-    plugin = _rotate_plugin(module, monkeypatch, fake)
-
-    def cancel_before_publish():
-        if threading.current_thread().name == 'bumi_move':
-            plugin._move_stop_event.set()
-        return 3
-
-    fake.get_mode = cancel_before_publish
-    try:
-        plugin.dispatch('move', {'_tool_name': 'loco', 'vx': 0.9, 'duration': duration})
-        plugin._move_thread.join(2)
-        assert not plugin._move_thread.is_alive()
-        assert fake.cmds == [(0, 0, 0)]
-        assert fake.actions == ['DEFAULT']
-    finally:
-        plugin._stop_move()
-
-
-def test_target_motion_cancelled_during_mode_selection_still_brakes(monkeypatch):
-    module, _ = _load_device(monkeypatch)
-    fake = FakeHighCtrl(mode=3)
-    plugin = _rotate_plugin(module, monkeypatch, fake)
-
-    def cancel_before_publish():
-        plugin._rotate_stop_event.set()
-        return 3
-
-    fake.get_mode = cancel_before_publish
-    plugin._distance_publish(0.9)
-    plugin._distance_publish(0)
-    assert fake.cmds == [(0, 0, 0)]
-    assert fake.actions == ['DEFAULT']
-
-
-def test_zero_move_does_not_query_mode_in_worker(monkeypatch):
-    module, _ = _load_device(monkeypatch)
-    fake = FakeHighCtrl(mode=3)
-    plugin = _rotate_plugin(module, monkeypatch, fake)
-    mode_reads = []
-
-    def get_mode():
-        mode_reads.append(threading.current_thread().name)
-        return 3
-
-    fake.get_mode = get_mode
-    try:
-        plugin.dispatch('move', {'_tool_name': 'loco', 'vx': 0, 'duration': 0.04})
-        plugin._move_thread.join(2)
-        assert not plugin._move_thread.is_alive()
-        assert 'bumi_move' not in mode_reads
-        assert fake.cmds and all(values == (0, 0, 0) for values in fake.cmds)
-        assert all(action == 'DEFAULT' for action in fake.actions)
-    finally:
-        plugin._stop_move()
+        {}, 'robot', types.SimpleNamespace(add_node=lambda n: None), fake)
 
 
 def wait_rotate(plugin, timeout_s=120):
@@ -628,75 +318,6 @@ def test_target_action_schema_and_preflight(monkeypatch):
         assert 'action_id' not in result
 
 
-@pytest.mark.parametrize("servo_enabled", [False, True])
-def test_target_requires_whole_body_calibration_before_acceptance(monkeypatch, servo_enabled):
-    module, _ = _load_device(monkeypatch)
-    import imu_distance_control
-    from loco_servo import LocoServoPlugin
-
-    fake = FakeHighCtrl(mode=3)
-    plugin = _rotate_plugin(module, monkeypatch, fake)
-    if servo_enabled:
-        LocoServoPlugin({}, "test", None, fake, loco_plugin=plugin)
-    movement, preemptions, callbacks = [], [], []
-    monkeypatch.setattr(imu_distance_control, "run_target",
-                        lambda *args, **kwargs: movement.append(kwargs) or {"state": "done"})
-    monkeypatch.setattr(plugin, "_preempt_servo", lambda reason: preemptions.append(reason) or False)
-    monkeypatch.setattr(module, "_acp_notify", lambda *args: callbacks.append(args))
-
-    result = plugin.dispatch("move", {"_tool_name": "loco_relative_move", "x_m": 1, "y_m": 0})
-    if plugin._rotate_worker is not None:
-        plugin._rotate_worker.join(2)
-    assert result["state"] == "error" and "action_id" not in result
-    assert "full_scale_vx_mps" in result["error"]
-    assert not movement and not preemptions and not callbacks and not fake.cmds
-    assert plugin._rotate_worker is None and not plugin.is_moving()
-
-
-@pytest.mark.parametrize("mode, expected", [(2, 0.61), (3, 0.50)])
-@pytest.mark.parametrize("servo_enabled", [False, True])
-def test_target_calibration_is_independent_of_servo_instance(monkeypatch, mode, expected, servo_enabled):
-    module, _ = _load_device(monkeypatch)
-    import imu_distance_control
-    from loco_servo import DEFAULTS, LocoServoPlugin
-
-    config = {"full_scale_vx_mps": 0.61, "whole_body_calibration": {
-        **DEFAULTS, "full_scale_vx_mps": 0.50, "min_vx_mps": 0.45}}
-    fake = FakeHighCtrl(mode=mode)
-    plugin = _rotate_plugin(module, monkeypatch, fake, velocity_config=config)
-    if servo_enabled:
-        LocoServoPlugin(config, "test", None, fake, loco_plugin=plugin)
-    scales = []
-
-    def run_target(_owner, _x, _y, **kwargs):
-        scales.append(kwargs["full_scale"])
-        return {"state": "done"}
-
-    monkeypatch.setattr(imu_distance_control, "run_target", run_target)
-    result = plugin.dispatch("move", {"_tool_name": "loco_relative_move", "x_m": 1, "y_m": 0})
-    assert result["state"] == "running"
-    assert wait_rotate(plugin, timeout_s=2)["state"] == "done"
-    assert scales == [{"forward": expected}]
-    if mode == 3:
-        assert imu_distance_control.travel_scale("forward", scales[0]) * 0.9 == pytest.approx(0.45)
-    assert not fake.cmds
-
-
-@pytest.mark.parametrize("mode", [2, 3])
-@pytest.mark.parametrize("value", [None, True, 0, -0.1, float("nan"), float("inf")])
-def test_target_invalid_speed_calibration_is_rejected_before_motion(monkeypatch, mode, value):
-    module, _ = _load_device(monkeypatch)
-    fake = FakeHighCtrl(mode=mode)
-    config = {"full_scale_vx_mps": value} if mode == 2 else {
-        "whole_body_calibration": {"full_scale_vx_mps": value}}
-    plugin = _rotate_plugin(module, monkeypatch, fake, velocity_config=config)
-    monkeypatch.setattr(plugin, "_preempt_servo", lambda _reason: pytest.fail("must validate first"))
-    result = plugin.dispatch("move", {"_tool_name": "loco_relative_move", "x_m": 1, "y_m": 0})
-    assert result["state"] == "error" and "action_id" not in result
-    assert "full_scale_vx_mps" in result["error"]
-    assert plugin._rotate_worker is None and not plugin.is_moving() and not fake.cmds
-
-
 def test_target_action_forwards_the_point_to_the_worker(monkeypatch):
     module, _ = _load_device(monkeypatch)
     import imu_distance_control
@@ -709,7 +330,6 @@ def test_target_action_forwards_the_point_to_the_worker(monkeypatch):
     result = plugin._do_target_impl({'x_m': 0.3, 'y_m': 0.4})
     assert result['state'] == 'done'
     assert calls[0][0][1] == 0.3 and calls[0][0][2] == 0.4
-    assert calls[0][1]["full_scale"] == {"forward": 0.55}
 
 
 def test_tool_exposes_slip_config_with_the_current_defaults(monkeypatch):
@@ -717,8 +337,7 @@ def test_tool_exposes_slip_config_with_the_current_defaults(monkeypatch):
     plugin = module.LocoPlugin({}, 'robot', types.SimpleNamespace(add_node=lambda n: None), object())
     tool = [t for t in plugin.get_tools() if t['name'] == 'loco_relative_move'][0]
     config = tool['configSchema']['properties']
-    assert set(config) == {'slip_forward', 'whole_body_slip_forward',
-                           'whole_body_stop_advance_m'}
+    assert set(config) == {'slip_forward'}
     assert config['slip_forward']['default'] == 1.7
 
 
@@ -1001,11 +620,10 @@ def test_invalid_imu_aborts_rotate(monkeypatch, during_motion, field, value):
     assert calls[0][2] is result
 
 
-@pytest.mark.parametrize('initial_mode', [2, 3])
-@pytest.mark.parametrize('mode', [1, 26, None, 'other_gait'])
-def test_mode_loss_during_rotate_brakes_and_reports_error(monkeypatch, mode, initial_mode):
+@pytest.mark.parametrize('mode', [1, 26, None])
+def test_mode_loss_during_rotate_brakes_and_reports_error(monkeypatch, mode):
     module, _ = _load_device(monkeypatch)
-    fake = FakeHighCtrl(mode=initial_mode, gain_deg_per_tick=0)
+    fake = FakeHighCtrl(gain_deg_per_tick=0)
     plugin = _rotate_plugin(module, monkeypatch, fake)
     calls = []
     monkeypatch.setattr(module, '_acp_notify', lambda *args: calls.append(args))
@@ -1015,15 +633,14 @@ def test_mode_loss_during_rotate_brakes_and_reports_error(monkeypatch, mode, ini
         if any(z != 0 for x, y, z in fake.cmds):
             if mode is None:
                 raise RuntimeError('mode feedback unavailable')
-            return 5 - initial_mode if mode == 'other_gait' else mode
-        return initial_mode
+            return mode
+        return 2
 
     monkeypatch.setattr(fake, 'get_mode', get_mode)
     plugin.dispatch('rotate', {'_tool_name': 'loco_relative_move', 'angle_deg': 60})
     result = wait_rotate(plugin, timeout_s=2)
     assert result['state'] == 'error'
     assert sum(z != 0 for x, y, z in fake.cmds) == 1
-    assert fake.actions[0] == ('RUN' if initial_mode == 3 else 'DEFAULT')
     assert fake.cmds[-1] == (0, 0, 0)
     assert len(calls) == 1 and calls[0][1] == 'error'
     assert calls[0][2] is result
@@ -1110,7 +727,7 @@ def test_stop_move_interrupts_running_rotate(monkeypatch):
 
 
 def test_rotate_refuses_non_walking_and_protection_modes(monkeypatch):
-    # 模式拒绝与 _do_move 一致：26 → protection；非 2/3 → workmode + walking_mode 指引。
+    # 模式拒绝与 _do_move 逐字一致：26 → protection；非行走模式 → workmode + stand_up_lie_prone 指引。
     # 两种情况都必须在发出任何指令之前就拒绝（fake.cmds 为空）。
     module, _ = _load_device(monkeypatch)
 
@@ -1127,7 +744,7 @@ def test_rotate_refuses_non_walking_and_protection_modes(monkeypatch):
     result = plugin_ready.dispatch(
         'rotate', {'_tool_name': 'loco_relative_move', 'angle_deg': 60})
     assert result['state'] == 'error'
-    assert 'workmode' in result['error'] and 'walking_mode' in result['error']
+    assert 'workmode' in result['error'] and 'stand_up_lie_prone' in result['error']
     assert fake_ready.cmds == []                        # 未发任何指令
 
 
@@ -1906,3 +1523,113 @@ def test_competing_action_reservation_released_after_exception(monkeypatch):
         plugin.dispatch('reset', {'_tool_name': 'semantic_action'})
     plugin.dispatch('rotate', {'_tool_name': 'loco_relative_move', 'angle_deg': 0})
     assert wait_rotate(plugin)['state'] == 'done'
+
+
+class GaitHighCtrl(FakeHighCtrl):
+    """Records the command field; WALK/RUN edges change the walking workmode."""
+    def __init__(self, mode=2, react=True):
+        super().__init__(mode=mode, gain_deg_per_tick=0)
+        self.actions, self.react = [], react
+    def publish_cmd(self, x, y, z, action_cmd, index=0):
+        self.actions.append(action_cmd)
+        if self.react and action_cmd in ("WALK", "RUN") and not (x or y or z):
+            self.mode = {"WALK": 2, "RUN": 3}[action_cmd]
+        super().publish_cmd(x, y, z, action_cmd, index)
+
+
+def _walking_mode(plugin, model):
+    return plugin.dispatch("walking_mode", {"_tool_name": "loco", "walking_model": model})
+
+
+@pytest.mark.parametrize("start, model, edge, target", [
+    (2, "whole_body", "RUN", 3), (3, "lower_body", "WALK", 2)])
+def test_walking_mode_sends_one_sdk_edge_and_confirms(monkeypatch, start, model, edge, target):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=start)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    result = _walking_mode(plugin, model)
+    assert result["state"] == "completed" and result["command_sent"]
+    assert result["workmode"] == target
+    assert fake.actions.count(edge) == 1 and fake.actions[-1] == "DEFAULT"
+    assert not plugin.is_moving()
+
+
+def test_walking_mode_already_selected_sends_nothing(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=3)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    result = _walking_mode(plugin, "whole_body")
+    assert result["state"] == "completed" and not result["command_sent"]
+    assert "RUN" not in fake.actions and "WALK" not in fake.actions
+
+
+@pytest.mark.parametrize("mode, model, fragment", [
+    (1, "whole_body", "two walking modes"), (26, "whole_body", "protection"),
+    (2, "run", "walking_model")])
+def test_walking_mode_refuses_without_an_edge(monkeypatch, mode, model, fragment):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=mode)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    result = _walking_mode(plugin, model)
+    assert result["state"] == "error" and fragment in result["error"]
+    assert "RUN" not in fake.actions and "WALK" not in fake.actions
+
+
+def test_walking_mode_reports_an_unconfirmed_switch(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=2, react=False)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    monkeypatch.setattr(module.time, "sleep", lambda s: None)
+    clock = iter(range(1000))
+    monkeypatch.setattr(module.time, "monotonic", lambda: next(clock))
+    result = _walking_mode(plugin, "whole_body")
+    assert result["state"] == "error" and result["command_sent"]
+    assert fake.actions.count("RUN") == 1
+
+
+@pytest.mark.parametrize("mode, command", [(2, "DEFAULT"), (3, "RUN")])
+def test_move_publishes_the_gait_command_and_stops_on_default(monkeypatch, mode, command):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=mode, react=False)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    result = plugin.dispatch("move", {"_tool_name": "loco", "vx": 0.9, "duration": 0.1})
+    assert result["state"] == "moving"
+    plugin._move_thread.join(2)
+    moving = {cmd for (x, y, z), cmd in zip(fake.cmds, fake.actions) if x}
+    assert moving == {command}
+    assert fake.cmds[-1] == (0, 0, 0) and fake.actions[-1] == "DEFAULT"
+
+
+def test_move_ends_when_the_gait_changes_underneath_it(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=3, react=False)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    plugin.dispatch("move", {"_tool_name": "loco", "vx": 0.9, "duration": 5})
+    time.sleep(0.1)
+    fake.mode = 2
+    plugin._move_thread.join(2)
+    assert not plugin._move_thread.is_alive()
+    sent = len(fake.cmds)
+    assert fake.cmds[-1] == (0, 0, 0) and fake.actions[-1] == "DEFAULT"
+    time.sleep(0.1)
+    assert len(fake.cmds) == sent
+
+
+def test_rotate_in_whole_body_walking_turns_on_run_frames(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=3, react=False)
+    fake.gain = 3.0
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    plugin.dispatch("rotate", {"_tool_name": "loco_relative_move", "angle_deg": 30})
+    result = wait_rotate(plugin, timeout_s=10)
+    assert result["state"] == "done", result
+    assert {cmd for (x, y, z), cmd in zip(fake.cmds, fake.actions) if z} == {"RUN"}
+
+
+def test_preset_action_from_whole_body_walking_returns_to_walking_first(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=3)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    prepared = plugin._prepare_workmode(2, "wave")
+    assert prepared["state"] == "completed" and prepared["workmode"] == 2
+    assert [step["command"] for step in prepared["steps"]] == ["WALK"]

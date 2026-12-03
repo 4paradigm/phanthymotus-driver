@@ -172,9 +172,13 @@ def foot_position(angles, chain):
 class LegOdometry:
     """Integrate body displacement from successive foot positions."""
 
-    def __init__(self, slip_scale=None, *, whole_body=False):
+    def __init__(self, slip_scale=None, lifted_swing=False):
         self.slip_scale = DISTANCE_SLIP_SCALE if slip_scale is None else float(slip_scale)
-        self._whole_body = whole_body
+        # Whole-body walking lifts the swing foot clearly and samples less
+        # evenly than 50 Hz: take the lower foot as stance and bound the step
+        # at the same 1 m/s over the real interval. Lower-body walking keeps
+        # the selection its slip factor was calibrated with.
+        self.lifted_swing = lifted_swing
         if not math.isfinite(self.slip_scale) or self.slip_scale <= 0:
             raise ValueError('leg slip scale must be positive and finite')
         self.position = [0.0, 0.0, 0.0]
@@ -214,8 +218,9 @@ class LegOdometry:
     def observe(self, joint_positions, quaternion, now, frozen=False):
         """One SDK joint-state + orientation sample.
 
-        `frozen=True` pauses position integration during a turn-only phase;
-        target walking and braking continue integrating the feet.
+        `frozen=True` keeps the accumulated position/velocity (braking phase):
+        the stance foot rolls and slips during the stop, which only adds noise
+        to a displacement that was already used to request the brake.
         """
         if frozen:
             # No leg progress is used during the stop; report zero speed so the
@@ -248,10 +253,7 @@ class LegOdometry:
                 end = _apply(rotation, current)
                 deltas.append([start[i]-end[i] for i in range(3)])
             lengths = [math.hypot(*delta) for delta in deltas]
-            # Preserve the lower-body calibration. The whole-body gait lifts
-            # higher and polling is not exactly 50 Hz: keep the same 1 m/s
-            # plausibility bound, expressed over the actual sample interval.
-            limit = (dt if self._whole_body else MAX_STEP_M)/max(1.0, self.slip_scale)
+            limit = (MAX_STEP_M/0.02*dt if self.lifted_swing else MAX_STEP_M)/max(1.0, self.slip_scale)
             plausible = [index for index in (0, 1) if lengths[index] <= limit]
             self.foot_gap = feet[0][0]-feet[1][0]
             both_zero = lengths[0] <= 1e-9 and lengths[1] <= 1e-9
@@ -264,12 +266,10 @@ class LegOdometry:
             self.double_support = (len(plausible) == 2
                                    and abs(lengths[0]-lengths[1]) <= DOUBLE_SUPPORT_M
                                    and directions_agree)
+            heights = [_apply(rotation, foot)[2] for foot in feet]
             if plausible:
-                heights = [_apply(rotation, foot)[2] for foot in feet]
-                if (self._whole_body and len(plausible) == 2
+                if (self.lifted_swing and len(plausible) == 2
                         and abs(heights[0]-heights[1]) > 0.01):
-                    # A visibly lifted foot is swinging, even when its implied
-                    # displacement happens to be smaller than the planted foot.
                     delta = deltas[min(plausible, key=lambda index: heights[index])]
                 elif self.double_support:
                     delta = [(deltas[0][i]+deltas[1][i])/2 for i in range(3)]

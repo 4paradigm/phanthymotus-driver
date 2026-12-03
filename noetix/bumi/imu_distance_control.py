@@ -116,10 +116,10 @@ def travel_scale(direction, full_scale=None):
     return value
 
 
-def travel_speed(command, direction, full_scale=None):
+def travel_speed(command, direction, full_scale=None, deadband=None):
     """Feed-forward speed in m/s for one normalised command, deadband-aware."""
     full_scale = travel_scale(direction, full_scale)
-    deadband = DEADBAND_NORMALISED[direction]
+    deadband = DEADBAND_NORMALISED[direction] if deadband is None else deadband
     command = abs(float(command))
     if command <= deadband:
         return 0.0
@@ -143,12 +143,6 @@ TARGET_REALIGN_DEG = 12.0
 # three runs, so its band only removes the average residual.
 TARGET_ARRIVAL_CREEP_M = 0.05
 TARGET_ARRIVAL_CREEP_BANDS = ((15.0, 0.09), (60.0, 0.03), (110.0, 0.15), (180.0, 0.10))
-# Whole-body brake advance combines recorded settling and measured endpoint
-# error. It is in metres, independent of the normalised startup input.
-WHOLE_BODY_STOP_ADVANCE_M = 0.33
-# 0.8 is an intermittent startup boundary; 0.9 produced repeatable forward
-# steps on the test robot. This is a command input, not metres per second.
-WHOLE_BODY_FORWARD_INPUT = 0.9
 
 
 def target_arrival_creep(bearing_deg):
@@ -158,6 +152,20 @@ def target_arrival_creep(bearing_deg):
         if angle <= limit:
             return creep
     return TARGET_ARRIVAL_CREEP_BANDS[-1][1]
+
+
+# Target-walk calibration per walking workmode. Lower-body (2) is the
+# calibration above. Whole-body (3) was measured on one robot (PR #532) and is
+# an estimate: it needs input 0.9 to start stepping (0.8 is intermittent),
+# moves ~0.50 m/s at full input with no measurable deadband above that, and
+# coasts ~0.33 m past the brake, so it brakes early instead of creeping.
+TARGET_GAITS = {
+    2: dict(workmode=2, cruise=0.6, approach=0.5, full_scale=FULL_SCALE_MPS['forward'],
+            deadband=DEADBAND_NORMALISED['forward'], slip=LEG_SLIP_SCALE['forward'],
+            arrival_creep=None, lifted_swing=False),
+    3: dict(workmode=3, cruise=0.9, approach=0.9, full_scale=0.50,
+            deadband=0.0, slip=1.15, arrival_creep=-0.33, lifted_swing=True),
+}
 # The leg estimate is the arrival feedback and reads ~0.10-0.16 m at a stopped
 # 1 m target; accept 0.20 m and report the actual value.
 TARGET_ARRIVAL_MAX_ERROR_M = 0.20
@@ -179,8 +187,7 @@ def _write_trace(samples, commands, result):
         old.unlink()
 
 
-def run_target(owner, x_m, y_m, full_scale=None, slip_scale=None, *, whole_body=False,
-               stop_advance_m=WHOLE_BODY_STOP_ADVANCE_M):
+def run_target(owner, x_m, y_m, gait=None):
     """Drive to a point (x forward, y left, metres) in the start body frame.
 
     Uses forward motion plus heading control only: turn in place toward the
@@ -188,27 +195,23 @@ def run_target(owner, x_m, y_m, full_scale=None, slip_scale=None, *, whole_body=
     pulse law keeps the heading on the bearing. Slip correction is the forward
     factor (the path is mostly along the body x axis). Arrival is a position
     tolerance, not a heading: the final heading is reported, not requested.
+    `gait` is a `TARGET_GAITS` entry; the default is lower-body walking.
     """
+    gait = TARGET_GAITS[2] if gait is None else gait
     target_x, target_y = float(x_m), float(y_m)
     target_distance = math.hypot(target_x, target_y)
     if (not all(math.isfinite(v) for v in (target_x, target_y))
             or not 0.1 <= target_distance <= 3.0):
         raise ValueError('target must be a finite point 0.1-3 m from the start')
-    # Whole-body startup requires a higher input than the lower-body gait.
-    # This selects commands, not metres per second or a distance correction.
-    cruise_command, approach_command = ((WHOLE_BODY_FORWARD_INPUT,) * 2
-                                        if whole_body else (0.6, 0.5))
-    if whole_body and (not math.isfinite(stop_advance_m) or not 0 <= stop_advance_m <= 0.5):
-        raise ValueError('whole-body stopping advance must be finite and between 0 and 0.5 m')
-    if whole_body and target_distance <= stop_advance_m:
-        raise ValueError('whole-body target must exceed the stopping advance')
-    initial_mode = getattr(owner, '_walking_workmode', None)
+    start_bearing = math.atan2(target_y, target_x)
+    arrival_creep = (target_arrival_creep(start_bearing) if gait['arrival_creep'] is None
+                     else gait['arrival_creep'])
+    if target_distance + arrival_creep <= 0.05:
+        raise ValueError(f'target is too short for this gait, which brakes '
+                         f'{-arrival_creep:.2f} m early')
     estimator = ImuOdometry()
-    leg_slip = LEG_SLIP_SCALE['forward'] if slip_scale is None else float(slip_scale)
-    leg = None
-    if hasattr(owner, '_read_distance_joints'):
-        leg = (LegOdometry(slip_scale=leg_slip, whole_body=True) if whole_body
-               else LegOdometry(slip_scale=leg_slip))
+    leg = (LegOdometry(slip_scale=gait['slip'], lifted_swing=gait['lifted_swing'])
+           if hasattr(owner, '_read_distance_joints') else None)
     started = time.monotonic()
     motion_started = brake_started = quiet_since = None
     last_signature = None
@@ -221,13 +224,10 @@ def run_target(owner, x_m, y_m, full_scale=None, slip_scale=None, *, whole_body=
     last_command = 0.0
     last_command_at = None
     dead_reckoned_m = 0.0
-    start_bearing = math.atan2(target_y, target_x)
-    arrival_creep = (-stop_advance_m if whole_body
-                     else target_arrival_creep(start_bearing))
     samples, commands = [], []
 
     def publish(vx, vyaw=0):
-        owner._distance_publish(vx, vyaw)
+        owner._distance_publish(vx, vyaw, workmode=gait['workmode'])
         commands.append(dict(received_mono_s=time.monotonic(), velocity=[vx, 0.0, vyaw]))
 
     result = dict(state='error', action='move',
@@ -243,12 +243,9 @@ def run_target(owner, x_m, y_m, full_scale=None, slip_scale=None, *, whole_body=
             if owner._rotate_stop_event.is_set():
                 result['state'] = 'stopped'
                 break
-            problem = owner._rotate_mode_error()
+            problem = owner._rotate_mode_error(gait['workmode'])
             if problem:
                 raise ValueError(problem['error'])
-            if (initial_mode is not None
-                    and getattr(owner, '_walking_workmode', None) != initial_mode):
-                raise ValueError('walking mode changed during target movement')
             read_started = time.monotonic()
             raw = owner._read_distance_imu()
             joints = owner._read_distance_joints() if leg is not None else None
@@ -327,9 +324,9 @@ def run_target(owner, x_m, y_m, full_scale=None, slip_scale=None, *, whole_body=
                 # fail closed instead of walking on a frozen/under-reporting pose.
                 if last_command_at is None:
                     last_command_at = now
-                speed = (travel_scale('forward', full_scale) * last_command if whole_body
-                         else travel_speed(last_command, 'forward', full_scale))
-                dead_reckoned_m += speed * (now-last_command_at)
+                dead_reckoned_m += travel_speed(
+                    last_command, 'forward', {'forward': gait['full_scale']},
+                    gait['deadband'])*(now-last_command_at)
                 last_command_at = now
                 samples[-1]['dead_reckoned_m'] = dead_reckoned_m
                 progress = along
@@ -372,7 +369,7 @@ def run_target(owner, x_m, y_m, full_scale=None, slip_scale=None, *, whole_body=
                             turn = 0.0
                         if abs(err_deg) <= TARGET_TURN_DONE_DEG:
                             walk_aligned = True
-                        last_command = cruise_command if distance > 0.3 else approach_command
+                        last_command = gait['cruise'] if distance > 0.3 else gait['approach']
                         publish(last_command, turn)
                     else:
                         # Turn first (or realign): no forward motion.
