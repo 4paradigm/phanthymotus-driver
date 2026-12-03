@@ -11,6 +11,7 @@ build_context_extras:
   - ../../common
 cards:
   - { name: joint_states, type: sensor }
+  - { name: action_states, type: sensor }
   - { name: model, type: resource }
   - { name: joint_control, type: actuator }
   - { name: teach, type: actuator }
