@@ -5041,6 +5041,11 @@ class AdamDeviceBundle:
                     card_cfg, namespace, executor, grpc_client=grpc_client,
                 ))
 
+        audio_cfg = plugins_cfg.get("audio", {})
+        if audio_cfg.get("enabled", False) and self._ros2_enabled:
+            from adam_audio import AudioPlugin
+            self._plugins.append(AudioPlugin(audio_cfg, namespace, executor))
+
         # CameraPlugin
         camera_plugin = None
         if plugins_cfg.get("camera", {}).get("enabled", False) and self._ros2_enabled:

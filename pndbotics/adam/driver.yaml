@@ -17,6 +17,8 @@ build_context_extras:
 # `camera.pointcloud.enabled` defaults to false — that only gates whether the
 # point-cloud stream auto-starts, not whether the card is discoverable.
 cards:
+  - { name: mic,                type: sensor }
+  - { name: speaker,            type: actuator }
   - { name: joints,             type: sensor }
   - { name: motor_state,        type: sensor }
   - { name: robot_state,        type: sensor }

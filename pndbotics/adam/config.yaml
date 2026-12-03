@@ -16,6 +16,9 @@ dds_domain_id: 1
 dds_interface: "eno1"
 
 plugins:
+  audio:
+    enabled: true
+    device: "hw:CARD=L16K6Ch,DEV=0"
   state:
     enabled: true
     publish_rate_hz: 50
