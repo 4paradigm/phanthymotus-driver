@@ -983,6 +983,8 @@ def test_service_configures_verified_s10_robot_network_without_shell_exports():
     assert environment["S10_AUDIO_CAPTURE_CHANNELS"] == "${S10_AUDIO_CAPTURE_CHANNELS:-}"
     assert environment["S10_AUDIO_CAPTURE_CHANNEL"] == "${S10_AUDIO_CAPTURE_CHANNEL:-}"
     assert environment["S10_AUDIO_DENOISE"] == "${S10_AUDIO_DENOISE:-}"
+    assert environment["S10_AUDIO_DENOISE_MODEL"] == "${S10_AUDIO_DENOISE_MODEL:-}"
+    assert environment["S10_AUDIO_DENOISE_THREADS"] == "${S10_AUDIO_DENOISE_THREADS:-}"
     assert environment["S10_AUDIO_MIC_GAIN"] == "${S10_AUDIO_MIC_GAIN:-}"
     assert environment["S10_AUDIO_MODE"] == "${S10_AUDIO_MODE:-auto}"
     assert environment["S10_AUDIO_SSH_HOST"] == "${S10_AUDIO_SSH_HOST:-10.21.33.103}"

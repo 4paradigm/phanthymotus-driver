@@ -100,18 +100,28 @@ def test_capture_channel_layout_defaults_and_overrides(monkeypatch):
     monkeypatch.delenv("S10_AUDIO_CAPTURE_CHANNELS", raising=False)
     monkeypatch.delenv("S10_AUDIO_CAPTURE_CHANNEL", raising=False)
     monkeypatch.delenv("S10_AUDIO_DENOISE", raising=False)
+    monkeypatch.delenv("S10_AUDIO_DENOISE_MODEL", raising=False)
+    monkeypatch.delenv("S10_AUDIO_DENOISE_THREADS", raising=False)
     monkeypatch.delenv("S10_AUDIO_MIC_GAIN", raising=False)
     assert audio._capture_channel_layout({}, "plughw:CARD=Speaker,DEV=0") == (6, 0)
     assert audio._capture_channel_layout({}, "plughw:CARD=USB,DEV=0") == (1, 0)
-    assert audio._denoise_settings({}, "plughw:CARD=Speaker,DEV=0") == (True, 20.0)
-    assert audio._denoise_settings({}, "plughw:CARD=USB,DEV=0") == (False, 1.0)
+    assert audio._denoise_settings({}, "plughw:CARD=Speaker,DEV=0") == (
+        True, 3.0, str(audio.DEFAULT_DENOISE_MODEL), 2,
+    )
+    assert audio._denoise_settings({}, "plughw:CARD=USB,DEV=0") == (
+        False, 1.0, str(audio.DEFAULT_DENOISE_MODEL), 2,
+    )
 
     monkeypatch.setenv("S10_AUDIO_CAPTURE_CHANNELS", "6")
     monkeypatch.setenv("S10_AUDIO_CAPTURE_CHANNEL", "2")
     monkeypatch.setenv("S10_AUDIO_DENOISE", "0")
+    monkeypatch.setenv("S10_AUDIO_DENOISE_MODEL", "/tmp/gtcrn_simple.onnx")
+    monkeypatch.setenv("S10_AUDIO_DENOISE_THREADS", "4")
     monkeypatch.setenv("S10_AUDIO_MIC_GAIN", "2.0")
     assert audio._capture_channel_layout({}, "plughw:CARD=Speaker,DEV=0") == (6, 2)
-    assert audio._denoise_settings({}, "plughw:CARD=Speaker,DEV=0") == (False, 2.0)
+    assert audio._denoise_settings({}, "plughw:CARD=Speaker,DEV=0") == (
+        False, 2.0, "/tmp/gtcrn_simple.onnx", 4,
+    )
 
     monkeypatch.setenv("S10_AUDIO_CAPTURE_CHANNEL", "6")
     try:
@@ -121,65 +131,102 @@ def test_capture_channel_layout_defaults_and_overrides(monkeypatch):
     else:
         raise AssertionError("expected ValueError for out-of-range capture channel")
 
+    monkeypatch.setenv("S10_AUDIO_DENOISE_THREADS", "0")
+    try:
+        audio._denoise_settings({}, "plughw:CARD=Speaker,DEV=0")
+    except ValueError as exc:
+        assert "S10_AUDIO_DENOISE_THREADS" in str(exc)
+    else:
+        raise AssertionError("expected ValueError for out-of-range denoise threads")
 
-def test_streaming_fan_denoiser_suppresses_fan_and_preserves_speech(monkeypatch):
-    import math
-    import random
 
+def test_neural_speech_denoiser_reframes_hop_multiples_and_selects_model_kind(monkeypatch, tmp_path):
     audio = _load_audio(monkeypatch)
-    # Explicitly verify the pure-Python FFT fallback path even when NumPy is installed.
-    monkeypatch.setattr(audio, "_np", None)
-    denoiser = audio._StreamingFanDenoiser(output_gain=20.0)
-    assert denoiser._use_numpy is False
-    rng = random.Random(42)
+    created_configs = []
 
-    def make_pair(frame_idx, *, speech_rms=0.0):
-        primary = []
-        reference = []
-        base = frame_idx * audio.FRAME_SAMPLES
-        for i in range(audio.FRAME_SAMPLES):
-            t = (base + i) / 16000.0
-            # Coherent dual-fan resonance (222 Hz + 232 Hz) + fan harmonic + independent airflow.
-            fan = (
-                5500.0 * math.sin(2.0 * math.pi * 222.0 * t)
-                + 5000.0 * math.sin(2.0 * math.pi * 232.0 * t)
-                + 600.0 * math.sin(2.0 * math.pi * 666.0 * t)
-            )
-            p_val = fan + rng.gauss(0.0, 1200.0)
-            r_val = 1.25 * fan + rng.gauss(0.0, 1400.0)
-            if speech_rms > 0.0:
-                sp = sum(
-                    math.sin(2.0 * math.pi * (400.0 + k * 110.0) * t + k * 1.3)
-                    for k in range(25)
-                ) * (speech_rms / math.sqrt(12.5))
-                p_val += sp
-                r_val += 0.35 * sp
-            primary.append(max(-32768, min(32767, int(round(p_val)))))
-            reference.append(max(-32768, min(32767, int(round(r_val)))))
-        return audio.struct.pack("<512h", *primary), audio.struct.pack("<512h", *reference)
+    class FakeSession:
+        def __init__(self, cfg):
+            created_configs.append(cfg)
+            self._buf = []
 
-    quiet_rms_list = []
-    speech_rms_list = []
-    for idx in range(200):  # 6.4 s continuous quiet fan noise
-        p_raw, r_raw = make_pair(idx, speech_rms=0.0)
-        out = denoiser.process_pcm(p_raw, reference_payload=r_raw)
-        assert len(out) == audio.FRAME_BYTES
-        if idx >= 160:
-            vals = audio.struct.unpack("<512h", out)
-            quiet_rms_list.append((sum(v * v for v in vals) / len(vals)) ** 0.5)
+        def run(self, samples, sample_rate):
+            assert sample_rate == 16000
+            self._buf.extend(samples)
+            # Simulate DPDFNet2's 160-sample STFT hop (does not divide 512).
+            emit = (len(self._buf) // 160) * 160
+            out = self._buf[:emit]
+            del self._buf[:emit]
+            return SimpleNamespace(samples=out)
 
-    for idx in range(200, 230):  # ~1.0 s moderate broadband speech
-        p_raw, r_raw = make_pair(idx, speech_rms=1500.0)
-        out = denoiser.process_pcm(p_raw, reference_payload=r_raw)
-        vals = audio.struct.unpack("<512h", out)
-        speech_rms_list.append((sum(v * v for v in vals) / len(vals)) ** 0.5)
+    fake_sherpa = SimpleNamespace(
+        OfflineSpeechDenoiserGtcrnModelConfig=lambda model="": SimpleNamespace(kind="gtcrn", model=model),
+        OfflineSpeechDenoiserDpdfNetModelConfig=lambda model="": SimpleNamespace(kind="dpdfnet", model=model),
+        OfflineSpeechDenoiserModelConfig=lambda **kwargs: SimpleNamespace(**kwargs),
+        OnlineSpeechDenoiserConfig=lambda model: SimpleNamespace(model=model),
+        OnlineSpeechDenoiser=FakeSession,
+    )
+    monkeypatch.setattr(audio, "_import_sherpa_onnx", lambda: fake_sherpa)
 
-    quiet_rms = sum(quiet_rms_list) / len(quiet_rms_list)
-    speech_rms = sum(speech_rms_list[3:]) / len(speech_rms_list[3:])
-    lift_db = 20.0 * math.log10(max(speech_rms, 1e-9) / max(quiet_rms, 1e-9))
-    assert quiet_rms < 400.0, f"steady-state quiet RMS too high: {quiet_rms:.1f}"
-    assert speech_rms > 6000.0, f"speech RMS too low: {speech_rms:.1f}"
-    assert lift_db > 24.0, f"SNR lift too low: {lift_db:.1f} dB"
+    dpdf_path = tmp_path / "dpdfnet2.onnx"
+    dpdf_path.write_bytes(b"fake-onnx")
+    denoiser = audio._NeuralSpeechDenoiser(dpdf_path, output_gain=3.0, num_threads=2)
+    denoiser.reset()
+
+    assert len(created_configs) == 1
+    assert created_configs[0].model.dpdfnet.model == str(dpdf_path)
+    assert created_configs[0].model.gtcrn.model == ""
+    assert created_configs[0].model.num_threads == 2
+    assert created_configs[0].model.provider == "cpu"
+
+    # 5 input frames of 512 samples (2560 samples) produce hop outputs 480, 480, 480, 480, 640.
+    # Re-framing must emit exactly 5 frames of 1024 bytes (512 samples) with 3.0x soft-limited gain.
+    emitted = []
+    frame_payload = audio.struct.pack("<512h", *([2000] * 512))
+    for _ in range(5):
+        emitted.extend(denoiser.process_frames(frame_payload))
+    assert len(emitted) == 5
+    for frame in emitted:
+        assert len(frame) == audio.FRAME_BYTES
+        samples = audio.struct.unpack("<512h", frame)
+        assert all(sample == 6000 for sample in samples)
+
+    # Loud spikes are soft-limited inside valid int16 range without wraparound.
+    loud_payload = audio.struct.pack("<512h", *([25000] * 512))
+    loud_frames = denoiser.process_frames(loud_payload) + denoiser.process_frames(loud_payload)
+    assert loud_frames
+    loud_samples = audio.struct.unpack("<512h", loud_frames[0])
+    assert all(26000 < sample <= 32767 for sample in loud_samples)
+
+    # GTCRN filenames select the gtcrn model slot instead of dpdfnet.
+    gtcrn_path = tmp_path / "gtcrn_simple.onnx"
+    gtcrn_path.write_bytes(b"fake-gtcrn")
+    gtcrn_denoiser = audio._NeuralSpeechDenoiser(gtcrn_path, output_gain=2.0, num_threads=1)
+    gtcrn_denoiser.reset()
+    assert created_configs[-1].model.gtcrn.model == str(gtcrn_path)
+    assert created_configs[-1].model.dpdfnet.model == ""
+
+
+def test_mic_start_fails_before_spawning_arecord_when_denoise_model_missing(monkeypatch, tmp_path):
+    audio = _load_audio(monkeypatch)
+    monkeypatch.setenv("S10_AUDIO_DENOISE_MODEL", str(tmp_path / "missing.onnx"))
+    spawned = []
+
+    class Bridge:
+        def create_publisher(self, *_args, **_kwargs):
+            return SimpleNamespace(publish=lambda _message: None)
+
+    message_module = SimpleNamespace(AudioChunk=object)
+    monkeypatch.setitem(sys.modules, "audio_msgs", SimpleNamespace(msg=message_module))
+    monkeypatch.setitem(sys.modules, "audio_msgs.msg", message_module)
+    monkeypatch.setattr(audio.shutil, "which", lambda _name: "/usr/bin/arecord")
+    monkeypatch.setattr(audio.subprocess, "Popen", lambda *args, **kwargs: spawned.append(args))
+
+    plugin = audio.S10MicPlugin({"audio": {}}, "s10_pro", nodes=SimpleNamespace(bridge=Bridge()))
+    plugin.mode = "local"
+    result = plugin._start_capture()
+    assert result["state"] == "error"
+    assert "missing.onnx" in result["error"]
+    assert spawned == []
 
 
 def test_mic_capture_uses_bounded_latest_only_queue_and_reports_drops(monkeypatch):
@@ -217,6 +264,7 @@ def test_mic_capture_uses_bounded_latest_only_queue_and_reports_drops(monkeypatc
 
     plugin = audio.S10MicPlugin({"audio": {}}, "s10_pro", nodes=SimpleNamespace(bridge=Bridge()))
     plugin.mode = "local"
+    monkeypatch.setattr(plugin._denoiser, "reset", lambda: None)
     assert plugin._start_capture()["state"] == "running"
     assert queue_args["queue_depth"] == 4
     assert queue_args["latest_only"] is True
@@ -229,7 +277,8 @@ def test_mic_capture_uses_bounded_latest_only_queue_and_reports_drops(monkeypatc
     assert status["capture_channels"] == 6
     assert status["capture_channel"] == 0
     assert status["denoise"] is True
-    assert status["mic_gain"] == 20.0
+    assert status["denoise_model"] == "dpdfnet2.onnx"
+    assert status["mic_gain"] == 3.0
     assert status["pcm_peak"] == 0
     assert status["pcm_rms"] == 0.0
     assert status["pcm_window_ms"] == 0

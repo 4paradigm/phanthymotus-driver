@@ -32,6 +32,16 @@ RUN set -eu; missing=""; \
 COPY --from=drdds-builder /s10_pro_ws/install/ /s10_pro_ws/install/
 COPY requirements.txt /tmp/s10-pro-requirements.txt
 RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/s10-pro-requirements.txt && rm /tmp/s10-pro-requirements.txt
+ARG S10_DENOISE_MODEL_URL=https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/dpdfnet2.onnx
+ARG S10_DENOISE_MODEL_SHA256=ce35d6025fc71df0ef10d1540e1b7916837bbfe5f6896deb744508d2cad487a9
+RUN set -eu; \
+    mkdir -p /work/deep_robotics/s10_pro/resource/models; \
+    for attempt in 1 2 3; do \
+        S10_MODEL_URL="${S10_DENOISE_MODEL_URL}" S10_MODEL_SHA256="${S10_DENOISE_MODEL_SHA256}" \
+        python3 -c 'import hashlib, os, pathlib, urllib.request; data = urllib.request.urlopen(os.environ["S10_MODEL_URL"], timeout=60).read(); got = hashlib.sha256(data).hexdigest(); assert got == os.environ["S10_MODEL_SHA256"], f"sha256 mismatch: {got}"; pathlib.Path("/work/deep_robotics/s10_pro/resource/models/dpdfnet2.onnx").write_bytes(data)' && break; \
+        sleep $((attempt * 2)); \
+    done; \
+    test -s /work/deep_robotics/s10_pro/resource/models/dpdfnet2.onnx
 WORKDIR /work
 COPY common/ /work/common/
 COPY main.py device.py basic_server.py domain_bridge.py loco_servo.py spatial.py media_workers.py undistortion.py audio.py config.yaml driver.yaml /work/deep_robotics/s10_pro/

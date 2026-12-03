@@ -37,16 +37,16 @@ used in both local and SSH modes; override them independently when the AOS card
 names differ. On each mic start against `CARD=Speaker`, the driver ensures
 `Mic Capture Switch` is enabled, captures all 6 native 16 kHz S16_LE hardware
 channels, extracts channel index `0` (1-based CH1, strongest measured
-speech-band pickup; CH5-CH6 are silent AEC references), and applies a built-in
-low-latency STFT dual-mic coherent fan canceller (using fan-dominant CH2 as
-reference) + Decision-Directed Wiener denoiser (`360-4000 Hz` speech band) with
-`20.0x` soft-limited makeup gain so S10's internal cooling fans (~88% power at
-220-245 Hz with 0.98 inter-mic coherence plus ~1500 RMS broadband airflow
-noise) do not mask speech or saturate ASR VAD. Override the capture layout or DSP with `S10_AUDIO_CAPTURE_CHANNELS`,
-`S10_AUDIO_CAPTURE_CHANNEL` (0-based), `S10_AUDIO_DENOISE` (`1`/`0`), and
-`S10_AUDIO_MIC_GAIN`. On each speaker start against `CARD=rockchipes8388`, the
-driver ensures `Speaker Switch` is turned on so playback still produces sound
-when `audio_node.service` is disabled.
+speech-band pickup; CH5-CH6 are silent AEC references), and runs a bundled
+`sherpa-onnx` streaming neural speech denoiser (`dpdfnet2.onnx`, CPU, 2
+threads) with `3.0x` soft-limited makeup gain so S10's internal cooling fans
+(~88% power at 220-245 Hz plus broadband airflow turbulence) do not mask speech
+or saturate ASR VAD. Override the capture layout or denoiser with
+`S10_AUDIO_CAPTURE_CHANNELS`, `S10_AUDIO_CAPTURE_CHANNEL` (0-based),
+`S10_AUDIO_DENOISE` (`1`/`0`), `S10_AUDIO_DENOISE_MODEL`,
+`S10_AUDIO_DENOISE_THREADS`, and `S10_AUDIO_MIC_GAIN`. On each speaker start
+against `CARD=rockchipes8388`, the driver ensures `Speaker Switch` is turned on
+so playback still produces sound when `audio_node.service` is disabled.
 On stock AOS firmware, the host `audio_node.service` (started by `nodectl`)
 holds `card 1` exclusively on boot even when `wakeup.enable=0`, causing
 `Device or resource busy`. Per vendor guidance, temporarily set
