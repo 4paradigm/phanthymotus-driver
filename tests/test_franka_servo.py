@@ -162,6 +162,24 @@ class Backend:
         return self.motion(command_id)
 
 
+class OwnedReader(Backend):
+    def __init__(self, clock, address, *, gripper):
+        super().__init__(clock, gripper=gripper)
+        self.address = address
+        self.owners = set()
+        self.close_deadline = .02
+        self.stopping = self.stopped = False
+
+    def register_owner(self, owner):
+        self.owners.add(owner)
+
+    def release_owner(self, owner):
+        self.owners.remove(owner)
+
+    def close(self):
+        self.stopping = self.stopped = True
+
+
 class Harness:
     def __init__(self, plugin, clock, arm, hand, ros):
         self.plugin, self.clock, self.arm, self.hand, self.ros = plugin, clock, arm, hand, ros
@@ -213,30 +231,36 @@ class Harness:
 
 
 @pytest.fixture
-def hardware(ros, monkeypatch):
+def hardware(ros, monkeypatch, request):
     # The deployed entry point imports these modules from the driver directory.
     for name in ("hardware", "discovery"):
         monkeypatch.setitem(sys.modules, name, importlib.import_module(f"franka.fr3.{name}"))
     monkeypatch.setitem(sys.modules, "device", importlib.import_module("franka.fr3.device"))
     from franka.fr3 import servo as module
 
-    monkeypatch.setattr(module, "SHUTDOWN_GRACE_S", 0)
-
     clock = Clock()
     arm, hand = Backend(clock), Backend(clock, gripper=True)
-    manager, gripper_manager = Mock(), Mock()
-    manager.acquire.return_value = arm
-    gripper_manager.acquire.return_value = hand
+    if getattr(request, "param", None) == "owned":
+        from franka.fr3.hardware import SessionManager
+
+        manager = SessionManager(session_factory=lambda address: OwnedReader(clock, address, gripper=False))
+        gripper_manager = SessionManager(session_factory=lambda address: OwnedReader(clock, address, gripper=True))
+    else:
+        manager, gripper_manager = Mock(), Mock()
+        manager.acquire.return_value = arm
+        gripper_manager.acquire.return_value = hand
     plugin = module.FrankaServoPlugin({}, namespace="franka", ros2=ros, manager=manager,
                                gripper_manager=gripper_manager, wall_clock=clock.wall,
                                monotonic_clock=clock.monotonic)
     plugin.start()
     harness = Harness(plugin, clock, arm, hand, ros)
     harness.managers = manager, gripper_manager
+    harness.stop_grace_ms = int(module.SHUTDOWN_GRACE_S * 1000)
     harness.call("config", robot_ip=IP)
     try:
         yield harness
     finally:
+        monkeypatch.setattr(module, "SHUTDOWN_GRACE_S", 0)
         plugin.stop()
 
 
@@ -246,6 +270,117 @@ def servo(hardware):
     hardware.tick(10, arm={}, hand={})
     assert hardware.ready[-1]["ready"]
     return hardware
+
+
+def open_owned(harness, instance=CARD, ip=IP):
+    reply = harness.plugin.call_tool("servo", dict(action="start", instance_id=instance, robot_ip=ip,
+                                                   input_topic=f"{INPUT}_{instance}", confirm_motion=True))
+    assert reply["state"] == "running"
+    return tuple(manager._sessions[ip][0] for manager in harness.managers)
+
+
+def assert_reacquired(managers, ip, prior):
+    for manager, old in zip(managers, prior):
+        assert not old.owners
+        new = manager.acquire(ip, "another-card", exclusive=True)
+        try:
+            assert new is not old
+        finally:
+            manager.release(ip, "another-card")
+
+
+@pytest.mark.parametrize("hardware", ["owned"], indirect=True)
+def test_servo_reservation_names_both_endpoints_and_preserves_visual_default(hardware):
+    open_owned(hardware)
+    for manager in hardware.managers:
+        with pytest.raises(RuntimeError, match="reserved for servo control"):
+            manager.acquire(IP, "joint-card")
+        other_ip = "192.0.2.9"
+        manager.acquire(other_ip, "vision", exclusive=True)
+        try:
+            with pytest.raises(RuntimeError, match="reserved for visual motion"):
+                manager.acquire(other_ip, "joint-card")
+        finally:
+            manager.release(other_ip, "vision")
+
+
+@pytest.mark.parametrize("hardware", ["owned"], indirect=True)
+@pytest.mark.parametrize("failure", ["timeout", "broken-pipe"])
+def test_card_stop_releases_both_sessions_without_claiming_a_terminal_receipt(hardware, failure, monkeypatch):
+    readers = open_owned(hardware)
+    hardware.arm, hardware.hand = readers
+    hardware.tick(10, arm={}, hand={})
+    start_chunk(hardware)
+    hardware.arm_running()
+    if failure == "broken-pipe":
+        import os
+        from franka.fr3 import hardware as transport
+
+        def broken_stop(*_args):
+            native = object.__new__(transport.RobotSession)
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            with os.fdopen(write_fd, "wb") as writer:
+                native._process = SimpleNamespace(stdin=writer)
+                native._connection_broken = False
+                native._break_locked = lambda text: setattr(native, "_error", text)
+                try:
+                    native._send_locked("STOP test")
+                except transport.NativeCommandChannelError as exc:
+                    assert isinstance(exc.__cause__, BrokenPipeError)
+                    raise
+
+        monkeypatch.setattr(hardware.arm, "stop_motion", broken_stop)
+    node = hardware.node
+    result = hardware.call("stop")
+    expect_state = "error" if failure == "broken-pipe" else "stopping"
+    assert result["state"] == expect_state
+    if failure == "broken-pipe":
+        assert "Native command channel failed" in result["error"]
+    assert [entry[0] for entry in hardware.hand.calls] == ["grasp", "STOP"]
+    assert not hardware.receipts
+    hardware.tick(1)
+    assert node.subscriptions and not hardware.receipts
+    hardware.tick(hardware.stop_grace_ms - 2)
+    assert hardware.call("info")["state"] == expect_state
+    for manager in hardware.managers:
+        with pytest.raises(RuntimeError, match="reserved for servo control"):
+            manager.acquire(IP, "competing-card")
+    assert node.subscriptions and not hardware.receipts
+    hardware.call("stop")  # A duplicate stop must not extend the original deadline.
+    hardware.tick(2)
+    info = hardware.call("info")
+    assert info["state"] == "error" and info.get("error")
+    if failure == "broken-pipe":
+        assert "Native command channel failed" in info["error"]
+    assert not node.subscriptions and not node.timers and not hardware.receipts
+    assert_reacquired(hardware.managers, IP, readers)
+
+
+@pytest.mark.parametrize("hardware", ["owned"], indirect=True)
+def test_driver_stop_releases_other_endpoints_and_cards_after_one_close_fails(hardware, monkeypatch):
+    first = open_owned(hardware)
+    right = "192.0.2.4"
+    second = open_owned(hardware, "right", right)
+    hand = first[1]
+    original_close = hand.close
+
+    def failed_close():
+        hand.stopping = True
+        raise RuntimeError("fake Hand reader still stopping")
+
+    monkeypatch.setattr(hand, "close", failed_close)
+    from franka.fr3 import servo as module
+    monkeypatch.setattr(module, "SHUTDOWN_GRACE_S", 0)
+    hardware.plugin.stop()
+    with pytest.raises(RuntimeError, match="still stopping"):
+        hardware.managers[1].acquire(IP, "another-card")
+    assert not any(call.args[0].subscriptions for call in hardware.ros.executor_core.add_node.call_args_list)
+    assert not any(frame for call in hardware.ros.executor_core.add_node.call_args_list
+                   for topic, frame in call.args[0].frames.items() if topic.endswith("/sync/receipt"))
+    original_close()  # Reader has now reaped; ownership on that endpoint can be acquired again.
+    assert_reacquired(hardware.managers, IP, first)
+    assert_reacquired(hardware.managers, right, second)
 
 
 def test_without_motion_confirmation_no_command_subscription_or_motion(hardware):

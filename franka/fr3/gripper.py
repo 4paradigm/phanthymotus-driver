@@ -7,7 +7,7 @@ import threading
 from common.vendor_runtime import action_schema, tool
 from device import FrankaPlugin, JointControlPlugin
 from franka.fr3.gripper_hardware import GripperSession
-from hardware import SessionManager
+from hardware import NativeCommandChannelError, SessionManager
 
 
 class GripperPlugin(JointControlPlugin):
@@ -133,6 +133,51 @@ class GripperPlugin(JointControlPlugin):
             "topic_in": [], "topic_out": [],
         }
 
+    @staticmethod
+    def _stop_error(message):
+        return {"state": "error", "error": message, "message": message, "adapter_ok": False}
+
+    def _stop_instance(self, key, instance):
+        # SessionManager owns release and retirement even if the native STOP fails.
+        FrankaPlugin._stop_instance(self, key, instance)
+
+    def dispatch(self, action, args):
+        try:
+            return super().dispatch(action, args)
+        except NativeCommandChannelError as exc:
+            if action not in ("stop", "stopmotion", "Stop"):
+                raise
+            return self._stop_error(str(exc))
+
+    def _stop_all(self, release=False):
+        with self._lock:
+            self._execution_epoch += 1
+            self._stopping = True
+            if release:
+                self._enabled = False
+            instances = list(self._instances.items())
+        outcomes, errors = [], []
+        try:
+            for key, instance in instances:
+                try:
+                    if release or (instance.session is not None and
+                            instance.session.motion().get("status") in
+                            ("submitted", "accepted", "queued", "running", "stopping")):
+                        outcomes.append(self._dispatch("stop" if release else "stopmotion",
+                            {"_tool_name": self.PREFIX, "instance_id": key}))
+                except Exception as exc:
+                    errors.append(exc)
+            result = {"state": "idle" if release else "ready", "robots": outcomes, "topic_out": []}
+            if errors:
+                message = "Stop was not confirmed: " + "; ".join(map(str, errors))
+                if not any(isinstance(exc, NativeCommandChannelError) for exc in errors):
+                    raise RuntimeError(message)
+                result.update(self._stop_error(message))
+            return result
+        finally:
+            with self._lock:
+                self._stopping = False
+
     def _dispatch(self, action, args):
         if args.get("_tool_name", action) != self.PREFIX:
             return None
@@ -147,8 +192,10 @@ class GripperPlugin(JointControlPlugin):
                     outcomes.append({"robot_ip": session.address, "motion": session.stop_motion()})
                 except Exception as exc:
                     errors.append(str(exc))
-            return {"state": "error" if errors else "stop_requested", "robots": outcomes,
-                    **({"error": "; ".join(errors)} if errors else {})}
+            result = {"state": "stop_requested", "robots": outcomes}
+            if errors:
+                result.update(self._stop_error("; ".join(errors)))
+            return result
         if action in ("config", "start", "info", "stop"):
             result = FrankaPlugin.dispatch(self, action, args)
             if result is not None:

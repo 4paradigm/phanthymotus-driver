@@ -164,7 +164,7 @@ class _Run:
     stop_fault: bool = False
     pending_aborts: int = 0
     stop_sample: tuple | None = None
-    closing: bool = False
+    close_deadline: float | None = None
     error: str | None = None
     receipts: tuple | None = None
     last_receipt_at: float = 0.
@@ -178,6 +178,7 @@ class _Card:
     epoch: int = 0
     pending_halts: int = 0
     confirmed_endpoint: tuple[str, str | None] | None = None
+    stop_error: str | None = None
 
 
 class FrankaServoPlugin:
@@ -240,15 +241,19 @@ class FrankaServoPlugin:
         # Only the canvas start action with explicit confirmation acquires either endpoint.
         pass
 
-    def _describe(self, key, run):
+    def _describe(self, key, card):
+        run = card.run
         descriptor = copy.deepcopy(run.descriptor) if run else build_descriptor(self._namespace, key)
         topics = self._topics(key, descriptor)
-        state = ("idle" if not run else "error" if run.stop_fault else "stopping" if run.closing or run.stop_after
-                 else "paused" if run.blocked.is_set() else "running")
+        if run is None:
+            state = "error" if card.stop_error else "idle"
+        else:
+            state = ("error" if run.stop_fault else "stopping" if run.close_deadline is not None or run.stop_after
+                     else "paused" if run.blocked.is_set() else "running")
         return {"state": state, "input": run.input_topic if run else "",
                 "topic_out": [{"topic": topics[STATE_FORMAT], "format": STATE_FORMAT}],
                 "control_interface": descriptor, "control_descriptor": descriptor,
-                "error": run.error if run else None}
+                "error": run.error if run else card.stop_error}
 
     def _topics(self, key, descriptor):
         sync = descriptor["sync_chunk"]
@@ -337,11 +342,11 @@ class FrankaServoPlugin:
                 run = card.run
                 with self._lock:
                     if (self._closed or card.epoch != epoch or card.pending_halts or
-                            run.closing or run.stop_fault or run.stop_after):
+                            run.close_deadline is not None or run.stop_fault or run.stop_after):
                         return {"state": "error", "message": "Wait for confirmed stop before resume"}
                     run.enabled_after = self._wall_ms()
                     run.blocked.clear()
-            return self._describe(key, card.run)
+            return self._describe(key, card)
 
     def _open(self, key, card, selection, args, epoch, concrete_instance):
         if args.get("confirm_motion") is False or (
@@ -374,9 +379,9 @@ class FrankaServoPlugin:
                 raise RuntimeError("Servo start was cancelled")
             card.run = run
         try:
-            run.arm = self._manager.acquire(ip, run.owner, exclusive=True)
+            run.arm = self._manager.acquire(ip, run.owner, exclusive=True, reason="servo control")
             self._require_enabled(run)
-            run.hand = self._hand_manager.acquire(ip, run.owner, exclusive=True)
+            run.hand = self._hand_manager.acquire(ip, run.owner, exclusive=True, reason="servo control")
             self._require_enabled(run)
             run.sink = ControlSink(run.descriptor, lambda values, _: run.points.append(values),
                                    on_abort=lambda: self._request_stop(run),
@@ -385,6 +390,7 @@ class FrankaServoPlugin:
             if self._ros2 is not None:
                 self._open_ros(key, card, run)
             self._require_enabled(run)
+            card.stop_error = None
         except Exception:
             self._release(card, run)
             raise
@@ -639,7 +645,8 @@ class FrankaServoPlugin:
         run.stop_sample = None
 
     def _cancel(self, run, reason):
-        run.error = reason
+        if not run.stop_fault:
+            run.error = reason
         if run.identity is not None and not run.sink.sync_abort_token:
             run.sink.invalidate_sync(*run.identity, reason=reason)
         self._request_stop(run)
@@ -676,11 +683,16 @@ class FrankaServoPlugin:
         with card.lock:
             try:
                 run = card.run
-                if run:
+                if run and run.close_deadline is None:
                     if action == "stop":
-                        run.closing = True
-                    self._cancel(run, f"Servo {action}")
-                return self._describe(key, card.run)
+                        run.close_deadline = self._mono() + SHUTDOWN_GRACE_S
+                    try:
+                        self._cancel(run, f"Servo {action}")
+                    except Exception as exc:
+                        run.stop_fault = True
+                        run.error = f"Servo {action} failed: {exc}"
+                        log.exception("FR3 Servo %s could not request a stop", key)
+                return self._describe(key, card)
             finally:
                 with self._lock:
                     card.pending_halts -= 1
@@ -722,12 +734,17 @@ class FrankaServoPlugin:
         with card.lock:
             if card.run is not run:
                 return {}
+            if self._finish_closing(card, run):
+                return {}
             try:
                 return self._sample_and_publish(card, run)
             except Exception as exc:
                 self._cancel(run, f"Servo feedback error: {exc}")
                 log.exception("FR3 Servo feedback failed")
                 return {}
+            finally:
+                if card.run is run:
+                    self._finish_closing(card, run)
 
     def _sample_and_publish(self, card, run):
         sink = run.sink
@@ -746,6 +763,8 @@ class FrankaServoPlugin:
             if sample is None or not _stationary(sample.arm):
                 run.stop_sample = None
             stopped = bool(fresh and self._stopped(run, sample))
+            if self._finish_closing(card, run):
+                return result
             if stopped:
                 token = sink.sync_abort_token
                 if token is None or self._publish_feedback(run, sample, result, token=token, aborted=True):
@@ -782,8 +801,6 @@ class FrankaServoPlugin:
                 run.last_receipt_at = self._mono()
             if lag > 1.4:
                 run.receipts = None
-        if run.closing and run.stop_after is None and run.receipts is None:
-            self._release(card, run)
         return result
 
     def _publish_feedback(self, run, sample, result, **flags):
@@ -814,23 +831,39 @@ class FrankaServoPlugin:
         if publisher is not None:
             publisher(payload)
 
+    def _finish_closing(self, card, run, *, force=False):
+        if not force and run.close_deadline is None:
+            return False
+        if run.stop_after is not None or run.stop_fault:
+            if not force and self._mono() < run.close_deadline:
+                return False
+            detail = "Arm/Hand stop was not confirmed before Servo teardown"
+            card.stop_error = f"{detail}: {run.error}" if run.error else detail
+            log.error("FR3 Servo %s: %s", run.ip, card.stop_error)
+        elif not force and run.receipts is not None:
+            return False  # Keep the normal, measured receipt available for its short DDS replay.
+        self._release(card, run)
+        return True
+
     def _release(self, card, run):
         # Stop invalidates callbacks before we destroy the node or release ownership.
         run.blocked.set()
         card.run = None
-        try:
-            if run.node is not None:
-                try:
-                    self._ros2.executor_core.remove_node(run.node)
-                finally:
-                    run.node.destroy_node()
-        finally:
+        cleanup = []
+        if run.node is not None:
+            cleanup.extend((("ROS remove node", self._ros2.executor_core.remove_node, (run.node,)),
+                            ("ROS destroy node", run.node.destroy_node, ())))
+        for endpoint, manager, session in (("Hand", self._hand_manager, run.hand),
+                                           ("Arm", self._manager, run.arm)):
+            if session is not None:
+                cleanup.append((endpoint, manager.release, (run.ip, run.owner)))
+        for endpoint, close, args in cleanup:
             try:
-                if run.hand is not None:
-                    self._hand_manager.release(run.ip, run.owner)
-            finally:
-                if run.arm is not None:
-                    self._manager.release(run.ip, run.owner)
+                close(*args)
+            except Exception as exc:
+                error = f"{endpoint} cleanup failed: {exc}"
+                card.stop_error = f"{card.stop_error}; {error}" if card.stop_error else error
+                log.exception("FR3 Servo %s: %s", run.ip, error)
 
     def stop(self):
         with self._lock:
@@ -838,20 +871,17 @@ class FrankaServoPlugin:
             cards = list(self._cards.items())
             for _, card in cards:
                 self._gate_halt(card)
-        self._halt_all(cards, "stop")
-        # Final process teardown has a bounded grace period even if feedback is
-        # lost. A missing confirmation never creates an abort receipt.
-        deadline = time.monotonic() + SHUTDOWN_GRACE_S
-        while any(card.run for _, card in cards):
-            if time.monotonic() >= deadline or self._ros2 is None:
-                break
+        try:
+            self._halt_all(cards, "stop")
+            deadline = time.monotonic() + SHUTDOWN_GRACE_S
+            while self._ros2 is not None and time.monotonic() < deadline and any(card.run for _, card in cards):
+                for _, card in cards:
+                    run = card.run
+                    if run is not None:
+                        self._tick(card, run)
+                time.sleep(.02)
+        finally:
             for _, card in cards:
-                if card.run:
-                    self._tick(card, card.run)
-            time.sleep(.02)
-        for key, card in cards:
-            with card.lock:
-                if card.run:
-                    if card.run.stop_after is not None:
-                        log.error("FR3 Servo %s shut down without confirmed arm/Hand stop", key)
-                    self._release(card, card.run)
+                with card.lock:
+                    if card.run is not None:
+                        self._finish_closing(card, card.run, force=True)
