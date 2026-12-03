@@ -21,6 +21,21 @@ STRIDE = HEADER.size + CAPACITY
 MAX_LINE = 1024 * 1024
 
 
+def validate_reset(*, randomize=False, seed=None, ball_pos=None):
+    if type(randomize) is not bool:
+        raise ValueError('randomize must be a boolean')
+    if seed is not None and type(seed) is not int:
+        raise ValueError('seed must be an integer')
+    if ball_pos is not None:
+        if (not isinstance(ball_pos, (list, tuple)) or len(ball_pos) != 2
+                or any(type(value) not in (int, float) for value in ball_pos)):
+            raise ValueError('ball_pos must contain two finite numbers')
+        x, y = ball_pos
+        if not (.295 <= x <= .415 and .27 <= y <= .45
+                and (abs(x - .190) >= .095 or abs(y - .361) >= .105)):
+            raise ValueError('ball_pos is outside the safe workcell range')
+
+
 def _reject_constant(value):
     raise ValueError(f'invalid IPC number: {value}')
 

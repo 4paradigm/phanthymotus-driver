@@ -4,7 +4,7 @@ import sys
 
 import yaml
 
-from franka.fr3_sim.bridge import build_bundle
+from franka.fr3_sim.bridge import VPD_ACTION, build_bundle, describe
 
 REPO = Path(__file__).resolve().parents[1]
 ROOT = REPO / 'franka/fr3_sim'
@@ -34,6 +34,7 @@ def test_driver_image_copies_modules_but_no_local_model_assets():
     assert manifest['mcp_url'] == 'http://localhost:15712/mcp'
     assert manifest['cards'] == [{key: item[key] for key in ('name', 'type')}
                                  for item in build_bundle().get_all_tools()]
+    assert {'topic': VPD_ACTION, 'format': 'control/joint'} in describe()['topic_out']
     dockerfile = (ROOT / 'Dockerfile').read_text()
     files = {'__init__.py', 'ipc.py', 'engine.py', 'bridge.py', 'driver.yaml'}
     image_copy = next(line.split() for line in dockerfile.splitlines() if line.endswith('/work/franka/fr3_sim/'))

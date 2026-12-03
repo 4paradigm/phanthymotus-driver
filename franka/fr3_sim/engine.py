@@ -6,10 +6,13 @@ from ctypes import cast, c_void_p
 from io import BytesIO
 import math
 import os
+import random
 import time
 from uuid import uuid4
 
 import numpy as np
+
+from .ipc import validate_reset
 
 # Same margin-adjusted limits as franka/fr3/servo.py; no hardware imports.
 LOWER = tuple(q + .01 for q in (-2.9007, -1.8361, -2.9007, -3.077, -2.8763, .4398, -3.0508))
@@ -208,7 +211,17 @@ class Engine:
                 self._last_tick += ticks * dt
                 self.mj.mj_step(self.model, self.data, nstep=min(ticks, max(1, int(.1 / dt))))
 
-    def reset(self):
+    def reset(self, *, randomize=False, seed=None, ball_pos=None):
+        validate_reset(randomize=randomize, seed=seed, ball_pos=ball_pos)
+        joint = None
+        if ball_pos is not None or randomize:
+            jid = self.mj.mj_name2id(self.model, self.mj.mjtObj.mjOBJ_JOINT, 'pingpong_ball_joint')
+            if jid < 0 or self.model.jnt_type[jid] != self.mj.mjtJoint.mjJNT_FREE:
+                raise ValueError('Scene requires a free pingpong_ball_joint to set ball position')
+            joint = self.model.joint(jid)
+            if ball_pos is None:
+                rng = random.Random(seed)
+                ball_pos = (rng.uniform(.305, .405), rng.uniform(.290, .440))
         self._observation = None
         self.mj.mj_resetDataKeyframe(self.model, self.data, self.home)
         q = self.data.qpos[self.qpos]
@@ -218,10 +231,17 @@ class Engine:
         self.data.qpos[self.finger_qpos] = HAND_OPEN / 2
         self.closed_target = False
         self._set_width(HAND_OPEN)
+        if joint is not None:
+            pos, vel = int(joint.qposadr[0]), int(joint.dofadr[0])
+            self.data.qpos[pos:pos+7] = [*ball_pos, .020, 1, 0, 0, 0]
+            self.data.qvel[vel:vel+6] = 0.
         self.mj.mj_forward(self.model, self.data)
         self._last_tick = self._now_mono()
-        return {'clock_mode': self.clock_mode, 'sim_time_ns': self._sim_ns(),
-                'timestep_ns': round(self.model.opt.timestep * 1_000_000_000)}
+        result = {'clock_mode': self.clock_mode, 'sim_time_ns': self._sim_ns(),
+                  'timestep_ns': round(self.model.opt.timestep * 1_000_000_000)}
+        if self.objects:
+            result['objects'] = {name: self.data.xpos[bid].tolist() for name, bid in self.objects.items()}
+        return result
 
     def set_clock_mode(self, mode):
         if mode not in ('realtime', 'stepped'):

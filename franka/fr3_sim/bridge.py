@@ -17,12 +17,15 @@ from common.control.descriptor import SYNC_SCHEMA
 from common.control.sync_chunk import identity
 from common.vendor_runtime import DriverBundle, action_schema, make_handler, start_registration, tool
 
+from .ipc import validate_reset
+
 
 PREFIX = "/fr3_sim"
 INPUT = PREFIX + "/control/joint"
 STATE = PREFIX + "/servo/state/joint"
 READY = PREFIX + "/servo/sync/ready"
 RECEIPT = PREFIX + "/servo/sync/receipt"
+VPD_ACTION = PREFIX + "/vision_pick_and_drop/control/joint"
 CAMERAS = {name: PREFIX + f"/camera/{name}/compressed" for name in ("top", "wrist")}
 DRIVER_ID = "franka-fr3-sim-driver"
 TOPIC = re.compile(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+")
@@ -67,7 +70,7 @@ def describe():
         "control_interface": build_descriptor(),
         "topic_in": [{"format": "control/joint", "topic": INPUT}],
         "topic_out": [{"format": fmt, "topic": topic} for fmt, topic in (
-            ("state/joint", STATE), ("sync/ready", READY), ("sync/receipt", RECEIPT),
+            ("state/joint", STATE), ("sync/ready", READY), ("sync/receipt", RECEIPT), ("control/joint", VPD_ACTION),
             *(("image/jpeg", topic) for topic in CAMERAS.values()))],
         "camera_info": cameras,
         "camera_map": [{"camera_id": entry["id"], "role": role, "cam_key": key}
@@ -83,19 +86,23 @@ class ServoState:
     def __init__(self):
         self.lock = threading.Lock()
         self.paused = self.stopped = self.pause_pending = self.reset_pending = False
+        self.reset_args = {}
         self.input_topic = INPUT
         self.scene_objects = {}
         self.sync_active = False
         self.pick_job = self.pick_result = self.pick_observation = None
+        self.pick_enabled = True
         self.holding_object_possible = False
 
     def get_tools(self):
         schema = action_schema({
             "pause": ([], "Pause FR3 simulation servo and hold position."),
             "resume": ([], "Resume accepting sync_chunk commands."),
-            "reset": ([], "Cancel the active chunk and reset the simulation to home."),
+            "reset": (["randomize", "seed", "ball_pos"], "Reset home with optional ball placement."),
         }, {"input_topic": {"type": "string"}, "input_topics": {
-            "type": "array", "items": {"type": "string"}, "minItems": 1}})
+            "type": "array", "items": {"type": "string"}, "minItems": 1},
+            "randomize": {"type": "boolean", "default": False}, "seed": {"type": "integer"},
+            "ball_pos": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}})
         schema.update({"x-resource": ["arm", "gripper"], "x-hooks": {
             hook: {"action": "pause"} for hook in ("on_interrupt_motion", "on_interrupt_all")}})
         return [tool("servo", "actuator", "FR3 simulation joint servo", schema,
@@ -126,6 +133,14 @@ class ServoState:
             elif action in ("resume", "start"):
                 self.paused = self.stopped = False
             elif action == "reset":
+                options = {key: args[key] for key in ("randomize", "seed", "ball_pos") if key in args}
+                try:
+                    if any(value is None for value in options.values()):
+                        raise ValueError('Reset options must not be null')
+                    validate_reset(**options)
+                except ValueError as exc:
+                    return {"state": "error", "message": str(exc)}
+                self.reset_args = options
                 self.reset_pending = self.pause_pending = True
             lifecycle = "idle" if self.stopped else "paused" if self.paused else "ready"
             topic, objects = self.input_topic, self.scene_objects
@@ -138,7 +153,7 @@ class ServoState:
 
 def _valid_input(topic):
     return (isinstance(topic, str) and TOPIC.fullmatch(topic) is not None
-            and topic not in (STATE, READY, RECEIPT, *CAMERAS.values()))
+            and topic not in (STATE, READY, RECEIPT, VPD_ACTION, *CAMERAS.values()))
 
 
 class CameraCard:
@@ -165,6 +180,10 @@ class PickPlaceCard:
     def __init__(self, state):
         self.state = state
 
+    @staticmethod
+    def _ports():
+        return dict(topic_in=[], topic_out=[{'topic': VPD_ACTION, 'format': 'control/joint'}])
+
     def get_tool(self):
         start = ['start_point_x', 'start_point_y']
         target = ['target_point_x', 'target_point_y']
@@ -186,23 +205,30 @@ class PickPlaceCard:
                        'allOf': [{'if': {'properties': {'action': {'enum': ['observe', 'grab_to', 'grab_by']}}},
                                   'then': {'required': ['confirm_motion']}}]})
         return {**tool('vision_pick_and_drop', 'actuator', 'MuJoCo wrist depth pick and place', schema),
-                'topic_in': [], 'topic_out': []}
+                **self._ports()}
 
     def dispatch(self, action, args):
         state = self.state
         with state.lock:
             active = state.pick_job
-            if action in ('info', 'start', 'config'):
-                return dict(state='running' if active else 'idle', phase=active['phase'] if active else None,
+            if action in ('info', 'start', 'stop', 'config', 'cancel'):
+                if action == 'start':
+                    state.pick_enabled = True
+                elif action == 'stop':
+                    state.pick_enabled = False
+                    state.pick_observation = None
+                if active and action in ('cancel', 'stop'):
+                    active['cancel'] = True
+                return dict(state='running' if active else 'ready' if state.pick_enabled else 'idle',
+                            simulation_only=True, scene_objects=state.scene_objects, **self._ports(),
+                            phase=active['phase'] if active else None,
                             observation_id=(state.pick_observation or {}).get('observation_id'),
                             observation_required=state.pick_observation is None,
                             last_result=state.pick_result, holding_object_possible=state.holding_object_possible)
-            if action in ('cancel', 'stop'):
-                if active:
-                    active['cancel'] = True
-                return dict(state='running' if active else 'idle')
             if action not in ('observe', 'grab_to', 'grab_by') or args.get('confirm_motion') is not True:
                 return dict(state='error', message='A supported action and confirm_motion=true are required')
+            if not state.pick_enabled:
+                return dict(state='error', message='Start the pick-and-place card first')
             if active or state.sync_active or state.paused or state.pause_pending:
                 return dict(state='error', message='Simulation servo is busy or paused')
             if state.holding_object_possible:
@@ -233,7 +259,7 @@ class PickPlaceCard:
             if action == 'observe':
                 state.pick_observation = None
         if action != 'observe':
-            return dict(state='running', action_id=job['id'])
+            return dict(state='running', action_id=job['id'], **self._ports())
         if job['event'].wait(timeout):
             return job['response']
         with state.lock:
@@ -311,26 +337,31 @@ class SimBridge:
                                      holding_object_possible=holding, **result)
             job['response'] = dict(state='ready' if status == 'completed' else 'error', action=job['action'],
                                    action_id=job['id'], observation_required=observation is None,
-                                   observation_id=(observation or {}).get('observation_id'), result=state.pick_result)
+                                   observation_id=(observation or {}).get('observation_id'),
+                                   result=state.pick_result, **PickPlaceCard._ports())
             state.pick_job = None
             job['event'].set()
 
-    def _pick_tick(self, job, q, hand, stationary, objects):
+    def _pick_tick(self, job, q, hand, stationary, objects, stamp, stamp_ns):
         width = hand['width']
+        phase = job['phase']
+        values = job.get('command', [*q, float(job['closed'])])
 
         def advance(phase):
             with self.state.lock:
                 job.update(phase=phase, target=None, ticks=0, width=None)
 
         def apply(q_target, closure):
+            nonlocal values
             with self.state.lock:
                 if job['cancel'] or self.state.pause_pending or self.state.paused or time.monotonic() >= job['deadline']:
                     return False
-                self._setpoint([*q_target, closure])
+                values = [*q_target, closure]
+                self._setpoint(values)
+                job['command'] = values
                 return True
 
         try:
-            phase = job['phase']
             if not job['ticks'] and phase in ('observe', 'plan') and hand.get('grasped_object'):
                 job['closed'] = True
                 raise ValueError('Gripper is already holding an object')
@@ -344,7 +375,8 @@ class SimBridge:
             if phase in ('close_gripper', 'open_gripper'):
                 closing = phase == 'close_gripper'
                 if not job['ticks']:
-                    if apply(q, float(closing)):
+                    waypoint = 'grasp' if closing else 'place'
+                    if apply(job['plan']['waypoints'][waypoint], float(closing)):
                         job['closed'] = True
                         job['ticks'] = 1
                     return
@@ -397,10 +429,15 @@ class SimBridge:
             self._hold()
             result = {k: job[k] for k in ('grasped_width_m', 'grasped_object') if k in job}
             self._finish_pick(job, 'failed', message=str(exc), **result)
+        finally:
+            self.publish(VPD_ACTION, dict(schema='motus.control/1', kind='joint_command', mode='joint_position',
+                         source='vision_pick_and_drop', dof=8, joint_names=JOINT_NAMES,
+                         stamp_ms=stamp, stamp_ns=stamp_ns, phase=phase, values=values))
 
     def tick(self):
         with self.state.lock:
             paused, stop, reset = self.state.paused, self.state.pause_pending, self.state.reset_pending
+            reset_args = self.state.reset_args
             self.state.pause_pending = self.state.reset_pending = False
             if reset:
                 self.state.pick_observation = None
@@ -420,7 +457,7 @@ class SimBridge:
         # does not jump the watchdog, but a stalled bridge still expires.
         self.sink.tick()
         if reset:
-            self.client.request("reset")
+            self.client.request("reset", **reset_args)
             with self.state.lock:
                 self.state.holding_object_possible = False
             self.previous_width = None
@@ -512,7 +549,7 @@ class SimBridge:
                     self.hand_goal = point[7] > GRASP_OFF if grasped else point[7] >= GRASP_ON
                     self.index += 1
         if job is not None and not cancelled:
-            self._pick_tick(job, q, hand, stationary, obs.get('objects', {}))
+            self._pick_tick(job, q, hand, stationary, obs.get('objects', {}), stamp, stamp_ns)
 
 
 def main():
@@ -552,7 +589,7 @@ def main():
         receipt_qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE,
                                  durability=DurabilityPolicy.TRANSIENT_LOCAL)
         writers = {topic: node.create_publisher(String, topic, receipt_qos if topic == RECEIPT else best_effort)
-                   for topic in (STATE, READY, RECEIPT)}
+                   for topic in (STATE, READY, RECEIPT, VPD_ACTION)}
         writers.update({topic: node.create_publisher(CompressedImage, topic, best_effort)
                         for topic in CAMERAS.values()})
         frames = {topic: f"fr3_sim_{name}_rgb_optical" for name, topic in CAMERAS.items()}

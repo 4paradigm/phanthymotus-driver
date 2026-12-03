@@ -201,7 +201,7 @@ def test_actual_hand_hysteresis_arm_bounds_and_dual_jpeg(scene):
 def test_scene_objects_report_world_positions_and_reset(scene):
     pytest.importorskip('PIL.Image')
     text = scene.read_text().replace('</worldbody>', '''
-      <body name="pingpong_ball" pos=".351 .379 .020"><freejoint/>
+      <body name="pingpong_ball" pos=".351 .379 .020"><freejoint name="pingpong_ball_joint"/>
         <geom size=".020" mass=".005"/></body>
       <body name="cardboard_box" pos=".190 .361 0"><geom size=".02"/></body>
       </worldbody>''').replace('-.78 0 0"', '-.78 0 0 .351 .379 .020 1 0 0 0"')
@@ -214,7 +214,12 @@ def test_scene_objects_report_world_positions_and_reset(scene):
         assert start['cardboard_box'] == pytest.approx((.190, .361, 0))
         engine.data.qpos[9] += .1
         assert engine.read_obs()['objects']['pingpong_ball'][0] == pytest.approx(.451)
-        engine.reset()
+        sample = engine.reset(randomize=True, seed=42)['objects']['pingpong_ball']
+        assert sample == engine.reset(randomize=True, seed=42)['objects']['pingpong_ball']
+        assert sample != engine.reset(randomize=True, seed=43)['objects']['pingpong_ball']
+        assert .305 <= sample[0] <= .405 and .290 <= sample[1] <= .440 and sample[2] == .020
+        assert engine.reset(ball_pos=[.33, .35])['objects']['pingpong_ball'] == [.33, .35, .020]
+        assert engine.reset()['objects'] == start
         assert engine.read_obs()['objects'] == start
     finally:
         engine.close()

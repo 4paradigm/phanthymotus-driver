@@ -60,6 +60,13 @@ def test_mcp_cards_and_topic_validation_without_ros():
             assert rpc('initialize')['serverInfo']['name'] == 'franka-fr3-sim'
             servo, cameras, pick = rpc('tools/list')['tools']
             assert pick['name'] == 'vision_pick_and_drop' and pick['type'] == 'actuator'
+            port = [{'topic': sim.VPD_ACTION, 'format': 'control/joint'}]
+            assert pick['topic_out'] == port
+            assert call('start', pick['name'])['state'] == 'ready'
+            assert call('stop', pick['name'])['state'] == 'idle'
+            assert call('info', pick['name'])['topic_out'] == port
+            assert call('observe', pick['name'], confirm_motion=True)['state'] == 'error'
+            assert call('start', pick['name'])['topic_out'] == port
             assert pick['inputSchema']['x-completion'] == {'actions': ['grab_to', 'grab_by'], 'timeout': 120}
             assert call('observe', pick['name'])['state'] == 'error'
             assert servo['name'] == 'servo' and servo['topic_in'] == [{'format': 'control/joint'}]
@@ -71,7 +78,7 @@ def test_mcp_cards_and_topic_validation_without_ros():
             assert info['control_interface'] == info['control_descriptor'] == sim.build_descriptor()
             assert call('pause')['state'] == 'paused'
             for args in (dict(input_topic='relative'), dict(input_topic=sim.STATE),
-                         dict(input_topic='/bad/2segment'), dict(input_topics=[]),
+                         dict(input_topic='/bad/2segment'), dict(input_topics=[]), dict(input_topic=sim.VPD_ACTION),
                          dict(input_topics=['/valid', sim.READY]),
                          dict(input_topic='/one', input_topics=['/two'])):
                 assert call('start', **args)['state'] == 'error'
@@ -115,7 +122,8 @@ class Engine:
             self.commands.append(args["action"])
             return {"applied": True}
         if op == "reset":
-            self.ball = [.351, .379, .020]
+            self.reset_args = args
+            self.ball = [*args.get('ball_pos', [.351, .379]), .020]
             self.resets += 1
             return {}
         assert op == "read_obs"
@@ -198,11 +206,16 @@ def test_pick_observe_grab_and_ownership(rig, monkeypatch, terminal):
             name, {'action': 'observe', 'confirm_motion': True})), daemon=True)
         worker.start()
     for _ in range(80):
+        observing = bundle.dispatch(name, {'action': 'info'})['state'] == 'running'
+        before = len(engine.history(sim.VPD_ACTION))
         tick()
+        if observing:
+            assert len(engine.history(sim.VPD_ACTION)) == before + 1
         worker.join(.002)
         if responses:
             break
     assert responses[0]['observation_id'] == 'frame'
+    assert any(action['phase'] == 'observe' for action in engine.history(sim.VPD_ACTION))
     call = dict(action='grab_to', confirm_motion=True, observation_id='frame',
                 start_point_x=0., start_point_y=0., target_point_x=.2, target_point_y=.3)
     started = bundle.dispatch(name, call)
@@ -215,9 +228,21 @@ def test_pick_observe_grab_and_ownership(rig, monkeypatch, terminal):
             assert not tick()['ready']
             assert engine.commands[-1] is None and engine.grasped
             break
-        if info['state'] == 'idle':
+        if info['state'] == 'ready':
             break
+        before = len(engine.history(sim.VPD_ACTION))
         assert not tick()['ready']
+        assert len(engine.history(sim.VPD_ACTION)) == before + 1
+        action = engine.history(sim.VPD_ACTION)[-1]
+        frame = engine.history(sim.STATE)[-1]
+        assert action['stamp_ns'] == frame['stamp_ns'] == engine.capture_stamp
+        assert all(engine.history(topic)[-1][0] == action['stamp_ns'] for topic in sim.CAMERAS.values())
+        assert action['stamp_ms'] == frame['stamp_ms'] and action['phase'] == info['phase']
+        assert (action['schema'], action['kind'], action['mode'], action['source'], action['dof'], action['joint_names']) == (
+            'motus.control/1', 'joint_command', 'joint_position', name, 8, sim.JOINT_NAMES)
+        assert len(action['values']) == 8
+        if info['phase'] in ('close_gripper', 'lift', 'open_gripper'):
+            assert action['values'][-1] == (0. if info['phase'] == 'open_gripper' else 1.)
     info = bundle.dispatch(name, {'action': 'info'})
     assert info['observation_required'] and info['last_result']['action_id'] == started['action_id']
     assert info['last_result']['status'] == terminal
@@ -227,6 +252,25 @@ def test_pick_observe_grab_and_ownership(rig, monkeypatch, terminal):
         assert info['last_result']['status'] == 'completed'
         assert info['last_result']['grasped_object'] == 'pingpong_ball'
         assert info['last_result']['grasped_width_m'] == .04 and engine.q == list(sim.OBS_Q)
+        assert {a['phase'] for a in engine.history(sim.VPD_ACTION)} >= {'close_gripper', 'lift', 'open_gripper'}
+
+
+def test_reset_passes_valid_options_only(rig):
+    engine, bridge, tick = rig
+    bundle = sim.build_bundle(bridge.state)
+    for args in ({'ball_pos': [.29, .35]}, {'ball_pos': [.33, float('nan')]}, {'seed': True},
+                 {'randomize': 1}, {'ball_pos': None}):
+        assert bundle.dispatch('servo', {'action': 'reset', **args})['state'] == 'error'
+    tick()
+    assert engine.resets == 0
+    options = {'randomize': True, 'seed': 42, 'ball_pos': [.33, .35]}
+    assert bundle.dispatch('servo', {'action': 'reset', **options})['state'] == 'ready'
+    assert engine.resets == 0
+    tick()
+    assert engine.reset_args == options and engine.ball == [.33, .35, .020]
+    bundle.dispatch('servo', {'action': 'reset'})
+    tick()
+    assert engine.reset_args == {} and engine.ball == [.351, .379, .020]
 
 
 def command(engine, observation, *, chunk=1, size=1, budget=3_000):
