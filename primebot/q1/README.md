@@ -20,6 +20,19 @@ Readings come from `/aima/hal/bms/state` (`aimdk_msgs/msg/Bms`). The `battery` o
 resume publishing. `battery.state` is `waiting` before the first sample, `live` while the
 sample is at most 5 s old and `stale` after that; `age_s` gives the sample age.
 
+## Head touch
+
+Drag the `touch` sensor from the Q1 driver group. The monitor displays two JSON outputs.
+
+| Topic | Data |
+| --- | --- |
+| `/primebot_q1/touch/raw` | Each original head single-click report from the SDK, with the vendor sensor ID, event type, sequence and timestamp. |
+| `/primebot_q1/touch` | One `touch_cycle` event and an incremented count per completed contact, when an independent physical contact-level source is configured. |
+
+On a Q1 Explorer, a 150-second observation including two physical releases yielded seven single-click reports, six roughly five seconds apart, and no release event. The [vendor touch interface](https://github.com/PrimebotTech/primebot-q1-sdk/blob/main/docs/zh/接口说明.md) reports no events while idle. With the stock configuration the raw monitor remains usable. The cycle output stays silent and `info` reports why it is unavailable.
+
+To enable release counting, set `ros.head_contact_topic` to a verified single-publisher, reliable `std_msgs/msg/Bool` topic on the vendor domain. It must report an initial released level and every contact transition in order. One low–high–low sequence counts once. A held touch, repeated high levels, or silence cannot complete a cycle. `stop` pauses publication, and `start` accepts new contacts. Physical contact counting awaits a vendor or independent release signal on the robot.
+
 ## Deployment
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
