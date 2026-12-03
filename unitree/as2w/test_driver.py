@@ -11,7 +11,7 @@ import threading
 import time
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 
@@ -2693,6 +2693,88 @@ class TestDriverContracts(unittest.TestCase):
         self.assertEqual(325, payload["current_ma"])
         self.assertNotIn("current", payload)
         self.assertNotIn("current_a", payload)
+
+    def _battery_test_state(self):
+        with (patch("rclpy.node.Node") as ros_node,
+              patch.object(self.device, "ChannelSubscriber"), patch.object(threading, "Thread")):
+            ros_node.return_value.create_publisher.side_effect = lambda *_: Mock()
+            node = self.device._StateNode("test", Mock())
+        sample = types.SimpleNamespace(soc=80, soh=95, current=-2500, cycle=4, temperature=[25],
+                                       bmsvoltage=[48000, 48000, 0], cell_vol=[4000] * 12 + [0] * 28)
+        return node, sample
+
+    @staticmethod
+    def _publish_state_ticks(node, count=1, advance=None):
+        with (patch.object(node._stop_event, "is_set", side_effect=[False] * count + [True]),
+              patch.object(node._stop_event, "wait", side_effect=advance)):
+            node._publish_loop()
+
+    def test_battery_calculation_errors_publish_the_latest_base_fields(self):
+        node, sample = self._battery_test_state()
+        calculate = node._battery_power
+
+        def fail_after_calculation(*args):
+            calculate(*args)
+            raise RuntimeError("injected battery calculation failure")
+
+        with patch.object(self.device.time, "monotonic", lambda: now):
+            for step in range(1441):
+                now = step / 8
+                node._on_bms(sample)
+            self._publish_state_ticks(node)
+            valid = json.loads(node.battery.publish.call_args.args[0].data)
+            self.assertGreater(valid["remaining_runtime_minutes"], 0)
+            with patch.object(node, "_battery_power", side_effect=fail_after_calculation):
+                for soc in range(79, 67, -1):
+                    now += 0.25
+                    sample.soc = soc
+                    node._on_bms(sample)
+                    self._publish_state_ticks(node)
+                    failed = json.loads(node.battery.publish.call_args.args[0].data)
+                    self.assertEqual((soc, -2500, 4, 25), tuple(failed[key] for key in (
+                        "soc", "current_ma", "cycle", "temperature_0")))
+                    self.assertFalse(failed["fresh"])
+                    self.assertIsNone(failed["power_w"])
+                    self.assertIsNone(failed["remaining_runtime_minutes"])
+                    self.assertEqual(valid["discharged_energy_wh"], failed["discharged_energy_wh"])
+            now += 0.125
+            node._on_bms(sample)
+            self._publish_state_ticks(node)
+        recovered = json.loads(node.battery.publish.call_args.args[0].data)
+        self.assertTrue(recovered["fresh"])
+        self.assertEqual(0, recovered["average_power_duration_s"])
+        self.assertEqual(valid["discharged_energy_wh"], recovered["discharged_energy_wh"])
+
+    def test_battery_repeats_the_cached_stale_snapshot_until_recovery(self):
+        node, sample = self._battery_test_state()
+        now, published = 20.0, []
+        node.battery.publish.side_effect = lambda message: published.append((now, json.loads(message.data)))
+
+        def tick(_):
+            nonlocal now
+            now += 1 / self.device._STATE_PUBLISH_HZ
+
+        with patch.object(self.device.time, "monotonic", lambda: now):
+            node._on_bms(sample)
+            self._publish_state_ticks(node, advance=tick)
+            self.assertTrue(published[0][1]["fresh"])
+            with patch.object(node, "_battery_power", wraps=node._battery_power) as calculate:
+                self._publish_state_ticks(node, 210, tick)
+            stale = published[1:]
+            self.assertEqual(3, len(stale))
+            self.assertFalse(stale[0][1]["fresh"])
+            self.assertIsNone(stale[0][1]["power_w"])
+            self.assertEqual([stale[0][1]] * 3, [payload for _, payload in stale])
+            self.assertGreater(stale[0][0] - published[0][0], 1.0)
+            for first, second in zip(stale, stale[1:]):
+                self.assertGreaterEqual(second[0] - first[0], 1.0)
+            calculate.assert_not_called()
+            sample.soc = 75
+            node._on_bms(sample)
+            self._publish_state_ticks(node, 45, tick)
+        self.assertEqual(5, len(published))
+        self.assertTrue(published[-1][1]["fresh"])
+        self.assertEqual(75, published[-1][1]["soc"])
 
     def test_loco_state_does_not_duplicate_imu(self):
         node = self.device._StateNode.__new__(self.device._StateNode)

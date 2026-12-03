@@ -232,6 +232,7 @@ class _StateNode:
         self._latest_low = None
         self._latest_bms = None
         self._bms_received = None
+        self._bms_last_publish_mono = 0.0
         self._battery_samples = deque(maxlen=24000)
         self._discharged_ws = 0.0
         self._latest_sport = None
@@ -299,9 +300,12 @@ class _StateNode:
         wait_for = 1.0 / _STATE_PUBLISH_HZ
         while not self._stop_event.is_set():
             with self._latest_lock:
-                if self._bms_received is not None and time.monotonic() - self._bms_received > 1.0:
-                    self._latest_bms = {**self._latest_bms, **self._battery_power(None)}
+                now = time.monotonic()
+                if self._bms_received is not None and now - self._bms_received > 1.0:
+                    self._latest_bms = {**self._latest_bms, **self._unavailable_battery_power()}
+                    self._bms_received = None
                     self._bms_generation += 1
+                repeat_bms = self._bms_received is None and now - self._bms_last_publish_mono >= 1.0
                 low = self._latest_low
                 bms = self._latest_bms
                 sport = self._latest_sport
@@ -311,9 +315,10 @@ class _StateNode:
             if low is not None and low_generation != self._published_low_generation:
                 self._publish_low(low)
                 self._published_low_generation = low_generation
-            if bms is not None and bms_generation != self._published_bms_generation:
+            if bms is not None and (bms_generation != self._published_bms_generation or repeat_bms):
                 self._publish(self.battery, bms)
                 self._published_bms_generation = bms_generation
+                self._bms_last_publish_mono = time.monotonic()
             if sport is not None and sport_generation != self._published_sport_generation:
                 self._publish_sport(sport)
                 self._published_sport_generation = sport_generation
@@ -409,7 +414,15 @@ class _StateNode:
         if latest_lock is None:
             return self._publish(self.battery, battery)
         with latest_lock:
-            battery.update(self._battery_power(bms), timestamp_ms=int(time.time() * 1000))
+            now = time.monotonic()
+            discharged_ws = self._discharged_ws
+            try:
+                battery.update(self._battery_power(bms, now))
+            except Exception:
+                self._discharged_ws = discharged_ws
+                battery.update(self._unavailable_battery_power())
+            battery["timestamp_ms"] = int(time.time() * 1000)
+            self._bms_received = now
             self._latest_bms = battery
             self._bms_generation += 1
         if getattr(self, "_publisher_thread", None) is None:
@@ -424,9 +437,13 @@ class _StateNode:
         battery.update(self._flat("temperature", getattr(bms, "temperature", [])))
         return battery
 
-    def _battery_power(self, bms):
-        now = time.monotonic()
-        self._bms_received = now if bms is not None else None
+    def _unavailable_battery_power(self):
+        self._battery_samples.clear()
+        return dict(voltage_v=None, soh_percent=None, power_w=None, fresh=False,
+                    average_power_duration_s=0.0, average_power_w_180s=None,
+                    discharged_energy_wh=self._discharged_ws / 3600, remaining_runtime_minutes=None)
+
+    def _battery_power(self, bms, now):
         pack, cells = (getattr(bms, field, None) or () for field in ("bmsvoltage", "cell_vol"))
         readings = (*pack[:2], sum(cells[:12]))
         voltage = (pack[0] / 1000 if len(pack) == 3 and pack[2] == 0 and len(cells) == 40
