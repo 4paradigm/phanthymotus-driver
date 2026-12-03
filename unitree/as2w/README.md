@@ -211,8 +211,9 @@ and `stop` response makes that split explicit with `always_on=true`,
 `stream_state`, and `physical_shutdown=driver_bundle_stop`.
 
 For `led.set_color`, omitted or blank RGB fields use the schema default `0`.
-An effective `0,0,0` request is normalized to `off`, sent to the robot, and
-kept alive as black so firmware timeout cannot restore its default LED state.
+With `target=default` (also used when omitted), an effective `0,0,0` request
+is normalized to `off`, sent to the robot, and kept alive as black so firmware
+timeout cannot restore its default LED state.
 
 The LED card also declares the platform's existing interaction hooks:
 
@@ -226,20 +227,30 @@ Automatic feedback is enabled initially, and starts sending colors when the
 first hook arrives. The existing 0.5-second keepalive also restores white
 after the error indication; an immediately following `on_idle` cannot erase
 the red indication. A new `on_thinking` starts the next request's blue light.
-`set_color` and `off` enter manual mode and keep their selected color despite
-hooks; `auto` resumes the latest interaction state. `info` reports `mode`,
-`interaction_state`, the selected `color`, and the last SDK `ret`/`error`.
+`set_color` with `target=default` and `off` enter manual mode and keep their
+selected color despite hooks; `auto` resumes the latest interaction state.
+`info` reports `mode`, `interaction_state`, the selected `color`, and the last
+SDK `ret`/`error`.
 These are command results, not a physical LED readback.
 
-Use `set_state_color` with `state` (`thinking`, `idle`, or `error`) and
-`red`, `green`, `blue` (0-255) to customize each automatic color. For example,
-`state=thinking, red=0, green=255, blue=0` makes processing green. Missing or
-blank RGB fields default to 0, and values are clamped to 0-255, just like
-`set_color`. This keeps the current mode and interaction state: automatic
-mode immediately refreshes the active state's color; manual mode retains its
-selected color until `auto`. `info.state_colors` lists the configured palette.
-Colors are kept for the current driver session; restarting restores the
-defaults above. The error indication still lasts 3 seconds.
+Use the `set_color` action's `target` dropdown with `red`, `green`, `blue`
+(0-255) for all color settings:
+
+| `target` | Effect |
+| --- | --- |
+| `default` | Set manual RGB, preserving the original behavior when `target` is omitted. |
+| `idle` | Configure the color for the end of a processing turn. |
+| `thinking` | Configure the color while processing a request. |
+| `error` | Configure the 3-second error indication color. |
+
+For example, `target=thinking, red=0, green=255, blue=0` makes processing
+green. Missing or blank RGB fields default to 0, and values are clamped to
+0-255. The three interaction-state targets keep the current mode and
+interaction state: automatic mode immediately refreshes the active state's
+color; manual mode retains its selected color until `auto`.
+`info.state_colors` lists the configured palette. Colors are kept for the
+current driver session; restarting restores the defaults above. The `state`
+action still accepts only `idle`, `thinking`, or `error` for hooks and testing.
 
 This uses the existing `x-hooks` mechanism without platform changes. The colors
 describe interaction state only: `on_idle` also runs after exceptions and does
