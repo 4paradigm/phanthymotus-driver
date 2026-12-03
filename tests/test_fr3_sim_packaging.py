@@ -47,7 +47,15 @@ def test_driver_image_copies_modules_but_no_local_model_assets():
     assert '/opt/fr3-engine/bin/python -m franka.fr3_sim.engine' in dockerfile
     assert '/usr/bin/python3 -m franka.fr3_sim.bridge' in dockerfile
     assert '/dev/shm/fr3-sim.' in dockerfile
+    assert 'ghcr.io' not in dockerfile and 'codeload.github.com' not in dockerfile
+    for arg in ('APT_MIRROR', 'ROS_APT_MIRROR', 'PYPI_MIRROR',
+                'UV_PYTHON_INSTALL_MIRROR', 'MENAGERIE_GIT_URL'):
+        assert f'ARG {arg}=' in dockerfile
+    assert 'git sparse-checkout set franka_fr3 franka_emika_panda' in dockerfile
+    assert 'git fetch --depth=1 --filter=blob:none' in dockerfile
+    assert 'test "$(git rev-parse HEAD)" = "$pin"' in dockerfile
     assert 'sha256sum -c' in dockerfile
-    assert 'ARG UV_INDEX_URL=""' in dockerfile
-    assert 'uv pip install ${UV_INDEX_URL:+--default-index "$UV_INDEX_URL"}' in dockerfile
-    assert 'apt-get install -y --no-install-recommends libegl1 libgl1 libopengl0' in dockerfile
+    assert 'assert (model.nq, model.nu) == (9, 8)' in dockerfile
+    assert 'pip3 install --no-cache-dir -i "${PYPI_MIRROR}" uv==0.9.18' in dockerfile
+    assert 'uv pip install --default-index "${PYPI_MIRROR}" --only-binary=:all:' in dockerfile
+    assert 'libegl1 libgl1 libopengl0' in dockerfile

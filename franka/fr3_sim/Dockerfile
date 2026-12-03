@@ -1,38 +1,57 @@
 # Build context: this directory plus common/ staged by the repo build script.
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
-FROM ghcr.io/astral-sh/uv:0.9.18 AS uv
 FROM ${ROS_BASE_IMAGE}
 
-ARG UV_INDEX_URL=""
-COPY --from=uv /uv /usr/local/bin/uv
+ARG APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports
+ARG ROS_APT_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/ros2/ubuntu
+ARG PYPI_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple/
+ARG UV_PYTHON_INSTALL_MIRROR=https://registry.npmmirror.com/-/binary/python-build-standalone
+ARG MENAGERIE_GIT_URL=https://ghfast.top/https://github.com/google-deepmind/mujoco_menagerie.git
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python \
     UV_CACHE_DIR=/tmp/fr3-uv-cache \
     PYTHONPATH=/work \
     PYTHONUNBUFFERED=1 \
     MUJOCO_GL=egl \
     PYOPENGL_PLATFORM=egl
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends libegl1 libgl1 libopengl0 \
+RUN if [ -f /etc/apt/sources.list ]; then \
+        sed -i -E "s@https?://(mirrors\.tencentyun\.com|ports\.ubuntu\.com)/ubuntu-ports@${APT_MIRROR}@g" /etc/apt/sources.list; \
+    fi \
+    && find -L /etc/apt/sources.list.d -type f \( -name '*.list' -o -name '*.sources' \) \
+        -exec sed -i --follow-symlinks -E "s|https?://packages\.ros\.org/ros2/ubuntu|${ROS_APT_MIRROR}|g" {} + \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl git python3-pip libegl1 libgl1 libopengl0 \
     && rm -rf /var/lib/apt/lists/*
-RUN uv python install 3.11.14 \
+RUN pip3 install --no-cache-dir -i "${PYPI_MIRROR}" uv==0.9.18 \
+    && UV_PYTHON_INSTALL_MIRROR="${UV_PYTHON_INSTALL_MIRROR}" uv python install 3.11.14 \
     && uv venv /opt/fr3-engine --python 3.11.14 \
-    && uv pip install ${UV_INDEX_URL:+--default-index "$UV_INDEX_URL"} --python /opt/fr3-engine/bin/python 'mujoco==4.1.0' 'Pillow==13.0.0' \
+    && uv pip install --default-index "${PYPI_MIRROR}" --only-binary=:all: \
+        --python /opt/fr3-engine/bin/python 'mujoco==4.1.0' 'Pillow==13.0.0' \
     && uv cache clean \
     && /usr/bin/python3 -c 'import sys; assert sys.version_info[:2] == (3, 10)'
 
 RUN <<'SH'
 set -eu
 pin=98a70c569c4c1b6da467a20012f766ee1f8dc521
-prefix=mujoco_menagerie-$pin
 tmp=$(mktemp -d)
-curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 \
-    "https://codeload.github.com/google-deepmind/mujoco_menagerie/tar.gz/$pin" -o "$tmp/menagerie.tar.gz"
-echo "1e47bf05840f983af33eb4dbd05955d0e82c2673107ea679660edf7bbb8c68aa  $tmp/menagerie.tar.gz" | sha256sum -c -
-tar -xzf "$tmp/menagerie.tar.gz" -C "$tmp" "$prefix/franka_fr3" "$prefix/franka_emika_panda"
+(
+    cd "$tmp"
+    git init
+    git remote add origin "${MENAGERIE_GIT_URL}"
+    git sparse-checkout init --cone
+    git sparse-checkout set franka_fr3 franka_emika_panda
+    git fetch --depth=1 --filter=blob:none origin "$pin"
+    git checkout FETCH_HEAD
+    test "$(git rev-parse HEAD)" = "$pin"
+    sha256sum -c <<'SUMS'
+8f17f883872d6c95b63239bd82ca4374771deca9949b8fc9577356209f662ebe  franka_fr3/scene.xml
+8a2d8fdc9dd73b1226ca34de5517e7c7eb08b850b68c3d36d9e93b1b183b9b86  franka_fr3/fr3.xml
+d2a6539d0fd7c55c75c14f11c78f04505ee33f31d93e6112e3ad7120e5ee786a  franka_emika_panda/hand.xml
+SUMS
+)
 mkdir -p /opt/fr3-model
-mv "$tmp/$prefix/franka_fr3" /opt/fr3-model/arm
-cp "$tmp/$prefix/franka_emika_panda/LICENSE" /opt/fr3-model/PANDA-HAND-LICENSE
-PANDA_HAND="$tmp/$prefix/franka_emika_panda" /opt/fr3-engine/bin/python - <<'PY'
+mv "$tmp/franka_fr3" /opt/fr3-model/arm
+cp "$tmp/franka_emika_panda/LICENSE" /opt/fr3-model/PANDA-HAND-LICENSE
+PANDA_HAND="$tmp/franka_emika_panda" /opt/fr3-engine/bin/python - <<'PY'
 import os
 from pathlib import Path
 from shutil import copyfile
