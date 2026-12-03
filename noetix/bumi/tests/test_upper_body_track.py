@@ -536,7 +536,9 @@ def test_start_subscribes_and_stop_releases_them(monkeypatch):
     plugin = card.UpperBodyMimicPlugin(
         {"dds_contention_verified": True}, "bumi", executor, high_ctrl=high)
     plugin._low_ctrl = low
-    plugin._motor_cmd_cls = object
+    # The control loop sets pos/vel/tau/kp/kd/motor_id on each command; a bare
+    # `object` has no __dict__ and would make the worker fail on its first tick.
+    plugin._motor_cmd_cls = lambda: types.SimpleNamespace()
     # The default SDK has no ultralytics; `_start` now verifies the pose
     # runtime before arming, so make this subscription-contract test's engine
     # "load" without the real YOLO dependency.
@@ -557,7 +559,7 @@ def test_start_subscribes_and_stop_releases_them(monkeypatch):
     assert result["state"] == "ready", result
     assert [s.topic for s in node.subs] == ["/camera/color/image_raw/compressed"]
     info = plugin.dispatch("info", {})
-    assert info["state"] == "running"
+    assert info["state"] == "running", plugin._last_error
     assert info["topic_in"][0]["topic"] == "/camera/color/image_raw/compressed"
 
     # A depth topic adds a second subscription; both are released on stop.

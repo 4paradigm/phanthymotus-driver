@@ -853,10 +853,14 @@ class UpperBodyMimicPlugin:
         self._control_worker = threading.Thread(
             target=self._control_loop, args=(token,),
             daemon=True, name="upper_body_mimic_control")
+        # Publish the running state before the workers can run. Either worker
+        # may immediately detect a workmode/ownership failure and set `error`;
+        # setting `running` afterwards would overwrite that safety stop and
+        # make `info` claim an actuator that has already stopped is live.
+        self._status = "running"
         self._perception_worker.start()
         self._control_worker.start()
 
-        self._status = "running"
         result = {
             "state": "ready",
             "input_topic": input_topic,

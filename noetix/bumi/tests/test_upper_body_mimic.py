@@ -1493,3 +1493,31 @@ def test_restart_is_refused_while_the_previous_set_joint_is_in_flight(monkeypatc
     assert not stopper.is_alive(), "teardown never finished"
     time.sleep(0.1)
     assert plugin.is_driving() is False, "a writer survived teardown"
+
+
+def test_a_worker_error_at_startup_is_not_overwritten_by_running(monkeypatch):
+    """A worker that fails on its first tick must leave `info` reporting error.
+
+    Both workers are started before the old code set the status to `running`;
+    a worker that immediately detects a workmode/ownership problem would set
+    `error`, then the start thread overwrote it with `running`, falsely telling
+    the operator a safety-stopped card was still live. The status is now
+    published before the workers start.
+    """
+    import threading
+
+    _card, plugin, _high, _low = _plugin(monkeypatch)
+    errored = threading.Event()
+
+    def _failing_control(token):
+        plugin._status = "error"
+        plugin._last_error = "workmode lost at startup"
+        errored.set()
+
+    plugin._control_loop = _failing_control
+    result = plugin.dispatch("start", {"confirm": True, "input_topic": "/camera/image"})
+    assert result["state"] == "ready"
+    assert errored.wait(2.0), "control worker never ran"
+    info = plugin.dispatch("info", {})
+    assert info["state"] == "error", "a safety stop was overwritten by running"
+    plugin.dispatch("stop", {})
