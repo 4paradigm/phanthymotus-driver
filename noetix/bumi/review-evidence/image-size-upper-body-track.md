@@ -1,10 +1,19 @@
-# Bumi `upper_body_track` pose-dependency image size (2026-11-23)
+# Bumi `upper_body_mimic` pose-dependency image size (2026-12-01)
 
-The `upper_body_track` processor is **opt-in**: the default Bumi image does not
-install its YOLO runtime, so this is a delta for images built with
-`./build.sh --build-arg INSTALL_POSE_DEPS=1 noetix/bumi`, not for the default
-image. The default image only gains two small Python modules and two `COPY`
-lines; no torch is added to it.
+The pose runtime used by the `upper_body_mimic` actuator is **opt-in**: the
+default Bumi image does not install YOLO/torch, so the ~101 MiB wheel delta
+below applies only to images built with
+`./build.sh --build-arg INSTALL_POSE_DEPS=1 noetix/bumi`, not to the default
+image.
+
+The default image is **not** unchanged, though. To support the merged
+single-card actuator it now also builds and retains `lowcontrol_py*.so`, and
+copies three Python modules into `/work` (`upper_body_track_spec.py`,
+`upper_body_mimic_spec.py`, `upper_body_mimic_card.py`). These are small and
+no torch is added, but their contribution — especially the compiled SDK
+bindings — has not been measured. Before release, the default-image delta
+must be recorded below alongside the pose-enabled delta; the reproduction
+commands at the end of this file cover both builds.
 
 ## What was measured, and what was not
 

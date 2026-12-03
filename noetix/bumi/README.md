@@ -646,10 +646,12 @@ replay** to check mapping, limits and trajectories without moving the robot.
 
 The [pose-dependency size record](review-evidence/image-size-upper-body-track.md)
 documents the pinned ARM64 wheels behind the enabled image's growth (about
-101 MiB across torch, torchvision and ultralytics; the default image is
-unchanged), why the ARM64 torch wheel is already the smallest official build,
+101 MiB across torch, torchvision and ultralytics; the default image gains
+only the small actuator modules plus `lowcontrol_py*.so`, all unmeasured), why
+the ARM64 torch wheel is already the smallest official build,
 and the commands to measure the full-image delta on an ARM64 builder. **That
 whole-image delta has not been measured yet: do not publish a
 `INSTALL_POSE_DEPS=1` image until the ARM64 `docker inspect` numbers are
-recorded in that file.** Publishing the default image is unaffected.
+recorded in that file.** Publishing the default image only needs its small
+actuator delta recorded too; it never gains torch.
 

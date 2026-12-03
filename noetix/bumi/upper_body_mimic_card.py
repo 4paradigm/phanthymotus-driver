@@ -312,6 +312,21 @@ class _PoseEngine:
         return persons
 
 
+def _literal_bool(cfg: dict, key: str, default: bool) -> bool:
+    """Read a safety-critical flag, accepting only a real bool.
+
+    `bool("false")` is True, so a YAML value quoted by mistake would silently
+    bypass the DDS sign-off or turn DryRun into a live drive. These two flags
+    gate real motors: coerce nothing, refuse anything that is not literally
+    True/False.
+    """
+    value = cfg.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"{key} must be a literal boolean (true/false), got {value!r}")
+    return value
+
+
 def _load_low_level():
     """Import the low-level control bindings (deferred; see original)."""
     if _SDK_PATH not in sys.path:
@@ -377,7 +392,7 @@ class UpperBodyMimicPlugin:
         self._max_acceleration_deg_s2 = math.degrees(self._max_acceleration_rad_s2)
         #: The operator must confirm on the real robot that LowController and
         #: HighController do not fight over DDS before any motion is allowed.
-        self._dds_verified = bool(cfg.get("dds_contention_verified", False))
+        self._dds_verified = _literal_bool(cfg, "dds_contention_verified", False)
         self._lost_timeout_s = float(cfg.get("lost_timeout_s", 0.5))
         self._margin_deg = float(cfg.get("limit_margin_deg", spec.LIMIT_MARGIN_DEG))
         self._keep_kp = float(cfg.get("keep_kp", 10.0))
@@ -387,7 +402,7 @@ class UpperBodyMimicPlugin:
         #: False is a debugging aid, not a shipping mode: it runs the whole
         #: pipeline including perception, rate limiting and command building,
         #: then skips `set_joint`.
-        self._send_commands = bool(cfg.get("send_commands", True))
+        self._send_commands = _literal_bool(cfg, "send_commands", True)
 
         # ── perception config (from the former upper_body_track card) ───────
         self._engine = _PoseEngine(

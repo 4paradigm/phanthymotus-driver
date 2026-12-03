@@ -1203,3 +1203,20 @@ def test_a_detected_pose_is_handed_to_the_control_loop_in_process(monkeypatch):
             "a visible pose must produce non-zero arm targets"
     assert plugin._last_payload is not None
     assert plugin._last_payload["tracked"] is True
+
+
+def test_safety_flags_reject_non_boolean_values(monkeypatch):
+    """`bool("false")` is True — a quoted YAML flag must not bypass a gate.
+
+    Both dds_contention_verified (the real-robot DDS sign-off) and
+    send_commands (DryRun) gate real motors. Accepting a string, an int or any
+    other type would silently turn a "false" the operator wrote into a True in
+    the card, so construction must refuse them outright.
+    """
+    card = _load_card_module(monkeypatch)
+    for key in ("dds_contention_verified", "send_commands"):
+        for bad in ("false", "true", 1, 0, None):
+            with pytest.raises(ValueError, match=key):
+                card.UpperBodyMimicPlugin(
+                    {key: bad}, "bumi",
+                    types.SimpleNamespace(add_node=lambda *_: None))
