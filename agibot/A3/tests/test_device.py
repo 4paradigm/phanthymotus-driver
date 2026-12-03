@@ -882,7 +882,8 @@ class CommandEncodingTests(unittest.TestCase):
         self.nodes._pb = {"commands": {channel.DESCRIPTOR.name: channel}}
         loco = device.LocoPlugin(self.nodes)
         with patch.object(device.time, "time", return_value=123.25):
-            frame = loco._frame({"forward": 0.125, "lateral": -0.25, "angular": 30}, (-0.5, 0.3))
+            frame = loco._frame({"forward": 1, "lateral": -0.25, "angular": 30},
+                                {"forward": (-0.5, 1.2), "lateral": (-0.5, 0.3)})
         wrapper = self.nodes._make_wrapper(topic, frame)
         decoded = channel.FromString(b"".join(wrapper.data))
         self.assertEqual(decoded.header.seq, 1)
@@ -891,7 +892,7 @@ class CommandEncodingTests(unittest.TestCase):
         stamp = decoded.header.timestamp
         self.assertEqual((stamp.seconds, stamp.nanos, stamp.ms_since_epoch), (123, 250000000, 123250))
         self.assertEqual(decoded.data.mode, 20)  # MotionControl_LocomotionMode_NAVIGATION
-        self.assertEqual(decoded.data.forward_velocity, 0.125)
+        self.assertAlmostEqual(decoded.data.forward_velocity, 1 / 1.2)
         self.assertEqual(decoded.data.lateral_velocity, -0.5)
         self.assertAlmostEqual(decoded.data.angular_velocity, math.radians(30))
 
@@ -1572,7 +1573,7 @@ class RpcDispatchTests(unittest.TestCase):
         loco = find_plugin(self.plugins, "loco")
         for args in ({"forward": 0.1}, {"duration": 0}, {"duration": -1},
                      {"duration": 61}, {"forward": 1.01, "duration": 1},
-                     {"forward": -1.01, "duration": 1}, {"lateral": 0.31, "duration": 1},
+                     {"forward": -0.51, "duration": 1}, {"lateral": 0.31, "duration": 1},
                      {"forward": 0.1, "angular": 46, "duration": 1}, {"angular": 181}, {"duration": 1},
                      {"forward": "bad", "duration": 1}):
             with self.subTest(args=args):
@@ -1586,20 +1587,57 @@ class RpcDispatchTests(unittest.TestCase):
             "vel_limit_value": dict(FIRMWARE_VEL_LIMITS, forward_velocity_limit_min=-1.2, forward_velocity_limit_max=1.2)}
         with patch.object(self.plugins["loco"], "_start_stream"), patch.object(device, "_notify_async"):
             for key in ("vx", "axis_x", "forward"):
-                for sign in (-1, 1):
-                    with self.subTest(key=key, sign=sign):
-                        args = {"action": "move", key: sign, "duration": 1}
+                for bound, outside in ((-0.5, -0.51), (1.0, 1.01)):
+                    with self.subTest(key=key, bound=bound):
+                        args = {"action": "move", key: bound, "duration": 1}
                         accepted = bundle.dispatch("loco", args)
-                        self.assertEqual(accepted["target"][key], sign)
-                        rejected = bundle.dispatch("loco", {**args, key: sign * 1.01})
+                        self.assertEqual(accepted["target"][key], bound)
+                        rejected = bundle.dispatch("loco", {**args, key: outside})
                         self.assertEqual(rejected["code"], "INVALID_ARG")
-                        self.assertEqual(rejected["limits"][key], [-1, 1])
+                        self.assertEqual(rejected["limits"][key], [-0.5, 1])
+
+    def test_canvas_vx_scales_ramp_cruise_and_braking_by_direction(self):
+        loco = self.plugins["loco"]
+        bundle = DriverBundle(self.plugins)
+        self.transport.responses["MotionControlMotionService/GetVelocityLimitValue"] = {
+            "vel_limit_value": dict(FIRMWARE_VEL_LIMITS, forward_velocity_limit_min=-0.5, forward_velocity_limit_max=1.2)}
+        clock = 100.0
+        samples = []
+        publish = self.nodes.publish_wrapper
+
+        def tick(dt):
+            nonlocal clock
+            clock += dt
+            self.assertLess(clock, 115, "timed move failed to finish")
+            loco._state_at = clock
+
+        def record(attr, frame):
+            speed = bundle.dispatch("loco", {"action": "status"})["velocity"]["vx"]
+            samples.append((speed, frame["data"]["forward_velocity"]))
+            publish(attr, frame)
+
+        sim_time = types.SimpleNamespace(monotonic=lambda: clock, time=lambda: clock,
+                                         time_ns=lambda: round(clock * 1e9), sleep=tick)
+        with patch.object(device, "time", sim_time), patch.object(loco, "_start_stream"), \
+                patch.object(loco, "_monitor"), patch.object(self.nodes, "publish_wrapper", side_effect=record), \
+                patch.object(device, "_notify_async") as completed:
+            for speed, limit in ((1.0, 1.2), (-0.5, 0.5)):
+                with self.subTest(speed=speed):
+                    samples.clear()
+                    reply = bundle.dispatch("loco", {"action": "move", "vx": speed, "duration": 3})
+                    self.assertEqual(reply["target"]["vx"], speed)
+                    loco._stream()
+                    self.assertEqual(completed.call_args.args[:2], (reply["action_id"], "completed"))
+                    self.assertIn((speed, speed / limit), samples)
+                    self.assertEqual(samples[-loco.STOP_FRAMES:], [(0.0, 0.0)] * loco.STOP_FRAMES)
+                    for ramped_speed, wire_value in samples:
+                        self.assertAlmostEqual(wire_value, ramped_speed / limit)
 
     def test_canvas_vx_takeover_respects_new_asymmetric_firmware_limits(self):
         loco = self.plugins["loco"]
         rpc = "MotionControlMotionService/GetVelocityLimitValue"
         with patch.object(loco, "_start_stream"), patch.object(device, "_notify_async"):
-            for old_speed, bound in ((1, 0.4), (-1, -0.2)):
+            for old_speed, bound in ((1, 0.4), (-0.5, -0.2)):
                 with self.subTest(old_speed=old_speed):
                     self.transport.responses[rpc] = {"vel_limit_value": dict(FIRMWARE_VEL_LIMITS)}
                     args = {"vx": old_speed, "duration": 1}
@@ -1735,7 +1773,7 @@ class RpcDispatchTests(unittest.TestCase):
         result = loco.dispatch("move", args)
         self.assertEqual(result["state"], "rejected")
         self.assertEqual(result["code"], "INVALID_ARG")
-        self.assertEqual(result["limits"]["forward"], [-1.0, 0.2])
+        self.assertEqual(result["limits"]["forward"], [-0.5, 0.2])
         self.assertEqual(len(self.nodes.locomotion_pub.published), frame_count)
 
     def test_loco_schema_declares_completion_and_interrupt_hooks(self):
@@ -1748,7 +1786,7 @@ class RpcDispatchTests(unittest.TestCase):
                          ["vx", "vy", "vyaw", "duration"])
         self.assertTrue({"forward", "lateral", "angular", "axis_x", "axis_y", "axis_z", "yaw_z"}
                         .isdisjoint(schema["properties"]))
-        for name, bounds in (("vx", (-1, 1)), ("vy", (-0.3, 0.3)), ("vyaw", (-180, 180))):
+        for name, bounds in (("vx", (-0.5, 1)), ("vy", (-0.3, 0.3)), ("vyaw", (-180, 180))):
             field = schema["properties"][name]
             self.assertEqual(field["title"], name)
             self.assertEqual((field["minimum"], field["maximum"]), bounds)
@@ -1760,7 +1798,7 @@ class RpcDispatchTests(unittest.TestCase):
     def test_loco_move_ranges_are_visible_in_canvas_field_help(self):
         schema = find_plugin(self.plugins, "loco").get_tool()["inputSchema"]
         expected = {
-            "vx": "[-1, 1] m/s",
+            "vx": "[-0.5, 1] m/s",
             "vy": "[-0.3, 0.3] m/s",
             "vyaw": "原地相对转角 [-180, 180]°，平移时角速度 [-45, 45]°/s",
             "duration": "(0, 60] s",

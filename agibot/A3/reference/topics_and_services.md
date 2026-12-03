@@ -30,7 +30,7 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 
 In existing A3 canvases and skills, change the `loco` action from `walk`
 to `move`. The canvas uses body-frame velocities `vx` (positive forward,
-−1 to +1 m/s) and `vy` (positive left, −0.3 to +0.3 m/s). Each move also
+−0.5 to +1 m/s) and `vy` (positive left, −0.3 to +0.3 m/s). Each move also
 applies the current firmware limits. With either translation input nonzero,
 `vyaw` is a yaw rate (±45°/s) and duration is required. With both set
 to zero, a nonzero `vyaw` requests a relative turn of up to ±180° (positive
@@ -50,11 +50,13 @@ of change between heading samples must stay at or below 3°/s in magnitude.
 finish away from its starting X/Y position and still report `completed`.
 Wait for completion before sending another relative turn.
 
-For each move the driver reads the firmware's positive and negative lateral speed limits.
-It divides each ramped Y speed in m/s by the magnitude of the limit in that direction
-to encode the lateral fraction in the [A3 Ultra locomotion channel, §7.1.4](https://open.agibot.com/docs/aimdk/a3-ultra/v3_2/dev_guide/07-01-motion_control).
-For example, a request of +0.20 m/s with a firmware maximum of +0.30 m/s yields
-`target_lateral_ratio` +0.667. The card's ±0.30 m/s cap still applies to admission.
+For each move the driver reads the firmware's positive and negative speed limits.
+It divides each ramped X and Y speed in m/s by the magnitude of the firmware
+limit in that direction to encode the signed fraction for the
+[A3 Ultra locomotion channel, §7.1.4](https://open.agibot.com/docs/aimdk/a3-ultra/v3_2/dev_guide/07-01-motion_control).
+With firmware X limits of −0.5 and +1.2 m/s, `vx=1` yields a forward fraction
+of about +0.833 at the target speed, and `vx=-0.5` yields −1. With a leftward
+limit of +0.30 m/s, `vy=0.20` yields `target_lateral_ratio` +0.667.
 
 A pure lateral move requires fresh leg odometry. At the duration deadline the driver
 ramps to zero and checks the net displacement along the initial body Y axis using
@@ -110,7 +112,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 
 | Topic | Message | Driver tool | Notes |
 |---|---|---|---|
-| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. Translation accepts `vx` ±1 m/s, `vy` ±0.3 m/s and `vyaw` ±45 deg/s, further bounded by firmware. Lateral input is encoded as a signed fraction. Yaw-only turns regulate the angular channel from heading error and keep both translation channels at zero. |
+| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. Translation accepts `vx` −0.5 to +1 m/s, `vy` ±0.3 m/s and `vyaw` ±45 deg/s, further bounded by firmware. The driver encodes X and Y speeds as signed fractions. Yaw-only turns regulate the angular channel from heading error and keep both translation channels at zero. |
 | `/legged_odometry_node/legged_odometry` | nav_msgs/Odometry | `loco.move` pure lateral moves and yaw-only turns | Pure lateral moves verify signed displacement after braking. Turns track relative yaw across the ±180° boundary and use heading and yaw-rate feedback for completion. |
 | `/motion/control/move_waist` | RosMsgWrapper (pb `MoveWaist`) | `waist_control` | waist_pitch/waist_yaw rad, waist_height m |
 | `/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction` | RosMsgWrapper (pb `HFAEmoction`) | `face_play` | e_path/e_id/repeat/priority(440)/is_stop |

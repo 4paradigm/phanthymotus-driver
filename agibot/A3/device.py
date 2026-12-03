@@ -2960,7 +2960,7 @@ class LocoPlugin:
     COMPLETION_TIMEOUT_S = 75.0
     LOCO_MODE = "MotionControl_LocomotionMode_NAVIGATION"   # vendor sample sends 20
     # Card limits; intersected with the firmware's GetVelocityLimitValue.
-    CARD_LIMITS = {"forward": (-1.0, 1.0), "lateral": (-0.3, 0.3), "angular": (-45.0, 45.0)}
+    CARD_LIMITS = {"forward": (-0.5, 1.0), "lateral": (-0.3, 0.3), "angular": (-45.0, 45.0)}
     ACCEL = {"forward": 0.5, "lateral": 0.5, "angular": 90.0}    # per second, speeding up
     DECEL = {"forward": 1.0, "lateral": 1.0, "angular": 180.0}   # per second, slowing down
     MONITOR_S = 0.5
@@ -2982,6 +2982,7 @@ class LocoPlugin:
         self._task = None          # {"id", "target", "deadline", "ending": None | (status, result)}
         self._velocity = dict.fromkeys(self.AXES, 0.0)
         self._axis_names = self.CANVAS_AXES
+        self._stream_limits = dict.fromkeys(self.AXES, (0.0, 0.0))
         self._thread = None
         self._motion_revision = 0  # invalidates admission checks that span a posture change
         self._state_at = 0.0       # monotonic time of the last good GetAction
@@ -3199,9 +3200,9 @@ class LocoPlugin:
                 low, high = limits[axis]
                 self._velocity[axis] = max(low, min(self._velocity[axis], high))
             self._axis_names = names
+            self._stream_limits = firmware  # Normalize frames against the robot's full directional limits.
             self._task = {"id": action_id, "target": command, "duration": duration, "turn": turn,
-                          "strafe": strafe, "lateral_limits": firmware["lateral"],
-                          "deadline": now + budget, "ending": None}
+                          "strafe": strafe, "deadline": now + budget, "ending": None}
             if self._thread is None:
                 self._state_at = time.monotonic()    # the MOTION gate just read it
                 self._start_stream()
@@ -3219,7 +3220,7 @@ class LocoPlugin:
         else:
             reply["duration"] = duration
         if target["lateral"]:
-            reply["target_lateral_ratio"] = self._lateral_ratio(target["lateral"], firmware["lateral"])
+            reply["target_lateral_ratio"] = self._linear_ratio(target["lateral"], firmware["lateral"])
         return reply
 
     def _firmware_limits(self):
@@ -3254,8 +3255,8 @@ class LocoPlugin:
         self._thread.start()
 
     @staticmethod
-    def _lateral_ratio(speed, limits):
-        """AimDK A3 Ultra §7.1.4 defines lateral_velocity as a signed fraction."""
+    def _linear_ratio(speed, limits):
+        """Map a body-axis speed in m/s to the signed fraction used by AimDK A3 Ultra §7.1.4."""
         low, high = limits
         if speed > 0 and high > 0:
             return min(speed, high) / high
@@ -3263,7 +3264,7 @@ class LocoPlugin:
             return max(speed, low) / -low
         return 0.0
 
-    def _frame(self, velocity, lateral_limits):
+    def _frame(self, velocity, firmware_limits):
         now = time.time()
         self._seq += 1
         return {
@@ -3274,8 +3275,8 @@ class LocoPlugin:
                        "control_source": "ControlSource_SAFE",
                        "uuid": ""},
             "data": {"mode": self.LOCO_MODE,
-                     "forward_velocity": velocity["forward"],
-                     "lateral_velocity": self._lateral_ratio(velocity["lateral"], lateral_limits),
+                     "forward_velocity": self._linear_ratio(velocity["forward"], firmware_limits["forward"]),
+                     "lateral_velocity": self._linear_ratio(velocity["lateral"], firmware_limits["lateral"]),
                      "angular_velocity": math.radians(velocity["angular"])},
         }
 
@@ -3286,14 +3287,14 @@ class LocoPlugin:
             step = (self.ACCEL if speeding_up else self.DECEL)[axis] * dt
             self._velocity[axis] = goal if abs(goal - cur) <= step else cur + math.copysign(step, goal - cur)
 
-    def _publish_velocity(self, velocity, lateral_limits):
+    def _publish_velocity(self, velocity, firmware_limits):
         try:
             self._require_velocity_subscriber()
         except Exception:
             # Still attempt a stop frame in case discovery recovers during this tick.
-            self.nodes.publish_wrapper("locomotion_pub", self._frame(dict.fromkeys(self.AXES, 0.0), lateral_limits))
+            self.nodes.publish_wrapper("locomotion_pub", self._frame(dict.fromkeys(self.AXES, 0.0), firmware_limits))
             raise
-        self.nodes.publish_wrapper("locomotion_pub", self._frame(velocity, lateral_limits))
+        self.nodes.publish_wrapper("locomotion_pub", self._frame(velocity, firmware_limits))
 
     def _stream(self):
         """20 Hz publisher: ramps toward the active task's target, settles a task
@@ -3309,6 +3310,7 @@ class LocoPlugin:
             while True:
                 with self._lock:
                     task = self._task
+                    firmware_limits = self._stream_limits
                     braking = False
                     if task is not None and task["ending"] is None:
                         now = time.monotonic()
@@ -3334,8 +3336,8 @@ class LocoPlugin:
                                 status, detail = ending
                                 detail.update(duration=task["duration"],
                                               target=self._display_axes(task["target"], self._axis_names),
-                                              target_lateral_ratio=self._lateral_ratio(task["target"]["lateral"],
-                                                                                      task["lateral_limits"]))
+                                              target_lateral_ratio=self._linear_ratio(task["target"]["lateral"],
+                                                                                     firmware_limits["lateral"]))
                                 task["ending"] = (status, detail)
                                 task["target"] = dict.fromkeys(self.AXES, 0.0)
                         elif now >= task["deadline"]:
@@ -3343,7 +3345,6 @@ class LocoPlugin:
                                                             "target": self._display_axes(task["target"], self._axis_names)})
                             task["target"] = dict.fromkeys(self.AXES, 0.0)
                     target = task["target"] if task is not None and not braking else dict.fromkeys(self.AXES, 0.0)
-                    lateral_limits = task["lateral_limits"] if task is not None else (0.0, 0.0)
                     self._ramp(target, dt)
                     velocity = dict(self._velocity)
                     stopped = not any(velocity.values())
@@ -3351,7 +3352,7 @@ class LocoPlugin:
                         self._thread = None
                         break
                 try:
-                    self._publish_velocity(velocity, lateral_limits)
+                    self._publish_velocity(velocity, firmware_limits)
                 except Exception as exc:
                     self._abort_publish(exc)
                     return
