@@ -1,4 +1,10 @@
-"""ReSpeaker Flex microphone card for the Adam Pro head computer."""
+"""DJI Mic Mini 2 microphone card for the Adam Pro head computer.
+
+The USB-C receiver is plugged into the Jetson in the robot's head and presents
+itself as a USB Audio Class capture device; the transmitter links to it
+wirelessly.  The card converts whatever the receiver advertises into the
+platform's ``audio/pcm-16k`` stream so it can feed ASR directly.
+"""
 
 import subprocess
 import threading
@@ -7,11 +13,12 @@ from audio_msgs.msg import AudioChunk
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 
+from adam_mic_alsa import FRAME_BYTES, OUTPUT_RATE, build_ffmpeg_command, \
+    detect_capture_device
 from common.vendor_runtime import action_schema, tool
 
 
 FORMAT = "audio/pcm-16k"
-FRAME_BYTES = 1024  # 32 ms of mono 16 kHz S16LE
 
 
 def _terminate(process):
@@ -26,24 +33,34 @@ def _terminate(process):
 
 class MicPlugin:
     def __init__(self, config, namespace, executor):
-        self.device = config["device"]
+        self.config = config
+        self.device = config.get("device") or ""
+        self.match = config.get("match", "dji")
+        self.input_rate = int(config.get("input_rate", 48000))
+        self.input_channels = int(config.get("input_channels", 2))
+        self.channel = int(config.get("channel", 0))
         self.executor = executor
         self.node = Node("adam_mic", namespace=f"/{namespace}" if namespace else "/")
         self.executor.add_node(self.node)
         topic = (f"/{namespace}" if namespace else "") + "/mic/audio"
-        self.topic_out = [{"topic": topic, "format": FORMAT, "message_type": "audio_msgs/msg/AudioChunk"}]
+        self.topic_out = [{"topic": topic, "format": FORMAT,
+                           "message_type": "audio_msgs/msg/AudioChunk"}]
         qos = QoSProfile(depth=32, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.publisher = self.node.create_publisher(AudioChunk, topic, qos)
         self.mic = None
         self.frames = 0
         self.error = None
+        self.device_used = None
         self.lock = threading.Lock()
 
     def get_tool(self):
-        schema = action_schema({"start": ([], "启动音频流"), "stop": ([], "停止音频流"),
-                                "info": ([], "读取音频流状态")}, {})
-        return tool("mic", "sensor", "Adam Pro 麦克风：输出 16 kHz 单声道 PCM，可连接 ASR。",
-                    schema, topic_out=self.topic_out)
+        schema = action_schema({"start": ([], "启动麦克风音频流"),
+                                "stop": ([], "停止麦克风音频流"),
+                                "info": ([], "读取麦克风状态")}, {})
+        return tool(
+            "mic", "sensor",
+            "Adam Pro 麦克风（DJI Mic Mini 2）：输出 16 kHz 单声道 PCM，可连接 ASR。",
+            schema, topic_out=self.topic_out)
 
     def start(self):
         pass  # The canvas starts microphone capture when requested.
@@ -55,6 +72,12 @@ class MicPlugin:
     def close(self):
         self.executor.remove_node(self.node)
         self.node.destroy_node()
+
+    def _resolve_device(self):
+        """Explicit config wins; otherwise autodetect the DJI receiver."""
+        if self.device:
+            return self.device
+        return detect_capture_device(self.match)
 
     def _capture(self, process, stopped):
         try:
@@ -71,22 +94,31 @@ class MicPlugin:
         finally:
             _terminate(process)
             if not stopped.is_set():
-                self.error = f"ffmpeg capture exited ({process.returncode}); see driver logs"
+                self.error = (f"ffmpeg capture exited ({process.returncode}); "
+                              f"see driver logs")
 
     def _start_mic(self):
         if not self.mic or not self.mic[2].is_alive():
             self._stop_mic()
-            # The 6-channel firmware sends processed speech on channel 0.
-            command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
-                       "-f", "alsa", "-ar", "16000", "-ac", "6", "-i", self.device,
-                       "-af", "pan=mono|c0=c0", "-flush_packets", "1", "-f", "s16le", "pipe:1"]
+            device = self._resolve_device()
+            if not device:
+                self.error = ("no capture device found; plug the DJI receiver in "
+                              "and check `arecord -l`, or set plugins.mic.device")
+                return {"state": "error", "error": self.error,
+                        "topic_out": self.topic_out}
+            command = build_ffmpeg_command(
+                device, input_rate=self.input_rate,
+                input_channels=self.input_channels, channel=self.channel)
             process = subprocess.Popen(command, stdout=subprocess.PIPE)
             stopped = threading.Event()
-            worker = threading.Thread(target=self._capture, args=(process, stopped), daemon=True)
+            worker = threading.Thread(target=self._capture,
+                                      args=(process, stopped), daemon=True)
             self.frames, self.error = 0, None
+            self.device_used = device
             self.mic = (process, stopped, worker)
             worker.start()
-        return {"state": "running", "topic_out": self.topic_out}
+        return {"state": "running", "device": self.device_used,
+                "topic_out": self.topic_out}
 
     def _stop_mic(self):
         if self.mic:
@@ -105,8 +137,15 @@ class MicPlugin:
                 if action == "stop":
                     return self._stop_mic()
                 if action == "info":
-                    return {"state": "running" if self.mic and self.mic[2].is_alive() else "idle",
-                            "frames": self.frames, "error": self.error, "topic_out": self.topic_out}
+                    running = bool(self.mic and self.mic[2].is_alive())
+                    return {"state": "running" if running else "idle",
+                            "frames": self.frames, "error": self.error,
+                            "device": self.device_used,
+                            "input": {"rate": self.input_rate,
+                                      "channels": self.input_channels,
+                                      "channel": self.channel,
+                                      "output_rate": OUTPUT_RATE},
+                            "topic_out": self.topic_out}
         except OSError as exc:
             return {"state": "error", "error": str(exc)}
         return None

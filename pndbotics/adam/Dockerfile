@@ -45,6 +45,7 @@ COPY common/ /work/common/
 COPY main.py        /work/main.py
 COPY device.py      /work/device.py
 COPY adam_mic.py    /work/adam_mic.py
+COPY adam_mic_alsa.py /work/adam_mic_alsa.py
 COPY estop.py       /work/estop.py
 COPY battery_status.py /work/battery_status.py
 COPY grpc_client.py /work/grpc_client.py
