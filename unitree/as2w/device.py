@@ -28,7 +28,7 @@ except ImportError:
 
 
 _STATE_PUBLISH_HZ = 60.0
-_BATTERY_WINDOW_S = 180.0
+_BATTERY_WINDOW_S = 180
 _BATTERY_MAX_SAMPLE_HZ = 200
 _BATTERY_UNAVAILABLE = dict(voltage_v=None, soh_percent=None, power_w=None, fresh=False,
                             average_power_duration_s=0.0, average_power_w_180s=None, remaining_runtime_minutes=None)
@@ -235,17 +235,13 @@ class _StateNode:
         self._latest_lock = threading.Lock()
         self._latest_low = None
         self._latest_bms = None
-        self._bms_received = None
-        self._bms_last_publish_mono = 0.0
-        # Size for the full window at this rate, including the interpolation endpoints.
-        self._battery_samples = deque(
-            maxlen=math.ceil(_BATTERY_WINDOW_S * _BATTERY_MAX_SAMPLE_HZ) + 2)
+        self._bms_deadline = 0.0
+        self._battery_samples = deque(maxlen=_BATTERY_WINDOW_S * _BATTERY_MAX_SAMPLE_HZ + 2)
         self._latest_sport = None
         self._low_generation = 0
-        self._bms_generation = 0
         self._sport_generation = 0
         self._published_low_generation = -1
-        self._published_bms_generation = -1
+        self._published_bms = None
         self._published_sport_generation = -1
         self._remote_lock = threading.Lock()
         self._remote = _unavailable_remote()
@@ -305,26 +301,22 @@ class _StateNode:
         wait_for = 1.0 / _STATE_PUBLISH_HZ
         while not self._stop_event.is_set():
             with self._latest_lock:
-                now = time.monotonic()
-                if self._bms_received is not None and now - self._bms_received > 1.0:
-                    self._battery_samples.clear()
-                    self._latest_bms = {**self._latest_bms, **_BATTERY_UNAVAILABLE}
-                    self._bms_received = None
-                    self._bms_generation += 1
-                repeat_bms = self._bms_received is None and now - self._bms_last_publish_mono >= 1.0
                 low = self._latest_low
                 bms = self._latest_bms
+                if bms is not None and time.monotonic() > self._bms_deadline:
+                    if bms["fresh"] or bms["soh_percent"] is not None:
+                        bms = self._latest_bms = bms | _BATTERY_UNAVAILABLE
+                        self._battery_samples.clear()
+                    self._bms_deadline, self._published_bms = time.monotonic() + 1.0, None
                 sport = self._latest_sport
                 low_generation = self._low_generation
-                bms_generation = self._bms_generation
                 sport_generation = self._sport_generation
             if low is not None and low_generation != self._published_low_generation:
                 self._publish_low(low)
                 self._published_low_generation = low_generation
-            if bms is not None and (bms_generation != self._published_bms_generation or repeat_bms):
+            if bms is not self._published_bms:
                 self._publish(self.battery, bms)
-                self._published_bms_generation = bms_generation
-                self._bms_last_publish_mono = time.monotonic()
+                self._published_bms = bms
             if sport is not None and sport_generation != self._published_sport_generation:
                 self._publish_sport(sport)
                 self._published_sport_generation = sport_generation
@@ -415,62 +407,49 @@ class _StateNode:
         self._publish(self.remote, self.remote_snapshot())
 
     def _on_bms(self, bms):
-        # Unitree BmsState_.current is milliamps (mA).
-        battery = {"soc": int(getattr(bms, "soc", 0)),
-                   "current_ma": _number(getattr(bms, "current", 0)),
-                   "cycle": int(getattr(bms, "cycle", 0)),
-                   **self._flat("temperature", getattr(bms, "temperature", []))}
-        latest_lock = getattr(self, "_latest_lock", None)
-        if latest_lock is None:
-            return self._publish(self.battery, battery)
-        with latest_lock:
+        battery = dict(soc=bms.soc, current_ma=_number(bms.current), cycle=bms.cycle,
+                       **self._flat("temperature", bms.temperature), timestamp_ms=int(time.time() * 1000))
+        with self._latest_lock:
             now = time.monotonic()
-            energy_wh = (self._latest_bms or {}).get("discharged_energy_wh", 0.0)
+            energy_wh = self._latest_bms["discharged_energy_wh"] if self._latest_bms else 0.0
             try:
                 battery.update(self._battery_power(bms, now, energy_wh))
             except Exception:
                 self._battery_samples.clear()
                 battery.update(_BATTERY_UNAVAILABLE, discharged_energy_wh=energy_wh)
-            battery["timestamp_ms"] = int(time.time() * 1000)
-            self._bms_received = now
-            self._latest_bms = battery
-            self._bms_generation += 1
-        if getattr(self, "_publisher_thread", None) is None:
-            self._publish(self.battery, battery)
+            self._latest_bms, self._bms_deadline = battery, now + 1.0
 
     def _battery_power(self, bms, now, energy_wh):
-        pack, cells = (getattr(bms, field, None) or () for field in ("bmsvoltage", "cell_vol"))
+        pack, cells, current = bms.bmsvoltage or (), bms.cell_vol or (), _finite(bms.current)
         readings = (*pack[:2], sum(cells[:12]))
-        voltage = (pack[0] / 1000 if len(pack) == 3 and pack[2] == 0 and len(cells) == 40
-                   and all(1500 <= cell <= 4500 for cell in cells[:12]) and not any(cells[12:])
-                   and all(mv > 0 for mv in readings) and max(readings) - min(readings) <= 500 else None)
-        current = _finite(getattr(bms, "current", None))
-        power = voltage * max(0.0, -current) / 1000 if None not in (voltage, current) else None
-        samples = self._battery_samples
-        if not power or (samples and not 0 < now - samples[-1][0] <= 0.25):
+        valid = (current is not None and len(pack) == 3 and pack[2] == 0 and len(cells) == 40
+                 and all(1500 <= cell <= 4500 for cell in cells[:12]) and not any(cells[12:])
+                 and all(mv > 0 for mv in readings) and max(readings) - min(readings) <= 500)
+        voltage = pack[0] / 1000 if valid else None
+        power = voltage * max(0.0, -current) / 1000 if valid else None
+        samples, cutoff = self._battery_samples, now - _BATTERY_WINDOW_S
+        last_time, last_power, energy_ws = samples[-1] if samples else (now, None, energy_wh * 3600)
+        if power and last_power and 0 < now - last_time <= 0.25:
+            energy_ws += (last_power + power) * (now - last_time) / 2
+        else:
             samples.clear()
-        if power:
-            previous_time, previous_power, energy_ws = samples[-1] if samples else (now, power, energy_wh * 3600)
-            energy_ws += (previous_power + power) * (now - previous_time) / 2
-            samples.append((now, power, energy_ws))
-            energy_wh = energy_ws / 3600 if now > previous_time else energy_wh
-        cutoff = now - _BATTERY_WINDOW_S
+        samples.append((now, power, energy_ws))
         while len(samples) > 1 and samples[1][0] <= cutoff:
             samples.popleft()
-        start, start_power, start_ws = samples[0] if samples else (now, 0.0, 0.0)
+        start, start_power, start_ws = samples[0]
         if start < cutoff:
             end, end_power, _ = samples[1]
-            cutoff_power = start_power + (end_power - start_power) * (cutoff - start) / (end - start)
-            start_ws += (start_power + cutoff_power) * (cutoff - start) / 2
+            clipped = cutoff - start
+            start_ws += clipped * (start_power + (end_power - start_power) * clipped / (2 * (end - start)))
         duration = min(_BATTERY_WINDOW_S, now - start)
-        average = (samples[-1][2] - start_ws) / duration if duration else None
-        soc, soh = getattr(bms, "soc", 255), _number(getattr(bms, "soh", None), 255)
-        runtime = 648.0 * soc / 100 / average * 60 if (
-            duration == _BATTERY_WINDOW_S and average >= 1.0 and 0 <= soc <= 100) else None
-        return dict(voltage_v=voltage if power is not None else None,
-                    soh_percent=soh if 0 <= soh <= 100 else None, power_w=power, fresh=power is not None,
+        average = (energy_ws - start_ws) / duration if duration else None
+        soh = _number(getattr(bms, "soh", None), 255)
+        runtime = 648.0 * bms.soc / 100 / average * 60 if (
+            duration == _BATTERY_WINDOW_S and average >= 1.0 and 0 <= bms.soc <= 100) else None
+        return dict(voltage_v=voltage, soh_percent=soh if 0 <= soh <= 100 else None, power_w=power, fresh=valid,
                     average_power_duration_s=duration, average_power_w_180s=average,
-                    discharged_energy_wh=energy_wh, remaining_runtime_minutes=runtime)
+                    discharged_energy_wh=energy_ws / 3600 if duration else energy_wh,
+                    remaining_runtime_minutes=runtime)
 
     def _on_sport(self, msg):
         # Accumulate every vendor reading before the latest-value cache drops

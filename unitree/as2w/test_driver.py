@@ -2685,11 +2685,11 @@ class TestDriverContracts(unittest.TestCase):
                          set(payload["joints"][0]))
 
     def test_battery_current_is_explicitly_exposed_in_ma_and_a(self):
-        node = self.device._StateNode.__new__(self.device._StateNode)
-        published = []
-        node.battery = types.SimpleNamespace(publish=lambda message: published.append(message.data))
-        node._on_bms(types.SimpleNamespace(soc=87, current=325, cycle=4, temperature=[]))
-        payload = __import__("json").loads(published[0])
+        node, sample = self._battery_test_state()
+        sample.current = 325
+        node._on_bms(sample)
+        self._publish_state_ticks(node)
+        payload = json.loads(node.battery.publish.call_args.args[0].data)
         self.assertEqual(325, payload["current_ma"])
         self.assertNotIn("current", payload)
         self.assertNotIn("current_a", payload)
