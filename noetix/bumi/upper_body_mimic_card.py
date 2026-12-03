@@ -354,7 +354,14 @@ def _load_low_level():
     return LowController, MotorCmd
 
 
-def _probe_low_level(timeout_s: float = 10.0) -> tuple[bool, str]:
+# The `start` action has no x-completion contract, so it must stay well under
+# the agent's ~3 s action threshold. The SDK probe is the only potentially
+# long step on that path (an unreachable controller blocks in DDS). Bound it
+# below the threshold rather than promising a completion the card cannot post.
+_LOW_LEVEL_PROBE_TIMEOUT_S = 2.0
+
+
+def _probe_low_level(timeout_s: float = _LOW_LEVEL_PROBE_TIMEOUT_S) -> tuple[bool, str]:
     """Check that `LowController.init()` can complete before calling it."""
     code = (
         "import sys;"
@@ -1027,9 +1034,29 @@ class UpperBodyMimicPlugin:
             return why
         try:
             ctrl = LowController.instance()
-            initialized = ctrl.init()
         except Exception as exc:  # noqa: BLE001
-            return f"LowController.init() failed: {exc}"
+            return f"LowController.instance() failed: {exc}"
+        # Bound the in-process init too: without a completion contract, `start`
+        # must return well under ~3 s even if this DDS call stalls. A daemon
+        # thread with a join timeout keeps the action bounded; a controller
+        # that has not reported ready is never stored (the fenced thread may
+        # still unwind, but it cannot command motors through this card).
+        outcome = {}
+        def _do_init():
+            try:
+                outcome["value"] = ctrl.init()
+            except Exception as exc:  # noqa: BLE001
+                outcome["error"] = f"LowController.init() failed: {exc}"
+        worker = threading.Thread(target=_do_init, daemon=True,
+                                  name="lowcontrol_init")
+        worker.start()
+        worker.join(timeout=_LOW_LEVEL_PROBE_TIMEOUT_S)
+        if worker.is_alive():
+            return ("LowController.init() did not return within "
+                    f"{_LOW_LEVEL_PROBE_TIMEOUT_S}s; controller not ready")
+        if "error" in outcome:
+            return outcome["error"]
+        initialized = outcome.get("value")
         # init() reports failure by returning False as well as by raising.
         # Storing a controller that said "no" would start the 50 Hz loop
         # against an uninitialised SDK — the same as ignoring a probe failure.

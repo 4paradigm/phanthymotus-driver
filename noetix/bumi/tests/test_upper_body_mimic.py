@@ -1611,3 +1611,60 @@ def test_a_snapped_landing_does_not_step_through_the_target_next_tick():
         # never snapped to zero in a single tick.
         assert abs(next_velocity - velocity) <= max_a * dt + 1e-6
         pos, velocity = next_pos, next_velocity
+
+
+def test_start_path_stays_below_the_action_timeout(monkeypatch):
+    """The SDK probe must be bounded under the agent's ~3 s action threshold.
+
+    Review High: `start` has no x-completion contract, so a 10 s probe on an
+    unreachable controller left Agent Core unable to tell a slow start from a
+    failed one. The probe timeout is now well under 3 s.
+    """
+    import inspect
+
+    card = _load_card_module(monkeypatch)
+    default = inspect.signature(card._probe_low_level).parameters["timeout_s"].default
+    assert default < 3.0, f"probe timeout {default}s exceeds the action budget"
+    assert card._LOW_LEVEL_PROBE_TIMEOUT_S < 3.0
+
+
+def test_a_stalled_in_process_init_is_bounded_and_refused(monkeypatch):
+    """The in-process init must not hang `start` past the action budget."""
+    import threading
+    import time
+
+    card = _load_card_module(monkeypatch)
+    monkeypatch.setattr(card, "_LOW_LEVEL_PROBE_TIMEOUT_S", 0.05)
+
+    started = threading.Event()
+    block = threading.Event()
+
+    class _Controller:
+        @classmethod
+        def instance(cls):
+            return cls()
+
+        def init(self):
+            started.set()
+            block.wait(2.0)
+            return True
+
+        def set_joint(self, _commands):
+            raise AssertionError("must never command a not-ready controller")
+
+    monkeypatch.setattr(card, "_load_low_level",
+                        lambda: (_Controller, _FakeMotorCmd))
+    monkeypatch.setattr(card, "_probe_low_level", lambda *_a, **_k: (True, ""))
+    plugin = card.UpperBodyMimicPlugin(
+        {"dds_contention_verified": True}, "bumi",
+        types.SimpleNamespace(add_node=lambda *_: None),
+        high_ctrl=_FakeHighCtrl())
+
+    tick = time.monotonic()
+    error = plugin._ensure_low_level()
+    elapsed = time.monotonic() - tick
+    block.set()
+    assert error is not None
+    assert "did not return within" in error
+    assert elapsed < 1.0, f"init blocked start for {elapsed:.2f}s"
+    assert plugin._low_ctrl is None
