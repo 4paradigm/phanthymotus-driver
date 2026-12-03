@@ -73,16 +73,15 @@ FLEX_DESCRIPTOR = {
     "limits": {
         "lower": [0.0, 0.0, 0.0, 0.0, 0.0],
         "upper": [1.0, 1.0, 1.0, 1.0, 1.0],
-        # This vector is five NORMALIZED finger curls (0..1), not raw joint
-        # positions. The sink's step clamp here is the normalized-domain
-        # guard; it is intentionally wide (1.0) because a curl legitimately
-        # can change fast between frames. The physical per-motor step limit
-        # lives in the card's clamp_step(..., max_step) on the 0..255 raw
-        # positions AFTER calibration mapping — the two limits operate on
-        # different spaces and both are required. This split is deliberate
-        # (PR #572 review): the descriptor cannot express raw-unit limits
-        # because its values are normalized flexions, so duplicating the raw
-        # clamp here would either be a no-op or wrongly reject valid curls.
+        # Five NORMALIZED finger curls (0..1). The sink's step clamp operates
+        # on these curls; the physical raw-joint limit lives in the card's
+        # clamp_step(..., max_step) on 0..255 raw positions after calibration.
+        # The two spaces are NOT linearly related (thumb travel scaling,
+        # per-joint fist endpoints), so a finite normalized limit here would
+        # either wrongly reject fast-but-valid curls (e.g. open->fist in one
+        # frame) or not correspond to the real motor bound. Kept wide (1.0)
+        # deliberately; the effective motor step limit is enforced by the
+        # card, and this split is documented in PR #572 review replies.
         "max_delta_per_step": [1.0, 1.0, 1.0, 1.0, 1.0],
     },
     "rate": {
@@ -800,6 +799,18 @@ class VisualFollowPlugin:
             return {"state": "running", "side": stream["side"]}
 
         if action == "start":
+            # Idempotent: a second start for an instance that is already
+            # armed/running must NOT rebuild its stream (which would reset it
+            # to paused=True while leaving torque enabled) or overwrite its
+            # node (leaking the old subscription). Just report current state.
+            with self._lock:
+                existing = self._streams.get(instance_id)
+            if existing is not None:
+                return {"state": ("armed" if existing.get("paused")
+                                  else "running"),
+                        "input": self._topics.get(instance_id, ""),
+                        "side": existing["side"],
+                        "message": "already started; no duplicate subscription"}
             # Canvas project-start calls this with no confirm_motion. Subscribe
             # and DISARM: the subscription is cheap and read-only, but the hand
             # stays torque-free until a human picks "resume" and confirms.

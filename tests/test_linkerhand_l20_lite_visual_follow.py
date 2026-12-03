@@ -1125,3 +1125,28 @@ def test_pose2d_landmarks_drive_thumb_opposition():
     assert plugin.accept(near_payload, instance_id="card1") is True
     thumb_near = list(client.writes[-1])[0]
     assert thumb_open != thumb_near, "thumb landmarks had no effect on pose2d input"
+
+
+def test_second_start_is_idempotent_no_duplicate_node_or_torque_glitch():
+    """A repeated start on a running instance must not rebuild state."""
+    plugin = make_plugin(sides={"right": "/dev/fake"})
+    client = start_with_fake_client(plugin)
+    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    assert plugin.accept(sample()) is True
+    torques_before = list(client.torques[-1])
+    stream_before = plugin._streams["card1"]
+    nodes_before = dict(plugin._nodes)
+
+    # Second start while running: must be a no-op reporting current state.
+    result = plugin.dispatch("start", {"instance_id": "card1",
+                                       "input_topic": "/another/topic"})
+    assert result["state"] == "running"
+    assert plugin._streams["card1"] is stream_before, "stream was replaced"
+    assert plugin._nodes == nodes_before, "node was replaced/duplicated"
+    assert list(client.torques[-1]) == torques_before, "torque glitched on start"
+
+    # Still follows after the no-op start (use a changed curl so the
+    # deadband admits it).
+    stream_before["last_command_monotonic"] = 0.0
+    curl = dict(sample()["flexions"]); curl["index"] = 1.0
+    assert plugin.accept(sample(flexions=curl)) is True
