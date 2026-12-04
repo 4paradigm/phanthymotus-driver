@@ -122,8 +122,14 @@ class VisionCaptureTests(unittest.TestCase):
                     request.assert_called_once()
                     payload = request.call_args.args[0]
                     self.assertEqual((payload["action_id"], payload["status"]), (job["action_id"], expected))
+                    self.assertFalse(job["file_ready"])
+                    self.assertEqual(Path(job["path"]), self.card.output_dir / job["filename"])
                     if returncode == 0:
-                        self.assertTrue(Path(payload["result"]["path"]).is_file())
+                        self.assertTrue(payload["result"]["file_ready"])
+                        self.assertEqual(payload["result"]["path"], job["path"])
+                        self.assertTrue(Path(job["path"]).is_file())
+                    else:
+                        self.assertFalse(Path(job["path"]).exists())
 
     def test_timed_recording_can_be_cancelled_by_either_stop_action(self):
         for action, expected_state in (("stop", "idle"), ("stop_recording", "cancelled")):
@@ -150,6 +156,7 @@ class VisionCaptureTests(unittest.TestCase):
                     payload = json.loads(send.call_args.args[0].data)
                     self.assertEqual((payload["action_id"], payload["status"]), (job["action_id"], "cancelled"))
                     self.assertIsNone(self.card.timed_recording)
+                    self.assertFalse(Path(job["path"]).exists())
                     self.assertEqual(list(self.card.output_dir.iterdir()), [])
 
     def test_acp_supports_agent_core_hostname(self):

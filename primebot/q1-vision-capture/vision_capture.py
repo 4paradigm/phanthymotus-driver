@@ -259,7 +259,13 @@ class VisionCaptureCard:
                 directory.cleanup()
                 self.timed_recording = None
                 return {"error": "无法启动定时录像"}
-        return {"state": "recording", "action_id": recording.action_id}
+        return {
+            "state": "recording",
+            "action_id": recording.action_id,
+            "filename": recording.path.name,
+            "path": str(recording.path),
+            "file_ready": False,
+        }
 
     def _finish_timed_recording(self, recording: TimedRecording) -> None:
         try:
@@ -271,6 +277,7 @@ class VisionCaptureCard:
                     try:
                         result = self._publish_video(recording.temporary_path, recording.path)
                         result["duration"] = recording.duration
+                        result["file_ready"] = True
                     except (OSError, RuntimeError) as exc:
                         result = {"error": f"保存录像失败：{exc}"}
                 self.timed_recording = None
