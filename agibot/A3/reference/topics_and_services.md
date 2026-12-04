@@ -30,16 +30,15 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 
 In existing A3 canvases and skills, change the `loco` action from `walk`
 to `move`. The canvas uses body-frame velocities `vx` (positive forward,
-−0.5 to +1 m/s) and `vy` (positive left, −0.3 to +0.3 m/s). Each move also
-applies the current firmware limits. With either translation input nonzero,
-`vyaw` is a yaw rate (±45°/s) and duration is required. With both set
-to zero, a nonzero `vyaw` requests a relative turn of up to ±180° (positive
-left). The driver accepts `duration` from existing canvases and applies a 60 s
-timeout to the turn. Saved calls can use `axis_x` or `forward` for `vx`,
-`axis_y` or `lateral` for `vy`, and `yaw_z`, `axis_z` or `angular` for
-`vyaw`. When multiple names for the same axis are supplied, their numeric
-values must agree. Using any current name selects `vx`, `vy` and `vyaw`
-for the axis fields in the reply.
+−0.5 to +1 m/s) and `vy` (positive left, −0.3 to +0.3 m/s); each move also
+applies the current firmware limits. `vyaw` is always a relative turn in
+degrees (±180°, positive left). With either translation input nonzero,
+duration is required and the driver turns `vyaw` over it at `vyaw/duration`
+deg/s, which must stay within ±45°/s; the ramps make the turned angle slightly
+smaller. With both set to zero, the turn is closed on leg odometry with a 60 s
+timeout. The former `walk` keys (`forward`, `lateral`, `angular`) were a speed
+ratio and a yaw rate; they and `axis_x`/`axis_y`/`yaw_z`/`axis_z` are refused
+rather than reinterpreted.
 
 During a yaw-only turn the driver commands zero forward and lateral velocity.
 Once angular demand reaches zero, fresh leg odometry must show a heading
@@ -57,15 +56,6 @@ limit in that direction to encode the signed fraction for the
 With firmware X limits of −0.5 and +1.2 m/s, `vx=1` yields a forward fraction
 of about +0.833 at the target speed, and `vx=-0.5` yields −1. With a leftward
 limit of +0.30 m/s, `vy=0.20` yields `target_lateral_ratio` +0.667.
-
-A pure lateral move requires fresh leg odometry. At the duration deadline the driver
-ramps to zero and checks the net displacement along the initial body Y axis using
-feedback observed at least 0.30 s after zero demand. To report `completed`, progress
-in the requested direction must reach both 0.01 m and 20% of the integrated ramped
-command. This threshold detects gross motion. Short commands below the odometer's
-verification threshold can return `LATERAL_NO_PROGRESS`. The completion result and
-the driver log include the signed `measured_lateral_m` and `min_progress_m` for that
-action ID. Lost or discontinuous feedback also ends the move with an error.
 
 A move requires a matched ROS velocity subscriber. Losing the last
 match during a stream triggers a zero-frame attempt and a publish error.
@@ -112,7 +102,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 
 | Topic | Message | Driver tool | Notes |
 |---|---|---|---|
-| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. Translation accepts `vx` −0.5 to +1 m/s, `vy` ±0.3 m/s and `vyaw` ±45 deg/s, further bounded by firmware. The driver encodes X and Y speeds as signed fractions. Yaw-only turns regulate the angular channel from heading error and keep both translation channels at zero. |
+| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. Translation accepts `vx` −0.5 to +1 m/s, `vy` ±0.3 m/s and `vyaw/duration` ±45 deg/s, further bounded by firmware. The driver encodes X and Y speeds as signed fractions. Yaw-only turns regulate the angular channel from heading error and keep both translation channels at zero. |
 | `/legged_odometry_node/legged_odometry` | nav_msgs/Odometry | `loco.move` pure lateral moves and yaw-only turns | Pure lateral moves verify signed displacement after braking. Turns track relative yaw across the ±180° boundary and use heading and yaw-rate feedback for completion. |
 | `/motion/control/move_waist` | RosMsgWrapper (pb `MoveWaist`) | `waist_control` | waist_pitch/waist_yaw rad, waist_height m |
 | `/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction` | RosMsgWrapper (pb `HFAEmoction`) | `face_play` | e_path/e_id/repeat/priority(440)/is_stop |

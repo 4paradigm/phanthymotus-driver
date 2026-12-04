@@ -77,7 +77,7 @@ plugins:
   loco:
     enabled: true
     # vx 前后（-0.5 至 +1 m/s）、vy 左右（±0.3 m/s），实际速度范围受当次固件限速约束。
-    # 有平移时 vyaw 为角速度（±45°/s），duration ∈ (0,60] 秒。纯转向时 vyaw 为相对转角（±180°），
+    # vyaw 恒为相对转角（±180°）。有平移时在 duration ∈ (0,60] 秒内转过，折合 ≤45°/s；纯转向时
     # 由腿部里程计确认到位、停稳后回报 ACP。速度帧使用 SAFE / NAVIGATION / 20 Hz。
   arm_control:
     enabled: true
