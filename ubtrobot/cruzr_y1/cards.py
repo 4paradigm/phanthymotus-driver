@@ -239,7 +239,7 @@ class BaseDrivePlugin(BaseDriveAdapter):
         schema["properties"]["action"]["enum"] += ["move", "stop_move"]
         schema["x-action-params"].update(
             move={"params": ["vx", "vy", "vyaw", "duration", "confirm_motion"],
-                  "description": "按 body 速度执行限时移动，0<duration<=60 秒；反馈静止后 ACP 完成。"},
+                  "description": "按 body 速度执行限时移动；vx/vy 为 m/s，vyaw 为 deg/s，0<duration<=60 秒；反馈静止后 ACP 完成。"},
             stop_move={"params": [], "description": "停止本卡移动；不代表停止导航技能。"})
         schema["x-completion"] = {"actions": ["move"], "timeout": 75}
         return out
@@ -279,7 +279,10 @@ class BaseDrivePlugin(BaseDriveAdapter):
                     if not 0 < duration <= 60:
                         raise ValueError("duration must be in (0,60] seconds")
                     velocity = {k: _finite_number(args.get(k), k) for k in ("vx", "vy")}
-                    velocity["wz"] = _finite_number(args.get("vyaw"), "vyaw")
+                    yaw_deg_s = _finite_number(args.get("vyaw"), "vyaw")
+                    if abs(yaw_deg_s) > math.degrees(self._max_angular):
+                        raise ValueError("vyaw exceeds configured driver cap (deg/s)")
+                    velocity["wz"] = math.radians(yaw_deg_s)
                     if abs(velocity["vx"]) > self._max_linear or abs(velocity["vy"]) > self._max_linear or abs(velocity["wz"]) > self._max_angular:
                         raise ValueError("velocity exceeds configured driver cap")
                     ident, cancelled = "cruzr_move_" + uuid4().hex, threading.Event()

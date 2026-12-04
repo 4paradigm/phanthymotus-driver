@@ -428,3 +428,25 @@ class JointsDualOutputTests(unittest.TestCase):
         card._skeleton_publisher.publish.assert_not_called()
         self.assertEqual(.4, raw['L_elbow_roll_joint_position'])
         self.assertEqual(.38, raw['prismatic_joint_position'])
+
+
+class BaseDriveAngleUnitsTests(unittest.TestCase):
+    def test_move_and_drive_accept_degrees_convert_once_and_reject_over_cap(self):
+        import math
+        worker=MappingWorker({'chassis.status':{'moving':False}})
+        done=threading.Event()
+        card=BaseDrivePlugin({},worker,MotionGate(),lambda *args:done.set())
+        props=card.get_tool()['inputSchema']['properties']
+        for name in ('wz','vyaw'):
+            self.assertIn('deg/s',props[name]['description'])
+            self.assertAlmostEqual(math.degrees(.2),props[name]['maximum'])
+        for action,key in (('drive','wz'),('move','vyaw')):
+            worker.calls.clear()
+            result=card.dispatch(action,{'vx':0,'vy':0,key:12,'duration':.02,'confirm_motion':True})
+            self.assertEqual('error',result['state'])
+            self.assertEqual([],worker.calls)
+        out=card.dispatch('move',{'vx':0,'vy':0,'vyaw':-10,'duration':.03,'confirm_motion':True})
+        self.assertEqual('moving',out['state']);self.assertTrue(done.wait(2))
+        drives=[args for method,args in worker.calls if method=='chassis.drive']
+        self.assertTrue(drives)
+        for args in drives:self.assertAlmostEqual(math.radians(-10),args['wz'])

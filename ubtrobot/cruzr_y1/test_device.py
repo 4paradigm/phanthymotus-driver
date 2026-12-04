@@ -79,11 +79,13 @@ class CardContractTests(unittest.TestCase):
                                           "confirm_motion": True})
         self.assertEqual("error", capped["state"])
         self.assertEqual([], worker.calls)
-        accepted = card.dispatch("drive", {"vx": 0.1, "vy": -0.1, "wz": 0.2,
+        accepted = card.dispatch("drive", {"vx": 0.1, "vy": -0.1, "wz": 10.0,
                                             "confirm_motion": True})
         self.assertEqual("accepted", accepted["state"])
         self.assertEqual("chassis.drive", worker.calls[0][0])
         self.assertEqual(100, worker.calls[0][1]["watchdog_ms"])
+        import math
+        self.assertAlmostEqual(math.radians(10), worker.calls[0][1]["wz"])
 
     def test_loco_brake_is_distinct_from_canvas_stop_lifecycle(self):
         worker = FakeWorker()

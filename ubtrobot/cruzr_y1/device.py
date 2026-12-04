@@ -145,12 +145,12 @@ class BaseDriveAdapter:
         props = {
             "vx": {"type": "number", "description": "前进速度 (m/s)，正值向前。"},
             "vy": {"type": "number", "description": "横移速度 (m/s)，正值向左。"},
-            "wz": {"type": "number", "description": "偏航角速度 (rad/s)，正值逆时针。"},
+            "wz": {"type": "number", "description": "偏航角速度 (deg/s)，正值逆时针。"},
             "confirm_motion": {"type": "boolean", "description": "确认清空 1.5 m 危险区并准备好急停。"},
         }
         for axis,cap,label in (('vx',self._max_linear,'前进速度，正值向前，m/s'),
                                ('vy',self._max_linear,'横移速度，正值向左，m/s'),
-                               ('wz',self._max_angular,'偏航角速度，正值逆时针，rad/s')):
+                               ('wz',math.degrees(self._max_angular),'偏航角速度，正值逆时针，deg/s')):
             props[axis].update(minimum=-cap,maximum=cap,description=f'{label}；范围 [{-cap}, {cap}]。')
         props['confirm_motion']['description'] = '布尔值 true/false；执行运动必须为 true，确认清空 1.5 m 危险区并准备好急停。'
         schema = action_schema(actions, props)
@@ -175,7 +175,7 @@ class BaseDriveAdapter:
                 return {"state": "ready", "worker": self._worker.health(),
                         "chassis": self._worker.call("chassis.info"),
                         "limits": {"max_linear_speed_mps": self._max_linear,
-                                   "max_angular_speed_rad_s": self._max_angular,
+                                   "max_angular_speed_deg_s": math.degrees(self._max_angular),
                                    "watchdog_ms": self._watchdog_ms}}
             if action == "drive":
                 _require_confirmation(args)
@@ -183,8 +183,9 @@ class BaseDriveAdapter:
                             for axis in ("vx", "vy", "wz")}
                 if abs(velocity["vx"]) > self._max_linear or abs(velocity["vy"]) > self._max_linear:
                     raise ValueError("linear velocity exceeds configured driver cap")
-                if abs(velocity["wz"]) > self._max_angular:
-                    raise ValueError("angular velocity exceeds configured driver cap")
+                if abs(velocity["wz"]) > math.degrees(self._max_angular):
+                    raise ValueError("angular velocity exceeds configured driver cap (deg/s)")
+                velocity["wz"] = math.radians(velocity["wz"])
                 result = self._worker.call("chassis.drive", **velocity,
                                            watchdog_ms=self._watchdog_ms)
                 return {"state": "accepted", "watchdog_ms": self._watchdog_ms, **result}

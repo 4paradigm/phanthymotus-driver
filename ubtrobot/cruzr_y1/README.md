@@ -166,3 +166,6 @@ YUY2转换使用已声明的Pillow：按行去除padding，拆分Y/Cb/Cr、展�
 
 
 升降身份与限位：原生 `joint-torso-lift` 显式映射为 ROS/URDF 的 `prismatic_joint`（scale=1、offset=0，单位米），`lift.status` 和 `model` 都返回该映射。控制卡使用配置、原始 URDF 和硬件限位交集；worker 在发送 `SetTargets` 前独立校验原始 URDF/硬件交集，拒绝 0.42m 等超出模型范围的请求。控制卡和 reader 使用相同的模型覆盖路径；缺少对应 prismatic 关节、无效/不相交限位时禁止升降。实测位置越界仍可读取并标记 `within_limits=false`，但不会将越界反馈原样作为 hold 目标下发。不通过扩大 URDF 限位来宣称机械安全范围。
+
+
+`base_drive` 旋转输入使用角度制：`move.vyaw` 和 `drive.wz` 均为 **deg/s**，正值逆时针。默认范围约 ±11.45916 deg/s（对应内部 0.2 rad/s 上限），如 `vyaw=10` 表示每秒旋转10度。驱动在硬件调用边界转换一次为rad/s；现有配置 `max_angular_speed_rad_s`、底层RPC、Navi/base_servo和odom仍遵循SI弧度制，物理速度上限未放宽。旧画布需刷新工具参数说明并检查已保存的旋转数值。
