@@ -759,6 +759,8 @@ class A3Nodes:
         self.map_cloud_samples = {}
         self._cloud_odometry = None
         self._map_projector = None
+        # Projection costs a TF lookup per frame; only spend it while spatial_map runs.
+        self.map_cloud_active = False
         if config.get("plugins", {}).get("spatial_map", {}).get("enabled"):
             sensor_node = self.media_robot or self.robot
             if self._jazzy_relay:
@@ -815,7 +817,8 @@ class A3Nodes:
                     self._media_received[key] = count
                     if count == 1 or count % 100 == 0:
                         print(f"[state] received={count} key={key} topic={robot_topic}", flush=True)
-                if self._map_projector and key in ("lidar_cloud", "camera_chest_front_d457_depth"):
+                if (self._map_projector and self.map_cloud_active
+                        and key in ("lidar_cloud", "camera_chest_front_d457_depth")):
                     self._map_projector.observe("lidar" if key == "lidar_cloud" else "depth", msg)
                 if key == "lidar_cloud":
                     if self._jazzy_relay:
@@ -5182,6 +5185,7 @@ class SpatialMapPlugin:
             if self._running:
                 return
             self._running = True
+            self._set_cloud_active(True)
             self._stop_polling = threading.Event()
             self._last_frame_id = self._request_id
             self._wake_polling = threading.Event()
@@ -5191,6 +5195,7 @@ class SpatialMapPlugin:
     def stop(self):
         with self._view_lock:
             self._running = False
+            self._set_cloud_active(False)
             self._recording_map = None
             if self._stop_polling is not None:
                 self._stop_polling.set()
@@ -5199,6 +5204,11 @@ class SpatialMapPlugin:
             thread, self._thread = self._thread, None
         if thread is not None:
             thread.join(timeout=2.0)
+
+    def _set_cloud_active(self, active):
+        self.nodes.map_cloud_active = active
+        if getattr(self.nodes, "_jazzy_relay", False) is True:
+            _set_relay_stream("map_cloud", active)
 
     def _mapping_changed(self):
         with self._view_lock:

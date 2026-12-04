@@ -71,6 +71,15 @@ def _active_streams():
     return set(CAMERAS)
 
 
+def _map_cloud_active():
+    """True while the driver's spatial_map card runs (it adds `map_cloud` to the control file)."""
+    try:
+        with open(_control_file, encoding="utf-8") as handle:
+            return any(line.strip() == "map_cloud" for line in handle)
+    except OSError:
+        return False
+
+
 def _encode_image(msg, key):
     from sensor_msgs.msg import CompressedImage
     out = CompressedImage()
@@ -280,7 +289,7 @@ def _media_all():
     # ADU CPU. Keep a fresh latest-frame preview at a bounded 4 FPS per stream;
     # the one-slot pending map means this never accumulates latency.
     min_interval = 1.0 / 6.0
-    active_state = {"keys": set(CAMERAS), "checked": 0.0}
+    active_state = {"keys": set(CAMERAS), "checked": 0.0, "map_cloud": False}
 
     def log_frame_failure(key, exc):
         with failure_lock:
@@ -327,6 +336,7 @@ def _media_all():
                         # DDS callbacks stay non-blocking and frame freshness is
                         # still bounded by one preview interval.
                         active_state["keys"] = _active_streams()
+                        active_state["map_cloud"] = _map_cloud_active()
                         active_state["checked"] = now
                         sync_subscriptions(active_state["keys"])
                     for key in keys:
@@ -340,7 +350,7 @@ def _media_all():
                 continue
             try:
                 last_emit[stream_key] = time.monotonic()
-                if projector and stream_key == "chest_front_d457_depth":
+                if projector and active_state["map_cloud"] and stream_key == "chest_front_d457_depth":
                     projector.observe("depth", msg)
                 output = _encode_image(msg, stream_key)
                 if output is not None:
@@ -373,7 +383,7 @@ def _media_all():
     lidar_pub = node.create_publisher(UInt8MultiArray, "/agibot_a3/lidar_cloud", qos)
     def push_lidar(msg):
         try:
-            if projector:
+            if projector and active_state["map_cloud"]:
                 projector.observe("lidar", msg)
             output = _encode_cloud(msg)
             if output is not None:

@@ -70,3 +70,15 @@ class JazzyRelayPreflightTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MapCloudGateTests(unittest.TestCase):
+    def test_projection_runs_only_while_spatial_map_is_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            control = Path(tmp) / "active_streams"
+            with patch.object(jazzy_relay, "_control_file", str(control)):
+                self.assertFalse(jazzy_relay._map_cloud_active())
+                control.write_text("head_color\n", encoding="utf-8")
+                self.assertFalse(jazzy_relay._map_cloud_active())
+                control.write_text("head_color\nmap_cloud\n", encoding="utf-8")
+                self.assertTrue(jazzy_relay._map_cloud_active())
