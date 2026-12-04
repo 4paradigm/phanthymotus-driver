@@ -10,7 +10,6 @@ from datetime import datetime, timezone
 import re
 from threading import Event
 import time
-from uuid import uuid4
 
 from common.vendor_runtime import action_schema
 from agilex.piper.camera_recording import (
@@ -85,16 +84,11 @@ class UnifiedControlPlugin(IntentControlPlugin):
         with self.operation('piper_photo', 'capture'), self._media_source() as (latest, _):
             payload, stamp = wait_for_frame(latest, self.cancel)
             self._decode_photo(payload)
-            self.data_dir.mkdir(parents=True, exist_ok=True)
-            path = self.data_dir / f'rgb_{uuid4().hex}.jpg'
-            try:
+            with self._photo_output() as path:
                 path.write_bytes(payload)
                 if self.cancel.is_set():
                     raise RuntimeError('Capture cancelled.')
                 self.publish_photo(path)
-            except BaseException:
-                path.unlink(missing_ok=True)
-                raise
             return {'state': 'completed', 'media_type': 'photo', 'output': str(path), 'filename': path.name,
                     'captured_at': datetime.fromtimestamp(stamp, timezone.utc).isoformat(),
                     'source_topic': self.media_topic, 'camera_accessed': False, 'arm_moved': False,

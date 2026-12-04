@@ -24,6 +24,7 @@ import urllib.request
 
 from common.vendor_runtime import action_schema, tool
 from agilex.piper.arm import PiperDriver
+from agilex.piper.camera_worker import collect_child_output
 from agilex.piper.control import Previews, healthy, mode_name, mode_plan, ready_to_move, signature, summary, teaching_stopped
 
 
@@ -689,6 +690,17 @@ class PiperRuntime:
             raise ValueError("照片不超过 2000 万像素")
         return image
 
+    @contextmanager
+    def _photo_output(self):
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        output = self.data_dir / f"rgb_{uuid4().hex}.jpg"
+        try:
+            yield output
+        except BaseException:
+            output.unlink(missing_ok=True)
+            output.with_suffix(".json").unlink(missing_ok=True)
+            raise
+
     def import_photo(self, args):
         """Import an operator-staged image without camera or CAN access."""
         filename = args.get("filename")
@@ -712,24 +724,19 @@ class PiperRuntime:
             raise RuntimeError("照片 JPEG 保存失败")
         if self.cancel.is_set():
             raise RuntimeError("Photo import cancelled")
-        output = self.data_dir / f"rgb_{uuid4().hex}.jpg"
-        info = {"output": str(output), "width": width, "height": height,
-                "source": "user_provided", "source_sha256": hashlib.sha256(data).hexdigest(),
-                "imported_at": datetime.now(timezone.utc).isoformat(), "captured_at": None,
-                "camera_accessed": False, "arm_moved": False,
-                "dds_published": self.ros2 is not None,
-                "topic_out": [{"topic": self.topic, "format": "image/jpeg"}]}
-        try:
+        with self._photo_output() as output:
+            info = {"output": str(output), "width": width, "height": height,
+                    "source": "user_provided", "source_sha256": hashlib.sha256(data).hexdigest(),
+                    "imported_at": datetime.now(timezone.utc).isoformat(), "captured_at": None,
+                    "camera_accessed": False, "arm_moved": False,
+                    "dds_published": self.ros2 is not None,
+                    "topic_out": [{"topic": self.topic, "format": "image/jpeg"}]}
             output.write_bytes(encoded.tobytes())
             if self.cancel.is_set():
                 raise RuntimeError("Photo import cancelled")
             output.with_suffix(".json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
             self.publish_photo(output)
             return info
-        except BaseException:
-            output.unlink(missing_ok=True)
-            output.with_suffix(".json").unlink(missing_ok=True)
-            raise
 
     def capture(self, args):
         if not self.camera_enabled:
@@ -740,27 +747,16 @@ class PiperRuntime:
         cfg = self.config.get("camera", {})
         warmup = number(cfg, "warmup_seconds", 3, 0.1, 10)
         contrast = number(cfg, "min_contrast", 8, 0, 255)
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        output = self.data_dir / f"rgb_{uuid4().hex}.jpg"
-        cmd = [sys.executable, str(Path(__file__).with_name("camera_capture.py")),
-               "--output", str(output), "--warmup", str(warmup), "--min-contrast", str(contrast)]
-        if cfg.get("device"):
-            cmd.extend(["--device", str(cfg["device"])])
-        # Isolate V4L2's blocking read. Stop/timeout terminate the child and
-        # release its device handles even when the USB camera has stalled.
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        deadline = time.monotonic() + warmup + 8
-        try:
-            while True:
-                if self.cancel.is_set():
-                    raise RuntimeError("Capture cancelled")
-                if time.monotonic() > deadline:
-                    raise RuntimeError("Camera capture timed out")
-                try:
-                    stdout, stderr = proc.communicate(timeout=0.1)
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
+        with self._photo_output() as output:
+            cmd = [sys.executable, str(Path(__file__).with_name("camera_capture.py")),
+                   "--output", str(output), "--warmup", str(warmup), "--min-contrast", str(contrast)]
+            if cfg.get("device"):
+                cmd.extend(["--device", str(cfg["device"])])
+            # Isolate V4L2's blocking read, so a stalled device can be released.
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            stdout, stderr = collect_child_output(
+                proc, self.cancel, warmup + 8, cancelled=RuntimeError("Capture cancelled"),
+                timed_out=RuntimeError("Camera capture timed out"))
             if proc.returncode:
                 raise RuntimeError(f"Camera capture failed: {stderr[-1000:]}")
             info = json.loads(stdout)
@@ -781,13 +777,6 @@ class PiperRuntime:
             self.publish_photo(output)
             output.with_suffix(".json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
             return {**info, "topic_out": [{"topic": self.topic, "format": "image/jpeg"}]}
-        except BaseException:
-            output.unlink(missing_ok=True)
-            raise
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-            proc.communicate()
 
     def publish_photo(self, output):
         if self.ros2 is None:

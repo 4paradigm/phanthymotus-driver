@@ -8,7 +8,7 @@ from threading import Lock
 import time
 from uuid import uuid4
 
-from agilex.piper.camera_worker import MAX_FRAME_BYTES
+from agilex.piper.camera_worker import MAX_FRAME_BYTES, collect_child_output
 
 MAX_DURATION_S = 30
 DEFAULT_RECORDING_FPS = 15
@@ -80,26 +80,14 @@ def _encode(encoder, source, target, fps, frames, cancel):
                "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2", "-pix_fmt", "yuv420p",
                "-movflags", "+faststart", str(target)]
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-        deadline = time.monotonic() + ENCODE_TIMEOUT_S
-        try:
-            while True:
-                _check_cancelled(cancel)
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("Video encoding timed out.")
-                try:
-                    progress, error = process.communicate(timeout=.1)
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
-            if process.returncode:
-                raise RuntimeError("Video encoding failed: " + error.decode(errors="replace")[-240:])
-            stats = dict(line.split(b"=", 1) for line in progress.splitlines() if b"=" in line)
-            if stats.get(b"frame", b"").strip() != str(frames).encode("ascii"):
-                raise RuntimeError("Video encoding did not preserve the captured frame count.")
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.communicate()
+        progress, error = collect_child_output(
+            process, cancel, ENCODE_TIMEOUT_S, cancelled=RuntimeError("Recording cancelled."),
+            timed_out=TimeoutError("Video encoding timed out."))
+    if process.returncode:
+        raise RuntimeError("Video encoding failed: " + error.decode(errors="replace")[-240:])
+    stats = dict(line.split(b"=", 1) for line in progress.splitlines() if b"=" in line)
+    if stats.get(b"frame", b"").strip() != str(frames).encode("ascii"):
+        raise RuntimeError("Video encoding did not preserve the captured frame count.")
 
 
 def record_video(latest, fps, data_dir, duration, cancel, lifecycle):

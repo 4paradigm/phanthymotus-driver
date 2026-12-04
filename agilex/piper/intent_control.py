@@ -146,19 +146,11 @@ class IntentControlPlugin(PiperPlugin):
         if action not in schema['properties']['action']['enum']:
             raise ValueError('This action has been replaced; refresh Arm control and choose a user action.')
         allowed = set(schema['x-action-params'].get(action, {}).get('params', []))
-        supplied = set(args) - {'_tool_name', 'instance_id', 'action'}
-        result = dict(args)
-        # Older Core submits hidden fields retained from previous actions.
-        # Width has no meaning outside Set gripper opening: discard only this
-        # declared field, preserving strict rejection of all unknown inputs.
-        if name == CONTROL and action != 'set_gripper_opening':
-            supplied.discard('width_mm')
-            result.pop('width_mm', None)
-        if name == 'piper_photo':
-            inactive = set(schema['properties']) - allowed - {'action'}
-            supplied -= inactive
-            for key in inactive:
-                result.pop(key, None)
+        # Older Core can submit fields retained from a different action.
+        retained = schema['properties'].keys() - {'action'} if name == 'piper_photo' else {'width_mm'}
+        inactive = retained - allowed
+        result = {key: value for key, value in args.items() if key not in inactive}
+        supplied = result.keys() - {'_tool_name', 'instance_id', 'action'}
         # Core's generic output-topic discovery adds an empty input_topic to
         # Info for input-less cards. Accept only that read-only framework value;
         # movement requests retain strict parameter rejection.
