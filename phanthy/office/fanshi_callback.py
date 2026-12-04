@@ -10,7 +10,7 @@ from urllib.parse import parse_qs
 
 CALLBACK_PREFIX = "/fanshi/callback/"
 MAX_CALLBACK_BYTES = 256 * 1024
-# Local Agent Core and authenticated MCP clients may read the bound inbox.
+# The MCP handler marks off-host and browser requests according to their token.
 trusted_caller = ContextVar("office_fanshi_trusted_caller", default=True)
 
 

@@ -1,6 +1,6 @@
 """Offline regression tests. All Webhook and ACP calls are mocked."""
 import base64
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import importlib.util
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -453,8 +453,15 @@ class OfficeIntegrationTests(unittest.TestCase):
             thread.join(3)
 
 
-class GroupReceiveTests(unittest.TestCase):
+class OfficeMCPTestCase(unittest.TestCase):
     def setUp(self):
+        # do_POST imports this module by name after load_office returns.
+        module_name = "fanshi_message_send"
+        if module_name in sys.modules:
+            self.addCleanup(sys.modules.__setitem__, module_name, sys.modules[module_name])
+        else:
+            self.addCleanup(sys.modules.pop, module_name)
+        sys.modules[module_name] = card
         main, device, _ = load_office()
         bundle = main.DriverBundle(device.build_plugins({}))
         self.plugin = next(p for p in bundle.plugins if p.PREFIX == "fanshi_message_send")
@@ -464,18 +471,16 @@ class GroupReceiveTests(unittest.TestCase):
         self.addCleanup(thread.join, 2)
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
-        self.config = self.settings(1)
-        self.assertTrue(self.call("config", **self.config)["ok"])
 
-    @staticmethod
-    def settings(number):
-        return {"robot_account": f"test_robot_{number}", "callback_key": f"{number:048x}",
-                "encoding_aes_key": base64.urlsafe_b64encode(bytes([number]) * 16).decode().rstrip("="),
-                "webhook_url": f"https://example.invalid/robot/{number}", "group_id": "815"}
+    def off_host(self):
+        # Keep the socket local and give the real HTTP handler an off-host peer.
+        accept = self.server.get_request
 
-    @staticmethod
-    def path(config):
-        return "/fanshi/callback/{robot_account}/{callback_key}".format(**config)
+        def get_request():
+            sock, (_, port) = accept()
+            return sock, ("192.0.2.1", port)
+
+        return patch.object(self.server, "get_request", get_request)
 
     def http(self, method, path, body=None, mime="application/octet-stream", headers=None):
         conn = HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
@@ -492,6 +497,70 @@ class GroupReceiveTests(unittest.TestCase):
         status, raw = self.http("POST", "/mcp", json.dumps(rpc).encode(), "application/json", headers)
         self.assertEqual(status, 200)
         return json.loads(json.loads(raw)["result"]["content"][0]["text"])
+
+
+class SendOnlyAccessTests(OfficeMCPTestCase):
+    config = {"webhook_url": "https://example.invalid/hook", "group_id": "815"}
+
+    def test_off_host_cannot_configure_or_operate_without_a_matching_token(self):
+        from common import file_intake
+
+        with patch.object(file_intake, "access_token", return_value="") as expected, \
+                patch.object(card, "_post_json", return_value=GOOD) as post, patch.object(card, "_complete"):
+            with self.off_host():
+                self.assertFalse(self.call("config", **self.config)["ok"])
+            self.assertFalse(self.call("info")["configured"])
+            self.assertTrue(self.call("config", **self.config)["ok"])
+            self.assertTrue(self.call("start")["ok"])
+            actions = (("config", {**self.config, "group_id": "816"}), ("start", {}),
+                       ("send", {"text": "test notice"}), ("stop", {}))
+            with self.off_host():
+                for configured, supplied in (("", None), ("", "test-token"),
+                                             ("test-token", None), ("test-token", "wrong")):
+                    expected.return_value = configured
+                    headers = {} if supplied is None else {"X-Access-Token": supplied}
+                    for action, args in actions:
+                        with self.subTest(configured=configured, supplied=supplied, action=action):
+                            reply = self.call(action, headers=headers, **args)
+                            self.assertFalse(reply["ok"])
+                            self.assertIn("X-Access-Token", reply["message"])
+            self.assertEqual(self.call("info")["state"], "ready")
+            post.assert_not_called()
+
+    def test_loopback_agent_core_and_authenticated_remote_can_send(self):
+        from common import file_intake
+
+        for peer, configured, headers in ((nullcontext(), "", {}),
+                                          (self.off_host(), "test-token", {"X-Access-Token": "test-token"})):
+            with self.subTest(configured=configured), peer, \
+                    patch.object(file_intake, "access_token", return_value=configured), \
+                    patch.object(card, "_post_json", return_value=GOOD) as post, patch.object(card, "_complete"):
+                self.assertTrue(self.call("config", headers=headers, **self.config)["ok"])
+                self.assertTrue(self.call("start", headers=headers)["ok"])
+                queued = self.call("send", headers=headers, text="test notice")
+                self.assertEqual(queued["status"], "queued")
+                self.plugin._worker_thread.join(3)
+                result = self.call("result", headers=headers, action_id=queued["action_id"])
+                self.assertEqual(result["status"], "accepted")
+                self.assertEqual(self.call("stop", headers=headers)["state"], "idle")
+                post.assert_called_once()
+
+
+class GroupReceiveTests(OfficeMCPTestCase):
+    def setUp(self):
+        super().setUp()
+        self.config = self.settings(1)
+        self.assertTrue(self.call("config", **self.config)["ok"])
+
+    @staticmethod
+    def settings(number):
+        return {"robot_account": f"test_robot_{number}", "callback_key": f"{number:048x}",
+                "encoding_aes_key": base64.urlsafe_b64encode(bytes([number]) * 16).decode().rstrip("="),
+                "webhook_url": f"https://example.invalid/robot/{number}", "group_id": "815"}
+
+    @staticmethod
+    def path(config):
+        return "/fanshi/callback/{robot_account}/{callback_key}".format(**config)
 
     @staticmethod
     def encrypted(config, event):
@@ -605,11 +674,11 @@ class GroupReceiveTests(unittest.TestCase):
     def test_remote_mcp_requires_auth_for_bound_card(self):
         from common import file_intake
         self.call("start")
-        main_globals = self.server.RequestHandlerClass.do_POST.__globals__
-        from ipaddress import ip_address
         with patch.object(file_intake, "access_token", return_value="local-test-token"):
-            self.assertFalse(self.call("receive", headers={"Origin": "https://example.invalid"})["ok"])
-            with patch.dict(main_globals, {"ip_address": lambda _: ip_address("192.0.2.1")}):
+            for origin in ("https://example.invalid", ""):
+                with self.subTest(origin=origin):
+                    self.assertFalse(self.call("receive", headers={"Origin": origin})["ok"])
+            with self.off_host():
                 for action in ("receive", "info", "stop"):
                     self.assertFalse(self.call(action)["ok"])
                 self.assertTrue(self.call("receive", headers={"X-Access-Token": "local-test-token"})["ok"])

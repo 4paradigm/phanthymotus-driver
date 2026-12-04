@@ -43,7 +43,7 @@ def make_office_handler(bundle_getter):
                 return
             if self.path.startswith(CALLBACK_PREFIX):
                 return self._callback()
-            if self.path == "/mcp" and (self.headers.get("Origin")
+            if self.path == "/mcp" and (self.headers.get("Origin") is not None
                                         or not ip_address(self.client_address[0]).is_loopback):
                 expected = file_intake.access_token()
                 try:

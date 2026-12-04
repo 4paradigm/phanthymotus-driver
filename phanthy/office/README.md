@@ -171,7 +171,9 @@ Office 的 `fanshi_message_send` 卡片可以向指定群发送文字、PNG/JPEG
 `after_id`。重复读取同一页不会删除消息，空列表表示当前没有新消息。每条返回发送者、群、消息 ID、文字及元素类型。
 图片和链接返回类型，文字最多保留 8192 字符。该卡不自动回复，技能可用 `send` 决定何时应答。
 收件箱按消息 ID 去重并保留最近 128 条，更换绑定或重启进程会清空。若得到 `cursor_expired`，清空游标后重读现有记录。
-绑定后的 MCP 调用来自本机 Agent Core，远程直连需提供 Office 配置的 `X-Access-Token`。
+本机 Agent Core 通过回环地址调用这张卡。远程直连或带 `Origin` 的请求调用任何动作时，
+都需要 Office 已配置 `ACCESS_TOKEN`，并在 `X-Access-Token` 请求头中提供匹配值。
+这项检查从首次配置起生效，也适用于只发送消息的设备。
 
 `at_userid` 只用于群内 @，不是私聊。本功能不需要 CorpID、CorpSecret 或 AgentID。
 `send` 中的其他目标字段不会覆盖已保存的目的群。
@@ -214,9 +216,12 @@ Office 的 `fanshi_message_send` 卡片可以向指定群发送文字、PNG/JPEG
 
 ### 开发验证
 
-在仓库根目录执行：
+本地开发时，在 Python 虚拟环境中从仓库根目录安装 Office 依赖。
+`cryptography` 用于范式+回调的 AES 解密。Office 镜像构建时先检查 ROS 基础镜像能否导入所需模块，
+仅在缺少时通过 apt 安装 `python3-cryptography`。本地安装和测试命令如下。
 
 ```bash
+python3 -m pip install -r phanthy/office/requirements.txt pytest
 python3 -m unittest discover -s tests -p 'test_office_fanshi_message_send.py' -v
 python3 -m pytest tests/test_office_fanshi_message_send.py tests/test_phanthy_office.py -q
 python3 -m pytest tests/test_dockerfile_copies.py -k office -q

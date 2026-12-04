@@ -414,17 +414,8 @@ class FanshiMessageSendPlugin:
             print(f"[fanshi_message_send] action_id={action_id} ACP_callback_failed; use result", flush=True)
 
     def dispatch(self, action, args):
-        if trusted_caller.get():
-            return self._dispatch(action, args)
-        # Keep a legacy remote call on the same (send-only) binding it checked.
-        with self._lock:
-            enabling = action == "config" and any(
-                args.get(k) for k in ("robot_account", "callback_key", "encoding_aes_key"))
-            if action == "receive" or enabling or (self._settings and self._settings.binding):
-                return _reply("failed", "请通过本机画布或已认证的 MCP 连接操作已绑定的群机器人。")
-            return self._dispatch(action, args)
-
-    def _dispatch(self, action, args):
+        if not trusted_caller.get():
+            return _reply("failed", "请通过本机画布操作。远程调用需配置 ACCESS_TOKEN，并提供匹配的 X-Access-Token。")
         if action == "receive":
             return self._receive(args)
         if action == "stop":
