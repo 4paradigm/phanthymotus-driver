@@ -20,11 +20,36 @@ Readings come from `/aima/hal/bms/state` (`aimdk_msgs/msg/Bms`). The `battery` o
 resume publishing. `battery.state` is `waiting` before the first sample, `live` while the
 sample is at most 5 s old and `stale` after that; `age_s` gives the sample age.
 
+## Factory motions with `preset_postures`
+
+In Core, add **Actuator → preset_postures** and select an action from the dropdown.
+The card offers 16 upper-body gestures (including `wave` and `make_heart`), 16 full-body
+routines, and four basic postures:
+
+| Action | Q1 SDK mode |
+| --- | --- |
+| `lie_face_up` | `LIE_FACE_UP` (1010) |
+| `lie_face_down` | `LIE_FACE_DOWN` (1009) |
+| `stand_up` | `STAND_UP` (1007) |
+| `store_default` | `STORE_DEFAULT` (1001) |
+
+`status` reads the current controller mode, service availability, posture, and readiness
+for each basic posture. Opening the canvas sends no motion. Each motion, including
+`reset`, requires an explicit boolean `confirm=true`. Before sending it, the worker
+checks the selected action's posture conditions and reconciles the controller reply with
+native motion telemetry received within the past 0.5 s.
+
+If the first call returns `initializing`, submit a new request after the connection is
+ready. When a call returns a `request_id`, use `info` to look up the matching result.
+`accepted` acknowledges the controller's receipt. The card cannot confirm physical
+completion and never automatically retries a motion with an unknown outcome.
+
 ## Deployment
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
-host's Compose file. The BMS reader uses domain 0 on the robot network. The card publishes on
-domain 42 using Core's loopback DDS profile. Core and Driver run on the same host, with the
+host's Compose file. The battery reader and the motion worker each use a separate process
+on domain 0 with the Q1 SDK profile. The battery card publishes to Core on domain 42 using
+Core's loopback DDS profile. Core and Driver run on the same host, with the
 standard MCP endpoint at `http://localhost:15748/mcp`.
 
 ### External Jetson Orin
@@ -58,13 +83,15 @@ saved tag with the Core host's Try it launcher:
 docker load -i "$ARCHIVE" && /opt/phanthy-motus/run-pr-image.sh "$IMAGE"
 ```
 
-The Driver registers with the Orin's Core. Open that Core's web console from your workstation
-and add **PrimeBot Q1 Explorer Bundle → battery**.
+The Driver registers both the `battery` sensor and the `preset_postures` actuator with the
+Orin's Core. Both use the same image, Ethernet configuration, and MCP endpoint.
 
 The image builds the `aimdk_msgs` package of the official PrimeBot SDK v1.1.8.0 (commit
 `618d995d4362f981ab5945624f8be9343c2cb68b`), downloaded from the
 [PrimeBot developer site](https://dev.primebot.com/download) and checked against its SHA-256.
-Build argument `Q1_SDK_URL` points to a mirror of the same ZIP.
+Build argument `Q1_SDK_URL` points to a mirror of the same ZIP. The image also compiles
+the [firmware motion-state message definitions](motion_msgs/README.md) used by the action
+worker. These definitions ship in the repository and require no host directory mount.
 
 To check the raw BMS message on a host connected to the Q1 with the vendor workspace sourced:
 

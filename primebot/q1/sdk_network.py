@@ -1,4 +1,4 @@
-"""Select the Q1 SDK transport inside the vendor reader process."""
+"""Set up Q1 SDK transport in isolated vendor worker processes."""
 import json
 import os
 import subprocess
@@ -82,3 +82,26 @@ def vendor_profile(default_profile):
         profile_path = Path(directory) / "fastdds.xml"
         write_wired_profile(default_profile, local_address, profile_path)
         yield str(profile_path)
+
+
+@contextmanager
+def vendor_node(name, domain):
+    """Keep the selected Fast DDS profile alive for this worker's ROS participant."""
+    from ament_index_python.packages import get_package_share_directory
+    import rclpy
+
+    default = Path(get_package_share_directory("aimdk_msgs")) / "config/fastdds_profiles.xml"
+    with vendor_profile(default) as profile:
+        for key in ("FASTRTPS_DEFAULT_PROFILES_FILE", "FASTDDS_DEFAULT_PROFILES_FILE"):
+            os.environ[key] = profile
+        if os.environ.get("Q1_ROBOT_IP"):
+            os.environ["ROS_LOCALHOST_ONLY"] = "0"
+        rclpy.init(domain_id=domain)
+        try:
+            node = rclpy.create_node(name, start_parameter_services=False)
+            try:
+                yield node
+            finally:
+                node.destroy_node()
+        finally:
+            rclpy.try_shutdown()
