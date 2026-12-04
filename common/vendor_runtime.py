@@ -16,6 +16,7 @@ import re
 import signal
 import socket
 import threading
+import time
 from collections.abc import Mapping
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -74,13 +75,43 @@ class DualDomainROS2:
             rclpy.init(context=self.ctx_core, domain_id=core_domain_id)
             self.executor_core = rclpy.executors.MultiThreadedExecutor(context=self.ctx_core)
         self._threads: list[threading.Thread] = []
+        self._domain_threads: dict[str, threading.Thread] = {}
+        self._health_lock = threading.Lock()
+        self._health: dict[str, dict[str, Any]] = {}
 
     def start_spin(self) -> None:
+        try:
+            from rclpy.exceptions import InvalidHandle
+        except Exception:
+            InvalidHandle = None
+
         def spin(executor, context, label):
+            with self._health_lock:
+                self._health[label] = {
+                    "last_progress": time.monotonic(),
+                    "failure": None,
+                    "recoveries": 0,
+                }
             try:
                 while self.rclpy.ok(context=context):
-                    executor.spin_once(timeout_sec=0.1)
+                    try:
+                        executor.spin_once(timeout_sec=0.1)
+                    except Exception as exc:
+                        if InvalidHandle is not None and isinstance(exc, InvalidHandle) and self.rclpy.ok(context=context):
+                            with self._health_lock:
+                                state = self._health[label]
+                                state["recoveries"] += 1
+                                count = state["recoveries"]
+                            if count == 1 or count % 100 == 0:
+                                print(f"[ros2] {label} recovering destroyed entity handle (count={count})", flush=True)
+                            time.sleep(0.01)
+                            continue
+                        raise
+                    with self._health_lock:
+                        self._health[label]["last_progress"] = time.monotonic()
             except Exception as exc:
+                with self._health_lock:
+                    self._health[label]["failure"] = f"{type(exc).__name__}: {exc}"[:300]
                 print(f"[ros2] {label} executor stopped: {exc}", flush=True)
 
         domains = [(self.executor_robot, self.ctx_robot, "robot")]
@@ -90,6 +121,30 @@ class DualDomainROS2:
             thread = threading.Thread(target=spin, args=(executor, context, label), daemon=True)
             thread.start()
             self._threads.append(thread)
+            self._domain_threads[label] = thread
+
+    def executor_status(self, label: str = "robot", progress_timeout_s: float = 3.0) -> dict[str, Any]:
+        context = self.ctx_robot if label == "robot" else self.ctx_core
+        with self._health_lock:
+            state = dict(self._health.get(label, {"last_progress": time.monotonic(), "failure": None, "recoveries": 0}))
+        age = max(0.0, time.monotonic() - state["last_progress"])
+        error, recoveries = state["failure"], state["recoveries"]
+        thread = self._domain_threads.get(label)
+        alive = bool(thread and thread.is_alive())
+        if not error:
+            if context is None or not self.rclpy.ok(context=context):
+                error = f"{label} ROS context is shut down"
+            elif not alive:
+                error = f"{label} ROS executor thread has stopped"
+            elif age > progress_timeout_s:
+                error = f"{label} ROS executor has made no progress for {age:.1f} seconds"
+        return {
+            "state": "error" if error else "running",
+            "error": error,
+            "thread_alive": alive,
+            "last_spin_age_s": round(age, 3),
+            "recoveries": recoveries,
+        }
 
     def shutdown(self) -> None:
         self.executor_robot.shutdown()
@@ -284,6 +339,7 @@ def make_handler(
                     if result is None:
                         error(-32601, f"Unknown tool: {name}")
                     elif (name in config_error_tools and isinstance(args, dict) and args.get("action") == "config"
+                          and isinstance(result, dict)
                           and (result.get("ok") is False or result.get("state") == "error")):
                         # Canvas startup checks the JSON-RPC error before sending start.
                         error(-32000, result.get("message") or f"{name} configuration failed")

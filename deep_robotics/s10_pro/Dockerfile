@@ -16,15 +16,12 @@ WORKDIR /s10_pro_ws
 COPY resource/deep-robotics-msg/ /s10_pro_ws/src/deep-robotics-msg/
 COPY resource/audio_msgs/ /s10_pro_ws/src/audio_msgs/
 RUN . /opt/ros/humble/setup.sh && cd /s10_pro_ws && colcon build --packages-select drdds audio_msgs && rm -rf build log src
-COPY depth_kernels.cpp /tmp/s10_depth_kernels.cpp
-# The pinned ROS base installs build-essential, including g++.
-RUN g++ -std=c++17 -O3 -shared -fPIC /tmp/s10_depth_kernels.cpp -o /tmp/_depth_kernels.so
 
 FROM ${ROS_BASE_IMAGE} AS runtime-dependencies
 ARG UBUNTU_MIRROR
 ARG PYPI_MIRROR=https://pypi.org/simple/
 RUN set -eu; missing=""; \
-    for package in alsa-utils ca-certificates ffmpeg openssh-client python3-pip ros-humble-rmw-fastrtps-cpp sshpass; do \
+    for package in alsa-utils ca-certificates curl ffmpeg openssh-client python3-pip ros-humble-rmw-fastrtps-cpp sshpass; do \
         if [ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)" != "install ok installed" ]; then \
             missing="$missing $package"; \
         fi; \
@@ -47,14 +44,17 @@ COPY --from=published-model /work/deep_robotics/s10_pro/resource/models/yolo26n-
 
 FROM runtime-dependencies AS model-input-url
 ARG S10_DEPTH_MODEL_URL
-COPY model_artifact.py /tmp/s10_model_artifact.py
-RUN python3 -S /tmp/s10_model_artifact.py --model-url "${S10_DEPTH_MODEL_URL}" --output /model/source.onnx
+RUN set -eu; mkdir -p /model; \
+    curl -fSL --retry 3 --retry-delay 2 --max-time 180 \
+        -H "Accept: application/octet-stream" -H "User-Agent: s10-pro-driver-build" \
+        "${S10_DEPTH_MODEL_URL}" -o /model/source.onnx && \
+    echo "6583ec12521a7e75eacb209db63393158c7e0e772cda9fdad8c8c0fe74af2a1e  /model/source.onnx" | sha256sum -c -
 
 # BuildKit resolves only the selected model source.
 FROM model-input${S10_DEPTH_MODEL_URL:+-url} AS model-source
 
 FROM runtime-dependencies AS model-builder
-COPY monocular_depth.py model_artifact.py /work/deep_robotics/s10_pro/
+COPY monocular_depth.py /work/deep_robotics/s10_pro/
 COPY requirements-build.txt /tmp/s10-pro-build-requirements.txt
 COPY --from=model-source /model/source.onnx /tmp/source-model.onnx
 RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/s10-pro-build-requirements.txt \
@@ -63,9 +63,7 @@ RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/s10-pro-build-requirem
 FROM runtime-dependencies
 COPY --from=model-builder /work/deep_robotics/s10_pro/resource/models/ /work/deep_robotics/s10_pro/resource/models/
 COPY common/ /work/common/
-COPY main.py device.py basic_server.py chassis_settings.py domain_bridge.py ros_runtime.py loco_servo.py spatial.py media_workers.py undistortion.py cloud_relay.py front_depth.py depth_projection.py depth_fusion.py monocular_depth.py model_artifact.py cpu_kernels.py audio.py config.yaml driver.yaml /work/deep_robotics/s10_pro/
-COPY --from=drdds-builder /tmp/_depth_kernels.so /work/deep_robotics/s10_pro/_depth_kernels.so
-RUN python3 -c 'from deep_robotics.s10_pro.cpu_kernels import AVAILABLE; assert AVAILABLE, "native depth kernels failed to load"'
+COPY main.py device.py basic_server.py chassis_settings.py domain_bridge.py loco_servo.py spatial.py media_workers.py undistortion.py front_depth.py depth_projection.py depth_fusion.py monocular_depth.py audio.py config.yaml driver.yaml /work/deep_robotics/s10_pro/
 COPY resource/S10_kinematic.urdf /work/deep_robotics/s10_pro/resource/S10_kinematic.urdf
 COPY resource/ssh_known_hosts /work/deep_robotics/s10_pro/resource/ssh_known_hosts
 COPY resource/calibration/ /work/deep_robotics/s10_pro/resource/calibration/

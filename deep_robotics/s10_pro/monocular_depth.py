@@ -6,9 +6,8 @@ import zlib
 
 import numpy as np
 
-from deep_robotics.s10_pro.model_artifact import MODEL_SHA256
 
-
+MODEL_SHA256 = '6583ec12521a7e75eacb209db63393158c7e0e772cda9fdad8c8c0fe74af2a1e'
 CPU_MODEL_SHA256 = '22be352c818c7f87f63d435557714b02217873a30bd7d30487a57ce9bde0b347'
 MODEL_PATH = Path(__file__).with_name('resource') / 'models' / 'yolo26n-depth.onnx'
 

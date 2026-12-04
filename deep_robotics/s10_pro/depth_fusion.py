@@ -4,8 +4,6 @@ import zlib
 
 import numpy as np
 
-from deep_robotics.s10_pro import cpu_kernels
-
 
 _NEAR_COMPLETION_MM = 500
 _NEAR_RELATIVE_ERROR = .10
@@ -22,8 +20,6 @@ def _depth_grid(raw):
 
 def _window_sum(values):
     # Fixed 17x17 neighbourhood, zero padding: opposite image edges never mix.
-    if cpu_kernels.AVAILABLE:
-        return cpu_kernels.window_sum(values)
     padded = np.pad(values, ((8, 8), (8, 8)))
     integral = np.pad(padded.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
     return (integral[17:, 17:] - integral[:-17, 17:]

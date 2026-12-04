@@ -11,8 +11,6 @@ import math
 import struct
 import zlib
 
-from deep_robotics.s10_pro import cpu_kernels
-
 
 WIDTH = 640
 HEIGHT = 480
@@ -225,9 +223,6 @@ def fill_depth_holes_mm(raw):
 
     if len(raw) != WIDTH * HEIGHT * 2:
         raise ValueError("depth packet is not 640x480 uint16")
-    if cpu_kernels.AVAILABLE:
-        return cpu_kernels.fill_holes(raw, HOLE_FILL_MAX_GAP_PX,
-                                      HOLE_FILL_MAX_JUMP_MM, HOLE_FILL_RELATIVE_JUMP)
     source = np.frombuffer(raw, dtype='<u2').reshape(HEIGHT, WIDTH).astype(np.int32)
 
     def bridge(state, axis):

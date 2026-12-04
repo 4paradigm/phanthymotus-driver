@@ -86,7 +86,7 @@ is already disabled, startup proceeds without restarting the service. If the
 procedure cannot confirm plaintext or reports that the robot must be rebooted,
 the card start fails with the reason shown in the frontend; no execution command
 is sent. After a successful check, this driver uses TCP for basic_server.
-Dry-run loco_servo skips this transport handshake. A live Navi connection defers it until a new navigation goal can take control.
+Dry-run loco_servo skips this transport handshake.
 `loco_servo` is the streaming counterpart for visual navigation policies. It
 subscribes on Core domain 42 through a loopback-only bridge process. The card defaults to dry run. Start/restart preserve the settings saved by the
 card; action schemas carry no stale defaults that could overwrite the gear form.
@@ -94,18 +94,7 @@ Explicitly set `dry_run=false` to enable native output; real motion still
 requires `S10_MOTION_ENABLED=1`. Dry run validates and counts input without
 checking/changing the native transport, entering a mode/gait or writing velocity.
 Live startup first waits up to 10 seconds for the Core process to create its DDS
-subscription. With ActuCore Navi, the subscription can start while the robot is
-lying down. Use `loco.stand_up`, wait for completion, then execute Navi once.
-After fresh standing feedback and release of the chassis, the driver checks the
-connected command topic through ActuCore’s local MCP service (port 15730) and
-clears any earlier target. The robot waits at rest. A new target with a velocity
-stream starts chassis preparation; packets received before preparation finishes
-are discarded. An explicit servo pause persists through standing. Resume that
-pause before issuing a new goal. While waiting, `loco_servo.info` reports the
-reason. The Navi button can acknowledge a request made while lying down, but
-the driver drops its commands and clears the target at handoff.
-
-When preparing the chassis, the driver requests navigation
+subscription. After transport and subscriber setup, the driver requests navigation
 mode (`Mode=1`) and navigation-flat gait (`GaitParam=0x3002`). It waits up to
 15 seconds for fresh gait feedback and, on firmware reporting
 `BasicStatus.ControlUsageMode`, fresh mode feedback. A system that reports only
@@ -310,16 +299,11 @@ robot-domain DDS subscription for the calibrated topic. The display can select
 another LiDAR source independently. Stopping the depth card releases its worker
 and leaves the shared acquisition running.
 
-After three seconds without a valid cloud, the card starts a read-only SSH
-subscriber on NOS for the calibrated topic. It uses the existing NOS SSH
-credentials and pinned host key. If direct DDS recovers before the first valid
-SSH cloud, the card keeps DDS and closes the reader. Once a valid SSH cloud
-takes over, the card uses SSH until stop or reconfiguration. Each start tries
-the shared DDS input first. A continuing frame or layout mismatch retains its
-calibration or payload diagnostic.
-
-`info.input.transport` identifies the selected input. `info.input.relay` shows
-the SSH reader's status while it connects, streams or retries.
+After three seconds without a valid cloud, the watchdog reports
+`CLOUD_PUBLISHER_UNAVAILABLE` when no publisher is visible on the calibrated
+topic, or `CLOUD_DATA_TIMEOUT` when a publisher is visible but silent. A
+continuing frame or layout mismatch retains its calibration or payload
+diagnostic.
 
 Canvas settings expose `min_depth_m`, `max_depth_m`, `rate_hz`, and
 `allow_standard_extrinsics`.
