@@ -2984,17 +2984,21 @@ class MotionPlayPlugin:
     ACTIONS = {
         "list": ([], "实时列出所有动作，先返回资源 ID 和显示名，再返回完整资源信息"),
         "execute": (["skill", "duration_ms"], "按名称或资源 ID 执行一个动作技能（duration_ms 可省略）"),
+        "pause": ([], "暂停当前动作播放"),
         "stop_play": ([], "结束当前动作并自动恢复初始姿态（cmd_end）"),
         "reset": ([], "立即中止当前动作并恢复初始姿态（cmd_reset）"),
+        "resume": ([], "从暂停处继续播放当前动作"),
     }
 
     def __init__(self, nodes):
         self.nodes = nodes
         self._play_action_id = None
-        self._play_cancel = None
         # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set
         # on _play_action_id (settle prior / arm new) must be atomic.
         self._play_lock = threading.Lock()
+        # pause suspends the completion countdown (robot-side player is frozen
+        # by cmd_pause, so the estimated duration no longer elapses in real time).
+        self._paused = threading.Event()
 
     def get_tool(self):
         schema = action_schema(self.ACTIONS, {
@@ -3011,7 +3015,7 @@ class MotionPlayPlugin:
         # 动作文件驱动全身（底盘+双臂+手+腰+头），声明全通道列表让 ACP 排他仲裁。
         schema["x-resource"] = ["base", "arm_l", "arm_r", "hand_l", "hand_r",
                                 "waist", "head"]
-        return tool("motion_play", "actuator", "查询智元动作资源库并执行单个动作技能，支持停止和复位"
+        return tool("motion_play", "actuator", "查询智元动作资源库并执行单个动作技能，支持暂停和停止"
                                               "（SendMotionCommand + GetResourceList RPC；播放需要 MDU 上的 "
                                               "motion_player 正在运行，且机器人处于 MOTION 模式；播放为异步："
                                               "按 duration_ms 估时回报 ACP 完成事件）",
@@ -3021,11 +3025,18 @@ class MotionPlayPlugin:
         pass
 
     def _settle_active(self, status, detail):
-        """Wake the active waiter and report cancellation. Caller holds _play_lock."""
+        """结算挂起的 ACP 等待线程（若有）：清 id 后立刻回报终态。
+
+        只清 id 会让 Agent Core 的 barrier 挂到 600 s 超时 —— 取消也必须显式
+        POST cancelled（LocoPlugin._settle_active 同款语义）。调用方须持有
+        _play_lock（除插件生命周期 stop() 自行加锁外）。
+
+        同时清除 pause 标记：pause 只属于被结算的那个动作，若残留会让下一次
+        播放的 worker 在 _paused.wait() 上永久冻结（10th PR review）。
+        """
+        self._paused.clear()
         action_id, self._play_action_id = self._play_action_id, None
         if action_id is not None:
-            self._play_cancel.set()
-            self._play_cancel = None
             _acp_notify(action_id, status, detail, "motion_play")
 
     def stop(self):
@@ -3039,17 +3050,46 @@ class MotionPlayPlugin:
                     pass
                 self._settle_active("cancelled", {"reason": "plugin_stopped"})
 
-    def _play_worker(self, action_id, motion_path, duration_ms, cancelled):
-        if cancelled.wait(duration_ms / 1000.0):
-            return
+    _PLAY_WORKER_TICK_S = 0.2
 
-        # Stop/reset can win the lock as the timer expires.
+    def _play_worker(self, action_id, motion_path, duration_ms):
+        # Settle when the originally requested duration elapses; a pause suspends
+        # the countdown (cmd_pause freezes the robot-side player, so wall-clock
+        # time no longer maps to playback progress), a stop/reset invalidates
+        # the waiter entirely. The terminal post is capture-and-clear under the
+        # lock so pause/resume/stop racing the natural finish never double-report.
+        remaining_s = duration_ms / 1000.0
+        while remaining_s > 0:
+            if self._paused.is_set():
+                # Event.wait() 在 set 状态下立即返回，直接用它做暂停等待会
+                # 以满速空转打满一个核（最长 600 s，12th PR review）——
+                # 暂停期间改用同粒度的 sleep 轮询，恢复/停止依然在一拍内被看到。
+                time.sleep(self._PLAY_WORKER_TICK_S)
+            else:
+                self._paused.wait(self._PLAY_WORKER_TICK_S)
+            if self._play_action_id != action_id:
+                return  # superseded by a new play, or settled by stop/reset
+            if self._paused.is_set():
+                continue  # frozen this tick — do not consume the countdown
+            remaining_s -= self._PLAY_WORKER_TICK_S
+        if self._finish(action_id, "completed",
+                        {"motion_id": motion_path, "duration_ms": duration_ms}):
+            return
+        # _finish 返回 False 表示已被取消/顶替接管，终态由对方回报。
+
+    def _finish(self, action_id, status, result):
+        """原子终态：锁内确认仍持有该 action_id 才清 id，锁外回报。
+
+        与 TtsPlugin._finish 同款（10th PR review：worker 终态不做原子认领时，
+        并发 stop/reset/顶替可在 check 与 POST 之间清 id 并回报 cancelled，
+        之后 worker 再补一发同一 action 的第二终态事件）。返回是否已认领。
+        """
         with self._play_lock:
             if self._play_action_id != action_id:
-                return
+                return False  # 已被取消/顶替，终态由对方回报
             self._play_action_id = None
-            self._play_cancel = None
-        _acp_notify(action_id, "completed", {"motion_id": motion_path, "duration_ms": duration_ms}, "motion_play")
+        _acp_notify(action_id, status, result, "motion_play")
+        return True
 
     def _motion_resources(self):
         response = self.nodes.rpc.resource_list("motion")
@@ -3160,17 +3200,39 @@ class MotionPlayPlugin:
                     return {"state": "rejected", "reason": "motion_busy",
                             "message": "当前动作仍在播放，请等待完成或停止后再执行"}
                 response = jsonable(self.nodes.rpc.send_motion_command(
-                    motion_path, duration_ms, cmd_end=True))
+                    motion_path, duration_ms, cmd_end=True, cmd_pause=False))
                 action_id = f"motion_play_{uuid4().hex[:8]}"
-                cancelled = threading.Event()
                 self._play_action_id = action_id
-                self._play_cancel = cancelled
+                # 每次武装新播放都清 pause 标记：_paused 只属于上一个动作，
+                # 残留会让本动作的 worker 在 _paused.wait() 上永久冻结
+                # （11th PR review）。
+                self._paused.clear()
             threading.Thread(target=self._play_worker,
-                             args=(action_id, motion_path, duration_ms, cancelled),
+                             args=(action_id, motion_path, duration_ms),
                              daemon=True).start()
             return {"state": "playing", "action_id": action_id,
                     "motion_id": motion_path, "duration_ms": duration_ms,
                     "response": response}
+        if action == "pause":
+            # cmd_pause freezes the robot-side player; the completion waiter
+            # suspends its countdown too (resume continues the same motion) —
+            # otherwise the worker would report completed while the robot is
+            # mid-pose and a resume would move joints with no ACP armed.
+            # No active play → the flag must NOT be set (11th PR review): a
+            # stale _paused with no armed worker would freeze the NEXT play's
+            # countdown forever (pause while idle, then play → barrier hangs
+            # to the 600 s timeout).
+            with self._play_lock:
+                if self._play_action_id is None:
+                    return {"state": "idle"}
+                response = self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_pause=True)
+                self._paused.set()
+            return jsonable(response)
+        if action == "resume":
+            with self._play_lock:
+                response = self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_pause=False)
+                self._paused.clear()
+            return jsonable(response)
         if action == "stop_play":
             # Stopping the motion also settles any pending ACP waiter — a
             # cancelled motion must not be reported as completed later, and
