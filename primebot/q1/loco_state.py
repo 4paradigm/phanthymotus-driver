@@ -126,9 +126,10 @@ class LocoStateCard:
         self.closed = False
 
     def get_tool(self):
-        return tool(self.PREFIX, "sensor", "启元 Q1 行走状态：基座位姿、机身速度与运控状态",
-                    action_schema({"info": ([], "查看行走状态"),
-                                   "start": ([], "开始输出"), "stop": ([], "暂停输出")}, {}),
+        return tool(self.PREFIX, "sensor", "Live Q1 walking state, base pose, and body-frame velocity",
+                    action_schema({"info": ([], "Get the card status, output topics, and latest walking state"),
+                                   "start": ([], "Resume publishing walking state and odometry"),
+                                   "stop": ([], "Pause publishing walking state and odometry")}, {}),
                     topic_out=self.output)
 
     def start(self):

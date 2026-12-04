@@ -71,7 +71,7 @@ class LocoStateTest(unittest.TestCase):
         self.assertTrue(output.empty())
 
     def test_robot_to_canvas(self):
-        from aimdk_msgs.msg import McCommonState
+        from aimdk_msgs.msg import Bms, McCommonState
         from nav_msgs.msg import Odometry
         from rclpy.node import Node
         from rclpy.qos import qos_profile_sensor_data
@@ -85,11 +85,15 @@ class LocoStateTest(unittest.TestCase):
         ros.executor_core.add_node(canvas)
         pub = vendor.create_publisher(Odometry, "/odom", qos_profile_sensor_data)
         motion_pub = vendor.create_publisher(McCommonState, "/aima/mc/common/state", qos_profile_sensor_data)
+        battery_pub = vendor.create_publisher(Bms, "/aima/hal/bms/state", qos_profile_sensor_data)
         motion = McCommonState()
         motion.action_info.action_desc = "BIPED_WALK_RUN"
         motion.action_info.switch_ready = True
         motion.is_moving = True
-        bundle = DriverBundle(build_plugins({"ros": {"robot_domain_id": 91}}, "test_q1", ros))
+        bms = Bms(remaining_capacity_percentage=73)
+        plugins = build_plugins({"ros": {"robot_domain_id": 91}}, "test_q1", ros)
+        battery = next(card for card in plugins if card.PREFIX == "battery")
+        bundle = DriverBundle(plugins)
         tools = {entry["name"]: entry for entry in bundle.get_all_tools()}
         self.assertEqual(set(tools), {"battery", "loco_state"})
         self.assertEqual(tools["loco_state"]["type"], "sensor")
@@ -100,6 +104,9 @@ class LocoStateTest(unittest.TestCase):
         for port, received in zip(ports, frames):
             canvas.create_subscription(String, port["topic"],
                                        lambda msg, received=received: received.append(json.loads(msg.data)), 5)
+        battery_frames = []
+        canvas.create_subscription(String, "/test_q1/battery",
+                                   lambda msg: battery_frames.append(json.loads(msg.data)["battery"]), 5)
 
         def call(action):
             return bundle.dispatch("loco_state", {"action": action})
@@ -111,6 +118,7 @@ class LocoStateTest(unittest.TestCase):
                     pub.publish(native_odom())
                 if send_motion:
                     motion_pub.publish(motion)
+                battery_pub.publish(bms)
                 time.sleep(0.05)
             return predicate()
 
@@ -164,6 +172,27 @@ class LocoStateTest(unittest.TestCase):
             time.sleep(0.25)
             self.assertEqual(tuple(map(len, frames)), counts)
             self.assertTrue(send_until(lambda: all(len(stream) > count for stream, count in zip(frames, counts)), 4))
+
+            with self.subTest("all telemetry resumes after the shared reader exits"):
+                with battery.lock:
+                    previous_reader = battery.reader
+                    previous_reader.kill()
+                    previous_reader.join()
+                exited_ms = time.time_ns() // 1_000_000
+                bms.remaining_capacity_percentage = 74
+                motion.is_moving = False
+
+                def recovered():
+                    return (battery.reader is not previous_reader
+                            and battery_frames
+                            and battery_frames[-1].get("percentage") == 74
+                            and battery_frames[-1]["state"] == "live"
+                            and combined()
+                            and frames[0][-1]["motion"]["is_moving"] is False
+                            and frames[0][-1]["stamp_ms"] > exited_ms
+                            and frames[1][-1]["stamp_ms"] > exited_ms)
+
+                self.assertTrue(send_until(recovered, 12), "Battery, walking state, and odometry must resume")
         finally:
             bundle.stop_all()
             vendor.destroy_node()

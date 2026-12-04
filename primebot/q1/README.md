@@ -20,12 +20,29 @@ Readings come from `/aima/hal/bms/state` (`aimdk_msgs/msg/Bms`). The `battery` o
 resume publishing. `battery.state` is `waiting` before the first sample, `live` while the
 sample is at most 5 s old and `stale` after that; `age_s` gives the sample age.
 
+## Walking state and odometry
+
+Add **PrimeBot Q1 Explorer Bundle → loco_state** on the canvas. The card reads
+native `/odom` and `/aima/mc/common/state` on the robot DDS domain.
+
+| Output topic | Format | Contents |
+| --- | --- | --- |
+| `/primebot_q1/loco/state` | `data/json` | Base pose, body-frame velocity, roll/pitch/yaw in degrees, walking mode, and motion flags |
+| `/primebot_q1/state/odom` | `state/odom` | `motus.odom/1` base pose and body-frame twist |
+
+Both outputs target 10 Hz. `info` reports freshness separately for odometry
+and walking state. `stop` and `start` pause and resume both outputs. On a
+canvas saved with the trial `odom` card, add `loco_state` in its place and
+switch display subscriptions to `/primebot_q1/loco/state`. See the
+[field measurements](里程计验证事项.md).
+
 ## Deployment
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
-host's Compose file. The driver uses host networking: the BMS reader runs in its own process on
-DDS domain 0 with the vendor Fast DDS profile and reaches the robot network directly, while the
-card publishes on domain 42 through the host's loopback profile. Core reaches the driver at
+host's Compose file. The driver uses host networking. A shared reader process
+collects battery, odometry, and walking state on DDS domain 0 using the vendor
+Fast DDS profile. The cards publish on domain 42 through the host's loopback
+profile. Core reaches the driver at
 `http://localhost:15748/mcp`.
 
 The image builds the `aimdk_msgs` package of the official PrimeBot SDK v1.1.8.0 (commit
@@ -44,16 +61,13 @@ and [interface reference](https://github.com/PrimebotTech/primebot-q1-sdk/blob/m
 
 ## Tests
 
-`tests/test_battery.py` runs inside the driver image with a local BMS publisher on isolated
-domains 87 and 88; it needs no robot. From the repository root:
+The tests run inside the driver image with local publishers on isolated DDS domains.
+They cover the battery card, both walking-state outputs, and recovery after the
+shared reader exits. From the repository root:
 
 ```bash
 docker run --rm --network none \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
   <driver image> bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash &&
-    /usr/bin/python3 /work/primebot/q1/tests/test_battery.py'
+    /usr/bin/python3 -m unittest discover -s /work/primebot/q1/tests -v'
 ```
-
-## Walking state and odometry
-
-The read-only `loco_state` card samples the native `/odom` and motion state on the robot DDS domain. The 10 Hz display stream `/primebot_q1/loco/state` includes body pose and walking mode. The standard `/primebot_q1/state/odom` output carries `motus.odom/1` base odometry. See the [field measurements](里程计验证事项.md).
