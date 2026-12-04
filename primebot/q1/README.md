@@ -75,6 +75,27 @@ timeout 5 ros2 topic echo /aima/hal/bms/state --once
 See the [SDK quick start](https://github.com/PrimebotTech/primebot-q1-sdk/blob/main/docs/zh/SDK快速入门与集成指南.md)
 and [interface reference](https://github.com/PrimebotTech/primebot-q1-sdk/blob/main/docs/zh/接口说明.md).
 
+## Ethernet setup tools in the image
+
+The ROS base image uses Tencent Cloud's internal Ubuntu Ports mirror,
+`mirrors.tencentyun.com`. During an ARM64 build on an Orin outside that network,
+DNS resolution for the mirror failed and APT exited with code 100. When the Ethernet
+tools need installing, the Dockerfile replaces that Ubuntu source with Tencent Cloud's
+public HTTPS mirror (`https://mirrors.cloud.tencent.com/ubuntu-ports`). Builders can
+override it with `UBUNTU_MIRROR`. APT still checks Ubuntu's signed repository metadata.
+Try it pulls the built image with these tools already installed.
+
+| Package | Use during startup |
+| --- | --- |
+| `iproute2` | `ip` reads interface addresses and routes, then adds a wired address and a route to the Q1 if needed. `ss` identifies established TCP peers, including SSH clients, so their addresses are protected during setup. |
+| `iputils-arping` | `arping` probes for the controller on the wired link and checks a proposed local IPv4 address for conflicts before assignment. |
+| `util-linux` | `setpriv` drops the setup capabilities before starting the long-running Driver. |
+
+The build skips installation when the tools are present, uses `--no-install-recommends`
+and removes APT indexes in the same layer. In the published ARM64 images, the compressed
+tools layer grew from 2,096,117 bytes in `release.261204.5af3ca9` (already using `iproute2`)
+to 2,957,177 bytes in `release.261204.4c6e95c` with automatic setup, an increase of 0.82 MiB.
+
 ## Tests
 
 `tests/test_battery.py` runs inside the driver image with a local BMS publisher on isolated
