@@ -116,6 +116,8 @@ def expression_worker(domain, channel, stopping):
 
 
 class ExpressionCard:
+    PREFIX = "expression"
+
     def __init__(self, namespace, ros, robot_domain):
         ctx = multiprocessing.get_context("spawn")
         self.channel, child = ctx.Pipe()
@@ -133,7 +135,7 @@ class ExpressionCard:
         from common.vendor_runtime import action_schema, tool
         # No x-completion: PlayEmotion exposes no animation-finished event, so
         # the call stays synchronous and reports request admission only.
-        return tool("expression", "actuator",
+        return tool(self.PREFIX, "actuator",
                     "Q1 内置屏幕表情。播放一次或恢复平静，不驱动身体，不自动播放。",
                     action_schema({"info": ([], "查询表情服务及支持列表，不改变屏幕"),
                                    "play": (["emotion"], "播放所选内置表情一次"),

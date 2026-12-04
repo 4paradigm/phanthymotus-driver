@@ -6,12 +6,14 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
+Q1_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[3]
+for path in (Q1_DIR, REPO_ROOT):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
 from expression import (EMOTIONS, ExpressionCard, interpret_response,
                         playback_spec)
-
-REPO_ROOT = Path(__file__).resolve().parents[3]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
 
 
 class ExpressionContracts(unittest.TestCase):
@@ -46,6 +48,9 @@ class ExpressionContracts(unittest.TestCase):
         card.latest = {}
         card.counter = 0
         return card
+
+    def test_prefix_matches_tool_name(self):
+        self.assertEqual(ExpressionCard.PREFIX, "expression")
 
     def test_lifecycle_does_not_call_robot(self):
         card = self.card()
