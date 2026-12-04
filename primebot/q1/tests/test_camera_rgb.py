@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 import yaml
 
 from common.camera_info import parse
+from common.vendor_runtime import DriverBundle
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -26,19 +27,28 @@ JPEG_640X464 = bytes.fromhex("ffd8 ffc0 000b 08 01d0 0280 01 011100 ffd9")
 class CameraLifecycleTest(unittest.TestCase):
     def test_dispatch_reports_camera_metadata_and_state(self):
         config_path = Path(camera_rgb.__file__).with_name("config.yaml")
-        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))["camera_rgb"]
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
         ros = SimpleNamespace(ctx_core=None, executor_core=Mock())
         modules = {
             "rclpy.node": SimpleNamespace(Node=Mock()),
             "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=Mock()),
             "sensor_msgs.msg": SimpleNamespace(CompressedImage=Mock()),
+            "std_msgs.msg": SimpleNamespace(String=Mock()),
         }
         with patch.dict(sys.modules, modules), patch.dict(os.environ, {"Q1_CAMERA_ISP_DEVICE": ""}):
-            card = CameraRgbCard("test_q1", ros, config)
+            from primebot.q1.main import build_plugins
+
+            bundle = DriverBundle(build_plugins(config, "test_q1", ros))
+
+        card = next(plugin for plugin in bundle.plugins if plugin.PREFIX == "camera_rgb")
+        definition, = [tool for tool in bundle.get_all_tools() if tool["name"] == card.PREFIX]
+        self.assertEqual(definition["type"], "sensor")
+        self.assertEqual(definition["topic_out"], [{"topic": "/test_q1/camera_rgb", "format": "image/jpeg"}])
 
         with patch.object(camera_rgb, "Thread") as worker:
             worker.return_value.is_alive.return_value = False
-            started = card.dispatch("start", {})
+            started = bundle.dispatch("camera_rgb", {"action": "start"})
+            self.assertIsInstance(started, dict)
             self.assertEqual(started["state"], "running")
             self.assertFalse(started["available"])
             self.assertEqual(card.dispatch("info", {})["state"], "starting")
@@ -61,7 +71,9 @@ class CameraLifecycleTest(unittest.TestCase):
             declaration = parse(info["camera_info"][0])
             self.assertEqual((declaration.topic, declaration.format), ("/test_q1/camera_rgb", "image/jpeg"))
             self.assertEqual((declaration.width, declaration.height), (640, 464))
-            self.assertEqual(card.dispatch("stop", {})["state"], "idle")
+            stopped = bundle.dispatch("camera_rgb", {"action": "stop"})
+            self.assertIsInstance(stopped, dict)
+            self.assertEqual(stopped["state"], "idle")
 
     def test_mjpeg_framing_and_jpeg_dimensions(self):
         jpeg = JPEG_640X464

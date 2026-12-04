@@ -166,7 +166,7 @@ class IspJpegPipeline:
 
 
 class CameraRgbCard:
-    NAME = "camera_rgb"
+    PREFIX = "camera_rgb"
 
     def __init__(self, namespace, ros, config):
         from rclpy.node import Node
@@ -213,7 +213,7 @@ class CameraRgbCard:
             "-vsync", "0", "-c:v", "mjpeg", "-q:v", "7", "-threads", "2",
             "-flush_packets", "1", "-f", "mpjpeg", "pipe:1",
         ]
-        self.topic = f"/{namespace}/{self.NAME}"
+        self.topic = f"/{namespace}/{self.PREFIX}"
         self.outputs = [{"topic": self.topic, "format": JPEG}]
         self.node = Node("primebot_q1_camera_rgb", context=ros.ctx_core)
         self.message_type = CompressedImage
@@ -254,7 +254,7 @@ class CameraRgbCard:
 
     def get_tool(self):
         return tool(
-            self.NAME, "sensor",
+            self.PREFIX, "sensor",
             "PrimeBot Q1 head RGB camera. Streams JPEG frames for canvas preview and vision cards.",
             action_schema({"info": ([], "Show the stream status"), "start": ([], "Start the camera stream"),
                            "stop": ([], "Stop the camera stream")}, {}),
@@ -471,7 +471,7 @@ class CameraRgbCard:
                 state = "running" if available else "reconnecting" if self.error or age is not None else "starting"
             width, height = self.dimensions if available else (None, None)
             capture = "isp" if self.isp_device else "rtsp"
-            optics_id = self.NAME + "-isp" if self.isp_device else self.NAME
+            optics_id = self.PREFIX + "-isp" if self.isp_device else self.PREFIX
             pipeline = ("v4l2" if self.isp_device else "rtsp", "scale", "jpeg")
             return {
                 "state": state, "available": available, "autostart": self.autostart,
@@ -494,6 +494,6 @@ class CameraRgbCard:
         elif action == "stop":
             with self.lifecycle_lock:
                 self._pause()
-        elif action not in ("info", self.NAME):
+        elif action not in ("info", self.PREFIX):
             return None
         return self.info()
