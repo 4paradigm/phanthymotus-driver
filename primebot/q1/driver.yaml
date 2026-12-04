@@ -6,8 +6,9 @@ hardware_model: q1
 image_name: primebot-q1
 port: 15748
 mcp_url: "http://localhost:15748/mcp"
-description: PrimeBot Q1 Explorer Bundle — Live battery state of charge (SOC), voltage, current, power, temperature, remaining capacity, and cycle count
+description: PrimeBot Q1 Explorer Bundle — battery telemetry plus built-in screen expressions
 build_context_extras:
   - ../../common
 cards:
   - { name: battery, type: sensor }
+  - { name: expression, type: actuator }
