@@ -1426,18 +1426,20 @@ class RpcDispatchTests(unittest.TestCase):
         result = bundle.dispatch("motion_play", {"action": "list"})
         self.assertEqual(result["motions"], ["12 · 手指比心", "27 · 讲解告别"])
         self.assertEqual(result["resources"], resources)
-        with patch.object(device, "_acp_notify") as notify:
-            started = bundle.dispatch("motion_play", {"action": "execute", "skill": "手指比心"})
-            self.assertEqual(started["state"], "playing")
-            self.assertEqual(started["duration_ms"], 1801)
-            busy = bundle.dispatch("motion_play", {"action": "execute", "skill": "手指比心"})
-            self.assertEqual(busy["reason"], "motion_busy")
-            (url, body), = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
-            self.assertIn("10.42.10.12:56444", url)
-            self.assertEqual(body, {"motion_id": path, "duration_ms": 1801, "cmd_end": True,
-                                    "cmd_pause": False, "cmd_reset": False, "cmd_repeat": False})
-            bundle.dispatch("motion_play", {"action": "stop"})
-            self.assertEqual(notify.call_args.args[:2], (started["action_id"], "cancelled"))
+        for skill in ("12", "手指比心", "finger_heart", result["motions"][0]):
+            with self.subTest(skill=skill), patch.object(device, "_acp_notify") as notify:
+                self.transport.calls.clear()
+                started = bundle.dispatch("motion_play", {"action": "execute", "skill": skill})
+                self.assertEqual(started["state"], "playing")
+                self.assertEqual(started["duration_ms"], 1801)
+                busy = bundle.dispatch("motion_play", {"action": "execute", "skill": "手指比心"})
+                self.assertEqual(busy["reason"], "motion_busy")
+                (url, body), = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
+                self.assertIn("10.42.10.12:56444", url)
+                self.assertEqual(body, {"motion_id": path, "duration_ms": 1801, "cmd_end": True,
+                                        "cmd_pause": False, "cmd_reset": False, "cmd_repeat": False})
+                bundle.dispatch("motion_play", {"action": "stop"})
+                self.assertEqual(notify.call_args.args[:2], (started["action_id"], "cancelled"))
 
         self.transport.responses["ResourceService"] = {"data": {"resources": resources[1:]}}
         with self.assertRaisesRegex(ValueError, "缺少有效时长"):
@@ -1453,7 +1455,7 @@ class RpcDispatchTests(unittest.TestCase):
         second = {**first, "resource_id": 27, "resource_path": "/agibot/data/resources/custom/motion/farewell.mcap"}
         self.transport.responses["ResourceService"] = {"resources": [first, second]}
         motion = find_plugin(self.plugins, "motion_play")
-        for invalid, error in ((["12", "27"], "一个动作"), ("握手", "找不到"), ("讲解告别", "多条资源")):
+        for invalid, error in ((["12", "27"], "单个资源"), ("12 · 握手", "找不到"), ("讲解告别", "多条资源")):
             with self.subTest(skill=invalid), self.assertRaisesRegex(ValueError, error):
                 motion.dispatch("execute", {"skill": invalid})
         self.transport.responses["MotionControlActionService/GetAction"] = {
