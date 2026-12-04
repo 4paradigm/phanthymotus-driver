@@ -1,0 +1,244 @@
+"""Exercise the built Q1 driver's MCP, audio stream and volume services on loopback."""
+
+import ctypes
+import json
+import os
+import queue
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+from urllib.error import URLError
+from urllib.request import Request, urlopen
+
+from aimdk_msgs.msg import CommonState
+from aimdk_msgs.srv import GetVolume, SetVolume
+from audio_msgs.msg import AudioChunk
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+
+from common.vendor_runtime import DualDomainROS2
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from pulse_playback import PulsePlayback
+from speaker import Stream
+
+
+MOTUS_AUDIO_EOF = b"\x01\x00\xff\xff\x01\x00\xff\xff"
+
+
+class SpeakerTest(unittest.TestCase):
+    def test_live_stream_drops_old_audio_and_counts_unwritten_samples(self):
+        first_write = threading.Event()
+        resume_output = threading.Event()
+        last_write = threading.Event()
+        writes = []
+
+        def sendall(pcm):
+            value = struct.unpack("<6h", pcm)[-1]
+            writes.append(value)
+            if value == 10:
+                first_write.set()
+                resume_output.wait(5)
+                return 0  # The output accepted nothing before its deadline.
+            if value == 40:
+                return 6  # One of two input samples reached the output.
+            if value == 50:
+                last_write.set()
+            return len(pcm)
+
+        output = Mock()
+        output.sendall.side_effect = sendall
+        open_output = Mock(return_value=output)
+        with patch("speaker.time") as clock:
+            clock.monotonic.return_value = 10.0
+            clock.time_ns.return_value = 2_000_000_000
+            stream = Stream(open_output, live=True, open_immediately=True)
+
+            def offer(value, stamp_sec=0):
+                msg = AudioChunk(format="audio/pcm-16k", data=struct.pack("<2h", value, value))
+                msg.header.stamp.sec = stamp_sec
+                stream.offer(msg)
+
+            try:
+                offer(10)
+                self.assertTrue(first_write.wait(5))
+                offer(20)  # Evicted when the three-block queue fills.
+                offer(30, stamp_sec=1)  # Still queued, but already one second old.
+                offer(40)
+                offer(50)
+                resume_output.set()
+                self.assertTrue(last_write.wait(5))
+            finally:
+                resume_output.set()
+                stream.close()
+
+        self.assertEqual(writes, [10, 40, 50])
+        self.assertEqual((stream.received, stream.dropped, stream.sent), (10, 7, 9))
+        self.assertEqual(stream.output_write_timeouts, 2)
+        self.assertEqual(stream.error, "")
+        open_output.assert_called_once_with()
+        output.close.assert_called_once_with()
+
+    def test_pulse_partial_write_deadline_and_next_block(self):
+        # Replace libpulse while using the real PulsePlayback setup and write loop.
+        pa = Mock()
+        pa.pa_threaded_mainloop_start.return_value = 0
+        pa.pa_context_connect.return_value = 0
+        pa.pa_context_get_state.return_value = 4  # PA_CONTEXT_READY
+        pa.pa_stream_connect_playback.return_value = 0
+        pa.pa_stream_get_state.return_value = 2  # PA_STREAM_READY
+        pa.pa_stream_get_device_name.return_value = b"test-sink"
+        pa.pa_stream_get_buffer_attr.return_value = None
+        writes = []
+
+        def write(_stream, data, size, *_):
+            writes.append(ctypes.string_at(data, size))
+            return 0
+
+        pa.pa_stream_write.side_effect = write
+        with patch("pulse_playback._pulse", return_value=pa), patch("pulse_playback.time") as clock:
+            clock.monotonic.return_value = 10.0
+            output = PulsePlayback("test-sink", timeout=1, write_timeout=0.05)
+            self.addCleanup(output.close)
+            # Eight bytes of room fit one complete six-byte resampled input sample.
+            pa.pa_stream_writable_size.side_effect = [8, 0, 0, 12]
+
+            def expire_timeout(seconds):
+                clock.monotonic.return_value += seconds
+
+            with patch.object(output._writable, "wait", side_effect=expire_timeout) as wait:
+                first = bytes(range(12))
+                following = bytes(range(12, 24))
+                self.assertEqual(output.sendall(first), 6)
+                self.assertEqual(output.sendall(following), 12)
+                wait.assert_called_once()
+                self.assertAlmostEqual(wait.call_args.args[0], 0.05)
+        self.assertEqual(writes, [first[:6], following])
+
+    def test_mcp_to_robot_audio(self):
+        streams = queue.Queue()
+        volume = 26
+
+        class Sink(socketserver.StreamRequestHandler):
+            def handle(self):
+                streams.put(self.rfile.read())
+
+        def respond(request, response):
+            nonlocal volume
+            if isinstance(request, SetVolume.Request):
+                volume = request.audio_volume
+            response.response.status.value = CommonState.SUCCESS
+            response.audio_volume = volume
+            return response
+
+        def rpc(method, **params):
+            request = Request("http://127.0.0.1:15748/mcp", headers={"Content-Type": "application/json"},
+                              data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
+                                               "params": params}).encode())
+            with urlopen(request, timeout=20) as response:
+                payload = json.load(response)
+            self.assertNotIn("error", payload)
+            return payload["result"]
+
+        def call(action, **args):
+            return json.loads(rpc("tools/call", name="speaker",
+                                  arguments={"action": action, **args})["content"][0]["text"])
+
+        with socketserver.TCPServer(("127.0.0.1", 0), Sink) as sink, tempfile.TemporaryDirectory() as folder:
+            sink.timeout = 5
+            ros = DualDomainROS2(87, 88)
+            vendor = Node("mock_q1_volume", context=ros.ctx_robot, start_parameter_services=False)
+            canvas = Node("mock_motus_audio", context=ros.ctx_core, start_parameter_services=False)
+            ros.executor_robot.add_node(vendor)
+            ros.executor_core.add_node(canvas)
+            for service in (GetVolume, SetVolume):
+                vendor.create_service(service, f"/aimdk_5Fmsgs/srv/{service.__name__}", respond)
+            topic = "/test_q1/audio"
+            audio = canvas.create_publisher(AudioChunk, topic, qos_profile_sensor_data)
+            ros.start_spin()
+
+            config = Path(folder) / "config.json"
+            config.write_text(json.dumps({"mcp_port": 15748, "ros_namespace": "test_q1",
+                                          "ros": {"robot_domain_id": 87, "core_domain_id": 88},
+                                          "speaker": {"port": sink.server_address[1], "timeout_s": 3}}),
+                              encoding="utf-8")
+            profile = Path(folder) / "fastdds.xml"
+            profile.write_text(
+                '<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">'
+                '<participant profile_name="q1_test"><rtps><name>q1_test</name></rtps></participant>'
+                '</profiles>', encoding="utf-8")
+            main = Path(__file__).resolve().parents[1] / "main.py"
+            env = dict(os.environ, CONFIG_PATH=str(config), Q1_SPEAKER_HOST="127.0.0.1",
+                       Q1_FASTDDS_PROFILE=str(profile))
+            env.pop("Q1_PULSE_PLAYBACK_SINK", None)
+            driver = subprocess.Popen([sys.executable, str(main)], env=env)
+            try:
+                deadline = time.monotonic() + 12
+                while True:
+                    try:
+                        tools = {tool["name"]: tool for tool in rpc("tools/list")["tools"]}
+                        break
+                    except URLError:
+                        if driver.poll() is not None or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.1)
+
+                self.assertEqual(tools["battery"]["type"], "sensor")
+                self.assertEqual(tools["speaker"]["type"], "actuator")
+                self.assertEqual(tools["speaker"]["topic_in"][0]["format"], "audio/pcm-16k")
+                self.assertEqual(call("get_volume"), {"ret": 0, "volume": 26})
+                self.assertEqual(call("set_volume", volume=0), {"ret": 0, "volume": 0})
+                self.assertEqual(call("set_volume", volume=101)["state"], "error")
+                self.assertEqual(call("get_volume")["volume"], 0)
+                self.assertEqual(call("start", input_topic="/bad topic")["state"], "error")
+                self.assertEqual(call("start", input_topic=topic)["state"], "ready")
+                deadline = time.monotonic() + 6
+                while not audio.get_subscription_count() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(audio.get_subscription_count(), "driver did not subscribe to AudioChunk")
+
+                receiver = threading.Thread(target=sink.handle_request)
+                receiver.start()
+                try:
+                    pcm_chunks = (struct.pack("<2h", 0, 300), struct.pack("<2h", 600, -300),
+                                  struct.pack("<2h", 900, 0))
+                    for data in pcm_chunks:
+                        audio.publish(AudioChunk(format="audio/pcm-16k", data=data))
+                        time.sleep(0.05)
+                    audio.publish(AudioChunk(format="audio/pcm-16k", data=MOTUS_AUDIO_EOF))
+                    self.assertEqual(struct.unpack("<18h", streams.get(timeout=5)),
+                                     (0, 0, 0, 100, 200, 300, 400, 500, 600, 300, 0, -300,
+                                      100, 500, 900, 600, 300, 0))
+                    info = call("info")
+                    self.assertEqual(info["state"], "running")
+                    self.assertEqual((info["input_samples"], info["output_samples"]), (6, 18))
+                    self.assertEqual(info["error"], "")
+                finally:
+                    self.assertEqual(call("stop")["state"], "idle")
+                    receiver.join(timeout=6)
+            finally:
+                driver.terminate()
+                try:
+                    driver.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    driver.kill()
+                    driver.wait()
+                ros.executor_robot.remove_node(vendor)
+                ros.executor_core.remove_node(canvas)
+                ros.shutdown()
+                for worker in ros._threads:
+                    worker.join(timeout=3)
+                    self.assertFalse(worker.is_alive(), "ROS executor did not shut down")
+                vendor.destroy_node()
+                canvas.destroy_node()
+
+
+if __name__ == "__main__":
+    unittest.main()
