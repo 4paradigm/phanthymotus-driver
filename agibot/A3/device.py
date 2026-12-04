@@ -2674,7 +2674,7 @@ class ArmControlPlugin:
       - 需以 100 Hz 持续下发，指令间隔 ≤ 30 ms，否则机械臂将回到阻尼状态；
       - 速度、力矩字段必须为 0（底层按位置插值规划）；
       - 关节速度上限 4 rad/s；
-      - 仅 MOTION 状态下可用；直接控臂前必须先停止 motion_player（见 motion_play 卡片备注）。
+      - 仅 MOTION 状态下可用；直接控臂前必须先停止 motion_player。
     单次调用只发送一帧指令；维持时间由调用方循环下发实现（上层 Agent 按运动规划循环）。
     柔顺模式下手臂可被外力拖动（示教/人机交互安全），关闭后恢复刚度控制。
     """
@@ -2977,21 +2977,17 @@ class MotionPlayPlugin:
     """motion_play 卡片：查询机上动作资源，执行单个动作并控制播放。
 
     对应 MDU MotionCommandService/SendMotionCommand + HDU ResourceService/
-    GetResourceList（motion 类）。注意事项（开发文档 §7.4）：
-      - 播放动作前若 motion_player 在运行，必须先停止：
-        登录 MDU 执行 curl -X POST http://127.0.0.1:50080/json/stop_app -d '{"app_name":"motion_player"}'
-      - 仅 MOTION 状态下可下发；
-      - 同一 motion_id 可重复下发实现连续播放，end 指令提前结束。
+    GetResourceList（motion 类）。动作播放需要 MDU 上的 motion_player 正在运行，
+    并且机器人处于 MOTION 状态。
     """
 
     ACTIONS = {
         "list": ([], "实时列出所有动作，先返回资源 ID 和显示名，再返回完整资源信息"),
         "execute": (["skill", "duration_ms"], "按名称或资源 ID 执行一个动作技能（duration_ms 可省略）"),
-        "play": (["motion_id", "duration_ms"], "播放指定动作（motion_id 为 motion 资源文件绝对路径）"),
         "pause": ([], "暂停当前动作播放"),
         "stop_play": ([], "结束当前动作并自动恢复初始姿态（cmd_end）"),
         "reset": ([], "立即中止当前动作并恢复初始姿态（cmd_reset）"),
-        "resume": ([], "恢复播放（撤销 pause）"),
+        "resume": ([], "从暂停处继续播放当前动作"),
     }
 
     def __init__(self, nodes):
@@ -3008,8 +3004,6 @@ class MotionPlayPlugin:
         schema = action_schema(self.ACTIONS, {
             "skill": {"type": "string",
                       "description": "list 返回的完整显示名称、resource_name 或 resource_id（用字符串传入）"},
-            "motion_id": {"type": "string",
-                          "description": "play 使用的动作文件绝对路径（list 返回的 resource_path）"},
             "duration_ms": {"type": "integer",
                             "description": f"播放时长上限（毫秒，1 至 {MOTION_PLAY_MAX_DURATION_MS}）。"
                                            "execute 省略时使用资源时长，资源缺少有效时长时须指定。"},
@@ -3017,13 +3011,13 @@ class MotionPlayPlugin:
         schema["x-action-params"]["execute"]["required"] = ["skill"]
         # A3 exposes no motion-status topic/RPC — completion is duration-based:
         # a daemon worker sleeps duration_ms then POSTs /api/acp/complete.
-        schema["x-completion"] = {"actions": ["play", "execute"], "timeout": 600}
+        schema["x-completion"] = {"actions": ["execute"], "timeout": 600}
         # 动作文件驱动全身（底盘+双臂+手+腰+头），声明全通道列表让 ACP 排他仲裁。
         schema["x-resource"] = ["base", "arm_l", "arm_r", "hand_l", "hand_r",
                                 "waist", "head"]
         return tool("motion_play", "actuator", "查询智元动作资源库并执行单个动作技能，支持暂停和停止"
-                                              "（SendMotionCommand + GetResourceList RPC；播放前先停止 MDU 上"
-                                              "的 motion_player 应用，且需 MOTION 模式；播放为异步："
+                                              "（SendMotionCommand + GetResourceList RPC；播放需要 MDU 上的 "
+                                              "motion_player 正在运行，且机器人处于 MOTION 模式；播放为异步："
                                               "按 duration_ms 估时回报 ACP 完成事件）",
                     schema)
 
@@ -3178,16 +3172,11 @@ class MotionPlayPlugin:
             return {"state": "ready"}
         if action == "list":
             return self._list_motions()
-        if action in ("play", "execute"):
+        if action == "execute":
             # SendMotionCommand 入参为动作文件绝对路径 + 动作最长运行毫秒数；
             # cmd_end=true 时播放完自动回初始姿态（默认 True）。
             # A3 无动作状态反馈通道，异步完成按 duration_ms 估时回报（ACP）。
-            if action == "execute":
-                motion_path, duration_ms = self._resolve_skill(args)
-            else:
-                motion_path = str(args.get("motion_id", ""))
-                _require(motion_path, "motion_id 不能为空")
-                duration_ms = int(args.get("duration_ms", 10000))
+            motion_path, duration_ms = self._resolve_skill(args)
             # Bounds must match the declared x-completion timeout (600 s): a
             # negative or zero value would report completion instantly while the
             # RPC still runs — with no motion-status feedback channel the A3
@@ -3204,16 +3193,12 @@ class MotionPlayPlugin:
             rejected = _motion_gate(self.nodes.rpc, "motion_play")
             if rejected:
                 return rejected
-            # Serialize motion commands and ACP state. A skill waits for an
-            # idle player. The direct-path play API can replace an active
-            # motion after the robot accepts cmd_end.
+            # Serialize motion commands and ACP state so a second execute
+            # cannot replace an active motion.
             with self._play_lock:
                 if self._play_action_id is not None:
-                    if action == "execute":
-                        return {"state": "rejected", "reason": "motion_busy",
-                                "message": "当前动作仍在播放，请等待完成或停止后再执行"}
-                    self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_end=True)
-                    self._settle_active("cancelled", {"reason": "replaced_by_new_play"})
+                    return {"state": "rejected", "reason": "motion_busy",
+                            "message": "当前动作仍在播放，请等待完成或停止后再执行"}
                 response = jsonable(self.nodes.rpc.send_motion_command(
                     motion_path, duration_ms, cmd_end=True, cmd_pause=False))
                 action_id = f"motion_play_{uuid4().hex[:8]}"
