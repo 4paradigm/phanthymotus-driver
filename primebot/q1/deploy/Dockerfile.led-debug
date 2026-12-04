@@ -1,9 +1,0 @@
-ARG BASE_IMAGE
-FROM ${BASE_IMAGE}
-WORKDIR /work
-COPY led.py led_robot.py primebot/q1/
-COPY deploy/led_debug.py deploy/led_debug.yaml primebot/q1/deploy/
-ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 ROS_LOG_DIR=/tmp/q1-led-ros-logs
-EXPOSE 15760
-ENTRYPOINT []
-CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && exec /usr/bin/python3 /work/primebot/q1/deploy/led_debug.py"]

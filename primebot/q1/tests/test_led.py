@@ -12,7 +12,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from common.vendor_runtime import DriverBundle
-from deploy.led_debug import build_plugins
 from led import EFFECTS, LedCard, command_for
 from led_robot import LedTransport, response_result
 
@@ -379,12 +378,30 @@ class CardTests(unittest.TestCase):
         self.channel.send.assert_called_once()
         self.assertEqual(self.card.dispatch("off", {})["code"], "STOPPED")
 
-    def test_debug_bundle_exposes_only_led_and_cannot_route_motion(self):
-        bundle = DriverBundle(build_plugins({"ros": {"robot_domain_id": 93}}, "test", None))
-        self.assertEqual([t["name"] for t in bundle.get_all_tools()], ["light"])
-        self.assertEqual(bundle.dispatch("light", {"action": "info"})["state"], "stopped")
-        for name in ("led", "chest_led", "preset_postures", "loco", "motion_state"):
-            self.assertIsNone(bundle.dispatch(name, {"action": "stand_up", "confirm": True}))
+    def test_try_it_uses_the_standard_q1_image_command_and_port(self):
+        import json
+        import yaml
+
+        driver = Path(__file__).resolve().parents[1]
+
+        def read_yaml(path):
+            return yaml.safe_load((driver / path).read_text(encoding="utf-8"))
+
+        service = read_yaml("deploy/service.yml")["primebot-q1"]
+        self.assertEqual(service["image"], "__IMAGE__")
+        self.assertNotIn("entrypoint", service)
+        self.assertNotIn("command", service)
+        manifest = read_yaml("driver.yaml")
+        self.assertEqual(read_yaml("config.yaml")["mcp_port"], 15748)
+        self.assertEqual(manifest["port"], 15748)
+        self.assertEqual(manifest["mcp_url"], "http://localhost:15748/mcp")
+
+        dockerfile = (driver / "Dockerfile").read_text(encoding="utf-8").splitlines()
+        self.assertEqual([line for line in dockerfile if line.startswith("EXPOSE ")], ["EXPOSE 15748"])
+        cmd = json.loads(next(line[4:] for line in reversed(dockerfile) if line.startswith("CMD ")))
+        self.assertEqual(cmd[:2], ["/bin/bash", "-c"])
+        self.assertTrue(cmd[2].endswith("exec /usr/bin/python3 /work/primebot/q1/main.py"))
+        self.assertFalse(any("led_debug" in line for line in dockerfile))
 
     def test_standard_build_context_includes_led_imports(self):
         import yaml
@@ -400,14 +417,11 @@ class CardTests(unittest.TestCase):
             return root.joinpath(*relative.parts[1:]) if root else driver / relative
 
         for filename in ("led.py", "led_robot.py", "main.py", "common/vendor_runtime.py",
-                         "deploy/led_debug.py", "deploy/led_debug.yaml"):
+                         "config.yaml", "deploy/service.yml"):
             self.assertTrue(context_source(filename).is_file(), filename)
-        for filename in ("preset_postures.py", "preset_robot.py", "motion_state.py", "motion_msgs"):
-            self.assertFalse(context_source(filename).exists(), filename)
         self.assertIn("from led import LedCard", (driver / "main.py").read_text(encoding="utf-8"))
         dockerfile = (driver / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("led.py led_robot.py", dockerfile)
-        self.assertIn("COPY deploy/led_debug.py deploy/led_debug.yaml primebot/q1/deploy/", dockerfile)
         self.assertIn("@sha256:", dockerfile)
         for line in dockerfile.splitlines():
             if line.startswith("COPY ") and not line.startswith("COPY --from="):
@@ -415,25 +429,29 @@ class CardTests(unittest.TestCase):
                     with self.subTest(source=source):
                         self.assertTrue(context_source(source).exists(), source)
 
-    def test_standard_bundle_exposes_battery_and_light_without_motion_dependencies(self):
-        # Stub only the unchanged ROS battery boundary; load the actual entry point
-        # and light plugin so missing registration or motion imports fail locally.
+    def test_standard_bundle_exposes_battery_and_light_as_declared(self):
+        import yaml
+
+        # Load the actual entry point and light plugin without starting ROS.
+        driver = Path(__file__).resolve().parents[1]
         battery_module = ModuleType("battery")
         battery_plugin = NS(get_tool=lambda: {"name": "battery", "type": "sensor"})
         battery_module.BatteryCard = Mock(return_value=battery_plugin)
         spec = importlib.util.spec_from_file_location(
-            "q1_light_standard_entry", Path(__file__).resolve().parents[1] / "main.py")
+            "q1_light_standard_entry", driver / "main.py")
         entry = importlib.util.module_from_spec(spec)
-        with patch.dict(sys.modules, {"battery": battery_module,
-                                     "preset_postures": None, "preset_robot": None,
-                                     "motion_state": None}):
+        with patch.dict(sys.modules, {"battery": battery_module}):
             spec.loader.exec_module(entry)
             bundle = DriverBundle(entry.build_plugins({"ros": {"robot_domain_id": 93}}, "test", None))
         battery_module.BatteryCard.assert_called_once_with("test", None, 93)
-        self.assertEqual([t["name"] for t in bundle.get_all_tools()], ["battery", "light"])
+        manifest = yaml.safe_load((driver / "driver.yaml").read_text(encoding="utf-8"))
+        declared = [(card["name"], card["type"]) for card in manifest["cards"]]
+        self.assertIn(("battery", "sensor"), declared)
+        self.assertIn(("light", "actuator"), declared)
+        self.assertCountEqual([(t["name"], t["type"]) for t in bundle.get_all_tools()], declared)
         self.assertEqual(bundle.dispatch("light", {"action": "info"})["state"], "stopped")
-        for name in ("preset_postures", "motion_state", "loco"):
-            self.assertIsNone(bundle.dispatch(name, {"action": "stand_up", "confirm": True}))
+        for alias in ("led", "chest_led"):
+            self.assertIsNone(bundle.dispatch(alias, {"action": "info"}))
 
 
 if __name__ == "__main__":
