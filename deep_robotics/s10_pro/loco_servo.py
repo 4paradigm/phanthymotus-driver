@@ -489,11 +489,14 @@ class S10LocoServoPlugin:
                 return {"state": "error", "code": "RESTORE_UNCONFIRMED",
                         "message": "S10 mode/gait restoration unconfirmed; retry live servo preparation"}
             if self._stop_pending or (self._running and not self._paused):
+                keep_waiting = self._awaiting_standup and not self._stop_pending and not self._dry_run
                 self._paused = True
                 self._barrier_ms = int(time.time() * 1000)
                 if not self._hold():
                     return {"state": "error", "code": "STOP_UNCONFIRMED",
                             "message": "native stop unconfirmed; servo retains control"}
+                if keep_waiting:
+                    self._paused = False
         return None
 
     def attach_navigation(self, plugin):

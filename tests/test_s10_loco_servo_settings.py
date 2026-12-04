@@ -1088,6 +1088,10 @@ def test_live_start_defers_navigation_preparation_until_standing(servo, monkeypa
         submit(servo.plugin, command(servo.plugin, [0.2, 0, 0, 0, 0, 0]))
         assert servo.native.calls == []
 
+        # Explicit loco.stand_up pauses active servo, but must not block deferred stand-up preparation.
+        assert servo.plugin.pause_for_explicit_command("stand_up") is None
+        assert not servo.plugin._paused
+
         # Once the robot stands up, navigation mode + gait preparation runs automatically.
         standing[0] = True
         deadline = time.monotonic() + 2.0
