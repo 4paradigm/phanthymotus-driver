@@ -1,6 +1,6 @@
-# ROKAE Helios-2.1 状态卡片
+# ROKAE Helios-2.1 驱动
 
-通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机和头胸双路 IMU。传感器卡可独立开始、停止，不提供运动、使能、模式切换或充放电控制。
+通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机和头胸双路 IMU。传感器卡可独立开始、停止；`loco_relative_move` 提供闭环相对移动，不提供使能、模式切换或充放电控制。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
@@ -10,6 +10,7 @@
 | `loco_state` | sensor | 原厂里程计位置和朝向、机体系速度，默认 10 Hz |
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，合并为约 10 Hz 的 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
+| `loco_relative_move` | actuator | 按起始机体系前进 / 左移后转向，闭环到位后通过 ACP 完成 |
 
 ## 数据与单位
 
@@ -66,6 +67,12 @@
 
 关节默认 1 秒、电池默认 3 秒无有效报文即过期。断线、无效、过期或停止时清空相应数据；无关报文不刷新有效期。关节流的 `received_at_ms` 是 Driver 接收时间；`timestamp_ms` 是发布时刻。没有厂家采样时间，无法仅凭接收计数排除控制器内部数据冻结。
 
+### 相对移动
+
+`move` 先保持起始朝向平移 `x_m`（前）/ `y_m`（左），再转 `yaw_deg`（逆时针为正，最多 ±360°），刹停后检查终点，误差超过 3 cm 或 1.5° 时最多修正 5 次。`stop_move` 立即取消，打断（`on_interrupt_all` / `on_interrupt_motion`）也会调用它。位姿优先用激光定位（状态正常且置信度 ≥ 0.5），否则用轮式里程计，一次动作内不切换来源；反馈超过 0.3 s 未更新、整车异常等级非 0、5 s 无进展或超时都会停车并返回 `error`。完成结果含起止位姿、剩余误差（起始机体系）和 `stop_reason`。
+
+每次动作在 SDK 的 Python 3.12 子进程中执行：连接底盘、等待异常状态与位姿、通过 `nav.set_third_speed_ctrl` 获取控速后以 50 Hz 下发速度，结束时连发零速并释放控速。巡航上限由 `relative_max_linear_m_s`（默认 0.3）和 `relative_max_angular_deg_s`（默认 30）设置。
+
 ## 画布与 Core 前端
 
 在卡片共享配置中保存状态地址，再将需要的 `joints`、`battery`、`camera_rgb`、`imu` 或 `loco_state` 加入画布并启动。`model` 无需单独运行；首次请求时读取同一 iNex 地址的 `/api/robot_3d_model` 及其同源 `urdf_url`，核对 20 轴名称后在进程内缓存。没有把厂家模型打入镜像。模型服务暂不可用时明确返回错误，不影响传感器订阅启动。监控页从 `joints` 自动生成骨架。
@@ -82,7 +89,7 @@
 
 默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖；`battery` 与 `loco_state` 共用同一条底盘订阅。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
 
-`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。WebSocket 使用只读订阅。里程计位姿由镜像内的 VMR 客户端（`/opt/vmr-sdk`）在独立的 Python 3.12（`/opt/sdk-python`）子进程中读取，ROS 进程仍用基础镜像的 Python；两者均从 COS 下载并校验 SHA-256，机身无需准备 SDK 目录。SDK 地址默认 `192.168.0.100:9003`，由 `odometry_sdk_host` / `odometry_sdk_port` 覆盖。
+`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。WebSocket 使用只读订阅。里程计位姿与相对移动由镜像内的 VMR 客户端（`/opt/vmr-sdk`）在独立的 Python 3.12（`/opt/sdk-python`）子进程中读取，ROS 进程仍用基础镜像的 Python；两者均从 COS 下载并校验 SHA-256，机身无需准备 SDK 目录。SDK 地址默认 `192.168.0.100:9003`，由 `odometry_sdk_host` / `odometry_sdk_port` 覆盖。
 
 ## RGB 相机
 
