@@ -312,3 +312,11 @@ Docker CMD在source两个ROS环境后改为exec python3 /work/main.py，显式�
 按用户确认去除topic中的实例ID，统一/<ns>/<card>/<location>/<channel>。实例ID保留内部配置/启停管理；同卡同device_path/channel的实例引用同一个CameraPlugin及StreamHandle，故只创建一次采集、编码和DDS发布者。前后左右由卡名/位置隔离，RGB/深度由通道隔离。停止非最后实例仅移除引用，最后一个才执行物理流停止、线程回收及ROS节点销毁；失败保留最后引用供重试。活动实例改设备时只迁移该实例，不停其他拥有者的流。删除不再需要的实例名ROS归一化碰撞限制，ROS节点名称改为固定英文位置/通道。
 
 163项离线测试、DDS检查、compileall、diff检查通过。新增覆盖重复实例只构造一次发布者、非最后stop不停流、活动重配置保留其他所有者、最后stop失败可重试。Jetson热更新camera.py，现场头部RGB两个实例都返回/nvidia_desktop/camera/head/rgb；停止创建者后另一实例仍running且帧数17→36，随后全部stop idle。备份~/cruzr-y1-backups/20261204-shared-camera-topic/。需要重新启停卡刷新topic_out，手动旧topic连线重新绑定；无框架修改/新依赖/新镜像/运动/音频测试。
+
+## 2026-12-04 音频现场定位：扬声器耳机通路与mic过期帧恢复
+
+操作员在旁确认20秒说话，mic链路197块PCM/约20秒、AC RMS约8，只底噪。speaker标准DDS输入50块、host正常、SPK无声；直接有限WAV SPK也无声。对照HP_NO_MIC及SPK_HP两段各3秒，操作员均听见；故此机物理扬声器接耳机输出，旧OFF→SPK选择错误。桥改默认HP_NO_MIC，允许环境CRUZR_Y1_PLAYBACK_ROUTE选择固定白名单路由；记录旧值，只在仍为本卡选择值时恢复，不覆盖后续第三方改动。更新host用户服务后完整标准speaker卡50块PCM、路由HP_NO_MIC，操作员确认“听到了，正常”。本轮未改音量/增益。
+
+mic日志多次mic_frame_stale导致后台退出，现用monotonic接收时间校验，丢弃过期帧继续读取，不重标时间/放大噪声，空队列loading、真实错误仍上报。新增过期→新帧恢复及纯过期队列回归，路由恢复含OFF/SPK/继承HP/第三方变更。164项全量离线测试通过，补充路由断言后16项音频测试、DDS检查、compileall、diff检查通过。host android_worker已更新重启，容器源码不需重启；后续mic8秒76块，无错误，仍near_silence，stop idle，tinyplay/tinycap已退出，Capture MIC恢复OFF。
+
+真实拾音仍未接通，不宣称修好：Main Mic原始左右AC RMS13.37/1.26、峰值147/38，Hands Free Mic13.95/2.76、峰值148/39，无人声响应，非双声道相消。Android只有rk809输入，无USB声卡，导航板无声卡；运控板此前无录音设备。注册表未发现语音/麦克风gRPC服务，交互commonservice只读检索未见独立AudioRecord/语音采集实现，不能据此断言硬件不存在。操作员找不到原厂语音入口，需要厂家/接线信息或外接USB mic才能确定可用入口。临时原始诊断录音与APK均从现场删除，不提交二进制/凭据。无运动测试。

@@ -92,14 +92,18 @@ class InteractionTests(unittest.TestCase):
 
     def test_speaker_route_acquisition_and_ownership_aware_restore(self):
         playback=worker.PcmPlayback()
-        with patch.object(worker,'adb') as adb, patch.object(playback,'_route',side_effect=['OFF','SPK','SPK']):
+        with patch.object(worker,'adb') as adb, patch.object(playback,'_route',side_effect=['OFF','HP_NO_MIC','HP_NO_MIC']):
             playback._acquire_route()
             self.assertTrue(playback.restore_route)
             playback._restore_route()
-            self.assertEqual([('shell','tinymix "Playback Path" "SPK"'),
+            self.assertEqual([('shell','tinymix "Playback Path" "HP_NO_MIC"'),
                               ('shell','tinymix "Playback Path" "OFF"')], [c.args for c in adb.call_args_list])
-        with patch.object(worker,'adb') as adb, patch.object(playback,'_route',side_effect=['SPK','SPK']):
+        with patch.object(worker,'adb') as adb, patch.object(playback,'_route',side_effect=['HP_NO_MIC','HP_NO_MIC']):
             playback._acquire_route();playback._restore_route();adb.assert_not_called()
+        with patch.object(worker,'adb') as adb, patch.object(playback,'_route',side_effect=['SPK','HP_NO_MIC','HP_NO_MIC']):
+            playback._acquire_route();playback._restore_route()
+            self.assertEqual([('shell','tinymix "Playback Path" "HP_NO_MIC"'),
+                              ('shell','tinymix "Playback Path" "SPK"')],[c.args for c in adb.call_args_list])
         playback.restore_route=True
         with patch.object(worker,'adb') as adb,patch.object(playback,'_route',return_value='HP'):
             playback._restore_route();adb.assert_not_called()

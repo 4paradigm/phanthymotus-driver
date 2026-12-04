@@ -17,6 +17,19 @@ spec.loader.exec_module(host)
 
 
 class MicTests(unittest.TestCase):
+    def test_pull_discards_stale_frames_and_continues_with_fresh_audio(self):
+        capture=host.PcmCapture();capture.session='a'*32
+        stale={'stamp_ns':1,'received_monotonic_ns':time.monotonic_ns()-2_000_000_000,'sequence':1}
+        fresh={'stamp_ns':2,'received_monotonic_ns':time.monotonic_ns(),'sequence':2,'pcm_b64':'AAAA'}
+        capture.buffer.put(stale);capture.buffer.put(fresh)
+        result=capture.call('pull',{'session':capture.session})
+        self.assertEqual(2,result['sequence'])
+        self.assertEqual(1,result['dropped'])
+        self.assertIsNone(capture.error)
+        self.assertFalse(capture.event.is_set())
+        capture.buffer.put(stale)
+        self.assertEqual('loading',capture.call('pull',{'session':capture.session})['state'])
+
     def test_stereo_downmix_is_signed_little_endian_without_clipping(self):
         stereo = struct.pack('<8h', 32767, 32767, -32768, -32768, -10, 10, 11, 12)
         self.assertEqual((32767, -32768, 0, 11), struct.unpack('<4h', host.PcmCapture.mono(stereo)))

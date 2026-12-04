@@ -107,8 +107,9 @@ systemctl --user status cruzr-y1-android.service
 - speaker接标准AudioChunk单声道S16LE/16kHz（audio/pcm-16k）。参考Kuavo/Panther：回调仅入有界队列、独立线程、非阻塞写及短写处理、session/sequence、2秒租约。发送端预留约100ms，Android writer连续20ms供数，空闲补数字静音，tinyplay四个20ms period，避免100ms网络节奏让短ALSA缓冲欠载。不缩放/削波原始PCM，单声道复制为rk809双声道；Core结束标记不播放。
 - OFF时按需开启SPK并在stop/租约到期恢复；继承SPK或有线HP通路时保留，不覆盖其他端修改。info核对host进程和路由，不凭发送帧数宣称声学正常。
 - mic start后采集100ms/3200字节PCM，stop恢复本卡修改的通路。队列仅保留最近1秒，旧帧丢弃计数。时间是Jetson读取完成时间，FIFO尾部WAV头不作为音频，不落盘录音。实际双声道取平均。
+- 麦克风帧有效期使用Jetson单调时钟；积压过期帧丢弃后继续取新帧，不因单次mic_frame_stale退出整个卡片。无有效帧返回loading，真实采集错误仍上报。
 - **mic实际拾音未通**：操作员确认说话时Main Mic/Hands Free Mic仍只有底噪，48kHz对照也无明显响应；无USB麦克风，导航/运控板无录音声卡。原厂语音尚未验证，需进一步确认接线/可用通路。info提供peak/RMS/DC/AC RMS、near_silence，仅诊断幅度，不伪造人声或放大噪声。
-- speaker已确认可发声，先前有失真/卡顿；连续供数后ALSA启动时间在六次采样中保持不变，指针前进，不再出现此前反复重启。实际听感与TTS端到端效果仍待验收，不把纯音/传输成功等同音质合格。
+- 本机扬声器实测接在耳机输出：SPK无声，HP_NO_MIC和SPK_HP可听。桥默认选择HP_NO_MIC，可用主机环境CRUZR_Y1_PLAYBACK_ROUTE选择SPK/HP/HP_NO_MIC/SPK_HP；停止时仅在路由仍为本卡设置值时恢复原值，不改变系统音量。标准speaker卡PCM→DDS→主机桥→交互板5秒提示音已由操作员确认正常；TTS语音的最终听感需按实际源验证。
 
 ## ACP、依赖与验证边界
 

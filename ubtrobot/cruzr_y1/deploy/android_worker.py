@@ -89,6 +89,10 @@ class PcmPlayback:
         self.bytes_written = 0
         self.route_lock = threading.Lock()
         self.restore_route = False
+        self.previous_route = None
+        self.output_route = os.environ.get('CRUZR_Y1_PLAYBACK_ROUTE','HP_NO_MIC')
+        if self.output_route not in ('SPK','HP','HP_NO_MIC','SPK_HP'):
+            raise ValueError('invalid_playback_route')
 
     def _route(self):
         raw = adb('shell', 'tinymix "Playback Path"')
@@ -101,17 +105,18 @@ class PcmPlayback:
             route = self._route()
             if route not in ('OFF','SPK','HP','HP_NO_MIC','SPK_HP'):
                 raise RuntimeError('speaker_route_busy:' + route)
-            self.restore_route = route == 'OFF'
+            self.previous_route = route
+            self.restore_route = route != self.output_route
             if self.restore_route:
-                adb('shell', 'tinymix "Playback Path" "SPK"')
-            if self._route() != ('SPK' if self.restore_route else route):
+                adb('shell', 'tinymix "Playback Path" "'+self.output_route+'"')
+            if self._route() != self.output_route:
                 raise RuntimeError('speaker_route_not_confirmed')
 
     def _restore_route(self):
         with self.route_lock:
             if self.restore_route:
-                if self._route() == 'SPK':
-                    adb('shell', 'tinymix "Playback Path" "OFF"')
+                if self._route() == self.output_route:
+                    adb('shell', 'tinymix "Playback Path" "'+self.previous_route+'"')
                 self.restore_route = False
 
     def _remote_stop(self):
@@ -343,12 +348,16 @@ class PcmCapture:
             if action != 'pull': raise ValueError('unknown_mic_action')
             self.last = time.monotonic()
             if self.error: raise RuntimeError(self.error)
-            try: frame = self.buffer.get(timeout=.5)
-            except queue.Empty:
-                if self.error: raise RuntimeError(self.error)
-                return {'state': 'loading'}
-            if time.time_ns()-frame['stamp_ns'] > 1_000_000_000:
-                raise RuntimeError('mic_frame_stale')
+            # A scheduling pause must discard old PCM, not permanently kill
+            # the card. Never relabel or publish stale samples as fresh audio.
+            while True:
+                try: frame = self.buffer.get(timeout=.5)
+                except queue.Empty:
+                    if self.error: raise RuntimeError(self.error)
+                    return {'state': 'loading'}
+                age = time.monotonic_ns()-frame['received_monotonic_ns'] if 'received_monotonic_ns' in frame else time.time_ns()-frame['stamp_ns']
+                if age <= 1_000_000_000:break
+                self.dropped += 1
             return {**frame, 'state': 'running', 'dropped': self.dropped,
                     'timestamp_basis': 'jetson_read_completion; hardware_clock_unverified'}
 
@@ -378,6 +387,7 @@ class PcmCapture:
                 while len(pending) >= 6400+44:
                     mono = self.mono(pending[:6400]); del pending[:6400]
                     frame = {'pcm_b64': base64.b64encode(mono).decode(), 'stamp_ns': time.time_ns(),
+                             'received_monotonic_ns':time.monotonic_ns(),
                              'sequence': self.sequence}
                     self.sequence += 1
                     if self.buffer.full():
