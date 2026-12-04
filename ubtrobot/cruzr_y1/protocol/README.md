@@ -3,7 +3,7 @@
 `firmware-0.10.json` contains base64 FileDescriptorProto records read from the
 installed hardware-navigation and SLAM executables on the user's Cruzr Y1 (firmware
 `0.10.0+build.78`). These are protobuf interface metadata, not executable code,
-SDK binaries, credentials or recorded robot data. Only the six descriptor files needed by these adapters are retained; unused
+SDK binaries, credentials or recorded robot data. Only the descriptor files needed by these adapters are retained; unused
 services/messages and their dependencies have been removed without changing
 field numbers, wire types or retained enum/oneof definitions.
 
@@ -20,6 +20,12 @@ The arm_gesture card maps a fixed dropdown of installed avatar gestures to
 internal action IDs through the registered Motion skill, preserving factory
 planner/controllers. Users do not supply raw IDs or arbitrary action JSON. It does not claim
 that arbitrary seven-angle targets can be sent through that interface.
+
+Chest-panel Servo (MoveTo/Stop/GetStatus) and BinarySensor (GetTriggered)
+descriptors come from the installed motion-board hardware executable. The
+factory settings APK calls MoveTo(0.01) to open and MoveTo(-0.01) to close.
+These are factory command values, not independently measured angles. The
+driver does not expose the other generic servo methods.
 
 The tablet's Android battery service is not the robot power source. The robot
 PowerManager battery level and charging fields have been read successfully;

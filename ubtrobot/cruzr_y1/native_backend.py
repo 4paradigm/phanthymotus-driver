@@ -31,6 +31,8 @@ class NativeBackend:
         self.requested_streams = {}
         self._drive_checked_at = float("-inf")
         self._drive_active=False
+        self._chest_lock = threading.RLock()
+        self._chest_owned = False
 
     def health(self):
         return {**self.snapshots.health(), 'backend': 'external_ros_factory',
@@ -45,6 +47,8 @@ class NativeBackend:
         return await asyncio.to_thread(self.call, method, params)
 
     def call(self, method, params):
+        if method.startswith('chest_panel.'):
+            return self._chest_panel(method, params)
         if method.startswith('spatial.'):
             return self.spatial.call(method,params)
         if method in ('lift.status', 'lift.hold', 'lift.set_target'):
@@ -133,6 +137,59 @@ class NativeBackend:
         if method.startswith('camera.'):
             return self._camera(method, params)
         raise RuntimeError('native_method_not_yet_available: '+method)
+
+    def _chest_panel(self, method, params=None):
+        servo = 'rosanext.hardware.grpc.Servo'
+        device = {'device_id': 'servo_chest_plate'}
+        if method == 'chest_panel.status':
+            limits = {}
+            for side in ('lower', 'upper'):
+                reply = self.rpc.call('motion', 'rosanext.hardware.grpc.BinarySensor',
+                                      'GetTriggered', {'device_id': 'sensor_binary_chest_plate_' + side + '_limit'}, timeout=1)
+                if type(reply.get('value')) is not bool:
+                    raise RuntimeError('chest_panel_limit_feedback_missing')
+                limits[side] = reply['value']
+            raw = self.rpc.call('motion', servo, 'GetStatus', device, timeout=1)
+            if 'value' not in raw:
+                raise RuntimeError('chest_panel_servo_feedback_missing')
+            # Upper can trigger before the factory closing sequence finishes.
+            # Neither a switch nor the echoed servo position proves closure.
+            state = ('fault' if all(limits.values()) else 'open_limit_reached' if limits['lower']
+                     else 'closed_limit_reached' if limits['upper'] else 'unknown')
+            return {'panel_state': state, 'open_limit': limits['lower'], 'closed_limit': limits['upper'],
+                    'servo_reported': raw['value'], 'physical_stop_confirmed': False,
+                    'fully_closed_confirmed': False}
+        with self._chest_lock:
+            if method == 'chest_panel.finish':
+                target = (params or {}).get('target')
+                if target not in ('open', 'close'):
+                    raise ValueError('invalid_chest_panel_target')
+                expected = 'open_limit_reached' if target == 'open' else 'closed_limit_reached'
+                if self._chest_panel('chest_panel.status')['panel_state'] != expected:
+                    raise RuntimeError('chest_panel_target_limit_lost')
+                # A normal factory sequence ends itself. Sending Stop at the
+                # first limit edge interrupted physical closing on this robot.
+                self._chest_owned = False
+                return {'accepted': True}
+            if method == 'chest_panel.stop':
+                if self._chest_owned:
+                    self.rpc.call('motion', servo, 'Stop', device, timeout=1)
+                    self._chest_owned = False
+                return {'stop_acknowledged': True, 'physical_stop_confirmed': False}
+            if method not in ('chest_panel.open', 'chest_panel.close'):
+                raise ValueError('unknown_chest_panel_method')
+            self.skills.assert_factory_idle()
+            feedback = self._chest_panel('chest_panel.status')
+            if feedback['panel_state'] == 'fault':
+                raise RuntimeError('chest_panel_conflicting_limits')
+            target = method.rsplit('.', 1)[1]
+            if feedback['panel_state'] == ('open_limit_reached' if target == 'open' else 'closed_limit_reached'):
+                return {'accepted': True, 'already_at_limit': True}
+            # Exact factory settings-app MoveTo values; not a measured angle.
+            # Mark ownership before RPC: a timeout can still deliver a command.
+            self._chest_owned = True
+            self.rpc.call('motion', servo, 'MoveTo', {**device, 'position': .01 if target == 'open' else -.01}, timeout=1)
+            return {'accepted': True}
 
     def _estop_status(self):
         sources = {}
@@ -274,6 +331,10 @@ class NativeBackend:
         raise ValueError('unsupported_camera_operation')
 
     def close(self):
+        try:
+            self._chest_panel('chest_panel.stop')
+        except Exception as exc:
+            print('[native-chest] cleanup failed: ' + type(exc).__name__, flush=True)
         self.factory.close()
         try:
             for camera, streams in list(self.requested_streams.items()):
