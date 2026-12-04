@@ -27,16 +27,19 @@ import base64
 import json
 import math
 import os
+import sqlite3
 import struct
 import threading
 import time
 import queue
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import zlib
 import atexit
 import xml.etree.ElementTree as ET
 from array import array
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 
@@ -119,6 +122,12 @@ def _acp_notify(action_id: str, status: str, result: dict, tool: str = ""):
         "tool": tool,
         "ts": time.time(),
     }).encode()
+    if tool == "tts":
+        print(f"[TTS] ACP sending action_id={action_id} trace_id={result.get('trace_id')} "
+              f"status={status} last_status={result.get('last_status')!r} "
+              f"observed_playing={result.get('observed_playing')} "
+              f"reason={result.get('completion_source') or result.get('reason') or result.get('error')!r}",
+              flush=True)
     try:
         req = _urllib.Request(
             f"{agent_core_url}/api/acp/complete",
@@ -126,10 +135,13 @@ def _acp_notify(action_id: str, status: str, result: dict, tool: str = ""):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        _urllib.urlopen(req, timeout=5, context=ctx)
+        with _urllib.urlopen(req, timeout=5, context=ctx) as response:
+            if tool == "tts":
+                print(f"[TTS] ACP response action_id={action_id} status={status} "
+                      f"http_status={response.status}", flush=True)
     except Exception as e:
         import sys
-        print(f"[ACP] callback failed for {action_id}: {e}", file=sys.stderr)
+        print(f"[ACP] callback failed for {action_id}: {e}", file=sys.stderr, flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -307,8 +319,17 @@ MIC_SOURCES = {"internal": 0, "external": 1}
 # TTS priority levels (docs §7.2.1 PlayTTS): INTERACTION_L6 is the documented example.
 TTS_PRIORITY_LEVELS = {"background": "BACKGROUND_L1", "service": "SERVICE_L2", "interaction": "INTERACTION_L6"}
 TTS_MAX_TEXT_BYTES = 1024  # docs: text <= 1024 bytes (~200 chars)
-# GetAudioStatus states (docs §7.2.2): 0 未播 / 1 播报中 / 2 播报完成 / 3 异常。
-TTS_AUDIO_PLAYING, TTS_AUDIO_DONE, TTS_AUDIO_ERROR = 1, 2, 3
+# Normalized playback states, also used by the flat status response.
+TTS_AUDIO_PLAYING, TTS_AUDIO_DONE, TTS_AUDIO_ERROR, TTS_AUDIO_STOPPED = 1, 2, 3, 4
+# AimDK 3.2.0 TTSStatusType in GetTTSStatusResponse.tts_status.
+TTS_AUDIO_NOT_IN_QUEUE = 7
+TTS_AIMDK_STATES = {
+    "2": TTS_AUDIO_PLAYING, "ttsstatustype_playing": TTS_AUDIO_PLAYING,
+    "3": TTS_AUDIO_DONE, "ttsstatustype_end": TTS_AUDIO_DONE,
+    "4": TTS_AUDIO_STOPPED, "ttsstatustype_stop": TTS_AUDIO_STOPPED,
+    "5": TTS_AUDIO_ERROR, "ttsstatustype_error": TTS_AUDIO_ERROR,
+    "7": TTS_AUDIO_NOT_IN_QUEUE, "ttsstatustype_notinque": TTS_AUDIO_NOT_IN_QUEUE,
+}
 # TTS 完成契约超时（tianyi2.0 tts speak 同款 180 s）：1024 字节文本播报远短于此，
 # 媒体文件播放留出充足裕量；轮询 GetAudioStatus，超时兜底。
 TTS_COMPLETION_TIMEOUT_S = 180
@@ -322,6 +343,9 @@ VOLUME_HARD_MAX = 70
 MAP_MAX_POINTS = 80000        # renderer hard cap
 MAP_FLOOR_POINTS = 39000       # traversable (127) cells keep a denser floor layer
 MAP_FEATURE_POINTS = 13000    # walls/obstacles stay on a finer grid
+MAP_TAG_POINTS = 12000        # leave room for the grid on maps with many waypoints
+MAP_TRAJECTORY_POINTS = 400
+MAP_LIDAR_POINTS = 8000
 MAP_PUBLISH_INTERVAL = 0.35
 
 # Resource types (docs §7.5.1 GetResourceList).
@@ -434,6 +458,10 @@ def create_header(control_source: str = "ControlSource_SAFE") -> dict:
 class RpcError(RuntimeError):
     """Vendor RPC rejected the request (nonzero header.code in the response)."""
 
+    def __init__(self, message, *, code=None):
+        super().__init__(message)
+        self.code = str(code) if code is not None else None
+
 
 class RpcClient:
     """Thin POST-only JSON RPC client aimed at one compute unit.
@@ -467,7 +495,7 @@ class RpcClient:
             message = header.get("msg") or header.get("message") or ""
             raise RpcError(
                 f"{service}/{method} 拒绝请求: header.code={header.get('code')!r}"
-                f" msg={message!r}")
+                f" msg={message!r}", code=header.get("code"))
         return response
 
 
@@ -728,6 +756,27 @@ class A3Nodes:
         if self._jazzy_relay:
             _ensure_relay_defaults()
 
+        self.map_cloud_samples = {}
+        self._cloud_odometry = None
+        self._map_projector = None
+        # Projection costs a TF lookup per frame; only spend it while spatial_map runs.
+        self.map_cloud_active = False
+        if config.get("plugins", {}).get("spatial_map", {}).get("enabled"):
+            sensor_node = self.media_robot or self.robot
+            if self._jazzy_relay:
+                for source in ("depth", "lidar"):
+                    sensor_node.create_subscription(
+                        UInt8MultiArray, f"/agibot_a3/map_cloud/{source}",
+                        lambda msg, key=source: self._accept_map_cloud(key, bytes(msg.data)), sensor_qos)
+            else:
+                try:
+                    from spatial_cloud import MapCloudProjector
+                    self._map_projector = MapCloudProjector(sensor_node, self._accept_map_cloud,
+                        sensor_qos, os.environ.get("A3_DEPTH_INFO_TOPIC"),
+                        lambda: self._cloud_odometry)
+                except ImportError as exc:
+                    print(f"[spatial_map] map cloud projection unavailable: {exc}", flush=True)
+
         def mirror(key, msg_type, robot_topic, fmt, qos=None, json_filter=None,
                    re_encode=None):
             core_topic = _core_topic(namespace, key)
@@ -768,6 +817,9 @@ class A3Nodes:
                     self._media_received[key] = count
                     if count == 1 or count % 100 == 0:
                         print(f"[state] received={count} key={key} topic={robot_topic}", flush=True)
+                if (self._map_projector and self.map_cloud_active
+                        and key in ("lidar_cloud", "camera_chest_front_d457_depth")):
+                    self._map_projector.observe("lidar" if key == "lidar_cloud" else "depth", msg)
                 if key == "lidar_cloud":
                     if self._jazzy_relay:
                         pub.publish(msg)
@@ -786,14 +838,15 @@ class A3Nodes:
                     # cadence. Never build an unbounded executor backlog: one
                     # frame per camera is in flight, newer frames replace the
                     # next sample naturally at the ROS callback.
-                    if key not in self._encoding_keys:
-                        with self._encode_lock:
-                            if key not in self._encoding_keys:
-                                self._encoding_keys.add(key)
-                                future = self._media_executor.submit(
-                                    self._encode_and_publish, re_encode, msg, pub, robot_topic)
-                                future.add_done_callback(
-                                    lambda _future, stream_key=key: self._clear_encoding(stream_key))
+                    with self._encode_lock:
+                        if key in self._encoding_keys:
+                            return
+                        future = self._media_executor.submit(
+                            self._encode_and_publish, re_encode, msg, pub, robot_topic)
+                        self._encoding_keys.add(key)
+                    # A completed future runs the callback immediately on this thread.
+                    future.add_done_callback(
+                        lambda _future, stream_key=key: self._clear_encoding(stream_key))
                     return
                 if as_json:
                     try:
@@ -836,6 +889,22 @@ class A3Nodes:
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
 
         self._encode_and_publish = self._encode_and_publish_frame
+
+        self._localization = None
+        self._localization_issue = "no_sample"
+        self._localization_relay = None
+        self._localization_ready = threading.Condition()
+        if any(config.get("plugins", {}).get(name, {}).get("enabled")
+               for name in ("controlled_spatial", "spatial_map")):
+            if self._jazzy_relay and os.environ.get("A3_SLAM_DDS_PROFILE"):
+                self._localization_relay = Path("/opt/phanthy-motus/data/a3-relay/localization.json")
+            try:
+                from nav_msgs.msg import Odometry
+            except ImportError:
+                print("[state] waypoint recording unavailable: missing nav_msgs", flush=True)
+            else:
+                self.robot.create_subscription(
+                    Odometry, "/slam/localization/odometry", self._on_localization, sensor_qos)
 
         # -- joint / state streams (plain sensor_msgs types) --
         mirror("arm_state", JointState, "/motion/control/arm_joint_state", "data/json")
@@ -969,6 +1038,84 @@ class A3Nodes:
         self.arm_command_pub = self.robot.create_publisher(JointState, "/motion/control/arm_joint_command", 10)
         self.neck_command_pub = self.robot.create_publisher(JointState, "/motion/control/neck_joint_command", 10)
         self.hand_command_pub = self.robot.create_publisher(JointState, "/motion/control/hand_joint_command", 10)
+
+    def _accept_map_cloud(self, source, packet):
+        import numpy as np
+
+        if len(packet) < 8 or (len(packet) - 8) % 12 or len(packet) > 8 + 12000 * 12:
+            return
+        stamp, = struct.unpack_from("<d", packet)
+        if not math.isfinite(stamp) or abs(stamp - time.time()) > 2:
+            return
+        points = np.frombuffer(packet, dtype="<f4", offset=8).reshape(-1, 3)
+        with self.lock:
+            last = self.map_cloud_samples.get(source)
+            if last is None or stamp > last[0]:
+                self.map_cloud_samples[source] = stamp, points[np.isfinite(points).all(axis=1)]
+
+    def _on_localization(self, msg):
+        stamp = msg.header.stamp
+        position = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        self._cloud_odometry = (time.monotonic(), msg.header.frame_id, stamp.sec, stamp.nanosec,
+                                position.x, position.y, q.x, q.y, q.z, q.w, msg.child_frame_id, position.z)
+        with self._localization_ready:
+            self._accept_localization(time.monotonic(), msg.header.frame_id, stamp.sec,
+                                      stamp.nanosec, position.x, position.y, q.x, q.y, q.z, q.w)
+            self._localization_ready.notify_all()
+
+    def _accept_localization(self, received_at, frame, sec, nanosec, px, py, qx, qy, qz, qw):
+        if self._localization and received_at <= self._localization[0]:
+            return
+        if frame.lstrip("/") != "map":
+            self._localization_issue = "invalid_frame"
+            return
+        stamp_ns = sec * 10**9 + nanosec
+        if abs(time.time() - stamp_ns / 10**9) > 2.0:
+            self._localization_issue = "stale_timestamp"
+            return
+        norm = math.hypot(qx, qy, qz, qw)
+        if not all(map(math.isfinite, (px, py, norm))) or norm < 1e-6:
+            self._localization_issue = "invalid_pose"
+            return
+        x, y, z, w = (value / norm for value in (qx, qy, qz, qw))
+        yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+        self._localization = received_at, {"position": {"x": px, "y": py}, "angle": yaw}, stamp_ns
+        self._localization_issue = "ready"
+
+    def wait_for_localization(self, *, produced_after_ns=None, min_samples=1):
+        # Require a sample received after reading the working map.
+        started = time.monotonic()
+        last_stamp_ns = produced_after_ns if produced_after_ns is not None else -1
+        samples = 0
+        with self._localization_ready:
+            while True:
+                if self._localization_relay is not None:
+                    try:
+                        sample = json.loads(self._localization_relay.read_text(encoding="utf-8"))
+                        if started < sample[0] <= time.monotonic():
+                            self._accept_localization(*sample[:10])
+                    except FileNotFoundError:
+                        pass
+                    except (OSError, ValueError, TypeError, IndexError, AttributeError):
+                        self._localization_issue = "relay_read_error"
+                if self._localization and self._localization[0] > started:
+                    _, pose, stamp_ns = self._localization
+                    if stamp_ns > last_stamp_ns:
+                        last_stamp_ns = stamp_ns
+                        samples += 1
+                        if samples >= min_samples:
+                            return pose
+                    elif produced_after_ns is not None and stamp_ns <= produced_after_ns:
+                        self._localization_issue = "before_relocalization_completion"
+                remaining = started + 1.5 - time.monotonic()
+                if remaining <= 0:
+                    issue = self._localization_issue
+                    if issue == "ready":
+                        issue = "no_new_sample"
+                    raise ValueError(f"未收到实时地图定位数据 ({issue})，请先检查定位与 DDS 配置")
+                self._localization_ready.wait(
+                    min(0.05, remaining) if self._localization_relay is not None else remaining)
 
     def _republish_slow_states(self):
         with self.lock:
@@ -1833,25 +1980,57 @@ class A3Rpc:
         payload = {"command": "MappingCommand_GET_CURRENT_WORKING_MAP"}
         return self._unit(self.adu_port, 50807).call("MappingService", "GetCurrentWorkingMap", payload)
 
+    def current_map_id(self) -> int:
+        map_id = int((self.get_current_working_map().get("data") or {}).get("map_id") or 0)
+        _require(map_id > 0, "没有当前工作地图，请用 list_maps 查看地图，再用 load_map 按名称或 ID 加载")
+        return map_id
+
+    def set_current_working_map(self, map_id: int) -> dict:
+        return self._unit(self.adu_port, 50807).call("MappingService", "SetCurrentWorkingMap", {
+            "header": create_header(), "command": "MappingCommand_SET_CURRENT_WORKING_MAP",
+            "map_id": map_id})
+
+    def start_global_relocalization(self, map_id: int) -> dict:
+        return self._unit(self.adu_port, 50807).call("RelocalizationService", "StartGlobalRelocalization", {
+            "header": create_header(), "command": "RelocalizationCommand_GLOBAL_START",
+            "map_id": map_id})
+
+    def stop_global_relocalization(self) -> dict:
+        return self._unit(self.adu_port, 50807).call("RelocalizationService", "StopGlobalRelocalization", {
+            "header": create_header(), "command": "RelocalizationCommand_GLOBAL_CANCEL"})
+
+    def relocalization_state(self) -> dict:
+        return self._unit(self.adu_port, 50583).call(
+            "SLAMRelocalizationService", "SLAMGetCurrentRelocalizationState", {"header": {}})
+
+    def localization_state(self) -> dict:
+        return self._unit(self.adu_port, 50583).call(
+            "SLAMLocalizationService", "SLAMGetCurrentLocalizationState", {"header": {}})
+
+    def get_realtime_map(self) -> dict:
+        return self._unit(self.adu_port, 50807).call("MappingService", "GetRealtimeMapData", {
+            "header": create_header(), "command": "MappingCommand_GET_REALTIME_MAP"})
+
     def get_topo_msgs(self, map_id) -> dict:
         payload = {"command": "TopoCommand_GET_TOPO_MSG", "map_id": map_id}
         return self._unit(self.adu_port, 50807).call("LocalizationService", "GetTopoMsgs", payload)
 
     def start_mapping(self) -> dict:
-        payload = {"header": {}, "command": "MappingCommand_START_MAPPING", "no_realtime_data": True}
+        payload = {"header": {}, "command": "MappingCommand_START_MAPPING", "no_realtime_data": False}
         return self._unit(self.adu_port, 50807).call("MappingService", "StartMapping", payload)
 
-    def stop_mapping(self, map_name: str | None = None) -> dict:
-        if map_name:
-            payload = {"command": "MappingCommand_SAVING_MAP", "map_name": map_name}
-        else:
-            payload = {"command": "MappingCommand_STOP_MAPPING"}
+    def stop_mapping(self, map_name: str) -> dict:
+        payload = {"command": "MappingCommand_SAVING_MAP", "map_name": map_name}
         return self._unit(self.adu_port, 50807).call("MappingService", "StopMapping", payload)
 
     def rename_map(self, map_id: str, old_name: str, new_name: str) -> dict:
-        payload = {"command": "MappingCommand_RENAME_MAP", "map_id": map_id,
+        payload = {"header": {}, "command": "MappingCommand_RENAME_MAP", "map_id": map_id,
                    "old_name": old_name, "new_name": new_name}
         return self._unit(self.adu_port, 50807).call("MappingService", "RenameMap", payload)
+
+    def delete_map(self, map_id: int) -> dict:
+        return self._unit(self.adu_port, 50807).call("MappingService", "DeleteMap", {
+            "header": create_header(), "command": "MappingCommand_DELETE_MAP", "map_id": map_id})
 
     # -- ADU :53176 PncService ---------------------------------------------------------
 
@@ -1861,19 +2040,13 @@ class A3Rpc:
     def navi_state(self, task_id: int = 0) -> dict:
         return self._unit(self.adu_port, 53176).call("PncService", "ActionGetState", {"task_id": int(task_id)})
 
-    # -- ADU :50583 SLAMRelocalization ------------------------------------------------
-
-    def slam_start_normal_relocalization(self, related_map_dir: str) -> dict:
-        payload = {"header": {}, "related_map_dir": related_map_dir}
-        return self._unit(self.adu_port, 50583).call("SLAMRelocalizationService", "SLAMStartNormalRelocalization", payload)
-
-    def slam_stop_normal_relocalization(self, reloc_pose: dict | None = None) -> dict:
-        payload = {"header": {}, "command_type": 0, "reloc_pose": reloc_pose or {}}
-        return self._unit(self.adu_port, 50583).call("SLAMRelocalizationService", "SLAMStopNormalRelocalization", payload)
+    # -- MDU :52893 SkillPilotService --------------------------------------------------
 
     def auto_charging(self, command: str, trigger: str) -> dict:
         payload = {"header": create_header(), "command": command, "trigger": trigger}
         return self._unit(self.mdu_port, 52893).call("SkillPilotService", "AutoCharging", payload)
+
+    # -- ADU :50583 SkillPilotService --------------------------------------------------
 
     def skill_package(self, command: str, path: str, session_id: str = "") -> dict:
         payload = {"source": "custom", "command": command, "path": path, "session_id": session_id}
@@ -3202,22 +3375,25 @@ class TtsPlugin:
         BACKGROUND_L1 / SERVICE_L2 / INTERACTION_L6，is_interrupted 可打断）；
       - play_media：PlayMediaFile 播放音频/视频文件；
       - status：GetAudioStatus 按 trace_id 查询播报状态
-        （0 未播 / 1 播报中 / 2 播报完成 / 3 异常）；
+        （AimDK 返回 TTSStatusType）；
       - stop_trace_id：StopTTSByTraceId 按 trace_id 打断。
 
     speak / play_media 为长时间动作（tianyi2.0 tts 同款）：声明 ACP 完成契约，
-    后台线程轮询 GetAudioStatus（状态 2 完成 / 3 异常）判定播报真正结束后回报。
+    优先使用原厂 TTSStatus 话题，后台线程同时保留 GetAudioStatus 轮询。
     """
 
     ACTIONS = {
-        "speak": (["text"], "播报一段中文/英文文本（异步：返回 action_id，完成后回报 ACP）"),
+        "speak": (["text"], "播报一段中文/英文文本（异步：播完由 ACP 通知，无需重复查询 status）"),
         "play_media": (["file_name"], "播放媒体文件（audio 资源文件名，含扩展名；"
                                        "异步：返回 action_id，完成后回报 ACP）"),
-        "status": (["trace_id"], "查询播报状态（0 未播/1 播报中/2 播报完成/3 异常）"),
+        "status": (["trace_id"], "按 trace_id 查询 AimDK 播报状态"),
         "stop_trace_id": (["trace_id"], "按 trace_id 打断指定播报"),
     }
 
     _POLL_INTERVAL_S = 1.0
+    _ESTIMATED_CHARS_PER_SECOND = 3.0
+    _PLAYBACK_MARGIN_S = 8.0
+    _STATUS_TOPIC = "/interaction/tts_status/pb_3Aaimdk_2Eprotocol_2ETTSStatus"
 
     def __init__(self, nodes):
         self.nodes = nodes
@@ -3226,6 +3402,37 @@ class TtsPlugin:
         # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set on
         # _play_action_id / _play_trace_id must be atomic (MotionPlayPlugin 同款).
         self._play_lock = threading.Lock()
+        self._terminal_event = None
+        self._subscribe_playback_events()
+
+    def _subscribe_playback_events(self):
+        try:
+            from aimdk.protocol.interaction.tts_service_pb2 import TTSStatus
+            from google.protobuf.message import DecodeError
+            from ros2_plugin_proto.msg import RosMsgWrapper
+        except ImportError:
+            print("[TTS] playback events unavailable; using GetAudioStatus", flush=True)
+            return
+
+        from rclpy.qos import QoSProfile, QoSReliabilityPolicy
+
+        def on_status(msg):
+            try:
+                event = TTSStatus.FromString(self.nodes._wrapper_bytes(msg))
+            except (DecodeError, TypeError, ValueError) as exc:
+                print(f"[TTS] invalid playback event: {exc}", flush=True)
+                return
+            state = TTS_AIMDK_STATES.get(str(event.tts_status))
+            if state not in (TTS_AUDIO_DONE, TTS_AUDIO_STOPPED, TTS_AUDIO_ERROR):
+                return
+            with self._play_lock:
+                if (self._play_action_id is not None and event.trace_id == self._play_trace_id
+                        and self._terminal_event is None):
+                    self._terminal_event = state, event.tts_status, event.error_message
+
+        qos = QoSProfile(depth=10, reliability=QoSReliabilityPolicy.BEST_EFFORT)
+        self.nodes.robot.create_subscription(RosMsgWrapper, self._STATUS_TOPIC, on_status, qos)
+        print(f"[TTS] subscribed to playback events topic={self._STATUS_TOPIC}", flush=True)
 
     def get_tool(self):
         schema = action_schema(self.ACTIONS, {
@@ -3245,8 +3452,7 @@ class TtsPlugin:
                                   "timeout": TTS_COMPLETION_TIMEOUT_S}
         return tool("tts", "actuator", "语音播报：文本转语音/媒体文件播放/状态查询/按 id 打断"
                                       "（TTSService PlayTTS/PlayMediaFile/GetAudioStatus/StopTTSByTraceId RPC；"
-                                      "speak/play_media 为异步：返回 action_id，轮询 GetAudioStatus "
-                                      "播报完成后回报 ACP 完成事件）",
+                                      "speak/play_media 为异步：返回 action_id，播报结束后回报 ACP 完成事件）",
                     schema)
 
     def start(self):
@@ -3279,37 +3485,42 @@ class TtsPlugin:
             except Exception:
                 pass
 
-    def _audio_state(self, response):
-        """GetAudioStatus response → normalized play state int, or None.
-
-        The response shape could not be verified against the online dev guide, so
-        this accepts a top-level or `data`-nested `state`/`status`/`audio_status`
-        int (or enum name string: 未播/播报中/完成/异常 → 0..3). Unrecognized
-        shapes count as still-playing — the timeout is the backstop.
-        """
+    def _audio_state(self, response, trace_id):
+        """Return the normalized state, vendor value, and error detail."""
         if not isinstance(response, dict):
-            return None
+            return None, None, None
         _NAMES = {"not_played": 0, "not_started": 0, "idle": 0,
                   "playing": TTS_AUDIO_PLAYING, "broadcasting": TTS_AUDIO_PLAYING,
                   "finished": TTS_AUDIO_DONE, "complete": TTS_AUDIO_DONE,
                   "completed": TTS_AUDIO_DONE, "done": TTS_AUDIO_DONE,
                   "error": TTS_AUDIO_ERROR, "failed": TTS_AUDIO_ERROR,
                   "abnormal": TTS_AUDIO_ERROR}
-        scopes = [response]
-        if isinstance(response.get("data"), dict):
-            scopes.append(response["data"])
-        for scope in scopes:
-            for key in ("state", "status", "audio_status"):
+        for scope in (response.get("data"), response):
+            if not isinstance(scope, dict):
+                continue
+            status = scope.get("tts_status")
+            if isinstance(status, dict):
+                if status.get("trace_id") and status["trace_id"] != trace_id:
+                    return None, None, None
+                value = status.get("tts_status")
+                state = TTS_AIMDK_STATES.get(str(value).strip().lower())
+                return state, value, status.get("error_message")
+            for key in ("audio_status", "state", "status"):
                 value = scope.get(key)
                 if isinstance(value, bool):
                     continue
                 if isinstance(value, int) and 0 <= value <= 3:
-                    return value
+                    return value, value, None
                 if isinstance(value, str):
-                    return _NAMES.get(value.strip().lower())
-        return None
+                    raw_value = value
+                    value = value.strip().lower()
+                    if value in ("0", "1", "2", "3"):
+                        return int(value), raw_value, None
+                    if value in _NAMES:
+                        return _NAMES[value], raw_value, None
+        return None, None, None
 
-    def _play_worker(self, action_id, trace_id, action, detail):
+    def _play_worker(self, action_id, trace_id, action, detail, estimated_wait_s=None):
         # Superseded guard: a newer speak/play_media or a stop took over — never
         # fire a stale completion (g1 _acp_wait_nav pattern). The terminal posts
         # capture-and-clear the id under the lock so a concurrent cancel and a
@@ -3317,33 +3528,72 @@ class TtsPlugin:
         with self._play_lock:
             if self._play_action_id != action_id:
                 return
-        deadline = time.time() + TTS_COMPLETION_TIMEOUT_S
+        started_at = time.monotonic()
+        deadline = started_at + TTS_COMPLETION_TIMEOUT_S
         result = {"action": action, "trace_id": trace_id, **detail}
-        while time.time() < deadline:
+        observed_playing = False
+        missing_polls = 0
+        previous_status = object()
+        while time.monotonic() < deadline:
             time.sleep(self._POLL_INTERVAL_S)
             with self._play_lock:
                 if self._play_action_id != action_id:
                     return
-            try:
-                response = self.nodes.rpc.get_audio_status(trace_id)
-            except Exception as exc:  # noqa: BLE001 — notify and keep polling
-                result["error"] = f"GetAudioStatus poll failed: {exc}"
+                terminal = self._terminal_event
+            poll_error = None
+            if terminal is None:
+                try:
+                    response = self.nodes.rpc.get_audio_status(trace_id)
+                except Exception as exc:
+                    poll_error = exc
+                with self._play_lock:
+                    if self._play_action_id != action_id:
+                        return
+                    terminal = self._terminal_event
+            if terminal is not None:
+                state, reported_state, error = terminal
+                result["completion_source"] = "tts_status_topic"
+            elif poll_error is not None:
+                result["error"] = f"GetAudioStatus poll failed: {poll_error}"
                 self._finish(action_id, "error", result)
                 return
-            state = self._audio_state(response)
-            # state 0（未播）也按进行中处理：PlayTTS 刚受理、状态尚未翻转时
-            # 轮询到 0 是正常竞态，误报 error 会让 Agent Core 提前收尸。
-            if state is None or state == TTS_AUDIO_PLAYING or state == 0:
-                continue
-            if state == TTS_AUDIO_DONE:
-                result["final_state"] = state
-                self._finish(action_id, "completed", result)
             else:
-                result["error"] = f"playback ended in state {state}"
-                result["final_state"] = state
+                state, reported_state, error = self._audio_state(response, trace_id)
+            if reported_state is not None:
+                result["last_status"] = reported_state
+            if state == TTS_AUDIO_PLAYING:
+                observed_playing = True
+            missing_polls = missing_polls + 1 if state == TTS_AUDIO_NOT_IN_QUEUE else 0
+            if reported_state != previous_status:
+                print(f"[TTS] GetAudioStatus action_id={action_id} trace_id={trace_id} "
+                      f"status={reported_state!r} observed_playing={observed_playing}", flush=True)
+                previous_status = reported_state
+            # HDU may remove played items before the next poll can observe End.
+            # An unobserved start can also be settled after a conservative wait
+            # for text playback, provided the trace is absent on consecutive polls.
+            if missing_polls >= 2:
+                if observed_playing:
+                    result["completion_source"] = "playing_then_not_in_queue"
+                elif estimated_wait_s is not None and time.monotonic() - started_at >= estimated_wait_s:
+                    result["completion_source"] = "estimated_duration_then_not_in_queue"
+                    result["estimated_wait_s"] = estimated_wait_s
+                if "completion_source" in result:
+                    result["final_state"] = TTS_AUDIO_DONE
+                    self._finish(action_id, "completed", result)
+                    return
+            if state in (None, 0, TTS_AUDIO_PLAYING, TTS_AUDIO_NOT_IN_QUEUE):
+                continue
+            result["final_state"] = state
+            if state == TTS_AUDIO_DONE:
+                self._finish(action_id, "completed", result)
+            elif state == TTS_AUDIO_STOPPED:
+                self._finish(action_id, "cancelled", result)
+            else:
+                result["error"] = error or f"playback ended in state {reported_state}"
                 self._finish(action_id, "error", result)
             return
-        result["error"] = f"playback not finished within {TTS_COMPLETION_TIMEOUT_S}s"
+        result["observed_playing"] = observed_playing
+        result["error"] = f"playback terminal state not observed within {TTS_COMPLETION_TIMEOUT_S}s"
         self._finish(action_id, "error", result)
 
     def _finish(self, action_id, status, result):
@@ -3354,17 +3604,27 @@ class TtsPlugin:
             self._play_action_id = None
         _acp_notify(action_id, status, result, "tts")
 
-    def _arm_completion(self, action, trace_id, detail):
+    @staticmethod
+    def _playback_trace_id(response, requested_trace):
+        data = response.get("data")
+        returned_trace = response.get("trace_id")
+        if not returned_trace and isinstance(data, dict):
+            returned_trace = data.get("trace_id")
+        return str(returned_trace or requested_trace)
+
+    def _arm_completion(self, action, trace_id, detail, *, estimated_wait_s=None):
         # 调用方须持有 _play_lock（speak/play_media 在锁内完成结算→物理打断
         # →武装的整段转移，10th PR review）：并发播报不会重叠打断，也不会
         # 互相顶掉对方的 id。
         action_id = f"tts_{action}_{uuid4().hex[:8]}"
         self._play_action_id = action_id
+        self._terminal_event = None
         # 记住当前 trace_id：框架 stop 打断当前播报时要按它调用
         # StopTTSTraceId，而 stop 入参里并不会带 trace_id。
         self._play_trace_id = trace_id
+        print(f"[TTS] accepted action={action} action_id={action_id} trace_id={trace_id}", flush=True)
         threading.Thread(target=self._play_worker,
-                         args=(action_id, trace_id, action, detail),
+                         args=(action_id, trace_id, action, detail, estimated_wait_s),
                          daemon=True).start()
         return {"state": "playing", "action_id": action_id,
                 "trace_id": trace_id, **detail}
@@ -3385,7 +3645,7 @@ class TtsPlugin:
                                   "trace_id": self._play_trace_id or ""})
                 stop_trace = prior[1] or ""
             response = jsonable(self.nodes.rpc.stop_tts_trace_id(stop_trace))
-            return {"state": "stopped", "response": response}
+            return {"state": "idle", "response": response}
         if action == "info":
             return {"state": "ready"}
         if action == "speak":
@@ -3396,32 +3656,40 @@ class TtsPlugin:
             _require(priority in TTS_PRIORITY_LEVELS.values() or priority in TTS_PRIORITY_LEVELS,
                      f"未知优先级 {priority!r}")
             with self._play_lock:
-                prior = self._settle_active("cancelled", {"reason": "replaced_by_new_playback"})
+                prior = self._settle_active("cancelled", {"reason": "replaced_by_new_playback",
+                                                           "trace_id": self._play_trace_id})
                 if prior is not None and prior[1]:
                     try:
                         self.nodes.rpc.stop_tts_trace_id(prior[1])
                     except Exception:
                         pass
+                requested_trace = str(args.get("trace_id") or uuid4().hex)
                 response = self.nodes.rpc.play_tts(
                     text,
                     priority_level=priority if priority in TTS_PRIORITY_LEVELS.values() else TTS_PRIORITY_LEVELS[priority],
                     is_interrupted=bool(args.get("is_interrupted", True)),
-                    trace_id=str(args.get("trace_id") or ""),
+                    trace_id=requested_trace,
                 )
-                trace_id = response.get("trace_id", "") or (response.get("data") or {}).get("trace_id", "")
-                return self._arm_completion("speak", trace_id, {"text": text[:50]})
+                trace_id = self._playback_trace_id(response, requested_trace)
+                if response.get("is_sucess") is False:
+                    raise RpcError(response.get("error_message") or "PlayTTS rejected playback")
+                estimated_wait_s = len(text) / self._ESTIMATED_CHARS_PER_SECOND + self._PLAYBACK_MARGIN_S
+                return self._arm_completion("speak", trace_id, {"text": text[:50]},
+                                            estimated_wait_s=estimated_wait_s)
         if action == "play_media":
             file_name = args.get("file_name", "")
             _require(file_name, "file_name 不能为空")
             with self._play_lock:
-                prior = self._settle_active("cancelled", {"reason": "replaced_by_new_playback"})
+                prior = self._settle_active("cancelled", {"reason": "replaced_by_new_playback",
+                                                           "trace_id": self._play_trace_id})
                 if prior is not None and prior[1]:
                     try:
                         self.nodes.rpc.stop_tts_trace_id(prior[1])
                     except Exception:
                         pass
-                response = self.nodes.rpc.play_media_file(file_name, is_interrupted=True)
-                trace_id = response.get("trace_id", "") or (response.get("data") or {}).get("trace_id", "")
+                requested_trace = str(args.get("trace_id") or uuid4().hex)
+                response = self.nodes.rpc.play_media_file(file_name, is_interrupted=True, trace_id=requested_trace)
+                trace_id = self._playback_trace_id(response, requested_trace)
                 return self._arm_completion("play_media", trace_id,
                                             {"file_name": file_name, "response": response})
         if action == "status":
@@ -3943,30 +4211,19 @@ class SkillPlayPlugin:
 
 
 class ControlledSpatialPlugin:
-    """controlled_spatial 执行卡：建图 + 导航 + 重定位一体化（config 门控，默认关闭）。
+    """ADU mapping, relocalization, waypoint management and ACP navigation."""
 
-    参照 tianyi2.0/g1 的 controlled_spatial 卡，把同一 ADU 上的空间能力合并为一张卡：
-      - 建图/地图管理（MappingService）：StartMapping / StopMapping（保存/放弃）/
-        GetStoredMapNames / GetCurrentWorkingMap / RenameMap；
-      - 导航（PncService）：目标点/位姿规划导航、直线行走、平移/原地旋转、
-        暂停/恢复/取消/查询（task_id=0 自动分配，驱动记住返回的 id 供后续控制复用）；
-      - 重定位（SLAMRelocalizationService）：导航的硬性前置条件，在目标地图上
-        StartNormalRelocalization / StopNormalRelocalization；
-      - 地图数据查询（Get2DWholeMap）：含分辨率/原点/占用栅格，并支持物理坐标 →
-        像素坐标换算（合并自原 map_get 处理卡）。
-    前置条件（开发文档 §7.9）：MC 处于 MOTION 模式（mc_mode get_up）且已完成
-    重定位，导航与重定位需工作在相同 map_id 上；到点精度最大约 0.4 米。
-    """
-
-    # 导航为长时间动作：声明 ACP 完成契约（tianyi2.0/g1 的 controlled_spatial
-    # 同款 180 s 超时），由后台线程轮询 PncService/ActionGetState 判定到点。
-    NAV_ACTIONS = ("navi_to_goal", "navi_to_pose", "linear_to_goal",
-                   "linear_to_pose", "move_forward", "spin_turn")
+    # Same action names and parameters as unitree/G1 and x-humanoid/tianyi2.0.
+    NAV_ACTIONS = ("navigate_to_tag", "navigate_to_pose")
     NAV_TIMEOUT_S = 180
     _NAV_POLL_INTERVAL_S = 1.0
+    _NAV_POLL_FAILURES = 3
+    _RELOCALIZATION_TIMEOUT_S = 45.0
+    _RELOCALIZATION_POLL_S = 0.25
+    _RELOCALIZATION_POSE_SAMPLES = 3
+    _GLOBAL_RELOCALIZATION_HELP = "重定位成功会自动停止，失败时本次调用直接返回原因，无需手动停止。"
 
-    # ActionGetState 响应中可判定“任务已终态”的取值（防御式：响应字段名在线
-    # 文档无法核对，state/status 里出现这些字符串即视为结束）。
+    # Official PncServiceState names are normalized alongside legacy responses.
     _NAV_TERMINAL_STATES = {"finished", "finish", "complete", "completed", "done",
                             "succeed", "succeeded", "success", "arrived", "stop",
                             "stopped", "cancelled", "canceled", "error", "failed",
@@ -3975,97 +4232,90 @@ class ControlledSpatialPlugin:
                          "failed", "failure"}
 
     ACTIONS = {
-        # -- 建图 / 地图管理 --
-        "start_mapping": ([], "开始建图（机器人行走采集环境）"),
-        "stop_save": (["map_name"], "结束建图并保存（map_name 为新地图名称）"),
-        "stop_discard": ([], "结束建图不保存"),
+        "start_mapping": (["map_name"], "命名新地图并开始建图"),
+        "stop_mapping": ([], "结束建图，按开始时的名称保存地图及点位"),
         "list_maps": ([], "查询已保存地图列表"),
         "current_map": ([], "查询当前工作地图"),
-        "rename_map": (["map_id", "new_name"], "重命名地图"),
-        # -- 重定位 --
-        "start_relocalization": (["map_dir"], "在指定地图目录上启动普通重定位（导航前置条件）"),
-        "stop_relocalization": ([], "停止重定位（可选带 reloc_pose 位姿辅助收敛）"),
-        # -- 导航 --
-        "navi_to_goal": (["map_id", "target_id"], "按目标点 ID 规划导航（PlanningNaviToGoal；异步：返回 action_id，到点后回报 ACP）"),
-        "navi_to_pose": (["map_id", "x", "y", "angle"], "按位姿规划导航（PlanningNaviToPose2D；异步：到点后回报 ACP）"),
-        "linear_to_goal": (["map_id", "target_id"], "直线导航到目标点（LinearNaviToGoal，先转后走；异步回报 ACP）"),
-        "linear_to_pose": (["map_id", "x", "y", "angle"], "直线导航到位姿（LinearNaviToPose2D；异步回报 ACP）"),
-        "move_forward": (["map_id", "distance"], "直线平移指定距离（MoveForward，朝向不变；异步回报 ACP）"),
-        "spin_turn": (["map_id", "angle"], "原地旋转指定角度（SpinTurn，rad；异步回报 ACP）"),
-        "cancel": (["task_id"], "取消导航任务"),
-        "pause": (["task_id"], "暂停导航任务"),
-        "resume": (["task_id"], "恢复暂停的任务"),
-        "nav_state": (["task_id"], "查询导航任务状态（task_id 缺省用最近一次任务）"),
-        # -- 地图数据 --
-        "get_map": (["map_id"], "获取 SLAM 2D 全量栅格地图数据；可选传 x/y 返回像素坐标换算"),
+        "rename_map": (["map_id", "map_name", "old_name", "new_name"], "重命名地图"),
+        "load_map": (["map_id", "map_name"],
+                     "切换到已保存地图并完成全局重定位。省略地图时重定位当前地图。"),
+        "delete_map": (["map_id", "map_name"], "删除已保存地图。如果它是当前工作地图，请先用 load_map 加载另一张地图。"),
+        "tag_place": (["name", "description"], "在当前地图或正在建的地图上记录机器人位置，可填写点位描述"),
+        "list_tags": (["map_id", "map_name"], "查询地图点位和已记录的位置（未指定地图时用当前工作地图）"),
+        "untag_place": (["map_id", "map_name", "name"], "删除已记录点位"),
+        "update_tag": (["name"], "用当前地图位姿更新已记录点位"),
+        "navigate_to_tag": (["map_id", "map_name", "tag_name"],
+                            "按点位名称精确匹配并规划导航（未指定地图时用当前工作地图）。系统通过 ACP 自动等待到达。"),
+        "navigate_to_pose": (["map_id", "map_name", "x", "y", "yaw"],
+                             "按地图位姿规划导航（需填写 map_id 或 map_name）。系统通过 ACP 自动等待到达。"),
+        "stop_nav": (["task_id"], "停止并取消导航"),
+        "get_pose": ([], "检查当前地图是否持续输出有效位姿，并返回最新样本"),
     }
 
     def __init__(self, nodes):
         self.nodes = nodes
         self.last_task_id = None
         self._nav_action_id = None
+        self._active_task_id = None
+        self._active_nav_map = None
+        self._map_requires_relocalization = False
+        self._global_relocalization_map = None
+        self._relocalization_cancel = None
+        self._relocalization_reason = None
+        self.waypoint_db = Path("/opt/phanthy-motus/data/a3/waypoints.sqlite3")
+        self._waypoint_lock = threading.Lock()
         # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set on
         # _nav_action_id (settle prior / arm new) must be atomic (MotionPlayPlugin 同款).
         self._nav_lock = threading.Lock()
+        self._building_new_map = False
+        if self.waypoint_db.is_file():
+            with closing(sqlite3.connect(self.waypoint_db)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='mapping_session'").fetchone():
+                    self._building_new_map = bool(db.execute(
+                        "SELECT 1 FROM mapping_session WHERE saved = 0").fetchone())
+        self.on_mapping_changed = None
 
     def get_tool(self):
         schema = action_schema(self.ACTIONS, {
-            "map_name": {"type": "string", "description": "保存时的新地图名称"},
-            "map_id": {"type": "integer", "description": "工作地图 id（需与重定位地图一致）"},
-            "map_dir": {"type": "string", "description": "地图目录（list_maps → map_dir，重定位用）"},
-            "new_name": {"type": "string", "description": "新名称（rename_map）"},
-            "target_id": {"type": "integer", "description": "目标点 id（地图点位）"},
-            "x": {"type": "number", "description": "目标/重定位位姿 x（m）"},
-            "y": {"type": "number", "description": "目标/重定位位姿 y（m）"},
-            "angle": {"type": "number", "description": "目标/重定位朝向角（rad）"},
-            "distance": {"type": "number", "description": "平移距离（m，正为前进）"},
-            "task_id": {"type": "integer", "description": "导航任务 id（0 自动分配；控制/查询动作可传空用最近任务）"},
+            "map_name": {"type": "string", "description": "开始建图时必填新地图名称，选图时与 map_id 二选一，名称区分大小写"},
+            "map_id": {"type": "integer", "description": "地图 ID，与 map_name 二选一，导航时需与重定位地图一致"},
+            "description": {"type": "string", "description": "点位描述（可选）"},
+            "old_name": {"type": "string", "description": "地图旧名称"},
+            "new_name": {"type": "string", "description": "地图新名称"},
+            "name": {"type": "string", "description": "点位名称"},
+            "tag_name": {"type": "string", "description": "导航目标点位名称（由 list_tags 查询）"},
+            "x": {"type": "number", "description": "目标位姿 x（m）"},
+            "y": {"type": "number", "description": "目标位姿 y（m）"},
+            "yaw": {"type": "number", "description": "目标朝向角（rad）"},
+            "task_id": {"type": "integer", "description": "导航任务 id（缺省用最近一次任务）"},
         })
+        schema["properties"]["action"]["description"] = "用 load_map 加载地图并定位。" + self._GLOBAL_RELOCALIZATION_HELP
+        optional = {"map_id", "map_name", "old_name", "task_id", "description"}
+        for action, (params, _) in self.ACTIONS.items():
+            schema["x-action-params"][action]["required"] = [
+                key for key in params if key not in optional or (action, key) == ("start_mapping", "map_name")]
         # 建图/导航/重定位期间底盘由 ADU 独占 —— 与 loco/auto_charging 同通道。
         schema["x-resource"] = "base"
-        # 导航动作为长时间动作：声明 ACP 完成契约（tianyi2.0/g1 同款 180 s），
-        # 由后台线程轮询 PncService/ActionGetState 判定到点后回报。
-        schema["x-completion"] = {"actions": list(self.NAV_ACTIONS),
-                                  "timeout": self.NAV_TIMEOUT_S}
-        # 建图（start_mapping）刻意不声明 x-completion：它是操作员驱动的开放
-        # 过程（走多久由人决定，stop_save/stop_discard 才是终点），与 tianyi/g1
-        # 只为 navigate 动作声明契约的处理一致。
+        # Navigation reports arrival over ACP. start_mapping has no completion: the
+        # operator decides when mapping ends (stop_mapping), as on G1 and Tianyi.
+        schema["x-completion"] = {"actions": list(self.NAV_ACTIONS), "timeout": self.NAV_TIMEOUT_S}
+        # Without this, stop_nav queues on the `base` resource behind the very
+        # navigation it is meant to cancel (same binding as tianyi2.0).
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_nav"}}
         return tool("controlled_spatial", "actuator",
                     "建图/导航/重定位一体化控制（ADU MappingService/PncService/SLAMRelocalizationService RPC；"
-                    "config 门控模块，默认关闭；导航前置：mc_mode get_up + start_relocalization 且 map_id 一致；"
-                    "task_id 传 0 自动分配，控制/查询动作可缺省复用最近任务 id；"
-                    "导航为异步：返回 action_id，轮询 ActionGetState 到点后回报 ACP 完成事件）",
+                    "导航前置：MOTION 模式、工作地图一致且 get_pose 返回 ready）",
                     schema)
 
     def start(self):
         pass
 
-    def _settle_active(self, status, detail):
-        """结算挂起的 ACP 等待线程（若有）：清 id 后立刻回报终态。
-
-        调用方必须持有 _nav_lock。返回被结算的 (action_id, task_id)
-        （None 表示无挂起），供调用方在锁外按旧 task_id 执行物理取消 ——
-        ActionCancel 只对发起中的任务有效，必须在被新任务覆盖前捕获。
-
-        只清 id 会让 Agent Core 的 barrier 挂到 180 s 超时 —— 取消也必须显式
-        POST cancelled（LocoPlugin._settle_active 同款语义）。
-        """
-        action_id, self._nav_action_id = self._nav_action_id, None
-        if action_id is not None:
-            _acp_notify(action_id, status, detail, "controlled_spatial")
-        return (action_id, self.last_task_id) if action_id is not None else None
-
-    def stop(self):
-        # 插件生命周期卸载：与框架 stop 同款 —— 有导航在跑就先物理取消并结算，
-        # 避免卸载后悬挂的 worker 再 POST 幽灵 completed（LocoPlugin.stop 先例）。
+    def stop(self, *, reason="plugin_stopped"):
         with self._nav_lock:
-            prior = self._settle_active("cancelled", {"reason": "plugin_stopped",
-                                                      "task_id": self.last_task_id or 0})
-        if prior is not None:
-            try:
-                self.nodes.rpc.navi("ActionCancel", {"task_id": prior[1] or 0})
-            except Exception:
-                pass
+            if self._global_relocalization_map is not None:
+                self._stop_global_relocalization()
+            if self._active_task_id is not None:
+                self._cancel_navigation(self._active_task_id, reason)
 
     def _task_id(self, args):
         value = args.get("task_id")
@@ -4075,33 +4325,302 @@ class ControlledSpatialPlugin:
             return self.last_task_id
         return int(value)
 
-    def _remember(self, response):
-        task_id = (response or {}).get("task_id")
-        if task_id:
-            self.last_task_id = task_id
+    def _current_map_id(self):
+        return self.nodes.rpc.current_map_id()
+
+    def _with_map_name(self, data, map_name=None):
+        name = map_name or data.get("map_name")
+        map_id = data.get("map_id")
+        if not name and map_id not in (None, "", 0, "0"):
+            try:
+                maps = self._stored_maps()
+            except (OSError, RpcError, ValueError):
+                # A display-name lookup must not turn a successful operation into a failure.
+                maps = []
+            name = next((entry.get("map_name") for entry in (maps or []) if isinstance(entry, dict)
+                         and str(entry.get("map_id")) == str(map_id) and entry.get("map_name")), None)
+        data["map_name"] = name or None
+        return data
+
+    def _map_response(self, response, *, map_id=None, map_name=None):
+        result = jsonable(response)
+        data = result.get("data")
+        if not isinstance(data, dict):
+            data = result["data"] = {}
+        if map_id is not None:
+            data.setdefault("map_id", map_id)
+        self._with_map_name(data, map_name)
+        return result
+
+    @staticmethod
+    def _number(args, name):
+        value = args.get(name)
+        _require(value is not None and not isinstance(value, bool), f"需要 {name}")
+        value = float(value)
+        _require(math.isfinite(value), f"{name} 必须是有限数值")
+        return value
+
+    @staticmethod
+    def _id(args, name, minimum=1):
+        value = args.get(name)
+        _require((type(value) is int or isinstance(value, str) and value.isdecimal())
+                 and int(value) >= minimum, f"{name} 必须是不小于 {minimum} 的整数")
+        return int(value)
+
+    @staticmethod
+    def _name(args, key):
+        value = args.get(key)
+        _require(isinstance(value, str) and bool(value.strip()), f"需要 {key}")
+        return value.strip()
+
+    def _stored_maps(self):
+        data = self.nodes.rpc.get_stored_map_names().get("data")
+        _require(data is None or isinstance(data, dict), "地图列表响应格式异常")
+        maps = (data or {}).get("map_lists")
+        _require(maps is None or isinstance(maps, list), "地图列表响应格式异常")
+        return maps or []
+
+    @staticmethod
+    def _maps_named(maps, name):
+        return [entry for entry in maps if isinstance(entry, dict)
+                and isinstance(entry.get("map_name"), str) and entry["map_name"].strip() == name]
+
+    def _map_id(self, args, *, default_current=True, maps=None):
+        value = args.get("map_id")
+        if args.get("map_name") not in (None, ""):
+            _require(value in (None, ""), "map_id 与 map_name 只能填写一个")
+            name = self._name(args, "map_name")
+            matches = self._maps_named(self._stored_maps() if maps is None else maps, name)
+            _require(bool(matches), f"找不到地图 {name!r}，请先执行 list_maps")
+            _require(len(matches) == 1, f"存在多个名为 {name!r} 的地图，请使用 map_id")
+            return self._id(matches[0], "map_id")
+
+        if value in (None, ""):
+            _require(default_current, "需要 map_id 或 map_name")
+            return self._current_map_id()
+        if default_current and (value == "0" or type(value) is int and value == 0):
+            return self._current_map_id()
+        return self._id(args, "map_id")
+
+    def _localized_pose(self, map_id, *, map_changed_hint=None):
+        _require(self._current_map_id() == map_id, map_changed_hint or "当前工作地图与目标地图不一致，请用 load_map 加载目标地图")
+        _require(not self._map_requires_relocalization,
+                 self._relocalization_reason or map_changed_hint or "地图已更改，请用 load_map 重新加载地图")
+        pose = self.nodes.wait_for_localization()
+        _require(self._current_map_id() == map_id, map_changed_hint or "读取位姿时地图已更改，请用 load_map 重新加载目标地图")
+        return pose
+
+    @staticmethod
+    def _slam_running(response):
+        # Proto3 may omit the default false value in an otherwise valid response.
+        running = response.get("isRunning", response.get("is_running"))
+        if running is None and str((response.get("header") or {}).get("code")) == "0":
+            running = False
+        _require(type(running) is bool, "SLAM 未返回有效运行状态")
+        return running
+
+    def _clear_global_relocalization(self):
+        if self._relocalization_cancel is not None:
+            self._relocalization_cancel.set()
+        self._global_relocalization_map = None
+        self._relocalization_cancel = None
+        self._relocalization_reason = None
+
+    def _stop_global_relocalization(self):
+        # Caller holds _nav_lock.
+        try:
+            response = self.nodes.rpc.stop_global_relocalization()
+        except RpcError as exc:
+            if exc.code != "6684929":
+                raise
+            response = {"state": "already_stopped"}
+            if self._global_relocalization_map is None:
+                # An idempotent stop must preserve an already confirmed pose.
+                return response
+        self._clear_global_relocalization()
+        self._map_requires_relocalization = True
+        self._relocalization_reason = "定位已停止，请用 load_map 重新加载地图"
         return jsonable(response)
 
-    def _nav_state_terminal(self, response):
-        """Probe an ActionGetState response for a terminal task state, defensively.
+    def _monitor_global_relocalization(self, map_id, cancel, tracking_was_stopped):
+        deadline = time.monotonic() + self._RELOCALIZATION_TIMEOUT_S
+        reason = "尚未确认全局重定位成功并恢复定位"
+        while not cancel.is_set() and time.monotonic() < deadline:
+            try:
+                relocalizing = self._slam_running(self.nodes.rpc.relocalization_state())
+                tracking = self._slam_running(self.nodes.rpc.localization_state())
+                tracking_was_stopped |= not tracking
+                if relocalizing:
+                    reason = "全局重定位仍在运行"
+                elif tracking_was_stopped and tracking:
+                    # Wait for distinct fresh map samples after the firmware
+                    # has finished and resumed tracking.
+                    cutoff = time.time_ns()
+                    pose = self.nodes.wait_for_localization(
+                        produced_after_ns=cutoff, min_samples=self._RELOCALIZATION_POSE_SAMPLES)
+                    with self._nav_lock:
+                        if cancel.is_set():
+                            break
+                        if self._current_map_id() != map_id:
+                            self._clear_global_relocalization()
+                            self._relocalization_reason = "重定位期间工作地图已更改，请用 load_map 重新加载目标地图"
+                            return {"state": "failed", "map_id": map_id,
+                                    "reason": self._relocalization_reason}
+                        if (not self._slam_running(self.nodes.rpc.relocalization_state())
+                                and self._slam_running(self.nodes.rpc.localization_state())
+                                and time.monotonic() < deadline):
+                            self._clear_global_relocalization()
+                            self._map_requires_relocalization = False
+                            return {"state": "ready", "map_id": map_id, "pose": pose}
+                else:
+                    reason = "尚未确认全局重定位成功并恢复定位"
+            except (OSError, RpcError, ValueError) as exc:
+                reason = str(exc)
+            with self._nav_lock:
+                if cancel.is_set():
+                    break
+                self._relocalization_reason = reason
+            cancel.wait(self._RELOCALIZATION_POLL_S)
 
-        The exact response field names could not be verified against the online
-        dev guide, so this accepts a `state`/`status`/`task_state` string (or
-        enum-ish int ≥ 3) either top-level or nested under `data`. Unrecognized
-        shapes count as still-navigating — the NAV_TIMEOUT_S is the backstop.
-        Returns the raw value, or "error"/None marker handled by the caller via
-        _NAV_ERROR_STATES.
-        """
-        if not isinstance(response, dict):
+        with self._nav_lock:
+            if cancel.is_set():
+                return {"state": "cancelled", "map_id": map_id, "reason": "全局重定位已取消"}
+            self._relocalization_reason = f"全局重定位确认超时。{reason}。请用 load_map 重新加载地图"
+            try:
+                if self._current_map_id() == map_id:
+                    self._stop_global_relocalization()
+                else:
+                    self._clear_global_relocalization()
+            except (OSError, RpcError, ValueError) as exc:
+                self._relocalization_reason += f"。取消失败：{exc}"
+            else:
+                self._relocalization_reason = f"全局重定位确认超时。{reason}。请用 load_map 重新加载地图"
+            return {"state": "failed", "map_id": map_id, "reason": self._relocalization_reason}
+
+    def _native_waypoints(self, map_id):
+        response = self.nodes.rpc.get_topo_msgs(map_id)
+        return [
+            {"name": point.get("name", ""), "point_id": int(point["point_id"]), "pose": point.get("pose"),
+             **({"description": point["description"]} if point.get("description") else {})}
+            for point in ((response.get("data") or {}).get("points") or [])
+        ]
+
+    def _list_waypoints(self, map_id, *, draft=False):
+        waypoints = [] if draft else self._native_waypoints(map_id)
+        with self._waypoint_lock:
+            if self.waypoint_db.is_file():
+                with closing(sqlite3.connect(self.waypoint_db)) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    self._init_waypoint_db(db)
+                    rows = db.execute("SELECT w.name, w.pose, i.waypoint_id, i.description FROM waypoints w "
+                                      "JOIN waypoint_ids i USING (map_id, name) "
+                                      "WHERE w.map_id = ? ORDER BY w.name", (str(map_id),)).fetchall()
+                    db.commit()
+                waypoints.extend(
+                    {"name": name, "point_id": None, "waypoint_id": waypoint_id,
+                     "source": "recorded", "pose": json.loads(pose),
+                     **({"description": description} if description else {})}
+                    for name, pose, waypoint_id, description in rows
+                )
+        return {"map_id": map_id, "waypoints": waypoints}
+
+    @staticmethod
+    def _init_waypoint_db(db):
+        db.execute("CREATE TABLE IF NOT EXISTS waypoints "
+                   "(map_id TEXT NOT NULL, name TEXT NOT NULL, pose TEXT NOT NULL, PRIMARY KEY (map_id, name))")
+        # Keep the original three-column table writable by older A3 images.
+        db.execute("CREATE TABLE IF NOT EXISTS waypoint_ids "
+                   "(map_id TEXT NOT NULL, name TEXT NOT NULL, waypoint_id TEXT NOT NULL UNIQUE, "
+                   "PRIMARY KEY (map_id, name))")
+        if "description" not in {row[1] for row in db.execute("PRAGMA table_info(waypoint_ids)")}:
+            db.execute("ALTER TABLE waypoint_ids ADD COLUMN description TEXT")
+        db.execute("INSERT OR IGNORE INTO waypoint_ids (map_id, name, waypoint_id) "
+                   "SELECT map_id, name, lower(hex(randomblob(16))) FROM waypoints "
+                   "WHERE NOT EXISTS (SELECT 1 FROM waypoint_ids WHERE "
+                   "waypoint_ids.map_id = waypoints.map_id AND waypoint_ids.name = waypoints.name)")
+
+    def _write_waypoint(self, action, name, map_id, *, description=None, mapping_pose=None):
+        if action == "tag_place" and mapping_pose is None:
+            _require(not any(point["name"] == name for point in self._native_waypoints(map_id)),
+                     f"地图 {map_id} 已有同名点位 {name!r}，请更换 name 后再执行 tag_place")
+        pose = None
+        if action in ("tag_place", "update_tag"):
+            hint = "地图已更改，请重新加载地图" if action == "tag_place" else None
+            pose = mapping_pose if mapping_pose is not None else self._localized_pose(map_id, map_changed_hint=hint)
+        self.waypoint_db.parent.mkdir(parents=True, exist_ok=True)
+        with self._waypoint_lock, closing(sqlite3.connect(self.waypoint_db)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._init_waypoint_db(db)
+            key = (str(map_id), name)
+            if action == "tag_place":
+                waypoint_id = uuid4().hex
+                insert = db.execute("INSERT INTO waypoints (map_id, name, pose) VALUES (?, ?, ?) "
+                                    "ON CONFLICT (map_id, name) DO NOTHING",
+                                    (*key, json.dumps(pose)))
+                _require(insert.rowcount == 1, f"地图 {map_id} 已有同名点位 {name!r}，请更换 name 后再执行 tag_place")
+                db.execute("INSERT INTO waypoint_ids (map_id, name, waypoint_id, description) VALUES (?, ?, ?, ?)",
+                           (*key, waypoint_id, description))
+            else:
+                row = db.execute("SELECT i.waypoint_id FROM waypoints w "
+                                 "JOIN waypoint_ids i USING (map_id, name) WHERE w.map_id = ? AND w.name = ?",
+                                 key).fetchone()
+                _require(row is not None, f"地图 {map_id} 没有已记录点位 {name!r}，请用 list_tags 核对名称；地图自带点位无法更新或删除")
+                waypoint_id, = row
+                if action == "untag_place":
+                    db.execute("DELETE FROM waypoints WHERE map_id = ? AND name = ?", key)
+                    db.execute("DELETE FROM waypoint_ids WHERE map_id = ? AND name = ?", key)
+                    return {"map_id": map_id, "name": name, "waypoint_id": waypoint_id, "deleted": True}
+                db.execute("UPDATE waypoints SET pose = ? WHERE map_id = ? AND name = ?",
+                           (json.dumps(pose), *key))
+        return {"map_id": map_id, "name": name, "waypoint_id": waypoint_id,
+                "source": "recorded", "pose": pose, **({"description": description} if description else {})}
+
+    @staticmethod
+    def _nav_state_name(value):
+        if type(value) is int:
+            return {4: "success", 5: "failed"}.get(value)
+        if not isinstance(value, str):
             return None
-        for scope in (response, response.get("data") if isinstance(response.get("data"), dict) else {}):
+        return value.strip().lower().removeprefix("pncservicestate_")
+
+    def _nav_state_terminal(self, response):
+        data = response.get("data")
+        for scope in (response, data if isinstance(data, dict) else {}):
             for key in ("state", "status", "task_state"):
                 value = scope.get(key)
-                if isinstance(value, str) and value.strip().lower() in self._NAV_TERMINAL_STATES:
-                    return value
-                # Common protobuf enum pattern: 0=IDLE 1=RUNNING 2=PAUSED 3+=done/fail.
-                if isinstance(value, int) and value >= 3:
+                if self._nav_state_name(value) in self._NAV_TERMINAL_STATES:
                     return value
         return None
+
+    def _nav_command(self, method, payload):
+        response = self.nodes.rpc.navi(method, payload)
+        data = response.get("data")
+        states = (response.get("state"), data.get("state") if isinstance(data, dict) else None)
+        allowed = {"success"}
+        allowed_codes = {1}
+        if method != "ActionCancel":
+            allowed.update(("pending", "created", "running"))
+            allowed_codes.update((200, 300, 400))
+        for state in states:
+            if isinstance(state, str) and state.lower().startswith("commonstate_"):
+                if state.lower().removeprefix("commonstate_") in allowed:
+                    continue
+                raise RpcError(f"{method} 拒绝请求: {response!r}")
+            if type(state) is int and state not in allowed_codes:
+                raise RpcError(f"{method} 拒绝请求: {response!r}")
+        return response
+
+    def _cancel_navigation(self, task_id, reason):
+        # Caller holds _nav_lock. Keep tracking the active task if cancellation fails.
+        response = self._nav_command("ActionCancel", {"task_id": task_id})
+        if self._active_task_id is not None and task_id in (0, self._active_task_id):
+            self._active_task_id = None
+            self._active_nav_map = None
+            action_id, self._nav_action_id = self._nav_action_id, None
+            if action_id is not None:
+                _acp_notify(action_id, "cancelled", {"reason": reason, "task_id": task_id},
+                            "controlled_spatial")
+        return jsonable(response)
 
     def _nav_worker(self, action_id, task_id, action):
         # Superseded guard: a newer nav action or a cancel took over — never
@@ -4111,23 +4630,27 @@ class ControlledSpatialPlugin:
         with self._nav_lock:
             if self._nav_action_id != action_id:
                 return
-        deadline = time.time() + self.NAV_TIMEOUT_S
+        deadline = time.monotonic() + self.NAV_TIMEOUT_S
         result = {"action": action, "task_id": task_id}
-        while time.time() < deadline:
+        failures = 0
+        while time.monotonic() < deadline:
             time.sleep(self._NAV_POLL_INTERVAL_S)
             with self._nav_lock:
                 if self._nav_action_id != action_id:
                     return
             try:
                 response = self.nodes.rpc.navi_state(task_id)
-            except Exception as exc:  # noqa: BLE001 — notify and keep polling
-                result["error"] = f"ActionGetState poll failed: {exc}"
-                self._finish(action_id, "error", result)
+            except Exception as exc:
+                failures += 1
+                if failures < self._NAV_POLL_FAILURES:
+                    continue
+                self._abort(action_id, task_id, dict(result, error=f"ActionGetState poll failed: {exc}"))
                 return
+            failures = 0
             terminal = self._nav_state_terminal(response)
             if terminal is None:
                 continue
-            state = terminal.strip().lower() if isinstance(terminal, str) else str(terminal)
+            state = self._nav_state_name(terminal)
             result["final_state"] = terminal
             if state in self._NAV_ERROR_STATES:
                 result["error"] = f"navigation ended in {terminal}"
@@ -4135,8 +4658,22 @@ class ControlledSpatialPlugin:
             else:
                 self._finish(action_id, "completed", result)
             return
-        result["error"] = f"navigation not finished within {self.NAV_TIMEOUT_S}s"
-        self._finish(action_id, "error", result)
+        self._abort(action_id, task_id, dict(result, error=f"navigation not finished within {self.NAV_TIMEOUT_S}s"))
+
+    def _abort(self, action_id, task_id, result):
+        """Stop the chassis before reporting failure, so an error never leaves it driving."""
+        with self._nav_lock:
+            if self._nav_action_id != action_id:
+                return
+            self._nav_action_id = None
+            try:
+                self._nav_command("ActionCancel", {"task_id": task_id})
+            except Exception as exc:
+                result["cancel_error"] = str(exc)
+            else:
+                self._active_task_id = None
+                self._active_nav_map = None
+        _acp_notify(action_id, "error", result, "controlled_spatial")
 
     def _finish(self, action_id, status, result):
         """原子终态：锁内确认仍持有该 action_id 才清 id，锁外回报。"""
@@ -4144,165 +4681,227 @@ class ControlledSpatialPlugin:
             if self._nav_action_id != action_id:
                 return  # 已被取消/顶替，终态由对方回报
             self._nav_action_id = None
+            self._active_task_id = None
+            self._active_nav_map = None
         _acp_notify(action_id, status, result, "controlled_spatial")
 
     def _nav_dispatch(self, action, method, payload):
-        """Send a long-running navigation RPC and arm the ACP completion waiter.
-
-        新导航顶替旧导航：先结算旧等待线程（立即 cancelled）并在锁内按旧
-        task_id 物理取消 —— 不取消的话机器人会同时执行两个导航任务
-        （ThreadingHTTPServer 使并发下发可达，MotionPlayPlugin 同款）。
-        结算→ActionCancel→新导航→武装在同一把锁内完成（10th PR review）：
-        并发导航不会重叠下发，也不会互相顶掉对方的 id。
-        """
         with self._nav_lock:
-            prior = self._settle_active("cancelled", {"reason": "replaced_by_new_navigation"})
-            if prior is not None and prior[1]:
-                try:
-                    self.nodes.rpc.navi("ActionCancel", {"task_id": prior[1]})
-                except Exception:
-                    pass
-            response = self._remember(self.nodes.rpc.navi(method, payload))
-            task_id = (response or {}).get("task_id") or self.last_task_id or 0
+            self._localized_pose(payload["map_id"])
+            if self._active_task_id is not None:
+                self._cancel_navigation(self._active_task_id, "replaced_by_new_navigation")
+            response = self._nav_command(method, payload)
+            data = response.get("data")
+            raw_task_id = response.get("task_id") or (data.get("task_id") if isinstance(data, dict) else None)
+            task_id = int(raw_task_id or 0)
+            self.last_task_id = self._active_task_id = task_id
+            self._active_nav_map = payload["map_id"]
             action_id = f"a3_nav_{uuid4().hex[:8]}"
             self._nav_action_id = action_id
         threading.Thread(target=self._nav_worker,
                          args=(action_id, task_id, action), daemon=True).start()
         return {"state": "navigating", "action_id": action_id,
-                "task_id": task_id, "response": response}
+                "task_id": raw_task_id or 0, "response": response}
+
+    def _dispatch_mapping(self, action, args):
+        with self._nav_lock:
+            _require(self._active_task_id is None, "导航进行中，请等待到达，或用 stop_nav 停止导航后重试")
+            self.waypoint_db.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.waypoint_db)) as db, db:
+                db.execute("CREATE TABLE IF NOT EXISTS mapping_session "
+                           "(slot INTEGER PRIMARY KEY CHECK(slot=1), name TEXT NOT NULL, saved INTEGER NOT NULL)")
+                session = db.execute("SELECT name, saved FROM mapping_session").fetchone()
+                if action == "start_mapping":
+                    name = self._name(args, "map_name")
+                    _require(not session, "请先执行 stop_mapping 完成上次建图")
+                    _require(self._global_relocalization_map is None, "地图正在定位，请等待本次定位结束后重试")
+                    _require(not self._maps_named(self._stored_maps(), name), f"已存在名为 {name!r} 的地图，请使用其他名称")
+                    db.execute("INSERT INTO mapping_session VALUES (1, ?, 0)", (name,))
+                    response = self.nodes.rpc.start_mapping()
+                    db.commit()
+                    self._building_new_map = True
+                    self._clear_global_relocalization()
+                    self._map_requires_relocalization = True
+                else:
+                    _require(session, "请先用 start_mapping 命名并开始建图")
+                    name, saved = session
+                    response = {} if saved else self.nodes.rpc.stop_mapping(name)
+                    self._building_new_map = False
+                    db.execute("UPDATE mapping_session SET saved=1")
+                    db.commit()  # Retrying tag assignment must not stop the robot twice.
+                    draft = "draft:" + name
+                    self._init_waypoint_db(db)
+                    if db.execute("SELECT 1 FROM waypoints WHERE map_id=? LIMIT 1", (draft,)).fetchone():
+                        map_id = (response.get("data") or {}).get("map_id")
+                        if map_id in (None, "", 0, "0"):
+                            matches = self._maps_named(self._stored_maps(), name)
+                            _require(len(matches) == 1, "地图已保存，暂未确认新地图 ID，请稍后再次执行 stop_mapping 归档点位")
+                            map_id = self._id(matches[0], "map_id")
+                        response = self._map_response(response, map_id=map_id, map_name=name)
+                        for table in ("waypoints", "waypoint_ids"):
+                            db.execute(f"UPDATE {table} SET map_id=? WHERE map_id=?", (str(map_id), draft))
+                    db.execute("DELETE FROM mapping_session")
+            if self.on_mapping_changed:
+                self.on_mapping_changed()
+            if action == "stop_mapping":
+                return self._map_response(response, map_name=name)
+            return jsonable(response)
+
+    def _draft_name(self):
+        with closing(sqlite3.connect(self.waypoint_db)) as db:
+            return db.execute("SELECT name FROM mapping_session WHERE saved=0").fetchone()[0]
+
+    def _mapping_pose(self):
+        live = self.nodes.rpc.get_realtime_map().get("data") or {}
+        pose = live.get("cur_pos") or {}
+        _require(isinstance(pose.get("position"), dict) and live.get("map_info"),
+                 "尚未收到建图位姿，请稍后再执行 tag_place")
+        robot = SpatialMapPlugin._decode_live_map({"map_info": live["map_info"], "cur_pos": pose})["robot"]
+        _require(robot is not None, "建图位姿无效，请稍后再执行 tag_place")
+        x, y, angle = robot
+        return {"position": {"x": x, "y": y}, "angle": angle}
+
+    def _load_map(self, args):
+        """Switch the working map if needed, then globally relocalize on it."""
+        with self._nav_lock:
+            _require(self._active_task_id is None, "导航进行中，请等待到达，或用 stop_nav 停止导航后重试")
+            _require(self._global_relocalization_map is None, "地图正在定位，请等待本次定位结束后重试")
+            map_id = self._map_id(args)
+            current = self.nodes.rpc.get_current_working_map().get("data") or {}
+            self._clear_global_relocalization()
+            self._map_requires_relocalization = True
+            try:
+                if str(current.get("map_id")) != str(map_id):
+                    self.nodes.rpc.set_current_working_map(map_id)
+                    _require(self._current_map_id() == map_id, "工作地图切换未生效，请用 current_map 确认当前地图")
+                tracking_was_stopped = not self._slam_running(self.nodes.rpc.localization_state())
+                self.nodes.rpc.start_global_relocalization(map_id)
+            except (OSError, RpcError, ValueError) as exc:
+                self._relocalization_reason = str(exc)
+                return {"state": "failed", "map_id": map_id, "reason": str(exc)}
+            self._global_relocalization_map = map_id
+            self._relocalization_reason = "正在确认全局重定位结果"
+            cancel = self._relocalization_cancel = threading.Event()
+        return self._monitor_global_relocalization(map_id, cancel, tracking_was_stopped)
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
-            # Framework stop must physically cancel the running nav task —
-            # otherwise the robot keeps driving and the ACP worker reports
-            # completion when the task finally ends on its own. With nothing
-            # armed the call stays inert (canvas lifecycle toggles must not
-            # spam ActionCancel when no task is navigating). The cancelled task
-            # id is captured under the lock: args may omit task_id, and
-            # last_task_id may already point at a newer task.
-            with self._nav_lock:
-                if self._nav_action_id is None:
-                    return {"state": "idle"}
-                prior = self._settle_active(
-                    "cancelled", {"reason": "cancelled_by_framework",
-                                  "task_id": self._task_id(args)})
-                stop_task = prior[1] if prior is not None else self._task_id(args)
-            response = jsonable(self.nodes.rpc.navi("ActionCancel", {"task_id": stop_task or 0}))
-            return {"state": "stopped", "response": response}
+            self.stop(reason="cancelled_by_framework")
+            return {"state": "idle"}
         if action == "info":
             return {"state": "ready", "last_task_id": self.last_task_id}
-        # -- 建图 / 地图管理 --
-        if action == "start_mapping":
-            return jsonable(self.nodes.rpc.start_mapping())
-        if action == "stop_save":
-            return jsonable(self.nodes.rpc.stop_mapping(args.get("map_name")))
-        if action == "stop_discard":
-            return jsonable(self.nodes.rpc.stop_mapping(None))
-        if action == "list_maps":
-            return jsonable(self.nodes.rpc.get_stored_map_names())
-        if action == "current_map":
-            return jsonable(self.nodes.rpc.get_current_working_map())
-        if action == "rename_map":
-            return jsonable(self.nodes.rpc.rename_map(int(args.get("map_id", 0)),
-                                                      args.get("old_name", ""),
-                                                      args.get("new_name", "")))
-        # -- 重定位 --
-        if action == "start_relocalization":
-            return jsonable(self.nodes.rpc.slam_start_normal_relocalization(args.get("map_dir", "")))
-        if action == "stop_relocalization":
-            reloc_pose = None
-            if args.get("x") is not None or args.get("y") is not None or args.get("angle") is not None:
-                reloc_pose = {"x": float(args.get("x", 0)), "y": float(args.get("y", 0)),
-                              "angle": float(args.get("angle", 0))}
-            return jsonable(self.nodes.rpc.slam_stop_normal_relocalization(reloc_pose))
-        # -- 导航（长时间动作：_nav_dispatch 发 RPC 后返回 action_id 并武装
-        # ACP 完成等待线程，轮询 ActionGetState 判定到点） --
-        if action == "navi_to_goal":
-            rejected = _motion_gate(self.nodes.rpc, "controlled_spatial")
-            if rejected:
-                return rejected
-            return self._nav_dispatch(action, "PlanningNaviToGoal", {
-                "task_id": 0, "map_id": int(args.get("map_id", 0)),
-                "target_id": int(args.get("target_id", 0)), "guide_line_id": 0,
-                "ackerman_mode": False})
-        if action == "navi_to_pose":
-            rejected = _motion_gate(self.nodes.rpc, "controlled_spatial")
-            if rejected:
-                return rejected
-            return self._nav_dispatch(action, "PlanningNaviToPose2D", {
-                "task_id": 0, "map_id": int(args.get("map_id", 0)),
-                "pose": {"position": {"x": float(args.get("x", 0)), "y": float(args.get("y", 0))},
-                         "angle": float(args.get("angle", 0))},
-                "ackerman_mode": False})
-        if action == "linear_to_goal":
-            rejected = _motion_gate(self.nodes.rpc, "controlled_spatial")
-            if rejected:
-                return rejected
-            return self._nav_dispatch(action, "LinearNaviToGoal", {
-                "task_id": 0, "map_id": int(args.get("map_id", 0)),
-                "target_id": int(args.get("target_id", 0))})
-        if action == "linear_to_pose":
-            rejected = _motion_gate(self.nodes.rpc, "controlled_spatial")
-            if rejected:
-                return rejected
-            return self._nav_dispatch(action, "LinearNaviToPose2D", {
-                "task_id": 0, "map_id": int(args.get("map_id", 0)),
-                "pose": {"position": {"x": float(args.get("x", 0)), "y": float(args.get("y", 0))},
-                         "angle": float(args.get("angle", 0))}})
-        if action == "move_forward":
-            rejected = _motion_gate(self.nodes.rpc, "controlled_spatial")
-            if rejected:
-                return rejected
-            return self._nav_dispatch(action, "MoveForward", {
-                "task_id": 0, "map_id": int(args.get("map_id", 0)),
-                "angle": 0, "distance": float(args.get("distance", 0))})
-        if action == "spin_turn":
-            rejected = _motion_gate(self.nodes.rpc, "controlled_spatial")
-            if rejected:
-                return rejected
-            return self._nav_dispatch(action, "SpinTurn", {
-                "task_id": 0, "map_id": int(args.get("map_id", 0)),
-                "angle": float(args.get("angle", 0))})
-        if action == "cancel":
-            # 取消任务同时结算挂起的 ACP 等待线程（立刻回报 cancelled，
-            # 不让 Agent Core 的 barrier 挂到超时）。
+        if action == "load_map":
+            return self._load_map(args)
+        if action == "delete_map":
             with self._nav_lock:
-                self._settle_active("cancelled", {"reason": "cancelled_by_request",
-                                                  "task_id": self._task_id(args)})
-            return jsonable(self.nodes.rpc.navi("ActionCancel", {"task_id": self._task_id(args)}))
-        if action == "pause":
-            return jsonable(self.nodes.rpc.navi("ActionPause", {"task_id": self._task_id(args)}))
-        if action == "resume":
+                _require(self._active_task_id is None, "导航进行中，请等待到达，或用 stop_nav 停止导航后重试")
+                _require(self._global_relocalization_map is None, "地图正在定位，请等待本次定位结束后重试")
+                map_id = self._map_id(args, default_current=False)
+                current = self.nodes.rpc.get_current_working_map().get("data") or {}
+                _require(str(current.get("map_id")) != str(map_id), "当前工作地图无法删除，请用 load_map 加载另一张地图后再执行 delete_map")
+                response = self.nodes.rpc.delete_map(map_id)
+                return self._map_response(response, map_id=map_id, map_name=args.get("map_name"))
+        if action in ("start_mapping", "stop_mapping"):
+            return self._dispatch_mapping(action, args)
+        if action == "list_maps":
+            maps = [{"map_name": entry.get("map_name"), "map_id": entry.get("map_id")}
+                    for entry in self._stored_maps() if isinstance(entry, dict)]
+            return {"map_names": [entry["map_name"] for entry in maps if entry["map_name"]],
+                    "data": {"map_lists": maps}}
+        if action == "current_map":
+            return self._map_response(self.nodes.rpc.get_current_working_map())
+        if action == "get_pose":
+            map_id = None
+            with self._nav_lock:
+                try:
+                    map_id = self._current_map_id()
+                    pose = self._localized_pose(map_id)
+                except (ValueError, RpcError) as exc:
+                    result = {"state": "unavailable", "map_id": map_id, "reason": str(exc)}
+                else:
+                    result = {"state": "ready", "map_id": map_id, "pose": pose}
+            return self._with_map_name(result)
+        if action == "list_tags":
+            with self._nav_lock:
+                name = self._draft_name() if self._building_new_map else None
+                if name and args.get("map_id") in (None, "", 0, "0") and args.get("map_name") in (None, "", name):
+                    result = self._list_waypoints("draft:" + name, draft=True)
+                    result.update(map_id=None, map_name=name)
+                else:
+                    result = self._with_map_name(self._list_waypoints(self._map_id(args)))
+            points = result["waypoints"]
+            return {"tag_names": [point["name"] for point in points],
+                    "tags": [{"tag": p["name"], **({"description": p["description"]} if p.get("description") else {})}
+                             for p in points],
+                    "map_id": result["map_id"], "map_name": result["map_name"],
+                    "native_points": [{"name": point["name"], "point_id": point["point_id"]}
+                                      for point in points if point["point_id"] is not None]}
+        if action in ("tag_place", "update_tag", "untag_place"):
+            name = self._name(args, "name")
+            with self._nav_lock:
+                description = args.get("description") if action == "tag_place" else None
+                _require(description is None or isinstance(description, str), "description 必须是文本")
+                description = description.strip() if description else None
+                if self._building_new_map and action == "tag_place":
+                    map_name = self._draft_name()
+                    result = self._write_waypoint(action, name, "draft:" + map_name,
+                                                  description=description, mapping_pose=self._mapping_pose())
+                    return dict(result, map_id=None, map_name=map_name)
+                map_id = self._current_map_id() if action in ("tag_place", "update_tag") else self._map_id(args)
+                result = self._write_waypoint(action, name, map_id, description=description)
+            return self._with_map_name(result)
+        if action == "rename_map":
+            new_name = self._name(args, "new_name")
+            with self._nav_lock:
+                maps = self._stored_maps()
+                map_id = self._map_id(args, default_current=False, maps=maps)
+                _require(all(str(entry.get("map_id")) == str(map_id)
+                             for entry in self._maps_named(maps, new_name)),
+                         f"已存在名为 {new_name!r} 的地图，请使用其他名称")
+                selected_name = args.get("map_name")
+                if selected_name not in (None, ""):
+                    name = self._name(args, "map_name")
+                    if args.get("old_name") not in (None, ""):
+                        _require(self._name(args, "old_name") == name, "old_name 与 map_name 不一致")
+                    old_name = self._maps_named(maps, name)[0]["map_name"]
+                elif args.get("old_name") not in (None, ""):
+                    old_name = self._name(args, "old_name")
+                else:
+                    old_name = next((entry.get("map_name") for entry in maps if isinstance(entry, dict)
+                                     and str(entry.get("map_id")) == str(map_id)), None)
+                    _require(bool(old_name), "查不到旧地图名，请填写 old_name")
+                response = self.nodes.rpc.rename_map(map_id, old_name, new_name)
+            return self._map_response(response, map_id=map_id, map_name=new_name)
+        if action in self.NAV_ACTIONS:
             rejected = _motion_gate(self.nodes.rpc, "controlled_spatial")
             if rejected:
                 return rejected
-            return jsonable(self.nodes.rpc.navi("ActionResume", {"task_id": self._task_id(args)}))
-        if action == "nav_state":
-            return jsonable(self.nodes.rpc.navi_state(self._task_id(args)))
-        # -- 地图数据（原 map_get 处理卡合并而来） --
-        if action == "get_map":
-            response = self.nodes.rpc.get_2d_whole_map(int(args.get("map_id", 0)))
-            data = response.get("data") or {}
-            result = jsonable(response)
-            if args.get("x") is not None or args.get("y") is not None:
-                resolution = data.get("resolution") or 0.05
-                origin = data.get("origin") or {}
-                origin_x = origin.get("x", 0) if isinstance(origin, dict) else 0
-                origin_y = origin.get("y", 0) if isinstance(origin, dict) else 0
-                # 逆变换 of the map transform (pixel → world used in
-                # spatial_map._grid_layers): world → pixel must SUBTRACT the
-                # metric origin and DIVIDE by resolution, not add/multiply.
-                # Row 0 of the occupancy grid is the highest y (grid rows grow
-                # downward), hence the y-axis inversion.
-                px = int(round((float(args.get("x", 0)) - origin_x) / resolution))
-                py = int(round((origin_y - float(args.get("y", 0))) / resolution))
-                result["pixel"] = {"x": px, "y": py,
-                                   "formula": "pixel_x = round((x - origin_x) / resolution); "
-                                              "pixel_y = round((origin_y - y) / resolution)"}
-            return result
+            return self._navigate(action, args)
+        if action == "stop_nav":
+            with self._nav_lock:
+                return self._cancel_navigation(self._task_id(args), "cancelled_by_request")
         raise ValueError(f"controlled_spatial: unknown action {action!r}")
+
+    def _navigate(self, action, args):
+        map_id = self._map_id(args, default_current=(action == "navigate_to_tag"))
+        payload = {"task_id": 0, "map_id": map_id, "ackerman_mode": False}
+        if action == "navigate_to_pose":
+            x, y, yaw = (self._number(args, key) for key in ("x", "y", "yaw"))
+            payload["pose"] = {"position": {"x": x, "y": y}, "angle": yaw}
+            return self._nav_dispatch(action, "PlanningNaviToPose2D", payload)
+        name = self._name(args, "tag_name")
+        matches = [point for point in self._list_waypoints(map_id)["waypoints"] if point["name"] == name]
+        _require(bool(matches), f"地图 {map_id} 中没有名为 {name!r} 的点位，请使用 list_tags 查询")
+        _require(len(matches) == 1,
+                 f"地图 {map_id} 中有多个名为 {name!r} 的点位，请用 navigate_to_pose 按目标坐标导航")
+        waypoint = matches[0]
+        if waypoint.get("source") == "recorded":
+            payload["pose"] = waypoint["pose"]
+            return self._nav_dispatch(action, "PlanningNaviToPose2D", payload)
+        payload.update(target_id=waypoint["point_id"], guide_line_id=0)
+        return self._nav_dispatch(action, "PlanningNaviToGoal", payload)
 
 
 class AutoChargingPlugin:
@@ -4361,68 +4960,210 @@ class AutoChargingPlugin:
 
 
 class SpatialMapPlugin:
-    """spatial_map 状态卡：SLAM 2D 栅格地图可视化流（config 门控，默认关闭）。
+    """Publish the current A3 map in sensor/mapping format."""
 
-    参照 tianyi2.0/g1 的空间状态卡（tianyi spatial_map / g1 controlled_spatial_map），
-    周期拉取 Get2DWholeMap 的占用栅格，转换成渲染器约定的 sensor/mapping 二进制
-    点云格式发布到 core 域：
-      - 可通行栅格（值 127）→ z=-0.03 的地面层，点数预算 MAP_FLOOR_POINTS；
-      - 墙壁/障碍（其余非零值）→ z=0.04 的特征层，点数预算 MAP_FEATURE_POINTS；
-      - 二维格点抽样 + 总点数上限 MAP_MAX_POINTS（渲染器硬上限 80000）。
-    A3 的颈部 Livox 仅为避障传感器、不提供带里程计位姿的点云，因此不做
-    tianyi 式 3D 点云录制卡（controlled_spatial_map），机器人位姿经
-    pose_available=false 告知渲染器。栅格字段名按防御式解析（文档在线版
-    无法核对时兼容多种形状）。
-    """
+    ACTIONS = {
+        "refresh": ([], "立即刷新当前工作地图或正在构建的地图"),
+        "clear_trajectory": ([], "清空当前地图上显示的行走轨迹"),
+        "set_3d_recording": (["enabled"], "开始或停止录制当前工作地图的三维点云"),
+        "clear_3d_cloud": ([], "清除当前工作地图已录制的三维点云"),
+    }
 
-    def __init__(self, nodes, namespace):
+    def __init__(self, nodes, namespace, controlled_spatial):
         self.nodes = nodes
+        self.controlled_spatial = controlled_spatial
         self.namespace = namespace
         self.topic = _core_topic(namespace, "spatial_map")
         cfg = nodes.config.get("plugins", {}).get("spatial_map", {})
-        self.map_id = int(cfg.get("map_id", 0))
         interval = float(cfg.get("publish_interval", MAP_PUBLISH_INTERVAL))
         self.publish_interval = max(interval, MAP_PUBLISH_INTERVAL)
         from std_msgs.msg import UInt8MultiArray
         self.pub = nodes.core.create_publisher(UInt8MultiArray, self.topic, 5)
         self._running = False
         self._thread = None
+        self._stop_polling = None
+        self._view_lock = threading.Lock()
+        self._request_id = 0
+        self._last_frame_id = 0
+        self._last_error = None
+        self._last_frame = {}
+        self.cloud_dir = Path("/opt/phanthy-motus/data/a3/clouds")
+        self._cloud_map = None
+        self._cloud_since = time.time()
+        self._recording_map = None
+        self._cloud_stamps = {}
+        self._saved_cloud = None
+        self._trajectory = ()
         # None = never published yet — time.monotonic() starts near 0 on a fresh
         # process, so a numeric sentinel would suppress the very first frame.
         self._last_publish = None
+        self._wake_polling = None
+        controlled_spatial.on_mapping_changed = self._mapping_changed
 
     def get_tool(self):
-        return tool("spatial_map", "sensor", "SLAM 2D 地图可视化流（占用栅格 → sensor/mapping 点云；"
-                                            "config 门控模块，默认关闭；建图/导航状态经 controlled_spatial 卡控制）",
+        return tool("spatial_map", "actuator", "显示当前工作地图或实时建图，以及机器人位置、行走轨迹、障碍点和点位。",
+                    action_schema(self.ACTIONS, {"enabled": {"type": "boolean", "description": "开启或关闭三维点云录制"}}),
                     topic_out=[{"topic": self.topic, "format": "sensor/mapping"}])
 
     def start(self):
         """启动后台轮询线程（dispatch 的 start/stop 同样会启停该线程）。"""
-        if self._thread is not None:
-            return
-        self._running = True
-        self._thread = threading.Thread(target=self._poll_loop, daemon=True)
-        self._thread.start()
+        with self._view_lock:
+            if self._running:
+                return
+            self._running = True
+            self._set_cloud_active(True)
+            self._stop_polling = threading.Event()
+            self._last_frame_id = self._request_id
+            self._wake_polling = threading.Event()
+            self._thread = threading.Thread(target=self._poll_loop, args=(self._stop_polling, self._wake_polling), daemon=True)
+            self._thread.start()
 
     def stop(self):
-        self._running = False
-        thread, self._thread = self._thread, None
+        with self._view_lock:
+            self._running = False
+            self._set_cloud_active(False)
+            self._recording_map = None
+            if self._stop_polling is not None:
+                self._stop_polling.set()
+                self._wake_polling.set()
+            self._last_frame_id = self._request_id
+            thread, self._thread = self._thread, None
         if thread is not None:
             thread.join(timeout=2.0)
 
-    def _poll_loop(self):
-        # Sleep first so card start (dispatch "start") returns before any RPC
-        # fires — a card being dragged onto the canvas must not issue an
-        # immediate Get2DWholeMap call.
-        while self._running:
-            time.sleep(self.publish_interval)
+    def _set_cloud_active(self, active):
+        self.nodes.map_cloud_active = active
+        if getattr(self.nodes, "_jazzy_relay", False) is True:
+            _set_relay_stream("map_cloud", active)
+
+    def _mapping_changed(self):
+        with self._view_lock:
+            self._reset_cloud(None)
+            self._trajectory = ()
+            self._last_frame_id = self._request_id
             if not self._running:
                 return
+            self._request_id += 1
+            clear_id = self._request_id
+            wake = self._wake_polling
+        try:
+            self.publish_map({}, tags=(), request_id=clear_id, source="empty")
+        finally:
+            wake.set()
+
+    def _poll_loop(self, stopped, wake):
+        # Sleep first so card start (dispatch "start") returns before any RPC
+        # fires — a card being dragged onto the canvas must not issue an
+        # immediate mapping RPC.
+        while not stopped.is_set():
+            wake.wait(self.publish_interval)
+            wake.clear()
+            if stopped.is_set():
+                break
             try:
-                response = self.nodes.rpc.get_2d_whole_map(self.map_id)
-                self.publish_map(response)
-            except Exception:
-                pass
+                self._refresh_map(stopped=stopped)
+            except (OSError, ValueError, RpcError, sqlite3.Error):
+                continue  # info exposes the last failed refresh
+
+    def _refresh_map(self, *, stopped=None, clear_trajectory=False):
+        with self._view_lock:
+            if stopped is not None and stopped.is_set():
+                return {"published": False}
+            if clear_trajectory:
+                self._last_frame_id = self._request_id
+                self._trajectory = ()
+            self._request_id += 1
+            request_id = self._request_id
+        try:
+            response, resolved_map, warning, source = self._map_frame()
+            with self._view_lock:
+                if request_id <= self._last_frame_id:
+                    return {"published": False, "map_id": resolved_map}
+            tags = []
+            if resolved_map:
+                try:
+                    tags = self._map_tags(self.controlled_spatial._list_waypoints(resolved_map)["waypoints"])
+                except (OSError, ValueError, RpcError, KeyError, TypeError, sqlite3.Error) as exc:
+                    warning = "；".join(filter(None, (warning, f"读取地图点位失败：{exc}")))
+            if resolved_map and not self.controlled_spatial._building_new_map:
+                # A saved grid can still be the robot's current working map.
+                try:
+                    pose = self.controlled_spatial._localized_pose(resolved_map)
+                except (OSError, ValueError, RpcError) as exc:
+                    if not (response.get("data") or {}).get("robot"):
+                        warning = "；".join(filter(None, (warning, str(exc))))
+                else:
+                    if not self.controlled_spatial._map_requires_relocalization:
+                        position = pose["position"]
+                        data = dict(response.get("data") or {})
+                        data.update(robot=(position["x"], position["y"], pose["angle"]),
+                                    pose_source="localization")
+                        response = {"data": data}
+            if resolved_map and resolved_map != self._live_working_map():
+                return {"published": False, "map_id": resolved_map}
+            published = self.publish_map(response, map_id=resolved_map, tags=tags,
+                                         request_id=request_id, warning=warning, source=source,
+                                         record_pose=not clear_trajectory)
+        except (OSError, ValueError, RpcError, sqlite3.Error) as exc:
+            with self._view_lock:
+                if request_id > self._last_frame_id:
+                    self._last_error = str(exc)
+            raise
+        result = {"published": published, "map_id": resolved_map, "source": source}
+        with self._view_lock:
+            if published and self._last_frame_id == request_id:
+                for key in ("occupied_grid_points", "lidar_hit_points", "cloud_sources",
+                            "live_cloud_points", "head_cloud_points", "head_recording_enabled"):
+                    result[key] = self._last_frame[key]
+        if warning:
+            result["warning"] = warning
+        return result
+
+    def _live_working_map(self):
+        # A fresh mapping session may leave the previous working map selected.
+        if self.controlled_spatial._building_new_map:
+            return None
+        try:
+            return self.nodes.rpc.current_map_id()
+        except (OSError, ValueError, RpcError):
+            return None
+
+    def _map_frame(self):
+        building = self.controlled_spatial._building_new_map
+        map_id = None if building else self._live_working_map()
+        if not building and map_id is None:
+            return {}, None, None, "empty"
+        saved = None if building else self.nodes.rpc.get_2d_whole_map(map_id)
+        try:
+            live = self.nodes.rpc.get_realtime_map().get("data") or {}
+            _require(isinstance(live, dict), "实时建图响应格式异常")
+            info = live.get("map_info") or {}
+            live_id = live.get("map_id") or info.get("map_id")
+            if info and (live.get("map_data") or (map_id and str(live_id) == str(map_id))):
+                data = self._decode_live_map(live)
+                if building:
+                    return {"data": data}, None, None, "live"
+                # A scan tagged with the current map ID can arrive without
+                # another copy of the PNG. Always keep the saved grid.
+                saved_data = (saved or {}).get("data") or {}
+                matches_map = (str(live_id) == str(map_id) if live_id
+                               else self._same_grid(saved_data, data))
+                if matches_map:
+                    merged = dict(saved_data, robot=data["robot"], obstacles=data["obstacles"])
+                    return {"data": merged}, map_id, None, "saved"
+            warning = "等待当前建图的第一帧" if building else None
+        except (OSError, ValueError, RpcError, TypeError) as exc:
+            warning = f"读取实时建图失败：{exc}"
+        return (saved or {}), map_id, warning, "empty" if building else "saved"
+
+    @classmethod
+    def _same_grid(cls, saved, live):
+        import numpy as np
+
+        grid, resolution, x, y = cls._grid_geometry(saved, np)
+        return (grid is not None and math.isclose(resolution, live["resolution"])
+                and np.allclose((x, y), live["origin"], rtol=0, atol=1e-6)
+                and np.array_equal(grid, live["grid"]))
 
     # -- 栅格 → 点云 ----------------------------------------------------------------
 
@@ -4438,7 +5179,69 @@ class SpatialMapPlugin:
         return None
 
     @staticmethod
-    def _extract_origin(data, np):
+    def _decode_sdk_grid(encoded, info, np, *, saved_map=False):
+        from PIL import Image
+
+        width, height = int(info.get("width", 0)), int(info.get("height", 0))
+        _require(width > 0 and height > 0 and width * height <= 32_000_000, "无效的地图尺寸")
+        raw = base64.b64decode(encoded, validate=True)
+        with Image.open(BytesIO(raw), formats=["PNG"]) as image:
+            _require(image.size == (width, height), "PNG 尺寸与地图元数据不一致")
+            gray = image.convert("L")
+            if "A" in image.getbands() or "transparency" in image.info:
+                alpha = np.asarray(image.convert("RGBA").getchannel("A"))
+                # Transparent pixels are outside the map, even when their RGB is nonzero.
+                return np.where(alpha == 0, 0, np.asarray(gray))
+            if saved_map and image.mode == "RGB":
+                # The ADU saved-map palette uses white for unknown space, light gray
+                # for free space, and dark gray for obstacles. Keep other palettes intact.
+                colors = {value for _, value in gray.getcolors(maxcolors=3) or ()}
+                if colors <= {166, 229, 255} and colors & {166, 229}:
+                    palette = list(range(256))
+                    palette[255], palette[229], palette[166] = 0, 127, 255
+                    gray = gray.point(palette)
+            return np.asarray(gray)
+
+    @staticmethod
+    def _sdk_grid_transform(info, origin_u, origin_v):
+        pixels_per_meter = float(info.get("resolution", 0))
+        _require(math.isfinite(pixels_per_meter) and pixels_per_meter > 0, "无效的地图分辨率")
+        resolution = 1 / pixels_per_meter
+        return resolution, -float(origin_u) * resolution, float(origin_v) * resolution
+
+    @classmethod
+    def _decode_live_map(cls, live):
+        import numpy as np
+
+        info = live["map_info"]
+        origin = (info.get("origin") or {}).get("position") or {}
+        resolution, origin_x, origin_y = cls._sdk_grid_transform(
+            info, origin.get("u", 0), origin.get("v", 0))
+        grid = cls._decode_sdk_grid(live["map_data"], info, np) if live.get("map_data") else None
+        robot = None
+        pose = live.get("cur_pos")
+        if isinstance(pose, dict):
+            position = pose.get("position") or {}
+            yaw = -float(pose.get("angle", 0))  # Pixel angle increases toward the down-facing v axis.
+            coords = (origin_x + float(position.get("u", 0)) * resolution,
+                      origin_y - float(position.get("v", 0)) * resolution, yaw)
+            if all(math.isfinite(value) for value in coords):
+                robot = coords
+
+        lidar = live.get("lidar_points") or []
+        # Hits on walls and on previously unknown cells are also observations.
+        uv = {(int(point.get("u", 0)), int(point.get("v", 0))) for point in lidar
+              if isinstance(point, dict)}
+        height, width = int(info.get("height", 0)), int(info.get("width", 0))
+        hits = sorted((u, v) for u, v in uv if 0 <= u < width and 0 <= v < height)
+        stride = max(1, math.ceil(len(hits) / MAP_LIDAR_POINTS))
+        obstacles = [(origin_x + u * resolution, origin_y - v * resolution, 0.3)
+                     for u, v in hits[::stride]]
+        return {"grid": grid, "resolution": resolution, "origin": (origin_x, origin_y),
+                "robot": robot, "obstacles": obstacles}
+
+    @staticmethod
+    def _extract_origin(data):
         origin = data.get("origin")
         if isinstance(origin, dict):
             return float(origin.get("x", 0) or 0), float(origin.get("y", 0) or 0)
@@ -4447,29 +5250,42 @@ class SpatialMapPlugin:
         return 0.0, 0.0
 
     @classmethod
+    def _grid_geometry(cls, data, np):
+        grid = data.get("grid")
+        if not isinstance(grid, np.ndarray):
+            grid = cls._extract_grid(data)
+        if grid is None and isinstance(data.get("map_data"), str) and data["map_data"]:
+            grid = cls._decode_sdk_grid(data["map_data"], data, np, saved_map=True)
+            resolution, origin_x, origin_y = cls._sdk_grid_transform(
+                data, data.get("origin_x", 0), data.get("origin_y", 0))
+        else:
+            resolution = float(data.get("resolution") or 0.05)
+            origin_x, origin_y = cls._extract_origin(data)
+        return grid, resolution, origin_x, origin_y
+
+    @classmethod
     def _grid_layers(cls, data, np):
-        """Occupancy grid → (floor_points, feature_points) float32 arrays.
+        """Return floor and feature point arrays with resolution in meters per pixel.
 
         Floor cells (127) become the z=-0.03 traversable layer; every other
-        nonzero cell becomes the z=0.04 obstacle layer. Both layers are lattice
-        -sampled to their own budgets (tianyi `_load_stcm_grid` pattern).
+        nonzero cell becomes the z=0.25 obstacle overlay. Each layer is
+        sampled from its own cells to preserve thin structures.
         """
-        grid = cls._extract_grid(data)
+        grid, resolution, origin_x, origin_y = cls._grid_geometry(data, np)
         if grid is None:
-            return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.float32)
-        rows = np.asarray(grid, dtype=np.uint8) if grid else np.zeros((0, 0), dtype=np.uint8)
+            return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.float32), resolution
+        rows = np.asarray(grid, dtype=np.uint8)
         if rows.ndim != 2 or not rows.size:
-            return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.float32)
-        resolution = float(data.get("resolution") or 0.05)
-        origin_x, origin_y = cls._extract_origin(data, np)
+            return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.float32), resolution
 
         def layer(mask, z, limit):
             row_idx, col_idx = np.nonzero(mask)
             if not len(row_idx):
                 return np.zeros((0, 3), dtype=np.float32)
-            stride = max(1, int(math.ceil(math.sqrt(len(row_idx) / max(limit, 1)))))
-            keep = (row_idx % stride == 0) & (col_idx % stride == 0)
-            row_idx, col_idx = row_idx[keep], col_idx[keep]
+            # Sample occupied cells directly so thin off-lattice walls survive.
+            if len(row_idx) > limit:
+                take = np.linspace(0, len(row_idx) - 1, limit, dtype=np.intp)
+                row_idx, col_idx = row_idx[take], col_idx[take]
             # Grid rows grow downward (row 0 = highest y): world_x = origin_x +
             # (col + 0.5) * resolution, world_y = origin_y - (row + 0.5) *
             # resolution. get_map's world→pixel branch is the exact inverse.
@@ -4479,54 +5295,225 @@ class SpatialMapPlugin:
             return np.column_stack((xs, ys, zs)).astype(np.float32)
 
         floor = layer(rows == 127, -0.03, MAP_FLOOR_POINTS)
-        feature = layer((rows != 0) & (rows != 127), 0.04, MAP_FEATURE_POINTS)
-        return floor, feature
+        feature = layer((rows != 0) & (rows != 127), 0.25, MAP_FEATURE_POINTS)
+        return floor, feature, resolution
 
-    def _encode_payload(self, data):
+    @staticmethod
+    def _map_tags(waypoints):
+        tags = []
+        for point in waypoints:
+            pose = point["pose"] or {}
+            try:
+                position = pose["position"]
+                x, y = float(position["x"]), float(position["y"])
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if not math.isfinite(x) or not math.isfinite(y):
+                continue
+            try:
+                yaw = float(pose.get("angle"))
+            except (TypeError, ValueError, OverflowError):
+                yaw = None
+            if yaw is not None and not math.isfinite(yaw):
+                yaw = None
+            tag = {"name": point["name"], "point_id": point["point_id"], "x": x, "y": y, "yaw": yaw}
+            if point.get("waypoint_id") is not None:
+                tag["waypoint_id"] = point["waypoint_id"]
+            tags.append(tag)
+        return tags
+
+    @staticmethod
+    def _tag_points(tags, np):
+        # The canvas already renders XYZ points. Use a short pillar for each
+        # waypoint and draw its heading at ground level if the SDK provides it.
+        points = []
+        heights = np.linspace(0.06, 0.55, 12)
+        rim = [(0.08 * math.cos(angle), 0.08 * math.sin(angle))
+               for angle in np.linspace(0, math.tau, 12, endpoint=False)]
+        for tag in tags:
+            x, y, yaw = tag["x"], tag["y"], tag["yaw"]
+            marker = [(x + dx, y + dy, z) for z in heights for dx, dy in rim]
+            if yaw is not None:
+                dx, dy = math.cos(yaw), math.sin(yaw)
+                for distance in np.linspace(0, 0.35, 15):
+                    marker.append((x + distance * dx, y + distance * dy, 0.12))
+                for side in (-1, 1):
+                    for distance in np.linspace(0, 0.12, 6):
+                        marker.append((x + (0.35 - distance) * dx - side * distance * dy,
+                                       y + (0.35 - distance) * dy + side * distance * dx, 0.12))
+            if len(points) + len(marker) > MAP_TAG_POINTS:
+                break
+            points.extend(marker)
+        return np.asarray(points, dtype=np.float32).reshape(-1, 3)
+
+    def _reset_cloud(self, map_id):
+        self._cloud_map = map_id
+        self._cloud_since = time.time()
+        self._recording_map = None
+        self._saved_cloud = None
+        self._cloud_stamps.clear()
+
+    def _cloud_layers(self, map_id, source):
+        """Called under the publication lock. SQLite commits each accepted scan."""
         import numpy as np
-        floor, feature = self._grid_layers(data, np)
-        parts = [part for part in (floor, feature) if len(part)]
-        if sum(len(part) for part in parts) > MAP_MAX_POINTS:
-            # keep the per-layer budgets intact by trimming the feature layer first
-            budget = max(0, MAP_MAX_POINTS - len(floor))
-            feature = feature[:budget]
-            parts = [part for part in (floor, feature) if len(part)]
-        points = np.vstack(parts) if parts else np.zeros((0, 3), dtype=np.float32)
+
+        if map_id != self._cloud_map:
+            self._reset_cloud(map_id)
+        empty = np.empty((0, 3), dtype="<f4")
+        if source == "empty":
+            return empty, empty, []
+        with self.nodes.lock:
+            samples = dict(self.nodes.map_cloud_samples)
+        now = time.time()
+        fresh = {k: (stamp, pts) for k, (stamp, pts) in samples.items()
+                 if self._cloud_since < stamp and 0 <= now - stamp < 1.5 and len(pts)}
+        scans = [pts for _, pts in fresh.values()]
+        live = np.vstack(scans) if scans else empty
+        if not map_id:
+            return live, empty, sorted(fresh)
+        path = self.cloud_dir / f"{int(map_id)}.sqlite3"
+        recording = self._recording_map == map_id and not self.controlled_spatial._map_requires_relocalization
+        changed = {k: pts for k, (stamp, pts) in fresh.items()
+                   if recording and stamp > self._cloud_stamps.get(k, 0) and len(pts)}
+        if changed or (self._saved_cloud is None and path.is_file()):
+            self.cloud_dir.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("CREATE TABLE IF NOT EXISTS voxels (x INTEGER, y INTEGER, z INTEGER, UNIQUE(x,y,z))")
+                if changed:
+                    cells = np.unique(np.rint(np.vstack(list(changed.values())) / 0.05).astype("int64"), axis=0)
+                    db.executemany("INSERT OR IGNORE INTO voxels VALUES (?,?,?)", cells.tolist())
+                    db.execute("DELETE FROM voxels WHERE rowid IN "
+                               "(SELECT rowid FROM voxels ORDER BY rowid DESC LIMIT -1 OFFSET 60000)")
+                rows = db.execute("SELECT x,y,z FROM voxels ORDER BY rowid").fetchall()
+            self._saved_cloud = np.asarray(rows, dtype="<f4").reshape(-1, 3) * 0.05
+            self._cloud_stamps.update((k, fresh[k][0]) for k in changed)
+        if self._saved_cloud is None:
+            self._saved_cloud = empty
+        return live, self._saved_cloud, sorted(fresh)
+
+    def _cloud_action(self, action, args):
+        _require("map_id" not in args and "map_name" not in args, "点云操作仅使用当前工作地图")
+        if action == "set_3d_recording":
+            enabled = args.get("enabled")
+            _require(type(enabled) is bool, "enabled 必须为 true 或 false")
+            if not enabled:
+                with self._view_lock:
+                    self._recording_map = None
+                return {"recording": False}
+        # Serialize map-changing controlled_spatial commands with destructive
+        # actions; the selected map comes exclusively from the robot.
+        with self.controlled_spatial._nav_lock:
+            map_id = self._live_working_map()
+            _require(map_id is not None, "请先用 controlled_spatial 的 load_map 加载工作地图")
+            with self._view_lock:
+                if map_id != self._cloud_map:
+                    self._reset_cloud(map_id)
+                if action == "clear_3d_cloud":
+                    _require(self._recording_map != map_id, "请先用 set_3d_recording 关闭录制")
+                    (self.cloud_dir / f"{map_id}.sqlite3").unlink(missing_ok=True)
+                    self._saved_cloud = None
+                else:
+                    _require(not self.controlled_spatial._map_requires_relocalization,
+                             "请先用 controlled_spatial 的 load_map 重新加载地图")
+                    self._recording_map = map_id
+                    self._cloud_since = time.time()
+                self._last_frame_id = self._request_id
+        if action == "set_3d_recording":
+            self.start()
+            return {"recording": True, "map_id": map_id}
+        return {"cleared_map_id": map_id, **self._refresh_map()}
+
+    def _encode_payload(self, data, map_id, tags, source, layers, trajectory, clouds):
+        import numpy as np
+        floor, feature, resolution, markers = layers
+        obstacles = np.asarray(data.get("obstacles", []), dtype=np.float32).reshape(-1, 3)
+        floor = floor[:MAP_FLOOR_POINTS]
+        feature = feature[:MAP_FEATURE_POINTS]
+        trail = np.asarray(trajectory, dtype=np.float32).reshape(-1, 3)
+        markers = markers[:MAP_MAX_POINTS - len(floor) - len(feature) - len(obstacles) - len(trail)]
+        live, saved, sensors = clouds
+        # Reserve space for real XYZ measurements even on a dense base grid.
+        room = MAP_MAX_POINTS - len(feature) - len(markers) - len(trail) - len(obstacles)
+
+        def sample(values, limit):
+            if len(values) <= limit:
+                return values
+            return values[np.linspace(0, len(values) - 1, limit, dtype=np.intp)]
+
+        floor = sample(floor, max(room // 3, room - len(live) - len(saved)))
+        room -= len(floor)
+        live = sample(live, min(room, 10000))
+        saved_view = sample(saved, room - len(live))
+        points = np.vstack((floor, feature, markers, trail, obstacles, live, saved_view)).astype("<f4", copy=False)
+        robot = data.get("robot")
+        x, y, yaw = robot if robot is not None else (0.0, 0.0, 0.0)
+        stats = {"source": source, "grid_points": len(floor) + len(feature),
+                 "dynamic_obstacle_points": len(obstacles), "trajectory_points": len(trail),
+                 "pose_source": data.get("pose_source", "cur_pos" if robot is not None else None)}
+        stats.update(head_cloud_points=len(saved), head_recording_enabled=self._recording_map is not None,
+                     live_cloud_points=len(live), cloud_sources=sensors,
+                     occupied_grid_points=len(feature), lidar_hit_points=len(obstacles))
+        stats["robot"] = {"x": x, "y": y, "yaw": yaw, "pose_available": robot is not None}
         meta = {
             "version": 3,
-            "active_map": data.get("map_id", self.map_id) if isinstance(data, dict) else self.map_id,
-            "robot": {"x": 0.0, "y": 0.0, "yaw": 0.0, "pose_available": False},
+            "active_map": map_id,
             "maps": [],
-            "tags": [],
+            "tags": tags,
             "boundary": None,
             "artifacts": {"walls": [], "tracks": [], "areas": {}},
-            "trajectory_points": 0,
-            "laser_points": 0,
-            "grid_points": int(len(points)),
+            "laser_points": len(obstacles),
+            **stats,
             "floor_points": int(len(floor)),
             "feature_points": int(len(feature)),
-            "resolution": float(data.get("resolution") or 0.05) if isinstance(data, dict) else 0.05,
-            "head_cloud_points": 0,
-            "head_recording_enabled": False,
+            "resolution": resolution,
         }
         raw_meta = json.dumps(meta, ensure_ascii=False).encode()
-        payload = struct.pack("<fffBI", 0.0, 0.0, 0.0, 7, len(points)) + points.tobytes()
+        # The canvas rotates the cone by the negative of the header angle on
+        # its Y axis, so its header uses clockwise angles. Metadata uses map yaw.
+        flags = 7 | (0x08 if source == "empty" else 0)  # Explicitly clear the canvas robot on empty frames.
+        payload = struct.pack("<fffBI", x, y, -yaw, flags, len(points)) + points.tobytes()
         payload += struct.pack("<I", len(raw_meta)) + raw_meta
-        return payload
+        return payload, stats
 
-    def publish_map(self, response):
-        """Encode + publish one sensor/mapping frame from a Get2DWholeMap response."""
+    def publish_map(self, response, *, map_id=None, tags=(), request_id=None, warning=None, source="saved",
+                    record_pose=True):
+        """Encode and publish a live or saved sensor/mapping frame."""
         data = (response or {}).get("data") or {}
         if not isinstance(data, dict):
             data = {}
-        now = time.monotonic()
-        if self._last_publish is not None and now - self._last_publish < MAP_PUBLISH_INTERVAL:
-            return False
-        self._last_publish = now
+        if map_id is None and request_id is None:
+            map_id = data.get("map_id")
+        import numpy as np
         from std_msgs.msg import UInt8MultiArray
-        out = UInt8MultiArray()
-        out.data = array("B", self._encode_payload(data))
-        self.pub.publish(out)
+
+        layers = (*self._grid_layers(data, np), self._tag_points(tags, np))
+        with self._view_lock:
+            if request_id is not None and request_id <= self._last_frame_id:
+                return False
+            now = time.monotonic()
+            if (request_id is None and self._last_publish is not None
+                    and now - self._last_publish < MAP_PUBLISH_INTERVAL):
+                return False
+            trajectory = self._trajectory
+            if source == "empty" or map_id != self._last_frame.get("map_id"):
+                trajectory = ()
+            pose = data.get("robot")
+            if record_pose and source != "empty" and pose is not None:
+                x, y, _ = pose
+                if math.isfinite(x) and math.isfinite(y) and (
+                        not trajectory or math.dist((x, y), trajectory[-1][:2]) > 0.025):
+                    trajectory = (*trajectory, (x, y, 0.16))[-MAP_TRAJECTORY_POINTS:]
+            clouds = self._cloud_layers(map_id, source)
+            payload, stats = self._encode_payload(data, map_id, tags, source, layers, trajectory, clouds)
+            out = UInt8MultiArray()
+            out.data = array("B", payload)
+            self.pub.publish(out)
+            self._trajectory = trajectory
+            self._last_publish = now
+            self._last_frame = {**stats, "map_id": map_id}
+            if request_id is not None:
+                self._last_frame_id = request_id
+                self._last_error = warning
         return True
 
     def dispatch(self, action, args):
@@ -4534,22 +5521,23 @@ class SpatialMapPlugin:
         # dragging the card off stops the periodic Get2DWholeMap pulls, dragging
         # it back on restarts them.
         if action == "start":
-            if not self._running:
-                self.start()
-            return {"state": "running" if self._running else "idle"}
+            self.start()
+            return {"state": "ready"}
         if action == "stop":
-            if self._running:
-                self.stop()
-            return {"state": "running" if self._running else "idle"}
+            self.stop()
+            return {"state": "idle"}
         if action == "info":
             # Agent Core 用 info 推断可订阅主题：与静态 topic_out 声明一致。
-            return {"state": "running" if self._running else "idle",
-                    "topic_out": [{"topic": self.topic, "format": "sensor/mapping"}],
-                    "topic": self.topic, "map_id": self.map_id}
-        if action == "refresh":
-            response = self.nodes.rpc.get_2d_whole_map(int(args.get("map_id", self.map_id)))
-            published = self.publish_map(response)
-            return {"state": "running", "topic": self.topic, "published": published}
+            with self._view_lock:
+                return {"state": "ready" if self._running else "idle",
+                        "topic_out": [{"topic": self.topic, "format": "sensor/mapping"}],
+                        "topic": self.topic, "map_id": None, "last_error": self._last_error,
+                        **self._last_frame, "head_recording_enabled": self._recording_map is not None}
+        if action in ("set_3d_recording", "clear_3d_cloud"):
+            return self._cloud_action(action, args)
+        if action in ("refresh", "clear_trajectory"):
+            result = self._refresh_map(clear_trajectory=action == "clear_trajectory")
+            return {"state": "ready" if self._running else "idle", "topic": self.topic, **result}
         raise ValueError(f"spatial_map: unknown action {action!r}")
 
 
@@ -4658,7 +5646,8 @@ def build_plugins(config, namespace, ros2):
     if enabled("controlled_spatial"):
         plugins["controlled_spatial"] = ControlledSpatialPlugin(nodes)
     if enabled("spatial_map"):
-        plugins["spatial_map"] = SpatialMapPlugin(nodes, namespace)
+        controlled_spatial = plugins.get("controlled_spatial") or ControlledSpatialPlugin(nodes)
+        plugins["spatial_map"] = SpatialMapPlugin(nodes, namespace, controlled_spatial)
     if enabled("auto_charging"):
         plugins["auto_charging"] = AutoChargingPlugin(nodes)
     return plugins
