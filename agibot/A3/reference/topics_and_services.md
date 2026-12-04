@@ -49,14 +49,12 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 | ResourceService@HDU:51049 | GetResourceList | `list` actions on `motion_play` (motion) / `face_play` (emoticon) / `audio` (audio) / `skill_play` (skill, `list_offring_work` for offring_work) + `controlled_spatial` (`list_maps`, map class) | resource_list card dissolved into the play cards |
 | MappingService@ADU:50807 | StartMapping / StopMapping | `controlled_spatial` (`start_mapping`/`stop_mapping`) | StopMapping with `map_name` = SAVING_MAP |
 | MappingService@ADU:50807 | Get2DWholeMap | `spatial_map` | resolution/origin/occupancy grid; `spatial_map` republishes it as a `sensor/mapping` point cloud |
-| MappingService@ADU:50807 | GetRealtimeMapData | `spatial_map`, `controlled_spatial.get_realtime_map` | current mapping grid, robot pose and lidar hits |
+| MappingService@ADU:50807 | GetRealtimeMapData | `spatial_map`, `controlled_spatial` (`tag_place` during mapping) | current mapping grid, robot pose and lidar hits |
 | MappingService@ADU:50807 | GetStoredMapNames / GetCurrentWorkingMap / RenameMap | `controlled_spatial` (`list_maps`/`current_map`/`rename_map`) | |
 | LocalizationService@ADU:50807 | GetTopoMsgs | `controlled_spatial` (`list_tags`, `navigate_to_tag`, `tag_place`) | List native waypoints and resolve their names to IDs. `tag_place` checks native names before saving a driver waypoint. |
 | PncService@ADU:53176 | ActionNaviToPose / ActionNaviToPoint / … | `controlled_spatial` (`navigate_to_pose`/`navigate_to_tag`) | `task_id=0` auto-assigns; driver remembers the assigned id |
 | PncService@ADU:53176 | ActionGetState | `controlled_spatial` navigation completion polling | |
 | PncService@ADU:53176 | ActionCancelTask / ActionEmergencyStop / … | `controlled_spatial` (`stop_nav`) | |
-| SLAMRelocalizationService@ADU:50583 | SLAMStartNormalRelocalization | `controlled_spatial` (`start_relocalization`) | required before navigation |
-| SLAMRelocalizationService@ADU:50583 | SLAMStopNormalRelocalization | `controlled_spatial` (`stop_relocalization`) | optional `reloc_pose` |
 | SkillPilotService@ADU:50583 | AutoCharging | `auto_charging` | command START/STOP/RESET; trigger AGENT=1 |
 | SkillPilotService@ADU:50583 | SkillPackage | `skill_play` | Start/Pause/Continue/Stop by `session_id`; `state` reads the mirrored skill_status stream |
 
@@ -151,10 +149,10 @@ readiness criteria. If it cannot confirm readiness within 45 seconds, it
 attempts to cancel the task and keeps waypoint recording and navigation gated.
 The same call returns `state: failed` and `reason` when readiness cannot be
 confirmed. Global relocalization requires no manual stop in the canvas.
-Previous action names and diagnostic actions remain available to direct callers for compatibility.
+Action names and parameters match `controlled_spatial` on Unitree G1 and Tianyi 2.0.
 
 Call `controlled_spatial` with
-`{"action":"tag_place","waypoint_name":"Entrance"}` to save the next fresh map-frame
+`{"action":"tag_place","name":"Entrance"}` to save the next fresh map-frame
 sample from `/slam/localization/odometry`. The driver reads the current map before
 capturing and again before saving. A duplicate name on the same map is rejected.
 On deployed A3 systems the host Jazzy relay subscribes to the localization topic
@@ -200,7 +198,7 @@ Live mapping can also supply the pixel pose (`cur_pos`). Use `controlled_spatial
 selected map, followed by the map and the IDs of native points. Use
 `update_tag` or `untag_place` to maintain recorded points by name. They
 persist in `/opt/phanthy-motus/data/a3/waypoints.sqlite3` on the mounted host data
-directory. Use `navigate_to_tag` with `waypoint_name` for a native or recorded point.
+directory. Use `navigate_to_tag` with `tag_name` for a native or recorded point.
 `navigate_to_tag` uses pose navigation for recorded points and the vendor
 point ID for native points. Navigation requires current map localization
 and reports device task completion or failure through ACP.

@@ -37,6 +37,16 @@ for path in (str(REPO_ROOT), str(DEVICE_DIR)):
         sys.path.insert(0, path)
 
 
+
+def waypoints(spatial, args):
+    """Full waypoint records (with poses); list_tags deliberately returns names only."""
+    return spatial._with_map_name(spatial._list_waypoints(spatial._map_id(args)))
+
+
+def stop_relocalization(spatial):
+    with spatial._nav_lock:
+        return spatial._stop_global_relocalization()
+
 class FakeMsg:
     """Generic auto-vivifying stand-in for any ROS message. Attribute access on a field
     that hasn't been set yet returns (and caches) a fresh FakeMsg, so chained field
@@ -2085,19 +2095,16 @@ class RpcDispatchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "start_mapping"):
             spatial.dispatch("stop_mapping", {})
         self.assertEqual(len(self.transport.calls_to("MappingService", "StopMapping")), 1)
-        spatial.dispatch("stop_discard", {"map_name": "unused"})
-        self.assertEqual(self.transport.calls_to("MappingService", "StopMapping")[-1][1],
-                         {"command": "MappingCommand_STOP_MAPPING"})
 
     def test_mapping_tag_uses_live_pose_and_follows_saved_map(self):
         spatial = self._localized_spatial(3)
         spatial.dispatch("start_mapping", {"map_name": "新馆"})
         with self.assertRaisesRegex(ValueError, "建图位姿"):
-            spatial.dispatch("tag_place", {"waypoint_name": "入口"})
+            spatial.dispatch("tag_place", {"name": "入口"})
         self.transport.responses["MappingService/GetRealtimeMapData"] = {"data": {
             "map_info": {"resolution": 10, "origin": {"position": {"u": 1, "v": 2}}},
             "cur_pos": {"position": {"u": 6, "v": 4}, "angle": 0.5}}}
-        tag = spatial.dispatch("tag_place", {"waypoint_name": "入口", "description": "前台"})
+        tag = spatial.dispatch("tag_place", {"name": "入口", "description": "前台"})
         self.assertAlmostEqual(tag["pose"]["position"]["x"], .5)
         self.assertAlmostEqual(tag["pose"]["position"]["y"], -.2)
         self.assertAlmostEqual(tag["pose"]["angle"], -.5)
@@ -2110,14 +2117,14 @@ class RpcDispatchTests(unittest.TestCase):
         saved = spatial.dispatch("stop_mapping", {})
         self.assertEqual(saved["data"]["map_id"], 4)
         self.assertEqual(len(self.transport.calls_to("MappingService", "StopMapping")), 1)
-        point, = spatial.dispatch("list_waypoints", {"map_id": 4})["waypoints"]
+        point, = waypoints(spatial, {"map_id": 4})["waypoints"]
         self.assertEqual((point["waypoint_id"], point["pose"], point["description"]),
                          (tag["waypoint_id"], tag["pose"], "前台"))
 
     def test_controlled_spatial_mapping_actions_do_not_interrupt_navigation(self):
         spatial = find_plugin(self.plugins, "controlled_spatial")
         spatial._active_task_id = 7
-        for action in ("start_mapping", "stop_save", "stop_discard"):
+        for action in ("start_mapping", "stop_mapping"):
             with self.subTest(action=action), self.assertRaisesRegex(ValueError, "stop_nav"):
                 spatial.dispatch(action, {"map_name": "lobby"})
         self.assertEqual(self.transport.calls_to("MappingService", "StartMapping"), [])
@@ -2160,7 +2167,7 @@ class RpcDispatchTests(unittest.TestCase):
         ]}}
         with tempfile.TemporaryDirectory() as folder:
             spatial.waypoint_db = Path(folder) / "waypoints.sqlite3"
-            spatial.dispatch("tag_place", {"waypoint_name": "自录入口", "description": "接待处"})
+            spatial.dispatch("tag_place", {"name": "自录入口", "description": "接待处"})
             result = spatial.dispatch("list_tags", {})
         self.assertEqual(next(iter(result)), "tag_names")
         self.assertEqual(result, {"tag_names": ["原生入口", "自录入口"], "map_id": 3,
@@ -2178,7 +2185,7 @@ class RpcDispatchTests(unittest.TestCase):
         self.transport.responses["LocalizationService/GetTopoMsgs"] = {"data": {"points": [
             {"point_id": "1", "name": "展厅入口", "pose": pose, "pixel_pose": {"angle": 0}},
         ]}}
-        result = bundle.dispatch("controlled_spatial", {"action": "list_waypoints"})
+        result = waypoints(find_plugin(self.plugins, "controlled_spatial"), {})
         self.assertEqual(result, {"map_id": 1764059676131, "map_name": "展厅地图", "waypoints": [
             {"point_id": 1, "name": "展厅入口", "pose": pose},
         ]})
@@ -2190,12 +2197,12 @@ class RpcDispatchTests(unittest.TestCase):
     def test_controlled_spatial_lists_empty_map_and_reports_missing_current_map(self):
         spatial = find_plugin(self.plugins, "controlled_spatial")
         self.transport.responses["LocalizationService/GetTopoMsgs"] = {"data": {"paths": [], "regions": []}}
-        self.assertEqual(spatial.dispatch("list_waypoints", {"map_id": 3}),
+        self.assertEqual(waypoints(spatial, {"map_id": 3}),
                          {"map_id": 3, "map_name": None, "waypoints": []})
         self.assertEqual(self.transport.calls_to("MappingService", "GetCurrentWorkingMap"), [])
 
         with self.assertRaisesRegex(ValueError, "没有当前工作地图"):
-            spatial.dispatch("list_waypoints", {})
+            waypoints(spatial, {})
         self.assertEqual(len(self.transport.calls_to("LocalizationService", "GetTopoMsgs")), 1)
 
     def test_controlled_spatial_navigates_to_exact_waypoint_name_with_acp_completion(self):
@@ -2210,7 +2217,7 @@ class RpcDispatchTests(unittest.TestCase):
         finished = threading.Event()
         with patch.object(device, "_acp_notify", side_effect=lambda *_: finished.set()) as notify:
             result = DriverBundle(self.plugins).dispatch(
-                "controlled_spatial", {"action": "navigate_to_tag", "waypoint_name": "展厅入口"})
+                "controlled_spatial", {"action": "navigate_to_tag", "tag_name": "展厅入口"})
             self.assertTrue(finished.wait(timeout=2))
 
         (_, body), = self.transport.calls_to("PncService", "PlanningNaviToGoal")
@@ -2229,7 +2236,7 @@ class RpcDispatchTests(unittest.TestCase):
 
         with patch.object(spatial, "_nav_worker"):
             with self.assertRaisesRegex(ValueError, "load_map"):
-                spatial.dispatch("navi_to_waypoint", {"map_id": 3, "waypoint_name": "展厅入口"})
+                spatial.dispatch("navigate_to_tag", {"map_id": 3, "tag_name": "展厅入口"})
         self.assertEqual(self.transport.calls_to("PncService", "PlanningNaviToGoal"), [])
 
     def test_controlled_spatial_rejects_missing_and_ambiguous_waypoint_names(self):
@@ -2237,9 +2244,9 @@ class RpcDispatchTests(unittest.TestCase):
         self.transport.responses["LocalizationService/GetTopoMsgs"] = {"data": {"points": [
             {"point_id": 1, "name": "展厅入口"}, {"point_id": 2, "name": "展厅入口"},
         ]}}
-        for name, error in [("  ", "需要 waypoint_name"), ("展厅", "没有名为"), ("展厅入口", "有多个名为")]:
+        for name, error in [("  ", "需要 tag_name"), ("展厅", "没有名为"), ("展厅入口", "有多个名为")]:
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, error):
-                spatial.dispatch("navi_to_waypoint", {"map_id": 3, "waypoint_name": name})
+                spatial.dispatch("navigate_to_tag", {"map_id": 3, "tag_name": name})
         self.assertEqual(self.transport.calls_to("PncService", "PlanningNaviToGoal"), [])
 
     def test_controlled_spatial_rejects_removed_navi_to_goal(self):
@@ -2256,36 +2263,36 @@ class RpcDispatchTests(unittest.TestCase):
             spatial.waypoint_db = Path(folder) / "waypoints.sqlite3"
             bundle = DriverBundle(self.plugins)
             with patch.object(self.nodes, "wait_for_localization", return_value=pose):
-                saved = bundle.dispatch("controlled_spatial", {"action": "tag_place", "waypoint_name": "展厅入口"})
+                saved = bundle.dispatch("controlled_spatial", {"action": "tag_place", "name": "展厅入口"})
                 with self.assertRaisesRegex(ValueError, "已有同名点位"):
-                    bundle.dispatch("controlled_spatial", {"action": "tag_place", "waypoint_name": "展厅入口"})
+                    bundle.dispatch("controlled_spatial", {"action": "tag_place", "name": "展厅入口"})
             waypoint_id = saved.pop("waypoint_id")
             self.assertEqual(saved, {"map_id": 3, "map_name": None, "name": "展厅入口",
                                      "source": "recorded", "pose": pose})
 
             reloaded = device.ControlledSpatialPlugin(self.nodes)
             reloaded.waypoint_db = spatial.waypoint_db
-            self.assertEqual(reloaded.dispatch("list_waypoints", {"map_id": 4})["waypoints"], [])
-            self.assertEqual(reloaded.dispatch("list_waypoints", {})["waypoints"], [
+            self.assertEqual(waypoints(reloaded, {"map_id": 4})["waypoints"], [])
+            self.assertEqual(waypoints(reloaded, {})["waypoints"], [
                 {"point_id": None, "waypoint_id": waypoint_id, "name": "展厅入口",
                  "source": "recorded", "pose": pose},
             ])
-            args = {"map_id": 3, "waypoint_name": "展厅入口"}
+            args = {"map_id": 3, "tag_name": "展厅入口"}
             self.transport.responses["MappingService/GetCurrentWorkingMap"] = {"data": {"map_id": "4"}}
             with self.assertRaisesRegex(ValueError, "load_map"):
-                reloaded.dispatch("navi_to_waypoint", args)
+                reloaded.dispatch("navigate_to_tag", args)
             self.assertEqual(self.transport.calls_to("PncService", "PlanningNaviToPose2D"), [])
 
             self.transport.responses["MappingService/GetCurrentWorkingMap"] = {"data": {"map_id": "3"}}
             with patch.object(reloaded, "_nav_worker"), \
                     patch.object(self.nodes, "wait_for_localization", return_value=pose):
                 for _ in range(3):
-                    result = reloaded.dispatch("navi_to_waypoint", args)
+                    result = reloaded.dispatch("navigate_to_tag", args)
                     self.assertEqual(result["state"], "navigating")
             expected = {"map_id": 3, "task_id": 0, "pose": pose, "ackerman_mode": False}
             self.assertEqual([body for _, body in self.transport.calls_to("PncService", "PlanningNaviToPose2D")],
                              [expected] * 3)
-            self.assertEqual(reloaded.dispatch("list_waypoints", {})["waypoints"][0]["pose"], pose)
+            self.assertEqual(waypoints(reloaded, {})["waypoints"][0]["pose"], pose)
 
     def test_controlled_spatial_rejects_recording_when_working_map_changes(self):
         spatial = find_plugin(self.plugins, "controlled_spatial")
@@ -2294,14 +2301,14 @@ class RpcDispatchTests(unittest.TestCase):
             with patch.object(spatial, "_current_map_id", side_effect=[3, 3, 4]), \
                     patch.object(self.nodes, "wait_for_localization", return_value={}):
                 with self.assertRaisesRegex(ValueError, "^地图已更改，请重新加载地图$"):
-                    spatial.dispatch("tag_place", {"waypoint_name": "展厅入口"})
+                    spatial.dispatch("tag_place", {"name": "展厅入口"})
             self.assertFalse(spatial.waypoint_db.exists())
 
     def test_controlled_spatial_tag_after_map_switch_requests_reload(self):
         spatial = self._localized_spatial(4)
-        spatial.dispatch("set_current_map", {"map_id": 4})
+        spatial._map_requires_relocalization = True  # state after switching maps
         with self.assertRaisesRegex(ValueError, "^地图已更改，请重新加载地图$"):
-            spatial.dispatch("tag_place", {"waypoint_name": "入口"})
+            spatial.dispatch("tag_place", {"name": "入口"})
         self.nodes.wait_for_localization.assert_not_called()
 
     def test_controlled_spatial_localization_requires_fresh_map_frame(self):
@@ -2341,7 +2348,7 @@ class RpcDispatchTests(unittest.TestCase):
     def test_controlled_spatial_navi_to_pose_payload(self):
         spatial = self._localized_spatial(3)
         self.transport.responses["PncService"] = {"task_id": 7}
-        spatial.dispatch("navi_to_pose", {"map_id": 3, "x": 1.5, "y": -2.0, "angle": 0.3})
+        spatial.dispatch("navigate_to_pose", {"map_id": 3, "x": 1.5, "y": -2.0, "yaw": 0.3})
         (url, body), = self.transport.calls_to("PncService", "PlanningNaviToPose2D")
         self.assertIn("10.42.10.11:53176", url)
         self.assertEqual(body["map_id"], 3)
@@ -2353,23 +2360,19 @@ class RpcDispatchTests(unittest.TestCase):
         self.transport.responses["MotionControlActionService/GetAction"] = {
             "info": {"current_action": "MotionControlAction_PASSIVE"}}
         spatial = find_plugin(self.plugins, "controlled_spatial")
-        result = spatial.dispatch("navi_to_pose", {"map_id": 3, "x": 1.5, "y": -2.0,
-                                                    "angle": 0.3})
+        result = spatial.dispatch("navigate_to_pose", {"map_id": 3, "x": 1.5, "y": -2.0,
+                                                    "yaw": 0.3})
         self.assertEqual(result["state"], "rejected")
         self.assertEqual(result["current"], "PASSIVE")
         self.assertIn("mc_mode get_up", result["suggestion"])
         self.assertEqual(self.transport.calls_to("PncService", "PlanningNaviToPose2D"), [])
 
-        result = spatial.dispatch("resume", {})
-        self.assertEqual(result["state"], "rejected")
-        self.assertEqual(self.transport.calls_to("PncService", "ActionResume"), [])
-
     def test_controlled_spatial_control_reuses_last_task_id(self):
         spatial = self._localized_spatial(1)
         self.transport.responses["PncService"] = {"task_id": 9}
-        spatial.dispatch("move_forward", {"map_id": 1, "distance": 0.5})
-        spatial.dispatch("pause", {})
-        (_, body), = self.transport.calls_to("PncService", "ActionPause")
+        spatial.dispatch("navigate_to_pose", {"map_id": 1, "x": 1, "y": 0, "yaw": 0})
+        spatial.dispatch("stop_nav", {})
+        (_, body), = self.transport.calls_to("PncService", "ActionCancel")
         self.assertEqual(body["task_id"], 9)
 
     def test_controlled_spatial_schema_declares_x_completion(self):
@@ -2387,8 +2390,10 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(actions["start_mapping"]["required"], ["map_name"])
         self.assertEqual(actions["stop_mapping"]["required"], [])
         self.assertEqual(actions["list_tags"]["params"], ["map_id", "map_name"])
-        self.assertEqual(actions["navigate_to_tag"]["params"], ["map_id", "map_name", "waypoint_name"])
-        self.assertEqual(actions["navigate_to_tag"]["required"], ["waypoint_name"])
+        self.assertEqual(actions["navigate_to_tag"]["params"], ["map_id", "map_name", "tag_name"])
+        self.assertEqual(actions["navigate_to_tag"]["required"], ["tag_name"])
+        self.assertEqual(actions["navigate_to_pose"]["required"], ["x", "y", "yaw"])
+        self.assertEqual(schema["x-hooks"], {"on_interrupt_motion": {"action": "stop_nav"}})
         self.assertNotIn("x-action-groups", schema)
         self.assertEqual(schema["properties"]["action"]["enum"], list(actions))
 
@@ -2425,14 +2430,14 @@ class RpcDispatchTests(unittest.TestCase):
             {"map_id": "3", "map_name": "展厅"}, {"map_id": 4, "map_name": "仓库"},
         ]}}
         with patch.object(spatial, "_nav_worker"):
-            spatial.dispatch("navigate_to_pose", {"map_name": "展厅", "x": 0, "y": 0, "angle": 0})
+            spatial.dispatch("navigate_to_pose", {"map_name": "展厅", "x": 0, "y": 0, "yaw": 0})
         (_, request), = self.transport.calls_to("PncService", "PlanningNaviToPose2D")
         self.assertEqual(request["map_id"], 3)
-        self.assertEqual(spatial.dispatch("list_waypoints", {"map_name": "仓库"})["map_id"], 4)
+        self.assertEqual(waypoints(spatial, {"map_name": "仓库"})["map_id"], 4)
         with self.assertRaisesRegex(ValueError, "只能填写一个"):
-            spatial.dispatch("get_map", {"map_id": 3, "map_name": "展厅"})
+            spatial.dispatch("list_tags", {"map_id": 3, "map_name": "展厅"})
         with self.assertRaisesRegex(ValueError, "找不到地图"):
-            spatial.dispatch("get_map", {"map_name": "不存在"})
+            spatial.dispatch("list_tags", {"map_name": "不存在"})
 
     def test_controlled_spatial_rejects_duplicate_map_names(self):
         spatial = self._localized_spatial(3)
@@ -2447,7 +2452,7 @@ class RpcDispatchTests(unittest.TestCase):
 
         catalog.append({"map_id": 5, "map_name": "展厅"})
         with self.assertRaisesRegex(ValueError, "多个"):
-            spatial.dispatch("set_current_map", {"map_name": "展厅"})
+            spatial.dispatch("load_map", {"map_name": "展厅"})
         self.assertEqual(self.transport.calls_to("MappingService", "SetCurrentWorkingMap"), [])
         renamed = spatial.dispatch("rename_map", {"map_id": 5, "new_name": "另一个展厅"})
         (_, request), = self.transport.calls_to("MappingService", "RenameMap")
@@ -2468,7 +2473,7 @@ class RpcDispatchTests(unittest.TestCase):
             # One PncService response serves both the dispatch and the polls
             # (RecordingTransport matches by service prefix).
             self.transport.responses["PncService"] = {"task_id": 7, "data": {"state": "PncServiceState_SUCCESS"}}
-            result = spatial.dispatch("navi_to_pose", {"map_id": 3, "x": 1.0, "y": 1.0, "angle": 0.0})
+            result = spatial.dispatch("navigate_to_pose", {"map_id": 3, "x": 1.0, "y": 1.0, "yaw": 0.0})
             self.assertEqual(result["state"], "navigating")
             self.assertTrue(result["action_id"].startswith("a3_nav_"))
             self.assertEqual(result["task_id"], 7)
@@ -2495,8 +2500,8 @@ class RpcDispatchTests(unittest.TestCase):
             spatial = self._localized_spatial(1)
             spatial._NAV_POLL_INTERVAL_S = 0.2  # long enough to still be polling
             self.transport.responses["PncService"] = {"task_id": 5, "data": {"state": "running"}}
-            result = spatial.dispatch("move_forward", {"map_id": 1, "distance": 0.5})
-            spatial.dispatch("cancel", {})
+            result = spatial.dispatch("navigate_to_pose", {"map_id": 1, "x": 0.5, "y": 0, "yaw": 0})
+            spatial.dispatch("stop_nav", {})
             time.sleep(0.5)
             (action_id, status, _, tool_name), = captured
             self.assertEqual(action_id, result["action_id"])
@@ -2518,7 +2523,7 @@ class RpcDispatchTests(unittest.TestCase):
             spatial = self._localized_spatial(3)
             spatial._NAV_POLL_INTERVAL_S = 0.2  # long enough to still be polling
             self.transport.responses["PncService"] = {"task_id": 11, "data": {"state": "running"}}
-            result = spatial.dispatch("navi_to_pose", {"map_id": 3, "x": 1.0, "y": 1.0, "angle": 0.0})
+            result = spatial.dispatch("navigate_to_pose", {"map_id": 3, "x": 1.0, "y": 1.0, "yaw": 0.0})
             self.assertEqual(spatial.dispatch("stop", {}), {"state": "idle"})
             (url, body), = self.transport.calls_to("PncService", "ActionCancel")
             self.assertEqual(body["task_id"], 11)
@@ -2544,7 +2549,7 @@ class RpcDispatchTests(unittest.TestCase):
         self.transport.responses["SLAMLocalizationService/SLAMGetCurrentLocalizationState"] = {"isRunning": False}
         with patch.object(spatial, "_monitor_global_relocalization", side_effect=monitor):
             worker = threading.Thread(target=spatial.dispatch,
-                                      args=("start_global_relocalization", {"map_id": 3}), daemon=True)
+                                      args=("load_map", {"map_id": 3}), daemon=True)
             worker.start()
             self.assertTrue(worker_started.wait(timeout=2))
             self.assertEqual(spatial.dispatch("stop", {}), {"state": "idle"})
@@ -2554,7 +2559,7 @@ class RpcDispatchTests(unittest.TestCase):
         (_, request), = self.transport.calls_to("RelocalizationService", "StopGlobalRelocalization")
         self.assertEqual(request["command"], "RelocalizationCommand_GLOBAL_CANCEL")
         self.assertIsNone(spatial._global_relocalization_map)
-        self.assertEqual(spatial.dispatch("localization_status", {})["state"], "unavailable")
+        self.assertEqual(spatial.dispatch("get_pose", {})["state"], "unavailable")
         self.assertEqual(spatial.dispatch("stop", {}), {"state": "idle"})
         self.assertEqual(len(self.transport.calls_to("RelocalizationService", "StopGlobalRelocalization")), 1)
 
@@ -2573,12 +2578,12 @@ class RpcDispatchTests(unittest.TestCase):
             responses = iter([{"task_id": 11, "data": {"state": "running"}},
                               {"task_id": 12, "data": {"state": "running"}}])
             self.transport.handler = lambda url, service: (
-                next(responses) if service.startswith("PncService/MoveForward")
+                next(responses) if service.startswith("PncService/PlanningNaviToPose2D")
                 else {"info": {"current_action": "MotionControlAction_MOTION"}}
                 if service.startswith("MotionControlActionService/GetAction")
                 else self.transport.responses.get(service, {"header": {"code": "0"}}))
-            first = spatial.dispatch("move_forward", {"map_id": 1, "distance": 0.5})
-            second = spatial.dispatch("move_forward", {"map_id": 1, "distance": 1.0})
+            first = spatial.dispatch("navigate_to_pose", {"map_id": 1, "x": 0.5, "y": 0, "yaw": 0})
+            second = spatial.dispatch("navigate_to_pose", {"map_id": 1, "x": 1.0, "y": 0, "yaw": 0})
             self.assertNotEqual(first["action_id"], second["action_id"])
             time.sleep(0.3)
             # exactly one post so far: the first action cancelled immediately
@@ -2588,10 +2593,10 @@ class RpcDispatchTests(unittest.TestCase):
             # the replacement cancelled the OLD task before the new nav fired
             (url, body), = self.transport.calls_to("PncService", "ActionCancel")
             self.assertEqual(body["task_id"], 11)
-            # the two MoveForward RPCs fired in order
-            nav_calls = self.transport.calls_to("PncService", "MoveForward")
+            # the two navigation RPCs fired in order
+            nav_calls = self.transport.calls_to("PncService", "PlanningNaviToPose2D")
             self.assertEqual(len(nav_calls), 2)
-            self.assertEqual([c[1]["distance"] for c in nav_calls], [0.5, 1.0])
+            self.assertEqual([c[1]["pose"]["position"]["x"] for c in nav_calls], [0.5, 1.0])
             # the second worker is the only one left armed
             self.assertEqual(spatial._nav_action_id, second["action_id"])
             self.assertEqual(spatial.last_task_id, 12)
@@ -2613,13 +2618,13 @@ class RpcDispatchTests(unittest.TestCase):
             task_ids = iter([11, 12])
             self.transport.handler = lambda url, service: (
                 {"task_id": next(task_ids), "data": {"state": "running"}}
-                if service.startswith("PncService/MoveForward")
+                if service.startswith("PncService/PlanningNaviToPose2D")
                 else {"info": {"current_action": "MotionControlAction_MOTION"}}
                 if service.startswith("MotionControlActionService/GetAction")
                 else self.transport.responses.get(service, {"header": {"code": "0"}}))
             first, second = run_concurrently(
-                lambda: spatial.dispatch("move_forward", {"map_id": 1, "distance": 0.5}),
-                lambda: spatial.dispatch("move_forward", {"map_id": 1, "distance": 1.0}))
+                lambda: spatial.dispatch("navigate_to_pose", {"map_id": 1, "x": 0.5, "y": 0, "yaw": 0}),
+                lambda: spatial.dispatch("navigate_to_pose", {"map_id": 1, "x": 1.0, "y": 0, "yaw": 0}))
             self.assertEqual(len({first["action_id"], second["action_id"]}), 2)
             loser = captured[0][0]
             self.assertEqual(captured[0][1], "cancelled")
@@ -2628,10 +2633,10 @@ class RpcDispatchTests(unittest.TestCase):
             survivor_result = second if loser == first["action_id"] else first
             self.assertEqual(spatial._nav_action_id, survivor_result["action_id"])
             # the cancelled task is the loser's, and it was cancelled BEFORE
-            # the second MoveForward fired (no overlapping nav tasks).
+            # the second navigation fired (no overlapping nav tasks).
             cancel_calls = self.transport.calls_to("PncService", "ActionCancel")
             self.assertEqual([c[1]["task_id"] for c in cancel_calls], [loser_result["task_id"]])
-            nav_calls = self.transport.calls_to("PncService", "MoveForward")
+            nav_calls = self.transport.calls_to("PncService", "PlanningNaviToPose2D")
             self.assertEqual(len(nav_calls), 2)
             cancel_index = self.transport.calls.index(cancel_calls[0])
             self.assertLess(cancel_index,
@@ -2643,117 +2648,86 @@ class RpcDispatchTests(unittest.TestCase):
         finally:
             device._acp_notify = original_notify
 
-    def test_controlled_spatial_relocalization_start(self):
-        spatial = find_plugin(self.plugins, "controlled_spatial")
-        spatial.dispatch("start_relocalization", {"map_dir": "/agibot/data/map/lobby"})
-        (url, body), = self.transport.calls_to("SLAMRelocalizationService", "SLAMStartNormalRelocalization")
-        self.assertIn("10.42.10.11:50583", url)
-        self.assertEqual(body["related_map_dir"], "/agibot/data/map/lobby")
-
-    def test_controlled_spatial_get_map_pixel_conversion(self):
-        spatial = find_plugin(self.plugins, "controlled_spatial")
-        self.transport.responses["MappingService"] = {
-            "data": {"resolution": 0.05, "origin": {"x": 100, "y": 200}}}
-        result = spatial.dispatch("get_map", {"map_id": 1, "x": 101.0, "y": 199.0})
-        # 8th PR review: world→pixel is the INVERSE of the map transform —
-        # subtract the metric origin, divide by resolution (row 0 = highest y):
-        # pixel_x = (101 - 100)/0.05 = 20 ; pixel_y = (200 - 199)/0.05 = 20
-        self.assertEqual(result["pixel"]["x"], 20)
-        self.assertEqual(result["pixel"]["y"], 20)
-
-    def test_controlled_spatial_get_map_pixel_inverse_of_map_transform(self):
-        # Round-trip: publishing maps grid cell (row, col) to world
-        # (origin + (idx + 0.5)*res, origin - (idx + 0.5)*res); querying a
-        # point inside that cell must land back on it. Query slightly inward
-        # from the centre so the round() is unambiguous.
-        spatial = find_plugin(self.plugins, "controlled_spatial")
-        mapping = find_plugin(self.plugins, "spatial_map")
-        response = {"data": {
-            "resolution": 0.05, "origin": {"x": 100, "y": 200},
-            "occupancy_grid": [[127, 0], [0, 127]]}}
-        mapping.publish_map(response)
-        pub = self.nodes.core.publishers["/test_ns/spatial_map"]
-        (msg,) = pub.published
-        buf = bytes(msg.data)
-        header_size = struct.calcsize("<fffBI")
-        # only floor point: row 0, col 0 → world (100.025, 199.975)
-        wx, wy, _ = struct.unpack_from("<fff", buf, header_size)
-        self.assertAlmostEqual(wx, 100 + 0.5 * 0.05, places=4)
-        self.assertAlmostEqual(wy, 200 - 0.5 * 0.05, places=4)
-        self.transport.responses["MappingService/GetCurrentWorkingMap"] = {"data": {"map_id": 3}}
-        self.transport.responses["MappingService"] = response
-        result = spatial.dispatch("get_map", {"map_id": 0, "x": wx - 0.02, "y": wy + 0.02})
-        # continuous pixel (0.1, 0.1) → cell (0, 0)
-        self.assertEqual(result["pixel"]["x"], 0)
-        self.assertEqual(result["pixel"]["y"], 0)
-
     def test_controlled_spatial_rejects_navigation_without_map_pose_or_full_target(self):
         spatial = find_plugin(self.plugins, "controlled_spatial")
         self.transport.responses["MappingService/GetCurrentWorkingMap"] = {"data": {"map_id": 3}}
-        args = {"map_id": 3, "x": 0, "y": 1, "angle": 0}
+        args = {"map_id": 3, "x": 0, "y": 1, "yaw": 0}
         with self.assertRaisesRegex(ValueError, "需要 y"):
-            spatial.dispatch("navi_to_pose", {**args, "y": None})
+            spatial.dispatch("navigate_to_pose", {**args, "y": None})
         with self.assertRaisesRegex(ValueError, "load_map"):
-            spatial.dispatch("navi_to_pose", {**args, "map_id": 4})
+            spatial.dispatch("navigate_to_pose", {**args, "map_id": 4})
         with patch.object(self.nodes, "wait_for_localization", side_effect=ValueError("no_sample")):
             with self.assertRaisesRegex(ValueError, "no_sample"):
-                spatial.dispatch("navi_to_pose", args)
-            self.assertEqual(spatial.dispatch("localization_status", {}),
+                spatial.dispatch("navigate_to_pose", args)
+            self.assertEqual(spatial.dispatch("get_pose", {}),
                              {"state": "unavailable", "map_id": 3, "map_name": None, "reason": "no_sample"})
         self.assertEqual(self.transport.calls_to("PncService", "PlanningNaviToPose2D"), [])
 
     def test_controlled_spatial_navigation_failure_and_rejected_cancel(self):
         spatial = self._localized_spatial(3)
-        self.transport.responses["PncService/SpinTurn"] = {"state": "CommonState_FAILURE"}
-        args = {"map_id": 3, "angle": 0.5}
-        with self.assertRaisesRegex(device.RpcError, "SpinTurn"):
-            spatial.dispatch("spin_turn", args)
+        self.transport.responses["PncService/PlanningNaviToPose2D"] = {"state": "CommonState_FAILURE"}
+        args = {"map_id": 3, "x": 1, "y": 0, "yaw": 0.5}
+        with self.assertRaisesRegex(device.RpcError, "PlanningNaviToPose2D"):
+            spatial.dispatch("navigate_to_pose", args)
         self.assertIsNone(spatial._nav_action_id)
 
-        self.transport.responses["PncService/SpinTurn"] = {"state": "CommonState_SUCCESS", "task_id": "7"}
+        self.transport.responses["PncService/PlanningNaviToPose2D"] = {"state": "CommonState_SUCCESS", "task_id": "7"}
         self.transport.responses["PncService/ActionCancel"] = {"state": "CommonState_FAILURE"}
         with patch.object(spatial, "_nav_worker"):
-            result = spatial.dispatch("spin_turn", args)
+            result = spatial.dispatch("navigate_to_pose", args)
         with patch.object(device, "_acp_notify") as notify:
             with self.assertRaisesRegex(device.RpcError, "ActionCancel"):
-                spatial.dispatch("spin_turn", args)
-            self.assertEqual(len(self.transport.calls_to("PncService", "SpinTurn")), 2)
+                spatial.dispatch("navigate_to_pose", args)
+            self.assertEqual(len(self.transport.calls_to("PncService", "PlanningNaviToPose2D")), 2)
             notify.assert_not_called()
             self.transport.responses["PncService/ActionGetState"] = {"state": "PncServiceState_FAILED"}
             spatial._NAV_POLL_INTERVAL_S = 0
-            spatial._nav_worker(result["action_id"], 7, "spin_turn")
+            spatial._nav_worker(result["action_id"], 7, "navigate_to_pose")
             self.assertEqual(notify.call_args.args[:2], (result["action_id"], "error"))
+
+    def test_controlled_spatial_nav_timeout_cancels_and_tolerates_one_failed_poll(self):
+        spatial = self._localized_spatial(3)
+        self.transport.responses["PncService/PlanningNaviToPose2D"] = {"state": "CommonState_SUCCESS", "task_id": "7"}
+        with patch.object(spatial, "_nav_worker"):
+            result = spatial.dispatch("navigate_to_pose", {"map_id": 3, "x": 1, "y": 0, "yaw": 0})
+        spatial._NAV_POLL_INTERVAL_S = 0
+        states = iter([RuntimeError("blip"), {"state": "PncServiceState_RUNNING"},
+                       {"state": "PncServiceState_SUCCESS"}])
+
+        def poll(_task_id):
+            state = next(states)
+            if isinstance(state, Exception):
+                raise state
+            return state
+
+        with patch.object(self.nodes.rpc, "navi_state", side_effect=poll), \
+                patch.object(device, "_acp_notify") as notify:
+            spatial._nav_worker(result["action_id"], 7, "navigate_to_pose")
+        self.assertEqual(notify.call_args.args[:2], (result["action_id"], "completed"))
+
+        with patch.object(spatial, "_nav_worker"):
+            result = spatial.dispatch("navigate_to_pose", {"map_id": 3, "x": 2, "y": 0, "yaw": 0})
+        spatial.NAV_TIMEOUT_S = 0
+        with patch.object(device, "_acp_notify") as notify:
+            spatial._nav_worker(result["action_id"], 7, "navigate_to_pose")
+        self.assertEqual(notify.call_args.args[:2], (result["action_id"], "error"))
+        self.assertEqual(self.transport.calls_to("PncService", "ActionCancel")[-1][1], {"task_id": 7})
+        self.assertIsNone(spatial._active_task_id)
 
     def test_controlled_spatial_uses_documented_mapping_and_relocalization_payloads(self):
         spatial = self._localized_spatial(3)
-        spatial.dispatch("set_current_map", {"map_id": 3})
-        self.assertEqual(self.transport.calls_to("MappingService", "SetCurrentWorkingMap")[0][1]["map_id"], 3)
-        self.assertEqual(spatial.dispatch("localization_status", {})["state"], "unavailable")
+        self.transport.responses["MappingService/GetCurrentWorkingMap"] = {"data": {"map_id": 2}}
         self.transport.responses["SLAMLocalizationService/SLAMGetCurrentLocalizationState"] = {"isRunning": False}
-        with patch.object(spatial, "_monitor_global_relocalization"):
-            spatial.dispatch("start_global_relocalization", {})
+        with patch.object(spatial, "_current_map_id", return_value=3), \
+                patch.object(spatial, "_monitor_global_relocalization"):
+            spatial.dispatch("load_map", {"map_id": 3})
+        self.assertEqual(self.transport.calls_to("MappingService", "SetCurrentWorkingMap")[0][1]["map_id"], 3)
         (_, request), = self.transport.calls_to("RelocalizationService", "StartGlobalRelocalization")
         self.assertEqual(request["command"], "RelocalizationCommand_GLOBAL_START")
         self.assertEqual(request["map_id"], 3)
-        spatial.dispatch("stop_global_relocalization", {})
+        spatial.dispatch("stop", {})
         (_, request), = self.transport.calls_to("RelocalizationService", "StopGlobalRelocalization")
         self.assertEqual(request["command"], "RelocalizationCommand_GLOBAL_CANCEL")
-        self.transport.responses["SLAMRelocalizationService/SLAMGetCurrentRelocalizationState"] = {"isRunning": True}
-        self.assertTrue(spatial.dispatch("relocalization_state", {})["isRunning"])
-        spatial.dispatch("stop_relocalization", {"x": 1, "y": -2, "angle": math.pi})
-        (_, request), = self.transport.calls_to("SLAMRelocalizationService", "SLAMStopNormalRelocalization")
-        self.assertEqual(request["reloc_pose"]["position"], {"x": 1, "y": -2, "z": 0})
-        self.assertAlmostEqual(request["reloc_pose"]["orientation"]["z"], 1)
-        self.assertAlmostEqual(request["reloc_pose"]["orientation"]["w"], 0)
-        spatial.dispatch("stop_relocalization", {})
-        (_, request) = self.transport.calls_to("SLAMRelocalizationService", "SLAMStopNormalRelocalization")[-1]
-        self.assertEqual(request, {"header": {}, "command_type": 1})
-        self.transport.responses["MappingService/Get2DWholeMap"] = {
-            "data": {"origin_x": 279, "origin_y": 384, "resolution": 20}}
-        result = spatial.dispatch("get_map", {"x": 1, "y": -2})
-        (_, request), = self.transport.calls_to("MappingService", "Get2DWholeMap")
-        self.assertEqual(request["map_id"], 3)
-        self.assertEqual((result["pixel"]["x"], result["pixel"]["y"]), (299, 424))
 
     def test_controlled_spatial_automatically_confirms_global_relocalization(self):
         spatial = self._localized_spatial(3)
@@ -2762,8 +2736,8 @@ class RpcDispatchTests(unittest.TestCase):
         reloc_rpc = "SLAMRelocalizationService/SLAMGetCurrentRelocalizationState"
         self.transport.responses[tracking_rpc] = {"isRunning": True}
         self.transport.responses[reloc_rpc] = {"isRunning": True}
-        tag = {"waypoint_name": "入口"}
-        nav = {"map_id": 3, "angle": 0.2}
+        tag = {"name": "入口"}
+        nav = {"map_id": 3, "x": 1, "y": 0, "yaw": 0.2}
         pose = {"position": {"x": 1, "y": 2}, "angle": 0}
         saw_tracking_stopped = threading.Event()
         started = threading.Event()
@@ -2800,7 +2774,7 @@ class RpcDispatchTests(unittest.TestCase):
             worker.start()
             self.assertTrue(started.wait(timeout=2))
             try:
-                for action, args in (("tag_place", tag), ("spin_turn", nav)):
+                for action, args in (("tag_place", tag), ("navigate_to_pose", nav)):
                     with self.assertRaisesRegex(ValueError, "重定位"):
                         spatial.dispatch(action, args)
                 self.nodes.wait_for_localization.assert_not_called()
@@ -2811,27 +2785,27 @@ class RpcDispatchTests(unittest.TestCase):
                 self.assertTrue(collecting.wait(timeout=2))
                 self.assertEqual(self.nodes.wait_for_localization.call_args.kwargs["min_samples"], 3)
                 self.assertGreater(self.nodes.wait_for_localization.call_args.kwargs["produced_after_ns"], 0)
-                for action, args in (("tag_place", tag), ("spin_turn", nav)):
+                for action, args in (("tag_place", tag), ("navigate_to_pose", nav)):
                     with self.assertRaisesRegex(ValueError, "重定位"):
                         spatial.dispatch(action, args)
                 self.assertFalse(spatial.waypoint_db.exists())
-                self.assertEqual(self.transport.calls_to("PncService", "SpinTurn"), [])
+                self.assertEqual(self.transport.calls_to("PncService", "PlanningNaviToPose2D"), [])
 
                 fresh_samples.set()
                 worker.join(timeout=2)
                 self.assertEqual(results, [{"state": "ready", "map_id": 3, "pose": pose}])
                 self.assertEqual(self.transport.calls_to("RelocalizationService", "StopGlobalRelocalization"), [])
-                self.assertEqual(spatial.dispatch("localization_status", {})["state"], "ready")
+                self.assertEqual(spatial.dispatch("get_pose", {})["state"], "ready")
                 schema = spatial.get_tool()["inputSchema"]
                 self.assertNotIn("stop_global_relocalization", schema["properties"]["action"]["enum"])
                 self.assertIn("无需手动停止", schema["properties"]["action"]["description"])
                 self.transport.responses["RelocalizationService/StopGlobalRelocalization"] = {
                     "header": {"code": "6684929", "msg": "Relocalization is already stopped"},
                 }
-                self.assertEqual(spatial.dispatch("stop_global_relocalization", {}), {"state": "already_stopped"})
-                self.assertEqual(spatial.dispatch("localization_status", {})["state"], "ready")
+                self.assertEqual(stop_relocalization(spatial), {"state": "already_stopped"})
+                self.assertEqual(spatial.dispatch("get_pose", {})["state"], "ready")
                 self.assertEqual(spatial.dispatch("tag_place", tag)["name"], "入口")
-                self.assertEqual(spatial.dispatch("spin_turn", nav)["state"], "navigating")
+                self.assertEqual(spatial.dispatch("navigate_to_pose", nav)["state"], "navigating")
             finally:
                 fresh_samples.set()
                 worker.join(timeout=2)
@@ -2840,12 +2814,12 @@ class RpcDispatchTests(unittest.TestCase):
         spatial = self._localized_spatial(3)
         spatial._RELOCALIZATION_TIMEOUT_S = 0
         self.transport.responses["SLAMLocalizationService/SLAMGetCurrentLocalizationState"] = {"isRunning": True}
-        result = spatial.dispatch("start_global_relocalization", {"map_id": 3})
+        result = spatial.dispatch("load_map", {"map_id": 3})
         self.assertEqual(result["state"], "failed")
         self.assertIn("超时", result["reason"])
         self.assertIsNone(spatial._global_relocalization_map)
         self.assertEqual(len(self.transport.calls_to("RelocalizationService", "StopGlobalRelocalization")), 1)
-        self.assertIn("超时", spatial.dispatch("localization_status", {})["reason"])
+        self.assertIn("超时", spatial.dispatch("get_pose", {})["reason"])
         self.nodes.wait_for_localization.assert_not_called()
 
     def test_controlled_spatial_returns_relocalization_rpc_rejection_in_result(self):
@@ -2854,7 +2828,7 @@ class RpcDispatchTests(unittest.TestCase):
         self.transport.responses["RelocalizationService/StartGlobalRelocalization"] = {
             "header": {"code": "1", "msg": "map rejected"},
         }
-        result = spatial.dispatch("start_global_relocalization", {"map_id": 3})
+        result = spatial.dispatch("load_map", {"map_id": 3})
         self.assertEqual(result["state"], "failed")
         self.assertIn("map rejected", result["reason"])
         self.assertIsNone(spatial._global_relocalization_map)
@@ -2864,23 +2838,23 @@ class RpcDispatchTests(unittest.TestCase):
         self.transport.responses["SLAMLocalizationService/SLAMGetCurrentLocalizationState"] = {"isRunning": False}
         stop_rpc = "RelocalizationService/StopGlobalRelocalization"
         with patch.object(spatial, "_monitor_global_relocalization"):
-            spatial.dispatch("start_global_relocalization", {"map_id": 3})
+            spatial.dispatch("load_map", {"map_id": 3})
 
         self.transport.responses[stop_rpc] = {"header": {"code": "1", "msg": "unexpected"}}
         with self.assertRaises(device.RpcError):
-            spatial.dispatch("stop_global_relocalization", {})
+            stop_relocalization(spatial)
         with self.assertRaisesRegex(ValueError, "等待本次定位结束"):
-            spatial.dispatch("start_global_relocalization", {"map_id": 3})
+            spatial.dispatch("load_map", {"map_id": 3})
 
         self.transport.responses[stop_rpc] = {
             "header": {"code": "6684929", "msg": "Relocalization is already stopped"}}
-        self.assertEqual(spatial.dispatch("stop_global_relocalization", {}), {"state": "already_stopped"})
-        self.assertEqual(spatial.dispatch("localization_status", {})["state"], "unavailable")
+        self.assertEqual(stop_relocalization(spatial), {"state": "already_stopped"})
+        self.assertEqual(spatial.dispatch("get_pose", {})["state"], "unavailable")
         self.nodes.wait_for_localization.assert_not_called()
         with patch.object(spatial, "_monitor_global_relocalization"):
-            spatial.dispatch("start_global_relocalization", {"map_id": 3})
+            spatial.dispatch("load_map", {"map_id": 3})
         self.assertEqual(len(self.transport.calls_to("RelocalizationService", "StartGlobalRelocalization")), 2)
-        spatial.dispatch("stop_global_relocalization", {})
+        stop_relocalization(spatial)
 
     def test_controlled_spatial_discards_delayed_odom_produced_before_completion(self):
         # A delayed sample and duplicate timestamp cannot count toward readiness.
@@ -2897,27 +2871,6 @@ class RpcDispatchTests(unittest.TestCase):
             pose = self.nodes.wait_for_localization(produced_after_ns=100 * 10**9, min_samples=2)
         self.assertEqual(pose["position"]["x"], 6)
 
-    def test_controlled_spatial_additional_navigation_and_map_calls(self):
-        spatial = self._localized_spatial(3)
-        self.transport.responses["PncService"] = {"task_id": 7, "state": "CommonState_SUCCESS"}
-        with patch.object(spatial, "_nav_worker"), patch.object(device, "_acp_notify"):
-            spatial.dispatch("linear_to_relative", {"map_id": 3, "x": 0.2, "y": 0, "angle": 0})
-            (_, request), = self.transport.calls_to("PncService", "LinearNaviToRelative")
-            self.assertEqual(request["pose"], {"position": {"x": 0.2, "y": 0}, "angle": 0})
-            spatial.dispatch("spin_turn_and_move_forward", {"map_id": 3, "distance": 0.3, "angle": 0.2})
-            (_, request), = self.transport.calls_to("PncService", "SpinTurnAndMoveForward")
-            self.assertEqual(request, {"map_id": 3, "task_id": 0, "angle": 0.2, "distance": 0.3})
-            spatial.dispatch("cancel", {})
-        spatial.dispatch("get_realtime_map", {})
-        (_, request), = self.transport.calls_to("MappingService", "GetRealtimeMapData")
-        self.assertEqual(request["command"], "MappingCommand_GET_REALTIME_MAP")
-        region = {"type": "VerteciesType_CLOSURE", "color": "FFFFFFFF",
-                  "vertices": [{"position": {"u": u, "v": v}} for u, v in ((0, 0), (5, 0), (5, 5))]}
-        spatial.dispatch("sync_map_regions", {"map_id": 3, "regions": [region]})
-        (_, request), = self.transport.calls_to("MappingService", "SyncRegion")
-        self.assertEqual(request["map_id"], "3")
-        self.assertEqual(request["regions"], [region])
-
     def test_controlled_spatial_migrates_and_maintains_recorded_waypoints(self):
         spatial = self._localized_spatial(3)
         with tempfile.TemporaryDirectory() as folder:
@@ -2925,16 +2878,16 @@ class RpcDispatchTests(unittest.TestCase):
             with sqlite3.connect(spatial.waypoint_db) as db:
                 db.execute("CREATE TABLE waypoints (map_id TEXT, name TEXT, pose TEXT, PRIMARY KEY(map_id, name))")
                 db.execute("INSERT INTO waypoints VALUES ('3', '旧入口', '{}')")
-            original, = spatial.dispatch("list_waypoints", {})["waypoints"]
+            original, = waypoints(spatial, {})["waypoints"]
             with self.assertRaisesRegex(ValueError, "unknown action"):
-                spatial.dispatch("rename_waypoint", {"waypoint_name": "旧入口", "new_name": "新入口"})
+                spatial.dispatch("rename_waypoint", {"name": "旧入口", "new_name": "新入口"})
             self.nodes.wait_for_localization.return_value = {"position": {"x": 2, "y": 1}, "angle": 0}
-            updated = spatial.dispatch("update_tag", {"waypoint_name": "旧入口"})
+            updated = spatial.dispatch("update_tag", {"name": "旧入口"})
             self.assertEqual(updated["pose"], self.nodes.wait_for_localization.return_value)
-            deleted = spatial.dispatch("untag_place", {"waypoint_name": "旧入口"})
+            deleted = spatial.dispatch("untag_place", {"name": "旧入口"})
             for result in (updated, deleted):
                 self.assertEqual(result["waypoint_id"], original["waypoint_id"])
-            self.assertEqual(spatial.dispatch("list_waypoints", {})["waypoints"], [])
+            self.assertEqual(waypoints(spatial, {})["waypoints"], [])
 
     def test_auto_charging_start(self):
         charging = find_plugin(self.plugins, "auto_charging")
@@ -3860,8 +3813,8 @@ class SpatialMapTests(unittest.TestCase):
             for u in range(3):
                 live["cur_pos"]["position"]["u"] = u
                 self.plugin.dispatch("refresh", {})
-            spatial.dispatch("stop_discard", {})
-            spatial.dispatch("start_mapping", {"map_name": "新地图"})
+            spatial.dispatch("stop_mapping", {})
+            spatial.dispatch("start_mapping", {"map_name": "新地图2"})
             self.plugin.dispatch("refresh", {})
         frames = self._decoded_frames()
         self.assertEqual([meta["trajectory_points"] for _, meta in frames], [1, 2, 2, 1])
