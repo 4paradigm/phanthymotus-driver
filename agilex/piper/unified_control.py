@@ -118,14 +118,11 @@ class UnifiedControlPlugin(IntentControlPlugin):
             with self.lifecycle:
                 self._record_cancel = None
 
-    def request_stop(self, name=None):
-        result = super().request_stop(name)
-        if name in (None, 'piper_photo'):
-            with self.lifecycle:
-                if self._record_cancel is not None:
-                    self._record_cancel.set()
-                    result['operation_stopping'] = True
-        return result
+    def _stop_additional_operation(self, name):
+        if name in (None, 'piper_photo') and self._record_cancel is not None:
+            self._record_cancel.set()
+            return True
+        return False
 
     def dispatch(self, action, args):
         if args.get('_tool_name') != 'piper_photo' or action != 'record_video':

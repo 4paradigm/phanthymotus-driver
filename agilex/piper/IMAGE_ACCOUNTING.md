@@ -58,9 +58,10 @@ device mappings. It already provides:
 | `ros-humble-rmw-fastrtps-cpp` | `6.2.10-1jammy.20260416.070458` |
 | `ros-humble-sensor-msgs` | `4.9.1-1jammy.20260416.041627` |
 
-Both `rclpy` and `sensor_msgs.msg` import successfully from this base. The new
-Dockerfile reuses those packages and skips APT entirely when all are installed.
-The fallback only installs missing packages when an alternate base is supplied.
+Both `rclpy` and `sensor_msgs.msg` import successfully from this base. The
+Dockerfile reuses those packages and installs only missing dependencies,
+including FFmpeg for MP4 recording. The historical layer sizes above exclude
+the FFmpeg addition.
 
 The Python layer remains necessary: headless OpenCV and NumPy supply live camera
 frames/JPEG processing, `python-can` and the vendor SDK supply CAN protocol

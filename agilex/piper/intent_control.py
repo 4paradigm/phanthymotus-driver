@@ -29,6 +29,7 @@ def public_error(error):
             ('取消', 'The action was cancelled.'), ('超时', 'The action timed out; check the actual arm state.'),
             ('未确认到位', 'Gripper target was not reached; check for contact or obstruction.'),
             ('未更新', 'Device feedback is stale; check the CAN connection.'),
+            ('相机正在被实时监控或拍照占用', 'The camera is busy. Stop On camera or wait for the current capture.'),
             ('正在执行', 'The arm or camera is busy; wait or use Stop.'),
             ('已停止', 'Arm control is stopped; start the card before retrying.'),
             ('连接', 'The CAN connection is unavailable.'),

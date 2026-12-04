@@ -73,12 +73,13 @@ def _check_cancelled(cancel):
         raise RuntimeError("Recording cancelled.")
 
 
-def _encode(encoder, source, target, fps, cancel):
-    command = [encoder, "-nostdin", "-loglevel", "error", "-f", "mjpeg", "-framerate", str(fps),
+def _encode(encoder, source, target, fps, frames, cancel):
+    command = [encoder, "-nostdin", "-loglevel", "error", "-xerror", "-progress", "pipe:1",
+               "-f", "mjpeg", "-framerate", str(fps),
                "-i", str(source), "-an", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
                "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2", "-pix_fmt", "yuv420p",
                "-movflags", "+faststart", str(target)]
-    with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as process:
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         deadline = time.monotonic() + ENCODE_TIMEOUT_S
         try:
             while True:
@@ -86,12 +87,15 @@ def _encode(encoder, source, target, fps, cancel):
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Video encoding timed out.")
                 try:
-                    _, error = process.communicate(timeout=.1)
+                    progress, error = process.communicate(timeout=.1)
                     break
                 except subprocess.TimeoutExpired:
                     continue
             if process.returncode:
                 raise RuntimeError("Video encoding failed: " + error.decode(errors="replace")[-240:])
+            stats = dict(line.split(b"=", 1) for line in progress.splitlines() if b"=" in line)
+            if stats.get(b"frame", b"").strip() != str(frames).encode("ascii"):
+                raise RuntimeError("Video encoding did not preserve the captured frame count.")
         finally:
             if process.poll() is None:
                 process.kill()
@@ -135,7 +139,7 @@ def record_video(latest, fps, data_dir, duration, cancel, lifecycle):
                 stream.write(payload)
         cancel.wait(max(0., start + duration - time.monotonic()))
         _check_cancelled(cancel)
-        _encode(encoder, source, target, fps, cancel)
+        _encode(encoder, source, target, fps, frames, cancel)
         video_size = target.stat().st_size
         if not video_size or stored_bytes + video_size > MAX_SAVED_BYTES:
             raise RuntimeError("Cannot save the recording within the available video storage.")

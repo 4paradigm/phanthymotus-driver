@@ -80,7 +80,7 @@ existing `sensor_msgs/CompressedImage` JPEG topic. Choose its ROS domain with
 ALOHA front feed, use `robot`, `ros.robot_domain_id: 222`, and
 `/camera_f/color/image_raw/compressed`. With no topic configured, Capture uses
 the local snapshot configuration and Record video uses the running **On camera**
-stream.
+stream. Stop **On camera** before taking a local snapshot with the same device.
 
 Set `camera.recording_fps` to 1–30 (default 15). When recording from **On camera**,
 the configured live rate also caps the recording rate. The result reports the
@@ -91,12 +91,15 @@ Video files are saved under `data_dir/videos`. In asynchronous deployments,
 select **View last result** to see the last action outcome, including the
 filename and path after a successful recording. Stopping **Camera and photos**
 cancels the recording.
-Arm control can run independently of the recording. The release image includes
-FFmpeg. Offline ARM64 development overlays require FFmpeg in the base image.
+Manual Arm control calls can run during recording. Agent Core schedules agent
+calls using the photo card's existing arm and camera resource declaration.
+The release image includes FFmpeg. Offline ARM64 development overlays require
+FFmpeg in the base image.
 
 Long-running requests return a unique `action_id`; their real completed, error
-or cancelled result is POSTed to Core. Receipt timeout is 90 seconds, allowing
-preparation and delivery around the 60-second movement wait. Delivery checks
+or cancelled result is POSTed to Core. The arm receipt timeout is 90 seconds,
+allowing preparation and delivery around the 60-second movement wait.
+Camera and photos uses a 65-second completion timeout. Delivery checks
 `ok` and matching ID, retries at most four times and records Core receipt state.
 Delivery retries never repeat hardware commands; older deliveries cannot replace
 newer task outcomes. Fast actions return their terminal result synchronously.

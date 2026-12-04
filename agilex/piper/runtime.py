@@ -202,9 +202,13 @@ class PiperRuntime:
                 self.previews.invalidate()
                 if self.driver is not None and self.active_card != "piper_photo":
                     self.driver.cancel_motion()
+            affected = self._stop_additional_operation(name) or affected
         return {"state": "idle", "operation_stopping": affected,
                 "motor_torque_released": False,
                 "note": "Best-effort hold only; not an emergency stop. CAN loss can prevent holding."}
+
+    def _stop_additional_operation(self, name):
+        return False
 
     def stop(self):
         self.request_stop()
