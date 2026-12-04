@@ -253,3 +253,10 @@ arm_gesture4项是筛选列表。运控原厂avatar目录统计155个顶层XML�
 接受音频异常泄漏反馈：HTTP RPC原先type(exc)+str(exc)返回详细文本，speaker.status和mic后台错误也有相同路径。现在统一固定错误码映射，已知sequence/lease/route代码保留，未知错误按类型映射audio_operation_failed/invalid_audio_argument/audio_io_failed/adb_command_failed/adb_timeout。后台cleanup错误只存固定标识，status不携带原始异常。详细诊断只写host journal，unicode_escape后上限200字符、脱敏HTTP令牌；subprocess不记录完整命令/输出，只记录returncode/timeout。新增真实回环HTTP回归覆盖CalledProcessError/TimeoutExpired/任意设备文本、控制字符及令牌不得泄漏响应，后台status固定错误。149项全量离线回归、compileall、DDS检查通过。
 
 未更新Jetson音频主机服务，避免重启影响正在使用的音频；升级该修复需同步deploy/android_worker.py并按安装说明重启host服务。无运动/音频实机测试，无新增依赖、镜像或前端变更。
+
+
+## Review：限制直接MCP网络访问
+
+按用户既定参考驱动接口继续不添加逐运动confirm字段；该决定不等同于声称生命周期start提供逐动作人工确认。反馈指出的host-network MCP局域网直接可达问题成立，独立加固：共享run_driver只增加向后兼容的keyword-only listen_host（默认空字符串保持其他驱动行为），Y1 main固定传127.0.0.1，仍按localhost注册，端口15751不再监听机器人LAN/Wi-Fi。未修改框架或镜像依赖。loopback上的本机调用者仍可操作已start卡片，不把回环监听当本机认证。
+
+新增回归核对共享运行时显式/默认监听地址、Y1入口固定loopback及生命周期清理。151项Y1离线测试、6项共享vendor_runtime测试、compileall、DDS服务检查通过。Jetson192.168.123.15当前SSH连接超时，未同步或重启运行中驱动；须升级/重启新版本后核对ss仅显示127.0.0.1:15751，本轮无运动或音频测试。

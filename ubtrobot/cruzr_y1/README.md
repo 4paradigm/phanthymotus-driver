@@ -6,7 +6,7 @@
 
 - Jetson `eno1` 使用未占用的 `192.168.1.x/24`，不在该口设置默认网关；现场使用 `.77`。互联网走另一接口。
 - 导航板 `.4`、运控板 `.112`、Android 交互板 `.111`；正常驱动无需 SSH 私钥。SSH 仅供操作员维护，私钥留在 Jetson 用户 `~/.ssh/`，权限0600，不放镜像。
-- 使用 `deploy/service.yml`；MCP `http://localhost:15751/mcp`。父进程只加入 loopback DDS domain42；独立 reader 从 eno1/domain23 接收 `/odom`、`/imu`、`/scan`、可选 `/slam/pose`。
+- 使用 `deploy/service.yml`；MCP `http://localhost:15751/mcp`，**只监听127.0.0.1:15751**，不在eno1/Wi-Fi等LAN地址上接受直接MCP连接；同机host-network Core继续走localhost注册。父进程只加入 loopback DDS domain42；独立 reader 从 eno1/domain23 接收 `/odom`、`/imu`、`/scan`、可选 `/slam/pose`。
 - reader RPC `127.0.0.1:18748` 只允许本机；原生 gRPC 动态端口从 Registry 发现，rosbridge 位于 `.112:9090`。不向外网转发这些端口。
 - `CRUZR_Y1_ROBOT_INTERFACE/IP/DOMAIN`、`CRUZR_Y1_WORKER_URL` 可覆盖部署设置；源模型用 `plugins.model.urdf_path` 或 `CRUZR_Y1_URDF_PATH`，主进程与 reader 使用同一模型路径。
 
@@ -54,7 +54,7 @@
 - `stop_nav()`、`get_pose()`、`get_localization_quality()`、info/action_status。
 - Y1补充 `relocalize(x,y,yaw,timeout_ms)`，初始位姿可选，timeout1000–120000ms。
 
-按照本驱动的接口约定，不增加逐动作confirm/confirm_motion：平台按actuator策略处理确认，CanvasCard仅在显式start后允许执行；开启卡片不等于每个动作都经过一次新的人工确认。底层不会制造用户确认值。直接MCP访问者能控制已开启的卡片，平台鉴权/网络访问控制仍需由部署保证，不能把生命周期或地图密码当网络认证。
+按照本驱动的接口约定，不增加逐动作confirm/confirm_motion：平台按actuator策略处理确认，CanvasCard仅在显式start后允许执行；开启卡片不等于每个动作都经过一次新的人工确认。底层不会制造用户确认值。同机进程仍能直接调用MCP控制已开启卡片；loopback绑定阻止LAN直接连接，但不隔离本机用户/root。不要将该端口代理、端口转发或SSH隧道开放给不可信调用者，不能把生命周期或地图密码当网络认证。
 
 受保护建图、删除地图/标记保留天轶的password参数，但**没有默认密码**。部署时在私有 `plugins.controlled_spatial.password` 或卡片共享配置中设置；未配置或清空时拒绝受保护操作。configSchema和输入字段均标记password/sensitive，不返回配置值作为schema默认，不在info或worker请求中携带密码。升级后应重新设置私有密码，清理旧画布中可能保留的旧值。导航与地图操作仍受资源互斥、原厂空闲/定位状态和真实终态约束。
 
