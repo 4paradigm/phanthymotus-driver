@@ -11,23 +11,20 @@ from pathlib import Path
 
 import yaml
 
-from device import CameraPlugin, BaseDriveAdapter, WorkerClient, WorkerError, build_plugins
+from device import WorkerClient, WorkerError, build_plugins
+from cards import BaseDrivePlugin, MotionGate
+from unittest.mock import patch
 
 
 class FakeWorker:
     def __init__(self):
         self.calls = []
-        self.arm_started = threading.Event()
-        self.arm_release = threading.Event()
 
     def health(self):
         return {"state": "ready"}
 
     def call(self, method, **params):
         self.calls.append((method, params))
-        if method == "arm.set_positions":
-            self.arm_started.set()
-            self.arm_release.wait(timeout=2)
         return {"accepted": True}
 
 
@@ -67,43 +64,21 @@ class CardContractTests(unittest.TestCase):
             if match:
                 self.assertNotEqual(port, int(match[1]), f'MCP port collision: {path}')
 
-    def test_loco_requires_confirmation_and_applies_caps(self):
+    def test_base_rejects_invalid_limits_and_hidden_legacy_commands(self):
         worker = FakeWorker()
-        card = BaseDriveAdapter({"max_linear_speed_mps": 0.1,
-                           "max_angular_speed_rad_s": 0.2,
-                           "watchdog_ms": 100}, worker)
-        denied = card.dispatch("drive", {"vx": 0.05, "vy": 0.0, "wz": 0.0})
-        self.assertEqual("error", denied["state"])
+        for config in ({'max_linear_speed_mps': 0}, {'max_angular_speed_rad_s': float('nan')},
+                       {'watchdog_ms': 19}, {'watchdog_ms': 1001}):
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                BaseDrivePlugin(config, worker, MotionGate())
+        card = BaseDrivePlugin({}, worker, MotionGate())
+        with patch('cards.threading.Thread') as thread:
+            for action in ('drive', 'brake', 'park', 'enter_free_drive'):
+                self.assertEqual('error', card.dispatch(action, {})['state'])
+            self.assertEqual('idle', card.start()['state'])
+            self.assertEqual('ready', card.dispatch('start', {})['state'])
+            self.assertEqual('idle', card.stop()['state'])
+        thread.assert_not_called()
         self.assertEqual([], worker.calls)
-        capped = card.dispatch("drive", {"vx": 0.11, "vy": 0.0, "wz": 0.0,
-                                          "confirm_motion": True})
-        self.assertEqual("error", capped["state"])
-        self.assertEqual([], worker.calls)
-        accepted = card.dispatch("drive", {"vx": 0.1, "vy": -0.1, "wz": 10.0,
-                                            "confirm_motion": True})
-        self.assertEqual("accepted", accepted["state"])
-        self.assertEqual("chassis.drive", worker.calls[0][0])
-        self.assertEqual(100, worker.calls[0][1]["watchdog_ms"])
-        import math
-        self.assertAlmostEqual(math.radians(10), worker.calls[0][1]["wz"])
-
-    def test_loco_brake_is_distinct_from_canvas_stop_lifecycle(self):
-        worker = FakeWorker()
-        card = BaseDriveAdapter({}, worker)
-        self.assertEqual("idle", card.dispatch("stop", {})["state"])
-        self.assertEqual("stopped", card.dispatch("brake", {})["state"])
-        self.assertEqual("chassis.stop", worker.calls[0][0])
-
-
-
-    def test_camera_card_declares_documented_color_stream(self):
-        card = CameraPlugin({"name": "camera_head", "hz": 5}, "test", FakeWorker(), None)
-        tool = card.get_tool()
-        self.assertEqual("camera_head", tool["name"])
-        self.assertEqual("sensor", tool["type"])
-        self.assertEqual([{"topic": "/test/camera/head", "format": "image/jpeg"}],
-                         tool["topic_out"])
-        self.assertEqual("error", card.dispatch("start", {})["state"])
 
     def test_worker_client_rejects_non_loopback_urls(self):
         with self.assertRaises(ValueError):

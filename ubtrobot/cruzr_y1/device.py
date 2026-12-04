@@ -17,12 +17,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen, build_opener, HTTPSHandler, HTTPRedirectHandler
 
-from common.vendor_runtime import action_schema, tool
+from common.vendor_runtime import tool
 from telemetry import source_timing, camera_timing, set_message_stamp, display_fields
 
 
 class WorkerError(RuntimeError):
-    """The board-side ROSA worker rejected or could not complete a request."""
+    """The isolated factory reader rejected or could not complete a request."""
 
 
 class WorkerClient:
@@ -145,100 +145,18 @@ def _acp_notify(action_id: str, status: str, result: dict, tool_name: str) -> No
         print(f"[ACP] {tool_name} completion failed ({type(exc).__name__})", flush=True)
 
 
-class BaseDriveAdapter:
-    PREFIX = "base_drive"
-
-    def __init__(self, config: dict, worker: WorkerClient):
-        self._config = config
-        self._worker = worker
-        self._max_linear = float(config.get("max_linear_speed_mps", 0.8))
-        self._max_angular = float(config.get("max_angular_speed_rad_s", 1.0))
-        self._watchdog_ms = int(config.get("watchdog_ms", 100))
-        for key, value in (("max_linear_speed_mps", self._max_linear),
-                           ("max_angular_speed_rad_s", self._max_angular)):
-            if not math.isfinite(value) or value <= 0:
-                raise ValueError(f"{key} must be positive")
-        if not 20 <= self._watchdog_ms <= 1000:
-            raise ValueError("watchdog_ms must be between 20 and 1000")
-
-    def get_tool(self):
-        actions = {
-            "drive": (["vx", "vy", "wz", "confirm_motion"],
-                      "以受限速度驱动全向底盘一次；看门狗到期后自动停止。需要显式确认运动。"),
-            "brake": ([], "平稳停止底盘。"),
-            "park": ([], "在底盘静止后抱闸停车。"),
-            "enter_free_drive": (["confirm_motion"], "释放底盘制动进入自由推行模式。需要显式确认。"),
-            "info": ([], "读取底盘 worker 连接状态和官方设备信息。"),
-        }
-        props = {
-            "vx": {"type": "number", "description": "前进速度 (m/s)，正值向前。"},
-            "vy": {"type": "number", "description": "横移速度 (m/s)，正值向左。"},
-            "wz": {"type": "number", "description": "偏航角速度 (deg/s)，正值逆时针。"},
-            "confirm_motion": {"type": "boolean", "description": "确认清空 1.5 m 危险区并准备好急停。"},
-        }
-        for axis,cap,label in (('vx',self._max_linear,'前进速度，正值向前，m/s'),
-                               ('vy',self._max_linear,'横移速度，正值向左，m/s'),
-                               ('wz',math.degrees(self._max_angular),'偏航角速度，正值逆时针，deg/s')):
-            props[axis].update(minimum=-cap,maximum=cap,description=f'{label}；范围 [{-cap}, {cap}]。')
-        props['confirm_motion']['description'] = '布尔值 true/false；执行运动必须为 true，确认清空 1.5 m 危险区并准备好急停。'
-        schema = action_schema(actions, props)
-        schema.update({"x-resource": "base", "x-is-dangerous": True})
-        return tool("base_drive", "actuator", "Cruzr Y1 全向底盘控制；速度仅在保守软件上限内接受。", schema)
-
-    def start(self):
-        return None
-
-    def stop(self):
-        # Do not issue an unsolicited brake or mode transition from a canvas
-        # lifecycle callback. Explicit `brake` is available as a tool action.
-        return None
-
-    def dispatch(self, action: str, args: dict):
-        try:
-            if action == "start":
-                return {"state": "ready"}
-            if action == "stop":
-                return {"state": "idle"}
-            if action == "info":
-                return {"state": "ready", "worker": self._worker.health(),
-                        "chassis": self._worker.call("chassis.info"),
-                        "limits": {"max_linear_speed_mps": self._max_linear,
-                                   "max_angular_speed_deg_s": math.degrees(self._max_angular),
-                                   "watchdog_ms": self._watchdog_ms}}
-            if action == "drive":
-                _require_confirmation(args)
-                velocity = {axis: _finite_number(args.get(axis), axis)
-                            for axis in ("vx", "vy", "wz")}
-                if abs(velocity["vx"]) > self._max_linear or abs(velocity["vy"]) > self._max_linear:
-                    raise ValueError("linear velocity exceeds configured driver cap")
-                if abs(velocity["wz"]) > math.degrees(self._max_angular):
-                    raise ValueError("angular velocity exceeds configured driver cap (deg/s)")
-                velocity["wz"] = math.radians(velocity["wz"])
-                result = self._worker.call("chassis.drive", **velocity,
-                                           watchdog_ms=self._watchdog_ms)
-                return {"state": "accepted", "watchdog_ms": self._watchdog_ms, **result}
-            if action == "brake":
-                return {"state": "stopped", **self._worker.call("chassis.stop", if_driver_owned=args.get("if_driver_owned",False))}
-            if action == "park":
-                return {"state": "accepted", **self._worker.call("chassis.park")}
-            if action == "enter_free_drive":
-                _require_confirmation(args)
-                return {"state": "free_drive", **self._worker.call("chassis.enter_free_drive")}
-            return {"error": f"unknown action: {action}"}
-        except (ValueError, WorkerError) as exc:
-            return _failure(exc)
-
-
 def _sensor_ack(snapshot: dict, state: str) -> dict:
     """Lifecycle acknowledgement is separate from measured data readiness."""
     return {**snapshot, "data_state": snapshot["state"], "state": state}
 
 
 class CameraPlugin:
-    """Publish the documented Cruzr Y1 head RGB stream as an Agent Core sensor."""
+    """RGB acquisition/encoding worker owned by a multi-instance camera card."""
+    FORMAT = "image/jpeg"
+    Y_LUT = tuple(min(255, max(0, round((v-16)*255/219))) for v in range(256))
+    C_LUT = tuple(min(255, max(0, round((v-128)*255/224+128))) for v in range(256))
 
     def __init__(self, config: dict, namespace: str, worker: WorkerClient, ros2):
-        self._config = config
         self._namespace = namespace
         self._worker = worker
         self._ros2 = ros2
@@ -265,14 +183,6 @@ class CameraPlugin:
         self._pending_frame = None
         self._frames_replaced = 0
 
-    def get_tool(self):
-        return tool(
-            self._name,
-            "sensor",
-            f"Cruzr Y1 {self._camera_id} 彩色图像流；按设备能力查询实际流 ID，输出 JPEG。",
-            {"type": "object", "properties": {}},
-            topic_out=[{"topic": self._topic, "format": "image/jpeg"}],
-        )
 
     def _ensure_ros(self):
         if self._ros2 is None or self._ros2.ctx_core is None:
@@ -432,12 +342,10 @@ class CameraPlugin:
             luminance = Image.frombytes('L', (width, height), packed[0::2])
             cb = Image.frombytes('L', (width//2, height), packed[1::4])
             cr = Image.frombytes('L', (width//2, height), packed[3::4])
-            y_lut = [min(255, max(0, round((v-16)*255/219))) for v in range(256)]
-            c_lut = [min(255, max(0, round((v-128)*255/224+128))) for v in range(256)]
             size = (width, height)
-            image = Image.merge('YCbCr', (luminance.point(y_lut),
-                cb.resize(size, Image.Resampling.NEAREST).point(c_lut),
-                cr.resize(size, Image.Resampling.NEAREST).point(c_lut))).convert('RGB')
+            image = Image.merge('YCbCr', (luminance.point(CameraPlugin.Y_LUT),
+                cb.resize(size, Image.Resampling.NEAREST).point(CameraPlugin.C_LUT),
+                cr.resize(size, Image.Resampling.NEAREST).point(CameraPlugin.C_LUT))).convert('RGB')
         else:
             if encoding == "rgb8":
                 mode, raw_mode = "RGB", "RGB"
@@ -479,7 +387,7 @@ class CameraPlugin:
         model = raw.get('distortion_model', 'unknown')
         canonical_model = model if model in ('pinhole', 'fisheye', 'equidistant') else 'unknown'
         declaration = build(topic=self._topic, id='ubtrobot/cruzr_y1/'+self._name,
-                            format='image/depth-zlib' if self._stream_type == 'depth' else 'image/jpeg',
+                            format=self.FORMAT,
                             width=transform.get('output_width', width), height=transform.get('output_height', height),
                             K=k, D=raw.get('d') or raw.get('D'), distortion_model=canonical_model,
                             source='derived-from-K', vendor={
@@ -494,29 +402,17 @@ class CameraPlugin:
         if self._running and not self._last_error:
             state = "loading" if age is None else "stale" if age > 3 else "running"
         result = {"state": state, "age_s": age,
-                  "topic_out": [{"topic": self._topic, "format": "image/jpeg"}],
+                  "topic_out": [{"topic": self._topic, "format": self.FORMAT}],
                   "frames_published": self._frames, "frames_replaced": self._frames_replaced,
                   "metadata": dict(self._metadata), "camera_info": self._camera_info()}
         if self._last_error:
             result["message"] = self._last_error
         return result
 
-    def dispatch(self, action: str, args: dict):
-        del args
-        try:
-            if action == "start":
-                return self.start()
-            if action == "stop":
-                return self.stop()
-            if action in ("info", "read"):
-                return self._state()
-            return {"error": f"unknown action: {action}"}
-        except (ValueError, WorkerError, RuntimeError) as exc:
-            return _failure(exc)
-
 
 class DepthCameraPlugin(CameraPlugin):
-    """Publish a documented RGB-D camera depth stream as compressed 16UC1."""
+    """Depth acquisition/encoding worker; lossless compressed 16UC1."""
+    FORMAT = "image/depth-zlib"
 
     def __init__(self, config: dict, namespace: str, worker: WorkerClient, ros2):
         depth_config = dict(config)
@@ -527,11 +423,6 @@ class DepthCameraPlugin(CameraPlugin):
         super().__init__(depth_config, namespace, worker, ros2)
         self._topic = f"/{namespace}/camera/{config.get('name', 'camera_head').removeprefix('camera_')}/depth"
 
-    def get_tool(self):
-        return tool(self._name, "sensor",
-                    f"Cruzr Y1 {self._camera_id} 的 depth 深度图，输出压缩 16UC1。",
-                    {"type": "object", "properties": {}},
-                    topic_out=[{"topic": self._topic, "format": "image/depth-zlib"}])
 
     def _publish_frame(self, frame: dict):
         from std_msgs.msg import Header
@@ -594,26 +485,12 @@ class DepthCameraPlugin(CameraPlugin):
         except Exception as exc:
             self._last_error = str(exc)[:256]
 
-    def _state(self):
-        age = None if self._frame_received_at is None else time.monotonic() - self._frame_received_at
-        state = "error" if self._last_error else "idle"
-        if self._running and not self._last_error:
-            state = "loading" if age is None else "stale" if age > 3 else "running"
-        result = {"state": state, "age_s": age,
-                  "topic_out": [{"topic": self._topic, "format": "image/depth-zlib"}],
-                  "frames_published": self._frames, "frames_replaced": self._frames_replaced,
-                  "metadata": dict(self._metadata), "camera_info": self._camera_info()}
-        if self._last_error:
-            result["message"] = self._last_error
-        return result
-
 
 class _JsonSensorPlugin:
     FORMAT = "data/json"
     """Poll a documented ROSA sensor and publish its latest snapshot as JSON."""
 
     def __init__(self, config: dict, namespace: str, worker: WorkerClient, ros2):
-        self._config = config
         self._namespace = namespace
         self._worker = worker
         self._ros2 = ros2
@@ -884,7 +761,6 @@ class LidarSensorPlugin:
     DESCRIPTION = "Cruzr Y1 底盘前侧 2D 激光雷达 LaserScan。"
 
     def __init__(self, config, namespace, worker, ros2):
-        self._config = config
         self._namespace = namespace
         self._worker = worker
         self._ros2 = ros2

@@ -168,7 +168,7 @@ def main():
         server.daemon_threads = True
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        print(f'[external-ros] {local} -> {peer} domain={domain}; read-only RPC 127.0.0.1:{port}', flush=True)
+        print(f'[external-ros] {local} -> {peer} domain={domain}; factory RPC 127.0.0.1:{port}', flush=True)
         try:
             rclpy.spin(node)
         except (KeyboardInterrupt, ExternalShutdownException):

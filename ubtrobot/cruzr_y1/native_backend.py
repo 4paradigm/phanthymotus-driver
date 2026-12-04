@@ -120,12 +120,11 @@ class NativeBackend:
             self.rpc.call('navigation', CHASSIS, 'Drive', {'velocity': dict(zip(
                 ('linear_x', 'linear_y', 'angular_z'), values)), 'watchdog_timeout': watchdog*1_000_000})
             return {'accepted': True}
-        if method in ('chassis.stop', 'chassis.park', 'chassis.enter_free_drive'):
-            if method=='chassis.stop' and params.get('if_driver_owned') and not self._drive_active:
+        if method == 'chassis.stop':
+            if params.get('if_driver_owned') and not self._drive_active:
                 return {'accepted':True,'not_driver_owned':True}
             self._drive_checked_at = float('-inf')
-            name = {'chassis.stop': 'Stop', 'chassis.park': 'Park', 'chassis.enter_free_drive': 'EnterFreeDrive'}[method]
-            self.rpc.call('navigation', CHASSIS, name)
+            self.rpc.call('navigation', CHASSIS, 'Stop')
             self._drive_active=False
             return {'accepted': True}
         if method == 'joints.start':

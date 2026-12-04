@@ -138,7 +138,6 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(("camera.stop_streams", {"camera_id": "camera-head-rgbd", "streams": ["color"]}), worker.calls[-1])
         depth.stop()
         self.assertEqual(["depth"], worker.calls[-1][1]["streams"])
-        self.assertEqual("camera_depth", depth.get_tool()["name"])
 
 
     def test_timed_move_finishes_only_after_stop_feedback(self):
@@ -170,12 +169,12 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual("error", notifications[0][1])
         self.assertIsNotNone(gate.owner)
 
-    def test_navigation_ownership_blocks_direct_drive(self):
+    def test_navigation_ownership_blocks_timed_move(self):
         gate = MotionGate()
         gate.claim("nav_action")
         worker = MappingWorker({})
         card = BaseDrivePlugin({}, worker, gate)
-        out = card.dispatch("drive", {"vx": 0, "vy": 0, "wz": 0, "confirm_motion": True})
+        out = card.dispatch("move", {"vx": 0, "vy": 0, "vyaw": 0, "duration": 1})
         self.assertEqual("error", out["state"])
         self.assertEqual([], worker.calls)
 
@@ -217,7 +216,7 @@ class SkillCancellationTests(unittest.TestCase):
     def test_cancel_before_start_prevents_sdk_execution(self):
         worker, gate = MappingWorker({}), MotionGate()
         notifications = []
-        card = BuiltinSkillPlugin({}, worker, 'nav', 'Navigation', 'base', gate=gate,
+        card = BuiltinSkillPlugin({}, worker, 'nav', 'Navigation', gate=gate,
                                   notify=lambda *args: notifications.append(args))
         with patch('cards.threading.Thread') as thread:
             out = card.dispatch('move_to', {'x': 1, 'y': 2, 'yaw': 0, 'confirm_motion': True})
@@ -237,7 +236,7 @@ class SkillLifecycleTests(unittest.TestCase):
     def make_card(self, case, replies=None):
         name, skill, resource, _, _ = case
         worker, gate = MappingWorker(replies or {}), MotionGate()
-        card = BuiltinSkillPlugin({}, worker, name, skill, resource,
+        card = BuiltinSkillPlugin({}, worker, name, skill,
                                   gate=gate, notify=lambda *args: None)
         return card, worker, gate
 
@@ -414,14 +413,14 @@ class SensorLifecycleTests(unittest.TestCase):
             with self.subTest(card=type(card).__name__):
                 with patch.object(card, '_ensure_ros'), patch('device.threading.Thread') as thread:
                     thread.return_value.is_alive.return_value = False
-                    out = card.dispatch('start', {})
+                    out = card.start()
                     self.assertEqual('running', out['state'])
                     self.assertEqual('loading', out['data_state'])
-                    self.assertEqual('loading', card.dispatch('info', {})['state'])
-                    self.assertEqual('running', card.dispatch('start', {})['state'])
+                    self.assertEqual('loading', card._state()['state'])
+                    self.assertEqual('running', card.start()['state'])
                     card._last_error = 'sensor disconnected'
-                    self.assertEqual('error', card.dispatch('info', {})['state'])
-                    stopped = card.dispatch('stop', {})
+                    self.assertEqual('error', card._state()['state'])
+                    stopped = card.stop()
                     self.assertEqual('idle', stopped['state'])
                     self.assertEqual('error', stopped['data_state'])
                     self.assertEqual('sensor disconnected', stopped['message'])

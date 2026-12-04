@@ -21,8 +21,8 @@ class LocalizationWorkflow(BuiltinSkillPlugin):
 class ControlledSpatial:
     def __init__(self,config,worker,gate):
         self.worker,self.gate,self.lock=worker,gate,threading.RLock()
-        self.navigation=BuiltinSkillPlugin(config,worker,'controlled_spatial','Navigation','base',gate=gate,require_confirmation=False)
-        self.localization=LocalizationWorkflow(config,worker,'controlled_spatial','Localization','base',gate=gate,require_confirmation=False)
+        self.navigation=BuiltinSkillPlugin(config,worker,'controlled_spatial','Navigation',gate=gate,require_confirmation=False)
+        self.localization=LocalizationWorkflow(config,worker,'controlled_spatial','Localization',gate=gate,require_confirmation=False)
         password=config.get('password')
         if password is not None and not isinstance(password,str):
             raise ValueError('configured_password_must_be_string')

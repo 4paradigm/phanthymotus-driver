@@ -55,7 +55,7 @@ class PublicInterfaces(unittest.TestCase):
         self.assertNotIn('vendor_action_id',props)
         self.assertIn('greetings',props['posture_preset']['enum'])
         with self.assertRaises(ValueError):card._instruction({'gesture':'arbitrary_shell'})
-        self.assertEqual('avatar/greetings',card._instruction({'gesture':'greetings'})['actionId'])
+        self.assertEqual('avatar/greetings',card._instruction({'preset_id':'greetings'})['actionId'])
 
     def test_lifting_matches_panther_position_contract_and_limits(self):
         worker=Mock();card=LiftPlugin({},worker,MotionGate())
@@ -136,7 +136,7 @@ class PublicInterfaces(unittest.TestCase):
         self.assertEqual('双臂平举',labels['avatar_home'])
         self.assertIn('clamp_avatar_ready_short_side',labels)
         self.assertIn('clamp_avatar_ready_long_side',labels)
-        self.assertEqual('avatar/clamp_avatar_ready_short_side',arm._instruction({'gesture':'short_side_ready'})['actionId'])
-        self.assertEqual('avatar/clamp_avatar_ready_long_side',arm._instruction({'gesture':'long_side_ready'})['actionId'])
-        self.assertNotEqual(arm._instruction({'gesture':'short_side_ready'}),arm._instruction({'gesture':'long_side_ready'}))
+        self.assertEqual('avatar/clamp_avatar_ready_short_side',arm._instruction({'preset_id':'clamp_avatar_ready_short_side'})['actionId'])
+        self.assertEqual('avatar/clamp_avatar_ready_long_side',arm._instruction({'preset_id':'clamp_avatar_ready_long_side'})['actionId'])
+        self.assertNotEqual(arm._instruction({'preset_id':'clamp_avatar_ready_short_side'}),arm._instruction({'preset_id':'clamp_avatar_ready_long_side'}))
         worker.call.assert_not_called()

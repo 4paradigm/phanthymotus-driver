@@ -12,7 +12,7 @@ from common.odom import build_interface, build_sample
 from telemetry import source_timing, display_fields
 from joint_contract import model_path, lift_identity
 from common.vendor_runtime import action_schema, tool
-from device import (_JsonSensorPlugin, BaseDriveAdapter, WorkerError, _finite_number,
+from device import (_JsonSensorPlugin, WorkerError, _finite_number,
                     _require_confirmation, _acp_notify)
 
 
@@ -139,7 +139,6 @@ class ModelPlugin:
                 'factored_origin_joints':factored}
 
 
-
 class LocoStatePlugin(_JsonSensorPlugin):
     PREFIX = "loco_state"
     DESCRIPTION = "Cruzr Y1 当前位姿展示 + Navi motus.odom/1 里程计；明确区分 map 定位与 odom。"
@@ -257,9 +256,18 @@ class MotionGate:
                 self.owner = None
 
 
-class BaseDrivePlugin(BaseDriveAdapter):
+class BaseDrivePlugin:
     def __init__(self, config, worker, gate, notify=None):
-        super().__init__(config, worker)
+        self._worker = worker
+        self._max_linear = float(config.get("max_linear_speed_mps", 0.8))
+        self._max_angular = float(config.get("max_angular_speed_rad_s", 1.0))
+        self._watchdog_ms = int(config.get("watchdog_ms", 100))
+        for key, value in (("max_linear_speed_mps", self._max_linear),
+                           ("max_angular_speed_rad_s", self._max_angular)):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{key} must be positive")
+        if not 20 <= self._watchdog_ms <= 1000:
+            raise ValueError("watchdog_ms must be between 20 and 1000")
         self.gate = gate
         self.notify = notify or _acp_notify
         self._active = None
@@ -294,22 +302,22 @@ class BaseDrivePlugin(BaseDriveAdapter):
     def dispatch(self, action, args):
         with self._lock:
             try:
-                if action in ("stop", "brake", "stop_move"):
+                if action in ("stop", "stop_move"):
                     with self.gate.lock:
                         owner = self.gate.owner
                         owns_move = bool(owner and owner.startswith("cruzr_move_") and
                                          (self._active is None or self._active[0] == owner))
-                        if action in ("stop", "stop_move") and not owns_move:
+                        if not owns_move:
                             # Card-local cancellation must not brake another card.
-                            # Explicit brake remains a chassis-wide command.
                             return {"state": "idle"}
                         ident = self._active[0] if self._active else owner
                         if self._active:
                             self._active[1].set()
-                        result = super().dispatch("brake", {**args,"if_driver_owned": action != "brake"})
-                        if result.get("state") == "error":
-                            return {**result, "action_id": ident, "physical_state": "unknown",
-                                    "terminal_confirmed": False}
+                        try:
+                            result = {"state": "stopped", **self._worker.call("chassis.stop", if_driver_owned=True)}
+                        except WorkerError as exc:
+                            return {"state": "error", "error": str(exc), "action_id": ident,
+                                    "physical_state": "unknown", "terminal_confirmed": False}
                         stationary = self._worker.call("chassis.status").get("moving") is False
                         if stationary and not self._active and owner and owner.startswith("cruzr_move_"):
                             # An active thread still owes its final stop and ACP;
@@ -336,11 +344,6 @@ class BaseDrivePlugin(BaseDriveAdapter):
                     self._active = (ident, cancelled)
                     threading.Thread(target=self._move, args=(ident, cancelled, duration, velocity), daemon=True).start()
                     return {"state": "moving", "action_id": ident}
-                if action in ("drive", "park", "enter_free_drive"):
-                    with self.gate.lock:
-                        if self.gate.owner:
-                            raise ValueError("base_busy:" + self.gate.owner)
-                        return super().dispatch(action, args)
                 if action == 'move_relative':
                     with self.gate.lock:
                         if self.gate.owner:raise ValueError('base_busy:'+self.gate.owner)
@@ -356,7 +359,15 @@ class BaseDrivePlugin(BaseDriveAdapter):
                     self.gate.claim(ident);self._active=(ident,cancelled)
                     threading.Thread(target=self._relative,args=(ident,cancelled,target,speed),daemon=True).start()
                     return {'state':'moving','action_id':ident}
-                return super().dispatch(action, args)
+                if action == 'start':
+                    return {'state': 'ready'}
+                if action == 'info':
+                    return {'state': 'ready', 'worker': self._worker.health(),
+                            'chassis': self._worker.call('chassis.info'),
+                            'limits': {'max_linear_speed_mps': self._max_linear,
+                                       'max_angular_speed_deg_s': math.degrees(self._max_angular),
+                                       'watchdog_ms': self._watchdog_ms}}
+                return {'state': 'error', 'error': 'unknown_action:' + action}
             except (ValueError, WorkerError) as exc:
                 return {"state": "error", "error": str(exc)}
 
@@ -388,6 +399,9 @@ class BaseDrivePlugin(BaseDriveAdapter):
             with self._lock:
                 self._active = None
             self.notify(ident, status, result, "base_drive")
+
+    def start(self):
+        return {'state': 'idle'}
 
     def stop(self):
         return self.dispatch("stop", {})
@@ -455,16 +469,15 @@ class BaseDrivePlugin(BaseDriveAdapter):
             self.notify(ident,status,result,'base_drive')
 
 
-
 class BuiltinSkillPlugin:
-    """Navigation, localization and lift share one documented workflow adapter."""
-    def __init__(self, config, worker, name, skill, resource, gate=None, notify=None, require_confirmation=True):
+    """Internal workflow runner for navigation, localization and factory presets."""
+    def __init__(self, config, worker, name, skill, gate=None, notify=None, require_confirmation=True):
         self.config, self.worker = config, worker
         # Public Y1 cards use CanvasCard admission and Core actuator policy.
         # Keep explicit per-call confirmation only for legacy/internal clients
         # that opt into this contract; never synthesize an acknowledgement.
         self.require_confirmation = require_confirmation
-        self.name, self.skill, self.resource = name, skill, resource
+        self.name, self.skill = name, skill
         self.gate, self.notify = gate, notify or _acp_notify
         self.lock = threading.RLock()
         self.active, self.latest = None, None
@@ -474,25 +487,6 @@ class BuiltinSkillPlugin:
     def _action_name(self):
         return "move_to" if self.skill == "Navigation" else "localize"
 
-    def get_tool(self):
-        action = self._action_name()
-        actions = {action: (["confirm_motion"], "调用机器人已注册的内置技能，终态通过 ACP 上报。"),
-                   "info": ([], "查看当前 action_id 和执行状态。"),
-                   "list": ([], "查询真实技能目录和指令 schema。"),
-                   "cancel": ([], "请求停止本卡创建的工作流，等待终态。"),
-                   "action_status": ([], "读取本卡工作流状态，恢复通信后确认终态。")}
-        props = dict(x={'type':'number','description':'地图 X 坐标，米；有限实数，须在当前地图范围内。'},
-                     y={'type':'number','description':'地图 Y 坐标，米；有限实数，须在当前地图范围内。'},
-                     yaw={'type':'number','description':'朝向，弧度；有限实数，常用范围 [-π, π]。'},
-                     map_uuid={'type':'string','description':'list_maps 返回的已有地图 UUID。'},
-                     speed={'type':'number','exclusiveMinimum':0,'maximum':float(self.config.get('max_speed_mps',.1)),
-                            'description':f"线速度，m/s；范围 (0, {self.config.get('max_speed_mps',.1)}]。"},
-                     confirm_motion={'type':'boolean','description':'true/false；执行必须为 true，确认运动区域安全并准备急停。'})
-        params = ["x", "y", "yaw", "map_uuid", "speed", "confirm_motion"] if self.skill == "Navigation" else ["confirm_motion"]
-        actions[action] = (params, actions[action][1])
-        schema = action_schema(actions, props)
-        schema.update({"x-resource": self.resource, "x-completion": {"actions": [action], "timeout": 310}})
-        return tool(self.name, "actuator", f"Cruzr Y1 内置 {self.skill}；通过目录发现版本，使用官方工作流执行并观察终态。", schema)
 
     def start(self):
         return self.dispatch("start", {})
@@ -533,8 +527,6 @@ class BuiltinSkillPlugin:
                             "physical_state": "cancelling", "terminal_confirmed": False}
                 if action == "info":
                     return {"state": "running" if self.active else "idle", "active": self.active, "latest": self.latest}
-                if action == "list":
-                    return self.worker.call("skills.list")
                 if action == "cancel":
                     self.cancel_requested.set()
                     return self.worker.call("skills.stop", action_id=self.active) if self.active and self.started else {"state": "cancelling" if self.active else "idle"}
@@ -624,22 +616,11 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
         'planning_example_parameters_not_verified':'示例用途待确认',
         'simulation_preset_not_verified':'仿真用途待确认',
     }
-    GESTURES = {
-        'greetings':('挥手问候','avatar/greetings'),
-        'arms_down':('双臂下垂','avatar/avatar_downward'),
-        'ready':('双臂准备姿态','avatar/clamp_avatar_ready'),
-        'home':('双臂平举','avatar/avatar_home'),
-        'navigation_ready':('搬运导航准备姿态','avatar/clamp_avatar_ready_for_nav'),
-        'short_side_ready':('短边夹持准备','avatar/clamp_avatar_ready_short_side'),
-        'long_side_ready':('长边夹持准备','avatar/clamp_avatar_ready_long_side'),
-    }
-
     NAME = 'arm_gesture'
-    DESCRIPTION = 'Y1原厂动作：先用action选择类别，再从该类动作下拉选择预设。标为未接通的项目仅供查看，执行会明确拒绝；不是任意关节角度控制。'
-    PARAMETER = 'gesture'
+    DESCRIPTION = 'Y1原厂动作：先用action选择类别，再从该类动作下拉选择预设。受限项目标注具体原因并拒绝执行；不是任意关节角度控制。'
 
     def __init__(self, config, worker, gate):
-        super().__init__(config, worker, self.NAME, 'Motion', 'body', gate=gate, require_confirmation=False)
+        super().__init__(config, worker, self.NAME, 'Motion', gate=gate, require_confirmation=False)
 
     def get_tool(self):
         actions,properties={},{}
@@ -665,37 +646,29 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
             key=category['id']
             schema['x-action-params'][key]['required']=[key+'_preset']
         schema.update({'x-resource':['base','torso','arm_l','arm_r'],'x-is-dangerous':True,
-                       'x-completion':{'actions':[c['id'] for c in self.CATEGORIES]+['execute'],'timeout':310},
+                       'x-completion':{'actions':[c['id'] for c in self.CATEGORIES],'timeout':310},
                        'x-hooks':{'on_interrupt_motion':{'action':'cancel'},'on_interrupt_all':{'action':'cancel'}}})
         return tool(self.NAME,'actuator',self.DESCRIPTION,schema)
 
     def dispatch(self,action,args):
-        if action=='list':
-            return {'state':'error','error':'unknown action:list'}
         category=next((c for c in self.CATEGORIES if c['id']==action),None)
         if category:
             selected=args.get(action+'_preset')
             if not isinstance(selected,str) or not any(p['id']==selected for p in category['presets']):
                 return {'state':'error','error':'select_preset_from_category:'+action}
             return super().dispatch('execute',{'preset_id':selected})
+        if action not in ('start', 'stop', 'cancel', 'action_status', 'info'):
+            return {'state': 'error', 'error': 'unknown action:' + action}
         return super().dispatch(action,args)
 
     def _instruction(self,args):
-        if 'preset_id' in args:
-            selected=args['preset_id']
-            if not isinstance(selected,str) or selected not in self.PRESETS:
-                raise ValueError('select_preset_from_category')
-            preset=self.PRESETS[selected]
-            if preset.get('blocked_reason'):
-                raise ValueError('preset_not_available:'+self.BLOCKED_REASONS[preset['blocked_reason']])
-            # Multi-stage factory jobs need more than the old 30s gesture
-            # budget, but must still finish before the 290s supervisor limit.
-            return {'actionId':'avatar/'+selected,'args':{},'completionTimeoutMs':280000}
-        # Retain old execute(gesture) calls for already-saved workflows. The
-        # canvas advertises only categories, never two competing selectors.
-        gesture=args.get(self.PARAMETER)
-        if gesture not in self.GESTURES:raise ValueError('select_gesture_from_list')
-        return {'actionId':self.GESTURES[gesture][1],'args':{},'completionTimeoutMs':30000}
+        selected = args.get('preset_id')
+        if not isinstance(selected, str) or selected not in self.PRESETS:
+            raise ValueError('select_preset_from_category')
+        preset = self.PRESETS[selected]
+        if preset.get('blocked_reason'):
+            raise ValueError('preset_not_available:' + self.BLOCKED_REASONS[preset['blocked_reason']])
+        return {'actionId': 'avatar/' + selected, 'args': {}, 'completionTimeoutMs': 280000}
 
     def _action_name(self):
         return 'execute'

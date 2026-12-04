@@ -88,6 +88,14 @@ class MotionCategoryTests(unittest.TestCase):
             self.assertEqual('running',wrapped.dispatch('posture',args)['state'])
             thread.assert_called_once()
 
+    def test_removed_legacy_execute_is_rejected_without_side_effects(self):
+        with patch('cards.threading.Thread') as thread:
+            for args in ({'gesture': 'greetings'}, {'preset_id': 'greetings'}):
+                self.assertEqual('error', self.card.dispatch('execute', args)['state'])
+            thread.assert_not_called()
+        self.worker.call.assert_not_called()
+        self.assertIsNone(self.gate.owner)
+
     def test_image_contains_runtime_catalog(self):
         self.assertIn('COPY resource/motion_presets.json /work/resource/motion_presets.json',
                       Path(__file__).with_name('Dockerfile').read_text())

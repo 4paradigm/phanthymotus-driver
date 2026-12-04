@@ -54,7 +54,7 @@ class PasswordPolicyTests(unittest.TestCase):
         import yaml
         config=yaml.safe_load(Path(__file__).with_name('config.yaml').read_text())
         self.assertNotIn('password',config['plugins']['controlled_spatial'])
-        actions={'base_drive':('move',{'duration':1}), 'arm_gesture':('execute',{'gesture':'greetings'}),
+        actions={'base_drive':('move',{'duration':1}), 'arm_gesture':('posture',{'posture_preset':'greetings'}),
                  'lifting':('set_position',{'position_m':0}), 'controlled_spatial':('navigate_to_pose',{'x':0,'y':0,'yaw':0})}
         for plugin in build_plugins(config,'test',None):
             name=plugin.get_tool()['name']
@@ -67,8 +67,8 @@ class PasswordPolicyTests(unittest.TestCase):
 
     def test_gesture_does_not_synthesize_a_confirmation_argument(self):
         card=FactoryMotionPlugin({},Mock(),MotionGate())
-        args={'gesture':'greetings'}
+        args={'posture_preset':'greetings'}
         with patch('cards.BuiltinSkillPlugin.dispatch',return_value={'state':'running'}) as dispatch:
-            card.dispatch('execute',args)
-        self.assertEqual(('execute',args),dispatch.call_args.args)
+            card.dispatch('posture',args)
+        self.assertEqual(('execute',{'preset_id':'greetings'}),dispatch.call_args.args)
         self.assertNotIn('confirm_motion',args)
