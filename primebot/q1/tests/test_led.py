@@ -387,26 +387,33 @@ class CardTests(unittest.TestCase):
             self.assertIsNone(bundle.dispatch(name, {"action": "stand_up", "confirm": True}))
 
     def test_standard_build_context_includes_led_imports(self):
-        from deploy import q1
-        def inspect_context(*command):
-            context = Path(command[-1])
-            for filename in ("led.py", "led_robot.py", "main.py", "common/vendor_runtime.py",
-                             "deploy/led_debug.py", "deploy/led_debug.yaml"):
-                self.assertTrue((context / filename).is_file(), filename)
-            for filename in ("preset_postures.py", "preset_robot.py", "motion_state.py", "motion_msgs"):
-                self.assertFalse((context / filename).exists(), filename)
-            self.assertIn("from led import LedCard", (context / "main.py").read_text())
-            dockerfile = (context / "Dockerfile").read_text()
-            self.assertIn("led.py led_robot.py", dockerfile)
-            self.assertIn("COPY deploy/led_debug.py deploy/led_debug.yaml primebot/q1/deploy/", dockerfile)
-            self.assertIn("@sha256:", dockerfile)
-            for line in dockerfile.splitlines():
-                if line.startswith("COPY ") and not line.startswith("COPY --from="):
-                    for source in line.split()[1:-1]:
-                        self.assertTrue((context / source).exists(), source)
-        with patch("deploy.q1.command", side_effect=inspect_context) as command:
-            q1.build(NS(base_image=None, image="q1-test:local"))
-        command.assert_called_once()
+        import yaml
+
+        driver = Path(__file__).resolve().parents[1]
+        manifest = yaml.safe_load((driver / "driver.yaml").read_text(encoding="utf-8"))
+        extras = {(driver / value).resolve().name: (driver / value).resolve()
+                  for value in manifest.get("build_context_extras", [])}
+
+        def context_source(source):
+            relative = Path(source)
+            root = extras.get(relative.parts[0])
+            return root.joinpath(*relative.parts[1:]) if root else driver / relative
+
+        for filename in ("led.py", "led_robot.py", "main.py", "common/vendor_runtime.py",
+                         "deploy/led_debug.py", "deploy/led_debug.yaml"):
+            self.assertTrue(context_source(filename).is_file(), filename)
+        for filename in ("preset_postures.py", "preset_robot.py", "motion_state.py", "motion_msgs"):
+            self.assertFalse(context_source(filename).exists(), filename)
+        self.assertIn("from led import LedCard", (driver / "main.py").read_text(encoding="utf-8"))
+        dockerfile = (driver / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("led.py led_robot.py", dockerfile)
+        self.assertIn("COPY deploy/led_debug.py deploy/led_debug.yaml primebot/q1/deploy/", dockerfile)
+        self.assertIn("@sha256:", dockerfile)
+        for line in dockerfile.splitlines():
+            if line.startswith("COPY ") and not line.startswith("COPY --from="):
+                for source in line.split()[1:-1]:
+                    with self.subTest(source=source):
+                        self.assertTrue(context_source(source).exists(), source)
 
     def test_standard_bundle_exposes_battery_and_light_without_motion_dependencies(self):
         # Stub only the unchanged ROS battery boundary; load the actual entry point
