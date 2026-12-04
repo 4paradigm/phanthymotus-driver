@@ -1,10 +1,12 @@
 """Motus MCP entry point for the PrimeBot Q1 Explorer."""
 from common.vendor_runtime import run_driver
 from battery import BatteryCard
+from loco_state import LocoStateCard
 
 
 def build_plugins(config, namespace, ros):
-    return [BatteryCard(namespace, ros, config["ros"]["robot_domain_id"])]
+    state = LocoStateCard(namespace, ros)
+    return [state, BatteryCard(namespace, ros, config["ros"]["robot_domain_id"], state.samples)]
 
 
 if __name__ == "__main__":
