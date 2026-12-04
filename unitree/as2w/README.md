@@ -217,13 +217,19 @@ as black. An error hook can preempt either manual RGB or `off`.
 
 Automatic interaction feedback uses the platform's existing hooks:
 
-| Hook | State | Default RGB | Timeout to idle |
+| Hook | State | Default effect (same as G1) | Timeout to idle |
 | --- | --- | --- | --- |
-| `on_idle` | `idle` | White `(96, 96, 96)` | None |
+| `on_idle` | `idle` | Release control (stop RGB refreshes) | None |
 | `on_hearing` | `hearing` | Green `(0, 255, 80)` | 1.2 seconds |
-| `on_thinking` | `thinking` | Blue `(0, 0, 255)` | 60 seconds |
+| `on_thinking` | `thinking` | Breathing cyan/blue/purple/magenta gradient | 60 seconds |
 | `on_speaking` | `speaking` | Cyan `(129, 216, 208)` | 120 seconds |
 | `on_error` | `error` | Red `(255, 0, 0)` | 3 seconds |
+
+The default thinking effect follows G1's palette `(0,200,255)`, `(80,40,255)`,
+`(180,0,255)`, `(255,0,180)` and its interpolation and breathing timing. The
+existing worker refreshes this effect every 0.03 seconds; fixed colors keep the
+0.5-second keepalive. Default idle sends no RGB commands, leaving the firmware
+to restore its own effect. This differs from `off`, which keeps sending black.
 
 Feedback is enabled initially and starts with the first hook. State scheduling
 follows G1's priority order: `error > speaking > thinking > hearing > idle`.
@@ -242,15 +248,19 @@ be selected through `state` or previewed through `set_color`.
 
 `set_color.target=idle/hearing/thinking/speaking/error` saves that state's RGB,
 selects it for preview regardless of current priority, and enables automatic
-feedback. `auto` resumes the unexpired interaction state; `off` enters manual
+feedback. A custom idle color stays lit, and a custom thinking color replaces
+the gradient with a fixed RGB. `auto` resumes the unexpired interaction state;
+`off` enters manual
 mode and keeps black alive unless an error preempts it. `stop` disables
 refreshing and all hooks, including errors, cannot restart it; `start`, `auto`,
 `set_color`, or `off` restores output. Color settings last until the driver
 restarts.
 
-`info` reports mode, interaction state, palette, selected color and the last SDK
-result. Automatic updates and previews are asynchronous and may skip intermediate
-states; returned colors describe the selected command, not a physical readback.
+`info` reports mode, interaction state, palette, last selected color and the last
+SDK result. In `state_colors`, `null` for idle or thinking means the default
+release or gradient effect; custom colors are RGB arrays. Automatic updates and
+previews are asynchronous and may skip intermediate states. After idle releases
+control, `color` retains the last selected command; it is not a physical readback.
 
 `vision_capture` subscribes to that existing
 `/<namespace>/camera/front` JPEG stream; it never creates another Unitree

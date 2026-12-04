@@ -1761,11 +1761,12 @@ _AS2_JOINT_NAMES = [
 class LedPlugin:
     PREFIX = "led"
     KEEPALIVE_INTERVAL_S = 0.5
+    THINKING_INTERVAL_S = 0.03
     ERROR_HOLD_S = 3.0
     STATE_COLORS = {
-        "idle": (96, 96, 96),
+        "idle": None,  # G1's default idle releases LED control.
         "hearing": (0, 255, 80),
-        "thinking": (0, 0, 255),
+        "thinking": None,  # G1's default thinking uses a breathing gradient.
         "speaking": (129, 216, 208),
         "error": (255, 0, 0),
     }
@@ -1791,7 +1792,7 @@ class LedPlugin:
 
     def get_tool(self):
         return {"name": "led", "type": "actuator", "multiInstance": False,
-                "description": "AS2 RGB LED with configurable interaction-state colors (idle, hearing, thinking, speaking, error), state priority/timeouts and manual RGB control. These states do not indicate robot task outcomes.",
+                "description": "AS2 RGB LED with G1 default state effects: idle releases control, thinking uses a breathing gradient, and hearing/speaking/error use fixed colors. Each state supports a custom fixed RGB. These states do not indicate robot task outcomes.",
                 "inputSchema": {"type": "object", "properties": {
                     "action": {"type": "string", "enum": ["set_color", "off", "auto", "state", "info"]},
                     "target": {"type": "string", "enum": ["default", *self.STATE_COLORS], "default": "default", "description": "default sets manual RGB; other targets save the color and request an asynchronous state preview in automatic mode."},
@@ -1816,7 +1817,9 @@ class LedPlugin:
             restarting = not self._enabled
             self._enabled = True
             if restarting and self._mode == "auto":
-                self._color = list(self._state_colors[self._current_state()])
+                color = self._semantic_rgb()
+                if color is not None:
+                    self._color = list(color)
             if not restarting and not allow_black and not any(self._color):
                 return
             if (self._keepalive_thread is not None
@@ -1847,10 +1850,25 @@ class LedPlugin:
             return "idle"
         return self._state
 
+    def _semantic_rgb(self):
+        state = self._current_state()
+        color = self._state_colors[state]
+        if state != "thinking" or color is not None:
+            return color
+        # Match G1's palette, interpolation and breathing period.
+        palette = [(0, 200, 255), (80, 40, 255), (180, 0, 255), (255, 0, 180)]
+        step = (time.monotonic() - self._state_ts) / self.THINKING_INTERVAL_S
+        pos = (step % 200) / 50
+        idx, frac = int(pos), pos % 1
+        brightness = .3 + .7 * (.5 + .5 * math.sin(step * .06))
+        return tuple(int((palette[idx][i] * (1 - frac) + palette[(idx + 1) % 4][i] * frac) * brightness)
+                     for i in range(3))
+
     def _info(self):
         return {"state": "idle" if not self._enabled else "error" if self._error else "ready",
                 "mode": self._mode, "interaction_state": self._current_state(),
-                "state_colors": {state: list(color) for state, color in self._state_colors.items()},
+                "state_colors": {state: list(color) if color is not None else None
+                                 for state, color in self._state_colors.items()},
                 "color": list(self._color), "ret": self._last_ret,
                 "error": self._error}
 
@@ -1863,7 +1881,10 @@ class LedPlugin:
                 if not self._enabled or (stop is not None and stop.is_set()):
                     return
                 if self._mode == "auto":
-                    self._color = list(self._state_colors[self._current_state()])
+                    color = self._semantic_rgb()
+                    if color is None:
+                        return
+                    self._color = list(color)
                 color = tuple(self._color)
             try:
                 result = self._proxy.Audio_LedControl(*color)
@@ -1880,7 +1901,10 @@ class LedPlugin:
 
     def _keepalive(self, stop, wake):
         while not stop.is_set():
-            wake.wait(self.KEEPALIVE_INTERVAL_S)
+            with self._lock:
+                thinking = (self._mode == "auto" and self._current_state() == "thinking"
+                            and self._state_colors["thinking"] is None)
+            wake.wait(self.THINKING_INTERVAL_S if thinking else self.KEEPALIVE_INTERVAL_S)
             wake.clear()
             if stop.is_set():
                 return
@@ -1920,7 +1944,9 @@ class LedPlugin:
                 else:
                     self._mode = "auto"
                     self._enabled = True
-                self._color = list(self._state_colors[self._current_state()])
+                color = self._semantic_rgb()
+                if color is not None:
+                    self._color = list(color)
                 self.start(allow_black=True)
                 self._keepalive_wake.set()
                 return {**self._info(), "action": action}
