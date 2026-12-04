@@ -509,6 +509,11 @@ class VisitorSite:
                 pages, total, row_count, page_size = _page_info(payload)
                 if row_count is not None:
                     seen_rows += row_count
+                if pages is not None and pages > _QUERY_MAX_PAGES:
+                    raise SiteError(
+                        "query_incomplete",
+                        f"访客查询共 {pages} 页，超过 {_QUERY_MAX_PAGES} 页上限，结果不完整，请在前台访客网页核对",
+                    )
                 if row_count == 0:
                     break
                 if pages is not None:
@@ -525,6 +530,11 @@ class VisitorSite:
                     count = row_count if row_count is not None else len(page_visits)
                     if count < effective_size or (page_num > 1 and len(combined) == before):
                         break
+            else:
+                raise SiteError(
+                    "query_incomplete",
+                    f"访客查询超过 {_QUERY_MAX_PAGES} 页上限，结果不完整，请在前台访客网页核对",
+                )
         return page, list(combined.values())
 
     def visits(self, day: str) -> list[Visit]:

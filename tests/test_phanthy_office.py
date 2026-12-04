@@ -408,6 +408,35 @@ def test_visitor_site_paginates_with_total_only_and_with_page_size_fallback(tmp_
     assert requested3 == [1, 2]
 
 
+def test_visitor_site_rejects_incomplete_query_beyond_max_pages(tmp_path):
+    # Metadata explicitly reports more than _QUERY_MAX_PAGES (50): fail instead of silently truncating.
+    too_many_pages = {
+        1: {"data": {"pages": 51, "total": 5100, "list": [
+            _booking("B1", "g1", "甲", "2026-12-04 09:00", "0"),
+        ]}},
+    }
+    site, requested = _paginated_site(tmp_path, too_many_pages)
+    w = worker.Worker()
+    w._site = site
+    with pytest.raises(visitor_site.SiteError) as exc:
+        w.run({"action": "list", "page_url": CONFIG["page_url"], "status": "all"})
+    assert exc.value.code == "query_incomplete"
+    assert requested == [1]
+
+    # Without `pages` metadata, hitting the 50-page cap while `total` is still unmet also raises query_incomplete.
+    pages_over_cap = {
+        n: {"data": {"total": 51, "list": [
+            _booking(f"B{n}", f"g{n}", f"访客{n}", "2026-12-04 09:00", "0"),
+        ]}}
+        for n in range(1, visitor_site._QUERY_MAX_PAGES + 2)
+    }
+    site2, requested2 = _paginated_site(tmp_path, pages_over_cap)
+    with pytest.raises(visitor_site.SiteError) as exc2:
+        site2.visits("2026-12-04")
+    assert exc2.value.code == "query_incomplete"
+    assert len(requested2) == visitor_site._QUERY_MAX_PAGES
+
+
 def test_a_missing_or_old_front_desk_is_installed_then_the_job_runs(plugin, monkeypatch):
     installs = []
     monkeypatch.setattr(frontdesk.FrontDesk, "install",
