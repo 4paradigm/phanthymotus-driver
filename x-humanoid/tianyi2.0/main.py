@@ -326,12 +326,14 @@ class TianyiDeviceBundle:
         plugins_cfg = cfg.get("plugins", {})
         rgbd_source = None
         if any(plugins_cfg.get(name, {}).get("enabled", False) for name in ("camera", "camera_depth", "imu")):
+            from device import CameraPlugin
             from rgbd_camera import RgbdCameraPlugin, RgbdInputCard
             rgbd_source = RgbdCameraPlugin(
                 {"imu_enabled": plugins_cfg.get("imu", {}).get("enabled", False),
-                 "estimated_body_tf": plugins_cfg.get("camera_depth", {}).get("estimated_body_tf", False),
                  "capture_tf_wait_ms": plugins_cfg.get("camera_depth", {}).get("capture_tf_wait_ms", 40),
-                 "hz": plugins_cfg.get("camera_depth", {}).get("hz", 8)}, namespace, ros2, managed=True)
+                 "hz": plugins_cfg.get("camera_depth", {}).get("hz", 8)}, namespace, ros2,
+                clock_step_fn=CameraPlugin._orbbec_host_clock_step_ns,
+                restart_camera_fn=CameraPlugin._restart_orbbec_service)
 
         if plugins_cfg.get("state", {}).get("enabled", False):
             from device import StatePlugin

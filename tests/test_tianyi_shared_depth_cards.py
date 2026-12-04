@@ -32,7 +32,7 @@ def test_depth_is_published_on_original_topic_with_matching_camera_info(source):
 def test_changed_depth_optics_stop_the_public_card_before_next_pair(source):
     from test_tianyi_rgbd_camera import info
 
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP - 1))
     card = m.RgbdInputCard(source, 'depth')
     card.start()
@@ -79,7 +79,7 @@ def test_original_three_cards_distribute_ports_without_new_depth_port(source):
 
 def test_card_start_stop_keeps_sibling_owner_and_is_idempotent(source):
     assert hasattr(m, 'RgbdInputCard')
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
     display = Display('camera_head', '/test/camera/head', 'image/jpeg')
     rgb, depth = m.RgbdInputCard(source, 'color', display), m.RgbdInputCard(source, 'depth')
@@ -97,7 +97,7 @@ def test_card_start_stop_keeps_sibling_owner_and_is_idempotent(source):
 
 def test_stopped_rgb_does_not_publish_but_shared_depth_keeps_original_header(source):
     assert hasattr(m, 'RgbdInputCard')
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
     rgb, depth = m.RgbdInputCard(source, 'color'), m.RgbdInputCard(source, 'depth')
     rgb.start(); depth.start(); rgb.stop()
@@ -121,7 +121,7 @@ def test_bundle_registers_existing_cards_and_private_source_only():
 
 def test_restarting_depth_cannot_publish_a_pre_restart_capture(source):
     assert hasattr(m, 'RgbdInputCard')
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     now = [STAMP-1]
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=now[0]))
     rgb, depth = m.RgbdInputCard(source, 'color'), m.RgbdInputCard(source, 'depth')
@@ -182,6 +182,8 @@ def test_shared_depth_retains_original_configured_rate(source, monkeypatch):
              executor_core=NS(add_node=lambda n: None))
     shared = m.RgbdCameraPlugin({'imu_enabled': False, 'hz': 8}, 'rate', ros)
     shared.running = shared.registered = True
+    shared.clients = {'color': 0, 'depth': 0}
+    shared.client_epochs = {'color': None, 'depth': None}
     shared.infos = {'color': info(), 'depth': info()}
     sampled = []
     try:
@@ -200,7 +202,7 @@ def test_shared_depth_retains_original_configured_rate(source, monkeypatch):
 def test_queued_frame_cannot_cross_depth_restart_even_with_tolerated_clock_skew(source):
     import numpy as np
     from test_tianyi_rgbd_camera import info
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     now = [STAMP]
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=now[0]))
     rgb, depth = m.RgbdInputCard(source, 'color'), m.RgbdInputCard(source, 'depth')
@@ -237,7 +239,7 @@ def test_image_info_reports_unavailable_until_real_calibration_and_capture(sourc
 
 def test_start_waits_through_transient_parameter_error_for_real_metadata(source):
     import threading, time
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
     geometry = source.geometry
     source.geometry = None
@@ -263,7 +265,7 @@ def test_start_waits_through_transient_parameter_error_for_real_metadata(source)
 
 
 def test_full_source_restart_cannot_use_previous_capture_count_as_ready(source):
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
     geometry, work = source.geometry, source._work
     source.count = 17
@@ -280,7 +282,7 @@ def test_full_source_restart_cannot_use_previous_capture_count_as_ready(source):
 
 def test_no_image_sidecar_is_emitted_when_only_imu_card_is_active(source, monkeypatch):
     import queue
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
     source.acquire('imu')
     original = source.pending.get
@@ -328,7 +330,7 @@ def test_stalled_image_publish_does_not_block_chassis_brake(source):
     from test_tianyi_loco_servo import load_bundle
 
     depth = m.RgbdInputCard(source, 'depth')
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
     depth.start()
     reached = threading.Event()
@@ -364,7 +366,7 @@ def test_stalled_image_publish_does_not_block_chassis_brake(source):
 
 
 def test_depth_requires_own_accepted_output_after_each_start(source):
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
     rgb, depth = m.RgbdInputCard(source, 'color'), m.RgbdInputCard(source, 'depth')
     rgb.start()
@@ -394,7 +396,7 @@ def test_failed_first_depth_publish_keeps_source_waiting(source):
     def drop(_msg):
         source.stop_event.set()
         return False
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
     depth = m.RgbdInputCard(source, 'depth')
     depth.start()
@@ -408,7 +410,7 @@ def test_failed_first_depth_publish_keeps_source_waiting(source):
 
 def test_retry_after_capture_mount_setup_failed(source, monkeypatch):
     source.stop()
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
     depth = m.RgbdInputCard(source, 'depth')
     constructor = m._TianyiBodyMount
@@ -431,7 +433,7 @@ def test_retry_after_capture_mount_setup_failed(source, monkeypatch):
 def test_source_retry_preserves_successful_endpoint_registrations(source, monkeypatch):
     from test_tianyi_rgbd_imu import CameraContext
     ros = NS(ctx_tianyi=CameraContext(), ctx_core=None, executor_core=NS(add_node=lambda n: None))
-    fresh = m.RgbdCameraPlugin({'imu_enabled': False}, 'retry', ros, managed=True)
+    fresh = m.RgbdCameraPlugin({'imu_enabled': False}, 'retry', ros)
     fresh.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
     card = m.RgbdInputCard(fresh, 'depth')
     original = fresh.sub_node.create_subscription
@@ -471,7 +473,7 @@ def test_partial_mount_executor_setup_releases_its_publisher(source, monkeypatch
 def test_cancelled_start_cannot_report_replacement_depth_as_ready(source, monkeypatch):
     import threading
 
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
     rgb, depth = m.RgbdInputCard(source, 'color'), m.RgbdInputCard(source, 'depth')
     rgb.start()
@@ -503,7 +505,7 @@ def test_public_card_keeps_streaming_without_other_hardware_images(source, monke
     now = [STAMP]
     monkeypatch.setattr(m.time, 'time_ns', lambda: now[0])
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=now[0]-1))
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     cards = {name: m.RgbdInputCard(source, name) for name in ('color', 'depth')}
     for name, card in cards.items():
         card.start()
@@ -541,7 +543,7 @@ def test_staggered_card_start_and_hardware_resume_select_matching_captures(sourc
     now = [STAMP]
     monkeypatch.setattr(m.time, 'time_ns', lambda: now[0])
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=now[0]-1))
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.frame_interval_ns = 125_000_000
     source.acquire(first)
     source.infos = {kind: info(frame='head_optical') for kind in (first, second)}
@@ -594,7 +596,7 @@ def test_unsynchronized_input_keeps_every_fresh_capture(source, monkeypatch, col
 def test_inactive_native_image_geometry_cannot_stop_active_card(source, active, inactive):
     from test_tianyi_rgbd_camera import info
 
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
     active_card = m.RgbdInputCard(source, active)
     active_card.start()

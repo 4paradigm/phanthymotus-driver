@@ -16,8 +16,8 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from capture_clock import host_clock_reference
-from clock_probe import ClockProbe, sample_host_clocks
+from capture_clock import host_clock_reference, sample_host_clocks
+from common.odom import build_sample
 
 TOPIC = 'base/deadreckon_with_gyro_yaw'
 CLOCK_ID = 'host_realtime'
@@ -232,25 +232,42 @@ class IncrementalOdometry:
                            'clock_epoch': self.clock.epoch or self.segment, 'source_generation': self.segment,
                            'source_clock': 'slamware_uptime_ms', 'source_stamp': stamp,
                            'source_unit': 'ms', 'mapping': mapping}
-            samples.append({'schema': 'motus.odom/1', 'stamp_ms': mapped // 1_000_000,
-                            'frame': 'body',
-                            'units': {'linear': 'm/s', 'angular': 'rad/s', 'length': 'm'},
-                            'twist': twist,
-                            'pose': {'frame_id': frame, 'child_frame_id': 'base_link',
-                                     'position': [x, y, 0.],
-                                     'quaternion': [0., 0., math.sin(yaw/2), math.cos(yaw/2)],
-                                     'covariance': None},
-                            'vendor': {'stamp_source': 'robot', 'source_stamp_ms': stamp,
-                                       'motus_slam': {**self.status(), 'stamp_source': 'measurement',
-                                                      'clock_id': CLOCK_ID, 'planar': True,
-                                                      'pose_reference': 'body',
-                                                      'pose_source': 'chassis_odometry',
-                                                      'clock_reference': self.clock_reference,
-                                                      'synchronization': 'bounded_software',
-                                                      'timestamp_semantics': 'diagnostic_event_group',
-                                                      'source_events_in_group': len(group),
-                                                      'measurement': measurement}}})
+            samples.append(build_sample(
+                stamp_ms=mapped // 1_000_000,
+                twist=twist,
+                pose={'frame_id': frame, 'child_frame_id': 'base_link',
+                      'position': [x, y, 0.],
+                      'quaternion': [0., 0., math.sin(yaw/2), math.cos(yaw/2)],
+                      'covariance': None},
+                vendor={'stamp_source': 'robot', 'source_stamp_ms': stamp,
+                        'motus_slam': {**self.status(), 'stamp_source': 'measurement',
+                                       'clock_id': CLOCK_ID, 'planar': True,
+                                       'pose_reference': 'body',
+                                       'pose_source': 'chassis_odometry',
+                                       'clock_reference': self.clock_reference,
+                                       'synchronization': 'bounded_software',
+                                       'timestamp_semantics': 'diagnostic_event_group',
+                                       'source_events_in_group': len(group),
+                                       'measurement': measurement}}))
         return samples
+
+
+def _measure_clock(connection, prefix):
+    before, mono = sample_host_clocks(time)
+    connection.request('GET', prefix + '/api/platform/v1/timestamp')
+    requested = time.monotonic_ns()
+    response = connection.getresponse()
+    headers = time.monotonic_ns()
+    payload = response.read(4096)
+    after = time.time_ns()
+    if response.status != 200:
+        raise ValueError('chassis clock request failed')
+    value = json.loads(payload)
+    if isinstance(value, str) and value.isdigit():
+        value = int(value)
+    return dict(device_ms=value, before_ns=before, after_ns=after, monotonic_ns=mono,
+                request_ms=(requested - mono) / 1e6, headers_ms=(headers - requested) / 1e6,
+                body_ms=(time.monotonic_ns() - headers) / 1e6, rtt_ms=(after - before) / 1e6)
 
 
 # Only these read/subscribe commands are used; this module has no motion API.
@@ -259,7 +276,7 @@ class DiagnosticClient:
         url = urlsplit(base_url)
         self.host, self.http_port = url.hostname, url.port or 80
         self.prefix = url.path.rstrip('/')
-        self._socket = self._reader = self._clock_probe = None
+        self._socket = self._reader = self._http = None
         self._sequence = 0
         self._subscription = None
 
@@ -267,12 +284,7 @@ class DiagnosticClient:
         self._socket = socket.create_connection((self.host, 1445), timeout=.5)
         self._socket.settimeout(.5)
         self._reader = self._socket.makefile('rb')
-        try:
-            self._clock_probe = ClockProbe(self.host, self.http_port, self.prefix)
-        except Exception:
-            self._reader.close()
-            self._socket.close()
-            raise
+        self._http = http.client.HTTPConnection(self.host, self.http_port, timeout=.5)
         return self
 
     def _rpc(self, command, args):
@@ -315,7 +327,7 @@ class DiagnosticClient:
 
     def observe(self, clock):
         self.last_clock_probe = {}
-        result = self._clock_probe.read()
+        result = _measure_clock(self._http, self.prefix)
         self.last_clock_probe = result
         clock.observe(result['device_ms'], result['before_ns'], result['after_ns'],
                       result['monotonic_ns'])
@@ -327,7 +339,7 @@ class DiagnosticClient:
         except (OSError, ValueError, TypeError):
             pass  # The bounded server subscription expires after disconnection.
         finally:
-            for resource in (self._reader, self._socket, self._clock_probe):
+            for resource in (self._reader, self._socket, self._http):
                 if resource is not None:
                     resource.close()
 

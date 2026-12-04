@@ -1,14 +1,25 @@
-"""Optional capture-time TF evidence; never a camera owner or calibration claim.
-
-Consumers must provide NumPy (already declared by the Tianyi image).
-"""
+"""Optional capture-time TF evidence; never a camera owner or calibration claim."""
 from collections import OrderedDict
 import json
+import math
 import threading
 import time
 import uuid
 
-import numpy as np
+from common.control import rotation as _rotation
+
+
+def quaternion_to_rotation_matrix(q, *, tolerance=1e-5):
+    """Validate a unit xyzw quaternion and return its 3x3 rotation matrix."""
+    values = (float(q.x), float(q.y), float(q.z), float(q.w))
+    if not all(math.isfinite(v) for v in values) or not _rotation.is_unit(values, tolerance=tolerance):
+        raise ValueError('quaternion must be finite and unit length')
+    x, y, z, w = _rotation.normalize(values)
+    return [
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ]
 
 
 def _matrix(transform, parent, child, stamp_ns):
@@ -17,24 +28,24 @@ def _matrix(transform, parent, child, stamp_ns):
     stamp = transform.header.stamp
     if stamp.sec * 10**9 + stamp.nanosec != stamp_ns:
         raise ValueError('TF response timestamp differs from capture timestamp; zero/latest TF is forbidden')
-    t, q = transform.transform.translation, transform.transform.rotation
-    translation = np.array([t.x, t.y, t.z], dtype=float)
-    quaternion = np.array([q.x, q.y, q.z, q.w], dtype=float)
-    if (not np.isfinite(translation).all() or not np.isfinite(quaternion).all() or
-            not np.isclose(quaternion @ quaternion, 1., rtol=0., atol=1e-5)):
+    t = transform.transform.translation
+    translation = (float(t.x), float(t.y), float(t.z))
+    if not all(math.isfinite(v) for v in translation):
         raise ValueError('TF must contain finite translation and a unit quaternion')
-    x, y, z, w = quaternion / np.linalg.norm(quaternion)
-    result = np.eye(4)
-    result[:3, :3] = [[1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)],
-                     [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w)],
-                     [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)]]
-    result[:3, 3] = translation
-    return result.tolist()
+    try:
+        rot = quaternion_to_rotation_matrix(transform.transform.rotation)
+    except ValueError:
+        raise ValueError('TF must contain finite translation and a unit quaternion') from None
+    return [
+        [*rot[0], translation[0]],
+        [*rot[1], translation[1]],
+        [*rot[2], translation[2]],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
 
 
 class BodyMountSource:
-    def __init__(self, node, root, *, body_frame, camera_frame, clock_id, capture_evidence=None):
-        self.capture_evidence = capture_evidence
+    def __init__(self, node, root, *, body_frame, camera_frame, clock_id):
         self.node, self.topic = node, root + '/body_mount'
         self.body_frame, self.camera_frame, self.clock_id = body_frame, camera_frame, clock_id
         self.publisher = self.buffer = self.listener = None
@@ -50,9 +61,6 @@ class BodyMountSource:
             self.publisher = node.create_publisher(String, self.topic, qos_profile_sensor_data)
         except Exception as error:
             self._setup_reason = 'body mount publisher unavailable: ' + str(error)
-        if capture_evidence is not None:
-            self._reason = self._setup_reason or self._reason
-            return
         try:
             from tf2_ros import Buffer, TransformListener
             if self.publisher is not None:
@@ -90,16 +98,12 @@ class BodyMountSource:
         return value() if callable(value) else value
 
     def declaration(self):
-        result = dict(schema='motus.camera_mount/1', topic=self.topic,
+        return dict(schema='motus.camera_mount/1', topic=self.topic,
                     parent_frame=self._value(self.body_frame), child_frame=self._value(self.camera_frame),
                     source='tf', version='capture_tf_v1', epoch=self.epoch, mode='dynamic',
                     length_unit='m', transform_direction='body_from_camera',
                     status='unavailable' if self._reason else 'available', reason=self._reason,
                     accuracy_validated=False)
-        if self.capture_evidence is not None:
-            result['provenance'] = self.capture_evidence.provenance
-            result['synchronization_budget_ns'] = 50_000_000
-        return result
 
     def status(self):
         return dict(self.declaration(), stamp_ns=self._stamp_ns)
@@ -110,7 +114,7 @@ class BodyMountSource:
         Call outside camera locks: the TF listener shares its image executor.
         The delivery wait does not change the synchronization or error budget.
         """
-        if self._closed or self.buffer is None or self.capture_evidence is not None:
+        if self._closed or self.buffer is None:
             return
         try:
             from rclpy.time import Time
@@ -219,13 +223,9 @@ class BodyMountSource:
                 self._pending.clear()
             if self._setup_reason:
                 raise RuntimeError(self._setup_reason)
-            if self.capture_evidence is not None:
-                packet['matrix'] = self.capture_evidence.lookup(
-                    stamp_ns, packet['parent_frame'], packet['child_frame'], packet['clock_id'])
-            else:
-                packet['matrix'] = self._lookup(packet)
+            packet['matrix'] = self._lookup(packet)
         except Exception as error:
-            if (packet is not None and self.buffer is not None and self.capture_evidence is None and
+            if (packet is not None and self.buffer is not None and
                     'extrapolation into the future' in str(error).lower()):
                 waiting_for_tf = True
                 self._queue_pending(packet)
@@ -249,7 +249,7 @@ class BodyMountSource:
                 self._remember_measurement(packet)
                 self._pending.pop(stamp_ns, None)
         except Exception as error:
-            if packet is not None and 'matrix' in packet and self.capture_evidence is None:
+            if packet is not None and 'matrix' in packet:
                 self._queue_pending(packet)
             self._reason = 'body mount publish unavailable: ' + str(error)
         return self._reason is None

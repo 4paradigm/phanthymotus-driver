@@ -121,6 +121,8 @@ def source(monkeypatch, request):
     plugin.registered = True
     plugin.geometry = {'frame_id': 'color_optical', 'K': np.eye(3)}
     plugin.count = 1
+    plugin.clients = {'color': 0, 'depth': 0, 'imu': 0}
+    plugin.client_epochs = {'color': None, 'depth': None, 'imu': None}
     yield plugin
     plugin.stop()
     context.try_shutdown()
@@ -214,7 +216,7 @@ def test_imu_bridge_failure_is_visible_until_a_new_packet_is_delivered(source, m
 
 
 def test_imu_release_waits_for_publication_then_rejects_late_motion(source):
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.acquire('color'); source.acquire('imu')
     entered, release, stopped = threading.Event(), threading.Event(), threading.Event()
     publisher = source.pub_node.publishers['/test/camera/rgbd/imu']
@@ -240,7 +242,7 @@ def test_imu_release_waits_for_publication_then_rejects_late_motion(source):
 
 def test_third_port_emits_capture_clock_raw_vectors_and_separate_90_degree_rotations(source):
     feed(source)
-    assert source.get_tool()['topic_out'][2] == {'topic': '/test/camera/rgbd/imu', 'format': 'sensor/imu'}
+    assert source._outputs()[2] == {'topic': '/test/camera/rgbd/imu', 'format': 'sensor/imu'}
     packet, = packets(source)
     assert packet['schema'] == 'motus.imu/1'
     assert packet['source_id'] and packet['epoch']
@@ -258,7 +260,7 @@ def test_third_port_emits_capture_clock_raw_vectors_and_separate_90_degree_rotat
     assert packet['rotation_source'] == 'tf'
     assert packet['units'] == {'angular_velocity': 'rad/s', 'linear_acceleration': 'm/s^2'}
     assert set(source.imu_buffer.calls) == {('color_optical', 'gyro_optical', NOW), ('color_optical', 'accel_frame', NOW-5_000_000)}
-    assert source.dispatch('info', {})['imu_status']['state'] == 'available'
+    assert source._imu_status()['state'] == 'available'
 
 
 def test_reuses_vendor_streams_on_dedicated_imu_node_without_new_camera_owner(source):
@@ -382,18 +384,18 @@ def test_callback_failure_blocks_restart_before_executor_cleanup(source, executo
 def test_missing_motion_frame_or_tf_withholds_only_imu(source, frame):
     feed(source, gyro=motion(frame=frame))
     assert packets(source) == []
-    result = source.dispatch('info', {})
-    assert result['state'] == 'running' and result['registered_source']
-    assert result['camera_info'] and 'error' not in result
-    assert result['imu_status']['state'] == 'unavailable'
-    assert result['imu_status']['reason']
+    assert source.running and source.registered
+    assert source._declarations() and source.error is None
+    imu_status = source._imu_status()
+    assert imu_status['state'] == 'unavailable'
+    assert imu_status['reason']
 
 
 def test_tf_failure_recovers_without_restarting_rgbd(source):
     feed(source, gyro=motion(frame='unknown'))
     feed(source, gyro=motion(NOW+1_000_000))
     assert len(packets(source)) == 1
-    assert source.dispatch('info', {})['imu_status']['state'] == 'available'
+    assert source._imu_status()['state'] == 'available'
 
 
 def test_missing_accel_capture_does_not_block_later_matching_pairs(source):
@@ -405,7 +407,7 @@ def test_missing_accel_capture_does_not_block_later_matching_pairs(source):
     source._imu('accel', motion(NOW+5_000_000, 'accel_frame'))
     source._imu('gyro', motion(NOW+5_000_000))
     assert [p['stamp_ns'] for p in packets(source)] == [NOW+5_000_000]
-    assert source.dispatch('info', {})['imu_status']['state'] == 'available'
+    assert source._imu_status()['state'] == 'available'
 
 
 def test_waits_for_matching_accel_when_only_older_samples_exist(source):
@@ -431,14 +433,14 @@ def test_matching_discards_accel_history_older_than_the_nearest_preceding_sample
 def test_skew_stale_future_or_zero_capture_stamp_is_not_restamped(source, gyro_stamp, accel_stamp):
     feed(source, motion(gyro_stamp), motion(accel_stamp, 'accel_frame'))
     assert packets(source) == []
-    assert source.dispatch('info', {})['imu_status']['state'] == 'unavailable'
+    assert source._imu_status()['state'] == 'unavailable'
 
 
 def test_no_source_global_clock_confirmation_means_no_imu_even_if_tf_exists(source):
     source.registered = False
     feed(source)
     assert packets(source) == []
-    assert 'clock' in source.dispatch('info', {})['imu_status']['reason'].lower()
+    assert 'clock' in source._imu_status()['reason'].lower()
 
 
 def test_bad_raw_vector_or_nonunit_tf_is_not_published(source):
@@ -460,10 +462,10 @@ def test_accel_arriving_after_gyro_can_complete_one_pair_without_duplicate_repla
 def test_status_becomes_unavailable_when_source_stops_producing(source):
     feed(source)
     source.sub_node.now_ns += 500_000_001
-    result = source.dispatch('info', {})
-    assert result['imu_status']['state'] == 'unavailable'
-    assert 'stale' in result['imu_status']['reason']
-    assert result['state'] == 'running' and 'error' not in result
+    imu_status = source._imu_status()
+    assert imu_status['state'] == 'unavailable'
+    assert 'stale' in imu_status['reason']
+    assert source.running and source.error is None
 
 
 def test_restart_changes_epoch_and_does_not_reuse_old_acceleration(source):
@@ -489,10 +491,9 @@ def test_disabled_source_keeps_rgbd_ready_with_declared_optional_port(source):
     source.count = 1  # RGB-D has already emitted; only motion is disabled.
     feed(source)
     assert packets(source) == []
-    result = source.dispatch('info', {})
-    assert result['camera_info'] and result['state'] == 'running'
-    assert result['imu_status']['state'] == 'disabled'
-    assert 'error' not in result
+    assert source._declarations() and source.running
+    assert source._imu_status()['state'] == 'disabled'
+    assert source.error is None
 
 
 @pytest.mark.parametrize('source', [{'imu_enabled': False}], indirect=True)
@@ -501,8 +502,8 @@ def test_disabled_config_never_attaches_motion_or_tf_subscriptions(source):
     assert '/ob_camera_head/gyro/sample' not in source.sub_node.subscriptions
     assert '/ob_camera_head/accel/sample' not in source.sub_node.subscriptions
     assert not hasattr(source, 'imu_listener')
-    assert source.dispatch('info', {})['imu_status']['state'] == 'disabled'
-    assert source.dispatch('info', {})['camera_info']
+    assert source._imu_status()['state'] == 'disabled'
+    assert source._declarations()
 
 
 def test_missing_tf2_dependency_withholds_motion_without_failing_rgbd_start(source, monkeypatch):
@@ -513,11 +514,11 @@ def test_missing_tf2_dependency_withholds_motion_without_failing_rgbd_start(sour
     source.registered = True
     source.geometry = {'frame_id': 'color_optical', 'K': np.eye(3)}
     source.count = 1  # RGB-D has already emitted; only motion TF is missing.
-    result = source.dispatch('info', {})
-    assert result['state'] == 'running' and result['camera_info']
-    assert 'error' not in result
-    assert result['imu_status']['state'] == 'unavailable'
-    assert 'tf2' in result['imu_status']['reason']
+    assert source.running and source._declarations()
+    assert source.error is None
+    imu_status = source._imu_status()
+    assert imu_status['state'] == 'unavailable'
+    assert 'tf2' in imu_status['reason']
 
 
 def test_source_capture_interruption_changes_epoch_on_resume(source):
@@ -563,7 +564,7 @@ def test_source_time_tf_translation_and_rotation_use_one_lookup_per_sensor(sourc
     np.testing.assert_allclose(packet['camera_from_gyro'], [[0,-1,0],[1,0,0],[0,0,1]], atol=1e-12)
     assert source.imu_buffer.calls == [('color_optical', 'gyro_optical', NOW),
                                        ('color_optical', 'accel_frame', NOW-5_000_000)]
-    assert source.dispatch('info', {})['imu_status']['fusion']['state'] == 'available'
+    assert source._imu_status()['fusion']['state'] == 'available'
 
 
 @pytest.mark.parametrize('translation', [None, NS(x=float('nan'), y=0., z=0.),
@@ -578,7 +579,7 @@ def test_missing_or_invalid_tf_translation_preserves_attitude_only(source, trans
     assert 'camera_from_gyro_translation' not in packet
     assert 'camera_from_accel_translation' not in packet
     assert 'translation_source' not in packet
-    status = source.dispatch('info', {})['imu_status']
+    status = source._imu_status()
     assert status['state'] == 'available'
     assert status['fusion']['state'] == 'unavailable'
     assert 'translation' in status['fusion']['reason']
@@ -594,19 +595,19 @@ def test_restart_does_not_reuse_old_tf_translation_or_acceleration(source):
     source.registered = True
     source.geometry = {'frame_id': 'color_optical', 'K': np.eye(3)}
     source.imu_buffer.translations.clear()
-    assert source.dispatch('info', {})['imu_status']['fusion']['state'] == 'unavailable'
+    assert source._imu_status()['fusion']['state'] == 'unavailable'
     source._imu('gyro', motion(NOW+1))
     assert len(packets(source)) == 1
     source._imu('accel', motion(NOW+1, 'accel_frame'))
     resumed = packets(source)[1]
     assert resumed['epoch'] != first['epoch']
     assert 'camera_from_accel_translation' not in resumed
-    assert source.dispatch('info', {})['imu_status']['state'] == 'available'
-    assert source.dispatch('info', {})['imu_status']['fusion']['state'] == 'unavailable'
+    assert source._imu_status()['state'] == 'available'
+    assert source._imu_status()['fusion']['state'] == 'unavailable'
 
 
 def test_managed_imu_restart_drops_late_pre_restart_accel(source):
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.acquire('color')
     source.acquire('imu')
     feed(source, accel=motion(NOW, 'accel_frame'))
@@ -695,7 +696,7 @@ def test_camera_motion_retry_keeps_successful_native_subscriptions(source, monke
         created.append(topic)
         return original(msg_type, topic, *args)
     monkeypatch.setattr(source.imu_node, 'create_subscription', subscribe)
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.acquire('color')
     assert source.running and not source.imu_attached
     fail = False

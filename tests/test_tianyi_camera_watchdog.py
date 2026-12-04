@@ -240,7 +240,7 @@ def test_host_clock_step_uses_orbbec_process_start_and_host_monotonic_time(monke
     start_mono_us = 13_855_789
     elapsed_ns = 561_000_000_000
     step_ns = -1_792_011_000
-    monkeypatch.setitem(sys.modules, 'clock_probe', SimpleNamespace(sample_host_clocks=lambda _: (
+    monkeypatch.setitem(sys.modules, 'capture_clock', SimpleNamespace(sample_host_clocks=lambda _: (
         start_wall_us * 1000 + elapsed_ns + step_ns, start_mono_us * 1000 + elapsed_ns)))
     calls = []
 

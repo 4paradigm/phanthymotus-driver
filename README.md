@@ -156,7 +156,7 @@ The Agent Core Web Dashboard renders live data streams based on the `format` fie
 
 ### Spatial computation ports
 
-PR371 adds computation formats alongside the display renderers above:
+Computation formats declared alongside the display renderers above:
 
 | Format | ROS transport | Consumer |
 | --- | --- | --- |
@@ -168,11 +168,10 @@ PR371 adds computation formats alongside the display renderers above:
 PointCloud2 bytes. Keep both ports when a driver supplies display and computation
 clouds. A computation port need not have a dedicated dashboard renderer.
 
-The companion's [spatial input standard](https://github.com/Nidhogg2002/phanthymotus/blob/feat/pointcloud-slam-offline-eval/perception/docs/spatial-inputs.md)
-defines numeric-format admission. Live static cloud/pose mapping does not depend
-on provenance sidecar arrival or delivery. BEST_EFFORT topics have no cross-topic
-ordering guarantee; sidecars provide optional diagnostics. Explicit dynamic
-mounting still needs its numeric matrix. Providers own physical alignment.
+Consumers validate numeric payloads directly: live static cloud/pose mapping does
+not depend on provenance sidecar arrival or delivery. BEST_EFFORT topics have no
+cross-topic ordering guarantee; sidecars provide optional diagnostics. Explicit
+dynamic mounting still needs its numeric matrix. Providers own physical alignment.
 
 ### Skeleton Rendering (`sensor/skeleton`)
 

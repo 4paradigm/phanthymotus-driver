@@ -113,20 +113,11 @@ pending equal-timestamp groups are not rewritten. Integrated pose is unchanged. 
 probes do not refresh the mapping and are retried on the next diagnostic drain;
 two seconds without an accepted clock probe invalidates it. An interval proving
 the mapping is outside its budget invalidates the segment immediately.
-HTTP clock requests run in a dedicated read-only helper process so camera-bundle
-thread scheduling cannot inflate the measured request interval. The helper
-returns its original request start/end and monotonic observation time; the
-parent retains calibration, the bounded offset history and all existing checks. IPC
-receipt is never treated as a fresh observation. A timed-out, broken or
-misordered helper channel retires the current segment and is closed/reaped.
-The diagnostic TCP subscription and increment integration are unchanged.
 Mapping evidence uses `chassis_clock_request_interval_slew`, version `2`, with
 the actual integer `offset_ns` for each capture. The arithmetic remains
 `source_ms * 1e6 + offset_ns == stamp_ns`; the declared bound stays 50 ms, and
 accepted probe intervals must remain inside the existing 25 ms verification
 envelope. Invalid probes do not alter the ramp or refresh its two-second TTL.
-These clock checks govern the Tianyi producer. PR #371 accepts numeric pose
-timestamps across changes in the reported clock offset.
 
 `info().slam_odometry.timing` separates request/header/body time, total probe
 time, increment-read time and publication time. `last_loss` preserves the
@@ -149,26 +140,22 @@ The message uses the existing `motus.odom/1` JSON format, not ROS
 `child_frame_id` is `base_link`; `frame = "body"` describes the twist.
 
 Connect `state/odom` to the SLAM card's odometry input. Tianyi supplies the full
-`motus_slam/1` capability declaration and source-time diagnostics. PR #371's
-ordinary pose decoder reads `pose.stamp_ms`, falling back to top-level
-`stamp_ms` when the pose has no independent timestamp. It accepts numeric poses
-without clock evidence or a capability declaration; a missing declaration
-appears in the card diagnostics. Repeated REST updates retain the diagnostic
+`motus_slam/1` capability declaration and source-time diagnostics. The pose
+decoder reads `pose.stamp_ms`, falling back to top-level `stamp_ms` when the
+pose has no independent timestamp. Repeated REST updates retain the diagnostic
 pose timestamp.
 
-For static input without a mount, PR #371 assumes the cloud coordinates already
-match the pose child. Check the physical clock relationship and camera mount
-before using a raw Orbbec cloud with chassis odometry. An explicitly dynamic
-mount needs a numeric transform for the cloud.
+For static input without a mount, the consumer assumes the cloud coordinates
+already match the pose child. Check the physical clock relationship and camera
+mount before using a raw Orbbec cloud with chassis odometry. An explicitly
+dynamic mount needs a numeric transform for the cloud.
 
 Timestamp rollback, reordered increments, gaps over 100 ms, data older
 than 250 ms, disconnects, or failed clock checks publish `lost` with null pose
 and strict `vendor.motus_slam` loss metadata; independently healthy REST twist
 remains available for control. Recovery creates a new segment and origin, preventing interpolation
-across a reset. A stationary ten-minute native-cloud load probe in 50 ms
-software mode completed without loss or segment resets. Moving-robot mapping
-and production deployment still require acceptance; the observed publication
-interval reached 200 ms, independently of the clock-mapping budget.
+across a reset. Moving-robot mapping and production deployment still require
+hardware acceptance.
 The diagnostic source has emitted distinct events with identical millisecond
 timestamps, including different IMU payloads. These are source event timestamps,
 not proven unique hardware acquisition times. In bounded software mode, equal
@@ -1089,8 +1076,7 @@ Before publication, the image worker gives native TF a bounded 150 ms delivery w
 for the latest capture selected for publication, outside the camera lock so the shared
 executor can deliver TF. It then performs the original exact-time lookup for
 each published capture and rechecks stop/client epochs. This delivery wait
-does not relax synchronization accuracy or permit latest/held transforms;
-the optional capture-certificate path retains its existing admission checks.
+does not relax synchronization accuracy or permit latest/held transforms.
 `info.body_mount_status` reports this independently of camera readiness. TF
 availability is not physical calibration: `accuracy_validated` stays false,
 and the local visualization URDF does not establish the installed optical
@@ -1099,10 +1085,7 @@ Camera odometry and pointcloud SLAM keep their camera reference; a compatible
 consumer may attach a separately named body pose from matching capture evidence.
 
 The native cloud budget is configured to 20 MB for the observed 1280×720
-source. Clock and physical alignment acceptance remain real-device checks;
-source declarations do not turn the unverified PR519 SLAM metadata into a
-verified clock relation. Sustained tracking and map save/reopen are pending
-the user's next test window, not established by offline source tests.
+source. Clock and physical alignment acceptance remain real-device checks.
 
 ### Generic RGB-D short-term compensation
 
@@ -1112,18 +1095,14 @@ Connect the same RGB-D pair and optional camera IMU port. The driver reports
 full factory/TF sensor-origin translations in `motus.imu/1`; inspect
 `imu_status.fusion` for calibration availability. Rotation-only or unsupported
 motion sources still support the existing video/attitude modes but cannot
-provide translational compensation. No extra SDK owner or robot-specific
-fusion algorithm is added.
+provide translational compensation.
 
-Keep the camera still for at least0.5s of visual/IMU initialization. The
+Keep the camera still for at least 0.5 s of visual/IMU initialization. The
 consumer estimates camera pose using ESKF and conditionally uses observable
 depth geometry. Inertial/depth predictions are explicitly non-mapping; SLAM
-pauses during coasting/recovery. The hard visual correction timeout is1s
-and modeled position sigma limit0.10m; these are software/model thresholds,
+pauses during coasting/recovery. The hard visual correction timeout is 1 s
+and modeled position sigma limit 0.10 m; these are software/model thresholds,
 not measured robot accuracy. Source clock/mount identity must remain fixed.
-See the [2026-11-12 IMU validation](patches/validation-20261112.md) for
-the 600-second static IMU continuity result and remaining visual continuity
-and motion-accuracy limits.
 
 ### Shared-depth RGB pixel consumers
 
@@ -1134,105 +1113,16 @@ VOP/Measure connections. If Measure overlays an RGB image, set its existing
 `/camera/rgb` default guesses.
 No camera-to-body matrix or guessed calibration is introduced by this wiring.
 
-### Opt-in estimated capture-time body chain
-
-`plugins.camera_depth.estimated_body_tf: true` enables the estimated mount
-certificate gate for the shared camera source. It defaults to false. Run
-`python3 /work/estimated_body_tf.py` in the driver container after sourcing
-ROS and `/tianyi_ws/install/setup.bash`, with the vendor DDS profile and
-`PYTHONPATH=/work`. Authenticate the read-only motion-board clock probe with
-`MOTION_CLOCK_PASSWORD` from the deployment environment, or an SSH key.
-Never put credentials in the image or configuration tracked in Git.
-
-`resource/body_tf_estimate.json` pins the audited XARM V1.2.27 chain and motor
-mapping: first leg pitch is motor 52; second leg pitch is motor 51 minus 52.
-The body origin and public head-camera extrinsic are **estimates**, not physical
-measurements. Their provenance and `accuracy_validated: false` remain in the
-configuration and mount diagnostics; no additional card prompt is needed.
-The companion composes base-to-camera-root with the inverse native optical
-transform, preserving the camera driver's existing optical TF parent.
-
-Persistent SSH round trips refresh the motion-to-host clock mapping every
-250 ms. A calibration round trip over 8 ms is rejected; the last accepted
-mapping expires after 2 seconds. Each image requires joint samples bracketing
-its capture, with bracket width plus clock uncertainty and drift allowance
-at most 50 ms. Expired mappings, clock discontinuities, stale captures and
-missing brackets produce no valid certificate. This is a bounded software
-synchronization policy, not proof of hardware acquisition accuracy.
-
-Internal exact-capture certificates travel on domain 0, outside the domain-42
-socket bridge. The camera publishes the corresponding body-mount packet through
-its normal bridge before each image. It never fills missing certificates using
-TF interpolation or a held matrix. The existing RGB-D consumer can attach a
-separate body pose; its main camera odometry and SLAM camera reference remain
-unchanged. This does not certify the raw native PointCloud2 input for direct
-chassis-odometry SLAM.
-
-For an opt-in persistent deployment, install `deploy/estimated-body-tf.service`
-as a user service and create `~/.config/phanthy/tianyi-motion-clock.env` with
-mode 0600 containing the clock credential. Enable with
-`systemctl --user enable --now estimated-body-tf.service`. The container must
-contain this version and enable the configuration above. The service retries
-when the driver restarts; boot startup also requires the user's service manager
-to be enabled at boot. To roll back, disable the user service, set
-`estimated_body_tf: false`, and restart the driver. The hardware camera must
-remain in global time mode throughout.
-
-
-### Capture helper packaging
-
-The Tianyi Dockerfile copies `x-humanoid/tianyi2.0/camera_mount.py` and
-`x-humanoid/tianyi2.0/capture_clock.py` into `/work/` alongside their consumers.
-The camera paths use `camera_mount.py` for capture-time TF validation and
-publication. RGB-D and odometry use `capture_clock.py` for host clock/boot
-identity. The Tianyi image supplies NumPy and `ros-humble-tf2-ros`.
-
-The standalone estimated-TF companion installs `common.logsafe` before loading
-NumPy or ROS, just as the bundle entry point does. Importing its helpers leaves
-the caller's output streams unchanged.
-
-The shared capture-TF delivery wait is bounded at 150 ms. It does not change the
-50 ms synchronization-error contract, timestamps, or exact lookup semantics.
-No robot names, mounting angles or frames are embedded in this helper. Missing
-transforms still produce explicit unavailable packets. The change adds Python
-source only and no shared binary dependencies. Offline coverage includes delayed
-TF, stop during the wait, timeout without held-transform reuse, and repeated
-start/stop before a first camera frame.
-
-
 ### Native cloud consumer compatibility
 
 The Point Cloud card keeps its packed `sensor/pointcloud` display port and
 separately advertises native `sensor/pointcloud2` on `/NS/camera/head/points_native`.
-The latter is a computation port supported by Core and Perception PR371, not a
-second packed display stream. See the repository's spatial computation formats.
+The latter is a computation port, not a second packed display stream. See the
+repository's spatial computation formats.
 
 `/points_native/metadata` carries diagnostic source headers and payload hashes.
 Both topics are BEST_EFFORT; no cross-topic order or delivery is promised.
-PR371's static numeric input path accepts the cloud before, after or without
-that sidecar. It does not require provenance proof or a sidecar retry protocol.
-Physical pose/cloud timing and mounting remain provider responsibilities; raw
-Orbbec output is not thereby certified to match chassis odometry. Explicit
+Consumers accept the numeric cloud independently of sidecar arrival; physical
+pose/cloud timing and mounting remain provider responsibilities. Explicit
 dynamic mounting needs an actual numeric matrix. The RGB-D camera-reference
 route uses its paired depth-derived cloud and camera pose.
-
-Current PR371 accepts source/read/receipt integer timestamps and descriptive
-metadata as covered by the [numeric input tests](https://github.com/4paradigm/phanthymotus/blob/8d38150c2d3be9e7074b5aa9b8b67f806daaf888/perception/tests/test_pointcloud_slam_numeric_input.py).
-Older capture-identity and freshness requirements described in historical
-validation notes are not current consumer admission requirements.
-
-### Companion stop and source timing
-
-The estimated-TF clock reader accumulates bounded pipe chunks while polling
-its stop event; a partial SSH response cannot block `readline()` during close.
-The worker's existing cleanup terminates and waits for its child. Tests use a
-real local child returning a partial line and verify both worker and child exit.
-ROS initialization installs its default signal handlers, and the existing
-`finally` block closes the clock worker before destroying the ROS node.
-
-`Restart=always` does not restart a unit explicitly stopped with `systemctl stop`
-or `disable --now`; see [systemd.service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Restart=).
-The source-time chassis mapper checks age against read completion, so a delayed
-read increases age and cannot refresh an old source increment. RGB-D's positive
-capture-interval condition also skips regressed/repeated depth capture times;
-the tests cover both behaviors without adding new admission restrictions.

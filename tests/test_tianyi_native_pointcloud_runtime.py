@@ -247,3 +247,7 @@ def test_failed_optional_sidecar_keeps_the_delivered_cloud(plugin):
     assert plugin._native_pub.samples == [sample]
     assert status['frames_forwarded'] == 1
     assert status['source_header'] and 'metadata' in status['error']
+
+
+def test_unknown_action_returns_none(plugin):
+    assert plugin.dispatch('unknown_action', {}) is None

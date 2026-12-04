@@ -83,6 +83,8 @@ def source(monkeypatch):
     k = [400., 0., 320., 0., 400., 240., 0., 0., 1.]
     calibration = NS(width=640, height=480, k=k, d=[0.]*5, distortion_model='plumb_bob', header=NS(frame_id='head_optical'))
     plugin.geometry = m.make_geometry(calibration, calibration, registered=True)
+    plugin.clients = {'color': 0, 'depth': 0}
+    plugin.client_epochs = {'color': None, 'depth': None}
     plugin.events = events
     yield plugin
     plugin.stop()
@@ -211,9 +213,9 @@ def test_ready_pair_survives_worker_draining_the_previous_slot(source):
 
 
 def test_fourth_port_declarations_actual_capture_tf_and_cross_domain_output(source):
-    ports = source.get_tool()['topic_out']
+    ports = source._outputs()
     assert [port['format'] for port in ports] == ['image/jpeg', 'image/depth-zlib', 'sensor/imu', 'state/extrinsic']
-    declarations = source.get_tool()['camera_info']
+    declarations = source._declarations()
     mount = declarations[0]['vendor']['body_mount']
     assert mount == declarations[1]['vendor']['body_mount']
     assert mount['parent_frame'] == 'base_link' and mount['child_frame'] == 'head_optical'
@@ -228,7 +230,7 @@ def test_fourth_port_declarations_actual_capture_tf_and_cross_domain_output(sour
     assert source.root+'/body_mount' in source.pub_node.publishers
     assert source.root+'/body_mount' not in source.sub_node.publishers
     assert m._stamp(source.events[-1][1]) == STAMP
-    assert source.dispatch('info', {})['body_mount_status']['status'] == 'available'
+    assert source._body_mount_status()['status'] == 'available'
 
 
 def test_rgbd_payloads_use_ros_uint8_buffers_and_preserve_pixels(source):
@@ -325,7 +327,7 @@ def test_missing_tf_dependency_preserves_real_image_worker(source, monkeypatch):
 
 
 def test_last_card_stop_with_a_queued_tf_callback_can_restart_both_cards(source, monkeypatch):
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
     color, depth = (m.RgbdInputCard(source, kind) for kind in ('color', 'depth'))
     color.start()
@@ -372,8 +374,8 @@ def test_tf_executor_fault_invalidates_mount_while_images_continue(source):
         raise RuntimeError('TF receive failure')
 
     mount.listener.node.executor.jobs.put(fail_tf)
-    mount._tf_thread.join(1)
-    assert not mount._tf_thread.is_alive()
+    mount._runner.thread.join(1)
+    assert not mount._runner.thread.is_alive()
     emit(source)
     packet = json.loads(source.events[0][1].data)
     assert packet['status'] == 'unavailable' and 'TF receive failure' in packet['reason']
@@ -400,7 +402,7 @@ def test_mount_publisher_runtime_failure_preserves_images(source):
     emit(source)
     assert [topic for topic, _ in source.events] == [source.color_topic, source.depth_topic]
     assert source.count == 1 and source.running and source.error is None
-    assert source.dispatch('info', {})['body_mount_status']['status'] == 'unavailable'
+    assert source._body_mount_status()['status'] == 'unavailable'
 
 
 def test_restarting_after_source_error_releases_previous_mount_listener(source):
@@ -416,7 +418,7 @@ def test_restarting_after_source_error_releases_previous_mount_listener(source):
 @pytest.mark.parametrize('streams', [('color',), ('depth',), ('color', 'depth')])
 @pytest.mark.parametrize('offset', [-1_000_000, 0, 1_000_000])
 def test_mount_matches_each_published_capture(source, streams, offset):
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-2_000_000))
     for stream in streams:
         source.acquire(stream)
@@ -563,7 +565,7 @@ def test_worker_discards_capture_that_expires_during_tf_wait(source, monkeypatch
 
 
 def test_active_sibling_cards_can_restart_failed_source(source):
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP))
     cards = [m.RgbdInputCard(source, kind) for kind in ('color', 'depth', 'imu')]
     for card in cards:
@@ -598,7 +600,7 @@ def test_worker_discards_pair_that_expires_in_pending_queue(source, monkeypatch,
 
 def test_card_restart_after_encoding_fault_restores_sibling_outputs(source, monkeypatch):
     import cv2
-    source.managed = True
+    source.clients.clear(); source.client_epochs.clear()
     source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
     cards = [m.RgbdInputCard(source, kind) for kind in ('color', 'depth', 'imu')]
     for card in cards:
@@ -645,17 +647,3 @@ def test_camera_worker_backfills_old_mount_after_depth_publication(source, monke
     mounts = [json.loads(msg.data) for topic, msg in source.events if topic.endswith('/body_mount')]
     assert [(p['stamp_ns'], p['status']) for p in mounts] == [
         (STAMP, 'unavailable'), (STAMP, 'available'), (STAMP + 60_000_000, 'available')]
-
-
-def test_certificate_mount_publishes_without_a_second_tf_listener(source):
-    certificate = NS(provenance={'accuracy_validated': False},
-                     lookup=lambda *_: np.eye(4).tolist())
-    mount = m._TianyiBodyMount(source._source_context, source.pub_node, '/certified',
-                              body_frame='base_link', camera_frame='optical',
-                              clock_id='camera', capture_evidence=certificate)
-    try:
-        assert mount.listener is None and mount.buffer is None
-        assert mount._executor is None
-        assert mount.publish(STAMP)
-    finally:
-        mount.close()

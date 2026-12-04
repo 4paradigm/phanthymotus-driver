@@ -82,27 +82,37 @@ def test_output_preserves_optical_frame_and_declares_matching_intrinsics():
 
 def test_healthy_source_info_is_not_flagged_as_an_mcp_error():
     import threading
-    source=object.__new__(m.RgbdCameraPlugin)
-    source.lock=threading.RLock();source.imu_lock=threading.RLock();source.root='/test';source.geometry=None
-    source.running=True;source.registered=True;source.count=2;source.error=None
-    assert 'error' not in source.dispatch('info',{})
+    source = object.__new__(m.RgbdCameraPlugin)
+    source.lock = threading.RLock(); source.imu_lock = threading.RLock(); source.root = '/test'; source.geometry = None
+    source.running = True; source.registered = True; source.count = 2; source.error = None
+    source.image_streams = {'depth': {'forwarded': 2, 'last_publish_ns': None}}
+    card = m.RgbdInputCard(source, 'depth')
+    card.running = True
+    assert 'error' not in card.dispatch('info', {})
+    assert card.dispatch('unknown_action', {}) is None
 
 
 def test_first_source_start_waits_for_calibration_before_core_snapshots_info():
-    import threading,time
-    source=object.__new__(m.RgbdCameraPlugin)
-    source.lock=threading.RLock();source.imu_lock=threading.RLock();source.root='/test';source.clock='capture-clock'
-    source.running=True;source.registered=False;source.count=0;source.error=None;source.geometry=None
-    source.start=lambda:None
-    geometry=m.make_geometry(info(),info(),registered=True)
+    import threading, time
+    source = object.__new__(m.RgbdCameraPlugin)
+    source.lock = threading.RLock(); source.imu_lock = threading.RLock(); source.root = '/test'; source.clock = 'capture-clock'
+    source.running = True; source.registered = False; source.count = 0; source.error = None; source.geometry = None
+    source.clients = {'depth': 0}; source.client_epochs = {'depth': 'ep1'}
+    source.image_streams = {'depth': {'forwarded': 0, 'last_publish_ns': None}}
+    source.acquire = lambda kind: None
+    card = m.RgbdInputCard(source, 'depth')
+    geometry = m.make_geometry(info(), info(), registered=True)
     def ready():
         time.sleep(.02)
-        with source.lock:source.geometry=geometry;source.registered=True;source.count=1
-    thread=threading.Thread(target=ready);thread.start()
+        with source.lock:
+            source.geometry = geometry; source.registered = True; source.count = 1
+            source.image_streams['depth']['forwarded'] = 1
+    thread = threading.Thread(target=ready); thread.start()
     try:
-        result=source.dispatch('start',{})
-        assert result['camera_info'] and result['frames_forwarded']==1
-    finally:thread.join()
+        result = card.dispatch('start', {})
+        assert result['state'] == 'running' and result['camera_info']
+    finally:
+        thread.join()
 
 
 def test_recovered_vendor_parameters_clear_obsolete_error():
@@ -117,7 +127,8 @@ def test_recovered_vendor_parameters_clear_obsolete_error():
 def test_frame_sampling_uses_capture_intervals_despite_callback_jitter(monkeypatch):
     import queue, threading
     source = object.__new__(m.RgbdCameraPlugin)
-    source.managed = False
+    source.clients = {'color': 0, 'depth': 0}
+    source.client_epochs = {'color': 'c', 'depth': 'd'}
     source.lock = threading.RLock(); source.running = source.registered = True
     source.infos = {'color': info(), 'depth': info()}
     source.signature = source.geometry = None
@@ -148,7 +159,8 @@ def test_image_ingress_rejects_invalid_capture_age_before_pairing(monkeypatch, a
     import queue, threading
     source = m.RgbdCameraPlugin.__new__(m.RgbdCameraPlugin)
     source.lock = threading.RLock(); source.running = source.registered = True
-    source.managed = False; source.infos = {'color': info(), 'depth': info()}
+    source.clients = {'color': 0, 'depth': 0}; source.client_epochs = {'color': 'c', 'depth': 'd'}
+    source.infos = {'color': info(), 'depth': info()}
     source.geometry = None; source.signature = None
     source.color_monitor = None
     source.pending = queue.Queue(maxsize=1)
@@ -188,7 +200,8 @@ def test_startup_recovers_shared_rgbd_clock_faults(
     source.imu_lock = threading.RLock()
     source.stop_event = threading.Event()
     source.running = source.registered = True
-    source.managed = False
+    source.clients = {'color': 0, 'depth': 0}
+    source.client_epochs = {'color': 'c', 'depth': 'd'}
     source.infos = {'color': info(), 'depth': info()}
     source.geometry = source.signature = None
     source.color_monitor = None
@@ -209,9 +222,8 @@ def test_startup_recovers_shared_rgbd_clock_faults(
         ms = next(steps, clock_steps_ms[-1])
         return None if ms is None else ms * 1_000_000
 
-    monkeypatch.setitem(sys.modules, 'device', NS(CameraPlugin=NS(
-        _orbbec_host_clock_step_ns=measure_step,
-        _restart_orbbec_service=lambda **kwargs: restarts.append(kwargs))))
+    source._clock_step_fn = measure_step
+    source._restart_camera_fn = lambda **kwargs: restarts.append(kwargs)
     monkeypatch.setitem(sys.modules, 'sensor_msgs.msg', NS(CompressedImage=object))
     now = 2_000_000_000
 

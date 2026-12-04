@@ -19,7 +19,7 @@ import zlib
 import numpy as np
 
 from common.camera_info import build as build_camera_info
-from camera_mount import BodyMountSource
+from camera_mount import BodyMountSource, quaternion_to_rotation_matrix
 from capture_clock import host_clock_reference
 
 
@@ -121,54 +121,75 @@ class _MountNode:
             publisher.destroy()
 
 
+class _ExecutorRunner:
+    """Spin a SingleThreadedExecutor on a daemon thread and shut down cleanly."""
+    def __init__(self, context, node, name, *, on_error=None, stop_on_context_shutdown=True):
+        from rclpy.executors import SingleThreadedExecutor
+        self.executor = SingleThreadedExecutor(context=context)
+        self.executor.add_node(node)
+        self.stopped = threading.Event()
+        self._on_error = on_error
+        if stop_on_context_shutdown:
+            context.on_shutdown(self.request_stop)
+        self.thread = threading.Thread(target=self._spin, name=name, daemon=True)
+        self.thread.start()
+
+    def request_stop(self):
+        # Context shutdown may hold its lock; let the spin thread clean up.
+        self.stopped.set()
+        self.executor.wake()
+
+    def _spin(self):
+        from rclpy.executors import ExternalShutdownException, ShutdownException
+        try:
+            while not self.stopped.is_set():
+                self.executor.spin_once(timeout_sec=.05)
+        except (ExternalShutdownException, ShutdownException):
+            pass
+        except Exception as error:
+            if not self.stopped.is_set():
+                self.stopped.set()
+                if self._on_error is not None:
+                    self._on_error(error)
+        finally:
+            self.stopped.set()
+            self.executor.shutdown(timeout_sec=5)
+
+    def stop(self, timeout=5):
+        self.request_stop()
+        self.thread.join(timeout=timeout)
+        if self.thread.is_alive():
+            raise RuntimeError(f'{self.thread.name} callbacks did not stop')
+
+
 class _TianyiBodyMount(BodyMountSource):
     """Release TF subscriptions only after their executor has finished taking messages."""
     def __init__(self, context, output, root, **kwargs):
-        if kwargs.get('capture_evidence') is not None:
-            # The certificate contains the exact transform for this capture.
-            self._executor = None
-            super().__init__(_MountNode(None, output), root, **kwargs)
-            return
-        from rclpy.executors import SingleThreadedExecutor
         from rclpy.node import Node
         with ExitStack() as rollback:
             source = Node('tianyi_body_mount_tf', context=context)
             rollback.callback(source.destroy_node)
             super().__init__(_MountNode(source, output), root, **kwargs)
             rollback.callback(super().close)
-            self._executor = SingleThreadedExecutor(context=context)
-            rollback.callback(self._executor.shutdown)
-            self._executor.add_node(source)
-            self._stop_tf = threading.Event()
-            self._tf_thread = threading.Thread(target=self._spin_tf, name='tianyi_body_mount_tf', daemon=True)
-            self._tf_thread.start()
+            self._runner = _ExecutorRunner(
+                context, source, 'tianyi_body_mount_tf',
+                on_error=self._on_tf_error, stop_on_context_shutdown=False)
+            rollback.callback(self._runner.stop)
             rollback.pop_all()
 
-    def _spin_tf(self):
-        from rclpy.executors import ExternalShutdownException, ShutdownException
-        try:
-            while not self._stop_tf.is_set() and self.node.context.ok():
-                self._executor.spin_once(timeout_sec=.05)
-        except (ExternalShutdownException, ShutdownException):
-            pass
-        except Exception as error:
-            with self._lock:
-                self._setup_reason = f'body mount TF callbacks: {error}'
-                self.reset()
+    def _on_tf_error(self, error):
+        with self._lock:
+            self._setup_reason = f'body mount TF callbacks: {error}'
+            self.reset()
 
     def close(self):
-        if self._executor is None:
+        if getattr(self, '_runner', None) is None:
             super().close()
             return
-        self._stop_tf.set()
-        self._executor.wake()
-        self._tf_thread.join(timeout=5)
-        if self._tf_thread.is_alive():
-            raise RuntimeError('body mount TF callbacks did not stop')
-        self._executor.shutdown()
+        self._runner.stop(timeout=5)
+        self._runner = None
         super().close()
         self.node.source.destroy_node()
-        self._executor = None
 
 
 _MIN_IMAGE_AGE_NS = -50_000_000
@@ -184,14 +205,15 @@ def _fresh_images(*images, reserve_ns=0):
 
 
 class RgbdCameraPlugin:
-    def __init__(self, config, namespace, ros2, *, managed=False):
+    def __init__(self, config, namespace, ros2, *, clock_step_fn=None, restart_camera_fn=None):
         import rclpy
         from rclpy.context import Context
-        from rclpy.executors import SingleThreadedExecutor
         from rclpy.node import Node
         self.root = '/' + namespace + '/camera/rgbd'
-        self.managed, self.clients = managed, {}
+        self.clients = {}
         self.client_epochs = {}
+        self._clock_step_fn = clock_step_fn
+        self._restart_camera_fn = restart_camera_fn
         self.lifecycle_lock = threading.RLock()
         self.image_publish_lock = threading.Lock()
         self.frame_interval_ns = round(1_000_000_000 / max(1., min(float(config.get('hz', 10)), 15.)))
@@ -235,107 +257,34 @@ class RgbdCameraPlugin:
         self.imu_last_stamp = 0
         self.imu_publication_attempts = self.imu_max_capture_gap_ns = 0
         self.imu_translation_reason = 'waiting for camera motion TF translation'
-        self.estimate_evidence = None
-        if config.get('estimated_body_tf', False) or os.environ.get('TIANYI_ESTIMATED_BODY_TF') == '1':
-            from estimated_body_tf import CaptureEvidence
-            from pathlib import Path
-            from std_msgs.msg import String
-            from rclpy.qos import qos_profile_sensor_data
-            estimate_config = json.loads((Path(__file__).parent/'resource/body_tf_estimate.json').read_text())
-            self.estimate_evidence = CaptureEvidence(estimate_config)
-            def observe_estimate(msg):
-                try:
-                    self.estimate_evidence.observe(json.loads(msg.data))
-                except (ValueError, TypeError, AttributeError):
-                    pass  # malformed evidence cannot authorize a capture
-            # Internal evidence stays on domain 0: domain-42 subscriptions are
-            # redirected through the external socket bridge. A dedicated
-            # executor prevents high-rate body callbacks from dropping evidence.
-            self.estimate_node = Node('tianyi_capture_evidence', context=ros2.ctx_tianyi)
-            self.estimate_executor = SingleThreadedExecutor(context=ros2.ctx_tianyi)
-            self.estimate_executor.add_node(self.estimate_node)
-            self.estimate_node.create_subscription(String, '/tianyi_estimated_body_tf/captures',
-                observe_estimate, qos_profile_sensor_data)
-            threading.Thread(target=self._spin_evidence, name='tianyi_capture_evidence', daemon=True).start()
         self.body_mount = None
+        self._camera_runner = None
         self._camera_executor = None
+        self._camera_spin = None
         self.imu_node = None
-        self._source_executor = SingleThreadedExecutor(context=self._source_context)
-        self._source_shutdown = threading.Event()
-        self._source_executor.add_node(self.sub_node)
-        self._source_context.on_shutdown(self._shutdown_source)
         self._body_context.on_shutdown(self._source_context.try_shutdown)
-        self._source_spin = threading.Thread(target=self._spin_source, name='tianyi_rgbd_images', daemon=True)
-        self._source_spin.start()
+        self._source_runner = _ExecutorRunner(
+            self._source_context, self.sub_node, 'tianyi_rgbd_images',
+            on_error=lambda err: self._on_executor_error('camera source callbacks: ' + str(err)))
+        self._source_executor = self._source_runner.executor
+        self._source_spin = self._source_runner.thread
         if self.imu_enabled:
             # Large image fragments must not queue ahead of camera motion.
             self._camera_context = Context()
             rclpy.init(context=self._camera_context, domain_id=0)
             self._source_context.on_shutdown(self._camera_context.try_shutdown)
             self.imu_node = Node('tianyi_rgbd_imu_source', context=self._camera_context)
-            self._camera_executor = SingleThreadedExecutor(context=self._camera_context)
-            self._camera_shutdown = threading.Event()
-            self._camera_executor.add_node(self.imu_node)
-            self._camera_spin = threading.Thread(target=self._spin_camera, name='tianyi_rgbd_ros', daemon=True)
-            self._camera_spin.start()
-            self._camera_context.on_shutdown(self._shutdown_camera)
+            self._camera_runner = _ExecutorRunner(
+                self._camera_context, self.imu_node, 'tianyi_rgbd_ros',
+                on_error=lambda err: self._on_executor_error('camera callbacks: ' + str(err)))
+            self._camera_executor = self._camera_runner.executor
+            self._camera_spin = self._camera_runner.thread
 
-    def _spin_evidence(self):
-        import rclpy
-        from rclpy.executors import ExternalShutdownException, ShutdownException
-        try:
-            while rclpy.ok(context=self._body_context):
-                self.estimate_executor.spin_once(timeout_sec=.05)
-        except (ExternalShutdownException, ShutdownException):
-            pass
-        finally:
-            self.estimate_executor.shutdown(timeout_sec=5)
-            self.estimate_node.destroy_node()
-
-    def _spin_source(self):
-        from rclpy.executors import ExternalShutdownException, ShutdownException
-        try:
-            while not self._source_shutdown.is_set():
-                self._source_executor.spin_once(timeout_sec=.05)
-        except (ExternalShutdownException, ShutdownException):
-            pass
-        except Exception as error:
-            if not self._source_shutdown.is_set():
-                with self.lock, self.imu_lock:
-                    self._source_shutdown.set()
-                    self.error = 'camera source callbacks: ' + str(error)
-                    self.running = False
-                    self.stop_event.set()
-        finally:
-            self._source_shutdown.set()
-            self._source_executor.shutdown(timeout_sec=5)
-
-    def _shutdown_source(self):
-        self._source_shutdown.set()
-        self._source_executor.wake()
-
-    def _spin_camera(self):
-        from rclpy.executors import ExternalShutdownException, ShutdownException
-        try:
-            while not self._camera_shutdown.is_set():
-                self._camera_executor.spin_once(timeout_sec=.05)
-        except (ExternalShutdownException, ShutdownException):
-            pass
-        except Exception as error:
-            if not self._camera_shutdown.is_set():
-                with self.lock, self.imu_lock:
-                    self._camera_shutdown.set()
-                    self.error = 'camera callbacks: ' + str(error)
-                    self.running = False
-                    self.stop_event.set()
-        finally:
-            self._camera_shutdown.set()
-            self._camera_executor.shutdown(timeout_sec=5)
-
-    def _shutdown_camera(self):
-        # Context shutdown may hold its lock; let the spin thread clean up.
-        self._camera_shutdown.set()
-        self._camera_executor.wake()
+    def _on_executor_error(self, message):
+        with self.lock, self.imu_lock:
+            self.error = message
+            self.running = False
+            self.stop_event.set()
 
     @property
     def color_topic(self):
@@ -386,15 +335,8 @@ class RgbdCameraPlugin:
                 self.stop()
 
     def _publishes(self, kind, stamp, epoch=None):
-        return not self.managed or (kind in self.clients and stamp >= self.clients[kind] and
-            (epoch is None or epoch == self.client_epochs[kind]))
-
-    def get_tool(self):
-        return {'name': 'camera_rgbd', 'type': 'sensor',
-                'description': '天轶配准 RGB-D 计算输入（原始采集时间、共同光学平面）',
-                'inputSchema': {'type': 'object', 'properties': {}},
-                'topic_out': self._outputs(), 'camera_info': self._declarations(),
-                'source_status': self._source_status()}
+        return (kind in self.clients and stamp >= self.clients[kind] and
+                (epoch is None or epoch == self.client_epochs[kind]))
 
     def _outputs(self):
         return [{'topic': self.color_topic, 'format': 'image/jpeg'},
@@ -470,9 +412,9 @@ class RgbdCameraPlugin:
         from rcl_interfaces.srv import GetParameters
         with self.lifecycle_lock:
             with self.lock, self.imu_lock:
-                if self._source_shutdown.is_set():
+                if self._source_runner.stopped.is_set():
                     raise RuntimeError(self.error or 'camera source callback executor stopped; restart the driver')
-                if self._camera_executor is not None and self._camera_shutdown.is_set():
+                if self._camera_runner is not None and self._camera_runner.stopped.is_set():
                     raise RuntimeError(self.error or 'camera callback executor stopped; restart the driver')
                 if self.running:
                     if 'imu' in self.clients:
@@ -530,7 +472,7 @@ class RgbdCameraPlugin:
                 self.body_mount = _TianyiBodyMount(self._source_context, self.pub_node, self.root,
                     body_frame=os.environ.get('CAMERA_BODY_FRAME', 'base_link'),
                     camera_frame=lambda: self.geometry['frame_id'] if self.geometry is not None else None,
-                    clock_id=lambda: self.clock, capture_evidence=self.estimate_evidence)
+                    clock_id=lambda: self.clock)
                 self.stop_event.clear()
                 worker = threading.Thread(target=self._work, name='tianyi_rgbd_source', daemon=True)
                 worker.start()
@@ -582,15 +524,10 @@ class RgbdCameraPlugin:
             raise ValueError('camera motion TF frame mismatch')
         if _stamp(msg) <= 0 or _stamp(transform) != _stamp(msg):
             raise ValueError('camera motion TF capture timestamp mismatch')
-        q = transform.transform.rotation
-        values = np.array([q.x, q.y, q.z, q.w], dtype=float)
-        if not np.isfinite(values).all() or not np.isclose(values @ values, 1., rtol=0., atol=1e-5):
-            raise ValueError('camera motion TF quaternion is not a unit rotation')
-        values /= np.linalg.norm(values)
-        x, y, z, w = values
-        rotation = [[1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)],
-                [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w)],
-                [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)]]
+        try:
+            rotation = quaternion_to_rotation_matrix(transform.transform.rotation)
+        except ValueError:
+            raise ValueError('camera motion TF quaternion is not a unit rotation') from None
         try:
             t = transform.transform.translation
             translation = [float(t.x), float(t.y), float(t.z)]
@@ -761,7 +698,7 @@ class RgbdCameraPlugin:
                     raise ValueError('source calibration changed; restart RGB-D source')
                 info = self.infos[kind]
                 if msg.header.frame_id != info.header.frame_id or msg.width != info.width or msg.height != info.height:
-                    if self.managed and kind not in self.clients:
+                    if kind not in self.clients:
                         return
                     raise ValueError('source image geometry differs from calibration')
                 if self.signature is None:
@@ -786,7 +723,7 @@ class RgbdCameraPlugin:
                 # after this stream's minimum interval; no peer is required.
                 if (peer_stamp >= last + self.frame_interval_ns - _IMAGE_PAIR_SKEW_NS
                         and _IMAGE_PAIR_SKEW_NS < skew < self.frame_interval_ns
-                        and (not self.managed or peer in self.clients)):
+                        and peer in self.clients):
                     stream['resume_at_ns'] = peer_stamp + 2 * self.frame_interval_ns
                 else:
                     stream.pop('resume_at_ns', None)
@@ -796,7 +733,7 @@ class RgbdCameraPlugin:
                     batch = self.pending.get_nowait()
                 except queue.Empty:
                     batch = {}
-                batch[kind] = (msg, self.client_epochs.get(kind) if self.managed else None)
+                batch[kind] = (msg, self.client_epochs.get(kind))
                 self.pending.put_nowait(batch)
                 stream['sampled_capture_ns'] = capture
             except (ValueError, TypeError) as error:
@@ -826,6 +763,8 @@ class RgbdCameraPlugin:
         return None
 
     def _recover_startup_clock(self):
+        if self._restart_camera_fn is None:
+            return
         with self.lock, self.imu_lock:
             now = time.monotonic()
             if self._startup_clock_restart_requested or now < self._startup_clock_retry_at:
@@ -834,11 +773,12 @@ class RgbdCameraPlugin:
             if problem is None:
                 return
             self._startup_clock_retry_at = now + 1.
-        from device import CameraPlugin
         if problem == 'stale':
             # Old frames can also be caused by delivery backlog. Check the host
             # clocks before attributing them to the camera clock mapping.
-            step = CameraPlugin._orbbec_host_clock_step_ns()
+            if self._clock_step_fn is None:
+                return
+            step = self._clock_step_fn()
             if step is None or abs(step) <= _MAX_IMAGE_AGE_NS:
                 return
             reason = f'host clock shifted {step / 1e6:+.0f} ms since Orbbec startup'
@@ -863,7 +803,7 @@ class RgbdCameraPlugin:
                 pass
         try:
             if not self.stop_event.is_set():
-                error = CameraPlugin._restart_orbbec_service(startup_recovery=True)
+                error = self._restart_camera_fn(startup_recovery=True)
                 print(f'[RGB-D] {reason}: '
                       + (f'camera restart failed: {error}' if error else 'restarted camera service'), flush=True)
         finally:
@@ -994,31 +934,6 @@ class RgbdCameraPlugin:
                     except queue.Empty:
                         break
 
-    def dispatch(self, action, args):
-        if action == 'start':
-            self.start()
-            deadline = time.monotonic() + 10.
-            while time.monotonic() < deadline:
-                with self.lock:
-                    if not self.running or self._source_status()['state'] == 'available':
-                        break
-                time.sleep(.05)
-        elif action == 'stop':
-            self.stop()
-        with self.lock:
-            status = self._source_status()
-            startup_error = ('RGB-D startup incomplete: ' + status['reason']
-                             if action == 'start' and status['state'] != 'available' else None)
-            state = ('running' if status['state'] == 'available' else 'unavailable') if self.running else 'idle'
-            return {'state': 'error' if startup_error else state,
-                    'source_status': status, **({'reason': status['reason']} if 'reason' in status else {}),
-                    'topic_out': self._outputs(),
-                    'camera_info': self._declarations(), 'frames_forwarded': self.count,
-                    'registered_source': self.registered,
-                    'imu_status': self._imu_status(),
-                    'body_mount_status': self._body_mount_status(),
-                    **({'error': startup_error or self.error} if startup_error or self.error else {})}
-
 
 class RgbdInputCard:
     """Original sensor card, with one shared calibrated camera owner."""
@@ -1088,8 +1003,12 @@ class RgbdInputCard:
                 time.sleep(.05)
         elif action == 'stop':
             self.stop()
-        elif action != 'info' and self.display is not None:
+        elif action == 'info':
+            pass
+        elif self.kind == 'imu' and action in ('read', 'get', 'imu') and self.display is not None:
             return self.display.dispatch(action, args)
+        else:
+            return None
         with self.source.lock:
             if action == 'start' and self.source.client_epochs.get(self.kind) != epoch:
                 return {'state': 'idle', 'message': 'camera start cancelled'}

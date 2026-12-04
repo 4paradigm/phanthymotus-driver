@@ -445,10 +445,8 @@ def test_clock_probe_reports_transport_phases_without_refreshing_rejected_clock(
         def getresponse(self):
             now[0] += 2_000_000
             return Response()
-    probe_module = sys.modules['clock_probe']
-    monkeypatch.setattr(probe_module, 'time', m.time)
     client = m.DiagnosticClient('http://robot:1448')
-    client._clock_probe = types.SimpleNamespace(read=lambda: probe_module.measure(Http(), ''))
+    client._http = Http()
     clock = ready_clock(m); before = clock._observed
     source = m.OdometrySource('http://robot:1448', 20, lambda s: None)
     with pytest.raises(m.ClockObservationRejected, match='round trip'):
@@ -502,26 +500,32 @@ def test_fast_loss_notification_preserves_preceding_blocked_tracking_publish(mon
     assert source.info()['last_loss']['timing']['publish_ms'] == 2500
 
 
-def test_late_ipc_reply_does_not_refresh_clock_observation(monkeypatch):
+def test_http_clock_observation_expires_after_two_seconds(monkeypatch):
     import types
-    m=module(); clock=ready_clock(m)
-    client=m.DiagnosticClient('http://robot:1448')
-    client._clock_probe=types.SimpleNamespace(read=lambda:dict(
-        device_ms=1100, before_ns=EPOCH+1_100_000_000,
-        after_ns=EPOCH+1_102_000_000, monotonic_ns=1_100_000_000))
+    m = module(); clock = ready_clock(m)
+    now = [1_100_000_000]
+    monkeypatch.setattr(m, 'time', types.SimpleNamespace(
+        time_ns=lambda: EPOCH + now[0], monotonic_ns=lambda: now[0]))
+    class Response:
+        status = 200
+        def read(self, limit):
+            now[0] += 2_000_000
+            return b'1100'
+    client = m.DiagnosticClient('http://robot:1448')
+    client._http = types.SimpleNamespace(request=lambda *a: None, getresponse=lambda: Response())
     client.observe(clock)
     assert clock._observed == 1_100_000_000
-    with pytest.raises(ValueError,match='expired'):
-        clock.map(3200,EPOCH+3_200_000_000,3_200_000_000)
+    with pytest.raises(ValueError, match='expired'):
+        clock.map(3200, EPOCH + 3_200_000_000, 3_200_000_000)
 
 
-def test_failed_ipc_does_not_reuse_previous_http_timing():
+def test_failed_http_probe_does_not_reuse_previous_http_timing():
     import types
-    m=module();client=m.DiagnosticClient('http://robot:1448')
-    client.last_clock_probe={'rtt_ms':1}
-    def broken():raise ValueError('clock probe IPC timeout')
-    client._clock_probe=types.SimpleNamespace(read=broken)
-    with pytest.raises(ValueError,match='timeout'):client.observe(ready_clock(m))
+    m = module(); client = m.DiagnosticClient('http://robot:1448')
+    client.last_clock_probe = {'rtt_ms': 1}
+    def broken(*args): raise ValueError('clock probe timeout')
+    client._http = types.SimpleNamespace(request=broken)
+    with pytest.raises(ValueError, match='timeout'): client.observe(ready_clock(m))
     assert client.last_clock_probe == {}
 
 @pytest.mark.parametrize('direction', [-1, 1])
@@ -605,7 +609,6 @@ def test_preempted_clock_probe_preserves_only_continuous_host_time(monkeypatch, 
     from types import SimpleNamespace
 
     m = module()
-    import clock_probe
     clock = ready_clock(m)
     odom = m.IncrementalOdometry(clock)
     segment = odom.segment
@@ -619,11 +622,11 @@ def test_preempted_clock_probe_preserves_only_continuous_host_time(monkeypatch, 
             interrupted = True
         return sampled
 
-    monkeypatch.setattr(clock_probe, 'time', SimpleNamespace(
+    monkeypatch.setattr(m, 'time', SimpleNamespace(
         time_ns=wall, monotonic_ns=lambda: mono))
     connection = SimpleNamespace(request=lambda *args: None, getresponse=lambda: SimpleNamespace(
         status=200, read=lambda cap: str(mono // 1_000_000).encode()))
-    result = clock_probe.measure(connection, '')
+    result = m._measure_clock(connection, '')
     args = [result[k] for k in ('device_ms', 'before_ns', 'after_ns', 'monotonic_ns')]
     clock.observe(*args)
     stamps = [delta(1105), delta(1115, x=.02), delta(1125)]
