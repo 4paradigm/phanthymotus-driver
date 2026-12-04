@@ -13,6 +13,8 @@ class ReaderProcess:
     def __init__(self, config):
         worker = config.get('worker', {})
         self.env = os.environ.copy()
+        from joint_contract import model_path
+        self.env['CRUZR_Y1_URDF_PATH'] = model_path(config.get('plugins',{}).get('model',{}))
         settings = config.get('external_ros', {})
         for key, variable, default in (
                 ('interface', 'CRUZR_Y1_ROBOT_INTERFACE', 'eno1'),

@@ -29,3 +29,13 @@ reference pose and marks that joint as reference-only. The file here remains
 authoritative and unchanged. Reload the joint diagram after lift movement;
 this workaround supplies a visible trunk, not live prismatic animation, and
 never turns metres into angles.
+
+
+The native JointControlService ID `joint-torso-lift` maps explicitly to
+`prismatic_joint` in this URDF and the factory ROS joint feed: position scale 1,
+offset 0, metres. The observed native and ROS readings both measured about
+0.38 m. Hardware configuration permits [-0.4, 0.43] m, while this source model
+permits [-0.35, 0.4] m. Driver control uses the intersection (and any narrower
+operator limits), with an independent worker guard before SetTargets. The
+original URDF limits are not widened. Position/limit validation is not a
+physical lift-motion or calibration acceptance test.

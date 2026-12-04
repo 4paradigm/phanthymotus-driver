@@ -190,3 +190,12 @@ Jetson音频桥安装时生成32字节随机secret（64位hex）并保留于主�
 - mic 在操作员确认说话的20秒测试中，Main Mic/Hands Free Mic 左声道去直流RMS约16.6–16.7、右约2.5，只有底噪；48kHz对照播放提示音仍无明显响应。Android mic mute=false，只有rk809录音设备，无USB麦克风；导航/运控板无ALSA录音设备，运控Pulse只有null.monitor。原厂语音尚未测试，实际麦克风接线/可用通路待确认。保留原始PCM，不放大底噪伪造波形；info增加DC/AC RMS和near_silence诊断。临时诊断录音已删除、路由均恢复OFF。
 
 本机122项离线回归、compileall、DDS服务检查通过。容器中整仓关联测试不适用于/work平铺目录（缺少其他驱动/build.sh），另有运行时环境覆盖测试配置的失败；使用部署环境下组件测试单独复核（51项通过），不将其隐藏为全部测试通过。未构建新镜像；Jetson当前为源文件热更新，容器重建会回到旧镜像，需发布新构建后升级。
+
+
+## Review 修复：升降控制与 URDF 限位
+
+反馈中的限位不一致成立：原生配置 [-0.4,0.43]m，avatar URDF 为 [-0.35,0.4]m。两个名称是不同接口中的命名：JointControlService 为 joint-torso-lift，/mc/joint_states 与 avatar URDF 为 prismatic_joint；此前读取二者约0.38m。现在显式记录原生→模型的等比例/无偏移 SI 映射，status/model 均声明两个名称，控制不改写原始模型。
+
+默认配置和工具参数改为 [-0.35,0.4]m；控制卡从原始模型读取限位并取配置/硬件交集，worker 在 SetTargets 前独立检查原始模型/硬件交集（含 hold）。配置/环境指定的自定义模型路径同时传给 reader。缺失/非 prismatic/无效/不相交模型禁止控制；超范围实测值仍读出并标记，但不会作为未经校验的 hold 指令下发。回归覆盖0.42/-0.38拒绝、精确边界、宽配置不得绕过模型、自定义更窄模型、无效模型和映射元数据。这轮不执行实机升降或声音测试。
+
+修复后125项离线回归、compileall、DDS检查通过；Jetson只读复测lift.info限位[-0.35,0.4]、实测0.3799994m且within_limits=true，工具schema和model映射一致。Jetson新增3项合约测试通过（硬件调用均mock），未发送实机SetTargets。备份`/home/nvidia/cruzr-y1-backups/20261204-lift-contract/`；源文件热更新，不替代新镜像发布。

@@ -1,5 +1,4 @@
 """Cross-driver card contracts and documented ROSA behavior adapters."""
-import os
 import hashlib
 from pathlib import Path
 import math
@@ -10,6 +9,7 @@ from uuid import uuid4
 
 from common.odom import build_interface, build_sample
 from telemetry import source_timing, display_fields
+from joint_contract import model_path, lift_identity
 from common.vendor_runtime import action_schema, tool
 from device import (_JsonSensorPlugin, BaseDriveAdapter, WorkerError, _finite_number,
                     _require_confirmation, _acp_notify)
@@ -19,8 +19,7 @@ class ModelPlugin:
     PREFIX = "model"
 
     def __init__(self, config):
-        self.path = (os.environ.get("CRUZR_Y1_URDF_PATH") or config.get("urdf_path")
-                     or str(Path(__file__).with_name("resource") / "cruzr_y1.urdf"))
+        self.path = model_path(config)
         self.urdf = None
         self.joint_names = set()
         self.joint_types = {}
@@ -101,7 +100,7 @@ class ModelPlugin:
                 'source_model_sha256':self.sha256, 'source':self.path,
                 'prismatic_display':'fixed_snapshot; reload model after lift movement',
                 'prismatic_positions_m':snapshots, 'prismatic_reference_only':reference,
-                'snapshot_timestamp_ms':self.render_stamp_ms}
+                'snapshot_timestamp_ms':self.render_stamp_ms, 'lift_joint_mapping':lift_identity()}
 
 
 
@@ -116,7 +115,7 @@ class LocoStatePlugin(_JsonSensorPlugin):
         self._display_topic = f"/{namespace}/loco/state"
         self._display_publisher = None
         self._source_stamp = object()
-        self._chassis_at=0
+        self._chassis_at=float("-inf")
         self._chassis_status={}
         self._chassis_error=None
 

@@ -51,7 +51,7 @@ systemctl --user status cruzr-y1-android.service
 | `controlled_spatial` | 原厂建图/保存/选图、按地图UUID打点、重定位、导航一体；地图和状态读取已实测，修改地图及运动未实测 |
 | `base_servo` | 接Navi control/velocity，motus.control/1 六维body twist；默认dry_run，空跑链路已实测 |
 | `arm` | 原生 Motion 工作流 `execute(vendor_action_id,vendor_args,confirm_motion)`；不是任意七关节角度接口 |
-| `lift` | 原生 `joint-torso-lift` 绝对关节位置，单位米，设备配置限位 [-0.4,0.43]；实测位置已读，未执行升降 |
+| `lift` | 原生 `joint-torso-lift` 绝对关节位置，单位米，硬件配置限位 [-0.4,0.43] 与 URDF `prismatic_joint` 限位 [-0.35,0.4] 取交集，默认仅允许 [-0.35,0.4]；两者同为米、无偏移映射；实测位置已读，未执行升降 |
 | `mic` | 交互板麦克风，输出标准 `audio/pcm-16k` AudioChunk，可直接连接 ASR；仅 start 后采集，stop 后恢复本卡开启的麦克风通路 |
 | `speaker` | 标准 `audio/pcm-16k` AudioChunk 输入，单声道 S16LE/16kHz，可连接 TTS；在主机转双声道适配 rk809，保留系统音量；start 按需开启 SPK，stop/租约到期恢复本卡改变且未被别人接管的通路 |
 
@@ -160,6 +160,9 @@ config仅存配置，不开启相机；已运行实例修改配置会先停旧�
 YUY2转换使用已声明的Pillow：按行去除padding，拆分Y/Cb/Cr、展开色度并转换有限范围BT.601到RGB。无需NumPy，不新增镜像依赖；回归测试主动阻止NumPy导入并检查黑白像素和无效帧几何。
 
 
-执行卡的每个输入参数现提供 description，说明单位、允许值、数值范围或目录来源；数值上限取自当前配置，例如 base_drive ±0.1m/s/±0.2rad/s、duration (0,60] 秒、lift [-0.4,0.43] 米、重定位 1000–120000ms。地图坐标必须是有限实数且落在使用的地图中，不虚构通用地图边界。
+执行卡的每个输入参数现提供 description，说明单位、允许值、数值范围或目录来源；数值上限取自当前配置，例如 base_drive ±0.1m/s/±0.2rad/s、duration (0,60] 秒、lift [-0.35,0.4] 米、重定位 1000–120000ms。地图坐标必须是有限实数且落在使用的地图中，不虚构通用地图边界。
 
 2026-12-04 实机复测：头部 RGB+depth 同开 10 秒，分别发布 99/98 帧，最近发布年龄约 35/2ms；这是驱动端数值，未测浏览器端到端延迟。speaker 标准 PCM topic 链路接收 15×100ms/48000 字节，驱动无错，stop 返回 idle 并恢复 Playback Path=OFF；操作员反馈这一轮短音未听到，因此不能据此宣称 speaker 声学验收通过。后续 5 秒流式诊断确认 SPK、ALSA RUNNING 和采样指针前进，听感仍待核对。麦克风两路在操作员说话时未出现有效声学响应；48kHz 对照测试播放提示音也未见输入随之变化。导航/运控板没有录音声卡；交互板仅 rk809 输入，无 USB 麦克风，Android mic mute=false。需要进一步确认实际麦克风硬件/接线或原厂可用的收音通路，当前不宣称 mic 已修复。升级后删除旧 chassis_state 节点，刷新工具列表和关节图；driver 容器与 Jetson 音频桥需一起更新。
+
+
+升降身份与限位：原生 `joint-torso-lift` 显式映射为 ROS/URDF 的 `prismatic_joint`（scale=1、offset=0，单位米），`lift.status` 和 `model` 都返回该映射。控制卡使用配置、原始 URDF 和硬件限位交集；worker 在发送 `SetTargets` 前独立校验原始 URDF/硬件交集，拒绝 0.42m 等超出模型范围的请求。控制卡和 reader 使用相同的模型覆盖路径；缺少对应 prismatic 关节、无效/不相交限位时禁止升降。实测位置越界仍可读取并标记 `within_limits=false`，但不会将越界反馈原样作为 hold 目标下发。不通过扩大 URDF 限位来宣称机械安全范围。

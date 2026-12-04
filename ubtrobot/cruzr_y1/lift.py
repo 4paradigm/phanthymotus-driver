@@ -3,14 +3,25 @@ import threading
 import time
 from uuid import uuid4
 from common.vendor_runtime import tool, action_schema
+from joint_contract import lift_limits, lift_identity
 from device import _finite_number, _require_confirmation, _acp_notify
 
 
 class LiftPlugin:
-    def __init__(self, config, worker, gate):
+    def __init__(self, config, worker, gate, urdf=None):
         self.worker, self.gate = worker, gate
-        self.low = config.get('direct_min_position_m')
-        self.high = config.get('direct_max_position_m')
+        self.low = self.high = None
+        self.limit_error = None
+        try:
+            low, high = lift_limits(urdf)
+            configured_low = _finite_number(config.get('direct_min_position_m', low), 'direct_min_position_m')
+            configured_high = _finite_number(config.get('direct_max_position_m', high), 'direct_max_position_m')
+            low, high = max(low, configured_low), min(high, configured_high)
+            if low >= high:
+                raise ValueError('lift_config_model_limits_disjoint')
+            self.low, self.high = low, high
+        except (OSError, ValueError, KeyError, SyntaxError) as exc:
+            self.limit_error = str(exc)
         self.lock, self.active, self.cancelled = threading.RLock(), None, threading.Event()
         self.latest = None
         self.monitoring = False
@@ -21,7 +32,7 @@ class LiftPlugin:
                                 'info': ([], '读取当前升降位置与限位。'),
                                 'action_status': ([], '读取最近的动作反馈。')},
                                {'target_height': {'type':'number', **({'minimum':self.low,'maximum':self.high} if self.low is not None and self.high is not None else {}),
-                                  'description':f'升降关节绝对位置，米；范围 [{self.low}, {self.high}]，以原厂关节零点为基准；未配置限位时禁止执行。'},
+                                  'description':f'prismatic_joint（原生 joint-torso-lift）绝对位置，米；范围 [{self.low}, {self.high}]，取配置、硬件及原始 URDF 限位交集；模型无效时禁止执行。'},
                                 'confirm_motion': {'type':'boolean','description':'true/false；执行必须为 true，确认升降区域安全并准备急停。'}})
         schema.update({'x-resource': 'torso', 'x-is-dangerous': True,
                        'x-completion': {'actions': ['move'], 'timeout': 60}})
@@ -37,10 +48,11 @@ class LiftPlugin:
         with self.lock:
             try:
                 if action == 'start':
+                    if self.limit_error:raise ValueError(self.limit_error)
                     return {'state': 'ready', 'position': self.worker.call('lift.status')}
                 if action in ('info', 'action_status'):
                     return {'state': 'running' if self.active else 'idle', 'active': self.active,
-                            'limits_m': [self.low, self.high], 'position': self.worker.call('lift.status'), 'latest': self.latest}
+                            'limits_m': [self.low, self.high], 'limit_error':self.limit_error, 'joint_mapping':lift_identity(), 'position': self.worker.call('lift.status'), 'latest': self.latest}
                 if action in ('stop', 'cancel'):
                     if not self.active:
                         return {'state': 'idle'}

@@ -8,6 +8,7 @@ import time
 from factory_ros import CAMERAS, FactorySensors
 from firmware_rpc import FirmwareRpc
 from native_skills import NativeSkills
+from joint_contract import LIFT_NATIVE_ID, lift_limits, lift_identity
 from spatial_backend import SpatialBackend,MapTags
 
 CHASSIS = 'rosa.hardware.grpc.Chassis'
@@ -47,28 +48,32 @@ class NativeBackend:
         if method in ('lift.status', 'lift.hold', 'lift.set_target'):
             service = 'rosa.hardware.grpc.JointControlService'
             ids = self.rpc.call('discovered', service, 'GetJointIds')['ok']['value']
-            if 'joint-torso-lift' not in ids:
+            if LIFT_NATIVE_ID not in ids:
                 raise RuntimeError('lift_joint_missing')
+            low, high = lift_limits()
             if method == 'lift.set_target':
                 target = params.get('target_height')
-                if isinstance(target, bool) or not isinstance(target, (int,float)) or not math.isfinite(target) or not -.4 <= target <= .43:
+                if isinstance(target, bool) or not isinstance(target, (int,float)) or not math.isfinite(target) or not low <= target <= high:
                     raise ValueError('lift_target_outside_installed_limits')
                 self.skills.assert_factory_idle()
-                self.rpc.call('discovered', service, 'SetTargets', {'targets': [{'joint_id': 'joint-torso-lift', 'position': target}]})
+                self.rpc.call('discovered', service, 'SetTargets', {'targets': [{'joint_id': LIFT_NATIVE_ID, 'position': target}]})
                 return {'accepted': True}
-            raw = self.rpc.call('discovered', service, 'ObserveStates', {'joint_ids': ['joint-torso-lift']})
+            raw = self.rpc.call('discovered', service, 'ObserveStates', {'joint_ids': [LIFT_NATIVE_ID]})
             if 'current' not in raw:
                 raise RuntimeError('lift_state_stale')
             states = raw['current'].get('states', [])
-            joint = next((s for s in states if s.get('joint_id') == 'joint-torso-lift'), None)
+            joint = next((s for s in states if s.get('joint_id') == LIFT_NATIVE_ID), None)
             if joint is None or 'position' not in joint:
                 raise RuntimeError('lift_measured_position_missing')
             position = float(joint['position'])
             if not math.isfinite(position):
                 raise RuntimeError('lift_measured_position_invalid')
             if method == 'lift.hold':
-                self.rpc.call('discovered', service, 'SetTargets', {'targets': [{'joint_id': 'joint-torso-lift', 'position': position}]})
-            return {'position': position, 'units': 'm', 'source': 'joint-torso-lift'}
+                if not low <= position <= high:
+                    raise ValueError('lift_hold_outside_model_hardware_limits')
+                self.rpc.call('discovered', service, 'SetTargets', {'targets': [{'joint_id': LIFT_NATIVE_ID, 'position': position}]})
+            return {**lift_identity(), 'position':position, 'source':LIFT_NATIVE_ID,
+                    'limits_m':[low,high], 'within_limits':low <= position <= high}
         if method.startswith('skills.'):
             return self.skills.call(method, params)
         if method == 'battery.latest':

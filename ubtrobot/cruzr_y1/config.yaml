@@ -40,8 +40,8 @@ plugins:
     hz: 10
   lift:
     enabled: true
-    direct_min_position_m: -0.4
-    direct_max_position_m: 0.43
+    direct_min_position_m: -0.35
+    direct_max_position_m: 0.4
   model:
     enabled: true
     urdf_path: ''

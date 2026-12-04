@@ -1069,7 +1069,7 @@ def build_plugins(config: dict, namespace: str, ros2):
             cfg = plugins.get(name, {})
             cards.append(cls(cfg, namespace, worker, ros2, model) if name == 'joints' else cls(cfg, namespace, worker, ros2))
     if enabled('controlled_spatial'): cards.append(ControlledSpatial(plugins.get('controlled_spatial',{}),worker,gate))
-    if enabled('lift'): cards.append(LiftPlugin(plugins.get('lift', {}), worker, gate))
+    if enabled('lift'): cards.append(LiftPlugin(plugins.get('lift', {}), worker, gate, model.urdf or '<robot/>'))
     if enabled('model'): cards.append(model)
     if enabled('speaker'): cards.append(SpeakerPlugin(namespace, ros2))
     if enabled('mic'): cards.append(MicPlugin(namespace, ros2))
