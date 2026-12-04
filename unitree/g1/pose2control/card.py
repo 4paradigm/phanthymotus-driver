@@ -13,11 +13,12 @@ from .execution import JointExecution
 
 STEP = 0.02
 QOS = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
-TARGET = "/vision2pose/joint_targets"
 
 
 class PoseControlCard:
-    def __init__(self, robot, executor, state_topic):
+    def __init__(self, robot, executor, namespace):
+        state_topic = f"/{namespace}/pose2control/state/joints"
+        self.target_topic = f"/{namespace}/vision2pose/joint_targets"
         self.session = JointExecution(robot)
         self.input = None
         self.sub = None
@@ -37,7 +38,7 @@ class PoseControlCard:
                                    "stop": ([], "结束执行并交还控制"),
                                    "info": ([], "查看目标与实际关节角")},
                                   {"input_topic": {"type": "string", "title": "关节目标话题"}}),
-                    topic_in=[{"topic": TARGET, "format": "data/json"}], topic_out=self.output)
+                    topic_in=[{"topic": self.target_topic, "format": "data/json"}], topic_out=self.output)
 
     def start(self):
         self.timer = self.node.create_timer(STEP, self.tick)
@@ -80,7 +81,7 @@ class PoseControlCard:
     def dispatch(self, action, args):
         with self.lock:
             if action == "start":
-                self.bind(args.get("input_topic") or TARGET)
+                self.bind(args.get("input_topic") or self.target_topic)
             elif action == "engage":
                 self.session.engage(time())
             elif action == "pause":

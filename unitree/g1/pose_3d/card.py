@@ -10,39 +10,46 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CompressedImage
 from std_msgs.msg import String
 
-from common.vendor_runtime import action_schema, run_driver, tool
+from common.vendor_runtime import action_schema, tool
+from rclpy.node import Node
 
-from perception import PoseDetector
-from common.pose_observation import OBSERVATION, OBSERVATION_SCHEMA, PREVIEW
+from .perception import PoseDetector
+from .contract import OBSERVATION_SCHEMA
 
 QOS = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
 SELECTOR_AGE = 0.55
-POSE_TOOL = {
-    **tool(
-        "pose_3d", "processor", "从 RGB 画面选择一名示教者，提取上半身与手部三维姿态",
-        action_schema({
-            "start": (["input_topic"], "接入 RGB 画面"),
-            "stop": ([], "停止识别"),
-            "info": ([], "查看输入状态"),
-            "select_person": (["track_id"], "选择画面中的示教者"),
-        }, {"input_topic": {"type": "string", "title": "输入话题"},
-            "session_id": {"type": "string", "title": "识别会话"},
-            "track_id": {"type": "integer", "title": "示教者编号"}}),
-        topic_in=[{"topic": "", "format": "image/jpeg"}],
-        topic_out=[
-            {"topic": PREVIEW, "format": "sensor/pose2d"},
-            {"topic": OBSERVATION, "format": "sensor/pose3d"},
-        ],
-    ),
-    "title": "3D Pose",
-}
+
+
+def pose_tool(preview, observation):
+    return {
+        **tool(
+            "pose_3d", "processor", "从 RGB 画面选择一名示教者，提取上半身与手部三维姿态",
+            action_schema({
+                "start": (["input_topic"], "接入 RGB 画面"),
+                "stop": ([], "停止识别"),
+                "info": ([], "查看输入状态"),
+                "select_person": (["track_id"], "选择画面中的示教者"),
+            }, {"input_topic": {"type": "string", "title": "输入话题"},
+                "session_id": {"type": "string", "title": "识别会话"},
+                "track_id": {"type": "integer", "title": "示教者编号"}}),
+            topic_in=[{"topic": "", "format": "image/jpeg"}],
+            topic_out=[
+                {"topic": preview, "format": "sensor/pose2d"},
+                {"topic": observation, "format": "sensor/pose3d"},
+            ],
+        ),
+        "title": "3D Pose",
+    }
 
 
 class PoseCard:
-    def __init__(self, config, ros):
-        self.assets = Path(config["assets_dir"])
-        self.node = ros.rclpy.create_node("motus_pose_3d", context=ros.ctx_core)
-        ros.executor_core.add_node(self.node)
+    def __init__(self, assets, namespace, executor):
+        self.assets = Path(assets)
+        preview = f"/{namespace}/vision2pose/person"
+        observation = f"/{namespace}/vision2pose/observation"
+        self.definition = pose_tool(preview, observation)
+        self.node = Node("motus_pose_3d", context=executor.context)
+        executor.add_node(self.node)
         self.frames = Condition()
         self.pending = None
         self.closed = False
@@ -52,8 +59,8 @@ class PoseCard:
         self.last_observation = None
         self.last_preview = None
         self.selection = None
-        self.observations = self.node.create_publisher(String, OBSERVATION, QOS)
-        self.preview = self.node.create_publisher(String, PREVIEW, QOS)
+        self.observations = self.node.create_publisher(String, observation, QOS)
+        self.preview = self.node.create_publisher(String, preview, QOS)
         self.worker = Thread(target=self._infer, name="pose-3d-inference", daemon=True)
 
     def start(self):
@@ -66,7 +73,7 @@ class PoseCard:
         self.worker.join()
 
     def get_tools(self):
-        return (POSE_TOOL,)
+        return (self.definition,)
 
     def _receive_image(self, image, generation):
         stamp = image.header.stamp
@@ -167,12 +174,4 @@ class PoseCard:
                     "selected_track_id": (self.last_observation or {}).get("track_id"),
                     "last_reason": self.last_observation["reason"] if self.last_observation else None,
                     "valid": bool(self.last_observation and self.last_observation["valid"]),
-                    "topic_out": POSE_TOOL["topic_out"]}
-
-
-def build(config, namespace, ros):
-    return [PoseCard(config, ros)]
-
-
-if __name__ == "__main__":
-    run_driver(__file__, "pose-3d", POSE_TOOL["title"], build)
+                    "topic_out": self.definition["topic_out"]}

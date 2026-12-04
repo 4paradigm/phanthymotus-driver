@@ -13,11 +13,7 @@ from rclpy.node import Node
 from .control import FollowSession
 from .feedback import JointFeedback
 from .kinematics import G1Kinematics
-from common.pose_observation import OBSERVATION
 
-ROOT = "/vision2pose"
-PREVIEW = f"{ROOT}/target_preview"
-TARGETS = f"{ROOT}/joint_targets"
 QOS = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
 STEP = 0.02
 
@@ -27,8 +23,10 @@ def port(topic, fmt):
 
 
 INPUT_TOPIC = {"input_topic": {"type": "string", "title": "输入话题"}}
-TOOLS = (
-    tool(
+
+
+def mapping_tool(observation, preview, targets):
+    return tool(
         "vision2pose", "processor", "将人体上半身动作映射为 G1 双臂与腰的具名关节目标",
         action_schema({"start": (["input_topic", "input_topics"], "接入三维骨架与 G1 实测反馈"),
                        "calibrate": ([], "采集本轮中立姿态"),
@@ -38,15 +36,17 @@ TOOLS = (
                        "pause": ([], "暂停跟随"), "stop": ([], "停止跟随与预览"),
                        "info": ([], "查看状态与关节反馈")}, {**INPUT_TOPIC,
                        "input_topics": {"type": "array", "items": {"type": "string"}}}),
-        topic_in=[port(OBSERVATION, "sensor/pose3d"), port("", "sensor/skeleton")],
-        topic_out=[port(PREVIEW, "sensor/skeleton"), port(TARGETS, "data/json")],
-    ),
-
-)
+        topic_in=[port(observation, "sensor/pose3d"), port("", "sensor/skeleton")],
+        topic_out=[port(preview, "sensor/skeleton"), port(targets, "data/json")],
+    )
 
 
 class RetargetingCard:
     def __init__(self, model_path, namespace, executor):
+        root = f"/{namespace}/vision2pose"
+        self.observation = f"{root}/observation"
+        preview, targets = f"{root}/target_preview", f"{root}/joint_targets"
+        self.definition = mapping_tool(self.observation, preview, targets)
         self.robot = G1Kinematics(model_path)
         self.session = FollowSession(self.robot)
         self.default_feedback = f"/{namespace}/state/joints"
@@ -59,8 +59,8 @@ class RetargetingCard:
         self.feedback_topic = None
         self.feedback_subscription = None
         self.frame_count = 0
-        self.preview = self.node.create_publisher(String, PREVIEW, QOS)
-        self.targets = self.node.create_publisher(String, TARGETS, QOS)
+        self.preview = self.node.create_publisher(String, preview, QOS)
+        self.targets = self.node.create_publisher(String, targets, QOS)
 
     def start(self):
         self.node.create_timer(STEP, self._tick)
@@ -71,7 +71,7 @@ class RetargetingCard:
             self.closed = True
 
     def get_tools(self):
-        return TOOLS
+        return (self.definition,)
 
     def _publish(self, publisher, value):
         publisher.publish(String(data=json.dumps(value, allow_nan=False, ensure_ascii=False)))
@@ -117,7 +117,7 @@ class RetargetingCard:
     def dispatch(self, action, args):
         with self.lock:
             if action in ("start", "stop"):
-                topics = (args.get("input_topics") or [args.get("input_topic") or OBSERVATION]
+                topics = (args.get("input_topics") or [args.get("input_topic") or self.observation]
                           if action == "start" else [])
                 feedback = next((t for t in topics if t.endswith("/state/joints")), None)
                 poses = [t for t in topics if t != feedback]
@@ -157,4 +157,4 @@ class RetargetingCard:
                     "topic_in": [port(topic, fmt) for topic, fmt in (
                         (self.pose_topic, "sensor/pose3d"), (self.feedback_topic, "sensor/skeleton")
                     ) if topic] if self.feedback_topic else [],
-                    "topic_out": TOOLS[0]["topic_out"]}
+                    "topic_out": self.definition["topic_out"]}

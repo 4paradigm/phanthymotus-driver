@@ -61,5 +61,4 @@ def build_device_card(low_state, executor, namespace, model_path):
 
     channel = ArmSdkChannel(grippers=False, waist=True, driven_arm_ids=G1_MOTORS[1:],
                             driven_waist_names=("yaw",), low_state=low_state)
-    return PoseControlCard(SdkG1(low_state, channel, model_path), executor,
-                           f"/{namespace}/pose2control/state/joints")
+    return PoseControlCard(SdkG1(low_state, channel, model_path), executor, namespace)

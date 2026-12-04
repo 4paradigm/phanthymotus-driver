@@ -7,7 +7,7 @@ import numpy as np
 
 from pose2control.joints import TARGET_SCHEMA
 from .motion import JOINTS, Retargeter, describe_pose
-from common.pose_observation import OBSERVATION_SCHEMA, SIDES
+from pose_3d.contract import OBSERVATION_SCHEMA, SIDES
 
 MAX_FRAME_AGE = 0.55
 PART_NAMES = {

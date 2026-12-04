@@ -7,7 +7,7 @@ from scipy.spatial.transform import Rotation
 from vision2pose.control import FollowSession
 from vision2pose.feedback import G1_MOTORS, JointFeedback
 from vision2pose.motion import JOINTS, align, unit
-from common.pose_observation import OBSERVATION_SCHEMA, SIDES
+from pose_3d.contract import OBSERVATION_SCHEMA, SIDES
 from vision2pose.kinematics import G1Kinematics
 
 MODEL = Path(__file__).resolve().parents[1] / "resource/g1_23dof.urdf"

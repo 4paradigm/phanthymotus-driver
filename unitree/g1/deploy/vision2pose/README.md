@@ -12,17 +12,16 @@
 
 ## 准备独立测试栈
 
-在此目录指定本次构建的 G1、3D Pose 镜像和机载 DDS 网卡。使用 PR 构建结果里的实际镜像引用。Core 可以使用 Compose 中的正式镜像，或通过 `CORE_IMAGE` 指定相同接口的原版镜像。
+三张示教卡与机载相机、关节状态共用一个 G1 Driver 镜像和 MCP 服务。3D Pose 在 G1 工具组中作为 processor 展示。在此目录指定本次构建的 G1 镜像和机载 DDS 网卡。使用 PR 构建结果里的实际镜像引用。Core 可以使用 Compose 中的正式镜像，或通过 `CORE_IMAGE` 指定相同接口的原版镜像。
 
 ```bash
 export G1_IMAGE='<G1 Driver 镜像>'
-export POSE_IMAGE='<3D Pose 镜像>'
 export G1_INTERFACE='<已核对的机载 DDS 网卡>'
 docker compose config --quiet
 docker compose pull
 ```
 
-进入已确认的独占测试窗口后，启动测试栈。Core 使用单独的数据目录，画布监听机载回环地址的 15689 端口。测试组件通过 ROS domain 73 交换图像、骨架和关节目标。
+进入已确认的独占测试窗口后，启动测试栈。Core 使用单独的数据目录，画布监听机载回环地址的 15689 端口。测试组件通过 ROS domain 42 的回环接口 交换图像、骨架和关节目标。
 
 ```bash
 docker compose up -d
@@ -37,7 +36,7 @@ ssh -N -L 15689:127.0.0.1:15689 <G1主机>
 
 ## 画布操作
 
-1. 连接 `camera_rgb → 3D Pose → vision2pose → pose2control`。第一条线选 `image/jpeg`，第二条选 `sensor/pose3d`，第三条选 `/vision2pose/joint_targets`。把同一 G1 的 `joints` 接到 `vision2pose` 的第二个输入。执行卡也可接入采用同一消息格式的其他目标源。
+1. 连接 `camera_rgb → 3D Pose → vision2pose → pose2control`。第一条线选 `image/jpeg`，第二条选 `sensor/pose3d`，第三条选 `/g1_teaching_test/vision2pose/joint_targets`。把同一 G1 的 `joints` 接到 `vision2pose` 的第二个输入。执行卡也可接入采用同一消息格式的其他目标源。
 2. 开启智能控制。单人入镜时自动锁定；多人时在二维骨架预览查看编号，在 **3D Pose** 的 `select_person` 参数 `track_id` 填入编号并执行。`info` 返回可见编号、选中编号和采集时间。
 3. 面向机载相机自然站立，两肩、两肘、腕和髋部入镜。确认 `vision2pose.info` 显示 11 组新鲜的关节反馈，执行 `calibrate`，再执行 `follow`。在映射卡查看目标模型；在 G1 的 `joints` 卡查看实测模型。双掌暂时不可见时可以先标定其余关节，暂停后用 `calibrate_wrists` 补标。
 4. 正式接管前保持中立姿态。如果当前正在预览，可直接执行 `follow_targets` 发布目标；核对 `pose2control.info` 中的实测值 `q`、上游目标 `target_q` 和 `target_fresh`。由现场操作者执行 `engage`。执行器从实测位置开始，`commanded_q` 记录最近一次成功下发的指令。

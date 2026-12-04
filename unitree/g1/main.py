@@ -190,6 +190,10 @@ class G1DeviceBundle:
             self._plugins.append(ArmActionPlugin(plugins_cfg["arm"], namespace, executor, arm_client))
             print("[bundle] ArmActionPlugin loaded")
 
+        if plugins_cfg.get("pose_3d", {}).get("enabled", False):
+            from pose_3d.card import PoseCard
+            self._plugins.append(PoseCard(Path(__file__).parent / "models", namespace, executor))
+
         if plugins_cfg.get("vision2pose", {}).get("enabled", False):
             from vision2pose.service import RetargetingCard
             if not plugins_cfg.get("state", {}).get("enabled", False):

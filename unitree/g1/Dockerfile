@@ -17,6 +17,7 @@ RUN sed -i "s|http://mirrors.tencentyun.com/ubuntu-ports|${UBUNTU_MIRROR}|g" /et
         git \
         libusb-1.0-0 \
         libportaudio2 \
+        libegl1 libegl-mesa0 libgles2 \
         libasound2-dev \
         ffmpeg \
         v4l-utils && \
@@ -68,6 +69,12 @@ COPY pointcloud_utils.py /work/pointcloud_utils.py
 COPY av_recording.py /work/av_recording.py
 COPY servo.py /work/servo.py
 COPY arm_sdk.py /work/arm_sdk.py
+RUN mkdir -p /work/models && cd /work/models && \
+    curl -fsSL --retry 3 https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task -o pose.task && \
+    curl -fsSL --retry 3 https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task -o hand.task && \
+    printf '%s\n' '59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a  pose.task' \
+                  'fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1  hand.task' | sha256sum -c -
+COPY pose_3d/ /work/pose_3d/
 COPY pose2control/ /work/pose2control/
 COPY vision2pose/ /work/vision2pose/
 COPY trajectory.py trajectory_control.py /work/

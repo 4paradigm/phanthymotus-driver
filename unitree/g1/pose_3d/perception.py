@@ -4,8 +4,8 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
-from common.pose_observation import OBSERVATION_SCHEMA, SIDES
-from tracking import PersonTracks
+from pose_3d.contract import OBSERVATION_SCHEMA, SIDES
+from .tracking import PersonTracks
 
 BODY_INDEX = (11, 12, 13, 14, 15, 16, 23, 24)
 BODY_NAMES = ("left_shoulder", "right_shoulder", "left_elbow", "right_elbow",

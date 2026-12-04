@@ -100,4 +100,6 @@ python3 unitree/g1/main.py eth0
 
 ### 机载上半身视觉示教
 
-`vision2pose` 将所选示教者的骨架映射到双臂和腰的 11 轴关节目标；`pose2control` 是独立执行卡，配套感知服务在 [3D Pose](../../phanthy/pose_3d/README.md)。参见[独立测试画布和接线方式](deploy/vision2pose/README.md)。
+`vision2pose` 将所选示教者的骨架映射到双臂和腰的 11 轴关节目标；`pose2control` 是独立执行卡，人体识别由同一 G1 Driver 镜像中的 [3D Pose](pose_3d/README.md) 提供。参见[独立测试画布和接线方式](deploy/vision2pose/README.md)。
+
+G1 Dockerfile 的 `UBUNTU_MIRROR` 默认保留 ROS 基础镜像的腾讯内网源；在无法访问该源的本地 ARM64 构建机上，可通过 `--build-arg UBUNTU_MIRROR=https://mirrors.cloud.tencent.com/ubuntu-ports` 选择公共镜像。

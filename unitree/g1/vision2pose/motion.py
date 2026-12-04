@@ -8,7 +8,7 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from pose2control.joints import ARM_NAMES, JOINTS
-from common.pose_observation import SIDES
+from pose_3d.contract import SIDES
 
 
 def unit(vector):

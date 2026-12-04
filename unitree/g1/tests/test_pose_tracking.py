@@ -1,6 +1,6 @@
 import unittest
 
-from tracking import PersonTracks
+from pose_3d.tracking import PersonTracks
 
 
 class TrackingTest(unittest.TestCase):
