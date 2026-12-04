@@ -38,6 +38,7 @@ import zlib
 import atexit
 import xml.etree.ElementTree as ET
 from array import array
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -111,6 +112,8 @@ def _acp_notify(action_id: str, status: str, result: dict, tool: str = ""):
     import ssl as _ssl
     import os as _os
 
+    if tool == "loco" and "measured_angle_deg" in result:
+        print(f"[loco] {action_id} {status} {json.dumps(result, ensure_ascii=False)}", flush=True)
     agent_core_url = _os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
     ctx = _ssl.create_default_context()
     ctx.check_hostname = False
@@ -147,21 +150,6 @@ def _acp_notify(action_id: str, status: str, result: dict, tool: str = ""):
 # ---------------------------------------------------------------------------
 # Vendor constants (AimDK v3.2 dev guide §7 — values taken verbatim from the docs)
 # ---------------------------------------------------------------------------
-
-# MotionControlActionService/SetAction actions. GetAvailableActions returns the live list;
-# these are the four the docs enumerate explicitly (GET_UP example + the FSM basics).
-MC_ACTIONS = {
-    "damping": ("MotionControlAction_DAMPING", "DAMPING"),
-    "get_up": ("MotionControlAction_GET_UP", "GET_UP"),
-    "lie_down": ("MotionControlAction_LIE_DOWN", "LIE_DOWN"),
-    "passive": ("MotionControlAction_PASSIVE", "PASSIVE"),
-    # GetUp is an asynchronous recovery action on A3.  Once its balance
-    # sequence finishes, firmware exposes MOTION/PD_STAND as separate mode
-    # transitions; without this explicit second step the robot can remain in
-    # GET_UP (or PASSIVE) and correctly reject every actuator command.
-    "motion": ("MotionControlAction_MOTION", "MOTION"),
-    "pd_stand": ("MotionControlAction_PD_STAND", "PD_STAND"),
-}
 
 # motion_play duration ceiling — must stay consistent with the 600 s x-completion
 # timeout declared in MotionPlayPlugin.get_tool.
@@ -713,6 +701,14 @@ class A3Nodes:
         # exact profile: a RELIABLE subscriber is incompatible with the
         # robot's BEST_EFFORT writers under CycloneDDS.
         sensor_qos = qos_profile_sensor_data
+        self.loco_odometry = None
+        if config.get("plugins", {}).get("loco", {}).get("enabled"):
+            try:
+                from nav_msgs.msg import Odometry
+                self.robot.create_subscription(Odometry, "/legged_odometry_node/legged_odometry",
+                                               self._on_loco_odometry, sensor_qos)
+            except ImportError as exc:
+                print(f"[loco] leg odometry unavailable: {exc}", flush=True)
         # The A3 audio publisher is RELIABLE. BEST_EFFORT does not match it in
         # DDS, so the old subscription could be discovered but receive zero
         # samples. Keep camera/lidar on sensor QoS, audio on a reliable profile.
@@ -751,7 +747,8 @@ class A3Nodes:
         self._media_received = {}
         self._stream_errors = {}
         self.clock = getattr(self.robot, 'get_clock', lambda: _FakeClock())()
-        self._pb_topic = ''
+        self._wrapper_seq = {}
+        self._wrapper_lock = threading.Lock()
         self._jazzy_relay = os.environ.get("A3_JAZZY_RELAY") == "1"
         if self._jazzy_relay:
             _ensure_relay_defaults()
@@ -1431,21 +1428,27 @@ class A3Nodes:
                     "prebuilt (ros2_plugin_proto_aarch64) to publish wrapper commands")
         return self._wrapper_msg_type
 
-    def _make_wrapper(self, proto_dict: dict, ros2=None):
+    def _on_loco_odometry(self, msg):
+        self.loco_odometry = LocoOdometry.from_odometry(msg, self.robot.get_clock().now().nanoseconds)
+
+    def _make_wrapper(self, topic: str, proto_dict: dict):
         """Serialize a protobuf payload dict into a RosMsgWrapper message.
 
-        With the a3_aimdk wheel installed the payload dict is encoded to real
-        protobuf bytes via the documented per-topic message types; without the
-        wheel the JSON dict is carried directly (sufficient for tests/dev, and
-        the on-robot image ships the wheel so production always takes the pb path).
+        Mirrors what AimRT's ros2 channel backend itself publishes (observed on
+        the robot): ``serialization_type="pb"``, ``context`` as flat key/value
+        pairs (``aimrt-pub_ts``/``aimrt-pub_seq``/``aimrt-serialization_type``)
+        and ``data`` as protobuf bytes.  The Humble binding of ``byte[]`` only
+        accepts a sequence of 1-byte ``bytes`` objects.
         """
-        wrapper = self._wrapper_type(ros2)()
+        payload = self._encode_pb(topic, proto_dict)
+        wrapper = self._wrapper_type(None)()
+        seq = self._wrapper_seq.get(topic, 0) + 1
+        self._wrapper_seq[topic] = seq
         wrapper.serialization_type = "pb"
-        wrapper.data = self._encode_pb(proto_dict)
-        message_type = self._PB_TOPIC_MESSAGES.get(self._pb_topic, "")
-        message_class = (self._pb or {}).get("commands", {}).get(message_type)
-        if message_class is not None and hasattr(wrapper, "context"):
-            wrapper.context = [message_class.DESCRIPTOR.full_name]
+        wrapper.context = ["aimrt-pub_ts", str(time.time_ns()),
+                           "aimrt-pub_seq", str(seq),
+                           "aimrt-serialization_type", "pb"]
+        wrapper.data = [bytes([b]) for b in payload]
         return wrapper
 
     _PB_TOPIC_MESSAGES = {
@@ -1454,24 +1457,16 @@ class A3Nodes:
         "/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction": "HFAEmoction",
     }
 
-    def _encode_pb(self, proto_dict):
-        if self._pb is None:
-            return json.dumps(proto_dict, ensure_ascii=False).encode()
-        message_type = self._PB_TOPIC_MESSAGES.get(self._pb_topic, "")
-        cls = self._pb.get("commands", {}).get(message_type) if message_type else None
+    def _encode_pb(self, topic, proto_dict):
+        """Encode to real protobuf bytes; never fall back to JSON on the wire
+        (the robot-side subscriber is told ``pb`` and would mis-parse it)."""
+        message_type = self._PB_TOPIC_MESSAGES.get(topic, "")
+        cls = (self._pb or {}).get("commands", {}).get(message_type) if message_type else None
         if cls is None:
-            return json.dumps(proto_dict, ensure_ascii=False).encode()
+            raise RuntimeError(f"no protobuf type for {topic!r} (a3_aimdk wheel missing?)")
         message = cls()
-        try:
-            # LocomotionVelocityChannel is a real channel envelope; its command
-            # fields live under ``data`` in the v3.2 schema.  The public card
-            # keeps the concise velocity arguments, so add the envelope here.
-            if message.DESCRIPTOR.full_name.endswith("MotionControlLocomotionVelocityChannel"):
-                proto_dict = {"data": proto_dict}
-            _fill_protobuf(message, proto_dict)
-            return message.SerializeToString()
-        except Exception:
-            return json.dumps(proto_dict, ensure_ascii=False).encode()
+        _fill_protobuf(message, proto_dict)
+        return message.SerializeToString()
 
     def publish_wrapper(self, pub_attr, payload):
         """Fill + publish a RosMsgWrapper command onto a robot-domain topic."""
@@ -1480,10 +1475,10 @@ class A3Nodes:
             raise RuntimeError(
                 f"{pub_attr} unavailable: ros2_plugin_proto not importable "
                 "(install the AimDK dev-kit prebuilt to publish wrapper commands)")
-        self._pb_topic = getattr(publisher, "topic_name", "") or getattr(publisher, "topic", "")
-        wrapper = self._make_wrapper(payload)
+        topic = getattr(publisher, "topic_name", "") or getattr(publisher, "topic", "")
+        with self._wrapper_lock:
+            wrapper = self._make_wrapper(topic, payload)
         publisher.publish(wrapper)
-        self._pb_topic = ""
 
     def publish_joint_command(self, pub_attr, positions, duration_ms=None, frame_id=""):
         """Publish a JointState command frame, repeating at 100 Hz for duration_ms.
@@ -1867,21 +1862,35 @@ class A3Rpc:
         self.timeout = timeout
         self.transport = transport
 
-    def _unit(self, host, port):
-        return RpcClient(f"{host}:{port}", self.timeout, self.transport)
+    def _unit(self, host, port, timeout=None):
+        return RpcClient(f"{host}:{port}", timeout or self.timeout, self.transport)
 
     # -- MDU :56322 MotionControlAction/MotionService --------------------------------
 
-    def set_action(self, action: str, ext_action: str) -> dict:
-        payload = {"header": create_header(),
-                   "command": {"action": action, "ext_action": ext_action}}
-        return self._unit(self.mdu_port, 56322).call("MotionControlActionService", "SetAction", payload)
+    def get_action(self, timeout=None) -> dict:
+        return self._unit(self.mdu_port, 56322, timeout).call("MotionControlActionService", "GetAction")
 
-    def get_action(self) -> dict:
-        return self._unit(self.mdu_port, 56322).call("MotionControlActionService", "GetAction", {})
+    def get_next_actions(self) -> dict:
+        return self._unit(self.mdu_port, 56322).call("MotionControlActionService", "GetNextActions")
 
-    def get_available_actions(self) -> dict:
-        return self._unit(self.mdu_port, 56322).call("MotionControlActionService", "GetAvailableActions")
+    def get_velocity_limit(self) -> dict:
+        return self._unit(self.mdu_port, 56322).call("MotionControlMotionService", "GetVelocityLimitValue")
+
+    # -- MDU :52893 SkillPilotService (MDU gateway routes SkillPilotService.* here) ---
+
+    def postural_transition(self, kind: str) -> dict:
+        """PosturalTransition, the stand/lie-down entry the remote and App use.
+
+        skillpilot keeps its own posture state (Core Initial = lying, Idle =
+        standing) and only updates it in this flow; it then drives MC itself
+        (GetUp: [PD_STAND →] GET_UP → MOTION, LieDown: LIE_DOWN → PASSIVE).
+        ``kind``: GetUp / LieDown. Request per the descriptor embedded in
+        libaimdk_protocol_skill_pilot_service_type_support.so: field 1 ``header``
+        is a ResponseHeader (left empty), the request header goes in
+        ``req_header``. Returns SkillCommandResponse; rejection = header.code≠0.
+        """
+        payload = {"type": f"PosturalTransitionType_{kind}", "req_header": create_header()}
+        return self._unit(self.mdu_port, 52893).call("SkillPilotService", "PosturalTransition", payload)
 
     def arm_compliance(self, method: str) -> dict:
         # EnableArmCompliance / DisableArmCompliance / CheckArmCompliance all take {}
@@ -2438,167 +2447,159 @@ class ModelPlugin:
         return {"urdf": self.nodes.urdf_text()}
 
 
-# mc_mode fixed FSM (dev guide §7.1.2 + GetUp example flow). Current state → the
-# SetAction commands allowed from it. The live source of truth is still
-# GetAvailableActions (cross-checked at dispatch time); this map is the fixed
-# doc-level skeleton that lets the driver reject impossible transitions with a
-# suggestion instead of a failed RPC.
-#   DAMPING / PASSIVE / LIE_DOWN / (unknown resting states) → only GET_UP
-#   MOTION (standing after get_up) → DAMPING / LIE_DOWN / PASSIVE
-MC_STATE_TRANSITIONS = {
-    "MOTION": ("damping", "lie_down", "passive", "get_up"),
-    "DAMPING": ("get_up",),
-    "PASSIVE": ("get_up",),
-    "LIE_DOWN": ("get_up",),
-    "GET_UP": ("motion", "pd_stand"),
-    "PD_STAND": ("motion",),
-    # IDLE/UNKNOWN and any unmapped state: mc_mode still consults the runtime list;
-    # actuator cards use _motion_gate below and fail closed when state is unknown.
-}
-MC_TRANSITION_SUGGESTIONS = {
-    "damping": "damping 用于关节卸力/跌倒保护，切换前确保机器人周围有足够空间；如当前未站立请先 get_up",
-    "lie_down": "lie_down 仅可从 MOTION 站立状态进入；如需起身请先 get_up",
-    "passive": "passive 拖动示教仅可从 MOTION 站立状态进入；退出示教请执行 get_up",
-}
+# ---------------------------------------------------------------------------
+# Motion-control state (MDU :56322 MotionControlActionService)
+# ---------------------------------------------------------------------------
+_MC_ACTION_PREFIX = "MotionControlAction_"
+_MC_STATUS_PREFIX = "MotionControlActionStatus_"
+# Postures the firmware holds once entered: status RUNNING is their steady state.
+# GET_UP / LIE_DOWN are one-shot sequences reporting stages *_POSCTRL_ING →
+# *_FORCECTRL_ING → *_FINISHED (or GET_UP_INITIAL_RESET_FAILED); names taken
+# from the MDU motion_control binary, GET_UP_FINISHED also observed live.
+_MC_STEADY = {"MOTION", "PD_STAND", "DAMPING", "PASSIVE"}
+# Firmware action graph (action_manager/default.yaml, no indirect transitions):
+# lying postures only lead to PASSIVE (zero torque), and PASSIVE → PD_STAND → GET_UP.
+_MC_LYING = {"LIE_DOWN", "PACKAGE_LIE_DOWN"}
 
 
-def _mc_allowed_actions(state: str):
-    state = (state or "").strip().upper()
-    if not state or state == "UNKNOWN":
-        return tuple(MC_ACTIONS)
-    # MOTION also accepts GET_UP as a no-op re-stand; resting states reject it too
-    if state == "MOTION":
-        return MC_STATE_TRANSITIONS["MOTION"]
-    # IDLE and any unmapped state behave like a resting state: only get_up
-    return MC_STATE_TRANSITIONS.get(state, ("get_up",))
+def _mc_down(info: dict) -> bool:
+    """On the ground: lie-down finished, or the zero-torque PASSIVE skillpilot ends it in."""
+    return _mc_settled(info, "PASSIVE") or any(_mc_settled(info, name) for name in _MC_LYING)
 
 
-def _mc_current_state(rpc):
-    """GetAction → normalized current state string ('' when unparseable).
-
-    Shared by McModePlugin and the MOTION-gate on loco/arm commands (5th PR
-    review): the exact response field name is not in the dev guide, so probe
-    action/state/current_action at the top level and under "data", plus
-    command.action. Actuator callers treat an empty result as UNKNOWN and fail
-    closed; mc_mode itself can still query the runtime action list to recover.
-    """
-    response = rpc.get_action()
-    # AimDK 3.2 returns the live state under `info.current_action`; older
-    # firmware used `data.state`/`action`. Search all known envelopes so the
-    # safety gate never treats PASSIVE as an unknown permissive state.
-    containers = [response, response.get("info") or {}, response.get("data") or {}]
-    for container in containers:
-        if isinstance(container, dict):
-            for key in ("action", "state", "current_action"):
-                value = container.get(key)
-                if isinstance(value, str) and value:
-                    return value.upper().replace("MOTIONCONTROLACTION_", "")
-            command = container.get("command")
-            if isinstance(command, dict):
-                value = command.get("action")
-                if isinstance(value, str) and value:
-                    return value.upper().replace("MOTIONCONTROLACTION_", "")
-    return ""
+def _mc_name(value) -> str:
+    return _strip_prefix(str(value or ""), _MC_ACTION_PREFIX).upper()
 
 
-def _mc_suggestion(state: str, requested: str) -> str:
-    state = (state or "").strip().upper() or "UNKNOWN"
-    allowed = _mc_allowed_actions(state)
-    if requested in allowed:
-        return ""
-    if "get_up" in allowed:
-        return f"当前状态 {state} 仅允许 {list(allowed)}；建议先执行 get_up 恢复站立后再切换"
-    return f"当前状态 {state} 仅允许 {list(allowed)}；建议先经 get_up 恢复站立（MOTION）后再进入 {requested}"
+def _mc_info(rpc, timeout=None) -> dict:
+    """GetAction → {action, status, stage} with enum prefixes stripped."""
+    info = (rpc.get_action(timeout) if timeout else rpc.get_action()).get("info") or {}
+    stage = info.get("stage")
+    return {"action": _mc_name(info.get("current_action")) or "UNKNOWN",
+            "status": _strip_prefix(str(info.get("status") or ""), _MC_STATUS_PREFIX).upper() or "UNKNOWN",
+            "stage": str(stage.get("description") or "") if isinstance(stage, dict) else ""}
+
+
+def _mc_settled(info: dict, target: str) -> bool:
+    if info["action"] != target or info["status"] == "PREPARE":
+        return False
+    if target in _MC_STEADY:
+        return True
+    # Exact stage match: a stale "LIE_DOWN_FINISHED" must not count for GET_UP.
+    return info["status"] == "DONE" or info["stage"] == f"ActionStage::{target}_FINISHED"
+
+
+def _mc_failed(info: dict) -> bool:
+    """Current action's own stage reports failure (e.g. GET_UP_INITIAL_RESET_FAILED)."""
+    stage = info["stage"]
+    return stage.startswith(f"ActionStage::{info['action']}_") and stage.endswith("_FAILED")
+
+
+def _mc_next(rpc) -> set:
+    """Return the action names advertised by the motion controller."""
+    out = set()
+    commands = rpc.get_next_actions().get("commands", [])  # empty repeated fields may be omitted
+    if not isinstance(commands, list):
+        raise ValueError("GetNextActions: commands must be a list")
+    for item in commands:
+        if not isinstance(item, dict) or not isinstance(item.get("action"), str) or not item["action"].strip():
+            raise ValueError(f"GetNextActions: invalid command entry {item!r}")
+        out.add(_mc_name(item["action"]))
+    return out
+
+
+def _rejected(code: str, reason: str, suggestion: str = "", **extra) -> dict:
+    """Uniform actuator rejection: nothing was sent to the robot."""
+    out = {"state": "rejected", "code": code, "reason": reason}
+    if suggestion:
+        out["suggestion"] = suggestion
+    out.update(extra)
+    return out
+
+
+def _notify_async(action_id, status, result, tool_name):
+    """ACP POST off the caller's thread (it may block up to 5 s)."""
+    threading.Thread(target=_acp_notify, args=(action_id, status, result, tool_name),
+                     daemon=True, name=f"a3_acp_{action_id}").start()
 
 
 def _motion_gate(rpc, card: str):
-    """Return a structured rejection for actuators that require MOTION mode."""
+    """Structured rejection for actuators that only act in MOTION, else None."""
     try:
-        current = _mc_current_state(rpc)
-    except Exception:
-        current = "UNKNOWN"
-    if current != "MOTION":
-        if current in {"GET_UP", "LIE_DOWN", "DAMPING"}:
-            suggestion = (f"{card} 当前处于 {current} 过渡状态；请先执行 mc_mode get_up，"
-                          "再等待 mc_mode get_state 返回 MOTION（机器人站稳）后重试")
-        else:
-            suggestion = (f"{card} 仅在 MOTION 站立状态生效；请先执行 mc_mode get_up，"
-                          "并等待状态变为 MOTION 后重试")
-        return {"state": "rejected", "current": current or "UNKNOWN",
-                "suggestion": suggestion}
+        info = _mc_info(rpc)
+    except Exception as exc:
+        return _rejected("NOT_READY", f"无法读取运动控制状态: {exc}",
+                         "检查 MDU 连接后重试", current="UNKNOWN")
+    if not _mc_settled(info, "MOTION"):
+        return _rejected("NOT_READY",
+                         f"{card} 需要 MOTION 状态，当前 {info['action']}/{info['status']}",
+                         "先调用 mc_mode stand，等待其完成后重试", current=info["action"])
     return None
 
 
-def _mc_runtime_names(commands):
-    """Normalize AimDK GetAvailableActions entries to action-name strings."""
-    names = set()
-    for item in commands or ():
-        values = []
-        if isinstance(item, dict):
-            # Firmware revisions have returned either the fully qualified
-            # action, the short ext_action, or both.
-            values.extend(item.get(key) for key in ("action", "ext_action", "name"))
-        else:
-            values.append(item)
-        for value in values:
-            if isinstance(value, str) and value:
-                normalized = value.upper().strip()
-                if "MOTIONCONTROLACTION_" in normalized:
-                    normalized = normalized.split("MOTIONCONTROLACTION_", 1)[1]
-                names.add(normalized)
-    return names
+class _McAbort(Exception):
+    def __init__(self, code, reason, info=None):
+        super().__init__(reason)
+        self.code, self.reason, self.info = code, reason, info
 
 
 class McModePlugin:
-    """mc_mode 卡片：运动控制状态机查询 + 模式切换（原 mc_state 状态卡并入）。
+    """mc_mode 卡片：整机姿态切换。
 
-    对应 MDU MotionControlActionService：SetAction 切换 GetUp/LieDown/Damping/
-    Passive/MOTION/PD_STAND（异步，返回 PENDING，结果经 get_state 轮询 GetAction 确认）；
-    get_state / available 合并自原 mc_state 卡（GetAction / GetAvailableActions）。
-
-    固定状态机（开发文档 §7.1.2 + GetUp 示例流程）：DAMPING/PASSIVE/LIE_DOWN/
-    IDLE 等非站立态只能 get_up；MOTION（站立）可 damping/lie_down/passive。
-    切换请求先与该固定迁移表核对，再与运行时 GetAvailableActions 交叉校验，
-    不合法迁移直接拒绝并返回建议（不发起 RPC）。
+    - stand / lie_down 只走 MDU skillpilot 的 SkillPilotService/PosturalTransition，
+      与遥控器、App 同一入口。skillpilot 自己记录姿态（Core Initial=躺、Idle=站），
+      只在这条链路里更新；绕过它直接调 MC 会让记录失真，之后遥控器的躺下/接管
+      都会被它以“状态异常”拒绝，所以本卡不直接对 MC 发姿态切换。skillpilot 再按
+      厂商序列驱动 MC：起立 [PD_STAND →] GET_UP → MOTION，躺下 LIE_DOWN → PASSIVE。
+    - 多秒级整机动作，走 ACP，按 GetAction 轮询确认到位后才回报 completed；
+      进行中拒绝新的切换（中途打断起身/躺下会摔），不绑定 interrupt hook；
+      切换期间 loco 拒绝 move，切换前先让 loco 减速并确认零速帧已发布、推流已停，
+      停不稳则不发切换。
     """
 
+    STAND_TIMEOUT_S = 40.0
+    LIE_DOWN_TIMEOUT_S = 40.0
+    COMPLETION_TIMEOUT_S = 60.0
+    POLL_S = 0.25
+    STATE_FAILS = 8          # consecutive GetAction failures (~2 s) before giving up
+    # skillpilot accepted but MC never left the start posture → its skill did not run.
+    START_GRACE_S = 5.0
+    # After MOTION, skillpilot's GetUp skill keeps polling until the robot stops
+    # stepping (is_walking=false, ~4 s in its log) before switching Core to Idle;
+    # other skillpilot requests in that window are rejected, so hold completion.
+    STAND_SETTLE_S = 5.0
+    RESOURCES = ["base", "leg", "arm_l", "arm_r", "hand_l", "hand_r", "waist", "head"]
+
     ACTIONS = {
-        name: ([], desc)
-        for name, desc in (
-            ("get_state", "查询当前运动控制动作状态（GetAction，异步切换结果确认）"),
-            ("available", "查询当前可用动作列表（GetAvailableActions）"),
-            ("damping", "进入 Damping 阻尼模式（关节卸力，用于软急停/跌倒保护）"),
-            ("get_up", "执行 GetUp 起身动作，从坐/躺恢复到站立平衡（MOTION）"),
-            ("lie_down", "执行 LieDown 坐/躺下动作（仅 MOTION 站立态可进入）"),
-            ("passive", "进入 Passive 拖动示教模式（仅 MOTION 站立态可进入）"),
-            ("motion", "GetUp 完成后切入 MOTION 运行态（执行动作卡前必须完成）"),
-            ("pd_stand", "GetUp 完成后进入 PD_STAND 稳定站立态"),
-        )
+        "get_state": ([], "查询当前姿态、切换状态，以及 stand/lie_down 此刻是否可执行"),
+        "stand": ([], "起立到可控站立态 MOTION（经 skillpilot，与遥控器同链路："
+                      "[PD_STAND →] GET_UP → MOTION）；完成后 ACP 回报，已在 MOTION 时直接返回 done"),
+        "lie_down": ([], "从站立态躺下（经 skillpilot：LIE_DOWN → PASSIVE 零力矩），完成后 ACP 回报；"
+                         "已躺下时直接返回 done"),
     }
 
-    def __init__(self, nodes):
+    def __init__(self, nodes, loco=None):
         self.nodes = nodes
+        self.loco = loco
+        self._lock = threading.Lock()
+        self._active = None      # (action_id, action) of the posture switch in flight
+        self._closed = False
 
     def get_tool(self):
-        # Deliberately NO x-resource (g1 switch_mode precedent): a posture transition
-        # (get_up/lie_down/damping) moves the whole body, and nothing else should run
-        # during one — undeclared means exclusive against everything, which is exactly
-        # right here. Aborting a controlled get_up/lie_down partway is how a robot
-        # falls over.
-        return tool("mc_mode", "actuator", "运动控制状态机查询与模式切换（SetAction：get_up/lie_down/damping/passive；"
-                                          "get_state/available 查询当前动作与可用动作；get_up 完成后还需 motion/PD_STAND 进入可控的 MOTION，"
-                                          "非法迁移返回建议）",
-                    action_schema(self.ACTIONS, {}))
+        schema = action_schema(self.ACTIONS, {})
+        schema["x-resource"] = list(self.RESOURCES)
+        schema["x-completion"] = {"actions": ["stand", "lie_down"],
+                                  "timeout": self.COMPLETION_TIMEOUT_S}
+        return tool("mc_mode", "actuator",
+                    "整机姿态：stand 起立到可控站立态 MOTION（其他运动卡的前提），lie_down 躺下，"
+                    "两者与遥控器同走 skillpilot；get_state 查看当前姿态与可执行动作",
+                    schema)
 
     def start(self):
-        pass
+        self._closed = False
 
     def stop(self):
-        pass
-
-    def _current_state(self):
-        """GetAction → normalized current state string ('' when unparseable)."""
-        return _mc_current_state(self.nodes.rpc)
+        self._closed = True
 
     def dispatch(self, action, args):
         if action == "start":
@@ -2606,225 +2607,773 @@ class McModePlugin:
         if action == "stop":
             return {"state": "idle"}
         if action == "info":
-            return {"state": "ready"}
+            return {"state": "busy" if self._active else "ready"}
         if action == "get_state":
-            return jsonable(self.nodes.rpc.get_action())
-        if action == "available":
-            response = self.nodes.rpc.get_available_actions()
-            return {"commands": response.get("commands", [])}
-        if action not in MC_ACTIONS:
-            raise ValueError(f"mc_mode: unknown action {action!r}")
-        # 1) fixed doc-level FSM check — reject with a suggestion, no RPC
-        current = self._current_state()
-        normalized = current.upper().replace("MOTIONCONTROLACTION_", "")
-        suggestion = _mc_suggestion(normalized, action)
-        if suggestion:
-            return {"state": "rejected", "current": normalized or "UNKNOWN",
-                    "requested": action, "suggestion": suggestion,
-                    "allowed": list(_mc_allowed_actions(normalized))}
-        # 2) runtime cross-check — GetAvailableActions is the live source of truth
-        service_action, short = MC_ACTIONS[action]
-        runtime = self.nodes.rpc.get_available_actions()
-        commands = runtime.get("commands") or []
-        runtime_names = _mc_runtime_names(commands)
-        if runtime_names and short not in runtime_names:
-            return {"state": "rejected", "current": normalized, "requested": action,
-                    "suggestion": f"运行时可用动作列表不含 {service_action}（当前可用 {commands}）；"
-                                  f"请先满足前置状态（通常为 get_up 站立）",
-                    "available": commands}
-        response = self.nodes.rpc.set_action(service_action, "")
-        return {"requested": short, "current": normalized, "response": response}
+            return self._get_state()
+        if action not in ("stand", "lie_down"):
+            return None
+        rpc = self.nodes.rpc
+        with self._lock:
+            if self._active is not None:
+                return _rejected("BUSY", f"姿态切换 {self._active[1]} 进行中",
+                                 "等待其完成后再试", action_id=self._active[0])
+            try:
+                info, nxt = _mc_info(rpc), _mc_next(rpc)
+            except Exception as exc:
+                return _rejected("NOT_READY", f"无法读取运动控制状态: {exc}", "检查 MDU 连接后重试")
+            if info["status"] == "PREPARE":
+                return _rejected("NOT_READY", f"运动控制正在切换（{info['action']}/PREPARE）",
+                                 "稍后重试", current=info["action"])
+            plan = self._plan(action, info, nxt)
+            if "call" not in plan:     # rejected / already done
+                return plan
+            action_id = f"mc_{action}_{uuid4().hex[:8]}"
+            self._active = (action_id, action)
+        # Block new walks first, then require the stream to be fully stopped (zero
+        # frames published, publisher exited) before either posture RPC is sent.
+        if self.loco is not None and not self.loco.block(f"mc_mode {action}"):
+            self._release(action_id)
+            return _rejected("LOCO_NOT_STOPPED", "行走推流未能确认停止（零速帧发布失败或停止超时），未发送姿态切换",
+                             "用 loco info 确认已停下后重试", current=info["action"])
+        if plan["call"]:
+            rejection = self._request_skillpilot(action, info)
+            if rejection is not None:
+                self._release(action_id)
+                return rejection
+        threading.Thread(target=self._run, args=(action_id, action, info["action"], plan),
+                         daemon=True, name=f"a3_{action_id}").start()
+        return {"state": "accepted", "action_id": action_id, "from": info["action"]}
+
+    def _release(self, action_id):
+        """End the posture switch ``action_id``: clear the BUSY slot and let loco walk again."""
+        with self._lock:
+            if self._active and self._active[0] == action_id:
+                if self.loco is not None:
+                    self.loco.unblock()
+                self._active = None
+
+    # -- planning ---------------------------------------------------------------
+
+    def _plan(self, action, info, nxt):
+        """Return {"call", "targets", "allowed"} or a reply dict (rejected / already done).
+
+        ``call`` False = skillpilot's skill is already running (started by the
+        remote/App), only track it. ``allowed`` = MC actions its sequence passes.
+        """
+        current = info["action"]
+        allowed = sorted(nxt)
+        if _mc_failed(info):
+            return _rejected("ROBOT_FAILED", f"固件报告 {current} 失败（{info['stage']}）",
+                             "人工检查机器人姿态与周围环境后再操作", current=current, stage=info["stage"])
+        if action == "stand":
+            if _mc_settled(info, "MOTION"):
+                return {"state": "done", "current": "MOTION", "changed": False}
+            if current in _MC_LYING and not _mc_settled(info, current):
+                return _rejected("NOT_READY", f"{current} 尚未完成（{info['stage'] or info['status']}）",
+                                 "等待躺下完成后再 stand", current=current)
+            if current not in ("GET_UP", "PD_STAND", "PASSIVE", "DAMPING") and current not in _MC_LYING:
+                return _rejected("NOT_ALLOWED", f"当前 {current} 下不支持起立（可切换: {allowed}）",
+                                 "确认机器人处于躺下/零力矩/阻尼姿态；AVATAR 等模式请先由厂商 App 退出",
+                                 current=current, next_actions=allowed)
+            return {"call": current != "GET_UP", "targets": ("MOTION",),
+                    "allowed": {current, "PASSIVE", "PD_STAND", "GET_UP", "MOTION"}}
+        # lie_down
+        if _mc_down(info):
+            return {"state": "done", "current": current, "changed": False}
+        if current != "LIE_DOWN" and "LIE_DOWN" not in nxt:
+            return _rejected("NOT_ALLOWED", f"当前 {current} 下固件不允许躺下（可切换: {allowed}）",
+                             "先 mc_mode stand 到 MOTION 再躺下", current=current, next_actions=allowed)
+        return {"call": current != "LIE_DOWN", "targets": ("PASSIVE",),
+                "allowed": {current, "LIE_DOWN", "PASSIVE"}}
+
+    def _request_skillpilot(self, action, info):
+        """Send PosturalTransition; a rejection dict if skillpilot refused, else None."""
+        kind = "GetUp" if action == "stand" else "LieDown"
+        try:
+            self.nodes.rpc.postural_transition(kind)
+        except RpcError as exc:
+            return _rejected("SKILLPILOT_REJECTED", str(exc),
+                             "skillpilot 拒绝了姿态切换（如正在行走、被其他功能占用）；稍后重试，"
+                             "或用遥控器/App 确认同样的操作是否可行", current=info["action"])
+        except Exception as exc:
+            return _rejected("SKILLPILOT_ERROR", f"调用 skillpilot PosturalTransition 失败: {exc}",
+                             "检查 MDU skillpilot（:52893）是否在运行", current=info["action"])
+        return None
+
+    # -- worker -----------------------------------------------------------------
+
+    def _run(self, action_id, action, start_action, plan):
+        timeout = self.STAND_TIMEOUT_S if action == "stand" else self.LIE_DOWN_TIMEOUT_S
+        deadline = time.monotonic() + timeout
+        status, result = "error", {}
+        try:
+            info = self._wait(plan["targets"], plan["allowed"], deadline,
+                              start=start_action if plan["call"] else None)
+            if action == "stand":
+                info = self._hold(info, self.STAND_SETTLE_S)
+            status, result = "completed", {"current": info["action"]}
+        except _McAbort as exc:
+            status = "cancelled" if exc.code == "CANCELLED" else "error"
+            result = {"code": exc.code, "reason": exc.reason,
+                      "current": (exc.info or {}).get("action", "UNKNOWN")}
+        except Exception as exc:
+            result = {"code": "STATE_UNAVAILABLE", "reason": str(exc)}
+        finally:
+            self._release(action_id)
+        _acp_notify(action_id, status, result, "mc_mode")
+
+    def _hold(self, info, seconds):
+        """Keep watching for ``seconds`` that the posture stays put.
+
+        Only fresh readings count: the hold ends on a successful GetAction, and
+        STATE_FAILS consecutive failures abort instead of reporting settled.
+        """
+        end = time.monotonic() + seconds
+        fails = 0
+        while time.monotonic() < end or fails:
+            if self._closed:
+                raise _McAbort("CANCELLED", "驱动停止，不再跟踪本次切换", info)
+            time.sleep(self.POLL_S)
+            try:
+                latest = _mc_info(self.nodes.rpc)
+                fails = 0
+            except Exception as exc:
+                fails += 1
+                if fails >= self.STATE_FAILS:
+                    raise _McAbort("STATE_UNAVAILABLE", f"确认站稳期间连续读取 GetAction 失败: {exc}", info)
+                continue
+            if not _mc_settled(latest, info["action"]):
+                raise _McAbort("INTERRUPTED", f"到位后状态变为 {latest['action']}/{latest['status']}", latest)
+            info = latest
+        return info
+
+    def _wait(self, targets, allowed, deadline, start=None):
+        """Poll GetAction until a target settles; ``start`` arms the did-it-begin check."""
+        last, fails = None, 0
+        begun_by = time.monotonic() + self.START_GRACE_S if start else None
+        while time.monotonic() < deadline:
+            if self._closed:
+                raise _McAbort("CANCELLED", "驱动停止，不再跟踪本次切换", last)
+            try:
+                info = _mc_info(self.nodes.rpc)
+                fails = 0
+            except Exception as exc:
+                fails += 1
+                if fails >= self.STATE_FAILS:
+                    raise _McAbort("STATE_UNAVAILABLE", f"连续读取 GetAction 失败: {exc}", last)
+                time.sleep(self.POLL_S)
+                continue
+            last = info
+            if any(_mc_settled(info, target) for target in targets):
+                return info
+            if _mc_failed(info):
+                raise _McAbort("ROBOT_FAILED", f"固件报告 {info['action']} 失败（{info['stage']}）", info)
+            if info["stage"].startswith("ActionStage::FALL_PROTECT"):
+                raise _McAbort("INTERRUPTED", f"切换过程中触发跌倒保护（{info['stage']}）", info)
+            if info["action"] not in allowed:
+                raise _McAbort("INTERRUPTED", f"切换过程中状态变为 {info['action']}", info)
+            if begun_by is not None:
+                if info["action"] != start:
+                    begun_by = None
+                elif time.monotonic() > begun_by:
+                    raise _McAbort("NOT_STARTED", f"skillpilot 已受理，但 {self.START_GRACE_S:.0f} 秒内"
+                                                  f"运动控制仍停在 {start}", info)
+            time.sleep(self.POLL_S)
+        raise _McAbort("TIMEOUT", f"等待 {'/'.join(targets)} 到位超时", last)
+
+    def _get_state(self):
+        try:
+            info, nxt = _mc_info(self.nodes.rpc), _mc_next(self.nodes.rpc)
+        except Exception as exc:
+            return _rejected("NOT_READY", f"无法读取运动控制状态: {exc}", "检查 MDU 连接后重试")
+        current = info["action"]
+        switching = info["status"] == "PREPARE" or _mc_failed(info)
+        down = _mc_down(info)
+        stand_ok = (not switching and not _mc_settled(info, "MOTION")
+                    and (down or current in ("PD_STAND", "DAMPING", "GET_UP")))
+        return {"current": current, "status": info["status"], "stage": info["stage"],
+                "ready_for_motion": _mc_settled(info, "MOTION"),
+                "lying": down,
+                "busy": self._active[1] if self._active else None,
+                "can": {"stand": stand_ok,
+                        "lie_down": not switching and not down and "LIE_DOWN" in nxt},
+                "next_actions": sorted(nxt)}
+
+
+@dataclass(frozen=True)
+class LocoOdometry:
+    stamp_ns: int
+    observed_at: float
+    frames: tuple
+    yaw_deg: float
+    rate_deg_s: float
+
+    MAX_AGE_S = 0.40
+
+    @classmethod
+    def from_odometry(cls, msg, clock_ns):
+        stamp = msg.header.stamp
+        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        age = (clock_ns - stamp_ns) / 1e9
+        frames = (msg.header.frame_id, msg.child_frame_id)
+        if stamp_ns <= 0 or not -0.05 <= age <= cls.MAX_AGE_S or not all(frames):
+            return None
+        q = msg.pose.pose.orientation
+        norm_sq = q.w**2 + q.x**2 + q.y**2 + q.z**2
+        rate = math.degrees(msg.twist.twist.angular.z)
+        if not 0.9 <= norm_sq <= 1.1 or not math.isfinite(rate):
+            return None
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), norm_sq - 2 * (q.y**2 + q.z**2))
+        return cls(stamp_ns, time.monotonic() - max(0.0, age), frames, math.degrees(yaw), rate)
+
+
+class RelativeTurn:
+    """Drive angular demand from signed, unwrapped leg-odometry displacement."""
+
+    TOLERANCE_DEG = 1.0
+    SETTLE_S = 0.30
+    STILL_DEG_S = 3.0
+    MAX_RATE_DEG_S = math.degrees(0.30)  # Preserve the turn controller's physical rate ceiling.
+    MAX_RATIO = 0.30  # Fraction of the firmware yaw limit in each direction.
+    STALL_S = 3.0
+    FINAL_CORRECTION_S = 6.0
+    HEADING_GAIN = 1.5  # deg/s per degree of heading error
+
+    def __init__(self, angle, heading, rate_limits, firmware_limits, now, translation_s=0.0):
+        self.angle = angle
+        self.heading = heading
+        self.travel = 0.0
+        self.tolerance = min(self.TOLERANCE_DEG, abs(angle) / 10)
+        self.translation_end = now + translation_s
+        self.nominal_rate = angle / translation_s if translation_s else 0.0
+        self.rate_limits = rate_limits
+        self.final_limits = (max(rate_limits[0], -self.MAX_RATE_DEG_S, self.MAX_RATIO * firmware_limits[0]),
+                             min(rate_limits[1], self.MAX_RATE_DEG_S, self.MAX_RATIO * firmware_limits[1]))
+        self.settled_since = None
+        self.best_error = abs(angle)
+        self.last_progress = now
+
+    def measurement(self):
+        return {"angle_deg": self.angle, "measured_angle_deg": self.travel,
+                "error_deg": self.angle - self.travel}
+
+    def update(self, sample, now, command_stopped):
+        if sample is None or now - sample.observed_at > LocoOdometry.MAX_AGE_S:
+            return 0.0, ("error", {"code": "ODOM_UNAVAILABLE", **self.measurement()})
+        previous = self.heading
+        elapsed = (sample.stamp_ns - previous.stamp_ns) / 1e9
+        delta = math.remainder(sample.yaw_deg - previous.yaw_deg, 360.0)
+        if (sample.frames != previous.frames or not 0 <= elapsed <= LocoOdometry.MAX_AGE_S
+                or abs(delta) > 2.0 + 180.0 * elapsed or (elapsed == 0 and delta != 0)):
+            return 0.0, ("error", {"code": "ODOM_DISCONTINUITY", **self.measurement()})
+        self.travel += delta
+        self.heading = sample
+        error = self.angle - self.travel
+        translating = now < self.translation_end
+        if not translating and abs(error) <= self.tolerance:
+            self.last_progress = now
+            self.best_error = abs(error)
+            if not command_stopped or abs(sample.rate_deg_s) > self.STILL_DEG_S:
+                self.settled_since = None
+            elif elapsed > 0:
+                if abs(delta) > self.STILL_DEG_S * elapsed or self.settled_since is None:
+                    self.settled_since = sample.stamp_ns
+                if (sample.stamp_ns - self.settled_since) / 1e9 >= self.SETTLE_S:
+                    return 0.0, ("completed", self.measurement())
+            return 0.0, None
+        self.settled_since = None
+        demand = self.HEADING_GAIN * error
+        low, high = self.final_limits
+        if translating:
+            # Track a heading progressing from the measured origin to the target over duration.
+            tracking_error = error - self.nominal_rate * (self.translation_end - now)
+            demand = self.nominal_rate + self.HEADING_GAIN * tracking_error
+            low, high = self.rate_limits
+            if abs(tracking_error) <= self.tolerance:
+                self.best_error = abs(error)
+                self.last_progress = now
+        if self.best_error - abs(error) >= min(0.25, self.tolerance / 2):
+            self.best_error = abs(error)
+            self.last_progress = now
+        if now - self.last_progress > self.STALL_S:
+            return 0.0, ("error", {"code": "TURN_STALLED", **self.measurement()})
+        demand = max(low, min(high, demand))
+        if not translating and demand == 0:
+            return 0.0, ("error", {"code": "TURN_DIRECTION_UNAVAILABLE", **self.measurement()})
+        return demand, None
 
 
 class LocoPlugin:
-    """loco 卡片：腿式底盘行走控制（命名对齐 noetix/bumi 的腿式 `loco`，与
-    tianyi2.0/q5_bundle 轮式的 chassis_raw/base_drive 区分 —— A3 是双足人形）。
+    """loco 卡片：双足行走速度控制。
 
-    对应 /motion/control/locomotion_velocity 话题（RosMsgWrapper + LocomotionVelocity
-    消息）。forward/lateral 为归一化比例（对应最大 1.0 m/s），angular 对外用角度制
-    deg/s（底层归一化，1.0 = 1 rad/s = 57.3 deg/s）。注意事项（开发文档 §7.3）：
-      - 仅当运动控制处于 MOTION 状态时指令才生效；
-      - 指令需以一定频率持续下发，停止行走时下发全零速度；
-      - 大幅速度变化请分步过渡，避免急停/急转引起姿态失稳。
+    链路与厂商 T_LocomotionVelocity.py 一致：完整 MotionControlLocomotionVelocityChannel
+    （header + data），control_source=SAFE，mode=NAVIGATION(20)，20 Hz 持续下发，
+    停止时下发零速；ROS 侧经 AimRT ros2 后端的 RosMsgWrapper 话题送达 MDU。
 
-    长时间动作（走一个 duration）声明 ACP：驱动以 ~20 Hz 持续下发速度帧直到
-    duration 结束，随后自动下发零速并回报 completed（q5_bundle base_drive 的
-    duration worker 同款）；duration=-1 表示持续运动直到 stop，由 stop 以
-    cancelled 结算。
+    - 有平移时 duration 必填（≤60 s），到时平移减速至零。有转角时按腿部里程计跟踪目标朝向。
+    - 原地转动从停稳朝向起算。所有带转角的动作都要角度到位并且停稳后才完成。
+    - 平移 move 可直接接管，旧任务 cancelled(superseded)。
+    - stop_move / stop / interrupt hook：减速到零后结束，旧任务 cancelled。
+    - 速度按 ACCEL/DECEL 斜坡变化（厂商要求大幅变化分步过渡）。
+    - 行走中 2 Hz 监视 GetAction，离开 MOTION 或超过 MONITOR_STALE_S 未读到状态即减速停下并报 error。
+    - 任务在零速帧发出成功后才结算；零速帧发不出去报 PUBLISH_FAILED。
+    - 固件速度限制读不到或不合法时拒绝 move（不退回卡片默认限制）。
+    - mc_mode 姿态切换期间（block）拒绝 move。
     """
 
-    # 20 Hz 重发满足“持续下发”要求（间隙 50 ms ≪ 官方示例的 100 ms）；停行走
-    # 时零速帧连发 5 帧确保停稳。
-    _PUBLISH_INTERVAL_S = 0.05
-    _STOP_FRAMES = 5
-    # duration 上界与 x-completion 超时一致（60 s；-1 持续模式同样受此兜底）。
+    RATE_HZ = 20.0
+    STOP_FRAMES = 5
     MAX_DURATION_S = 60.0
-    COMPLETION_TIMEOUT_S = 60.0
+    COMPLETION_TIMEOUT_S = 75.0
+    LOCO_MODE = "MotionControl_LocomotionMode_NAVIGATION"   # vendor sample sends 20
+    # Card limits; intersected with the firmware's GetVelocityLimitValue.
+    CARD_LIMITS = {"forward": (-0.5, 1.0), "lateral": (-0.3, 0.3), "angular": (-45.0, 45.0)}
+    YAW_ONLY_MAX_DEG = 180
+    TRANSLATING_YAW_MAX_DEG = 45
+    ACCEL = {"forward": 0.5, "lateral": 0.5, "angular": 90.0}    # per second, speeding up
+    DECEL = {"forward": 1.0, "lateral": 1.0, "angular": 180.0}   # per second, slowing down
+    MONITOR_S = 0.5
+    MONITOR_RPC_TIMEOUT_S = 0.4   # per GetAction; the client default (5 s) would mask an outage
+    MONITOR_STALE_S = 1.5         # wall-clock since the last good reading, checked every frame
+    BLOCK_STOP_TIMEOUT_S = 3.0
+    CANVAS_AXES = {"forward": "vx", "lateral": "vy", "angular": "vyaw"}
+    AXES = tuple(CANVAS_AXES)
+    # The former `walk` keys were speed ratios and deg/s; refuse them rather
+    # than reinterpret a saved call in the new units.
+    LEGACY_KEYS = ("forward", "lateral", "angular", "axis_x", "axis_y", "yaw_z", "axis_z")
 
     def __init__(self, nodes):
         self.nodes = nodes
-        self._move_action_id = None
-        # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set
-        # on _move_action_id (settle prior / arm new) must be atomic
-        # (MotionPlayPlugin._play_lock 同款).
-        self._move_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._task = None          # {"id", "target", "deadline", "ending": None | (status, result)}
+        self._velocity = dict.fromkeys(self.AXES, 0.0)
+        self._stream_limits = dict.fromkeys(self.AXES, (0.0, 0.0))
+        self._thread = None
+        self._motion_revision = 0  # invalidates admission checks that span a posture change
+        self._state_at = 0.0       # monotonic time of the last good GetAction
+        self._publish_error = None # why the current/last stream died, None if it stopped cleanly
+        self._blocked = None       # reason walks are refused (mc_mode transition)
+        self._seq = 0
 
     def get_tool(self):
+        lim = self.CARD_LIMITS
+        yaw_only, translating_yaw = self.YAW_ONLY_MAX_DEG, self.TRANSLATING_YAW_MAX_DEG
         schema = action_schema(
-            {"walk": (["forward", "lateral", "angular", "duration"],
-                      "按速度走行 duration 秒后自动停止（ACP 回报完成）；duration=-1 持续运动直到 stop"),
-             "stop_move": ([], "立即下发零速并结算进行中的行走"),
-             "stop": ([], "stop_move 的兼容别名")},
+            {"move": ([*self.CANVAS_AXES.values(), "duration"],
+                      "沿机身 X/Y 轴平移，按腿部里程计转过 vyaw 度并停稳"),
+             "stop_move": ([], "减速停下并取消当前行走任务")},
             {
-                "forward": {"type": "number", "description": "前进速度比例 [-1,1]，正为前进，负为后退", "default": 0.0},
-                "lateral": {"type": "number", "description": "横移速度比例 [-1,1]，正为左移", "default": 0.0},
-                "angular": {"type": "number",
-                            "description": "旋转速度 (deg/s)，限速 ±57.3 deg/s（= 1 rad/s），正为逆时针",
-                            "minimum": -57.3, "maximum": 57.3, "default": 0.0},
-                "duration": {"type": "number",
-                             "description": "行走持续时间 (秒)，范围 (0, 60]；-1 表示持续运动直到 stop",
-                             "anyOf": [{"const": -1.0, "title": "持续运动（需 stop）"},
-                                       {"minimum": 0.1, "maximum": 60.0}],
-                             "default": -1.0},
+                "vx": {"title": "vx", "type": "number", "default": 0.0, "minimum": lim["forward"][0],
+                       "maximum": lim["forward"][1],
+                       "description": f"[{lim['forward'][0]:g}, {lim['forward'][1]:g}] m/s，正值前进，负值后退。"},
+                "vy": {"title": "vy", "type": "number", "default": 0.0, "minimum": lim["lateral"][0],
+                       "maximum": lim["lateral"][1],
+                       "description": f"[{lim['lateral'][0]:g}, {lim['lateral'][1]:g}] m/s，正值左移，负值右移。"},
+                "vyaw": {"title": "vyaw", "type": "number", "default": 0.0, "minimum": -yaw_only, "maximum": yaw_only,
+                         "description": (f"原地相对转角 [{-yaw_only}, {yaw_only}]°。vx 或 vy 非零即为平移。"
+                                         f"平移时相对转角 [{-translating_yaw}, {translating_yaw}]°，正值左转，负值右转。"
+                                         "平移时平均角速度 vyaw/duration "
+                                         f"须在 [{lim['angular'][0]:g}, {lim['angular'][1]:g}]°/s 和固件限速内。")},
+                "duration": {"type": "number", "exclusiveMinimum": 0, "maximum": self.MAX_DURATION_S,
+                             "description": (f"(0, {self.MAX_DURATION_S:g}] s，平移必填，到时平移减速，"
+                                             f"朝向最多再修正 {RelativeTurn.FINAL_CORRECTION_S:g} s。原地转角可省略。")},
             },
         )
-        # 底盘行走 —— 与 controlled_spatial/auto_charging 同一通道（都驱动底盘）。
-        schema["x-resource"] = "base"
-        schema["x-completion"] = {"actions": ["walk"], "timeout": self.COMPLETION_TIMEOUT_S}
-        return tool("loco", "actuator", "腿式底盘行走：forward/lateral ∈ [-1,1] 速度比例，angular 为 deg/s"
-                                 "（限速 ±57.3），持续 duration 秒后自动停止；仅 MOTION 模式下生效",
-                    schema)
+        # An omitted translation axis has the same zero default as an explicit zero.
+        schema["if"] = {"properties": {"action": {"const": "move"}},
+                        "not": {"properties": {"vx": {"const": 0}, "vy": {"const": 0}}}}
+        schema["then"] = {"properties": {"vyaw": {"minimum": -translating_yaw, "maximum": translating_yaw}}}
+        schema["x-resource"] = ["base", "leg"]
+        schema["x-completion"] = {"actions": ["move"], "timeout": self.COMPLETION_TIMEOUT_S}
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_move"},
+                             "on_interrupt_all": {"action": "stop_move"}}
+        return tool("loco", "actuator",
+                    "vx 前后速度、vy 侧向速度（m/s），vyaw 相对转角（°）。平移到时减速，"
+                    "转角由腿部里程计确认到位并停稳后完成。等完成后再转下一次。需先进入 MOTION", schema)
 
     def start(self):
         pass
 
     def stop(self):
-        with self._move_lock:
-            prior = self._settle_active("cancelled", {"reason": "plugin_stopped"})
-        if prior is not None:
-            self._halt_motion()
+        self.halt("plugin_stopped", wait=True)
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "info":
-            return {"state": "walking" if self._move_action_id else "idle"}
-        if action in ("stop_move", "stop", "cancel"):
-            return self._stop_walk()
-        if action != "walk":
-            raise ValueError(f"loco: unknown action {action!r}")
-        forward = _clamp(args.get("forward", 0.0), -1.0, 1.0, "forward")
-        lateral = _clamp(args.get("lateral", 0.0), -1.0, 1.0, "lateral")
-        angular = _clamp(args.get("angular", 0.0), -57.3, 57.3, "angular")
-        duration = args.get("duration", -1.0)
+            return self._status()
+        if action == "stop":
+            self.halt("cancelled_by_request", wait=False)
+            return {"state": "idle"}
+        if action == "stop_move":
+            action_id = self.halt("cancelled_by_request", wait=False)
+            return {"state": "stopping" if action_id else "idle", "stopping": action_id}
+        if action != "move":
+            return None
+        return self._move(args)
+
+    # -- public helpers for other cards ----------------------------------------
+
+    def halt(self, reason, wait=False):
+        """Ramp to zero and end the current walk (cancelled). Returns its action_id."""
+        with self._lock:
+            task = self._task
+            if task is not None and task["ending"] is None:
+                task["target"] = dict.fromkeys(self.AXES, 0.0)
+                task["ending"] = ("cancelled", {"reason": reason})
+            thread = self._thread
+        if wait and thread is not None:
+            thread.join(timeout=3.0)
+        return task["id"] if task else None
+
+    def block(self, reason) -> bool:
+        """Refuse new walks (BUSY) until unblock(), and stop the current stream.
+
+        True once the stream that was running has exited after delivering its
+        zero frames (or none was running); False if it is still running after
+        BLOCK_STOP_TIMEOUT_S or died on a publish error.
+        """
+        with self._lock:
+            self._motion_revision += 1
+            self._blocked = reason
+            if self._thread is None:
+                if self._publish_error is None:
+                    return True
+                # A previous stream died without confirming a stop. Retry its zero
+                # frames while walks are blocked before allowing a posture change.
+                self._start_stream()
+        self.halt(reason)
+        deadline = time.monotonic() + self.BLOCK_STOP_TIMEOUT_S
+        while True:
+            with self._lock:
+                if self._thread is None:
+                    return self._publish_error is None
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+
+    def unblock(self):
+        with self._lock:
+            self._blocked = None
+
+    # -- move -------------------------------------------------------------------
+
+    def _busy(self):
+        return _rejected("BUSY", f"{self._blocked} 进行中，暂不接受行走", "等待姿态切换完成后重试")
+
+    @classmethod
+    def _display_axes(cls, values):
+        return {cls.CANVAS_AXES.get(axis, axis): value for axis, value in values.items()}
+
+    def _require_velocity_subscriber(self):
+        publisher = self.nodes.locomotion_pub
+        if publisher is None:
+            raise RuntimeError("未创建速度发布者，请检查 ros2_plugin_proto")
+        if publisher.get_subscription_count() == 0:
+            raise RuntimeError(f"速度话题 {publisher.topic_name} 当前匹配的 DDS 订阅者为 0")
+
+    def _move(self, args):
+        legacy = [key for key in self.LEGACY_KEYS if key in args]
+        if legacy:
+            return _rejected("INVALID_ARG", f"参数 {', '.join(legacy)} 已停用",
+                             "改用 vx/vy（m/s）与 vyaw（相对转角，°）")
+        target = {}
         try:
-            duration = float(duration)
-        except (TypeError, ValueError):
-            raise ValueError("loco: duration must be a number")
-        if duration != -1.0 and not 0.0 < duration <= self.MAX_DURATION_S:
-            raise ValueError(f"loco: duration must be in (0, {self.MAX_DURATION_S:g}] or -1 for continuous")
-        if forward == 0.0 and lateral == 0.0 and angular == 0.0:
-            raise ValueError("loco: all velocities are zero — use stop to halt")
+            for axis, key in self.CANVAS_AXES.items():
+                target[axis] = float(args.get(key) or 0.0)
+            duration = float(args["duration"]) if "duration" in args else None
+        except (TypeError, ValueError, OverflowError):
+            return _rejected("INVALID_ARG", "vx/vy/vyaw/duration 必须是数字")
+        if not all(math.isfinite(value) for value in target.values()):
+            return _rejected("INVALID_ARG", "速度与角度必须是有限数")
+        translating = target["forward"] != 0.0 or target["lateral"] != 0.0
+        turning = not translating and target["angular"] != 0.0
+        max_yaw = self.TRANSLATING_YAW_MAX_DEG if translating else self.YAW_ONLY_MAX_DEG
+        if abs(target["angular"]) > max_yaw:
+            mode = "平移" if translating else "原地转动"
+            return _rejected("INVALID_ARG", f"{mode}时 vyaw={target['angular']:g}° 超出 [{-max_yaw}, {max_yaw}]°",
+                             limits={"vyaw": [-max_yaw, max_yaw]})
+        if not turning and duration is None:
+            return _rejected("INVALID_ARG", "有平移时 duration 必填")
+        if duration is not None and not 0.0 < duration <= self.MAX_DURATION_S:
+            return _rejected("INVALID_ARG", f"duration={duration:g} 超出 (0, {self.MAX_DURATION_S:g}]")
+        request = self._display_axes(target)
+        if not turning:
+            # vyaw is always an angle; while translating it is turned over the duration.
+            target["angular"] /= duration
+            if not math.isfinite(target["angular"]):
+                return _rejected("INVALID_ARG", "vyaw/duration 超出可表示的角速度范围", "减小转角或延长 duration")
+        with self._lock:
+            if self._blocked is not None:
+                return self._busy()
+            motion_revision = self._motion_revision
+        try:
+            firmware = self._firmware_limits()
+        except Exception as exc:
+            return _rejected("NOT_READY", f"无法获取固件速度限制: {exc}",
+                             "检查 MDU 连接与 MotionControlMotionService/GetVelocityLimitValue 后重试")
+        limits = {axis: (max(firmware[axis][0], low), min(firmware[axis][1], high))
+                  for axis, (low, high) in self.CARD_LIMITS.items()}
+        for axis in self.AXES:
+            low, high = limits[axis]
+            if turning and axis == "angular":
+                if (target[axis] > 0 and high <= 0) or (target[axis] < 0 and low >= 0):
+                    return _rejected("NOT_READY", "固件不允许向目标方向转动")
+                continue
+            if not low <= target[axis] <= high:
+                input_limits = {"vx": list(limits["forward"]), "vy": list(limits["lateral"]),
+                                "vyaw": [-max_yaw, max_yaw]}
+                if axis == "angular":
+                    return _rejected("INVALID_ARG",
+                                     f"vyaw={request['vyaw']:g}° 在 {duration:g} s 内需 {target[axis]:g}°/s，"
+                                     f"超出 [{low:g}, {high:g}]°/s", "减小 vyaw 或延长 duration",
+                                     limits=input_limits, required_rate_deg_s=target[axis], rate_limits_deg_s=[low, high])
+                name = self.CANVAS_AXES[axis]
+                return _rejected("INVALID_ARG", f"{name}={target[axis]:g} 超出 [{low:g}, {high:g}]",
+                                 limits=input_limits)
+        if not any(target.values()):
+            return _rejected("INVALID_ARG", "三个速度都为 0", "停止请用 stop_move")
         rejected = _motion_gate(self.nodes.rpc, "loco")
         if rejected:
             return rejected
-        # 新指令顶替旧指令：先结算旧的等待线程（发零速 + cancelled 回报），再武装新的。
-        # 整个转移（结算 → 武装）在同一把锁内完成：两个并发 walk 不会都观察到
-        # “无活动动作”而向机器人下发重叠指令（10th PR review）。
-        with self._move_lock:
-            self._settle_active("cancelled", {"reason": "replaced_by_new_command"})
-            return self._arm_completion(forward, lateral, angular, duration)
+        try:
+            self._require_velocity_subscriber()
+        except Exception as exc:
+            return _rejected("NOT_READY", str(exc))
+        action_id = f"loco_move_{uuid4().hex[:8]}"
+        with self._lock:
+            # Re-checked under the lock block() takes: a walk either lands before
+            # the block (and is halted by it) or is refused here.
+            if self._blocked is not None:
+                return self._busy()
+            old = self._task
+            if self._motion_revision != motion_revision:
+                return _rejected("NOT_READY", "行走校验期间运动控制状态已变化，请重试")
+            if old and old["ending"] and old["ending"][0] == "error":
+                return _rejected("NOT_READY", "上一行走任务因异常正在减速，请等停稳后重试")
+            now = time.monotonic()
+            command = dict(target)
+            turn = None
+            budget = self.MAX_DURATION_S if turning else duration
+            if request["vyaw"]:
+                if turning and (old is not None or any(self._velocity.values())):
+                    return _rejected("BUSY", "等当前动作停稳并完成后再执行相对转角")
+                heading = self.nodes.loco_odometry
+                if heading is None or now - heading.observed_at > LocoOdometry.MAX_AGE_S:
+                    return _rejected("NOT_READY", "相对转角需要新鲜的腿部里程计")
+                if turning and abs(heading.rate_deg_s) > RelativeTurn.STILL_DEG_S:
+                    return _rejected("BUSY", "机身仍在转动，请等停稳")
+                turn = RelativeTurn(request["vyaw"], heading, limits["angular"], firmware["angular"], now,
+                                    translation_s=0.0 if turning else duration)
+                command["angular"] = 0.0
+                if not turning:
+                    budget += RelativeTurn.FINAL_CORRECTION_S
+            # A takeover may narrow or disable the direction used by the previous move.
+            for axis in self.AXES:
+                low, high = limits[axis]
+                self._velocity[axis] = max(low, min(self._velocity[axis], high))
+            self._stream_limits = firmware  # Normalize frames against the robot's full directional limits.
+            self._task = {"id": action_id, "target": command, "request": request,
+                          "duration": duration, "turn": turn,
+                          "deadline": now + budget, "ending": None}
+            if self._thread is None:
+                self._state_at = time.monotonic()    # the MOTION gate just read it
+                self._start_stream()
+        if old is not None:
+            # If the old walk is still here, its zero frame hasn't been confirmed.
+            # An expired walk taken over during braking cannot report completion.
+            ending = old["ending"]
+            result = (ending[1] if ending and ending[0] == "cancelled"
+                      else {"reason": "superseded", "by": action_id})
+            _notify_async(old["id"], "cancelled", result, "loco")
+        reply = {"state": "accepted", "action_id": action_id, "target": request,
+                 "superseded": old["id"] if old else None}
+        if turn is not None:
+            reply.update(angle_deg=turn.angle, timeout_s=budget)
+        if not turning:
+            reply["duration"] = duration
+        if target["lateral"]:
+            reply["target_lateral_ratio"] = self._velocity_ratio(target["lateral"], firmware["lateral"])
+        return reply
 
-    # -- 内部 ------------------------------------------------------------------
+    def _firmware_limits(self):
+        """Read the full, signed speed limits for this move, before applying card caps.
 
-    def _velocity_payload(self, forward, lateral, angular_degps):
+        Convert angular rad/s to deg/s. A missing field is 0 (proto3 JSON omits
+        zero values). Unreadable or malformed limits raise and the walk is rejected.
+        """
+        v = self.nodes.rpc.get_velocity_limit().get("vel_limit_value")
+        if not isinstance(v, dict) or not v:
+            raise ValueError(f"响应缺少 vel_limit_value: {v!r}")
+        limits = {}
+        for axis, scale in (("forward", None), ("lateral", None), ("angular", math.degrees)):
+            pair = []
+            for end in ("min", "max"):
+                value = v.get(f"{axis}_velocity_limit_{end}", 0.0)
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                    raise ValueError(f"{axis}_velocity_limit_{end}={value!r} 不是有效数字")
+                pair.append(scale(value) if scale else float(value))
+            low, high = pair
+            if not -math.inf < low <= 0.0 <= high < math.inf:
+                raise ValueError(f"{axis} 固件限制 [{low:g}, {high:g}] 不合法（需有限且 min ≤ 0 ≤ max）")
+            limits[axis] = (low, high)
+        return limits
+
+    # -- streaming --------------------------------------------------------------
+
+    def _start_stream(self):
+        """Called with the loco lock held, for a walk or to retry unconfirmed stop frames."""
+        self._publish_error = None
+        self._thread = threading.Thread(target=self._stream, daemon=True, name="a3_loco_stream")
+        self._thread.start()
+
+    @staticmethod
+    def _velocity_ratio(speed, limits):
+        """Encode a signed rate against full directional firmware limits in the same units (§7.1.4)."""
+        low, high = limits
+        if speed > 0 and high > 0:
+            return min(speed, high) / high
+        if speed < 0 and low < 0:
+            return max(speed, low) / -low
+        return 0.0
+
+    def _frame(self, velocity, firmware_limits):
+        now = time.time()
+        self._seq += 1
         return {
-            "mode": "MotionControl_LocomotionMode_DEFAULT",
-            "forward_velocity": forward,
-            "lateral_velocity": lateral,
-            # LocomotionVelocity.angular 为归一化比例（1.0 = 1 rad/s）。
-            "angular_velocity": math.radians(angular_degps),
+            "header": {"seq": self._seq,
+                       "timestamp": {"seconds": int(now), "nanos": int((now % 1.0) * 1e9),
+                                     "ms_since_epoch": int(now * 1000)},
+                       "frame_id": "phanthymotus_a3",
+                       "control_source": "ControlSource_SAFE",
+                       "uuid": ""},
+            "data": {"mode": self.LOCO_MODE,
+                     "forward_velocity": self._velocity_ratio(velocity["forward"], firmware_limits["forward"]),
+                     "lateral_velocity": self._velocity_ratio(velocity["lateral"], firmware_limits["lateral"]),
+                     "angular_velocity": self._velocity_ratio(velocity["angular"], firmware_limits["angular"])},
         }
 
-    def _publish(self, payload):
-        self.nodes.publish_wrapper("locomotion_pub", payload)
+    def _ramp(self, target, dt):
+        for axis in self.AXES:
+            cur, goal = self._velocity[axis], target[axis]
+            speeding_up = abs(goal) > abs(cur) and goal * cur >= 0
+            step = (self.ACCEL if speeding_up else self.DECEL)[axis] * dt
+            self._velocity[axis] = goal if abs(goal - cur) <= step else cur + math.copysign(step, goal - cur)
 
-    def _settle_active(self, status, detail):
-        """结算挂起的 ACP 等待线程（若有）。调用方必须持有 _move_lock：先清 id
-        再发零速/回报，杜绝迟到回报。返回被结算的 action_id（None 表示无挂起），
-        供调用方决定是否补发物理停障（零速帧在锁外重发有丢失风险）——本方法
-        自己也会发一次零速，调用方锁外的重发仅是加固。"""
-        action_id, self._move_action_id = self._move_action_id, None
-        if action_id is not None:
-            try:
-                self._publish(self._velocity_payload(0.0, 0.0, 0.0))
-            except Exception:
-                pass  # 结算回报优先于停障帧；调用方在锁外重试
-            _acp_notify(action_id, status, detail, "loco")
-        return action_id
+    def _publish_velocity(self, velocity, firmware_limits):
+        try:
+            self._require_velocity_subscriber()
+        except Exception:
+            # Still attempt a stop frame in case discovery recovers during this tick.
+            self.nodes.publish_wrapper("locomotion_pub", self._frame(dict.fromkeys(self.AXES, 0.0), firmware_limits))
+            raise
+        self.nodes.publish_wrapper("locomotion_pub", self._frame(velocity, firmware_limits))
 
-    def _halt_motion(self):
-        """锁外连发零速帧确保停稳（发布通道瞬时故障时尽力而为）。"""
-        for _ in range(self._STOP_FRAMES):
-            try:
-                self._publish(self._velocity_payload(0.0, 0.0, 0.0))
-            except Exception:
-                return
-            time.sleep(self._PUBLISH_INTERVAL_S)
-
-    def _stop_walk(self):
-        with self._move_lock:
-            prior = self._settle_active("cancelled", {"reason": "cancelled_by_request"})
-            had_active = prior is not None
-        if prior is not None:
-            self._halt_motion()
-        return {"state": "idle", "was_walking": had_active}
-
-    def _arm_completion(self, forward, lateral, angular, duration):
-        # 调用方须持有 _move_lock（dispatch 在锁内完成结算→武装的整段转移，
-        # 10th PR review）：并发 walk 不会重叠下发，也不会互相顶掉对方的 id。
-        action_id = f"loco_walk_{uuid4().hex[:8]}"
-        self._move_action_id = action_id
-        threading.Thread(target=self._walk_worker,
-                         args=(action_id, forward, lateral, angular, duration),
-                         daemon=True, name=f"a3_loco_{action_id}").start()
-        return {"state": "walking", "action_id": action_id,
-                "forward": forward, "lateral": lateral, "angular_degps": angular,
-                "duration": duration, "stops_automatically": duration != -1.0,
-                "cancel_action": "stop_move" if duration == -1.0 else None}
-
-    def _walk_worker(self, action_id, forward, lateral, angular, duration):
-        """持续下发速度帧直到 duration 结束（或被新指令/stop 顶替），然后停并回报。"""
-        payload = self._velocity_payload(forward, lateral, angular)
-        self._publish(payload)
-        deadline = time.monotonic() + (duration if duration > 0 else self.COMPLETION_TIMEOUT_S)
-        while time.monotonic() < deadline:
-            time.sleep(self._PUBLISH_INTERVAL_S)
-            with self._move_lock:
-                if self._move_action_id != action_id:   # superseded / stopped
+    def _stream(self):
+        """20 Hz publisher: ramps toward the active task's target, settles a task
+        only after its zero frame was published, and exits after STOP_FRAMES
+        zero frames with no task left."""
+        dt = 1.0 / self.RATE_HZ
+        monitor_stop = threading.Event()
+        threading.Thread(target=self._monitor, args=(monitor_stop, threading.current_thread()), daemon=True,
+                         name="a3_loco_monitor").start()
+        zero_frames = 0
+        next_tick = time.monotonic()
+        try:
+            while True:
+                with self._lock:
+                    task = self._task
+                    firmware_limits = self._stream_limits
+                    if task is not None and task["ending"] is None:
+                        now = time.monotonic()
+                        stale = now - self._state_at
+                        if stale >= self.MONITOR_STALE_S:
+                            task["ending"] = ("error", {"code": "STATE_UNAVAILABLE",
+                                                        "reason": f"{stale:.1f} 秒未读到 GetAction"})
+                        elif task["turn"] is not None:
+                            turn = task["turn"]
+                            if now >= turn.translation_end:
+                                task["target"]["forward"] = task["target"]["lateral"] = 0.0
+                            if now >= task["deadline"]:
+                                task["ending"] = ("error", {"code": "TURN_TIMEOUT", **turn.measurement()})
+                            else:
+                                demand, ending = turn.update(self.nodes.loco_odometry, now, not any(self._velocity.values()))
+                                task["target"]["angular"] = demand
+                                task["ending"] = ending
+                                if ending and ending[0] == "completed":
+                                    ending[1].update(target=task["request"], duration=task["duration"])
+                        elif now >= task["deadline"]:
+                            task["ending"] = ("completed", {"duration": task["duration"],
+                                                            "target": task["request"]})
+                        if task["ending"] is not None:
+                            task["target"] = dict.fromkeys(self.AXES, 0.0)
+                    target = task["target"] if task is not None else dict.fromkeys(self.AXES, 0.0)
+                    self._ramp(target, dt)
+                    velocity = dict(self._velocity)
+                    stopped = not any(velocity.values())
+                    if task is None and stopped and zero_frames >= self.STOP_FRAMES:
+                        self._thread = None
+                        break
+                try:
+                    self._publish_velocity(velocity, firmware_limits)
+                except Exception as exc:
+                    self._abort_publish(exc)
                     return
+                settle = None
+                with self._lock:
+                    # A walk that superseded ``task`` meanwhile has already reported it.
+                    if stopped and task is not None and task["ending"] is not None and self._task is task:
+                        settle, self._task = task, None
+                    zero_frames = zero_frames + 1 if stopped and self._task is None else 0
+                if settle is not None:
+                    _notify_async(settle["id"], *settle["ending"], "loco")
+                next_tick += dt
+                time.sleep(max(0.0, next_tick - time.monotonic()))
+        finally:
+            monitor_stop.set()
+
+    def _abort_publish(self, exc):
+        """Publishing broke: nothing more can reach the robot, so end the task as error."""
+        with self._lock:
+            task, self._task, self._thread = self._task, None, None
+            self._velocity = dict.fromkeys(self.AXES, 0.0)
+            self._publish_error = str(exc)
+        print(f"[loco] publish failed: {exc}", flush=True)
+        if task is not None:
+            _notify_async(task["id"], "error", {"code": "PUBLISH_FAILED", "reason": str(exc)}, "loco")
+
+    def _monitor(self, stop_event, stream_thread):
+        """Refresh feedback in MOTION and brake the current walk on a transition."""
+        while not stop_event.wait(self.MONITOR_S):
             try:
-                self._publish(payload)
-            except Exception as exc:                # 发布通道挂了：立即停下并报错
-                with self._move_lock:
-                    self._settle_active("error", {"error": f"publish failed: {exc}"})
-                return
-        # 正常到点：原子地清 id 并认领终态（与 stop/顶替路径互斥，杜绝双回报）。
-        with self._move_lock:
-            if self._move_action_id != action_id:
-                return
-            self._move_action_id = None
-        # 连发零速帧、回报 completed（锁外：纯输出，无状态竞争）。
-        for _ in range(self._STOP_FRAMES):
-            try:
-                self._publish(self._velocity_payload(0.0, 0.0, 0.0))
+                info = _mc_info(self.nodes.rpc, timeout=self.MONITOR_RPC_TIMEOUT_S)
             except Exception:
-                break
-            time.sleep(self._PUBLISH_INTERVAL_S)
-        _acp_notify(action_id, "completed",
-                    {"forward": forward, "lateral": lateral, "angular_degps": angular,
-                     "duration": duration, "stopped_automatically": True},
-                    "loco")
+                continue
+            with self._lock:
+                if self._thread is not stream_thread:
+                    return  # a delayed RPC from a previous stream
+                if _mc_settled(info, "MOTION"):
+                    self._state_at = time.monotonic()
+                    continue
+                self._motion_revision += 1
+                task = self._task
+                if task and (task["ending"] is None or task["ending"][0] == "completed"):
+                    task["target"] = dict.fromkeys(self.AXES, 0.0)
+                    task["ending"] = ("error", {"code": "LEFT_MOTION",
+                                                "reason": f"行走中运动控制状态变为 {info['action']}/{info['status']}"})
+
+    def _status(self):
+        with self._lock:
+            task = self._task
+            if task is None:
+                velocity = self._display_axes(self._velocity)
+                return {"state": "stopping" if any(velocity.values()) else "idle", "velocity": velocity}
+            status = {"state": "stopping" if task["ending"] else "walking", "action_id": task["id"],
+                      "target": task["request"], "velocity": self._display_axes(self._velocity),
+                      "remaining_s": max(0.0, round(task["deadline"] - time.monotonic(), 2))}
+            if task["turn"] is not None:
+                status.update(task["turn"].measurement())
+            return status
 
 
 class ArmControlPlugin:
@@ -2875,7 +3424,7 @@ class ArmControlPlugin:
         return tool("arm_control", "actuator", "下发双臂 14 关节位置指令 + 手臂柔顺控制"
                                               "（话题 /motion/control/arm_joint_command 需 100Hz 连续下发、间隔 ≤30ms；"
                                               "velocity/effort 固定 0；柔顺 Enable/Disable/CheckArmCompliance RPC；"
-                                              "先经 mc_mode get_up 站立并停止 motion_player）",
+                                              "先经 mc_mode stand 站立并停止 motion_player）",
                     schema)
 
     def start(self):
@@ -5603,14 +6152,15 @@ def build_plugins(config, namespace, ros2):
         plugins["battery"] = BatteryPlugin(nodes)
     if enabled("estop"):
         plugins["estop"] = EstopPlugin(nodes)
-    if enabled("mc_mode"):
-        plugins["mc_mode"] = McModePlugin(nodes)
     # loco/waist_control/face_play publish RosMsgWrapper commands and are withheld
     # (not just broken at dispatch) when ros2_plugin_proto is absent — degraded
     # startup must expose no half-working command tools (5th PR review).
     wrapper_cmds = nodes.wrapper_available
     if enabled("loco") and wrapper_cmds:
         plugins["loco"] = LocoPlugin(nodes)
+    if enabled("mc_mode"):
+        # mc_mode brings loco to a stop before any posture switch.
+        plugins["mc_mode"] = McModePlugin(nodes, loco=plugins.get("loco"))
     if enabled("arm_control"):
         plugins["arm_control"] = ArmControlPlugin(nodes)
     if enabled("teleop_control"):
