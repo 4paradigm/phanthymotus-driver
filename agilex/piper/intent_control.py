@@ -37,6 +37,7 @@ def public_error(error):
             ('初始化', 'Arm preparation failed; check the actual robot state.'),
             ('夹爪', 'Gripper feedback or limits are invalid; check the gripper.'),
             ('限位', 'The requested motion exceeds effective limits.'),
+            ('无法解码照片', 'Could not decode the photo. Check the camera stream or image file.'),
             ('照片', 'Photo operation failed; check the image and camera settings.'),
             ('相机', 'Camera operation failed; check the camera settings.')):
         if fragment in message:

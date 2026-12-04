@@ -167,6 +167,9 @@ class PiperCameraLive:
     def _enabled(self):
         return self.settings['enabled'] and self.runtime.camera_enabled
 
+    def recording_fps(self):
+        return self.settings['fps'] if self._enabled() else None
+
     def latest_frame(self):
         with self._lock:
             if (self._last_payload is not None and self._state == 'running' and not self._stop.is_set()

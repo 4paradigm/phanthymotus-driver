@@ -677,6 +677,18 @@ class PiperRuntime:
             self.previews.consume(args.get("preview_id") or None, key, self.read_state(), extra)
             return {"executed": True, "gripper": asdict(driver.move_gripper(width, torque))}
 
+    @staticmethod
+    def _decode_photo(data):
+        import cv2
+        import numpy as np
+
+        image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValueError("无法解码照片，请提供有效 JPEG/PNG")
+        if math.prod(image.shape[:2]) > 20_000_000:
+            raise ValueError("照片不超过 2000 万像素")
+        return image
+
     def import_photo(self, args):
         """Import an operator-staged image without camera or CAN access."""
         filename = args.get("filename")
@@ -693,13 +705,8 @@ class PiperRuntime:
         if not data or len(data) > 20 * 1024 * 1024:
             raise ValueError("照片须非空且不超过 20 MiB")
         import cv2
-        import numpy as np
-        image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
-        if image is None:
-            raise ValueError("无法解码照片，请提供有效 JPEG/PNG")
+        image = self._decode_photo(data)
         height, width = image.shape[:2]
-        if height * width > 20_000_000:
-            raise ValueError("照片不超过 2000 万像素")
         ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 92])
         if not ok:
             raise RuntimeError("照片 JPEG 保存失败")

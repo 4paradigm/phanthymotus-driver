@@ -230,13 +230,13 @@ class PiperPlugin(PiperRuntime):
 def build_plugins(config, namespace, ros2):
     from agilex.piper.unified_control import UnifiedControlPlugin
     from agilex.piper.intent_monitor import add_intent_monitor
-    from agilex.piper.camera_live import add_camera_live
+    from agilex.piper.camera_live import PiperCameraLive, add_camera_live
     from agilex.piper.camera_depth import PiperCameraDepth
 
     runtime = UnifiedControlPlugin(config, namespace, ros2)
     plugins = add_intent_monitor([runtime], config, ros2, joints_card=True)
     plugins = add_camera_live(plugins, config, ros2, sensor_card=True)
-    runtime.color_camera = plugins[-1]
+    runtime.bind_color_camera(next(plugin for plugin in plugins if isinstance(plugin, PiperCameraLive)))
     plugins.append(PiperCameraDepth(runtime, ros2))
     three_view = config.get('three_view') or {}
     if three_view.get('enabled', False):

@@ -49,7 +49,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.completions = ActionCompletions(self)
-        self.color_camera = None
+        self._color_camera = None
         self._record_cancel = None
         camera = self.config.get('camera', {})
         self.media_topic = camera.get('media_topic', '')
@@ -63,15 +63,20 @@ class UnifiedControlPlugin(IntentControlPlugin):
         if type(self.recording_fps) is not int or not 1 <= self.recording_fps <= MAX_RECORDING_FPS:
             raise ValueError(f'camera.recording_fps must be an integer from 1 to {MAX_RECORDING_FPS}.')
 
+    def bind_color_camera(self, camera):
+        self._color_camera = camera
+
     @contextmanager
     def _media_source(self):
         if self.media_topic:
             with rgb_topic(self.ros2, self.media_topic, self.media_source_domain) as latest:
                 yield latest, self.recording_fps
-        else:
-            if self.color_camera is None or not self.color_camera.settings['enabled']:
-                raise RuntimeError('Start On camera or configure an existing RGB topic before recording.')
-            yield self.color_camera.latest_frame, min(self.color_camera.settings['fps'], self.recording_fps)
+            return
+        camera = self._color_camera
+        fps = camera.recording_fps() if camera is not None else None
+        if fps is None:
+            raise RuntimeError('Start On camera or configure an existing RGB topic before recording.')
+        yield camera.latest_frame, min(fps, self.recording_fps)
 
     def _capture_from_topic(self, args):
         if not self.camera_enabled:
@@ -79,6 +84,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
         confirm(args, 'capture_confirmed')
         with self.operation('piper_photo', 'capture'), self._media_source() as (latest, _):
             payload, stamp = wait_for_frame(latest, self.cancel)
+            self._decode_photo(payload)
             self.data_dir.mkdir(parents=True, exist_ok=True)
             path = self.data_dir / f'rgb_{uuid4().hex}.jpg'
             try:

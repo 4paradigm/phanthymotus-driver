@@ -14,7 +14,8 @@ RUN missing=""; \
     if [ -n "$missing" ]; then \
         apt-get update && apt-get install -y --no-install-recommends $missing \
         && rm -rf /var/lib/apt/lists/*; \
-    fi
+    fi && \
+    ffmpeg -nostdin -v error -f lavfi -i color=s=16x16 -frames:v 1 -c:v libx264 -f null -
 WORKDIR /work
 COPY requirements.txt /work/agilex/piper/requirements.txt
 # COS publication/access dependency and exact pinned artifact: SDK_ARTIFACT.md.

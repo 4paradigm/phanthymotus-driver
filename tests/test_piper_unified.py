@@ -1,4 +1,5 @@
 """Public three-card acceptance using a recording SDK; no robot access."""
+from contextlib import nullcontext
 import json
 import math
 import tempfile
@@ -8,6 +9,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from agilex.piper.camera_live import PiperCameraLive
 from agilex.piper.device import build_plugins
 from agilex.piper.intent_teaching import exit_teaching_and_hold
 from agilex.piper.user_motion import (Transform, rotation, euler, orientation_error, vector,
@@ -104,6 +106,18 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual({(card['name'], card['type']) for card in definition['cards']},
                          {(tool['name'], tool['type']) for tool in bundle.get_all_tools()})
 
+    def test_capture_rejects_an_undecodable_rgb_frame_without_saving_it(self):
+        self.runtime.media_topic = '/camera/test/jpeg'
+        self.runtime.camera_enabled = True
+        damaged = b'\xff\xd8invalid JPEG contents\xff\xd9'
+        feed = nullcontext(lambda: (damaged, time.time()))
+        with patch('agilex.piper.unified_control.rgb_topic', return_value=feed), \
+                patch.object(self.runtime, 'publish_photo') as publish:
+            with self.assertRaisesRegex(ValueError, 'Could not decode the photo'):
+                self.bundle.dispatch('piper_photo', {'action': 'capture', 'capture_confirmed': True})
+        publish.assert_not_called()
+        self.assertFalse(list(self.runtime.data_dir.glob('rgb_*.jpg')))
+
     def test_record_video_requires_camera_consent_and_a_valid_duration(self):
         args = {'action': 'record_video', 'capture_confirmed': True, 'filename': 'previous.jpg'}
         with patch('agilex.piper.unified_control.record_video') as record:
@@ -119,12 +133,12 @@ class UnifiedTests(unittest.TestCase):
 
     def test_video_uses_its_own_cancellation_and_preserves_arm_operation(self):
         self.runtime.camera_enabled = True
-        self.runtime.color_camera.settings.update(enabled=True, fps=30)
+        camera = next(plugin for plugin in self.plugins if isinstance(plugin, PiperCameraLive))
         self.runtime.config['async_actions'] = True
         entered = threading.Event()
 
         def record(latest, fps, data_dir, duration, cancel, lifecycle):
-            self.assertEqual(latest, self.runtime.color_camera.latest_frame)
+            self.assertEqual(latest, camera.latest_frame)
             self.assertEqual(fps, 15)
             self.assertEqual(duration, 5)
             entered.set()
@@ -133,7 +147,8 @@ class UnifiedTests(unittest.TestCase):
             raise AssertionError('Expected cancellation')
 
         args = {'action': 'record_video', 'capture_confirmed': True}
-        with patch('agilex.piper.unified_control.record_video', side_effect=record):
+        with patch.object(camera, 'recording_fps', return_value=30), \
+                patch('agilex.piper.unified_control.record_video', side_effect=record):
             with self.runtime.operation('arm_control', 'move'):
                 accepted = self.bundle.dispatch('piper_photo', args)
                 self.assertEqual(accepted['state'], 'running')
