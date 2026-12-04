@@ -59,6 +59,27 @@ class BrakingTest(unittest.TestCase):
             self.assertNotIn("message", result)
             self.assertGreater(int(result["settled_odom_ns"]), int(result["brake_odom_ns"]))
 
+    def test_brakes_between_delayed_fresh_odometry_frames(self):
+        class DelayedOdometry(CoastPlant):
+            def __init__(self):
+                self.last_observation = 0.
+                super().__init__()
+
+            def publish(self, command):
+                self.velocity = command[0]
+
+            def step(self, dt):
+                previous = self.feedback.pose
+                super().step(dt)
+                if self.x > .35 and self.time - self.last_observation < .46:
+                    self.feedback.pose = previous
+                else:
+                    self.last_observation = self.time
+
+        result = DelayedOdometry().move(.40)
+        self.assertLessEqual(result["position_error_m"], .035)
+        self.assertNotIn("message", result)
+
     def test_straight_lateral_correction_has_distinct_entry_and_release_thresholds(self):
         def lateral(error, previous):
             return translation_velocity(0., -error, 0., 0., .4, 1., 0., previous)[1]

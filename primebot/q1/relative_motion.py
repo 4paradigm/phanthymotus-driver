@@ -112,7 +112,8 @@ class RelativeMotion:
         longitudinal = not turning and args["y_m"] == 0
         samples = self.coast[ux] if longitudinal else ()
         coast_estimate = max(0.015, median(samples)) if samples else 0.02
-        previous_along = advance = 0.0
+        previous_along = advance = along_speed = 0.0
+        source_origin = start[0]
         calibration_valid = False
         while not controller.cancel.is_set():
             now = time.monotonic()
@@ -162,7 +163,14 @@ class RelativeMotion:
                 if dt > 0:
                     advance = max(0.0, measured - previous_along)
                     previous_along = measured
-                brake_distance = min(target / 2, coast_estimate + min(advance, 0.015))
+                    along_speed = min(advance / dt, math.hypot(*last_velocity[:2]))
+                # Align source intervals to the earliest delivery seen this run.
+                # Only the braking decision interpolates between odometry frames.
+                source_elapsed = (stamp - start[1]) * 1e-9
+                source_origin = min(source_origin, pose[0] - source_elapsed)
+                sample_age = max(0.0, now - (source_origin + source_elapsed))
+                unseen_travel = along_speed * sample_age
+                brake_distance = min(target / 2, coast_estimate + min(advance, 0.015) + unseen_travel)
             first_zero = brake_time is None and remaining <= brake_distance
             if first_zero:
                 brake_time = next_publish = now
@@ -203,10 +211,11 @@ class RelativeMotion:
                     if first_zero and not turning:
                         brake = brake_sample(start, self.current(), time.time_ns())
                         brake["brake_lead_m"] = brake_distance
+                        brake["brake_odom_age_s"] = sample_age
                         result.update(brake)
                         calibration_valid = (longitudinal and owns_input and state.input_source.name == SOURCE
                                              and math.isclose(last_velocity[0] * ux, 0.2)
-                                             and last_velocity[1:] == (0., 0.))
+                                             and last_velocity[1:] == (0., 0.) and unseen_travel <= 0.01)
                     controller.publish(velocity)
                     last_velocity = velocity
                     next_publish = now + 0.1

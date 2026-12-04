@@ -60,6 +60,7 @@ class LocoTest(unittest.TestCase):
         self.rpc_mode = None
         self.sources = []
         self.frames = []
+        self.advance_pose = None
         self.refuse = False
         self.add_started = threading.Event()
         self.allow_add = threading.Event()
@@ -87,9 +88,12 @@ class LocoTest(unittest.TestCase):
 
         for service, callback in ((GetMcAction, get_mode), (SetMcAction, set_mode), (SetMcInputSource, source)):
             self.robot.create_service(service, "/aimdk_5Fmsgs/srv/" + service.__name__, callback)
-        self.robot.create_subscription(McLocomotionVelocity, "/aima/mc/locomotion/velocity",
-                                       lambda msg: self.frames.append((msg.source, msg.forward_velocity,
-                                                                       msg.lateral_velocity, msg.angular_velocity)), 10)
+        def record_velocity(msg):
+            if self.advance_pose is not None:
+                self.advance_pose()
+            self.frames.append((msg.source, msg.forward_velocity, msg.lateral_velocity, msg.angular_velocity))
+
+        self.robot.create_subscription(McLocomotionVelocity, "/aima/mc/locomotion/velocity", record_velocity, 10)
         native_pub = self.robot.create_publisher(McCommonState, "/aima/mc/common/state", qos_profile_sensor_data)
 
         def publish_mode():
@@ -229,7 +233,7 @@ class LocoTest(unittest.TestCase):
         previous = time.monotonic()
         self.publish_pose = True
 
-        def step():
+        def advance():
             nonlocal x, y, yaw, previous
             now = time.monotonic()
             dt, previous = now - previous, now
@@ -238,6 +242,13 @@ class LocoTest(unittest.TestCase):
                 x += (vx * math.cos(yaw) - vy * math.sin(yaw)) * dt
                 y += (vx * math.sin(yaw) + vy * math.cos(yaw)) * dt
                 yaw += omega * dt
+
+        # Integrate the previous velocity up to each command transition, including
+        # a braking zero received between two odometry publications.
+        self.advance_pose = advance
+
+        def step():
+            advance()
             msg = Odometry()
             msg.header.stamp = self.robot.get_clock().now().to_msg()
             msg.header.frame_id, msg.child_frame_id = "odom", "base_link"
