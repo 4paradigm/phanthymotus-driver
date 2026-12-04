@@ -627,4 +627,6 @@ Point Cloud and SLAM must restart with the new live declarations after updating
 the driver. Start a new mapping session rather than joining old depth-frame
 poses to color-frame clouds. Saved maps keep their original coordinates.
 The configured body-IMU rotation and optional body-TF lookup target the color
-optical frame; the legacy bundle-local VO raw branch is unchanged.
+optical frame; the legacy bundle-local VO card and raw branch have been removed
+— connect Perception's generic `rgbd_odometry` card to the shared `camera`,
+`depth`, and `imu.body_imu` outputs instead.
