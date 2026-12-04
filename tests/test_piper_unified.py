@@ -87,8 +87,7 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual(tools['joints']['title'], 'Joints')
         self.assertEqual(tools['joints']['type'], 'sensor')
         self.assertFalse(any(t['format'] == 'data/json' for tool in tools.values() for t in tool.get('topic_out', [])))
-        self.assertIn('tip-relative', arm['description'])
-        self.assertIn('Every control action first exits', arm['description'])
+        self.assertEqual(arm['description'], '')
         for old in ('move_forward', 'exit_teaching_and_hold', 'enable', 'switch', 'move_joint', 'set_position', 'open_gripper', 'close_gripper'):
             with self.subTest(old=old), self.assertRaisesRegex(ValueError, 'replaced'):
                 self.call(old)

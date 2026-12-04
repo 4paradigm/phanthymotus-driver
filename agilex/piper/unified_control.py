@@ -154,15 +154,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
         arm['inputSchema'] = schema
         # Each sensor card owns its own stream; Arm control has no data output.
         arm['topic_out'] = []
-        arm['description'] = ('One arm: tool-relative Move, absolute/relative joint targets, gripper, Stop and Get status. '
-                              'Every control action first exits stationary teaching and holds measured joints when supported, '
-                              'then computes and executes the requested target. Failed takeover cancels the action. '
-                              'Relative Move uses a linear path. 0 means no increment. '
-                              + ('Calibrated tip-relative rotation and absolute base-frame Move to pose are available. '
-                                 if calibrated else 'Uncalibrated Move translates along SDK end axes with unchanged orientation. ')
-                              + 'Reset returns to the joint position reported in Get status and its action description, with the gripper unchanged. '
-                              + 'Set gripper uses the opening width in millimetres. '
-                              + 'Keep the workspace clear; a numeric target may still be unreachable.')
+        arm['description'] = ''
         return tools
 
     def _args(self, name, action, args):
