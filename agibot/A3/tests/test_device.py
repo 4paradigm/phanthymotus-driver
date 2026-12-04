@@ -1398,6 +1398,20 @@ class RpcDispatchTests(unittest.TestCase):
 
     # -- MDU motion_play / arm_compliance --
 
+    def test_motion_play_list_puts_every_compact_option_before_resource_metadata(self):
+        resources = [
+            {"resource_id": index, "resource_name": f"动作{index}", "description": "详细备注" * 300}
+            for index in range(1, 151)
+        ]
+        resources[0]["motion_extra_info"] = {"display_name": {"zh_CN": "手指比心"}}
+        resources[-1]["resource_name"] = "讲解告别"
+        self.transport.responses["ResourceService"] = {"data": {"resources": resources}}
+        result = DriverBundle(self.plugins).dispatch("motion_play", {"action": "list"})
+        self.assertEqual(list(result), ["motions", "resources"])
+        names = ["1 · 手指比心", *(f"{index} · 动作{index}" for index in range(2, 150)), "150 · 讲解告别"]
+        self.assertEqual(result["motions"], names)
+        self.assertEqual(result["resources"], resources)
+
     def test_motion_play_lists_and_executes_live_motion_resources(self):
         path = "/agibot/data/resources/default/motion/finger_heart/heart.mcap"
         resources = [
@@ -1409,7 +1423,9 @@ class RpcDispatchTests(unittest.TestCase):
         ]
         self.transport.responses["ResourceService"] = {"header": {"code": "0"}, "resources": resources}
         bundle = DriverBundle(self.plugins)
-        self.assertEqual(bundle.dispatch("motion_play", {"action": "list"})["resources"], resources)
+        result = bundle.dispatch("motion_play", {"action": "list"})
+        self.assertEqual(result["motions"], ["12 · 手指比心", "27 · 讲解告别"])
+        self.assertEqual(result["resources"], resources)
         with patch.object(device, "_acp_notify") as notify:
             started = bundle.dispatch("motion_play", {"action": "execute", "skill": "手指比心"})
             self.assertEqual(started["state"], "playing")

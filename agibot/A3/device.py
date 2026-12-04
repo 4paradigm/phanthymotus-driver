@@ -2985,7 +2985,7 @@ class MotionPlayPlugin:
     """
 
     ACTIONS = {
-        "list": ([], "实时列出智元资源库中的所有动作"),
+        "list": ([], "实时列出所有动作，先返回资源 ID 和显示名，再返回完整资源信息"),
         "execute": (["skill", "duration_ms"], "按名称或资源 ID 执行一个动作技能（duration_ms 可省略）"),
         "play": (["motion_id", "duration_ms"], "播放指定动作（motion_id 为 motion 资源文件绝对路径）"),
         "pause": ([], "暂停当前动作播放"),
@@ -3111,6 +3111,35 @@ class MotionPlayPlugin:
             raise RpcError("GetResourceList: resources 必须为列表")
         return resources
 
+    @staticmethod
+    def _is_motion_resource(resource):
+        return isinstance(resource, dict) and resource.get(
+            "resource_type", "RESOURCE_TYPE_MOTION") in (1, "1", "RESOURCE_TYPE_MOTION")
+
+    @staticmethod
+    def _motion_display_names(resource):
+        extra = resource.get("motion_extra_info")
+        names = extra.get("display_name") if isinstance(extra, dict) else None
+        return names if isinstance(names, dict) else {}
+
+    def _list_motions(self):
+        resources = self._motion_resources()
+        motions = []
+        for resource in resources:
+            if isinstance(resource, str) and resource.strip():
+                motions.append(resource)
+                continue
+            if not self._is_motion_resource(resource):
+                continue
+            names = self._motion_display_names(resource)
+            name = names.get("zh_CN") or resource.get("resource_name") or names.get("en_US")
+            resource_id = resource.get("resource_id")
+            if resource_id is not None and resource_id != "":
+                motions.append(f"{resource_id} · {name}" if name else str(resource_id))
+            elif name:
+                motions.append(name)
+        return {"motions": motions, "resources": resources}
+
     def _resolve_skill(self, args):
         skill = args.get("skill")
         _require(isinstance(skill, str) and skill.strip(), "skill 必须为一个动作名称或资源 ID（字符串）")
@@ -3118,16 +3147,12 @@ class MotionPlayPlugin:
         id_matches = []
         matches = []
         for resource in self._motion_resources():
-            if not isinstance(resource, dict):
-                continue
-            if resource.get("resource_type", "RESOURCE_TYPE_MOTION") not in (1, "1", "RESOURCE_TYPE_MOTION"):
+            if not self._is_motion_resource(resource):
                 continue
             resource_id = resource.get("resource_id")
             if resource_id is not None and skill == str(resource_id):
                 id_matches.append(resource)
-            extra = resource.get("motion_extra_info")
-            names = extra.get("display_name") if isinstance(extra, dict) else None
-            if skill == resource.get("resource_name") or (isinstance(names, dict) and skill in names.values()):
+            if skill == resource.get("resource_name") or skill in self._motion_display_names(resource).values():
                 matches.append(resource)
         matches = id_matches or matches
         _require(matches, f"动作库中找不到 {skill!r}，请先执行 list")
@@ -3152,7 +3177,7 @@ class MotionPlayPlugin:
         if action == "info":
             return {"state": "ready"}
         if action == "list":
-            return {"resources": self._motion_resources()}
+            return self._list_motions()
         if action in ("play", "execute"):
             # SendMotionCommand 入参为动作文件绝对路径 + 动作最长运行毫秒数；
             # cmd_end=true 时播放完自动回初始姿态（默认 True）。
