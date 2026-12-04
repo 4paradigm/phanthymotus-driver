@@ -1770,7 +1770,6 @@ class LedPlugin:
         "speaking": (129, 216, 208),
         "error": (255, 0, 0),
     }
-    COLOR_TARGETS = ("default", "idle", "hearing", "speaking", "error")
     _PRIORITY = {"idle": 0, "hearing": 1, "thinking": 3, "speaking": 4, "error": 5}
     _TIMEOUT = {"idle": None, "hearing": 1.2, "thinking": 60.0,
                 "speaking": 120.0, "error": ERROR_HOLD_S}
@@ -1782,7 +1781,6 @@ class LedPlugin:
         self._rpc_lock = threading.Lock()
         self._enabled = True
         self._mode = "auto"
-        self._state_colors = dict(self.STATE_COLORS)
         self._state = "idle"
         self._state_ts = 0.0
         self._last_ret = None
@@ -1793,21 +1791,20 @@ class LedPlugin:
 
     def get_tool(self):
         return {"name": "led", "type": "actuator", "multiInstance": False,
-                "description": "AS2 RGB LED with G1 default state effects: idle releases control, thinking always uses a breathing gradient, and hearing/speaking/error use fixed colors. Idle, hearing, speaking and error support custom RGB. These states do not indicate robot task outcomes.",
+                "description": "AS2 RGB LED with G1 preset state effects: idle releases control, thinking uses a breathing gradient, and hearing/speaking/error use fixed colors. set_color controls manual RGB. These states do not indicate robot task outcomes.",
                 "inputSchema": {"type": "object", "properties": {
                     "action": {"type": "string", "enum": ["set_color", "off", "auto", "state", "info"]},
-                    "target": {"type": "string", "enum": list(self.COLOR_TARGETS), "default": "default", "description": "default sets manual RGB; other targets save the color and request an asynchronous state preview in automatic mode."},
                     "state": {"type": "string", "enum": list(self.STATE_COLORS)},
                     "red": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Red channel 0-255; defaults to 0."},
                     "green": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Green channel 0-255; defaults to 0."},
                     "blue": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Blue channel 0-255; defaults to 0."}},
                     "required": ["action"],
                     "x-action-params": {
-                        "set_color": {"params": ["target", "red", "green", "blue"], "description": "Set RGB for a target: default (also when omitted) sets manual color; other targets save the color and explicitly preview that state, enabling automatic feedback."},
+                        "set_color": {"params": ["red", "green", "blue"], "description": "Set and hold a manual RGB color. Use auto to resume preset interaction-state feedback."},
                         "off": {"params": [], "description": "Keep the LED off in manual mode; an error hook can preempt it."},
                         "auto": {"params": [], "description": "Resume automatic interaction-state feedback."},
                         "state": {"params": ["state"], "description": "Request an interaction state asynchronously with priority and timeouts. Ordinary states preserve manual output; error preempts it for 3 seconds. Stopped output ignores hooks."},
-                        "info": {"params": [], "description": "Read mode, interaction state, configured colors, selected color and last SDK result."}},
+                        "info": {"params": [], "description": "Read mode, interaction state, preset colors, selected color and last SDK result."}},
                     "x-hooks": {f"on_{state}": {"action": "state", "params": {"state": state}}
                                 for state in self.STATE_COLORS}}}
 
@@ -1854,7 +1851,7 @@ class LedPlugin:
     def _semantic_rgb(self):
         state = self._current_state()
         if state != "thinking":
-            return self._state_colors[state]
+            return self.STATE_COLORS[state]
         # Match G1's palette, interpolation and breathing period.
         palette = [(0, 200, 255), (80, 40, 255), (180, 0, 255), (255, 0, 180)]
         step = (time.monotonic() - self._state_ts) / self.THINKING_INTERVAL_S
@@ -1868,7 +1865,7 @@ class LedPlugin:
         return {"state": "idle" if not self._enabled else "error" if self._error else "ready",
                 "mode": self._mode, "interaction_state": self._current_state(),
                 "state_colors": {state: list(color) if color is not None else None
-                                 for state, color in self._state_colors.items()},
+                                 for state, color in self.STATE_COLORS.items()},
                 "color": list(self._color), "ret": self._last_ret,
                 "error": self._error}
 
@@ -1952,9 +1949,6 @@ class LedPlugin:
         if action == "off":
             color = (0, 0, 0)
         elif action == "set_color":
-            target = args.get("target", "default")
-            if not isinstance(target, str) or target not in self.COLOR_TARGETS:
-                return {"ret": -1, "accepted": False, "error": "unknown color target"}
             values = []
             try:
                 for key in ("red", "green", "blue"):
@@ -1971,12 +1965,6 @@ class LedPlugin:
         else:
             return None
         with self._lock:
-            if action == "set_color" and target != "default":
-                self._state_colors[target] = color
-                # Explicit previews bypass hook priority and replace any hold.
-                self._state = target
-                self._state_ts = time.monotonic()
-                return {**self.dispatch("auto", {}), "action": action}
             effective_action = "off" if not any(color) else "set_color"
             self._mode = "manual"
             self._enabled = True

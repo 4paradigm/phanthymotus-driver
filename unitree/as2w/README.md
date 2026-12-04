@@ -211,9 +211,10 @@ and `stop` response makes that split explicit with `always_on=true`,
 `stream_state`, and `physical_shutdown=driver_bundle_stop`.
 
 For `led.set_color`, omitted or blank RGB fields default to `0`; values are
-clamped to 0-255. With `target=default` (also when omitted), RGB is held in
-manual mode despite ordinary hooks; `0,0,0` is treated as `off` and kept alive
-as black. An error hook can preempt either manual RGB or `off`.
+clamped to 0-255. The action takes only `red`, `green` and `blue` and holds the
+color in manual mode despite ordinary hooks; `0,0,0` is treated as `off` and
+kept alive as black. It does not change any interaction-state effects.
+An error hook can preempt either manual RGB or `off`.
 
 Automatic interaction feedback uses the platform's existing hooks:
 
@@ -244,23 +245,19 @@ These are interaction states, not robot task success/failure indicators.
 Hook registration and invocation reuse the platform mechanism. Automatic
 `hearing`/`speaking` feedback requires the platform to emit those events; the
 driver declarations alone do not create speech events. Both states can also
-be selected through `state` or previewed through `set_color`.
+be selected through `state` in automatic mode.
 
-`set_color.target=idle/hearing/speaking/error` saves that state's RGB,
-selects it for preview regardless of current priority, and enables automatic
-feedback. A custom idle color stays lit. Thinking always uses the default
-breathing gradient and is not a `set_color` target; trigger it through
-`on_thinking` or `state=thinking` in automatic mode. `auto` resumes the unexpired
-interaction state; `off` enters manual mode and keeps black alive unless an
-error preempts it. `stop` disables
-refreshing and all hooks, including errors, cannot restart it; `start`, `auto`,
-`set_color`, or `off` restores output. Color settings last until the driver
-restarts.
+All interaction-state effects are preset in the driver. Use `state` or the
+corresponding hook to trigger them in automatic mode. `auto` resumes the
+unexpired interaction state after manual RGB control; `off` enters manual mode
+and keeps black alive unless an error preempts it. `stop` disables refreshing
+and all hooks, including errors, cannot restart it; `start`, `auto`, `set_color`,
+or `off` restores output.
 
-`info` reports mode, interaction state, palette, last selected color and the last
-SDK result. In `state_colors`, `null` for idle or thinking means the default
-release or gradient effect; custom colors are RGB arrays. Automatic updates and
-previews are asynchronous and may skip intermediate states. After idle releases
+`info` reports mode, interaction state, preset palette, last selected color and
+the last SDK result. In the read-only `state_colors`, `null` for idle or thinking
+means the release or gradient effect; fixed colors are RGB arrays. Automatic
+updates are asynchronous and may skip intermediate states. After idle releases
 control, `color` retains the last selected command; it is not a physical readback.
 
 `vision_capture` subscribes to that existing

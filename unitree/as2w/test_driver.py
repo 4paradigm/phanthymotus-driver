@@ -554,43 +554,31 @@ class TestDriverContracts(unittest.TestCase):
         self.assertEqual(3, len(calls))
         self.assertNotEqual((0, 0, 0), calls[-1])
 
-    def test_led_thinking_is_not_a_color_target(self):
-        plugin, calls, clock, start = self._led_state_fixture()
-        properties = plugin.get_tool()["inputSchema"]["properties"]
-        self.assertNotIn("thinking", properties["target"]["enum"])
-        self.assertIn("thinking", properties["state"]["enum"])
-        self._led_hook(plugin, "thinking")
-        plugin._refresh()
-        before = plugin.dispatch("info", {})
-        start.reset_mock()
-        clock.return_value += 0.5
-        result = plugin.dispatch("set_color", {
-            "target": "thinking", "red": 255, "green": 255, "blue": 0})
-        self.assertFalse(result["accepted"])
-        self.assertEqual(-1, result["ret"])
-        self.assertEqual(before, plugin.dispatch("info", {}))
-        self.assertEqual(100.0, plugin._state_ts)
-        self.assertEqual(1, len(calls))
-        start.assert_not_called()
-        plugin._refresh()
-        self.assertNotEqual(calls[0], calls[-1])
-
-    def test_led_custom_state_colors_are_applied(self):
+    def test_led_set_color_is_manual_and_preserves_state_effects(self):
         plugin, calls, clock, _start = self._led_state_fixture()
-        for state in ("idle", "hearing", "speaking", "error"):
-            with self.subTest(state=state):
+        schema = plugin.get_tool()["inputSchema"]
+        self.assertNotIn("target", schema["properties"])
+        self.assertEqual(["red", "green", "blue"],
+                         schema["x-action-params"]["set_color"]["params"])
+        self._led_hook(plugin, "thinking")
+        preset = plugin.dispatch("info", {})["state_colors"]
+        # Targets left in saved cards cannot configure or switch a state.
+        for target in ("default", *plugin.STATE_COLORS):
+            with self.subTest(target=target):
+                clock.return_value += 0.5
                 result = plugin.dispatch("set_color", {
-                    "target": state, "red": 255, "green": 255, "blue": 0})
-                self.assertEqual("auto", result["mode"])
-                self.assertEqual(state, result["interaction_state"])
-                self.assertEqual([255, 255, 0], result["state_colors"][state])
+                    "target": target, "red": 255, "green": 255, "blue": 0})
+                self.assertEqual("manual", result["mode"])
+                self.assertEqual("thinking", result["interaction_state"])
+                self.assertEqual(preset, result["state_colors"])
                 self.assertEqual([255, 255, 0], result["color"])
-                for _ in range(3):
-                    clock.return_value += 0.25
-                    count = len(calls)
-                    plugin._refresh()
-                    self.assertEqual(count + 1, len(calls))
-                    self.assertEqual((255, 255, 0), calls[-1])
+                self.assertEqual((255, 255, 0), calls[-1])
+                self.assertEqual(100.0, plugin._state_ts)
+                result = plugin.dispatch("auto", {})
+                self.assertEqual("auto", result["mode"])
+                self.assertEqual(preset, result["state_colors"])
+                plugin._refresh()
+                self.assertNotEqual((255, 255, 0), calls[-1])
 
     def test_led_idle_ends_ordinary_states_before_timeout(self):
         plugin, calls, clock, _start = self._led_state_fixture()
