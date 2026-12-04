@@ -30,39 +30,21 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 
 In existing A3 canvases and skills, change the `loco` action from `walk`
 to `move`. The canvas uses body-frame velocities `vx` (positive forward,
-−0.5 to +1 m/s) and `vy` (positive left, −0.3 to +0.3 m/s); each move also
-applies the current firmware limits. `vyaw` is always a relative turn in
-degrees (±180°, positive left). With either translation input nonzero,
-duration is required. The target yaw rate is `vyaw/duration` deg/s, bounded by
-±45°/s and the current firmware limits. Translation, including a pure strafe,
-completes after the timer expires and a zero frame is published. Actual travel
-and heading depend on the ramps and the robot's response. With both translation
-inputs set to zero, the turn is closed on leg odometry with a 60 s
-timeout. The former `walk` keys (`forward`, `lateral`, `angular`) were a speed
+−0.5 to +1 m/s), `vy` (positive left, −0.3 to +0.3 m/s) and the yaw rate
+`vyaw` (positive left, ±45°/s), each further bounded by the current firmware
+limits. Every move runs for the required `duration` and then ramps to zero;
+the turned angle is roughly `vyaw × duration`, slightly less because of the
+ramps. The former `walk` keys (`forward`, `lateral`, `angular`) were a speed
 ratio and a yaw rate; they and `axis_x`/`axis_y`/`yaw_z`/`axis_z` are refused
 rather than reinterpreted.
 
-During a yaw-only turn the driver commands zero forward and lateral velocity.
-It caps the commanded yaw rate at 0.30 rad/s (about 17.2°/s) and at 30% of
-the full firmware speed in the direction of rotation, whichever is lower.
-Once angular demand reaches zero, fresh leg odometry must show a heading
-within 2° of the target for 0.30 s. Both the reported yaw rate and the rate
-of change between heading samples must stay at or below 3°/s in magnitude.
-`completed` reports the requested `angle_deg` and the odometry-derived
-`measured_angle_deg`. It confirms the heading change only. The robot can
-finish away from its starting X/Y position and still report `completed`.
-Wait for completion before sending another relative turn.
-
 For each move the driver reads the firmware's positive and negative speed limits.
-It divides each ramped X, Y and yaw rate by the magnitude of the full firmware
-limit for that axis and direction. This gives the signed fraction required by the
+It divides each ramped X and Y speed (m/s) and yaw rate (deg/s) by the magnitude of the firmware
+limit in that direction to encode the signed fraction for the
 [A3 Ultra locomotion channel, §7.1.4](https://open.agibot.com/docs/aimdk/a3-ultra/v3_2/dev_guide/07-01-motion_control).
 With firmware X limits of −0.5 and +1.2 m/s, `vx=1` yields a forward fraction
 of about +0.833 at the target speed, and `vx=-0.5` yields −1. With a leftward
 limit of +0.30 m/s, `vy=0.20` yields `target_lateral_ratio` +0.667.
-With a positive yaw limit of 1.57 rad/s, a moving turn of +30° over 3 s
-targets +10°/s. At that rate the yaw field is `(10 × π/180) / 1.57 ≈ +0.1112`.
-Right turns use the magnitude of the negative firmware limit.
 
 A move requires a matched ROS velocity subscriber. Losing the last
 match during a stream triggers a zero-frame attempt and a publish error.
@@ -109,8 +91,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 
 | Topic | Message | Driver tool | Notes |
 |---|---|---|---|
-| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. All three velocity fields carry signed fractions of the firmware limit for that direction. |
-| `/legged_odometry_node/legged_odometry` | nav_msgs/Odometry | `loco.move` yaw-only turns | Turns track relative yaw across the ±180° boundary and use heading and yaw-rate feedback for completion. |
+| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. Translation accepts `vx` −0.5 to +1 m/s, `vy` ±0.3 m/s and `vyaw` ±45 deg/s, further bounded by firmware. The driver encodes X, Y and yaw speeds as signed fractions of the firmware limit in that direction (§7.1.4); yaw is not sent in rad/s. |
 | `/motion/control/move_waist` | RosMsgWrapper (pb `MoveWaist`) | `waist_control` | waist_pitch/waist_yaw rad, waist_height m |
 | `/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction` | RosMsgWrapper (pb `HFAEmoction`) | `face_play` | e_path/e_id/repeat/priority(440)/is_stop |
 | `/motion/control/arm_joint_command` | sensor_msgs/JointState | `arm_control` (`send`) | 100 Hz ≤30 ms gap, velocity/effort = 0, ≤4 rad/s |

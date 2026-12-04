@@ -1343,7 +1343,6 @@ class RpcDispatchTests(unittest.TestCase):
     def test_loco_stop_move_cancels_a_strafe_without_waiting_for_new_odometry(self):
         loco = self.plugins["loco"]
         captured = self._capture_notifications()
-        self.nodes.loco_odometry = device.LocoOdometry(1, time.monotonic(), ("odom", "pelvis"), 0, 0, 0, 0)
         move = loco.dispatch("move", {"vy": 0.1, "duration": 30})
         self._wait_until(lambda: any(p["data"]["lateral_velocity"] > 0 for p in self._loco_payloads()))
         self.assertEqual(loco.dispatch("stop_move", {})["stopping"], move["action_id"])
@@ -1351,7 +1350,7 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual([event[:2] for event in captured], [(move["action_id"], "cancelled")])
         self.assertEqual(self._loco_payloads()[-1]["data"]["lateral_velocity"], 0.0)
 
-    def test_canvas_move_turns_vyaw_degrees_over_the_duration(self):
+    def test_canvas_move_sends_vyaw_as_a_yaw_rate(self):
         bundle = DriverBundle(self.plugins)
         captured = self._capture_notifications()
         request = {"vx": 0.05, "vy": -0.05, "vyaw": 6}
@@ -1365,10 +1364,10 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(captured[-1][1], "completed")
         self.assertEqual(captured[-1][2]["target"], request)
         self.assertEqual(bundle.dispatch("loco", {"action": "info"})["velocity"], dict.fromkeys(request, 0))
-        # vyaw is an angle: 6 degrees over 0.35 s is commanded as 6/0.35 deg/s.
+        # vyaw is deg/s, sent as a fraction of the firmware's 1.57 rad/s.
         frames = [p["data"] for p in self._loco_payloads()]
         self.assertTrue(any(f["forward_velocity"] == 0.05 and f["lateral_velocity"] == -0.1
-                            and abs(f["angular_velocity"] - math.radians(6 / 0.35) / 1.57) < 1e-9
+                            and abs(f["angular_velocity"] - math.radians(6) / 1.57) < 1e-9
                             for f in frames))
 
     def test_canvas_move_refuses_former_walk_keys_and_reports_limits(self):
@@ -1381,9 +1380,9 @@ class RpcDispatchTests(unittest.TestCase):
         reply = bundle.dispatch("loco", {"action": "move", "vy": 0.31, "duration": 1})
         self.assertEqual(reply["code"], "INVALID_ARG")
         self.assertEqual(reply["limits"]["vy"], [-0.3, 0.3])
-        reply = bundle.dispatch("loco", {"action": "move", "vx": 0.1, "vyaw": 90, "duration": 1})
+        reply = bundle.dispatch("loco", {"action": "move", "vyaw": 46, "duration": 1})
         self.assertEqual(reply["code"], "INVALID_ARG")
-        self.assertIn("duration", reply["suggestion"])
+        self.assertEqual(reply["limits"]["vyaw"], [-45, 45])
         self.assertEqual(self.nodes.locomotion_pub.published, [])
 
     def test_canvas_move_requires_matched_velocity_subscriber_and_can_retry(self):
@@ -1396,12 +1395,10 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertIn(publisher.topic_name, reply["reason"])
         self.assertEqual(publisher.published, [])
         publisher.matched_subscribers = 1
-        self.nodes.loco_odometry = device.LocoOdometry(1, time.monotonic(), ("odom", "base"), 0, 0, 0, 0)
         self.assertEqual(bundle.dispatch("loco", args)["state"], "accepted")
 
     def test_loco_losing_last_subscriber_attempts_zero_and_reports_error(self):
         captured = self._capture_notifications()
-        self.nodes.loco_odometry = device.LocoOdometry(1, time.monotonic(), ("odom", "base"), 0, 0, 0, 0)
         pub = self.nodes.locomotion_pub
         publish = pub.publish
 
@@ -1430,7 +1427,7 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(payload["header"]["control_source"], "ControlSource_SAFE")
         self.assertEqual(payload["data"]["mode"], "MotionControl_LocomotionMode_NAVIGATION")
         self.assertAlmostEqual(payload["data"]["forward_velocity"], 0.1)
-        self.assertAlmostEqual(payload["data"]["angular_velocity"], math.radians(-9.0 / 2) / 1.57)
+        self.assertAlmostEqual(payload["data"]["angular_velocity"], math.radians(-9.0) / 1.57)
         self.assertLess(payloads[0]["data"]["forward_velocity"], 0.1)
         loco.stop()
 
@@ -1488,18 +1485,35 @@ class RpcDispatchTests(unittest.TestCase):
         with patch.object(device, "time", sim_time), patch.object(loco, "_start_stream"), \
                 patch.object(loco, "_monitor"), patch.object(self.nodes, "publish_wrapper", side_effect=record), \
                 patch.object(device, "_notify_async") as completed:
-            for speed, angle in ((0.2, 30), (1.0, -30), (-0.5, 30)):
-                with self.subTest(speed=speed, angle=angle):
+            for speed, rate in ((0.2, 10), (1.0, -10), (-0.5, 10)):
+                with self.subTest(speed=speed, rate=rate):
                     samples.clear()
-                    reply = bundle.dispatch("loco", {"action": "move", "vx": speed, "vyaw": angle, "duration": 3})
-                    self.assertEqual(reply["target"], {"vx": speed, "vy": 0, "vyaw": angle})
+                    reply = bundle.dispatch("loco", {"action": "move", "vx": speed, "vyaw": rate, "duration": 3})
+                    self.assertEqual(reply["target"], {"vx": speed, "vy": 0, "vyaw": rate})
                     loco._stream()
                     self.assertEqual(completed.call_args.args[:2], (reply["action_id"], "completed"))
-                    self.assertIn((speed, angle / 3), [(vx, yaw) for vx, yaw, _, _ in samples])
+                    self.assertIn((speed, rate), [(vx, yaw) for vx, yaw, _, _ in samples])
                     self.assertEqual(samples[-loco.STOP_FRAMES:], [(0, 0, 0, 0)] * loco.STOP_FRAMES)
                     for vx, yaw_rate, forward_wire, yaw_wire in samples:
                         self.assertAlmostEqual(forward_wire, vx / (1.2 if vx >= 0 else 0.5))
                         self.assertAlmostEqual(yaw_wire, math.radians(yaw_rate) / (1.57 if yaw_rate >= 0 else 0.8))
+
+    def test_takeover_clears_yaw_velocity_when_firmware_disables_that_direction(self):
+        loco = self.plugins["loco"]
+        rpc = "MotionControlMotionService/GetVelocityLimitValue"
+        with patch.object(loco, "_start_stream"), patch.object(device, "_notify_async"):
+            for rate, end in ((10, "max"), (-10, "min")):
+                with self.subTest(rate=rate):
+                    self.transport.responses[rpc] = {"vel_limit_value": dict(FIRMWARE_VEL_LIMITS)}
+                    move = {"vx": 0.2, "vyaw": rate, "duration": 3}
+                    self.assertEqual(loco.dispatch("move", move)["state"], "accepted")
+                    loco._velocity["angular"] = rate
+                    limits = dict(FIRMWARE_VEL_LIMITS)
+                    del limits[f"angular_velocity_limit_{end}"]  # proto3 omits zero
+                    self.transport.responses[rpc] = {"vel_limit_value": limits}
+                    self.assertEqual(loco.dispatch("move", move)["code"], "INVALID_ARG")
+                    self.assertEqual(loco.dispatch("move", dict(move, vyaw=0))["state"], "accepted")
+                    self.assertEqual(loco.dispatch("info", {})["velocity"]["vyaw"], 0)
 
     def test_canvas_vx_takeover_respects_new_asymmetric_firmware_limits(self):
         loco = self.plugins["loco"]
@@ -1534,128 +1548,6 @@ class RpcDispatchTests(unittest.TestCase):
         for url, _ in calls:
             self.assertIn("10.42.10.12:56322", url)
 
-    def test_takeover_clears_yaw_velocity_when_firmware_disables_that_direction(self):
-        loco = self.plugins["loco"]
-        rpc = "MotionControlMotionService/GetVelocityLimitValue"
-        with patch.object(loco, "_start_stream"), patch.object(device, "_notify_async"):
-            for angle, end in ((30, "max"), (-30, "min")):
-                with self.subTest(angle=angle):
-                    self.transport.responses[rpc] = {"vel_limit_value": dict(FIRMWARE_VEL_LIMITS)}
-                    move = {"vx": 0.2, "vyaw": angle, "duration": 3}
-                    self.assertEqual(loco.dispatch("move", move)["state"], "accepted")
-                    loco._velocity["angular"] = angle / 3
-                    limits = dict(FIRMWARE_VEL_LIMITS)
-                    del limits[f"angular_velocity_limit_{end}"]  # proto3 omits zero
-                    self.transport.responses[rpc] = {"vel_limit_value": limits}
-                    self.assertEqual(loco.dispatch("move", move)["code"], "INVALID_ARG")
-                    self.assertEqual(loco.dispatch("move", {"vyaw": angle})["code"], "NOT_READY")
-                    self.assertEqual(loco.dispatch("move", dict(move, vyaw=0))["state"], "accepted")
-                    self.assertEqual(loco.dispatch("info", {})["velocity"]["vyaw"], 0)
-
-    def test_loco_relative_turns_close_the_loop_across_wrap_and_settle_before_the_next_turn(self):
-        loco = self.plugins["loco"]
-        self.transport.responses["MotionControlMotionService/GetVelocityLimitValue"] = {
-            "vel_limit_value": dict(FIRMWARE_VEL_LIMITS, angular_velocity_limit_min=-0.8)}
-        topic = "/legged_odometry_node/legged_odometry"
-        odometry = dict(self.nodes.robot.subscriptions)[topic]
-        clock = 100.0
-        stamp_origin = 1_700_000_000_000_000_000
-        yaw = 165.0
-        body_rate = 0.0
-        last_input = 0.0
-        inputs = []
-        notifications = []
-
-        def stamp_ns():
-            return stamp_origin + round(clock * 1e9)
-
-        def feedback():
-            msg = FakeMsg()
-            msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp_ns(), 10**9)
-            msg.header.frame_id, msg.child_frame_id = "odom", "pelvis"
-            q = msg.pose.pose.orientation
-            msg.pose.pose.position.x = msg.pose.pose.position.y = 0.0
-            half_yaw = math.radians(yaw) / 2
-            q.w, q.x, q.y, q.z = math.cos(half_yaw), 0, 0, math.sin(half_yaw)
-            msg.twist.twist.angular.z = math.radians(body_rate)
-            odometry(msg)
-
-        publish = self.nodes.publish_wrapper
-
-        def send(attr, frame):
-            nonlocal last_input
-            last_input = frame["data"]["angular_velocity"]
-            inputs.append(last_input)
-            self.assertLessEqual(abs(last_input), 0.30 + 1e-9)
-            publish(attr, frame)
-
-        def tick(dt):
-            nonlocal clock, yaw, body_rate
-            clock += dt
-            # The firmware scales the signed fraction, with angular inertia after zero demand.
-            limit_rad_s = 1.57 if last_input >= 0 else 0.8
-            body_rate += 0.3 * (math.degrees(last_input * limit_rad_s) - body_rate)
-            yaw += body_rate * dt
-            feedback()
-            loco._state_at = clock   # Simulated healthy MOTION monitor
-
-        def settled(action_id, status, detail, tool):
-            self.assertEqual(last_input, 0.0)
-            self.assertLessEqual(abs(body_rate), device.RelativeTurn.STILL_DEG_S)
-            notifications.append((action_id, status, detail))
-
-        ros_clock = types.SimpleNamespace(now=lambda: types.SimpleNamespace(nanoseconds=stamp_ns()))
-        sim_time = types.SimpleNamespace(monotonic=lambda: clock, time=lambda: clock, sleep=tick,
-                                         time_ns=stamp_ns)
-        with patch.object(self.nodes.robot, "get_clock", return_value=ros_clock, create=True), \
-                patch.object(device, "time", sim_time), patch.object(loco, "_start_stream"), \
-                patch.object(loco, "_monitor"), patch.object(self.nodes, "publish_wrapper", side_effect=send), \
-                patch.object(device, "_notify_async", side_effect=settled):
-            feedback()
-            for angle, expected_heading in ((45, 210), (45, 255), (-45, 210)):
-                start = yaw
-                inputs.clear()
-                reply = loco.dispatch("move", {"vyaw": angle, "duration": 1})
-                self.assertEqual(reply["angle_deg"], angle)
-                self.assertEqual(loco.dispatch("move", {"vyaw": angle})["code"], "BUSY")
-                loco._stream()
-                action_id, status, detail = notifications[-1]
-                self.assertEqual((action_id, status), (reply["action_id"], "completed"))
-                self.assertAlmostEqual(detail["measured_angle_deg"], angle, delta=2)
-                self.assertAlmostEqual(yaw - start, angle, delta=2)
-                self.assertAlmostEqual(yaw, expected_heading, delta=4)
-                peak = max(inputs) if angle > 0 else min(inputs)
-                # Positive is limited to 0.30 rad/s, negative to 30% of the slower firmware direction.
-                self.assertAlmostEqual(peak, 0.30 / 1.57 if angle > 0 else -0.30)
-            self.assertEqual(len(notifications), 3)
-
-    def test_loco_angle_requires_odometry_and_brakes_on_feedback_loss(self):
-        loco = self.plugins["loco"]
-        captured = self._capture_notifications()
-        self.assertEqual(loco.dispatch("move", {"vyaw": 45})["code"], "NOT_READY")
-        self.assertEqual(self.nodes.locomotion_pub.published, [])
-        self.nodes.loco_odometry = device.LocoOdometry(1, time.monotonic(), ("odom", "base"), 20, 0, 0, 0)
-        reply = loco.dispatch("move", {"vyaw": 45})
-        self._wait_until(lambda: len(captured) == 1)
-        self.assertEqual(captured[0][:2], (reply["action_id"], "error"))
-        self.assertEqual(captured[0][2]["code"], "ODOM_UNAVAILABLE")
-        self.assertEqual(self._loco_payloads()[-1]["data"]["angular_velocity"], 0.0)
-
-    def test_relative_turn_rejects_reset_stall_and_frozen_feedback(self):
-        sample = device.LocoOdometry(1_000_000_000, 1, ("odom", "pelvis"), 0, 0, 0, 0)
-        turn = device.RelativeTurn(45, sample, (-2, 3), (-90, 90), 1)
-        self.assertEqual(turn.update(sample, 1, True), (3, None))
-        for stamp, frames, yaw in ((0, sample.frames, 0), (1_100_000_000, ("map", "base"), 0),
-                                   (1_100_000_000, sample.frames, 60)):
-            bad = device.LocoOdometry(stamp, 1.1, frames, yaw, 0, 0, 0)
-            self.assertEqual(turn.update(bad, 1.1, False)[1][1]["code"], "ODOM_DISCONTINUITY")
-        for i in range(1, 33):
-            now = 1 + i / 10
-            frozen_pose = device.LocoOdometry(round(now * 1e9), now, sample.frames, 0, 0, 0, 0)
-            demand, ending = turn.update(frozen_pose, now, False)
-        self.assertEqual((demand, ending[1]["code"]), (0, "TURN_STALLED"))
-        self.assertEqual(turn.update(frozen_pose, now + 1, False)[1][1]["code"], "ODOM_UNAVAILABLE")
-
     def test_loco_move_rechecks_firmware_limits_after_an_accepted_walk(self):
         loco = find_plugin(self.plugins, "loco")
         args = {"vx": 0.4, "duration": 1}
@@ -1681,7 +1573,7 @@ class RpcDispatchTests(unittest.TestCase):
                          ["vx", "vy", "vyaw", "duration"])
         self.assertTrue({"forward", "lateral", "angular", "axis_x", "axis_y", "axis_z", "yaw_z"}
                         .isdisjoint(schema["properties"]))
-        for name, bounds in (("vx", (-0.5, 1)), ("vy", (-0.3, 0.3)), ("vyaw", (-180, 180))):
+        for name, bounds in (("vx", (-0.5, 1)), ("vy", (-0.3, 0.3)), ("vyaw", (-45, 45))):
             field = schema["properties"][name]
             self.assertEqual(field["title"], name)
             self.assertEqual((field["minimum"], field["maximum"]), bounds)
@@ -1695,7 +1587,7 @@ class RpcDispatchTests(unittest.TestCase):
         expected = {
             "vx": "[-0.5, 1] m/s",
             "vy": "[-0.3, 0.3] m/s",
-            "vyaw": "相对转角 [-180, 180]°",
+            "vyaw": "[-45, 45] °/s",
             "duration": "(0, 60] s",
         }
         self.assertEqual(set(expected), set(schema["x-action-params"]["move"]["params"]))

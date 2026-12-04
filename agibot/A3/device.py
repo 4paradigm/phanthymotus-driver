@@ -38,7 +38,6 @@ import zlib
 import atexit
 import xml.etree.ElementTree as ET
 from array import array
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -701,14 +700,6 @@ class A3Nodes:
         # exact profile: a RELIABLE subscriber is incompatible with the
         # robot's BEST_EFFORT writers under CycloneDDS.
         sensor_qos = qos_profile_sensor_data
-        self.loco_odometry = None
-        if config.get("plugins", {}).get("loco", {}).get("enabled"):
-            try:
-                from nav_msgs.msg import Odometry
-                self.robot.create_subscription(Odometry, "/legged_odometry_node/legged_odometry",
-                                               self._on_loco_odometry, sensor_qos)
-            except ImportError as exc:
-                print(f"[loco] leg odometry unavailable: {exc}", flush=True)
         # The A3 audio publisher is RELIABLE. BEST_EFFORT does not match it in
         # DDS, so the old subscription could be discovered but receive zero
         # samples. Keep camera/lidar on sensor QoS, audio on a reliable profile.
@@ -1427,9 +1418,6 @@ class A3Nodes:
                     "ros2_plugin_proto not importable — install the AimDK dev-kit "
                     "prebuilt (ros2_plugin_proto_aarch64) to publish wrapper commands")
         return self._wrapper_msg_type
-
-    def _on_loco_odometry(self, msg):
-        self.loco_odometry = LocoOdometry.from_odometry(msg, self.robot.get_clock().now().nanoseconds)
 
     def _make_wrapper(self, topic: str, proto_dict: dict):
         """Serialize a protobuf payload dict into a RosMsgWrapper message.
@@ -2800,90 +2788,6 @@ class McModePlugin:
                 "next_actions": sorted(nxt)}
 
 
-@dataclass(frozen=True)
-class LocoOdometry:
-    stamp_ns: int
-    observed_at: float
-    frames: tuple
-    yaw_deg: float
-    rate_deg_s: float
-    x_m: float
-    y_m: float
-
-    MAX_AGE_S = 0.40
-
-
-    @classmethod
-    def from_odometry(cls, msg, clock_ns):
-        stamp = msg.header.stamp
-        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
-        age = (clock_ns - stamp_ns) / 1e9
-        frames = (msg.header.frame_id, msg.child_frame_id)
-        if stamp_ns <= 0 or not -0.05 <= age <= cls.MAX_AGE_S or not all(frames):
-            return None
-        q = msg.pose.pose.orientation
-        norm_sq = q.w**2 + q.x**2 + q.y**2 + q.z**2
-        rate = math.degrees(msg.twist.twist.angular.z)
-        if not 0.9 <= norm_sq <= 1.1 or not math.isfinite(rate):
-            return None
-        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), norm_sq - 2 * (q.y**2 + q.z**2))
-        p = msg.pose.pose.position
-        return cls(stamp_ns, time.monotonic() - max(0.0, age), frames, math.degrees(yaw), rate, p.x, p.y)
-
-
-class RelativeTurn:
-    """Drive angular demand from signed, unwrapped leg-odometry displacement."""
-
-    TOLERANCE_DEG = 2.0
-    SETTLE_S = 0.30
-    STILL_DEG_S = 3.0
-    MAX_RATE_DEG_S = math.degrees(0.30)  # Preserve the turn controller's physical rate ceiling.
-    MAX_RATIO = 0.30  # Fraction of the firmware yaw limit in each direction.
-    STALL_S = 3.0
-
-    def __init__(self, angle, heading, rate_limits, firmware_limits, now):
-        self.angle = angle
-        self.heading = heading
-        self.travel = 0.0
-        self.limits = (max(rate_limits[0], -self.MAX_RATE_DEG_S, self.MAX_RATIO * firmware_limits[0]),
-                       min(rate_limits[1], self.MAX_RATE_DEG_S, self.MAX_RATIO * firmware_limits[1]))
-        self.settled_since = None
-        self.best_error = abs(angle)
-        self.last_progress = now
-
-    def update(self, sample, now, command_stopped):
-        if sample is None or now - sample.observed_at > LocoOdometry.MAX_AGE_S:
-            return 0.0, ("error", {"code": "ODOM_UNAVAILABLE"})
-        previous = self.heading
-        elapsed = (sample.stamp_ns - previous.stamp_ns) / 1e9
-        delta = math.remainder(sample.yaw_deg - previous.yaw_deg, 360.0)
-        if (sample.frames != previous.frames or not 0 <= elapsed <= LocoOdometry.MAX_AGE_S
-                or abs(delta) > 2.0 + 180.0 * elapsed or (elapsed == 0 and delta != 0)):
-            return 0.0, ("error", {"code": "ODOM_DISCONTINUITY"})
-        self.travel += delta
-        self.heading = sample
-        error = self.angle - self.travel
-        if abs(error) <= self.TOLERANCE_DEG:
-            if not command_stopped or abs(sample.rate_deg_s) > self.STILL_DEG_S:
-                self.settled_since = None
-            elif elapsed > 0:
-                if abs(delta) > self.STILL_DEG_S * elapsed or self.settled_since is None:
-                    self.settled_since = sample.stamp_ns
-                if (sample.stamp_ns - self.settled_since) / 1e9 >= self.SETTLE_S:
-                    return 0.0, ("completed", {"angle_deg": self.angle, "measured_angle_deg": self.travel})
-            return 0.0, None
-        self.settled_since = None
-        if self.best_error - abs(error) >= 0.5:
-            self.best_error = abs(error)
-            self.last_progress = now
-        if now - self.last_progress > self.STALL_S:
-            return 0.0, ("error", {"code": "TURN_STALLED", "measured_angle_deg": self.travel})
-        demand = max(self.limits[0], min(self.limits[1], 1.5 * error))
-        if demand == 0:
-            return 0.0, ("error", {"code": "TURN_DIRECTION_UNAVAILABLE"})
-        return demand, None
-
-
 class LocoPlugin:
     """loco 卡片：双足行走速度控制。
 
@@ -2891,9 +2795,8 @@ class LocoPlugin:
     （header + data），control_source=SAFE，mode=NAVIGATION(20)，20 Hz 持续下发，
     停止时下发零速；ROS 侧经 AimRT ros2 后端的 RosMsgWrapper 话题送达 MDU。
 
-    - 有平移时 duration 必填（≤60 s），到时减速至零。转动的目标角速度为 vyaw / duration。
-    - 原地转动按 vyaw 相对角度闭环控制，里程计确认停稳后完成。下一次原地转动从停稳朝向起算。
-    - 平移 move 可直接接管，旧任务 cancelled(superseded)。
+    - vx/vy 为 m/s，vyaw 为 °/s，duration 必填（≤60 s），到时减速停下后完成。
+    - 新 move 可直接接管，旧任务 cancelled(superseded)。
     - stop_move / stop / interrupt hook：减速到零后结束，旧任务 cancelled。
     - 速度按 ACCEL/DECEL 斜坡变化（厂商要求大幅变化分步过渡）。
     - 行走中 2 Hz 监视 GetAction，离开 MOTION 或超过 MONITOR_STALE_S 未读到状态即减速停下并报 error。
@@ -2938,7 +2841,7 @@ class LocoPlugin:
         lim = self.CARD_LIMITS
         schema = action_schema(
             {"move": ([*self.CANVAS_AXES.values(), "duration"],
-                      "沿机身 X/Y 轴平移并转过 vyaw 度。只转不走时按里程计闭环转到目标角并等待停稳"),
+                      "按 vx/vy/vyaw 速度行走 duration 秒，到时减速停下"),
              "stop_move": ([], "减速停下并取消当前行走任务")},
             {
                 "vx": {"title": "vx", "type": "number", "default": 0.0, "minimum": lim["forward"][0],
@@ -2947,11 +2850,11 @@ class LocoPlugin:
                 "vy": {"title": "vy", "type": "number", "default": 0.0, "minimum": lim["lateral"][0],
                        "maximum": lim["lateral"][1],
                        "description": f"[{lim['lateral'][0]:g}, {lim['lateral'][1]:g}] m/s，正值左移，负值右移。"},
-                "vyaw": {"title": "vyaw", "type": "number", "default": 0.0, "minimum": -180, "maximum": 180,
-                         "description": ("相对转角 [-180, 180]°，正值左转，负值右转。有平移时目标角速度为 vyaw/duration，"
-                                         f"须在 [{lim['angular'][0]:g}, {lim['angular'][1]:g}]°/s 和固件限速内。")},
+                "vyaw": {"title": "vyaw", "type": "number", "default": 0.0, "minimum": lim["angular"][0],
+                         "maximum": lim["angular"][1],
+                         "description": f"[{lim['angular'][0]:g}, {lim['angular'][1]:g}] °/s，正值左转，负值右转。"},
                 "duration": {"type": "number", "exclusiveMinimum": 0, "maximum": self.MAX_DURATION_S,
-                             "description": f"(0, {self.MAX_DURATION_S:g}] s，平移必填，原地转角可省略。"},
+                             "description": f"(0, {self.MAX_DURATION_S:g}] s，必填。"},
             },
         )
         schema["x-resource"] = ["base", "leg"]
@@ -2959,8 +2862,8 @@ class LocoPlugin:
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_move"},
                              "on_interrupt_all": {"action": "stop_move"}}
         return tool("loco", "actuator",
-                    "vx 前后速度、vy 侧向速度（m/s），vyaw 相对转角（°）。有平移时按 vyaw/duration 计算目标角速度，"
-                    "到时减速停下。只转不走时按里程计闭环转到位，等完成后再转下一次。需先进入 MOTION", schema)
+                    "vx 前后速度、vy 侧向速度（m/s），vyaw 角速度（°/s），持续 duration 秒后减速停下。"
+                    "转角 ≈ vyaw × duration。需先进入 MOTION", schema)
 
     def start(self):
         pass
@@ -3047,7 +2950,7 @@ class LocoPlugin:
         legacy = [key for key in self.LEGACY_KEYS if key in args]
         if legacy:
             return _rejected("INVALID_ARG", f"参数 {', '.join(legacy)} 已停用",
-                             "改用 vx/vy（m/s）与 vyaw（相对转角，°）")
+                             "改用 vx/vy（m/s）与 vyaw（°/s）")
         target = {}
         try:
             for axis, key in self.CANVAS_AXES.items():
@@ -3057,17 +2960,11 @@ class LocoPlugin:
             return _rejected("INVALID_ARG", "vx/vy/vyaw/duration 必须是数字")
         if not all(math.isfinite(value) for value in target.values()):
             return _rejected("INVALID_ARG", "速度与角度必须是有限数")
-        turning = target["forward"] == target["lateral"] == 0.0 and target["angular"] != 0.0
-        if not turning and duration is None:
-            return _rejected("INVALID_ARG", "有平移时 duration 必填")
-        if duration is not None and not 0.0 < duration <= self.MAX_DURATION_S:
+        if duration is None:
+            return _rejected("INVALID_ARG", "duration 必填")
+        if not 0.0 < duration <= self.MAX_DURATION_S:
             return _rejected("INVALID_ARG", f"duration={duration:g} 超出 (0, {self.MAX_DURATION_S:g}]")
-        if abs(target["angular"]) > 180:
-            return _rejected("INVALID_ARG", "vyaw 相对转角范围为 [-180, 180] 度")
         request = self._display_axes(target)
-        if not turning:
-            # vyaw is always an angle; while translating it is turned over the duration.
-            target["angular"] /= duration
         with self._lock:
             if self._blocked is not None:
                 return self._busy()
@@ -3081,16 +2978,7 @@ class LocoPlugin:
                   for axis, (low, high) in self.CARD_LIMITS.items()}
         for axis in self.AXES:
             low, high = limits[axis]
-            if turning and axis == "angular":
-                if (target[axis] > 0 and high <= 0) or (target[axis] < 0 and low >= 0):
-                    return _rejected("NOT_READY", "固件不允许向目标方向转动")
-                continue
             if not low <= target[axis] <= high:
-                if axis == "angular":
-                    return _rejected("INVALID_ARG",
-                                     f"vyaw={request['vyaw']:g}° 在 {duration:g} s 内需 {target[axis]:g}°/s，"
-                                     f"超出 [{low:g}, {high:g}]°/s", "减小 vyaw 或延长 duration",
-                                     limits=self._display_axes({k: list(v) for k, v in limits.items()}))
                 name = self.CANVAS_AXES[axis]
                 return _rejected("INVALID_ARG", f"{name}={target[axis]:g} 超出 [{low:g}, {high:g}]",
                                  limits=self._display_axes({k: list(v) for k, v in limits.items()}))
@@ -3115,27 +3003,13 @@ class LocoPlugin:
             if old and old["ending"] and old["ending"][0] == "error":
                 return _rejected("NOT_READY", "上一行走任务因异常正在减速，请等停稳后重试")
             now = time.monotonic()
-            command = dict(target)
-            turn = None
-            if turning:
-                if old is not None or any(self._velocity.values()):
-                    return _rejected("BUSY", "等当前动作停稳并完成后再执行相对转角")
-                heading = self.nodes.loco_odometry
-                if heading is None or now - heading.observed_at > LocoOdometry.MAX_AGE_S:
-                    return _rejected("NOT_READY", "原地转动需要新鲜的腿部里程计")
-                if abs(heading.rate_deg_s) > RelativeTurn.STILL_DEG_S:
-                    return _rejected("BUSY", "机身仍在转动，请等停稳")
-                turn = RelativeTurn(target["angular"], heading, limits["angular"], firmware["angular"], now)
-                command["angular"] = 0.0
-            budget = self.MAX_DURATION_S if turning else duration
             # A takeover may narrow or disable the direction used by the previous move.
             for axis in self.AXES:
                 low, high = limits[axis]
                 self._velocity[axis] = max(low, min(self._velocity[axis], high))
             self._stream_limits = firmware  # Normalize frames against the robot's full directional limits.
-            self._task = {"id": action_id, "target": command, "request": request,
-                          "duration": duration, "turn": turn,
-                          "deadline": now + budget, "ending": None}
+            self._task = {"id": action_id, "target": dict(target), "request": request,
+                          "duration": duration, "deadline": now + duration, "ending": None}
             if self._thread is None:
                 self._state_at = time.monotonic()    # the MOTION gate just read it
                 self._start_stream()
@@ -3147,11 +3021,7 @@ class LocoPlugin:
                       else {"reason": "superseded", "by": action_id})
             _notify_async(old["id"], "cancelled", result, "loco")
         reply = {"state": "accepted", "action_id": action_id, "target": request,
-                 "superseded": old["id"] if old else None}
-        if turning:
-            reply.update(angle_deg=target["angular"], timeout_s=budget)
-        else:
-            reply["duration"] = duration
+                 "superseded": old["id"] if old else None, "duration": duration}
         if target["lateral"]:
             reply["target_lateral_ratio"] = self._velocity_ratio(target["lateral"], firmware["lateral"])
         return reply
@@ -3251,15 +3121,6 @@ class LocoPlugin:
                             task["ending"] = ("error", {"code": "STATE_UNAVAILABLE",
                                                         "reason": f"{stale:.1f} 秒未读到 GetAction"})
                             task["target"] = dict.fromkeys(self.AXES, 0.0)
-                        elif task["turn"] is not None:
-                            turn = task["turn"]
-                            if now >= task["deadline"]:
-                                task["target"]["angular"] = 0.0
-                                task["ending"] = ("error", {"code": "TURN_TIMEOUT", "measured_angle_deg": turn.travel})
-                            else:
-                                demand, ending = turn.update(self.nodes.loco_odometry, now, not any(self._velocity.values()))
-                                task["target"]["angular"] = demand
-                                task["ending"] = ending
                         elif now >= task["deadline"]:
                             task["ending"] = ("completed", {"duration": task["duration"],
                                                             "target": task["request"]})
@@ -3328,8 +3189,6 @@ class LocoPlugin:
             status = {"state": "stopping" if task["ending"] else "walking", "action_id": task["id"],
                       "target": task["request"], "velocity": self._display_axes(self._velocity),
                       "remaining_s": max(0.0, round(task["deadline"] - time.monotonic(), 2))}
-            if task["turn"] is not None:
-                status.update(angle_deg=task["turn"].angle, measured_angle_deg=task["turn"].travel)
             return status
 
 
