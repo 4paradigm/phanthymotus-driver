@@ -28,7 +28,7 @@ class Inputs:
     def info(self): return {'state':'running', 'fresh':True}
     def snapshot(self, after, cancel, check):
         check()
-        return dict(jpeg=b'jpeg', depth_zlib=b'depth', captured_at=after+.7,
+        return dict(jpeg=b'jpeg', depth_zlib=zlib.compress(np.full((720,1280),400,dtype="<u2").tobytes()), captured_at=after+.7,
                     width=1280,height=720, objects=[dict(name='orange',position=[.1,.2],confidence=.8)],
                     objects_timestamp=after+.8,input_identity={},synchronization={},calibration={})
 
@@ -63,6 +63,23 @@ class ObserveTests(unittest.TestCase):
                     'observation_joints_deg':'-129.3,-47.8,134.6,-131.4,-122.5,144.0,52.1',
                     'planning': {'grasp_depth_offset_mm':25, 'handeye': {'robot_ip':'172.16.0.2','camera_serial':'left-camera'}}}}}},
             Manager(),None,None,inputs=Inputs(),callback=lambda *a:None)
+
+    def test_observe_uses_placement_mode_without_side(self):
+        p = self.dual_plugin()
+        p.enabled = True
+        schema = p.get_tools()[0]['inputSchema']
+        self.assertNotIn('container_side', schema['properties'])
+        self.assertEqual(schema['properties']['placement_mode']['enum'], ['table', 'cabinet'])
+        summary = dict(container_status='confirmed', container={}, pick_candidates=[])
+        with mock.patch.object(p, 'run_observation', return_value=('completed', {'objects': []})), \
+             mock.patch('franka.fr3.pick_place.container_observation.summarize', return_value=summary) as summarize:
+            for args in ({}, {'placement_mode': 'table'}):
+                self.assertEqual(p.dispatch('observe', dict(confirm_motion=True, **args))['result'], {'objects': []})
+            summarize.assert_not_called()
+            for mode in ('cabinet', 'container'):
+                result = p.dispatch('observe', dict(confirm_motion=True, placement_mode=mode))['result']
+                self.assertEqual(result['container_status'], 'confirmed')
+                self.assertEqual(summarize.call_args.args[-1], 'any')
 
     def test_arm_switch_selects_profile_and_invalidates_the_previous_photograph(self):
         p=self.dual_plugin();p.observation={'old':'right'}
@@ -108,3 +125,62 @@ class ObserveTests(unittest.TestCase):
 
 
 if __name__ == '__main__': unittest.main()
+
+class ObservationDepthSupportTests(unittest.TestCase):
+    def test_sparse_box_depth_retained_and_empty_gripper_dropped(self):
+        from franka.fr3.pick_place import depth_supported_objects
+        depth = np.zeros((100, 100), dtype=np.uint16)
+        depth[50, 48:53] = 420
+        depth[84, 89] = 420
+        box = dict(name='cabinet', position=[0, 0])
+        gripper = dict(name='box', position=[.8, .68])
+        self.assertEqual(depth_supported_objects([box, gripper], depth), [box])
+
+    def test_container_target_checks_only_latest_candidates(self):
+        from franka.fr3.pick_place import container_target_observed
+        observation = dict(result=dict(objects=[dict(position=[.40235, -.23649])]))
+        self.assertTrue(container_target_observed(observation, [.402, -.236]))
+        self.assertFalse(container_target_observed(observation, [.824, .682]))
+        self.assertFalse(container_target_observed(None, [.402, -.236]))
+
+    def test_container_summary_groups_labels_and_excludes_contents(self):
+        from franka.fr3.pick_place import container_observation as summary
+        items = [
+            dict(name='cabinet', position=[.6, -.3], bbox_area_px2=800),
+            dict(name='window', position=[.6, -.3], bbox_area_px2=800),
+            dict(name='poster', position=[-.1, -.6], bbox_area_px2=200),
+            dict(name='orange', position=[.55, -.2], bbox_area_px2=100),
+        ]
+        obs = dict(metadata=dict(width=100, height=100), depth_zlib=b'depth')
+        scene = dict(table_normal_base=[0, 0, 1], table_point_base_mm=[0, 0, 0])
+        geometry = dict(bbox=[60, 10, 30, 30],
+                        outer_boundary_base_mm=[[10,10,30],[50,10,30],[50,50,30],[10,50,30]])
+
+        def locate(_, position, *args, **kwargs):
+            return dict(base_xyz_mm=[30, 30, 20] if position[0] > 0 else [-20, 0, 20])
+
+        def measure(_, scene, handeye, position, **kwargs):
+            if position != [.6, -.3]:
+                raise ValueError('No open container')
+            return geometry
+
+        with mock.patch.object(summary, 'decode_depth'), mock.patch.object(summary, 'locate', side_effect=locate), \
+             mock.patch.object(summary, 'estimate', return_value=scene), \
+             mock.patch.object(summary, 'measure', side_effect=measure) as measured, \
+             mock.patch.object(summary, '_inside_opening_depth', return_value=True):
+            result = summary.summarize(obs, items, {}, 'right')
+        self.assertEqual(measured.call_count, 2)
+        self.assertEqual(result['container'], dict(items[0], opening_bbox_px=geometry['bbox']))
+        self.assertEqual(result['pick_candidates'], [items[2]])
+
+        second = dict(geometry, bbox=[70, 10, 20, 20])
+        with mock.patch.object(summary, 'decode_depth'), mock.patch.object(summary, 'locate', side_effect=locate), \
+             mock.patch.object(summary, 'estimate', return_value=scene), \
+             mock.patch.object(summary, 'measure', side_effect=[geometry, second]), \
+             mock.patch.object(summary, '_inside_opening_depth', return_value=True):
+            result = summary.summarize(obs, items, {}, 'right')
+        self.assertEqual(result['container_status'], 'ambiguous')
+        self.assertIsNone(result['container'])
+        self.assertEqual(result['pick_candidates'], [])
+        self.assertEqual([row['container']['opening_bbox_px'] for row in result['container_options']],
+                         [geometry['bbox'], second['bbox']])

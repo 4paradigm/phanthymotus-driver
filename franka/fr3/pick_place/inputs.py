@@ -26,7 +26,7 @@ def resolve_topics(args):
     return ordered
 
 
-def detection(value):
+def detection(value, *, keep_boxes=False):
     if not isinstance(value, dict):
         raise ValueError('Invalid VOP payload')
     stamp, latency = value.get('timestamp'), value.get('latency_ms', 0)
@@ -43,7 +43,17 @@ def detection(value):
                 any(type(x) not in (int, float) or not math.isfinite(x) or abs(x) > 1 for x in pos) or
                 type(confidence) not in (int, float) or not math.isfinite(confidence) or not 0 <= confidence <= 1):
             raise ValueError('Invalid VOP name, coordinates or confidence')
-        clean.append(dict(name=name, position=list(pos), confidence=confidence))
+        item = dict(name=name, position=list(pos), confidence=confidence)
+        box = obj.get('bbox')
+        if (isinstance(box, (list, tuple)) and len(box) == 4
+                and all(type(v) in (int, float) and math.isfinite(v) for v in box)
+                and 0 <= box[0] < box[2] and 0 <= box[1] < box[3]):
+            area = (box[2] - box[0]) * (box[3] - box[1])
+            if math.isfinite(area):
+                item['bbox_area_px2'] = area
+                if keep_boxes:
+                    item['bbox'] = list(box)
+        clean.append(item)
     return dict(timestamp=stamp, latency_ms=latency, objects=clean)
 
 
@@ -173,7 +183,7 @@ class ObservationInputs:
         try:
             if kind == 'objects':
                 if len(msg.data.encode()) > 256 * 1024: raise ValueError('VOP payload too large')
-                value = detection(json.loads(msg.data)); stamp = value['timestamp']
+                value = detection(json.loads(msg.data), keep_boxes=True); stamp = value['timestamp']
             else:
                 if len(msg.data) > 5 * 1024 * 1024: raise ValueError('Image payload too large')
                 expected = 'jpeg' if kind == 'rgb' else '16UC1; compressedDepth zlib'
@@ -224,13 +234,35 @@ class ObservationInputs:
             zs, depth = min(rows['depth'], key=lambda x: abs(x[0]-rs))
             if max(abs(rs-source_stamp), abs(zs-rs)) > .2 or time.time()-min(rs,zs,ds) > 1: continue
             aligned = align_depth(depth, calibration)
+            # Take two distinct adjacent frames from the same stationary window.
+            # Missing or unsynchronised support never becomes free-space evidence.
+            comparison = []
+            stamps = [zs]
+            for stamp, payload in sorted(rows['depth'], key=lambda row: abs(row[0]-zs)):
+                if (stamp <= max(after, steady_since) or abs(stamp-zs) > .15
+                        or any(abs(stamp-t) < .015 for t in stamps)):
+                    continue
+                try:
+                    other = align_depth(payload, calibration)
+                except (ValueError, RuntimeError, zlib.error):
+                    continue
+                comparison.append(zlib.compress(other.tobytes(), 1))
+                stamps.append(stamp)
+                if len(comparison) == 2:
+                    break
             check()
+            if self.binding() != calibration:
+                raise RuntimeError('Camera source or calibration changed during depth alignment')
             with self.lock:
                 if not self.source_ready or self.errors:
                     raise RuntimeError('Observation input source changed during depth alignment')
+            boxes = [dict(position=o['position'], bbox=o['bbox'], confidence=o['confidence'])
+                     for o in objects['objects'] if 'bbox' in o]
             return dict(jpeg=jpeg, depth_zlib=zlib.compress(aligned.tobytes(), 1),
+                        comparison_depth_zlib=comparison, object_boxes=boxes,
                         captured_at=rs, width=intr['width'], height=intr['height'],
-                        objects=objects['objects'], objects_timestamp=ds,
+                        objects=[{k: v for k, v in o.items() if k != 'bbox'} for o in objects['objects']],
+                        objects_timestamp=ds,
                         calibration=calibration, input_identity=dict(camera_serial=self.serial,
                             session_id=calibration['session_id'], topics=list(self.topics)),
                         synchronization=dict(rgb_depth_skew_ms=round(abs(rs-zs)*1000, 2),

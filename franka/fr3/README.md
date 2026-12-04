@@ -146,6 +146,16 @@ and `controller_configuration` are not offered, and the joint cards take a
 robot IP as described above. The left/right IPs in `config.yaml` are not used
 as a fallback, because they describe one installation.
 
+## Visual pick-and-place into a container
+
+Use `placement_mode: cabinet` with `observe` to find an opening and obtain
+pick candidates, then with `grab_to` to place into that opening. Use source
+and destination coordinates from the same observation. The driver estimates
+rim and contents heights from RGB-D and checks that the object can pass
+through the opening before releasing above it. Wait for each transfer result
+and observe again for the next pick. The default `table` mode and `grab_by`
+remain available for tabletop moves.
+
 ## Joint control
 
 | Action | Parameters |

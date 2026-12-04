@@ -90,7 +90,13 @@ class Gripper {
     return result;
   }
   bool move(double width, double) const { return motion("MOVE", width); }
-  bool grasp(double width, double, double, double, double) const { return motion("GRASP", width); }
+  bool grasp(double width, double, double force, double, double) const {
+    if (const char* expected = std::getenv("FR3_GRIPPER_EXPECT_FORCE")) {
+      if (std::abs(force - std::atof(expected)) > 1e-9)
+        throw std::runtime_error("Force was not forwarded unchanged");
+    }
+    return motion("GRASP", width);
+  }
   bool homing() const { return motion("HOME", .0801068); }
   bool stop() const {
     log("STOP");
@@ -147,6 +153,14 @@ class NativeGripperTest(NativeProcessCase):
         self.assertEqual(item[0].wait(timeout=3), 0)
         self.assertEqual(self.calls(item), [])
 
+    def test_low_force_reaches_sdk_unchanged(self):
+        for force in (10, 20, 30, 70):
+            with self.subTest(force=force):
+                item, result = self.run_motion(
+                    f"GRASP test .02 .03 {force} .005 .005 30",
+                    FR3_GRIPPER_EXPECT_FORCE=str(force))
+                self.assertEqual(result['status'], 'succeeded', result)
+
     def test_homing_accepts_negative_measured_opening(self):
         item = self.start(FR3_GRIPPER_CLOSED="1")
         self.assertLess(self.ready(item)["width"], 0)
@@ -197,7 +211,7 @@ class NativeGripperTest(NativeProcessCase):
         invalid = ["MOVE {id} .02 .05 30", "MOVE {id} 0 .03 30", "MOVE {id} .101 .03 30",
                    "MOVE {id} .02 -.01 30", "MOVE {id} .02 .081 30", "MOVE {id} nan .03 30",
                    "MOVE {id} .02 inf 30", "MOVE {id} .02 .03 0", "MOVE {id} .02 .03 121",
-                   "MOVE {id} .02 .03 30 trailing", "GRASP {id} .02 .03 29 .005 .005 30",
+                   "MOVE {id} .02 .03 30 trailing", "GRASP {id} .02 .03 9 .005 .005 30",
                    "GRASP {id} .02 .03 71 .005 .005 30", "GRASP {id} .02 .03 30 -.001 .005 30",
                    "GRASP {id} .02 .03 30 .005 .081 30", "HOME {id} 0", "HOME {id} nan"]
         for index, command in enumerate(invalid):

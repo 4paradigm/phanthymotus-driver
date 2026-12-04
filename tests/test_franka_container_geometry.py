@@ -1,0 +1,159 @@
+"""Container measurement without camera hardware or motion."""
+import sys
+from pathlib import Path
+import unittest
+import cv2
+import numpy as np
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path[:0]=[str(ROOT),str(ROOT/'franka/fr3')]
+from franka.fr3.pick_place.container_geometry import measure
+
+
+class ContainerGeometryTests(unittest.TestCase):
+    def fixture(self, height=45.):
+        h,w=240,320
+        image=np.full((h,w,3),210,np.uint8)
+        image[50:190,80:240]=[65,105,155]
+        depth=np.full((h,w),1000,np.uint16)
+        depth[50:190,80:240]=int(1000-height)
+        depth[60:180,90:230]=995
+        pose=np.diag([1.,-1.,-1.,1.]);pose[2,3]=1.
+        obs=dict(jpeg=cv2.imencode('.jpg',image)[1].tobytes(),result={'observation_id':'test'},
+                 metadata=dict(O_T_EE=pose.flatten(order='F').tolist(),
+                    calibration={'rgb_intrinsics':dict(fx=300.,fy=300.,ppx=160.,ppy=120.,coeffs=[0]*5)}))
+        scene=dict(table_normal_base=[0,0,1],table_point_base_mm=[0,0,0])
+        return obs,scene,{'EE_T_camera':np.eye(4).tolist()},depth
+
+    def estimate(self, height=45., change=None):
+        obs,scene,handeye,depth=self.fixture(height)
+        if change: change(depth)
+        return measure(obs,scene,handeye,[0,0],depth=depth)
+
+    def test_new_container_height_is_measured_not_saved(self):
+        for height in (25.,45.,95.):
+            result=self.estimate(height)
+            self.assertAlmostEqual(result['measured_rim_height_mm'],height,places=4)
+            self.assertGreater(result['opening_clearance_mm'],100)
+            self.assertEqual(result['observation_id'],'test')
+
+    def test_missing_center_depth_does_not_prevent_rim_fit(self):
+        result=self.estimate(change=lambda d:d.__setitem__((slice(110,130),slice(150,170)),0))
+        self.assertAlmostEqual(result['measured_rim_height_mm'],45.)
+
+    def test_more_low_sidewall_points_do_not_hide_the_higher_lip(self):
+        def change(d):
+            yy,xx=np.mgrid[:d.shape[0],:d.shape[1]]
+            d[(d==955)&((xx+yy)%3!=0)]=985
+        self.assertAlmostEqual(self.estimate(change=change)['measured_rim_height_mm'],45.)
+
+    def test_distributed_missing_depth_and_far_outliers_are_rejected_as_samples(self):
+        def change(d):
+            rng=np.random.default_rng(55)
+            d[rng.random(d.shape)<.3]=0
+            d[rng.random(d.shape)<.05]=4000
+        self.assertAlmostEqual(self.estimate(change=change)['measured_rim_height_mm'],45.)
+
+    def test_single_observed_edge_cannot_certify_opening(self):
+        def change(d):
+            d[60:190,80:240]=0
+        with self.assertRaisesRegex(ValueError,'two separated supported edges'):
+            self.estimate(change=change)
+
+    def test_bottom_depth_cannot_be_used_as_rim(self):
+        with self.assertRaisesRegex(ValueError,'no raised rim'):
+            self.estimate(height=5.)
+
+    def test_missing_depth_does_not_fall_back_to_previous_height(self):
+        self.estimate(95.)
+        with self.assertRaisesRegex(ValueError,'insufficient valid rim depth'):
+            self.estimate(change=lambda d:d.fill(0))
+
+    def test_target_outside_container_does_not_select_whole_image(self):
+        obs,scene,handeye,depth=self.fixture()
+        with self.assertRaisesRegex(ValueError,'clipped'):
+            measure(obs,scene,handeye,[-.9,-.9],depth=depth)
+
+    def test_tilted_rim_uses_upper_height_across_outline(self):
+        obs,scene,handeye,depth=self.fixture()
+        yy,xx=np.mgrid[:240,:320]
+        region=(depth==955)
+        depth[region]=np.rint(955+(xx[region]-160)*.06).astype(np.uint16)
+        result=measure(obs,scene,handeye,[0,0],depth=depth)
+        self.assertGreater(result['measured_rim_height_mm'],48.)
+        self.assertLess(result['plane_residual_p95_mm'],2.)
+
+    def test_one_missing_side_uses_measured_parallel_table_height(self):
+        result=self.estimate(change=lambda d:d.__setitem__((slice(50,64),slice(80,240)),0))
+        self.assertEqual(result['method'],'rgb_outline_partial_rim_parallel_table')
+        self.assertAlmostEqual(result['measured_rim_height_mm'],45.,places=4)
+        np.testing.assert_allclose(result['rim_plane_normal_base'],[0,0,1])
+        self.assertGreaterEqual(len(result['partial_rim']['supported_edges']),2)
+
+    def test_missing_wall_blocks_sideways_housing_but_permits_rotated_grasp(self):
+        from franka.fr3.pick_place.grasp_obstacles import add_container_walls, Guard
+        geometry = self.estimate(change=lambda d: d.__setitem__((slice(50,64), slice(80,240)), 0))
+        field = dict(axes=np.eye(3).tolist(), origin=[0,0,0], centres=[], half=[],
+                     kinds=[], margin=.008, diagnostics={})
+        add_container_walls(field, geometry)
+        wall_y = np.max(np.asarray(geometry['outer_boundary_base_mm'])[:, 1]) / 1000
+        housing = dict(kind='housing', center=[0,0,0], axes=np.eye(3).tolist(),
+                       half=[.032,.102,.046])
+        ee = np.eye(4)
+        ee[:3,3] = [0, wall_y+.075, .065]
+        guard = Guard(field, [housing])
+        with self.assertRaisesRegex(ValueError, 'container_wall'):
+            guard.check(ee, 'descend')
+        ee[:3,:3] = [[0,-1,0],[1,0,0],[0,0,1]]
+        self.assertGreater(guard.check(ee, 'descend'), 0)
+        ee[:3,3] = [0,0,.065]
+        self.assertGreater(guard.check(ee, 'descend'), 0)
+        ee[:3,3] = [0,wall_y,.15]
+        self.assertGreater(guard.check(ee, 'lift'), 0)
+
+    def test_two_opposite_edges_are_enough_without_four_side_depth(self):
+        def change(d):
+            d[50:190,80:96]=0;d[50:190,224:240]=0
+        result=self.estimate(change=change)
+        self.assertEqual(result['method'],'rgb_outline_partial_rim_parallel_table')
+        self.assertEqual(set(result['partial_rim']['supported_edges']),{'top','bottom'})
+        self.assertAlmostEqual(result['measured_rim_height_mm'],45.,places=4)
+
+    def test_two_adjacent_long_edges_are_enough_for_flat_box(self):
+        def change(d):
+            d[176:190,80:240]=0;d[50:190,224:240]=0
+        result=self.estimate(change=change)
+        self.assertEqual(result['method'],'rgb_outline_partial_rim_parallel_table')
+        self.assertEqual(set(result['partial_rim']['supported_edges']),{'top','left'})
+        self.assertAlmostEqual(result['measured_rim_height_mm'],45.,places=4)
+
+    def test_corner_patches_do_not_masquerade_as_separated_edges(self):
+        obs,scene,eye,depth=self.fixture()
+        depth[50:190,80:240]=0
+        depth[50:68,80:98]=955;depth[50:68,222:240]=955
+        with self.assertRaisesRegex(ValueError,'CONTAINER_GEOMETRY'):
+            measure(obs,scene,eye,[0,0],depth=depth)
+
+    def test_partial_depth_does_not_replace_height_with_fixed_default(self):
+        for height in (25.,65.,95.):
+            result=self.estimate(height,change=lambda d:d.__setitem__((slice(50,64),slice(80,240)),0))
+            self.assertAlmostEqual(result['measured_rim_height_mm'],height,places=4)
+
+    def test_partial_edges_with_inconsistent_heights_are_rejected(self):
+        def change(d):
+            d[50:190,80:96]=0;d[50:190,224:240]=0
+            d[50:60,96:224]=950;d[180:190,96:224]=960
+        with self.assertRaisesRegex(ValueError,'heights disagree'):
+            self.estimate(change=change)
+
+    def test_four_side_depth_keeps_tilted_plane_model(self):
+        obs,scene,eye,depth=self.fixture()
+        yy,xx=np.mgrid[:240,:320];region=depth==955
+        depth[region]=np.rint(955+(xx[region]-160)*.06).astype(np.uint16)
+        result=measure(obs,scene,eye,[0,0],depth=depth)
+        self.assertEqual(result['method'],'rgb_connected_outline_depth_plane')
+        self.assertIsNone(result['partial_rim'])
+        self.assertGreater(result['measured_rim_height_mm'],48.)
+
+
+if __name__=='__main__': unittest.main()

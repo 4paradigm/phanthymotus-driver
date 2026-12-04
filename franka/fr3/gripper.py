@@ -47,12 +47,12 @@ class GripperPlugin(JointControlPlugin):
         cfg = FrankaPlugin._validate(cfg)
         cfg["speed_mm_s"] = JointControlPlugin._number(
             cfg.get("speed_mm_s", 20), "speed_mm_s", 0.1, 100)
-        cfg["force_n"] = JointControlPlugin._number(cfg.get("force_n", 30), "force_n", 30, 70)
+        cfg["force_n"] = JointControlPlugin._number(cfg.get("force_n", 30), "force_n", 10, 70)
         return cfg
 
     def _grasp_options(self, args):
         width = self._number(args.get("width_mm"), "width_mm", 0, 80)
-        force = self._number(args.get("force_n"), "force_n", 30, 70)
+        force = self._number(args.get("force_n"), "force_n", 10, 70)
         low = self._number(args.get("min_width_mm", max(0, width - 5)), "min_width_mm", 0, 80)
         high = self._number(args.get("max_width_mm", min(80, width + 5)), "max_width_mm", 0, 80)
         if not low <= width <= high or low >= high:
@@ -69,7 +69,7 @@ class GripperPlugin(JointControlPlugin):
                            "minimum": 0.1, "maximum": 100,
                            "description": "Required rate of change of the total opening for this action."},
             "force_n": {"type": "number", "title": "Grasp force (N)",
-                        "minimum": 30, "maximum": 70,
+                        "minimum": 10, "maximum": 70,
                         "description": "Required commanded grasp force; no default."},
             "min_width_mm": {"type": "number", "title": "Minimum opening (mm, optional)",
                              "minimum": 0, "maximum": 80,
