@@ -87,6 +87,7 @@ class PcmPlayback:
         self.sequence = 0
         self.error = None
         self.bytes_written = 0
+        self.audio_bytes_written = self.underrun_periods = 0
         self.route_lock = threading.Lock()
         self.restore_route = False
         self.previous_route = None
@@ -155,7 +156,7 @@ class PcmPlayback:
                 # ADB stdin is a socket and cannot be fopen'd through /proc/fd.
                 # Relay it into a FIFO; keep a PID only for our own tinyplay.
                 script = ('rm -f '+self.PATH+'; mkfifo '+self.PATH+
-                          '; tinyplay '+self.PATH+' -D 0 -d 0 -p 320 -n 4 & p=$!; echo $p > '+self.PID+
+                          '; tinyplay '+self.PATH+' -D 0 -d 0 -p 640 -n 4 & p=$!; echo $p > '+self.PID+
                           '; cat > '+self.PATH+'; wait $p; r=$?; rm -f '+self.PATH+'; exit $r')
                 try:
                     self._acquire_route()
@@ -167,12 +168,15 @@ class PcmPlayback:
                 os.set_blocking(self.process.stdin.fileno(), False)
                 self.session, self.sequence, self.last = session, 0, time.monotonic()
                 self.error, self.bytes_written = None, 0
+                self.audio_bytes_written = self.underrun_periods = 0
                 self.event = threading.Event()
                 self.thread = threading.Thread(target=self._run, daemon=True)
                 self.thread.start()
                 return {'state': 'ready', 'session': session}
             if action == 'status':
                 return {'session': self.session, 'error': self.error, 'bytes_written': self.bytes_written,
+                        'audio_bytes_written':self.audio_bytes_written,'underrun_periods':self.underrun_periods,
+                        'queued_chunks':self.buffer.qsize(),
                         'alive': bool(self.process and self.process.poll() is None),
                         'playback_route':self._route() if self.session else None}
             if action == 'stop' and self.session is None and isinstance(args.get('session'), str) and re.fullmatch('[a-f0-9]{32}', args['session']):
@@ -227,13 +231,30 @@ class PcmPlayback:
             # latency never accumulates in the audio cadence.
             pending = bytearray()
             deadline = time.monotonic()
+            buffering, buffer_started, had_audio = True, None, False
             while not self.event.is_set():
                 if time.monotonic()-self.last > 2:
                     raise TimeoutError('speaker_input_lease_expired')
-                if not pending:
+                # AudioChunk size need not be a multiple of 20ms. Concatenate
+                # across boundaries before padding, otherwise 2048-byte input
+                # inserts 16ms silence every 64ms and breaks speech rhythm.
+                while len(pending) < (3200 if buffering else 640):
                     try: pending.extend(self.buffer.get_nowait())
-                    except queue.Empty: pass
-                raw = bytes(pending[:640]); del pending[:640]
+                    except queue.Empty: break
+                if pending and buffer_started is None:buffer_started=time.monotonic()
+                # Absorb one network chunk of jitter before starting/resuming,
+                # with a bounded 100ms wait for a short final phrase.
+                if buffering and (len(pending)>=3200 or (buffer_started is not None and time.monotonic()-buffer_started>=.1)):
+                    buffering=False
+                if buffering:
+                    raw=b''
+                else:
+                    raw = bytes(pending[:640]); del pending[:640]
+                    self.audio_bytes_written += len(raw)
+                    if raw:had_audio=True
+                    if len(raw)<640:
+                        if had_audio:self.underrun_periods += 1
+                        buffering,buffer_started=True,None
                 raw = raw.ljust(640,b'\0')
                 stereo = bytearray(len(raw)*2)
                 stereo[0::4] = stereo[2::4] = raw[0::2]

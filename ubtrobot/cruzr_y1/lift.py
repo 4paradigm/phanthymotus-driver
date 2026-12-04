@@ -34,11 +34,11 @@ class LiftPlugin:
             'home':([], '回到配置的关节参考位置，不执行硬件归零标定。'),
             'stop':([], '停止本卡升降并核对保持反馈。')},
             {'position_m':{'type':'number',**({'minimum':self.low,'maximum':self.high} if self.low is not None else {}),
-                           'description':f'[{self.low}, {self.high}] m；prismatic_joint 原厂绝对关节零点。'}})
+                           'description':f'[{self.low}, {self.high}] m；prismatic_joint 原厂绝对关节零点。设置0以下请让双臂抬起。'}})
         schema.update({'x-resource':'waist','x-is-dangerous':True,
                        'x-completion':{'actions':['set_position','home'],'timeout':60},
                        'x-hooks':{'on_interrupt_motion':{'action':'stop'},'on_interrupt_all':{'action':'stop'}}})
-        return tool('lifting','actuator','Y1升降关节绝对位置控制；接口与Panther lifting一致。',schema)
+        return tool('lifting','actuator','Y1升降关节绝对位置控制；接口与Panther lifting一致。设置0以下请让双臂抬起。',schema)
 
     def start(self):
         return {'state': 'ready'}

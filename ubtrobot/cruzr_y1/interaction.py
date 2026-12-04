@@ -39,6 +39,7 @@ class SpeakerPlugin:
     def __init__(self, namespace, ros2):
         self.namespace, self.ros2 = namespace, ros2
         self.lock = threading.RLock()
+        self.input_lock = threading.Lock()
         self.node = self.sub = self.thread = self.session = None
         self.topic = None
         self.event = threading.Event()
@@ -59,8 +60,9 @@ class SpeakerPlugin:
         return {'state': 'idle'}
 
     def _chunk(self, message, session):
-        if not self.lock.acquire(blocking=False): return
-        try:
+        # Status RPCs/lifecycle calls can hold self.lock for seconds. They must
+        # never silently discard live PCM callbacks while waiting on the host.
+        with self.input_lock:
             if self.session != session or self.event.is_set(): return
             raw = bytes(message.data)
             if raw == EOF: return  # Core/TTS terminator is not audible PCM
@@ -74,8 +76,6 @@ class SpeakerPlugin:
             except queue.Full:
                 self.error = 'speaker_input_exceeds_three_second_buffer'
                 self.event.set()
-        finally:
-            self.lock.release()
 
     def _run(self, session, event):
         sequence, deadline = 0, time.monotonic()

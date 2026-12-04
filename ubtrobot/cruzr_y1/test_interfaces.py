@@ -63,6 +63,8 @@ class PublicInterfaces(unittest.TestCase):
         actions=definition['inputSchema']['x-action-params']
         self.assertEqual(['position_m'],actions['set_position']['params'])
         self.assertEqual([],actions['home']['params'])
+        self.assertIn('设置0以下请让双臂抬起',definition['description'])
+        self.assertIn('设置0以下请让双臂抬起',definition['inputSchema']['properties']['position_m']['description'])
         self.assertEqual('error',card.dispatch('set_position',{'position_m':.42})['state'])
         worker.call.assert_not_called()
         with patch('lift.threading.Thread') as thread:
@@ -125,19 +127,16 @@ class PublicInterfaces(unittest.TestCase):
         self.assertEqual(1,out['transport']['raw_queue_length'])
         self.assertLess(out['transport']['receive_age_s'],.1)
 
-    def test_industrial_presets_are_separate_from_arm_gestures_and_share_gate(self):
-        from cards import IndustrialActionPlugin
-        worker=Mock();gate=MotionGate()
-        arm=FactoryMotionPlugin({},worker,gate)
-        industrial=IndustrialActionPlugin({},worker,gate)
-        definition=industrial.get_tool()
-        self.assertEqual('industrial_action',definition['name'])
-        self.assertNotIn('gesture',definition['inputSchema']['properties'])
-        self.assertEqual(['navigation_ready','short_side_ready','long_side_ready'],definition['inputSchema']['properties']['preset']['enum'])
-        self.assertFalse(set(arm.GESTURES.values()) & set(industrial.GESTURES.values()))
-        self.assertEqual('avatar/clamp_avatar_ready_short_side',industrial._instruction({'preset':'short_side_ready'})['actionId'])
-        self.assertEqual('error',industrial.dispatch('execute',{'preset':'greetings'})['state'])
-        with patch('cards.threading.Thread'):
-            self.assertEqual('running',industrial.dispatch('execute',{'preset':'navigation_ready'})['state'])
-            self.assertEqual('error',arm.dispatch('execute',{'gesture':'greetings'})['state'])
+    def test_arm_presets_include_preparation_without_separate_card_or_list(self):
+        worker=Mock();arm=FactoryMotionPlugin({},worker,MotionGate())
+        definition=arm.get_tool()
+        self.assertNotIn('list',definition['inputSchema']['properties']['action']['enum'])
+        self.assertEqual('error',arm.dispatch('list',{})['state'])
+        labels={item['const']:item['title'] for item in definition['inputSchema']['properties']['gesture']['oneOf']}
+        self.assertEqual('双臂平举',labels['home'])
+        self.assertIn('short_side_ready',labels)
+        self.assertIn('long_side_ready',labels)
+        self.assertEqual('avatar/clamp_avatar_ready_short_side',arm._instruction({'gesture':'short_side_ready'})['actionId'])
+        self.assertEqual('avatar/clamp_avatar_ready_long_side',arm._instruction({'gesture':'long_side_ready'})['actionId'])
+        self.assertNotEqual(arm._instruction({'gesture':'short_side_ready'}),arm._instruction({'gesture':'long_side_ready'}))
         worker.call.assert_not_called()

@@ -12,6 +12,37 @@ spec.loader.exec_module(worker)
 
 
 class InteractionTests(unittest.TestCase):
+    def test_status_lock_cannot_drop_incoming_pcm(self):
+        import threading
+        from types import SimpleNamespace
+        from interaction import SpeakerPlugin
+        card=SpeakerPlugin('test',None);card.session='current'
+        held,release=threading.Event(),threading.Event()
+        def status():
+            with card.lock:held.set();release.wait(2)
+        thread=threading.Thread(target=status);thread.start()
+        try:
+            self.assertTrue(held.wait(1))
+            card._chunk(SimpleNamespace(data=b'00'*1024,format='audio/pcm-16k'),'current')
+            self.assertEqual(b'00'*1024,card.buffer.get_nowait())
+        finally:release.set();thread.join(2)
+
+    def test_arbitrary_chunk_boundaries_do_not_insert_silence_into_speech(self):
+        import struct,time
+        playback=worker.PcmPlayback();playback.last=time.monotonic()
+        playback._remote_stop=Mock();playback._restore_route=Mock()
+        # 10 periods divided into TTS-style 2048-byte chunks and a tail.
+        raw=struct.pack('<3200h',*[(i%2000)-1000 for i in range(3200)])
+        for offset in range(0,len(raw),2048):playback.buffer.put(raw[offset:offset+2048])
+        blocks=[]
+        def write(data):
+            blocks.append(bytes(data))
+            if len(blocks)==11:playback.event.set()
+            return True
+        playback._write=write;playback._run()
+        expected=b''.join(raw[i:i+2]*2 for i in range(0,len(raw),2))
+        self.assertEqual(expected,b''.join(blocks[1:]))
+
     def test_removed_screen_and_wav_actions_are_not_exposed(self):
         with patch.object(worker, 'adb') as adb:
             for method in ('screen.capture', 'screen.brightness', 'speaker.play_wav', 'shell', 'robot.model', 'android.info'):

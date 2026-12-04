@@ -14,7 +14,7 @@
 
 框架“开启智能控制”才对选中卡片 dispatch start；关闭调用 stop。运行时进程启动调用 Python start() 只注册，不自动采集或运动。ready/running 是生命周期确认，info 另报 loading/stale/error。
 
-此版本工具接口有变化：旧 `arm` 换 `arm_gesture`，工业作业准备使用 `industrial_action`，旧 `lift` 换 `lifting`，旧 `chassis_state` 删除并合并 `loco_state`。旧 `loco/nav/localization/camera_head/camera_depth` 节点也需换成当前卡片。刷新工具列表、删除过期节点并重新绑定。Jetson 源码热更新不替代镜像发布，重建旧镜像会丢失热更新。
+此版本工具接口有变化：旧 `arm` 换 `arm_gesture`，工业作业准备已合并到 `arm_gesture`（移除 `industrial_action` 卡），旧 `lift` 换 `lifting`，旧 `chassis_state` 删除并合并 `loco_state`。旧 `loco/nav/localization/camera_head/camera_depth` 节点也需换成当前卡片。刷新工具列表、删除过期节点并重新绑定。Jetson 源码热更新不替代镜像发布，重建旧镜像会丢失热更新。
 
 ## 卡片与参数
 
@@ -33,11 +33,11 @@
 
 ### arm_gesture
 
-`execute(gesture)`从中文下拉列表选择：挥手问候、双臂下垂、准备姿态、双臂参考姿态。动作ID隐藏在驱动内部，来源于本机原厂avatar动作文件，使用已注册Motion工作流及其规划器/反馈，不让用户填写ID或JSON。板端avatar目录另有155个顶层XML，包含搬箱、夹持、标定、控制器启停等任务，并非155个可直接作为通用手臂手势的动作；目前下拉仅筛选这4项，不代表完整厂商动作目录，也没有逐项实机执行验收。start不执行动作，cancel/stop仅取消本卡任务，action_status核对终态。
+`execute(gesture)`从中文下拉列表选择7项：挥手问候、双臂下垂、双臂准备姿态、双臂平举、搬运导航准备、短边夹持准备、长边夹持准备。动作ID隐藏，继续使用本机原厂Motion工作流及其规划器/反馈。`home`值保留兼容，显示名改为“双臂平举”，底层仍为avatar_home（左右各7关节零角目标，10秒，非标定）；没有修改运动实现。移除list接口；动作直接在下拉选择。
 
-`industrial_action.execute(preset)` 单独提供工业作业准备：navigation_ready（搬运导航准备）、short_side_ready（短边夹持准备）、long_side_ready（长边夹持准备）。使用同一原厂Motion工作流、ACP终态和跨卡资源门禁，但有独立start/stop/cancel，不与arm_gesture混为一张卡。它们包含工业夹持/作业语义，可能联动双臂与机械夹持机构；不是完整取箱/搬运流程。本轮只核对板端XML与无额外参数，不执行工业动作，也不将标定、伺服启停、依赖箱体位置等任务全部开放。
+原industrial_action与arm_gesture没有不同的控制后端，因此删除独立卡并把3个准备动作合并；旧画布industrial_action需换成arm_gesture。短/长边XML均先移动双臂，再调用各自MetaClamp，但目标角不同（左臂第1关节-0.6458/-0.3778 rad，第4关节-1.853/-1.572 rad），不是两个名字指向同一动作。
 
-此卡不是任意关节角度控制。`arm_control`尚未实现：现场JointControl仅列出升降，原厂MetaMove/ArmTask/SDK的任意目标角度、取消和反馈链仍未完成验证；不把预置动作冒充关节控制。机械夹爪无需控制，灯控不作为当前目标。
+已整理[155项原厂预设目录](PRESET_CATALOG.md)，包括固定姿态、抓取/释放、搬箱放箱、拆垛、视觉/末端及标定控制器任务。目录不等于155个通用手势，未自动全部开放。除已合并3项外，待用户选定后再核对参数与现场前提；本轮没有执行手臂/工业/升降动作。
 
 ### lifting — 与 Panther 参数一致
 
@@ -106,8 +106,8 @@ systemctl --user status cruzr-y1-android.service
 
 音频桥仅绑定127.0.0.1:18750，安装器生成32字节随机token，主机用户私有文件0600、systemd LoadCredential；driver复制件在数据卷cruzr_y1/audio.token（0600）。升级保留token，不进镜像或日志。HTTP要求Bearer、JSON-RPC2.0请求/响应ID和固定method/params白名单；不隔离同一用户或root。RPC及后台线程status错误仅返回固定错误码，不包含ADB命令、stdout/stderr或任意异常文本。本机诊断日志转义并限制200字符，HTTP处理路径脱敏令牌，subprocess只记退出码/超时等结构信息。
 
-- speaker接标准AudioChunk单声道S16LE/16kHz（audio/pcm-16k）。参考Kuavo/Panther：回调仅入有界队列、独立线程、非阻塞写及短写处理、session/sequence、2秒租约。发送端预留约100ms，Android writer连续20ms供数，空闲补数字静音，tinyplay四个20ms period，避免100ms网络节奏让短ALSA缓冲欠载。不缩放/削波原始PCM，单声道复制为rk809双声道；Core结束标记不播放。
-- OFF时按需开启SPK并在stop/租约到期恢复；继承SPK或有线HP通路时保留，不覆盖其他端修改。info核对host进程和路由，不凭发送帧数宣称声学正常。
+- speaker接标准AudioChunk单声道S16LE/16kHz（audio/pcm-16k）。参考Kuavo/Panther：回调仅入有界队列、独立线程、非阻塞写及短写处理、session/sequence、2秒租约。发送端预留约100ms，Android writer连续20ms供数，跨AudioChunk拼接样本，启动/恢复预缓冲最多100ms，空闲补数字静音，tinyplay四个40ms period，避免100ms网络节奏让短ALSA缓冲欠载。不缩放/削波原始PCM，单声道复制为rk809双声道；Core结束标记不播放。
+- start按配置选择已验证输出路由并记住原值，stop/租约到期仅在仍由本卡保持时恢复；不覆盖其他端后续修改。info核对host进程和路由，不凭发送帧数宣称声学正常。
 - mic start后采集100ms/3200字节PCM，stop恢复本卡修改的通路。队列仅保留最近1秒，旧帧丢弃计数。时间是Jetson读取完成时间，FIFO尾部WAV头不作为音频，不落盘录音。实际双声道取平均。
 - 麦克风帧有效期使用Jetson单调时钟；积压过期帧丢弃后继续取新帧，不因单次mic_frame_stale退出整个卡片。无有效帧返回loading，真实采集错误仍上报。
 - **mic实际拾音未通**：操作员确认说话时Main Mic/Hands Free Mic仍只有底噪，48kHz对照也无明显响应；无USB麦克风，导航/运控板无录音声卡。原厂语音尚未验证，需进一步确认接线/可用通路。info提供peak/RMS/DC/AC RMS、near_silence，仅诊断幅度，不伪造人声或放大噪声。
@@ -125,3 +125,5 @@ Dockerfile多阶段编译本地audio_msgs（约1MB，未实测）；运行镜像
 音频PID清理使用 `adb shell -T sh -s`，通过stdin传入脚本，避免`adb shell`拼接远端命令与`sh -c`引号的双重解析。仅当PID为数字且/proc/<pid>/cmdline含本驱动流路径时发送终止信号，不终止无关进程。
 
 共享运行时修改理由：`common/vendor_runtime.py`仅新增keyword-only的`listen_host`参数（默认空字符串，保留所有既有调用的通配监听），Y1显式传127.0.0.1实现MCP仅本机访问。复用原有注册/生命周期/HTTP实现，避免复制整个运行时；其他驱动未改调用，默认行为不变。该参数不新增依赖、构建层或运行产物；已有兼容测试覆盖显式回环与旧默认路径。
+
+扬声器PCM回调使用独立短锁，不与状态HTTP查询争锁丢帧；任意偶数字节块先拼成连续PCM再切20ms，避免2048字节块尾补静音造成周期停顿。host status增加audio_bytes_written、underrun_periods（供数不足后补零的period数，并非硬件XRUN计数）、queued_chunks，供现场核对。保持16kHz/S16LE，不做增益或重采样。

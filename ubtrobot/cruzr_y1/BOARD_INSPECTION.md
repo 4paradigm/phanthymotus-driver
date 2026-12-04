@@ -334,3 +334,13 @@ mic日志多次mic_frame_stale导致后台退出，现用monotonic接收时间�
 现场worker返回系统/底盘/升降estop=false，双臂estop=null，unknown_sources左右臂，总estop=null、fault=null、available=false。167项全量离线回归通过，覆盖关节触发、stale关节不能当false、其他源仍可报告触发、全部反馈异常返回未知。DDS检查、compileall、diff检查通过。Jetson native_backend热更新并重启，备份~/cruzr-y1-backups/20261205-estop/，未执行运动或操作硬件急停，未构建镜像。
 
 第一条逐动作confirm按用户此前核对参考驱动后的接口决定不变，不声称Canvas start/loopback等于逐动作人工确认。共享listen_host的理由与兼容测试前文已明确；本轮没有共享运行时/基础设施或依赖修改。
+
+## 2026-12-05 手臂预设精简、动作目录与speaker连续PCM
+
+按用户要求home显示改“双臂平举”，动作仍avatar_home，XML左右各7关节零角、10秒，非标定；移除arm_gesture list接口（调用明确拒绝，不落入基类skills.list）。lifting仅工具/position_m description增加“设置0以下请让双臂抬起”，未改运动逻辑/限位。
+
+重新只读运控板manipulation_robot_app容器avatar目录155份XML。industrial_action与arm_gesture使用同一Motion后端，没有不同实现，合并navigation_ready/short_side_ready/long_side_ready到gesture，删除工业卡类/注册/manifest/config。短长边不是同一目标：左第1关节-0.6458/-0.3778、第4关节-1.853/-1.572 rad，均还有不同具名MetaClamp；未执行动作。新增PRESET_CATALOG.md列全155项与XML节点类型，区分固定姿态、夹箱放箱、拆垛、抓取货架、末端视觉及标定/控制器任务。avatar_up/down是升降0.8/0.05目标，不作为抬臂预设开放；其余由用户选择后再核对所需参数/前提。
+
+speaker发现两个可复现缺陷：_chunk争用生命周期/远端info锁，抢锁失败静默丢PCM；host每个不整20ms块（例如2048字节）尾部单独补零，64ms输入会增加16ms空白。改独立短输入锁、跨块拼连续PCM再切20ms；启动/恢复最多100ms预缓冲，硬件改四个40ms period吸收调度抖动，不放大/重采样，保留源PCM。status新增真实音频字节、供数不足period计数（不是硬件XRUN计数）和队列深度。新增被info锁占用仍完整入队、2048字节输入跨块逐样本一致的回归。169项全量离线回归、DDS检查、compileall/diff检查通过。
+
+现场SSH在读取目录后断线，10.100.129.96重连/文件传输超时，本轮新代码未完成传输或部署，未开始用户同意的试听，不宣称已改善现场音质。正在等待用户确认Jetson网络/IP；无手臂/升降/工业运动测试。源码修复可先提交，现场部署/试听待网络恢复。

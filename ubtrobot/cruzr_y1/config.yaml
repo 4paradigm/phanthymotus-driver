@@ -23,8 +23,6 @@ plugins:
     hz: 1
   arm_gesture:
     enabled: true
-  industrial_action:
-    enabled: true
   joints:
     enabled: true
     hz: 10

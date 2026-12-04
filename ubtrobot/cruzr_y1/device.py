@@ -1099,7 +1099,7 @@ class BatterySensorPlugin(_JsonSensorPlugin):
 
 
 def build_plugins(config: dict, namespace: str, ros2):
-    from cards import ModelPlugin, MotionGate, BaseDrivePlugin, LocoStatePlugin, FactoryMotionPlugin, IndustrialActionPlugin
+    from cards import ModelPlugin, MotionGate, BaseDrivePlugin, LocoStatePlugin, FactoryMotionPlugin
     from lift import LiftPlugin
     from base_servo import BaseServoPlugin
     from controlled_spatial import ControlledSpatial
@@ -1115,7 +1115,6 @@ def build_plugins(config: dict, namespace: str, ros2):
     if enabled('base_drive'): cards.append(BaseDrivePlugin(plugins.get('base_drive', {}), worker, gate))
     if enabled('base_servo'): cards.append(BaseServoPlugin(plugins.get('base_servo',{}),plugins.get('base_drive',{}),namespace,ros2,worker,gate))
     if enabled('arm_gesture'): cards.append(FactoryMotionPlugin(plugins.get('arm_gesture', {}), worker, gate))
-    if enabled('industrial_action'): cards.append(IndustrialActionPlugin(plugins.get('industrial_action',{}),worker,gate))
     if enabled('camera'): cards.append(CameraCard(plugins.get('camera', {}), namespace, worker, ros2))
     for side in ('left','right'):
         if enabled('camera_'+side):cards.append(StereoCameraCard(plugins.get('camera_'+side,{}),namespace,worker,ros2,side))

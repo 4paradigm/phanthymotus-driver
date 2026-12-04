@@ -576,13 +576,15 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
         'greetings':('挥手问候','avatar/greetings'),
         'arms_down':('双臂下垂','avatar/avatar_downward'),
         'ready':('双臂准备姿态','avatar/clamp_avatar_ready'),
-        'home':('双臂关节参考姿态（非标定）','avatar/avatar_home'),
+        'home':('双臂平举','avatar/avatar_home'),
+        'navigation_ready':('搬运导航准备姿态','avatar/clamp_avatar_ready_for_nav'),
+        'short_side_ready':('短边夹持准备','avatar/clamp_avatar_ready_short_side'),
+        'long_side_ready':('长边夹持准备','avatar/clamp_avatar_ready_long_side'),
     }
 
     NAME = 'arm_gesture'
     DESCRIPTION = 'Y1原厂双臂姿态/问候动作，不是任意关节角度控制。'
     PARAMETER = 'gesture'
-    LIST_KEY = 'gestures'
 
     def __init__(self, config, worker, gate):
         super().__init__(config, worker, self.NAME, 'Motion', 'body', gate=gate, require_confirmation=False)
@@ -592,7 +594,7 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
             'start':([], '就绪，不执行动作。'), 'stop':([], '取消本卡工作流。'),
             'execute':([self.PARAMETER], '执行所选原厂预设动作，等待真实终态。'),
             'cancel':([], '取消本卡工作流。'), 'action_status':([], '查询本卡动作。'),
-            'list':([], '查看动作列表。'), 'info':([], '读取本卡状态。')},
+            'info':([], '读取本卡状态。')},
             {self.PARAMETER:{'type':'string','enum':list(self.GESTURES),
                         'oneOf':[{'const':k,'title':v[0]} for k,v in self.GESTURES.items()],
                         'description':'选择已安装的原厂动作；仅限下拉列表，不填写动作ID或任意JSON。'}})
@@ -603,7 +605,7 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
 
     def dispatch(self,action,args):
         if action=='list':
-            return {self.LIST_KEY:[{'value':k,'label':v[0]} for k,v in self.GESTURES.items()]}
+            return {'state':'error','error':'unknown action:list'}
         return super().dispatch(action,args)
 
     def _instruction(self,args):
@@ -613,16 +615,3 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
 
     def _action_name(self):
         return 'execute'
-
-
-class IndustrialActionPlugin(FactoryMotionPlugin):
-    """Installed parameter-free preparation tasks, separate from arm gestures."""
-    NAME = 'industrial_action'
-    DESCRIPTION = 'Y1原厂工业作业准备预设；可能联动双臂/机械夹持姿态，不是通用手势，也不是完整搬运任务。'
-    PARAMETER = 'preset'
-    LIST_KEY = 'presets'
-    GESTURES = {
-        'navigation_ready':('搬运导航准备姿态','avatar/clamp_avatar_ready_for_nav'),
-        'short_side_ready':('短边夹持准备','avatar/clamp_avatar_ready_short_side'),
-        'long_side_ready':('长边夹持准备','avatar/clamp_avatar_ready_long_side'),
-    }
