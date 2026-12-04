@@ -82,6 +82,15 @@ FLEX_DESCRIPTOR = {
         # frame) or not correspond to the real motor bound. Kept wide (1.0)
         # deliberately; the effective motor step limit is enforced by the
         # card, and this split is documented in PR #572 review replies.
+        # ControlSink's baseline tracks the ADMITTED curl (the pipeline input);
+        # the card's clamp_step limits the APPLIED raw position (the motor
+        # output). Both are intentional: a finite normalized bound here was
+        # measured to clip legitimate open->fist curls, while removing the raw
+        # clamp would let a single frame jump 254 raw units. The descriptor
+        # exposes the interface contract; the calibrated raw limit belongs to
+        # the driver that owns the calibration. Extending ControlSink with a
+        # raw-space limit abstraction would be the only way to unify them,
+        # and that is a cross-component change beyond this card.
         "max_delta_per_step": [1.0, 1.0, 1.0, 1.0, 1.0],
     },
     "rate": {
@@ -759,6 +768,10 @@ class VisualFollowPlugin:
                              if instance_id in self._topics else []),
                 "control_stream": stream.get("sink").stats()
                 if stream.get("sink") is not None else None,
+                # Authoritative declaration of the five-axis normalized
+                # control interface; Core/ActuCore discover and negotiate it
+                # from info() (continuous-control contract).
+                "control_interface": dict(self._descriptor),
                 "calibrated_sides": list(self._calibration),
                 "last_target": stream.get("target"),
                 "last_flexions": stream.get("flexions"),
@@ -1219,7 +1232,11 @@ class VisualFollowPlugin:
                 "seq": stream["sink_seq"],
                 "stamp_ms": stamp_ms,
                 "obs_stamp_ms": obs_ms if obs_ms > 0 else None,
-                "ttl_ms": max(200, self.watchdog_ms),
+                # Command lease is the observation budget, NOT the exhibition
+                # watchdog. A queued/relayed command must not stay executable
+                # for the 5 s silence window; that window is about when to
+                # release torque, not permission to apply an old command.
+                "ttl_ms": max(200, self.max_obs_age_ms),
             }
             outcome = sink.submit(message)
             if not outcome.applied:

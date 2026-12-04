@@ -1230,3 +1230,38 @@ def test_thumb_holds_last_value_while_range_not_learned():
         assert stream["thumb_override"] == 0.4, "thumb moved on 2-frame jitter"
     finally:
         vf.thumb_opposition_from_landmarks = original
+
+
+def test_info_exposes_control_interface_descriptor():
+    """info() must expose the authoritative motus.control/1 declaration."""
+    import visual_follow as vf
+    plugin = make_plugin(sides={"right": "/dev/fake"})
+    info = plugin.dispatch("info", {"instance_id": "card1"})
+    ci = info["control_interface"]
+    assert ci["control_interface"] == "motus.control/1"
+    assert ci["mode"] == "joint_position" and ci["dof"] == 5
+    assert ci["joint_names"] == ["thumb", "index", "middle", "ring", "pinky"]
+    assert ci["limits"]["lower"] == [0.0] * 5
+    assert ci["limits"]["upper"] == [1.0] * 5
+    assert ci["rate"]["max_obs_age_ms"] == 500
+    # Descriptor is a copy: mutating info must not change the card's contract.
+    ci["dof"] = 99
+    assert plugin.dispatch("info", {"instance_id": "card1"})["control_interface"]["dof"] == 5
+
+
+def test_control_ttl_is_observation_budget_not_watchdog():
+    """Command lease must not inherit the 5 s exhibition watchdog."""
+    plugin = make_plugin(sides={"right": "/dev/fake"})
+    client = start_with_fake_client(plugin)
+    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    # Capture the actual envelope submitted to the sink.
+    seen = {}
+    sink = plugin._streams["card1"]["sink"]
+    real_submit = sink.submit
+    def capture(msg):
+        seen["ttl_ms"] = msg["ttl_ms"]
+        return real_submit(msg)
+    sink.submit = capture
+    assert plugin.accept(sample()) is True
+    assert seen["ttl_ms"] == max(200, plugin.max_obs_age_ms) == 500
+    assert seen["ttl_ms"] < plugin.watchdog_ms
