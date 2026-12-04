@@ -5,17 +5,17 @@ FROM ${ROS_BASE_IMAGE}
 ARG PYPI_MIRROR=https://pypi.org/simple/
 ARG PIPER_SDK_URL=https://github.com/agilexrobotics/piper_sdk/archive/8d4dc29bd6e753066dedee235c008e90ecb2ab4a.zip
 ARG PIPER_SDK_SHA256=89dfa296331abc04b8d7ca5ebbc4dbe21bed44e521e85e8c4716a81e41305c29
-# The project base already contains these packages. Only an explicit alternate
-# base (for example amd64) needs to install missing packages.
+# Reuse packages provided by the base; install missing runtime dependencies.
 RUN missing=""; \
-    for package in python3-pip libusb-1.0-0 ros-humble-rmw-fastrtps-cpp ros-humble-sensor-msgs; do \
+    for package in python3-pip libusb-1.0-0 ros-humble-rmw-fastrtps-cpp ros-humble-sensor-msgs ffmpeg; do \
         dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed' \
             || missing="$missing $package"; \
     done; \
     if [ -n "$missing" ]; then \
         apt-get update && apt-get install -y --no-install-recommends $missing \
         && rm -rf /var/lib/apt/lists/*; \
-    fi
+    fi && \
+    ffmpeg -nostdin -v error -f lavfi -i color=s=16x16 -frames:v 1 -c:v libx264 -f null -
 WORKDIR /work
 COPY requirements.txt /work/agilex/piper/requirements.txt
 # COS publication/access dependency and exact pinned artifact: SDK_ARTIFACT.md.
@@ -33,7 +33,7 @@ COPY status_card.py direct_control.py /work/agilex/piper/
 COPY intent_control.py intent_motion.py intent_monitor.py intent_teaching.py /work/agilex/piper/
 COPY unified_control.py user_motion.py path_capability.py preset.py /work/agilex/piper/
 COPY completion.py /work/agilex/piper/
-COPY camera_live.py camera_worker.py camera_owner.py camera_depth.py /work/agilex/piper/
+COPY camera_live.py camera_worker.py camera_owner.py camera_depth.py camera_recording.py /work/agilex/piper/
 COPY three_view_card.py /work/agilex/piper/
 COPY resource/ /work/agilex/piper/resource/
 COPY deploy/ /deploy/

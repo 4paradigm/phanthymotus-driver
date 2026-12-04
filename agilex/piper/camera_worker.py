@@ -1,14 +1,34 @@
 """Isolated V4L2 reader with a bounded, latest-frame shared-memory mailbox."""
-from dataclasses import dataclass
-from datetime import datetime
 import json
 import multiprocessing as mp
 import struct
+import subprocess
 import time
+from dataclasses import dataclass
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
-
 MAX_FRAME_BYTES = 4 * 1024 * 1024
+
+
+def collect_child_output(process, cancel, timeout, *, cancelled, timed_out):
+    """Collect output from a bounded camera child and reap it on failure."""
+    deadline = time.monotonic() + timeout
+    try:
+        while not cancel.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise timed_out
+            try:
+                return process.communicate(timeout=min(.1, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+        raise cancelled
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+        process.communicate()
+        raise
 
 
 @dataclass

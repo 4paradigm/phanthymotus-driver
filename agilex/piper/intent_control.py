@@ -29,6 +29,8 @@ def public_error(error):
             ('取消', 'The action was cancelled.'), ('超时', 'The action timed out; check the actual arm state.'),
             ('未确认到位', 'Gripper target was not reached; check for contact or obstruction.'),
             ('未更新', 'Device feedback is stale; check the CAN connection.'),
+            ('相机正在被实时监控或拍照占用',
+             'The camera is busy. Stop On camera or wait for the current capture.'),
             ('正在执行', 'The arm or camera is busy; wait or use Stop.'),
             ('已停止', 'Arm control is stopped; start the card before retrying.'),
             ('连接', 'The CAN connection is unavailable.'),
@@ -36,6 +38,7 @@ def public_error(error):
             ('初始化', 'Arm preparation failed; check the actual robot state.'),
             ('夹爪', 'Gripper feedback or limits are invalid; check the gripper.'),
             ('限位', 'The requested motion exceeds effective limits.'),
+            ('无法解码照片', 'Could not decode the photo. Check the camera stream or image file.'),
             ('照片', 'Photo operation failed; check the image and camera settings.'),
             ('相机', 'Camera operation failed; check the camera settings.')):
         if fragment in message:
@@ -144,14 +147,13 @@ class IntentControlPlugin(PiperPlugin):
         if action not in schema['properties']['action']['enum']:
             raise ValueError('This action has been replaced; refresh Arm control and choose a user action.')
         allowed = set(schema['x-action-params'].get(action, {}).get('params', []))
-        supplied = set(args) - {'_tool_name', 'instance_id', 'action'}
-        result = dict(args)
-        # Older Core submits hidden fields retained from previous actions.
-        # Width has no meaning outside Set gripper opening: discard only this
-        # declared field, preserving strict rejection of all unknown inputs.
-        if name == CONTROL and action != 'set_gripper_opening':
-            supplied.discard('width_mm')
-            result.pop('width_mm', None)
+        # Older Core can submit fields retained from a different action.
+        retained = (
+            schema['properties'].keys() - {'action'} if name == 'piper_photo' else {'width_mm'}
+        )
+        inactive = retained - allowed
+        result = {key: value for key, value in args.items() if key not in inactive}
+        supplied = result.keys() - {'_tool_name', 'instance_id', 'action'}
         # Core's generic output-topic discovery adds an empty input_topic to
         # Info for input-less cards. Accept only that read-only framework value;
         # movement requests retain strict parameter rejection.

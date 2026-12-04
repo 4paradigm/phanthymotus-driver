@@ -27,8 +27,9 @@ bash agilex/piper/build-arm64.sh piper-arm64-dev:local \
   --memory 1g --cpu-period 100000 --cpu-quota 50000 --network none
 ```
 
-The default developer base is the ARM64 Bot image release.261014.4f9cd06.
-This development overlay is not a new Bot Version or a clean release build.
+The default developer base is the digest-pinned ARM64 Bot image
+`release.261204.e564e1f`. The overlay checks libx264 before copying the source.
+Use the production Dockerfile for clean Bot builds.
 The normal Dockerfile and SDK commit/SHA256/source are retained; COS publication
 remains a separate paused task. No CUDA/GPU dependency is introduced.
 
@@ -83,9 +84,8 @@ This correction does not reset, home or release motor torque.
   No PiPER daemon, canvas registration, host ports, hardware mappings or Docker
   Compose deployment were started. Physical acceptance remains pending.
 
-The developer image/source changes are not yet a new PR Bot release. The base
-dependency image Version is release.261014.4f9cd06; it must not be reported as a
-Bot Version for this newer development source.
+The October verification used dependency image `release.261014.4f9cd06`. These
+results apply to the source overlay tested on that date.
 
 ## Operator-approved deployment and passive hardware verification
 

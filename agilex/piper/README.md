@@ -72,9 +72,35 @@ the selected profile controls the rate. Depth uses the sensor's native
 coordinates. Its `camera_info` carries the RealSense factory intrinsics once
 frames arrive.
 
+**Camera and photos** supports **Capture** (JPEG) and **Record video** (silent
+H.264 MP4). Choose 1–30 seconds for a video (default 5) and confirm capture.
+Both actions require `PIPER_CAMERA_ENABLED=1`. Set `camera.media_topic` to an
+existing `sensor_msgs/CompressedImage` JPEG topic. Choose its ROS domain with
+`camera.media_source_domain` (`core` by default or `robot`). For the native
+ALOHA front feed, use `robot`, `ros.robot_domain_id: 222`, and
+`/camera_f/color/image_raw/compressed`. With no topic configured, Capture uses
+the local snapshot configuration and Record video uses the running **On camera**
+stream. Stop **On camera** before taking a local snapshot with the same device.
+
+Set `camera.recording_fps` to 1–30 (default 15). When recording from **On camera**,
+the configured live rate also caps the recording rate. The result reports the
+encoded frame count and the number of distinct source frame timestamps. A slow
+source can repeat frames to preserve the requested duration.
+
+Video files are saved under `data_dir/videos`. In asynchronous deployments,
+select **View last result** to see the last action outcome, including the
+filename and path after a successful recording. Stopping **Camera and photos**
+cancels the recording.
+Manual Arm control calls can run during recording. Agent Core schedules agent
+calls using the photo card's existing arm and camera resource declaration.
+The release and offline ARM64 development builds both check that FFmpeg can
+encode H.264 using libx264. The development overlay reuses the encoder from its
+digest-pinned base image.
+
 Long-running requests return a unique `action_id`; their real completed, error
-or cancelled result is POSTed to Core. Receipt timeout is 90 seconds, allowing
-preparation and delivery around the 60-second movement wait. Delivery checks
+or cancelled result is POSTed to Core. The arm receipt timeout is 90 seconds,
+allowing preparation and delivery around the 60-second movement wait.
+Camera and photos uses a 65-second completion timeout. Delivery checks
 `ok` and matching ID, retries at most four times and records Core receipt state.
 Delivery retries never repeat hardware commands; older deliveries cannot replace
 newer task outcomes. Fast actions return their terminal result synchronously.
