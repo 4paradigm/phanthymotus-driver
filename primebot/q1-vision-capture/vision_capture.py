@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import ssl
@@ -133,7 +132,6 @@ class VisionCaptureCard:
                     "record_video": (["video_name", "duration"], "录制一段 MP4"),
                     "start_recording": (["video_name"], "开始持续录像"),
                     "stop_recording": ([], "停止录像并保存 MP4"),
-                    "replay_last_video": ([], "从头回放最近一段录像"),
                     "info": ([], "查询拍照卡状态"),
                     "start": ([], "启用拍照卡"),
                     "stop": ([], "停用拍照卡"),
@@ -144,13 +142,11 @@ class VisionCaptureCard:
                     "duration": {"type": "number", "description": "录像时长（秒），默认 5"},
                 },
             ),
-            topic_out=self.preview.topics if self.preview else None,
         )
         definition["inputSchema"]["x-completion"] = {"actions": ["record_video"], "timeout": 85}
         return definition
 
-    def __init__(self, config: dict, preview=None) -> None:
-        self.preview = preview
+    def __init__(self, config: dict) -> None:
         self.rtsp_url = config["rtsp_url"]
         self.default_video_seconds = config.get("default_video_seconds", 5)
         self.output_dir = Path(config.get("output_dir", MEDIA_ROOT / "images"))
@@ -167,14 +163,10 @@ class VisionCaptureCard:
     def start(self) -> None:
         with self.recording_lock:
             self.enabled = True
-            if self.preview:
-                self.preview.start()
 
     def stop(self) -> dict:
         with self.recording_lock:
             self.enabled = False
-            if self.preview:
-                self.preview.stop()
         return self._stop_recording()
 
     def dispatch(self, action: str, args: dict) -> dict:
@@ -186,13 +178,9 @@ class VisionCaptureCard:
             return result if "error" in result else {**result, "state": "idle"}
         if action == "info":
             with self.recording_lock:
-                state = "recording" if self.recording or self.timed_recording else (
-                    "ready" if self.enabled else "idle"
-                )
-                result = {"state": state}
-                if self.preview:
-                    result["topic_out"] = self.preview.topics
-                return result
+                if self.recording or self.timed_recording:
+                    return {"state": "recording"}
+                return {"state": "ready" if self.enabled else "idle"}
         if action == "capture_image":
             if not self.enabled:
                 return {"error": "vision_capture is stopped"}
@@ -203,8 +191,6 @@ class VisionCaptureCard:
             return self._stop_recording()
         if action == "record_video":
             return self._start_timed_recording(args)
-        if action == "replay_last_video" and self.preview:
-            return self.preview.play()
         return {"error": f"unsupported action: {action}"}
 
     def _capture_photo(self, image_name: str | None) -> dict:
@@ -224,11 +210,6 @@ class VisionCaptureCard:
                 if temporary_photo.stat().st_size == 0:
                     return {"error": "FFmpeg 没有生成有效的照片"}
                 os.link(temporary_photo, path)
-            if self.preview:
-                try:
-                    self.preview.publish_photo(path)
-                except (OSError, RuntimeError) as exc:
-                    print(f"[vision_capture] photo preview failed: {exc}", flush=True)
             return {
                 "state": "captured",
                 "filename": path.name,
@@ -338,7 +319,7 @@ class VisionCaptureCard:
         if size == 0:
             raise RuntimeError("FFmpeg 没有生成有效的录像")
         os.link(temporary_path, path)
-        result = {
+        return {
             "state": "recorded",
             "filename": path.name,
             "path": str(path),
@@ -346,22 +327,6 @@ class VisionCaptureCard:
             "mime": "video/mp4",
             "size": size,
         }
-        try:
-            output = subprocess.run(
-                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                 "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
-                capture_output=True, text=True, check=True, timeout=3,
-            )
-            duration = float(output.stdout.strip())
-            if math.isfinite(duration) and duration > 0:
-                result["actual_duration_seconds"] = duration
-        except (OSError, subprocess.SubprocessError, ValueError):
-            pass
-        if self.preview and self.enabled:
-            preview_result = self.preview.play(path)
-            if "error" in preview_result:
-                result["preview_error"] = preview_result["error"]
-        return result
 
     def _start_recording(self, video_name: str | None) -> dict:
         try:

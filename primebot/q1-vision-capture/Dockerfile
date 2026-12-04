@@ -7,7 +7,6 @@ RUN set -eu; \
     set --; \
     if ! command -v ffmpeg >/dev/null; then set -- "$@" ffmpeg; fi; \
     if ! /usr/bin/python3 -c 'import yaml'; then set -- "$@" python3-yaml; fi; \
-    if ! dpkg -s ros-humble-sensor-msgs >/dev/null 2>&1; then set -- "$@" ros-humble-sensor-msgs; fi; \
     if [ "$#" -gt 0 ]; then \
         apt-get update; \
         apt-get install -y --no-install-recommends "$@"; \
@@ -16,7 +15,7 @@ RUN set -eu; \
 WORKDIR /work
 COPY deploy/service.yml /deploy/service.yml
 COPY common/ common/
-COPY main.py media_preview.py vision_capture.py config.yaml primebot/q1-vision-capture/
+COPY main.py vision_capture.py config.yaml primebot/q1-vision-capture/
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RMW_IMPLEMENTATION=rmw_fastrtps_cpp RCUTILS_COLORIZED_OUTPUT=0
 EXPOSE 15798
 ENTRYPOINT []
