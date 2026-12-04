@@ -1,24 +1,28 @@
-# 启元 Q1 探索版
+# PrimeBot Q1 Explorer Bundle
 
-`battery` 是只读传感器卡。在 Motus 画布添加「启元 Q1 探索版 → battery」后，打开「查看数据流」可查看实时电池读数。驱动启动后，卡片每 0.5 秒向 Core 发布一次 JSON，默认话题为 `/primebot_q1/battery`，格式为 `data/json`。
+`battery` is a read-only sensor card. Add **PrimeBot Q1 Explorer Bundle → battery** on the
+canvas and open its data stream to see live battery readings. From driver startup the card
+publishes JSON on `/primebot_q1/battery` (`data/json`) every 0.5 s.
 
-数据来自 `/aima/hal/bms/state`（`aimdk_msgs/msg/Bms`）。画布 JSON 的 `battery` 对象包含以下字段。
+Readings come from `/aima/hal/bms/state` (`aimdk_msgs/msg/Bms`). The `battery` object holds:
 
-| 指标 | 字段 | 单位 |
+| Reading | Field | Unit |
 | --- | --- | --- |
-| 荷电状态（SOC） | `percentage` | %，直接取自 BMS 剩余容量百分比 |
-| 电压、电流、输出功率 | `voltage_v`、`current_a`、`power_w` | V、A、W，电流为负表示放电 |
-| 电池温度 | `temperature_c` | °C |
-| 剩余容量 | `remaining_capacity_mah` | mAh |
-| 完整循环次数 | `cycle_count` | 次 |
-| 累计充放电容量 | `cycle_total_capacity_mah` | mAh |
-| 厂商电池状态位 | `status_bits` | BMS 原始位掩码 |
+| State of charge | `percentage` | %, the BMS remaining-capacity percentage |
+| Voltage, current, output power | `voltage_v`, `current_a`, `power_w` | V, A, W; negative current is discharge |
+| Battery temperature | `temperature_c` | °C |
+| Remaining capacity | `remaining_capacity_mah` | mAh |
+| Full cycles | `cycle_count` | count |
+| Cumulative cycled capacity | `cycle_total_capacity_mah` | mAh |
+| Vendor status bits | `status_bits` | raw BMS bitmask |
 
-`info` 返回卡片状态、输出话题与最近读数。driver 默认持续发布电池数据，Motus 的系统动作 `stop` 和 `start` 可以暂停和恢复发布。`battery.state` 为 `waiting` 表示等待首个样本，`live` 表示样本在 5 秒以内，`stale` 表示最后读数已过期。`age_s` 给出样本年龄。 已保存的旧画布需要将 `status` 卡换成 `battery`，并将下游连接指向 `/primebot_q1/battery`。
+`info` returns the card state, output topic and latest reading. `stop` and `start` pause and
+resume publishing. `battery.state` is `waiting` before the first sample, `live` while the
+sample is at most 5 s old and `stale` after that; `age_s` gives the sample age.
 
 ## preset_postures 出厂动作卡片
 
-在 Motus 添加「启元 Q1 探索版 → preset_postures」。布局沿用 Bumi 的
+在 Motus 添加「PrimeBot Q1 Explorer Bundle → preset_postures」。布局沿用 Bumi 的
 `semantic_action`：一个 `action` 下拉框、每个动作独立的中文说明以及执行按钮，
 无需填写 SDK 动作编号或文件路径。卡片类型是 `actuator`，开启画布只准备卡片，
 不会自动使能电机、起身或播放动作。
@@ -102,7 +106,67 @@ Core 自动轮询的系统动作 `info` 立即返回缓存及其年龄，不反�
 需要更新机身状态时，在动作下拉框选择 `status` 执行。缓存的 `ready/idle` 是卡片状态，
 机身是否满足前置条件见 `status_snapshot`，过期缓存不会用于授权动作。
 
-## 测试
+## Deployment
+
+Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
+host's Compose file. The driver uses host networking: the BMS reader runs in its own process on
+DDS domain 0 with the vendor Fast DDS profile and reaches the robot network directly, while the
+card publishes on domain 42 through the host's loopback profile. Core reaches the driver at
+`http://localhost:15748/mcp`.
+
+The image builds the `aimdk_msgs` package of the official PrimeBot SDK v1.1.8.0 (commit
+`618d995d4362f981ab5945624f8be9343c2cb68b`), downloaded from the
+[PrimeBot developer site](https://dev.primebot.com/download) and checked against its SHA-256.
+Build argument `Q1_SDK_URL` points to a mirror of the same ZIP.
+
+### SDK 构建与运行层隔离
+
+Dockerfile 使用 `sdk-builder` 和最终运行层两个阶段。下载、校验、SDK 源码和 colcon／rosidl
+接口生成全部留在构建阶段，最终只复制 `/q1_ws/install`；最终镜像不包含 `/q1_ws/src`、
+`/q1_ws/build`、`/q1_ws/log` 或 SDK ZIP。生成接口使用普通安装而非符号链接安装，
+运行时保持同样的 `/q1_ws/install` 前缀，不依赖被移除的源码目录。
+
+两个阶段默认使用已经核实的 Linux ARM64 基础镜像：
+
+```text
+bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f
+```
+
+标准镜像构建沿用 Dockerfile 的固定摘要，只有显式设置 `ROS_BASE_IMAGE` 构建参数才覆盖。
+最终阶段仅检查运行依赖 PyYAML、nav_msgs、sensor_msgs 和 Fast DDS；缺少时才补装，
+不在运行阶段安装 curl、colcon 或 rosidl 生成器。默认基础本身已经包含这些运行依赖。
+
+该统一 ROS 基础镜像的已有层也包含 colcon／rosidl；本改动不会重建或替换公共基础，
+因此不声称最终镜像完全没有构建工具。分阶段隔离的是 Q1 构建工作空间及构建阶段新增包；
+对已有基础层执行卸载只会增加删除标记，不能回收下层镜像字节。
+
+既有计量基准为：固定基础 735,832,807 字节，旧单阶段 Q1 镜像
+`release.261130.484a6f8` 为 748,764,096 字节，增加 12,931,289 字节（约 12.33 MiB）。
+这些是 `docker image inspect` 的累计未压缩大小，不是下载量或独占磁盘占用，
+也不是本次分阶段镜像的实测结果。新构建的大小和安装产物可用性在相应 PR 的验证记录中核对。
+
+To check the raw BMS message on a host connected to the Q1 with the vendor workspace sourced:
+
+```bash
+timeout 5 ros2 topic echo /aima/hal/bms/state --once
+```
+
+See the [SDK quick start](https://github.com/PrimebotTech/primebot-q1-sdk/blob/main/docs/zh/SDK快速入门与集成指南.md)
+and [interface reference](https://github.com/PrimebotTech/primebot-q1-sdk/blob/main/docs/zh/接口说明.md).
+
+## Tests
+
+`tests/test_battery.py` runs inside the driver image with a local BMS publisher on isolated
+domains 87 and 88; it needs no robot. From the repository root:
+
+```bash
+docker run --rm --network none \
+  -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
+  <driver image> bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash &&
+    /usr/bin/python3 /work/primebot/q1/tests/test_battery.py'
+```
+
+### Preset posture tests
 
 纯逻辑测试可在仓库根目录运行（无需 ROS）：
 
@@ -122,57 +186,3 @@ Q1_RUN_DDS_TESTS=1 PYTHONPATH="/repo:$PYTHONPATH" python3 -m unittest discover -
 动作集成测试固定使用隔离 DDS 域 **93** 的模拟服务，电池回归测试使用 **87/88**，
 不会向真机域 0 下发动作。测试覆盖模式前置条件、取消、错误码、超时不重试、
 全部动作映射和实际 ROS 消息编解码。真机物理动作需由现场操作者另行验收。
-
-## ARM64 Docker 部署
-
-Apple 芯片 Mac 和 Linux ARM64（Jetson／板载机）使用同一套 Ubuntu 22.04 / ROS 2 Humble 驱动镜像。先启动同一台部署主机上的 Motus Core，并接通 Q1 的机器人网段。主机需要 Python 3、Docker 和 Docker Compose v2。在驱动仓库根目录运行：
-
-```bash
-python3 primebot/q1/deploy/q1.py build
-python3 primebot/q1/deploy/q1.py start
-python3 primebot/q1/deploy/q1.py status
-python3 primebot/q1/deploy/q1.py stop
-```
-
-`build` 在首次部署或更新驱动源码时运行，生成 `primebot-q1:local`。已有 ARM64 驱动镜像时，可用 `start --image <镜像名>`。启动后，`status` 显示 Core 注册情况和最近的电池样本。看到 `registered` 和 `live` 后，在 Motus 画布添加 `battery` 卡片并打开「查看数据流」。`stop` 停止 Q1 服务，Core 继续运行。
-
-- **Apple 芯片 Mac**使用 Docker Desktop。启动命令同时管理宿主机的 DDS 转发、容器内的 UDP 转发和 driver。见 [Mac 有线联调说明](tests/mac/README.md)。
-- **Linux ARM64** 上，Core 和 Q1 driver 都使用主机网络，driver 直接通过 Q1 网段读取厂商 DDS。脚本默认读取主机的 `/opt/phanthy-motus/dds-local.xml`，并连接 `https://localhost:15678`。若本机 Core 使用 HTTP 或 XML 在其他位置，可运行 `start --core-url http://127.0.0.1:15678 --core-dds /实际路径/dds-local.xml`。团队的 Linux 部署流程也可继续使用原有 [部署配置](deploy/service.yml)。
-
-镜像编译启元 SDK 提交 `618d995d4362f981ab5945624f8be9343c2cb68b` 的 `aimdk_msgs` 包。构建从[启元开发者社区](https://dev.primebot.com/download)下载官方 v1.1.8.0 SDK，校验 ZIP 的 SHA-256，仅将 `aimdk_msgs` 放进编译工作空间。相同 ZIP 的镜像地址可用构建参数 `Q1_SDK_URL` 指定。colcon 和 rosidl 生成消息接口，`nav_msgs`、`sensor_msgs` 是厂商包声明的消息依赖，Fast DDS 和 PyYAML 分别用于通信与加载驱动配置。机器人读取进程在域 0 使用厂商 DDS 配置，Motus 侧在域 42 使用 Core 的 DDS 配置。Core 通过 `http://localhost:15748/mcp` 访问驱动。驱动沿用 X2 的 Motus 公共运行时。[启元消息源码](https://github.com/PrimebotTech/primebot-q1-sdk/tree/618d995d4362f981ab5945624f8be9343c2cb68b/aimdk_msgs) · [X2 驱动](../../agibot/AimDK_X2/main.py)
-
-### SDK 构建与运行层隔离
-
-Dockerfile 使用 `sdk-builder` 和最终运行层两个阶段。下载、校验、SDK 源码和 colcon／rosidl
-接口生成全部留在构建阶段，最终只复制 `/q1_ws/install`；最终镜像不包含 `/q1_ws/src`、
-`/q1_ws/build`、`/q1_ws/log` 或 SDK ZIP。生成接口使用普通安装而非符号链接安装，
-运行时保持同样的 `/q1_ws/install` 前缀，不依赖被移除的源码目录。
-
-两个阶段默认使用已经核实的 Linux ARM64 基础镜像：
-
-```text
-bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f
-```
-
-`deploy/q1.py build` 沿用 Dockerfile 的固定摘要，只有显式传入 `--base-image` 才覆盖。
-最终阶段仅检查运行依赖 PyYAML、nav_msgs、sensor_msgs 和 Fast DDS；缺少时才补装，
-不在运行阶段安装 curl、colcon 或 rosidl 生成器。默认基础本身已经包含这些运行依赖。
-
-该统一 ROS 基础镜像的已有层也包含 colcon／rosidl；本改动不会重建或替换公共基础，
-因此不声称最终镜像完全没有构建工具。分阶段隔离的是 Q1 构建工作空间及构建阶段新增包；
-对已有基础层执行卸载只会增加删除标记，不能回收下层镜像字节。
-
-既有计量基准为：固定基础 735,832,807 字节，旧单阶段 Q1 镜像
-`release.261130.484a6f8` 为 748,764,096 字节，增加 12,931,289 字节（约 12.33 MiB）。
-这些是 `docker image inspect` 的累计未压缩大小，不是下载量或独占磁盘占用，
-也不是本次分阶段镜像的实测结果。新构建的大小和安装产物可用性在相应 PR 的验证记录中核对。
-
-在已接入 Q1 的 Linux ROS 环境加载启元工作空间后，可用下列命令核对原始 BMS 消息。
-
-```bash
-timeout 5 ros2 topic echo /aima/hal/bms/state --once
-```
-
-启元官方快速入门给出开发者模式、Ubuntu 22.04 / Humble 环境、网线直连和 BMS 读取步骤。电池消息字段与状态位可查接口手册。[SDK 快速入门与集成指南](https://github.com/PrimebotTech/primebot-q1-sdk/blob/main/docs/zh/SDK快速入门与集成指南.md) · [接口说明](https://raw.githubusercontent.com/PrimebotTech/primebot-q1-sdk/main/docs/zh/接口说明.md)
-
-本地集成测试及真机验证范围见[验证记录](验证记录.md)。

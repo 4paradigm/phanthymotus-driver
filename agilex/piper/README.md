@@ -1,8 +1,8 @@
-# PiPER Arm control, Joints and On camera
+# PiPER arm control and monitoring
 
-The current bundle provides three canvas cards: **Arm control** (`arm_control`),
-**Joints** (`joints`) and **On camera** (`piper_camera_live`). Joints and On camera
-are independent read-only sensors. They share the existing driver lifecycle and
+The canvas provides **Arm control** (`arm_control`), **Joints** (`joints`),
+**On camera** (`piper_camera_live`) and **Depth camera** (`piper_camera_depth`).
+The three sensors are read-only. They share the existing driver lifecycle and
 keep monitoring when the control card stops. No Parameters or
 `state/parameters` stream is published; **Get status** returns feedback, limits,
 motor state, faults, capabilities and actual task outcomes.
@@ -41,6 +41,23 @@ limit. Reset is a trajectory, not firmware reset, zero calibration or error
 clearing; its target and source appear in Get status. Physical return paths and
 stopping latency require separate supervised acceptance.
 
+## Three-view live video on ALOHA
+
+Set `enabled` to `true` under `three_view` in the PiPER driver configuration
+to expose **Three-View Live** (`piper_three_view`). The card relays three
+existing `sensor_msgs/CompressedImage` JPEG streams; `three_view.sources` names
+them per view (`front`, `left`, `right`), and the defaults are the ALOHA camera
+bridge's `/aloha_lab/camera/{front,left,right}/jpeg`. Keep JPEG forwarding
+enabled on all three source cameras.
+
+The monitor shows `front_live`, `left_wrist_live`, and `right_wrist_live`
+as soon as the driver receives frames. The three feeds use the standard
+`image/jpeg` format for continuous ROS compressed images and stay live when
+the canvas project is stopped. Frames older than 2 s, stamped more than 0.1 s
+in the future, or not a complete JPEG are dropped; `info` reports per view how
+many frames were relayed and dropped by reason, so a source on a different
+clock shows up there instead of as a silently empty feed.
+
 ## Monitoring and ACP
 
 Joints publishes the official PiPER chain at 10 Hz, with measured radians and
@@ -48,6 +65,12 @@ stale-feedback freezing. `model` returns `{"urdf":"..."}`. Finger translation is
 not animated by the current Core; real opening width is available in Get status.
 On camera publishes the existing JPEG topic when its configured live stream and
 camera permission are enabled. Optional photo capture/import remains available.
+Depth camera publishes `image/depth-zlib` on the sibling `/camera/depth` topic:
+640×480 little-endian `uint16` millimetres, zero for invalid depth, at up to
+15 Hz (6 Hz on USB 2). A single-frame queue keeps the newest SDK frame, and
+the selected profile controls the rate. Depth uses the sensor's native
+coordinates. Its `camera_info` carries the RealSense factory intrinsics once
+frames arrive.
 
 Long-running requests return a unique `action_id`; their real completed, error
 or cancelled result is POSTed to Core. Receipt timeout is 90 seconds, allowing
@@ -113,6 +136,26 @@ not expose USB buses, other cameras or host device directories. Keep the color
 serial/interface binding; generic `video-index0` may select a depth interface.
 After re-enumeration to a new device number, recreate only the PiPER service to
 refresh the device mapping. Broad hotplug access is deliberately not granted.
+
+### Optional RealSense depth
+
+Depth needs camera consent as well, so add `deploy/depth.compose.yml` on top of
+`camera.compose.yml`. librealsense opens the depth interface by its current
+device number, so the override maps exactly three nodes of that camera: set
+`PIPER_DEPTH_VIDEO_DEVICE` (its Z16 capture node, found with
+`v4l2-ctl --list-devices` and `--list-formats-ext`), `PIPER_DEPTH_METADATA_DEVICE`
+(the metadata node beside it) and `PIPER_DEPTH_USB_DEVICE` (its
+`/dev/bus/usb/BBB/DDD`). As with color, recreate the service after
+re-enumeration. With more than one RealSense visible, set `camera.depth.serial`
+to the value reported by `rs.camera_info.serial_number`. The SDK serial can
+differ from the USB enumeration serial. When only one device is visible, the
+serial may be omitted. Only the depth sensor is opened, so the color
+V4L2 stream and photo capture keep working beside it.
+
+Each depth interface needs one capture owner. For a camera already acquired
+by a workcell RGB-D driver, use that driver's existing canvas outputs.
+For direct PiPER capture, verify that the frame count and last valid frame
+time reported by `piper_camera_depth` `info` keep advancing.
 
 Image-only upgrades preserve old Compose grants. When adopting this fragment,
 remove old `privileged` and `/dev:/dev` entries from the site service as well.

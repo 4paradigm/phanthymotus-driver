@@ -60,27 +60,26 @@ class FakeRobot:
 
 class PresetTests(unittest.TestCase):
     def test_deployment_context_contains_every_docker_copy_source(self):
-        import importlib.util
-        from types import SimpleNamespace
-        path = Path(__file__).resolve().parents[1] / "deploy/q1.py"
-        spec = importlib.util.spec_from_file_location("q1_deploy", path)
-        deploy = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(deploy)
+        import yaml
 
-        def inspect_context(*args):
-            context = Path(args[-1])
-            for line in (context / "Dockerfile").read_text().splitlines():
-                if line.startswith("COPY "):
-                    tokens = line.split()[1:]
-                    if any(token.startswith("--from=") for token in tokens):
-                        continue  # Stage artifacts are not build-context files.
-                    sources = [token for token in tokens[:-1] if not token.startswith("--")]
-                    for source in sources:
-                        self.assertTrue((context / source).exists(), source)
-
-        with patch.object(deploy, "command", side_effect=inspect_context) as build:
-            deploy.build(SimpleNamespace(base_image="test-base", image="test-image"))
-            build.assert_called_once()
+        driver = Path(__file__).resolve().parents[1]
+        manifest = yaml.safe_load((driver / "driver.yaml").read_text(encoding="utf-8"))
+        extras = {(driver / value).resolve().name: (driver / value).resolve()
+                  for value in manifest.get("build_context_extras", [])}
+        for extra in extras.values():
+            self.assertTrue(extra.is_dir(), str(extra))
+        for line in (driver / "Dockerfile").read_text(encoding="utf-8").splitlines():
+            if not line.startswith("COPY "):
+                continue
+            tokens = line.split()[1:]
+            if any(token.startswith("--from=") for token in tokens):
+                continue  # Stage artifacts are not build-context files.
+            for source in (token for token in tokens[:-1] if not token.startswith("--")):
+                relative = Path(source)
+                root = extras.get(relative.parts[0])
+                path = root.joinpath(*relative.parts[1:]) if root else driver / relative
+                with self.subTest(source=source):
+                    self.assertTrue(path.exists(), str(path))
 
     def test_factory_catalog_and_bumi_card_contract(self):
         card = PresetPosturesCard("test", None, 93)

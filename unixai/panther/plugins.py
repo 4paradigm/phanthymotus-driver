@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from common.camera_info import build as build_camera_info
-from contracts import ARM_JOINT_FIELDS
+from contracts import ARM_JOINT_FIELDS, ARM_MAX_SPEED_DEG_S, odom_interface
+from panther_media import ENCODE_TIMEOUT_S, MAX_DURATION_S
 
 
 ARM_JOINT_TITLES = (
@@ -71,7 +72,7 @@ class JointsPlugin(SensorPlugin):
     def get_tools(self):
         return [super().get_tool(), {
             "name": "model", "type": "resource", "multiInstance": False,
-            "description": "Panther live URDF from /robot_description, with bundled fallback",
+            "description": "Panther articulated display URDF with matching joint stream",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         }]
 
@@ -79,6 +80,40 @@ class JointsPlugin(SensorPlugin):
         if action == "model" or args.get("_tool_name") == "model":
             return self.device.sensor_info("model")
         return super().dispatch(action, args)
+
+
+class ImuPlugin(SensorPlugin):
+    """Keep body display; append the optional camera-motion computation port."""
+
+    def get_tool(self):
+        tool = super().get_tool()
+        if "camera_imu" in self.device.topics:
+            tool["topic_out"].append({**self.device.topics["camera_imu"], "name": "camera_imu"})
+            tool["imu_status"] = self.device.camera_imu("info")
+        return tool
+
+    def dispatch(self, action, args):
+        result = super().dispatch(action, args)
+        if "camera_imu" in self.device.topics:
+            result["imu_status"] = self.device.camera_imu(action)
+            result["topic_out"] = self.get_tool()["topic_out"]
+        return result
+
+    def stop(self):
+        if "camera_imu" in self.device.topics:
+            self.device.camera_imu("stop")
+
+
+class OdomPlugin(SensorPlugin):
+    def get_tool(self):
+        tool = super().get_tool()
+        tool["odom_interface"] = odom_interface(self.device.topics["odom"]["topic"])
+        return tool
+
+    def dispatch(self, action, args):
+        result = super().dispatch(action, args)
+        result["odom_interface"] = self.get_tool()["odom_interface"]
+        return result
 
 
 class ActuatorPlugin:
@@ -103,6 +138,8 @@ class ActuatorPlugin:
             self.device.arm({"action": "stop"})
         elif self.name == "head":
             self.device.head({"action": "stop"})
+        elif self.name == "vision_capture":
+            self.device.vision_capture({"action": "stop"})
 
     def dispatch(self, action, args):
         payload = dict(args); payload["action"] = action
@@ -121,7 +158,7 @@ class CameraPlugin:
     def get_tool(self):
         topic = self.device.topics[self.name]
         depth = self.kind == "depth"
-        return {
+        tool = {
             "name": self.name,
             "type": "sensor",
             "multiInstance": False,
@@ -140,6 +177,12 @@ class CameraPlugin:
                 vendor={"camera": "Orbbec Gemini 2 RGB-D", "transport": "ros2"},
             )],
         }
+        declaration = getattr(self.device, "camera_info", None)
+        if callable(declaration):
+            actual = declaration(self.kind)
+            if actual:
+                tool["camera_info"] = [actual]
+        return tool
 
     def start(self):
         # DriverBundle.start_all() runs at container startup. Camera hardware is
@@ -153,7 +196,46 @@ class CameraPlugin:
         del args
         result = self.device.camera(self.kind, {"action": action})
         result["topic_out"] = [self.device.topics[self.name]]
+        result["camera_info"] = self.get_tool()["camera_info"]
         return result
+
+
+class StereoCameraPlugin:
+    def __init__(self, device, eye):
+        self.runtime = device._stereo_camera
+        self.eye = eye
+        self.name = f"camera_{eye}"
+        self.topic = device.topics[self.name]
+
+    def get_tool(self):
+        return {
+            "name": self.name,
+            "type": "sensor",
+            "multiInstance": False,
+            "description": f"Panther {self.eye} eye image from the Pixe XYZ stereo camera",
+            "inputSchema": _sensor_schema(),
+            **self._outputs(),
+        }
+
+    def _outputs(self):
+        return {
+            "topic_out": [self.topic],
+            "camera_info": [self.runtime.declaration(self.eye, self.topic)],
+        }
+
+    def start(self):
+        # Canvas dispatch controls the subscription.
+        return None
+
+    def stop(self):
+        self.runtime.stop(self.eye)
+
+    def dispatch(self, action, args):
+        if action == "start":
+            self.runtime.start(self.eye)
+        elif action == "stop":
+            self.stop()
+        return {**self.runtime.info(self.eye), **self._outputs()}
 
 
 def _action_schema(actions, properties, required_by_action=None, resource=None,
@@ -189,7 +271,7 @@ def build_plugins(config, namespace, device):
         return bool(enabled.get(name, {}).get("enabled", False))
 
     if on("joints"):
-        plugins.append(JointsPlugin(device, "joints", "Panther live URDF skeleton and joint state", ["joints"]))
+        plugins.append(JointsPlugin(device, "joints", "Panther skeleton with live joint feedback", ["joints"]))
     for name, description in (
         ("robot_state", "Panther motion readiness, controller, diagnostic and hardware summary"),
         ("battery", "Panther battery percentage, voltage, current, temperature and power status"),
@@ -197,11 +279,12 @@ def build_plugins(config, namespace, device):
         ("odom", "Panther wheel odometry"),
     ):
         if on(name):
-            plugins.append(SensorPlugin(device, name, description, [name]))
+            cls = ImuPlugin if name == "imu" else OdomPlugin if name == "odom" else SensorPlugin
+            plugins.append(cls(device, name, description, [name]))
     if on("laser_scan"):
         plugins.append(SensorPlugin(
-            device, "laser_scan", "Panther merged dual-lidar scan from /scan",
-            ["laser_scan", "laser_view"],
+            device, "laser_scan", "Panther planar XYZ point cloud projected from /scan",
+            ["laser_scan"],
         ))
     if on("camera_color"):
         plugins.append(CameraPlugin(
@@ -211,11 +294,50 @@ def build_plugins(config, namespace, device):
         plugins.append(CameraPlugin(
             device, "camera_depth", "depth", "Panther Gemini 2 depth stream (zlib 16UC1)"
         ))
+    for eye in ("left", "right"):
+        if on(f"camera_{eye}"):
+            plugins.append(StereoCameraPlugin(device, eye))
+    if on("vision_capture"):
+        schema = _action_schema(
+            ["capture_photo", "record_video", "list", "delete", "start", "info", "stop"],
+            {"duration_s": {"type": "integer", "minimum": 1, "maximum": MAX_DURATION_S, "default": 5,
+                            "description": "Video duration in seconds"},
+             "name": {"type": "string", "description": "Complete filename returned by list"}},
+            {"capture_photo": {"params": [], "description": "Save the next RGB frame as a JPEG"},
+             "record_video": {"params": ["duration_s"],
+                              "description": "Record a silent RGB MP4; the reply names the file it will be saved as"},
+             "list": {"params": [], "description": "List saved photos and videos"},
+             "delete": {"params": ["name"], "description": "Delete one saved photo or video"},
+             "start": {"params": [], "description": "Mark the card ready; camera_available reports the RGB source"},
+             "info": {"params": [], "description": "Read the camera status and media directories"},
+             "stop": {"params": [], "description": "Cancel a recording and discard the unfinished video"}},
+            completion={"actions": ["record_video"], "timeout": MAX_DURATION_S + ENCODE_TIMEOUT_S + 15},
+        )
+        plugins.append(ActuatorPlugin(
+            device, "vision_capture", "Capture, list and delete Panther RGB photos and videos",
+            schema, device.vision_capture,
+        ))
     if on("mic") or on("speaker"):
         from audio import AudioPlugin
         for name in ("mic", "speaker"):
             if on(name):
                 plugins.append(AudioPlugin(name, namespace, enabled["audio"]))
+
+    if on("controlled_spatial"):
+        from controlled_spatial import ControlledSpatialPlugin
+        spatial = ControlledSpatialPlugin(enabled["controlled_spatial"], namespace, device._executor)
+        spatial.base_device = device
+        device._controlled_spatial = spatial
+        plugins.append(spatial)
+        if on("spatial_map"):
+            from spatial_map import SpatialMapPlugin
+            plugins.append(SpatialMapPlugin(spatial, namespace))
+
+    if on("base_servo"):
+        from base_servo import BaseServoPlugin
+        servo = BaseServoPlugin(device, enabled["base_servo"])
+        device._base_servo = servo
+        plugins.append(servo)
 
     if on("base_drive"):
         cfg = enabled["base_drive"]
@@ -253,12 +375,8 @@ def build_plugins(config, namespace, device):
 
         def joint_field(name: str, title: str) -> dict:
             lower, upper = joint_limits.get(name, (None, None))
-            prefix = (f"Range {format_range((lower, upper))}; "
-                      if lower is not None and upper is not None
-                      else "Range unavailable; ")
-            max_delta = enabled["arm_control"].get("max_target_delta_deg", 20.0)
             field = {"type": "number", "title": f"{title} (deg)",
-                     "description": prefix + f"max step {max_delta:g} deg"}
+                     "description": f"Range {format_range((lower, upper))}"}
             if lower is not None and upper is not None:
                 field.update(minimum=lower, maximum=upper)
             return field
@@ -274,14 +392,10 @@ def build_plugins(config, namespace, device):
             left = joint_limits.get(f"joint_la{index}", (None, None))
             right = joint_limits.get(f"joint_ra{index}", (None, None))
             bounds = [value for value in (*left, *right) if value is not None]
-            max_delta = enabled["arm_control"].get("max_target_delta_deg", 20.0)
             field = {
                 "type": "number",
                 "title": f"{ARM_JOINT_TITLES[index]} (deg)",
-                "description": (
-                    f"L/B {format_range(left)}; R {format_range(right)}; "
-                    f"max step {max_delta:g} deg"
-                ),
+                "description": f"L/B {format_range(left)}; R {format_range(right)}",
             }
             if len(bounds) == 4:
                 field.update(minimum=min(bounds), maximum=max(bounds))
@@ -317,7 +431,9 @@ def build_plugins(config, namespace, device):
                                         "description": "8 right-arm targets in deg; live URDF limits"},
                 "duration_s": {"type": "number", "minimum": 1.0,
                                "maximum": enabled["arm_control"]["max_duration_s"],
-                               "description": f"[1, {enabled['arm_control']['max_duration_s']:g}] s"},
+                               "description": (
+                                   f"[1, {enabled['arm_control']['max_duration_s']:g}] s; lengthened if any joint "
+                                   f"would exceed {enabled['arm_control'].get('max_speed_deg_s', ARM_MAX_SPEED_DEG_S):g} deg/s")},
             },
             {"move": {"params": ["side", *shared_joint_fields, "duration_s"],
                       "description": "Move one arm, or both arms as a mirrored 8-axis pose"},
