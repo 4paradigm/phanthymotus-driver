@@ -9,6 +9,9 @@ odometry_publish_hz: 10
 odometry_stale_timeout_s: 1.0
 odometry_sdk_host: 192.168.0.100
 odometry_sdk_port: 9003
+# loco_relative_move cruise caps; the chassis applies its own physical limits too.
+relative_max_linear_m_s: 0.3
+relative_max_angular_deg_s: 30
 publish_hz: 10
 stale_timeout_s: 1.0
 connect_timeout_s: 3.0
@@ -18,24 +21,3 @@ camera_publish_fps: 15
 imu_cameras:
   head: {uid: gmsl2-0, frame_id: helios_gemini_head_imu_frame}
   chest: {uid: gmsl2-2, frame_id: helios_gemini_chest_imu_frame}
-# Chassis movement (loco_relative_move) via the vendor VMR AMR SDK (bundled in the image; see Dockerfile).
-chassis_motion_enabled: false  # opt in per deployment: HELIOS_CHASSIS_MOTION_ENABLED=1
-chassis_sdk_dir: /opt/vmr-sdk
-chassis_sdk_lib_subdir: lib
-chassis_sdk_python: /opt/sdk-python/bin/python3.12
-chassis_sdk_host: 192.168.0.100
-chassis_sdk_port: 9003
-chassis_command_hz: 50
-chassis_max_linear_m_s: 3.0     # card cap; the chassis applies its own physical limit
-chassis_max_angular_deg_s: 180
-chassis_allow_lateral: false  # opt in per deployment: HELIOS_CHASSIS_ALLOW_LATERAL=1
-# Estimated braking deceleration for closed-loop endpoint control; calibrate on the robot.
-chassis_linear_decel_m_s2: 0.5
-chassis_angular_decel_deg_s2: 60.0
-# Feedback-controlled relative motion. Speeds are additionally capped by chassis_max_*.
-relative_max_lin: 0.3          # m/s
-relative_max_ang: 30.0         # degrees/s
-relative_linear_accel: 0.4     # m/s²
-relative_angular_accel: 45.0   # degrees/s²
-relative_confidence_min: 0.5   # provisional; measured stationary value was 1.0
-relative_max_corrections: 5

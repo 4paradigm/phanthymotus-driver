@@ -1,139 +1,145 @@
-"""Closed-loop relative-motion actuator for the Helios chassis."""
+"""Closed-loop relative chassis motion through the vendor VMR SDK.
 
-from dataclasses import asdict
+The SDK bindings need CPython 3.12, so each move runs in relative_move_worker.py under the
+SDK interpreter (the same runtime sdk_odometry.py uses); SIGTERM cancels it.
+"""
+
+import json
+import math
+import os
+import ssl
+import subprocess
+import threading
+import time
+import urllib.request
+from pathlib import Path
+from uuid import uuid4
 
 from common.vendor_runtime import tool
-from .relative_runtime import (
-    RelativeMotionRuntime,
-    MOVE_COMPLETION_GRACE_S,
-    MOVE_COMPLETION_TIMEOUT_S,
-    MOVE_MAX_DURATION_S,
-    _number,
-    acp_notify,
-)
-from .relative_controller import Limits
+
+COMPLETION_TIMEOUT_S = 300
+MAX_DISTANCE_M = 5.0
+MAX_YAW_DEG = 360.0
+# Connecting, settling and up to five corrections, beyond the cruise time.
+OVERHEAD_S = 40.0
+STOP_GRACE_S = 3.0
 
 
-class HeliosRelativeMove(RelativeMotionRuntime):
-    PREFIX = "loco_relative_move"
-    NAME = PREFIX
+def acp_notify(action_id, status, result):
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    body = json.dumps({"action_id": action_id, "status": status, "result": result,
+                       "tool": "loco_relative_move", "ts": time.time()}).encode()
+    request = urllib.request.Request(
+        os.environ.get("AGENT_CORE_URL", "https://localhost:15678") + "/api/acp/complete",
+        data=body, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=5, context=context):
+            pass
+    except Exception as exc:
+        print(f"[helios-move] ACP callback failed for {action_id}: {exc}", flush=True)
 
-    def __init__(self, plugin_config, namespace=None, executor=None, *, link=None, notify=acp_notify):
-        config = plugin_config
-        super().__init__(config, link=link, notify=notify)
-        if _number(config, "relative_confidence_min", 0.5) < 0:
-            raise ValueError("relative_confidence_min must be nonnegative")
-        self.limits = Limits(
-            linear=min(_number(config, "relative_max_lin", 0.3), self._max_linear),
-            angular=min(_number(config, "relative_max_ang", 30), self._max_angular_deg),
-            linear_accel=_number(config, "relative_linear_accel", 0.4),
-            angular_accel=_number(config, "relative_angular_accel", 45),
-            linear_decel=min(Limits.linear_decel, _number(config, "chassis_linear_decel_m_s2", 0.5)),
-            angular_decel=min(
-                Limits.angular_decel,
-                _number(config, "chassis_angular_decel_deg_s2", 60),
-            ),
-            corrections=config.get("relative_max_corrections", 5),
-        )
+
+class HeliosRelativeMove:
+    def __init__(self, config, namespace=None, ros2=None, *, popen=subprocess.Popen, notify=acp_notify):
+        self._host = config.get("odometry_sdk_host", "192.168.0.100")
+        self._port = int(config.get("odometry_sdk_port", 9003))
+        self._max_linear = float(config.get("relative_max_linear_m_s", 0.3))
+        self._max_angular = float(config.get("relative_max_angular_deg_s", 30))
+        self._popen, self._notify = popen, notify
+        self._lock = threading.Lock()
+        self._proc = None
 
     def get_tools(self):
-        axis = {
-            "type": "number",
-            "minimum": -5,
-            "maximum": 5,
-            "default": 0,
-            "anyOf": [{"const": 0}, {"maximum": -0.05}, {"minimum": 0.05}],
-            "description": "Metres in the starting body frame. Zero or magnitude 0.05 to 5.",
-        }
-        yaw = {
-            "type": "number",
-            "minimum": -360,
-            "maximum": 360,
-            "description": "Signed relative rotation in degrees, positive counterclockwise.",
-        }
-        moves = ["x_m", "y_m", "yaw_deg"] if self._allow_lateral else ["x_m", "yaw_deg"]
-        params = {"move": moves, "rotate": ["angle_deg"], "stop_move": [], "status": []}
+        distance = {"type": "number", "minimum": -MAX_DISTANCE_M, "maximum": MAX_DISTANCE_M, "default": 0}
         schema = {
             "type": "object",
             "required": ["action"],
             "properties": {
-                "action": {"type": "string", "enum": list(params)},
-                "x_m": axis,
-                **({"y_m": axis} if self._allow_lateral else {}),
-                "yaw_deg": {**yaw, "default": 0},
-                "angle_deg": yaw,
+                "action": {"type": "string", "enum": ["move", "stop_move"]},
+                "x_m": {**distance, "description": "Forward metres, starting body frame"},
+                "y_m": {**distance, "description": "Left metres, starting body frame"},
+                "yaw_deg": {"type": "number", "minimum": -MAX_YAW_DEG, "maximum": MAX_YAW_DEG,
+                            "default": 0, "description": "Final turn in degrees, counterclockwise positive"},
             },
-            "x-action-params": {k: {"params": v} for k, v in params.items()},
+            "x-action-params": {"move": {"params": ["x_m", "y_m", "yaw_deg"]}, "stop_move": {"params": []}},
             "x-resource": "base",
-            "x-hooks": {"on_interrupt_motion": {"action": "stop_move"}},
-            "x-completion": {
-                "actions": ["move", "rotate"],
-                "timeout": MOVE_COMPLETION_TIMEOUT_S,
-                "grace": MOVE_COMPLETION_GRACE_S,
-            },
+            "x-completion": {"actions": ["move"], "timeout": COMPLETION_TIMEOUT_S},
+            "x-hooks": {"on_interrupt_motion": {"action": "stop_move"},
+                        "on_interrupt_all": {"action": "stop_move"}},
         }
-        return [
-            tool(
-                self.PREFIX,
-                "actuator",
-                "Translate forward/left from the starting pose, then turn "
-                "and verify the settled endpoint using chassis feedback.",
-                schema,
-            )
-        ]
+        return [tool("loco_relative_move", "actuator",
+                     "Move the base by x_m forward and y_m left, then turn yaw_deg; completes once "
+                     "the settled pose is within 3 cm and 1.5° of the target.", schema)]
+
+    def start(self):
+        pass
+
+    def stop(self):
+        self._stop_move()
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
-        if action == "stop":
-            self._stop_motion()
-            return {"state": "idle"}
-        if action == "stop_move":
-            result = self._stop_motion()
-            return {**result, "state": "idle" if result["stopped"] else "stopping"}
-        if action in ("status", "info"):
-            with self._lock:
-                active = self._active
-                progress = getattr(self.link, "relative_progress", {})
-                if active:
-                    state = (
-                        progress
-                        if progress.get("action_id") == active["id"]
-                        else {
-                            "action_id": active["id"],
-                            "phase": "starting",
-                            "target": None,
-                            "error": None,
-                            "pose_source": None,
-                            "confidence": None,
-                        }
-                    )
-                    return {"state": "running", **state, "last_result": self.last_relative}
-                return {"state": "idle", "base_busy": bool(active), "last_result": self.last_relative}
-        if action not in ("rotate", "move"):
-            raise ValueError(f"unknown relative motion action: {action}")
-        x = y = 0.0
-        if action == "rotate":
-            yaw = _number(args, "angle_deg", None)
-        else:
-            x, y = _number(args, "x_m"), _number(args, "y_m")
-            if any(v and not 0.05 <= abs(v) <= 5 for v in (x, y)):
-                raise ValueError("each translation axis must be zero or 0.05 to 5 m in magnitude")
-            if y and not self._allow_lateral:
-                raise ValueError("lateral movement is disabled")
-            yaw = _number(args, "yaw_deg")
-        if abs(yaw) > 360:
-            raise ValueError("relative angle must be within ±360 degrees")
-        budget = self.limits.budget(x, y, yaw)
-        if budget > MOVE_MAX_DURATION_S:
-            raise ValueError("configured speeds would exceed the Core completion budget")
-        command = dict(
-            op="relative_move",
-            x_m=x,
-            y_m=y,
-            yaw_deg=yaw,
-            duration_s=budget,
-            limits=asdict(self.limits),
-            lateral=self._allow_lateral,
-        )
-        return self.submit_motion(command)
+        if action in ("stop", "stop_move"):
+            return {"state": "idle", "stopped": self._stop_move()}
+        if action != "move":
+            raise ValueError(f"unknown action: {action}")
+        x, y, yaw = (args.get(key, 0) for key in ("x_m", "y_m", "yaw_deg"))
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                   for v in (x, y, yaw)):
+            raise ValueError("x_m, y_m and yaw_deg must be finite numbers")
+        if max(abs(x), abs(y)) > MAX_DISTANCE_M or abs(yaw) > MAX_YAW_DEG:
+            raise ValueError(f"x_m/y_m are limited to ±{MAX_DISTANCE_M:g} m and yaw_deg to ±{MAX_YAW_DEG:g}°")
+        timeout = OVERHEAD_S + 2 * (math.hypot(x, y) / self._max_linear + abs(yaw) / self._max_angular)
+        if timeout > COMPLETION_TIMEOUT_S - 2 * STOP_GRACE_S:
+            raise ValueError("move would exceed the completion timeout at the configured speeds")
+        action_id = f"helios_move_{uuid4().hex[:12]}"
+        with self._lock:
+            if self._proc is not None:
+                return {"error": "the base is already moving; send stop_move first"}
+            self._proc = self._popen(
+                ["/opt/sdk-python/bin/python3.12", "-P", str(Path(__file__).with_name("relative_move_worker.py")),
+                 self._host, str(self._port), str(x), str(y), str(yaw),
+                 str(self._max_linear), str(self._max_angular), str(timeout)],
+                env={**os.environ, "PYTHONPATH": "/opt/vmr-sdk/lib", "LD_LIBRARY_PATH": "/opt/vmr-sdk/lib"},
+                stdout=subprocess.PIPE, text=True)
+            proc = self._proc
+        threading.Thread(target=self._wait, args=(proc, action_id, timeout), daemon=True).start()
+        return {"state": "running", "action_id": action_id}
+
+    def _wait(self, proc, action_id, timeout):
+        try:
+            output, _ = proc.communicate(timeout=timeout + 10)
+            reply = json.loads(output.strip().splitlines()[-1])
+            status, result = reply["status"], reply["result"]
+        except subprocess.TimeoutExpired:
+            self._terminate(proc)
+            status, result = "error", {"stop_reason": "worker_timeout"}
+        except (IndexError, ValueError, KeyError, TypeError):
+            status, result = "error", {"stop_reason": f"worker exited with code {proc.returncode}"}
+        with self._lock:
+            if self._proc is proc:
+                self._proc = None
+        print(f"[helios-move] {action_id} {status} {json.dumps(result)}", flush=True)
+        self._notify(action_id, status, result)
+
+    def _stop_move(self):
+        with self._lock:
+            proc = self._proc
+        if proc is None or proc.poll() is not None:
+            return False
+        threading.Thread(target=self._terminate, args=(proc,), daemon=True).start()
+        return True
+
+    @staticmethod
+    def _terminate(proc):
+        """SIGTERM lets the worker zero the speed and release control; kill if it hangs."""
+        try:
+            proc.terminate()
+            proc.wait(STOP_GRACE_S)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        except ProcessLookupError:
+            pass

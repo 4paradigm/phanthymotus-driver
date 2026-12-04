@@ -1,0 +1,291 @@
+"""One relative chassis move, run with the vendor SDK's CPython 3.12 (see relative_move.py).
+
+argv: host port x_m y_m yaw_deg max_linear_m_s max_angular_deg_s timeout_s.
+Prints one JSON result line on stdout and exits; SIGTERM cancels the move.
+"""
+
+import json
+import math
+import os
+import signal
+import sys
+import threading
+import time
+
+POS_TOL = 0.03
+YAW_TOL = math.radians(1.5)
+FRESH_S = 0.3              # a pose older than this stops the move
+JUMP_M, JUMP_RAD = 0.2, math.radians(10)  # larger steps between samples are rejected
+CONFIDENCE_MIN = 0.5
+LINEAR_ACCEL, LINEAR_DECEL = 0.4, 0.25      # m/s²; 0.36 m/s measured to coast 0.12 m
+ANGULAR_ACCEL, ANGULAR_DECEL = math.radians(45), math.radians(29)
+MIN_LINEAR, MIN_ANGULAR = 0.02, math.radians(2)
+HEADING_GAIN = 1.5
+SETTLE_WINDOW_S, SETTLE_LIMIT_S = 0.3, 3.0
+SETTLE_M, SETTLE_RAD = 0.005, math.radians(0.4)
+STALL_S = 5.0              # covers motor wake-up and wheel steering before the base moves
+CORRECTIONS = 5
+RATE_HZ = 50               # the vendor wants more than 20 Hz
+ACQUIRE_ATTEMPTS = 3       # set_third_speed_ctrl times out while idle motors wake
+# A waking base briefly reports level 1 with these (module, code) pairs: motors resting,
+# not enabled, brake; 116/1 is the always-present scheduler heartbeat.
+WAKE_CODES = frozenset({(2, 1), (2, 2), (2, 7), (116, 1)})
+WAKE_S = 2.0
+
+
+class Stopped(Exception):
+    pass
+
+
+def rotate(x, y, angle):
+    c, s = math.cos(angle), math.sin(angle)
+    return c * x - s * y, s * x + c * y
+
+
+class Feedback:
+    """Latest fresh pose per source, with yaw unwrapped so a 360° turn stays measurable."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.poses = {}
+
+    def on_odom(self, sample):
+        self.update("odometry", sample, True)
+
+    def on_loc(self, sample):
+        self.update("localization", sample,
+                    sample.status == 0 and sample.confidence >= CONFIDENCE_MIN)
+
+    def update(self, source, sample, healthy):
+        x, y, theta, stamp = sample.x, sample.y, sample.theta, sample.timestamp_ns
+        with self.lock:
+            old = self.poses.get(source)
+            if old and stamp <= old[3]:
+                return
+            if not healthy or not all(map(math.isfinite, (x, y, theta))):
+                self.poses.pop(source, None)
+                return
+            if old:
+                step = math.remainder(theta - old[2], math.tau)
+                if math.hypot(x - old[0], y - old[1]) > JUMP_M or abs(step) > JUMP_RAD:
+                    self.poses.pop(source, None)
+                    return
+                theta = old[2] + step
+            self.poses[source] = (x, y, theta, stamp, self.clock())
+
+    def pose(self, source):
+        with self.lock:
+            pose = self.poses.get(source)
+        if pose and self.clock() - pose[4] <= FRESH_S:
+            return pose[:3]
+        return None
+
+
+class Controller:
+    """Translate holding the heading, turn, settle, then correct the residual."""
+
+    def __init__(self, feedback, send, blocked, stop, max_linear, max_angular,
+                 clock=time.monotonic, sleep=time.sleep):
+        self.feedback, self.send, self.blocked, self.stop = feedback, send, blocked, stop
+        self.max_linear, self.max_angular = max_linear, max_angular
+        self.clock, self.sleep, self.period = clock, sleep, 1.0 / RATE_HZ
+        self.source = self.start = self.target = self.pose = None
+        self.corrections = 0
+
+    def run(self, x, y, yaw_deg, timeout_s):
+        self.deadline = self.clock() + timeout_s
+        self.driving_since = self.clock()
+        self.source = "localization" if self.feedback.pose("localization") else "odometry"
+        try:
+            self.start = self._read()
+            dx, dy = rotate(x, y, self.start[2])
+            self.target = (self.start[0] + dx, self.start[1] + dy,
+                           self.start[2] + math.radians(yaw_deg))
+            heading = self.start[2]
+            for attempt in range(CORRECTIONS + 1):
+                self.corrections = attempt
+                if self._error()[0] > POS_TOL:
+                    self._translate(heading)
+                if abs(self._error()[1]) > YAW_TOL:
+                    self._rotate()
+                    heading = self.target[2]
+                self._settle()
+                distance, yaw_error = self._error()
+                if distance <= POS_TOL and abs(yaw_error) <= YAW_TOL:
+                    return "completed", self.result("target_reached")
+            return "error", self.result("tolerance_not_reached")
+        except Stopped as reason:
+            return ("cancelled" if str(reason) == "cancelled" else "error"), self.result(str(reason))
+
+    def result(self, reason):
+        def record(pose):
+            return pose and {"x_m": round(pose[0], 4), "y_m": round(pose[1], 4),
+                             "yaw_deg": round(math.degrees(pose[2]), 2)}
+        error = None
+        if self.pose and self.target:
+            forward, left = rotate(self.target[0] - self.pose[0], self.target[1] - self.pose[1],
+                                   -self.start[2])
+            error = {"forward_m": round(forward, 4), "left_m": round(left, 4),
+                     "yaw_deg": round(math.degrees(self._error()[1]), 2)}
+        return {"stop_reason": reason, "pose_source": self.source, "corrections": self.corrections,
+                "start_pose": record(self.start), "final_pose": record(self.pose), "error": error}
+
+    def _read(self):
+        if self.stop.is_set():
+            raise Stopped("cancelled")
+        why = self.blocked(self.clock() - self.driving_since < WAKE_S)
+        if why:
+            raise Stopped(why)
+        if self.clock() > self.deadline:
+            raise Stopped("timeout")
+        pose = self.feedback.pose(self.source)
+        if pose is None:
+            raise Stopped("feedback_unavailable")
+        self.pose = pose
+        return pose
+
+    def _error(self):
+        return (math.hypot(self.target[0] - self.pose[0], self.target[1] - self.pose[1]),
+                self.target[2] - self.pose[2])
+
+    def _command(self, vx, vy, wz):
+        if not self.send(vx, vy, wz):
+            raise Stopped("speed_command_failed")
+        self.sleep(self.period)
+
+    def _drive(self, remaining, command, tolerance, accel, decel, cap, floor):
+        speed, best, progress_at = 0.0, math.inf, self.clock()
+        while True:
+            self._read()
+            left = remaining()
+            if left <= tolerance / 2:
+                return
+            if best - left > tolerance / 4:
+                best, progress_at = left, self.clock()
+            elif self.clock() - progress_at > STALL_S:
+                raise Stopped("no_progress")
+            speed = min(cap, speed + accel * self.period, math.sqrt(2 * decel * left))
+            self._command(*command(max(floor, speed)))
+
+    def _translate(self, heading):
+        def command(speed):
+            dx, dy = self.target[0] - self.pose[0], self.target[1] - self.pose[1]
+            distance = math.hypot(dx, dy)
+            vx, vy = rotate(dx / distance * speed, dy / distance * speed, -self.pose[2])
+            hold = HEADING_GAIN * (heading - self.pose[2])
+            return vx, vy, max(-self.max_angular, min(self.max_angular, hold))
+        self._drive(lambda: self._error()[0], command, POS_TOL, LINEAR_ACCEL, LINEAR_DECEL,
+                    self.max_linear, MIN_LINEAR)
+
+    def _rotate(self):
+        sign = math.copysign(1, self._error()[1])
+        self._drive(lambda: sign * self._error()[1], lambda speed: (0.0, 0.0, sign * speed),
+                    YAW_TOL, ANGULAR_ACCEL, ANGULAR_DECEL, self.max_angular, MIN_ANGULAR)
+
+    def _settle(self):
+        since = self.clock()
+        anchor, anchor_at = self._read(), since
+        while self.clock() - since < SETTLE_LIMIT_S:
+            self._command(0.0, 0.0, 0.0)
+            pose = self._read()
+            if (math.hypot(pose[0] - anchor[0], pose[1] - anchor[1]) > SETTLE_M
+                    or abs(pose[2] - anchor[2]) > SETTLE_RAD):
+                anchor, anchor_at = pose, self.clock()
+            elif self.clock() - anchor_at >= SETTLE_WINDOW_S:
+                return
+        raise Stopped("not_settled")
+
+
+class Exceptions:
+    """Chassis exception level; unknown or non-zero blocks motion, except a waking base."""
+
+    def __init__(self):
+        self.level, self.codes = None, frozenset()
+        self.seen = threading.Event()
+
+    def on_state(self, info):
+        level = int(getattr(info.robot_exception, "value", info.robot_exception))
+        codes = frozenset((e.exception_moudle, e.exception_code) for e in info.exceptions or [])
+        self.level, self.codes = level, codes  # vendor spelling: exception_moudle
+        self.seen.set()
+
+    def blocked(self, waking=False):
+        level, codes = self.level, self.codes
+        if level == 0 or (waking and level == 1 and codes <= WAKE_CODES):
+            return None
+        return f"chassis_exception level={level} codes={sorted(codes)}"
+
+
+def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s):
+    # Vendor native code writes diagnostics to fd 1; keep fd 1 for the result only.
+    out = os.fdopen(os.dup(1), "w")
+    os.dup2(2, 1)
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+
+    def finish(status, result):
+        out.write(json.dumps({"status": status, "result": result}) + "\n")
+        out.flush()
+        return 0
+
+    import exception
+    import localization
+    import nav
+    import odometry
+    import py_client_common as rpc
+
+    config = rpc.ClientConfig()
+    config.ip, config.port = host, int(port)
+    config.connect_timeout_ms = config.call_timeout_ms = 3000
+    if not rpc.init_client(config):
+        return finish("error", {"stop_reason": f"cannot connect to chassis {host}:{port}"})
+    if not (nav.has_nav_dev() and exception.has_exception_dev()):
+        return finish("error", {"stop_reason": "chassis has no navigation or exception device"})
+    feedback, exceptions = Feedback(), Exceptions()
+    exception.exception_state(exceptions.on_state)
+    if odometry.has_odom_dev():
+        odometry.odom_state(feedback.on_odom)
+    if localization.has_location_dev():
+        localization.loc_state(feedback.on_loc)
+    until = time.monotonic() + 3.0
+    while time.monotonic() < until and not stop.is_set() and not (
+            exceptions.seen.is_set() and (feedback.pose("localization") or feedback.pose("odometry"))):
+        time.sleep(0.05)
+    if stop.is_set():
+        return finish("cancelled", {"stop_reason": "cancelled"})
+    if exceptions.blocked() or not (feedback.pose("localization") or feedback.pose("odometry")):
+        reason = exceptions.blocked() or "feedback_unavailable"
+        return finish("error", {"stop_reason": reason})
+
+    def twist(vx, vy, wz):
+        command = nav.Twist()
+        command.linear, command.angular = nav.Vector3(), nav.Vector3()
+        command.linear.x, command.linear.y, command.linear.z = vx, vy, 0.0
+        command.angular.x, command.angular.y, command.angular.z = 0.0, 0.0, wz
+        return command
+
+    for _ in range(ACQUIRE_ATTEMPTS):
+        if stop.is_set() or nav.set_third_speed_ctrl():
+            break
+        time.sleep(0.5)
+    else:
+        nav.close_third_speed_ctrl()  # a timed-out acquire may still have bound control
+        return finish("error", {"stop_reason": "speed control not acquired"})
+    try:
+        controller = Controller(feedback, lambda *v: nav.send_third_expected_speed(twist(*v)),
+                                exceptions.blocked, stop, float(max_linear),
+                                math.radians(float(max_angular_deg)))
+        status, result = controller.run(float(x), float(y), float(yaw_deg), float(timeout_s))
+    finally:
+        try:
+            for _ in range(5):
+                nav.send_third_expected_speed(twist(0.0, 0.0, 0.0))
+                time.sleep(1.0 / RATE_HZ)
+        finally:
+            nav.close_third_speed_ctrl()
+    return finish(status, result)
+
+
+if __name__ == "__main__":
+    sys.exit(main(*sys.argv[1:]))
