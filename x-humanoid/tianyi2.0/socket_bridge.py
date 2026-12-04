@@ -66,15 +66,12 @@ def _is_hardware_depth(topic: str) -> bool:
 
 
 def _outbound_qos(topic: str, requested=None) -> QoSProfile:
-    """Keep only the newest hardware-depth frame on the domain-42 side.
+    """Keep hardware depth, native PointCloud2 and its metadata newest-only.
 
-    Existing bridged topics retain the historical depth=200 behaviour.  The
-    hardware depth stream is different: every frame replaces the previous one,
-    and replaying an old FIFO after a short DDS stall is actively harmful to
-    navigation.  New clients carry their requested queue depth in metadata;
-    old clients for this one topic still get the safe depth=1 default.
+    Other outbound topics retain the bridge's historical depth=200 queue.
     """
-    if _is_hardware_depth(topic):
+    if _is_hardware_depth(topic) or topic.endswith((
+            "/camera/head/points_native", "/camera/head/points_native/metadata")):
         requested = requested or {}
         depth = max(1, min(int(requested.get("depth", 1) or 1), 1))
         return QoSProfile(
@@ -144,9 +141,6 @@ class TopicHandler:
             context=ctx,
         )
 
-        # Keep BEST_EFFORT to match Agent Core.  Hardware depth additionally
-        # preserves its newest-only queue depth instead of inheriting the
-        # generic bridge's depth=200 FIFO.
         qos = _outbound_qos(topic, qos_spec)
 
         self.pub = self.node.create_publisher(self.msg_class, topic, qos)

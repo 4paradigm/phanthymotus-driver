@@ -731,14 +731,14 @@ def test_timing_separates_input_ttl_age_from_receipt_watchdog_budget(setup):
     assert plugin._backend.deadlines[-1] == pytest.approx(original["stamp_ms"] + 90 + 500, abs=1)
 
 
-@pytest.mark.parametrize("age_ms,accepted", [(600, True), (601, False), (830, False)])
+@pytest.mark.parametrize("age_ms,accepted", [(650, True), (800, True), (801, False), (850, False)])
 def test_tianyi_navigation_enforces_observation_age_limit(setup, age_ms, accepted):
     plugin = start(setup)
     now = int(setup.clock.time() * 1000)
     send(plugin, command(setup, obs_stamp_ms=now - age_ms))
     assert bool(plugin._counts["accepted"]) is accepted
     rate = plugin._info()["control_interface"]["rate"]
-    assert rate["max_obs_age_ms"] == 600
+    assert rate["max_obs_age_ms"] == 800
     assert "max_feedback_gap_ms" not in rate
 
 

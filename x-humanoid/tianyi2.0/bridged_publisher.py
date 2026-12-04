@@ -61,6 +61,12 @@ class BridgedPublisher:
         self.topic = topic
         self.qos = qos
         self._socket = None
+        self._frame_write_timeout = None
+        if topic.endswith("/camera/rgbd/body_mount"):
+            self._frame_write_timeout = 0.05
+        elif topic.endswith(("/camera/head", "/camera/head/depth")):
+            # A blocked bridge must release the image worker within its freshness budget.
+            self._frame_write_timeout = 0.5
         self._connected = False
         self._msg_count = 0
         self._send_lock = threading.Lock()  # Protect socket send operations
@@ -92,8 +98,7 @@ class BridgedPublisher:
                     return False
 
                 self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                mount_topic = self.topic.endswith("/camera/rgbd/body_mount")
-                if mount_topic:
+                if self._frame_write_timeout is not None:
                     self._socket.settimeout(0.5)
                 self._socket.connect(self.socket_path)
 
@@ -127,7 +132,7 @@ class BridgedPublisher:
                 metadata_bytes = json.dumps(metadata).encode("utf-8")
                 self._socket.sendall(struct.pack("<I", len(metadata_bytes)))
                 self._socket.sendall(metadata_bytes)
-                if mount_topic:
+                if self._frame_write_timeout is not None:
                     self._socket.setblocking(False)
 
                 # Only mark connected after metadata is successfully sent
@@ -169,16 +174,16 @@ class BridgedPublisher:
             # Use lock to prevent interleaving when multiple threads publish to same topic
             with self._send_lock:
                 header = struct.pack("<I", len(serialized))
-                if self.topic.endswith("/camera/rgbd/body_mount"):
+                if self._frame_write_timeout is not None:
                     frame = memoryview(header + serialized)
                     offset = 0
-                    deadline = time.monotonic() + 0.05
+                    deadline = time.monotonic() + self._frame_write_timeout
                     while offset < len(frame):
                         if offset:
                             # Finish this partial frame before another header can be sent.
                             timeout = deadline - time.monotonic()
                             if timeout <= 0 or not select.select([], [self._socket], [], timeout)[1]:
-                                raise ConnectionResetError("partial camera mount write timed out")
+                                raise ConnectionResetError("partial camera frame write timed out")
                         try:
                             sent = self._socket.send(frame[offset:])
                         except BlockingIOError:
@@ -186,7 +191,7 @@ class BridgedPublisher:
                                 return False
                             continue
                         if sent == 0:
-                            raise ConnectionResetError("camera mount socket closed")
+                            raise ConnectionResetError("camera socket closed")
                         offset += sent
                 else:
                     self._socket.sendall(header)

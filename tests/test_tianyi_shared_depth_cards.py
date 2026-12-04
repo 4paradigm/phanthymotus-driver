@@ -29,6 +29,36 @@ def test_depth_is_published_on_original_topic_with_matching_camera_info(source):
     assert '/test/camera/rgbd/depth' not in source.pub_node.publishers
 
 
+def test_changed_depth_optics_stop_the_public_card_before_next_pair(source):
+    from test_tianyi_rgbd_camera import info
+
+    source.managed = True
+    source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP - 1))
+    card = m.RgbdInputCard(source, 'depth')
+    card.start()
+    for kind in ('color', 'depth'):
+        source._info(kind, info(frame='head_optical'))
+    header = NS(frame_id='head_optical', stamp=NS(sec=STAMP // 10**9, nanosec=STAMP % 10**9))
+    color = NS(header=header, width=640, height=480, step=1920, encoding='bgr8',
+               data=bytes(1920 * 480))
+    depth = NS(header=header, width=640, height=480, step=1280, encoding='16UC1',
+               is_bigendian=False, data=bytes(1280 * 480))
+    source._image('color', color)
+    source._image('depth', depth)
+    source._work()
+    before = card.dispatch('info', {})
+    assert before['state'] == 'running'
+
+    source._info('depth', info(focal=500, frame='head_optical'))
+    source._image('depth', depth)
+    after = card.dispatch('info', {})
+    assert after['state'] == 'unavailable'
+    assert 'calibration changed' in after['error']
+    assert after['camera_info'] == before['camera_info']
+    assert source.pending.empty()
+    assert [topic for topic, _ in source.events].count(source.depth_topic) == 1
+
+
 def test_original_three_cards_distribute_ports_without_new_depth_port(source):
     assert hasattr(m, 'RgbdInputCard')
     rgb = m.RgbdInputCard(source, 'color', Display('camera_head', '/test/camera/head', 'image/jpeg'))
@@ -220,8 +250,8 @@ def test_start_waits_through_transient_parameter_error_for_real_metadata(source)
         with source.lock:
             source.geometry = geometry
             source.registered = True
-            source.count = 1
             source.error = None
+        emit(source)
     worker = threading.Thread(target=ready)
     worker.start()
     try:
@@ -291,3 +321,175 @@ def test_imu_display_stop_waits_for_inflight_raw_publish(monkeypatch):
     before = len(published)
     display._on_camera_accel(msg)
     assert len(published) == before
+
+
+def test_stalled_image_publish_does_not_block_chassis_brake(source):
+    import threading
+    from test_tianyi_loco_servo import load_bundle
+
+    depth = m.RgbdInputCard(source, 'depth')
+    source.managed = True
+    source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
+    depth.start()
+    reached = threading.Event()
+    chassis = NS(get_tool=lambda: {'name': 'chassis_raw', 'type': 'actuator'},
+                 dispatch=lambda action, args: reached.set())
+    bundle = load_bundle()({'plugins': {}}, 'test', None, None)
+    bundle._plugins = [depth, chassis]
+    bundle.start_all()
+
+    writing, resume = threading.Event(), threading.Event()
+    original = source.depth_pub.publish
+    def stalled_publish(msg):
+        writing.set()
+        resume.wait()
+        return original(msg)
+    source.depth_pub.publish = stalled_publish
+    sender = threading.Thread(target=emit, args=(source,))
+    stopping = threading.Thread(target=depth.stop)
+    brake = threading.Thread(target=bundle.dispatch, args=('chassis_raw', {'action': 'brake'}))
+    sender.start()
+    try:
+        assert writing.wait(2)
+        stopping.start()
+        brake.start()
+        assert reached.wait(1)
+    finally:
+        resume.set()
+        sender.join(2)
+        if stopping.ident is not None:
+            stopping.join(2)
+        if brake.ident is not None:
+            brake.join(2)
+
+
+def test_depth_requires_own_accepted_output_after_each_start(source):
+    source.managed = True
+    source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
+    rgb, depth = m.RgbdInputCard(source, 'color'), m.RgbdInputCard(source, 'depth')
+    rgb.start()
+    depth.start()
+    accepted = source.depth_pub.publish
+    emit(source)
+    assert depth.dispatch('info', {})['state'] == 'running'
+    depth.stop()
+    depth.start()
+    assert depth.dispatch('info', {})['state'] == 'unavailable'
+    def drop(_msg):
+        source.stop_event.set()
+        return False
+    source.depth_pub.publish = drop
+    emit(source, STAMP+1)
+    assert rgb.dispatch('info', {})['state'] == 'running'
+    result = depth.dispatch('info', {})
+    assert result['state'] == 'unavailable'
+    assert not result['source_status']['first_calibrated_output']
+    assert result['source_status']['streams']['last_depth_timing'] is None
+    source.depth_pub.publish = accepted
+    emit(source, STAMP+2)
+    assert depth.dispatch('start', {})['state'] == 'running'
+
+
+def test_failed_first_depth_publish_keeps_source_waiting(source):
+    def drop(_msg):
+        source.stop_event.set()
+        return False
+    source.managed = True
+    source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
+    depth = m.RgbdInputCard(source, 'depth')
+    depth.start()
+    source.depth_pub.publish = drop
+    emit(source)
+    result = depth.dispatch('info', {})
+    assert result['state'] == 'unavailable'
+    assert source.count == 0
+    assert source.last_publish_ns is None
+
+
+def test_retry_after_capture_mount_setup_failed(source, monkeypatch):
+    source.stop()
+    source.managed = True
+    source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
+    depth = m.RgbdInputCard(source, 'depth')
+    constructor = m._TianyiBodyMount
+    attempts = []
+    def attach(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError('failed to initialize capture TF')
+        return constructor(*args, **kwargs)
+    monkeypatch.setattr(m, '_TianyiBodyMount', attach)
+    with pytest.raises(RuntimeError, match='initialize capture TF'):
+        depth.start()
+    assert not source.running
+    assert 'depth' not in source.clients
+    depth.stop()
+    depth.start()
+    assert source.running and source.worker.is_alive() and len(attempts) == 2
+
+
+def test_source_retry_preserves_successful_endpoint_registrations(source, monkeypatch):
+    from test_tianyi_rgbd_imu import CameraContext
+    ros = NS(ctx_tianyi=CameraContext(), ctx_core=None, executor_core=NS(add_node=lambda n: None))
+    fresh = m.RgbdCameraPlugin({'imu_enabled': False}, 'retry', ros, managed=True)
+    fresh.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
+    card = m.RgbdInputCard(fresh, 'depth')
+    original = fresh.sub_node.create_subscription
+    subscribed = []
+    failed = []
+    def subscribe(msg_type, topic, *args):
+        if not failed and topic.endswith('/depth/image_raw'):
+            failed.append(topic)
+            raise RuntimeError('failed to subscribe')
+        subscribed.append(topic)
+        return original(msg_type, topic, *args)
+    monkeypatch.setattr(fresh.sub_node, 'create_subscription', subscribe)
+    try:
+        with pytest.raises(RuntimeError, match='failed to subscribe'):
+            card.start()
+        card.start()
+        assert len(subscribed) == len(set(subscribed)) == 4
+    finally:
+        fresh.stop()
+        ros.ctx_tianyi.try_shutdown()
+        fresh._source_spin.join(2)
+
+
+def test_partial_mount_executor_setup_releases_its_publisher(source, monkeypatch):
+    from test_tianyi_rgbd_imu import CallbackExecutor
+
+    source.stop()
+    previous = len(source.pub_node.destroyed)
+    def fail(_executor, _node):
+        raise RuntimeError('cannot attach mount TF node')
+    monkeypatch.setattr(CallbackExecutor, 'add_node', fail)
+    with pytest.raises(RuntimeError, match='cannot attach mount TF node'):
+        source.start()
+    assert len(source.pub_node.destroyed) == previous + 1
+
+
+def test_cancelled_start_cannot_report_replacement_depth_as_ready(source, monkeypatch):
+    import threading
+
+    source.managed = True
+    source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
+    rgb, depth = m.RgbdInputCard(source, 'color'), m.RgbdInputCard(source, 'depth')
+    rgb.start()
+    waiting, resume = threading.Event(), threading.Event()
+    def wait_for_restart(_delay):
+        waiting.set()
+        resume.wait(2)
+    monkeypatch.setattr(m.time, 'sleep', wait_for_restart)
+    result = []
+    starter = threading.Thread(target=lambda: result.append(depth.dispatch('start', {})))
+    starter.start()
+    try:
+        assert waiting.wait(2)
+        depth.stop()
+        depth.start()
+        emit(source)
+    finally:
+        resume.set()
+        starter.join(2)
+    assert result[0]['state'] == 'idle'
+    assert depth.dispatch('info', {})['state'] == 'running'
