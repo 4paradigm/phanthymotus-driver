@@ -9,6 +9,8 @@
 | `camera_rgb` | sensor，支持多实例 | 选择一路彩色相机，标准 JPEG / FPS 视图，默认 15 fps |
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，合并为约 10 Hz 的 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
+| `mic` | sensor | AIUI 麦克风阵列选定声道，`audio/pcm-16k`，接 Perception ASR |
+| `speaker` | actuator | 播放 `audio/pcm-16k`（如 Perception TTS），见 [AUDIO_INTERFACE.md](AUDIO_INTERFACE.md) |
 
 ## 数据与单位
 
@@ -51,6 +53,10 @@
 缺失值保留 null，不补零。不推断 SOH、设计容量或充电状态。单体电压尺度依据实机原始值和总压一致性，仍需厂家明确单位确认。BMS 版本字符串仍会解析校验，但不再发布。协议、来源及限制见 [BATTERY_INTERFACE.md](BATTERY_INTERFACE.md)。
 
 关节默认 1 秒、电池默认 3 秒无有效报文即过期。断线、无效、过期或停止时清空相应数据；无关报文不刷新有效期。关节流的 `received_at_ms` 是 Driver 接收时间；`timestamp_ms` 是发布时刻。没有厂家采样时间，无法仅凭接收计数排除控制器内部数据冻结。
+
+## 麦克风与扬声器
+
+与 deep_robotics/s10_pro、unitree 的 `mic` / `speaker` 同一契约：ALSA `arecord` / `aplay`，16 kHz 单声道 S16_LE，每帧 512 样本（32 ms），`audio_msgs/msg/AudioChunk`、`format = "audio/pcm-16k"`。麦克风为科大讯飞 AIUI USB 阵列（`plughw:CARD=AIUIUSBMC`，8 声道），发布 `mic_channel` 指定的一路；扬声器经 Orin 板载声卡（`plughw:CARD=APE`）线路输出与自动功放播放，播放期间打开出厂静音的 `CVB-RT OUT`，停止后恢复；喇叭只接在线路输出一侧，单声道输入会复制成左右双声道再播放（现场 A/B 实测单声道无声）。卡片启动时才打开设备。详见 [AUDIO_INTERFACE.md](AUDIO_INTERFACE.md)。
 
 ## 画布与 Core 前端
 
@@ -103,7 +109,7 @@ The card starts the accelerometer and gyroscope streams. The Orbbec SDK also ope
 仓库根目录安装本 Driver 的 requirements 及 pytest 后执行：
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_camera.py tests/test_helios_dual_imu.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_camera.py tests/test_helios_dual_imu.py tests/test_helios_audio.py
 python scripts/check_service_yml.py rokae/helios
 ```
 

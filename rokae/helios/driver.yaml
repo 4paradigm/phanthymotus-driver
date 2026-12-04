@@ -6,7 +6,7 @@ hardware_model: helios-2.1
 image_name: rokae-helios
 port: 15747
 mcp_url: http://localhost:15747/mcp
-description: Read-only 20-axis joints, dual-battery status, upper-body RGB cameras and dual camera IMU
+description: 20-axis joints, dual-battery status, upper-body RGB cameras, dual camera IMU, microphone array and speaker
 build_context_extras:
   - ../../common
 cards:
@@ -14,4 +14,6 @@ cards:
   - {name: battery, type: sensor}
   - {name: camera_rgb, type: sensor}
   - {name: imu, type: sensor}
+  - {name: mic, type: sensor}
+  - {name: speaker, type: actuator}
   - {name: model, type: resource}
