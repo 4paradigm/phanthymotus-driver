@@ -3,10 +3,19 @@ primebot-q1:
   container_name: embodied-primebot-q1
   network_mode: host
   ipc: host
+  privileged: false
+  # When no ISP device is configured, keep the default RTSP deployment usable.
+  # The unused /dev/null mapping only grants access to the existing null device.
+  devices:
+    - "${Q1_CAMERA_ISP_DEVICE:-/dev/null}:/dev/q1-camera:rw"
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
   environment:
     FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
+    Q1_CAMERA_HOST: ${Q1_CAMERA_HOST:-}
+    Q1_CAMERA_ISP_DEVICE: ${Q1_CAMERA_ISP_DEVICE:+/dev/q1-camera}
+    Q1_CAMERA_ISP_FPS: ${Q1_CAMERA_ISP_FPS:-}
+    Q1_CAMERA_ISP_JPEG_QUALITY: ${Q1_CAMERA_ISP_JPEG_QUALITY:-}
   restart: always
   logging:
     driver: local

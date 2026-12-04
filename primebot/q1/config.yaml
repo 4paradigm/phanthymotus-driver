@@ -1,6 +1,14 @@
-name: PrimeBot Q1 Explorer Bundle
+name: "PrimeBot Q1 Explorer Bundle"
 mcp_port: 15748
 ros_namespace: primebot_q1
 ros:
   robot_domain_id: 0
   core_domain_id: 42
+camera_rgb:
+  host: 127.0.0.1
+  fps: 10
+  isp_fps: 15
+  isp_pipeline: latest_raw
+  isp_jpeg_quality: 55
+  max_width: 640
+  autostart: true
