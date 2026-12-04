@@ -152,6 +152,11 @@ class IntentControlPlugin(PiperPlugin):
         if name == CONTROL and action != 'set_gripper_opening':
             supplied.discard('width_mm')
             result.pop('width_mm', None)
+        if name == 'piper_photo':
+            inactive = set(schema['properties']) - allowed - {'action'}
+            supplied -= inactive
+            for key in inactive:
+                result.pop(key, None)
         # Core's generic output-topic discovery adds an empty input_topic to
         # Info for input-less cards. Accept only that read-only framework value;
         # movement requests retain strict parameter rejection.

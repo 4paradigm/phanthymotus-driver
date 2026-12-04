@@ -8,7 +8,7 @@ ARG PIPER_SDK_SHA256=89dfa296331abc04b8d7ca5ebbc4dbe21bed44e521e85e8c4716a81e413
 # The project base already contains these packages. Only an explicit alternate
 # base (for example amd64) needs to install missing packages.
 RUN missing=""; \
-    for package in python3-pip libusb-1.0-0 ros-humble-rmw-fastrtps-cpp ros-humble-sensor-msgs; do \
+    for package in python3-pip libusb-1.0-0 ros-humble-rmw-fastrtps-cpp ros-humble-sensor-msgs ffmpeg; do \
         dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed' \
             || missing="$missing $package"; \
     done; \
@@ -34,6 +34,7 @@ COPY intent_control.py intent_motion.py intent_monitor.py intent_teaching.py /wo
 COPY unified_control.py user_motion.py path_capability.py preset.py /work/agilex/piper/
 COPY completion.py /work/agilex/piper/
 COPY camera_live.py camera_worker.py camera_owner.py camera_depth.py /work/agilex/piper/
+COPY camera_recording.py /work/agilex/piper/
 COPY three_view_card.py /work/agilex/piper/
 COPY resource/ /work/agilex/piper/resource/
 COPY deploy/ /deploy/

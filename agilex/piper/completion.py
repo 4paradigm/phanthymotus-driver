@@ -105,9 +105,12 @@ class ActionCompletions:
                 return
 
 
-def run_async(runtime, name, action, args, *, error_text=str):
+def run_async(runtime, name, action, args, *, error_text=str, reservation=None, cancel=None):
     """Reserve once, publish one outcome, then deliver it outside the motion lock."""
-    reservation = runtime.operation(name, action)
+    if reservation is None:
+        reservation = runtime.operation(name, action)
+    if cancel is None:
+        cancel = runtime.cancel
     reservation.__enter__()
     action_id = f'{name}_{uuid4().hex}'
     completions = runtime.completions
@@ -128,7 +131,7 @@ def run_async(runtime, name, action, args, *, error_text=str):
         try:
             outcome.update(status='completed', result=runtime.dispatch_sync(action, dict(args)))
         except BaseException as exc:
-            cancelled = runtime.cancel.is_set()
+            cancelled = cancel.is_set()
             outcome.update(status='cancelled' if cancelled else 'error',
                            result={'state': 'cancelled' if cancelled else 'failed', 'error': error_text(exc)})
         finally:

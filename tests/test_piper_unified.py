@@ -104,6 +104,55 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual({(card['name'], card['type']) for card in definition['cards']},
                          {(tool['name'], tool['type']) for tool in bundle.get_all_tools()})
 
+    def test_record_video_requires_camera_consent_and_a_valid_duration(self):
+        args = {'action': 'record_video', 'capture_confirmed': True, 'filename': 'previous.jpg'}
+        with patch('agilex.piper.unified_control.record_video') as record:
+            self.runtime.camera_enabled = False
+            with self.assertRaisesRegex(RuntimeError, 'disabled'):
+                self.bundle.dispatch('piper_photo', args)
+            self.runtime.camera_enabled = True
+            with self.assertRaisesRegex(ValueError, 'capture_confirmed'):
+                self.bundle.dispatch('piper_photo', {**args, 'capture_confirmed': False})
+            with self.assertRaisesRegex(ValueError, 'duration_s'):
+                self.bundle.dispatch('piper_photo', {**args, 'duration_s': 31})
+            record.assert_not_called()
+
+    def test_video_uses_its_own_cancellation_and_preserves_arm_operation(self):
+        self.runtime.camera_enabled = True
+        self.runtime.color_camera.settings['enabled'] = True
+        self.runtime.config['async_actions'] = True
+        entered = threading.Event()
+
+        def record(latest, fps, data_dir, duration, cancel, lifecycle):
+            self.assertEqual(latest, self.runtime.color_camera.latest_frame)
+            self.assertEqual(fps, 10)
+            self.assertEqual(duration, 5)
+            entered.set()
+            if cancel.wait(3):
+                raise RuntimeError('Recording cancelled.')
+            raise AssertionError('Expected cancellation')
+
+        args = {'action': 'record_video', 'capture_confirmed': True}
+        with patch('agilex.piper.unified_control.record_video', side_effect=record):
+            with self.runtime.operation('arm_control', 'move'):
+                accepted = self.bundle.dispatch('piper_photo', args)
+                self.assertEqual(accepted['state'], 'running')
+                self.assertTrue(entered.wait(2))
+                with self.assertRaisesRegex(RuntimeError, 'already in progress'):
+                    self.bundle.dispatch('piper_photo', args)
+                stopped = self.bundle.dispatch('piper_photo', {'action': 'stop', 'duration_s': 5})
+                self.assertTrue(stopped['operation_stopping'])
+                self.assertFalse(self.runtime.cancel.is_set())
+                self.assertTrue(self.runtime.gate.locked())
+                self.runtime.completions.wait(4)
+        record = self.runtime.completions.snapshot()[-1]
+        self.assertEqual(record['action_id'], accepted['action_id'])
+        self.assertEqual(record['status'], 'cancelled')
+        result = self.bundle.dispatch('piper_photo', {'action': 'get_media_status', 'duration_s': 5})
+        self.assertEqual(result['last_action']['action_id'], accepted['action_id'])
+        self.assertEqual(result['last_action']['status'], 'cancelled')
+        self.assertEqual(self.sdk.calls, [])
+
     def test_start_status_and_default_selection_are_passive(self):
         self.call('start')
         self.assertFalse(self.call('select_action')['executed'])

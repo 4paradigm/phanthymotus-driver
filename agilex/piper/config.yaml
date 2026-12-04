@@ -31,6 +31,8 @@ mode:
   # reboot, reset or unexpected torque loss, with results recorded in acceptance.
   verified_teaching_firmwares: []
 camera:
+  # Optional Core-domain CompressedImage JPEG topic for photo and video.
+  media_topic: ""
   live:
     enabled: false
     width: 640

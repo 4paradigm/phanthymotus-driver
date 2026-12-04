@@ -3,17 +3,24 @@
 RealMan's shared-client / serialized submission / ACP completion architecture
 is retained through IntentControlPlugin; hardware commands remain PiPER SDK.
 """
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict
+from datetime import datetime, timezone
+import re
+from threading import Event
 import time
+from uuid import uuid4
 
 from common.vendor_runtime import action_schema
+from agilex.piper.camera_recording import MAX_DURATION_S, ENCODE_TIMEOUT_S, record_video, rgb_topic, wait_for_frame
 from agilex.piper.intent_control import CONTROL, IntentControlPlugin, public_error
 from agilex.piper.intent_motion import (DirectionUnavailable, checked_state, cartesian_start_check,
                                        end_pose, JOG_SPEED_PERCENT)
 from agilex.piper.intent_teaching import exit_teaching_and_hold
 from agilex.piper.path_capability import path_capability, adapter_serial
 from agilex.piper.completion import ActionCompletions, run_async
+from agilex.piper.runtime import confirm
 from agilex.piper.user_motion import (vector, target_pose, joint_target, execute_target,
                                      tcp_transform, Transform, failure_feedback, require_controller_idle)
 
@@ -39,6 +46,43 @@ class UnifiedControlPlugin(IntentControlPlugin):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.completions = ActionCompletions(self)
+        self.color_camera = None
+        self._record_cancel = None
+        self.media_topic = self.config.get('camera', {}).get('media_topic', '')
+        if not isinstance(self.media_topic, str) or (self.media_topic and
+                not re.fullmatch(r'(?:/[A-Za-z_][A-Za-z0-9_]*)+', self.media_topic)):
+            raise ValueError('camera.media_topic must be empty or an absolute ROS topic.')
+
+    @contextmanager
+    def _media_source(self):
+        if self.media_topic:
+            with rgb_topic(self.ros2, self.media_topic) as latest:
+                yield latest, 10
+        else:
+            if self.color_camera is None or not self.color_camera.settings['enabled']:
+                raise RuntimeError('Start On camera or configure an existing RGB topic before recording.')
+            yield self.color_camera.latest_frame, min(self.color_camera.settings['fps'], 10)
+
+    def _capture_from_topic(self, args):
+        if not self.camera_enabled:
+            raise RuntimeError('Camera capture is disabled in deployment configuration.')
+        confirm(args, 'capture_confirmed')
+        with self.operation('piper_photo', 'capture'), self._media_source() as (latest, _):
+            payload, stamp = wait_for_frame(latest, self.cancel)
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            path = self.data_dir / f'rgb_{uuid4().hex}.jpg'
+            try:
+                path.write_bytes(payload)
+                if self.cancel.is_set():
+                    raise RuntimeError('Capture cancelled.')
+                self.publish_photo(path)
+            except BaseException:
+                path.unlink(missing_ok=True)
+                raise
+            return {'state': 'completed', 'media_type': 'photo', 'output': str(path), 'filename': path.name,
+                    'captured_at': datetime.fromtimestamp(stamp, timezone.utc).isoformat(),
+                    'source_topic': self.media_topic, 'camera_accessed': False, 'arm_moved': False,
+                    'topic_out': [{'topic': self.topic, 'format': 'image/jpeg'}]}
 
     def run_async(self, name, action, args):
         return run_async(self, name, action, args, error_text=public_error)
@@ -49,6 +93,47 @@ class UnifiedControlPlugin(IntentControlPlugin):
     def stop(self):
         super().stop()
         self.completions.wait()
+
+    @contextmanager
+    def _recording(self, cancel):
+        with self.lifecycle:
+            if self.closed or 'piper_photo' in self.stopped_cards:
+                raise RuntimeError('Start Camera and photos before recording.')
+            if self._record_cancel is not None:
+                raise RuntimeError('A video recording is already in progress.')
+            self._record_cancel = cancel
+        try:
+            yield
+        finally:
+            with self.lifecycle:
+                self._record_cancel = None
+
+    def request_stop(self, name=None):
+        result = super().request_stop(name)
+        if name in (None, 'piper_photo'):
+            with self.lifecycle:
+                if self._record_cancel is not None:
+                    self._record_cancel.set()
+                    result['operation_stopping'] = True
+        return result
+
+    def dispatch(self, action, args):
+        if args.get('_tool_name') != 'piper_photo' or action != 'record_video':
+            return super().dispatch(action, args)
+        args = self._args('piper_photo', action, args)
+        if not self.camera_enabled:
+            raise RuntimeError('Camera capture is disabled in deployment configuration.')
+        confirm(args, 'capture_confirmed')
+        cancel = Event()
+        reservation = self._recording(cancel)
+        if self.config.get('async_actions', True):
+            result = run_async(self, 'piper_photo', action, args, error_text=public_error,
+                               reservation=reservation, cancel=cancel)
+            if result['state'] == 'running':
+                result['reminder'] = 'Recording started. View last result to check the saved file.'
+            return result
+        with reservation:
+            return self.dispatch_sync(action, args)
 
     def return_preset(self):
         # Only an explicitly recorded new preset overrides the SDK zero target.
@@ -162,6 +247,25 @@ class UnifiedControlPlugin(IntentControlPlugin):
                               + 'Reset returns to the joint position reported in Get status and its action description, with the gripper unchanged. '
                               + 'Set gripper uses the opening width in millimetres. '
                               + 'Keep the workspace clear; a numeric target may still be unreachable.')
+        photo = next(t for t in tools if t['name'] == 'piper_photo')
+        photo_schema = photo['inputSchema']
+        photo['description'] = 'Capture a photo, record an MP4 from the configured RGB feed, or import an image.'
+        action_field = photo_schema['properties']['action']
+        action_field['enum'].append('record_video')
+        action_field['oneOf'].append({'const': 'record_video', 'title': 'Record video'})
+        if self.config.get('async_actions', True):
+            action_field['enum'].append('get_media_status')
+            action_field['oneOf'].append({'const': 'get_media_status', 'title': 'View last result'})
+            photo_schema['x-action-params']['get_media_status'] = {
+                'params': [], 'description': 'Show the last completed photo or video action.'}
+        photo_schema['x-action-params']['record_video'] = {
+            'params': ['duration_s', 'capture_confirmed'],
+            'description': 'Record a short video from the active RGB camera.'}
+        photo_schema['properties']['duration_s'] = {
+            'type': 'integer', 'default': 5, 'minimum': 1, 'maximum': MAX_DURATION_S,
+            'title': 'Duration (seconds)'}
+        photo_schema['x-completion']['actions'].append('record_video')
+        photo_schema['x-completion']['timeout'] = MAX_DURATION_S + ENCODE_TIMEOUT_S + 15
         return tools
 
     def _args(self, name, action, args):
@@ -224,6 +328,15 @@ class UnifiedControlPlugin(IntentControlPlugin):
         return result
 
     def dispatch_sync(self, action, args):
+        if args.get('_tool_name') == 'piper_photo':
+            if action == 'get_media_status':
+                return super().dispatch_sync('info', args)
+            if action == 'capture' and self.media_topic:
+                return self._capture_from_topic(args)
+            if action == 'record_video':
+                with self._media_source() as (latest, fps):
+                    return record_video(latest, fps, self.data_dir, args['duration_s'],
+                                        self._record_cancel, self.lifecycle)
         if args.get('_tool_name', CONTROL) == CONTROL and action == 'get_status':
             return super().dispatch_sync('info', args)
         return super().dispatch_sync(action, args)

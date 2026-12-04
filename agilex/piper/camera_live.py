@@ -112,6 +112,7 @@ class PiperCameraLive:
         self._error = None
         self._frames = 0
         self._last_time = None
+        self._last_payload = None
         self._width = self._height = None
         self._capture_fps = self._publish_fps = 0.
         self._publisher = None
@@ -165,6 +166,13 @@ class PiperCameraLive:
 
     def _enabled(self):
         return self.settings['enabled'] and self.runtime.camera_enabled
+
+    def latest_frame(self):
+        with self._lock:
+            if (self._last_payload is not None and self._state == 'running' and not self._stop.is_set()
+                    and 0 <= time.time() - self._last_time <= self.STALE_SECONDS):
+                return self._last_payload, self._last_time
+            return None
 
     def start(self):
         with self._lock:
@@ -290,6 +298,7 @@ class PiperCameraLive:
                                 self._capture_fps = frame['capture_fps']
                                 self._frames += 1
                                 self._last_time = stamp
+                                self._last_payload = frame['payload']
                                 if now - window >= 1:
                                     self._publish_fps = count / (now - window)
                                     count, window = 0, now

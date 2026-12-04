@@ -72,6 +72,21 @@ the selected profile controls the rate. Depth uses the sensor's native
 coordinates. Its `camera_info` carries the RealSense factory intrinsics once
 frames arrive.
 
+**Camera and photos** supports **Capture** (JPEG) and **Record video** (silent
+H.264 MP4). Choose 1–30 seconds for a video (default 5) and confirm capture.
+Both actions require `PIPER_CAMERA_ENABLED=1`. Set `camera.media_topic` to
+an existing Core-domain `sensor_msgs/CompressedImage` JPEG topic to reuse its
+fresh frames for both actions. The source must stay running, for example an
+ALOHA camera relay. With this setting empty, Capture uses the local snapshot
+configuration and Record video uses the running **On camera** stream.
+
+Video files are saved under `data_dir/videos`. In asynchronous deployments,
+select **View last result** to see the last action outcome, including the
+filename and path after a successful recording. Stopping **Camera and photos**
+cancels the recording.
+Arm control can run independently of the recording. The release image includes
+FFmpeg. Offline ARM64 development overlays require FFmpeg in the base image.
+
 Long-running requests return a unique `action_id`; their real completed, error
 or cancelled result is POSTed to Core. Receipt timeout is 90 seconds, allowing
 preparation and delivery around the 60-second movement wait. Delivery checks
