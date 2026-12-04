@@ -2397,15 +2397,17 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
     from std_msgs.msg import Bool
     from visual_odometry_contract import ClockMap
     stabilizer = None
+    pending_preview = None
     camera_clock = ClockMap()
     last_stabilization_status = {"mode": "off"}
     status_stamp = -math.inf
 
     def set_stabilize(msg):
-        nonlocal stabilize, stabilizer, camera_clock
+        nonlocal stabilize, stabilizer, camera_clock, pending_preview
         if stabilize != bool(msg.data):
             stabilize = bool(msg.data)
             stabilizer = None
+            pending_preview = None
             camera_clock = ClockMap()
 
     node.create_subscription(
@@ -2532,6 +2534,53 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
 
     frame_count = 0
     preview_failures = 0
+
+    def publish_preview(frame):
+        nonlocal stabilizer, camera_clock, pending_preview, stabilization_config
+        nonlocal preview_failures, last_stabilization_status, status_stamp
+        # Retain the RealSense frame handles while their NumPy views are queued.
+        handles, color, depth, jpeg, stamp, capture, arrived = frame
+        optical_frame = f"{namespace}_rgb_optical"
+        status = {"mode": "waiting" if stabilize else "off"}
+        try:
+            if color is None:
+                stabilizer = pending_preview = None
+            elif stabilize:
+                if stabilizer is None:
+                    from camera_stabilization import CameraStabilizer
+                    try:
+                        stabilizer = CameraStabilizer(
+                            _streams.get("color"), **(stabilization_config or {}))
+                    except (TypeError, ValueError) as exc:
+                        print(f"[camera_subprocess] invalid stabilization config: {exc}; "
+                              "using uncalibrated defaults", flush=True)
+                        stabilization_config = {}
+                        stabilizer = CameraStabilizer(_streams.get("color"))
+                preview = stabilizer.process(color, depth, arrived, capture_stamp=capture)
+                transformed = preview is not color
+                publish(preview_pub, encode_jpeg(preview) if transformed else jpeg,
+                        "jpeg", stamp,
+                        optical_frame + "_stabilized" if transformed else optical_frame)
+                status = stabilizer.status
+            else:
+                publish(preview_pub, jpeg, "jpeg", stamp, optical_frame)
+        except Exception as exc:
+            stabilizer = pending_preview = None
+            camera_clock = ClockMap()
+            status = {"mode": "error"}
+            preview_failures += 1
+            if preview_failures == 1 or preview_failures % 100 == 0:
+                detail = ' '.join(str(exc).split())[:300]
+                print(f"[camera_subprocess] preview failed "
+                      f"(failure #{preview_failures}): {detail}", flush=True)
+        now = _time.monotonic()
+        if status != last_stabilization_status and (
+                now-status_stamp >= 1 or status["mode"] in ("off", "waiting")
+                or last_stabilization_status["mode"] in ("off", "waiting")):
+            print("[camera_subprocess] STABILIZATION " + json.dumps(status), flush=True)
+            last_stabilization_status = dict(status)
+            status_stamp = now
+
     t_start = _time.monotonic()
     try:
         while True:
@@ -2539,9 +2588,25 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
             # separate process from the bundle executor, so it must service its
             # own callbacks; otherwise card stop/start never reaches it.
             _rclpy.spin_once(node, timeout_sec=0)
+            if pending_preview is not None and _time.monotonic()-pending_preview[-1] >= 0.05:
+                preview, pending_preview = pending_preview, None
+                publish_preview(preview)
             t0 = _time.monotonic()
-            source_frames = pipeline.wait_for_frames(timeout_ms=1000)
-            t_wait = _time.monotonic() - t0
+            timeout_ms = (max(1, math.ceil((pending_preview[-1]+0.05-t0)*1000))
+                          if pending_preview is not None else 1000)
+            try:
+                source_frames = pipeline.wait_for_frames(timeout_ms=timeout_ms)
+            except RuntimeError:
+                if pending_preview is None:
+                    raise
+                # A stalled camera must not strand the one delayed preview.
+                _rclpy.spin_once(node, timeout_sec=0)
+                if pending_preview is not None:
+                    preview, pending_preview = pending_preview, None
+                    publish_preview(preview)
+                continue
+            arrived = _time.monotonic()
+            t_wait = arrived - t0
             # Both media messages describe this frameset. Stamp before codec
             # work so JPEG/Z16 encode time cannot manufacture a pair offset.
             # This is receipt time, not a measured hardware capture timestamp.
@@ -2560,6 +2625,7 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
             # Finish these publications before optional preview work can fail.
             optical_frame = f"{namespace}_rgb_optical"
             t_enc = 0.0
+            jpeg_bytes = None
             if color_image is not None:
                 t1 = _time.monotonic()
                 jpeg_bytes = encode_jpeg(color_image)
@@ -2578,56 +2644,31 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                         print(f"[camera_subprocess] raw RGB-D publish failed "
                               f"(failure #{raw_publish_failures}): {detail}", flush=True)
 
-            status = {"mode": "waiting" if stabilize else "off"}
-            try:
-                if color_image is None:
-                    stabilizer = None
-                elif stabilize:
-                    try:
-                        # Reuse main's device-clock mapping to avoid USB/codec
-                        # arrival jitter in gyro integration and smoothing dt.
-                        capture_stamp = camera_clock.convert(
-                            float(color_frame.get_timestamp()),
-                            str(color_frame.get_frame_timestamp_domain()).rsplit('.', 1)[-1],
-                            frame_stamp.sec*10**9 + frame_stamp.nanosec) / 1e9
-                    except (RuntimeError, ValueError):
-                        camera_clock = ClockMap()
-                        stabilizer = None  # Rebase after a clock reset/delay.
-                    if stabilizer is None:
-                        from camera_stabilization import CameraStabilizer
-                        try:
-                            stabilizer = CameraStabilizer(
-                                _streams.get("color"), **(stabilization_config or {}))
-                        except (TypeError, ValueError) as exc:
-                            print(f"[camera_subprocess] invalid stabilization config: {exc}; "
-                                  "using uncalibrated defaults", flush=True)
-                            stabilization_config = {}
-                            stabilizer = CameraStabilizer(_streams.get("color"))
-                    preview = stabilizer.process(
-                        color_image, depth_image, _time.monotonic(),
-                        capture_stamp=capture_stamp)
-                    transformed = preview is not color_image
-                    publish(preview_pub, encode_jpeg(preview) if transformed else jpeg_bytes,
-                            "jpeg", frame_stamp,
-                            optical_frame + "_stabilized" if transformed else optical_frame)
-                    status = stabilizer.status
-                else:
-                    publish(preview_pub, jpeg_bytes, "jpeg", frame_stamp, optical_frame)
-            except Exception as exc:
-                stabilizer, camera_clock = None, ClockMap()
-                status = {"mode": "error"}
-                preview_failures += 1
-                if preview_failures == 1 or preview_failures % 100 == 0:
-                    detail = ' '.join(str(exc).split())[:300]
-                    print(f"[camera_subprocess] preview failed "
-                          f"(failure #{preview_failures}): {detail}", flush=True)
-            now = _time.monotonic()
-            if status != last_stabilization_status and (
-                    now-status_stamp >= 1 or status["mode"] in ("off", "waiting")
-                    or last_stabilization_status["mode"] in ("off", "waiting")):
-                print("[camera_subprocess] STABILIZATION " + json.dumps(status), flush=True)
-                last_stabilization_status = dict(status)
-                status_stamp = now
+            if stabilize and color_image is not None:
+                try:
+                    # Map capture time before queueing; preserve the source stamp.
+                    capture_stamp = camera_clock.convert(
+                        float(color_frame.get_timestamp()),
+                        str(color_frame.get_frame_timestamp_domain()).rsplit('.', 1)[-1],
+                        frame_stamp.sec*10**9 + frame_stamp.nanosec) / 1e9
+                except (RuntimeError, ValueError):
+                    camera_clock = ClockMap()
+                    stabilizer = pending_preview = None
+            else:
+                pending_preview = None
+            if pending_preview is not None:
+                preview, pending_preview = pending_preview, None
+                publish_preview(preview)
+            frame = ((color_frame, depth_frame), color_image, depth_image,
+                     jpeg_bytes, frame_stamp, capture_stamp, arrived)
+            # One preview frame of lookahead lets the 20 Hz IMU bracket capture.
+            # Expiry is monotonic; missing/stale gyro never delays RGB-only preview.
+            if (stabilize and color_image is not None and stabilizer is not None
+                    and stabilizer.needs_preview_imu(capture_stamp)
+                    and _time.monotonic()-arrived < 0.05):
+                pending_preview = frame
+            else:
+                publish_preview(frame)
             frame_count += 1
             # Log every 300 frames (~15s at 20fps)
             if frame_count % 300 == 0:
