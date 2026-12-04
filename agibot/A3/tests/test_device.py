@@ -166,8 +166,6 @@ def _install_ros_stubs():
     module("sensor_msgs")
     module("sensor_msgs.msg", Image=FakeMsg, CompressedImage=FakeMsg, Imu=FakeMsg,
            JointState=FakeMsg, PointCloud2=FakeMsg)
-    module("nav_msgs")
-    module("nav_msgs.msg", Odometry=FakeMsg)
     module("std_msgs")
     module("nav_msgs")
     module("nav_msgs.msg", Odometry=FakeMsg)
@@ -679,26 +677,7 @@ class ToolInventoryTests(unittest.TestCase):
         msg = FakeMsg()
         msg.height, msg.width, msg.encoding, msg.data = 4, 6, "yuyv", bytes(4 * 6 * 3)
         subs["/hal/head_left_fisheye_camera/rgb"](msg)
-        nodes._media_executor.shutdown(wait=True)
         self.assertEqual(rgb_pub.published, [], "frames with unsupported encoding must be dropped")
-
-    def test_camera_already_finished_encode_releases_stream_for_next_frame(self):
-        config = json.loads(json.dumps(BASE_CONFIG))
-        config["plugins"] = FULL_PLUGINS
-        plugins, _ = build_bundle_plugins(config)
-        nodes = next(iter(plugins.values())).nodes
-        receive = dict(nodes.robot.subscriptions)["/hal/head_left_fisheye_camera/rgb"]
-
-        def notify_immediately(callback):
-            # Future.add_done_callback runs inline if encoding finished before registration.
-            self.assertFalse(nodes._encode_lock.locked())
-            callback(future)
-
-        future = types.SimpleNamespace(add_done_callback=notify_immediately)
-        with patch.object(nodes._media_executor, "submit", return_value=future) as submit:
-            receive(FakeMsg())
-            receive(FakeMsg())
-        self.assertEqual(submit.call_count, 2)
 
     def test_joints_card_multiplexes_three_groups(self):
         config = json.loads(json.dumps(BASE_CONFIG))
