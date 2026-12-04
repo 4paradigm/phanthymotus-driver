@@ -11,6 +11,7 @@ records every HTTP JSON RPC call, so payload shapes are asserted too.
 from __future__ import annotations
 
 import array
+import ast
 import json
 import math
 import os
@@ -312,6 +313,42 @@ def run_concurrently(fn_a, fn_b):
 # ---------------------------------------------------------------------------
 
 class ToolInventoryTests(unittest.TestCase):
+    def test_driver_and_relay_use_robot_discovery_servers(self):
+        service = (DEVICE_DIR / "deploy" / "service.yml").read_text(encoding="utf-8")
+        main = (DEVICE_DIR / "main.py").read_text(encoding="utf-8")
+        bridge = (DEVICE_DIR / "domain_bridge.py").read_text(encoding="utf-8")
+        relay = (DEVICE_DIR / "jazzy_relay.sh").read_text(encoding="utf-8")
+        discovery = "10.42.10.10:11811;10.42.10.12:11811"
+        environment = yaml.safe_load(service)["agibot-a3"]["environment"]
+        configured = [item for item in environment if item.startswith("ROS_DISCOVERY_SERVER=")]
+        self.assertEqual(configured, [f"ROS_DISCOVERY_SERVER={discovery}"])
+        for address in discovery.split(";"):
+            self.assertNotIn(address, main)
+            self.assertNotIn(address, relay)
+        module = ast.parse(bridge)
+        for function_name in ("_run", "_run_subscription"):
+            function = next(node for node in module.body
+                            if isinstance(node, ast.FunctionDef)
+                            and node.name == function_name)
+            pop_lines = [node.lineno for node in ast.walk(function)
+                         if isinstance(node, ast.Call)
+                         and isinstance(node.func, ast.Attribute)
+                         and node.func.attr == "pop"
+                         and isinstance(node.func.value, ast.Attribute)
+                         and node.func.value.attr == "environ"
+                         and node.args
+                         and isinstance(node.args[0], ast.Constant)
+                         and node.args[0].value == "ROS_DISCOVERY_SERVER"]
+            init_lines = [node.lineno for node in ast.walk(function)
+                          if isinstance(node, ast.Call)
+                          and isinstance(node.func, ast.Attribute)
+                          and node.func.attr == "init"
+                          and isinstance(node.func.value, ast.Name)
+                          and node.func.value.id == "rclpy"]
+            self.assertEqual(len(pop_lines), 1, function_name)
+            self.assertEqual(len(init_lines), 1, function_name)
+            self.assertLess(pop_lines[0], init_lines[0], function_name)
+
     def test_relay_start_failure_is_fatal_when_cameras_use_host_relay(self):
         dockerfile = (DEVICE_DIR / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("if ! /work/agibot/A3/jazzy_relay.sh start; then", dockerfile)
@@ -2537,6 +2574,59 @@ class MirrorStreamTests(unittest.TestCase):
         payload = json.loads(self.nodes._joint_skeleton_pub.published[-1].data)
         self.assertNotIn("imu_quat", payload)
 
+    def _imu_sample(self, covariance_0=0.0):
+        return types.SimpleNamespace(
+            orientation=types.SimpleNamespace(w=1.0, x=0.0, y=0.0, z=0.0),
+            orientation_covariance=[covariance_0] + [0.0] * 8,
+            angular_velocity=types.SimpleNamespace(x=0.1, y=0.2, z=0.3),
+            linear_acceleration=types.SimpleNamespace(x=0.0, y=0.0, z=9.8))
+
+    def test_imu_card_omits_unavailable_orientation(self):
+        # The skeleton already drops an orientation the HAL flags as
+        # unavailable (covariance[0] == -1).  The imu card must not present
+        # that placeholder identity quaternion as a measured attitude either.
+        pelvis = self.nodes.streams["imu_pelvis"]["robot_topic"]
+        self._callback(pelvis)(self._imu_sample(covariance_0=-1.0))
+        payload = json.loads(self.nodes._imu_pub.published[-1].data)
+        self.assertIs(payload["pelvis_orientation_available"], False)
+        self.assertFalse([key for key in payload if key.startswith("pelvis_orientation_")
+                          and key != "pelvis_orientation_available"])
+        self.assertEqual(payload["pelvis_angular_velocity_z"], 0.3)
+        self.assertEqual(payload["pelvis_linear_acceleration_z"], 9.8)
+
+        self._callback(pelvis)(self._imu_sample())
+        payload = json.loads(self.nodes._imu_pub.published[-1].data)
+        self.assertIs(payload["pelvis_orientation_available"], True)
+        self.assertEqual(payload["pelvis_orientation_w"], 1.0)
+
+    def test_torso_imu_does_not_republish_skeleton(self):
+        # Only the pelvis IMU feeds the skeleton's imu_quat.  A torso sample
+        # changes nothing in the joints streams, so it must not re-emit them.
+        torso = self.nodes.streams["imu_torso"]["robot_topic"]
+        pelvis = self.nodes.streams["imu_pelvis"]["robot_topic"]
+        skeleton = self.nodes._joint_skeleton_pub.published
+        joint_state = self.nodes._joint_state_pub.published
+        before = (len(skeleton), len(joint_state), len(self.nodes._imu_pub.published))
+        self._callback(torso)(self._imu_sample())
+        self.assertEqual((len(skeleton), len(joint_state)), before[:2])
+        self.assertEqual(len(self.nodes._imu_pub.published), before[2] + 1)
+        self._callback(pelvis)(self._imu_sample())
+        self.assertEqual(len(skeleton), before[0] + 1)
+
+    def test_skeleton_publish_does_not_reparse_the_urdf(self):
+        # _publish_joint_streams runs for every joint packet, every pelvis IMU
+        # sample and a 10 Hz timer.  Parsing both URDF files on each call cost
+        # milliseconds per sample on the robot executor.
+        device._skeleton_joint_indices()
+        pelvis = self.nodes.streams["imu_pelvis"]["robot_topic"]
+        with patch.object(device, "_a3_urdf_root",
+                          side_effect=AssertionError("URDF parsed again")):
+            for _ in range(3):
+                self._callback(pelvis)(self._imu_sample())
+                self.nodes._publish_joint_streams()
+        payload = json.loads(self.nodes._joint_skeleton_pub.published[-1].data)
+        self.assertIn("imu_quat", payload)
+
     def test_skeleton_includes_live_waist_feedback(self):
         msg = types.SimpleNamespace(
             name=["waist_yaw_joint", "waist_roll_joint", "waist_pitch_joint"],
@@ -2764,6 +2854,29 @@ class MirrorStreamTests(unittest.TestCase):
             }])
             result = plugin.dispatch("info", {})
             self.assertEqual(result["state"], "unavailable")
+
+    def test_audio_cards_keep_their_configured_capture_sources(self):
+        # Each mic card publishes its own raw capture source. Pin the exact
+        # source-to-card mapping: swapping these is invisible to the card
+        # catalogue and silently puts the other physical microphone on a card.
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"] = FULL_PLUGINS
+        audio_msgs = types.ModuleType("audio_msgs.msg")
+        audio_msgs.AudioCapture = audio_msgs.AudioPlayback = audio_msgs.AudioChunk = FakeMsg
+        stubs = {"audio_msgs": types.ModuleType("audio_msgs"), "audio_msgs.msg": audio_msgs}
+        stubs["audio_msgs"].msg = audio_msgs
+        with patch.dict(sys.modules, stubs):
+            plugins, _ = build_bundle_plugins(config)
+        nodes = next(iter(plugins.values())).nodes
+        self.assertEqual(nodes.audio_topics, {
+            "mic": {"robot_topic": "/agent/audio/data/external",
+                    "topic": "/test_ns/mic/audio", "format": "audio/pcm-16k"},
+            "ext_mic": {"robot_topic": "/audiohal/audio/capture",
+                        "topic": "/test_ns/ext_mic/audio", "format": "audio/pcm-16k"},
+        })
+        subscribed = [topic for topic, _ in nodes.robot.subscriptions
+                      if topic in ("/agent/audio/data/external", "/audiohal/audio/capture")]
+        self.assertEqual(subscribed, ["/agent/audio/data/external", "/audiohal/audio/capture"])
 
 
 class SpatialMapTests(unittest.TestCase):

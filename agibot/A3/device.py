@@ -388,20 +388,32 @@ def _a3_urdf_root():
     return root
 
 
+_SKELETON_JOINT_INDICES = None
+
+
 def _skeleton_joint_indices() -> dict[str, int]:
     """Return stable indices for the A3 URDF's kinematic joints.
 
     The robot also reports sensor mounts and implementation-only fields in
     some JointState groups.  Those must not be assigned arbitrary stream-order
     indices: the canvas uses ``idx`` to look up the URDF joint transform.
+
+    The packaged URDF never changes at runtime, so the result is computed once.
+    ``_publish_joint_streams`` calls this for every joint packet and pelvis IMU
+    sample; parsing both URDF files each time cost milliseconds per sample.
+    Callers must treat the returned mapping as immutable.
     """
+    global _SKELETON_JOINT_INDICES
+    if _SKELETON_JOINT_INDICES is not None:
+        return _SKELETON_JOINT_INDICES
     try:
         root = _a3_urdf_root()
     except (OSError, ET.ParseError):
+        # Not cached: a later call may succeed.
         return {}
     # Keep the original URDF element index.  The canvas model indexes joints
     # using the complete XML order, including fixed joints between actuators.
-    return {
+    _SKELETON_JOINT_INDICES = {
         joint.get("name"): index
         for index, joint in enumerate(root.findall("joint"))
         if joint.get("name") and (
@@ -409,6 +421,7 @@ def _skeleton_joint_indices() -> dict[str, int]:
             or "_hand_joint" in (joint.get("name") or "")
         )
     }
+    return _SKELETON_JOINT_INDICES
 
 
 # ---------------------------------------------------------------------------
@@ -758,11 +771,13 @@ class A3Nodes:
                         self._publish_joint_streams()
                 elif key in ("imu_pelvis", "imu_torso"):
                     self._publish_imu_streams(key, jsonable(msg))
-                    # The IMU quaternion is the root orientation in the
+                    # The pelvis IMU quaternion is the root orientation in the
                     # skeleton contract. Re-emit the aggregate pose whenever
-                    # IMU data changes, otherwise the model stays at the
-                    # orientation captured when the last joint packet arrived.
-                    self._publish_joint_streams()
+                    # it changes, otherwise the model stays at the orientation
+                    # captured when the last joint packet arrived. The torso
+                    # IMU does not feed the skeleton, so it re-emits nothing.
+                    if key == "imu_pelvis":
+                        self._publish_joint_streams()
                 elif key in ("battery", "estop"):
                     count = self._media_received.get(key, 0) + 1
                     self._media_received[key] = count
@@ -928,12 +943,14 @@ class A3Nodes:
         self._audio_publishers = {}
         self.speaker_subscription = None
         if AudioCapture is not None and AudioPlayback is not None and AudioChunk is not None:
-            # This A3 firmware has no writer on /agent/process_audio_output;
-            # its live capture endpoint is /audiohal/audio/capture.  Keep the
-            # external card on its own route rather than duplicating internal
-            # microphone audio into it.
-            for key, topic in (("mic", "/audiohal/audio/capture"),
-                               ("ext_mic", "/agent/audio/data/external")):
+            # Map raw capture sources to cards here; each card keeps its own
+            # output topic and audio processing pipeline.  With this mapping
+            # the mic card was reported to receive audio on a real A3 (#524);
+            # the ext_mic source has not been checked on hardware.  Swapping
+            # the two is invisible to the card catalogue, so a test pins the
+            # mapping: change both together, and only after a hardware check.
+            for key, topic in (("mic", "/agent/audio/data/external"),
+                               ("ext_mic", "/audiohal/audio/capture")):
                 core_topic = _core_topic(namespace, f"{key}/audio")
                 pub = self.core.create_publisher(AudioChunk, core_topic, 5)
                 self._audio_publishers[key] = pub
@@ -1597,7 +1614,14 @@ class A3Nodes:
                 payload[f"{prefix}_stamp_nanosec"] = stamp.get("nanosec", 0)
             if header.get("frame_id"):
                 payload[f"{prefix}_frame_id"] = header["frame_id"]
+            # Same validity rule as the skeleton's imu_quat: do not present a
+            # placeholder quaternion (covariance[0] == -1, zero norm, NaN) as
+            # a measured attitude.
+            orientation_available = _imu_quaternion(value) is not None
+            payload[f"{prefix}_orientation_available"] = orientation_available
             for field in ("orientation", "angular_velocity", "linear_acceleration"):
+                if field == "orientation" and not orientation_available:
+                    continue
                 vector = value.get(field) or {}
                 for axis in ("x", "y", "z", "w"):
                     if axis in vector:
