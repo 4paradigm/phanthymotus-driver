@@ -10,7 +10,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location('bumi_control_capture_fixture',
-    ROOT / 'tests/bumi_visual_odometry/test_bundle_hook.py')
+    ROOT / 'tests/test_bumi_camera_capture.py')
 _fixture = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_fixture)
 capture = _fixture.capture
@@ -31,7 +31,7 @@ def parent_control(device):
     parent._intrinsics_lock = threading.Lock()
     parent._control_condition = threading.Condition()
     parent._control_generation = 0
-    parent._activations = dict(camera=0, depth=0, imu=0, visual_odometry=0, vision_capture=0)
+    parent._activations = dict(camera=0, depth=0, imu=0, vision_capture=0)
     parent._stop_generations = dict.fromkeys(parent._activations, 0)
     parent._acked_generation = -1
     parent._control_packet = None
@@ -393,16 +393,16 @@ def test_visual_and_capture_owners_keep_camera_alive_until_last_release(monkeypa
     parent._start_process = lambda: (
         events.append('start'), setattr(parent, '_proc', NS(
             poll=lambda: None, terminate=lambda: events.append('stop'), wait=lambda timeout: None)))
-    parent.start_card('visual_odometry')
+    parent.start_card('imu')
     parent.stop_card('camera')
     parent.stop_card('depth')
     assert parent.is_running()
     with parent.capture_frames(), parent.capture_frames():
-        parent.stop_card('visual_odometry')
+        parent.stop_card('imu')
         assert parent.is_running()
     assert not parent.is_running()
     assert events == ['stop']
-    parent.start_card('visual_odometry')
+    parent.start_card('imu')
     assert parent.is_running()
     assert events == ['stop', 'start']
 

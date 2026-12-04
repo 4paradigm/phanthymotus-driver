@@ -1,8 +1,25 @@
 """HighController body IMU adapter for the fixed RGB camera installation."""
-try:
-    from .visual_odometry_contract import CameraCalibration, finite, quat_matrix
-except ImportError:
-    from visual_odometry_contract import CameraCalibration, finite, quat_matrix
+import math
+
+
+def _finite(values, size):
+    if not isinstance(values, (list, tuple)) or len(values) != size:
+        raise ValueError('wrong vector size')
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+           for v in values):
+        raise ValueError('vector must contain finite numbers')
+    return [float(v) for v in values]
+
+
+def _quat_matrix(q):
+    x, y, z, w = _finite(q, 4)
+    n = math.hypot(x, y, z, w)
+    if not .99 <= n <= 1.01:
+        raise ValueError('quaternion must be normalized')
+    x, y, z, w = x / n, y / n, z / n, w / n
+    return [[1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)],
+            [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w)],
+            [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)]]
 
 
 class BodyImuSource:
@@ -11,16 +28,22 @@ class BodyImuSource:
         self.reference = reference
         self.setup_reason = None
         try:
-            calibration = CameraCalibration(mount)
-            body_from_camera = quat_matrix(calibration.data['camera_to_body']['quaternion'])
+            if not isinstance(mount, dict):
+                raise ValueError('camera mount must be a numeric object')
+            if mount.get('fixed_mount') is False:
+                raise ValueError('dynamic camera mount requires capture-time transforms')
+            cam = mount['camera_to_body']
+            if 'translation' in cam:
+                _finite(cam['translation'], 3)
+            body_from_camera = _quat_matrix(cam['quaternion'])
             self.rotation = [list(row) for row in zip(*body_from_camera)]
         except (ValueError, TypeError, KeyError) as error:
             self.setup_reason = 'body IMU mount unavailable: ' + str(error)
         self.translations = None
         if not self.setup_reason:
-            offsets = calibration.data.get('body_imu_translation', {})
+            offsets = mount.get('body_imu_translation', {})
             try:
-                self.translations = (finite(offsets['gyro'], 3), finite(offsets['accel'], 3))
+                self.translations = (_finite(offsets['gyro'], 3), _finite(offsets['accel'], 3))
             except (ValueError, TypeError, KeyError):
                 pass  # Rotation assistance also works with older or incomplete mounts.
         self.signature = None
@@ -42,10 +65,10 @@ class BodyImuSource:
             if (type(stamp) is not int or
                     stamp <= self.last_read_ns or not -50_000_000 <= now_ns-stamp <= 500_000_000):
                 raise ValueError('body IMU read time is stale, repeated or invalid')
-            quaternion = finite(data.get('quaternion'), 4)
-            quat_matrix(quaternion)
-            angular = finite(data.get('angular_vel'), 3)
-            acceleration = finite(data.get('linear_acc'), 3)
+            quaternion = _finite(data.get('quaternion'), 4)
+            _quat_matrix(quaternion)
+            angular = _finite(data.get('angular_vel'), 3)
+            acceleration = _finite(data.get('linear_acc'), 3)
             signature = tuple(quaternion + angular + acceleration)
             self.last_read_ns = stamp
             if signature == self.signature:

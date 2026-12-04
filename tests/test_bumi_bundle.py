@@ -190,3 +190,94 @@ def test_existing_bumi_plugin_loading_is_unchanged(bundle_module):
     assert [tool["name"] for tool in bundle.get_all_tools()] == [
         "loco", "loco_servo", "speaker"]
 
+
+def test_shipped_config_publishes_body_mount_without_driver_visual_odometry(
+    bundle_module, monkeypatch
+):
+    """Shipped Bumi config has no driver visual_odometry and still publishes body_mount."""
+    import json
+    import numpy as np
+    import yaml
+    from common.camera_mount import BodyMountSource
+    from noetix.bumi.rgbd_camera import fixed_body_mount
+
+    shipped = yaml.safe_load((BUMI / "config.yaml").read_text())
+    assert "visual_odometry" not in shipped["plugins"]
+    assert shipped["plugins"]["camera"]["calibration"]["camera_to_body"]["quaternion"] == [
+        -0.54167522, 0.54167522, -0.454519478, 0.454519478,
+    ]
+
+    cfg = {"plugins": {"camera": shipped["plugins"]["camera"]}}
+    captured = {}
+
+    class FakeCameraPlugin:
+        def __init__(self, plugin_config, namespace, executor):
+            captured["camera_config"] = plugin_config
+            captured["namespace"] = namespace
+
+    monkeypatch.setattr(sys.modules["device"], "CameraPlugin", FakeCameraPlugin, raising=False)
+    bundle = bundle_module.BumiDeviceBundle(cfg, "ubuntu", object(), None, None)
+
+    assert len(bundle._plugins) == 1
+    assert isinstance(bundle._plugins[0], FakeCameraPlugin)
+
+    mount_cfg = captured["camera_config"]["body_imu_calibration"]
+    assert mount_cfg == shipped["plugins"]["camera"]["calibration"]
+    fixed_matrix = fixed_body_mount(mount_cfg)
+    assert fixed_matrix is not None
+
+    # Wire into BodyMountSource to prove /ubuntu/camera/rgbd/body_mount publishes.
+    published = {}
+
+    class FakeString:
+        def __init__(self, data=""):
+            self.data = data
+
+    class FakePublisher:
+        def __init__(self, topic):
+            self.topic = topic
+
+        def publish(self, msg):
+            published.setdefault(self.topic, []).append(msg)
+
+    class FakeNode:
+        def create_publisher(self, _msg_type, topic, _qos):
+            return FakePublisher(topic)
+
+    fake_std = types.ModuleType("std_msgs")
+    fake_std_msg = types.ModuleType("std_msgs.msg")
+    fake_std_msg.String = FakeString
+    fake_qos = types.ModuleType("rclpy.qos")
+    fake_qos.qos_profile_sensor_data = object()
+    monkeypatch.setitem(sys.modules, "std_msgs", fake_std)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", fake_std_msg)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", fake_qos)
+
+    mount_source = BodyMountSource(
+        FakeNode(), "/ubuntu/camera/rgbd",
+        body_frame="base_link",
+        camera_frame="ubuntu_rgb_optical",
+        clock_id="realsense_capture/test",
+        fixed_matrix=fixed_matrix,
+        numeric_only=True,
+    )
+    mount_source.publish(123_456_789)
+    assert mount_source.status()["status"] == "available"
+
+    msgs = published["/ubuntu/camera/rgbd/body_mount"]
+    assert len(msgs) == 1
+    packet = json.loads(msgs[0].data)
+    assert packet["parent_frame"] == "base_link"
+    assert packet["child_frame"] == "ubuntu_rgb_optical"
+    assert packet["mode"] == "static"
+    assert packet["stamp_ns"] == 123_456_789
+    c10 = float(np.cos(np.deg2rad(10.0)))
+    s10 = float(np.sin(np.deg2rad(10.0)))
+    np.testing.assert_allclose(packet["matrix"], [
+        [0., -s10, c10, 0.],
+        [-1., 0., 0., 0.],
+        [0., -c10, -s10, 0.],
+        [0., 0., 0., 1.],
+    ], atol=1e-6)
+
+

@@ -50,7 +50,7 @@ def test_body_packet_keeps_raw_axes_and_read_time_and_inverts_fixed_camera_mount
 
 def test_shipped_body_imu_publishes_the_measured_lever_arms():
     mount = yaml.safe_load((ROOT/'noetix/bumi/config.yaml').read_text())[
-        'plugins']['visual_odometry']['calibration']
+        'plugins']['camera']['calibration']
     imu = source(mount)
     packet = imu.accept(reading(), 1_010_000_000)
     assert packet['camera_from_gyro_translation'] == [0., 0., 0.]

@@ -269,7 +269,7 @@ def test_original_depth_is_normalized_capture_mapped_and_owned_once(capture, mon
 
 
 @pytest.mark.parametrize('use_shipped_mount', [False, True])
-def test_fixed_body_mount_is_available_with_driver_visual_odometry_off(capture, monkeypatch, use_shipped_mount):
+def test_fixed_body_mount_is_available_from_shipped_camera_config(capture, monkeypatch, use_shipped_mount):
     device, state = capture
     monkeypatch.delenv('BUMI_VISUAL_ODOMETRY', raising=False)
     monkeypatch.setitem(sys.modules, 'tf2_ros', None)
@@ -281,14 +281,23 @@ def test_fixed_body_mount_is_available_with_driver_visual_odometry_off(capture, 
     }
     if use_shipped_mount:
         config = yaml.safe_load((BUMI/'config.yaml').read_text())
-        calibration = config['plugins']['visual_odometry']['calibration']
+        calibration = config['plugins']['camera']['calibration']
     monkeypatch.setenv('BUMI_BODY_IMU_MOUNT', json.dumps(calibration))
     device._camera_subprocess('robot')
     mounts = state.published['/robot/camera/rgbd/body_mount']
     packet = json.loads(mounts[0].data)
-    tx, ty, tz = (0., 0., 0.) if use_shipped_mount else (.15, -.03, .4)
-    assert packet['matrix'] == [[0., 0., 1., tx], [-1., 0., 0., ty],
-                                [0., -1., 0., tz], [0., 0., 0., 1.]]
+    if use_shipped_mount:
+        c10 = float(np.cos(np.deg2rad(10.0)))
+        s10 = float(np.sin(np.deg2rad(10.0)))
+        np.testing.assert_allclose(packet['matrix'], [
+            [0., -s10, c10, 0.],
+            [-1., 0., 0., 0.],
+            [0., -c10, -s10, 0.],
+            [0., 0., 0., 1.],
+        ], atol=1e-6)
+    else:
+        assert packet['matrix'] == [[0., 0., 1., .15], [-1., 0., 0., -.03],
+                                    [0., -1., 0., .4], [0., 0., 0., 1.]]
     assert packet['parent_frame'] == 'base_link'
     assert packet['child_frame'] == 'robot_rgb_optical'
     assert packet['mode'] == 'static'
@@ -333,230 +342,6 @@ def test_depth_card_waits_for_real_normalized_camera_info(capture, monkeypatch):
         {'topic': '/robot/camera/depth', 'format': 'image/depth-zlib'}]
     assert result['camera_info'] == [] and result['sourceReady'] is False
 
-
-
-def test_raw_branch_reuses_the_same_frameset_as_the_media_publishers(
-        capture, monkeypatch):
-    device, state = capture
-    monkeypatch.setenv('BUMI_VISUAL_ODOMETRY', '1')
-    seen = []
-
-    class RawCameraPublisher:
-        def __init__(self, node, namespace, pipeline, qos, **kwargs):
-            seen.append(('init', namespace, kwargs.get('min_interval_s')))
-
-        def publish(self, source_frames, aligned_frames):
-            assert state.aligned
-            seen.append(('publish', source_frames, aligned_frames))
-
-    monkeypatch.setitem(sys.modules, 'visual_inputs',
-                        NS(RawCameraPublisher=RawCameraPublisher))
-    device._camera_subprocess('robot')
-    assert seen[0] == ('init', 'robot', 0.1)
-    assert [step[0] for step in seen] == ['init', 'publish']
-    assert state.published['/robot/camera/color']
-    assert state.published['/robot/camera/depth']
-    assert state.stopped
-
-
-def test_raw_rate_cap_comes_from_the_environment(capture, monkeypatch):
-    device, state = capture
-    monkeypatch.setenv('BUMI_VISUAL_ODOMETRY', '1')
-    monkeypatch.setenv('BUMI_VISUAL_ODOMETRY_MAX_FPS', '5')
-    seen = []
-
-    class RawCameraPublisher:
-        def __init__(self, *args, **kwargs):
-            seen.append(kwargs)
-
-        def publish(self, source_frames, aligned_frames):
-            pass
-
-    monkeypatch.setitem(sys.modules, 'visual_inputs',
-                        NS(RawCameraPublisher=RawCameraPublisher))
-    device._camera_subprocess('robot')
-    assert seen == [{'min_interval_s': .2}]
-
-
-def test_raw_publish_failures_never_stop_media_production(capture, monkeypatch, capsys):
-    device, state = capture
-    monkeypatch.setenv('BUMI_VISUAL_ODOMETRY', '1')
-    state.frame_limit = 2
-    failures = []
-
-    class RawCameraPublisher:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def publish(self, source_frames, aligned_frames):
-            failures.append(source_frames)
-            raise RuntimeError('raw branch exploded')
-
-    monkeypatch.setitem(sys.modules, 'visual_inputs',
-                        NS(RawCameraPublisher=RawCameraPublisher))
-    device._camera_subprocess('robot')
-    assert len(failures) == 2
-    assert len(state.published['/robot/camera/color']) == 2
-    assert len(state.published['/robot/camera/depth']) == 2
-    # First failure is reported, the second one is not: the 30 Hz loop must not
-    # flood a rotated Docker log with one record per frame.
-    output = capsys.readouterr().out
-    assert output.count('raw RGB-D publish failed') == 1
-    assert 'failure #1): raw branch exploded' in output
-    assert state.stopped
-
-
-def test_persistent_raw_failures_are_log_sampled(capture, monkeypatch, capsys):
-    device, state = capture
-    monkeypatch.setenv('BUMI_VISUAL_ODOMETRY', '1')
-    state.frame_limit = 250
-    failures = []
-
-    class RawCameraPublisher:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def publish(self, source_frames, aligned_frames):
-            failures.append(source_frames)
-            raise RuntimeError('raw branch stayed broken')
-
-    monkeypatch.setitem(sys.modules, 'visual_inputs',
-                        NS(RawCameraPublisher=RawCameraPublisher))
-    device._camera_subprocess('robot')
-    assert len(failures) == 250
-    assert len(state.published['/robot/camera/color']) == 250
-    output = capsys.readouterr().out
-    # 1st, 100th and 200th failure only.
-    assert output.count('raw RGB-D publish failed') == 3
-    assert 'failure #1)' in output and 'failure #100)' in output and 'failure #200)' in output
-    assert state.stopped
-
-
-def test_raw_branch_construction_failure_keeps_media_production(capture, monkeypatch, capsys):
-    device, state = capture
-    monkeypatch.setenv('BUMI_VISUAL_ODOMETRY', '1')
-
-    class RawCameraPublisher:
-        def __init__(self, *args, **kwargs):
-            raise RuntimeError('no ROS camera messages')
-
-    monkeypatch.setitem(sys.modules, 'visual_inputs',
-                        NS(RawCameraPublisher=RawCameraPublisher))
-    device._camera_subprocess('robot')
-    assert state.published['/robot/camera/color']
-    assert 'raw RGB-D branch unavailable: no ROS camera messages' in capsys.readouterr().out
-    assert state.stopped
-
-
-def test_raw_branch_is_off_when_the_visual_odometry_card_is_disabled(capture, monkeypatch):
-    device, state = capture
-    monkeypatch.delenv('BUMI_VISUAL_ODOMETRY', raising=False)
-    seen = []
-
-    class RawCameraPublisher:
-        def __init__(self, *args, **kwargs):
-            seen.append(args)
-
-    monkeypatch.setitem(sys.modules, 'visual_inputs',
-                        NS(RawCameraPublisher=RawCameraPublisher))
-    device._camera_subprocess('robot')
-    assert seen == []
-    assert state.published['/robot/camera/color']
-    assert state.stopped
-
-
-def test_missing_raw_branch_module_is_optional(capture, monkeypatch, capsys):
-    device, state = capture
-    monkeypatch.setenv('BUMI_VISUAL_ODOMETRY', '1')
-    monkeypatch.setitem(sys.modules, 'visual_inputs', None)
-    device._camera_subprocess('robot')
-    assert state.published['/robot/camera/color']
-    assert 'raw RGB-D branch unavailable' in capsys.readouterr().out
-
-
-def test_raw_control_stops_publications_but_not_media(capture, monkeypatch):
-    device, state = capture
-    monkeypatch.setenv('BUMI_VISUAL_ODOMETRY', '1')
-    state.frame_limit = 3
-    published = []
-
-    class RawCameraPublisher:
-        enabled = True
-
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def publish(self, source_frames, aligned_frames):
-            published.append(source_frames)
-
-    def on_spin(node):
-        if state.iterations == 1:
-            callback = node.subscriptions['/robot/odometry_input/raw_enabled']
-            callback(NS(data=False))
-
-    state.on_spin = on_spin
-    monkeypatch.setitem(sys.modules, 'visual_inputs',
-                        NS(RawCameraPublisher=RawCameraPublisher))
-    device._camera_subprocess('robot')
-    # The camera loop serviced its own ROS callbacks (spin_once), so the card
-    # stop signal reached it. First frame published raw; the shared branch was
-    # disabled before frames two and three, while JPEG/Z16 kept running.
-    assert state.spin_calls == 4
-    assert len(published) == 1
-    assert len(state.published['/robot/camera/color']) == 3
-    assert len(state.published['/robot/camera/depth']) == 3
-
-
-def test_camera_starts_raw_disabled_until_the_latched_enable_arrives(capture, monkeypatch):
-    device, state = capture
-    monkeypatch.setenv('BUMI_VISUAL_ODOMETRY', '1')
-    state.frame_limit = 3
-    published = []
-
-    class RawCameraPublisher:
-        enabled = False
-
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def publish(self, source_frames, aligned_frames):
-            published.append(source_frames)
-
-    def on_spin(node):
-        if state.iterations == 1:
-            callback = node.subscriptions['/robot/odometry_input/raw_enabled']
-            callback(NS(data=True))
-
-    state.on_spin = on_spin
-    monkeypatch.setitem(sys.modules, 'visual_inputs',
-                        NS(RawCameraPublisher=RawCameraPublisher))
-    device._camera_subprocess('robot')
-    # Frame one: no retained enable yet, so no raw publication. The latched
-    # enable arrives on the next tick; frames two and three publish raw.
-    assert len(published) == 2
-    assert len(state.published['/robot/camera/color']) == 3
-    assert state.node.subscription_qos[
-        '/robot/odometry_input/raw_enabled'].durability == 'transient_local'
-
-
-@pytest.mark.parametrize('value', ['0', '-5', 'nan', 'inf', 'not-a-number', ''])
-def test_invalid_raw_rate_falls_back_to_the_documented_default(capture, monkeypatch, value):
-    device, state = capture
-    monkeypatch.setenv('BUMI_VISUAL_ODOMETRY', '1')
-    monkeypatch.setenv('BUMI_VISUAL_ODOMETRY_MAX_FPS', value)
-    seen = []
-
-    class RawCameraPublisher:
-        def __init__(self, *args, **kwargs):
-            seen.append(kwargs.get('min_interval_s'))
-
-        def publish(self, source_frames, aligned_frames):
-            pass
-
-    monkeypatch.setitem(sys.modules, 'visual_inputs',
-                        NS(RawCameraPublisher=RawCameraPublisher))
-    device._camera_subprocess('robot')
-    assert len(seen) == 1 and abs(seen[0]-0.1) < 1e-9
 
 
 @pytest.mark.parametrize('scale', [0.0, -0.001, 0.1, 1.0,

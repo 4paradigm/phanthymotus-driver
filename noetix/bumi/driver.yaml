@@ -29,7 +29,6 @@ cards:
   - { name: camera,            type: sensor }
   - { name: depth,             type: sensor }
   - { name: motion_state,      type: sensor }
-  - { name: rgbd_visual_odometry, type: sensor }
   - { name: leg_odometry, type: sensor }
   - { name: vision_capture,    type: actuator }
   - { name: live_stream,       type: actuator }

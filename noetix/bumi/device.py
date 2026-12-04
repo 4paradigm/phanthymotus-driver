@@ -2497,9 +2497,6 @@ def _camera_subprocess(namespace: str):
         pipeline.stop()
         return
 
-    # Only the optional legacy RTAB-Map raw branch uses the color grid.
-    # Public color and depth share the rectified native-color optical frame.
-    align_to_color = rs.align(rs.stream.color) if os.environ.get("BUMI_VISUAL_ODOMETRY") == "1" else None
     print(f"[camera_subprocess] publishing color→{color_topic} normalized depth→{depth_topic}", flush=True)
 
     # **The camera knows its own optics; say so out loud.** navi's avoidance
@@ -2534,47 +2531,6 @@ def _camera_subprocess(namespace: str):
         # Diagnostic only: the normalized producer validates its own measured
         # geometry before publishing either public image or its declaration.
         print(f"[camera_subprocess] intrinsics unavailable: {_e}", flush=True)
-
-    raw_inputs = None
-    raw_publish_failures = 0
-    if os.environ.get("BUMI_VISUAL_ODOMETRY") == "1":
-        # A bad config value must not silently become "unlimited": 0/negative/
-        # NaN/infinite would make min_interval_s zero and publish all 30 fps.
-        # Fall back to the documented 10 Hz and never exceed the camera rate.
-        raw_rate_hz = 10.0
-        raw_rate_env = os.environ.get("BUMI_VISUAL_ODOMETRY_MAX_FPS")
-        if raw_rate_env not in (None, ""):
-            try:
-                candidate = float(raw_rate_env)
-                if math.isfinite(candidate) and 0.0 < candidate <= 30.0:
-                    raw_rate_hz = candidate
-                else:
-                    print(f"[camera_subprocess] invalid raw rate {raw_rate_env!r}; "
-                          "using 10 Hz", flush=True)
-            except ValueError:
-                print(f"[camera_subprocess] invalid raw rate {raw_rate_env!r}; "
-                      "using 10 Hz", flush=True)
-        try:
-            from visual_inputs import RawCameraPublisher
-            raw_inputs = RawCameraPublisher(
-                node, namespace, pipeline, _QOS,
-                min_interval_s=(1.0/raw_rate_hz if raw_rate_hz > 0 else 0.0))
-        except Exception as _e:
-            print(f"[camera_subprocess] raw RGB-D branch unavailable: {_e}", flush=True)
-        if raw_inputs is not None:
-            # Card stop/start is delivered as a Bool over a private control
-            # topic; the raw branch must not keep publishing after the sensor
-            # card is stopped. Reliable QoS so stop/start ordering survives.
-            try:
-                from std_msgs.msg import Bool
-                def raw_enabled(msg):
-                    raw_inputs.enabled = bool(msg.data)
-                node.create_subscription(
-                    Bool, f"/{namespace}/odometry_input/raw_enabled",
-                    raw_enabled,
-                    _CONTROL_QOS)
-            except Exception as _e:
-                print(f"[camera_subprocess] raw enable control unavailable: {_e}", flush=True)
 
     # The original camera/depth cards share this normalized producer. Invalid
     # geometry, units or capture time pauses both public image streams.
@@ -2611,20 +2567,6 @@ def _camera_subprocess(namespace: str):
             t0 = _time.monotonic()
             source_frames = capture.wait_for_frames(timeout_ms=1000)
             t_wait = _time.monotonic() - t0
-
-            frames = align_to_color.process(source_frames) if align_to_color is not None else source_frames
-
-            if raw_inputs is not None and getattr(raw_inputs, 'enabled', True):
-                try:
-                    raw_inputs.publish(source_frames, frames)
-                except Exception as _e:
-                    # Throttled: the capture loop is 30 Hz and a persistent
-                    # failure must not turn into 30 rotated-log records/second.
-                    raw_publish_failures += 1
-                    if raw_publish_failures == 1 or raw_publish_failures % 100 == 0:
-                        detail = ' '.join(str(_e).split())[:300]
-                        print(f"[camera_subprocess] raw RGB-D publish failed "
-                              f"(failure #{raw_publish_failures}): {detail}", flush=True)
 
             if rgbd_inputs is not None:
                 try:
@@ -2741,7 +2683,7 @@ class CameraPlugin:
         self._lifecycle_lock = threading.RLock()
         self._control_condition = threading.Condition()
         self._control_generation = 0
-        self._activations = dict(camera=0, depth=0, imu=0, visual_odometry=0, vision_capture=0)
+        self._activations = dict(camera=0, depth=0, imu=0, vision_capture=0)
         self._stop_generations = dict.fromkeys(self._activations, 0)
         self._acked_generation = -1
         self._control_packet = None

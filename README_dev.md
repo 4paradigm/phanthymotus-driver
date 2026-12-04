@@ -2179,14 +2179,6 @@ clock synchronization with the cloud, freshness, extrinsics and calibration.
 A clock name alone does not prove synchronization. Do not synthesize a pose
 from velocity or substitute zero for unknown covariance.
 
-**Cross-robot spatial SLAM extension:** the normative
-[Spatial SLAM Input Contract](docs/spatial_slam_input.md) specifies
-`motus.slam_input/1`, `motus.slam_frame/1`, native PointCloud2 wire
-types, coordinate transforms, time proofs, input declaration fields, and
-PR #371 runtime geometry. Use the ROS-free `common/spatial_slam.py`
-validators to test a driver's full profile. The consumer's minimum numeric
-pose requirements are listed separately in the same document.
-
 ### Implementing it in a new driver
 
 1. Build the declaration once, at construction, and return it from `info()`:

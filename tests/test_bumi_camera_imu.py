@@ -10,7 +10,7 @@ from types import SimpleNamespace as NS
 import yaml
 
 ROOT=Path(__file__).resolve().parents[1]
-spec=importlib.util.spec_from_file_location('bumi_imu_capture_fixture',ROOT/'tests/bumi_visual_odometry/test_bundle_hook.py')
+spec=importlib.util.spec_from_file_location('bumi_imu_capture_fixture',ROOT/'tests/test_bumi_camera_capture.py')
 fixture=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
 capture=fixture.capture
@@ -19,7 +19,7 @@ capture=fixture.capture
 def test_capture_uses_body_imu_without_discovering_or_enabling_camera_motion(capture, monkeypatch):
     from test_bumi_body_imu import reading
     config=yaml.safe_load((ROOT/'noetix/bumi/config.yaml').read_text())
-    mount=config['plugins']['visual_odometry']['calibration']
+    mount=config['plugins']['camera']['calibration']
     device,state=capture
     sdk=sys.modules['pyrealsense2']
     probes=[]

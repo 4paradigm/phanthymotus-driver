@@ -174,7 +174,7 @@ def test_bad_depth_scale_is_rejected_before_any_pair_is_published(monkeypatch):
 
 
 _spec = importlib.util.spec_from_file_location('bumi_rgbd_capture_fixture',
-    ROOT / 'tests/bumi_visual_odometry/test_bundle_hook.py')
+    ROOT / 'tests/test_bumi_camera_capture.py')
 _capture_fixture = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_capture_fixture)
 capture = _capture_fixture.capture

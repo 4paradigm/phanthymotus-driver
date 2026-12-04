@@ -500,68 +500,7 @@ ros2 topic hz /<robot_namespace>/motion/state
 docker logs -f embodied-noetix-bumi
 ```
 
-## Read-only RGB-D visual odometry card (`rgbd_visual_odometry`)
-
-Single container: the estimator runs inside this bundle, not in a sidecar.
-`main.py` starts a `VisualOdometryPlugin` when `plugins.visual_odometry.enabled`
-is true (**enabled by default**); the plugin
-supervises one `rtabmap_odom/rgbd_odometry` child and an optional IMU attitude filter, and
-publishes a read-only `motus.odom/1` stream on
-`/<namespace>/bumi_visual_odometry/state/odom`. No second image, no second container, no USB
-or privileged change.
-
-Camera/depth output formats are unchanged. A single pyrealsense2 capture process
-owns the device (`device.py::_camera_subprocess`). When the card is enabled,
-that process also publishes an optional, read-only raw branch
-(`visual_inputs.py`) on `/<namespace>/odometry_input/`, sampled at
-`plugins.visual_odometry.max_rate_hz` (default 10 Hz):
-
-| Topic | Type | Meaning |
-| --- | --- | --- |
-| `rgb` | `sensor_msgs/Image`, bgr8 | source colour frame |
-| `depth` | `sensor_msgs/Image`, 32FC1 metres | depth in the colour grid, scaled by the SDK `depth_scale` |
-| `info` | `sensor_msgs/CameraInfo` | live K/D/R/P; zero coefficients are published as `plumb_bob` |
-| `camera_meta` | `std_msgs/String` | JSON provenance: epoch, per-stream source stamp/frame/clock domain, depth scale, receive time |
-
-The raw branch never opens a second pipeline, never touches the USB device and
-never publishes a chassis command. Construction and every publish are wrapped,
-so a fault here only prints a log line; JPEG, depth, intrinsics, photo and video
-capture continue as before. `main.py` sets `BUMI_VISUAL_ODOMETRY=1` only when the
-card is enabled — a disabled card costs no extra DDS traffic and starts no
-estimator.
-
-`plugins.visual_odometry.imu_assisted` defaults to true with
-`imu_source: controller`: the visual card polls the HighController body IMU
-directly and republishes changed samples as `sensor_msgs/Imu`. RTAB-Map uses the
-orientation as a rotation prior; translation is still estimated from RGB-D, with
-no inertial position integration or robot_localization/EKF. `imu_source: state`
-falls back to the StatePlugin topic. Set `imu_assisted: false` to run visual-only.
-These outputs are not wired into `loco_target`/`loco_servo`.
-
-The card declares two outputs, both pre-existing contracts: the full
-`state/odom` sample (`motus.odom/1`, rendered directly by Core) and the concise
-`data/json` status summary on `/<namespace>/bumi_visual_odometry/status`. The
-summary is the legacy display payload (`status`, `turn_angle_deg`,
-`displacement_m`, `position_m`, `pose_reference`, `age_ms`, `reason`) published
-with a 200 ms same-state throttle; transitions publish immediately. It is kept
-additively next to the new SLAM metadata rather than removed: saved canvas
-layouts reference the declared ports by index and direct ROS subscribers use
-the status topic. The full sample includes `vendor.turn_angle_deg` (body yaw
-relative to the first IMU sample of the current segment, wrapped to -180..180
-degrees) and `vendor.displacement_m` (distance from the first tracking pose in
-the segment). No loco card is wired to either output. The shipped config uses
-the measured camera-to-body transform and reports `pose_reference: body`.
-The card defaults to `initializing` and publishes no pose
-until the estimator is tracking; a fault ends that segment and recovery starts a
-fresh one automatically. Stopping the card reaps its estimator and private
-topics and disables the shared raw RGB-D branch through
-`/NS/odometry_input/raw_enabled`; the camera, media cards and motion cards keep
-running.
-
-The output contract, quality states, verified default mount, validation status,
-and the ROS probe live in [VISUAL_ODOMETRY.md](VISUAL_ODOMETRY.md).
-
-### Generic Perception RGB-D input
+## Generic Perception RGB-D input
 
 The separate `camera_rgbd` card is retired. Move existing canvas wires to the
 original cards: the single `camera` output (`/bumi/camera/color`) and the single
@@ -602,7 +541,7 @@ only color and depth, never RealSense gyro/accel. Replace saved connections to
 the former `/NS/camera/rgbd/imu` output with this body output.
 
 The configured fixed camera-to-body rotation in
-`plugins.visual_odometry.calibration` is inverted to describe body sensor axes
+`plugins.camera.calibration` is inverted to describe body sensor axes
 in the RGB optical frame. Raw angular velocity and acceleration remain in body
 axes and the generic consumer applies the declared rotation once. A usable
 numeric fixed rotation is required; an `assumed` label does not block it.

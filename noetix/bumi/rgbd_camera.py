@@ -17,10 +17,34 @@ import zlib
 
 import numpy as np
 
-try:
-    from .visual_odometry_contract import ClockMap
-except ImportError:
-    from visual_odometry_contract import ClockMap
+MAX_TRANSPORT_NS = 250_000_000
+
+
+class ClockMap:
+    """Map a device clock to ROS wall time; detect domain/clock discontinuity.
+
+    An arrival-based hardware-clock offset is an approximation, exposed in
+    metadata. It is not exposure synchronization or proof of device freshness.
+    """
+
+    def __init__(self):
+        self.domain = self.offset = self.previous = None
+
+    def convert(self, source_ms, domain, received_ns):
+        if isinstance(source_ms, bool) or not isinstance(source_ms, (int, float)) or not math.isfinite(source_ms):
+            raise ValueError('camera timestamp must be finite')
+        if domain not in ('hardware_clock', 'system_time', 'global_time'):
+            raise ValueError('unrecognized camera timestamp domain')
+        source = int(source_ms * 1e6)
+        if self.domain is not None and (domain != self.domain or source <= self.previous):
+            raise ValueError('camera clock reset or domain changed')
+        if self.offset is None:
+            self.offset = received_ns - source if domain == 'hardware_clock' else 0
+        result = source + self.offset
+        if not -50_000_000 <= received_ns - result <= MAX_TRANSPORT_NS:
+            raise ValueError('camera clock mapping drift or transport delay')
+        self.domain, self.previous = domain, source
+        return result
 
 
 def fixed_body_mount(config):

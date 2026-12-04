@@ -5,19 +5,11 @@ import numpy as np
 
 from noetix.bumi.body_imu import BodyImuSource
 from noetix.bumi.rgbd_camera import camera_declarations, fixed_body_mount
-from noetix.bumi.visual_odometry_contract import CameraCalibration
 
 
 MOUNT = dict(camera_to_body=dict(translation=[.2, .1, .3],
                                quaternion=[-.5, .5, -.5, .5]),
              body_imu_translation=dict(gyro=[.1, 0., 0.], accel=[0., .2, 0.]))
-
-
-def test_camera_mount_uses_numbers_without_calibration_certificates():
-    mount = CameraCalibration(MOUNT)
-    assert mount.data['camera_to_body'] == MOUNT['camera_to_body']
-    labels = dict(MOUNT, calibration_id=None, assumed='unused', calibrated=False)
-    assert CameraCalibration(labels).data['camera_to_body'] == MOUNT['camera_to_body']
 
 
 def test_numeric_camera_mount_preserves_rotation_for_large_finite_quaternion():
