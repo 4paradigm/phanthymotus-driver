@@ -66,7 +66,9 @@ class MediaWorkers:
         self._collector_threads = {}
         self._result_failures = 0
         self._closed = False
+        self._rtsp_lock = threading.Lock()
         self._rtsp_threads = {}
+        self._rtsp_stops = {}
         self._rtsp_processes = {}
         self._rtsp_frame_failures = {}
 
@@ -74,11 +76,44 @@ class MediaWorkers:
         self._add(lane, "lidar")
 
     def add_rtsp_camera(self, lane, url):
-        thread = threading.Thread(target=self._rtsp_loop, args=(lane, url),
-                                  name=f"s10-pro-rtsp-{lane}", daemon=True)
-        self._rtsp_threads[lane] = thread
-        self._rtsp_frame_failures[lane] = 0
-        thread.start()
+        with self._rtsp_lock:
+            if self._closed:
+                return False
+            existing = self._rtsp_threads.get(lane)
+            existing_stop = self._rtsp_stops.get(lane)
+            if existing is not None and existing.is_alive() and existing_stop is not None and not existing_stop.is_set():
+                return False
+            stop_event = threading.Event()
+            thread = threading.Thread(target=self._rtsp_loop, args=(lane, url, stop_event),
+                                      name=f"s10-pro-rtsp-{lane}", daemon=True)
+            self._rtsp_stops[lane] = stop_event
+            self._rtsp_threads[lane] = thread
+            self._rtsp_frame_failures[lane] = 0
+            thread.start()
+            return True
+
+    def stop_rtsp_camera(self, lane):
+        """Stop pulling and converting one RTSP camera lane."""
+        with self._rtsp_lock:
+            stop_event = self._rtsp_stops.pop(lane, None)
+            thread = self._rtsp_threads.pop(lane, None)
+            if stop_event is not None:
+                stop_event.set()
+        self.restart_rtsp_camera(lane)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2)
+            if thread.is_alive():
+                for process in self._rtsp_processes.get(lane, ()):
+                    if process.poll() is None:
+                        process.kill()
+                thread.join(timeout=1)
+        self._rtsp_processes.pop(lane, None)
+
+    def rtsp_running(self, lane):
+        with self._rtsp_lock:
+            thread = self._rtsp_threads.get(lane)
+            stop_event = self._rtsp_stops.get(lane)
+            return bool(thread and thread.is_alive() and stop_event and not stop_event.is_set())
 
     def restart_rtsp_camera(self, lane):
         """Reconnect only this lane after its camera settings change."""
@@ -86,8 +121,11 @@ class MediaWorkers:
             if process.poll() is None:
                 process.terminate()
 
-    def _rtsp_loop(self, lane, url):
-        while not self._closed:
+    def _rtsp_loop(self, lane, url, stop_event=None):
+        def stopped():
+            return self._closed or (stop_event is not None and stop_event.is_set())
+
+        while not stopped():
             try:
                 controller = getattr(self, "camera_undistortion", None)
                 generation = controller.generation(lane) if controller else None
@@ -100,25 +138,29 @@ class MediaWorkers:
                     with _camera_process(command, capture.stdout, report) as converter:
                         capture.stdout.close()
                         self._rtsp_processes[lane] = (capture, converter)
-                        if self._closed or (controller and generation != controller.generation(lane)):
+                        if stopped() or (controller and generation != controller.generation(lane)):
                             self.restart_rtsp_camera(lane)
                         else:
-                            self._read_mjpeg(lane, converter.stdout, generation)
-                if not self._closed:
+                            self._read_mjpeg(lane, converter.stdout, generation, stop_event)
+                if not stopped():
                     for stage, process in (("capture", capture), ("converter", converter)):
                         if process.returncode not in (0, -15):
                             print(f"[rtsp] {lane} {stage} exited with {process.returncode}; reconnecting",
                                   flush=True)
             except (OSError, ValueError) as exc:
-                print(f"[rtsp] {lane} pull failed: {exc}", flush=True)
+                if not stopped():
+                    print(f"[rtsp] {lane} pull failed: {exc}", flush=True)
             finally:
                 self._rtsp_processes.pop(lane, None)
-            if not self._closed:
-                time.sleep(1)
+            if not stopped():
+                if stop_event is not None:
+                    stop_event.wait(1)
+                else:
+                    time.sleep(1)
 
-    def _read_mjpeg(self, lane, stream, generation=None):
+    def _read_mjpeg(self, lane, stream, generation=None, stop_event=None):
         buffer = bytearray()
-        while not self._closed:
+        while not self._closed and (stop_event is None or not stop_event.is_set()):
             chunk = stream.read(65536)
             if not chunk:
                 return
@@ -212,16 +254,21 @@ class MediaWorkers:
 
     def close(self):
         self._closed = True
+        with self._rtsp_lock:
+            for stop_event in self._rtsp_stops.values():
+                stop_event.set()
+            threads = list(self._rtsp_threads.items())
+            self._rtsp_stops.clear()
+            self._rtsp_threads.clear()
         for lane in list(self._rtsp_processes):
             self.restart_rtsp_camera(lane)
-        for lane, thread in self._rtsp_threads.items():
+        for lane, thread in threads:
             thread.join(timeout=2)
             if thread.is_alive():
                 for process in self._rtsp_processes.get(lane, ()):
                     if process.poll() is None:
                         process.kill()
                 thread.join(timeout=1)
-        self._rtsp_threads.clear()
         self._rtsp_processes.clear()
         for jobs in self._jobs.values():
             try:

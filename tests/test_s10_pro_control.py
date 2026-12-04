@@ -365,10 +365,19 @@ def s10_ros(monkeypatch):
         def __init__(self, on_result):
             self.on_result = on_result
             self.rtsp_sources = {}
+            self.started_calls = []
+            self.stopped_calls = []
         def add_lidar(self, _lane):
             pass
         def add_rtsp_camera(self, lane, url):
             self.rtsp_sources[lane] = url
+            self.started_calls.append(lane)
+            return True
+        def stop_rtsp_camera(self, lane):
+            self.rtsp_sources.pop(lane, None)
+            self.stopped_calls.append(lane)
+        def rtsp_running(self, lane):
+            return lane in self.rtsp_sources
         def restart_rtsp_camera(self, lane):
             pass
         def submit(self, lane, job):
@@ -377,8 +386,8 @@ def s10_ros(monkeypatch):
                                               row_step, point_step, data)
             self.on_result(lane, header, packet)
             return True
-        def rtsp_alive(self, _lane):
-            return True
+        def rtsp_alive(self, lane):
+            return lane in self.rtsp_sources
         def is_alive(self, _lane):
             return True
         def close(self):
@@ -511,8 +520,64 @@ def test_robot_ros_samples_are_forwarded_to_agent_core(s10_ros, monkeypatch):
     assert not any("image" in topic for topic in nodes.robot.subscriptions)
     assert nodes._source_topics["camera_rear"] == camera_rtsp["camera_rear"]
     assert nodes._source_topics["camera_front"] == camera_rtsp["camera_front"]
-    assert nodes.media_workers.rtsp_sources == camera_rtsp
+    assert nodes.media_workers.rtsp_sources == {}
+    assert state_card.dispatch("start", {"_tool_name": "camera_front"})["state"] == "running"
+    assert nodes.media_workers.rtsp_sources == {"camera_front": camera_rtsp["camera_front"]}
+    assert state_card.dispatch("stop", {"_tool_name": "camera_front"})["state"] == "idle"
+    assert nodes.media_workers.rtsp_sources == {}
+    assert nodes.front_camera_frame() is None
     assert "/s10/depth" in nodes.robot.subscriptions
+
+
+def test_camera_streams_and_undistortion_start_on_demand_and_share_front_owner(s10_ros):
+    device, ros2 = s10_ros
+    camera_rtsp = {
+        "camera_front": "rtsp://10.21.33.103:8554/video4",
+        "camera_rear": "rtsp://10.21.33.103:8554/video0",
+        "camera_left": "rtsp://10.21.33.103:8554/video2",
+        "camera_right": "rtsp://10.21.33.103:8554/video6",
+    }
+    nodes = device.S10Nodes({"camera_rtsp": camera_rtsp, "media_workers": True}, "robot", ros2)
+    state_card = device.S10StatePlugin(FakeNative({}), nodes)
+
+    # Bundle startup does not pull RTSP or run undistortion for any camera.
+    assert nodes.media_workers.rtsp_sources == {}
+    assert not any(nodes.camera_active(lane) for lane in camera_rtsp)
+
+    # Configuring an idle camera updates settings without starting its stream.
+    configured = state_card.dispatch("config", {"_tool_name": "camera_rear", "undistort": False})
+    assert configured["state"] == "configured"
+    assert nodes.media_workers.rtsp_sources == {}
+
+    # Starting camera_front starts only camera_front; other cameras stay idle.
+    assert state_card.dispatch("start", {"_tool_name": "camera_front"})["state"] == "running"
+    assert set(nodes.media_workers.rtsp_sources) == {"camera_front"}
+    assert nodes.media_workers.started_calls == ["camera_front"]
+
+    # Shared consumer (camera_front_depth) reuses the active camera_front stream.
+    assert nodes.acquire_camera("camera_front", "camera_front_depth") is True
+    assert nodes.media_workers.started_calls == ["camera_front"]
+
+    # Stopping camera_front card keeps the stream alive while depth still owns it.
+    nodes._handle_media_result("camera_front", None, b"front-jpeg")
+    assert state_card.dispatch("stop", {"_tool_name": "camera_front"})["state"] == "idle"
+    assert set(nodes.media_workers.rtsp_sources) == {"camera_front"}
+    assert nodes.front_camera_frame() is not None
+
+    # Stopping the last consumer stops the worker and clears the cached frame.
+    assert nodes.release_camera("camera_front", "camera_front_depth") is True
+    assert nodes.media_workers.rtsp_sources == {}
+    assert nodes.media_workers.stopped_calls == ["camera_front"]
+    assert nodes.front_camera_frame() is None
+
+    # Clean restart after last consumer stopped works in reverse order too.
+    assert nodes.acquire_camera("camera_front", "camera_front_depth") is True
+    assert set(nodes.media_workers.rtsp_sources) == {"camera_front"}
+    assert state_card.dispatch("start", {"_tool_name": "camera_front"})["state"] == "running"
+    assert nodes.release_camera("camera_front", "camera_front_depth") is True
+    assert set(nodes.media_workers.rtsp_sources) == {"camera_front"}
+    assert state_card.dispatch("stop", {"_tool_name": "camera_front"})["state"] == "idle"
+    assert nodes.media_workers.rtsp_sources == {}
     groups = nodes.robot.subscription_groups
     assert "/s10/rear/image/compressed" not in groups
     assert "/s10/left/image" not in groups

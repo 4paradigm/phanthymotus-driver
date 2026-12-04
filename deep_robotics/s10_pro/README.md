@@ -310,12 +310,16 @@ robot-domain DDS subscription for the calibrated topic. The display can select
 another LiDAR source independently. Stopping the depth card releases its worker
 and leaves the shared acquisition running.
 
-After three seconds without a valid cloud, the watchdog reports
-`CLOUD_PUBLISHER_UNAVAILABLE` if no publisher is visible or `CLOUD_DATA_TIMEOUT`
-if a publisher is visible but silent. Depth publication resumes on the same DDS
-input when valid, ordered clouds and fresh rectified front RGB are available.
-No card restart is required. `info.input` reports the topic, observed frame,
-publisher count and age of the last valid cloud.
+After three seconds without a valid cloud, the card starts a read-only SSH
+subscriber on NOS for the calibrated topic. It uses the existing NOS SSH
+credentials and pinned host key. If direct DDS recovers before the first valid
+SSH cloud, the card keeps DDS and closes the reader. Once a valid SSH cloud
+takes over, the card uses SSH until stop or reconfiguration. Each start tries
+the shared DDS input first. A continuing frame or layout mismatch retains its
+calibration or payload diagnostic.
+
+`info.input.transport` identifies the selected input. `info.input.relay` shows
+the SSH reader's status while it connects, streams or retries.
 
 Canvas settings expose `min_depth_m`, `max_depth_m`, `rate_hz`, and
 `allow_standard_extrinsics`.
@@ -442,7 +446,7 @@ one bounded worker process, with one pending input and one pending result;
 each cloud samples at most 200,000 points uniformly. Source data is limited to
 64 MiB and two million points. Effective output rate can be below `rate_hz`.
 Stopping or reconfiguring the card discards in-flight results and releases its
-own subscription and worker. Changing front-camera undistortion invalidates
+SSH reader and worker while leaving shared DDS acquisition running. Changing front-camera undistortion invalidates
 pending depth, and disabling it blocks further depth publication. The depth
 card does not clear errors from the RGB capture pipeline.
 
@@ -475,8 +479,8 @@ The CPU depth card adds ONNX Runtime, Pillow, NumPy, a native projection library
 and the prepared YOLO26n-depth model (about 20 MB). The build extracts the
 checksum-verified source model from the pinned S10 Pro release image. Only the
 prepared model and runtime dependencies enter the final stage.
-The SSH packages support the current one-click NOS `drmap` password path; they
-can be removed when deployment supports a managed SSH key/secret. The image
+The SSH client supports NOS depth and map access. Password-based deployments
+also use `sshpass`. The image
 includes the current AOS/NOS ED25519 host key pin in `resource/ssh_known_hosts`;
 SSH uses strict checking and accepts an alternate pinned file via
 `S10_SSH_KNOWN_HOSTS`. Apt

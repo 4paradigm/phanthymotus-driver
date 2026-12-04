@@ -249,9 +249,49 @@ class S10Nodes:
             self._media_discovery_timer = self.robot.create_timer(2.0, self._scan_media_topics)
         if self.media_workers is None:
             raise ValueError("media_workers must be enabled for RTSP camera streams")
-        for lane, url in self._rtsp_sources.items():
-            self.media_workers.add_rtsp_camera(lane, url)
-            print(f"[rtsp] pulling {lane} from {url}", flush=True)
+        self._camera_owners_lock = threading.Lock()
+        self._camera_owners = {lane: set() for lane in self._rtsp_sources}
+        print(f"[rtsp] camera streams ready on-demand lanes={','.join(sorted(self._rtsp_sources))}",
+              flush=True)
+
+    def acquire_camera(self, lane, owner="card"):
+        """Start pulling and undistorting one camera lane when its first consumer starts."""
+        url = self._rtsp_sources.get(lane)
+        if not url or self.media_workers is None:
+            return False
+        with self._camera_owners_lock:
+            owners = self._camera_owners.setdefault(lane, set())
+            owners.add(owner)
+            running = (self.media_workers.rtsp_running(lane)
+                       if hasattr(self.media_workers, "rtsp_running")
+                       else len(owners) > 1)
+            if not running:
+                self.media_workers.add_rtsp_camera(lane, url)
+                print(f"[rtsp] pulling {lane} from {url} (owner={owner})", flush=True)
+        return True
+
+    def release_camera(self, lane, owner="card"):
+        """Stop pulling and undistorting one camera lane after its last consumer stops."""
+        if lane not in self._rtsp_sources:
+            return False
+        should_stop = False
+        with self._camera_owners_lock:
+            owners = self._camera_owners.get(lane)
+            if not owners or owner not in owners:
+                return False
+            owners.discard(owner)
+            if not owners:
+                should_stop = True
+                if lane == "camera_front":
+                    self._front_camera_frame = None
+        if should_stop and self.media_workers is not None and hasattr(self.media_workers, "stop_rtsp_camera"):
+            self.media_workers.stop_rtsp_camera(lane)
+            print(f"[rtsp] stopped {lane}", flush=True)
+        return True
+
+    def camera_active(self, lane):
+        with self._camera_owners_lock:
+            return bool(self._camera_owners.get(lane))
 
     def robot_executor_status(self):
         return self._ros2.s10_robot_executor.status()
@@ -907,10 +947,14 @@ class S10StatePlugin:
             return result
         if action == "start":
             self.native.start()
+            if name in CAMERA_MOUNTS and self.nodes and hasattr(self.nodes, "acquire_camera"):
+                self.nodes.acquire_camera(name, "card")
             return self._topic_result(name, "running")
         if action == "stop":
             # The TCP client is shared by every S10 card and is closed only
             # when the driver bundle itself shuts down.
+            if name in CAMERA_MOUNTS and self.nodes and hasattr(self.nodes, "release_camera"):
+                self.nodes.release_camera(name, "card")
             return self._topic_result(name, "idle")
         if action == "info":
             result = self._topic_result(name, "ready")
