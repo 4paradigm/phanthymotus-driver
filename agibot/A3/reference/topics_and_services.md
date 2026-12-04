@@ -47,15 +47,14 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 | HalAudioService@HDU:56666 | GetAudioVolume / SetAudioVolume | `audio` (`get_volume`/`set_volume`/`mute`/`unmute`) | `type` `SPEAKER_BUILT_IN`; driver hard-caps at 70 (>70 risks damage) |
 | HalAudioService@HDU:56666 | PlayFile / StopPlay | `audio` (`play`/`stop_play`) | raw file playback (TTS alternative) |
 | ResourceService@HDU:51049 | GetResourceList | `list` actions on `motion_play` (motion) / `face_play` (emoticon) / `audio` (audio) / `skill_play` (skill, `list_offring_work` for offring_work) + `controlled_spatial` (`list_maps`, map class) | resource_list card dissolved into the play cards |
-| MappingService@ADU:50807 | StartMapping / StopMapping | `controlled_spatial` (`start_mapping`/`stop_save`/`stop_discard`) | StopMapping with `map_name` = SAVING_MAP |
-| MappingService@ADU:50807 | Get2DWholeMap | `controlled_spatial` (`get_map`) / `spatial_map` | resolution/origin/occupancy grid; `spatial_map` republishes it as a `sensor/mapping` point cloud |
+| MappingService@ADU:50807 | StartMapping / StopMapping | `controlled_spatial` (`start_mapping`/`stop_mapping`) | StopMapping with `map_name` = SAVING_MAP |
+| MappingService@ADU:50807 | Get2DWholeMap | `spatial_map` | resolution/origin/occupancy grid; `spatial_map` republishes it as a `sensor/mapping` point cloud |
+| MappingService@ADU:50807 | GetRealtimeMapData | `spatial_map`, `controlled_spatial` (`tag_place` during mapping) | current mapping grid, robot pose and lidar hits |
 | MappingService@ADU:50807 | GetStoredMapNames / GetCurrentWorkingMap / RenameMap | `controlled_spatial` (`list_maps`/`current_map`/`rename_map`) | |
-| LocalizationService@ADU:50807 | GetTopoMsgs | — | not exposed as a card (the 2D grid covers it) |
-| PncService@ADU:53176 | ActionNaviToPose / ActionNaviToPoint / … | `controlled_spatial` (`navi_to_goal`/`navi_to_pose`/`linear_to_goal`/`linear_to_pose`/`move_forward`/`spin_turn`) | `task_id=0` auto-assigns; driver remembers the assigned id |
-| PncService@ADU:53176 | ActionGetState | `controlled_spatial` (`nav_state`) | |
-| PncService@ADU:53176 | ActionCancelTask / ActionEmergencyStop / … | `controlled_spatial` (`cancel`/`pause`/`resume`) | |
-| SLAMRelocalizationService@ADU:50583 | SLAMStartNormalRelocalization | `controlled_spatial` (`start_relocalization`) | required before navigation |
-| SLAMRelocalizationService@ADU:50583 | SLAMStopNormalRelocalization | `controlled_spatial` (`stop_relocalization`) | optional `reloc_pose` |
+| LocalizationService@ADU:50807 | GetTopoMsgs | `controlled_spatial` (`list_tags`, `navigate_to_tag`, `tag_place`) | List native waypoints and resolve their names to IDs. `tag_place` checks native names before saving a driver waypoint. |
+| PncService@ADU:53176 | ActionNaviToPose / ActionNaviToPoint / … | `controlled_spatial` (`navigate_to_pose`/`navigate_to_tag`) | `task_id=0` auto-assigns; driver remembers the assigned id |
+| PncService@ADU:53176 | ActionGetState | `controlled_spatial` navigation completion polling | |
+| PncService@ADU:53176 | ActionCancelTask / ActionEmergencyStop / … | `controlled_spatial` (`stop_nav`) | |
 | SkillPilotService@ADU:50583 | AutoCharging | `auto_charging` | command START/STOP/RESET; trigger AGENT=1 |
 | SkillPilotService@ADU:50583 | SkillPackage | `skill_play` | Start/Pause/Continue/Stop by `session_id`; `state` reads the mirrored skill_status stream |
 
@@ -72,6 +71,7 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 | `/motion/control/arm_joint_state` | sensor_msgs/JointState | `joints` (`arm`) | mirrored to core as JSON |
 | `/motion/control/hand_joint_state` | sensor_msgs/JointState | `joints` (`hand`) | frame_id carries hand type |
 | `/motion/control/neck_joint_state` | sensor_msgs/JointState | `joints` (`neck`) | |
+| `/slam/localization/odometry` | `nav_msgs/Odometry` | `controlled_spatial` (`tag_place`) | Records a fresh robot pose in the map frame |
 | `/hal/neck_middle_livox_lidar/pointcloud` | sensor_msgs/PointCloud2 | `lidar_cloud` | neck Livox |
 | `/ros2/body_drive/pelvis_imu/data` | sensor_msgs/Imu | `imu` | pelvis IMU |
 | `/ros2/body_drive/torso_imu/data` | sensor_msgs/Imu | `imu` | torso IMU (merged into one card) |
@@ -93,8 +93,8 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
   `sensor_msgs/Image` mirrors are preferred, re-encoded to JPEG (RGB) and
   zlib uint16 (depth) on the fly (H265 decode support is inconsistent on the
   consumer side, and `image/raw` has no dashboard renderer at all).
-- MappingService real-time progress callbacks (`no_realtime_data: true` is sent
-  when starting mapping; status is polled via the same RPCs).
+- MappingService progress callbacks. StartMapping requests realtime data and the
+  driver polls GetRealtimeMapData for frames.
 - `/agent/wakeup/pb_3Aaimdk_2Eprotocol_2EWakeUpResult` (WakeUpResult pb): only
   carries wake-word events, no raw mic stream — a wakeup card would be useless
   without audio access, so it is intentionally dropped.
@@ -129,3 +129,76 @@ and §7.1.4/§7.1.6/§7.1.7 topic tables — AgiBot publishes no A3 URDF downloa
 (unlike X2's `X2_URDF` zip). Joint tree + limits only; no visual/collision
 meshes. Note the `/motion/control/arm_joint_command` limits enforced in
 `device.py` `ARM_JOINT_LIMITS` are stricter than §1.3 for some joints.
+
+### Recording a waypoint
+
+Map-selection actions accept either `map_id` or `map_name`. Names are matched
+exactly, with surrounding whitespace ignored. The driver rejects ambiguous
+names and checks the saved map list before saving or renaming a map.
+
+Use `stop_mapping` with a new `map_name` to save the map. Use `load_map`
+with a saved map ID or unique name to select it and wait for global
+relocalization. With neither parameter, it relocalizes the current map.
+Use `get_pose` to read the current pose and localization state.
+Use `delete_map` with an ID or unique name to delete a saved map after
+switching away from it. It calls the vendor's `MappingService/DeleteMap`.
+It requires SLAM to finish relocalizing, restart tracking, and produce three
+distinct fresh map-frame odometry samples after that transition. It then
+returns `state: ready` and the confirmed pose. The SLAM RPC exposes running flags, so the driver uses these checks as
+readiness criteria. If it cannot confirm readiness within 45 seconds, it
+attempts to cancel the task and keeps waypoint recording and navigation gated.
+The same call returns `state: failed` and `reason` when readiness cannot be
+confirmed. Global relocalization requires no manual stop in the canvas.
+Action names and parameters match `controlled_spatial` on Unitree G1 and Tianyi 2.0.
+
+Call `controlled_spatial` with
+`{"action":"tag_place","name":"Entrance"}` to save the next fresh map-frame
+sample from `/slam/localization/odometry`. The driver reads the current map before
+capturing and again before saving. A duplicate name on the same map is rejected.
+On deployed A3 systems the host Jazzy relay subscribes to the localization topic
+using the vendor DDS profile and discovery servers set in the driver service
+fragment. This host Jazzy process joins the vendor Discovery Servers on domain
+232. The two service variables configure it at runtime and add no image layers
+or packages. Its messages retain the original frame and timestamp.
+
+`list_maps` starts with `map_names`, followed by map names and IDs.
+The spatial_map stream follows the robot's working map.
+With no map loaded it sends an empty snapshot (zero points, flag 0x08 hides the robot).
+During mapping it displays the accumulating grid from GetRealtimeMapData. After
+saving it reads the selected working grid from Get2DWholeMap. Each refresh adds
+current waypoints, localization and matching realtime lidar hits when available.
+The cloud includes a trail at 0.16 m above the map, keeping the latest 400
+positions spaced more than 0.025 m apart. It resets on map changes or a new
+mapping session. Use `spatial_map.clear_trajectory` to clear the displayed trail.
+Use `set_3d_recording(enabled=true)` on a loaded, localized working map to
+accumulate real chest D457 depth and neck Livox measurements. Setting it to
+false stops accumulation. The live sensor layer remains visible. Each map ID
+has a separate durable cloud under `/opt/phanthy-motus/data/a3/clouds` (5 cm
+voxels, up to 60,000 per map). Switching maps ends the recording. Use
+`clear_3d_cloud` with recording off to remove only the current map's cloud.
+Neither action accepts a map selector. Unsaved mapping sessions display live
+measurements without writing them to an old map.
+
+The Jazzy relay uses the sensor timestamp and TF to project XYZ into `map`.
+If map TF is unavailable, it can compose sensor-to-body TF with a map-frame
+SLAM odometry sample within 200 ms of acquisition. Depth requires matching
+CameraInfo (frame and resolution) from the chest camera; set
+`A3_DEPTH_INFO_TOPIC` if the firmware supplies it under another name.
+Missing calibration or transforms skip that sensor; the relay logs the reason.
+In the `refresh` result or `info`, inspect `occupied_grid_points` (static cells), `lidar_hit_points`
+(2D scan returns), `live_cloud_points`, `cloud_sources`, and
+`head_cloud_points` (stored voxels). The fixed heights used for 2D hits
+and wall cells are visual indicators. The 3D measurements use sensor height.
+`spatial_map.refresh` takes no parameters and publishes one current frame, even while polling is stopped.
+`spatial_map.info` reports the source and point counts of the last published
+frame, including `robot` (x, y, yaw, pose_available) and `pose_source`. On the current
+working map it prefers fresh map-frame localization, including over a saved grid.
+Live mapping can also supply the pixel pose (`cur_pos`). Use `controlled_spatial.load_map` to change the robot's working map.
+`list_tags` starts with `tag_names` for all native and recorded points on the
+selected map, followed by the map and the IDs of native points. Use
+`update_tag` or `untag_place` to maintain recorded points by name. They
+persist in `/opt/phanthy-motus/data/a3/waypoints.sqlite3` on the mounted host data
+directory. Use `navigate_to_tag` with `tag_name` for a native or recorded point.
+`navigate_to_tag` uses pose navigation for recorded points and the vendor
+point ID for native points. Navigation requires current map localization
+and reports device task completion or failure through ACP.
