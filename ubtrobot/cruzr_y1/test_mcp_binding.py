@@ -1,11 +1,23 @@
 """Y1 MCP is a host-local transport; shared runtime callers keep their default."""
 import unittest
+import json
+import shlex
+from pathlib import Path
 from contextlib import ExitStack
 from unittest.mock import Mock,patch
 from common import vendor_runtime as runtime
 
 
 class MCPBindingTests(unittest.TestCase):
+    def test_container_entrypoint_replaces_setup_shell_with_driver(self):
+        dockerfile=Path(__file__).with_name('Dockerfile').read_text()
+        commands=[line[4:] for line in dockerfile.splitlines() if line.startswith('CMD ')]
+        self.assertEqual(1,len(commands))
+        entrypoint=json.loads(commands[0])
+        self.assertEqual(['/bin/bash','-c'],entrypoint[:2])
+        tokens=shlex.split(entrypoint[2])
+        self.assertEqual(['&&','exec','python3','/work/main.py'],tokens[-4:])
+
     def test_runtime_honors_explicit_listener_without_changing_legacy_default(self):
         for options,expected in (({'listen_host':'127.0.0.1'},'127.0.0.1'),({},'')):
             with self.subTest(options=options),ExitStack() as stack:

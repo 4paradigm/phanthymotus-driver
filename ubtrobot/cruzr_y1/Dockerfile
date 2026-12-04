@@ -27,4 +27,4 @@ COPY resource/cruzr_y1.urdf /work/resource/cruzr_y1.urdf
 COPY common/logsafe.py /deploy/common/logsafe.py
 
 EXPOSE 15751
-CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /opt/cruzr-y1-audio/local_setup.bash && python3 /work/main.py"]
+CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /opt/cruzr-y1-audio/local_setup.bash && exec python3 /work/main.py"]

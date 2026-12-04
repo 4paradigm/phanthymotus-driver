@@ -294,3 +294,9 @@ Jetson现场两侧ToF经对应新卡start均running，输出image/depth-zlib，�
 ToF原生240×90（8:3）此前居中原样补到640×480，因此内容只占240×90。改为最近邻保持视场比例放大到640×240，再上下补120行，所有深度数值保持原值、无插值虚构距离。geometry_transform和K同步缩放/平移，不把显示放大标成传感器分辨率提升。
 
 159项离线测试通过，覆盖缓存条件读取、RGB/深度画布、ToF数值不变/边界/内参变换、二进制RPC；DDS检查、compileall、diff检查通过。Jetson已热更新源码，备份~/cruzr-y1-backups/20261204-camera-preview/，未构建新镜像、未改框架或前端，无运动/音频测试。
+
+## Review：容器入口显式exec
+
+Docker CMD在source两个ROS环境后改为exec python3 /work/main.py，显式以Python替换启动shell，保证容器停止信号进入run_driver的SIGTERM/SIGINT清理路径，不依赖Bash对末尾命令的隐式优化。仅修改组件入口，不新增依赖、镜像层或共享运行时改动。test_mcp_binding新增解析实际Docker CMD的回归，要求最终命令为exec Python且之后无其他命令；3项监听/入口回归、DDS服务检查、diff检查通过。
+
+本轮没有重建镜像或重启现场容器。Docker CMD修复需要重建镜像并重新创建容器才生效；源码热更新或docker restart不会更新旧容器的启动命令。共享listen_host变更的兼容性理由见前述记录，未扩展修改范围。
