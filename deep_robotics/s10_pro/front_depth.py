@@ -19,6 +19,7 @@ import time
 
 from common.camera_info import build as build_camera_info
 from common.vendor_runtime import action_schema, tool
+from deep_robotics.s10_pro.cloud_relay import CloudRelay
 from deep_robotics.s10_pro.depth_projection import (
     depth_intrinsics, fill_depth_holes_mm, finite_number, project_depth_mm,
     validate_cloud_layout, validate_transform,
@@ -35,6 +36,7 @@ MAX_DATA_BYTES = 64 * 1024 * 1024
 MAX_RESULT_AGE_S = 3.0
 MAX_RGB_RECEIPT_AGE_S = .35
 SOURCE_TIMEOUT_S = 3.0
+RELAY_ERRORS = ("CLOUD_RELAY_FAILED", "CLOUD_RELAY_STALE", "CLOUD_RELAY_DATA_TIMEOUT")
 CAMERA_ID = "deeprobotics/s10_pro/camera_front"
 FRONT_STREAM = "rtsp://10.21.33.103:8554/video4"
 BUNDLED_CALIBRATIONS = Path(__file__).with_name("resource") / "calibration"
@@ -79,6 +81,22 @@ def _settings(values):
     return out
 
 
+def _enqueue_latest_result(results, item):
+    try:
+        results.put_nowait(item)
+        return
+    except queue.Full:
+        pass
+    try:
+        results.get_nowait()
+    except queue.Empty:
+        pass
+    try:
+        results.put_nowait(item)
+    except queue.Full:
+        pass
+
+
 def _project_worker(jobs, results):
     from common import logsafe
     logsafe.install(check_fd=False)
@@ -116,9 +134,10 @@ def _project_worker(jobs, results):
             stats["measured_coverage"] = round(stats["valid_pixels"] / (640 * 480), 4)
             stats["filled_coverage"] = round(
                 (stats["valid_pixels"] + stats["filled_pixels"]) / (640 * 480), 4)
-            results.put_nowait((context, fused_packet, stats, None))
+            item = (context, fused_packet, stats, None)
         except Exception as exc:
-            results.put_nowait((context, None, None, str(exc)[:300]))
+            item = (context, None, None, str(exc)[:300])
+        _enqueue_latest_result(results, item)
 
 
 class DepthWorker:
@@ -245,6 +264,9 @@ class FrontDepthPlugin:
     def __init__(self, config, namespace="", nodes=None, *, config_path=None,
                  extrinsics_path=None):
         self.nodes = nodes
+        self._driver_config = config
+        self._relay = None
+        self._using_ssh = False
         self._deployment_settings = config.get("camera_front_depth", {})
         prefix = f"/{str(namespace).strip('/')}" if namespace else ""
         self.topic = prefix + "/camera_front/depth"
@@ -436,6 +458,8 @@ class FrontDepthPlugin:
                 self.nodes.front_depth_input = None
             self._running = False
             self._generation += 1
+            relay, self._relay = self._relay, None
+            self._using_ssh = False
             worker, self._worker = self._worker, None
             watchdog = self._watchdog
             self._watchdog = None
@@ -447,11 +471,15 @@ class FrontDepthPlugin:
                 self.nodes.robot.destroy_timer(watchdog)
         finally:
             try:
-                if worker is not None:
-                    worker.close()
+                if relay is not None:
+                    relay.close()
             finally:
-                if self.nodes is not None and hasattr(self.nodes, "release_camera"):
-                    self.nodes.release_camera("camera_front", NAME)
+                try:
+                    if worker is not None:
+                        worker.close()
+                finally:
+                    if self.nodes is not None and hasattr(self.nodes, "release_camera"):
+                        self.nodes.release_camera("camera_front", NAME)
 
     def _start_capture(self):
         with self._lifecycle:
@@ -521,6 +549,9 @@ class FrontDepthPlugin:
             if not self._running or generation != self._generation:
                 return
             self._publisher_count = publishers
+            if self._relay is not None and self._error_code in RELAY_ERRORS:
+                # Only a fresh valid cloud clears a relay failure.
+                return
             now = time.monotonic()
             age = now - (self._last_cloud_at if self._last_cloud_at is not None else self._started_at)
             if age > SOURCE_TIMEOUT_S:
@@ -528,25 +559,62 @@ class FrontDepthPlugin:
                 if (self._last_invalid_cloud_at is not None
                         and now - self._last_invalid_cloud_at <= SOURCE_TIMEOUT_S):
                     return
-                if publishers == 0:
-                    self._error_code = "CLOUD_PUBLISHER_UNAVAILABLE"
-                    self._last_error = f"No visible publisher for {topic} in the driver ROS domain"
-                else:
-                    self._error_code = "CLOUD_DATA_TIMEOUT"
-                    self._last_error = f"No valid cloud received from {topic} for more than {SOURCE_TIMEOUT_S:g} seconds"
+                if self._relay is None:
+                    self._start_relay_locked(generation, topic, publishers)
+                elif self._using_ssh:
+                    self._error_code = "CLOUD_RELAY_DATA_TIMEOUT"
+                    self._last_error = f"No fresh SSH cloud received from {topic} for more than {SOURCE_TIMEOUT_S:g} seconds"
                 return
             self._source_state = "live" if self._last_cloud_at is not None else "waiting"
+            if self._using_ssh or self._relay is None:
+                return
+            # Direct DDS recovered before the first valid SSH cloud.
+            relay, self._relay = self._relay, None
+        relay.close()
+
+    def _start_relay_locked(self, generation, topic, publishers):
+        if publishers == 0:
+            self._error_code = "CLOUD_PUBLISHER_UNAVAILABLE"
+            self._last_error = f"No visible publisher for {topic} in the driver ROS domain; trying NOS over SSH"
+        else:
+            self._error_code = "CLOUD_DATA_TIMEOUT"
+            self._last_error = f"No valid cloud received from {topic} for more than {SOURCE_TIMEOUT_S:g} seconds; trying NOS over SSH"
+        relay = CloudRelay(self._driver_config, topic, self._active_config["rate_hz"],
+                           lambda msg: self._receive_cloud(generation, msg, relay),
+                           lambda code, reason: self._relay_error(relay, code, reason))
+        self._relay = relay
+        try:
+            relay.start()
+        except (OSError, RuntimeError):
+            self._relay = None
+            self._error_code = "CLOUD_RELAY_FAILED"
+            self._last_error = "Could not start the NOS SSH cloud reader"
+
+    def _accept_relay(self, relay, now):
+        if relay is not self._relay:
+            return False
+        return self._using_ssh or self._last_cloud_at is None or now - self._last_cloud_at > SOURCE_TIMEOUT_S
+
+    def _relay_error(self, relay, code, reason):
+        with self._lock:
+            if self._accept_relay(relay, time.monotonic()):
+                self._error_code, self._last_error = code, reason
+                self._source_state = "stale"
 
     def _drop(self, reason, code="INVALID_CLOUD"):
         self._stats["dropped"] += 1
         self._last_error = reason
         self._error_code = code
 
-    def _receive_cloud(self, generation, message):
+    def _receive_cloud(self, generation, message, relay=None):
         receipt_stamp = divmod(time.time_ns(), 10**9)
         received_monotonic = time.monotonic()
         with self._lock:
             if not self._running or generation != self._generation:
+                return
+            if relay is None and self._using_ssh:
+                return
+            if relay is not None and not self._accept_relay(relay, received_monotonic):
                 return
             self._stats["received"] += 1
             try:
@@ -574,12 +642,13 @@ class FrontDepthPlugin:
                 self._drop(str(exc)[:300], getattr(exc, "code", "INVALID_CLOUD"))
                 return
             self._last_invalid_cloud_at = None
+            self._using_ssh = relay is not None
             try:
                 self._last_stamp = stamp
                 now = time.monotonic()
                 self._last_cloud_at = now
                 self._source_state = "live"
-                if self._error_code in ("CLOUD_PUBLISHER_UNAVAILABLE", "CLOUD_DATA_TIMEOUT"):
+                if self._error_code in ("CLOUD_PUBLISHER_UNAVAILABLE", "CLOUD_DATA_TIMEOUT", *RELAY_ERRORS):
                     self._last_error = self._error_code = None
                 if not self.controller.active("camera_front"):
                     raise ValueError("camera_front undistort is disabled")
@@ -708,7 +777,8 @@ class FrontDepthPlugin:
                       "topic_out": self._topic_outputs()}
             result["input"] = {"state": self._source_state,
                 "executor": executor,
-                "transport": "ros",
+                "transport": "ssh" if self._using_ssh else "ros",
+                "relay": self._relay.status() if self._relay is not None else None,
                 "cloud_topic": result["config"]["cloud_topic"],
                 "observed_frame_id": self._observed_frame,
                 "expected_frame_id": result["config"]["cloud_frame_id"],

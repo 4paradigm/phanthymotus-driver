@@ -78,6 +78,22 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "sensor_msgs.msg", sensor)
     monkeypatch.setattr(depth, "DepthWorker", FakeWorker)
 
+    relays = []
+    class FakeRelay:
+        def __init__(self, config, topic, rate_hz, on_message, on_error):
+            self.topic, self.on_message, self.on_error = topic, on_message, on_error
+            self.alive = False
+            relays.append(self)
+        def start(self):
+            self.alive = True
+        def is_alive(self):
+            return self.alive
+        def close(self):
+            self.alive = False
+        def status(self):
+            return {'state': 'streaming' if self.alive else 'stopped'}
+    monkeypatch.setattr(depth, "CloudRelay", FakeRelay)
+
     publisher = SimpleNamespace(publish=publications.append)
     def create_publisher(lane, topic, message_type):
         publishers.append((lane, topic, message_type))
@@ -97,7 +113,7 @@ def rig(tmp_path, monkeypatch):
     extrinsics_path = tmp_path / "extrinsics.json"
     monkeypatch.setenv("S10_FRONT_CAMERA_EXTRINSICS", str(extrinsics_path))
     plugin = depth.FrontDepthPlugin({}, "robot", nodes, config_path=tmp_path / "depth.json")
-    return SimpleNamespace(plugin=plugin, nodes=nodes, controller=controller,
+    return SimpleNamespace(plugin=plugin, nodes=nodes, controller=controller, relays=relays,
                            publications=publications, receive=lambda msg: nodes.front_depth_input[1](msg),
                            path=tmp_path / "depth.json",
                            extrinsics_path=extrinsics_path, timers=timers,
@@ -487,6 +503,83 @@ def test_valid_cloud_recovers_timeout_and_reports_actual_frame(rig, monkeypatch)
     assert rig.plugin.dispatch("info", {})["input"]["state"] == "stale"
 
 
+def test_missing_cloud_recovers_and_publishes_through_ssh(rig, monkeypatch):
+    deployment_calibration(rig)
+    clock = [100.]
+    monkeypatch.setattr(module().time, "monotonic", lambda: clock[0])
+    rig.plugin.dispatch("start", {})
+    clock[0] += 3.1
+    rig.timers[0].callback()
+    rig.timers[0].callback()
+    assert len(rig.relays) == 1
+    relay, = rig.relays
+    assert relay.topic == "/LIDAR/POINTS"
+    relay.on_error("CLOUD_RELAY_FAILED", "SSH disconnected")
+    assert rig.plugin.dispatch("info", {})["error_code"] == "CLOUD_RELAY_FAILED"
+    message = cloud(frame="lidar_link")
+    message.data = struct.pack("<fff", 2, 0, 1)  # 2 m on the calibrated optical axis.
+    relay.on_message(message)
+    rig.receive(cloud(sec=11, frame="lidar_link"))
+    worker = rig.plugin._worker
+    assert len(worker.jobs) == 1
+    worker.complete()
+    info = rig.plugin.dispatch("info", {})
+    assert info["input"]["transport"] == "ssh" and info["input"]["state"] == "live"
+    assert info["state"] == "running" and info["stats"]["published"] == 1
+    raw = zlib.decompress(bytes(rig.publications[0].data))
+    assert len(raw) == 640 * 480 * 2 and 2000 in memoryview(raw).cast("H")
+    relay.on_error("CLOUD_RELAY_STALE", "stale SSH response")
+    rig.timers[0].callback()
+    worker.complete()
+    info = rig.plugin.dispatch("info", {})
+    assert info["input"]["state"] == "stale" and info["stats"]["published"] == 1
+    clock[0] += 0.25
+    relay.on_message(cloud(sec=12, frame="lidar_link"))
+    assert rig.plugin.dispatch("info", {})["error_code"] is None
+    clock[0] += 4
+    rig.timers[0].callback()
+    assert rig.plugin.dispatch("info", {})["error_code"] == "CLOUD_RELAY_DATA_TIMEOUT"
+    rig.plugin.dispatch("stop", {})
+    assert not relay.is_alive()
+    rig.plugin.dispatch("start", {})
+    relay.on_message(cloud(sec=12, frame="lidar_link"))
+    relay.on_error("CLOUD_RELAY_FAILED", "old session")
+    assert not rig.plugin._worker.jobs
+    assert rig.plugin.dispatch("info", {})["input"]["transport"] == "ros"
+    assert rig.plugin.dispatch("info", {})["error_code"] is None
+
+
+def test_direct_recovery_releases_pending_ssh_reader(rig, monkeypatch):
+    configure(rig)
+    clock = [100.]
+    monkeypatch.setattr(module().time, "monotonic", lambda: clock[0])
+    rig.plugin.dispatch("start", {})
+    tick = rig.timers[0].callback
+    clock[0] += 4
+    rig.receive(cloud(sec=10))
+    tick()
+    assert not rig.relays
+    clock[0] += 4
+    tick()
+    assert len(rig.relays) == 1
+    relay, = rig.relays
+    rig.receive(cloud(sec=11))
+    relay.on_message(cloud(sec=12))
+    relay.on_error("CLOUD_RELAY_FAILED", "raced with direct recovery")
+    tick()
+    assert not relay.is_alive()
+    assert rig.plugin.dispatch("info", {})["input"]["transport"] == "ros"
+    assert rig.plugin.dispatch("info", {})["error_code"] is None
+    assert len(rig.plugin._worker.jobs) == 2
+    clock[0] += 4
+    tick()
+    assert len(rig.relays) == 2
+    relay.on_message(cloud(sec=13))
+    assert len(rig.plugin._worker.jobs) == 2
+    rig.plugin.dispatch("config", {"rate_hz": 4})
+    assert not rig.relays[-1].is_alive()
+
+
 def test_mismatched_frame_is_diagnostic_and_never_replaces_calibrated_frame(rig):
     deployment_calibration(rig)
     rig.plugin.dispatch("start", {})
@@ -602,6 +695,7 @@ def test_continuing_frame_errors_keep_calibration_diagnostic(rig, monkeypatch):
         rig.receive(cloud(frame='map'))
         rig.timers[0].callback()
     assert rig.plugin.dispatch('info', {})['error_code'] == 'CLOUD_FRAME_MISMATCH'
+    assert not rig.relays
 
 
 def configure(rig, **values):
@@ -1218,3 +1312,58 @@ def test_depth_and_display_share_robot_dds_subscription_through_outage(rig, s10_
     raw(cloud(sec=13, frame="lidar_link"))
     assert nodes.robot.subscriptions == callbacks
     assert len(rendered) == 3 and len(frames) == 2
+
+
+def test_worker_coalesces_full_result_queue_without_dying(monkeypatch):
+    depth = module()
+    monkeypatch.setattr(depth, '_project_worker', _worker_with_constant_monocular_model)
+    received, failures = [], []
+    first_entered, release_first, final_ready = threading.Event(), threading.Event(), threading.Event()
+
+    def on_result(context, packet, stats):
+        received.append(context["source_stamp"])
+        if context["source_stamp"] == (10, 1):
+            first_entered.set()
+            assert release_first.wait(5), "test did not release first callback"
+        elif context["source_stamp"] == (10, 4):
+            final_ready.set()
+
+    def on_error(context, reason):
+        failures.append((context["source_stamp"], reason))
+
+    message = cloud()
+    points = [((x - 320) * .02, (y - 240) * .02, 2)
+              for y in range(60, 421, 24) for x in range(60, 581, 24)]
+    message.width, message.row_step = len(points), len(points) * 12
+    message.data = b''.join(struct.pack('<fff', *p) for p in points)
+    source = {key: getattr(message, key) for key in
+              ("width", "height", "point_step", "row_step", "is_bigendian", "data")}
+    source["fields"] = [(f.name, f.offset, f.datatype, f.count) for f in message.fields]
+
+    def make_job(nsec):
+        return {"generation": 1, "camera_generation": 0, "stamp": RECEIPT_STAMP, "source_stamp": (10, nsec),
+                "received_monotonic": time.monotonic(), "cloud": source,
+                "jpeg": b'front-jpeg', "rgb_received_monotonic": time.monotonic(),
+                "K": [100, 0, 320, 0, 100, 240, 0, 0, 1], "transform": IDENTITY,
+                "min_depth_m": .1, "max_depth_m": 50.}
+
+    worker = depth.DepthWorker(on_result, on_error)
+    try:
+        worker.start()
+        assert worker.submit(make_job(1))
+        assert first_entered.wait(5), "first result did not enter callback"
+        # Fill the 1-slot result queue while on_result is blocked, then complete another job.
+        assert worker.submit(make_job(2))
+        assert _wait_for(lambda: worker._jobs.empty())
+        assert worker.submit(make_job(3))
+        assert _wait_for(lambda: worker._jobs.empty())
+        release_first.set()
+        assert _wait_for(lambda: len(received) >= 2)
+        assert worker.is_alive(), "worker exited after full result queue"
+        assert not failures, failures
+        assert worker.submit(make_job(4))
+        assert final_ready.wait(5), "worker stopped delivering results after backpressure"
+        assert (10, 4) in received
+    finally:
+        release_first.set()
+        worker.close()

@@ -299,11 +299,16 @@ robot-domain DDS subscription for the calibrated topic. The display can select
 another LiDAR source independently. Stopping the depth card releases its worker
 and leaves the shared acquisition running.
 
-After three seconds without a valid cloud, the watchdog reports
-`CLOUD_PUBLISHER_UNAVAILABLE` when no publisher is visible on the calibrated
-topic, or `CLOUD_DATA_TIMEOUT` when a publisher is visible but silent. A
-continuing frame or layout mismatch retains its calibration or payload
-diagnostic.
+After three seconds without a valid cloud, the card starts a read-only SSH
+subscriber on NOS for the calibrated topic. It uses the existing NOS SSH
+credentials and pinned host key. If direct DDS recovers before the first valid
+SSH cloud, the card keeps DDS and closes the reader. Once a valid SSH cloud
+takes over, the card uses SSH until stop or reconfiguration. Each start tries
+the shared DDS input first. A continuing frame or layout mismatch retains its
+calibration or payload diagnostic.
+
+`info.input.transport` identifies the selected input. `info.input.relay` shows
+the SSH reader's status while it connects, streams or retries.
 
 Canvas settings expose `min_depth_m`, `max_depth_m`, `rate_hz`, and
 `allow_standard_extrinsics`.
