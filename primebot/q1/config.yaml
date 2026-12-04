@@ -1,4 +1,4 @@
-name: 启元 Q1 探索版
+name: PrimeBot Q1 Explorer Bundle
 mcp_port: 15748
 ros_namespace: primebot_q1
 ros:

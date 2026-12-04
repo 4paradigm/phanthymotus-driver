@@ -1,5 +1,5 @@
 services:
-  driver:
+  primebot-q1:
     volumes:
       - "${Q1_PULSE_DIR}:/run/q1-pulse:ro"
     environment:

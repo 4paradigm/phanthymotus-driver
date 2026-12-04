@@ -1,12 +1,12 @@
 id: primebot-q1-driver
-name: 启元 Q1 探索版
+name: PrimeBot Q1 Explorer Bundle
 category: driver
 hardware_provider: primebot
 hardware_model: q1
 image_name: primebot-q1
 port: 15748
 mcp_url: "http://localhost:15748/mcp"
-description: 启元 Q1 探索版电池状态与 PCM-16k 扬声器
+description: PrimeBot Q1 Explorer Bundle — Live battery state of charge (SOC), voltage, current, power, temperature, remaining capacity, and cycle count. PCM-16k speaker playback and volume control.
 build_context_extras:
   - ../../common
   - ../../unitree/as2w/vendor/audio_msgs
