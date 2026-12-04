@@ -15,6 +15,7 @@ from .device import HeliosJoints
 from .battery import HeliosBattery
 from .camera import HeliosCamera
 from .imu import HeliosImu
+from .relative_move import HeliosRelativeMove
 
 
 def main():
@@ -31,7 +32,8 @@ def main():
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2),
                HeliosCamera(config, namespace, ros2),
-               HeliosImu(config, namespace, ros2)]
+               HeliosImu(config, namespace, ros2),
+               HeliosRelativeMove(config)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))
@@ -50,7 +52,7 @@ def main():
         spin = threading.Thread(target=executor.spin, daemon=True)
         spin.start()
         start_registration(port, config, "rokae-helios-driver")
-        print(f"[helios] read-only joints/battery/camera/imu MCP listening on 127.0.0.1:{port}", flush=True)
+        print(f"[helios] joints/battery/camera/imu/loco_relative_move MCP listening on 127.0.0.1:{port}", flush=True)
         server.serve_forever()
     finally:
         executor.shutdown()
