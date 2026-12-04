@@ -86,6 +86,12 @@ def test_card_contract():
     assert "点右边的「检测」" in config["properties"]["page_url"]["description"]
 
 
+def test_stop_returns_idle_lifecycle_state(plugin):
+    assert plugin.dispatch("start", {}) == {"state": "ready"}
+    assert plugin.dispatch("info", {}) == {"state": "ready"}
+    assert plugin.dispatch("stop", {}) == {"state": "idle"}
+
+
 def _form(plugin):
     props = plugin.get_tool()["configSchema"]["properties"]
     return {k: v["oneOf"] for k, v in props.items() if "oneOf" in v}, props["page_url"]["description"]

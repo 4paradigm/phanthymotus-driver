@@ -115,7 +115,9 @@ class VisitorBadgePlugin:
         pass
 
     def dispatch(self, action: str, args: dict) -> dict:
-        if action in ("start", "stop", "info"):
+        if action == "stop":
+            return {"state": "idle"}
+        if action in ("start", "info"):
             return {"state": "ready" if self._configured() else "unconfigured"}
         if action == "config":
             with self._lock:
