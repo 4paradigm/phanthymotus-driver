@@ -77,7 +77,8 @@ plugins:
   loco:
     enabled: true
     # vx 前后（-0.5 至 +1 m/s）、vy 左右（±0.3 m/s），实际速度范围受当次固件限速约束。
-    # vyaw 是相对转角（±180°）。平移时 duration ∈ (0,60] 秒，vyaw/duration 须在 ±45°/s 和固件限速内。
+    # vyaw 是相对转角。vx、vy 均为 0 或省略时为 [-180, 180]°，任一非零时为 [-45, 45]°。
+    # 平移时 duration ∈ (0,60] 秒，vyaw/duration 须在 ±45°/s 和固件限速内。
     # 到时平移减速，可继续修正朝向最多 6 秒。原地转动可省略 duration。转角由腿部里程计确认到位、停稳后回报 ACP。
   arm_control:
     enabled: true

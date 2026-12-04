@@ -2928,6 +2928,8 @@ class LocoPlugin:
     LOCO_MODE = "MotionControl_LocomotionMode_NAVIGATION"   # vendor sample sends 20
     # Card limits; intersected with the firmware's GetVelocityLimitValue.
     CARD_LIMITS = {"forward": (-0.5, 1.0), "lateral": (-0.3, 0.3), "angular": (-45.0, 45.0)}
+    YAW_ONLY_MAX_DEG = 180
+    TRANSLATING_YAW_MAX_DEG = 45
     ACCEL = {"forward": 0.5, "lateral": 0.5, "angular": 90.0}    # per second, speeding up
     DECEL = {"forward": 1.0, "lateral": 1.0, "angular": 180.0}   # per second, slowing down
     MONITOR_S = 0.5
@@ -2955,6 +2957,7 @@ class LocoPlugin:
 
     def get_tool(self):
         lim = self.CARD_LIMITS
+        yaw_only, translating_yaw = self.YAW_ONLY_MAX_DEG, self.TRANSLATING_YAW_MAX_DEG
         schema = action_schema(
             {"move": ([*self.CANVAS_AXES.values(), "duration"],
                       "沿机身 X/Y 轴平移，按腿部里程计转过 vyaw 度并停稳"),
@@ -2966,14 +2969,20 @@ class LocoPlugin:
                 "vy": {"title": "vy", "type": "number", "default": 0.0, "minimum": lim["lateral"][0],
                        "maximum": lim["lateral"][1],
                        "description": f"[{lim['lateral'][0]:g}, {lim['lateral'][1]:g}] m/s，正值左移，负值右移。"},
-                "vyaw": {"title": "vyaw", "type": "number", "default": 0.0, "minimum": -180, "maximum": 180,
-                         "description": ("相对转角 [-180, 180]°，正值左转，负值右转。有平移时平均角速度 vyaw/duration "
+                "vyaw": {"title": "vyaw", "type": "number", "default": 0.0, "minimum": -yaw_only, "maximum": yaw_only,
+                         "description": (f"原地相对转角 [{-yaw_only}, {yaw_only}]°。vx 或 vy 非零即为平移。"
+                                         f"平移时相对转角 [{-translating_yaw}, {translating_yaw}]°，正值左转，负值右转。"
+                                         "平移时平均角速度 vyaw/duration "
                                          f"须在 [{lim['angular'][0]:g}, {lim['angular'][1]:g}]°/s 和固件限速内。")},
                 "duration": {"type": "number", "exclusiveMinimum": 0, "maximum": self.MAX_DURATION_S,
                              "description": (f"(0, {self.MAX_DURATION_S:g}] s，平移必填，到时平移减速，"
                                              f"朝向最多再修正 {RelativeTurn.FINAL_CORRECTION_S:g} s。原地转角可省略。")},
             },
         )
+        # An omitted translation axis has the same zero default as an explicit zero.
+        schema["if"] = {"properties": {"action": {"const": "move"}},
+                        "not": {"properties": {"vx": {"const": 0}, "vy": {"const": 0}}}}
+        schema["then"] = {"properties": {"vyaw": {"minimum": -translating_yaw, "maximum": translating_yaw}}}
         schema["x-resource"] = ["base", "leg"]
         schema["x-completion"] = {"actions": ["move"], "timeout": self.COMPLETION_TIMEOUT_S}
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_move"},
@@ -3077,13 +3086,17 @@ class LocoPlugin:
             return _rejected("INVALID_ARG", "vx/vy/vyaw/duration 必须是数字")
         if not all(math.isfinite(value) for value in target.values()):
             return _rejected("INVALID_ARG", "速度与角度必须是有限数")
-        turning = target["forward"] == target["lateral"] == 0.0 and target["angular"] != 0.0
+        translating = target["forward"] != 0.0 or target["lateral"] != 0.0
+        turning = not translating and target["angular"] != 0.0
+        max_yaw = self.TRANSLATING_YAW_MAX_DEG if translating else self.YAW_ONLY_MAX_DEG
+        if abs(target["angular"]) > max_yaw:
+            mode = "平移" if translating else "原地转动"
+            return _rejected("INVALID_ARG", f"{mode}时 vyaw={target['angular']:g}° 超出 [{-max_yaw}, {max_yaw}]°",
+                             limits={"vyaw": [-max_yaw, max_yaw]})
         if not turning and duration is None:
             return _rejected("INVALID_ARG", "有平移时 duration 必填")
         if duration is not None and not 0.0 < duration <= self.MAX_DURATION_S:
             return _rejected("INVALID_ARG", f"duration={duration:g} 超出 (0, {self.MAX_DURATION_S:g}]")
-        if abs(target["angular"]) > 180:
-            return _rejected("INVALID_ARG", "vyaw 相对转角范围为 [-180, 180] 度", limits={"vyaw": [-180, 180]})
         request = self._display_axes(target)
         if not turning:
             # vyaw is always an angle; while translating it is turned over the duration.
@@ -3108,7 +3121,8 @@ class LocoPlugin:
                     return _rejected("NOT_READY", "固件不允许向目标方向转动")
                 continue
             if not low <= target[axis] <= high:
-                input_limits = {"vx": list(limits["forward"]), "vy": list(limits["lateral"]), "vyaw": [-180, 180]}
+                input_limits = {"vx": list(limits["forward"]), "vy": list(limits["lateral"]),
+                                "vyaw": [-max_yaw, max_yaw]}
                 if axis == "angular":
                     return _rejected("INVALID_ARG",
                                      f"vyaw={request['vyaw']:g}° 在 {duration:g} s 内需 {target[axis]:g}°/s，"

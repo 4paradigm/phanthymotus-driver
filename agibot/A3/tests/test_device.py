@@ -1411,11 +1411,12 @@ class RpcDispatchTests(unittest.TestCase):
         reply = bundle.dispatch("loco", {"action": "move", "vy": 0.31, "duration": 1})
         self.assertEqual(reply["code"], "INVALID_ARG")
         self.assertEqual(reply["limits"]["vy"], [-0.3, 0.3])
-        reply = bundle.dispatch("loco", {"action": "move", "vx": 0.2, "vyaw": 46, "duration": 1})
+        self.assertEqual(reply["limits"]["vyaw"], [-45, 45])
+        reply = bundle.dispatch("loco", {"action": "move", "vx": 0.2, "vyaw": 23, "duration": 0.5})
         self.assertEqual(reply["code"], "INVALID_ARG")
         self.assertEqual(reply["required_rate_deg_s"], 46)
         self.assertEqual(reply["rate_limits_deg_s"], [-45, 45])
-        self.assertEqual(reply["limits"]["vyaw"], [-180, 180])
+        self.assertEqual(reply["limits"]["vyaw"], [-45, 45])
         self.assertEqual(self.nodes.locomotion_pub.published, [])
 
     def test_canvas_move_requires_matched_velocity_subscriber_and_can_retry(self):
@@ -1471,7 +1472,7 @@ class RpcDispatchTests(unittest.TestCase):
                      {"forward": -0.51, "duration": 1}, {"lateral": 0.31, "duration": 1},
                      {"forward": 0.1, "angular": 46, "duration": 1}, {"angular": 181}, {"duration": 1},
                      {"forward": "bad", "duration": 1}, {"vyaw": 181}, {"vyaw": -181},
-                     {"vx": 0.2, "vyaw": 180, "duration": 5e-324}):
+                     {"vx": 0.2, "vyaw": 45, "duration": 5e-324}):
             with self.subTest(args=args):
                 result = loco.dispatch("move", args)
                 self.assertEqual(result["code"], "INVALID_ARG")
@@ -1491,6 +1492,30 @@ class RpcDispatchTests(unittest.TestCase):
                         rejected = bundle.dispatch("loco", {**args, key: outside})
                         self.assertEqual(rejected["code"], "INVALID_ARG")
                         self.assertEqual(rejected["limits"][key], [-0.5, 1])
+
+    def test_canvas_vyaw_angle_bounds_depend_on_translation(self):
+        bundle = DriverBundle(self.plugins)
+        for axes, bound in (({}, 180), ({"vx": -0.0, "vy": 0}, 180),
+                            ({"vx": -0.1}, 45), ({"vy": 0.1}, 45),
+                            ({"vx": 0.1, "vy": -0.1}, 45), ({"vx": 1e-9}, 45)):
+            for sign in (-1, 1):
+                with self.subTest(axes=axes, sign=sign), self._yaw_robot() as sim:
+                    move = {"action": "move", **axes, "vyaw": sign * bound}
+                    if bound == 45:
+                        move["duration"] = 3
+                    accepted = bundle.dispatch("loco", move)
+                    self.assertEqual(accepted["state"], "accepted")
+                    calls = len(self.transport.calls)
+                    outside = {**move, "vyaw": sign * (bound + 0.01), "duration": 60}
+                    rejected = bundle.dispatch("loco", outside)
+                    self.assertEqual(rejected["code"], "INVALID_ARG")
+                    self.assertEqual(rejected["limits"]["vyaw"], [-bound, bound])
+                    self.assertEqual(len(self.transport.calls), calls)
+                    self.assertEqual(sim.frames, [])
+                    status = bundle.dispatch("loco", {"action": "info"})
+                    self.assertEqual(status["action_id"], accepted["action_id"])
+                    self.plugins["loco"]._stream()
+                    self.assertEqual(sim.events[-1][:2], (accepted["action_id"], "completed"))
 
     def test_canvas_mixed_move_scales_ramp_cruise_and_braking_by_direction(self):
         loco = self.plugins["loco"]
@@ -1685,6 +1710,8 @@ class RpcDispatchTests(unittest.TestCase):
             field = schema["properties"][name]
             self.assertEqual(field["title"], name)
             self.assertEqual((field["minimum"], field["maximum"]), bounds)
+        self.assertEqual(schema["if"]["not"]["properties"], {"vx": {"const": 0}, "vy": {"const": 0}})
+        self.assertEqual(schema["then"]["properties"]["vyaw"], {"minimum": -45, "maximum": 45})
         self.assertNotIn("walk", schema["x-action-params"])
         self.assertEqual(schema["x-action-params"]["stop_move"]["params"], [])
         for hook in ("on_interrupt_motion", "on_interrupt_all"):
@@ -1695,13 +1722,16 @@ class RpcDispatchTests(unittest.TestCase):
         expected = {
             "vx": "[-0.5, 1] m/s",
             "vy": "[-0.3, 0.3] m/s",
-            "vyaw": "相对转角 [-180, 180]°",
+            "vyaw": "原地相对转角 [-180, 180]°",
             "duration": "(0, 60] s",
         }
         self.assertEqual(set(expected), set(schema["x-action-params"]["move"]["params"]))
         for name, range_text in expected.items():
             with self.subTest(name=name):
                 self.assertTrue(schema["properties"][name]["description"].startswith(range_text))
+        yaw_help = schema["properties"]["vyaw"]["description"]
+        self.assertIn("平移时相对转角 [-45, 45]°，", yaw_help)
+        self.assertIn("[-45, 45]°/s", yaw_help)
 
     def test_loco_rejects_removed_walk_action(self):
         bundle = DriverBundle(self.plugins)

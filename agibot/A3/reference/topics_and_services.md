@@ -32,11 +32,14 @@ In existing A3 canvases and skills, change the `loco` action from `walk`
 to `move`. The canvas uses body-frame velocities `vx` (positive forward,
 −0.5 to +1 m/s) and `vy` (positive left, −0.3 to +0.3 m/s). Each move applies
 the current firmware limits. `vyaw` is a signed turn in degrees relative to
-heading at admission (−180° to +180°, positive left). On a canvas saved using
-the rate-based PR image `release.261204.2d6c57c`, convert a desired angle from
-the old rate × duration. For example, 30°/s for 3 s becomes `vyaw=90`.
-To turn just 30°, enter `vyaw=30`. The old `walk` keys `forward`, `lateral`,
-`angular` and the interim `axis_x`/`axis_y`/`yaw_z`/`axis_z` return `INVALID_ARG`.
+heading at admission, positive to the left. With both `vx` and `vy` zero or
+omitted, the allowed angle is −180° to +180°. If either velocity is nonzero,
+the allowed angle is −45° to +45°, regardless of duration. Both ranges include
+their endpoints. On a canvas saved using the rate-based PR image
+`release.261204.2d6c57c`, multiply the old rate by duration to get the
+requested angle. For example, 10°/s for 3 s becomes `vyaw=30`. The old `walk`
+keys `forward`, `lateral`, `angular` and the interim `axis_x`/`axis_y`/`yaw_z`/`axis_z`
+return `INVALID_ARG`.
 
 With translation, `duration` is required. The requested mean rate
 `vyaw/duration` must be within ±45°/s and the directional firmware limit.
