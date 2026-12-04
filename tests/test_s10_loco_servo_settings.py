@@ -1,6 +1,7 @@
 """S10 servo configuration and motion transitions, using a fake native backend."""
 import importlib.util
 import json
+import sys
 import time
 import threading
 from pathlib import Path
@@ -36,6 +37,13 @@ def servo(monkeypatch):
     plugin = module.S10LocoServoPlugin(native, ros2=object())
     yield SimpleNamespace(plugin=plugin, native=native, module=module)
     plugin.stop()
+
+
+@pytest.fixture
+def s10_device(servo, monkeypatch):
+    from test_s10_pro_control import _load_device
+    monkeypatch.setitem(sys.modules, 'loco_servo', servo.module)
+    return _load_device(monkeypatch)
 
 
 def command(plugin, values, seq=1, stamp=None):
@@ -622,11 +630,10 @@ def test_reader_keeps_retrying_zero_after_revocation_until_native_ack(servo, mon
 
 
 @pytest.mark.parametrize('owner,action', [('loco', 'move'), ('navigation', 'goal'), ('navigation', 'localize')])
-def test_explicit_chassis_handoff_waits_for_servo_zero(servo, monkeypatch, owner, action):
-    from device import S10MotionPlugin, S10NavigationPlugin
+def test_explicit_chassis_handoff_waits_for_servo_zero(servo, monkeypatch, s10_device, owner, action):
     p, native = servo.plugin, servo.native
-    motion = S10MotionPlugin(native)
-    navigation = S10NavigationPlugin(native)
+    motion = s10_device.S10MotionPlugin(native)
+    navigation = s10_device.S10NavigationPlugin(native)
     p.motion = motion
     p.attach_navigation(navigation)
     target = motion if owner == 'loco' else navigation
@@ -653,10 +660,9 @@ def test_explicit_chassis_handoff_waits_for_servo_zero(servo, monkeypatch, owner
         assert native.calls[-1][2]['X'] == .2
 
 
-def test_denied_resume_preserves_active_loco_command(servo, monkeypatch):
-    from device import S10MotionPlugin
+def test_denied_resume_preserves_active_loco_command(servo, monkeypatch, s10_device):
     p, native = servo.plugin, servo.native
-    motion = S10MotionPlugin(native)
+    motion = s10_device.S10MotionPlugin(native)
     p.motion = motion
     motion.attach_servo(p)
     monkeypatch.setattr(p, '_read_loop', lambda: None)
@@ -701,10 +707,9 @@ def test_local_reader_start_failure_closes_subscriber_without_chassis_setup(serv
     assert servo.native.calls == []
 
 
-def test_resume_cannot_enter_while_explicit_move_is_claiming_chassis(servo, monkeypatch):
-    from device import S10MotionPlugin
+def test_resume_cannot_enter_while_explicit_move_is_claiming_chassis(servo, monkeypatch, s10_device):
     p, native = servo.plugin, servo.native
-    motion = S10MotionPlugin(native)
+    motion = s10_device.S10MotionPlugin(native)
     motion.attach_servo(p)
     p.motion = motion
     monkeypatch.setattr(p, '_read_loop', lambda: None)
@@ -740,10 +745,9 @@ def test_resume_cannot_enter_while_explicit_move_is_claiming_chassis(servo, monk
     assert native.calls[-1][2]['X'] == .2
 
 
-def test_resume_during_loco_gait_transition_preserves_chassis_owner(servo, monkeypatch):
-    from device import S10MotionPlugin
+def test_resume_during_loco_gait_transition_preserves_chassis_owner(servo, monkeypatch, s10_device):
     p, native = servo.plugin, servo.native
-    motion = S10MotionPlugin(native)
+    motion = s10_device.S10MotionPlugin(native)
     motion.attach_servo(p)
     p.motion = motion
     native.snapshot = lambda: {}
@@ -770,10 +774,9 @@ def test_core_subscriber_spawn_failure_preserves_cause(servo, monkeypatch):
     ('subscriber', 'stop_move'), ('localize', 'stop_move'), ('transport', 'stop_move'),
     ('subscriber', 'pause'), ('subscriber', 'stop'),
 ])
-def test_explicit_stop_preempts_slow_chassis_preparation(servo, monkeypatch, blocked_stage, stop_action):
-    from device import S10MotionPlugin, S10NavigationPlugin
+def test_explicit_stop_preempts_slow_chassis_preparation(servo, monkeypatch, s10_device, blocked_stage, stop_action):
     p, native = servo.plugin, servo.native
-    motion, navigation = S10MotionPlugin(native), S10NavigationPlugin(native)
+    motion, navigation = s10_device.S10MotionPlugin(native), s10_device.S10NavigationPlugin(native)
     p.motion = motion
     p.attach_navigation(navigation)
     motion.attach_servo(p)
@@ -856,10 +859,9 @@ def test_subscriber_loss_during_transport_setup_cannot_arm(servo, monkeypatch, a
     assert all('Mode' not in call[2] and 'GaitParam' not in call[2] for call in native.calls)
 
 
-def test_zero_duration_move_can_still_send_stop_while_servo_stop_is_pending(servo, monkeypatch):
-    from device import S10MotionPlugin
+def test_zero_duration_move_can_still_send_stop_while_servo_stop_is_pending(servo, monkeypatch, s10_device):
     p, native = servo.plugin, servo.native
-    motion = S10MotionPlugin(native)
+    motion = s10_device.S10MotionPlugin(native)
     motion.attach_servo(p)
     p.motion = motion
     monkeypatch.setattr(p, '_read_loop', lambda: None)
