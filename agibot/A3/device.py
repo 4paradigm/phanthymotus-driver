@@ -5616,7 +5616,6 @@ class SpatialMapPlugin:
             **stats,
             "floor_points": int(len(floor)),
             "feature_points": int(len(feature)),
-            "waypoint_marker_points": len(markers),
             "resolution": resolution,
         }
         raw_meta = json.dumps(meta, ensure_ascii=False).encode()
