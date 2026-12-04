@@ -745,6 +745,8 @@ class A3Nodes:
                 self._json_stream_pubs[key] = pub
 
             def callback(msg):
+                if key == "arm_state" and getattr(self, "teach", None):
+                    self.teach.feedback(msg)
                 if (re_encode is not None or key in ("lidar_cloud", "mic", "ext_mic")
                         or (self._jazzy_relay and key.startswith("camera_"))):
                     count = self._media_received.get(key, 0) + 1
@@ -1377,7 +1379,10 @@ class A3Nodes:
                     except Exception:
                         break
 
-            threading.Thread(target=hold, daemon=True).start()
+            worker = threading.Thread(target=hold, daemon=True)
+            if pub_attr == "arm_command_pub" and getattr(self, "teach", None):
+                self.teach.arm_workers.append(worker)
+            worker.start()
 
     # -- protobuf decoders (best-effort; fall back to raw wrapper fields) ------
 
@@ -4661,4 +4666,12 @@ def build_plugins(config, namespace, ros2):
         plugins["spatial_map"] = SpatialMapPlugin(nodes, namespace)
     if enabled("auto_charging"):
         plugins["auto_charging"] = AutoChargingPlugin(nodes)
+    if enabled("teach"):
+        from agibot.A3.teaching import Teach
+        nodes.teach = Teach(nodes, plugins_cfg["teach"], ARM_JOINTS, ARM_JOINT_LIMITS,
+                            _joint_limit, _motion_gate, tool, action_schema, _acp_notify)
+        plugins["teach"] = nodes.teach
+        for name in ("arm_control", "motion_play", "skill_play"):
+            if name in plugins:
+                nodes.teach.guard(plugins[name])
     return plugins

@@ -194,6 +194,7 @@ FULL_PLUGINS = {
     "estop": {"enabled": True},
     "mc_mode": {"enabled": True},
     "loco": {"enabled": True}, "arm_control": {"enabled": True},
+    "teach": {"enabled": True, "data_dir": "unused-teach-test-directory"},
     "hand_control": {"enabled": True}, "head_control": {"enabled": True},
     "waist_control": {"enabled": True},
     "motion_play": {"enabled": True}, "tts": {"enabled": True},
@@ -686,6 +687,8 @@ class StartStopLifecycleTests(unittest.TestCase):
             result = plugin.dispatch(action, {"_tool_name": tool_name})
             self.assertIsInstance(result, dict, f"{tool_name}.dispatch({action!r}) must return a dict")
             self.assertIn("state", result, f"{tool_name}.dispatch({action!r}) must report a state")
+            if tool_name == "teach":
+                self.assertEqual(result, {"state": "ready" if action == "start" else "idle"})
 
         for topic, pub in nodes.robot.publishers.items():
             self.assertEqual(
