@@ -16,6 +16,7 @@ from .battery import HeliosBattery
 from .camera import HeliosCamera
 from .imu import HeliosImu
 from .lidar import HeliosLidar
+from .odometry import HeliosOdometry, chassis_feedback
 
 
 def main():
@@ -29,10 +30,12 @@ def main():
     executor = SingleThreadedExecutor(context=context)
     ros2 = SimpleNamespace(ctx_core=context, executor_core=executor)
     namespace = resolve_namespace(config)
+    chassis = chassis_feedback(config)
     plugins = [HeliosJoints(config, namespace, ros2),
-               HeliosBattery(config, namespace, ros2),
+               HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2),
                HeliosImu(config, namespace, ros2),
+               HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
                HeliosLidar(config, namespace, ros2)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
@@ -52,7 +55,7 @@ def main():
         spin = threading.Thread(target=executor.spin, daemon=True)
         spin.start()
         start_registration(port, config, "rokae-helios-driver")
-        print(f"[helios] read-only joints/battery/camera/imu/lidar MCP listening on 127.0.0.1:{port}", flush=True)
+        print(f"[helios] read-only joints/battery/camera/imu/odometry/lidar MCP listening on 127.0.0.1:{port}", flush=True)
         server.serve_forever()
     finally:
         executor.shutdown()
