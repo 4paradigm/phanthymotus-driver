@@ -111,6 +111,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
                       + str(self.return_preset()['joints_deg']) + ' deg. This does not clear controller faults. Verify the return path on site. Gripper unchanged.'),
             'stop_motion': ([], 'Cancel preparation or motion; keep motor torque.'),
             'set_gripper_opening': (['width_mm'], 'Set gripper opening in millimetres.'),
+            'read_feedback': ([], 'Read current gripper opening, signed torque, enable state and fault code.'),
             'get_status': ([], 'Read actual pose, joints, limits, mode, faults and the task result; no control commands.'),
             'start': ([], 'Connect and read; no mode, enable or motion commands.'),
             'stop': ([], 'Stop the card and cancel its current task.'),
@@ -141,7 +142,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
                 'oneOf': [{'const': p, 'title': 'Linear' if p == 'linear' else 'Point-to-point'} for p in paths]}
         schema = action_schema(actions, props)
         labels = {'select_action': 'Choose an action', 'move': 'Move relative', 'pose': 'Move to pose', 'set_joints': 'Set joints',
-                  'reset': 'Reset', 'stop_motion': 'Stop', 'set_gripper_opening': 'Set gripper',
+                  'reset': 'Reset', 'stop_motion': 'Stop', 'set_gripper_opening': 'Set gripper', 'read_feedback': 'Read feedback',
                   'get_status': 'Get status', 'start': 'Start', 'stop': 'Stop card', 'info': 'Info'}
         schema['properties']['action'].update(title='Action', default='select_action',
             oneOf=[{'const': a, 'title': labels[a]} for a in actions])
@@ -153,15 +154,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
         arm['inputSchema'] = schema
         # Each sensor card owns its own stream; Arm control has no data output.
         arm['topic_out'] = []
-        arm['description'] = ('One arm: tool-relative Move, absolute/relative joint targets, gripper, Stop and Get status. '
-                              'Every control action first exits stationary teaching and holds measured joints when supported, '
-                              'then computes and executes the requested target. Failed takeover cancels the action. '
-                              'Relative Move uses a linear path. 0 means no increment. '
-                              + ('Calibrated tip-relative rotation and absolute base-frame Move to pose are available. '
-                                 if calibrated else 'Uncalibrated Move translates along SDK end axes with unchanged orientation. ')
-                              + 'Reset returns to the joint position reported in Get status and its action description, with the gripper unchanged. '
-                              + 'Set gripper uses the opening width in millimetres. '
-                              + 'Keep the workspace clear; a numeric target may still be unreachable.')
+        arm['description'] = ''
         return tools
 
     def _args(self, name, action, args):
@@ -184,7 +177,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
         allowed = set(schema['x-action-params'].get(action, {}).get('params', []))
         declared = set(schema['properties']) | {'rotation_deg', 'pose_mm_deg', 'motion_mode'}
         unknown = set(args) - declared - {'action', '_tool_name', 'instance_id'}
-        if action in {'info', 'get_status'} and args.get('input_topic') == '':
+        if action in {'info', 'get_status', 'read_feedback'} and args.get('input_topic') == '':
             unknown.discard('input_topic')
         if unknown:
             raise ValueError('Unexpected parameters for this action: ' + ', '.join(sorted(unknown)))
@@ -224,9 +217,23 @@ class UnifiedControlPlugin(IntentControlPlugin):
         return result
 
     def dispatch_sync(self, action, args):
-        if args.get('_tool_name', CONTROL) == CONTROL and action == 'get_status':
-            return super().dispatch_sync('info', args)
+        if args.get('_tool_name', CONTROL) == CONTROL:
+            if action == 'get_status':
+                return super().dispatch_sync('info', args)
+            if action == 'read_feedback':
+                return self._read_gripper_feedback()
         return super().dispatch_sync(action, args)
+
+    def _read_gripper_feedback(self):
+        snapshot = self.read_gripper_snapshot()
+        grip = snapshot['gripper']
+        if grip is None:
+            reasons = snapshot['reasons']
+            reason = reasons.get('gripper') or reasons.get('connection') or 'No fresh gripper feedback.'
+            return {'state': 'unavailable', 'gripper': None, 'reason': public_error(reason)}
+        return {'state': 'ok', 'gripper': grip,
+                'message': f"Opening {grip['width_mm']:g} mm, torque {grip['effort_nm']:+g} N·m",
+                'feedback_age_ms': max(0, round((time.time() - grip['feedback_time']) * 1000))}
 
     def _enter_action_control(self, driver):
         """One guarded takeover before resolving any user movement/gripper target.
@@ -413,7 +420,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
         snapshot['capabilities'] = self.capabilities()
         snapshot['return_preset_configured'] = snapshot['capabilities']['return_preset']['available']
         snapshot['tcp_verified'] = snapshot['capabilities']['pose']['available']
-        status = snapshot.get('faults', {}).get('arm_status', '')
+        status = (snapshot.get('faults') or {}).get('arm_status', '')
         snapshot['controller_recovery'] = {
             'required': status.startswith(('NO_SOLUTION', 'SINGULARITY_POINT', 'TARGET_POS_EXCEEDS_LIMIT')),
             'controller_status': status, 'automatic': False,
