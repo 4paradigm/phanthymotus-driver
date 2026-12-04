@@ -44,9 +44,11 @@ docker run --rm --network none --entrypoint /bin/bash <本项目镜像> -lc \
 
 ## 首次现场只读验证
 
+镜像构建成功只证明构建环境中的安装和自检通过，不能替代机上 DDS、实际反馈、PICO 和共享负载测试。先完成本节只读联调，再进入真实运动适配。
+
 部署位置为 ADU，不在 MDU 上安装或运行开发服务。不在机器人宿主机安装数值包或修改 ROS 域、系统配置。
 
-1. 确认镜像及 Core 在线，查看 `teleop_control` 的 info，必须为 `mode=preview`、`output_active=false`。
+1. 确认镜像及 Core 在线，查看 `teleop_control` 的 info，必须为 `mode=preview`、`output_active=false`。启动成功后 actuator 状态为 `ready`，停止后为 `idle`；这不代表机器人已可运动。
 2. 由操作者手动连接 `teleop_device` 输出与 `teleop_control` 输入。PICO 配对沿用 `pico/4ultra/README.md`。
 3. 启动项目，预览桥在独立进程中访问域 42 和官方域 232。首次确认真实关节名、源时间戳、QoS、臂/腰频率及模型手部配置，不假定现场一定符合当前严格校验。
 4. 在握把松开状态长按 X+A；成功后松键，双握进行计算预览。机器人不得因为此卡运动。头显目前只显示预览状态，骨架字段为不可用。
@@ -60,3 +62,33 @@ docker run --rm --network none --entrypoint /bin/bash <本项目镜像> -lc \
 记录源提交、镜像、平台/Python/依赖版本、自检结果、卡片 info、关键错误日志、输入和反馈序号/年龄、停止后进程结果。共享测试结束后，按预先确认的方式恢复原部署，并由当班调试人员确认。
 
 不要清除技能、配对凭据、证书或数据卷；不要将带凭据的 inspect 输出、配对信息或登录密码提交到仓库。
+
+## 镜像体积取证
+
+在具有 Docker 的构建/测试主机上比较，不需要启动容器。选择不含本 PR 数值依赖、且基镜像一致的 A3 镜像作为基线；同事随机测试镜像不一定是有效对照。
+
+```bash
+BASE_IMAGE='<经确认的原始 A3 镜像>'
+PREVIEW_IMAGE='<本次修复后 bot 生成的镜像>'
+docker pull --platform linux/arm64 "$BASE_IMAGE"
+docker pull --platform linux/arm64 "$PREVIEW_IMAGE"
+docker image inspect "$BASE_IMAGE" "$PREVIEW_IMAGE" \
+  --format '{{.RepoTags}} ID={{.Id}} OS={{.Os}} Arch={{.Architecture}} SizeBytes={{.Size}} Digests={{json .RepoDigests}}'
+docker history --no-trunc "$PREVIEW_IMAGE"
+```
+
+记录两者 SizeBytes、差值和镜像 digest，并将数值依赖安装层大小一并贴入 PR。这里的 Size 是 Docker 本地镜像大小，不是 registry 压缩传输大小，也不是宿主增量磁盘占用。若基镜像不同，差值不能全部归因于本 PR。
+
+当前 Pinocchio FK/IK 是实际运行依赖，NumPy 为其数值基础；CMeel、Boost、URDFDOM、Coal/EigenPy 等由所选二进制 wheel 的依赖及动态库链要求。Dockerfile 不安装测试工具、CasADi 或源码构建链。不能仅删除 requirements 中的传递依赖行并声称镜像减小，pip 仍会安装必需依赖。
+
+不声称该依赖组合已被证明为体积最小：若构建基础镜像已含可复用且兼容的 Pinocchio/NumPy，应先取得版本、ABI、自检和层大小证据，再评估复用；将数值依赖迁到其他服务也会改变架构。未经实际验证，不随意删除 wheel 依赖或用自制 IK 替换已测试算法。
+
+## 后续阶段及门槛
+
+1. 修复 PR 审核项、重新构建，完成镜像大小记录和部署审批。
+2. 约定 ADU 测试窗口，执行本说明的只读反馈、PICO 标定/Grip/Reset/断连及资源清理测试，记录真实错误和负载。
+3. 根据现场反馈修复预览；核验手部型号和 TCP，增加与 G1 对等的 A3 头显骨架/目标及误差反馈。
+4. 与 Master 确认真实 MOTION/急停监测、控制源互斥、motion_player 退出/恢复、松握保持和断流停止语义，接入真实唯一关节发布器。先离线/无运动后端验证，再构建新镜像。
+5. 经确认后进行低速小幅单臂、另一臂、双臂联动、异常恢复、持续运行及相机负载测试。每项单独反馈，通过后再推进。
+6. 适配示教录制、起点准备、试运行、保存 Skill、回放和动作包；完成离线及真机验证。
+7. 汇总回归、日志和演示材料，Master 联合验收，完成审核及合并。

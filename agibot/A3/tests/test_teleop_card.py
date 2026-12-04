@@ -69,7 +69,7 @@ class CardTests(unittest.TestCase):
 
     def start(self):
         result = self.card.dispatch("start", {"input_topic": "/teleop/command"})
-        self.assertEqual(result["state"], "running", result)
+        self.assertEqual(result["state"], "ready", result)
 
     def frame(self, **kwargs):
         self.card.bridge.events.append({"kind": "input", "data": json.dumps(self.input.frame(**kwargs))})
@@ -110,6 +110,20 @@ class CardTests(unittest.TestCase):
         self.assertEqual(self.card.start()["state"], "idle")
         self.assertIsNone(self.card.pipeline)
         self.assertEqual(self.bridges, [])
+
+    def test_all_actions_declare_exact_parameter_sets(self):
+        schema = self.card.get_tool()["inputSchema"]
+        self.assertEqual(set(schema["properties"]["action"]["enum"]), set(schema["x-action-params"]))
+        self.assertEqual(schema["x-action-params"], {
+            "info": {"params": []}, "start": {"params": ["input_topic", "instance_id"]},
+            "stop": {"params": []}, "prepare": {"params": []}})
+
+    def test_actuator_start_and_repeated_start_return_ready_then_stop_idle(self):
+        self.start()
+        self.assertEqual(self.card.dispatch("info", {})["state"], "ready")
+        self.assertEqual(self.card.dispatch("start", {"input_topic": "/teleop/command"})["state"], "ready")
+        self.assertEqual(len(self.bridges), 1)
+        self.assertEqual(self.card.dispatch("stop", {})["state"], "idle")
 
     def test_missing_input_and_live_request_are_rejected(self):
         self.assertEqual(self.card.dispatch("start", {})["state"], "error")

@@ -35,6 +35,11 @@ class TeleopPreviewCard:
                 "inputSchema": {"type": "object", "required": ["action"], "properties": {
                     "action": {"type": "string", "enum": ["info", "start", "stop", "prepare"]},
                     "input_topic": {"type": "string"}, "instance_id": {"type": "string"}},
+                    "x-action-params": {
+                        "info": {"params": []},
+                        "start": {"params": ["input_topic", "instance_id"]},
+                        "stop": {"params": []},
+                        "prepare": {"params": []}},
                     "x-resource": ["arm_l", "arm_r"]},
                 "topic_in": [{"port_id": "command", "format": "data/teleop-cmd"}],
                 "topic_out": [{"port_id": "state", "topic": "/teleop/state", "format": "data/teleop-state"}]}
@@ -268,7 +273,7 @@ class TeleopPreviewCard:
 
     def info(self):
         with self.lock:
-            return {"state": "error" if self.error else "running" if self.running else "idle",
+            return {"state": "error" if self.error else "ready" if self.running else "idle",
                     "error": self.error, "mode": "preview", "output_active": False,
                     "physical_confirmed": False, "authority_released": None,
                     "preview_only": True, "last_result": self.last_result,
