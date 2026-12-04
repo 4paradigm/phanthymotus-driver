@@ -2837,16 +2837,16 @@ class RelativeTurn:
     TOLERANCE_DEG = 2.0
     SETTLE_S = 0.30
     STILL_DEG_S = 3.0
-    # _frame converts internal angular demand to the vendor channel using radians().
-    # Limit the resulting dimensionless input to 0.30 in either direction.
-    MAX_DEMAND = math.degrees(0.30)
+    MAX_RATE_DEG_S = math.degrees(0.30)  # Preserve the turn controller's physical rate ceiling.
+    MAX_RATIO = 0.30  # Fraction of the firmware yaw limit in each direction.
     STALL_S = 3.0
 
-    def __init__(self, angle, heading, limits, now):
+    def __init__(self, angle, heading, rate_limits, firmware_limits, now):
         self.angle = angle
         self.heading = heading
         self.travel = 0.0
-        self.limits = (max(limits[0], -self.MAX_DEMAND), min(limits[1], self.MAX_DEMAND))
+        self.limits = (max(rate_limits[0], -self.MAX_RATE_DEG_S, self.MAX_RATIO * firmware_limits[0]),
+                       min(rate_limits[1], self.MAX_RATE_DEG_S, self.MAX_RATIO * firmware_limits[1]))
         self.settled_since = None
         self.best_error = abs(angle)
         self.last_progress = now
@@ -2891,7 +2891,7 @@ class LocoPlugin:
     （header + data），control_source=SAFE，mode=NAVIGATION(20)，20 Hz 持续下发，
     停止时下发零速；ROS 侧经 AimRT ros2 后端的 RosMsgWrapper 话题送达 MDU。
 
-    - 有平移时 duration 必填（≤60 s）。纯横移在减速后由腿部里程计确认同向净位移。
+    - 有平移时 duration 必填（≤60 s），到时减速至零。转动的目标角速度为 vyaw / duration。
     - 原地转动按 vyaw 相对角度闭环控制，里程计确认停稳后完成。下一次原地转动从停稳朝向起算。
     - 平移 move 可直接接管，旧任务 cancelled(superseded)。
     - stop_move / stop / interrupt hook：减速到零后结束，旧任务 cancelled。
@@ -2946,10 +2946,10 @@ class LocoPlugin:
                        "description": f"[{lim['forward'][0]:g}, {lim['forward'][1]:g}] m/s，正值前进，负值后退。"},
                 "vy": {"title": "vy", "type": "number", "default": 0.0, "minimum": lim["lateral"][0],
                        "maximum": lim["lateral"][1],
-                       "description": f"[{lim['lateral'][0]:g}, {lim['lateral'][1]:g}] m/s，正值左移，负值右移。纯横移用里程计验证位移。"},
+                       "description": f"[{lim['lateral'][0]:g}, {lim['lateral'][1]:g}] m/s，正值左移，负值右移。"},
                 "vyaw": {"title": "vyaw", "type": "number", "default": 0.0, "minimum": -180, "maximum": 180,
-                         "description": ("相对转角 [-180, 180]°，正值左转，负值右转。有平移时在 duration 内匀速转过，"
-                                         f"折合角速度须在 [{lim['angular'][0]:g}, {lim['angular'][1]:g}]°/s 内。")},
+                         "description": ("相对转角 [-180, 180]°，正值左转，负值右转。有平移时目标角速度为 vyaw/duration，"
+                                         f"须在 [{lim['angular'][0]:g}, {lim['angular'][1]:g}]°/s 和固件限速内。")},
                 "duration": {"type": "number", "exclusiveMinimum": 0, "maximum": self.MAX_DURATION_S,
                              "description": f"(0, {self.MAX_DURATION_S:g}] s，平移必填，原地转角可省略。"},
             },
@@ -2959,8 +2959,8 @@ class LocoPlugin:
         schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_move"},
                              "on_interrupt_all": {"action": "stop_move"}}
         return tool("loco", "actuator",
-                    "vx 前后速度、vy 侧向速度（m/s），vyaw 相对转角（°）。有平移时按 duration 秒执行，"
-                    "期间转过 vyaw 度；只转不走时闭环转到位，等完成后再转下一次。需先进入 MOTION", schema)
+                    "vx 前后速度、vy 侧向速度（m/s），vyaw 相对转角（°）。有平移时按 vyaw/duration 计算目标角速度，"
+                    "到时减速停下。只转不走时按里程计闭环转到位，等完成后再转下一次。需先进入 MOTION", schema)
 
     def start(self):
         pass
@@ -3125,11 +3125,11 @@ class LocoPlugin:
                     return _rejected("NOT_READY", "原地转动需要新鲜的腿部里程计")
                 if abs(heading.rate_deg_s) > RelativeTurn.STILL_DEG_S:
                     return _rejected("BUSY", "机身仍在转动，请等停稳")
-                turn = RelativeTurn(target["angular"], heading, limits["angular"], now)
+                turn = RelativeTurn(target["angular"], heading, limits["angular"], firmware["angular"], now)
                 command["angular"] = 0.0
             budget = self.MAX_DURATION_S if turning else duration
             # A takeover may narrow or disable the direction used by the previous move.
-            for axis in ("forward", "lateral"):
+            for axis in self.AXES:
                 low, high = limits[axis]
                 self._velocity[axis] = max(low, min(self._velocity[axis], high))
             self._stream_limits = firmware  # Normalize frames against the robot's full directional limits.
@@ -3153,7 +3153,7 @@ class LocoPlugin:
         else:
             reply["duration"] = duration
         if target["lateral"]:
-            reply["target_lateral_ratio"] = self._linear_ratio(target["lateral"], firmware["lateral"])
+            reply["target_lateral_ratio"] = self._velocity_ratio(target["lateral"], firmware["lateral"])
         return reply
 
     def _firmware_limits(self):
@@ -3174,8 +3174,8 @@ class LocoPlugin:
                     raise ValueError(f"{axis}_velocity_limit_{end}={value!r} 不是有效数字")
                 pair.append(scale(value) if scale else float(value))
             low, high = pair
-            if not low <= 0.0 <= high:
-                raise ValueError(f"{axis} 固件限制 [{low:g}, {high:g}] 不合法（需 min ≤ 0 ≤ max）")
+            if not -math.inf < low <= 0.0 <= high < math.inf:
+                raise ValueError(f"{axis} 固件限制 [{low:g}, {high:g}] 不合法（需有限且 min ≤ 0 ≤ max）")
             limits[axis] = (low, high)
         return limits
 
@@ -3188,8 +3188,8 @@ class LocoPlugin:
         self._thread.start()
 
     @staticmethod
-    def _linear_ratio(speed, limits):
-        """Map a body-axis speed (m/s, or deg/s for yaw) to the signed fraction of AimDK A3 Ultra §7.1.4."""
+    def _velocity_ratio(speed, limits):
+        """Encode a signed rate against full directional firmware limits in the same units (§7.1.4)."""
         low, high = limits
         if speed > 0 and high > 0:
             return min(speed, high) / high
@@ -3208,10 +3208,9 @@ class LocoPlugin:
                        "control_source": "ControlSource_SAFE",
                        "uuid": ""},
             "data": {"mode": self.LOCO_MODE,
-                     "forward_velocity": self._linear_ratio(velocity["forward"], firmware_limits["forward"]),
-                     "lateral_velocity": self._linear_ratio(velocity["lateral"], firmware_limits["lateral"]),
-                     # Also a signed fraction of the firmware limit (AimDK §7.1.4), not rad/s.
-                     "angular_velocity": self._linear_ratio(velocity["angular"], firmware_limits["angular"])},
+                     "forward_velocity": self._velocity_ratio(velocity["forward"], firmware_limits["forward"]),
+                     "lateral_velocity": self._velocity_ratio(velocity["lateral"], firmware_limits["lateral"]),
+                     "angular_velocity": self._velocity_ratio(velocity["angular"], firmware_limits["angular"])},
         }
 
     def _ramp(self, target, dt):
