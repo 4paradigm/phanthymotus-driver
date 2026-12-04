@@ -158,6 +158,7 @@ class CameraStabilizer:
     _ZOOM_OUT_PER_S = 0.12
     _ZOOM_HOLD_S = 0.45
     _SMOOTHING_S = 0.35
+    _VERTICAL_SMOOTHING_S = 0.7
 
     def __init__(self, intrinsics=None, *, camera_to_body=None,
                  imu_time_offset_s=0.0, imu_calibrated=False, imu_auto_sync=True):
@@ -396,7 +397,7 @@ class CameraStabilizer:
             desired = (self._ZOOM if np.any(margins <= 0) else
                        float(np.clip(np.max(-offsets/margins), self._min_zoom, self._ZOOM)))
 
-        if desired > self._zoom:
+        if desired > self._zoom + 1e-12:  # Roundoff must not restart the crop hold.
             # A motion spike must not zoom the whole image in one frame.
             self._zoom = min(desired, self._zoom + self._ZOOM_IN_PER_S*min(dt, 1/15))
             self._zoom_hold = self._ZOOM_HOLD_S
@@ -441,11 +442,13 @@ class CameraStabilizer:
         rotational_prior = self._k @ rotation @ self._ki
         center = self._center[None, :2]
         shift = self._project(prior, center)[0]-self._project(rotational_prior, center)[0]
-        # Geodesic causal low-pass on SO(3). No velocity prediction which could
-        # lead and amplify slow sway like the old constant-velocity filter.
+        # Causal smoothing in rotation-vector space; no velocity prediction.
         keep = math.exp(-dt/self._SMOOTHING_S)
-        rotation = cv2.Rodrigues(cv2.Rodrigues(rotation)[0]*keep)[0]
-        return self._bounded_transform(rotation, shift*keep, dt)
+        vertical_keep = math.exp(-dt/self._VERTICAL_SMOOTHING_S)
+        # Strengthen optical X (pitch) and image Y smoothing for walking bob.
+        angles = cv2.Rodrigues(rotation)[0].ravel()*[vertical_keep, keep, keep]
+        rotation = cv2.Rodrigues(angles)[0]
+        return self._bounded_transform(rotation, shift*[keep, vertical_keep], dt)
 
     def process(self, color, depth, stamp, *, capture_stamp=None):
         """Return a display-only RGB frame; depth only selects background features."""
