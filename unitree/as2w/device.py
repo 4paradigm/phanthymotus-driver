@@ -424,11 +424,13 @@ class _StateNode:
 
     def _battery_power(self, bms, now, energy_wh):
         pack, cells, current = bms.bmsvoltage or (), bms.cell_vol or (), _finite(bms.current)
-        cell_sum_mv = sum(cells[:12])
+        cell_voltages = cells[:12]
         valid = (current is not None and len(pack) == 3 and pack[2] == 0 and len(cells) == 40
-                 and all(1500 <= cell <= 4500 for cell in cells[:12]) and not any(cells[12:])
-                 and abs(pack[0] - pack[1]) <= 500
-                 and max(abs(pack[0] - cell_sum_mv), abs(pack[1] - cell_sum_mv)) <= 500)
+                 and all(1500 <= cell <= 4500 for cell in cell_voltages) and not any(cells[12:])
+                 and abs(pack[0] - pack[1]) <= 500)
+        if valid:
+            cell_sum_mv = sum(cell_voltages)
+            valid = max(abs(pack[0] - cell_sum_mv), abs(pack[1] - cell_sum_mv)) <= 500
         voltage = pack[0] / 1000 if valid else None
         power = voltage * max(0.0, -current) / 1000 if valid else None
         samples, cutoff = self._battery_samples, now - _BATTERY_WINDOW_S
@@ -591,17 +593,25 @@ class _StateNode:
 class StatePlugin:
     PREFIX = "state"
     ODOM_AXES = ("vx", "vy", "wz")
-    _state_lock = threading.RLock()
+
+    def __new__(cls, *_args, **_kwargs):
+        plugin = super().__new__(cls)
+        plugin._state_lock = threading.Lock()
+        plugin._start_lock = threading.Lock()
+        plugin._state = plugin._start_token = None
+        return plugin
+
     def __init__(self, config, namespace, executor):
         self._namespace = namespace
         self._executor = executor
-        self._state = None
         self.start()
     def get_tools(self):
         specs = (("imu", "state/imu", "data/json", "As2W IMU state"),
                  ("joints", "state/joints", "sensor/skeleton", "As2W 12-joint leg skeleton for model animation"),
                  ("joint_state", "state/joint_state", "data/json", "As2W raw motor position, velocity, torque, and temperature"),
-                 ("battery", "state/battery", "data/json", "As2W BMS state; current_ma is mA"),
+                 ("battery", "state/battery", "data/json",
+                  f"As2W BMS state. current_ma is mA. The {_BATTERY_WINDOW_S} s runtime window "
+                  f"is sized for BMS input up to {_BATTERY_MAX_SAMPLE_HZ} Hz."),
                  ("loco_state", "loco/state", "data/json", "As2W high-level locomotion state"),
                  ("remote_controller", "state/remote_controller", "data/json",
                   "Read-only Unitree remote buttons and joystick state"))
@@ -652,15 +662,36 @@ class StatePlugin:
             except Exception:
                 pass
         return result
-    def start(self):
-        # Sensor cards share one LowState subscription.  Recreate it when a
-        # dashboard stopped the card instead of claiming a dead stream is live.
+    def start(self, *, enable_remote=False):
         with self._state_lock:
-            if self._state is None:
-                self._state = _StateNode(self._namespace, self._executor)
+            if self._state is not None:
+                if enable_remote:
+                    self._state.set_remote_enabled(True)
+                return self._state
+            if self._start_token is None or enable_remote:
+                self._remote_on_start = True
+            token = self._start_token = self._start_token or object()
+
+        # Serialize construction and cleanup without blocking cancellation in stop().
+        with self._start_lock:
+            with self._state_lock:
+                if self._start_token is not token:
+                    return None
+                if self._state is not None:
+                    return self._state
+            node = _StateNode(self._namespace, self._executor)
+            with self._state_lock:
+                if self._start_token is token:
+                    if not self._remote_on_start:
+                        node.set_remote_enabled(False)
+                    self._state = node
+                    return node
+            node.close()
+        return None
 
     def stop(self):
         with self._state_lock:
+            self._start_token = None
             if self._state is not None:
                 self._state.close()
                 self._state = None
@@ -668,14 +699,15 @@ class StatePlugin:
         name = args.get("_tool_name")
         if name == "remote_controller":
             if action == "start":
+                state = self.start(enable_remote=True)
                 with self._state_lock:
-                    self.start()
-                    self._state.set_remote_enabled(True)
-                return {"state": "running"}
+                    running = state is not None and state is self._state and state.remote_enabled()
+                return {"state": "running" if running else "idle"}
             if action == "stop":
                 # The LowState subscriber is shared with IMU/joints/battery.
                 # Only disable this card's ROS publication.
                 with self._state_lock:
+                    self._remote_on_start = False
                     if self._state is not None:
                         self._state.set_remote_enabled(False)
                 return {"state": "idle"}
@@ -692,7 +724,8 @@ class StatePlugin:
                     }],
                 }
         if action == "start":
-            self.start()
+            if self.start() is None:
+                return {"state": "idle"}
             if name == "loco_state":
                 return self._loco_state_info()
             return {"state": "running"}
