@@ -4,6 +4,7 @@ Independent implementation of the inertial virtual-camera approach described by
 Yoshiaki Sato's virtualgimbal_ros (BSD-3-Clause):
 https://github.com/yossato/virtualgimbal_ros
 The ROS1/OpenCL implementation is not bundled or required.
+Crop size follows the required field of view, inspired by Gyroflow's adaptive zoom.
 """
 from __future__ import annotations
 
@@ -57,18 +58,15 @@ class GyroBuffer:
         if (not self.samples or not 0 < end-begin <= 0.5
                 or begin < self.samples[0][0] or end > self.samples[-1][0]+0.05):
             return None
-        # Retain the bracketing sample, not seconds of already-used history.
-        while len(self.samples) > 2 and self.samples[1][0] <= begin:
-            self.samples.popleft()
         samples = list(self.samples)
-        times = np.array([item[0] for item in samples])
-        rates = np.array([item[1] for item in samples])
-        knots = np.r_[begin, times[(times > begin) & (times < end)], end]
+        times = np.fromiter((stamp for stamp, _ in samples), dtype=float)
         first = max(0, np.searchsorted(times, begin, side="right")-1)
         last = np.searchsorted(times, end, side="left")+1
-        relevant = times[first:last]
-        if len(relevant) > 1 and np.diff(relevant).max() > 0.1:
+        times = times[first:last]
+        if len(times) > 1 and np.diff(times).max() > 0.1:
             return None
+        rates = np.array([rate for _, rate in samples[first:last]])
+        knots = np.r_[begin, times[(times > begin) & (times < end)], end]
         omega = np.column_stack([np.interp(knots, times, rates[:, axis]) for axis in range(3)])
         rotation = np.eye(3)
         for index, dt in enumerate(np.diff(knots)):
@@ -78,16 +76,77 @@ class GyroBuffer:
         return rotation
 
 
+def _estimate_imu_offset(observations, samples, initial_offset):
+    """Match visual roll against integrated optical Z gyro over the same intervals."""
+    if len(samples) < 2:
+        return None
+    times = np.array([stamp for stamp, _ in samples])
+    rates = -np.array([rate[2] for _, rate in samples])  # Scene rotation.
+    offsets = initial_offset + np.linspace(-0.12, 0.12, 25)
+    offsets = offsets[np.abs(offsets) <= 1.0]
+    begin, end, visual = np.asarray(observations).T
+    first = np.searchsorted(times, begin-offsets[-1], side="right")-1
+    last = np.searchsorted(times, end-offsets[0], side="left")
+    # Every candidate must use the same observations, with no gyro extrapolation.
+    gap_count = np.r_[0, np.cumsum(np.diff(times) > 0.1)]
+    covered = ((first >= 0) & (last < len(times))
+               & (gap_count[np.minimum(last, len(times)-1)] == gap_count[np.maximum(first, 0)]))
+    if covered.sum() < 24:
+        return None
+    begin, end, visual = begin[covered], end[covered], visual[covered]
+    if end[-1]-begin[0] < 1.0:
+        return None
+
+    # Integral of the linearly interpolated gyro, evaluated at all candidate times.
+    intervals = np.diff(times)
+    integral = np.r_[0., np.cumsum(0.5*(rates[:-1]+rates[1:])*intervals)]
+
+    def angle_at(query):
+        index = np.clip(np.searchsorted(times, query, side="right")-1, 0, len(times)-2)
+        dt = query-times[index]
+        slope = (rates[index+1]-rates[index])/intervals[index]
+        return integral[index] + dt*(rates[index]+0.5*dt*slope)
+
+    predicted = angle_at(end[:, None]-offsets) - angle_at(begin[:, None]-offsets)
+
+    def score(measured, expected):
+        # A constant bias or rate does not establish temporal alignment.
+        error = measured[:, None]-expected
+        error -= np.median(error, axis=0)
+        signal = np.median(np.abs(measured-np.median(measured)))
+        return np.minimum(np.abs(error), 3*signal).mean(axis=0), signal
+
+    errors, signal = score(visual, predicted)
+    best = int(np.argmin(errors))
+    if signal < 0.0015 or best in (0, len(offsets)-1) or errors[best] > 0.45*signal:
+        return None
+    distant = np.abs(offsets-offsets[best]) >= 0.029
+    if np.min(errors[distant]) - errors[best] < 0.06*signal:
+        return None
+    for half in (slice(None, len(visual)//2), slice(len(visual)//2, None)):
+        half_errors, half_signal = score(visual[half], predicted[half])
+        if half_signal < 0.001 or abs(offsets[np.argmin(half_errors)]-offsets[best]) > 0.031:
+            return None
+    return float(offsets[best])
+
+
 class CameraStabilizer:
     """Gyro-assisted SO(3) smoothing plus depth-selected visual XY residuals."""
 
     _ZOOM = 1.0 / 0.82
+    _ZOOM_OUT_PER_S = 0.12
+    _ZOOM_HOLD_S = 0.45
     _SMOOTHING_S = 0.35
 
     def __init__(self, intrinsics=None, *, camera_to_body=None,
-                 imu_time_offset_s=0.0, imu_calibrated=False):
+                 imu_time_offset_s=0.0, imu_calibrated=False, imu_auto_sync=True):
         self.gyro = GyroBuffer(camera_to_body, imu_time_offset_s)
         self.imu_calibrated = imu_calibrated is True
+        self._initial_offset = self.gyro.offset
+        self._auto_sync = imu_auto_sync is True and not self.imu_calibrated
+        self._sync_locked = False
+        self._sync_frames = deque(maxlen=75)
+        self._sync_check = -math.inf
         self._intrinsics = intrinsics or {}
         self._previous = self._previous_depth = None
         self._stamp = self._capture_stamp = None
@@ -103,6 +162,7 @@ class CameraStabilizer:
     def _reset(self):
         self._correction = np.eye(3)  # Current -> virtual pixels, before crop.
         self._rotation = np.eye(3)    # Physical rotation of that homography.
+        self._zoom, self._zoom_hold = 1., 0.
 
     def add_imu(self, data):
         try:
@@ -132,11 +192,10 @@ class CameraStabilizer:
         self._k = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1.]])
         self._ki = np.linalg.inv(self._k)
         self._center = np.array([(w-1)/2, (h-1)/2, 1.])
-        self._crop = np.array([
-            [self._ZOOM, 0, (1-self._ZOOM)*self._center[0]],
-            [0, self._ZOOM, (1-self._ZOOM)*self._center[1]], [0, 0, 1.]])
-        self._corners = np.array([[0, 0, 1], [w-1, 0, 1], [0, h-1, 1], [w-1, h-1, 1.]])
-        self._corners = self._corners @ np.linalg.inv(self._crop).T
+        self._corner_offsets = (
+            np.array([[0, 0, 1], [w-1, 0, 1], [0, h-1, 1], [w-1, h-1, 1.]])
+            - self._center)
+        self._min_zoom = max((w-1)/(w-5-2e-6), (h-1)/(h-5-2e-6))
         # Source-image half planes; two pixels of support for cubic sampling.
         self._planes = np.array([[1, 0, -2], [-1, 0, w-3], [0, 1, -2],
                                  [0, -1, h-3], [0, 0, 1.]])
@@ -178,7 +237,18 @@ class CameraStabilizer:
         h, w = shape
         return np.all(np.ptp(points[accepted], axis=0) >= np.array([w, h])*0.35)
 
-    def _motion(self, gray, ratio):
+    def _observe_roll(self, capture_stamp, angle):
+        self._sync_frames.append((self._capture_stamp, capture_stamp, angle))
+        if len(self._sync_frames) < 25 or capture_stamp-self._sync_check < 0.5:
+            return
+        self._sync_check = capture_stamp
+        offset = _estimate_imu_offset(self._sync_frames, self.gyro.samples, self._initial_offset)
+        if offset is not None:
+            self.gyro.offset = offset
+            self._sync_locked = True
+            self._last_gyro_support = -math.inf
+
+    def _motion(self, gray, ratio, capture_stamp=None):
         points = self._features()
         if points is None or len(points) < 10:
             return None
@@ -196,6 +266,7 @@ class CameraStabilizer:
         old, new = points[good, 0], current[good, 0]
         if len(old) < 10:
             return None
+        motion = None
         if self._gyro_step is not None:
             small_k = np.diag([ratio, ratio, 1.]) @ self._k
             predicted = self._project(small_k @ self._gyro_step @ np.linalg.inv(small_k), old)
@@ -208,22 +279,31 @@ class CameraStabilizer:
                       <= np.median(np.linalg.norm(new-old, axis=1))+0.75)
             if agrees and self._supported(old, accepted, gray.shape):
                 self._accepted_gyro = self._gyro_step
-                return np.array([*np.median(residual[accepted], axis=0)/ratio, 0.])
-            # Contradictory observations also invalidate gyro-only bridging.
-            self._gyro_step = None
-            self._last_gyro_support = -math.inf
+                motion = np.array([*np.median(residual[accepted], axis=0)/ratio, 0.])
+            else:
+                # Contradictory observations also invalidate gyro-only bridging.
+                self._gyro_step = None
+                self._last_gyro_support = -math.inf
+        syncing = (self._auto_sync and not self._sync_locked and self._calibrated_k
+                   and bool(self.gyro.samples) and capture_stamp is not None)
+        if motion is not None and not syncing:
+            return motion
         affine, inliers = cv2.estimateAffinePartial2D(
             old, new, method=cv2.RANSAC, ransacReprojThreshold=1.5)
         if affine is None or inliers is None or not np.isfinite(affine).all():
-            return None
+            return motion
         if not self._supported(old, inliers.ravel() != 0, gray.shape):
-            return None
+            return motion
         angle = math.atan2(affine[1, 0], affine[0, 0])
         center = (np.array(gray.shape[::-1])-1)/2
         shift = affine[:, :2] @ center + affine[:, 2]-center
         if (not 0.95 <= math.hypot(affine[0, 0], affine[1, 0]) <= 1.05
                 or abs(angle) > math.radians(10) or np.linalg.norm(shift) > min(gray.shape)*0.2):
-            return None
+            return motion
+        if syncing:
+            self._observe_roll(capture_stamp, angle)
+        if motion is not None:
+            return motion
         rotation = cv2.Rodrigues(np.array([0., 0., angle]))[0]
         full_center = center[None, :]/ratio
         residual = (shift/ratio - (self._project(self._k @ rotation @ self._ki, full_center)[0]
@@ -253,29 +333,63 @@ class CameraStabilizer:
                               and np.abs(b-target).mean() <= 0.8*np.abs(a-target).mean()+2)
         return np.array([shift[0]/ratio, shift[1]/ratio, 0.]) if supported >= 3 else None
 
-    def _bounded_transform(self, rotation, shift):
-        """Limit rotation, then clip XY analytically within the source image."""
+    def _bounded_transform(self, rotation, shift, dt=1/30):
+        """Crop to fit the correction, limiting motion at the crop boundary."""
         vector = cv2.Rodrigues(rotation)[0]
+        rotation = cv2.Rodrigues(vector)[0]
+        inverse = self._k @ rotation.T @ self._ki
+        center_ray = inverse @ self._center - inverse[:, :2] @ shift
+        corner_rays = self._corner_offsets @ inverse.T
+        source = center_ray + corner_rays
+        stationary = (np.all(source[:, 2] > 0) and
+                      np.max(np.abs(source[:, :2]/source[:, 2:] -
+                                    (self._center+self._corner_offsets)[:, :2])) <= 0.25)
+        desired = 1.
+        if not stationary:
+            margins = center_ray @ self._planes.T - 1e-6
+            # Each corner's ray moves toward the center in proportion to 1/zoom.
+            offsets = corner_rays @ self._planes.T
+            desired = (self._ZOOM if np.any(margins <= 0) else
+                       float(np.clip(np.max(-offsets/margins), self._min_zoom, self._ZOOM)))
 
-        def source(amount):
+        if desired > self._zoom:
+            # Preserve a feasible correction immediately, then hold the crop
+            # through the next part of the stride before letting it recede.
+            self._zoom = desired
+            self._zoom_hold = self._ZOOM_HOLD_S
+        else:
+            remaining_hold = self._zoom_hold
+            self._zoom_hold = max(0., remaining_hold-dt)
+            self._zoom = max(desired, self._zoom - self._ZOOM_OUT_PER_S*max(0., dt-remaining_hold))
+        if stationary and self._zoom <= self._min_zoom:
+            self._zoom, self._zoom_hold = 1., 0.
+            identity = np.eye(3)
+            return identity, identity, identity
+
+        zoom = self._zoom = max(self._zoom, self._min_zoom)
+        crop = np.diag([zoom, zoom, 1.])
+        crop[:2, 2] = (1-zoom)*self._center[:2]
+        corners = self._center + self._corner_offsets/zoom
+
+        def limit_rotation(amount):
             r = cv2.Rodrigues(vector*amount)[0]
             inverse = self._k @ r.T @ self._ki
-            return r, inverse, self._corners @ inverse.T
+            return r, inverse, corners @ inverse.T
 
-        rotation, inverse, rays = source(1.)
+        rays = corners @ inverse.T
         if np.all((rays - inverse[:, :2] @ shift) @ self._planes.T >= 1e-7):
             correction = self._k @ rotation @ self._ki
             correction[:2] += shift[:, None]*correction[2]
-            return self._crop @ correction, correction, rotation
+            return crop @ correction, correction, rotation
         if np.any(rays @ self._planes.T < 1e-7):
             low, high = 0., 1.
             for _ in range(12):
                 middle = (low+high)/2
-                if np.all(source(middle)[2] @ self._planes.T >= 1e-7):
+                if np.all(limit_rotation(middle)[2] @ self._planes.T >= 1e-7):
                     low = middle
                 else:
                     high = middle
-            rotation, inverse, rays = source(low)
+            rotation, inverse, rays = limit_rotation(low)
         applied = np.zeros(2)
         for axis in range(2):
             # Each source border gives a linear inequality in this displacement.
@@ -287,7 +401,7 @@ class CameraStabilizer:
             rays -= applied[axis]*inverse[:, axis]
         correction = self._k @ rotation @ self._ki
         correction[:2] += applied[:, None]*correction[2]
-        return self._crop @ correction, correction, rotation
+        return crop @ correction, correction, rotation
 
     def _filter(self, motion, dt):
         step_rotation = (self._accepted_gyro if self._accepted_gyro is not None
@@ -304,7 +418,7 @@ class CameraStabilizer:
         # lead and amplify slow sway like the old constant-velocity filter.
         keep = math.exp(-dt/self._SMOOTHING_S)
         rotation = cv2.Rodrigues(cv2.Rodrigues(rotation)[0]*keep)[0]
-        return self._bounded_transform(rotation, shift*keep)
+        return self._bounded_transform(rotation, shift*keep, dt)
 
     def process(self, color, depth, stamp, *, capture_stamp=None):
         """Return a display-only RGB frame; depth only selects background features."""
@@ -321,6 +435,8 @@ class CameraStabilizer:
                       and 0 < dt <= 0.5 and 0 < capture_dt <= 0.5)
         if self._capture_stamp is not None and capture_dt <= 0:
             self.gyro.samples.clear()
+            self.gyro.offset = self._initial_offset
+            self._sync_locked = False
         self._accepted_gyro = self._gyro_step = None
         self._depth_used = False
         if not continuous:
@@ -328,13 +444,16 @@ class CameraStabilizer:
             self._prepare_camera(self._shape)
             self._reset()
             self._last_gyro_support = -math.inf
+            self._sync_frames.clear()
+            self._sync_check = -math.inf
             motion = np.zeros(3)
         else:
             if self._calibrated_k and self._capture_stamp is not None:
                 self._gyro_step = self.gyro.rotation(self._capture_stamp, capture_stamp)
             try:
-                motion = self._motion(gray, ratio)
-                if self._accepted_gyro is not None:
+                previous_offset = self.gyro.offset
+                motion = self._motion(gray, ratio, capture_stamp)
+                if self._accepted_gyro is not None and self.gyro.offset == previous_offset:
                     self._last_gyro_support = capture_stamp
                 if motion is None and self._gyro_step is not None and (
                         self.imu_calibrated or 0 <= capture_stamp-self._last_gyro_support <= 0.3):
@@ -348,10 +467,15 @@ class CameraStabilizer:
                 motion = np.zeros(3)  # Release old compensation without a snap.
         matrix, self._correction, self._rotation = self._filter(motion, capture_dt if continuous else 1/30)
         # The same homography combines crop, XY and rotation in one RGB sample.
-        output = cv2.warpPerspective(color, matrix, (w, h), flags=cv2.INTER_CUBIC)
+        output = (color if np.array_equal(matrix, np.eye(3)) else
+                  cv2.warpPerspective(color, matrix, (w, h), flags=cv2.INTER_CUBIC))
         self._previous, self._stamp, self._capture_stamp = gray, stamp, capture_stamp
         self._previous_depth = (cv2.resize(depth, gray.shape[::-1], interpolation=cv2.INTER_NEAREST)
                                 if depth is not None else None)
         mode = ("rgbd" if self._depth_used else "rgb") + ("_imu" if self._accepted_gyro is not None else "")
-        self.status = {"mode": mode, "imu_calibrated": self.imu_calibrated}
+        sync = ("unavailable" if not self._calibrated_k else "manual" if not self._auto_sync
+                else "locked" if self._sync_locked else "searching")
+        self.status = {"mode": mode, "imu_calibrated": self.imu_calibrated,
+                       "imu_sync": sync, "imu_offset_ms": round(1000*self.gyro.offset, 1),
+                       "zoom": round(self._zoom, 3)}
         return output

@@ -2606,8 +2606,10 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                     preview = stabilizer.process(
                         color_image, depth_image, _time.monotonic(),
                         capture_stamp=capture_stamp)
-                    publish(preview_pub, encode_jpeg(preview), "jpeg", frame_stamp,
-                            optical_frame + "_stabilized")
+                    transformed = preview is not color_image
+                    publish(preview_pub, encode_jpeg(preview) if transformed else jpeg_bytes,
+                            "jpeg", frame_stamp,
+                            optical_frame + "_stabilized" if transformed else optical_frame)
                     status = stabilizer.status
                 else:
                     publish(preview_pub, jpeg_bytes, "jpeg", frame_stamp, optical_frame)
@@ -2760,7 +2762,7 @@ class CameraPlugin:
                     "properties": {
                         "stabilize": {
                             "type": "boolean", "title": "预览防抖", "default": False,
-                            "description": "仅切换独立预览的防抖，四边各裁约 9%；原始相机和深度保持标定。",
+                            "description": "为独立预览启用动态裁剪和 IMU 辅助防抖。",
                             "scope": "shared",
                         },
                     },
