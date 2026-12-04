@@ -12,6 +12,22 @@ spec.loader.exec_module(worker)
 
 
 class InteractionTests(unittest.TestCase):
+    def test_audio_start_reconnects_only_fixed_authorized_device(self):
+        from types import SimpleNamespace as Result
+        with patch.object(worker.subprocess,'run',side_effect=[
+            Result(returncode=1,stdout=b''),Result(returncode=0,stdout=b'connected'),
+            Result(returncode=0,stdout=b'device\n')]) as run:
+            worker.ensure_adb_connection()
+            self.assertEqual([[worker.ADB,'-s',worker.SERIAL,'get-state'],
+                              [worker.ADB,'connect',worker.SERIAL],
+                              [worker.ADB,'-s',worker.SERIAL,'get-state']],
+                             [c.args[0] for c in run.call_args_list])
+        with patch.object(worker.subprocess,'run',return_value=Result(returncode=0,stdout=b'device\n')) as run:
+            worker.ensure_adb_connection();self.assertEqual(1,run.call_count)
+        with patch.object(worker.subprocess,'run',return_value=Result(returncode=1,stdout=b'')) as run:
+            with self.assertRaisesRegex(RuntimeError,'android_adb_unavailable'):worker.ensure_adb_connection()
+            self.assertEqual(3,run.call_count)
+
     def test_status_lock_cannot_drop_incoming_pcm(self):
         import threading
         from types import SimpleNamespace
@@ -143,7 +159,7 @@ class InteractionTests(unittest.TestCase):
 
     def test_speaker_failed_start_restores_route(self):
         playback=worker.PcmPlayback()
-        with patch.object(playback,'_remote_stop'),patch.object(playback,'_acquire_route'), \
+        with patch.object(worker,'ensure_adb_connection'),patch.object(playback,'_remote_stop'),patch.object(playback,'_acquire_route'), \
              patch.object(playback,'_restore_route') as restore, \
              patch.object(worker.subprocess,'Popen',side_effect=OSError('unavailable')):
             with self.assertRaises(OSError):playback.call('start',{'session':'a'*32})

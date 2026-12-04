@@ -37,6 +37,7 @@ PUBLIC_ERRORS = frozenset({
     'mic_session_mismatch', 'unknown_mic_action', 'mic_frame_stale', 'invalid_stereo_pcm',
     'microphone_consumer_lease_expired', 'microphone_capture_ended',
     'microphone_cleanup_unconfirmed',
+    'android_adb_unavailable',
 })
 
 
@@ -70,6 +71,28 @@ def adb(*args, timeout=5, binary=False, input_data=None):
     if len(result.stdout) > 8*1024*1024:
         raise ValueError('adb_output_too_large')
     return result.stdout if binary else result.stdout.decode('utf-8', errors='replace').strip()
+
+
+_connection_lock = threading.Lock()
+
+
+def ensure_adb_connection():
+    """Recover a boot-time network race before admitting a new audio session.
+
+    Only connects the fixed, previously authorized device; never retries a
+    playback/capture command or restarts another process's ADB server.
+    """
+    with _connection_lock:
+        def ready():
+            result = subprocess.run([ADB,'-s',SERIAL,'get-state'],capture_output=True,timeout=3)
+            return result.returncode == 0 and result.stdout.strip() == b'device'
+        try:
+            if ready():return
+            subprocess.run([ADB,'connect',SERIAL],capture_output=True,timeout=5)
+            if ready():return
+        except (OSError,subprocess.SubprocessError):
+            pass
+        raise RuntimeError('android_adb_unavailable')
 
 
 class PcmPlayback:
@@ -152,6 +175,7 @@ class PcmPlayback:
                     raise ValueError('invalid_speaker_session')
                 if self.session:
                     raise RuntimeError('speaker_busy; stop existing session first')
+                ensure_adb_connection()
                 self._remote_stop()
                 # ADB stdin is a socket and cannot be fopen'd through /proc/fd.
                 # Relay it into a FIFO; keep a PID only for our own tinyplay.
@@ -339,6 +363,7 @@ class PcmCapture:
                 if not isinstance(session, str) or not re.fullmatch('[a-f0-9]{32}', session):
                     raise ValueError('invalid_mic_session')
                 if self.session: raise RuntimeError('microphone_busy')
+                ensure_adb_connection()
                 route = self._route()
                 if route not in ('MIC OFF', 'Main Mic', 'Hands Free Mic'):
                     raise RuntimeError('unsupported_microphone_route')

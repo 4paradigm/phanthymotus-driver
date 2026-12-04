@@ -364,3 +364,9 @@ speaker发现两个可复现缺陷：_chunk争用生命周期/远端info锁，�
 按用户最终要求，avatar_up/avatar_down直接从arm_gesture菜单移除，不添加到lifting，不修改原厂文件；lifting实现/接口保持不变。菜单现153项，其中42项受限、111项映射流程。限制标题分别为待接入参数、待确认末端兼容性、维护功能暂未开放、示例用途待确认、仿真用途待确认；machine reason及明确拒绝逻辑保留，不再统称未接通。原始155项文档目录仍保留升降XML说明作为调查记录，并明确不提供执行入口。
 
 176项全量回归、DDS检查及diff检查通过。Jetson备份~/cruzr-y1-backups/20261205-preset-labels/，更新cards.py和resource/motion_presets.json并重启；现场只读确认153项且两个升降ID不存在、五类原因标签正确，无运动调用。未构建镜像/修改框架/放宽限位。
+
+## 2026-12-05 speaker adb_command_failed：启动网络竞争
+
+现场host服务01:54启动时adb connect报Network is unreachable，服务仍active但未建立ADB连接；02:43 speaker调用报adb_command_failed，adb devices为空。有线eno1已恢复192.168.1.77/24后，手动connect固定交互板.111:5555成功、get-state=device，路由可读取。新增speaker/mic新session前ensure_adb_connection：先get-state，失败仅connect固定已授权设备，再核对get-state；不重试已下发播放/录音命令、不kill-server、不改授权，仍不可用返回稳定android_adb_unavailable。startup连接失败不再需要重启服务才能恢复。
+
+177项全量回归通过，覆盖在线不重连、离线connect后验证、失败明确拒绝；DDS/diff检查通过。host worker已备份并更新重启，现场preflight成功，授权speaker.status无error、无活动session。本轮没有播放或录音/运动；用户需stop/start卡清除原失败状态重试。未构建镜像、未改前端/依赖。
