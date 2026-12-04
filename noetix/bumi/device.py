@@ -25,6 +25,7 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 from datetime import datetime
 from typing import Any
@@ -210,7 +211,7 @@ class _BumiStateNode(Node):
     _IMU_INTERVAL    = 0.05    # 20 Hz
     _BMS_INTERVAL    = 1.0     # 1 Hz
 
-    def __init__(self, namespace: str, high_ctrl):
+    def __init__(self, namespace: str, high_ctrl, estimation_config):
         super().__init__("bumi_state")
         self._high_ctrl = high_ctrl
         self._imu_topic     = f"/{namespace}/state/imu"
@@ -223,14 +224,84 @@ class _BumiStateNode(Node):
 
         self._running = False
         self._thread: threading.Thread | None = None
+        self._io_lock = threading.RLock()
+        self.estimator = None
+        try:
+            from battery_estimation import BatteryEstimator
+            estimator = BatteryEstimator(estimation_config)
+            if estimator.enabled:
+                from rclpy.clock import Clock, ClockType
+                with ExitStack() as rollback:
+                    self._estimate_pub = self.create_publisher(
+                        String, f"/{namespace}/state/battery_estimation",
+                        _LOW_LAT_QOS)
+                    rollback.callback(
+                        self.destroy_publisher, self._estimate_pub)
+                    self.create_timer(
+                        self._BMS_INTERVAL, self._publish_estimate,
+                        clock=Clock(clock_type=ClockType.STEADY_TIME))
+                    rollback.pop_all()
+                self.estimator = estimator
+        except Exception as e:
+            self.get_logger().warn(f"Battery estimation disabled: {e}")
+
+    def _observe_battery(self, bms):
+        if self.estimator is None or not self._running:
+            return
+        try:
+            if bms is None:
+                self.estimator.read_error()
+            else:
+                try:
+                    self.estimator.observe(getattr(bms, "battery_soc", None),
+                                           getattr(bms, "battery_soh", None))
+                except Exception as e:
+                    self.estimator.read_error()
+                    self.get_logger().warn(
+                        f"Invalid battery estimation input: {e}")
+        except Exception as e:
+            self.get_logger().warn(f"Battery estimation update failed: {e}")
+
+    def _publish_estimate(self):
+        if not self._running:
+            return
+        try:
+            data = self.estimator.snapshot()
+            msg = String()
+            msg.data = json.dumps(data, allow_nan=False)
+            self._publish_state(self._estimate_pub, msg)
+        except Exception as e:
+            self.get_logger().warn(f"Battery estimation publish failed: {e}")
+
+    def _read_state(self, read):
+        # A call already in the SDK may finish after stop. Reject its result.
+        with self._io_lock:
+            if not self._running:
+                raise InterruptedError("State polling stopped")
+        value = read()
+        with self._io_lock:
+            if not self._running:
+                raise InterruptedError("State polling stopped")
+        return value
+
+    def _publish_state(self, publisher, message):
+        # Teardown shares this lock, while blocking SDK reads stay outside it.
+        with self._io_lock:
+            if self._running:
+                publisher.publish(message)
 
     def start_polling(self):
+        if self._thread is not None:
+            return
         self._running = True
         self._thread = threading.Thread(target=self._poll_loop, daemon=True, name="bumi_state_poll")
         self._thread.start()
 
     def stop_polling(self):
-        self._running = False
+        with self._io_lock:
+            self._running = False
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
 
     def _poll_loop(self):
         last_joints_time = 0.0
@@ -244,11 +315,15 @@ class _BumiStateNode(Node):
                 # IMU: 20 Hz
                 if now - last_imu_time >= self._IMU_INTERVAL:
                     last_imu_time = now
-                    imu = self._high_ctrl.get_imu_data()
+                    imu = self._read_state(self._high_ctrl.get_imu_data)
+                    with self._io_lock:
+                        if not self._running:
+                            return
+                        stamp_ns = int(self.get_clock().now().nanoseconds)
                     # Timestamp the reading, not the consumer callback: the
                     # visual card uses this to reject delayed/replayed samples.
                     imu_data = {
-                        "stamp_ns":     int(self.get_clock().now().nanoseconds),
+                        "stamp_ns":     stamp_ns,
                         # The SDK exposes no hardware capture timestamp; this
                         # is read-completion time, treated conservatively by
                         # the visual card's 500 ms freshness window.
@@ -259,12 +334,13 @@ class _BumiStateNode(Node):
                     }
                     msg = String()
                     msg.data = json.dumps(imu_data)
-                    self._imu_pub.publish(msg)
+                    self._publish_state(self._imu_pub, msg)
 
                 # Joints: 10 Hz
                 if now - last_joints_time >= self._JOINTS_INTERVAL:
                     last_joints_time = now
-                    joint_state = self._high_ctrl.get_joint_state()
+                    joint_state = self._read_state(
+                        self._high_ctrl.get_joint_state)
                     joints = []
                     for i in range(21):
                         js = joint_state[i]
@@ -276,8 +352,8 @@ class _BumiStateNode(Node):
                             "tau": round(float(js.tau), 3),
                             "temp": int(js.temperature),
                         })
-                    imu = self._high_ctrl.get_imu_data()
-                    workmode = self._high_ctrl.get_mode()
+                    imu = self._read_state(self._high_ctrl.get_imu_data)
+                    workmode = self._read_state(self._high_ctrl.get_mode)
                     joints_data = {
                         "joints": joints,
                         "imu_quat": [float(imu.ori[3]), float(imu.ori[0]), float(imu.ori[1]), float(imu.ori[2])],  # SDK [x,y,z,w] → renderer [w,x,y,z]
@@ -285,12 +361,20 @@ class _BumiStateNode(Node):
                     }
                     joints_out = String()
                     joints_out.data = json.dumps(joints_data)
-                    self._joints_pub.publish(joints_out)
+                    self._publish_state(self._joints_pub, joints_out)
 
                 # Battery: 1 Hz
                 if now - last_bms_time >= self._BMS_INTERVAL:
                     last_bms_time = now
-                    bms = self._high_ctrl.get_robot_bms_data()
+                    try:
+                        bms = self._read_state(
+                            self._high_ctrl.get_robot_bms_data)
+                    except Exception:
+                        self._observe_battery(None)
+                        raise
+                    if not self._running:
+                        return
+                    self._observe_battery(bms)
                     bms_data = {
                         "soc": int(bms.battery_soc),
                         "soh": int(bms.battery_soh),
@@ -299,10 +383,12 @@ class _BumiStateNode(Node):
                     }
                     msg = String()
                     msg.data = json.dumps(bms_data)
-                    self._battery_pub.publish(msg)
+                    self._publish_state(self._battery_pub, msg)
 
                 time.sleep(0.02)  # 50 Hz poll loop
             except Exception as e:
+                if not self._running:
+                    return
                 self.get_logger().warn(f"State poll error: {e}")
                 time.sleep(0.5)
 
@@ -314,12 +400,22 @@ class StatePlugin:
     def __init__(self, plugin_config: dict, namespace: str, executor, high_ctrl):
         self._namespace = namespace
         self._high_ctrl = high_ctrl
-        self._node = _BumiStateNode(namespace, high_ctrl)
-        executor.add_node(self._node)
+        self._executor = executor
+        self._estimation_config = plugin_config.get("battery_estimation", {})
+        self._node = self._new_node()
+        self._lifecycle_lock = threading.Lock()
+        self._stopped_thread = None
+        self._estimation_state = "running"
+
+    def _new_node(self):
+        node = _BumiStateNode(
+            self._namespace, self._high_ctrl, self._estimation_config)
+        self._executor.add_node(node)
+        return node
 
     def get_tools(self) -> list:
         ns = self._namespace
-        return [
+        tools = [
             {
                 "name": "imu",
                 "type": "sensor",
@@ -352,14 +448,53 @@ class StatePlugin:
                 "inputSchema": {"type": "object", "properties": {}},
             },
         ]
+        node = self._node
+        if node is not None and node.estimator is not None:
+            tools.append({
+                "name": "battery_estimation",
+                "type": "sensor",
+                "multiInstance": False,
+                "description": ("Always-on Bumi runtime and optional energy "
+                                "estimates from the recent SOC trend."),
+                "inputSchema": {"type": "object", "properties": {}},
+                "topic_out": [{"topic": f"/{ns}/state/battery_estimation",
+                               "format": "data/json"}],
+            })
+        return tools
 
     def start(self) -> None:
-        self._node.start_polling()
+        with self._lifecycle_lock:
+            if self._node is None:
+                if (self._stopped_thread is not None
+                        and self._stopped_thread.is_alive()):
+                    raise RuntimeError(
+                        "Previous state poll is still inside the SDK")
+                self._node = self._new_node()
+                self._estimation_state = "running"
+            self._node.start_polling()
 
     def stop(self) -> None:
-        self._node.stop_polling()
+        with self._lifecycle_lock:
+            node = self._node
+            if node is not None:
+                self._node = None
+                self._stopped_thread = node._thread
+                node.stop_polling()
+                with node._io_lock:
+                    self._executor.remove_node(node)
+                    node.destroy_node()
 
     def dispatch(self, action: str, args: dict) -> dict | None:
+        node = self._node
+        if (args.get("_tool_name") == "battery_estimation"
+                and node is not None and node.estimator is not None):
+            if action in ("start", "stop"):
+                self._estimation_state = (
+                    "running" if action == "start" else "idle")
+                return {"state": self._estimation_state}
+            if action in ("info", "battery_estimation"):
+                return {"state": self._estimation_state, "always_on": True,
+                        "data": node.estimator.snapshot()}
         if action == "start":
             return {"state": "running"}
         if action == "stop":
