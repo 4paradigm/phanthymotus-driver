@@ -315,7 +315,7 @@ def encode(directory, include_audio, fps, cancel):
     return output
 
 
-def record(*, executor, video_topic, audio_topic, directory, duration_s, fps, cancel, on_encoding):
+def record(*, executor, video_topic, audio_topic, capture_frames, directory, duration_s, fps, cancel, on_encoding):
     """Capture, release subscribers and publish the encoded file atomically."""
     include_audio = audio_topic is not None
     check_cancelled(cancel)
@@ -327,7 +327,8 @@ def record(*, executor, video_topic, audio_topic, directory, duration_s, fps, ca
         try:
             executor.add_node(node)
             try:
-                info = collect(buffer, tmp, duration_s, cancel, include_audio, fps)
+                with capture_frames():
+                    info = collect(buffer, tmp, duration_s, cancel, include_audio, fps)
             finally:
                 buffer.close()
                 executor.remove_node(node)
@@ -341,6 +342,7 @@ def record(*, executor, video_topic, audio_topic, directory, duration_s, fps, ca
         os.link(output, path)
     return {"ok": True, "media_type": "video", "file_path": str(path),
             "include_audio": include_audio, "audio_codec": "aac" if include_audio else None,
-            "timestamp_source": "host_camera_publish_and_mic_capture_end",
+            "timestamp_source": ("mapped_camera_capture_and_mic_capture_end" if include_audio
+                                 else "mapped_camera_capture"),
             "synchronization": "software", "recorded_duration_s": info["encoded_frames"] / fps,
             "captured_at": datetime.now().astimezone().isoformat(timespec="seconds"), **info}
