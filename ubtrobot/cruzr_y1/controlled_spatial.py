@@ -46,6 +46,20 @@ class ControlledSpatial:
         props={k:{'type':'string'} for k in ('map_name','map_uuid','name','tag_name','description')}
         props.update({k:{'type':'number'} for k in ('x','y','yaw','speed')})
         props.update(confirm={'type':'boolean'},confirm_motion={'type':'boolean'},timeout_ms={'type':'integer'})
+        props.update(
+            map_name={'type':'string','minLength':1,'maxLength':128,'description':'地图名称，1–128 个字符，不可为空白。'},
+            map_uuid={'type':'string','description':'list_maps 返回的已有地图 UUID；可选参数省略时使用当前地图。'},
+            name={'type':'string','minLength':1,'maxLength':128,'description':'标记名称，1–128 个字符，不可为空白。'},
+            tag_name={'type':'string','minLength':1,'maxLength':128,'description':'list_tags 返回的标记名称，1–128 个字符。'},
+            description={'type':'string','description':'标记备注文本；可留空。'},
+            x={'type':'number','description':'当前地图 X 坐标，米；有限实数且在地图范围内，打点省略时使用有效定位。'},
+            y={'type':'number','description':'当前地图 Y 坐标，米；有限实数且在地图范围内，打点省略时使用有效定位。'},
+            yaw={'type':'number','description':'地图朝向，弧度；有限实数，常用范围 [-π, π]。'},
+            speed={'type':'number','exclusiveMinimum':0,'maximum':float(self.navigation.config.get('max_speed_mps',.1)),
+                   'description':f"导航速度，m/s；范围 (0, {self.navigation.config.get('max_speed_mps',.1)}]。"},
+            timeout_ms={'type':'integer','minimum':1000,'maximum':120000,'description':'重定位等待时间，毫秒；整数范围 [1000, 120000]，默认 30000。'},
+            confirm={'type':'boolean','description':'true/false；修改地图或标记时必须为 true。'},
+            confirm_motion={'type':'boolean','description':'true/false；执行运动必须为 true，确认周围安全并准备急停。'})
         schema=action_schema(actions,props)
         schema.update({'x-resource':['base','map'],'x-is-dangerous':True,
                        'x-completion':{'actions':['navigate_to_tag','navigate_to_pose','relocalize'],'timeout':310}})

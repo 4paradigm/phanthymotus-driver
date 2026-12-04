@@ -69,13 +69,13 @@ class CameraCard:
                    action_schema({'config': (['instance_id','device_path','channel'], '配置实例，不启动采集。'),
                                   'start': (['instance_id'], '启动所选流。'), 'stop': (['instance_id'], '停止实例；空实例表示全部。'),
                                   'info': (['instance_id'], '读取实例配置与真实采集状态。')},
-                                 {'instance_id':{'type':'string'}, 'device_path':{'type':'string'},
-                                  'channel':{'type':'string','enum':['rgb','depth']}}),
+                                 {'instance_id':{'type':'string','description':'实例 ID，1–128 字符；首字符字母或下划线，后续可含数字、下划线、连字符；stop 留空停止全部。'}, 'device_path':{'type':'string','enum':list(DEVICES),'description':'设备标识，仅可选择 available_devices 列出的设备。'},
+                                  'channel':{'type':'string','enum':['rgb','depth'],'description':'rgb 或 depth；须属于该设备支持的 channels。'}}),
                    topic_out=[{'format':'image/jpeg'}])
         out.update(multiInstance=True, configSchema={'type':'object','properties':{
-            'device_path':{'type':'string','scope':'instance','default':'camera-head-rgbd',
+            'device_path':{'type':'string','description':'选择列出的 Y1 原厂相机设备。','scope':'instance','default':'camera-head-rgbd',
                            'oneOf':[{'const':key,'title':value[0]} for key,value in DEVICES.items()]},
-            'channel':{'type':'string','scope':'instance','enum':['rgb','depth'],'default':'rgb'}}})
+            'channel':{'type':'string','description':'rgb 彩色或 depth 深度；仅可选择该设备支持的通道。','scope':'instance','enum':['rgb','depth'],'default':'rgb'}}})
         return out
 
     def start(self):
@@ -140,7 +140,7 @@ class CameraCard:
                         handle = self.shared.handle(ident,cfg)
                         cls = CameraPlugin if channel == 'rgb' else DepthCameraPlugin
                         node = cls({'name':'camera_'+ident.replace('-','_'), 'camera_id':device,
-                                    'viewpoint':DEVICES[device][2], 'hz':self.config.get('hz',5)},
+                                    'viewpoint':DEVICES[device][2], 'hz':self.config.get('hz',10)},
                                    self.namespace,handle,self.ros2)
                         node._topic = f"/{self.namespace}/camera/{ident.replace('-','_')}/{channel}"
                         self.nodes[ident] = node,handle

@@ -50,7 +50,7 @@ class SpeakerPlugin:
         schema = action_schema({'start': (['input_topic'], '订阅连接的单声道 PCM S16LE/16kHz AudioChunk。'),
                                 'stop': ([], '停止本卡播放并释放订阅。'),
                                 'info': ([], '读取播放流状态。')},
-                               {'input_topic': {'type': 'string'}})
+                               {'input_topic': {'type':'string','description':'绝对 ROS topic，以 / 开头，仅含字母、数字、下划线和单斜杠；接收单声道 S16LE/16000Hz 的 audio_msgs/AudioChunk。'}})
         schema['x-resource'] = 'mouth'
         return tool('speaker', 'actuator', '交互板扬声器；接收 audio/pcm-16k，保留原厂系统音量。', schema,
                     topic_in=[{'format': 'audio/pcm-16k', 'message_type': 'audio_msgs/msg/AudioChunk'}])
@@ -119,8 +119,12 @@ class SpeakerPlugin:
         try:
             with self.lock:
                 if action == 'info':
-                    return {'state': 'error' if self.error else 'ready' if self.session else 'idle',
-                            'input_topic': self.topic, 'error': self.error, 'frames_sent': self.frames,
+                    hardware = android_call('speaker.status') if self.session else {}
+                    problem = self.error or hardware.get('error')
+                    if self.session and hardware.get('alive') is not True:
+                        problem = problem or 'speaker_process_not_running'
+                    return {'state': 'error' if problem else 'ready' if self.session else 'idle',
+                            'input_topic': self.topic, 'error': problem, 'frames_sent': self.frames, 'hardware':hardware,
                             'format': 'audio/pcm-16k'}
                 if action == 'stop': return self.stop()
                 if action != 'start': raise ValueError('unknown_speaker_action')
@@ -163,7 +167,7 @@ class MicPlugin:
         self.event = threading.Event()
         self.error = None
         self.chunks = self.dropped = self.peak = 0
-        self.rms = 0.0
+        self.rms = self.ac_rms = self.dc = 0.0
         self.received_at = None
 
     def get_tool(self):
@@ -193,7 +197,10 @@ class MicPlugin:
                     age = None if self.received_at is None else time.monotonic()-self.received_at
                     state = 'idle' if not self.session else 'error' if self.error else 'loading' if age is None else 'stale' if age > 1.5 else 'running'
                     return {'state': state, 'error': self.error, 'chunks': self.chunks, 'dropped': self.dropped,
-                            'peak': self.peak, 'rms': self.rms, 'age_s': age, 'acoustically_verified': False,
+                            'peak': self.peak, 'rms': self.rms, 'ac_rms':self.ac_rms,'dc':self.dc,
+                            'signal_state':'unmeasured' if age is None else 'near_silence' if self.ac_rms < 65 else 'signal_present',
+                            'signal_note':'PCM amplitude only; signal_present does not prove speech or a working physical microphone',
+                            'age_s': age, 'acoustically_verified': False,
                             'timestamp_basis': 'jetson_read_completion; hardware_clock_unverified',
                             'topic_out': self.get_tool()['topic_out']}
                 if action == 'stop': return self.stop()
@@ -211,7 +218,7 @@ class MicPlugin:
                 self.session = uuid4().hex
                 android_call('mic.start', session=self.session)
                 self.event, self.error, self.received_at = threading.Event(), None, None
-                self.chunks = self.dropped = self.peak = 0; self.rms = 0.0
+                self.chunks = self.dropped = self.peak = 0; self.rms = self.ac_rms = self.dc = 0.0
                 self.thread = threading.Thread(target=self._run, args=(self.session,self.event,AudioChunk), daemon=True)
                 self.thread.start()
                 return {'state': 'running', 'topic_out': self.get_tool()['topic_out']}
@@ -247,6 +254,8 @@ class MicPlugin:
                 self.chunks += 1
                 self.dropped = frame.get('dropped', 0)
                 self.peak, self.rms = max(map(abs, values)), math.sqrt(sum(v*v for v in values)/len(values))
+                self.dc = sum(values)/len(values)
+                self.ac_rms = math.sqrt(sum((v-self.dc)**2 for v in values)/len(values))
                 self.received_at = time.monotonic()
         except Exception as exc:
             if not event.is_set(): self.error = type(exc).__name__+': '+str(exc)[:160]

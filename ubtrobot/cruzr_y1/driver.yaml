@@ -19,7 +19,6 @@ cards:
   - { name: estop, type: sensor }
   - { name: laser_scan, type: sensor }
   - { name: loco_state, type: sensor }
-  - { name: chassis_state, type: sensor }
   - { name: battery, type: sensor }
   - { name: controlled_spatial, type: actuator }
   - { name: lift, type: actuator }

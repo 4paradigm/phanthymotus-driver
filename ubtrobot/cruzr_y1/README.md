@@ -45,7 +45,7 @@ systemctl --user status cruzr-y1-android.service
 | `battery` | 原生 PowerManager 电量百分比及充电状态；电压/电流/温度保留厂商原值，单位未核实 |
 | `joints` | 原厂 `/mc/joint_states`，双臂和升降共15项；固定两口：`data/json` JointState + `sensor/skeleton` URDF关节图，同一采集样本 |
 | `model` | 默认打包原厂avatar_v1 URDF，15项实测关节名称均匹配；支持本地覆盖，不依赖SSH。关节图不加载mesh，完整外观另需mesh资产 |
-| `estop`、`chassis_state` | 原生急停及底盘模式、moving、fault；未知不伪装为正常 |
+| `estop` | 原生急停反馈；底盘模式、moving、fault 已合并到 `loco_state`，不再单独暴露 chassis_state |
 | `camera` | 多实例：头部/左右腕 RGB-D、前后双目左目、左右ToF；实例选择device_path和rgb/depth，独立topic和启停 |
 | `base_drive` | 限时速度 `move`、`stop_move`，及明确的 brake/park/free-drive；动作未实机执行 |
 | `controlled_spatial` | 原厂建图/保存/选图、按地图UUID打点、重定位、导航一体；地图和状态读取已实测，修改地图及运动未实测 |
@@ -53,7 +53,7 @@ systemctl --user status cruzr-y1-android.service
 | `arm` | 原生 Motion 工作流 `execute(vendor_action_id,vendor_args,confirm_motion)`；不是任意七关节角度接口 |
 | `lift` | 原生 `joint-torso-lift` 绝对关节位置，单位米，设备配置限位 [-0.4,0.43]；实测位置已读，未执行升降 |
 | `mic` | 交互板麦克风，输出标准 `audio/pcm-16k` AudioChunk，可直接连接 ASR；仅 start 后采集，stop 后恢复本卡开启的麦克风通路 |
-| `speaker` | 标准 `audio/pcm-16k` AudioChunk 输入，单声道 S16LE/16kHz，可连接 TTS；在主机转双声道适配 rk809，保留系统音量。静音传输验证通过不等于音质验收 |
+| `speaker` | 标准 `audio/pcm-16k` AudioChunk 输入，单声道 S16LE/16kHz，可连接 TTS；在主机转双声道适配 rk809，保留系统音量；start 按需开启 SPK，stop/租约到期恢复本卡改变且未被别人接管的通路 |
 
 arm保留原厂Motion规划和控制器，不猜测关节命令话题；旧SDK任意角度占位路径已删除。本机末端夹爪为机械结构，不需要控制卡。灯控暂不作为接入目标。
 
@@ -61,11 +61,12 @@ arm保留原厂Motion规划和控制器，不猜测关节命令话题；旧SDK�
 
 参照 [Tianyi PR519](https://github.com/4paradigm/phanthymotus-driver/pull/519) 保留源采集时间、接收时间、帧标识与新鲜度。跨板时钟映射未验证，`clock_mapping.verified=false`；不以轮询时间冒充源时间，不编造相机 IMU 外参。
 
-- IMU 为最高 30Hz 展示口；底盘 IMU 没有已验证的 camera_from_sensor 旋转和杆臂，因此没有虚假的相机 IMU 计算口。
+- IMU 为最高 30Hz 展示口，向量和时间等字段展开为 `angular_velocity_x` 等标量，全零协方差数组保留为紧凑占位；底盘 IMU 没有已验证的 camera_from_sensor 旋转和杆臂，因此没有虚假的相机 IMU 计算口。
 - 激光 `/<ns>/state/laser_scan/points` 使用 UInt8MultiArray，小端 `<II` step=16/count 后接 float32 XYZI，z=0；JSON 为 `/<ns>/state/laser_scan`，原生 `/<ns>/scan` 为 LaserScan。
-- 位姿展示 `/<ns>/loco/state` 与 Navi `/<ns>/state/odom` 分开。Navi 保持 `motus.odom/1`、body 速度及 odom 源时间，不混入另一时刻的 map 位姿。
+- 位姿展示 `/<ns>/loco/state` 与 Navi `/<ns>/state/odom` 分开；展示口为扁平字段，额外包含 `chassis_*` 底盘状态（2Hz 查询），失败明确标记 unavailable/error。Navi 保持 `motus.odom/1`、body 速度及 odom 源时间，不混入另一时刻的 map 位姿。
 - 头部真实彩色为 640×360 YUY2，转 JPEG；深度为 640×360 16UC1，为现有 640×480 展示协议上下补零，并记录 offset_y=60 及真实源尺寸。ToF 240×90 同样明确补边；不是将它们冒充原生 VGA。
 - 实际 CameraInfo K、畸变及几何变换保留。彩色与深度展示尺寸不同，尚未验证 registered RGB-D 和共享采集时钟，`metadata.computation` 明确 unavailable；不能据此宣称已满足 PR519 全部空间计算输入。
+- 相机默认 10Hz，每个实例独立采集、编码线程，编码入口只有一个可覆盖的最新帧槽；慢编码丢弃中间帧并计数 `frames_replaced`，不排队追赶。rosbridge queue_length=1、throttle=80ms，DDS best-effort/depth=1；导航相机标定在 start 缓存，不每帧 RPC。此频率为驱动展示目标，不保证浏览器渲染帧率。
 - RGB/深度各自停止自身订阅；导航板相机只停止本驱动启动的流，不关闭操作员预先启动的流。发生启动超时保留待核对的本驱动资源记录。
 
 ## 动作、控制权和完成反馈
@@ -102,14 +103,14 @@ PyYAML 用于配置、Pillow 用于 JPEG；原生模式新增固定版本 grpcio
 
 主机缓冲最多1秒，超出丢弃旧帧并统计 dropped；停止消费2秒会结束采集并恢复通路。断线不自动重开麦克风，需重新start。tinycap通过FIFO实时输出，末尾WAV头不作为PCM发布，不落盘录音。时间标记是Jetson读取完成时间，未宣称硬件采集时钟同步。
 
-已实测主机20帧/64000字节非零PCM，以及ROS输出、停止和通路恢复。该结果证明采集链路，不代表远场收音、回声消除、说话识别率或ASR端到端验收；info提供peak/RMS供现场排查。
+已实测主机20帧/64000字节非零PCM，以及ROS输出、停止和通路恢复。该结果仅证明 PCM 传输链路。后续有人说话实测发现 Main Mic/Hands Free Mic 均只有底噪，尚未验证实际拾音，不能作为 ASR 已可用的依据。info 提供 peak/RMS/去直流 AC RMS/DC 和 signal_state；near_silence 仅表示低幅度，不伪报人声检测，不自动放大噪声。
 
 
 ### joints 双输出与代码范围
 
-`/<ns>/state/joint_state` 是 `data/json`，包含 JointState 的 header/name/position/velocity/effort、源时间与单位；未测速度或力矩保留null。`/<ns>/state/joints` 是 `sensor/skeleton`，使用同一次测量的name/q。两个端口固定声明，不在启动后切换格式。模型缺失或名称不匹配时仅抑制骨架输出，原始反馈继续可用；不使用默认人形几何冒充Y1。升降实际值单位m，旋转关节为rad。
+`/<ns>/state/joint_state` 是 `data/json`，按真实关节名展开 `<name>_position/velocity/effort/position_unit`、源时间；旋转为 rad，升降为 m；未测速度或力矩保留null。`/<ns>/state/joints` 是 `sensor/skeleton`，使用同一次测量的name/q。两个端口固定声明，不在启动后切换格式。模型缺失或名称不匹配时仅抑制骨架输出，原始反馈继续可用；不使用默认人形几何冒充Y1。升降实际值单位m，旋转关节为rad。
 
-本次仅修改driver，已撤回之前本地与Jetson上的前端修改。参考Panther，骨架按真实URDF索引输出idx/name/q、关节类型、单位及模型SHA256；升降原始数值为米，不转换成虚假的旋转角度。现有前端不处理prismatic时，升降值可从JSON读取，关节图不保证实时平移，不能由driver伪造旋转来掩盖。
+本次仅修改driver，已撤回之前本地与Jetson上的前端修改。参考Panther，骨架按真实URDF索引输出idx/name/q、关节类型、单位及模型SHA256；升降原始数值为米，不转换成虚假的旋转角度。原始 resource/cruzr_y1.urdf 保留 prismatic 类型和限位不变；model 返回用于显示的 URDF，将 prismatic 按最近实测位置折算到 fixed origin，补全躯干连线。尚无实测时显示原始参考位姿，并在 prismatic_reference_only 标记，绝不作为测量值。快照位置、源模型 hash、显示模型 hash 和采样时间均返回；当前前端只加载一次模型，升降变化后需重新加载关节图才能更新躯干长度，不支持实时平移。
 
 删除了未验证SDK worker/安装器/隧道、旧角度控制、灯控占位、重复后端选择、无用RPC和对应过期测试。当前只保留已部署的原生gRPC、rosbridge、隔离DDS reader、音频ADB桥及必要的控制反馈/测试。
 
@@ -157,3 +158,8 @@ config仅存配置，不开启相机；已运行实例修改配置会先停旧�
 音频HTTP请求要求Bearer凭据、JSON-RPC 2.0、32位请求ID、明确的method/params白名单；响应必须带回相同ID。缺少或错误凭据返回401，非法结构返回400，均不进入ADB；服务不记录请求头/请求体。令牌授予该Jetson用户和具有数据卷访问权的driver音频控制能力，并不隔离同一用户或root。音频桥缺少有效私密凭据时不启动，mic/speaker报错；其他传感器不受影响。
 
 YUY2转换使用已声明的Pillow：按行去除padding，拆分Y/Cb/Cr、展开色度并转换有限范围BT.601到RGB。无需NumPy，不新增镜像依赖；回归测试主动阻止NumPy导入并检查黑白像素和无效帧几何。
+
+
+执行卡的每个输入参数现提供 description，说明单位、允许值、数值范围或目录来源；数值上限取自当前配置，例如 base_drive ±0.1m/s/±0.2rad/s、duration (0,60] 秒、lift [-0.4,0.43] 米、重定位 1000–120000ms。地图坐标必须是有限实数且落在使用的地图中，不虚构通用地图边界。
+
+2026-12-04 实机复测：头部 RGB+depth 同开 10 秒，分别发布 99/98 帧，最近发布年龄约 35/2ms；这是驱动端数值，未测浏览器端到端延迟。speaker 标准 PCM topic 链路接收 15×100ms/48000 字节，驱动无错，stop 返回 idle 并恢复 Playback Path=OFF；操作员反馈这一轮短音未听到，因此不能据此宣称 speaker 声学验收通过。后续 5 秒流式诊断确认 SPK、ALSA RUNNING 和采样指针前进，听感仍待核对。麦克风两路在操作员说话时未出现有效声学响应；48kHz 对照测试播放提示音也未见输入随之变化。导航/运控板没有录音声卡；交互板仅 rk809 输入，无 USB 麦克风，Android mic mute=false。需要进一步确认实际麦克风硬件/接线或原厂可用的收音通路，当前不宣称 mic 已修复。升级后删除旧 chassis_state 节点，刷新工具列表和关节图；driver 容器与 Jetson 音频桥需一起更新。

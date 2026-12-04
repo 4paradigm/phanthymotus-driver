@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from common.vendor_runtime import action_schema, tool
-from telemetry import source_timing, camera_timing, set_message_stamp
+from telemetry import source_timing, camera_timing, set_message_stamp, display_fields
 
 
 class WorkerError(RuntimeError):
@@ -148,6 +148,11 @@ class BaseDriveAdapter:
             "wz": {"type": "number", "description": "偏航角速度 (rad/s)，正值逆时针。"},
             "confirm_motion": {"type": "boolean", "description": "确认清空 1.5 m 危险区并准备好急停。"},
         }
+        for axis,cap,label in (('vx',self._max_linear,'前进速度，正值向前，m/s'),
+                               ('vy',self._max_linear,'横移速度，正值向左，m/s'),
+                               ('wz',self._max_angular,'偏航角速度，正值逆时针，rad/s')):
+            props[axis].update(minimum=-cap,maximum=cap,description=f'{label}；范围 [{-cap}, {cap}]。')
+        props['confirm_motion']['description'] = '布尔值 true/false；执行运动必须为 true，确认清空 1.5 m 危险区并准备好急停。'
         schema = action_schema(actions, props)
         schema.update({"x-resource": "base", "x-is-dangerous": True})
         return tool("base_drive", "actuator", "Cruzr Y1 全向底盘控制；速度仅在保守软件上限内接受。", schema)
@@ -214,7 +219,7 @@ class CameraPlugin:
         self._stream_type = config.get("stream_type", "color")
         self._viewpoint = config.get("viewpoint")
         self._topic = f"/{namespace}/camera/{self._name.removeprefix('camera_')}"
-        self._hz = max(1.0, min(float(config.get("hz", 5.0)), 15.0))
+        self._hz = max(1.0, min(float(config.get("hz", 10.0)), 15.0))
         self._running = False
         self._stop_event = threading.Event()
         self._thread = None
@@ -226,6 +231,10 @@ class CameraPlugin:
         self._last_error = ""
         self._metadata = {}
         self._last_capture_key = None
+        self._encoder_thread = None
+        self._frame_condition = threading.Condition()
+        self._pending_frame = None
+        self._frames_replaced = 0
 
     def get_tool(self):
         return tool(
@@ -247,14 +256,16 @@ class CameraPlugin:
         self._node = Node(f"cruzr_y1_{self._name}", namespace=self._namespace,
                           context=self._ros2.ctx_core)
         self._ros2.executor_core.add_node(self._node)
-        self._publisher = self._node.create_publisher(CompressedImage, self._topic, 1)
+        from rclpy.qos import QoSProfile, ReliabilityPolicy
+        self._publisher = self._node.create_publisher(CompressedImage, self._topic,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
 
     def start(self):
         with self._lifecycle_lock:
             if self._running:
                 return _sensor_ack(self._state(), "running")
             self._ensure_ros()
-            if self._thread is not None and self._thread.is_alive():
+            if any(t is not None and t.is_alive() for t in (self._thread,self._encoder_thread)):
                 raise RuntimeError("previous_sensor_worker_still_stopping")
             self._camera_started = False
             self._stop_event = threading.Event()
@@ -262,8 +273,13 @@ class CameraPlugin:
             self._frame_received_at = None
             self._last_capture_key = None
             self._last_error = ""
+            self._pending_frame = None
+            self._frames_replaced = 0
+            self._encoder_thread = threading.Thread(target=self._encode_loop,
+                name="y1-encode-"+self._name, daemon=True)
             self._thread = threading.Thread(target=self._capture_loop,
-                                            name="cruzr-y1-camera-head", daemon=True)
+                name="y1-capture-"+self._name, daemon=True)
+            self._encoder_thread.start()
             self._thread.start()
             return _sensor_ack(self._state(), "running")
 
@@ -271,9 +287,14 @@ class CameraPlugin:
         with self._lifecycle_lock:
             self._running = False
             self._stop_event.set()
-            thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=2.0)
+            with self._frame_condition:
+                self._pending_frame = None
+                self._frame_condition.notify_all()
+        for thread in (self._thread,self._encoder_thread):
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=2.0)
+                if thread.is_alive():
+                    raise RuntimeError('camera_worker_stop_unconfirmed')
         try:
             if self._stream_id:
                 self._worker.call("camera.stop_streams", camera_id=self._camera_id, streams=[self._stream_id])
@@ -290,6 +311,7 @@ class CameraPlugin:
 
     def _capture_loop(self):
         interval = 1.0 / self._hz
+        source_key = None
         while not self._stop_event.is_set():
             started = time.monotonic()
             try:
@@ -297,11 +319,25 @@ class CameraPlugin:
                     self._start_camera()
                 frame = self._worker.call("camera.capture_frame", camera_id=self._camera_id,
                                           stream_id=self._stream_id, timeout_ms=1000)
-                if not self._stop_event.is_set():
-                    self._publish_frame(frame)
+                key = (frame.get('stream_id'),frame.get('source_stamp_ns',frame.get('timestamp')))
+                with self._frame_condition:
+                    if not self._stop_event.is_set() and (key[1] is None or key != source_key):
+                        source_key = key
+                        if self._pending_frame is not None:self._frames_replaced += 1
+                        self._pending_frame = frame
+                        self._frame_condition.notify()
             except Exception as exc:
                 self._last_error = str(exc)[:256]
             self._stop_event.wait(max(0.0, interval - (time.monotonic() - started)))
+
+    def _encode_loop(self):
+        while not self._stop_event.is_set():
+            with self._frame_condition:
+                self._frame_condition.wait_for(
+                    lambda:self._pending_frame is not None or self._stop_event.is_set())
+                if self._stop_event.is_set():return
+                frame,self._pending_frame = self._pending_frame,None
+            self._publish_frame(frame)
 
     def _publish_frame(self, frame: dict):
         from std_msgs.msg import Header
@@ -326,6 +362,7 @@ class CameraPlugin:
             msg.header.frame_id = str(frame.get("frame_id") or self._camera_id)
             msg.format = "jpeg"
             msg.data = jpeg
+            if self._stop_event.is_set():return
             self._publisher.publish(msg)
             self._metadata = {key: frame.get(key) for key in
                               ("stream_id", "frame_id", "timestamp", "width", "height",
@@ -406,7 +443,7 @@ class CameraPlugin:
             state = "loading" if age is None else "stale" if age > 3 else "running"
         result = {"state": state, "age_s": age,
                   "topic_out": [{"topic": self._topic, "format": "image/jpeg"}],
-                  "frames_published": self._frames,
+                  "frames_published": self._frames, "frames_replaced": self._frames_replaced,
                   "metadata": dict(self._metadata), "camera_info": self._camera_info()}
         if self._last_error:
             result["message"] = self._last_error
@@ -488,6 +525,7 @@ class DepthCameraPlugin(CameraPlugin):
                 pixels = image.tobytes()
             msg.format = "16UC1; compressedDepth zlib"
             msg.data = zlib.compress(pixels, level=1)
+            if self._stop_event.is_set():return
             self._publisher.publish(msg)
             self._metadata = {key: frame.get(key) for key in
                               ("stream_id", "frame_id", "timestamp", "width", "height",
@@ -509,7 +547,7 @@ class DepthCameraPlugin(CameraPlugin):
             state = "loading" if age is None else "stale" if age > 3 else "running"
         result = {"state": state, "age_s": age,
                   "topic_out": [{"topic": self._topic, "format": "image/depth-zlib"}],
-                  "frames_published": self._frames,
+                  "frames_published": self._frames, "frames_replaced": self._frames_replaced,
                   "metadata": dict(self._metadata), "camera_info": self._camera_info()}
         if self._last_error:
             result["message"] = self._last_error
@@ -710,6 +748,9 @@ class JointsSensorPlugin(_JsonSensorPlugin):
             for source, target in (('velocity','dq'), ('effort','tau')):
                 if state.get(source) is not None: joint[target] = state[source]
             joints.append(joint)
+        if self._model:
+            self._model.render_positions = {j['name']:j['q'] for j in joints if j['type']=='prismatic'}
+            self._model.render_stamp_ms = timing['stamp_ns']//1_000_000
         names = [j['name'] for j in joints]
         missing = set(names) - self._model.joint_names if self._model and self._model.urdf else set()
         self._skeleton_error = 'URDF joint name mismatch: '+','.join(sorted(missing)) if missing else ''
@@ -728,7 +769,14 @@ class JointsSensorPlugin(_JsonSensorPlugin):
             skeleton = String()
             skeleton.data = json.dumps({k:v for k,v in payload.items() if k != 'joint_state'}, separators=(',', ':'))
             self._skeleton_publisher.publish(skeleton)
-        return super()._make_message(payload['joint_state'])
+        state = payload['joint_state']
+        flat = {'timestamp_ms':state['timestamp_ms'],'joint_count':len(state['name']),
+                **display_fields(state['timing'],'timing')}
+        for i,name in enumerate(state['name']):
+            for field in ('position','velocity','effort'):
+                flat[name+'_'+field] = state[field][i]
+            flat[name+'_position_unit'] = 'm' if self._model and self._model.joint_types.get(name)=='prismatic' else 'rad'
+        return super()._make_message(flat)
 
 
 class ImuSensorPlugin(_JsonSensorPlugin):
@@ -752,10 +800,10 @@ class ImuSensorPlugin(_JsonSensorPlugin):
             return None
         if stamp is not None:
             self._source_stamp = stamp
-        return {"available": True, "sensor_id": "imu-chassis-front", "measurement": measurement,
-                "timestamp_ms": timing['stamp_ns'] // 1_000_000, "timing": timing,
-                "computation": {"available": False,
-                                "reason": "body_imu_camera_rotation_and_sensor_origins_not_verified"}}
+        return {"available":True,"sensor_id":"imu-chassis-front", **display_fields(measurement),
+                "timestamp_ms":timing['stamp_ns']//1_000_000, **display_fields(timing,'timing'),
+                "angular_velocity_unit":"rad/s","linear_acceleration_unit":"m/s^2",
+                "camera_imu_computation_available":False}
 
     def _state(self):
         out = super()._state()
@@ -997,7 +1045,7 @@ class BatterySensorPlugin(_JsonSensorPlugin):
 
 
 def build_plugins(config: dict, namespace: str, ros2):
-    from cards import ModelPlugin, MotionGate, BaseDrivePlugin, LocoStatePlugin, ChassisStatePlugin, FactoryMotionPlugin
+    from cards import ModelPlugin, MotionGate, BaseDrivePlugin, LocoStatePlugin, FactoryMotionPlugin
     from lift import LiftPlugin
     from base_servo import BaseServoPlugin
     from controlled_spatial import ControlledSpatial
@@ -1016,7 +1064,7 @@ def build_plugins(config: dict, namespace: str, ros2):
     if enabled('camera'): cards.append(CameraCard(plugins.get('camera', {}), namespace, worker, ros2))
     for name, cls in (('joints', JointsSensorPlugin), ('imu', ImuSensorPlugin), ('estop', EstopSensorPlugin),
                       ('laser_scan', LidarSensorPlugin), ('loco_state', LocoStatePlugin),
-                      ('chassis_state', ChassisStatePlugin), ('battery', BatterySensorPlugin)):
+                      ('battery', BatterySensorPlugin)):
         if enabled(name):
             cfg = plugins.get(name, {})
             cards.append(cls(cfg, namespace, worker, ros2, model) if name == 'joints' else cls(cfg, namespace, worker, ros2))

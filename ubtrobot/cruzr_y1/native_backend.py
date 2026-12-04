@@ -23,6 +23,7 @@ class NativeBackend:
         self.spatial = SpatialBackend(self.rpc,self.skills,MapTags(os.environ.get('CRUZR_Y1_TAGS_PATH','/opt/phanthy-motus/data/cruzr_y1/tags.json')))
         self.camera_lock = threading.RLock()
         self.camera_streams = {}
+        self.camera_calibrations = {}
         self.opened_here = set()
         self.requested_streams = {}
         self._drive_checked_at = float("-inf")
@@ -179,6 +180,8 @@ class NativeBackend:
                 self.requested_streams.setdefault(camera, set()).update(requested)
                 if new_streams:
                     self.rpc.call('navigation', CAMERA, 'StartStreams', {'camera_id': camera, 'stream_ids': sorted(new_streams)})
+                calibration = self.rpc.call('navigation', CAMERA, 'ListCalibrations', {'camera_id': camera})['ok']['value']
+                self.camera_calibrations[camera] = {c.get('stream_id'):c for c in calibration}
                 return {'streams': requested}
         if method == 'camera.capture_frame':
             with self.camera_lock:
@@ -189,8 +192,7 @@ class NativeBackend:
             # Firmware source defines nanoseconds (same SDK Timestamp contract),
             # retain raw timestamp too; mapping to Jetson wall time is unverified.
             frame['source_stamp_ns'] = int(frame['timestamp'])
-            calibration = self.rpc.call('navigation', CAMERA, 'ListCalibrations', {'camera_id': camera})['ok']['value']
-            frame['camera_info_raw'] = next((c for c in calibration if c.get('stream_id') == stream), None)
+            frame['camera_info_raw'] = self.camera_calibrations.get(camera,{}).get(stream)
             return frame
         if method == 'camera.stop_streams':
             with self.camera_lock:

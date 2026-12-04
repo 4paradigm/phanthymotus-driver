@@ -75,7 +75,7 @@ class FrontendContracts(unittest.TestCase):
         self.assertEqual(1, navi['pose']['pose']['position']['x'])
         self.assertEqual('map', display['frame_id'])
         self.assertEqual('slam', display['pose_source'])
-        self.assertEqual(8, display['position']['x'])
+        self.assertEqual(8, display['position_x'])
         self.assertAlmostEqual(math.pi, display['yaw_rad'])
         odom['timestamp'] = 2
         odom['localization'] = {'source_state': 'stale'}
@@ -116,3 +116,51 @@ class FrontendContracts(unittest.TestCase):
                 self.assertEqual(2, worker.starts)
             finally:
                 card.stop()
+
+    def test_flat_imu_and_joint_fields_and_chassis_merged_into_loco(self):
+        from device import JointsSensorPlugin
+        from cards import ModelPlugin
+        imu=ImuSensorPlugin({},'test',MappingWorker({'imu.latest':{'measurement':{
+            'angular_velocity':{'x':.1,'y':.2,'z':.3},'orientation_covariance':[0.]*9}}}),None)._read()
+        self.assertEqual(.1,imu['angular_velocity_x'])
+        self.assertEqual([0.]*9,imu['orientation_covariance'])
+        self.assertFalse(any(isinstance(v,dict) for v in imu.values()))
+        worker=MappingWorker({'chassis.odometry':{},'chassis.status':{'moving':False,'mode':'braked'}})
+        loco=LocoStatePlugin({},'test',worker,None);loco._read()
+        self.assertFalse(loco._display['chassis_moving'])
+        self.assertEqual('braked',loco._display['chassis_mode'])
+
+    def test_prismatic_display_has_measured_trunk_without_changing_source_resource(self):
+        import xml.etree.ElementTree as ET
+        from cards import ModelPlugin
+        from device import JointsSensorPlugin
+        model=ModelPlugin({});source=Path(model.path).read_text()
+        worker=MappingWorker({'joints.latest':{'states':[{'joint_id':'prismatic_joint','position':.38}]}})
+        JointsSensorPlugin({},'test',worker,None,model)._read()
+        out=model.dispatch('model',{})
+        joint=ET.fromstring(out['urdf']).find("joint[@name='prismatic_joint']")
+        self.assertEqual('fixed',joint.get('type'))
+        self.assertAlmostEqual(1.255,float(joint.find('origin').get('xyz').split()[2]))
+        self.assertEqual('prismatic',model.joint_types['prismatic_joint'])
+        self.assertEqual(.38,out['prismatic_positions_m']['prismatic_joint'])
+        self.assertEqual(source,Path(model.path).read_text())
+
+    def test_all_canvas_parameter_fields_explain_allowed_values(self):
+        import yaml
+        config=yaml.safe_load(Path(__file__).with_name('config.yaml').read_text())
+        for card in build_plugins(config,'test',None):
+            definition=card.get_tool()
+            for schema_name in ('inputSchema','configSchema'):
+                for name,prop in definition.get(schema_name,{}).get('properties',{}).items():
+                    if name=='action':continue
+                    self.assertTrue(prop.get('description'),(definition['name'],schema_name,name))
+
+    def test_model_reference_pose_remains_connected_before_first_sample(self):
+        import xml.etree.ElementTree as ET
+        from cards import ModelPlugin
+        model=ModelPlugin({});out=model.dispatch('model',{})
+        joint=ET.fromstring(out['urdf']).find("joint[@name='prismatic_joint']")
+        self.assertEqual('fixed',joint.get('type'))
+        self.assertEqual({},out['prismatic_positions_m'])
+        self.assertEqual(['prismatic_joint'],out['prismatic_reference_only'])
+        self.assertIsNone(out['snapshot_timestamp_ms'])

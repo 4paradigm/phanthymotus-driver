@@ -38,9 +38,6 @@ plugins:
   loco_state:
     enabled: true
     hz: 10
-  chassis_state:
-    enabled: true
-    hz: 10
   lift:
     enabled: true
     direct_min_position_m: -0.4
@@ -50,7 +47,7 @@ plugins:
     urdf_path: ''
   camera:
     enabled: true
-    hz: 5
+    hz: 10
   base_drive:
     enabled: true
     max_linear_speed_mps: 0.1

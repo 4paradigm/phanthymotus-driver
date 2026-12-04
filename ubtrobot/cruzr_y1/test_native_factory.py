@@ -90,6 +90,7 @@ class NativeFactoryTests(unittest.TestCase):
                 return {'ok': {'value': [{'stream_id': 'left', 'type': 'STREAM_TYPE_COLOR', 'viewpoint': 'VIEWPOINT_LEFT'}]}}
             if method == 'ObserveStatus':
                 return {'current': {'state': 'CAMERA_STATE_STREAMING', 'active_streams': ['left']}}
+            if method == 'ListCalibrations':return {'ok':{'value':[]}}
             return {}
         rpc.call.side_effect = call
         backend = NativeBackend(Mock(), rpc, Mock())

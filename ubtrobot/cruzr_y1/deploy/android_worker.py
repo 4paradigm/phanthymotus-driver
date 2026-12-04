@@ -46,6 +46,32 @@ class PcmPlayback:
         self.sequence = 0
         self.error = None
         self.bytes_written = 0
+        self.route_lock = threading.Lock()
+        self.restore_route = False
+
+    def _route(self):
+        raw = adb('shell', 'tinymix "Playback Path"')
+        match = re.search(r'>([A-Z_]+)(?: |$)', raw)
+        if not match: raise RuntimeError('speaker_route_unknown')
+        return match[1]
+
+    def _acquire_route(self):
+        with self.route_lock:
+            route = self._route()
+            if route not in ('OFF', 'SPK'):
+                raise RuntimeError('speaker_route_busy:' + route)
+            self.restore_route = route == 'OFF'
+            if self.restore_route:
+                adb('shell', 'tinymix "Playback Path" "SPK"')
+            if self._route() != 'SPK':
+                raise RuntimeError('speaker_route_not_confirmed')
+
+    def _restore_route(self):
+        with self.route_lock:
+            if self.restore_route:
+                if self._route() == 'SPK':
+                    adb('shell', 'tinymix "Playback Path" "OFF"')
+                self.restore_route = False
 
     def _remote_stop(self):
         script = ('p=$(cat '+self.PID+' 2>/dev/null); '
@@ -65,6 +91,7 @@ class PcmPlayback:
         if thread: thread.join(timeout=2)
         if thread and thread.is_alive():
             raise RuntimeError('speaker_writer_stop_not_confirmed')
+        self._restore_route()
         if process and process.stdin: process.stdin.close()
         self.session = self.process = self.thread = None
         self.buffer = queue.Queue(maxsize=30)
@@ -84,8 +111,13 @@ class PcmPlayback:
                 script = ('rm -f '+self.PATH+'; mkfifo '+self.PATH+
                           '; tinyplay '+self.PATH+' -D 0 -d 0 & p=$!; echo $p > '+self.PID+
                           '; cat > '+self.PATH+'; wait $p; r=$?; rm -f '+self.PATH+'; exit $r')
-                self.process = subprocess.Popen([ADB, '-s', SERIAL, 'shell', '-T', script],
+                try:
+                    self._acquire_route()
+                    self.process = subprocess.Popen([ADB, '-s', SERIAL, 'shell', '-T', script],
                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, bufsize=0)
+                except Exception:
+                    self._restore_route()
+                    raise
                 os.set_blocking(self.process.stdin.fileno(), False)
                 self.session, self.sequence, self.last = session, 0, time.monotonic()
                 self.error, self.bytes_written = None, 0
@@ -95,7 +127,8 @@ class PcmPlayback:
                 return {'state': 'ready', 'session': session}
             if action == 'status':
                 return {'session': self.session, 'error': self.error, 'bytes_written': self.bytes_written,
-                        'alive': bool(self.process and self.process.poll() is None)}
+                        'alive': bool(self.process and self.process.poll() is None),
+                        'playback_route':self._route() if self.session else None}
             if action == 'stop' and self.session is None and isinstance(args.get('session'), str) and re.fullmatch('[a-f0-9]{32}', args['session']):
                 return {'state': 'idle'}
             if args.get('session') != self.session or self.session is None:
@@ -161,6 +194,9 @@ class PcmPlayback:
                 self.error = self.error or 'speaker_stop_unconfirmed: '+type(exc).__name__
             if self.process and self.process.poll() is None:
                 self.process.terminate()
+            try: self._restore_route()
+            except Exception as exc:
+                self.error = self.error or 'speaker_route_restore_failed: '+type(exc).__name__
 
 
 PCM = PcmPlayback()

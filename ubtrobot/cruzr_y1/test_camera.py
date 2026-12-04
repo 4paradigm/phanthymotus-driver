@@ -89,3 +89,34 @@ assert 'numpy' not in sys.modules
 """
         result=subprocess.run([sys.executable,'-c',script],capture_output=True,text=True)
         self.assertEqual(0,result.returncode,result.stderr)
+
+    def test_slow_encoding_keeps_only_newest_pending_frame_and_stops_both_workers(self):
+        import threading,time
+        from device import CameraPlugin
+        class Worker:
+            count=0
+            def call(self,method,**args):
+                if method=='camera.start':return {'streams':['color']}
+                if method=='camera.capture_frame':
+                    self.count+=1
+                    return {'stream_id':'color','timestamp':self.count}
+                return {}
+        worker=Worker();card=CameraPlugin({'hz':15},'test',worker,None)
+        entered,release,last=threading.Event(),threading.Event(),threading.Event()
+        published=[]
+        def encode(frame):
+            if not published:
+                entered.set();release.wait(2)
+            published.append(frame['timestamp'])
+            if len(published)>=2:last.set()
+        with patch.object(card,'_ensure_ros'),patch.object(card,'_publish_frame',side_effect=encode):
+            try:
+                card.start();self.assertTrue(entered.wait(1))
+                deadline=time.monotonic()+2
+                while worker.count<4 and time.monotonic()<deadline:time.sleep(.01)
+                self.assertGreaterEqual(worker.count,4)
+                release.set();self.assertTrue(last.wait(1))
+                self.assertEqual(1,published[0]);self.assertGreaterEqual(published[1],3)
+                self.assertGreater(card._frames_replaced,0)
+            finally:release.set();card.stop()
+        self.assertFalse(card._thread.is_alive());self.assertFalse(card._encoder_thread.is_alive())

@@ -88,6 +88,9 @@ class MicTests(unittest.TestCase):
         self.assertEqual(123, msg.header.stamp.sec)
         self.assertEqual(4, msg.header.stamp.nanosec)
         self.assertEqual(200, card.peak)
+        self.assertEqual(200, card.dc)
+        self.assertEqual(0, card.ac_rms)
+        self.assertEqual('near_silence',card.dispatch('info',{})['signal_state'])
         self.assertIn('replayed', card.error)
 
     def test_stop_after_host_restart_is_idle_but_cannot_stop_another_session(self):

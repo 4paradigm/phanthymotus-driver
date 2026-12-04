@@ -54,13 +54,13 @@ class BaseServoPlugin:
                               'stop':([],'停车并释放订阅和底盘资源。'), 'pause':([],'停车并暂停。'),
                               'resume':([],'仅接收恢复后生成的新指令。'), 'info':([],'读取动作空间和执行状态。'),
                               'config':(['dry_run'],'停止后配置是否空跑。')},
-                             {'input_topic':{'type':'string'},'dry_run':{'type':'boolean'}})
+                             {'input_topic':{'type':'string','description':'绝对 ROS topic，以 / 开头，仅含字母、数字、下划线和单斜杠；默认 /actucore/navi/cmd，输入 motus.control/1。'},'dry_run':{'type':'boolean','description':'true/false；true 仅校验不驱动，false 实际控制底盘；默认 true。'}})
         schema.update({'x-resource':'base','x-is-dangerous':True,
                        'x-hooks':{'on_interrupt_motion':{'action':'pause'},'on_interrupt_all':{'action':'pause'}}})
         out=tool('base_servo','actuator','Y1底盘伺服，接Navi control/velocity；TTL/观测新鲜度/看门狗，默认空跑。',schema,
                  topic_in=[{'format':'control/velocity','default_topic':'/actucore/navi/cmd'}])
         out.update(control_interface=copy.deepcopy(self.raw),configSchema={'type':'object','properties':{
-            'dry_run':{'type':'boolean','default':self.dry_run,'scope':'shared'}}})
+            'dry_run':{'type':'boolean','default':self.dry_run,'scope':'shared','description':'true/false；true 空跑，false 实际控制底盘，仅停止后可修改。'}}})
         return out
 
     def start(self):return {'state':'idle'}

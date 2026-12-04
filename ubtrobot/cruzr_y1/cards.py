@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 from uuid import uuid4
 
 from common.odom import build_interface, build_sample
-from telemetry import source_timing
+from telemetry import source_timing, display_fields
 from common.vendor_runtime import action_schema, tool
 from device import (_JsonSensorPlugin, BaseDriveAdapter, WorkerError, _finite_number,
                     _require_confirmation, _acp_notify)
@@ -26,6 +26,8 @@ class ModelPlugin:
         self.joint_types = {}
         self.joint_indices = {}
         self.sha256 = None
+        self.render_positions = {}
+        self.render_stamp_ms = None
         self.error = "official_urdf_not_supplied; configure plugins.model.urdf_path"
         if self.path:
             try:
@@ -59,7 +61,48 @@ class ModelPlugin:
             return {"state": "idle"}
         if self.urdf is None:
             return {"state": "unavailable", "available": False, "error": self.error}
-        return {"urdf": self.urdf, "model_sha256": self.sha256, "source": self.path}
+        # Core's current joint-chain renderer skips prismatic bones. Provide
+        # a display-only fixed transform at the latest measured lift position;
+        # keep the authoritative resource file/type and control limits intact.
+        root = ET.fromstring(self.urdf)
+        snapshots, reference = {}, []
+        positions = self.render_positions
+        for joint in root.findall('joint'):
+            if joint.get('type') != 'prismatic':
+                continue
+            name = joint.get('name')
+            position = positions.get(name)
+            if position is None:
+                # Still draw the source URDF reference pose before the first
+                # measurement; never advertise that reference as a sensor value.
+                reference.append(name)
+                position = 0.
+            else:
+                snapshots[name] = position
+            origin = joint.find('origin')
+            if origin is None:
+                origin = ET.SubElement(joint, 'origin', {'xyz':'0 0 0', 'rpy':'0 0 0'})
+            xyz = [float(v) for v in origin.get('xyz', '0 0 0').split()]
+            r, p, y = [float(v) for v in origin.get('rpy', '0 0 0').split()]
+            axis = joint.find('axis')
+            vector = [float(v) for v in (axis.get('xyz', '1 0 0') if axis is not None else '1 0 0').split()]
+            norm = math.sqrt(sum(v*v for v in vector))
+            if not norm or not math.isfinite(position):
+                return {'state':'error', 'error':'invalid_prismatic_display_transform'}
+            vector = [v/norm for v in vector]
+            cr, sr, cp, sp, cy, sy = math.cos(r), math.sin(r), math.cos(p), math.sin(p), math.cos(y), math.sin(y)
+            rotation = ((cy*cp, cy*sp*sr-sy*cr, cy*sp*cr+sy*sr),
+                        (sy*cp, sy*sp*sr+cy*cr, sy*sp*cr-cy*sr), (-sp, cp*sr, cp*cr))
+            offset = [sum(row[i]*vector[i] for i in range(3))*position for row in rotation]
+            origin.set('xyz', ' '.join(str(a+b) for a,b in zip(xyz,offset)))
+            joint.set('type', 'fixed')
+        rendered = ET.tostring(root, encoding='unicode') if snapshots or reference else self.urdf
+        return {'urdf':rendered, 'model_sha256':hashlib.sha256(rendered.encode()).hexdigest(),
+                'source_model_sha256':self.sha256, 'source':self.path,
+                'prismatic_display':'fixed_snapshot; reload model after lift movement',
+                'prismatic_positions_m':snapshots, 'prismatic_reference_only':reference,
+                'snapshot_timestamp_ms':self.render_stamp_ms}
+
 
 
 class LocoStatePlugin(_JsonSensorPlugin):
@@ -73,6 +116,9 @@ class LocoStatePlugin(_JsonSensorPlugin):
         self._display_topic = f"/{namespace}/loco/state"
         self._display_publisher = None
         self._source_stamp = object()
+        self._chassis_at=0
+        self._chassis_status={}
+        self._chassis_error=None
 
     def _topics(self):
         return [{"topic": self._display_topic, "format": "data/json",
@@ -122,6 +168,12 @@ class LocoStatePlugin(_JsonSensorPlugin):
             if x*x+y*y+z*z+w*w > 0:
                 yaw = math.atan2(2*(w*z+x*y), 1-2*(y*y+z*z))
         pose_timing = source_timing(localization) if localized else timing
+        if time.monotonic()-self._chassis_at >= .5:
+            try:
+                self._chassis_status=self._worker.call('chassis.status');self._chassis_error=None
+            except Exception as exc:
+                self._chassis_status={};self._chassis_error=type(exc).__name__
+            self._chassis_at=time.monotonic()
         self._display = {"timestamp_ms": pose_timing['stamp_ns'] // 1_000_000,
                          "timing": pose_timing, "odom_timing": timing, "frame_id": frame,
                          "pose_source": "slam" if localized else "odometry",
@@ -129,12 +181,14 @@ class LocoStatePlugin(_JsonSensorPlugin):
                          "position": position, "orientation": orientation,
                          "yaw_rad": yaw, "velocity_body_mps": {"x": values[0], "y": values[1]},
                          "yaw_rate_rad_s": values[5]}
+        self._display.update(chassis_available=bool(self._chassis_status),chassis_error=self._chassis_error,
+                             **{'chassis_'+k:v for k,v in self._chassis_status.items()})
         return sample
 
     def _make_message(self, payload):
         message = super()._make_message(payload)
         if self._display_publisher is not None:
-            self._display_publisher.publish(super()._make_message(self._display))
+            self._display_publisher.publish(super()._make_message(display_fields(self._display)))
         return message
 
     def _state(self):
@@ -148,18 +202,6 @@ class LocoStatePlugin(_JsonSensorPlugin):
         out['source_timing'] = ((self._last.get('vendor') or {}).get('timing') or {})
         out["odom_interface"]["topic"] = self._topic
         return out
-
-
-class ChassisStatePlugin(_JsonSensorPlugin):
-    PREFIX = "chassis_state"
-    DESCRIPTION = "Cruzr Y1 底盘模式、moving、estop、fault 原始反馈。"
-
-    def __init__(self, config, namespace, worker, ros2):
-        super().__init__(config, namespace, worker, ros2)
-        self._topic = f"/{namespace}/state/chassis"
-
-    def _read(self):
-        return self._worker.call("chassis.status")
 
 
 class MotionGate:
@@ -191,7 +233,10 @@ class BaseDrivePlugin(BaseDriveAdapter):
     def get_tool(self):
         out = super().get_tool()
         schema = out["inputSchema"]
-        schema["properties"].update(vyaw={"type": "number"}, duration={"type": "number", "exclusiveMinimum": 0, "maximum": 60})
+        schema["properties"].update(
+            vyaw={**schema['properties']['wz']},
+            duration={"type":"number","exclusiveMinimum":0,"maximum":60,
+                      "description":"持续时间，秒；范围 0 < duration <= 60。"})
         schema["properties"]["action"]["enum"] += ["move", "stop_move"]
         schema["x-action-params"].update(
             move={"params": ["vx", "vy", "vyaw", "duration", "confirm_motion"],
@@ -306,9 +351,13 @@ class BuiltinSkillPlugin:
                    "list": ([], "查询真实技能目录和指令 schema。"),
                    "cancel": ([], "请求停止本卡创建的工作流，等待终态。"),
                    "action_status": ([], "读取本卡工作流状态，恢复通信后确认终态。")}
-        props = {"confirm_motion": {"type": "boolean"}, "x": {"type": "number"},
-                 "y": {"type": "number"}, "yaw": {"type": "number", "description": "弧度"},
-                 "map_uuid": {"type": "string"}, "speed": {"type": "number"}}
+        props = dict(x={'type':'number','description':'地图 X 坐标，米；有限实数，须在当前地图范围内。'},
+                     y={'type':'number','description':'地图 Y 坐标，米；有限实数，须在当前地图范围内。'},
+                     yaw={'type':'number','description':'朝向，弧度；有限实数，常用范围 [-π, π]。'},
+                     map_uuid={'type':'string','description':'list_maps 返回的已有地图 UUID。'},
+                     speed={'type':'number','exclusiveMinimum':0,'maximum':float(self.config.get('max_speed_mps',.1)),
+                            'description':f"线速度，m/s；范围 (0, {self.config.get('max_speed_mps',.1)}]。"},
+                     confirm_motion={'type':'boolean','description':'true/false；执行必须为 true，确认运动区域安全并准备急停。'})
         params = ["x", "y", "yaw", "map_uuid", "speed", "confirm_motion"] if self.skill == "Navigation" else ["confirm_motion"]
         actions[action] = (params, actions[action][1])
         schema = action_schema(actions, props)
@@ -437,8 +486,8 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
                    'cancel': ([], '取消本卡创建的工作流，等待实际终态。'),
                    'action_status': ([], '查询当前动作反馈。'),
                    'list': ([], '读取 Motion 技能 schema。'), 'info': ([], '读取本卡当前动作。')}
-        schema = action_schema(actions, {'vendor_action_id': {'type': 'string', 'minLength': 1},
-                              'vendor_args': {'type': 'object'}, 'confirm_motion': {'type': 'boolean'}})
+        schema = action_schema(actions, {'vendor_action_id': {'type':'string','minLength':1,'maxLength':256,'description':'原厂 Motion 目录中的 actionId，1–256 字符；先用 list 查询，不接受自定义动作名。'},
+                              'vendor_args': {'type':'object','description':'JSON 对象；仅填写 list 返回的该动作 schema 允许的字段与取值，无参数时填 {}。'}, 'confirm_motion': {'type':'boolean','description':'true/false；执行必须为 true，确认人员远离运动区域并准备急停。'}})
         schema.update({'x-resource': ['base', 'torso', 'arm_l', 'arm_r'], 'x-is-dangerous': True,
                        'x-completion': {'actions': ['execute'], 'timeout': 310}})
         return tool('arm', 'actuator', 'Y1 原厂 Motion 工作流；任意关节位置 API 尚不能等同原厂动作规划接口。', schema)

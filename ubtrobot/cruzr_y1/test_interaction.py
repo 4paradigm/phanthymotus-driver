@@ -89,3 +89,34 @@ class InteractionTests(unittest.TestCase):
             before=token.read_bytes()
             subprocess.run(['bash',str(root/'driver/deploy/install_android.sh')],env=env,check=True,capture_output=True)
             self.assertEqual(before,token.read_bytes())
+
+    def test_speaker_route_acquisition_and_ownership_aware_restore(self):
+        playback=worker.PcmPlayback()
+        with patch.object(worker,'adb') as adb, patch.object(playback,'_route',side_effect=['OFF','SPK','SPK']):
+            playback._acquire_route()
+            self.assertTrue(playback.restore_route)
+            playback._restore_route()
+            self.assertEqual([('shell','tinymix "Playback Path" "SPK"'),
+                              ('shell','tinymix "Playback Path" "OFF"')], [c.args for c in adb.call_args_list])
+        with patch.object(worker,'adb') as adb, patch.object(playback,'_route',side_effect=['SPK','SPK']):
+            playback._acquire_route();playback._restore_route();adb.assert_not_called()
+        playback.restore_route=True
+        with patch.object(worker,'adb') as adb,patch.object(playback,'_route',return_value='HP'):
+            playback._restore_route();adb.assert_not_called()
+            with self.assertRaises(RuntimeError):playback._acquire_route()
+
+    def test_speaker_failed_start_restores_route(self):
+        playback=worker.PcmPlayback()
+        with patch.object(playback,'_remote_stop'),patch.object(playback,'_acquire_route'), \
+             patch.object(playback,'_restore_route') as restore, \
+             patch.object(worker.subprocess,'Popen',side_effect=OSError('unavailable')):
+            with self.assertRaises(OSError):playback.call('start',{'session':'a'*32})
+            restore.assert_called_once()
+
+    def test_speaker_info_reports_host_failure_instead_of_transport_success(self):
+        from interaction import SpeakerPlugin
+        card=SpeakerPlugin('test',None);card.session='current';card.frames=15
+        with patch('interaction.android_call',return_value={'alive':False,'error':None}):
+            out=card.dispatch('info',{})
+        self.assertEqual('error',out['state'])
+        self.assertIn('not_running',out['error'])

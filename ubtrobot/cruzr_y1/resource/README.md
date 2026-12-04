@@ -21,5 +21,11 @@ textured robot model. No robot recording or credentials are included.
 Normalized resource SHA256: `355e27377063c44002d352c11bd558aa0bbf013de785c453be173e39cc854417`.
 
 Like the Panther driver, skeleton samples carry stable URDF joint indices and
-a model hash. Prismatic positions remain metres. The existing frontend may
-not animate prismatic joints; the driver does not turn metres into angles.
+a source-model hash. Prismatic positions remain metres. The current frontend
+skips prismatic bones. The model tool therefore returns a display-only fixed
+transform at the latest measured lift position, with separate source/display
+hashes, snapshot time and positions. Before the first sample it uses the source
+reference pose and marks that joint as reference-only. The file here remains
+authoritative and unchanged. Reload the joint diagram after lift movement;
+this workaround supplies a visible trunk, not live prismatic animation, and
+never turns metres into angles.

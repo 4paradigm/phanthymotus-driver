@@ -67,7 +67,7 @@ class Subscription:
                     self.ws = ws
                 for index, (topic, kind) in enumerate(self.topics):
                     ws.send(json.dumps({'op': 'subscribe', 'id': str(index), 'topic': topic,
-                                        'type': kind, 'queue_length': 1, 'throttle_rate': 150}))
+                                        'type': kind, 'queue_length': 1, 'throttle_rate': 80}))
                 while not self.stop_event.is_set():
                     try:
                         raw = ws.recv()

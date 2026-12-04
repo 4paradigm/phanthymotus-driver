@@ -64,7 +64,7 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(30, card._hz)
         sample = card._read()
         self.assertEqual(100_000, sample['timestamp_ms'])
-        self.assertFalse(sample['computation']['available'])
+        self.assertFalse(sample['camera_imu_computation_available'])
         self.assertIsNone(card._read())
 
     def test_camera_keeps_numeric_capture_time_and_skips_cached_frame(self):

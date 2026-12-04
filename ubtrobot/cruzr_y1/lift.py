@@ -20,7 +20,9 @@ class LiftPlugin:
                                 'cancel': ([], '读取当前实测位置并请求保持；反馈失败时不伪报停止。'),
                                 'info': ([], '读取当前升降位置与限位。'),
                                 'action_status': ([], '读取最近的动作反馈。')},
-                               {'target_height': {'type': 'number'}, 'confirm_motion': {'type': 'boolean'}})
+                               {'target_height': {'type':'number', **({'minimum':self.low,'maximum':self.high} if self.low is not None and self.high is not None else {}),
+                                  'description':f'升降关节绝对位置，米；范围 [{self.low}, {self.high}]，以原厂关节零点为基准；未配置限位时禁止执行。'},
+                                'confirm_motion': {'type':'boolean','description':'true/false；执行必须为 true，确认升降区域安全并准备急停。'}})
         schema.update({'x-resource': 'torso', 'x-is-dangerous': True,
                        'x-completion': {'actions': ['move'], 'timeout': 60}})
         return tool('lift', 'actuator', 'Y1 实测升降关节位置控制；绝对关节零点，不是任意地面高度。', schema)

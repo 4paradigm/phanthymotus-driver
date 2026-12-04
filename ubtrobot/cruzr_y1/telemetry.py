@@ -47,3 +47,19 @@ def camera_timing(frame):
 def set_message_stamp(header, timing):
     stamp = int(timing['stamp_ns'])
     header.stamp.sec, header.stamp.nanosec = divmod(stamp, 1_000_000_000)
+
+
+def display_fields(value, prefix=''):
+    """Flat preview fields; keep all-zero covariance arrays as compact placeholders."""
+    out = {}
+    if isinstance(value, dict):
+        for key,item in value.items():
+            name = prefix+'_'+str(key) if prefix else str(key)
+            out.update(display_fields(item,name))
+    elif isinstance(value, (list,tuple)):
+        if value and all(type(v) in (int,float) and v == 0 for v in value):
+            out[prefix] = list(value)
+        else:
+            for i,item in enumerate(value):out.update(display_fields(item,prefix+'_'+str(i)))
+    else:out[prefix] = value
+    return out

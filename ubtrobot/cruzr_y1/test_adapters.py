@@ -413,8 +413,10 @@ class JointsDualOutputTests(unittest.TestCase):
             skeleton = json.loads(card._skeleton_publisher.publish.call_args.args[0].data)
         self.assertEqual(['data/json','sensor/skeleton'], [p['format'] for p in card.get_tool()['topic_out']])
         self.assertEqual(raw['timestamp_ms'], skeleton['timestamp_ms'])
-        self.assertEqual([.4,.38], raw['position'])
-        self.assertEqual([.2,None], raw['velocity'])
+        self.assertEqual(.4, raw['L_elbow_roll_joint_position'])
+        self.assertEqual(.38, raw['prismatic_joint_position'])
+        self.assertEqual(.2, raw['L_elbow_roll_joint_velocity'])
+        self.assertIsNone(raw['prismatic_joint_velocity'])
         self.assertEqual(.38, skeleton['joints'][1]['q'])
         model.joint_names = {'wrong_model'}
         card._skeleton_publisher.reset_mock()
@@ -424,4 +426,5 @@ class JointsDualOutputTests(unittest.TestCase):
         with patch.dict(sys.modules, {'std_msgs.msg': Obj(String=lambda: Obj(data=''))}):
             raw = json.loads(card._make_message(payload).data)
         card._skeleton_publisher.publish.assert_not_called()
-        self.assertEqual([.4,.38], raw['position'])
+        self.assertEqual(.4, raw['L_elbow_roll_joint_position'])
+        self.assertEqual(.38, raw['prismatic_joint_position'])

@@ -177,3 +177,16 @@ Jetson音频桥安装时生成32字节随机secret（64位hex）并保留于主�
 实机未授权POST返回401；经driver客户端授权speaker.status成功，mic采集10帧并stop idle。systemd服务active，主机用户token和driver token权限均600；令牌由安装器生成，升级保持稳定并重启服务。114项driver测试、compileall、DDS检查通过。未执行底盘运动，未改framework或前端。
 
 本轮备份：`/home/nvidia/cruzr-y1-backups/20261204-131138-review-auth/`。新增认证是主机服务的访问边界，不增加运行镜像依赖；保留Dockerfile内DDS XML作直接容器启动默认值，正常Compose仍使用规范host只读挂载。
+
+
+## 2026-12-04 关节、相机、底盘状态与音频复测
+
+仅修改 driver；无框架/前端改动、无底盘/升降/手臂运动。备份：`/home/nvidia/cruzr-y1-backups/20261204-sensors-audio/`。
+
+- 原始 URDF 连接完整；当前 skeleton renderer 仅为 revolute/fixed 绘制骨段，prismatic 被跳过。model 返回显示专用固定快照补齐躯干；实测 prismatic_joint=0.379999m。原始文件和控制语义不改，未采样时标记 reference-only；升降后需重载模型，不承诺实时平移。
+- 移除 chassis_state 卡，2Hz 查询状态合并 loco_state 展示口。实机 moving=false、fault=false、estop=false、模式 AUTONOMOUS。IMU/关节/位姿展示无嵌套 dict；Navi odom 保留 motus.odom/1。DDS 6秒订阅约 IMU170、joints59、loco60、odom60条，含发现时间。
+- 相机独立采集和编码线程，单槽最新帧、源去重、stop等待两线程、best-effort/depth1；默认10Hz，rosbridge queue1/throttle80ms。RGB+depth同开10秒99/98帧，最近年龄35/2ms；不是浏览器端到端延迟。未增加镜像依赖。
+- speaker 原先 Playback Path=OFF，新增按需SPK及归属感知恢复（保留继承SPK，不覆盖其他路由）。标准 PCM topic 15帧经完整链路、无传输错误，但操作员反馈短音未听见，不能算声学验证成功。单独5秒流式探针读到SPK、ALSA RUNNING、硬件指针推进；操作员随后离开现场，按其要求暂停声音测试，5秒听感待重新验证。最早直接有限WAV两声提示音操作员确认听见。info增加host进程/通路状态，不凭发送帧数冒充硬件正常。
+- mic 在操作员确认说话的20秒测试中，Main Mic/Hands Free Mic 左声道去直流RMS约16.6–16.7、右约2.5，只有底噪；48kHz对照播放提示音仍无明显响应。Android mic mute=false，只有rk809录音设备，无USB麦克风；导航/运控板无ALSA录音设备，运控Pulse只有null.monitor。原厂语音尚未测试，实际麦克风接线/可用通路待确认。保留原始PCM，不放大底噪伪造波形；info增加DC/AC RMS和near_silence诊断。临时诊断录音已删除、路由均恢复OFF。
+
+本机122项离线回归、compileall、DDS服务检查通过。容器中整仓关联测试不适用于/work平铺目录（缺少其他驱动/build.sh），另有运行时环境覆盖测试配置的失败；使用部署环境下组件测试单独复核（51项通过），不将其隐藏为全部测试通过。未构建新镜像；Jetson当前为源文件热更新，容器重建会回到旧镜像，需发布新构建后升级。
