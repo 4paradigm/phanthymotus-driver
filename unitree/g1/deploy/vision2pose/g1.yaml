@@ -1,0 +1,11 @@
+name: G1 Vision Teaching
+ros_namespace: g1_teaching_test
+mcp_port: 15781
+plugins:
+  camera: {enabled: true}
+  state: {enabled: true}
+  pose_3d: {enabled: true}
+  vision2pose: {enabled: true}
+  pose2control: {enabled: true}
+  smart_motion: {enabled: false}
+safety_harness: {enabled: false}
