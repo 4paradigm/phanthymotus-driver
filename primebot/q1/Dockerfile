@@ -12,15 +12,15 @@ RUN curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 "$Q1_SDK_URL" -o /t
     mv /tmp/q1-sdk/q1-sdk-v1.1.8.0/aimdk_msgs src/ && rm -rf /tmp/q1-sdk /tmp/q1-sdk.zip
 RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select aimdk_msgs --event-handlers console_direct+ --cmake-args -DBUILD_TESTING=OFF && rm -rf build log
 ARG UBUNTU_MIRROR=https://mirrors.cloud.tencent.com/ubuntu-ports
-RUN if ! command -v ip >/dev/null; then \
+RUN if ! command -v ip >/dev/null || ! command -v arping >/dev/null || ! command -v setpriv >/dev/null || ! dpkg -s iputils-arping >/dev/null 2>&1; then \
       sed -i "s|http://mirrors.tencentyun.com/ubuntu-ports|${UBUNTU_MIRROR}|g" /etc/apt/sources.list && \
-      apt-get update && apt-get install -y --no-install-recommends iproute2 && rm -rf /var/lib/apt/lists/*; \
+      apt-get update && apt-get install -y --no-install-recommends iproute2 iputils-arping util-linux && rm -rf /var/lib/apt/lists/*; \
     fi
 WORKDIR /work
-COPY deploy/service.yml /deploy/service.yml
+COPY deploy/service.yml deploy/entrypoint.sh /deploy/
 COPY common/ common/
-COPY main.py battery.py robot.py sdk_network.py config.yaml primebot/q1/
+COPY main.py battery.py robot.py sdk_network.py ethernet_setup.py config.yaml primebot/q1/
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 EXPOSE 15748
 ENTRYPOINT []
-CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && exec /usr/bin/python3 /work/primebot/q1/main.py"]
+CMD ["/bin/bash", "/deploy/entrypoint.sh"]

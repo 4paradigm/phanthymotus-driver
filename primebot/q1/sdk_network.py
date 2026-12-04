@@ -12,7 +12,16 @@ from pathlib import Path
 FASTRTPS_NS = "http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles"
 
 
-def wired_address(robot_ip):
+def is_wired_port(interface):
+    netdev = Path("/sys/class/net") / interface
+    return ((netdev / "device").exists()
+            and not (netdev / "wireless").exists() and not (netdev / "phy80211").exists()
+            and not (netdev / "master").exists() and not any(netdev.glob("upper_*"))
+            and (netdev / "type").read_text().strip() == "1"
+            and (netdev / "carrier").read_text().strip() == "1")
+
+
+def wired_endpoint(robot_ip):
     peer = str(IPv4Address(robot_ip))
     result = subprocess.check_output(
         ["ip", "-j", "-4", "route", "get", peer], text=True, timeout=5
@@ -23,16 +32,17 @@ def wired_address(robot_ip):
     if route.get("type") == "local" and interface == "lo":
         return None
 
-    netdev = Path("/sys/class/net") / interface
     if (route.get("type", "unicast") != "unicast" or "gateway" in route
-            or not (netdev / "device").exists()
-            or (netdev / "wireless").exists() or (netdev / "phy80211").exists()
-            or (netdev / "type").read_text().strip() != "1"
-            or (netdev / "carrier").read_text().strip() != "1"):
+            or not is_wired_port(interface)):
         raise RuntimeError(f"No direct Ethernet route to Q1 {peer} (selected {interface})")
     local_address = str(IPv4Address(route["prefsrc"]))
     print(f"[q1] SDK peer {peer} via {interface} ({local_address})", flush=True)
-    return local_address
+    return interface, local_address
+
+
+def wired_address(robot_ip):
+    endpoint = wired_endpoint(robot_ip)
+    return endpoint[1] if endpoint is not None else None
 
 
 def write_wired_profile(default_profile, local_address, output):

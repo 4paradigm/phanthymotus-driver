@@ -3,6 +3,11 @@ primebot-q1:
   container_name: embodied-primebot-q1
   network_mode: host
   ipc: host
+  # Startup probes the direct robot link, adds a local IPv4 if needed, then drops these capabilities.
+  cap_drop: [ALL]
+  cap_add: [NET_ADMIN, NET_RAW, SETPCAP]
+  security_opt:
+    - no-new-privileges:true
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
   environment:

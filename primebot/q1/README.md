@@ -29,24 +29,25 @@ standard MCP endpoint at `http://localhost:15748/mcp`.
 
 ### External Jetson Orin
 
-Connect the Orin's Ethernet port directly to one Q1 in basic developer mode. The Q1's
-factory motion-controller address is `10.1.1.100/24`. Give the Orin an unused address on that
-subnet. For example, on an Orin using NetworkManager, run this once when preparing the host
-(replace `eno1` with its wired interface):
+With Core running on the Orin, connect an enabled physical Ethernet port directly to one Q1 in basic
+developer mode and run the review bot's **Try it** command on the Orin. The factory
+controller address is `10.1.1.100/24`. For a different controller address, set
+`Q1_ROBOT_IP` in the Compose environment.
 
-```bash
-sudo nmcli connection add type ethernet ifname eno1 con-name primebot-q1-ethernet \
-  ipv4.method manual ipv4.addresses 10.1.1.99/24 ipv4.never-default yes \
-  ipv4.dad-timeout 1800 ipv6.method disabled connection.autoconnect-priority 10
-sudo nmcli connection up primebot-q1-ethernet
-```
+Startup reuses an existing direct wired connection. On an unconfigured port it looks for
+an ARP response from the controller address and checks that the proposed Orin address is
+unused. It tries host addresses .99 through .92 on the controller's /24. The direct cable
+to a single robot matters: ARP identifies the IPv4 address on
+that link. On success, startup adds a temporary address to the Ethernet port and a route
+for the controller alone. Wi-Fi addresses, default gateways, DNS and NetworkManager
+profiles stay as configured. The running Driver drops the network configuration
+capabilities and binds the SDK to the selected wired IPv4.
 
-Keep Core running on the Orin. With the factory address, the standard service fragment works
-as supplied. For a different controller address, set `Q1_ROBOT_IP` in the Compose environment.
-The reader uses the local IPv4 of the direct Ethernet route for DDS discovery and data. It
-waits for the link if only Wi-Fi or a gateway route is available. The single-Q1 wired segment
-determines which robot publishes to the driver. When running on the Q1 itself, the controller
-address is local and the reader uses the SDK's original profile.
+If the cable is missing, the target link is ambiguous or a network conflict prevents safe
+configuration, startup waits. The host kernel owns the temporary address and route. After
+a host reboot, container startup configures the link again. If host network management
+removes the address while the Driver is running, restart the container to repeat setup.
+Deployments on the Q1 itself continue to use the vendor's original Fast DDS profile.
 
 Use the same ARM64 image on another compatible Orin. ROS 2, the compiled SDK messages and the
 vendor profile are in the image. The host needs Docker, the standard Motus Core installation
