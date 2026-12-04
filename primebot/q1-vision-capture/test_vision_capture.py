@@ -1,5 +1,6 @@
 """ROS-free checks for Q1 vision-capture behavior."""
 
+from io import BytesIO
 import json
 import os
 import ssl
@@ -10,6 +11,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import MagicMock, patch
 
+from media_preview import jpeg_frames
 import vision_capture as vision
 
 
@@ -87,6 +89,47 @@ class VisionCaptureTests(unittest.TestCase):
 
         self.assertEqual(path.read_bytes(), mp4)
         self.assertEqual(list(self.card.output_dir.iterdir()), [path])
+
+    def test_preview_and_duration_use_the_completed_media(self):
+        preview = MagicMock()
+        preview.topics = [{"topic": "/q1/photo", "format": "image/jpeg"}]
+        preview.play.return_value = {"state": "playing"}
+        self.card.preview = preview
+        self.assertEqual(self.card.get_tool()["topic_out"], preview.topics)
+        self.assertEqual(self.card.dispatch("info", {})["topic_out"], preview.topics)
+
+        def capture(_url, path):
+            path.write_bytes(b"photo")
+
+        with patch.object(vision, "capture_image", side_effect=capture):
+            photo = self.card.dispatch("capture_image", {})
+        preview.publish_photo.assert_called_once_with(Path(photo["path"]))
+
+        def start(_url, path, _duration):
+            path.write_bytes(b"video")
+            return MagicMock()
+
+        with patch.object(vision, "start_video_process", side_effect=start), patch.object(
+            vision, "stop_video_process"
+        ), patch.object(vision.subprocess, "run", return_value=MagicMock(stdout="5.019\n")):
+            self.card.dispatch("start_recording", {})
+            preview.play.assert_not_called()
+            video = self.card.dispatch("stop_recording", {})
+        self.assertEqual(video["actual_duration_seconds"], 5.019)
+        preview.play.assert_called_once_with(Path(video["path"]))
+        self.assertEqual(self.card.dispatch("replay_last_video", {})["state"], "playing")
+        preview.play.assert_called_with()
+
+    def test_multipart_preview_reads_complete_frames_only(self):
+        first = b"first\r\n--not-a-boundary"
+        second = b"second"
+
+        def part(frame):
+            return (b"--ffmpeg\r\nContent-type: image/jpeg\r\nContent-length: "
+                    + str(len(frame)).encode() + b"\r\n\r\n" + frame + b"\r\n")
+
+        truncated = b"--ffmpeg\r\nContent-length: 9\r\n\r\nshort"
+        self.assertEqual(list(jpeg_frames(BytesIO(part(first) + part(second) + truncated))), [first, second])
 
     def test_invalid_inputs_do_not_launch_ffmpeg(self):
         with patch.object(vision, "start_video_process") as start:
