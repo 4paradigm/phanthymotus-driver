@@ -166,3 +166,14 @@ base_servo使用共享ControlSink的motus.control/1检查链和独立线程的�
 本轮备份`/home/nvidia/cruzr-y1-backups/20261204-022135-base-spatial/`。未写入原厂地图、未建图、未发导航/重定位/底盘运动命令；实际地图闭环需在有地图和操作员在场时验收。framework仓库未修改。
 
 最终回归110项通过；无效位姿过滤后，controlled_spatial start/list_maps/get_pose/get_localization_quality/stop实机只读复测正常，get_pose明确available=false。最终base_servo空跑再次accepted20/rejected0，暂停恢复及停止正常，所有被检查传感器保持idle。新增原厂Navigator忙态检查和按本驱动实际速度请求归属的隐式停车，拒绝接管后不制动其他任务。未改framework。
+
+
+## Review修复：YUY2依赖与音频桥鉴权
+
+两项反馈成立。YUY2原先隐式import NumPy，现改Pillow有限范围BT.601 Y/Cb/Cr展开，使用已声明依赖，无新增镜像包。离线子进程主动阻止NumPy导入，覆盖YUY2三种编码名、行padding、黑白像素和无效几何。Jetson真实头部帧在同样禁用NumPy条件下编码成功：640×360 JPEG、72458字节、约32.7ms（单帧值，非性能基准）。
+
+Jetson音频桥安装时生成32字节随机secret（64位hex）并保留于主机用户私有目录，文件0600，通过systemd LoadCredential交给服务；driver凭据复制至已有数据卷`/opt/phanthy-motus/data/cruzr_y1/audio.token`（root/0600）。未读取/打印凭据内容到会话，不进入仓库、compose环境或命令行。请求要求Bearer、JSON-RPC2.0、32位请求ID、具名method/params准确字段；服务拒绝未经授权/畸形请求，客户端核对响应ID。日志不记录headers、body或原始路径。loopback仍保持，凭据隔离其他普通本机用户，不声称隔离同一用户/root。
+
+实机未授权POST返回401；经driver客户端授权speaker.status成功，mic采集10帧并stop idle。systemd服务active，主机用户token和driver token权限均600；令牌由安装器生成，升级保持稳定并重启服务。114项driver测试、compileall、DDS检查通过。未执行底盘运动，未改framework或前端。
+
+本轮备份：`/home/nvidia/cruzr-y1-backups/20261204-131138-review-auth/`。新增认证是主机服务的访问边界，不增加运行镜像依赖；保留Dockerfile内DDS XML作直接容器启动默认值，正常Compose仍使用规范host只读挂载。

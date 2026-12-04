@@ -1,6 +1,6 @@
 # Cruzr Y1 驱动
 
-框架和驱动部署在外挂 Jetson，通过有线网络复用机器人原厂服务，不停止或重建原厂容器。MCP 为 `http://localhost:15751/mcp`，本机 reader RPC 为 `127.0.0.1:18748`，可选交互桥为 `127.0.0.1:18750`。HTTP 桥没有认证，只允许 loopback；不要转发到外网。
+框架和驱动部署在外挂 Jetson，通过有线网络复用机器人原厂服务，不停止或重建原厂容器。MCP 为 `http://localhost:15751/mcp`，本机 reader RPC 为 `127.0.0.1:18748`，可选交互桥为 `127.0.0.1:18750`。reader RPC仅绑定loopback；音频桥额外要求安装时生成的访问令牌。两者均不得转发到外网。
 
 ## 部署
 
@@ -27,7 +27,7 @@ bash ubtrobot/cruzr_y1/deploy/install_android.sh
 systemctl --user status cruzr-y1-android.service
 ```
 
-该脚本安装 Jetson systemd 用户服务，不修改机器人 APK，不在容器中安装 adb。主机需要在退出登录后继续运行时，可由管理员配置 `sudo loginctl enable-linger "$USER"`。bridge 仅开放固定方法，不提供任意 shell。
+该脚本安装 Jetson systemd 用户服务，不修改机器人 APK，不在容器中安装 adb。主机需要在退出登录后继续运行时，可由管理员配置 `sudo loginctl enable-linger "$USER"`。bridge 仅开放固定方法，不提供任意 shell。安装器生成并保留 `~/.local/share/phanthy-cruzr-y1-android/audio.token`（0600），通过 `LoadCredential` 交给 systemd 服务，并以0600复制到 `/opt/phanthy-motus/data/cruzr_y1/audio.token` 供已有数据卷内的driver读取。不在命令行/环境或日志中传令牌；容器使用不同用户时应确保该用户有权读取，不能改成全局可读。可通过 `CRUZR_Y1_AUDIO_TOKEN_FILE` 指定driver的凭据文件路径。升级后重新运行安装器，会重启音频桥。
 
 交互桥仅用于 mic、speaker，不暴露屏幕/亮度卡。speaker 有 3 秒有界输入队列、session/sequence 校验及 2 秒断流租约，拒绝重放；Core/TTS 结束标记不作为声音播放。
 
@@ -152,3 +152,8 @@ config仅存配置，不开启相机；已运行实例修改配置会先停旧�
 原厂SLAM三个服务位于导航板3005，Navigator位于3004，与板端配置一致。此版本实测FindAllMaps为空、活动UUID为空、Mapper IDLE、Navigator STOPPED、Localizer MAP_LOADING；因此只确认只读服务连通，未执行建图/保存/选图、打点写入、重定位和导航实机闭环。原厂MAP_LOADING里曾出现未初始化巨大坐标，已过滤。
 
 升级需删除旧loco/nav/localization节点，替换base_drive/controlled_spatial，并根据需要添加base_servo；刷新工具列表后重新开启智能控制。所有能力仍由卡片start显式启用，框架源码和前端未修改。
+
+
+音频HTTP请求要求Bearer凭据、JSON-RPC 2.0、32位请求ID、明确的method/params白名单；响应必须带回相同ID。缺少或错误凭据返回401，非法结构返回400，均不进入ADB；服务不记录请求头/请求体。令牌授予该Jetson用户和具有数据卷访问权的driver音频控制能力，并不隔离同一用户或root。音频桥缺少有效私密凭据时不启动，mic/speaker报错；其他传感器不受影响。
+
+YUY2转换使用已声明的Pillow：按行去除padding，拆分Y/Cb/Cr、展开色度并转换有限范围BT.601到RGB。无需NumPy，不新增镜像依赖；回归测试主动阻止NumPy导入并检查黑白像素和无效帧几何。

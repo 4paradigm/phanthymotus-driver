@@ -1,6 +1,9 @@
 """Standard AudioChunk PCM-16k speaker via the Jetson host ADB bridge."""
 import base64
 import json
+import os
+import stat
+from pathlib import Path
 import queue
 import re
 import threading
@@ -13,12 +16,22 @@ EOF = b'\x01\x00\xff\xff\x01\x00\xff\xff'
 
 
 def android_call(method, **params):
-    request = Request('http://127.0.0.1:18750/rpc', data=json.dumps({'method': method, 'params': params}).encode(),
-                      headers={'Content-Type': 'application/json'})
+    path = Path(os.environ.get('CRUZR_Y1_AUDIO_TOKEN_FILE', '/opt/phanthy-motus/data/cruzr_y1/audio.token'))
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+        raise RuntimeError('audio_token_requires_mode_0600')
+    token = path.read_text().strip()
+    if not re.fullmatch('[a-f0-9]{64}',token): raise RuntimeError('invalid_audio_token_file')
+    ident = uuid4().hex
+    request = Request('http://127.0.0.1:18750/rpc', data=json.dumps({
+        'jsonrpc':'2.0','id':ident,'method':method,'params':params}).encode(),
+        headers={'Content-Type':'application/json','Authorization':'Bearer '+token})
     with urlopen(request, timeout=12) as response:
         result = json.loads(response.read(2*1024*1024))
-    if 'error' in result:
-        raise RuntimeError(result['error'])
+    if not isinstance(result,dict) or result.get('jsonrpc') != '2.0' or result.get('id') != ident:
+        raise RuntimeError('audio_rpc_response_id_mismatch')
+    if 'error' in result: raise RuntimeError(result['error'])
+    if not isinstance(result.get('result'),dict): raise RuntimeError('invalid_audio_rpc_result')
     return result['result']
 
 

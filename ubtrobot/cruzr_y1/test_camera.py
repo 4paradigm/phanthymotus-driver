@@ -60,3 +60,32 @@ class CameraTests(unittest.TestCase):
         self.assertEqual('error',out['state'])
         self.assertFalse(card.nodes)
         node.stop.assert_called_once();node._node.destroy_node.assert_called_once()
+
+    def test_yuy2_padded_rows_convert_without_numpy(self):
+        import subprocess,sys
+        script = r"""
+import sys
+from io import BytesIO
+from PIL import Image
+from device import CameraPlugin
+class NoNumpy:
+ def find_spec(self,fullname,path=None,target=None):
+  if fullname=='numpy' or fullname.startswith('numpy.'):
+   raise ImportError('NumPy deliberately unavailable')
+sys.meta_path.insert(0,NoNumpy())
+# neutral limited-range black and white; retain row padding handling.
+raw=bytes([16,128,235,128,99,99])*4
+for encoding in ('YUY2','yuv422_yuy2','yuyv'):
+ jpeg=CameraPlugin._jpeg(raw,2,4,6,encoding)
+ image=Image.open(BytesIO(jpeg)).convert('RGB')
+ assert image.size==(2,4)
+ assert max(image.getpixel((0,0)))<15
+ assert min(image.getpixel((1,0)))>240
+for args in ((b'1234',3,1,6),(b'12',2,1,4)):
+ try: CameraPlugin._jpeg(*args,'YUY2')
+ except ValueError: pass
+ else: raise AssertionError('invalid geometry accepted')
+assert 'numpy' not in sys.modules
+"""
+        result=subprocess.run([sys.executable,'-c',script],capture_output=True,text=True)
+        self.assertEqual(0,result.returncode,result.stderr)

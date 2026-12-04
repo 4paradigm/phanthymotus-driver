@@ -73,9 +73,19 @@ class InteractionTests(unittest.TestCase):
                 script.chmod(0o755)
             shutil.copy(PATH.parent/'install_android.sh', root/'driver/deploy/install_android.sh')
             shutil.copy(PATH, root/'driver/deploy/android_worker.py')
-            env = {**os.environ, 'HOME': str(root/'home'), 'PATH': str(root/'bin')+':'+os.environ['PATH']}
+            (root/'credentials').mkdir()
+            env = {**os.environ, 'CRUZR_Y1_AUDIO_TOKEN_FILE':str(root/'credentials/audio.token'), 'HOME': str(root/'home'), 'PATH': str(root/'bin')+':'+os.environ['PATH']}
             result = subprocess.run(['bash', str(root/'driver/deploy/install_android.sh')], env=env, capture_output=True, text=True)
             self.assertEqual(0, result.returncode, result.stderr)
             self.assertTrue((root/'home/.local/share/phanthy-cruzr-y1-android/common/logsafe.py').is_file())
             unit = (root/'home/.config/systemd/user/cruzr-y1-android.service').read_text()
             self.assertIn('ExecStart=/usr/bin/python3 %h/', unit)
+            self.assertIn('LoadCredential=audio-token:',unit)
+            token=root/'home/.local/share/phanthy-cruzr-y1-android/audio.token'
+            self.assertEqual(0o600,token.stat().st_mode & 0o777)
+            self.assertEqual(64,len(token.read_text().strip()))
+            self.assertEqual(token.read_bytes(),(root/'credentials/audio.token').read_bytes())
+            self.assertNotIn(token.read_text().strip(),result.stdout+result.stderr)
+            before=token.read_bytes()
+            subprocess.run(['bash',str(root/'driver/deploy/install_android.sh')],env=env,check=True,capture_output=True)
+            self.assertEqual(before,token.read_bytes())

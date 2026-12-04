@@ -345,25 +345,30 @@ class CameraPlugin:
 
         encoding = encoding.lower()
         if encoding in ("yuv422_yuy2", "yuyv", "yuy2"):
-            import numpy as np
-            packed = np.frombuffer(raw, dtype=np.uint8).reshape(height, step)[:, :width*2]
-            pairs = packed.reshape(height, width//2, 4).astype(np.float32)
-            y = np.empty((height, width), dtype=np.float32)
-            y[:, 0::2], y[:, 1::2] = pairs[:, :, 0], pairs[:, :, 2]
-            u, v = np.repeat(pairs[:, :, 1]-128, 2, axis=1), np.repeat(pairs[:, :, 3]-128, 2, axis=1)
-            y = 1.164 * (y-16)
-            rgb = np.stack((y+1.596*v, y-.392*u-.813*v, y+2.017*u), axis=-1)
-            raw = np.clip(rgb, 0, 255).astype(np.uint8).tobytes()
-            step, encoding = width*3, 'rgb8'
-        if encoding == "rgb8":
-            mode, raw_mode = "RGB", "RGB"
-        elif encoding == "bgr8":
-            mode, raw_mode = "RGB", "BGR"
-        elif encoding in ("mono8", "8uc1"):
-            mode, raw_mode = "L", "L"
+            if width <= 0 or width % 2 or height <= 0 or step < width*2 or len(raw) < step*height:
+                raise ValueError('camera_yuy2_geometry_invalid')
+            # YUY2 carries limited-range BT.601 Y/Cb/Cr. Expand channels with
+            # Pillow's C-backed operations; no optional NumPy dependency.
+            packed = b''.join(raw[row*step:row*step+width*2] for row in range(height))
+            luminance = Image.frombytes('L', (width, height), packed[0::2])
+            cb = Image.frombytes('L', (width//2, height), packed[1::4])
+            cr = Image.frombytes('L', (width//2, height), packed[3::4])
+            y_lut = [min(255, max(0, round((v-16)*255/219))) for v in range(256)]
+            c_lut = [min(255, max(0, round((v-128)*255/224+128))) for v in range(256)]
+            size = (width, height)
+            image = Image.merge('YCbCr', (luminance.point(y_lut),
+                cb.resize(size, Image.Resampling.NEAREST).point(c_lut),
+                cr.resize(size, Image.Resampling.NEAREST).point(c_lut))).convert('RGB')
         else:
-            raise ValueError(f"camera_color_encoding_unsupported:{encoding}")
-        image = Image.frombytes(mode, (width, height), raw, "raw", raw_mode, step, 1)
+            if encoding == "rgb8":
+                mode, raw_mode = "RGB", "RGB"
+            elif encoding == "bgr8":
+                mode, raw_mode = "RGB", "BGR"
+            elif encoding in ("mono8", "8uc1"):
+                mode, raw_mode = "L", "L"
+            else:
+                raise ValueError(f"camera_color_encoding_unsupported:{encoding}")
+            image = Image.frombytes(mode, (width, height), raw, "raw", raw_mode, step, 1)
         output = BytesIO()
         image.save(output, format="JPEG", quality=85, optimize=False)
         return output.getvalue()

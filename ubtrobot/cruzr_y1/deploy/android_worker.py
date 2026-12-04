@@ -5,6 +5,9 @@ Run as the Jetson user whose ADB key the operator approved on the robot tablet.
 Never stores SSH keys in the driver container. No playback/recording on startup.
 """
 import base64
+import hmac
+import stat
+from pathlib import Path
 import json
 import os
 import re
@@ -311,37 +314,92 @@ def dispatch(method, args):
     raise ValueError('unsupported_android_method')
 
 
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, fmt, *args):
-        safe = (fmt % args).encode('unicode_escape').decode()[:200]
-        if getattr(self, '_failed', False):
-            print('[android-http] '+safe, flush=True)
+def read_token(path):
+    path = Path(path)
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+        raise RuntimeError('audio_token_requires_private_regular_file')
+    token = path.read_text().strip()
+    if not re.fullmatch('[a-f0-9]{64}', token):
+        raise RuntimeError('invalid_audio_token_file')
+    return token
 
-    def do_POST(self):
-        try:
-            length = int(self.headers.get('Content-Length', '0'))
-            if self.path != '/rpc' or not 0 < length <= 3*1024*1024:
-                raise ValueError('invalid_android_request')
-            request = json.loads(self.rfile.read(length))
-            result = dispatch(request['method'], request.get('params') or {})
-            response = {'result': result}
-        except Exception as exc:
-            self._failed = True
-            response = {'error': type(exc).__name__+': '+str(exc)[:200]}
+
+def validate_request(request):
+    if not isinstance(request, dict) or set(request) != {'jsonrpc','id','method','params'} or request['jsonrpc'] != '2.0':
+        raise ValueError('invalid_audio_rpc_envelope')
+    ident, method, args = request['id'], request['method'], request['params']
+    if not isinstance(ident, str) or not re.fullmatch('[a-f0-9]{32}', ident):
+        raise ValueError('invalid_audio_request_id')
+    if not isinstance(method, str) or not isinstance(args, dict):
+        raise ValueError('invalid_audio_method_or_params')
+    shapes = {**{k:{'session'} for k in ('speaker.start','speaker.stop','mic.start','mic.stop','mic.pull')},
+              'speaker.push':{'session','sequence','pcm_b64'}, 'speaker.status':set()}
+    if method not in shapes or set(args) != shapes[method]:
+        raise ValueError('invalid_audio_method_or_arguments')
+    if 'session' in args and (not isinstance(args['session'],str) or not re.fullmatch('[a-f0-9]{32}',args['session'])):
+        raise ValueError('invalid_audio_session')
+    if method == 'speaker.push':
+        if type(args['sequence']) is not int or args['sequence'] < 0 or not isinstance(args['pcm_b64'],str) or len(args['pcm_b64']) > 4268:
+            raise ValueError('invalid_audio_chunk')
+    return ident, method, args
+
+
+class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(5)
+
+    def log_message(self, fmt, *args):
+        # Never echo headers, credentials, request bodies or raw request targets.
+        if getattr(self, '_failed', False):
+            print('[android-http] request_failed', flush=True)
+
+    def _send(self, status, response):
+        self._failed = status >= 400 or 'error' in response
         payload = json.dumps(response).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
 
+    def do_POST(self):
+        expected = 'Bearer ' + self.server.auth_token
+        supplied = self.headers.get('Authorization','')
+        if not hmac.compare_digest(supplied.encode(), expected.encode()):
+            self.close_connection = True
+            self._send(401, {'error':'unauthorized'})
+            return
+        ident = None
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            if self.path != '/rpc' or self.headers.get('Transfer-Encoding') or not 0 < length <= 8192:
+                raise ValueError('invalid_audio_request')
+            request = json.loads(self.rfile.read(length))
+            ident, method, args = validate_request(request)
+        except (ValueError, TypeError):
+            self.close_connection = True
+            self._send(400, {'jsonrpc':'2.0','id':None,'error':'invalid_request'})
+            return
+        try:
+            response = {'jsonrpc':'2.0','id':ident,'result':dispatch(method,args)}
+        except Exception as exc:
+            # Named errors only: subprocess exceptions can contain arguments.
+            response = {'jsonrpc':'2.0','id':ident,'error':type(exc).__name__+': '+str(exc)[:200]}
+        self._send(200, response)
+
 
 if __name__ == '__main__':
     from common import logsafe
     logsafe.install()
+    credential_dir = os.environ.get('CREDENTIALS_DIRECTORY')
+    token_path = Path(credential_dir)/'audio-token' if credential_dir else Path(os.environ.get('CRUZR_Y1_AUDIO_TOKEN_FILE', str(Path.home()/'.local/share/phanthy-cruzr-y1-android/audio.token')))
+    token = read_token(token_path)
     # Establish only the operator-authorized ADB connection; never re-enable ADB.
     subprocess.run([ADB, 'connect', SERIAL], check=True, timeout=10)
     server = ThreadingHTTPServer(('127.0.0.1', 18750), Handler)
+    server.auth_token = token
     server.daemon_threads = True
     import signal
     def terminate(signum, frame):
