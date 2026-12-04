@@ -60,8 +60,8 @@ Read-only for motion: it drives the face display through the vendor `PlayEmotion
 
 - `info` queries service readiness and lists the 33 SDK emotions without changing the screen.
 - `play` plays one selected emotion once (priority 0); `reset` plays "平静" (calm) once, not a hardware reset.
-- `play`/`reset` are asynchronous: the call returns `status=executing` with an `action_id`, and the terminal result is posted to `${AGENT_CORE_URL}/api/acp/complete` (`x-completion`, 20 s). `accepted` means the service accepted the request (`code=0`, `status=1`); it does not claim the animation finished.
-- Canvas lifecycle `start`/`stop` never plays or clears the screen; `start` reports `ready`.
+- Calls are synchronous. The reply reports request admission (`accepted` requires `code=0`, `status=1`) and deliberately does not claim the animation finished. The vendor exposes no animation-complete event, so the card does **not** declare `x-completion` and does not post an ACP terminal event.
+- Canvas lifecycle `start` reports `ready` and never plays; `stop` never clears the screen.
 
 A long-lived worker holds one DDS participant and one PlayEmotion client, so service discovery happens once in the background. Before this change a fresh participant needed ~9 s to match the service, which exceeded the click budget and always timed out.
 
@@ -71,4 +71,4 @@ Two-stage image: the builder compiles `aimdk_msgs` from the project COS SDK arch
 
 ### Verification
 
-10 local contract tests pass. On a Q1 after warm-up: `info` 0.05 s `ready`, `play 平静` 0.02 s returning `executing`, and Core received the ACP completion callback with HTTP 200. Visual confirmation of the screen animation is still required.
+9 local contract tests pass. On a Q1 after warm-up: `info` 0.05 s `ready` and `play 平静` returns `accepted` (code=0/status=1). Visual confirmation of the screen animation is still required.

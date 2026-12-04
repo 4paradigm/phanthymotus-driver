@@ -4,10 +4,10 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
-from expression import (EMOTIONS, ExpressionCard, completion_payload,
-                        interpret_response, playback_spec)
+from expression import (EMOTIONS, ExpressionCard, interpret_response,
+                        playback_spec)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
@@ -45,8 +45,6 @@ class ExpressionContracts(unittest.TestCase):
         card.child = NS(close=lambda: None)
         card.latest = {}
         card.counter = 0
-        card.pending = None
-        card.thread = None
         return card
 
     def test_lifecycle_does_not_call_robot(self):
@@ -57,40 +55,29 @@ class ExpressionContracts(unittest.TestCase):
             self.assertFalse(card.dispatch(action, {})["request_sent"])
         card._request.assert_not_called()
 
-    def test_declares_async_completion_with_action_ids(self):
+    def test_no_false_async_completion(self):
         card = self.card()
         schema = card.get_tool()["inputSchema"]
-        self.assertEqual(schema["x-completion"],
-                         {"actions": ["play", "reset"], "timeout": 20})
-        with patch("expression.notify_completion") as notify:
-            result = card.dispatch("play", {"emotion": "开心"})
-            self.assertEqual(result["status"], "executing")
-            self.assertTrue(result["action_id"])
-            card.thread.join(2)
-        notify.assert_called_once()
-        body = notify.call_args[0][0]
-        self.assertEqual(body["action_id"], result["action_id"])
-        self.assertEqual(body["tool"], "expression")
-        self.assertEqual(body["status"], "completed")
+        self.assertNotIn("x-completion", schema)
+        # Acceptance is reported synchronously and never claims completion.
+        result = card.dispatch("play", {"emotion": "开心"})
+        self.assertEqual(result["state"], "accepted")
+        self.assertIsNone(result.get("playback_completed"))
+        card._request.assert_called_once_with("play", {"emotion": "开心"})
 
-    def test_completion_payload_maps_failures_to_error(self):
-        for state in ("rejected", "unknown", "error", "busy"):
-            body = completion_payload("abc", {"state": state})
-            self.assertEqual(body["status"], "error")
-            self.assertEqual(body["action_id"], "abc")
-        self.assertEqual(completion_payload("abc", {"state": "accepted"})["status"], "completed")
-
-    def test_info_stays_synchronous(self):
+    def test_play_and_info_use_separate_operations(self):
         card = self.card()
         card.dispatch("info", {})
         card._request.assert_called_once_with("info", {})
+        card._request.reset_mock()
+        card.dispatch("reset", {})
+        card._request.assert_called_once_with("reset", {})
 
-    def test_play_is_busy_while_pending_and_closed_rejects(self):
+    def test_busy_and_closed_do_not_send(self):
         card = self.card()
-        card.pending = "running"
-        self.assertEqual(card.dispatch("play", {"emotion": "开心"})["state"], "busy")
-        self.assertEqual(card.dispatch("info", {})["state"], "busy")
-        card.pending = None
+        card.lock.acquire()
+        self.assertEqual(card.dispatch("reset", {})["state"], "busy")
+        card.lock.release()
         card.stop()
         self.assertEqual(card.dispatch("reset", {})["state"], "error")
         card._request.assert_not_called()
