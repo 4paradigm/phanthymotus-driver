@@ -89,6 +89,8 @@ plugins:
     enabled: true
   head:
     enabled: true
+  head_gesture:
+    enabled: true
   hand:
     enabled: true
     # Verified on Adam: all 12 hand channels move in the effective 0..1000
