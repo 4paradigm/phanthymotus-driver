@@ -7,7 +7,7 @@ interactive session.  It answers every pending request with `<id>.result.json`,
 then lingers a few seconds for late requests (longer while a login window is
 open) and exits — nothing listens on the network.
 
-Job: {"action": "list" | "print" | "login", "page_url", "printer", "name", "host"}
+Job: {"action": "list" | "print" | "login", "page_url", "printer", "name", "host", "status"}
 Result: {"ok": true, ...} or {"ok": false, "code", "error"}
 """
 
@@ -21,7 +21,7 @@ import traceback
 from datetime import date
 from pathlib import Path
 
-from visitor_site import (ADMITTED, LEFT, NOT_ADMITTED, SiteError, Visit, VisitorSite,
+from visitor_site import (ADMITTED, LEFT, NOT_ADMITTED, STATUSES, SiteError, Visit, VisitorSite,
                           close_profile_edge, login_window_open, open_for_login, timings)
 
 
@@ -92,7 +92,14 @@ class Worker:
             open_for_login(PROFILE, page_url)
             return {"ok": True}
         if action == "list":
-            visits = [v for v in self.site(page_url).visits(today) if v.status == NOT_ADMITTED]
+            wanted = str(job.get("status") or NOT_ADMITTED).strip() or NOT_ADMITTED
+            all_visits = self.site(page_url).visits(today)
+            if wanted == "all":
+                visits = list(all_visits)
+            elif wanted in STATUSES:
+                visits = [v for v in all_visits if v.status == wanted]
+            else:
+                raise SiteError("bad_args", f"不支持的访客状态筛选：{wanted}")
             visits.sort(key=lambda v: (v.visit_time, v.name))
             return {"ok": True, "date": today, "visits": [v.public() for v in visits]}
         if action == "print":

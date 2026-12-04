@@ -69,6 +69,8 @@ def test_card_contract():
     schema = definition["inputSchema"]
     assert schema["x-completion"]["actions"] == ["print"]
     assert set(schema["x-action-params"]) >= {"list", "print"}
+    assert schema["x-action-params"]["list"]["params"] == ["status"]
+    assert schema["properties"]["status"]["enum"] == ["未入场", "已入场", "已离场", "all"]
     # Detect is the settings dialog's 检测 button, not a card action: listed, it
     # showed in the action dropdown and was offered to the agent.
     assert "detect" not in schema["properties"]["action"]["enum"]
@@ -266,6 +268,44 @@ def test_list(plugin):
     plugin.reply = lambda job: {"ok": True, "date": "2026-11-24", "visits": [{"name": "张三"}]}
     assert plugin.dispatch("list", {}) == {"status": "listed", "date": "2026-11-24", "count": 1,
                                            "visits": [{"name": "张三"}]}
+    assert "status" not in plugin.calls[0]
+
+
+def test_list_passes_status_filter_and_rejects_invalid_status(plugin):
+    plugin.reply = lambda job: {"ok": True, "date": "2026-11-24", "visits": [{"name": "李四", "status": "已入场"}]}
+    assert plugin.dispatch("list", {"status": "invalid"})["code"] == "bad_args"
+    assert plugin.calls == []
+    res = plugin.dispatch("list", {"status": "已入场"})
+    assert res["status"] == "listed" and plugin.calls[-1]["status"] == "已入场"
+    res_all = plugin.dispatch("list", {"status": "all"})
+    assert res_all["status"] == "listed" and plugin.calls[-1]["status"] == "all"
+
+
+def test_worker_list_filters_by_status():
+    rows = [
+        visitor_site.Visit(visit_id="1", name="甲", visit_time="2026-12-04 10:00", status=visitor_site.NOT_ADMITTED),
+        visitor_site.Visit(visit_id="2", name="乙", visit_time="2026-12-04 09:30", status=visitor_site.ADMITTED),
+        visitor_site.Visit(visit_id="3", name="丙", visit_time="2026-12-04 09:00", status=visitor_site.LEFT),
+    ]
+
+    class FakeSite:
+        list_url = CONFIG["page_url"]
+
+        def visits(self, day):
+            return rows
+
+        def close(self):
+            pass
+
+    w = worker.Worker()
+    w._site = FakeSite()
+    assert [v["name"] for v in w.run({"action": "list", "page_url": CONFIG["page_url"]})["visits"]] == ["甲"]
+    assert [v["name"] for v in w.run({"action": "list", "page_url": CONFIG["page_url"], "status": "已入场"})["visits"]] == ["乙"]
+    assert [v["name"] for v in w.run({"action": "list", "page_url": CONFIG["page_url"], "status": "已离场"})["visits"]] == ["丙"]
+    assert [v["name"] for v in w.run({"action": "list", "page_url": CONFIG["page_url"], "status": "all"})["visits"]] == ["丙", "乙", "甲"]
+    with pytest.raises(visitor_site.SiteError) as bad:
+        w.run({"action": "list", "page_url": CONFIG["page_url"], "status": "bad"})
+    assert bad.value.code == "bad_args"
 
 
 def test_a_missing_or_old_front_desk_is_installed_then_the_job_runs(plugin, monkeypatch):
