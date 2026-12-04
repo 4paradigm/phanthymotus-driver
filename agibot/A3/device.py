@@ -2982,7 +2982,7 @@ class MotionPlayPlugin:
     """
 
     ACTIONS = {
-        "list": ([], "实时列出所有动作，先返回资源 ID 和显示名，再返回完整资源信息"),
+        "list": ([], "实时列出可选动作的资源 ID 和显示名，再返回原始资源信息"),
         "execute": (["skill", "duration_ms"], "按资源 ID、动作名称或 list 完整条目执行一次动作（duration_ms 可省略）"),
         "pause": ([], "暂停当前动作播放"),
         "stop_play": ([], "结束当前动作并自动恢复初始姿态（cmd_end）"),
@@ -3054,40 +3054,25 @@ class MotionPlayPlugin:
     _PLAY_WORKER_TICK_S = 0.2
 
     def _play_worker(self, action_id, motion_path, duration_ms):
-        # Settle when the originally requested duration elapses; a pause suspends
-        # the countdown (cmd_pause freezes the robot-side player, so wall-clock
-        # time no longer maps to playback progress), a stop/reset invalidates
-        # the waiter entirely. The terminal post is capture-and-clear under the
-        # lock so pause/resume/stop racing the natural finish never double-report.
         remaining_s = duration_ms / 1000.0
-        while remaining_s > 0:
+        result = {"motion_id": motion_path, "duration_ms": duration_ms}
+        while self._play_action_id == action_id:
             if self._paused.is_set():
-                # Event.wait() 在 set 状态下立即返回，直接用它做暂停等待会
-                # 以满速空转打满一个核（最长 600 s，12th PR review）——
-                # 暂停期间改用同粒度的 sleep 轮询，恢复/停止依然在一拍内被看到。
+                # Event.wait() returns immediately while paused.
                 time.sleep(self._PLAY_WORKER_TICK_S)
-            else:
-                self._paused.wait(self._PLAY_WORKER_TICK_S)
-            if self._play_action_id != action_id:
-                return  # superseded by a new play, or settled by stop/reset
-            if self._paused.is_set():
-                continue  # frozen this tick — do not consume the countdown
-            remaining_s -= self._PLAY_WORKER_TICK_S
-        if self._finish(action_id, "completed",
-                        {"motion_id": motion_path, "duration_ms": duration_ms}):
-            return
-        # _finish 返回 False 表示已被取消/顶替接管，终态由对方回报。
+            elif remaining_s > 0:
+                tick_s = min(remaining_s, self._PLAY_WORKER_TICK_S)
+                if not self._paused.wait(tick_s):
+                    remaining_s -= tick_s
+            elif self._finish(action_id, "completed", result):
+                return
 
     def _finish(self, action_id, status, result):
-        """原子终态：锁内确认仍持有该 action_id 才清 id，锁外回报。
-
-        与 TtsPlugin._finish 同款（10th PR review：worker 终态不做原子认领时，
-        并发 stop/reset/顶替可在 check 与 POST 之间清 id 并回报 cancelled，
-        之后 worker 再补一发同一 action 的第二终态事件）。返回是否已认领。
-        """
+        """Claim completion only while this action is active and unpaused."""
         with self._play_lock:
-            if self._play_action_id != action_id:
-                return False  # 已被取消/顶替，终态由对方回报
+            # pause holds this lock across the robot command and the flag update.
+            if self._play_action_id != action_id or self._paused.is_set():
+                return False
             self._play_action_id = None
         _acp_notify(action_id, status, result, "motion_play")
         return True
@@ -3129,9 +3114,6 @@ class MotionPlayPlugin:
         resources = self._motion_resources()
         motions = []
         for resource in resources:
-            if isinstance(resource, str) and resource.strip():
-                motions.append(resource)
-                continue
             if not self._is_motion_resource(resource):
                 continue
             entry = self._motion_list_entry(resource)

@@ -1412,6 +1412,15 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(result["motions"], names)
         self.assertEqual(result["resources"], resources)
 
+    def test_motion_play_list_keeps_legacy_strings_out_of_selectable_motions(self):
+        self.transport.responses["ResourceService"] = {"data": {"resources": ["握手"]}}
+        bundle = DriverBundle(self.plugins)
+        self.assertEqual(bundle.dispatch("motion_play", {"action": "list"}),
+                         {"motions": [], "resources": ["握手"]})
+        with self.assertRaisesRegex(ValueError, "找不到"):
+            bundle.dispatch("motion_play", {"action": "execute", "skill": "握手"})
+        self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
+
     def test_motion_play_lists_and_executes_live_motion_resources(self):
         path = "/agibot/data/resources/default/motion/finger_heart/heart.mcap"
         resources = [
@@ -1702,6 +1711,49 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual([(c[0], c[1]) for c in captured],
                          [(captured[0][0], "cancelled")])
         self.assertEqual(captured[0][0], captured[0][0])
+
+    def test_motion_play_pause_wins_race_with_completion_until_resume(self):
+        motion = self._motion_with_test_catalog()
+        motion._PLAY_WORKER_TICK_S = 0.02
+        timer_elapsed = threading.Event()
+        allow_finish = threading.Event()
+        finish_checked = threading.Event()
+        completed = threading.Event()
+        original_finish = motion._finish
+
+        def finish_after_pause(*args):
+            timer_elapsed.set()
+            if not allow_finish.wait(2):
+                return False
+            claimed = original_finish(*args)
+            finish_checked.set()
+            return claimed
+
+        with (
+            patch.object(motion, "_finish", side_effect=finish_after_pause),
+            patch.object(device, "_acp_notify", side_effect=lambda *_: completed.set()) as notify,
+        ):
+            try:
+                started = motion.dispatch("execute", {"skill": "wave", "duration_ms": 10})
+                self.assertTrue(timer_elapsed.wait(2))
+                motion.dispatch("pause", {})
+                (_, pause_payload) = self.transport.calls_to("MotionCommandService", "SendMotionCommand")[-1]
+                self.assertTrue(pause_payload["cmd_pause"])
+
+                allow_finish.set()
+                self.assertTrue(finish_checked.wait(2))
+                notify.assert_not_called()
+                self.assertEqual(motion._play_action_id, started["action_id"])
+
+                motion.dispatch("resume", {})
+                self.assertTrue(completed.wait(2))
+                notify.assert_called_once_with(
+                    started["action_id"], "completed",
+                    {"motion_id": "/agibot/motions/wave.mcap", "duration_ms": 10}, "motion_play",
+                )
+            finally:
+                allow_finish.set()
+                motion.dispatch("stop", {})
 
     def test_motion_play_completion_vs_stop_race_posts_exactly_one_terminal(self):
         # 10th PR review: natural completion and a concurrent stop race for the
