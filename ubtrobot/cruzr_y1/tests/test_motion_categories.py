@@ -13,7 +13,7 @@ class MotionCategoryTests(unittest.TestCase):
         self.card=FactoryMotionPlugin({},self.worker,self.gate)
 
     def test_catalog_covers_every_documented_preset_once(self):
-        documented=re.findall(r'^\| `([^`]+)` \|',Path(__file__).with_name('PRESET_CATALOG.md').read_text(),re.M)
+        documented=re.findall(r'^\| `([^`]+)` \|',(Path(__file__).resolve().parents[1] / 'PRESET_CATALOG.md').read_text(),re.M)
         ids=[p['id'] for c in self.card.CATEGORIES for p in c['presets']]
         self.assertEqual(153,len(ids));self.assertEqual(153,len(set(ids)))
         self.assertEqual(set(documented)-{'avatar_up','avatar_down'},set(ids))
@@ -98,4 +98,4 @@ class MotionCategoryTests(unittest.TestCase):
 
     def test_image_contains_runtime_catalog(self):
         self.assertIn('COPY resource/motion_presets.json /work/resource/motion_presets.json',
-                      Path(__file__).with_name('Dockerfile').read_text())
+                      (Path(__file__).resolve().parents[1] / 'Dockerfile').read_text())

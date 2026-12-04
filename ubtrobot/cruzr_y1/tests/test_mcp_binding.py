@@ -10,7 +10,7 @@ from common import vendor_runtime as runtime
 
 class MCPBindingTests(unittest.TestCase):
     def test_container_entrypoint_replaces_setup_shell_with_driver(self):
-        dockerfile=Path(__file__).with_name('Dockerfile').read_text()
+        dockerfile=(Path(__file__).resolve().parents[1] / 'Dockerfile').read_text()
         commands=[line[4:] for line in dockerfile.splitlines() if line.startswith('CMD ')]
         self.assertEqual(1,len(commands))
         entrypoint=json.loads(commands[0])

@@ -183,7 +183,7 @@ class AdapterTests(unittest.TestCase):
 class ReferenceContractTests(unittest.TestCase):
     def test_shared_names_and_supported_actions_exist_in_reference_drivers(self):
         import ast
-        root = Path(__file__).resolve().parents[2]
+        root = Path(__file__).resolve().parents[3]
         tianyi = ast.parse((root / 'x-humanoid/tianyi2.0/device.py').read_text())
         g1 = ast.parse((root / 'unitree/g1/device.py').read_text())
         def strings(tree):
@@ -197,7 +197,7 @@ class ReferenceContractTests(unittest.TestCase):
     def test_all_enabled_cards_have_unique_names_and_correct_physical_roles(self):
         import yaml
         from device import build_plugins
-        root = Path(__file__).parent
+        root = Path(__file__).resolve().parents[1]
         config = yaml.safe_load((root/'config.yaml').read_text())
         cards = [p.get_tool() for p in build_plugins(config, 'test', None)]
         names = [c['name'] for c in cards]

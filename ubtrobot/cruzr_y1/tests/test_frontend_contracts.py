@@ -86,8 +86,8 @@ class FrontendContracts(unittest.TestCase):
 
     def test_external_mode_keeps_all_cards_visible_but_blocks_sdk_calls(self):
         import yaml
-        config = yaml.safe_load(Path(__file__).with_name('config.yaml').read_text())
-        manifest = yaml.safe_load(Path(__file__).with_name('driver.yaml').read_text())
+        config = yaml.safe_load((Path(__file__).resolve().parents[1] / 'config.yaml').read_text())
+        manifest = yaml.safe_load((Path(__file__).resolve().parents[1] / 'driver.yaml').read_text())
         cards = build_plugins(config, 'test', None)
         self.assertEqual([c['name'] for c in manifest['cards']], [c.get_tool()['name'] for c in cards])
         imu = next(c for c in cards if isinstance(c, ImuSensorPlugin))
@@ -147,7 +147,7 @@ class FrontendContracts(unittest.TestCase):
 
     def test_all_canvas_parameter_fields_explain_allowed_values(self):
         import yaml
-        config=yaml.safe_load(Path(__file__).with_name('config.yaml').read_text())
+        config=yaml.safe_load((Path(__file__).resolve().parents[1] / 'config.yaml').read_text())
         for card in build_plugins(config,'test',None):
             definition=card.get_tool()
             for schema_name in ('inputSchema','configSchema'):

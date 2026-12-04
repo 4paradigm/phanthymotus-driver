@@ -10,8 +10,8 @@ import unittest
 
 class WorkerLoggingTests(unittest.TestCase):
     def test_deployed_bundle_installs_writer_before_helpers_and_sanitizes_access(self):
-        root = Path(__file__).resolve().parents[2]
-        source = Path(__file__).parent
+        root = Path(__file__).resolve().parents[3]
+        source = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as folder:
             bundle = Path(folder)
             shutil.copy(source / 'rpc.py', bundle / 'main.py')

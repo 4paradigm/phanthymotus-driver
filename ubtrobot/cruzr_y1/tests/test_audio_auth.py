@@ -9,7 +9,7 @@ from urllib.request import Request,urlopen
 from urllib.error import HTTPError
 from unittest.mock import patch
 
-spec=importlib.util.spec_from_file_location('audio_auth_worker',Path(__file__).parent/'deploy/android_worker.py')
+spec=importlib.util.spec_from_file_location('audio_auth_worker',Path(__file__).resolve().parents[1]/'deploy/android_worker.py')
 worker=importlib.util.module_from_spec(spec);spec.loader.exec_module(worker)
 
 

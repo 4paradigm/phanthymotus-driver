@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
-PATH = Path(__file__).parent/'deploy/android_worker.py'
+PATH = Path(__file__).resolve().parents[1]/'deploy/android_worker.py'
 spec = importlib.util.spec_from_file_location('android_worker_offline', PATH)
 worker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker)

@@ -52,7 +52,7 @@ class PasswordPolicyTests(unittest.TestCase):
 
     def test_canvas_gate_still_blocks_all_public_motion_without_start(self):
         import yaml
-        config=yaml.safe_load(Path(__file__).with_name('config.yaml').read_text())
+        config=yaml.safe_load((Path(__file__).resolve().parents[1] / 'config.yaml').read_text())
         self.assertNotIn('password',config['plugins']['controlled_spatial'])
         actions={'base_drive':('move',{'duration':1}), 'arm_gesture':('posture',{'posture_preset':'greetings'}),
                  'lifting':('set_position',{'position_m':0}), 'controlled_spatial':('navigate_to_pose',{'x':0,'y':0,'yaw':0})}

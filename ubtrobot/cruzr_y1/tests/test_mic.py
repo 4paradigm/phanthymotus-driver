@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from interaction import MicPlugin
 from canvas_lifecycle import CanvasCard
 
-spec = importlib.util.spec_from_file_location('mic_host_offline', Path(__file__).parent/'deploy/android_worker.py')
+spec = importlib.util.spec_from_file_location('mic_host_offline', Path(__file__).resolve().parents[1]/'deploy/android_worker.py')
 host = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(host)
 

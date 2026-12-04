@@ -31,7 +31,7 @@ class FakeWorker:
 class CardContractTests(unittest.TestCase):
 
     def test_driver_manifest_matches_enabled_cards(self):
-        root = Path(__file__).parent
+        root = Path(__file__).resolve().parents[1]
         config = yaml.safe_load((root / "config.yaml").read_text())
         manifest = yaml.safe_load((root / "driver.yaml").read_text())
         # build.sh parses this list with awk, so valid YAML alone is insufficient.
@@ -49,7 +49,7 @@ class CardContractTests(unittest.TestCase):
                          [item["type"] for item in definitions])
 
     def test_mcp_port_is_consistent_and_not_used_by_another_driver(self):
-        root = Path(__file__).parent
+        root = Path(__file__).resolve().parents[1]
         config = yaml.safe_load((root / 'config.yaml').read_text())
         manifest = yaml.safe_load((root / 'driver.yaml').read_text())
         port = config['mcp_port']
