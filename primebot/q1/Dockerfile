@@ -11,11 +11,9 @@ RUN curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 "$Q1_SDK_URL" -o /t
     python3 -m zipfile -e /tmp/q1-sdk.zip /tmp/q1-sdk && mkdir -p src && \
     mv /tmp/q1-sdk/q1-sdk-v1.1.8.0/aimdk_msgs src/ && rm -rf /tmp/q1-sdk /tmp/q1-sdk.zip
 COPY motion_msgs/ src/aimdk_msgs/msg/
-# Use ament's absolute-library export for the Humble rcutils binary in the SDK builder.
-# The emulated ARM64 build can miss the installed library during find_library().
-RUN test -s /opt/ros/humble/lib/librcutils.so && \
-    sed -i 's|^set(_exported_libraries "rcutils")$|set(_exported_libraries "/opt/ros/humble/lib/librcutils.so")|' \
-        /opt/ros/humble/share/rcutils/cmake/ament_cmake_export_libraries-extras.cmake && \
+# Try the exact shared-library filename before CMake scans the ROS library directory under QEMU.
+RUN sed -i 's|_lib NAMES "${_library}"|_lib NAMES "lib${_library}.so" "${_library}"|' \
+        /opt/ros/humble/share/*/cmake/ament_cmake_export_libraries-extras.cmake && \
     . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select aimdk_msgs --event-handlers console_direct+ --cmake-args -DBUILD_TESTING=OFF && rm -rf build log
 RUN rm -rf install/aimdk_msgs/include install/aimdk_msgs/share/aimdk_msgs/cmake
 
