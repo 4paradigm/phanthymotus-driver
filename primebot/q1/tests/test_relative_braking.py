@@ -80,6 +80,18 @@ class BrakingTest(unittest.TestCase):
         self.assertLessEqual(result["position_error_m"], .035)
         self.assertNotIn("message", result)
 
+    def test_diagonal_holds_an_axis_ahead_of_the_line(self):
+        length = math.hypot(.30, .06)
+        ux, uy = .30 / length, -.06 / length
+
+        def lateral(y):
+            x = .05
+            along = x * ux + y * uy
+            return translation_velocity(x, y, 0., along, length, ux, uy, 0.)[1]
+
+        self.assertEqual(lateral(-.045), 0.)
+        self.assertGreater(lateral(-.09), 0.)
+
     def test_straight_lateral_correction_has_distinct_entry_and_release_thresholds(self):
         def lateral(error, previous):
             return translation_velocity(0., -error, 0., 0., .4, 1., 0., previous)[1]

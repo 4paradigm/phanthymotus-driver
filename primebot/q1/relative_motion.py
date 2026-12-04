@@ -37,19 +37,25 @@ def translation_velocity(x, y, turned, along, length, ux, uy, last_vy):
     lead = min(length, max(0.0, along) + 0.06)
     ex, ey = ux * lead - x, uy * lead - y
     yaw = math.radians(turned)
-    body_x = ex * math.cos(yaw) + ey * math.sin(yaw)
-    body_y = -ex * math.sin(yaw) + ey * math.cos(yaw)
+    c, s = math.cos(yaw), math.sin(yaw)
+    body_x, body_y = ex * c + ey * s, -ex * s + ey * c
     speed = min(0.25, max(0.2, length - along))
-    def command(error):
+    def command(error, direction):
+        if ux and uy and error * direction < 0:
+            # The axis is ahead of the lookahead point. Hold it while the other
+            # axis catches up; reverse only for a real overshoot of the endpoint.
+            endpoint = error + (length - lead) * direction
+            if endpoint * math.copysign(1.0, direction) >= -0.02:
+                return 0.0
         return math.copysign(speed, error) if abs(error) >= 0.010 else 0.0
     yaw_rate = -math.copysign(0.2, turned) if abs(turned) > 3 else 0.0
-    vy = command(body_y)
+    vy = command(body_y, -ux * s + uy * c)
     if uy == 0:
         # Pure forward/reverse travel: stop correcting before starting the opposite sidestep.
         continuing = last_vy * body_y > 0
         threshold = 0.015 if continuing else 0.030
         vy = math.copysign(0.2, body_y) if abs(body_y) >= threshold else 0.0
-    return command(body_x), vy, yaw_rate
+    return command(body_x, ux * c + uy * s), vy, yaw_rate
 
 
 class RelativeMotion:
