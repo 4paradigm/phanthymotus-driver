@@ -136,7 +136,7 @@ def test_unaccepted_frames_neither_stop_immediately_nor_renew_deadlines(setup, i
     if invalid == "expired_ttl":
         payload["stamp_ms"] -= 220
     elif invalid == "stale_observation":
-        payload["obs_stamp_ms"] -= 801
+        payload["obs_stamp_ms"] -= 1001
     elif invalid == "replay":
         payload["seq"] = 1
     elif invalid == "bad_schema":
@@ -171,11 +171,11 @@ def test_native_stale_reply_preserves_old_deadlines_and_motion(setup, monkeypatc
     assert not plugin._backend.stop_calls and not plugin._backend.soft_stop_calls
 
 
-def test_observation_limit_is_800ms_admission_only(setup):
+def test_observation_limit_is_1000ms_admission_only(setup):
     plugin = start(setup)
-    assert plugin._info()["control_interface"]["rate"]["max_obs_age_ms"] == 800
+    assert plugin._info()["control_interface"]["rate"]["max_obs_age_ms"] == 1000
     now = int(setup.clock.time() * 1000)
-    send(plugin, command(setup, obs_stamp_ms=now - 750))
+    send(plugin, command(setup, obs_stamp_ms=now - 950))
     assert plugin._counts["accepted"] == 1
     assert plugin._backend.deadlines[-1] == now + 500  # The lease begins at receipt.
     cancel = plugin._cancel_deadline_ms
@@ -183,7 +183,7 @@ def test_observation_limit_is_800ms_admission_only(setup):
     plugin._tick()
     assert not plugin._soft_held and any(plugin._last_output)
     # Too old to admit: dropped, and the current motion is not stopped by it.
-    send(plugin, command(setup, seq=2, obs_stamp_ms=int(setup.clock.time() * 1000) - 801))
+    send(plugin, command(setup, seq=2, obs_stamp_ms=int(setup.clock.time() * 1000) - 1001))
     assert plugin._counts["accepted"] == 1 and plugin._counts["dropped"] == 1
     assert any(plugin._last_output) and not plugin._backend.soft_stop_calls
     setup.clock.advance(0.45)  # 510ms since the accepted receipt.
@@ -196,13 +196,13 @@ def test_repeated_new_packets_cannot_extend_one_old_observation(setup):
     plugin = start(setup)
     began = setup.clock.monotonic()
     first_receipt = int(setup.clock.time() * 1000)
-    observation = first_receipt
+    observation = first_receipt - 200
     for seq, elapsed in enumerate((0.0, 0.2, 0.4), start=1):
         setup.clock.advance(began + elapsed - setup.clock.monotonic())
         send(plugin, command(setup, seq=seq, obs_stamp_ms=observation))
     cancel = plugin._cancel_deadline_ms
     assert plugin._lease_expiry_ms == first_receipt + 400 + 500  # Last receipt + 500.
-    setup.clock.advance(0.401)  # The observation is now 801ms old.
+    setup.clock.advance(0.401)  # The observation is now 1001ms old.
     send(plugin, command(setup, seq=4, obs_stamp_ms=observation))
     assert plugin._counts["accepted"] == 3 and plugin._counts["dropped"] == 1
     assert plugin._lease_expiry_ms == first_receipt + 900  # The dropped packet renewed nothing.
@@ -251,7 +251,7 @@ def test_real_process_soft_zeros_resumes_same_action_then_cancels_on_silence(pro
     process_send(card, process_command(ttl_ms=100))
     first = wait_info(card, lambda item: item["counts"]["accepted"] == 1)
     assert first["control_interface"]["rate"]["watchdog_ms"] == 500
-    assert first["control_interface"]["rate"]["max_obs_age_ms"] == 800
+    assert first["control_interface"]["rate"]["max_obs_age_ms"] == 1000
     assert first["backend"]["capabilities"]["staged_stop"]
     assert first["backend"]["last_write"]["lease_remaining_ms"] <= 500
     assert first["backend"]["last_write"]["cancel_remaining_ms"] > 700

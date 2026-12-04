@@ -65,7 +65,9 @@ def plugin_class(monkeypatch):
 def plugin(plugin_class):
     executor = NS(add_node=lambda node: None)
     ros = NS(ctx_tianyi=None, ctx_core=None, executor_tianyi=executor, executor_core=executor)
-    return plugin_class({}, 'robot', ros)
+    instance = plugin_class({}, 'robot', ros)
+    yield instance
+    instance.stop()
 
 
 def native_cloud():
@@ -82,6 +84,7 @@ def test_native_output_and_digest_are_not_affected_by_display_transform(plugin):
 
     msg = native_cloud()
     plugin._forward_native(msg)
+    plugin._native_write.result(timeout=2)
     assert plugin._native_pub.samples == [msg]
     assert plugin._native_pub.samples[0] is msg
     assert plugin._native_forwarded == 1
@@ -105,6 +108,7 @@ def test_invalid_native_frame_is_not_republished(plugin):
     bad.header.stamp.sec = 0
     bad.header.stamp.nanosec = 0
     plugin._forward_native(bad)
+    plugin._native_write.result(timeout=2)
     assert plugin._native_pub.samples == []
     assert plugin._native_metadata_pub.samples == []
     assert plugin._native_forwarded == 0
@@ -115,6 +119,7 @@ def test_native_cloud_restart_clears_cadence_evidence_and_generation(plugin):
     plugin.start()
     original_publisher = plugin._native_pub
     plugin._forward_native(native_cloud())
+    plugin._native_write.result(timeout=2)
     prior = json.loads(plugin._native_metadata_pub.samples[-1].data)
     assert plugin.dispatch('info', {})['native_status']['frames_forwarded'] == 1
     plugin.start()  # Repeated start while running must keep the same run.
@@ -129,11 +134,13 @@ def test_native_cloud_restart_clears_cadence_evidence_and_generation(plugin):
     fresh = native_cloud()
     fresh.header.stamp.sec -= 1  # Source clock can restart behind its prior header.
     plugin._forward_native(fresh)  # Same monotonic time as last run, no rate delay.
+    plugin._native_write.result(timeout=2)
     assert plugin._native_pub.samples[-1] is fresh
     packet = json.loads(plugin._native_metadata_pub.samples[-1].data)
     assert packet['source_generation'] != prior['source_generation']
     assert packet['stamp_ns'] == 7_000_000_023
     plugin._forward_native(native_cloud())
+    plugin._native_write.result(timeout=2)
     assert len(plugin._native_pub.samples) == 2  # Cadence still applies within a run.
 
 
@@ -195,3 +202,48 @@ def test_native_output_routes_through_core_and_maps_without_sidecar_dependency(
     assert len(accepted) == 1  # Later diagnostics do not replay the cloud.
     assert accepted[0][0] == 8_000_000_023
     assert accepted[0][1].tolist() == [[1., 2., 3.]]
+
+
+def test_failed_cloud_write_never_announces_a_frame(plugin):
+    plugin.start()
+    plugin._native_pub.publish = lambda msg: False
+    plugin._forward_native(native_cloud())
+    plugin._native_write.result(timeout=2)
+    status = plugin._native_info()['native_status']
+    assert status['frames_forwarded'] == 0
+    assert status['source_header'] is None and status['error']
+    assert not plugin._native_metadata_pub.samples
+
+
+def test_slow_native_write_leaves_callback_and_info_available(plugin):
+    plugin.start()
+    entered, finish, returned = threading.Event(), threading.Event(), threading.Event()
+    def delayed(msg):
+        entered.set()
+        finish.wait(2)
+        return True
+    plugin._native_pub.publish = delayed
+    # Display throttling is independent from the native stream.
+    plugin._last = 100.
+    callback = threading.Thread(target=lambda: (plugin._on_cloud(native_cloud()), returned.set()))
+    callback.start()
+    try:
+        assert entered.wait(1)
+        assert returned.wait(.2)
+        assert plugin.dispatch('info', {})['native_status']['frames_forwarded'] == 0
+    finally:
+        finish.set()
+        callback.join(2)
+        plugin.stop()
+
+
+def test_failed_optional_sidecar_keeps_the_delivered_cloud(plugin):
+    plugin.start()
+    plugin._native_metadata_pub.publish = lambda msg: False
+    sample = native_cloud()
+    plugin._forward_native(sample)
+    plugin._native_write.result(timeout=2)
+    status = plugin._native_info()['native_status']
+    assert plugin._native_pub.samples == [sample]
+    assert status['frames_forwarded'] == 1
+    assert status['source_header'] and 'metadata' in status['error']

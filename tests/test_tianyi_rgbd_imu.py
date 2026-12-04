@@ -202,6 +202,17 @@ def test_motion_publication_diagnostics_preserve_and_report_real_capture_gaps(so
     assert source._imu_status()['publication_attempts'] == 2
 
 
+def test_imu_bridge_failure_is_visible_until_a_new_packet_is_delivered(source, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(source.imu_pub, 'publish', lambda _packet: False)
+        feed(source)
+    assert 'bridge' in source._imu_status()['reason']
+    assert source._imu_status()['publication_attempts'] == 1
+    feed(source, gyro=motion(NOW+1), accel=motion(NOW+1, 'accel_frame'))
+    assert source._imu_status()['state'] == 'available'
+    assert len(packets(source)) == 1
+
+
 def test_imu_release_waits_for_publication_then_rejects_late_motion(source):
     source.managed = True
     source.acquire('color'); source.acquire('imu')
@@ -519,9 +530,9 @@ def test_source_capture_interruption_changes_epoch_on_resume(source):
 
 
 def test_restart_resets_capture_sampling_epoch(source):
-    source.last_emit = NOW
+    source.image_streams['depth']['sampled_capture_ns'] = NOW
     source.stop(); source.start()
-    assert source.last_emit == 0
+    assert not source.image_streams['depth'].get('sampled_capture_ns')
 
 
 def test_long_interruption_cannot_be_hidden_by_reusing_stale_acceleration(source):
@@ -629,3 +640,65 @@ def test_motion_rejects_tf_for_other_frames_or_capture_times(source, field, valu
     assert packets(source) == []
     assert source._imu_status()['state'] == 'unavailable'
     assert source.running and source.error is None
+
+
+def test_native_motion_reaches_display_before_calibration_and_compute_survives_stalled_display(source, monkeypatch):
+    from test_tianyi_shared_depth_cards import imu_display
+    entered, resume = threading.Event(), threading.Event()
+    displayed = []
+
+    def publish(message):
+        packet = json.loads(message.data)
+        displayed.append(packet)
+        if packet.get('angular_velocity'):
+            entered.set()
+            assert resume.wait(2)
+
+    display, subscriptions = imu_display(monkeypatch, publish, shared_source=source)
+    gyro = source.imu_node.subscriptions['/ob_camera_head/gyro/sample']
+    accel = source.imu_node.subscriptions['/ob_camera_head/accel/sample']
+    try:
+        display.start()
+        source.registered = False
+        gyro(motion())
+        assert entered.wait(1)
+        assert not subscriptions and not packets(source)
+        assert displayed[-1]['timestamp_ms'] == NOW // 1_000_000
+        assert displayed[-1]['angular_velocity'] == dict(x=1., y=2., z=3.)
+        assert 'linear_acceleration' not in displayed[-1]
+
+        source.registered = True
+        accel(motion(NOW-1_000_000, 'accel_frame'))
+        gyro(motion())
+        assert [p['stamp_ns'] for p in packets(source)] == [NOW]
+    finally:
+        resume.set()
+        display.stop()
+    display.start()
+    try:
+        assert not subscriptions
+    finally:
+        display.stop()
+
+
+def test_camera_motion_retry_keeps_successful_native_subscriptions(source, monkeypatch):
+    source.stop()
+    source.imu_subscriptions.clear()
+    source.imu_attached = False
+    original = source.imu_node.create_subscription
+    created = []
+    fail = True
+
+    def subscribe(msg_type, topic, *args):
+        if fail and '/accel/' in topic:
+            raise RuntimeError('accel unavailable')
+        created.append(topic)
+        return original(msg_type, topic, *args)
+    monkeypatch.setattr(source.imu_node, 'create_subscription', subscribe)
+    source.managed = True
+    source.acquire('color')
+    assert source.running and not source.imu_attached
+    fail = False
+    source.acquire('imu')
+    assert source.imu_attached
+    assert created == ['/ob_camera_head/gyro/sample', '/ob_camera_head/accel/sample']

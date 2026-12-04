@@ -50,9 +50,12 @@ class BodyMountSource:
             self.publisher = node.create_publisher(String, self.topic, qos_profile_sensor_data)
         except Exception as error:
             self._setup_reason = 'body mount publisher unavailable: ' + str(error)
+        if capture_evidence is not None:
+            self._reason = self._setup_reason or self._reason
+            return
         try:
             from tf2_ros import Buffer, TransformListener
-            if capture_evidence is None and self.publisher is not None:
+            if self.publisher is not None:
                 # Only wake the publisher here. Never write to a bridge socket
                 # from the native TF listener's callback.
                 def wake_pending():
@@ -72,7 +75,7 @@ class BodyMountSource:
             else:
                 self.buffer = Buffer()
             self.listener = TransformListener(self.buffer, node)
-            if capture_evidence is None and self.publisher is not None:
+            if self.publisher is not None:
                 self._retry_thread = threading.Thread(target=self._retry_on_tf,
                     name='capture_mount_retry', daemon=True)
                 self._retry_thread.start()

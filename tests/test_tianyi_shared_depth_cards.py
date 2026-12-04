@@ -114,7 +114,7 @@ def test_bundle_registers_existing_cards_and_private_source_only():
     bundle = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'TianyiDeviceBundle')
     init = ast.unparse(next(n for n in bundle.body if isinstance(n, ast.FunctionDef) and n.name == '__init__'))
     assert 'RgbdInputCard' in init
-    assert 'monitor_only=True' in init
+    assert init.count('shared_source=rgbd_source') == 2
     assert 'self._plugins.append(RgbdCameraPlugin(' not in init
     assert 'name: camera_rgbd' not in (root/'x-humanoid/tianyi2.0/driver.yaml').read_text()
 
@@ -140,7 +140,7 @@ def test_restarting_depth_cannot_publish_a_pre_restart_capture(source):
     assert len(depths) == 1 and m._stamp(depths[0]) == STAMP+2
 
 
-def imu_display(monkeypatch, publish):
+def imu_display(monkeypatch, publish, shared_source=None):
     import json, threading, time, sys
     tree = ast.parse((Path(__file__).resolve().parents[1]/'x-humanoid/tianyi2.0/device.py').read_text())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'ImuPlugin')
@@ -157,7 +157,7 @@ def imu_display(monkeypatch, publish):
     ros = NS(ctx_tianyi=None, ctx_core=None, executor_tianyi=NS(add_node=lambda n: None),
              executor_core=NS(add_node=lambda n: None))
     monkeypatch.setitem(sys.modules, 'sensor_msgs.msg', NS(Imu=object))
-    return scope['ImuPlugin']({}, 'test', ros), subscriptions
+    return scope['ImuPlugin']({}, 'test', ros, shared_source=shared_source), subscriptions
 
 
 def test_original_imu_display_restart_joins_snapshot_and_reuses_subscriptions(monkeypatch):
@@ -189,7 +189,7 @@ def test_shared_depth_retains_original_configured_rate(source, monkeypatch):
             msg = NS(width=640, height=480, header=NS(frame_id='optical',
                 stamp=NS(sec=stamp//10**9, nanosec=stamp%10**9)))
             shared._image('color', msg); shared._image('depth', msg)
-            if not shared.pending.empty(): sampled.append(m._stamp(shared.pending.get_nowait()[1]))
+            if not shared.pending.empty(): sampled.append(m._stamp(shared.pending.get_nowait()['depth'][0]))
         assert sampled == [1_000_000_000, 1_125_000_000, 1_250_000_000]
     finally:
         shared.stop()
@@ -493,3 +493,163 @@ def test_cancelled_start_cannot_report_replacement_depth_as_ready(source, monkey
         starter.join(2)
     assert result[0]['state'] == 'idle'
     assert depth.dispatch('info', {})['state'] == 'running'
+
+
+@pytest.mark.parametrize('kind', ['color', 'depth'])
+def test_public_card_keeps_streaming_without_other_hardware_images(source, monkeypatch, kind):
+    import queue
+    from test_tianyi_rgbd_camera import info
+
+    now = [STAMP]
+    monkeypatch.setattr(m.time, 'time_ns', lambda: now[0])
+    source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=now[0]-1))
+    source.managed = True
+    cards = {name: m.RgbdInputCard(source, name) for name in ('color', 'depth')}
+    for name, card in cards.items():
+        card.start()
+        source._info(name, info(frame='head_optical'))
+    take = source.pending.get
+
+    def drain(*args, **kwargs):
+        if not args and source.pending.empty():
+            source.stop_event.set()
+            raise queue.Empty
+        return take(*args, **kwargs)
+    monkeypatch.setattr(source.pending, 'get', drain)
+    other = 'depth' if kind == 'color' else 'color'
+    width_bytes = {'color': 1920, 'depth': 1280}
+    for index in range(11):
+        now[0] = STAMP + 10_000_000 + index * 125_000_000
+        stamp = now[0] - 10_000_000
+        for name in ((other, kind) if index == 0 else (kind,)):
+            image = NS(width=640, height=480, step=width_bytes[name], data=bytes(width_bytes[name]*480),
+                       encoding='bgr8' if name == 'color' else '16UC1', is_bigendian=False,
+                       header=NS(frame_id='head_optical', stamp=NS(sec=stamp//10**9, nanosec=stamp%10**9)))
+            source._image(name, image)
+        source.stop_event.clear()
+        source._work()
+    produced = [m._stamp(msg) for topic, msg in source.events if topic == getattr(source, kind+'_topic')]
+    assert produced == [STAMP + index * 125_000_000 for index in range(11)]
+    assert cards[kind].dispatch('info', {})['state'] == 'running'
+    assert cards[other].dispatch('info', {})['state'] == 'unavailable'
+
+
+@pytest.mark.parametrize('first,second', [('color', 'depth'), ('depth', 'color')])
+def test_staggered_card_start_and_hardware_resume_select_matching_captures(source, monkeypatch, first, second):
+    from test_tianyi_rgbd_camera import info
+
+    now = [STAMP]
+    monkeypatch.setattr(m.time, 'time_ns', lambda: now[0])
+    source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=now[0]-1))
+    source.managed = True
+    source.frame_interval_ns = 125_000_000
+    source.acquire(first)
+    source.infos = {kind: info(frame='head_optical') for kind in (first, second)}
+    sampled = {kind: [] for kind in (first, second)}
+    for index in range(66):
+        now[0] = STAMP + index * 33_333_333
+        if index == 2:
+            source.acquire(second)
+        for kind in (first, second):
+            if kind == second and 20 <= index < 42:
+                continue
+            # The depth header is 1 ms ahead of RGB on this synchronized camera.
+            stamp = now[0] + (1_000_000 if kind == 'depth' else 0)
+            image = NS(width=640, height=480, header=NS(frame_id='head_optical',
+                       stamp=NS(sec=stamp//10**9, nanosec=stamp%10**9)))
+            source._image(kind, image)
+        if not source.pending.empty():
+            for kind, (msg, _) in source.pending.get_nowait().items():
+                sampled[kind].append(m._stamp(msg))
+    assert len(sampled[first]) == 17
+    for begin, end in ((4, 20), (44, 65)):
+        stamps = [s for s in sampled[second] if STAMP + begin*33_333_333 <= s < STAMP + end*33_333_333]
+        assert len(stamps) >= 3
+        assert all(min(abs(s-t) for t in sampled[first]) <= 1_000_000 for s in stamps)
+
+
+@pytest.mark.parametrize('color_period', [1, 4])
+def test_unsynchronized_input_keeps_every_fresh_capture(source, monkeypatch, color_period):
+    from test_tianyi_rgbd_camera import info
+
+    now = [STAMP]
+    monkeypatch.setattr(m.time, 'time_ns', lambda: now[0])
+    source.frame_interval_ns = 125_000_000
+    source.infos = {kind: info(frame='head_optical') for kind in ('color', 'depth')}
+    sampled = []
+    for index in range(12):
+        now[0] = STAMP + index * 125_000_000
+        for kind in (('depth', 'color') if index % color_period == 0 else ('depth',)):
+            capture = now[0] + (40_000_000 if kind == 'color' else 0)
+            image = NS(width=640, height=480, header=NS(frame_id='head_optical',
+                       stamp=NS(sec=capture//10**9, nanosec=capture%10**9)))
+            source._image(kind, image)
+        batch = source.pending.get_nowait()
+        if 'color' in batch:
+            sampled.append(m._stamp(batch['color'][0]))
+    assert sampled == [STAMP + 40_000_000 + i*125_000_000 for i in range(0, 12, color_period)]
+
+
+@pytest.mark.parametrize('active,inactive', [('color', 'depth'), ('depth', 'color')])
+def test_inactive_native_image_geometry_cannot_stop_active_card(source, active, inactive):
+    from test_tianyi_rgbd_camera import info
+
+    source.managed = True
+    source.sub_node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=STAMP-1))
+    active_card = m.RgbdInputCard(source, active)
+    active_card.start()
+    for kind in (active, inactive):
+        source._info(kind, info(frame='head_optical'))
+    header = NS(frame_id='head_optical', stamp=NS(sec=STAMP//10**9, nanosec=STAMP%10**9))
+    bad = NS(width=320, height=240, header=deepcopy(header))
+    bad.header.frame_id = 'other_lens'
+    source._image(inactive, bad)
+    assert source.running and source.error is None
+    good = NS(width=640, height=480, header=header, encoding='bgr8' if active == 'color' else '16UC1',
+              step=1920 if active == 'color' else 1280, is_bigendian=False)
+    good.data = bytes(good.step * good.height)
+    source._image(active, good)
+    pub = getattr(source, active+'_pub')
+    publish = pub.publish
+    def finish(msg):
+        publish(msg)
+        source.stop_event.set()
+    pub.publish = finish
+    source._work()
+    assert active_card.dispatch('info', {})['source_status']['state'] == 'available'
+
+    source._info(inactive, info(focal=500, frame='head_optical'))
+    source._image(inactive, bad)
+    assert not source.running and 'calibration changed' in source.error
+
+
+@pytest.mark.parametrize('missing', ['color', 'depth'])
+def test_single_missing_hardware_capture_does_not_shift_future_rgbd_pairs(source, monkeypatch, missing):
+    from test_tianyi_rgbd_camera import info
+
+    now = [STAMP]
+    monkeypatch.setattr(m.time, 'time_ns', lambda: now[0])
+    source.frame_interval_ns = 125_000_000
+    source.infos = {kind: info(frame='head_optical') for kind in ('color', 'depth')}
+    sampled = {'color': [], 'depth': []}
+    for tick in range(41):
+        now[0] = STAMP + tick * 33_333_333
+        for kind in ('color', 'depth'):
+            if kind == missing and tick == 4:
+                continue
+            capture = now[0] + (1_000_000 if kind == 'depth' else 0)
+            image = NS(width=640, height=480, header=NS(frame_id='head_optical',
+                       stamp=NS(sec=capture//10**9, nanosec=capture%10**9)))
+            source._image(kind, image)
+        if not source.pending.empty():
+            for kind, (img, _) in source.pending.get_nowait().items():
+                sampled[kind].append(m._stamp(img))
+
+    healthy = 'depth' if missing == 'color' else 'color'
+    assert len(sampled[healthy]) == 11
+    cutoff = STAMP + 12 * 33_333_333
+    healthy_stamps = [s for s in sampled[healthy] if s >= cutoff]
+    assert len(healthy_stamps) == 8
+    assert all(min(abs(s - t) for t in sampled[missing]) <= 1_000_000 for s in healthy_stamps)
+    for stamps in sampled.values():
+        assert all(b-a >= source.frame_interval_ns for a, b in zip(stamps, stamps[1:]))

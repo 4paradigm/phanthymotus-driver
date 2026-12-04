@@ -344,7 +344,7 @@ class TianyiDeviceBundle:
         if plugins_cfg.get("camera", {}).get("enabled", False):
             from device import CameraPlugin
             self._plugins.append(RgbdInputCard(rgbd_source, 'color',
-                CameraPlugin(plugins_cfg["camera"], namespace, ros2, monitor_only=True)))
+                CameraPlugin(plugins_cfg["camera"], namespace, ros2, shared_source=rgbd_source)))
             print("[bundle] CameraPlugin loaded")
 
         if plugins_cfg.get("camera_depth", {}).get("enabled", False):
@@ -363,15 +363,16 @@ class TianyiDeviceBundle:
             self._plugins.append(WristCameraPlugin(wrist_cfg, namespace))
             print("[bundle] WristCameraPlugin loaded (multi-instance)")
 
-        for config_name, class_name in (("imu", "ImuPlugin"),
-                                        ("camera_pointcloud", "PointCloudPlugin")):
-            if plugins_cfg.get(config_name, {}).get("enabled", False):
-                from device import ImuPlugin, PointCloudPlugin
-                plugin_class = {"ImuPlugin": ImuPlugin,
-                                "PointCloudPlugin": PointCloudPlugin}[class_name]
-                plugin = plugin_class(plugins_cfg[config_name], namespace, ros2)
-                self._plugins.append(RgbdInputCard(rgbd_source, 'imu', plugin) if config_name == 'imu' else plugin)
-                print(f"[bundle] {class_name} loaded")
+        if plugins_cfg.get("imu", {}).get("enabled", False):
+            from device import ImuPlugin
+            display = ImuPlugin(plugins_cfg["imu"], namespace, ros2, shared_source=rgbd_source)
+            self._plugins.append(RgbdInputCard(rgbd_source, 'imu', display))
+            print("[bundle] ImuPlugin loaded")
+
+        if plugins_cfg.get("camera_pointcloud", {}).get("enabled", False):
+            from device import PointCloudPlugin
+            self._plugins.append(PointCloudPlugin(plugins_cfg["camera_pointcloud"], namespace, ros2))
+            print("[bundle] PointCloudPlugin loaded")
 
         if plugins_cfg.get("asr", {}).get("enabled", False):
             from device import AsrPlugin

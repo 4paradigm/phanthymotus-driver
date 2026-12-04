@@ -710,8 +710,10 @@ def test_mount_short_write_uses_one_deadline(bridge, monkeypatch, reader_stalls)
         publisher.destroy()
 
 
-@pytest.mark.parametrize("topic", ["/test/camera/head", "/test/camera/head/depth"])
-def test_stalled_image_write_finishes_or_disconnects(bridge, topic):
+@pytest.mark.parametrize("topic", ["/test/camera/head", "/test/camera/head/depth",
+                                   "/test/camera/head/points_native", "/test/camera/head/points_native/metadata",
+                                   "/test/camera/head/points", "/test/state/imu", "/test/camera/rgbd/imu"])
+def test_stalled_sensor_write_finishes_or_disconnects(bridge, topic):
     state, server = bridge
     publisher = bp.BridgedPublisher(types.SimpleNamespace(), FakeMsg, topic, QOS.QoSProfile())
     server.join(2)

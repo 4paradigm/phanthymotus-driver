@@ -64,8 +64,10 @@ class BridgedPublisher:
         self._frame_write_timeout = None
         if topic.endswith("/camera/rgbd/body_mount"):
             self._frame_write_timeout = 0.05
-        elif topic.endswith(("/camera/head", "/camera/head/depth")):
-            # A blocked bridge must release the image worker within its freshness budget.
+        elif topic.endswith(("/camera/head", "/camera/head/depth",
+                             "/camera/head/points", "/camera/head/points_native", "/camera/head/points_native/metadata",
+                             "/state/imu", "/camera/rgbd/imu")):
+            # A blocked bridge must release the sensor worker within its freshness budget.
             self._frame_write_timeout = 0.5
         self._connected = False
         self._msg_count = 0

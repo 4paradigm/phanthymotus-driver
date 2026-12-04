@@ -100,7 +100,8 @@ def emit(source, stamp=STAMP, color_stamp=None):
     if color_stamp is not None:
         color.header.stamp = NS(sec=color_stamp//10**9, nanosec=color_stamp%10**9)
     source.stop_event.clear()
-    source.pending.put((color, depth, dict(source.client_epochs)) if source.managed else (color, depth))
+    source.pending.put({kind: (msg, source.client_epochs.get(kind))
+                        for kind, msg in (('color', color), ('depth', depth))})
     source._work()
 
 
@@ -127,8 +128,16 @@ def test_malformed_frame_does_not_stop_shared_rgbd(source, kind, defect):
 
     good = pair(STAMP+1)
     source.pending = queue.Queue()
-    source.pending.put_nowait(tuple(bad.values()))
-    source.pending.put_nowait(tuple(good.values()))
+    for batch in (bad, good):
+        source.pending.put_nowait({name: (msg, None) for name, msg in batch.items()})
+    # The healthy depth in the first batch can now publish independently.
+    publish = source.depth_pub.publish
+    def finish(img):
+        if m._stamp(img) == STAMP:
+            source.events.append((source.depth_topic, img))
+        else:
+            publish(img)
+    source.depth_pub.publish = finish
     worker = threading.Thread(target=source._work, daemon=True)
     worker.start()
     try:
@@ -139,6 +148,7 @@ def test_malformed_frame_does_not_stop_shared_rgbd(source, kind, defect):
     assert not worker.is_alive()
     assert source.running and source.error is None
     assert [(t, m._stamp(img)) for t, img in source.events if t in (source.color_topic, source.depth_topic)] == [
+        (source.depth_topic if kind == 'color' else source.color_topic, STAMP),
         (source.color_topic, STAMP+1), (source.depth_topic, STAMP+1)]
 
 
@@ -191,13 +201,13 @@ def test_ready_pair_survives_worker_draining_the_previous_slot(source):
             return full
 
     source.pending = WorkerDrainsSlot(maxsize=1)
-    source.pending.put_nowait(('old color', 'old depth'))
+    source.pending.put_nowait({'color': ('old color', None), 'depth': ('old depth', None)})
     source.infos = {kind: info(frame='head_optical') for kind in ('color', 'depth')}
     msg = NS(width=640, height=480, header=NS(frame_id='head_optical',
              stamp=NS(sec=STAMP//10**9, nanosec=STAMP%10**9)))
     source._image('color', msg)
     source._image('depth', msg)
-    assert source.pending.get_nowait() == (msg, msg)
+    assert source.pending.get_nowait() == {'color': (msg, None), 'depth': (msg, None)}
 
 
 def test_fourth_port_declarations_actual_capture_tf_and_cross_domain_output(source):
@@ -248,7 +258,7 @@ def test_encoded_common_view_has_no_padding_and_keeps_measured_depth_holes(sourc
                data=np.full((480, 640, 3), 200, np.uint8).tobytes())
     depth = NS(header=deepcopy(header), encoding='16UC1', is_bigendian=False,
                width=640, height=480, step=1280, data=measured.tobytes())
-    source.pending.put((color, depth))
+    source.pending.put({'color': (color, None), 'depth': (depth, None)})
     source._work()
     assert source.error is None
     rgb, metric = [msg for topic, msg in source.events if topic in (source.color_topic, source.depth_topic)]
@@ -578,7 +588,7 @@ def test_worker_discards_pair_that_expires_in_pending_queue(source, monkeypatch,
         item = original_get(*args, **kwargs)
         monkeypatch.setattr(m.time, 'time_ns', lambda: STAMP + age)
         # Expired work must be dropped before encoding can fault the source.
-        item[0].encoding = 'unsupported'
+        item['color'][0].encoding = 'unsupported'
         return item
     monkeypatch.setattr(source.pending, 'get', get)
     emit(source)
@@ -600,7 +610,6 @@ def test_card_restart_after_encoding_fault_restores_sibling_outputs(source, monk
         emit(source)
     assert not source.running and source.error == 'RGB-D color encoding failed'
     source.pending.put(('previous start', 'previous start'))
-    source.frames['color'].append('previous start')
     # Keep the restarted worker deterministic while exercising its lifecycle.
     worker = source._work
     source._work = lambda: None
@@ -608,7 +617,7 @@ def test_card_restart_after_encoding_fault_restores_sibling_outputs(source, monk
     source.worker.join()
     source._work = worker
     assert listener.closed and source.body_mount.listener is not listener
-    assert source.pending.empty() and not any(source.frames.values())
+    assert source.pending.empty()
     assert source.geometry is None and not source.registered and source.count == 0
     source.geometry, source.registered = geometry, True
     emit(source, STAMP+1)
@@ -636,3 +645,17 @@ def test_camera_worker_backfills_old_mount_after_depth_publication(source, monke
     mounts = [json.loads(msg.data) for topic, msg in source.events if topic.endswith('/body_mount')]
     assert [(p['stamp_ns'], p['status']) for p in mounts] == [
         (STAMP, 'unavailable'), (STAMP, 'available'), (STAMP + 60_000_000, 'available')]
+
+
+def test_certificate_mount_publishes_without_a_second_tf_listener(source):
+    certificate = NS(provenance={'accuracy_validated': False},
+                     lookup=lambda *_: np.eye(4).tolist())
+    mount = m._TianyiBodyMount(source._source_context, source.pub_node, '/certified',
+                              body_frame='base_link', camera_frame='optical',
+                              clock_id='camera', capture_evidence=certificate)
+    try:
+        assert mount.listener is None and mount.buffer is None
+        assert mount._executor is None
+        assert mount.publish(STAMP)
+    finally:
+        mount.close()

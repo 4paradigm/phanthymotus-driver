@@ -115,15 +115,14 @@ def test_recovered_vendor_parameters_clear_obsolete_error():
 
 
 def test_frame_sampling_uses_capture_intervals_despite_callback_jitter(monkeypatch):
-    from collections import deque
     import queue, threading
     source = object.__new__(m.RgbdCameraPlugin)
     source.managed = False
     source.lock = threading.RLock(); source.running = source.registered = True
     source.infos = {'color': info(), 'depth': info()}
     source.signature = source.geometry = None
-    source.frames = {'color': deque(maxlen=3), 'depth': deque(maxlen=3)}
-    source.pending = queue.Queue(maxsize=1); source.last_emit = 0.
+    source.color_monitor = None
+    source.pending = queue.Queue(maxsize=1)
     source.image_streams = {kind: dict(received=0, last_capture_ns=None, last_arrival_ns=None)
                             for kind in ('color', 'depth')}
     source.frame_interval_ns = 100_000_000
@@ -136,7 +135,7 @@ def test_frame_sampling_uses_capture_intervals_despite_callback_jitter(monkeypat
         msg = NS(width=640, height=480, header=NS(frame_id='optical',
                  stamp=NS(sec=stamp//10**9, nanosec=stamp%10**9)))
         source._image('color', msg); source._image('depth', msg)
-        if not source.pending.empty(): sampled.append(m._stamp(source.pending.get_nowait()[1]))
+        if not source.pending.empty(): sampled.append(m._stamp(source.pending.get_nowait()['depth'][0]))
     assert sampled == [1_000_000_000, 1_100_000_000, 1_200_000_000]
 
 
@@ -147,13 +146,12 @@ def test_frame_sampling_uses_capture_intervals_despite_callback_jitter(monkeypat
 @pytest.mark.parametrize('kind', ['color', 'depth'])
 def test_image_ingress_rejects_invalid_capture_age_before_pairing(monkeypatch, age, accepted, kind):
     import queue, threading
-    from collections import deque
     source = m.RgbdCameraPlugin.__new__(m.RgbdCameraPlugin)
     source.lock = threading.RLock(); source.running = source.registered = True
     source.managed = False; source.infos = {'color': info(), 'depth': info()}
     source.geometry = None; source.signature = None
-    source.frames = {'color': deque(maxlen=3), 'depth': deque(maxlen=3)}
-    source.pending = queue.Queue(maxsize=1); source.last_emit = 0
+    source.color_monitor = None
+    source.pending = queue.Queue(maxsize=1)
     source.image_streams = {stream: dict(received=0, last_capture_ns=None, last_arrival_ns=None)
                             for stream in ('color', 'depth')}
     source.frame_interval_ns = 100_000_000
@@ -163,7 +161,7 @@ def test_image_ingress_rejects_invalid_capture_age_before_pairing(monkeypatch, a
     msg = NS(width=640, height=480, header=NS(frame_id='optical',
              stamp=NS(sec=stamp//10**9, nanosec=stamp%10**9)))
     source._image(kind, msg)
-    assert bool(source.frames[kind]) is accepted
+    assert (not source.pending.empty()) is accepted
     assert source.image_streams[kind]['received'] == 1
 
 
@@ -184,7 +182,6 @@ def test_startup_recovers_shared_rgbd_clock_faults(
     import queue
     import sys
     import threading
-    from collections import deque
 
     source = m.RgbdCameraPlugin.__new__(m.RgbdCameraPlugin)
     source.lock = threading.RLock()
@@ -194,9 +191,8 @@ def test_startup_recovers_shared_rgbd_clock_faults(
     source.managed = False
     source.infos = {'color': info(), 'depth': info()}
     source.geometry = source.signature = None
-    source.frames = {kind: deque(maxlen=3) for kind in source.infos}
+    source.color_monitor = None
     source.pending = queue.Queue(maxsize=1)
-    source.last_emit = 0
     source.frame_interval_ns = 100_000_000
     source.image_streams = {kind: dict(received=0) for kind in source.infos}
     source.imu_samples = {}
@@ -220,7 +216,7 @@ def test_startup_recovers_shared_rgbd_clock_faults(
     now = 2_000_000_000
 
     def send(kind, stamp):
-        msg = NS(width=640, height=480, header=NS(frame_id='optical',
+        msg = NS(width=640, height=480, step=0, data=b'', header=NS(frame_id='optical',
                  stamp=NS(sec=stamp // 10**9, nanosec=stamp % 10**9)))
         source._image(kind, msg)
 
@@ -247,6 +243,8 @@ def test_startup_recovers_shared_rgbd_clock_faults(
         nonlocal monotonic
         if not block:
             return get(block=False)
+        if not source.pending.empty():
+            return get(block=False)
         monotonic = next(polls)
         if monotonic == 8.:
             source.stop_event.set()
@@ -263,13 +261,14 @@ def test_startup_recovers_shared_rgbd_clock_faults(
     if restart:
         assert not source.registered and not source.infos
         send('color', capture_ns)
-        assert not source.frames['color']
+        assert source.pending.empty()
         source.registered = True
         for kind in ('color', 'depth'):
             source._info(kind, info())
     for kind in ('color', 'depth'):
         send(kind, capture_ns)
-    assert tuple(map(m._stamp, source.pending.get_nowait())) == (capture_ns, capture_ns)
+    batch = source.pending.get_nowait()
+    assert {k: m._stamp(msg) for k, (msg, _) in batch.items()} == dict(color=capture_ns, depth=capture_ns)
 
 
 @pytest.mark.parametrize('focal,distortion,offset', [

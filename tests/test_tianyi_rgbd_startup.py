@@ -140,7 +140,7 @@ def test_stream_diagnostics_distinguish_received_paired_and_forwarded_captures(s
     assert streams['color']['received'] == 1
     assert streams['color']['last_capture_ns'] == stamp
     assert streams['depth']['received'] == 0
-    assert streams['paired_capture_ns'] == 0
+    assert not streams['color'].get('sampled_capture_ns')
     assert streams['forwarded'] == 0 and streams['last_publish_ns'] is None
     source.registered = True
     emit(source)

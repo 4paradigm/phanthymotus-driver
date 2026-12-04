@@ -946,9 +946,11 @@ class StatePlugin:
 class CameraPlugin:
     """Orbbec 头部 RGB 相机 — 独立编码线程避免阻塞executor"""
 
-    def __init__(self, plugin_config: dict, namespace: str, ros2, *, monitor_only=False):
+    def __init__(self, plugin_config: dict, namespace: str, ros2, *, shared_source=None):
         self._ns = namespace
-        self._monitor_only = monitor_only
+        self._monitor_only = shared_source is not None
+        if shared_source is not None:
+            shared_source.color_monitor = self._on_image_grab
         self._ros2 = ros2
         self._topic = f"/{namespace}/camera/head"
         self._running = False
@@ -977,10 +979,9 @@ class CameraPlugin:
         self._watchdog_restarts = 0      # 本次 arm 周期内看门狗重启过几次
         self._watchdog_gave_up = False   # 已经报过「放弃」，别刷屏
 
-        self._sub_node = Node("tianyi2_camera_sub", context=ros2.ctx_tianyi)
-        ros2.executor_tianyi.add_node(self._sub_node)
-
         if not self._monitor_only:
+            self._sub_node = Node("tianyi2_camera_sub", context=ros2.ctx_tianyi)
+            ros2.executor_tianyi.add_node(self._sub_node)
             self._pub_node = Node("tianyi2_camera_pub", context=ros2.ctx_core)
             ros2.executor_core.add_node(self._pub_node)
 
@@ -1054,7 +1055,7 @@ class CameraPlugin:
                 self._pub = self._pub_node.create_publisher(CompressedImage, self._topic, _LOW_LAT_QOS)
 
             # Subscribe - callback just grabs the frame, doesn't encode
-            if self._subscription is None:
+            if not self._monitor_only and self._subscription is None:
                 self._subscription = self._sub_node.create_subscription(
                     Image, "/ob_camera_head/color/image_raw", self._on_image_grab, _RELIABLE_QOS)
 
@@ -1854,7 +1855,7 @@ class _JsonSensor:
 
 class ImuPlugin(_JsonSensor):
     """Bridge the head Orbbec camera's accelerometer and gyroscope to Agent Core."""
-    def __init__(self, plugin_config, namespace, ros2):
+    def __init__(self, plugin_config, namespace, ros2, *, shared_source=None):
         self._running = False
         self._topic = f"/{namespace}/state/imu"
         self._last_pub = 0.0
@@ -1865,15 +1866,21 @@ class ImuPlugin(_JsonSensor):
             "reason": "waiting_for_upstream_imu",
         }
         self._subscriptions = []  # Keep rclpy subscriptions alive for the plugin lifetime.
+        self._sample_ready = threading.Condition()
+        self._pending_samples = {}
         self._pub_thread = None
         self._publish_lock = threading.RLock()
         self._camera_acceleration = None
         self._camera_acceleration_timestamp_ms = None
         self._camera_angular_velocity = None
         self._camera_angular_velocity_timestamp_ms = None
-        self._sub_node = Node("tianyi2_imu_sub", context=ros2.ctx_tianyi)
+        self._sub_node = None
+        if shared_source is None:
+            self._sub_node = Node("tianyi2_imu_sub", context=ros2.ctx_tianyi)
+            ros2.executor_tianyi.add_node(self._sub_node)
+        else:
+            shared_source.imu_observer = self._receive_shared_imu
         self._pub_node = Node("tianyi2_imu_pub", context=ros2.ctx_core)
-        ros2.executor_tianyi.add_node(self._sub_node)
         ros2.executor_core.add_node(self._pub_node)
         self._pub = self._pub_node.create_publisher(String, self._topic, _LOW_LAT_QOS)
 
@@ -1900,7 +1907,7 @@ class ImuPlugin(_JsonSensor):
             if self._pub_thread.is_alive():
                 raise RuntimeError('IMU display worker did not stop')
         self._running = True
-        if not self._subscriptions:
+        if self._sub_node is not None and not self._subscriptions:
             self._subscriptions = [
                 self._sub_node.create_subscription(
                     RosImu, "/ob_camera_head/accel/sample", self._on_camera_accel, _LOW_LAT_QOS),
@@ -1917,8 +1924,18 @@ class ImuPlugin(_JsonSensor):
     def stop(self):
         with self._publish_lock:
             self._running = False
+        with self._sample_ready:
+            self._pending_samples.clear()
+            self._sample_ready.notify()
         if self._pub_thread is not None:
             self._pub_thread.join(timeout=1)
+
+    def _receive_shared_imu(self, kind, msg):
+        # Keep dashboard socket writes off the camera-motion executor.
+        with self._sample_ready:
+            if self._running:
+                self._pending_samples[kind] = msg
+                self._sample_ready.notify()
 
     def _publish_camera_imu(self):
         """Publish only the samples actually received from the camera."""
@@ -1949,16 +1966,27 @@ class ImuPlugin(_JsonSensor):
             self._pub.publish(out)
 
     def _publish_snapshot_loop(self):
+        next_snapshot = time.monotonic()
         while self._running:
-            with self._publish_lock:
-                if not self._running:
-                    break
-                snapshot = dict(self._latest)
-                snapshot["timestamp_ms"] = int(time.time() * 1000)
-                out = String()
-                out.data = json.dumps(snapshot)
-                self._pub.publish(out)
-            time.sleep(0.5)
+            with self._sample_ready:
+                self._sample_ready.wait_for(lambda: self._pending_samples or not self._running,
+                                            timeout=max(0., next_snapshot - time.monotonic()))
+                samples, self._pending_samples = self._pending_samples, {}
+            for kind, msg in samples.items():
+                if kind == 'accel':
+                    self._on_camera_accel(msg)
+                else:
+                    self._on_camera_gyro(msg)
+            if time.monotonic() >= next_snapshot:
+                with self._publish_lock:
+                    if not self._running:
+                        break
+                    snapshot = dict(self._latest)
+                    snapshot["timestamp_ms"] = int(time.time() * 1000)
+                    out = String()
+                    out.data = json.dumps(snapshot)
+                    self._pub.publish(out)
+                next_snapshot = time.monotonic() + 0.5
 
     def _on_camera_accel(self, msg):
         self._camera_acceleration = {
@@ -2365,6 +2393,8 @@ class PointCloudPlugin:
         self._native_topic = f"/{namespace}/camera/head/points_native"
         self._native_metadata_topic = self._native_topic + "/metadata"
         self._native_lock = threading.Lock()
+        self._native_lifecycle = threading.Lock()
+        self._native_pool = self._native_write = None
         self._native_last = None
         self._native_hz = max(0.2, min(float(plugin_config.get("native_hz", 2.0)), 5.0))
         self._native_max_bytes = max(1024, min(int(plugin_config.get("native_max_bytes", 12_000_000)), 20_000_000))
@@ -2405,7 +2435,8 @@ class PointCloudPlugin:
                 "inputSchema": {"type": "object", "properties": {}}, **self._native_info()}
 
     def start(self):
-        with self._native_lock:
+        from concurrent.futures import ThreadPoolExecutor
+        with self._native_lifecycle, self._native_lock:
             if self._running:
                 return
             if not self._subscriptions_registered:
@@ -2429,11 +2460,17 @@ class PointCloudPlugin:
             self._native_generation = uuid4().hex
             self._native_evidence = self._native_error = None
             self._native_forwarded = 0
+            self._native_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tianyi-native-cloud")
             self._running = True
 
     def stop(self):
-        with self._native_lock:
-            self._running = False
+        with self._native_lifecycle:
+            with self._native_lock:
+                self._running = False
+                pool, self._native_pool = self._native_pool, None
+                self._native_write = None
+            if pool is not None:
+                pool.shutdown(wait=True)
     def _on_accel(self, msg):
         """Estimate display-frame up from the camera's stationary IMU vector."""
         # Optical raw coordinates are (right, down, forward); the renderer's
@@ -2489,26 +2526,31 @@ class PointCloudPlugin:
         supplies optional diagnostics, not an admission prerequisite.
         """
         with self._native_lock:
-            if not self._running or (self._native_last is not None and
-                    time.monotonic() - self._native_last < 1.0 / self._native_hz):
+            now = time.monotonic()
+            if (not self._running or self._native_write is not None and not self._native_write.done()
+                    or self._native_last is not None and now - self._native_last < 1.0 / self._native_hz):
                 return
-            from slam_pointcloud import native_cloud_evidence, frame_declaration
-            try:
-                evidence = native_cloud_evidence(msg, max_bytes=self._native_max_bytes)
-                # The original msg carries the vendor's frame/fields/stamp/data.
-                # Neither display transform nor receive-time restamp is applied.
-                self._native_pub.publish(msg)
-                sidecar = String(data=json.dumps(
-                    frame_declaration(evidence, self._native_generation),
-                    allow_nan=False))
-                self._native_metadata_pub.publish(sidecar)
-            except (ValueError, TypeError, AttributeError, OverflowError, RuntimeError) as error:
-                self._native_error = str(error)
-                return
-            self._native_last = time.monotonic()
-            self._native_forwarded += 1
-            self._native_evidence = evidence
-            self._native_error = None
+            self._native_last = now
+            self._native_write = self._native_pool.submit(self._write_native, msg)
+
+    def _write_native(self, msg):
+        from slam_pointcloud import native_cloud_evidence, frame_declaration
+        try:
+            evidence = native_cloud_evidence(msg, max_bytes=self._native_max_bytes)
+            if self._native_pub.publish(msg) is False:
+                raise RuntimeError("native point cloud bridge write failed")
+            with self._native_lock:
+                self._native_forwarded += 1
+                self._native_evidence = evidence
+            sidecar = String(data=json.dumps(
+                frame_declaration(evidence, self._native_generation), allow_nan=False))
+            if self._native_metadata_pub.publish(sidecar) is False:
+                raise RuntimeError("native point cloud metadata bridge write failed")
+            error = None
+        except (ValueError, TypeError, AttributeError, OverflowError, RuntimeError, OSError) as exc:
+            error = str(exc)
+        with self._native_lock:
+            self._native_error = error
 
     def _on_cloud(self, msg):
         if not self._running: return

@@ -83,18 +83,19 @@ def test_monitor_only_keeps_service_watchdog_without_second_rgb_publisher(monkey
     monkeypatch.setattr(CameraPlugin, '_ensure_orbbec_service', staticmethod(lambda: ensures.append(True)))
     ros = NS(ctx_tianyi=None, ctx_core=None, executor_tianyi=NS(add_node=lambda n: None),
              executor_core=NS(add_node=lambda n: None))
-    p = CameraPlugin({}, 'test', ros, monitor_only=True)
+    source = NS()
+    p = CameraPlugin({}, 'test', ros, shared_source=source)
     try:
         p.start(); p.start()
         assert publishers == [] and p._encode_thread is None
-        assert len(subscriptions) == 1 and ensures == [True]
+        assert not subscriptions and ensures == [True]
         assert p._watchdog_thread.is_alive()
-        subscriptions[0][2](object())
+        source.color_monitor(object())
         assert p._last_frame_at > 0 and p._latest_frame is None
         p.stop(); p._watchdog_thread.join(timeout=2)
         assert not p._watchdog_thread.is_alive()
         p.start()
-        assert len(subscriptions) == 1 and ensures == [True, True]
+        assert not subscriptions and ensures == [True, True]
         assert publishers == [] and p._encode_thread is None
     finally:
         p.stop()

@@ -18,6 +18,7 @@ import zlib
 
 import numpy as np
 
+from common.camera_info import build as build_camera_info
 from camera_mount import BodyMountSource
 from capture_clock import host_clock_reference
 
@@ -86,15 +87,15 @@ def make_geometry(color, depth, *, registered):
 
 
 def camera_declarations(root, geometry, clock, *, color_topic=None, depth_topic=None):
-    common = dict(schema='motus.camera/1', id=root + '/rectified',
+    common = dict(id=root + '/rectified',
                   width=640, height=480, K=geometry['K'].ravel().tolist(), D=[0.] * 5,
                   distortion_model='pinhole', source='derived-from-K',
                   vendor=dict(frame_id=geometry['frame_id'], clock_id=clock,
                               registration='registered_rectified',
                               registration_source='orbbec_hw_registered_common_optical_rays',
                               timestamp_semantics='source_capture_mapped'))
-    color = dict(deepcopy(common), topic=color_topic or root + '/color', format='image/jpeg')
-    depth = dict(deepcopy(common), topic=depth_topic or root + '/depth', format='image/depth-zlib')
+    color = build_camera_info(**common, topic=color_topic or root + '/color', format='image/jpeg')
+    depth = build_camera_info(**common, topic=depth_topic or root + '/depth', format='image/depth-zlib')
     depth['vendor'].update(depth_unit='mm', depth_source='measured')
     return [color, depth]
 
@@ -123,6 +124,11 @@ class _MountNode:
 class _TianyiBodyMount(BodyMountSource):
     """Release TF subscriptions only after their executor has finished taking messages."""
     def __init__(self, context, output, root, **kwargs):
+        if kwargs.get('capture_evidence') is not None:
+            # The certificate contains the exact transform for this capture.
+            self._executor = None
+            super().__init__(_MountNode(None, output), root, **kwargs)
+            return
         from rclpy.executors import SingleThreadedExecutor
         from rclpy.node import Node
         with ExitStack() as rollback:
@@ -152,6 +158,7 @@ class _TianyiBodyMount(BodyMountSource):
 
     def close(self):
         if self._executor is None:
+            super().close()
             return
         self._stop_tf.set()
         self._executor.wake()
@@ -167,6 +174,7 @@ class _TianyiBodyMount(BodyMountSource):
 _MIN_IMAGE_AGE_NS = -50_000_000
 _MAX_IMAGE_AGE_NS = 500_000_000
 _STARTUP_CLOCK_MIN_FRAMES = 15
+_IMAGE_PAIR_SKEW_NS = 20_000_000
 
 
 def _fresh_images(*images, reserve_ns=0):
@@ -203,11 +211,12 @@ class RgbdCameraPlugin:
         self.image_subscriptions = set()
         self.geometry = None
         self.infos, self.signature = {}, None
-        self.frames = {'color': deque(maxlen=3), 'depth': deque(maxlen=3)}
+        self.color_monitor = None
+        self.imu_observer = None
+        self.imu_subscriptions = set()
         self.pending = queue.Queue(maxsize=1)
         self.worker = None
         self.stop_event = threading.Event()
-        self.last_emit = 0
         self.count = 0
         self.image_streams = {kind: dict(received=0, last_capture_ns=None, last_arrival_ns=None)
                               for kind in ('color', 'depth')}
@@ -340,6 +349,8 @@ class RgbdCameraPlugin:
         with self.lifecycle_lock:
             with self.lock, self.imu_lock:
                 if kind in self.clients and self.running:
+                    if kind == 'imu':
+                        self._attach_imu()
                     return
             if not self.running:
                 self.stop()
@@ -347,7 +358,8 @@ class RgbdCameraPlugin:
                 self.clients[kind] = self.sub_node.get_clock().now().nanoseconds
                 self.client_epochs[kind] = uuid.uuid4().hex
                 if kind in self.image_streams:
-                    self.image_streams[kind].update(forwarded=0, last_publish_ns=None)
+                    self.image_streams[kind].update(forwarded=0, last_publish_ns=None, sampled_capture_ns=0)
+                    self.image_streams[kind].pop('resume_at_ns', None)
                     if kind == 'depth':
                         self.last_depth_timing = None
                 if kind == 'imu':
@@ -373,9 +385,9 @@ class RgbdCameraPlugin:
             if last:
                 self.stop()
 
-    def _publishes(self, kind, stamp, epochs=None):
+    def _publishes(self, kind, stamp, epoch=None):
         return not self.managed or (kind in self.clients and stamp >= self.clients[kind] and
-            (epochs is None or epochs.get(kind) == self.client_epochs[kind]))
+            (epoch is None or epoch == self.client_epochs[kind]))
 
     def get_tool(self):
         return {'name': 'camera_rgbd', 'type': 'sensor',
@@ -439,6 +451,8 @@ class RgbdCameraPlugin:
                                        'waiting for source images to validate rectified RGB-D geometry')
             elif not forwarded or self.error:
                 stage, reason = 'first_calibrated_output', self.error or 'waiting for first calibrated RGB-D output'
+            elif published is not None and time.time_ns() - published > max(_MAX_IMAGE_AGE_NS, 2 * self.frame_interval_ns):
+                stage, reason = 'output_stale', 'no recent calibrated ' + (kind or 'image') + ' output'
             else:
                 stage, reason = 'ready', None
             return dict(state='available' if stage == 'ready' else 'unavailable', stage=stage,
@@ -446,7 +460,7 @@ class RgbdCameraPlugin:
                         camera_info=infos, rectified_geometry_ready=self.geometry is not None,
                         first_calibrated_output=forwarded > 0,
                         streams=dict({kind: dict(value) for kind, value in getattr(self, 'image_streams', {}).items()},
-                                     paired_capture_ns=getattr(self, 'last_emit', 0), forwarded=forwarded,
+                                     forwarded=forwarded,
                                      last_publish_ns=published,
                                      last_depth_timing=getattr(self, 'last_depth_timing', None)))
 
@@ -461,6 +475,8 @@ class RgbdCameraPlugin:
                 if self._camera_executor is not None and self._camera_shutdown.is_set():
                     raise RuntimeError(self.error or 'camera callback executor stopped; restart the driver')
                 if self.running:
+                    if 'imu' in self.clients:
+                        self._attach_imu()
                     return
             if self.worker is not None:
                 self.stop()
@@ -470,7 +486,7 @@ class RgbdCameraPlugin:
                         self.color_pub = self.pub_node.create_publisher(CompressedImage, self.color_topic, qos_profile_sensor_data)
                     if self.depth_pub is None:
                         self.depth_pub = self.pub_node.create_publisher(CompressedImage, self.depth_topic, qos_profile_sensor_data)
-                    # Keep one adjacent frame for pairing without draining five old images after a callback stall.
+                    # Keep the latest images without draining a long backlog after a callback stall.
                     image_qos = copy(qos_profile_sensor_data)
                     image_qos.depth = 2
                     for kind in ('color', 'depth'):
@@ -489,7 +505,6 @@ class RgbdCameraPlugin:
                 self.geometry = None
                 self.signature = None
                 self.infos.clear()
-                self.last_emit = 0
                 self.count = 0
                 self.image_streams = {kind: dict(received=0, last_capture_ns=None, last_arrival_ns=None)
                                       for kind in ('color', 'depth')}
@@ -530,20 +545,29 @@ class RgbdCameraPlugin:
             from sensor_msgs.msg import Imu
             from std_msgs.msg import String
             from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
-            from tf2_ros import Buffer, TransformListener
-            self.imu_buffer = Buffer()
-            self.imu_listener = TransformListener(self.imu_buffer, self.imu_node)
-            self.imu_pub = self.pub_node.create_publisher(String, self.root + '/imu', qos_profile_sensor_data)
             # Keep 200 ms of 100 Hz history across short callback stalls. Deeper
             # queues accumulate stale captures under mixed sensor load instead
             # of catching up. Admission still rejects captures over 500 ms old.
             motion_qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT)
             for kind in ('gyro', 'accel'):
-                self.imu_node.create_subscription(Imu, '/ob_camera_head/' + kind + '/sample',
-                    lambda msg, k=kind: self._imu(k, msg), motion_qos)
+                if kind not in self.imu_subscriptions:
+                    self.imu_node.create_subscription(Imu, '/ob_camera_head/' + kind + '/sample',
+                        lambda msg, k=kind: self._motion_sample(k, msg), motion_qos)
+                    self.imu_subscriptions.add(kind)
+            from tf2_ros import Buffer, TransformListener
+            if not hasattr(self, 'imu_listener'):
+                self.imu_buffer = Buffer()
+                self.imu_listener = TransformListener(self.imu_buffer, self.imu_node)
+            self.imu_pub = self.pub_node.create_publisher(String, self.root + '/imu', qos_profile_sensor_data)
             self.imu_attached = True
         except Exception as error:
             self.imu_reason = 'camera motion unavailable: ' + str(error)
+
+    def _motion_sample(self, kind, msg):
+        if self.imu_observer is not None:
+            self.imu_observer(kind, msg)
+        if self.imu_attached:
+            self._imu(kind, msg)
 
     def _imu_extrinsics(self, msg):
         from rclpy.time import Time
@@ -642,8 +666,9 @@ class RgbdCameraPlugin:
                         raise ValueError('camera motion capture became stale during TF processing')
                     from std_msgs.msg import String
                     if self._publishes('imu', gyro_stamp):
-                        self.imu_pub.publish(String(data=json.dumps(packet, allow_nan=False)))
                         self.imu_publication_attempts += 1
+                        if self.imu_pub.publish(String(data=json.dumps(packet, allow_nan=False))) is False:
+                            raise RuntimeError('IMU bridge write failed')
                         if self.imu_last_stamp:
                             self.imu_max_capture_gap_ns = max(self.imu_max_capture_gap_ns, gyro_stamp-self.imu_last_stamp)
                     self.imu_last_stamp = gyro_stamp
@@ -712,10 +737,13 @@ class RgbdCameraPlugin:
                 self.infos[kind] = msg
 
     def _image(self, kind, msg):
+        if kind == 'color' and self.color_monitor is not None:
+            self.color_monitor(msg)
         with self.lock:
             if not self.running:
                 return
             stream = self.image_streams[kind]
+            previous = stream.get('last_capture_ns')
             capture, arrival = _stamp(msg), time.time_ns()
             age = arrival - capture
             future_streak = (stream.get('future_streak', 0) + 1
@@ -729,31 +757,48 @@ class RgbdCameraPlugin:
             try:
                 signature = tuple((tuple(self.infos[k].k), tuple(self.infos[k].d), self.infos[k].width,
                                    self.infos[k].height, self.infos[k].header.frame_id) for k in ('color', 'depth'))
-                if signature != self.signature:
-                    if self.signature is not None:
-                        raise ValueError('source calibration changed; restart RGB-D source')
+                if self.signature is not None and signature != self.signature:
+                    raise ValueError('source calibration changed; restart RGB-D source')
+                info = self.infos[kind]
+                if msg.header.frame_id != info.header.frame_id or msg.width != info.width or msg.height != info.height:
+                    if self.managed and kind not in self.clients:
+                        return
+                    raise ValueError('source image geometry differs from calibration')
+                if self.signature is None:
                     self.geometry = make_geometry(self.infos['color'], self.infos['depth'], registered=self.registered)
                     self.signature = signature
-                if (msg.header.frame_id != self.geometry['frame_id'] or
-                        msg.width != self.infos[kind].width or msg.height != self.infos[kind].height):
-                    raise ValueError('source image geometry differs from calibration')
-                if self.managed and not self.clients.keys() & {'color', 'depth'}:
+                last = stream.get('sampled_capture_ns', 0)
+                if not self._publishes(kind, capture) or capture - last < self.frame_interval_ns:
                     return
-                self.frames[kind].append(msg)
-                color, depth = self.frames['color'], self.frames['depth']
-                while color and depth:
-                    delta = _stamp(color[0]) - _stamp(depth[0])
-                    if abs(delta) <= 20_000_000:
-                        pair = color.popleft(), depth.popleft()
-                        if _stamp(pair[1]) - self.last_emit >= self.frame_interval_ns:
-                            try:
-                                self.pending.get_nowait()
-                            except queue.Empty:
-                                pass
-                            self.pending.put_nowait(pair + (dict(self.client_epochs),) if self.managed else pair)
-                            self.last_emit = _stamp(pair[1])
-                        break
-                    (color if delta < 0 else depth).popleft()
+                peer = 'depth' if kind == 'color' else 'color'
+                peer_stream = self.image_streams[peer]
+                peer_stamp = peer_stream.get('sampled_capture_ns', 0)
+                skew = capture - peer_stamp
+                if capture < stream.get('resume_at_ns', 0) and abs(skew) > _IMAGE_PAIR_SKEW_NS:
+                    # Either callback may arrive first. Align only streams
+                    # whose native captures actually overlap in this interval.
+                    peer_raw = peer_stream.get('last_capture_ns')
+                    if peer_raw and any(abs(peer_raw - stamp) <= _IMAGE_PAIR_SKEW_NS
+                                        for stamp in (capture, previous) if stamp is not None):
+                        return
+                # A fresh but late frame may have missed a sample selected by
+                # its peer. Publish it now, then rejoin the common cadence
+                # after this stream's minimum interval; no peer is required.
+                if (peer_stamp >= last + self.frame_interval_ns - _IMAGE_PAIR_SKEW_NS
+                        and _IMAGE_PAIR_SKEW_NS < skew < self.frame_interval_ns
+                        and (not self.managed or peer in self.clients)):
+                    stream['resume_at_ns'] = peer_stamp + 2 * self.frame_interval_ns
+                else:
+                    stream.pop('resume_at_ns', None)
+                # Keep one latest sample per output. A busy worker may already
+                # have taken the previous batch. Neither input waits for its peer.
+                try:
+                    batch = self.pending.get_nowait()
+                except queue.Empty:
+                    batch = {}
+                batch[kind] = (msg, self.client_epochs.get(kind) if self.managed else None)
+                self.pending.put_nowait(batch)
+                stream['sampled_capture_ns'] = capture
             except (ValueError, TypeError) as error:
                 with self.imu_lock:
                     self.error = str(error)
@@ -807,8 +852,10 @@ class RgbdCameraPlugin:
             self._startup_clock_restart_requested = self._startup_clock_restarting = True
             self.registered = False
             self.geometry = self.signature = None
-            self.last_emit = 0
-            for samples in (*self.frames.values(), *self.imu_samples.values()):
+            for stream in self.image_streams.values():
+                stream.pop('sampled_capture_ns', None)
+                stream.pop('resume_at_ns', None)
+            for samples in self.imu_samples.values():
                 samples.clear()
             try:
                 self.pending.get_nowait()
@@ -826,9 +873,38 @@ class RgbdCameraPlugin:
                 self.parameter_values = {}
                 self._startup_clock_restarting = False
 
-    def _work(self):
+    def _encode_image(self, kind, image, zlib_compress):
         import cv2
         from sensor_msgs.msg import CompressedImage
+        bpp = 3 if kind == 'color' else 2
+        if (image.width <= 0 or image.height <= 0 or image.step < image.width * bpp
+                or len(image.data) != image.height * image.step):
+            return None
+        pixels = np.frombuffer(image.data, np.uint8).reshape(image.height, image.step)[:, :image.width * bpp]
+        output = CompressedImage()
+        output.header = deepcopy(image.header)
+        g = self.geometry
+        if kind == 'color':
+            if image.encoding not in ('rgb8', 'bgr8'):
+                return None
+            rgb = pixels.reshape(image.height, image.width, 3)
+            if image.encoding == 'rgb8':
+                rgb = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            rectified = cv2.remap(rgb, g['color_x'], g['color_y'], cv2.INTER_LINEAR)
+            ok, jpg = cv2.imencode('.jpg', rectified, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            if not ok:
+                raise ValueError('RGB-D color encoding failed')
+            output.format, output.data = 'jpeg', array('B', jpg.tobytes())
+        else:
+            if image.encoding != '16UC1' or image.is_bigendian:
+                return None
+            z16 = pixels.copy().view('<u2').reshape(image.height, image.width)
+            metric = cv2.remap(z16, g['depth_x'], g['depth_y'], cv2.INTER_NEAREST)
+            output.format = '16UC1; compressedDepth zlib'
+            output.data = array('B', zlib_compress(metric.astype('<u2', copy=False).tobytes(), 1))
+        return output
+
+    def _work(self):
         try:
             from deflate import zlib_compress
             compression_backend = 'libdeflate'
@@ -838,76 +914,56 @@ class RgbdCameraPlugin:
         while not self.stop_event.is_set():
             self.body_mount.retry_pending()
             try:
-                item = self.pending.get(timeout=.1)
-                color, depth = item[:2]
-                epochs = item[2] if len(item) == 3 else None
+                batch = self.pending.get(timeout=.1)
             except queue.Empty:
                 self._recover_startup_clock()
                 continue
             try:
                 started_ns = time.time_ns()
                 started = time.monotonic()
-                if not _fresh_images(color, depth):
+                outputs = {}
+                for kind, (image, epoch) in batch.items():
+                    with self.lock:
+                        wanted = self._publishes(kind, _stamp(image), epoch)
+                    if wanted and _fresh_images(image):
+                        output = self._encode_image(kind, image, zlib_compress)
+                        if output is not None:
+                            outputs[kind] = output
+                if not outputs:
                     continue
-                if (color.encoding not in ('rgb8', 'bgr8') or depth.encoding != '16UC1' or depth.is_bigendian or
-                        any(img.width <= 0 or img.height <= 0 or img.step < img.width * bpp or
-                            len(img.data) != img.height * img.step for img, bpp in ((color, 3), (depth, 2)))):
-                    continue
-                rgb = np.frombuffer(color.data, np.uint8).reshape(color.height, color.step)[:, :color.width*3].reshape(color.height, color.width, 3)
-                if color.encoding == 'rgb8':
-                    rgb = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                z16 = np.frombuffer(depth.data, np.uint8).reshape(depth.height, depth.step)[:, :depth.width*2].copy().view('<u2').reshape(depth.height, depth.width)
-                g = self.geometry
-                rectified = cv2.remap(rgb, g['color_x'], g['color_y'], cv2.INTER_LINEAR)
-                metric = cv2.remap(z16, g['depth_x'], g['depth_y'], cv2.INTER_NEAREST)
-                ok, jpg = cv2.imencode('.jpg', rectified, [cv2.IMWRITE_JPEG_QUALITY, 90])
-                if not ok:
-                    raise ValueError('RGB-D color encoding failed')
-                out_color, out_depth = CompressedImage(), CompressedImage()
-                out_color.header, out_depth.header = deepcopy(color.header), deepcopy(depth.header)
-                out_color.format, out_color.data = 'jpeg', array('B', jpg.tobytes())
-                out_depth.format = '16UC1; compressedDepth zlib'
-                out_depth.data = array('B', zlib_compress(metric.astype('<u2', copy=False).tobytes(), 1))
                 encoded = time.monotonic()
-                # Exact capture TF remains optional for RGB-D publication.
                 wait_s = self.capture_tf_wait_s
-                if self.count and wait_s and _fresh_images(color, depth, reserve_ns=round(wait_s * 1e9) + 20_000_000):
-                    self.body_mount.wait_for_capture(max(_stamp(color), _stamp(depth)), timeout_s=wait_s)
+                if self.count and wait_s and _fresh_images(*outputs.values(), reserve_ns=round(wait_s * 1e9) + 20_000_000):
+                    self.body_mount.wait_for_capture(max(map(_stamp, outputs.values())), timeout_s=wait_s)
                 tf_ready = time.monotonic()
-                # Release waits for writes from the old attachment; control routing and
-                # image callbacks only take the state lock and stay responsive.
                 with self.image_publish_lock:
                     with self.lock:
-                        if not self.running or self.stop_event.is_set() or not _fresh_images(color, depth):
+                        if not self.running or self.stop_event.is_set():
                             continue
-                        publish_color = self._publishes('color', _stamp(color), epochs)
-                        publish_depth = self._publishes('depth', _stamp(depth), epochs)
-                    mount_stamps = set()
-                    if publish_color:
-                        mount_stamps.add(_stamp(color))
-                    if publish_depth:
-                        mount_stamps.add(_stamp(depth))
-                    for stamp in sorted(mount_stamps):
+                        outputs = {kind: msg for kind, msg in outputs.items()
+                                   if self._publishes(kind, _stamp(msg), batch[kind][1]) and _fresh_images(msg)}
+                    for stamp in sorted({_stamp(msg) for msg in outputs.values()}):
                         self.body_mount.publish(stamp)
-                    color_sent = publish_color and self.color_pub.publish(out_color) is not False
-                    depth_sent = publish_depth and self.depth_pub.publish(out_depth) is not False
-                    if not (color_sent or depth_sent):
-                        continue
-                    with self.lock:
+                    first_sent = True
+                    for kind, msg in outputs.items():
+                        publisher = self.color_pub if kind == 'color' else self.depth_pub
+                        if not _fresh_images(msg) or publisher.publish(msg) is False:
+                            continue
                         published = time.time_ns()
-                        for kind, sent in (('color', color_sent), ('depth', depth_sent)):
-                            if sent:
-                                stream = self.image_streams[kind]
-                                stream['forwarded'] = stream.get('forwarded', 0) + 1
-                                stream['last_publish_ns'] = published
-                        if depth_sent:
-                            self.last_depth_timing = dict(
-                                capture_ns=_stamp(depth), worker_started_ns=started_ns,
-                                published_ns=published, compression_backend=compression_backend,
-                                prepare_ms=round((encoded - started) * 1000, 1),
-                                tf_wait_ms=round((tf_ready - encoded) * 1000, 1))
-                        self.count += 1
-                        self.last_publish_ns = published
+                        with self.lock:
+                            stream = self.image_streams[kind]
+                            stream['forwarded'] = stream.get('forwarded', 0) + 1
+                            stream['last_publish_ns'] = published
+                            if kind == 'depth':
+                                self.last_depth_timing = dict(
+                                    capture_ns=_stamp(msg), worker_started_ns=started_ns,
+                                    published_ns=published, compression_backend=compression_backend,
+                                    prepare_ms=round((encoded - started) * 1000, 1),
+                                    tf_wait_ms=round((tf_ready - encoded) * 1000, 1))
+                            if first_sent:
+                                self.count += 1
+                                first_sent = False
+                            self.last_publish_ns = published
             except Exception as error:
                 with self.lock, self.imu_lock:
                     self.error = str(error)
@@ -932,8 +988,6 @@ class RgbdCameraPlugin:
                     self.body_mount.close()
                 for samples in self.imu_samples.values():
                     samples.clear()
-                for frames in self.frames.values():
-                    frames.clear()
                 while True:
                     try:
                         self.pending.get_nowait()
@@ -946,7 +1000,7 @@ class RgbdCameraPlugin:
             deadline = time.monotonic() + 10.
             while time.monotonic() < deadline:
                 with self.lock:
-                    if not self.running or (self.geometry is not None and self.count > 0 and not self.error):
+                    if not self.running or self._source_status()['state'] == 'available':
                         break
                 time.sleep(.05)
         elif action == 'stop':
@@ -1028,8 +1082,7 @@ class RgbdInputCard:
             while time.monotonic() < deadline:
                 with self.source.lock:
                     ready = (self.source._imu_status()['state'] == 'available' if self.kind == 'imu' else
-                             self.source.registered and self.source.geometry is not None
-                             and self.source.image_streams[self.kind].get('forwarded', 0) > 0 and not self.source.error)
+                             self.source._source_status(self.kind)['state'] == 'available')
                     if ready or not self.source.running or self.source.client_epochs.get(self.kind) != epoch:
                         break
                 time.sleep(.05)

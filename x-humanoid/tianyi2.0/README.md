@@ -13,8 +13,8 @@ is zlib-compressed 640x480 little-endian uint16 millimetres; zero is invalid
 depth. Consumers must support `image/depth-zlib`.
 
 Both RGB and depth follow `plugins.camera_depth.hz` (default 8 Hz). The source
-keeps the newest paired frames and limits publication by capture time; the
-source camera and available CPU/network determine the actual rate. The shared
+keeps the newest frame from each active stream and limits its publication by
+capture time. The source camera and available CPU/network determine the actual rate. The shared
 source rectifies RGB and depth into a common valid centered 4:3 field with
 updated pinhole intrinsics. It preserves capture timing and requires the
 camera's global time mode. See [RGB-D input for generic visual odometry](#rgb-d-input-for-generic-visual-odometry)
@@ -30,8 +30,8 @@ for this hardware-depth path. Restart the connected camera/VOP/Navi chain so
 its startup snapshots use the current dimensions and calibration.
 
 The image cards report their calibrated geometry through `camera_info` and
-wait for calibration and the first paired output before reporting startup
-success. Software calibration and payload tests do not establish physical
+wait for both native camera calibrations and their own first published image
+before reporting startup success. Software calibration and payload tests do not establish physical
 distance accuracy. Keep the servo paused while checking reported target
 distance against lens-to-target tape measurements at 1, 1.5, and 2 metres,
 both centrally and off-centre, before testing approach/stop behaviour.
@@ -307,16 +307,15 @@ properties for a planner to consume, not operator tuning knobs. Tianyi leaves
 the block absent until the response has been measured or obtained from a
 traceable vendor specification; it does not publish guessed timing values.
 
-Tianyi admits observations up to 800 ms old. In two November 24, 2026
-recordings of the navigation command topic, 413 of 800
-and 37 of 119 nonzero commands used observations older than 600 ms.
-In the 800-command recording, 305 of the 413 were within the new 800 ms limit.
-The largest ages were 1195.65 ms and 1148.99 ms, respectively. Age here is
-the DDS command source timestamp minus the command's `obs_stamp_ms`.
-These measurements characterize the input delay. Physical stopping distance
-requires a separate measurement.
+Tianyi admits observations up to and including 1000 ms old. At DDS publication,
+1120 of 1162 nonzero commands in the November 24 afternoon recording and 769
+of 800 in the evening recording were within 1000 ms. At 800 ms those counts
+were 985 and 692. Age is the DDS publication timestamp minus `obs_stamp_ms`;
+delivery and processing can increase the age before the driver checks it.
+These recordings characterize input delay. Physical stopping distance requires
+a separate measurement.
 
-Input TTL and observation age (800ms) are admission checks: an already-stale
+Input TTL and observation age (1000ms) are admission checks: an already-stale
 command is dropped and cannot resume motion or renew the watchdog. Once
 admitted, a command no longer stops motion at its producer's per-frame TTL
 (commonly 200ms). Its execution deadline ends 500ms after the original
@@ -330,9 +329,9 @@ without cancelling the held SDK action or its firmware heartbeat. A fresh
 accepted frame can then update the same action directly. If no new valid frame
 arrives for 1000ms, the action is cancelled and its heartbeat stops.
 IPC, local queue and SDK reply time consume the original receive budgets,
-never renew them. A detection older than 800ms is never admitted, however
+never renew them. A detection older than 1000ms is never admitted, however
 many new packets reuse it. `control_interface.rate.watchdog_ms` reports 500 and
-`max_obs_age_ms` reports 800 (admission). Navi sets its velocity-feedback gap
+`max_obs_age_ms` reports 1000 (admission). Navi sets its velocity-feedback gap
 from its own configuration, which defaults to 300ms. Deploy Python and the native
 worker together; staged stopping requires the worker's advertised capability.
 Python uses the original monotonic receipt time for its silence watchdog; the
@@ -496,7 +495,7 @@ live lease updates the held SDK action to zero without cancelling it, so a
 following fresh command can update the same action. A zero received while idle
 is a no-op. Lifecycle stop/pause/handover still cancels immediately; the 500ms
 receive watchdog first commands zero and the one-second cancellation deadline
-then cancels a silent stream. The 800ms observation admission limit still
+then cancels a silent stream. The 1000ms observation admission limit still
 rejects stale commands.
 
 Configure loco_servo exposes live settings via `action: config`:
@@ -984,15 +983,18 @@ the calibrated computation path. Both images use a common valid centered 4:3
 field with updated K, cropping rays outside either lens instead of adding black
 padding or stretching RGB alone. The field of view may narrow. Both streams
 follow `plugins.camera_depth.hz` (default 8 Hz), including the RGB display.
-The original RGB service/watchdog remains active without a second JPEG publisher
-or encoder. `vision_capture` still captures the original raw photo/video stream.
+The native color callback also feeds the original RGB watchdog.
+`vision_capture` still captures the original raw photo/video stream.
 
 Each image card waits up to ten seconds for registration/time parameters,
-calibration and first pair before source startup returns. Color is sampled
-using its distortion and intrinsics onto the registered depth optical rays;
-both cards declare the common pinhole K on their actual output topics and
-retain source headers. Connect registered RGB and the original depth output
-to Perception's `rgbd_odometry`. The same depth output feeds Point Cloud with
+both native `CameraInfo` messages and its own first calibrated publication.
+After calibration, each card can publish fresh images while the other native
+stream is missing. A newly attached or resumed stream joins the active
+sibling's sampling phase when possible. Each output retains its original
+capture header. Consumers that require a synchronized RGB-D observation pair
+these headers. Color is sampled using its distortion and intrinsics onto the
+registered depth optical rays. Both cards declare the common pinhole K.
+Connect registered RGB and the original depth output to Perception's `rgbd_odometry`. The same depth output feeds Point Cloud with
 `metric_cloud=true`; its `sensor/pointcloud2` and the odometry's `state/odom`
 feed SLAM in the common camera frame. Existing display pointcloud packets are
 not metric SLAM inputs. This uses the existing runtime identical-frame route,
@@ -1010,9 +1012,10 @@ no source image payloads or history. Full source restarts require new
 `CameraInfo` messages; prior-start calibration is discarded. A pending parameter
 response is reported as waiting and is not automatically cancelled or retried.
 `source_status.streams` reports per-start color/depth receive counts and last
-capture/arrival times, the latest paired capture, forwarded-pair count and last
-publication time. These bounded counters distinguish missing callbacks,
-unmatched captures and stalled output without including image payloads.
+capture/arrival times. Each image stream records its selected capture timestamp
+(`sampled_capture_ns`), successful publication count and last publication time.
+A previously ready card reports `output_stale` after the longer of 500 ms and
+two configured output periods without a successful publication.
 `imu_status.publication_attempts` counts local publish calls that returned
 successfully; `max_capture_gap_ns` tracks their largest capture interval. These
 do not certify downstream delivery or cover an ongoing interruption before its
@@ -1022,7 +1025,10 @@ The existing `imu` card keeps its display output and appends the named optional
 `camera_imu` port (`sensor/imu`) on `/<ns>/camera/rgbd/imu`. It publishes
 `motus.imu/1` JSON through
 `std_msgs/String`, using the existing `/ob_camera_head/{gyro,accel}/sample`
-streams. Each raw vector keeps its actual source frame and capture timestamp;
+streams. One native subscription per stream feeds the display and computation.
+The display can show either raw vector before TF or calibration is ready.
+Its worker caps sample updates at 30 Hz and emits a snapshot every 0.5 s.
+Each raw vector keeps its actual source frame and capture timestamp;
 separate timestamped TF rotations express both source frames in the RGB-D
 camera optical frame. It reuses the RGB-D global header clock gate and pairs
 motion captures within 20 ms. Missing streams, TF, calibration or fresh captures
@@ -1044,9 +1050,9 @@ With IMU enabled, the camera input node runs on its own single-threaded
 executor in the existing vendor ROS context. It remains alive across source
 stop/start so stopped subscriptions discard old input; context shutdown stops
 the executor. Callback failure makes the source unavailable and requires a
-Driver restart. IMU-disabled sources retain the shared executor. Sampling uses
-depth capture time and the original `plugins.camera_depth.hz` limit (default
-8 Hz); arrival jitter does not change that sampling clock. This is a rate
+Driver restart. Images use their own source executor. Both image outputs sample by their
+own capture timestamps at the configured `plugins.camera_depth.hz` limit
+(default 8 Hz). This is a rate
 limit, not an exact delivery guarantee. Compressed payloads use ROS byte arrays to
 avoid Python's per-byte message setter validation without changing encoding.
 
@@ -1054,8 +1060,8 @@ The internal sidecar publishes `motus.camera_mount/1` JSON on
 `camera/rgbd/body_mount`. Both RGB-D `camera_info.vendor.body_mount`
 entries declare this topic automatically, so the generic consumer needs no
 manual body matrix or extra input wire. Each packet queries TF from the actual
-rectified optical frame into `base_link` at the original depth capture
-nanoseconds and is published before its matching images. `CAMERA_BODY_FRAME`
+rectified optical frame into `base_link` at the original image capture
+timestamp and is published before its matching image. `CAMERA_BODY_FRAME`
 can select another body frame name; it does not supply a transform. The
 `matrix` field is a 4×4 body-from-camera transform with translations in metres.
 Head motion is supported by querying every capture rather than freezing a
@@ -1067,7 +1073,7 @@ discard stopped input. Capture and per-card queue epochs prevent buffered
 frames from crossing a restart. IMU restart requires fresh gyro and accel.
 Depth geometry/clock failure stops shared depth rather than falling back to
 display-only pixels or arrival timestamps. Optional IMU/body-TF failure is
-reported separately and does not stop valid image pairs.
+reported separately while healthy image streams keep publishing.
 
 Canvas migration: replace old `camera_rgbd` connections with `camera_head`'s
 single original RGB port, the single original `camera_depth` port and optional
@@ -1080,7 +1086,7 @@ hardware IMU results do not validate this new card lifecycle or performance.
 Missing TF, invalid frames/timestamps or unavailable `tf2_ros` produce an
 explicit unavailable packet without a held matrix; images and IMU continue.
 Before publication, the image worker gives native TF a bounded 150 ms delivery wait
-for the latest capture in the pair, outside the camera lock so the shared
+for the latest capture selected for publication, outside the camera lock so the shared
 executor can deliver TF. It then performs the original exact-time lookup for
 each published capture and rechecks stop/client epochs. This delivery wait
 does not relax synchronization accuracy or permit latest/held transforms;
