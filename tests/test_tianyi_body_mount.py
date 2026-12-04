@@ -73,7 +73,7 @@ def source(monkeypatch):
     context = CameraContext()
     ros = NS(ctx_tianyi=context, ctx_core='output-domain', executor_tianyi=NS(add_node=lambda n: None),
              executor_core=NS(add_node=lambda n: None))
-    plugin = m.RgbdCameraPlugin({'imu_enabled': False}, 'test', ros)
+    plugin = m.RgbdCameraPlugin({'imu_enabled': False, 'body_mount_fixed_matrix': None}, 'test', ros)
     worker = plugin._work
     plugin._work = lambda: None
     plugin.start()

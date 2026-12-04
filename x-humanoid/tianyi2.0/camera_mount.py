@@ -1,5 +1,6 @@
 """Optional capture-time TF evidence; never a camera owner or calibration claim."""
 from collections import OrderedDict
+from copy import deepcopy
 import json
 import math
 import threading
@@ -7,6 +8,36 @@ import time
 import uuid
 
 from common.control import rotation as _rotation
+
+
+def _validate_fixed_matrix(fixed_matrix):
+    """Validate a finite rigid 4x4 transform matrix (det(R)=+1, R^T R=I, bottom=[0,0,0,1])."""
+    try:
+        rows = [list(row) for row in fixed_matrix]
+    except TypeError:
+        raise ValueError('fixed camera mount must be a finite rigid 4x4 matrix') from None
+    if len(rows) != 4 or any(len(row) != 4 for row in rows):
+        raise ValueError('fixed camera mount must be a finite rigid 4x4 matrix')
+    try:
+        mat = [[float(v) for v in row] for row in rows]
+    except (TypeError, ValueError):
+        raise ValueError('fixed camera mount must be a finite rigid 4x4 matrix') from None
+    if any(not math.isfinite(v) for row in mat for v in row):
+        raise ValueError('fixed camera mount must be a finite rigid 4x4 matrix')
+    if any(abs(mat[3][j] - (1.0 if j == 3 else 0.0)) > 1e-8 for j in range(4)):
+        raise ValueError('fixed camera mount bottom row must be [0, 0, 0, 1]')
+    rot = [row[:3] for row in mat[:3]]
+    for i in range(3):
+        for j in range(3):
+            dot = sum(rot[k][i] * rot[k][j] for k in range(3))
+            if abs(dot - (1.0 if i == j else 0.0)) > 1e-6:
+                raise ValueError('fixed camera mount rotation must be orthonormal')
+    det = (rot[0][0] * (rot[1][1] * rot[2][2] - rot[1][2] * rot[2][1])
+           - rot[0][1] * (rot[1][0] * rot[2][2] - rot[1][2] * rot[2][0])
+           + rot[0][2] * (rot[1][0] * rot[2][1] - rot[1][1] * rot[2][0]))
+    if abs(det - 1.0) > 1e-6:
+        raise ValueError('fixed camera mount rotation must have det(R) == +1')
+    return mat
 
 
 def quaternion_to_rotation_matrix(q, *, tolerance=1e-5):
@@ -45,15 +76,17 @@ def _matrix(transform, parent, child, stamp_ns):
 
 
 class BodyMountSource:
-    def __init__(self, node, root, *, body_frame, camera_frame, clock_id):
+    def __init__(self, node, root, *, body_frame, camera_frame, clock_id, fixed_matrix=None):
         self.node, self.topic = node, root + '/body_mount'
         self.body_frame, self.camera_frame, self.clock_id = body_frame, camera_frame, clock_id
+        self.fixed_matrix = _validate_fixed_matrix(fixed_matrix) if fixed_matrix is not None else None
         self.publisher = self.buffer = self.listener = None
         self._lock = threading.RLock()
         self._tf_updated = threading.Event()
         self._retry_thread = None
         self._closed = False
         self._setup_reason = None
+        self._tf_setup_reason = None
         self.reset()
         try:
             from std_msgs.msg import String
@@ -89,7 +122,9 @@ class BodyMountSource:
                 self._retry_thread.start()
         except Exception as error:
             reason = 'body mount tf2_ros unavailable: ' + str(error)
-            self._setup_reason = (self._setup_reason + '; ' + reason) if self._setup_reason else reason
+            self._tf_setup_reason = reason
+            if self.fixed_matrix is None:
+                self._setup_reason = (self._setup_reason + '; ' + reason) if self._setup_reason else reason
         if self._setup_reason:
             self._reason = self._setup_reason
 
@@ -223,7 +258,23 @@ class BodyMountSource:
                 self._pending.clear()
             if self._setup_reason:
                 raise RuntimeError(self._setup_reason)
-            packet['matrix'] = self._lookup(packet)
+            if self.buffer is not None:
+                try:
+                    packet['matrix'] = self._lookup(packet)
+                except Exception as tf_error:
+                    if 'extrapolation into the future' in str(tf_error).lower() or self.fixed_matrix is None:
+                        raise
+                    self._last_measurement = None
+                    self._pending.clear()
+                    packet['matrix'] = deepcopy(self.fixed_matrix)
+                    packet['source'] = 'static_fallback'
+            elif self.fixed_matrix is not None:
+                self._last_measurement = None
+                self._pending.clear()
+                packet['matrix'] = deepcopy(self.fixed_matrix)
+                packet['source'] = 'static_fallback'
+            else:
+                raise RuntimeError(self._tf_setup_reason or 'body mount tf2_ros unavailable')
         except Exception as error:
             if (packet is not None and self.buffer is not None and
                     'extrapolation into the future' in str(error).lower()):
@@ -246,7 +297,8 @@ class BodyMountSource:
             if self.publisher.publish(String(data=json.dumps(packet, allow_nan=False))) is False:
                 raise RuntimeError('bridge rejected body mount packet')
             if self._reason is None:
-                self._remember_measurement(packet)
+                if packet.get('source') == 'tf':
+                    self._remember_measurement(packet)
                 self._pending.pop(stamp_ns, None)
         except Exception as error:
             if packet is not None and 'matrix' in packet:

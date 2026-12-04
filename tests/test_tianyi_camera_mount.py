@@ -376,3 +376,150 @@ def test_pending_future_does_not_block_later_already_measured_transport_retry(so
     mount.retry_pending()
     assert [(p['stamp_ns'], p['status']) for p in node.messages] == [
         (100, 'unavailable'), (200, 'available')]
+
+
+_FALLBACK_MATRIX = (
+    (0.0, 0.0, 1.0, 0.074),
+    (-1.0, 0.0, 0.0, 0.008),
+    (0.0, -1.0, 0.0, 1.492),
+    (0.0, 0.0, 0.0, 1.0),
+)
+
+
+def test_fixed_matrix_prefers_live_tf_and_falls_back_when_base_link_missing(source):
+    _, node = source
+    fallback_mount = BodyMountSource(
+        node, '/tianyi/camera/rgbd', body_frame='base_link',
+        camera_frame='optical', clock_id='host_realtime',
+        fixed_matrix=_FALLBACK_MATRIX,
+    )
+    try:
+        # 1) Live TF available -> TF wins over fixed_matrix
+        assert fallback_mount.publish(100)
+        live = node.messages[-1]
+        assert live['status'] == 'available'
+        assert live['source'] == 'tf'
+        assert live['mode'] == 'dynamic'
+        assert live['matrix'][0][3] == pytest.approx(.25)
+
+        # 2) base_link TF missing -> clean static fallback with exact fixed_matrix
+        fallback_mount.buffer.failure = LookupError('"base_link" passed to lookupTransform argument target_frame does not exist')
+        assert fallback_mount.publish(200)
+        fb = node.messages[-1]
+        assert fb['status'] == 'available'
+        assert fb['reason'] is None
+        assert fb['source'] == 'static_fallback'
+        assert fb['mode'] == 'dynamic'
+        assert fb['stamp_ns'] == 200
+        assert fb['stamp_source'] == 'measurement'
+        assert fb['clock_id'] == 'host_realtime'
+        assert fb['matrix'] == [list(r) for r in _FALLBACK_MATRIX]
+        assert fallback_mount.status()['status'] == 'available'
+
+        # 3) Transient future extrapolation still queues pending instead of substituting fallback
+        fallback_mount.buffer.failure = LookupError('extrapolation into the future')
+        assert not fallback_mount.publish(300)
+        pending_pkt = node.messages[-1]
+        assert pending_pkt['status'] == 'unavailable'
+        assert 'matrix' not in pending_pkt
+    finally:
+        fallback_mount.close()
+
+
+def test_fixed_matrix_works_when_tf2_ros_is_unavailable(monkeypatch, source):
+    _, node = source
+    monkeypatch.setitem(sys.modules, 'tf2_ros', None)
+    fallback_mount = BodyMountSource(
+        node, '/tianyi/camera/rgbd', body_frame='base_link',
+        camera_frame='camera_color_optical_frame', clock_id='host_realtime',
+        fixed_matrix=_FALLBACK_MATRIX,
+    )
+    try:
+        assert fallback_mount.publish(400)
+        fb = node.messages[-1]
+        assert fb['status'] == 'available'
+        assert fb['source'] == 'static_fallback'
+        assert fb['matrix'] == [list(r) for r in _FALLBACK_MATRIX]
+    finally:
+        fallback_mount.close()
+
+
+@pytest.mark.parametrize('bad_matrix', [
+    [[1.0, 0.0], [0.0, 1.0]],  # wrong shape
+    [[2.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],  # non-orthonormal
+    [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],  # det = -1
+    [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 2.0]],  # bad bottom row
+    [[1.0, 0.0, 0.0, float('nan')], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],  # NaN
+])
+def test_invalid_fixed_matrix_is_rejected(source, bad_matrix):
+    _, node = source
+    with pytest.raises(ValueError):
+        BodyMountSource(
+            node, '/tianyi/camera/rgbd', body_frame='base_link',
+            camera_frame='camera_color_optical_frame', clock_id='host_realtime',
+            fixed_matrix=bad_matrix,
+        )
+
+
+def test_tianyi_nominal_fallback_matrix_is_orthonormal_and_accepted_by_navi_capture_mount(source):
+    import importlib.util
+    import numpy as np
+    from pathlib import Path
+
+    rgbd_spec = importlib.util.spec_from_file_location(
+        'tianyi_rgbd_nominal_check',
+        Path(__file__).resolve().parents[1] / 'x-humanoid' / 'tianyi2.0' / 'rgbd_camera.py',
+    )
+    rgbd_mod = importlib.util.module_from_spec(rgbd_spec)
+    rgbd_spec.loader.exec_module(rgbd_mod)
+
+    mat = np.asarray(rgbd_mod.TIANYI_NOMINAL_BODY_FROM_CAMERA, dtype=float)
+    assert mat.shape == (4, 4)
+    assert np.allclose(mat[3], [0., 0., 0., 1.], atol=1e-12)
+    assert np.allclose(mat[:3, :3].T @ mat[:3, :3], np.eye(3), atol=1e-12)
+    assert abs(float(np.linalg.det(mat[:3, :3])) - 1.0) < 1e-12
+
+    _, node = source
+    fallback_mount = BodyMountSource(
+        node, '/tianyi/camera/rgbd', body_frame='base_link',
+        camera_frame='camera_color_optical_frame', clock_id='host_realtime',
+        fixed_matrix=rgbd_mod.TIANYI_NOMINAL_BODY_FROM_CAMERA,
+    )
+    try:
+        fallback_mount.buffer.failure = LookupError('base_link missing')
+        assert fallback_mount.publish(500)
+        declared = fallback_mount.declaration()
+        sample = node.messages[-1]
+    finally:
+        fallback_mount.close()
+
+    # Verify strict motus.camera_mount/1 identity contract with navi's camera.capture_mount
+    vendor = {
+        'frame_id': 'camera_color_optical_frame',
+        'clock_id': 'host_realtime',
+        'timestamp_semantics': 'source_capture_mapped',
+        'clock_reference': {
+            'domain_id': 'tianyi-host',
+            'clock_id': 'host_realtime',
+            'timestamp_basis': 'host_realtime',
+        },
+        'body_mount': declared,
+    }
+    navi_cam_path = Path('/Users/4paradigm/.codex/worktrees/pr448-reactive-v1/unified-odom-platform/actucore/plugins/navi/camera.py')
+    if navi_cam_path.exists():
+        cam_spec = importlib.util.spec_from_file_location('navi_camera_compat_check', navi_cam_path)
+        cam_mod = importlib.util.module_from_spec(cam_spec)
+        cam_spec.loader.exec_module(cam_mod)
+        assert cam_mod.mount_topic(vendor) == declared['topic']
+        parsed = cam_mod.capture_mount(vendor, sample)
+        assert parsed is not None
+        stamp_ns, parsed_mat, validated = parsed
+        assert stamp_ns == 500
+        assert np.allclose(parsed_mat, mat, atol=1e-12)
+        assert validated is False
+    else:
+        for key in ('schema', 'mode', 'length_unit', 'transform_direction',
+                    'parent_frame', 'child_frame', 'epoch', 'version'):
+            assert sample[key] == declared[key]
+        assert sample['status'] == 'available'
+

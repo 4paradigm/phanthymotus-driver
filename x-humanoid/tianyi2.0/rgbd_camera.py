@@ -23,6 +23,18 @@ from camera_mount import BodyMountSource, quaternion_to_rotation_matrix
 from capture_clock import host_clock_reference
 
 
+# Orthonormalized nominal standing-walk body_from_camera rigid transform observed
+# on Tianyi 2.0 (t = [0.0742, 0.0075, 1.4921] m, optical z pitched down ~7.03 deg,
+# yaw -0.27 deg). Used only as a TF-unavailable static fallback when live /tf is
+# absent; live capture-time TF always takes precedence.
+TIANYI_NOMINAL_BODY_FROM_CAMERA = (
+    (-0.005142984761087, -0.122350695283126, 0.992473605226599, 0.074186267539436),
+    (-0.999978683791337, 0.004621725320300, -0.004612116434833, 0.007519384397914),
+    (-0.004022644738477, -0.992476169496678, -0.122371856693067, 1.492072074195778),
+    (0.0, 0.0, 0.0, 1.0),
+)
+
+
 def make_geometry(color, depth, *, registered):
     if not registered or not color.header.frame_id or color.header.frame_id != depth.header.frame_id:
         raise ValueError('vendor-registered common optical reference is required')
@@ -250,6 +262,11 @@ class RgbdCameraPlugin:
         self.parameter_values = {}
         self.imu_enabled = config.get('imu_enabled', True)
         self.capture_tf_wait_s = max(0., min(.15, float(config.get('capture_tf_wait_ms', 40)) / 1000))
+        self.body_mount_fixed_matrix = (
+            config['body_mount_fixed_matrix']
+            if 'body_mount_fixed_matrix' in config
+            else TIANYI_NOMINAL_BODY_FROM_CAMERA
+        )
         self.imu_attached = False
         self.imu_reason = 'waiting for camera motion samples and TF'
         self.imu_samples = {kind: deque(maxlen=512) for kind in ('gyro', 'accel')}
@@ -472,7 +489,8 @@ class RgbdCameraPlugin:
                 self.body_mount = _TianyiBodyMount(self._source_context, self.pub_node, self.root,
                     body_frame=os.environ.get('CAMERA_BODY_FRAME', 'base_link'),
                     camera_frame=lambda: self.geometry['frame_id'] if self.geometry is not None else None,
-                    clock_id=lambda: self.clock)
+                    clock_id=lambda: self.clock,
+                    fixed_matrix=self.body_mount_fixed_matrix)
                 self.stop_event.clear()
                 worker = threading.Thread(target=self._work, name='tianyi_rgbd_source', daemon=True)
                 worker.start()
