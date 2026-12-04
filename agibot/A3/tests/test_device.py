@@ -22,6 +22,7 @@ import time
 import types
 import unittest
 import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -73,6 +74,7 @@ class FakeNode:
         self.context = context
         self.publishers = {}
         self.subscriptions = []
+        self.destroyed_subscriptions = []
         self.timers = []
 
     def create_publisher(self, msg_type, topic, qos):
@@ -81,8 +83,18 @@ class FakeNode:
         return pub
 
     def create_subscription(self, msg_type, topic, callback, qos, callback_group=None):
-        self.subscriptions.append((topic, callback))
-        return object()
+        entry = (topic, callback)
+        handle = types.SimpleNamespace(topic=topic, callback=callback, _entry=entry)
+        self.subscriptions.append(entry)
+        return handle
+
+    def destroy_subscription(self, subscription):
+        entry = getattr(subscription, "_entry", None)
+        if entry in self.subscriptions:
+            self.subscriptions.remove(entry)
+            self.destroyed_subscriptions.append(entry[0])
+            return True
+        return False
 
     def create_timer(self, period, callback):
         timer = types.SimpleNamespace(period=period, callback=callback)
@@ -192,6 +204,11 @@ FULL_PLUGINS = {
                            "waist_front_d415_depth"]},
     "lidar_cloud": {"enabled": True}, "battery": {"enabled": True},
     "estop": {"enabled": True},
+    # A path that never exists: inventory tests must not read or write the
+    # robot's state file. Tests that exercise persistence pass their own.
+    "ext_camera": {"enabled": True,
+                   "state_file": str(Path(tempfile.gettempdir()) / "a3-ext-camera-unused" /
+                                     f"{os.getpid()}" / "state.json")},
     "mc_mode": {"enabled": True},
     "loco": {"enabled": True}, "arm_control": {"enabled": True},
     "hand_control": {"enabled": True}, "head_control": {"enabled": True},
@@ -375,7 +392,7 @@ class ToolInventoryTests(unittest.TestCase):
         by_name = {d["name"]: d["type"] for d in tool_definitions(plugins)}
         expected = load_driver_yaml_cards()
         # Legacy test configuration enables the multiplexed compatibility card;
-        # production config uses the three fixed camera cards instead.
+        # production config uses the ext_camera card instead.
         expected.pop("camera", None)
         if "camera" in by_name:
             by_name.pop("camera")
@@ -489,11 +506,15 @@ class ToolInventoryTests(unittest.TestCase):
                 patch.object(sys.modules["rclpy"], "executors", executors, create=True):
             plugins, _ = build_bundle_plugins(config)
             nodes = next(iter(plugins.values())).nodes
+            self.assertNotIn("/test_ns/camera_head_left_fisheye", {t for t, _ in nodes.media_robot.subscriptions})
+            nodes.set_active_camera_streams({"head_left_fisheye"})
 
         media_topics = {topic for topic, _ in nodes.media_robot.subscriptions}
         robot_topics = {topic for topic, _ in nodes.robot.subscriptions}
         self.assertIn("/test_ns/camera_head_left_fisheye", media_topics)
         self.assertNotIn("/test_ns/camera_head_left_fisheye", robot_topics)
+        nodes.set_active_camera_streams(set())
+        self.assertNotIn("/test_ns/camera_head_left_fisheye", {t for t, _ in nodes.media_robot.subscriptions})
 
     def test_camera_rgb_stream_reencodes_to_jpeg_when_cv2_available(self):
         config = json.loads(json.dumps(BASE_CONFIG))
@@ -508,6 +529,7 @@ class ToolInventoryTests(unittest.TestCase):
             self.skipTest("numpy/cv2 not installed on this host")
 
         import numpy as np
+        nodes.set_active_camera_streams({"head_left_fisheye"})
         subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
         rgb_cb = subs["/hal/head_left_fisheye_camera/rgb"]
         rgb_pub = nodes.core.publishers[f"/{nodes.namespace}/camera_head_left_fisheye"]
@@ -540,6 +562,7 @@ class ToolInventoryTests(unittest.TestCase):
         except ImportError:
             self.skipTest("numpy/cv2 not installed on this host")
 
+        nodes.set_active_camera_streams({"head_left_fisheye"})
         subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
         rgb_cb = subs["/hal/head_left_fisheye_camera/rgb"]
         rgb_pub = nodes.core.publishers[f"/{nodes.namespace}/camera_head_left_fisheye"]
@@ -566,6 +589,7 @@ class ToolInventoryTests(unittest.TestCase):
             self.skipTest("numpy not installed on this host")
 
         import zlib
+        nodes.set_active_camera_streams({"chest_front_d457_depth"})
         subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
         depth_cb = subs["/hal/chest_front_d457_camera/depth"]
         depth_pub = nodes.core.publishers[f"/{nodes.namespace}/camera_chest_front_d457_depth"]
@@ -582,14 +606,17 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertEqual(len(depth_pub.published), 1, "depth frame must be compressed and published")
         out = depth_pub.published[0]
         self.assertEqual(out.format, "16UC1; compressedDepth zlib")
-        self.assertEqual(zlib.decompress(out.data), depth.tobytes())
-        self.assertLess(len(out.data), len(depth.tobytes()))
+        # image/depth-zlib is a fixed 640x480 payload: any other size is stretched.
+        expected = device.a3_cameras.depth_to_contract(depth.reshape(h, w))
+        self.assertEqual(zlib.decompress(out.data), np.ascontiguousarray(expected).tobytes())
+        self.assertEqual(len(zlib.decompress(out.data)), 640 * 480 * 2)
 
     def test_camera_encoder_skips_unknown_encoding(self):
         config = json.loads(json.dumps(BASE_CONFIG))
         config["plugins"] = FULL_PLUGINS
         plugins, _ = build_bundle_plugins(config)
         nodes = next(iter(plugins.values())).nodes
+        nodes.set_active_camera_streams({"head_left_fisheye"})
         subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
         rgb_pub = nodes.core.publishers[f"/{nodes.namespace}/camera_head_left_fisheye"]
 
@@ -2850,6 +2877,549 @@ class SpatialMapTests(unittest.TestCase):
         buf = bytes(msg.data)
         *_, point_count = struct.unpack_from("<fffBI", buf, 0)
         self.assertEqual(point_count, 0)
+
+
+class ExtCameraTests(unittest.TestCase):
+    """ext_camera: one multi-instance card, one selected stream per instance."""
+
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self.state_file = Path(self._temp.name) / "data" / "ext-camera.json"
+        self.plugins, _ = self._build()
+        self.card = self.plugins["ext_camera"]
+
+    def tearDown(self):
+        self._temp.cleanup()
+
+    def _build(self, extra_cfg=None):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        ext_cfg = {"enabled": True, "state_file": str(self.state_file)}
+        if extra_cfg:
+            ext_cfg.update(extra_cfg)
+        config["plugins"] = dict(FULL_PLUGINS, ext_camera=ext_cfg)
+        return build_bundle_plugins(config)
+
+    def _configure(self, instance_id, stream, card=None):
+        return (card or self.card).dispatch(
+            "config", {"instance_id": instance_id, "stream": stream, "_tool_name": "ext_camera"})
+
+    def test_tool_definition_bundle_routing_and_unconfigured_state(self):
+        tool = self.card.get_tool()
+        self.assertEqual((tool["name"], tool["multiInstance"], tool["type"]), ("ext_camera", True, "sensor"))
+        stream = tool["configSchema"]["properties"]["stream"]
+        self.assertEqual(stream["scope"], "instance")
+        self.assertEqual([o["const"] for o in stream["oneOf"]], FULL_PLUGINS["camera"]["streams"])
+        self.assertEqual(tool["configSchema"]["required"], ["stream"])
+
+        info = self.card.dispatch("info", {"instance_id": "card-a"})
+        self.assertEqual((info["state"], info["topic_out"][0]["topic"], len(info["available_streams"])), ("idle", "", 10))
+        start_err = self.card.dispatch("start", {"instance_id": "card-a"})
+        self.assertEqual(start_err["state"], "error")
+        self.assertIn("选择相机流", start_err["error"])
+
+        bundle = DriverBundle(self.plugins)
+        result = bundle.dispatch("ext_camera", {"action": "config", "instance_id": "card-a", "stream": "head_rear_fisheye"})
+        self.assertEqual(result["stream"], "head_rear_fisheye")
+
+    def test_configured_instance_reports_topic_format_output_params_and_camera_info(self):
+        self._configure("card-a", "chest_front_d457_depth")
+        started = self.card.dispatch("start", {"instance_id": "card-a"})
+        self.assertEqual((started["state"], started["camera"], started["channel"], started["encoding"],
+                          started["unit"], started["depth_scale_m"], started["jpeg_quality"], started["max_dimension"]),
+                         ("running", "chest_front_d457", "depth", "16UC1", "mm", 0.001, None, None))
+        stream = self.card.nodes.streams["camera_chest_front_d457_depth"]
+        self.assertEqual(started["topic_out"][0]["topic"], stream["topic"])
+        self.assertEqual(started["topic_out"][0]["format"], "image/depth-zlib")
+        from common.camera_info import parse
+        info = parse(started["camera_info"][0])
+        self.assertEqual((info.topic, info.id, info.width, info.height),
+                         (stream["topic"], "agibot/a3/chest_front_d457/depth", 640, 480))
+
+        self._configure("card-b", "chest_front_d457_rgb")
+        self.card.nodes.camera_frame_sizes["camera_chest_front_d457_rgb"] = (384, 240)
+        rgb_info = self.card.dispatch("info", {"instance_id": "card-b"})["camera_info"][0]
+        self.assertEqual((rgb_info["width"], rgb_info["height"], rgb_info["half_fov_rad"], rgb_info["source"]),
+                         (384, 240, None, "unknown"))
+        self.card.nodes.camera_source_sizes["camera_chest_front_d457_rgb"] = (1280, 800)
+        rgb_info2 = self.card.dispatch("info", {"instance_id": "card-b"})["camera_info"][0]
+        self.assertEqual((rgb_info2["width"], rgb_info2["height"], rgb_info2["source"]), (384, 240, "vendor-spec"))
+
+    def test_stream_reservation_release_reconfigure_and_multi_instance(self):
+        self._configure("card-a", "head_left_fisheye")
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        with self.assertRaises(ValueError) as ctx:
+            self._configure("card-b", "head_left_fisheye")
+        self.assertIn("card-a", str(ctx.exception))
+        self.assertIn("card-a", self.card.dispatch("info", {"instance_id": "card-b"})["error"])
+
+        # Reconfiguring own running stream is not a conflict.
+        self.assertEqual(self._configure("card-a", "head_left_fisheye")["state"], "running")
+        self.assertEqual(self._configure("card-a", "head_rear_fisheye")["stream"], "head_rear_fisheye")
+
+        # Stopped instance releases its stream; starting while another runs fails.
+        self.card.dispatch("stop", {"instance_id": "card-a"})
+        self._configure("card-b", "head_rear_fisheye")
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        blocked = self.card.dispatch("start", {"instance_id": "card-b"})
+        self.assertEqual(blocked["state"], "error")
+        self.assertIn("card-a", blocked["error"])
+        self.card.dispatch("stop", {"instance_id": "card-a"})
+        self.assertEqual(self.card.dispatch("start", {"instance_id": "card-b"})["state"], "running")
+
+        # Two instances on distinct streams run concurrently.
+        self._configure("card-a", "chest_front_d457_rgb")
+        a = self.card.dispatch("start", {"instance_id": "card-a"})
+        b = self.card.dispatch("info", {"instance_id": "card-b"})
+        self.assertNotEqual(a["topic_out"][0]["topic"], b["topic_out"][0]["topic"])
+        aggregate = self.card.dispatch("info", {})
+        self.assertEqual((len(aggregate["topic_out"]), aggregate["active_instances"]), (2, ["card-a", "card-b"]))
+
+    def test_rejects_unknown_stream_and_missing_instance(self):
+        for fn in (lambda: self._configure("card-a", "wrist_left_d405_rgb"),
+                   lambda: self.card.dispatch("config", {"stream": "head_left_fisheye"}),
+                   lambda: self._configure("../etc", "head_left_fisheye")):
+            with self.assertRaises(ValueError):
+                fn()
+        self.assertEqual(self.card.dispatch("start", {})["state"], "error")
+        self.assertIsNone(self.card.dispatch("unknown_action", {"instance_id": "card-a"}))
+
+    def test_state_file_persistence_and_error_fallback(self):
+        self._configure("card-a", "waist_front_d415_rgb")
+        saved = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["instances"], {"card-a": {"stream": "waist_front_d415_rgb"}})
+        restored = self._build()[0]["ext_camera"]
+        info = restored.dispatch("info", {"instance_id": "card-a"})
+        self.assertEqual((info["stream"], info["state"]), ("waist_front_d415_rgb", "idle"))
+
+        self.state_file.write_text("{not json", encoding="utf-8")
+        self.assertEqual(self._build()[0]["ext_camera"].dispatch("info", {"instance_id": "x"})["state"], "idle")
+
+        unwritable = device.ExtCameraPlugin(self.card.nodes, state_file="/proc/forbidden/state.json")
+        self._configure("card-a", "head_left_fisheye", card=unwritable)
+        self.assertEqual(unwritable.dispatch("info", {"instance_id": "card-a"})["stream"], "head_left_fisheye")
+
+    def test_frame_observation_relay_and_local(self):
+        nodes = self.card.nodes
+        try:
+            import cv2
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy/cv2 not installed")
+        ok, jpeg = cv2.imencode(".jpg", np.zeros((240, 384, 3), np.uint8))
+        relay_msg = FakeMsg()
+        relay_msg.data = jpeg.tobytes()
+        previous = nodes._jazzy_relay
+        try:
+            nodes._jazzy_relay = True
+            nodes._observe_camera_frame("camera_chest_front_d457_rgb", relay_msg)
+            self.assertEqual(nodes.camera_frame_sizes["camera_chest_front_d457_rgb"], (384, 240))
+            nodes._observe_camera_frame("camera_head_left_fisheye", FakeMsg())  # garbage: no raise
+            self.assertNotIn("camera_head_left_fisheye", nodes.camera_frame_sizes)
+        finally:
+            nodes._jazzy_relay = previous
+
+        raw = FakeMsg()
+        raw.height, raw.width, raw.encoding, raw.data = 4, 6, "rgb8", bytes(4 * 6 * 3)
+        nodes.set_active_camera_streams({"head_rear_fisheye"})
+        subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
+        subs["/hal/head_rear_fisheye_camera/rgb"](raw)
+        self.assertEqual(nodes.camera_frame_sizes["camera_head_rear_fisheye"], (6, 4))
+        self.assertEqual(nodes.camera_source_size("camera_head_rear_fisheye"), (6, 4))
+
+    def test_lifecycle_controls_stream_activation_and_deactivation(self):
+        """Starting an instance creates its raw subscription; stopping destroys it."""
+        from agibot.A3 import jazzy_relay
+        nodes = self.card.nodes
+        control_file = Path(self._temp.name) / "a3-relay" / "active_streams"
+        left_topic = "/hal/head_left_fisheye_camera/rgb"
+        depth_topic = "/hal/chest_front_d457_camera/depth"
+        subscribed = lambda: {topic for topic, _ in nodes.robot.subscriptions}
+
+        self.assertEqual(nodes._camera_subs, {})
+        self.assertNotIn(left_topic, subscribed())
+        self.assertNotIn(depth_topic, subscribed())
+
+        relay_node, relay_subs = FakeNode("fake_relay"), {}
+
+        def sync_relay():
+            active = jazzy_relay._active_streams()
+            jazzy_relay._sync_camera_subscriptions(
+                relay_node, relay_subs, active,
+                lambda k: relay_node.create_subscription(object, jazzy_relay.CAMERAS[k], lambda _m: None, 1),
+            )
+            return active
+
+        previous_relay = nodes._jazzy_relay
+        try:
+            nodes._jazzy_relay = True
+            with patch.dict(os.environ, {"A3_RELAY_CONTROL_FILE": str(control_file)}), \
+                    patch.object(jazzy_relay, "_control_file", str(control_file)):
+                self._configure("card-a", "head_left_fisheye")
+                self._configure("card-b", "chest_front_d457_depth")
+                self.assertEqual(nodes._camera_subs, {})
+
+                self.card.dispatch("start", {"instance_id": "card-a", "_tool_name": "ext_camera"})
+                self.assertEqual(set(nodes._camera_subs), {"head_left_fisheye"})
+                self.assertIn(left_topic, subscribed())
+                self.assertNotIn(depth_topic, subscribed())
+                self.assertEqual(sync_relay(), {"head_left_fisheye"})
+                self.assertEqual({t for t, _ in relay_node.subscriptions}, {left_topic})
+
+                self.card.dispatch("start", {"instance_id": "card-b", "_tool_name": "ext_camera"})
+                self.assertEqual(set(nodes._camera_subs), {"head_left_fisheye", "chest_front_d457_depth"})
+                self.assertEqual(sync_relay(), {"head_left_fisheye", "chest_front_d457_depth"})
+                self.assertEqual({t for t, _ in relay_node.subscriptions}, {left_topic, depth_topic})
+
+                self.card.dispatch("stop", {"instance_id": "card-a", "_tool_name": "ext_camera"})
+                self.assertEqual(set(nodes._camera_subs), {"chest_front_d457_depth"})
+                self.assertIn(left_topic, nodes.robot.destroyed_subscriptions)
+                self.assertEqual(sync_relay(), {"chest_front_d457_depth"})
+                self.assertIn(left_topic, relay_node.destroyed_subscriptions)
+
+                self.card.dispatch("stop", {"instance_id": "card-b", "_tool_name": "ext_camera"})
+                self.assertEqual(nodes._camera_subs, {})
+                self.assertIn(depth_topic, nodes.robot.destroyed_subscriptions)
+                self.assertEqual(sync_relay(), set())
+                self.assertEqual(relay_node.subscriptions, [])
+
+                self.card.dispatch("start", {"instance_id": "card-a", "_tool_name": "ext_camera"})
+                self.card.stop()
+                self.assertEqual((nodes._camera_subs, jazzy_relay._active_streams()), ({}, set()))
+        finally:
+            nodes._jazzy_relay = previous_relay
+
+    def test_service_yml_defaults_start_with_no_active_camera_streams(self):
+        """deploy/service.yml must not pre-activate camera streams before ext_camera start."""
+        from agibot.A3 import jazzy_relay
+        service = yaml.safe_load((DEVICE_DIR / "deploy" / "service.yml").read_text(encoding="utf-8"))
+        env_entries = service["agibot-a3"].get("environment", [])
+        service_env = dict(item.split("=", 1) for item in env_entries if "=" in item)
+        self.assertEqual(service_env.get("A3_RELAY_ACTIVE_STREAMS", ""), "")
+        self.assertEqual(service_env.get("ROS_LOCALHOST_ONLY"), "0")
+        self.assertEqual(service_env.get("ROS_DISCOVERY_SERVER"), "10.42.10.10:11811;10.42.10.12:11811")
+
+        control_file = Path(self._temp.name) / "a3-relay" / "active_streams"
+        control_file.parent.mkdir(parents=True, exist_ok=True)
+        control_file.write_text("head_left_fisheye\n", encoding="utf-8")
+        default_active = {item.strip() for item in service_env.get("A3_RELAY_ACTIVE_STREAMS", "").split(",")
+                          if item.strip()}
+        with patch.dict(os.environ, {
+            "A3_RELAY_ACTIVE_STREAMS": service_env.get("A3_RELAY_ACTIVE_STREAMS", ""),
+            "A3_RELAY_CONTROL_FILE": str(control_file),
+        }), patch.object(jazzy_relay, "_control_file", str(control_file)), \
+                patch.object(jazzy_relay, "_default_active", default_active):
+            device._ensure_relay_defaults()
+            self.assertEqual(control_file.read_text(encoding="utf-8"), "")
+            self.assertEqual(jazzy_relay._active_streams(), set())
+            control_file.unlink()
+            self.assertEqual(jazzy_relay._active_streams(), set())
+
+    def test_relay_mode_reads_native_size_from_relay_file(self):
+        nodes = self.card.nodes
+        sizes_file = Path(self._temp.name) / "a3-relay" / "source_sizes.json"
+        sizes_file.parent.mkdir(parents=True)
+        sizes_file.write_text(json.dumps({"version": 1, "sizes": {
+            "chest_front_d457_depth": [848, 480], "bad": [0, "x"]}}), encoding="utf-8")
+        previous = nodes._jazzy_relay
+        try:
+            nodes._jazzy_relay = True
+            with patch.dict(os.environ, {"A3_RELAY_SOURCE_SIZES_FILE": str(sizes_file)}):
+                self.assertEqual(nodes.camera_source_size("camera_chest_front_d457_depth"), (848, 480))
+                self.assertIsNone(nodes.camera_source_size("camera_head_left_fisheye"))
+                self._configure("card-a", "chest_front_d457_depth")
+                info = self.card.dispatch("info", {"instance_id": "card-a"})["camera_info"][0]
+                self.assertEqual((info["width"], info["height"]), (640, 480))
+                self.assertEqual(info["vendor"]["source_size"], [848, 480])
+                self.assertEqual(info["source"], "vendor-spec")
+                self.assertIn("agibot/a3/jazzy_relay", info["pipeline"])
+            with patch.dict(os.environ, {"A3_RELAY_SOURCE_SIZES_FILE": str(sizes_file) + ".missing"}):
+                self.assertIsNone(nodes.camera_source_size("camera_chest_front_d457_depth"))
+        finally:
+            nodes._jazzy_relay = previous
+
+    def test_freshness_startup_timeout_stale_and_recovery(self):
+        self._configure("card-a", "head_left_fisheye")
+        now = [100.0]
+        with patch.object(device.time, "monotonic", side_effect=lambda: now[0]):
+            started = self.card.dispatch("start", {"instance_id": "card-a"})
+            self.assertEqual(started["state"], "running")
+            self.assertEqual(started["readiness"], "starting")
+            self.assertFalse(started["fresh"])
+            self.assertIsNone(started["last_frame_age_s"])
+            self.assertIsNone(started["error"])
+
+            # Exceed startup timeout without frames -> error.
+            now[0] = 100.0 + device.EXT_CAMERA_STARTUP_SECONDS + 0.1
+            timed_out = self.card.dispatch("info", {"instance_id": "card-a"})
+            self.assertEqual(timed_out["state"], "error")
+            self.assertEqual(timed_out["readiness"], "error")
+            self.assertFalse(timed_out["fresh"])
+            self.assertIn("启动超时", timed_out["error"])
+
+            # A frame is published -> recovers to running + fresh.
+            self.card.nodes._record_media_published("camera_head_left_fisheye")
+            now[0] += 0.5
+            live = self.card.dispatch("info", {"instance_id": "card-a"})
+            self.assertEqual(live["state"], "running")
+            self.assertEqual(live["readiness"], "running")
+            self.assertTrue(live["fresh"])
+            self.assertEqual(live["frames_published"], 1)
+            self.assertAlmostEqual(live["last_frame_age_s"], 0.5, places=3)
+            self.assertIsNone(live["error"])
+
+            # No new frames for STALE_SECONDS -> stalled error.
+            now[0] += device.EXT_CAMERA_STALE_SECONDS
+            stalled = self.card.dispatch("info", {"instance_id": "card-a"})
+            self.assertEqual(stalled["state"], "error")
+            self.assertEqual(stalled["readiness"], "error")
+            self.assertFalse(stalled["fresh"])
+            self.assertIn("断流", stalled["error"])
+
+            # New frame arrives -> auto-recovers.
+            self.card.nodes._record_media_published("camera_head_left_fisheye")
+            recovered = self.card.dispatch("info", {"instance_id": "card-a"})
+            self.assertEqual(recovered["state"], "running")
+            self.assertEqual(recovered["readiness"], "running")
+            self.assertTrue(recovered["fresh"])
+            self.assertEqual(recovered["frames_published"], 2)
+            self.assertIsNone(recovered["error"])
+
+    def test_encode_and_relay_errors_surface_and_separate_published_count(self):
+        nodes = self.card.nodes
+        self._configure("card-a", "head_left_fisheye")
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        pub = FakePublisher(FakeMsg, "/agibot_a3/camera_head_left_fisheye", 5)
+
+        # Encoder returns None -> records media error and does not increment published.
+        nodes._media_received["camera_head_left_fisheye"] = 1
+        nodes._encode_and_publish_frame(
+            lambda _m: None, FakeMsg(), pub, "/hal/head_left_fisheye_camera/rgb",
+            key="camera_head_left_fisheye",
+        )
+        info = self.card.dispatch("info", {"instance_id": "card-a"})
+        self.assertEqual(info["state"], "error")
+        self.assertEqual(info["frames_received"], 1)
+        self.assertEqual(info["frames_published"], 0)
+        self.assertIn("未产生有效帧", info["error"])
+
+        # Encoder succeeds -> clears error and increments frames_published.
+        nodes._media_received["camera_head_left_fisheye"] = 2
+        nodes._encode_and_publish_frame(
+            lambda _m: FakeMsg(), FakeMsg(), pub, "/hal/head_left_fisheye_camera/rgb",
+            key="camera_head_left_fisheye",
+        )
+        ok_info = self.card.dispatch("info", {"instance_id": "card-a"})
+        self.assertEqual(ok_info["state"], "running")
+        self.assertEqual(ok_info["readiness"], "running")
+        self.assertTrue(ok_info["fresh"])
+        self.assertEqual(ok_info["frames_received"], 2)
+        self.assertEqual(ok_info["frames_published"], 1)
+        self.assertIsNone(ok_info["error"])
+
+        # Relay control file failure surfaces in instance info and aggregate info.
+        previous_relay = nodes._jazzy_relay
+        try:
+            nodes._jazzy_relay = True
+            with patch.dict(os.environ, {"A3_RELAY_CONTROL_FILE": "/proc/forbidden/active_streams"}):
+                self.card._sync_streams()
+            err_info = self.card.dispatch("info", {"instance_id": "card-a"})
+            self.assertEqual(err_info["state"], "error")
+            self.assertIn("relay", err_info["error"])
+            agg = self.card.dispatch("info", {})
+            self.assertIn("relay", agg["relay_error"])
+        finally:
+            nodes._jazzy_relay = previous_relay
+            self.card._relay_error = None
+
+    def test_relay_heartbeat_detection_and_preview_output_params(self):
+        nodes = self.card.nodes
+        control_file = Path(self._temp.name) / "a3-relay" / "active_streams"
+        status_file = Path(self._temp.name) / "a3-relay" / "status.json"
+        previous_relay = nodes._jazzy_relay
+        try:
+            nodes._jazzy_relay = True
+            with patch.dict(os.environ, {
+                "A3_RELAY_CONTROL_FILE": str(control_file),
+                "A3_RELAY_STATUS_FILE": str(status_file),
+            }):
+                self._configure("card-a", "chest_front_d457_rgb")
+                self.card.dispatch("start", {"instance_id": "card-a"})
+
+                # Missing heartbeat file -> relay not running error.
+                missing = self.card.dispatch("info", {"instance_id": "card-a"})
+                self.assertEqual(missing["state"], "error")
+                self.assertFalse(missing["relay_alive"])
+                self.assertIn("relay 未运行", missing["error"])
+
+                # Fresh heartbeat -> relay alive and preview params reported.
+                status_file.parent.mkdir(parents=True, exist_ok=True)
+                status_file.write_text(json.dumps({
+                    "version": 1,
+                    "pid": 1234,
+                    "timestamp": time.time(),
+                    "active_streams": ["chest_front_d457_rgb"],
+                    "preview": {"max_dimension": 640, "jpeg_quality": 45, "max_fps": 10.0},
+                    "streams": {"chest_front_d457_rgb": {"emitted": 7, "failures": 1}},
+                }), encoding="utf-8")
+                alive = self.card.dispatch("info", {"instance_id": "card-a"})
+                self.assertEqual(alive["state"], "running")
+                self.assertTrue(alive["relay_alive"])
+                self.assertEqual(alive["relay_emitted"], 7)
+                self.assertEqual(alive["relay_failures"], 1)
+                self.assertEqual(alive["fps"], 10.0)
+                self.assertEqual(alive["jpeg_quality"], 45)
+                self.assertEqual(alive["max_dimension"], 640)
+                self.assertEqual(alive["encoding"], "jpeg")
+                self.assertEqual(alive["unit"], "color")
+                self.assertIsNone(alive["depth_scale_m"])
+
+                # Stale heartbeat -> relay timeout error.
+                status_file.write_text(json.dumps({
+                    "version": 1,
+                    "pid": 1234,
+                    "timestamp": time.time() - (device.RELAY_HEARTBEAT_TIMEOUT_SECONDS + 2.0),
+                    "active_streams": ["chest_front_d457_rgb"],
+                    "streams": {},
+                }), encoding="utf-8")
+                stale = self.card.dispatch("info", {"instance_id": "card-a"})
+                self.assertEqual(stale["state"], "error")
+                self.assertFalse(stale["relay_alive"])
+                self.assertIn("心跳超时", stale["error"])
+        finally:
+            nodes._jazzy_relay = previous_relay
+            self.card._relay_error = None
+
+    def test_preview_config_from_yaml_and_env_overrides(self):
+        plugins, _ = self._build(extra_cfg={
+            "preview": {"max_dimension": 512, "jpeg_quality": 40, "max_fps": 8, "local_jpeg_quality": 65}
+        })
+        card = plugins["ext_camera"]
+        self.assertEqual(card.nodes.camera_preview_config, {
+            "max_dimension": 512, "jpeg_quality": 40, "max_fps": 8.0, "local_jpeg_quality": 65,
+        })
+        with patch.dict(os.environ, {
+            "A3_RELAY_MAX_DIMENSION": "720",
+            "A3_RELAY_JPEG_QUALITY": "55",
+            "A3_RELAY_MAX_FPS": "12",
+            "A3_LOCAL_JPEG_QUALITY": "75",
+        }):
+            plugins_env, _ = self._build(extra_cfg={
+                "preview": {"max_dimension": 512, "jpeg_quality": 40, "max_fps": 8, "local_jpeg_quality": 65}
+            })
+            self.assertEqual(plugins_env["ext_camera"].nodes.camera_preview_config, {
+                "max_dimension": 720, "jpeg_quality": 55, "max_fps": 12.0, "local_jpeg_quality": 75,
+            })
+
+    def test_mode_change_and_reactivation_update_dimensions_immediately(self):
+        nodes = self.card.nodes
+        self._configure("card-a", "chest_front_d457_rgb")
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
+        cb = subs["/hal/chest_front_d457_camera/rgb"]
+
+        def raw_frame(width, height):
+            msg = FakeMsg()
+            msg.width, msg.height, msg.encoding, msg.data = width, height, "rgb8", b""
+            return msg
+
+        # First 5 frames at native 1280x800 (16:10 -> datasheet FOV applies).
+        for _ in range(5):
+            cb(raw_frame(1280, 800))
+        info1 = self.card.dispatch("info", {"instance_id": "card-a"})["camera_info"][0]
+        self.assertEqual((info1["width"], info1["height"]), (1280, 800))
+        self.assertEqual(info1["source"], "vendor-spec")
+
+        # Mode changes on frame 6 (neither first 3 nor 300th) to 1280x720 (16:9 -> unknown).
+        cb(raw_frame(1280, 720))
+        info2 = self.card.dispatch("info", {"instance_id": "card-a"})["camera_info"][0]
+        self.assertEqual((info2["width"], info2["height"]), (1280, 720))
+        self.assertEqual(info2["source"], "unknown")
+        self.assertIsNone(info2["half_fov_rad"])
+
+        # Stop and restart card, then switch back to 1280x800 -> reflected on first new frame.
+        self.card.dispatch("stop", {"instance_id": "card-a"})
+        self.card.dispatch("start", {"instance_id": "card-a"})
+        subs = {topic: cb for topic, cb in nodes.robot.subscriptions}
+        subs["/hal/chest_front_d457_camera/rgb"](raw_frame(1280, 800))
+        info3 = self.card.dispatch("info", {"instance_id": "card-a"})["camera_info"][0]
+        self.assertEqual((info3["width"], info3["height"]), (1280, 800))
+        self.assertEqual(info3["source"], "vendor-spec")
+
+
+class LegacyCameraInfoTests(unittest.TestCase):
+    """README_dev: every camera tool's info() carries camera_info, not only ext_camera."""
+
+    def test_fixed_camera_cards_are_removed(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        removed = (
+            "camera_head_left", "camera_head_right", "camera_head_rear",
+            "camera_head_stereo_left", "camera_head_stereo_right", "camera_armpit_right",
+            "camera_chest_rgb", "camera_chest_depth", "camera_waist_rgb", "camera_waist_depth",
+        )
+        config["plugins"] = dict(FULL_PLUGINS, **{name: {"enabled": True} for name in removed})
+        plugins, _ = build_bundle_plugins(config)
+        for name in removed:
+            self.assertNotIn(name, plugins)
+        self.assertIn("ext_camera", plugins)
+
+    def test_multiplexed_camera_card_declares_selected_stream(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"] = dict(FULL_PLUGINS)
+        plugins, _ = build_bundle_plugins(config)
+        camera = find_plugin(plugins, "camera")
+        info = camera.dispatch("info", {"stream": "waist_front_d415_depth"})
+        self.assertEqual(info["camera_info"][0]["id"], "agibot/a3/waist_front_d415/depth")
+        self.assertEqual(info["camera_info"][0]["topic"], info["topic_out"][0]["topic"])
+
+
+class RelayDepthContractTests(unittest.TestCase):
+    """The relay publishes depth at 640x480 whatever the HAL mode, and reports the native size."""
+
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy not installed")
+        from agibot.A3 import jazzy_relay
+        self.relay = jazzy_relay
+        self._temp = tempfile.TemporaryDirectory()
+        self.sizes_file = Path(self._temp.name) / "a3-relay" / "source_sizes.json"
+        self._patches = [patch.object(jazzy_relay, "_source_sizes_file", str(self.sizes_file)),
+                         patch.object(jazzy_relay, "_source_sizes", {})]
+        for item in self._patches:
+            item.start()
+
+    def tearDown(self):
+        for item in self._patches:
+            item.stop()
+        self._temp.cleanup()
+
+    def test_non_contract_depth_is_published_at_640x480(self):
+        import numpy as np
+        width, height = 848, 480
+        depth = np.random.default_rng(2).integers(1, 9000, (height, width), dtype=np.uint16)
+        msg = FakeMsg()
+        msg.width, msg.height, msg.step, msg.data = width, height, width * 2, depth.tobytes()
+        out = self.relay._encode_image(msg, "chest_front_d457_depth")
+        payload = np.frombuffer(zlib.decompress(bytes(out.data)), dtype=np.uint16)
+        self.assertEqual(payload.size, 640 * 480)
+        self.assertEqual(out.format, "16UC1; compressedDepth zlib")
+        self.assertTrue(np.array_equal(payload.reshape(480, 640),
+                                       device.a3_cameras.depth_to_contract(depth)))
+        saved = json.loads(self.sizes_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["sizes"], {"chest_front_d457_depth": [848, 480]})
+
+    def test_padded_rows_are_handled(self):
+        import numpy as np
+        width, height, step = 6, 4, 16          # 4 bytes of row padding
+        rows = np.zeros((height, step), dtype=np.uint8)
+        rows[:, :width * 2] = np.arange(width * height, dtype=np.uint16).reshape(height, width).view(np.uint8)
+        msg = FakeMsg()
+        msg.width, msg.height, msg.step, msg.data = width, height, step, rows.tobytes()
+        out = self.relay._encode_image(msg, "waist_front_d415_depth")
+        payload = np.frombuffer(zlib.decompress(bytes(out.data)), dtype=np.uint16)
+        self.assertEqual(payload.size, 640 * 480)
+        self.assertLess(int(payload.max()), width * height)
 
 
 if __name__ == "__main__":
