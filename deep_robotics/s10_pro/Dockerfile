@@ -44,9 +44,8 @@ COPY --from=published-model /work/deep_robotics/s10_pro/resource/models/yolo26n-
 
 FROM runtime-dependencies AS model-input-url
 ARG S10_DEPTH_MODEL_URL
-RUN set -eu; mkdir -p /model; \
-    python3 -c 'import sys, urllib.request; req = urllib.request.Request(sys.argv[1], headers={"Accept": "application/octet-stream", "User-Agent": "s10-pro-driver-build"}); open("/model/source.onnx", "wb").write(urllib.request.urlopen(req, timeout=180).read())' "${S10_DEPTH_MODEL_URL}" && \
-    echo "6583ec12521a7e75eacb209db63393158c7e0e772cda9fdad8c8c0fe74af2a1e  /model/source.onnx" | sha256sum -c -
+COPY monocular_depth.py /tmp/s10_monocular_depth.py
+RUN python3 /tmp/s10_monocular_depth.py --download-url "${S10_DEPTH_MODEL_URL}" --output /model/source.onnx
 
 # BuildKit resolves only the selected model source.
 FROM model-input${S10_DEPTH_MODEL_URL:+-url} AS model-source

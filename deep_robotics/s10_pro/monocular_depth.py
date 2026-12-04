@@ -101,9 +101,72 @@ class MonocularDepth:
         return Image.fromarray(packet).resize((640, 480), Image.Resampling.NEAREST).tobytes()
 
 
+def download_source_model(url, output_path, *, max_bytes=64 * 1024 * 1024, deadline_s=180.0, retries=3):
+    """Stream a model artifact to disk with bounded size, absolute deadline, and SHA-256 check."""
+    import os
+    import time
+    import urllib.request
+
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + '.tmp')
+    last_error = None
+    for attempt in range(retries):
+        deadline = time.monotonic() + deadline_s
+        digest = hashlib.sha256()
+        total = 0
+        try:
+            req = urllib.request.Request(
+                url, headers={'Accept': 'application/octet-stream', 'User-Agent': 's10-pro-driver-build'}
+            )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('model download deadline exceeded')
+            with urllib.request.urlopen(req, timeout=min(30.0, remaining)) as resp, tmp.open('wb') as out:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError('model download deadline exceeded')
+                    raw_sock = getattr(getattr(resp, 'fp', None), 'raw', None)
+                    sock = getattr(raw_sock, '_sock', None)
+                    if sock is not None:
+                        sock.settimeout(min(30.0, remaining))
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError('model download exceeds size limit')
+                    digest.update(chunk)
+                    out.write(chunk)
+            if digest.hexdigest() != MODEL_SHA256:
+                raise ValueError('monocular model download checksum mismatch')
+            os.replace(tmp, dest)
+            return dest
+        except ValueError:
+            tmp.unlink(missing_ok=True)
+            raise
+        except (OSError, TimeoutError) as exc:
+            tmp.unlink(missing_ok=True)
+            last_error = exc
+            if attempt + 1 < retries:
+                time.sleep(min(2.0 * (2 ** attempt), max(0.0, deadline_s / 4)))
+    raise last_error
+
+
 if __name__ == '__main__':
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument('--source-model', required=True)
-    prepare_cpu_model(parser.parse_args().source_model)
+    parser.add_argument('--source-model')
+    parser.add_argument('--download-url')
+    parser.add_argument('--output')
+    args = parser.parse_args()
+    if args.download_url:
+        if not args.output:
+            parser.error('--output is required with --download-url')
+        download_source_model(args.download_url, args.output)
+    elif args.source_model:
+        prepare_cpu_model(args.source_model)
+    else:
+        parser.error('specify --source-model or --download-url')

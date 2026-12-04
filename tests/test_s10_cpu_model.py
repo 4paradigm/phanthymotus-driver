@@ -63,3 +63,60 @@ def test_cpu_preparation_rejects_a_changed_source_without_replacing_it(tmp_path,
     with pytest.raises(ValueError, match='checksum'):
         model.prepare_cpu_model()
     assert path.read_bytes() == b'wrong source'
+
+
+def test_download_source_model_enforces_size_limit_deadline_and_checksum(tmp_path, monkeypatch):
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    payload = b'valid-model-bytes'
+    monkeypatch.setattr(model, 'MODEL_SHA256', hashlib.sha256(payload).hexdigest())
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            if self.path == '/ok':
+                self.wfile.write(payload)
+            elif self.path == '/oversize':
+                try:
+                    for _ in range(16):
+                        self.wfile.write(b'x' * 256)
+                        self.wfile.flush()
+                except OSError:
+                    pass
+            elif self.path == '/trickle':
+                try:
+                    for _ in range(50):
+                        self.wfile.write(b'a')
+                        self.wfile.flush()
+                        time.sleep(0.05)
+                except OSError:
+                    pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f'http://127.0.0.1:{server.server_port}'
+    try:
+        out_ok = tmp_path / 'ok.onnx'
+        model.download_source_model(f'{base}/ok', out_ok, max_bytes=1024, deadline_s=5.0, retries=1)
+        assert out_ok.read_bytes() == payload
+
+        out_big = tmp_path / 'big.onnx'
+        with pytest.raises(ValueError, match='size limit'):
+            model.download_source_model(f'{base}/oversize', out_big, max_bytes=512, deadline_s=5.0, retries=1)
+        assert not out_big.exists()
+
+        out_slow = tmp_path / 'slow.onnx'
+        with pytest.raises(TimeoutError, match='deadline'):
+            model.download_source_model(f'{base}/trickle', out_slow, max_bytes=1024, deadline_s=0.15, retries=1)
+        assert not out_slow.exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
