@@ -3003,8 +3003,8 @@ class MotionPlayPlugin:
     def get_tool(self):
         schema = action_schema(self.ACTIONS, {
             "skill": {"type": "string",
-                      "description": "资源 ID、显示名称、resource_name 或 motions 完整条目，"
-                                     "例如 12、手指比心、12 · 手指比心（字符串）"},
+                      "description": "从本机 list 中取资源 ID、显示名称或 resource_name，"
+                                     "也可复制 motions 中的完整「资源 ID · 显示名」条目（字符串）"},
             "duration_ms": {"type": "integer",
                             "description": f"播放时长上限（毫秒，1 至 {MOTION_PLAY_MAX_DURATION_MS}）。"
                                            "execute 省略时使用资源时长，资源缺少有效时长时须指定。"},
