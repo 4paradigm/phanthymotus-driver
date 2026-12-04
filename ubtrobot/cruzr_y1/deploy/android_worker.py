@@ -65,8 +65,8 @@ def log_error(scope, exc, credential=None):
     print('[android-audio] '+scope+' code='+public_error(exc)+' type='+type(exc).__name__+' detail='+escaped,flush=True)
 
 
-def adb(*args, timeout=5, binary=False):
-    result = subprocess.run([ADB, '-s', SERIAL, *args], capture_output=True, timeout=timeout, check=True)
+def adb(*args, timeout=5, binary=False, input_data=None):
+    result = subprocess.run([ADB, '-s', SERIAL, *args], capture_output=True, timeout=timeout, check=True, input=input_data)
     if len(result.stdout) > 8*1024*1024:
         raise ValueError('adb_output_too_large')
     return result.stdout if binary else result.stdout.decode('utf-8', errors='replace').strip()
@@ -118,7 +118,7 @@ class PcmPlayback:
         script = ('p=$(cat '+self.PID+' 2>/dev/null); '
                   'case "$p" in ""|*[!0-9]*) exit 0;; esac; '
                   'if grep -q '+self.PATH+' /proc/$p/cmdline 2>/dev/null; then kill "$p"; fi')
-        adb('shell', 'sh', '-c', "'"+script+"'")
+        adb('shell', '-T', 'sh', '-s', input_data=script.encode('utf-8'))
 
     def _stop(self):
         self.event.set()
@@ -285,7 +285,7 @@ class PcmCapture:
         script = ('p=$(cat '+self.PID+' 2>/dev/null); '
                   'case "$p" in ""|*[!0-9]*) exit 0;; esac; '
                   'if grep -q '+self.PATH+' /proc/$p/cmdline 2>/dev/null; then kill "$p"; fi')
-        adb('shell', 'sh', '-c', "'"+script+"'")
+        adb('shell', '-T', 'sh', '-s', input_data=script.encode('utf-8'))
         # Restore only a route we changed and only while it still has our value.
         if self.restore_route and self._route() == 'Main Mic':
             adb('shell', 'tinymix "Capture MIC Path" "MIC OFF"')

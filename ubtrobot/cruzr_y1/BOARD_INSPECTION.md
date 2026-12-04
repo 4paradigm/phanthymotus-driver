@@ -260,3 +260,11 @@ arm_gesture4项是筛选列表。运控原厂avatar目录统计155个顶层XML�
 按用户既定参考驱动接口继续不添加逐运动confirm字段；该决定不等同于声称生命周期start提供逐动作人工确认。反馈指出的host-network MCP局域网直接可达问题成立，独立加固：共享run_driver只增加向后兼容的keyword-only listen_host（默认空字符串保持其他驱动行为），Y1 main固定传127.0.0.1，仍按localhost注册，端口15751不再监听机器人LAN/Wi-Fi。未修改框架或镜像依赖。loopback上的本机调用者仍可操作已start卡片，不把回环监听当本机认证。
 
 新增回归核对共享运行时显式/默认监听地址、Y1入口固定loopback及生命周期清理。151项Y1离线测试、6项共享vendor_runtime测试、compileall、DDS服务检查通过。Jetson192.168.123.15当前SSH连接超时，未同步或重启运行中驱动；须升级/重启新版本后核对ss仅显示127.0.0.1:15751，本轮无运动或音频测试。
+
+## Review：ADB清理脚本传输与共享运行时理由
+
+现场通过subprocess argv调用adb做无害赋值/printf探针：旧shell sh -c带外层单引号输出cleanup_probe；评审建议的直接-c script仅输出空行，single remote command与stdin sh -s均输出正确。原因是adb shell在远端拼接并经shell解析，不等同于本地subprocess直接exec sh。评审声称旧引号必定失败不符合该设备实测，不能机械删除引号。
+
+为去除双重解析，speaker._remote_stop和mic._cleanup统一adb shell -T sh -s，通过subprocess input字节发送脚本。保留数值PID+本驱动流路径cmdline核对，不杀无关进程。新增exact argv/stdin回归，执行无害进程检验匹配PID被终止、无效PID和无关PID保留；Android现场stdin脚本探针最终STOPPED，临时PID文件清理。153项离线测试、compileall和DDS检查通过，无录音播放/机器人运动。
+
+共享common/vendor_runtime.py修改的明确理由：原helper硬编码通配监听；keyword-only listen_host允许Y1固定loopback而不复制注册/HTTP/ROS生命周期。默认空字符串保持所有旧调用行为，Y1是显式唯一选择者；兼容测试核对旧默认和显式监听、注册与清理。未增加依赖/构建层/镜像产物，driver-only仓库修改，框架仓库未改。README已补此说明，保留test_mcp_binding.py。
