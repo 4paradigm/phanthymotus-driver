@@ -100,7 +100,10 @@ class BatteryCard:
             try:
                 try:
                     while self.receiver.poll():
-                        self.latest = self.receiver.recv()
+                        sample = self.receiver.recv()
+                        if self.latest is None:
+                            print("[q1] received first SDK battery sample", flush=True)
+                        self.latest = sample
                 except EOFError:
                     pass
                 if (not self.reader.is_alive()

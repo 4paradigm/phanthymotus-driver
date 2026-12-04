@@ -23,10 +23,42 @@ sample is at most 5 s old and `stale` after that; `age_s` gives the sample age.
 ## Deployment
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
-host's Compose file. The driver uses host networking: the BMS reader runs in its own process on
-DDS domain 0 with the vendor Fast DDS profile and reaches the robot network directly, while the
-card publishes on domain 42 through the host's loopback profile. Core reaches the driver at
-`http://localhost:15748/mcp`.
+host's Compose file. The BMS reader uses domain 0 on the robot network. The card publishes on
+domain 42 using Core's loopback DDS profile. Core and Driver run on the same host, with the
+standard MCP endpoint at `http://localhost:15748/mcp`.
+
+### External Jetson Orin
+
+Connect the Orin's Ethernet port directly to one Q1 in basic developer mode. The Q1's
+factory motion-controller address is `10.1.1.100/24`. Give the Orin an unused address on that
+subnet. For example, on an Orin using NetworkManager, run this once when preparing the host
+(replace `eno1` with its wired interface):
+
+```bash
+sudo nmcli connection add type ethernet ifname eno1 con-name primebot-q1-ethernet \
+  ipv4.method manual ipv4.addresses 10.1.1.99/24 ipv4.never-default yes \
+  ipv4.dad-timeout 1800 ipv6.method disabled connection.autoconnect-priority 10
+sudo nmcli connection up primebot-q1-ethernet
+```
+
+Keep Core running on the Orin. With the factory address, the standard service fragment works
+as supplied. For a different controller address, set `Q1_ROBOT_IP` in the Compose environment.
+The reader uses the local IPv4 of the direct Ethernet route for DDS discovery and data. It
+waits for the link if only Wi-Fi or a gateway route is available. The single-Q1 wired segment
+determines which robot publishes to the driver. When running on the Q1 itself, the controller
+address is local and the reader uses the SDK's original profile.
+
+Use the same ARM64 image on another compatible Orin. ROS 2, the compiled SDK messages and the
+vendor profile are in the image. The host needs Docker, the standard Motus Core installation
+and the wired link above. For a locally built image distributed as a Docker archive, use its
+saved tag with the Core host's Try it launcher:
+
+```bash
+docker load -i "$ARCHIVE" && /opt/phanthy-motus/run-pr-image.sh "$IMAGE"
+```
+
+The Driver registers with the Orin's Core. Open that Core's web console from your workstation
+and add **PrimeBot Q1 Explorer Bundle → battery**.
 
 The image builds the `aimdk_msgs` package of the official PrimeBot SDK v1.1.8.0 (commit
 `618d995d4362f981ab5945624f8be9343c2cb68b`), downloaded from the
