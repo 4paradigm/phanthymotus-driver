@@ -344,3 +344,9 @@ mic日志多次mic_frame_stale导致后台退出，现用monotonic接收时间�
 speaker发现两个可复现缺陷：_chunk争用生命周期/远端info锁，抢锁失败静默丢PCM；host每个不整20ms块（例如2048字节）尾部单独补零，64ms输入会增加16ms空白。改独立短输入锁、跨块拼连续PCM再切20ms；启动/恢复最多100ms预缓冲，硬件改四个40ms period吸收调度抖动，不放大/重采样，保留源PCM。status新增真实音频字节、供数不足period计数（不是硬件XRUN计数）和队列深度。新增被info锁占用仍完整入队、2048字节输入跨块逐样本一致的回归。169项全量离线回归、DDS检查、compileall/diff检查通过。
 
 现场SSH在读取目录后断线，10.100.129.96重连/文件传输超时，本轮新代码未完成传输或部署，未开始用户同意的试听，不宣称已改善现场音质。正在等待用户确认Jetson网络/IP；无手臂/升降/工业运动测试。源码修复可先提交，现场部署/试听待网络恢复。
+
+### 网络恢复后的部署与试听
+
+用户确认Jetson恢复可达，已同步cards/device/lift/interaction/config/driver.yaml及host android_worker，备份~/cruzr-y1-backups/20261205-arm-speaker/，重启host用户音频服务与驱动容器。MCP实测industrial_action消失，arm_gesture下拉7项、home显示双臂平举、无list，lifting描述包含0以下抬臂说明。没有执行任何运动。
+
+完整speaker卡链路测试：DDS发送6秒/192000字节mono PCM16k，分成94个2048字节/尾块，期间每200ms调用info模拟卡面监控；frames_sent94、audio_bytes_written192000、queued_chunks0、error=null、路由HP_NO_MIC，尾部补零1个period，stop idle。操作员确认“连续清晰，没有明显卡顿”。纯音验证不等于任意TTS源语音质量验收，若实际TTS仍模糊需检查其源PCM。新版本已热更新，未构建镜像。
