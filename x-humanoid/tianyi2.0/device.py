@@ -63,6 +63,7 @@ import subprocess
 import struct
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
 
@@ -280,8 +281,8 @@ class _ActionSequence:
         self._cancel_event: threading.Event | None = None
         self._thread: threading.Thread | None = None
 
-    def start(self, worker, on_done=None) -> None:
-        """Start a worker sequence. on_done(cancelled: bool) called when finished."""
+    def start(self, worker, on_done=None) -> threading.Event:
+        """Start a sequence and return its cancellation event."""
         self.cancel()
         cancel_event = threading.Event()
 
@@ -305,9 +306,13 @@ class _ActionSequence:
         thread = threading.Thread(
             target=_run, name=f"{self._name}_sequence", daemon=True)
         with self._lock:
+            # Another start may have claimed the slot while cancel() was joining.
+            if self._cancel_event is not None:
+                self._cancel_event.set()
             self._cancel_event = cancel_event
             self._thread = thread
-        thread.start()
+            thread.start()
+        return cancel_event
 
     def cancel(self) -> bool:
         with self._lock:
@@ -4151,6 +4156,7 @@ class ArmGesturePlugin:
         self._publisher = None
         self._hand_publishers = {}
         self._sequence = _ActionSequence("ArmGesturePlugin")
+        self._gesture_lock = threading.Lock()
         self._feedback_condition = threading.Condition()
         self._arm_status = {}
         self._arm_status_seq = 0
@@ -4162,7 +4168,7 @@ class ArmGesturePlugin:
         return {
             "name": "arm_gesture",
             "type": "actuator",
-            "description": "天轶2.0 手臂语义动作 — 敬礼、欢迎、举手、握手、击掌、讲解和回正；执行时所选侧五指张开",
+            "description": "天轶2.0 手臂语义动作（敬礼、欢迎、举手、握手、击掌、讲解和回正）。手臂首帧与所选侧张掌指令并发下发。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -4244,12 +4250,9 @@ class ArmGesturePlugin:
         except ImportError as e:
             print(f"[ArmGesturePlugin] WARNING: hand msg import failed ({e})")
 
-    def _open_hands(self, side, cancel_event=None):
-        """Send open-palm targets using the same wire convention as HandPlugin.
-
-        This confirms publication only, not measured finger arrival. Check all
-        requested publishers before sending either hand of a bilateral command.
-        """
+    def _publish_arm_and_open_hands(self, side, arm_msg, cancel_event):
+        """Prepare every target, then release the first arm frame and palms together."""
+        commands = [("arm", self._publisher, arm_msg)]
         sides = ("left", "right") if side == "both" else (side,)
         try:
             from sensor_msgs.msg import JointState
@@ -4264,18 +4267,39 @@ class ArmGesturePlugin:
                         "hand_controller_unavailable",
                         "No hand command subscriber; check Inspire controller / ROS discovery",
                         side=selected)
-            for selected in sides:
-                if cancel_event is not None and cancel_event.is_set():
-                    return {"state": "cancelled"}
                 msg = JointState()
                 msg.name = [str(i) for i in range(1, 7)]
                 # Five fingers plus thumb rotation: hardware 1=open, 0=closed.
                 msg.position = [1.0] * 6
-                self._hand_publishers[selected].publish(msg)
-            return {"state": "command_sent", "gesture": "open_palm",
-                    "side": side, "feedback_verified": False}
+                commands.append((selected, pub, msg))
         except Exception as e:
             return self._error_result("hand_command_failed", str(e), side=side)
+
+        ready = threading.Barrier(len(commands))
+
+        def publish(pub, msg):
+            ready.wait()
+            if not cancel_event.is_set():
+                pub.publish(msg)
+
+        with ThreadPoolExecutor(max_workers=len(commands),
+                                thread_name_prefix="arm_gesture_start") as pool:
+            try:
+                pending = [(output, pool.submit(publish, pub, msg))
+                           for output, pub, msg in commands]
+            except BaseException:
+                # A worker failed to start. Release its peers without publishing.
+                ready.abort()
+                raise
+            for output, future in pending:
+                try:
+                    future.result()
+                except Exception as e:
+                    code = "arm_command_failed" if output == "arm" else "hand_command_failed"
+                    return self._error_result(code, str(e), side=side, failed_output=output)
+        if cancel_event.is_set():
+            return {"state": "cancelled"}
+        return {"state": "moving", "side": side, "joints": len(arm_msg.cmds)}
 
     def stop(self):
         self._sequence.cancel()
@@ -4307,26 +4331,11 @@ class ArmGesturePlugin:
         speed = _clamp(args.get("speed", 0.5), 0.2, 1.5)
         if action == "reset":
             self._sequence.cancel()
-            check = self._preflight(side)
-            if check is not None:
-                return check
-            hand_result = self._open_hands(side)
-            if "error" in hand_result:
-                return hand_result
-            baseline_seq, baseline = self._feedback_snapshot(side)
-            result = self._publish_pose(side, self._NEUTRAL, speed)
-            if "error" in result:
-                return result
-            return self._wait_for_arm_feedback(
-                side, self._NEUTRAL, baseline_seq, baseline)
+            return self._run_gesture(action, side, speed, [(self._NEUTRAL, 0.0, 1.0)])
         if action not in self._GESTURES:
             return {"error": f"unknown action: {action}"}
         if not self._publisher:
             return {"error": "publisher not initialized"}
-        check = self._preflight(side)
-        if check is not None:
-            return check
-
         pose = self._GESTURES[action]
         cycles = int(_clamp(args.get("cycles", 2), 1, 5))
         # Frame entries are (pose, hold_seconds, transition_ratio). A ratio
@@ -4393,6 +4402,12 @@ class ArmGesturePlugin:
 
             frames.append((prepare, 0.20, 1.0))
         frames.append((self._NEUTRAL, 1.0, 1.0))
+        return self._run_gesture(action, side, speed, frames, cycles)
+
+    def _run_gesture(self, action, side, speed, frames, cycles=1):
+        check = self._preflight(side)
+        if check is not None:
+            return check
         for frame, _, _ in frames:
             violations = self._pose_violations(side, frame)
             if violations:
@@ -4404,27 +4419,41 @@ class ArmGesturePlugin:
                 )
 
         sequence_error = {}
+        first_frame = threading.Event()
+        baseline = None
 
         def _worker(cancel_event: threading.Event):
+            nonlocal baseline
+            # An already-issued ROS publish can outlive the sequence's cancel/join.
+            owns_gesture = self._gesture_lock.acquire(timeout=self._FEEDBACK_TIMEOUT)
             try:
                 if cancel_event.is_set():
                     return
-                # Recheck after the previous sequence has stopped, before fingers move.
+                if not owns_gesture:
+                    sequence_error.update(self._error_result(
+                        "gesture_start_timeout", "Previous gesture is still publishing"))
+                    return
+                # A previous sequence may have been stopping during initial validation.
                 check = self._preflight(side)
                 if check is not None:
                     sequence_error.update(check)
                     return
-                hand_result = self._open_hands(side, cancel_event)
-                if "error" in hand_result:
-                    sequence_error.update(hand_result)
-                    return
+                snapshot = self._feedback_snapshot(side)
                 previous = self._NEUTRAL
-                for frame, hold, transition_ratio in frames:
+                for index, (frame, hold, transition_ratio) in enumerate(frames):
                     if cancel_event.is_set():
                         return
-                    result = self._publish_pose(side, frame, speed)
+                    result = self._publish_pose(
+                        side, frame, speed, open_hands=(index == 0), cancel_event=cancel_event)
                     if "error" in result:
                         sequence_error.update(result)
+                        return
+                    if cancel_event.is_set():
+                        return
+                    if index == 0:
+                        baseline = snapshot
+                        first_frame.set()
+                    if action == "reset":
                         return
                     max_delta_rad = max(
                         abs(_deg2rad(float(current) - float(old)))
@@ -4437,8 +4466,11 @@ class ArmGesturePlugin:
                         return
             except Exception as e:
                 sequence_error.update(self._error_result("gesture_command_failed", str(e)))
+            finally:
+                if owns_gesture:
+                    self._gesture_lock.release()
+                first_frame.set()
 
-        baseline_seq, baseline = self._feedback_snapshot(side)
         # ACP: for long gestures, return action_id and callback on done
         action_id = None
         on_done = None
@@ -4455,14 +4487,26 @@ class ArmGesturePlugin:
                 else:
                     _acp_notify(action_id, "completed", {"gesture": action, "side": side}, "arm_gesture")
 
-        self._sequence.start(_worker, on_done=on_done)
-        feedback = self._wait_for_arm_feedback(
-            side, frames[0][0], baseline_seq, baseline)
+        cancel_event = self._sequence.start(_worker, on_done=on_done)
+        if not first_frame.wait(self._FEEDBACK_TIMEOUT):
+            error = self._error_result("gesture_start_timeout", "Gesture command publication timed out")
+            sequence_error.update(error)
+            cancel_event.set()
+            return error
         if sequence_error:
             return {"state": "error", **sequence_error}
+        if baseline is None or cancel_event.is_set():
+            return {"state": "cancelled"}
+        feedback = self._wait_for_arm_feedback(side, frames[0][0], *baseline)
+        if sequence_error:
+            return {"state": "error", **sequence_error}
+        if cancel_event.is_set():
+            return {"state": "cancelled"}
         if feedback.get("state") == "error":
             sequence_error.update(feedback)
-            self._sequence.cancel()
+            cancel_event.set()
+            return feedback
+        if action == "reset":
             return feedback
         result = {
             "state": "running", "gesture": action, "side": side,
@@ -4719,7 +4763,8 @@ class ArmGesturePlugin:
             ],
         )
 
-    def _publish_pose(self, side: str, left_pose: list[float], speed: float) -> dict:
+    def _publish_pose(self, side: str, left_pose: list[float], speed: float, *,
+                      open_hands=False, cancel_event=None) -> dict:
         if not self._publisher:
             return {"error": "publisher not initialized"}
         if len(left_pose) != 7:
@@ -4752,6 +4797,10 @@ class ArmGesturePlugin:
                     cmd.spd = speed
                     cmd.cur = _RATED_MOTOR_CURRENT_A[motor_id]
                     msg.cmds.append(cmd)
+            if open_hands:
+                return self._publish_arm_and_open_hands(side, msg, cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                return {"state": "cancelled"}
             self._publisher.publish(msg)
             return {"state": "moving", "side": side, "joints": len(msg.cmds)}
         except Exception as e:

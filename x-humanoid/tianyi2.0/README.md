@@ -803,10 +803,12 @@ result, and protocol-level `isError: true`.
 
 `arm_gesture` provides semantic arm motions on top of the existing joint-level
 `arm` card. Every semantic gesture (`salute`, `welcome`, `raise`, `shake_hands`,
-`high_five`, `clarify`) opens the selected hand before sending its first arm
-frame. `reset` also opens the selected hand before returning the arm to neutral;
-it does not call the hand reset/calibration services. `cancel` and lifecycle
-`stop` only cancel pending sequence frames and never issue a new hand target.
+`high_five`, `clarify`) sends its first arm frame and the selected open-palm
+targets concurrently. For `both`, the arm publisher and both hand publishers
+share the same start barrier. Later arm frames continue the gesture without
+repeating the hand command. `reset` uses the same concurrent start for the
+neutral arm pose and open palm. `cancel` and lifecycle `stop` cancel pending
+commands. Neither action issues a new hand target.
 
 The card owns its hand publishers, so a separate `hand` canvas card does not
 need to be started. It uses the existing Inspire `JointState` protocol on
@@ -818,20 +820,21 @@ Single-arm actions only command the matching hand; `salute_side` takes precedenc
 for salute, and `both` opens both hands for gestures that allow bilateral use.
 
 `arm_gesture` declares both arm and hand resources, and all six semantic
-sequences have completion callbacks. Missing publishers, no discovered hand
-command subscribers, and publication failures are reported as errors. After a
-fresh start, retry once ROS discovery has found the Inspire controller. A failed
-hand command prevents subsequent arm frames; a mid-sequence command failure
-reports an error rather than completion. This is command coordination, not
-closed-loop hand arrival: `hand_feedback_verified` is false, and publication
-order does not guarantee that fingers have finished opening before arm motion.
+sequences have completion callbacks. Arm feedback, joint limits and every
+selected hand publisher and subscriber are checked before release. After a
+fresh start, retry once ROS discovery has found the Inspire controller. If a
+publish fails during the concurrent start, a peer may already have received its
+first target. The gesture reports an error and sends no later arm frames.
+The independent ROS topics and controllers can introduce physical onset skew.
+Arm feedback comes from `/arm/status` and `hand_feedback_verified` remains false.
 No automatic finger calibration or closing command is issued at the end.
 Resource labels coordinate Agent Core scheduling, not independent ROS writers;
 do not issue raw finger targets or call `hand` concurrently from another client.
 
 After building a new PR image, test each gesture on one side at low arm speed
 with an empty hand and a clear workspace, then check both-hand actions. Verify
-actual finger extension, arm return-to-neutral, and cancellation on hardware.
+that finger extension and arm motion start together on hardware. Also check
+return-to-neutral and cancellation.
 Finger speed is controlled by the Inspire controller; the card's `speed`
 parameter controls the arm only. Offline regression tests do not replace these
 physical checks.
