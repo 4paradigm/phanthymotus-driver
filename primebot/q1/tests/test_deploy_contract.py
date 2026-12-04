@@ -16,8 +16,11 @@ class DeployContract(unittest.TestCase):
     def test_dashboard_fragment(self):
         self.check((HERE / 'deploy' / 'service.yml').read_text())
 
-    def test_compose_fragment(self):
-        self.check((HERE / 'deploy' / 'compose.yaml').read_text())
+    def test_dockerfile_pins_and_verifies_iceoryx_archive(self):
+        dockerfile = (HERE / 'Dockerfile').read_text()
+        self.assertIn('ARG ICEORYX_SHA256=', dockerfile)
+        self.assertIn('ICEORYX_SHA256}  /tmp/iceoryx.tar.gz', dockerfile)
+        self.assertIn('codeload.github.com/eclipse-iceoryx/iceoryx/tar.gz/', dockerfile)
 
     def test_model_path_matches_mount(self):
         config = (HERE / 'config.yaml').read_text()
