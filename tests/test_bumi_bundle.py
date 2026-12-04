@@ -198,7 +198,7 @@ def test_shipped_config_publishes_body_mount_without_driver_visual_odometry(
     import json
     import numpy as np
     import yaml
-    from common.camera_mount import BodyMountSource
+    from noetix.bumi.camera_mount import BodyMountSource
     from noetix.bumi.rgbd_camera import fixed_body_mount
 
     shipped = yaml.safe_load((BUMI / "config.yaml").read_text())

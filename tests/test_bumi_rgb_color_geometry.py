@@ -49,7 +49,7 @@ def capture(monkeypatch):
     monkeypatch.setitem(sys.modules, 'pyrealsense2', NS(stream=NS(color='color', depth='depth'), align=align))
     mount = NS(status=lambda:dict(status='unavailable'), declaration=lambda:None,
                publish=lambda stamp:None, close=lambda:None)
-    monkeypatch.setitem(sys.modules, 'common.camera_mount', NS(BodyMountSource=lambda *a, **kw:mount))
+    monkeypatch.setitem(sys.modules, 'noetix.bumi.camera_mount', NS(BodyMountSource=lambda *a, **kw:mount))
     messages, notices = {}, []
     node = NS(create_publisher=lambda cls, topic, qos:NS(publish=messages.setdefault(topic, []).append))
     pipeline = NS(get_active_profile=lambda:NS(get_device=lambda:NS(

@@ -43,7 +43,7 @@ RUN find /etc/apt \( -name '*.list' -o -name '*.sources' \) \
         libboost-dev && \
     rm -rf /var/lib/apt/lists/*
 
-# Install ros-humble-tf2-ros for optional dynamic TF fallback in common/camera_mount.py.
+# Install ros-humble-tf2-ros for optional dynamic TF fallback in camera_mount.py.
 # Visual odometry and SLAM run in Perception, not in the Bumi driver container.
 RUN set -eu; \
     if [ ! -s /usr/share/keyrings/ros-archive-keyring.gpg ]; then \
@@ -128,6 +128,7 @@ COPY imu_distance_control.py /work/imu_distance_control.py
 COPY leg_odometry.py /work/leg_odometry.py
 COPY leg_odometry_source.py /work/leg_odometry_source.py
 COPY leg_odometry_sensor.py /work/leg_odometry_sensor.py
+COPY camera_mount.py /work/camera_mount.py
 COPY rgbd_camera.py /work/rgbd_camera.py
 COPY body_imu.py /work/body_imu.py
 COPY odom_spec.py /work/odom_spec.py

@@ -157,7 +157,10 @@ class RgbdCameraPublisher:
         self.last_error = None
         self.last_emit = None
         self.min_interval_s = min_interval_s
-        from common.camera_mount import BodyMountSource
+        try:
+            from .camera_mount import BodyMountSource
+        except ImportError:
+            from camera_mount import BodyMountSource
         try:
             fixed_matrix = fixed_body_mount(mount_config)
         except (ValueError, TypeError, KeyError):

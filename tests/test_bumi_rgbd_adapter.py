@@ -59,7 +59,7 @@ def source(monkeypatch):
     notices = []
     monkeypatch.setitem(sys.modules, 'pyrealsense2', NS(
         stream=NS(depth='depth', color='color'), align=lambda target: NS(process=lambda frames: frames)))
-    monkeypatch.setitem(sys.modules, 'common.camera_mount', NS(BodyMountSource=lambda *args, **kwargs: Mount()))
+    monkeypatch.setitem(sys.modules, 'noetix.bumi.camera_mount', NS(BodyMountSource=lambda *args, **kwargs: Mount()))
     publisher = rgbd.RgbdCameraPublisher(node, 'robot', pipeline, object(), report=notices.append)
     monkeypatch.setattr(rgbd.time, 'time_ns', lambda: 10_000_000_000)
     return publisher, messages, notices
@@ -340,7 +340,7 @@ def test_bumi_mount_constructor_uses_existing_node_optical_frame_and_mapped_cloc
     monkeypatch.setitem(sys.modules, 'sensor_msgs.msg', NS(CompressedImage=NS))
     monkeypatch.setitem(sys.modules, 'pyrealsense2', NS(stream=NS(depth='depth', color='color'), align=lambda _: NS()))
     calls = []
-    monkeypatch.setitem(sys.modules, 'common.camera_mount', NS(
+    monkeypatch.setitem(sys.modules, 'noetix.bumi.camera_mount', NS(
         BodyMountSource=lambda node, root, **kwargs: calls.append((node, root, kwargs)) or Mount()))
     node = NS(create_publisher=lambda *args: NS())
     pipeline = NS(get_active_profile=lambda: NS(get_device=lambda: NS(
@@ -399,7 +399,7 @@ def test_bumi_fixed_mount_covers_both_capture_times_without_rewriting_headers(
     events = []
     fixed = [[1., 0., 0., .2], [0., 1., 0., -.1],
              [0., 0., 1., .3], [0., 0., 0., 1.]]
-    publisher.body_mount = actual_mount(monkeypatch, ROOT / 'common/camera_mount.py',
+    publisher.body_mount = actual_mount(monkeypatch, ROOT / 'noetix/bumi/camera_mount.py',
         'base_link', publisher.frame_id,
         lambda: publisher.clock_id + '/' + publisher.clocks[0].domain, events,
         fixed_matrix=fixed, numeric_only=True)
@@ -439,7 +439,7 @@ def test_bumi_capture_mount_produces_body_pose_with_real_pr371_consumer(
     from perception.plugins.rgbd_body_mount import CaptureMounts
     publisher, messages, notices = source
     events = []
-    publisher.body_mount = actual_mount(monkeypatch, ROOT / 'common/camera_mount.py',
+    publisher.body_mount = actual_mount(monkeypatch, ROOT / 'noetix/bumi/camera_mount.py',
         'base_link', publisher.frame_id,
         lambda: publisher.clock_id + '/' + publisher.clocks[0].domain, events)
     monkeypatch.setattr(rgbd.time, 'time_ns', lambda: now_ns)
@@ -476,7 +476,7 @@ def test_bumi_capture_mount_produces_body_pose_with_real_pr371_consumer(
 def test_bumi_real_provider_uses_mapped_capture_times_and_missing_tf_keeps_pairs(source, monkeypatch):
     publisher, messages, notices = source
     events = []
-    mount = actual_mount(monkeypatch, ROOT / 'common/camera_mount.py', 'base_link',
+    mount = actual_mount(monkeypatch, ROOT / 'noetix/bumi/camera_mount.py', 'base_link',
                          publisher.frame_id, lambda: publisher.clock_id + '/' + publisher.clocks[0].domain, events)
     publisher.body_mount = mount
     publisher.publish(frames())
