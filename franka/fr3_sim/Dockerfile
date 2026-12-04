@@ -74,12 +74,12 @@ from PIL import Image, ImageDraw
 arm_dir = Path('/opt/fr3-model/arm')
 hand_dir = Path(os.environ['PANDA_HAND'])
 wrist = dict(name='wrist', pos=(.06264, -.00702, .03804),
-             xyaxes=(-.02477, .99968, .00454, .89490, .02015, .44582), fovy=65)
+             xyaxes=(-.02477, .99968, .00454, .89490, .02015, .44582), fovy=43.42)
 contact = dict(friction=(2.0, .05, .01), condim=6,
                solref=(.004, 1), solimp=(.95, .99, .001, .5, 2))
-q_right = [.7870, .0160, .0336, -1.6527, -1.5613, 1.5522, -.7567]
-q_left = [-.7870, .0160, -.0336, -1.6527, 1.5613, 1.5522, .7567]
-ball_pos = (.351, .379, .020)
+q_right = [.9362, .3884, -.4934, -2.7414, -2.1494, 2.1083, .9011]
+q_left = [-.9362, .3884, .4934, -2.7414, 2.1494, 2.1083, -.9011]
+ball_pos = (.249, .405, .020)
 
 rng = np.random.default_rng(42)
 rows = np.arange(256)[:, None]
@@ -113,6 +113,19 @@ for pad in right.geoms:
             setattr(pad, field, value)
 
 left = arm_with_hand()
+box = mujoco.mjtGeom.mjGEOM_BOX
+z_cv = np.array([-.44558, -.01511, .89511])
+for arm, side in ((right, 1), (left, -1)):
+    for name, pos, size in (
+        ('d435i_housing', (side*.076, -.007, .010), (.0125, .045, .0125)),
+        ('d435i_bracket', (side*.052, -.007, -.008), (.024, .022, .006)),
+    ):
+        if arm is right:
+            signs = np.array(list(np.ndindex(2, 2, 2))) * 2 - 1
+            corners = np.array(pos) + signs * size
+            assert np.all((corners - wrist['pos']) @ z_cv <= -.008), name
+        arm.body('hand_hand').add_geom(name=name, type=box, pos=pos, size=size,
+                                       rgba=(.90, .91, .92, 1), contype=0, conaffinity=0, mass=0)
 left_model = left.compile()
 left_data = mujoco.MjData(left_model)
 left_data.qpos[:] = [*q_left, .04, .04]
@@ -136,10 +149,10 @@ workcell = mujoco.MjSpec.from_string('''<mujoco model="FR3 pingpong workcell">
   <compiler angle="radian" meshdir="assets" texturedir="assets"/>
   <option integrator="implicitfast" timestep="0.002" gravity="0 0 -9.81" cone="elliptic" impratio="10"/>
   <visual>
-    <headlight ambient="0.28 0.28 0.28" diffuse="0.20 0.20 0.20" specular="0.06 0.06 0.06"/>
+    <headlight ambient="0.35 0.35 0.35" diffuse="0.25 0.25 0.25" specular="0.10 0.10 0.10"/>
   </visual>
   <asset>
-    <material name="alu_slat" rgba="0.48 0.50 0.53 1" specular="0.25" shininess="0.35" reflectance="0.04"/>
+    <material name="alu_slat" rgba="0.72 0.74 0.77 1" specular="0.55" shininess="0.65" reflectance="0.12"/>
     <texture name="cardboard_tex" type="2d" file="cardboard_tex.png"/>
     <material name="cardboard_mat" texture="cardboard_tex" texrepeat="1 1" specular="0.04" shininess="0.05"/>
     <material name="pingpong_mat" rgba="0.96 0.42 0.04 1" specular="0.08" shininess="0.15"/>
@@ -147,36 +160,37 @@ workcell = mujoco.MjSpec.from_string('''<mujoco model="FR3 pingpong workcell">
   <worldbody>
     <light pos="0.4 0.85 2.0" dir="-0.15 -0.35 -0.92" type="directional" diffuse="0.45 0.45 0.45" specular="0.10 0.10 0.10" castshadow="true"/>
     <light pos="-0.6 0.05 1.8" dir="0.25 0.15 -0.95" type="directional" diffuse="0.25 0.25 0.25" specular="0.05 0.05 0.05" castshadow="false"/>
-    <geom name="floor" type="plane" pos="0 0 -0.75" size="3 3 0.05" friction="1 0.01 0.005" condim="6" rgba="0.18 0.18 0.18 1"/>
+    <geom name="floor" type="plane" pos="0 0 -0.725" size="3 3 0.05" friction="1 0.01 0.005" condim="6" rgba="0.18 0.18 0.18 1"/>
     <body name="table">
-      <geom name="tabletop" type="box" pos="0 0.35 -0.025" size="0.64 0.48 0.025" friction="1 0.01 0.005" condim="6" rgba="0.16 0.17 0.19 1"/>
+      <geom name="tabletop" type="box" pos="0 0.235 -0.025" size="0.64 0.34 0.025" friction="1 0.01 0.005" condim="6" rgba="0.16 0.17 0.19 1"/>
     </body>
-    <body name="pedestal" pos="0 0 0.36">
-      <geom type="box" size="0.20 0.08 0.36" rgba="0.52 0.54 0.57 1"/>
-      <geom name="right_flange" type="box" pos="0.196 0 0.281" size="0.004 0.075 0.07" rgba="0.32 0.34 0.36 1"/>
-      <geom name="left_flange" type="box" pos="-0.196 0 0.281" size="0.004 0.075 0.07" rgba="0.32 0.34 0.36 1"/>
+    <body name="pedestal">
+      <geom type="box" pos="0 0 .28" size=".065 .065 .28" rgba="0.52 0.54 0.57 1"/>
+      <geom type="box" pos="0 0 .565" size=".105 .075 .015" rgba="0.86 0.88 0.90 1"/>
+      <geom type="box" pos="0 0 .612" size=".137 .050 .032" rgba="0.78 0.80 0.82 1"/>
+      <geom name="right_flange" type="box" pos=".141 0 .641" size=".004 .065 .053" rgba="0.86 0.88 0.90 1"/>
+      <geom name="left_flange" type="box" pos="-.141 0 .641" size=".004 .065 .053" rgba="0.86 0.88 0.90 1"/>
     </body>
-    <site name="right_mount" pos="0.20 0 0.641" quat="0.651457 0.262649 0.663397 0.257922"/>
-    <site name="left_mount" pos="-0.20 0 0.641" quat="-0.269125 0.658819 0.274113 -0.646832"/>
-    <camera name="top" pos="0 0.32 1.05" xyaxes="1 0 0 0 1 0" fovy="50"/>
-    <body name="cardboard_box" pos="0.190 0.361 0" childclass="cardboard">
-      <geom pos="0 0 .002" size=".055 .065 .002"/>
-      <geom pos="-.0525 0 .0265" size=".0025 .065 .0225"/>
-      <geom pos=".0525 0 .0265" size=".0025 .065 .0225"/>
-      <geom pos="0 -.0625 .0265" size=".05 .0025 .0225"/>
-      <geom pos="0 .0625 .0265" size=".05 .0025 .0225"/>
-      <geom name="flap_left" pos="-.068 0 .058" size=".018 .065 .001" euler="0 .61 0" contype="0" conaffinity="0"/>
-      <geom name="flap_right" pos=".068 0 .058" size=".018 .065 .001" euler="0 -.61 0" contype="0" conaffinity="0"/>
-      <geom name="flap_near" pos="0 -.078 .058" size=".05 .018 .001" euler="-.61 0 0" contype="0" conaffinity="0"/>
-      <geom name="flap_far" pos="0 .078 .058" size=".05 .018 .001" euler=".61 0 0" contype="0" conaffinity="0"/>
-    </body>
+    <site name="right_mount" pos="0.145 0 0.641" quat="0.651457 0.262649 0.663397 0.257922"/>
+    <site name="left_mount" pos="-0.145 0 0.641" quat="-0.269125 0.658819 0.274113 -0.646832"/>
+    <camera name="top" pos="0 0.111 0.915" xyaxes="1 0 0 0 0.995227 0.097583" fovy="43.38"/>
+    <body name="cardboard_box" pos="0.325 0.215 0"/>
+    <body name="left_cardboard_box" pos="-0.265 0.285 0"/>
   </worldbody>
-  <default><default class="cardboard"><geom type="box" material="cardboard_mat"/></default></default>
 </mujoco>''', assets={'cardboard_tex.png': (arm_dir / 'assets/cardboard_tex.png').read_bytes()})
-box = mujoco.mjtGeom.mjGEOM_BOX
+for name, collides in (('cardboard_box', 1), ('left_cardboard_box', 0)):
+    for pos, size in (
+        ((0, 0, .002), (.070, .050, .002)),
+        ((-.0675, 0, .025), (.0025, .050, .023)),
+        ((.0675, 0, .025), (.0025, .050, .023)),
+        ((0, -.0475, .025), (.065, .0025, .023)),
+        ((0, .0475, .025), (.065, .0025, .023)),
+    ):
+        workcell.body(name).add_geom(type=box, pos=pos, size=size, material='cardboard_mat',
+                                    contype=collides, conaffinity=collides)
 for i in range(32):
-    workcell.body('table').add_geom(type=box, pos=(-.62 + .04*i, .35, .0002),
-                                   size=(.0175, .48, .0002), material='alu_slat',
+    workcell.body('table').add_geom(type=box, pos=(-.62 + .04*i, .235, .0002),
+                                   size=(.0175, .34, .0002), material='alu_slat',
                                    contype=0, conaffinity=0)
 workcell.attach(right, prefix='', site=workcell.site('right_mount'))
 workcell.attach(left, prefix='left_', site=workcell.site('left_mount'))
@@ -217,8 +231,23 @@ assert np.max(np.abs(impact.qvel[:7])) <= .02, impact.qvel[:7]
 data = mujoco.MjData(model)
 mujoco.mj_resetDataKeyframe(model, data, model.key('home').id)
 mujoco.mj_forward(model, data)
+top = data.camera('top')
+focal = 120 / np.tan(np.deg2rad(model.camera('top').fovy[0]) / 2)
+for name in ('hand_hand', 'left_hand_hand'):
+    x, y, z = top.xmat.reshape(3, 3).T @ (data.body(name).xpos - top.xpos)
+    assert z < 0 and 0 < 212 - focal*x/z < 424 and 0 < 120 + focal*y/z < 240, name
+
+def assert_no_workcell_penetration():
+    for hit in data.contact:
+        names = {model.body(int(model.geom_bodyid[g])).name for g in hit.geom}
+        if names & {'pedestal', 'table', 'cardboard_box'} and any(
+                name.startswith(('fr3_', 'hand_')) for name in names):
+            assert hit.dist >= 0, (names, hit.dist)
+
+assert_no_workcell_penetration()
 mujoco.mj_step(model, data, nstep=50)
 mujoco.mj_forward(model, data)
+assert_no_workcell_penetration()
 assert np.isfinite(data.qpos).all() and np.isfinite(data.xpos).all()
 assert .38 < data.body('hand_hand').xpos[2] < .56, data.body('hand_hand').xpos
 assert .018 < data.body('pingpong_ball').xpos[2] < .022, data.body('pingpong_ball').xpos
@@ -235,4 +264,4 @@ ENV FR3_SIM_SCENE=/opt/fr3-model/arm/fr3-with-hand.xml
 EXPOSE 15712
 
 # Don't open a probe connection: the bridge is the engine's only client.
-CMD ["/bin/bash", "-c", "set -e; source /opt/ros/humble/setup.bash; umask 077; dir=$(mktemp -d /dev/shm/fr3-sim.XXXXXX); sock=$dir/engine.sock; bridge=; /opt/fr3-engine/bin/python -m franka.fr3_sim.engine --socket \"$sock\" --scene-path \"$FR3_SIM_SCENE\" --width 320 --height 240 & engine=$!; trap 'kill $engine ${bridge:+$bridge} 2>/dev/null || :; wait' EXIT; trap 'exit 143' TERM INT; for i in {1..200}; do [[ -S $sock ]] && break; kill -0 $engine; sleep 0.1; done; [[ -S $sock ]]; /usr/bin/python3 -m franka.fr3_sim.bridge --socket \"$sock\" --clock-mode realtime --mcp-port \"${FR3_SIM_MCP_PORT:-15712}\" & bridge=$!; wait -n \"$engine\" \"$bridge\""]
+CMD ["/bin/bash", "-c", "set -e; source /opt/ros/humble/setup.bash; umask 077; dir=$(mktemp -d /dev/shm/fr3-sim.XXXXXX); sock=$dir/engine.sock; bridge=; /opt/fr3-engine/bin/python -m franka.fr3_sim.engine --socket \"$sock\" --scene-path \"$FR3_SIM_SCENE\" --width 424 --height 240 & engine=$!; trap 'kill $engine ${bridge:+$bridge} 2>/dev/null || :; wait' EXIT; trap 'exit 143' TERM INT; for i in {1..200}; do [[ -S $sock ]] && break; kill -0 $engine; sleep 0.1; done; [[ -S $sock ]]; /usr/bin/python3 -m franka.fr3_sim.bridge --socket \"$sock\" --clock-mode realtime --mcp-port \"${FR3_SIM_MCP_PORT:-15712}\" & bridge=$!; wait -n \"$engine\" \"$bridge\""]

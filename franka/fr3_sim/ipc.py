@@ -31,8 +31,8 @@ def validate_reset(*, randomize=False, seed=None, ball_pos=None):
                 or any(type(value) not in (int, float) for value in ball_pos)):
             raise ValueError('ball_pos must contain two finite numbers')
         x, y = ball_pos
-        if not (.295 <= x <= .415 and .27 <= y <= .45
-                and (abs(x - .190) >= .095 or abs(y - .361) >= .105)):
+        if not (.180 <= x <= .360 and .285 <= y <= .490
+                and (abs(x - .325) >= .095 or abs(y - .215) >= .075)):
             raise ValueError('ball_pos is outside the safe workcell range')
 
 

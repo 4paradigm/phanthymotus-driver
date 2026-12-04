@@ -90,14 +90,14 @@ def _load_model(mj, scene_path, top_camera, wrist_camera, width, height):
         body.gravcomp = 1.0
         bodies.extend(body.bodies)
     if top_camera == 'top' and spec.camera('top') is None:
-        spec.worldbody.add_camera(name='top', pos=(0, .32, 1.05),
-                                  xyaxes=(1, 0, 0, 0, 1, 0), fovy=50)
+        spec.worldbody.add_camera(name='top', pos=(0, .111, .915),
+                                  xyaxes=(1, 0, 0, 0, .995227, .097583), fovy=43.38)
     if wrist_camera == 'wrist' and spec.camera('wrist') is None:
         hand = spec.body('hand_hand')
         if hand is None:
             raise ValueError('Missing hand_hand body for the default wrist camera')
         hand.add_camera(name='wrist', pos=(.06264, -.00702, .03804),
-                        xyaxes=(-.02477, .99968, .00454, .89490, .02015, .44582), fovy=65)
+                        xyaxes=(-.02477, .99968, .00454, .89490, .02015, .44582), fovy=43.42)
     spec.visual.global_.offwidth = max(spec.visual.global_.offwidth, width)
     spec.visual.global_.offheight = max(spec.visual.global_.offheight, height)
     return spec.compile()
@@ -224,7 +224,7 @@ class Engine:
             joint = self.model.joint(jid)
             if ball_pos is None:
                 rng = random.Random(seed)
-                ball_pos = (rng.uniform(.305, .405), rng.uniform(.290, .440))
+                ball_pos = (rng.uniform(.195, .305), rng.uniform(.320, .460))
         self._observation = None
         self.mj.mj_resetDataKeyframe(self.model, self.data, self.home)
         q = self.data.qpos[self.qpos]

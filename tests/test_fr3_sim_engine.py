@@ -91,7 +91,7 @@ def test_wrist_capture_and_plan_coordinates(scene, monkeypatch):
     obs = engine.capture_observation()
     assert len(obs['observation_id']) == 32 and (obs['width'], obs['height']) == (32, 24)
     assert not engine.renderer.depth and 'depth' not in obs and 'objects' not in obs
-    assert obs['fovy'] == 65
+    assert obs['fovy'] == 43.42
     engine._observation.update(cam_pos=np.array([0., 0., .4]), cam_mat=np.eye(3))
     calls = []
 
@@ -211,23 +211,23 @@ def test_actual_hand_hysteresis_arm_bounds_and_dual_jpeg(scene):
 def test_scene_objects_report_world_positions_and_reset(scene):
     pytest.importorskip('PIL.Image')
     text = scene.read_text().replace('</worldbody>', '''
-      <body name="pingpong_ball" pos=".351 .379 .020"><freejoint name="pingpong_ball_joint"/>
+      <body name="pingpong_ball" pos=".249 .405 .020"><freejoint name="pingpong_ball_joint"/>
         <geom size=".020" mass=".005"/></body>
-      <body name="cardboard_box" pos=".190 .361 0"><geom size=".02"/></body>
-      </worldbody>''').replace('-.78 0 0"', '-.78 0 0 .351 .379 .020 1 0 0 0"')
+      <body name="cardboard_box" pos=".325 .215 0"><geom size=".02"/></body>
+      </worldbody>''').replace('-.78 0 0"', '-.78 0 0 .249 .405 .020 1 0 0 0"')
     scene.write_text(text)
     engine = Engine(scene, width=32, height=24, renderer_factory=FixtureRenderer)
     try:
         engine.set_clock_mode('stepped')
         start = engine.read_obs()['objects']
-        assert start['pingpong_ball'] == pytest.approx((.351, .379, .020))
-        assert start['cardboard_box'] == pytest.approx((.190, .361, 0))
+        assert start['pingpong_ball'] == pytest.approx((.249, .405, .020))
+        assert start['cardboard_box'] == pytest.approx((.325, .215, 0))
         engine.data.qpos[9] += .1
-        assert engine.read_obs()['objects']['pingpong_ball'][0] == pytest.approx(.451)
+        assert engine.read_obs()['objects']['pingpong_ball'][0] == pytest.approx(.349)
         sample = engine.reset(randomize=True, seed=42)['objects']['pingpong_ball']
         assert sample == engine.reset(randomize=True, seed=42)['objects']['pingpong_ball']
         assert sample != engine.reset(randomize=True, seed=43)['objects']['pingpong_ball']
-        assert .305 <= sample[0] <= .405 and .290 <= sample[1] <= .440 and sample[2] == .020
+        assert .195 <= sample[0] <= .305 and .320 <= sample[1] <= .460 and sample[2] == .020
         assert engine.reset(ball_pos=[.33, .35])['objects']['pingpong_ball'] == [.33, .35, .020]
         assert engine.reset()['objects'] == start
         assert engine.read_obs()['objects'] == start

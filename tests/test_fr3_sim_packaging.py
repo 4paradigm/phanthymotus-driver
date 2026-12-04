@@ -54,17 +54,20 @@ def test_driver_image_copies_modules_but_no_local_model_assets():
     assert 'assert (model.nq, model.nu) == (16, 8)' in dockerfile
     assert "workcell.attach(left, prefix='left_'" in dockerfile
     assert "ball.add_freejoint(name='pingpong_ball_joint')" in dockerfile
-    assert '<body name="cardboard_box" pos="0.190 0.361 0"' in dockerfile
+    assert '<body name="cardboard_box" pos="0.325 0.215 0"' in dockerfile
+    assert '<body name="left_cardboard_box" pos="-0.265 0.285 0"' in dockerfile
+    assert '<site name="right_mount" pos="0.145 0 0.641"' in dockerfile
+    assert '<site name="left_mount" pos="-0.145 0 0.641"' in dockerfile
+    assert '<camera name="top" pos="0 0.111 0.915" xyaxes="1 0 0 0 0.995227 0.097583" fovy="43.38"' in dockerfile
     assert 'mj_step(model, data, nstep=50)' in dockerfile
-    assert '<headlight ambient="0.28 0.28 0.28"' in dockerfile
+    assert '<headlight ambient="0.35 0.35 0.35"' in dockerfile
     assert dockerfile.count('type="directional"') == 2
     for material in ('alu_slat', 'cardboard_mat', 'pingpong_mat'):
         assert f'<material name="{material}"' in dockerfile
-    assert 'size="0.64 0.48 0.025"' in dockerfile and 'for i in range(32)' in dockerfile
-    assert '--width 320 --height 240' in dockerfile
+    assert 'size="0.64 0.34 0.025"' in dockerfile and 'for i in range(32)' in dockerfile
+    assert '--width 424 --height 240' in dockerfile and 'fovy=43.42' in dockerfile
     assert '<texture name="cardboard_tex" type="2d" file="cardboard_tex.png"/>' in dockerfile
-    assert dockerfile.count('name="flap_') == 4
-    assert all('contype="0" conaffinity="0"' in line for line in dockerfile.splitlines() if 'name="flap_' in line)
+    assert 'flap_' not in dockerfile
     assert 'pip3 install --no-cache-dir -i "${PYPI_MIRROR}" uv==0.9.18' in dockerfile
     assert 'uv pip install --default-index "${PYPI_MIRROR}" --only-binary=:all:' in dockerfile
     assert 'libegl1 libgl1 libopengl0' in dockerfile
