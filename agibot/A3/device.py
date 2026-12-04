@@ -1749,7 +1749,14 @@ class A3Rpc:
         payload = {"motion_id": str(motion_id), "duration_ms": int(duration_ms or 0),
                    "cmd_end": bool(cmd_end), "cmd_pause": bool(cmd_pause),
                    "cmd_reset": bool(cmd_reset), "cmd_repeat": bool(cmd_repeat)}
-        return self._unit(self.mdu_port, 56444).call("MotionCommandService", "SendMotionCommand", payload)
+        response = self._unit(self.mdu_port, 56444).call("MotionCommandService", "SendMotionCommand", payload)
+        data = response.get("data")
+        state = response.get("state")
+        if state is None and isinstance(data, dict):
+            state = data.get("state")
+        if state == "CommonState_FAILURE":
+            raise RpcError(f"SendMotionCommand 拒绝请求: motion_id={motion_id!r} state={state}")
+        return response
 
     # -- MDU :50587 HDSService ---------------------------------------------------------
 
@@ -2967,7 +2974,7 @@ class WaistControlPlugin:
 
 
 class MotionPlayPlugin:
-    """motion_play 卡片：动作文件播放控制（示教式回放）+ 动作资源列表。
+    """motion_play 卡片：查询机上动作资源，执行单个动作并控制播放。
 
     对应 MDU MotionCommandService/SendMotionCommand + HDU ResourceService/
     GetResourceList（motion 类）。注意事项（开发文档 §7.4）：
@@ -2978,7 +2985,8 @@ class MotionPlayPlugin:
     """
 
     ACTIONS = {
-        "list": ([], "列出可用 motion 动作资源（GetResourceList motion 类）"),
+        "list": ([], "实时列出智元资源库中的所有动作"),
+        "execute": (["skill", "duration_ms"], "按名称或资源 ID 执行一个动作技能（duration_ms 可省略）"),
         "play": (["motion_id", "duration_ms"], "播放指定动作（motion_id 为 motion 资源文件绝对路径）"),
         "pause": ([], "暂停当前动作播放"),
         "stop_play": ([], "结束当前动作并自动恢复初始姿态（cmd_end）"),
@@ -2998,20 +3006,22 @@ class MotionPlayPlugin:
 
     def get_tool(self):
         schema = action_schema(self.ACTIONS, {
+            "skill": {"type": "string",
+                      "description": "list 返回的完整显示名称、resource_name 或 resource_id（用字符串传入）"},
             "motion_id": {"type": "string",
-                          "description": "动作文件绝对路径（list → motion 取 path 字段；"
-                                         "SendMotionCommand 要求绝对路径）"},
+                          "description": "play 使用的动作文件绝对路径（list 返回的 resource_path）"},
             "duration_ms": {"type": "integer",
-                            "description": f"播放时长 ms（必填正数，"
-                                           f"1 ≤ duration_ms ≤ {MOTION_PLAY_MAX_DURATION_MS}）"},
+                            "description": f"播放时长上限（毫秒，1 至 {MOTION_PLAY_MAX_DURATION_MS}）。"
+                                           "execute 省略时使用资源时长，资源缺少有效时长时须指定。"},
         })
+        schema["x-action-params"]["execute"]["required"] = ["skill"]
         # A3 exposes no motion-status topic/RPC — completion is duration-based:
         # a daemon worker sleeps duration_ms then POSTs /api/acp/complete.
-        schema["x-completion"] = {"actions": ["play"], "timeout": 600}
+        schema["x-completion"] = {"actions": ["play", "execute"], "timeout": 600}
         # 动作文件驱动全身（底盘+双臂+手+腰+头），声明全通道列表让 ACP 排他仲裁。
         schema["x-resource"] = ["base", "arm_l", "arm_r", "hand_l", "hand_r",
                                 "waist", "head"]
-        return tool("motion_play", "actuator", "播放/暂停/停止动作文件 + 动作资源列表"
+        return tool("motion_play", "actuator", "查询智元动作资源库并执行单个动作技能，支持暂停和停止"
                                               "（SendMotionCommand + GetResourceList RPC；播放前先停止 MDU 上"
                                               "的 motion_player 应用，且需 MOTION 模式；播放为异步："
                                               "按 duration_ms 估时回报 ACP 完成事件）",
@@ -3039,14 +3049,12 @@ class MotionPlayPlugin:
         # 插件生命周期卸载：与框架 stop 同款 —— 有动作在跑就先物理停掉并结算，
         # 避免卸载后悬挂的 worker 再 POST 幽灵 completed（LocoPlugin.stop 先例）。
         with self._play_lock:
-            active = self._play_action_id is not None
-            if active:
+            if self._play_action_id is not None:
+                try:
+                    self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_end=True)
+                except Exception:
+                    pass
                 self._settle_active("cancelled", {"reason": "plugin_stopped"})
-        if active:
-            try:
-                self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_end=True)
-            except Exception:
-                pass
 
     _PLAY_WORKER_TICK_S = 0.2
 
@@ -3089,21 +3097,72 @@ class MotionPlayPlugin:
         _acp_notify(action_id, status, result, "motion_play")
         return True
 
+    def _motion_resources(self):
+        response = self.nodes.rpc.resource_list("motion")
+        # AimDK returns resources at the top level. Preserve support for the
+        # data envelope used by the existing driver.
+        data = response.get("data")
+        resources = response.get("resources")
+        if resources is None and isinstance(data, dict):
+            resources = data.get("resources")
+        if resources is None:
+            return []
+        if not isinstance(resources, list):
+            raise RpcError("GetResourceList: resources 必须为列表")
+        return resources
+
+    def _resolve_skill(self, args):
+        skill = args.get("skill")
+        _require(isinstance(skill, str) and skill.strip(), "skill 必须为一个动作名称或资源 ID（字符串）")
+        skill = skill.strip()
+        id_matches = []
+        matches = []
+        for resource in self._motion_resources():
+            if not isinstance(resource, dict):
+                continue
+            if resource.get("resource_type", "RESOURCE_TYPE_MOTION") not in (1, "1", "RESOURCE_TYPE_MOTION"):
+                continue
+            resource_id = resource.get("resource_id")
+            if resource_id is not None and skill == str(resource_id):
+                id_matches.append(resource)
+            extra = resource.get("motion_extra_info")
+            names = extra.get("display_name") if isinstance(extra, dict) else None
+            if skill == resource.get("resource_name") or (isinstance(names, dict) and skill in names.values()):
+                matches.append(resource)
+        matches = id_matches or matches
+        _require(matches, f"动作库中找不到 {skill!r}，请先执行 list")
+        _require(len(matches) == 1, f"动作 {skill!r} 匹配到多条资源，请使用 list 返回的 resource_id")
+        resource = matches[0]
+        path = resource.get("resource_path") or resource.get("path")
+        _require(isinstance(path, str) and path.startswith("/"), f"动作 {skill!r} 缺少可播放的绝对路径")
+
+        duration_ms = args.get("duration_ms")
+        if duration_ms is None:
+            duration = resource.get("duration")
+            _require(isinstance(duration, (int, float)) and not isinstance(duration, bool)
+                     and 0 < duration <= MOTION_PLAY_MAX_DURATION_MS,
+                     f"动作 {skill!r} 缺少有效时长，请指定 duration_ms")
+            duration_ms = math.ceil(duration)
+        _require(type(duration_ms) is int, "duration_ms 必须为整数")
+        return path, duration_ms
+
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "info":
             return {"state": "ready"}
         if action == "list":
-            response = self.nodes.rpc.resource_list("motion")
-            return {"resources": (response.get("data") or {}).get("resources", [])}
-        if action == "play":
+            return {"resources": self._motion_resources()}
+        if action in ("play", "execute"):
             # SendMotionCommand 入参为动作文件绝对路径 + 动作最长运行毫秒数；
             # cmd_end=true 时播放完自动回初始姿态（默认 True）。
             # A3 无动作状态反馈通道，异步完成按 duration_ms 估时回报（ACP）。
-            motion_path = str(args.get("motion_id", ""))
-            _require(motion_path, "motion_id 不能为空")
-            duration_ms = int(args.get("duration_ms", 10000))
+            if action == "execute":
+                motion_path, duration_ms = self._resolve_skill(args)
+            else:
+                motion_path = str(args.get("motion_id", ""))
+                _require(motion_path, "motion_id 不能为空")
+                duration_ms = int(args.get("duration_ms", 10000))
             # Bounds must match the declared x-completion timeout (600 s): a
             # negative or zero value would report completion instantly while the
             # RPC still runs — with no motion-status feedback channel the A3
@@ -3120,24 +3179,16 @@ class MotionPlayPlugin:
             rejected = _motion_gate(self.nodes.rpc, "motion_play")
             if rejected:
                 return rejected
-            # Atomic settle-then-arm: a second concurrent play must cancel the
-            # first (cmd_end + immediate ACP cancelled) instead of silently
-            # orphaning its barrier — the superseded worker would otherwise
-            # exit on the id mismatch and leave Agent Core pending 600 s
-            # (ThreadingHTTPServer makes concurrent play reachable). The prior
-            # motion is ended BEFORE the new SendMotionCommand fires so the
-            # robot never receives two overlapping plays. The whole transition
-            # (settle → physical command → arm) holds the lock: two concurrent
-            # plays can never both observe "no active action" and fire two
-            # overlapping robot commands (10th PR review).
+            # Serialize motion commands and ACP state. A skill waits for an
+            # idle player. The direct-path play API can replace an active
+            # motion after the robot accepts cmd_end.
             with self._play_lock:
                 if self._play_action_id is not None:
+                    if action == "execute":
+                        return {"state": "rejected", "reason": "motion_busy",
+                                "message": "当前动作仍在播放，请等待完成或停止后再执行"}
+                    self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_end=True)
                     self._settle_active("cancelled", {"reason": "replaced_by_new_play"})
-                    try:
-                        self.nodes.rpc.send_motion_command(
-                            motion_id="", duration_ms=0, cmd_end=True)
-                    except Exception:
-                        pass
                 response = jsonable(self.nodes.rpc.send_motion_command(
                     motion_path, duration_ms, cmd_end=True, cmd_pause=False))
                 action_id = f"motion_play_{uuid4().hex[:8]}"
@@ -3164,22 +3215,27 @@ class MotionPlayPlugin:
             with self._play_lock:
                 if self._play_action_id is None:
                     return {"state": "idle"}
+                response = self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_pause=True)
                 self._paused.set()
-            return jsonable(self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_pause=True))
+            return jsonable(response)
         if action == "resume":
-            self._paused.clear()
-            return jsonable(self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_pause=False))
+            with self._play_lock:
+                response = self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_pause=False)
+                self._paused.clear()
+            return jsonable(response)
         if action == "stop_play":
             # Stopping the motion also settles any pending ACP waiter — a
             # cancelled motion must not be reported as completed later, and
             # Agent Core must hear the cancellation now (not at its timeout).
             with self._play_lock:
+                response = self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_end=True)
                 self._settle_active("cancelled", {"reason": "cancelled_by_request"})
-            return jsonable(self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_end=True))
+            return jsonable(response)
         if action == "reset":
             with self._play_lock:
+                response = self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_reset=True)
                 self._settle_active("cancelled", {"reason": "reset"})
-            return jsonable(self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_reset=True))
+            return jsonable(response)
         if action == "stop":
             # Framework stop must physically halt the motion — a bare "idle"
             # acknowledgement would leave the robot moving and the ACP worker
@@ -3189,9 +3245,9 @@ class MotionPlayPlugin:
             with self._play_lock:
                 if self._play_action_id is None:
                     return {"state": "idle"}
+                response = self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_end=True)
                 self._settle_active("cancelled", {"reason": "cancelled_by_framework"})
-            response = jsonable(self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_end=True))
-            return {"state": "stopped", "response": response}
+            return {"state": "stopped", "response": jsonable(response)}
         raise ValueError(f"motion_play: unknown action {action!r}")
 
 

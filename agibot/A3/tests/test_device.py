@@ -1398,6 +1398,60 @@ class RpcDispatchTests(unittest.TestCase):
 
     # -- MDU motion_play / arm_compliance --
 
+    def test_motion_play_lists_and_executes_live_motion_resources(self):
+        path = "/agibot/data/resources/default/motion/finger_heart/heart.mcap"
+        resources = [
+            {"resource_id": 12, "resource_name": "finger_heart", "resource_path": path,
+             "resource_type": "RESOURCE_TYPE_MOTION", "duration": 1800.5,
+             "motion_extra_info": {"display_name": {"zh_CN": "手指比心"}}},
+            {"resource_id": 27, "resource_name": "讲解告别", "source": "custom",
+             "resource_path": "/agibot/data/resources/custom/motion/farewell.mcap"},
+        ]
+        self.transport.responses["ResourceService"] = {"header": {"code": "0"}, "resources": resources}
+        bundle = DriverBundle(self.plugins)
+        self.assertEqual(bundle.dispatch("motion_play", {"action": "list"})["resources"], resources)
+        with patch.object(device, "_acp_notify") as notify:
+            started = bundle.dispatch("motion_play", {"action": "execute", "skill": "手指比心"})
+            self.assertEqual(started["state"], "playing")
+            self.assertEqual(started["duration_ms"], 1801)
+            busy = bundle.dispatch("motion_play", {"action": "execute", "skill": "手指比心"})
+            self.assertEqual(busy["reason"], "motion_busy")
+            (url, body), = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
+            self.assertIn("10.42.10.12:56444", url)
+            self.assertEqual(body, {"motion_id": path, "duration_ms": 1801, "cmd_end": True,
+                                    "cmd_pause": False, "cmd_reset": False, "cmd_repeat": False})
+            bundle.dispatch("motion_play", {"action": "stop"})
+            self.assertEqual(notify.call_args.args[:2], (started["action_id"], "cancelled"))
+
+        self.transport.responses["ResourceService"] = {"data": {"resources": resources[1:]}}
+        with self.assertRaisesRegex(ValueError, "缺少有效时长"):
+            bundle.dispatch("motion_play", {"action": "execute", "skill": "27"})
+        with patch.object(device, "_acp_notify"):
+            started = bundle.dispatch("motion_play", {"action": "execute", "skill": "27", "duration_ms": 2500})
+            self.assertEqual(started["motion_id"], resources[1]["resource_path"])
+            bundle.dispatch("motion_play", {"action": "stop"})
+
+    def test_motion_play_execute_rejects_invalid_selection_and_rpc_failure(self):
+        first = {"resource_id": 12, "resource_name": "讲解告别", "duration": 500,
+                 "resource_path": "/agibot/data/resources/default/motion/farewell.mcap"}
+        second = {**first, "resource_id": 27, "resource_path": "/agibot/data/resources/custom/motion/farewell.mcap"}
+        self.transport.responses["ResourceService"] = {"resources": [first, second]}
+        motion = find_plugin(self.plugins, "motion_play")
+        for invalid, error in ((["12", "27"], "一个动作"), ("握手", "找不到"), ("讲解告别", "多条资源")):
+            with self.subTest(skill=invalid), self.assertRaisesRegex(ValueError, error):
+                motion.dispatch("execute", {"skill": invalid})
+        self.transport.responses["MotionControlActionService/GetAction"] = {
+            "info": {"current_action": "MotionControlAction_DAMPING"}}
+        self.assertEqual(motion.dispatch("execute", {"skill": "12"})["state"], "rejected")
+        self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
+
+        del self.transport.responses["MotionControlActionService/GetAction"]
+        self.transport.responses["MotionCommandService"] = {
+            "header": {"code": "0"}, "state": "CommonState_FAILURE"}
+        with self.assertRaises(device.RpcError):
+            motion.dispatch("execute", {"skill": "12"})
+        self.assertIsNone(motion._play_action_id)
+
     def test_motion_play_play_posts_path(self):
         motion = find_plugin(self.plugins, "motion_play")
         motion.dispatch("play", {"motion_id": "/agibot/data/resources/default/motion/woshou.mcap",
@@ -1474,7 +1528,8 @@ class RpcDispatchTests(unittest.TestCase):
 
     def test_motion_play_schema_declares_x_completion(self):
         schema = find_plugin(self.plugins, "motion_play").get_tool()["inputSchema"]
-        self.assertEqual(schema["x-completion"], {"actions": ["play"], "timeout": 600})
+        self.assertEqual(schema["x-completion"], {"actions": ["play", "execute"], "timeout": 600})
+        self.assertEqual(schema["x-action-params"]["execute"]["required"], ["skill"])
 
     def test_motion_play_rejects_out_of_bounds_duration(self):
         # duration_ms bounds must match the 600 s x-completion timeout: a zero
