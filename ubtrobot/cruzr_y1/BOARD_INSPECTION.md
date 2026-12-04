@@ -320,3 +320,9 @@ Docker CMD在source两个ROS环境后改为exec python3 /work/main.py，显式�
 mic日志多次mic_frame_stale导致后台退出，现用monotonic接收时间校验，丢弃过期帧继续读取，不重标时间/放大噪声，空队列loading、真实错误仍上报。新增过期→新帧恢复及纯过期队列回归，路由恢复含OFF/SPK/继承HP/第三方变更。164项全量离线测试通过，补充路由断言后16项音频测试、DDS检查、compileall、diff检查通过。host android_worker已更新重启，容器源码不需重启；后续mic8秒76块，无错误，仍near_silence，stop idle，tinyplay/tinycap已退出，Capture MIC恢复OFF。
 
 真实拾音仍未接通，不宣称修好：Main Mic原始左右AC RMS13.37/1.26、峰值147/38，Hands Free Mic13.95/2.76、峰值148/39，无人声响应，非双声道相消。Android只有rk809输入，无USB声卡，导航板无声卡；运控板此前无录音设备。注册表未发现语音/麦克风gRPC服务，交互commonservice只读检索未见独立AudioRecord/语音采集实现，不能据此断言硬件不存在。操作员找不到原厂语音入口，需要厂家/接线信息或外接USB mic才能确定可用入口。临时原始诊断录音与APK均从现场删除，不提交二进制/凭据。无运动测试。
+
+## 2026-12-05 重启后相机卡输出点消失
+
+只读核对现场Core /work/web/js/canvas.js：新版_fetchTopicsFromDriver把info.topic_out整个数组用于重建输出端口，包括空数组；Y1此前未配置/重启失去内存配置时返回[]，因此会删掉卡面输出点。修复正常未配置info保留与静态schema一致的format-only输出声明，不生成默认head路径、不启动采集；有效config后替换为真实位置topic/实际格式。明确拒绝配置仍保持error和空topic，不假装可连通。
+
+165项全量离线回归通过，新增三张卡未配置info端口、无虚构topic/采集、配置后depth格式/路径及后续info一致测试。DDS检查/diff检查通过。Jetson已热更新camera.py并重启，现场MCP确认camera/camera_left/camera_right未配置均保留format-only端口，config后分别返回head/depth、camera_left/tof/depth、camera_right/tof/depth；仅配置，无采集/运动/音频。未修改框架/前端/画布，未构建镜像。备份~/cruzr-y1-backups/20261205-camera-output-port/。用户需刷新画布并保存实例配置，以恢复并绑定真实端口；未直接目视验收浏览器卡面。

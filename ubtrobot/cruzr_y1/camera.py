@@ -112,7 +112,11 @@ class CameraCard:
         if ident not in self.configs:
             return {'state':'error' if ident in self.config_errors else 'idle',
                     'configured':False,'error':self.config_errors.get(ident),
-                    'topic_out':[], 'active_instances':list(self.nodes),
+                    # Canvas rebuilds ports from info(), including before it
+                    # reapplies saved instance config after a driver restart.
+                    # Preserve the schema port without inventing a device/topic.
+                    'topic_out':[] if ident in self.config_errors else [{'format':'image/jpeg'}],
+                    'active_instances':list(self.nodes),
                     'available_devices':[{'path':k,'name':v[0],'channels':list(v[1])} for k,v in self.DEVICES.items()]}
         cfg = self.configs[ident]
         state = self.nodes[ident][0]._state() if ident in self.nodes else {'state':'idle'}

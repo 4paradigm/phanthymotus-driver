@@ -6,6 +6,23 @@ from canvas_lifecycle import CanvasCard
 
 
 class CameraTests(unittest.TestCase):
+    def test_unconfigured_info_preserves_canvas_output_port_without_fake_topic(self):
+        for card in (CameraCard({},'test',Mock(),None),
+                     StereoCameraCard({},'test',Mock(),None,'left'),
+                     StereoCameraCard({},'test',Mock(),None,'right')):
+            with self.subTest(card=card.NAME):
+                info=card.dispatch('info',{'instance_id':'card-restored'})
+                self.assertFalse(info['configured'])
+                self.assertEqual(card.get_tool()['topic_out'],info['topic_out'])
+                self.assertNotIn('topic',info['topic_out'][0])
+                self.assertFalse(card.nodes)
+                device=list(card.DEVICES)[-1]
+                config=card.dispatch('config',{'instance_id':'card-restored','device_path':device,'channel':'depth'}
+                    if card.NAME=='camera' else {'instance_id':'card-restored','device_path':device})
+                self.assertEqual('image/depth-zlib',config['topic_out'][0]['format'])
+                self.assertTrue(config['topic_out'][0]['topic'].endswith('/depth'))
+                self.assertEqual(config['topic_out'],card.dispatch('info',{'instance_id':'card-restored'})['topic_out'])
+
     def test_duplicate_instances_share_publisher_until_last_owner_stops(self):
         for card in (CameraCard({},'test',Mock(),Mock()),
                      StereoCameraCard({},'test',Mock(),Mock(),'left')):
