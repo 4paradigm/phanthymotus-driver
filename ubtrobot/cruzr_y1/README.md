@@ -14,7 +14,7 @@
 
 框架“开启智能控制”才对选中卡片 dispatch start；关闭调用 stop。运行时进程启动调用 Python start() 只注册，不自动采集或运动。ready/running 是生命周期确认，info 另报 loading/stale/error。
 
-此版本工具接口有变化：旧 `arm` 换 `arm_gesture`，旧 `lift` 换 `lifting`，旧 `chassis_state` 删除并合并 `loco_state`。旧 `loco/nav/localization/camera_head/camera_depth` 节点也需换成当前卡片。刷新工具列表、删除过期节点并重新绑定。Jetson 源码热更新不替代镜像发布，重建旧镜像会丢失热更新。
+此版本工具接口有变化：旧 `arm` 换 `arm_gesture`，工业作业准备使用 `industrial_action`，旧 `lift` 换 `lifting`，旧 `chassis_state` 删除并合并 `loco_state`。旧 `loco/nav/localization/camera_head/camera_depth` 节点也需换成当前卡片。刷新工具列表、删除过期节点并重新绑定。Jetson 源码热更新不替代镜像发布，重建旧镜像会丢失热更新。
 
 ## 卡片与参数
 
@@ -34,6 +34,8 @@
 ### arm_gesture
 
 `execute(gesture)`从中文下拉列表选择：挥手问候、双臂下垂、准备姿态、双臂参考姿态。动作ID隐藏在驱动内部，来源于本机原厂avatar动作文件，使用已注册Motion工作流及其规划器/反馈，不让用户填写ID或JSON。板端avatar目录另有155个顶层XML，包含搬箱、夹持、标定、控制器启停等任务，并非155个可直接作为通用手臂手势的动作；目前下拉仅筛选这4项，不代表完整厂商动作目录，也没有逐项实机执行验收。start不执行动作，cancel/stop仅取消本卡任务，action_status核对终态。
+
+`industrial_action.execute(preset)` 单独提供工业作业准备：navigation_ready（搬运导航准备）、short_side_ready（短边夹持准备）、long_side_ready（长边夹持准备）。使用同一原厂Motion工作流、ACP终态和跨卡资源门禁，但有独立start/stop/cancel，不与arm_gesture混为一张卡。它们包含工业夹持/作业语义，可能联动双臂与机械夹持机构；不是完整取箱/搬运流程。本轮只核对板端XML与无额外参数，不执行工业动作，也不将标定、伺服启停、依赖箱体位置等任务全部开放。
 
 此卡不是任意关节角度控制。`arm_control`尚未实现：现场JointControl仅列出升降，原厂MetaMove/ArmTask/SDK的任意目标角度、取消和反馈链仍未完成验证；不把预置动作冒充关节控制。机械夹爪无需控制，灯控不作为当前目标。
 
@@ -62,9 +64,11 @@ Y1没有已验证的地图卸载、墙/轨道/区域/POI管理，以及天轶专
 
 ## 相机与传感器
 
-`camera`是多实例卡，实例字段device_path/channel仿RealMan RM75。config仅保存配置；start(instance_id)开启，stop(instance_id)停止该实例，stop不带ID停止全部；同一物理流引用计数，最后一个实例退出才停止本驱动启动的流。
+`camera`是多实例卡，实例字段device_path/channel仿RealMan RM75；仅包含头部/双腕RGB-D与左右ToF，前后双目已移出。config仅保存配置；start(instance_id)开启，stop(instance_id)停止该实例，stop不带ID停止全部；同一物理流引用计数，最后一个实例退出才停止本驱动启动的流。
 
-- 头部/左右腕RGB-D支持rgb、depth；底盘前后双目SC1346只报告left/right彩色流，本卡rgb取左目，**没有depth流**；左右ToF仅depth。双目硬件不等于厂商服务已输出计算深度。
+- 头部/左右腕RGB-D支持rgb、depth；左右ToF仅depth。
+- **camera_left / camera_right** 为两张独立多实例sensor卡：device_path可选camera-chassis-front-stereo（前双目）或camera-chassis-rear-stereo（后双目）；没有channel字段。camera_left固定原厂VIEWPOINT_LEFT，camera_right固定VIEWPOINT_RIGHT，各自发布JPEG，路径为 `/<ns>/camera_left/<instance>/rgb` 和 `/<ns>/camera_right/<instance>/rgb`。例如两卡分别创建front实例，才能同时看到前双目左右目；再分别创建rear实例可看后双目。
+- 前后双目SC1346只有left/right彩色流，**无depth流**。通用camera拒绝这两个设备ID。旧画布中的前后双目camera节点应移除，换成camera_left/right；不会自动迁移或改写画布。四路按需发布，停止一目立即结束该卡输出；原厂硬件停止单流会影响另一目，因此同一前/后双目保留本驱动拥有的硬件流，最后一目退出时才批量停止。不会停止继承的原厂流。
 - 错误的设备/通道组合必须报错，不自动改通道；拒绝配置后，该实例不能start，必须重新提交有效config。未配置实例也不能仅用instance_id启动，更不会默认回退头部相机。info不为未配置实例声明头部topic，避免误看缓存画面。旧画布中前后双目depth、ToF rgb实例须修正或删除。
 - 每实例采集与编码分线程、单槽最新帧，DDS best-effort/depth1。末端丢帧不能清理上游TCP/rosbridge已积压的数据，因此原厂Image512k原图订阅**在源头限制250ms/帧，queue_length=1**（约4fps）；关节仍100ms/10Hz。其余导航相机沿用按需gRPC。
 - 多路原图曾在15秒内由约2秒积压到8秒；250ms限流后七路同开不再增长到多秒。驱动目标轮询10Hz不代表原始相机或浏览器10fps。info含transport.subscription_throttle_ms/receive_age_s、frames_replaced和最近发布age_s；age_s不等于内容采集延迟。跨板时钟未校准，不将source/receipt差值当精确物理延迟。

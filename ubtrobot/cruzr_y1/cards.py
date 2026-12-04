@@ -579,32 +579,50 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
         'home':('双臂关节参考姿态（非标定）','avatar/avatar_home'),
     }
 
+    NAME = 'arm_gesture'
+    DESCRIPTION = 'Y1原厂双臂姿态/问候动作，不是任意关节角度控制。'
+    PARAMETER = 'gesture'
+    LIST_KEY = 'gestures'
+
     def __init__(self, config, worker, gate):
-        super().__init__(config, worker, 'arm_gesture', 'Motion', 'body', gate=gate, require_confirmation=False)
+        super().__init__(config, worker, self.NAME, 'Motion', 'body', gate=gate, require_confirmation=False)
 
     def get_tool(self):
         schema=action_schema({
             'start':([], '就绪，不执行动作。'), 'stop':([], '取消本卡工作流。'),
-            'execute':(['gesture'], '执行所选原厂双臂动作，等待真实终态。'),
+            'execute':([self.PARAMETER], '执行所选原厂预设动作，等待真实终态。'),
             'cancel':([], '取消本卡工作流。'), 'action_status':([], '查询本卡动作。'),
             'list':([], '查看动作列表。'), 'info':([], '读取本卡状态。')},
-            {'gesture':{'type':'string','enum':list(self.GESTURES),
+            {self.PARAMETER:{'type':'string','enum':list(self.GESTURES),
                         'oneOf':[{'const':k,'title':v[0]} for k,v in self.GESTURES.items()],
                         'description':'选择已安装的原厂动作；仅限下拉列表，不填写动作ID或任意JSON。'}})
         schema.update({'x-resource':['base','torso','arm_l','arm_r'],'x-is-dangerous':True,
                        'x-completion':{'actions':['execute'],'timeout':310},
                        'x-hooks':{'on_interrupt_motion':{'action':'cancel'},'on_interrupt_all':{'action':'cancel'}}})
-        return tool('arm_gesture','actuator','Y1原厂双臂姿态/问候动作，不是任意关节角度控制。',schema)
+        return tool(self.NAME,'actuator',self.DESCRIPTION,schema)
 
     def dispatch(self,action,args):
         if action=='list':
-            return {'gestures':[{'value':k,'label':v[0]} for k,v in self.GESTURES.items()]}
+            return {self.LIST_KEY:[{'value':k,'label':v[0]} for k,v in self.GESTURES.items()]}
         return super().dispatch(action,args)
 
     def _instruction(self,args):
-        gesture=args.get('gesture')
+        gesture=args.get(self.PARAMETER)
         if gesture not in self.GESTURES:raise ValueError('select_gesture_from_list')
         return {'actionId':self.GESTURES[gesture][1],'args':{},'completionTimeoutMs':30000}
 
     def _action_name(self):
         return 'execute'
+
+
+class IndustrialActionPlugin(FactoryMotionPlugin):
+    """Installed parameter-free preparation tasks, separate from arm gestures."""
+    NAME = 'industrial_action'
+    DESCRIPTION = 'Y1原厂工业作业准备预设；可能联动双臂/机械夹持姿态，不是通用手势，也不是完整搬运任务。'
+    PARAMETER = 'preset'
+    LIST_KEY = 'presets'
+    GESTURES = {
+        'navigation_ready':('搬运导航准备姿态','avatar/clamp_avatar_ready_for_nav'),
+        'short_side_ready':('短边夹持准备','avatar/clamp_avatar_ready_short_side'),
+        'long_side_ready':('长边夹持准备','avatar/clamp_avatar_ready_long_side'),
+    }

@@ -201,12 +201,19 @@ class NativeBackend:
             return frame
         if method == 'camera.stop_streams':
             with self.camera_lock:
-                requested = set(params.get('streams') or []) & self.camera_streams.get(camera, set())
-                if requested:
-                    self.rpc.call('navigation', CAMERA, 'StopStreams', {'camera_id': camera, 'stream_ids': sorted(requested)})
-                    self.camera_streams[camera].difference_update(requested)
-                self.requested_streams.get(camera, set()).difference_update(params.get('streams') or [])
-                if not self.requested_streams.get(camera) and camera in self.opened_here:
+                remaining = self.requested_streams.get(camera, set()) - set(params.get('streams') or [])
+                # Installed stereo firmware disrupts its other eye when one
+                # stream is stopped. Retain owned hardware streams until the
+                # last requested eye leaves; card publication still stops now.
+                if remaining:
+                    self.requested_streams[camera] = remaining
+                    return {'accepted':True,'hardware_stop_deferred':True}
+                owned = self.camera_streams.get(camera, set())
+                if owned:
+                    self.rpc.call('navigation', CAMERA, 'StopStreams', {'camera_id': camera, 'stream_ids': sorted(owned)})
+                    self.camera_streams[camera].clear()
+                self.requested_streams[camera] = set()
+                if camera in self.opened_here:
                     self.rpc.call('navigation', CAMERA, 'Close', {'camera_id': camera})
                     self.opened_here.remove(camera)
                 return {'accepted': True}

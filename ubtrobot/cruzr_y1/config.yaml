@@ -23,6 +23,8 @@ plugins:
     hz: 1
   arm_gesture:
     enabled: true
+  industrial_action:
+    enabled: true
   joints:
     enabled: true
     hz: 10
@@ -49,6 +51,12 @@ plugins:
   camera:
     enabled: true
     hz: 10
+  camera_left:
+    enabled: true
+    hz: 4
+  camera_right:
+    enabled: true
+    hz: 4
   base_drive:
     enabled: true
     max_linear_speed_mps: 0.8

@@ -225,3 +225,29 @@ class NativeFactoryTests(unittest.TestCase):
         self.assertEqual('running', result['state'])
         thread.assert_called_once()
         self.assertEqual('avatar/greetings', thread.call_args.kwargs['args'][1]['actionId'])
+
+    def test_stereo_first_eye_stop_defers_hardware_until_last_eye_leaves(self):
+        rpc=Mock();backend=NativeBackend(Mock(),rpc,Mock())
+        camera='camera-chassis-front-stereo'
+        backend.requested_streams[camera]={'left','right'}
+        backend.camera_streams[camera]={'left','right'}
+        backend.opened_here.add(camera)
+        out=backend.call('camera.stop_streams',{'camera_id':camera,'streams':['left']})
+        self.assertTrue(out['hardware_stop_deferred']);rpc.call.assert_not_called()
+        self.assertEqual({'right'},backend.requested_streams[camera])
+        backend.call('camera.stop_streams',{'camera_id':camera,'streams':['right']})
+        self.assertEqual('StopStreams',rpc.call.call_args_list[0].args[2])
+        self.assertEqual(['left','right'],rpc.call.call_args_list[0].args[3]['stream_ids'])
+        self.assertEqual('Close',rpc.call.call_args_list[1].args[2])
+        self.assertFalse(backend.camera_streams[camera])
+
+    def test_deferred_stereo_cleanup_never_stops_inherited_vendor_eye(self):
+        rpc=Mock();backend=NativeBackend(Mock(),rpc,Mock())
+        camera='camera-chassis-front-stereo'
+        backend.requested_streams[camera]={'left','right'}
+        backend.camera_streams[camera]={'right'}  # left was already running
+        backend.call('camera.stop_streams',{'camera_id':camera,'streams':['left']})
+        rpc.call.assert_not_called()
+        backend.call('camera.stop_streams',{'camera_id':camera,'streams':['right']})
+        self.assertEqual(['right'],rpc.call.call_args.args[3]['stream_ids'])
+        self.assertFalse(any(c.args[2]=='Close' for c in rpc.call.call_args_list))

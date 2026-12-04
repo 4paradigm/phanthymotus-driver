@@ -1,7 +1,7 @@
 """Multi-instance configuration, physical stream ownership and cleanup."""
 import unittest
 from unittest.mock import Mock,patch
-from camera import CameraCard,SharedStreams
+from camera import CameraCard,StereoCameraCard,SharedStreams
 from canvas_lifecycle import CanvasCard
 
 
@@ -123,10 +123,10 @@ assert 'numpy' not in sys.modules
         self.assertFalse(card._thread.is_alive());self.assertFalse(card._encoder_thread.is_alive())
 
     def test_rejected_stereo_depth_never_falls_back_to_head_rgb(self):
-        worker=Mock();card=CameraCard({},'test',worker,None)
+        worker=Mock();card=StereoCameraCard({},'test',worker,None,'left')
         out=card.dispatch('config',{'instance_id':'front_depth','device_path':'camera-chassis-front-stereo','channel':'depth'})
         self.assertEqual('error',out['state'])
-        self.assertIn('supported=rgb',out['error'])
+        self.assertIn('stereo_card_only_provides_rgb',out['error'])
         self.assertEqual('error',card.dispatch('start',{'instance_id':'front_depth'})['state'])
         info=card.dispatch('info',{'instance_id':'front_depth'})
         self.assertFalse(info['configured']);self.assertEqual([],info['topic_out'])
@@ -137,9 +137,44 @@ assert 'numpy' not in sys.modules
         self.assertEqual('camera-chassis-front-stereo',fixed['device_path'])
 
     def test_rejected_reconfiguration_blocks_stale_previous_device_on_start(self):
-        worker=Mock();card=CameraCard({},'test',worker,None)
-        card.dispatch('config',{'instance_id':'front','device_path':'camera-head-rgbd','channel':'rgb'})
+        worker=Mock();card=StereoCameraCard({},'test',worker,None,'left')
+        card.dispatch('config',{'instance_id':'front','device_path':'camera-chassis-front-stereo'})
         card.dispatch('config',{'instance_id':'front','device_path':'camera-chassis-front-stereo','channel':'depth'})
         self.assertEqual('error',card.dispatch('start',{'instance_id':'front'})['state'])
         worker.call.assert_not_called()
         self.assertEqual('error',card.dispatch('start',{'instance_id':'unconfigured'})['state'])
+
+    def test_stereo_cards_select_actual_eyes_and_have_distinct_topics(self):
+        worker=Mock();worker.call.return_value={'streams':['left']}
+        ros=Mock()
+        cards=[StereoCameraCard({},'test',worker,ros,side) for side in ('left','right')]
+        generic=CameraCard({},'test',worker,ros)
+        choices=generic.get_tool()['inputSchema']['properties']['device_path']['enum']
+        self.assertNotIn('camera-chassis-front-stereo',choices)
+        self.assertNotIn('camera-chassis-rear-stereo',choices)
+        selected=[]
+        def node(config,*args):
+            selected.append(config)
+            result=Mock();result._state.return_value={'state':'running'}
+            result._thread=None;result._node=Mock()
+            return result
+        with patch('camera.CameraPlugin',side_effect=node):
+            for side,card in zip(('left','right'),cards):
+                schema=card.get_tool()
+                self.assertEqual('camera_'+side,schema['name'])
+                self.assertNotIn('channel',schema['configSchema']['properties'])
+                self.assertEqual(['camera-chassis-front-stereo','camera-chassis-rear-stereo'],
+                                 schema['inputSchema']['properties']['device_path']['enum'])
+                out=card.dispatch('start',{'instance_id':'front','device_path':'camera-chassis-front-stereo'})
+                self.assertEqual('running',out['state'])
+                self.assertEqual('/test/camera_'+side+'/front/rgb',out['topic_out'][0]['topic'])
+                self.assertEqual(side,selected[-1]['viewpoint'])
+                self.assertEqual('camera-chassis-front-stereo',selected[-1]['camera_id'])
+                card.dispatch('stop',{'instance_id':'front'})
+        worker.call.assert_not_called()
+
+    def test_generic_camera_rejects_stereo_instead_of_retaining_hidden_support(self):
+        card=CameraCard({},'test',Mock(),None)
+        for camera in ('camera-chassis-front-stereo','camera-chassis-rear-stereo'):
+            self.assertEqual('error',card.dispatch('config',{'instance_id':'old','device_path':camera,'channel':'rgb'})['state'])
+            self.assertEqual('error',card.dispatch('start',{'instance_id':'old'})['state'])

@@ -232,3 +232,15 @@ Go1 CONTRIBUTING中的逐动作confirm是该目录对关电/特殊动作/低层�
 画布DB中发现前/后双目被保存为depth，左右ToF被保存为rgb。原驱动拒绝config后未保存失败状态，随后start(instance_id)会按默认头部RGB启动，造成设备和通道名与实际内容不符。现拒绝配置会阻止该实例后续start，必须重新提交有效config；未配置实例须显式选择device_path或先config，不再默认回退。info无配置不返回头部topic，旧有效配置后再拒绝配置也显式标error。没有给双目制造depth或把左右彩色冒充RGB-D。旧错误节点需修正/删除，不能在driver里静默改写画布。
 
 arm_gesture4项是筛选列表。运控原厂avatar目录统计155个顶层XML，包含greetings、参考姿态、夹持/搬箱、标定及控制器启停，不能视为155个已验证通用手势。本轮不执行任何双臂动作、不自动扩充待参数化任务。141项完整离线测试通过，新增2项覆盖无效前双目depth→start必须失败、旧配置失效不得启动另一设备及未配置禁止启动。
+
+## 2026-12-04 左右双目卡与工业预设分类
+
+从通用camera删除前/后SC1346，新增多实例camera_left、camera_right；device_path只选前/后，分别固定VIEWPOINT_LEFT/RIGHT，无channel/depth字段。topic与ROS节点含卡名，两个卡同名front实例也不会串流。旧通用camera配置前/后双目直接拒绝，不保留隐式兼容或回退。
+
+实机四路同开均为1280×720，camera_left实际stream=left、camera_right实际stream=right，初轮8秒约27帧/路。发现原厂StopStreams只停left会让right随后CaptureFrame超时；因此worker同一双目组最后一个请求流退出时才停止其拥有的硬件流，前一目停止只结束该卡发布。stop失败保留归属供重试，不关闭继承的原厂相机。回归覆盖最后一目批量停止、不得停止继承流、不同卡topic/viewpoint和误配置不得回退。
+
+工业卡命名industrial_action，preset下拉导航准备、短边夹持准备、长边夹持准备，与arm_gesture的问候/下垂/双臂参考/纯双臂准备姿态分开，复用原厂Motion工作流但独立生命周期和动作状态，共用全身MotionGate。读取原厂XML：clamp_avatar_ready/avatar_home均为左右type=arm的固定目标；short_side/long_side另含MetaClamp，navigation_ready为具名工业准备，因此归industrial_action。不把全部155个标定、控制器启停及带箱体参数的任务直接开放，本轮未执行任何手臂/工业/底盘/升降动作。
+
+146项离线回归、compileall、DDS服务检查通过；Jetson源码已同步（含前轮密码保护修复），没有生成/公开默认密码。备份`/home/nvidia/cruzr-y1-backups/20261204-stereo-industrial/`，无新依赖或前端修改，未构建新镜像。
+
+按组启停实机复测通过：前/后四路实际stream左右匹配、1280×720，8秒约27–28帧；stop前双目左目idle后，前双目右目2秒内计数29→37，继续正常采集。随后四路全部stop idle。工业动作仅核对工具下拉，不执行工作流。
