@@ -68,7 +68,10 @@ class Registration(unittest.TestCase):
         module('teaching', teaching_plugin=lambda *args: plugin('g1_teaching')())
 
         class Backend:
-            def __init__(self, motion, *, stationary, config):
+            def __init__(self, motion, *, stationary, stationary_while_owned, config):
+                assert stationary.__name__ == 'check'
+                assert stationary_while_owned.__name__ == 'check_execution'
+                assert stationary.__self__ is stationary_while_owned.__self__
                 self.motion, self.config = motion, config
                 self.kinematics = SimpleNamespace(angular_tolerance_deg=5., solver_mode='bounded_ik',
                     yaw_limits_deg=(-180., 180.), pitch_limits_deg=(-90., 90.))
@@ -79,6 +82,9 @@ class Registration(unittest.TestCase):
 
             def check(self):
                 raise AssertionError('registration must not acquire hardware or admit motion')
+
+            def check_execution(self):
+                raise AssertionError('registration must not start an action')
 
             def close(self):
                 events.append('guard.close')

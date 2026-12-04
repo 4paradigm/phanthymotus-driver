@@ -8,6 +8,7 @@ import pytest
 from _point_test_helpers import Backend, setup
 from directional_pointing import DirectionalPointing
 from directional_stationary import DirectionalStationaryGuard
+from low_state import LowStateSample
 
 
 def test_stationary_schema_reserves_base_and_both_arms_and_preserves_point_stop_contract():
@@ -59,12 +60,21 @@ def test_card_repeated_calls_have_independent_ids_starts_and_receipts(tmp_path):
 
 def stationary_plant(tmp_path, monkeypatch):
     backend, arm, _, channel, stop, _, _, writes, advance = setup(tmp_path, monkeypatch)
-    guard = DirectionalStationaryGuard(None, clock=lambda: arm.clock()/1e9,
+    signals = dict(mode=0, vx=0., yaw_rate=0., publish_odom=True, leg_speed=0.)
+
+    def lowstate_snapshot():
+        now = arm.clock()
+        motors = [SimpleNamespace(mode=1, q=0., dq=0.) for _ in range(13)]
+        motors[3].q = motors[9].q = .4
+        motors[3].dq = signals['leg_speed']
+        return LowStateSample(SimpleNamespace(motor_state=motors), now//1_000_000, now, now)
+
+    lowstate = SimpleNamespace(gaps=0, snapshot=lowstate_snapshot)
+    guard = DirectionalStationaryGuard(lowstate, clock=lambda: arm.clock()/1e9,
                                       wall_clock=lambda: 1000.+arm.clock()/1e9)
-    signals = dict(mode=0, vx=0., yaw_rate=0., publish_odom=True)
     last = [None]
 
-    def observe_base():
+    def observe_base(check):
         now = arm.clock()
         if now != last[0]:
             guard.update_fsm({'fsm_id': 500, 'fsm_mode': signals['mode'], 'ts': 1000.+now/1e9})
@@ -72,13 +82,14 @@ def stationary_plant(tmp_path, monkeypatch):
                 guard.update_odom({'position': [0., 0., 0.], 'velocity': [signals['vx'], 0., 0.],
                                    'yaw_speed': signals['yaw_rate'], 'imu': {'rpy': [0., 0., 0.]}})
             last[0] = now
-        return guard.check()
+        return check()
 
-    backend.stationary = observe_base
+    backend.stationary = lambda: observe_base(guard.check)
+    backend.stationary_while_owned = lambda: observe_base(guard.check_execution)
     for _ in range(7):
-        observe_base()
+        backend.stationary()
         advance(.1)
-    assert observe_base()['stationary']
+    assert backend.stationary()['stationary']
     return backend, arm, channel, stop, writes, signals, advance
 
 
@@ -102,24 +113,101 @@ def test_point_rejects_unconfirmed_stationarity_before_claim(tmp_path, monkeypat
     assert arm.session_id is None and not writes
 
 
-@pytest.mark.parametrize('signal,value', [('vx', .4), ('yaw_rate', .2), ('mode', 1),
-                                          ('publish_odom', False)])
-def test_base_motion_or_feedback_loss_releases_point(tmp_path, monkeypatch, signal, value):
+def test_submode_change_while_channel_opens_cannot_claim(tmp_path, monkeypatch):
+    backend, arm, channel, stop, writes, signals, advance = stationary_plant(tmp_path, monkeypatch)
+    original_open = channel.open
+
+    def open_during_transition():
+        original_open()
+        signals['mode'] = 1
+        advance(.004)
+
+    arm._channel_open = False
+    monkeypatch.setattr(channel, 'open', open_during_transition)
+    with pytest.raises((ValueError, RuntimeError), match='fsm_not_operational'):
+        backend.execute([.1, 0., 0., .1, 0.], 1., stop, lambda *_: None)
+    assert arm.session_id is None and channel.closed and not writes
+
+
+def test_stationary_submode_transition_after_claim_can_complete(tmp_path, monkeypatch):
+    backend, arm, channel, stop, writes, signals, _ = stationary_plant(tmp_path, monkeypatch)
+    transition_times = []
+
+    def observe(phase, q):
+        if phase == 'moving' and not transition_times:
+            signals['mode'] = 1
+            transition_times.append(arm.clock())
+        elif len(transition_times) == 1 and arm.clock() - transition_times[0] >= 2_050_000_000:
+            signals['mode'] = 0
+            transition_times.append(arm.clock())
+
+    backend.execute([.1, 0., 0., .1, 0.], 2.4, stop, observe)
+    assert len(transition_times) == 2
+    assert any(transition_times[0] < t < transition_times[1] and weight > 0. for t, _, weight in writes)
+    assert channel.closed and arm.status()['release']['handback_confirmed']
+
+
+@pytest.mark.parametrize('signal,value,reason', [
+    ('vx', .4, 'base_moving'), ('yaw_rate', .2, 'base_turning'), ('mode', 2, 'fsm_not_operational'),
+    ('leg_speed', .3, 'legs_moving'), ('publish_odom', False, 'odometry_stale'),
+])
+def test_base_motion_or_feedback_loss_releases_point(tmp_path, monkeypatch, signal, value, reason):
     backend, arm, channel, stop, writes, signals, _ = stationary_plant(tmp_path, monkeypatch)
     transition = []
 
     def observe(phase, q):
         if phase == 'moving' and not transition:
+            signals['mode'] = 1
             signals[signal] = value
             transition.append(len(writes))
 
-    with pytest.raises((RuntimeError, ValueError), match='directional_not_stationary:'):
+    with pytest.raises((RuntimeError, ValueError), match='directional_not_stationary:' + reason) as failure:
         backend.execute([.1, 0., 0., .1, 0.], .2, stop, observe)
     assert transition
+    evidence = failure.value.stationary_failure
+    assert (evidence['fsm_id'], evidence['fsm_mode']) == (500, signals['mode'])
+    assert evidence['stationary'] is False and evidence['reason'] == reason
     if signal != 'publish_odom':
         last_q = writes[transition[0]-1][1]
         assert all(q == last_q for _, q, _ in writes[transition[0]:])
     assert channel.closed and arm.status()['release']['authority_released']
+
+
+def test_acp_error_saves_mode_and_motion_evidence_after_handback(tmp_path, monkeypatch):
+    backend, arm, channel, _, _, signals, advance = stationary_plant(tmp_path, monkeypatch)
+    backend.config['receipt_directory'] = str(tmp_path)
+    original_execute = backend.execute
+
+    def execute_with_base_motion(target, hold, stop_event, observe, **kwargs):
+        def observe_and_move(phase, q):
+            observe(phase, q)
+            if phase == 'moving':
+                signals.update(mode=1, vx=.4)
+
+        monkeypatch.setattr(stop_event, 'wait', advance)
+        return original_execute(target, hold, stop_event, observe_and_move, **kwargs)
+
+    monkeypatch.setattr(backend, 'execute', execute_with_base_motion)
+    terminals = []
+    done = threading.Event()
+
+    def notify(ident, state, data, **kwargs):
+        terminals.append((ident, state))
+        done.set()
+
+    card = DirectionalPointing(backend, notify)
+    try:
+        ticket = card.dispatch('point', {'yaw_deg': 0, 'pitch_deg': 0, 'hold_s': 1})
+        assert ticket.get('state') == 'accepted', ticket
+        assert done.wait(3) and terminals == [(ticket['action_id'], 'error')]
+        saved = json.loads((tmp_path / (ticket['action_id'] + '.json')).read_text())['result']
+        observed = saved['stationary_failure']
+        assert (observed['fsm_id'], observed['fsm_mode'], observed['reason']) == (500, 1, 'base_moving')
+        assert observed['speed_m_s'] == .4
+        assert not saved['pointing_completed'] and saved['motion_outcome']['handback_completed']
+        assert channel.closed and arm.status()['release']['handback_confirmed']
+    finally:
+        card.stop()
 
 
 @pytest.mark.parametrize('phase', ['planning', 'claim', 'first_hold'])

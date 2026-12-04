@@ -63,6 +63,122 @@ class StationaryGuardTests(unittest.TestCase):
         self.assertEqual(self.frame()['reason'], 'settling')
         self.assertEqual(self.guard.check()['required_dwell_s'], .5)
 
+    def install_lower_feedback(self):
+        self.motors = [SimpleNamespace(q=0., dq=0., mode=1) for _ in range(13)]
+        self.sample = SimpleNamespace(message=SimpleNamespace(motor_state=self.motors))
+        self.source = SimpleNamespace(snapshot=lambda: self.sample, gaps=0)
+        self.guard = MODULE.DirectionalStationaryGuard(
+            self.source, clock=lambda: self.now, wall_clock=lambda: self.wall)
+        self.refresh_lower()
+
+    def refresh_lower(self):
+        self.sample.sampled_ns = self.sample.received_ns = round(self.now * 1e9)
+
+    def qualify_lower(self):
+        self.install_lower_feedback()
+        self.frame()
+        for _ in range(4):
+            self.advance()
+            self.refresh_lower()
+            self.frame()
+        self.assertTrue(self.guard.check()['stationary'])
+
+    def execution_frame(self, submode, **changes):
+        self.fsm(mode=submode)
+        self.guard.update_odom(self.odom(**changes))
+        return self.guard.check_execution()
+
+    def test_stationary_submode_transition_preserves_active_path_and_separates_admission(self):
+        self.qualify_lower()
+        for _ in range(16):
+            self.advance()
+            self.refresh_lower()
+            state = self.execution_frame(1)
+            self.assertTrue(state['stationary'], state)
+            self.assertEqual(self.guard.check()['reason'], 'fsm_not_operational')
+            self.assertTrue(self.guard.check_execution()['stationary'])
+        self.assertEqual(state['dwell_s'], 2.5)
+        self.assertEqual(state['max_leg_speed_rad_s'], 0.)
+        self.assertEqual(state['lowstate_age_s'], 0.)
+        self.advance()
+        self.refresh_lower()
+        self.assertTrue(self.execution_frame(0)['stationary'])
+        self.assertEqual(self.guard.check()['reason'], 'settling')
+        for _ in range(4):
+            self.advance()
+            self.refresh_lower()
+            state = self.frame()
+        self.assertTrue(state['stationary'])
+
+    def test_submode_one_cannot_prime_a_new_execution(self):
+        self.install_lower_feedback()
+        for _ in range(10):
+            self.advance()
+            self.refresh_lower()
+            self.assertFalse(self.execution_frame(1)['stationary'])
+            self.assertFalse(self.guard.check()['stationary'])
+
+    def test_rejected_plan_cannot_reanchor_execution_base_drift(self):
+        self.qualify_lower()
+        self.advance(.05)
+        self.refresh_lower()
+        self.assertTrue(self.execution_frame(1, position=[1.015, 2., 3.])['stationary'])
+        self.assertFalse(self.guard.check()['stationary'])
+        self.advance(.05)
+        self.refresh_lower()
+        self.assertEqual(self.execution_frame(1, position=[1.022, 2., 3.])['reason'], 'base_drift')
+        self.advance(.05)
+        self.refresh_lower()
+        self.assertFalse(self.execution_frame(1)['stationary'])
+
+    def test_reserved_execution_rejects_gait_in_place_and_slow_joint_drift(self):
+        for motor, field, value, reason in [
+                (1, 'dq', .101, 'legs_moving'), (12, 'dq', -.031, 'waist_turning'),
+                (3, 'q', .7, 'knees_not_upright'), (6, 'q', -.7, 'hips_not_upright'),
+                (5, 'q', -.031, 'leg_drift'), (12, 'q', .031, 'waist_drift'),
+                (4, 'q', float('nan'), 'lowstate_invalid'),
+                (12, 'dq', float('inf'), 'lowstate_invalid'), (0, 'mode', 0, 'lower_body_motor_inactive')]:
+            with self.subTest(motor=motor, field=field):
+                self.setUp()
+                self.qualify_lower()
+                self.advance(.05)
+                self.refresh_lower()
+                self.assertTrue(self.execution_frame(1)['stationary'])
+                setattr(self.motors[motor], field, value)
+                self.advance(.01)
+                self.refresh_lower()
+                self.assertEqual(self.guard.check_execution()['reason'], reason)
+
+    def test_lower_evidence_missing_stale_regressing_or_discontinuous_fails_closed(self):
+        for case, reason in [('missing', 'lowstate_missing'), ('old', 'lowstate_stale'),
+                             ('future', 'lowstate_stale'), ('regression', 'lowstate_discontinuity'),
+                             ('gap', 'lowstate_discontinuity')]:
+            with self.subTest(case=case):
+                self.setUp()
+                self.qualify_lower()
+                self.advance(.05)
+                self.refresh_lower()
+                self.assertTrue(self.execution_frame(1)['stationary'])
+                if case == 'missing':
+                    self.source.snapshot = lambda: None
+                elif case == 'old':
+                    self.advance(.101)
+                elif case == 'future':
+                    self.sample.received_ns += 10_000_000
+                elif case == 'regression':
+                    self.sample.sampled_ns -= 1_000_000
+                else:
+                    self.source.gaps += 1
+                self.assertEqual(self.guard.check_execution()['reason'], reason)
+
+    def test_missing_static_lower_reference_blocks_transition_even_after_feedback_resumes(self):
+        self.install_lower_feedback()
+        self.settle()  # No fresh LowState at the end of the qualifying odometry window.
+        self.assertTrue(self.guard.check()['stationary'])
+        self.advance(.05)
+        self.refresh_lower()
+        self.assertEqual(self.execution_frame(1)['reason'], 'lower_body_reference_missing')
+
     def test_dwell_is_interrupted_by_each_motion_or_pose_limit(self):
         cases = [
             ({'velocity': [0., -.05, 0.]}, 'base_moving'),

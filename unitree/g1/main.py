@@ -225,7 +225,8 @@ class G1DeviceBundle:
             from directional_backend import DirectionalBackend
             from directional_stationary import DirectionalStationaryGuard, create_stationary_node
             guard = DirectionalStationaryGuard(self._low_state, pointing_cfg.get('stationary', {}))
-            backend = DirectionalBackend(motion, stationary=guard.check, config=pointing_cfg)
+            backend = DirectionalBackend(motion, stationary=guard.check, config=pointing_cfg,
+                                         stationary_while_owned=guard.check_execution)
             def directional_base_available():
                 relative = getattr(self, '_point_card', None)
                 try:

@@ -366,7 +366,7 @@ class DirectionalPointing:
                 evidence = getattr(exc, key, None)
                 if evidence is not None:
                     diagnostics[key] = evidence
-            for key in ('startup_failure', 'release_failure'):
+            for key in ('startup_failure', 'release_failure', 'stationary_failure'):
                 evidence = getattr(exc, key, None)
                 if isinstance(evidence, dict):
                     lifecycle_evidence[key] = evidence
@@ -468,6 +468,7 @@ class DirectionalPointing:
             if type(arrival.get('feedback_age_ns')) is int:
                 compact['arrival']['feedback_age_ms'] = round(arrival['feedback_age_ns']/1e6, 2)
         startup = compact.pop('startup_failure', None)
+        compact.pop('stationary_failure', None)  # Preserve the full decision in the saved receipt.
         release = compact.pop('release_failure', None)
         if startup and startup.get('phase') and not compact.get('failure_phase'):
             compact['failure_phase'] = startup['phase']

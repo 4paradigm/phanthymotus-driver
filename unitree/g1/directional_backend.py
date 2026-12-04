@@ -19,10 +19,12 @@ class DirectionalEnvelopeError(RuntimeError):
 
 
 class DirectionalBackend:
-    def __init__(self, motion, *, stationary, config=None, kinematics=None):
+    def __init__(self, motion, *, stationary, config=None, kinematics=None,
+                 stationary_while_owned=None):
         self.motion = motion
         self.arm = motion.executor
         self.stationary = stationary
+        self.stationary_while_owned = stationary_while_owned
         self.config = dict(config or {})
         if self.config.get('left_arm_mode') != 'hold_measured':
             raise RuntimeError('directional_requires_explicit_left_hold')
@@ -197,9 +199,21 @@ class DirectionalBackend:
         return {'target': target, 'expected': expected, 'tolerance': tolerance,
                 'speed': speed, 'target_tolerance': target_tolerance}
 
+    def _require_stationary(self, lease=None):
+        guard = self.stationary
+        if lease is not None and self.stationary_while_owned is not None:
+            guard = self.stationary_while_owned
+        decision = guard()
+        try:
+            require_directional_standing(lambda: decision)
+        except ValueError as exc:
+            if isinstance(decision, dict):
+                exc.stationary_failure = decision
+            raise
+
     def _admission(self, parameters, lease=None):
         """Read current conditions without preparing, claiming or commanding."""
-        require_directional_standing(self.stationary)
+        self._require_stationary(lease)
         with self.arm.lock:
             if self.arm.cfg.get('live_enabled') is not True:
                 raise RuntimeError('live_disabled')
@@ -363,6 +377,7 @@ class DirectionalBackend:
         lease = None
         error = None
         envelope_failure = None
+        guard_evidence = {}
         left_hold = None
         last_left_ns = -1
         initial = None
@@ -473,7 +488,14 @@ class DirectionalBackend:
 
         def execution_guard():
             nonlocal tracking_diagnostics
-            require_directional_standing(self.stationary)
+            try:
+                self._require_stationary(lease)
+            except ValueError as exc:
+                # The executor stores a text fault. Keep the original snapshot
+                # before the worker observes that fault and starts handback.
+                if hasattr(exc, 'stationary_failure'):
+                    guard_evidence.setdefault('stationary_failure', exc.stationary_failure)
+                raise
             with self.arm.lock:
                 if initial is None:
                     return {'stationary': True}
@@ -575,7 +597,7 @@ class DirectionalBackend:
             with self.arm.lock:
                 self._require_lease(lease, unstarted=True)
                 sample, q, dq = self.arm._fresh()
-                require_directional_standing(self.stationary)
+                self._require_stationary(lease)
                 if stop_event.is_set():
                     raise RuntimeError('cancelled')
                 if self.arm.clock() >= operation_deadline:
@@ -676,7 +698,7 @@ class DirectionalBackend:
 
             while True:
                 sample, q, dq = self._read(lease)
-                require_directional_standing(self.stationary)
+                self._require_stationary(lease)
                 if stop_event.is_set():
                     raise RuntimeError('cancelled')
                 now = self.arm.clock()
@@ -892,6 +914,8 @@ class DirectionalBackend:
                 stop_event.wait(.02)
         except Exception as exc:
             error = exc
+            if hasattr(exc, 'stationary_failure'):
+                guard_evidence.setdefault('stationary_failure', exc.stationary_failure)
             last_packet = command_diagnostics['last_packet']
             if last_packet is not None:
                 failed_ns = self.arm.clock()
@@ -939,6 +963,7 @@ class DirectionalBackend:
             error = RuntimeError('cancelled')
         if error is not None:
             failure = DirectionalEnvelopeError(str(error), envelope_failure)
+            failure.stationary_failure = guard_evidence.get('stationary_failure')
             failure.left_hold = left_hold
             failure.tracking_diagnostics = tracking_diagnostics
             failure.arrival_diagnostics = arrival_diagnostics
