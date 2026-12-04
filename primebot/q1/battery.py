@@ -16,7 +16,7 @@ RESTART_DELAY_S = 5
 class BatteryCard:
     PREFIX = "battery"
 
-    def __init__(self, namespace, ros, robot_domain):
+    def __init__(self, namespace, ros, robot_domain, loco_state_output=None, *, commands=None):
         self.topic = f"/{namespace}/{self.PREFIX}"
         self.output = [{"topic": self.topic, "format": "data/json"}]
         self.node = Node("primebot_q1_battery", context=ros.ctx_core)
@@ -27,8 +27,11 @@ class BatteryCard:
         self.active = True
         # Fast DDS profiles are process-wide. Only the vendor reader uses the physical LAN.
         self.robot_domain = robot_domain
+        self.commands = commands
+        self.loco_state_output = loco_state_output
         self.mp = multiprocessing.get_context("spawn")
         self.stopping = self.mp.Event()
+        self.motion_stopped = self.mp.Event() if commands is not None else None
         self.reader = self.receiver = None
         self.reader_started = 0.0
         self.tick_failed = False
@@ -53,14 +56,25 @@ class BatteryCard:
 
     def spawn_reader(self):
         self.receiver, sender = self.mp.Pipe(duplex=False)
-        self.reader = self.mp.Process(target=read_robot, args=(self.robot_domain, sender, self.stopping),
-                                      daemon=True)
+        if self.motion_stopped is not None:
+            self.motion_stopped.clear()
+        self.reader = self.mp.Process(target=read_robot,
+                                      args=(self.robot_domain, sender, self.stopping, self.loco_state_output,
+                                            self.commands, self.motion_stopped), daemon=True)
         self.reader.start()
         sender.close()
         self.reader_started = time.monotonic()
 
     def end_reader(self):
         if self.reader is not None:
+            # A motion worker owns the final zero and input-source release.
+            # Keep draining telemetry until it finishes or its process exits.
+            while self.motion_stopped is not None and self.reader.is_alive() and not self.motion_stopped.wait(0.1):
+                if self.receiver.poll():
+                    try:
+                        self.receiver.recv()
+                    except EOFError:
+                        pass
             self.reader.join(timeout=3)
             if self.reader.is_alive():
                 self.reader.terminate()
