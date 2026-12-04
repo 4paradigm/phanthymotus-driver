@@ -532,6 +532,17 @@ class ArmSdkChannel:
                 cmd.kp, cmd.kd = (40.0, 1.5) if motor_id in WRIST_MOTOR_IDS else (80.0, 3.0)
         return self.publish_arms(radians)
 
+    def publish_point_position(self, radians, *, weight):
+        """Point owns both arms, holding the left arm at its measured start."""
+        if self._driven_arm_ids != [15, 16, 17, 18, 19, 22, 23, 24, 25, 26]:
+            raise ValueError('point_requires_both_arm_channels')
+        with self._lock:
+            if self._arm_pub is None or self._message is None:
+                raise RuntimeError('arm_stream_not_open')
+            for motor_id in self._driven_arm_ids:
+                self._message.motor_cmd[motor_id].mode = 1
+        return self.publish_servo_position(radians, weight=weight)
+
     def publish_stream(self, radians, tau_ff, *, weight):
         """Strict arm-only stream write with a real SDK write receipt.
 

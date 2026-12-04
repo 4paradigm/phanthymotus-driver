@@ -33,6 +33,28 @@ plugins:
       angle_jump_slack_deg: 10
   arm:
     enabled: true
+  # G1_23 fixed-hand pointing requires a stationary base and the shared dual-arm executor.
+  # See README before enabling; registration/start never acquires the arms.
+  g1_directional_pointing:
+    enabled: false
+    solver_mode: bounded_ik
+    left_arm_mode: hold_measured
+    angular_tolerance_deg: 5.0
+    joint_speed_rad_s: 1.0
+    # At most three bounded corrections after stable measured arrival error.
+    # Zero attempts disables compensation without changing completion criteria.
+    correction_max_attempts: 3
+    direction_correction_step_rad: 0.06
+    direction_correction_limit_rad: 0.15
+    yaw_limits_deg: [-180.0, 90.0]
+    pitch_limits_deg: [-90.0, 90.0]
+    # Search seeds only, not a required physical start or a commanded posture.
+    # Actual calls plan and return from/to their own fresh measured start.
+    ik_reference_q_rad: [-0.268, -0.096, 0.005, 0.041, 1.5]
+    verified_start_q_rad: [0.3, -0.2, 0.0, 1.0, -0.15]
+    start_tolerance_rad: 0.05
+    target_tolerance_rad: 0.04
+    receipt_directory: /opt/phanthy-motus/data/g1/directional-pointing
   # 双臂 + 双夹爪的连续控制（motus.control/1，16 维）。给执行模型用。
   #
   # **默认关闭。** 它走 rt/arm_sdk 直接写关节指令，与内置控制器通过混合权重共存
