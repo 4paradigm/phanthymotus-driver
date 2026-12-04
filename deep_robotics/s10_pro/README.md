@@ -86,7 +86,7 @@ is already disabled, startup proceeds without restarting the service. If the
 procedure cannot confirm plaintext or reports that the robot must be rebooted,
 the card start fails with the reason shown in the frontend; no execution command
 is sent. After a successful check, this driver uses TCP for basic_server.
-Dry-run loco_servo skips this transport handshake.
+Dry-run loco_servo skips this transport handshake. A live Navi connection defers it until a new navigation goal can take control.
 `loco_servo` is the streaming counterpart for visual navigation policies. It
 subscribes on Core domain 42 through a loopback-only bridge process. The card defaults to dry run. Start/restart preserve the settings saved by the
 card; action schemas carry no stale defaults that could overwrite the gear form.
@@ -94,7 +94,18 @@ Explicitly set `dry_run=false` to enable native output; real motion still
 requires `S10_MOTION_ENABLED=1`. Dry run validates and counts input without
 checking/changing the native transport, entering a mode/gait or writing velocity.
 Live startup first waits up to 10 seconds for the Core process to create its DDS
-subscription. After transport and subscriber setup, the driver requests navigation
+subscription. With ActuCore Navi, the subscription can start while the robot is
+lying down. Use `loco.stand_up`, wait for completion, then execute Navi once.
+After fresh standing feedback and release of the chassis, the driver checks the
+connected command topic through ActuCore’s local MCP service (port 15730) and
+clears any earlier target. The robot waits at rest. A new target with a velocity
+stream starts chassis preparation; packets received before preparation finishes
+are discarded. An explicit servo pause persists through standing. Resume that
+pause before issuing a new goal. While waiting, `loco_servo.info` reports the
+reason. The Navi button can acknowledge a request made while lying down, but
+the driver drops its commands and clears the target at handoff.
+
+When preparing the chassis, the driver requests navigation
 mode (`Mode=1`) and navigation-flat gait (`GaitParam=0x3002`). It waits up to
 15 seconds for fresh gait feedback and, on firmware reporting
 `BasicStatus.ControlUsageMode`, fresh mode feedback. A system that reports only

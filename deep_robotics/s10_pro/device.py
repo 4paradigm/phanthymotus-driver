@@ -1056,6 +1056,8 @@ class S10MotionPlugin:
             if not self._active_transition or self._active_transition["action_id"] != action_id:
                 return
             self._active_transition = None
+        if self._servo and status == "completed" and result.get("action") == "stand_up":
+            self._servo.check_navigation_ready(baseline_only=True)
         self._finish({"action_id": action_id}, status, result)
 
     def _cancel_transition(self):

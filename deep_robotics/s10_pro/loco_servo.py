@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import http.client
 import json
 import math
 import os
@@ -83,6 +84,7 @@ def build_descriptor(expected_hz=10.0, settings=None):
 
 class S10LocoServoPlugin:
     PREFIX = "loco_servo"
+    NAVI_TOPIC = "/actucore/navi/cmd"
     PREPARE_TIMEOUT = 15.0  # Same feedback window as loco.gait.
 
     def __init__(self, native, ros2=None, motion=None, config=None):
@@ -98,6 +100,11 @@ class S10LocoServoPlugin:
         self._lock = threading.RLock()
         self.chassis_lifecycle = threading.RLock()
         self._activation = None
+        self._navi_input = False
+        self._wait_id = None
+        self._goal_clear = False
+        self._wait_message = ""
+        self._goal_check = threading.Lock()
         self._sink = None
         self._node = None
         self._timer = None
@@ -165,10 +172,12 @@ class S10LocoServoPlugin:
         return self._motion_enabled, value in {"0", "1"}
 
     def dispatch(self, action, args):
-        if action == "start":
-            return self._start(args)
-        if action == "resume":
-            return self._halt(False, args)
+        if action in ("start", "resume"):
+            result = self._start(args) if action == "start" else self._halt(False, args)
+            if result["state"] in {"ready", "running"} and self._wait_id:
+                self.check_navigation_ready(baseline_only=True)
+                result["message"] = self._wait_message
+            return result
         if action in ("stop", "pause", "config"):
             with self.chassis_lifecycle:
                 if action == "config":
@@ -185,6 +194,7 @@ class S10LocoServoPlugin:
                 if self._activation is not None:
                     state = "preparing"
                 return {"state": "recovery_required" if pending else state,
+                        **({"message": self._wait_message} if self._wait_id and not self._paused else {}),
                         "motion_enabled": self._refresh_motion_permission()[0], "input": self._topic,
                         **self._settings, "dry_run": self._dry_run,
                         "vx_limit": self._descriptor_raw["limits"]["upper"][0],
@@ -228,6 +238,8 @@ class S10LocoServoPlugin:
                         self._paused = True
                 self._settings, self._dry_run = candidate, candidate["dry_run"]
                 self._live_selected = not self._dry_run
+                if self._dry_run:
+                    self._wait_id = None
                 self._descriptor_raw, self._descriptor = raw, parsed
                 if self._running:
                     # Settings keep the twist layout fixed. The confirmed hold
@@ -311,6 +323,87 @@ class S10LocoServoPlugin:
         self._last_output = [0.] * 6
         self._sink.rebase(self._last_output)
 
+    @staticmethod
+    def _call_navi(action):
+        # ActuCore's local MCP service owns the goal. Velocity packets do not
+        # carry the action id, so their timestamps cannot identify a new goal.
+        conn = http.client.HTTPConnection("127.0.0.1", 15730, timeout=.75)
+        try:
+            body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "navi", "arguments": {"action": action}}}
+            conn.request("POST", "/mcp", json.dumps(body), {"Content-Type": "application/json"})
+            response = conn.getresponse()
+            if response.status == 200:
+                content = json.load(response)["result"]["content"]
+                result = json.loads(content[0]["text"])
+                if isinstance(result, dict):
+                    return result
+        except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, IndexError):
+            pass
+        finally:
+            conn.close()
+        return {}
+
+    def _standing(self):
+        check = getattr(self.motion, "standing_problem", None)
+        return check is not None and not check()
+
+    def _wait_for_goal(self):
+        self._wait_id = object()
+        self._goal_clear = False
+        self._wait_message = self._navigation_blocked() or "已站立，正在确认 Navi 任务"
+
+    def _navigation_blocked(self):
+        return self._other_chassis_owner() if self._standing() else "已连接，等待起身"
+
+    def check_navigation_ready(self, *, baseline_only=False):
+        with self._goal_check:
+            with self.chassis_lifecycle, self._lock:
+                waiting = self._wait_id
+                if not waiting or self._paused or not self._running or self._activation or self._stop_pending:
+                    return
+                blocked = self._navigation_blocked()
+                if blocked:
+                    self._goal_clear = False
+                    self._wait_message = blocked
+                    return
+                if baseline_only and self._goal_clear:
+                    return
+            info = self._call_navi("info")
+            with self.chassis_lifecycle, self._lock:
+                if self._wait_id is not waiting or self._paused or not self._running:
+                    return
+                blocked = self._navigation_blocked()
+                if blocked:
+                    self._goal_clear = False
+                    self._wait_message = blocked
+                    return
+                if (info.get("topic") != self._topic or not isinstance(info.get("target"), str)
+                        or info.get("state") not in {"idle", "running", "paused"}):
+                    self._goal_clear = False
+                    self._wait_message = "已站立，等待确认已连接的 Navi"
+                    return
+                self._navi_input = True
+                if not self._goal_clear:
+                    if info["target"] and self._call_navi("stop_navigation").get("state") != "running":
+                        self._wait_message = "已站立，等待清除旧导航"
+                        return
+                    self._goal_clear = True
+                    self._wait_message = "已站立，等待新导航"
+                    return
+                if baseline_only or not info["target"] or info["state"] != "running":
+                    return
+                self._wait_message = "正在准备导航模式和步态"
+                token = self._activation = object()
+        result = self._activate(token, None, True)
+        if result["state"] == "error":
+            with self._lock:
+                if self._wait_id is waiting:
+                    self._goal_clear = False
+                    self._wait_message = result["message"]
+                    self._refused += 1
+                    self._last = {"verdict": "REFUSED", "reason": result["message"]}
+
     def _start(self, args):
         with self.chassis_lifecycle:
             if self._running or self._activation is not None:
@@ -330,7 +423,14 @@ class S10LocoServoPlugin:
             if not config.get("ok"):
                 return {**config, "state": "error"}
             token = self._activation = object()
-            live = not self._dry_run
+            self._navi_input = topic == self.NAVI_TOPIC
+            has_posture = callable(getattr(self.motion, "standing_problem", None))
+            if not self._navi_input and not self._dry_run and has_posture:
+                self._navi_input = self._call_navi("info").get("topic") == topic
+            self._wait_id = None
+            if not self._dry_run and (self._navi_input or has_posture and not self._standing()):
+                self._wait_for_goal()
+            live = not self._dry_run and not self._wait_id
         return self._activate(token, topic, live)
 
     def _activate(self, token, topic, live):
@@ -365,6 +465,8 @@ class S10LocoServoPlugin:
                 if live and not self._refresh_motion_permission()[0]:
                     raise RuntimeError("S10_MOTION_ENABLED must be 1")
                 stage = "启动导航模式失败" if topic else "恢复导航模式失败"
+                if live and self._wait_id and self._navigation_blocked():
+                    raise RuntimeError("请先起身并释放底盘")
                 required = self._begin_preparation() if live else {}
             deadline = time.monotonic() + self.PREPARE_TIMEOUT
             while True:
@@ -375,9 +477,12 @@ class S10LocoServoPlugin:
                         raise RuntimeError("control/velocity 订阅已退出，请重新启动")
                     if live and not self._refresh_motion_permission()[0]:
                         raise RuntimeError("S10_MOTION_ENABLED must be 1")
+                    if live and self._wait_id and self._navigation_blocked():
+                        raise RuntimeError("站姿反馈或底盘控制权已变化")
                     missing = self._missing_feedback(required)
                     if not missing:
                         if live:
+                            self._wait_id = None
                             self._preparing.clear()
                             self._restore_pending.clear()
                         self._barrier_ms = int(time.time() * 1000)
@@ -409,6 +514,7 @@ class S10LocoServoPlugin:
                 self._paused = True
                 return {"state": "error", "message": "native stop unconfirmed; stream remains paused"}
             self._running = self._paused = False
+            self._wait_id = None
             subscriber, self._subscriber = self._subscriber, None
             reader, self._reader = self._reader, None
             self._reader_stop.set()
@@ -441,7 +547,14 @@ class S10LocoServoPlugin:
             if not self._hold():
                 self._paused = True
                 return {"state": "error", "message": "native stop unconfirmed; stream remains paused"}
-            if not paused and not self._dry_run and self._paused:
+            if self._navi_input and not self._dry_run and (paused or self._paused or self._wait_id):
+                self._paused = paused
+                self._wait_for_goal()
+                return {"state": "paused" if paused else "running", "input": self._topic,
+                        "message": "已暂停" if paused else self._wait_message}
+            if not paused and not self._dry_run and (self._paused or self._wait_id):
+                if self._wait_id and not self._standing():
+                    return {"state": "error", "message": "请先起身"}
                 token = self._activation = object()
             else:
                 self._paused = bool(paused)
@@ -456,11 +569,15 @@ class S10LocoServoPlugin:
                 return {"state": "error", "code": "RESTORE_UNCONFIRMED",
                         "message": "S10 mode/gait restoration unconfirmed; retry live servo preparation"}
             if self._stop_pending or (self._running and not self._paused):
+                was_paused = self._paused
                 self._paused = True
                 self._barrier_ms = int(time.time() * 1000)
                 if not self._hold():
                     return {"state": "error", "code": "STOP_UNCONFIRMED",
                             "message": "native stop unconfirmed; servo retains control"}
+                if (self._navi_input or self._wait_id) and not self._dry_run:
+                    self._wait_for_goal()
+                    self._paused = was_paused
         return None
 
     def attach_navigation(self, plugin):
@@ -473,6 +590,19 @@ class S10LocoServoPlugin:
                 except (TypeError, ValueError): self._refused += 1
 
     def _submit(self, command):
+        if self._wait_id:
+            return
+        if not self._dry_run and isinstance(command, dict):
+            from_navi = command.get("source") == "mcp__actucore__navi"
+            if from_navi and not self._navi_input:
+                # A custom topic may have started before ActuCore was available.
+                if self._hold():
+                    self._navi_input = True
+                    self._wait_for_goal()
+                return
+            if self._navi_input and not from_navi:
+                self._refused += 1
+                return
         if isinstance(command, dict):
             stamp = command.get("stamp_ms")
             if isinstance(stamp, (int, float)) and stamp <= self._barrier_ms:
@@ -497,7 +627,10 @@ class S10LocoServoPlugin:
         with self._lock:
             if not self._running and not self._stop_pending and self._activation is None:
                 return
+        next_check = 0.
         while not self._reader_stop.wait(0.05):
+            if self._reader is not threading.current_thread():
+                return
             if self._stop_pending:
                 self._tick()
                 continue
@@ -517,7 +650,7 @@ class S10LocoServoPlugin:
             payload = subscriber.latest()
             if payload is not None:
                 with self._lock:
-                    if self._running and not self._paused and self._sink:
+                    if self._subscriber is subscriber and self._running and not self._paused and self._sink:
                         try: self._submit(json.loads(payload))
                         except (TypeError, ValueError): self._refused += 1
                         except Exception as exc:
@@ -525,13 +658,17 @@ class S10LocoServoPlugin:
                             # fault has already disarmed command admission.
                             self._last = {"verdict": "ERROR", "reason": str(exc)}
             self._tick()
+            if self._wait_id and not self._paused and (
+                    time.monotonic() >= next_check or self._goal_clear and payload is not None):
+                self.check_navigation_ready(baseline_only=payload is None)
+                next_check = time.monotonic() + .25
 
     def _tick(self):
         with self._lock:
             if self._stop_pending:
                 if self._hold() and not self._running:
                     self._reader_stop.set()
-            elif self._running and not self._paused and self._sink:
+            elif self._running and not self._paused and not self._wait_id and self._sink:
                 self._sink.tick()
 
     def _apply(self, values, _gripper=None):
@@ -549,7 +686,8 @@ class S10LocoServoPlugin:
                 if self._posture_refused == 1 or self._posture_refused % 100 == 0:
                     print(f"[loco_servo] 拒绝速度命令（第 {self._posture_refused} 条）：{problem}",
                           flush=True)
-                self._hold()
+                if self._hold() and self._navi_input and not self._dry_run:
+                    self._wait_for_goal()
                 return
         self._posture_refused = 0
         if self._dry_run:
@@ -587,6 +725,8 @@ class S10LocoServoPlugin:
                 self._reader_stop.set()
 
     def _hold(self, *_args):
+        if self._wait_id and not self._stop_pending and not self._preparing:
+            return True
         if self._paused and not self._stop_pending and self._other_chassis_owner():
             return True
         if not self._dry_run or self._stop_pending or self._preparing:
