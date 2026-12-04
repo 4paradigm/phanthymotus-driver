@@ -16,6 +16,9 @@ from deep_robotics.s10_pro.undistortion import raw_command
 def _rtsp_command(url):
     # Select one actual decoded frame per 15 Hz time bin. The fps filter fills
     # missing timestamps with copies of the previous frame.
+    # FFmpeg's yuv4mpegpipe muxer requires AV_CODEC_ID_WRAPPED_AVFRAME, which
+    # must be specified explicitly when wrapped in `-f fifo -fifo_format yuv4mpegpipe`
+    # (verified end-to-end with real FFmpeg in tests/test_s10_camera_freshness.py).
     select = "select='isnan(prev_selected_t)+not(eq(floor(t*15),floor(prev_selected_t*15)))'"
     return ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
             "-rtsp_transport", "tcp", "-fflags", "nobuffer", "-flags", "low_delay",
