@@ -74,6 +74,16 @@ No vendor URDF is redistributed. `model` reads `model_path` (default `/opt/phant
 
 The container needs host network/IPC/PID, uid/gid 1000 (created in the image because iceoryx resolves it), a shared `/tmp` for the RouDi socket, and the model mount above. The image builds the pinned iceoryx runtime (`v2.95.4`, commit `c616c3bd`; archive fetched from codeload and verified by SHA-256) plus the read-only subscriber, and compiles `aimdk_msgs` from the project COS SDK archive (SHA-256 checked). Compilers, headers and source trees stay in the builder stage; the runtime keeps only iceoryx libraries and the message install.
 
+### Image size
+
+Measured on a Q1 (byte sizes from `docker image inspect`):
+
+- pinned `ros-base`: 735,832,807 (~702 MiB)
+- expression build without iceoryx: 746,918,145 (~712 MiB)
+- this joints build: 750,361,357 (~716 MiB)
+
+The joints-specific delta over the expression build is about 3.4 MB: the iceoryx runtime libraries, the reader binary and the extra runtime packages. The message workspace is shared with the battery/expression build. Compilers, headers and source trees stay in the builder stage.
+
 ### Verification
 
 24 local contract tests pass (`test_joints.py` 13, `test_dual.py` 8, `test_deploy_contract.py` 3). On a Q1, official mode: `state=live`, 22 joints, `transport=iceoryx`, IMU live, source age ~0.14 s.
