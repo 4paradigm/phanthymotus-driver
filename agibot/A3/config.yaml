@@ -12,11 +12,8 @@ ros_namespace: "agibot_a3"
 rpc:
   hdu: "10.42.10.10"   # :59301 TTS/AgentControl, :56666 HalAudio, :51049 Resource
   adu: "10.42.10.11"   # :50807 Mapping/Localization, :53176 Pnc navi, :50583 SLAM relocalization
-  mdu: "10.42.10.12"   # :56322 MotionControlAction/Motion, :56444 MotionCommand
+  mdu: "10.42.10.12"   # :52893 SkillPilot, :56322 MotionControlAction/Motion, :56444 MotionCommand
   timeout: 5.0
-  skill_pilot_mqtt:
-    # Broker on the MDU. The original HDU Agent uses this backend for AutoCharging.
-    port: 1883
 
 ros:
   # Dev guide §3.2: third-party compute unit must join ROS_DOMAIN_ID 232 and copy

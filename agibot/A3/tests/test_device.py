@@ -2143,38 +2143,33 @@ class RpcDispatchTests(unittest.TestCase):
 
     def test_auto_charging_start(self):
         charging = find_plugin(self.plugins, "auto_charging")
-        with patch.object(self.nodes.rpc.skill_pilot_mqtt, "call",
-                          return_value={"header": {"code": "0"}}) as call:
-            charging.dispatch("charge_start", {})
-        service, method, body = call.call_args.args
-        self.assertEqual((service, method), ("SkillPilotService", "AutoCharging"))
+        charging.dispatch("charge_start", {})
+        (url, body), = self.transport.calls_to("SkillPilotService", "AutoCharging")
+        self.assertEqual(url, "http://10.42.10.12:52893/rpc/aimdk.protocol.SkillPilotService/AutoCharging")
         self.assertEqual(body["command"], "AutoChargingCommand_START")
         self.assertEqual(body["trigger"], "AutoChargingTrigger_AGENT")
         self.assertIn("timestamp", body["header"])
-        self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
 
     def test_auto_charging_start_rejected_outside_motion_but_stop_remains_available(self):
         self.transport.responses["MotionControlActionService/GetAction"] = {
             "info": {"current_action": "MotionControlAction_LIE_DOWN"}}
         charging = find_plugin(self.plugins, "auto_charging")
-        with patch.object(self.nodes.rpc.skill_pilot_mqtt, "call",
-                          return_value={"header": {"code": "0"}}) as call:
-            result = charging.dispatch("charge_start", {})
-            self.assertEqual(result["state"], "rejected")
-            self.assertIn("mc_mode get_up", result["suggestion"])
-            call.assert_not_called()
-
-            for action, command in (("charge_stop", "STOP"), ("reset", "RESET")):
-                charging.dispatch(action, {})
-                self.assertEqual(call.call_args.args[2]["command"], f"AutoChargingCommand_{command}")
+        result = charging.dispatch("charge_start", {})
+        self.assertEqual(result["state"], "rejected")
+        self.assertIn("mc_mode get_up", result["suggestion"])
         self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
+
+        charging.dispatch("charge_stop", {})
+        charging.dispatch("reset", {})
+        calls = self.transport.calls_to("SkillPilotService", "AutoCharging")
+        self.assertEqual([body["command"] for _, body in calls],
+                         ["AutoChargingCommand_STOP", "AutoChargingCommand_RESET"])
 
     def test_auto_charging_propagates_vendor_rejection(self):
         charging = find_plugin(self.plugins, "auto_charging")
-        response = {"header": {"code": "8", "msg": "busy"}}
-        with patch.object(self.nodes.rpc.skill_pilot_mqtt, "call", return_value=response):
-            with self.assertRaisesRegex(device.RpcError, "busy"):
-                charging.dispatch("charge_start", {})
+        self.transport.responses["SkillPilotService/AutoCharging"] = {"header": {"code": "8", "msg": "busy"}}
+        with self.assertRaisesRegex(device.RpcError, "busy"):
+            charging.dispatch("charge_start", {})
 
     def test_skill_play_start_returns_session(self):
         skill = find_plugin(self.plugins, "skill_play")

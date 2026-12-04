@@ -56,7 +56,7 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 | PncService@ADU:53176 | ActionCancelTask / ActionEmergencyStop / … | `controlled_spatial` (`cancel`/`pause`/`resume`) | |
 | SLAMRelocalizationService@ADU:50583 | SLAMStartNormalRelocalization | `controlled_spatial` (`start_relocalization`) | required before navigation |
 | SLAMRelocalizationService@ADU:50583 | SLAMStopNormalRelocalization | `controlled_spatial` (`stop_relocalization`) | optional `reloc_pose` |
-| SkillPilotService via AimRT MQTT (MDU broker :1883) | AutoCharging | `auto_charging` | command START/STOP/RESET; trigger AGENT=1 |
+| SkillPilotService@MDU:52893 | AutoCharging | `auto_charging` | command START/STOP/RESET; trigger AGENT=1 |
 | SkillPilotService@ADU:50583 | SkillPackage | `skill_play` | Start/Pause/Continue/Stop by `session_id`; `state` reads the mirrored skill_status stream |
 
 ### ROS 2 topics (robot domain 232, BEST_EFFORT QoS)
