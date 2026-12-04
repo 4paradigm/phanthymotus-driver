@@ -7,6 +7,7 @@ FROM ${ROS_BASE_IMAGE} AS builder
 ARG DEBIAN_FRONTEND=noninteractive
 ARG ICEORYX_VERSION
 ARG ICEORYX_COMMIT=c616c3bd0f4147af6d5b33e89f66136da50d7902
+ARG ICEORYX_SHA256=9ad711fd38aae47dd49ee5c0c18266bb8ba2fc4170e493f50fbf128f8788ff3a
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl libacl1-dev build-essential cmake \
       python3-colcon-common-extensions python3-yaml \
@@ -15,8 +16,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
       --connect-timeout 10 --max-time 600 \
-      "https://github.com/eclipse-iceoryx/iceoryx/archive/${ICEORYX_COMMIT}.tar.gz" \
+      "https://codeload.github.com/eclipse-iceoryx/iceoryx/tar.gz/${ICEORYX_COMMIT}" \
       -o /tmp/iceoryx.tar.gz && \
+    echo "${ICEORYX_SHA256}  /tmp/iceoryx.tar.gz" | sha256sum -c - && \
     mkdir -p /tmp/iceoryx && \
     tar -xzf /tmp/iceoryx.tar.gz -C /tmp/iceoryx --strip-components=1 && \
     echo "37f5b319ccf168c442e9057d16d7e09a019b359fbfe36e2786bd8d8d931d66aa  /tmp/iceoryx/VERSION" | sha256sum -c - && \

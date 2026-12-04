@@ -72,7 +72,7 @@ No vendor URDF is redistributed. `model` reads `model_path` (default `/opt/phant
 
 ### Runtime and build
 
-The container needs host network/IPC/PID, uid/gid 1000 (created in the image because iceoryx resolves it), a shared `/tmp` for the RouDi socket, and the model mount above. The image builds the pinned iceoryx runtime (`v2.95.4`, commit `c616c3bd`) plus the read-only subscriber, and compiles `aimdk_msgs` from the project COS SDK archive (SHA-256 checked). Compilers, headers and source trees stay in the builder stage; the runtime keeps only iceoryx libraries and the message install.
+The container needs host network/IPC/PID, uid/gid 1000 (created in the image because iceoryx resolves it), a shared `/tmp` for the RouDi socket, and the model mount above. The image builds the pinned iceoryx runtime (`v2.95.4`, commit `c616c3bd`; archive fetched from codeload and verified by SHA-256) plus the read-only subscriber, and compiles `aimdk_msgs` from the project COS SDK archive (SHA-256 checked). Compilers, headers and source trees stay in the builder stage; the runtime keeps only iceoryx libraries and the message install.
 
 ### Verification
 
