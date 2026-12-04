@@ -20,10 +20,12 @@ from common.vendor_runtime import action_schema, tool
 from domain_bridge import CoreBridge
 from media_workers import MediaWorkers, encode_pointcloud
 from undistortion import CameraUndistortion
+from chassis_settings import GAITS, MODES, NAVIGATION, S10ChassisSettings
 from loco_servo import S10LocoServoPlugin
 from spatial import S10ControlledSpatialPlugin
 from common.odom import build_interface, build_sample
 from common.camera_info import build as build_camera_info
+from deep_robotics.s10_pro.front_depth import FrontDepthPlugin
 
 CAMERA_LANES = ("camera_rear", "camera_left", "camera_front", "camera_right")
 CAMERA_MOUNTS = {
@@ -128,6 +130,7 @@ class S10Nodes:
         from std_msgs.msg import String
 
         self.json = json
+        self._ros2 = ros2
         self.robot = Node("s10_pro_driver_robot", context=ros2.ctx_robot)
         ros2.executor_robot.add_node(self.robot)
         self.bridge = CoreBridge(os.environ.get("S10_CORE_FASTDDS_PROFILE", "/tmp/s10-pro-core-fastdds.xml"),
@@ -166,6 +169,7 @@ class S10Nodes:
             for lane in CAMERA_LANES
         }
         self.media_workers = None
+        self._front_camera_frame = None
         self.camera_undistortion = CameraUndistortion(CAMERA_LANES)
         if config.get("media_workers", False):
             self.media_workers = MediaWorkers(self._handle_media_result)
@@ -218,6 +222,7 @@ class S10Nodes:
         lidar_topics = [lidar_topics] if isinstance(lidar_topics, str) else list(lidar_topics)
         self._lidar_topics = list(dict.fromkeys(
             topic for topic in lidar_topics if topic != self._lidar_map_topic))
+        self.front_depth_input = None
         self._active_lidar_source = None
         self._lidar_source_last_seen = {}
         self._lidar_topic_stats = {}
@@ -244,9 +249,52 @@ class S10Nodes:
             self._media_discovery_timer = self.robot.create_timer(2.0, self._scan_media_topics)
         if self.media_workers is None:
             raise ValueError("media_workers must be enabled for RTSP camera streams")
-        for lane, url in self._rtsp_sources.items():
-            self.media_workers.add_rtsp_camera(lane, url)
-            print(f"[rtsp] pulling {lane} from {url}", flush=True)
+        self._camera_owners_lock = threading.Lock()
+        self._camera_owners = {lane: set() for lane in self._rtsp_sources}
+        print(f"[rtsp] camera streams ready on-demand lanes={','.join(sorted(self._rtsp_sources))}",
+              flush=True)
+
+    def acquire_camera(self, lane, owner="card"):
+        """Start pulling and undistorting one camera lane when its first consumer starts."""
+        url = self._rtsp_sources.get(lane)
+        if not url or self.media_workers is None:
+            return False
+        with self._camera_owners_lock:
+            owners = self._camera_owners.setdefault(lane, set())
+            owners.add(owner)
+            running = (self.media_workers.rtsp_running(lane)
+                       if hasattr(self.media_workers, "rtsp_running")
+                       else len(owners) > 1)
+            if not running:
+                self.media_workers.add_rtsp_camera(lane, url)
+                print(f"[rtsp] pulling {lane} from {url} (owner={owner})", flush=True)
+        return True
+
+    def release_camera(self, lane, owner="card"):
+        """Stop pulling and undistorting one camera lane after its last consumer stops."""
+        if lane not in self._rtsp_sources:
+            return False
+        should_stop = False
+        with self._camera_owners_lock:
+            owners = self._camera_owners.get(lane)
+            if not owners or owner not in owners:
+                return False
+            owners.discard(owner)
+            if not owners:
+                should_stop = True
+                if lane == "camera_front":
+                    self._front_camera_frame = None
+        if should_stop and self.media_workers is not None and hasattr(self.media_workers, "stop_rtsp_camera"):
+            self.media_workers.stop_rtsp_camera(lane)
+            print(f"[rtsp] stopped {lane}", flush=True)
+        return True
+
+    def camera_active(self, lane):
+        with self._camera_owners_lock:
+            return bool(self._camera_owners.get(lane))
+
+    def robot_executor_status(self):
+        return self._ros2.s10_robot_executor.status()
 
     def _scan_media_topics(self):
         """Discover PointCloud2 inputs as robot nodes start; cameras use RTSP."""
@@ -395,9 +443,9 @@ class S10Nodes:
         header = values.get("header", {}) if isinstance(values, dict) else {}
         stamp = header.get("stamp", {}) if isinstance(header, dict) else {}
         if isinstance(stamp, dict):
-            for key in ("sec", "nanosec"):
-                if key in stamp:
-                    payload[key] = stamp[key]
+            sec, nanosec = stamp.get("sec"), stamp.get("nanosec")
+            if type(sec) is int and type(nanosec) is int and 0 <= nanosec < 1_000_000_000:
+                payload.update(sec=sec, nanosec=nanosec)
         for key, value in (values.items() if isinstance(values, dict) else ()):
             if key not in {"header", "orientation", "angular_velocity", "linear_acceleration"}:
                 payload[key] = value
@@ -528,6 +576,10 @@ class S10Nodes:
                     self._lidar_source_last_seen[source] = now
             if first_source_sample:
                 print(f"[ros2] first lidar_cloud candidate sample received from {source}", flush=True)
+            # Depth uses the calibrated raw source regardless of the display selection.
+            depth_input = self.front_depth_input
+            if depth_input is not None and source == depth_input[0]:
+                depth_input[1](msg)
             if not selected:
                 return
         self._forward_lidar_packet("lidar_cloud", msg)
@@ -589,7 +641,13 @@ class S10Nodes:
             output.format = "jpeg"
             output.data = packet
             self.camera_publishers[lane].publish(output)
+            if lane == 'camera_front' and len(packet) <= 2 * 1024 * 1024:
+                self._front_camera_frame = (self.camera_undistortion.generation(lane),
+                                            time.monotonic(), bytes(packet))
         self._record_stream(lane, "published")
+
+    def front_camera_frame(self):
+        return self._front_camera_frame
 
     @staticmethod
     def _pointcloud_packet(msg):
@@ -608,8 +666,6 @@ class S10Nodes:
 
 
 LOCO_STATES = {"stand_up": 1, "damp": 2, "stand_down": 4}
-GAITS = {"basic_flat": 0x1001, "basic_stairs": 0x1003, "navigation_flat": 0x3002, "navigation_stairs": 0x3003}
-MODES = {"normal": 0, "navigation": 1, "assist": 2}
 JOINT_NAMES = (
     "fl_hipx_joint", "fl_hipy_joint", "fl_knee_joint", "fl_wheel_joint",
     "fr_hipx_joint", "fr_hipy_joint", "fr_knee_joint", "fr_wheel_joint",
@@ -891,10 +947,14 @@ class S10StatePlugin:
             return result
         if action == "start":
             self.native.start()
+            if name in CAMERA_MOUNTS and self.nodes and hasattr(self.nodes, "acquire_camera"):
+                self.nodes.acquire_camera(name, "card")
             return self._topic_result(name, "running")
         if action == "stop":
             # The TCP client is shared by every S10 card and is closed only
             # when the driver bundle itself shuts down.
+            if name in CAMERA_MOUNTS and self.nodes and hasattr(self.nodes, "release_camera"):
+                self.nodes.release_camera(name, "card")
             return self._topic_result(name, "idle")
         if action == "info":
             result = self._topic_result(name, "ready")
@@ -958,6 +1018,7 @@ class S10MotionPlugin:
     def __init__(self, native, nodes=None):
         self.native = native
         self.nodes = nodes
+        self.settings = S10ChassisSettings(native, nodes)
         self._servo = None
         self._condition = threading.Condition()
         self._active = None
@@ -974,16 +1035,21 @@ class S10MotionPlugin:
 
     def is_moving(self):
         with self._condition:
-            return self._active is not None
+            if self._active is not None:
+                return True
+        with self._transition_lock:
+            return self._active_transition is not None
 
     def _finish(self, active, status, result):
         if active and active.get("action_id"):
             self._acp_callback(active["action_id"], status, result)
 
     def _reported_motion_value(self, field):
-        if self.nodes and field in ("MotionState", "Gait"):
+        if field == "Gait":
+            return self.settings.reported(field)
+        if self.nodes and field == "MotionState":
             with self.nodes._motion_lock:
-                value = self.nodes.motion_state if field == "MotionState" else self.nodes.gait_state
+                value = self.nodes.motion_state
                 return value, self.nodes.motion_sequence
         reports = self.native.snapshot().get("reports", {})
         for report in reports.values():
@@ -1050,7 +1116,9 @@ class S10MotionPlugin:
                 if not self._active_transition or self._active_transition["action_id"] != transition["action_id"]:
                     return
             value, report = self._reported_motion_value(transition["field"])
-            if report != transition["baseline_report"] and value in transition["expected"]:
+            fresh = (report is not None and report >= transition["sent_at"]
+                     if transition["field"] == "Gait" else report != transition["baseline_report"])
+            if fresh and value in transition["expected"]:
                 self._finish_transition(transition["action_id"], "completed", {
                     "state": "completed", "action": transition["action"],
                     "observed": {transition["field"]: value},
@@ -1062,14 +1130,15 @@ class S10MotionPlugin:
             "message": f"timed out waiting for S10 {transition['field']} to reach {sorted(transition['expected'])}",
         })
 
-    def _start_transition(self, action, message_type, command, items, field, expected, timeout=15):
+    def _start_transition(self, action, send, field, expected, timeout=15):
         self._stop_stream()
         action_id = f"s10_{action}_{uuid4().hex}"
         _value, baseline_report = self._reported_motion_value(field)
-        sent = self.native.send(message_type, command, items)
+        sent_at = time.monotonic()
+        sent = send()
         transition = {"action_id": action_id, "action": action, "field": field,
                       "expected": set(expected), "timeout": timeout,
-                      "baseline_report": baseline_report}
+                      "baseline_report": baseline_report, "sent_at": sent_at}
         with self._transition_lock:
             self._active_transition = transition
         threading.Thread(target=self._wait_transition, args=(transition,), daemon=True,
@@ -1166,12 +1235,22 @@ class S10MotionPlugin:
                         exc = RuntimeError(f"{exc}; zero command failed: {stop_exc}")
                     self._finish(command, "error", {"state": "error", "message": str(exc)})
     def dispatch(self, action, args):
+        # Keep servo resume/start outside the pause-to-ownership transition.
+        if self._servo is not None and action not in {"start", "info"}:
+            with self._servo.chassis_lifecycle:
+                return self._dispatch(action, args)
+        return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
         if action in {"damp", "gait", "mode"}:
             error = _confirmation_error(action, args)
             if error:
                 return error
         if self._servo is not None and action not in {"start", "info"}:
-            self._servo.pause_for_explicit_command(action)
+            error = self._servo.pause_for_explicit_command(action)
+            if error and action not in {"stop", "stop_move"}:
+                if action not in {"move", "manual_control", "axis"} or float(args.get("duration", 1)) != 0:
+                    return error
         if action == "start":
             error = _plaintext_start_error(self.native)
             if error:
@@ -1193,15 +1272,14 @@ class S10MotionPlugin:
         if action in LOCO_STATES:
             field, expected = transition_actions.get(action, (None, None))
             if field:
-                return self._start_transition(action, 0x00100001, 0x00200002,
-                                              {"MotionParam": LOCO_STATES[action]}, field, expected)
+                return self._start_transition(action, lambda: self.native.send(
+                    0x00100001, 0x00200002, {"MotionParam": LOCO_STATES[action]}), field, expected)
         if action == "gait":
-            return self._start_transition(action, 0x00100001, 0x00300002,
-                                          {"GaitParam": GAITS[args["gait"]]}, "Gait",
-                                          {GAITS[args["gait"]]})
+            value = GAITS[args["gait"]]
+            return self._start_transition(action, lambda: self.settings.send("Gait", value), "Gait", {value})
         if action == "mode":
             self._stop_stream()
-            return self.native.send(0x00100002, 0x00500002, {"Mode": MODES[args["mode"]]})
+            return self.settings.send("ControlUsageMode", MODES[args["mode"]])
         if action in ("manual_control", "axis", "move"):
             axes = ("x", "y", "z", "roll", "pitch", "yaw")
             wire_names = {"x": "X", "y": "Y", "z": "Z", "roll": "Roll", "pitch": "Pitch", "yaw": "Yaw"}
@@ -1224,8 +1302,8 @@ class S10MotionPlugin:
                 return {"state": "stopped", "sent_zero_to": ["axis", "velocity"]}
             self._stop_stream()
             if action == "move":
-                self.native.send(0x00100002, 0x00500002, {"Mode": MODES["navigation"]})
-                self.native.send(0x00100001, 0x00300002, {"GaitParam": GAITS["navigation_flat"]})
+                for field, value in NAVIGATION.items():
+                    self.settings.send(field, value)
             action_name = "manual_control" if is_manual else action
             action_id = f"s10_{action_name}_{uuid4().hex}"
             sent = self.native.send(message_type, command, items)
@@ -1256,13 +1334,14 @@ class S10NavigationPlugin:
         self._servo = None
         self._goal_lock = threading.Lock()
         self._active_goal = None
+        self._localizing = 0
 
     def attach_servo(self, plugin):
         self._servo = plugin
 
     def is_moving(self):
         with self._goal_lock:
-            return self._active_goal is not None
+            return self._active_goal is not None or self._localizing > 0
 
     def get_tool(self):
         result = tool("navigation", "actuator", "山猫 S10 Pro 地图导航：使用设备当前已加载的地图和定位，不提供建图；目标导航和定位初始化需要显式 confirm=true。角度输入/输出均为度。", action_schema(self.ACTIONS, {
@@ -1394,6 +1473,13 @@ class S10NavigationPlugin:
             self._cancel_goal()
 
     def dispatch(self, action, args):
+        # Keep servo resume/start outside the pause-to-ownership transition.
+        if self._servo is not None and action in {"goal", "route"}:
+            with self._servo.chassis_lifecycle:
+                return self._dispatch(action, args)
+        return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
         if action in self.CONFIRM_ACTIONS:
             error = _confirmation_error(action, args)
             if error:
@@ -1422,9 +1508,21 @@ class S10NavigationPlugin:
             return response
         if action == "perception_status": return self.native.request(0x00100003, 0x00110001)
         if action == "localize":
-            if self._servo is not None:
-                self._servo.pause_for_explicit_command(action)
-            return self.native.request(0x00100003, 0x00200002, {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "Yaw": math.radians(float(args["yaw_degrees"]))})
+            items = {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0),
+                     "Yaw": math.radians(float(args["yaw_degrees"]))}
+            if self._servo is None:
+                return self.native.request(0x00100003, 0x00200002, items)
+            with self._servo.chassis_lifecycle:
+                error = self._servo.pause_for_explicit_command(action)
+                if error:
+                    return error
+                with self._goal_lock:
+                    self._localizing += 1
+            try:
+                return self.native.request(0x00100003, 0x00200002, items)
+            finally:
+                with self._goal_lock:
+                    self._localizing -= 1
         if action in {"goal", "route"}:
             points = [args] if action == "goal" else args.get("waypoints")
             if not isinstance(points, list) or not points or len(points) > 64:
@@ -1447,7 +1545,9 @@ class S10NavigationPlugin:
             timeout = float(self.native.config.get("navigation_task_timeout", 180))
             action_id = f"s10_navigation_{uuid4().hex}"
             if self._servo is not None:
-                self._servo.pause_for_explicit_command(action)
+                error = self._servo.pause_for_explicit_command(action)
+                if error:
+                    return error
             with self._goal_lock:
                 if self._active_goal is not None:
                     return {"ok": False, "code": "ACTION_IN_PROGRESS", "action_id": self._active_goal,
@@ -1569,10 +1669,13 @@ class S10ChargePlugin:
 
 
 def build_plugins(config, namespace=None, ros2=None):
+    if ros2 is not None:
+        from deep_robotics.s10_pro.ros_runtime import install_robot_executor_guard
+        install_robot_executor_guard(ros2)
     native = BasicServerClient(config)
     nodes = S10Nodes(config, namespace or "", ros2) if ros2 is not None else None
     motion = S10MotionPlugin(native, nodes)
-    servo = S10LocoServoPlugin(native, ros2, motion)
+    servo = S10LocoServoPlugin(native, ros2, motion, config=config.get("loco_servo", {}))
     motion.attach_servo(servo)
     navigation = (S10NavigationPlugin(native)
                   if str(config.get("model_variant", "standard")).lower() == "pro" else None)
@@ -1587,5 +1690,6 @@ def build_plugins(config, namespace=None, ros2=None):
     if str(config.get("model_variant", "standard")).lower() == "pro":
         from audio import S10MicPlugin, S10SpeakerPlugin
         plugins.extend([S10ControlledSpatialPlugin(config, navigation),
-                        S10MicPlugin(config, namespace or "", nodes), S10SpeakerPlugin(config)])
+                        S10MicPlugin(config, namespace or "", nodes), S10SpeakerPlugin(config),
+                        FrontDepthPlugin(config, namespace or "", nodes)])
     return plugins
