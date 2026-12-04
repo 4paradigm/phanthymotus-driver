@@ -142,7 +142,11 @@ class NativeBackend:
             if method == 'camera.start':
                 return self.factory.start(camera, params.get('stream_type', 'color'))
             if method == 'camera.capture_frame':
-                return self.factory.read(camera, stream)
+                frame = self.factory.read(camera, stream)
+                stamp = frame.get('timing',{}).get('source_stamp_ns')
+                if stamp is not None and stamp == params.get('after_stamp_ns'):
+                    return {'frame_unchanged':True}
+                return frame
             if method == 'camera.stop_streams':
                 for stream in params.get('streams') or []:
                     self.factory.stop(camera, stream)

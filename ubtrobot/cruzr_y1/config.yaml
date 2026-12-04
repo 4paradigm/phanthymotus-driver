@@ -53,10 +53,10 @@ plugins:
     hz: 10
   camera_left:
     enabled: true
-    hz: 4
+    hz: 6
   camera_right:
     enabled: true
-    hz: 4
+    hz: 6
   base_drive:
     enabled: true
     max_linear_speed_mps: 0.8

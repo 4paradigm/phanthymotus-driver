@@ -35,7 +35,7 @@ class NativeFactoryTests(unittest.TestCase):
         frame = image_frame(message, 'color')
         self.assertEqual('optical', frame['frame_id'])
         self.assertEqual('yuv422_yuy2', frame['encoding'])
-        self.assertEqual(4, len(base64.b64decode(frame['data_b64'])))
+        self.assertEqual(4, len(frame['data_bytes']))
         self.assertEqual(12_000_000_003, frame['timing']['stamp_ns'])
         message['data'] = ''
         with self.assertRaises(ValueError):

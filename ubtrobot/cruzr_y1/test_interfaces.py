@@ -117,7 +117,7 @@ class PublicInterfaces(unittest.TestCase):
         with patch('factory_ros.Subscription.start',lambda self:self):
             factory=FactorySensors()
             factory.start('camera-head-rgbd','color');factory.start()
-        self.assertEqual(250,factory.readers[('camera-head-rgbd','color')].throttle_ms)
+        self.assertEqual(167,factory.readers[('camera-head-rgbd','color')].throttle_ms)
         self.assertEqual(100,factory.readers[('joints','')].throttle_ms)
         reader=factory.readers[('camera-head-rgbd','color')]
         reader.latest={'timing':{'source_stamp_ns':1}};reader.received=time.monotonic()

@@ -36,7 +36,7 @@ def image_frame(message, stream_id):
             'encoding': text_field(message['encoding']), 'frame_id': header['frame_id'],
             'header': header, 'timing': source_timing({'header': header}),
             'is_big_endian': bool(message.get('is_bigendian')),
-            'data_b64': base64.b64encode(raw[:step*height]).decode('ascii'),
+            'data_bytes': raw[:step*height],
             'timestamp': (header.get('stamp') or {}), 'source': 'factory_rosbridge'}
 
 
@@ -109,6 +109,7 @@ class Subscription:
                 raise RuntimeError('factory_source_stale')
             return {**self.latest, 'camera_info_raw': self.info,
                     'transport':{'source':'factory_rosbridge','subscription_throttle_ms':self.throttle_ms,
+                                 'wire_encoding':'binary' if 'data_bytes' in self.latest else 'json',
                                  'receive_age_s':time.monotonic()-self.received,
                                  'raw_queue_length':1}}
 
@@ -154,7 +155,7 @@ class FactorySensors:
                     base = f'/sensor/camera/{name}/{stream}'
                     reader = Subscription(self.url, [(base+'/raw', 'shm_msgs/Image512k'),
                                                        (base+'/info', 'sensor_msgs/CameraInfo')],
-                                          lambda msg: image_frame(msg, stream), throttle_ms=250)
+                                          lambda msg: image_frame(msg, stream), throttle_ms=167)
                 else:
                     reader = Subscription(self.url, [('/mc/joint_states', 'sensor_msgs/JointState')], joint_sample)
                 self.readers[key] = reader.start()

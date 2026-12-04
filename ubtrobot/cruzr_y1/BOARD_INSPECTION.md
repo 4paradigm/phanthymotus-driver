@@ -284,3 +284,13 @@ ToF只支持depth。为兼容画布全局rgb默认值，单通道ToF归一化为
 通用camera仅头部/双腕RGB-D；camera_left增加左ToF、camera_right增加右ToF。左右卡不暴露channel，按设备固定输出前后双目rgb或ToF depth；切换设备不继承旧通道。ToF不传VIEWPOINT_LEFT/RIGHT，避免将双目过滤条件套到单通道设备；info声明真实深度topic。旧camera ToF节点需要删除并在左右卡重建，未修改框架或画布。
 
 Jetson现场两侧ToF经对应新卡start均running，输出image/depth-zlib，约6秒各24帧、16UC1，无错误，随后均stop idle。157项离线测试、DDS检查及diff检查通过，无新增依赖/画质变化。已热更新容器，未构建镜像。
+
+## 2026-12-04 继续降低延迟与修正RGB-D/ToF显示几何
+
+本地RGB-D路径原先rosbridge base64解码后又base64编码、HTTP JSON、客户端解码，现只在板端rosbridge边界解码一次，后续保留bytes走既有二进制RPC。请求携带after_stamp_ns，无新源帧返回小型frame_unchanged响应，避免重复大图传输。双目JPEG质量仍85、源1280×720；不增加压缩层或依赖。125ms（8Hz）源订阅对照40秒重新出现RGB约1–3秒积压，弃用。167ms（约6Hz）+侧卡轮询6Hz，12路120秒稳定：RGB-D约501–565帧、双目419–427帧，结尾source→receipt差值RGB-D约-0.061～0.112s、双目0.044～0.053s；这些跨板差值仅供同条件比较，不代表标定端到端延迟。所有探针最后stop idle。未修改原厂配置/服务。
+
+只读检查运控板原厂/opt/walker/config_ob_avatar_head_front及config_ob_avatar配置：三组depth_registration=true，启动日志HardwareD2CProcessor=1；实际三组RGB/depth都640×360，CameraInfo K/D/frame一致，深度已进入彩色坐标系，不应再次软件配准。此前RGB 640×360直接预览，depth却补为640×480造成显示比例错位。现在RGB也上下补60行，像素不缩小/裁剪；K.cy都加60，源几何仍保留。独立最新帧不是同步帧：只读采样8次每对源时间差，头部48ms，左腕中位275.5/最大409.3ms，右腕中位141.7/最大474.7ms。未引入等待旧帧的同步队列，保留源时间和计算unavailable声明，不能宣称动态RGB-D已严格配对或精度完成标定。
+
+ToF原生240×90（8:3）此前居中原样补到640×480，因此内容只占240×90。改为最近邻保持视场比例放大到640×240，再上下补120行，所有深度数值保持原值、无插值虚构距离。geometry_transform和K同步缩放/平移，不把显示放大标成传感器分辨率提升。
+
+159项离线测试通过，覆盖缓存条件读取、RGB/深度画布、ToF数值不变/边界/内参变换、二进制RPC；DDS检查、compileall、diff检查通过。Jetson已热更新源码，备份~/cruzr-y1-backups/20261204-camera-preview/，未构建新镜像、未改框架或前端，无运动/音频测试。

@@ -347,7 +347,11 @@ class CameraPlugin:
                 if not self._camera_started:
                     self._start_camera()
                 frame = self._worker.call("camera.capture_frame", camera_id=self._camera_id,
-                                          stream_id=self._stream_id, timeout_ms=1000)
+                                          stream_id=self._stream_id, timeout_ms=1000,
+                                          after_stamp_ns=source_key[1] if source_key else None)
+                if frame.get('frame_unchanged'):
+                    self._stop_event.wait(max(0.0, interval - (time.monotonic() - started)))
+                    continue
                 key = (frame.get('stream_id'),frame.get('source_stamp_ns',frame.get('timestamp')))
                 with self._frame_condition:
                     if not self._stop_event.is_set() and (key[1] is None or key != source_key):
@@ -382,7 +386,15 @@ class CameraPlugin:
             raw = frame["data_bytes"] if "data_bytes" in frame else base64.b64decode(frame["data_b64"], validate=True)
             if width <= 0 or height <= 0 or step <= 0 or not raw:
                 raise ValueError("camera_frame_geometry_invalid")
-            jpeg = self._jpeg(raw, width, height, step, encoding)
+            # Fixed depth preview protocol is 640x480; use the same canvas for
+            # factory RGB without cropping or scaling its 640x360 pixels.
+            canvas = (640,480) if frame.get('source') == 'factory_rosbridge' else None
+            jpeg = self._jpeg(raw, width, height, step, encoding, canvas=canvas)
+            transform = None
+            if canvas and width <= 640 and height <= 480:
+                transform = {'source_width':width,'source_height':height,
+                             'output_width':640,'output_height':480,'scale_x':1.,'scale_y':1.,
+                             'offset_x':(640-width)//2,'offset_y':(480-height)//2}
             msg = CompressedImage()
             msg.header = Header()
             now = time.time()
@@ -397,7 +409,8 @@ class CameraPlugin:
                               ("stream_id", "frame_id", "timestamp", "width", "height",
                                "encoding", "step")}
             self._metadata.update(timing=timing, computation=computation,
-                                  camera_info_raw=frame.get('camera_info_raw'),transport=frame.get('transport'))
+                                  camera_info_raw=frame.get('camera_info_raw'),transport=frame.get('transport'),
+                                  geometry_transform=transform)
             self._last_capture_key = key
             self._frames += 1
             self._frame_received_at = time.monotonic()
@@ -406,7 +419,7 @@ class CameraPlugin:
             self._last_error = str(exc)[:256]
 
     @staticmethod
-    def _jpeg(raw: bytes, width: int, height: int, step: int, encoding: str) -> bytes:
+    def _jpeg(raw: bytes, width: int, height: int, step: int, encoding: str, canvas=None) -> bytes:
         from PIL import Image
 
         encoding = encoding.lower()
@@ -435,6 +448,10 @@ class CameraPlugin:
             else:
                 raise ValueError(f"camera_color_encoding_unsupported:{encoding}")
             image = Image.frombytes(mode, (width, height), raw, "raw", raw_mode, step, 1)
+        if canvas and image.width <= canvas[0] and image.height <= canvas[1]:
+            padded = Image.new(image.mode,canvas,0)
+            padded.paste(image,((canvas[0]-image.width)//2,(canvas[1]-image.height)//2))
+            image = padded
         output = BytesIO()
         image.save(output, format="JPEG", quality=85, optimize=False)
         jpeg = output.getvalue()
@@ -548,15 +565,17 @@ class DepthCameraPlugin(CameraPlugin):
             if (width, height) != (640, 480):
                 from PIL import Image
                 image = Image.frombytes('I;16', (width, height), pixels)
-                if width <= 640 and height <= 480:
-                    padded = Image.new('I;16', (640, 480), 0)
-                    left, top = (640-width)//2, (480-height)//2
-                    padded.paste(image, (left, top))
-                    image = padded
-                    transform.update(scale_x=1., scale_y=1., offset_x=left, offset_y=top)
-                else:
-                    image = image.resize((640, 480), Image.Resampling.NEAREST)
-                    transform.update(scale_x=640/width, scale_y=480/height, offset_x=0, offset_y=0)
+                # Fit the whole field of view, preserving aspect ratio and
+                # depth values. Nearest-neighbour enlargement adds no detail.
+                scale = min(640/width,480/height)
+                out_width,out_height = round(width*scale),round(height*scale)
+                image = image.resize((out_width,out_height),Image.Resampling.NEAREST)
+                padded = Image.new('I;16',(640,480),0)
+                left,top = (640-out_width)//2,(480-out_height)//2
+                padded.paste(image,(left,top))
+                image = padded
+                transform.update(scale_x=out_width/width,scale_y=out_height/height,
+                                 offset_x=left,offset_y=top)
                 pixels = image.tobytes()
             msg.format = "16UC1; compressedDepth zlib"
             msg.data = zlib.compress(pixels, level=1)

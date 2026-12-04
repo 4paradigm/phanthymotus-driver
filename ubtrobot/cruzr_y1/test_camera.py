@@ -6,6 +6,52 @@ from canvas_lifecycle import CanvasCard
 
 
 class CameraTests(unittest.TestCase):
+    def test_rgb_and_depth_share_canvas_and_tof_fills_width_without_value_changes(self):
+        import sys,zlib
+        from io import BytesIO
+        from types import SimpleNamespace as Obj
+        from PIL import Image
+        from device import CameraPlugin,DepthCameraPlugin
+        class Header:
+            def __init__(self):self.stamp=Obj(sec=0,nanosec=0)
+        class Message:pass
+        for width,height in ((640,360),(240,90)):
+            frame={'width':width,'height':height,'step':width*2,'encoding':'16UC1',
+                   'data_bytes':b'\xe8\x03'*(width*height),'source_stamp_ns':123,
+                   'camera_info_raw':{'width':width,'height':height,'k':[100,0,100,0,100,40,0,0,1]}}
+            card=DepthCameraPlugin({},'test',Mock(),None);card._publisher=Mock()
+            with patch.dict(sys.modules,{'std_msgs.msg':Obj(Header=Header),'sensor_msgs.msg':Obj(CompressedImage=Message)}):
+                card._publish_frame(frame)
+            self.assertEqual('',card._last_error)
+            pixels=zlib.decompress(card._publisher.publish.call_args.args[0].data)
+            image=Image.frombytes('I;16',(640,480),pixels)
+            transform=card._metadata['geometry_transform']
+            top=60 if width==640 else 120
+            self.assertEqual(top,transform['offset_y'])
+            self.assertEqual(0,transform['offset_x'])
+            self.assertEqual(1000,image.getpixel((0,top)))
+            self.assertEqual(1000,image.getpixel((639,479-top)))
+            self.assertEqual(0,image.getpixel((0,top-1)))
+            self.assertEqual({0,1000},set(image.getdata()))
+            self.assertEqual(640/width,transform['scale_x'])
+            intrinsics=card._camera_info()[0]['K']
+            self.assertAlmostEqual(100*640/width,intrinsics[0])
+            self.assertAlmostEqual(40*640/width+top,intrinsics[5])
+        jpeg=CameraPlugin._jpeg(bytes([100,130,180])*(640*360),640,360,1920,'rgb8',canvas=(640,480))
+        rgb=Image.open(BytesIO(jpeg)).convert('RGB')
+        self.assertEqual((640,480),rgb.size)
+        self.assertEqual((0,0,0),rgb.getpixel((100,20)))
+        self.assertGreater(rgb.getpixel((100,100))[0],90)
+
+    def test_cached_factory_frames_do_not_reserialize_pixels(self):
+        from native_backend import NativeBackend
+        factory=Mock();factory.read.return_value={'data_bytes':b'pixels','timing':{'source_stamp_ns':123}}
+        backend=NativeBackend(Mock(),Mock(),factory)
+        args={'camera_id':'camera-head-rgbd','stream_id':'color','after_stamp_ns':123}
+        self.assertEqual({'frame_unchanged':True},backend.call('camera.capture_frame',args))
+        args['after_stamp_ns']=122
+        self.assertEqual(b'pixels',backend.call('camera.capture_frame',args)['data_bytes'])
+
     def test_side_cards_select_tof_depth_without_stereo_viewpoint(self):
         for side in ('left','right'):
             worker,ros=Mock(),Mock()
