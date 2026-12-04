@@ -424,10 +424,11 @@ class _StateNode:
 
     def _battery_power(self, bms, now, energy_wh):
         pack, cells, current = bms.bmsvoltage or (), bms.cell_vol or (), _finite(bms.current)
-        readings = (*pack[:2], sum(cells[:12]))
+        cell_sum_mv = sum(cells[:12])
         valid = (current is not None and len(pack) == 3 and pack[2] == 0 and len(cells) == 40
                  and all(1500 <= cell <= 4500 for cell in cells[:12]) and not any(cells[12:])
-                 and all(mv > 0 for mv in readings) and max(readings) - min(readings) <= 500)
+                 and abs(pack[0] - pack[1]) <= 500
+                 and max(abs(pack[0] - cell_sum_mv), abs(pack[1] - cell_sum_mv)) <= 500)
         voltage = pack[0] / 1000 if valid else None
         power = voltage * max(0.0, -current) / 1000 if valid else None
         samples, cutoff = self._battery_samples, now - _BATTERY_WINDOW_S
