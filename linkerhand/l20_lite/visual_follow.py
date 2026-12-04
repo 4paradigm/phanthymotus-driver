@@ -158,24 +158,25 @@ _LM_PALM = (0, 5, 9, 13, 17)        # wrist + four MCPs
 
 
 def adaptive_weight(value: float, lo: float | None, hi: float | None,
-                    min_span: float = 0.02):
+                    min_span: float = 0.15):
     """Map an observed weight onto 0..1 using the running min/max range.
 
-    The real camera's geometry ratios do not match the mock, so a fixed
-    gain/bias either stalls the thumb or over-drives it. Instead we learn the
-    range this operator actually produces: the lowest observed weight becomes
-    0 (open) and the highest becomes 1 (full opposition). This removes all
-    guesswork and always uses the motor's full travel.
+    The range must span a physically meaningful thumb excursion before it is
+    trusted: two nearly identical frames (e.g. 0.50 then 0.52) used to create
+    a 0.02 span and map a normal jitter to full 1.0, slamming the thumb to its
+    target. min_span=0.15 is far above frame jitter but well below a real
+    open->opposition change. Until the range is wide enough, return None so
+    the caller holds the thumb instead of driving on noise.
 
-    Returns (normalized_weight, new_lo, new_hi).
+    Returns (normalized_weight_or_None, new_lo, new_hi).
     """
     w = max(0.0, min(1.0, float(value)))
     lo = w if lo is None else min(float(lo), w)
     hi = w if hi is None else max(float(hi), w)
     span = hi - lo
     if span < min_span:
-        # No meaningful range observed yet: stay open, do not drive on noise.
-        return 0.0, lo, hi
+        # Not enough observed excursion: do not drive, keep learning bounds.
+        return None, lo, hi
     return (w - lo) / span, lo, hi
 
 
@@ -1023,10 +1024,16 @@ class VisualFollowPlugin:
                         stream.get("thumb_w_hi"))
                     stream["thumb_w_lo"] = lo
                     stream["thumb_w_hi"] = hi
+                    if w is None:
+                        # Range not learned yet: hold the thumb where it was
+                        # instead of driving to an endpoint on 2-frame jitter.
+                        w = stream.get("thumb_override")
                 else:
                     w = max(0.0, min(1.0,
                         w * self.thumb_gain + self.thumb_bias))
-                thumb_override = w
+                if w is not None:
+                    thumb_override = w
+                    stream["thumb_override"] = w
         try:
             target = target_from_flexions(
                 flexions, *self._calibration[side],

@@ -1183,3 +1183,50 @@ def test_second_start_is_idempotent_no_duplicate_node_or_torque_glitch():
     stream_before["last_command_monotonic"] = 0.0
     curl = dict(sample()["flexions"]); curl["index"] = 1.0
     assert plugin.accept(sample(flexions=curl)) is True
+
+
+def test_adaptive_thumb_range_ignores_two_frame_jitter():
+    """A 0.02 jitter must not map the thumb to full travel.
+
+    The old min_span=0.02 let the second distinct observation (e.g. 0.50 then
+    0.52) map to 1.0, slamming the thumb to its configured target from noise.
+    """
+    import visual_follow as vf
+    lo = hi = None
+    for w in (0.50, 0.52, 0.51, 0.515):
+        nw, lo, hi = vf.adaptive_weight(w, lo, hi)
+        assert nw is None, f"jitter {w} drove the thumb to {nw}"
+    # A real open->opposition excursion is trusted and spans 0..1.
+    nw, lo, hi = vf.adaptive_weight(0.30, lo, hi)
+    assert nw == 0.0
+    nw, lo, hi = vf.adaptive_weight(0.80, lo, hi)
+    assert nw == 1.0
+    nw, lo, hi = vf.adaptive_weight(0.55, lo, hi)
+    assert 0.0 < nw < 1.0
+
+
+def test_thumb_holds_last_value_while_range_not_learned():
+    """Until the observed range is wide enough, thumb keeps its last pose."""
+    import visual_follow as vf
+    plugin = make_plugin(sides={"right": "/dev/fake"})
+    client = start_with_fake_client(plugin)
+    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    stream = plugin._streams["card1"]
+    stream["thumb_override"] = 0.4
+    stream["thumb_w_lo"] = 0.50
+    stream["thumb_w_hi"] = 0.50
+
+    # Feed a payload whose landmark weight jitters by 0.02. The bridge in the
+    # autouse fixture supplies exact curls, so drive the landmark path directly
+    # by temporarily enabling a tiny jitter and checking the held value.
+    original = vf.thumb_opposition_from_landmarks
+    vf.thumb_opposition_from_landmarks = lambda lm: 0.52
+    try:
+        # _apply_flexions uses payload landmarks -> stream hand_landmarks;
+        # call the adaptive step through accept with a valid pose2d sample.
+        payload = sample()
+        payload["persons"][0]["keypoints"][42] = [1.0, 1.0, 0.9]
+        plugin.accept(payload, instance_id="card1")
+        assert stream["thumb_override"] == 0.4, "thumb moved on 2-frame jitter"
+    finally:
+        vf.thumb_opposition_from_landmarks = original
