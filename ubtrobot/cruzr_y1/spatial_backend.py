@@ -1,0 +1,157 @@
+"""Named adapters for the installed Y1 map/mapping/localization services."""
+import threading
+from uuid import uuid4
+import math
+
+PREFIX='rosanext.navigation.grpc.'
+
+
+class MapTags:
+    """Driver-owned points keyed by real map UUID; no vendor marker-type guesses."""
+    def __init__(self,path):
+        import json
+        from pathlib import Path
+        self.path=Path(path)
+        self.tags=json.loads(self.path.read_text()) if self.path.exists() else {}
+        if not isinstance(self.tags,dict):raise ValueError('invalid_spatial_tags_file')
+
+    def list(self,uuid):return list(self.tags.get(uuid,[]))
+
+    def save(self,uuid,tags):
+        import json
+        import os
+        import tempfile
+        self.path.parent.mkdir(parents=True,exist_ok=True)
+        updated={**self.tags,uuid:tags}
+        fd,name=tempfile.mkstemp(prefix='.y1-tags-',dir=self.path.parent)
+        try:
+            with os.fdopen(fd,'w') as f:
+                json.dump(updated,f,ensure_ascii=False,allow_nan=False);f.flush();os.fsync(f.fileno())
+            os.replace(name,self.path)
+        finally:
+            if os.path.exists(name):os.unlink(name)
+        self.tags=updated
+
+
+class SpatialBackend:
+    def __init__(self,rpc,skills,tags=None):
+        self.rpc,self.skills,self.lock=rpc,skills,threading.RLock()
+        self.tags=tags
+        self.mapping_owned=False
+        self.mapping_name=None
+
+    def invoke(self,service,method,args=None):
+        # Firmware uses fixed endpoints declared in /etc/robot/pnc/config.toml;
+        # Mapper, Localizer and MapRepository all share SLAM's port 3005.
+        return self.rpc.call('navigator' if service=='Navigator' else 'slam',PREFIX+service,method,args)
+
+    def maps(self):return self.invoke('MapRepository','FindAllMaps').get('value',[])
+
+    def find(self,params):
+        maps=self.maps()
+        uuid=params.get('map_uuid')
+        name=params.get('map_name')
+        if not uuid and not name:uuid=self.invoke('MapRepository','GetActiveMapUuid').get('value')
+        matches=[m for m in maps if m.get('uuid')==uuid] if uuid else [m for m in maps if m.get('name')==name]
+        if len(matches)!=1:raise ValueError('map_missing_or_ambiguous; select map_uuid or unique map_name')
+        return matches[0]
+
+    def idle(self):
+        self.skills.assert_factory_idle()
+        status=self.invoke('Navigator','GetStatus').get('value',{}).get('state')
+        if status not in ('NAVIGATION_STATE_STOPPED','NAVIGATION_STATE_COMPLETED','NAVIGATION_STATE_ABORTED','NAVIGATION_STATE_IDLE'):
+            raise RuntimeError('factory_navigator_busy_or_unknown')
+
+    def call(self,method,params):
+        with self.lock:
+            action=method.removeprefix('spatial.')
+            if action=='status':
+                loc=self.invoke('Localizer','GetStatus').get('value',{})
+                if loc.get('state')!='LOCALIZATION_STATE_TRACKING':
+                    loc.pop('pose',None)
+                    loc['pose_available']=False
+                return {'mapping':self.invoke('Mapper','GetStatus').get('value',{}),
+                        'localization':loc,
+                        'navigation':self.invoke('Navigator','GetStatus').get('value',{}),
+                        'active_map_uuid':self.invoke('MapRepository','GetActiveMapUuid').get('value'),
+                        'mapping_owned':self.mapping_owned}
+            if action=='list_maps':
+                return {'maps':[{k:m.get(k) for k in ('uuid','name','w','h','resolution','created_at','updated_at')} for m in self.maps()]}
+            if action=='resolve_map':
+                m=self.find(params);return {'map_uuid':m['uuid'],'map_name':m.get('name')}
+            if action in ('start_mapping','stop_mapping','load_map','delete_map','tag_place','untag_place'):
+                if params.get('confirm') is not True:raise ValueError('confirm=true required for map mutation')
+            if action=='start_mapping':
+                self.idle()
+                if self.mapping_owned:raise RuntimeError('mapping_already_owned')
+                state=self.invoke('Mapper','GetStatus').get('value',{}).get('state')
+                if state!='MAPPING_STATE_IDLE':raise RuntimeError('factory_mapper_busy_or_unknown')
+                name=params.get('map_name')
+                if not isinstance(name,str) or not name.strip() or len(name)>128:raise ValueError('map_name_required')
+                # Mark before RPC: a timeout may already have changed the robot.
+                self.mapping_owned=True;self.mapping_name=name
+                self.invoke('Mapper','StartMapping',{'options':{}})
+                return {'state':'mapping','mapping_owned':True}
+            if action=='stop_mapping':
+                if not self.mapping_owned:raise RuntimeError('cannot_complete_another_clients_mapping')
+                self.invoke('Mapper','CompleteMapping')
+                status=self.invoke('Mapper','GetStatus').get('value',{})
+                if status.get('state') not in ('MAPPING_STATE_IDLE','MAPPING_STATE_COMPLETED'):
+                    return {'state':'saving','terminal_confirmed':False,'status':status}
+                uuid=status.get('map_uuid')
+                if not uuid:raise RuntimeError('mapping_saved_map_uuid_missing; outcome_unknown')
+                saved=self.find({'map_uuid':uuid})
+                saved['name']=self.mapping_name
+                self.invoke('MapRepository','SaveMap',{'robot_map':saved})
+                self.mapping_owned=False;self.mapping_name=None
+                return {'state':'ready','terminal_confirmed':True,'map_uuid':uuid,'map_name':saved['name']}
+            if action=='load_map':
+                self.idle()
+                if self.mapping_owned:raise RuntimeError('complete_mapping_before_load')
+                m=self.find(params)
+                self.invoke('MapRepository','SaveDefaultMapUuid',{'uuid':m['uuid']})
+                # Changing default is a load request, not proof of active localization.
+                active=self.invoke('MapRepository','GetActiveMapUuid').get('value')
+                return {'state':'ready' if active==m['uuid'] else 'loading','map_uuid':m['uuid'],
+                        'active_map_uuid':active,'terminal_confirmed':active==m['uuid']}
+            if action=='get_pose':
+                loc=self.invoke('Localizer','GetStatus').get('value',{})
+                # MAP_LOADING may contain uninitialized numeric pose fields on this firmware.
+                if loc.get('state')!='LOCALIZATION_STATE_TRACKING':
+                    return {'available':False,'localization_state':loc.get('state')}
+                pose=loc.get('pose',{});point=pose.get('position',{})
+                values=[point.get('x'),point.get('y'),pose.get('rotation')]
+                if not loc.get('map_uuid') or any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or abs(v)>1e6 for v in values):
+                    return {'available':False,'reason':'invalid_localization_pose_or_map'}
+                return {'available':True,**loc}
+            m=self.find(params)
+            if action=='delete_map':
+                self.idle()
+                active=self.invoke('MapRepository','GetActiveMapUuid').get('value')
+                if self.mapping_owned or m['uuid']==active:raise RuntimeError('cannot_delete_active_or_mapping_map')
+                self.invoke('MapRepository','DeleteMapByUuids',{'uuids':[m['uuid']]})
+                return {'deleted':m['uuid']}
+            if action=='list_tags':return {'map_uuid':m['uuid'],'tags':self.tags.list(m['uuid']),'storage':'jetson_driver'}
+            if action=='resolve_tag':
+                tags=[t for t in self.tags.list(m['uuid']) if t.get('name')==params.get('tag_name')]
+                if len(tags)!=1:raise ValueError('tag_missing_or_ambiguous')
+                t=tags[0];return {'map_uuid':m['uuid'],'x':t['position']['x'],'y':t['position']['y'],'yaw':t.get('rotation',0)}
+            if action in ('tag_place','untag_place'):
+                name=params.get('name')
+                if not isinstance(name,str) or not name.strip() or len(name)>128:raise ValueError('tag_name_required')
+                tags=self.tags.list(m['uuid'])
+                if action=='tag_place':
+                    if any(t.get('name')==name for t in tags):raise ValueError('tag_exists; remove explicitly first')
+                    pose=params.get('pose')
+                    if pose is None:
+                        current=self.call('spatial.get_pose',{})
+                        if not current.get('available') or current.get('map_uuid')!=m['uuid']:raise RuntimeError('fresh_localized_pose_for_selected_map_required')
+                        pose=current['pose']
+                    tags.append({'id':uuid4().hex,'name':name,'description':params.get('description',''),
+                                 'position':pose['position'],'rotation':pose['rotation']})
+                else:
+                    if sum(t.get('name')==name for t in tags)!=1:raise ValueError('tag_missing_or_ambiguous')
+                    tags=[t for t in tags if t.get('name')!=name]
+                self.tags.save(m['uuid'],tags)
+                return {'map_uuid':m['uuid'],'tags':tags}
+            raise ValueError('unsupported_spatial_action')
