@@ -255,7 +255,7 @@ class LocoTest(unittest.TestCase):
     def test_fast_failure_waits_for_acceptance_response(self):
         import urllib.request
         from concurrent.futures import ThreadPoolExecutor
-        from common.vendor_runtime import make_handler
+        from acp import make_handler
 
         writing, release = threading.Event(), threading.Event()
         self.refuse = True
@@ -319,12 +319,17 @@ class LocoTest(unittest.TestCase):
             self.assertLessEqual(math.hypot(result["odom_forward_m"] - x, result["odom_left_m"] - y), .035)
             self.assertLessEqual(abs(result["odom_turn_deg"]), 3)
             self.assertEqual(result["tool"], "loco_relative_move")
+            self.assertGreater(int(result["settled_odom_ns"]), int(result["brake_odom_ns"]))
+            along = (x * result["coast_forward_m"] + y * result["coast_left_m"]) / math.hypot(x, y)
+            self.assertAlmostEqual(result["coast_along_m"], along)
 
         reply = self.call("move", vx=.25, duration=.4)
         self.assertIn("error", self.call("move_distance", x_m=.2))
         self.bundle.dispatch("loco_relative_move", {"action": "stop"})
         result = self.expect_status(reply, "completed")
         self.assertAlmostEqual(result["commanded_x_m"], .1)
+        self.assertAlmostEqual(result["coast_along_m"], result["odom_forward_m"] - result["brake_forward_m"])
+        self.assertGreater(int(result["settled_odom_ns"]), int(result["brake_odom_ns"]))
         self.assertAlmostEqual(result["error_x_m"], result["odom_forward_m"] - .1)
         self.assertIn("error", self.call("move_distance", y_m=.2))
 

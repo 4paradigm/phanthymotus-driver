@@ -17,23 +17,10 @@ import signal
 import socket
 import threading
 from collections.abc import Mapping
-from contextvars import ContextVar
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterable
-
-
-_after_response = ContextVar("after_mcp_response", default=None)
-
-
-def after_mcp_response(callback: Callable[[], None]) -> None:
-    """Run after the tools/call reply is written, or immediately for direct calls."""
-    callbacks = _after_response.get()
-    if callbacks is None:
-        callback()
-    else:
-        callbacks.append(callback)
 
 
 def load_config(driver_file: str) -> dict:
@@ -289,23 +276,11 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
                     ok({"tools": bundle.get_all_tools()})
                 elif method == "tools/call":
                     name = params.get("name", "")
-                    callbacks = []
-                    token = _after_response.set(callbacks)
-                    try:
-                        result = bundle.dispatch(name, params.get("arguments") or {})
-                    finally:
-                        _after_response.reset(token)
+                    result = bundle.dispatch(name, params.get("arguments") or {})
                     if result is None:
                         error(-32601, f"Unknown tool: {name}")
                     else:
-                        try:
-                            ok({"content": [{"type": "text", "text": json.dumps(jsonable(result), ensure_ascii=False)}]})
-                        finally:
-                            for callback in callbacks:
-                                try:
-                                    callback()
-                                except Exception as exc:
-                                    print(f"[mcp] {name} post-response callback failed: {exc}", flush=True)
+                        ok({"content": [{"type": "text", "text": json.dumps(jsonable(result), ensure_ascii=False)}]})
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:

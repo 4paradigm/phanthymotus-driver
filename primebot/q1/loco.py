@@ -9,7 +9,8 @@ import urllib.request
 from threading import Lock, Thread
 from uuid import uuid4
 
-from common.vendor_runtime import action_schema, after_mcp_response, tool
+from common.vendor_runtime import action_schema, tool
+from acp import after_mcp_response
 
 MIN_YAW_DEG_S = math.degrees(0.2)
 MAX_YAW_DEG_S = math.degrees(1.0)

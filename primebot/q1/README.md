@@ -62,8 +62,8 @@ and [interface reference](https://github.com/PrimebotTech/primebot-q1-sdk/blob/m
 ## Tests
 
 The tests run inside the driver image with local publishers on isolated DDS domains.
-They cover the battery card, both walking-state outputs, and recovery after the
-shared reader exits. From the repository root:
+They cover battery and walking-state publication, shared reader recovery, timed and
+relative motion, direction-specific braking, and MCP acceptance and completion. From the repository root:
 
 ```bash
 docker run --rm --network none \
@@ -82,7 +82,7 @@ The canvas exposes two locomotion actuators. Both use the Q1 base and return an 
 | `loco_relative_move` | `move_distance` | `x_m` forward, `y_m` left, relative to the starting pose. Negative values move backward or right. Both axes can be set for diagonal travel while holding the starting heading. Target length is 0.10–1.00 m. |
 | `loco_relative_move` | `rotate` | Signed in-place `angle_deg` (positive left, absolute range 5–180°). |
 
-Closed-loop translation reports per-axis error and Euclidean endpoint error (`position_error_m`). Rotation reports signed angular error and the optional torso IMU comparison. See the [motion limits and field procedure](移动控制验证事项.md).
+Closed-loop translation reports per-axis error and Euclidean endpoint error (`position_error_m`). Both translation cards also report the first braking zero and the distance traveled before standstill when fresh odometry is available. For pure forward and backward targets, the closed-loop card uses recent stopping distances from the same direction to decide when to brake. Rotation reports signed angular error and the optional torso IMU comparison. See the [motion limits and field procedure](移动控制验证事项.md).
 
 ### Check or stop a move from the canvas
 

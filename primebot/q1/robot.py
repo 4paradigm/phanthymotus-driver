@@ -18,7 +18,7 @@ def battery_state(msg):
     }
 
 
-def read_robot(domain, output, stopping, commands=None, loco_state_output=None):
+def read_robot(domain, output, stopping, loco_state_output=None, commands=None):
     from common import logsafe
     logsafe.install(check_fd=False)
 

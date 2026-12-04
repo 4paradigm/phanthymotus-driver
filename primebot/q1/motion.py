@@ -3,7 +3,7 @@ import math
 import time
 from threading import Event, Lock, Thread
 
-from relative_motion import RelativeMotion, displacement
+from relative_motion import RelativeMotion, brake_sample, displacement, settled_sample
 
 import rclpy
 from aimdk_msgs.msg import CommonState, McActionStatus, McFormState, McInputAction, McLocomotionVelocity
@@ -206,6 +206,8 @@ class MotionController:
             return
         self.cleanup_source = True
         self.input_source(McInputAction.INPUTACTION_ADD)
+        start_pose = None
+        brake = {}
         try:
             if self.cancel.is_set():
                 return
@@ -227,7 +229,12 @@ class MotionController:
                 self.cancel.wait(min(0.02, max(0, deadline - time.monotonic())))
         finally:
             try:
+                brake_pose = self.feedback.pose
+                brake_ns = time.time_ns()
                 self.publish(ZERO)
+                if (start_pose and brake_pose and args.get("vyaw") == 0 and brake_pose[1] > start_pose[1]
+                        and time.monotonic() - brake_pose[0] <= 0.5):
+                    brake = brake_sample(start_pose, brake_pose, brake_ns)
             finally:
                 self.input_source(McInputAction.INPUTACTION_DELETE)
                 self.cleanup_source = False
@@ -239,6 +246,9 @@ class MotionController:
                 end_pose = self.feedback.pose
                 if start_pose and end_pose and end_pose[1] > start_pose[1] and time.monotonic() - end_pose[0] <= 0.5:
                     x, y = displacement(start_pose, end_pose)
+                    if brake and end_pose[1] > brake_pose[1]:
+                        speed = math.hypot(args["vx"], args["vy"])
+                        result.update(settled_sample(brake, x, y, end_pose, args["vx"] / speed, args["vy"] / speed))
                     result.update(odom_forward_m=x, odom_left_m=y, error_x_m=x - expected_x, error_y_m=y - expected_y)
                 return result
 
