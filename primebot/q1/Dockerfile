@@ -56,6 +56,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN groupadd -g 1000 run && useradd -u 1000 -g 1000 -M -s /usr/sbin/nologin run
 WORKDIR /work
 COPY --from=builder /opt/iceoryx/lib /opt/iceoryx/lib
+# Keep only the shared libraries the reader resolves; drop tools, cmake and
+# RouDi/gateway variants that cannot be used inside a client container.
+RUN rm -rf /opt/iceoryx/lib/cmake && \
+    rm -f /opt/iceoryx/lib/libiceoryx_introspection* \
+          /opt/iceoryx/lib/libiceoryx_posh_config* \
+          /opt/iceoryx/lib/libiceoryx_posh_gateway* \
+          /opt/iceoryx/lib/libiceoryx_posh_roudi*
 COPY --from=builder /iox_reader /work/primebot/q1/iox_reader
 COPY --from=builder /q1_ws/install /q1_ws/install
 COPY deploy/service.yml /deploy/service.yml
