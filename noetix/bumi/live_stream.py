@@ -121,6 +121,7 @@ class LiveStreamPlugin:
                 "required": ["rtmp_url"],
             },
             "inputSchema": {
+                "x-resource": ["camera"],
                 "type": "object",
                 "properties": {
                     "action": {"type": "string",
