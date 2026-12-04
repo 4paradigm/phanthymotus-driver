@@ -199,6 +199,25 @@ def rig():
     return engine, bridge, tick
 
 
+def test_pick_multiaxis_waypoint_steps_in_sync(rig):
+    engine, bridge, tick = rig
+    start = engine.q[:]
+    limit = sim.VPD_MAX_SPEED / sim.HZ
+    deltas = [limit * scale for scale in (2.5, -.5, 1.5, -2., .25, -1., .75)]
+    goal = [q + d for q, d in zip(start, deltas)]
+    bridge.state.pick_job = dict(phase='pre_grasp', plan={'waypoints': {'pre_grasp': goal}},
+                                 cancel=False, closed=False, target=None, ticks=0, deadline=time.monotonic()+5)
+    previous = start
+    for i, ratio in enumerate((.4, .8, 1.), 1):
+        tick()
+        assert len(engine.commands) == i
+        point = engine.commands[-1][:7]
+        assert point == pytest.approx([q + ratio*d for q, d in zip(start, deltas)])
+        assert max(abs(a-b) for a, b in zip(point, previous)) <= limit + 1e-12
+        assert all((a == b) == (i == 3) for a, b in zip(point, goal))
+        previous = point
+
+
 @pytest.mark.parametrize('terminal', ['completed', 'cancelled', 'failed'])
 @pytest.mark.parametrize('action', ['grab_to', 'grab_by'])
 def test_pick_observe_grab_and_ownership(rig, monkeypatch, terminal, action):

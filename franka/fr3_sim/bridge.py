@@ -520,7 +520,9 @@ class SimBridge:
             target = job['target']
             if list(goal) != target or not job['ticks']:
                 limit = VPD_MAX_SPEED / HZ
-                target = [g if abs(g-t) <= limit else t + math.copysign(limit, g-t) for g, t in zip(goal, target)]
+                deltas = [g - t for g, t in zip(goal, target)]
+                span = max(abs(d) for d in deltas)
+                target = list(goal) if span <= limit else [t + d * (limit / span) for t, d in zip(target, deltas)]
                 if apply(target, float(job['closed'])):
                     job['target'], job['ticks'] = target, 1
                 return
