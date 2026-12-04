@@ -1,0 +1,12 @@
+CommonRequest header
+int32 record_area
+int32 RECORD_AREA_UPPER = 1
+int32 RECORD_AREA_LOWER = 2
+int32 RECORD_AREA_ALL = 3
+int32 operation_type
+int32 RECORD_OP_START = 1
+int32 RECORD_OP_STOP = 2
+int32 RECORD_OP_ABORT = 3
+TokenCommon token
+---
+CommonResponse header

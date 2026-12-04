@@ -20,6 +20,27 @@ Readings come from `/aima/hal/bms/state` (`aimdk_msgs/msg/Bms`). The `battery` o
 resume publishing. `battery.state` is `waiting` before the first sample, `live` while the
 sample is at most 5 s old and `stale` after that; `age_s` gives the sample age.
 
+## Action recording
+
+Add **Actuator → action_recording** to the canvas. With the robot standing steadily,
+choose **start_recording**, guide its upper body by hand, then choose
+**finish_and_save_recording**. The Q1 firmware saves the recording in the same library
+used by the manufacturer's app.
+
+Open **action_recording** settings in the Core sidebar and click **检测** to
+refresh **回放动作** from this robot. Select a recording, save the settings and
+choose **play_recording** on the canvas. Use
+**stop_playback** to request a stop. **list_recordings** also returns the library
+through MCP. A successful write means the manufacturer accepted the request.
+The card does not receive a completion event tied to that individual playback.
+After observing a natural end, **confirm_session_ended** clears the card's local
+session so you can choose another action. This command sends nothing to the robot.
+
+The driver calls `RecordMotion`, `GetCustomMotionList` and `PlayCustomMotion` on
+the vendor DDS domain. The list includes upper-body teaching resources from the
+device; recordings and credentials stay on the robot. A fresh library can be empty.
+Core starts the card without sending a record or play command.
+
 ## Deployment
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
@@ -32,6 +53,13 @@ The image builds the `aimdk_msgs` package of the official PrimeBot SDK v1.1.8.0 
 `618d995d4362f981ab5945624f8be9343c2cb68b`), downloaded from the
 [PrimeBot developer site](https://dev.primebot.com/download) and checked against its SHA-256.
 Build argument `Q1_SDK_URL` points to a mirror of the same ZIP.
+
+The image also builds the App task and catalog definitions under
+`recording_interfaces/` and the motion-state definitions under `motion_msgs/`.
+The App request layouts match the Q1 firmware's `interface` package, including
+the `TokenCommon` field. The driver uses the Q1 `mc` package layout for its
+read-only motion-state checks. Compatible firmware must expose these interfaces.
+The catalog is read through DDS and requires no host recordings directory mount.
 
 To check the raw BMS message on a host connected to the Q1 with the vendor workspace sourced:
 
