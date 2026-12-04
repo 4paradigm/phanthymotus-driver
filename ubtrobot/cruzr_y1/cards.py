@@ -96,12 +96,47 @@ class ModelPlugin:
             offset = [sum(row[i]*vector[i] for i in range(3))*position for row in rotation]
             origin.set('xyz', ' '.join(str(a+b) for a,b in zip(xyz,offset)))
             joint.set('type', 'fixed')
-        rendered = ET.tostring(root, encoding='unicode') if snapshots or reference else self.urdf
+        # URDF RPY means Rz(yaw) Ry(pitch) Rx(roll). The deployed skeleton
+        # viewer uses Three Euler XYZ (Rx Ry Rz), so a multi-axis origin rotates
+        # the arm chain incorrectly. Factor it into single-axis fixed joints:
+        # the resulting model is equivalent under both conventions, including
+        # ordinary URDF consumers. Never alter measured joint angles/axes.
+        used = {e.get('name') for tag in ('link','joint') for e in root.findall(tag)}
+        factored = []
+        for joint in list(root.findall('joint')):
+            origin = joint.find('origin')
+            if origin is None:continue
+            roll,pitch,yaw = [float(v) for v in origin.get('rpy','0 0 0').split()]
+            if sum(abs(v)>1e-12 for v in (roll,pitch,yaw)) < 2:continue
+            parent = joint.find('parent')
+            parent_name = parent.get('link')
+            xyz = origin.get('xyz','0 0 0')
+            for suffix,rotation in (('yaw',(0.,0.,yaw)),('pitch',(0.,pitch,0.))):
+                if not any(rotation):continue
+                helper = 'display_'+joint.get('name')+'_'+suffix
+                index = 0
+                while helper in used or helper+'_fixed' in used:
+                    index += 1
+                    helper = 'display_'+joint.get('name')+'_'+suffix+'_'+str(index)
+                used.update((helper,helper+'_fixed'))
+                ET.SubElement(root,'link',{'name':helper})
+                fixed = ET.SubElement(root,'joint',{'name':helper+'_fixed','type':'fixed'})
+                ET.SubElement(fixed,'parent',{'link':parent_name})
+                ET.SubElement(fixed,'child',{'link':helper})
+                ET.SubElement(fixed,'origin',{'xyz':xyz,'rpy':' '.join(map(str,rotation))})
+                parent_name,xyz = helper,'0 0 0'
+            parent.set('link',parent_name)
+            origin.set('xyz',xyz)
+            origin.set('rpy',f'{roll} 0 0')
+            factored.append(joint.get('name'))
+        rendered = ET.tostring(root, encoding='unicode') if snapshots or reference or factored else self.urdf
         return {'urdf':rendered, 'model_sha256':hashlib.sha256(rendered.encode()).hexdigest(),
                 'source_model_sha256':self.sha256, 'source':self.path,
                 'prismatic_display':'fixed_snapshot; reload model after lift movement',
                 'prismatic_positions_m':snapshots, 'prismatic_reference_only':reference,
-                'snapshot_timestamp_ms':self.render_stamp_ms, 'lift_joint_mapping':lift_identity()}
+                'snapshot_timestamp_ms':self.render_stamp_ms, 'lift_joint_mapping':lift_identity(),
+                'display_rotation':'equivalent_single_axis_fixed_chain',
+                'factored_origin_joints':factored}
 
 
 

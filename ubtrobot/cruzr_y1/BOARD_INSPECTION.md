@@ -370,3 +370,11 @@ speaker发现两个可复现缺陷：_chunk争用生命周期/远端info锁，�
 现场host服务01:54启动时adb connect报Network is unreachable，服务仍active但未建立ADB连接；02:43 speaker调用报adb_command_failed，adb devices为空。有线eno1已恢复192.168.1.77/24后，手动connect固定交互板.111:5555成功、get-state=device，路由可读取。新增speaker/mic新session前ensure_adb_connection：先get-state，失败仅connect固定已授权设备，再核对get-state；不重试已下发播放/录音命令、不kill-server、不改授权，仍不可用返回稳定android_adb_unavailable。startup连接失败不再需要重启服务才能恢复。
 
 177项全量回归通过，覆盖在线不重连、离线connect后验证、失败明确拒绝；DDS/diff检查通过。host worker已备份并更新重启，现场preflight成功，授权speaker.status无error、无活动session。本轮没有播放或录音/运动；用户需stop/start卡清除原失败状态重试。未构建镜像、未改前端/依赖。
+
+## 2026-12-05 joints双臂姿态错误：显示模型RPY顺序
+
+现场只读/mc/joint_states取得15项：双臂14关节+prismatic_joint，名称与模型一致，角度为rad；当前肩pitch左-1.32右1.32、roll均-.13。部署骨架renderer对origin使用Three Euler XYZ（Rx Ry Rz），标准URDF是Rz Ry Rx；源模型肩pitch/肩yaw/腕pitch及轮子等10个origin有多轴RPY，导致下游链旋转错误。按当前静止反馈算标准FK与原renderer解释，双腕位置误差各1.154m，此为数学解释差异，不是实测定位精度。
+
+仅model返回的显示URDF将多轴origin分解为yaw/pitch固定辅助关节+原关节roll，平移只施加一次，原运动关节名/axis及q保持。辅助名避碰，原始URDF文件、sha/控制限位不变；该链在标准URDF解释和现有viewer解释下均等价。保留之前prismatic固定快照适配（升降运动后仍需重载模型），不改框架/前端，不猜测关节零点偏移。
+
+新增独立4x4正向运动学回归：12组随机双臂角度+升降位置，对比所有原始link的标准FK与修复模型标准/renderer两种解释，位置/旋转各元素误差小于1e-10；另复现旧viewer当前姿态误差。179项全量测试、DDS/diff检查通过。Jetson已备份~/cruzr-y1-backups/20261205-joint-rotations/并更新cards.py，重启后实时MCP model确认10项分解及display_rotation声明。无运动/音频测试，尚未目视确认与硬件完全一致；需刷新页面并重新打开关节图加载新模型，未构建镜像。
