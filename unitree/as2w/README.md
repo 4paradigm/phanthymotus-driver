@@ -246,12 +246,13 @@ Hook registration and invocation reuse the platform mechanism. Automatic
 driver declarations alone do not create speech events. Both states can also
 be selected through `state` or previewed through `set_color`.
 
-`set_color.target=idle/hearing/thinking/speaking/error` saves that state's RGB,
+`set_color.target=idle/hearing/speaking/error` saves that state's RGB,
 selects it for preview regardless of current priority, and enables automatic
-feedback. A custom idle color stays lit, and a custom thinking color replaces
-the gradient with a fixed RGB. `auto` resumes the unexpired interaction state;
-`off` enters manual
-mode and keeps black alive unless an error preempts it. `stop` disables
+feedback. A custom idle color stays lit. Thinking always uses the default
+breathing gradient and is not a `set_color` target; trigger it through
+`on_thinking` or `state=thinking` in automatic mode. `auto` resumes the unexpired
+interaction state; `off` enters manual mode and keeps black alive unless an
+error preempts it. `stop` disables
 refreshing and all hooks, including errors, cannot restart it; `start`, `auto`,
 `set_color`, or `off` restores output. Color settings last until the driver
 restarts.

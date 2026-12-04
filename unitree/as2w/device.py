@@ -1770,6 +1770,7 @@ class LedPlugin:
         "speaking": (129, 216, 208),
         "error": (255, 0, 0),
     }
+    COLOR_TARGETS = ("default", "idle", "hearing", "speaking", "error")
     _PRIORITY = {"idle": 0, "hearing": 1, "thinking": 3, "speaking": 4, "error": 5}
     _TIMEOUT = {"idle": None, "hearing": 1.2, "thinking": 60.0,
                 "speaking": 120.0, "error": ERROR_HOLD_S}
@@ -1792,10 +1793,10 @@ class LedPlugin:
 
     def get_tool(self):
         return {"name": "led", "type": "actuator", "multiInstance": False,
-                "description": "AS2 RGB LED with G1 default state effects: idle releases control, thinking uses a breathing gradient, and hearing/speaking/error use fixed colors. Each state supports a custom fixed RGB. These states do not indicate robot task outcomes.",
+                "description": "AS2 RGB LED with G1 default state effects: idle releases control, thinking always uses a breathing gradient, and hearing/speaking/error use fixed colors. Idle, hearing, speaking and error support custom RGB. These states do not indicate robot task outcomes.",
                 "inputSchema": {"type": "object", "properties": {
                     "action": {"type": "string", "enum": ["set_color", "off", "auto", "state", "info"]},
-                    "target": {"type": "string", "enum": ["default", *self.STATE_COLORS], "default": "default", "description": "default sets manual RGB; other targets save the color and request an asynchronous state preview in automatic mode."},
+                    "target": {"type": "string", "enum": list(self.COLOR_TARGETS), "default": "default", "description": "default sets manual RGB; other targets save the color and request an asynchronous state preview in automatic mode."},
                     "state": {"type": "string", "enum": list(self.STATE_COLORS)},
                     "red": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Red channel 0-255; defaults to 0."},
                     "green": {"type": "integer", "minimum": 0, "maximum": 255, "default": 0, "description": "Green channel 0-255; defaults to 0."},
@@ -1852,9 +1853,8 @@ class LedPlugin:
 
     def _semantic_rgb(self):
         state = self._current_state()
-        color = self._state_colors[state]
-        if state != "thinking" or color is not None:
-            return color
+        if state != "thinking":
+            return self._state_colors[state]
         # Match G1's palette, interpolation and breathing period.
         palette = [(0, 200, 255), (80, 40, 255), (180, 0, 255), (255, 0, 180)]
         step = (time.monotonic() - self._state_ts) / self.THINKING_INTERVAL_S
@@ -1902,8 +1902,7 @@ class LedPlugin:
     def _keepalive(self, stop, wake):
         while not stop.is_set():
             with self._lock:
-                thinking = (self._mode == "auto" and self._current_state() == "thinking"
-                            and self._state_colors["thinking"] is None)
+                thinking = self._mode == "auto" and self._current_state() == "thinking"
             wake.wait(self.THINKING_INTERVAL_S if thinking else self.KEEPALIVE_INTERVAL_S)
             wake.clear()
             if stop.is_set():
@@ -1954,8 +1953,7 @@ class LedPlugin:
             color = (0, 0, 0)
         elif action == "set_color":
             target = args.get("target", "default")
-            if (not isinstance(target, str)
-                    or (target != "default" and target not in self.STATE_COLORS)):
+            if not isinstance(target, str) or target not in self.COLOR_TARGETS:
                 return {"ret": -1, "accepted": False, "error": "unknown color target"}
             values = []
             try:

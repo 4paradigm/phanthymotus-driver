@@ -554,9 +554,30 @@ class TestDriverContracts(unittest.TestCase):
         self.assertEqual(3, len(calls))
         self.assertNotEqual((0, 0, 0), calls[-1])
 
-    def test_led_custom_idle_and_thinking_replace_default_effects(self):
+    def test_led_thinking_is_not_a_color_target(self):
+        plugin, calls, clock, start = self._led_state_fixture()
+        properties = plugin.get_tool()["inputSchema"]["properties"]
+        self.assertNotIn("thinking", properties["target"]["enum"])
+        self.assertIn("thinking", properties["state"]["enum"])
+        self._led_hook(plugin, "thinking")
+        plugin._refresh()
+        before = plugin.dispatch("info", {})
+        start.reset_mock()
+        clock.return_value += 0.5
+        result = plugin.dispatch("set_color", {
+            "target": "thinking", "red": 255, "green": 255, "blue": 0})
+        self.assertFalse(result["accepted"])
+        self.assertEqual(-1, result["ret"])
+        self.assertEqual(before, plugin.dispatch("info", {}))
+        self.assertEqual(100.0, plugin._state_ts)
+        self.assertEqual(1, len(calls))
+        start.assert_not_called()
+        plugin._refresh()
+        self.assertNotEqual(calls[0], calls[-1])
+
+    def test_led_custom_state_colors_are_applied(self):
         plugin, calls, clock, _start = self._led_state_fixture()
-        for state in ("idle", "thinking"):
+        for state in ("idle", "hearing", "speaking", "error"):
             with self.subTest(state=state):
                 result = plugin.dispatch("set_color", {
                     "target": state, "red": 255, "green": 255, "blue": 0})
@@ -565,7 +586,7 @@ class TestDriverContracts(unittest.TestCase):
                 self.assertEqual([255, 255, 0], result["state_colors"][state])
                 self.assertEqual([255, 255, 0], result["color"])
                 for _ in range(3):
-                    clock.return_value += 0.5
+                    clock.return_value += 0.25
                     count = len(calls)
                     plugin._refresh()
                     self.assertEqual(count + 1, len(calls))
