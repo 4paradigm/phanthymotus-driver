@@ -18,7 +18,7 @@ def battery_state(msg):
     }
 
 
-def read_robot(domain, output, stopping, loco_state_output=None, commands=None):
+def read_robot(domain, output, stopping, loco_state_output=None, commands=None, motion_stopped=None):
     from common import logsafe
     logsafe.install(check_fd=False)
 
@@ -78,6 +78,8 @@ def read_robot(domain, output, stopping, loco_state_output=None, commands=None):
     finally:
         if motion:
             motion.close()
+            if motion_stopped is not None:
+                motion_stopped.set()
             commands.close()
         executor.shutdown()
         output.close()

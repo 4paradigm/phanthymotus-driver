@@ -181,6 +181,18 @@ class LocoTest(unittest.TestCase):
         self.moving = False
         self.expect_status(reply, "completed")
 
+    def test_shutdown_during_motion_waits_for_zero_and_release(self):
+        reply = self.call("move", vx=.2, duration=5)
+        self.wait(lambda: any(f[1] != 0 for f in self.frames))
+        battery = next(card for card in self.bundle.plugins if card.PREFIX == "battery")
+        self.bundle.stop_all()
+        self.assertTrue(battery.motion_stopped.is_set())
+        self.assertEqual(battery.reader.exitcode, 0)
+        self.wait(lambda: self.frames[-1][1:] == (0., 0., 0.))
+        self.assertEqual(self.sources[-1][:2], (1003, "phanthymotus_q1"))
+        _, terminal = self.callbacks.get(timeout=4)
+        self.assertEqual((terminal["action_id"], terminal["status"]), (reply["action_id"], "cancelled"))
+
     def test_reader_exit_reports_error_for_accepted_move(self):
         self.delay_switch = True
         reply = self.call("move", vx=.25)
