@@ -378,3 +378,7 @@ speaker发现两个可复现缺陷：_chunk争用生命周期/远端info锁，�
 仅model返回的显示URDF将多轴origin分解为yaw/pitch固定辅助关节+原关节roll，平移只施加一次，原运动关节名/axis及q保持。辅助名避碰，原始URDF文件、sha/控制限位不变；该链在标准URDF解释和现有viewer解释下均等价。保留之前prismatic固定快照适配（升降运动后仍需重载模型），不改框架/前端，不猜测关节零点偏移。
 
 新增独立4x4正向运动学回归：12组随机双臂角度+升降位置，对比所有原始link的标准FK与修复模型标准/renderer两种解释，位置/旋转各元素误差小于1e-10；另复现旧viewer当前姿态误差。179项全量测试、DDS/diff检查通过。Jetson已备份~/cruzr-y1-backups/20261205-joint-rotations/并更新cards.py，重启后实时MCP model确认10项分解及display_rotation声明。无运动/音频测试，尚未目视确认与硬件完全一致；需刷新页面并重新打开关节图加载新模型，未构建镜像。
+
+## 2026-12-05 固定头部显示标识
+
+按用户要求URDF在prismatic_link上增加固定头部轮廓（18cm宽、22cm高，底部位于躯干坐标z=.16m），仅近似示意非测量外形。骨架renderer忽略visual几何，因此用6个fixed辅助连杆形成颈部/矩形轮廓；无执行器、反馈、碰撞几何，不更改原19个运动关节或双臂链。随躯干升降固定安装，不可单独运动。35项模型/关节回归通过（包含随机FK等价），diff检查通过。Jetson备份~/cruzr-y1-backups/20261205-head-marker/，更新URDF并重启；需重新打开关节图加载新模型，无运动测试，未构建镜像。

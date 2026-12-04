@@ -1064,4 +1064,37 @@
       xyz="0 0 1" />
     <limit lower="-10000000" upper="10000000" effort="1.28" velocity="314.159265" />
   </joint>
+  <!-- Approximate display-only head marker, not measured head geometry.
+       Fixed outline links are visible in the skeleton renderer, which ignores
+       URDF visual meshes. No actuator, sensor feedback or collision geometry. -->
+  <link name="display_head_base" />
+  <joint name="display_head_mount" type="fixed">
+    <parent link="prismatic_link" /><child link="display_head_base" />
+    <origin xyz="0 0 0.16" rpy="0 0 0" />
+  </joint>
+  <link name="display_head_lower_left" />
+  <joint name="display_head_lower_edge_left" type="fixed">
+    <parent link="display_head_base" /><child link="display_head_lower_left" />
+    <origin xyz="0 0.09 0" rpy="0 0 0" />
+  </joint>
+  <link name="display_head_upper_left" />
+  <joint name="display_head_side_left" type="fixed">
+    <parent link="display_head_lower_left" /><child link="display_head_upper_left" />
+    <origin xyz="0 0 0.22" rpy="0 0 0" />
+  </joint>
+  <link name="display_head_upper_right" />
+  <joint name="display_head_top" type="fixed">
+    <parent link="display_head_upper_left" /><child link="display_head_upper_right" />
+    <origin xyz="0 -0.18 0" rpy="0 0 0" />
+  </joint>
+  <link name="display_head_lower_right" />
+  <joint name="display_head_side_right" type="fixed">
+    <parent link="display_head_upper_right" /><child link="display_head_lower_right" />
+    <origin xyz="0 0 -0.22" rpy="0 0 0" />
+  </joint>
+  <link name="display_head_outline_end" />
+  <joint name="display_head_lower_edge_right" type="fixed">
+    <parent link="display_head_lower_right" /><child link="display_head_outline_end" />
+    <origin xyz="0 0.09 0" rpy="0 0 0" />
+  </joint>
 </robot>

@@ -433,7 +433,8 @@ class JointsDualOutputTests(unittest.TestCase):
         model = ModelPlugin({})
         self.assertIsNotNone(model.urdf)
         self.assertEqual('prismatic', model.joint_types['prismatic_joint'])
-        self.assertEqual(19, len(model.joint_names))
+        self.assertEqual(19, sum(kind != 'fixed' for kind in model.joint_types.values()))
+        self.assertEqual('fixed',model.joint_types['display_head_mount'])
         self.assertIn('L_wrist_roll_joint', model.joint_names)
         self.assertTrue(Path(model.path).is_file())
 
