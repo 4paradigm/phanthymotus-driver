@@ -6,6 +6,29 @@ from canvas_lifecycle import CanvasCard
 
 
 class CameraTests(unittest.TestCase):
+    def test_location_topics_are_ascii_unique_and_match_actual_publisher(self):
+        for device,location in (('camera-head-rgbd','head'),('camera-left-arm-rgbd','left_wrist'),
+                                ('camera-right-arm-rgbd','right_wrist')):
+            card=CameraCard({},'test',Mock(),Mock())
+            def make(*args):
+                node=Mock();node._state.return_value={'state':'running'}
+                node._thread=None
+                return node
+            with patch('camera.CameraPlugin',side_effect=make):
+                topics=[]
+                for ident in ('card-first','card-second'):
+                    out=card.dispatch('start',{'instance_id':ident,'device_path':device,'channel':'rgb'})
+                    topic=out['topic_out'][0]['topic']
+                    self.assertEqual('/test/camera/'+location+'/'+ident.replace('-','_')+'/rgb',topic)
+                    self.assertTrue(topic.isascii())
+                    self.assertEqual(topic,card.nodes[ident][0]._topic)
+                    self.assertEqual(topic,card.dispatch('info',{'instance_id':ident})['topic_out'][0]['topic'])
+                    topics.append(topic)
+                self.assertNotEqual(*topics)
+                moved=card.dispatch('config',{'instance_id':'card-first','device_path':'camera-right-arm-rgbd'})
+                self.assertIn('/right_wrist/',moved['topic_out'][0]['topic'])
+                self.assertEqual(moved['topic_out'][0]['topic'],card.nodes['card-first'][0]._topic)
+
     def test_rgb_and_depth_share_canvas_and_tof_fills_width_without_value_changes(self):
         import sys,zlib
         from io import BytesIO
@@ -65,7 +88,7 @@ class CameraTests(unittest.TestCase):
                 self.assertEqual('running',out['state'])
                 self.assertEqual('depth',out['channel'])
                 self.assertIsNone(constructor.call_args.args[0]['viewpoint'])
-                self.assertEqual([{'topic':'/test/camera_'+side+'/tof/depth','format':'image/depth-zlib'}],out['topic_out'])
+                self.assertEqual([{'topic':'/test/camera_'+side+'/tof/tof/depth','format':'image/depth-zlib'}],out['topic_out'])
                 out=card.dispatch('config',{'instance_id':'tof','device_path':'camera-chassis-front-stereo'})
                 self.assertEqual('rgb',out['channel'])
             self.assertNotIn('camera-chassis-'+('right' if side=='left' else 'left')+'-tof',card.DEVICES)
@@ -246,7 +269,7 @@ assert 'numpy' not in sys.modules
                                  schema['inputSchema']['properties']['device_path']['enum'])
                 out=card.dispatch('start',{'instance_id':'front','device_path':'camera-chassis-front-stereo'})
                 self.assertEqual('running',out['state'])
-                self.assertEqual('/test/camera_'+side+'/front/rgb',out['topic_out'][0]['topic'])
+                self.assertEqual('/test/camera_'+side+'/front/front/rgb',out['topic_out'][0]['topic'])
                 self.assertEqual(side,selected[-1]['viewpoint'])
                 self.assertEqual('camera-chassis-front-stereo',selected[-1]['camera_id'])
                 card.dispatch('stop',{'instance_id':'front'})

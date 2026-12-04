@@ -10,6 +10,15 @@ DEVICES = {
     'camera-right-arm-rgbd': ('右腕 RGB-D', ('rgb','depth'), None),
 }
 FORMATS = {'rgb':'image/jpeg', 'depth':'image/depth-zlib'}
+LOCATIONS = {
+    'camera-head-rgbd':'head',
+    'camera-left-arm-rgbd':'left_wrist',
+    'camera-right-arm-rgbd':'right_wrist',
+    'camera-chassis-front-stereo':'front',
+    'camera-chassis-rear-stereo':'rear',
+    'camera-chassis-left-tof':'tof',
+    'camera-chassis-right-tof':'tof',
+}
 
 
 class SharedStreams:
@@ -95,6 +104,10 @@ class CameraCard:
     def start(self):
         return {'state':'idle'}
 
+    def _topic(self, ident, cfg):
+        location = LOCATIONS[cfg['device_path']]
+        return f"/{self.namespace}/{self.NAME}/{location}/{ident.replace('-','_')}/{cfg['channel']}"
+
     def _info(self, ident):
         if ident not in self.configs:
             return {'state':'error' if ident in self.config_errors else 'idle',
@@ -105,7 +118,7 @@ class CameraCard:
         state = self.nodes[ident][0]._state() if ident in self.nodes else {'state':'idle'}
         if ident in self.config_errors:
             state={**state,'acquisition_state':state['state'],'state':'error','error':self.config_errors[ident]}
-        topic = f"/{self.namespace}/{self.NAME}/{ident.replace('-','_')}/{cfg['channel']}" if ident else ''
+        topic = self._topic(ident,cfg)
         return {**state, **cfg, 'configured':True, 'viewpoint':self.DEVICES[cfg['device_path']][2],
                 'config_error':self.config_errors.get(ident), 'topic_out':[{'topic':topic,'format':FORMATS[cfg['channel']]}],
                 'active_instances':list(self.nodes),
@@ -175,7 +188,7 @@ class CameraCard:
                         node = cls({'name':self.NAME+'_'+ident.replace('-','_'), 'camera_id':device,
                                     'viewpoint':self.DEVICES[device][2], 'hz':self.config.get('hz',10)},
                                    self.namespace,handle,self.ros2)
-                        node._topic = f"/{self.namespace}/{self.NAME}/{ident.replace('-','_')}/{channel}"
+                        node._topic = self._topic(ident,cfg)
                         self.nodes[ident] = node,handle
                     try:
                         self.nodes[ident][0].start()
