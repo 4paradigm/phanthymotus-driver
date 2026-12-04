@@ -1,0 +1,7 @@
+name: 3D Pose
+category: perception
+mcp_port: 15779
+assets_dir: /work/models
+ros:
+  robot_domain_id: 41
+  core_domain_id: 42

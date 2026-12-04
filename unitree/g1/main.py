@@ -88,7 +88,15 @@ class G1DeviceBundle:
         self._smart_motion = smart_motion
         plugins_cfg = cfg.get("plugins", {})
         self._low_state = None
-        if plugins_cfg.get('state', {}).get('enabled', False) or cfg.get('teleop_control', {}).get('enabled', False):
+        joint_control = plugins_cfg.get("pose2control", {}).get("enabled", False)
+        if joint_control:
+            owners = [name for name in ("arm", "servo", "servo_eef")
+                      if plugins_cfg.get(name, {}).get("enabled", False)]
+            if cfg.get("teleop_control", {}).get("enabled", False):
+                owners.append("teleop_control")
+            if owners:
+                raise ValueError("pose2control requires exclusive G1 upper-body control: " + ", ".join(owners))
+        if joint_control or plugins_cfg.get('state', {}).get('enabled', False) or cfg.get('teleop_control', {}).get('enabled', False):
             from low_state import LowStateSource
             self._low_state = LowStateSource()
         camera_plugin = None
@@ -181,6 +189,18 @@ class G1DeviceBundle:
             from device import ArmActionPlugin
             self._plugins.append(ArmActionPlugin(plugins_cfg["arm"], namespace, executor, arm_client))
             print("[bundle] ArmActionPlugin loaded")
+
+        if plugins_cfg.get("vision2pose", {}).get("enabled", False):
+            from vision2pose.service import RetargetingCard
+            if not plugins_cfg.get("state", {}).get("enabled", False):
+                raise ValueError("vision2pose requires the G1 joints sensor")
+            self._plugins.append(RetargetingCard(Path(__file__).parent / "resource/g1_23dof.urdf",
+                                                  namespace, executor))
+
+        if joint_control:
+            from pose2control.sdk import build_device_card
+            self._plugins.append(build_device_card(self._low_state, executor, namespace,
+                                                   Path(__file__).parent / "resource/g1_23dof.urdf"))
 
         self._motion_bus = None
         if cfg.get('motion_control', {}).get('enabled', False):
@@ -467,7 +487,7 @@ def make_handler():
                 elif method == "tools/call":
                     name   = params.get("name", "")
                     args   = params.get("arguments") or {}
-                    if name in ('motion_control', 'teleop_control', 'g1_teaching'):
+                    if name in ('motion_control', 'teleop_control', 'g1_teaching', 'pose2control'):
                         import ipaddress
                         if self.headers.get('Origin') or not ipaddress.ip_address(self.client_address[0]).is_loopback:
                             err(-32600, 'teleop control requires loopback')

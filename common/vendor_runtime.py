@@ -309,7 +309,7 @@ def start_registration(
         "name": config.get("name", driver_id),
         "url": f"http://{advertise_host}:{port}/mcp",
         "transport": "http",
-        "category": "driver",
+        "category": config.get("category", "driver"),
     }).encode()
     context = ssl.create_default_context()
     context.check_hostname = False

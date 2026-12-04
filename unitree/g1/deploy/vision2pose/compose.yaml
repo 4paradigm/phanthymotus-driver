@@ -1,0 +1,43 @@
+name: motus-g1-vision-test
+
+x-ros: &ros
+  ROS_DOMAIN_ID: "73"
+  RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+  FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
+
+services:
+  core:
+    image: ${CORE_IMAGE:-bj-warehouse.tencentcloudcr.com/phanthy-motus/core:release.261125.a391872}
+    network_mode: host
+    ipc: host
+    volumes:
+      - ./data:/work/resource
+      - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    environment:
+      <<: *ros
+      DB_PATH: /work/resource/data.db
+    command: [bash, -c, "source /opt/ros/humble/setup.bash && source /ros_ws/install/setup.bash && exec /work/.venv/bin/python -m uvicorn start:app --app-dir /work/src --host 127.0.0.1 --port 15689"]
+  pose:
+    image: ${POSE_IMAGE:?set POSE_IMAGE to the pose-3d build}
+    network_mode: host
+    ipc: host
+    volumes:
+      - ./pose.yaml:/work/config.yaml:ro
+      - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    environment:
+      <<: *ros
+      AGENT_CORE_URL: http://localhost:15689
+  g1:
+    image: ${G1_IMAGE:?set G1_IMAGE to the G1 build}
+    network_mode: host
+    ipc: host
+    privileged: true
+    volumes:
+      - /dev:/dev
+      - ./g1.yaml:/work/config.yaml:ro
+      - ./data/g1:/opt/phanthy-motus/data
+      - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    environment:
+      <<: *ros
+      NETWORK_INTERFACE: ${G1_INTERFACE:?set G1_INTERFACE to the verified robot DDS interface}
+      AGENT_CORE_URL: http://localhost:15689

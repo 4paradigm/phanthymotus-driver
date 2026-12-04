@@ -1,11 +1,13 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
 ARG PYPI_MIRROR=https://pypi.org/simple/
 FROM ${ROS_BASE_IMAGE}
+ARG UBUNTU_MIRROR=http://mirrors.tencentyun.com/ubuntu-ports
 ARG PYPI_MIRROR
 
 WORKDIR /work
 
-RUN apt-get -o Acquire::AllowInsecureRepositories=true update && \
+RUN sed -i "s|http://mirrors.tencentyun.com/ubuntu-ports|${UBUNTU_MIRROR}|g" /etc/apt/sources.list && \
+    apt-get -o Acquire::AllowInsecureRepositories=true update && \
     apt-get install -y --no-install-recommends --allow-unauthenticated \
         python3-pip \
         python3-colcon-common-extensions \
@@ -66,6 +68,8 @@ COPY pointcloud_utils.py /work/pointcloud_utils.py
 COPY av_recording.py /work/av_recording.py
 COPY servo.py /work/servo.py
 COPY arm_sdk.py /work/arm_sdk.py
+COPY pose2control/ /work/pose2control/
+COPY vision2pose/ /work/vision2pose/
 COPY trajectory.py trajectory_control.py /work/
 COPY teaching.py /work/teaching.py
 COPY skill_workbench/ /work/skill_workbench/
