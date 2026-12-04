@@ -607,22 +607,12 @@
   },
   {
     "id": "lift_planning",
-    "label": "升降与组合规划",
+    "label": "组合规划示例",
     "presets": [
-      {
-        "id": "avatar_down",
-        "label": "升降原厂低位",
-        "blocked_reason": "use_lifting_with_model_limits"
-      },
       {
         "id": "avatar_package_planning",
         "label": "组合动作规划",
         "blocked_reason": "planning_example_parameters_not_verified"
-      },
-      {
-        "id": "avatar_up",
-        "label": "升降原厂高位",
-        "blocked_reason": "use_lifting_with_model_limits"
       },
       {
         "id": "plan_depalletizing_example",

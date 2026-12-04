@@ -579,9 +579,15 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
         'maintenance_not_validated':'标定/伺服/控制器维护流程尚未验证，未开放执行。',
         'vendor_parameters_not_integrated':'原厂动作需要额外目标参数，当前尚未接入对应参数接口。',
         'electric_end_effector_not_verified':'该流程包含电动末端控制，当前机械夹具未验证兼容。',
-        'use_lifting_with_model_limits':'请使用lifting卡及已核对的模型限位，不通过预设绕过。',
         'planning_example_parameters_not_verified':'规划示例所需的工位/输入参数尚未确认。',
         'simulation_preset_not_verified':'尚未确认该仿真命名预设能否用于真实硬件。',
+    }
+    BLOCKED_LABELS = {
+        'maintenance_not_validated':'维护功能暂未开放',
+        'vendor_parameters_not_integrated':'待接入参数',
+        'electric_end_effector_not_verified':'待确认末端兼容性',
+        'planning_example_parameters_not_verified':'示例用途待确认',
+        'simulation_preset_not_verified':'仿真用途待确认',
     }
     GESTURES = {
         'greetings':('挥手问候','avatar/greetings'),
@@ -607,7 +613,7 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
             parameter=key+'_preset'
             actions[key]=([parameter],'执行所选'+category['label']+'预设，等待真实终态。')
             properties[parameter]={'type':'string','enum':[p['id'] for p in category['presets']],
-                'oneOf':[{'const':p['id'],'title':p['label']+('（未接通）' if p.get('blocked_reason') else '')}
+                'oneOf':[{'const':p['id'],'title':p['label']+('（'+self.BLOCKED_LABELS[p['blocked_reason']]+'）' if p.get('blocked_reason') else '')}
                          for p in category['presets']],
                 'description':'仅选择本类别下拉项；未接通项不会下发。',
                 'x-preset-availability':{p['id']:{'executable':not bool(p.get('blocked_reason')),

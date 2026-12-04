@@ -15,14 +15,15 @@ class MotionCategoryTests(unittest.TestCase):
     def test_catalog_covers_every_documented_preset_once(self):
         documented=re.findall(r'^\| `([^`]+)` \|',Path(__file__).with_name('PRESET_CATALOG.md').read_text(),re.M)
         ids=[p['id'] for c in self.card.CATEGORIES for p in c['presets']]
-        self.assertEqual(155,len(ids));self.assertEqual(155,len(set(ids)))
-        self.assertEqual(set(documented),set(ids))
+        self.assertEqual(153,len(ids));self.assertEqual(153,len(set(ids)))
+        self.assertEqual(set(documented)-{'avatar_up','avatar_down'},set(ids))
         for category in self.card.CATEGORIES:
             for preset in category['presets']:
                 self.assertTrue(re.fullmatch('[a-z0-9_.]+',preset['id']))
                 self.assertTrue(preset['label'])
                 if preset.get('blocked_reason'):
                     self.assertIn(preset['blocked_reason'],self.card.BLOCKED_REASONS)
+                    self.assertIn(preset['blocked_reason'],self.card.BLOCKED_LABELS)
 
     def test_canvas_action_switch_exposes_only_its_own_selector(self):
         schema=self.card.get_tool()['inputSchema']
@@ -34,6 +35,10 @@ class MotionCategoryTests(unittest.TestCase):
             self.assertEqual([field],schema['x-action-params'][key]['required'])
             self.assertEqual([p['id'] for p in category['presets']],schema['properties'][field]['enum'])
             self.assertIn(key,schema['x-completion']['actions'])
+            for option,preset in zip(schema['properties'][field]['oneOf'],category['presets']):
+                self.assertNotIn('未接通',option['title'])
+                if preset.get('blocked_reason'):
+                    self.assertIn(self.card.BLOCKED_LABELS[preset['blocked_reason']],option['title'])
         self.assertEqual(['cancel','cancel'],[v['action'] for v in schema['x-hooks'].values()])
 
     def test_all_callable_presets_route_to_exact_motion_workflow(self):
