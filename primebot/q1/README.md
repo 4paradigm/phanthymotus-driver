@@ -53,3 +53,22 @@ docker run --rm --network none \
   <driver image> bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash &&
     /usr/bin/python3 /work/primebot/q1/tests/test_battery.py'
 ```
+
+## expression card
+
+Read-only for motion: it drives the face display through the vendor `PlayEmotion` service.
+
+- `info` queries service readiness and lists the 33 SDK emotions without changing the screen.
+- `play` plays one selected emotion once (priority 0); `reset` plays "平静" (calm) once, not a hardware reset.
+- `play`/`reset` are asynchronous: the call returns `status=executing` with an `action_id`, and the terminal result is posted to `${AGENT_CORE_URL}/api/acp/complete` (`x-completion`, 20 s). `accepted` means the service accepted the request (`code=0`, `status=1`); it does not claim the animation finished.
+- Canvas lifecycle `start`/`stop` never plays or clears the screen; `start` reports `ready`.
+
+A long-lived worker holds one DDS participant and one PlayEmotion client, so service discovery happens once in the background. Before this change a fresh participant needed ~9 s to match the service, which exceeded the click budget and always timed out.
+
+### Build
+
+Two-stage image: the builder compiles `aimdk_msgs` from the project COS SDK archive (SHA-256 checked), the runtime keeps only the generated install and runtime ROS packages. The pinned base image digest is set in the Dockerfile.
+
+### Verification
+
+10 local contract tests pass. On a Q1 after warm-up: `info` 0.05 s `ready`, `play 平静` 0.02 s returning `executing`, and Core received the ACP completion callback with HTTP 200. Visual confirmation of the screen animation is still required.
