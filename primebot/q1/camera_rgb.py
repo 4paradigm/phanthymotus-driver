@@ -490,6 +490,7 @@ class CameraRgbCard:
     def dispatch(self, action, _args):
         if action == "start":
             self._resume()
+            return {**self.info(), "state": "running"}
         elif action == "stop":
             with self.lifecycle_lock:
                 self._pause()

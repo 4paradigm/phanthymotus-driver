@@ -20,6 +20,9 @@ import camera_rgb
 from camera_rgb import CameraRgbCard, MjpegPipe, jpeg_size
 
 
+JPEG_640X464 = bytes.fromhex("ffd8 ffc0 000b 08 01d0 0280 01 011100 ffd9")
+
+
 class CameraLifecycleTest(unittest.TestCase):
     def test_dispatch_reports_camera_metadata_and_state(self):
         config_path = Path(camera_rgb.__file__).with_name("config.yaml")
@@ -35,18 +38,33 @@ class CameraLifecycleTest(unittest.TestCase):
 
         with patch.object(camera_rgb, "Thread") as worker:
             worker.return_value.is_alive.return_value = False
-            self.assertEqual(card.dispatch("start", {})["state"], "starting")
-            card.last_frame = time.monotonic()
-            card.dimensions = (640, 360)
+            started = card.dispatch("start", {})
+            self.assertEqual(started["state"], "running")
+            self.assertFalse(started["available"])
+            self.assertEqual(card.dispatch("info", {})["state"], "starting")
+            card._clear_frame("capture interrupted")
+            self.assertEqual(card.dispatch("info", {})["state"], "reconnecting")
+
+            stamp = SimpleNamespace(sec=123, nanosec=456)
+            card.node.get_clock().now().to_msg.return_value = stamp
+            card._accept_frame(JPEG_640X464, jpeg_size(JPEG_640X464))
+            self.assertTrue(card._publish_latest(None))
+            card.publisher.publish.assert_called_once()
+            message, = card.publisher.publish.call_args.args
+            self.assertEqual(message.format, "jpeg")
+            self.assertEqual(message.header.frame_id, "primebot_q1_head_camera_optical")
+            self.assertIs(message.header.stamp, stamp)
+            self.assertEqual(bytes(message.data), JPEG_640X464)
+
             info = card.dispatch("info", {})
             self.assertEqual(info["state"], "running")
             declaration = parse(info["camera_info"][0])
             self.assertEqual((declaration.topic, declaration.format), ("/test_q1/camera_rgb", "image/jpeg"))
-            self.assertEqual((declaration.width, declaration.height), (640, 360))
+            self.assertEqual((declaration.width, declaration.height), (640, 464))
             self.assertEqual(card.dispatch("stop", {})["state"], "idle")
 
     def test_mjpeg_framing_and_jpeg_dimensions(self):
-        jpeg = bytes.fromhex("ffd8 ffc0 000b 08 01d0 0280 01 011100 ffd9")
+        jpeg = JPEG_640X464
         header = b"--ffmpeg\r\nContent-Type: image/jpeg\r\nContent-Length: "
         pipe = MjpegPipe(-1, Event())
         pipe.buffer.extend(header + str(len(jpeg)).encode() + b"\r\n\r\n" + jpeg)
