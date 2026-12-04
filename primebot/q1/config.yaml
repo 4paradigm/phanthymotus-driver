@@ -4,3 +4,4 @@ ros_namespace: primebot_q1
 ros:
   robot_domain_id: 0
   core_domain_id: 42
+model_path: /opt/phanthy-motus/models/q1/q1_v3.urdf

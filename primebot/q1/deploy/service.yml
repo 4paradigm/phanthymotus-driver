@@ -3,8 +3,12 @@ primebot-q1:
   container_name: embodied-primebot-q1
   network_mode: host
   ipc: host
+  pid: host
+  user: "1000:1000"
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    - /tmp:/tmp
+    - /opt/phanthy-motus/models/q1:/opt/phanthy-motus/models/q1:ro
   environment:
     FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
   restart: always
