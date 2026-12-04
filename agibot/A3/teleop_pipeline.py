@@ -1,0 +1,262 @@
+"""Offline input/mapping/IK coordinator with one in-flight and one latest slot.
+
+Default IK runs in an isolated subprocess; one coordinator thread waits for IPC.
+Injected solver callables are only for offline fault tests. poll() returns diagnostics
+and optional offline joints, not an actuator command or execution permission.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import threading
+import time
+
+from .teleop_kinematics import A3Kinematics, WAIST_NAMES, MODEL_SHA256
+from .teleop_mapping import RelativeMapping
+from .teleop_session import TeleopSession
+from .teleop_worker import A3NumericalWorker
+
+
+@dataclass(frozen=True)
+class RobotFeedback:
+    joints: tuple
+    waist: tuple
+    poses: tuple
+    received_ns: int
+    sequence: int
+    epoch: int
+
+
+@dataclass(frozen=True)
+class SolveJob:
+    token: object
+    feedback: RobotFeedback
+    targets: tuple
+    deadline_ns: int
+
+
+class OfflinePipeline:
+    FEEDBACK_AGE_NS = 200_000_000
+    SOLVE_BUDGET_NS = 150_000_000
+
+    def __init__(self, *, clock_id, clock=time.monotonic_ns, scale=1., solver=None):
+        self.clock, self.clock_id = clock, clock_id
+        self.lock = threading.RLock()
+        self.kinematics = A3Kinematics()
+        self.worker = A3NumericalWorker() if solver is None else None
+        self.solve = solver or self.worker.solve
+        self.mapping = RelativeMapping(scale)
+        self.session = TeleopSession(clock_id=clock_id, clock=clock,
+                                     baseline_callback=self._calibrate)
+        self.feedback = self.baseline_feedback = None
+        self.baseline_epoch = None
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="a3-offline-ik")
+        self.future = self.inflight = self.pending = None
+        self.closed = False
+        self._preparing = False
+        self.last_scheduled = None
+
+    def update_feedback(self, joints, waist, *, received_ns, sequence, epoch, clock_id):
+        with self.lock:
+            if self.closed:
+                raise ValueError("pipeline_closed")
+            if clock_id != self.clock_id:
+                raise ValueError("feedback_clock_mismatch")
+            for value in (received_ns, sequence, epoch):
+                if type(value) is not int or value < 0:
+                    raise ValueError("invalid_feedback_metadata")
+            if not 0 <= self.clock()-received_ns <= self.FEEDBACK_AGE_NS:
+                raise ValueError("feedback_stale")
+            old = self.feedback
+            if old and (epoch < old.epoch or epoch == old.epoch and
+                        (sequence <= old.sequence or received_ns < old.received_ns)):
+                raise ValueError("old_feedback")
+            # FK validates all 14 joints and all waist values before cache replacement.
+            poses = self.kinematics.forward(joints, waist=waist)
+            snapshot = RobotFeedback(tuple(joints), tuple(waist[k] for k in WAIST_NAMES),
+                                     poses, received_ns, sequence, epoch)
+            if old and old.epoch != epoch:
+                self.session.stop()
+                self.mapping.anchor = None
+                self.pending = None
+                if self.worker:
+                    self.worker.interrupt()
+            elif old and received_ns-old.received_ns > self.FEEDBACK_AGE_NS:
+                self.session.pause("feedback_gap")
+                self.pending = None
+            self.feedback = snapshot
+
+    def _fresh_feedback(self):
+        value = self.feedback
+        if value is None or not 0 <= self.clock()-value.received_ns <= self.FEEDBACK_AGE_NS:
+            raise ValueError("feedback_stale")
+        return value
+
+    def _calibrate(self, frame):
+        feedback = self._fresh_feedback()
+        self.mapping.calibrate(frame, feedback.poses)
+        self.baseline_feedback = feedback
+        # Callback executes before TeleopSession increments its mapping epoch.
+        self.baseline_epoch = self.session.mapping_epoch + 1
+
+    def start(self):
+        with self.lock:
+            if self.closed:
+                raise ValueError("pipeline_closed")
+            return self.session.start()
+
+    def receive(self, frame):
+        with self.lock:
+            if self.closed:
+                return False
+            before = self.session.generation
+            try:
+                return self.session.receive(frame)
+            finally:
+                if (self.worker and self.future is not None and self.session.generation != before
+                        and not self.session.mapped):
+                    self.worker.interrupt()
+                    self.pending = None
+
+    def _feedback_for_mapping(self):
+        feedback = self._fresh_feedback()
+        baseline = self.baseline_feedback
+        if (baseline is None or self.baseline_epoch != self.session.mapping_epoch
+                or not self.session.mapped or self.mapping.anchor is None):
+            raise ValueError("geometric_baseline_required")
+        if feedback.epoch != baseline.epoch:
+            raise ValueError("feedback_epoch_changed")
+        if max(abs(a-b) for a, b in zip(feedback.waist, baseline.waist)) > .01:
+            raise ValueError("waist_changed_recalibrate")
+        return feedback
+
+    def submit_latest(self):
+        with self.lock:
+            if self.closed or self._preparing:
+                return False
+            intent = self.session.intent()
+            if intent is None:
+                self.pending = None
+                return False
+            token, frame = intent
+            try:
+                feedback = self._feedback_for_mapping()
+            except ValueError as exc:
+                self.session.pause(str(exc))
+                self.pending = None
+                raise
+            if token == self.last_scheduled or self.pending and self.pending.token == token:
+                return False
+            job = SolveJob(token, feedback, self.mapping.targets(frame), min(
+                token.received_ns + 300_000_000,
+                feedback.received_ns + self.FEEDBACK_AGE_NS,
+                self.clock() + self.SOLVE_BUDGET_NS))
+            if self.future is not None:
+                self.pending = job
+            else:
+                self._launch(job)
+            return True
+
+    def _launch(self, job):
+        self.inflight = job
+        self.last_scheduled = job.token
+        self.future = self.pool.submit(self._solve_job, job)
+
+    def _solve_job(self, job):
+        kwargs = {"waist": dict(zip(WAIST_NAMES, job.feedback.waist))}
+        if self.worker:
+            remaining = job.deadline_ns-self.clock()
+            if remaining <= 0:
+                raise ValueError("ik_worker_timeout")
+            token = job.token
+            kwargs.update(timeout_ns=remaining, identity={
+                "session_epoch": token.session_epoch, "generation": token.generation,
+                "mapping_epoch": token.mapping_epoch, "identity": token.identity,
+                "source_sequence": token.sequence, "received_ns": token.received_ns,
+                "deadline_ns": job.deadline_ns, "feedback_epoch": job.feedback.epoch,
+                "feedback_sequence": job.feedback.sequence})
+        return self.solve(job.targets, job.feedback.joints, **kwargs)
+
+    def prepare_worker(self):
+        """Explicit recovery only; no old target is submitted during warm-up."""
+        with self.lock:
+            if self.closed or self.worker is None or self._preparing:
+                raise ValueError("worker_prepare_unavailable")
+            if self.future is not None and not self.future.done():
+                raise ValueError("worker_still_busy")
+            self.session.pause("worker_preparing")
+            self.pending = None
+            # Discard terminal results from the old child before its replacement.
+            self.future = self.inflight = None
+            self._preparing = True
+        succeeded = False
+        try:
+            epoch = self.worker.prepare()
+            succeeded = True
+            return epoch
+        finally:
+            with self.lock:
+                self._preparing = False
+                if not self.closed:
+                    self.session.pause("worker_ready_regrip_required" if succeeded else "worker_unavailable")
+
+    def _valid(self, job):
+        if self.closed or self.clock() >= job.deadline_ns or not self.session.accepts_inflight(job.token):
+            return False
+        try:
+            feedback = self._feedback_for_mapping()
+        except ValueError:
+            return False
+        # A new observation does not refresh a job's original source deadline.
+        return (feedback.epoch == job.feedback.epoch
+                and max(abs(a-b) for a, b in zip(feedback.joints, job.feedback.joints)) <= .05
+                and max(abs(a-b) for a, b in zip(feedback.waist, job.feedback.waist)) <= .01)
+
+    def poll(self):
+        with self.lock:
+            if self.future is None or not self.future.done():
+                return None
+            future, job = self.future, self.inflight
+            self.future = self.inflight = None
+            result = {"offline": True, "output_active": False,
+                      "token": job.token, "feedback_epoch": job.feedback.epoch,
+                      "model_sha256": MODEL_SHA256,
+                      "source_sequence": job.token.sequence, "received_ns": job.token.received_ns,
+                      "deadline_ns": job.deadline_ns, "accepted": False, "joints": None}
+            try:
+                solved = future.result()
+            except Exception as exc:
+                result.update(reason=str(exc) if str(exc).startswith("ik_worker_") else "ik_failed",
+                              error=str(exc))
+                if not self.closed and self.session.generation == job.token.generation:
+                    self.session.pause(result["reason"])
+                    self.pending = None
+            else:
+                if not self._valid(job):
+                    result["reason"] = "obsolete_or_expired_result"
+                else:
+                    result.update(accepted=solved.accepted, reason=solved.reason,
+                                  joints=solved.joints,
+                                  position_errors_m=solved.position_errors_m,
+                                  orientation_errors_rad=solved.orientation_errors_rad)
+                    if not solved.accepted:
+                        self.session.pause(solved.reason)
+                        self.pending = None
+            pending, self.pending = self.pending, None
+            if pending is not None and self._valid(pending):
+                self._launch(pending)
+            return result
+
+    def stop(self):
+        with self.lock:
+            self.session.stop()
+            self.pending = None
+            self.mapping.anchor = None
+            if self.worker:
+                self.worker.interrupt()
+
+    def close(self):
+        with self.lock:
+            self.stop()
+            self.closed = True
+        if self.worker:
+            self.worker.close()
+        self.pool.shutdown(wait=False, cancel_futures=True)

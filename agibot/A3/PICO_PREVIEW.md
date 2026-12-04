@@ -1,0 +1,94 @@
+# A3 PICO 无运动预览镜像
+
+## 范围
+
+`teleop_control` 当前只接收 PICO 输入、订阅双臂/腰部反馈并计算 IK。机器人域子进程不创建发布器，不切换运控模式，不启动或停止 motion_player。输出参考只记录到内存，头显反馈明确为 preview/hold。
+
+本版本没有 A3 骨架绘制、真实双臂控制或示教录制回放。已有 A3 其他卡片保持原行为，因此请仅手动连接本次测试需要的卡片。
+
+## 镜像依赖和构建自检
+
+`requirements-teleop.txt` 固定数值依赖。基线为 Linux ARM64、CPython 3.10、NumPy 2.2.6、Pinocchio 3.4.0，使用标准 CLIK，不需要 CasADi。已核实依赖的 CPython 3.10 Linux ARM64 wheel 元数据；实际安装、动态库和 ROS 兼容性以构建结果为准。cmeel-boost 在 Python 3.10 上要求 NumPy >=2.2，因此不照搬 Mac Python 3.9 的 NumPy 2.0.2 环境。
+
+Dockerfile 只接受二进制 wheel，运行 `pip check` 和 `teleop_selfcheck --image`。自检执行 ROS 消息导入/序列化、模型摘要、FK、真实数值子进程 IK 和进程回收；不会初始化 ROS 节点或连接机器人。基础镜像 Python 版本不匹配、NumPy ABI 或数值依赖错误时应中止构建。
+
+若基镜像已有依赖与 NumPy 2 冲突，不跳过 pip check，也不忽略 ABI 错误。应在构建环境复核后调整兼容方案。当前使用的 `ros-base:latest` 仍是浮动引用，验收时记录实际镜像 ID/digest。
+
+## 本地不联网自检
+
+在已配置好的 Mac 仓库根目录：
+
+```bash
+/usr/bin/arch -x86_64 .venv/bin/python -m agibot.A3.teleop_selfcheck
+/usr/bin/arch -x86_64 .venv/bin/python -m unittest discover -s agibot/A3/tests -p 'test_teleop_*.py' -v
+```
+
+Mac 不加 `--image`。Linux ARM64 镜像离线检查可运行：
+
+```bash
+docker run --rm --network none --entrypoint /bin/bash <本项目镜像> -lc \
+  'source /opt/ros/humble/setup.bash && source /tmp/a3_ws/install/setup.bash && python3 -m agibot.A3.teleop_selfcheck --image'
+```
+
+这是无宿主挂载、无机器人设备映射的数值检查，不使用镜像默认 CMD。默认 CMD 包含既有 A3 相机 relay 等启动行为，不能拿它当离线自检。
+
+## PR 镜像流程
+
+1. 本地测试通过后，明确授权提交、推送当前分支并创建 PR。
+2. 按 landing 流程评论 `/request_bot_review`，等待构建和评审结果。
+3. 保存镜像标签、源提交、构建自检输出。构建失败时先修复，不直接部署。
+4. 与同事约定测试窗口，记录当时部署片段和镜像，确认恢复方式。
+5. 按机器人负责人确认的步骤部署 bot 给出的镜像，不并行更换同一容器。
+
+仓库 `build.sh` 在有 registry 配置时会推送镜像；不要把它误认为纯本地无副作用命令。本说明不提供未经验证的手工构建上下文，沿用仓库支持 common extras 的镜像构建流程。
+
+## 首次现场只读验证
+
+镜像构建成功只证明构建环境中的安装和自检通过，不能替代机上 DDS、实际反馈、PICO 和共享负载测试。先完成本节只读联调，再进入真实运动适配。
+
+部署位置为 ADU，不在 MDU 上安装或运行开发服务。不在机器人宿主机安装数值包或修改 ROS 域、系统配置。
+
+1. 确认镜像及 Core 在线，查看 `teleop_control` 的 info，必须为 `mode=preview`、`output_active=false`。启动成功后 actuator 状态为 `ready`，停止后为 `idle`；这不代表机器人已可运动。
+2. 由操作者手动连接 `teleop_device` 输出与 `teleop_control` 输入。PICO 配对沿用 `pico/4ultra/README.md`。
+3. 启动项目，预览桥在独立进程中访问域 42 和官方域 232。首次确认真实关节名、源时间戳、QoS、臂/腰频率及模型手部配置，不假定现场一定符合当前严格校验。
+4. 在握把松开状态长按 X+A；成功后松键，双握进行计算预览。机器人不得因为此卡运动。头显目前只显示预览状态，骨架字段为不可用。
+5. 松开任一握把、Y+B、停止项目、断开 PICO，检查预览暂停、旧结果不恢复和子进程退出。数值进程故障后显式 prepare；若桥接故障，先查明原因，再停止并重启卡片。
+6. 输入队列满、源时间戳缺失、未知关节别名等错误应保留日志，不补零或刷新旧时间掩盖。
+
+本版本不读取真实 MOTION/急停来授权输出。反馈中的模拟条件仅服务内存执行器，不能据此开始真机运动。真实 TCP、控制源退出/恢复、反馈时效、实际停止和急停监测仍是后续硬件输出的前置验证。
+
+## 记录和恢复
+
+记录源提交、镜像、平台/Python/依赖版本、自检结果、卡片 info、关键错误日志、输入和反馈序号/年龄、停止后进程结果。共享测试结束后，按预先确认的方式恢复原部署，并由当班调试人员确认。
+
+不要清除技能、配对凭据、证书或数据卷；不要将带凭据的 inspect 输出、配对信息或登录密码提交到仓库。
+
+## 镜像体积取证
+
+在具有 Docker 的构建/测试主机上比较，不需要启动容器。选择不含本 PR 数值依赖、且基镜像一致的 A3 镜像作为基线；同事随机测试镜像不一定是有效对照。
+
+```bash
+BASE_IMAGE='<经确认的原始 A3 镜像>'
+PREVIEW_IMAGE='<本次修复后 bot 生成的镜像>'
+docker pull --platform linux/arm64 "$BASE_IMAGE"
+docker pull --platform linux/arm64 "$PREVIEW_IMAGE"
+docker image inspect "$BASE_IMAGE" "$PREVIEW_IMAGE" \
+  --format '{{.RepoTags}} ID={{.Id}} OS={{.Os}} Arch={{.Architecture}} SizeBytes={{.Size}} Digests={{json .RepoDigests}}'
+docker history --no-trunc "$PREVIEW_IMAGE"
+```
+
+记录两者 SizeBytes、差值和镜像 digest，并将数值依赖安装层大小一并贴入 PR。这里的 Size 是 Docker 本地镜像大小，不是 registry 压缩传输大小，也不是宿主增量磁盘占用。若基镜像不同，差值不能全部归因于本 PR。
+
+当前 Pinocchio FK/IK 是实际运行依赖，NumPy 为其数值基础；CMeel、Boost、URDFDOM、Coal/EigenPy 等由所选二进制 wheel 的依赖及动态库链要求。Dockerfile 不安装测试工具、CasADi 或源码构建链。不能仅删除 requirements 中的传递依赖行并声称镜像减小，pip 仍会安装必需依赖。
+
+不声称该依赖组合已被证明为体积最小：若构建基础镜像已含可复用且兼容的 Pinocchio/NumPy，应先取得版本、ABI、自检和层大小证据，再评估复用；将数值依赖迁到其他服务也会改变架构。未经实际验证，不随意删除 wheel 依赖或用自制 IK 替换已测试算法。
+
+## 后续阶段及门槛
+
+1. 修复 PR 审核项、重新构建，完成镜像大小记录和部署审批。
+2. 约定 ADU 测试窗口，执行本说明的只读反馈、PICO 标定/Grip/Reset/断连及资源清理测试，记录真实错误和负载。
+3. 根据现场反馈修复预览；核验手部型号和 TCP，增加与 G1 对等的 A3 头显骨架/目标及误差反馈。
+4. 与 Master 确认真实 MOTION/急停监测、控制源互斥、motion_player 退出/恢复、松握保持和断流停止语义，接入真实唯一关节发布器。先离线/无运动后端验证，再构建新镜像。
+5. 经确认后进行低速小幅单臂、另一臂、双臂联动、异常恢复、持续运行及相机负载测试。每项单独反馈，通过后再推进。
+6. 适配示教录制、起点准备、试运行、保存 Skill、回放和动作包；完成离线及真机验证。
+7. 汇总回归、日志和演示材料，Master 联合验收，完成审核及合并。

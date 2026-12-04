@@ -1,0 +1,280 @@
+"""Opt-in A3 PICO preview card. No arm publisher, mode RPC or motion_player API."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import secrets
+import threading
+import time
+
+from common.teleop_contract import FEEDBACK_SCHEMA, MAX_WIRE_BYTES
+
+
+class TeleopPreviewCard:
+    def __init__(self, *, pipeline_factory=None, bridge_factory=None, clock=time.monotonic_ns, background=True):
+        self.clock = clock
+        self.clock_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip() if Path(
+            "/proc/sys/kernel/random/boot_id").exists() else "mac-offline"
+        self.pipeline_factory, self.bridge_factory = pipeline_factory, bridge_factory
+        self.background = background
+        self.lock = threading.RLock()
+        self.management = threading.Lock()
+        self.cancel = threading.Event()
+        self.thread = self.pipeline = self.bridge = self.executor = None
+        self.running = False
+        self.error = None
+        self.instance_id = "teleop_control"
+        self.epoch = secrets.token_hex(16)
+        self.sequence = self.feedback_sequence = 0
+        self.last_result = None
+        self.preparing = False
+
+    def get_tool(self):
+        return {"name": "teleop_control", "type": "actuator", "multiInstance": False,
+                "description": "A3 PICO 只读预览：接收 PICO 与关节反馈，离线计算 IK；不发送机器人运动指令。",
+                "inputSchema": {"type": "object", "required": ["action"], "properties": {
+                    "action": {"type": "string", "enum": ["info", "start", "stop", "prepare"]},
+                    "input_topic": {"type": "string"}, "instance_id": {"type": "string"}},
+                    "x-action-params": {
+                        "info": {"params": []},
+                        "start": {"params": ["input_topic", "instance_id"]},
+                        "stop": {"params": []},
+                        "prepare": {"params": []}},
+                    "x-resource": ["arm_l", "arm_r"]},
+                "topic_in": [{"port_id": "command", "format": "data/teleop-cmd"}],
+                "topic_out": [{"port_id": "state", "topic": "/teleop/state", "format": "data/teleop-state"}]}
+
+    def start(self):
+        # Bundle boot must not start acquisition, child processes or simulation.
+        return self.info()
+
+    @staticmethod
+    def _close_resources(executor, bridge, pipeline):
+        errors = []
+        for resource in (executor, bridge, pipeline):
+            if resource is not None:
+                try:
+                    resource.close()
+                except Exception as exc:
+                    errors.append(str(exc))
+        if errors:
+            raise RuntimeError("preview_cleanup_unconfirmed: " + "; ".join(errors))
+
+    def dispatch(self, action, args):
+        try:
+            if action == "info":
+                return self.info()
+            if action == "start":
+                return self.start_preview(args)
+            if action == "stop":
+                self.stop()
+                return self.info()
+            if action == "prepare":
+                with self.lock:
+                    if not self.running or self.preparing:
+                        raise ValueError("preview_not_ready_for_prepare")
+                    pipeline = self.pipeline
+                    self.preparing = True
+                    pipeline.session.pause("worker_preparing")
+                    self.executor.pause("worker_preparing")
+                try:
+                    pipeline.prepare_worker()
+                finally:
+                    with self.lock:
+                        self.preparing = False
+                return self.info()
+            raise ValueError("unsupported_preview_action")
+        except Exception as exc:
+            return {"state": "error", "error": str(exc), "output_active": False}
+
+    def start_preview(self, args):
+        if args.get("mode", "preview") != "preview":
+            raise ValueError("preview_mode_only")
+        if args.get("input_topic") != "/teleop/command":
+            raise ValueError("connect_teleop_device_command_required")
+        with self.management:
+            if self.cancel.is_set():
+                self.cancel.clear()
+            if self.running:
+                return self.info()
+            if self.pipeline is not None:
+                raise ValueError("previous_preview_cleanup_pending")
+            pipeline = bridge = executor = None
+            try:
+                from .teleop_pipeline import OfflinePipeline
+                from .teleop_executor import OfflineBus, OfflineExecutor
+                from .teleop_bridge import PreviewBridge
+                pipeline = (self.pipeline_factory or OfflinePipeline)(clock_id=self.clock_id, clock=self.clock)
+                executor = OfflineExecutor(OfflineBus(), clock=self.clock)
+                bridge = (self.bridge_factory or PreviewBridge)()
+                if self.cancel.is_set():
+                    raise ValueError("preview_start_cancelled")
+                pipeline.start()
+                with self.lock:
+                    self.pipeline, self.bridge, self.executor = pipeline, bridge, executor
+                    self.instance_id = args.get("instance_id") or "teleop_control"
+                    self.running, self.error = True, None
+                    self.last_result = None
+                    if self.background:
+                        self.thread = threading.Thread(target=self._run, name="a3-pico-preview", daemon=True)
+                        self.thread.start()
+                return self.info()
+            except BaseException:
+                self._close_resources(executor, bridge, pipeline)
+                raise
+
+    @staticmethod
+    def _unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate_input_field")
+            result[key] = value
+        return result
+
+    def receive_json(self, raw):
+        with self.lock:
+            if not self.running:
+                return
+            try:
+                if not isinstance(raw, str) or len(raw.encode()) > MAX_WIRE_BYTES:
+                    raise ValueError("invalid_input_size")
+                value = json.loads(raw, object_pairs_hook=self._unique)
+                self.pipeline.receive(value)
+                # Every edge is processed before simulated output can resume.
+                if not self.pipeline.session.engaged:
+                    self.executor.pause("operator_not_engaged")
+            except Exception:
+                self.pipeline.session.pause("invalid_input")
+                self.executor.pause("invalid_input")
+                raise
+
+    def _robot_feedback(self, value):
+        from .teleop_kinematics import JOINT_NAMES, WAIST_NAMES
+        groups = value["groups"]
+        def ordered(group, names):
+            if len(group["name"]) != len(group["position"]) or len(set(group["name"])) != len(group["name"]):
+                raise ValueError("invalid_joint_feedback")
+            mapping = dict(zip(group["name"], group["position"]))
+            return [mapping[name] for name in names]
+        arm, waist = groups["arm"], groups["waist"]
+        # The oldest component limits the combined snapshot age.
+        stamp = min(arm["received_ns"], waist["received_ns"])
+        self.pipeline.update_feedback(ordered(arm, JOINT_NAMES),
+            dict(zip(WAIST_NAMES, ordered(waist, WAIST_NAMES))), received_ns=stamp,
+            sequence=value["sequence"], epoch=value["epoch"], clock_id=self.clock_id)
+
+    def step(self):
+        from .teleop_executor import ExecutionContext, OfflineTarget
+        with self.lock:
+            if not self.running:
+                return
+            for event in self.bridge.drain():
+                if event["kind"] == "input":
+                    self.receive_json(event["data"])
+                elif event["kind"] == "feedback":
+                    self._robot_feedback(event)
+                else:
+                    raise ValueError("preview_bridge_overflow_or_fault")
+            self.bridge.check()
+            result = self.pipeline.poll()
+            if result:
+                self.last_result = {k: v for k, v in result.items() if k != "token"}
+            if self.preparing:
+                self.executor.pause("worker_preparing")
+                return
+            session = self.pipeline.session
+            intent = session.intent()
+            if intent is None:
+                self.executor.pause("operator_not_engaged")
+            else:
+                feedback = self.pipeline._feedback_for_mapping()
+                context = ExecutionContext(intent[0], feedback.joints, feedback.received_ns,
+                    feedback.epoch, "MOTION", False, True, True)
+                # These are synthetic conditions for an in-memory executor.
+                # Never expose them as observed robot MOTION/estop/authority.
+                if self.executor.lease is None:
+                    self.executor.arm(context)
+                else:
+                    self.executor.update_context(context)
+                if result and result["accepted"]:
+                    self.executor.offer(OfflineTarget.from_result(result))
+                self.pipeline.submit_latest()
+                if session.engaged:
+                    self.executor.tick()
+                else:
+                    self.executor.pause("operator_not_engaged")
+                if self.executor.state == "fault":
+                    session.pause(self.executor.reason)
+            if self.pipeline.session.latest is not None:
+                self.bridge.publish(self.feedback())
+
+    def feedback(self):
+        with self.lock:
+            self.feedback_sequence += 1
+            session = self.pipeline.session
+            status = session.info()
+            frame = session.latest
+            return {"schema": FEEDBACK_SCHEMA, "instance_id": frame["instance_id"],
+                    "control_instance_id": self.instance_id, "server_epoch": self.epoch,
+                    "clock_id": self.clock_id, "sequence": self.feedback_sequence,
+                    "emitted_monotonic_ns": self.clock(), "source_sequence": frame["sequence"],
+                    "connection_epoch": frame["connection_epoch"], "space_epoch": frame["space_epoch"],
+                    "operator_session_id": None, "mapping_epoch": session.mapping_epoch,
+                    "state": "hold" if status["offline_engaged"] else status["state"],
+                    "reason": "preview_only_no_motion" if status["offline_engaged"] else status["reason"],
+                    "capabilities": ["dual_arm_preview"], "receipts": [],
+                    "text": "A3 只读预览，不控制机器人", "execution": {
+                        "mode": "preview", "output_active": False, "ownership_held": False,
+                        "physical_confirmed": False, "synthetic_conditions": True,
+                        "simulation": self.executor.status()},
+                    "visualization": {"available": False, "reason": "skeleton_not_implemented"}}
+
+    def _run(self):
+        while not self.cancel.wait(.005):
+            try:
+                self.step()
+            except Exception as exc:
+                with self.lock:
+                    self.error = str(exc)
+                    self.pipeline.session.pause("preview_fault")
+                    self.executor.pause("preview_fault")
+                self.cancel.set()
+                break
+        if self.error:
+            # Do not acquire management here: an external stop may own it while
+            # joining this thread. Cleanup is idempotent and stop can repeat it.
+            with self.lock:
+                self.running = False
+                pipeline, bridge, executor = self.pipeline, self.bridge, self.executor
+            try:
+                self._close_resources(executor, bridge, pipeline)
+            except Exception as exc:
+                self.error += "; cleanup: " + str(exc)
+            else:
+                with self.lock:
+                    if self.pipeline is pipeline:
+                        self.pipeline = self.bridge = self.executor = self.thread = None
+
+    def stop(self):
+        self.cancel.set()
+        with self.management:
+            with self.lock:
+                self.running = False
+                thread = self.thread
+                pipeline, bridge, executor = self.pipeline, self.bridge, self.executor
+            if thread and thread is not threading.current_thread():
+                thread.join(4.)
+                if thread.is_alive():
+                    raise RuntimeError("preview_thread_stop_unconfirmed")
+            self._close_resources(executor, bridge, pipeline)
+            with self.lock:
+                self.pipeline = self.bridge = self.executor = self.thread = None
+
+    def info(self):
+        with self.lock:
+            return {"state": "error" if self.error else "ready" if self.running else "idle",
+                    "error": self.error, "mode": "preview", "output_active": False,
+                    "physical_confirmed": False, "authority_released": None,
+                    "preview_only": True, "last_result": self.last_result,
+                    "topic_out": self.get_tool()["topic_out"]}

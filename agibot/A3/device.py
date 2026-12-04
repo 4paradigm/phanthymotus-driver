@@ -6163,6 +6163,9 @@ def build_plugins(config, namespace, ros2):
         plugins["mc_mode"] = McModePlugin(nodes, loco=plugins.get("loco"))
     if enabled("arm_control"):
         plugins["arm_control"] = ArmControlPlugin(nodes)
+    if enabled("teleop_control"):
+        from agibot.A3.teleop_card import TeleopPreviewCard
+        plugins["teleop_control"] = TeleopPreviewCard()
     if enabled("hand_control"):
         plugins["hand_control"] = HandControlPlugin(nodes)
     if enabled("head_control"):
