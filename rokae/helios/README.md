@@ -24,8 +24,6 @@
 - 卡片持续采样。画布停卡或启动时保留原厂坐标，Driver 退出时关闭两路订阅。
   断线、过期或 SDK 缺失时相应数据为空，两路反馈独立判断状态和接收时间。
 
-位姿部署与接口说明见 [ODOMETRY_INTERFACE.md](ODOMETRY_INTERFACE.md)。
-
 ### 关节与电池
 
 `joints` 只发布一条流 `/rokae_helios/state/joints`（`sensor/skeleton`）：每轴 `q`（rad）、`dq`（rad/s）、`motor_torque_nm`、`gravity_torque_nm`（Nm），按名称匹配 URDF；另含连接状态 `state` / `available`、`message`、数据年龄、接收时间和 `torque_status`。
@@ -84,7 +82,7 @@
 
 默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖；`battery` 与 `loco_state` 共用同一条底盘订阅。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
 
-`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。WebSocket 使用只读订阅。通过 Bot 的 Try it 命令或 Core 部署时，里程计使用镜像内的 VMR 客户端和 Python 3.12 读取底盘位姿，无需在机身准备 SDK 目录。[里程计运行环境](ODOMETRY_INTERFACE.md#sdk-runtime)
+`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。WebSocket 使用只读订阅。里程计位姿由镜像内的 VMR 客户端（`/opt/vmr-sdk`）在独立的 Python 3.12（`/opt/sdk-python`）子进程中读取，ROS 进程仍用基础镜像的 Python；两者均从 COS 下载并校验 SHA-256，机身无需准备 SDK 目录。SDK 地址默认 `192.168.0.100:9003`，由 `odometry_sdk_host` / `odometry_sdk_port` 覆盖。
 
 ## RGB 相机
 

@@ -26,24 +26,19 @@ RUN python3 -c "import urllib.request; urllib.request.urlretrieve('${ORBBEC_SDK_
     && tar -xzf /tmp/orbbec-sdk.tar.gz -C /opt/orbbec-sdk --strip-components=2 --wildcards \
        '*/lib/libOrbbecSDK.so.2.9.3' '*/lib/OrbbecSDKConfig.xml' \
     && rm /tmp/orbbec-sdk.tar.gz
-# The VMR bindings require CPython 3.12 on arm64; the ROS process uses the base interpreter.
-ARG SDK_PYTHON_ARCHIVE=cpython-3.12.16%2B20261110-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz
+# The VMR odometry bindings need CPython 3.12 on arm64; the ROS process keeps the base
+# interpreter. Both archives are re-hosted on COS: python-build-standalone 20261110 and
+# the vendor VMR client runtime.
+ARG SDK_PYTHON_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/rokae/cpython-3.12.16-20261110-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz
 ARG SDK_PYTHON_SHA256=b6a41defec4975d94b4ff1950236e7383e5c02ba40ea48c9ec33c66087a35aab
-RUN --mount=type=bind,source=build_fetch.py,target=/tmp/build_fetch.py \
-    python3 /tmp/build_fetch.py /tmp/sdk-python.tar.gz "${SDK_PYTHON_SHA256}" \
-        "https://registry.npmmirror.com/-/binary/python-build-standalone/20261110/${SDK_PYTHON_ARCHIVE}" \
-        "https://github.com/astral-sh/python-build-standalone/releases/download/20261110/${SDK_PYTHON_ARCHIVE}" \
-    && mkdir -p /opt/sdk-python \
-    && tar -xzf /tmp/sdk-python.tar.gz -C /opt/sdk-python --strip-components=1 \
-    && rm /tmp/sdk-python.tar.gz
-ARG VMR_SDK_URL=https://github.com/Ls12325/phanthymotus-driver/releases/download/helios-vmr-runtime-a3e880509086/vmr-runtime-linux-aarch64-cp312.tar.gz
+ARG VMR_SDK_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/rokae/vmr-runtime-linux-aarch64-cp312.tar.gz
 ARG VMR_SDK_SHA256=a3e880509086ef4624eb0156e4ab7f90ca5f3a0115c8e3bf5c9eefa2319de630
-RUN --mount=type=bind,source=build_fetch.py,target=/tmp/build_fetch.py \
-    python3 /tmp/build_fetch.py /tmp/vmr-sdk.tar.gz "${VMR_SDK_SHA256}" "${VMR_SDK_URL}" \
-        "https://api.github.com/repos/Ls12325/phanthymotus-driver/releases/assets/825214395" \
-    && mkdir -p /opt/vmr-sdk \
+RUN python3 -c "import urllib.request as u; u.urlretrieve('${SDK_PYTHON_URL}', '/tmp/sdk-python.tar.gz'); u.urlretrieve('${VMR_SDK_URL}', '/tmp/vmr-sdk.tar.gz')" \
+    && printf '%s  %s\n' "${SDK_PYTHON_SHA256}" /tmp/sdk-python.tar.gz "${VMR_SDK_SHA256}" /tmp/vmr-sdk.tar.gz | sha256sum -c - \
+    && mkdir -p /opt/sdk-python /opt/vmr-sdk \
+    && tar -xzf /tmp/sdk-python.tar.gz -C /opt/sdk-python --strip-components=1 \
     && tar -xzf /tmp/vmr-sdk.tar.gz -C /opt/vmr-sdk \
-    && rm /tmp/vmr-sdk.tar.gz \
+    && rm /tmp/sdk-python.tar.gz /tmp/vmr-sdk.tar.gz \
     && PYTHONPATH=/opt/vmr-sdk/lib LD_LIBRARY_PATH=/opt/vmr-sdk/lib /opt/sdk-python/bin/python3.12 -BP \
        -c 'from odometry import has_odom_dev, odom_state; from py_client_common import ClientConfig, init_client'
 COPY common/__init__.py common/vendor_runtime.py common/logsafe.py common/camera_info.py common/odom.py /driver/common/
