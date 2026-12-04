@@ -35,8 +35,30 @@ _NOT_DETECTED = "还没检测：填好前台电脑 IP、用户名和密码后，
 _DETECT_MESSAGES = {"preparing": "正在安装或升级前台电脑上的程序（约 2–3 分钟），装好后再执行一次检测"}
 
 
+def _load_remote_screen_plugin():
+    try:
+        from remote_screen import RemoteScreenPlugin
+        return RemoteScreenPlugin
+    except ImportError:
+        import importlib.util
+        import sys
+        mod_path = Path(__file__).resolve().parent / "remote_screen.py"
+        spec = importlib.util.spec_from_file_location("remote_screen", mod_path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["remote_screen"] = module
+        spec.loader.exec_module(module)
+        return module.RemoteScreenPlugin
+
+
 def build_plugins(config: dict) -> list:
-    return [VisitorBadgePlugin(config.get("plugins", {}).get("visitor_badge", {}))]
+    plugins_cfg = config.get("plugins", {})
+    port = int(config.get("mcp_port", 15750))
+    RemoteScreenPlugin = _load_remote_screen_plugin()
+    return [
+        VisitorBadgePlugin(plugins_cfg.get("visitor_badge", {})),
+        RemoteScreenPlugin(plugins_cfg.get("remote_screen", {}), port=port),
+    ]
 
 
 class VisitorBadgePlugin:

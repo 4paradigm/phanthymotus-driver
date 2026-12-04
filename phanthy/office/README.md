@@ -1,8 +1,13 @@
 # Phanthy 办公室场景（phanthy/office）
 
-办公室场景的设备驱动。目前包含前台访客贴打印。
+办公室场景的设备驱动（端口 `15750`），包含两张 `actuator` 卡片：
 
-机器人查询当天还没入场的访客，并在前台打印机上打印访客贴。
+1. **`visitor_badge`** — 前台访客贴打印：通过 SSH 操作前台 Windows 电脑，查询当天未入场访客并打印访客贴。
+2. **`remote_screen`** — 电脑大屏投屏：配对局域网电脑待机脚本，投屏文字/倒计时、图片、视频、画布连线的实时 ROS 2 视频/JSON 流，以及 HTTP(S) 网页。
+
+---
+
+## 一、`visitor_badge`（前台访客贴打印）
 
 ```
 Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专用 Edge（访客系统网页） + 打印机
@@ -74,5 +79,41 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 | `windows/worker.py` | 前台电脑 | 在用户桌面会话里执行 `list`/`print`/`login`，空闲几秒后退出 |
 | `windows/visitor_site.py` | 前台电脑 | 访客系统适配：查询、定位访客、打印、确认状态 |
 | `windows/deps.txt` | 构建时 | Windows 依赖清单（sha256 固定），构建镜像时下载 |
+| `remote_screen.py` | 机器人 | `remote_screen` 卡片、配对持久化、`ScreenHub` 与懒加载 ROS 2 流中继 |
+| `screen_http.py` | 机器人 | 端口 15750 扩展 HTTP 路由（`/file/upload`、PC 待机轮询、SSE、MJPEG、Range 媒体流、启动器下载） |
+| `screen/stage.html` | 电脑浏览器 | 零外部依赖的全屏投屏页（文字/倒计时、图片、视频、实时流、网页） |
+| `screen/screen_agent.{ps1,py}` | 目标电脑 | 零依赖后台待机脚本，支持首次交互配置与开机自启动 |
 
-前台电脑上的日志在 `C:\ProgramData\VisitorBadge\app\data\worker.log`。
+前台电脑上的访客打印日志在 `C:\ProgramData\VisitorBadge\app\data\worker.log`。
+
+---
+
+## 二、`remote_screen`（电脑大屏投屏）
+
+```
+Agent / 画布 ── remote_screen 卡片 ──HTTP/SSE/MJPEG──> 电脑待机脚本 ──> 独立全屏浏览器窗口
+```
+
+平时目标电脑静默后台待机，完全不占桌面；调用 `connect` 时自动弹出独立隔离配置的全屏浏览器窗口，调用 `disconnect` 或停止卡片时自动关闭该窗口恢复桌面。
+
+### 首次配对（支持开机自启动）
+
+1. 在目标电脑下载并运行一次待机脚本（从机器人 15750 端口直接获取，内置 SHA-256 校验）：
+   - Windows：`http://<机器人IP>:15750/screen/agent.bat`
+   - macOS / Linux：`http://<机器人IP>:15750/screen/agent.sh`
+2. 首次运行可设置屏幕名称，并选择开启「开机自启动」（用户级自启，无需管理员权限），之后每次开机自动后台静默待机。
+3. 在画布打开 `remote_screen` 卡片设置，点击「已配对屏幕」右侧的配对按钮，即可自动检测并持久化保存已配对屏幕（`/opt/phanthy-motus/data/remote_screen/paired.json`）。若未检测到在线电脑，界面会直接提示上述下载链接。
+
+### 动作列表
+
+| 动作 | 参数 | 用途 |
+|---|---|---|
+| `list_screens` | 无 | 查看在线及已配对的电脑屏幕 |
+| `connect` | `screen_id`（可选，默认已配对屏幕） | 弹出目标电脑全屏窗口并建立连接 |
+| `disconnect` | `screen_id`（可选） | 关闭全屏窗口并恢复待机 |
+| `show_text` | `title`, `subtitle`, `countdown_s`, `screen_id` | 展示大字公告或倒计时 |
+| `show_image` | `image_file`, `image_url`, `title`, `screen_id` | 展示上传图片、本地图片或 HTTP(S) 图片 |
+| `show_video` | `video_file`, `video_url`, `title`, `screen_id` | 播放上传视频、本地视频或 HTTP(S) 视频（支持 HTTP Range 拖动） |
+| `show_stream` | `input_topic`, `title`, `screen_id` | 投屏画布连线的实时 ROS 2 `image/jpeg` 视频流或 `data/json` 结构化数据流 |
+| `show_url` | `url`, `title`, `screen_id` | 在沙箱 iframe 中展示 `http://` 或 `https://` 网页 |
+| `clear` | `screen_id`（可选） | 清空当前画面并保持连接 |

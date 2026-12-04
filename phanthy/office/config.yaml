@@ -14,3 +14,7 @@ plugins:
     list_timeout_s: 45      # under Agent Core's 60 s limit for an actuator call
     print_timeout_s: 150
     known_hosts: /opt/phanthy-motus/data/visitor_badge/known_hosts
+  remote_screen:
+    screen_id: ""
+    pair_code: ""
+    paired_file: /opt/phanthy-motus/data/remote_screen/paired.json

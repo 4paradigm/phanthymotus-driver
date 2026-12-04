@@ -22,10 +22,12 @@ RUN mkdir -p /work/windows/deps && cd /work/windows/deps && \
 
 COPY common/       /work/common/
 COPY windows/      /work/windows/
-COPY main.py device.py frontdesk.py config.yaml /work/
+COPY screen/       /work/screen/
+COPY main.py device.py frontdesk.py remote_screen.py screen_http.py config.yaml /work/
 COPY deploy/       /deploy/
 
 ENV PYTHONUNBUFFERED=1
+ENV RCUTILS_COLORIZED_OUTPUT=0
 ENV PYTHONPATH=/work
 
 EXPOSE 15750
