@@ -11,6 +11,8 @@ from uuid import uuid4
 from agilex.piper.camera_worker import MAX_FRAME_BYTES
 
 MAX_DURATION_S = 30
+DEFAULT_RECORDING_FPS = 15
+MAX_RECORDING_FPS = 30
 ENCODE_TIMEOUT_S = 20
 MAX_CAPTURE_BYTES = 64 * 1024 * 1024
 MAX_SAVED_BYTES = 1024 * 1024 * 1024
@@ -18,9 +20,13 @@ FRAME_MAX_AGE_S = 2
 
 
 @contextmanager
-def rgb_topic(ros2, topic):
-    if ros2 is None or ros2.ctx_core is None:
-        raise RuntimeError("The configured RGB topic requires the Core ROS context.")
+def rgb_topic(ros2, topic, domain):
+    if ros2 is None:
+        raise RuntimeError("The configured RGB topic requires ROS.")
+    context, executor = ((ros2.ctx_robot, ros2.executor_robot) if domain == "robot"
+                         else (ros2.ctx_core, ros2.executor_core))
+    if context is None:
+        raise RuntimeError(f"The configured RGB topic requires the {domain} ROS context.")
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import CompressedImage
@@ -43,11 +49,11 @@ def rgb_topic(ros2, topic):
             return frame if frame and 0 <= time.time() - frame[1] <= FRAME_MAX_AGE_S else None
 
     with ExitStack() as cleanup:
-        node = Node("piper_media_" + uuid4().hex, context=ros2.ctx_core)
+        node = Node("piper_media_" + uuid4().hex, context=context)
         cleanup.callback(node.destroy_node)
         node.create_subscription(CompressedImage, topic, receive, qos_profile_sensor_data)
-        ros2.executor_core.add_node(node)
-        cleanup.callback(ros2.executor_core.remove_node, node)
+        executor.add_node(node)
+        cleanup.callback(executor.remove_node, node)
         yield latest
 
 
@@ -107,8 +113,11 @@ def record_video(latest, fps, data_dir, duration, cancel, lifecycle):
         source, target = Path(work) / "frames.mjpeg", Path(work) / "video.mp4"
         start = time.monotonic()
         size = 0
+        unique_source_frames = 0
+        last_stamp = None
+        frames = duration * fps
         with source.open("wb") as stream:
-            for index in range(duration * fps):
+            for index in range(frames):
                 cancel.wait(max(0., start + index / fps - time.monotonic()))
                 _check_cancelled(cancel)
                 if time.monotonic() >= start + duration:
@@ -116,7 +125,10 @@ def record_video(latest, fps, data_dir, duration, cancel, lifecycle):
                 frame = latest()
                 if frame is None:
                     raise RuntimeError("The RGB camera stopped providing fresh frames.")
-                payload, _ = frame
+                payload, stamp = frame
+                if stamp != last_stamp:
+                    unique_source_frames += 1
+                    last_stamp = stamp
                 size += len(payload)
                 if size > MAX_CAPTURE_BYTES:
                     raise RuntimeError("Recording is too large. Use a shorter duration.")
@@ -131,4 +143,5 @@ def record_video(latest, fps, data_dir, duration, cancel, lifecycle):
             _check_cancelled(cancel)
             target.replace(output)
     return {"state": "completed", "media_type": "video", "filename": output.name,
-            "file_path": str(output), "duration_s": duration, "size_bytes": video_size}
+            "file_path": str(output), "duration_s": duration, "size_bytes": video_size,
+            "fps": fps, "frames": frames, "unique_source_frames": unique_source_frames}

@@ -13,7 +13,10 @@ import time
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema
-from agilex.piper.camera_recording import MAX_DURATION_S, ENCODE_TIMEOUT_S, record_video, rgb_topic, wait_for_frame
+from agilex.piper.camera_recording import (
+    DEFAULT_RECORDING_FPS, ENCODE_TIMEOUT_S, MAX_DURATION_S, MAX_RECORDING_FPS,
+    record_video, rgb_topic, wait_for_frame,
+)
 from agilex.piper.intent_control import CONTROL, IntentControlPlugin, public_error
 from agilex.piper.intent_motion import (DirectionUnavailable, checked_state, cartesian_start_check,
                                        end_pose, JOG_SPEED_PERCENT)
@@ -48,20 +51,27 @@ class UnifiedControlPlugin(IntentControlPlugin):
         self.completions = ActionCompletions(self)
         self.color_camera = None
         self._record_cancel = None
-        self.media_topic = self.config.get('camera', {}).get('media_topic', '')
+        camera = self.config.get('camera', {})
+        self.media_topic = camera.get('media_topic', '')
         if not isinstance(self.media_topic, str) or (self.media_topic and
                 not re.fullmatch(r'(?:/[A-Za-z_][A-Za-z0-9_]*)+', self.media_topic)):
             raise ValueError('camera.media_topic must be empty or an absolute ROS topic.')
+        self.media_source_domain = camera.get('media_source_domain', 'core')
+        if self.media_source_domain not in ('core', 'robot'):
+            raise ValueError('camera.media_source_domain must be core or robot.')
+        self.recording_fps = camera.get('recording_fps', DEFAULT_RECORDING_FPS)
+        if type(self.recording_fps) is not int or not 1 <= self.recording_fps <= MAX_RECORDING_FPS:
+            raise ValueError(f'camera.recording_fps must be an integer from 1 to {MAX_RECORDING_FPS}.')
 
     @contextmanager
     def _media_source(self):
         if self.media_topic:
-            with rgb_topic(self.ros2, self.media_topic) as latest:
-                yield latest, 10
+            with rgb_topic(self.ros2, self.media_topic, self.media_source_domain) as latest:
+                yield latest, self.recording_fps
         else:
             if self.color_camera is None or not self.color_camera.settings['enabled']:
                 raise RuntimeError('Start On camera or configure an existing RGB topic before recording.')
-            yield self.color_camera.latest_frame, min(self.color_camera.settings['fps'], 10)
+            yield self.color_camera.latest_frame, min(self.color_camera.settings['fps'], self.recording_fps)
 
     def _capture_from_topic(self, args):
         if not self.camera_enabled:

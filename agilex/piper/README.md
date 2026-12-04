@@ -74,11 +74,18 @@ frames arrive.
 
 **Camera and photos** supports **Capture** (JPEG) and **Record video** (silent
 H.264 MP4). Choose 1–30 seconds for a video (default 5) and confirm capture.
-Both actions require `PIPER_CAMERA_ENABLED=1`. Set `camera.media_topic` to
-an existing Core-domain `sensor_msgs/CompressedImage` JPEG topic to reuse its
-fresh frames for both actions. The source must stay running, for example an
-ALOHA camera relay. With this setting empty, Capture uses the local snapshot
-configuration and Record video uses the running **On camera** stream.
+Both actions require `PIPER_CAMERA_ENABLED=1`. Set `camera.media_topic` to an
+existing `sensor_msgs/CompressedImage` JPEG topic. Choose its ROS domain with
+`camera.media_source_domain` (`core` by default or `robot`). For the native
+ALOHA front feed, use `robot`, `ros.robot_domain_id: 222`, and
+`/camera_f/color/image_raw/compressed`. With no topic configured, Capture uses
+the local snapshot configuration and Record video uses the running **On camera**
+stream.
+
+Set `camera.recording_fps` to 1–30 (default 15). When recording from **On camera**,
+the configured live rate also caps the recording rate. The result reports the
+encoded frame count and the number of distinct source frame timestamps. A slow
+source can repeat frames to preserve the requested duration.
 
 Video files are saved under `data_dir/videos`. In asynchronous deployments,
 select **View last result** to see the last action outcome, including the

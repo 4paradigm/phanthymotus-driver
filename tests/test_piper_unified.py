@@ -119,13 +119,13 @@ class UnifiedTests(unittest.TestCase):
 
     def test_video_uses_its_own_cancellation_and_preserves_arm_operation(self):
         self.runtime.camera_enabled = True
-        self.runtime.color_camera.settings['enabled'] = True
+        self.runtime.color_camera.settings.update(enabled=True, fps=30)
         self.runtime.config['async_actions'] = True
         entered = threading.Event()
 
         def record(latest, fps, data_dir, duration, cancel, lifecycle):
             self.assertEqual(latest, self.runtime.color_camera.latest_frame)
-            self.assertEqual(fps, 10)
+            self.assertEqual(fps, 15)
             self.assertEqual(duration, 5)
             entered.set()
             if cancel.wait(3):
