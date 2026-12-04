@@ -119,7 +119,5 @@ plugins:
     enabled: true
   spatial_map:
     enabled: true
-    # Which saved map to visualize; 0 = current active map.
-    map_id: 0
   auto_charging:
     enabled: true

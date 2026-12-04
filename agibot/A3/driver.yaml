@@ -30,7 +30,7 @@ cards:
   - { name: lidar_cloud,   type: sensor }
   - { name: battery,       type: sensor }
   - { name: estop,         type: sensor }
-  - { name: spatial_map,   type: sensor }
+  - { name: spatial_map,   type: actuator }
   - { name: mic,           type: sensor }
   - { name: ext_mic,       type: sensor }
   # --- resources / catalogs ---
