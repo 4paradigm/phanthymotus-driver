@@ -24,7 +24,6 @@ from deep_robotics.s10_pro.depth_projection import (
     validate_cloud_layout, validate_transform,
 )
 from deep_robotics.s10_pro.undistortion import CameraUndistortion, half_fov
-from deep_robotics.s10_pro.cloud_relay import CloudRelay
 from deep_robotics.s10_pro.depth_fusion import fuse_depth_mm
 from deep_robotics.s10_pro.monocular_depth import MonocularDepth
 from deep_robotics.s10_pro import cpu_kernels
@@ -40,8 +39,6 @@ SOURCE_TIMEOUT_S = 3.0
 CAMERA_ID = "deeprobotics/s10_pro/camera_front"
 FRONT_STREAM = "rtsp://10.21.33.103:8554/video4"
 BUNDLED_CALIBRATIONS = Path(__file__).with_name("resource") / "calibration"
-INPUT_ERROR_CODES = (None, "CLOUD_PUBLISHER_UNAVAILABLE", "CLOUD_DATA_TIMEOUT",
-                     "CLOUD_RELAY_FAILED", "CLOUD_RELAY_STALE", "CLOUD_RELAY_DATA_TIMEOUT")
 DEFAULTS = {
     "cloud_topic": "/LIDAR/POINTS", "cloud_frame_id": "",
     "camera_optical_from_cloud": None, "allow_standard_extrinsics": True,
@@ -248,7 +245,7 @@ class FrontDepthPlugin:
     def __init__(self, config, namespace="", nodes=None, *, config_path=None,
                  extrinsics_path=None):
         self.nodes = nodes
-        self._relay_config = config
+        self._deployment_settings = config.get("camera_front_depth", {})
         prefix = f"/{str(namespace).strip('/')}" if namespace else ""
         self.topic = prefix + "/camera_front/depth"
         self.controller = getattr(nodes, "camera_undistortion", None)
@@ -267,14 +264,12 @@ class FrontDepthPlugin:
         self._lifecycle = threading.Lock()
         self._running = False
         self._generation = 0
-        self._worker = self._subscription = self._publisher = None
+        self._worker = self._publisher = None
         self._watchdog = None
         self._source_state = "idle"
         self._last_invalid_cloud_at = None
         self._started_at = self._last_cloud_at = self._observed_frame = None
         self._publisher_count = None
-        self._relay = None
-        self._input_transport = "ros"
         self._last_stamp = None
         self._last_submit = float("-inf")
         self._last_error = None
@@ -282,7 +277,7 @@ class FrontDepthPlugin:
         self._stats = {"received": 0, "published": 0, "dropped": 0, "throttled": 0}
         self._config = copy.deepcopy(DEFAULTS)
         try:
-            self._config = _settings(config.get("camera_front_depth", {}))
+            self._config = _settings(self._deployment_settings)
             if self.path.exists():
                 saved = json.loads(self.path.read_text(encoding="utf-8"))
                 if not isinstance(saved, dict) or saved.get("version") != 1:
@@ -437,13 +432,12 @@ class FrontDepthPlugin:
 
     def _stop_locked(self):
         with self._lock:
+            if self._running:
+                self.nodes.front_depth_input = None
             self._running = False
             self._generation += 1
-            subscription, worker = self._subscription, self._worker
+            worker, self._worker = self._worker, None
             watchdog = self._watchdog
-            relay, self._relay = self._relay, None
-            self._input_transport = "ros"
-            self._subscription = self._worker = None
             self._watchdog = None
             self._source_state = "idle"
             if self._error_code != "CONFIGURATION_INVALID":
@@ -452,16 +446,8 @@ class FrontDepthPlugin:
             if watchdog is not None:
                 self.nodes.robot.destroy_timer(watchdog)
         finally:
-            try:
-                if subscription is not None:
-                    self.nodes.robot.destroy_subscription(subscription)
-            finally:
-                try:
-                    if relay is not None:
-                        relay.close()
-                finally:
-                    if worker is not None:
-                        worker.close()
+            if worker is not None:
+                worker.close()
 
     def _start_capture(self):
         with self._lifecycle:
@@ -488,8 +474,7 @@ class FrontDepthPlugin:
                 raise ValueError("camera_front undistort must be enabled with valid calibration")
             if self.nodes is None:
                 raise ValueError("ROS 2 runtime is unavailable")
-            from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
-            from sensor_msgs.msg import CompressedImage, PointCloud2
+            from sensor_msgs.msg import CompressedImage
             try:
                 if self._publisher is None:
                     self._publisher = self.nodes.bridge.create_publisher(NAME, self.topic, CompressedImage)
@@ -509,10 +494,8 @@ class FrontDepthPlugin:
                     self._worker = DepthWorker(self._receive_result, self._worker_error)
                     self._worker.start()
                     self._running = True
-                self._subscription = self.nodes.robot.create_subscription(
-                    PointCloud2, settings["cloud_topic"],
-                    lambda message: self._receive_cloud(generation, message), self.nodes._sensor_qos,
-                    callback_group=MutuallyExclusiveCallbackGroup())
+                    self.nodes.front_depth_input = (
+                        settings["cloud_topic"], lambda msg: self._receive_cloud(generation, msg))
                 self._watchdog = self.nodes.robot.create_timer(
                     1.0, lambda: self._watch_source(generation))
             except Exception:
@@ -524,10 +507,8 @@ class FrontDepthPlugin:
             if not self._running or generation != self._generation:
                 return
             topic = self._active_config["cloud_topic"]
-            transport = self._input_transport
         try:
-            publishers = (len(self.nodes.robot.get_publishers_info_by_topic(topic))
-                          if transport == "ros" else None)
+            publishers = len(self.nodes.robot.get_publishers_info_by_topic(topic))
         except RuntimeError:
             publishers = None
         with self._lock:
@@ -544,11 +525,6 @@ class FrontDepthPlugin:
                     and time.monotonic() - self._last_invalid_cloud_at <= SOURCE_TIMEOUT_S):
                 # Incorrect but still arriving DDS packets need a source/config fix.
                 return
-            if self._input_transport == "ssh":
-                if self._error_code not in ("CLOUD_RELAY_FAILED", "CLOUD_RELAY_STALE"):
-                    self._error_code = "CLOUD_RELAY_DATA_TIMEOUT"
-                    self._last_error = f"No fresh SSH cloud received from {topic} for more than {SOURCE_TIMEOUT_S:g} seconds"
-                return
             if publishers == 0:
                 self._error_code = "CLOUD_PUBLISHER_UNAVAILABLE"
                 self._last_error = (f"No visible publisher for {topic} in the driver ROS domain. "
@@ -557,34 +533,17 @@ class FrontDepthPlugin:
             else:
                 self._error_code = "CLOUD_DATA_TIMEOUT"
                 self._last_error = f"No valid cloud received from {topic} for more than {SOURCE_TIMEOUT_S:g} seconds"
-            # No factory settings change: the remote process only subscribes.
-            relay = CloudRelay(self._relay_config, topic, self._active_config["rate_hz"],
-                lambda message: self._receive_cloud(generation, message, "ssh"),
-                lambda code, reason: self._relay_error(generation, code, reason))
-            self._relay, self._input_transport = relay, "ssh"
-            try:
-                relay.start()
-            except (OSError, RuntimeError):
-                relay.close()
-                self._relay, self._input_transport = None, "ros"
-                self._error_code, self._last_error = "CLOUD_RELAY_FAILED", "Could not start the SSH cloud reader"
-
-    def _relay_error(self, generation, code, reason):
-        with self._lock:
-            if self._running and generation == self._generation and self._input_transport == "ssh":
-                self._error_code, self._last_error = code, reason
-                self._source_state = "stale"
 
     def _drop(self, reason, code="INVALID_CLOUD"):
         self._stats["dropped"] += 1
         self._last_error = reason
         self._error_code = code
 
-    def _receive_cloud(self, generation, message, transport="ros"):
+    def _receive_cloud(self, generation, message):
         receipt_stamp = divmod(time.time_ns(), 10**9)
         received_monotonic = time.monotonic()
         with self._lock:
-            if not self._running or generation != self._generation or transport != self._input_transport:
+            if not self._running or generation != self._generation:
                 return
             self._stats["received"] += 1
             try:
@@ -617,7 +576,7 @@ class FrontDepthPlugin:
                 now = time.monotonic()
                 self._last_cloud_at = now
                 self._source_state = "live"
-                if self._error_code in INPUT_ERROR_CODES:
+                if self._error_code in ("CLOUD_PUBLISHER_UNAVAILABLE", "CLOUD_DATA_TIMEOUT"):
                     self._last_error = self._error_code = None
                 if not self.controller.active("camera_front"):
                     raise ValueError("camera_front undistort is disabled")
@@ -650,12 +609,14 @@ class FrontDepthPlugin:
 
     def _worker_error(self, context, reason):
         with self._lock:
-            if self._running and context["generation"] == self._generation:
+            if (self._running and context["generation"] == self._generation
+                    and self._source_state == "live"):
                 self._drop(str(reason)[:300])
 
     def _receive_result(self, context, packet, stats):
         with self._lock:
-            if not self._running or context["generation"] != self._generation:
+            if (not self._running or context["generation"] != self._generation
+                    or self._source_state != "live"):
                 return
             if (not self.controller.active("camera_front") or
                     context["camera_generation"] != self.controller.generation("camera_front")):
@@ -697,7 +658,7 @@ class FrontDepthPlugin:
                 if self._error_code == "CONFIGURATION_INVALID":
                     if not values:
                         raise DepthError(self._error_code, self._last_error)
-                    settings = _settings(self._relay_config.get("camera_front_depth", {}))
+                    settings = _settings(self._deployment_settings)
                 candidate = _settings({**settings, **values})
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temp = None
@@ -744,8 +705,7 @@ class FrontDepthPlugin:
                       "topic_out": self._topic_outputs()}
             result["input"] = {"state": self._source_state,
                 "executor": executor,
-                "transport": self._input_transport,
-                "relay": self._relay.status() if self._relay is not None else None,
+                "transport": "ros",
                 "cloud_topic": result["config"]["cloud_topic"],
                 "observed_frame_id": self._observed_frame,
                 "expected_frame_id": result["config"]["cloud_frame_id"],

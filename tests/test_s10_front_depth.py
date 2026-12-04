@@ -16,6 +16,8 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import yaml
 
+from test_s10_pro_control import s10_ros
+
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "deep_robotics" / "s10_pro"
 IDENTITY = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
@@ -63,7 +65,7 @@ def rig(tmp_path, monkeypatch):
     from deep_robotics.s10_pro.undistortion import CameraUndistortion
     controller = CameraUndistortion(("camera_front",), config_path=tmp_path / "rgb.json",
                                    map_dir=tmp_path / "maps")
-    publications, subscriptions, destroyed, publishers = [], [], [], []
+    publications, publishers = [], []
     timers, destroyed_timers, publisher_infos = [], [], []
 
     class CompressedImage:
@@ -73,32 +75,8 @@ def rig(tmp_path, monkeypatch):
 
     sensor = ModuleType("sensor_msgs.msg")
     sensor.CompressedImage = CompressedImage
-    sensor.PointCloud2 = type("PointCloud2", (), {})
-    groups = ModuleType("rclpy.callback_groups")
-    groups.MutuallyExclusiveCallbackGroup = type("MutuallyExclusiveCallbackGroup", (), {})
     monkeypatch.setitem(sys.modules, "sensor_msgs.msg", sensor)
-    monkeypatch.setitem(sys.modules, "rclpy.callback_groups", groups)
     monkeypatch.setattr(depth, "DepthWorker", FakeWorker)
-    relays = []
-    class FakeRelay:
-        def __init__(self, config, topic, rate_hz, on_message, on_error):
-            self.topic, self.on_message, self.on_error = topic, on_message, on_error
-            self.alive = False
-            relays.append(self)
-        def start(self):
-            self.alive = True
-        def is_alive(self):
-            return self.alive
-        def close(self):
-            self.alive = False
-        def status(self):
-            return {'state': 'streaming' if self.alive else 'stopped'}
-    monkeypatch.setattr(depth, "CloudRelay", FakeRelay, raising=False)
-
-    def subscribe(message_type, topic, callback, qos, **kwargs):
-        handle = SimpleNamespace(topic=topic, callback=callback, qos=qos)
-        subscriptions.append(handle)
-        return handle
 
     publisher = SimpleNamespace(publish=publications.append)
     def create_publisher(lane, topic, message_type):
@@ -110,22 +88,21 @@ def rig(tmp_path, monkeypatch):
         return timer
 
     nodes = SimpleNamespace(
-        robot=SimpleNamespace(create_subscription=subscribe, destroy_subscription=destroyed.append,
-                              create_timer=create_timer, destroy_timer=destroyed_timers.append,
+        robot=SimpleNamespace(create_timer=create_timer, destroy_timer=destroyed_timers.append,
                               get_publishers_info_by_topic=lambda topic: list(publisher_infos)),
         bridge=SimpleNamespace(create_publisher=create_publisher),
         robot_executor_status=lambda: {"state": "running", "error": None, "thread_alive": True},
-        camera_undistortion=controller, _sensor_qos=object(),
+        camera_undistortion=controller, front_depth_input=None,
         front_camera_frame=lambda: (controller.generation('camera_front'), time.monotonic(), b'front-jpeg'))
     extrinsics_path = tmp_path / "extrinsics.json"
     monkeypatch.setenv("S10_FRONT_CAMERA_EXTRINSICS", str(extrinsics_path))
     plugin = depth.FrontDepthPlugin({}, "robot", nodes, config_path=tmp_path / "depth.json")
     return SimpleNamespace(plugin=plugin, nodes=nodes, controller=controller,
-                           publications=publications, subscriptions=subscriptions,
-                           destroyed=destroyed, path=tmp_path / "depth.json",
+                           publications=publications, receive=lambda msg: nodes.front_depth_input[1](msg),
+                           path=tmp_path / "depth.json",
                            extrinsics_path=extrinsics_path, timers=timers,
                            destroyed_timers=destroyed_timers, publisher_infos=publisher_infos,
-                           relays=relays, publishers=publishers)
+                           publishers=publishers)
 
 
 def deployment_calibration(rig, **changes):
@@ -156,7 +133,7 @@ def test_unavailable_packaged_intrinsics_surfaces_the_resource_reason(rig, monke
     result = rig.plugin.dispatch('start', {})
     assert result['code'] == 'CALIBRATION_INVALID'
     assert reason in result['message']
-    assert not rig.subscriptions
+    assert rig.nodes.front_depth_input is None
 
 
 @pytest.mark.parametrize('frame', [None, (0, 0, b'old-image'), (999, None, b'wrong-generation')])
@@ -164,7 +141,7 @@ def test_standalone_card_rejects_missing_stale_or_wrong_generation_rgb(rig, fram
     configure(rig)
     rig.plugin.dispatch('start', {})
     rig.nodes.front_camera_frame = lambda: frame
-    rig.subscriptions[0].callback(cloud())
+    rig.receive(cloud())
     assert not rig.plugin._worker.jobs
     assert rig.plugin.dispatch('info', {})['error_code'] == 'FRONT_RGB_UNAVAILABLE'
 
@@ -172,7 +149,7 @@ def test_standalone_card_rejects_missing_stale_or_wrong_generation_rgb(rig, fram
 def test_standalone_card_supplies_front_rgb_without_another_card(rig):
     configure(rig)
     rig.plugin.dispatch('start', {})
-    rig.subscriptions[0].callback(cloud())
+    rig.receive(cloud())
     assert rig.plugin._worker.jobs[0]['jpeg'] == b'front-jpeg'
     assert rig.plugin._worker.jobs[0]['rgb_received_monotonic'] > 0
     assert not rig.plugin.get_tool().get('topic_in')
@@ -186,7 +163,7 @@ def test_missing_calibration_is_explicit_and_persists_in_status(rig):
     info = rig.plugin.dispatch("info", {})
     assert info["state"] == "error" and info["error_code"] == "CALIBRATION_MISSING"
     assert info["config"]["camera_optical_from_cloud"] is None
-    assert not rig.subscriptions and not rig.path.exists()
+    assert rig.nodes.front_depth_input is None and not rig.path.exists()
 
 
 def test_default_canvas_start_loads_directed_calibration_readonly(rig):
@@ -194,11 +171,10 @@ def test_default_canvas_start_loads_directed_calibration_readonly(rig):
     before = rig.extrinsics_path.read_bytes()
     result = rig.plugin.dispatch("start", {})
     assert result["state"] == "running", result
-    handle = rig.subscriptions[-1]
-    assert handle.topic == "/LIDAR/POINTS"
+    assert rig.nodes.front_depth_input[0] == "/LIDAR/POINTS"
     message = cloud(frame="lidar_link")
     message.data = struct.pack("<fff", 2, 1, 1)
-    handle.callback(message)
+    rig.receive(message)
     rig.plugin._worker.complete()
     output = rig.publications[-1]
     assert output.header.frame_id == "measured_front_optical"
@@ -228,7 +204,7 @@ def test_confirmed_robot_mounting_record_projects_front_right_and_up(rig):
     message.width = 3
     message.row_step = 36
     message.data = b''.join(struct.pack('<fff', *point) for point in points)
-    rig.subscriptions[-1].callback(message)
+    rig.receive(message)
     plugin._worker.complete()
     depths = struct.unpack('<307200H', zlib.decompress(rig.publications[-1].data))
     assert depths[243 * 640 + 337] == 2000
@@ -323,7 +299,7 @@ def test_missing_or_invalid_standard_profile_is_explicit(rig, monkeypatch, tmp_p
     result = plugin.dispatch('start', {})
     assert result['code'] == code, result
     assert 's10_pro_standard_front.json' in result['message']
-    assert not rig.subscriptions and not rig.relays
+    assert rig.nodes.front_depth_input is None
 
 
 def test_deployment_override_takes_precedence_over_standard_profile(rig, monkeypatch):
@@ -353,7 +329,7 @@ def test_present_invalid_deployment_record_does_not_use_bundled_record(rig, monk
     assert plugin.dispatch('config', {'allow_standard_extrinsics': True})['state'] == 'configured'
     rig.extrinsics_path.write_text('{}')
     assert plugin.dispatch('start', {})['code'] == 'CALIBRATION_INVALID'
-    assert not rig.subscriptions
+    assert rig.nodes.front_depth_input is None
 
 
 def test_standard_profile_is_reloaded_after_stop(rig, monkeypatch, tmp_path):
@@ -419,7 +395,7 @@ def test_invalid_deployment_record_never_falls_back_to_maintenance_config(rig, c
     result = rig.plugin.dispatch("start", {})
     assert result["state"] == "error", result
     assert result["code"] == "CALIBRATION_INVALID"
-    assert not rig.subscriptions and not rig.publications
+    assert rig.nodes.front_depth_input is None and not rig.publications
 
 
 def test_corrupt_or_incomplete_record_is_not_used(rig):
@@ -427,7 +403,7 @@ def test_corrupt_or_incomplete_record_is_not_used(rig):
         rig.extrinsics_path.write_text(contents)
         result = rig.plugin.dispatch("start", {})
         assert result["state"] == "error" and result["code"] == "CALIBRATION_INVALID"
-    assert not rig.subscriptions
+    assert rig.nodes.front_depth_input is None
 
 
 def test_present_deployment_record_owns_topic_and_frame(rig):
@@ -436,7 +412,7 @@ def test_present_deployment_record_owns_topic_and_frame(rig):
     result = rig.plugin.dispatch("start", {})
     assert result["config"]["cloud_topic"] == "/LIDAR/POINTS"
     assert result["config"]["cloud_frame_id"] == "lidar_link"
-    rig.subscriptions[-1].callback(cloud(frame="front_lidar"))
+    rig.receive(cloud(frame="front_lidar"))
     assert not rig.plugin._worker.jobs and not rig.publications
 
 
@@ -447,14 +423,16 @@ def test_record_is_bound_to_configured_front_stream(rig):
         "robot", rig.nodes, config_path=rig.path, extrinsics_path=rig.extrinsics_path)
     result = plugin.dispatch("start", {})
     assert result["state"] == "error" and result["code"] == "CALIBRATION_INVALID"
-    assert not rig.subscriptions
+    assert rig.nodes.front_depth_input is None
 
 
 def test_restart_reloads_record_and_never_reuses_removed_automatic_matrix(rig):
     deployment_calibration(rig)
     assert rig.plugin.dispatch("start", {})["state"] == "running"
+    binding = rig.nodes.front_depth_input
     assert rig.plugin.dispatch("start", {})["state"] == "running"
-    assert len(rig.subscriptions) == 1
+    assert rig.nodes.front_depth_input is binding
+    assert rig.nodes.front_depth_input is not None
     rig.plugin.dispatch("stop", {})
     deployment_calibration(rig, camera_optical_frame_id="new_optical_frame")
     assert rig.plugin.dispatch("start", {})["camera_info"][0]["vendor"]["frame_id"] == "new_optical_frame"
@@ -497,7 +475,7 @@ def test_valid_cloud_recovers_timeout_and_reports_actual_frame(rig, monkeypatch)
     clock[0] = 104.
     rig.timers[0].callback()
     assert rig.plugin.dispatch("info", {})["state"] == "error"
-    rig.relays[0].on_message(cloud())
+    rig.receive(cloud())
     rig.plugin._worker.complete()
     info = rig.plugin.dispatch("info", {})
     assert info["state"] == "running" and info["error_code"] is None
@@ -512,7 +490,7 @@ def test_valid_cloud_recovers_timeout_and_reports_actual_frame(rig, monkeypatch)
 def test_mismatched_frame_is_diagnostic_and_never_replaces_calibrated_frame(rig):
     deployment_calibration(rig)
     rig.plugin.dispatch("start", {})
-    rig.subscriptions[0].callback(cloud(frame="map"))
+    rig.receive(cloud(frame="map"))
     info = rig.plugin.dispatch("info", {})
     assert info["error_code"] == "CLOUD_FRAME_MISMATCH"
     assert info["input"]["observed_frame_id"] == "map"
@@ -540,14 +518,14 @@ def test_watchdog_is_owned_by_session_and_late_callbacks_are_ignored(rig, monkey
     assert rig.plugin.dispatch("info", {})["input"]["state"] == "idle"
 
 
-def test_failed_watchdog_creation_releases_subscription_and_worker(rig):
+def test_failed_watchdog_creation_detaches_depth_input_and_closes_worker(rig):
     configure(rig)
     def fail_timer(*args, **kwargs):
         raise RuntimeError("timer unavailable")
     rig.nodes.robot.create_timer = fail_timer
     result = rig.plugin.dispatch("start", {})
     assert result["state"] == "error" and "timer unavailable" in result["message"]
-    assert rig.destroyed == rig.subscriptions
+    assert rig.nodes.front_depth_input is None
     assert rig.plugin._worker is None
 
 
@@ -561,7 +539,7 @@ def test_repeated_malformed_payloads_never_refresh_valid_input_health(rig, monke
         clock[0] = 100. + index
         message = cloud(sec=10 + index)
         message.data = b'\0' * 3
-        rig.subscriptions[-1].callback(message)
+        rig.receive(message)
     rig.timers[0].callback()
     info = rig.plugin.dispatch("info", {})
     assert info["input"]["last_valid_cloud_age_s"] is None
@@ -577,10 +555,10 @@ def test_valid_throttled_clouds_keep_input_live_at_low_output_rate(rig, monkeypa
     monkeypatch.setattr(module().time, "monotonic", lambda: clock[0])
     rig.publisher_infos.append(SimpleNamespace())
     rig.plugin.dispatch("start", {})
-    rig.subscriptions[-1].callback(cloud())
+    rig.receive(cloud())
     rig.plugin._worker.complete()
     clock[0] = 104.
-    rig.subscriptions[-1].callback(cloud(sec=14))
+    rig.receive(cloud(sec=14))
     rig.timers[0].callback()
     info = rig.plugin.dispatch("info", {})
     assert info["input"]["state"] == "live" and info["error_code"] is None
@@ -593,7 +571,7 @@ def test_throttled_cloud_advances_source_order(rig, monkeypatch):
     clock = [100.]
     monkeypatch.setattr(module().time, "monotonic", lambda: clock[0])
     rig.plugin.dispatch("start", {})
-    receive = rig.subscriptions[-1].callback
+    receive = rig.receive
     receive(cloud(sec=10))
     clock[0] += 0.5
     receive(cloud(sec=12))
@@ -614,97 +592,16 @@ def test_stream_binding_errors_do_not_expose_rtsp_credentials(rig):
     assert "not-a-real-secret" not in result["message"]
 
 
-def test_missing_ros_cloud_automatically_uses_ssh_without_canvas_settings(rig, monkeypatch):
-    deployment_calibration(rig)
-    clock = [100.]
-    monkeypatch.setattr(module().time, 'monotonic', lambda: clock[0])
-    rig.plugin.dispatch('start', {})
-    clock[0] = 104.
-    rig.timers[0].callback()
-    info = rig.plugin.dispatch('info', {})
-    assert info['input']['transport'] == 'ssh'
-    assert len(rig.relays) == 1 and rig.relays[0].topic == '/LIDAR/POINTS'
-    rig.relays[0].on_message(cloud(frame='lidar_link'))
-    rig.plugin._worker.complete()
-    output = rig.publications[-1]
-    assert (output.header.stamp.sec, output.header.stamp.nanosec) == RECEIPT_STAMP
-    assert rig.plugin.dispatch('info', {})['input']['state'] == 'live'
-    assert set(rig.plugin.get_tool()['configSchema']['properties']) == {'rate_hz', 'min_depth_m', 'max_depth_m', 'allow_standard_extrinsics'}
-
-
-def test_healthy_direct_ros_does_not_start_ssh(rig, monkeypatch):
-    configure(rig)
-    clock = [100.]
-    monkeypatch.setattr(module().time, 'monotonic', lambda: clock[0])
-    rig.plugin.dispatch('start', {})
-    clock[0] = 104.
-    rig.subscriptions[0].callback(cloud())
-    rig.timers[0].callback()
-    assert rig.plugin.dispatch('info', {})['input']['transport'] == 'ros'
-    assert not rig.relays
-
-
-def test_missing_calibration_does_not_start_remote_subscription(rig):
-    assert rig.plugin.dispatch('start', {})['code'] == 'CALIBRATION_MISSING'
-    assert not rig.relays
-
-
-def test_ssh_is_single_selected_transport_and_stale_callbacks_cannot_restart_it(rig, monkeypatch):
-    configure(rig)
-    clock = [100.]
-    monkeypatch.setattr(module().time, 'monotonic', lambda: clock[0])
-    rig.plugin.dispatch('start', {})
-    clock[0] = 104.
-    rig.timers[0].callback()
-    rig.timers[0].callback()
-    assert len(rig.relays) == 1
-    relay, worker = rig.relays[0], rig.plugin._worker
-    rig.subscriptions[0].callback(cloud(sec=50))
-    assert not worker.jobs  # Direct DDS cannot race/duplicate the selected SSH input.
-    relay.on_message(cloud(sec=10))
-    assert len(worker.jobs) == 1
-    rig.plugin.dispatch('stop', {})
-    assert not relay.is_alive()
-    relay.on_message(cloud(sec=11))
-    relay.on_error('CLOUD_RELAY_FAILED', 'late failure')
-    assert rig.plugin.dispatch('info', {})['state'] == 'idle'
-    rig.plugin.dispatch('start', {})
-    relay.on_message(cloud(sec=12))
-    assert not rig.plugin._worker.jobs
-    assert rig.plugin.dispatch('info', {})['input']['transport'] == 'ros'
-
-
-def test_relay_errors_are_visible_and_recover_on_valid_input(rig, monkeypatch):
-    configure(rig)
-    clock = [100.]
-    monkeypatch.setattr(module().time, 'monotonic', lambda: clock[0])
-    rig.plugin.dispatch('start', {})
-    clock[0] = 104.
-    rig.timers[0].callback()
-    relay = rig.relays[0]
-    relay.on_error('CLOUD_RELAY_FAILED', 'SSH disconnected')
-    assert rig.plugin.dispatch('info', {})['error_code'] == 'CLOUD_RELAY_FAILED'
-    relay.on_message(cloud())
-    rig.plugin._worker.complete()
-    assert rig.plugin.dispatch('info', {})['error_code'] is None
-    clock[0] = 108.
-    rig.timers[0].callback()
-    assert rig.plugin.dispatch('info', {})['error_code'] == 'CLOUD_RELAY_DATA_TIMEOUT'
-    rig.plugin.dispatch('config', {'rate_hz': 4})
-    assert not relay.is_alive()
-
-
-def test_continuing_calibration_frame_errors_do_not_trigger_transport_fallback(rig, monkeypatch):
+def test_continuing_frame_errors_keep_calibration_diagnostic(rig, monkeypatch):
     configure(rig)
     clock = [100.]
     monkeypatch.setattr(module().time, 'monotonic', lambda: clock[0])
     rig.plugin.dispatch('start', {})
     for instant in (100., 102., 104.):
         clock[0] = instant
-        rig.subscriptions[0].callback(cloud(frame='map'))
+        rig.receive(cloud(frame='map'))
         rig.timers[0].callback()
     assert rig.plugin.dispatch('info', {})['error_code'] == 'CLOUD_FRAME_MISMATCH'
-    assert not rig.relays
 
 
 def configure(rig, **values):
@@ -775,11 +672,11 @@ def test_card_wire_contract_geometry_and_time_provenance(rig):
 
 def test_missing_extrinsic_or_frame_refuses_start_without_io(rig):
     assert rig.plugin.dispatch("start", {})["state"] == "error"
-    assert not rig.subscriptions
+    assert rig.nodes.front_depth_input is None
     rig.plugin.dispatch("config", {"camera_optical_from_cloud": IDENTITY})
     result = rig.plugin.dispatch("start", {})
     assert result["state"] == "error" and "cloud_frame_id" in result["message"]
-    assert not rig.subscriptions
+    assert rig.nodes.front_depth_input is None
 
 
 def test_config_is_atomic_persistent_and_rejects_invalid_values(rig):
@@ -809,7 +706,7 @@ def test_corrupt_saved_config_blocks_capture_until_repaired(rig, monkeypatch):
     assert plugin.dispatch("config", {"instance_id": "saved-card"})["state"] == "error"
     assert rig.path.read_text() == "{"
     assert plugin.dispatch("start", {})["code"] == "CONFIGURATION_INVALID"
-    assert not rig.subscriptions and not rig.relays
+    assert rig.nodes.front_depth_input is None
     restored = plugin.dispatch("config", {"rate_hz": 2})
     assert restored["state"] == "configured"
     assert restored["config"]["allow_standard_extrinsics"] is False
@@ -833,7 +730,7 @@ def test_persist_failure_does_not_apply_new_config(rig, monkeypatch):
     assert result["state"] == "error" and "disk full" in result["message"]
     assert rig.plugin.dispatch("info", {})["config"] == old
     assert rig.plugin._worker is worker and worker.is_alive()
-    assert not rig.destroyed
+    assert rig.nodes.front_depth_input is not None
 
 
 def test_canvas_instance_transport_does_not_become_a_depth_setting(rig):
@@ -854,13 +751,13 @@ def test_canvas_instance_transport_does_not_become_a_depth_setting(rig):
 def test_start_is_lazy_and_idempotent_keeps_receipt_stamp_and_metric_payload(rig, monkeypatch):
     configure(rig)
     rig.plugin.start()  # Bundle startup only advertises the card.
-    assert not rig.subscriptions
+    assert rig.nodes.front_depth_input is None
     assert rig.plugin.dispatch("start", {})["state"] == "running"
+    binding = rig.nodes.front_depth_input
     assert rig.plugin.dispatch("start", {})["state"] == "running"
-    assert len(rig.subscriptions) == 1
-    handle = rig.subscriptions[0]
-    assert handle.topic == "/raw/front" and handle.qos is rig.nodes._sensor_qos
-    handle.callback(cloud())
+    assert rig.nodes.front_depth_input is binding
+    assert rig.nodes.front_depth_input[0] == "/raw/front"
+    rig.receive(cloud())
     worker = rig.plugin._worker
     assert len(worker.jobs) == 1
     monkeypatch.setattr(module().time, "time_ns", lambda: (RECEIPT_STAMP[0] + 1) * 10**9)
@@ -884,7 +781,7 @@ def test_start_is_lazy_and_idempotent_keeps_receipt_stamp_and_metric_payload(rig
 def test_unexpected_frame_and_missing_or_malformed_stamp_are_rejected(rig, bad):
     configure(rig)
     rig.plugin.dispatch("start", {})
-    rig.subscriptions[-1].callback(bad)
+    rig.receive(bad)
     assert not rig.plugin._worker.jobs
     assert rig.plugin.dispatch("info", {})["stats"]["dropped"] == 1
 
@@ -892,15 +789,15 @@ def test_unexpected_frame_and_missing_or_malformed_stamp_are_rejected(rig, bad):
 def test_stop_and_config_discard_in_flight_results_and_do_not_close_shared_nodes(rig):
     configure(rig)
     rig.plugin.dispatch("start", {})
-    old_handle, worker = rig.subscriptions[-1], rig.plugin._worker
-    old_handle.callback(cloud())
+    old_callback, worker = rig.nodes.front_depth_input[1], rig.plugin._worker
+    old_callback(cloud())
     assert rig.plugin.dispatch("stop", {})["state"] == "idle"
     worker.complete()
-    assert not rig.publications and rig.destroyed == [old_handle]
+    assert not rig.publications and rig.nodes.front_depth_input is None
     rig.plugin.dispatch("start", {})
-    old_handle.callback(cloud(sec=11))  # A queued callback from the old session.
+    old_callback(cloud(sec=11))  # A queued callback from the old session.
     assert not rig.plugin._worker.jobs
-    rig.subscriptions[-1].callback(cloud(sec=12))
+    rig.receive(cloud(sec=12))
     worker = rig.plugin._worker
     assert rig.plugin.dispatch("config", {"rate_hz": 4})["state"] == "configured"
     worker.complete()
@@ -911,7 +808,7 @@ def test_stop_and_config_discard_in_flight_results_and_do_not_close_shared_nodes
 def test_camera_geometry_change_drops_old_result_and_blocks_raw_view(rig):
     configure(rig)
     rig.plugin.dispatch("start", {})
-    rig.subscriptions[-1].callback(cloud())
+    rig.receive(cloud())
     worker = rig.plugin._worker
     rig.controller.configure("camera_front", {"undistort": False})
     worker.complete()
@@ -936,7 +833,7 @@ def test_depth_publication_preserves_front_camera_error(rig):
     rig.plugin.dispatch("start", {})
     generation = rig.controller.generation("camera_front")
     rig.controller.record_error("camera_front", generation, "RTSP unavailable")
-    rig.subscriptions[-1].callback(cloud())
+    rig.receive(cloud())
     rig.plugin._worker.complete()
     assert len(rig.publications) == 1
     assert rig.controller.status("camera_front")["error"] == "RTSP unavailable"
@@ -948,7 +845,7 @@ def test_depth_publication_preserves_front_camera_error(rig):
 def test_geometry_change_at_publish_guard_records_drop_and_next_frame_recovers(rig, monkeypatch):
     configure(rig)
     rig.plugin.dispatch('start', {})
-    callback = rig.subscriptions[-1].callback
+    callback = rig.receive
     callback(cloud())
     guard = rig.controller.publish_if_current
 
@@ -980,7 +877,7 @@ def test_geometry_change_at_publish_guard_records_drop_and_next_frame_recovers(r
 def test_repeated_backward_and_stale_source_work_is_not_published(rig, monkeypatch):
     configure(rig)
     rig.plugin.dispatch("start", {})
-    callback = rig.subscriptions[-1].callback
+    callback = rig.receive
     callback(cloud())
     callback(cloud())
     callback(cloud(sec=9))
@@ -991,28 +888,6 @@ def test_repeated_backward_and_stale_source_work_is_not_published(rig, monkeypat
     rig.plugin._worker.complete()
     assert not rig.publications
     assert rig.plugin.dispatch("info", {})["last_error"] == "depth result is stale"
-
-
-def test_failed_subscription_start_closes_owned_worker(rig, monkeypatch):
-    configure(rig)
-    workers = []
-
-    def make_worker(*args):
-        worker = FakeWorker(*args)
-        workers.append(worker)
-        return worker
-
-    def fail_subscription(*args, **kwargs):
-        raise RuntimeError("subscription failed")
-
-    monkeypatch.setattr(module(), "DepthWorker", make_worker)
-    rig.nodes.robot.create_subscription = fail_subscription
-    result = rig.plugin.dispatch("start", {})
-    assert result["state"] == "error" and "subscription failed" in result["message"]
-    assert len(workers) == 1 and not workers[0].is_alive()
-    info = rig.plugin.dispatch("info", {})
-    assert info["state"] == "error" and info["error_code"] == "DEPTH_START_FAILED"
-    assert "subscription failed" in info["last_error"]
 
 
 def _worker_with_constant_monocular_model(jobs, results):
@@ -1228,7 +1103,7 @@ def test_only_filled_stream_uses_original_topic_receipt_stamp_and_estimated_prov
     message = cloud()
     message.width, message.row_step = 2, 24
     message.data = struct.pack("<ffffff", 0, 0, 2, .025, 0, 2)
-    rig.subscriptions[0].callback(message)
+    rig.receive(message)
     job = rig.plugin._worker.jobs[0]
     raw, _ = project_depth(job["cloud"], job["K"], job["transform"])
     filled, _ = fill_depth_holes(raw)
@@ -1255,7 +1130,7 @@ def test_stopped_depth_card_cannot_publish_late_filled_result(rig):
     from deep_robotics.s10_pro.depth_projection import project_depth, fill_depth_holes
     configure(rig)
     rig.plugin.dispatch("start", {})
-    rig.subscriptions[0].callback(cloud())
+    rig.receive(cloud())
     job = rig.plugin._worker.jobs[0]
     raw, stats = project_depth(job["cloud"], job["K"], job["transform"])
     filled, _ = fill_depth_holes(raw)
@@ -1273,15 +1148,14 @@ def test_dds_timeout_recovers_independently_of_processing_errors(rig, monkeypatc
     assert rig.plugin.dispatch('start', {})['state'] == 'running'
     if processing_error == 'rgb':
         rig.nodes.front_camera_frame = lambda: None
-    rig.subscriptions[0].callback(cloud())
+    rig.receive(cloud())
     if processing_error == 'worker':
         worker = rig.plugin._worker
         worker.on_error(worker.jobs[0], 'insufficient LiDAR references')
     rig.nodes.front_camera_frame = frame
     clock[0] += 4
     rig.timers[0].callback()
-    assert len(rig.relays) == 1
-    rig.relays[0].on_message(cloud(sec=11))
+    rig.receive(cloud(sec=11))
     rig.plugin._worker.complete()
     assert rig.plugin.dispatch('info', {})['stats']['published'] == 1
 
@@ -1291,8 +1165,56 @@ def test_invalid_dds_packet_does_not_mask_subsequent_publisher_loss(rig, monkeyp
     clock = [100.]
     monkeypatch.setattr(module().time, 'monotonic', lambda: clock[0])
     rig.plugin.dispatch('start', {})
-    rig.subscriptions[0].callback(cloud(frame='map'))
+    rig.receive(cloud(frame='map'))
     clock[0] += 4
     rig.timers[0].callback()
-    assert len(rig.relays) == 1
     assert rig.plugin.dispatch('info', {})['error_code'] == 'CLOUD_PUBLISHER_UNAVAILABLE'
+
+
+def test_depth_and_display_share_robot_dds_subscription_through_outage(rig, s10_ros, monkeypatch):
+    device, ros2 = s10_ros
+    config = yaml.safe_load((DRIVER / "config.yaml").read_text())
+    nodes = device.S10Nodes(config, "robot", ros2)
+    nodes.camera_undistortion = rig.controller
+    nodes.front_camera_frame = rig.nodes.front_camera_frame
+    nodes.robot_executor_status = rig.nodes.robot_executor_status
+    nodes.robot.create_timer = rig.nodes.robot.create_timer
+    nodes.robot.destroy_timer = rig.nodes.robot.destroy_timer
+    nodes.robot.get_publishers_info_by_topic = rig.nodes.robot.get_publishers_info_by_topic
+    deployment_calibration(rig)
+    depth = module().FrontDepthPlugin(config, "robot", nodes, config_path=rig.path)
+    callbacks = dict(nodes.robot.subscriptions)
+    clock = [100.]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    assert depth.dispatch("start", {})["state"] == "running"
+    assert nodes.robot.subscriptions == callbacks
+    rendered = nodes.lidar_publishers["lidar_cloud"].messages
+    frames = nodes.bridge.publishers["camera_front_depth"].messages
+    raw = callbacks["/LIDAR/POINTS"]
+    aligned = callbacks["/ALIGNED_POINTS"]
+    aligned(cloud(frame="lidar_link"))
+    assert len(rendered) == 1 and not depth._worker.jobs
+    raw(cloud(frame="lidar_link"))
+    depth._worker.complete()
+    assert len(frames) == 1 and len(rendered) == 1
+
+    clock[0] += 4
+    aligned(cloud(sec=11, frame="lidar_link"))
+    rig.timers[-1].callback()
+    # A late worker notification must not clear or mask the DDS outage.
+    depth._worker.on_error(depth._worker.jobs[0], "late projection error")
+    depth._worker.complete()
+    info = depth.dispatch("info", {})
+    assert info["state"] == "error" and info["error_code"] == "CLOUD_PUBLISHER_UNAVAILABLE"
+    assert len(frames) == 1 and len(rendered) == 2
+    raw(cloud(sec=12, frame="lidar_link"))
+    depth._worker.complete()
+    info = depth.dispatch("info", {})
+    assert info["state"] == "running" and info["input"]["state"] == "live"
+    assert info["stats"]["last_source_stamp"] == [12, 123] and len(frames) == 2
+    assert frames[-1].format == "16UC1; compressedDepth zlib"
+    depth.stop()
+    clock[0] += 4
+    raw(cloud(sec=13, frame="lidar_link"))
+    assert nodes.robot.subscriptions == callbacks
+    assert len(rendered) == 3 and len(frames) == 2

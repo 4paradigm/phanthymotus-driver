@@ -98,13 +98,13 @@ def test_s10_factory_installs_guard_before_creating_ros_entities(runtime, monkey
     assert runtime.ros.s10_robot_executor.status()['recoveries'] == 1
 
 
-def test_stop_start_recovers_destroyed_handle_and_resumes_depth_and_ssh_watchdog(
+def test_stop_start_recovers_destroyed_handle_and_resumes_depth_on_shared_dds(
         rig, runtime, monkeypatch):
     rig.nodes.robot_executor_status = runtime.guard.status
     configure(rig)
     assert rig.plugin.dispatch('start', {})['state'] == 'running'
-    old_subscription, old_worker = rig.subscriptions[-1], rig.plugin._worker
-    run_callback(runtime, lambda: old_subscription.callback(cloud()))
+    old_callback, old_worker = rig.nodes.front_depth_input[1], rig.plugin._worker
+    run_callback(runtime, lambda: old_callback(cloud()))
     run_callback(runtime, old_worker.complete)
     assert len(rig.publications) == 1
 
@@ -119,14 +119,14 @@ def test_stop_start_recovers_destroyed_handle_and_resumes_depth_and_ssh_watchdog
     assert runtime.guard.status()['recoveries'] == 1
 
     assert rig.plugin.dispatch('start', {})['state'] == 'running'
-    run_callback(runtime, lambda: old_subscription.callback(cloud(sec=11)))
+    run_callback(runtime, lambda: old_callback(cloud(sec=11)))
     run_callback(runtime, old_worker.complete)
     assert len(rig.publications) == 1
     future = time.monotonic() + 4
     monkeypatch.setattr(time, 'monotonic', lambda: future)
     run_callback(runtime, rig.timers[-1].callback)
-    assert rig.plugin.dispatch('info', {})['input']['transport'] == 'ssh'
-    run_callback(runtime, lambda: rig.relays[-1].on_message(cloud(sec=12)))
+    assert rig.plugin.dispatch('info', {})['error_code'] == 'CLOUD_PUBLISHER_UNAVAILABLE'
+    run_callback(runtime, lambda: rig.receive(cloud(sec=12)))
     # The frame keeps its driver receipt time even if completion runs later.
     monkeypatch.setattr(time, 'time_ns', lambda: (RECEIPT_STAMP[0] + 1) * 10**9)
     run_callback(runtime, rig.plugin._worker.complete)

@@ -2209,6 +2209,7 @@ def test_lidar_source_locks_to_first_valid_configured_stream(monkeypatch):
     nodes._active_lidar_source = None
     nodes._lidar_source_last_seen = {}
     nodes._lidar_topic_stats = {}
+    nodes.front_depth_input = None
     nodes._lidar_source_lock = threading.Lock()
     nodes._stream_lock = threading.Lock()
     nodes._stream_stats = {"lidar_cloud": {"received": 0, "published": 0, "dropped": 0,
@@ -2235,6 +2236,7 @@ def test_lidar_source_fails_over_after_active_source_stales(monkeypatch):
     nodes._active_lidar_source = "/ALIGNED_POINTS"
     nodes._lidar_source_last_seen = {"/ALIGNED_POINTS": time.monotonic() - 1.0}
     nodes._lidar_topic_stats = {}
+    nodes.front_depth_input = None
     nodes._lidar_source_lock = threading.Lock()
     nodes._stream_lock = threading.Lock()
     nodes._stream_stats = {"lidar_cloud": {"received": 0, "published": 0, "dropped": 0,
@@ -2258,6 +2260,7 @@ def test_lidar_preferred_source_immediately_reclaims_stream_after_failover(monke
     nodes._active_lidar_source = "/FULL_CLOUD_MAP"
     nodes._lidar_source_last_seen = {"/FULL_CLOUD_MAP": time.monotonic()}
     nodes._lidar_topic_stats = {}
+    nodes.front_depth_input = None
     nodes._lidar_source_lock = threading.Lock()
     nodes._stream_lock = threading.Lock()
     nodes._stream_stats = {"lidar_cloud": {"received": 0, "published": 0, "dropped": 0,

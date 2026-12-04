@@ -221,6 +221,7 @@ class S10Nodes:
         lidar_topics = [lidar_topics] if isinstance(lidar_topics, str) else list(lidar_topics)
         self._lidar_topics = list(dict.fromkeys(
             topic for topic in lidar_topics if topic != self._lidar_map_topic))
+        self.front_depth_input = None
         self._active_lidar_source = None
         self._lidar_source_last_seen = {}
         self._lidar_topic_stats = {}
@@ -534,6 +535,10 @@ class S10Nodes:
                     self._lidar_source_last_seen[source] = now
             if first_source_sample:
                 print(f"[ros2] first lidar_cloud candidate sample received from {source}", flush=True)
+            # Depth uses the calibrated raw source regardless of the display selection.
+            depth_input = self.front_depth_input
+            if depth_input is not None and source == depth_input[0]:
+                depth_input[1](msg)
             if not selected:
                 return
         self._forward_lidar_packet("lidar_cloud", msg)

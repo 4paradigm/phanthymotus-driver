@@ -287,35 +287,19 @@ idempotent. The packaged standard transform retains the hardware-manual position
 and operator-confirmed orientation. Reprojection and exposure synchronization
 remain unverified; sharing the files does not change that status.
 
-### Automatic point-cloud transport
+### Point-cloud input and recovery
 
-Each start first uses the existing robot-domain ROS subscription. After three
-seconds without valid clouds, the card automatically starts a read-only SSH
-reader on NOS and delivers its samples directly to this card. It does not
-republish `/LIDAR/POINTS` into either ROS domain. A healthy local ROS source
-never starts SSH; after fallback the session keeps SSH as its sole input until
-stop/start, avoiding duplicate input from a recovering DDS connection.
+The front depth card consumes the original PointCloud2 messages from the driver's
+robot-domain DDS subscription for the calibrated topic. The display can select
+another LiDAR source independently. Stopping the depth card releases its worker
+and leaves the shared acquisition running.
 
-The reader reuses `controlled_spatial.ssh_host` / `ssh_user` and existing
-`S10_DRMAP_SSH_HOST`, `S10_DRMAP_SSH_USER`, `S10_DRMAP_PASSWORD` deployment
-settings. It verifies the pinned host key (`S10_SSH_KNOWN_HOSTS`) and uses
-existing key authentication if no password is configured. No canvas settings
-or new credentials are required. It runs the module from memory using the
-already-installed NOS `/opt/ros/jazzy` runtime, in the configured robot domain.
-Localhost-only discovery applies only to this temporary process; factory
-services and DDS configuration are not changed. ROS file logging, rosout,
-parameter-event publication and parameter/type-description services are
-disabled. Stop closes the reader and its owned local SSH process group.
-
-The protocol preserves original frame, source stamp, fields, byte order and
-point bytes across ROS distributions. Each request transfers at most one
-latest sample; subscriber depth is one. Source queue age plus request/response
-time must be at most one second. Startup has a 15-second budget, subsequent
-responses three seconds; disconnected/stalled readers retry after one second.
-Delayed startup samples are discarded. `info.input.transport` reports `ros`
-or `ssh`, with relay state/count under `info.input.relay`. Failures are explicit:
-`CLOUD_RELAY_FAILED`, `CLOUD_RELAY_STALE`, or `CLOUD_RELAY_DATA_TIMEOUT`.
-Missing/invalid extrinsics still fail before any relay starts.
+After three seconds without a valid cloud, the watchdog reports
+`CLOUD_PUBLISHER_UNAVAILABLE` if no publisher is visible or `CLOUD_DATA_TIMEOUT`
+if a publisher is visible but silent. Depth publication resumes on the same DDS
+input when valid, ordered clouds and fresh rectified front RGB are available.
+No card restart is required. `info.input` reports the topic, observed frame,
+publisher count and age of the last valid cloud.
 
 Canvas settings expose `min_depth_m`, `max_depth_m`, `rate_hz`, and
 `allow_standard_extrinsics`.
