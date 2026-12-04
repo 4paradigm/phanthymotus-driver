@@ -13,3 +13,13 @@ represented by joint angles alone.
 
 The remaining camera preview streams are rate-limited before JPEG encoding.
 This bounds queue growth and keeps the latest frame available to the dashboard.
+
+## A3 双臂示教卡 `teach`
+
+在真机首次使用前，由机器人 master 核对控制模式、回起点速度和加速度，并按现有控臂流程停止 MDU 的 motion_player。可先在机器人 ROS 环境运行 `ros2 topic hz /motion/control/arm_joint_state` 和 `ros2 topic echo --once /motion/control/arm_joint_state`，检查频率、时间戳与双臂 14 个关节名称。
+
+`CheckArmCompliance` 在这台 A3 Ultra 上通过 `header.msg` 返回状态。已实测关闭值为 `disabled`，配置的开启值 `enabled` 仍需在现场录制时确认。通用 RPC 成功码本身不能证明柔顺已关闭。其他固件可通过 `plugins.teach` 的 `compliance_field`、`compliance_on_value`、`compliance_off_value` 设置映射；未知回读会报错。
+
+画布操作顺序为 `record(name)` → 查看 `status` 进入 `recording` → 手动拖臂 → `save`。按 `play(name)` 开始后，状态依次为 `approaching`、`playing`、`idle`；异步错误在 `status` 中查看。首次验收选择短时、小幅动作。用 `list`、`info(name)`、`delete(name)` 管理持久化目录中的动作。
+
+`abort` 可在录制、回起点或回放阶段调用。卡片停止发布轨迹，然后下发关闭柔顺并回读。若报告 `fault`，应现场核实手臂状态；通信恢复后可再次调用 `abort` 重试关闭。断电和失联时的停稳行为需按真机控制器配置验收。

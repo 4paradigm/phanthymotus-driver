@@ -194,6 +194,7 @@ FULL_PLUGINS = {
     "estop": {"enabled": True},
     "mc_mode": {"enabled": True},
     "loco": {"enabled": True}, "arm_control": {"enabled": True},
+    "teach": {"enabled": True, "data_dir": "unused-teach-test-directory"},
     "hand_control": {"enabled": True}, "head_control": {"enabled": True},
     "waist_control": {"enabled": True},
     "motion_play": {"enabled": True}, "tts": {"enabled": True},
