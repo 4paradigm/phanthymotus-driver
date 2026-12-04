@@ -4,16 +4,33 @@
 import signal
 import threading
 from http.server import ThreadingHTTPServer
+from ipaddress import ip_address
 
 from common import logsafe
 from common.vendor_runtime import DriverBundle, load_config, make_handler, start_registration
 from device import build_plugins
+from fanshi_callback import CALLBACK_PREFIX, handle_callback, trusted_caller
+from fanshi_message_send import FanshiMessageSendPlugin
 
 DRIVER_ID = "phanthy-office-driver"
 
 
 def make_office_handler(bundle_getter):
     class OfficeHandler(make_handler(bundle_getter, "phanthy-office", DRIVER_ID)):
+        def log_message(self, fmt, *args):
+            # Callback URLs contain a routing secret, including during echostr verification.
+            if CALLBACK_PREFIX not in getattr(self, "requestline", ""):
+                super().log_message(fmt, *args)
+
+        def _callback(self):
+            plugin = next(p for p in bundle_getter().plugins if p.PREFIX == FanshiMessageSendPlugin.PREFIX)
+            handle_callback(self, plugin)
+
+        def do_GET(self):
+            if self.path.startswith(CALLBACK_PREFIX):
+                return self._callback()
+            super().do_GET()
+
         def do_POST(self):
             # Read multipart uploads before the MCP handler consumes the body
             # or rejects /file/upload. Keep this addition local to Office.
@@ -24,6 +41,21 @@ def make_office_handler(bundle_getter):
             if file_intake.serve_upload(self, max_bytes=MAX_IMAGE_BYTES,
                                        validate_file=validate_image_upload):
                 return
+            if self.path.startswith(CALLBACK_PREFIX):
+                return self._callback()
+            if self.path == "/mcp" and (self.headers.get("Origin")
+                                        or not ip_address(self.client_address[0]).is_loopback):
+                expected = file_intake.access_token()
+                try:
+                    file_intake.check_token(self.headers.get("X-Access-Token"), expected)
+                    trusted = bool(expected)
+                except (file_intake.IntakeError, TypeError):
+                    trusted = False
+                context = trusted_caller.set(trusted)
+                try:
+                    return super().do_POST()
+                finally:
+                    trusted_caller.reset(context)
             super().do_POST()
 
     return OfficeHandler

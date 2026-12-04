@@ -6,7 +6,7 @@ hardware_model: "office"
 image_name: phanthy-office
 port: 15750
 mcp_url: "http://localhost:15750/mcp"
-description: "通用办公室能力：范式+群文字、图片和群内 @ 消息发送；通过 SSH 查询前台当天未入场访客并打印访客贴。群发不依赖具体机型，也不需要配置前台电脑。"
+description: "范式+群消息卡片支持发送文字、图片及群内 @，并读取发给本机群机器人的回调消息。访客卡可经 SSH 查询当天未入场访客并打印访客贴。"
 build_context_extras:
   - ../../common
 cards:

@@ -18,6 +18,10 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+CALLBACK_SPEC = importlib.util.spec_from_file_location("fanshi_callback", ROOT / "phanthy/office/fanshi_callback.py")
+callback = importlib.util.module_from_spec(CALLBACK_SPEC)
+CALLBACK_SPEC.loader.exec_module(callback)
+callback = sys.modules.setdefault("fanshi_callback", callback)
 SPEC = importlib.util.spec_from_file_location(
     "office_fanshi_under_test",
     ROOT / "phanthy/office/fanshi_message_send.py")
@@ -264,11 +268,11 @@ class SplitSendTests(unittest.TestCase):
         tool = self.plugin.get_tool()
         self.assertEqual(tool["name"], "fanshi_message_send")
         self.assertEqual(tool["inputSchema"]["properties"]["action"]["enum"],
-                         ["send", "result", "config", "start", "stop", "info"])
+                         ["send", "receive", "result", "config", "start", "stop", "info"])
         self.assertEqual(tool["inputSchema"]["properties"]["image_path"]["uploadTo"], "mcp")
         self.assertEqual(tool["inputSchema"]["x-completion"]["actions"], ["send"])
         self.assertEqual(tool["inputSchema"]["x-action-params"]["config"]["params"],
-                         ["webhook_url", "group_id"])
+                         ["webhook_url", "group_id", "robot_account", "callback_key", "encoding_aes_key"])
 
     def test_yaml_configuration_still_requires_explicit_start(self):
         plugin = card.FanshiMessageSendPlugin(self.config)
@@ -447,6 +451,175 @@ class OfficeIntegrationTests(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
             thread.join(3)
+
+
+class GroupReceiveTests(unittest.TestCase):
+    def setUp(self):
+        main, device, _ = load_office()
+        bundle = main.DriverBundle(device.build_plugins({}))
+        self.plugin = next(p for p in bundle.plugins if p.PREFIX == "fanshi_message_send")
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), main.make_office_handler(lambda: bundle))
+        thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.config = self.settings(1)
+        self.assertTrue(self.call("config", **self.config)["ok"])
+
+    @staticmethod
+    def settings(number):
+        return {"robot_account": f"test_robot_{number}", "callback_key": f"{number:048x}",
+                "encoding_aes_key": base64.urlsafe_b64encode(bytes([number]) * 16).decode().rstrip("="),
+                "webhook_url": f"https://example.invalid/robot/{number}", "group_id": "815"}
+
+    @staticmethod
+    def path(config):
+        return "/fanshi/callback/{robot_account}/{callback_key}".format(**config)
+
+    def http(self, method, path, body=None, mime="application/octet-stream", headers=None):
+        conn = HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+        try:
+            conn.request(method, path, body, {"Content-Type": mime, **(headers or {})})
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    def call(self, action, headers=None, **args):
+        rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "fanshi_message_send", "arguments": {"action": action, **args}}}
+        status, raw = self.http("POST", "/mcp", json.dumps(rpc).encode(), "application/json", headers)
+        self.assertEqual(status, 200)
+        return json.loads(json.loads(raw)["result"]["content"][0]["text"])
+
+    @staticmethod
+    def encrypted(config, event):
+        from cryptography.hazmat.primitives import padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        data = json.dumps(event, ensure_ascii=False).encode("utf-8")
+        padder = padding.PKCS7(128).padder()
+        plaintext = padder.update(data) + padder.finalize()
+        key = base64.urlsafe_b64decode(config["encoding_aes_key"] + "==")
+        encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+        return base64.urlsafe_b64encode(encryptor.update(plaintext) + encryptor.finalize()).rstrip(b"=")
+
+    @staticmethod
+    def event(msg_id=1644272439386033323, group=815):
+        return {"eventtype": "MESSAGE_RECEIVE", "groupid": group,
+                "message": {"header": {"fromuserid": "tester", "toid": group, "totype": "GROUP",
+                                       "messageid": msg_id},
+                            "body": [{"type": "AT"}, {"type": "TEXT", "content": "收到吗？"}]}}
+
+    def test_documented_cipher_vector(self):
+        # Published interoperability example from the vendor's group robot guide.
+        key = callback._decode64(b"96Y9Ja02DB9ndicAimsFiD")
+        self.assertEqual(callback._decrypt(b"nQlMbovD63vlbPYE_ULyxg", key), b"HelloWorld")
+
+    def test_echo_before_start_and_no_secret_in_responses_or_logs(self):
+        path = self.path(self.config)
+        with patch("builtins.print") as printed:
+            self.assertEqual(self.http("GET", path + "?echostr=A%2B%2F%3D"), (200, b"A+/="))
+            self.assertEqual(self.http("POST", path, b"echostr=A%2B%2F%3D",
+                                       "application/x-www-form-urlencoded"), (200, b"A+/="))
+            self.assertEqual(self.http("GET", self.path(self.settings(2)) + "?echostr=test")[0], 404)
+            self.assertEqual(self.http("POST", path, self.encrypted(self.config, self.event()))[0], 503)
+        diagnostics = str(printed.call_args_list) + str(self.call("info")) + str(self.call("receive"))
+        for field in ("encoding_aes_key", "callback_key", "webhook_url"):
+            self.assertNotIn(self.config[field], diagnostics)
+
+    def test_five_bindings_own_their_webhook_and_inbox(self):
+        with patch.object(card, "_post_json", return_value=GOOD) as post, patch.object(card, "_complete"):
+            prev = None
+            for n in range(1, 6):
+                cfg = self.settings(n)
+                with self.subTest(robot=n):
+                    self.assertTrue(self.call("config", **cfg)["ok"])
+                    self.assertTrue(self.call("start")["ok"])
+                    self.assertEqual(self.call("receive")["messages"], [])
+                    raw = self.encrypted(cfg, self.event())
+                    if prev:
+                        self.assertEqual(self.http("POST", self.path(prev), raw)[0], 404)
+                        self.assertEqual(self.http("POST", self.path(cfg), self.encrypted(prev, self.event()))[0], 400)
+                    for _ in range(2):
+                        self.assertEqual(self.http("POST", self.path(cfg), raw), (200, b""))
+                    page = self.call("receive", robot_account="other")
+                    self.assertEqual(page["robot_account"], cfg["robot_account"])
+                    self.assertEqual(page["messages"], [{"message_id": "1644272439386033323", "group_id": "815",
+                                      "from_userid": "tester", "text": "收到吗？", "text_truncated": False,
+                                      "types": ["AT", "TEXT"]}])
+                    self.assertEqual(self.call("receive", after_id=page["next_after_id"])["messages"], [])
+                    queued = self.call("send", text="reply", robot_account="other", group_id=1)
+                    self.plugin._worker_thread.join(2)
+                    self.assertEqual(self.call("result", action_id=queued["action_id"])["status"], "accepted")
+                    self.assertEqual(post.call_args.args[0], cfg["webhook_url"])
+                    self.assertEqual(post.call_args.args[1]["message"]["header"]["toid"], [815])
+                    prev = cfg
+
+    def test_wrong_group_bad_payload_and_oversized_headers(self):
+        self.call("start")
+        path = self.path(self.config)
+        self.assertEqual(self.http("POST", path, self.encrypted(self.config, self.event(group=999)))[0], 200)
+        conflict = self.event()
+        conflict["message"]["header"]["toid"] = 999
+        self.assertEqual(self.http("POST", path, self.encrypted(self.config, conflict))[0], 200)
+        for raw in (b"!", self.encrypted(self.config, {"eventtype": "MESSAGE_RECEIVE", "groupid": 815})):
+            self.assertEqual(self.http("POST", path, raw)[0], 400)
+        self.assertEqual(self.http("POST", path, b"", headers={"Content-Length": "999999999"})[0], 413)
+        self.assertEqual(self.call("receive")["messages"], [])
+
+    def test_only_addressed_robot_accepts_a_callback_in_a_shared_group(self):
+        configs = [self.settings(n) for n in range(1, 6)]
+        robots = [card.FanshiMessageSendPlugin(cfg) for cfg in configs]
+        for plugin in robots:
+            self.assertTrue(plugin.dispatch("start", {})["ok"])
+        for index, cfg in enumerate(configs):
+            raw = self.encrypted(cfg, self.event(msg_id=index + 100))
+            for recipient, plugin in enumerate(robots):
+                snapshot = plugin.callback_binding(self.path(cfg))
+                if recipient != index:
+                    self.assertIsNone(snapshot)
+                    continue
+                binding, generation = snapshot
+                self.assertEqual(plugin.accept_callback(generation, callback.decode_event(raw, binding.aes_key)), 200)
+        for index, plugin in enumerate(robots):
+            messages = plugin.dispatch("receive", {})["messages"]
+            self.assertEqual([m["message_id"] for m in messages], [str(index + 100)])
+
+    def test_bounded_cursor_and_reconfigure_while_callback_in_flight(self):
+        self.call("start")
+        _, generation = self.plugin.callback_binding(self.path(self.config))
+        for n in range(card.INBOX_SIZE + 1):
+            self.assertEqual(self.plugin.accept_callback(generation, self.event(n)), 200)
+        self.assertEqual(self.call("receive", after_id="0")["status"], "cursor_expired")
+        page = self.call("receive", limit=2)
+        self.assertEqual([item["message_id"] for item in page["messages"]], ["1", "2"])
+        self.assertTrue(page["has_more"])
+        self.assertFalse(self.call("receive", limit=-1)["ok"])
+        self.assertEqual(self.call("stop")["state"], "idle")
+        self.assertTrue(self.call("config", **self.settings(2))["ok"])
+        self.call("start")
+        self.assertEqual(self.plugin.accept_callback(generation, self.event()), 503)
+        self.assertEqual(self.call("receive")["messages"], [])
+
+    def test_remote_mcp_requires_auth_for_bound_card(self):
+        from common import file_intake
+        self.call("start")
+        main_globals = self.server.RequestHandlerClass.do_POST.__globals__
+        from ipaddress import ip_address
+        with patch.object(file_intake, "access_token", return_value="local-test-token"):
+            self.assertFalse(self.call("receive", headers={"Origin": "https://example.invalid"})["ok"])
+            with patch.dict(main_globals, {"ip_address": lambda _: ip_address("192.0.2.1")}):
+                for action in ("receive", "info", "stop"):
+                    self.assertFalse(self.call(action)["ok"])
+                self.assertTrue(self.call("receive", headers={"X-Access-Token": "local-test-token"})["ok"])
+
+    def test_incomplete_binding_fails_closed(self):
+        self.call("start")
+        for changes in ({"encoding_aes_key": ""}, {"callback_key": "too_short"}, {"robot_account": "../other"}):
+            self.assertFalse(self.call("config", **{**self.config, **changes})["ok"])
+            self.assertFalse(self.call("start")["ok"])
+            self.assertEqual(self.http("GET", self.path(self.config) + "?echostr=x")[0], 404)
 
 
 class OfficeUploadTests(unittest.TestCase):

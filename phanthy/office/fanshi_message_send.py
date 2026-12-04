@@ -1,4 +1,4 @@
-"""Robot-independent Fanshi+ group sender in the Phanthy Office MCP driver."""
+"""Robot-independent Fanshi+ group messaging in the Phanthy Office MCP driver."""
 import base64
 from collections import OrderedDict, deque
 import copy
@@ -9,14 +9,24 @@ import re
 import ssl
 import threading
 import time
+from typing import NamedTuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, HTTPSHandler, build_opener
 from uuid import uuid4
 
+from fanshi_callback import Binding, group_message, trusted_caller
+
 
 # Base64 must be strictly below 1,000,000 bytes: 4 * ceil(n / 3).
 MAX_IMAGE_BYTES = 749_997
+INBOX_SIZE = 128
+
+
+class Settings(NamedTuple):
+    webhook_url: str
+    group_id: int
+    binding: Binding | None
 
 
 def _validate_image_bytes(filename, raw):
@@ -43,7 +53,7 @@ def validate_image_upload(filename, stream):
 
 
 def _reply(status, message, **extra):
-    result = {"ok": status in ("accepted", "queued", "sending", "ready", "idle", "configured"),
+    result = {"ok": status in ("accepted", "queued", "sending", "ready", "idle", "configured", "received"),
               "status": status, "message": message, **extra}
     if not result["ok"]:
         result.update(state="error", error=message)
@@ -182,6 +192,7 @@ class FanshiMessageSendPlugin:
         self._busy = False
         self._recent = deque()
         self._jobs = OrderedDict()
+        self._inbox = OrderedDict()
         self._worker_thread = None
         self._image_roots = (Path("/opt/phanthy-motus/data/images"),
                              Path(os.environ.get("FILE_INTAKE_DIR", "/work/uploads")))
@@ -197,6 +208,7 @@ class FanshiMessageSendPlugin:
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
             "description": (
                 "向预先配置的范式+群发送文字和可选单张图片、@一个成员。"
+                "开通群机器人回调后，receive 读取群内发给本机的消息，可按游标继续读取。"
                 "同时提供文字和图片时，依次发送两条消息，用同一 action_id 跟踪。"
                 "全部 accepted 才表示整组被接受；partial 表示部分成功，勿整组重发。"
                 "无需原消息 ID。send 返回 queued 只表示已排队；等待完成回执，"
@@ -206,20 +218,25 @@ class FanshiMessageSendPlugin:
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["send", "result", "config", "start", "stop", "info"]},
+                    "action": {"type": "string", "enum": ["send", "receive", "result", "config", "start", "stop", "info"]},
                     "text": {"type": "string", "description": "文字；文字和图片至少提供一种"},
                     "image_path": {"type": "string", "format": "file", "uploadTo": "mcp",
                                    "accept": ".jpg,.jpeg,.png", "description": "驱动可读取的图片路径"},
                     "at_userid": {"type": "string", "description": "可选：群内 @ 一个真实成员 userid，不是私聊"},
                     "action_id": {"type": "string", "description": "result 查询使用 send 返回的 action_id"},
+                    "after_id": {"type": "string", "description": "从上次 receive 返回的 next_after_id 之后读取，首次留空"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 32, "default": 10,
+                              "description": "一次读取的最大消息数"},
                 },
                 "required": ["action"],
                 "x-action-params": {
                     "send": {"params": ["text", "image_path", "at_userid"], "description": "发送群消息"},
+                    "receive": {"params": ["after_id", "limit"], "description": "读取投给本机群机器人的消息"},
                     "result": {"params": ["action_id"], "description": "查询本次发送结果"},
-                    "config": {"params": ["webhook_url", "group_id"], "description": "配置范式+群消息发送"},
-                    "start": {"params": [], "description": "启动群消息发送，不发送测试消息"},
-                    "stop": {"params": [], "description": "停止新的发送，已提交消息无法撤回"},
+                    "config": {"params": ["webhook_url", "group_id", "robot_account", "callback_key", "encoding_aes_key"],
+                               "description": "配置本机的发送 Webhook 和可选接收绑定"},
+                    "start": {"params": [], "description": "启用群消息收发"},
+                    "stop": {"params": [], "description": "停止群消息收发"},
                     "info": {"params": [], "description": "查看配置和运行状态，不返回密钥"},
                 },
                 "x-completion": {"actions": ["send"], "timeout": 45},
@@ -231,6 +248,12 @@ class FanshiMessageSendPlugin:
                                     "x-sensitive": True, "description": "完整 HTTPS Webhook"},
                     "group_id": {"type": "string", "scope": "shared", "pattern": "^[0-9]+$",
                                  "x-sensitive": True, "description": "目标群数字 ID，禁止留空"},
+                    "robot_account": {"type": "string", "scope": "shared", "x-sensitive": True,
+                                      "description": "开通接收时，填本机群机器人所属的范式+账号，用于路由回调"},
+                    "callback_key": {"type": "string", "scope": "shared", "format": "password", "x-sensitive": True,
+                                     "description": "本机专属的随机回调路径密钥，32–128 位 URL 安全字符"},
+                    "encoding_aes_key": {"type": "string", "scope": "shared", "format": "password", "x-sensitive": True,
+                                         "description": "复制本机对应群机器人的 EncodingAESKey"},
                 },
                 "required": ["webhook_url", "group_id"],
             },
@@ -268,7 +291,45 @@ class FanshiMessageSendPlugin:
             raise ValueError()
         if isinstance(group, bool) or not re.fullmatch(r"[0-9]{1,20}", str(group)) or int(group) <= 0:
             raise ValueError()
-        return url, int(group)
+        return Settings(url, int(group), Binding.from_config(args))
+
+    def callback_binding(self, path):
+        with self._lock:
+            binding = self._settings.binding if self._settings else None
+            if binding and binding.matches(path):
+                return binding, self._generation
+            return None
+
+    def accept_callback(self, generation, event):
+        with self._lock:
+            if not self._active or generation != self._generation:
+                return 503
+            settings = self._settings
+            if not settings or not settings.binding:
+                return 404
+            message = group_message(event, settings.group_id)
+            if message and message["message_id"] not in self._inbox:
+                self._inbox[message["message_id"]] = message
+                if len(self._inbox) > INBOX_SIZE:
+                    self._inbox.popitem(last=False)
+            return 200
+
+    def _receive(self, args):
+        with self._lock:
+            if not self._active or not self._settings or not self._settings.binding:
+                return _reply("failed", "请先保存本机接收配置并启动卡片。")
+            after = args.get("after_id", "")
+            limit = args.get("limit", 10)
+            if not isinstance(after, str) or type(limit) is not int or not 1 <= limit <= 32:
+                return _reply("failed", "after_id 须为字符串，limit 须为 1–32 的整数。")
+            ids = list(self._inbox)
+            if after and after not in self._inbox:
+                return _reply("cursor_expired", "此游标已过期，清空 after_id 可从现存最早一条读取。")
+            start = ids.index(after) + 1 if after else 0
+            page = ids[start:start + limit]
+            return _reply("received", "已读取当前收件箱。", robot_account=self._settings.binding.account,
+                          messages=[copy.deepcopy(self._inbox[key]) for key in page],
+                          next_after_id=page[-1] if page else after, has_more=start + len(page) < len(ids))
 
     def _image_base64(self, raw_path):
         if not isinstance(raw_path, str) or not raw_path.startswith("/"):
@@ -313,7 +374,7 @@ class FanshiMessageSendPlugin:
             else:
                 attempted = True
                 try:
-                    outcome = _interpret(*_post_json(settings[0], request))
+                    outcome = _interpret(*_post_json(settings.webhook_url, request))
                 except (OSError, URLError, ValueError):
                     outcome = _reply("unknown", "网络错误或超时；未自动重试，请先核对群聊。")
                 except Exception:
@@ -353,9 +414,22 @@ class FanshiMessageSendPlugin:
             print(f"[fanshi_message_send] action_id={action_id} ACP_callback_failed; use result", flush=True)
 
     def dispatch(self, action, args):
+        if trusted_caller.get():
+            return self._dispatch(action, args)
+        # Keep a legacy remote call on the same (send-only) binding it checked.
+        with self._lock:
+            enabling = action == "config" and any(
+                args.get(k) for k in ("robot_account", "callback_key", "encoding_aes_key"))
+            if action == "receive" or enabling or (self._settings and self._settings.binding):
+                return _reply("failed", "请通过本机画布或已认证的 MCP 连接操作已绑定的群机器人。")
+            return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
+        if action == "receive":
+            return self._receive(args)
         if action == "stop":
             self.stop()
-            return _reply("idle", "已停止新发送；已提交的平台消息无法撤回。", state="idle")
+            return _reply("idle", "已停止收发新消息。", state="idle")
         if action in ("config", "start", "info", "result"):
             with self._lock:
                 if action == "config":
@@ -363,22 +437,27 @@ class FanshiMessageSendPlugin:
                         settings = self._validate_config(args)
                     except (ValueError, TypeError):
                         self._settings = None
+                        self._inbox.clear()
                         self._active = False
                         self._generation += 1
-                        return _reply("failed", "配置无效：需要完整 HTTPS Webhook 和正整数群 ID。", adapter_ok=False)
+                        return _reply("failed", "请核对 HTTPS Webhook、群 ID。启用接收时须同时填写账号、回调路径密钥和 EncodingAESKey。", adapter_ok=False)
                     if settings != self._settings:
                         self._settings = settings
+                        self._inbox.clear()
                         self._generation += 1
                         self._active = False
-                    return _reply("configured", "配置已校验，启动后可发送。", adapter_ok=True)
+                    return _reply("configured", "本机配置已校验。", adapter_ok=True)
                 if action == "start":
                     if self._settings is None:
                         return _reply("failed", "请先保存 Webhook 和目标群配置。")
                     self._active = True
                     return _reply("ready", "已就绪，启动操作没有发送消息。", state="ready")
                 if action == "info":
+                    binding = self._settings.binding if self._settings else None
                     return {"state": "ready" if self._active else "idle", "busy": self._busy,
-                            "configured": self._settings is not None, "topic_in": [], "topic_out": []}
+                            "configured": self._settings is not None, "robot_account": binding.account if binding else "",
+                            "receive_enabled": bool(binding and self._active), "inbox_count": len(self._inbox),
+                            "topic_in": [], "topic_out": []}
                 action_id = args.get("action_id", "")
                 if not isinstance(action_id, str) or action_id not in self._jobs:
                     return _reply("unknown", "该发送记录不存在或已过期；先查看群聊，不要自动重发。")
@@ -390,7 +469,7 @@ class FanshiMessageSendPlugin:
                 return _reply("failed", "请先保存配置并启动画布项目。")
             settings, generation = self._settings, self._generation
         try:
-            payload = self._payload(settings[1], args)
+            payload = self._payload(settings.group_id, args)
         except ValueError as exc:
             return _reply("failed", str(exc))
         except OSError:

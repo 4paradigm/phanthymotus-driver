@@ -4,8 +4,7 @@
 `visitor_badge`（访客贴打印）和 `fanshi_message_send`（范式+群消息）。
 两者共用端口 15750，不依赖某一机型的控制 SDK。
 
-仅使用群发时，不需要填写前台电脑信息，也不会连接 SSH。
-群发的配置、调用和部署方法见下方「范式+群消息」。
+群消息卡片的配置、调用和部署方法见下方「范式+群消息」。前台电脑设置只用于访客贴。
 
 机器人查询当天还没入场的访客，并在前台打印机上打印访客贴。
 
@@ -74,6 +73,7 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 |---|---|---|
 | `device.py` | 机器人 | MCP 卡片、异步打印和 ACP 回报 |
 | `fanshi_message_send.py` | 机器人 | 通用范式+群消息、图片校验、发送结果和 ACP 回报 |
+| `fanshi_callback.py` | 机器人 | 范式+回调地址验证、消息解密和群消息解析 |
 | `frontdesk.py` | 机器人 | SSH/SCP（密码走 `SSH_ASKPASS`，主机指纹固定在数据卷里） |
 | `windows/install.ps1` | 前台电脑 | 校验依赖、装 Python/Playwright、注册桌面会话里的计划任务、写入版本号 |
 | `windows/run_job.ps1` | 前台电脑 | SSH 调用入口：把任务交给桌面会话里的 worker 并取回结果 |
@@ -85,9 +85,10 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 
 ## 范式+群消息
 
-`fanshi_message_send` 向配置好的单个范式+群发送文字、PNG/JPEG 图片，
-并可 @ 一位群成员。实现只使用 Python 标准库和 HTTPS，不调用 ROS 或机型 SDK。
-该功能是 Office 驱动提供的 actuator，不是 Agent Core 内置 Channel。
+Office 的 `fanshi_message_send` 卡片可以向指定群发送文字、PNG/JPEG 图片、@ 一位成员，
+也能接收群成员 @ 本机群机器人或使用其斜杠命令时产生的消息。驱动使用 HTTPS Webhook
+发送，用平台的 EncodingAESKey 解密接收回调。群内显示的发言者是 Webhook 所属的群机器人。
+账号密码用于在范式+客户端登录并管理这个群机器人，画布只保存部署所需的群机器人凭据。
 
 ### 首次部署和配置
 
@@ -110,13 +111,44 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 构造插件不会自动启用发送，仍需 `start`。画布设置可以覆盖该值。
 仓库中的 YAML 保留空值，不包含真实 Webhook。
 
+### 一台实体机器人绑定一个范式+群机器人
+
+五台设备可以加入同一个群。每台各有一个 Office 实例、一个范式+账号和一个由该账号管理的群机器人。
+已有两个发送字段的设备可以继续使用 `send`。需要接收时，在同一张卡上完成以下配置。
+
+1. 用分配给这台设备的账号登录范式+客户端，打开目标群的「群机器人」，创建或选择一个由该账号管理的专属机器人。
+   建议用能识别实体设备的群机器人名称，便于群成员准确 @。记录它的 Webhook、该群的数字 ID，以及「接收消息」里的 EncodingAESKey。
+2. 打开**这台设备**的 Agent Core，部署包含本功能的 Phanthy Office 镜像。在侧栏打开 `fanshi_message_send` 的配置，
+   填写下表五项并保存。每台设备可用 `openssl rand -hex 24` 独立生成一个回调路径密钥。
+3. 给范式+服务器准备一个可达的 HTTPS 地址，例如
+   `https://<公司回调域名>/fanshi/callback/<本机账号>/<本机回调路径密钥>`。
+   如果五台共用一个网关，按 `/fanshi/callback/<本机账号>/` 分别转发到对应机器人 Office 的
+   `http://<机器人内网IP>:15750`，保留完整路径、查询参数和请求正文。网关只转发回调路径，并关闭该路径的访问日志以保护路径密钥。
+   MCP 和图片上传保留在内网。Office 自身端口提供 HTTP，HTTPS 由网关终止。
+4. 回到对应的范式+群机器人设置，打开「接收消息」，粘贴上述完整地址并保存。卡片配置生效后即可原样回显平台的 `echostr`；
+   启动画布后才接收消息。平台配置页上的 Token 与本卡自设的回调路径密钥是独立设置。
+5. 在群内 @ 这个群机器人，发一段专属测试文字。在它对应的画布执行 `receive`，核对 `robot_account`、`from_userid`、`text`。
+   再在同一张卡上执行 `send`，用 `result` 查发送结果，并在群中核对发言者。其余设备照此绑定。
+
+| 画布字段 | 每台设备填什么 |
+|---|---|
+| `robot_account` | 分配给本机的账号名，与回调 URL 中的账号一致 |
+| `webhook_url` | 该账号所管理的专属群机器人的发送 Webhook |
+| `group_id` | 该设备服务的群 ID；同群设备此项相同 |
+| `callback_key` | 本机专属随机路径密钥，32–128 位，仅用字母、数字、下划线或连字符 |
+| `encoding_aes_key` | 此群机器人「接收消息」页面对应的 EncodingAESKey |
+
+群成员直接 @ 普通成员账号和 @ 自定义群机器人是两个不同的收件目标。这里接入的是范式+文档提供的群机器人回调。
+普通成员账号直接登录 IM、作为成员发言或订阅群内所有聊天，需要租户提供对应的账号接口。
+
 ### 调用
 
 | 动作 | 参数 | 含义 |
 |---|---|---|
 | `send` | `text`、`image_path` 至少一个；可选 `at_userid` | 发群消息，返回 `queued` 和 `action_id` |
+| `receive` | 可选 `after_id`、`limit`（1–32，默认 10） | 按到达顺序读取本机收到的群消息，返回 `messages` 和 `next_after_id` |
 | `result` | `action_id` | 查询进度及最终结果；仅保留当前进程最近 32 条记录 |
-| `config` | `webhook_url`、`group_id` | 保存并校验配置，不向平台发请求 |
+| `config` | 上表两项发送配置，开通接收时加上三项绑定配置 | 校验本机设置 |
 | `start` / `stop` / `info` | 无 | 启用、停用、查询配置及运行状态 |
 
 文字示例：
@@ -134,6 +166,12 @@ Agent ── visitor_badge 卡片 ──SSH──> 前台 Windows 电脑：专�
 ```json
 {"action": "result", "action_id": "替换为send返回的action_id"}
 ```
+
+首次读取群消息用 `{"action":"receive"}`。后续把上次的 `next_after_id` 原样作为字符串传给
+`after_id`。重复读取同一页不会删除消息，空列表表示当前没有新消息。每条返回发送者、群、消息 ID、文字及元素类型。
+图片和链接返回类型，文字最多保留 8192 字符。该卡不自动回复，技能可用 `send` 决定何时应答。
+收件箱按消息 ID 去重并保留最近 128 条，更换绑定或重启进程会清空。若得到 `cursor_expired`，清空游标后重读现有记录。
+绑定后的 MCP 调用来自本机 Agent Core，远程直连需提供 Office 配置的 `X-Access-Token`。
 
 `at_userid` 只用于群内 @，不是私聊。本功能不需要 CorpID、CorpSecret 或 AgentID。
 `send` 中的其他目标字段不会覆盖已保存的目的群。

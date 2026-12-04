@@ -33,6 +33,8 @@ def _load(name: str, path: Path):
 
 frontdesk = _load("frontdesk", DRIVER / "frontdesk.py")
 visitor_site = _load("visitor_site", DRIVER / "windows" / "visitor_site.py")
+if "fanshi_callback" not in sys.modules:
+    _load("fanshi_callback", DRIVER / "fanshi_callback.py")
 _load("fanshi_message_send", DRIVER / "fanshi_message_send.py")
 device = _load("visitor_badge_device", DRIVER / "device.py")
 worker = _load("visitor_badge_worker", DRIVER / "windows" / "worker.py")
