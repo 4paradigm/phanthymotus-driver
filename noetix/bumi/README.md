@@ -451,27 +451,13 @@ vendor-deprecated `ENDTEACH` command remains unexposed.
 
 ### Walking mode: `loco.walking_mode`
 
-`walking_model=lower_body` sends the SDK `WALK` edge (workmode 2) and
-`whole_body` sends `RUN` (workmode 3) — the same two commands the vendor App
-sends. It switches only between the two walking modes, stops any running move
-first, and reports the workmode observed within 3 s. A preset or teaching
-action started from whole-body walking returns to workmode 2 first.
+Select `lower_body` (workmode 2) or `whole_body` (workmode 3) with
+`walking_model`. Both modes support `loco.move` and `loco_relative_move`.
+Whole-body target moves require a distance over 0.38 m to allow for braking.
 
-`loco.move`, `loco_relative_move` and the rotation accept either walking mode.
-Velocity frames carry `RUN` in workmode 3 and `DEFAULT` in workmode 2, and a
-move or rotation ends with an error if the mode changes under it. Whole-body
-walking needs forward input `vx >= 0.9` to start stepping. Target moves use
-the per-gait calibration in `imu_distance_control.TARGET_GAITS`; the
-whole-body row was measured on one robot and brakes 0.33 m early, so its
-targets must be longer than that.
-
-For navigation, keep smart control running and use `loco_servo.pause` →
-`loco.walking_mode` → `loco_servo.resume`. The servo keeps its subscription
-and selects the calibration for the observed mode before applying fresh
-commands. With `whole_body_calibration` configured, navi receives the same
-shared limits in either gait (nonzero forward speed 0.45–0.50 m/s with the
-shipped calibration). Configurations without that profile support lower-body
-servo only. If `stop_navigation` cleared the goal, issue `navigate_to` again.
+With `whole_body_calibration` configured, use `loco_servo.pause` →
+`loco.walking_mode` → `loco_servo.resume` while smart control stays on.
+Navi uses the same shared limits in both modes (forward 0.45–0.50 m/s by default).
 
 ## `speaker`
 
