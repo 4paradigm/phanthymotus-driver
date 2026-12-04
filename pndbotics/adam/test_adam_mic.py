@@ -8,7 +8,6 @@ Two layers are covered:
 """
 
 import io
-import subprocess
 import sys
 import tempfile
 import threading
@@ -21,97 +20,33 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import adam_mic_alsa as alsa
 
-ARECORD_DJI = """\
-**** List of CAPTURE Hardware Devices ****
-card 0: PCH [HDA Intel PCH], device 0: ALC269VB Analog [ALC269VB Analog]
-  Subdevices: 1/1
-  Subdevice #0: subdevice #0
-card 3: DJI [DJI Mic Mini 2], device 0: USB Audio [USB Audio]
-  Subdevices: 1/1
-  Subdevice #0: subdevice #0
-"""
-
-PROC_CARDS_DJI = """\
- 0 [PCH            ]: HDA-Intel - HDA Intel PCH
-                      HDA Intel PCH at 0x603d1a8000 irq 207
- 3 [DJI            ]: USB-Audio - DJI Mic Mini 2
-                      DJI Mic Mini 2 at usb-3610000.xhci-2.1, full speed
-"""
-
-
-def _completed(stdout):
-    return subprocess.CompletedProcess(args=["arecord", "-l"], returncode=0,
-                                       stdout=stdout, stderr="")
-
-
 class DetectDeviceTests(unittest.TestCase):
     def setUp(self):
-        self.proc = tempfile.NamedTemporaryFile("w", suffix=".cards",
-                                                delete=False, encoding="utf-8")
-        self.proc.write(PROC_CARDS_DJI)
-        self.proc.close()
-        self.proc_path = self.proc.name
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "sound"
 
-    def tearDown(self):
-        Path(self.proc_path).unlink(missing_ok=True)
+    def add_endpoint(self, card, device, bus, direction):
+        parent = self.root / f"card{card}" / "device"
+        parent.mkdir(parents=True, exist_ok=True)
+        link = parent / "subsystem"
+        target = self.root.parent / "bus" / bus
+        target.mkdir(parents=True, exist_ok=True)
+        if not link.is_symlink():
+            link.symlink_to(target, target_is_directory=True)
+        (self.root / f"pcmC{card}D{device}{direction}").mkdir()
 
-    def test_finds_dji_receiver_by_name(self):
-        with mock.patch.object(alsa.subprocess, "run",
-                               return_value=_completed(ARECORD_DJI)):
-            self.assertEqual(alsa.detect_capture_device("dji"),
-                             "plughw:CARD=DJI,DEV=0")
+    def test_only_usb_capture_is_selected_without_name_or_hardware_id(self):
+        self.add_endpoint(0, 0, "platform", "c")
+        self.add_endpoint(1, 0, "usb", "p")
+        self.add_endpoint(3, 2, "usb", "c")
+        self.assertEqual(alsa.usb_capture_devices(self.root), ["plughw:CARD=3,DEV=2"])
 
-    def test_match_is_case_insensitive(self):
-        with mock.patch.object(alsa.subprocess, "run",
-                               return_value=_completed(ARECORD_DJI)):
-            self.assertEqual(alsa.detect_capture_device("DjI"),
-                             "plughw:CARD=DJI,DEV=0")
-
-    def test_returns_none_when_no_card_matches(self):
-        with mock.patch.object(alsa.subprocess, "run",
-                               return_value=_completed(ARECORD_DJI)):
-            self.assertIsNone(alsa.detect_capture_device(
-                "respeaker", proc_cards=self.proc_path))
-
-    def test_falls_back_to_proc_when_arecord_is_missing(self):
-        """The image ships ffmpeg but not alsa-utils, so this is the normal path."""
-        with mock.patch.object(alsa.subprocess, "run",
-                               side_effect=FileNotFoundError("arecord")):
-            self.assertEqual(
-                alsa.detect_capture_device("dji", proc_cards=self.proc_path),
-                "plughw:CARD=DJI,DEV=0")
-
-    def test_returns_none_when_proc_has_no_match(self):
-        with mock.patch.object(alsa.subprocess, "run",
-                               side_effect=FileNotFoundError("arecord")):
-            self.assertIsNone(alsa.detect_capture_device(
-                "respeaker", proc_cards=self.proc_path))
-
-    def test_returns_none_when_proc_cards_is_missing(self):
-        with mock.patch.object(alsa.subprocess, "run",
-                               side_effect=FileNotFoundError("arecord")):
-            self.assertIsNone(alsa.detect_capture_device(
-                "dji", proc_cards=str(Path(self.proc_path) / "missing")))
-
-    def test_empty_arecord_output_falls_back_to_proc(self):
-        with mock.patch.object(alsa.subprocess, "run",
-                               return_value=_completed("")):
-            self.assertEqual(
-                alsa.detect_capture_device("dji", proc_cards=self.proc_path),
-                "plughw:CARD=DJI,DEV=0")
-
-    def test_returns_none_when_no_source_matches(self):
-        empty = tempfile.NamedTemporaryFile("w", suffix=".cards", delete=False,
-                                            encoding="utf-8")
-        empty.write("")
-        empty.close()
-        try:
-            with mock.patch.object(alsa.subprocess, "run",
-                                   return_value=_completed("")):
-                self.assertIsNone(alsa.detect_capture_device(
-                    "dji", proc_cards=empty.name))
-        finally:
-            Path(empty.name).unlink(missing_ok=True)
+    def test_multiple_usb_capture_devices_are_listed(self):
+        self.add_endpoint(0, 0, "usb", "c")
+        self.add_endpoint(1, 0, "usb", "c")
+        self.assertEqual(alsa.usb_capture_devices(self.root),
+                         ["plughw:CARD=0,DEV=0", "plughw:CARD=1,DEV=0"])
 
 
 class CommandTests(unittest.TestCase):
@@ -314,6 +249,7 @@ class PluginTests(unittest.TestCase):
         tool = _make_plugin().get_tool()
         self.assertEqual(tool["name"], "mic")
         self.assertEqual(tool["type"], "sensor")
+        self.assertEqual(tool["description"], "使用DJI Mic Mini 2，输出 16 kHz 单声道 PCM")
         self.assertEqual(tool["topic_out"], [{
             "topic": "/pnd_humanoid/mic/audio",
             "format": "audio/pcm-16k",
@@ -322,11 +258,20 @@ class PluginTests(unittest.TestCase):
 
     def test_start_without_a_device_reports_an_error(self):
         plugin = _make_plugin(device="")
-        with mock.patch.object(adam_mic, "detect_capture_device",
-                               return_value=None):
+        with mock.patch.object(adam_mic, "usb_capture_devices", return_value=[]):
             result = plugin.dispatch("start", {})
         self.assertEqual(result["state"], "error")
-        self.assertIn("no capture device", result["error"])
+        self.assertIn("no USB capture device", result["error"])
+
+    def test_ambiguous_devices_are_reported_without_starting_capture(self):
+        plugin = _make_plugin(device="")
+        candidates = ["plughw:CARD=0,DEV=0", "plughw:CARD=1,DEV=0"]
+        with mock.patch.object(adam_mic, "usb_capture_devices", return_value=candidates), \
+                mock.patch.object(adam_mic.subprocess, "Popen") as popen:
+            result = plugin.dispatch("start", {})
+        self.assertEqual(result["state"], "error")
+        self.assertEqual(result["candidates"], candidates)
+        popen.assert_not_called()
 
     def test_start_publishes_one_frame_and_reports_capture_exit(self):
         plugin = _make_plugin()

@@ -19,10 +19,8 @@ plugins:
   mic:
     enabled: true
     # DJI Mic Mini 2 USB-C receiver on the head Jetson (USB Audio Class).
-    # Leave `device` empty to autodetect from `arecord -l`; `match` is compared
-    # case-insensitively against both the ALSA card id and the card name.
+    # Leave `device` empty to select the only USB audio capture endpoint.
     device: ""
-    match: "dji"
     # What the receiver advertises; the card always publishes 16 kHz mono.
     input_rate: 48000
     input_channels: 2

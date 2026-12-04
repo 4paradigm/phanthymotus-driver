@@ -16,50 +16,36 @@ DJI 接收器对外是 **48 kHz 立体声**，而感知层（ASR / VAD）要的�
 
 ## 设备识别
 
-先在机器人上确认卡名：
-
-```bash
-arecord -l
-```
-
-正常会看到类似：
-
-```
-card 3: DJI [DJI Mic Mini 2], device 0: USB Audio [USB Audio]
-```
-
-`config.yaml` 里默认**留空自动识别**：
+`config.yaml` 默认留空：卡片通过 `/sys/class/sound` 查找 USB 录音接口，不匹配设备名、USB 硬件 ID 或序列号。只有一个 USB 录音端点时自动使用；板载声卡和仅支持播放的 USB 设备不会被选中。
 
 ```yaml
 plugins:
   mic:
     enabled: true
-    device: ""          # 留空 = 用 arecord -l 自动找 match 关键字
-    match: "dji"
+    device: ""          # 留空 = 选择唯一的 USB 录音端点
     input_rate: 48000
     input_channels: 2
     channel: 0
 ```
 
-`match` 会与 ALSA 卡 id 和卡名做不区分大小写的匹配，命中后使用 `plughw:CARD=<id>,DEV=<n>`（`plughw` 允许 ALSA 做必要的格式转换）。
-
-如果自动识别不到，直接写死设备名：
+有多个 USB 录音端点时，拔掉不用的设备，或从 `start` 返回的 `candidates`（也可在宿主机用 `arecord -l` 核对）选一个，填入 `plugins.mic.device`。例如：
 
 ```yaml
-    device: "plughw:CARD=DJI,DEV=0"
+    device: "plughw:CARD=0,DEV=0"
 ```
 
 ## 容器要求
 
 驱动容器需要能访问宿主声卡：`--device /dev/snd`（本仓库 `deploy/service.yml` 已挂载 `/dev` 且容器为 privileged，无需额外改动）。
 
-**不需要** `alsa-utils`：卡片优先用 `arecord -l` 探测，但镜像里本来没有这个命令，所以探测失败时会自动退到解析 `/proc/asound/cards`——两者都能识别出 DJI 接收器，不会因为缺 `arecord` 而失败。
+自动识别读取容器可见的 Linux sysfs，不需要 `alsa-utils`。
 
 ## 排错
 
 | 现象 | 原因 / 处理 |
 |---|---|
-| `info` 返回 `no capture device found` | 接收器没插好，或 `/proc/asound/cards` 里没有 DJI；用显式 `device` |
+| `no USB capture device found` | 检查接收器的 USB 数据连接；可在宿主机使用 `arecord -l` 确认识别结果 |
+| `multiple USB capture devices found` | 从 `candidates` 选择录音端点，或拔掉其他 USB 录音设备 |
 | `frames` 一直是 0 | ffmpeg 启动失败（设备被占用 / 采样率不支持），看容器日志 |
 | `error` 出现 `ffmpeg capture exited` | 采集进程退出，通常是接收器被拔掉或发射器关机 |
 | 有数据但 ASR 没反应 | 检查画布连线与 ASR 的输入格式是否 `audio/pcm-16k` |

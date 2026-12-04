@@ -14,7 +14,7 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 
 from adam_mic_alsa import FRAME_BYTES, OUTPUT_RATE, build_ffmpeg_command, \
-    detect_capture_device
+    usb_capture_devices
 from common.vendor_runtime import action_schema, tool
 
 
@@ -37,7 +37,6 @@ class MicPlugin:
     def __init__(self, config, namespace, executor):
         self.config = config
         self.device = config.get("device") or ""
-        self.match = config.get("match", "dji")
         self.input_rate = int(config.get("input_rate", 48000))
         self.input_channels = int(config.get("input_channels", 2))
         self.channel = int(config.get("channel", 0))
@@ -61,7 +60,7 @@ class MicPlugin:
                                 "info": ([], "读取麦克风状态")}, {})
         return tool(
             "mic", "sensor",
-            "Adam Pro 麦克风（DJI Mic Mini 2）：输出 16 kHz 单声道 PCM，可连接 ASR。",
+            "使用DJI Mic Mini 2，输出 16 kHz 单声道 PCM",
             schema, topic_out=self.topic_out)
 
     def start(self):
@@ -74,12 +73,6 @@ class MicPlugin:
     def close(self):
         self.executor.remove_node(self.node)
         self.node.destroy_node()
-
-    def _resolve_device(self):
-        """Explicit config wins; otherwise autodetect the DJI receiver."""
-        if self.device:
-            return self.device
-        return detect_capture_device(self.match)
 
     def _capture(self, process, stopped):
         try:
@@ -102,12 +95,15 @@ class MicPlugin:
     def _start_mic(self):
         if not self.mic or not self.mic[2].is_alive():
             self._stop_mic()
-            device = self._resolve_device()
-            if not device:
-                self.error = ("no capture device found; plug the DJI receiver in "
-                              "and check `arecord -l`, or set plugins.mic.device")
-                return {"state": "error", "error": self.error,
+            self.device_used = None
+            candidates = [self.device] if self.device else usb_capture_devices()
+            if len(candidates) != 1:
+                self.error = ("no USB capture device found; connect the DJI receiver"
+                              if not candidates else
+                              "multiple USB capture devices found; set plugins.mic.device")
+                return {"state": "error", "error": self.error, "candidates": candidates,
                         "topic_out": self.topic_out}
+            device = candidates[0]
             command = build_ffmpeg_command(
                 device, input_rate=self.input_rate,
                 input_channels=self.input_channels, channel=self.channel)
