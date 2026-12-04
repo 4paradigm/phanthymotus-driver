@@ -6,6 +6,30 @@ from canvas_lifecycle import CanvasCard
 
 
 class CameraTests(unittest.TestCase):
+    def test_tof_resolves_canvas_rgb_default_to_actual_depth(self):
+        card=CameraCard({},'test',Mock(),None)
+        for side in ('left','right'):
+            out=card.dispatch('config',{'instance_id':side,'device_path':'camera-chassis-'+side+'-tof','channel':'rgb'})
+            self.assertEqual('idle',out['state'])
+            self.assertEqual('depth',out['channel'])
+            self.assertEqual([{'topic':'/test/camera/'+side+'/depth','format':'image/depth-zlib'}],out['topic_out'])
+            self.assertNotIn(side,card.config_errors)
+
+    def test_native_capture_preserves_original_pixels_without_base64(self):
+        from native_backend import NativeBackend
+        rpc=Mock()
+        raw=bytes([100,130,180])*(1280*720)
+        rpc.call.return_value={'ok':{'data':raw,'width':1280,'height':720,
+            'step':3840,'encoding':'RGB8','timestamp':'1234567','stream_id':'left'}}
+        backend=NativeBackend(Mock(),rpc,Mock())
+        backend.requested_streams['front']={'left'}
+        frame=backend.call('camera.capture_frame',{'camera_id':'front','stream_id':'left'})
+        self.assertIs(raw,frame['data_bytes'])
+        self.assertNotIn('data_b64',frame)
+        self.assertEqual((1280,720),(frame['width'],frame['height']))
+        self.assertEqual('RGB8',frame['encoding'])
+        self.assertEqual(1234567,frame['source_stamp_ns'])
+
     def test_config_is_lazy_and_channels_checked_without_hardware(self):
         worker=Mock();card=CameraCard({},'test',worker,None)
         self.assertTrue(card.get_tool()['multiInstance'])

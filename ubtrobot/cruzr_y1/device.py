@@ -6,6 +6,7 @@ import json
 import math
 import os
 import ssl
+import struct
 import threading
 import time
 import base64
@@ -47,11 +48,22 @@ class WorkerClient:
         )
         try:
             with urlopen(request, timeout=self.timeout_s) as response:
+                if response.headers.get('Content-Type') == 'application/vnd.cruzr.camera-frame':
+                    size = struct.unpack('!I',response.read(4))[0]
+                    if not 0 < size <= 65536:raise ValueError('invalid_frame_metadata_size')
+                    envelope = json.loads(response.read(size))
+                    length = envelope['result'].pop('data_length')
+                    if type(length) is not int or not 0 <= length <= 16*1024*1024:
+                        raise ValueError('invalid_frame_data_size')
+                    raw = response.read(length+1)
+                    if len(raw) != length:raise ValueError('invalid_frame_data_size')
+                    envelope['result']['data_bytes'] = raw
+                    return envelope
                 return json.loads(response.read().decode("utf-8"))
         except HTTPError as exc:
             detail = exc.read(4096).decode("utf-8", errors="replace")
             raise WorkerError(f"worker_http_{exc.code}: {detail[:300]}") from None
-        except (URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        except (URLError, TimeoutError, OSError, ValueError, struct.error) as exc:
             raise WorkerError(f"worker_unavailable: {type(exc).__name__}") from None
 
     def health(self) -> dict:
@@ -367,7 +379,7 @@ class CameraPlugin:
             height = int(frame.get("height", 0))
             step = int(frame.get("step", 0))
             encoding = str(frame.get("encoding", ""))
-            raw = base64.b64decode(frame["data_b64"], validate=True)
+            raw = frame["data_bytes"] if "data_bytes" in frame else base64.b64decode(frame["data_b64"], validate=True)
             if width <= 0 or height <= 0 or step <= 0 or not raw:
                 raise ValueError("camera_frame_geometry_invalid")
             jpeg = self._jpeg(raw, width, height, step, encoding)
@@ -517,7 +529,7 @@ class DepthCameraPlugin(CameraPlugin):
             encoding = str(frame.get("encoding", ""))
             if encoding.upper() not in ("16UC1", "MONO16") or width <= 0 or height <= 0 or step < width * 2:
                 raise ValueError("camera_depth_requires_16UC1")
-            raw = base64.b64decode(frame["data_b64"], validate=True)
+            raw = frame["data_bytes"] if "data_bytes" in frame else base64.b64decode(frame["data_b64"], validate=True)
             if len(raw) < step * height:
                 raise ValueError("camera_depth_frame_truncated")
             pixels = b"".join(raw[row * step:row * step + width * 2]

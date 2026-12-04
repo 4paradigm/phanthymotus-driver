@@ -75,8 +75,16 @@ class FirmwareRpc:
         for field in value.DESCRIPTOR.fields:
             if field.message_type and (field.name == 'error' or field.name.endswith('_error')) and value.HasField(field.name):
                 raise RuntimeError('firmware_error: ' + str(getattr(value,field.name))[:400])
-        return self.json.MessageToDict(value, preserving_proto_field_name=True,
-                                       always_print_fields_with_no_presence=True)
+        # Image bytes must not traverse protobuf JSON/base64 and then HTTP JSON.
+        # Keep all other methods on the original dictionary contract.
+        data = None
+        if service == 'rosa.hardware.grpc.CameraService' and method == 'CaptureFrame' and value.HasField('ok'):
+            data = bytes(value.ok.data)
+            value.ok.ClearField('data')
+        result = self.json.MessageToDict(value, preserving_proto_field_name=True,
+                                         always_print_fields_with_no_presence=True)
+        if data is not None:result['ok']['data'] = data
+        return result
 
     def close(self):
         with self.lock:

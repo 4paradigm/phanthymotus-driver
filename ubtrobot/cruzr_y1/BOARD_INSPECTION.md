@@ -268,3 +268,13 @@ arm_gesture4项是筛选列表。运控原厂avatar目录统计155个顶层XML�
 为去除双重解析，speaker._remote_stop和mic._cleanup统一adb shell -T sh -s，通过subprocess input字节发送脚本。保留数值PID+本驱动流路径cmdline核对，不杀无关进程。新增exact argv/stdin回归，执行无害进程检验匹配PID被终止、无效PID和无关PID保留；Android现场stdin脚本探针最终STOPPED，临时PID文件清理。153项离线测试、compileall和DDS检查通过，无录音播放/机器人运动。
 
 共享common/vendor_runtime.py修改的明确理由：原helper硬编码通配监听；keyword-only listen_host允许Y1固定loopback而不复制注册/HTTP/ROS生命周期。默认空字符串保持所有旧调用行为，Y1是显式唯一选择者；兼容测试核对旧默认和显式监听、注册与清理。未增加依赖/构建层/镜像产物，driver-only仓库修改，框架仓库未改。README已补此说明，保留test_mcp_binding.py。
+
+## 2026-12-04 多双目造成RGB-D积压：原图二进制传输
+
+Jetson 10.100.129.96实测：6路头/腕RGB-D+2路ToF稳定，增加前后左右4路1280×720双目后，15秒内RGB-D source→receipt差值增至4–5秒。对照在reader端缩至640/JPEG60仍积压4–6秒，故弃用压缩方案。最终原生CaptureFrame从protobuf取bytes，绕过MessageToDict对大图base64和HTTP JSON大字符串，使用4字节metadata长度+小JSON envelope+原始bytes本地传输；ID相关性、元数据、限长保留，非图RPC与工厂rosbridge继续JSON兼容。接收端只保留最新帧，输出仍原1280×720/JPEG85，无新缩图/有损层。
+
+原图二进制版12路同开后，6路RGB-D source→receipt差值恢复约-0.07～0.13秒；继续用14实例（ToF各以rgb默认值和depth重复添加）运行40秒，最后6路约-0.07～0.12秒，未重现随时间增长到多秒。跨板时钟未校准，这些是同一时钟条件下前后相对证据，不是标定的端到端延迟。最后双目各106～110帧/约40秒，仍1280×720；持续显示帧率受设备/采集开销影响，不宣称稳定4fps。负载采样约202% CPU/369MiB，所有探针最后均stop idle，无运动或音频测试。
+
+ToF只支持depth。为兼容画布全局rgb默认值，单通道ToF归一化为depth，返回真实channel/topic_out，绝不伪造RGB；3路RGB-D+2路ToF实际是3彩色+5深度，不是5彩色+5深度。前后双目仍仅camera_left/right彩色，无depth，非法双目配置继续拒绝。
+
+157项离线测试通过，含二进制逐字节回环、截断/超限拒绝、原图尺寸/像素保留、ToF默认值归一化；DDS检查、compileall和diff检查通过。仅改Y1驱动，无新增依赖或镜像层；Jetson容器源码热更新，备份~/cruzr-y1-backups/20261204-multicamera/，未构建新镜像。

@@ -86,7 +86,7 @@ class CameraCard:
         out.update(multiInstance=True, configSchema={'type':'object','properties':{
             'device_path':{'type':'string','description':'选择列出的 Y1 原厂相机设备。','scope':'instance','default':'camera-head-rgbd',
                            'oneOf':[{'const':key,'title':value[0]} for key,value in self.DEVICES.items()]},
-            'channel':{'type':'string','description':'rgb 彩色或 depth 深度；仅可选择该设备支持的通道。','scope':'instance','enum':['rgb','depth'],'default':'rgb'}}})
+            'channel':{'type':'string','description':'RGB-D 选择 rgb 彩色或 depth 深度；左右 ToF 仅有深度，自动使用 depth。','scope':'instance','enum':['rgb','depth'],'default':'rgb'}}})
         if self.FIXED_CHANNEL:
             for schema_name in ('inputSchema','configSchema'):
                 out[schema_name]['properties'].pop('channel',None)
@@ -156,6 +156,11 @@ class CameraCard:
                 device = args.get('device_path', previous.get('device_path', next(iter(self.DEVICES))))
                 if device not in self.DEVICES: raise ValueError('unknown_camera_device')
                 channel = args.get('channel', previous.get('channel'))
+                # Canvas retains the global RGB default when selecting a ToF.
+                # A single-channel device always publishes its actual depth,
+                # never a fabricated RGB image or the previously selected camera.
+                if channel in (None,'rgb','depth') and len(self.DEVICES[device][1]) == 1 and not self.FIXED_CHANNEL:
+                    channel = self.DEVICES[device][1][0]
                 if self.FIXED_CHANNEL:
                     if channel not in (None,self.FIXED_CHANNEL):raise ValueError('stereo_card_only_provides_rgb')
                     channel=self.FIXED_CHANNEL

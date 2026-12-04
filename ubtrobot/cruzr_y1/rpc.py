@@ -83,6 +83,22 @@ def make_handler(backend, runner: AsyncRunner):
         def _send(self, status: int, payload: dict):
             # RPC errors use HTTP 200, so inspect the envelope before logging.
             self._rpc_failed = "error" in payload
+            result = payload.get('result')
+            if isinstance(result,dict) and isinstance(result.get('data_bytes'),bytes):
+                import struct
+                raw = result['data_bytes']
+                metadata = {k:v for k,v in result.items() if k != 'data_bytes'}
+                metadata['data_length'] = len(raw)
+                header = json.dumps({**payload,'result':metadata},separators=(',',':')).encode()
+                if len(header)>65536 or len(raw)>16*1024*1024:raise ValueError('camera_frame_too_large')
+                self.send_response(status)
+                self.send_header('Content-Type','application/vnd.cruzr.camera-frame')
+                self.send_header('Content-Length',str(4+len(header)+len(raw)))
+                self.end_headers()
+                self.wfile.write(struct.pack('!I',len(header)))
+                self.wfile.write(header)
+                self.wfile.write(raw)
+                return
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")

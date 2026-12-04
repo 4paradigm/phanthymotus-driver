@@ -1,6 +1,7 @@
 """Bridge the installed factory runtime without stopping vendor containers."""
 from __future__ import annotations
 import asyncio
+import base64
 import math
 import os
 import threading
@@ -10,6 +11,7 @@ from firmware_rpc import FirmwareRpc
 from native_skills import NativeSkills
 from joint_contract import LIFT_NATIVE_ID, lift_limits, lift_identity
 from spatial_backend import SpatialBackend,MapTags
+from telemetry import source_timing
 
 CHASSIS = 'rosa.hardware.grpc.Chassis'
 CAMERA = 'rosa.hardware.grpc.CameraService'
@@ -193,10 +195,13 @@ class NativeBackend:
                 if stream not in self.requested_streams.get(camera, set()):
                     raise RuntimeError('camera_not_started')
             frame = self.rpc.call('navigation', CAMERA, 'CaptureFrame', {'camera_id': camera, 'stream_id': stream})['ok']
-            frame['data_b64'] = frame.pop('data')
+            data = frame.pop('data')
+            frame['data_bytes'] = data if isinstance(data,bytes) else base64.b64decode(data,validate=True)
+            frame['transport'] = {'source':'native_grpc','wire_encoding':'binary','raw_bytes':len(frame['data_bytes'])}
             # Firmware source defines nanoseconds (same SDK Timestamp contract),
             # retain raw timestamp too; mapping to Jetson wall time is unverified.
             frame['source_stamp_ns'] = int(frame['timestamp'])
+            frame['timing'] = source_timing(frame)
             frame['camera_info_raw'] = self.camera_calibrations.get(camera,{}).get(stream)
             return frame
         if method == 'camera.stop_streams':
