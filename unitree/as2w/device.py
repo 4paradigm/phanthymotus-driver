@@ -593,6 +593,20 @@ class _StateNode:
 class StatePlugin:
     PREFIX = "state"
     ODOM_AXES = ("vx", "vy", "wz")
+    _TOOLS = {
+        "imu": ("state/imu", "data/json", "As2W IMU state"),
+        "joints": ("state/joints", "sensor/skeleton", "As2W 12-joint leg skeleton for model animation"),
+        "joint_state": ("state/joint_state", "data/json", "As2W raw motor position, velocity, torque, and temperature"),
+        "battery": ("state/battery", "data/json", f"As2W BMS state. current_ma is mA. The {_BATTERY_WINDOW_S} s "
+                    f"runtime window is sized for BMS input up to {_BATTERY_MAX_SAMPLE_HZ} Hz."),
+        "loco_state": ("loco/state", "data/json", "As2W high-level locomotion state. velocity_x/y and position_x/y "
+                       "retain the vendor odometry-world axes; +Z is up. position_z and "
+                       "body_height are 0 m when lying down and approximately 0.4 m when "
+                       "standing. The state/odom output converts velocity to body frame, "
+                       "where +X is forward and +Y is left, for navigation."),
+        "remote_controller": ("state/remote_controller", "data/json",
+                              "Read-only Unitree remote buttons and joystick state"),
+    }
 
     def __new__(cls, *_args, **_kwargs):
         plugin = super().__new__(cls)
@@ -605,37 +619,18 @@ class StatePlugin:
         self._namespace = namespace
         self._executor = executor
         self.start()
-    def get_tools(self):
-        specs = (("imu", "state/imu", "data/json", "As2W IMU state"),
-                 ("joints", "state/joints", "sensor/skeleton", "As2W 12-joint leg skeleton for model animation"),
-                 ("joint_state", "state/joint_state", "data/json", "As2W raw motor position, velocity, torque, and temperature"),
-                 ("battery", "state/battery", "data/json",
-                  f"As2W BMS state. current_ma is mA. The {_BATTERY_WINDOW_S} s runtime window "
-                  f"is sized for BMS input up to {_BATTERY_MAX_SAMPLE_HZ} Hz."),
-                 ("loco_state", "loco/state", "data/json", "As2W high-level locomotion state"),
-                 ("remote_controller", "state/remote_controller", "data/json",
-                  "Read-only Unitree remote buttons and joystick state"))
-        tools = [{"name": name, "type": "sensor", "multiInstance": False,
-                  "description": desc,
-                  "inputSchema": {"type": "object", "properties": {}},
-                  "topic_out": [{"topic": f"/{self._namespace}/{path}",
-                                 "format": fmt}]}
-                 for name, path, fmt, desc in specs]
-        loco_state = next(tool for tool in tools if tool["name"] == "loco_state")
-        loco_state["description"] = (
-            "As2W high-level locomotion state. velocity_x/y and position_x/y "
-            "retain the vendor odometry-world axes; +Z is up. position_z and "
-            "body_height are 0 m when lying down and approximately 0.4 m when "
-            "standing. The state/odom output converts velocity to body frame, "
-            "where +X is forward and +Y is left, for navigation.")
-        loco_state["topic_out"] = self._loco_state_topics()
-        return tools
 
-    def _loco_state_topics(self):
-        return [
-            {"topic": f"/{self._namespace}/loco/state", "format": "data/json"},
-            {"topic": f"/{self._namespace}/state/odom", "format": "state/odom"},
-        ]
+    def get_tools(self):
+        return [{"name": name, "type": "sensor", "multiInstance": False,
+                 "description": description, "inputSchema": {"type": "object", "properties": {}},
+                 "topic_out": self._topics(name)} for name, (_, _, description) in self._TOOLS.items()]
+
+    def _topics(self, name):
+        path, fmt, _ = self._TOOLS[name]
+        topics = [{"topic": f"/{self._namespace}/{path}", "format": fmt}]
+        if name == "loco_state":
+            topics.append({"topic": f"/{self._namespace}/state/odom", "format": "state/odom"})
+        return topics
 
     @staticmethod
     def _odom_interface():
@@ -649,35 +644,20 @@ class StatePlugin:
             pose_drift="unbounded",
         )
 
-    def _loco_state_info(self):
-        result = {
-            "state": "running",
-            "topic_out": self._loco_state_topics(),
-            "odom_interface": self._odom_interface(),
-        }
-        state = getattr(self, "_state", None)
-        if state is not None:
-            try:
-                result.update(state.odom_health())
-            except Exception:
-                pass
-        return result
     def start(self, *, enable_remote=False):
         with self._state_lock:
-            if self._state is not None:
-                if enable_remote:
-                    self._state.set_remote_enabled(True)
-                return self._state
             if self._start_token is None or enable_remote:
                 self._remote_on_start = True
             token = self._start_token = self._start_token or object()
 
-        # Serialize construction and cleanup without blocking cancellation in stop().
+        # Keep cancelled construction and cleanup separate from the lock used by stop().
         with self._start_lock:
             with self._state_lock:
                 if self._start_token is not token:
                     return None
                 if self._state is not None:
+                    if enable_remote:
+                        self._state.set_remote_enabled(self._remote_on_start)
                     return self._state
             node = _StateNode(self._namespace, self._executor)
             with self._state_lock:
@@ -689,69 +669,48 @@ class StatePlugin:
             node.close()
         return None
 
-    def stop(self):
+    def stop(self, *, remote_only=False):
         with self._state_lock:
+            if remote_only:
+                self._remote_on_start = False
+                if self._state is not None:
+                    self._state.set_remote_enabled(False)
+                return
             self._start_token = None
             if self._state is not None:
                 self._state.close()
                 self._state = None
+
     def dispatch(self, action, args):
         name = args.get("_tool_name")
-        if name == "remote_controller":
-            if action == "start":
-                state = self.start(enable_remote=True)
-                with self._state_lock:
-                    running = state is not None and state is self._state and state.remote_enabled()
-                return {"state": "running" if running else "idle"}
-            if action == "stop":
-                # The LowState subscriber is shared with IMU/joints/battery.
-                # Only disable this card's ROS publication.
-                with self._state_lock:
-                    self._remote_on_start = False
-                    if self._state is not None:
-                        self._state.set_remote_enabled(False)
-                return {"state": "idle"}
-            state = self._state
-            if action == "read":
-                return state.remote_snapshot() if state is not None else _unavailable_remote()
-            if action == "info":
-                running = state is not None and state.remote_enabled()
-                return {
-                    "state": "running" if running else "idle",
-                    "topic_out": [{
-                        "topic": f"/{self._namespace}/state/remote_controller",
-                        "format": "data/json",
-                    }],
-                }
+        remote = name == "remote_controller"
         if action == "start":
-            if self.start() is None:
-                return {"state": "idle"}
-            if name == "loco_state":
-                return self._loco_state_info()
-            return {"state": "running"}
+            node = self.start(enable_remote=remote)
+            with self._state_lock:
+                running = node is not None and (
+                    not remote or (node is self._state and node.remote_enabled()))
+            if name != "loco_state" or not running:
+                return {"state": "running" if running else "idle"}
+            action = name
         if action == "stop":
-            self.stop()
+            self.stop(remote_only=remote)
             return {"state": "idle"}
-        if action == "info":
-            paths = {"imu": ("state/imu", "data/json"),
-                     "joints": ("state/joints", "sensor/skeleton"),
-                     "joint_state": ("state/joint_state", "data/json"),
-                     "battery": ("state/battery", "data/json"),
-                     "loco_state": ("loco/state", "data/json"),
-                     "remote_controller": ("state/remote_controller", "data/json")}
-            if name in paths:
-                path, fmt = paths[name]
-                if name == "loco_state":
-                    return self._loco_state_info()
-                return {"state": "running", "topic_out": [{"topic": f"/{self._namespace}/{path}", "format": fmt}]}
-            return {"state": "running"}
-        if action in ("imu", "joints", "joint_state", "battery", "loco_state", "remote_controller"):
-            if action == "loco_state":
-                return self._loco_state_info()
-            path = {"imu": "state/imu", "joints": "state/joints", "joint_state": "state/joint_state", "battery": "state/battery", "loco_state": "loco/state", "remote_controller": "state/remote_controller"}[action]
-            fmt = "sensor/skeleton" if action == "joints" else "data/json"
-            return {"state": "running", "topic_out": [{"topic": f"/{self._namespace}/{path}", "format": fmt}]}
-        return {"state": "running"} if action == "info" else None
+        node = self._state
+        if remote and action == "read":
+            return node.remote_snapshot() if node is not None else _unavailable_remote()
+        sensor = name if action == "info" else action
+        if not isinstance(sensor, str) or sensor not in self._TOOLS:
+            return {"state": "running"} if action == "info" else None
+        running = not (remote and action == "info") or (node is not None and node.remote_enabled())
+        result = {"state": "running" if running else "idle", "topic_out": self._topics(sensor)}
+        if sensor == "loco_state":
+            result["odom_interface"] = self._odom_interface()
+            if node is not None:
+                try:
+                    result.update(node.odom_health())
+                except Exception:
+                    pass
+        return result
 
 
 class LocoPlugin:
