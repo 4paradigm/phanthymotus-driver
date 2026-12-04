@@ -47,7 +47,7 @@ UPPER = tuple(q - .01 for q in (2.9007, 1.8361, 2.9007, -.1169, 2.8763, 4.6216, 
 HZ, WATCHDOG_MS, ARM_SPEED = 14., 500, .5
 ARM_TOLERANCE, HAND_TOLERANCE = math.radians(.1), .001
 GRASP_ON, GRASP_OFF, HAND_OPEN = .35, .15, .08
-OBS_Q = tuple(math.radians(x) for x in (42.22, 17.33, -33.17, -143.85, -115.56, 138.58, 26.82))
+OBS_Q = (.8335, -.1098, -.6333, -2.6542, -1.8377, 2.2846, .0972)
 VPD_MAX_SPEED = .45
 
 

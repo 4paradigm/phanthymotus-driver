@@ -338,17 +338,17 @@ def test_observe_requires_fresh_synchronized_inputs(rig, monkeypatch, missing):
 def test_reset_passes_valid_options_only(rig):
     engine, bridge, tick = rig
     bundle = sim.build_bundle(bridge.state)
-    for args in ({'ball_pos': [.361, .35]}, {'ball_pos': [.325, .286]},
+    for args in ({'ball_pos': [.361, .35]}, {'ball_pos': [.325, .305]},
                  {'ball_pos': [.33, float('nan')]}, {'seed': True},
                  {'randomize': 1}, {'ball_pos': None}):
         assert bundle.dispatch('servo', {'action': 'reset', **args})['state'] == 'error'
     tick()
     assert engine.resets == 0
-    options = {'randomize': True, 'seed': 42, 'ball_pos': [.195, .320]}
+    options = {'randomize': True, 'seed': 42, 'ball_pos': [.195, .335]}
     assert bundle.dispatch('servo', {'action': 'reset', **options})['state'] == 'ready'
     assert engine.resets == 0
     tick()
-    assert engine.reset_args == options and engine.ball == [.195, .320, .020]
+    assert engine.reset_args == options and engine.ball == [.195, .335, .020]
     bundle.dispatch('servo', {'action': 'reset'})
     tick()
     assert engine.reset_args == {} and engine.ball == [.249, .405, .020]

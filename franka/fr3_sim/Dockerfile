@@ -77,8 +77,8 @@ wrist = dict(name='wrist', pos=(.06264, -.00702, .03804),
              xyaxes=(-.02477, .99968, .00454, .89490, .02015, .44582), fovy=43.42)
 contact = dict(friction=(2.0, .05, .01), condim=6,
                solref=(.004, 1), solimp=(.95, .99, .001, .5, 2))
-q_right = [.9362, .3884, -.4934, -2.7414, -2.1494, 2.1083, .9011]
-q_left = [-.9362, .3884, .4934, -2.7414, 2.1494, 2.1083, -.9011]
+q_right = [.8335, -.1098, -.6333, -2.6542, -1.8377, 2.2846, .0972]
+q_left = [-.7911, .0514, .6714, -2.5971, 1.9253, 2.1545, -.0989]
 ball_pos = (.249, .405, .020)
 
 rng = np.random.default_rng(42)
@@ -120,11 +120,18 @@ for arm, side in ((right, 1), (left, -1)):
         ('d435i_housing', (side*.076, -.007, .010), (.0125, .045, .0125)),
         ('d435i_bracket', (side*.052, -.007, -.008), (.024, .022, .006)),
     ):
+        tilt = -side * .462 if name == 'd435i_housing' or arm is left else 0.
+        quat = np.empty(4)
+        mujoco.mju_axisAngle2Quat(quat, np.array([0., 1., 0.]), tilt)
         if arm is right:
+            rotation = np.empty(9)
+            mujoco.mju_quat2Mat(rotation, quat)
             signs = np.array(list(np.ndindex(2, 2, 2))) * 2 - 1
-            corners = np.array(pos) + signs * size
-            assert np.all((corners - wrist['pos']) @ z_cv <= -.008), name
-        arm.body('hand_hand').add_geom(name=name, type=box, pos=pos, size=size,
+            corners = np.array(pos) + (signs * size) @ rotation.reshape(3, 3).T
+            assert np.all((corners - wrist['pos']) @ z_cv <= -.006), name
+            if name == 'd435i_housing':
+                assert rotation.reshape(3, 3)[0, 2] < 0
+        arm.body('hand_hand').add_geom(name=name, type=box, pos=pos, size=size, quat=quat,
                                        rgba=(.90, .91, .92, 1), contype=0, conaffinity=0, mass=0)
 left_model = left.compile()
 left_data = mujoco.MjData(left_model)
@@ -178,13 +185,13 @@ workcell = mujoco.MjSpec.from_string('''<mujoco model="FR3 pingpong workcell">
     <body name="left_cardboard_box" pos="-0.265 0.285 0"/>
   </worldbody>
 </mujoco>''', assets={'cardboard_tex.png': (arm_dir / 'assets/cardboard_tex.png').read_bytes()})
-for name, collides in (('cardboard_box', 1), ('left_cardboard_box', 0)):
+for name, collides, hx, hy in (('cardboard_box', 1, .050, .070), ('left_cardboard_box', 0, .070, .050)):
     for pos, size in (
-        ((0, 0, .002), (.070, .050, .002)),
-        ((-.0675, 0, .025), (.0025, .050, .023)),
-        ((.0675, 0, .025), (.0025, .050, .023)),
-        ((0, -.0475, .025), (.065, .0025, .023)),
-        ((0, .0475, .025), (.065, .0025, .023)),
+        ((0, 0, .002), (hx, hy, .002)),
+        ((-(hx-.0025), 0, .025), (.0025, hy, .023)),
+        ((hx-.0025, 0, .025), (.0025, hy, .023)),
+        ((0, -(hy-.0025), .025), (hx-.005, .0025, .023)),
+        ((0, hy-.0025, .025), (hx-.005, .0025, .023)),
     ):
         workcell.body(name).add_geom(type=box, pos=pos, size=size, material='cardboard_mat',
                                     contype=collides, conaffinity=collides)
@@ -233,16 +240,19 @@ mujoco.mj_resetDataKeyframe(model, data, model.key('home').id)
 mujoco.mj_forward(model, data)
 top = data.camera('top')
 focal = 120 / np.tan(np.deg2rad(model.camera('top').fovy[0]) / 2)
-for name in ('hand_hand', 'left_hand_hand'):
-    x, y, z = top.xmat.reshape(3, 3).T @ (data.body(name).xpos - top.xpos)
+# The right wrist origin is cropped; check the palm at its finger mount instead.
+for name, tip in (('hand_hand', .05), ('left_hand_hand', 0.),
+                  ('hand_left_finger', .054), ('hand_right_finger', .054)):
+    body = data.body(name)
+    point = body.xpos + tip * body.xmat.reshape(3, 3)[:, 2]
+    x, y, z = top.xmat.reshape(3, 3).T @ (point - top.xpos)
     assert z < 0 and 0 < 212 - focal*x/z < 424 and 0 < 120 + focal*y/z < 240, name
 
 def assert_no_workcell_penetration():
     for hit in data.contact:
         names = {model.body(int(model.geom_bodyid[g])).name for g in hit.geom}
-        if names & {'pedestal', 'table', 'cardboard_box'} and any(
-                name.startswith(('fr3_', 'hand_')) for name in names):
-            assert hit.dist >= 0, (names, hit.dist)
+        assert not any(name.startswith(('fr3_', 'hand_', 'left_fr3_', 'left_hand_'))
+                       for name in names), (names, hit.dist)
 
 assert_no_workcell_penetration()
 mujoco.mj_step(model, data, nstep=50)

@@ -24,7 +24,7 @@ ARM = tuple(f'fr3_joint{i}' for i in range(1, 8))
 FINGERS = ('hand_finger_joint1', 'hand_finger_joint2')
 HAND_OPEN = .08
 GRASP_ON, GRASP_OFF = .35, .15
-OBS_Q = tuple(math.radians(x) for x in (42.22, 17.33, -33.17, -143.85, -115.56, 138.58, 26.82))
+OBS_Q = (.8335, -.1098, -.6333, -2.6542, -1.8377, 2.2846, .0972)
 PINCH_LOCAL = (0., 0., .1034)
 
 
@@ -224,7 +224,7 @@ class Engine:
             joint = self.model.joint(jid)
             if ball_pos is None:
                 rng = random.Random(seed)
-                ball_pos = (rng.uniform(.195, .305), rng.uniform(.320, .460))
+                ball_pos = (rng.uniform(.195, .315), rng.uniform(.335, .460))
         self._observation = None
         self.mj.mj_resetDataKeyframe(self.model, self.data, self.home)
         q = self.data.qpos[self.qpos]

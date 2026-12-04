@@ -227,7 +227,7 @@ def test_scene_objects_report_world_positions_and_reset(scene):
         sample = engine.reset(randomize=True, seed=42)['objects']['pingpong_ball']
         assert sample == engine.reset(randomize=True, seed=42)['objects']['pingpong_ball']
         assert sample != engine.reset(randomize=True, seed=43)['objects']['pingpong_ball']
-        assert .195 <= sample[0] <= .305 and .320 <= sample[1] <= .460 and sample[2] == .020
+        assert .195 <= sample[0] <= .315 and .335 <= sample[1] <= .460 and sample[2] == .020
         assert engine.reset(ball_pos=[.33, .35])['objects']['pingpong_ball'] == [.33, .35, .020]
         assert engine.reset()['objects'] == start
         assert engine.read_obs()['objects'] == start
