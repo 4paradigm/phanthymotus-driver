@@ -2,6 +2,7 @@ ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256
 ARG UBUNTU_MIRROR=http://ports.ubuntu.com/ubuntu-ports
 # Verified source model from release.261117.bb0a602; no code is inherited.
 ARG S10_DEPTH_MODEL_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/deep-robotics/s10-pro@sha256:f608a94272a1b6b386a80d59dd7bc335389997998ba4d8dd778f86b6ef57cda3
+ARG S10_DEPTH_MODEL_URL
 FROM ${ROS_BASE_IMAGE} AS drdds-builder
 ARG UBUNTU_MIRROR
 RUN set -eu; package=python3-colcon-common-extensions; \
@@ -41,11 +42,16 @@ WORKDIR /work
 
 FROM ${S10_DEPTH_MODEL_IMAGE} AS published-model
 
-FROM runtime-dependencies AS model-source
+FROM scratch AS model-input
+COPY --from=published-model /work/deep_robotics/s10_pro/resource/models/yolo26n-depth.onnx /model/source.onnx
+
+FROM runtime-dependencies AS model-input-url
+ARG S10_DEPTH_MODEL_URL
 COPY model_artifact.py /tmp/s10_model_artifact.py
-COPY --from=published-model /work/deep_robotics/s10_pro/resource/models/yolo26n-depth.onnx /tmp/published-model.onnx
-ARG S10_DEPTH_MODEL_URL=file:///tmp/published-model.onnx
 RUN python3 -S /tmp/s10_model_artifact.py --model-url "${S10_DEPTH_MODEL_URL}" --output /model/source.onnx
+
+# BuildKit resolves only the selected model source.
+FROM model-input${S10_DEPTH_MODEL_URL:+-url} AS model-source
 
 FROM runtime-dependencies AS model-builder
 COPY monocular_depth.py model_artifact.py /work/deep_robotics/s10_pro/
@@ -57,7 +63,7 @@ RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/s10-pro-build-requirem
 FROM runtime-dependencies
 COPY --from=model-builder /work/deep_robotics/s10_pro/resource/models/ /work/deep_robotics/s10_pro/resource/models/
 COPY common/ /work/common/
-COPY main.py device.py basic_server.py domain_bridge.py ros_runtime.py loco_servo.py spatial.py media_workers.py undistortion.py front_depth.py depth_projection.py depth_fusion.py monocular_depth.py model_artifact.py cpu_kernels.py audio.py config.yaml driver.yaml /work/deep_robotics/s10_pro/
+COPY main.py device.py basic_server.py chassis_settings.py domain_bridge.py ros_runtime.py loco_servo.py spatial.py media_workers.py undistortion.py front_depth.py depth_projection.py depth_fusion.py monocular_depth.py model_artifact.py cpu_kernels.py audio.py config.yaml driver.yaml /work/deep_robotics/s10_pro/
 COPY --from=drdds-builder /tmp/_depth_kernels.so /work/deep_robotics/s10_pro/_depth_kernels.so
 RUN python3 -c 'from deep_robotics.s10_pro.cpu_kernels import AVAILABLE; assert AVAILABLE, "native depth kernels failed to load"'
 COPY resource/S10_kinematic.urdf /work/deep_robotics/s10_pro/resource/S10_kinematic.urdf

@@ -48,14 +48,31 @@ def _load_device(monkeypatch):
     return module
 
 
-class FakeNative:
+class NavigationFeedback:
+    def report_navigation(self, mode, gait):
+        self.report_time = time.monotonic()
+        basic = {"Gait": gait, "MotionState": 17}
+        if mode is not None:
+            basic["ControlUsageMode"] = mode
+        self.reports["1048676:15728640"] = {"PatrolDevice": {"Items": {"BasicStatus": basic}}}
+
+    def echo_navigation(self, items):
+        if "Mode" in items or "GaitParam" in items:
+            basic = self.reports["1048676:15728640"]["PatrolDevice"]["Items"]["BasicStatus"]
+            self.report_navigation(items.get("Mode", basic.get("ControlUsageMode")),
+                                   items.get("GaitParam", basic["Gait"]))
+
+
+class FakeNative(NavigationFeedback):
     def __init__(self, config):
         self.config = config
         self.calls = []
         self.reports = {}
+        self.report_navigation(0, 0x1001)
 
     def snapshot(self):
-        return {"reports": self.reports, "connected": True, "last_error": None}
+        return {"reports": self.reports, "report_received_at": {"1048676:15728640": self.report_time},
+                "connected": True, "last_error": None}
 
     def request(self, *args, **kwargs):
         self.calls.append((args, kwargs))
@@ -65,6 +82,7 @@ class FakeNative:
 
     def send(self, *args, **kwargs):
         self.calls.append((args, kwargs))
+        self.echo_navigation(args[2])
         return {"state": "sent"}
 
     def start(self):
@@ -1373,6 +1391,7 @@ def test_loco_stand_actions_return_action_ids_and_complete_from_state_reports(mo
     plugin = device.S10MotionPlugin(native)
     terminals = []
     plugin._acp_callback = lambda action_id, status, result: terminals.append((action_id, status, result))
+    native.reports.clear()
     native.reports["basic"] = {"PatrolDevice": {"Items": {"BasicStatus": {"MotionState": 1}}}}
     stand_up = plugin.dispatch("stand_up", {})
     assert stand_up["state"] == "accepted"
@@ -1856,7 +1875,12 @@ def test_loco_servo_navigation_setup_failure_does_not_arm(monkeypatch, failed_co
     assert plugin.dispatch("info", {})["state"] == "idle"
     assert plugin._sink is None
     assert plugin._subscriber is None and closed == [True]
-    assert len(native.calls) == (1 if failed_command == 0x00500002 else 2)
+    packets = [call[0][2] for call in native.calls]
+    writes = [{"Mode": 1}] if failed_command == 0x00500002 else [{"Mode": 1}, {"GaitParam": 0x3002}]
+    restored = [{"Mode": 0}] if failed_command == 0x00500002 else [{"GaitParam": 0x1001}, {"Mode": 0}]
+    assert packets[:len(writes)] == writes
+    assert not any(packets[len(writes)].values())
+    assert packets[len(writes) + 1:] == restored
 
 
 def test_loco_servo_start_respects_explicitly_saved_live_configuration(monkeypatch):

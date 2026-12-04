@@ -20,6 +20,7 @@ from common.vendor_runtime import action_schema, tool
 from domain_bridge import CoreBridge
 from media_workers import MediaWorkers, encode_pointcloud
 from undistortion import CameraUndistortion
+from chassis_settings import GAITS, MODES, NAVIGATION, S10ChassisSettings
 from loco_servo import S10LocoServoPlugin
 from spatial import S10ControlledSpatialPlugin
 from common.odom import build_interface, build_sample
@@ -625,8 +626,6 @@ class S10Nodes:
 
 
 LOCO_STATES = {"stand_up": 1, "damp": 2, "stand_down": 4}
-GAITS = {"basic_flat": 0x1001, "basic_stairs": 0x1003, "navigation_flat": 0x3002, "navigation_stairs": 0x3003}
-MODES = {"normal": 0, "navigation": 1, "assist": 2}
 JOINT_NAMES = (
     "fl_hipx_joint", "fl_hipy_joint", "fl_knee_joint", "fl_wheel_joint",
     "fr_hipx_joint", "fr_hipy_joint", "fr_knee_joint", "fr_wheel_joint",
@@ -975,6 +974,7 @@ class S10MotionPlugin:
     def __init__(self, native, nodes=None):
         self.native = native
         self.nodes = nodes
+        self.settings = S10ChassisSettings(native, nodes)
         self._servo = None
         self._condition = threading.Condition()
         self._active = None
@@ -1001,9 +1001,11 @@ class S10MotionPlugin:
             self._acp_callback(active["action_id"], status, result)
 
     def _reported_motion_value(self, field):
-        if self.nodes and field in ("MotionState", "Gait"):
+        if field == "Gait":
+            return self.settings.reported(field)
+        if self.nodes and field == "MotionState":
             with self.nodes._motion_lock:
-                value = self.nodes.motion_state if field == "MotionState" else self.nodes.gait_state
+                value = self.nodes.motion_state
                 return value, self.nodes.motion_sequence
         reports = self.native.snapshot().get("reports", {})
         for report in reports.values():
@@ -1070,7 +1072,9 @@ class S10MotionPlugin:
                 if not self._active_transition or self._active_transition["action_id"] != transition["action_id"]:
                     return
             value, report = self._reported_motion_value(transition["field"])
-            if report != transition["baseline_report"] and value in transition["expected"]:
+            fresh = (report is not None and report >= transition["sent_at"]
+                     if transition["field"] == "Gait" else report != transition["baseline_report"])
+            if fresh and value in transition["expected"]:
                 self._finish_transition(transition["action_id"], "completed", {
                     "state": "completed", "action": transition["action"],
                     "observed": {transition["field"]: value},
@@ -1082,14 +1086,15 @@ class S10MotionPlugin:
             "message": f"timed out waiting for S10 {transition['field']} to reach {sorted(transition['expected'])}",
         })
 
-    def _start_transition(self, action, message_type, command, items, field, expected, timeout=15):
+    def _start_transition(self, action, send, field, expected, timeout=15):
         self._stop_stream()
         action_id = f"s10_{action}_{uuid4().hex}"
         _value, baseline_report = self._reported_motion_value(field)
-        sent = self.native.send(message_type, command, items)
+        sent_at = time.monotonic()
+        sent = send()
         transition = {"action_id": action_id, "action": action, "field": field,
                       "expected": set(expected), "timeout": timeout,
-                      "baseline_report": baseline_report}
+                      "baseline_report": baseline_report, "sent_at": sent_at}
         with self._transition_lock:
             self._active_transition = transition
         threading.Thread(target=self._wait_transition, args=(transition,), daemon=True,
@@ -1223,15 +1228,14 @@ class S10MotionPlugin:
         if action in LOCO_STATES:
             field, expected = transition_actions.get(action, (None, None))
             if field:
-                return self._start_transition(action, 0x00100001, 0x00200002,
-                                              {"MotionParam": LOCO_STATES[action]}, field, expected)
+                return self._start_transition(action, lambda: self.native.send(
+                    0x00100001, 0x00200002, {"MotionParam": LOCO_STATES[action]}), field, expected)
         if action == "gait":
-            return self._start_transition(action, 0x00100001, 0x00300002,
-                                          {"GaitParam": GAITS[args["gait"]]}, "Gait",
-                                          {GAITS[args["gait"]]})
+            value = GAITS[args["gait"]]
+            return self._start_transition(action, lambda: self.settings.send("Gait", value), "Gait", {value})
         if action == "mode":
             self._stop_stream()
-            return self.native.send(0x00100002, 0x00500002, {"Mode": MODES[args["mode"]]})
+            return self.settings.send("ControlUsageMode", MODES[args["mode"]])
         if action in ("manual_control", "axis", "move"):
             axes = ("x", "y", "z", "roll", "pitch", "yaw")
             wire_names = {"x": "X", "y": "Y", "z": "Z", "roll": "Roll", "pitch": "Pitch", "yaw": "Yaw"}
@@ -1254,8 +1258,8 @@ class S10MotionPlugin:
                 return {"state": "stopped", "sent_zero_to": ["axis", "velocity"]}
             self._stop_stream()
             if action == "move":
-                self.native.send(0x00100002, 0x00500002, {"Mode": MODES["navigation"]})
-                self.native.send(0x00100001, 0x00300002, {"GaitParam": GAITS["navigation_flat"]})
+                for field, value in NAVIGATION.items():
+                    self.settings.send(field, value)
             action_name = "manual_control" if is_manual else action
             action_id = f"s10_{action_name}_{uuid4().hex}"
             sent = self.native.send(message_type, command, items)

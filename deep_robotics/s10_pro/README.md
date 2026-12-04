@@ -94,12 +94,17 @@ Explicitly set `dry_run=false` to enable native output; real motion still
 requires `S10_MOTION_ENABLED=1`. Dry run validates and counts input without
 checking/changing the native transport, entering a mode/gait or writing velocity.
 Live startup first waits up to 10 seconds for the Core process to create its DDS
-subscription. After the transport check and reader setup, the driver sends
-navigation mode (`Mode=1`) and navigation-flat gait (`GaitParam=0x3002`), then
-admits newly stamped commands. A stop or pause during preparation cancels admission.
-A successful send is not confirmation of physical completion: the S10 standing
-feedback gate always remains required. Missing, stale (over one second) or
-non-standing `MotionState` (other than `1` or `17`) holds/refuses motion.
+subscription. After transport and subscriber setup, the driver requests navigation
+mode (`Mode=1`) and navigation-flat gait (`GaitParam=0x3002`). It waits up to
+15 seconds for fresh gait feedback and, on firmware reporting
+`BasicStatus.ControlUsageMode`, fresh mode feedback. A system that reports only
+DDS gait and posture can confirm the gait; its mode change remains unverified.
+Only then does the card admit newly stamped commands. Stop or pause cancels
+preparation. After a failed or cancelled transition, the card attempts to
+restore known prior settings and reports unresolved fields as `restore_pending`.
+Motion remains gated while recovery is pending. Missing, stale (over one
+second) or non-standing `MotionState` (other than `1` or `17`) holds/refuses
+motion.
 
 The card gear and `config`/`start` actions expose:
 
@@ -107,7 +112,7 @@ The card gear and `config`/`start` actions expose:
 | --- | --- | --- |
 | `dry_run` | true | Check, shape and count commands without native output |
 | `speed_preset` | normal | Forward/backward caps of 0.30 (slow), 0.60 (normal), and 1.00 (fast) m/s |
-| `rotate_only` | false | Clear vx/vy at execution; preserve yaw |
+| `rotate_only` | false | Advertise zero translation limits and execute yaw only |
 | `linear_acceleration` | 0.3 | Nominal m/s² at 10 Hz for vx |
 | `angular_acceleration` | 2.0 | Nominal rad/s² at expected10Hz |
 | `wz_limit` | 1.0 | Execution yaw cap, rad/s; does not multiply commands |
@@ -389,11 +394,14 @@ the final depth grid is zlib-compressed.
 until the worker starts the job. `receive_to_enqueue_ms` measures from that
 same instant through handoff to the core-domain publisher, before DDS delivery.
 
-The model is downloaded and checked at image build time, not on card start:
-`https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-depth.onnx`,
-SHA-256 `6583ec12521a7e75eacb209db63393158c7e0e772cda9fdad8c8c0fe74af2a1e`.
-Missing or mismatched model files fail explicitly. The image includes ONNX
-Runtime, Pillow and NumPy; no GPU runtime configuration is required.
+By default the build copies the upstream [YOLO26n depth export](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-depth.onnx)
+from the digest-pinned S10 release image. To build from a mirror, pass
+`--build-arg S10_DEPTH_MODEL_URL=<model-url>` to Buildx. This selects an
+independent download stage and skips the S10 release image. Both paths
+verify the source SHA-256
+`6583ec12521a7e75eacb209db63393158c7e0e772cda9fdad8c8c0fe74af2a1e`
+before preparing the bundled CPU model. The driver runs it with ONNX
+Runtime, Pillow and NumPy on the rectified RGB frame selected for fusion.
 
 The existing depth renderer requires 640x480, while front RGB is 640x360.
 The depth declaration supplies its own K using pixel-centre scaling:

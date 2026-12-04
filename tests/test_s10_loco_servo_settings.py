@@ -17,14 +17,20 @@ def servo(monkeypatch):
     spec = importlib.util.spec_from_file_location('s10_servo_settings', root / 'loco_servo.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    class Native:
+    from test_s10_pro_control import NavigationFeedback
+    class Native(NavigationFeedback):
         def __init__(self):
             self.calls = []
             self.transport_checks = 0
+            self.reports = {}
+            self.report_navigation(0, 0x1001)
+        def snapshot(self):
+            return {"reports": self.reports, "report_received_at": {"1048676:15728640": self.report_time}}
         def ensure_plaintext_transport(self):
             self.transport_checks += 1
         def send(self, *args):
             self.calls.append(args)
+            self.echo_navigation(args[2])
             return {}
     class Subscriber:
         _process = SimpleNamespace(is_alive=lambda: True)
@@ -536,6 +542,7 @@ def test_rotate_only_and_yaw_cap_match_the_advertised_limits(servo, yaw):
     p = servo.plugin
     assert p.dispatch('config', {'rotate_only': True, 'wz_limit': .1})['ok']
     limits = p.dispatch('info', {})['control_interface']['limits']
+    assert [limits[key][0] for key in ('lower', 'upper', 'min_magnitude')] == [0, 0, 0]
     assert limits['lower'][5] == -.1
     assert limits['upper'][5] == .1
     p.dispatch('start', {'input_topic': '/policy/cmd', 'dry_run': False, 'confirm': True})
@@ -750,7 +757,6 @@ def test_resume_during_loco_gait_transition_preserves_chassis_owner(servo, monke
     motion = s10_device.S10MotionPlugin(native)
     motion.attach_servo(p)
     p.motion = motion
-    native.snapshot = lambda: {}
     monkeypatch.setattr(motion, '_wait_transition', lambda _transition: None)
     monkeypatch.setattr(p, '_read_loop', lambda: None)
     p.dispatch('start', {'input_topic': '/test', 'dry_run': False})
@@ -889,3 +895,174 @@ def test_reader_starting_after_disarm_retries_outstanding_zero(servo, monkeypatc
     p._reader.join(1)
     assert not p._stop_pending
     assert native.calls[-1][2]['X'] == 0
+
+
+@pytest.mark.parametrize("wrong", ["mode", "gait", "stale"])
+def test_new_navigation_feedback_required_before_servo_admission(servo, monkeypatch, wrong):
+    p, native = servo.plugin, servo.native
+    monkeypatch.setattr(p, "PREPARE_TIMEOUT", .06, raising=False)
+    if wrong == "stale":
+        native.report_navigation(1, 0x3002)
+    def refuse_target(items):
+        if wrong == "stale":
+            return
+        mode = 0 if wrong == "mode" else items.get("Mode", 1)
+        gait = 0x1001 if wrong == "gait" else items.get("GaitParam", 0x1001)
+        native.report_navigation(mode, gait)
+    monkeypatch.setattr(native, "echo_navigation", refuse_target)
+    assert p.dispatch("start", {"dry_run": False, "input_topic": "/cmd"})["state"] == "error"
+    submit(p, command(p, [.1, 0, 0, 0, 0, 0]))
+    assert not any(call[2].get("X") for call in native.calls)
+
+
+def test_partial_gait_failure_restores_known_mode_before_handoff(servo, monkeypatch, s10_device):
+    p, native = servo.plugin, servo.native
+    motion = s10_device.S10MotionPlugin(native)
+    motion.attach_servo(p)
+    send = native.send
+    def reject_navigation_gait(msg, cmd, items):
+        if items.get("GaitParam") == 0x3002:
+            return {"ErrorCode": 7}
+        return send(msg, cmd, items)
+    monkeypatch.setattr(native, "send", reject_navigation_gait)
+    assert p.dispatch("start", {"dry_run": False, "input_topic": "/cmd"})["state"] == "error"
+    basic = native.reports["1048676:15728640"]["PatrolDevice"]["Items"]["BasicStatus"]
+    assert basic["ControlUsageMode"] == 0 and basic["Gait"] == 0x1001
+    assert not p.dispatch("info", {})["restore_pending"]
+    assert motion.dispatch("manual_control", {"x": .07})["state"] == "streaming"
+    assert native.calls[-1][2]["X"] == .07
+
+
+def test_incomplete_rollback_blocks_takeover_until_reprepared_but_stop_is_immediate(servo, monkeypatch, s10_device):
+    p, native = servo.plugin, servo.native
+    motion = s10_device.S10MotionPlugin(native)
+    motion.attach_servo(p)
+    send = native.send
+    def reject_gait_and_handback(msg, cmd, items):
+        if items.get("Mode") == 0 or items.get("GaitParam") == 0x3002:
+            return {"ErrorCode": 7}
+        return send(msg, cmd, items)
+    monkeypatch.setattr(native, "send", reject_gait_and_handback)
+    assert p.dispatch("start", {"dry_run": False, "input_topic": "/cmd"})["state"] == "error"
+    assert p.dispatch("info", {})["restore_pending"]
+    for action in ("stop", "pause", "resume"):
+        assert p.dispatch(action, {})["state"] == "recovery_required"
+    assert motion.dispatch("manual_control", {"x": .07})["state"] == "error"
+    assert motion.dispatch("stop_move", {})["state"] == "stopped"
+    assert all(not any(call[2].values()) for call in native.calls[-2:])
+    monkeypatch.setattr(native, "send", send)
+    assert p.dispatch("start", {"dry_run": False, "input_topic": "/cmd"})["state"] == "ready"
+    assert not p.dispatch("info", {})["restore_pending"]
+
+
+def test_stop_preempts_feedback_wait_and_prevents_late_admission(servo, monkeypatch):
+    p, native = servo.plugin, servo.native
+    requested = threading.Event()
+    echo = native.echo_navigation
+    def hold_gait(items):
+        if items.get("GaitParam") == 0x3002:
+            requested.set()
+        else:
+            echo(items)
+    monkeypatch.setattr(native, "echo_navigation", hold_gait)
+    result = {}
+    start = threading.Thread(target=lambda: result.update(p.dispatch("start", {"dry_run": False, "input_topic": "/cmd"})))
+    start.start()
+    assert requested.wait(1)
+    begin = time.monotonic()
+    p.dispatch("stop", {})
+    assert time.monotonic() - begin < .4
+    start.join(1)
+    assert result["state"] == "error"
+    assert not p._running
+
+
+def test_dds_only_gait_confirmation_without_tcp_mode_on_start_and_resume(servo, s10_device):
+    native = servo.native
+    native.snapshot = lambda: {"reports": {}}
+    nodes = SimpleNamespace(_motion_lock=threading.Lock(), motion_received_at=time.monotonic(),
+                            gait_state=0x1001, motion_state=17)
+    motion = s10_device.S10MotionPlugin(native, nodes)
+    p = servo.module.S10LocoServoPlugin(native, ros2=object(), motion=motion)
+    def deliver_dds_gait(items):
+        if "GaitParam" in items:
+            with nodes._motion_lock:
+                nodes.gait_state = items["GaitParam"]
+                nodes.motion_received_at = time.monotonic()
+    native.echo_navigation = deliver_dds_gait
+    try:
+        assert p.dispatch("start", {"dry_run": False, "input_topic": "/cmd"})["state"] == "ready"
+        assert p.dispatch("pause", {})["state"] == "paused"
+        assert p.dispatch("resume", {})["state"] == "running"
+        submit(p, command(p, [.02, 0, 0, 0, 0, 0]))
+        assert native.calls[-1][2]["X"] == .02
+    finally:
+        p.stop()
+
+
+def test_concurrent_start_and_pause_do_not_orphan_pending_subscription(servo, monkeypatch):
+    p, native = servo.plugin, servo.native
+    requested = threading.Event()
+    closed = []
+    stream = SimpleNamespace(_process=SimpleNamespace(is_alive=lambda: True), stop=lambda: closed.append(True))
+    monkeypatch.setattr(servo.module, "CoreSubscriber", lambda *args: stream)
+    echo = native.echo_navigation
+    def hold_gait(items):
+        if items.get("GaitParam") == 0x3002:
+            requested.set()
+        else:
+            echo(items)
+    monkeypatch.setattr(native, "echo_navigation", hold_gait)
+    args = {"dry_run": False, "input_topic": "/cmd"}
+    result = {}
+    thread = threading.Thread(target=lambda: result.update(p.dispatch("start", args)))
+    thread.start()
+    assert requested.wait(1)
+    assert p.dispatch("start", args)["state"] == "error"
+    assert not closed
+    p.dispatch("pause", {})
+    thread.join(1)
+    assert result["state"] == "error"
+    assert closed == [True]
+    assert p._subscriber is None
+
+
+def test_mode_report_first_seen_after_write_can_veto_matching_gait(servo, monkeypatch):
+    p, native = servo.plugin, servo.native
+    native.report_navigation(None, 0x1001)
+    native.echo_navigation = lambda items: native.report_navigation(0, items.get("GaitParam", 0x1001))
+    monkeypatch.setattr(p, "PREPARE_TIMEOUT", .06)
+    assert p.dispatch("start", {"dry_run": False, "input_topic": "/cmd"})["state"] == "error"
+    assert p.dispatch("info", {})["restore_pending"] == ["ControlUsageMode"]
+    assert not any(call[2].get("X") for call in native.calls)
+
+
+def test_s10_settings_can_use_basic_status_when_motion_dds_is_silent(servo, s10_device):
+    native = servo.native
+    nodes = SimpleNamespace(_motion_lock=threading.Lock(), gait_state=None, motion_received_at=None)
+    settings = s10_device.S10MotionPlugin(native, nodes).settings
+    native.report_navigation(1, "0x3002")
+    assert settings.reported("Gait") == (0x3002, native.report_time)
+
+
+def test_manual_gait_handoff_ignores_older_tcp_report_after_dds_loss(servo, s10_device, monkeypatch):
+    native = servo.native
+    native.report_navigation(0, 0x1001)
+    nodes = SimpleNamespace(_motion_lock=threading.Lock(), motion_received_at=time.monotonic(),
+                            gait_state=0x3002)
+    motion = s10_device.S10MotionPlugin(native, nodes)
+    terminals = []
+    motion._acp_callback = lambda _id, status, result: terminals.append(status)
+    monkeypatch.setattr(native, "echo_navigation", lambda items: None)
+    try:
+        assert motion.dispatch("gait", {"gait": "basic_flat", "confirm": True})["state"] == "accepted"
+        nodes.motion_received_at = None
+        time.sleep(.15)
+        assert terminals == []
+        native.report_navigation(0, 0x1001)
+        deadline = time.monotonic() + 1
+        while not terminals and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert terminals == ["completed"]
+    finally:
+        motion.stop()
