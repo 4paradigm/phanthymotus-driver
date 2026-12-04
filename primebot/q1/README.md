@@ -46,9 +46,9 @@ profile. Core reaches the driver at
 `http://localhost:15748/mcp`.
 
 The image builds the `aimdk_msgs` package of the official PrimeBot SDK v1.1.8.0 (commit
-`618d995d4362f981ab5945624f8be9343c2cb68b`), downloaded from the
-[PrimeBot developer site](https://dev.primebot.com/download) and checked against its SHA-256.
-Build argument `Q1_SDK_URL` points to a mirror of the same ZIP.
+`618d995d4362f981ab5945624f8be9343c2cb68b`) from the [PrimeBot developer site](https://dev.primebot.com/download).
+`Q1_SDK_URL` defaults to the project's COS mirror of the SDK ZIP. The build verifies
+the archive's SHA-256 before generating the ROS interfaces.
 
 To check the raw BMS message on a host connected to the Q1 with the vendor workspace sourced:
 
