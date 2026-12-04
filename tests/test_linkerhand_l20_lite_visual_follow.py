@@ -84,16 +84,49 @@ def make_plugin(sides=None):
 
 
 def sample(**changes):
+    """Pose2d skeleton carrying an injected flexions dict for tests.
+
+    The autouse fixture makes pose2d_flexions() read `flexions` from the
+    payload, so the many geometry-independent tests can keep asserting exact
+    curls without building 59-point skeletons.
+    """
     payload = {
-        "schema": "motus.hand/1",
-        "stamp_ms": int(time.time() * 1000),
-        "obs_stamp_ms": int(time.time() * 1000),
-        "handedness": "Right",
+        "timestamp": time.time(),
+        "count": 1,
+        "image_size": [640, 480],
+        "persons": [{"id": 0, "score": 1.0,
+                     "keypoints": [[0., 0., 0.9]] * 59}],
         "flexions": {name: 0.0 for name in
                      ("thumb", "index", "middle", "ring", "pinky")},
     }
     payload.update(changes)
+    _injected["flexions"] = payload["flexions"]   # bridge for fake
     return payload
+
+
+_injected = {}
+
+
+@pytest.fixture(autouse=True)
+def _inject_flexions(monkeypatch):
+    """sample(flexions=...) bypasses geometry; real pose2d tests opt out."""
+    import visual_follow as vf
+    real = vf.pose2d_flexions
+    def fake(kps, side, *, min_visibility=0.5):
+        if _injected.get("flexions") is not None:
+            return dict(_injected["flexions"])
+        return real(kps, side, min_visibility=min_visibility)
+    monkeypatch.setattr(vf, "pose2d_flexions", fake)
+    # Sync the bridge from whatever payload the test passes to accept(), so
+    # tests that mutate payload["flexions"] in place also work.
+    real_accept = vf.VisualFollowPlugin.accept
+    def accept(self, payload, instance_id=None):
+        if isinstance(payload, dict) and "flexions" in payload:
+            _injected["flexions"] = payload["flexions"]
+        else:
+            _injected["flexions"] = None
+        return real_accept(self, payload, instance_id)
+    monkeypatch.setattr(vf.VisualFollowPlugin, "accept", accept)
 
 
 def start_with_fake_client(plugin, client=None):
@@ -310,6 +343,7 @@ def test_thumb_is_fully_independent_of_four_fingers():
     plugin = make_plugin()
     plugin.config['fist_reference'] = 1.0
     plugin.config['max_step'] = 64
+    plugin.config['thumb_from_landmarks'] = False  # this test asserts curl-driven thumb
     client = FakeClient()
     import visual_follow as vf
     p2 = vf.VisualFollowPlugin(plugin.hand, plugin.config)
@@ -740,8 +774,7 @@ def test_shared_control_sink_owns_admission():
     before = len(client.writes)
     # Stale envelope: the sink's freshness check must drop it.
     stale = sample()
-    stale["stamp_ms"] = int(time.time() * 1000) - 60_000
-    stale["obs_stamp_ms"] = stale["stamp_ms"]
+    stale["timestamp"] = time.time() - 60
     assert plugin.accept(stale) is False
     assert len(client.writes) == before
     # The stream's own seq counter advanced only on admitted frames.

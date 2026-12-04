@@ -1162,13 +1162,8 @@ class VisualFollowPlugin:
             source_kind = "pose2d"
             stamp_ms = pose_stamp
             obs_ms = pose_stamp
-        elif isinstance(payload, dict) and payload.get("schema") == "motus.hand/1":
-            source_kind = "hand"
-            handedness = str(payload.get("handedness") or "").lower()
-            obs_ms = int(payload.get("obs_stamp_ms") or payload.get("stamp_ms") or stamp_ms)
-            stamp_ms = int(payload.get("stamp_ms") or obs_ms)
         else:
-            self._reject("payload is neither pose2d nor motus.hand/1")
+            self._reject("payload is not pose2d")
             return False
         wrote = False
         for instance_id, stream in streams.items():
