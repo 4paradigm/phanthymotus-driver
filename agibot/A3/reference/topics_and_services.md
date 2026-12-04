@@ -102,7 +102,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 
 | Topic | Message | Driver tool | Notes |
 |---|---|---|---|
-| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. Translation accepts `vx` −0.5 to +1 m/s, `vy` ±0.3 m/s and `vyaw/duration` ±45 deg/s, further bounded by firmware. The driver encodes X and Y speeds as signed fractions. Yaw-only turns regulate the angular channel from heading error and keep both translation channels at zero. |
+| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. Translation accepts `vx` −0.5 to +1 m/s, `vy` ±0.3 m/s and `vyaw/duration` ±45 deg/s, further bounded by firmware. The driver encodes X, Y and yaw speeds as signed fractions of the firmware limit in that direction (§7.1.4); yaw is not sent in rad/s. Yaw-only turns regulate the angular channel from heading error and keep both translation channels at zero. |
 | `/legged_odometry_node/legged_odometry` | nav_msgs/Odometry | `loco.move` pure lateral moves and yaw-only turns | Pure lateral moves verify signed displacement after braking. Turns track relative yaw across the ±180° boundary and use heading and yaw-rate feedback for completion. |
 | `/motion/control/move_waist` | RosMsgWrapper (pb `MoveWaist`) | `waist_control` | waist_pitch/waist_yaw rad, waist_height m |
 | `/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction` | RosMsgWrapper (pb `HFAEmoction`) | `face_play` | e_path/e_id/repeat/priority(440)/is_stop |

@@ -241,7 +241,7 @@ def load_driver_yaml_cards():
 #: Default GetVelocityLimitValue answer: wider than loco's card limits, so the card's apply.
 FIRMWARE_VEL_LIMITS = {"forward_velocity_limit_min": -1.0, "forward_velocity_limit_max": 1.0,
                        "lateral_velocity_limit_min": -0.5, "lateral_velocity_limit_max": 0.5,
-                       "angular_velocity_limit_min": -1.0, "angular_velocity_limit_max": 1.0}
+                       "angular_velocity_limit_min": -1.57, "angular_velocity_limit_max": 1.57}
 
 
 class RecordingTransport:
@@ -882,7 +882,7 @@ class CommandEncodingTests(unittest.TestCase):
         loco = device.LocoPlugin(self.nodes)
         with patch.object(device.time, "time", return_value=123.25):
             frame = loco._frame({"forward": 1, "lateral": -0.25, "angular": 30},
-                                {"forward": (-0.5, 1.2), "lateral": (-0.5, 0.3)})
+                                {"forward": (-0.5, 1.2), "lateral": (-0.5, 0.3), "angular": (-90.0, 60.0)})
         wrapper = self.nodes._make_wrapper(topic, frame)
         decoded = channel.FromString(b"".join(wrapper.data))
         self.assertEqual(decoded.header.seq, 1)
@@ -893,7 +893,7 @@ class CommandEncodingTests(unittest.TestCase):
         self.assertEqual(decoded.data.mode, 20)  # MotionControl_LocomotionMode_NAVIGATION
         self.assertAlmostEqual(decoded.data.forward_velocity, 1 / 1.2)
         self.assertEqual(decoded.data.lateral_velocity, -0.5)
-        self.assertAlmostEqual(decoded.data.angular_velocity, math.radians(30))
+        self.assertAlmostEqual(decoded.data.angular_velocity, 0.5)  # 30 deg/s of a 60 deg/s limit
 
     def test_wrapper_carries_aimrt_context_and_humble_byte_sequence(self):
         with patch.object(self.nodes, "_encode_pb", return_value=b"\x00\x01\xff"):
@@ -1368,7 +1368,7 @@ class RpcDispatchTests(unittest.TestCase):
         # vyaw is an angle: 6 degrees over 0.35 s is commanded as 6/0.35 deg/s.
         frames = [p["data"] for p in self._loco_payloads()]
         self.assertTrue(any(f["forward_velocity"] == 0.05 and f["lateral_velocity"] == -0.1
-                            and abs(f["angular_velocity"] - math.radians(6 / 0.35)) < 1e-9
+                            and abs(f["angular_velocity"] - math.radians(6 / 0.35) / 1.57) < 1e-9
                             for f in frames))
 
     def test_canvas_move_refuses_former_walk_keys_and_reports_limits(self):
@@ -1430,7 +1430,7 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(payload["header"]["control_source"], "ControlSource_SAFE")
         self.assertEqual(payload["data"]["mode"], "MotionControl_LocomotionMode_NAVIGATION")
         self.assertAlmostEqual(payload["data"]["forward_velocity"], 0.1)
-        self.assertAlmostEqual(payload["data"]["angular_velocity"], math.radians(-9.0 / 2))
+        self.assertAlmostEqual(payload["data"]["angular_velocity"], math.radians(-9.0 / 2) / 1.57)
         self.assertLess(payloads[0]["data"]["forward_velocity"], 0.1)
         loco.stop()
 

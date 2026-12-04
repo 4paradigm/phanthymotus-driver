@@ -3189,7 +3189,7 @@ class LocoPlugin:
 
     @staticmethod
     def _linear_ratio(speed, limits):
-        """Map a body-axis speed in m/s to the signed fraction used by AimDK A3 Ultra §7.1.4."""
+        """Map a body-axis speed (m/s, or deg/s for yaw) to the signed fraction of AimDK A3 Ultra §7.1.4."""
         low, high = limits
         if speed > 0 and high > 0:
             return min(speed, high) / high
@@ -3210,7 +3210,8 @@ class LocoPlugin:
             "data": {"mode": self.LOCO_MODE,
                      "forward_velocity": self._linear_ratio(velocity["forward"], firmware_limits["forward"]),
                      "lateral_velocity": self._linear_ratio(velocity["lateral"], firmware_limits["lateral"]),
-                     "angular_velocity": math.radians(velocity["angular"])},
+                     # Also a signed fraction of the firmware limit (AimDK §7.1.4), not rad/s.
+                     "angular_velocity": self._linear_ratio(velocity["angular"], firmware_limits["angular"])},
         }
 
     def _ramp(self, target, dt):
