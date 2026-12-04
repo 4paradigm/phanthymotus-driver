@@ -1,6 +1,6 @@
 # Y1 原厂预设动作目录（155项）
 
-2026-12-05 只读检查运控板已安装 avatar/*.xml。目录项不等于通用手势，也未逐项执行；这里只整理供选择，除当前7项外不自动开放。界面不恢复list接口。
+2026-12-05 只读检查运控板已安装 avatar/*.xml。目录项不等于通用手势，也未逐项执行；现已全部收录arm_gesture分类下拉，44项标为未接通并拒绝执行，其余111项映射原厂流程但未逐项实机验收。界面不恢复list接口。
 
 - 当前arm_gesture：greetings、avatar_downward、clamp_avatar_ready、avatar_home、clamp_avatar_ready_for_nav、clamp_avatar_ready_short_side、clamp_avatar_ready_long_side。
 - avatar_home：XML明确为左右各7关节全零目标、10秒，按用户要求显示“双臂平举”，不是归零标定。

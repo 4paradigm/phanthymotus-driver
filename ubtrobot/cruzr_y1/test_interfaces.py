@@ -53,7 +53,7 @@ class PublicInterfaces(unittest.TestCase):
         definition=card.get_tool();props=definition['inputSchema']['properties']
         self.assertEqual('arm_gesture',definition['name'])
         self.assertNotIn('vendor_action_id',props)
-        self.assertIn('greetings',props['gesture']['enum'])
+        self.assertIn('greetings',props['posture_preset']['enum'])
         with self.assertRaises(ValueError):card._instruction({'gesture':'arbitrary_shell'})
         self.assertEqual('avatar/greetings',card._instruction({'gesture':'greetings'})['actionId'])
 
@@ -132,10 +132,10 @@ class PublicInterfaces(unittest.TestCase):
         definition=arm.get_tool()
         self.assertNotIn('list',definition['inputSchema']['properties']['action']['enum'])
         self.assertEqual('error',arm.dispatch('list',{})['state'])
-        labels={item['const']:item['title'] for item in definition['inputSchema']['properties']['gesture']['oneOf']}
-        self.assertEqual('双臂平举',labels['home'])
-        self.assertIn('short_side_ready',labels)
-        self.assertIn('long_side_ready',labels)
+        labels={item['const']:item['title'] for item in definition['inputSchema']['properties']['posture_preset']['oneOf']}
+        self.assertEqual('双臂平举',labels['avatar_home'])
+        self.assertIn('clamp_avatar_ready_short_side',labels)
+        self.assertIn('clamp_avatar_ready_long_side',labels)
         self.assertEqual('avatar/clamp_avatar_ready_short_side',arm._instruction({'gesture':'short_side_ready'})['actionId'])
         self.assertEqual('avatar/clamp_avatar_ready_long_side',arm._instruction({'gesture':'long_side_ready'})['actionId'])
         self.assertNotEqual(arm._instruction({'gesture':'short_side_ready'}),arm._instruction({'gesture':'long_side_ready'}))

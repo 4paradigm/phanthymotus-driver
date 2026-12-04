@@ -24,6 +24,7 @@ COPY dds-local.xml /opt/phanthy-motus/dds-local.xml
 COPY deploy/ /deploy/
 COPY protocol/ /work/protocol/
 COPY resource/cruzr_y1.urdf /work/resource/cruzr_y1.urdf
+COPY resource/motion_presets.json /work/resource/motion_presets.json
 COPY common/logsafe.py /deploy/common/logsafe.py
 
 EXPOSE 15751

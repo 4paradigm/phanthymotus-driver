@@ -350,3 +350,11 @@ speaker发现两个可复现缺陷：_chunk争用生命周期/远端info锁，�
 用户确认Jetson恢复可达，已同步cards/device/lift/interaction/config/driver.yaml及host android_worker，备份~/cruzr-y1-backups/20261205-arm-speaker/，重启host用户音频服务与驱动容器。MCP实测industrial_action消失，arm_gesture下拉7项、home显示双臂平举、无list，lifting描述包含0以下抬臂说明。没有执行任何运动。
 
 完整speaker卡链路测试：DDS发送6秒/192000字节mono PCM16k，分成94个2048字节/尾块，期间每200ms调用info模拟卡面监控；frames_sent94、audio_bytes_written192000、queued_chunks0、error=null、路由HP_NO_MIC，尾部补零1个period，stop idle。操作员确认“连续清晰，没有明显卡顿”。纯音验证不等于任意TTS源语音质量验收，若实际TTS仍模糊需检查其源PCM。新版本已热更新，未构建镜像。
+
+## 2026-12-05 arm_gesture按类别显示动作下拉
+
+用户选择第一层action为类别、第二层动作选择。只读核对现有canvas x-action-params只支持action显隐，故7类各有独立*_preset枚举，action带中文oneOf标题，切换只显示本类字段，不增加前端能力或修改框架。resource/motion_presets.json完整收录155项中文名称/分类/执行限制，Docker添加约20KB运行文本COPY，不新增依赖。category调用规范化为同一execute Motion工作流，category与成员严格匹配、缺失不默认执行、非法/不可用先于资源门禁和线程拒绝，旧execute(gesture)7项保留兼容但不在新下拉显示，list不恢复。分类多阶段作业completionTimeoutMs=280000，小于现有290秒监视器预算，ACP动作声明包括类别。
+
+44项未接通并明确拒绝：14维护、4升降规划、26其他缺参数/电动末端或仿真命名项；其余111项映射具名原厂流程，不能当作逐项硬件验证或无视觉/工位依赖。保留Canvas启停/MotionGate/厂商忙状态/取消与真实终态路径，不制造逐动作confirm参数。PRESET_CATALOG和README同步说明。
+
+176项全量回归通过，新增7项分类测试覆盖155项一一对应、联动显隐声明、111项精确路由、44项拒绝前不占锁/不启动线程/不调用worker、跨类别与任意ID拒绝、生命周期和镜像目录打包。DDS检查/compileall/diff检查通过。Jetson已备份~/cruzr-y1-backups/20261205-motion-categories/，先复制运行JSON再更新cards.py并重启容器；现场tools/list验证各类别16/39/22/45/15/4/14项及拒绝计数0/1/0/16/11/4/14，info idle，无运动调用/音频测试。未目视浏览器；需刷新工具列表/画布，新镜像未构建。

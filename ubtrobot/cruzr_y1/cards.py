@@ -1,5 +1,6 @@
 """Cross-driver card contracts and documented ROSA behavior adapters."""
 import hashlib
+import json
 from pathlib import Path
 import math
 import threading
@@ -571,7 +572,17 @@ class BuiltinSkillPlugin:
 
 
 class FactoryMotionPlugin(BuiltinSkillPlugin):
-    """Curated, installed Y1 gestures; IDs stay behind the card boundary."""
+    """One categorized preset card, using the canvas action-parameter contract."""
+    CATEGORIES = json.loads((Path(__file__).parent/'resource/motion_presets.json').read_text())
+    PRESETS = {p['id']:p for c in CATEGORIES for p in c['presets']}
+    BLOCKED_REASONS = {
+        'maintenance_not_validated':'标定/伺服/控制器维护流程尚未验证，未开放执行。',
+        'vendor_parameters_not_integrated':'原厂动作需要额外目标参数，当前尚未接入对应参数接口。',
+        'electric_end_effector_not_verified':'该流程包含电动末端控制，当前机械夹具未验证兼容。',
+        'use_lifting_with_model_limits':'请使用lifting卡及已核对的模型限位，不通过预设绕过。',
+        'planning_example_parameters_not_verified':'规划示例所需的工位/输入参数尚未确认。',
+        'simulation_preset_not_verified':'尚未确认该仿真命名预设能否用于真实硬件。',
+    }
     GESTURES = {
         'greetings':('挥手问候','avatar/greetings'),
         'arms_down':('双臂下垂','avatar/avatar_downward'),
@@ -583,32 +594,64 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
     }
 
     NAME = 'arm_gesture'
-    DESCRIPTION = 'Y1原厂双臂姿态/问候动作，不是任意关节角度控制。'
+    DESCRIPTION = 'Y1原厂动作：先用action选择类别，再从该类动作下拉选择预设。标为未接通的项目仅供查看，执行会明确拒绝；不是任意关节角度控制。'
     PARAMETER = 'gesture'
 
     def __init__(self, config, worker, gate):
         super().__init__(config, worker, self.NAME, 'Motion', 'body', gate=gate, require_confirmation=False)
 
     def get_tool(self):
-        schema=action_schema({
-            'start':([], '就绪，不执行动作。'), 'stop':([], '取消本卡工作流。'),
-            'execute':([self.PARAMETER], '执行所选原厂预设动作，等待真实终态。'),
-            'cancel':([], '取消本卡工作流。'), 'action_status':([], '查询本卡动作。'),
-            'info':([], '读取本卡状态。')},
-            {self.PARAMETER:{'type':'string','enum':list(self.GESTURES),
-                        'oneOf':[{'const':k,'title':v[0]} for k,v in self.GESTURES.items()],
-                        'description':'选择已安装的原厂动作；仅限下拉列表，不填写动作ID或任意JSON。'}})
+        actions,properties={},{}
+        for category in self.CATEGORIES:
+            key=category['id']
+            parameter=key+'_preset'
+            actions[key]=([parameter],'执行所选'+category['label']+'预设，等待真实终态。')
+            properties[parameter]={'type':'string','enum':[p['id'] for p in category['presets']],
+                'oneOf':[{'const':p['id'],'title':p['label']+('（未接通）' if p.get('blocked_reason') else '')}
+                         for p in category['presets']],
+                'description':'仅选择本类别下拉项；未接通项不会下发。',
+                'x-preset-availability':{p['id']:{'executable':not bool(p.get('blocked_reason')),
+                    'reason':self.BLOCKED_REASONS.get(p.get('blocked_reason'))} for p in category['presets']}}
+        actions.update({'start':([], '就绪，不执行动作。'), 'stop':([], '取消本卡工作流。'),
+                        'cancel':([], '取消本卡工作流。'), 'action_status':([], '查询本卡动作。'),
+                        'info':([], '读取本卡状态。')})
+        schema=action_schema(actions,properties)
+        schema['properties']['action'].update(description='选择动作类别，随后显示该类别专属的动作下拉。',
+            default='posture',oneOf=[{'const':c['id'],'title':c['label']} for c in self.CATEGORIES]+
+                [{'const':k,'title':v} for k,v in [('start','就绪'),('stop','停止'),('cancel','取消'),
+                                                 ('action_status','动作状态'),('info','信息')]])
+        for category in self.CATEGORIES:
+            key=category['id']
+            schema['x-action-params'][key]['required']=[key+'_preset']
         schema.update({'x-resource':['base','torso','arm_l','arm_r'],'x-is-dangerous':True,
-                       'x-completion':{'actions':['execute'],'timeout':310},
+                       'x-completion':{'actions':[c['id'] for c in self.CATEGORIES]+['execute'],'timeout':310},
                        'x-hooks':{'on_interrupt_motion':{'action':'cancel'},'on_interrupt_all':{'action':'cancel'}}})
         return tool(self.NAME,'actuator',self.DESCRIPTION,schema)
 
     def dispatch(self,action,args):
         if action=='list':
             return {'state':'error','error':'unknown action:list'}
+        category=next((c for c in self.CATEGORIES if c['id']==action),None)
+        if category:
+            selected=args.get(action+'_preset')
+            if not isinstance(selected,str) or not any(p['id']==selected for p in category['presets']):
+                return {'state':'error','error':'select_preset_from_category:'+action}
+            return super().dispatch('execute',{'preset_id':selected})
         return super().dispatch(action,args)
 
     def _instruction(self,args):
+        if 'preset_id' in args:
+            selected=args['preset_id']
+            if not isinstance(selected,str) or selected not in self.PRESETS:
+                raise ValueError('select_preset_from_category')
+            preset=self.PRESETS[selected]
+            if preset.get('blocked_reason'):
+                raise ValueError('preset_not_available:'+self.BLOCKED_REASONS[preset['blocked_reason']])
+            # Multi-stage factory jobs need more than the old 30s gesture
+            # budget, but must still finish before the 290s supervisor limit.
+            return {'actionId':'avatar/'+selected,'args':{},'completionTimeoutMs':280000}
+        # Retain old execute(gesture) calls for already-saved workflows. The
+        # canvas advertises only categories, never two competing selectors.
         gesture=args.get(self.PARAMETER)
         if gesture not in self.GESTURES:raise ValueError('select_gesture_from_list')
         return {'actionId':self.GESTURES[gesture][1],'args':{},'completionTimeoutMs':30000}

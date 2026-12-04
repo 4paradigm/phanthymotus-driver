@@ -33,11 +33,13 @@
 
 ### arm_gesture
 
-`execute(gesture)`从中文下拉列表选择7项：挥手问候、双臂下垂、双臂准备姿态、双臂平举、搬运导航准备、短边夹持准备、长边夹持准备。动作ID隐藏，继续使用本机原厂Motion工作流及其规划器/反馈。`home`值保留兼容，显示名改为“双臂平举”，底层仍为avatar_home（左右各7关节零角目标，10秒，非标定）；没有修改运动实现。移除list接口；动作直接在下拉选择。
+`action`先选类别，画布按x-action-params显示该类别专属的预设下拉；只用驱动现有协议，不修改前端。类别为posture（16）、box_handling（39）、depalletize（22）、pick_place（45）、eef_cnc（15）、lift_planning（4）、maintenance（14），共155项，每项有中文名称，执行映射仍使用原厂avatar动作。
 
-原industrial_action与arm_gesture没有不同的控制后端，因此删除独立卡并把3个准备动作合并；旧画布industrial_action需换成arm_gesture。短/长边XML均先移动双臂，再调用各自MetaClamp，但目标角不同（左臂第1关节-0.6458/-0.3778 rad，第4关节-1.853/-1.572 rad），不是两个名字指向同一动作。
+例如action=posture，posture_preset=avatar_home（双臂平举）；action=box_handling，box_handling_preset=put_avatar_carton。每次必须明确选择本类动作，禁止跨类值、任意ID或JSON。旧execute(gesture)的7项调用保留兼容，但不再显示另一套选择器；list已移除。新分类作业超时预算280秒，仍由现有290秒监视器和ACP终态管理。
 
-已整理[155项原厂预设目录](PRESET_CATALOG.md)，包括固定姿态、抓取/释放、搬箱放箱、拆垛、视觉/末端及标定控制器任务。目录不等于155个通用手势，未自动全部开放。除已合并3项外，待用户选定后再核对参数与现场前提；本轮没有执行手臂/工业/升降动作。
+155项中44项在下拉标注“未接通”，执行前明确拒绝：维护/伺服/控制器操作、缺少参数接口的JSON动作、未适配的电动末端、升降预设、规划示例及仿真命名项。另111项可映射原厂流程，不代表逐项实机验收或不依赖工位/视觉。x-preset-availability给出可执行状态与限制原因，驱动在占用MotionGate/创建线程之前校验。
+
+[完整预设用途目录](PRESET_CATALOG.md)。原industrial_action仍合并在本卡，长短边准备目标确实不同。home显示为“双臂平举”，底层avatar_home双臂零角目标不变，非标定。新增resource/motion_presets.json为约20KB文本，Docker仅复制该运行目录，无新增依赖；切勿只更新cards.py而漏掉该文件。
 
 ### lifting — 与 Panther 参数一致
 
