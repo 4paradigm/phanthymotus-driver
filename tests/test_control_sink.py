@@ -474,6 +474,30 @@ def test_stale_observation_is_dropped_even_when_the_command_is_fresh():
     assert apply.calls == []
 
 
+def test_expired_observation_in_new_twist_packets_cannot_renew_watchdog():
+    clock, apply, holds = FakeClock(), Recorder(), []
+    raw = _twist_descriptor()
+    raw["rate"].update(max_obs_age_ms=1200, watchdog_ms=500)
+    sink = make_sink(clock, apply, raw, on_watchdog=lambda: holds.append(clock.now))
+    received = clock.now
+    observation = received - 1200
+    assert sink.submit(message(clock, [0.1, 0.1], mode="twist",
+                               obs_stamp_ms=observation)).applied
+
+    for seq, delay in ((2, 1), (3, 498)):
+        clock.advance(delay)
+        result = sink.submit(message(clock, [0.1, 0.1], mode="twist", seq=seq,
+                                     obs_stamp_ms=observation))
+        assert result.verdict is Verdict.DROPPED
+        assert "observation" in result.reason
+        assert sink.tick() is None
+
+    clock.advance(1)
+    sink.tick()
+    assert holds == [received + 500]
+    assert len(apply.calls) == 1
+
+
 @pytest.mark.parametrize(
     "ttl, observation_age, expected_lease",
     [(80, 0, 80), (500, 450, 50), (500, 0, 200)],

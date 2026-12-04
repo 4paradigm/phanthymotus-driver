@@ -946,8 +946,11 @@ class StatePlugin:
 class CameraPlugin:
     """Orbbec 头部 RGB 相机 — 独立编码线程避免阻塞executor"""
 
-    def __init__(self, plugin_config: dict, namespace: str, ros2):
+    def __init__(self, plugin_config: dict, namespace: str, ros2, *, shared_source=None):
         self._ns = namespace
+        self._monitor_only = shared_source is not None
+        if shared_source is not None:
+            shared_source.color_monitor = self._on_image_grab
         self._ros2 = ros2
         self._topic = f"/{namespace}/camera/head"
         self._running = False
@@ -976,11 +979,11 @@ class CameraPlugin:
         self._watchdog_restarts = 0      # 本次 arm 周期内看门狗重启过几次
         self._watchdog_gave_up = False   # 已经报过「放弃」，别刷屏
 
-        self._sub_node = Node("tianyi2_camera_sub", context=ros2.ctx_tianyi)
-        ros2.executor_tianyi.add_node(self._sub_node)
-
-        self._pub_node = Node("tianyi2_camera_pub", context=ros2.ctx_core)
-        ros2.executor_core.add_node(self._pub_node)
+        if not self._monitor_only:
+            self._sub_node = Node("tianyi2_camera_sub", context=ros2.ctx_tianyi)
+            ros2.executor_tianyi.add_node(self._sub_node)
+            self._pub_node = Node("tianyi2_camera_pub", context=ros2.ctx_core)
+            ros2.executor_core.add_node(self._pub_node)
 
     def get_tool(self) -> dict:
         return {
@@ -1048,11 +1051,11 @@ class CameraPlugin:
                 self._last_encode_error = ""
 
             # Publish JPEG as CompressedImage
-            if self._pub is None:
+            if not self._monitor_only and self._pub is None:
                 self._pub = self._pub_node.create_publisher(CompressedImage, self._topic, _LOW_LAT_QOS)
 
             # Subscribe - callback just grabs the frame, doesn't encode
-            if self._subscription is None:
+            if not self._monitor_only and self._subscription is None:
                 self._subscription = self._sub_node.create_subscription(
                     Image, "/ob_camera_head/color/image_raw", self._on_image_grab, _RELIABLE_QOS)
 
@@ -1063,7 +1066,9 @@ class CameraPlugin:
             self._watchdog_gave_up = False
 
             # Separate encoding thread - avoids blocking executor
-            if previous is not None and previous.is_alive():
+            if self._monitor_only:
+                pass  # The shared calibrated producer owns JPEG publication.
+            elif previous is not None and previous.is_alive():
                 # Refused to exit within the grace period. It observes the flag
                 # we just re-armed and resumes, so don't stack a second one.
                 print("[CameraPlugin] WARNING: previous encode thread still running, reusing it")
@@ -1078,7 +1083,8 @@ class CameraPlugin:
                     name="tianyi2-camera-watchdog")
                 self._watchdog_thread.start()
 
-            print("[CameraPlugin] subscription + encode thread created", flush=True)
+            print("[CameraPlugin] camera monitor armed" if self._monitor_only else
+                  "[CameraPlugin] subscription + encode thread created", flush=True)
 
     @staticmethod
     def _ensure_orbbec_service():
@@ -1224,6 +1230,8 @@ else:
             return
         # 看门狗的唯一存活信号。放在锁外、只写一个 float —— 这是 30fps 的路径。
         self._last_frame_at = time.time()
+        if self._monitor_only:
+            return
         with self._frame_lock:
             if self._running:
                 self._latest_frame = (msg, getattr(self, "_frame_generation", 0))
@@ -1316,17 +1324,41 @@ else:
     _NSENTER = ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--"]
 
     @classmethod
-    def _restart_orbbec_service(cls) -> str | None:
-        """无条件重启主机上的 orbbec_head。成功返回 None，失败返回原因。
+    def _orbbec_host_clock_step_ns(cls) -> int | None:
+        import subprocess
+        from capture_clock import sample_host_clocks
+
+        try:
+            result = subprocess.run(
+                cls._NSENTER + [
+                    "busctl", "--json=short", "call", "org.freedesktop.systemd1",
+                    "/org/freedesktop/systemd1/unit/orbbec_5fhead_2eservice",
+                    "org.freedesktop.DBus.Properties", "GetAll", "s",
+                    "org.freedesktop.systemd1.Service",
+                ], check=True, capture_output=True, text=True, timeout=2)
+            properties, = json.loads(result.stdout)["data"]
+            start_wall = properties["ExecMainStartTimestamp"]["data"]
+            start_mono = properties["ExecMainStartTimestampMonotonic"]["data"]
+            wall, mono = sample_host_clocks(time)
+            if start_wall > 0 and 0 < start_mono * 1000 <= mono:
+                return (wall - mono) - (start_wall - start_mono) * 1000
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            print(f"[CameraPlugin] cannot check Orbbec host clock: {error}", flush=True)
+        return None
+
+    @classmethod
+    def _restart_orbbec_service(cls, *, startup_recovery=False) -> str | None:
+        """重启主机上的 orbbec_head。成功返回 None，失败返回原因。
 
         和 `_ensure_orbbec_service` 区别开：那个是「必要时才动」（active 且配置没变
         就不碰正在跑的流），看门狗要的恰恰是「它看着是 active 但其实死了，给我重启」。
         """
         import subprocess
         try:
+            action = "try-restart" if startup_recovery else "restart"
             subprocess.run(
-                cls._NSENTER + ["systemctl", "restart", "orbbec_head.service"],
-                check=True, capture_output=True, text=True, timeout=30)
+                cls._NSENTER + ["systemctl", action, "orbbec_head.service"],
+                check=True, capture_output=True, text=True, timeout=4 if startup_recovery else 30)
             return None
         except Exception as e:
             return str(e)
@@ -1823,7 +1855,7 @@ class _JsonSensor:
 
 class ImuPlugin(_JsonSensor):
     """Bridge the head Orbbec camera's accelerometer and gyroscope to Agent Core."""
-    def __init__(self, plugin_config, namespace, ros2):
+    def __init__(self, plugin_config, namespace, ros2, *, shared_source=None):
         self._running = False
         self._topic = f"/{namespace}/state/imu"
         self._last_pub = 0.0
@@ -1834,13 +1866,21 @@ class ImuPlugin(_JsonSensor):
             "reason": "waiting_for_upstream_imu",
         }
         self._subscriptions = []  # Keep rclpy subscriptions alive for the plugin lifetime.
+        self._sample_ready = threading.Condition()
+        self._pending_samples = {}
+        self._pub_thread = None
+        self._publish_lock = threading.RLock()
         self._camera_acceleration = None
         self._camera_acceleration_timestamp_ms = None
         self._camera_angular_velocity = None
         self._camera_angular_velocity_timestamp_ms = None
-        self._sub_node = Node("tianyi2_imu_sub", context=ros2.ctx_tianyi)
+        self._sub_node = None
+        if shared_source is None:
+            self._sub_node = Node("tianyi2_imu_sub", context=ros2.ctx_tianyi)
+            ros2.executor_tianyi.add_node(self._sub_node)
+        else:
+            shared_source.imu_observer = self._receive_shared_imu
         self._pub_node = Node("tianyi2_imu_pub", context=ros2.ctx_core)
-        ros2.executor_tianyi.add_node(self._sub_node)
         ros2.executor_core.add_node(self._pub_node)
         self._pub = self._pub_node.create_publisher(String, self._topic, _LOW_LAT_QOS)
 
@@ -1860,13 +1900,20 @@ class ImuPlugin(_JsonSensor):
         are emitted.
         """
         from sensor_msgs.msg import Imu as RosImu
+        if self._running:
+            return
+        if self._pub_thread is not None:
+            self._pub_thread.join(timeout=1)
+            if self._pub_thread.is_alive():
+                raise RuntimeError('IMU display worker did not stop')
         self._running = True
-        self._subscriptions = [
-            self._sub_node.create_subscription(
-                RosImu, "/ob_camera_head/accel/sample", self._on_camera_accel, _LOW_LAT_QOS),
-            self._sub_node.create_subscription(
-                RosImu, "/ob_camera_head/gyro/sample", self._on_camera_gyro, _LOW_LAT_QOS),
-        ]
+        if self._sub_node is not None and not self._subscriptions:
+            self._subscriptions = [
+                self._sub_node.create_subscription(
+                    RosImu, "/ob_camera_head/accel/sample", self._on_camera_accel, _LOW_LAT_QOS),
+                self._sub_node.create_subscription(
+                    RosImu, "/ob_camera_head/gyro/sample", self._on_camera_gyro, _LOW_LAT_QOS),
+            ]
         # Match StatePlugin/force_sensor behaviour: publish a snapshot even
         # while the vendor IMU stream is unavailable, so Agent Core renders a
         # useful card state instead of an empty panel.
@@ -1875,43 +1922,71 @@ class ImuPlugin(_JsonSensor):
         print("[ImuPlugin] subscribed: /ob_camera_head/accel/sample, /ob_camera_head/gyro/sample")
 
     def stop(self):
-        self._running = False
+        with self._publish_lock:
+            self._running = False
+        with self._sample_ready:
+            self._pending_samples.clear()
+            self._sample_ready.notify()
+        if self._pub_thread is not None:
+            self._pub_thread.join(timeout=1)
+
+    def _receive_shared_imu(self, kind, msg):
+        # Keep dashboard socket writes off the camera-motion executor.
+        with self._sample_ready:
+            if self._running:
+                self._pending_samples[kind] = msg
+                self._sample_ready.notify()
 
     def _publish_camera_imu(self):
         """Publish only the samples actually received from the camera."""
-        if not self._running:
-            return
-        timestamps = [ts for ts in (
-            self._camera_acceleration_timestamp_ms,
-            self._camera_angular_velocity_timestamp_ms,
-        ) if ts is not None]
-        if not timestamps:
-            return
-        payload = {"available": True, "timestamp_ms": max(timestamps)}
-        if self._camera_acceleration is not None:
-            payload["linear_acceleration"] = self._camera_acceleration
-        if self._camera_angular_velocity is not None:
-            payload["angular_velocity"] = self._camera_angular_velocity
-        self._latest = payload
+        with self._publish_lock:
+            if not self._running:
+                return
+            timestamps = [ts for ts in (
+                self._camera_acceleration_timestamp_ms,
+                self._camera_angular_velocity_timestamp_ms,
+            ) if ts is not None]
+            if not timestamps:
+                return
+            payload = {"available": True, "timestamp_ms": max(timestamps)}
+            if self._camera_acceleration is not None:
+                payload["linear_acceleration"] = self._camera_acceleration
+            if self._camera_angular_velocity is not None:
+                payload["angular_velocity"] = self._camera_angular_velocity
+            self._latest = payload
 
-        # The dashboard only needs the latest state.  Bound transport to 30 Hz
-        # so a high-rate IMU cannot congest the domain-42 bridge.
-        now = time.monotonic()
-        if now - self._last_pub < 1.0 / 30.0:
-            return
-        self._last_pub = now
-        out = String()
-        out.data = json.dumps(self._latest)
-        self._pub.publish(out)
+            # The dashboard only needs the latest state.  Bound transport to 30 Hz
+            # so a high-rate IMU cannot congest the domain-42 bridge.
+            now = time.monotonic()
+            if now - self._last_pub < 1.0 / 30.0:
+                return
+            self._last_pub = now
+            out = String()
+            out.data = json.dumps(self._latest)
+            self._pub.publish(out)
 
     def _publish_snapshot_loop(self):
+        next_snapshot = time.monotonic()
         while self._running:
-            snapshot = dict(self._latest)
-            snapshot["timestamp_ms"] = int(time.time() * 1000)
-            out = String()
-            out.data = json.dumps(snapshot)
-            self._pub.publish(out)
-            time.sleep(0.5)
+            with self._sample_ready:
+                self._sample_ready.wait_for(lambda: self._pending_samples or not self._running,
+                                            timeout=max(0., next_snapshot - time.monotonic()))
+                samples, self._pending_samples = self._pending_samples, {}
+            for kind, msg in samples.items():
+                if kind == 'accel':
+                    self._on_camera_accel(msg)
+                else:
+                    self._on_camera_gyro(msg)
+            if time.monotonic() >= next_snapshot:
+                with self._publish_lock:
+                    if not self._running:
+                        break
+                    snapshot = dict(self._latest)
+                    snapshot["timestamp_ms"] = int(time.time() * 1000)
+                    out = String()
+                    out.data = json.dumps(snapshot)
+                    self._pub.publish(out)
+                next_snapshot = time.monotonic() + 0.5
 
     def _on_camera_accel(self, msg):
         self._camera_acceleration = {
@@ -1944,392 +2019,94 @@ class ImuPlugin(_JsonSensor):
         return {"state": "running" if self._running else "idle"}
 
 
-class DepthCameraPlugin:
-    """Bridge only the newest Orbbec Z16 frame to Agent Core.
-
-    Cropping, compression, and the synchronous socket-bridge write all run on
-    one dedicated worker, never on either ROS executor.
-    """
-    def __init__(self, plugin_config, namespace, ros2):
-        self._running = False
-        # Legacy Navi binds /visual_depth before consulting the ROS graph.
-        # This is still hardware depth; the suffix is a wire-role convention.
-        self._topic = f"/{namespace}/camera/head/depth/visual_depth"
-        self._max_hz = max(1.0, min(float(plugin_config.get("hz", 15)), 30.0))
-        self._last_published_at = 0.0
-        self._last_received_at = None
-        self._first_published_at = None
-        self._forwarded_frames = 0
-        self._received_frames = self._invalid_frames = self._stale_frames = 0
-        self._coalesced_frames = self._publish_errors = 0
-        self._source_geometry = None
-        self._latest_image = None
-        self._latest_image_lock = threading.Lock()
-        self._frame_ready = threading.Condition(self._latest_image_lock)
-        self._publish_lock = threading.RLock()
-        self._generation = 0
-        self._worker = None
-        self._worker_shutdown = False
-        self._next_publish_due = 0.0
-        self._compress_depth = None
-        self._compression_backend = "uninitialized"
-        self._last_transform_ms = self._max_transform_ms = 0.0
-        self._last_compress_ms = self._max_compress_ms = 0.0
-        self._last_message_pack_ms = self._max_message_pack_ms = 0.0
-        self._last_encode_ms = self._max_encode_ms = 0.0
-        self._last_bridge_publish_ms = self._max_bridge_publish_ms = 0.0
-        self._last_processing_ms = self._max_processing_ms = 0.0
-        self._last_publish_interval_ms = self._max_publish_interval_ms = None
-        self._last_payload_bytes = 0
-        self._last_error = ""
-        self._subscription = None
-        self._pub = None
-        self._sub_node = Node("tianyi2_depth_sub", context=ros2.ctx_tianyi)
-        self._pub_node = Node("tianyi2_depth_pub", context=ros2.ctx_core)
-        ros2.executor_tianyi.add_node(self._sub_node); ros2.executor_core.add_node(self._pub_node)
-    def get_tool(self):
-        return {"name": "camera_depth", "type": "sensor", "description": "天轶2.0 Orbbec 硬件深度：默认15Hz，米制深度图，可直接连接 navi；不使用单目估算。",
-                "inputSchema": {"type": "object", "properties": {}}, "topic_out": [{"topic": self._topic, "format": "image/depth-zlib"}]}
-    def start(self):
-        with self._publish_lock:
-            if self._running:
-                return
-            try:
-                self._start_stream()
-            except Exception:
-                self.stop()
-                raise
-
-    def _start_stream(self):
-        from sensor_msgs.msg import Image
-        import cv2
-        import numpy as np
-        self._cv2, self._np = cv2, np
-        try:
-            # libdeflate produces an ordinary RFC1950 zlib stream, so existing
-            # Navi and browser decoders need no change. Its ARM implementation
-            # avoids the 200-480 ms/frame seen with CPython's stock zlib on the
-            # noisy Orbbec Z16 image.
-            from deflate import zlib_compress
-            self._compression_backend = "libdeflate"
-        except ImportError:
-            # Source checkouts and recovery images may not yet contain the
-            # optional accelerator. Keep the card functional and report the
-            # slower backend explicitly in info rather than failing startup.
-            from zlib import compress as zlib_compress
-            self._compression_backend = "stdlib-zlib-fallback"
-        self._compress_depth = zlib_compress
-        latest_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
-                                history=HistoryPolicy.KEEP_LAST, depth=1,
-                                durability=DurabilityPolicy.VOLATILE)
-        ingress_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
-                                 history=HistoryPolicy.KEEP_LAST, depth=1,
-                                 durability=DurabilityPolicy.VOLATILE)
-        from sensor_msgs.msg import CompressedImage as _CI
-        if self._pub is None:
-            self._pub = self._pub_node.create_publisher(_CI, self._topic, latest_qos)
-        if self._subscription is None:
-            self._subscription = self._sub_node.create_subscription(
-                Image, "/ob_camera_head/depth/image_raw", self._on_image, ingress_qos)
-        with self._frame_ready:
-            self._generation += 1
-            self._running = True
-            self._first_published_at = self._last_received_at = None
-            self._last_published_at = 0.0
-            self._forwarded_frames = self._received_frames = 0
-            self._invalid_frames = self._stale_frames = self._coalesced_frames = 0
-            self._publish_errors = 0
-            self._source_geometry = self._latest_image = None
-            self._next_publish_due = 0.0
-            self._last_transform_ms = self._max_transform_ms = 0.0
-            self._last_compress_ms = self._max_compress_ms = 0.0
-            self._last_message_pack_ms = self._max_message_pack_ms = 0.0
-            self._last_encode_ms = self._max_encode_ms = 0.0
-            self._last_bridge_publish_ms = self._max_bridge_publish_ms = 0.0
-            self._last_processing_ms = self._max_processing_ms = 0.0
-            self._last_publish_interval_ms = self._max_publish_interval_ms = None
-            self._last_payload_bytes = 0
-            self._last_error = ""
-            self._frame_ready.notify_all()
-        self._start_worker()
-        print(
-            f"[DepthCameraPlugin] forwarding newest Z16 frame on worker at "
-            f"<= {self._max_hz:g} Hz ({self._compression_backend})", flush=True)
-
-    def _start_worker(self):
-        worker = self._worker
-        if worker is not None and worker.is_alive():
-            return
-        self._worker_shutdown = False
-        self._worker = threading.Thread(
-            target=self._publish_loop, daemon=True, name="tianyi2-depth-publisher")
-        self._worker.start()
-
-    def stop(self):
-        with self._publish_lock:
-            # Keep both endpoints for the process lifetime. Recreating the
-            # BridgedPublisher duplicates its Unix-socket connection, and a
-            # rapidly recreated domain-0 subscription may not resume delivery.
-            with self._frame_ready:
-                self._running = False
-                self._generation += 1
-                self._latest_image = None
-                self._next_publish_due = 0.0
-                self._frame_ready.notify_all()
-
-    def _on_image(self, msg):
-        with self._frame_ready:
-            if not self._running:
-                return
-            self._received_frames += 1
-            if msg.encoding not in ("16UC1", "mono16"):
-                self._invalid_frames += 1
-                return
-            self._last_received_at = time.monotonic()
-            if self._latest_image is not None:
-                self._coalesced_frames += 1
-            self._latest_image = (msg, self._last_received_at, self._generation)
-            self._frame_ready.notify()
-
-    def _take_latest(self):
-        with self._frame_ready:
-            latest, self._latest_image = self._latest_image, None
-            return latest
-
-    def _publish_latest(self):
-        """Synchronously process one pending frame (kept for focused tests)."""
-        latest = self._take_latest()
-        if latest is not None:
-            self._publish_frame(latest)
-
-    def _publish_loop(self):
-        period = 1.0 / self._max_hz
-        while True:
-            with self._frame_ready:
-                while (not self._worker_shutdown and
-                       (not self._running or self._latest_image is None)):
-                    self._frame_ready.wait()
-                if self._worker_shutdown:
-                    return
-                now = time.monotonic()
-                if now < self._next_publish_due:
-                    # New callbacks replace the pending slot while this wait
-                    # is in progress. Only the newest one is taken afterward.
-                    self._frame_ready.wait(timeout=self._next_publish_due - now)
-                    continue
-                latest, self._latest_image = self._latest_image, None
-            started = time.monotonic()
-            self._publish_frame(latest)
-            completed = time.monotonic()
-            with self._frame_ready:
-                if latest[2] == self._generation:
-                    # Never catch up in a burst. If processing exceeds the
-                    # period, immediately take the newest frame instead.
-                    self._next_publish_due = max(started + period, completed)
-
-    def _publish_frame(self, latest):
-        msg, received_at, generation = latest
-        with self._frame_ready:
-            if not self._running or generation != self._generation:
-                return
-        started = time.monotonic()
-        if started - received_at >= 0.5:
-            self._record_stale(generation)
-            return
-        try:
-            dashboard = self._to_dashboard_depth(msg)
-            if dashboard is None:
-                with self._frame_ready:
-                    if generation == self._generation:
-                        self._invalid_frames += 1
-                return
-            raw_depth = dashboard.astype("<u2", copy=False).tobytes()
-            transformed_at = time.monotonic()
-            transform_ms = (transformed_at - started) * 1000
-            # Keep the exact 640x480 little-endian uint16 zlib wire contract.
-            # libdeflate reduces encoder CPU without changing a depth sample.
-            compressed = self._compress_depth(raw_depth, 1)
-            compressed_at = time.monotonic()
-            compress_ms = (compressed_at - transformed_at) * 1000
-            from array import array
-            from sensor_msgs.msg import CompressedImage
-            out = CompressedImage()
-            out.header = msg.header
-            out.format = "16UC1; compressedDepth zlib"
-            # Humble's generated uint8[] setter accepts array('B') directly.
-            # Assigning bytes instead performs two Python per-byte validation
-            # passes before making the same array, holding the GIL throughout.
-            out.data = array("B", compressed)
-            encoded_at = time.monotonic()
-            message_pack_ms = (encoded_at - compressed_at) * 1000
-            encode_ms = (encoded_at - started) * 1000
-            if encoded_at - received_at >= 0.5:
-                self._record_stale(generation)
-                return
-            with self._frame_ready:
-                if not self._running or generation != self._generation:
-                    return
-                publisher = self._pub
-            bridge_started = time.monotonic()
-            accepted = publisher.publish(out)
-            if accepted is False:
-                raise ConnectionError("socket bridge did not accept depth frame")
-            finished = time.monotonic()
-            bridge_ms = (finished - bridge_started) * 1000
-            width, height = int(msg.width), int(msg.height)
-            crop_width, crop_height = width, height
-            if width * 3 > height * 4:
-                crop_width = height * 4 // 3
-            elif width * 3 < height * 4:
-                crop_height = width * 3 // 4
-            geometry = {
-                "width": width, "height": height,
-                "frame_id": str(getattr(msg.header, "frame_id", "")),
-                "encoding": str(msg.encoding),
-                "crop_xywh": [(width - crop_width) // 2, (height - crop_height) // 2,
-                              crop_width, crop_height],
-                "output_size": [640, 480],
-            }
-            with self._frame_ready:
-                if not self._running or generation != self._generation:
-                    return
-                previous = self._last_published_at if self._forwarded_frames else None
-                self._source_geometry = geometry
-                self._last_published_at = finished
-                if self._first_published_at is None:
-                    self._first_published_at = finished
-                self._forwarded_frames += 1
-                self._last_transform_ms = transform_ms
-                self._max_transform_ms = max(self._max_transform_ms, transform_ms)
-                self._last_compress_ms = compress_ms
-                self._max_compress_ms = max(self._max_compress_ms, compress_ms)
-                self._last_message_pack_ms = message_pack_ms
-                self._max_message_pack_ms = max(
-                    self._max_message_pack_ms, message_pack_ms)
-                self._last_encode_ms = encode_ms
-                self._max_encode_ms = max(self._max_encode_ms, encode_ms)
-                self._last_bridge_publish_ms = bridge_ms
-                self._max_bridge_publish_ms = max(self._max_bridge_publish_ms, bridge_ms)
-                processing_ms = (finished - started) * 1000
-                self._last_processing_ms = processing_ms
-                self._max_processing_ms = max(self._max_processing_ms, processing_ms)
-                self._last_payload_bytes = len(out.data)
-                self._last_error = ""
-                if previous is not None:
-                    interval_ms = (finished - previous) * 1000
-                    self._last_publish_interval_ms = interval_ms
-                    self._max_publish_interval_ms = max(
-                        self._max_publish_interval_ms or 0.0, interval_ms)
-        except Exception as exc:
-            with self._frame_ready:
-                if generation == self._generation:
-                    self._publish_errors += 1
-                    self._last_error = str(exc)
-            print(f"[DepthCameraPlugin] publish error: {exc}", flush=True)
-
-    def _record_stale(self, generation):
-        with self._frame_ready:
-            if generation == self._generation:
-                self._stale_frames += 1
-
-    def _to_dashboard_depth(self, msg):
-        if msg.encoding not in ("16UC1", "mono16") or msg.is_bigendian:
-            return None
-        width, height, step = int(msg.width), int(msg.height), int(msg.step)
-        if width <= 0 or height <= 0 or step < width * 2:
-            return None
-        raw = self._np.frombuffer(msg.data, dtype=self._np.uint8)
-        needed = height * step
-        if raw.size < needed:
-            return None
-        depth = raw[:needed].reshape(height, step)[:, :width * 2].view(self._np.uint16).reshape(height, width)
-        if width == 640 and height == 480:
-            return depth
-        if width * 3 > height * 4:
-            crop_width = height * 4 // 3
-            left = (width - crop_width) // 2
-            depth = depth[:, left:left + crop_width]
-        elif width * 3 < height * 4:
-            crop_height = width * 3 // 4
-            top = (height - crop_height) // 2
-            depth = depth[top:top + crop_height, :]
-        return self._cv2.resize(depth, (640, 480), interpolation=self._cv2.INTER_NEAREST)
-    def dispatch(self, action, args):
-        # main.py only invokes start() for the first lazy start in a process.
-        # Every later lifecycle transition is delivered here, so handle both
-        # verbs explicitly.  Without this, stop merely returned the current
-        # ``running`` state and Agent Core timed out waiting for an idle ack.
-        if action == "start":
-            try:
-                self.start()
-            except Exception as exc:
-                return {"state": "error", "error": str(exc)}
-        elif action == "stop":
-            self.stop()
-        now = time.monotonic()
-        duration = now - self._first_published_at if self._first_published_at is not None else 0
-        geometry = self._source_geometry
-        return {"state": "running" if self._running else "idle",
-                "topic_out": [{"topic": self._topic, "format": "image/depth-zlib"}],
-                "input_topic": "/ob_camera_head/depth/image_raw", "target_hz": self._max_hz,
-                "source_geometry": dict(geometry) if geometry else None,
-                "registration_to_color": "unknown",
-                "registration_note": "输入为厂商原生 depth/image_raw；仅作居中裁剪及缩放，未验证已投影到 RGB 视角。",
-                "compression_backend": self._compression_backend,
-                "compression_level": 1,
-                "received_frames": self._received_frames, "published_frames": self._forwarded_frames,
-                "invalid_frames": self._invalid_frames, "stale_frames": self._stale_frames,
-                "coalesced_frames": self._coalesced_frames,
-                "average_hz": round(max(0, self._forwarded_frames - 1) / duration, 2) if duration > 0 else 0,
-                "last_receive_age_ms": round((now - self._last_received_at) * 1000, 1)
-                    if self._last_received_at is not None else None,
-                "last_publish_age_ms": round((now - self._last_published_at) * 1000, 1)
-                    if self._forwarded_frames else None,
-                "worker_alive": bool(self._worker and self._worker.is_alive()),
-                "pending_frame": self._latest_image is not None,
-                "last_transform_ms": round(self._last_transform_ms, 1),
-                "max_transform_ms": round(self._max_transform_ms, 1),
-                "last_compress_ms": round(self._last_compress_ms, 1),
-                "max_compress_ms": round(self._max_compress_ms, 1),
-                "last_message_pack_ms": round(self._last_message_pack_ms, 1),
-                "max_message_pack_ms": round(self._max_message_pack_ms, 1),
-                "last_encode_ms": round(self._last_encode_ms, 1),
-                "max_encode_ms": round(self._max_encode_ms, 1),
-                "last_bridge_publish_ms": round(self._last_bridge_publish_ms, 1),
-                "max_bridge_publish_ms": round(self._max_bridge_publish_ms, 1),
-                "last_processing_ms": round(self._last_processing_ms, 1),
-                "max_processing_ms": round(self._max_processing_ms, 1),
-                "last_publish_interval_ms": round(self._last_publish_interval_ms, 1)
-                    if self._last_publish_interval_ms is not None else None,
-                "max_publish_interval_ms": round(self._max_publish_interval_ms, 1)
-                    if self._max_publish_interval_ms is not None else None,
-                "last_payload_bytes": self._last_payload_bytes,
-                "publish_errors": self._publish_errors,
-                "last_error": self._last_error}
-
-
 class PointCloudPlugin:
     """Pack gravity-levelled, floor-referenced Orbbec points for Agent Core."""
     _format = "sensor/pointcloud"
     def __init__(self, plugin_config, namespace, ros2):
         self._running = False; self._topic = f"/{namespace}/camera/head/points"; self._last = 0.0; self._intrinsics = None
+        # A separate native topic keeps the original Orbbec frame and bytes.
+        # The display output continues to use gravity leveling and floor shift.
+        self._native_topic = f"/{namespace}/camera/head/points_native"
+        self._native_metadata_topic = self._native_topic + "/metadata"
+        self._native_lock = threading.Lock()
+        self._native_lifecycle = threading.Lock()
+        self._native_pool = self._native_write = None
+        self._native_last = None
+        self._native_hz = max(0.2, min(float(plugin_config.get("native_hz", 2.0)), 5.0))
+        self._native_max_bytes = max(1024, min(int(plugin_config.get("native_max_bytes", 12_000_000)), 20_000_000))
+        self._native_generation = uuid4().hex
+        self._native_evidence = None
+        self._native_error = None
+        self._native_forwarded = 0
+        self._native_pub = self._native_metadata_pub = None
+        self._subscriptions_registered = False
         self._floor_offset_m = max(-3.0, min(float(plugin_config.get("floor_offset_m", 1.50)), 3.0))
         self._gravity_world = None; self._gravity_lock = threading.Lock()
         self._sub_node = Node("tianyi2_points_sub", context=ros2.ctx_tianyi); self._pub_node = Node("tianyi2_points_pub", context=ros2.ctx_core)
         ros2.executor_tianyi.add_node(self._sub_node); ros2.executor_core.add_node(self._pub_node)
+    def _outputs(self):
+        return [{"topic": self._topic, "format": self._format},
+                {"topic": self._native_topic, "format": "sensor/pointcloud2"}]
+
+    def _native_info(self):
+        from slam_pointcloud import input_declaration
+        with self._native_lock:
+            return {
+                "topic_out": self._outputs(),
+                "input_metadata": [input_declaration(
+                    self._native_topic, self._native_metadata_topic, self._native_evidence)],
+                "native_status": {
+                    "frames_forwarded": self._native_forwarded,
+                    "source_header": self._native_evidence,
+                    "error": self._native_error,
+                    "clock_verified": False,
+                    "extrinsic_verified": False,
+                    "note": "Orbbec header clock semantics and dynamic head mount are unverified",
+                },
+            }
+
     def get_tool(self):
-        return {"name": "camera_pointcloud", "type": "sensor", "description": "天轶2.0 Orbbec 头部彩色点云（限频、限点）", "inputSchema": {"type": "object", "properties": {}}, "topic_out": [{"topic": self._topic, "format": self._format}]}
+        return {"name": "camera_pointcloud", "type": "sensor",
+                "description": "天轶2.0 Orbbec display cloud and bounded raw PointCloud2 (unverified for SLAM)",
+                "inputSchema": {"type": "object", "properties": {}}, **self._native_info()}
+
     def start(self):
-        from sensor_msgs.msg import PointCloud2, Image, CameraInfo, Imu
-        from std_msgs.msg import UInt8MultiArray
-        self._running = True; self._pub = self._pub_node.create_publisher(UInt8MultiArray, self._topic, _LOW_LAT_QOS)
-        self._sub_node.create_subscription(PointCloud2, "/ob_camera_head/depth/points", self._on_cloud, _LOW_LAT_QOS)
-        # Gemini 336 currently has its depth image enabled even when the vendor
-        # point-cloud stream is disabled.  This fallback keeps the card live.
-        self._sub_node.create_subscription(CameraInfo, "/ob_camera_head/depth/camera_info", self._on_info, _RELIABLE_QOS)
-        self._sub_node.create_subscription(Image, "/ob_camera_head/depth/image_raw", self._on_depth, _LOW_LAT_QOS)
-        self._sub_node.create_subscription(Imu, "/ob_camera_head/accel/sample", self._on_accel, _LOW_LAT_QOS)
-    def stop(self): self._running = False
+        from concurrent.futures import ThreadPoolExecutor
+        with self._native_lifecycle, self._native_lock:
+            if self._running:
+                return
+            if not self._subscriptions_registered:
+                from sensor_msgs.msg import PointCloud2, Image, CameraInfo, Imu
+                from std_msgs.msg import UInt8MultiArray
+                latest = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
+                                    history=HistoryPolicy.KEEP_LAST, depth=1,
+                                    durability=DurabilityPolicy.VOLATILE)
+                self._pub = self._pub_node.create_publisher(UInt8MultiArray, self._topic, _LOW_LAT_QOS)
+                self._native_pub = self._pub_node.create_publisher(PointCloud2, self._native_topic, latest)
+                self._native_metadata_pub = self._pub_node.create_publisher(String, self._native_metadata_topic, latest)
+                self._sub_node.create_subscription(PointCloud2, "/ob_camera_head/depth/points", self._on_cloud, _LOW_LAT_QOS)
+                # Gemini 336 currently has its depth image enabled even when the vendor
+                # point-cloud stream is disabled. The display fallback remains unchanged;
+                # it is NOT silently promoted to the native PointCloud2 output.
+                self._sub_node.create_subscription(CameraInfo, "/ob_camera_head/depth/camera_info", self._on_info, _RELIABLE_QOS)
+                self._sub_node.create_subscription(Image, "/ob_camera_head/depth/image_raw", self._on_depth, _LOW_LAT_QOS)
+                self._sub_node.create_subscription(Imu, "/ob_camera_head/accel/sample", self._on_accel, _LOW_LAT_QOS)
+                self._subscriptions_registered = True
+            self._native_last = None
+            self._native_generation = uuid4().hex
+            self._native_evidence = self._native_error = None
+            self._native_forwarded = 0
+            self._native_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tianyi-native-cloud")
+            self._running = True
+
+    def stop(self):
+        with self._native_lifecycle:
+            with self._native_lock:
+                self._running = False
+                pool, self._native_pool = self._native_pool, None
+                self._native_write = None
+            if pool is not None:
+                pool.shutdown(wait=True)
     def _on_accel(self, msg):
         """Estimate display-frame up from the camera's stationary IMU vector."""
         # Optical raw coordinates are (right, down, forward); the renderer's
@@ -2377,8 +2154,44 @@ class PointCloudPlugin:
         wy += floor_offset_m
         # Invert the renderer map above to pack the leveled world point.
         return -wz, wx, -wy
+    def _forward_native(self, msg):
+        """Cross Domain 0 -> 42 while preserving the original PointCloud2.
+
+        Both topics use bounded BEST_EFFORT queues with no cross-topic ordering
+        guarantee. Consumers read the numeric cloud independently; this sidecar
+        supplies optional diagnostics, not an admission prerequisite.
+        """
+        with self._native_lock:
+            now = time.monotonic()
+            if (not self._running or self._native_write is not None and not self._native_write.done()
+                    or self._native_last is not None and now - self._native_last < 1.0 / self._native_hz):
+                return
+            self._native_last = now
+            self._native_write = self._native_pool.submit(self._write_native, msg)
+
+    def _write_native(self, msg):
+        from slam_pointcloud import native_cloud_evidence, frame_declaration
+        try:
+            evidence = native_cloud_evidence(msg, max_bytes=self._native_max_bytes)
+            if self._native_pub.publish(msg) is False:
+                raise RuntimeError("native point cloud bridge write failed")
+            with self._native_lock:
+                self._native_forwarded += 1
+                self._native_evidence = evidence
+            sidecar = String(data=json.dumps(
+                frame_declaration(evidence, self._native_generation), allow_nan=False))
+            if self._native_metadata_pub.publish(sidecar) is False:
+                raise RuntimeError("native point cloud metadata bridge write failed")
+            error = None
+        except (ValueError, TypeError, AttributeError, OverflowError, RuntimeError, OSError) as exc:
+            error = str(exc)
+        with self._native_lock:
+            self._native_error = error
+
     def _on_cloud(self, msg):
-        if not self._running or time.monotonic() - self._last < 0.5: return
+        if not self._running: return
+        self._forward_native(msg)
+        if time.monotonic() - self._last < 0.5: return
         fields = {f.name: f.offset for f in msg.fields}
         if not all(k in fields for k in ("x", "y", "z")): return
         self._last = time.monotonic(); raw = bytes(msg.data); count = min(msg.width * msg.height, 10000); gravity = self._gravity_snapshot()
@@ -2411,7 +2224,21 @@ class PointCloudPlugin:
         if not count: return
         from std_msgs.msg import UInt8MultiArray
         out = UInt8MultiArray(); out.data = list(struct.pack("<II", 12, count) + packed); self._pub.publish(out)
-    def dispatch(self, action, args): return {"state": "running" if self._running else "idle", "topic_out": [{"topic": self._topic, "format": self._format}]}
+    def dispatch(self, action, args):
+        if action == 'start':
+            # Bundle dispatcher only calls start() on first activation.
+            # A previously stopped sensor must re-arm on later start actions.
+            if not self._running:
+                self.start()
+        elif action == 'stop':
+            self.stop()
+        elif action == 'info':
+            return {'state': 'running' if self._running else 'idle',
+                    **self._native_info()}
+        else:
+            return None
+        return {'state': 'running' if self._running else 'idle',
+                'topic_out': self._outputs()}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
