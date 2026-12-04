@@ -165,7 +165,7 @@ class NativeFactoryTests(unittest.TestCase):
         worker, gate = Worker(), MotionGate()
         plugin = LiftPlugin({'direct_min_position_m': -.4, 'direct_max_position_m': .43}, worker, gate)
         with patch('lift._acp_notify', side_effect=lambda *args: done.set()), patch('lift.time.sleep'):
-            out = plugin.dispatch('move', {'target_height': .1, 'confirm_motion': True})
+            out = plugin.dispatch('set_position', {'position_m': .1, 'confirm_motion': True})
             self.assertTrue(done.wait(1))
         self.assertEqual('moving', out['state'])
         self.assertEqual('completed', plugin.latest['status'])

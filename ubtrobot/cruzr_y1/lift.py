@@ -4,7 +4,7 @@ import time
 from uuid import uuid4
 from common.vendor_runtime import tool, action_schema
 from joint_contract import lift_limits, lift_identity
-from device import _finite_number, _require_confirmation, _acp_notify
+from device import _finite_number, _acp_notify
 
 
 class LiftPlugin:
@@ -47,9 +47,9 @@ class LiftPlugin:
         return self.dispatch('stop', {})
 
     def dispatch(self, action, args):
-        if action in ('set_position','home'):
-            args={**args,'target_height':self.home_position if action=='home' else args.get('position_m'),'confirm_motion':True}
-            action='move'
+        if action == 'home':
+            args={**args,'position_m':self.home_position}
+            action='set_position'
         with self.lock:
             try:
                 if action == 'start':
@@ -69,10 +69,9 @@ class LiftPlugin:
                     return {'state': 'idle' if action == 'stop' else 'cancelling',
                             'action_id': self.active, 'physical_state': 'holding_requested',
                             'terminal_confirmed': False, 'hold_position': held}
-                if action != 'move':
+                if action != 'set_position':
                     raise ValueError('unknown_action')
-                _require_confirmation(args)
-                target = _finite_number(args.get('target_height'), 'target_height')
+                target = _finite_number(args.get('position_m'), 'position_m')
                 if self.low is None or self.high is None or not self.low <= target <= self.high:
                     raise ValueError('target_outside_verified_joint_limits')
                 if self.active:

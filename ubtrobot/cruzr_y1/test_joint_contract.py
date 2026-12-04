@@ -34,7 +34,7 @@ class LiftContractTests(unittest.TestCase):
         props = card.get_tool()['inputSchema']['properties']['position_m']
         self.assertEqual((-.35,.4),(props['minimum'],props['maximum']))
         for target in (.42,-.38,.5,float('nan')):
-            self.assertEqual('error',card.dispatch('move',{'target_height':target,'confirm_motion':True})['state'])
+            self.assertEqual('error',card.dispatch('set_position',{'position_m':target,'confirm_motion':True})['state'])
         worker.call.assert_not_called()
         transport = rpc();backend = NativeBackend(Mock(),transport,Mock())
         for target in (.42,-.38,.5,float('nan'),True):
@@ -61,7 +61,7 @@ class LiftContractTests(unittest.TestCase):
             disabled=LiftPlugin({},worker,MotionGate(),source)
             self.assertIsNotNone(disabled.limit_error)
             self.assertEqual('error',disabled.dispatch('start',{})['state'])
-            self.assertEqual('error',disabled.dispatch('move',{'target_height':0,'confirm_motion':True})['state'])
+            self.assertEqual('error',disabled.dispatch('set_position',{'position_m':0,'confirm_motion':True})['state'])
         worker.call.assert_not_called()
 
     def test_model_override_reaches_reader_and_worker_enforces_it(self):

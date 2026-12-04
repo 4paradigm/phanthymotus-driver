@@ -216,3 +216,11 @@ speaker参考Kuavo/Panther的队列和非阻塞写/独立worker：发送端提�
 ACP反馈成立：移除CERT_NONE。远程HTTPS默认或指定CA同时验证证书和主机名，拒绝remote HTTP与所有重定向；默认loopback信任现有data/certs/cert.pem，只对loopback关闭SAN匹配，仍CERT_REQUIRED。Jetson实际验证本机Core HTTPS得到200/CERT_REQUIRED。无新增依赖/apt包/模型文件，未改框架。备份`/home/nvidia/cruzr-y1-backups/20261204-aligned/`与`20261204-camera-latency/`。
 
 最终版本134项本机回归、compileall、DDS检查通过。Jetson tools/list核对base_drive角速度57.2958deg/s、合速度0.8m/s，arm_gesture四个中文下拉、lifting position_m限位[-0.35,0.4]、controlled_spatial共有参数；新名卡片状态均idle。最终七路相机15秒复测：源/接收差值约0.10–0.61秒，无多秒增长，transport显示源订阅250ms/queue1；测试后七路全部stop idle。speaker最终供数按Kuavo/Panther增加100ms提前量、保留独立20ms设备writer；操作员没有留意最后纯音听感，明确仍需后续音质验收。本轮未执行底盘、双臂、升降、建图或导航动作，框架/前端未修改，无新依赖或镜像构建。
+
+## Review：确认策略适用范围与地图操作密码
+
+Go1 CONTRIBUTING中的逐动作confirm是该目录对关电/特殊动作/低层控制的约定；仓库通用CONTRIBUTING要求actuator使用Core策略。按用户此前明确要求，本驱动继续对齐Kuavo/Panther/天轶共有接口，不恢复逐运动confirm参数。去掉公共dispatch伪造confirm_motion=True；共享工作流适配器显式区分需要逐次确认的内部调用与由CanvasCard/Core准入的Y1公共卡。开启卡片不等于每个动作均有新人工确认；直接MCP调用者仍可操作已开启卡片，不能将生命周期当网络鉴权。
+
+密码问题接受修复：删除已提交的默认值，不再把配置值转为schema default，输入/config字段均password+sensitive。未配置/空白配置时受保护建图、删除地图/标记拒绝，允许部署或卡片config显式设置；空字符串可安全禁用（兼容Solution导出后凭据留空）。密码类型与比较严格校验（constant-time compare），错误不回显秘密，不向worker转发password。已有部署/旧画布若保存旧值，需要由操作者清理并设置私有值；无自动生成或公开新口令。新增回归覆盖缺失/空值/旧默认拒绝、正确值通过/错误值拒绝、schema/返回值/worker不泄漏、卡片未start拒绝运动以及不伪造确认字段。
+
+139项离线回归、compileall、DDS服务检查通过；本轮不执行实机运动/音频，也不变更机器人或Jetson运行状态。

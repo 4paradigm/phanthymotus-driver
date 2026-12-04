@@ -1,7 +1,8 @@
 """Y1 controlled mapping, places, relocalization and navigation in one card."""
+import hmac
 import threading
 from cards import BuiltinSkillPlugin
-from device import _finite_number, _require_confirmation
+from device import _finite_number
 from common.vendor_runtime import action_schema,tool
 
 
@@ -20,9 +21,12 @@ class LocalizationWorkflow(BuiltinSkillPlugin):
 class ControlledSpatial:
     def __init__(self,config,worker,gate):
         self.worker,self.gate,self.lock=worker,gate,threading.RLock()
-        self.navigation=BuiltinSkillPlugin(config,worker,'controlled_spatial','Navigation','base',gate=gate)
-        self.localization=LocalizationWorkflow(config,worker,'controlled_spatial','Localization','base',gate=gate)
-        self.password=str(config.get("password","123456"))
+        self.navigation=BuiltinSkillPlugin(config,worker,'controlled_spatial','Navigation','base',gate=gate,require_confirmation=False)
+        self.localization=LocalizationWorkflow(config,worker,'controlled_spatial','Localization','base',gate=gate,require_confirmation=False)
+        password=config.get('password')
+        if password is not None and not isinstance(password,str):
+            raise ValueError('configured_password_must_be_string')
+        self._password=password if password and password.strip() else None
         self.mapping=False
         self.started=False
         self.mapping_owner='cruzr_mapping'
@@ -53,7 +57,8 @@ class ControlledSpatial:
             'yaw':{'type':'number','description':'地图朝向，弧度；有限实数，常用范围 [-π,π]。'},
             'speed':{'type':'number','minimum':.1,'maximum':1.,'default':.5,
                      'description':f"导航速度比例 [0.1,1.0]，默认0.5；1.0对应{self.navigation.config.get('max_speed_mps',.5)}m/s。"},
-            'password':{'type':'string','description':'受保护操作密码；由操作者提供，匹配卡片配置。'},
+            'password':{'type':'string','format':'password','x-sensitive':True,
+                        'description':'由操作者提供的受保护操作密码；须先在部署配置或卡片配置中设置，无默认密码。'},
             'timeout_ms':{'type':'integer','minimum':1000,'maximum':120000,'description':'重定位等待时间，1000–120000毫秒，默认30000。'}}
         schema=action_schema(actions,props)
         schema.update({'x-resource':'base','x-is-dangerous':True,
@@ -61,8 +66,8 @@ class ControlledSpatial:
                        'x-hooks':{'on_interrupt_motion':{'action':'stop_nav'},'on_interrupt_all':{'action':'stop_nav'}}})
         result=tool('controlled_spatial','actuator','Y1建图、打点、地图选择、重定位和导航；共享功能接口遵循天轶。Y1未验证的墙线/路网操作不暴露。',schema)
         result['configSchema']={'type':'object','properties':{
-            'password':{'type':'string','default':self.password,'format':'password','scope':'shared','x-sensitive':False,
-                        'description':'受保护建图/删除操作密码，默认123456；非原厂网络认证。'}}}
+            'password':{'type':'string','format':'password','scope':'shared','x-sensitive':True,
+                        'description':'部署时配置的建图/删除操作密码；无默认值，未配置时禁止受保护操作。'}}}
         return result
 
     def start(self):return {'state':'idle'}
@@ -78,14 +83,19 @@ class ControlledSpatial:
                 if action=='config':
                     if self.mapping or self._active():raise ValueError('stop_before_password_config')
                     password=args.get('password')
-                    if not isinstance(password,str) or not password:raise ValueError('nonempty_password_required')
-                    self.password=password
+                    if not isinstance(password,str):raise ValueError('password_must_be_string')
+                    self._password=password if password.strip() else None
                     return {'state':'ready' if self.started else 'idle'}
-                if action in ('start_mapping','untag_place','delete_map') and args.get('password')!=self.password:
-                    raise ValueError('operator_password_required')
-                # Public card admission follows the canvas lifecycle; the
-                # internal protocol still receives explicit mutation intent.
-                args.update(confirm=True,confirm_motion=True)
+                if action in ('start_mapping','untag_place','delete_map'):
+                    if self._password is None:
+                        raise ValueError('protected_operations_password_not_configured')
+                    supplied=args.get('password')
+                    if not isinstance(supplied,str) or not hmac.compare_digest(supplied.encode(),self._password.encode()):
+                        raise ValueError('operator_password_required')
+                # Passwords stay at this UI-operation boundary, not in worker
+                # requests. Internal map mutation intent is not user consent.
+                args.pop('password',None)
+                args['confirm']=True
                 if action in ('navigate_to_pose','navigate_to_tag'):
                     ratio=_finite_number(args.get('speed',.5),'speed')
                     if not .1<=ratio<=1:raise ValueError('speed_ratio_must_be_0.1_to_1')
@@ -96,7 +106,8 @@ class ControlledSpatial:
                 if action=='info':
                     return {'state':'mapping' if self.mapping else 'running' if self._active() else 'ready' if self.started else 'idle',
                             **self.worker.call('spatial.status'), 'driver_navigation':self.navigation.dispatch('info',{}),
-                            'relocalization':self.localization.dispatch('info',{})}
+                            'relocalization':self.localization.dispatch('info',{}),
+                            'protected_operations_enabled':self._password is not None}
                 if action=='get_localization_quality':
                     return {'localization':self.worker.call('spatial.status')['localization'],'numeric_quality_available':False}
                 if action in ('stop','stop_nav'):
@@ -133,7 +144,6 @@ class ControlledSpatial:
                         return out
                     finally:self.gate.release(self.mapping_owner)
                 if action in ('navigate_to_pose','navigate_to_tag','relocalize'):
-                    _require_confirmation(args)
                     if self.mapping:raise ValueError('complete_mapping_before_navigation')
                     if self._active():raise ValueError('controlled_spatial_action_active')
                     if action=='relocalize':

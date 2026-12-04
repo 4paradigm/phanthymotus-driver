@@ -56,7 +56,6 @@ plugins:
     watchdog_ms: 100
   controlled_spatial:
     enabled: true
-    password: "123456"
     max_speed_mps: 0.5
   base_servo:
     enabled: true

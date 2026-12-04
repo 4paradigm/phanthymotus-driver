@@ -256,7 +256,6 @@ class BaseDrivePlugin(BaseDriveAdapter):
         return tool('base_drive','actuator','Y1全向底盘；角度制，速度/相对位移接口与Kuavo 5-W一致，无避障。',schema)
 
     def dispatch(self, action, args):
-        args = {**args, "confirm_motion":True}
         with self._lock:
             try:
                 if action in ("stop", "brake", "stop_move"):
@@ -286,7 +285,6 @@ class BaseDrivePlugin(BaseDriveAdapter):
                                     "terminal_confirmed": stationary}
                         return result
                 if action == "move":
-                    _require_confirmation(args)
                     duration = _finite_number(args.get("duration"), "duration")
                     if duration != -1 and not .1 <= duration <= 10:
                         raise ValueError("duration must be -1 or in [0.1,10] seconds")
@@ -424,8 +422,12 @@ class BaseDrivePlugin(BaseDriveAdapter):
 
 class BuiltinSkillPlugin:
     """Navigation, localization and lift share one documented workflow adapter."""
-    def __init__(self, config, worker, name, skill, resource, gate=None, notify=None):
+    def __init__(self, config, worker, name, skill, resource, gate=None, notify=None, require_confirmation=True):
         self.config, self.worker = config, worker
+        # Public Y1 cards use CanvasCard admission and Core actuator policy.
+        # Keep explicit per-call confirmation only for legacy/internal clients
+        # that opt into this contract; never synthesize an acknowledgement.
+        self.require_confirmation = require_confirmation
         self.name, self.skill, self.resource = name, skill, resource
         self.gate, self.notify = gate, notify or _acp_notify
         self.lock = threading.RLock()
@@ -513,7 +515,8 @@ class BuiltinSkillPlugin:
                 expected = self._action_name()
                 if action != expected:
                     return {"state": "error", "error": "unknown action:" + action}
-                _require_confirmation(args)
+                if self.require_confirmation:
+                    _require_confirmation(args)
                 instruction = self._instruction(args)
                 if self.active:
                     raise ValueError("skill_action_active")
@@ -577,7 +580,7 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
     }
 
     def __init__(self, config, worker, gate):
-        super().__init__(config, worker, 'arm_gesture', 'Motion', 'body', gate=gate)
+        super().__init__(config, worker, 'arm_gesture', 'Motion', 'body', gate=gate, require_confirmation=False)
 
     def get_tool(self):
         schema=action_schema({
@@ -596,7 +599,7 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
     def dispatch(self,action,args):
         if action=='list':
             return {'gestures':[{'value':k,'label':v[0]} for k,v in self.GESTURES.items()]}
-        return super().dispatch(action,{**args,'confirm_motion':True})
+        return super().dispatch(action,args)
 
     def _instruction(self,args):
         gesture=args.get('gesture')

@@ -52,7 +52,9 @@
 - `stop_nav()`、`get_pose()`、`get_localization_quality()`、info/action_status。
 - Y1补充 `relocalize(x,y,yaw,timeout_ms)`，初始位姿可选，timeout1000–120000ms。
 
-不暴露逐项confirm/confirm_motion。受保护建图、删除地图/标记沿用天轶的password参数及共享配置，默认123456（界面操作保护，不是网络认证凭据）。导航与地图操作仍受本卡生命周期、资源互斥、原厂空闲/定位状态和真实终态约束。
+按照本驱动的接口约定，不增加逐动作confirm/confirm_motion：平台按actuator策略处理确认，CanvasCard仅在显式start后允许执行；开启卡片不等于每个动作都经过一次新的人工确认。底层不会制造用户确认值。直接MCP访问者能控制已开启的卡片，平台鉴权/网络访问控制仍需由部署保证，不能把生命周期或地图密码当网络认证。
+
+受保护建图、删除地图/标记保留天轶的password参数，但**没有默认密码**。部署时在私有 `plugins.controlled_spatial.password` 或卡片共享配置中设置；未配置或清空时拒绝受保护操作。configSchema和输入字段均标记password/sensitive，不返回配置值作为schema默认，不在info或worker请求中携带密码。升级后应重新设置私有密码，清理旧画布中可能保留的旧值。导航与地图操作仍受资源互斥、原厂空闲/定位状态和真实终态约束。
 
 Y1没有已验证的地图卸载、墙/轨道/区域/POI管理，以及天轶专用导航mode/strategy等映射，所以不复制不能执行的参数或伪造支持。仅对已实现的共同功能对齐参数语义。打点存Jetson `data/cruzr_y1/tags.json`，按真实地图UUID隔离，不改原厂路网/虚拟墙。定位未tracking时不以odom冒充地图定位；MAP_LOADING无效大坐标已过滤。现场尚无可用地图，本轮未建图、删图、打点、导航或重定位实机闭环。
 

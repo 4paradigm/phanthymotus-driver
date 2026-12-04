@@ -80,7 +80,7 @@ class PublicInterfaces(unittest.TestCase):
         worker.call.assert_not_called()
         worker.call.return_value={'state':'loading'}
         card.dispatch('load_map',{'map_name':'office'})
-        worker.call.assert_called_with('spatial.load_map',map_name='office',confirm=True,confirm_motion=True)
+        worker.call.assert_called_with('spatial.load_map',map_name='office',confirm=True)
 
     def test_acp_remote_tls_verifies_hostname_certificate_and_blocks_redirect(self):
         with patch.dict(os.environ,{'AGENT_CORE_URL':'https://core.example.test','AGENT_CORE_CA_FILE':''}), \
