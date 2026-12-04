@@ -172,8 +172,12 @@ class PiperCameraLive:
 
     def latest_frame(self):
         with self._lock:
-            if (self._last_payload is not None and self._state == 'running' and not self._stop.is_set()
-                    and 0 <= time.time() - self._last_time <= self.STALE_SECONDS):
+            if (
+                self._last_payload is not None
+                and self._state == 'running'
+                and not self._stop.is_set()
+                and 0 <= time.time() - self._last_time <= self.STALE_SECONDS
+            ):
                 return self._last_payload, self._last_time
             return None
 

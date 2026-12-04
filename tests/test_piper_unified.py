@@ -1,23 +1,30 @@
 """Public three-card acceptance using a recording SDK; no robot access."""
-from contextlib import nullcontext
 import json
 import math
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
+
+from test_piper_intent import FastClock, IntentDriver
 
 from agilex.piper.camera_live import PiperCameraLive
 from agilex.piper.device import build_plugins
 from agilex.piper.intent_teaching import exit_teaching_and_hold
-from agilex.piper.user_motion import (Transform, rotation, euler, orientation_error, vector,
-                                      execute_target, target_pose)
-from agilex.piper.path_capability import path_capability, driver_digest, configuration_digest
+from agilex.piper.path_capability import configuration_digest, driver_digest
 from agilex.piper.preset import capture_position
+from agilex.piper.user_motion import (
+    Transform,
+    euler,
+    execute_target,
+    orientation_error,
+    rotation,
+    target_pose,
+)
 from common.vendor_runtime import DriverBundle
-from test_piper_intent import IntentDriver, FastClock
 
 THREE_VIEW_SOURCES = {view: f"/cam/{view}/jpeg" for view in ("front", "left", "right")}
 
@@ -114,7 +121,9 @@ class UnifiedTests(unittest.TestCase):
         with patch('agilex.piper.unified_control.rgb_topic', return_value=feed), \
                 patch.object(self.runtime, 'publish_photo') as publish:
             with self.assertRaisesRegex(ValueError, 'Could not decode the photo'):
-                self.bundle.dispatch('piper_photo', {'action': 'capture', 'capture_confirmed': True})
+                self.bundle.dispatch('piper_photo', {
+                    'action': 'capture', 'capture_confirmed': True,
+                })
         publish.assert_not_called()
         self.assertFalse(list(self.runtime.data_dir.glob('rgb_*.jpg')))
 
@@ -153,6 +162,8 @@ class UnifiedTests(unittest.TestCase):
                 accepted = self.bundle.dispatch('piper_photo', args)
                 self.assertEqual(accepted['state'], 'running')
                 self.assertTrue(entered.wait(2))
+                status = self.bundle.dispatch('piper_photo', {'action': 'get_media_status'})
+                self.assertEqual(status['active_card'], 'arm_control')
                 with self.assertRaisesRegex(RuntimeError, 'already in progress'):
                     self.bundle.dispatch('piper_photo', args)
                 stopped = self.bundle.dispatch('piper_photo', {'action': 'stop', 'duration_s': 5})
@@ -163,10 +174,44 @@ class UnifiedTests(unittest.TestCase):
         record = self.runtime.completions.snapshot()[-1]
         self.assertEqual(record['action_id'], accepted['action_id'])
         self.assertEqual(record['status'], 'cancelled')
-        result = self.bundle.dispatch('piper_photo', {'action': 'get_media_status', 'duration_s': 5})
+        result = self.bundle.dispatch('piper_photo', {
+            'action': 'get_media_status', 'duration_s': 5,
+        })
         self.assertEqual(result['last_action']['action_id'], accepted['action_id'])
         self.assertEqual(result['last_action']['status'], 'cancelled')
         self.assertEqual(self.sdk.calls, [])
+
+    def test_photo_status_tracks_recording_without_an_arm_operation(self):
+        self.runtime.config['async_actions'] = True
+        for action in ('info', 'get_media_status'):
+            with self.subTest(action=action):
+                args = {'action': action}
+                self.assertFalse(self.bundle.dispatch('piper_photo', args)['busy'])
+                with self.runtime._recording(threading.Event()):
+                    status = self.bundle.dispatch('piper_photo', args)
+                    self.assertTrue(status['busy'])
+                    self.assertEqual(status['active_card'], 'piper_photo')
+                status = self.bundle.dispatch('piper_photo', args)
+                self.assertFalse(status['busy'])
+                self.assertIsNone(status['active_card'])
+
+    def test_photo_schema_declares_completion_only_for_async_actions(self):
+        for enabled in (False, True):
+            with self.subTest(async_actions=enabled):
+                self.runtime.config['async_actions'] = enabled
+                photo = next(
+                    tool for tool in self.runtime.get_tools() if tool['name'] == 'piper_photo'
+                )
+                schema = photo['inputSchema']
+                actions = schema['properties']['action']['enum']
+                self.assertIn('record_video', actions)
+                self.assertEqual('get_media_status' in actions, enabled)
+                self.assertEqual('x-completion' in schema, enabled)
+                if enabled:
+                    self.assertCountEqual(
+                        schema['x-completion']['actions'],
+                        ['capture', 'import_photo', 'record_video'],
+                    )
 
     def test_start_status_and_default_selection_are_passive(self):
         self.call('start')

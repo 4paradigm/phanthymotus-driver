@@ -1,11 +1,11 @@
 """Capture media from an existing RGB feed."""
-from contextlib import contextmanager, ExitStack
-from pathlib import Path
 import shutil
 import subprocess
+import time
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
-import time
 from uuid import uuid4
 
 from agilex.piper.camera_worker import MAX_FRAME_BYTES, collect_child_output
@@ -97,8 +97,13 @@ def record_video(latest, fps, data_dir, duration, cancel, lifecycle):
     wait_for_frame(latest, cancel)
     directory = data_dir / "videos"
     directory.mkdir(parents=True, exist_ok=True)
-    stored_bytes = sum(path.stat().st_size for path in directory.glob("rgb_*.mp4") if path.is_file())
-    if stored_bytes >= MAX_SAVED_BYTES or shutil.disk_usage(directory).free < 2 * MAX_CAPTURE_BYTES:
+    stored_bytes = sum(
+        path.stat().st_size for path in directory.glob("rgb_*.mp4") if path.is_file()
+    )
+    if (
+        stored_bytes >= MAX_SAVED_BYTES
+        or shutil.disk_usage(directory).free < 2 * MAX_CAPTURE_BYTES
+    ):
         raise RuntimeError("Insufficient recording space in the PiPER data directory.")
     output = directory / f"rgb_{uuid4().hex}.mp4"
     with TemporaryDirectory(prefix=".recording-", dir=directory) as work:

@@ -1,13 +1,12 @@
 """Isolated V4L2 reader with a bounded, latest-frame shared-memory mailbox."""
-from dataclasses import dataclass
-from datetime import datetime
 import json
 import multiprocessing as mp
 import struct
 import subprocess
 import time
+from dataclasses import dataclass
+from datetime import datetime
 from zoneinfo import ZoneInfo
-
 
 MAX_FRAME_BYTES = 4 * 1024 * 1024
 

@@ -3,29 +3,45 @@
 RealMan's shared-client / serialized submission / ACP completion architecture
 is retained through IntentControlPlugin; hardware commands remain PiPER SDK.
 """
+import re
+import time
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime, timezone
-import re
 from threading import Event
-import time
 
-from common.vendor_runtime import action_schema
 from agilex.piper.camera_recording import (
-    DEFAULT_RECORDING_FPS, ENCODE_TIMEOUT_S, MAX_DURATION_S, MAX_RECORDING_FPS,
-    record_video, rgb_topic, wait_for_frame,
+    DEFAULT_RECORDING_FPS,
+    ENCODE_TIMEOUT_S,
+    MAX_DURATION_S,
+    MAX_RECORDING_FPS,
+    record_video,
+    rgb_topic,
+    wait_for_frame,
 )
-from agilex.piper.intent_control import CONTROL, IntentControlPlugin, public_error
-from agilex.piper.intent_motion import (DirectionUnavailable, checked_state, cartesian_start_check,
-                                       end_pose, JOG_SPEED_PERCENT)
-from agilex.piper.intent_teaching import exit_teaching_and_hold
-from agilex.piper.path_capability import path_capability, adapter_serial
 from agilex.piper.completion import ActionCompletions, run_async
+from agilex.piper.intent_control import CONTROL, IntentControlPlugin, public_error
+from agilex.piper.intent_motion import (
+    JOG_SPEED_PERCENT,
+    DirectionUnavailable,
+    cartesian_start_check,
+    checked_state,
+)
+from agilex.piper.intent_teaching import exit_teaching_and_hold
+from agilex.piper.path_capability import adapter_serial, path_capability
 from agilex.piper.runtime import confirm
-from agilex.piper.user_motion import (vector, target_pose, joint_target, execute_target,
-                                     tcp_transform, Transform, failure_feedback, require_controller_idle)
-
+from agilex.piper.user_motion import (
+    Transform,
+    execute_target,
+    failure_feedback,
+    joint_target,
+    require_controller_idle,
+    target_pose,
+    tcp_transform,
+    vector,
+)
+from common.vendor_runtime import action_schema
 
 USER_TASKS = {'move', 'pose', 'set_joints', 'reset', 'set_gripper_opening'}
 OFFICIAL_ZERO_JOINTS = (0., 0., 0., 0., 0., 0.)
@@ -60,7 +76,9 @@ class UnifiedControlPlugin(IntentControlPlugin):
             raise ValueError('camera.media_source_domain must be core or robot.')
         self.recording_fps = camera.get('recording_fps', DEFAULT_RECORDING_FPS)
         if type(self.recording_fps) is not int or not 1 <= self.recording_fps <= MAX_RECORDING_FPS:
-            raise ValueError(f'camera.recording_fps must be an integer from 1 to {MAX_RECORDING_FPS}.')
+            raise ValueError(
+                f'camera.recording_fps must be an integer from 1 to {MAX_RECORDING_FPS}.'
+            )
 
     def bind_color_camera(self, camera):
         self._color_camera = camera
@@ -74,7 +92,9 @@ class UnifiedControlPlugin(IntentControlPlugin):
         camera = self._color_camera
         fps = camera.recording_fps() if camera is not None else None
         if fps is None:
-            raise RuntimeError('Start On camera or configure an existing RGB topic before recording.')
+            raise RuntimeError(
+                'Start On camera or configure an existing RGB topic before recording.'
+            )
         yield camera.latest_frame, min(fps, self.recording_fps)
 
     def _capture_from_topic(self, args):
@@ -89,7 +109,8 @@ class UnifiedControlPlugin(IntentControlPlugin):
                 if self.cancel.is_set():
                     raise RuntimeError('Capture cancelled.')
                 self.publish_photo(path)
-            return {'state': 'completed', 'media_type': 'photo', 'output': str(path), 'filename': path.name,
+            return {'state': 'completed', 'media_type': 'photo', 'output': str(path),
+                    'filename': path.name,
                     'captured_at': datetime.fromtimestamp(stamp, timezone.utc).isoformat(),
                     'source_topic': self.media_topic, 'camera_accessed': False, 'arm_moved': False,
                     'topic_out': [{'topic': self.topic, 'format': 'image/jpeg'}]}
@@ -256,23 +277,29 @@ class UnifiedControlPlugin(IntentControlPlugin):
                               + 'Keep the workspace clear; a numeric target may still be unreachable.')
         photo = next(t for t in tools if t['name'] == 'piper_photo')
         photo_schema = photo['inputSchema']
-        photo['description'] = 'Capture a photo, record an MP4 from the configured RGB feed, or import an image.'
+        photo['description'] = (
+            'Capture a photo, record an MP4 from the configured RGB feed, or import an image.'
+        )
         action_field = photo_schema['properties']['action']
         action_field['enum'].append('record_video')
         action_field['oneOf'].append({'const': 'record_video', 'title': 'Record video'})
         if self.config.get('async_actions', True):
             action_field['enum'].append('get_media_status')
-            action_field['oneOf'].append({'const': 'get_media_status', 'title': 'View last result'})
+            action_field['oneOf'].append({
+                'const': 'get_media_status', 'title': 'View last result',
+            })
             photo_schema['x-action-params']['get_media_status'] = {
                 'params': [], 'description': 'Show the last completed photo or video action.'}
+            photo_schema['x-completion']['actions'].append('record_video')
+            photo_schema['x-completion']['timeout'] = MAX_DURATION_S + ENCODE_TIMEOUT_S + 15
+        else:
+            photo_schema.pop('x-completion')
         photo_schema['x-action-params']['record_video'] = {
             'params': ['duration_s', 'capture_confirmed'],
             'description': 'Record a short video from the active RGB camera.'}
         photo_schema['properties']['duration_s'] = {
             'type': 'integer', 'default': 5, 'minimum': 1, 'maximum': MAX_DURATION_S,
             'title': 'Duration (seconds)'}
-        photo_schema['x-completion']['actions'].append('record_video')
-        photo_schema['x-completion']['timeout'] = MAX_DURATION_S + ENCODE_TIMEOUT_S + 15
         return tools
 
     def _args(self, name, action, args):
@@ -336,8 +363,13 @@ class UnifiedControlPlugin(IntentControlPlugin):
 
     def dispatch_sync(self, action, args):
         if args.get('_tool_name') == 'piper_photo':
-            if action == 'get_media_status':
-                return super().dispatch_sync('info', args)
+            if action in {'info', 'get_media_status'}:
+                with self.lifecycle:
+                    status = super().dispatch_sync('info', args)
+                    if self._record_cancel is not None:
+                        status['busy'] = True
+                        status['active_card'] = status['active_card'] or 'piper_photo'
+                    return status
             if action == 'capture' and self.media_topic:
                 return self._capture_from_topic(args)
             if action == 'record_video':

@@ -93,8 +93,9 @@ filename and path after a successful recording. Stopping **Camera and photos**
 cancels the recording.
 Manual Arm control calls can run during recording. Agent Core schedules agent
 calls using the photo card's existing arm and camera resource declaration.
-The release build checks that FFmpeg can encode H.264 using libx264. Offline
-ARM64 development overlays require FFmpeg in the base image.
+The release and offline ARM64 development builds both check that FFmpeg can
+encode H.264 using libx264. The development overlay reuses the encoder from its
+digest-pinned base image.
 
 Long-running requests return a unique `action_id`; their real completed, error
 or cancelled result is POSTed to Core. The arm receipt timeout is 90 seconds,

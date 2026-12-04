@@ -4,28 +4,37 @@ No connection, enable, motion or camera capture happens at construction/start.
 Each physical operation owns one gate shared by the arm and mounted camera.
 """
 
-from contextlib import contextmanager
-from copy import deepcopy
-from dataclasses import asdict
-from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
-import subprocess
 import ssl
+import subprocess
 import sys
 import threading
 import time
-from uuid import uuid4
 import urllib.request
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
 
-from common.vendor_runtime import action_schema, tool
 from agilex.piper.arm import PiperDriver
 from agilex.piper.camera_worker import collect_child_output
-from agilex.piper.control import Previews, healthy, mode_name, mode_plan, ready_to_move, signature, summary, teaching_stopped
+from agilex.piper.control import (
+    Previews,
+    healthy,
+    mode_name,
+    mode_plan,
+    ready_to_move,
+    signature,
+    summary,
+    teaching_stopped,
+)
+from common.vendor_runtime import action_schema, tool
 
 
 def number(args, key, default, low, high, integer=False):
@@ -748,8 +757,11 @@ class PiperRuntime:
         warmup = number(cfg, "warmup_seconds", 3, 0.1, 10)
         contrast = number(cfg, "min_contrast", 8, 0, 255)
         with self._photo_output() as output:
-            cmd = [sys.executable, str(Path(__file__).with_name("camera_capture.py")),
-                   "--output", str(output), "--warmup", str(warmup), "--min-contrast", str(contrast)]
+            cmd = [
+                sys.executable, str(Path(__file__).with_name("camera_capture.py")),
+                "--output", str(output), "--warmup", str(warmup),
+                "--min-contrast", str(contrast),
+            ]
             if cfg.get("device"):
                 cmd.extend(["--device", str(cfg["device"])])
             # Isolate V4L2's blocking read, so a stalled device can be released.

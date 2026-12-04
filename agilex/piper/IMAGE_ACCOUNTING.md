@@ -1,12 +1,13 @@
 # PiPER ARM64 image accounting
 
-Measured on 2026-10-16 on a native ARM64 Jetson. These are image and dependency
-checks; no test container received a host device, volume, CAN interface, or host
-network. The running driver and Core were not replaced.
+The October baseline and clean candidate were measured on 2026-10-16 on a
+native ARM64 Jetson. Those image and dependency checks used isolated containers
+with no host device, volume, CAN interface, or host network. The recording
+release measurements below come from the registry manifest and image history.
 
 ## Immutable inputs
 
-- Current official release: `release.261016.cde468d`, manifest
+- October reference release: `release.261016.cde468d`, manifest
   `sha256:37a0ea3553fe8e2e14f615cc36b80823265af93651bd038a5cc990a49236d680`,
   ARM64 config ID
   `sha256:12122bd0cd2a9eb5541393df4d7f440bcabf70dce4388de5d80e779eaab578de`.
@@ -37,7 +38,7 @@ registry. MB means 1,000,000 bytes.
 | Image/input | Uncompressed bytes | Registry compressed layer bytes |
 | --- | ---: | ---: |
 | Previous official ROS ARM64 base | 729,051,867 | 260,565,083 |
-| Current release `cde468d` | 883,830,519 | 314,593,661 |
+| October reference release `cde468d` | 883,830,519 | 314,593,661 |
 | Shared project ROS ARM64 base | 735,868,215 | 261,578,370 |
 
 The previous release's increment over its ROS base is 154,778,652 bytes:
@@ -60,8 +61,7 @@ device mappings. It already provides:
 
 Both `rclpy` and `sensor_msgs.msg` import successfully from this base. The
 Dockerfile reuses those packages and installs only missing dependencies,
-including FFmpeg for MP4 recording. The historical layer sizes above exclude
-the FFmpeg addition.
+including FFmpeg for MP4 recording.
 
 The Python layer remains necessary: headless OpenCV and NumPy supply live camera
 frames/JPEG processing, `python-can` and the vendor SDK supply CAN protocol
@@ -71,15 +71,28 @@ uses `--no-cache-dir`; SDK/download temporary files are removed in the same RUN.
 The existing Python dependency increment is over 10 MB and is reported here for
 maintainer review rather than described as a source-only growth of a few KB.
 
+## Recording release measurement
+
+The ARM64 Bot build for `e564e1f` passed the release Dockerfile's one-frame
+libx264 check. The registry manifest for `release.261204.e564e1f` is
+`sha256:6294464a2fc6e8bbeef6f4ebf70fd7681b988f563b26c02ffb934a7d4f6e6ba3`.
+[Bot build record](https://github.com/4paradigm/phanthymotus-driver/pull/689#issuecomment-7403792697)
+
+| Recording release measurement | Compressed layer bytes |
+| --- | ---: |
+| All layers in the ARM64 manifest | 421,008,293 |
+| APT layer containing FFmpeg installation and the libx264 check | 104,631,339 |
+
+The APT figure measures the whole layer containing the dependency installation,
+about 99.8 MiB compressed. The layer includes the FFmpeg package and its runtime
+dependencies.
+
 ## Source overlay limits
 
-`Dockerfile.arm64-dev` is an operator-only development shortcut. Its default now
-uses the verified immutable `cde468d` manifest above, never a mutable release tag.
-It copies source over the existing release and does not reinstall dependencies.
-This retains old lower-layer file contents, cannot prove a clean dependency
-build, and must not replace the production `Dockerfile` in release CI. Dependency
-changes require a clean production build and a new reviewed base digest before
-the overlay is used again.
+`Dockerfile.arm64-dev` uses the recording release manifest above. It checks that
+the supplied base can encode a frame with libx264 before copying source. The
+overlay reuses the base's installed dependencies. Use the production `Dockerfile`
+for clean release builds and refresh the overlay's pin after dependency changes.
 
 ## Reproduction
 
@@ -91,6 +104,7 @@ bash agilex/piper/build-local.sh agilex-piper:review-amd64
 docker image inspect agilex-piper:review-arm64 --format '{{.Architecture}} {{.Size}}'
 docker image history --no-trunc --human=false agilex-piper:review-arm64
 docker manifest inspect bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/agilex/piper@sha256:37a0ea3553fe8e2e14f615cc36b80823265af93651bd038a5cc990a49236d680
+docker manifest inspect bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/agilex/piper@sha256:6294464a2fc6e8bbeef6f4ebf70fd7681b988f563b26c02ffb934a7d4f6e6ba3
 ```
 
 For source overlays, stage the PiPER directory with the repository `common/`
@@ -99,7 +113,7 @@ set `PIPER_SOURCE_REV` to the source commit. Neither build script starts service
 or deploys an image. Native ARM64 build and schema/import evidence is recorded
 with the candidate measurement below; amd64 command selection is tested offline.
 
-## Clean candidate measurement
+## October clean candidate measurement
 
 The clean production Dockerfile was built natively from the pinned project base,
 with freshly installed application dependencies rather than an existing PiPER

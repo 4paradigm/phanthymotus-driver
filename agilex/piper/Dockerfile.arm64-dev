@@ -1,8 +1,10 @@
-# Operator-only offline source overlay over release.261016.cde468d (ARM64).
+# Operator-only offline source overlay over release.261204.e564e1f (ARM64).
 # This immutable dependency snapshot is not the clean release Dockerfile.
 # See IMAGE_ACCOUNTING.md for the verified digest, sizes and limitations.
-ARG PIPER_DEV_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/agilex/piper@sha256:37a0ea3553fe8e2e14f615cc36b80823265af93651bd038a5cc990a49236d680
+ARG PIPER_DEV_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/agilex/piper@sha256:6294464a2fc6e8bbeef6f4ebf70fd7681b988f563b26c02ffb934a7d4f6e6ba3
 FROM ${PIPER_DEV_BASE_IMAGE}
+# Check encoder support in the default base and any operator-supplied override.
+RUN ffmpeg -nostdin -v error -f lavfi -i color=s=16x16 -frames:v 1 -c:v libx264 -f null -
 ARG PIPER_SOURCE_REV=uncommitted
 COPY common/ /work/common/
 COPY main.py device.py runtime.py cards.py arm.py arm_control.py control.py mac_can.py camera_capture.py config.yaml driver.yaml /work/agilex/piper/
