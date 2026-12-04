@@ -80,6 +80,44 @@ class ObserveTests(unittest.TestCase):
                 result = p.dispatch('observe', dict(confirm_motion=True, placement_mode=mode))['result']
                 self.assertEqual(result['container_status'], 'confirmed')
 
+    def test_transfers_and_cancel_inherit_observe_mode_and_ignore_overrides(self):
+        p = self.dual_plugin()
+        p.config['force_n'] = 30
+        p.enabled = True
+        p.gripper_manager = mock.Mock()
+        p.planning_profile['handeye']['accepted'] = True
+        summary = dict(container_status='confirmed', container={}, pick_candidates=[])
+        args = dict(confirm_motion=True, start_point_x=.1, start_point_y=.2,
+                    target_point_x=.3, target_point_y=.4, delta_x=50, delta_y=0)
+        with mock.patch.object(p, 'run_observation', return_value=('completed', {'objects': []})), \
+             mock.patch('franka.fr3.pick_place.container_observation.summarize', return_value=summary), \
+             mock.patch('franka.fr3.pick_place.threading.Thread'):
+            for mode, inherited in (('cabinet', 'container'), ('table', 'table'), ('cabinet', 'container')):
+                self.assertEqual(p.dispatch('observe', dict(confirm_motion=True, placement_mode=mode))['state'], 'completed')
+                for action in ('grab_to', 'grab_by'):
+                    for override in (None, 'table', 'cabinet', 'bad'):
+                        p.observation = {'result': {'objects': [{'position': [.3, .4]}]}}
+                        call = args if override is None else dict(args, placement_mode=override)
+                        reply = p.dispatch(action, call)
+                        self.assertEqual(reply['state'], 'running', reply)
+                        self.assertEqual(p.active['transfer']['placement_mode'], inherited)
+                        p.dispatch('cancel', {'placement_mode': 'bad'})
+                        self.assertTrue(p.active['cancel'].is_set())
+                        self.assertEqual(p.placement_mode, inherited)
+                        p.active = None
+                        p.container_retry = None
+
+    def test_failed_observation_does_not_downgrade_selected_cabinet_mode(self):
+        p = self.dual_plugin()
+        p.config['force_n'] = 30
+        p.enabled = True
+        with mock.patch.object(p, 'run_observation', return_value=('error', {'message': 'camera failed'})):
+            self.assertEqual(p.dispatch('observe', dict(confirm_motion=True, placement_mode='cabinet'))['state'], 'error')
+        self.assertEqual(p.placement_mode, 'container')
+        reply = p.dispatch('grab_to', dict(confirm_motion=True, start_point_x=0, start_point_y=0,
+                                          target_point_x=.3, target_point_y=.4, placement_mode='table'))
+        self.assertEqual(reply['code'], 'CONTAINER_TARGET_NOT_OBSERVED')
+
     def test_arm_switch_selects_profile_and_invalidates_the_previous_photograph(self):
         p=self.dual_plugin();p.observation={'old':'right'}
         args={**p.config,'arm':'172.16.0.2（左手）','force_n':30}

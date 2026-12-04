@@ -109,6 +109,7 @@ class PickPlacePlugin:
         self.recovery_by_address = {}
         self.container_space = None
         self.container_retry = None
+        self.placement_mode = 'table'
         self.enabled = False
         self.hand_initialized = False
         self.controller_configuration = controller_configuration
@@ -175,11 +176,11 @@ class PickPlacePlugin:
     def get_tools(self):
         schema = action_schema({
             'observe': (['confirm_motion', 'placement_mode'], 'Move to the configured observation pose, settle and synchronously return one RGB-D/VOP observation. Uses the configured arm speed and opens the unloaded hand.'),
-            'grab_to': (['start_point_x','start_point_y','target_point_x','target_point_y','rotation_deg','confirm_motion','placement_mode'], 'Pick and place using coordinates from the same image (X right, Y down). Observes automatically if needed, returns an action ID, then releases and returns to the observation pose. placement_mode defaults to table for tabletop tasks; ALWAYS use cabinet for baskets/boxes. The target point identifies the box; Driver selects an above-rim drop point from fresh RGB-D: the held outline must fit through the opening, but may overlap existing contents in top view. Prefer lower piles near the center; recent releases are soft preferences, never floor reservations. Release above the rim AND observed contents. Wait for each result before the next object. On CONTAINER_NO_SPACE, CONTAINER_FULL or insufficient geometry/depth, report the error and stop; CONTAINER_NO_SPACE means no opening-fit drop point, not that the floor is full; NEVER retry a box task with table mode or stale coordinates.'),
-            'grab_by': (['start_point_x','start_point_y','delta_x','delta_y','rotation_deg','confirm_motion','placement_mode'], 'Pick and translate in millimetres along the image axes (X right, Y down). In cabinet mode the offset must point inside one observed opening. The driver chooses a checked drop point above the rim and contents. Do not retry a failed container transfer in table mode.'),
+            'grab_to': (['start_point_x','start_point_y','target_point_x','target_point_y','rotation_deg','confirm_motion'], 'Pick and place using coordinates from the same image (X right, Y down). Observes automatically if needed, returns an action ID, then releases and returns to the observation pose. Inherits placement_mode from observe; select cabinet there for baskets/boxes. The target point identifies the box; Driver selects an above-rim drop point from fresh RGB-D: the held outline must fit through the opening, but may overlap existing contents in top view. Prefer lower piles near the center; recent releases are soft preferences, never floor reservations. Release above the rim AND observed contents. Wait for each result before the next object. On CONTAINER_NO_SPACE, CONTAINER_FULL or insufficient geometry/depth, report the error and stop; CONTAINER_NO_SPACE means no opening-fit drop point, not that the floor is full; NEVER retry a box task with table mode or stale coordinates.'),
+            'grab_by': (['start_point_x','start_point_y','delta_x','delta_y','rotation_deg','confirm_motion'], 'Pick and translate in millimetres along the image axes (X right, Y down). Inherits placement_mode from observe. In cabinet mode the offset must point inside one observed opening. The driver chooses a checked drop point above the rim and contents. Do not retry a failed container transfer in table mode.'),
             'cancel': ([], 'Cancel observation and stop only this card\'s active motion. Never opens the gripper.'),
         }, {'placement_mode': {'type': 'string', 'enum': ['table', 'cabinet'], 'default': 'table',
-                'description': 'table: ordinary observation or tabletop placement. cabinet: find an open container in the full image or release above the selected opening.'},
+                'description': 'Selected only by observe and inherited by subsequent transfers. table: tabletop placement (default). cabinet: find an open container and release above its opening.'},
             'confirm_motion': {'type': 'boolean', 'const': True},
             'start_point_x': {'type': 'number', 'minimum': -1, 'maximum': 1},
             'start_point_y': {'type': 'number', 'minimum': -1, 'maximum': 1},
@@ -368,7 +369,8 @@ class PickPlacePlugin:
                 from .transfer import parameters as transfer_parameters
                 try:
                     options = parameters(self.config)
-                    transfer = transfer_parameters(action,args)
+                    # Ignore retired per-transfer mode arguments from saved callers.
+                    transfer = transfer_parameters(action, dict(args, placement_mode=self.placement_mode))
                 except (ValueError, OverflowError) as exc:
                     return dict(state='error',message=str(exc))
                 relative = action == 'grab_by'
@@ -425,6 +427,7 @@ class PickPlacePlugin:
             active = dict(action_id='vision_pick_and_drop_observe_'+uuid4().hex, cancel=threading.Event(),
                           owner='vision_pick_and_drop_'+uuid4().hex, target=target, config=dict(self.config),
                           stage='checking', session=None, command_id=None, controller_connection=connection)
+            self.placement_mode = mode
             self.observation = None; self.active = active
         status, result = self.run_observation(active)
         if status == 'completed':

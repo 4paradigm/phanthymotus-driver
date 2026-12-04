@@ -89,7 +89,7 @@ class BasketReleaseTests(unittest.TestCase):
         self.assertNotIn('placement',g)
         self.assertAlmostEqual(g['carry'][-1][2,3],.05)
 
-    def test_config_unchanged_and_mode_is_optional_grab_to_argument(self):
+    def test_config_unchanged_and_mode_is_only_an_observe_argument(self):
         import test_franka_observe as fixtures
         p=fixtures.ObserveTests().dual_plugin()
         before=dict(p.config)
@@ -100,8 +100,10 @@ class BasketReleaseTests(unittest.TestCase):
         schema=p.get_tools()[0]['inputSchema']
         self.assertEqual(schema['properties']['placement_mode']['default'],'table')
         self.assertNotIn('placement_mode',schema['required'])
-        self.assertIn('placement_mode',schema['x-action-params']['grab_to']['params'])
-        self.assertIn('placement_mode',schema['x-action-params']['grab_by']['params'])
+        self.assertIn('placement_mode',schema['x-action-params']['observe']['params'])
+        self.assertNotIn('placement_mode',schema['x-action-params']['grab_to']['params'])
+        self.assertNotIn('placement_mode',schema['x-action-params']['grab_by']['params'])
+        self.assertNotIn('placement_mode',schema['x-action-params']['cancel']['params'])
         args=dict(start_point_x=0,start_point_y=0,target_point_x=.2,target_point_y=0,delta_x=10,delta_y=0)
         self.assertEqual(transfer.parameters('grab_to',args)['placement_mode'],'table')
         self.assertEqual(transfer.parameters('grab_to',{**args,'placement_mode':'container'})['placement_mode'],'container')

@@ -322,6 +322,7 @@ class PickExecutionTests(unittest.TestCase):
         done = Event()
         self.arm.snapshot.side_effect = self.state
         self.card.callback = Mock(side_effect=lambda *args: done.set())
+        self.card.placement_mode = 'container'
         with patch('franka.fr3.pick_place.scene.estimate'), \
              patch('franka.fr3.pick_place.container_observation.relative_opening',
                    side_effect=ValueError('CONTAINER_TARGET_NOT_OBSERVED: no matching opening')) as opening:
@@ -331,7 +332,7 @@ class PickExecutionTests(unittest.TestCase):
         self.assertEqual(opening.call_args.args[3], [50, -5])
         self.assertEqual(self.card.last_result['result']['code'], 'CONTAINER_TARGET_NOT_OBSERVED')
         self.obstacle_build.assert_not_called()
-        self.assertEqual(self.card.dispatch('grab_by', args)['code'], 'CONTAINER_MODE_REQUIRED')
+        self.assertEqual(self.card.placement_mode, 'container')
 
     def test_unaccepted_calibration_never_acquires_hardware(self):
         self.card.planning_profile['handeye']['accepted'] = False
