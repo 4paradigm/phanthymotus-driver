@@ -97,7 +97,7 @@ bash ubtrobot/cruzr_y1/deploy/install_android.sh
 systemctl --user status cruzr-y1-android.service
 ```
 
-音频桥仅绑定127.0.0.1:18750，安装器生成32字节随机token，主机用户私有文件0600、systemd LoadCredential；driver复制件在数据卷cruzr_y1/audio.token（0600）。升级保留token，不进镜像或日志。HTTP要求Bearer、JSON-RPC2.0请求/响应ID和固定method/params白名单；不隔离同一用户或root。
+音频桥仅绑定127.0.0.1:18750，安装器生成32字节随机token，主机用户私有文件0600、systemd LoadCredential；driver复制件在数据卷cruzr_y1/audio.token（0600）。升级保留token，不进镜像或日志。HTTP要求Bearer、JSON-RPC2.0请求/响应ID和固定method/params白名单；不隔离同一用户或root。RPC及后台线程status错误仅返回固定错误码，不包含ADB命令、stdout/stderr或任意异常文本。本机诊断日志转义并限制200字符，HTTP处理路径脱敏令牌，subprocess只记退出码/超时等结构信息。
 
 - speaker接标准AudioChunk单声道S16LE/16kHz（audio/pcm-16k）。参考Kuavo/Panther：回调仅入有界队列、独立线程、非阻塞写及短写处理、session/sequence、2秒租约。发送端预留约100ms，Android writer连续20ms供数，空闲补数字静音，tinyplay四个20ms period，避免100ms网络节奏让短ALSA缓冲欠载。不缩放/削波原始PCM，单声道复制为rk809双声道；Core结束标记不播放。
 - OFF时按需开启SPK并在stop/租约到期恢复；继承SPK或有线HP通路时保留，不覆盖其他端修改。info核对host进程和路由，不凭发送帧数宣称声学正常。

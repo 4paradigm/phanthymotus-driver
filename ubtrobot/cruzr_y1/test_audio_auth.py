@@ -66,3 +66,37 @@ class AudioAuthTests(unittest.TestCase):
                 token.chmod(0o644)
                 with self.assertRaisesRegex(RuntimeError,'0600'):android_call('mic.pull',session='c'*32)
             with self.assertRaises(RuntimeError):worker.read_token(token)
+
+    def test_rpc_exceptions_return_stable_codes_without_command_or_device_text(self):
+        import subprocess
+        marker='device-private-data\n\x1b[31m'
+        cases=[(subprocess.CalledProcessError(7,['adb','shell',marker],output=marker),'adb_command_failed'),
+               (subprocess.TimeoutExpired(['adb',marker],3,output=marker),'adb_timeout'),
+               (RuntimeError(marker),'audio_operation_failed'),
+               (ValueError(marker),'invalid_audio_argument'),
+               (RuntimeError('speaker_route_busy:HP_NO_MIC'),'speaker_route_busy'),
+               (RuntimeError('speaker_sequence_mismatch'),'speaker_sequence_mismatch')]
+        for exc,code in cases:
+            with self.subTest(code=code),patch.object(worker,'dispatch',side_effect=exc),patch('builtins.print') as log:
+                status,out=self.post(self.request(),'b'*64)
+                self.assertEqual(200,status);self.assertEqual(code,out['error'])
+                self.assertEqual('a'*32,out['id'])
+                self.assertNotIn(marker,json.dumps(out))
+                lines=[call.args[0] for call in log.call_args_list]
+                self.assertTrue(lines)
+                for line in lines:
+                    self.assertNotIn('\n',line);self.assertNotIn('\x1b',line)
+                    self.assertLessEqual(len(line),350)
+                if isinstance(exc,subprocess.SubprocessError):
+                    self.assertNotIn('device-private-data',str(lines))
+
+    def test_rpc_local_diagnostic_redacts_token_and_caps_escaped_text(self):
+        detail='prefix '+self.server.auth_token+'\n\x1b'+('中'*1000)
+        with patch.object(worker,'dispatch',side_effect=RuntimeError(detail)),patch('builtins.print') as log:
+            _,out=self.post(self.request(),'b'*64)
+        self.assertEqual('audio_operation_failed',out['error'])
+        lines=[c.args[0] for c in log.call_args_list]
+        self.assertNotIn(self.server.auth_token,str(lines))
+        self.assertTrue(any('[redacted]' in line for line in lines))
+        self.assertTrue(any(r'\n\x1b' in line for line in lines))
+        self.assertTrue(all(len(line)<=350 for line in lines))

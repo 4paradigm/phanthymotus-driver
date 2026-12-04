@@ -24,6 +24,47 @@ ADB = os.environ.get('CRUZR_Y1_ADB', '/usr/bin/adb')
 
 
 
+# Only these driver-owned identifiers may cross the host/container boundary.
+# Vendor/subprocess exception text is never a public API response.
+PUBLIC_ERRORS = frozenset({
+    'adb_output_too_large', 'speaker_route_unknown', 'speaker_route_not_confirmed',
+    'speaker_writer_stop_not_confirmed', 'invalid_speaker_session',
+    'speaker_session_mismatch', 'speaker_process_exited', 'speaker_sequence_mismatch',
+    'invalid_pcm16k_chunk', 'speaker_buffer_full', 'unsupported_speaker_action',
+    'speaker_input_lease_expired', 'tablet_tinyplay_exited', 'speaker_stop_unconfirmed',
+    'speaker_route_restore_failed', 'microphone_route_unknown', 'microphone_stop_unconfirmed',
+    'invalid_mic_session', 'microphone_busy', 'unsupported_microphone_route',
+    'mic_session_mismatch', 'unknown_mic_action', 'mic_frame_stale', 'invalid_stereo_pcm',
+    'microphone_consumer_lease_expired', 'microphone_capture_ended',
+    'microphone_cleanup_unconfirmed',
+})
+
+
+def public_error(exc):
+    if isinstance(exc, subprocess.TimeoutExpired):return 'adb_timeout'
+    if isinstance(exc, subprocess.CalledProcessError):return 'adb_command_failed'
+    message = str(exc)
+    if message in PUBLIC_ERRORS:return message
+    if message.startswith('speaker_route_busy:'):return 'speaker_route_busy'
+    if message.startswith('speaker_busy;'):return 'speaker_busy'
+    if isinstance(exc, ValueError):return 'invalid_audio_argument'
+    if isinstance(exc, TimeoutError):return 'audio_timeout'
+    if isinstance(exc, OSError):return 'audio_io_failed'
+    return 'audio_operation_failed'
+
+
+def log_error(scope, exc, credential=None):
+    # Detailed diagnostics stay in the host journal. Never print a subprocess
+    # command/output: it can contain arbitrary request/device-derived fields.
+    if isinstance(exc, subprocess.SubprocessError):
+        detail = 'returncode='+str(getattr(exc,'returncode',None))+' timeout='+str(getattr(exc,'timeout',None))
+    else:
+        detail = str(exc)
+    if credential:detail=detail.replace(credential,'[redacted]')
+    escaped = detail.encode('unicode_escape',errors='backslashreplace').decode('ascii')[:200]
+    print('[android-audio] '+scope+' code='+public_error(exc)+' type='+type(exc).__name__+' detail='+escaped,flush=True)
+
+
 def adb(*args, timeout=5, binary=False):
     result = subprocess.run([ADB, '-s', SERIAL, *args], capture_output=True, timeout=timeout, check=True)
     if len(result.stdout) > 8*1024*1024:
@@ -199,17 +240,20 @@ class PcmPlayback:
                 if deadline < now-.02: deadline=now
                 self.event.wait(max(0,deadline-now))
         except Exception as exc:
-            self.error = type(exc).__name__+': '+str(exc)[:160]
+            log_error('speaker_writer',exc)
+            self.error = public_error(exc)
             self.event.set()
         finally:
             try: self._remote_stop()
             except Exception as exc:
-                self.error = self.error or 'speaker_stop_unconfirmed: '+type(exc).__name__
+                log_error('speaker_stop',exc)
+                self.error = self.error or 'speaker_stop_unconfirmed'
             if self.process and self.process.poll() is None:
                 self.process.terminate()
             try: self._restore_route()
             except Exception as exc:
-                self.error = self.error or 'speaker_route_restore_failed: '+type(exc).__name__
+                log_error('speaker_route_restore',exc)
+                self.error = self.error or 'speaker_route_restore_failed'
 
 
 PCM = PcmPlayback()
@@ -343,12 +387,15 @@ class PcmCapture:
                             pass  # consumer drained it after the full check
                     self.buffer.put_nowait(frame)
         except Exception as exc:
-            if not self.event.is_set(): self.error = type(exc).__name__+': '+str(exc)[:160]
+            if not self.event.is_set():
+                log_error('microphone_reader',exc)
+                self.error = public_error(exc)
             self.event.set()
         finally:
             try: self._cleanup()
             except Exception as exc:
-                self.error = self.error or 'microphone_cleanup_unconfirmed: '+str(exc)[:120]
+                log_error('microphone_cleanup',exc)
+                self.error = self.error or 'microphone_cleanup_unconfirmed'
             if self.process and self.process.poll() is None: self.process.terminate()
 
 
@@ -434,8 +481,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             response = {'jsonrpc':'2.0','id':ident,'result':dispatch(method,args)}
         except Exception as exc:
-            # Named errors only: subprocess exceptions can contain arguments.
-            response = {'jsonrpc':'2.0','id':ident,'error':type(exc).__name__+': '+str(exc)[:200]}
+            log_error('rpc',exc,credential=self.server.auth_token)
+            response = {'jsonrpc':'2.0','id':ident,'error':public_error(exc)}
         self._send(200, response)
 
 

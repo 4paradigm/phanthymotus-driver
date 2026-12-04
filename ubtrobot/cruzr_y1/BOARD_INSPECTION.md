@@ -244,3 +244,12 @@ arm_gesture4项是筛选列表。运控原厂avatar目录统计155个顶层XML�
 146项离线回归、compileall、DDS服务检查通过；Jetson源码已同步（含前轮密码保护修复），没有生成/公开默认密码。备份`/home/nvidia/cruzr-y1-backups/20261204-stereo-industrial/`，无新依赖或前端修改，未构建新镜像。
 
 按组启停实机复测通过：前/后四路实际stream左右匹配、1280×720，8秒约27–28帧；stop前双目左目idle后，前双目右目2秒内计数29→37，继续正常采集。随后四路全部stop idle。工业动作仅核对工具下拉，不执行工作流。
+
+
+## Review：音频错误响应边界
+
+重复的逐动作confirm两条继续按用户此前要求处理：不恢复与Kuavo/Panther/天轶共有接口不一致的逐动作确认字段；已开启卡片的直接MCP调用可以执行动作，CanvasCard/Core策略不等于每次新人工确认。此前伪造confirm_motion字段已移除；worker地图confirm仅为内部修改意图，不能解释为用户同意。此轮不修改既定接口。
+
+接受音频异常泄漏反馈：HTTP RPC原先type(exc)+str(exc)返回详细文本，speaker.status和mic后台错误也有相同路径。现在统一固定错误码映射，已知sequence/lease/route代码保留，未知错误按类型映射audio_operation_failed/invalid_audio_argument/audio_io_failed/adb_command_failed/adb_timeout。后台cleanup错误只存固定标识，status不携带原始异常。详细诊断只写host journal，unicode_escape后上限200字符、脱敏HTTP令牌；subprocess不记录完整命令/输出，只记录returncode/timeout。新增真实回环HTTP回归覆盖CalledProcessError/TimeoutExpired/任意设备文本、控制字符及令牌不得泄漏响应，后台status固定错误。149项全量离线回归、compileall、DDS检查通过。
+
+未更新Jetson音频主机服务，避免重启影响正在使用的音频；升级该修复需同步deploy/android_worker.py并按安装说明重启host服务。无运动/音频实机测试，无新增依赖、镜像或前端变更。

@@ -121,3 +121,12 @@ class InteractionTests(unittest.TestCase):
             out=card.dispatch('info',{})
         self.assertEqual('error',out['state'])
         self.assertIn('not_running',out['error'])
+
+    def test_background_speaker_failure_status_contains_only_stable_error(self):
+        import time
+        playback=worker.PcmPlayback();playback.last=time.monotonic()
+        playback._write=Mock(side_effect=OSError('private device path /secret/device'))
+        playback._remote_stop=Mock();playback._restore_route=Mock()
+        with patch('builtins.print'):
+            playback._run()
+        self.assertEqual('audio_io_failed',playback.call('status',{})['error'])
