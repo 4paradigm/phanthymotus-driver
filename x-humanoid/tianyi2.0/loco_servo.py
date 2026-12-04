@@ -23,6 +23,9 @@ CANCEL_AFTER_MS = 1000
 FOLLOW_KEYS = ("wz_limit",)
 SPEED_PRESETS = {"slow": 0.15, "normal": 0.30, "fast": 0.50}
 FOOTPRINT_HALF_WIDTH_M = 0.30  # Conservative envelope for the measured 0.55 m full width.
+# Measured standstill yaw deadband: |wz| < 0.08 rad/s produces zero chassis rotation;
+# >= 0.15 rad/s turns reliably while min_magnitude_moving keeps walking yaw smooth.
+DEFAULT_MIN_WZ = 0.15
 TOGGLES = {"dry_run": True, "rotate_only": False, "require_standing": False}
 CONFIG_KEYS = (*TOGGLES, "speed_preset", "min_vx",
                "linear_acceleration", "angular_acceleration", *FOLLOW_KEYS)
@@ -196,10 +199,24 @@ def _step_limits(hz, linear_acceleration, angular_acceleration):
     return [linear_step, 1e-6, 1e-6, 1e-6, 1e-6, angular_step]
 
 
+def _validated_min_wz(value, max_wz):
+    message = f"loco_servo.min_wz must be finite and between 0 and max_wz ({max_wz:g})"
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(message)
+    try:
+        valid = math.isfinite(value) and 0 <= value <= max_wz
+    except OverflowError:
+        valid = False
+    if not valid:
+        raise ValueError(message)
+    return float(value)
+
+
 def build_descriptor(hz=10.0, max_vx=0.3, max_wz=1.0, min_vx=0.0,
                      linear_acceleration=0.3, angular_acceleration=2.0,
-                     response=None):
+                     response=None, min_wz=DEFAULT_MIN_WZ):
     min_vx = _validated_min_vx(min_vx, max_vx)
+    min_wz = _validated_min_wz(min_wz, max_wz)
     descriptor = {
         "control_interface": "motus.control/1", "mode": "twist", "dof": 6,
         "joint_names": ["vx", "vy", "vz", "wx", "wy", "wz"],
@@ -207,7 +224,8 @@ def build_descriptor(hz=10.0, max_vx=0.3, max_wz=1.0, min_vx=0.0,
         "units": {"linear": "m/s", "angular": "rad/s", "time": "s"},
         "limits": {"lower": [-max_vx, 0, 0, 0, 0, -max_wz],
                    "upper": [max_vx, 0, 0, 0, 0, max_wz],
-                   "min_magnitude": [min_vx, 0, 0, 0, 0, 0],
+                   "min_magnitude": [min_vx, 0, 0, 0, 0, min_wz],
+                   "min_magnitude_moving": [min_vx, 0, 0, 0, 0, 0],
                    "max_delta_per_step": _step_limits(hz, linear_acceleration, angular_acceleration),
                    "zero_immediate": True},
         "groups": [{"name": "base", "offset": 0, "count": 6,
@@ -247,7 +265,8 @@ class LocoServoPlugin:
         self._descriptor = build_descriptor(
             self._hz, self._vx_limit,
             self._positive(config, "max_wz", 1.0), config.get("min_vx", 0.0),
-            *self._accel, response=config.get("response"))
+            *self._accel, response=config.get("response"),
+            min_wz=config.get("min_wz", DEFAULT_MIN_WZ))
         self._min_vx = self._descriptor["limits"]["min_magnitude"][0]
         self._parsed_descriptor = parse_descriptor(self._descriptor)
         # Apply the configured yaw cap before the shared clamp; the descriptor
@@ -983,6 +1002,7 @@ class LocoServoPlugin:
             descriptor["limits"]["lower"][0] = -vx_limit
             descriptor["limits"]["upper"][0] = vx_limit
             descriptor["limits"]["min_magnitude"][0] = min_vx
+            descriptor["limits"]["min_magnitude_moving"][0] = min_vx
             descriptor["limits"]["max_delta_per_step"] = _step_limits(self._hz, *acceleration)
             parsed_descriptor = parse_descriptor(descriptor)
         except ValueError as exc:
