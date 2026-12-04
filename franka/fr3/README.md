@@ -153,8 +153,10 @@ pick candidates, then with `grab_to` to place into that opening. Use source
 and destination coordinates from the same observation. The driver estimates
 rim and contents heights from RGB-D and checks that the object can pass
 through the opening before releasing above it. Wait for each transfer result
-and observe again for the next pick. The default `table` mode and `grab_by`
-remain available for tabletop moves.
+and observe again for the next pick. In `grab_by` with `placement_mode: cabinet`,
+`delta_x` and `delta_y` are millimetres from the source along the image axes.
+That relative point must be inside one measured opening. Both actions default
+to `table` for ordinary tabletop transfers.
 
 ## Joint control
 
@@ -186,7 +188,7 @@ feedback before submitting motion. Offline or unsafe states still reject motion.
 | `stopmotion` | Requests a confirmed stop and may release a held object. |
 
 The width limit is the smaller of 80 mm and the measured maximum opening.
-Speed must be supplied for each opening/grasp action (range 0.1–100 mm/s). Grasp requires force (30–70 N). The `info` action reports the current and maximum opening.
+Speed must be supplied for each opening/grasp action (range 0.1–100 mm/s). Grasp requires force (10–70 N). The `info` action reports the current and maximum opening.
 
 ## Action feedback
 

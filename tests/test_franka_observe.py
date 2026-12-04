@@ -79,7 +79,6 @@ class ObserveTests(unittest.TestCase):
             for mode in ('cabinet', 'container'):
                 result = p.dispatch('observe', dict(confirm_motion=True, placement_mode=mode))['result']
                 self.assertEqual(result['container_status'], 'confirmed')
-                self.assertEqual(summarize.call_args.args[-1], 'any')
 
     def test_arm_switch_selects_profile_and_invalidates_the_previous_photograph(self):
         p=self.dual_plugin();p.observation={'old':'right'}
@@ -159,26 +158,25 @@ class ObservationDepthSupportTests(unittest.TestCase):
         def locate(_, position, *args, **kwargs):
             return dict(base_xyz_mm=[30, 30, 20] if position[0] > 0 else [-20, 0, 20])
 
-        def measure(_, scene, handeye, position, **kwargs):
-            if position != [.6, -.3]:
-                raise ValueError('No open container')
-            return geometry
+        second = dict(geometry, bbox=[70, 10, 20, 20])
+        openings = {(.6, -.3): geometry}
 
-        with mock.patch.object(summary, 'decode_depth'), mock.patch.object(summary, 'locate', side_effect=locate), \
+        def measure(_, scene, handeye, position, **kwargs):
+            if tuple(position) not in openings:
+                raise ValueError('No open container')
+            return openings[tuple(position)]
+
+        with mock.patch.object(summary, 'decode_depth', return_value=np.zeros((100, 100))), \
+             mock.patch.object(summary, 'locate', side_effect=locate), \
              mock.patch.object(summary, 'estimate', return_value=scene), \
              mock.patch.object(summary, 'measure', side_effect=measure) as measured, \
              mock.patch.object(summary, '_inside_opening_depth', return_value=True):
-            result = summary.summarize(obs, items, {}, 'right')
-        self.assertEqual(measured.call_count, 2)
-        self.assertEqual(result['container'], dict(items[0], opening_bbox_px=geometry['bbox']))
-        self.assertEqual(result['pick_candidates'], [items[2]])
-
-        second = dict(geometry, bbox=[70, 10, 20, 20])
-        with mock.patch.object(summary, 'decode_depth'), mock.patch.object(summary, 'locate', side_effect=locate), \
-             mock.patch.object(summary, 'estimate', return_value=scene), \
-             mock.patch.object(summary, 'measure', side_effect=[geometry, second]), \
-             mock.patch.object(summary, '_inside_opening_depth', return_value=True):
-            result = summary.summarize(obs, items, {}, 'right')
+            result = summary.summarize(obs, items, {})
+            self.assertEqual(measured.call_count, 3)
+            self.assertEqual(result['container'], dict(items[0], opening_bbox_px=geometry['bbox']))
+            self.assertEqual(result['pick_candidates'], [items[2]])
+            openings[(.55, -.2)] = second
+            result = summary.summarize(obs, items, {})
         self.assertEqual(result['container_status'], 'ambiguous')
         self.assertIsNone(result['container'])
         self.assertEqual(result['pick_candidates'], [])

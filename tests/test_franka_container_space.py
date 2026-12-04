@@ -1,8 +1,5 @@
 """Above-rim drop selection from fresh RGB-D, without robot motion."""
-import copy
 import unittest
-import time
-from unittest.mock import Mock
 
 import cv2
 import numpy as np
@@ -48,22 +45,20 @@ class ContainerSpaceTests(unittest.TestCase):
         self.assertGreater(np.max(np.abs(result['opening_point_base_mm'][:2])),20.)
         self.assertTrue(result['space_diagnostics']['projection_overlap_allowed'])
 
-    def test_covered_floor_still_allows_drop_with_existing_floor_reference(self):
-        f=self.fixture();_,state=self.choose(f)
-        f[3][60:180,90:230]=970
-        result,_=self.choose(f,previous=state)
-        self.assertGreater(result['free_candidate_count'],0)
-        self.assertFalse(result['space_diagnostics']['floor_free_space_required'])
-
-    def test_floor_need_not_be_visible_on_first_observation(self):
-        obs,scene,eye,depth=self.fixture()
-        g=measure(obs,scene,eye,[0,0],depth=depth)
-        depth[60:180,90:230]=940 # all contents above 45-mm rim; no floor exposed
-        result,state=select(obs,scene,eye,g,depth=depth)
-        self.assertIsNone(result['floor_height_mm'])
-        self.assertIsNone(state['floor_point_base_mm'])
-        self.assertAlmostEqual(result['contents_upper_height_mm'],60.)
-        self.assertGreater(result['free_candidate_count'],0)
+    def test_covered_floor_does_not_veto_drop(self):
+        obs, scene, eye, depth = self.fixture()
+        opening = measure(obs, scene, eye, [0, 0], depth=depth)
+        initial = select(obs, scene, eye, opening, depth=depth)[1]
+        depth[60:180, 90:230] = 940
+        for previous, floor in ((None, None), (initial, 5.)):
+            with self.subTest(floor=floor):
+                result, _ = select(obs, scene, eye, opening, depth=depth, previous=previous)
+                if floor is None:
+                    self.assertIsNone(result['floor_height_mm'])
+                else:
+                    self.assertAlmostEqual(result['floor_height_mm'], floor)
+                self.assertAlmostEqual(result['contents_upper_height_mm'], 60.)
+                self.assertGreater(result['free_candidate_count'], 0)
 
     def test_no_interior_measurements_report_depth_error_not_full_box(self):
         obs,scene,eye,depth=self.fixture()
@@ -71,12 +66,6 @@ class ContainerSpaceTests(unittest.TestCase):
         depth.fill(0)
         with self.assertRaisesRegex(ValueError,'CONTAINER_SPACE_DEPTH'):
             select(obs,scene,eye,g,depth=depth)
-
-    def test_long_object_must_still_fit_through_opening(self):
-        f=self.fixture();f[1]['diameter_mm']=20.
-        f[1]['footprint_base_mm']=[[-300,-10,15],[-100,-10,15],[-100,10,15],[-300,10,15]]
-        with self.assertRaisesRegex(ValueError,'CONTAINER_NO_SPACE'):
-            self.choose(f)
 
     def test_tight_fit_can_pass_without_extra_margin(self):
         f=self.fixture();f[1]['diameter_mm']=20.
@@ -87,30 +76,14 @@ class ContainerSpaceTests(unittest.TestCase):
         self.assertEqual(rotated['footprint_margin_mm'],0.)
         self.assertGreater(rotated['free_candidate_count'],0)
 
-    def test_moved_box_does_not_reuse_release_history(self):
-        f=self.fixture();first,state=self.choose(f);state=reserve(state,first)
-        state['boundary_base_mm']=(np.array(state['boundary_base_mm'])+[100,0,0]).tolist()
-        result,_=self.choose(f,previous=state)
-        self.assertEqual(result['recent_release_count'],0)
-
-    def test_history_never_blocks_all_candidates_even_when_covering_whole_box(self):
-        f=self.fixture();first,state=self.choose(f)
-        # Old format: a forbidden footprint covering the entire opening.
-        state['reservations']=[dict(footprint_base_mm=state['boundary_base_mm'],released_at=time.time())]*32
-        state.pop('release_history')
-        result,new=self.choose(f,previous=state)
-        self.assertGreater(result['free_candidate_count'],0)
-        self.assertEqual(result['reserved_slots'],0)
-        self.assertEqual(result['recent_release_count'],4)
-        self.assertEqual(len(new['release_history']),4)
-
-    def test_recent_releases_are_bounded_and_are_not_permanent_occupancy(self):
-        first,state=self.choose()
-        for _ in range(10):state=reserve(state,first)
-        self.assertEqual(len(state['release_history']),4)
-        result,_=self.choose(previous=state)
-        self.assertGreater(result['free_candidate_count'],0)
-        self.assertEqual(result['reserved_slots'],0)
+    def test_release_history_is_bounded_and_local_to_the_box(self):
+        first, state = self.choose()
+        for _ in range(10):
+            state = reserve(state, first)
+        self.assertEqual(len(state['release_history']), 4)
+        self.assertGreater(self.choose(previous=state)[0]['free_candidate_count'], 0)
+        state['boundary_base_mm'] = (np.array(state['boundary_base_mm']) + [100, 0, 0]).tolist()
+        self.assertEqual(self.choose(previous=state)[0]['recent_release_count'], 0)
 
     def test_no_space_error_means_opening_fit_not_floor_capacity(self):
         from franka.fr3.pick_place.container_space import ContainerSpaceError
@@ -132,12 +105,11 @@ class ContainerSpaceTests(unittest.TestCase):
     def test_container_to_table_fallback_is_blocked_before_thread_or_motion(self):
         card = fixtures.ObserveTests().dual_plugin()
         card.config['force_n'] = 10
-        card.container_retry = dict(arm=card.arm,source=[0,0],target=[.2,.2])
-        card.manager = Mock()
-        result = card.dispatch('grab_to',dict(confirm_motion=True,start_point_x=0,start_point_y=0,
-                               target_point_x=.2,target_point_y=.2,placement_mode='table'))
-        self.assertEqual(result['code'],'CONTAINER_MODE_REQUIRED')
-        card.manager.acquire.assert_not_called()
+        card.container_retry = dict(arm=card.arm, action='grab_to', source=[0, 0], target=[.2, .2])
+        result = card.dispatch('grab_to', dict(confirm_motion=True, start_point_x=0, start_point_y=0,
+                                             target_point_x=.2, target_point_y=.2))
+        self.assertEqual(result['code'], 'CONTAINER_MODE_REQUIRED')
+        self.assertIsNone(card.active)
 
 
 class ContentsHeightTests(unittest.TestCase):

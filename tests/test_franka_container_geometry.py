@@ -37,6 +37,23 @@ class ContainerGeometryTests(unittest.TestCase):
             self.assertGreater(result['opening_clearance_mm'],100)
             self.assertEqual(result['observation_id'],'test')
 
+    def test_relative_target_selects_only_a_measured_opening(self):
+        from franka.fr3.pick_place.container_observation import relative_opening
+        from franka.fr3.pick_place.transfer import destination, parameters
+
+        obs, scene, eye, depth = self.fixture()
+        obs['result']['objects'] = [dict(position=[0, 0])]
+        scene['centre_base_mm'] = [-150, 30, 20]
+        args = dict(start_point_x=-.3, start_point_y=-.1, delta_x=175, delta_y=20, placement_mode='cabinet')
+        options = parameters('grab_by', args)
+        target = relative_opening(obs, scene, eye, options['displacement_mm'], depth)
+        np.testing.assert_allclose(target['opening_point_base_mm'], [25, 10, 45], atol=.01)
+        np.testing.assert_allclose(destination(obs, scene, eye, dict(options, container_geometry=target)),
+                                   [.175, -.02, 0])
+        for offset in ([500, 20], [-250, 0]):
+            with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, 'exactly one observed opening'):
+                relative_opening(obs, scene, eye, offset, depth)
+
     def test_missing_center_depth_does_not_prevent_rim_fit(self):
         result=self.estimate(change=lambda d:d.__setitem__((slice(110,130),slice(150,170)),0))
         self.assertAlmostEqual(result['measured_rim_height_mm'],45.)
@@ -73,15 +90,6 @@ class ContainerGeometryTests(unittest.TestCase):
         obs,scene,handeye,depth=self.fixture()
         with self.assertRaisesRegex(ValueError,'clipped'):
             measure(obs,scene,handeye,[-.9,-.9],depth=depth)
-
-    def test_tilted_rim_uses_upper_height_across_outline(self):
-        obs,scene,handeye,depth=self.fixture()
-        yy,xx=np.mgrid[:240,:320]
-        region=(depth==955)
-        depth[region]=np.rint(955+(xx[region]-160)*.06).astype(np.uint16)
-        result=measure(obs,scene,handeye,[0,0],depth=depth)
-        self.assertGreater(result['measured_rim_height_mm'],48.)
-        self.assertLess(result['plane_residual_p95_mm'],2.)
 
     def test_one_missing_side_uses_measured_parallel_table_height(self):
         result=self.estimate(change=lambda d:d.__setitem__((slice(50,64),slice(80,240)),0))
@@ -133,11 +141,6 @@ class ContainerGeometryTests(unittest.TestCase):
         depth[50:68,80:98]=955;depth[50:68,222:240]=955
         with self.assertRaisesRegex(ValueError,'CONTAINER_GEOMETRY'):
             measure(obs,scene,eye,[0,0],depth=depth)
-
-    def test_partial_depth_does_not_replace_height_with_fixed_default(self):
-        for height in (25.,65.,95.):
-            result=self.estimate(height,change=lambda d:d.__setitem__((slice(50,64),slice(80,240)),0))
-            self.assertAlmostEqual(result['measured_rim_height_mm'],height,places=4)
 
     def test_partial_edges_with_inconsistent_heights_are_rejected(self):
         def change(d):

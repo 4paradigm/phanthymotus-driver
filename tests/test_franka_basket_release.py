@@ -73,9 +73,10 @@ class BasketReleaseTests(unittest.TestCase):
         np.testing.assert_allclose(ee[:3,2],-n,atol=1e-8)
         self.assertAlmostEqual(ee[:3,3]@n*1000,g['placement']['release_ee_height_mm'])
 
-    def test_basket_mode_rejects_relative_move_and_invalid_config(self):
-        with self.assertRaises(ValueError):
-            transfer.destination(self.obs,self.scene,self.handeye,{**self.options,'displacement_mm':[1,0]})
+    def test_basket_mode_rejects_invalid_height_and_missing_geometry(self):
+        with self.assertRaisesRegex(ValueError, 'no measured opening'):
+            transfer.destination(self.obs, self.scene, self.handeye,
+                                 dict(placement_mode='container', displacement_mm=[50, 0]))
         for value in (float('nan'),float('inf'),True,-1,400):
             with self.subTest(value=value),self.assertRaises(ValueError):
                 transfer.placement_settings({'container_geometry':{'measured_rim_height_mm':value, 'rim_height_allowance_mm':5.}})
@@ -100,11 +101,12 @@ class BasketReleaseTests(unittest.TestCase):
         self.assertEqual(schema['properties']['placement_mode']['default'],'table')
         self.assertNotIn('placement_mode',schema['required'])
         self.assertIn('placement_mode',schema['x-action-params']['grab_to']['params'])
-        self.assertNotIn('placement_mode',schema['x-action-params']['grab_by']['params'])
+        self.assertIn('placement_mode',schema['x-action-params']['grab_by']['params'])
         args=dict(start_point_x=0,start_point_y=0,target_point_x=.2,target_point_y=0,delta_x=10,delta_y=0)
         self.assertEqual(transfer.parameters('grab_to',args)['placement_mode'],'table')
         self.assertEqual(transfer.parameters('grab_to',{**args,'placement_mode':'container'})['placement_mode'],'container')
-        self.assertNotIn('placement_mode',transfer.parameters('grab_by',{**args,'placement_mode':'container'}))
+        self.assertEqual(transfer.parameters('grab_by', args)['placement_mode'], 'table')
+        self.assertEqual(transfer.parameters('grab_by', {**args, 'placement_mode':'cabinet'})['placement_mode'], 'container')
         with self.assertRaises(ValueError): transfer.parameters('grab_to',{**args,'placement_mode':'bad'})
         with self.assertRaises(ValueError): transfer.placement_settings({})
 

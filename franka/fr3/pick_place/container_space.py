@@ -6,7 +6,6 @@ release history never act as hard packing constraints.
 """
 import copy
 import math
-import time
 import numpy as np
 from .geometry import transform
 
@@ -127,13 +126,12 @@ def select(observation, scene, handeye, geometry, *, depth, rotation_deg=0., pre
     clearances = np.array([cv2.pointPolygonTest(contour,tuple(p),True) for p in candidates])
     fits = clearances>=float(scene['diameter_mm'])/2
     candidates,rows,columns,clearances = candidates[fits],rows[fits],columns[fits],clearances[fits]
-    # Legacy reservations migrate to soft history; none becomes a forbidden zone.
-    history = old.get('release_history',old.get('reservations',[]))[-4:]
+    history = old.get('release_history', [])[-4:]
     diagnostics = dict(interior_depth_coverage=float(reliable[interior>0].mean()),
         directly_measured_fraction=float(known.sum()/interior.sum()),interior_cells=int(interior.sum()),
         free_cells=int(free.sum()) if free is not None else None,
         occupied_cells=int(occupied.sum()) if occupied is not None else None,
-        reserved_slots_before=len(old.get('reservations',[])),reserved_slots=0,reclaimed_slots=0,
+        reserved_slots_before=0,reserved_slots=0,reclaimed_slots=0,
         recent_release_count=len(history),reservation_checks=[],floor_height_mm=floor,
         observed_height_range_mm=[float(values.min()),float(values.max())],
         object_footprint_size_mm=np.ptp(footprint,axis=0).tolist(),opening_size_mm=np.ptp(polygon,axis=0).tolist(),
@@ -149,12 +147,8 @@ def select(observation, scene, handeye, geometry, *, depth, rotation_deg=0., pre
     local_top = maximum_filter(ranking_heights,footprint=body,mode='constant',cval=upper)[rows,columns]
     history_cost = np.zeros(len(candidates))
     sigma = max(10.,min(25.,float(np.max(np.linalg.norm(footprint,axis=1)))*.65))
-    for age,record in enumerate(reversed(history)):
-        if isinstance(record,dict) and 'point_base_mm' in record:
-            recent = np.asarray(record['point_base_mm'])
-        else:
-            raw = record['footprint_base_mm'] if isinstance(record,dict) else record
-            recent = _polygon(raw,'release footprint').mean(axis=0)
+    for age, point in enumerate(reversed(history)):
+        recent = np.asarray(point)
         xy = (recent-table)@axes
         squared = np.sum((candidates-xy)**2,axis=1)
         history_cost += 20.*(.6**age)*np.exp(-squared/(2*sigma**2))
@@ -178,7 +172,6 @@ def select(observation, scene, handeye, geometry, *, depth, rotation_deg=0., pre
         selected_footprint_base_mm=(point+footprint@axes.T).tolist())
     state = dict(boundary_base_mm=boundary.tolist(),normal=normal.tolist(),rim_height_mm=rim,floor_height_mm=floor,
         floor_point_base_mm=(table+normal*floor).tolist() if floor is not None else None,
-        observation_id=metadata.get('observation_id',observation.get('result',{}).get('observation_id')),
         release_history=history)
     return result,state
 
@@ -186,8 +179,7 @@ def select(observation, scene, handeye, geometry, *, depth, rotation_deg=0., pre
 def reserve(state, geometry):
     """Record a confirmed release as a soft preference, never a packing ban."""
     value = copy.deepcopy(state)
-    history = value.setdefault('release_history',[])
-    history.append(dict(point_base_mm=geometry['opening_point_base_mm'],
-        footprint_base_mm=geometry['selected_footprint_base_mm'],released_at=time.time(),observation_id=state.get('observation_id')))
+    history = value['release_history']
+    history.append(geometry['opening_point_base_mm'])
     value['release_history'] = history[-4:]
     return value

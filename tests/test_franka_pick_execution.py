@@ -318,6 +318,21 @@ class PickExecutionTests(unittest.TestCase):
         self.assertEqual(result['stage'],'planning')
         factory.assert_not_called()
 
+    def test_relative_cabinet_target_is_checked_before_transfer_planning(self):
+        done = Event()
+        self.arm.snapshot.side_effect = self.state
+        self.card.callback = Mock(side_effect=lambda *args: done.set())
+        with patch('franka.fr3.pick_place.scene.estimate'), \
+             patch('franka.fr3.pick_place.container_observation.relative_opening',
+                   side_effect=ValueError('CONTAINER_TARGET_NOT_OBSERVED: no matching opening')) as opening:
+            args = dict(confirm_motion=True, start_point_x=.1, start_point_y=.2, delta_x=50, delta_y=-5)
+            self.assertEqual(self.card.dispatch('grab_by', dict(args, placement_mode='cabinet'))['state'], 'running')
+            self.assertTrue(done.wait(3))
+        self.assertEqual(opening.call_args.args[3], [50, -5])
+        self.assertEqual(self.card.last_result['result']['code'], 'CONTAINER_TARGET_NOT_OBSERVED')
+        self.obstacle_build.assert_not_called()
+        self.assertEqual(self.card.dispatch('grab_by', args)['code'], 'CONTAINER_MODE_REQUIRED')
+
     def test_unaccepted_calibration_never_acquires_hardware(self):
         self.card.planning_profile['handeye']['accepted'] = False
         for action in ('grab_to', 'grab_by'):

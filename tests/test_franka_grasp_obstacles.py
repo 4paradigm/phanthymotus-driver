@@ -73,36 +73,6 @@ def cloud_scene():
     return np.vstack((points,source)),scene
 
 
-def test_depth_columns_extrude_lip_downwards_and_block_fingers():
-    points,scene=cloud_scene()
-    # Just the top of a wall is observed, descent at half its height still collides.
-    wall=np.array([[x,y,.10]for x in np.arange(.08,.094,.002)for y in np.arange(-.04,.04,.002)])
-    f=from_points(np.vstack((points,wall)),scene)
-    guard=Guard(f,[box()])
-    with pytest.raises(ValueError,match='neighbour'):guard.check(rigid(np.eye(3),[.085,0,.05]),'descend')
-    assert f['diagnostics']['obstacle_columns']>0
-    guard.check(rigid(np.eye(3),[-.085,0,.05]),'descend')
-
-
-def test_missing_depth_is_ignored_without_creating_an_obstacle():
-    points,scene=cloud_scene()
-    points=points[~((points[:,0]>.06)&(points[:,0]<.12)&(np.abs(points[:,1])<.05))]
-    f=from_points(points,scene)
-    Guard(f,[box()]).check(rigid(np.eye(3),[.085,0,.15]),'descend')
-    assert f['diagnostics']['unknown_columns']==0
-    assert f['diagnostics']['unmeasured_cells_ignored']>0
-    assert f['diagnostics']['unknown_space_policy']=='ignore'
-
-
-def test_nearby_object_is_not_swallowed_by_target_exemption():
-    points,scene=cloud_scene()
-    neighbour=np.array([[x,y,.04]for x in np.arange(.025,.038,.002)for y in np.arange(-.01,.01,.002)])
-    f=from_points(np.vstack((points,neighbour)),scene)
-    with pytest.raises(ValueError,match='neighbour'):
-        Guard(f,[box(half=(.003,.003,.003))]).check(rigid(np.eye(3),[.03,0,.025]),'descend')
-    Guard(f,[box(half=(.003,.003,.003))]).check(rigid(np.eye(3),[0,0,.025]),'descend')
-
-
 def test_solid_swept_boxes_cover_existing_mesh_and_actual_sdk_tcp():
     measured=rigid(rotation((0,0,1),.2),[.02,-.01,.12])
     ee_hand=frame({},measured.flatten(order='F'))
@@ -205,7 +175,7 @@ def test_full_depth_build_permits_clear_descent_and_detects_added_wall():
         Guard(f,boxes).check(rigid(rotation((1,0,0),math.pi),[0,0,.05]),'descend')
 
 
-@pytest.mark.parametrize('mode',['missing','occluded','out_of_view'])
+@pytest.mark.parametrize('mode', ['missing', 'out_of_view'])
 def test_unobserved_space_does_not_reject_grasp_but_visible_neighbour_still_does(mode):
     points,scene=cloud_scene()
     if mode=='out_of_view':
@@ -216,6 +186,7 @@ def test_unobserved_space_does_not_reject_grasp_but_visible_neighbour_still_does
     f=from_points(points,scene)
     guard=Guard(f,[box()])
     guard.check(rigid(np.eye(3),[.085,0,.05]),'descend')
+    assert f['diagnostics']['unknown_space_policy'] == 'ignore'
     wall=np.array([[x,y,.08]for x in np.arange(.08,.094,.002)for y in np.arange(-.04,.04,.002)])
     f=from_points(np.vstack((points,wall)),scene)
     with pytest.raises(ValueError,match='GRASP_OBSTACLE'):

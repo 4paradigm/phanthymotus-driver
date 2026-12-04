@@ -24,15 +24,66 @@ def _inside_opening_depth(observation, geometry, depth, handeye):
     return (rim-point) @ np.asarray(geometry['rim_plane_normal_base']) >= .012
 
 
-def summarize(observation, objects, handeye, side):
-    meta = observation['metadata']
-    width, height = meta['width'], meta['height']
-    depth = decode_depth(observation['depth_zlib'], width, height)
+def unique_detections(objects):
     unique = []
     for item in sorted(objects, key=lambda x: x.get('bbox_area_px2', 0), reverse=True):
         if any(np.linalg.norm(np.subtract(item['position'], other['position'])) < .025 for other in unique):
             continue
         unique.append(item)
+
+    return unique
+
+
+def measured_openings(observation, scene, handeye, objects, depth):
+    height, width = depth.shape
+    containers = []
+    for item in objects:
+        if item.get('bbox_area_px2', 0) > .65 * width * height:
+            continue
+        try:
+            geometry = measure(observation, scene, handeye, item['position'], depth=depth)
+        except ValueError:
+            continue
+        if _inside_opening_depth(observation, geometry, depth, handeye):
+            if not any(old['bbox'] == geometry['bbox'] for _, old in containers):
+                containers.append((item, geometry))
+    return containers
+
+
+def relative_opening(observation, scene, handeye, displacement_mm, depth):
+    """Find the measured opening intersecting the source-relative destination."""
+    import cv2
+    from .transfer import image_table_axes
+
+    meta = observation['metadata']
+    ee = np.asarray(meta['O_T_EE']).reshape(4, 4, order='F')
+    camera = ee @ transform(handeye['EE_T_camera'], 'EE_T_camera')
+    normal = np.asarray(scene['table_normal_base'], dtype=float)
+    axes = image_table_axes(camera, normal)
+    desired = np.asarray(scene['centre_base_mm'], dtype=float) + axes @ displacement_mm
+    if not np.isfinite(desired).all():
+        raise ValueError('CONTAINER_TARGET_NOT_OBSERVED: relative target must be finite')
+    objects = unique_detections(observation['result'].get('objects', ()))
+    matches = []
+    for _, geometry in measured_openings(observation, scene, handeye, objects, depth):
+        opening = (np.asarray(geometry['opening_boundary_base_mm']) @ axes).astype(np.float32)
+        if cv2.pointPolygonTest(opening, tuple(desired @ axes), False) >= 0:
+            matches.append(geometry)
+    if len(matches) != 1:
+        raise ValueError('CONTAINER_TARGET_NOT_OBSERVED: relative target must lie in exactly one observed opening')
+    geometry = matches[0]
+    # Keep the requested lateral point as the drop preference on the rim plane.
+    rim_point = np.asarray(geometry['rim_plane_point_base_mm'])
+    rim_normal = np.asarray(geometry['rim_plane_normal_base'])
+    goal = desired + normal * ((rim_point - desired) @ rim_normal / (normal @ rim_normal))
+    return dict(geometry, opening_point_base_mm=goal.tolist())
+
+
+def summarize(observation, objects, handeye):
+    meta = observation['metadata']
+    width, height = meta['width'], meta['height']
+    depth = decode_depth(observation['depth_zlib'], width, height)
+    unique = unique_detections(objects)
 
     foreground, scene = [], None
     for item in unique:
@@ -52,19 +103,7 @@ def summarize(observation, objects, handeye, side):
     if scene is None:
         return dict(container_status='table_unconfirmed', container=None, pick_candidates=[])
 
-    containers = []
-    for item in unique:
-        x, _ = item['position']
-        if ((side == 'right' and x <= 0) or (side == 'left' and x >= 0)
-                or item.get('bbox_area_px2', 0) > .65 * width * height):
-            continue
-        try:
-            geometry = measure(observation, scene, handeye, item['position'], depth=depth)
-        except ValueError:
-            continue
-        if _inside_opening_depth(observation, geometry, depth, handeye):
-            if not any(old['bbox'] == geometry['bbox'] for _, old in containers):
-                containers.append((item, geometry))
+    containers = measured_openings(observation, scene, handeye, unique, depth)
     if not containers:
         return dict(container_status='opening_unconfirmed', container=None, pick_candidates=[])
 

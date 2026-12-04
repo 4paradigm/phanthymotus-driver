@@ -45,12 +45,14 @@ def normalized_placement_mode(args):
 def parameters(action, args):
     start = [number(args,k,1) for k in ('start_point_x','start_point_y')]
     angle = number(args,'rotation_deg',180,0)
+    mode = normalized_placement_mode(args)
     if action == 'grab_by':
         delta = [number(args,k) for k in ('delta_x','delta_y')]
         if not any(delta) and not angle:
             raise ValueError('At least one of delta_x, delta_y and rotation_deg must be nonzero')
-        return dict(position=start,rotation_deg=angle,displacement_mm=delta)
-    mode = normalized_placement_mode(args)
+        if mode == 'container' and not any(delta):
+            raise ValueError('cabinet placement requires a nonzero translation')
+        return dict(position=start,rotation_deg=angle,placement_mode=mode,displacement_mm=delta)
     return dict(position=start,rotation_deg=angle,placement_mode=mode,
                 target_position=[number(args,k,1) for k in ('target_point_x','target_point_y')])
 
@@ -71,12 +73,7 @@ def destination(observation, scene, handeye, options, *, depth=None):
     source = np.asarray(scene['centre_base_mm'])/1000
     actual = np.asarray(observation['metadata']['O_T_EE']).reshape(4,4,order='F')
     camera = actual @ transform(handeye['EE_T_camera'],'EE_T_camera')
-    basket = basket_mode(options)
-    if basket and 'displacement_mm' in options:
-        raise ValueError('Basket release requires grab_to and a current-image opening point')
-    if 'displacement_mm' in options:
-        delta = image_table_axes(camera, normal) @ np.asarray(options['displacement_mm']) / 1000
-    elif basket:
+    if basket_mode(options):
         placement_settings(options)
         target = np.asarray(options['container_geometry']['opening_point_base_mm'], dtype=float)/1000
         if target.shape != (3,) or not np.isfinite(target).all():
@@ -84,6 +81,8 @@ def destination(observation, scene, handeye, options, *, depth=None):
         # Keep the measured opening's lateral location, independently of Z.
         delta = target-source
         delta -= normal*(delta@normal)
+    elif 'displacement_mm' in options:
+        delta = image_table_axes(camera, normal) @ np.asarray(options['displacement_mm']) / 1000
     else:
         surface = locate(observation, options['target_position'], handeye, depth=depth)
         ray = np.asarray(surface['base_xyz_mm'])/1000-camera[:3,3]
