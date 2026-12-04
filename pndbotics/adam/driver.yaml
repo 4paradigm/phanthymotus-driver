@@ -6,7 +6,7 @@ hardware_model: "adam"
 image_name: pndbotics-adam
 port: 15722
 mcp_url: "http://localhost:15722/mcp"
-description: "PNDbotics Adam — RL gRPC运动控制 + FSM/动作/安全执行 + 状态感知 + 实体急停 + ZED拍照 + 手臂/手部/腰部/头部控制 + 3D模型 + DJI Mic Mini 2麦克风（16 kHz单声道PCM，可连接ASR）"
+description: "PNDbotics Adam — RL gRPC运动控制 + FSM/动作/安全执行 + 状态感知 + 实体急停 + ZED拍照 + 手臂/手部/腰部/头部控制 + 3D模型 + DJI Mic Mini 2麦克风"
 build_context_extras:
   - ../../common
 # Cards this bundle exposes, for resource-center's driver marketplace listing.

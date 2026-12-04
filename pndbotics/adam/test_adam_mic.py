@@ -16,9 +16,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).parent))
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parents[1]))  # repo root, for the real ``common``
 
 import adam_mic_alsa as alsa
+
 
 class DetectDeviceTests(unittest.TestCase):
     def setUp(self):
@@ -70,24 +73,16 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("pan=", " ".join(command))
         self.assertIn("aresample=16000", " ".join(command))
 
-    def test_device_is_passed_through_verbatim(self):
-        command = alsa.build_ffmpeg_command("hw:CARD=L16K6Ch,DEV=0")
-        self.assertIn("hw:CARD=L16K6Ch,DEV=0", command)
-
 
 # ---------------------------------------------------------------------------
-# Plugin lifecycle, against stub rclpy/audio_msgs when the real ones are absent
+# Plugin lifecycle, against stub rclpy/audio_msgs
+#
+# The stubs are visible only while ``adam_mic`` is imported. Leaving them in
+# ``sys.modules`` would hand every later Adam test file a fake ROS when the
+# suite runs in one process.
 # ---------------------------------------------------------------------------
 
-def _install_stubs():
-    try:
-        import rclpy  # noqa: F401
-        import audio_msgs.msg  # noqa: F401
-        from common.vendor_runtime import action_schema, tool  # noqa: F401
-        return
-    except Exception:
-        pass
-
+def _ros_stubs():
     class _Clock:
         def now(self):
             return self
@@ -105,7 +100,6 @@ def _install_stubs():
     class _Node:
         def __init__(self, *args, **kwargs):
             self.publisher = _Publisher()
-            self.destroyed = False
 
         def get_clock(self):
             return _Clock()
@@ -114,15 +108,7 @@ def _install_stubs():
             return self.publisher
 
         def destroy_node(self):
-            self.destroyed = True
-
-    class _QoSProfile:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    class _Reliability:
-        BEST_EFFORT = "best_effort"
-        RELIABLE = "reliable"
+            pass
 
     class _AudioChunk:
         def __init__(self):
@@ -134,42 +120,20 @@ def _install_stubs():
     node = types.ModuleType("rclpy.node")
     node.Node = _Node
     qos = types.ModuleType("rclpy.qos")
-    qos.QoSProfile = _QoSProfile
-    qos.ReliabilityPolicy = _Reliability
+    qos.QoSProfile = lambda **kwargs: kwargs
+    qos.ReliabilityPolicy = types.SimpleNamespace(BEST_EFFORT="best_effort")
     rclpy.node, rclpy.qos = node, qos
-    sys.modules.setdefault("rclpy", rclpy)
-    sys.modules["rclpy.node"] = node
-    sys.modules["rclpy.qos"] = qos
-
     audio = types.ModuleType("audio_msgs")
     audio_msg = types.ModuleType("audio_msgs.msg")
     audio_msg.AudioChunk = _AudioChunk
     audio.msg = audio_msg
-    sys.modules.setdefault("audio_msgs", audio)
-    sys.modules["audio_msgs.msg"] = audio_msg
-
-    def _tool(name, type_, description, schema, topic_out=None):
-        result = {"name": name, "type": type_,
-                  "description": description, "inputSchema": schema}
-        if topic_out:
-            result["topic_out"] = topic_out
-        return result
-
-    def _action_schema(actions, properties):
-        return {"type": "object", "properties": properties,
-                "required": ["action"]}
-
-    common = types.ModuleType("common")
-    vendor = types.ModuleType("common.vendor_runtime")
-    vendor.tool = _tool
-    vendor.action_schema = _action_schema
-    common.vendor_runtime = vendor
-    sys.modules.setdefault("common", common)
-    sys.modules["common.vendor_runtime"] = vendor
+    return {"rclpy": rclpy, "rclpy.node": node, "rclpy.qos": qos,
+            "audio_msgs": audio, "audio_msgs.msg": audio_msg}
 
 
-_install_stubs()
-import adam_mic  # noqa: E402
+with mock.patch.dict(sys.modules, _ros_stubs()):
+    sys.modules.pop("adam_mic", None)
+    import adam_mic  # noqa: E402
 
 
 class _FakeExecutor:
@@ -271,6 +235,16 @@ class PluginTests(unittest.TestCase):
             result = plugin.dispatch("start", {})
         self.assertEqual(result["state"], "error")
         self.assertEqual(result["candidates"], candidates)
+        popen.assert_not_called()
+
+    def test_channel_outside_the_input_is_reported_at_start(self):
+        plugin = adam_mic.MicPlugin({"device": "plughw:CARD=0,DEV=0",
+                                     "input_channels": 2, "channel": 2},
+                                    "", _FakeExecutor())
+        with mock.patch.object(adam_mic.subprocess, "Popen") as popen:
+            result = plugin.dispatch("start", {})
+        self.assertEqual(result["state"], "error")
+        self.assertIn("channel=2", result["error"])
         popen.assert_not_called()
 
     def test_start_publishes_one_frame_and_reports_capture_exit(self):

@@ -35,7 +35,6 @@ class MicPlugin:
     PREFIX = "mic"
 
     def __init__(self, config, namespace, executor):
-        self.config = config
         self.device = config.get("device") or ""
         self.input_rate = int(config.get("input_rate", 48000))
         self.input_channels = int(config.get("input_channels", 2))
@@ -96,6 +95,11 @@ class MicPlugin:
         if not self.mic or not self.mic[2].is_alive():
             self._stop_mic()
             self.device_used = None
+            if not 0 <= self.channel < self.input_channels:
+                self.error = (f"plugins.mic.channel={self.channel} is outside "
+                              f"input_channels={self.input_channels}")
+                return {"state": "error", "error": self.error,
+                        "topic_out": self.topic_out}
             candidates = [self.device] if self.device else usb_capture_devices()
             if len(candidates) != 1:
                 self.error = ("no USB capture device found; connect the DJI receiver"

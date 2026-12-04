@@ -5093,12 +5093,12 @@ class AdamDeviceBundle:
             )
             self._plugins.append(p)
 
-        # Build tool map
         mic_cfg = plugins_cfg.get("mic", {})
         if mic_cfg.get("enabled", False) and self._ros2_enabled:
             from adam_mic import MicPlugin
             self._plugins.append(MicPlugin(mic_cfg, namespace, executor))
 
+        # Build tool map
         for plugin in self._plugins:
             if hasattr(plugin, "get_tools"):
                 for tool in plugin.get_tools():

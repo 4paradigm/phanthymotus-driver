@@ -49,8 +49,3 @@ plugins:
 | `frames` 一直是 0 | ffmpeg 启动失败（设备被占用 / 采样率不支持），看容器日志 |
 | `error` 出现 `ffmpeg capture exited` | 采集进程退出，通常是接收器被拔掉或发射器关机 |
 | 有数据但 ASR 没反应 | 检查画布连线与 ASR 的输入格式是否 `audio/pcm-16k` |
-
-## 相关文档
-
-- PND 软件架构说明：头部 Jetson 为 AI 计算平台，外设从这类 USB 口接入
-- 本仓库驱动开发指南（`README_dev.md`）：`sensor` 类型卡片与 `topic_out` 约定
