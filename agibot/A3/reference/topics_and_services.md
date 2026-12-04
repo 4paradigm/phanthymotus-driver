@@ -36,7 +36,7 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 | MotionControlActionService@MDU:56322 | GetAction | `mc_mode` (`get_state`) | |
 | MotionControlActionService@MDU:56322 | GetAvailableActions | `mc_mode` (`available`) | |
 | MotionControlMotionService@MDU:56322 | Enable/Disable/CheckArmCompliance | `arm_control` (`compliance_enable`/`compliance_disable`/`compliance_check`) | all take `{}` |
-| MotionCommandService@MDU:56444 | SendMotionCommand | `motion_play` | `execute` plays one action from the live catalog. Playback requires a running `motion_player` on the MDU and MOTION mode. `resume` continues a paused action. |
+| MotionCommandService@MDU:56444 | SendMotionCommand | `motion_play` | `execute` plays one action from the live catalog. Playback requires a running `motion_player` on the MDU and MOTION mode. `stop_play` ends playback, and `reset` interrupts playback and restores the initial pose. |
 | TTSService@HDU:59301 | PlayTTS | `tts` | `text` ≤1024 bytes, `priority_level` `INTERACTION_L6` |
 | TTSService@HDU:59301 | PlayMediaFile | `tts` (`play_media`) | |
 | TTSService@HDU:59301 | GetAudioStatus | `tts` (`status`) | by `trace_id` |

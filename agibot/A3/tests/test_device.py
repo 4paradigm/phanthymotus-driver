@@ -1468,14 +1468,14 @@ class RpcDispatchTests(unittest.TestCase):
             motion.dispatch("execute", {"skill": "12"})
         self.assertIsNone(motion._play_action_id)
 
-    def test_motion_play_rejects_removed_direct_path_action(self):
+    def test_motion_play_rejects_removed_actions(self):
         motion = find_plugin(self.plugins, "motion_play")
         schema = motion.get_tool()["inputSchema"]
-        self.assertNotIn("play", schema["properties"]["action"]["enum"])
-        self.assertNotIn("play", schema["x-action-params"])
+        self.assertEqual(schema["properties"]["action"]["enum"], ["list", "execute", "stop_play", "reset"])
         self.assertNotIn("motion_id", schema["properties"])
-        with self.assertRaisesRegex(ValueError, "unknown action"):
-            motion.dispatch("play", {"motion_id": "/agibot/motions/wave.mcap", "duration_ms": 50})
+        for action in ("play", "pause", "resume"):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "unknown action"):
+                motion.dispatch(action, {})
         self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
 
     def _motion_with_test_catalog(self):
@@ -1561,153 +1561,12 @@ class RpcDispatchTests(unittest.TestCase):
         # Nothing was sent to the robot for the rejected calls.
         self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
 
-    def test_motion_play_pause_suspends_completion_countdown(self):
-        # cmd_pause freezes the robot-side player, so wall-clock time no longer
-        # maps to playback progress: the completion countdown must freeze too,
-        # otherwise Agent Core is told "completed" while the motion is paused,
-        # and after resume the robot keeps moving with no waiter armed.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            motion = self._motion_with_test_catalog()
-            motion._PLAY_WORKER_TICK_S = 0.02
-            result = motion.dispatch("execute", {"skill": "wave", "duration_ms": 100})
-            self.assertEqual(result["state"], "playing")
-            motion.dispatch("pause", {})
-            # the original 100 ms deadline passes while paused
-            time.sleep(0.4)
-            self.assertEqual(captured, [])  # countdown frozen, no completed post
-            motion.dispatch("resume", {})
-            deadline = time.time() + 5
-            while not captured and time.time() < deadline:
-                time.sleep(0.02)
-            (action_id, status, payload, tool_name), = captured
-            self.assertEqual(action_id, result["action_id"])
-            self.assertEqual(status, "completed")
-            self.assertEqual(tool_name, "motion_play")
-            # pause/resume reached the robot-side player
-            pause_calls = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
-            self.assertEqual([c[1]["cmd_pause"] for c in pause_calls[1:]], [True, False])
-        finally:
-            device._acp_notify = original_notify
-
-    def test_motion_play_pause_while_idle_then_play_completes(self):
-        # 11th PR review: pause with no active play must not latch the pause flag —
-        # a stale _paused with no armed worker would freeze the NEXT play's
-        # countdown forever and hang Agent Core's barrier to the 600 s timeout.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            motion = self._motion_with_test_catalog()
-            motion._PLAY_WORKER_TICK_S = 0.02
-            # pause while idle → no-op, no cmd_pause RPC leaves the driver
-            self.assertEqual(motion.dispatch("pause", {}), {"state": "idle"})
-            self.assertFalse(motion._paused.is_set())
-            result = motion.dispatch("execute", {"skill": "wave", "duration_ms": 100})
-            self.assertEqual(result["state"], "playing")
-            deadline = time.time() + 5
-            while not captured and time.time() < deadline:
-                time.sleep(0.02)
-            (action_id, status, payload, tool_name), = captured
-            self.assertEqual(action_id, result["action_id"])
-            self.assertEqual(status, "completed")
-            self.assertEqual(tool_name, "motion_play")
-        finally:
-            device._acp_notify = original_notify
-
-    def test_motion_play_pause_then_stop_clears_flag_for_next_play(self):
-        # 11th PR review companion: pause an ACTIVE play, stop it, then a fresh
-        # play must complete even though nobody ever sent resume — the settle
-        # path clears the flag that belonged to the cancelled action.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
-            motion = self._motion_with_test_catalog()
-            motion._PLAY_WORKER_TICK_S = 0.02
-            first = motion.dispatch("execute", {"skill": "a", "duration_ms": 5000})
-            motion.dispatch("pause", {})
-            self.assertTrue(motion._paused.is_set())
-            motion.dispatch("stop_play", {})
-            self.assertEqual([(c[0], c[1]) for c in captured],
-                             [(first["action_id"], "cancelled")])
-            second = motion.dispatch("execute", {"skill": "b", "duration_ms": 100})
-            deadline = time.time() + 5
-            while len(captured) < 2 and time.time() < deadline:
-                time.sleep(0.02)
-            self.assertEqual(captured[-1][:2], (second["action_id"], "completed"))
-        finally:
-            device._acp_notify = original_notify
-
-    def test_motion_play_paused_worker_does_not_busy_spin(self):
-        # 12th PR review: Event.wait(timeout) returns IMMEDIATELY while set, so the
-        # old paused loop (`self._paused.wait(tick); if paused: continue`) ran a
-        # tight no-sleep spin for up to 600 s — pegging a CPU core for the whole
-        # pause. While paused the worker must sleep at the tick instead: during a
-        # paused window the worker calls time.sleep (the tick) and never calls
-        # Event.wait. NB: device.py does `import time`, so patching time.sleep
-        # patches the GLOBAL time module — the wrapper delegates to the real
-        # sleep so the test's own polling and other workers keep working.
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        real_sleep = time.sleep
-        sleep_calls, wait_calls = [], []
-        motion = self._motion_with_test_catalog()
-        motion._PLAY_WORKER_TICK_S = 0.05
-        paused_event = motion._paused
-        real_wait = paused_event.wait
-        try:
-            def counting_wait(timeout=None):
-                if paused_event.is_set():
-                    wait_calls.append(timeout)
-                return real_wait(timeout)
-
-            def counting_sleep(seconds):
-                if paused_event.is_set():
-                    sleep_calls.append(seconds)
-                return real_sleep(seconds)
-
-            paused_event.wait = counting_wait
-            time.sleep = counting_sleep
-            motion.dispatch("execute", {"skill": "long", "duration_ms": 5000})
-            motion.dispatch("pause", {})
-            self.assertTrue(paused_event.is_set())
-            # hold the pause ~0.4 s: the buggy worker would spin thousands of
-            # instant wait() returns, the fixed one sleeps ~8 single ticks.
-            real_sleep(0.4)
-            self.assertGreaterEqual(len(sleep_calls), 4)
-            self.assertEqual(wait_calls, [])  # Event.wait is never the paused wait
-            # the worker's own paused sleeps are exactly one tick each; other
-            # plugins' poll workers may also be sleeping during this window
-            # (e.g. 1.0 s alert polls), so exclude foreign intervals instead of
-            # pinning an exact multiset.
-            own = [s for s in sleep_calls
-                   if abs(s - motion._PLAY_WORKER_TICK_S) < 1e-9]
-            self.assertGreaterEqual(own, [motion._PLAY_WORKER_TICK_S] * 4)
-            self.assertLess(max(own), motion._PLAY_WORKER_TICK_S + 1e-9)
-        finally:
-            paused_event.wait = real_wait
-            time.sleep = real_sleep
-            motion.dispatch("stop_play", {})
-            device._acp_notify = original_notify
-        self.assertEqual([(c[0], c[1]) for c in captured],
-                         [(captured[0][0], "cancelled")])
-        self.assertEqual(captured[0][0], captured[0][0])
-
     def test_motion_play_completion_vs_stop_race_posts_exactly_one_terminal(self):
         # 10th PR review: natural completion and a concurrent stop race for the
         # same action — whoever wins the lock claims the terminal, the loser
         # stays silent. Exactly one post per action_id, status either completed
         # or cancelled but never both, never a double post.
         motion = self._motion_with_test_catalog()
-        motion._PLAY_WORKER_TICK_S = 0.02
         captured = []
         original_notify = device._acp_notify
         device._acp_notify = lambda action_id, status, result, tool="": captured.append(
@@ -1747,35 +1606,24 @@ class RpcDispatchTests(unittest.TestCase):
             motion.dispatch("stop_play", {})
             self.assertEqual(notify.call_args.args[:2], (started["action_id"], "cancelled"))
 
-    def test_motion_play_pause_stop_then_new_play_completes_without_resume(self):
-        # 10th PR review (pause-state leak): pause belongs to the settled
-        # action only. pause → stop_play → a fresh play with NO resume must
-        # complete — before the fix the stale _paused flag froze the second
-        # worker at _paused.wait() forever.
+    def test_motion_play_reset_cancels_active_action_and_allows_another(self):
         motion = self._motion_with_test_catalog()
-        motion._PLAY_WORKER_TICK_S = 0.02
-        captured = []
-        original_notify = device._acp_notify
-        device._acp_notify = lambda action_id, status, result, tool="": captured.append(
-            (action_id, status, result, tool))
-        try:
+        with patch.object(device, "_acp_notify") as notify:
             first = motion.dispatch("execute", {"skill": "wave", "duration_ms": 5000})
-            motion.dispatch("pause", {})
-            motion.dispatch("stop_play", {})
-            self.assertEqual([(c[0], c[1]) for c in captured],
-                             [(first["action_id"], "cancelled")])
-            self.assertEqual(captured[0][2]["reason"], "cancelled_by_request")
-            second = motion.dispatch("execute", {"skill": "dance", "duration_ms": 100})
-            # no resume() — the fresh play must run to completion on its own
-            deadline = time.time() + 5
-            while len(captured) < 2 and time.time() < deadline:
+            cancelled = motion._play_cancel
+            motion.dispatch("reset", {})
+            self.assertTrue(cancelled.is_set())
+            self.assertEqual(notify.call_args.args[:2], (first["action_id"], "cancelled"))
+            (_, payload) = self.transport.calls_to("MotionCommandService", "SendMotionCommand")[-1]
+            self.assertTrue(payload["cmd_reset"])
+
+            second = motion.dispatch("execute", {"skill": "dance", "duration_ms": 50})
+            deadline = time.monotonic() + 2
+            while notify.call_count < 2 and time.monotonic() < deadline:
                 time.sleep(0.02)
-            self.assertEqual([(c[0], c[1]) for c in captured],
-                             [(first["action_id"], "cancelled"),
-                              (second["action_id"], "completed")])
-            self.assertEqual(motion._play_action_id, None)
-        finally:
-            device._acp_notify = original_notify
+            self.assertEqual([call.args[:2] for call in notify.call_args_list],
+                             [(first["action_id"], "cancelled"), (second["action_id"], "completed")])
+            self.assertIsNone(motion._play_action_id)
 
     def test_motion_play_execute_rejected_outside_motion_state(self):
         # 7th PR review: motion_player is a MOTION-mode application (dev guide
@@ -1833,7 +1681,6 @@ class RpcDispatchTests(unittest.TestCase):
             (action_id, status, result, tool))
         try:
             motion = self._motion_with_test_catalog()
-            motion._PLAY_WORKER_TICK_S = 0.02
             result = motion.dispatch("execute", {"skill": "wave", "duration_ms": 5000})
             motion.dispatch("stop_play", {})
             time.sleep(0.5)
@@ -1857,7 +1704,6 @@ class RpcDispatchTests(unittest.TestCase):
             (action_id, status, result, tool))
         try:
             motion = self._motion_with_test_catalog()
-            motion._PLAY_WORKER_TICK_S = 0.02
             result = motion.dispatch("execute", {"skill": "wave", "duration_ms": 5000})
             motion.dispatch("stop", {})
             calls = self.transport.calls_to("MotionCommandService", "SendMotionCommand")
