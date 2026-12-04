@@ -2,6 +2,15 @@ mcp_port: 15750
 name: "Phanthy Office"
 
 plugins:
+  fanshi_message_send:
+    # Prefer the canvas settings dialog. Never commit a real Webhook here.
+    # These defaults do not enable sending; config + start are required.
+    webhook_url: ""
+    group_id: ""
+    # Optional inbound binding, unique to this robot's group bot.
+    robot_account: ""
+    callback_key: ""
+    encoding_aes_key: ""
   visitor_badge:
     # Connection settings come from the card's config dialog; values here are
     # only a fallback for running the driver by hand.

@@ -78,6 +78,7 @@ import re
 import shutil
 import time
 import unicodedata
+from typing import Callable
 
 log = logging.getLogger(__name__)
 
@@ -343,6 +344,7 @@ def handle_upload(
     provided_token: str | None = None,
     max_bytes: int = DEFAULT_MAX_BYTES,
     retention_days: int = DEFAULT_RETENTION_DAYS,
+    validate_file: Callable[[str, io.BytesIO], None] | None = None,
 ) -> tuple[int, dict]:
     """Whole endpoint: auth, parse, store, prune. Returns `(status, payload)`.
 
@@ -353,6 +355,12 @@ def handle_upload(
     try:
         check_token(provided_token, token)
         filename, stream, fields = parse_multipart(headers, body)
+        # A driver may reject content before creating any persistent file.
+        # The callback raises IntakeError with the desired HTTP status; rewind
+        # after validation so storage receives the complete original bytes.
+        if validate_file is not None:
+            validate_file(filename, stream)
+            stream.seek(0)
         result = store_stream(
             stream, filename, base_dir,
             max_bytes=max_bytes, subdir=fields.get("subdir", ""),
@@ -398,6 +406,7 @@ def serve_upload(
     base_dir: str | None = None,
     max_bytes: int | None = None,
     retention_days: int | None = None,
+    validate_file: Callable[[str, io.BytesIO], None] | None = None,
 ) -> bool:
     """Answer `POST /file/upload` on a bare `ThreadingHTTPServer` handler.
 
@@ -445,6 +454,7 @@ def serve_upload(
             provided_token=handler.headers.get("X-Access-Token"),
             max_bytes=max_bytes,
             retention_days=retention_days,
+            validate_file=validate_file,
         )
 
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
