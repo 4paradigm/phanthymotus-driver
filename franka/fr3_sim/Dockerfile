@@ -103,6 +103,9 @@ def arm_with_hand():
     return arm
 
 right = arm_with_hand()
+arm_kv = (150., 150., 120., 120., 40., 40., 40.)
+for i, kv in enumerate(arm_kv, 1):
+    right.actuator(f'fr3_joint{i}').biasprm[2] = -kv
 right.body('hand_hand').add_camera(**wrist)
 for pad in right.geoms:
     if pad.classname.name.startswith('hand_fingertip_pad_collision_'):
@@ -203,6 +206,14 @@ assert [model.joint(i).name for i in range(model.njnt)] == [
 right_fingers = [model.body(f'hand_{side}_finger').id for side in ('left', 'right')]
 pads = np.flatnonzero(np.isin(model.geom_bodyid, right_fingers) & (model.geom_condim == contact['condim']))
 assert len(pads) == 10 and np.allclose(model.geom_friction[pads], contact['friction'])
+assert np.array_equal(-model.actuator_biasprm[:7, 2], arm_kv)
+assert np.all(model.opt.timestep * (-model.actuator_biasprm[:7, 2]) / (2 * model.dof_armature[:7]) < 1.0)
+impact = mujoco.MjData(model)
+mujoco.mj_resetDataKeyframe(model, impact, model.key('home').id)
+impact.qvel[6] = .5
+mujoco.mj_forward(model, impact)
+mujoco.mj_step(model, impact, nstep=250)
+assert np.max(np.abs(impact.qvel[:7])) <= .02, impact.qvel[:7]
 data = mujoco.MjData(model)
 mujoco.mj_resetDataKeyframe(model, data, model.key('home').id)
 mujoco.mj_forward(model, data)
