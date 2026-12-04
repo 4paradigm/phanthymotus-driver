@@ -1,6 +1,6 @@
-# ROKAE Helios-2.1 状态卡片
+# ROKAE Helios-2.1 驱动卡片
 
-通过现有 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，并按需读取上半身 RGB 相机和头胸双路 IMU。传感器卡可独立开始、停止，不提供运动、使能、模式切换或充放电控制。
+通过现有 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，并按需读取上半身 RGB 相机和头胸双路 IMU（传感器卡可独立开始、停止）；`base_drive` 执行器卡经厂家底盘 SDK 做限时的底盘移动，默认关闭，需部署时显式开启（见下文“底盘移动”）。不提供关节运动、使能、模式切换或充放电控制。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
@@ -9,6 +9,7 @@
 | `camera_rgb` | sensor，支持多实例 | 选择一路彩色相机，标准 JPEG / FPS 视图，默认 15 fps |
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，合并为约 10 Hz 的 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
+| `base_drive` | actuator | 底盘限时移动（前进/后退/横移/旋转，上限由底盘物理限速决定）与立即停车，见 [CHASSIS_MOVE_INTERFACE.md](CHASSIS_MOVE_INTERFACE.md) |
 
 ## 数据与单位
 
@@ -52,6 +53,32 @@
 
 关节默认 1 秒、电池默认 3 秒无有效报文即过期。断线、无效、过期或停止时清空相应数据；无关报文不刷新有效期。关节流的 `received_at_ms` 是 Driver 接收时间；`timestamp_ms` 是发布时刻。没有厂家采样时间，无法仅凭接收计数排除控制器内部数据冻结。
 
+## 底盘移动 `base_drive`
+
+与 AgileX Bunker 的 `base_drive` 同一契约：`move(vx, vy, vyaw, duration_s)` 必须给时长，到时自动停车；`stop_move` 立即停车（画布可见；Core 会隐藏系统动作 `stop`，`stop` 仍保留供项目停止时调用）；`info` 返回限速、SDK 连接与底盘异常等级。`x-completion` 经 Agent Core ACP 回报 completed / cancelled / error，`x-resource: base`。卡片速度上限 3.0 m/s、180°/s（代码硬上限，配置只能调低）；所有方向均要求填写 0.05～3572 s 的有限时长，`info.limits.max_duration_s` 为 `3572`；最长时长预留 28 s 用于取得控制权、舵轮转向、看门狗和完成回执，兼容 Core 的 3600 s 等待上限，实际速度由底盘自身的物理限速决定；每次运动结果带里程计实测位移和最高速度（`peak_vx_m_s` / `peak_vy_m_s` / `peak_yaw_deg_s`）；横移 `vy` 默认关闭，部署时用 `HELIOS_CHASSIS_ALLOW_LATERAL=1` 开启（与运动开关传法相同，例如 `curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo HELIOS_CHASSIS_MOTION_ENABLED=1 HELIOS_CHASSIS_ALLOW_LATERAL=1 bash -s -- <镜像>`），开启后卡片才显示 VY。
+
+速度经厂家 VMR AMR SDK 的第三方控速下发（`set_third_speed_ctrl` → 50 Hz `send_third_expected_speed` → 零速 → `close_third_speed_ctrl`），在独立 worker 进程内运行：每次移动自带截止时间，Driver 退出或 worker 被杀时底盘因收不到速度指令自动停车（厂家示例说明）。`info` 与每次移动结果附带里程计实测位移（前进/左移/转角）。
+
+### Vendor SDK distribution
+
+The image downloads [VMR AMR SDK 2.1.51](https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/rokae/VMR_AMR_SDK_arm_SDK-2.1.51_e22f4_py312_20261027084829.zip) at build time and verifies SHA256 `1f0f875c91455ce6bd274060cf2e435cfec94aabeb7019546290c54235f13784` before extraction. Only `base_sdk/lib/` is installed in `/opt/vmr-sdk/lib/`; examples, backend and documentation are excluded. Archives are removed in the same build layer. Vendor binaries remain outside Git.
+
+The worker uses bundled python-build-standalone CPython 3.12.16 aarch64 (`20261110`, `install_only_stripped`) in `/opt/sdk-python`. Downloads use [npmmirror](https://registry.npmmirror.com/-/binary/python-build-standalone/20261110/cpython-3.12.16%2B20261110-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz), with a [GitHub fallback](https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.12.16%2B20261110-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz), and verify SHA256 `b6a41defec4975d94b4ff1950236e7383e5c02ba40ea48c9ec33c66087a35aab`.
+
+Downloads have socket and attempt timeouts, retries and progress output. The build checks the Python version and imports `nav`, `py_client_common`, `odometry` and `exception` with the SDK library paths set. Missing runtime files report an image rebuild error. The existing GStreamer and Orbbec layers are unchanged; the new layer follows them.
+
+Verified archive contents add **137,028,618 bytes (130.68 MiB) of regular-file content**: 55,880,284 bytes of SDK libraries and 81,148,334 bytes of Python runtime. This is not a measured Docker image or compressed-layer delta: local Docker socket access was denied, so the ARM64 image build, imports and actual image size await bot validation. The larger image removes manual SDK installation on each robot and pins the same runtime bytes by hash.
+
+`deploy/service.yml` no longer mounts the host SDK/Python directories. Configuration paths remain `/opt/vmr-sdk` and `/opt/sdk-python/bin/python3.12`. The spatial-map card (#614) can independently keep its read-only host mounts; these deployment choices do not conflict. Motion and lateral opt-ins are unchanged. iNex SDK is not downloaded or included by this image.
+
+**默认关闭**：移动功能需部署时显式开启（`HELIOS_CHASSIS_MOTION_ENABLED=1`；bot 测试脚本用 `curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo HELIOS_CHASSIS_MOTION_ENABLED=1 bash -s -- <镜像>`，网页控制台部署则写入 `/opt/phanthy-motus/.env`），未开启时 `move` 被拒绝。底盘异常状态未知（worker 启动后尚未收到首条异常上报，或 SDK 无异常设备）时同样拒绝移动。
+
+**舵轮转向**：底盘为舵轮，换方向时先转轮再行驶。`duration_s` 从里程计显示底盘沿指令方向实际走出 1 cm（或转过 1.5°）时计时（最多等 5 s，用于底盘休息后唤醒电机和舵轮转向；转轮时的速度尖峰不算），结果中 `start_delay_s` 为转向等待时间。
+
+**休息唤醒**：底盘空闲后休息（`2/7`），唤醒时电机依次报 `2/1`（非使能）、`2/2`（刹车，短暂 1 级）再全部清除；仅在开始运动前、且只有这些电机状态时，最多容忍 2 s，其余情况照常停车。每次移动结果含 `diagnostics`，`info.last_move` 可查最近一次。
+
+**前提**：底盘须在厂家界面建图、应用地图并重定位成功，且处于自动模式（非手动模式）。未定位时底盘刹车并报异常（311/4/2），`move` 会被拒绝并返回异常列表；手动模式下 SDK 速度被忽略。2026-11-24 已在现场看护下用本地预览镜像实测前进、后退、左右转、横移与 `stop_move`，详见接口文档。
+
 ## 画布与 Core 前端
 
 在卡片共享配置中保存状态地址，再将 `joints` 和 `battery` 加入画布并启动。`model` 无需单独运行；首次请求时读取同一 iNex 地址的 `/api/robot_3d_model` 及其同源 `urdf_url`，核对 20 轴名称后在进程内缓存。没有把厂家模型打入镜像。模型服务暂不可用时明确返回错误，不影响关节和电池订阅启动。监控页从 `joints` 自动生成骨架。
@@ -68,7 +95,7 @@
 
 默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
 
-`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。WebSocket 只读订阅，不安装或运行厂家运动 SDK。
+`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。关节和电池通过 WebSocket 只读订阅。`base_drive` 的 worker 使用镜像内经哈希校验的底盘 SDK 和独立 Python 3.12；分发方式与构建验证限制见上文。
 
 ## RGB 相机
 
@@ -103,7 +130,7 @@ The card starts the accelerometer and gyroscope streams. The Orbbec SDK also ope
 仓库根目录安装本 Driver 的 requirements 及 pytest 后执行：
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_camera.py tests/test_helios_dual_imu.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_camera.py tests/test_helios_dual_imu.py tests/test_helios_chassis_move.py
 python scripts/check_service_yml.py rokae/helios
 ```
 
@@ -121,4 +148,4 @@ python scripts/check_service_yml.py rokae/helios
 
 正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。已有手工调试部署不能替代 bot 镜像验证。此分支尚未完成正式构建、部署或验收，检查范围见 [VALIDATION.md](VALIDATION.md)。
 
-模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。本次不包含 STL、原厂 SDK 二进制、机器人访问令牌或机器专用的开机服务。
+模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。Git 中不包含 STL、原厂 SDK 二进制、机器人访问令牌或机器专用的开机服务。
