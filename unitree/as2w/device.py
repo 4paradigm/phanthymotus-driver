@@ -433,9 +433,11 @@ class _StateNode:
         power = voltage * max(0.0, -current) / 1000 if valid else None
         samples, cutoff = self._battery_samples, now - _BATTERY_WINDOW_S
         last_time, last_power, energy_ws = samples[-1] if samples else (now, None, energy_wh * 3600)
-        if power and last_power and 0 < now - last_time <= 0.25:
-            energy_ws += (last_power + power) * (now - last_time) / 2
-        else:
+        dt = now - last_time
+        valid_interval = None not in (power, last_power) and 0 < dt <= 0.25
+        if valid_interval:
+            energy_ws += (last_power + power) * dt / 2
+        if not (valid_interval and power and last_power):
             samples.clear()
         samples.append((now, power, energy_ws))
         while len(samples) > 1 and samples[1][0] <= cutoff:
@@ -452,7 +454,7 @@ class _StateNode:
             duration == _BATTERY_WINDOW_S and average >= 1.0 and 0 <= bms.soc <= 100) else None
         return dict(voltage_v=voltage, soh_percent=soh if 0 <= soh <= 100 else None, power_w=power, fresh=valid,
                     average_power_duration_s=duration, average_power_w_180s=average,
-                    discharged_energy_wh=energy_ws / 3600 if duration else energy_wh,
+                    discharged_energy_wh=energy_ws / 3600 if valid_interval else energy_wh,
                     remaining_runtime_minutes=runtime)
 
     def _on_sport(self, msg):
@@ -589,10 +591,12 @@ class _StateNode:
 class StatePlugin:
     PREFIX = "state"
     ODOM_AXES = ("vx", "vy", "wz")
+    _state_lock = threading.RLock()
     def __init__(self, config, namespace, executor):
         self._namespace = namespace
         self._executor = executor
-        self._state = _StateNode(namespace, executor)
+        self._state = None
+        self.start()
     def get_tools(self):
         specs = (("imu", "state/imu", "data/json", "As2W IMU state"),
                  ("joints", "state/joints", "sensor/skeleton", "As2W 12-joint leg skeleton for model animation"),
@@ -651,33 +655,35 @@ class StatePlugin:
     def start(self):
         # Sensor cards share one LowState subscription.  Recreate it when a
         # dashboard stopped the card instead of claiming a dead stream is live.
-        if self._state is None:
-            self._state = _StateNode(self._namespace, self._executor)
+        with self._state_lock:
+            if self._state is None:
+                self._state = _StateNode(self._namespace, self._executor)
 
     def stop(self):
-        if self._state is not None:
-            self._state.close()
-            self._state = None
+        with self._state_lock:
+            if self._state is not None:
+                self._state.close()
+                self._state = None
     def dispatch(self, action, args):
         name = args.get("_tool_name")
         if name == "remote_controller":
             if action == "start":
-                if self._state is None:
+                with self._state_lock:
                     self.start()
-                self._state.set_remote_enabled(True)
+                    self._state.set_remote_enabled(True)
                 return {"state": "running"}
             if action == "stop":
                 # The LowState subscriber is shared with IMU/joints/battery.
                 # Only disable this card's ROS publication.
-                if self._state is not None:
-                    self._state.set_remote_enabled(False)
+                with self._state_lock:
+                    if self._state is not None:
+                        self._state.set_remote_enabled(False)
                 return {"state": "idle"}
+            state = self._state
             if action == "read":
-                return (self._state.remote_snapshot() if self._state is not None
-                        else _unavailable_remote())
+                return state.remote_snapshot() if state is not None else _unavailable_remote()
             if action == "info":
-                running = (self._state is not None
-                           and self._state.remote_enabled())
+                running = state is not None and state.remote_enabled()
                 return {
                     "state": "running" if running else "idle",
                     "topic_out": [{
