@@ -149,8 +149,8 @@ def test_pro_entrypoint_and_build_inputs_are_complete(pro_bundle, pro_entrypoint
 
 @pytest.fixture
 def pro_rpc(pro_bundle, pro_entrypoint):
-    handler = make_handler(lambda: pro_bundle.bundle, 's10-pro', 'deep-robotics-s10-pro-driver',
-                           config_error_tools=pro_entrypoint.CONFIG_ERROR_TOOLS)
+    wrapped = DriverBundle(pro_entrypoint.wrap_config_error_plugins(pro_bundle.bundle.plugins))
+    handler = make_handler(lambda: wrapped, 's10-pro', 'deep-robotics-s10-pro-driver')
     server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -187,7 +187,7 @@ def test_http_mcp_rejects_invalid_saved_config(pro_rpc, monkeypatch, tool, confi
     response = pro_rpc('tools/call', {'name': tool, 'arguments': {'action': 'config', 'config': config}})
     assert 'result' not in response, response
     assert response['id'] == 1
-    assert response['error']['code'] == -32000
+    assert response['error']['code'] == -32602
     assert message in response['error']['message']
 
 

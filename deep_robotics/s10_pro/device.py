@@ -294,8 +294,7 @@ class S10Nodes:
             return bool(self._camera_owners.get(lane))
 
     def robot_executor_status(self):
-        status = getattr(self._ros2, "executor_status", None)
-        return status("robot") if callable(status) else {"state": "running", "error": None, "thread_alive": True, "last_spin_age_s": 0.0, "recoveries": 0}
+        return self._ros2.s10_robot_executor.status()
 
     def _scan_media_topics(self):
         """Discover PointCloud2 inputs as robot nodes start; cameras use RTSP."""
@@ -1670,6 +1669,9 @@ class S10ChargePlugin:
 
 
 def build_plugins(config, namespace=None, ros2=None):
+    if ros2 is not None:
+        from deep_robotics.s10_pro.ros_runtime import install_robot_executor_guard
+        install_robot_executor_guard(ros2)
     native = BasicServerClient(config)
     nodes = S10Nodes(config, namespace or "", ros2) if ros2 is not None else None
     motion = S10MotionPlugin(native, nodes)
