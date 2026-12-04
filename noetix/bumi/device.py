@@ -2397,20 +2397,22 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
 
     from std_msgs.msg import Bool
     from visual_odometry_contract import ClockMap
-    stabilizer = None
-    pending_preview = None
+    stabilizer = pending_preview = None
     preview_wait_s = 0.05
     camera_clock = ClockMap()
     last_stabilization_status = {"mode": "off"}
     status_stamp = -math.inf
 
+    def reset_stabilization():
+        nonlocal stabilizer, pending_preview, camera_clock
+        stabilizer = pending_preview = None
+        camera_clock = ClockMap()
+
     def set_stabilize(msg):
-        nonlocal stabilize, stabilizer, camera_clock, pending_preview
+        nonlocal stabilize
         if stabilize != bool(msg.data):
             stabilize = bool(msg.data)
-            stabilizer = None
-            pending_preview = None
-            camera_clock = ClockMap()
+            reset_stabilization()
 
     node.create_subscription(
         Bool, f"/{namespace}/camera/stabilize", set_stabilize, _CONTROL_QOS)
@@ -2538,11 +2540,12 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
     preview_failures = 0
 
     def publish_preview(frame):
-        nonlocal stabilizer, camera_clock, pending_preview, stabilization_config
+        nonlocal stabilizer, pending_preview, stabilization_config
         nonlocal preview_failures, last_stabilization_status, status_stamp
         # Retain the RealSense frame handles while their NumPy views are queued.
         handles, color, depth, jpeg, stamp, capture, arrived = frame
         status = {"mode": "waiting" if stabilize else "off"}
+        frame_id = optical_frame
         try:
             if color is None:
                 stabilizer = pending_preview = None
@@ -2558,16 +2561,14 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                         stabilization_config = {}
                         stabilizer = CameraStabilizer(_streams.get("color"))
                 preview = stabilizer.process(color, depth, arrived, capture_stamp=capture)
-                transformed = preview is not color
-                publish(preview_pub, encode_jpeg(preview) if transformed else jpeg,
-                        "jpeg", stamp,
-                        optical_frame + "_stabilized" if transformed else optical_frame)
+                if preview is not color:
+                    jpeg = encode_jpeg(preview)
+                    frame_id += "_stabilized"
                 status = stabilizer.status
-            else:
-                publish(preview_pub, jpeg, "jpeg", stamp, optical_frame)
+            if color is not None:
+                publish(preview_pub, jpeg, "jpeg", stamp, frame_id)
         except Exception as exc:
-            stabilizer = pending_preview = None
-            camera_clock = ClockMap()
+            reset_stabilization()
             status = {"mode": "error"}
             preview_failures += 1
             if preview_failures == 1 or preview_failures % 100 == 0:
@@ -2655,8 +2656,7 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                         str(color_frame.get_frame_timestamp_domain()).rsplit('.', 1)[-1],
                         frame_stamp.sec*10**9 + frame_stamp.nanosec) / 1e9
                 except (RuntimeError, ValueError):
-                    camera_clock = ClockMap()
-                    stabilizer = pending_preview = None
+                    reset_stabilization()
             else:
                 pending_preview = None
             flush_preview()

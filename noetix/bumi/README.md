@@ -189,9 +189,10 @@ sudo systemctl start noetix-video-capture.service
 （`/<namespace>/camera/preview`）。在侧栏 `camera` 的齿轮中设置“预览防抖”
 （`stabilize`，默认关闭）。运行控制时先停止控制再保存，无需重启驱动。
 开启后按补偿量调整裁剪，最多仍为四边各约 9%。画面稳定后逐步恢复视野，无需变换时直接复用原始 JPEG。
-默认使用 `state` 的机体陀螺与视觉横滚估计时间差。开关开启后，可先在有纹理的固定背景前做几次轻微、速度不同的横滚，
-让画面地平线左右倾斜。`STABILIZATION` 日志里的 `imu_sync=locked` 表示本次运行锁定了 `imu_offset_ms`，
-`mode` 带 `_imu` 表示当前使用了陀螺补偿。缺少横滚或陀螺样本时，继续使用已有偏移及视觉检查。
+默认使用 `state` 的机体陀螺与视觉估计的三轴旋转（横滚、俯仰、偏航）匹配时间差，不要求必须有横滚。
+开启后，可先在有纹理的固定背景前做几次轻微、速度不同的转动。`STABILIZATION` 日志里的
+`imu_sync=locked` 表示本次运行锁定了 `imu_offset_ms`，`mode` 带 `_imu` 表示当前使用了陀螺补偿。
+同步条件不足时继续使用已有偏移及视觉检查；陀螺不可用时回退视觉防抖。
 
 `camera_preview` 仅供观看。VOP、导航和测量继续连接 `camera` 和 `depth`，使用原始对齐的 RGB-D 和标定。
 
