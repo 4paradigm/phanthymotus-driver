@@ -55,6 +55,14 @@ class SDKNetworkTest(unittest.TestCase):
         self.assertEqual(root.findtext(".//{*}sendBufferSize"), "20971520")
         self.assertEqual(root.find("{*}participant").get("is_default_profile"), "true")
 
+        with patch.dict(os.environ, {"Q1_ROBOT_IP": "10.1.1.100"}, clear=True), \
+                patch("sdk_network.wired_address", return_value="10.1.1.99"):
+            with vendor_profile(io.StringIO(original)) as filename:
+                # The Fast DDS XML loader opens the canonical filename, not the original handle.
+                canonical = Path(os.path.realpath(filename, strict=True))
+                self.assertEqual(ET.parse(canonical).findtext(".//{*}address"), "10.1.1.99")
+            self.assertFalse(canonical.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

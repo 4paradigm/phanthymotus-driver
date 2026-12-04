@@ -67,8 +67,8 @@ def vendor_profile(default_profile):
         yield str(default_profile)
         return
 
-    # Fast DDS takes a filename. A Linux anonymous file also disappears if the reader is killed.
-    with tempfile.TemporaryFile() as output:
-        write_wired_profile(default_profile, local_address, output)
-        output.flush()
-        yield f"/proc/self/fd/{output.fileno()}"
+    # Humble's Fast DDS resolves this path with realpath() before opening the XML.
+    with tempfile.TemporaryDirectory(prefix="q1-dds-") as directory:
+        profile_path = Path(directory) / "fastdds.xml"
+        write_wired_profile(default_profile, local_address, profile_path)
+        yield str(profile_path)
