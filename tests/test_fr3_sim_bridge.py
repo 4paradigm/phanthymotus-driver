@@ -415,6 +415,65 @@ def test_reset_on_tick_cancels_chunk_and_refreshes_scene_objects(rig):
     assert not bridge.submit(command(engine, tick(), chunk=2)).applied
 
 
+@pytest.mark.parametrize('outcome', ['reset', 'cancel_pick', 'invalid_frame', 'ipc_error'])
+def test_live_reset_wakes_after_executor_tick(rig, monkeypatch, outcome):
+    engine, bridge, tick = rig
+    state = bridge.state
+    state.loop_active = True
+    tick()
+    request = engine.request
+
+    def read_or_reset(op, **args):
+        if op == 'reset' and outcome == 'ipc_error':
+            raise RuntimeError('reset IPC failed')
+        result = request(op, **args)
+        if op == 'read_obs' and outcome == 'invalid_frame':
+            result['stamp_ns'] = None
+        return result
+
+    monkeypatch.setattr(engine, 'request', read_or_reset)
+    if outcome == 'cancel_pick':
+        state.pick_job = dict(id='pick', action='grab_to', closed=True, cancel=False,
+                              deadline=time.monotonic() + 10, event=threading.Event())
+    waiting = threading.Event()
+    wait_for = state._reset_cond.wait_for
+
+    def signal_waiting(*args, **kwargs):
+        waiting.set()
+        return wait_for(*args, **kwargs)
+
+    monkeypatch.setattr(state._reset_cond, 'wait_for', signal_waiting)
+
+    def execute_tick():
+        assert waiting.wait(1)
+        if outcome == 'ipc_error':
+            with pytest.raises(RuntimeError, match='reset IPC failed'):
+                tick()
+        else:
+            tick()
+
+    worker = threading.Thread(target=execute_tick, daemon=True)
+    worker.start()
+    result = state.dispatch('reset', {'seed': 42, 'ball_pos': [.33, .35]})
+    worker.join(1)
+    assert not worker.is_alive()
+    assert result['state'] == 'ready' and state.reset_done_seq == state.reset_seq == 1
+    if outcome == 'reset':
+        assert engine.reset_args['seed'] == 42
+        assert result['scene_objects']['pingpong_ball'] == [.33, .35, .020]
+    elif outcome == 'cancel_pick':
+        assert engine.resets == 0 and engine.commands == [None]
+        assert state.pick_result['status'] == 'cancelled'
+        assert result['scene_objects']['pingpong_ball'] == [.4, .379, .020]
+
+
+def test_live_reset_times_out_without_tick(monkeypatch):
+    state = sim.ServoState()
+    state.loop_active = True
+    monkeypatch.setattr(state, 'RESET_WAIT_TIMEOUT_S', .05)
+    assert state.dispatch('reset', {}) == {'state': 'error', 'message': 'FR3 simulation reset timed out'}
+
+
 def test_full_descriptor_matches_servo_source_without_loading_hardware():
     root = Path(sim.__file__).resolve().parents[1] / "fr3"
     namespace = {"SYNC_SCHEMA": SYNC_SCHEMA, "math": __import__("math")}

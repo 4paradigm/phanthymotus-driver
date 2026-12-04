@@ -120,8 +120,13 @@ def _post_completion(action_id, status, result):
 
 
 class ServoState:
+    RESET_WAIT_TIMEOUT_S = 2.0
+
     def __init__(self):
         self.lock = threading.Lock()
+        self._reset_cond = threading.Condition(self.lock)
+        self.reset_seq = self.reset_done_seq = 0
+        self.loop_active = False
         self.paused = self.stopped = self.pause_pending = self.reset_pending = False
         self.reset_args = {}
         self.input_topic = INPUT
@@ -133,6 +138,10 @@ class ServoState:
         self.vpd_inputs = {}
         self.pick_observation_depth = None
         self.holding_object_possible = False
+
+    def finish_reset(self, seq):
+        self.reset_done_seq = max(self.reset_done_seq, seq)
+        self._reset_cond.notify_all()
 
     def get_tools(self):
         schema = action_schema({
@@ -182,6 +191,13 @@ class ServoState:
                     return {"state": "error", "message": str(exc)}
                 self.reset_args = options
                 self.reset_pending = self.pause_pending = True
+                self.reset_seq += 1
+                target_seq = self.reset_seq
+                if self.loop_active:
+                    self._reset_cond.wait_for(lambda: self.reset_done_seq >= target_seq or not self.loop_active,
+                                               timeout=self.RESET_WAIT_TIMEOUT_S)
+                    if self.loop_active and self.reset_done_seq < target_seq:
+                        return {"state": "error", "message": "FR3 simulation reset timed out"}
             lifecycle = "idle" if self.stopped else "paused" if self.paused else "ready"
             topic, objects = self.input_topic, self.scene_objects
         descriptor = build_descriptor()
@@ -555,57 +571,66 @@ class SimBridge:
         with self.state.lock:
             paused, stop, reset = self.state.paused, self.state.pause_pending, self.state.reset_pending
             reset_args = self.state.reset_args
+            reset_seq = self.state.reset_seq if reset else None
             self.state.pause_pending = self.state.reset_pending = False
             if reset:
                 self.state.pick_observation = self.state.pick_observation_depth = None
             job = self.state.pick_job
             cancelled = job and (paused or stop or job['cancel'] or time.monotonic() >= job['deadline'])
-        if cancelled:
-            self._hold()
-            self._finish_pick(job, 'cancelled')
-            # A reset that interrupts a pick must not open the hand on the same tick.
-            reset = stop = False
-        if stop:
-            if self.active is not None:
-                self.sink.invalidate_sync(*self.active[:3], reason=("FR3 simulation reset" if reset
-                                                                    else "FR3 simulation servo held"))
-            self.hold_pending = True
-        # Age is steady/wall time, not model time; jumping a stepped world ahead
-        # does not jump the watchdog, but a stalled bridge still expires.
-        self.sink.tick()
-        if reset:
-            self.client.request("reset", **reset_args)
-            self.hand_wait = False
-            with self.state.lock:
-                self.state.holding_object_possible = False
-            self.previous_width = None
-            self.hold_pending = False
-        if self.hold_pending:
-            self._hold()
-        if self.steps_per_tick:
-            self.client.request("step", steps=self.steps_per_tick)
-        obs = self.client.request("read_obs")
         try:
-            stamp_ns = obs["stamp_ns"]
-            if type(stamp_ns) is not int or type(obs["sim_time_ns"]) is not int:
+            if cancelled:
+                self._hold()
+                self._finish_pick(job, 'cancelled')
+                # A reset that interrupts a pick must not open the hand on the same tick.
+                reset = stop = False
+            if stop:
+                if self.active is not None:
+                    self.sink.invalidate_sync(*self.active[:3], reason=("FR3 simulation reset" if reset
+                                                                        else "FR3 simulation servo held"))
+                self.hold_pending = True
+            # Age is steady/wall time, not model time; jumping a stepped world ahead
+            # does not jump the watchdog, but a stalled bridge still expires.
+            self.sink.tick()
+            if reset:
+                self.client.request("reset", **reset_args)
+                self.hand_wait = False
+                with self.state.lock:
+                    self.state.holding_object_possible = False
+                self.previous_width = None
+                self.hold_pending = False
+            if self.hold_pending:
+                self._hold()
+            if self.steps_per_tick:
+                self.client.request("step", steps=self.steps_per_tick)
+            obs = self.client.request("read_obs")
+            try:
+                stamp_ns = obs["stamp_ns"]
+                if type(stamp_ns) is not int or type(obs["sim_time_ns"]) is not int:
+                    return
+                stamp = stamp_ns // 1_000_000
+                q, dq, hand = obs["q"], obs["dq"], obs["hand"]
+                width, closure, grasped = hand["width"], hand["closure"], hand["is_grasped"]
+                images = obs["images"]
+                if (len(q) != 7 or len(dq) != 7 or not all(map(_numeric, (*q, *dq, width, closure)))
+                        or width < 0 or not 0 <= closure <= 1 or type(grasped) is not bool
+                         or any(not isinstance(images[name], bytes) or not images[name]
+                                for name in (*CAMERAS, 'wrist_depth'))):
+                    return
+            except (KeyError, TypeError, OverflowError):
                 return
-            stamp = stamp_ns // 1_000_000
-            q, dq, hand = obs["q"], obs["dq"], obs["hand"]
-            width, closure, grasped = hand["width"], hand["closure"], hand["is_grasped"]
-            images = obs["images"]
-            if (len(q) != 7 or len(dq) != 7 or not all(map(_numeric, (*q, *dq, width, closure)))
-                    or width < 0 or not 0 <= closure <= 1 or type(grasped) is not bool
-                     or any(not isinstance(images[name], bytes) or not images[name]
-                            for name in (*CAMERAS, 'wrist_depth'))):
+            if stamp <= self.stamp or not 0 <= self.wall_clock() - stamp < WATCHDOG_MS:
                 return
-        except (KeyError, TypeError, OverflowError):
-            return
-        if stamp <= self.stamp or not 0 <= self.wall_clock() - stamp < WATCHDOG_MS:
-            return
-        with self.state.lock:
-            self.state.scene_objects = obs.get("objects", {})
-            if job is None and self.state.pick_job is not None:
-                job = self.state.pick_job
+            with self.state.lock:
+                self.state.scene_objects = obs.get("objects", {})
+                if reset and reset_seq is not None:
+                    self.state.finish_reset(reset_seq)
+                    reset_seq = None
+                if job is None and self.state.pick_job is not None:
+                    job = self.state.pick_job
+        finally:
+            if reset_seq is not None:
+                with self.state.lock:
+                    self.state.finish_reset(reset_seq)
 
         arm_still = max(map(abs, dq)) <= .02
         hand_still = self.previous_width is not None and abs(width - self.previous_width) <= HAND_TOLERANCE
@@ -705,7 +730,7 @@ def main():
     from .ipc import Client
 
     rclpy.init(args=[])
-    node = client = server = http_thread = None
+    node = client = server = http_thread = state = None
     try:
         signal.signal(signal.SIGTERM, lambda *_: rclpy.try_shutdown())
         node = Node("fr3_sim_bridge", use_global_arguments=False)
@@ -788,6 +813,8 @@ def main():
                 vpd_topics = selected
             bridge.tick()
 
+        with state.lock:
+            state.loop_active = True
         node.create_timer(1 / HZ, tick)
         if args.mcp_port:
             server = ThreadingHTTPServer(("0.0.0.0", args.mcp_port),
@@ -801,6 +828,10 @@ def main():
         except ExternalShutdownException:
             pass
     finally:
+        if state is not None:
+            with state.lock:
+                state.loop_active = False
+                state._reset_cond.notify_all()
         try:
             if server is not None:
                 if http_thread is not None and http_thread.is_alive():
