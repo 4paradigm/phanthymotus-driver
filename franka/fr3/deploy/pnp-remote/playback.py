@@ -134,7 +134,37 @@ def _start_backends(arm, children):
             gripper_rpc.GetState(pb.Empty(), timeout=.3).timestamp))
 
 
+class _HandTelemetry:
+    """At most one hand query in flight; playback never waits for it."""
+
+    def __init__(self, query, empty):
+        self._query, self._empty = query, empty
+        self._pending = None
+
+    def poll(self):
+        pending = self._pending
+        if pending is not None and not pending.done():
+            return None
+        self._pending = None
+        try:
+            self._pending = self._query.future(self._empty(), timeout=.05)
+        except Exception:
+            pass  # Optional telemetry transport must not interrupt playback.
+        if pending is not None:
+            try:
+                state = pending.result(timeout=0)
+                if _fresh(state.timestamp):
+                    from pnp_telemetry import closure_from_width
+
+                    return closure_from_width(state.width, GRIPPER_OPEN_WIDTH_M)
+            except Exception:
+                pass  # Failed, expired or malformed Hand samples are not telemetry.
+        return None
+
+
 def run(arm, stamps, points):
+    import grpc
+    import polymetis_pb2_grpc as rpc
     import numpy as np
     import polymetis_pb2 as pb
     import torch
@@ -144,6 +174,7 @@ def run(arm, stamps, points):
     children = []
     robot = None
     policy = False
+    telemetry = telemetry_channel = hand_telemetry = None
     try:
         _start_backends(arm, children)
         robot = RobotInterface(ip_address="127.0.0.1", port=arm.arm_port)
@@ -167,14 +198,14 @@ def run(arm, stamps, points):
                     f"FR3 {arm.side} playback J{joint + 1} tracking error "
                     f"{math.degrees(error):.4f}° exceeds {math.degrees(tolerance):.4f}° "
                     f"(actual {actual[joint]:.5f} rad, target {target[joint]:.5f} rad)")
-            return error, np.max(abs(velocity))
+            return error, np.max(abs(velocity)), actual
 
         def settle(target, phase):
             deadline = time.monotonic() + 4
             stable = 0
             while True:
                 _check_backends(children)
-                error, speed = feedback(target, TRACKING_LIMIT_RAD)
+                error, speed, _ = feedback(target, TRACKING_LIMIT_RAD)
                 stable = stable + 1 if error <= .04 and speed <= .025 else 0
                 if stable >= 5:
                     return
@@ -224,6 +255,14 @@ def run(arm, stamps, points):
             time.sleep(max(0., tick + PERIOD - time.monotonic()))
         settle(first, "recorded start")
         report("playback_aligned", side=arm.side, duration_s=float(stamps[-1]))
+        try:
+            from pnp_telemetry import Emitter, closure_from_command
+
+            telemetry = Emitter(arm.side, arm.robot_ip, "playback_running")
+            telemetry_channel = grpc.insecure_channel(f"127.0.0.1:{arm.hand_port}")
+            hand_telemetry = _HandTelemetry(rpc.GripperServerStub(telemetry_channel).GetState, pb.Empty)
+        except Exception:
+            pass  # Playback is independent of the optional telemetry channel.
         start_time = wait_for_gate(START, first, .04)
         progress, rate, last_hand = 0., 1., None
         duration = float(stamps[-1])
@@ -236,15 +275,23 @@ def run(arm, stamps, points):
             paused = PAUSE.exists()
             change = 2 * elapsed
             next_rate = max(0., rate - change) if paused else min(1., rate + change)
+            prior_progress = progress
             progress = min(duration, progress + (rate + next_rate) * .5 * elapsed)
             rate = next_rate
             target = np.array([np.interp(progress, stamps, column) for column in points.T])
-            feedback(target[:7], TRACKING_LIMIT_RAD)
-            robot.update_desired_joint_positions(torch.tensor(target[:7], dtype=torch.float32))
+            _, _, actual = feedback(target[:7], TRACKING_LIMIT_RAD)
+            observed_ns = time.monotonic_ns()
+            sent_target = torch.tensor(target[:7], dtype=torch.float32)
+            robot.update_desired_joint_positions(sent_target)
             width = GRIPPER_OPEN_WIDTH_M * (1 - target[7])
             if last_hand is None or abs(width - last_hand) >= .002:
                 hand.goto(width=float(width), speed=.04, force=10, blocking=False)
                 last_hand = width
+            if hand_telemetry is not None and not paused and rate > 0 and progress > prior_progress:
+                closure = hand_telemetry.poll()
+                if closure is not None:
+                    telemetry.emit(actual, closure, sent_target.tolist(),
+                                   closure_from_command(1. - last_hand / GRIPPER_OPEN_WIDTH_M), observed_ns=observed_ns)
             if paused and rate == 0:
                 settle(target[:7], "pause point")
                 report("playback_paused", position_s=progress, duration_s=duration, side=arm.side)
@@ -266,5 +313,14 @@ def run(arm, stamps, points):
             if policy:
                 robot.terminate_current_policy()
         finally:
-            stop_vendor(children)
+            try:
+                stop_vendor(children)
+            finally:
+                try:
+                    if telemetry_channel is not None:
+                        telemetry_channel.close()
+                    if telemetry is not None:
+                        telemetry.close()
+                except Exception:
+                    pass  # Observability cleanup cannot mask the playback result.
     report("playback_completed", side=arm.side, duration_s=duration)
