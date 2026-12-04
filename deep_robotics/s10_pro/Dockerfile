@@ -21,7 +21,7 @@ FROM ${ROS_BASE_IMAGE} AS runtime-dependencies
 ARG UBUNTU_MIRROR
 ARG PYPI_MIRROR=https://pypi.org/simple/
 RUN set -eu; missing=""; \
-    for package in alsa-utils ca-certificates curl ffmpeg openssh-client python3-pip ros-humble-rmw-fastrtps-cpp sshpass; do \
+    for package in alsa-utils ca-certificates ffmpeg openssh-client python3-pip ros-humble-rmw-fastrtps-cpp sshpass; do \
         if [ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)" != "install ok installed" ]; then \
             missing="$missing $package"; \
         fi; \
@@ -45,9 +45,7 @@ COPY --from=published-model /work/deep_robotics/s10_pro/resource/models/yolo26n-
 FROM runtime-dependencies AS model-input-url
 ARG S10_DEPTH_MODEL_URL
 RUN set -eu; mkdir -p /model; \
-    curl -fSL --retry 3 --retry-delay 2 --max-time 180 \
-        -H "Accept: application/octet-stream" -H "User-Agent: s10-pro-driver-build" \
-        "${S10_DEPTH_MODEL_URL}" -o /model/source.onnx && \
+    python3 -c 'import sys, urllib.request; req = urllib.request.Request(sys.argv[1], headers={"Accept": "application/octet-stream", "User-Agent": "s10-pro-driver-build"}); open("/model/source.onnx", "wb").write(urllib.request.urlopen(req, timeout=180).read())' "${S10_DEPTH_MODEL_URL}" && \
     echo "6583ec12521a7e75eacb209db63393158c7e0e772cda9fdad8c8c0fe74af2a1e  /model/source.onnx" | sha256sum -c -
 
 # BuildKit resolves only the selected model source.
