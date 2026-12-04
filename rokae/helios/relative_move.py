@@ -15,9 +15,11 @@ from .relative_controller import Limits
 
 
 class HeliosRelativeMove(RelativeMotionRuntime):
-    NAME = "loco_relative_move"
+    PREFIX = "loco_relative_move"
+    NAME = PREFIX
 
-    def __init__(self, config, link=None, notify=acp_notify):
+    def __init__(self, plugin_config, namespace=None, executor=None, *, link=None, notify=acp_notify):
+        config = plugin_config
         super().__init__(config, link=link, notify=notify)
         if _number(config, "relative_confidence_min", 0.5) < 0:
             raise ValueError("relative_confidence_min must be nonnegative")
@@ -72,7 +74,7 @@ class HeliosRelativeMove(RelativeMotionRuntime):
         }
         return [
             tool(
-                self.NAME,
+                self.PREFIX,
                 "actuator",
                 "Translate forward/left from the starting pose, then turn "
                 "and verify the settled endpoint using chassis feedback.",
@@ -83,7 +85,10 @@ class HeliosRelativeMove(RelativeMotionRuntime):
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
-        if action in ("stop", "stop_move"):
+        if action == "stop":
+            self._stop_motion()
+            return {"state": "idle"}
+        if action == "stop_move":
             result = self._stop_motion()
             return {**result, "state": "idle" if result["stopped"] else "stopping"}
         if action in ("status", "info"):

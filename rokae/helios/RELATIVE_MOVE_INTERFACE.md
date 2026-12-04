@@ -9,7 +9,13 @@ Use `loco_relative_move` to reach a pose relative to the starting body. The tran
 | `status` | None | Current phase, target, latest error, source and confidence while running. The last terminal result remains available after completion. |
 | `stop_move` | None | Cancel the current base action. The active slot remains occupied until completion or confirmed worker termination. |
 
-Motion requires `HELIOS_CHASSIS_MOTION_ENABLED=1`. Lateral motion requires `HELIOS_CHASSIS_ALLOW_LATERAL=1`. With lateral disabled, the card rejects nonzero Y input and emits zero lateral speed throughout, including corrections. Unreachable transverse error is reported. A zero displacement and zero turn verify the current settled pose. Core's interrupt hook invokes `stop_move`.
+Motion requires `HELIOS_CHASSIS_MOTION_ENABLED=1`. Lateral motion requires `HELIOS_CHASSIS_ALLOW_LATERAL=1`. With lateral disabled, the card rejects nonzero Y input and emits zero lateral speed throughout, including corrections. Unreachable transverse error is reported. A zero displacement and zero turn verify the current settled pose. Core's interrupt hook invokes `stop_move`. A canvas lifecycle `stop` returns `idle` immediately after requesting cancellation. The runtime keeps the base busy until it receives the terminal result or confirms worker termination.
+
+## Runtime storage
+
+The ARM64 vendor modules require CPython 3.12. The ROS driver runs on Python 3.10, so the motion worker uses a private interpreter. The two pinned archives contribute 137,028,618 bytes (130.68 MiB) of installed regular-file content: 55,880,284 bytes from the SDK's `base_sdk/lib` tree and 81,148,334 bytes from Python. Docker layer compression and filesystem overhead affect the final image size.
+
+For CPython 3.12.16 on aarch64 Linux GNU, `install_only_stripped` is the smallest archive in the pinned release (29,440,910 bytes downloaded). The build verifies both archives by SHA-256 and tests the vendor imports with that interpreter. [Upstream release assets](https://github.com/astral-sh/python-build-standalone/releases/tag/20261110)
 
 ## Coordinate frames and feedback
 

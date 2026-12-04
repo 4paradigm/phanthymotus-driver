@@ -334,6 +334,28 @@ def card(config=None):
     return relative, link, notes
 
 
+def test_standard_plugin_constructor_and_tool_prefix():
+    from rokae.helios.relative_move import HeliosRelativeMove
+
+    relative = HeliosRelativeMove(plugin_config={}, namespace="helios", executor=object())
+    assert relative.get_tools()[0]["name"] == relative.PREFIX == "loco_relative_move"
+
+
+def test_canvas_stop_returns_idle_while_physical_cancellation_is_pending():
+    relative, link, notes = card()
+    try:
+        move = relative.dispatch("rotate", {"angle_deg": 30})
+        assert relative.dispatch("stop", {})["state"] == "idle"
+        assert link.sent[-1] == {"op": "stop"}
+        assert not notes
+        assert "error" in relative.dispatch("move", {"x_m": 0.5})
+        relative._on_move_done(move["action_id"], "cancelled", "", details={"stop_reason": "cancelled"})
+        assert notes[-1][:2] == (move["action_id"], "cancelled")
+        assert relative.dispatch("status", {})["state"] == "idle"
+    finally:
+        relative.stop()
+
+
 def test_standalone_card_rejects_overlapping_motion_and_completes():
     from common.vendor_runtime import DriverBundle
     relative, link, notes = card()
