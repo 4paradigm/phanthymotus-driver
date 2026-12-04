@@ -195,6 +195,7 @@ FULL_PLUGINS = {
     "mc_mode": {"enabled": True},
     "loco": {"enabled": True}, "arm_control": {"enabled": True},
     "hand_control": {"enabled": True}, "head_control": {"enabled": True},
+    "tabletop_grasp": {"enabled": True},
     "waist_control": {"enabled": True},
     "motion_play": {"enabled": True}, "tts": {"enabled": True},
     "audio": {"enabled": True, "max_volume": 70},
@@ -408,7 +409,7 @@ class ToolInventoryTests(unittest.TestCase):
         expected_actuators = {
             "mc_mode", "loco", "arm_control", "hand_control", "head_control",
             "waist_control", "motion_play", "tts", "audio", "interaction",
-            "face_play", "skill_play", "controlled_spatial", "auto_charging",
+            "face_play", "skill_play", "controlled_spatial", "auto_charging", "tabletop_grasp",
         }
         for name in expected_actuators:
             self.assertEqual(by_name[name], "actuator", f"'{name}' must be an actuator tool")
@@ -582,6 +583,7 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertEqual(len(depth_pub.published), 1, "depth frame must be compressed and published")
         out = depth_pub.published[0]
         self.assertEqual(out.format, "16UC1; compressedDepth zlib")
+        self.assertIs(out.header, msg.header)
         self.assertEqual(zlib.decompress(out.data), depth.tobytes())
         self.assertLess(len(out.data), len(depth.tobytes()))
 
