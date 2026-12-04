@@ -16,6 +16,7 @@ class TeachTests(unittest.TestCase):
         self.unknown = False
         self.reject_disable = False
         self.commands = []
+        self.notifications = []
         self.pose = [0.] * 14
         self.names = [str(index) for index in range(14)]
         nodes = SimpleNamespace(rpc=SimpleNamespace(arm_compliance=self.compliance),
@@ -23,7 +24,7 @@ class TeachTests(unittest.TestCase):
         self.card = Teach(nodes, {"data_dir": directory.name},
                           {"left": self.names[:7], "right": self.names[7:]}, {},
                           lambda *_: (-2, 2), lambda *_: None, lambda *args: args,
-                          lambda *_: {})
+                          lambda *_: {}, self.notify)
         self.done = threading.Event()
         self.feed_thread = threading.Thread(target=self.feed)
         self.feed_thread.start()
@@ -54,6 +55,18 @@ class TeachTests(unittest.TestCase):
         self.pose = list(positions.values())
         self.commands.append(self.pose)
 
+    def notify(self, action_id, status, detail, tool):
+        self.notifications.append((action_id, status, detail, tool, self.enabled))
+
+    def assert_terminal(self, action_id, status, action, *, compliance=False):
+        self.wait(lambda: any(event[0] == action_id for event in self.notifications))
+        [(identifier, outcome, detail, tool, enabled)] = [
+            event for event in self.notifications if event[0] == action_id
+        ]
+        self.assertEqual((identifier, outcome, tool, enabled), (action_id, status, "teach", compliance))
+        self.assertEqual((detail["action"], detail["name"]), (action, "挥手"))
+        return detail
+
     def wait(self, predicate):
         deadline = time.monotonic() + 2
         while not predicate() and time.monotonic() < deadline:
@@ -64,30 +77,45 @@ class TeachTests(unittest.TestCase):
         return self.card.dispatch(action, {"name": "挥手"})
 
     def record(self):
-        self.call("record")
+        action_id = self.call("record")["action_id"]
         self.wait(lambda: self.card.frames and len(self.card.frames) >= 6)
+        self.assertTrue(action_id.startswith("teach_record_"))
+        self.assertFalse(any(event[0] == action_id for event in self.notifications))
+        return action_id
+
+    def test_completion_schema(self):
+        schema = self.card.get_tool()[3]
+        self.assertEqual(schema["x-completion"]["actions"], ["record", "play"])
+        self.assertGreater(schema["x-completion"]["timeout"], self.card.MAX_TRAJECTORY_S)
+        self.assertEqual(schema["x-hooks"]["on_interrupt_motion"], {"action": "abort"})
 
     def test_roundtrip(self):
-        self.record()
+        record_id = self.record()
         result = self.call("save")
         self.assertFalse(self.enabled)
         self.assertGreaterEqual(result["points"], 6)
+        terminal = self.assert_terminal(record_id, "completed", "record")
+        self.assertEqual(terminal["points"], result["points"])
         self.assertEqual(self.call("list")["names"], ["挥手"])
         self.assertEqual(self.call("info")["points"], result["points"])
-        self.call("play")
-        self.wait(lambda: self.card.worker is None)
+        play_id = self.call("play")["action_id"]
+        self.assertTrue(play_id.startswith("teach_play_"))
+        self.assert_terminal(play_id, "completed", "play")
         self.assertEqual(self.card.state, "idle", self.card.result)
         self.assertGreater(len(self.commands), 2)
         self.call("delete")
         self.assertEqual(self.call("list")["names"], [])
 
     def test_abort_and_feedback_loss(self):
-        self.record()
+        record_id = self.record()
         self.call("abort")
+        self.assert_terminal(record_id, "cancelled", "record")
         self.assertFalse(self.enabled)
-        self.record()
+        next_id = self.record()
+        self.assertNotEqual(record_id, next_id)
         self.done.set()
-        self.wait(lambda: self.card.worker is None)
+        terminal = self.assert_terminal(next_id, "error", "record")
+        self.assertIn("arm feedback stale", terminal["error"])
         self.assertEqual(self.card.state, "error")
         self.assertFalse(self.enabled)
         self.assertFalse(list(Path(self.card.directory).glob("*.json")))
@@ -98,9 +126,10 @@ class TeachTests(unittest.TestCase):
         for phase, distance in (("approaching", .1), ("playing", 0)):
             self.pose = [distance] * 14
             self.wait(lambda: self.card.fresh()[0] == distance)
-            self.call("play")
+            play_id = self.call("play")["action_id"]
             self.wait(lambda: self.card.state == phase)
             self.call("abort")
+            self.assert_terminal(play_id, "cancelled", "play")
             count = len(self.commands)
             time.sleep(.03)
             self.assertEqual(len(self.commands), count)
@@ -108,13 +137,14 @@ class TeachTests(unittest.TestCase):
 
     def test_unconfirmed_compliance(self):
         self.unknown = True
-        self.call("record")
-        self.wait(lambda: self.card.worker is None)
+        action_id = self.call("record")["action_id"]
+        self.assert_terminal(action_id, "error", "record")
         self.assertFalse(self.enabled)
         self.unknown = False
-        self.record()
+        action_id = self.record()
         self.reject_disable = True
         self.assertEqual(self.call("abort")["state"], "fault")
+        self.assertEqual(self.assert_terminal(action_id, "error", "record", compliance=True)["state"], "fault")
         with self.assertRaises(ValueError):
             self.call("record")
         self.reject_disable = False
@@ -123,6 +153,7 @@ class TeachTests(unittest.TestCase):
     def test_write_failure_closes_compliance(self):
         self.card.directory = self.card.directory / "file"
         self.card.directory.touch()
-        self.record()
+        action_id = self.record()
         self.assertIn("error", self.call("save"))
+        self.assertIn("error", self.assert_terminal(action_id, "error", "record"))
         self.assertFalse(self.enabled)

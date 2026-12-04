@@ -10,10 +10,14 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 
 class Teach:
-    def __init__(self, nodes, config, joints, limits, limit_for, motion_gate, tool, schema):
+    MAX_TRAJECTORY_S = 600
+    COMPLETION_TIMEOUT_S = 750
+
+    def __init__(self, nodes, config, joints, limits, limit_for, motion_gate, tool, schema, notify):
         self.nodes = nodes
         self.names = joints["left"] + joints["right"]
         self.limits = [limit_for(name, limits) for name in self.names]
@@ -28,12 +32,18 @@ class Teach:
         if self.on_value == self.off_value:
             raise ValueError("柔顺开启和关闭的回读值必须不同")
         self.motion_gate = motion_gate
+        self.notify = notify
         actions = {key: (["name"] if key in ("record", "play", "info", "delete") else [], label)
                    for key, label in (("record", "按名开始拖动录制"), ("save", "结束并保存"),
                                       ("play", "缓速回起点并回放"), ("abort", "中止并关闭柔顺"),
                                       ("info", "动作详情"), ("list", "动作列表"), ("delete", "删除动作"),
                                       ("status", "当前状态及最近结果"))}
         definition = schema(actions, {"name": {"type": "string"}})
+        definition["x-completion"] = {"actions": ["record", "play"], "timeout": self.COMPLETION_TIMEOUT_S}
+        definition["x-hooks"] = {
+            "on_interrupt_motion": {"action": "abort"},
+            "on_interrupt_all": {"action": "abort"},
+        }
         definition["x-resource"] = ["arm_l", "arm_r"]
         self.definition = tool("teach", "actuator", "A3 双臂拖动示教", definition)
         self.lock = threading.RLock()
@@ -104,7 +114,7 @@ class Teach:
                         self.origin = stamp
                     elapsed = stamp - self.origin
                     if elapsed >= len(self.frames) * 0.01 - 0.001:
-                        if elapsed > len(self.frames) * 0.01 + 0.009 or elapsed > 600:
+                        if elapsed > len(self.frames) * 0.01 + 0.009 or elapsed > self.MAX_TRAJECTORY_S:
                             raise ValueError("recording cadence or duration exceeded")
                         self.frames.append([elapsed, pose])
             except (AttributeError, KeyError, TypeError, ValueError) as exc:
@@ -143,9 +153,10 @@ class Teach:
 
     def validate(self, data):
         frames = data["frames"]
-        if (data["joints"] != self.names or data["unit"] != "rad" or not 2 <= len(frames) <= 60001
+        if (data["joints"] != self.names or data["unit"] != "rad"
+                or not 2 <= len(frames) <= self.MAX_TRAJECTORY_S * 100 + 1
                 or data["points"] != len(frames) or frames[0][0] != 0
-                or data["duration_s"] != frames[-1][0] or frames[-1][0] > 600):
+                or data["duration_s"] != frames[-1][0] or frames[-1][0] > self.MAX_TRAJECTORY_S):
             raise ValueError("invalid trajectory metadata")
         previous = None
         for stamp, pose in frames:
@@ -214,7 +225,7 @@ class Teach:
             previous = now
             deadline = max(deadline + 0.01, now + 0.005)
 
-    def run(self, action, path):
+    def run(self, action, path, action_id):
         result = {}
         recorded = datetime.now(timezone.utc).isoformat()
         frames = []
@@ -232,7 +243,10 @@ class Teach:
                     with self.sample_lock:
                         self.frames = frames
                     self.state = "recording"
+                    deadline = time.monotonic() + self.MAX_TRAJECTORY_S
                     while not self.cancel.wait(0.01):
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("recording duration exceeded")
                         self.fresh()
                 else:
                     data = json.loads(path.read_text(encoding="utf8"))
@@ -263,11 +277,21 @@ class Teach:
                         result["error"] = str(exc)
                 self.result = result
                 self.state = "fault" if self.fault else "error" if "error" in result else "idle"
+                if "error" in result:
+                    status = "error"
+                elif self.cancel.is_set() and not self.save_requested:
+                    status = "cancelled"
+                else:
+                    status = "completed"
+                detail = dict(result, action=action, name=path.stem, state=self.state)
                 self.worker = None
+            self.notify(action_id, status, detail, "teach")
 
     def dispatch(self, action, args):
         with self.lock:
-            if action in ("status", "start") or action == "info" and "name" not in args:
+            if action == "start":
+                return {"state": "ready"}
+            if action == "status" or action == "info" and "name" not in args:
                 return dict(self.result, state=self.state)
             if action == "list":
                 return {"names": sorted(path.stem for path in self.directory.glob("*.json"))}
@@ -293,9 +317,10 @@ class Teach:
                 self.result = {}
                 self.cancel.clear()
                 self.save_requested = False
-                self.worker = threading.Thread(target=self.run, args=(action, path), daemon=True)
+                action_id = f"teach_{action}_{uuid4().hex}"
+                self.worker = threading.Thread(target=self.run, args=(action, path, action_id), daemon=True)
                 self.worker.start()
-                return {"state": "starting", "name": path.stem}
+                return {"state": "starting", "name": path.stem, "action_id": action_id}
             if action not in ("abort", "stop", "save"):
                 raise ValueError("unknown teach action")
             if action == "save" and (self.state != "recording" or self.cancel.is_set()):

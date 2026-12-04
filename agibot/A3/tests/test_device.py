@@ -687,6 +687,8 @@ class StartStopLifecycleTests(unittest.TestCase):
             result = plugin.dispatch(action, {"_tool_name": tool_name})
             self.assertIsInstance(result, dict, f"{tool_name}.dispatch({action!r}) must return a dict")
             self.assertIn("state", result, f"{tool_name}.dispatch({action!r}) must report a state")
+            if tool_name == "teach":
+                self.assertEqual(result, {"state": "ready" if action == "start" else "idle"})
 
         for topic, pub in nodes.robot.publishers.items():
             self.assertEqual(

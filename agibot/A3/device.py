@@ -4669,7 +4669,7 @@ def build_plugins(config, namespace, ros2):
     if enabled("teach"):
         from agibot.A3.teaching import Teach
         nodes.teach = Teach(nodes, plugins_cfg["teach"], ARM_JOINTS, ARM_JOINT_LIMITS,
-                            _joint_limit, _motion_gate, tool, action_schema)
+                            _joint_limit, _motion_gate, tool, action_schema, _acp_notify)
         plugins["teach"] = nodes.teach
         for name in ("arm_control", "motion_play", "skill_play"):
             if name in plugins:
