@@ -382,3 +382,11 @@ speaker发现两个可复现缺陷：_chunk争用生命周期/远端info锁，�
 ## 2026-12-05 固定头部显示标识
 
 按用户要求URDF在prismatic_link上增加固定头部轮廓（18cm宽、22cm高，底部位于躯干坐标z=.16m），仅近似示意非测量外形。骨架renderer忽略visual几何，因此用6个fixed辅助连杆形成颈部/矩形轮廓；无执行器、反馈、碰撞几何，不更改原19个运动关节或双臂链。随躯干升降固定安装，不可单独运动。35项模型/关节回归通过（包含随机FK等价），diff检查通过。Jetson备份~/cruzr-y1-backups/20261205-head-marker/，更新URDF并重启；需重新打开关节图加载新模型，无运动测试，未构建镜像。
+
+## 2026-12-05 mic再次现场对照：系统录音机也近静音
+
+用户在旁持续说话/轻敲，疑似麦克风位于颈下背后和交互板背后。三轮原始采集均无明显响应：Main Mic16k左右AC RMS14.93/2.80、峰159/38；Hands Free Mic16k14.76/2.77、峰158/38；Main Mic48k18.63/3.08、峰172/48。非双声道相消，Android microphone mute全部false，USB枚举仅触摸屏/HUB，无USB音频；Jetson仅内置HDA/APE，导航板无音频采集入口。采集时ALSA RUNNING且指针推进，Capture MIC=Main Mic；DAPM Mic Jack/HiFi Capture显示Off、bias Standby，但定制codec可能手工管理供电，不能凭该状态断言故障原因。
+
+发现系统com.android.soundrecorder并打开供用户手动录音。第一段4.09秒AAC44.1k单声道，解码mono16k峰9、AC RMS.99。用户随后明确再录13.49秒、对两个位置说话/轻敲并保存，文件Documents/Records/recording_20261205035059.m4a；逐秒AC RMS.74～3.49、峰最大45，系统路径也接近静音。该对照绕过driver、tinycap及RPC，说明当前所选交互板模拟输入没有正常采到现场声源，不是前端波形或驱动格式单独造成。仍不能区分接线/未启用硬件通路/麦克风接在另一模块，需确认实物接口或厂家输入定义，不能宣称已修复拾音。
+
+未改代码、增益、系统授权或原厂服务，无运动/播放测试。所有driver诊断录音副本已从Jetson /tmp删除，原始tinycap文件已删除，用户主动保存的两段系统录音保留在Android；录音停止、无tinycap/tinyplay进程，mic路由恢复OFF。未更改框架/前端。
