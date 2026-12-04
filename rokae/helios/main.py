@@ -14,6 +14,7 @@ from common.vendor_runtime import DriverBundle, load_config, make_handler, resol
 from .device import HeliosJoints
 from .battery import HeliosBattery
 from .camera import HeliosCamera
+from .depth import create_depth_card
 from .imu import HeliosImu
 
 
@@ -28,9 +29,11 @@ def main():
     executor = SingleThreadedExecutor(context=context)
     ros2 = SimpleNamespace(ctx_core=context, executor_core=executor)
     namespace = resolve_namespace(config)
+    depth_card = create_depth_card(config, ros2, namespace)
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2),
                HeliosCamera(config, namespace, ros2),
+               depth_card,
                HeliosImu(config, namespace, ros2)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
@@ -53,8 +56,9 @@ def main():
         print(f"[helios] read-only joints/battery/camera/imu MCP listening on 127.0.0.1:{port}", flush=True)
         server.serve_forever()
     finally:
-        executor.shutdown()
         bundle.stop_all()
+        depth_card.join()
+        executor.shutdown()
         server.server_close()
         rclpy.shutdown(context=context)
 
