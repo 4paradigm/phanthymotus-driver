@@ -77,8 +77,8 @@ plugins:
   loco:
     enabled: true
     # vx 前后（-0.5 至 +1 m/s）、vy 左右（±0.3 m/s），实际速度范围受当次固件限速约束。
-    # vyaw 为角速度（±45°/s），duration ∈ (0,60] 秒必填，到时减速停下后回报 ACP。
-    # 速度帧使用 SAFE / NAVIGATION / 20 Hz，三个速度都按固件限速换算成比例下发。
+    # vyaw 是相对转角（±180°）。平移时 duration ∈ (0,60] 秒，vyaw/duration 须在 ±45°/s 和固件限速内。
+    # 到时平移减速，可继续修正朝向最多 6 秒。原地转动可省略 duration。转角由腿部里程计确认到位、停稳后回报 ACP。
   arm_control:
     enabled: true
     # Also carries arm compliance enable/disable/check (former arm_compliance card).
