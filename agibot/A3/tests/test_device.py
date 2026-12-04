@@ -3685,6 +3685,31 @@ class SpatialMapTests(unittest.TestCase):
             np.testing.assert_array_equal(floor[:, :2], [[0.5, -0.5], [0.5, -1.5]])
             np.testing.assert_array_equal(walls[:, :2], [[1.5, -1.5]])
 
+    def test_saved_rgb_map_does_not_render_white_padding_as_walls(self):
+        import numpy as np
+        from PIL import Image
+
+        pixels = [[255, 255, 255, 255],
+                  [255, 229, 255, 255],
+                  [255, 229, 166, 255],
+                  [255, 255, 255, 255]]
+        image = Image.fromarray(np.asarray(pixels, dtype=np.uint8)).convert("RGB")
+        png = BytesIO()
+        image.save(png, format="PNG")
+        saved = {"map_data": base64.b64encode(png.getvalue()).decode(),
+                 "width": 4, "height": 4, "resolution": 1}
+        floor, walls, _ = self.plugin._grid_layers(saved, np)
+        np.testing.assert_array_equal(floor[:, :2], [[1.5, -1.5], [1.5, -2.5]])
+        np.testing.assert_array_equal(walls[:, :2], [[2.5, -2.5]])
+
+        # White can encode a real wall in the canonical live-map palette.
+        live_png = self._png((3, 1), [0, 127, 255])
+        live = self.plugin._decode_live_map({
+            "map_info": {"width": 3, "height": 1, "resolution": 1}, "map_data": live_png,
+        })
+        _, live_walls, _ = self.plugin._grid_layers(live, np)
+        np.testing.assert_array_equal(live_walls[:, :2], [[2.5, -0.5]])
+
     def test_thin_wall_survives_point_budget(self):
         import numpy as np
         grid = np.full((3, 50), 127, np.uint8)

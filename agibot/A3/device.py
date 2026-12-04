@@ -5343,7 +5343,7 @@ class SpatialMapPlugin:
         return None
 
     @staticmethod
-    def _decode_sdk_grid(encoded, info, np):
+    def _decode_sdk_grid(encoded, info, np, *, saved_map=False):
         from PIL import Image
 
         width, height = int(info.get("width", 0)), int(info.get("height", 0))
@@ -5351,12 +5351,20 @@ class SpatialMapPlugin:
         raw = base64.b64decode(encoded, validate=True)
         with Image.open(BytesIO(raw), formats=["PNG"]) as image:
             _require(image.size == (width, height), "PNG 尺寸与地图元数据不一致")
-            grid = np.asarray(image.convert("L"))
+            gray = image.convert("L")
             if "A" in image.getbands() or "transparency" in image.info:
                 alpha = np.asarray(image.convert("RGBA").getchannel("A"))
                 # Transparent pixels are outside the map, even when their RGB is nonzero.
-                grid = np.where(alpha == 0, 0, grid)
-            return grid
+                return np.where(alpha == 0, 0, np.asarray(gray))
+            if saved_map and image.mode == "RGB":
+                # The ADU saved-map palette uses white for unknown space, light gray
+                # for free space, and dark gray for obstacles. Keep other palettes intact.
+                colors = {value for _, value in gray.getcolors(maxcolors=3) or ()}
+                if colors <= {166, 229, 255} and colors & {166, 229}:
+                    palette = list(range(256))
+                    palette[255], palette[229], palette[166] = 0, 127, 255
+                    gray = gray.point(palette)
+            return np.asarray(gray)
 
     @staticmethod
     def _sdk_grid_transform(info, origin_u, origin_v):
@@ -5411,7 +5419,7 @@ class SpatialMapPlugin:
         if not isinstance(grid, np.ndarray):
             grid = cls._extract_grid(data)
         if grid is None and isinstance(data.get("map_data"), str) and data["map_data"]:
-            grid = cls._decode_sdk_grid(data["map_data"], data, np)
+            grid = cls._decode_sdk_grid(data["map_data"], data, np, saved_map=True)
             resolution, origin_x, origin_y = cls._sdk_grid_transform(
                 data, data.get("origin_x", 0), data.get("origin_y", 0))
         else:
