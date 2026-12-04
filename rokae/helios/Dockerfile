@@ -41,15 +41,27 @@ RUN python3 -c "import urllib.request as u; u.urlretrieve('${SDK_PYTHON_URL}', '
     && rm /tmp/sdk-python.tar.gz /tmp/vmr-sdk.tar.gz \
     && PYTHONPATH=/opt/vmr-sdk/lib LD_LIBRARY_PATH=/opt/vmr-sdk/lib /opt/sdk-python/bin/python3.12 -BP \
        -c 'from odometry import has_odom_dev, odom_state; from py_client_common import ClientConfig, init_client'
+# Shared VMR libraries are already present. Install only the lidar binding and client.
+ARG VMR_LIDAR_URL=https://github.com/Ls12325/phanthymotus-driver/releases/download/helios-vmr-lidar-8f63c18a6bc9/vmr-lidar-runtime-linux-aarch64-cp312.tar.gz
+ARG VMR_LIDAR_SHA256=8f63c18a6bc99f61d062cdd10506ac24df0ad6fa2928faf526337906c2018477
+RUN --mount=type=bind,source=build_fetch.py,target=/tmp/build_fetch.py \
+    python3 /tmp/build_fetch.py /tmp/vmr-lidar.tar.gz "${VMR_LIDAR_SHA256}" "${VMR_LIDAR_URL}" \
+        "https://api.github.com/repos/Ls12325/phanthymotus-driver/releases/assets/825319663" \
+    && tar -xzf /tmp/vmr-lidar.tar.gz -C /opt/vmr-sdk \
+       lib/libclient_point_cloud.so lib/point_cloud.cpython-312-aarch64-linux-gnu.so \
+    && rm /tmp/vmr-lidar.tar.gz \
+    && PYTHONPATH=/opt/vmr-sdk/lib LD_LIBRARY_PATH=/opt/vmr-sdk/lib /opt/sdk-python/bin/python3.12 -BP \
+       -c 'from point_cloud import has_point_cloud_dev, point_cloud_pub; from py_client_common import ClientConfig, init_client'
 COPY common/__init__.py common/vendor_runtime.py common/logsafe.py common/camera_info.py common/odom.py /driver/common/
 COPY __init__.py main.py device.py model.py feedback.py battery.py camera.py camera_capture.py chassis_battery_pb2.py config.yaml driver.yaml /driver/rokae/helios/
 COPY odometry.py chassis_pose_pb2.py sdk_odometry.py sdk_odometry_worker.py /driver/rokae/helios/
 COPY imu.py imu_orbbec.py imu_orientation.py /driver/rokae/helios/
+COPY lidar.py sdk_lidar_worker.py /driver/rokae/helios/
 COPY resource/ /driver/rokae/helios/resource/
 COPY deploy/ /deploy/
 ENV PYTHONPATH=/driver PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 videorate >/dev/null \
     && test -f /opt/orbbec-sdk/libOrbbecSDK.so.2.9.3 && test -f /opt/orbbec-sdk/OrbbecSDKConfig.xml \
-    && /bin/bash -c 'source /opt/ros/humble/setup.bash && python3 -c "import rokae.helios.main; import rclpy"'
+    && /bin/bash -c 'source /opt/ros/humble/setup.bash && python3 -c "import rokae.helios.main; import rclpy; from sensor_msgs.msg import PointCloud2"'
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && exec python3 -m rokae.helios.main"]
