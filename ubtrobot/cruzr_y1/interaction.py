@@ -82,14 +82,17 @@ class SpeakerPlugin:
         try:
             while not event.is_set():
                 try: raw = self.buffer.get(timeout=.1)
-                except queue.Empty: raw = b''  # renew host lease while waiting for TTS
+                except queue.Empty:
+                    raw = b''  # renew host lease while waiting for TTS
+                    deadline = time.monotonic()
                 if event.is_set(): break
                 android_call('speaker.push', session=session, sequence=sequence,
                              pcm_b64=base64.b64encode(raw).decode())
                 sequence += 1
                 self.frames += bool(raw)
-                deadline = max(deadline, time.monotonic())+len(raw)/32000
-                event.wait(max(0, deadline-time.monotonic()))
+                deadline += len(raw)/32000
+                if deadline < time.monotonic()-.1:deadline=time.monotonic()
+                event.wait(max(0, deadline-time.monotonic()-.1))
         except Exception as exc:
             self.error = type(exc).__name__+': '+str(exc)[:160]
             event.set()

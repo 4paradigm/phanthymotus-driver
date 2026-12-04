@@ -230,21 +230,33 @@ class BaseDrivePlugin(BaseDriveAdapter):
         self._lock = threading.RLock()
 
     def get_tool(self):
-        out = super().get_tool()
-        schema = out["inputSchema"]
-        schema["properties"].update(
-            vyaw={**schema['properties']['wz']},
-            duration={"type":"number","exclusiveMinimum":0,"maximum":60,
-                      "description":"持续时间，秒；范围 0 < duration <= 60。"})
-        schema["properties"]["action"]["enum"] += ["move", "stop_move"]
-        schema["x-action-params"].update(
-            move={"params": ["vx", "vy", "vyaw", "duration", "confirm_motion"],
-                  "description": "按 body 速度执行限时移动；vx/vy 为 m/s，vyaw 为 deg/s，0<duration<=60 秒；反馈静止后 ACP 完成。"},
-            stop_move={"params": [], "description": "停止本卡移动；不代表停止导航技能。"})
-        schema["x-completion"] = {"actions": ["move"], "timeout": 75}
-        return out
+        angular = math.degrees(self._max_angular)
+        props = {
+            'vx':{'type':'number','minimum':-self._max_linear,'maximum':self._max_linear,'default':0,
+                  'description':f'本体前向速度，m/s；平移合速度 <= {self._max_linear:g}。'},
+            'vy':{'type':'number','minimum':-self._max_linear,'maximum':self._max_linear,'default':0,
+                  'description':f'本体左向速度，m/s；平移合速度 <= {self._max_linear:g}。'},
+            'vyaw':{'type':'number','minimum':-angular,'maximum':angular,'default':0,
+                    'description':f'逆时针角速度，deg/s；范围 ±{angular:.4f}。'},
+            'duration':{'type':'number','minimum':-1,'maximum':10,
+                        'description':'运动时长，秒；0.1–10，或 -1 持续至 stop_move。'},
+            'x':{'type':'number','description':'相对机身 X 位移，米；合位移 <= 5m。'},
+            'y':{'type':'number','description':'相对机身 Y 位移，米；合位移 <= 5m。'},
+            'yaw':{'type':'number','description':'相对偏航转角，度；范围 [-180,180]，正值逆时针。'},
+            'speed':{'type':'string','enum':['low','medium','high'],'default':'low',
+                     'description':f'low/medium/high：限速的30%/60%/100%；最高{self._max_linear:g}m/s、{angular:.2f}deg/s。'}}
+        schema = action_schema({
+            'start':([], '就绪，不发运动指令。'), 'stop':([], '停止本卡运动。'), 'info':([], '读取底盘状态与限速。'),
+            'move':(['vx','vy','vyaw','duration'], '本体速度运动，0.1–10秒或-1持续至stop_move；无避障。'),
+            'move_relative':(['x','y','yaw','speed'], '按里程计反馈完成相对机身位移/角度，米/度；无避障。'),
+            'stop_move':([], '取消本卡运动并等待停车反馈，不制动其他卡片导航。')}, props)
+        schema.update({'x-resource':'base','x-is-dangerous':True,
+                       'x-completion':{'actions':['move','move_relative'],'timeout':180},
+                       'x-hooks':{'on_interrupt_motion':{'action':'stop_move'},'on_interrupt_all':{'action':'stop_move'}}})
+        return tool('base_drive','actuator','Y1全向底盘；角度制，速度/相对位移接口与Kuavo 5-W一致，无避障。',schema)
 
     def dispatch(self, action, args):
+        args = {**args, "confirm_motion":True}
         with self._lock:
             try:
                 if action in ("stop", "brake", "stop_move"):
@@ -276,14 +288,14 @@ class BaseDrivePlugin(BaseDriveAdapter):
                 if action == "move":
                     _require_confirmation(args)
                     duration = _finite_number(args.get("duration"), "duration")
-                    if not 0 < duration <= 60:
-                        raise ValueError("duration must be in (0,60] seconds")
-                    velocity = {k: _finite_number(args.get(k), k) for k in ("vx", "vy")}
-                    yaw_deg_s = _finite_number(args.get("vyaw"), "vyaw")
+                    if duration != -1 and not .1 <= duration <= 10:
+                        raise ValueError("duration must be -1 or in [0.1,10] seconds")
+                    velocity = {k: _finite_number(args.get(k,0), k) for k in ("vx", "vy")}
+                    yaw_deg_s = _finite_number(args.get("vyaw",0), "vyaw")
                     if abs(yaw_deg_s) > math.degrees(self._max_angular):
                         raise ValueError("vyaw exceeds configured driver cap (deg/s)")
                     velocity["wz"] = math.radians(yaw_deg_s)
-                    if abs(velocity["vx"]) > self._max_linear or abs(velocity["vy"]) > self._max_linear or abs(velocity["wz"]) > self._max_angular:
+                    if math.hypot(velocity["vx"],velocity["vy"]) > self._max_linear + 1e-9 or abs(velocity["wz"]) > self._max_angular + 1e-9:
                         raise ValueError("velocity exceeds configured driver cap")
                     ident, cancelled = "cruzr_move_" + uuid4().hex, threading.Event()
                     self.gate.claim(ident)
@@ -295,6 +307,21 @@ class BaseDrivePlugin(BaseDriveAdapter):
                         if self.gate.owner:
                             raise ValueError("base_busy:" + self.gate.owner)
                         return super().dispatch(action, args)
+                if action == 'move_relative':
+                    with self.gate.lock:
+                        if self.gate.owner:raise ValueError('base_busy:'+self.gate.owner)
+                    x,y,yaw = [_finite_number(args.get(k),k) for k in ('x','y','yaw')]
+                    if math.hypot(x,y)>5 or abs(yaw)>180:raise ValueError('relative_target_exceeds_5m_or_180deg')
+                    speed=args.get('speed','low')
+                    if speed not in ('low','medium','high'):raise ValueError('invalid_speed_preset')
+                    self._relative_frame=None
+                    initial=self._odom_pose()
+                    px,py,pa=initial
+                    target=(px+math.cos(pa)*x-math.sin(pa)*y,py+math.sin(pa)*x+math.cos(pa)*y,pa+math.radians(yaw))
+                    ident,cancelled='cruzr_move_'+uuid4().hex,threading.Event()
+                    self.gate.claim(ident);self._active=(ident,cancelled)
+                    threading.Thread(target=self._relative,args=(ident,cancelled,target,speed),daemon=True).start()
+                    return {'state':'moving','action_id':ident}
                 return super().dispatch(action, args)
             except (ValueError, WorkerError) as exc:
                 return {"state": "error", "error": str(exc)}
@@ -302,7 +329,7 @@ class BaseDrivePlugin(BaseDriveAdapter):
     def _move(self, ident, cancelled, duration, velocity):
         status, result = "completed", {}
         try:
-            deadline = time.monotonic() + duration
+            deadline = float("inf") if duration == -1 else time.monotonic() + duration
             while not cancelled.is_set() and time.monotonic() < deadline:
                 with self._lock:
                     if cancelled.is_set():
@@ -330,6 +357,69 @@ class BaseDrivePlugin(BaseDriveAdapter):
 
     def stop(self):
         return self.dispatch("stop", {})
+
+    def _odom_pose(self):
+        raw=self._worker.call('chassis.odometry')
+        frame=(raw.get('header') or {}).get('frame_id') or raw.get('frame_id')
+        if not isinstance(frame,str) or not frame:raise ValueError('odometry_frame_required')
+        previous=getattr(self,'_relative_frame',None)
+        if previous is not None and previous != frame:raise ValueError('odometry_frame_changed')
+        self._relative_frame=frame
+        pose=(raw.get('pose') or {}).get('pose') or {}
+        p,q=pose.get('position') or {},pose.get('orientation') or {}
+        x,y=[_finite_number(p.get(k),k) for k in ('x','y')]
+        qx,qy,qz,qw=[_finite_number(q.get(k),k) for k in ('x','y','z','w')]
+        if abs(qx*qx+qy*qy+qz*qz+qw*qw-1)>.05:raise ValueError('invalid_odometry_orientation')
+        return x,y,math.atan2(2*(qw*qz+qx*qy),1-2*(qy*qy+qz*qz))
+
+    def _relative(self,ident,cancelled,target,speed):
+        fraction={'low':.3,'medium':.6,'high':1.}[speed]
+        linear,angular=self._max_linear*fraction,self._max_angular*fraction
+        status,result='error',{}
+        try:
+            deadline=time.monotonic()+120
+            stable_since=None
+            best_distance=float('inf');last_progress=time.monotonic()
+            while not cancelled.is_set():
+                x,y,yaw=self._odom_pose()
+                dx,dy=target[0]-x,target[1]-y
+                angle=math.atan2(math.sin(target[2]-yaw),math.cos(target[2]-yaw))
+                distance=math.hypot(dx,dy)+abs(angle)*.2
+                if distance < best_distance-.005:
+                    best_distance=distance;last_progress=time.monotonic()
+                if time.monotonic()-last_progress>8:raise TimeoutError('relative_move_stalled')
+                if math.hypot(dx,dy)<=.02 and abs(angle)<=math.radians(1):
+                    stable_since=stable_since or time.monotonic()
+                    velocity={'vx':0.,'vy':0.,'wz':0.}
+                    if time.monotonic()-stable_since>=.5:break
+                else:
+                    stable_since=None
+                    scale=min(1.,linear/max(math.hypot(dx,dy),1e-9))
+                    wx,wy=dx*scale,dy*scale
+                    velocity={'vx':math.cos(yaw)*wx+math.sin(yaw)*wy,
+                              'vy':-math.sin(yaw)*wx+math.cos(yaw)*wy,
+                              'wz':max(-angular,min(angular,angle))}
+                if time.monotonic()>deadline:raise TimeoutError('relative_move_timeout')
+                with self._lock:
+                    if cancelled.is_set():break
+                    self._worker.call('chassis.drive',**velocity,watchdog_ms=self._watchdog_ms)
+                cancelled.wait(self._watchdog_ms/3000.)
+            self._worker.call('chassis.stop',if_driver_owned=True)
+            until=time.monotonic()+5
+            while self._worker.call('chassis.status').get('moving') is not False:
+                if time.monotonic()>until:raise RuntimeError('stop_not_confirmed')
+                time.sleep(.05)
+            status='cancelled' if cancelled.is_set() else 'completed'
+            result={'target':{'x_m':target[0],'y_m':target[1],'yaw_deg':math.degrees(target[2])}}
+            self.gate.release(ident)
+        except Exception as exc:
+            result={'error':str(exc),'physical_outcome':'unknown'}
+            try:self._worker.call('chassis.stop',if_driver_owned=True)
+            except Exception:pass
+        finally:
+            with self._lock:self._active=None
+            self.notify(ident,status,result,'base_drive')
+
 
 
 class BuiltinSkillPlugin:
@@ -478,27 +568,40 @@ class BuiltinSkillPlugin:
 
 
 class FactoryMotionPlugin(BuiltinSkillPlugin):
-    """Use the registered Motion skill, not an invented joint passthrough mode."""
+    """Curated, installed Y1 gestures; IDs stay behind the card boundary."""
+    GESTURES = {
+        'greetings':('挥手问候','avatar/greetings'),
+        'arms_down':('双臂下垂','avatar/avatar_downward'),
+        'ready':('双臂准备姿态','avatar/clamp_avatar_ready'),
+        'home':('双臂关节参考姿态（非标定）','avatar/avatar_home'),
+    }
+
     def __init__(self, config, worker, gate):
-        super().__init__(config, worker, 'arm', 'Motion', 'body', gate=gate)
+        super().__init__(config, worker, 'arm_gesture', 'Motion', 'body', gate=gate)
 
     def get_tool(self):
-        actions = {'execute': (['vendor_action_id', 'vendor_args', 'confirm_motion'],
-                               '通过原厂 Motion 技能执行已知动作 ID；保留原厂规划/反馈，不改控制器模式。'),
-                   'cancel': ([], '取消本卡创建的工作流，等待实际终态。'),
-                   'action_status': ([], '查询当前动作反馈。'),
-                   'list': ([], '读取 Motion 技能 schema。'), 'info': ([], '读取本卡当前动作。')}
-        schema = action_schema(actions, {'vendor_action_id': {'type':'string','minLength':1,'maxLength':256,'description':'原厂 Motion 目录中的 actionId，1–256 字符；先用 list 查询，不接受自定义动作名。'},
-                              'vendor_args': {'type':'object','description':'JSON 对象；仅填写 list 返回的该动作 schema 允许的字段与取值，无参数时填 {}。'}, 'confirm_motion': {'type':'boolean','description':'true/false；执行必须为 true，确认人员远离运动区域并准备急停。'}})
-        schema.update({'x-resource': ['base', 'torso', 'arm_l', 'arm_r'], 'x-is-dangerous': True,
-                       'x-completion': {'actions': ['execute'], 'timeout': 310}})
-        return tool('arm', 'actuator', 'Y1 原厂 Motion 工作流；任意关节位置 API 尚不能等同原厂动作规划接口。', schema)
+        schema=action_schema({
+            'start':([], '就绪，不执行动作。'), 'stop':([], '取消本卡工作流。'),
+            'execute':(['gesture'], '执行所选原厂双臂动作，等待真实终态。'),
+            'cancel':([], '取消本卡工作流。'), 'action_status':([], '查询本卡动作。'),
+            'list':([], '查看动作列表。'), 'info':([], '读取本卡状态。')},
+            {'gesture':{'type':'string','enum':list(self.GESTURES),
+                        'oneOf':[{'const':k,'title':v[0]} for k,v in self.GESTURES.items()],
+                        'description':'选择已安装的原厂动作；仅限下拉列表，不填写动作ID或任意JSON。'}})
+        schema.update({'x-resource':['base','torso','arm_l','arm_r'],'x-is-dangerous':True,
+                       'x-completion':{'actions':['execute'],'timeout':310},
+                       'x-hooks':{'on_interrupt_motion':{'action':'cancel'},'on_interrupt_all':{'action':'cancel'}}})
+        return tool('arm_gesture','actuator','Y1原厂双臂姿态/问候动作，不是任意关节角度控制。',schema)
 
-    def _instruction(self, args):
-        ident, payload = args.get('vendor_action_id'), args.get('vendor_args', {})
-        if not isinstance(ident, str) or not ident.strip() or len(ident) > 256 or not isinstance(payload, dict):
-            raise ValueError('valid_vendor_action_id_and_args_required')
-        return {'actionId': ident, 'args': payload, 'completionTimeoutMs': 30000}
+    def dispatch(self,action,args):
+        if action=='list':
+            return {'gestures':[{'value':k,'label':v[0]} for k,v in self.GESTURES.items()]}
+        return super().dispatch(action,{**args,'confirm_motion':True})
+
+    def _instruction(self,args):
+        gesture=args.get('gesture')
+        if gesture not in self.GESTURES:raise ValueError('select_gesture_from_list')
+        return {'actionId':self.GESTURES[gesture][1],'args':{},'completionTimeoutMs':30000}
 
     def _action_name(self):
         return 'execute'

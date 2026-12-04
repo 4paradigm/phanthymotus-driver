@@ -199,3 +199,20 @@ Jetson音频桥安装时生成32字节随机secret（64位hex）并保留于主�
 默认配置和工具参数改为 [-0.35,0.4]m；控制卡从原始模型读取限位并取配置/硬件交集，worker 在 SetTargets 前独立检查原始模型/硬件交集（含 hold）。配置/环境指定的自定义模型路径同时传给 reader。缺失/非 prismatic/无效/不相交模型禁止控制；超范围实测值仍读出并标记，但不会作为未经校验的 hold 指令下发。回归覆盖0.42/-0.38拒绝、精确边界、宽配置不得绕过模型、自定义更窄模型、无效模型和映射元数据。这轮不执行实机升降或声音测试。
 
 修复后125项离线回归、compileall、DDS检查通过；Jetson只读复测lift.info限位[-0.35,0.4]、实测0.3799994m且within_limits=true，工具schema和model映射一致。Jetson新增3项合约测试通过（硬件调用均mock），未发送实机SetTargets。备份`/home/nvidia/cruzr-y1-backups/20261204-lift-contract/`；源文件热更新，不替代新镜像发布。
+
+
+## 2026-12-04 多路相机延迟、卡片接口及供数/TLS
+
+对齐Kuavo5-W的base_drive共有接口：move(vx,vy,vyaw,duration)，move_relative(x,y,yaw,speed)，stop_move；旋转为度制，duration0.1–10秒或-1持续，speed low/medium/high为30/60/100%。相对移动读取实际odom、固定frame、5m/180°目标上限、8秒停滞/120秒超时，到位后核对停车，不用时间估计假装到位。公共接口不再增加confirm字段。仅离线验证，没有发实机运动。
+
+官方产品页额定1.5m/s；实机GetDeviceInfo返回X/Y5.0、角速度1.0rad/s，板端config同时注明出厂参数待整机确认。默认只提高到合速度0.8m/s、角速度1.0rad/s，不采用5m/s为安全上限；base_servo仍SI，导航比例1.0对应默认0.5m/s。
+
+arm改arm_gesture，下拉greetings/arms_down/ready/home，对应avatar/greetings、avatar/avatar_downward、avatar/clamp_avatar_ready、avatar/avatar_home；原厂XML均在运控镜像存在，历史日志也有ready/downward实际调用记录。本轮未执行动作，不能当作手臂闭环验收。lifting仿Panther set_position(position_m)/home/start/info/stop，限位仍交集[-0.35,0.4]；参考零点默认0，不是归零标定。controlled_spatial按天轶共有功能：map_name/name/description/tag_name、坐标m/rad、speed比例0.1–1，建图和删除用password，取消逐项confirm；Y1未验证的墙线、轨道、区域、卸图及专用导航选项不暴露。
+
+相机实测：七路同时开，250ms限流前头部/左右腕source→receipt差值15秒内从约2.1增长至6.2–8.3秒；DDS→本机Core WS用相同JPEG hash配对41帧，最小/中位/最大1.3/2.9/7.8ms，JPEG约67KB。未证明浏览器/网络无延迟，但主要复现积压在原图rosbridge上游。源订阅queue1、throttle250ms后七路同时开，最初15秒source→receipt约0.08–0.34秒；长时间运行约2500帧后仍约0.48–0.56秒，无持续多秒积压。两板时钟有偏移，不将该差值当绝对物理延迟。原图现在约3–4fps，metadata.transport明确声明；关节单独100ms不随图像降频。源端控速加上每实例单槽/并行编码/低深度DDS；不改原厂服务。额外发现Core预览全局丢弃奇数字节binary，JPEG通过合法1字节COM段保持偶数长度，像素不变，无前端修改。
+
+speaker参考Kuavo/Panther的队列和非阻塞写/独立worker：发送端提前100ms，修复RPC耗时逐帧累积；Android端固定20ms连续供数、空闲补零、tinyplay p320/n4。只复制mono为stereo不放大/削波。已有有线HP通路可复用，OFF才切SPK并按归属恢复。实机标准topic发送50帧、无错、停止idle；六次ALSA采样trigger_time完全一致（1796373663.983954286），hw_ptr从3968增至87208，未见此前反复重启。操作员本轮未留意听感，音质/TTS最终验收仍未完成；只确认欠载重启现象改善，不声称所有失真已解决。mic实际拾音仍未通，不在本轮虚报修复。
+
+ACP反馈成立：移除CERT_NONE。远程HTTPS默认或指定CA同时验证证书和主机名，拒绝remote HTTP与所有重定向；默认loopback信任现有data/certs/cert.pem，只对loopback关闭SAN匹配，仍CERT_REQUIRED。Jetson实际验证本机Core HTTPS得到200/CERT_REQUIRED。无新增依赖/apt包/模型文件，未改框架。备份`/home/nvidia/cruzr-y1-backups/20261204-aligned/`与`20261204-camera-latency/`。
+
+最终版本134项本机回归、compileall、DDS检查通过。Jetson tools/list核对base_drive角速度57.2958deg/s、合速度0.8m/s，arm_gesture四个中文下拉、lifting position_m限位[-0.35,0.4]、controlled_spatial共有参数；新名卡片状态均idle。最终七路相机15秒复测：源/接收差值约0.10–0.61秒，无多秒增长，transport显示源订阅250ms/queue1；测试后七路全部stop idle。speaker最终供数按Kuavo/Panther增加100ms提前量、保留独立20ms设备writer；操作员没有留意最后纯音听感，明确仍需后续音质验收。本轮未执行底盘、双臂、升降、建图或导航动作，框架/前端未修改，无新依赖或镜像构建。

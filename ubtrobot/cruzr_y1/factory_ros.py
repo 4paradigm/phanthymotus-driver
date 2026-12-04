@@ -41,9 +41,10 @@ def image_frame(message, stream_id):
 
 
 class Subscription:
-    def __init__(self, url, topics, convert, max_age=1):
+    def __init__(self, url, topics, convert, max_age=1, throttle_ms=100):
         self.url, self.topics, self.convert = url, topics, convert
         self.max_age = max_age
+        self.throttle_ms = throttle_ms
         self.lock, self.stop_event = threading.Lock(), threading.Event()
         self.latest, self.received, self.ws, self.thread = None, None, None, None
         self.error = 'waiting_for_factory_stream'
@@ -67,7 +68,7 @@ class Subscription:
                     self.ws = ws
                 for index, (topic, kind) in enumerate(self.topics):
                     ws.send(json.dumps({'op': 'subscribe', 'id': str(index), 'topic': topic,
-                                        'type': kind, 'queue_length': 1, 'throttle_rate': 80}))
+                                        'type': kind, 'queue_length': 1, 'throttle_rate': self.throttle_ms}))
                 while not self.stop_event.is_set():
                     try:
                         raw = ws.recv()
@@ -106,7 +107,10 @@ class Subscription:
                 raise RuntimeError('factory_source_loading: '+self.error)
             if time.monotonic()-self.received > self.max_age:
                 raise RuntimeError('factory_source_stale')
-            return {**self.latest, 'camera_info_raw': self.info}
+            return {**self.latest, 'camera_info_raw': self.info,
+                    'transport':{'source':'factory_rosbridge','subscription_throttle_ms':self.throttle_ms,
+                                 'receive_age_s':time.monotonic()-self.received,
+                                 'raw_queue_length':1}}
 
     def close(self):
         self.stop_event.set()
@@ -150,7 +154,7 @@ class FactorySensors:
                     base = f'/sensor/camera/{name}/{stream}'
                     reader = Subscription(self.url, [(base+'/raw', 'shm_msgs/Image512k'),
                                                        (base+'/info', 'sensor_msgs/CameraInfo')],
-                                          lambda msg: image_frame(msg, stream))
+                                          lambda msg: image_frame(msg, stream), throttle_ms=250)
                 else:
                     reader = Subscription(self.url, [('/mc/joint_states', 'sensor_msgs/JointState')], joint_sample)
                 self.readers[key] = reader.start()

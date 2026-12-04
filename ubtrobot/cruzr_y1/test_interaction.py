@@ -103,7 +103,8 @@ class InteractionTests(unittest.TestCase):
         playback.restore_route=True
         with patch.object(worker,'adb') as adb,patch.object(playback,'_route',return_value='HP'):
             playback._restore_route();adb.assert_not_called()
-            with self.assertRaises(RuntimeError):playback._acquire_route()
+            with patch.object(playback,'_route',return_value='BT'):
+                with self.assertRaises(RuntimeError):playback._acquire_route()
 
     def test_speaker_failed_start_restores_route(self):
         playback=worker.PcmPlayback()

@@ -16,8 +16,9 @@ Commands are never retried after timeout. Only adapters' named methods are
 exposed, not an arbitrary gRPC endpoint supplied by callers.
 
 The native Motion workflow is distinct from the previous SDK arm position API.
-It executes an explicitly supplied vendor action ID through the registered
-Motion skill and preserves the factory planner/controllers. It does not claim
+The arm_gesture card maps a fixed dropdown of installed avatar gestures to
+internal action IDs through the registered Motion skill, preserving factory
+planner/controllers. Users do not supply raw IDs or arbitrary action JSON. It does not claim
 that arbitrary seven-angle targets can be sent through that interface.
 
 The tablet's Android battery service is not the robot power source. The robot

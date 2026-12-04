@@ -110,7 +110,7 @@ class AdapterTests(unittest.TestCase):
         gate = MotionGate()
         card = BaseDrivePlugin({}, worker, gate, notify)
         out = card.dispatch("move", {"vx": .05, "vy": 0, "vyaw": 0,
-                                     "duration": .03, "confirm_motion": True})
+                                     "duration": .1, "confirm_motion": True})
         self.assertEqual("moving", out["state"])
         self.assertTrue(done.wait(2))
         self.assertEqual("completed", notifications[0][1])
@@ -125,7 +125,7 @@ class AdapterTests(unittest.TestCase):
             done.set()
         gate = MotionGate()
         card = BaseDrivePlugin({}, worker, gate, notify)
-        card.dispatch("move", {"vx": 0, "vy": 0, "vyaw": 0, "duration": .01, "confirm_motion": True})
+        card.dispatch("move", {"vx": 0, "vy": 0, "vyaw": 0, "duration": .1, "confirm_motion": True})
         self.assertTrue(done.wait(2))
         self.assertEqual("error", notifications[0][1])
         self.assertIsNotNone(gate.owner)
@@ -169,7 +169,7 @@ class ReferenceContractTests(unittest.TestCase):
         self.assertEqual('resource', roles['model'])
         self.assertEqual('sensor', roles['loco_state'])
         self.assertEqual('actuator', roles['controlled_spatial'])
-        self.assertEqual('actuator', roles['lift'])
+        self.assertEqual('actuator', roles['lifting'])
 
 
 
@@ -281,7 +281,7 @@ class LocoLifecycleTests(unittest.TestCase):
             done.set()
         card = BaseDrivePlugin({}, worker, gate, notify)
         out = card.dispatch('move', {'vx': .05, 'vy': 0, 'vyaw': 0,
-                                     'duration': 60, 'confirm_motion': True})
+                                     'duration': -1, 'confirm_motion': True})
         try:
             self.assertTrue(driven.wait(1))
             stopped = card.dispatch(action, {})
@@ -431,21 +431,21 @@ class JointsDualOutputTests(unittest.TestCase):
 
 
 class BaseDriveAngleUnitsTests(unittest.TestCase):
-    def test_move_and_drive_accept_degrees_convert_once_and_reject_over_cap(self):
+    def test_move_accepts_degrees_converts_once_and_rejects_over_cap(self):
         import math
         worker=MappingWorker({'chassis.status':{'moving':False}})
         done=threading.Event()
         card=BaseDrivePlugin({},worker,MotionGate(),lambda *args:done.set())
         props=card.get_tool()['inputSchema']['properties']
-        for name in ('wz','vyaw'):
+        for name in ('vyaw',):
             self.assertIn('deg/s',props[name]['description'])
-            self.assertAlmostEqual(math.degrees(.2),props[name]['maximum'])
-        for action,key in (('drive','wz'),('move','vyaw')):
+            self.assertAlmostEqual(math.degrees(1.),props[name]['maximum'])
+        for action,key in (('move','vyaw'),):
             worker.calls.clear()
-            result=card.dispatch(action,{'vx':0,'vy':0,key:12,'duration':.02,'confirm_motion':True})
+            result=card.dispatch(action,{'vx':0,'vy':0,key:60,'duration':.1,'confirm_motion':True})
             self.assertEqual('error',result['state'])
             self.assertEqual([],worker.calls)
-        out=card.dispatch('move',{'vx':0,'vy':0,'vyaw':-10,'duration':.03,'confirm_motion':True})
+        out=card.dispatch('move',{'vx':0,'vy':0,'vyaw':-10,'duration':.1,'confirm_motion':True})
         self.assertEqual('moving',out['state']);self.assertTrue(done.wait(2))
         drives=[args for method,args in worker.calls if method=='chassis.drive']
         self.assertTrue(drives)

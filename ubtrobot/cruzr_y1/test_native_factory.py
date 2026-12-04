@@ -221,8 +221,7 @@ class NativeFactoryTests(unittest.TestCase):
         from cards import FactoryMotionPlugin, MotionGate
         card = FactoryMotionPlugin({}, Mock(), MotionGate())
         with patch('cards.threading.Thread') as thread:
-            result = card.dispatch('execute', {'vendor_action_id': 'known-action',
-                'vendor_args': {}, 'confirm_motion': True})
+            result = card.dispatch('execute', {'gesture':'greetings'})
         self.assertEqual('running', result['state'])
         thread.assert_called_once()
-        self.assertEqual('known-action', thread.call_args.kwargs['args'][1]['actionId'])
+        self.assertEqual('avatar/greetings', thread.call_args.kwargs['args'][1]['actionId'])

@@ -31,7 +31,7 @@ class LiftContractTests(unittest.TestCase):
         model_card = ModelPlugin({})
         worker = Mock()
         card = LiftPlugin({'direct_min_position_m':-.4,'direct_max_position_m':.43}, worker, MotionGate(), model_card.urdf)
-        props = card.get_tool()['inputSchema']['properties']['target_height']
+        props = card.get_tool()['inputSchema']['properties']['position_m']
         self.assertEqual((-.35,.4),(props['minimum'],props['maximum']))
         for target in (.42,-.38,.5,float('nan')):
             self.assertEqual('error',card.dispatch('move',{'target_height':target,'confirm_motion':True})['state'])

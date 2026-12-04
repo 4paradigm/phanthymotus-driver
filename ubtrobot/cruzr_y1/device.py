@@ -10,10 +10,11 @@ import threading
 import time
 import base64
 import zlib
+from pathlib import Path
 from io import BytesIO
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import Request, urlopen, build_opener, HTTPSHandler, HTTPRedirectHandler
 
 from common.vendor_runtime import action_schema, tool
 from telemetry import source_timing, camera_timing, set_message_stamp, display_fields
@@ -105,16 +106,31 @@ def _acp_notify(action_id: str, status: str, result: dict, tool_name: str) -> No
     payload = json.dumps({"action_id": action_id, "status": status,
                           "result": result, "tool": tool_name,
                           "ts": time.time()}, ensure_ascii=False).encode("utf-8")
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    parsed = urlparse(url)
+    if parsed.scheme not in ('http','https') or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ('','/'):
+        raise ValueError('invalid_agent_core_callback_url')
+    if parsed.hostname not in ('localhost','127.0.0.1','::1') and parsed.scheme != 'https':
+        raise ValueError('remote_agent_core_requires_verified_https')
+    # The host-network deployment mounts Core's certificate in the data
+    # volume. Trust that certificate, not arbitrary self-signed peers. Only
+    # loopback may skip hostname matching (the factory cert lacks a SAN).
+    loopback = parsed.hostname in ('localhost','127.0.0.1','::1')
+    ca = os.environ.get('AGENT_CORE_CA_FILE')
+    local_ca = Path('/opt/phanthy-motus/data/certs/cert.pem')
+    if not ca and loopback and local_ca.is_file():ca=str(local_ca)
+    context = ssl.create_default_context(cafile=ca)
+    if loopback and ca:context.check_hostname=False
     request = Request(url + "/api/acp/complete", data=payload,
                       headers={"Content-Type": "application/json"}, method="POST")
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise ValueError('acp_callback_redirect_rejected')
+    opener=build_opener(HTTPSHandler(context=context),NoRedirect())
     try:
-        with urlopen(request, timeout=5, context=context):
+        with opener.open(request, timeout=5):
             pass
     except Exception as exc:
-        print(f"[ACP] arm completion failed ({type(exc).__name__})", flush=True)
+        print(f"[ACP] {tool_name} completion failed ({type(exc).__name__})", flush=True)
 
 
 class BaseDriveAdapter:
@@ -123,8 +139,8 @@ class BaseDriveAdapter:
     def __init__(self, config: dict, worker: WorkerClient):
         self._config = config
         self._worker = worker
-        self._max_linear = float(config.get("max_linear_speed_mps", 0.1))
-        self._max_angular = float(config.get("max_angular_speed_rad_s", 0.2))
+        self._max_linear = float(config.get("max_linear_speed_mps", 0.8))
+        self._max_angular = float(config.get("max_angular_speed_rad_s", 1.0))
         self._watchdog_ms = int(config.get("watchdog_ms", 100))
         for key, value in (("max_linear_speed_mps", self._max_linear),
                            ("max_angular_speed_rad_s", self._max_angular)):
@@ -369,7 +385,7 @@ class CameraPlugin:
                               ("stream_id", "frame_id", "timestamp", "width", "height",
                                "encoding", "step")}
             self._metadata.update(timing=timing, computation=computation,
-                                  camera_info_raw=frame.get('camera_info_raw'))
+                                  camera_info_raw=frame.get('camera_info_raw'),transport=frame.get('transport'))
             self._last_capture_key = key
             self._frames += 1
             self._frame_received_at = time.monotonic()
@@ -409,7 +425,13 @@ class CameraPlugin:
             image = Image.frombytes(mode, (width, height), raw, "raw", raw_mode, step, 1)
         output = BytesIO()
         image.save(output, format="JPEG", quality=85, optimize=False)
-        return output.getvalue()
+        jpeg = output.getvalue()
+        # Core's current binary preview rejects odd byte lengths as malformed
+        # PCM before routing by media type. A valid one-byte JPEG COM segment
+        # preserves pixels and gives this image transport an even wire length.
+        if len(jpeg) % 2:
+            jpeg = jpeg[:-2] + b'\xff\xfe\x00\x03\x00' + jpeg[-2:]
+        return jpeg
 
     def _camera_info(self):
         raw = self._metadata.get('camera_info_raw') or {}
@@ -532,7 +554,7 @@ class DepthCameraPlugin(CameraPlugin):
                               ("stream_id", "frame_id", "timestamp", "width", "height",
                                "encoding", "step", "is_big_endian")}
             self._metadata.update(timing=timing, computation=computation,
-                                  camera_info_raw=frame.get('camera_info_raw'))
+                                  camera_info_raw=frame.get('camera_info_raw'),transport=frame.get('transport'))
             self._metadata["geometry_transform"] = transform
             self._last_capture_key = key
             self._frames += 1
@@ -1061,7 +1083,7 @@ def build_plugins(config: dict, namespace: str, ros2):
     cards = []
     if enabled('base_drive'): cards.append(BaseDrivePlugin(plugins.get('base_drive', {}), worker, gate))
     if enabled('base_servo'): cards.append(BaseServoPlugin(plugins.get('base_servo',{}),plugins.get('base_drive',{}),namespace,ros2,worker,gate))
-    if enabled('arm'): cards.append(FactoryMotionPlugin(plugins.get('arm', {}), worker, gate))
+    if enabled('arm_gesture'): cards.append(FactoryMotionPlugin(plugins.get('arm_gesture', {}), worker, gate))
     if enabled('camera'): cards.append(CameraCard(plugins.get('camera', {}), namespace, worker, ros2))
     for name, cls in (('joints', JointsSensorPlugin), ('imu', ImuSensorPlugin), ('estop', EstopSensorPlugin),
                       ('laser_scan', LidarSensorPlugin), ('loco_state', LocoStatePlugin),
@@ -1070,7 +1092,7 @@ def build_plugins(config: dict, namespace: str, ros2):
             cfg = plugins.get(name, {})
             cards.append(cls(cfg, namespace, worker, ros2, model) if name == 'joints' else cls(cfg, namespace, worker, ros2))
     if enabled('controlled_spatial'): cards.append(ControlledSpatial(plugins.get('controlled_spatial',{}),worker,gate))
-    if enabled('lift'): cards.append(LiftPlugin(plugins.get('lift', {}), worker, gate, model.urdf or '<robot/>'))
+    if enabled('lifting'): cards.append(LiftPlugin(plugins.get('lifting', {}), worker, gate, model.urdf or '<robot/>'))
     if enabled('model'): cards.append(model)
     if enabled('speaker'): cards.append(SpeakerPlugin(namespace, ros2))
     if enabled('mic'): cards.append(MicPlugin(namespace, ros2))

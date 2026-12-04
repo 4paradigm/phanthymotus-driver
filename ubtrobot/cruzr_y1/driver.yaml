@@ -12,7 +12,7 @@ build_context_extras:
 cards:
   - { name: base_drive, type: actuator }
   - { name: base_servo, type: actuator }
-  - { name: arm, type: actuator }
+  - { name: arm_gesture, type: actuator }
   - { name: camera, type: sensor }
   - { name: joints, type: sensor }
   - { name: imu, type: sensor }
@@ -21,7 +21,7 @@ cards:
   - { name: loco_state, type: sensor }
   - { name: battery, type: sensor }
   - { name: controlled_spatial, type: actuator }
-  - { name: lift, type: actuator }
+  - { name: lifting, type: actuator }
   - { name: model, type: resource }
   - { name: speaker, type: actuator }
   - { name: mic, type: sensor }

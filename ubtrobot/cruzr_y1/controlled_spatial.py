@@ -22,48 +22,48 @@ class ControlledSpatial:
         self.worker,self.gate,self.lock=worker,gate,threading.RLock()
         self.navigation=BuiltinSkillPlugin(config,worker,'controlled_spatial','Navigation','base',gate=gate)
         self.localization=LocalizationWorkflow(config,worker,'controlled_spatial','Localization','base',gate=gate)
+        self.password=str(config.get("password","123456"))
         self.mapping=False
         self.started=False
         self.mapping_owner='cruzr_mapping'
 
     def get_tool(self):
         actions={
-            'start':([], '就绪，不自动建图或定位。'), 'stop':([], '取消本卡导航/重定位；建图中拒绝静默丢弃地图。'),
-            'info':([], '读取建图、地图、定位及导航真实状态。'),
-            'start_mapping':(['map_name','confirm'],'开启原厂建图；通过base_drive手动采集，完成后stop_mapping保存。'),
-            'stop_mapping':(['confirm'],'完成并保存本卡创建的地图。'),
-            'list_maps':([], '列出现有地图。'), 'delete_map':(['map_uuid','confirm'],'删除非活动地图。'),
-            'load_map':(['map_uuid','confirm'],'选择默认地图并读取实际活动状态。'),
-            'tag_place':(['name','map_uuid','x','y','yaw','confirm'],'打点；省略坐标时使用有效的当前地图定位。'),
-            'untag_place':(['name','map_uuid','confirm'],'删除指定地图中的点。'), 'list_tags':(['map_uuid'],'列出地图标记。'),
-            'get_pose':([], '读取tracking状态下的地图位姿，不用odom冒充定位。'),
-            'get_localization_quality':([], '返回原厂定位状态，无虚构置信度。'),
-            'relocalize':(['x','y','yaw','timeout_ms','confirm_motion'],'调用原厂Localization，可提供初始位姿；以工作流终态完成。'),
-            'navigate_to_tag':(['tag_name','map_uuid','speed','confirm_motion'],'导航至地图点。'),
-            'navigate_to_pose':(['x','y','yaw','map_uuid','speed','confirm_motion'],'导航至地图坐标，米/弧度。'),
-            'stop_nav':([], '停止本卡导航/重定位，不取消原厂操作员任务。'),
-            'action_status':([], '查询本卡动作终态与未知结果。')}
-        props={k:{'type':'string'} for k in ('map_name','map_uuid','name','tag_name','description')}
-        props.update({k:{'type':'number'} for k in ('x','y','yaw','speed')})
-        props.update(confirm={'type':'boolean'},confirm_motion={'type':'boolean'},timeout_ms={'type':'integer'})
-        props.update(
-            map_name={'type':'string','minLength':1,'maxLength':128,'description':'地图名称，1–128 个字符，不可为空白。'},
-            map_uuid={'type':'string','description':'list_maps 返回的已有地图 UUID；可选参数省略时使用当前地图。'},
-            name={'type':'string','minLength':1,'maxLength':128,'description':'标记名称，1–128 个字符，不可为空白。'},
-            tag_name={'type':'string','minLength':1,'maxLength':128,'description':'list_tags 返回的标记名称，1–128 个字符。'},
-            description={'type':'string','description':'标记备注文本；可留空。'},
-            x={'type':'number','description':'当前地图 X 坐标，米；有限实数且在地图范围内，打点省略时使用有效定位。'},
-            y={'type':'number','description':'当前地图 Y 坐标，米；有限实数且在地图范围内，打点省略时使用有效定位。'},
-            yaw={'type':'number','description':'地图朝向，弧度；有限实数，常用范围 [-π, π]。'},
-            speed={'type':'number','exclusiveMinimum':0,'maximum':float(self.navigation.config.get('max_speed_mps',.1)),
-                   'description':f"导航速度，m/s；范围 (0, {self.navigation.config.get('max_speed_mps',.1)}]。"},
-            timeout_ms={'type':'integer','minimum':1000,'maximum':120000,'description':'重定位等待时间，毫秒；整数范围 [1000, 120000]，默认 30000。'},
-            confirm={'type':'boolean','description':'true/false；修改地图或标记时必须为 true。'},
-            confirm_motion={'type':'boolean','description':'true/false；执行运动必须为 true，确认周围安全并准备急停。'})
+            'start':([], '就绪，不自动建图。'), 'stop':([], '停止本卡导航；不丢弃正在采集的地图。'), 'info':([], '读取原厂状态。'),
+            'start_mapping':(['map_name','password'], '建图；需操作者提供密码。'),
+            'stop_mapping':([], '保存本卡创建的地图。'),
+            'tag_place':(['name','description'], '将当前有效地图位姿保存为标记。'),
+            'untag_place':(['name','password'], '删除当前地图标记。'),
+            'list_tags':([], '列出当前地图标记。'), 'list_maps':([], '列出现有地图。'),
+            'delete_map':(['map_name','password'], '按唯一名称删除非活动地图。'),
+            'load_map':(['map_name'], '按唯一名称选择已有地图。'),
+            'navigate_to_tag':(['tag_name','speed'], '导航至当前地图标记。'),
+            'navigate_to_pose':(['x','y','yaw','speed'], '导航至当前地图坐标。'),
+            'stop_nav':([], '取消本卡导航或重定位。'), 'get_pose':([], '读取有效地图位姿。'),
+            'get_localization_quality':([], '读取原厂定位状态。'),
+            'relocalize':(['x','y','yaw','timeout_ms'], '原厂重定位，可提供初始估计。'),
+            'action_status':([], '读取本卡动作终态。')}
+        props={
+            'map_name':{'type':'string','minLength':1,'maxLength':128,'description':'已有唯一地图名；建图时为新名称，1–128字符。'},
+            'name':{'type':'string','minLength':1,'maxLength':128,'description':'标记名称，1–128字符。'},
+            'description':{'type':'string','description':'标记备注，可为空。'},
+            'tag_name':{'type':'string','description':'list_tags 返回的已有标记名称。'},
+            'x':{'type':'number','description':'当前地图 X 坐标，米；有限实数且在地图范围内。'},
+            'y':{'type':'number','description':'当前地图 Y 坐标，米；有限实数且在地图范围内。'},
+            'yaw':{'type':'number','description':'地图朝向，弧度；有限实数，常用范围 [-π,π]。'},
+            'speed':{'type':'number','minimum':.1,'maximum':1.,'default':.5,
+                     'description':f"导航速度比例 [0.1,1.0]，默认0.5；1.0对应{self.navigation.config.get('max_speed_mps',.5)}m/s。"},
+            'password':{'type':'string','description':'受保护操作密码；由操作者提供，匹配卡片配置。'},
+            'timeout_ms':{'type':'integer','minimum':1000,'maximum':120000,'description':'重定位等待时间，1000–120000毫秒，默认30000。'}}
         schema=action_schema(actions,props)
-        schema.update({'x-resource':['base','map'],'x-is-dangerous':True,
-                       'x-completion':{'actions':['navigate_to_tag','navigate_to_pose','relocalize'],'timeout':310}})
-        return tool('controlled_spatial','actuator','Y1建图、地图选择、打点、重定位及导航一体卡；原厂SLAM/工作流接口。',schema)
+        schema.update({'x-resource':'base','x-is-dangerous':True,
+                       'x-completion':{'actions':['navigate_to_tag','navigate_to_pose','relocalize'],'timeout':310},
+                       'x-hooks':{'on_interrupt_motion':{'action':'stop_nav'},'on_interrupt_all':{'action':'stop_nav'}}})
+        result=tool('controlled_spatial','actuator','Y1建图、打点、地图选择、重定位和导航；共享功能接口遵循天轶。Y1未验证的墙线/路网操作不暴露。',schema)
+        result['configSchema']={'type':'object','properties':{
+            'password':{'type':'string','default':self.password,'format':'password','scope':'shared','x-sensitive':False,
+                        'description':'受保护建图/删除操作密码，默认123456；非原厂网络认证。'}}}
+        return result
 
     def start(self):return {'state':'idle'}
     def stop(self):return self.dispatch('stop',{})
@@ -72,8 +72,24 @@ class ControlledSpatial:
         return self.navigation if self.navigation.active else self.localization if self.localization.active else None
 
     def dispatch(self,action,args):
+        args=dict(args)
         with self.lock:
             try:
+                if action=='config':
+                    if self.mapping or self._active():raise ValueError('stop_before_password_config')
+                    password=args.get('password')
+                    if not isinstance(password,str) or not password:raise ValueError('nonempty_password_required')
+                    self.password=password
+                    return {'state':'ready' if self.started else 'idle'}
+                if action in ('start_mapping','untag_place','delete_map') and args.get('password')!=self.password:
+                    raise ValueError('operator_password_required')
+                # Public card admission follows the canvas lifecycle; the
+                # internal protocol still receives explicit mutation intent.
+                args.update(confirm=True,confirm_motion=True)
+                if action in ('navigate_to_pose','navigate_to_tag'):
+                    ratio=_finite_number(args.get('speed',.5),'speed')
+                    if not .1<=ratio<=1:raise ValueError('speed_ratio_must_be_0.1_to_1')
+                    args['speed']=ratio*float(self.navigation.config.get('max_speed_mps',.5))
                 if action=='start':
                     self.started=True
                     return {'state':'ready'}
@@ -87,7 +103,7 @@ class ControlledSpatial:
                     active=self._active()
                     result=active.dispatch('stop',{}) if active else {'state':'idle'}
                     if self.mapping and action=='stop':
-                        return {'state':'error','error':'mapping_active; use stop_mapping(confirm=true) to save it',
+                        return {'state':'error','error':'mapping_active; use stop_mapping to save it',
                                 'navigation_stop':result}
                     if action=='stop' and result.get('state')!='error':self.started=False
                     return result
@@ -96,7 +112,6 @@ class ControlledSpatial:
                     return active.dispatch('action_status',{}) if active else {'state':'idle','navigation':self.navigation.latest,
                                                                                  'relocalization':self.localization.latest}
                 if action in ('start_mapping','stop_mapping'):
-                    if args.get('confirm') is not True:raise ValueError('confirm=true required')
                     if self._active():raise ValueError('stop_active_navigation_before_mapping')
                     if action=='start_mapping':
                         # Short admission excludes concurrent actions during start.
@@ -136,7 +151,6 @@ class ControlledSpatial:
                     return self.navigation.dispatch('move_to',args)
                 if action in ('load_map','delete_map','tag_place','untag_place'):
                     if self.mapping or self._active():raise ValueError('stop_active_spatial_operation_before_map_mutation')
-                    if args.get('confirm') is not True:raise ValueError('confirm=true required')
                     # Map edits must not race another card moving the robot.
                     owner='cruzr_map_edit';self.gate.claim(owner)
                     try:

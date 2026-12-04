@@ -25,18 +25,20 @@ class LiftPlugin:
         self.lock, self.active, self.cancelled = threading.RLock(), None, threading.Event()
         self.latest = None
         self.monitoring = False
+        self.home_position = config.get("home_position_m",0.)
 
     def get_tool(self):
-        schema = action_schema({'move': (['target_height', 'confirm_motion'], '升降关节绝对位置（米），在设备限位内执行，实测位置到达后 ACP 完成。'),
-                                'cancel': ([], '读取当前实测位置并请求保持；反馈失败时不伪报停止。'),
-                                'info': ([], '读取当前升降位置与限位。'),
-                                'action_status': ([], '读取最近的动作反馈。')},
-                               {'target_height': {'type':'number', **({'minimum':self.low,'maximum':self.high} if self.low is not None and self.high is not None else {}),
-                                  'description':f'prismatic_joint（原生 joint-torso-lift）绝对位置，米；范围 [{self.low}, {self.high}]，取配置、硬件及原始 URDF 限位交集；模型无效时禁止执行。'},
-                                'confirm_motion': {'type':'boolean','description':'true/false；执行必须为 true，确认升降区域安全并准备急停。'}})
-        schema.update({'x-resource': 'torso', 'x-is-dangerous': True,
-                       'x-completion': {'actions': ['move'], 'timeout': 60}})
-        return tool('lift', 'actuator', 'Y1 实测升降关节位置控制；绝对关节零点，不是任意地面高度。', schema)
+        schema=action_schema({
+            'start':([], '检查升降反馈和模型限位。'), 'info':([], '读取当前位置与动作。'),
+            'set_position':(['position_m'], '设置升降关节绝对位置，米；反馈稳定到位后完成。'),
+            'home':([], '回到配置的关节参考位置，不执行硬件归零标定。'),
+            'stop':([], '停止本卡升降并核对保持反馈。')},
+            {'position_m':{'type':'number',**({'minimum':self.low,'maximum':self.high} if self.low is not None else {}),
+                           'description':f'[{self.low}, {self.high}] m；prismatic_joint 原厂绝对关节零点。'}})
+        schema.update({'x-resource':'waist','x-is-dangerous':True,
+                       'x-completion':{'actions':['set_position','home'],'timeout':60},
+                       'x-hooks':{'on_interrupt_motion':{'action':'stop'},'on_interrupt_all':{'action':'stop'}}})
+        return tool('lifting','actuator','Y1升降关节绝对位置控制；接口与Panther lifting一致。',schema)
 
     def start(self):
         return {'state': 'ready'}
@@ -45,6 +47,9 @@ class LiftPlugin:
         return self.dispatch('stop', {})
 
     def dispatch(self, action, args):
+        if action in ('set_position','home'):
+            args={**args,'target_height':self.home_position if action=='home' else args.get('position_m'),'confirm_motion':True}
+            action='move'
         with self.lock:
             try:
                 if action == 'start':
@@ -121,4 +126,4 @@ class LiftPlugin:
                 self.latest = {'status': status, 'result': result}
                 if status != 'error':
                     self.active = None
-            _acp_notify(ident, status, result, 'lift')
+            _acp_notify(ident, status, result, 'lifting')

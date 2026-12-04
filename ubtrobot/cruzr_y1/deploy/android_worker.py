@@ -58,12 +58,12 @@ class PcmPlayback:
     def _acquire_route(self):
         with self.route_lock:
             route = self._route()
-            if route not in ('OFF', 'SPK'):
+            if route not in ('OFF','SPK','HP','HP_NO_MIC','SPK_HP'):
                 raise RuntimeError('speaker_route_busy:' + route)
             self.restore_route = route == 'OFF'
             if self.restore_route:
                 adb('shell', 'tinymix "Playback Path" "SPK"')
-            if self._route() != 'SPK':
+            if self._route() != ('SPK' if self.restore_route else route):
                 raise RuntimeError('speaker_route_not_confirmed')
 
     def _restore_route(self):
@@ -109,7 +109,7 @@ class PcmPlayback:
                 # ADB stdin is a socket and cannot be fopen'd through /proc/fd.
                 # Relay it into a FIFO; keep a PID only for our own tinyplay.
                 script = ('rm -f '+self.PATH+'; mkfifo '+self.PATH+
-                          '; tinyplay '+self.PATH+' -D 0 -d 0 & p=$!; echo $p > '+self.PID+
+                          '; tinyplay '+self.PATH+' -D 0 -d 0 -p 320 -n 4 & p=$!; echo $p > '+self.PID+
                           '; cat > '+self.PATH+'; wait $p; r=$?; rm -f '+self.PATH+'; exit $r')
                 try:
                     self._acquire_route()
@@ -174,17 +174,30 @@ class PcmPlayback:
             header = struct.pack('<4sI4s4sIHHIIHH4sI', b'RIFF', size+36, b'WAVE',
                                  b'fmt ', 16, 1, 2, 16000, 64000, 4, 16, b'data', size)
             if not self._write(header): return
+            # Feed 20ms blocks continuously. HTTP/TTS arrives in 100ms chunks
+            # with scheduler/network jitter; starving tinyplay between those
+            # chunks causes ALSA underruns and audible clicks. Empty input is
+            # digital silence, not EOF. Pace against an absolute clock so RPC
+            # latency never accumulates in the audio cadence.
+            pending = bytearray()
+            deadline = time.monotonic()
             while not self.event.is_set():
-                try: raw = self.buffer.get(timeout=.1)
-                except queue.Empty:
-                    if time.monotonic()-self.last > 2:
-                        raise TimeoutError('speaker_input_lease_expired')
-                    continue
+                if time.monotonic()-self.last > 2:
+                    raise TimeoutError('speaker_input_lease_expired')
+                if not pending:
+                    try: pending.extend(self.buffer.get_nowait())
+                    except queue.Empty: pass
+                raw = bytes(pending[:640]); del pending[:640]
+                raw = raw.ljust(640,b'\0')
                 stereo = bytearray(len(raw)*2)
                 stereo[0::4] = stereo[2::4] = raw[0::2]
                 stereo[1::4] = stereo[3::4] = raw[1::2]
                 if not self._write(stereo): break
                 self.bytes_written += len(raw)
+                deadline += .02
+                now = time.monotonic()
+                if deadline < now-.02: deadline=now
+                self.event.wait(max(0,deadline-now))
         except Exception as exc:
             self.error = type(exc).__name__+': '+str(exc)[:160]
             self.event.set()

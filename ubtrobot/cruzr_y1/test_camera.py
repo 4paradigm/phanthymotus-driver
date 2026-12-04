@@ -78,6 +78,7 @@ raw=bytes([16,128,235,128,99,99])*4
 for encoding in ('YUY2','yuv422_yuy2','yuyv'):
  jpeg=CameraPlugin._jpeg(raw,2,4,6,encoding)
  image=Image.open(BytesIO(jpeg)).convert('RGB')
+ assert len(jpeg)%2==0
  assert image.size==(2,4)
  assert max(image.getpixel((0,0)))<15
  assert min(image.getpixel((1,0)))>240
