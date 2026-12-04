@@ -1,5 +1,6 @@
 """Exercise the built Q1 driver's MCP, audio stream and volume services on loopback."""
 
+import ctypes
 import json
 import os
 import queue
@@ -12,6 +13,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
@@ -23,11 +25,103 @@ from rclpy.qos import qos_profile_sensor_data
 
 from common.vendor_runtime import DualDomainROS2
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from pulse_playback import PulsePlayback
+from speaker import Stream
+
 
 MOTUS_AUDIO_EOF = b"\x01\x00\xff\xff\x01\x00\xff\xff"
 
 
 class SpeakerTest(unittest.TestCase):
+    def test_live_stream_drops_old_audio_and_counts_unwritten_samples(self):
+        first_write = threading.Event()
+        resume_output = threading.Event()
+        last_write = threading.Event()
+        writes = []
+
+        def sendall(pcm):
+            value = struct.unpack("<6h", pcm)[-1]
+            writes.append(value)
+            if value == 10:
+                first_write.set()
+                resume_output.wait(5)
+                return 0  # The output accepted nothing before its deadline.
+            if value == 40:
+                return 6  # One of two input samples reached the output.
+            if value == 50:
+                last_write.set()
+            return len(pcm)
+
+        output = Mock()
+        output.sendall.side_effect = sendall
+        open_output = Mock(return_value=output)
+        with patch("speaker.time") as clock:
+            clock.monotonic.return_value = 10.0
+            clock.time_ns.return_value = 2_000_000_000
+            stream = Stream(open_output, live=True, open_immediately=True)
+
+            def offer(value, stamp_sec=0):
+                msg = AudioChunk(format="audio/pcm-16k", data=struct.pack("<2h", value, value))
+                msg.header.stamp.sec = stamp_sec
+                stream.offer(msg)
+
+            try:
+                offer(10)
+                self.assertTrue(first_write.wait(5))
+                offer(20)  # Evicted when the three-block queue fills.
+                offer(30, stamp_sec=1)  # Still queued, but already one second old.
+                offer(40)
+                offer(50)
+                resume_output.set()
+                self.assertTrue(last_write.wait(5))
+            finally:
+                resume_output.set()
+                stream.close()
+
+        self.assertEqual(writes, [10, 40, 50])
+        self.assertEqual((stream.received, stream.dropped, stream.sent), (10, 7, 9))
+        self.assertEqual(stream.output_write_timeouts, 2)
+        self.assertEqual(stream.error, "")
+        open_output.assert_called_once_with()
+        output.close.assert_called_once_with()
+
+    def test_pulse_partial_write_deadline_and_next_block(self):
+        # Replace libpulse while using the real PulsePlayback setup and write loop.
+        pa = Mock()
+        pa.pa_threaded_mainloop_start.return_value = 0
+        pa.pa_context_connect.return_value = 0
+        pa.pa_context_get_state.return_value = 4  # PA_CONTEXT_READY
+        pa.pa_stream_connect_playback.return_value = 0
+        pa.pa_stream_get_state.return_value = 2  # PA_STREAM_READY
+        pa.pa_stream_get_device_name.return_value = b"test-sink"
+        pa.pa_stream_get_buffer_attr.return_value = None
+        writes = []
+
+        def write(_stream, data, size, *_):
+            writes.append(ctypes.string_at(data, size))
+            return 0
+
+        pa.pa_stream_write.side_effect = write
+        with patch("pulse_playback._pulse", return_value=pa), patch("pulse_playback.time") as clock:
+            clock.monotonic.return_value = 10.0
+            output = PulsePlayback("test-sink", timeout=1, write_timeout=0.05)
+            self.addCleanup(output.close)
+            # Eight bytes of room fit one complete six-byte resampled input sample.
+            pa.pa_stream_writable_size.side_effect = [8, 0, 0, 12]
+
+            def expire_timeout(seconds):
+                clock.monotonic.return_value += seconds
+
+            with patch.object(output._writable, "wait", side_effect=expire_timeout) as wait:
+                first = bytes(range(12))
+                following = bytes(range(12, 24))
+                self.assertEqual(output.sendall(first), 6)
+                self.assertEqual(output.sendall(following), 12)
+                wait.assert_called_once()
+                self.assertAlmostEqual(wait.call_args.args[0], 0.05)
+        self.assertEqual(writes, [first[:6], following])
+
     def test_mcp_to_robot_audio(self):
         streams = queue.Queue()
         volume = 26

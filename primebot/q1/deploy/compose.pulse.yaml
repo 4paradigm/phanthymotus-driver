@@ -5,3 +5,8 @@ services:
     environment:
       PULSE_SERVER: unix:/run/q1-pulse/native
       Q1_PULSE_PLAYBACK_SINK: ${Q1_PULSE_PLAYBACK_SINK}
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
