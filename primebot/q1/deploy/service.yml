@@ -8,7 +8,6 @@ primebot-q1:
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     - /tmp:/tmp
-    - /opt/phanthy-motus/models/q1:/opt/phanthy-motus/models/q1:ro
   environment:
     FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
   restart: always

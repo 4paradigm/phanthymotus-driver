@@ -10,7 +10,7 @@ class DeployContract(unittest.TestCase):
         for needle in ('network_mode: host', 'ipc: host', 'pid: host',
                        'user: "1000:1000"', '/tmp:/tmp',
                        '/opt/phanthy-motus/dds-local.xml',
-                       '/opt/phanthy-motus/models/q1:/opt/phanthy-motus/models/q1:ro'):
+                       ):
             self.assertIn(needle, text)
 
     def test_dashboard_fragment(self):
@@ -22,9 +22,6 @@ class DeployContract(unittest.TestCase):
         self.assertIn('ICEORYX_SHA256}  /tmp/iceoryx.tar.gz', dockerfile)
         self.assertIn('codeload.github.com/eclipse-iceoryx/iceoryx/tar.gz/', dockerfile)
 
-    def test_model_path_matches_mount(self):
-        config = (HERE / 'config.yaml').read_text()
-        self.assertIn('model_path: /opt/phanthy-motus/models/q1/q1_v3.urdf', config)
 
 
 if __name__ == '__main__':

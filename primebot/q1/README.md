@@ -56,7 +56,7 @@ docker run --rm --network none \
 
 ## joints card
 
-Read-only 22-joint skeleton stream plus an operator-supplied model resource.
+Read-only 22-joint skeleton stream. No model/URDF resource is served.
 
 - `joints` publishes `sensor/skeleton` at 20 Hz on `/primebot_q1/state/joints`. Joints are matched by name; `idx` is the position in the full kinematic joint list (fixed joints included, e.g. `right_shoulder_pitch_joint` = 19).
 - Each frame carries `q` (rad), `dq`, `tau`, coil/motor temperature, source stamp, `source_age_s`, transport and `waiting/live/stale/error`. A frame is `live` only when the received sample and the vendor header stamp are both fresh (stamp ≤ 1.5 s old); zero/invalid stamps and republished old frames are rejected with joints withheld.
@@ -66,13 +66,9 @@ Read-only 22-joint skeleton stream plus an operator-supplied model resource.
 
 Official high-level control publishes joint/IMU on iceoryx; low-level development mode publishes the same data on ROS 2. Both are listened to and the freshest source whose vendor stamp is fresh wins; a source repeating an old stamp is ignored while a healthy source exists. A failed iceoryx reader is retried every 30 s. `Q1_JOINT_TRANSPORT=iceoryx|ros2` forces one path for debugging.
 
-### Model resource
-
-No vendor URDF is redistributed. `model` reads `model_path` (default `/opt/phanthy-motus/models/q1/q1_v3.urdf`); the deployment fragment mounts `/opt/phanthy-motus/models/q1` read-only so an operator can install the official model. Without it, `model` returns an explicit error and the Core skeleton renderer falls back; joint streaming is unaffected.
-
 ### Runtime and build
 
-The container needs host network/IPC/PID, uid/gid 1000 (created in the image because iceoryx resolves it), a shared `/tmp` for the RouDi socket, and the model mount above. The image builds the pinned iceoryx runtime (`v2.95.4`, commit `c616c3bd`; archive fetched from codeload and verified by SHA-256) plus the read-only subscriber, and compiles `aimdk_msgs` from the project COS SDK archive (SHA-256 checked). Compilers, headers and source trees stay in the builder stage; the runtime keeps only the four iceoryx libraries the reader resolves (binding_c, posh, hoofs, platform) and the message install; cmake files and RouDi/gateway/introspection variants are removed.
+The container needs host network/IPC/PID, uid/gid 1000 (created in the image because iceoryx resolves it), a shared `/tmp` for the RouDi socket, and a shared `/tmp`. The image builds the pinned iceoryx runtime (`v2.95.4`, commit `c616c3bd`; archive fetched from codeload and verified by SHA-256) plus the read-only subscriber, and compiles `aimdk_msgs` from the project COS SDK archive (SHA-256 checked). Compilers, headers and source trees stay in the builder stage; the runtime keeps only the four iceoryx libraries the reader resolves (binding_c, posh, hoofs, platform) and the message install; cmake files and RouDi/gateway/introspection variants are removed.
 
 ### Image size
 

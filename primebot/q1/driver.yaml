@@ -6,10 +6,9 @@ hardware_model: q1
 image_name: primebot-q1
 port: 15748
 mcp_url: "http://localhost:15748/mcp"
-description: PrimeBot Q1 Explorer Bundle — battery telemetry plus a live 22-joint skeleton stream and operator-supplied Q1 model
+description: PrimeBot Q1 Explorer Bundle — battery telemetry plus a live 22-joint skeleton stream
 build_context_extras:
   - ../../common
 cards:
   - { name: battery, type: sensor }
   - { name: joints, type: sensor }
-  - { name: model, type: resource }

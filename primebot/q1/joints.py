@@ -4,7 +4,6 @@ import json
 import math
 import multiprocessing
 import time
-import xml.etree.ElementTree as ET
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
@@ -12,7 +11,6 @@ from threading import Lock
 INTERVAL = 0.05
 STALE_AFTER = 1.0
 SOURCE = "/aima/hal/joint/state"
-MODEL = Path(__file__).with_name("q1_v3.urdf")
 IMU_SOURCE = "/aima/hal/imu/state"
 IMU_STALE_AFTER = 0.5
 STAMP_STALE_AFTER = 1.5
@@ -73,31 +71,22 @@ JOINT_INDEX = {
 }
 
 
-def model_joint_names(path=MODEL):
-    if Path(path).is_file():
-        root = ET.parse(path).getroot()
-        return [j.attrib["name"] for j in root.findall("joint")
-                if j.attrib.get("type") in ("revolute", "continuous", "prismatic")]
+def model_joint_names():
     return list(JOINT_NAMES)
 
 
-@lru_cache(maxsize=4)
-def joint_index_map(path=MODEL):
-    """Full `<joint>` index for every URDF joint, fixed joints included.
+@lru_cache(maxsize=1)
+def joint_index_map():
+    """Full kinematic joint index for each movable joint.
 
-    Telemetry only carries movable joints, but a renderer that indexes the URDF
-    joint list needs positions in that full list: Q1 has a fixed
-    left_wrist_yaw_joint between the arms, so movable ordinals would shift the
-    whole right arm by one.
+    Telemetry only carries movable joints, but a renderer indexes the full
+    kinematic list: Q1 has a fixed left_wrist_yaw_joint between the arms, so
+    movable ordinals would shift the whole right arm by one.
     """
-    if not Path(path).is_file():
-        return dict(JOINT_INDEX)
-    root = ET.parse(path).getroot()
-    return {joint.attrib["name"]: index
-            for index, joint in enumerate(root.findall("joint"))}
+    return dict(JOINT_INDEX)
 
 
-def decode_joints(msg, expected, model_path=MODEL):
+def decode_joints(msg, expected):
     """Match by name, never by the vendor array's changing order."""
     by_name = {}
     for joint in msg.joints:
@@ -112,7 +101,7 @@ def decode_joints(msg, expected, model_path=MODEL):
     unknown = sorted(set(by_name) - set(expected))
     if missing or unknown:
         raise ValueError(f"Joint/model mismatch: missing={missing}, unknown={unknown}")
-    index_map = joint_index_map(model_path)
+    index_map = joint_index_map()
     joints = []
     for ordinal, name in enumerate(expected):
         j = by_name[name]
@@ -127,21 +116,20 @@ def decode_joints(msg, expected, model_path=MODEL):
             "frame_id": msg.header.frame_id}
 
 
-def read_joints(domain, output, stopping, expected, model_path=MODEL):
+def read_joints(domain, output, stopping, expected):
     """Forward joint/IMU samples from whichever vendor transport is live."""
     from joints_dual import read_dual
-    return read_dual(domain, output, stopping, expected, str(model_path))
+    return read_dual(domain, output, stopping, expected)
 
 class JointsCard:
     PREFIX = "joints"
 
-    def __init__(self, namespace, ros, robot_domain, model_path=None):
+    def __init__(self, namespace, ros, robot_domain):
         from rclpy.node import Node
         from std_msgs.msg import String
 
         self.message_type = String
-        self.model_path = Path(model_path) if model_path else MODEL
-        self.expected = model_joint_names(self.model_path)
+        self.expected = model_joint_names()
         self.topic = f"/{namespace}/state/joints"
         self.output = [{"topic": self.topic, "format": "sensor/skeleton"}]
         self.node = Node("primebot_q1_joints", context=ros.ctx_core)
@@ -151,8 +139,7 @@ class JointsCard:
         self.receiver, self.sender = ctx.Pipe(duplex=False)
         self.stopping = ctx.Event()
         self.reader = ctx.Process(target=read_joints,
-                                  args=(robot_domain, self.sender, self.stopping,
-                                        self.expected, str(self.model_path)))
+                                  args=(robot_domain, self.sender, self.stopping, self.expected))
         self.lock = Lock()
         self.sample = None
         self.error = None
@@ -162,11 +149,9 @@ class JointsCard:
     def get_tools(self):
         from common.vendor_runtime import action_schema, tool
 
-        return [tool("joints", "sensor", "启元 Q1 实时关节与 3D 骨架，只读，角度单位 rad。",
+        return [tool("joints", "sensor", "启元 Q1 实时关节骨架，只读，角度单位 rad。",
                      action_schema({"info": ([], "关节状态与数据话题")}, {}),
-                     topic_out=self.output),
-                tool("model", "resource", "启元 Q1 v3 骨架 URDF 模型。",
-                     {"type": "object", "properties": {"topic": {"type": "string"}}})]
+                     topic_out=self.output)]
 
     def start(self):
         self.reader.start()
@@ -243,12 +228,6 @@ class JointsCard:
                 self.publisher.publish(self.message_type(data=json.dumps(self._payload(), allow_nan=False)))
 
     def dispatch(self, action, args):
-        if action == "model":
-            if not self.model_path.is_file():
-                # The vendor URDF is not redistributed with this driver.
-                return {"error": "Q1 URDF is not bundled; install the official q1_v3 model locally",
-                        "name": "q1_v3", "position_unit": "rad"}
-            return {"urdf": self.model_path.read_text(), "name": "q1_v3", "position_unit": "rad"}
         if action not in ("start", "stop", "info", "status", "joints"):
             return None
         with self.lock:
