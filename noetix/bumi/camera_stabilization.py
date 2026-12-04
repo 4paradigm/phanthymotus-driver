@@ -20,6 +20,9 @@ except ImportError:  # Flat /work modules in the Bumi image.
     from visual_odometry_contract import finite, quat_matrix
 
 
+_GYRO_MAX_GAP_S = 0.1
+
+
 class GyroBuffer:
     """Body gyro in optical axes; default mount is nominal, not measured.
 
@@ -32,7 +35,7 @@ class GyroBuffer:
         norm = math.hypot(*q)
         if norm < 1e-6:
             raise ValueError("camera_to_body must be a nonzero xyzw quaternion")
-        self._camera_to_body = np.array(quat_matrix([v/norm for v in q]))
+        self._body_to_camera = np.array(quat_matrix([v/norm for v in q])).T
         self.offset = float(imu_time_offset_s)
         if not math.isfinite(self.offset) or abs(self.offset) > 1:
             raise ValueError("imu_time_offset_s must be finite and within one second")
@@ -50,7 +53,7 @@ class GyroBuffer:
             return False
         if self.samples and stamp <= self.samples[-1][0]:
             return False
-        self.samples.append((stamp, self._camera_to_body.T @ values))
+        self.samples.append((stamp, self._body_to_camera @ values))
         return True
 
     def rotation(self, begin, end):
@@ -65,15 +68,15 @@ class GyroBuffer:
         if end > self.samples[-1][0]+0.05:
             self.rotation_status = "late_sample"
             return None
-        samples = list(self.samples)
-        times = np.fromiter((stamp for stamp, _ in samples), dtype=float)
-        first = max(0, np.searchsorted(times, begin, side="right")-1)
-        last = np.searchsorted(times, end, side="left")+1
-        times = times[first:last]
-        if len(times) > 1 and np.diff(times).max() > 0.1:
+        stamps, rates = zip(*self.samples)
+        times = np.asarray(stamps)
+        window = slice(np.searchsorted(times, begin, side="right")-1,
+                       np.searchsorted(times, end, side="left")+1)
+        times = times[window]
+        if np.any(np.diff(times) > _GYRO_MAX_GAP_S):
             self.rotation_status = "sample_gap"
             return None
-        rates = np.array([rate for _, rate in samples[first:last]])
+        rates = np.asarray(rates[window])
         knots = np.r_[begin, times[(times > begin) & (times < end)], end]
         omega = np.column_stack([np.interp(knots, times, rates[:, axis]) for axis in range(3)])
         rotation = np.eye(3)
@@ -89,8 +92,8 @@ def _estimate_imu_offset(observations, samples, initial_offset):
     """Match visual and inertial rotation increments in the optical axes."""
     if len(samples) < 2:
         return None
-    times = np.array([stamp for stamp, _ in samples])
-    rates = -np.array([rate for _, rate in samples])  # Scene rotation.
+    stamps, samples_rates = zip(*samples)
+    times, rates = np.asarray(stamps), -np.asarray(samples_rates)  # Scene rotation.
     offsets = initial_offset + np.linspace(-0.12, 0.12, 25)
     offsets = offsets[np.abs(offsets) <= 1.0]
     history = np.asarray(observations)
@@ -99,7 +102,8 @@ def _estimate_imu_offset(observations, samples, initial_offset):
     first = np.searchsorted(times, begin-offsets[-1], side="right")-1
     last = np.searchsorted(times, end-offsets[0], side="left")
     # Every candidate must use the same observations, with no gyro extrapolation.
-    gap_count = np.r_[0, np.cumsum(np.diff(times) > 0.1)]
+    intervals = np.diff(times)
+    gap_count = np.r_[0, np.cumsum(intervals > _GYRO_MAX_GAP_S)]
     covered = ((first >= 0) & (last < len(times))
                & (gap_count[np.minimum(last, len(times)-1)] == gap_count[np.maximum(first, 0)]))
     if covered.sum() < 24:
@@ -109,7 +113,6 @@ def _estimate_imu_offset(observations, samples, initial_offset):
         return None
 
     # Integral of the linearly interpolated gyro, evaluated at all candidate times.
-    intervals = np.diff(times)
     integral = np.vstack((np.zeros(3), np.cumsum(
         0.5*(rates[:-1]+rates[1:])*intervals[:, None], axis=0)))
 
@@ -128,6 +131,8 @@ def _estimate_imu_offset(observations, samples, initial_offset):
         signal = np.median(np.abs(measured-np.median(measured)))
         return np.minimum(np.abs(error), 3*signal).mean(axis=0), signal
 
+    split = len(visual)//2
+    halves = (slice(split), slice(split, None))
     candidates = []
     for axis in range(3):
         measured, expected = visual[:, axis], predicted[:, :, axis]
@@ -138,7 +143,6 @@ def _estimate_imu_offset(observations, samples, initial_offset):
         distant = np.abs(offsets-offsets[best]) >= 0.029
         if np.min(errors[distant]) - errors[best] < 0.06*signal:
             continue
-        halves = (slice(None, len(visual)//2), slice(len(visual)//2, None))
         checks = [score(measured[half], expected[half]) for half in halves]
         if all(s >= 0.001 and abs(offsets[np.argmin(e)]-offsets[best]) <= 0.031 for e, s in checks):
             candidates.append(offsets[best])
@@ -161,11 +165,10 @@ class CameraStabilizer:
         self.gyro = GyroBuffer(camera_to_body, imu_time_offset_s)
         self.imu_calibrated = imu_calibrated is True
         self._initial_offset = self.gyro.offset
-        self._auto_sync = imu_auto_sync is True and not self.imu_calibrated
-        self._sync_locked = False
+        self._sync_state = (
+            "searching" if imu_auto_sync is True and not self.imu_calibrated else "manual")
         self._sync_frames = deque(maxlen=75)
         self._imu_recent = deque(maxlen=60)
-        self._sync_check = -math.inf
         self._intrinsics = intrinsics or {}
         self._calibrated_k = False
         self._previous = self._previous_depth = None
@@ -174,7 +177,6 @@ class CameraStabilizer:
         self._window = None
         self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         self._gyro_step = self._accepted_gyro = None
-        self._last_gyro_support = -math.inf
         self._depth_used = False
         self.status = {"mode": "rgb", "imu_calibrated": self.imu_calibrated}
         self._reset()
@@ -183,6 +185,9 @@ class CameraStabilizer:
         self._correction = np.eye(3)  # Current -> virtual pixels, before crop.
         self._rotation = np.eye(3)    # Physical rotation of that homography.
         self._zoom, self._zoom_hold = 1., 0.
+        self._last_gyro_support = self._sync_check = -math.inf
+        self._sync_frames.clear()
+        self._imu_recent.clear()
 
     def add_imu(self, data):
         try:
@@ -195,30 +200,35 @@ class CameraStabilizer:
 
     def needs_preview_imu(self, capture_stamp):
         """Wait for a newer gyro sample only after the time offset is known."""
-        if (not self._calibrated_k or not self.gyro.samples
-                or (self._auto_sync and not self._sync_locked)):
+        if not self._calibrated_k or not self.gyro.samples or self._sync_state == "searching":
             return False
         lag = capture_stamp-self.gyro.offset-self.gyro.samples[-1][0]
         return 0 < lag <= 0.12
 
+    @staticmethod
+    def _tracking_scale(width):
+        return min(1., 320./width)
+
     def _prepare_camera(self, shape):
         h, w = shape
         intr = self._intrinsics
-        fields = [intr.get(key) for key in ("fx", "fy", "ppx", "ppy")]
+        fx, fy, cx, cy = (intr.get(key) for key in ("fx", "fy", "ppx", "ppy"))
         self._calibrated_k = (
             all(isinstance(v, (float, int)) and not isinstance(v, bool)
-                and math.isfinite(v) for v in fields)
-            and fields[0] > 0 and fields[1] > 0
+                and math.isfinite(v) for v in (fx, fy, cx, cy))
+            and fx > 0 and fy > 0
             and intr.get("width") == w and intr.get("height") == h
             and not any(abs(v) > 1e-9 for v in intr.get("coeffs", [])))
-        if self._calibrated_k:
-            fx, fy, cx, cy = fields
-        else:
+        if not self._calibrated_k:
             # Image-plane algebra only: never use this K for gyro pitch/yaw,
             # physical ranges or the camera_info declaration.
             fx, fy, cx, cy = 1.0, 1.0, (w-1)/2, (h-1)/2
         self._k = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1.]])
         self._ki = np.linalg.inv(self._k)
+        if self._calibrated_k:
+            scale = self._tracking_scale(w)
+            self._tracking_k = np.diag([scale, scale, 1.]) @ self._k
+            self._tracking_ki = np.linalg.inv(self._tracking_k)
         self._center = np.array([(w-1)/2, (h-1)/2, 1.])
         self._corner_offsets = (
             np.array([[0, 0, 1], [w-1, 0, 1], [0, h-1, 1], [w-1, h-1, 1.]])
@@ -238,10 +248,11 @@ class CameraStabilizer:
         mask = None
         if self._previous_depth is not None:
             depth = self._previous_depth
-            valid = depth[depth > 0]
+            valid_pixels = depth > 0
+            valid = depth[valid_pixels]
             if len(valid) > 0.2*depth.size:
                 # Prefer farther background over nearby people/objects.
-                mask = ((depth > 0) & (depth >= np.percentile(valid, 35))).astype(np.uint8)*255
+                mask = (valid_pixels & (depth >= np.percentile(valid, 35))).astype(np.uint8)*255
         points = []
         for row in range(3):
             for col in range(4):
@@ -252,11 +263,10 @@ class CameraStabilizer:
                     minDistance=6, mask=None if mask is None else mask[ys, xs])
                 if found is not None:
                     points.append(found + np.float32([x, y]))
-        points = np.concatenate(points) if points else None
-        self._depth_used = mask is not None and points is not None and len(points) >= 20
-        if points is None or len(points) < 20:
-            points = cv2.goodFeaturesToTrack(self._previous, 150, 0.01, 8)
-        return points
+        enough_points = sum(map(len, points)) >= 20
+        self._depth_used = mask is not None and enough_points
+        return np.concatenate(points) if enough_points else cv2.goodFeaturesToTrack(
+            self._previous, 150, 0.01, 8)
 
     @staticmethod
     def _supported(points, accepted, shape):
@@ -266,8 +276,7 @@ class CameraStabilizer:
         return np.all(np.ptp(points[accepted], axis=0) >= np.array([w, h])*0.35)
 
     def _observe_rotation(self, capture_stamp, old, new, ratio):
-        # Fit small-angle rotational flow in normalized optical coordinates.
-        # Fit rotation independently of the common XY shift between images.
+        # Fit small-angle rotation in optical coordinates after removing common XY shift.
         focal = self._k.diagonal()[:2]*ratio
         x, y = ((old-self._k[:2, 2]*ratio)/focal).T
         horizontal = np.column_stack((-x*y, x*x, -y))
@@ -285,7 +294,7 @@ class CameraStabilizer:
         offset = _estimate_imu_offset(self._sync_frames, self.gyro.samples, self._initial_offset)
         if offset is not None:
             self.gyro.offset = offset
-            self._sync_locked = True
+            self._sync_state = "locked"
             self._last_gyro_support = -math.inf
 
     def _motion(self, gray, ratio, capture_stamp=None):
@@ -308,8 +317,7 @@ class CameraStabilizer:
             return None
         motion = None
         if self._gyro_step is not None:
-            small_k = np.diag([ratio, ratio, 1.]) @ self._k
-            predicted = self._project(small_k @ self._gyro_step @ np.linalg.inv(small_k), old)
+            predicted = self._project(self._tracking_k @ self._gyro_step @ self._tracking_ki, old)
             residual = new-predicted
             shift = np.median(residual, axis=0)
             accepted = np.linalg.norm(residual-shift, axis=1) < 1.5
@@ -324,7 +332,7 @@ class CameraStabilizer:
                 # Contradictory observations also invalidate gyro-only bridging.
                 self._gyro_step = None
                 self._last_gyro_support = -math.inf
-        syncing = (self._auto_sync and not self._sync_locked and self._calibrated_k
+        syncing = (self._sync_state == "searching" and self._calibrated_k
                    and bool(self.gyro.samples) and capture_stamp is not None)
         if motion is not None and not syncing:
             return motion
@@ -409,11 +417,10 @@ class CameraStabilizer:
         zoom = self._zoom = max(self._zoom, self._min_zoom)
         crop = np.diag([zoom, zoom, 1.])
         crop[:2, 2] = (1-zoom)*self._center[:2]
-        corners = self._center + self._corner_offsets/zoom
-
         if np.any((center_ray + corner_rays/zoom) @ self._planes.T < 1e-7):
             # Keep rotation and translation together as the available crop
             # grows. Clipping each separately can undo their mutual cancellation.
+            corners = self._center + self._corner_offsets/zoom
             low, high = 0., 1.
             for _ in range(10):
                 middle = (low+high)/2
@@ -449,7 +456,7 @@ class CameraStabilizer:
     def process(self, color, depth, stamp, *, capture_stamp=None):
         """Return a display-only RGB frame; depth only selects background features."""
         h, w = color.shape[:2]
-        ratio = min(1., 320./w)
+        ratio = self._tracking_scale(w)
         gray = cv2.resize(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY),
                           (round(w*ratio), round(h*ratio)), interpolation=cv2.INTER_AREA)
         gray = self._clahe.apply(gray)
@@ -462,22 +469,18 @@ class CameraStabilizer:
         if self._capture_stamp is not None and capture_dt <= 0:
             self.gyro.samples.clear()
             self.gyro.offset = self._initial_offset
-            self._sync_locked = False
+            if self._sync_state == "locked":
+                self._sync_state = "searching"
         self._accepted_gyro = self._gyro_step = None
         self._depth_used = False
-        imu_frame = "waiting"
+        motion, imu_frame = None, "waiting"
         if not continuous:
             self._shape = (h, w)
             self._prepare_camera(self._shape)
             self._reset()
-            self._last_gyro_support = -math.inf
-            self._sync_frames.clear()
-            self._imu_recent.clear()
-            self._sync_check = -math.inf
-            motion = np.zeros(3)
         else:
             imu_frame = "no_intrinsics"
-            if self._calibrated_k and self._capture_stamp is not None:
+            if self._calibrated_k:
                 self._gyro_step = self.gyro.rotation(self._capture_stamp, capture_stamp)
                 imu_frame = self.gyro.rotation_status
             try:
@@ -488,18 +491,17 @@ class CameraStabilizer:
                 if motion is None and self._gyro_step is not None and (
                         self.imu_calibrated or 0 <= capture_stamp-self._last_gyro_support <= 0.3):
                     self._accepted_gyro = self._gyro_step
-                    motion = np.zeros(3)
-                if motion is None:
+                elif motion is None:
                     motion = self._translation(gray, ratio)
             except cv2.error:
                 motion = None
-            if motion is None:
-                motion = np.zeros(3)  # Release old compensation without a snap.
             if self._accepted_gyro is not None:
                 imu_frame = "used"
             elif imu_frame == "available":
                 imu_frame = "unconfirmed" if self._gyro_step is not None else "visual_rejected"
             self._imu_recent.append(imu_frame == "used")
+        if motion is None:
+            motion = np.zeros(3)  # Release old compensation without a snap.
         matrix, self._correction, self._rotation = self._filter(motion, capture_dt if continuous else 1/30)
         # The same homography combines crop, XY and rotation in one RGB sample.
         output = (color if np.array_equal(matrix, np.eye(3)) else
@@ -508,8 +510,7 @@ class CameraStabilizer:
         self._previous_depth = (cv2.resize(depth, gray.shape[::-1], interpolation=cv2.INTER_NEAREST)
                                 if depth is not None else None)
         mode = ("rgbd" if self._depth_used else "rgb") + ("_imu" if self._accepted_gyro is not None else "")
-        sync = ("unavailable" if not self._calibrated_k else "manual" if not self._auto_sync
-                else "locked" if self._sync_locked else "searching")
+        sync = self._sync_state if self._calibrated_k else "unavailable"
         self.status = {"mode": mode, "imu_calibrated": self.imu_calibrated,
                        "imu_sync": sync, "imu_offset_ms": round(1000*self.gyro.offset, 1),
                        "imu_frame": imu_frame,

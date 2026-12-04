@@ -2384,6 +2384,7 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
     node = _Node("bumi_camera_sub")
     color_topic = f"/{namespace}/camera/color"
     depth_topic = f"/{namespace}/camera/depth"
+    optical_frame = f"{namespace}_rgb_optical"
     color_pub = node.create_publisher(_CompressedImage, color_topic, _QOS)
     depth_pub = node.create_publisher(_CompressedImage, depth_topic, _QOS)
     preview_pub = node.create_publisher(_CompressedImage, f"/{namespace}/camera/preview", _QOS)
@@ -2398,6 +2399,7 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
     from visual_odometry_contract import ClockMap
     stabilizer = None
     pending_preview = None
+    preview_wait_s = 0.05
     camera_clock = ClockMap()
     last_stabilization_status = {"mode": "off"}
     status_stamp = -math.inf
@@ -2540,7 +2542,6 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
         nonlocal preview_failures, last_stabilization_status, status_stamp
         # Retain the RealSense frame handles while their NumPy views are queued.
         handles, color, depth, jpeg, stamp, capture, arrived = frame
-        optical_frame = f"{namespace}_rgb_optical"
         status = {"mode": "waiting" if stabilize else "off"}
         try:
             if color is None:
@@ -2581,6 +2582,12 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
             last_stabilization_status = dict(status)
             status_stamp = now
 
+    def flush_preview():
+        nonlocal pending_preview
+        if pending_preview is not None:
+            frame, pending_preview = pending_preview, None
+            publish_preview(frame)
+
     t_start = _time.monotonic()
     try:
         while True:
@@ -2588,11 +2595,10 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
             # separate process from the bundle executor, so it must service its
             # own callbacks; otherwise card stop/start never reaches it.
             _rclpy.spin_once(node, timeout_sec=0)
-            if pending_preview is not None and _time.monotonic()-pending_preview[-1] >= 0.05:
-                preview, pending_preview = pending_preview, None
-                publish_preview(preview)
+            if pending_preview is not None and _time.monotonic()-pending_preview[-1] >= preview_wait_s:
+                flush_preview()
             t0 = _time.monotonic()
-            timeout_ms = (max(1, math.ceil((pending_preview[-1]+0.05-t0)*1000))
+            timeout_ms = (max(1, math.ceil((pending_preview[-1]+preview_wait_s-t0)*1000))
                           if pending_preview is not None else 1000)
             try:
                 source_frames = pipeline.wait_for_frames(timeout_ms=timeout_ms)
@@ -2601,9 +2607,7 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                     raise
                 # A stalled camera must not strand the one delayed preview.
                 _rclpy.spin_once(node, timeout_sec=0)
-                if pending_preview is not None:
-                    preview, pending_preview = pending_preview, None
-                    publish_preview(preview)
+                flush_preview()
                 continue
             arrived = _time.monotonic()
             t_wait = arrived - t0
@@ -2623,7 +2627,6 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
             depth_image = _np.asanyarray(depth_frame.get_data()) if depth_frame else None
             # Geometry consumers always receive the original aligned RGB-D.
             # Finish these publications before optional preview work can fail.
-            optical_frame = f"{namespace}_rgb_optical"
             t_enc = 0.0
             jpeg_bytes = None
             if color_image is not None:
@@ -2656,16 +2659,14 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                     stabilizer = pending_preview = None
             else:
                 pending_preview = None
-            if pending_preview is not None:
-                preview, pending_preview = pending_preview, None
-                publish_preview(preview)
+            flush_preview()
             frame = ((color_frame, depth_frame), color_image, depth_image,
                      jpeg_bytes, frame_stamp, capture_stamp, arrived)
             # One preview frame of lookahead lets the 20 Hz IMU bracket capture.
             # Expiry is monotonic; missing/stale gyro never delays RGB-only preview.
             if (stabilize and color_image is not None and stabilizer is not None
                     and stabilizer.needs_preview_imu(capture_stamp)
-                    and _time.monotonic()-arrived < 0.05):
+                    and _time.monotonic()-arrived < preview_wait_s):
                 pending_preview = frame
             else:
                 publish_preview(frame)
