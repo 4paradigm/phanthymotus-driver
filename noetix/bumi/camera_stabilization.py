@@ -1,4 +1,4 @@
-"""RGB-D/gyro virtual camera, one resampling pass, no future-frame queue.
+"""RGB preview stabilization assisted by depth/gyro, no future-frame queue.
 
 Independent implementation of the inertial virtual-camera approach described by
 Yoshiaki Sato's virtualgimbal_ros (BSD-3-Clause):
@@ -307,6 +307,7 @@ class CameraStabilizer:
         return self._bounded_transform(rotation, shift*keep)
 
     def process(self, color, depth, stamp, *, capture_stamp=None):
+        """Return a display-only RGB frame; depth only selects background features."""
         h, w = color.shape[:2]
         ratio = min(1., 320./w)
         gray = cv2.resize(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY),
@@ -346,25 +347,11 @@ class CameraStabilizer:
             if motion is None:
                 motion = np.zeros(3)  # Release old compensation without a snap.
         matrix, self._correction, self._rotation = self._filter(motion, capture_dt if continuous else 1/30)
-        destination_k = matrix @ self._k @ self._rotation.T
-        # One inverse map combines crop, XY residual and physical 3D rotation.
-        mapx, mapy = cv2.initUndistortRectifyMap(
-            self._k, None, self._rotation, destination_k, (w, h), cv2.CV_32FC1)
-        output = cv2.remap(color, mapx, mapy, cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT)
-        output_depth = None
-        if depth is not None:
-            output_depth = cv2.remap(depth, mapx, mapy, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT)
-            if self._calibrated_k and not np.allclose(self._rotation[2], [0, 0, 1], atol=1e-8):
-                # Reproject optical Z too; warping unchanged Z16 under pitch/yaw
-                # would attach incorrect ranges to the stabilized RGB pixels.
-                factor = (self._rotation[2, 0]*(np.rint(mapx)-self._k[0, 2])/self._k[0, 0]
-                          + self._rotation[2, 1]*(np.rint(mapy)-self._k[1, 2])/self._k[1, 1]
-                          + self._rotation[2, 2])
-                output_depth = np.clip(
-                    np.rint(output_depth.astype(np.float32)*factor), 0, 65535).astype(np.uint16)
+        # The same homography combines crop, XY and rotation in one RGB sample.
+        output = cv2.warpPerspective(color, matrix, (w, h), flags=cv2.INTER_CUBIC)
         self._previous, self._stamp, self._capture_stamp = gray, stamp, capture_stamp
         self._previous_depth = (cv2.resize(depth, gray.shape[::-1], interpolation=cv2.INTER_NEAREST)
                                 if depth is not None else None)
         mode = ("rgbd" if self._depth_used else "rgb") + ("_imu" if self._accepted_gyro is not None else "")
         self.status = {"mode": mode, "imu_calibrated": self.imu_calibrated}
-        return output, output_depth
+        return output

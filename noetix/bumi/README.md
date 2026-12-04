@@ -183,68 +183,17 @@ sudo systemctl enable noetix-video-capture.service
 sudo systemctl start noetix-video-capture.service
 ```
 
-## Camera 实时防抖开关
+## `camera_preview` 预览防抖
 
-在 `camera` Card 的齿轮配置中开启“相机防抖”（`stabilize`，默认关闭），
-保存后即时生效，无需重启。部署默认值也可在 `config.yaml` 的
-`plugins.camera.stabilize` 中设置。VOP 继续连接原来的 Camera 输出即可。
+将 `camera_preview` 加入画布，点击“查看数据流”打开 640×480 JPEG 预览
+（`/<namespace>/camera/preview`）。在侧栏 `camera` 的齿轮中设置“预览防抖”
+（`stabilize`，默认关闭）。运行控制时先停止控制再保存，无需重启驱动。
+开启后四边各裁约 9%，`state` 插件提供的 IMU 数据可辅助补偿旋转。
 
-适配目标为 Bumi EDU MAX 的 Orin NX / RealSense D435i，依据
-[松延动力官方 FAQ](https://web.noetixrobotics.com/docs/en/其他使用文档/小布米常见问题FAQ)
-中的算力板、EDU 相机及直连访问说明（2026-12-03 核对）。沿用本地 `main`
-已有的单相机 pipeline、RGB-D 对齐、真实内参和 `StatePlugin` IMU 话题；
-时钟映射与四元数转换复用 `visual_odometry_contract.py` 的 `ClockMap` / `quat_matrix`。
+`camera_preview` 仅供观看。VOP、导航和测量继续连接 `camera` 和 `depth`，使用原始对齐的 RGB-D 和标定。
 
-防抖参考 [virtualgimbal_ros](https://github.com/yossato/virtualgimbal_ros) 的惯性虚拟相机、
-SO(3) 旋转平滑和裁边约束思路，在现有相机子进程中独立实现，继续使用 OpenCV / NumPy。
-处理位于 JPEG/Z16 编码之前，逐帧输出，不缓存未来帧，不引入 ROS1 / OpenCL。
-
-- **机体 IMU 辅助旋转**：复用 `/<namespace>/state/imu` 的时间戳和角速度，转换到
-  相机光学轴后按帧间区间积分，使用实际 RGB 内参投影俯仰、偏航和滚转补偿。
-  需要启用 `state` 插件；IMU 缺失、过期、断流或与视觉运动矛盾时退回视觉估计。
-- **深度辅助选背景**：对齐深度优先保留远处特征，减少近处移动人物对全局运动
-  估计的干扰。双向光流 / RANSAC 估计旋转以外的残余 XY 运动；角点不足时用经
-  背景区域验证的相位相关作为视觉后备。这不是完整的六自由度 RGB-D 重建。
-- **减轻采样变软**：四边基础裁切从 12% 降至约 9%，输出仍为 640×480；将旋转、
-  平移、裁边合成一次 RGB 三次插值采样。深度使用同一映射和最近邻采样，发生
-  俯仰、偏航时同步修正光轴 Z 值，保留无效深度空洞。不会反复变换上一张输出图。
-
-旋转采用因果 SO(3) 平滑，XY 补偿逐步衰减，持续转向会有跟随延迟。裁边空间不足
-时按边界约束直接计算 XY 范围，仅超限旋转需要二分收缩，并反馈实际变换。
-IMU 消息直接进入算法缓冲区，积分后释放已经使用的历史样本。关闭后恢复原图；切换、
-分辨率变化或帧间隔超过 0.5 秒时重建轨迹。图像防抖不能恢复曝光模糊，也不补造检测结果。
-
-`plugins.camera.stabilization` 提供可选标定参数（修改后重新启动相机进程）：
-
-```yaml
-stabilization:
-  camera_to_body: [-0.5, 0.5, -0.5, 0.5]  # 光学轴到机体轴，xyzw
-  imu_time_offset_s: 0.0                   # image_time = imu_time + offset
-  imu_calibrated: false
-```
-
-默认外参只是水平前装约定，时间偏移也未经实测，因此 IMU 补偿需先通过分布充分的
-视觉特征验证；验证后只允许最多 0.3 秒的短时视觉失效接续。只有实测安装旋转和时间
-偏移后才设 `imu_calibrated: true`，以允许持续无视觉特征时使用有效陀螺仪数据。
-缺少匹配分辨率的真实内参或镜头畸变系数非零时使用视觉模式。配置无效时记录错误
-并退回未标定默认值，保持相机输出。
-
-`camera` / `depth` 的 `info.stabilization.mode` 报告最近的 `rgb`、`rgbd`、`rgb_imu` 或
-`rgbd_imu` 模式；`off` 表示关闭，`waiting` 表示等待首帧。运行模式变化最多每秒更新
-一次，开关状态即时更新；`imu_calibrated` 反映配置中的标定标志。
-
-开启时，两路输出使用同一个 `_stabilized` 光学坐标系；由于逐帧变换不具有
-固定内参，`camera_info` 使用独立的 `/stabilized` 标识，静态几何声明为
-`unknown`，避免消费者继续套用原镜头标定。依赖相机几何的下游 Card 应在
-切换后重启以刷新声明。视觉里程计的原始 RGB-D 分支继续使用未经防抖的帧。
-
-RGB 与对齐深度消息仍使用同一 frameset 的接收时间戳。防抖内部改用 RGB 设备时间，
-经 `ClockMap` 映射到 ROS 时钟，减少 USB 传输及处理延迟波动对积分与平滑的影响；
-设备时钟重置、域切换或映射异常时重建轨迹，当帧使用接收时间。硬件时钟的初始
-偏移仍由到达时间估计，机体 IMU 仍是读取完成时间，标定参数中的 `image_time`
-指映射后的设备时间。当前接入约 20 Hz 机体 IMU，尚不具备曝光级时间同步、
-D435i 内置高频陀螺仪接入和逐行滚动快门补偿。请勿照搬
-virtualgimbal_ros 示例中的时间偏移、行延迟或镜头标定值。真机行走效果仍需验证。
+部署默认值和标定参数见 [config.yaml](config.yaml) 的 `plugins.camera`。修改 `stabilization` 后需重启驱动，
+实测安装旋转和时间偏移后才设置 `imu_calibrated: true`。
 
 ## `camera` / `depth` 声明自己的镜头参数（`motus.camera/1`）
 

@@ -204,8 +204,7 @@ def _from_intrinsics(spec: dict, intrinsics: dict) -> dict:
     }
 
 
-def declare(tool_name: str, topic: str, fmt: str, intrinsics: dict = None,
-            *, stabilize: bool = False) -> list:
+def declare(tool_name: str, topic: str, fmt: str, intrinsics: dict = None) -> list:
     """This port's optics, for the camera tool's `info()`.
 
     A declaration, not runtime state — answerable whether or not the camera is
@@ -235,15 +234,5 @@ def declare(tool_name: str, topic: str, fmt: str, intrinsics: dict = None,
         if runtime:
             fields.update(runtime)
 
-    ident = spec["id"]
-    pipeline = list(spec.get("pipeline") or [ident])
-    if stabilize:
-        # The per-frame crop/rotation has no single static calibration. Keep
-        # RGB and depth on one grid without advertising the raw lens's K/FOV.
-        ident += "/stabilized"
-        pipeline.append("opencv/electronic-stabilization")
-        fields.update(K=None, D=None, half_fov_rad=None, half_fov_v_rad=None,
-                      distortion_model="unknown", source="unknown",
-                      vendor={**fields["vendor"], "stabilize": True,
-                              "note": "RGB 与深度同步防抖；逐帧变换后的静态内参未知。"})
-    return [build(topic=topic, format=fmt, id=ident, pipeline=pipeline, **fields)]
+    return [build(topic=topic, format=fmt, id=spec["id"],
+                  pipeline=spec.get("pipeline") or [spec["id"]], **fields)]

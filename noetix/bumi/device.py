@@ -2344,12 +2344,12 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
     from array import array
     import time as _time
     import numpy as _np
+    import zlib as _zlib
 
     import rclpy as _rclpy
     from rclpy.node import Node as _Node
     from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
     from sensor_msgs.msg import CompressedImage as _CompressedImage
-    from sensor_msgs.msg import Image as _SensorImage
 
     _QOS = QoSProfile(
         reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -2386,6 +2386,13 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
     depth_topic = f"/{namespace}/camera/depth"
     color_pub = node.create_publisher(_CompressedImage, color_topic, _QOS)
     depth_pub = node.create_publisher(_CompressedImage, depth_topic, _QOS)
+    preview_pub = node.create_publisher(_CompressedImage, f"/{namespace}/camera/preview", _QOS)
+
+    def publish(pub, data, fmt, stamp, frame_id):
+        msg = _CompressedImage()
+        msg.header.stamp, msg.header.frame_id = stamp, frame_id
+        msg.format, msg.data = fmt, array('B', data)
+        pub.publish(msg)
 
     from std_msgs.msg import Bool
     from visual_odometry_contract import ClockMap
@@ -2524,6 +2531,7 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                 print(f"[camera_subprocess] raw enable control unavailable: {_e}", flush=True)
 
     frame_count = 0
+    preview_failures = 0
     t_start = _time.monotonic()
     try:
         while True:
@@ -2548,12 +2556,33 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
             depth_frame = frames.get_depth_frame()
             color_image = _np.asanyarray(color_frame.get_data()) if color_frame else None
             depth_image = _np.asanyarray(depth_frame.get_data()) if depth_frame else None
-            if stabilize:
+            # Geometry consumers always receive the original aligned RGB-D.
+            # Finish these publications before optional preview work can fail.
+            optical_frame = f"{namespace}_rgb_optical"
+            t_enc = 0.0
+            if color_image is not None:
+                t1 = _time.monotonic()
+                jpeg_bytes = encode_jpeg(color_image)
+                t_enc = _time.monotonic() - t1
+                publish(color_pub, jpeg_bytes, "jpeg", frame_stamp, optical_frame)
+            if depth_image is not None:
+                publish(depth_pub, _zlib.compress(depth_image.tobytes(), 1),
+                        "16UC1; compressedDepth zlib", frame_stamp, optical_frame)
+            if raw_inputs is not None and getattr(raw_inputs, 'enabled', True):
+                try:
+                    raw_inputs.publish(source_frames, frames)
+                except Exception as _e:
+                    raw_publish_failures += 1
+                    if raw_publish_failures == 1 or raw_publish_failures % 100 == 0:
+                        detail = ' '.join(str(_e).split())[:300]
+                        print(f"[camera_subprocess] raw RGB-D publish failed "
+                              f"(failure #{raw_publish_failures}): {detail}", flush=True)
+
+            status = {"mode": "waiting" if stabilize else "off"}
+            try:
                 if color_image is None:
-                    # No RGB motion estimate: do not mix an unwarped depth
-                    # frame into the stabilized pixel grid.
-                    depth_image, stabilizer = None, None
-                else:
+                    stabilizer = None
+                elif stabilize:
                     try:
                         # Reuse main's device-clock mapping to avoid USB/codec
                         # arrival jitter in gyro integration and smoothing dt.
@@ -2574,11 +2603,22 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                                   "using uncalibrated defaults", flush=True)
                             stabilization_config = {}
                             stabilizer = CameraStabilizer(_streams.get("color"))
-                    color_image, depth_image = stabilizer.process(
+                    preview = stabilizer.process(
                         color_image, depth_image, _time.monotonic(),
                         capture_stamp=capture_stamp)
-            status = (stabilizer.status if stabilize and stabilizer is not None
-                      else {"mode": "waiting" if stabilize else "off"})
+                    publish(preview_pub, encode_jpeg(preview), "jpeg", frame_stamp,
+                            optical_frame + "_stabilized")
+                    status = stabilizer.status
+                else:
+                    publish(preview_pub, jpeg_bytes, "jpeg", frame_stamp, optical_frame)
+            except Exception as exc:
+                stabilizer, camera_clock = None, ClockMap()
+                status = {"mode": "error"}
+                preview_failures += 1
+                if preview_failures == 1 or preview_failures % 100 == 0:
+                    detail = ' '.join(str(exc).split())[:300]
+                    print(f"[camera_subprocess] preview failed "
+                          f"(failure #{preview_failures}): {detail}", flush=True)
             now = _time.monotonic()
             if status != last_stabilization_status and (
                     now-status_stamp >= 1 or status["mode"] in ("off", "waiting")
@@ -2586,41 +2626,6 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                 print("[camera_subprocess] STABILIZATION " + json.dumps(status), flush=True)
                 last_stabilization_status = dict(status)
                 status_stamp = now
-            optical_frame = f"{namespace}_rgb_optical" + ("_stabilized" if stabilize else "")
-            t_enc = 0.0
-            if color_image is not None:
-                t1 = _time.monotonic()
-                jpeg_bytes = encode_jpeg(color_image)
-                t_enc = _time.monotonic() - t1
-                msg = _CompressedImage()
-                msg.header.stamp = frame_stamp
-                msg.header.frame_id = optical_frame
-                msg.format = "jpeg"
-                msg.data = array('B', jpeg_bytes)
-                color_pub.publish(msg)
-
-            if depth_image is not None:
-                import zlib as _zlib
-                compressed = _zlib.compress(depth_image.tobytes(), 1)
-                msg = _CompressedImage()
-                msg.header.stamp = frame_stamp
-                msg.header.frame_id = optical_frame
-                msg.format = "16UC1; compressedDepth zlib"
-                msg.data = array('B', compressed)
-                depth_pub.publish(msg)
-
-            if raw_inputs is not None and getattr(raw_inputs, 'enabled', True):
-                try:
-                    raw_inputs.publish(source_frames, frames)
-                except Exception as _e:
-                    # Throttled: the capture loop is 30 Hz and a persistent
-                    # failure must not turn into 30 rotated-log records/second.
-                    raw_publish_failures += 1
-                    if raw_publish_failures == 1 or raw_publish_failures % 100 == 0:
-                        detail = ' '.join(str(_e).split())[:300]
-                        print(f"[camera_subprocess] raw RGB-D publish failed "
-                              f"(failure #{raw_publish_failures}): {detail}", flush=True)
-
             frame_count += 1
             # Log every 300 frames (~15s at 20fps)
             if frame_count % 300 == 0:
@@ -2697,6 +2702,11 @@ class CameraPlugin:
         self._namespace = namespace
         self._color_topic = f"/{namespace}/camera/color"
         self._depth_topic = f"/{namespace}/camera/depth"
+        self._outputs = {
+            "camera": [{"topic": self._color_topic, "format": "image/jpeg"}],
+            "depth": [{"topic": self._depth_topic, "format": "image/depth-zlib"}],
+            "camera_preview": [{"topic": f"/{namespace}/camera/preview", "format": "image/jpeg"}],
+        }
         self._proc: subprocess.Popen | None = None
         self._frame_node = _CameraFrameNode(self._color_topic)
         executor.add_node(self._frame_node)
@@ -2729,7 +2739,7 @@ class CameraPlugin:
         with self._intrinsics_lock:
             intrinsics = dict(self._intrinsics)
         try:
-            return declare(tool_name, topic, fmt, intrinsics, stabilize=self._stabilize)
+            return declare(tool_name, topic, fmt, intrinsics)
         except Exception as exc:                              # noqa: BLE001
             # A declaration this driver cannot build is a bug in this driver,
             # and it must not take the camera's `info()` down with it — the
@@ -2749,13 +2759,13 @@ class CameraPlugin:
                     "type": "object",
                     "properties": {
                         "stabilize": {
-                            "type": "boolean", "title": "相机防抖", "default": False,
-                            "description": "即时切换 RGB-D / IMU 辅助防抖；四边各裁约 9%，保持分辨率。",
+                            "type": "boolean", "title": "预览防抖", "default": False,
+                            "description": "仅切换独立预览的防抖，四边各裁约 9%；原始相机和深度保持标定。",
                             "scope": "shared",
                         },
                     },
                 },
-                "topic_out": [{"topic": self._color_topic, "format": "image/jpeg"}],
+                "topic_out": self._outputs["camera"],
             },
             {
                 "name": "depth",
@@ -2763,7 +2773,15 @@ class CameraPlugin:
                 "multiInstance": False,
                 "description": f"Bumi Realsense D435i depth registered to the RGB image — 640x480 zlib-compressed Z16 @ 30fps. Publishes to {self._depth_topic}",
                 "inputSchema": {"type": "object", "properties": {}},
-                "topic_out": [{"topic": self._depth_topic, "format": "image/depth-zlib"}],
+                "topic_out": self._outputs["depth"],
+            },
+            {
+                "name": "camera_preview",
+                "type": "sensor",
+                "multiInstance": False,
+                "description": "Bumi 相机防抖预览，仅供观看。VOP、导航和测量使用 camera 和 depth。",
+                "inputSchema": {"type": "object", "properties": {}},
+                "topic_out": self._outputs["camera_preview"],
             },
         ]
 
@@ -2834,19 +2852,18 @@ class CameraPlugin:
             return {"state": "idle"}
         if action == "info":
             tool_name = args.get('_tool_name', '')
-            topic_map = {
-                "camera": (self._color_topic, "image/jpeg"),
-                "depth": (self._depth_topic, "image/depth-zlib"),
-            }
-            if tool_name in topic_map:
-                topic, fmt = topic_map[tool_name]
-                return {"state": "running",
-                        "stabilize": self._stabilize,
-                        "stabilization": (dict(self._stabilization_status)
-                                          if self._stabilize else {"mode": "off"}),
-                        "topic_out": [{"topic": topic, "format": fmt}],
-                        "camera_info": self._camera_info(tool_name, topic, fmt)}
-            return {"state": "running"}
+            outputs = self._outputs.get(tool_name)
+            info = {"state": "running"}
+            if outputs:
+                info["topic_out"] = outputs
+                if tool_name != "camera_preview":
+                    info["camera_info"] = self._camera_info(
+                        tool_name, outputs[0]["topic"], outputs[0]["format"])
+                if tool_name != "depth":
+                    info["stabilize"] = self._stabilize
+                    info["stabilization"] = (dict(self._stabilization_status)
+                                             if self._stabilize else {"mode": "off"})
+            return info
         return None
 
 

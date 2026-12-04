@@ -44,7 +44,7 @@ plugins:
     enabled: true
   camera:
     enabled: true
-    # Also switchable from the Camera Card's gear configuration, without restart.
+    # Only /camera/preview is stabilized; RGB-D geometry stays fixed for consumers.
     stabilize: false
     stabilization:
       # Nominal forward-facing optical-to-body xyzw rotation; verify the mount.
