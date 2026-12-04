@@ -2893,8 +2893,10 @@ class RpcDispatchTests(unittest.TestCase):
         charging = find_plugin(self.plugins, "auto_charging")
         charging.dispatch("charge_start", {})
         (url, body), = self.transport.calls_to("SkillPilotService", "AutoCharging")
+        self.assertEqual(url, "http://10.42.10.12:52893/rpc/aimdk.protocol.SkillPilotService/AutoCharging")
         self.assertEqual(body["command"], "AutoChargingCommand_START")
         self.assertEqual(body["trigger"], "AutoChargingTrigger_AGENT")
+        self.assertIn("timestamp", body["header"])
 
     def test_auto_charging_start_rejected_outside_motion_but_stop_remains_available(self):
         self.transport.responses["MotionControlActionService/GetAction"] = {
@@ -2906,8 +2908,16 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
 
         charging.dispatch("charge_stop", {})
-        (url, body), = self.transport.calls_to("SkillPilotService", "AutoCharging")
-        self.assertEqual(body["command"], "AutoChargingCommand_STOP")
+        charging.dispatch("reset", {})
+        calls = self.transport.calls_to("SkillPilotService", "AutoCharging")
+        self.assertEqual([body["command"] for _, body in calls],
+                         ["AutoChargingCommand_STOP", "AutoChargingCommand_RESET"])
+
+    def test_auto_charging_propagates_vendor_rejection(self):
+        charging = find_plugin(self.plugins, "auto_charging")
+        self.transport.responses["SkillPilotService/AutoCharging"] = {"header": {"code": "8", "msg": "busy"}}
+        with self.assertRaisesRegex(device.RpcError, "busy"):
+            charging.dispatch("charge_start", {})
 
     def test_skill_play_start_returns_session(self):
         skill = find_plugin(self.plugins, "skill_play")

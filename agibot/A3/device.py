@@ -2040,11 +2040,13 @@ class A3Rpc:
     def navi_state(self, task_id: int = 0) -> dict:
         return self._unit(self.adu_port, 53176).call("PncService", "ActionGetState", {"task_id": int(task_id)})
 
-    # -- ADU :50583 SkillPilotService --------------------------------------------------
+    # -- MDU :52893 SkillPilotService --------------------------------------------------
 
     def auto_charging(self, command: str, trigger: str) -> dict:
         payload = {"header": create_header(), "command": command, "trigger": trigger}
-        return self._unit(self.adu_port, 50583).call("SkillPilotService", "AutoCharging", payload)
+        return self._unit(self.mdu_port, 52893).call("SkillPilotService", "AutoCharging", payload)
+
+    # -- ADU :50583 SkillPilotService --------------------------------------------------
 
     def skill_package(self, command: str, path: str, session_id: str = "") -> dict:
         payload = {"source": "custom", "command": command, "path": path, "session_id": session_id}
@@ -4903,12 +4905,12 @@ class ControlledSpatialPlugin:
 
 
 class AutoChargingPlugin:
-    """auto_charging 卡片：自主充电控制（config 门控，默认关闭）。
+    """auto_charging 卡片：通过 MDU 原厂 SkillPilot HTTP RPC 控制自主充电。
 
-    对应 ADU SkillPilotService/AutoCharging。command 取
+    对应 SkillPilotService/AutoCharging。command 取
     AutoChargingCommand_START/STOP/RESET；trigger 为触发来源
     （AGENT=1 智能体发起 / AIMMASTER=2 App 手动 / LOW_POWER=3 / IDLE_TIMEOUT=4）。
-    失败后先 STOP 再 RESET 复位（不调用则 10s 自动恢复 Idle）。
+    失败后先 STOP 再 RESET 复位。
     """
 
     ACTIONS = {
@@ -4929,8 +4931,8 @@ class AutoChargingPlugin:
         schema = action_schema(self.ACTIONS, {})
         # 自主充电会驱动底盘导航到充电桩 —— 与 loco/controlled_spatial 同通道。
         schema["x-resource"] = "base"
-        return tool("auto_charging", "actuator", "自主充电控制（SkillPilotService AutoCharging RPC；config 门控模块，"
-                                                "默认关闭；失败后先 stop 再 reset 复位）",
+        return tool("auto_charging", "actuator", "自主充电控制（MDU SkillPilotService AutoCharging HTTP RPC；"
+                                                "失败后先 charge_stop 再 reset 复位）",
                     schema)
 
     def start(self):

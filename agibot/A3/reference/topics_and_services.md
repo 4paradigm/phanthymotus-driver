@@ -55,7 +55,7 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 | PncService@ADU:53176 | ActionNaviToPose / ActionNaviToPoint / … | `controlled_spatial` (`navigate_to_pose`/`navigate_to_tag`) | `task_id=0` auto-assigns; driver remembers the assigned id |
 | PncService@ADU:53176 | ActionGetState | `controlled_spatial` navigation completion polling | |
 | PncService@ADU:53176 | ActionCancelTask / ActionEmergencyStop / … | `controlled_spatial` (`stop_nav`) | |
-| SkillPilotService@ADU:50583 | AutoCharging | `auto_charging` | command START/STOP/RESET; trigger AGENT=1 |
+| SkillPilotService@MDU:52893 | AutoCharging | `auto_charging` | command START/STOP/RESET; trigger AGENT=1 |
 | SkillPilotService@ADU:50583 | SkillPackage | `skill_play` | Start/Pause/Continue/Stop by `session_id`; `state` reads the mirrored skill_status stream |
 
 ### ROS 2 topics (robot domain 232, BEST_EFFORT QoS)
