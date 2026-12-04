@@ -149,6 +149,22 @@ class ContainerGeometryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'heights disagree'):
             self.estimate(change=change)
 
+    def test_partial_edges_accept_shared_rim_band_despite_biased_medians(self):
+        from franka.fr3.pick_place.container_geometry import _partial_flat_rim
+
+        span = np.linspace(21, 79, 35)
+        x, y = np.r_[span, np.full(35, 94)], np.r_[np.full(35, 6), span]
+        heights = np.r_[np.tile([54, 55, 56, 57, 61, 62, 63], 5),
+                        np.tile([61, 62, 63, 64, 65, 66, 67], 5)]
+        x, y, heights = (np.tile(v, 4) for v in (x, y, heights))
+        points = np.column_stack((x, y, heights)) / 1000
+        result = _partial_flat_rim(points, heights, x, y, np.zeros(3),
+                                   np.array([0, 0, 1]), 0, 0, 100, 100)
+        diagnostics = result[-1]
+        self.assertEqual(diagnostics['supported_edges'], ['top', 'right'])
+        self.assertEqual(diagnostics['edge_height_spread_mm'], 7.)
+        self.assertAlmostEqual(diagnostics['estimated_height_mm'], 60.5)
+
     def test_four_side_depth_keeps_tilted_plane_model(self):
         obs,scene,eye,depth=self.fixture()
         yy,xx=np.mgrid[:240,:320];region=depth==955

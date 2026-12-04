@@ -100,8 +100,6 @@ def _partial_flat_rim(fit,heights,x,y,table,normal,bx,by,bw,bh):
     # Exclude corner-only support: a strip along one edge must not count as
     # two other edges just because it reaches both ends of the image bbox.
     u,v,sides=_edge_masks(x,y,bx,by,bw,bh)
-    # All supported sides in the selected cluster must agree; don't silently
-    # choose two convenient sides of a visibly uneven or tilted container.
     minimum=max(12,int(len(fit)*.005))
     supported={name:mask for name,mask in sides.items() if mask.sum()>=minimum}
     if len(supported)<2:
@@ -117,7 +115,10 @@ def _partial_flat_rim(fit,heights,x,y,table,normal,bx,by,bw,bh):
     if separation<.35:
         raise ValueError('CONTAINER_GEOMETRY: partial rim edges are not sufficiently separated')
     median_heights=np.array([edge_heights[name]for name in supported])
-    if np.ptp(median_heights)>6.:
+    edge_spread = float(np.ptp(median_heights))
+    # Rim samples can include the lower inner wall. With a modest spread
+    # between medians, require substantial shared-height support on every edge.
+    if edge_spread > 10.:
         raise ValueError('CONTAINER_GEOMETRY: partial rim edge heights disagree; flat-box model does not apply')
     flat_height=float(np.median(median_heights))
     error=np.abs(heights-flat_height)
@@ -127,6 +128,11 @@ def _partial_flat_rim(fit,heights,x,y,table,normal,bx,by,bw,bh):
     # Verify the common-height inliers still support the same separated edges.
     common=[name for name,mask in supported.items() if (mask&inliers).sum()>=minimum
             and np.ptp(u[mask&inliers]if name in ('top','bottom')else v[mask&inliers])>=.25]
+    if edge_spread > 6. and (
+            len(common) != len(supported)
+            or any(np.count_nonzero(mask & inliers) < .25 * np.count_nonzero(mask)
+                   for mask in supported.values())):
+        raise ValueError('CONTAINER_GEOMETRY: partial rim edge heights disagree; no shared rim band')
     if len(common)<2:
         raise ValueError('CONTAINER_GEOMETRY: fewer than two edges support a common rim height')
     origin=fit[inliers].mean(axis=0)
@@ -134,7 +140,8 @@ def _partial_flat_rim(fit,heights,x,y,table,normal,bx,by,bw,bh):
     diagnostics=dict(model='parallel_to_table',supported_edges=common,
         edge_median_heights_mm={name:edge_heights[name]for name in supported},
         edge_span_fraction={name:edge_spans[name]for name in supported},
-        maximum_edge_separation_fraction=separation,estimated_height_mm=flat_height)
+        maximum_edge_separation_fraction=separation,estimated_height_mm=flat_height,
+        edge_height_spread_mm=edge_spread)
     return origin,normal.copy(),error,inliers,diagnostics
 
 def measure(observation, scene, handeye, position, *, depth):
