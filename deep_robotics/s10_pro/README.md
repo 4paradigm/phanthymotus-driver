@@ -29,20 +29,33 @@ bound on this host (onboard deployment), otherwise it runs `arecord`/`aplay` on
 AOS over SSH (external Jetson deployment). The default AOS endpoint is
 `10.21.33.103`, with `user` and the configured S10 SSH password; override with
 `S10_AUDIO_SSH_HOST`, `S10_AUDIO_SSH_USER`, and `S10_AUDIO_SSH_PASSWORD`.
-Capture and playback both default to the verified AOS onboard codec
-`plughw:CARD=rockchipes8388,DEV=0` (ALSA card 0); the USB `Speaker` device is
-playback-only on this robot. These device settings are used in both local and
-SSH modes; override them independently when the AOS card names differ.
-On each mic start, the driver selects the ES8323 differential mic PGA inputs,
-enables `Main Mic`, and sets both capture-channel gains to +12 dB (ALSA step 4).
-It captures both hardware channels and publishes the stronger right channel as
-mono PCM; an AOS speech check measured roughly 3x the RMS on the right channel.
-The driver reads the codec's low-level noise-gate state and turns
-the gate off only when it is enabled; an already-disabled gate is left alone.
-The AOS factory ALSA state selected Line 1 and enabled a gate that reduced the
-published signal to near-zero; `mic info` includes latest-frame PCM peak, RMS,
-and nonzero-sample ratio plus a rolling 3.2-second peak/RMS/nonzero ratio to
-distinguish live audio from a silent input after a short speech test.
+Capture defaults to the built-in NationalChip 6-channel USB microphone array
+`plughw:CARD=Speaker,DEV=0` (ALSA card 1, capture-only despite its USB product
+name), while playback remains on the onboard ES8323 codec
+`plughw:CARD=rockchipes8388,DEV=0` (ALSA card 0). These distinct devices are
+used in both local and SSH modes; override them independently when the AOS card
+names differ. On each mic start against `CARD=Speaker`, the driver ensures
+`Mic Capture Switch` is enabled, captures all 6 native 16 kHz S16_LE hardware
+channels, extracts channel index `0` (1-based CH1, strongest measured
+speech-band pickup; CH5-CH6 are silent AEC references), and runs a bundled
+`sherpa-onnx` streaming neural speech denoiser (`dpdfnet2.onnx`, CPU, 2
+threads) with `3.0x` soft-limited makeup gain so S10's internal cooling fans
+(~88% power at 220-245 Hz plus broadband airflow turbulence) do not mask speech
+or saturate ASR VAD. Override the capture layout or denoiser with
+`S10_AUDIO_CAPTURE_CHANNELS`, `S10_AUDIO_CAPTURE_CHANNEL` (0-based),
+`S10_AUDIO_DENOISE` (`1`/`0`), `S10_AUDIO_DENOISE_MODEL`,
+`S10_AUDIO_DENOISE_THREADS`, and `S10_AUDIO_MIC_GAIN`. On each speaker start
+against `CARD=rockchipes8388`, the driver ensures `Speaker Switch` is turned on
+so playback still produces sound when `audio_node.service` is disabled.
+On stock AOS firmware, the host `audio_node.service` (started by `nodectl`)
+holds `card 1` exclusively on boot even when `wakeup.enable=0`, causing
+`Device or resource busy`. Per vendor guidance, temporarily set
+`audio_node.service` `autostart: false` in
+`/var/opt/robot/conf/nodectl/nodectl_CD1.yaml` and power-cycle the robot before
+capturing from `card 1` (disabling built-in voice prompts while leaving
+`speaker` playback on `card 0` intact). `mic info` includes latest-frame PCM
+peak, RMS, and nonzero-sample ratio plus a rolling 3.2-second peak/RMS/nonzero
+ratio to distinguish live audio from a silent input after a short speech test.
 The mic bridge keeps at most four 32 ms frames (128 ms) and replaces the oldest
 queued frame if its publisher falls behind. Raw `arecord`/SSH output has no
 hardware capture timestamp, so mic messages use a pipe-arrival estimate in

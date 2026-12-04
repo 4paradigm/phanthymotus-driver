@@ -47,25 +47,186 @@ def test_audio_device_names_and_pcm_commands(monkeypatch):
     assert audio._pcm_card("default") == "default"
     assert audio._pcm_card("1,0") == "plughw:1,0"
     assert audio._pcm_card("hw:1,0") == "hw:1,0"
-    assert audio._capture_command("default") == [
-        "arecord", "-q", "-D", "default", "-t", "raw", "-f", "S16_LE",
-        "-r", "16000", "-c", "2",
+    assert audio._capture_command("plughw:CARD=Speaker,DEV=0") == [
+        "arecord", "-q", "-D", "plughw:CARD=Speaker,DEV=0", "-t", "raw", "-f", "S16_LE",
+        "-r", "16000", "-c", "6",
     ]
-    interleaved = [sample for pair in zip([100] * 512, [-20] * 512) for sample in pair]
-    assert audio._right_channel_pcm(audio.struct.pack("<1024h", *interleaved)) == audio.struct.pack(
-        "<512h", *([-20] * 512))
-    capture_setup = audio._capture_launch_command("default")
+    assert audio._capture_command("default", channels=1) == [
+        "arecord", "-q", "-D", "default", "-t", "raw", "-f", "S16_LE",
+        "-r", "16000", "-c", "1",
+    ]
+    interleaved = [
+        sample
+        for _ in range(512)
+        for sample in (-35, 200, 100, 100, 1, 2)
+    ]
+    assert audio._extract_mono_pcm(audio.struct.pack("<3072h", *interleaved)) == audio.struct.pack(
+        "<512h", *([-35] * 512))
+    mono_payload = audio.struct.pack("<512h", *([42] * 512))
+    assert audio._extract_mono_pcm(mono_payload, channels=1, channel=0) == mono_payload
+
+    capture_setup = audio._capture_launch_command("plughw:CARD=Speaker,DEV=0")
     assert capture_setup[:2] == ["sh", "-lc"]
-    assert "Left Line Mux' MicL" in capture_setup[2]
-    assert "Right Line Mux' MicR" in capture_setup[2]
-    assert "Left PGA Mux' DifferentialL" in capture_setup[2]
-    assert "Left Channel Capture Volume' 4" in capture_setup[2]
-    assert "Right Channel Capture Volume' 4" in capture_setup[2]
-    assert "case \"$gate\" in" in capture_setup[2]
-    assert "off) : ;;" in capture_setup[2]
-    assert "ALC Capture NG Switch' off" in capture_setup[2]
-    assert "arecord -q" in capture_setup[2]
+    assert "amixer -c Speaker cset name='Mic Capture Switch' on" in capture_setup[2]
+    assert "amixer -c 0" not in capture_setup[2]
+    assert "arecord -q -D plughw:CARD=Speaker,DEV=0" in capture_setup[2]
+    assert "-c 6" in capture_setup[2]
+
+    custom_setup = audio._capture_launch_command("plughw:CARD=USB,DEV=0", channels=1)
+    assert custom_setup == [
+        "arecord", "-q", "-D", "plughw:CARD=USB,DEV=0", "-t", "raw", "-f", "S16_LE",
+        "-r", "16000", "-c", "1",
+    ]
+
+    playback_setup = audio._playback_launch_command("plughw:CARD=rockchipes8388,DEV=0")
+    assert playback_setup[:2] == ["sh", "-lc"]
+    assert "amixer -c rockchipes8388 cset name='Speaker Switch' on" in playback_setup[2]
+    assert "aplay -q -D plughw:CARD=rockchipes8388,DEV=0" in playback_setup[2]
+    assert audio._playback_launch_command("default")[0:4] == ["aplay", "-q", "-D", "default"]
+
+    busy_hint = audio._format_capture_error(
+        "plughw:CARD=Speaker,DEV=0",
+        "arecord: main:834: audio open error: Device or resource busy\n",
+        1,
+    )
+    assert "Device or resource busy" in busy_hint
+    assert "audio_node.service" in busy_hint
+    assert "nodectl_CD1.yaml" in busy_hint
     assert audio._playback_command("default")[0:4] == ["aplay", "-q", "-D", "default"]
+
+
+def test_capture_channel_layout_defaults_and_overrides(monkeypatch):
+    audio = _load_audio(monkeypatch)
+    monkeypatch.delenv("S10_AUDIO_CAPTURE_CHANNELS", raising=False)
+    monkeypatch.delenv("S10_AUDIO_CAPTURE_CHANNEL", raising=False)
+    monkeypatch.delenv("S10_AUDIO_DENOISE", raising=False)
+    monkeypatch.delenv("S10_AUDIO_DENOISE_MODEL", raising=False)
+    monkeypatch.delenv("S10_AUDIO_DENOISE_THREADS", raising=False)
+    monkeypatch.delenv("S10_AUDIO_MIC_GAIN", raising=False)
+    assert audio._capture_channel_layout({}, "plughw:CARD=Speaker,DEV=0") == (6, 0)
+    assert audio._capture_channel_layout({}, "plughw:CARD=USB,DEV=0") == (1, 0)
+    assert audio._denoise_settings({}, "plughw:CARD=Speaker,DEV=0") == (
+        True, 3.0, str(audio.DEFAULT_DENOISE_MODEL), 2,
+    )
+    assert audio._denoise_settings({}, "plughw:CARD=USB,DEV=0") == (
+        False, 1.0, str(audio.DEFAULT_DENOISE_MODEL), 2,
+    )
+
+    monkeypatch.setenv("S10_AUDIO_CAPTURE_CHANNELS", "6")
+    monkeypatch.setenv("S10_AUDIO_CAPTURE_CHANNEL", "2")
+    monkeypatch.setenv("S10_AUDIO_DENOISE", "0")
+    monkeypatch.setenv("S10_AUDIO_DENOISE_MODEL", "/tmp/gtcrn_simple.onnx")
+    monkeypatch.setenv("S10_AUDIO_DENOISE_THREADS", "4")
+    monkeypatch.setenv("S10_AUDIO_MIC_GAIN", "2.0")
+    assert audio._capture_channel_layout({}, "plughw:CARD=Speaker,DEV=0") == (6, 2)
+    assert audio._denoise_settings({}, "plughw:CARD=Speaker,DEV=0") == (
+        False, 2.0, "/tmp/gtcrn_simple.onnx", 4,
+    )
+
+    monkeypatch.setenv("S10_AUDIO_CAPTURE_CHANNEL", "6")
+    try:
+        audio._capture_channel_layout({}, "plughw:CARD=Speaker,DEV=0")
+    except ValueError as exc:
+        assert "S10_AUDIO_CAPTURE_CHANNEL" in str(exc)
+    else:
+        raise AssertionError("expected ValueError for out-of-range capture channel")
+
+    monkeypatch.setenv("S10_AUDIO_DENOISE_THREADS", "0")
+    try:
+        audio._denoise_settings({}, "plughw:CARD=Speaker,DEV=0")
+    except ValueError as exc:
+        assert "S10_AUDIO_DENOISE_THREADS" in str(exc)
+    else:
+        raise AssertionError("expected ValueError for out-of-range denoise threads")
+
+
+def test_neural_speech_denoiser_reframes_hop_multiples_and_selects_model_kind(monkeypatch, tmp_path):
+    audio = _load_audio(monkeypatch)
+    created_configs = []
+
+    class FakeSession:
+        def __init__(self, cfg):
+            created_configs.append(cfg)
+            self._buf = []
+
+        def run(self, samples, sample_rate):
+            assert sample_rate == 16000
+            self._buf.extend(samples)
+            # Simulate DPDFNet2's 160-sample STFT hop (does not divide 512).
+            emit = (len(self._buf) // 160) * 160
+            out = self._buf[:emit]
+            del self._buf[:emit]
+            return SimpleNamespace(samples=out)
+
+    fake_sherpa = SimpleNamespace(
+        OfflineSpeechDenoiserGtcrnModelConfig=lambda model="": SimpleNamespace(kind="gtcrn", model=model),
+        OfflineSpeechDenoiserDpdfNetModelConfig=lambda model="": SimpleNamespace(kind="dpdfnet", model=model),
+        OfflineSpeechDenoiserModelConfig=lambda **kwargs: SimpleNamespace(**kwargs),
+        OnlineSpeechDenoiserConfig=lambda model: SimpleNamespace(model=model),
+        OnlineSpeechDenoiser=FakeSession,
+    )
+    monkeypatch.setattr(audio, "_import_sherpa_onnx", lambda: fake_sherpa)
+
+    dpdf_path = tmp_path / "dpdfnet2.onnx"
+    dpdf_path.write_bytes(b"fake-onnx")
+    denoiser = audio._NeuralSpeechDenoiser(dpdf_path, output_gain=3.0, num_threads=2)
+    denoiser.reset()
+
+    assert len(created_configs) == 1
+    assert created_configs[0].model.dpdfnet.model == str(dpdf_path)
+    assert created_configs[0].model.gtcrn.model == ""
+    assert created_configs[0].model.num_threads == 2
+    assert created_configs[0].model.provider == "cpu"
+
+    # 5 input frames of 512 samples (2560 samples) produce hop outputs 480, 480, 480, 480, 640.
+    # Re-framing must emit exactly 5 frames of 1024 bytes (512 samples) with 3.0x soft-limited gain.
+    emitted = []
+    frame_payload = audio.struct.pack("<512h", *([2000] * 512))
+    for _ in range(5):
+        emitted.extend(denoiser.process_frames(frame_payload))
+    assert len(emitted) == 5
+    for frame in emitted:
+        assert len(frame) == audio.FRAME_BYTES
+        samples = audio.struct.unpack("<512h", frame)
+        assert all(sample == 6000 for sample in samples)
+
+    # Loud spikes are soft-limited inside valid int16 range without wraparound.
+    loud_payload = audio.struct.pack("<512h", *([25000] * 512))
+    loud_frames = denoiser.process_frames(loud_payload) + denoiser.process_frames(loud_payload)
+    assert loud_frames
+    loud_samples = audio.struct.unpack("<512h", loud_frames[0])
+    assert all(26000 < sample <= 32767 for sample in loud_samples)
+
+    # GTCRN filenames select the gtcrn model slot instead of dpdfnet.
+    gtcrn_path = tmp_path / "gtcrn_simple.onnx"
+    gtcrn_path.write_bytes(b"fake-gtcrn")
+    gtcrn_denoiser = audio._NeuralSpeechDenoiser(gtcrn_path, output_gain=2.0, num_threads=1)
+    gtcrn_denoiser.reset()
+    assert created_configs[-1].model.gtcrn.model == str(gtcrn_path)
+    assert created_configs[-1].model.dpdfnet.model == ""
+
+
+def test_mic_start_fails_before_spawning_arecord_when_denoise_model_missing(monkeypatch, tmp_path):
+    audio = _load_audio(monkeypatch)
+    monkeypatch.setenv("S10_AUDIO_DENOISE_MODEL", str(tmp_path / "missing.onnx"))
+    spawned = []
+
+    class Bridge:
+        def create_publisher(self, *_args, **_kwargs):
+            return SimpleNamespace(publish=lambda _message: None)
+
+    message_module = SimpleNamespace(AudioChunk=object)
+    monkeypatch.setitem(sys.modules, "audio_msgs", SimpleNamespace(msg=message_module))
+    monkeypatch.setitem(sys.modules, "audio_msgs.msg", message_module)
+    monkeypatch.setattr(audio.shutil, "which", lambda _name: "/usr/bin/arecord")
+    monkeypatch.setattr(audio.subprocess, "Popen", lambda *args, **kwargs: spawned.append(args))
+
+    plugin = audio.S10MicPlugin({"audio": {}}, "s10_pro", nodes=SimpleNamespace(bridge=Bridge()))
+    plugin.mode = "local"
+    result = plugin._start_capture()
+    assert result["state"] == "error"
+    assert "missing.onnx" in result["error"]
+    assert spawned == []
 
 
 def test_mic_capture_uses_bounded_latest_only_queue_and_reports_drops(monkeypatch):
@@ -99,10 +260,11 @@ def test_mic_capture_uses_bounded_latest_only_queue_and_reports_drops(monkeypatc
     monkeypatch.setattr(audio.shutil, "which", lambda _name: "/usr/bin/arecord")
     monkeypatch.setattr(audio.subprocess, "Popen", lambda *_args, **_kwargs: Process())
     monkeypatch.setattr(audio.threading, "Thread", WorkerThread)
-    monkeypatch.setattr(audio, "_audio_launch", lambda *_args: (["arecord"], None))
+    monkeypatch.setattr(audio, "_audio_launch", lambda *_args, **_kwargs: (["arecord"], None))
 
     plugin = audio.S10MicPlugin({"audio": {}}, "s10_pro", nodes=SimpleNamespace(bridge=Bridge()))
     plugin.mode = "local"
+    monkeypatch.setattr(plugin._denoiser, "reset", lambda: None)
     assert plugin._start_capture()["state"] == "running"
     assert queue_args["queue_depth"] == 4
     assert queue_args["latest_only"] is True
@@ -111,6 +273,12 @@ def test_mic_capture_uses_bounded_latest_only_queue_and_reports_drops(monkeypatc
     status = plugin.dispatch("info", {})
     assert status["frames_dropped"] == 3
     assert status["capture_timestamp_trusted"] is False
+    assert status["capture_device"] == "plughw:CARD=Speaker,DEV=0"
+    assert status["capture_channels"] == 6
+    assert status["capture_channel"] == 0
+    assert status["denoise"] is True
+    assert status["denoise_model"] == "dpdfnet2.onnx"
+    assert status["mic_gain"] == 3.0
     assert status["pcm_peak"] == 0
     assert status["pcm_rms"] == 0.0
     assert status["pcm_window_ms"] == 0
@@ -119,6 +287,7 @@ def test_mic_capture_uses_bounded_latest_only_queue_and_reports_drops(monkeypatc
 
 def test_mic_capture_stamps_frames_from_pipe_arrival(monkeypatch):
     audio = _load_audio(monkeypatch)
+    monkeypatch.setenv("S10_AUDIO_DENOISE", "0")
 
     class AudioChunk:
         def __init__(self):
@@ -130,10 +299,12 @@ def test_mic_capture_stamps_frames_from_pipe_arrival(monkeypatch):
 
     class Stdout:
         def __init__(self):
-            left = [100] * 512
-            right = [1] * 512
-            interleaved = [sample for pair in zip(left, right) for sample in pair]
-            self.chunks = [audio.struct.pack("<1024h", *interleaved), b""]
+            interleaved = [
+                sample
+                for _ in range(512)
+                for sample in (7, 200, 100, 100, 0, 0)
+            ]
+            self.chunks = [audio.struct.pack("<3072h", *interleaved), b""]
 
         def read(self, _size):
             return self.chunks.pop(0)
@@ -160,12 +331,12 @@ def test_mic_capture_stamps_frames_from_pipe_arrival(monkeypatch):
     assert len(published) == 1
     assert published[0].format == audio.AUDIO_FORMAT
     assert len(published[0].data) == 1024
-    assert plugin._pcm_peak == 1
-    assert plugin._pcm_rms == 1.0
+    assert plugin._pcm_peak == 7
+    assert plugin._pcm_rms == 7.0
     assert plugin._pcm_nonzero_ratio == 1.0
     info = plugin.dispatch("info", {})
-    assert info["pcm_peak_window"] == 1
-    assert info["pcm_rms_window"] == 1.0
+    assert info["pcm_peak_window"] == 7
+    assert info["pcm_rms_window"] == 7.0
     assert info["pcm_nonzero_ratio_window"] == 1.0
     assert info["pcm_window_ms"] == 32
     stamp = published[0].header.stamp

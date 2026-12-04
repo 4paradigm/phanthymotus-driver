@@ -978,6 +978,14 @@ def test_service_configures_verified_s10_robot_network_without_shell_exports():
     assert environment["S10_DRMAP_SSH_HOST"] == "${S10_DRMAP_SSH_HOST:-10.21.33.106}"
     assert environment["S10_DRMAP_SSH_USER"] == "${S10_DRMAP_SSH_USER:-user}"
     assert environment["S10_DRMAP_PASSWORD"] == "${S10_DRMAP_PASSWORD:-'}"
+    assert environment["S10_AUDIO_CAPTURE_DEVICE"] == (
+        "${S10_AUDIO_CAPTURE_DEVICE:-plughw:CARD=Speaker,DEV=0}")
+    assert environment["S10_AUDIO_CAPTURE_CHANNELS"] == "${S10_AUDIO_CAPTURE_CHANNELS:-}"
+    assert environment["S10_AUDIO_CAPTURE_CHANNEL"] == "${S10_AUDIO_CAPTURE_CHANNEL:-}"
+    assert environment["S10_AUDIO_DENOISE"] == "${S10_AUDIO_DENOISE:-}"
+    assert environment["S10_AUDIO_DENOISE_MODEL"] == "${S10_AUDIO_DENOISE_MODEL:-}"
+    assert environment["S10_AUDIO_DENOISE_THREADS"] == "${S10_AUDIO_DENOISE_THREADS:-}"
+    assert environment["S10_AUDIO_MIC_GAIN"] == "${S10_AUDIO_MIC_GAIN:-}"
     assert environment["S10_AUDIO_MODE"] == "${S10_AUDIO_MODE:-auto}"
     assert environment["S10_AUDIO_SSH_HOST"] == "${S10_AUDIO_SSH_HOST:-10.21.33.103}"
     assert environment["S10_AUDIO_SSH_PASSWORD"] == "${S10_AUDIO_SSH_PASSWORD:-'}"
@@ -1002,7 +1010,7 @@ def test_audio_auto_selects_local_aos_or_ssh_transport(monkeypatch):
     local = audio._audio_transport({"audio": {"ssh_host": "10.21.33.103"}})
     assert local[0] == "local"
     assert local[4:] == (
-        "plughw:CARD=rockchipes8388,DEV=0", "plughw:CARD=rockchipes8388,DEV=0")
+        "plughw:CARD=Speaker,DEV=0", "plughw:CARD=rockchipes8388,DEV=0")
 
     monkeypatch.setattr(audio, "_is_local_address", lambda _address: False)
     monkeypatch.setenv("S10_AUDIO_SSH_PASSWORD", "'")
@@ -1012,17 +1020,20 @@ def test_audio_auto_selects_local_aos_or_ssh_transport(monkeypatch):
     mode, host, user, password, capture_device, playback_device = audio._audio_transport({"audio": {}})
     assert (mode, host, user, password) == ("ssh", "10.21.33.103", "user", "'")
     assert (capture_device, playback_device) == (
-        "plughw:CARD=rockchipes8388,DEV=0", "plughw:CARD=rockchipes8388,DEV=0")
+        "plughw:CARD=Speaker,DEV=0", "plughw:CARD=rockchipes8388,DEV=0")
     command, env = audio._audio_launch("arecord", capture_device, mode, host, user, password)
     assert command[:3] == ["sshpass", "-e", "ssh"]
     assert "StrictHostKeyChecking=yes" in command
     assert "GlobalKnownHostsFile=/dev/null" in command
     assert command[-2] == "user@10.21.33.103"
     assert "arecord" in command[-1]
+    assert "plughw:CARD=Speaker,DEV=0" in command[-1]
+    assert "-c 6" in command[-1]
     assert env["SSHPASS"] == "'"
     playback, _ = audio._audio_launch("aplay", playback_device,
                                       mode, host, user, password)
     assert "plughw:CARD=rockchipes8388,DEV=0" in playback[-1]
+    assert "Speaker Switch" in playback[-1]
 
 
 def test_core_domain_bridge_is_spawned_and_uses_bounded_latest_value_lanes():

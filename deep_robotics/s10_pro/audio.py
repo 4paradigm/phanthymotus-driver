@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections import deque
 from pathlib import Path
@@ -20,12 +21,18 @@ from domain_bridge import CoreAudioSubscriber
 AUDIO_FORMAT = "audio/pcm-16k"
 SUPPORTED_AUDIO_FORMATS = {AUDIO_FORMAT, "pcm_16k_16bit_mono"}
 AUDIO_MESSAGE_TYPE = "audio_msgs/msg/AudioChunk"
-DEFAULT_CAPTURE_DEVICE = "plughw:CARD=rockchipes8388,DEV=0"
+DEFAULT_CAPTURE_DEVICE = "plughw:CARD=Speaker,DEV=0"
 DEFAULT_PLAYBACK_DEVICE = "plughw:CARD=rockchipes8388,DEV=0"
-FRAME_BYTES = 1024  # 32 ms of mono PCM S16_LE at 16 kHz.
-FRAME_DURATION_NS = FRAME_BYTES * 1_000_000_000 // (16_000 * 2)
-CAPTURE_CHANNELS = 2
+SAMPLE_RATE = 16000
+FRAME_SAMPLES = 512  # 32 ms of mono PCM S16_LE at 16 kHz.
+FRAME_BYTES = FRAME_SAMPLES * 2
+FRAME_DURATION_NS = FRAME_BYTES * 1_000_000_000 // (SAMPLE_RATE * 2)
+CAPTURE_CHANNELS = 6
+DEFAULT_CAPTURE_CHANNEL = 0  # 0-based CH1: strongest speech pickup on S10's 6-ch array.
 CAPTURE_FRAME_BYTES = FRAME_BYTES * CAPTURE_CHANNELS
+DEFAULT_MIC_GAIN = 3.0
+DEFAULT_DENOISE_THREADS = 2
+DEFAULT_DENOISE_MODEL = Path(__file__).with_name("resource") / "models" / "dpdfnet2.onnx"
 MAX_AUDIO_FRAME_BYTES = 256 * 1024
 AUDIO_EOF_MAGIC = b"\x01\x00\xff\xff\x01\x00\xff\xff"
 MIC_BRIDGE_QUEUE_DEPTH = 4  # 128 ms at 32 ms per PCM frame.
@@ -37,14 +44,26 @@ def _pcm_card(device):
     return device if device == "default" or device.startswith(("plughw:", "hw:", "sysdefault:")) else f"plughw:{device}"
 
 
-def _capture_command(device):
+def _is_speaker_array_device(device):
+    text = str(device or "")
+    return "CARD=Speaker" in text
+
+
+def _is_onboard_codec_device(device):
+    text = str(device or "")
+    return "CARD=rockchipes8388" in text
+
+
+def _capture_command(device, channels=CAPTURE_CHANNELS):
     return ["arecord", "-q", "-D", _pcm_card(device), "-t", "raw",
-            "-f", "S16_LE", "-r", "16000", "-c", str(CAPTURE_CHANNELS)]
+            "-f", "S16_LE", "-r", "16000", "-c", str(int(channels))]
 
 
-def _right_channel_pcm(payload):
-    stereo = struct.unpack("<1024h", payload)
-    return struct.pack("<512h", *stereo[1::2])
+def _extract_mono_pcm(payload, channels=CAPTURE_CHANNELS, channel=DEFAULT_CAPTURE_CHANNEL):
+    if channels == 1:
+        return payload
+    interleaved = struct.unpack(f"<{FRAME_SAMPLES * channels}h", payload)
+    return struct.pack(f"<{FRAME_SAMPLES}h", *interleaved[channel::channels])
 
 
 def _playback_command(device):
@@ -52,25 +71,160 @@ def _playback_command(device):
             "-f", "S16_LE", "-r", "16000", "-c", "1"]
 
 
-def _capture_launch_command(device):
-    route = (
-        "set -e; "
-        "amixer -c 0 cset name='Left Line Mux' MicL >/dev/null; "
-        "amixer -c 0 cset name='Right Line Mux' MicR >/dev/null; "
-        "amixer -c 0 cset name='Left PGA Mux' DifferentialL >/dev/null; "
-        "amixer -c 0 cset name='Right PGA Mux' DifferentialR >/dev/null; "
-        "amixer -c 0 cset name='Main Mic Switch' on >/dev/null; "
-        "amixer -c 0 cset name='Left Channel Capture Volume' 4 >/dev/null; "
-        "amixer -c 0 cset name='Right Channel Capture Volume' 4 >/dev/null; "
-        "gate=$(amixer -c 0 cget name='ALC Capture NG Switch' | "
-        "sed -n 's/.*: values=//p'); "
-        "case \"$gate\" in "
-        "on) amixer -c 0 cset name='ALC Capture NG Switch' off >/dev/null ;; "
-        "off) : ;; "
-        "*) echo 'cannot determine ALC noise-gate state' >&2; exit 1 ;; "
-        "esac; exec "
-    )
-    return ["sh", "-lc", route + shlex.join(_capture_command(device))]
+def _playback_launch_command(device):
+    cmd = _playback_command(device)
+    if _is_onboard_codec_device(device):
+        setup = "amixer -c rockchipes8388 cset name='Speaker Switch' on >/dev/null 2>&1 || true; exec "
+        return ["sh", "-lc", setup + shlex.join(cmd)]
+    return cmd
+
+
+def _capture_launch_command(device, channels=CAPTURE_CHANNELS):
+    cmd = _capture_command(device, channels=channels)
+    if _is_speaker_array_device(device):
+        setup = "amixer -c Speaker cset name='Mic Capture Switch' on >/dev/null 2>&1 || true; exec "
+        return ["sh", "-lc", setup + shlex.join(cmd)]
+    return cmd
+
+
+def _soft_limit(sample):
+    threshold = 26000.0
+    headroom = 6767.0
+    if sample > threshold:
+        return threshold + headroom * math.tanh((sample - threshold) / headroom)
+    if sample < -threshold:
+        return -threshold - headroom * math.tanh((-sample - threshold) / headroom)
+    return sample
+
+
+def _import_sherpa_onnx():
+    import sherpa_onnx
+
+    return sherpa_onnx
+
+
+class _NeuralSpeechDenoiser:
+    """Streaming sherpa-onnx neural speech denoiser (DPDFNet2 by default).
+
+    S10 Pro's sealed chassis couples strong internal cooling fan noise directly
+    into the microphone array (~-10 dB speech-band SNR). Running DPDFNet2 on
+    raw 16 kHz mono CH1 frames suppresses stationary fan noise by >40 dB while
+    preserving speech clarity for VAD/ASR. Output samples are buffered and
+    re-framed into exact 512-sample (1024-byte) chunks because ONNX speech
+    enhancers emit STFT hop multiples (e.g. 160 samples) that do not divide 512.
+    """
+
+    def __init__(self, model_path=DEFAULT_DENOISE_MODEL, *,
+                 output_gain=DEFAULT_MIC_GAIN, num_threads=DEFAULT_DENOISE_THREADS):
+        self.model_path = Path(model_path)
+        self.output_gain = float(output_gain)
+        self.num_threads = int(num_threads)
+        self._session = None
+        self._pending_pcm = bytearray()
+
+    def _create_session(self):
+        if not self.model_path.is_file():
+            raise FileNotFoundError(f"speech denoiser model not found: {self.model_path}")
+        sherpa_onnx = _import_sherpa_onnx()
+        gtcrn_cls = getattr(sherpa_onnx, "OfflineSpeechDenoiserGtcrnModelConfig", None)
+        dpdf_cls = getattr(sherpa_onnx, "OfflineSpeechDenoiserDpdfNetModelConfig", None)
+        if gtcrn_cls is None or dpdf_cls is None:
+            raise RuntimeError(
+                "installed sherpa-onnx does not support DPDFNet/GTCRN OnlineSpeechDenoiser"
+            )
+        model_str = str(self.model_path)
+        is_gtcrn = "gtcrn" in self.model_path.name.lower()
+        model_cfg = sherpa_onnx.OfflineSpeechDenoiserModelConfig(
+            gtcrn=gtcrn_cls(model=model_str) if is_gtcrn else gtcrn_cls(),
+            dpdfnet=dpdf_cls() if is_gtcrn else dpdf_cls(model=model_str),
+            num_threads=self.num_threads,
+            provider="cpu",
+        )
+        cfg = sherpa_onnx.OnlineSpeechDenoiserConfig(model=model_cfg)
+        return sherpa_onnx.OnlineSpeechDenoiser(cfg)
+
+    def reset(self):
+        self._pending_pcm.clear()
+        self._session = self._create_session()
+
+    def process_frames(self, payload):
+        if self._session is None:
+            self.reset()
+        in_count = len(payload) // 2
+        if in_count == 0:
+            return []
+        in_samples = [
+            sample * (1.0 / 32768.0)
+            for sample in struct.unpack(f"<{in_count}h", payload)
+        ]
+        result = self._session.run(in_samples, SAMPLE_RATE)
+        out_samples = result.samples
+        if out_samples:
+            scale = 32768.0 * self.output_gain
+            out_int = [
+                max(-32768, min(32767, int(round(_soft_limit(float(sample) * scale)))))
+                for sample in out_samples
+            ]
+            self._pending_pcm.extend(struct.pack(f"<{len(out_int)}h", *out_int))
+        frames = []
+        while len(self._pending_pcm) >= FRAME_BYTES:
+            frames.append(bytes(self._pending_pcm[:FRAME_BYTES]))
+            del self._pending_pcm[:FRAME_BYTES]
+        return frames
+
+
+def _denoise_settings(config, capture_device):
+    audio = config.get("audio", {})
+    raw_enable = os.environ.get("S10_AUDIO_DENOISE")
+    if raw_enable in (None, ""):
+        raw_enable = audio.get("denoise")
+    if raw_enable in (None, ""):
+        enabled = _is_speaker_array_device(capture_device)
+    elif isinstance(raw_enable, bool):
+        enabled = raw_enable
+    else:
+        token = str(raw_enable).strip().lower()
+        if token in {"1", "true", "yes", "on"}:
+            enabled = True
+        elif token in {"0", "false", "no", "off"}:
+            enabled = False
+        else:
+            raise ValueError("S10_AUDIO_DENOISE must be a boolean value")
+
+    raw_gain = os.environ.get("S10_AUDIO_MIC_GAIN")
+    if raw_gain in (None, ""):
+        raw_gain = audio.get("mic_gain")
+    if raw_gain in (None, ""):
+        mic_gain = DEFAULT_MIC_GAIN if enabled else 1.0
+    else:
+        mic_gain = float(raw_gain)
+    if not (0.1 <= mic_gain <= 20.0):
+        raise ValueError("S10_AUDIO_MIC_GAIN must be between 0.1 and 20.0")
+
+    raw_model = os.environ.get("S10_AUDIO_DENOISE_MODEL")
+    if raw_model in (None, ""):
+        raw_model = audio.get("denoise_model")
+    model_path = str(DEFAULT_DENOISE_MODEL) if raw_model in (None, "") else str(raw_model)
+
+    raw_threads = os.environ.get("S10_AUDIO_DENOISE_THREADS")
+    if raw_threads in (None, ""):
+        raw_threads = audio.get("denoise_threads")
+    num_threads = DEFAULT_DENOISE_THREADS if raw_threads in (None, "") else int(raw_threads)
+    if not (1 <= num_threads <= 8):
+        raise ValueError("S10_AUDIO_DENOISE_THREADS must be between 1 and 8")
+
+    return enabled, mic_gain, model_path, num_threads
+
+
+def _format_capture_error(device, details, returncode):
+    message = (details or "").strip() or f"arecord exited with {returncode}"
+    if _is_speaker_array_device(device) and "device or resource busy" in message.lower():
+        return (
+            f"{message} (AOS audio_node.service may be holding CARD=Speaker; "
+            "set audio_node.service autostart: false in "
+            "/var/opt/robot/conf/nodectl/nodectl_CD1.yaml and reboot the robot)"
+        )
+    return message
 
 
 def _is_local_address(address):
@@ -82,9 +236,9 @@ def _is_local_address(address):
         return address in {"127.0.0.1", "0.0.0.0"}
 
 
-def _audio_launch(program, device, mode, host, user, password):
-    command = (_capture_launch_command(device) if program == "arecord"
-               else _playback_command(device))
+def _audio_launch(program, device, mode, host, user, password, *, capture_channels=CAPTURE_CHANNELS):
+    command = (_capture_launch_command(device, channels=capture_channels) if program == "arecord"
+               else _playback_launch_command(device))
     if mode == "local":
         return command, None
     target = f"{user}@{host}" if user else host
@@ -104,6 +258,30 @@ def _audio_launch(program, device, mode, host, user, password):
         env["SSHPASS"] = password
         return ["sshpass", "-e", *ssh], env
     return ["ssh", "-o", "BatchMode=yes", *ssh[1:]], None
+
+
+def _capture_channel_layout(config, capture_device):
+    audio = config.get("audio", {})
+    raw_channels = os.environ.get("S10_AUDIO_CAPTURE_CHANNELS")
+    if raw_channels in (None, ""):
+        raw_channels = audio.get("capture_channels")
+    if raw_channels in (None, ""):
+        channels = CAPTURE_CHANNELS if _is_speaker_array_device(capture_device) else 1
+    else:
+        channels = int(raw_channels)
+    if channels < 1 or channels > 16:
+        raise ValueError("S10_AUDIO_CAPTURE_CHANNELS must be between 1 and 16")
+
+    raw_channel = os.environ.get("S10_AUDIO_CAPTURE_CHANNEL")
+    if raw_channel in (None, ""):
+        raw_channel = audio.get("capture_channel")
+    if raw_channel in (None, ""):
+        channel = DEFAULT_CAPTURE_CHANNEL if channels > DEFAULT_CAPTURE_CHANNEL else 0
+    else:
+        channel = int(raw_channel)
+    if channel < 0 or channel >= channels:
+        raise ValueError(f"S10_AUDIO_CAPTURE_CHANNEL must be between 0 and {channels - 1}")
+    return channels, channel
 
 
 def _audio_transport(config):
@@ -148,6 +326,18 @@ class S10MicPlugin:
         self.topic = f"/{namespace}/mic/audio" if namespace else "/mic/audio"
         (self.mode, self.host, self.user, self.password,
          self.device, _) = _audio_transport(config)
+        self.capture_channels, self.capture_channel = _capture_channel_layout(config, self.device)
+        (self.denoise_enabled, self.mic_gain,
+         self.denoise_model, self.denoise_threads) = _denoise_settings(config, self.device)
+        self._denoiser = (
+            _NeuralSpeechDenoiser(
+                self.denoise_model,
+                output_gain=self.mic_gain,
+                num_threads=self.denoise_threads,
+            )
+            if self.denoise_enabled else None
+        )
+        self._capture_frame_bytes = FRAME_BYTES * self.capture_channels
         self._publisher = None
         self._process = None
         self._reader = None
@@ -178,7 +368,8 @@ class S10MicPlugin:
             print(f"[s10-mic] capture not started: {result.get('error')}", flush=True)
         else:
             print(f"[s10-mic] capture running mode={self.mode} host={self.host} "
-                  f"device={self.device} topic={self.topic}", flush=True)
+                  f"device={self.device} channels={self.capture_channels} "
+                  f"channel={self.capture_channel} topic={self.topic}", flush=True)
 
     def stop(self):
         self._stop_capture()
@@ -196,10 +387,17 @@ class S10MicPlugin:
                 self._publisher = self.nodes.bridge.create_publisher(
                     "mic_audio", self.topic, AudioChunk,
                     queue_depth=MIC_BRIDGE_QUEUE_DEPTH, latest_only=True)
+            if self._denoiser is not None:
+                try:
+                    self._denoiser.reset()
+                except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                    self._last_error = str(exc)
+                    return {"state": "error", "error": self._last_error}
             self._bridge_dropped_at_start = self._bridge_drop_count()
             try:
                 command, env = _audio_launch("arecord", self.device, self.mode,
-                                             self.host, self.user, self.password)
+                                             self.host, self.user, self.password,
+                                             capture_channels=self.capture_channels)
                 self._process = subprocess.Popen(command, stdout=subprocess.PIPE,
                                                  stderr=subprocess.PIPE, bufsize=0, env=env)
             except (OSError, RuntimeError) as exc:
@@ -207,7 +405,8 @@ class S10MicPlugin:
                 return {"state": "error", "error": self._last_error}
             if self._process.poll() is not None:
                 error = self._process.stderr.read(2048).decode(errors="replace")
-                self._last_error = error or f"arecord exited with {self._process.returncode}"
+                self._last_error = _format_capture_error(
+                    self.device, error, self._process.returncode)
                 self._process = None
                 return {"state": "error", "error": self._last_error}
             self._stop.clear()
@@ -234,42 +433,59 @@ class S10MicPlugin:
 
         process = self._process
         buffer = bytearray()
+        frame_bytes = self._capture_frame_bytes
         try:
             while not self._stop.is_set() and process is not None:
-                chunk = process.stdout.read(CAPTURE_FRAME_BYTES)
+                chunk = process.stdout.read(frame_bytes)
                 if not chunk:
+                    if self._stop.is_set():
+                        break
                     if process.poll() is not None:
                         details = process.stderr.read(2048).decode(errors="replace")
-                        self._last_error = details or f"arecord exited with {process.returncode}"
+                        self._last_error = _format_capture_error(
+                            self.device, details, process.returncode)
                         break
                     time.sleep(0.005)
                     continue
                 buffer.extend(chunk)
-                while len(buffer) >= CAPTURE_FRAME_BYTES:
-                    payload = _right_channel_pcm(bytes(buffer[:CAPTURE_FRAME_BYTES]))
-                    del buffer[:CAPTURE_FRAME_BYTES]
-                    samples = struct.unpack("<512h", payload)
-                    peak = max(abs(sample) for sample in samples)
-                    sample_squares = sum(sample * sample for sample in samples)
-                    nonzero_samples = sum(sample != 0 for sample in samples)
-                    with self._pcm_lock:
-                        self._pcm_peak = peak
-                        self._pcm_rms = (sample_squares / len(samples)) ** 0.5
-                        self._pcm_nonzero_ratio = nonzero_samples / len(samples)
-                        self._pcm_window.append((peak, sample_squares, len(samples), nonzero_samples))
-                    message = AudioChunk()
-                    # Raw arecord/SSH PCM has no timestamp. Approximate the
-                    # first sample time when the complete frame arrives.
-                    capture_time = time.time() - FRAME_DURATION_NS / 1_000_000_000
-                    whole_seconds = int(capture_time)
-                    message.header.stamp.sec = whole_seconds
-                    message.header.stamp.nanosec = int(
-                        (capture_time - whole_seconds) * 1_000_000_000)
-                    message.format = AUDIO_FORMAT
-                    message.data = payload
-                    self._publisher.publish(message)
-                    self._frames += 1
-        except (OSError, ValueError) as exc:
+                while len(buffer) >= frame_bytes:
+                    raw_frame = bytes(buffer[:frame_bytes])
+                    del buffer[:frame_bytes]
+                    payload = _extract_mono_pcm(
+                        raw_frame,
+                        channels=self.capture_channels,
+                        channel=self.capture_channel,
+                    )
+                    out_frames = (
+                        self._denoiser.process_frames(payload)
+                        if self._denoiser is not None else [payload]
+                    )
+                    now = time.time()
+                    frame_duration_s = FRAME_DURATION_NS / 1_000_000_000
+                    frame_count = len(out_frames)
+                    for idx, out_payload in enumerate(out_frames):
+                        samples = struct.unpack(f"<{FRAME_SAMPLES}h", out_payload)
+                        peak = max(abs(sample) for sample in samples)
+                        sample_squares = sum(sample * sample for sample in samples)
+                        nonzero_samples = sum(sample != 0 for sample in samples)
+                        with self._pcm_lock:
+                            self._pcm_peak = peak
+                            self._pcm_rms = (sample_squares / len(samples)) ** 0.5
+                            self._pcm_nonzero_ratio = nonzero_samples / len(samples)
+                            self._pcm_window.append((peak, sample_squares, len(samples), nonzero_samples))
+                        message = AudioChunk()
+                        # Raw arecord/SSH PCM has no timestamp. Approximate the
+                        # first sample time when the complete frame arrives.
+                        capture_time = now - (frame_count - idx) * frame_duration_s
+                        whole_seconds = int(capture_time)
+                        message.header.stamp.sec = whole_seconds
+                        message.header.stamp.nanosec = int(
+                            (capture_time - whole_seconds) * 1_000_000_000)
+                        message.format = AUDIO_FORMAT
+                        message.data = out_payload
+                        self._publisher.publish(message)
+                        self._frames += 1
+        except (OSError, RuntimeError, ValueError) as exc:
             if not self._stop.is_set():
                 self._last_error = str(exc)
 
@@ -320,6 +536,12 @@ class S10MicPlugin:
                       "pcm_nonzero_ratio_window": round(window_nonzero, 4),
                       "pcm_window_ms": len(window) * FRAME_DURATION_NS // 1_000_000,
                       "capture_timestamp_trusted": False,
+                      "capture_device": self.device,
+                      "capture_channels": self.capture_channels,
+                      "capture_channel": self.capture_channel,
+                      "denoise": self.denoise_enabled,
+                      "denoise_model": Path(self.denoise_model).name if self.denoise_enabled else None,
+                      "mic_gain": self.mic_gain,
                       "topic_out": self.get_tool()["topic_out"], "mode": self.mode,
                       "audio_host": self.host if self.mode == "ssh" else None}
             if self._last_error:
