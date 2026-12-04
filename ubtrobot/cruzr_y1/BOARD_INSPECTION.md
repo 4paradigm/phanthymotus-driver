@@ -306,3 +306,9 @@ Docker CMD在source两个ROS环境后改为exec python3 /work/main.py，显式�
 按用户要求改为/<namespace>/<card>/<location>/<instance>/<channel>，位置固定ASCII：head、left_wrist、right_wrist、front、rear、tof。保留画布实例ID（连字符转下划线），重复添加同物理设备仍各有独立topic；同一方法生成info.topic_out和实际publisher路径，配置切换位置后更新路径。未添加中文topic、未改框架或画布。
 
 161项离线测试、DDS检查、compileall及diff检查通过。Jetson热更新camera.py并重启后，只配置不启动采集的MCP探针确认camera/head、camera_left/front、camera_right/tof路径正确，reader健康ready，无运动/音频测试。备份~/cruzr-y1-backups/20261204-location-topic/。已有卡重新启停刷新topic_out；手动指定旧topic的连线需重新绑定，未构建新镜像。
+
+## 2026-12-04 固定位置topic与共享发布者
+
+按用户确认去除topic中的实例ID，统一/<ns>/<card>/<location>/<channel>。实例ID保留内部配置/启停管理；同卡同device_path/channel的实例引用同一个CameraPlugin及StreamHandle，故只创建一次采集、编码和DDS发布者。前后左右由卡名/位置隔离，RGB/深度由通道隔离。停止非最后实例仅移除引用，最后一个才执行物理流停止、线程回收及ROS节点销毁；失败保留最后引用供重试。活动实例改设备时只迁移该实例，不停其他拥有者的流。删除不再需要的实例名ROS归一化碰撞限制，ROS节点名称改为固定英文位置/通道。
+
+163项离线测试、DDS检查、compileall、diff检查通过。新增覆盖重复实例只构造一次发布者、非最后stop不停流、活动重配置保留其他所有者、最后stop失败可重试。Jetson热更新camera.py，现场头部RGB两个实例都返回/nvidia_desktop/camera/head/rgb；停止创建者后另一实例仍running且帧数17→36，随后全部stop idle。备份~/cruzr-y1-backups/20261204-shared-camera-topic/。需要重新启停卡刷新topic_out，手动旧topic连线重新绑定；无框架修改/新依赖/新镜像/运动/音频测试。

@@ -104,9 +104,9 @@ class CameraCard:
     def start(self):
         return {'state':'idle'}
 
-    def _topic(self, ident, cfg):
+    def _topic(self, cfg):
         location = LOCATIONS[cfg['device_path']]
-        return f"/{self.namespace}/{self.NAME}/{location}/{ident.replace('-','_')}/{cfg['channel']}"
+        return f"/{self.namespace}/{self.NAME}/{location}/{cfg['channel']}"
 
     def _info(self, ident):
         if ident not in self.configs:
@@ -118,7 +118,7 @@ class CameraCard:
         state = self.nodes[ident][0]._state() if ident in self.nodes else {'state':'idle'}
         if ident in self.config_errors:
             state={**state,'acquisition_state':state['state'],'state':'error','error':self.config_errors[ident]}
-        topic = self._topic(ident,cfg)
+        topic = self._topic(cfg)
         return {**state, **cfg, 'configured':True, 'viewpoint':self.DEVICES[cfg['device_path']][2],
                 'config_error':self.config_errors.get(ident), 'topic_out':[{'topic':topic,'format':FORMATS[cfg['channel']]}],
                 'active_instances':list(self.nodes),
@@ -127,6 +127,9 @@ class CameraCard:
     def _stop_one(self, ident):
         if ident not in self.nodes: return
         node, handle = self.nodes[ident]
+        if any(other != ident and entry[0] is node for other,entry in self.nodes.items()):
+            del self.nodes[ident]
+            return
         node.stop()
         handle.close()  # also covers a start that was still in flight
         if node._thread is not None:
@@ -157,8 +160,6 @@ class CameraCard:
                 if action not in ('config','start'): raise ValueError('unknown_camera_action')
                 if not isinstance(ident,str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,127}',ident):
                     raise ValueError('valid_instance_id_required')
-                if any(k != ident and k.replace('-','_') == ident.replace('-','_') for k in self.configs):
-                    raise ValueError('camera_instance_topic_collision')
                 if action == 'start' and ident in self.config_errors:
                     raise ValueError('camera_config_rejected; correct config before start: '+self.config_errors[ident])
                 if action == 'start' and ident not in self.configs and 'device_path' not in args:
@@ -183,13 +184,20 @@ class CameraCard:
                 self.config_errors.pop(ident,None)
                 if action == 'start' or active:
                     if ident not in self.nodes:
-                        handle = self.shared.handle(ident,cfg)
-                        cls = CameraPlugin if channel == 'rgb' else DepthCameraPlugin
-                        node = cls({'name':self.NAME+'_'+ident.replace('-','_'), 'camera_id':device,
-                                    'viewpoint':self.DEVICES[device][2], 'hz':self.config.get('hz',10)},
-                                   self.namespace,handle,self.ros2)
-                        node._topic = self._topic(ident,cfg)
-                        self.nodes[ident] = node,handle
+                        # One acquisition/encoder/publisher per physical stream.
+                        # Instance IDs remain lifecycle owners, not topic names.
+                        existing = next((entry for other,entry in self.nodes.items()
+                                         if self.configs[other] == cfg),None)
+                        if existing is not None:
+                            self.nodes[ident] = existing
+                        else:
+                            handle = self.shared.handle(ident,cfg)
+                            cls = CameraPlugin if channel == 'rgb' else DepthCameraPlugin
+                            node = cls({'name':self.NAME+'_'+LOCATIONS[device]+'_'+channel, 'camera_id':device,
+                                        'viewpoint':self.DEVICES[device][2], 'hz':self.config.get('hz',10)},
+                                       self.namespace,handle,self.ros2)
+                            node._topic = self._topic(cfg)
+                            self.nodes[ident] = node,handle
                     try:
                         self.nodes[ident][0].start()
                     except Exception:

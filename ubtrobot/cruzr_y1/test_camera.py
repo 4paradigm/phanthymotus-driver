@@ -6,6 +6,49 @@ from canvas_lifecycle import CanvasCard
 
 
 class CameraTests(unittest.TestCase):
+    def test_duplicate_instances_share_publisher_until_last_owner_stops(self):
+        for card in (CameraCard({},'test',Mock(),Mock()),
+                     StereoCameraCard({},'test',Mock(),Mock(),'left')):
+            device=next(iter(card.DEVICES))
+            def make(*args):
+                node=Mock();node._thread=None;node._state.return_value={'state':'running'}
+                return node
+            with patch('camera.CameraPlugin',side_effect=make) as create:
+                for ident in ('card-a','card_a','card-third'):
+                    result=card.dispatch('start',{'instance_id':ident,'device_path':device})
+                    self.assertEqual('running',result['state'])
+                    self.assertNotIn('card_',result['topic_out'][0]['topic'])
+                self.assertEqual(1,create.call_count)
+                original=card.nodes['card-a'][0]
+                self.assertIs(original,card.nodes['card_a'][0])
+                card.dispatch('stop',{'instance_id':'card-a'})
+                original.stop.assert_not_called()
+                # Reconfigure a remaining owner; the other keeps the old feed.
+                target=list(card.DEVICES)[1]
+                card.dispatch('config',{'instance_id':'card_a','device_path':target})
+                self.assertEqual(2,create.call_count)
+                original.stop.assert_not_called()
+                card.dispatch('stop',{'instance_id':'card-third'})
+                original.stop.assert_called_once()
+                original._node.destroy_node.assert_called_once()
+                self.assertEqual('running',card.dispatch('info',{'instance_id':'card_a'})['state'])
+                card.dispatch('stop',{})
+                self.assertFalse(card.nodes)
+
+    def test_last_owner_stop_failure_retains_node_for_retry(self):
+        card=CameraCard({},'test',Mock(),Mock())
+        node=Mock();node._thread=None;node._state.return_value={'state':'running'}
+        with patch('camera.CameraPlugin',return_value=node):
+            for ident in ('a','b'):
+                card.dispatch('start',{'instance_id':ident,'device_path':'camera-head-rgbd'})
+            card.dispatch('stop',{'instance_id':'a'})
+            node.stop.side_effect=RuntimeError('stop_unconfirmed')
+            self.assertEqual('error',card.dispatch('stop',{'instance_id':'b'})['state'])
+            self.assertIn('b',card.nodes)
+            node.stop.side_effect=None
+            card.dispatch('stop',{'instance_id':'b'})
+            self.assertFalse(card.nodes)
+
     def test_location_topics_are_ascii_unique_and_match_actual_publisher(self):
         for device,location in (('camera-head-rgbd','head'),('camera-left-arm-rgbd','left_wrist'),
                                 ('camera-right-arm-rgbd','right_wrist')):
@@ -19,12 +62,12 @@ class CameraTests(unittest.TestCase):
                 for ident in ('card-first','card-second'):
                     out=card.dispatch('start',{'instance_id':ident,'device_path':device,'channel':'rgb'})
                     topic=out['topic_out'][0]['topic']
-                    self.assertEqual('/test/camera/'+location+'/'+ident.replace('-','_')+'/rgb',topic)
+                    self.assertEqual('/test/camera/'+location+'/rgb',topic)
                     self.assertTrue(topic.isascii())
                     self.assertEqual(topic,card.nodes[ident][0]._topic)
                     self.assertEqual(topic,card.dispatch('info',{'instance_id':ident})['topic_out'][0]['topic'])
                     topics.append(topic)
-                self.assertNotEqual(*topics)
+                self.assertEqual(*topics)
                 moved=card.dispatch('config',{'instance_id':'card-first','device_path':'camera-right-arm-rgbd'})
                 self.assertIn('/right_wrist/',moved['topic_out'][0]['topic'])
                 self.assertEqual(moved['topic_out'][0]['topic'],card.nodes['card-first'][0]._topic)
@@ -88,7 +131,7 @@ class CameraTests(unittest.TestCase):
                 self.assertEqual('running',out['state'])
                 self.assertEqual('depth',out['channel'])
                 self.assertIsNone(constructor.call_args.args[0]['viewpoint'])
-                self.assertEqual([{'topic':'/test/camera_'+side+'/tof/tof/depth','format':'image/depth-zlib'}],out['topic_out'])
+                self.assertEqual([{'topic':'/test/camera_'+side+'/tof/depth','format':'image/depth-zlib'}],out['topic_out'])
                 out=card.dispatch('config',{'instance_id':'tof','device_path':'camera-chassis-front-stereo'})
                 self.assertEqual('rgb',out['channel'])
             self.assertNotIn('camera-chassis-'+('right' if side=='left' else 'left')+'-tof',card.DEVICES)
@@ -119,7 +162,7 @@ class CameraTests(unittest.TestCase):
         self.assertEqual('error',card.dispatch('start',{'instance_id':'bad/name'})['state'])
         self.assertEqual('error',card.dispatch('config',{'instance_id':'front','device_path':'camera-chassis-front-stereo','channel':'depth'})['state'])
         card.dispatch('config',{'instance_id':'one-a'})
-        self.assertEqual('error',card.dispatch('config',{'instance_id':'one_a'})['state'])
+        self.assertEqual('idle',card.dispatch('config',{'instance_id':'one_a'})['state'])
 
     def test_same_physical_stream_stops_only_after_last_owner(self):
         worker=Mock();worker.call.return_value={'streams':['color']}
@@ -269,7 +312,7 @@ assert 'numpy' not in sys.modules
                                  schema['inputSchema']['properties']['device_path']['enum'])
                 out=card.dispatch('start',{'instance_id':'front','device_path':'camera-chassis-front-stereo'})
                 self.assertEqual('running',out['state'])
-                self.assertEqual('/test/camera_'+side+'/front/front/rgb',out['topic_out'][0]['topic'])
+                self.assertEqual('/test/camera_'+side+'/front/rgb',out['topic_out'][0]['topic'])
                 self.assertEqual(side,selected[-1]['viewpoint'])
                 self.assertEqual('camera-chassis-front-stereo',selected[-1]['camera_id'])
                 card.dispatch('stop',{'instance_id':'front'})
