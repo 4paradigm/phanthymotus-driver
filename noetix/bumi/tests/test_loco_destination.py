@@ -1615,6 +1615,18 @@ def test_move_ends_when_the_gait_changes_underneath_it(monkeypatch):
     assert len(fake.cmds) == sent
 
 
+def test_shared_velocity_publisher_keeps_turn_cancellation_and_zero_brake(monkeypatch):
+    module, _ = _load_device(monkeypatch)
+    fake = GaitHighCtrl(mode=3, react=False)
+    plugin = _rotate_plugin(module, monkeypatch, fake)
+    plugin.publish_velocity(0.9, 0, 0, workmode=3)
+    plugin._rotate_stop_event.set()
+    plugin._distance_publish(0.9, workmode=3)
+    plugin._distance_publish(0, workmode=3)
+    assert fake.cmds == [(0.9, 0, 0), (0, 0, 0)]
+    assert fake.actions == ["RUN", "DEFAULT"]
+
+
 def test_rotate_in_whole_body_walking_turns_on_run_frames(monkeypatch):
     module, _ = _load_device(monkeypatch)
     fake = GaitHighCtrl(mode=3, react=False)

@@ -455,7 +455,9 @@ class LocoPlugin:
         return bool((thread is not None and thread.is_alive())
                     or self._rotate_state["state"] == "running" or self._body_action)
 
-    def publish_velocity(self, x: float, y: float, z: float) -> None:
+    def publish_velocity(self, x: float, y: float, z: float, *,
+                         workmode: int | None = None,
+                         cancel_event: threading.Event | None = None) -> None:
         """One normalised velocity command, through this plugin's rate limiter.
 
         `loco_servo` routes through here rather than holding `high_ctrl` itself
@@ -463,7 +465,9 @@ class LocoPlugin:
         with separate limiters can interleave inside a single publish, and the
         SDK has no way to tell us that happened.
         """
-        self._publish_cmd(x, y, z, _get_default_cmd(), 0)
+        moving = bool(x or y or z)
+        command = _velocity_cmd(workmode) if moving else _get_default_cmd()
+        self._publish_cmd(x, y, z, command, 0, cancel_event=cancel_event if moving else None)
 
     def _preempt_servo(self, reason: str) -> bool:
         """An explicit action outranks a streaming policy.
@@ -1045,10 +1049,8 @@ class LocoPlugin:
         return self._high_ctrl.get_joint_state()
 
     def _distance_publish(self, vx, vyaw=0, *, vy=0, workmode=None):
-        moving = bool(vx or vy or vyaw)
-        self._publish_cmd(vx, vy, vyaw,
-                          _velocity_cmd(workmode) if moving else _get_default_cmd(), 0,
-                          cancel_event=self._rotate_stop_event if moving else None)
+        self.publish_velocity(vx, vy, vyaw, workmode=workmode,
+                              cancel_event=self._rotate_stop_event)
 
     _SLIP_CONFIG_FIELDS = {'slip_forward': 'forward'}
 

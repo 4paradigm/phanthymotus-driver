@@ -18,7 +18,7 @@ plugins:
     # dry_run（configSchema 立即生效，不用重新部署）。
     dry_run: true
     expected_hz: 10
-    # 要求 workmode=2（walking）。只有在没接腿的台架上才需要关。
+    # 要求实际步态与 servo 当前使用的标定一致。
     require_standing: true
 
     # ── 速度标定 ─────────────────────────────────────────────────────────
@@ -36,6 +36,16 @@ plugins:
     min_wz_rads: 0.33           # 归一化边界 0.40 × 0.83
     # 已经在走的时候的偏航死区。
     min_wz_moving_rads: 0.25    # 归一化边界 0.30 × 0.83
+    # 全身前进和原地转向来自实机采样，其余轴和行进中转向仍是估计。
+    whole_body_calibration:
+      calibration_source: estimate
+      full_scale_vx_mps: 0.50
+      full_scale_vy_mps: 0.20
+      full_scale_wz_rads: 1.24
+      min_vx_mps: 0.45
+      min_vy_mps: 0.12
+      min_wz_rads: 0.50
+      min_wz_moving_rads: 0.38
   mic:
     enabled: true
   sound_direction:

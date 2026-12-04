@@ -53,6 +53,7 @@ import json
 import math
 import threading
 import time
+from dataclasses import replace
 
 from common.control import ControlSink, parse_descriptor
 from common.control.sink import Outcome, Verdict
@@ -138,9 +139,9 @@ MAX_OBS_AGE_MS = 500
 # `LocoPlugin._do_move`, which is what the vendor's own example does.
 REPEAT_HZ = 50.0
 
-# workmode 2 — walking. Anything else and the robot is disabled, getting ready,
-# mid-preset-action, or in protection.
+# Match the observed gait to the active calibration before streaming.
 WALKING_MODE = 2
+WHOLE_BODY_MODE = 3
 PROTECTION_MODE = 26
 
 # The largest normalised value the SDK takes on any axis.
@@ -365,7 +366,24 @@ class LocoServoPlugin:
         self._suppressed = 0
 
         self._calibration = Calibration(config)
-        self._descriptor_raw = build_descriptor(self._calibration, self._expected_hz)
+        whole_body = config.get("whole_body_calibration")
+        self._whole_body = None
+        shared = self._calibration
+        if whole_body is not None:
+            if not isinstance(whole_body, dict) or not DEFAULTS.keys() <= whole_body.keys():
+                raise CalibrationError("whole_body_calibration must define all velocity parameters")
+            self._whole_body = Calibration(whole_body)
+            # Navi caches these limits at start. Advertise only speeds that
+            # both gaits can execute, and keep each SDK conversion separate.
+            shared = Calibration({
+                key: (min if key.startswith("full_scale_") else max)(
+                    self._calibration[key], self._whole_body[key])
+                for key in DEFAULTS
+            })
+        self._workmode = WALKING_MODE
+        self._descriptor_raw = build_descriptor(shared, self._expected_hz)
+        if self._whole_body is not None:
+            self._descriptor_raw["footprint"].update(source="estimate", arms="whole-body-gait")
         self._descriptor = parse_descriptor(self._descriptor_raw)
 
         self._lock = threading.RLock()
@@ -408,9 +426,8 @@ class LocoServoPlugin:
     def distance_full_scale(self) -> dict:
         """Normalised command -> m/s for the pure-IMU distance cross-check.
 
-        Same measured calibration this card converts with. The distance worker
-        uses it as an independent travel estimate; it never routes motion
-        through this card.
+        Used as a lower-body travel estimate by the distance worker. Keep this
+        independent of the active servo gait.
         """
         vx = self._calibration["full_scale_vx_mps"]
         vy = self._calibration["full_scale_vy_mps"]
@@ -480,8 +497,8 @@ class LocoServoPlugin:
                     "require_standing": {
                         "type": "boolean",
                         "default": True,
-                        "description": "要求机器人处于 workmode=2（walking）才执行"
-                                       "指令。关掉它只在没有接腿的台架上有意义",
+                        "description": "要求实际步态与当前速度标定一致。"
+                                       "仅腿部模式可在无腿台架上关闭此检查",
                     },
                     "confirm": {
                         "type": "boolean",
@@ -585,6 +602,23 @@ class LocoServoPlugin:
 
     # ── actions ──────────────────────────────────────────────────────────────
 
+    def _read_walking_mode(self) -> int | None:
+        try:
+            mode = int(self._high_ctrl.get_mode())
+        except Exception:                                      # noqa: BLE001
+            return None
+        return mode if mode in (WALKING_MODE, WHOLE_BODY_MODE) else None
+
+    def _make_sink(self, min_stamp_ms: int | None = None) -> ControlSink:
+        descriptor = self._descriptor
+        if self._workmode == WHOLE_BODY_MODE:
+            descriptor = replace(descriptor, zero_immediate=True)
+        return ControlSink(descriptor, self._apply, on_watchdog=self._hold,
+                           on_abort=self._hold, min_stamp_ms=min_stamp_ms)
+
+    def _active_calibration(self) -> Calibration:
+        return self._whole_body if self._workmode == WHOLE_BODY_MODE else self._calibration
+
     def _start(self, args: dict):
         topic = (args.get("input_topic") or "").strip()
         if not topic:
@@ -603,14 +637,17 @@ class LocoServoPlugin:
         if self._executor is None:
             return {"state": "error", "message": "没有 ROS 上下文，无法订阅"}
 
-        sink = ControlSink(self._descriptor, self._apply,
-                           on_watchdog=self._hold, on_abort=self._hold)
         # Register before starting, so a concurrent stop can find and cancel it.
         with self._lock:
             if self._running:
                 return {"state": "error",
                         "message": f"已经在运行（{self._input_topic}）"}
-            self._sink = sink
+            conflict = self._chassis_conflict()
+            if conflict:
+                return {"state": "error", "message": conflict}
+            self._workmode = ((self._read_walking_mode() or WALKING_MODE)
+                              if self._whole_body is not None else WALKING_MODE)
+            self._sink = self._make_sink()
             self._input_topic = topic
             self._running = True
             self._paused = False
@@ -646,7 +683,8 @@ class LocoServoPlugin:
 
         print(f"[loco_servo] streaming from {topic} "
               f"(dry_run={self._dry_run}, "
-              f"calibration={self._calibration.source})", flush=True)
+              f"workmode={self._workmode}, "
+              f"calibration={self._active_calibration().source})", flush=True)
         return {"state": "running", "input": topic, "dry_run": self._dry_run,
                 "rotate_only": self._rotate_only,
                 "control_interface": self._interface()}
@@ -666,18 +704,31 @@ class LocoServoPlugin:
                 if conflict:
                     return {"state": "paused", "message": conflict,
                             "input": self._input_topic}
+                if self._paused and self._whole_body is not None:
+                    mode = self._read_walking_mode()
+                    if mode is None:
+                        return {"state": "paused", "input": self._input_topic,
+                                "message": "未确认行走模式，保持暂停"}
+                    if mode != self._workmode:
+                        self._workmode = mode
+                        # Keep the subscription and producer, but discard the
+                        # previous gait's slew state and queued commands.
+                        self._sink = self._make_sink(min_stamp_ms=math.ceil(time.time() * 1000))
+                        self._sink.rebase([0.0] * DOF)
             self._paused = bool(halted)
             if not halted:
                 self._explicit_velocity_owner = False
             # A pause may be caused by a card that changes workmode; clear its
             # displayed status before the next per-command controller read.
             self._invalidate_mode_cache()
-        if halted:
-            self._set_activity("paused", "paused", "operator paused the stream")
-            self._hold()
-        else:
-            self._set_activity("waiting", "resume_armed",
-                               "waiting for a fresh valid command")
+            if halted:
+                self._set_activity("paused", "paused", "operator paused the stream")
+                self._hold()
+                if self._sink is not None:
+                    self._sink.rebase([0.0] * DOF)
+            else:
+                self._set_activity("waiting", "resume_armed",
+                                   "waiting for a fresh valid command")
         return {"state": "paused" if halted else "running",
                 "input": self._input_topic}
 
@@ -787,7 +838,8 @@ class LocoServoPlugin:
         transition; waiting even one policy tick would keep publishing motion
         after the state that authorises it has disappeared.
         """
-        if not self._require_standing:
+        # The bench bypass must never authorize a RUN frame without feedback.
+        if not self._require_standing and self._workmode == WALKING_MODE:
             return ""
 
         try:
@@ -800,10 +852,10 @@ class LocoServoPlugin:
                 self._posture_problem_text = (
                     "机器人处于保护模式（workmode=26），不执行速度指令。"
                     "请把它平放、面朝上，再用 stand_up_lie_prone 的 stand_up 起身")
-            elif mode != WALKING_MODE:
+            elif mode != self._workmode:
                 self._posture_problem_text = (
-                    f"机器人当前 workmode={mode}，不是 walking({WALKING_MODE})，"
-                    "不执行速度指令。请先用 stand_up_lie_prone 的 stand_up 让它站起来")
+                    f"机器人当前 workmode={mode}，与流式标定的模式 {self._workmode} 不一致。"
+                    "请站稳后切换步态，或用 stand_up_lie_prone 的 stand_up 起身，再 resume。")
             else:
                 self._posture_problem_text = ""
         return self._posture_problem_text
@@ -823,6 +875,8 @@ class LocoServoPlugin:
             # returns. Clear the prior status before the next controller read.
             self._invalidate_mode_cache()
             self._hold()
+            if self._sink is not None:
+                self._sink.rebase([0.0] * DOF)
         print(f"[loco_servo] paused by an explicit command"
               f"{': ' + reason if reason else ''}", flush=True)
         return True
@@ -956,7 +1010,11 @@ class LocoServoPlugin:
                     if self._sink is not None:
                         self._tick_watchdog(self._sink)
                     if not self._dry_run and not self._paused:
-                        self._publish(*self._target)
+                        posture = self._posture_problem() if any(self._target) else ""
+                        if posture:
+                            self._refuse_posture(posture)
+                        else:
+                            self._publish(*self._target)
             self._repeat_stop.wait(period)
 
     def _set_activity(self, state: str, event: str, reason: str = ""):
@@ -996,10 +1054,12 @@ class LocoServoPlugin:
         has no way to tell us that happened.
         """
         try:
+            # Nonzero commands use the gait already checked by submit/repeat.
+            workmode = self._workmode if nx or ny or nz else WALKING_MODE
             if self._loco is not None and hasattr(self._loco, "publish_velocity"):
-                self._loco.publish_velocity(nx, ny, nz)
+                self._loco.publish_velocity(nx, ny, nz, workmode=workmode)
             elif self._high_ctrl is not None:
-                self._high_ctrl.publish_cmd(nx, ny, nz, _default_cmd(), 0)
+                self._high_ctrl.publish_cmd(nx, ny, nz, _servo_velocity_cmd(workmode), 0)
             else:
                 return
         except Exception as exc:                              # noqa: BLE001
@@ -1042,7 +1102,7 @@ class LocoServoPlugin:
 
             self._refused = 0
             self._applied += 1
-            target = self._calibration.to_normalised(vx, vy, wz)
+            target = self._active_calibration().to_normalised(vx, vy, wz)
             self._target = target
 
             if self._dry_run:
@@ -1077,8 +1137,8 @@ class LocoServoPlugin:
             self._publish(0.0, 0.0, 0.0)
 
 
-def _default_cmd():
-    """`ControlCmd.DEFAULT`, imported only when there is no `loco` to route through.
+def _servo_velocity_cmd(workmode):
+    """Select the SDK command when there is no `loco` to route through.
 
     Kept out of the module body on purpose: the SDK does not exist on a laptop,
     and this file has to be loadable there or its descriptor can only be
@@ -1086,4 +1146,4 @@ def _default_cmd():
     """
     from highcontrol_py import ControlCmd
 
-    return ControlCmd.DEFAULT
+    return ControlCmd.RUN if workmode == WHOLE_BODY_MODE else ControlCmd.DEFAULT

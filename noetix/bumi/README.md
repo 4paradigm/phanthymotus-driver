@@ -367,16 +367,15 @@ m/s 与 rad/s）驱动底盘。给 actucore 的 `navi` 这类策略用 —— �
 反过来，`loco` 有动作在飞时这张卡片拒绝启动。人和 LLM 的显式指令优先于正在跑的
 策略，这个方向不能反。
 
-姿态门槛是 `workmode == 2`（walking），**按每条指令检查**而不是在 `start` 时
-（速度标定只在仅腿部行走上做过，全身行走 `workmode 3` 下同样拒绝）：
-启动是接线事件，机器人那一刻常常是趴着的，拒绝启动会连累整张画布。
+接入速度流后，机器人实际步态须与 servo 当前标定一致。启动只建立连接；
+每条指令及非零速度重发前都会检查步态，不匹配时归零。
 
 `dry_run` / `rotate_only` / `require_standing` 三个开关在卡片上就能改（`configSchema`），
 **并且立即生效**，不用重新部署。
 
 #### 标定 `loco_servo`
 
-`config.yaml` 里 `loco_servo` 下那七个数描述的是**这台底盘的速度空间**。
+`config.yaml` 里 `loco_servo` 下那七个数描述的是**仅腿部步态的速度空间**。
 2026-10-09 已完成真机标定，当前为 `calibration_source: measured`；首次接入完整
 navi 流水线时仍保留 `dry_run: true`，用于核对视觉控制方向。标定方法如下：
 
@@ -464,7 +463,15 @@ move or rotation ends with an error if the mode changes under it. Whole-body
 walking needs forward input `vx >= 0.9` to start stepping. Target moves use
 the per-gait calibration in `imu_distance_control.TARGET_GAITS`; the
 whole-body row was measured on one robot and brakes 0.33 m early, so its
-targets must be longer than that. `loco_servo` stays lower-body only.
+targets must be longer than that.
+
+For navigation, keep smart control running and use `loco_servo.pause` →
+`loco.walking_mode` → `loco_servo.resume`. The servo keeps its subscription
+and selects the calibration for the observed mode before applying fresh
+commands. With `whole_body_calibration` configured, navi receives the same
+shared limits in either gait (nonzero forward speed 0.45–0.50 m/s with the
+shipped calibration). Configurations without that profile support lower-body
+servo only. If `stop_navigation` cleared the goal, issue `navigate_to` again.
 
 ## `speaker`
 

@@ -81,6 +81,7 @@ class FakeLoco:
         self._moving = moving
         self.servo = None
         self.published = []
+        self.published_with_modes = []
 
     def attach_servo(self, servo):
         self.servo = servo
@@ -88,8 +89,10 @@ class FakeLoco:
     def is_moving(self):
         return self._moving
 
-    def publish_velocity(self, x, y, z):
-        self.published.append((round(x, 6), round(y, 6), round(z, 6)))
+    def publish_velocity(self, x, y, z, *, workmode=2):
+        command = (round(x, 6), round(y, 6), round(z, 6))
+        self.published.append(command)
+        self.published_with_modes.append((*command, workmode))
 
 
 def _card(high_ctrl=None, loco=None, **config):
@@ -423,6 +426,118 @@ def test_watchdog_activity_reports_hold_stand_down_and_fresh_resume():
     activity = card.dispatch("info", {})["activity"]
     assert activity["state"] == "running"
     assert activity["event"] == "resumed"
+
+
+def test_pause_resume_switches_gait_without_restarting_the_stream(monkeypatch):
+    """A cached navi stream must survive a lower/whole/lower gait switch.
+
+    The public descriptor is deliberately fixed at the shared safe range, while
+    the driver selects the gait-specific conversion after resume.  A frame that
+    predates the pause must not be replayed, and a mode change during the
+    repeat loop must clear the standing target before the next gait is armed.
+    """
+    whole_body = {
+        **loco_servo.DEFAULTS,
+        "full_scale_vx_mps": 0.50,
+        "full_scale_vy_mps": 0.20,
+        "full_scale_wz_rads": 1.24,
+        "min_vx_mps": 0.45,
+        "min_vy_mps": 0.12,
+        "min_wz_rads": 0.50,
+        "min_wz_moving_rads": 0.38,
+    }
+    # Both the card's resume fence and ControlSink freshness use wall time.
+    # Freeze it here and advance it at each lifecycle boundary so the test is
+    # independent of sub-ms scheduling around ``ceil(time.time() * 1000)``.
+    from common.control import sink as control_sink
+
+    wall_ms = [1_700_000_000_000]
+    monkeypatch.setattr(
+        loco_servo, "time",
+        SimpleNamespace(time=lambda: wall_ms[0] / 1000.0),
+    )
+    monkeypatch.setattr(control_sink, "_wall_ms", lambda: wall_ms[0])
+
+    high_ctrl = FakeHighCtrl(mode=loco_servo.WALKING_MODE)
+    loco = FakeLoco()
+    card = _card(high_ctrl=high_ctrl, loco=loco,
+                 whole_body_calibration=whole_body)
+    card._executor = object()
+    node = object()
+    monkeypatch.setattr(card, "_open", lambda _topic: node)
+    monkeypatch.setattr(card, "_destroy_node", lambda _node: None)
+    # The repeat path is exercised explicitly below so this test never relies
+    # on scheduler timing or leaves a background thread behind.
+    monkeypatch.setattr(card, "_start_repeat", lambda: None)
+
+    started = card.dispatch("start", {"input_topic": "/nav/cmd"})
+    assert started["state"] == "running"
+    descriptor = card._descriptor
+    cached_interface = json.loads(json.dumps(card._interface()))
+    subscription = card._sub_node
+
+    try:
+        pre_resume_stamp = wall_ms[0]
+        pre_resume = _command([0.45, 0, 0, 0, 0, 0], seq=1,
+                               stamp_ms=pre_resume_stamp)
+        card._on_message(SimpleNamespace(data=json.dumps(pre_resume)))
+        assert card._last_command["verdict"] in ("APPLIED", "CLAMPED")
+
+        wall_ms[0] += 10
+        assert card.dispatch("pause", {})["state"] == "paused"
+        zero_count = len(loco.published_with_modes)
+
+        # Simulate the physical SDK feedback changing while the stream is
+        # paused.  Resume must keep the ROS subscription and public descriptor.
+        high_ctrl.mode = loco_servo.WHOLE_BODY_MODE
+        wall_ms[0] += 10
+        assert card.dispatch("resume", {})["state"] == "running"
+        assert card._sub_node is subscription
+        assert card._descriptor is descriptor
+        assert card._interface() == cached_interface
+
+        # This is the frame generated before the pause.  It must not be
+        # replayed into the newly selected gait.
+        card._on_message(SimpleNamespace(data=json.dumps(pre_resume)))
+        assert card._last_command["verdict"] == "REJECTED"
+        assert len(loco.published_with_modes) == zero_count
+        assert card._target == (0.0, 0.0, 0.0)
+
+        # The first post-resume frame is exactly at the new session boundary.
+        fresh = _command([0.45, 0, 0, 0, 0, 0], seq=2,
+                          stamp_ms=wall_ms[0])
+        card._on_message(SimpleNamespace(data=json.dumps(fresh)))
+        assert card._last_command["verdict"] in ("APPLIED", "CLAMPED")
+        assert card._target[0] == pytest.approx(0.9)
+        assert loco.published_with_modes[-1] == (0.9, 0.0, 0.0,
+                                                 loco_servo.WHOLE_BODY_MODE)
+
+        # No new frame is needed to catch an external gait change: the repeat
+        # loop must clear the whole-body target and publish a zero immediately.
+        high_ctrl.mode = loco_servo.WALKING_MODE
+        before_repeat = len(loco.published_with_modes)
+        monkeypatch.setattr(card._repeat_stop, "wait",
+                            lambda _period: card._repeat_stop.set())
+        card._repeat_loop()
+        assert card._target == (0.0, 0.0, 0.0)
+        assert len(loco.published_with_modes) > before_repeat
+        assert loco.published_with_modes[-1][:3] == (0.0, 0.0, 0.0)
+
+        # Re-arm the same stream in lower-body mode and verify that its own
+        # conversion is restored rather than reusing whole-body's 0.50 scale.
+        wall_ms[0] += 10
+        assert card.dispatch("pause", {})["state"] == "paused"
+        wall_ms[0] += 10
+        assert card.dispatch("resume", {})["state"] == "running"
+        lower = _command([0.45, 0, 0, 0, 0, 0], seq=3,
+                         stamp_ms=wall_ms[0])
+        card._on_message(SimpleNamespace(data=json.dumps(lower)))
+        assert card._last_command["verdict"] in ("APPLIED", "CLAMPED")
+        assert card._target[0] == pytest.approx(0.45 / 0.55)
+        assert loco.published_with_modes[-1] == pytest.approx(
+            (0.45 / 0.55, 0.0, 0.0, loco_servo.WALKING_MODE))
+    finally:
+        card.dispatch("stop", {})
 
 
 # ── posture ──────────────────────────────────────────────────────────────────
@@ -799,6 +914,9 @@ def test_explicit_pause_serializes_with_inflight_dds_command():
                 raise TimeoutError("DDS callback was not released")
             return real_sink.submit(command)
 
+        def rebase(self, actual_values):
+            return real_sink.rebase(actual_values)
+
     card._sink = BlockingSink()
     message = SimpleNamespace(
         data=json.dumps(_command([0.1, 0, 0, 0, 0, 0]))
@@ -854,12 +972,12 @@ def test_repeat_publish_cannot_outlive_explicit_pause():
     pause_done = threading.Event()
 
     class BlockingLoco(FakeLoco):
-        def publish_velocity(self, x, y, z):
+        def publish_velocity(self, x, y, z, *, workmode=2):
             if x != 0 and not entered.is_set():
                 entered.set()
                 if not release.wait(timeout=2):
                     raise TimeoutError("repeat publish not released")
-            super().publish_velocity(x, y, z)
+            super().publish_velocity(x, y, z, workmode=workmode)
 
     loco = BlockingLoco()
     card = _card(loco=loco)
