@@ -492,5 +492,9 @@ def build_plugins(config, namespace, device):
             {"actions": ["look", "home"], "timeout": 30}, True,
         )
         plugins.append(ActuatorPlugin(device, "head", "Panther head pan/tilt control using live URDF limits", schema, device.head))
+    if on("vision_pick_and_drop"):
+        from device import _notify_completion
+        from pick_place import PickPlacePlugin
+        plugins.append(PickPlacePlugin(device, enabled["vision_pick_and_drop"], _notify_completion))
     return plugins
 

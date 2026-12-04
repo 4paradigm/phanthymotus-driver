@@ -20,6 +20,11 @@ required for discovery.
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
 - Media: `vision_capture` takes JPEG photos, records silent MP4 clips, and lists or deletes saved files.
+- Manipulation: `vision_pick_and_drop` observes a table with the head RGB-D
+  camera and VOP, then picks and places one object top-down with the right arm
+  and gripper. Same MCP/ACP contract as RealMan RM75's card; see
+  [pick_place/README.md](pick_place/README.md). Transfers are refused until a
+  measured `ready_joints_deg` pose is configured.
 
 The audio cards run in separate domain-42 processes and use the host PulseAudio
 server; they never open ALSA devices directly. `PANTHER_PULSE_SERVER=auto`
@@ -451,6 +456,7 @@ put the degree range first so narrow cards show the safety limit. The old
 python3 scripts/check_service_yml.py unixai/panther
 python3 tests/test_panther_driver.py -v
 python3 -m pytest unixai/panther/test_panther_vision_capture.py
+python3 -m pytest unixai/panther/tests/test_pick_place.py
 ```
 
 Deployment uses the image's `/deploy/service.yml` fragment. The repository

@@ -1785,6 +1785,161 @@ class PantherDevice:
         return {"state": "idle" if not thread or not thread.is_alive() else "stopping",
                 "stopped": True, "reason": reason, "action_id": action_id}
 
+    # ── Arm access for the same-driver vision_pick_and_drop card ─────────────
+    # The card plans its own joint waypoints. These methods keep every ROS
+    # command, controller switch and limit check in this adapter, and share
+    # arm_control's exclusivity record: neither card can move an arm while the
+    # other does, and arm_control stop/interrupt also stops the card's motion.
+
+    def live_robot_description(self) -> str:
+        with self._lock:
+            return self._urdf
+
+    def arm_limits(self, side: str) -> dict[str, tuple[float, float]]:
+        names = LEFT_ARM_JOINTS if side == "left" else RIGHT_ARM_JOINTS
+        with self._lock:
+            live = dict(self._joint_limits)
+        if not live:
+            raise RuntimeError("live /robot_description limits are required")
+        return intersect_joint_limits(names, self._model_joint_limits, live)
+
+    def joint_positions(self, max_age_s: float = 0.5) -> dict[str, float]:
+        message, received = self._get("joints")
+        if message is None or not fresh(received, max_age_s):
+            raise RuntimeError("fresh /joint_states is required")
+        return {name: float(value) for name, value in zip(message.name, message.position)}
+
+    def ensure_motion_ready(self) -> None:
+        self._ensure_motion_ready()
+
+    def odom_pose(self) -> dict | None:
+        message, received = self._get("odom")
+        if message is None or not fresh(received):
+            return None
+        position = message.pose.pose.position
+        q = message.pose.pose.orientation
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        return {"frame_id": message.header.frame_id, "x": float(position.x),
+                "y": float(position.y), "yaw": float(yaw)}
+
+    def claim_arm(self, side: str, owner: str) -> dict:
+        """Reserve one arm and activate its trajectory controller until release_arm."""
+        if side not in ("left", "right"):
+            raise ValueError("side must be left or right")
+        with self._arm_lock:
+            if self._arm_active:
+                raise RuntimeError("an arm move is already active; call stop first")
+            active = {"action_id": f"{owner}_{uuid4().hex[:12]}", "action": owner, "side": side,
+                      "duration_s": None, "stop": threading.Event(), "handles": {},
+                      "thread": threading.current_thread(), "restore": None}
+            self._arm_active = active
+        try:
+            states = self.controller_states()
+            forward = "dual_arm_forward_position_controller"
+            trajectory = f"{side}_arm_joint_trajectory_position_controller"
+            self._require_controllers(states, (forward, trajectory))
+            activate = [trajectory] if states.get(trajectory) != "active" else []
+            deactivate = [forward] if states.get(forward) == "active" else []
+            self._switch_controllers_exact(activate, deactivate)
+            active["restore"] = (deactivate, activate)
+        except Exception:
+            with self._arm_lock:
+                if self._arm_active is active:
+                    self._arm_active = None
+            raise
+        return active
+
+    def release_arm(self, active: dict) -> None:
+        try:
+            restore = active.get("restore")
+            if restore and (restore[0] or restore[1]):
+                self._switch_controllers_exact(*restore)
+        finally:
+            with self._arm_lock:
+                if self._arm_active is active:
+                    self._arm_active = None
+
+    def follow_arm_trajectory(self, active: dict, waypoints, times, cancel) -> dict:
+        """Run one multi-point joint trajectory on a claimed arm and wait for it.
+
+        Every waypoint is an explicit eight-joint target, so each must lie inside
+        the vendor/live URDF overlap with no hold tolerance, and no segment may
+        exceed arm_control.max_speed_deg_s.
+        """
+        from builtin_interfaces.msg import Duration
+        from control_msgs.action import FollowJointTrajectory
+        from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+
+        side = active["side"]
+        names = LEFT_ARM_JOINTS if side == "left" else RIGHT_ARM_JOINTS
+        with self._arm_lock:
+            if self._arm_active is not active:
+                raise RuntimeError("arm claim was released")
+        if not waypoints or len(waypoints) != len(times):
+            raise ValueError("trajectory needs one time per waypoint")
+        self._ensure_motion_ready()
+        limits = self.arm_limits(side)
+        current = self.joint_positions()
+        targets = [validate_joint_target(names, point, limits, current) for point in waypoints]
+        cfg = self._cfg["plugins"]["arm_control"]
+        max_speed = math.radians(float(cfg.get("max_speed_deg_s", ARM_MAX_SPEED_DEG_S)))
+        previous_time = 0.0
+        previous = [current[name] for name in names]
+        for target, moment in zip(targets, times):
+            moment = finite_number(moment, "time_from_start")
+            if moment <= previous_time:
+                raise ValueError("trajectory times must increase")
+            fastest = max(abs(a - b) for a, b in zip(target, previous)) / (moment - previous_time)
+            if fastest > max_speed * 1.01:
+                raise ValueError(f"trajectory segment needs {math.degrees(fastest):.1f} deg/s, "
+                                 f"above {math.degrees(max_speed):g} deg/s")
+            previous_time, previous = moment, target
+        if cancel.is_set() or active["stop"].is_set():
+            raise RuntimeError("arm motion cancelled")
+        client = self._arm_actions[side]
+        if not client.wait_for_server(timeout_sec=3.0):
+            raise RuntimeError(f"{side} FollowJointTrajectory action is unavailable")
+        trajectory = JointTrajectory()
+        trajectory.joint_names = list(names)
+        for target, moment in zip(targets, times):
+            point = JointTrajectoryPoint()
+            point.positions = list(target)
+            point.time_from_start = Duration(sec=int(moment), nanosec=int((moment % 1.0) * 1_000_000_000))
+            trajectory.points.append(point)
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory = trajectory
+        handle = self._wait_future(client.send_goal_async(goal), 5.0)
+        if not handle.accepted:
+            raise RuntimeError(f"{side} trajectory goal was rejected")
+        with self._arm_lock:
+            active["handles"][side] = handle
+        result = handle.get_result_async()
+        deadline = time.monotonic() + previous_time + 8.0
+        cancelled = False
+        try:
+            while not result.done():
+                if not cancelled and (cancel.is_set() or active["stop"].is_set()):
+                    handle.cancel_goal_async()
+                    cancelled = True
+                    deadline = min(deadline, time.monotonic() + 5.0)
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"{side} trajectory result did not arrive")
+                time.sleep(0.02)
+        finally:
+            with self._arm_lock:
+                active["handles"].pop(side, None)
+        wrapped = result.result()
+        if cancelled or active["stop"].is_set():
+            raise RuntimeError("arm motion cancelled")
+        if wrapped.result.error_code != 0:
+            raise RuntimeError(f"{side} trajectory failed: {wrapped.result.error_string}")
+        return {"status": int(wrapped.status), "error_code": int(wrapped.result.error_code),
+                "duration_s": previous_time}
+
+    def camera_transform(self, parent_frame: str, frame_id: str, stamp_ns_value: int):
+        """``parent_from_optical`` at one capture time, by the body_mount TF/CAD rule."""
+        return self._camera.capture_transform(parent_frame, frame_id, stamp_ns_value)
+
     def camera_info(self, kind):
         card = "camera_color" if kind == "rgb" else "camera_depth"
         return self._camera.declaration(kind, self.topics[card])

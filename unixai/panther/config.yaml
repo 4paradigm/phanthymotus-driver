@@ -152,6 +152,29 @@ plugins:
     # Runtime-verified channel order: yaw -> joint_head0, pitch -> joint_head1.
     home_pose_deg: {yaw_deg: 0.0, pitch_deg: 0.0}
 
+  vision_pick_and_drop:
+    enabled: true
+    # Only the right arm and gripper were measured (2026-12-04); the left arm
+    # is under repair.
+    side: right
+    # Kinematics run from the live /robot_description in body_link, where the
+    # head camera and both arms are mounted.
+    base_link: body_link
+    tip_link: right_connector
+    # Point between the fingertip pads in right_connector, from the vendor
+    # finger geometry (rf03 at about -0.089 m). Verify on the robot.
+    tool_offset_m: [-0.013, 0.0, -0.085]
+    # Raised pose where the open gripper clears the base, joint_ra0..ra7 in
+    # degrees. The vendor rest pose is outside the URDF limits and too low to
+    # open the gripper. Leave empty until measured on the robot: transfers are
+    # refused without it. Card configuration can also set both poses.
+    ready_joints_deg: ""
+    # Empty: observe does not move the arm.
+    observation_joints_deg: ""
+    # width_mm = offset + amplitude * cos(phase + rate * position), measured on
+    # the right gripper on 2026-12-04 (97 mm open, 0.927 empty closed).
+    gripper_curve: {offset_mm: 44.5, amplitude_mm: 53.8, phase_rad: 0.22, rate_rad: 2.51}
+
   # Continuous 50 Hz arm servo remains disabled until watchdog/hold behavior
   # has been measured on Panther hardware.
   servo: {enabled: false}
