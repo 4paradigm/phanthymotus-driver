@@ -468,16 +468,56 @@ def test_complete_two_step_chunk_releases_holder_without_sim_time_watchdog(rig):
     assert bridge.submit(second).applied
     assert not tick()["stationary"]
     assert engine.commands == [first["values"]]
-    engine.goal_reached()
-    tick()
-    tick()
+    engine.dq[0] = .1
+    assert not tick()["stationary"]
     assert engine.commands == [first["values"], second["values"]]
-    engine.goal_reached()
     tick()
+    assert not engine.history(sim.RECEIPT)
+    engine.dq[0] = 0.
+    assert not tick()["ready"]  # stationary, but still outside the final joint tolerance
+    engine.goal_reached()
     done = tick()
     assert done["ready"] and done["stationary"] and done["holder"] is None
     assert engine.history(sim.RECEIPT)[-1]["status"] == "completed"
     assert bridge.submit(second).verdict is Verdict.DROPPED
+
+
+@pytest.mark.parametrize('closing', [True, False])
+def test_chunk_waits_for_gripper_transition_before_advancing(rig, monkeypatch, closing):
+    engine, bridge, tick = rig
+    engine.grasped = not closing
+    width = 0. if engine.grasped else .08
+    request = engine.request
+
+    def measure(op, **args):
+        result = request(op, **args)
+        if op == 'read_obs':
+            result['hand']['width'] = width
+        return result
+
+    monkeypatch.setattr(engine, 'request', measure)
+    tick()
+    first = command(engine, tick(), size=2)
+    first['values'][-1] = float(closing)
+    assert bridge.submit(first).applied
+    tick()
+    second = dict(first, seq=2, stamp_ms=engine.wall, chunk=dict(index=1, size=2),
+                  values=[.02, *first['values'][1:]])
+    assert bridge.submit(second).applied
+    tick()
+    tick()
+    assert bridge.hand_wait and engine.commands == [first['values']]
+    engine.grasped = closing
+    width = .04 if closing else .08
+    engine.q[:] = first['values'][:7]
+    tick()  # the width changed during this sample
+    engine.dq[0] = .1
+    tick()  # the width is steady but the arm is still moving
+    assert engine.commands == [first['values']]
+    engine.dq[0] = 0.
+    tick()
+    assert engine.commands == [first['values'], second['values']]
+    assert not bridge.hand_wait and not engine.history(sim.RECEIPT)
 
 
 @pytest.mark.parametrize("failure", ["deadline", "watchdog", "bounds", "dispatch_drift"])

@@ -342,6 +342,7 @@ class SimBridge:
         self.descriptor = build_descriptor()
         self.points = []
         self.active = self.observed = self.token = self.hand_goal = None
+        self.hand_wait = False
         self.index, self.stamp, self.seq = 0, 0, 0
         self.hold_pending = False
         self.previous_width = None
@@ -351,6 +352,7 @@ class SimBridge:
         client.request("set_clock_mode", mode=clock_mode)
 
     def _schedule_hold(self):
+        self.hand_wait = False
         self.hold_pending = True
 
     def receive_vpd_input(self, kind, payload, mono_ts=None, *, topic=None, stamp_ns=None):
@@ -573,6 +575,7 @@ class SimBridge:
         self.sink.tick()
         if reset:
             self.client.request("reset", **reset_args)
+            self.hand_wait = False
             with self.state.lock:
                 self.state.holding_object_possible = False
             self.previous_width = None
@@ -622,14 +625,14 @@ class SimBridge:
             if stationary and not self.hold_pending:
                 flags = {"token": abort, "aborted": True}
         elif self.token is not None:
-            at_goal = self.index > 0 and stationary and grasped == self.hand_goal and (
-                grasped or abs(width - HAND_OPEN) <= HAND_TOLERANCE) and all(
-                    abs(a - b) <= ARM_TOLERANCE for a, b in zip(q, self.points[self.index - 1]))
-            if at_goal and self.index == len(self.points):
-                flags = {"token": self.token, "completed": True}
+            hand_ready = grasped == self.hand_goal and (grasped or abs(width - HAND_OPEN) <= HAND_TOLERANCE)
+            if self.index == len(self.points):
+                at_goal = stationary and hand_ready and all(
+                    abs(a - b) <= ARM_TOLERANCE for a, b in zip(q, self.points[-1]))
+                flags = {"token": self.token, "completed" if at_goal else "progress": True}
             else:
                 flags = {"token": self.token, "progress": True}
-                dispatch = self.index == 0 or at_goal
+                dispatch = self.index == 0 or not self.hand_wait or (hand_ready and hand_still and arm_still)
         observed_still = stationary and not flags.get("progress")
         with self.state.lock:
             pick_busy = self.state.pick_job is not None or self.state.holding_object_possible
@@ -653,6 +656,7 @@ class SimBridge:
         if receipts:
             self.points.clear()
             self.active = self.token = self.observed = self.hand_goal = None
+            self.hand_wait = False
             self.index = 0
             with self.state.lock:
                 self.state.sync_active = False
@@ -662,8 +666,11 @@ class SimBridge:
             with self.state.lock:
                 if not self.state.paused and not self.state.pause_pending:
                     point = self.points[self.index]
+                    prior_hand = grasped if self.index == 0 else self.hand_goal
+                    self.hand_goal = point[7] > GRASP_OFF if prior_hand else point[7] >= GRASP_ON
+                    self.hand_wait = self.hand_goal != grasped or (
+                        not self.hand_goal and abs(width - HAND_OPEN) > HAND_TOLERANCE)
                     self._setpoint(list(point))
-                    self.hand_goal = point[7] > GRASP_OFF if grasped else point[7] >= GRASP_ON
                     self.index += 1
         if job is not None and not cancelled:
             self._pick_tick(job, q, hand, stationary, obs.get('objects', {}), stamp, stamp_ns)

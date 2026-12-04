@@ -75,7 +75,7 @@ arm_dir = Path('/opt/fr3-model/arm')
 hand_dir = Path(os.environ['PANDA_HAND'])
 wrist = dict(name='wrist', pos=(.06264, -.00702, .03804),
              xyaxes=(-.02477, .99968, .00454, .89490, .02015, .44582), fovy=65)
-contact = dict(friction=(1.5, .005, .0001), condim=4,
+contact = dict(friction=(2.0, .05, .01), condim=6,
                solref=(.004, 1), solimp=(.95, .99, .001, .5, 2))
 q_right = [.7870, .0160, .0336, -1.6527, -1.5613, 1.5522, -.7567]
 q_left = [-.7870, .0160, -.0336, -1.6527, 1.5613, 1.5522, .7567]
@@ -144,9 +144,9 @@ workcell = mujoco.MjSpec.from_string('''<mujoco model="FR3 pingpong workcell">
   <worldbody>
     <light pos="0.4 0.85 2.0" dir="-0.15 -0.35 -0.92" type="directional" diffuse="0.45 0.45 0.45" specular="0.10 0.10 0.10" castshadow="true"/>
     <light pos="-0.6 0.05 1.8" dir="0.25 0.15 -0.95" type="directional" diffuse="0.25 0.25 0.25" specular="0.05 0.05 0.05" castshadow="false"/>
-    <geom name="floor" type="plane" pos="0 0 -0.75" size="3 3 0.05" rgba="0.18 0.18 0.18 1"/>
+    <geom name="floor" type="plane" pos="0 0 -0.75" size="3 3 0.05" friction="1 0.01 0.005" condim="6" rgba="0.18 0.18 0.18 1"/>
     <body name="table">
-      <geom name="tabletop" type="box" pos="0 0.35 -0.025" size="0.64 0.48 0.025" friction="1 0.005 0.0001" rgba="0.16 0.17 0.19 1"/>
+      <geom name="tabletop" type="box" pos="0 0.35 -0.025" size="0.64 0.48 0.025" friction="1 0.01 0.005" condim="6" rgba="0.16 0.17 0.19 1"/>
     </body>
     <body name="pedestal" pos="0 0 0.36">
       <geom type="box" size="0.20 0.08 0.36" rgba="0.52 0.54 0.57 1"/>
@@ -201,7 +201,7 @@ assert [model.joint(i).name for i in range(model.njnt)] == [
     *(f'fr3_joint{i}' for i in range(1, 8)), 'hand_finger_joint1', 'hand_finger_joint2', 'pingpong_ball_joint',
 ]
 right_fingers = [model.body(f'hand_{side}_finger').id for side in ('left', 'right')]
-pads = np.flatnonzero(np.isin(model.geom_bodyid, right_fingers) & (model.geom_condim == 4))
+pads = np.flatnonzero(np.isin(model.geom_bodyid, right_fingers) & (model.geom_condim == contact['condim']))
 assert len(pads) == 10 and np.allclose(model.geom_friction[pads], contact['friction'])
 data = mujoco.MjData(model)
 mujoco.mj_resetDataKeyframe(model, data, model.key('home').id)
