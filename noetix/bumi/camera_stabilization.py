@@ -49,9 +49,8 @@ class GyroBuffer:
         except (TypeError, ValueError):
             return False
         if (values.shape != (3,) or not np.isfinite(values).all()
-                or not math.isfinite(stamp) or np.linalg.norm(values) > 30):
-            return False
-        if self.samples and stamp <= self.samples[-1][0]:
+                or not math.isfinite(stamp) or np.linalg.norm(values) > 30
+                or (self.samples and stamp <= self.samples[-1][0])):
             return False
         self.samples.append((stamp, self._body_to_camera @ values))
         return True
@@ -192,9 +191,8 @@ class CameraStabilizer:
     def add_imu(self, data):
         try:
             stamp = data["stamp_ns"]
-            if type(stamp) is not int or stamp <= 0:
-                return False
-            return self.gyro.add(stamp / 1e9, data["angular_vel"])
+            return (type(stamp) is int and stamp > 0
+                    and self.gyro.add(stamp / 1e9, data["angular_vel"]))
         except (KeyError, TypeError, ValueError):
             return False
 
@@ -254,15 +252,14 @@ class CameraStabilizer:
                 # Prefer farther background over nearby people/objects.
                 mask = (valid_pixels & (depth >= np.percentile(valid, 35))).astype(np.uint8)*255
         points = []
-        for row in range(3):
-            for col in range(4):
-                x, y = col*w//4, row*h//3
-                ys, xs = slice(y, (row+1)*h//3), slice(x, (col+1)*w//4)
-                found = cv2.goodFeaturesToTrack(
-                    self._previous[ys, xs], maxCorners=20, qualityLevel=0.01,
-                    minDistance=6, mask=None if mask is None else mask[ys, xs])
-                if found is not None:
-                    points.append(found + np.float32([x, y]))
+        for row, col in np.ndindex(3, 4):
+            x, y = col*w//4, row*h//3
+            ys, xs = slice(y, (row+1)*h//3), slice(x, (col+1)*w//4)
+            found = cv2.goodFeaturesToTrack(
+                self._previous[ys, xs], maxCorners=20, qualityLevel=0.01,
+                minDistance=6, mask=None if mask is None else mask[ys, xs])
+            if found is not None:
+                points.append(found + np.float32([x, y]))
         enough_points = sum(map(len, points)) >= 20
         self._depth_used = mask is not None and enough_points
         return np.concatenate(points) if enough_points else cv2.goodFeaturesToTrack(
@@ -270,10 +267,8 @@ class CameraStabilizer:
 
     @staticmethod
     def _supported(points, accepted, shape):
-        if accepted.sum() < max(10, 0.4*len(points)):
-            return False
-        h, w = shape
-        return np.all(np.ptp(points[accepted], axis=0) >= np.array([w, h])*0.35)
+        return (bool(accepted.sum() >= max(10, 0.4*len(points)))
+                and np.all(np.ptp(points[accepted], axis=0) >= np.array(shape[::-1])*0.35))
 
     def _observe_rotation(self, capture_stamp, old, new, ratio):
         # Fit small-angle rotation in optical coordinates after removing common XY shift.
@@ -440,9 +435,8 @@ class CameraStabilizer:
         step_rotation = (self._accepted_gyro if self._accepted_gyro is not None
                          else cv2.Rodrigues(np.array([0., 0., motion[2]]))[0])
         step = self._k @ step_rotation @ self._ki
-        translation = np.eye(3)
-        translation[:2, 2] = motion[:2]
-        prior = self._correction @ np.linalg.inv(translation @ step)
+        step[:2] += np.asarray(motion[:2])[:, None]*step[2]
+        prior = self._correction @ np.linalg.inv(step)
         rotation = self._rotation @ step_rotation.T
         rotational_prior = self._k @ rotation @ self._ki
         center = self._center[None, :2]
