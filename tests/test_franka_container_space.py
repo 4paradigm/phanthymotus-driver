@@ -4,7 +4,6 @@ import unittest
 import cv2
 import numpy as np
 import test_franka_container_geometry as geometry_fixtures
-import test_franka_observe as fixtures
 from franka.fr3.pick_place.container_geometry import measure
 from franka.fr3.pick_place.container_space import select, reserve
 from franka.fr3.pick_place import transfer
@@ -102,14 +101,6 @@ class ContainerSpaceTests(unittest.TestCase):
         result,_=self.choose(f,previous=state)
         self.assertAlmostEqual(result['floor_height_mm'],2.)
 
-    def test_container_to_table_fallback_is_blocked_before_thread_or_motion(self):
-        card = fixtures.ObserveTests().dual_plugin()
-        card.config['force_n'] = 10
-        card.container_retry = dict(arm=card.arm, action='grab_to', source=[0, 0], target=[.2, .2])
-        result = card.dispatch('grab_to', dict(confirm_motion=True, start_point_x=0, start_point_y=0,
-                                             target_point_x=.2, target_point_y=.2))
-        self.assertEqual(result['code'], 'CONTAINER_MODE_REQUIRED')
-        self.assertIsNone(card.active)
 
 
 class ContentsHeightTests(unittest.TestCase):

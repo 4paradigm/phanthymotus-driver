@@ -20,10 +20,13 @@ class ContainerGeometryTests(unittest.TestCase):
         depth[60:180,90:230]=995
         pose=np.diag([1.,-1.,-1.,1.]);pose[2,3]=1.
         obs=dict(jpeg=cv2.imencode('.jpg',image)[1].tobytes(),result={'observation_id':'test'},
-                 metadata=dict(O_T_EE=pose.flatten(order='F').tolist(),
-                    calibration={'rgb_intrinsics':dict(fx=300.,fy=300.,ppx=160.,ppy=120.,coeffs=[0]*5)}))
-        scene=dict(table_normal_base=[0,0,1],table_point_base_mm=[0,0,0])
-        return obs,scene,{'EE_T_camera':np.eye(4).tolist()},depth
+                 metadata=dict(O_T_EE=pose.flatten(order='F').tolist(), width=w, height=h,
+                    arm_endpoint='arm', input_identity=dict(camera_serial='rgbd', session_id='test'),
+                    depth_aligned_to='color', depth_encoding='zlib/uint16-le',
+                    calibration=dict(serial_number='rgbd', session_id='test',
+                        rgb_intrinsics=dict(width=w, height=h, fx=300., fy=300., ppx=160., ppy=120., coeffs=[0]*5))))
+        scene=dict(table_normal_base=[0,0,1],table_point_base_mm=[0,0,0],centre_base_mm=[-150,30,20])
+        return obs,scene,dict(EE_T_camera=np.eye(4).tolist(), robot_ip='arm', camera_serial='rgbd'),depth
 
     def estimate(self, height=45., change=None):
         obs,scene,handeye,depth=self.fixture(height)
@@ -37,22 +40,40 @@ class ContainerGeometryTests(unittest.TestCase):
             self.assertGreater(result['opening_clearance_mm'],100)
             self.assertEqual(result['observation_id'],'test')
 
-    def test_relative_target_selects_only_a_measured_opening(self):
-        from franka.fr3.pick_place.container_observation import relative_opening
-        from franka.fr3.pick_place.transfer import destination, parameters
+    def test_relative_target_selects_the_correct_surface(self):
+        from franka.fr3.pick_place.placement_detection import resolve_placement
+        from franka.fr3.pick_place.transfer import destination
 
         obs, scene, eye, depth = self.fixture()
         obs['result']['objects'] = [dict(position=[0, 0])]
-        scene['centre_base_mm'] = [-150, 30, 20]
-        args = dict(start_point_x=-.3, start_point_y=-.1, delta_x=175, delta_y=20, placement_mode='cabinet')
-        options = parameters('grab_by', args)
-        target = relative_opening(obs, scene, eye, options['displacement_mm'], depth)
-        np.testing.assert_allclose(target['opening_point_base_mm'], [25, 10, 45], atol=.01)
-        np.testing.assert_allclose(destination(obs, scene, eye, dict(options, container_geometry=target)),
-                                   [.175, -.02, 0])
-        for offset in ([500, 20], [-250, 0]):
-            with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, 'exactly one observed opening'):
-                relative_opening(obs, scene, eye, offset, depth)
+        options = dict(displacement_mm=[175, 20])
+        target = resolve_placement(obs, scene, eye, options, depth)
+        np.testing.assert_allclose(target['container_geometry']['opening_point_base_mm'], [25, 10, 45], atol=.01)
+        np.testing.assert_allclose(destination(obs, scene, eye, dict(options, **target)), [.175, -.02, 0])
+        self.assertEqual(resolve_placement(obs, scene, eye, dict(displacement_mm=[-250, 0]), depth),
+                         dict(placement_mode='table'))
+        with self.assertRaisesRegex(ValueError, 'outside the observed tabletop'):
+            resolve_placement(obs, scene, eye, dict(displacement_mm=[900, 0]), depth)
+
+    def test_absolute_destination_resolves_opening_table_and_ambiguous_depth(self):
+        from franka.fr3.pick_place.placement_detection import resolve_placement
+
+        obs, scene, eye, depth = self.fixture()
+        self.assertEqual(resolve_placement(obs, scene, eye, dict(target_position=[0, 0]), depth)['placement_mode'],
+                         'container')
+        obs['result']['objects'] = [dict(position=[0, 0])]
+        for position, mode in (([.1, .1], 'container'), ([.7, -.6], 'table')):
+            self.assertEqual(resolve_placement(obs, scene, eye, dict(target_position=position), depth)['placement_mode'],
+                             mode)
+        with self.assertRaisesRegex(ValueError, 'container rim'):
+            resolve_placement(obs, scene, eye, dict(target_position=[-.48, 0]), depth)
+        obs['object_boxes'] = [dict(bbox=[80, 50, 240, 190])]
+        depth[50:190, 80:240] = 1000
+        with self.assertRaisesRegex(ValueError, 'without a verified opening'):
+            resolve_placement(obs, scene, eye, dict(target_position=[0, 0]), depth)
+        depth[:50, :] = 0
+        with self.assertRaisesRegex(ValueError, 'lacks reliable tabletop depth'):
+            resolve_placement(obs, scene, eye, dict(target_position=[.7, -.8]), depth)
 
     def test_missing_center_depth_does_not_prevent_rim_fit(self):
         result=self.estimate(change=lambda d:d.__setitem__((slice(110,130),slice(150,170)),0))

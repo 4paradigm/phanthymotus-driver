@@ -264,6 +264,7 @@ def measure(observation, scene, handeye, position, *, depth):
                 opening_point_base_mm=(target*1000).tolist(),opening_pixel=[int(cx),int(cy)],
                 outer_boundary_base_mm=(outer_boundary*1000).tolist(),
                 opening_boundary_base_mm=(opening_boundary*1000).tolist(),
+                opening_boundary_px=compact.tolist(),
                 opening_clearance_mm=clearance, bbox=[bx,by,bw,bh],
                 valid_rim_fraction=float(usable.sum()/rim.sum()),supported_rim_points=int(inliers.sum()),
                 coverage=coverage,plane_residual_p95_mm=residual,

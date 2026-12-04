@@ -64,59 +64,22 @@ class ObserveTests(unittest.TestCase):
                     'planning': {'grasp_depth_offset_mm':25, 'handeye': {'robot_ip':'172.16.0.2','camera_serial':'left-camera'}}}}}},
             Manager(),None,None,inputs=Inputs(),callback=lambda *a:None)
 
-    def test_observe_uses_placement_mode_without_side(self):
+    def test_observe_always_reports_container_candidates(self):
         p = self.dual_plugin()
         p.enabled = True
         schema = p.get_tools()[0]['inputSchema']
-        self.assertNotIn('container_side', schema['properties'])
-        self.assertEqual(schema['properties']['placement_mode']['enum'], ['table', 'cabinet'])
+        for key in ('container_side', 'placement_mode'):
+            self.assertNotIn(key, schema['properties'])
         summary = dict(container_status='confirmed', container={}, pick_candidates=[])
-        with mock.patch.object(p, 'run_observation', return_value=('completed', {'objects': []})), \
-             mock.patch('franka.fr3.pick_place.container_observation.summarize', return_value=summary) as summarize:
+        def capture(_active):
+            p.observation = {'metadata': {}}
+            return 'completed', {'objects': []}
+
+        with mock.patch.object(p, 'run_observation', side_effect=capture), \
+             mock.patch('franka.fr3.pick_place.container_observation.summarize', return_value=summary):
             for args in ({}, {'placement_mode': 'table'}):
-                self.assertEqual(p.dispatch('observe', dict(confirm_motion=True, **args))['result'], {'objects': []})
-            summarize.assert_not_called()
-            for mode in ('cabinet', 'container'):
-                result = p.dispatch('observe', dict(confirm_motion=True, placement_mode=mode))['result']
-                self.assertEqual(result['container_status'], 'confirmed')
-
-    def test_transfers_and_cancel_inherit_observe_mode_and_ignore_overrides(self):
-        p = self.dual_plugin()
-        p.config['force_n'] = 30
-        p.enabled = True
-        p.gripper_manager = mock.Mock()
-        p.planning_profile['handeye']['accepted'] = True
-        summary = dict(container_status='confirmed', container={}, pick_candidates=[])
-        args = dict(confirm_motion=True, start_point_x=.1, start_point_y=.2,
-                    target_point_x=.3, target_point_y=.4, delta_x=50, delta_y=0)
-        with mock.patch.object(p, 'run_observation', return_value=('completed', {'objects': []})), \
-             mock.patch('franka.fr3.pick_place.container_observation.summarize', return_value=summary), \
-             mock.patch('franka.fr3.pick_place.threading.Thread'):
-            for mode, inherited in (('cabinet', 'container'), ('table', 'table'), ('cabinet', 'container')):
-                self.assertEqual(p.dispatch('observe', dict(confirm_motion=True, placement_mode=mode))['state'], 'completed')
-                for action in ('grab_to', 'grab_by'):
-                    for override in (None, 'table', 'cabinet', 'bad'):
-                        p.observation = {'result': {'objects': [{'position': [.3, .4]}]}}
-                        call = args if override is None else dict(args, placement_mode=override)
-                        reply = p.dispatch(action, call)
-                        self.assertEqual(reply['state'], 'running', reply)
-                        self.assertEqual(p.active['transfer']['placement_mode'], inherited)
-                        p.dispatch('cancel', {'placement_mode': 'bad'})
-                        self.assertTrue(p.active['cancel'].is_set())
-                        self.assertEqual(p.placement_mode, inherited)
-                        p.active = None
-                        p.container_retry = None
-
-    def test_failed_observation_does_not_downgrade_selected_cabinet_mode(self):
-        p = self.dual_plugin()
-        p.config['force_n'] = 30
-        p.enabled = True
-        with mock.patch.object(p, 'run_observation', return_value=('error', {'message': 'camera failed'})):
-            self.assertEqual(p.dispatch('observe', dict(confirm_motion=True, placement_mode='cabinet'))['state'], 'error')
-        self.assertEqual(p.placement_mode, 'container')
-        reply = p.dispatch('grab_to', dict(confirm_motion=True, start_point_x=0, start_point_y=0,
-                                          target_point_x=.3, target_point_y=.4, placement_mode='table'))
-        self.assertEqual(reply['code'], 'CONTAINER_TARGET_NOT_OBSERVED')
+                result = p.dispatch('observe', dict(confirm_motion=True, **args))['result']
+                self.assertEqual(result, dict(summary, objects=[]))
 
     def test_arm_switch_selects_profile_and_invalidates_the_previous_photograph(self):
         p=self.dual_plugin();p.observation={'old':'right'}
@@ -172,13 +135,6 @@ class ObservationDepthSupportTests(unittest.TestCase):
         box = dict(name='cabinet', position=[0, 0])
         gripper = dict(name='box', position=[.8, .68])
         self.assertEqual(depth_supported_objects([box, gripper], depth), [box])
-
-    def test_container_target_checks_only_latest_candidates(self):
-        from franka.fr3.pick_place import container_target_observed
-        observation = dict(result=dict(objects=[dict(position=[.40235, -.23649])]))
-        self.assertTrue(container_target_observed(observation, [.402, -.236]))
-        self.assertFalse(container_target_observed(observation, [.824, .682]))
-        self.assertFalse(container_target_observed(None, [.402, -.236]))
 
     def test_container_summary_groups_labels_and_excludes_contents(self):
         from franka.fr3.pick_place import container_observation as summary

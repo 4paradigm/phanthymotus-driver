@@ -33,27 +33,15 @@ def number(args, name, limit=None, default=None):
     return float(value)
 
 
-def normalized_placement_mode(args):
-    mode = args.get('placement_mode', 'table')
-    if mode in ('cabinet', 'container'):
-        return 'container'
-    if mode != 'table':
-        raise ValueError('placement_mode must be table or cabinet')
-    return mode
-
-
 def parameters(action, args):
     start = [number(args,k,1) for k in ('start_point_x','start_point_y')]
     angle = number(args,'rotation_deg',180,0)
-    mode = normalized_placement_mode(args)
     if action == 'grab_by':
         delta = [number(args,k) for k in ('delta_x','delta_y')]
         if not any(delta) and not angle:
             raise ValueError('At least one of delta_x, delta_y and rotation_deg must be nonzero')
-        if mode == 'container' and not any(delta):
-            raise ValueError('cabinet placement requires a nonzero translation')
-        return dict(position=start,rotation_deg=angle,placement_mode=mode,displacement_mm=delta)
-    return dict(position=start,rotation_deg=angle,placement_mode=mode,
+        return dict(position=start,rotation_deg=angle,displacement_mm=delta)
+    return dict(position=start,rotation_deg=angle,
                 target_position=[number(args,k,1) for k in ('target_point_x','target_point_y')])
 
 

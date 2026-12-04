@@ -148,19 +148,13 @@ as a fallback, because they describe one installation.
 
 ## Visual pick-and-place into a container
 
-Use `placement_mode: cabinet` with `observe` to find an opening and obtain
-pick candidates, then use `grab_to` to place into that opening. Use source
-and destination coordinates from the same observation. The driver estimates
-rim and contents heights from RGB-D and checks that the object can pass
-through the opening before releasing above it. Wait for each transfer result
-and observe again for the next pick. In `grab_by` after a cabinet observation,
-`delta_x` and `delta_y` are millimetres from the source along the image axes.
-That relative point must be inside one measured opening.
-
-`placement_mode` is exposed only on `observe` (default `table`).
-Both transfer actions inherit that selection, including automatic observations
-after release; legacy per-transfer mode arguments cannot override it. `cancel`
-keeps the selection. To change modes, call `observe` again.
+Use `observe` to obtain object and opening candidates. Pass a destination
+point from that observation to `grab_to`, or use `grab_by` with a millimetre
+offset along the image axes. The driver checks the destination against the
+RGB-D snapshot and selects tabletop release or above-rim release automatically.
+For a container it checks the opening fit and the height of the rim and contents.
+If the destination cannot be confirmed, the transfer stops in planning.
+Wait for each result and observe again before choosing the next target.
 
 ## Joint control
 

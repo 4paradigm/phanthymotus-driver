@@ -89,27 +89,22 @@ class BasketReleaseTests(unittest.TestCase):
         self.assertNotIn('placement',g)
         self.assertAlmostEqual(g['carry'][-1][2,3],.05)
 
-    def test_config_unchanged_and_mode_is_only_an_observe_argument(self):
+    def test_mode_is_no_longer_an_input(self):
         import test_franka_observe as fixtures
-        p=fixtures.ObserveTests().dual_plugin()
-        before=dict(p.config)
-        self.assertNotIn('placement_mode',p.get_tools()[0]['configSchema']['properties'])
-        invalid=p.dispatch('config',{'placement_mode':'container'})
-        self.assertFalse(invalid['ok'])
-        self.assertEqual(p.config,before)
-        schema=p.get_tools()[0]['inputSchema']
-        self.assertEqual(schema['properties']['placement_mode']['default'],'table')
-        self.assertNotIn('placement_mode',schema['required'])
-        self.assertIn('placement_mode',schema['x-action-params']['observe']['params'])
-        self.assertNotIn('placement_mode',schema['x-action-params']['grab_to']['params'])
-        self.assertNotIn('placement_mode',schema['x-action-params']['grab_by']['params'])
-        self.assertNotIn('placement_mode',schema['x-action-params']['cancel']['params'])
-        args=dict(start_point_x=0,start_point_y=0,target_point_x=.2,target_point_y=0,delta_x=10,delta_y=0)
-        self.assertEqual(transfer.parameters('grab_to',args)['placement_mode'],'table')
-        self.assertEqual(transfer.parameters('grab_to',{**args,'placement_mode':'container'})['placement_mode'],'container')
-        self.assertEqual(transfer.parameters('grab_by', args)['placement_mode'], 'table')
-        self.assertEqual(transfer.parameters('grab_by', {**args, 'placement_mode':'cabinet'})['placement_mode'], 'container')
-        with self.assertRaises(ValueError): transfer.parameters('grab_to',{**args,'placement_mode':'bad'})
+        p = fixtures.ObserveTests().dual_plugin()
+        before = dict(p.config)
+        tool = p.get_tools()[0]
+        self.assertNotIn('placement_mode', tool['configSchema']['properties'])
+        self.assertFalse(p.dispatch('config', {'placement_mode': 'container'})['ok'])
+        self.assertEqual(p.config, before)
+        schema = tool['inputSchema']
+        self.assertNotIn('placement_mode', schema['properties'])
+        args = dict(start_point_x=0, start_point_y=0, target_point_x=.2, target_point_y=0, delta_x=10, delta_y=0)
+        for action in ('grab_to', 'grab_by'):
+            self.assertNotIn('placement_mode', schema['x-action-params'][action]['params'])
+            parsed = transfer.parameters(action, args)
+            self.assertNotIn('placement_mode', parsed)
+            self.assertEqual(parsed, transfer.parameters(action, dict(args, placement_mode='cabinet')))
         with self.assertRaises(ValueError): transfer.placement_settings({})
 
     def test_object_must_fit_opening(self):

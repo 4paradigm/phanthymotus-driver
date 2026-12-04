@@ -50,35 +50,6 @@ def measured_openings(observation, scene, handeye, objects, depth):
     return containers
 
 
-def relative_opening(observation, scene, handeye, displacement_mm, depth):
-    """Find the measured opening intersecting the source-relative destination."""
-    import cv2
-    from .transfer import image_table_axes
-
-    meta = observation['metadata']
-    ee = np.asarray(meta['O_T_EE']).reshape(4, 4, order='F')
-    camera = ee @ transform(handeye['EE_T_camera'], 'EE_T_camera')
-    normal = np.asarray(scene['table_normal_base'], dtype=float)
-    axes = image_table_axes(camera, normal)
-    desired = np.asarray(scene['centre_base_mm'], dtype=float) + axes @ displacement_mm
-    if not np.isfinite(desired).all():
-        raise ValueError('CONTAINER_TARGET_NOT_OBSERVED: relative target must be finite')
-    objects = unique_detections(observation['result'].get('objects', ()))
-    matches = []
-    for _, geometry in measured_openings(observation, scene, handeye, objects, depth):
-        opening = (np.asarray(geometry['opening_boundary_base_mm']) @ axes).astype(np.float32)
-        if cv2.pointPolygonTest(opening, tuple(desired @ axes), False) >= 0:
-            matches.append(geometry)
-    if len(matches) != 1:
-        raise ValueError('CONTAINER_TARGET_NOT_OBSERVED: relative target must lie in exactly one observed opening')
-    geometry = matches[0]
-    # Keep the requested lateral point as the drop preference on the rim plane.
-    rim_point = np.asarray(geometry['rim_plane_point_base_mm'])
-    rim_normal = np.asarray(geometry['rim_plane_normal_base'])
-    goal = desired + normal * ((rim_point - desired) @ rim_normal / (normal @ rim_normal))
-    return dict(geometry, opening_point_base_mm=goal.tolist())
-
-
 def summarize(observation, objects, handeye):
     meta = observation['metadata']
     width, height = meta['width'], meta['height']

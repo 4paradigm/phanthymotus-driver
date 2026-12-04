@@ -59,20 +59,6 @@ def depth_supported_objects(objects, depth):
     return supported
 
 
-def container_target_observed(observation, position):
-    """Allow the normalized coordinates rounded to 3 decimals in observe."""
-    return any(
-        all(abs(a - b) <= .00051 for a, b in zip(position, obj['position']))
-        for obj in (observation or {}).get('result', {}).get('objects', ())
-    )
-
-
-CONTAINER_TARGET_NOT_OBSERVED = (
-    'Container target is absent from the latest observation. '
-    'Choose a container position returned by observe; do not reuse a removed target.'
-)
-
-
 class PickPlacePlugin:
     PREFIX = 'vision_pick_and_drop'
     RECOVERY_HANDOFF = Path('/run/fr3-pick-recovery-handoff.json')
@@ -108,8 +94,6 @@ class PickPlacePlugin:
         self.active = self.last_result = self.observation = None
         self.recovery_by_address = {}
         self.container_space = None
-        self.container_retry = None
-        self.placement_mode = 'table'
         self.enabled = False
         self.hand_initialized = False
         self.controller_configuration = controller_configuration
@@ -157,7 +141,6 @@ class PickPlacePlugin:
             self.addresses = dict(addresses)
             self.hand_initialized = False
             self.container_space = None
-            self.container_retry = None
             self.arm_labels = {side: side
                                for side, name in (('left', '左手'), ('right', '右手')) if side in self.profiles}
             for side, profile in self.profiles.items():
@@ -175,12 +158,13 @@ class PickPlacePlugin:
 
     def get_tools(self):
         schema = action_schema({
-            'observe': (['confirm_motion', 'placement_mode'], 'Move to the configured observation pose, settle and synchronously return one RGB-D/VOP observation. Uses the configured arm speed and opens the unloaded hand.'),
-            'grab_to': (['start_point_x','start_point_y','target_point_x','target_point_y','rotation_deg','confirm_motion'], 'Pick and place using coordinates from the same image (X right, Y down). Observes automatically if needed, returns an action ID, then releases and returns to the observation pose. Inherits placement_mode from observe; select cabinet there for baskets/boxes. The target point identifies the box; Driver selects an above-rim drop point from fresh RGB-D: the held outline must fit through the opening, but may overlap existing contents in top view. Prefer lower piles near the center; recent releases are soft preferences, never floor reservations. Release above the rim AND observed contents. Wait for each result before the next object. On CONTAINER_NO_SPACE, CONTAINER_FULL or insufficient geometry/depth, report the error and stop; CONTAINER_NO_SPACE means no opening-fit drop point, not that the floor is full; NEVER retry a box task with table mode or stale coordinates.'),
-            'grab_by': (['start_point_x','start_point_y','delta_x','delta_y','rotation_deg','confirm_motion'], 'Pick and translate in millimetres along the image axes (X right, Y down). Inherits placement_mode from observe. In cabinet mode the offset must point inside one observed opening. The driver chooses a checked drop point above the rim and contents. Do not retry a failed container transfer in table mode.'),
+            'observe': (['confirm_motion'], 'Return RGB-D/VOP detections and measured container candidates.'),
+            'grab_to': (['start_point_x','start_point_y','target_point_x','target_point_y','rotation_deg','confirm_motion'],
+                        'Pick and place at a point from the same observation. Automatically chooses tabletop or above-rim container release.'),
+            'grab_by': (['start_point_x','start_point_y','delta_x','delta_y','rotation_deg','confirm_motion'],
+                        'Pick and translate in millimetres along the image axes. Automatically chooses tabletop or above-rim container release.'),
             'cancel': ([], 'Cancel observation and stop only this card\'s active motion. Never opens the gripper.'),
-        }, {'placement_mode': {'type': 'string', 'enum': ['table', 'cabinet'], 'default': 'table',
-                'description': 'Selected only by observe and inherited by subsequent transfers. table: tabletop placement (default). cabinet: find an open container and release above its opening.'},
+        }, {
             'confirm_motion': {'type': 'boolean', 'const': True},
             'start_point_x': {'type': 'number', 'minimum': -1, 'maximum': 1},
             'start_point_y': {'type': 'number', 'minimum': -1, 'maximum': 1},
@@ -241,7 +225,6 @@ class PickPlacePlugin:
             self.observation = None
             self.hand_initialized = False
             self.container_space = None
-            self.container_retry = None
         self.planners.close()
         self.inputs.stop()
 
@@ -310,7 +293,6 @@ class PickPlacePlugin:
                         self.inputs.select_serial(profile.get('camera_serial', ''))
                         self.hand_initialized = False
                         self.container_space = None
-                        self.container_retry = None
                     self.arm, self.address = arm, self.addresses[arm]
                     self.serial = profile.get('camera_serial', '')
                     self.planning_profile = copy.deepcopy(profile.get('planning'))
@@ -369,25 +351,9 @@ class PickPlacePlugin:
                 from .transfer import parameters as transfer_parameters
                 try:
                     options = parameters(self.config)
-                    # Ignore retired per-transfer mode arguments from saved callers.
-                    transfer = transfer_parameters(action, dict(args, placement_mode=self.placement_mode))
+                    transfer = transfer_parameters(action,args)
                 except (ValueError, OverflowError) as exc:
                     return dict(state='error',message=str(exc))
-                relative = action == 'grab_by'
-                target = transfer['displacement_mm' if relative else 'target_position']
-                pending = self.container_retry
-                if (transfer['placement_mode'] == 'table' and pending and pending['arm'] == self.arm
-                        and pending['action'] == action
-                        and np.linalg.norm(np.subtract(transfer['position'], pending['source'])) < .05
-                        and np.linalg.norm(np.subtract(target, pending['target'])) < (5 if relative else .05)):
-                    return dict(state='error', code='CONTAINER_MODE_REQUIRED', message=
-                        'This request was a container transfer. Use cabinet and resolve the reported error.')
-                if transfer['placement_mode'] == 'container':
-                    if not relative and not container_target_observed(self.observation, target):
-                        return dict(state='error', code='CONTAINER_TARGET_NOT_OBSERVED',
-                                    message=CONTAINER_TARGET_NOT_OBSERVED,
-                                    observation_required=self.observation is None)
-                    self.container_retry = dict(arm=self.arm, action=action, source=transfer['position'], target=target)
                 if not self.planning_profile:
                     return dict(state='error',code='PLANNING_NOT_CONFIGURED',message='Driver hand-eye planning profile is missing')
                 if self.planning_profile.get('handeye', {}).get('accepted') is not True:
@@ -413,11 +379,6 @@ class PickPlacePlugin:
             if action != 'observe': return None
             if not self.enabled: return dict(state='error', message='Start the three observation inputs first')
             if not self.address or not self.serial: raise ValueError('Configure the selected arm and wrist camera before observation')
-            from .transfer import normalized_placement_mode
-            try:
-                mode = normalized_placement_mode(args)
-            except ValueError as exc:
-                return dict(state='error', message=str(exc))
             target = joint_target(self.config['observation_joints_deg'])
             try:
                 self.inputs.prepare()
@@ -427,7 +388,6 @@ class PickPlacePlugin:
             active = dict(action_id='vision_pick_and_drop_observe_'+uuid4().hex, cancel=threading.Event(),
                           owner='vision_pick_and_drop_'+uuid4().hex, target=target, config=dict(self.config),
                           stage='checking', session=None, command_id=None, controller_connection=connection)
-            self.placement_mode = mode
             self.observation = None; self.active = active
         status, result = self.run_observation(active)
         if status == 'completed':
@@ -437,7 +397,7 @@ class PickPlacePlugin:
                  **({'bbox_area_px2': obj['bbox_area_px2']} if 'bbox_area_px2' in obj else {})}
                 for obj in result['objects']
             ]}
-        if status == 'completed' and mode == 'container':
+        if status == 'completed' and self.observation:
             from .container_observation import summarize
             profile = self.planning_profile or {}
             try:
@@ -766,7 +726,7 @@ class PickPlacePlugin:
         from .transfer import destination, moveit_targets, basket_mode
         status, result, executor, hand = 'error', {}, None, None
         transfer = active['transfer']
-        container = basket_mode(transfer)
+        container = False
         try:
             started = time.monotonic()
             self.mark_pending_recovery(active)
@@ -784,24 +744,16 @@ class PickPlacePlugin:
                         active['observation'], self.observation = self.observation, None
                 active['stage'] = 'planning'
                 photo, profile = active['observation'], active['profile']
-                if container and 'target_position' in transfer:
-                    if not container_target_observed(photo, transfer['target_position']):
-                        raise ValueError('CONTAINER_TARGET_NOT_OBSERVED: ' + CONTAINER_TARGET_NOT_OBSERVED)
                 scene_started = time.monotonic()
                 metadata = photo['metadata']
                 depth = decode_depth(photo['depth_zlib'], metadata['width'], metadata['height'])
                 decoded = time.monotonic()
                 scene = estimate(photo, active['position'], profile['handeye'], depth=depth)
                 scene_ready = time.monotonic()
-                if container:
-                    if 'displacement_mm' in transfer:
-                        from .container_observation import relative_opening
-                        measured = relative_opening(photo, scene, profile['handeye'], transfer['displacement_mm'], depth)
-                    else:
-                        from .container_geometry import measure
-                        measured = measure(photo, scene, profile['handeye'], transfer['target_position'], depth=depth)
-                    transfer['container_geometry'] = measured
-                    print(f'[fr3 container geometry] action={active["action_id"]} {measured}', flush=True)
+                from .placement_detection import resolve_placement
+                transfer.update(resolve_placement(photo, scene, profile['handeye'], transfer, depth))
+                container = basket_mode(transfer)
+                print(f'[fr3 placement] action={active["action_id"]} mode={transfer["placement_mode"]}', flush=True)
                 targets_ready = time.monotonic()
                 live = self.state(active)
                 live_pose = np.asarray(live['O_T_EE']).reshape(4,4,order='F')
@@ -1017,12 +969,12 @@ class PickPlacePlugin:
                     from .container_space import reserve
                     with self.lock:
                         self.container_space=reserve(active['container_space_state'],active['transfer']['container_geometry'])
-                        self.container_retry=None
                 executor.move_remote(place_lift)
                 executor.move_remote(home)
                 active['return_completed'] = True
                 rotation = active['transfer']['rotation_deg']
-                result = dict(ok=True, stage='completed', transfer_completed=True, return_completed=True,
+                result = dict(ok=True, stage='completed', placement_mode=transfer['placement_mode'],
+                              transfer_completed=True, return_completed=True,
                               release_completed=True, holding_object_possible=False, recovery_required=False,
                               grasp_retreat_mm=retreat_mm,
                               observation_id=pick['observation_id'], rotation_deg=rotation,
@@ -1066,9 +1018,12 @@ class PickPlacePlugin:
                 result['code']=str(exc).split(':',1)[0]
                 result['obstacle_diagnostics']=active.get('obstacle_diagnostics',{})
                 result['retry_policy']='Do not bypass the obstacle/depth guard; separate objects or obtain a new unobstructed observation.'
+            if 'placement_mode' in transfer:
+                result['placement_mode'] = transfer['placement_mode']
+            if str(exc).startswith('PLACEMENT_UNCONFIRMED:'):
+                result['code'] = 'PLACEMENT_UNCONFIRMED'
             if container:
-                result['placement_mode']='container'
-                result['retry_policy']='Do not switch to table mode. Resolve container depth/space or recovery state first.'
+                result['retry_policy']='Resolve container depth/space or recovery state before retrying.'
                 if hasattr(exc,'diagnostics'):
                     result['space_diagnostics']=copy.deepcopy(exc.diagnostics)
                     print(f'[fr3 container space v3.1 rejected] action={active["action_id"]} {exc.diagnostics}',flush=True)
