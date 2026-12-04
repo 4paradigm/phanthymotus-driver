@@ -22,6 +22,46 @@ class MappingWorker:
 
 
 class AdapterTests(unittest.TestCase):
+    def test_estop_aggregates_joint_trigger_and_does_not_claim_unobserved_arms_safe(self):
+        from unittest.mock import Mock
+        from native_backend import NativeBackend
+        def run(joint_estop=False,missing=False,system_active=False,chassis_active=False):
+            rpc=Mock()
+            def call(board,service,method,args=None):
+                if method=='GetStatus':return {'value':{'is_active':system_active,'trigger_sources':[]}}
+                if method=='ObserveStatus':return {'current':{'estop':chassis_active,'fault':False}}
+                if method=='GetJointIds':return {'ok':{'value':['joint-torso-lift']}}
+                if missing:return {'stale':{'last':{'statuses':[{'joint_id':'joint-torso-lift','estop':False}]}}}
+                return {'current':{'statuses':[{'joint_id':'joint-torso-lift','estop':joint_estop,'fault':False}]}}
+            rpc.call.side_effect=call
+            backend=NativeBackend(Mock(),rpc,Mock())
+            return EstopSensorPlugin({},'test',MappingWorker({'estop.latest':backend.call('estop.latest',{})}),None)._read()
+        idle=run()
+        self.assertIsNone(idle['estop'])
+        self.assertFalse(idle['available'])
+        self.assertTrue(idle['any_source_available'])
+        for side in ('left_arm','right_arm'):
+            self.assertIn(side,idle['unknown_sources'])
+            self.assertIsNone(idle['sources'][side]['estop'])
+        joint=run(joint_estop=True)
+        self.assertIs(joint['estop'],True)
+        self.assertTrue(joint['sources']['joint:joint-torso-lift']['estop'])
+        stale=run(missing=True)
+        self.assertIsNone(stale['estop'])
+        self.assertIn('joints',stale['unknown_sources'])
+        self.assertIs(run(missing=True,system_active=True)['estop'],True)
+        self.assertIs(run(missing=True,chassis_active=True)['estop'],True)
+
+    def test_estop_all_feedback_errors_are_unknown_not_false(self):
+        from unittest.mock import Mock
+        from native_backend import NativeBackend
+        rpc=Mock();rpc.call.side_effect=TimeoutError('unavailable')
+        result=NativeBackend(Mock(),rpc,Mock()).call('estop.latest',{})
+        self.assertIsNone(result['estop'])
+        self.assertIsNone(result['fault'])
+        self.assertFalse(result['available'])
+        self.assertFalse(result['any_source_available'])
+
     def test_changing_odom_without_timestamp_is_not_suppressed(self):
         worker = MappingWorker({"chassis.odometry": {
             "twist": {"twist": {"linear": {"x": .1}}}}})

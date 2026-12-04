@@ -326,3 +326,11 @@ mic日志多次mic_frame_stale导致后台退出，现用monotonic接收时间�
 只读核对现场Core /work/web/js/canvas.js：新版_fetchTopicsFromDriver把info.topic_out整个数组用于重建输出端口，包括空数组；Y1此前未配置/重启失去内存配置时返回[]，因此会删掉卡面输出点。修复正常未配置info保留与静态schema一致的format-only输出声明，不生成默认head路径、不启动采集；有效config后替换为真实位置topic/实际格式。明确拒绝配置仍保持error和空topic，不假装可连通。
 
 165项全量离线回归通过，新增三张卡未配置info端口、无虚构topic/采集、配置后depth格式/路径及后续info一致测试。DDS检查/diff检查通过。Jetson已热更新camera.py并重启，现场MCP确认camera/camera_left/camera_right未配置均保留format-only端口，config后分别返回head/depth、camera_left/tof/depth、camera_right/tof/depth；仅配置，无采集/运动/音频。未修改框架/前端/画布，未构建镜像。备份~/cruzr-y1-backups/20261205-camera-output-port/。用户需刷新画布并保存实例配置，以恢复并绑定真实端口；未直接目视验收浏览器卡面。
+
+## 2026-12-05 Review：急停来源聚合与未知覆盖
+
+接受第二条：原estop.latest仅EStopControl GetStatus即available=true，与整机/双臂声明不符。只读实机确认JointControlService ObserveStatuses的JointStatus含estop/fault，但GetJointIds仅返回joint-torso-lift；不能从ROS关节位置推断双臂安全。现在分别读系统、Chassis ObserveStatus.current、动态发现关节ObserveStatuses.current；失败/stale/缺失布尔字段标unknown，系统一源失败不抹去其他源触发。任一已观测源estop=true则总值true，其他情况只有完整观测才false；当前双臂始终明确no_verified_arm_safety_source，故无触发时总值null/available=false，any_source_available区分部分可用；fault同样保持三态，保留系统trigger_sources，不暴露底层异常文本。
+
+现场worker返回系统/底盘/升降estop=false，双臂estop=null，unknown_sources左右臂，总estop=null、fault=null、available=false。167项全量离线回归通过，覆盖关节触发、stale关节不能当false、其他源仍可报告触发、全部反馈异常返回未知。DDS检查、compileall、diff检查通过。Jetson native_backend热更新并重启，备份~/cruzr-y1-backups/20261205-estop/，未执行运动或操作硬件急停，未构建镜像。
+
+第一条逐动作confirm按用户此前核对参考驱动后的接口决定不变，不声称Canvas start/loopback等于逐动作人工确认。共享listen_host的理由与兼容测试前文已明确；本轮没有共享运行时/基础设施或依赖修改。

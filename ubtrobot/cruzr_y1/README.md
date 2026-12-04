@@ -88,6 +88,8 @@ Y1没有已验证的地图卸载、墙/轨道/区域/POI管理，以及天轶专
 | loco_state | 扁平当前位姿展示及chassis_*状态（2Hz查询）；另一端口为Navi motus.odom/1，保留body速度和odom源时间 |
 | joints | 按真实关节名展开position/velocity/effort/position_unit的data/json；同次测量另输出sensor/skeleton，未知值null |
 | battery / estop | 原生电池SoC/charging及急停反馈，未知单位不猜测 |
+
+estop分别读取系统EStopControl、底盘Chassis及已发现关节的ObserveStatuses。任一来源急停触发时estop=true；没有触发但有未观测来源时estop=null、available=false，sources/unknown_sources明确列出覆盖范围，不把未知解释为解除。当前原生关节安全API仅发现升降，双臂安全反馈仍未知；ROS关节位置不能代替急停反馈。fault同样不把缺失值当false。该卡只读反馈，不等于整机安全认证或硬件急停通路。
 | model | 镜像内真实URDF，见resource/README.md，不附大体积mesh |
 
 当前前端跳过prismatic骨段，model返回显示专用fixed快照补齐躯干：按最近实测升降位置折算origin，不把米变角度、不改原始URDF。没有实测时标记reference-only；源/显示模型hash、快照位置和时间分开。升降变化后需重载关节图，不能宣称实时平移。

@@ -85,8 +85,7 @@ class NativeBackend:
                                          'current': 'vendor_raw_unverified', 'temperature': 'vendor_raw_unverified'},
                     'source': 'navigation.PowerManager'}
         if method == 'estop.latest':
-            raw = self.rpc.call('navigation', 'rosanext.system.grpc.EStopControl', 'GetStatus')['value']
-            return {'estop': raw['is_active'], 'sources': raw.get('trigger_sources', []), 'available': True}
+            return self._estop_status()
         if method == 'chassis.info':
             return self.rpc.call('navigation', CHASSIS, 'GetDeviceInfo')['ok']
         if method == 'chassis.status':
@@ -134,6 +133,52 @@ class NativeBackend:
         if method.startswith('camera.'):
             return self._camera(method, params)
         raise RuntimeError('native_method_not_yet_available: '+method)
+
+    def _estop_status(self):
+        sources = {}
+        def observe(name, read, active_key='estop'):
+            try:
+                value = read()
+                if type(value.get(active_key)) is not bool:
+                    raise ValueError('missing_safety_flag')
+                sources[name] = {'available':True,'estop':value[active_key],
+                                 'fault':value.get('fault') if type(value.get('fault')) is bool else None}
+                return value
+            except Exception:
+                sources[name] = {'available':False,'estop':None,'fault':None,
+                                 'reason':'feedback_unavailable_or_stale'}
+                return None
+        system = observe('system',lambda:self.rpc.call('navigation',
+            'rosanext.system.grpc.EStopControl','GetStatus')['value'],'is_active')
+        observe('chassis',lambda:self.rpc.call('navigation',CHASSIS,'ObserveStatus')['current'])
+        service = 'rosa.hardware.grpc.JointControlService'
+        try:
+            ids = self.rpc.call('discovered',service,'GetJointIds')['ok']['value']
+            if not ids or len(ids) != len(set(ids)):raise ValueError('invalid_joint_coverage')
+            reply = self.rpc.call('discovered',service,'ObserveStatuses',{'joint_ids':ids})['current']
+            statuses = reply['statuses']
+            by_id = {s['joint_id']:s for s in statuses}
+            if len(by_id) != len(statuses):raise ValueError('duplicate_joint_status')
+            for joint_id in ids:
+                observe('joint:'+joint_id,lambda ident=joint_id:by_id[ident])
+        except Exception:
+            sources['joints'] = {'available':False,'estop':None,'fault':None,
+                                 'reason':'feedback_unavailable_or_stale'}
+        # The installed native API exposes lift only. ROS joint positions do
+        # not establish arm emergency-stop status; never infer safety from them.
+        for side in ('left_arm','right_arm'):
+            sources[side] = {'available':False,'estop':None,'fault':None,
+                             'reason':'no_verified_arm_safety_source'}
+        complete = all(s['available'] for s in sources.values())
+        active = any(s['estop'] is True for s in sources.values())
+        faults = [s['fault'] for s in sources.values()]
+        return {'estop':True if active else False if complete else None,
+                'fault':True if True in faults else False if all(v is False for v in faults) else None,
+                'available':complete,'any_source_available':any(s['available'] for s in sources.values()),
+                'coverage_complete':complete,'sources':sources,
+                'trigger_sources':system.get('trigger_sources',[]) if system else [],
+                'unknown_sources':[name for name,s in sources.items() if not s['available']],
+                'timestamp_basis':'host_read_completion; sources_not_synchronized'}
 
     def _camera(self, method, params):
         camera = params.get('camera_id', 'camera-head-rgbd')
