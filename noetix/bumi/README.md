@@ -183,6 +183,22 @@ sudo systemctl enable noetix-video-capture.service
 sudo systemctl start noetix-video-capture.service
 ```
 
+## `camera_preview` 预览防抖
+
+将 `camera_preview` 加入画布，点击“查看数据流”打开 640×480 JPEG 预览
+（`/<namespace>/camera/preview`）。在侧栏 `camera` 的齿轮中设置“预览防抖”
+（`stabilize`，默认关闭）。运行控制时先停止控制再保存，无需重启驱动。
+开启后按补偿量调整裁剪，最多仍为四边各约 9%。画面稳定后逐步恢复视野，无需变换时直接复用原始 JPEG。
+默认使用 `state` 的机体陀螺与视觉估计的三轴旋转（横滚、俯仰、偏航）匹配时间差，不要求必须有横滚。
+开启后，可先在有纹理的固定背景前做几次轻微、速度不同的转动。`STABILIZATION` 日志里的
+`imu_sync=locked` 表示本次运行锁定了 `imu_offset_ms`，`mode` 带 `_imu` 表示当前使用了陀螺补偿。
+同步条件不足时继续使用已有偏移及视觉检查；陀螺不可用时回退视觉防抖。
+
+`camera_preview` 仅供观看。VOP、导航和测量继续连接 `camera` 和 `depth`，使用原始对齐的 RGB-D 和标定。
+
+部署默认值和标定参数见 [config.yaml](config.yaml) 的 `plugins.camera`。修改 `stabilization` 后需重启驱动，
+自动同步只估计时间偏移。使用实测安装外参和固定偏移时设置 `imu_calibrated: true`，该配置优先于自动同步。
+
 ## `camera` / `depth` 声明自己的镜头参数（`motus.camera/1`）
 
 两张卡片的 `info()` 各带一份 `camera_info`。消费者按**自己绑的那个话题**去查，

@@ -44,6 +44,17 @@ plugins:
     enabled: true
   camera:
     enabled: true
+    # Only /camera/preview is stabilized; RGB-D geometry stays fixed for consumers.
+    stabilize: false
+    stabilization:
+      # Nominal forward-facing optical-to-body xyzw rotation; verify the mount.
+      camera_to_body: [-0.5, 0.5, -0.5, 0.5]
+      # image_time = imu_time + offset. Auto-sync searches around this value.
+      imu_time_offset_s: 0.0
+      imu_auto_sync: true
+      # Keep false until mount and timing are measured. Default IMU use is
+      # checked against visual motion; stale/missing IMU falls back to vision.
+      imu_calibrated: false
     # Bumi supports either official App video transfer or Phanthy's direct
     # camera/depth Cards. To use these Cards, the Bumi deployment enters the
     # host mount namespace and runs:
