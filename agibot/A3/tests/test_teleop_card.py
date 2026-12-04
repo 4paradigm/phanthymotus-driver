@@ -1,0 +1,357 @@
+"""Preview-card lifecycle and bridge contracts; ROS is simulated on the Mac."""
+from collections import deque
+import contextlib
+import io
+import json
+from pathlib import Path
+import sys
+import threading
+import time
+import types
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from agibot.A3.teleop_card import TeleopPreviewCard
+from agibot.A3.teleop_pipeline import OfflinePipeline
+from agibot.A3.teleop_kinematics import A3Kinematics, JOINT_NAMES, WAIST_NAMES
+from agibot.A3.teleop_bridge import PreviewBridge, JointSamples, core_environment, serve
+from common.teleop_contract import validate_feedback
+import test_teleop_session as fixtures
+
+
+class FakeBridge:
+    def __init__(self):
+        self.events = deque()
+        self.published = []
+        self.closed = False
+        self.fault = None
+
+    def drain(self):
+        self.check()
+        result = list(self.events)
+        self.events.clear()
+        return result
+
+    def check(self):
+        if self.fault:
+            raise ValueError(self.fault)
+
+    def publish(self, value):
+        self.published.append(value)
+
+    def close(self):
+        self.closed = True
+
+
+class CardTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.kin = A3Kinematics()
+
+    def setUp(self):
+        self.input = fixtures.SessionTests()
+        self.input.setUp()
+        self.bridges = []
+        self.sequence = 0
+        self.positions = [-.25, .3, .15, .5, .1, -.2, .1,
+                          -.25, -.3, -.15, .5, -.1, -.2, -.1]
+        self.card = TeleopPreviewCard(clock=lambda: self.input.now, background=False,
+            pipeline_factory=lambda **kwargs: OfflinePipeline(**kwargs, solver=self.kin.solve),
+            bridge_factory=self.bridge)
+        self.card.clock_id = "boot"
+        self.addCleanup(self.card.stop)
+
+    def bridge(self):
+        value = FakeBridge()
+        self.bridges.append(value)
+        return value
+
+    def start(self):
+        result = self.card.dispatch("start", {"input_topic": "/teleop/command"})
+        self.assertEqual(result["state"], "running", result)
+
+    def frame(self, **kwargs):
+        self.card.bridge.events.append({"kind": "input", "data": json.dumps(self.input.frame(**kwargs))})
+
+    def feedback(self):
+        self.sequence += 1
+        self.card.bridge.events.append({"kind": "feedback", "sequence": self.sequence, "epoch": 1,
+            "groups": {"arm": {"name": list(JOINT_NAMES), "position": list(self.positions),
+                               "received_ns": self.input.now},
+                       "waist": {"name": list(WAIST_NAMES), "position": [0., 0., 0.],
+                                 "received_ns": self.input.now}}})
+
+    def engage(self):
+        self.start()
+        buttons = {"left": ["x"], "right": ["a"]}
+        for _ in range(11):
+            self.feedback()
+            self.frame(buttons=buttons)
+            self.card.step()
+            self.input.now += 100_000_000
+        self.feedback()
+        self.frame()
+        self.card.step()
+        self.frame(grips=(1., 1.))
+        self.card.step()
+        self.assertTrue(self.card.pipeline.session.engaged)
+
+    def finish_solve(self):
+        deadline = time.monotonic()+2
+        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
+            time.sleep(.001)
+        self.assertTrue(self.card.pipeline.future.done())
+        self.input.now += 10_000_000
+        self.card.step()
+
+    def test_registration_and_bundle_start_are_inert(self):
+        self.assertEqual(self.card.get_tool()["name"], "teleop_control")
+        self.assertEqual(self.card.start()["state"], "idle")
+        self.assertIsNone(self.card.pipeline)
+        self.assertEqual(self.bridges, [])
+
+    def test_missing_input_and_live_request_are_rejected(self):
+        self.assertEqual(self.card.dispatch("start", {})["state"], "error")
+        self.assertEqual(self.card.dispatch("start", {"input_topic": "/teleop/command", "mode": "live"})["state"], "error")
+        self.assertIsNone(self.card.pipeline)
+
+    def test_preview_result_never_claims_live_execution(self):
+        self.engage()
+        self.finish_solve()
+        self.assertGreater(self.card.executor.sent_count, 0)
+        feedback = self.card.feedback()
+        validate_feedback(feedback, instance_id="pico", clock_id="boot", now_ns=self.input.now)
+        self.assertEqual(feedback["state"], "hold")
+        self.assertEqual(feedback["reason"], "preview_only_no_motion")
+        self.assertFalse(feedback["execution"]["output_active"])
+        self.assertFalse(feedback["execution"]["ownership_held"])
+        json.dumps(self.card.info(), allow_nan=False)
+
+    def test_release_edge_stops_simulation_before_next_tick(self):
+        self.engage()
+        self.finish_solve()
+        count = self.card.executor.sent_count
+        self.frame(grips=(0., 1.))
+        self.frame(grips=(1., 1.))
+        self.input.now += 10_000_000
+        self.card.step()
+        self.assertEqual(self.card.executor.sent_count, count)
+        self.assertFalse(self.card.pipeline.session.engaged)
+
+    def test_stop_closes_all_resources_and_ignores_old_input(self):
+        self.engage()
+        executor, pipeline, bridge = self.card.executor, self.card.pipeline, self.card.bridge
+        self.card.stop()
+        self.assertTrue(executor.closed)
+        self.assertTrue(pipeline.closed)
+        self.assertTrue(bridge.closed)
+        count = executor.sent_count
+        self.card.receive_json(json.dumps(self.input.frame(grips=(1., 1.))))
+        self.card.step()
+        self.assertEqual(executor.sent_count, count)
+
+    def test_restart_requires_new_baseline_and_does_not_use_old_result(self):
+        self.engage()
+        self.card.stop()
+        self.start()
+        self.feedback()
+        self.frame(grips=(1., 1.))
+        self.card.step()
+        self.assertFalse(self.card.pipeline.session.mapped)
+        self.assertEqual(self.card.executor.sent_count, 0)
+        self.assertIsNone(self.card.info()["last_result"])
+
+    def test_bad_json_pauses_without_output(self):
+        self.engage()
+        with self.assertRaises(ValueError):
+            self.card.receive_json('{"sequence":1,"sequence":2}')
+        self.assertFalse(self.card.pipeline.session.engaged)
+        self.assertIsNone(self.card.executor.lease)
+
+    def test_unknown_joint_names_are_not_guessed(self):
+        self.start()
+        self.feedback()
+        event = self.card.bridge.events[0]
+        event["groups"]["arm"]["name"][0] = "arm_joint_0"
+        with self.assertRaises(KeyError):
+            self.card.step()
+        self.assertEqual(self.card.executor.sent_count, 0)
+
+    def test_bridge_fault_stops_background_runtime_and_cleans_up(self):
+        self.start()
+        bridge, executor = self.card.bridge, self.card.executor
+        bridge.fault = "preview_input_overflow"
+        self.card._run()
+        self.assertEqual(self.card.info()["state"], "error")
+        self.assertTrue(bridge.closed)
+        self.assertTrue(executor.closed)
+        self.assertIsNone(self.card.pipeline)
+
+    def test_stop_during_start_cancels_before_runtime_is_installed(self):
+        entered, release = threading.Event(), threading.Event()
+        old_factory = self.card.pipeline_factory
+        def blocked(**kwargs):
+            entered.set()
+            release.wait(2)
+            return old_factory(**kwargs)
+        self.card.pipeline_factory = blocked
+        results = []
+        start = threading.Thread(target=lambda: results.append(
+            self.card.dispatch("start", {"input_topic": "/teleop/command"})))
+        start.start()
+        self.assertTrue(entered.wait(1))
+        stop = threading.Thread(target=self.card.stop)
+        stop.start()
+        self.assertTrue(self.card.cancel.wait(1))
+        release.set()
+        start.join(3)
+        stop.join(3)
+        self.assertFalse(start.is_alive())
+        self.assertFalse(stop.is_alive())
+        self.assertEqual(results[0]["state"], "error")
+        self.assertIsNone(self.card.pipeline)
+        self.assertFalse(self.card.running)
+
+    def test_background_thread_stops_without_late_runtime(self):
+        self.card.background = True
+        self.start()
+        thread = self.card.thread
+        self.assertTrue(thread.is_alive())
+        self.card.stop()
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(self.card.pipeline)
+
+    def test_cleanup_failure_does_not_skip_other_resources(self):
+        closed = []
+        class Resource:
+            def __init__(self, name, fail=False):
+                self.name, self.fail = name, fail
+            def close(self):
+                closed.append(self.name)
+                if self.fail:
+                    raise RuntimeError("test_close_failed")
+        with self.assertRaisesRegex(RuntimeError, "preview_cleanup_unconfirmed"):
+            self.card._close_resources(Resource("executor"), Resource("bridge", True), Resource("pipeline"))
+        self.assertEqual(closed, ["executor", "bridge", "pipeline"])
+
+
+class BridgeTests(unittest.TestCase):
+    def test_input_overflow_latches_fault_instead_of_losing_release_edge(self):
+        bridge = object.__new__(PreviewBridge)
+        bridge.lock = threading.Lock()
+        bridge.events = deque(maxlen=128)
+        bridge.fault = None
+        bridge.closed = threading.Event()
+        bridge.ready = set()
+        child = types.SimpleNamespace(stdout=io.StringIO("".join(
+            json.dumps({"kind": "input", "data": str(n)})+"\n" for n in range(129))))
+        bridge._read(child, "core")
+        self.assertEqual(bridge.fault, "preview_input_overflow")
+        self.assertEqual(len(bridge.events), 128)
+        self.assertEqual(bridge.events[0]["data"], "0")
+
+    def test_core_environment_is_loopback_and_clears_robot_discovery(self):
+        profile = Path(__file__).resolve().parents[3]/"pico/4ultra/dds-local.xml"
+        with patch.dict("os.environ", {"ROS_DISCOVERY_SERVER": "robot", "ROS_SUPER_CLIENT": "TRUE"}):
+            env = core_environment(profile)
+        self.assertEqual(env["ROS_DOMAIN_ID"], "42")
+        self.assertNotIn("ROS_DISCOVERY_SERVER", env)
+        self.assertNotIn("ROS_SUPER_CLIENT", env)
+
+    def test_non_loopback_profile_is_rejected(self):
+        profile = Path(__file__).resolve().parents[1]/"cyclonedds.xml"
+        with self.assertRaises(ValueError):
+            core_environment(profile)
+
+    def test_bridge_fault_is_not_hidden_as_empty_input(self):
+        bridge = object.__new__(PreviewBridge)
+        bridge.fault = "preview_input_overflow"
+        bridge.children = []
+        with self.assertRaisesRegex(ValueError, "preview_input_overflow"):
+            bridge.drain()
+
+    def test_ros_roles_do_not_create_robot_command_publishers(self):
+        for role in ("core", "robot"):
+            pubs, subs = [], []
+            class Node:
+                def __init__(self, name):
+                    pass
+                def create_subscription(self, kind, topic, callback, qos):
+                    subs.append(topic)
+                    return object()
+                def create_publisher(self, kind, topic, qos):
+                    pubs.append(topic)
+                    return types.SimpleNamespace(publish=lambda msg: None)
+                def destroy_node(self):
+                    pass
+            ros = types.ModuleType("rclpy")
+            ros.init = ros.shutdown = lambda: None
+            ros.ok = lambda: False
+            node = types.ModuleType("rclpy.node")
+            node.Node = Node
+            qos = types.ModuleType("rclpy.qos")
+            qos.QoSProfile = lambda **kwargs: kwargs
+            qos.ReliabilityPolicy = types.SimpleNamespace(RELIABLE=1, BEST_EFFORT=2)
+            std = types.ModuleType("std_msgs.msg")
+            std.String = type("String", (), {})
+            sensors = types.ModuleType("sensor_msgs.msg")
+            sensors.JointState = type("JointState", (), {})
+            with patch.dict(sys.modules, {"rclpy": ros, "rclpy.node": node, "rclpy.qos": qos,
+                                         "std_msgs.msg": std, "sensor_msgs.msg": sensors}), \
+                    patch("sys.stdin", io.StringIO("")), contextlib.redirect_stdout(io.StringIO()):
+                serve(role)
+            self.assertEqual(pubs, ["/teleop/state"] if role == "core" else [])
+            self.assertEqual(subs, ["/teleop/command"] if role == "core" else [
+                "/motion/control/arm_joint_state", "/motion/control/waist_joint_state"])
+
+
+class JointSamplesTests(unittest.TestCase):
+    def setUp(self):
+        self.samples = JointSamples()
+
+    def update(self, group="arm", stamp=100, received=1000):
+        names = JOINT_NAMES if group == "arm" else WAIST_NAMES
+        return self.samples.update(group, names, [0.]*len(names), stamp, received)
+
+    def test_both_groups_required_and_original_receive_times_preserved(self):
+        self.update()
+        self.assertIsNone(self.samples.snapshot())
+        self.update("waist", received=1100)
+        value = self.samples.snapshot()
+        self.assertEqual(value["groups"]["arm"]["received_ns"], 1000)
+        self.assertIsNone(self.samples.snapshot())
+
+    def test_repeated_source_stamp_does_not_refresh_age(self):
+        self.update()
+        self.update("waist")
+        self.samples.snapshot()
+        self.assertFalse(self.update(received=2000))
+        self.assertIsNone(self.samples.snapshot())
+        self.assertEqual(self.samples.groups["arm"]["received_ns"], 1000)
+
+    def test_source_restart_changes_epoch_and_requires_both_groups_again(self):
+        self.update()
+        self.update("waist")
+        self.samples.snapshot()
+        self.update(stamp=1)
+        self.assertIsNone(self.samples.snapshot())
+        self.update("waist", stamp=2)
+        self.assertEqual(self.samples.snapshot()["epoch"], 2)
+
+    def test_missing_source_stamp_and_nonfinite_values_rejected(self):
+        with self.assertRaisesRegex(ValueError, "joint_source_timestamp_missing"):
+            self.update(stamp=0)
+        with self.assertRaises(ValueError):
+            self.samples.update("arm", JOINT_NAMES, [float("nan")]*14, 1, 1)
+
+    def test_snapshot_is_not_mutable_by_consumer(self):
+        self.update()
+        self.update("waist")
+        value = self.samples.snapshot()
+        value["groups"]["arm"]["position"][0] = 100.
+        self.assertEqual(self.samples.groups["arm"]["position"][0], 0.)
+
+
+if __name__ == "__main__":
+    unittest.main()
