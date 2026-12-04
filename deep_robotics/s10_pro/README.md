@@ -93,8 +93,10 @@ card; action schemas carry no stale defaults that could overwrite the gear form.
 Explicitly set `dry_run=false` to enable native output; real motion still
 requires `S10_MOTION_ENABLED=1`. Dry run validates and counts input without
 checking/changing the native transport, entering a mode/gait or writing velocity.
-For live startup, navigation mode (`Mode=1`) and navigation-flat gait
-(`GaitParam=0x3002`) are sent before subscribing, matching `loco.move`.
+Live startup first waits up to 10 seconds for the Core process to create its DDS
+subscription. After the transport check and reader setup, the driver sends
+navigation mode (`Mode=1`) and navigation-flat gait (`GaitParam=0x3002`), then
+admits newly stamped commands. A stop or pause during preparation cancels admission.
 A successful send is not confirmation of physical completion: the S10 standing
 feedback gate always remains required. Missing, stale (over one second) or
 non-standing `MotionState` (other than `1` or `17`) holds/refuses motion.
@@ -145,7 +147,9 @@ commands also have to pass sequence/priority arbitration and base ownership chec
 Runtime permission revocation disarms the stream and sends zero.
 
 A rejected/failed native zero remains `stop_pending`, even after disarming.
-The reader retries zero until the native send succeeds, without accepting new nonzero input.
+The reader retries zero until the native send succeeds. Explicit locomotion and
+navigation actions return `STOP_UNCONFIRMED` if their handoff zero fails.
+Explicit stop requests remain available during preparation and handoff.
 This confirms a BasicServer send, not a measured physical standstill.
 Dry-run changes and restarts cannot hide a failed stop; status remains paused and
 reports the stop error. `info` reports effective settings, the descriptor,

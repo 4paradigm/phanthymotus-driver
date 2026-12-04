@@ -270,6 +270,7 @@ class FrontDepthPlugin:
         self._worker = self._subscription = self._publisher = None
         self._watchdog = None
         self._source_state = "idle"
+        self._last_invalid_cloud_at = None
         self._started_at = self._last_cloud_at = self._observed_frame = None
         self._publisher_count = None
         self._relay = None
@@ -502,6 +503,7 @@ class FrontDepthPlugin:
                     self._optical_frame = optical_frame
                     self._extrinsics_source = extrinsics_source
                     self._source_state = "waiting"
+                    self._last_invalid_cloud_at = None
                     self._started_at = time.monotonic()
                     self._last_cloud_at = self._observed_frame = self._publisher_count = None
                     self._worker = DepthWorker(self._receive_result, self._worker_error)
@@ -538,7 +540,9 @@ class FrontDepthPlugin:
                 self._source_state = "live" if self._last_cloud_at is not None else "waiting"
                 return
             self._source_state = "stale" if self._last_cloud_at is not None or publishers != 0 else "no_publisher"
-            if self._error_code not in INPUT_ERROR_CODES:
+            if (self._last_invalid_cloud_at is not None
+                    and time.monotonic() - self._last_invalid_cloud_at <= SOURCE_TIMEOUT_S):
+                # Incorrect but still arriving DDS packets need a source/config fix.
                 return
             if self._input_transport == "ssh":
                 if self._error_code not in ("CLOUD_RELAY_FAILED", "CLOUD_RELAY_STALE"):
@@ -584,10 +588,6 @@ class FrontDepthPlugin:
                 return
             self._stats["received"] += 1
             try:
-                if not self.controller.active("camera_front"):
-                    raise ValueError("camera_front undistort is disabled")
-                if self._worker is None or not self._worker.is_alive():
-                    raise ValueError("depth worker is not running; restart the card")
                 header = message.header
                 self._observed_frame = header.frame_id
                 config = self._active_config
@@ -607,12 +607,22 @@ class FrontDepthPlugin:
                           "is_bigendian": message.is_bigendian, "width": message.width, "height": message.height,
                           "point_step": message.point_step, "row_step": message.row_step, "data": view}
                 validate_cloud_layout(source)
+            except (ValueError, TypeError, AttributeError) as exc:
+                self._last_invalid_cloud_at = received_monotonic
+                self._drop(str(exc)[:300], getattr(exc, "code", "INVALID_CLOUD"))
+                return
+            self._last_invalid_cloud_at = None
+            try:
                 self._last_stamp = stamp
                 now = time.monotonic()
                 self._last_cloud_at = now
                 self._source_state = "live"
                 if self._error_code in INPUT_ERROR_CODES:
                     self._last_error = self._error_code = None
+                if not self.controller.active("camera_front"):
+                    raise ValueError("camera_front undistort is disabled")
+                if self._worker is None or not self._worker.is_alive():
+                    raise ValueError("depth worker is not running; restart the card")
                 if now - self._last_submit < 1 / config["rate_hz"]:
                     self._stats["throttled"] += 1
                     return

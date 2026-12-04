@@ -91,7 +91,8 @@ class S10LocoServoPlugin:
         self._descriptor_raw = build_descriptor(settings=self._settings)
         self._descriptor = parse_descriptor(self._descriptor_raw)
         self._lock = threading.RLock()
-        self._lifecycle = threading.RLock()
+        self.chassis_lifecycle = threading.RLock()
+        self._activation = None
         self._sink = None
         self._node = None
         self._timer = None
@@ -159,13 +160,19 @@ class S10LocoServoPlugin:
         return self._motion_enabled, value in {"0", "1"}
 
     def dispatch(self, action, args):
-        if action in ("start", "stop", "pause", "resume", "config"):
-            with self._lifecycle:
-                if action == "start": return self._start(args)
-                if action == "stop": return self._stop()
-                if action == "pause": return self._halt(True)
-                if action == "resume": return self._halt(False, args)
-                return self._configure(args)
+        if action == "start":
+            return self._start(args)
+        if action == "resume":
+            return self._halt(False, args)
+        if action in ("stop", "pause", "config"):
+            with self.chassis_lifecycle:
+                if action == "config":
+                    result = self._configure(args)
+                    if result.get("ok"):
+                        self._activation = None
+                    return result
+                self._activation = None
+                return self._stop() if action == "stop" else self._halt(True)
         if action == "info":
             with self._lock:
                 return {"state": "paused" if self._paused else "running" if self._running else "idle",
@@ -222,14 +229,14 @@ class S10LocoServoPlugin:
         except (ValueError, TypeError, RuntimeError, OSError) as exc:
             return {"ok": False, "code": "INVALID_ARGUMENT", "message": str(exc)}
 
-    def _prepare_motion(self):
+    def _other_chassis_owner(self):
         if self.motion is not None and self.motion.is_moving():
-            raise ValueError("loco 正在控制底盘，请先停止")
+            return "loco 正在控制底盘，请先停止"
         if self.navigation is not None and self.navigation.is_moving():
-            raise ValueError("navigation 正在控制底盘，请先停止")
-        ensure_plaintext = getattr(self.native, "ensure_plaintext_transport", None)
-        if ensure_plaintext is not None:
-            ensure_plaintext()
+            return "navigation 正在控制底盘，请先停止"
+        return None
+
+    def _prepare_motion(self):
         for message_type, command, items in (
             (0x00100002, 0x00500002, {"Mode": 1}),
             (0x00100001, 0x00300002, {"GaitParam": 0x3002}),
@@ -245,43 +252,81 @@ class S10LocoServoPlugin:
         self._sink.rebase(self._last_output)
 
     def _start(self, args):
-        if not self._running and self._subscriber is not None:
-            stopped = self._stop()
-            if stopped["state"] == "error":
-                return stopped
-        topic = str(args.get("input_topic") or "").strip()
-        if not topic: return {"state": "error", "message": "缺少 input_topic，请连接 control/velocity 输出"}
-        if self.ros2 is None:
-            return {"state": "error", "message": "没有 ROS runtime，无法接入 control/velocity"}
-        if self.motion is not None and self.motion.is_moving():
-            return {"state": "error", "message": "loco 正在控制底盘，请先停止"}
-        if self.navigation is not None and self.navigation.is_moving():
-            return {"state": "error", "message": "navigation 正在控制底盘，请先停止"}
-        profile = os.environ.get("S10_CORE_FASTDDS_PROFILE", "/tmp/s10-pro-core-fastdds.xml")
-        with self._lock:
-            if self._running: return {"state": "error", "message": "loco_servo 已在运行"}
+        with self.chassis_lifecycle:
+            if not self._running and self._subscriber is not None:
+                stopped = self._stop()
+                if stopped["state"] == "error":
+                    return stopped
+            topic = str(args.get("input_topic") or "").strip()
+            if not topic: return {"state": "error", "message": "缺少 input_topic，请连接 control/velocity 输出"}
+            if self.ros2 is None:
+                return {"state": "error", "message": "没有 ROS runtime，无法接入 control/velocity"}
+            owner = self._other_chassis_owner()
+            if owner:
+                return {"state": "error", "message": owner}
+            if self._running or self._activation is not None:
+                return {"state": "error", "message": "loco_servo 已在运行或正在启动"}
             config = self._configure({k: v for k, v in args.items() if k not in {"input_topic", "input_topics"}})
             if not config.get("ok"):
                 return {**config, "state": "error"}
-            if not self._dry_run:
+            token = self._activation = object()
+            live = not self._dry_run
+        return self._activate(token, topic, live)
+
+    def _activate(self, token, topic, live):
+        # Prepare slow local DDS and transport dependencies outside the chassis
+        # lock. A stop or explicit command invalidates this activation meanwhile.
+        subscriber = None
+        stage = "启动 control/velocity 订阅失败"
+        try:
+            if topic:
+                profile = os.environ.get("S10_CORE_FASTDDS_PROFILE", "/tmp/s10-pro-core-fastdds.xml")
+                subscriber = CoreSubscriber(profile, topic)
+            if live and self._activation is token:
+                stage = "启动导航模式失败" if topic else "恢复导航模式失败"
+                ensure_plaintext = getattr(self.native, "ensure_plaintext_transport", None)
+                if ensure_plaintext is not None:
+                    ensure_plaintext()
+            with self.chassis_lifecycle:
+                if self._activation is not token:
+                    return {"state": "error", "message": "控制请求已被后续操作取消"}
+                if live and not self._refresh_motion_permission()[0]:
+                    return {"state": "error", "code": "MOTION_DISABLED", "message": "S10_MOTION_ENABLED must be 1"}
                 try:
-                    self._prepare_motion()
-                except Exception as exc:
-                    return {"state": "error", "message": f"启动导航模式失败: {exc}"}
-            self._new_sink()
-            self._barrier_ms = int(time.time() * 1000)
-            self._topic, self._running, self._paused = topic, True, False
-            self._reader_stop.clear()
-            try:
-                self._subscriber = CoreSubscriber(profile, topic)
-                self._reader = threading.Thread(target=self._read_loop, daemon=True, name="s10-loco-servo-reader")
-                self._reader.start()
-            except Exception as exc:
-                self._running = False
-                self._sink = None
-                self._topic = ""
-                return {"state": "error", "message": f"启动 control/velocity 订阅失败: {exc}"}
-        return {"state": "ready", "input": topic, "control_interface": self._descriptor_raw}
+                    with self._lock:
+                        stream = subscriber if topic else self._subscriber
+                        if (stream is None or not stream._process.is_alive()
+                                or (not topic and (not self._running or self._sink is None))):
+                            return {"state": "error", "message": "control/velocity 订阅已退出，请重新启动"}
+                        if topic:
+                            stage = "启动 control/velocity 订阅失败"
+                            self._subscriber, subscriber = subscriber, None
+                            self._reader_stop.clear()
+                            self._reader = threading.Thread(target=self._read_loop, daemon=True,
+                                                           name="s10-loco-servo-reader")
+                            self._reader.start()
+                            self._new_sink()
+                        if live:
+                            stage = "启动导航模式失败" if topic else "恢复导航模式失败"
+                            self._prepare_motion()
+                        self._barrier_ms = int(time.time() * 1000)
+                        self._running, self._paused = True, False
+                        if topic:
+                            self._topic = topic
+                            return {"state": "ready", "input": topic, "control_interface": self._descriptor_raw}
+                        return {"state": "running", "input": self._topic}
+                except Exception:
+                    if topic:
+                        self._stop()
+                    raise
+        except Exception as exc:
+            return {"state": "error", "message": f"{stage}: {exc}"}
+        finally:
+            if subscriber is not None:
+                subscriber.stop()
+            with self.chassis_lifecycle:
+                if self._activation is token:
+                    self._activation = None
 
     def _stop(self):
         with self._lock:
@@ -294,12 +339,18 @@ class S10LocoServoPlugin:
             self._reader_stop.set()
             self._sink = None; self._topic = ""
         if subscriber: subscriber.stop()
-        if reader and reader is not threading.current_thread(): reader.join(timeout=1)
+        if reader and reader.is_alive() and reader is not threading.current_thread(): reader.join(timeout=1)
         return {"state": "idle"}
 
     def _halt(self, paused, args=None):
-        with self._lock:
+        with self.chassis_lifecycle, self._lock:
             if not self._running: return {"state": "idle"}
+            if not paused:
+                if self._activation is not None:
+                    return {"state": "error", "message": "loco_servo 正在启动或恢复"}
+                owner = self._other_chassis_owner()
+                if owner:
+                    return {"state": "error", "message": owner}
             if not paused and not self._dry_run:
                 # Canvas can attach the input topic and hidden fields to resume.
                 # Revalidate the selected mode, honoring a legacy explicit confirmation.
@@ -313,21 +364,23 @@ class S10LocoServoPlugin:
                 self._paused = True
                 return {"state": "error", "message": "native stop unconfirmed; stream remains paused"}
             if not paused and not self._dry_run and self._paused:
-                try:
-                    self._prepare_motion()
-                except Exception as exc:
-                    return {"state": "error", "message": f"恢复导航模式失败: {exc}"}
-            self._paused = bool(paused)
-            self._barrier_ms = int(time.time() * 1000)
-        return {"state": "paused" if paused else "running", "input": self._topic}
+                token = self._activation = object()
+            else:
+                self._paused = bool(paused)
+                self._barrier_ms = int(time.time() * 1000)
+                return {"state": "paused" if paused else "running", "input": self._topic}
+        return self._activate(token, None, True)
 
     def pause_for_explicit_command(self, _reason=""):
-        with self._lock:
-            if not self._running or self._paused: return False
-            self._paused = True
-            self._hold()
-            self._barrier_ms = int(time.time() * 1000)
-        return True
+        with self.chassis_lifecycle, self._lock:
+            self._activation = None
+            if self._stop_pending or (self._running and not self._paused):
+                self._paused = True
+                self._barrier_ms = int(time.time() * 1000)
+                if not self._hold():
+                    return {"state": "error", "code": "STOP_UNCONFIRMED",
+                            "message": "native stop unconfirmed; servo retains control"}
+        return None
 
     def attach_navigation(self, plugin):
         self.navigation = plugin
@@ -353,6 +406,10 @@ class S10LocoServoPlugin:
                       "dry_run": self._dry_run}
 
     def _read_loop(self):
+        # The starter holds this lock until local and native setup both finish.
+        with self._lock:
+            if not self._running and not self._stop_pending:
+                return
         while not self._reader_stop.wait(0.05):
             if self._stop_pending:
                 self._tick()
@@ -433,13 +490,16 @@ class S10LocoServoPlugin:
 
     def _disarm(self):
         with self._lock:
+            if not self._paused or self._stop_pending:
+                self._hold()
             self._running, self._paused = False, True
-            self._hold()
             self._sink = None
             if not self._stop_pending:
                 self._reader_stop.set()
 
     def _hold(self, *_args):
+        if self._paused and not self._stop_pending and self._other_chassis_owner():
+            return True
         if not self._dry_run or self._stop_pending:
             try:
                 result = self.native.send(0x00100001, 0x00110002,

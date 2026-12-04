@@ -986,7 +986,10 @@ class S10MotionPlugin:
 
     def is_moving(self):
         with self._condition:
-            return self._active is not None
+            if self._active is not None:
+                return True
+        with self._transition_lock:
+            return self._active_transition is not None
 
     def _finish(self, active, status, result):
         if active and active.get("action_id"):
@@ -1178,12 +1181,22 @@ class S10MotionPlugin:
                         exc = RuntimeError(f"{exc}; zero command failed: {stop_exc}")
                     self._finish(command, "error", {"state": "error", "message": str(exc)})
     def dispatch(self, action, args):
+        # Keep servo resume/start outside the pause-to-ownership transition.
+        if self._servo is not None and action not in {"start", "info"}:
+            with self._servo.chassis_lifecycle:
+                return self._dispatch(action, args)
+        return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
         if action in {"damp", "gait", "mode"}:
             error = _confirmation_error(action, args)
             if error:
                 return error
         if self._servo is not None and action not in {"start", "info"}:
-            self._servo.pause_for_explicit_command(action)
+            error = self._servo.pause_for_explicit_command(action)
+            if error and action not in {"stop", "stop_move"}:
+                if action not in {"move", "manual_control", "axis"} or float(args.get("duration", 1)) != 0:
+                    return error
         if action == "start":
             error = _plaintext_start_error(self.native)
             if error:
@@ -1268,13 +1281,14 @@ class S10NavigationPlugin:
         self._servo = None
         self._goal_lock = threading.Lock()
         self._active_goal = None
+        self._localizing = 0
 
     def attach_servo(self, plugin):
         self._servo = plugin
 
     def is_moving(self):
         with self._goal_lock:
-            return self._active_goal is not None
+            return self._active_goal is not None or self._localizing > 0
 
     def get_tool(self):
         result = tool("navigation", "actuator", "山猫 S10 Pro 地图导航：使用设备当前已加载的地图和定位，不提供建图；目标导航和定位初始化需要显式 confirm=true。角度输入/输出均为度。", action_schema(self.ACTIONS, {
@@ -1406,6 +1420,13 @@ class S10NavigationPlugin:
             self._cancel_goal()
 
     def dispatch(self, action, args):
+        # Keep servo resume/start outside the pause-to-ownership transition.
+        if self._servo is not None and action in {"goal", "route"}:
+            with self._servo.chassis_lifecycle:
+                return self._dispatch(action, args)
+        return self._dispatch(action, args)
+
+    def _dispatch(self, action, args):
         if action in self.CONFIRM_ACTIONS:
             error = _confirmation_error(action, args)
             if error:
@@ -1434,9 +1455,21 @@ class S10NavigationPlugin:
             return response
         if action == "perception_status": return self.native.request(0x00100003, 0x00110001)
         if action == "localize":
-            if self._servo is not None:
-                self._servo.pause_for_explicit_command(action)
-            return self.native.request(0x00100003, 0x00200002, {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "Yaw": math.radians(float(args["yaw_degrees"]))})
+            items = {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0),
+                     "Yaw": math.radians(float(args["yaw_degrees"]))}
+            if self._servo is None:
+                return self.native.request(0x00100003, 0x00200002, items)
+            with self._servo.chassis_lifecycle:
+                error = self._servo.pause_for_explicit_command(action)
+                if error:
+                    return error
+                with self._goal_lock:
+                    self._localizing += 1
+            try:
+                return self.native.request(0x00100003, 0x00200002, items)
+            finally:
+                with self._goal_lock:
+                    self._localizing -= 1
         if action in {"goal", "route"}:
             points = [args] if action == "goal" else args.get("waypoints")
             if not isinstance(points, list) or not points or len(points) > 64:
@@ -1459,7 +1492,9 @@ class S10NavigationPlugin:
             timeout = float(self.native.config.get("navigation_task_timeout", 180))
             action_id = f"s10_navigation_{uuid4().hex}"
             if self._servo is not None:
-                self._servo.pause_for_explicit_command(action)
+                error = self._servo.pause_for_explicit_command(action)
+                if error:
+                    return error
             with self._goal_lock:
                 if self._active_goal is not None:
                     return {"ok": False, "code": "ACTION_IN_PROGRESS", "action_id": self._active_goal,

@@ -619,3 +619,271 @@ def test_reader_keeps_retrying_zero_after_revocation_until_native_ack(servo, mon
         assert not p._running and p._paused
     finally:
         monkeypatch.setattr(servo.native, 'send', send)
+
+
+@pytest.mark.parametrize('owner,action', [('loco', 'move'), ('navigation', 'goal'), ('navigation', 'localize')])
+def test_explicit_chassis_handoff_waits_for_servo_zero(servo, monkeypatch, owner, action):
+    from device import S10MotionPlugin, S10NavigationPlugin
+    p, native = servo.plugin, servo.native
+    motion = S10MotionPlugin(native)
+    navigation = S10NavigationPlugin(native)
+    p.motion = motion
+    p.attach_navigation(navigation)
+    target = motion if owner == 'loco' else navigation
+    target.attach_servo(p)
+    native.config = {}
+    native.request = lambda *args: pytest.fail('navigation command dispatched during pending stop')
+    monkeypatch.setattr(p, '_read_loop', lambda: None)
+    assert p.dispatch('start', {'input_topic': '/test', 'dry_run': False})['state'] == 'ready'
+    send = native.send
+    monkeypatch.setattr(native, 'send', lambda *args: {'ErrorCode': 1})
+    args = {'vx': .2, 'duration': 2} if owner == 'loco' else {'confirm': True, 'x': 1, 'y': 1, 'yaw_degrees': 0}
+    for _ in range(2):
+        result = target.dispatch(action, args)
+        assert result.get('code') == 'STOP_UNCONFIRMED'
+        assert p.dispatch('info', {})['stop_pending']
+        assert not target.is_moving()
+    monkeypatch.setattr(native, 'send', send)
+    p._tick()
+    assert not p.dispatch('info', {})['stop_pending']
+    if owner == 'loco':
+        assert target.dispatch(action, args)['state'] == 'streaming'
+        assert native.calls[-1][2]['X'] == .2
+        p._tick()
+        assert native.calls[-1][2]['X'] == .2
+
+
+def test_denied_resume_preserves_active_loco_command(servo, monkeypatch):
+    from device import S10MotionPlugin
+    p, native = servo.plugin, servo.native
+    motion = S10MotionPlugin(native)
+    p.motion = motion
+    motion.attach_servo(p)
+    monkeypatch.setattr(p, '_read_loop', lambda: None)
+    p.dispatch('start', {'input_topic': '/test', 'dry_run': False})
+    assert motion.dispatch('move', {'vx': .2, 'duration': 2})['state'] == 'streaming'
+    before = list(native.calls)
+    assert p.dispatch('resume', {})['state'] == 'error'
+    assert p.dispatch('info', {})['state'] == 'paused'
+    assert native.calls == before
+
+
+def test_subscription_failure_never_enters_native_mode(servo, monkeypatch):
+    def fail(*args):
+        raise OSError('subscriber unavailable')
+    monkeypatch.setattr(servo.module, 'CoreSubscriber', fail)
+    assert servo.plugin.dispatch('start', {'input_topic': '/test', 'dry_run': False})['state'] == 'error'
+    assert servo.plugin.dispatch('info', {})['state'] == 'idle'
+    assert servo.native.calls == []
+
+
+def _exit_before_subscription(*_args):
+    pass
+
+
+def test_core_subscriber_rejects_child_exit_before_ros_subscription(servo, monkeypatch):
+    import domain_bridge
+    monkeypatch.setattr(domain_bridge, '_run_subscriber', _exit_before_subscription)
+    with pytest.raises(RuntimeError, match='subscription'):
+        domain_bridge.CoreSubscriber('/tmp/profile.xml', '/test')
+
+
+def test_local_reader_start_failure_closes_subscriber_without_chassis_setup(servo, monkeypatch):
+    closed = []
+    monkeypatch.setattr(servo.module, 'CoreSubscriber',
+                        lambda *_args: SimpleNamespace(_process=SimpleNamespace(is_alive=lambda: True), stop=lambda: closed.append(True)))
+    def failed_reader(_self):
+        raise RuntimeError('reader thread unavailable')
+    monkeypatch.setattr(threading.Thread, 'start', failed_reader)
+    result = servo.plugin.dispatch('start', {'input_topic': '/test', 'dry_run': False})
+    assert result['state'] == 'error'
+    assert closed == [True]
+    assert servo.native.calls == []
+
+
+def test_resume_cannot_enter_while_explicit_move_is_claiming_chassis(servo, monkeypatch):
+    from device import S10MotionPlugin
+    p, native = servo.plugin, servo.native
+    motion = S10MotionPlugin(native)
+    motion.attach_servo(p)
+    p.motion = motion
+    monkeypatch.setattr(p, '_read_loop', lambda: None)
+    p.dispatch('start', {'input_topic': '/test', 'dry_run': False})
+    sending, release, resuming, resumed = [threading.Event() for _ in range(4)]
+    send = native.send
+    def during_move(*args):
+        if args[2].get('X') == .2:
+            sending.set()
+            assert release.wait(2)
+        return send(*args)
+    monkeypatch.setattr(native, 'send', during_move)
+    results = {}
+    def move():
+        results['move'] = motion.dispatch('move', {'vx': .2, 'duration': 2})
+    def resume():
+        resuming.set()
+        results['resume'] = p.dispatch('resume', {})
+        resumed.set()
+    mover, contender = threading.Thread(target=move), threading.Thread(target=resume)
+    mover.start()
+    try:
+        assert sending.wait(1)
+        contender.start()
+        assert resuming.wait(1)
+        assert not resumed.wait(.05)
+    finally:
+        release.set()
+        mover.join(2)
+        if contender.ident is not None:
+            contender.join(2)
+    assert results['move']['state'] == 'streaming' and results['resume']['state'] == 'error'
+    assert native.calls[-1][2]['X'] == .2
+
+
+def test_resume_during_loco_gait_transition_preserves_chassis_owner(servo, monkeypatch):
+    from device import S10MotionPlugin
+    p, native = servo.plugin, servo.native
+    motion = S10MotionPlugin(native)
+    motion.attach_servo(p)
+    p.motion = motion
+    native.snapshot = lambda: {}
+    monkeypatch.setattr(motion, '_wait_transition', lambda _transition: None)
+    monkeypatch.setattr(p, '_read_loop', lambda: None)
+    p.dispatch('start', {'input_topic': '/test', 'dry_run': False})
+    assert motion.dispatch('gait', {'gait': 'basic_flat', 'confirm': True})['state'] == 'accepted'
+    before = list(native.calls)
+    assert p.dispatch('resume', {})['state'] == 'error'
+    assert native.calls == before
+
+
+def test_core_subscriber_spawn_failure_preserves_cause(servo, monkeypatch):
+    from multiprocessing.process import BaseProcess
+    import domain_bridge
+    def fail(_self):
+        raise OSError('cannot spawn subscriber')
+    monkeypatch.setattr(BaseProcess, 'start', fail)
+    with pytest.raises(RuntimeError, match='cannot spawn subscriber'):
+        domain_bridge.CoreSubscriber('/tmp/profile.xml', '/test')
+
+
+@pytest.mark.parametrize('blocked_stage, stop_action', [
+    ('subscriber', 'stop_move'), ('localize', 'stop_move'), ('transport', 'stop_move'),
+    ('subscriber', 'pause'), ('subscriber', 'stop'),
+])
+def test_explicit_stop_preempts_slow_chassis_preparation(servo, monkeypatch, blocked_stage, stop_action):
+    from device import S10MotionPlugin, S10NavigationPlugin
+    p, native = servo.plugin, servo.native
+    motion, navigation = S10MotionPlugin(native), S10NavigationPlugin(native)
+    p.motion = motion
+    p.attach_navigation(navigation)
+    motion.attach_servo(p)
+    navigation.attach_servo(p)
+    entered, release, stopped = threading.Event(), threading.Event(), threading.Event()
+    def block(*args):
+        entered.set()
+        assert release.wait(2)
+        return {}
+    closed = []
+    if blocked_stage == 'localize':
+        native.request = block
+        motion.dispatch('move', {'vx': .2, 'duration': 2})
+        monkeypatch.setattr(motion, '_acp_callback', lambda *args: None)
+        operation = lambda: navigation.dispatch('localize', {'confirm': True, 'x': 1, 'y': 1, 'yaw_degrees': 0})
+    elif blocked_stage == 'subscriber':
+        def subscribe(*args):
+            block()
+            return SimpleNamespace(stop=lambda: closed.append(True))
+        monkeypatch.setattr(servo.module, 'CoreSubscriber', subscribe)
+        operation = lambda: p.dispatch('start', {'input_topic': '/test', 'dry_run': False})
+    else:
+        monkeypatch.setattr(p, '_read_loop', lambda: None)
+        p.dispatch('start', {'input_topic': '/test'})
+        p.dispatch('config', {'dry_run': False})
+        native.ensure_plaintext_transport = block
+        operation = lambda: p.dispatch('resume', {})
+    results = {}
+    def prepare():
+        results['operation'] = operation()
+    def stop():
+        target = motion if stop_action == 'stop_move' else p
+        results['stop'] = target.dispatch(stop_action, {})
+        stopped.set()
+    prepare_thread, stop_thread = threading.Thread(target=prepare), threading.Thread(target=stop)
+    prepare_thread.start()
+    try:
+        assert entered.wait(1)
+        stop_thread.start()
+        assert stopped.wait(.3)
+        if stop_action == 'stop_move':
+            assert results['stop']['state'] == 'stopped'
+            assert len(native.calls) >= 2
+            assert all(not any(call[2].values()) for call in native.calls[-2:])
+        else:
+            assert results['stop']['state'] == 'idle'
+        assert not motion.is_moving()
+    finally:
+        release.set()
+        prepare_thread.join(2)
+        if stop_thread.ident is not None:
+            stop_thread.join(2)
+    if blocked_stage != 'localize':
+        assert results['operation']['state'] == 'error'
+        assert all('Mode' not in call[2] and 'GaitParam' not in call[2] for call in native.calls)
+        assert p.dispatch('info', {})['state'] in ('paused', 'idle')
+    if blocked_stage == 'subscriber':
+        assert closed == [True]
+
+
+@pytest.mark.parametrize('action', ['start', 'resume'])
+def test_subscriber_loss_during_transport_setup_cannot_arm(servo, monkeypatch, action):
+    p, native = servo.plugin, servo.native
+    alive = [True]
+    subscriber = SimpleNamespace(_process=SimpleNamespace(is_alive=lambda: alive[0]), stop=lambda: None)
+    monkeypatch.setattr(servo.module, 'CoreSubscriber', lambda *args: subscriber)
+    monkeypatch.setattr(p, '_read_loop', lambda: None)
+    args = {'input_topic': '/test', 'dry_run': False}
+    if action == 'resume':
+        p.dispatch('start', {'input_topic': '/test'})
+        p.dispatch('config', {'dry_run': False})
+        args = {}
+    def lose_subscriber():
+        alive[0] = False
+        if action == 'resume':
+            p._disarm()
+    native.ensure_plaintext_transport = lose_subscriber
+    assert p.dispatch(action, args)['state'] == 'error'
+    assert not p._running
+    assert all('Mode' not in call[2] and 'GaitParam' not in call[2] for call in native.calls)
+
+
+def test_zero_duration_move_can_still_send_stop_while_servo_stop_is_pending(servo, monkeypatch):
+    from device import S10MotionPlugin
+    p, native = servo.plugin, servo.native
+    motion = S10MotionPlugin(native)
+    motion.attach_servo(p)
+    p.motion = motion
+    monkeypatch.setattr(p, '_read_loop', lambda: None)
+    p.dispatch('start', {'input_topic': '/test', 'dry_run': False})
+    sent = []
+    def reject_first_stop(*args):
+        sent.append(args)
+        return {'ErrorCode': int(len(sent) == 1)}
+    native.send = reject_first_stop
+    result = motion.dispatch('move', {'duration': 0})
+    assert result['state'] == 'stopped'
+    assert [call[1] for call in sent] == [0x00110002, 0x00100002, 0x00110002]
+    assert all(not any(call[2].values()) for call in sent)
+
+
+def test_reader_starting_after_disarm_retries_outstanding_zero(servo, monkeypatch):
+    p, native = servo.plugin, servo.native
+    with p._lock:
+        assert p.dispatch('start', {'input_topic': '/test', 'dry_run': False})['state'] == 'ready'
+        send = native.send
+        monkeypatch.setattr(native, 'send', lambda *_args: {'ErrorCode': 1})
+        p._disarm()
+        assert not p._running and p._stop_pending
+        monkeypatch.setattr(native, 'send', send)
+    p._reader.join(1)
+    assert not p._stop_pending
+    assert native.calls[-1][2]['X'] == 0

@@ -694,14 +694,15 @@ def test_relay_errors_are_visible_and_recover_on_valid_input(rig, monkeypatch):
     assert not relay.is_alive()
 
 
-def test_calibration_frame_error_never_triggers_transport_fallback(rig, monkeypatch):
+def test_continuing_calibration_frame_errors_do_not_trigger_transport_fallback(rig, monkeypatch):
     configure(rig)
     clock = [100.]
     monkeypatch.setattr(module().time, 'monotonic', lambda: clock[0])
     rig.plugin.dispatch('start', {})
-    rig.subscriptions[0].callback(cloud(frame='map'))
-    clock[0] = 104.
-    rig.timers[0].callback()
+    for instant in (100., 102., 104.):
+        clock[0] = instant
+        rig.subscriptions[0].callback(cloud(frame='map'))
+        rig.timers[0].callback()
     assert rig.plugin.dispatch('info', {})['error_code'] == 'CLOUD_FRAME_MISMATCH'
     assert not rig.relays
 
@@ -1261,3 +1262,37 @@ def test_stopped_depth_card_cannot_publish_late_filled_result(rig):
     rig.plugin.dispatch("stop", {})
     rig.plugin._receive_result(job, filled, stats)
     assert rig.publications == []
+
+
+@pytest.mark.parametrize('processing_error', ['rgb', 'worker'])
+def test_dds_timeout_recovers_independently_of_processing_errors(rig, monkeypatch, processing_error):
+    configure(rig)
+    clock = [100.]
+    monkeypatch.setattr(module().time, 'monotonic', lambda: clock[0])
+    frame = rig.nodes.front_camera_frame
+    assert rig.plugin.dispatch('start', {})['state'] == 'running'
+    if processing_error == 'rgb':
+        rig.nodes.front_camera_frame = lambda: None
+    rig.subscriptions[0].callback(cloud())
+    if processing_error == 'worker':
+        worker = rig.plugin._worker
+        worker.on_error(worker.jobs[0], 'insufficient LiDAR references')
+    rig.nodes.front_camera_frame = frame
+    clock[0] += 4
+    rig.timers[0].callback()
+    assert len(rig.relays) == 1
+    rig.relays[0].on_message(cloud(sec=11))
+    rig.plugin._worker.complete()
+    assert rig.plugin.dispatch('info', {})['stats']['published'] == 1
+
+
+def test_invalid_dds_packet_does_not_mask_subsequent_publisher_loss(rig, monkeypatch):
+    configure(rig)
+    clock = [100.]
+    monkeypatch.setattr(module().time, 'monotonic', lambda: clock[0])
+    rig.plugin.dispatch('start', {})
+    rig.subscriptions[0].callback(cloud(frame='map'))
+    clock[0] += 4
+    rig.timers[0].callback()
+    assert len(rig.relays) == 1
+    assert rig.plugin.dispatch('info', {})['error_code'] == 'CLOUD_PUBLISHER_UNAVAILABLE'

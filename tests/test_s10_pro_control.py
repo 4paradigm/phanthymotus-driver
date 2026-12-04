@@ -181,6 +181,7 @@ def test_actuator_start_surfaces_tls_reboot_requirement_to_frontend(monkeypatch)
     assert motion.dispatch("start", {}) == expected
     assert light.dispatch("start", {}) == expected
     monkeypatch.setenv("S10_MOTION_ENABLED", "1")
+    monkeypatch.setattr("loco_servo.CoreSubscriber", lambda *_args: SimpleNamespace(stop=lambda: None))
     result = servo.dispatch("start", {"input_topic": "/control/velocity", "dry_run": False, "confirm": True})
     assert result["state"] == "error" and expected["message"] in result["message"]
     assert navigation.dispatch("start", {}) == expected
@@ -828,7 +829,10 @@ def test_domain_control_subscriber_treats_external_shutdown_as_clean_exit(monkey
                          ("std_msgs", std_msgs), ("std_msgs.msg", std_msgs_msg)):
         monkeypatch.setitem(sys.modules, name, module)
 
-    domain_bridge._run_subscriber(queue.Queue(), "/tmp/profile.xml", "/control/velocity", 42)
+    ready = []
+    pipe = SimpleNamespace(send_bytes=ready.append, close=lambda: None)
+    domain_bridge._run_subscriber(queue.Queue(), "/tmp/profile.xml", "/control/velocity", 42, pipe)
+    assert ready == [b"ready"]
 
     assert shutdown == {"called": True, "destroyed": True}
 
@@ -1212,7 +1216,7 @@ def test_navigation_pauses_an_active_servo_before_starting_goal(monkeypatch):
     device = _load_device(monkeypatch)
     plugin = device.S10NavigationPlugin(FakeNative({"navigation_task_timeout": 1}))
     paused = []
-    plugin.attach_servo(SimpleNamespace(pause_for_explicit_command=paused.append))
+    plugin.attach_servo(SimpleNamespace(chassis_lifecycle=threading.RLock(), pause_for_explicit_command=paused.append))
     plugin._acp_callback = lambda *_args: None
 
     result = plugin.dispatch("goal", {"x": 1, "y": 2, "yaw_degrees": 0, "confirm": True})
@@ -1797,7 +1801,7 @@ def test_loco_servo_refuses_to_start_while_navigation_owns_base(monkeypatch):
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
-def test_loco_servo_start_enters_navigation_before_subscribing(monkeypatch, dry_run):
+def test_loco_servo_start_subscribes_before_entering_navigation(monkeypatch, dry_run):
     monkeypatch.syspath_prepend(str(DRIVER))
     monkeypatch.setenv("S10_MOTION_ENABLED", "1")
     from loco_servo import S10LocoServoPlugin
@@ -1809,8 +1813,8 @@ def test_loco_servo_start_enters_navigation_before_subscribing(monkeypatch, dry_
     ]
 
     def subscribe(*_args):
-        assert native.calls == expected
-        return SimpleNamespace(stop=lambda: None)
+        assert native.calls == []
+        return SimpleNamespace(_process=SimpleNamespace(is_alive=lambda: True), stop=lambda: None)
 
     monkeypatch.setattr("loco_servo.CoreSubscriber", subscribe)
     plugin = S10LocoServoPlugin(native, ros2=object())
@@ -1843,14 +1847,15 @@ def test_loco_servo_navigation_setup_failure_does_not_arm(monkeypatch, failed_co
 
     native = Native({})
     plugin = S10LocoServoPlugin(native, ros2=object())
+    closed = []
     monkeypatch.setattr("loco_servo.CoreSubscriber",
-                        lambda *_args: pytest.fail("must not subscribe after setup failure"))
+                        lambda *_args: SimpleNamespace(_process=SimpleNamespace(is_alive=lambda: True), stop=lambda: closed.append(True)))
     result = plugin.dispatch("start", {"input_topic": "/policy/velocity", "dry_run": False, "confirm": True})
     assert result["state"] == "error"
     assert "导航" in result["message"]
     assert plugin.dispatch("info", {})["state"] == "idle"
     assert plugin._sink is None
-    assert plugin._subscriber is None
+    assert plugin._subscriber is None and closed == [True]
     assert len(native.calls) == (1 if failed_command == 0x00500002 else 2)
 
 
