@@ -5351,7 +5351,12 @@ class SpatialMapPlugin:
         raw = base64.b64decode(encoded, validate=True)
         with Image.open(BytesIO(raw), formats=["PNG"]) as image:
             _require(image.size == (width, height), "PNG 尺寸与地图元数据不一致")
-            return np.asarray(image.convert("L"))
+            grid = np.asarray(image.convert("L"))
+            if "A" in image.getbands() or "transparency" in image.info:
+                alpha = np.asarray(image.convert("RGBA").getchannel("A"))
+                # Transparent pixels are outside the map, even when their RGB is nonzero.
+                grid = np.where(alpha == 0, 0, grid)
+            return grid
 
     @staticmethod
     def _sdk_grid_transform(info, origin_u, origin_v):

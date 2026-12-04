@@ -3666,6 +3666,25 @@ class SpatialMapTests(unittest.TestCase):
         image.save(png, format="PNG")
         return base64.b64encode(png.getvalue()).decode()
 
+    def test_transparent_sdk_png_preserves_nonrectangular_map_shape(self):
+        import numpy as np
+        from PIL import Image
+
+        pixels = [(127, 127, 127, 255), (127, 127, 127, 0), (255, 255, 255, 0),
+                  (127, 127, 127, 255), (255, 255, 255, 255), (127, 127, 127, 0)]
+        image = Image.new("RGBA", (3, 2))
+        image.putdata(pixels)
+        png = BytesIO()
+        image.save(png, format="PNG")
+        encoded = base64.b64encode(png.getvalue()).decode()
+        info = {"width": 3, "height": 2, "resolution": 1}
+        saved = {**info, "map_data": encoded}
+        live = self.plugin._decode_live_map({"map_info": info, "map_data": encoded})
+        for data in (saved, live):
+            floor, walls, _ = self.plugin._grid_layers(data, np)
+            np.testing.assert_array_equal(floor[:, :2], [[0.5, -0.5], [0.5, -1.5]])
+            np.testing.assert_array_equal(walls[:, :2], [[1.5, -1.5]])
+
     def test_thin_wall_survives_point_budget(self):
         import numpy as np
         grid = np.full((3, 50), 127, np.uint8)
