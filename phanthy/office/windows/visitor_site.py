@@ -31,6 +31,8 @@ from urllib.request import urlopen
 QUERY_PATH = "/smart-admin-api/visitInfo/page/query"
 NOT_ADMITTED, ADMITTED, LEFT = "未入场", "已入场", "已离场"
 STATUSES = (NOT_ADMITTED, ADMITTED, LEFT)
+_QUERY_PAGE_SIZE = 100
+_QUERY_MAX_PAGES = 50
 
 
 class _Timings:
@@ -149,6 +151,31 @@ def extract_visits(payload: Any) -> list[Visit]:
 
     walk(payload, {})
     return list(found.values())
+
+
+def _int_field(node: dict, keys: tuple[str, ...]) -> int | None:
+    for key in keys:
+        value = node.get(key)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value.strip())
+    return None
+
+
+def _page_info(payload: Any) -> tuple[int | None, int | None, int | None, int | None]:
+    """Return (pages, total, row_count, page_size) from a query response."""
+    if not isinstance(payload, dict):
+        return None, None, len(payload) if isinstance(payload, list) else None, None
+    container = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    pages = _int_field(container, ("pages", "totalPages", "totalPage"))
+    total = _int_field(container, ("total", "totalCount", "count"))
+    page_size = _int_field(container, ("pageSize", "size", "limit"))
+    rows = next((container[k] for k in ("list", "records", "rows", "items")
+                 if isinstance(container.get(k), list)), None)
+    return pages, total, (len(rows) if rows is not None else None), page_size
 
 
 def auth_headers(headers: dict[str, str]) -> dict[str, str]:
@@ -444,31 +471,61 @@ class VisitorSite:
             page.wait_for_timeout(100)
         self._check_login(page)
 
-    def _query(self, day: str, headless: bool = True) -> tuple[Any, list[Visit]]:
-        page = self._browser(headless)
-        headers = self._load_list(page)
+    def _fetch_page(self, page, headers: dict[str, str], day: str, page_num: int) -> Any:
         body = {"bookingPerson": "", "contacts": "", "orders": [{"asc": False, "column": "visit_start_date"}],
-                "pageNum": 1, "pageSize": 100, "reasonId": None, "status": None,
+                "pageNum": page_num, "pageSize": _QUERY_PAGE_SIZE, "reasonId": None, "status": None,
                 "visitTimeBegin": f"{day} 00:00:00", "visitTimeEnd": f"{day} 23:59:59"}
-        with timings.phase("query"):
-            result = page.evaluate("""async ([url, body, headers]) => {
-                const r = await fetch(url, {method: 'POST', credentials: 'include',
-                  headers: {'Accept': 'application/json', 'Content-Type': 'application/json', ...headers},
-                  body: JSON.stringify(body)});
-                return {status: r.status, url: r.url, text: await r.text()};
-            }""", [self.query_url, body, headers])
+        result = page.evaluate("""async ([url, body, headers]) => {
+            const r = await fetch(url, {method: 'POST', credentials: 'include',
+              headers: {'Accept': 'application/json', 'Content-Type': 'application/json', ...headers},
+              body: JSON.stringify(body)});
+            return {status: r.status, url: r.url, text: await r.text()};
+        }""", [self.query_url, body, headers])
         if result["status"] in (401, 403) or "login" in result["url"].lower():
             raise SiteError("login_required", "访客系统登录已失效，请在前台电脑的 Edge 里重新登录")
         if result["status"] >= 400:
             raise SiteError("query_http_error", f"访客查询返回 HTTP {result['status']}")
         try:
-            payload = json.loads(result["text"].lstrip("﻿"))
+            payload = json.loads(result["text"].lstrip("\ufeff"))
         except ValueError as exc:
             raise SiteError("query_not_json", "访客查询没有返回有效数据") from exc
         if isinstance(payload, dict) and (str(payload.get("code")).lower() in ("401", "403", "unauthorized")
                                           or "登录" in str(payload.get("msg") or payload.get("message") or "")):
             raise SiteError("login_required", "访客系统登录已失效，请在前台电脑的 Edge 里重新登录")
-        return page, extract_visits(payload)
+        return payload
+
+    def _query(self, day: str, headless: bool = True) -> tuple[Any, list[Visit]]:
+        page = self._browser(headless)
+        headers = self._load_list(page)
+        combined: dict[tuple[str, str, str], Visit] = {}
+        seen_rows = 0
+        with timings.phase("query"):
+            for page_num in range(1, _QUERY_MAX_PAGES + 1):
+                payload = self._fetch_page(page, headers, day, page_num)
+                page_visits = extract_visits(payload)
+                before = len(combined)
+                for visit in page_visits:
+                    combined[(visit.visit_id, visit.name, visit.phone_tail)] = visit
+                pages, total, row_count, page_size = _page_info(payload)
+                if row_count is not None:
+                    seen_rows += row_count
+                if row_count == 0:
+                    break
+                if pages is not None:
+                    if page_num >= pages:
+                        break
+                elif total is not None:
+                    if row_count is not None:
+                        if seen_rows >= total:
+                            break
+                    elif len(combined) >= total or not page_visits:
+                        break
+                else:
+                    effective_size = page_size if page_size and page_size > 0 else _QUERY_PAGE_SIZE
+                    count = row_count if row_count is not None else len(page_visits)
+                    if count < effective_size or (page_num > 1 and len(combined) == before):
+                        break
+        return page, list(combined.values())
 
     def visits(self, day: str) -> list[Visit]:
         return self._query(day)[1]

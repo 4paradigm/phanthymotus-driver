@@ -308,6 +308,106 @@ def test_worker_list_filters_by_status():
     assert bad.value.code == "bad_args"
 
 
+def _paginated_site(tmp_path, pages_by_num):
+    import json as _json
+
+    requested = []
+
+    class _QueryPage:
+        def evaluate(self, _script, args):
+            _url, body, _headers = args
+            requested.append(body["pageNum"])
+            payload = pages_by_num[body["pageNum"]]
+            return {"status": 200, "url": _url, "text": _json.dumps(payload, ensure_ascii=False)}
+
+    site = visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)
+    site._browser = lambda headless=True: _QueryPage()
+    site._load_list = lambda page: {"authorization": "Bearer test"}
+    return site, requested
+
+
+def _booking(code, guest_id, name, visit_time, status_code):
+    return {
+        "code": code,
+        "bookingPerson": "HR",
+        "visitStartDate": visit_time,
+        "visitorStatus": status_code,
+        "visitGuestVOList": [{"id": guest_id, "visitorName": name, "visitorPhone": "13800001234"}],
+    }
+
+
+def test_worker_list_paginates_and_finds_status_beyond_page_one(tmp_path):
+    pages = {
+        1: {"data": {"pages": 3, "total": 4, "list": [
+            _booking("B1", "g1", "一页甲", "2026-12-04 09:00", "0"),
+            _booking("B2", "g2", "一页乙", "2026-12-04 09:30", "0"),
+        ]}},
+        2: {"data": {"pages": 3, "total": 4, "list": [
+            # Duplicate from page 1 is deduplicated; admitted guest appears only past page 1.
+            _booking("B2", "g2", "一页乙", "2026-12-04 09:30", "0"),
+            _booking("B3", "g3", "二页丙", "2026-12-04 10:00", "1"),
+        ]}},
+        3: {"data": {"pages": 3, "total": 4, "list": [
+            _booking("B4", "g4", "三页丁", "2026-12-04 10:30", "2"),
+        ]}},
+    }
+    site, requested = _paginated_site(tmp_path, pages)
+    w = worker.Worker()
+    w._site = site
+
+    admitted = w.run({"action": "list", "page_url": CONFIG["page_url"], "status": "已入场"})
+    assert [v["name"] for v in admitted["visits"]] == ["二页丙"]
+    assert requested == [1, 2, 3]
+
+    requested.clear()
+    left = w.run({"action": "list", "page_url": CONFIG["page_url"], "status": "已离场"})
+    assert [v["name"] for v in left["visits"]] == ["三页丁"]
+    assert requested == [1, 2, 3]
+
+    requested.clear()
+    everyone = w.run({"action": "list", "page_url": CONFIG["page_url"], "status": "all"})
+    assert [v["name"] for v in everyone["visits"]] == ["一页甲", "一页乙", "二页丙", "三页丁"]
+    assert requested == [1, 2, 3]
+
+
+def test_visitor_site_paginates_with_total_only_and_with_page_size_fallback(tmp_path):
+    # Server caps page size below 100 and reports total without pages.
+    total_only_pages = {
+        1: {"data": {"total": 3, "list": [
+            _booking("B1", "g1", "甲", "2026-12-04 09:00", "0"),
+            _booking("B2", "g2", "乙", "2026-12-04 09:30", "0"),
+        ]}},
+        2: {"data": {"total": 3, "list": [
+            _booking("B3", "g3", "丙", "2026-12-04 10:00", "1"),
+        ]}},
+    }
+    site, requested = _paginated_site(tmp_path, total_only_pages)
+    assert [v.name for v in site.visits("2026-12-04")] == ["甲", "乙", "丙"]
+    assert requested == [1, 2]
+
+    # Neither pages nor total: follow pageSize and stop on partial page.
+    fallback_pages = {
+        1: {"data": {"pageSize": 2, "list": [
+            _booking("B1", "g1", "甲", "2026-12-04 09:00", "0"),
+            _booking("B2", "g2", "乙", "2026-12-04 09:30", "0"),
+        ]}},
+        2: {"data": {"pageSize": 2, "list": [
+            _booking("B3", "g3", "丙", "2026-12-04 10:00", "1"),
+        ]}},
+    }
+    site2, requested2 = _paginated_site(tmp_path, fallback_pages)
+    assert [v.name for v in site2.visits("2026-12-04")] == ["甲", "乙", "丙"]
+    assert requested2 == [1, 2]
+
+    # Server ignores pageNum and repeats page 1 with no pages/total: stops on page 2.
+    repeating_page = {"data": {"pageSize": 1, "list": [
+        _booking("B1", "g1", "甲", "2026-12-04 09:00", "0"),
+    ]}}
+    site3, requested3 = _paginated_site(tmp_path, {1: repeating_page, 2: repeating_page, 3: repeating_page})
+    assert [v.name for v in site3.visits("2026-12-04")] == ["甲"]
+    assert requested3 == [1, 2]
+
+
 def test_a_missing_or_old_front_desk_is_installed_then_the_job_runs(plugin, monkeypatch):
     installs = []
     monkeypatch.setattr(frontdesk.FrontDesk, "install",
