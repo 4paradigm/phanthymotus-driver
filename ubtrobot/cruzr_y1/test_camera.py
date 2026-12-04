@@ -6,14 +6,23 @@ from canvas_lifecycle import CanvasCard
 
 
 class CameraTests(unittest.TestCase):
-    def test_tof_resolves_canvas_rgb_default_to_actual_depth(self):
-        card=CameraCard({},'test',Mock(),None)
+    def test_side_cards_select_tof_depth_without_stereo_viewpoint(self):
         for side in ('left','right'):
-            out=card.dispatch('config',{'instance_id':side,'device_path':'camera-chassis-'+side+'-tof','channel':'rgb'})
-            self.assertEqual('idle',out['state'])
-            self.assertEqual('depth',out['channel'])
-            self.assertEqual([{'topic':'/test/camera/'+side+'/depth','format':'image/depth-zlib'}],out['topic_out'])
-            self.assertNotIn(side,card.config_errors)
+            worker,ros=Mock(),Mock()
+            card=StereoCameraCard({},'test',worker,ros,side)
+            device='camera-chassis-'+side+'-tof'
+            self.assertEqual('error',CameraCard({},'test',worker,ros).dispatch('config',
+                {'instance_id':'tof','device_path':device})['state'])
+            node=Mock();node._state.return_value={'state':'loading'};node._thread=None
+            with patch('camera.DepthCameraPlugin',return_value=node) as constructor, patch('camera.CameraPlugin',return_value=node):
+                out=card.dispatch('start',{'instance_id':'tof','device_path':device})
+                self.assertEqual('running',out['state'])
+                self.assertEqual('depth',out['channel'])
+                self.assertIsNone(constructor.call_args.args[0]['viewpoint'])
+                self.assertEqual([{'topic':'/test/camera_'+side+'/tof/depth','format':'image/depth-zlib'}],out['topic_out'])
+                out=card.dispatch('config',{'instance_id':'tof','device_path':'camera-chassis-front-stereo'})
+                self.assertEqual('rgb',out['channel'])
+            self.assertNotIn('camera-chassis-'+('right' if side=='left' else 'left')+'-tof',card.DEVICES)
 
     def test_native_capture_preserves_original_pixels_without_base64(self):
         from native_backend import NativeBackend
@@ -187,7 +196,7 @@ assert 'numpy' not in sys.modules
                 schema=card.get_tool()
                 self.assertEqual('camera_'+side,schema['name'])
                 self.assertNotIn('channel',schema['configSchema']['properties'])
-                self.assertEqual(['camera-chassis-front-stereo','camera-chassis-rear-stereo'],
+                self.assertEqual(['camera-chassis-front-stereo','camera-chassis-rear-stereo','camera-chassis-'+side+'-tof'],
                                  schema['inputSchema']['properties']['device_path']['enum'])
                 out=card.dispatch('start',{'instance_id':'front','device_path':'camera-chassis-front-stereo'})
                 self.assertEqual('running',out['state'])

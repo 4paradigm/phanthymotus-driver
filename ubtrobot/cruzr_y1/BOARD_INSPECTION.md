@@ -278,3 +278,9 @@ Jetson 10.100.129.96实测：6路头/腕RGB-D+2路ToF稳定，增加前后左右
 ToF只支持depth。为兼容画布全局rgb默认值，单通道ToF归一化为depth，返回真实channel/topic_out，绝不伪造RGB；3路RGB-D+2路ToF实际是3彩色+5深度，不是5彩色+5深度。前后双目仍仅camera_left/right彩色，无depth，非法双目配置继续拒绝。
 
 157项离线测试通过，含二进制逐字节回环、截断/超限拒绝、原图尺寸/像素保留、ToF默认值归一化；DDS检查、compileall和diff检查通过。仅改Y1驱动，无新增依赖或镜像层；Jetson容器源码热更新，备份~/cruzr-y1-backups/20261204-multicamera/，未构建新镜像。
+
+## 2026-12-04 按用户要求将ToF移至左右相机卡
+
+通用camera仅头部/双腕RGB-D；camera_left增加左ToF、camera_right增加右ToF。左右卡不暴露channel，按设备固定输出前后双目rgb或ToF depth；切换设备不继承旧通道。ToF不传VIEWPOINT_LEFT/RIGHT，避免将双目过滤条件套到单通道设备；info声明真实深度topic。旧camera ToF节点需要删除并在左右卡重建，未修改框架或画布。
+
+Jetson现场两侧ToF经对应新卡start均running，输出image/depth-zlib，约6秒各24帧、16UC1，无错误，随后均stop idle。157项离线测试、DDS检查及diff检查通过，无新增依赖/画质变化。已热更新容器，未构建镜像。

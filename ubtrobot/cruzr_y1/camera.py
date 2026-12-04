@@ -8,8 +8,6 @@ DEVICES = {
     'camera-head-rgbd': ('头部 RGB-D', ('rgb','depth'), None),
     'camera-left-arm-rgbd': ('左腕 RGB-D', ('rgb','depth'), None),
     'camera-right-arm-rgbd': ('右腕 RGB-D', ('rgb','depth'), None),
-    'camera-chassis-left-tof': ('底盘左 ToF', ('depth',), None),
-    'camera-chassis-right-tof': ('底盘右 ToF', ('depth',), None),
 }
 FORMATS = {'rgb':'image/jpeg', 'depth':'image/depth-zlib'}
 
@@ -64,10 +62,10 @@ STEREO_DEVICES = {
 
 class CameraCard:
     NAME = 'camera'
-    DESCRIPTION = 'Y1 多实例 RGB-D/ToF：选择设备及支持的 RGB/深度通道，各实例独立启停。'
+    DESCRIPTION = 'Y1 多实例头部/双腕 RGB-D：选择设备及 RGB/深度通道，各实例独立启停。'
     DEVICES = DEVICES
     VIEWPOINT = None
-    FIXED_CHANNEL = None
+    AUTO_CHANNEL = False
 
     def __init__(self, config, namespace, worker, ros2):
         self.config, self.namespace, self.ros2 = config, namespace, ros2
@@ -86,8 +84,8 @@ class CameraCard:
         out.update(multiInstance=True, configSchema={'type':'object','properties':{
             'device_path':{'type':'string','description':'选择列出的 Y1 原厂相机设备。','scope':'instance','default':'camera-head-rgbd',
                            'oneOf':[{'const':key,'title':value[0]} for key,value in self.DEVICES.items()]},
-            'channel':{'type':'string','description':'RGB-D 选择 rgb 彩色或 depth 深度；左右 ToF 仅有深度，自动使用 depth。','scope':'instance','enum':['rgb','depth'],'default':'rgb'}}})
-        if self.FIXED_CHANNEL:
+            'channel':{'type':'string','description':'rgb 彩色或 depth 深度。','scope':'instance','enum':['rgb','depth'],'default':'rgb'}}})
+        if self.AUTO_CHANNEL:
             for schema_name in ('inputSchema','configSchema'):
                 out[schema_name]['properties'].pop('channel',None)
             out['inputSchema']['x-action-params']['config']['params']=['instance_id','device_path']
@@ -108,7 +106,7 @@ class CameraCard:
         if ident in self.config_errors:
             state={**state,'acquisition_state':state['state'],'state':'error','error':self.config_errors[ident]}
         topic = f"/{self.namespace}/{self.NAME}/{ident.replace('-','_')}/{cfg['channel']}" if ident else ''
-        return {**state, **cfg, 'configured':True, 'viewpoint':self.VIEWPOINT,
+        return {**state, **cfg, 'configured':True, 'viewpoint':self.DEVICES[cfg['device_path']][2],
                 'config_error':self.config_errors.get(ident), 'topic_out':[{'topic':topic,'format':FORMATS[cfg['channel']]}],
                 'active_instances':list(self.nodes),
                 'available_devices':[{'path':k,'name':v[0],'channels':list(v[1])} for k,v in self.DEVICES.items()]}
@@ -156,14 +154,11 @@ class CameraCard:
                 device = args.get('device_path', previous.get('device_path', next(iter(self.DEVICES))))
                 if device not in self.DEVICES: raise ValueError('unknown_camera_device')
                 channel = args.get('channel', previous.get('channel'))
-                # Canvas retains the global RGB default when selecting a ToF.
-                # A single-channel device always publishes its actual depth,
-                # never a fabricated RGB image or the previously selected camera.
-                if channel in (None,'rgb','depth') and len(self.DEVICES[device][1]) == 1 and not self.FIXED_CHANNEL:
-                    channel = self.DEVICES[device][1][0]
-                if self.FIXED_CHANNEL:
-                    if channel not in (None,self.FIXED_CHANNEL):raise ValueError('stereo_card_only_provides_rgb')
-                    channel=self.FIXED_CHANNEL
+                if self.AUTO_CHANNEL:
+                    expected = self.DEVICES[device][1][0]
+                    if args.get('channel') not in (None,expected):
+                        raise ValueError('stereo_card_only_provides_rgb' if expected == 'rgb' else 'tof_only_provides_depth')
+                    channel = expected
                 if channel not in self.DEVICES[device][1]:
                     if channel is not None:
                         raise ValueError('channel_not_supported_by_camera:'+device+'; supported='+','.join(self.DEVICES[device][1]))
@@ -178,7 +173,7 @@ class CameraCard:
                         handle = self.shared.handle(ident,cfg)
                         cls = CameraPlugin if channel == 'rgb' else DepthCameraPlugin
                         node = cls({'name':self.NAME+'_'+ident.replace('-','_'), 'camera_id':device,
-                                    'viewpoint':self.VIEWPOINT or self.DEVICES[device][2], 'hz':self.config.get('hz',10)},
+                                    'viewpoint':self.DEVICES[device][2], 'hz':self.config.get('hz',10)},
                                    self.namespace,handle,self.ros2)
                         node._topic = f"/{self.namespace}/{self.NAME}/{ident.replace('-','_')}/{channel}"
                         self.nodes[ident] = node,handle
@@ -201,11 +196,12 @@ class CameraCard:
 
 class StereoCameraCard(CameraCard):
     DEVICES = STEREO_DEVICES
-    FIXED_CHANNEL = 'rgb'
+    AUTO_CHANNEL = True
 
     def __init__(self, config, namespace, worker, ros2, side):
         if side not in ('left','right'):raise ValueError('stereo_side_must_be_left_or_right')
         self.NAME='camera_'+side
-        self.VIEWPOINT=side
-        self.DESCRIPTION=f'Y1前/后双目的{side}彩色图像；选择前双目或后双目，无深度流。'
+        self.DEVICES={key:(label,channels,side) for key,(label,channels,_) in STEREO_DEVICES.items()}
+        self.DEVICES['camera-chassis-'+side+'-tof']=('底盘'+('左' if side=='left' else '右')+' ToF 深度',('depth',),None)
+        self.DESCRIPTION=f'Y1 {side}侧相机：前/后双目输出该目彩色，底盘ToF输出深度；按设备自动选择通道。'
         super().__init__(config,namespace,worker,ros2)
