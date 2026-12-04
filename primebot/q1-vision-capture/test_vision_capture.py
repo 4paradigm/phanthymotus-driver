@@ -22,31 +22,74 @@ class VisionCaptureTests(unittest.TestCase):
         self.card.start()
         self.addCleanup(self.card.stop)
 
-    def test_capture_image_publishes_jpeg_and_metadata(self):
+    def test_capture_image_returns_path_before_publishing_jpeg(self):
         jpeg = b"jpeg fixture"
+        release = Event()
+        done = Event()
+        completions = []
 
         def capture(url, path):
             self.assertEqual(url, self.card.rtsp_url)
             self.assertNotEqual(path.parent, self.card.output_dir)
+            if not release.wait(2):
+                raise RuntimeError("test did not release capture")
             path.write_bytes(jpeg)
+
+        def send(request, **_kwargs):
+            completions.append(json.loads(request.data))
+            done.set()
+            return MagicMock()
 
         with patch.object(vision, "capture_image", side_effect=capture), patch.object(
             vision, "media_timestamp", return_value="20261203_160000_000001"
-        ):
-            result = self.card.dispatch("capture_image", {"image_name": "arrival"})
+        ), patch.object(vision, "urlopen", side_effect=send):
+            job = self.card.dispatch("capture_image", {"image_name": "arrival"})
+            try:
+                self.assertEqual(job["state"], "capturing")
+                self.assertFalse(job["file_ready"])
+                path = Path(job["path"])
+                self.assertFalse(path.exists())
+                self.assertIn("error", self.card.dispatch("capture_image", {}))
+            finally:
+                release.set()
+            self.assertTrue(done.wait(2))
 
         filename = "arrival_20261203_160000_000001.jpg"
-        path = self.card.output_dir / filename
-        self.assertEqual(result, {
+        self.assertEqual(path, self.card.output_dir / filename)
+        self.assertEqual(len(completions), 1)
+        payload = completions[0]
+        self.assertEqual(payload["action_id"], job["action_id"])
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["result"], {
             "state": "captured",
             "filename": filename,
             "path": str(path),
             "channel_reply_path": str(self.card.channel_dir / filename),
             "mime": "image/jpeg",
             "size": len(jpeg),
+            "file_ready": True,
         })
         self.assertEqual(path.read_bytes(), jpeg)
         self.assertEqual(list(self.card.output_dir.iterdir()), [path])
+
+    def test_capture_image_failure_has_no_final_file(self):
+        done = Event()
+        completions = []
+
+        def send(request, **_kwargs):
+            completions.append(json.loads(request.data))
+            done.set()
+            return MagicMock()
+
+        with patch.object(vision, "capture_image", side_effect=subprocess.TimeoutExpired("ffmpeg", 15)), patch.object(
+            vision, "urlopen", side_effect=send
+        ):
+            job = self.card.dispatch("capture_image", {})
+            self.assertTrue(done.wait(2))
+        self.assertEqual(len(completions), 1)
+        self.assertEqual(completions[0]["action_id"], job["action_id"])
+        self.assertEqual(completions[0]["status"], "error")
+        self.assertFalse(Path(job["path"]).exists())
 
     def test_manual_recording_publishes_mp4_only_after_stop(self):
         process = MagicMock()
@@ -66,7 +109,7 @@ class VisionCaptureTests(unittest.TestCase):
         with patch.object(vision, "start_video_process", side_effect=start), patch.object(
             vision, "stop_video_process", side_effect=finish
         ), patch.object(vision, "media_timestamp", return_value="20261203_160000_000001"), patch.object(
-            vision, "notify_recording_complete"
+            vision, "notify_capture_complete"
         ) as notify:
             filename = "arrival_20261203_160000_000001.mp4"
             path = self.card.output_dir / filename
@@ -163,7 +206,7 @@ class VisionCaptureTests(unittest.TestCase):
         with patch.dict(os.environ, {"AGENT_CORE_URL": "https://agent-core:15678"}, clear=True), patch.object(
             vision, "urlopen", return_value=MagicMock()
         ) as send:
-            vision.notify_recording_complete("sample", {"state": "cancelled"})
+            vision.notify_capture_complete("sample", {"state": "cancelled"})
             context = send.call_args.kwargs["context"]
             self.assertFalse(context.check_hostname)
             self.assertEqual(context.verify_mode, ssl.CERT_NONE)

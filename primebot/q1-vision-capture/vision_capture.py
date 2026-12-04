@@ -92,7 +92,7 @@ def stop_video_process(process: subprocess.Popen) -> None:
     if process.returncode != 0:
         raise RuntimeError(f"FFmpeg 录像失败，退出码：{process.returncode}")
 
-def notify_recording_complete(action_id: str, result: dict) -> None:
+def notify_capture_complete(action_id: str, result: dict) -> None:
     url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
     cafile = os.environ.get("AGENT_CORE_CA_FILE") or None
     context = ssl.create_default_context(cafile=cafile)
@@ -102,7 +102,7 @@ def notify_recording_complete(action_id: str, result: dict) -> None:
         context.verify_mode = ssl.CERT_NONE
     payload = json.dumps({
         "action_id": action_id,
-        "status": {"recorded": "completed", "cancelled": "cancelled"}.get(result.get("state"), "error"),
+        "status": {"captured": "completed", "recorded": "completed", "cancelled": "cancelled"}.get(result.get("state"), "error"),
         "result": result,
         "tool": "vision_capture",
         "ts": time(),
@@ -143,7 +143,7 @@ class VisionCaptureCard:
                 },
             ),
         )
-        definition["inputSchema"]["x-completion"] = {"actions": ["record_video"], "timeout": 85}
+        definition["inputSchema"]["x-completion"] = {"actions": ["capture_image", "record_video"], "timeout": 85}
         return definition
 
     def __init__(self, config: dict) -> None:
@@ -158,6 +158,7 @@ class VisionCaptureCard:
         self.enabled = False
         self.recording_lock = Lock()
         self.recording = None
+        self.photo_cancel: Event | None = None
         self.timed_recording: TimedRecording | None = None
 
     def start(self) -> None:
@@ -167,6 +168,8 @@ class VisionCaptureCard:
     def stop(self) -> dict:
         with self.recording_lock:
             self.enabled = False
+            if self.photo_cancel is not None:
+                self.photo_cancel.set()
         return self._stop_recording()
 
     def dispatch(self, action: str, args: dict) -> dict:
@@ -180,11 +183,11 @@ class VisionCaptureCard:
             with self.recording_lock:
                 if self.recording or self.timed_recording:
                     return {"state": "recording"}
+                if self.photo_cancel is not None:
+                    return {"state": "capturing"}
                 return {"state": "ready" if self.enabled else "idle"}
         if action == "capture_image":
-            if not self.enabled:
-                return {"error": "vision_capture is stopped"}
-            return self._capture_photo(args.get("image_name"))
+            return self._start_photo(args.get("image_name"))
         if action == "start_recording":
             return self._start_recording(args.get("video_name"))
         if action == "stop_recording":
@@ -193,7 +196,7 @@ class VisionCaptureCard:
             return self._start_timed_recording(args)
         return {"error": f"unsupported action: {action}"}
 
-    def _capture_photo(self, image_name: str | None) -> dict:
+    def _start_photo(self, image_name: str | None) -> dict:
         if image_name is None or image_name == "":
             image_name = "IMG"
         if not isinstance(image_name, str) or not re.fullmatch(
@@ -202,26 +205,68 @@ class VisionCaptureCard:
             return {"error": "image_name 必须是 1–100 字符的文件名，不含图片扩展名"}
 
         path = self.output_dir / f"{image_name}_{media_timestamp()}.jpg"
+        with self.recording_lock:
+            if not self.enabled or self.photo_cancel is not None:
+                return {"error": "拍照卡未启用或已有拍照在进行"}
+            action_id = f"q1_photo_{uuid4().hex}"
+            cancelled = Event()
+            self.photo_cancel = cancelled
+            worker = Thread(
+                target=self._finish_photo, args=(action_id, path, cancelled),
+                name="q1-vision-photo", daemon=True,
+            )
+            try:
+                worker.start()
+            except RuntimeError:
+                self.photo_cancel = None
+                return {"error": "无法启动拍照"}
+        return {
+            "state": "capturing",
+            "action_id": action_id,
+            "filename": path.name,
+            "path": str(path),
+            "file_ready": False,
+        }
+
+    def _finish_photo(self, action_id: str, path: Path, cancelled: Event) -> None:
+        try:
+            result = self._capture_photo(path, cancelled)
+        except Exception as exc:
+            result = {"error": f"拍照失败：{type(exc).__name__}"}
+        finally:
+            with self.recording_lock:
+                if cancelled.is_set() and result.get("state") != "captured":
+                    result = {"state": "cancelled"}
+                self.photo_cancel = None
+        notify_capture_complete(action_id, result)
+
+    def _capture_photo(self, path: Path, cancelled: Event) -> dict:
         try:
             self.output_dir.mkdir(parents=True, exist_ok=True)
             with TemporaryDirectory(dir=self.output_dir) as temp_dir:
                 temporary_photo = Path(temp_dir) / "photo.jpg"
                 capture_image(self.rtsp_url, temporary_photo)
-                if temporary_photo.stat().st_size == 0:
+                size = temporary_photo.stat().st_size
+                if size == 0:
                     return {"error": "FFmpeg 没有生成有效的照片"}
-                os.link(temporary_photo, path)
+                with self.recording_lock:
+                    if cancelled.is_set():
+                        return {"state": "cancelled"}
+                    os.link(temporary_photo, path)
             return {
                 "state": "captured",
                 "filename": path.name,
                 "path": str(path),
                 "channel_reply_path": str(self.channel_dir / path.name),
                 "mime": "image/jpeg",
-                "size": path.stat().st_size,
+                "size": size,
+                "file_ready": True,
             }
         except FileExistsError:
             return {"error": f"照片已存在：{path.name}"}
         except (OSError, subprocess.SubprocessError) as exc:
             return {"error": f"拍照失败：{exc}"}
+
     def _start_timed_recording(self, args: dict) -> dict:
         duration = args.get("duration", self.default_video_seconds)
         if (
@@ -281,7 +326,7 @@ class VisionCaptureCard:
                     except (OSError, RuntimeError) as exc:
                         result = {"error": f"保存录像失败：{exc}"}
                 self.timed_recording = None
-            notify_recording_complete(recording.action_id, result)
+            notify_capture_complete(recording.action_id, result)
         finally:
             try:
                 recording.directory.cleanup()
