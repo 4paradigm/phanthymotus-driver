@@ -63,6 +63,7 @@ class CameraCard:
         self.config, self.namespace, self.ros2 = config, namespace, ros2
         self.shared, self.lock = SharedStreams(worker), threading.RLock()
         self.nodes, self.configs = {}, {}
+        self.config_errors = {}
 
     def get_tool(self):
         out = tool('camera', 'sensor', 'Y1 多实例相机：选择设备与 RGB/深度通道，各实例独立启停。',
@@ -82,10 +83,18 @@ class CameraCard:
         return {'state':'idle'}
 
     def _info(self, ident):
-        cfg = self.configs.get(ident, {'device_path':'camera-head-rgbd','channel':'rgb'})
+        if ident not in self.configs:
+            return {'state':'error' if ident in self.config_errors else 'idle',
+                    'configured':False,'error':self.config_errors.get(ident),
+                    'topic_out':[], 'active_instances':list(self.nodes),
+                    'available_devices':[{'path':k,'name':v[0],'channels':list(v[1])} for k,v in DEVICES.items()]}
+        cfg = self.configs[ident]
         state = self.nodes[ident][0]._state() if ident in self.nodes else {'state':'idle'}
+        if ident in self.config_errors:
+            state={**state,'acquisition_state':state['state'],'state':'error','error':self.config_errors[ident]}
         topic = f"/{self.namespace}/camera/{ident.replace('-','_')}/{cfg['channel']}" if ident else ''
-        return {**state, **cfg, 'topic_out':[{'topic':topic,'format':FORMATS[cfg['channel']]}],
+        return {**state, **cfg, 'configured':True,
+                'config_error':self.config_errors.get(ident), 'topic_out':[{'topic':topic,'format':FORMATS[cfg['channel']]}],
                 'active_instances':list(self.nodes),
                 'available_devices':[{'path':k,'name':v[0],'channels':list(v[1])} for k,v in DEVICES.items()]}
 
@@ -124,17 +133,23 @@ class CameraCard:
                     raise ValueError('valid_instance_id_required')
                 if any(k != ident and k.replace('-','_') == ident.replace('-','_') for k in self.configs):
                     raise ValueError('camera_instance_topic_collision')
+                if action == 'start' and ident in self.config_errors:
+                    raise ValueError('camera_config_rejected; correct config before start: '+self.config_errors[ident])
+                if action == 'start' and ident not in self.configs and 'device_path' not in args:
+                    raise ValueError('camera_configuration_required; select device_path before start')
                 previous = self.configs.get(ident, {})
                 device = args.get('device_path', previous.get('device_path', 'camera-head-rgbd'))
                 if device not in DEVICES: raise ValueError('unknown_camera_device')
                 channel = args.get('channel', previous.get('channel'))
                 if channel not in DEVICES[device][1]:
-                    if 'channel' in args: raise ValueError('channel_not_supported_by_camera')
+                    if channel is not None:
+                        raise ValueError('channel_not_supported_by_camera:'+device+'; supported='+','.join(DEVICES[device][1]))
                     channel = DEVICES[device][1][0]
                 cfg = {'device_path':device,'channel':channel}
                 active = ident in self.nodes
                 if active and cfg != previous: self._stop_one(ident)
                 self.configs[ident] = cfg
+                self.config_errors.pop(ident,None)
                 if action == 'start' or active:
                     if ident not in self.nodes:
                         handle = self.shared.handle(ident,cfg)
@@ -156,4 +171,6 @@ class CameraCard:
                     out['data_state'], out['state'] = out['state'], 'running'
                 return out
         except Exception as exc:
-            return {'state':'error','error':str(exc)}
+            if action == 'config' and isinstance(ident,str) and ident:
+                with self.lock:self.config_errors[ident]=str(exc)
+            return {'state':'error','error':str(exc),'instance_id':ident}

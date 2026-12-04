@@ -33,7 +33,7 @@
 
 ### arm_gesture
 
-`execute(gesture)`从中文下拉列表选择：挥手问候、双臂下垂、准备姿态、双臂参考姿态。动作ID隐藏在驱动内部，来源于本机原厂avatar动作文件，使用已注册Motion工作流及其规划器/反馈，不让用户填写ID或JSON。start不执行动作，cancel/stop仅取消本卡任务，action_status核对终态。
+`execute(gesture)`从中文下拉列表选择：挥手问候、双臂下垂、准备姿态、双臂参考姿态。动作ID隐藏在驱动内部，来源于本机原厂avatar动作文件，使用已注册Motion工作流及其规划器/反馈，不让用户填写ID或JSON。板端avatar目录另有155个顶层XML，包含搬箱、夹持、标定、控制器启停等任务，并非155个可直接作为通用手臂手势的动作；目前下拉仅筛选这4项，不代表完整厂商动作目录，也没有逐项实机执行验收。start不执行动作，cancel/stop仅取消本卡任务，action_status核对终态。
 
 此卡不是任意关节角度控制。`arm_control`尚未实现：现场JointControl仅列出升降，原厂MetaMove/ArmTask/SDK的任意目标角度、取消和反馈链仍未完成验证；不把预置动作冒充关节控制。机械夹爪无需控制，灯控不作为当前目标。
 
@@ -64,7 +64,8 @@ Y1没有已验证的地图卸载、墙/轨道/区域/POI管理，以及天轶专
 
 `camera`是多实例卡，实例字段device_path/channel仿RealMan RM75。config仅保存配置；start(instance_id)开启，stop(instance_id)停止该实例，stop不带ID停止全部；同一物理流引用计数，最后一个实例退出才停止本驱动启动的流。
 
-- 头部/左右腕RGB-D支持rgb、depth；底盘前后双目支持rgb（左目）；左右ToF仅depth。不要给ToF选rgb。
+- 头部/左右腕RGB-D支持rgb、depth；底盘前后双目SC1346只报告left/right彩色流，本卡rgb取左目，**没有depth流**；左右ToF仅depth。双目硬件不等于厂商服务已输出计算深度。
+- 错误的设备/通道组合必须报错，不自动改通道；拒绝配置后，该实例不能start，必须重新提交有效config。未配置实例也不能仅用instance_id启动，更不会默认回退头部相机。info不为未配置实例声明头部topic，避免误看缓存画面。旧画布中前后双目depth、ToF rgb实例须修正或删除。
 - 每实例采集与编码分线程、单槽最新帧，DDS best-effort/depth1。末端丢帧不能清理上游TCP/rosbridge已积压的数据，因此原厂Image512k原图订阅**在源头限制250ms/帧，queue_length=1**（约4fps）；关节仍100ms/10Hz。其余导航相机沿用按需gRPC。
 - 多路原图曾在15秒内由约2秒积压到8秒；250ms限流后七路同开不再增长到多秒。驱动目标轮询10Hz不代表原始相机或浏览器10fps。info含transport.subscription_throttle_ms/receive_age_s、frames_replaced和最近发布age_s；age_s不等于内容采集延迟。跨板时钟未校准，不将source/receipt差值当精确物理延迟。
 - 头部彩色实际640×360 YUY2，Pillow按BT.601转JPEG，无NumPy隐式依赖。JPEG按当前Core二进制预览要求保持偶数字节，使用合法COM段，不改像素、不改前端。

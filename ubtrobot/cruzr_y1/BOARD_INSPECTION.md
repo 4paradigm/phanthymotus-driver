@@ -224,3 +224,11 @@ Go1 CONTRIBUTING中的逐动作confirm是该目录对关电/特殊动作/低层�
 密码问题接受修复：删除已提交的默认值，不再把配置值转为schema default，输入/config字段均password+sensitive。未配置/空白配置时受保护建图、删除地图/标记拒绝，允许部署或卡片config显式设置；空字符串可安全禁用（兼容Solution导出后凭据留空）。密码类型与比较严格校验（constant-time compare），错误不回显秘密，不向worker转发password。已有部署/旧画布若保存旧值，需要由操作者清理并设置私有值；无自动生成或公开新口令。新增回归覆盖缺失/空值/旧默认拒绝、正确值通过/错误值拒绝、schema/返回值/worker不泄漏、卡片未start拒绝运动以及不伪造确认字段。
 
 139项离线回归、compileall、DDS服务检查通过；本轮不执行实机运动/音频，也不变更机器人或Jetson运行状态。
+
+## 相机身份与无效通道回退
+
+实机只读CameraService/ListCameras和ListSupportedStreamProfiles：底盘前/后SC1346仅left/right COLOR，1280×720/rgb8/25fps；无depth配置。头部原厂rosbridge为640×360/yuv422_yuy2、frame=head_front_rgbd_color_frame。各取一帧哈希不同，证明当前原生映射的数据来源不同；实际安装位置仍依据原厂camera_id，未通过遮挡/物理标定确认。
+
+画布DB中发现前/后双目被保存为depth，左右ToF被保存为rgb。原驱动拒绝config后未保存失败状态，随后start(instance_id)会按默认头部RGB启动，造成设备和通道名与实际内容不符。现拒绝配置会阻止该实例后续start，必须重新提交有效config；未配置实例须显式选择device_path或先config，不再默认回退。info无配置不返回头部topic，旧有效配置后再拒绝配置也显式标error。没有给双目制造depth或把左右彩色冒充RGB-D。旧错误节点需修正/删除，不能在driver里静默改写画布。
+
+arm_gesture4项是筛选列表。运控原厂avatar目录统计155个顶层XML，包含greetings、参考姿态、夹持/搬箱、标定及控制器启停，不能视为155个已验证通用手势。本轮不执行任何双臂动作、不自动扩充待参数化任务。141项完整离线测试通过，新增2项覆盖无效前双目depth→start必须失败、旧配置失效不得启动另一设备及未配置禁止启动。

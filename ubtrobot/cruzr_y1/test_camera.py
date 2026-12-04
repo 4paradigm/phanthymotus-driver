@@ -45,7 +45,7 @@ class CameraTests(unittest.TestCase):
             node=Mock();node._thread=None;node._node=Mock();node._state.return_value={'state':'loading'}
             return node
         with patch('camera.CameraPlugin',side_effect=make),patch('camera.DepthCameraPlugin',side_effect=make):
-            out=card.dispatch('start',{'instance_id':'head','channel':'rgb'})
+            out=card.dispatch('start',{'instance_id':'head','device_path':'camera-head-rgbd','channel':'rgb'})
             self.assertEqual('running',out['state']);node=card.nodes['head'][0]
             out=card.dispatch('config',{'instance_id':'head','channel':'depth'})
             self.assertEqual('image/depth-zlib',out['topic_out'][0]['format'])
@@ -56,7 +56,7 @@ class CameraTests(unittest.TestCase):
         ros=Mock();card=CameraCard({},'test',Mock(),ros)
         node=Mock();node._thread=None;node._node=Mock();node.start.side_effect=RuntimeError('unavailable')
         with patch('camera.CameraPlugin',return_value=node):
-            out=CanvasCard(card).dispatch('start',{'instance_id':'failed'})
+            out=CanvasCard(card).dispatch('start',{'instance_id':'failed','device_path':'camera-head-rgbd'})
         self.assertEqual('error',out['state'])
         self.assertFalse(card.nodes)
         node.stop.assert_called_once();node._node.destroy_node.assert_called_once()
@@ -121,3 +121,25 @@ assert 'numpy' not in sys.modules
                 self.assertGreater(card._frames_replaced,0)
             finally:release.set();card.stop()
         self.assertFalse(card._thread.is_alive());self.assertFalse(card._encoder_thread.is_alive())
+
+    def test_rejected_stereo_depth_never_falls_back_to_head_rgb(self):
+        worker=Mock();card=CameraCard({},'test',worker,None)
+        out=card.dispatch('config',{'instance_id':'front_depth','device_path':'camera-chassis-front-stereo','channel':'depth'})
+        self.assertEqual('error',out['state'])
+        self.assertIn('supported=rgb',out['error'])
+        self.assertEqual('error',card.dispatch('start',{'instance_id':'front_depth'})['state'])
+        info=card.dispatch('info',{'instance_id':'front_depth'})
+        self.assertFalse(info['configured']);self.assertEqual([],info['topic_out'])
+        self.assertFalse(card.nodes);worker.call.assert_not_called()
+        fixed=card.dispatch('config',{'instance_id':'front_depth','device_path':'camera-chassis-front-stereo','channel':'rgb'})
+        self.assertEqual('idle',fixed['state']);self.assertTrue(fixed['configured'])
+        self.assertNotIn('front_depth',card.config_errors)
+        self.assertEqual('camera-chassis-front-stereo',fixed['device_path'])
+
+    def test_rejected_reconfiguration_blocks_stale_previous_device_on_start(self):
+        worker=Mock();card=CameraCard({},'test',worker,None)
+        card.dispatch('config',{'instance_id':'front','device_path':'camera-head-rgbd','channel':'rgb'})
+        card.dispatch('config',{'instance_id':'front','device_path':'camera-chassis-front-stereo','channel':'depth'})
+        self.assertEqual('error',card.dispatch('start',{'instance_id':'front'})['state'])
+        worker.call.assert_not_called()
+        self.assertEqual('error',card.dispatch('start',{'instance_id':'unconfigured'})['state'])
