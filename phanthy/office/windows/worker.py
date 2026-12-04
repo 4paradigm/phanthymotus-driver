@@ -29,7 +29,10 @@ BASE = Path(__file__).resolve().parent
 DATA = BASE / "data"
 JOBS = DATA / "jobs"
 PROFILE = DATA / "edge-profile"
-IDLE_EXIT_S = 10
+IDLE_EXIT_S = 90
+# Keep a visible print window brief so it does not linger on the front-desk
+# screen, while headless reads stay warm across a guest's list -> print flow.
+VISIBLE_IDLE_EXIT_S = 10
 # Edge started from the scheduled task goes down with it, so the worker stays
 # while the login window is open — up to this long (install.ps1's task limit
 # is longer).
@@ -120,18 +123,24 @@ def main() -> int:
         os.replace(log, log.with_suffix(".log.1"))
     sys.stdout = sys.stderr = log.open("a", encoding="utf-8", buffering=1)
     worker = Worker()
-    idle_since = time.monotonic()
+    started_at = time.monotonic()
+    idle_since = started_at
     next_login_check = 0.0
     try:
         while True:
-            idle = time.monotonic() - idle_since
-            if idle >= IDLE_EXIT_S and time.monotonic() >= next_login_check:
+            now = time.monotonic()
+            if now - started_at >= LOGIN_WAIT_S:
+                break
+            idle = now - idle_since
+            visible_site = worker._site is not None and not worker._site._headless
+            idle_limit = min(IDLE_EXIT_S, VISIBLE_IDLE_EXIT_S) if visible_site else IDLE_EXIT_S
+            if idle >= idle_limit and now >= next_login_check:
                 if idle >= LOGIN_WAIT_S or not login_window_open(PROFILE):
                     break
-                next_login_check = time.monotonic() + 5
+                next_login_check = now + 5
             pending = sorted(JOBS.glob("*.request.json"), key=lambda p: p.stat().st_mtime)
             if not pending:
-                time.sleep(0.1)
+                time.sleep(0.05)
                 continue
             request = pending[0]
             job_id = request.name.removesuffix(".request.json")

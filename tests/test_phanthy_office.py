@@ -437,6 +437,103 @@ def test_visitor_site_rejects_incomplete_query_beyond_max_pages(tmp_path):
     assert len(requested2) == visitor_site._QUERY_MAX_PAGES
 
 
+def test_warm_headless_visits_reuses_headers_and_recovers_on_expired_auth(tmp_path):
+    import json as _json
+
+    loads, auth_seen = [], []
+    responses = iter([
+        {"status": 200, "url": CONFIG["page_url"],
+         "text": _json.dumps({"data": {"pages": 1, "list": [_booking("B1", "g1", "甲", "2026-12-04 09:00", "0")]}})},
+        {"status": 200, "url": CONFIG["page_url"],
+         "text": _json.dumps({"data": {"pages": 1, "list": [_booking("B2", "g2", "乙", "2026-12-04 09:30", "1")]}})},
+        {"status": 401, "url": CONFIG["page_url"], "text": "{}"},
+        {"status": 200, "url": CONFIG["page_url"],
+         "text": _json.dumps({"data": {"pages": 1, "list": [_booking("B3", "g3", "丙", "2026-12-04 10:00", "0")]}})},
+    ])
+
+    class _WarmPage:
+        url = CONFIG["page_url"]
+
+        def evaluate(self, _script, args):
+            _url, _body, headers = args
+            auth_seen.append(headers["authorization"])
+            return next(responses)
+
+    site = visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)
+    site._browser = lambda headless=True: _WarmPage()
+    site._load_list = lambda page: (loads.append("load"), {"authorization": f"Bearer tok-{len(loads)}"})[1]
+
+    assert [v.name for v in site.visits("2026-12-04")] == ["甲"]
+    assert [v.name for v in site.visits("2026-12-04")] == ["乙"]
+    assert len(loads) == 1, "warm second read should reuse captured headers without reloading the SPA"
+    assert auth_seen == ["Bearer tok-1", "Bearer tok-1"]
+
+    # Expired auth triggers a single reload to refresh headers and succeeds.
+    assert [v.name for v in site.visits("2026-12-04")] == ["丙"]
+    assert len(loads) == 2
+    assert auth_seen == ["Bearer tok-1", "Bearer tok-1", "Bearer tok-1", "Bearer tok-2"]
+
+
+def test_refreshed_status_confirms_via_api_without_reloading_page(tmp_path):
+    import json as _json
+
+    reloads, waits = [], []
+    api_replies = iter([
+        {"data": {"pages": 1, "list": [_booking("B1", "g1", "张三", "2026-12-04 09:00", "0")]}},
+        {"data": {"pages": 1, "list": [_booking("B1", "g1", "张三", "2026-12-04 09:00", "1")]}},
+    ])
+
+    class _PrintPage:
+        def evaluate(self, _script, args):
+            _url, _body, _headers = args
+            return {"status": 200, "url": _url, "text": _json.dumps(next(api_replies), ensure_ascii=False)}
+
+        def reload(self, **_):
+            reloads.append("reload")
+
+        def wait_for_timeout(self, ms):
+            waits.append(ms)
+
+    site = visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)
+    site._headers = {"authorization": "Bearer test"}
+    visit = visitor_site.Visit(visit_id="g1", name="张三", phone_tail="1234", booking_code="B1",
+                               status=visitor_site.NOT_ADMITTED)
+    assert site._refreshed_status(_PrintPage(), visit, "2026-12-04") == visitor_site.ADMITTED
+    assert reloads == [], "API confirmation should avoid full-page reloads"
+    assert waits == [500]
+
+
+def test_switching_headless_to_visible_skips_close_profile_edge_unless_launch_fails(edge, tmp_path, monkeypatch):
+    launched, _ = edge
+    close_calls = []
+    monkeypatch.setattr(visitor_site, "close_profile_edge", lambda profile: close_calls.append(profile))
+    site = visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)
+    site._browser(headless=True)
+    assert len(close_calls) == 1
+    site._browser(headless=False)
+    assert len(close_calls) == 1, "switching from own closed context should skip extra PowerShell scan"
+    assert [c.headless for c in launched] == [True, False]
+
+    # If the profile lock lingers on switch, fall back to close_profile_edge and retry once.
+    real_launch = site._pw.chromium.launch_persistent_context
+    attempts = {"n": 0}
+
+    def flaky_launch(*args, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("profile locked")
+        return real_launch(*args, **kwargs)
+
+    monkeypatch.setattr(site._pw.chromium, "launch_persistent_context", flaky_launch)
+    site._browser(headless=True)
+    assert attempts["n"] == 2 and len(close_calls) == 2
+
+
+def test_run_job_script_is_ascii_only():
+    script = (DRIVER / "windows" / "run_job.ps1").read_text(encoding="ascii")
+    assert "Start-Sleep -Milliseconds 100" in script
+
+
 def test_a_missing_or_old_front_desk_is_installed_then_the_job_runs(plugin, monkeypatch):
     installs = []
     monkeypatch.setattr(frontdesk.FrontDesk, "install",
