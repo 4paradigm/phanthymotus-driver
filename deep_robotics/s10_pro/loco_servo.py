@@ -98,6 +98,7 @@ class S10LocoServoPlugin:
         self._lock = threading.RLock()
         self.chassis_lifecycle = threading.RLock()
         self._activation = None
+        self._awaiting_standup = False
         self._sink = None
         self._node = None
         self._timer = None
@@ -192,6 +193,7 @@ class S10LocoServoPlugin:
                 if self._activation is not None:
                     state = "preparing"
                 return {"state": "recovery_required" if pending else state,
+                        **({"message": "已连接，等待起身"} if self._awaiting_standup and not self._paused else {}),
                         "motion_enabled": self._refresh_motion_permission()[0], "input": self._topic,
                         **self._settings, "dry_run": self._dry_run,
                         "vx_limit": self._descriptor_raw["limits"]["upper"][0],
@@ -235,6 +237,8 @@ class S10LocoServoPlugin:
                         self._paused = True
                 self._settings, self._dry_run = candidate, candidate["dry_run"]
                 self._live_selected = not self._dry_run
+                if self._dry_run:
+                    self._awaiting_standup = False
                 self._descriptor_raw, self._descriptor = raw, parsed
                 if self._running:
                     # Settings keep the twist layout fixed. The confirmed hold
@@ -318,6 +322,10 @@ class S10LocoServoPlugin:
         self._last_output = [0.] * 6
         self._sink.rebase(self._last_output)
 
+    def _standing_problem(self):
+        check = getattr(self.motion, "standing_problem", None)
+        return check() if check is not None else None
+
     def _start(self, args):
         with self.chassis_lifecycle:
             if self._running or self._activation is not None:
@@ -338,9 +346,10 @@ class S10LocoServoPlugin:
                 return {**config, "state": "error"}
             token = self._activation = object()
             live = not self._dry_run
-        return self._activate(token, topic, live)
+            defer_prepare = live and bool(self._standing_problem())
+        return self._activate(token, topic, live, defer_prepare=defer_prepare)
 
-    def _activate(self, token, topic, live):
+    def _activate(self, token, topic, live, *, defer_prepare=False):
         # Prepare slow local DDS and transport dependencies outside the chassis
         # lock. A stop or explicit command invalidates this activation meanwhile.
         subscriber = stream = None
@@ -349,7 +358,7 @@ class S10LocoServoPlugin:
             if topic:
                 profile = os.environ.get("S10_CORE_FASTDDS_PROFILE", "/tmp/s10-pro-core-fastdds.xml")
                 subscriber = CoreSubscriber(profile, topic)
-            if live and self._activation is token:
+            if live and not defer_prepare and self._activation is token:
                 stage = "启动导航模式失败" if topic else "恢复导航模式失败"
                 ensure_plaintext = getattr(self.native, "ensure_plaintext_transport", None)
                 if ensure_plaintext is not None:
@@ -371,6 +380,13 @@ class S10LocoServoPlugin:
                     self._new_sink()
                 if live and not self._refresh_motion_permission()[0]:
                     raise RuntimeError("S10_MOTION_ENABLED must be 1")
+                if defer_prepare:
+                    self._awaiting_standup = True
+                    self._barrier_ms = int(time.time() * 1000)
+                    self._running, self._paused = True, False
+                    self._topic = topic
+                    return {"state": "ready", "input": topic, "message": "已连接，等待起身",
+                            "control_interface": self._descriptor_raw}
                 stage = "启动导航模式失败" if topic else "恢复导航模式失败"
                 required = self._begin_preparation() if live else {}
             deadline = time.monotonic() + self.PREPARE_TIMEOUT
@@ -387,6 +403,7 @@ class S10LocoServoPlugin:
                         if live:
                             self._preparing.clear()
                             self._restore_pending.clear()
+                        self._awaiting_standup = False
                         self._barrier_ms = int(time.time() * 1000)
                         self._running, self._paused = True, False
                         if topic:
@@ -417,6 +434,7 @@ class S10LocoServoPlugin:
                 result = {"state": "error", "message": "native stop unconfirmed; stream remains paused"}
                 return result if join else (result, None)
             self._running = self._paused = False
+            self._awaiting_standup = False
             subscriber, self._subscriber = self._subscriber, None
             reader, self._reader = self._reader, None
             self._reader_stop.set()
@@ -452,6 +470,11 @@ class S10LocoServoPlugin:
                 self._paused = True
                 return {"state": "error", "message": "native stop unconfirmed; stream remains paused"}
             if not paused and not self._dry_run and self._paused:
+                if self._standing_problem():
+                    self._awaiting_standup = True
+                    self._paused = False
+                    self._barrier_ms = int(time.time() * 1000)
+                    return {"state": "running", "input": self._topic, "message": "已连接，等待起身"}
                 token = self._activation = object()
             else:
                 self._paused = bool(paused)
@@ -483,6 +506,8 @@ class S10LocoServoPlugin:
                 except (TypeError, ValueError): self._refused += 1
 
     def _submit(self, command):
+        if self._awaiting_standup:
+            return
         if isinstance(command, dict):
             stamp = command.get("stamp_ms")
             if isinstance(stamp, (int, float)) and stamp <= self._barrier_ms:
@@ -507,6 +532,7 @@ class S10LocoServoPlugin:
         with self._lock:
             if not self._running and not self._stop_pending and self._activation is None:
                 return
+        next_prepare = 0.0
         while not self._reader_stop.wait(0.05):
             if self._stop_pending:
                 self._tick()
@@ -515,6 +541,21 @@ class S10LocoServoPlugin:
                 if self._activation is not None:
                     continue
                 return
+            if self._awaiting_standup and not self._paused and time.monotonic() >= next_prepare:
+                token = None
+                with self.chassis_lifecycle, self._lock:
+                    if (self._awaiting_standup and self._running and not self._paused
+                            and self._activation is None and not self._dry_run
+                            and not self._standing_problem() and not self._other_chassis_owner()):
+                        token = self._activation = object()
+                if token is not None:
+                    result = self._activate(token, None, True)
+                    if result["state"] == "error":
+                        with self._lock:
+                            self._last = {"verdict": "REFUSED", "reason": result["message"]}
+                        next_prepare = time.monotonic() + 1.0
+                else:
+                    next_prepare = time.monotonic() + 0.25
             subscriber = self._subscriber
             if subscriber is None:
                 return
@@ -541,7 +582,7 @@ class S10LocoServoPlugin:
             if self._stop_pending:
                 if self._hold() and not self._running:
                     self._reader_stop.set()
-            elif self._running and not self._paused and self._sink:
+            elif self._running and not self._paused and not self._awaiting_standup and self._sink:
                 self._sink.tick()
 
     def _apply(self, values, _gripper=None):
@@ -597,6 +638,8 @@ class S10LocoServoPlugin:
                 self._reader_stop.set()
 
     def _hold(self, *_args):
+        if self._awaiting_standup and not self._stop_pending and not self._preparing:
+            return True
         if self._paused and not self._stop_pending and self._other_chassis_owner():
             return True
         if not self._dry_run or self._stop_pending or self._preparing:

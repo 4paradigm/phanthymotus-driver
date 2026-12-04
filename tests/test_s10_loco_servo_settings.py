@@ -1066,3 +1066,36 @@ def test_manual_gait_handoff_ignores_older_tcp_report_after_dds_loss(servo, s10_
         assert terminals == ["completed"]
     finally:
         motion.stop()
+
+
+def test_live_start_defers_navigation_preparation_until_standing(servo, monkeypatch):
+    standing = [False]
+    servo.plugin.motion = SimpleNamespace(
+        is_moving=lambda: False,
+        standing_problem=lambda: None if standing[0] else "机器人当前处于趴下状态",
+    )
+    servo.plugin._chassis = servo.native_settings if hasattr(servo, "native_settings") else servo.plugin._chassis
+    started = servo.plugin.dispatch("start", {
+        "input_topic": "/actucore/navi/cmd", "dry_run": False, "confirm": True,
+    })
+    try:
+        assert started["state"] == "ready"
+        assert started["message"] == "已连接，等待起身"
+        assert servo.native.calls == []
+        assert servo.plugin.dispatch("info", {})["message"] == "已连接，等待起身"
+
+        # Velocity packets arriving before stand-up must be ignored.
+        submit(servo.plugin, command(servo.plugin, [0.2, 0, 0, 0, 0, 0]))
+        assert servo.native.calls == []
+
+        # Once the robot stands up, navigation mode + gait preparation runs automatically.
+        standing[0] = True
+        deadline = time.monotonic() + 2.0
+        while servo.plugin._awaiting_standup and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert not servo.plugin._awaiting_standup
+        assert any(call[0] == (0x10020001, 0x10020001) for call in servo.native.calls) or any(
+            "Gait" in str(call) for call in servo.native.calls
+        )
+    finally:
+        assert servo.plugin.dispatch("stop", {})["state"] == "idle"
