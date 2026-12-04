@@ -240,6 +240,8 @@ class DepthWorker:
 
 
 class FrontDepthPlugin:
+    PREFIX = NAME
+
     def __init__(self, config, namespace="", nodes=None, *, config_path=None,
                  extrinsics_path=None):
         self.nodes = nodes
