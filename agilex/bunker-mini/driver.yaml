@@ -15,4 +15,5 @@ cards:
   - { name: remote_controller, type: sensor }
   - { name: odom, type: sensor }
   - { name: base_drive, type: actuator }
+  - { name: loco_relative_move, type: actuator }
   - { name: bunker_servo, type: actuator }

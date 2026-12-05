@@ -161,3 +161,183 @@ def test_odometry_window_preserves_receive_wall_timestamp():
 
     assert rows == [(1_800_000_000_123,
                      [0.15, None, None, None, None, None])]
+
+
+def test_stop_motion_zero_is_never_overtaken_by_an_in_flight_velocity_frame():
+    """Race: TX tick has decided to send a velocity, stop_motion runs before
+    the frame is written. The zero must still be the last frame on the bus."""
+    import threading
+
+    can = BunkerCAN({}, "can1")
+    can._system_state = {"vehicle_state": protocol.VEHICLE_NORMAL,
+                         "control_mode": protocol.CONTROL_CAN, "error_flags": 0}
+    can._system_state_at = time.monotonic()
+    can._target = (0.3, 0.0)
+    can._target_deadline = time.monotonic() + 5
+    can._tx_active = True
+
+    on_bus = []
+    in_send = threading.Event()
+    release = threading.Event()
+
+    def send_motion(linear, angular):
+        if linear != 0.0:
+            in_send.set()            # TX tick is between decision and write
+            release.wait(2)
+        on_bus.append((linear, angular))
+
+    can._send_motion = send_motion
+
+    def tx_tick():
+        with can._motion_tx_lock:
+            can._transmit_tick()
+
+    tx = threading.Thread(target=tx_tick)
+    tx.start()
+    assert in_send.wait(2)
+    stopper = threading.Thread(target=can.stop_motion)
+    stopper.start()
+    stopper.join(0.2)
+    assert stopper.is_alive(), "stop_motion must wait for the in-flight TX tick"
+    release.set()
+    tx.join(2)
+    stopper.join(2)
+
+    assert on_bus == [(0.3, 0.0), (0.0, 0.0)]
+    assert can._target is None and not can._tx_active
+
+
+class FakeRxBus:
+    """Yields queued frames, then stops the receive loop."""
+
+    def __init__(self, can, frames):
+        self._can = can
+        self._frames = list(frames)
+
+    def recv(self, timeout=None):
+        if self._frames:
+            return self._frames.pop(0)
+        self._can._stop.set()
+        return None
+
+
+def _rx_frame(arbitration_id, data):
+    return types.SimpleNamespace(arbitration_id=arbitration_id, data=data,
+                                 is_extended_id=False, is_remote_frame=False)
+
+
+def _odometry_frame(left_mm, right_mm):
+    return _rx_frame(protocol.ODOMETRY_ID,
+                     left_mm.to_bytes(4, "big", signed=True)
+                     + right_mm.to_bytes(4, "big", signed=True))
+
+
+def test_snapshot_reports_no_wheel_odometry_before_first_frame():
+    snapshot = BunkerCAN({}, "can1").snapshot()
+
+    assert snapshot["wheel_odometry_raw"] is None
+    assert snapshot["wheel_odometry_age_ms"] is None
+    assert snapshot["wheel_odometry_seq"] == 0
+
+
+def test_wheel_odometry_sequence_advances_per_frame_even_when_stationary():
+    can = BunkerCAN({}, "can1")
+    can._bus = FakeRxBus(can, [
+        _odometry_frame(1200, -300),
+        _rx_frame(protocol.SYSTEM_STATE_ID, bytes(8)),  # must not bump seq
+        _odometry_frame(1200, -300),                    # same counts: stationary
+    ])
+
+    can._receive_loop()
+    snapshot = can.snapshot()
+
+    assert can._last_error == ""
+    assert snapshot["wheel_odometry_raw"] == {"left_wheel_mm": 1200,
+                                              "right_wheel_mm": -300}
+    assert snapshot["wheel_odometry_seq"] == 2
+    assert 0 <= snapshot["wheel_odometry_age_ms"] < 500
+
+
+def test_wheel_odometry_age_grows_when_feed_stops():
+    can = BunkerCAN({}, "can1")
+    can._bus = FakeRxBus(can, [_odometry_frame(0, 0)])
+    can._receive_loop()
+    can._wheel_odometry_at -= 1.0  # simulate 1 s without a new 0x311 frame
+
+    snapshot = can.snapshot()
+
+    assert snapshot["wheel_odometry_seq"] == 1
+    assert snapshot["wheel_odometry_age_ms"] >= 1000
+
+
+def _motor_frame(motor, position_pulses, speed_rpm=0):
+    return _rx_frame(0x250 + motor,
+                     speed_rpm.to_bytes(2, "big", signed=True)
+                     + (0).to_bytes(2, "big", signed=True)
+                     + position_pulses.to_bytes(4, "big", signed=True))
+
+
+def _pulse_can(pulses_per_meter=200000.0):
+    return BunkerCAN({"odometry_source": "pulse",
+                      "wheel_pulses_per_meter": pulses_per_meter}, "can1")
+
+
+def test_pulse_odometry_integrates_mirrored_motor_counters():
+    can = _pulse_can()
+    can._bus = FakeRxBus(can, [
+        _motor_frame(2, 1000), _motor_frame(3, 1000),      # baseline only
+        _motor_frame(2, 51000),                            # right: +50000
+        _motor_frame(3, -39000),                           # left:  -40000
+    ])
+
+    can._receive_loop()
+    snapshot = can.snapshot()
+
+    assert can._last_error == ""
+    # 200000 pulses per metre == 200 pulses per mm.
+    assert snapshot["wheel_odometry_raw"] == {"left_wheel_mm": 200,
+                                              "right_wheel_mm": 250}
+    assert snapshot["odometry_source"] == "pulse"
+
+
+def test_pulse_odometry_ignores_the_constant_can311_counters():
+    can = _pulse_can()
+    can._bus = FakeRxBus(can, [
+        _odometry_frame(1, 0),                    # the frozen counters
+        _motor_frame(2, 0), _motor_frame(3, 0),
+    ])
+
+    can._receive_loop()
+    snapshot = can.snapshot()
+
+    assert snapshot["wheel_odometry_raw"] == {"left_wheel_mm": 0,
+                                              "right_wheel_mm": 0}
+    # Still visible for diagnostics, just never used for travel.
+    assert snapshot["wheel_odometry_can311"] == {"left_wheel_mm": 1,
+                                                 "right_wheel_mm": 0}
+
+
+def test_pulse_counter_reset_rebases_instead_of_integrating_a_jump():
+    can = _pulse_can()
+    can._bus = FakeRxBus(can, [
+        _motor_frame(2, 900000), _motor_frame(3, 900000),
+        _motor_frame(2, 0), _motor_frame(3, 0),            # chassis rebooted
+    ])
+
+    can._receive_loop()
+    snapshot = can.snapshot()
+
+    assert snapshot["wheel_odometry_raw"] == {"left_wheel_mm": 0,
+                                              "right_wheel_mm": 0}
+    assert snapshot["wheel_pulse_rebases"] == 2
+
+
+def test_pulse_mode_without_a_calibrated_scale_refuses_to_start():
+    can = BunkerCAN({"odometry_source": "pulse"}, "can1")
+
+    _assert_raises(RuntimeError, "wheel_pulses_per_meter", can.start)
+
+
+def test_unknown_odometry_source_is_rejected():
+    _assert_raises(ValueError, "odometry_source",
+                   lambda: BunkerCAN({"odometry_source": "magic"}, "can1"))

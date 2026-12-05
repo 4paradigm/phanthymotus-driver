@@ -112,6 +112,154 @@ No footprint or minimum usable speed has been measured on this chassis, so
 the descriptor does not invent these values. The odometry reports measured
 forward velocity only; navigation has no measured yaw-rate feedback.
 
+## Wheel odometry source (`odometry_source`)
+
+`loco_relative_move` needs absolute left/right wheel travel. There are two
+sources, selected by `odometry_source` in `config.yaml`:
+
+- `can311` (default) — the documented `0x311` left/right track counters.
+- `pulse` — the motor position counters in `0x252` / `0x253`.
+
+**Use `pulse` on firmware that does not populate `0x311`.** On the unit tested
+on 2026-12-02 the `0x311` payload stayed at a constant `left=1 mm,
+right=0 mm` across the whole test: while the robot drove ~0.18 m and ~0.57 m
+under CAN commands, and while it was driven with the handheld remote. A full
+bus capture (3436 frames) contained 595 `0x311` frames with two distinct
+payloads (`0/0` and `1/0`) and no other candidate odometry frame. The card
+cannot work from that feed: every move would see zero travel.
+
+The motor counters do track real motion. On the same bus the two sides
+agreed to within 1% over a measured straight line, and a pivot turn moved
+them in opposite senses as expected. Two things to know:
+
+- The gearboxes are mirrored: driving forward *increases* the right counter
+  and *decreases* the left one. `left_wheel_motor` (default 3) and
+  `right_wheel_motor` (default 2) name which motor feeds which side;
+  `left_wheel_mm` is built from the negated left counter so that forward is
+  positive on both sides.
+- `wheel_pulses_per_meter` must be calibrated per unit: drive a measured
+  straight line and divide the summed motor pulses by the tape distance.
+  The 2026-12-02 unit measured ~214000 pulses/m. The driver **refuses to
+  start** in `pulse` mode if the scale is missing, rather than silently
+  report zero travel.
+
+A counter jump larger than any physically possible single frame (chassis
+reboot, counter reset) is discarded and rebased instead of being integrated
+as travel; `wheel_pulse_rebases` in the CAN snapshot counts how often that
+happened. `wheel_odometry_can311` still carries the raw `0x311` payload for
+diagnostics in either mode.
+
+## loco_relative_move (closed-loop relative move)
+
+`loco_relative_move` drives a short relative goal using only absolute
+left/right wheel travel (see `odometry_source` above): go `x` metres forward
+in the starting body frame, settle, then turn by `angle` degrees. It is an
+atomic motion card, not
+navigation: no map, no absolute coordinates, no obstacle avoidance and no
+lateral motion. It was written for a **Bunker Mini 2.0** (24 V system; the
+IP-management table's "Bunker Pro" label is wrong for this chassis). The
+driver id and hardware model are unchanged. Confirm `battery.voltage_v`
+around 26.5 V at full charge; `wheel_track_m` must be calibrated for the
+actual chassis.
+
+Actions:
+
+- `move(x, angle, direction)`: `x` is `0` (turn only) or 0.3-5 m forward.
+  Negative `x` is rejected, so reverse is not available to callers. To reach a
+  point behind the robot, use `angle=180` and then move forward (the final
+  heading changes), or use `base_drive` with a negative `vx` for short
+  open-loop backing. `angle` is one of 0/30/60/90/180 degrees and `direction`
+  is `left` (counter-clockwise) or `right`. `x=0, angle=0` is a no-op. `move`
+  returns `{"state": "moving", "action_id": ...}` and reports the outcome
+  through ACP with `tool: "loco_relative_move"` (timeout 300 s).
+- `stop_move`: cancel and stop now. The outcome (`cancelled`) arrives through
+  ACP. If no move is running and a fault is latched, `stop_move` confirms
+  standstill from fresh feedback and then clears the fault. Interrupt hooks
+  map to `stop_move`.
+
+The card reports `completed` only when all of these hold: position within
+0.08 m, heading within 5 degrees, and standstill confirmed by fresh counters
+(each track moves at most 10 mm in 0.5 s while new frames keep arriving).
+Translate and rotate alternate. After turning, and again after stopping, the
+card re-checks the position and corrects at most twice. If the goal is still
+outside tolerance, the result is `error` with `safety_reason:
+position_residual` and the measured residual; it never reports a false
+`completed`. The card may back up at up to 0.08 m/s to correct an overshoot.
+
+Internally the controller aims at 2 cm / 1.5 degrees, so that lag, coasting
+and odometry noise still land inside the 8 cm / 5 degree acceptance band
+instead of on its edge. Near the goal it never commands less than the creep
+speed (`min_speed_m_s`), so it does not sit in the drive dead band. If it cannot
+reach the aim band within 1.5 s while already inside the acceptance band, it
+holds there. `stop_lead_s` (default 0, off) predicts how far the base coasts
+after the last command; set it on site from the stopping-distance test.
+The result includes `position_error_m`, `angle_error_deg`, `phase`, `target`,
+`iterations`, `stop_confirmed_by_feedback`, `safety_reason`,
+`odom_source: wheel_odometry`, `calibrated`, `wheel_track_m` and
+`distance_scale`.
+
+Safety. The control loop runs at 20 Hz with a 0.3 s CAN lease. The card
+stops the base and latches a fault on any of these: stale or missing
+odometry, odometry counter jump/reset, position or heading jump, sustained
+overspeed, CAN watchdog cancellation (`feedback_stale`, `chassis_fault`,
+`estop`, `control_mode_lost`, `lease_expired`, `can_tx_error`), or a stop
+that cannot be confirmed. A latched card rejects `move` until `stop_move`
+clears it. Precision and progress failures (`position_residual`, `stalled`
+after 10 s without progress, `timeout` after 120 s) are reported but not
+latched. `BUNKER_MOTION_ENABLED=0`, a missing CAN mode and stale chassis
+state are all refused before any motion.
+
+Arbitration. `x-resource: base` is only an Agent Core scheduling label;
+it does not lock the base. Mutual exclusion comes from the driver's
+active-move flag:
+
+- A running `base_drive.move` makes `loco_relative_move.move` return busy,
+  and the reverse also holds.
+- `bunker_servo` is paused when a relative move starts, and it cannot start
+  or resume while the move runs. Like `base_drive`, the card leaves the servo
+  paused afterwards; resume it explicitly.
+- Any stop (`stop_move`, `base_drive.stop`, lifecycle `stop`) halts the base,
+  whichever source was driving.
+
+Configuration is in the `loco_relative_move` block of `config.yaml`:
+
+- `wheel_track_m` is required. If it is missing or not positive, every move
+  is refused rather than run on a guessed value. The shipped `0.0` is a
+  deliberate "not measured yet" value for the Mini 2.0; replace it with the
+  measured track width, not a value copied from another chassis.
+- `calibrated` ships as `false`, and `move` is refused until it is set to
+  `true` **and** the measured `wheel_track_m` / `distance_scale` are written
+  back. This prevents an uncalibrated chassis from reporting a false
+  `completed` against dead-reckoned track odometry.
+- Unknown keys are rejected.
+- `BUNKER_WHEEL_TRACK_M` and `BUNKER_DISTANCE_SCALE` override the file
+  values during calibration runs. Write the final values back to the file and
+  set `calibrated: true`.
+
+Calibration, on flat indoor ground:
+
+1. Sign check: when the robot drives forward, both counters increase; when it
+   turns left, the right counter increases and the left decreases.
+2. Effective track width: turn in place 360 degrees three times against an
+   external reference and set `W = (dR - dL) / (2 * pi)`. The three runs
+   should agree within 2%.
+3. Distance scale: drive 2 m three times, measure with a tape, and set
+   `distance_scale = measured / ((dL + dR) / 2)`. The runs should agree
+   within 1%; expect a value in 0.9-1.1.
+4. Turning dead band: command 5, 10, 15 and 20 deg/s and find the lowest rate
+   that turns reliably; adjust `min_yaw_speed_deg_s`.
+5. Stopping distance: brake from 0.3 m/s; it should be under 3 cm. Also time
+   how long the base keeps moving after a zero command at 0.08 m/s and at
+   10 deg/s, and use that as `stop_lead_s`. If the headings overshoot the
+   target by more than 1.5 degrees, increase it.
+
+Limitations:
+
+- There is no IMU, so heading comes only from the track counters and drifts
+  with track slip. The tilt checks never trigger.
+- Acceptance covers moves up to 2 m on flat indoor ground. 5 m, outdoor and
+  low-friction runs are recorded only, not guaranteed.
+
 Build from the repository driver build system so `common/` is included in the
 Docker context. Run protocol tests with `pytest agilex/bunker-mini/tests` and the
 service contract check with `python3 scripts/check_service_yml.py agilex/bunker-mini`.

@@ -46,6 +46,9 @@ def _bare_device():
     device._active_move_id = None
     device._active_move_stop = None
     device._direct_until = 0.0
+    device._relative_worker = None
+    device._relative_faulted = False
+    device._relative_last_result = None
     device.bridge = types.SimpleNamespace(
         _state_topic="/bunker_mini/state/motor_state",
         _battery_topic="/bunker_mini/state/battery",
@@ -191,7 +194,8 @@ def test_base_drive_accepts_configured_velocity_limits():
 
 def test_sensor_cards_expose_one_navi_compatible_odometry_port():
     cards = {card["name"]: card for card in _bare_device().get_tools()}
-    assert set(cards) == {"motor_state", "battery", "remote_controller", "odom", "base_drive", "bunker_servo"}
+    assert set(cards) == {"motor_state", "battery", "remote_controller", "odom", "base_drive",
+                          "loco_relative_move", "bunker_servo"}
     odom_ports = cards["odom"]["topic_out"]
     assert odom_ports == [{"topic": "/bunker_mini/state/odom", "format": "state/odom"}]
 

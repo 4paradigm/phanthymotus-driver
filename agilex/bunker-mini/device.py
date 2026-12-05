@@ -17,14 +17,194 @@ from common.odom import build_interface, build_sample
 from common.vendor_runtime import tool
 from dds_bridge import BunkerDDSBridge
 import protocol
+from relative_math import (BunkerPoseTracker, BunkerRelativeController,
+                           ControllerError, ControllerStalled, FeedbackInvalid,
+                           FeedbackMissing, MotionSafety, OdomReset,
+                           PositionResidual, SafetyViolation, wrap)
 
 MOVE_MIN_DURATION_S = 0.05
 MOVE_MAX_DURATION_S = 10.0
 MOVE_COMPLETION_TIMEOUT_S = 20
 
+RELATIVE_TOOL = "loco_relative_move"
+RELATIVE_COMPLETION_TIMEOUT_S = 300
+RELATIVE_ANGLES_DEG = (0, 30, 60, 90, 180)
+RELATIVE_MIN_X_M = 0.3
+RELATIVE_MAX_X_M = 5.0
+RELATIVE_BASELINE_TIMEOUT_S = 1.0
+RELATIVE_JOIN_TIMEOUT_S = 4.0
+# Stop confirmation from raw track counters over a window, independent of the
+# calibrated wheel track: <=10 mm per track and <=14 mm differential in 0.5 s
+# (~0.02 m/s and ~0.05 rad/s at the nominal Mini track width).
+STOP_WINDOW_S = 0.5
+STOP_WHEEL_TOL_MM = 10
+STOP_DIFF_TOL_MM = 14
+STOP_LINEAR_TOL_M_S = 0.02
+FEEDBACK_FRESH_MS = 500
+
+RELATIVE_DEFAULTS = {
+    "distance_scale": 1.0,
+    "speed_m_s": 0.3,
+    "min_speed_m_s": 0.08,
+    "yaw_speed_deg_s": 25.0,
+    "min_yaw_speed_deg_s": 10.0,
+    "reverse_correction_speed_m_s": 0.08,
+    "position_tolerance_m": 0.08,
+    "angle_tolerance_deg": 5.0,
+    "settle_s": 0.5,
+    "max_corrections": 2,
+    "loop_hz": 20.0,
+    "lease_s": 0.3,
+    "max_motion_s": 120.0,
+    "stall_s": 10.0,
+    "stop_confirm_timeout_s": 2.0,
+    "stop_lead_s": 0.0,
+}
+
+# BunkerCAN.target_status()["cancel_reason"] -> result safety_reason.
+CAN_CANCEL_REASONS = {
+    "chassis feedback became stale": "feedback_stale",
+    "critical chassis fault appeared": "chassis_fault",
+    "chassis entered abnormal or e-stop state": "estop",
+    "chassis left CAN control mode": "control_mode_lost",
+    "motion lease expired": "lease_expired",
+    "CAN command transmission failed": "can_tx_error",
+    "motion stopped": "stopped_externally",
+}
+
+# Precision/progress failures are reported but not latched; retry is allowed.
+NON_LATCHING_REASONS = {"position_residual", "stalled", "timeout"}
+
 
 class MotionSafetyCancellation(RuntimeError):
     pass
+
+
+class RelativeAbort(RuntimeError):
+    def __init__(self, reason: str, message: str = ""):
+        super().__init__(message or reason)
+        self.reason = reason
+
+
+def _classify_can_error(exc: Exception) -> str:
+    """Map set_target/validate_target failures to a stable safety_reason."""
+    if isinstance(exc, ValueError):
+        return "command_rejected"
+    message = str(exc)
+    if "stale" in message or "missing" in message:
+        return "feedback_stale"
+    if "故障位" in message:
+        return "chassis_fault"
+    if "急停" in message:
+        return "estop"
+    if "CAN 控制模式" in message:
+        return "control_mode_lost"
+    if "CAN bus" in message:
+        return "can_tx_error"
+    return "can_error"
+
+
+def _as_float(value) -> float | None:
+    """Finite float from a config/env value, else None (bools rejected)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _positive(value, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{RELATIVE_TOOL}.{name} must be a finite number > 0")
+    return float(value)
+
+
+def _relative_settings(config: dict) -> dict:
+    """Validate the loco_relative_move config block. Fails closed on wheel_track_m."""
+    block = config.get(RELATIVE_TOOL) or {}
+    if not isinstance(block, dict):
+        raise ValueError(f"{RELATIVE_TOOL} config must be a mapping")
+    unknown = set(block) - set(RELATIVE_DEFAULTS) - {"wheel_track_m", "calibrated", "safety"}
+    if unknown:
+        raise ValueError(f"{RELATIVE_TOOL}: unknown config keys {sorted(unknown)}")
+    settings = {**RELATIVE_DEFAULTS, **{k: v for k, v in block.items()
+                                         if k in RELATIVE_DEFAULTS}}
+    track = _as_float(os.environ.get("BUNKER_WHEEL_TRACK_M") or block.get("wheel_track_m"))
+    scale = _as_float(os.environ.get("BUNKER_DISTANCE_SCALE") or settings["distance_scale"])
+    if track is None or track <= 0:
+        raise RuntimeError(
+            f"{RELATIVE_TOOL}.wheel_track_m is not configured (> 0 required); "
+            "calibrate the effective track width before moving")
+    if scale is None or not 0.5 <= scale <= 1.5:
+        raise ValueError(f"{RELATIVE_TOOL}.distance_scale must be in [0.5, 1.5]")
+
+    out = {"wheel_track_m": track, "distance_scale": scale}
+    for key in RELATIVE_DEFAULTS:
+        if key in ("distance_scale", "max_corrections", "stop_lead_s"):
+            continue
+        out[key] = _positive(settings[key], key)
+    lead = _as_float(settings["stop_lead_s"])
+    if isinstance(settings["stop_lead_s"], str) or lead is None or not 0 <= lead <= 2.0:
+        raise ValueError(f"{RELATIVE_TOOL}.stop_lead_s must be a number in [0, 2]")
+    out["stop_lead_s"] = lead
+    corrections = settings["max_corrections"]
+    if isinstance(corrections, bool) or not isinstance(corrections, int) or corrections < 0:
+        raise ValueError(f"{RELATIVE_TOOL}.max_corrections must be an integer >= 0")
+    out["max_corrections"] = corrections
+    if out["lease_s"] <= 1.0 / out["loop_hz"]:
+        raise ValueError(f"{RELATIVE_TOOL}.lease_s must exceed one control period")
+
+    max_linear = float(config.get("max_linear_m_s", 1.0))
+    max_yaw = float(config.get("max_angular_deg_s", 60.0))
+    if not out["min_speed_m_s"] <= out["speed_m_s"] <= max_linear:
+        raise ValueError(f"{RELATIVE_TOOL}: need min_speed_m_s <= speed_m_s <= max_linear_m_s")
+    if out["reverse_correction_speed_m_s"] > out["speed_m_s"]:
+        raise ValueError(f"{RELATIVE_TOOL}: reverse_correction_speed_m_s must be <= speed_m_s")
+    if not out["min_yaw_speed_deg_s"] <= out["yaw_speed_deg_s"] <= max_yaw:
+        raise ValueError(
+            f"{RELATIVE_TOOL}: need min_yaw_speed_deg_s <= yaw_speed_deg_s <= max_angular_deg_s")
+
+    safety = block.get("safety") or {}
+    if not isinstance(safety, dict):
+        raise ValueError(f"{RELATIVE_TOOL}.safety must be a mapping")
+    out["safety"] = dict(safety)
+    # Validate safety settings now, before any CAN traffic.
+    MotionSafety(out["speed_m_s"], math.radians(out["yaw_speed_deg_s"]), out["safety"])
+    out["calibrated"] = block.get("calibrated") is True
+    return out
+
+
+def _plan_relative(args: dict) -> dict:
+    """Validate move(x, angle, direction) without touching hardware."""
+    def number(value, name):
+        if isinstance(value, bool):
+            raise ValueError(f"{name} must be a number")
+        try:
+            result = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{name} must be a number") from None
+        if not math.isfinite(result):
+            raise ValueError(f"{name} must be finite")
+        return result
+
+    x = number(args.get("x", 0), "x")
+    if x != 0 and not RELATIVE_MIN_X_M <= x <= RELATIVE_MAX_X_M:
+        raise ValueError(
+            f"x must be 0 or between {RELATIVE_MIN_X_M:g} and {RELATIVE_MAX_X_M:g} m; "
+            "reverse is not supported (use angle=180 or base_drive)")
+    angle = number(args.get("angle", 0), "angle")
+    if angle not in RELATIVE_ANGLES_DEG:
+        raise ValueError(f"angle must be one of {list(RELATIVE_ANGLES_DEG)} degrees")
+    direction = args.get("direction", "left")
+    if direction not in ("left", "right"):
+        raise ValueError("direction must be 'left' or 'right'")
+    sign = 1.0 if direction == "left" else -1.0
+    return {"x": x, "angle_deg": int(angle), "direction": direction,
+            "angle_rad": sign * math.radians(angle),
+            "noop": x == 0 and angle == 0}
 
 
 def _validate_move_duration(value) -> float:
@@ -38,7 +218,8 @@ def _validate_move_duration(value) -> float:
     return float(value)
 
 
-def _acp_notify(action_id: str, status: str, result: dict) -> None:
+def _acp_notify(action_id: str, status: str, result: dict,
+                tool: str = "base_drive") -> None:
     url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
     context = ssl.create_default_context()
     context.check_hostname = False
@@ -47,7 +228,7 @@ def _acp_notify(action_id: str, status: str, result: dict) -> None:
         "action_id": action_id,
         "status": status,
         "result": result,
-        "tool": "base_drive",
+        "tool": tool,
         "ts": time.time(),
     }).encode()
     request = urllib.request.Request(
@@ -75,6 +256,9 @@ class BunkerMiniDevice:
         self._motion_lock = threading.Lock()
         self._active_move_id = None
         self._active_move_stop = None
+        self._relative_worker = None
+        self._relative_faulted = False
+        self._relative_last_result = None
         self.servo = BunkerServo(self)
 
     def start(self):
@@ -89,6 +273,12 @@ class BunkerMiniDevice:
 
     def stop(self):
         self._stop.set()
+        # Cancel and join the closed-loop worker before tearing down CAN so no
+        # thread is left calling set_target on a closing bus.
+        try:
+            self._stop_relative(lifecycle=True, confirm=False)
+        except Exception as exc:
+            print(f"[{RELATIVE_TOOL}] shutdown stop failed ({type(exc).__name__})", flush=True)
         if self._state_thread:
             self._state_thread.join(timeout=2)
         self.servo.dispatch("stop", {})
@@ -266,6 +456,411 @@ class BunkerMiniDevice:
                     self._direct_until = 0.0
         _acp_notify(action_id, status, result)
 
+    # ------------------------------------------------------------------
+    # loco_relative_move: closed-loop forward distance + heading change
+    # ------------------------------------------------------------------
+
+    def _relative_tool(self):
+        schema = {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {"type": "string", "enum": ["move", "stop_move"]},
+                "x": {"type": "number", "title": "Forward distance (m)", "default": 0,
+                      "minimum": 0, "maximum": RELATIVE_MAX_X_M,
+                      "description": "Forward distance in the starting body frame. "
+                                     "0 = no translation; otherwise 0.3-5 m. "
+                                     "Negative values (reverse) are not supported."},
+                "angle": {"type": "integer", "title": "Heading change (deg)",
+                          "enum": list(RELATIVE_ANGLES_DEG), "default": 0,
+                          "description": "Final heading change from the starting heading; "
+                                         "the sign is chosen by direction."},
+                "direction": {"type": "string", "enum": ["left", "right"],
+                              "default": "left",
+                              "description": "left = counter-clockwise, right = clockwise."},
+            },
+            "x-action-params": {
+                "move": {"params": ["x", "angle", "direction"],
+                         "description": "Drive x metres forward, then turn by angle; "
+                                        "max 120 s; may make small reverse corrections "
+                                        "to meet the position tolerance."},
+                "stop_move": {"params": [],
+                              "description": "Cancel the goal and stop immediately; also "
+                                             "clears a latched fault once the stop is confirmed."},
+            },
+            "x-resource": "base",
+            "x-completion": {"actions": ["move"],
+                             "timeout": RELATIVE_COMPLETION_TIMEOUT_S},
+            "x-hooks": {"on_interrupt_motion": {"action": "stop_move"},
+                        "on_interrupt_all": {"action": "stop_move"}},
+        }
+        description = (
+            "Closed-loop relative forward motion and heading change for the Bunker "
+            "Mini 2.0 tracked base, using left/right track "
+            "odometry only. No map, no absolute coordinates, no obstacle avoidance, "
+            "no lateral motion. Drives x metres forward in the starting body frame, "
+            "settles, then turns by angle in the requested direction; re-checks the "
+            "position after turning and corrects up to two times. Completes only when "
+            "within 8 cm and 5 degrees and the stop is confirmed by fresh feedback. "
+            "Stops and latches on stale feedback, odometry jumps, overspeed, CAN "
+            "watchdog cancellation, control-mode loss or e-stop. Requires a calibrated "
+            "wheel_track_m. Reverse is not exposed: use angle=180 to turn around, or "
+            "base_drive for short open-loop backing. bunker_servo stays paused afterwards.")
+        return tool(RELATIVE_TOOL, "actuator", description, schema)
+
+    def _relative_active(self) -> bool:
+        worker = self._relative_worker
+        return worker is not None and worker.is_alive()
+
+    def _dispatch_relative(self, action, args):
+        if action == "start":
+            return {"state": "ready"}
+        if action == "stop":
+            return self._stop_relative(lifecycle=True)
+        if action == "stop_move":
+            return self._stop_relative()
+        if action == "info":
+            calibrated = (self.config.get(RELATIVE_TOOL) or {}).get("calibrated") is True
+            return {"state": "moving" if self._relative_active()
+                    else "faulted" if self._relative_faulted else "idle",
+                    "faulted": self._relative_faulted,
+                    "calibrated": calibrated,
+                    "last_result": self._relative_last_result}
+        if action != "move":
+            raise ValueError(f"unknown {RELATIVE_TOOL} action: {action}")
+
+        # Everything below until the lock runs without producing a CAN target.
+        plan = _plan_relative(args)
+        if plan["noop"]:
+            return {"state": "idle", "noop": True}
+        if not self._motion_enabled:
+            raise RuntimeError("movement is disabled by BUNKER_MOTION_ENABLED=0")
+        if self._relative_faulted:
+            return {"error": f"{RELATIVE_TOOL} is faulted; call stop_move to confirm "
+                             "the stop and clear the fault before moving again"}
+        settings = _relative_settings(self.config)  # fails closed without wheel_track_m
+        if not settings["calibrated"]:
+            return {"error": f"{RELATIVE_TOOL} is not calibrated; run the on-site "
+                             "track-width/distance calibration, set wheel_track_m/"
+                             "distance_scale and calibrated: true, then redeploy before "
+                             "calling move"}
+
+        action_id = f"bunker_relative_{uuid4().hex[:12]}"
+        stop_event, busy = self._reserve_move(
+            action_id, "base is busy: a timed move or relative move is already running",
+            refuse_if_faulted=True)
+        if stop_event is None:
+            return {"error": busy}
+        try:
+            # Mode negotiation can take up to 2 s. The move is already
+            # registered, so a stop arriving now cancels it.
+            self.can.request_control_mode(protocol.CONTROL_CAN)
+            self.can.validate_target(0.0, 0.0)
+            if not self._commit_move(action_id, stop_event):
+                return {"state": "cancelled", "reason": "stopped before motion started"}
+            worker = threading.Thread(target=self._run_relative,
+                                      args=(action_id, stop_event, plan, settings),
+                                      daemon=True, name="bunker-relative-move")
+            self._relative_worker = worker
+            worker.start()
+        except Exception:
+            self._release_move(action_id)
+            with self._motion_lock:
+                if self._relative_worker is not None and not self._relative_worker.is_alive():
+                    self._relative_worker = None
+            raise
+        return {"state": "moving", "action_id": action_id, "control": "closed_loop",
+                "target": {"x": plan["x"], "angle_deg": plan["angle_deg"],
+                           "direction": plan["direction"]}}
+
+    def _reserve_move(self, action_id: str, busy_message: str,
+                      refuse_if_faulted: bool = False):
+        """Register a move before any slow negotiation so stop can cancel it.
+
+        Returns (stop_event, None) or (None, error message). While reserved,
+        base_drive / loco_relative_move report busy and bunker_servo ignores
+        commands; no velocity target is set yet.
+        """
+        with self._motion_lock:
+            if self._active_move_id is not None:
+                return None, busy_message
+            if refuse_if_faulted and self._relative_faulted:
+                return None, f"{RELATIVE_TOOL} is faulted; call stop_move first"
+            stop_event = threading.Event()
+            self._active_move_id = action_id
+            self._active_move_stop = stop_event
+            return stop_event, None
+
+    def _commit_move(self, action_id: str, stop_event: threading.Event,
+                     duration: float | None = None) -> bool:
+        """Take over the base after negotiation; False if stopped meanwhile."""
+        with self._motion_lock:
+            if stop_event.is_set() or self._active_move_id != action_id:
+                if self._active_move_id == action_id:
+                    self._active_move_id = None
+                    self._active_move_stop = None
+                return False
+            self.servo.pause_locked()
+            self.can.stop_motion()
+            if duration is not None:
+                self._direct_until = time.monotonic() + duration
+            return True
+
+    def _release_move(self, action_id: str) -> None:
+        with self._motion_lock:
+            if self._active_move_id == action_id:
+                self._active_move_id = None
+                self._active_move_stop = None
+                self._direct_until = 0.0
+
+    def _stop_relative(self, lifecycle: bool = False, confirm: bool = True) -> dict:
+        """Stop the base. Any active move (relative or timed) is cancelled."""
+        with self._motion_lock:
+            self.servo.pause_locked()
+            active_id = self._active_move_id
+            if self._active_move_stop is not None:
+                # The worker re-checks this under the same lock before every
+                # set_target, so no velocity can follow this point.
+                self._active_move_stop.set()
+            self._direct_until = 0.0
+            zero = self.can.stop_motion()
+            worker = self._relative_worker
+        result = {"zero_command_sent": bool(zero.get("zero_command_sent", False))}
+
+        if worker is not None and worker.is_alive() \
+                and worker is not threading.current_thread():
+            if not lifecycle:
+                # Final outcome (cancelled + stop confirmation) arrives via ACP.
+                return {**result, "state": "stopping", "action_id": active_id}
+            # Join outside _motion_lock: the worker takes it to clear its id.
+            worker.join(timeout=RELATIVE_JOIN_TIMEOUT_S)
+            if worker.is_alive():
+                return {**result, "state": "idle", "warning": "relative worker still exiting"}
+
+        if self._relative_faulted and confirm:
+            confirmed = self._confirm_stopped()
+            if confirmed:
+                self._relative_faulted = False
+            result.update(stop_confirmed_by_feedback=confirmed,
+                          faulted=self._relative_faulted)
+        return {**result, "state": "idle"}
+
+    def _confirm_stopped(self, timeout_s: float = 2.0) -> bool:
+        """True once fresh track counters stay still for STOP_WINDOW_S.
+
+        Uses raw counters (not the calibrated pose), so it also works after an
+        odometry fault. A frozen sequence number never confirms.
+        """
+        deadline = time.monotonic() + timeout_s
+        reference = None  # (t, seq, left, right)
+        device_stop = getattr(self, "_stop", None)
+        while time.monotonic() < deadline:
+            if device_stop is not None and device_stop.is_set():
+                return False
+            snapshot = self.can.snapshot()
+            now = time.monotonic()
+            raw = snapshot.get("wheel_odometry_raw")
+            age = snapshot.get("wheel_odometry_age_ms")
+            seq = snapshot.get("wheel_odometry_seq")
+            motion = snapshot.get("motion_state") or {}
+            motion_age = snapshot.get("motion_state_age_ms")
+            moving = motion_age is not None and motion_age <= FEEDBACK_FRESH_MS and \
+                abs(motion.get("linear_velocity_m_s") or 0.0) > STOP_LINEAR_TOL_M_S
+            if not raw or age is None or age > FEEDBACK_FRESH_MS or seq is None or moving:
+                reference = None
+            else:
+                left, right = raw["left_wheel_mm"], raw["right_wheel_mm"]
+                if reference is None:
+                    reference = (now, seq, left, right)
+                else:
+                    d_left, d_right = left - reference[2], right - reference[3]
+                    if abs(d_left) > STOP_WHEEL_TOL_MM or abs(d_right) > STOP_WHEEL_TOL_MM \
+                            or abs(d_right - d_left) > STOP_DIFF_TOL_MM:
+                        reference = (now, seq, left, right)
+                    elif seq != reference[1] and now - reference[0] >= STOP_WINDOW_S:
+                        return True
+            time.sleep(0.02)
+        return False
+
+    def _relative_baseline(self, tracker, stop_event) -> dict:
+        deadline = time.monotonic() + RELATIVE_BASELINE_TIMEOUT_S
+        while not stop_event.is_set():
+            snapshot = self.can.snapshot()
+            age = snapshot.get("wheel_odometry_age_ms")
+            if snapshot.get("wheel_odometry_raw") and age is not None \
+                    and age <= FEEDBACK_FRESH_MS:
+                return tracker.update(snapshot, time.monotonic())
+            if time.monotonic() >= deadline:
+                raise RelativeAbort("feedback_missing",
+                                    "no fresh wheel-odometry (0x311) feedback")
+            stop_event.wait(0.02)
+        return None
+
+    def _run_relative(self, action_id: str, stop_event: threading.Event,
+                      plan: dict, settings: dict) -> None:
+        status, reason, message = "error", None, ""
+        controller = None
+        target_started = False
+        commanded = False  # any velocity target ever issued by this action
+        stop_confirmed = False
+        started_at = time.monotonic()
+        period = 1.0 / settings["loop_hz"]
+        try:
+            tracker = BunkerPoseTracker(settings["wheel_track_m"], settings["distance_scale"])
+            pose = self._relative_baseline(tracker, stop_event)
+            if pose is None:
+                raise RelativeAbort("cancelled")
+            now = time.monotonic()
+            yaw_speed = math.radians(settings["yaw_speed_deg_s"])
+            safety = MotionSafety(settings["speed_m_s"], yaw_speed, settings["safety"])
+            controller = BunkerRelativeController(
+                pose, plan["x"], plan["angle_rad"],
+                settings["speed_m_s"], settings["min_speed_m_s"],
+                yaw_speed, math.radians(settings["min_yaw_speed_deg_s"]), now,
+                reverse_speed=settings["reverse_correction_speed_m_s"],
+                position_tolerance=settings["position_tolerance_m"],
+                angle_tolerance=math.radians(settings["angle_tolerance_deg"]),
+                settle_s=settings["settle_s"], stall_s=settings["stall_s"],
+                stop_lead_s=settings["stop_lead_s"],
+                max_corrections=settings["max_corrections"],
+                deadline=now + settings["max_motion_s"])
+            safety.check(pose, now)
+
+            while True:
+                # --- closed loop until the controller reports done ---------
+                while True:
+                    tick = time.monotonic()
+                    if stop_event.is_set():
+                        raise RelativeAbort("cancelled")
+                    if target_started:
+                        # Read the watchdog reason BEFORE renewing: set_target
+                        # clears _target_cancel_reason.
+                        target_state = self.can.target_status()
+                        cancel = target_state.get("cancel_reason")
+                        if stop_event.is_set():
+                            raise RelativeAbort("cancelled")
+                        if target_state.get("last_tx_error"):
+                            raise RelativeAbort("can_tx_error", "CAN command transmission failed")
+                        if cancel:
+                            raise RelativeAbort(CAN_CANCEL_REASONS.get(cancel, "can_cancelled"),
+                                                cancel)
+                        if not target_state.get("active"):
+                            raise RelativeAbort("lease_expired", "motion lease expired")
+                    now = time.monotonic()
+                    pose = tracker.update(self.can.snapshot(), now)
+                    safety.check(pose, now)
+                    vx, vyaw, done = controller.step(pose, now)
+                    if done:
+                        break
+                    with self._motion_lock:
+                        if stop_event.is_set():
+                            raise RelativeAbort("cancelled")
+                        self.can.set_target(vx, vyaw, lease_s=settings["lease_s"])
+                        target_started = True
+                        commanded = True
+                    stop_event.wait(max(0.0, period - (time.monotonic() - tick)))
+
+                # --- goal reached: stop, confirm, re-measure ---------------
+                with self._motion_lock:
+                    self.can.stop_motion()
+                    target_started = False
+                stop_confirmed = self._confirm_stopped(settings["stop_confirm_timeout_s"])
+                if stop_event.is_set():
+                    raise RelativeAbort("cancelled")
+                if not stop_confirmed:
+                    raise RelativeAbort("stop_unconfirmed",
+                                        "could not confirm standstill from fresh feedback")
+                now = time.monotonic()
+                pose = tracker.update(self.can.snapshot(), now)
+                safety.check(pose, now)
+                if not controller.reopen(pose, now):
+                    status = "completed"
+                    break
+                stop_confirmed = False
+        except RelativeAbort as exc:
+            reason, message = exc.reason, str(exc)
+        except SafetyViolation as exc:
+            reason, message = exc.reason, str(exc)
+        except OdomReset as exc:
+            reason, message = "odom_reset", str(exc)
+        except FeedbackMissing as exc:
+            reason, message = "feedback_missing", str(exc)
+        except FeedbackInvalid as exc:
+            reason, message = "feedback_invalid", str(exc)
+        except (PositionResidual, ControllerStalled, ControllerError) as exc:
+            reason, message = exc.reason, str(exc)
+        except (ValueError, RuntimeError) as exc:
+            # set_target / validate_target refusals (live chassis state, limits).
+            reason, message = _classify_can_error(exc), str(exc)
+        except Exception as exc:  # never let the worker die silently
+            reason, message = "internal_error", type(exc).__name__
+
+        if status != "completed":
+            status = "cancelled" if stop_event.is_set() else "error"
+            if status == "cancelled":
+                reason = None if reason == "cancelled" else reason
+            try:
+                with self._motion_lock:
+                    self.can.stop_motion()
+            except Exception:
+                pass
+            if commanded and not stop_confirmed:
+                try:
+                    stop_confirmed = self._confirm_stopped(settings["stop_confirm_timeout_s"])
+                except Exception:
+                    stop_confirmed = False
+
+        # Latch only if this action actually drove the base and either hit a
+        # safety condition or could not prove it stopped.
+        latch = commanded and (
+            (status == "error" and reason not in NON_LATCHING_REASONS) or not stop_confirmed)
+        result = self._relative_summary(status, reason, message, controller, plan,
+                                        settings, stop_confirmed, started_at)
+        result["commanded"] = commanded
+        with self._motion_lock:
+            if latch:
+                self._relative_faulted = True
+            self._relative_last_result = result
+            if self._active_move_id == action_id:
+                self._active_move_id = None
+                self._active_move_stop = None
+        if status != "completed":
+            # One line per finished action; no per-tick logging.
+            print(f"[{RELATIVE_TOOL}] {action_id} {status} "
+                  f"reason={reason or '-'} latched={latch}", flush=True)
+        _acp_notify(action_id, status, result, tool=RELATIVE_TOOL)
+
+    @staticmethod
+    def _relative_summary(status, reason, message, controller, plan, settings,
+                          stop_confirmed, started_at) -> dict:
+        """Compact ACP result (Agent Core truncates large payloads)."""
+        result = {
+            "state": status,
+            "phase": None,
+            "position_error_m": None,
+            "angle_error_deg": None,
+            "iterations": 0,
+            "target": {"x": plan["x"],
+                       "yaw_deg": math.degrees(plan["angle_rad"])},
+            "stop_confirmed_by_feedback": bool(stop_confirmed),
+            "odom_source": "wheel_odometry",
+            "calibrated": settings["calibrated"],
+            "wheel_track_m": settings["wheel_track_m"],
+            "distance_scale": settings["distance_scale"],
+            "elapsed_s": round(time.monotonic() - started_at, 2),
+        }
+        if controller is not None:
+            error = controller.error
+            result["phase"] = error.get("phase")
+            result["position_error_m"] = round(error["position_error_m"], 3)
+            result["angle_error_deg"] = round(abs(error["angle_error_deg"]), 2)
+            result["iterations"] = controller.corrections
+        if reason:
+            result["safety_reason"] = reason
+        if message and status == "error":
+            result["message"] = message[:120]
+        return result
+
     def get_tools(self):
         max_linear = float(self.config.get("max_linear_m_s", 1.0))
         max_yaw_deg_s = float(self.config.get("max_angular_deg_s", 60.0))
@@ -305,11 +900,14 @@ class BunkerMiniDevice:
             tool("odom", "sensor", "Measured Bunker Mini odometry",
                  topic_out=odom_topics),
             tool("base_drive", "actuator", "Guarded Bunker Mini base movement", schema),
+            self._relative_tool(),
             self.servo.get_tool(),
         ]
 
     def dispatch(self, action, args):
         tool_name = args.get("_tool_name", "base_drive")
+        if tool_name == RELATIVE_TOOL:
+            return self._dispatch_relative(action, args)
         if tool_name == "bunker_servo":
             return self.servo.dispatch(action, args)
         if tool_name in ("motor_state", "battery", "remote_controller", "odom"):
@@ -358,25 +956,27 @@ class BunkerMiniDevice:
                 float(self.config.get("max_angular_deg_s", 60.0)))
             angular = BunkerCAN._limit(
                 math.radians(float(vyaw)), max_yaw_rad_s, "angular")
-            self.can.request_control_mode(protocol.CONTROL_CAN)
-            # Recheck live chassis state and configured bounds immediately
-            # before the target is registered, after mode negotiation.
-            linear, angular = self.can.validate_target(linear, angular)
             action_id = f"bunker_move_{uuid4().hex[:12]}"
-            stop_event = threading.Event()
-            with self._motion_lock:
-                if self._active_move_id is not None:
-                    return {"error": "a timed base move is already running"}
-                self.servo.pause_locked()
-                self.can.stop_motion()
-                self._direct_until = time.monotonic() + duration
-                self._active_move_id = action_id
-                self._active_move_stop = stop_event
-            worker = threading.Thread(
-                target=self._run_move,
-                args=(action_id, stop_event, linear, angular, duration),
-                daemon=True, name="bunker-timed-move")
-            worker.start()
+            stop_event, busy = self._reserve_move(action_id, "a timed base move is already running")
+            if stop_event is None:
+                return {"error": busy}
+            try:
+                # Registered before the (up to 2 s) mode negotiation so a stop
+                # arriving meanwhile cancels this move.
+                self.can.request_control_mode(protocol.CONTROL_CAN)
+                # Recheck live chassis state and configured bounds immediately
+                # before the target is registered, after mode negotiation.
+                linear, angular = self.can.validate_target(linear, angular)
+                if not self._commit_move(action_id, stop_event, duration):
+                    return {"state": "cancelled", "reason": "stopped before motion started"}
+                worker = threading.Thread(
+                    target=self._run_move,
+                    args=(action_id, stop_event, linear, angular, duration),
+                    daemon=True, name="bunker-timed-move")
+                worker.start()
+            except Exception:
+                self._release_move(action_id)
+                raise
             return {"state": "running", "action_id": action_id,
                     "duration_s": duration, "vyaw_deg_s": float(vyaw)}
         raise ValueError(f"unknown base_drive action: {action}")
