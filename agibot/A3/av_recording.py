@@ -103,16 +103,23 @@ def prepare_frames(directory, frames, duration_s):
     return directory / "%06d.jpg"
 
 
-def encoder_command(images, audio, output, duration_s):
-    return ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
-            "-f", "image2", "-ts_from_file", "2", "-start_number", "0", "-i", str(images),
-            "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0",
-            "-vsync", "vfr", "-enc_time_base:v", "1:1000",
-            "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2",
-            "-x264-params", "fps=30/1:force-cfr=0",
-            "-pix_fmt", "yuv420p", "-video_track_timescale", "1000000",
-            "-c:a", "aac", "-b:a", "64k", "-t", str(duration_s),
-            "-movflags", "+faststart", str(output)]
+def encoder_command(images, audio, output, duration_s, crf=18):
+    """Build the ffmpeg mux command; *audio* is None for a video-only take."""
+    command = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+               "-f", "image2", "-ts_from_file", "2", "-start_number", "0", "-i", str(images)]
+    if audio is not None:
+        command += ["-i", str(audio), "-map", "0:v:0", "-map", "1:a:0"]
+    else:
+        command += ["-map", "0:v:0"]
+    command += ["-vsync", "vfr", "-enc_time_base:v", "1:1000",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
+                "-threads", "2",
+                "-x264-params", "fps=30/1:force-cfr=0",
+                "-pix_fmt", "yuv420p", "-video_track_timescale", "1000000"]
+    if audio is not None:
+        command += ["-c:a", "aac", "-b:a", "64k"]
+    command += ["-t", str(duration_s), "-movflags", "+faststart", str(output)]
+    return command
 
 
 def make_input_node(video_topic, audio_topic, buffer, context=None, subscribe_audio=True):
@@ -195,11 +202,11 @@ def _pump_audio_tap(tap, buffer, stop):
         buffer.put("audio", stamp_ns, data)
 
 
-def _open_node(host, buffer):
+def _open_node(host, buffer, collect_audio=True):
     """Create and attach the video node before any audio is consumed."""
     node = make_input_node(host.camera_topic, host.audio_topic, buffer,
                            context=host.context,
-                           subscribe_audio=host.audio_tap_register is None)
+                           subscribe_audio=collect_audio and host.audio_tap_register is None)
     host.executor.add_node(node)
     return node
 
@@ -215,12 +222,13 @@ def _close_node(host, node, buffer):
         node.destroy_node()
 
 
-def _encode(session, spool_dir, frames, output_dir):
+def _encode(session, spool_dir, frames, output_dir, audio_path=None):
     """Encode the spooled frames into a hidden temp MP4.
 
     Returns ``(final_path, temp_path)``; the caller publishes *temp_path* under
     *final_path*.  The encoder process is registered on the session so
-    :meth:`RecordingSlot.stop` can terminate it.
+    :meth:`RecordingSlot.stop` can terminate it. *audio_path* is None for a
+    video-only take.
     """
     if session.cancelled:
         raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
@@ -239,7 +247,7 @@ def _encode(session, spool_dir, frames, output_dir):
         if session.cancelled:
             raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
         process = subprocess.Popen(
-            encoder_command(images, spool_dir / "audio.wav", temp, session.duration_s),
+            encoder_command(images, audio_path, temp, session.duration_s),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
         session.set_process(process)
         encode_deadline = time.monotonic() + ENCODE_TIMEOUT_S
@@ -255,8 +263,15 @@ def _encode(session, spool_dir, frames, output_dir):
                 return path, temp
 
 
-def record_av(host, session):
-    """Collect JPEG/PCM, then mux H.264+AAC through ffmpeg."""
+def record_av(host, session, *, collect_audio=True, video_min_width=None,
+              video_wait_s=0.0, audio_meta=None):
+    """Collect JPEG/PCM, then mux H.264+AAC through ffmpeg.
+
+    ``collect_audio=False`` records video only (no microphone is usable).
+    ``video_min_width`` asks the collector to wait for the relay's high-quality
+    profile before opening the window. ``audio_meta`` carries the card's
+    microphone-probe facts into the result.
+    """
     buffer = InputBuffer()
     node = tap = tap_thread = None
     tap_stop = threading.Event()
@@ -264,8 +279,8 @@ def record_av(host, session):
     try:
         directory = host.output_dir / "videos"
         directory.mkdir(parents=True, exist_ok=True)
-        node = _open_node(host, buffer)
-        if host.audio_tap_register is not None:
+        node = _open_node(host, buffer, collect_audio)
+        if collect_audio and host.audio_tap_register is not None:
             tap = host.audio_tap_register()
             tap_thread = threading.Thread(
                 target=_pump_audio_tap, args=(tap, buffer, tap_stop),
@@ -274,9 +289,14 @@ def record_av(host, session):
         with tempfile.TemporaryDirectory(prefix=".av-", dir=str(directory)) as tmp:
             tmp = Path(tmp)
             result = collect(buffer, tmp, session.duration_s, session.cancel_event,
-                             origin_delay_s=RECORD_START_DELAY_S)
+                             origin_delay_s=RECORD_START_DELAY_S,
+                             collect_audio=collect_audio,
+                             tolerate_audio_interruptions=True,
+                             video_min_width=video_min_width,
+                             video_wait_s=video_wait_s)
             frames, audio_info = result.frames, result.audio_info
-            path, temp = _encode(session, tmp, frames, directory)
+            audio_path = (tmp / "audio.wav") if collect_audio else None
+            path, temp = _encode(session, tmp, frames, directory, audio_path)
             try:
                 sa.publish_file(temp, path)
             except FileExistsError:
@@ -284,12 +304,28 @@ def record_av(host, session):
             temp.unlink(missing_ok=True)
             session.set_path(str(path))
             complete = True
-        return {"ok": True, "media_type": "video", "file_path": str(path),
-                "include_audio": True, "video_timing": "vfr", "audio_codec": "aac",
-                "timestamp_source": "ros_publish_header",
-                "recorded_duration_s": session.duration_s, "frames": len(frames),
-                "captured_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-                **audio_info}
+        payload = {"ok": True, "media_type": "video", "file_path": str(path),
+                   "include_audio": bool(collect_audio), "video_timing": "vfr",
+                   "timestamp_source": "ros_publish_header",
+                   "recorded_duration_s": session.duration_s, "frames": len(frames),
+                   "captured_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                   "quality": getattr(result, "quality", None),
+                   "video_width": getattr(result, "video_width", None),
+                   "video_height": getattr(result, "video_height", None)}
+        if collect_audio:
+            payload["audio_codec"] = "aac"
+            if audio_info:
+                payload.update(audio_info)
+        else:
+            payload["audio_state"] = "disabled"
+        # The probe describes the microphone before the window opened; what the
+        # take actually received (interrupted, no_signal, where it stopped) is
+        # the fact the caller needs, so it wins over the probe's state.
+        collected_state = payload.pop("audio_state", None)
+        payload.update(audio_meta or {})
+        if collected_state is not None:
+            payload["audio_state"] = collected_state
+        return payload
     except Exception as exc:
         return {"ok": False, "code": getattr(exc, "code", "AV_RECORD_FAILED"), "message": str(exc)}
     finally:

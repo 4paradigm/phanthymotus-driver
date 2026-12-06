@@ -27,7 +27,28 @@ class Clock:
 
 @pytest.fixture
 def snapshot():
-    return importlib.import_module("agibot.A3.vision_capture")
+    module = importlib.import_module("agibot.A3.vision_capture")
+    made = []
+
+    original = module.VisionCapturePlugin
+
+    def tracking(*args, **kwargs):
+        card = original(*args, **kwargs)
+        made.append(card)
+        return card
+
+    module.VisionCapturePlugin = tracking
+    yield module
+    # 每条用例结束前停掉还在跑的录像线程并等它退出。ACP 事件在线程退出之前
+    # 送达，用例拿到事件就结束的话，线程会在 monkeypatch 撤销后继续执行
+    # _record_av，把真实的 av_recording 导入 sys.modules，让后面的录像绕开替身。
+    for card in made:
+        session = card._recorder._active
+        if session is None or session.finished:
+            continue
+        card.stop()
+        session.thread.join(3)
+    module.VisionCapturePlugin = original
 
 
 @pytest.fixture
@@ -185,17 +206,24 @@ def test_info_reports_frame_and_last_capture(snapshot, latest_frames, tmp_path):
     assert info["last_capture"]["status"] == "captured"
 
 
-def test_unknown_action_returns_none(snapshot, latest_frames, tmp_path):
+def test_unknown_action_returns_none(snapshot, latest_frames, tmp_path, monkeypatch, acp):
     card, _, _ = make_card(snapshot, latest_frames, tmp_path)
     # MCP 层把 None 翻成 -32601 Unknown tool；卡内不要再造一个错误形状。
     assert card.dispatch("move_base", {}) is None
     # start/stop 是 bundle 生命周期，不在 action table 里，但 dispatch 仍应答。
     assert card.dispatch("start", {}) == {"ok": True, "state": "ready"}
     # 二期录像现在合法：同步返回 queued，不是 None。
+    av = FakeAV()
+    monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
     rv = card.dispatch("record_video", {})
     assert rv["ok"] is True
     assert rv["state"] == "queued"
     card.response_sent(rv["action_id"])
+    # 等工作线程进入替身再结束用例；否则它可能在 monkeypatch 撤销后才执行
+    # _record_av，把真实的 av_recording 导入 sys.modules，污染后面的用例。
+    assert av.entered.wait(3)
+    av.release.set()
+    assert acp.get(timeout=3)["status"] == "completed"
 
 
 def test_tool_contract(snapshot, latest_frames):
@@ -258,8 +286,9 @@ class FakeAV:
         self.outcome = outcome or {"ok": True, "media_type": "video"}
         self.seen = []
 
-    def record_av(self, host, session):
+    def record_av(self, host, session, **kwargs):
         self.host = host
+        self.kwargs = kwargs
         self.seen.append(session)
         self.entered.set()
         while not self.release.wait(0.01):
@@ -372,9 +401,19 @@ def test_stop_cancels_the_recording(snapshot, latest_frames, tmp_path, monkeypat
     assert card.stop() == {"ok": True, "state": "idle"}
 
 
-def test_audio_option_is_validated(snapshot, latest_frames, tmp_path):
+def test_audio_option_is_validated(snapshot, latest_frames, tmp_path, monkeypatch, acp):
+    av = FakeAV()
+    monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
     card, _, _ = make_card(snapshot, latest_frames, tmp_path)
-    assert card.dispatch("record_video", {"include_audio": False})["code"] == "AUDIO_REQUIRED"
+    # 只录视频现在是合法请求。
+    accepted = card.dispatch("record_video", {"include_audio": False})
+    assert accepted["ok"] is True and accepted["include_audio"] is False
+    card.response_sent(accepted["action_id"])
+    assert av.entered.wait(3)
+    assert av.seen[0].include_audio is False
+    assert av.kwargs["collect_audio"] is False
+    av.release.set()
+    acp.get(timeout=3)
     assert card.dispatch("record_video", {"include_audio": "yes"})["code"] == "INVALID_AUDIO_OPTION"
 
 
@@ -399,3 +438,198 @@ def test_record_av_callbacks_exist_on_the_plugin(snapshot, latest_frames, tmp_pa
         assert hasattr(card, name), name
     assert card._camera_topic == "/agibot_a3/camera_chest_front_d457_rgb"
     assert card._audio_topic == "/agibot_a3/mic/audio"
+
+
+# -- 需求一/二：画质租约、拾音源探测 --
+
+def jpeg_with_size(width, height):
+    sof = b"\xff\xc0\x00\x11\x08" + height.to_bytes(2, "big") + width.to_bytes(2, "big")
+    return b"\xff\xd8" + sof + b"\x03" + b"\xff\xd9"
+
+
+HQ_CONFIG = {"enabled": True, "max_dimension": 1280, "quality": 70, "fps": 15,
+             "min_width": 1000, "wait_s": 0.2, "lease_s": 60,
+             "stream": "chest_front_d457_rgb"}
+
+
+def test_relay_lease_is_reference_counted_and_expires(tmp_path):
+    card_mod = importlib.import_module("agibot.A3.vision_capture")
+    path = tmp_path / "relay" / "hq.json"
+    now = [1000.0]
+    lease = card_mod.RelayLease(
+        path, "chest_front_d457_rgb",
+        {"max_dimension": 1280, "quality": 70, "fps": 15.0},
+        lease_s=30, clock=lambda: now[0])
+    lease.acquire()
+    payload = json.loads(path.read_text())
+    assert payload["streams"]["chest_front_d457_rgb"]["max_dimension"] == 1280
+    assert payload["expires_at"] == pytest.approx(1030.0)
+    lease.acquire()                    # 拍照录像同时持有
+    lease.release()
+    assert path.exists()               # 录像还在用
+    lease.release()
+    assert not path.exists()           # 最后一个租约释放后才撤销
+
+
+def test_photo_waits_for_hq_and_reports_dimensions(snapshot, latest_frames, tmp_path):
+    cache = latest_frames.LatestFrameCache()
+    nodes = SimpleNamespace(latest_frames=cache)
+    hq_path = tmp_path / "relay.json"
+    card = snapshot.VisionCapturePlugin(
+        nodes, {"output_dir": str(tmp_path / "cap"),
+                "hq": {**HQ_CONFIG, "request_path": str(hq_path)}})
+    assert cache.put(snapshot.FRAME_KEY, jpeg_with_size(1280, 720))
+    result = card.dispatch("capture_photo", {})
+    assert result["ok"] is True
+    assert result["quality"] == "hq"
+    assert (result["image_width"], result["image_height"]) == (1280, 720)
+    assert not hq_path.exists()
+
+
+def test_photo_falls_back_to_preview_when_hq_does_not_arrive(
+        snapshot, latest_frames, tmp_path):
+    cache = latest_frames.LatestFrameCache()
+    nodes = SimpleNamespace(latest_frames=cache)
+    hq_path = tmp_path / "relay.json"
+    card = snapshot.VisionCapturePlugin(
+        nodes, {"output_dir": str(tmp_path / "cap"),
+                "hq": {**HQ_CONFIG, "request_path": str(hq_path), "wait_s": 0.05}})
+    assert cache.put(snapshot.FRAME_KEY, jpeg_with_size(384, 216))
+    result = card.dispatch("capture_photo", {})
+    assert result["ok"] is True
+    assert result["quality"] == "preview"
+    assert (result["image_width"], result["image_height"]) == (384, 216)
+
+
+class FakeMicRpc:
+    def __init__(self, source):
+        self.source = source
+        self.set_calls = []
+
+    def get_mic_source(self):
+        return {"header": {"code": "0"}, "mic_source": self.source}
+
+    def set_mic_source(self, source):
+        self.set_calls.append(source)
+        self.source = source
+
+
+class TapHost:
+    """register_audio_tap hands out one pre-loaded queue per call."""
+
+    def __init__(self, samples):
+        self.samples = samples
+        self.calls = 0
+
+    def register_audio_tap(self):
+        tap = queue.Queue()
+        chunks = self.samples[self.calls] if self.calls < len(self.samples) else []
+        self.calls += 1
+        for chunk in chunks:
+            tap.put((time.time_ns(), chunk))
+        return tap
+
+    def unregister_audio_tap(self, tap):
+        pass
+
+
+def mic_nodes(frame_module, source, samples):
+    host = TapHost(samples)
+    return SimpleNamespace(
+        latest_frames=frame_module.LatestFrameCache(), rpc=FakeMicRpc(source),
+        register_audio_tap=host.register_audio_tap,
+        unregister_audio_tap=host.unregister_audio_tap)
+
+
+FAST_MIC = {"mic_probe": {"enabled": True, "window_s": 0.02, "settle_s": 0}}
+SILENCE = b"\0\0" * 160
+SIGNAL = b"\x20\x00" * 160
+
+
+def test_probe_keeps_a_live_source(snapshot, latest_frames, tmp_path):
+    nodes = mic_nodes(latest_frames, 1, [[SIGNAL]])
+    card = snapshot.VisionCapturePlugin(nodes, {"output_dir": str(tmp_path), **FAST_MIC})
+    probe = card._probe_mic()
+    assert probe["audio_state"] == "ok"
+    assert probe["audio_source"] == "external"
+    assert probe["audio_switched"] is False
+    assert nodes.rpc.set_calls == []
+
+
+def test_probe_switches_when_the_current_source_is_silent(snapshot, latest_frames, tmp_path):
+    nodes = mic_nodes(latest_frames, 0, [[SILENCE], [SIGNAL]])
+    card = snapshot.VisionCapturePlugin(nodes, {"output_dir": str(tmp_path), **FAST_MIC})
+    probe = card._probe_mic()
+    assert probe["audio_state"] == "ok"
+    assert probe["audio_source"] == "external"
+    assert probe["audio_switched"] is True
+    assert nodes.rpc.set_calls == [1]
+
+
+def test_probe_reports_no_signal_when_both_sources_are_silent(snapshot, latest_frames, tmp_path):
+    nodes = mic_nodes(latest_frames, 0, [[SILENCE], [SILENCE]])
+    card = snapshot.VisionCapturePlugin(nodes, {"output_dir": str(tmp_path), **FAST_MIC})
+    probe = card._probe_mic()
+    assert probe["audio_state"] == "no_signal"
+    assert probe["audio_source"] == "none"
+    # Neither microphone works: the HAL is put back, so ASR is not left on the other one.
+    assert probe["audio_switched"] is False
+    assert nodes.rpc.source == 0
+    assert nodes.rpc.set_calls == [1, 0]
+
+
+def test_probe_restores_the_source_when_the_switch_fails_halfway(
+        snapshot, latest_frames, tmp_path):
+    nodes = mic_nodes(latest_frames, 0, [[SILENCE]])
+    real_set = nodes.rpc.set_mic_source
+
+    def flaky_set(source):
+        if source == 1:
+            nodes.rpc.source = 1  # the HAL applies it, but the reply never arrives
+            raise TimeoutError("rpc timeout")
+        return real_set(source)
+
+    nodes.rpc.set_mic_source = flaky_set
+    card = snapshot.VisionCapturePlugin(nodes, {"output_dir": str(tmp_path), **FAST_MIC})
+    probe = card._probe_mic()
+    assert probe["audio_state"] == "no_signal"
+    assert "rpc timeout" in probe["audio_switch_error"]
+    # The HAL was left on the other microphone, so the probe puts it back.
+    assert "audio_restore_error" not in probe
+    assert nodes.rpc.source == 0
+    assert nodes.rpc.set_calls == [0]
+
+
+def test_recording_drops_audio_when_both_mics_are_silent(
+        snapshot, latest_frames, tmp_path, monkeypatch, acp):
+    av = FakeAV()
+    monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
+    nodes = mic_nodes(latest_frames, 0, [[SILENCE], [SILENCE]])
+    card = snapshot.VisionCapturePlugin(
+        nodes, {"output_dir": str(tmp_path / "cap"), **FAST_MIC})
+    queued = card.dispatch("record_video", {})
+    card.response_sent(queued["action_id"])
+    assert av.entered.wait(3)
+    assert av.kwargs["collect_audio"] is False
+    assert av.kwargs["audio_meta"]["audio_state"] == "no_signal"
+    av.release.set()
+    assert acp.get(timeout=3)["status"] == "completed"
+    info = card.dispatch("info", {})
+    assert info["last_mic_probe"]["audio_state"] == "no_signal"
+
+
+def test_recording_keeps_audio_when_probe_finds_a_live_source(
+        snapshot, latest_frames, tmp_path, monkeypatch, acp):
+    av = FakeAV()
+    print("\nKEEP-TEST av id", id(av), "fn", av.record_av, flush=True)
+    monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
+    nodes = mic_nodes(latest_frames, 1, [[SIGNAL]])
+    card = snapshot.VisionCapturePlugin(
+        nodes, {"output_dir": str(tmp_path / "cap"), **FAST_MIC})
+    queued = card.dispatch("record_video", {})
+    card.response_sent(queued["action_id"])
+    assert av.entered.wait(3)
+    assert av.kwargs["collect_audio"] is True
+    assert av.kwargs["audio_meta"]["audio_source"] == "external"
+    av.release.set()
+    assert acp.get(timeout=3)["status"] == "completed"

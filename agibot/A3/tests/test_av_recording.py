@@ -12,6 +12,7 @@ import queue
 import sys
 import threading
 import time
+import types
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import av_recording as av
@@ -306,7 +307,7 @@ def test_publish_failure_keeps_the_existing_recording(tmp_path, monkeypatch):
     temp = videos / ".video_20261202_000000_000000.deadbeef.mp4"
     temp.write_bytes(b"finished encode")
 
-    def fake_encode(session, spool_dir, frames, output_dir):
+    def fake_encode(session, spool_dir, frames, output_dir, audio_path=None):
         session.set_path(str(temp))
         return existing, temp
 
@@ -372,3 +373,108 @@ def test_record_av_subscribes_in_the_core_domain(tmp_path, monkeypatch):
     assert seen["context"] == "core-domain-context"
     assert result["ok"] is False
     assert "abort before collecting" in result["message"]
+
+
+# -- 需求一/二：无声录像、编码档位 --
+
+def test_encoder_command_video_only_has_no_audio_stream():
+    cmd = av.encoder_command(Path("/tmp/a.jpg"), None, Path("/tmp/out.mp4"), 10.0)
+    assert "aac" not in cmd
+    assert cmd.count("-i") == 1
+    assert "-map" in cmd and "1:a:0" not in cmd
+    assert "-crf" in cmd
+
+
+def test_video_only_recording_never_opens_the_audio_path(tmp_path, monkeypatch):
+    import types
+    started = {}
+    released = threading.Event()
+
+    def fake_collect(buffer, directory, duration_s, cancel, **kwargs):
+        assert kwargs["collect_audio"] is False
+        (directory / "000000.jpg").write_bytes(jpeg())
+        return types.SimpleNamespace(frames=[(0.0, "000000.jpg")], audio_info=None,
+                                     quality=None, video_width=384, video_height=216)
+
+    monkeypatch.setattr(av, "collect", fake_collect)
+
+    def fake_node(video_topic, audio_topic, buffer, context=None, subscribe_audio=True):
+        started["subscribe_audio"] = subscribe_audio
+        return types.SimpleNamespace(destroy_node=lambda: None)
+
+    monkeypatch.setattr(av, "make_input_node", fake_node)
+
+    class FakeProcess:
+        def __init__(self, cmd):
+            self.cmd = cmd
+            self.returncode = None
+
+        def poll(self):
+            if not released.is_set():
+                return None
+            Path(self.cmd[-1]).write_bytes(b"mp4")
+            self.returncode = 0
+            return 0
+
+    def fake_popen(cmd, **kwargs):
+        started["cmd"] = cmd
+        return FakeProcess(cmd)
+
+    monkeypatch.setattr(av.subprocess, "Popen", fake_popen)
+    host = av.RecordingHost(
+        output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
+        executor=types.SimpleNamespace(context=object(),
+                                       add_node=lambda node: None,
+                                       remove_node=lambda node: None),
+        terminate_encoder=lambda process: None,
+        remove_partial=lambda path: Path(path).unlink(missing_ok=True),
+        audio_tap_register=lambda: started.setdefault("tap_registered", True),
+        audio_tap_unregister=lambda tap: None)
+    result = {}
+    worker = threading.Thread(
+        target=lambda: result.update(av.record_av(
+            host, StubSession(), collect_audio=False)))
+    worker.start()
+    deadline = time.monotonic() + 3
+    while "cmd" not in started and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert "cmd" in started, "encoder never started"
+    assert started["subscribe_audio"] is False
+    assert "tap_registered" not in started
+    assert "aac" not in started["cmd"]
+    released.set()
+    worker.join(3)
+    assert result["ok"] is True
+    assert result["include_audio"] is False
+    assert result["audio_state"] == "disabled"
+
+
+def test_mid_take_interruption_wins_over_the_probe_state(tmp_path, monkeypatch):
+    """The probe said "ok" before the window; the take itself lost the mic."""
+    frames = [("videos/.av-x/000000.jpg", 0.0)]
+    collected = mc.CollectResult(
+        frames,
+        {"audio_samples": 16000, "audio_gap_s": 0.4, "audio_overlap_trim_s": 0.0,
+         "audio_state": "interrupted", "audio_interrupted_at_s": 3.2},
+        video_width=1280, video_height=720, quality="hq")
+    monkeypatch.setattr(av, "collect", lambda *args, **kwargs: collected)
+    spool = tmp_path / "videos" / ".av-x"
+    spool.mkdir(parents=True)
+    temp = spool / "a.mp4"
+    temp.write_bytes(b"mp4")
+    monkeypatch.setattr(av, "_encode", lambda *args, **kwargs: (tmp_path / "videos" / "a.mp4", temp))
+    monkeypatch.setattr(av, "_open_node", lambda *args, **kwargs: None)
+    monkeypatch.setattr(av, "_close_node", lambda *args, **kwargs: None)
+    host = types.SimpleNamespace(
+        output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
+        executor=None, context=None, audio_tap_register=None,
+        audio_tap_unregister=None, terminate_encoder=lambda process: None)
+    result = av.record_av(
+        host, StubSession(),
+        audio_meta={"audio_source": "external", "audio_state": "ok",
+                    "audio_switched": False})
+    assert result["ok"] is True
+    assert result["audio_state"] == "interrupted"
+    assert result["audio_interrupted_at_s"] == 3.2
+    assert result["audio_source"] == "external"  # the probe's facts survive
+    assert (result["quality"], result["video_width"]) == ("hq", 1280)

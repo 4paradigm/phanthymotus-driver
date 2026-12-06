@@ -103,3 +103,23 @@ def test_get_before_any_put_is_none(frames):
     cache, _ = make_cache(frames, camera_chest=True)
     assert cache.get("camera_chest") is None
     assert cache.age("camera_chest") is None
+
+
+def jpeg_with_size(width, height):
+    """Minimal baseline JPEG header: SOI, SOF0, dimensions, EOI."""
+    sof = b"\xff\xc0\x00\x11\x08" + height.to_bytes(2, "big") + width.to_bytes(2, "big")
+    return b"\xff\xd8" + sof + b"\x03" + b"\xff\xd9"
+
+
+def test_jpeg_dimensions_reads_the_sof_marker(frames):
+    assert frames.jpeg_dimensions(jpeg_with_size(384, 216)) == (384, 216)
+    assert frames.jpeg_dimensions(jpeg_with_size(1280, 720)) == (1280, 720)
+
+
+def test_jpeg_dimensions_rejects_non_jpeg_and_truncated(frames):
+    assert frames.jpeg_dimensions(b"not a jpeg") is None
+    assert frames.jpeg_dimensions(b"") is None
+    assert frames.jpeg_dimensions(b"\xff\xd8\xff\xc0\x00\x11\x08") is None
+    # A metadata segment (APP0) has to be skipped before the SOF header.
+    app0 = b"\xff\xe0\x00\x04\x00\x00"
+    assert frames.jpeg_dimensions(b"\xff\xd8" + app0 + jpeg_with_size(640, 480)[2:]) == (640, 480)

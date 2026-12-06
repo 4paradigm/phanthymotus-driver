@@ -240,3 +240,96 @@ class TestAudioRateMismatch:
             info = assembler.finish()
         assert info["audio_stretched_bursts"] > 0
         assert info["audio_gap_s"] < 0.10
+
+
+# -- 需求二：线性重采样、可选音频、录像档位确认 --
+
+def jpeg_with_size(width, height):
+    sof = b"\xff\xc0\x00\x11\x08" + height.to_bytes(2, "big") + width.to_bytes(2, "big")
+    return b"\xff\xd8" + sof + b"\x03" + b"\xff\xd9"
+
+
+def test_stretch_uses_linear_interpolation():
+    """两点斜坡拉到三点：中间值必须是插值，不是复制端点。"""
+    from array import array
+    import sys
+    samples = array("h", [0, 100])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    stretched = media_collect.AudioBurstAssembler._stretch(samples.tobytes(), 3)
+    values = array("h", stretched)
+    if sys.byteorder != "little":
+        values.byteswap()
+    assert list(values) == [0, 50, 100]
+
+
+def test_tolerant_audio_reports_no_signal_instead_of_failing(tmp_path):
+    origin = time.monotonic()
+    items = [_frame("video", 0.1, origin)]
+    for i in range(1, 60):
+        items.append(_frame("video", 0.1 + i * 0.033, origin))
+    buf = StubBuffer(items)
+    result = collect(buf, tmp_path, 1, threading.Event(),
+                     tolerate_audio_interruptions=True)
+    assert result.audio_info["audio_state"] == "no_signal"
+    assert result.audio_info["audio_gap_s"] > 0
+
+
+def test_tolerant_audio_marks_a_mid_take_gap(tmp_path):
+    origin = time.monotonic()
+    items = [
+        _frame("video", 0.0, origin),
+        _frame("audio", 0.0, origin),
+        _frame("audio", 0.1, origin),
+    ]
+    for i in range(1, 60):
+        items.append(_frame("video", i * 0.033, origin))
+    buf = StubBuffer(items)
+    result = collect(buf, tmp_path, 1, threading.Event(),
+                     tolerate_audio_interruptions=True)
+    assert result.audio_info["audio_state"] == "interrupted"
+    assert result.audio_info["audio_interrupted_at_s"] is not None
+
+
+def test_video_only_collect_skips_audio(tmp_path):
+    origin = time.monotonic()
+    items = [_frame("video", 0.0, origin)]
+    for i in range(1, 60):
+        items.append(_frame("video", i * 0.033, origin))
+    buf = StubBuffer(items)
+    result = collect(buf, tmp_path, 1, threading.Event(), collect_audio=False)
+    assert result.audio_info is None
+    assert result.frames
+    assert not (tmp_path / "audio.wav").exists()
+
+
+def test_hq_profile_waits_for_a_wide_frame(tmp_path):
+    origin = time.monotonic()
+    narrow = jpeg_with_size(384, 216)
+    wide = jpeg_with_size(1280, 720)
+    items = [
+        ("video", 0, narrow, origin, 0.0),
+        ("video", int(0.05e9), narrow, origin + 0.05, 0.0),
+        ("video", int(0.10e9), wide, origin + 0.10, 0.0),
+    ]
+    for i in range(1, 40):
+        items.append(("video", int((0.10 + i * 0.033) * 1e9), wide, origin + 0.10 + i * 0.033, 0.0))
+    buf = StubBuffer(items)
+    result = collect(buf, tmp_path, 1, threading.Event(),
+                     video_min_width=1000, video_wait_s=1.0, collect_audio=False)
+    assert result.quality == "hq"
+    assert (result.video_width, result.video_height) == (1280, 720)
+    assert result.audio_info is None
+
+
+def test_hq_profile_falls_back_to_preview(tmp_path):
+    origin = time.monotonic()
+    narrow = jpeg_with_size(384, 216)
+    items = [("video", 0, narrow, origin, 0.0)]
+    for i in range(1, 40):
+        items.append(("video", int(i * 0.033e9), narrow, origin + i * 0.033, 0.0))
+    buf = StubBuffer(items)
+    result = collect(buf, tmp_path, 1, threading.Event(),
+                     video_min_width=1000, video_wait_s=0.0, collect_audio=False)
+    assert result.quality == "preview"
+    assert (result.video_width, result.video_height) == (384, 216)

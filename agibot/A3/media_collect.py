@@ -14,6 +14,7 @@ fixture buffer.
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import time
 import wave
@@ -21,6 +22,11 @@ from array import array
 from collections import deque
 from pathlib import Path
 from typing import Protocol
+
+try:  # package import in the image; flat import in the offline tests
+    from .latest_frames import jpeg_dimensions
+except ImportError:  # pragma: no cover - flat import for offline tests
+    from latest_frames import jpeg_dimensions
 
 RATE = 16000
 MAX_GAP_S = 0.25
@@ -43,15 +49,27 @@ class FrameBuffer(Protocol):
 class CollectResult:
     """Immutable result of a successful collect."""
 
-    def __init__(self, frames: list[tuple[float, str]], audio_info: dict):
+    def __init__(self, frames: list[tuple[float, str]], audio_info, video_width=None,
+                 video_height=None, quality=None):
         self.frames = frames  # [(relative_s, filename), …]
-        self.audio_info = audio_info  # {audio_samples, audio_gap_s, …}
+        self.audio_info = audio_info  # {audio_samples, audio_gap_s, …} or None
+        self.video_width = video_width
+        self.video_height = video_height
+        self.quality = quality  # "hq" / "preview" / None (no profile requested)
 
 
 class AudioTimeline:
-    """Place PCM on the video clock, trimming overlap and bounding gap fill."""
+    """Place PCM on the video clock, trimming overlap and bounding gap fill.
 
-    def __init__(self, wav, origin_ns, duration_s):
+    ``tolerate_interruptions`` is the recording-card mode: a dead or silent
+    microphone does not abort the take. Gaps are filled with silence and the
+    final result reports ``audio_state`` (ok / interrupted / no_signal) so the
+    caller can keep the video and tell the user what happened. The strict mode
+    (default) keeps the original raise-on-any-gap contract for callers that
+    treat audio as mandatory.
+    """
+
+    def __init__(self, wav, origin_ns, duration_s, tolerate_interruptions=False):
         self.wav = wav
         self.origin_ns = origin_ns
         self.limit = round(duration_s * RATE)
@@ -61,11 +79,23 @@ class AudioTimeline:
         self.received = 0
         self.last_stamp = None
         self.has_signal = False
+        self.tolerate_interruptions = tolerate_interruptions
+        self.interrupted = False
+        self.interruption_at_s = None
         wav.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
+
+    def mark_interrupted(self):
+        """Record that the microphone stopped delivering at the current position."""
+        if self.interrupted:
+            return
+        self.interrupted = True
+        self.interruption_at_s = self.position / RATE
 
     def _pad(self, count):
         if count > round(MAX_GAP_S * RATE):
-            raise RecordingError("AUDIO_INTERRUPTED", "Microphone PCM gap exceeded 250 ms")
+            if not self.tolerate_interruptions:
+                raise RecordingError("AUDIO_INTERRUPTED", "Microphone PCM gap exceeded 250 ms")
+            self.mark_interrupted()
         self.wav.writeframesraw(b"\0\0" * count)
         self.position += count
         self.padded += count
@@ -101,15 +131,28 @@ class AudioTimeline:
         self.position = end
 
     def finish(self):
-        if not self.received:
-            raise RecordingError("AUDIO_UNAVAILABLE", "No microphone PCM covered the recording")
-        self._pad(self.limit - self.position)
-        if self.padded > self.limit * 0.10:
-            raise RecordingError("AUDIO_INTERRUPTED", "More than 10% of audio samples were missing")
-        if not self.has_signal:
-            raise RecordingError("AUDIO_NO_SIGNAL", "Only zero PCM received; check microphone mute/capture")
-        return {"audio_samples": self.position, "audio_gap_s": self.padded / RATE,
-                "audio_overlap_trim_s": self.trimmed / RATE}
+        if not self.tolerate_interruptions:
+            if not self.received:
+                raise RecordingError("AUDIO_UNAVAILABLE", "No microphone PCM covered the recording")
+            self._pad(self.limit - self.position)
+            if self.padded > self.limit * 0.10:
+                raise RecordingError("AUDIO_INTERRUPTED", "More than 10% of audio samples were missing")
+            if not self.has_signal:
+                raise RecordingError("AUDIO_NO_SIGNAL", "Only zero PCM received; check microphone mute/capture")
+            state = "ok"
+        else:
+            self._pad(self.limit - self.position)
+            if not self.has_signal:
+                state = "no_signal"
+            elif self.interrupted or self.padded > self.limit * 0.10:
+                state = "interrupted"
+            else:
+                state = "ok"
+        info = {"audio_samples": self.position, "audio_gap_s": self.padded / RATE,
+                "audio_overlap_trim_s": self.trimmed / RATE, "audio_state": state}
+        if self.interruption_at_s is not None:
+            info["audio_interrupted_at_s"] = round(self.interruption_at_s, 3)
+        return info
 
 
 class AudioBurstAssembler:
@@ -139,6 +182,11 @@ class AudioBurstAssembler:
     def pending_duration_s(self):
         return len(self.pending) / (RATE * 2)
 
+    def mark_interrupted(self):
+        """Flush what arrived, then note where the microphone stopped."""
+        self.flush()
+        self.timeline.mark_interrupted()
+
     def add(self, stamp_ns, pcm):
         if not pcm or len(pcm) % 2 or len(pcm) > RATE * 2:
             raise RecordingError("INVALID_AUDIO", "Expected bounded mono 16 kHz s16le PCM")
@@ -160,14 +208,37 @@ class AudioBurstAssembler:
 
     @staticmethod
     def _stretch(pcm, target_samples):
-        """Nearest-neighbour upsample; keeps the stream's real duration."""
+        """Linear-interpolation upsample; keeps the stream's real duration.
+
+        The A3 capture endpoint delivers ~12.4 kHz of samples on a 16 kHz
+        labelled clock, so every burst is stretched to its wall-clock length.
+        Nearest-neighbour duplication (the first implementation) adds audible
+        roughness at every one-in-four sample; interpolation keeps the same
+        timeline without that artefact.
+        """
         values = array("h", pcm)
         if sys.byteorder != "little":
             values.byteswap()
         count = len(values)
-        stretched = array("h", (
-            values[min(count - 1, int(i * count / target_samples))]
-            for i in range(target_samples)))
+        if target_samples <= 0:
+            return b""
+        if count == 0:
+            return b"\0\0" * target_samples
+        if count == target_samples:
+            return pcm
+        if count == 1 or target_samples == 1:
+            stretched = array("h", [values[0]] * target_samples)
+        else:
+            scale = (count - 1) / (target_samples - 1)
+            out = []
+            for index in range(target_samples):
+                position = index * scale
+                left = int(position)
+                fraction = position - left
+                right = min(left + 1, count - 1)
+                sample = values[left] + (values[right] - values[left]) * fraction
+                out.append(int(round(sample)))
+            stretched = array("h", out)
         if sys.byteorder != "little":
             stretched.byteswap()
         return stretched.tobytes()
@@ -204,14 +275,22 @@ class AudioBurstAssembler:
 
 
 def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel,
-            origin_delay_s: float = 0.0) -> CollectResult:
+            origin_delay_s: float = 0.0, *, collect_audio=True,
+            tolerate_audio_interruptions=False, video_min_width=None,
+            video_wait_s=0.0) -> CollectResult:
     """Spool JPEGs and PCM, validate all timing constraints.
 
     *origin_delay_s* opens the window only after that many seconds of reading,
     so a known startup stall in the media stream falls outside the recording.
 
+    *video_min_width* holds the window open until a frame at least that wide
+    arrives (the relay's recording profile), falling back to the first frame
+    after *video_wait_s*. *collect_audio=False* records video only; with
+    *tolerate_audio_interruptions* a dead microphone is reported instead of
+    aborting the take.
+
     Returns a :class:`CollectResult`.  Raises :class:`RecordingError` on any
-    violation: cancelled, unvailable, interrupted, clock jump, spool limit.
+    violation: cancelled, unavailable, clock jump, spool limit.
     """
     frames: list[tuple[float, str]] = []
     pre_audio: deque[tuple[int, bytes]] = deque(maxlen=64)
@@ -221,9 +300,17 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel,
     origin_after = last_video_mono + origin_delay_s
     deadline = last_video_mono + 5.0  # 5 s start timeout
     total_bytes = 0
+    video_min_width = int(video_min_width) if video_min_width else None
+    hq_deadline = None
+    video_width = video_height = None
+    quality = None
 
-    with wave.open(str(directory / "audio.wav"), "wb") as wav:
-        wav.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
+    # A video-only take never touches the audio path, so it leaves no WAV behind.
+    audio_file = (wave.open(str(directory / "audio.wav"), "wb") if collect_audio
+                  else contextlib.nullcontext())
+    with audio_file as wav:
+        if collect_audio:
+            wav.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
         while True:
             if cancel.is_set():
                 raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
@@ -239,13 +326,18 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel,
                 # caught by AudioTimeline's 250 ms gap check.
                 budget_s = MAX_GAP_S + 0.75 + timeline.pending_duration_s
                 if idle_s > budget_s:
-                    code = "AUDIO_INTERRUPTED" if last_audio_received is not None else "AUDIO_UNAVAILABLE"
-                    raise RecordingError(
-                        code,
-                        "No fresh microphone PCM during recording "
-                        "(input idle %.3fs, budget %.3fs, buffered %.3fs)"
-                        % (idle_s, budget_s, timeline.pending_duration_s),
-                    )
+                    if tolerate_audio_interruptions:
+                        # The card keeps the video: stop waiting for PCM, mark
+                        # where it stopped, and let the window finish.
+                        timeline.mark_interrupted()
+                    else:
+                        code = "AUDIO_INTERRUPTED" if last_audio_received is not None else "AUDIO_UNAVAILABLE"
+                        raise RecordingError(
+                            code,
+                            "No fresh microphone PCM during recording "
+                            "(input idle %.3fs, budget %.3fs, buffered %.3fs)"
+                            % (idle_s, budget_s, timeline.pending_duration_s),
+                        )
             # --- video interruption detection ---
             if frames and now - last_video_mono > 3.0:
                 raise RecordingError(
@@ -261,16 +353,33 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel,
             # --- origin bootstrap ---
             if origin is None:
                 if kind == "audio":
-                    pre_audio.append((stamp_ns, data))
+                    if collect_audio:
+                        pre_audio.append((stamp_ns, data))
                     continue
                 if origin_delay_s > 0 and received < origin_after:
                     continue
+                # A recording profile was requested: wait for the relay to
+                # switch the stream, then take the first HQ frame as origin.
+                # If it never arrives, start on the preview frame and report
+                # the downgrade instead of failing the take.
+                if video_min_width is not None:
+                    if hq_deadline is None:
+                        hq_deadline = origin_after + max(0.0, float(video_wait_s or 0.0))
+                    dims = jpeg_dimensions(data)
+                    frame_width, frame_height = dims if dims else (0, 0)
+                    if frame_width < video_min_width and now < hq_deadline:
+                        continue
+                    quality = "hq" if frame_width >= video_min_width else "preview"
+                    video_width, video_height = frame_width or None, frame_height or None
                 origin = stamp_ns
                 origin_mono = received - age
                 deadline = origin_mono + duration_s
-                timeline = AudioBurstAssembler(AudioTimeline(wav, origin, duration_s))
-                for stamp, pcm in pre_audio:
-                    timeline.add(stamp, pcm)
+                if collect_audio:
+                    timeline = AudioBurstAssembler(AudioTimeline(
+                        wav, origin, duration_s,
+                        tolerate_interruptions=tolerate_audio_interruptions))
+                    for stamp, pcm in pre_audio:
+                        timeline.add(stamp, pcm)
                 pre_audio.clear()
             # --- clock drift validation ---
             relative = (stamp_ns - origin) / 1e9
@@ -280,7 +389,8 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel,
                     "Media clock jumped or delivery exceeded 500 ms",
                 )
             if kind == "audio":
-                timeline.add(stamp_ns, data)
+                if timeline is not None:
+                    timeline.add(stamp_ns, data)
                 continue
             # --- video frame: bounds, ordering, spool ---
             if relative < 0 or relative >= duration_s - 0.001:
@@ -310,5 +420,6 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel,
             raise RecordingError(
                 "VIDEO_INTERRUPTED", "Camera stopped before recording ended"
             )
-        audio_info = timeline.finish()
-    return CollectResult(frames, audio_info)
+        audio_info = timeline.finish() if timeline is not None else None
+    return CollectResult(frames, audio_info, video_width=video_width,
+                         video_height=video_height, quality=quality)
