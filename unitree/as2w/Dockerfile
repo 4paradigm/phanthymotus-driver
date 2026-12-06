@@ -35,10 +35,22 @@ RUN set -eux; \
     after_bytes="$(du -sx -B1 / | cut -f1)"; \
     echo "FFmpeg runtime filesystem increase: $((after_bytes - before_bytes)) bytes"
 # Preserve the existing FFmpeg layer and its cache when adding terrain dependencies.
-RUN apt-get update && apt-get install -y --no-install-recommends python3-numpy ros-humble-tf2-ros-py && \
-    /bin/bash -c 'source /opt/ros/humble/setup.bash && python3 -c "import numpy; from tf2_ros import Buffer, TransformListener"' && \
-    apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    before_bytes="$(du -sx -B1 / | cut -f1)"; \
+    for package in python3-numpy ros-humble-tf2-ros-py; do \
+        if status="$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" && [ "$status" = installed ]; then \
+            echo "Traversability dependency before install: $package installed"; \
+        else \
+            echo "Traversability dependency before install: $package absent"; \
+        fi; \
+    done; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends python3-numpy ros-humble-tf2-ros-py; \
+    /bin/bash -c 'source /opt/ros/humble/setup.bash && python3 -c "import numpy; from tf2_ros import Buffer, TransformListener"'; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*; \
+    after_bytes="$(du -sx -B1 / | cut -f1)"; \
+    echo "Traversability runtime filesystem increase: $((after_bytes - before_bytes)) bytes"
 ARG CYCLONEDDS_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/cyclonedds-0.10.5.tar.gz
 ARG CYCLONEDDS_SHA256=ec3ec898c52b02f939a969cd1a276e219420e5e8419b21cea276db35b4821848
 RUN curl --proto '=https' --tlsv1.2 -fsSL ${CYCLONEDDS_URL} -o /tmp/cyclonedds-0.10.5.tar.gz && \

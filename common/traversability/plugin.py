@@ -111,6 +111,12 @@ class TraversabilityPlugin:
                     "interval_ms": {"type": "integer", "minimum": 1,
                                     "maximum": 9_223_372_036_854},
                 },
+                "x-action-params": {
+                    "scan": {"params": [], "description": "Scan the latest depth frame."},
+                    "watch": {"params": ["interval_ms"], "description": "Start periodic terrain detection."},
+                    "stop": {"params": [], "description": "Stop periodic terrain detection."},
+                    "status": {"params": [], "description": "Get the card health and latest result summary."},
+                },
                 "allOf": [{"if": {"required": ["interval_ms"]},
                            "then": {"properties": {"action": {"const": "watch"}}}}],
             },

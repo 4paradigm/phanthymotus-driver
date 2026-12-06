@@ -100,7 +100,14 @@ def receive(node, data, stamp, **kwargs):
 def test_scan_calibration_qos_and_lifecycle(card):
     plugin, executor, node, clock = card
     assert {qos.reliability for _, qos in node.subscriptions.values()} == {"best_effort"}
-    assert plugin.get_tool()["name"] == "traversability"
+    tool = plugin.get_tool()
+    assert tool["name"] == "traversability"
+    schema = tool["inputSchema"]
+    action_params = schema["x-action-params"]
+    assert set(action_params) == set(schema["properties"]["action"]["enum"])
+    assert {action: spec["params"] for action, spec in action_params.items()} == {
+        "scan": [], "watch": ["interval_ms"], "stop": [], "status": [],
+    }
     assert plugin.dispatch("scan", {})["reason"] == "no_depth"
     flat, _, _ = geometry["scene"]("flat")
     receive(node, flat, 1)
