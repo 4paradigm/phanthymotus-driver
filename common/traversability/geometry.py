@@ -296,9 +296,11 @@ def _hazards(depth, ray_x, ray_y, rotation, origin, plane, config):
              & (abs(bounded[2:] - bounded[1:-1]) <= NEIGHBOR_RESIDUAL_M))
     farther = roi[:-2] & (predicted[:-2] >= predicted[1:-1])
 
-    zero = roi & (depth == 0)
+    no_return = depth == 0
+    missing_in_roi = roi & no_return
     missing_rows, missing_cols = np.nonzero(
-        front[2:] & farther[2:] & zero[2:-2] & zero[1:-3] & zero[:-4])
+        front[2:] & farther[2:] & missing_in_roi[2:-2]
+        & missing_in_roi[1:-3] & missing_in_roi[:-4])
     break_rows, break_cols = np.nonzero(front & farther & lower[:-2])
 
     events = []
@@ -335,18 +337,23 @@ def _hazards(depth, ray_x, ray_y, rotation, origin, plane, config):
             emit("drop", drop_rows, drop_cols, height=float(np.median(below) / plane.normal[2]))
 
     for rows, cols in _boundary_groups(missing_rows + 3, missing_cols):
-        blockers = _last_blocker(~zero[:rows.max(), cols])
+        # The missing run stops at a return or at the ROI boundary. Only the
+        # latter can still have zero raw depth at its stopping row.
+        blockers = _last_blocker(~missing_in_roi[:rows.max(), cols])
         ends = blockers[rows - 1, np.arange(len(cols))]
-        closed = (ends >= 0) & ground[ends, cols] & ground[np.maximum(ends - 1, 0), cols]
+        end_rows = np.maximum(ends, 0)
+        closed = (ends > 0) & ground[end_rows, cols] & ground[np.maximum(ends - 1, 0), cols]
         # Oblique rays can exit the side of a gap. Require far ground in its middle.
         core = slice(len(cols) // 3, len(cols) - len(cols) // 3)
         closure = float(np.mean(closed[core]))
         if closure >= 0.8 and _pit_has_ground_on_sides(depth, ground, rows, cols, ends):
             emit("pit", rows, cols, evidence=closure, minimum_width=config["hole_min_width_m"])
         else:
-            # A zero run that ends at a nonzero, out-of-range return is ambiguous.
-            beyond_roi = (ends >= 0) & ~roi[ends, cols] & (depth[ends, cols] == 0)
-            terminal = float(np.mean(beyond_roi[core]))
+            # The image boundary and a nonzero out-of-range return are unknown.
+            end_depth = predicted[end_rows, cols]
+            open_end = ((ends >= 0) & no_return[end_rows, cols]
+                        & np.isfinite(end_depth) & (end_depth > config["max_range_m"]))
+            terminal = float(np.mean(open_end[core]))
             if terminal >= 0.5 and closure < 0.5:
                 emit("edge", rows, cols, evidence=terminal, minimum_width=config["edge_min_width_m"])
 

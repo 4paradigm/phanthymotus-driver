@@ -143,3 +143,18 @@ def test_out_of_range_returns_do_not_count_as_missing_ground():
     depth[depth == 0] = 4.1
     result = scan(encode(depth))
     assert result["ok"] and not result["hazards"]
+
+
+def test_no_return_terminal_distinguishes_edge_from_closed_pit():
+    pit, _, _ = scene("pit")
+    edge, _, _ = scene("edge")
+    assert [event["kind"] for event in scan(pit)["hazards"]] == ["pit"]
+    assert [event["kind"] for event in scan(edge)["hazards"]] == ["edge"]
+
+    # Keep the zero run inside the calibrated range but add a nonzero return
+    # at its far end, outside the ROI. It is neither an open edge nor a pit.
+    depth = decode_depth(edge)
+    flat, _, _ = scene("flat")
+    beyond_range = decode_depth(flat) > 4.0
+    depth[beyond_range & (depth == 0)] = 4.5
+    assert scan(encode(depth))["hazards"] == []

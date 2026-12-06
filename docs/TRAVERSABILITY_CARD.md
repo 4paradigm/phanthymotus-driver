@@ -133,8 +133,8 @@ watch 每周期最多处理一个新采集帧。用采集 stamp 和本地接收�
 
 `common/traversability/` 是新卡的完整实现。包标记 `__init__.py` 确立模块边界，`geometry.py` 提供可离线验证的几何计算，`processor.py` 处理标定和事件跟踪，`schemas.py` 定义配置与输出契约，`_ros_lifecycle.py` 封装 ROS 订阅及采集时刻 TF，`plugin.py` 负责工具分发与发布。其他驱动复制共享目录时会带上这些源码，目前仅 AS2W 在启用该卡时导入它们。NumPy 和 TF2 的安装范围是 AS2W 镜像。
 
-AS2W 的依赖安装层记录安装前的软件包状态，以及同一层安装和清理前后的非压缩文件系统占用变化。该状态取自 AS2W 安装这些依赖之前的运行阶段，包含基础镜像和先前构建层。依赖层增量与仓库中的压缩镜像大小是不同指标。待新构建日志出炉后记录实测值。
+AS2W 的依赖安装层记录安装前的软件包状态，以及同一层安装和清理前后的非压缩文件系统占用变化。该状态取自 AS2W 安装这些依赖之前的运行阶段，包含基础镜像和先前构建层。依赖层增量与仓库中的压缩镜像大小是不同指标。根据 [7130ae8 的构建结果](https://github.com/4paradigm/phanthymotus-driver/pull/658#issuecomment-7459518042)对应的 ARM64 镜像 manifest 和构建历史，新增依赖层为 **222,122 字节压缩体积**。目标镜像的压缩层合计 **377,534,098 字节**，比 [AS2W #542 镜像](https://github.com/4paradigm/phanthymotus-driver/pull/542#issuecomment-6906804512)的 377,218,028 字节多 **316,070 字节**。两者来自不同 PR，整镜像差值也包含其他层变化。非压缩文件系统增量及安装前包状态仍需构建后台完整日志确认。
 
 ## 交付状态
 
-工作区包含卡片源码、测试、AS2W 注册及构建依赖，尚未生成镜像。草稿 PR #656 已关闭，当前实现等待本地审查。经用户审查并明确授权本次推送后，从 fork `123456libray/phanthymotus-driver` 的 `feat/common-traversability` 分支进入 PR 流程，随后请求 bot review，由线上 CI 构建并保留镜像记录，再进行真机部署测试、Master 与雨强验收、合并及提交证明。当前没有实现 PR、CI 构建记录、镜像 tag／digest 或部署记录。
+[实现 PR #658](https://github.com/4paradigm/phanthymotus-driver/pull/658) 的提交 `7130ae8` 已通过线上构建。对应镜像为 `bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/unitree/as2w:release.261206.c9f092d`。部署指引见构建结果。镜像 manifest digest 为 `sha256:28ed874153206dd2c3891a14a1619b957e7168bb3e02f4ca70f1087ef41558e8`。本地边缘判据修订已通过合成场景验证，线上构建与真机验收仍待完成。
