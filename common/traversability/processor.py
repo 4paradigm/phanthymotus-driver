@@ -3,8 +3,10 @@
 from dataclasses import dataclass
 import math
 
+from common.camera_info import parse
+
 from .geometry import analyze_depth
-from .schemas import DEPTH_HEIGHT, DEPTH_WIDTH, Hazard
+from .schemas import DEPTH_FORMAT, DEPTH_HEIGHT, DEPTH_WIDTH, Hazard
 
 
 def resolve_intrinsics(width, height, matrix=None, *, hfov=None, vfov=None,
@@ -31,24 +33,44 @@ def resolve_intrinsics(width, height, matrix=None, *, hfov=None, vfov=None,
                 width=width, height=height)
 
 
-def declared_intrinsics(declarations, topic, optical_frame):
-    """Accept explicitly rectified, source-bound metadata provided by the bundle."""
-    for declaration in declarations:
-        if (declaration.get("topic") != topic or not declaration.get("rectified")
-                or declaration.get("frame_id") != optical_frame):
+def depth_declarations(declarations, topic):
+    """Parse depth-port declarations once, before selecting any ROS input."""
+    if not isinstance(declarations, (list, tuple)):
+        return ()
+    verified = []
+    for raw in declarations:
+        if (not isinstance(raw, dict) or raw.get("topic") != topic
+                or raw.get("rectified") is not True
+                or not isinstance(raw.get("frame_id"), str) or not raw["frame_id"].strip()
+                or not isinstance(raw.get("id"), str) or not raw["id"].strip()
+                or (raw.get("width"), raw.get("height")) != (DEPTH_WIDTH, DEPTH_HEIGHT)):
             continue
-        matrix = declaration.get("K")
-        if matrix is None and "fx" in declaration and "fy" in declaration:
-            matrix = (declaration["fx"], 0, declaration.get("cx"),
-                      0, declaration["fy"], declaration.get("cy"))
-        horizontal = declaration.get("half_fov_rad")
-        vertical = declaration.get("half_fov_v_rad")
-        return resolve_intrinsics(
-            declaration.get("width"), declaration.get("height"), matrix,
-            hfov=2 * horizontal if isinstance(horizontal, (int, float)) else None,
-            vfov=2 * vertical if isinstance(vertical, (int, float)) else None,
-            cx=declaration.get("cx"), cy=declaration.get("cy"),
-            centered=declaration.get("centered") is True)
+        try:
+            info = parse(raw)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if (info.format != DEPTH_FORMAT or info.distortion_model != "pinhole"
+                or info.source == "unknown" or not info.known or any(info.D or ())
+                or not all(map(math.isfinite, info.K or ()))):
+            continue
+        verified.append(info)
+    return tuple(verified)
+
+
+def declared_intrinsics(declarations, optical_frame):
+    """Resolve already verified calibration for the frame that supplied depth."""
+    for info in declarations:
+        if info.raw["frame_id"] != optical_frame:
+            continue
+        horizontal, vertical = info.half_fov_rad, info.half_fov_v_rad
+        intrinsics = resolve_intrinsics(
+            info.width, info.height, info.K,
+            hfov=2 * horizontal if horizontal is not None else None,
+            vfov=2 * vertical if vertical is not None else None,
+            cx=info.raw.get("cx"), cy=info.raw.get("cy"),
+            centered=info.raw.get("centered") is True)
+        if intrinsics is not None:
+            return intrinsics
     return None
 
 

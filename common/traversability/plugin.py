@@ -7,7 +7,7 @@ from threading import RLock
 from time import monotonic
 
 from ._ros_lifecycle import CaptureReference, RosIO
-from .processor import HazardTracker, declared_intrinsics, process, resolve_intrinsics
+from .processor import HazardTracker, declared_intrinsics, depth_declarations, process, resolve_intrinsics
 from .schemas import (
     CONFIG_DEFAULTS, DEFAULT_WATCH_INTERVAL_MS, DEPTH_FORMAT, RESULT_FORMAT,
     RESULT_TOPIC, STALE_AFTER_S, TOOL_NAME,
@@ -73,10 +73,10 @@ class TraversabilityPlugin:
         self.namespace = namespace.strip("/")
         self.depth_topic = self.config["depth_topic"].replace("{ns}", self.namespace)
         self.result_topic = RESULT_TOPIC.format(ns=self.namespace)
-        self.declarations = tuple(item for item in declarations or () if isinstance(item, dict))
+        self.declarations = depth_declarations(declarations, self.depth_topic)
+        info_topics = (info.raw.get("camera_info_topic") for info in self.declarations)
         self.info_topic = next(
-            (item["camera_info_topic"] for item in self.declarations
-             if item.get("topic") == self.depth_topic and item.get("camera_info_topic")),
+            (topic for topic in info_topics if isinstance(topic, str) and topic.startswith("/")),
             self.depth_topic + "/camera_info")
         self.executor = executor
         self.clock = clock
@@ -102,7 +102,7 @@ class TraversabilityPlugin:
 
     def get_tool(self):
         return {
-            "name": TOOL_NAME, "type": "sensor", "multiInstance": False,
+            "name": TOOL_NAME, "type": "actuator", "multiInstance": False,
             "description": "Scan local ground, slope and negative terrain obstacles.",
             "inputSchema": {
                 "type": "object", "required": ["action"], "additionalProperties": False,
@@ -205,7 +205,7 @@ class TraversabilityPlugin:
         capture = _stamp_ns(frame.stamp)
         eligible = max((stamp for stamp in history if stamp <= capture), default=None)
         if eligible is None:
-            intrinsics = declared_intrinsics(self.declarations, self.depth_topic, frame.optical_frame)
+            intrinsics = declared_intrinsics(self.declarations, frame.optical_frame)
         else:
             intrinsics = history[eligible]
         return frame, intrinsics, self.io.reference

@@ -102,6 +102,7 @@ def test_scan_calibration_qos_and_lifecycle(card):
     assert {qos.reliability for _, qos in node.subscriptions.values()} == {"best_effort"}
     tool = plugin.get_tool()
     assert tool["name"] == "traversability"
+    assert tool["type"] == "actuator"
     schema = tool["inputSchema"]
     action_params = schema["x-action-params"]
     assert set(action_params) == set(schema["properties"]["action"]["enum"])
@@ -190,15 +191,32 @@ def test_rejects_wrong_transport_and_arguments(card):
 
 
 def test_camera_declarations_require_both_fovs_and_match_depth_source():
-    from common.traversability.processor import declared_intrinsics
+    from common.traversability.processor import declared_intrinsics, depth_declarations
 
-    entry = dict(topic="/as2w/camera/depth", frame_id="optical", width=640, height=480,
-                 rectified=True, centered=True, half_fov_rad=0.6, half_fov_v_rad=0.5)
-    assert declared_intrinsics([entry], entry["topic"], "rgb") is None
-    assert declared_intrinsics([entry | {"half_fov_v_rad": None}], entry["topic"], "optical") is None
-    intrinsics = declared_intrinsics([entry], entry["topic"], "optical")
+    entry = dict(schema="motus.camera/1", id="test/depth",
+                 topic="/as2w/camera/depth", format="image/depth-zlib",
+                 frame_id="optical", width=640, height=480, source="measured",
+                 distortion_model="pinhole", rectified=True, centered=True,
+                 half_fov_rad=0.6, half_fov_v_rad=0.5)
+
+    def resolve(candidate, frame="optical"):
+        return declared_intrinsics(depth_declarations([candidate], entry["topic"]), frame)
+
+    assert resolve(entry, "rgb") is None
+    for invalid in (
+        {"schema": None}, {"id": ""}, {"format": "image/jpeg"},
+        {"source": "unknown"}, {"distortion_model": "fisheye"},
+        {"D": [0.1]}, {"topic": "/as2w/another_depth"}, {"width": 320},
+        {"half_fov_v_rad": None}, {"rectified": False}, {"frame_id": ""},
+    ):
+        assert resolve(entry | invalid) is None
+    intrinsics = resolve(entry)
     assert intrinsics["cx"] == 319.5 and intrinsics["cy"] == 239.5
     assert intrinsics["fx"] > intrinsics["fy"] > 0
+
+    matrix = [420, 0, 319.5, 0, 420, 239.5, 0, 0, 1]
+    assert resolve(entry | {"K": matrix})["fx"] == 420
+    assert resolve(entry | {"K": matrix[:6]}) is None
 
 
 def test_capture_reference_uses_exact_stamp_and_optical_fallback(monkeypatch):

@@ -78,6 +78,8 @@ S ← 图像底部 160 行中的有效点，以 2 像素网格采样
 
 ## 工具、状态与时序
 
+在 Agent Core 中按可调用工具类型 `actuator` 注册，便于将四个 action 展开为独立调用。卡片行为限于采集、检测与发布结果。
+
 | action | 入参 | 回包与行为 |
 | --- | --- | --- |
 | `scan` | 仅 action | 同步处理最新的一帧，返回结果对象，可在 watch 活动期间调用且不推进确认计数 |
@@ -121,7 +123,7 @@ watch 每周期最多处理一个新采集帧。用采集 stamp 和本地接收�
 
 使用现有 `unitree/as2w` 驱动镜像。构建上下文已有 `common/`，增补 `python3-numpy` 和 ROS Humble `tf2_ros_py` 依赖。默认 `plugins.traversability.enabled: false`。启用前确认以下输入：
 
-- `depth_topic` 指向实际的 640×480 压缩深度流。卡订阅其 `/camera_info` 子话题，或按相机声明中绑定的 `camera_info_topic` 读取，按深度光学 frame 和时间匹配内参。也可通过 AS2W 配置顶层的 `traversability_camera_info` 列表 注入标定声明。每条声明包括 `topic`、`frame_id`、`width`、`height`、`rectified: true` 和同源 K，或提供双轴半视场角 `half_fov_rad`、`half_fov_v_rad` 及 `cx`／`cy`。经过验证的居中投影可显式标为 `centered: true`。
+- `depth_topic` 指向实际的 640×480 压缩深度流。卡订阅其 `/camera_info` 子话题，或按相机声明中绑定的 `camera_info_topic` 读取，按深度光学 frame 和时间匹配内参。也可通过 AS2W 配置顶层的 `traversability_camera_info` 列表注入标定声明。每条采用 `motus.camera/1`，包括 `id`、`topic`、`format: image/depth-zlib`、`width`、`height`、`distortion_model: pinhole` 和非 `unknown` 的 `source`，并用 `frame_id` 与 `rectified: true` 约束采集帧。标定可用同源 K，或提供双轴半视场角 `half_fov_rad`、`half_fov_v_rad` 及 `cx`／`cy`。经过验证的居中投影可显式标为 `centered: true`。
 - `gravity_frame` 留空时不假定重力方向。部署方设置一个经独立确认 +Z 与重力反向的 TF frame，确保 TF 能按深度采集时间关联到光学系或 `base_link`。仅在能保证机体参考水平的固定工况中，可显式指定 `base_link`。按采集时间缺失或未校准时会拒绝报告。
 - AS2W 基线的 `CameraPlugin` 经 Unitree videohub 发布 `/{ns}/camera/front` 的 1920×1080 JPEG。现有 `plugins.camera.camera_info` 描述该 RGB 镜头，独立深度源与对应标定需由部署方接入。只启用本卡而没有深度发布者时，`scan` 返回 `no_depth`。
 
@@ -133,8 +135,8 @@ watch 每周期最多处理一个新采集帧。用采集 stamp 和本地接收�
 
 `common/traversability/` 是新卡的完整实现。包标记 `__init__.py` 确立模块边界，`geometry.py` 提供可离线验证的几何计算，`processor.py` 处理标定和事件跟踪，`schemas.py` 定义配置与输出契约，`_ros_lifecycle.py` 封装 ROS 订阅及采集时刻 TF，`plugin.py` 负责工具分发与发布。其他驱动复制共享目录时会带上这些源码，目前仅 AS2W 在启用该卡时导入它们。NumPy 和 TF2 的安装范围是 AS2W 镜像。
 
-AS2W 的依赖安装层记录安装前的软件包状态，以及同一层安装和清理前后的非压缩文件系统占用变化。该状态取自 AS2W 安装这些依赖之前的运行阶段，包含基础镜像和先前构建层。依赖层增量与仓库中的压缩镜像大小是不同指标。根据 [7130ae8 的构建结果](https://github.com/4paradigm/phanthymotus-driver/pull/658#issuecomment-7459518042)对应的 ARM64 镜像 manifest 和构建历史，新增依赖层为 **222,122 字节压缩体积**。目标镜像的压缩层合计 **377,534,098 字节**，比 [AS2W #542 镜像](https://github.com/4paradigm/phanthymotus-driver/pull/542#issuecomment-6906804512)的 377,218,028 字节多 **316,070 字节**。两者来自不同 PR，整镜像差值也包含其他层变化。非压缩文件系统增量及安装前包状态仍需构建后台完整日志确认。
+AS2W 的依赖安装层记录安装前的软件包状态，以及同一层安装和清理前后的非压缩文件系统占用变化。该状态取自 AS2W 安装这些依赖之前的运行阶段，包含基础镜像和先前构建层。依赖层增量与仓库中的压缩镜像大小是不同指标。根据 [a1506f2 的构建结果](https://github.com/4paradigm/phanthymotus-driver/pull/658#issuecomment-7459696897)对应的 ARM64 镜像 manifest 和构建历史，新增依赖层为 **222,122 字节压缩体积**。目标镜像的压缩层合计 **377,534,212 字节**，比 [AS2W #542 镜像](https://github.com/4paradigm/phanthymotus-driver/pull/542#issuecomment-6906804512)的 377,218,028 字节多 **316,184 字节**。两者来自不同 PR，整镜像差值也包含其他层变化。非压缩文件系统增量及安装前包状态仍需构建后台完整日志确认。
 
 ## 交付状态
 
-[实现 PR #658](https://github.com/4paradigm/phanthymotus-driver/pull/658) 的提交 `7130ae8` 已通过线上构建。对应镜像为 `bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/unitree/as2w:release.261206.c9f092d`。部署指引见构建结果。镜像 manifest digest 为 `sha256:28ed874153206dd2c3891a14a1619b957e7168bb3e02f4ca70f1087ef41558e8`。本地边缘判据修订已通过合成场景验证，线上构建与真机验收仍待完成。
+[实现 PR #658](https://github.com/4paradigm/phanthymotus-driver/pull/658) 的提交 `a1506f2` 已通过线上构建。对应镜像为 `bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/unitree/as2w:release.261206.64c2a5e`。部署指引见构建结果。镜像 manifest digest 为 `sha256:2e0370120caede704818e7b22bc0037555d4eb23ec920530e164515efff4ea77`。后续工具类型和标定契约修订的线上构建与真机验收仍待完成。

@@ -19,7 +19,7 @@ cards:
   - { name: led, type: actuator }
   - { name: camera, type: sensor }
   # Optional card, registered at runtime when plugins.traversability.enabled is true.
-  - { name: traversability, type: sensor }
+  - { name: traversability, type: actuator }
   - { name: vision_capture, type: actuator }
   - { name: controlled_spatial, type: actuator }
   - { name: slam_mapping, type: sensor }
