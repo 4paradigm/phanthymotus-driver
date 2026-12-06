@@ -19,25 +19,19 @@ import av_recording as av
 import media_collect as mc
 
 
-class StubSession:
-    """The RecordingSession surface record_av touches, without the slot."""
+class StubSession(av.sa.RecordingSession):
+    """The real session, minus the slot that normally constructs it.
+
+    record_av's cleanup goes through the session's own output methods; using
+    the real class keeps that behaviour under test instead of re-stating it.
+    """
 
     def __init__(self, duration_s=1, cancelled=False):
-        self.duration_s = duration_s
-        self.cancel_event = threading.Event()
-        self.cancelled = cancelled
-        self.state = None
-        self.path = None
-        self.process = None
-
-    def set_state(self, state):
-        self.state = state
-
-    def set_process(self, process):
-        self.process = process
-
-    def set_path(self, path):
-        self.path = path
+        import threading
+        super().__init__("aid", lock=threading.RLock(), duration_s=duration_s,
+                         include_audio=True)
+        if cancelled:
+            self.cancel_event.set()
 
 
 def pcm(count, value=1000):
@@ -245,16 +239,25 @@ def test_mp4_is_published_only_after_a_successful_encode(tmp_path, monkeypatch):
     monkeypatch.setattr(av, "make_input_node", fake_node)
 
     class FakeProcess:
+        """Stands in for Popen, so it answers the questions the real cleanup
+        asks (poll / terminate / wait) and writes its file exactly once."""
+
         def __init__(self, cmd):
             self.cmd = cmd
             self.returncode = None
+            self.stdin = None
 
         def poll(self):
-            if not released.is_set():
-                return None
-            Path(self.cmd[-1]).write_bytes(b"mp4")
-            self.returncode = 0
-            return 0
+            if released.is_set() and self.returncode is None:
+                Path(self.cmd[-1]).write_bytes(b"mp4")
+                self.returncode = 0
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+
+        def wait(self, timeout=None):
+            return self.returncode
 
     def fake_popen(cmd, **kwargs):
         started["cmd"] = cmd
@@ -267,8 +270,6 @@ def test_mp4_is_published_only_after_a_successful_encode(tmp_path, monkeypatch):
         executor=types.SimpleNamespace(context=object(),
                                        add_node=lambda node: None,
                                        remove_node=lambda node: None),
-        terminate_encoder=lambda process: None,
-        remove_partial=lambda path: Path(path).unlink(missing_ok=True),
         audio_tap_register=lambda: tap,
         audio_tap_unregister=lambda q: started.setdefault("tap_unregistered", True))
     session = StubSession()
@@ -308,7 +309,7 @@ def test_publish_failure_keeps_the_existing_recording(tmp_path, monkeypatch):
     temp.write_bytes(b"finished encode")
 
     def fake_encode(session, spool_dir, frames, output_dir, audio_path=None):
-        session.set_path(str(temp))
+        session.set_temp_output(temp)
         return existing, temp
 
     def fail_publish(temporary, destination):
@@ -323,13 +324,109 @@ def test_publish_failure_keeps_the_existing_recording(tmp_path, monkeypatch):
     host = av.RecordingHost(
         output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
         executor=types.SimpleNamespace(context=None, add_node=lambda node: None,
-                                       remove_node=lambda node: None),
-        terminate_encoder=lambda process: None,
-        remove_partial=lambda path: Path(path).unlink(missing_ok=True))
+                                       remove_node=lambda node: None))
     result = av.record_av(host, StubSession())
     assert result["ok"] is False and result["code"] == "FILE_EXISTS"
     assert existing.read_bytes() == b"earlier recording"
     assert not temp.exists()
+
+
+class FailedEncoder:
+    """A Popen stand-in that exits non-zero after writing a broken file."""
+
+    stdin = None
+
+    def __init__(self, cmd):
+        self.cmd, self.returncode = cmd, None
+
+    def poll(self):
+        if self.returncode is None:
+            Path(self.cmd[-1]).write_bytes(b"broken mp4")
+            self.returncode = 2
+        return self.returncode
+
+    def terminate(self):
+        self.returncode = -15
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+def host_for(tmp_path):
+    return av.RecordingHost(
+        output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
+        executor=types.SimpleNamespace(context=None, add_node=lambda node: None,
+                                       remove_node=lambda node: None))
+
+
+def test_a_failed_encode_removes_the_temp_and_reports_ffmpegs_error(tmp_path, monkeypatch):
+    def fake_collect(buffer, directory, duration_s, cancel, **kwargs):
+        (directory / "000000.jpg").write_bytes(jpeg())
+        return types.SimpleNamespace(frames=[(0.0, "000000.jpg")], audio_info={})
+
+    monkeypatch.setattr(av, "collect", fake_collect)
+    monkeypatch.setattr(av, "make_input_node", lambda *a, **k: types.SimpleNamespace(
+        destroy_node=lambda: None))
+    seen = {}
+
+    def fake_popen(cmd, **kwargs):
+        seen["temp"] = Path(cmd[-1])
+        return FailedEncoder(cmd)
+
+    monkeypatch.setattr(av.subprocess, "Popen", fake_popen)
+    result = av.record_av(host_for(tmp_path), StubSession())
+    assert result["ok"] is False and result["code"] == "AV_ENCODE_FAILED"
+    assert not seen["temp"].exists()
+    assert list((tmp_path / "videos").iterdir()) == []
+
+
+def test_cancelling_during_the_encode_removes_the_temp(tmp_path, monkeypatch):
+    def fake_collect(buffer, directory, duration_s, cancel, **kwargs):
+        (directory / "000000.jpg").write_bytes(jpeg())
+        return types.SimpleNamespace(frames=[(0.0, "000000.jpg")], audio_info={})
+
+    monkeypatch.setattr(av, "collect", fake_collect)
+    monkeypatch.setattr(av, "make_input_node", lambda *a, **k: types.SimpleNamespace(
+        destroy_node=lambda: None))
+    started, stopped = threading.Event(), threading.Event()
+    seen = {}
+
+    class Encoding:
+        stdin = None
+
+        def __init__(self, cmd):
+            self.cmd, self.returncode = cmd, None
+            Path(cmd[-1]).write_bytes(b"half written")
+            seen["temp"] = Path(cmd[-1])
+
+        def poll(self):
+            # Like the real Popen.poll: returns at once and never blocks.
+            started.set()
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+            stopped.set()
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    monkeypatch.setattr(av.subprocess, "Popen", lambda cmd, **k: Encoding(cmd))
+    session = StubSession()
+    result = {}
+
+    def cancel_when_encoding():
+        assert started.wait(3)
+        session.cancel_event.set()
+
+    threading.Thread(target=cancel_when_encoding, daemon=True).start()
+    threading.Thread(target=lambda: result.update(av.record_av(host_for(tmp_path), session))).start()
+    deadline = time.monotonic() + 3
+    while not result and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert result["ok"] is False and result["code"] == "RECORD_CANCELLED"
+    assert not seen["temp"].exists()
+    assert list((tmp_path / "videos").iterdir()) == []
 
 
 def test_audio_tap_feeds_the_input_buffer():
@@ -365,9 +462,7 @@ def test_record_av_subscribes_in_the_core_domain(tmp_path, monkeypatch):
     monkeypatch.setattr(av, "make_input_node", fake_make_input_node)
     host = av.RecordingHost(
         output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
-        executor=types.SimpleNamespace(context="core-domain-context"),
-        terminate_encoder=lambda process: None,
-        remove_partial=lambda path: None)
+        executor=types.SimpleNamespace(context="core-domain-context"))
     session = StubSession()
     result = av.record_av(host, session)
     assert seen["context"] == "core-domain-context"
@@ -405,16 +500,25 @@ def test_video_only_recording_never_opens_the_audio_path(tmp_path, monkeypatch):
     monkeypatch.setattr(av, "make_input_node", fake_node)
 
     class FakeProcess:
+        """Stands in for Popen, so it answers the questions the real cleanup
+        asks (poll / terminate / wait) and writes its file exactly once."""
+
         def __init__(self, cmd):
             self.cmd = cmd
             self.returncode = None
+            self.stdin = None
 
         def poll(self):
-            if not released.is_set():
-                return None
-            Path(self.cmd[-1]).write_bytes(b"mp4")
-            self.returncode = 0
-            return 0
+            if released.is_set() and self.returncode is None:
+                Path(self.cmd[-1]).write_bytes(b"mp4")
+                self.returncode = 0
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+
+        def wait(self, timeout=None):
+            return self.returncode
 
     def fake_popen(cmd, **kwargs):
         started["cmd"] = cmd
@@ -426,8 +530,6 @@ def test_video_only_recording_never_opens_the_audio_path(tmp_path, monkeypatch):
         executor=types.SimpleNamespace(context=object(),
                                        add_node=lambda node: None,
                                        remove_node=lambda node: None),
-        terminate_encoder=lambda process: None,
-        remove_partial=lambda path: Path(path).unlink(missing_ok=True),
         audio_tap_register=lambda: started.setdefault("tap_registered", True),
         audio_tap_unregister=lambda tap: None)
     result = {}
@@ -468,7 +570,7 @@ def test_mid_take_interruption_wins_over_the_probe_state(tmp_path, monkeypatch):
     host = types.SimpleNamespace(
         output_dir=tmp_path, camera_topic="/cam", audio_topic="/mic",
         executor=None, context=None, audio_tap_register=None,
-        audio_tap_unregister=None, terminate_encoder=lambda process: None)
+        audio_tap_unregister=None)
     result = av.record_av(
         host, StubSession(),
         audio_meta={"audio_source": "external", "audio_state": "ok",

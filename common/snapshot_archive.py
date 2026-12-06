@@ -372,7 +372,8 @@ class RecordingSession:
     """The adapter's view of one admitted recording.
 
     The adapter reads ``duration_s`` / ``include_audio`` / ``cancelled`` and
-    calls ``set_process`` / ``set_path`` / ``set_state``.  Every state change
+    calls ``set_process`` / ``set_temp_output`` / ``set_final_output`` /
+    ``set_state``.  Every state change
     takes the slot's lock, so :meth:`RecordingSlot.stop` can terminate the
     encoder without racing the adapter; the mutable dict it replaced had two
     unowned halves.
@@ -389,7 +390,8 @@ class RecordingSession:
         self.thread = None
         self._lock = lock
         self._process = None
-        self._path = None
+        self._temp = None
+        self._final = None
 
     @property
     def cancelled(self):
@@ -404,26 +406,82 @@ class RecordingSession:
         with self._lock:
             self._process = process
 
-    @property
-    def path(self):
-        with self._lock:
-            return self._path
+    # -- output file: the session owns every name this recording created ------
 
-    def set_path(self, path):
+    def set_temp_output(self, temp):
+        """Record the hidden temp the encoder is writing; this take owns it."""
         with self._lock:
-            self._path = path
+            self._temp = Path(temp)
+
+    def set_final_output(self, final):
+        """Record the published name.  Call only after this take created it.
+
+        The final name is registered after the publish succeeds, never before:
+        a publish can refuse because the name already belongs to an earlier
+        recording, and that file must survive a cancelled or failed take.
+        """
+        with self._lock:
+            self._final = Path(final)
+
+    @property
+    def output(self):
+        """``(temp, final)`` paths, either of which may be None."""
+        with self._lock:
+            return self._temp, self._final
+
+    def discard_output(self):
+        """Remove what this recording wrote and forget the names.
+
+        Deletes the hidden temp and, if this take published it, the final name.
+        Names are forgotten as they are deleted, so a cleanup that already ran
+        (in the adapter's ``finally`` and again in the slot) runs dry the second
+        time and never touches a file twice.
+        """
+        with self._lock:
+            temp, final = self._temp, self._final
+            self._temp = self._final = None
+        error_text = None
+        for path in (temp, final):
+            if path is not None:
+                failure = remove_partial(path)
+                if failure and error_text is None:
+                    error_text = failure
+        return error_text
+
+    def forget_output(self):
+        """Forget the registered names without touching the files."""
+        with self._lock:
+            self._temp = self._final = None
 
     def set_state(self, state):
         with self._lock:
             self.state = state
 
 
+class AdmittedAction(str):
+    """The ``action_id`` of an admitted recording, marked as an admission.
+
+    It serializes as the plain action_id, so the reply Agent Core sees is
+    unchanged.  The runtime hands every marked string in a reply back after the
+    reply is written; :meth:`RecordingSlot.response_sent` releases the gate only
+    for this type, and a busy or stop reply carries a plain ``str``.
+
+    ``response_mark`` is a class attribute on purpose: an instance attribute
+    would need ``__dict__``, and the runtime would serialize the object as a
+    mapping of its attributes instead of as the action_id string.
+    """
+
+    __slots__ = ()
+    response_mark = "recording_admitted"
+
+
 class RecordingSlot:
     """At most one recording at a time, from admission to exactly one ACP event.
 
     The adapter passes ``run(session) -> result`` to :meth:`start`; it runs on a
-    daemon thread. ``session`` owns the cancel event, the encoder process and the
-    output path; the adapter mutates it only through its methods.
+    daemon thread. ``session`` owns the cancel event, the encoder process and
+    every output file this recording names; the adapter mutates it only through
+    its methods.
 
     Cancellation wins until the terminal state is committed: output that finished
     encoding after a stop is deleted and reported as RECORD_CANCELLED. The slot
@@ -432,7 +490,7 @@ class RecordingSlot:
     """
 
     def __init__(self, tool, *, lock=None, failure_code="RECORD_FAILED", notify=None,
-                 notify_retries=2, gate=None, response_timeout_s=10.0, join_timeout_s=6.0):
+                 notify_retries=2, response_timeout_s=10.0, join_timeout_s=6.0):
         # RLock: _run holds the lock while it commits the terminal state and the
         # session methods it calls re-enter.
         self.lock = lock if lock is not None else threading.RLock()
@@ -441,7 +499,7 @@ class RecordingSlot:
         self._failure_code = failure_code
         self._notify = notify
         self._notify_retries = notify_retries
-        self._gate = gate
+        self._gate = CompletionGate()
         self._response_timeout_s = response_timeout_s
         self._join_timeout_s = join_timeout_s
         self._active = None
@@ -454,17 +512,15 @@ class RecordingSlot:
             raise TypeError(f"unexpected recording fields: {sorted(fields)}")
         with self.lock:
             if self._active is not None:
-                # Do NOT mark this as an admission response: the runtime
-                # releases the completion gate only for _release_completion_gate,
-                # and the active action's response is still pending.
+                # A plain str: this reply is about the active recording, which
+                # already owns an open gate; it must not release anything.
                 return {**error("RECORD_IN_PROGRESS", "A video recording is already in progress"),
                         "action_id": self._active.action_id}
             action_id = f"{self._tool}_record_video_{uuid4().hex}"
             session = RecordingSession(
                 action_id, lock=self.lock,
                 duration_s=duration_s, include_audio=include_audio)
-            if self._gate is not None:
-                self._gate.open(action_id)
+            self._gate.open(action_id)
             thread = threading.Thread(target=self._run, args=(run, session), daemon=True,
                                       name=f"{self._tool}_record_video")
             session.thread = thread
@@ -474,13 +530,16 @@ class RecordingSlot:
             except Exception as exc:
                 # 线程没起来：释放槽位，不留一个永远“进行中”的录像。
                 self._active = None
-                if self._gate is not None:
-                    self._gate.close(action_id)
+                self._gate.close(action_id)
                 return error(self._failure_code, f"cannot start recording thread: {exc}")
-        # Only the admission response releases the completion gate; busy/stop
-        # responses carry action_id for information but never this marker.
-        return ok("queued", action_id=session.action_id,
-                  _release_completion_gate=session.action_id)
+        # Only the admission reply may release the gate; the marker rides on the
+        # action_id itself so the runtime never has to strip a private key.
+        return ok("queued", action_id=AdmittedAction(session.action_id))
+
+    def response_sent(self, action_id):
+        """The runtime wrote the reply carrying *action_id*; release it if admitted."""
+        if isinstance(action_id, AdmittedAction):
+            self._gate.release(str(action_id))
 
     def stop(self):
         """Cancel the running recording, terminate its encoder, wait briefly."""
@@ -489,9 +548,9 @@ class RecordingSlot:
             if session is None:
                 return ok("idle")
             if not session.finished:
-                session.state = "stopping"
+                session.set_state("stopping")
                 session.cancel_event.set()
-            process = session._process
+            process = session.process
         terminate_process(process)
         thread = session.thread
         if thread is not threading.current_thread():
@@ -508,26 +567,31 @@ class RecordingSlot:
                       "message": f"recorder returned {type(result).__name__}, not a result"}
         with self.lock:
             if session.cancelled:
-                cleanup_error = None
-                if result.get("ok") and result.get("file_path"):
-                    cleanup_error = remove_partial(result["file_path"])
+                # Two sources, so a cancelled take cannot leave a file behind:
+                # what the session registered, and the file the adapter reports
+                # in its result if it finished after the stop.
+                paths = [path for path in session.output if path is not None]
+                reported = result.get("file_path") if result.get("ok") else None
+                if reported and reported not in {str(path) for path in paths}:
+                    paths.append(Path(reported))
+                failures = [text for text in (remove_partial(path) for path in paths) if text]
                 result = {"ok": False, "code": "RECORD_CANCELLED",
                           "message": "Video recording was cancelled"}
-                if cleanup_error:
-                    result["cleanup_error"] = cleanup_error
+                if failures:
+                    result["cleanup_error"] = failures[0]
+                session.forget_output()
             status = ("completed" if result.get("ok") else
                       "cancelled" if result.get("code") == "RECORD_CANCELLED" else "error")
             self.last = {"action_id": session.action_id, "status": status, "result": result}
-            session.state = status
+            session.set_state(status)
             session.finished = True
         try:
-            if self._gate is not None:
-                # Agent Core registers the pending action only after it receives
-                # the dispatch response carrying this action_id.
-                if not self._gate.wait(session.action_id, self._response_timeout_s):
-                    print(f"[{self._tool}] dispatch response not confirmed after "
-                          f"{self._response_timeout_s:g} s; "
-                          f"notifying action {session.action_id} anyway", flush=True)
+            # Agent Core registers the pending action only after it receives the
+            # dispatch response carrying this action_id.
+            if not self._gate.wait(session.action_id, self._response_timeout_s):
+                print(f"[{self._tool}] dispatch response not confirmed after "
+                      f"{self._response_timeout_s:g} s; "
+                      f"notifying action {session.action_id} anyway", flush=True)
             if self._notify is not None:
                 self._notify(session.action_id, status, result)
             else:

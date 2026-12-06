@@ -94,12 +94,25 @@ class ResponseGateMarkerTests(unittest.TestCase):
         inner = json.loads(outer["result"]["content"][0]["text"])
         return bundle, inner, raw
 
-    def test_admission_marker_releases_and_is_not_serialized(self):
-        bundle, result, raw = self._post({"ok": True, "action_id": "aid",
-                                          "_release_completion_gate": "aid"})
+    def test_an_admitted_action_id_is_returned_after_the_write(self):
+        from common.snapshot_archive import AdmittedAction
+
+        bundle, result, raw = self._post({"ok": True, "action_id": AdmittedAction("aid")})
         self.assertEqual(bundle.released, ["aid"])
-        self.assertNotIn("_release_completion_gate", raw)
-        self.assertEqual(result["action_id"], "aid")
+        self.assertEqual(result["action_id"], "aid")  # the reply holds the plain id
+        self.assertNotIn("response_mark", raw)
+        self.assertEqual(json.loads(raw)["result"]["content"][0]["text"],
+                         '{"ok": true, "action_id": "aid"}')
+
+    def test_a_marked_value_nested_in_the_result_is_found(self):
+        from common.snapshot_archive import AdmittedAction
+
+        bundle, _, _ = self._post({"ok": True, "items": [{"action_id": AdmittedAction("aid")}]})
+        self.assertEqual(bundle.released, ["aid"])
+
+    def test_an_unmarked_response_returns_nothing(self):
+        bundle, _, _ = self._post({"ok": True, "action_id": "aid"})
+        self.assertEqual(bundle.released, [])
 
     def test_busy_response_does_not_release(self):
         bundle, result, _ = self._post({"ok": False, "code": "RECORD_IN_PROGRESS",

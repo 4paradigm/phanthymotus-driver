@@ -2,6 +2,7 @@
 
 import contextlib
 import importlib
+import io
 import json
 import os
 import queue
@@ -66,6 +67,41 @@ def make_card(snapshot, latest_frames, tmp_path, frame=JPEG, frame_age=0.5, **co
         assert cache.put(snapshot.FRAME_KEY, frame)
         clock.now += frame_age
     return card, cache, clock
+
+
+def call_over_mcp(card, arguments=None):
+    """Call ``vision_capture`` the way Agent Core does: through the real runtime.
+
+    Goes through DriverBundle and make_handler, so the reply is the JSON Agent
+    Core reads and the completion gate is released by the runtime's own code.
+    Returns ``(reply, raw_text)``.
+    """
+    from common.vendor_runtime import DriverBundle, make_handler
+
+    bundle = DriverBundle([card])
+    handler_type = make_handler(lambda: bundle, "a3-test", "agibot-a3")
+    handler = handler_type.__new__(handler_type)
+    handler.path = "/mcp"
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": "vision_capture",
+                                  "arguments": {"action": "record_video", **(arguments or {})}}}).encode()
+    handler.headers = {"Content-Length": str(len(body))}
+    handler.rfile = io.BytesIO(body)
+    handler.wfile = io.BytesIO()
+    handler.send_response = lambda *args, **kwargs: None
+    handler.send_header = lambda *args, **kwargs: None
+    handler.end_headers = lambda: None
+    handler.do_POST()
+    raw = handler.wfile.getvalue().decode()
+    text = json.loads(raw)["result"]["content"][0]["text"]
+    return json.loads(text), text
+
+
+def admit(card, arguments=None):
+    """Queue a recording over MCP; the runtime releases the gate once written."""
+    reply, _ = call_over_mcp(card, arguments)
+    assert reply["state"] == "queued", reply
+    return reply
 
 
 def test_capture_writes_jpeg_and_reports_paths(snapshot, latest_frames, tmp_path):
@@ -215,10 +251,8 @@ def test_unknown_action_returns_none(snapshot, latest_frames, tmp_path, monkeypa
     # 二期录像现在合法：同步返回 queued，不是 None。
     av = FakeAV()
     monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
-    rv = card.dispatch("record_video", {})
+    rv = admit(card)
     assert rv["ok"] is True
-    assert rv["state"] == "queued"
-    card.response_sent(rv["action_id"])
     # 等工作线程进入替身再结束用例；否则它可能在 monkeypatch 撤销后才执行
     # _record_av，把真实的 av_recording 导入 sys.modules，污染后面的用例。
     assert av.entered.wait(3)
@@ -314,11 +348,11 @@ def test_recording_is_queued_then_reported_once(snapshot, latest_frames, tmp_pat
     av = FakeAV()
     monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
     card, _, _ = make_card(snapshot, latest_frames, tmp_path)
-    queued = card.dispatch("record_video", {})
+    queued, raw = call_over_mcp(card)
     assert queued["ok"] is True and queued["state"] == "queued"
     assert queued["requested_duration_s"] == snapshot.DEFAULT_RECORD_DURATION_S
     assert queued["include_audio"] is True
-    card.response_sent(queued["action_id"])
+    assert "response_mark" not in raw and "_release_completion_gate" not in raw
     assert av.entered.wait(3)
     assert av.seen[0].duration_s == snapshot.DEFAULT_RECORD_DURATION_S
     av.release.set()
@@ -346,11 +380,10 @@ def test_card_taps_the_device_audio_stream(snapshot, latest_frames, tmp_path, mo
         register_audio_tap=lambda: "tap",
         unregister_audio_tap=lambda tap: None)
     card = snapshot.VisionCapturePlugin(nodes, {"output_dir": str(tmp_path / "cap")})
-    queued = card.dispatch("record_video", {})
+    admit(card)
     assert av.entered.wait(3)
     assert callable(av.host.kwargs["audio_tap_register"])
     assert callable(av.host.kwargs["audio_tap_unregister"])
-    card.response_sent(queued["action_id"])
     av.release.set()
     acp.get(timeout=3)
 
@@ -362,8 +395,7 @@ def test_completed_recording_event_has_file_metadata(snapshot, latest_frames, tm
     av = FakeAV({"ok": True, "media_type": "video", "file_path": str(clip)})
     monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
     card, _, _ = make_card(snapshot, latest_frames, tmp_path)
-    queued = card.dispatch("record_video", {})
-    card.response_sent(queued["action_id"])
+    admit(card)
     assert av.entered.wait(3)
     av.release.set()
     event = acp.get(timeout=3)
@@ -377,8 +409,7 @@ def test_second_recording_is_refused_while_one_runs(snapshot, latest_frames, tmp
     av = FakeAV()
     monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
     card, _, _ = make_card(snapshot, latest_frames, tmp_path)
-    first = card.dispatch("record_video", {})
-    card.response_sent(first["action_id"])
+    first = admit(card)
     assert av.entered.wait(3)
     busy = card.dispatch("record_video", {})
     assert busy["code"] == "RECORD_IN_PROGRESS" and busy["action_id"] == first["action_id"]
@@ -390,11 +421,14 @@ def test_stop_cancels_the_recording(snapshot, latest_frames, tmp_path, monkeypat
     av = FakeAV()
     monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
     card, _, _ = make_card(snapshot, latest_frames, tmp_path)
-    queued = card.dispatch("record_video", {})
-    card.response_sent(queued["action_id"])
+    queued = admit(card)
     assert av.entered.wait(3)
     stopped = card.stop()
     assert stopped["ok"] is True and stopped["action_id"] == queued["action_id"]
+    # The stop reply names the recording but is not an admission: the runtime
+    # must find nothing marked in it, or it would release the next one's gate.
+    from common.vendor_runtime import marked_strings
+    assert marked_strings(stopped) == []
     event = acp.get(timeout=3)
     assert event["status"] == "cancelled"
     assert event["result"]["code"] == "RECORD_CANCELLED"
@@ -406,9 +440,8 @@ def test_audio_option_is_validated(snapshot, latest_frames, tmp_path, monkeypatc
     monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
     card, _, _ = make_card(snapshot, latest_frames, tmp_path)
     # 只录视频现在是合法请求。
-    accepted = card.dispatch("record_video", {"include_audio": False})
-    assert accepted["ok"] is True and accepted["include_audio"] is False
-    card.response_sent(accepted["action_id"])
+    accepted = admit(card, {"include_audio": False})
+    assert accepted["include_audio"] is False
     assert av.entered.wait(3)
     assert av.seen[0].include_audio is False
     assert av.kwargs["collect_audio"] is False
@@ -430,14 +463,33 @@ def test_early_failure_waits_for_the_dispatch_response(snapshot, latest_frames, 
     assert event["result"]["code"] == "AV_RECORD_FAILED"
 
 
-def test_record_av_callbacks_exist_on_the_plugin(snapshot, latest_frames, tmp_path):
-    # 卡片用这些属性组 RecordingHost；改名会在真机录像时才炸。
-    card, _, _ = make_card(snapshot, latest_frames, tmp_path)
-    for name in ("_output_dir", "_camera_topic", "_audio_topic", "_executor",
-                 "_terminate_encoder", "_remove_partial"):
-        assert hasattr(card, name), name
-    assert card._camera_topic == "/agibot_a3/camera_chest_front_d457_rgb"
-    assert card._audio_topic == "/agibot_a3/mic/audio"
+def test_the_recorder_receives_what_the_card_wires(snapshot, latest_frames, tmp_path,
+                                                  monkeypatch, acp):
+    # 卡片把话题、输出目录和音频 tap 交给录像模块；接错要在这里炸，而不是
+    # 等真机录像。断言的是卡片实际交出去的内容（经录像替身），不是私有属性名。
+    av = FakeAV()
+    monkeypatch.setattr(snapshot, "import_av_recording", lambda: av)
+
+    def register():
+        return "tap"
+
+    cache = latest_frames.LatestFrameCache(clock=Clock())
+    nodes = SimpleNamespace(latest_frames=cache, register_audio_tap=register,
+                            unregister_audio_tap=lambda tap: None)
+    out = tmp_path / "cap"
+    card = snapshot.VisionCapturePlugin(nodes, {"output_dir": str(out)})
+    admit(card)
+    assert av.entered.wait(3)
+    host = av.host.kwargs  # FakeAV's RecordingHost keeps what the card passed
+    assert host["camera_topic"] == "/agibot_a3/camera_chest_front_d457_rgb"
+    assert host["audio_topic"] == "/agibot_a3/mic/audio"
+    assert host["output_dir"] == out
+    assert host["audio_tap_register"] is register
+    # Cleanup and encoder termination belong to the session and the slot now;
+    # the card no longer forwards them.
+    assert "remove_partial" not in host and "terminate_encoder" not in host
+    av.release.set()
+    assert acp.get(timeout=3)["status"] == "completed"
 
 
 # -- 需求一/二：画质租约、拾音源探测 --
@@ -607,8 +659,7 @@ def test_recording_drops_audio_when_both_mics_are_silent(
     nodes = mic_nodes(latest_frames, 0, [[SILENCE], [SILENCE]])
     card = snapshot.VisionCapturePlugin(
         nodes, {"output_dir": str(tmp_path / "cap"), **FAST_MIC})
-    queued = card.dispatch("record_video", {})
-    card.response_sent(queued["action_id"])
+    admit(card)
     assert av.entered.wait(3)
     assert av.kwargs["collect_audio"] is False
     assert av.kwargs["audio_meta"]["audio_state"] == "no_signal"
@@ -626,8 +677,7 @@ def test_recording_keeps_audio_when_probe_finds_a_live_source(
     nodes = mic_nodes(latest_frames, 1, [[SIGNAL]])
     card = snapshot.VisionCapturePlugin(
         nodes, {"output_dir": str(tmp_path / "cap"), **FAST_MIC})
-    queued = card.dispatch("record_video", {})
-    card.response_sent(queued["action_id"])
+    admit(card)
     assert av.entered.wait(3)
     assert av.kwargs["collect_audio"] is True
     assert av.kwargs["audio_meta"]["audio_source"] == "external"

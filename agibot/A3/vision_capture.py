@@ -190,10 +190,6 @@ class _ChestFrames:
 class VisionCapturePlugin:
     PREFIX = "vision_capture"
 
-    # av_recording.record_av 通过插件回调这两个名字，实现在 snapshot_archive。
-    _remove_partial = staticmethod(sa.remove_partial)
-    _terminate_encoder = staticmethod(sa.terminate_process)
-
     def __init__(self, nodes, plugin_config, executor=None):
         # 接线错误要炸在构建时：没有帧缓存就不可能拍照。
         self._frames = nodes.latest_frames
@@ -236,9 +232,9 @@ class VisionCapturePlugin:
         # 同一时间只允许一个录像，避免两个 ffmpeg 进程同时消费同一路相机流。
         # 录像的 ACP 终态必须等 MCP 把带 action_id 的响应发出去之后再发，
         # 否则快失败会和 dispatch 响应赛跑，Agent Core 还没登记 pending action。
-        self._completion_gate = sa.CompletionGate()
-        self._recorder = sa.RecordingSlot(
-            self.PREFIX, failure_code="AV_RECORD_FAILED", gate=self._completion_gate)
+        # 这段等待归 RecordingSlot 管：它认得出自己的准入响应（带标记的
+        # action_id），卡片只把运行时的通知转给它。
+        self._recorder = sa.RecordingSlot(self.PREFIX, failure_code="AV_RECORD_FAILED")
         # executor_core（core domain 42）：录像订阅的 input_node 挂在这上面。
         self._executor = executor
         namespace = getattr(nodes, "namespace", "agibot_a3")
@@ -276,8 +272,8 @@ class VisionCapturePlugin:
         pass
 
     def response_sent(self, action_id):
-        """MCP 已发出带该 action_id 的响应；放行录像的 ACP 终态。"""
-        self._completion_gate.release(action_id)
+        """MCP 已发出带该 action_id 的响应；放行与否由 RecordingSlot 判断。"""
+        self._recorder.response_sent(action_id)
 
     def dispatch(self, action, args):
         args = dict(args or {})
@@ -385,8 +381,6 @@ class VisionCapturePlugin:
             host = module.RecordingHost(
                 output_dir=self._output_dir, camera_topic=self._camera_topic,
                 audio_topic=self._audio_topic, executor=self._executor,
-                remove_partial=self._remove_partial,
-                terminate_encoder=self._terminate_encoder,
                 audio_tap_register=self._audio_tap_register,
                 audio_tap_unregister=self._audio_tap_unregister)
             result = module.record_av(

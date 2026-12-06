@@ -170,8 +170,6 @@ class RecordingHost:
     camera_topic: str
     audio_topic: str
     executor: object
-    remove_partial: Callable[[object], object]
-    terminate_encoder: Callable[[object], None]
     audio_tap_register: Optional[Callable[[], object]] = None
     audio_tap_unregister: Optional[Callable[[object], None]] = None
 
@@ -226,8 +224,9 @@ def _encode(session, spool_dir, frames, output_dir, audio_path=None):
     """Encode the spooled frames into a hidden temp MP4.
 
     Returns ``(final_path, temp_path)``; the caller publishes *temp_path* under
-    *final_path*.  The encoder process is registered on the session so
-    :meth:`RecordingSlot.stop` can terminate it. *audio_path* is None for a
+    *final_path*.  Both names are registered on the session, which owns them from
+    here on, so :meth:`RecordingSlot.stop` can terminate the encoder and a
+    cancelled take can remove what it wrote. *audio_path* is None for a
     video-only take.
     """
     if session.cancelled:
@@ -243,7 +242,7 @@ def _encode(session, spool_dir, frames, output_dir, audio_path=None):
     # the destination itself so its overwrite policy never rejects an empty file.
     temp = path.with_name(f".{path.stem}.{uuid4().hex}.mp4")
     with tempfile.TemporaryFile() as errors:
-        session.set_path(str(temp))
+        session.set_temp_output(temp)
         if session.cancelled:
             raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
         process = subprocess.Popen(
@@ -302,7 +301,8 @@ def record_av(host, session, *, collect_audio=True, video_min_width=None,
             except FileExistsError:
                 raise RecordingError("FILE_EXISTS", "A recording with this timestamp already exists")
             temp.unlink(missing_ok=True)
-            session.set_path(str(path))
+            # Only now does the final name belong to this take.
+            session.set_final_output(path)
             complete = True
         payload = {"ok": True, "media_type": "video", "file_path": str(path),
                    "include_audio": bool(collect_audio), "video_timing": "vfr",
@@ -335,10 +335,10 @@ def record_av(host, session, *, collect_audio=True, video_min_width=None,
             host.audio_tap_unregister(tap)
         if tap_thread is not None:
             tap_thread.join(0.5)
-        host.terminate_encoder(session.process)
+        sa.terminate_process(session.process)
         session.set_process(None)
         if not complete:
-            # Only the hidden temp is ours.  The final name may already belong
-            # to an earlier recording, so a failed publish must not unlink it.
-            if session.path is not None:
-                host.remove_partial(Path(session.path))
+            # The session removes only what it registered: the hidden temp,
+            # plus the final name if this take published it.  A refused publish
+            # registers nothing final, so an earlier recording's file survives.
+            session.discard_output()

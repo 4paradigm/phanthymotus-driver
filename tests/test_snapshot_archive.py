@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from common import snapshot_archive as sa
+from common.vendor_runtime import jsonable, marked_strings
 
 JPEG = b"\xff\xd8payload\xff\xd9"
 
@@ -401,7 +402,7 @@ def test_recording_slot_retries_the_default_acp_call(monkeypatch):
         return True
 
     monkeypatch.setattr(sa, "acp_notify", fake_notify)
-    recorder = sa.RecordingSlot("vision_capture")
+    recorder = slot(None)
     admitted = recorder.start(lambda active: {"ok": True})
     deadline = time.monotonic() + 3
     while not calls and time.monotonic() < deadline:
@@ -449,7 +450,12 @@ def test_tls_is_relaxed_only_for_exact_local_hosts(monkeypatch, url, relaxed):
 # -- RecordingSlot ----------------------------------------------------------------
 
 class Events:
-    """Stands in for ACP: records terminal events and lets a test wait for them."""
+    """Stands in for ACP: records terminal events and lets a test wait for them.
+
+    It also plays the runtime's part of the completion contract: every reply
+    the slot produces is "sent" back to it.  Tests about that contract itself
+    drive :meth:`RecordingSlot.response_sent` by hand instead of using this.
+    """
 
     def __init__(self):
         self.items, self._arrived = [], threading.Condition()
@@ -465,8 +471,33 @@ class Events:
         return self.items[count - 1]
 
 
+class RuntimeSlot:
+    """A RecordingSlot whose ``start`` replies are sent back like the runtime does.
+
+    ``vendor_runtime`` returns every marked string in a reply to the card after
+    writing it.  Tests that are not about that contract call ``start`` here and
+    get the admission released for them.
+    """
+
+    def __init__(self, **kwargs):
+        self.slot = sa.RecordingSlot("vision_capture", **kwargs)
+
+    @property
+    def last(self):
+        return self.slot.last
+
+    def start(self, run, **fields):
+        admitted = self.slot.start(run, **fields)
+        for value in marked_strings(admitted):
+            self.slot.response_sent(value)
+        return admitted
+
+    def stop(self):
+        return self.slot.stop()
+
+
 def slot(events, **kwargs):
-    return sa.RecordingSlot("vision_capture", notify=events, **kwargs)
+    return RuntimeSlot(notify=events, **kwargs)
 
 
 def test_recording_reports_one_completed_event():
@@ -497,43 +528,62 @@ def test_fields_reach_the_recorder():
 
 def test_completion_waits_for_the_dispatch_response():
     events = Events()
-    gate = sa.CompletionGate()
-    recorder = sa.RecordingSlot("vision_capture", notify=events, gate=gate)
+    recorder = sa.RecordingSlot("vision_capture", notify=events)
     admitted = recorder.start(lambda session: {"ok": True})
     time.sleep(0.05)
-    assert events.items == []  # the worker finished, but the response is not out
-    gate.release(admitted["action_id"])
+    assert events.items == []  # the worker finished, but the reply is not out
+    for value in marked_strings(admitted):  # the runtime returns these after writing
+        recorder.response_sent(value)
     assert events.wait()[0] == admitted["action_id"]
 
 
 def test_only_the_admission_response_releases_the_gate():
     events, release = Events(), threading.Event()
-    gate = sa.CompletionGate()
-    recorder = sa.RecordingSlot("vision_capture", notify=events, gate=gate)
+    recorder = sa.RecordingSlot("vision_capture", notify=events)
     first = recorder.start(lambda session: release.wait(3) and {"ok": True})
     busy = recorder.start(lambda session: {"ok": True})
     assert busy["code"] == "RECORD_IN_PROGRESS"
     assert busy["action_id"] == first["action_id"]
-    assert "_release_completion_gate" not in busy
-    assert first["_release_completion_gate"] == first["action_id"]
+    # The busy reply names the active recording but is not an admission: the
+    # runtime finds nothing marked in it, so it can never release that gate.
+    assert marked_strings(busy) == []
+    assert [str(value) for value in marked_strings(first)] == [first["action_id"]]
     release.set()
-    gate.release(first["action_id"])
+    for value in marked_strings(busy):
+        recorder.response_sent(value)
+    time.sleep(0.05)
+    assert events.items == []  # still held: only the admission reply may release
+    for value in marked_strings(first):
+        recorder.response_sent(value)
+    assert events.wait()[0] == first["action_id"]
+
+
+def test_an_admission_reply_serializes_as_its_plain_action_id():
+    events = Events()
+    recorder = sa.RecordingSlot("vision_capture", notify=events)
+    admitted = recorder.start(lambda session: {"ok": True})
+    for value in marked_strings(admitted):
+        recorder.response_sent(value)
     events.wait()
+    # The reply Agent Core reads is byte-for-byte the reply a plain str gives.
+    plain = {**admitted, "action_id": str(admitted["action_id"])}
+    assert json.dumps(jsonable(admitted)) == json.dumps(jsonable(plain))
 
 
 def test_completion_gate_timeout_still_notifies():
     events = Events()
-    recorder = sa.RecordingSlot("vision_capture", notify=events,
-                                gate=sa.CompletionGate(), response_timeout_s=0.05)
+    recorder = sa.RecordingSlot("vision_capture", notify=events, response_timeout_s=0.05)
     admitted = recorder.start(lambda session: {"ok": True})
     assert events.wait()[0] == admitted["action_id"]
 
 
 def test_release_after_timeout_is_a_no_op():
-    gate = sa.CompletionGate()
-    gate.open("aid")
-    assert gate.wait("aid", 0.01) is False
-    gate.release("aid")
+    events = Events()
+    recorder = sa.RecordingSlot("vision_capture", notify=events, response_timeout_s=0.05)
+    admitted = recorder.start(lambda session: {"ok": True})
+    events.wait()
+    recorder.response_sent(marked_strings(admitted)[0])  # the reply arrives late
+    assert recorder.stop() == {"ok": True, "state": "idle"}
 
 
 def test_only_one_recording_at_a_time_and_the_slot_frees_after_acp():
@@ -618,29 +668,61 @@ def test_stop_cancels_terminates_the_encoder_and_reports_cancelled():
 
 
 def test_cancellation_wins_over_a_finished_encode_and_removes_its_file(tmp_path):
+    """A take that finishes after the stop loses its file, wherever it is named."""
     events, entered, release = Events(), threading.Event(), threading.Event()
     recorder = slot(events)
-    clip = tmp_path / "clip.mp4"
+    registered = tmp_path / "registered.mp4"
+    reported = tmp_path / "reported.mp4"
 
-    def run(active):
+    def run(session):
         entered.set()
         assert release.wait(3)
-        clip.write_bytes(b"mp4")  # 编码在 stop 之后才完成
-        return {"ok": True, "file_path": str(clip)}
+        # 编码在 stop 之后才完成：登记过正式名，也在结果里报告了路径。
+        registered.write_bytes(b"mp4")
+        reported.write_bytes(b"mp4")
+        session.set_final_output(registered)
+        return {"ok": True, "file_path": str(reported)}
 
     recorder.start(run)
     assert entered.wait(3)
     stopper = threading.Thread(target=recorder.stop)
     stopper.start()
     for _ in range(300):  # 等 stop 先把取消信号打上
-        if recorder._active and recorder._active.cancel_event.is_set():
+        if stopper.is_alive() and registered.exists():
             break
         threading.Event().wait(0.01)
     release.set()
     _, status, result = events.wait()
     stopper.join(3)
     assert status == "cancelled" and result["code"] == "RECORD_CANCELLED"
-    assert not clip.exists()
+    assert not registered.exists()
+    assert not reported.exists()
+    assert "cleanup_error" not in result
+
+
+def test_a_cancelled_take_removes_only_what_it_registered(tmp_path):
+    """The final name of an earlier recording is never a cancelled take's to delete."""
+    events = Events()
+    recorder = slot(events, response_timeout_s=0.05)
+    earlier = tmp_path / "video_earlier.mp4"
+    earlier.write_bytes(b"earlier recording")
+    temp = tmp_path / ".video_earlier.deadbeef.mp4"
+
+    def run(session):
+        temp.write_bytes(b"half written")
+        session.set_temp_output(temp)
+        assert session.cancel_event.wait(3)
+        return {"ok": False, "code": "RECORD_CANCELLED"}
+
+    admitted = recorder.start(run)
+    while not temp.exists():
+        threading.Event().wait(0.01)
+    recorder.stop()
+    _, status, _ = events.wait()
+    assert status == "cancelled"
+    assert not temp.exists()
+    assert earlier.read_bytes() == b"earlier recording"
+    assert admitted["state"] == "queued"
 
 
 def test_stop_reports_stopping_when_the_recorder_does_not_exit():
@@ -680,7 +762,7 @@ def test_a_non_dict_result_is_an_error():
 
 def test_without_a_notify_hook_the_event_goes_to_agent_core(core):
     seen, _ = core
-    recorder = sa.RecordingSlot("vision_capture")
+    recorder = slot(None)
     admitted = recorder.start(lambda active: {"ok": True})
     for _ in range(300):
         if seen:
