@@ -40,3 +40,10 @@ def test_g1_neither_registers_nor_advertises_traversability():
     g1 = AS2W.with_name("g1")
     for name in ("main.py", "config.yaml", "driver.yaml"):
         assert "traversability" not in (g1 / name).read_text(encoding="utf-8")
+
+
+def test_traversability_apt_dependencies_follow_existing_ffmpeg_layer():
+    dockerfile = (AS2W / "Dockerfile").read_text(encoding="utf-8")
+    ffmpeg_install = dockerfile.index("apt-get install -y --no-install-recommends ffmpeg")
+    for package in ("python3-numpy", "ros-humble-tf2-ros-py"):
+        assert dockerfile.index(package) > ffmpeg_install

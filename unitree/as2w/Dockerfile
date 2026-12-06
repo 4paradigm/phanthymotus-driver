@@ -18,7 +18,7 @@ RUN /bin/bash -c 'source /opt/ros/humble/setup.bash && \
 FROM ${ROS_BASE_IMAGE}
 WORKDIR /work
 ARG PYPI_MIRROR
-RUN apt-get update && apt-get install -y --no-install-recommends python3-pip python3-numpy ros-humble-tf2-ros-py cmake build-essential curl && \
+RUN apt-get update && apt-get install -y --no-install-recommends python3-pip cmake build-essential curl && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 # FFmpeg is a runtime dependency of record_video, not a test-only tool. Measure
@@ -34,6 +34,11 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*; \
     after_bytes="$(du -sx -B1 / | cut -f1)"; \
     echo "FFmpeg runtime filesystem increase: $((after_bytes - before_bytes)) bytes"
+# Preserve the existing FFmpeg layer and its cache when adding terrain dependencies.
+RUN apt-get update && apt-get install -y --no-install-recommends python3-numpy ros-humble-tf2-ros-py && \
+    /bin/bash -c 'source /opt/ros/humble/setup.bash && python3 -c "import numpy; from tf2_ros import Buffer, TransformListener"' && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
 ARG CYCLONEDDS_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/cyclonedds-0.10.5.tar.gz
 ARG CYCLONEDDS_SHA256=ec3ec898c52b02f939a969cd1a276e219420e5e8419b21cea276db35b4821848
 RUN curl --proto '=https' --tlsv1.2 -fsSL ${CYCLONEDDS_URL} -o /tmp/cyclonedds-0.10.5.tar.gz && \
