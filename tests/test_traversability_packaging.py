@@ -16,6 +16,7 @@ def test_as2w_config_manifest_and_card_schema_agree():
     config = yaml.safe_load((AS2W / "config.yaml").read_text(encoding="utf-8"))
     manifest = yaml.safe_load((AS2W / "driver.yaml").read_text(encoding="utf-8"))
     settings = config["plugins"]["traversability"]
+    assert "grid_res_m" not in settings
     assert settings == CONFIG_DEFAULTS and settings["enabled"] is False
     tool = TraversabilityPlugin(settings, "as2w", None).get_tool()
     assert sum(card["name"] == tool["name"] for card in manifest["cards"]) == 1

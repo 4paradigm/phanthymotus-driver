@@ -103,6 +103,11 @@ def test_scan_calibration_qos_and_lifecycle(card):
     tool = plugin.get_tool()
     assert tool["name"] == "traversability"
     assert tool["type"] == "actuator"
+    assert plugin.dispatch("start", {}) == {"state": "ready"}
+    assert plugin.dispatch("info", {})["state"] == "ready"
+    assert plugin.dispatch("stop", {})["state"] == "idle"
+    assert "grid_res_m" not in tool["configSchema"]["properties"]
+    assert "grid_res_m" not in plugin.dispatch("status", {})["config"]
     schema = tool["inputSchema"]
     action_params = schema["x-action-params"]
     assert set(action_params) == set(schema["properties"]["action"]["enum"])

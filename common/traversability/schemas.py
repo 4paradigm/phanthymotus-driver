@@ -29,7 +29,6 @@ class TraversabilityConfig(TypedDict):
     edge_min_width_m: float
     step_min_m: float
     step_max_m: float
-    grid_res_m: float
     publish_confirm_frames: int
     publish_release_frames: int
 
@@ -48,7 +47,6 @@ CONFIG_DEFAULTS: TraversabilityConfig = {
     "edge_min_width_m": 0.10,
     "step_min_m": 0.05,
     "step_max_m": 0.30,
-    "grid_res_m": 0.1,
     "publish_confirm_frames": 3,
     "publish_release_frames": 5,
 }

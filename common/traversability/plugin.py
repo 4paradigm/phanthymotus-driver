@@ -327,7 +327,9 @@ class TraversabilityPlugin:
                 return {"ok": True, "watching": False, "interval_ms": None, "state": "idle"}
             if action == "status":
                 return self._status()
-            if action in ("info", "start"):
-                return {"state": "running" if self.io is not None else "idle",
+            if action == "start":
+                return {"state": "ready"}
+            if action == "info":
+                return {"state": "ready" if self.io is not None else "idle",
                         "topic_out": self.get_tool()["topic_out"]}
             return {"error": f"unknown action: {action}"}

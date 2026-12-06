@@ -78,7 +78,7 @@ S ← 图像底部 160 行中的有效点，以 2 像素网格采样
 
 ## 工具、状态与时序
 
-在 Agent Core 中按可调用工具类型 `actuator` 注册，便于将四个 action 展开为独立调用。卡片行为限于采集、检测与发布结果。
+在 Agent Core 中按可调用工具类型 `actuator` 注册，便于将四个 action 展开为独立调用。画布生命周期的 `start` 确认返回 `state: ready`，`stop` 返回 `state: idle`。卡片行为限于采集、检测与发布结果。
 
 | action | 入参 | 回包与行为 |
 | --- | --- | --- |
@@ -106,7 +106,7 @@ watch 每周期最多处理一个新采集帧。用采集 stamp 和本地接收�
 | `no_ground_reference` | 无可信重力、有效点不足、所有 RANSAC 候选退化、拟合未通过角度／内点率／RMS 门限。几何拟合失败的验收用此码 |
 | `degenerate_plane` | 已通过拟合门限，但转换后的平面不可用于输出，如 `abs(n_z)<1e-6` 无可报告的 Z 轴交点。无测量值 |
 
-配置默认值见同一工作区的 `common/traversability/schemas.py`。后续 `config.yaml` 和 `configSchema` 应逐项一致。配置 `depth_topic` 默认模板在注册时按 namespace 展开。物理阈值均为有限正值，内点率在 (0,1]，步高最小值不得超过最大值，采样点数和帧数须为正整数。
+v1 暂不开放栅格分辨率配置。配置默认值见同一工作区的 `common/traversability/schemas.py`。后续 `config.yaml` 和 `configSchema` 应逐项一致。配置 `depth_topic` 默认模板在注册时按 namespace 展开。物理阈值均为有限正值，内点率在 (0,1]，步高最小值不得超过最大值，采样点数和帧数须为正整数。
 
 ## Mock 验收
 
@@ -135,8 +135,8 @@ watch 每周期最多处理一个新采集帧。用采集 stamp 和本地接收�
 
 `common/traversability/` 是新卡的完整实现。包标记 `__init__.py` 确立模块边界，`geometry.py` 提供可离线验证的几何计算，`processor.py` 处理标定和事件跟踪，`schemas.py` 定义配置与输出契约，`_ros_lifecycle.py` 封装 ROS 订阅及采集时刻 TF，`plugin.py` 负责工具分发与发布。其他驱动复制共享目录时会带上这些源码，目前仅 AS2W 在启用该卡时导入它们。NumPy 和 TF2 的安装范围是 AS2W 镜像。
 
-AS2W 的依赖安装层记录安装前的软件包状态，以及同一层安装和清理前后的非压缩文件系统占用变化。该状态取自 AS2W 安装这些依赖之前的运行阶段，包含基础镜像和先前构建层。依赖层增量与仓库中的压缩镜像大小是不同指标。根据 [a1506f2 的构建结果](https://github.com/4paradigm/phanthymotus-driver/pull/658#issuecomment-7459696897)对应的 ARM64 镜像 manifest 和构建历史，新增依赖层为 **222,122 字节压缩体积**。目标镜像的压缩层合计 **377,534,212 字节**，比 [AS2W #542 镜像](https://github.com/4paradigm/phanthymotus-driver/pull/542#issuecomment-6906804512)的 377,218,028 字节多 **316,184 字节**。两者来自不同 PR，整镜像差值也包含其他层变化。非压缩文件系统增量及安装前包状态仍需构建后台完整日志确认。
+AS2W 的依赖安装层记录安装前的软件包状态，以及同一层安装和清理前后的非压缩文件系统占用变化。该状态取自 AS2W 安装这些依赖之前的运行阶段，包含基础镜像和先前构建层。依赖层增量与仓库中的压缩镜像大小是不同指标。根据 [b467489 的构建结果](https://github.com/4paradigm/phanthymotus-driver/pull/658#issuecomment-7460844464)对应的 ARM64 镜像 manifest 和构建历史，新增依赖层为 **222,122 字节压缩体积**。目标镜像的压缩层合计 **377,534,417 字节**，比 [AS2W #542 镜像](https://github.com/4paradigm/phanthymotus-driver/pull/542#issuecomment-6906804512)的 377,218,028 字节多 **316,389 字节**。两者来自不同 PR，整镜像差值也包含其他层变化。非压缩文件系统增量及安装前包状态仍需构建后台完整日志确认。
 
 ## 交付状态
 
-[实现 PR #658](https://github.com/4paradigm/phanthymotus-driver/pull/658) 的提交 `a1506f2` 已通过线上构建。对应镜像为 `bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/unitree/as2w:release.261206.64c2a5e`。部署指引见构建结果。镜像 manifest digest 为 `sha256:2e0370120caede704818e7b22bc0037555d4eb23ec920530e164515efff4ea77`。后续工具类型和标定契约修订的线上构建与真机验收仍待完成。
+[实现 PR #658](https://github.com/4paradigm/phanthymotus-driver/pull/658) 的提交 `b467489` 已通过线上构建。对应镜像为 `bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/unitree/as2w:release.261206.a496853`。部署指引见构建结果。镜像 manifest digest 为 `sha256:87021e5f81c119938337d3d7669114af5c3926afca51c1bf555bf08b6eb0eefc`。后续生命周期和配置修订的线上构建与真机验收仍待完成。
