@@ -91,6 +91,10 @@ class PickPlacePlugin:
         self._tip_link = driver_config.get("tip_link", f"{self._side}_connector")
         self._tool_offset = [float(v) for v in driver_config.get("tool_offset_m", [-0.013, 0.0, -0.085])]
         self._curve = GripperCurve(driver_config.get("gripper_curve"))
+        self._fingers_m = (float(driver_config.get("finger_thickness_mm", 15)) / 1000,
+                           float(driver_config.get("finger_width_mm", 30)) / 1000)
+        if not all(0 < value <= 0.1 for value in self._fingers_m):
+            raise ValueError("vision_pick_and_drop finger size must be between 0 and 100 mm")
         topics = device.topics
         self._inputs = inputs if inputs is not None else ObservationInputs(
             lambda: device.camera_info("rgb"),
@@ -366,7 +370,7 @@ class PickPlacePlugin:
             ready = joints_from_text(config["ready_joints_deg"], self._joints)
             planned = plan(observation, config, chain, limits, self._arm_vector(), ready, self._curve,
                            selected=active["positions"], displacement_mm=active.get("displacement_mm"),
-                           rotation_deg=active["rotation_deg"], side=self._side)
+                           rotation_deg=active["rotation_deg"], side=self._side, fingers_m=self._fingers_m)
             claim = self.device.claim_arm(self._side, self.PREFIX)
             with self._config_lock:
                 if active["cancel"].is_set():

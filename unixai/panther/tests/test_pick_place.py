@@ -23,7 +23,8 @@ from pick_place import PickPlacePlugin  # noqa: E402
 from pick_place.gripper import CLOSED_POSITION, GripperCurve, feedback_position  # noqa: E402
 from pick_place.inputs import ObservationInputs, resolve_topics  # noqa: E402
 from pick_place.kinematics import Chain, IKError, straight_path, timed, top_down_rotation  # noqa: E402
-from pick_place.scene import SceneError, check_place_area, estimate_object, image_directions, table_point  # noqa: E402
+from pick_place.scene import (SceneError, check_place_area, estimate_object, finger_obstacles,  # noqa: E402
+                              image_directions, table_point)
 from pick_place.transfer import TransferRejected, check_unchanged, plan  # noqa: E402
 
 URDF = (ROOT / "resource" / "panther.urdf").read_text()
@@ -34,6 +35,14 @@ WIDTH, HEIGHT = 640, 480
 TABLE_Z = -0.52
 BOX = {"centre": (0.40, -0.20), "size": (0.070, 0.040, 0.060), "yaw": math.radians(30)}
 RGB_TOPIC, DEPTH_TOPIC = "/ns/panther/camera/rgb", "/ns/panther/camera/depth"
+LONG_AXIS = np.array([math.cos(BOX["yaw"]), math.sin(BOX["yaw"])])
+NARROW_AXIS = np.array([-math.sin(BOX["yaw"]), math.cos(BOX["yaw"])])
+
+
+def beside(along_mm, across_mm=0.0, size=(0.02, 0.02, 0.05)):
+    """A separate box offset from BOX along its narrow (closing) and long axes."""
+    centre = np.array(BOX["centre"]) + NARROW_AXIS * along_mm / 1000 + LONG_AXIS * across_mm / 1000
+    return {"centre": tuple(centre), "size": size, "yaw": BOX["yaw"]}
 
 
 def chain():
@@ -256,6 +265,26 @@ class SceneTests(unittest.TestCase):
             check_place_area(scene, K, self.camera, (WIDTH, HEIGHT), np.array([2.5, -0.2, TABLE_Z]), 0.05)
 
 
+    def test_finger_paths_find_a_neighbour_beside_the_object(self):
+        # 40 mm box, fingers open to 55 mm: each finger sweeps 27.5..42.5 mm from the centre.
+        scene = estimate_object(self.depth, K, self.camera, self.pixel)
+
+        def check(scene, opening=0.055, tip=0.035, finger=(0.015, 0.030)):
+            return finger_obstacles(scene, scene["centre"], scene["closing_axis"], (opening, opening), tip, finger)
+
+        seen, obstacle = check(scene)
+        self.assertGreater(seen, 30)
+        self.assertIsNone(obstacle)
+        # A 50 mm box 14 mm past the far face: separate from the object, but in a finger's path.
+        depth = render(self.camera, (BOX, beside(-44)))
+        scene = estimate_object(depth, K, self.camera, self.pixel)
+        self.assertAlmostEqual(scene["width_m"], 0.040, delta=0.004)
+        self.assertAlmostEqual(check(scene)[1], 0.050, delta=0.005)
+        # Fingertips stopping above it, or a narrower opening that misses it, clear it.
+        self.assertIsNone(check(scene, tip=0.056)[1])
+        self.assertIsNone(check(scene, opening=0.044, finger=(0.006, 0.030))[1])
+
+
 class PlanTests(unittest.TestCase):
     def setUp(self):
         self.observation = observation()
@@ -316,6 +345,24 @@ class PlanTests(unittest.TestCase):
         wide = {"centre": BOX["centre"], "size": (0.12, 0.10, 0.05), "yaw": 0.0}
         self.observation = observation(boxes=(wide,))
         with self.assertRaises(TransferRejected):
+            self.make()
+
+    def test_neighbour_in_a_finger_path_is_rejected_and_one_off_the_end_is_not(self):
+        self.observation = observation(boxes=(BOX, beside(-44)))
+        with self.assertRaisesRegex(TransferRejected, "fingers would hit something 5\\d mm high"):
+            self.make()
+        self.observation = observation(boxes=(BOX, beside(0, -60)))
+        self.assertAlmostEqual(self.make()["object_width_mm"], 40, delta=4)
+
+    def test_fingers_opening_at_the_placement_are_checked(self):
+        # A 50 x 40 mm box leaves a 40 mm placement radius; the fingers opening to 55 mm reach 46 mm.
+        # An 8 mm pole 41..49 mm out along the closing axis is outside the area check but under a finger.
+        square = dict(BOX, size=(0.050, 0.040, 0.060))
+        pole = {"centre": tuple(np.array([0.40, -0.05]) + NARROW_AXIS * 0.045), "size": (0.008, 0.008, 0.08),
+                "yaw": BOX["yaw"]}
+        self.observation = observation(boxes=(square, pole))
+        self.assertAlmostEqual(self.make(fingers_m=(0.001, 0.001))["object_width_mm"], 40, delta=4)
+        with self.assertRaisesRegex(TransferRejected, "fingers would hit something 80 mm high at the placement"):
             self.make()
 
     def test_base_or_lift_motion_voids_the_photograph(self):
@@ -499,6 +546,8 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(bad["code"], "INVALID_CONFIG")
         self.assertEqual(self.plugin.dispatch("config", {"squeeze_mm": 40})["code"], "INVALID_CONFIG")
         self.assertEqual(self.plugin.dispatch("config", {"unknown": 1})["code"], "INVALID_CONFIG")
+        with self.assertRaises(ValueError):
+            PickPlacePlugin(self.device, {"finger_width_mm": 0}, lambda *a: None, inputs=FakeInputs(None))
 
     def test_observe_does_not_move_without_observation_pose(self):
         result = self.observe()

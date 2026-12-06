@@ -148,6 +148,36 @@ def estimate_object(depth, k, camera, pixel_xy, *, max_radius_m=0.075, max_tilt_
     }
 
 
+def finger_obstacles(scene, centre, closing_axis, opening_m, tip_height_m, finger_m, *,
+                     clearance_m=0.004, min_points=10):
+    """Visible points, other than the object, that the fingers would strike.
+
+    Around ``centre`` on the table each finger occupies a vertical slab: along
+    the closing axis from the narrowest to the widest half-opening used there
+    (``opening_m``) plus the finger thickness, across it the finger width, all
+    grown by ``clearance_m``. Anything in it standing higher than the fingertips
+    is in the way. Depth hidden behind a tall object cannot be checked. Returns
+    (visible points in the two slabs, height above the table in metres of the
+    obstacle, or ``None`` when clear).
+    """
+    thickness, width = finger_m
+    normal = scene["table_normal"]
+    axis = np.asarray(closing_axis, dtype=float)
+    axis = axis - normal * (axis @ normal)
+    axis /= np.linalg.norm(axis)
+    narrowest, widest = opening_m
+    offsets = scene["points"] - centre
+    along = np.abs(offsets @ axis)
+    across = np.abs(offsets @ np.cross(normal, axis))
+    path = ((along > narrowest / 2 - clearance_m) & (along < widest / 2 + thickness + clearance_m)
+            & (across < width / 2 + clearance_m))
+    path[scene["object_mask"]] = False
+    tall = path & (scene["heights"] > tip_height_m - clearance_m)
+    if tall.sum() < min_points:
+        return int(path.sum()), None
+    return int(path.sum()), float(np.quantile(scene["heights"][tall], 0.9))
+
+
 def table_point(k, camera, pixel_xy, table, normal):
     """Where the ray through a pixel meets the table plane."""
     direction = camera[:3, :3] @ ray(k, *pixel_xy)

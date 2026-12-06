@@ -174,6 +174,11 @@ plugins:
     # width_mm = offset + amplitude * cos(phase + rate * position), measured on
     # the right gripper on 2026-12-04 (97 mm open, 0.927 empty closed).
     gripper_curve: {offset_mm: 44.5, amplitude_mm: 53.8, phase_rad: 0.22, rate_rad: 2.51}
+    # Finger cross-section for the check that the open fingers clear
+    # neighbouring objects: thickness along the closing direction, width
+    # across it. Conservative guesses; measure on the robot.
+    finger_thickness_mm: 15
+    finger_width_mm: 30
 
   # Continuous 50 Hz arm servo remains disabled until watchdog/hold behavior
   # has been measured on Panther hardware.

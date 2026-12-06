@@ -87,11 +87,16 @@ X 向右、Y 向下为正，可以直接填 VOP 的 `position`。
    且与周围物体分开（区域不能伸到 75 mm 选择半径的边界）。
 4. 放置点：`grab_to` 取目标像素射线与桌面的交点，`grab_by` 由抓取中心加位移。放置区域必须在照片内、
    可见，且除被搬运物体本身外没有高出桌面 15 mm 的东西。
-5. 在实机 `/robot_description` 上，从 `body_link` 到夹爪连接件逐段求逆解：预备姿态 → 抓取点上方
+5. 手指路径：每个夹爪方向都检查两根手指经过的竖直区域（沿闭合方向从开口到开口外加手指厚度，
+   横向为手指宽度，各放宽 4 mm）。抓取时是张开下降的路径，放置时是从夹紧张开到全开的范围。
+   区域里除被搬运物体外有至少 10 个可见深度点高过指尖，就换下一个方向；所有方向都被挡时返回
+   “The open fingers would hit something … mm high beside the object / at the placement”。
+   被高物体挡住、相机看不到的地方无法检查。
+6. 在实机 `/robot_description` 上，从 `body_link` 到夹爪连接件逐段求逆解：预备姿态 → 抓取点上方
    （关节空间）→ 竖直下降 → 抬起 → 在接近高度直线水平移动 → 竖直下降 → 抬起 → 回预备姿态。
    直线段每 1～2 cm 一个路点，相邻路点关节跳变超过 0.2 rad 视为需要翻转构型，拒绝。
    夹爪闭合方向有两个对称解；接近圆形的物体再多试几个方向。
-6. 每个路点都按 Driver 的限位（随包 URDF 与实机 URDF 的交集）检查，速度不超过
+7. 每个路点都按 Driver 的限位（随包 URDF 与实机 URDF 的交集）检查，速度不超过
    `arm_control.max_speed_deg_s` 和本卡片的 `joint_speed_deg_s`。
 
 ## 搬运流程
@@ -156,7 +161,8 @@ width_mm = 44.5 + 53.8 × cos(0.22 + 2.51 × position)
 | `observe_after_transfer` | false | 搬运后是否再拍一张照片（同 RM75） |
 
 `config.yaml` 的 `vision_pick_and_drop` 段保存硬件相关的值：`side`、`base_link`、`tip_link`、
-`tool_offset_m`（夹爪连接件到两指尖中点）、`gripper_curve`，以及两个姿态的默认值。
+`tool_offset_m`（夹爪连接件到两指尖中点）、`gripper_curve`、`finger_thickness_mm` / `finger_width_mm`
+（手指沿闭合方向的厚度和横向宽度，默认 15 / 30 mm，是偏保守的估计），以及两个姿态的默认值。
 
 ## 上机前
 
@@ -168,7 +174,8 @@ width_mm = 44.5 + 53.8 × cos(0.22 + 2.51 × position)
 2. **工具点**：确认 `tool_offset_m` 对应两指尖中点：让夹爪悬在已知高度的桌面上方，比较 FK 与实测。
 3. **相机安装偏移**：Driver 目前把 `link_rgbd` 与 Orbbec `camera_link` 当作重合（CAD 估计）。
    用一个已知位置的标记物测出偏移，填入 `camera.estimated_body_mount`，所有使用相机位姿的卡片同时受益。
-4. 首次搬运用低速（如 `joint_speed_deg_s: 5`、`linear_speed_mm_s: 15`）和硬质、宽 3～6 cm 的物体。
+4. **手指尺寸**：量出指尖附近手指沿闭合方向的厚度和横向宽度，更新 `finger_thickness_mm`、`finger_width_mm`。
+5. 首次搬运用低速（如 `joint_speed_deg_s: 5`、`linear_speed_mm_s: 15`）和硬质、宽 3～6 cm 的物体。
 
 ## 生命周期
 

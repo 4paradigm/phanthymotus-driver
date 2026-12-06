@@ -26,7 +26,8 @@ import numpy as np
 from .geometry import decode_depth, intrinsics_matrix, pixel, transform
 from .gripper import CLOSED_POSITION, GripperCurve, feedback_position
 from .kinematics import IKError, Chain, straight_path, timed, top_down_rotation
-from .scene import SceneError, check_place_area, estimate_object, image_directions, table_point
+from .scene import (SceneError, check_place_area, estimate_object, finger_obstacles, image_directions,
+                    table_point)
 
 # Right-arm postures that reach top grasps in front of Panther (from the
 # bundled URDF). The left arm uses their mirror image.
@@ -37,6 +38,8 @@ MIRROR_SIGNS = (-1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, 1.0)
 MAX_BASE_SHIFT_M = 0.01
 MAX_BASE_TURN_RAD = math.radians(1.0)
 MAX_LIFT_SHIFT_M = 0.003
+# Finger thickness along the closing axis and width across it (metres).
+DEFAULT_FINGER_M = (0.015, 0.030)
 
 
 class TransferRejected(ValueError):
@@ -74,7 +77,7 @@ def grasp_seeds(side, ready_q):
 
 
 def plan(observation, config, chain, limits, current_q, ready_q, curve: GripperCurve, *,
-         selected, displacement_mm=None, rotation_deg=0.0, side="right"):
+         selected, displacement_mm=None, rotation_deg=0.0, side="right", fingers_m=DEFAULT_FINGER_M):
     metadata = observation["metadata"]
     width_px, height_px = metadata["width"], metadata["height"]
     k = intrinsics_matrix(metadata["intrinsics"]["K"])
@@ -128,10 +131,25 @@ def plan(observation, config, chain, limits, current_q, ready_q, curve: GripperC
                                 base[0] * math.sin(turn) + base[1] * math.cos(turn), 0.0])
             axes += [rotated, -rotated]
     turn = -math.radians(rotation_deg)  # Positive request = clockwise from above.
-    failures = []
+    # Fingers descend open at the pick; at the placement they arrive closed and open there.
+    pick_opening = (open_width / 1000, open_width / 1000)
+    place_opening = (close_width / 1000, open_width / 1000)
+    place_tip = grasp_above + config["place_release_height_mm"] / 1000
+    failures, blocked = [], []
     for axis in axes:
         place_axis = np.array([axis[0] * math.cos(turn) - axis[1] * math.sin(turn),
                                axis[0] * math.sin(turn) + axis[1] * math.cos(turn), 0.0])
+        obstacle = None
+        for where, centre, closing, opening, tip in (
+                ("beside the object", scene["centre"], axis, pick_opening, grasp_above),
+                ("at the placement", place_centre, place_axis, place_opening, place_tip)):
+            _, height = finger_obstacles(scene, centre, closing, opening, tip, fingers_m)
+            if height is not None:
+                obstacle = (height, where)
+                break
+        if obstacle is not None:
+            blocked.append(obstacle)
+            continue
         poses = {}
         for name, position, closing in (("pick", pick, axis), ("place", place, place_axis)):
             for suffix, offset in (("", 0), ("_above", 1)):
@@ -187,8 +205,14 @@ def plan(observation, config, chain, limits, current_q, ready_q, curve: GripperC
             "open_width_mm": open_width, "close_width_mm": close_width,
             "closing_axis": axis.tolist(), "place_closing_axis": place_axis.tolist(),
         }
-    raise TransferRejected("The arm cannot reach the object or placement with a vertical grasp: "
-                           + (failures[0] if failures else "no candidate"))
+    if not failures:
+        height, where = max(blocked)
+        raise TransferRejected(f"The open fingers would hit something {height * 1000:.0f} mm high {where}; "
+                               "move it away or choose another spot")
+    reason = "The arm cannot reach the object or placement with a vertical grasp: " + failures[0]
+    if blocked:
+        reason += " (other gripper directions would hit a neighbouring object)"
+    raise TransferRejected(reason)
 
 
 class Transfer:
