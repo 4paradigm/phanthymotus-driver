@@ -373,8 +373,11 @@ does not launch Nav2, change its parameters, or need a loaded map.
   Humble `DriveOnHeading` accepts x only.
 - `rotate(angle_deg)`: `+` left (counter-clockwise), `-` right, 1–360° via
   `/spin`. Humble `Spin` takes no speed; the vendor `behavior_server`
-  `max_rotational_vel` sets it. The card reads that parameter and refuses to
-  rotate if it is above `base_drive.max_angular_deg_s`; it never changes it.
+  `max_rotational_vel` sets it (1.0 rad/s ≈ 57°/s on the robot checked; vendor
+  Nav2 also turns at up to 1.0 rad/s while navigating). The card reads that
+  parameter and refuses to rotate if it is above `max_spin_deg_s` (60°/s);
+  it never changes it. This cap is separate from the 45°/s
+  `base_drive.max_angular_deg_s` for manual turns.
 - `cancel`: cancel the goal, including one still being accepted. `x-hooks`
   map motion interrupts to `cancel`. `stop` also releases the card's ROS node
   once Nav2 has ended the goal.
@@ -398,8 +401,11 @@ other base motion is refused while a move is active, and `base_drive`
 `stop`/`cancel` cancels it.
 
 The card is **off by default and not listed in `driver.yaml`** until it has
-been measured on a Panther (distance/angle error, obstacle stop, the vendor
-spin speed and where the behavior server's velocity output is routed). To try
+been measured on a Panther (distance/angle error, obstacle stop, stopping on
+cancel). A read-only check found the three actions active, the behavior
+server in the `odom` frame (no map needed) and publishing `/cmd_vel` straight
+to `movebase3_drive_controller`; there is no `collision_monitor`, and the
+costmap uses a 0.37 m circle, so a spin is not collision-checked in practice. To try
 it in a test container, set `plugins.base_move.enabled: true` in
 `/work/config.yaml` and restart the container; add
 `{name: base_move, type: actuator}` to `driver.yaml` once validated.

@@ -112,11 +112,15 @@ plugins:
     spin_action: "/spin"
     min_distance_m: 0.02
     max_distance_m: 2.0
-    # Speeds are also capped by base_drive.max_linear_mps / max_angular_deg_s.
+    # Linear speed is also capped by base_drive.max_linear_mps.
     default_speed_mps: 0.15
     max_speed_mps: 0.3
     min_angle_deg: 1.0
     max_angle_deg: 360.0
+    # Humble Spin has no speed field: behavior_server max_rotational_vel sets
+    # it (1.0 rad/s = 57.3 deg/s on the robot, 2026-12-07; vendor Nav2 also
+    # turns at up to 1.0 rad/s while navigating). Rotate is refused above this.
+    max_spin_deg_s: 60.0
     # Nav2 time allowance = expected time * factor + margin, at most max_time_s.
     time_allowance_factor: 2.0
     time_allowance_margin_s: 5.0

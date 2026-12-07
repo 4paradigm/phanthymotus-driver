@@ -58,13 +58,15 @@ class BaseMovePlugin:
         self.default_speed = min(float(config.get("default_speed_mps", 0.15)), self.max_speed)
         self.max_angle = float(config.get("max_angle_deg", 360.0))
         self.min_angle = float(config.get("min_angle_deg", 1.0))
-        self.max_angular = math.radians(min(float(config.get("max_angular_deg_s", drive["max_angular_deg_s"])),
-                                            float(drive["max_angular_deg_s"])))
+        # Own cap for the vendor spin speed, separate from base_drive's 45 deg/s
+        # manual-turn cap: vendor Nav2 already turns at up to 1.0 rad/s.
+        self.max_spin = math.radians(float(config.get("max_spin_deg_s", 60.0)))
         self.allowance_factor = float(config.get("time_allowance_factor", 2.0))
         self.allowance_margin = float(config.get("time_allowance_margin_s", 5.0))
         self.max_time = float(config.get("max_time_s", 60.0))
         if not (0 < self.min_distance < self.max_distance and 0 < self.default_speed <= self.max_speed
-                and 0 < self.min_angle < self.max_angle and self.max_time > self.allowance_margin):
+                and 0 < self.min_angle < self.max_angle and self.max_spin > 0
+                and self.max_time > self.allowance_margin):
             raise ValueError("base_move bounds are inconsistent")
         self.lock = threading.RLock()
         self.node = None
@@ -204,7 +206,7 @@ class BaseMovePlugin:
                 "last_result": self.last_result,
                 "limits": {"max_distance_m": self.max_distance, "max_speed_mps": self.max_speed,
                            "max_angle_deg": self.max_angle,
-                           "max_angular_deg_s": round(math.degrees(self.max_angular), 3)},
+                           "max_spin_deg_s": round(math.degrees(self.max_spin), 3)},
                 "spin_speed_deg_s": None if self.spin_speed is None else round(math.degrees(self.spin_speed), 3),
             }
 
@@ -228,7 +230,7 @@ class BaseMovePlugin:
     def _check_spin_speed(self):
         """Spin speed is a behavior_server parameter, not part of the goal.
 
-        Refuse to rotate if the vendor's setting exceeds the base_drive cap.
+        Refuse to rotate if the vendor's setting exceeds ``max_spin_deg_s``.
         The card reads the value; it never changes vendor parameters.
         """
         if self.param_client is None:
@@ -243,10 +245,10 @@ class BaseMovePlugin:
         if speed is None or not math.isfinite(speed) or speed <= 0:
             raise RuntimeError("vendor behavior_server max_rotational_vel is unset")
         self.spin_speed = speed
-        if speed > self.max_angular + 1e-6:
+        if speed > self.max_spin + 1e-6:
             raise RuntimeError(
                 f"vendor spin speed {math.degrees(speed):.1f} deg/s exceeds the "
-                f"{math.degrees(self.max_angular):g} deg/s base cap; rotate refused")
+                f"{math.degrees(self.max_spin):g} deg/s max_spin_deg_s cap; rotate refused")
 
     def _odom_pose(self):
         msg, received = self.device._get("odom")

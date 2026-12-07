@@ -247,18 +247,29 @@ class BaseMoveTest(unittest.TestCase):
         self.assertIn("inactive", r["error"])
 
     def test_rotate_reads_vendor_spin_speed_and_refuses_above_cap(self):
-        with fake_ros(spin_speed=1.0):
+        with fake_ros(spin_speed=1.2):  # 68.8 deg/s > 60
             r = self.card.dispatch("rotate", {"angle_deg": 90})
         self.assertEqual(r["state"], "error")
         self.assertIn("exceeds", r["error"])
         self.card.stop()
-        with fake_ros(spin_speed=0.5):
+        # Robot value (1.0 rad/s = 57.3 deg/s) is allowed although base_drive caps manual turns at 45.
+        with fake_ros(spin_speed=1.0):
             r = self.card.dispatch("rotate", {"angle_deg": -90})
             self.assertEqual(r["state"], "accepted", r)
             goal = self.sent("spin")[0][0]
             self.assertAlmostEqual(goal.target_yaw, -math.pi / 2)
-            # (pi/2 / 0.5) * 2 + 5 = 11.28 s
-            self.assertEqual(goal.time_allowance[0], 11)
+            # (pi/2 / 1.0) * 2 + 5 = 8.14 s
+            self.assertEqual(goal.time_allowance[0], 8)
+            self.assertAlmostEqual(self.card.info()["spin_speed_deg_s"], 57.296)
+
+    def test_spin_cap_can_be_lowered_in_config(self):
+        card = base_move.BaseMovePlugin(self.device, dict(config(), max_spin_deg_s=45.0), self.executor,
+                                        notify=lambda *a: self.notes.append(a))
+        with fake_ros(spin_speed=1.0):
+            r = card.dispatch("rotate", {"angle_deg": 90})
+        self.assertEqual(r["state"], "error")
+        self.assertIn("45 deg/s", r["error"])
+        card.stop()
 
     def test_success_reports_nav2_and_odometry_distance(self):
         with fake_ros():
