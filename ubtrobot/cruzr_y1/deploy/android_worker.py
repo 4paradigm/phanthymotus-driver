@@ -5,6 +5,8 @@ Run as the Jetson user whose ADB key the operator approved on the robot tablet.
 Never stores SSH keys in the driver container. No playback/recording on startup.
 """
 import base64
+from array import array
+import sys
 import hmac
 import stat
 from pathlib import Path
@@ -126,6 +128,7 @@ class PcmPlayback:
         self.error = None
         self.bytes_written = 0
         self.audio_bytes_written = self.underrun_periods = 0
+        self.volume = 100.0
         self.route_lock = threading.Lock()
         self.restore_route = False
         self.previous_route = None
@@ -133,14 +136,17 @@ class PcmPlayback:
         if self.output_route not in ('SPK','HP','HP_NO_MIC','SPK_HP'):
             raise ValueError('invalid_playback_route')
 
-    def _volume_control(self):
-        return os.environ.get('CRUZR_Y1_VOLUME_CONTROL', 'Playback Volume')
-
-    def _volume(self):
-        raw = adb('shell', 'tinymix "'+self._volume_control()+'"')
-        match = re.search(r'([-+]?\d+(?:\.\d+)?)\s*(?:dB|$)', raw.strip(), re.I) or re.search(r'\b(\d+)\b', raw)
-        if not match: raise RuntimeError('speaker_volume_unavailable')
-        return float(match[1])
+    def _gain(self, raw):
+        # Attenuation only: 100 is bit-exact unity and 0 is mute.
+        volume = self.volume
+        if volume == 100:
+            return raw
+        samples = array('h')
+        samples.frombytes(raw)
+        if sys.byteorder != 'little': samples.byteswap()
+        samples = array('h', (int(value * volume / 100) for value in samples))
+        if sys.byteorder != 'little': samples.byteswap()
+        return samples.tobytes()
 
     def _route(self):
         raw = adb('shell', 'tinymix "Playback Path"')
@@ -214,16 +220,13 @@ class PcmPlayback:
                 self.thread = threading.Thread(target=self._run, daemon=True)
                 self.thread.start()
                 return {'state': 'ready', 'session': session}
-            if action == 'get_volume':
-                return {'volume': self._volume(), 'control': self._volume_control()}
-            if action == 'set_volume':
-                value = args.get('volume')
-                if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
-                    raise ValueError('speaker_volume_must_be_0_to_100')
-                adb('shell', 'tinymix "'+self._volume_control()+'" "'+str(int(value))+'"')
-                actual = self._volume()
-                if abs(actual-value) > 1.0: raise RuntimeError('speaker_volume_not_confirmed')
-                return {'volume': actual, 'control': self._volume_control()}
+            if action in ('get_volume', 'set_volume'):
+                if action == 'set_volume':
+                    value = args.get('volume')
+                    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
+                        raise ValueError('speaker_volume_must_be_0_to_100')
+                    self.volume = float(value)
+                return {'volume': self.volume, 'control': 'pcm_software', 'unit': 'percent'}
             if action == 'status':
                 return {'session': self.session, 'error': self.error, 'bytes_written': self.bytes_written,
                         'audio_bytes_written':self.audio_bytes_written,'underrun_periods':self.underrun_periods,
@@ -307,7 +310,7 @@ class PcmPlayback:
                     if len(raw)<640:
                         if had_audio:self.underrun_periods += 1
                         buffering,buffer_started=True,None
-                raw = raw.ljust(640,b'\0')
+                raw = self._gain(raw.ljust(640,b'\0'))
                 stereo = bytearray(len(raw)*2)
                 stereo[0::4] = stereo[2::4] = raw[0::2]
                 stereo[1::4] = stereo[3::4] = raw[1::2]
@@ -415,21 +418,28 @@ class PcmCapture:
             if not self.session or args.get('session') != self.session:
                 raise ValueError('mic_session_mismatch')
             if action == 'stop': return self._stop()
-            if action != 'pull': raise ValueError('unknown_mic_action')
+            if action not in ('pull', 'pull_batch'): raise ValueError('unknown_mic_action')
             self.last = time.monotonic()
             if self.error: raise RuntimeError(self.error)
-            # A scheduling pause must discard old PCM, not permanently kill
-            # the card. Never relabel or publish stale samples as fresh audio.
+            # Wait for only the first frame; drain already available frames
+            # without adding a batching delay. Each keeps its capture timestamp.
+            frames = []
             while True:
-                try: frame = self.buffer.get(timeout=.5)
+                try:
+                    frame = self.buffer.get(timeout=0 if frames else .5)
                 except queue.Empty:
                     if self.error: raise RuntimeError(self.error)
-                    return {'state': 'loading'}
+                    break
                 age = time.monotonic_ns()-frame['received_monotonic_ns'] if 'received_monotonic_ns' in frame else time.time_ns()-frame['stamp_ns']
-                if age <= 250_000_000:break
-                self.dropped += 1
-            return {**frame, 'state': 'running', 'dropped': self.dropped,
-                    'timestamp_basis': 'jetson_read_completion; hardware_clock_unverified'}
+                if age > 250_000_000:
+                    self.dropped += 1
+                    continue
+                frames.append(frame)
+                if action == 'pull' or len(frames) >= 5: break
+            if not frames: return {'state': 'loading'}
+            result = {'state': 'running', 'dropped': self.dropped,
+                      'timestamp_basis': 'jetson_read_completion; hardware_clock_unverified'}
+            return {**result, **frames[0]} if action == 'pull' else {**result, 'frames': frames}
 
     def _run(self):
         pending = bytearray()
@@ -497,7 +507,7 @@ def validate_request(request):
         raise ValueError('invalid_audio_request_id')
     if not isinstance(method, str) or not isinstance(args, dict):
         raise ValueError('invalid_audio_method_or_params')
-    shapes = {**{k:{'session'} for k in ('speaker.start','speaker.stop','ext_mic.start','ext_mic.stop','ext_mic.pull')},
+    shapes = {**{k:{'session'} for k in ('speaker.start','speaker.stop','ext_mic.start','ext_mic.stop','ext_mic.pull','ext_mic.pull_batch')},
               'speaker.push':{'session','sequence','pcm_b64'}, 'speaker.status':set(), 'speaker.get_volume':set(), 'speaker.set_volume':{'volume'}}
     if method not in shapes or set(args) != shapes[method]:
         raise ValueError('invalid_audio_method_or_arguments')
@@ -567,7 +577,7 @@ if __name__ == '__main__':
     server.daemon_threads = True
     import signal
     def terminate(signum, frame):
-        for stream in (MIC, PCM):
+        for stream in (EXT_MIC, PCM):
             if stream.session:
                 try: stream.call('stop', {'session': stream.session})
                 except Exception as exc:

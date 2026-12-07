@@ -12,7 +12,7 @@ from common.odom import build_interface, build_sample
 from telemetry import source_timing, display_fields
 from joint_contract import model_path, lift_identity
 from common.vendor_runtime import action_schema, tool
-from device import (_JsonSensorPlugin, WorkerError, _finite_number,
+from device import (_JsonSensorPlugin, WorkerClient, WorkerError, _finite_number,
                     _require_confirmation, _motion_schema, _acp_notify)
 
 
@@ -185,7 +185,9 @@ class MotionGate:
 
 class BaseDrivePlugin:
     def __init__(self, config, worker, gate, notify=None):
-        self._worker = worker
+        self._worker = (WorkerClient(worker.base_url, timeout_s=1., transport=worker._transport if worker._transport != worker._http_transport else None)
+                        if isinstance(worker, WorkerClient) else worker)
+        self._io_lock = threading.Lock()
         self._max_linear = float(config.get("max_linear_speed_mps", 0.8))
         self._max_angular = float(config.get("max_angular_speed_rad_s", 1.0))
         self._watchdog_ms = int(config.get("watchdog_ms", 100))
@@ -227,35 +229,58 @@ class BaseDrivePlugin:
                        'x-hooks':{'on_interrupt_motion':{'action':'stop_move'},'on_interrupt_all':{'action':'stop_move'}}})
         return tool('base_drive','actuator','Y1全向底盘；角度制，速度/相对位移接口与Kuavo 5-W一致，无避障。',schema)
 
+    def _release_motion(self, ident):
+        with self._io_lock:
+            self.gate.release(ident)
+
+    def _stop_hardware(self, owner):
+        # Serialize with drive, but never block lifecycle cancellation on I/O.
+        if not self._io_lock.acquire(timeout=.15):
+            raise WorkerError('base_io_busy_stop_unconfirmed')
+        try:
+            with self.gate.lock:
+                if self.gate.owner != owner:
+                    raise WorkerError('base_ownership_changed')
+            result = self._worker.call('chassis.stop', if_driver_owned=True)
+            return result, self._worker.call('chassis.status').get('moving') is False
+        finally:
+            self._io_lock.release()
+
+    def _drive(self, ident, cancelled, velocity):
+        with self._io_lock:
+            with self._lock:
+                if cancelled.is_set() or self._active is None or self._active[0] != ident:
+                    return
+            self._worker.call('chassis.drive', **velocity, watchdog_ms=self._watchdog_ms,
+                              expires_wall_ms=int(time.time()*1000)+self._watchdog_ms)
+
+    def _stop_action(self, action):
+        with self._lock:
+            with self.gate.lock:
+                owner = self.gate.owner
+                if not (owner and owner.startswith('cruzr_move_') and
+                        (self._active is None or self._active[0] == owner)):
+                    return {'state': 'idle'}
+                if self._active:
+                    self._active[1].set()
+        try:
+            result, stationary = self._stop_hardware(owner)
+        except Exception as exc:
+            return {'state': 'error', 'error': str(exc), 'action_id': owner,
+                    'physical_state': 'unknown', 'terminal_confirmed': False}
+        with self._lock:
+            release = stationary and self._active is None
+        if release:
+            self._release_motion(owner)
+        return {**result, 'state': 'idle' if action == 'stop' else 'stopped',
+                'action_id': owner, 'terminal_confirmed': stationary,
+                'physical_state': 'stopped' if stationary else 'stopping'}
+
     def dispatch(self, action, args):
+        if action in ('stop', 'stop_move'):
+            return self._stop_action(action)
         with self._lock:
             try:
-                if action in ("stop", "stop_move"):
-                    with self.gate.lock:
-                        owner = self.gate.owner
-                        owns_move = bool(owner and owner.startswith("cruzr_move_") and
-                                         (self._active is None or self._active[0] == owner))
-                        if not owns_move:
-                            # Card-local cancellation must not brake another card.
-                            return {"state": "idle"}
-                        ident = self._active[0] if self._active else owner
-                        if self._active:
-                            self._active[1].set()
-                        try:
-                            result = {"state": "stopped", **self._worker.call("chassis.stop", if_driver_owned=True)}
-                        except WorkerError as exc:
-                            return {"state": "error", "error": str(exc), "action_id": ident,
-                                    "physical_state": "unknown", "terminal_confirmed": False}
-                        stationary = self._worker.call("chassis.status").get("moving") is False
-                        if stationary and not self._active and owner and owner.startswith("cruzr_move_"):
-                            # An active thread still owes its final stop and ACP;
-                            # do not let another move start before those finish.
-                            self.gate.release(owner)
-                        if action == "stop":
-                            return {"state": "idle", "action_id": ident,
-                                    "physical_state": "stopped" if stationary else "stopping",
-                                    "terminal_confirmed": stationary}
-                        return result
                 if action in ("move", "move_relative"):
                     _require_confirmation(args)
                 if action == "move":
@@ -306,28 +331,26 @@ class BaseDrivePlugin:
         try:
             deadline = float("inf") if duration == -1 else time.monotonic() + duration
             while not cancelled.is_set() and time.monotonic() < deadline:
-                with self._lock:
-                    if cancelled.is_set():
-                        break
-                    self._worker.call("chassis.drive", **velocity, watchdog_ms=self._watchdog_ms)
+                self._drive(ident, cancelled, velocity)
                 cancelled.wait(min(self._watchdog_ms / 3000.0, max(0, deadline-time.monotonic())))
-            self._worker.call("chassis.stop", if_driver_owned=True)
+            self._stop_hardware(ident)
             stationary_deadline = time.monotonic() + 5
             while self._worker.call("chassis.status").get("moving") is not False:
                 if time.monotonic() >= stationary_deadline:
                     raise WorkerError("stop_not_confirmed")
                 time.sleep(0.05)
             status = "cancelled" if cancelled.is_set() else "completed"
-            self.gate.release(ident)
+            self._release_motion(ident)
         except Exception as exc:
             status, result = "error", {"error": str(exc), "physical_outcome": "unknown"}
             try:
-                self._worker.call("chassis.stop", if_driver_owned=True)
+                self._stop_hardware(ident)
             except Exception:
                 pass
         finally:
             with self._lock:
-                self._active = None
+                if self._active and self._active[0] == ident:
+                    self._active = None
             self.notify(ident, status, result, "base_drive")
 
     def start(self):
@@ -378,24 +401,23 @@ class BaseDrivePlugin:
                               'vy':-math.sin(yaw)*wx+math.cos(yaw)*wy,
                               'wz':max(-angular,min(angular,angle))}
                 if time.monotonic()>deadline:raise TimeoutError('relative_move_timeout')
-                with self._lock:
-                    if cancelled.is_set():break
-                    self._worker.call('chassis.drive',**velocity,watchdog_ms=self._watchdog_ms)
+                self._drive(ident, cancelled, velocity)
                 cancelled.wait(self._watchdog_ms/3000.)
-            self._worker.call('chassis.stop',if_driver_owned=True)
+            self._stop_hardware(ident)
             until=time.monotonic()+5
             while self._worker.call('chassis.status').get('moving') is not False:
                 if time.monotonic()>until:raise RuntimeError('stop_not_confirmed')
                 time.sleep(.05)
             status='cancelled' if cancelled.is_set() else 'completed'
             result={'target':{'x_m':target[0],'y_m':target[1],'yaw_deg':math.degrees(target[2])}}
-            self.gate.release(ident)
+            self._release_motion(ident)
         except Exception as exc:
             result={'error':str(exc),'physical_outcome':'unknown'}
-            try:self._worker.call('chassis.stop',if_driver_owned=True)
+            try:self._stop_hardware(ident)
             except Exception:pass
         finally:
-            with self._lock:self._active=None
+            with self._lock:
+                if self._active and self._active[0] == ident:self._active=None
             self.notify(ident,status,result,'base_drive')
 
 

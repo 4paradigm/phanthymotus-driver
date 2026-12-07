@@ -194,3 +194,21 @@ spatial_map方向：现场点位P0=359.9636608889905、P1=266.1588220497117、P2
 关节显示实时性：joints默认30Hz，原厂关节订阅节流33ms；相机节流仍为167ms。配套Core对sensor/skeleton采用DDS depth=1与WebSocket队列1，慢消费者丢弃旧姿态、保留最新姿态，不改变音频有序转发。现场发现Core已更新但driver仍为fixed快照，本轮同步为原生prismatic模型；更新后前端WS链路5秒收到137帧（约27.24Hz，间隔中位数33.4ms），此前约9.97Hz。此为传感器流率测量，不是升降动作/声学或跨设备时钟端到端延迟测量。升级后重新打开一次joints面板加载模型。
 
 多卡并发优化：相机共享注册表只保护所有权和状态，不再覆盖慢的camera.start/stop远端RPC；不同物理设备/流使用独立锁，同一物理流仍由最后所有者负责停止。joints.latest直接读取reader缓存，不占用相机/网络线程池。JSON/图像/深度/雷达发布使用depth=1、BEST_EFFORT的浅队列，雷达按源stamp/sequence跳过重复帧；音频仍保留有序队列和连续供数，不使用latest-only丢音频。新增慢实例与独立流隔离回归，driver测试254项通过。
+
+### Audio volume and load handling
+
+`speaker.get_volume` / `set_volume` use a 0–100 percent PCM software gain:
+100 preserves the original samples, 0 mutes. The setting lasts for the host
+worker process and does not alter Android system volume. The verified rk809
+mixer exposes routing controls only, so no hardware volume control is assumed.
+`ext_mic` pulls up to five already available 32 ms frames per request without
+waiting to fill a batch, retaining timestamps and discarding stale frames.
+This reduces catch-up RPC overhead; it does not eliminate upstream capture,
+DDS or frontend scheduling latency.
+
+Discrete base motion uses a one-second worker timeout and a separate ordered
+I/O lane. Cancellation sets its event immediately; if the lane remains busy
+for 150 ms, stop reports an unconfirmed outcome and retains ownership. The
+motion thread attempts stop after its in-flight drive returns. Drive requests
+carry an expiry and hardware watchdog; ownership is released only after
+stationary feedback confirms the terminal stop.

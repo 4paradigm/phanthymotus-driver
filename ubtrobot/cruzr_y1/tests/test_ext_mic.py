@@ -78,7 +78,7 @@ class MicTests(unittest.TestCase):
         raw = struct.pack('<512h', *([200]*512))
         frame = {'state':'running','pcm_b64':base64.b64encode(raw).decode(),
                  'stamp_ns':123_000_000_004,'sequence':2,'dropped':1}
-        def rpc(method, **args): return frame if method == 'ext_mic.pull' else {}
+        def rpc(method, **args): return {'frames':[frame], 'dropped':1} if method == 'ext_mic.pull_batch' else {}
         def message(): return Obj(header=Obj(stamp=Obj()))
         with patch('interaction.android_call', side_effect=rpc):
             card._run('session', threading.Event(), message)

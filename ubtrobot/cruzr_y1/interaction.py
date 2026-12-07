@@ -54,7 +54,7 @@ class SpeakerPlugin:
                                 'info': ([], '读取播放流状态。'), 'get_volume': ([], '读取交互板扬声器音量。'), 'set_volume': (['volume'], '设置交互板扬声器音量，0–100。')},
                                {'input_topic': {'type':'string','description':'绝对 ROS topic，以 / 开头，仅含字母、数字、下划线和单斜杠；接收单声道 S16LE/16000Hz 的 audio_msgs/AudioChunk。'}, 'volume': {'type':'number','minimum':0,'maximum':100,'description':'扬声器音量，0–100。'}})
         schema['x-resource'] = 'mouth'
-        return tool('speaker', 'actuator', '交互板扬声器；接收 audio/pcm-16k，保留原厂系统音量。', schema,
+        return tool('speaker', 'actuator', '交互板扬声器；接收 audio/pcm-16k，支持 PCM 软件音量（不改变系统音量）。', schema,
                     topic_in=[{'format': 'audio/pcm-16k', 'message_type': 'audio_msgs/msg/AudioChunk'}])
 
     def start(self):
@@ -123,6 +123,14 @@ class SpeakerPlugin:
 
     def dispatch(self, action, args):
         try:
+            if action in ('get_volume', 'set_volume'):
+                params = {}
+                if action == 'set_volume':
+                    value = args.get('volume')
+                    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
+                        raise ValueError('speaker_volume_must_be_0_to_100')
+                    params['volume'] = value
+                return {'state': 'ready', **android_call('speaker.'+action, **params)}
             with self.lock:
                 if action == 'info':
                     hardware = android_call('speaker.status') if self.session else {}
@@ -158,6 +166,8 @@ class SpeakerPlugin:
                 self.thread.start()
                 return {'state': 'ready', 'input_topic': topic}
         except Exception as exc:
+            if action in ('get_volume', 'set_volume'):
+                return {'state': 'error', 'error': type(exc).__name__+': '+str(exc)[:160]}
             self.error = type(exc).__name__+': '+str(exc)[:160]
             if action == 'start':
                 try: self.stop()
@@ -242,28 +252,29 @@ class ExtMicPlugin:
         previous = -1
         try:
             while not event.is_set():
-                frame = android_call('ext_mic.pull', session=session)
+                response = android_call('ext_mic.pull_batch', session=session)
                 if event.is_set(): break
-                if frame.get('state') == 'loading': continue
-                sequence = frame.get('sequence')
-                raw = base64.b64decode(frame['pcm_b64'], validate=True)
-                if type(sequence) is not int or sequence <= previous or len(raw) != 1024:
-                    raise ValueError('invalid_or_replayed_mic_frame')
-                previous = sequence
-                values = struct.unpack('<512h', raw)
-                message = message_type()
-                message.header.stamp.sec, message.header.stamp.nanosec = divmod(frame['stamp_ns'], 1_000_000_000)
-                message.header.frame_id = 'external_usb_mic'
-                message.format, message.data = 'audio/pcm-16k', raw
-                # stop joins this thread; no publication can occur after stop returns.
-                if event.is_set(): break
-                self.publisher.publish(message)
-                self.chunks += 1
-                self.dropped = frame.get('dropped', 0)
-                self.peak, self.rms = max(map(abs, values)), math.sqrt(sum(v*v for v in values)/len(values))
-                self.dc = sum(values)/len(values)
-                self.ac_rms = math.sqrt(sum((v-self.dc)**2 for v in values)/len(values))
-                self.received_at = time.monotonic()
+                if response.get('state') == 'loading': continue
+                for frame in response['frames']:
+                    sequence = frame.get('sequence')
+                    raw = base64.b64decode(frame['pcm_b64'], validate=True)
+                    if type(sequence) is not int or sequence <= previous or len(raw) != 1024:
+                        raise ValueError('invalid_or_replayed_mic_frame')
+                    previous = sequence
+                    values = struct.unpack('<512h', raw)
+                    message = message_type()
+                    message.header.stamp.sec, message.header.stamp.nanosec = divmod(frame['stamp_ns'], 1_000_000_000)
+                    message.header.frame_id = 'external_usb_mic'
+                    message.format, message.data = 'audio/pcm-16k', raw
+                    # stop joins this thread; no publication can occur after stop returns.
+                    if event.is_set(): break
+                    self.publisher.publish(message)
+                    self.chunks += 1
+                    self.dropped = response.get('dropped', 0)
+                    self.peak, self.rms = max(map(abs, values)), math.sqrt(sum(v*v for v in values)/len(values))
+                    self.dc = sum(values)/len(values)
+                    self.ac_rms = math.sqrt(sum((v-self.dc)**2 for v in values)/len(values))
+                    self.received_at = time.monotonic()
         except Exception as exc:
             if not event.is_set(): self.error = type(exc).__name__+': '+str(exc)[:160]
             event.set()
