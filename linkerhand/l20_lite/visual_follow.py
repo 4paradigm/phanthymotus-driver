@@ -250,7 +250,7 @@ class VisualFollowPlugin:
         if action != "start": return None
         with self._lock: existing = self._streams.get(instance_id)
         if existing is not None:
-            return {"state": ("armed" if existing.get("paused") else "running"), "input": self._topics.get(instance_id, ""),
+            return {"state": "ready", "armed": bool(existing.get("paused")), "running": not existing.get("paused"), "input": self._topics.get(instance_id, ""),
                     "side": existing["side"], "message": "already started; no duplicate subscription"}
         topic = str(args.get("input_topic") or "")
         if not topic: return {"state": "error", "error": "input_topic is required; wire a sensor/pose2d source"}
@@ -266,7 +266,7 @@ class VisualFollowPlugin:
         except Exception as error: self._stop_streams(); return {"state": "error", "error": f"subscribe failed: {error}"}
         self._ownership(True)
         fields = "max_hz watchdog_ms max_step thumb_gain thumb_travel thumb_sway_travel thumb_roll_travel thumb_roll_lead angle_deadband_deg speed_ratio flexion_gain flexion_gamma fist_reference thumb_root_fist thumb_from_landmarks thumb_adaptive thumb_bias".split()
-        return {"state": "armed", "input": topic, "side": side, "message": "Subscribed, torque off; waiting for timestamped pose2d contract validation before Start", "input_contract": dict(POSE_INPUT_CONTRACT),
+        return {"state": "ready", "armed": True, "input": topic, "side": side, "message": "Subscribed, torque off; waiting for timestamped pose2d contract validation before Start", "input_contract": dict(POSE_INPUT_CONTRACT),
                 **{key: getattr(self, key) for key in fields}, "thumb_observed_range": self._observed_thumb_range()}
     def _subscribe(self, topic, instance_id):
         from rclpy.node import Node
@@ -411,7 +411,11 @@ class VisualFollowPlugin:
             if admitted is None: continue
             now, now_ms = time.monotonic(), int(time.time() * 1000)
             if stream.get("confirmed") and (stream.get("starved") or not stream.get("energized")):
-                logger.info("servo[%s] torque applied on bound %s on valid hand frame", instance_id, stream.get("side")); self._energize(instance_id); stream.update(starved=False, energized=True)
+                try:
+                    self._energize(instance_id); stream.update(starved=False, energized=True); logger.info("servo[%s] torque applied on bound %s on valid hand frame", instance_id, stream.get("side"))
+                except Exception as error:
+                    with self._lock: self._last_error = f"{type(error).__name__}: {error}"
+                    self._release(instance_id); self._stop_streams(); self._reject(f"energize failed: {error}"); continue
                 with self._lock: self._last_error = ""
             if outcome.verdict == Verdict.CLAMPED: self._reject("control sink clamped curl values")
             ages = stream.setdefault("obs_ages_ms", []); ages.append(age_ms); del ages[:-200]

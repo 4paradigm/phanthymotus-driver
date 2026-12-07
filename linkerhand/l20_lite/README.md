@@ -5,7 +5,7 @@
 Wire camera → pose (`hands:true`) → servo using **sensor/pose2d**, not data/json.
 The 59 points contain 17 body, 21 left-hand and 21 right-hand points. Configure
 each servo instance's `bound_side` when multiple hands are connected. Servo does
-not start or reconfigure pose/Core. Canvas start subscribes but stays disarmed.
+not start or reconfigure pose/Core. Canvas start subscribes but stays disarmed and returns the platform lifecycle state `ready` (with `armed: true`), not a custom state.
 Choose **Start** (`execute`) and `confirm_motion=true` to energize; **Pause**
 releases torque; **Resume** requires confirmation and a previously activated
 session. `stop` stops all servo instances. Keep the hardware-specific open/fist

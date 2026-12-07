@@ -25,13 +25,17 @@ def payload(*, side="right", curled=False, timestamp=None, score=0.9,
     return data
 class FakeClient:
     def __init__(self):
-        self.positions = list(OPEN); self.writes, self.speeds, self.torques = [], [], []; self.fail_write = False
+        self.positions = list(OPEN); self.writes, self.speeds, self.torques = [], [], []; self.fail_speeds = self.fail_torques = False; self.fail_write = False
     def get_positions(self): return list(self.positions)
     def set_positions(self, values):
         if self.fail_write: raise OSError("bus down")
         self.writes.append(list(values)); self.positions = list(values)
-    def set_speeds(self, values): self.speeds.append(list(values))
-    def set_torques(self, values): self.torques.append(list(values))
+    def set_speeds(self, values):
+        if self.fail_speeds: raise OSError("bus down")
+        self.speeds.append(list(values))
+    def set_torques(self, values):
+        if self.fail_torques: raise OSError("bus down")
+        self.torques.append(list(values))
 class FakeConnection:
     created: list = []
     def __init__(self, config):
@@ -60,7 +64,7 @@ def fake_bus(monkeypatch):
     FakeConnection.created.clear(); monkeypatch.setattr(vf, "L20LiteConnection", FakeConnection)
 def start(plugin, iid="card", side=None, topic="/pose2d", seed=True):
     if side: plugin.dispatch("config", {"instance_id": iid, "bound_side": side})
-    plugin._subscribe = lambda *_a, **_k: None; result = plugin.dispatch("start", {"instance_id": iid, "input_topic": topic}); assert result["state"] == "armed", result
+    plugin._subscribe = lambda *_a, **_k: None; result = plugin.dispatch("start", {"instance_id": iid, "input_topic": topic}); assert result["state"] == "ready" and result["armed"], result
     if seed: plugin.accept(payload(side=plugin._streams[iid]["side"]), instance_id=iid)
     return result
 def running(plugin, iid="card", side=None):
@@ -128,7 +132,7 @@ def test_config_binding_and_exclusive_ownership():
     with pytest.raises(RuntimeError, match="cannot change binding"): plugin.dispatch("config", {"instance_id": "a", "bound_side": "right"})
     with pytest.raises(ValueError, match="required"): plugin.dispatch("config", {"bound_side": "left"})
 def test_start_is_idempotent_and_info_reports_state():
-    plugin = make_plugin(); start(plugin); again = plugin.dispatch("start", {"instance_id": "card", "input_topic": "/pose2d"}); assert again["state"] == "armed" and "already started" in again["message"]; info = plugin.dispatch("info", {"instance_id": "card"})
+    plugin = make_plugin(); start(plugin); again = plugin.dispatch("start", {"instance_id": "card", "input_topic": "/pose2d"}); assert again["state"] == "ready" and again["armed"] and "already started" in again["message"]; info = plugin.dispatch("info", {"instance_id": "card"})
     assert info["state"] == "armed" and info["bound_side"] is None; assert info["detected_sides"] == ["right"]; assert info["topic"] == ""; assert info["topic_in"] == []; assert info["calibrated_sides"] == ["left", "right"]
 def test_subscription_failure_cleans_up():
     plugin = make_plugin()
@@ -303,3 +307,10 @@ def test_invisible_bound_hand_defers_energizing_until_a_visible_frame():
 def test_hands_disabled_payload_is_a_contract_error_not_a_silent_start():
     plugin = make_plugin(); start(plugin, seed=False); data = payload(); data["persons"][0]["keypoints"] = data["persons"][0]["keypoints"][:17]; assert not plugin.accept(data); assert "hands not enabled" in plugin.dispatch("info", {})["input_error"]
     result = plugin.dispatch("execute", {"confirm_motion": True}); assert result["state"] == "error" and "hands not enabled" in result["error"]
+@pytest.mark.parametrize("field", ["fail_speeds", "fail_torques"])
+def test_deferred_energize_failure_releases_and_stops_instead_of_raising(field):
+    plugin = make_plugin(); running(plugin); stream = plugin._streams["card"]; client = plugin._connections["card"]._client; assert plugin.accept(payload(curled=True))
+    sink = stream["sink"]; sink._last_apply_ms = int(time.monotonic() * 1000) - 5000; sink._last_watchdog_ms = None; sink._watchdog_strikes = 4; plugin._on_watchdog(); assert stream["starved"] and not stream["energized"] and plugin._streams
+    setattr(client, field, True); stream["last_command_monotonic"] = 0
+    assert not plugin.accept(payload(curled=True))          # must not propagate out of the callback
+    assert plugin._streams == {} and "energize failed" in plugin._rejects[-1]; assert client.torques[-1] == [0] * 10
