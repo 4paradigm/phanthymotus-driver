@@ -268,10 +268,21 @@ def test_future_timestamp_is_rejected_and_negative_age_is_not_clamped():
     assert stream["sink_seq"] == 0 and not stream.get("obs_ages_ms"); assert plugin.accept(payload(curled=True, timestamp=time.time() + 0.02)); stats = plugin.dispatch("info", {})["obs_age_ms"]; assert stats["samples"] == 1 and stats["last"] < 0
 @pytest.mark.parametrize("stamp", [None, True, "now", 0, float("nan"), float("inf")])
 def test_required_capture_timestamp_is_validated_before_energizing(stamp):
-    plugin = make_plugin(); start(plugin, seed=False); client = plugin._connections["card"]._client; assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "error"; data = payload(); data.pop("timestamp")
+    plugin = make_plugin(); start(plugin, seed=False); client = plugin._connections["card"]._client
+    assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "error"
+    data = payload(); data.pop("timestamp")
     if stamp is not None: data["timestamp"] = stamp
-    assert not plugin.accept(data); result = plugin.dispatch("execute", {"confirm_motion": True}); assert result["state"] == "error" and "timestamp" in result["error"]
-    assert result["input_contract"]["required"] == ["persons", "timestamp"] and not client.torques and not client.speeds and not client.writes; assert plugin.dispatch("info", {})["input_error"]; assert not plugin.accept(payload()) and not client.torques
+    assert not plugin.accept(data)
+    result = plugin.dispatch("execute", {"confirm_motion": True})
+    assert result["state"] == "error" and "timestamp" in result["error"]
+    assert result["input_contract"]["required"] == ["persons", "timestamp"]
+    assert not client.torques and not client.speeds and not client.writes
+    assert plugin.dispatch("info", {})["input_error"]
+    # Still refused: no valid sample has arrived yet.
+    assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "error"
+    # A compliant paused sample validates input without energizing...
+    assert not plugin.accept(payload()) and not client.torques
+    # ...only then may a confirmed execute energize.
     assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "running"
 def test_expired_preflight_and_paused_samples_never_enable_motion():
     plugin = make_plugin(); start(plugin); stream = plugin._streams["card"]; client = plugin._connections["card"]._client; stream["input_stamp_ms"] -= 1000; assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "error" and not client.torques
