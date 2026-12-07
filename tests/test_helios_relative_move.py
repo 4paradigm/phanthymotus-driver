@@ -1,5 +1,10 @@
 import importlib.util
+import json
 import math
+import os
+import subprocess
+import sys
+import textwrap
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -117,15 +122,30 @@ def test_waking_base_is_tolerated_only_with_wake_codes():
     assert exceptions.blocked(waking=True)
 
 
-class FakeProc:
-    def __init__(self, reply):
-        self.reply, self.returncode, self.terminated = reply, None, False
-        self.done = threading.Event()
+ENABLED = {"chassis_motion_enabled": True, "chassis_allow_lateral": True}
 
-    def communicate(self, timeout=None):
-        self.done.wait(timeout)
-        self.returncode = 0
-        return self.reply, None
+
+@pytest.fixture(autouse=True)
+def no_switch_env(monkeypatch):
+    monkeypatch.delenv("HELIOS_CHASSIS_MOTION_ENABLED", raising=False)
+    monkeypatch.delenv("HELIOS_CHASSIS_ALLOW_LATERAL", raising=False)
+
+
+class FakeProc:
+    """Stands in for the worker: writes its reply to the result pipe it was handed, then exits."""
+
+    def __init__(self, reply, result_fd):
+        self.reply, self.returncode, self.terminated = reply, None, False
+        self.fd = os.dup(result_fd)  # the parent closes its copy right after spawning
+        self.done = threading.Event()
+        self.lock = threading.Lock()
+
+    def _exit(self):
+        with self.lock:  # card._wait and card._terminate both wait on the same process
+            if self.returncode is None:
+                os.write(self.fd, self.reply.encode())
+                os.close(self.fd)
+                self.returncode = 0
 
     def poll(self):
         return self.returncode
@@ -134,27 +154,42 @@ class FakeProc:
         self.terminated = True
         self.done.set()
 
+    def kill(self):
+        self.terminate()
+
     def wait(self, timeout=None):
-        self.done.wait(timeout)
+        if not self.done.wait(timeout):
+            raise subprocess.TimeoutExpired("worker", timeout)
+        self._exit()
+        return self.returncode
 
 
-def card(reply='{"status": "completed", "result": {"stop_reason": "target_reached"}}\n'):
+def card(reply='{"status": "completed", "result": {"stop_reason": "target_reached"}}\n', config=ENABLED):
     calls, notified = [], []
     procs = []
 
     def popen(argv, **kwargs):
+        assert kwargs["pass_fds"] == (int(argv[-1]),) and "stdout" not in kwargs
         calls.append(argv)
-        procs.append(FakeProc(reply))
+        procs.append(FakeProc(reply, int(argv[-1])))
         return procs[-1]
 
-    move = HeliosRelativeMove({}, popen=popen, notify=lambda *a: notified.append(a))
+    move = HeliosRelativeMove(dict(config), popen=popen, notify=lambda *a: notified.append(a))
     return move, calls, procs, notified
+
+
+def wait_for(predicate):
+    for _ in range(200):
+        if predicate():
+            return True
+        threading.Event().wait(0.01)
+    return False
 
 
 def test_schema_declares_base_completion_and_interrupt_hooks():
     schema = HeliosRelativeMove({}).get_tools()[0]["inputSchema"]
     assert schema["x-resource"] == "base"
-    assert schema["x-completion"]["actions"] == ["move"]
+    assert schema["x-completion"]["actions"] == ["move", "rotate"]
     assert schema["x-hooks"] == {"on_interrupt_motion": {"action": "stop_move"},
                                  "on_interrupt_all": {"action": "stop_move"}}
 
@@ -165,38 +200,140 @@ def test_move_runs_the_worker_and_reports_completion():
     assert reply["state"] == "running"
     assert calls[0][1:3] == ["-P", str(DRIVER / "relative_move_worker.py")]
     assert calls[0][5:8] == ["0.5", "0", "90"]
+    status = move.dispatch("status", {})
+    assert status["state"] == "running" and status["active"]["target"] == {"x_m": 0.5, "y_m": 0, "yaw_deg": 90}
     assert move.dispatch("move", {"x_m": 1})["error"]
     procs[0].done.set()
-    for _ in range(100):
-        if notified:
-            break
-        threading.Event().wait(0.01)
+    assert wait_for(lambda: notified)
     assert notified == [(reply["action_id"], "completed", {"stop_reason": "target_reached"})]
+    last = move.dispatch("status", {})
+    assert last["state"] == "idle" and last["active"] is None
+    assert last["last_result"] == {"action_id": reply["action_id"], "status": "completed",
+                                   "stop_reason": "target_reached"}
 
 
 def test_stop_move_terminates_the_worker():
     move, _, procs, notified = card('{"status": "cancelled", "result": {"stop_reason": "cancelled"}}\n')
     move.dispatch("move", {"yaw_deg": 30})
     assert move.dispatch("stop_move", {}) == {"state": "idle", "stopped": True}
-    for _ in range(100):
-        if notified:
-            break
-        threading.Event().wait(0.01)
+    assert wait_for(lambda: notified)
     assert procs[0].terminated and notified[0][1] == "cancelled"
 
 
 @pytest.mark.parametrize("args", [{"x_m": 6}, {"yaw_deg": 400}, {"x_m": True}, {"x_m": float("nan")}])
 def test_rejects_out_of_range_requests(args):
     with pytest.raises(ValueError):
-        HeliosRelativeMove({}).dispatch("move", args)
+        HeliosRelativeMove(dict(ENABLED)).dispatch("move", args)
 
 
 def test_worker_crash_is_reported_as_error():
     move, _, procs, notified = card("")
     move.dispatch("move", {"x_m": 0.2})
     procs[0].done.set()
-    for _ in range(100):
-        if notified:
-            break
-        threading.Event().wait(0.01)
+    assert wait_for(lambda: notified)
     assert notified[0][1] == "error"
+
+
+def test_motion_and_lateral_are_off_until_the_deployment_opts_in(monkeypatch):
+    move, calls, _, _ = card(config={})
+    status = move.dispatch("status", {})
+    assert status["motion_enabled"] is False and status["lateral_enabled"] is False
+    assert "y_m" not in move.get_tools()[0]["inputSchema"]["properties"]
+    for action, args in (("move", {"x_m": 0.5}), ("rotate", {"angle_deg": 30})):
+        with pytest.raises(ValueError, match="HELIOS_CHASSIS_MOTION_ENABLED"):
+            move.dispatch(action, args)
+    assert calls == []
+    monkeypatch.setenv("HELIOS_CHASSIS_MOTION_ENABLED", "1")
+    move, calls, _, _ = card(config={})
+    with pytest.raises(ValueError, match="HELIOS_CHASSIS_ALLOW_LATERAL"):
+        move.dispatch("move", {"y_m": 0.5})
+    assert move.dispatch("move", {"x_m": 0.5})["state"] == "running" and len(calls) == 1
+    monkeypatch.setenv("HELIOS_CHASSIS_ALLOW_LATERAL", "1")
+    move, calls, _, _ = card(config={})
+    assert "y_m" in move.get_tools()[0]["inputSchema"]["properties"]
+    assert move.dispatch("move", {"y_m": 0.5})["state"] == "running"
+
+
+def test_service_passes_both_switches_default_off():
+    service = (DRIVER / "deploy/service.yml").read_text()
+    assert "HELIOS_CHASSIS_MOTION_ENABLED=${HELIOS_CHASSIS_MOTION_ENABLED:-0}" in service
+    assert "HELIOS_CHASSIS_ALLOW_LATERAL=${HELIOS_CHASSIS_ALLOW_LATERAL:-0}" in service
+
+
+def test_rotate_turns_in_place_through_the_worker():
+    move, calls, _, _ = card()
+    assert move.dispatch("rotate", {"angle_deg": -90})["state"] == "running"
+    assert calls[0][5:8] == ["0", "0", "-90"]
+    actions = move.get_tools()[0]["inputSchema"]["x-action-params"]
+    assert set(actions) == {"move", "rotate", "stop_move", "status"}
+
+
+@pytest.mark.parametrize("key", ["relative_max_linear_m_s", "relative_max_angular_deg_s"])
+@pytest.mark.parametrize("value", [0, -0.1, float("nan"), float("inf"), True, "0.3"])
+def test_rejects_invalid_speed_limits(key, value):
+    with pytest.raises(ValueError, match=key):
+        HeliosRelativeMove({**ENABLED, key: value})
+
+
+FAKE_SDK = {
+    "py_client_common.py": """
+        import os
+        class ClientConfig: pass
+        def init_client(conf):
+            os.write(1, b"[vendor] connecting")  # native-style output without a newline
+            return True
+    """,
+    "exception.py": """
+        import threading, types
+        def has_exception_dev(): return True
+        def exception_state(cb):
+            threading.Timer(0.02, cb, args=(types.SimpleNamespace(robot_exception=0, exceptions=[]),)).start()
+    """,
+    "odometry.py": """
+        def has_odom_dev(): return False
+    """,
+    "localization.py": """
+        import threading, time, types
+        def has_location_dev(): return True
+        def loc_state(cb):
+            def run():
+                stamp = 0
+                while True:
+                    stamp += 1
+                    cb(types.SimpleNamespace(x=1.0, y=2.0, theta=0.5, timestamp_ns=stamp, status=0, confidence=1.0))
+                    time.sleep(0.02)
+            threading.Thread(target=run, daemon=True).start()
+    """,
+    "nav.py": """
+        import os
+        class Vector3: pass
+        class Twist: pass
+        def has_nav_dev(): return True
+        def set_third_speed_ctrl(): return True
+        def close_third_speed_ctrl():
+            os.write(1, b"Operation aborted")
+            return True
+        def send_third_expected_speed(t): return True
+    """,
+}
+
+
+def test_worker_keeps_stdout_and_returns_its_result_on_the_pipe(tmp_path):
+    """No fd surgery: vendor noise stays on stdout and the result arrives intact on result_fd."""
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    for name, body in FAKE_SDK.items():
+        (lib / name).write_text(textwrap.dedent(body))
+    read_fd, write_fd = os.pipe()
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(lib), str(DRIVER.parents[1])))}
+    proc = subprocess.run(
+        [sys.executable, "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
+         "0", "0", "0", "0.3", "30", "20", str(write_fd)],
+        env=env, pass_fds=(write_fd,), capture_output=True, timeout=30)
+    os.close(write_fd)
+    with os.fdopen(read_fd) as results:
+        reply = json.loads(results.read())
+    assert proc.returncode == 0, proc.stderr
+    assert reply["status"] == "completed" and reply["result"]["stop_reason"] == "target_reached"
+    assert b"[vendor] connecting" in proc.stdout and b"Operation aborted" in proc.stdout
+    assert b"target_reached" not in proc.stdout

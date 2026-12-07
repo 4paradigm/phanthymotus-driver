@@ -1,7 +1,9 @@
 """One relative chassis move, run with the vendor SDK's CPython 3.12 (see relative_move.py).
 
-argv: host port x_m y_m yaw_deg max_linear_m_s max_angular_deg_s timeout_s.
-Prints one JSON result line on stdout and exits; SIGTERM cancels the move.
+argv: host port x_m y_m yaw_deg max_linear_m_s max_angular_deg_s timeout_s result_fd.
+Writes one JSON result line to result_fd (a pipe from relative_move.py) and exits; SIGTERM cancels
+the move. stdout and stderr are left as inherited: the vendor SDK's native diagnostics go to the
+container log, and Python output is made line-atomic with common.logsafe.
 """
 
 import json
@@ -217,10 +219,15 @@ class Exceptions:
         return f"chassis_exception level={level} codes={sorted(codes)}"
 
 
-def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s):
-    # Vendor native code writes diagnostics to fd 1; keep fd 1 for the result only.
-    out = os.fdopen(os.dup(1), "w")
-    os.dup2(2, 1)
+def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, result_fd):
+    # A separate interpreter does not inherit the driver's stdout wrapper: install it before the
+    # vendor SDK loads. Never block motion safety on the log wrapper.
+    try:
+        from common import logsafe
+        logsafe.install()
+    except Exception as exc:
+        sys.stderr.write(f"logsafe unavailable: {exc}\n")
+    out = os.fdopen(int(result_fd), "w")
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
 
