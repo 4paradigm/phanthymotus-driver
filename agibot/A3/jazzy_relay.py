@@ -8,9 +8,12 @@ packet used by Phanthy Motus.
 """
 from __future__ import annotations
 
+import json
 import multiprocessing as mp
 import os
+from pathlib import Path
 import queue
+import signal
 import struct
 import threading
 import time
@@ -66,6 +69,15 @@ def _active_streams():
     must never tear down a raw subscription or leave a camera with one frame.
     """
     return set(CAMERAS)
+
+
+def _map_cloud_active():
+    """True while the driver's spatial_map card runs (it adds `map_cloud` to the control file)."""
+    try:
+        with open(_control_file, encoding="utf-8") as handle:
+            return any(line.strip() == "map_cloud" for line in handle)
+    except OSError:
+        return False
 
 
 def _encode_image(msg, key):
@@ -241,6 +253,26 @@ def _media_all():
     group = ReentrantCallbackGroup()
     qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
                      durability=DurabilityPolicy.VOLATILE)
+    projector = None
+    try:
+        from spatial_cloud import MapCloudProjector, SOURCES
+        cloud_pubs = {s: node.create_publisher(UInt8MultiArray, f"/agibot_a3/map_cloud/{s}", qos)
+                      for s in SOURCES}
+
+        def emit_cloud(source, packet):
+            from array import array
+            out = UInt8MultiArray()
+            out.data = array("B", packet)
+            cloud_pubs[source].publish(out)
+
+        def odometry():
+            path = Path("/opt/phanthy-motus/data/a3-relay/localization.json")
+            return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+        projector = MapCloudProjector(node, emit_cloud, qos, os.environ.get(
+            "A3_DEPTH_INFO_TOPIC"), odometry)
+    except ImportError as exc:
+        print(f"[relay] map cloud unavailable: {exc}", flush=True)
     last_emit = {key: 0.0 for key in CAMERAS}
     received = {key: 0 for key in CAMERAS}
     emitted = {key: 0 for key in CAMERAS}
@@ -257,7 +289,7 @@ def _media_all():
     # ADU CPU. Keep a fresh latest-frame preview at a bounded 4 FPS per stream;
     # the one-slot pending map means this never accumulates latency.
     min_interval = 1.0 / 6.0
-    active_state = {"keys": set(CAMERAS), "checked": 0.0}
+    active_state = {"keys": set(CAMERAS), "checked": 0.0, "map_cloud": False}
 
     def log_frame_failure(key, exc):
         with failure_lock:
@@ -304,6 +336,7 @@ def _media_all():
                         # DDS callbacks stay non-blocking and frame freshness is
                         # still bounded by one preview interval.
                         active_state["keys"] = _active_streams()
+                        active_state["map_cloud"] = _map_cloud_active()
                         active_state["checked"] = now
                         sync_subscriptions(active_state["keys"])
                     for key in keys:
@@ -317,6 +350,8 @@ def _media_all():
                 continue
             try:
                 last_emit[stream_key] = time.monotonic()
+                if projector and active_state["map_cloud"] and stream_key == "chest_front_d457_depth":
+                    projector.observe("depth", msg)
                 output = _encode_image(msg, stream_key)
                 if output is not None:
                     emitted[stream_key] += 1
@@ -348,6 +383,8 @@ def _media_all():
     lidar_pub = node.create_publisher(UInt8MultiArray, "/agibot_a3/lidar_cloud", qos)
     def push_lidar(msg):
         try:
+            if projector and active_state["map_cloud"]:
+                projector.observe("lidar", msg)
             output = _encode_cloud(msg)
             if output is not None:
                 lidar_pub.publish(output)
@@ -399,9 +436,73 @@ def _output_one(key, messages):
         rclpy.spin_once(node, timeout_sec=0.0)
 
 
+def _relay_localization(profile, servers, output_path):
+    # The SLAM discovery network is separate from the media relay's DDS setup.
+    os.environ["ROS_DOMAIN_ID"] = "232"
+    os.environ["ROS_DISCOVERY_SERVER"] = servers
+    os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = profile
+    os.environ["FASTDDS_DEFAULT_PROFILES_FILE"] = profile
+    os.environ["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
+    import rclpy
+    from nav_msgs.msg import Odometry
+    from rclpy.qos import qos_profile_sensor_data
+
+    path = Path(output_path)
+    temporary = path.with_suffix(f".{os.getpid()}.tmp")
+    last_write = 0.0
+
+    def publish_sample(msg):
+        nonlocal last_write
+        received_at = time.monotonic()
+        if received_at - last_write < 0.1:
+            return
+        p, q = msg.pose.pose.position, msg.pose.pose.orientation
+        sample = [received_at, msg.header.frame_id, msg.header.stamp.sec,
+                  msg.header.stamp.nanosec, p.x, p.y, q.x, q.y, q.z, q.w, msg.child_frame_id, p.z]
+        temporary.write_text(json.dumps(sample), encoding="utf-8")
+        temporary.replace(path)
+        last_write = received_at
+
+    rclpy.init()
+    node = rclpy.create_node("a3_jazzy_localization_relay")
+    node.create_subscription(Odometry, "/slam/localization/odometry",
+                             publish_sample, qos_profile_sensor_data)
+    print("[relay] Jazzy localization subscriber ready", flush=True)
+    try:
+        rclpy.spin(node)
+    finally:
+        temporary.unlink(missing_ok=True)
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
 def main():
     _check_image_dependencies()
-    _media_all()
+    profile = os.environ.get("A3_SLAM_DDS_PROFILE")
+    servers = os.environ.get("A3_SLAM_DISCOVERY_SERVERS")
+    localization = None
+    if profile and servers and os.path.isfile(profile):
+        output = "/opt/phanthy-motus/data/a3-relay/localization.json"
+        Path(output).unlink(missing_ok=True)
+        localization = mp.get_context("spawn").Process(
+            target=_relay_localization, args=(profile, servers, output),
+            name="a3-jazzy-localization-relay", daemon=True)
+        localization.start()
+    elif profile:
+        print(f"[relay] localization DDS profile or discovery servers unavailable: {profile}", flush=True)
+    if localization is None:
+        _media_all()
+        return
+
+    def stop(_signal, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        _media_all()
+    finally:
+        localization.terminate()
+        localization.join(timeout=2)
 
 
 if __name__ == "__main__":
