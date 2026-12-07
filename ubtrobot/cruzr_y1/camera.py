@@ -136,9 +136,6 @@ class CameraCard:
             return
         node.stop()
         handle.close()  # also covers a start that was still in flight
-        if node._thread is not None:
-            node._thread.join(timeout=1)
-            if node._thread.is_alive(): raise RuntimeError('camera_capture_worker_still_stopping')
         if node._node is not None:
             self.ros2.executor_core.remove_node(node._node)
             node._node.destroy_node()

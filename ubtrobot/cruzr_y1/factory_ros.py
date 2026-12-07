@@ -133,10 +133,10 @@ def joint_sample(message):
         if not isinstance(name, str) or not isinstance(position, (int, float)) or not math.isfinite(position):
             raise ValueError('factory_joint_value_invalid')
         item = {'joint_id': name, 'position': position}
-        for source, target in (('velocity', 'velocity'), ('effort', 'effort')):
-            values = message.get(source) or []
+        for field in ('velocity', 'effort'):
+            values = message.get(field) or []
             if index < len(values) and isinstance(values[index], (float, int)) and math.isfinite(values[index]):
-                item[target] = values[index]
+                item[field] = values[index]
         states.append(item)
     return {'states': states, 'coverage': names, 'all_joints': False,
             'source': '/mc/joint_states', 'header': message.get('header'), 'timing': source_timing(message)}

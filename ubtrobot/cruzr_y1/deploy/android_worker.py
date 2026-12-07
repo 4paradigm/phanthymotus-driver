@@ -95,6 +95,21 @@ def ensure_adb_connection():
         raise RuntimeError('android_adb_unavailable')
 
 
+def stop_owned_process(pid_path, stream_path):
+    script = ('p=$(cat '+pid_path+' 2>/dev/null); '
+              'case "$p" in ""|*[!0-9]*) exit 0;; esac; '
+              'if grep -q '+stream_path+' /proc/$p/cmdline 2>/dev/null; then kill "$p"; fi')
+    adb('shell', '-T', 'sh', '-s', input_data=script.encode('utf-8'))
+
+
+def terminate_process(process):
+    if process and process.poll() is None:
+        process.terminate()
+        try: process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill(); process.wait(timeout=2)
+
+
 class PcmPlayback:
     """Bounded PCM stream with sequence/session checks and a two-second lease."""
     PATH = '/data/local/tmp/phanthy-motus-speaker.stdin'
@@ -144,20 +159,13 @@ class PcmPlayback:
                 self.restore_route = False
 
     def _remote_stop(self):
-        script = ('p=$(cat '+self.PID+' 2>/dev/null); '
-                  'case "$p" in ""|*[!0-9]*) exit 0;; esac; '
-                  'if grep -q '+self.PATH+' /proc/$p/cmdline 2>/dev/null; then kill "$p"; fi')
-        adb('shell', '-T', 'sh', '-s', input_data=script.encode('utf-8'))
+        stop_owned_process(self.PID, self.PATH)
 
     def _stop(self):
         self.event.set()
         process, thread = self.process, self.thread
         self._remote_stop()
-        if process and process.poll() is None:
-            process.terminate()
-            try: process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill(); process.wait(timeout=2)
+        terminate_process(process)
         if thread: thread.join(timeout=2)
         if thread and thread.is_alive():
             raise RuntimeError('speaker_writer_stop_not_confirmed')
@@ -341,19 +349,12 @@ class PcmCapture:
         return matches[0]
 
     def _cleanup(self):
-        script = ('p=$(cat '+self.PID+' 2>/dev/null); '
-                  'case "$p" in ""|*[!0-9]*) exit 0;; esac; '
-                  'if grep -q '+self.PATH+' /proc/$p/cmdline 2>/dev/null; then kill "$p"; fi')
-        adb('shell', '-T', 'sh', '-s', input_data=script.encode('utf-8'))
+        stop_owned_process(self.PID, self.PATH)
 
     def _stop(self):
         self.event.set()
         self._cleanup()
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
-            try: self.process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self.process.kill(); self.process.wait(timeout=2)
+        terminate_process(self.process)
         if self.thread:
             self.thread.join(timeout=7)
             if self.thread.is_alive(): raise RuntimeError('microphone_stop_unconfirmed')

@@ -153,6 +153,7 @@ def _sensor_ack(snapshot: dict, state: str) -> dict:
 class CameraPlugin:
     """RGB acquisition/encoding worker owned by a multi-instance camera card."""
     FORMAT = "image/jpeg"
+    FRAME_FIELDS = ("stream_id", "frame_id", "timestamp", "width", "height", "encoding", "step")
     Y_LUT = tuple(min(255, max(0, round((v-16)*255/219))) for v in range(256))
     C_LUT = tuple(min(255, max(0, round((v-128)*255/224+128))) for v in range(256))
 
@@ -289,35 +290,16 @@ class CameraPlugin:
             key = (frame.get('stream_id'), frame.get('source_stamp_ns', frame.get('timestamp')))
             if key[1] is not None and key == self._last_capture_key:
                 return
-            width = int(frame.get("width", 0))
-            height = int(frame.get("height", 0))
-            step = int(frame.get("step", 0))
-            encoding = str(frame.get("encoding", ""))
-            raw = frame["data_bytes"] if "data_bytes" in frame else base64.b64decode(frame["data_b64"], validate=True)
-            if width <= 0 or height <= 0 or step <= 0 or not raw:
-                raise ValueError("camera_frame_geometry_invalid")
-            # Fixed depth preview protocol is 640x480; use the same canvas for
-            # factory RGB without cropping or scaling its 640x360 pixels.
-            canvas = (640,480) if frame.get('source') == 'factory_rosbridge' else None
-            jpeg = self._jpeg(raw, width, height, step, encoding, canvas=canvas)
-            transform = None
-            if canvas and width <= 640 and height <= 480:
-                transform = {'source_width':width,'source_height':height,
-                             'output_width':640,'output_height':480,'scale_x':1.,'scale_y':1.,
-                             'offset_x':(640-width)//2,'offset_y':(480-height)//2}
+            wire_format, data, transform = self._encode_frame(frame)
             msg = CompressedImage()
             msg.header = Header()
-            now = time.time()
             timing, computation = camera_timing(frame)
             set_message_stamp(msg.header, timing)
             msg.header.frame_id = str(frame.get("frame_id") or self._camera_id)
-            msg.format = "jpeg"
-            msg.data = jpeg
+            msg.format, msg.data = wire_format, data
             if self._stop_event.is_set():return
             self._publisher.publish(msg)
-            self._metadata = {key: frame.get(key) for key in
-                              ("stream_id", "frame_id", "timestamp", "width", "height",
-                               "encoding", "step")}
+            self._metadata = {field: frame.get(field) for field in self.FRAME_FIELDS}
             self._metadata.update(timing=timing, computation=computation,
                                   camera_info_raw=frame.get('camera_info_raw'),transport=frame.get('transport'),
                                   geometry_transform=transform)
@@ -327,6 +309,25 @@ class CameraPlugin:
             self._last_error = ""
         except Exception as exc:
             self._last_error = str(exc)[:256]
+
+    def _encode_frame(self, frame):
+        width = int(frame.get("width", 0))
+        height = int(frame.get("height", 0))
+        step = int(frame.get("step", 0))
+        encoding = str(frame.get("encoding", ""))
+        raw = frame["data_bytes"] if "data_bytes" in frame else base64.b64decode(frame["data_b64"], validate=True)
+        if width <= 0 or height <= 0 or step <= 0 or not raw:
+            raise ValueError("camera_frame_geometry_invalid")
+        # Fixed depth preview protocol is 640x480; use the same canvas for
+        # factory RGB without cropping or scaling its 640x360 pixels.
+        canvas = (640,480) if frame.get('source') == 'factory_rosbridge' else None
+        jpeg = self._jpeg(raw, width, height, step, encoding, canvas=canvas)
+        transform = None
+        if canvas and width <= 640 and height <= 480:
+            transform = {'source_width':width,'source_height':height,
+                         'output_width':640,'output_height':480,'scale_x':1.,'scale_y':1.,
+                         'offset_x':(640-width)//2,'offset_y':(480-height)//2}
+        return "jpeg", jpeg, transform
 
     @staticmethod
     def _jpeg(raw: bytes, width: int, height: int, step: int, encoding: str, canvas=None) -> bytes:
@@ -413,6 +414,7 @@ class CameraPlugin:
 class DepthCameraPlugin(CameraPlugin):
     """Depth acquisition/encoding worker; lossless compressed 16UC1."""
     FORMAT = "image/depth-zlib"
+    FRAME_FIELDS = CameraPlugin.FRAME_FIELDS + ("is_big_endian",)
 
     def __init__(self, config: dict, namespace: str, worker: WorkerClient, ros2):
         depth_config = dict(config)
@@ -424,66 +426,39 @@ class DepthCameraPlugin(CameraPlugin):
         self._topic = f"/{namespace}/camera/{config.get('name', 'camera_head').removeprefix('camera_')}/depth"
 
 
-    def _publish_frame(self, frame: dict):
-        from std_msgs.msg import Header
-        from sensor_msgs.msg import CompressedImage
-        try:
-            key = (frame.get('stream_id'), frame.get('source_stamp_ns', frame.get('timestamp')))
-            if key[1] is not None and key == self._last_capture_key:
-                return
-            width = int(frame.get("width", 0))
-            height = int(frame.get("height", 0))
-            step = int(frame.get("step", 0))
-            encoding = str(frame.get("encoding", ""))
-            if encoding.upper() not in ("16UC1", "MONO16") or width <= 0 or height <= 0 or step < width * 2:
-                raise ValueError("camera_depth_requires_16UC1")
-            raw = frame["data_bytes"] if "data_bytes" in frame else base64.b64decode(frame["data_b64"], validate=True)
-            if len(raw) < step * height:
-                raise ValueError("camera_depth_frame_truncated")
-            pixels = b"".join(raw[row * step:row * step + width * 2]
-                               for row in range(height))
-            if bool(frame.get("is_big_endian")):
-                swapped = bytearray(pixels)
-                swapped[0::2], swapped[1::2] = swapped[1::2], swapped[0::2]
-                pixels = bytes(swapped)
-            msg = CompressedImage()
-            msg.header = Header()
-            now = time.time()
-            timing, computation = camera_timing(frame)
-            set_message_stamp(msg.header, timing)
-            msg.header.frame_id = str(frame.get("frame_id") or self._camera_id)
-            transform = {'source_width': width, 'source_height': height, 'output_width': 640, 'output_height': 480}
-            if (width, height) != (640, 480):
-                from PIL import Image
-                image = Image.frombytes('I;16', (width, height), pixels)
-                # Fit the whole field of view, preserving aspect ratio and
-                # depth values. Nearest-neighbour enlargement adds no detail.
-                scale = min(640/width,480/height)
-                out_width,out_height = round(width*scale),round(height*scale)
-                image = image.resize((out_width,out_height),Image.Resampling.NEAREST)
-                padded = Image.new('I;16',(640,480),0)
-                left,top = (640-out_width)//2,(480-out_height)//2
-                padded.paste(image,(left,top))
-                image = padded
-                transform.update(scale_x=out_width/width,scale_y=out_height/height,
-                                 offset_x=left,offset_y=top)
-                pixels = image.tobytes()
-            msg.format = "16UC1; compressedDepth zlib"
-            msg.data = zlib.compress(pixels, level=1)
-            if self._stop_event.is_set():return
-            self._publisher.publish(msg)
-            self._metadata = {key: frame.get(key) for key in
-                              ("stream_id", "frame_id", "timestamp", "width", "height",
-                               "encoding", "step", "is_big_endian")}
-            self._metadata.update(timing=timing, computation=computation,
-                                  camera_info_raw=frame.get('camera_info_raw'),transport=frame.get('transport'))
-            self._metadata["geometry_transform"] = transform
-            self._last_capture_key = key
-            self._frames += 1
-            self._frame_received_at = time.monotonic()
-            self._last_error = ""
-        except Exception as exc:
-            self._last_error = str(exc)[:256]
+    def _encode_frame(self, frame):
+        width = int(frame.get("width", 0))
+        height = int(frame.get("height", 0))
+        step = int(frame.get("step", 0))
+        encoding = str(frame.get("encoding", ""))
+        if encoding.upper() not in ("16UC1", "MONO16") or width <= 0 or height <= 0 or step < width * 2:
+            raise ValueError("camera_depth_requires_16UC1")
+        raw = frame["data_bytes"] if "data_bytes" in frame else base64.b64decode(frame["data_b64"], validate=True)
+        if len(raw) < step * height:
+            raise ValueError("camera_depth_frame_truncated")
+        pixels = b"".join(raw[row * step:row * step + width * 2]
+                           for row in range(height))
+        if bool(frame.get("is_big_endian")):
+            swapped = bytearray(pixels)
+            swapped[0::2], swapped[1::2] = swapped[1::2], swapped[0::2]
+            pixels = bytes(swapped)
+        transform = {'source_width': width, 'source_height': height, 'output_width': 640, 'output_height': 480}
+        if (width, height) != (640, 480):
+            from PIL import Image
+            image = Image.frombytes('I;16', (width, height), pixels)
+            # Fit the whole field of view, preserving aspect ratio and
+            # depth values. Nearest-neighbour enlargement adds no detail.
+            scale = min(640/width,480/height)
+            out_width,out_height = round(width*scale),round(height*scale)
+            image = image.resize((out_width,out_height),Image.Resampling.NEAREST)
+            padded = Image.new('I;16',(640,480),0)
+            left,top = (640-out_width)//2,(480-out_height)//2
+            padded.paste(image,(left,top))
+            image = padded
+            transform.update(scale_x=out_width/width,scale_y=out_height/height,
+                             offset_x=left,offset_y=top)
+            pixels = image.tobytes()
+        return "16UC1; compressedDepth zlib", zlib.compress(pixels, level=1), transform
 
 
 class _JsonSensorPlugin:
@@ -906,14 +881,10 @@ class LidarSensorPlugin:
                         for v in fields) or fields[1] <= 0 or not 0 <= fields[2] < fields[3] or
                 abs(fields[0]) > 2 * math.pi or fields[1] * (len(ranges_in)-1) > 4*math.pi):
             raise ValueError("lidar_scan_invalid")
-        minimum, maximum = scan.get("range_min"), scan.get("range_max")
-        low = float(minimum) if minimum is not None else 0.0
-        high = float(maximum) if maximum is not None else float("inf")
-        angle_min = float(scan.get("angle_min") or 0)
-        increment = float(scan.get("angle_increment") or 0)
+        angle_min, increment, low, high = map(float, fields)
         points = []
         ranges = []
-        for index, value in enumerate(scan.get("ranges") or []):
+        for index, value in enumerate(ranges_in):
             valid = (isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and
                      value > 0 and low <= value <= high)
             ranges.append(float(value) if valid else None)
@@ -923,7 +894,7 @@ class LidarSensorPlugin:
         return {"valid": True, "units": {"range": "m", "angle": "rad"},
                 "header": scan.get('header'), "timing": source_timing(scan),
                 "frame_id": scan.get("frame_id", "laser"), "angle_min": angle_min,
-                "angle_increment": increment, "range_min": minimum, "range_max": maximum,
+                "angle_increment": increment, "range_min": low, "range_max": high,
                 "ranges": ranges, "points": points, "valid_points": len(points)}
 
     @staticmethod

@@ -127,8 +127,7 @@ def make_handler(backend, runner: AsyncRunner):
                 if not isinstance(method, str) or not isinstance(params, dict):
                     raise ValueError("invalid_request")
                 self._rpc_method = method
-                timeout_s = 10.0
-                result = runner.call(backend.dispatch(method, params), timeout_s=timeout_s)
+                result = runner.call(backend.dispatch(method, params))
                 self._send(200, {"id": request_id, "result": _jsonable(result)})
             except Exception as exc:
                 self._send(200, {"id": locals().get("request_id"),
