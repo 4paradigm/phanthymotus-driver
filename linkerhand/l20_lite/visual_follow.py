@@ -424,5 +424,8 @@ class VisualFollowPlugin:
         with self._lock: streams = dict(self._streams)
         for instance_id, stream in streams.items():
             if stream.get("paused") or stream.get("sink") is None: continue
-            outcome = stream["sink"].tick()
+            sink = stream["sink"]; outcome = sink.tick()
             if outcome is not None: self._reject(f"control sink: {outcome.verdict.value} {outcome.reason}")
+            # Immediate energize can precede the first command, when the sink's own
+            # watchdog is not yet armed. Release torque if no frame arrives.
+            if stream.get("energized") and not sink.stats()["active"] and (time.monotonic() - stream["last_data_monotonic"]) * 1000 > self.watchdog_ms: self._sink_watchdog(instance_id)

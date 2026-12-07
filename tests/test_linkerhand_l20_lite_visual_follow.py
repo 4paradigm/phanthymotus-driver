@@ -314,3 +314,6 @@ def test_deferred_energize_failure_releases_and_stops_instead_of_raising(field):
     setattr(client, field, True); stream["last_command_monotonic"] = 0
     assert not plugin.accept(payload(curled=True))          # must not propagate out of the callback
     assert plugin._streams == {} and "energize failed" in plugin._rejects[-1]; assert client.torques[-1] == [0] * 10
+def test_immediate_energize_without_any_frame_releases_torque():
+    plugin = make_plugin(); start(plugin, seed=False); stream = plugin._streams["card"]; client = plugin._connections["card"]._client; assert not plugin.accept(payload(visible=False)) and stream["input_stamp_ms"]; assert plugin.dispatch("execute", {"confirm_motion": True})["energized"] is True and client.torques[-1] == [100] * 10
+    stream["last_data_monotonic"] -= 5; plugin._on_watchdog(); assert client.torques[-1] == [0] * 10 and stream["starved"] and not stream["energized"]
