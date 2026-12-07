@@ -322,6 +322,11 @@ class HeadWireTests(unittest.IsolatedAsyncioTestCase):
                     await ws.send_json({**ack,'title':'response_movej'})
                     if ack_mode[0]=='success':
                         head_q[:]=body['data']['joint'];await ws.send_json(ack)
+                    elif ack_mode[0]=='accepted':
+                        head_q[:]=body['data']['joint']
+                        await ws.send_json({**ack,'data':{'result':'accepted','time':body['data']['time']}})
+                        await ws.send_json({'title':'notify_moveh_result','accid':'DACH_TRON2A_TEST',
+                            'guid':body['guid'],'data':{'result':'success','target':body['data']['joint'],'position':head_q}})
                     elif ack_mode[0]=='reject':
                         await ws.send_json({**ack,'data':{'result':'fail_motor'}})
             return ws
@@ -398,8 +403,11 @@ class HeadWireTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(adapter.head.active)
                 self.assertEqual(before,len([p for p in requests if p['title']=='request_moveh']))
                 vr_follow[0]=False
+                ack_mode[0]='accepted'
+                accepted_res=await reader.send_moveh([0,0],1)
+                self.assertEqual(accepted_res['status'],'accepted')
                 ack_mode[0]='reject'
-                with self.assertRaisesRegex(MoveError,'rejected'):await reader.send_moveh([0,0],1)
+                with self.assertRaisesRegex(MoveError,'rejected.*fail_motor'):await reader.send_moveh([0,0],1)
                 ack_mode[0]='timeout'
                 with self.assertRaisesRegex(MoveError,'unconfirmed'):await reader.send_moveh([0,0],1)
                 self.assertIsNone(reader.head_pending)

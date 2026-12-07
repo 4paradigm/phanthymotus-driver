@@ -439,13 +439,19 @@ class RobotReader:
                     'guid':guid,'timestamp':int(time.time()*1000),
                     'data':{'joint':q,'time':move_time}}), 5)
                 sent = True
+                if self._joint_poll_wake is not None:
+                    self._joint_poll_wake.set()
                 reply = await asyncio.wait_for(future, self.settings['response_timeout_seconds'])
             except (OSError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 raise MoveError('Head send/ACK unconfirmed; no automatic retry', True if sent else None) from exc
             if self.ws is not ws or self.serial != serial or not self.connected:
                 raise MoveError('Head connection changed; result unknown', True)
-            if not isinstance(reply, dict) or reply.get('result') != 'success':
-                raise MoveError('Vendor rejected MoveH; no arrival confirmed', True, 'vendor_rejected')
+            # TRON2 firmware 2.7.16+ acknowledges request_moveh with result='accepted'
+            # (followed asynchronously by notify_moveh_result); older firmware/mocks return 'success'.
+            result = reply.get('result') if isinstance(reply, dict) else None
+            if result not in ('success', 'accepted'):
+                detail = f' ({result})' if isinstance(result, str) and result else ''
+                raise MoveError(f'Vendor rejected MoveH{detail}; no arrival confirmed', True, 'vendor_rejected')
             return {'status':'accepted','motion_sent':True,'arrival_verified':False,'head_control':control}
         finally:
             self.head_pending = None
