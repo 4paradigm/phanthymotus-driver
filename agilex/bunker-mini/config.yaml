@@ -29,16 +29,15 @@ loco_relative_move:
   distance_scale: 1.0
   geometry_source: manual_nominal
   calibrated: false
-  # Speeds (forward m/s, yaw deg/s); reverse is only used for small overshoot
-  # corrections and is not exposed to callers.
+  # Speeds (m/s and deg/s). Requested reverse travel has its own cap.
   speed_m_s: 0.3
   min_speed_m_s: 0.08
   yaw_speed_deg_s: 25
   min_yaw_speed_deg_s: 10
   reverse_correction_speed_m_s: 0.08
-  # Completion contract (acceptance band). Internally the controller aims at
-  # 2 cm / 1.5 deg so lag and coasting still land inside this band.
-  position_tolerance_m: 0.08
+  reverse_speed_m_s: 0.15
+  # Odometry-based completion limits. The internal angular aim is 1.5 deg.
+  position_tolerance_m: 0.02
   angle_tolerance_deg: 5
   settle_s: 0.5
   max_corrections: 2

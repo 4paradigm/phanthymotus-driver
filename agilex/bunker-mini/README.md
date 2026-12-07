@@ -152,20 +152,21 @@ includes `wheel_pulse_age_ms` per side and the raw `wheel_odometry_can311`.
 ## loco_relative_move (closed-loop relative move)
 
 `loco_relative_move` drives a short relative goal using only absolute
-left/right wheel travel (see `odometry_source` above): go `x` metres forward
-in the starting body frame, settle, then turn by `angle` degrees. It is an
+left/right wheel travel (see `odometry_source` above): translate `x` metres
+along the starting body axis, settle, then turn by `angle` degrees. It is an
 atomic motion card, not
 navigation: no map, no absolute coordinates, no obstacle avoidance and no
 lateral motion. The target chassis is **Bunker Mini 2.0** (24 V system).
 
 Actions:
 
-- `move(x, angle, direction)`: `x` is `0` (turn only) or 0.3-5 m forward.
-  Negative `x` is rejected, so reverse is not available to callers. To reach a
-  point behind the robot, use `angle=180` and then move forward (the final
-  heading changes), or use `base_drive` with a negative `vx` for short
-  open-loop backing. `angle` is one of 0/30/60/90/180 degrees and `direction`
-  is `left` (counter-clockwise) or `right`. `x=0, angle=0` is a no-op. `move`
+- `move(x, angle)`: `x` is a signed distance in metres (positive forward,
+  negative reverse), with reverse travel capped by `reverse_speed_m_s`.
+  `angle` is a signed cumulative turn in degrees (positive left, negative
+  right), including fractional angles and turns beyond 180 degrees. An old
+  caller may still send `direction: left/right` with a nonnegative angle.
+  Both inputs must be finite; a goal whose ideal travel time already exceeds
+  the motion budget is refused. `x=0, angle=0` is a no-op. `move`
   returns `{"state": "moving", "action_id": ...}` and reports the outcome
   through ACP with `tool: "loco_relative_move"` (timeout 300 s).
 - `stop_move`: cancel and stop now. The outcome (`cancelled`) arrives through
@@ -174,17 +175,18 @@ Actions:
   map to `stop_move`.
 
 The card reports `completed` only when all of these hold: position within
-0.08 m, heading within 5 degrees, and standstill confirmed by fresh counters
+0.02 m, heading within 5 degrees, and standstill confirmed by fresh counters
 (each track moves at most 10 mm in 0.5 s while new frames keep arriving).
 Translate and rotate alternate. After turning, and again after stopping, the
 card re-checks the position and corrects at most twice. If the goal is still
 outside tolerance, the result is `error` with `safety_reason:
 position_residual` and the measured residual; it never reports a false
-`completed`. The card may back up at up to 0.08 m/s to correct an overshoot.
+`completed`. Overshoot is corrected with a short move opposite the requested
+travel direction, capped at 0.08 m/s by default.
 
-Internally the controller aims at 2 cm / 1.5 degrees, so that lag, coasting
-and odometry noise still land inside the 8 cm / 5 degree acceptance band
-instead of on its edge. Near the goal it never commands less than the creep
+The controller aims at 2 cm / 1.5 degrees. For short nonzero targets, the
+axis tolerance is also capped at half the requested magnitude so the starting
+pose cannot count as completion. Near the goal it never commands less than the creep
 speed (`min_speed_m_s`), so it does not sit in the drive dead band. If it cannot
 reach the aim band within 1.5 s while already inside the acceptance band, it
 holds there. `stop_lead_s` (default 0, off) predicts how far the base coasts

@@ -291,7 +291,7 @@ def final_error(controller: BunkerRelativeController, sim: Sim) -> tuple[float, 
     """Ground-truth error after the plant has coasted to rest."""
     sim.coast()
     position = math.hypot(controller.target_x - sim.x, controller.target_y - sim.y)
-    angle = abs(math.degrees(wrap(controller.target_yaw - sim.yaw)))
+    angle = abs(math.degrees(controller.target_yaw - sim.yaw))
     return position, angle
 
 
@@ -369,12 +369,38 @@ class ControllerTests(unittest.TestCase):
             controller.step(sim.pose(), 0.3)
         self.assertEqual(ctx.exception.reason, "timeout")
 
-    def test_negative_x_is_rejected(self):
+    def test_reverse_then_signed_turn(self):
         sim = Sim()
-        with self.assertRaises(ValueError):
-            BunkerRelativeController(
-                sim.pose(), -0.5, 0.0, 0.3, 0.08,
-                math.radians(25.0), math.radians(10.0), 0.0)
+        controller = make_controller(sim, -0.5, -32.5)
+        self.assertLess(controller.step(sim.pose(), 0.0)[0], 0)
+        run(controller, sim)
+        self.assertLessEqual(abs(sim.x + 0.5), 0.02)
+        self.assertAlmostEqual(math.degrees(sim.yaw), -32.5, delta=1.5)
+
+    def test_reverse_overshoot_is_corrected_forward(self):
+        controller = make_controller(Sim(), -0.5, 0)
+        stopped = pose(-0.55, 0, 0)
+        assert controller.reopen(stopped, 0.1)
+        vx, yaw, done = controller.step(stopped, 0.1)
+        self.assertGreater(vx, 0)
+        self.assertAlmostEqual(yaw, 0)
+        self.assertFalse(done)
+
+    def test_turn_uses_cumulative_angle_and_requested_sign(self):
+        for angle in (270, -360):
+            with self.subTest(angle=angle):
+                sim = Sim()
+                controller = make_controller(sim, 0, angle)
+                run(controller, sim)
+                self.assertAlmostEqual(math.degrees(sim.yaw), angle, delta=1.5)
+
+    def test_short_nonzero_targets_do_not_finish_at_start(self):
+        sim = Sim()
+        for x, angle, axis in [(0.01, 0, 0), (-0.01, 0, 0), (0, 0.5, 1)]:
+            controller = make_controller(sim, x, angle)
+            command = controller.step(sim.pose(), 0)
+            self.assertNotEqual(command[axis], 0)
+            self.assertFalse(command[2])
 
     def test_reopen_after_stop(self):
         sim = Sim()
@@ -398,7 +424,7 @@ GOALS = [(0.5, 0), (1.0, 0), (2.0, 0), (0.0, 30), (0.0, 90), (0.5, 90), (0.0, 18
 
 
 class ConvergenceTests(unittest.TestCase):
-    """The final error must sit well inside 8 cm / 5 deg, not on its edge."""
+    """Check final error with coasting and a dead band."""
 
     @staticmethod
     def run_like_device(controller, sim):
@@ -435,7 +461,7 @@ class ConvergenceTests(unittest.TestCase):
         heavy = {"tau": 0.5, "lin_deadband": 0.07, "yaw_deadband": math.radians(9.5)}
         # Without prediction the heading coasts past 5 deg; the post-stop
         # re-check catches it, at the cost of correction cycles.
-        self.assertGreater(self.check(heavy, pos_max=0.08, deg_max=5.0), 0)
+        self.assertGreater(self.check(heavy, pos_max=0.02, deg_max=5.0), 0)
         # A calibrated stop_lead_s lands in the aim band first time.
         self.assertEqual(self.check(heavy, {"stop_lead_s": 0.5}), 0)
 
@@ -461,11 +487,11 @@ class ConvergenceTests(unittest.TestCase):
         self.assertLessEqual(position, 0.08)
 
     def test_holds_inside_tolerance_when_aim_band_is_unreachable(self):
-        # Stuck 5 cm short (inside 8 cm, outside the 2 cm aim band): after
+        # Stuck 1.5 cm short (inside 2 cm, outside the custom 1 cm aim band): after
         # creep_s the controller holds, settles and moves on to rotate.
         sim = Sim()
-        controller = make_controller(sim, 1.0, 90.0)
-        stuck = pose(0.95, 0.0, 0.0)
+        controller = make_controller(sim, 1.0, 90.0, aim_position=0.01)
+        stuck = pose(0.985, 0.0, 0.0)
         t = 0.0
         while controller.phase == "translate":
             stuck["odom_stamp"] = t
@@ -662,11 +688,11 @@ def test_card_schema_contract():
     schema = card["inputSchema"]
     assert card["type"] == "actuator" and card["multiInstance"] is False
     assert schema["properties"]["action"]["enum"] == ["move", "stop_move"]
-    assert schema["properties"]["angle"]["enum"] == [0, 30, 60, 90, 180]
-    assert schema["properties"]["direction"]["enum"] == ["left", "right"]
-    assert schema["properties"]["x"]["minimum"] == 0
-    assert schema["properties"]["x"]["maximum"] == 5
-    assert schema["x-action-params"]["move"]["params"] == ["x", "angle", "direction"]
+    assert schema["properties"]["angle"]["type"] == "number"
+    assert "enum" not in schema["properties"]["angle"]
+    assert "direction" not in schema["properties"]
+    assert not {"minimum", "maximum"} & schema["properties"]["x"].keys()
+    assert schema["x-action-params"]["move"]["params"] == ["x", "angle"]
     assert schema["x-action-params"]["stop_move"]["params"] == []
     assert schema["x-resource"] == "base"
     assert schema["x-completion"] == {"actions": ["move"], "timeout": 300}
@@ -676,8 +702,9 @@ def test_card_schema_contract():
 
 
 @pytest.mark.parametrize("args", [
-    {"x": 0.29}, {"x": 5.01}, {"x": -0.5}, {"x": True}, {"x": "abc"},
-    {"x": float("nan")}, {"angle": 45}, {"angle": -90}, {"x": 1.0, "direction": "up"},
+    {"x": 100}, {"x": -100}, {"x": True}, {"x": "abc"},
+    {"x": float("nan")}, {"angle": float("inf")}, {"angle": 10000},
+    {"x": 1.0, "direction": "up"}, {"angle": -90, "direction": "left"},
 ])
 def test_invalid_arguments_rejected_before_any_can_traffic(args):
     device = make_device()
@@ -692,7 +719,7 @@ def test_string_angle_from_canvas_is_accepted():
     with patch("device.threading.Thread", DeferredThread):
         result = move(device, x="0.5", angle="90", direction="right")
     assert result["state"] == "moving"
-    assert result["target"] == {"x": 0.5, "angle_deg": 90, "direction": "right"}
+    assert result["target"] == {"x": 0.5, "angle_deg": -90}
     assert device._relative_worker.args[2]["angle_rad"] == pytest.approx(-math.pi / 2)
 
 
@@ -772,7 +799,7 @@ def test_closed_loop_move_completes_on_simulated_chassis():
         action_id, status, result = run_to_end(device, notify)
     assert action_id == started["action_id"]
     assert status == "completed", result
-    assert result["position_error_m"] <= 0.08
+    assert result["position_error_m"] <= 0.02
     assert result["angle_error_deg"] <= 5
     assert result["stop_confirmed_by_feedback"] is True
     assert result["odom_source"] == "wheel_odometry"
@@ -981,7 +1008,7 @@ def test_shipped_config_and_driver_yaml_are_consistent():
     with patch("device.threading.Thread", DeferredThread):
         assert move(device, x=0.3)["state"] == "moving"
     assert block["speed_m_s"] == 0.3 and block["yaw_speed_deg_s"] == 25
-    assert block["position_tolerance_m"] == 0.08
+    assert block["position_tolerance_m"] == 0.02
     assert block["angle_tolerance_deg"] == 5
     assert _relative_settings(config)["wheel_track_m"] == TRACK
 

@@ -363,17 +363,17 @@ class MotionSafety:
 
 
 class BunkerRelativeController:
-    """Differential-chassis relative move: forward x, then heading angle.
+    """Differential-chassis relative move: signed x, then cumulative turn.
 
     The controller alternates ``translate`` and ``rotate``: after a rotation it
     re-checks position and performs at most ``max_corrections`` extra
     translate/rotate cycles. It never commands lateral motion.
 
-    ``initial`` is a tracker snapshot. ``x`` is metres forward in the starting
-    body frame; ``angle_rad`` is the signed final heading change.
+    ``initial`` is a tracker snapshot. ``x`` is signed along the starting
+    body axis; ``angle_rad`` is the signed cumulative heading change.
     """
 
-    POSITION_TOLERANCE = 0.08
+    POSITION_TOLERANCE = 0.02
     ANGLE_TOLERANCE = math.radians(5.0)
     SETTLE_SECONDS = 0.5
     STOP_SPEED = 0.05
@@ -392,7 +392,7 @@ class BunkerRelativeController:
                  speed: float, min_speed: float,
                  yaw_speed: float, min_yaw_speed: float,
                  now: float,
-                 *, reverse_speed: float = 0.08,
+                 *, reverse_speed: float = 0.08, reverse_travel_speed: float = 0.15,
                  position_tolerance: float | None = None,
                  angle_tolerance: float | None = None,
                  aim_position: float | None = None,
@@ -411,8 +411,7 @@ class BunkerRelativeController:
                 raise ValueError(f"initial.{key} must be finite")
 
         self.x_req = _finite(x, "x")
-        if self.x_req < 0:
-            raise ValueError("x must be >= 0; reverse driving is not exposed")
+        self.travel_sign = -1 if self.x_req < 0 else 1
         self.requested_turn = _finite(angle_rad, "angle_rad")
         self.speed = _finite(speed, "speed")
         self.min_speed = _finite(min_speed, "min_speed")
@@ -425,6 +424,10 @@ class BunkerRelativeController:
             raise ValueError("min_yaw_speed must be in (0, yaw_speed]")
         if not 0 < self.reverse_speed <= self.speed:
             raise ValueError("reverse_speed must be in (0, speed]")
+        reverse_travel_speed = _finite(reverse_travel_speed, "reverse_travel_speed")
+        if reverse_travel_speed <= 0:
+            raise ValueError("reverse_travel_speed must be > 0")
+        self.travel_speed = reverse_travel_speed if self.x_req < 0 else self.speed
 
         self.position_tolerance = _finite(
             self.POSITION_TOLERANCE if position_tolerance is None else position_tolerance,
@@ -440,6 +443,13 @@ class BunkerRelativeController:
             raise ValueError("aim_position must be in (0, position_tolerance]")
         if not 0 < self.aim_angle <= self.angle_tolerance:
             raise ValueError("aim_angle must be in (0, angle_tolerance]")
+        # A short nonzero goal cannot be accepted at its starting pose.
+        if self.x_req:
+            self.position_tolerance = min(self.position_tolerance, abs(self.x_req) / 2)
+        if self.requested_turn:
+            self.angle_tolerance = min(self.angle_tolerance, abs(self.requested_turn) / 2)
+        self.aim_position = min(self.aim_position, self.position_tolerance)
+        self.aim_angle = min(self.aim_angle, self.angle_tolerance)
         self.creep_s = _finite(
             self.CREEP_SECONDS if creep_s is None else creep_s, "creep_s")
         if self.creep_s <= 0:
@@ -453,7 +463,7 @@ class BunkerRelativeController:
         # Lowest commanded speed near the goal, so the base never sits in its
         # drive dead band with a small proportional command. Reverse creep is
         # additionally capped by the (small) reverse correction speed.
-        self.creep_speed = self.min_speed
+        self.creep_speed = min(self.min_speed, self.travel_speed)
         self.reverse_creep_speed = min(self.min_speed, self.reverse_speed)
         self.settle_s = _finite(
             self.SETTLE_SECONDS if settle_s is None else settle_s, "settle_s")
@@ -469,8 +479,8 @@ class BunkerRelativeController:
         self.target_y = self.y0 + self.x_req * math.sin(self.yaw0)
         self.target_yaw = self.yaw0 + self.requested_turn
 
-        self.phase = "translate" if self.x_req > 0 else "rotate"
-        self.done = self.x_req == 0 and abs(self.requested_turn) < 1e-12
+        self.phase = "translate" if self.x_req != 0 else "rotate"
+        self.done = self.x_req == 0 and self.requested_turn == 0
         if self.done:
             self.phase = "done"
 
@@ -483,7 +493,7 @@ class BunkerRelativeController:
         self.error = {
             "position_error_m": math.hypot(self.target_x - self.x0,
                                            self.target_y - self.y0),
-            "angle_error_deg": math.degrees(wrap(self.target_yaw - self.yaw0)),
+            "angle_error_deg": math.degrees(self.requested_turn),
             "heading_error_deg": 0.0,
             "phase": self.phase,
             "e_fwd": self.x_req,
@@ -498,7 +508,7 @@ class BunkerRelativeController:
             "x": self.target_x,
             "y": self.target_y,
             "yaw": self.target_yaw,
-            "yaw_deg": math.degrees(wrap(self.target_yaw - self.yaw0)),
+            "yaw_deg": math.degrees(self.requested_turn),
         }
 
     def update_error(self, pose: dict) -> tuple[float, float, float, float, float]:
@@ -511,21 +521,17 @@ class BunkerRelativeController:
         psi = wrap(pose["yaw"] - self.yaw0)
 
         if self.phase == "translate":
-            bearing = math.atan2(e_lat, e_fwd)
+            bearing = math.atan2(self.travel_sign * e_lat, self.travel_sign * e_fwd)
             heading_error = wrap(bearing - psi)
         else:
             heading_error = 0.0
 
-        ea = wrap(self.target_yaw - pose["yaw"])
-        # A half-turn has two equivalent directions; keep the requested one.
-        if (abs(abs(self.requested_turn) - math.pi) < 1e-9
-                and abs(abs(ea) - math.pi) <= self.angle_tolerance
-                and ea * self.requested_turn < 0):
-            ea = math.copysign(2 * math.pi - abs(ea), self.requested_turn)
+        # Tracker yaw is unwrapped; retain requested turns beyond ±180/360°.
+        ea = self.target_yaw - pose["yaw"]
 
         self.error = {
             "position_error_m": distance,
-            "angle_error_deg": math.degrees(wrap(self.target_yaw - pose["yaw"])),
+            "angle_error_deg": math.degrees(ea),
             "heading_error_deg": math.degrees(heading_error),
             "phase": self.phase,
             "e_fwd": e_fwd,
@@ -617,11 +623,14 @@ class BunkerRelativeController:
                            heading_error: float, distance: float,
                            pose: dict) -> tuple[float, float]:
         psi = wrap(pose["yaw"] - self.yaw0)
+        travel_error = self.travel_sign * e_fwd
+        correction_threshold = min(0.02, self.aim_position)
 
-        if (e_fwd < -0.02 and abs(e_lat) <= 0.05
+        if (travel_error < -correction_threshold and abs(e_lat) <= 0.05
                 and abs(psi) <= math.radians(30)):
-            # Overshoot along the starting heading: back up slowly, no U-turn.
-            vx = -self._creep(-e_fwd, self.reverse_creep_speed, self.reverse_speed)
+            # Overshoot along the starting axis: return slowly, no U-turn.
+            vx = -self.travel_sign * self._creep(-travel_error, self.reverse_creep_speed,
+                                                 self.reverse_speed)
             vyaw = clamp(1.2 * wrap(-psi), -self.yaw_speed, self.yaw_speed)
             return vx, vyaw
 
@@ -629,7 +638,7 @@ class BunkerRelativeController:
             if abs(heading_error) > math.radians(60):
                 vx = 0.0
             else:
-                vx = self._creep(distance, self.creep_speed, self.speed) * max(
+                vx = self.travel_sign * self._creep(distance, self.creep_speed, self.travel_speed) * max(
                     0.0, math.cos(heading_error))
             vyaw = self._steer(heading_error)
             return vx, vyaw
@@ -638,10 +647,11 @@ class BunkerRelativeController:
         # the aim band, never below the creep speed (drive dead band).
         if abs(e_fwd) <= self.aim_position:
             vx = 0.0
-        elif e_fwd > 0:
-            vx = self._creep(e_fwd, self.creep_speed, self.creep_speed)
+        elif travel_error > 0:
+            vx = self.travel_sign * self._creep(travel_error, self.creep_speed, self.creep_speed)
         else:
-            vx = -self._creep(-e_fwd, self.reverse_creep_speed, self.reverse_speed)
+            vx = -self.travel_sign * self._creep(-travel_error, self.reverse_creep_speed,
+                                                 self.reverse_speed)
         vyaw = clamp(1.2 * wrap(-psi), -self.yaw_speed, self.yaw_speed)
         return vx, vyaw
 
