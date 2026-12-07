@@ -22,6 +22,13 @@ class VisionCaptureTests(unittest.TestCase):
         self.card.start()
         self.addCleanup(self.card.stop)
 
+    def test_rtsp_url_can_be_overridden_for_orin(self):
+        config = {"rtsp_url": "rtsp://127.0.0.1:2554/test"}
+        override = "rtsp://10.1.1.100:2554/test"
+        for value, expected in ((override, override), ("", config["rtsp_url"])):
+            with self.subTest(value=value), patch.dict(os.environ, {"Q1_VISION_RTSP_URL": value}):
+                self.assertEqual(vision.VisionCaptureCard(config).rtsp_url, expected)
+
     def test_capture_image_returns_path_before_publishing_jpeg(self):
         jpeg = b"jpeg fixture"
         release = Event()

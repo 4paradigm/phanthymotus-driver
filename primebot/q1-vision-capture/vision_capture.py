@@ -147,7 +147,7 @@ class VisionCaptureCard:
         return definition
 
     def __init__(self, config: dict) -> None:
-        self.rtsp_url = config["rtsp_url"]
+        self.rtsp_url = os.environ.get("Q1_VISION_RTSP_URL") or config["rtsp_url"]
         self.default_video_seconds = config.get("default_video_seconds", 5)
         self.output_dir = Path(config.get("output_dir", MEDIA_ROOT / "images"))
         channel_dir = os.environ.get("PHANTHY_CHANNEL_OUTPUT_DIR") or config.get("channel_output_dir")
