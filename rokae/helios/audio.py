@@ -511,8 +511,8 @@ class HeliosSpeaker:
                     process.stdin.write(data)
                     self._filled += 1
                 except (BrokenPipeError, ValueError, OSError) as exc:
-                    self._last_error = f"aplay stopped: {exc}"
-                    break
+                    self._playback_failed(process, exc)
+                    return
                 continue
             if (self._preroll_ms and not self._keep_alive
                     and (self._last_write is None or now - self._last_write > SPEAKER_IDLE_GAP_S)):
@@ -523,8 +523,22 @@ class HeliosSpeaker:
                 self._frames += 1
                 self._last_write = self._clock()
             except (BrokenPipeError, ValueError, OSError) as exc:
-                self._last_error = f"aplay stopped: {exc}"
-                break
+                self._playback_failed(process, exc)
+                return
+
+    def _playback_failed(self, process, exc):
+        """aplay died or its pipe broke (device removed, ALSA error). The writer cannot clean up
+        itself (_cleanup_locked joins the writer), so a separate thread releases the subscription,
+        the process and the line-out, as stop would."""
+        self._last_error = f"aplay stopped: {exc}"
+        threading.Thread(target=self._cleanup_after_failure, args=(process,), daemon=True,
+                         name="helios-speaker-cleanup").start()
+
+    def _cleanup_after_failure(self, process):
+        with self._lock:
+            if self._process is not process:
+                return  # already stopped, or a newer playback started: leave it alone
+            self._cleanup_locked()  # keeps last_error ("aplay stopped" or a line-out restore error)
 
     def _cleanup_locked(self):
         if self._unsubscribe is not None:

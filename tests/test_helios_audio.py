@@ -369,6 +369,41 @@ def test_speaker_restart_after_aplay_exit_keeps_one_subscription():
     assert callbacks == [] and mixer.on is False
 
 
+def test_speaker_cleans_up_when_aplay_breaks_during_playback():
+    # Device removed / ALSA error: the writer's next write raises. The card must release the
+    # subscription and the process and switch the factory-muted line-out back off by itself,
+    # not only when an operator calls stop or start again.
+    class BrokenStdin:
+        def write(self, data):
+            raise BrokenPipeError(32, "Broken pipe")
+
+        def close(self):
+            pass
+
+    processes = []
+
+    def popen(cmd, **kwargs):
+        processes.append(FakePlayback())
+        processes[-1].stdin = BrokenStdin()
+        return processes[-1]
+
+    ros, mixer = FakeRos(), FakeMixer(on=False)
+    spk = HeliosSpeaker({}, ros=ros, popen=popen, mixer=mixer)
+    spk.dispatch("start", {"input_topic": "/tts"})
+    ros.subscriptions.get("/tts", lambda *a: None)(AUDIO_FORMAT, b"\x01\x00" * FRAME_SAMPLES)
+    assert wait_for(lambda: mixer.on is False and "/tts" not in ros.subscriptions)
+    assert mixer.history == [True, False]
+    assert processes[0].waited == 1
+    info = spk.dispatch("info", {})
+    assert info["state"] == "idle" and "aplay stopped" in info["last_error"]
+    assert "topic_in" not in info
+    # A later start works normally and stop has nothing left to undo.
+    processes.clear()
+    assert spk.dispatch("start", {"input_topic": "/tts"})["state"] == "ready"
+    spk.dispatch("stop", {})
+    assert mixer.on is False
+
+
 def test_speaker_splits_large_chunks_so_the_queue_bounds_delay():
     spk, ros, processes = speaker(FakeMixer())
     spk.dispatch("start", {"input_topic": "/tts"})

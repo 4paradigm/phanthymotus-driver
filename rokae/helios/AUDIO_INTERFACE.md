@@ -13,7 +13,7 @@
 | `speaker` | actuator | in `audio/pcm-16k` (`input_topic` from Core) | `aplay -D plughw:CARD=APE,DEV=0 -c 2 -r 16000` (mono input duplicated to L/R, see below); bounded queue (`speaker_queue_ms`, default 400 ms) drops oldest audio instead of blocking ROS; `aplay --buffer-time` = `speaker_buffer_ms` (default 96 ms) |
 
 - Devices open only when a card starts; stopping releases them. Capture and playback failures (busy device, missing card) are reported in `info.last_error`.
-- The speaker switches `CVB-RT OUT` on only if it was off and restores it on stop.
+- The speaker switches `CVB-RT OUT` on only if it was off and restores it on stop, and also when `aplay` dies or its pipe breaks during playback (the card then drops its subscription, goes `idle` and reports `last_error`).
 - Compose binds `/dev` read-only and the container cgroup allows only ALSA devices (char major 116); no `devices:` entry, privileged mode or capability. A `devices:` mapping of `/dev/snd` is copied when the container is created, so a USB mic array that enumerates later would stay missing until a restart; with the directory bind new ALSA nodes appear immediately. Devices are addressed by card name because card indices change across reboots (seen on the robot: `AIUIUSBMC` moved from card 2 to card 1).
 - `audio_msgs` (`AudioChunk`: header, format, data) is built in a separate Dockerfile stage like deep_robotics/s10_pro.
 
