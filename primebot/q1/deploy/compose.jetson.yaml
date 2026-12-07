@@ -1,7 +1,7 @@
 services:
   joints:
     image: ${Q1_JOINTS_IMAGE:?Set the Jetson-adapted joints image}
-    container_name: embodied-primebot-q1-joints
+    container_name: embodied-primebot-q1
     platform: linux/arm64
     network_mode: host
     restart: unless-stopped
