@@ -11,6 +11,7 @@ finished. No ACP terminal event is emitted, because request admission is not a
 physical completion.
 """
 import multiprocessing
+import os
 import threading
 import time
 
@@ -23,7 +24,7 @@ EMOTIONS = {
     "说话": 3027, "低电量": 3028, "极低电量": 3029, "充电中": 3030,
     "识别扫描": 3035, "拍照录像": 3036, "QQ音乐听歌": 3045, "喜马拉雅听书": 3046,
 }
-SERVICE = "/aimdk_5Fmsgs/srv/PlayEmotion"
+SERVICE = os.environ.get("Q1_EXPRESSION_SERVICE", "/aimdk_5Fmsgs/srv/PlayEmotion")
 CALL_TIMEOUT = 6.0
 REPLY_TIMEOUT = 15.0
 WARMING = "表情服务仍在后台连接，请稍等几秒再试"

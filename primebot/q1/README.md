@@ -1,5 +1,7 @@
 # PrimeBot Q1 Explorer Bundle
 
+Jetson 板外独立 expression 部署准备见 [JETSON.md](JETSON.md)。当前仅完成离线代码与配置，等待现场网络及 SDK 验证。
+
 `battery` is a read-only sensor card. Add **PrimeBot Q1 Explorer Bundle → battery** on the
 canvas and open its data stream to see live battery readings. From driver startup the card
 publishes JSON on `/primebot_q1/battery` (`data/json`) every 0.5 s.

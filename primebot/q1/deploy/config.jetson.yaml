@@ -1,0 +1,6 @@
+name: Q1 Expression · Jetson
+mcp_port: 15778
+ros_namespace: q1_jetson_expression
+ros:
+  robot_domain_id: 0
+  core_domain_id: 42
