@@ -327,6 +327,64 @@ class BaseMoveTest(unittest.TestCase):
         self.assertEqual(self.notes[0][1], "error")
         self.assertIn("timeout", self.notes[0][2]["message"])
 
+    def test_goal_never_accepted_ends_and_frees_the_chassis(self):
+        with fake_ros():
+            self.card.dispatch("move_by", {"distance_m": 0.5})
+            _goal, _fb, future = self.sent("drive_on_heading")[0]
+            self.card._watchdog()
+            self.assertIsNotNone(self.card.goal)  # still within accept_timeout_s
+            self.card.goal["accept_deadline"] = time.monotonic() - 1
+            self.card._watchdog()
+            self.assertIsNone(self.card.goal)
+            self.assertEqual(len(self.notes), 1)
+            self.assertEqual(self.notes[0][1], "error")
+            self.assertIn("did not accept", self.notes[0][2]["message"])
+            self.assertIs(self.notes[0][2]["base_stop_confirmed"], False)
+            # A late acceptance is cancelled at once and reported no second time.
+            handle = Handle()
+            future.set(handle)
+            self.assertEqual(handle.cancels, 1)
+            handle.result_future.set(SimpleNamespace(status=5))
+        self.assertEqual(len(self.notes), 1)
+
+    def test_cancel_before_acceptance_still_ends_if_nav2_never_answers(self):
+        with fake_ros():
+            self.card.dispatch("move_by", {"distance_m": 0.5})
+            self.assertEqual(self.card.dispatch("cancel", {})["state"], "canceling")
+            self.card.goal["accept_deadline"] = time.monotonic() - 1
+            self.card._watchdog()
+        self.assertIsNone(self.card.goal)
+        self.assertEqual(self.notes[0][1], "error")
+
+    def test_no_result_after_timeout_cancel_ends_the_action(self):
+        with fake_ros():
+            self.card.dispatch("move_by", {"distance_m": 0.5})
+            _goal, _fb, future = self.sent("drive_on_heading")[0]
+            handle = Handle()
+            future.set(handle)
+            self.card.goal["deadline"] = time.monotonic() - 1
+            self.card._watchdog()
+            self.assertEqual(handle.cancels, 1)
+            self.assertIsNotNone(self.card.goal)  # waiting for Nav2's result
+            self.card.goal["deadline"] = time.monotonic() - self.card.result_grace - 1
+            self.card._watchdog()
+        self.assertIsNone(self.card.goal)
+        self.assertIn("no terminal result", self.notes[0][2]["message"])
+        self.assertIs(self.notes[0][2]["base_stop_confirmed"], False)
+
+    def test_info_checks_nav2_live_once_started(self):
+        with fake_ros():
+            r = self.card.dispatch("info", {})
+            self.assertFalse(r["nav2"]["checked"])
+            self.assertIsNone(self.card.node)  # info alone creates no ROS node
+            self.card.dispatch("start", {})
+            r = self.card.dispatch("info", {})
+            self.assertEqual((r["state"], r["nav2"]["ok"]), ("ready", True))
+            self.card.clients["spin"].ready = False
+            r = self.card.dispatch("info", {})
+        self.assertEqual(r["state"], "unavailable")
+        self.assertIn("/spin", r["nav2"]["error"])
+
     def test_stop_cancels_and_releases_the_node(self):
         with fake_ros():
             self.card.dispatch("move_by", {"distance_m": 0.5})

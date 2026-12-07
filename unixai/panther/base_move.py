@@ -64,8 +64,14 @@ class BaseMovePlugin:
         self.allowance_factor = float(config.get("time_allowance_factor", 2.0))
         self.allowance_margin = float(config.get("time_allowance_margin_s", 5.0))
         self.max_time = float(config.get("max_time_s", 60.0))
+        # Nav2 normally accepts within milliseconds; past this the card gives up
+        # waiting for acceptance, and past result_grace_s after its own cancel
+        # it gives up waiting for a terminal result.
+        self.accept_timeout = float(config.get("accept_timeout_s", 10.0))
+        self.result_grace = float(config.get("result_grace_s", 10.0))
         if not (0 < self.min_distance < self.max_distance and 0 < self.default_speed <= self.max_speed
                 and 0 < self.min_angle < self.max_angle and self.max_spin > 0
+                and self.accept_timeout > 0 and self.result_grace > 0
                 and self.max_time > self.allowance_margin):
             raise ValueError("base_move bounds are inconsistent")
         self.lock = threading.RLock()
@@ -87,7 +93,7 @@ class BaseMovePlugin:
                        "description": "Turn in place by a set angle; +left (counter-clockwise), -right"},
             "cancel": {"params": [], "description": "Cancel the active move and stop"},
             "start": {"params": [], "description": "Check the vendor Nav2 behavior server"},
-            "info": {"params": [], "description": "Read readiness and the last result"},
+            "info": {"params": [], "description": "Read limits and the last result; after start, also check Nav2 live"},
             "stop": {"params": [], "description": "Cancel any move and release the card"},
         }
         return {
@@ -185,7 +191,7 @@ class BaseMovePlugin:
             if action == "stop":
                 return self.stop()
             if action == "info":
-                return self.info()
+                return self._live_info()
             if action == "start":
                 self._ensure_node()
                 self._check_server()
@@ -195,6 +201,21 @@ class BaseMovePlugin:
             raise ValueError(f"unsupported base_move action: {action}")
         except Exception as exc:
             return {"state": "error", "error": f"{exc}"}
+
+    def _live_info(self) -> dict:
+        """``info`` action: cached state plus a live Nav2 check once started."""
+        info = self.info()
+        if self.node is None:
+            info["nav2"] = {"checked": False, "reason": "not started; call start"}
+            return info
+        try:
+            self._check_server()
+            info["nav2"] = {"checked": True, "ok": True}
+        except Exception as exc:
+            info["nav2"] = {"checked": True, "ok": False, "error": f"{exc}"}
+            if info["state"] == "ready":
+                info["state"] = "unavailable"
+        return info
 
     def info(self) -> dict:
         with self.lock:
@@ -325,6 +346,7 @@ class BaseMovePlugin:
             record = {"action_id": f"panther_base_move_{uuid.uuid4().hex[:12]}", "action": action,
                       "kind": kind, "target": target, "state": "accepting", "handle": None,
                       "started": time.monotonic(), "deadline": time.monotonic() + allowance + 10.0,
+                      "accept_deadline": time.monotonic() + self.accept_timeout,
                       "start_pose": start_pose, "feedback": None}
             self.goal = record
             try:
@@ -385,17 +407,17 @@ class BaseMovePlugin:
         return {"odom_available": True, "odom_distance_m": round(along, 3),
                 "odom_lateral_m": round(-dx * math.sin(start[2]) + dy * math.cos(start[2]), 3)}
 
-    def _finish(self, record, status, message):
+    def _finish(self, record, status, message, extra=None):
         with self.lock:
             if self.goal is not record:
                 return
-            if record.get("timeout"):
+            if record.get("timeout") and extra is None:
                 status, message = "error", "driver timeout; cancellation requested"
             self.goal = None
         traveled = record["feedback"]
         result = {"action": record["action"], "target": record["target"], "message": message,
                   "elapsed_s": round(time.monotonic() - record["started"], 2),
-                  **self._measured(record)}
+                  **self._measured(record), **(extra or {})}
         if traveled is not None:
             key = "nav2_turned_deg" if record["kind"] == "spin" else "nav2_distance_m"
             result[key] = round(math.degrees(traveled) if record["kind"] == "spin" else traveled, 3)
@@ -422,11 +444,27 @@ class BaseMovePlugin:
         return {"state": "canceling", "action_id": record["action_id"]}
 
     def _watchdog(self):
+        now = time.monotonic()
         with self.lock:
             record = self.goal
-            if record is None or record.get("timeout") or time.monotonic() <= record["deadline"]:
+            if record is None:
                 return
-            record.update(timeout=True, state="canceling")
             handle = record.get("handle")
+            if handle is None and now > record["accept_deadline"]:
+                # Nav2 never answered the goal request. Free the chassis and end
+                # the action; _accepted cancels the goal if it is accepted later.
+                give_up = ("error", f"Nav2 did not accept the goal within {self.accept_timeout:g} s; "
+                           "the request may still arrive and will then be cancelled; check the base")
+            elif record.get("timeout") and now > record["deadline"] + self.result_grace:
+                give_up = ("error", "Nav2 gave no terminal result after the driver cancelled the goal; "
+                           "check the base")
+            elif record.get("timeout") or now <= record["deadline"]:
+                return
+            else:
+                give_up = None
+                record.update(timeout=True, state="canceling")
+        if give_up is not None:
+            self._finish(record, *give_up, extra={"base_stop_confirmed": False})
+            return
         if handle is not None and handle.accepted:
             handle.cancel_goal_async()

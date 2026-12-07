@@ -381,14 +381,21 @@ does not launch Nav2, change its parameters, or need a loaded map.
 - `cancel`: cancel the goal, including one still being accepted. `x-hooks`
   map motion interrupts to `cancel`. `stop` also releases the card's ROS node
   once Nav2 has ended the goal.
-- `start` / `info`: check that `behavior_server` is active and the three action
-  servers are present; report limits, the vendor spin speed and the last result.
+- `start`: create the card's ROS node and check that `behavior_server` is
+  active and the three action servers are present.
+- `info`: report limits, the vendor spin speed and the last result; after
+  `start` it repeats the Nav2 check live (`nav2.ok`, state `unavailable` on
+  failure). Before `start` it reports `nav2.checked: false`.
 
 Before a goal the card requires fresh robot state, an active
 `movebase3_drive_controller` and fresh `/odom`. Nav2 stops on distance or angle
 reached, on its own local-costmap collision check, or when the goal's time
 allowance (expected time × 2 + 5 s, at most 60 s) runs out; the driver
-also cancels 10 s after that. Nav2's terminal status is the completion sent to
+also cancels 10 s after that. If Nav2 does not accept a goal within
+`accept_timeout_s` (10 s), or gives no terminal result `result_grace_s` (10 s)
+after the driver's cancel, the action ends as `error` with
+`base_stop_confirmed: false` and the chassis is released; a goal accepted
+after that is cancelled at once. Nav2's terminal status is the completion sent to
 Agent Core: succeeded → `completed`, cancelled → `cancelled`, aborted →
 `error` (obstacle ahead, time allowance exceeded or lost odometry; Humble
 gives no reason, see the `behavior_server` log). Each result reports Nav2's

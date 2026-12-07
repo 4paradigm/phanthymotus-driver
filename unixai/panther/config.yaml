@@ -125,6 +125,10 @@ plugins:
     time_allowance_factor: 2.0
     time_allowance_margin_s: 5.0
     max_time_s: 60.0
+    # Give up waiting for Nav2 to accept a goal, or for a terminal result after
+    # the driver's own timeout cancel; the action then ends as an error.
+    accept_timeout_s: 10.0
+    result_grace_s: 10.0
   arm_control:
     enabled: true
     max_duration_s: 20.0
