@@ -12,17 +12,18 @@ from .teach_store import label
 from .trajectory_data import MAX_RECORD_S, RATES, Trajectory, distance, trim_edges
 
 
+RETURN_SPEED_PCT = 8
+
 ACTIONS = {
     "status": ([], "查看录制、回起点、回放进度和最近结果"),
     "list": (["side"], "列出所选手臂已保存的轨迹"),
     "start_recording": (["side", "name", "confirm"], "切入自由拖动，开始录制所选手臂"),
     "stop_recording": ([], "退出拖动，裁首尾静止段并保存轨迹"),
     "preview": (["side", "name"], "查看时长、起终点、当前到起点的差值及整条轨迹软限位"),
-    "play": (["side", "name", "timing", "rate", "speed_pct", "confirm"], "自动回起点，然后执行一次轨迹"),
+    "play": (["side", "name", "timing", "rate", "speed_pct", "confirm"], f"以厂家速度的 {RETURN_SPEED_PCT}% 自动回起点，然后执行一次轨迹"),
     "stop_motion": ([], "中止录制或回放，中止的录制不保存"),
     "delete": (["side", "name"], "删除所选手臂的指定轨迹"),
 }
-RETURN_SPEED_PCT = 5
 
 
 class TrajectoryTeach(TeachingCard):

@@ -215,7 +215,7 @@ def test_one_click_returns_then_plays_and_completes_once(rig, timing):
     assert len(results) == 1 and results[0]["action_id"] == accepted["action_id"]
     loads = [p for m,p in robot.calls if m == "robot/load_joint_waypoints"]
     assert loads[0]["part"] == 2 and loads[0]["waypoints"][0]["joints"] == pose(1)
-    assert loads[0]["speed_scale"] == .05
+    assert loads[0]["speed_scale"] == .08
     assert robot.angles["right"] == pytest.approx(pose(5)) and robot.angles["left"] == pose(1)
     if timing == "recorded":
         assert len(loads) == 1
