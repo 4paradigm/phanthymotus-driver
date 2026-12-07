@@ -1,20 +1,15 @@
 """Offline regressions against exact 0f884827 baseline; no hardware touched."""
 from __future__ import annotations
-
 import os
 import sys
 import threading
 import time
 from pathlib import Path
-
 import pytest
-
 WORK = Path(os.environ.get("SERVO_WORK", Path(__file__).resolve().parents[1] / "linkerhand/l20_lite"))
 sys.path.insert(0, str(WORK))
-
 import visual_follow as vf  # noqa: E402
 from pose2d_flexions import pose2d_flexions  # noqa: E402
-
 OPEN = [254, 254, 254, 254, 254, 254, 127, 126, 127, 254]
 FIST = [93, 255, 0, 0, 0, 0, 128, 128, 128, 255]
 NAMES = ("thumb", "index", "middle", "ring", "pinky")
@@ -45,34 +40,27 @@ class FakeClient:
         self.positions = list(OPEN)
         self.writes, self.speeds, self.torques = [], [], []
         self.fail_write = False
-
     def get_positions(self):
         return list(self.positions)
-
     def set_positions(self, values):
         if self.fail_write:
             raise OSError("bus down")
         self.writes.append(list(values))
         self.positions = list(values)
-
     def set_speeds(self, values):
         self.speeds.append(list(values))
-
     def set_torques(self, values):
         self.torques.append(list(values))
 class FakeConnection:
     created: list = []
-
     def __init__(self, config):
         self.port = str(config.get("serial_port", "/dev/ttyUSB0"))
         self.side = str(config.get("side", "right"))
         self._client = FakeClient()
         self.closed = False
         FakeConnection.created.append(self)
-
     def get(self, side=None):
         return self._client
-
     def close(self):
         self.closed = True
 class FakeHand:
@@ -81,13 +69,10 @@ class FakeHand:
         self._bus_lock = threading.RLock()
         self.sides = {"right": "/dev/ttyUSB0"} if sides is None else sides
         self.providers = []
-
     def _discover(self):
         return dict(self.sides)
-
     def register_external_connections(self, provider):
         self.providers.append(provider)
-
     def unregister_external_connections(self, provider):
         if provider in self.providers:
             self.providers.remove(provider)
@@ -106,8 +91,6 @@ def make_plugin(sides=None, **changes):
 def fake_bus(monkeypatch):
     FakeConnection.created.clear()
     monkeypatch.setattr(vf, "L20LiteConnection", FakeConnection)
-
-
 def start(plugin, iid="card", side=None, topic="/pose2d"):
     if side:
         plugin.dispatch("config", {"instance_id": iid, "bound_side": side})
@@ -115,15 +98,11 @@ def start(plugin, iid="card", side=None, topic="/pose2d"):
     result = plugin.dispatch("start", {"instance_id": iid, "input_topic": topic})
     assert result["state"] == "armed", result
     return result
-
-
 def running(plugin, iid="card", side=None):
     start(plugin, iid, side)
     action = "execute" if plugin.__class__.__module__ == "visual_follow" else "resume"
     assert plugin.dispatch(action, {"instance_id": iid,
                                       "confirm_motion": True})["state"] == "running"
-
-
 def test_pose2d_visibility_channel_uses_mean_threshold():
     body = [[0.0, 0.0, 1.0] for _ in range(17)]
     points = hand_points(True)
@@ -133,8 +112,6 @@ def test_pose2d_visibility_channel_uses_mean_threshold():
     for point in points:
         point[2] = 0.0
     assert pose2d_flexions(body + points + points, "right") == {}
-
-
 def test_schema_declares_pose2d_stream_and_single_motion_gate():
     tool = make_plugin().get_tool()
     assert tool["name"] == "servo" and tool["type"] == "actuator"
@@ -149,8 +126,6 @@ def test_schema_declares_pose2d_stream_and_single_motion_gate():
     titles = {o["const"]: o["title"] for o in tool["inputSchema"]["properties"]["action"]["oneOf"]}
     assert [titles[a] for a in options] == ["开始跟随", "暂停跟随", "继续跟随（暂停后）"]
     assert tool["inputSchema"]["x-action-params"]["resume"]["params"] == ["confirm_motion"]
-
-
 @pytest.mark.parametrize("change", [
     {"speed": 111}, {"speed": True}, {"speed": 0},
     {"speed_ratio": 1.2}, {"torque": 0}, {"torque": 256},
@@ -166,8 +141,6 @@ def test_schema_declares_pose2d_stream_and_single_motion_gate():
 def test_invalid_configuration_is_refused(change):
     with pytest.raises(ValueError):
         make_plugin(**change)
-
-
 @pytest.mark.parametrize("change", [
     {"left_open_pose": None}, {"right_fist_pose": None},
     {"right_open_pose": [0] * 9}, {"right_fist_pose": [0] * 9},
@@ -176,13 +149,9 @@ def test_invalid_configuration_is_refused(change):
 def test_bad_or_partial_calibration_is_refused(change):
     with pytest.raises(ValueError):
         make_plugin(**change)
-
-
 def test_configuration_needs_at_least_one_calibrated_side():
     with pytest.raises(ValueError, match="left_open_pose"):
         vf.VisualFollowPlugin(FakeHand(), {}, None)
-
-
 def test_start_requires_topic_and_side_detection_is_strict():
     plugin = make_plugin()
     assert plugin.dispatch("start", {"instance_id": "card"})["state"] == "error"
@@ -190,8 +159,6 @@ def test_start_requires_topic_and_side_detection_is_strict():
     plugin._subscribe = lambda *_a, **_k: None
     with pytest.raises(RuntimeError, match="0 只或多只手"):
         plugin.dispatch("start", {"instance_id": "card", "input_topic": "/p"})
-
-
 def test_start_arms_without_torque_and_resume_needs_confirmation():
     plugin = make_plugin()
     start(plugin)
@@ -203,16 +170,12 @@ def test_start_arms_without_torque_and_resume_needs_confirmation():
     assert plugin.dispatch("execute", {"instance_id": "card"})["state"] == "error"
     assert plugin.dispatch("execute", {"instance_id": "card",
                                       "confirm_motion": True})["state"] == "running"
-
-
 def test_resume_energizes_speed_and_torque_with_thumb_gear_scale():
     plugin = make_plugin()
     running(plugin)
     client = FakeConnection.created[-1]._client
     assert client.speeds[-1] == [92, 92, 200, 200, 200, 200, 200, 200, 200, 114]
     assert client.torques[-1] == [100] * 10
-
-
 def test_pause_and_stop_release_torque_and_clear_state():
     plugin = make_plugin()
     running(plugin)
@@ -222,16 +185,12 @@ def test_pause_and_stop_release_torque_and_clear_state():
     assert plugin.accept(payload()) is False
     assert plugin.dispatch("stop", {})["torque_released"] is True
     assert connection.closed and plugin._streams == {}
-
-
 def test_stop_unregisters_external_ownership():
     plugin = make_plugin()
     start(plugin)
     assert len(plugin.hand.providers) == 1
     plugin.dispatch("stop", {})
     assert plugin.hand.providers == []
-
-
 def test_config_binding_and_exclusive_ownership():
     plugin = make_plugin(sides={"left": "l", "right": "r"})
     result = plugin.dispatch("config", {"instance_id": "a", "bound_side": "left"})
@@ -244,8 +203,6 @@ def test_config_binding_and_exclusive_ownership():
         plugin.dispatch("config", {"instance_id": "a", "bound_side": "right"})
     with pytest.raises(ValueError, match="required"):
         plugin.dispatch("config", {"bound_side": "left"})
-
-
 def test_start_is_idempotent_and_info_reports_state():
     plugin = make_plugin()
     start(plugin)
@@ -257,8 +214,6 @@ def test_start_is_idempotent_and_info_reports_state():
     assert info["topic"] == ""
     assert info["topic_in"] == []
     assert info["calibrated_sides"] == ["left", "right"]
-
-
 def test_subscription_failure_cleans_up():
     plugin = make_plugin()
     def boom(*_a, **_k):
@@ -267,16 +222,12 @@ def test_subscription_failure_cleans_up():
     result = plugin.dispatch("start", {"instance_id": "card", "input_topic": "/p"})
     assert result["state"] == "error" and "subscribe failed" in result["error"]
     assert plugin._streams == {} and FakeConnection.created[-1].closed
-
-
 def test_connection_is_rebuilt_when_side_or_port_changes():
     plugin = make_plugin()
     first = plugin._connection("card", "right", "/dev/a")
     assert plugin._connection("card", "right", "/dev/a") is first
     second = plugin._connection("card", "left", "/dev/b")
     assert second is not first and first.closed is True
-
-
 def test_first_pose2d_sample_writes_a_clamped_ten_joint_command():
     plugin = make_plugin()
     running(plugin)
@@ -286,8 +237,6 @@ def test_first_pose2d_sample_writes_a_clamped_ten_joint_command():
     assert client.writes[0][2] == OPEN[2] - 32
     assert plugin._streams["card"]["commands"] == 1
     assert plugin._streams["card"]["target"][2] == 0
-
-
 def test_non_pose2d_missing_and_stale_timestamps_are_rejected():
     plugin = make_plugin()
     running(plugin)
@@ -299,16 +248,12 @@ def test_non_pose2d_missing_and_stale_timestamps_are_rejected():
     assert client.writes == []
     assert plugin.accept(payload(timestamp=time.time() - 2.0)) is False
     assert client.writes == []
-
-
 def test_bound_side_must_be_visible_and_drives_only_its_slice():
     plugin = make_plugin()
     running(plugin, side="right")
     assert plugin.accept(payload(side="left", curled=True)) is False
     assert FakeConnection.created[-1]._client.writes == []
     assert plugin.accept(payload(side="right", curled=True)) is True
-
-
 def test_person_lock_ignores_a_higher_scoring_bystander():
     plugin = make_plugin()
     first = payload(person_id=1, score=0.9)
@@ -317,8 +262,6 @@ def test_person_lock_ignores_a_higher_scoring_bystander():
     assert chosen["id"] == 1
     swapped = payload(person_id=1, score=0.1)["persons"] + payload(person_id=2, score=0.9)["persons"]
     assert plugin._select_person("card", swapped)["id"] == 1
-
-
 def test_throttle_rejects_a_second_frame_inside_one_period():
     plugin = make_plugin()
     running(plugin)
@@ -327,8 +270,6 @@ def test_throttle_rejects_a_second_frame_inside_one_period():
     assert plugin._rejects[-1] == "throttled"
     plugin._streams["card"]["last_command_monotonic"] = 0.0
     assert plugin.accept(payload(curled=False)) is True
-
-
 def test_per_finger_deadband_holds_small_jitter():
     plugin = make_plugin()
     running(plugin)
@@ -341,8 +282,6 @@ def test_per_finger_deadband_holds_small_jitter():
     stream["accepted_flexions"]["index"] = 0.4
     assert plugin._apply_flexions("card", stream, {}, values, time.monotonic(),
                                   int(time.time() * 1000)) is True
-
-
 def test_watchdog_releases_torque_then_fresh_data_reenergizes():
     plugin = make_plugin()
     running(plugin)
@@ -359,8 +298,6 @@ def test_watchdog_releases_torque_then_fresh_data_reenergizes():
     assert plugin.accept(payload(curled=False)) is True
     assert stream["starved"] is False
     assert client.torques[-1] == [100] * 10
-
-
 def test_write_failure_releases_and_stops_every_stream():
     plugin = make_plugin()
     running(plugin)
@@ -369,8 +306,6 @@ def test_write_failure_releases_and_stops_every_stream():
     assert plugin._streams == {}
     assert FakeConnection.created[-1]._client.torques[-1] == [0] * 10
     assert "write failed" in plugin._rejects[-1]
-
-
 def test_two_instances_do_not_drive_each_others_hand():
     plugin = make_plugin(sides={"left": "l", "right": "r"})
     start(plugin, "a", side="left")
@@ -382,8 +317,6 @@ def test_two_instances_do_not_drive_each_others_hand():
     assert len(right.writes) == 1 and left.writes == []
     assert plugin.accept(payload(side="left", curled=True), instance_id="a") is True
     assert len(left.writes) == 1 and len(right.writes) == 1
-
-
 def test_accept_without_instance_id_refuses_ambiguity():
     plugin = make_plugin(sides={"left": "l", "right": "r"})
     start(plugin, "a", side="left")
@@ -392,8 +325,6 @@ def test_accept_without_instance_id_refuses_ambiguity():
     plugin.dispatch("execute", {"instance_id": "b", "confirm_motion": True})
     assert plugin.accept(payload()) is False
     assert plugin._rejects[-1] == "multiple streams: instance_id is required"
-
-
 def test_active_hand_connection_listing_and_watchdog_abort():
     plugin = make_plugin()
     running(plugin)
@@ -401,7 +332,6 @@ def test_active_hand_connection_listing_and_watchdog_abort():
     plugin._sink_abort("card")
     assert plugin._streams == {}
     assert FakeConnection.created[-1]._client.torques[-1] == [0] * 10
-
 def original_modules():
     import importlib.util
     root = Path(__file__).resolve().parents[1] / "backup/servo-original-0f884827"
@@ -414,7 +344,6 @@ def original_modules():
     geometry, original = load("pose2d_flexions"), load("visual_follow")
     original.pose2d_flexions = geometry.pose2d_flexions
     return original, geometry
-
 def test_seeded_mapping_matches_original_exactly():
     import random
     original, geometry = original_modules(); rng = random.Random(572)
@@ -436,7 +365,6 @@ def test_seeded_mapping_matches_original_exactly():
         assert vf.normalized_grasp(curls, reference, 0) == original.normalized_grasp(curls, reference, 0)
         current = [rng.randrange(256) for _ in range(10)]; target = list(reversed(current)); step = rng.randrange(1, 256)
         assert vf.clamp_step(current, target, step) == original.clamp_step(current, target, step)
-
 @pytest.mark.parametrize("settings", ["default", "deployment", "fixed_thumb"])
 def test_command_trace_matches_original(monkeypatch, settings):
     import yaml
@@ -463,7 +391,6 @@ def test_command_trace_matches_original(monkeypatch, settings):
         assert plugins[0].dispatch("info", {}) == plugins[1].dispatch("info", {})
     for action, args in (("pause", {}), ("resume", {"confirm_motion": True}), ("stop", {})):
         assert plugins[0].dispatch(action, args)["state"] == plugins[1].dispatch(action, args)["state"]
-
 def test_latest_jitter_descriptor_and_ttl_regressions(monkeypatch):
     lo = hi = None
     for value in (.50, .52, .49, .53, .48):
@@ -486,7 +413,6 @@ def test_latest_jitter_descriptor_and_ttl_regressions(monkeypatch):
     assert captured[-1]["ttl_ms"] == 500 < plugin.watchdog_ms
     plugin.max_obs_age_ms = 100; plugin.accept(payload())
     assert captured[-1]["ttl_ms"] == 200
-
 def test_pause_resume_and_replayed_binding_keep_stream_identity():
     plugin = make_plugin(); running(plugin, side="right")
     stream = plugin._streams["card"]; client = plugin._connections["card"]._client
