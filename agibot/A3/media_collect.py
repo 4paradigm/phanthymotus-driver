@@ -383,7 +383,12 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel,
                 pre_audio.clear()
             # --- clock drift validation ---
             relative = (stamp_ns - origin) / 1e9
-            if abs(relative - (received - origin_mono)) > 0.5:
+            skew = relative - (received - origin_mono)
+            if abs(skew) > 0.5:
+                print("[media-collect] INVALID_MEDIA_TIMESTAMP kind=%s relative=%.3f "
+                      "since_origin_mono=%.3f skew=%.3f age=%.3f queued=%d frames=%d"
+                      % (kind, relative, received - origin_mono, skew, age,
+                         len(buffer.items), len(frames)), flush=True)
                 raise RecordingError(
                     "INVALID_MEDIA_TIMESTAMP",
                     "Media clock jumped or delivery exceeded 500 ms",
