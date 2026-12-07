@@ -94,18 +94,24 @@ def grid_points(grid, robot_map):
                 or abs(resolution-number(robot_map.get('resolution'))) > 1e-6
                 or abs(ox-number(native.get('x'))) > 1e-4 or abs(oy-number(native.get('y'))) > 1e-4):
             return [], 'occupancy_grid_map_geometry_mismatch'
-    # Two bounded-memory passes; -1 is byte 255, never an occupied cell.
-    step = max(1, math.ceil(sum(50 <= v <= 100 for v in raw)/60000))
+    # Unknown (-1/255) stays blank. Show known low-occupancy evidence as a
+    # floor, not as obstacles; reserve an independent budget for occupied cells.
+    counts = [sum(0 <= v < 50 for v in raw),sum(50 <= v <= 100 for v in raw)]
+    steps = [max(1,math.ceil(count/budget)) for count,budget in zip(counts,(30000,30000))]
+    seen = [0,0]
     c,s = math.cos(yaw),math.sin(yaw)
-    points, occupied = [], 0
+    points = []
     for i,value in enumerate(raw):
-        if not 50 <= value <= 100:
+        if value > 100:
             continue
-        occupied += 1
-        if (occupied-1) % step:
+        layer = int(value >= 50)
+        seen[layer] += 1
+        if (seen[layer]-1) % steps[layer]:
             continue
         x,y = (i%width+.5)*resolution,(i//width+.5)*resolution
-        points.append((ox+c*x-s*y,oy+s*x+c*y,0.))
+        # Display height separates floor from occupancy in the existing
+        # height-colour renderer; it is not measured obstacle elevation.
+        points.append((ox+c*x-s*y,oy+s*x+c*y,.20 if layer else -.03))
     return points, None
 
 
@@ -175,7 +181,10 @@ def payload(snapshot, pose, trajectory, geometry):
             'tags':tags, 'robot':robot, 'boundary':boundary, 'artifacts':artifacts,
             'trajectory_points':len(trajectory), 'grid_available':grid_error is None,
             'tag_points':len(markers),
-            'grid_points':sum(point[2] == 0 for point in base),
+            'grid_points':sum(point[2] in (-.03,.20) for point in base),
+            'grid_floor_points':sum(point[2] == -.03 for point in base),
+            'grid_occupied_points':sum(point[2] == .20 for point in base),
+            'grid_height_semantics':'display_layers_not_measured_elevation',
             'grid_error':grid_error, 'grid_association':'active_map_and_geometry', 'grid_alignment_validated':False,
             'grid_source':snapshot.get('grid_source'),
             'laser_points':0, 'head_cloud_points':0}

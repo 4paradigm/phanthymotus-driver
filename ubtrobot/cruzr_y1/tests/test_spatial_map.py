@@ -71,16 +71,16 @@ class GeometryTests(unittest.TestCase):
                 self.assertAlmostEqual(.55*expected[0],tip[0],places=6)
                 self.assertAlmostEqual(.55*expected[1],-tip[1],places=6)
 
-    def test_occupancy_unknown_and_free_cells_are_not_obstacles(self):
+    def test_known_floor_and_obstacles_are_separate_unknown_is_blank(self):
         points,error = grid_points(grid(),saved_map())
         self.assertIsNone(error)
-        self.assertEqual([(1.75,2.25,0.),(1.75,2.75,0.)],points)
+        self.assertEqual([(1.25,2.25,-.03),(1.75,2.25,.20),(1.75,2.75,.20)],points)
 
     def test_cell_centres_rotate_about_native_grid_origin(self):
         raw=grid();raw['origin']['orientation'].update(z=math.sin(math.pi/4),w=math.cos(math.pi/4))
         points,error=grid_points(raw,saved_map())
-        self.assertAlmostEqual(.75,points[0][0])
-        self.assertAlmostEqual(2.75,points[0][1])
+        self.assertAlmostEqual(.75,points[1][0])
+        self.assertAlmostEqual(2.75,points[1][1])
 
     def test_geometry_frame_and_map_mismatch_are_not_overlaid(self):
         for change,error in [({'width':3,'data_bytes':bytes(6)},'geometry_mismatch'),
