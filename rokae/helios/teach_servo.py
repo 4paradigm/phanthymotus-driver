@@ -42,8 +42,8 @@ class ServoPipe:
             while True:
                 reply = await self.reply(timeout)
                 if reply.get("ack") == expected:
-                    return
-        await asyncio.wait_for(exchange(), timeout)
+                    return reply.get("published_ns")
+        return await asyncio.wait_for(exchange(), timeout)
 
 
 @asynccontextmanager
@@ -147,6 +147,7 @@ def serve(client, wire, part, params_path=Path("/opt/helios-motion-params.yaml")
                 break
             command = json.loads(line)
             received += 1
+            ack = {"ack": received}
             if command == "disown":
                 armed = False
                 print(json.dumps({"ack": received}), flush=True)
@@ -165,12 +166,13 @@ def serve(client, wire, part, params_path=Path("/opt/helios-motion-params.yaml")
                 sequence += 1
                 data = struct.pack(wire.FMT_SERVO_CMD, sequence, part, wire.PLAN_SERVO_CMD_J, 0,
                                    *([0.] * 12), *command, *([0.] * 7), PERIOD, 0., 0.)
+                ack["published_ns"] = time.monotonic_ns()
                 if client.publish("plan/servo_cmd", data) != 0:
                     raise RuntimeError("ServoJ 目标发布失败")
                 client.spin_once()
             else:
                 raise ValueError("无效的 ServoJ 指令或状态")
-            print(json.dumps({"ack": received}), flush=True)
+            print(json.dumps(ack), flush=True)
     finally:
         try:
             if armed:

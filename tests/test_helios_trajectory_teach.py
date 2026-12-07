@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 import io
 import json
+import math
 import sqlite3
 import struct
 from threading import Event, Lock
@@ -11,9 +12,10 @@ import pytest
 
 from common.vendor_runtime import DriverBundle
 from rokae.helios.arm_teach import ArmTeach
-from rokae.helios.teach_inex import PLAN, TOPICS, TeachSession
+from rokae.helios.teach_inex import JOINT, PLAN, TOPICS, TeachSession
 from rokae.helios.teach_servo import decode_reply, serve, servo_velocity_limits
 from rokae.helios.teach_store import TeachStore
+from rokae.helios.teach_tracking import SCOPE, ServoTracking
 from rokae.helios.trajectory_data import Trajectory, trim_edges
 from rokae.helios.trajectory_teach import TrajectoryTeach
 from test_helios_arm_teach import Robot, Wire
@@ -23,12 +25,31 @@ def pose(value):
     return [value] * 7
 
 
+def channel_catalog():
+    return [{"name": f"state.joint.{side}_arm.jnt_pos_fb_{i}", "id": j*7+i+1}
+            for j, side in enumerate(("left", "right")) for i in range(7)]
+
+
 class SimWire(Wire):
+    subscribed = False
+
+    def get_extra_info(self, key):
+        return ("127.0.0.1", 8080)
+
     async def send_json(self, msg):
         if msg["method"] == "robot/start_joint_waypoint_path":
             self.robot.finish.clear()
             self.robot.started_at = time.monotonic()
+        if msg["method"] == "subscribe":
+            self.subscribed = SCOPE in msg["params"]
+            return
         await super().send_json(msg)
+        if msg["method"] == "diagnostic/list_channels":
+            self.pending[-1]["result"]["channels"] = channel_catalog()
+        elif msg["method"] == "diagnostic/get_status":
+            self.pending[-1]["result"]["active_ids"] = robot_ids = list(range(1, 15))
+            if self.robot.missing_axis:
+                robot_ids.remove(3)
 
     async def receive_json(self, timeout=None):
         robot = self.robot
@@ -38,6 +59,12 @@ class SimWire(Wire):
         if robot.running and robot.auto_arrive and time.monotonic() - robot.started_at > 0.04:
             robot.finish.set()
         msg = await super().receive_json(timeout)
+        if self.subscribed and msg.get("method") == JOINT:
+            stamp = time.monotonic_ns() // 1000
+            events = [{"channel_id": j*7+i+1, "value": math.radians(q), "t_us": stamp}
+                      for j, side in enumerate(("left", "right")) for i,q in enumerate(robot.angles[side])
+                      if not (robot.freeze_axis and robot.servo_side == side and i == 2)]
+            self.pending.append({"method": SCOPE, "params": {"events": events}})
         if msg.get("result", {}).get("max_waypoints"):
             msg["result"]["max_waypoints"] = robot.capacity
         if msg.get("method") == PLAN and robot.servo_side:
@@ -53,6 +80,8 @@ class SimRobot(Robot):
     servo_side = None
     sdk_online = True
     follow_commands = True
+    missing_axis = False
+    freeze_axis = False
     fail_servo = False
     bad_halt_reply = False
 
@@ -80,6 +109,7 @@ class SimRobot(Robot):
                 raise RuntimeError("servo disconnected")
             elif self.follow_commands:
                 self.angles[side] = value
+            return time.monotonic_ns()
         yield SimpleNamespace(command=command, velocity_limits=pose(self.velocity_limit))
 
 
@@ -369,3 +399,57 @@ def test_invalid_servo_axis_config_fails_closed(tmp_path, axes):
     tune = struct.pack("<II7di4x", 0, 0, .1, 1.35, .025, .75, 300, 75, 150, 0)
     with pytest.raises(ValueError, match="left_arm_joint_max_vel"):
         servo_velocity_limits(config, 1, tune)
+
+def test_tracking_matches_each_sample_to_held_target_and_checks_transients():
+    fb = ServoTracking("right", channel_catalog(), range(1, 15))
+    fb.begin()
+    fb.sent(1_000_000_000, pose(10))
+    fb.sent(1_050_000_000, pose(20))
+    def samples(stamp, angle):
+        return [{"channel_id": i, "t_us": stamp, "value": math.radians(angle)} for i in range(8, 15)]
+    # Both samples arrive together, with different sample times and held targets.
+    fb.ingest(samples(1_020_000, 5) + samples(1_060_000, 20), 1.16)
+    assert fb.position(1.16)[1] == pytest.approx(pose(20))
+    # An individually bad sample must still trip even if a newer good one arrived.
+    fb.ingest([{"channel_id": 11, "t_us": 1_070_000, "value": math.radians(14.9)}]
+              + samples(1_080_000, 20), 1.17)
+    with pytest.raises(RuntimeError, match="J4.*5.10°.*1070000"):
+        fb.position(1.17)
+
+
+def test_tracking_repeated_packet_cannot_keep_a_missing_axis_fresh():
+    fb = ServoTracking("left", channel_catalog(), range(1, 15))
+    events = [{"channel_id": i, "t_us": 1_000_000, "value": 0} for i in range(1, 8)]
+    fb.ingest(events, 1.01)
+    fb.position(1.02)
+    fb.begin()
+    fb.ingest(events, 1.18)
+    fb.ingest([dict(e,t_us=1_195_000) for e in events if e["channel_id"] != 3], 1.20)
+    with pytest.raises(TimeoutError, match="J3.*过期"):
+        fb.position(1.201)
+
+
+@pytest.mark.parametrize("stamp", [999_000, 1_100_000, 0])
+def test_tracking_rejects_invalid_device_clock(stamp):
+    fb = ServoTracking("left", channel_catalog(), range(1, 15))
+    fb.ingest([{"channel_id": 1, "t_us": 1_000_000, "value": 0}], 1.01)
+    fb.ingest([{"channel_id": 1, "t_us": stamp, "value": 0}], 1.02)
+    with pytest.raises(RuntimeError, match="J1"):
+        fb.position(1.03)
+
+
+@pytest.mark.parametrize("failure", ["missing", "stale"])
+def test_scope_failure_before_approach_or_during_play(rig, failure):
+    robot, card, _, call, done, results = rig
+    robot.missing_axis = failure == "missing"
+    robot.freeze_axis = failure == "stale"
+    robot.angles["left"] = pose(0)
+    card.store.save_trajectory("left", "demo", [(0, pose(1)), (1, pose(8))])
+    call("play", confirm=True)
+    assert done.wait(3) and results[0]["state"] == "error"
+    if failure == "missing":
+        assert "jnt_pos_fb_2" in results[0]["message"]
+        assert not robot.started.is_set()
+    else:
+        assert "J3" in results[0]["message"] and "过期" in results[0]["message"]
+        assert [v[2] for k, v in robot.calls if k == "sdk/command"][-1] == "halt"

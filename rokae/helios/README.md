@@ -167,3 +167,5 @@ python scripts/check_service_yml.py rokae/helios
 | `timing=path` | 提取关节路点，由厂家规划器按 `speed_pct`（默认 5%）重新定速。录制时的等待时长不参与规划。 |
 
 两张示教卡共用控制锁，同一时刻只能启动一次拖动、录制或回放。录制直接读取 iNex 的 `joint/state` 实测反馈。按时间回放使用机身 iNex SDK 的 `robot/set_mode`、`plan/servo_cmd` 和单臂 `robot/halt`。部署清单将机身 SDK 目录 `/opt/phanthy-motus/vendor/inex-sdk`、运行时标识文件 `/opt/inex/config/machine_id` 和运动配置 `/opt/inex/config/robot/motion_params.yaml` 只读挂载到 Driver。SDK 在独立进程内连接与 HMI 同一主机的 7447 端口，回起点之前先核对两路七轴软限位。Driver 从 `motion_params.yaml` 读取所选臂的七轴速度上限，并用厂家 `plan/get_servo_tune` 返回的 ServoJ 速度上限逐轴取小值，再校验所选倍率下的七轴峰值速度。5% 回起点只作用于原厂路点规划。超限时会给出关节号、所需速度与上限，可降低倍率或选择路径模式。路径回放使用原厂 WebSocket 路点接口。
+
+按时间回放时，Driver 只读订阅机身 iNex 的 `diagnostic/scope_stream`，使用所选臂 `state.joint.{side}_arm.jnt_pos_fb_0..6` 的编码器反馈。七轴通道须已启用，Driver 与 iNex 须共享机身单调时钟。Driver 在回起点前核对通道和时间戳，播放时按每一轴的厂家采样时间匹配当时已发布的 ServoJ 目标。任一轴的偏差超过 5°、反馈年龄或采样间隔超过 200 ms，或时间戳异常时中止回放。偏差报错包含关节号、目标角、实测角和样本年龄。

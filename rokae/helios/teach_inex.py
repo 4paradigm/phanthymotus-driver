@@ -8,6 +8,7 @@ import time
 import aiohttp
 
 from .feedback import parse_state
+from .teach_tracking import SCOPE, ServoTracking
 
 PART = {"left": 1, "right": 2}
 SYSTEM = "robot/system_status"
@@ -41,6 +42,7 @@ class TeachSession:
         self.owned = False
         self.waypoint_motion_at = 0.0
         self.on_joint = None
+        self.tracking = None
 
     async def receive(self, timeout):
         msg = await self.socket.receive_json(timeout=max(0.001, timeout))
@@ -54,10 +56,34 @@ class TeachSession:
                 planner = self.state[PLAN].get(self.group, {})
                 if planner.get("plan_mode") == 3 and planner.get("planner_state") in (1, 2):
                     self.waypoint_motion_at = self.received[method]
+        elif method == SCOPE and self.tracking is not None:
+            self.tracking.ingest(msg["params"].get("events"), time.monotonic())
         elif method == "session/control" and self.owned and msg.get("params", {}).get("mine") is False:
             self.owned = False
             raise RuntimeError("iNex 操控权已转移，请在 HMI 核对手臂状态")
         return msg
+
+    async def enable_servo_tracking(self):
+        # t_us is iNex monotonic time. Socket peers on different hosts do not
+        # share the publisher's clock; refuse timed replay before approaching.
+        if self.socket.get_extra_info("peername")[0] != self.socket.get_extra_info("sockname")[0]:
+            raise RuntimeError("按时间回放需要 Driver 与 iNex 共用机身单调时钟")
+        catalog = await self.rpc("diagnostic/list_channels", {})
+        active = await self.rpc("diagnostic/get_status", {})
+        self.tracking = ServoTracking(self.side, catalog["channels"], active["active_ids"])
+        await self.socket.send_json({"jsonrpc": "2.0", "method": "subscribe",
+                                     "params": [*TOPICS, SCOPE]})
+        deadline = time.monotonic() + 3
+        while not all(self.tracking.times) and not self.tracking.error:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                await self.receive(remaining)
+            except asyncio.TimeoutError:
+                break
+        self.tracking.position(time.monotonic())
+        return self.tracking
 
     async def wait_for(self, topics, since=0, timeout=3):
         deadline = time.monotonic() + timeout

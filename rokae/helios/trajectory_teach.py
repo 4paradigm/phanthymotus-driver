@@ -6,7 +6,7 @@ import time
 
 from common.vendor_runtime import tool
 from .arm_teach import TeachingCard, number
-from .teach_inex import JOINT, PART, PLAN, PLAY_TIMEOUT, TOPICS
+from .teach_inex import PART, PLAN, PLAY_TIMEOUT, TOPICS
 from .teach_servo import PERIOD, native_servo
 from .teach_store import label
 from .trajectory_data import MAX_RECORD_S, RATES, Trajectory, distance, trim_edges
@@ -158,9 +158,10 @@ class TrajectoryTeach(TeachingCard):
                     if peak * RATES[rate] > limit + 1e-6:
                         raise ValueError(f"J{axis} 按 {rate} 需要 {peak * RATES[rate]:.2f}°/s，"
                                          f"超过所选臂 ServoJ 的 J{axis} 速度上限 {limit:.2f}°/s")
+                tracking = await session.enable_servo_tracking()
                 if not await self.approach(session, trace, report):
                     return {"state": "cancelled"}
-                return await self.stream(session, pipe, trace, RATES[rate], report)
+                return await self.stream(session, pipe, tracking, trace, RATES[rate], report)
 
         path = trace.path()[1:]  # approach() verifies the first waypoint.
         limit = (await session.rpc("robot/plan_limits", {}))["max_waypoints"]
@@ -180,7 +181,7 @@ class TrajectoryTeach(TeachingCard):
 
         return await asyncio.wait_for(run_path(), PLAY_TIMEOUT)
 
-    async def stream(self, session, pipe, trace, rate, report):
+    async def stream(self, session, pipe, tracking, trace, rate, report):
         async def monitor():
             while True:
                 await session.refresh()
@@ -194,18 +195,20 @@ class TrajectoryTeach(TeachingCard):
         session.idle()
         if self.cancelled.is_set():
             return {"state": "cancelled"}
-        if distance(session.angles(), trace.angles[0]) > trace.tolerance():
+        _, initial = tracking.position(time.monotonic())
+        if distance(initial, trace.angles[0]) > trace.tolerance():
             raise RuntimeError("切换模式前实测位置偏离起点")
-        initial = session.angles()
         tolerance = trace.tolerance()
         moved = False
         servo_observed = False
         watch = asyncio.create_task(monitor())
         try:
+            tracking.begin()
             await pipe.command("start")
             origin = previous = next_tick = time.monotonic()
             next_report = origin
             duration = trace.duration / rate
+            final_issued = None
             while not self.cancelled.is_set():
                 now = time.monotonic()
                 if watch.done():
@@ -213,19 +216,18 @@ class TrajectoryTeach(TeachingCard):
                 if now - previous > 0.15 or any(now - session.received[t] > 1 for t in TOPICS):
                     raise TimeoutError("ServoJ 指令或 iNex 反馈更新中断")
                 elapsed = now - origin
-                measured = session.angles()
-                sample_at = session.received[JOINT] - origin
+                sample_at, measured = tracking.position(now)
                 moved |= distance(measured, initial) >= tolerance
                 servo_observed |= session.state[PLAN][session.group].get("plan_mode") == 4
-                # Allow up to 200 ms of transport/servo lag in the measured position.
-                if all(distance(measured, trace.at((sample_at - delay) * rate)) > 5
-                       for delay in (0, 0.05, 0.10, 0.15, 0.20)):
-                    raise RuntimeError("实测位置偏离回放轨迹超过 5°")
-                await pipe.command(trace.at(elapsed * rate), timeout=0.2)
+                target = trace.at(elapsed * rate)
+                published_ns = await pipe.command(target, timeout=0.2)
+                issued = tracking.sent(published_ns, target)
+                if elapsed >= duration and final_issued is None:
+                    final_issued = issued
                 if now >= next_report:
                     report("playing", elapsed_s=round(elapsed, 2), duration_s=duration)
                     next_report = now + 0.25
-                if sample_at >= duration:
+                if final_issued is not None and sample_at >= final_issued:
                     error = distance(measured, trace.angles[-1])
                     if moved and servo_observed and error <= tolerance:
                         return {"state": "completed", "max_error_deg": error, "duration_s": duration}
@@ -236,6 +238,7 @@ class TrajectoryTeach(TeachingCard):
                 await asyncio.sleep(max(0, next_tick - time.monotonic()))
             return {"state": "cancelled"}
         finally:
+            session.tracking = None
             watch.cancel()
             try:
                 with suppress(asyncio.CancelledError):
