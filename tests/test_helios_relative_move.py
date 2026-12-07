@@ -137,6 +137,25 @@ def test_chassis_exception_stops_the_move():
     assert (status, result["stop_reason"]) == ("error", "chassis_exception level=1")
 
 
+def test_chassis_exception_is_read_as_one_sample():
+    # A reader running between two attribute updates must never see the new level with the old
+    # (allowed) codes: a real fault would then pass the waking-base tolerance for one command.
+    seen = []
+
+    class Probe(worker.Exceptions):
+        def __setattr__(self, name, value):
+            super().__setattr__(name, value)
+            if hasattr(self, "seen"):
+                seen.append(self.blocked(waking=True))
+
+    exceptions = Probe()
+    exceptions.on_state(SimpleNamespace(robot_exception=0, exceptions=[]))
+    seen.clear()
+    exceptions.on_state(SimpleNamespace(robot_exception=1, exceptions=[
+        SimpleNamespace(exception_moudle=9, exception_code=9)]))
+    assert seen and all(seen), seen
+
+
 def test_stop_cancels():
     stop = threading.Event()
     stop.set()

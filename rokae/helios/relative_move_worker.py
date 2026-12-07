@@ -260,17 +260,19 @@ class Exceptions:
     """Chassis exception level; unknown or non-zero blocks motion, except a waking base."""
 
     def __init__(self):
-        self.level, self.codes = None, frozenset()
+        # One immutable (level, codes) snapshot, replaced in a single assignment, so the
+        # controller never evaluates a new level with the previous sample's codes.
+        self.state = (None, frozenset())
         self.seen = threading.Event()
 
     def on_state(self, info):
         level = int(getattr(info.robot_exception, "value", info.robot_exception))
         codes = frozenset((e.exception_moudle, e.exception_code) for e in info.exceptions or [])
-        self.level, self.codes = level, codes  # vendor spelling: exception_moudle
+        self.state = (level, codes)  # vendor spelling: exception_moudle
         self.seen.set()
 
     def blocked(self, waking=False):
-        level, codes = self.level, self.codes
+        level, codes = self.state
         if level == 0 or (waking and level == 1 and codes <= WAKE_CODES):
             return None
         return f"chassis_exception level={level} codes={sorted(codes)}"
