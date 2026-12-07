@@ -6,6 +6,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -381,7 +382,42 @@ def test_worker_keeps_stdout_and_returns_its_result_on_the_pipe(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert reply["status"] == "completed" and reply["result"]["stop_reason"] == "target_reached"
     assert b"[vendor] connecting" in proc.stdout and b"Operation aborted" in proc.stdout
-    assert b"target_reached" not in proc.stdout
+    assert b'{"status"' not in proc.stdout  # the result goes to the pipe; stdout only gets log lines
+    assert b"[loco_relative_move pid=" in proc.stdout
+
+
+def test_slow_setup_counts_against_the_move_budget(tmp_path):
+    # The card kills the worker timeout + 10 s after starting it. Time spent connecting and
+    # acquiring speed control must come out of the controller's budget, so the worker always
+    # reports its own result first.
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    for name, body in FAKE_SDK.items():
+        (lib / name).write_text(textwrap.dedent(body))
+    (lib / "nav.py").write_text(textwrap.dedent("""
+        import time
+        class Vector3: pass
+        class Twist: pass
+        def has_nav_dev(): return True
+        def set_third_speed_ctrl():
+            time.sleep(1.5)
+            return True
+        def close_third_speed_ctrl(): return True
+        def send_third_expected_speed(t): return True
+    """))
+    read_fd, write_fd = os.pipe()
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(lib), str(DRIVER.parents[1])))}
+    started = time.monotonic()
+    proc = subprocess.run(
+        [sys.executable, "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
+         "0.5", "0", "0", "0.3", "30", "2.5", str(write_fd)],
+        env=env, pass_fds=(write_fd,), capture_output=True, timeout=30)
+    elapsed = time.monotonic() - started
+    os.close(write_fd)
+    with os.fdopen(read_fd) as results:
+        reply = json.loads(results.read())
+    assert reply["status"] == "error" and reply["result"]["stop_reason"] == "timeout"
+    assert elapsed < 2.5 + 1.0, elapsed  # the base never moves in the fake SDK
 
 
 def test_unknown_actions_take_the_unsupported_path():

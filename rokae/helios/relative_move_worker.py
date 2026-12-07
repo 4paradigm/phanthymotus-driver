@@ -43,6 +43,11 @@ WAKE_CODES = frozenset({(2, 1), (2, 2), (2, 7), (116, 1)})
 WAKE_S = 2.0
 
 
+def log(message):
+    """One line per phase to the container log (stdout, line-atomic via common.logsafe)."""
+    print(f"[loco_relative_move pid={os.getpid()}] {message}", flush=True)
+
+
 class Stopped(Exception):
     pass
 
@@ -173,12 +178,14 @@ class Controller:
         phase. An overshoot is then settled and corrected by the next attempt in run(), so delayed
         responses give a bounded number of corrections instead of a left-right limit cycle.
         """
-        speed, best, progress_at = 0.0, math.inf, self.clock()
+        speed, best, progress_at, began = 0.0, math.inf, self.clock(), self.clock()
         first, commanded_at, measured = None, None, False
         while True:
             self._read()
             left = remaining()
             if left <= tolerance / 2:
+                if first is not None:
+                    self._log_phase(command, first, left, began)
                 return
             first = left if first is None else first
             if not measured and commanded_at is not None and first - left > tolerance / 2:
@@ -197,6 +204,11 @@ class Controller:
             if self.delay_s:  # creep slowly enough that the delay cannot carry it past tolerance
                 floor = max(floor / 4, min(floor, tolerance / (2 * self.delay_s)))
             self._command(*command(max(floor, speed)))
+
+    def _log_phase(self, command, first, left, began):
+        log(f"phase attempt={self.corrections} from={first:.4f} left={left:.4f} "
+            f"took={self.clock() - began:.1f}s delay={self.delay_s} response={self.response_s:.2f}s "
+            f"source={self.source}")
 
     def _translate(self, heading):
         tx, ty = self.target[0], self.target[1]
@@ -263,11 +275,16 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
         logsafe.install()
     except Exception as exc:
         sys.stderr.write(f"logsafe unavailable: {exc}\n")
+    # The card waits timeout_s + 10 s for this process. The time budget starts here, not when the
+    # controller starts, so connecting and acquiring speed control (up to ~17 s with the SDK's
+    # 3 s call timeouts) cannot push the controller past it and get the worker killed unreported.
+    deadline = time.monotonic() + float(timeout_s)
     out = os.fdopen(int(result_fd), "w")
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
 
     def finish(status, result):
+        log(f"finish {status} {json.dumps(result)}")
         out.write(json.dumps({"status": status, "result": result}) + "\n")
         out.flush()
         return 0
@@ -322,7 +339,9 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
         controller = Controller(feedback, lambda *v: nav.send_third_expected_speed(twist(*v)),
                                 exceptions.blocked, stop, float(max_linear),
                                 math.radians(float(max_angular_deg)))
-        status, result = controller.run(float(x), float(y), float(yaw_deg), float(timeout_s))
+        log(f"start x={x} y={y} yaw={yaw_deg} budget={deadline - time.monotonic():.1f}s")
+        status, result = controller.run(float(x), float(y), float(yaw_deg),
+                                        max(0.0, deadline - time.monotonic()))
     finally:
         try:
             for _ in range(5):
