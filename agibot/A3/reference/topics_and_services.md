@@ -28,13 +28,72 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 
 ## Wired into this driver
 
+In existing A3 canvases and skills, change the `loco` action from `walk`
+to `move`. The canvas uses body-frame velocities `vx` (positive forward,
+−0.5 to +1 m/s) and `vy` (positive left, −0.3 to +0.3 m/s). Each move applies
+the current firmware limits. `vyaw` is a signed turn in degrees relative to
+heading at admission, positive to the left. With both `vx` and `vy` zero or
+omitted, the allowed angle is −180° to +180°. If either velocity is nonzero,
+the allowed angle is −45° to +45°, regardless of duration. Both ranges include
+their endpoints. On a canvas saved using the rate-based PR image
+`release.261204.2d6c57c`, multiply the old rate by duration to get the
+requested angle. For example, 10°/s for 3 s becomes `vyaw=30`. The old `walk`
+keys `forward`, `lateral`, `angular` and the interim `axis_x`/`axis_y`/`yaw_z`/`axis_z`
+return `INVALID_ARG`.
+
+With translation, `duration` is required. The requested mean rate
+`vyaw/duration` must be within ±45°/s and the directional firmware limit.
+During the move, odometry corrects the yaw rate against the scheduled heading.
+At the end of `duration` the driver brakes translation. Heading correction
+and settling may continue for up to 6 s, then a missed target reports an error.
+Straight moves and pure strafes complete after their timed command brakes to zero.
+
+For a yaw-only move, `duration` is optional. The driver commands zero forward
+and lateral velocity throughout and allows up to 60 s for the turn. Its rate
+ceiling for yaw-only moves and final heading corrections is the lower of
+0.30 rad/s (17.2°/s) and 30% of the full directional firmware limit.
+The completion check uses heading only and permits physical X/Y drift.
+
+Every nonzero turn requires fresh leg odometry. After the commanded velocities
+reach zero, measured heading must remain within 1° of the target (10% of the
+request for angles below 10°) for 0.30 s. Both the reported and sample-derived
+yaw rates must stay within ±3°/s. Lost or discontinuous feedback, stalled
+turns and timeouts brake the move and report an error. The completion result
+includes `angle_deg`, `measured_angle_deg` and signed `error_deg` (target minus
+measured). In `info`, `target.vyaw` is the requested angle in degrees and
+`velocity.vyaw` is the instantaneous commanded rate in °/s. Wait for each
+completion before issuing the next yaw-only move. Four successive `vyaw=45`
+moves request a total of 180°.
+
+For each move the driver reads the firmware's positive and negative speed limits.
+It divides each ramped X, Y and yaw rate by the magnitude of the full firmware
+limit for that axis and direction. This gives the signed fraction required by the
+[A3 Ultra locomotion channel, §7.1.4](https://open.agibot.com/docs/aimdk/a3-ultra/v3_2/dev_guide/07-01-motion_control).
+With firmware X limits of −0.5 and +1.2 m/s, `vx=1` yields a forward fraction
+of about +0.833 at the target speed, and `vx=-0.5` yields −1. With a leftward
+limit of +0.30 m/s, `vy=0.20` yields `target_lateral_ratio` +0.667.
+With a positive yaw limit of 1.57 rad/s, a moving turn of +30° over 3 s
+targets +10°/s. At that rate the yaw field is `(10 × π/180) / 1.57 ≈ +0.1112`.
+Right turns use the magnitude of the negative firmware limit.
+
+A move requires a matched ROS velocity subscriber. Losing the last
+match during a stream triggers a zero-frame attempt and a publish error.
+A subscriber count alone cannot confirm movement. Use `stop_move` to end a
+move early. It returns `stopping` with the active action ID during cancellation
+and `idle` when there is no active action. Framework lifecycle `stop` starts
+the same braking path and immediately acknowledges `{"state":"idle"}`.
+The original move reports `cancelled` via ACP after a successful zero frame.
+The `mc_mode` card exposes `stand`, `lie_down` and
+`get_state`. A firmware reading of `DAMPING` can still appear in state feedback.
+
 ### HTTP JSON RPC (all POST)
 
 | Service@unit:port | Method | Driver tool | Notes |
 |---|---|---|---|
-| MotionControlActionService@MDU:56322 | SetAction | `mc_mode` | `command.action` = `MotionControlAction_{DAMPING,GET_UP,LIE_DOWN,PASSIVE}`; fixed FSM enforced first (non-standing states only accept get_up, MOTION accepts damping/lie_down/passive), illegal transitions rejected with a suggestion, then cross-checked against runtime GetAvailableActions |
-| MotionControlActionService@MDU:56322 | GetAction | `mc_mode` (`get_state`) | |
-| MotionControlActionService@MDU:56322 | GetAvailableActions | `mc_mode` (`available`) | |
+| SkillPilotService@MDU:52893 | PosturalTransition | `mc_mode` (`stand` / `lie_down`) | `type=PosturalTransitionType_GetUp/LieDown`, request header in `req_header`; same entry as the remote/App, keeping SkillPilot posture state synchronized; ACP completes after GetAction confirms MOTION / PASSIVE (stand also waits for settling) |
+| MotionControlActionService@MDU:56322 | GetAction | `mc_mode` (`get_state`) / motion gates | reads `info.current_action`, `info.status`, `info.stage.description`; motion commands require MOTION and reject PREPARE |
+| MotionControlActionService@MDU:56322 | GetNextActions | `mc_mode` | `get_state.next_actions` lists firmware action names; `can` reports availability of the card actions `stand` and `lie_down` |
+| MotionControlMotionService@MDU:56322 | GetVelocityLimitValue | `loco.move` | firmware limits intersect the card limits; firmware angular rad/s converted to card deg/s |
 | MotionControlMotionService@MDU:56322 | Enable/Disable/CheckArmCompliance | `arm_control` (`compliance_enable`/`compliance_disable`/`compliance_check`) | all take `{}` |
 | MotionCommandService@MDU:56444 | SendMotionCommand | `motion_play` | `motion_id` is the motion file's **absolute path**; `cmd_end` auto-returns to initial pose |
 | TTSService@HDU:59301 | PlayTTS | `tts` | `text` ≤1024 bytes, `priority_level` `INTERACTION_L6` |
@@ -62,7 +121,8 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 
 | Topic | Message | Driver tool | Notes |
 |---|---|---|---|
-| `/motion/control/locomotion_velocity` | RosMsgWrapper (pb `LocomotionVelocity`) | `loco` | forward/lateral normalized −1..1, angular deg/s (±57.3 = 1 rad/s); MOTION mode only; duration-bounded with ACP |
+| `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. All three velocity fields carry signed fractions of the firmware limit for that direction. |
+| `/legged_odometry_node/legged_odometry` | nav_msgs/Odometry | `loco.move` with nonzero `vyaw` | Tracks signed yaw across ±180° during both translating and yaw-only moves. |
 | `/motion/control/move_waist` | RosMsgWrapper (pb `MoveWaist`) | `waist_control` | waist_pitch/waist_yaw rad, waist_height m |
 | `/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction` | RosMsgWrapper (pb `HFAEmoction`) | `face_play` | e_path/e_id/repeat/priority(440)/is_stop |
 | `/motion/control/arm_joint_command` | sensor_msgs/JointState | `arm_control` (`send`) | 100 Hz ≤30 ms gap, velocity/effort = 0, ≤4 rad/s |
@@ -87,8 +147,7 @@ copied from HDU `/agibot/software/v0/entry/cfg/`):
 
 ## Documented but not wired
 
-- Body posture / head-pose "attention" HTTP APIs beyond the four SetAction modes
-  (GetAvailableActions returns the authoritative live list at runtime).
+- Body posture / head-pose "attention" HTTP APIs beyond `stand` and `lie_down`.
 - H265 CompressedVideo foxglove streams for every camera — the raw
   `sensor_msgs/Image` mirrors are preferred, re-encoded to JPEG (RGB) and
   zlib uint16 (depth) on the fly (H265 decode support is inconsistent on the
