@@ -164,6 +164,7 @@ class FakeMixer:
     def __init__(self, on=False):
         self.on = on
         self.history = []
+        self.volume = 79
 
     def get(self):
         return self.on
@@ -171,6 +172,13 @@ class FakeMixer:
     def set(self, on):
         self.on = on
         self.history.append(on)
+
+    def get_volume(self):
+        return {"volume": self.volume, "volume_db": None}
+
+    def set_volume(self, percent):
+        self.volume = percent
+        return self.get_volume()
 
 
 def speaker(mixer):
@@ -198,8 +206,8 @@ def test_speaker_plays_input_topic_and_restores_muted_line_out():
     callback = ros.subscriptions["/perception/tts/audio"]
     callback(AUDIO_FORMAT, b"\x01\x00" * FRAME_SAMPLES)
     callback("audio/mp3", b"xx")  # rejected, not played
-    preroll = bytes(16000 * 300 // 1000 * 2 * 2)  # 300 ms of stereo silence before the first audio
-    assert wait_for(lambda: processes[0].stdin.getvalue() == preroll + b"\x01\x00" * FRAME_SAMPLES * 2)  # L/R
+    stereo = b"\x01\x00" * FRAME_SAMPLES * 2  # L/R; keep-alive silence may precede it
+    assert wait_for(lambda: processes[0].stdin.getvalue().endswith(stereo))
     assert "unsupported" in spk.dispatch("info", {})["last_error"]
     assert spk.dispatch("stop", {})["state"] == "idle"
     assert mixer.on is False and mixer.history == [True, False]
@@ -279,7 +287,7 @@ def test_speaker_rejects_bad_channel_config():
 def test_speaker_uses_small_alsa_buffer_and_bounded_queue():
     spk, ros, processes = speaker(FakeMixer())
     spk.dispatch("start", {"input_topic": "/a"})
-    assert "--buffer-time=120000" in spk._command() and "--period-time=30000" in spk._command()
+    assert "--buffer-time=96000" in spk._command() and "--period-time=24000" in spk._command()
     assert spk._queue.maxsize == 13  # 400 ms / 32 ms, rounded up
     spk.dispatch("stop", {})
     with pytest.raises(ValueError):
@@ -294,7 +302,8 @@ def test_speaker_prerolls_silence_only_after_a_pause():
     def popen(cmd, **kwargs):
         processes.append(FakePlayback())
         return processes[-1]
-    spk = HeliosSpeaker({}, ros=FakeRos(), popen=popen, mixer=FakeMixer(), clock=lambda: now[0])
+    spk = HeliosSpeaker({"speaker_keep_alive": False}, ros=FakeRos(), popen=popen, mixer=FakeMixer(),
+                        clock=lambda: now[0])
     ros = spk._ros
     spk.dispatch("start", {"input_topic": "/a"})
     frame = b"\x01\x00" * FRAME_SAMPLES
@@ -373,3 +382,134 @@ def test_speaker_splits_large_chunks_so_the_queue_bounds_delay():
     assert all(len(f) == FRAME_SAMPLES * 2 for f in frames[:-1])  # 32 ms frames, newest kept
     assert len(frames[-1]) == (16000 * 2 * 2) % (FRAME_SAMPLES * 2)  # the 2 s chunk's partial tail
     spk.dispatch("stop", {})
+
+
+class RecordingStdin:
+    """aplay stdin that records each write; optionally blocks each write until released."""
+
+    def __init__(self, gated=False):
+        self.writes = []
+        self.gate = threading.Semaphore(0) if gated else None
+
+    def write(self, data):
+        if self.gate is not None:
+            self.gate.acquire()
+        self.writes.append(bytes(data))
+
+    def close(self):
+        pass
+
+
+def speaker_with(stdin, config=None, clock=time.monotonic):
+    processes = []
+
+    def popen(cmd, **kwargs):
+        processes.append(FakePlayback())
+        processes[-1].stdin = stdin
+        return processes[-1]
+    spk = HeliosSpeaker(config or {}, ros=FakeRos(), popen=popen, mixer=FakeMixer(), clock=clock)
+    return spk, spk._ros, processes
+
+
+def test_mic_uses_32_ms_alsa_periods_instead_of_default_batches():
+    cmd = HeliosMic({}, ros=FakeRos())._command()
+    assert "--period-time=32000" in cmd and "--buffer-time=256000" in cmd
+
+
+def test_speaker_keep_alive_feeds_silence_and_never_prepends_preroll():
+    stdin = RecordingStdin()
+    spk, ros, _ = speaker_with(stdin)
+    spk.dispatch("start", {"input_topic": "/a"})
+    assert wait_for(lambda: spk.dispatch("info", {})["silence_frames"] >= 2)
+    stereo = b"\x01\x00" * FRAME_SAMPLES * 2
+    ros.subscriptions["/a"](AUDIO_FORMAT, b"\x01\x00" * FRAME_SAMPLES)
+    assert wait_for(lambda: stereo in stdin.writes)
+    # Every write is one 32 ms frame: no 300 ms pre-roll block is put in front of live audio.
+    assert {len(w) for w in stdin.writes} == {len(stereo)}
+    spk.dispatch("stop", {})
+
+
+def test_speaker_trims_a_standing_backlog_but_lets_bursts_through():
+    now = [0.0]
+    stdin = RecordingStdin(gated=True)
+    spk, ros, _ = speaker_with(stdin, clock=lambda: now[0])
+    spk.dispatch("start", {"input_topic": "/a"})
+    frame = b"\x02\x00" * FRAME_SAMPLES
+    for _ in range(12):  # 384 ms waiting: above the 200 ms limit
+        ros.subscriptions["/a"](AUDIO_FORMAT, frame)
+    stdin.gate.release()  # first write: backlog noticed at t=0
+    assert wait_for(lambda: len(stdin.writes) == 1)
+    assert spk.dispatch("info", {})["trimmed"] == 0  # a burst is not trimmed at once
+    now[0] = 1.2
+    stdin.gate.release()
+    assert wait_for(lambda: len(stdin.writes) == 2)
+    info = spk.dispatch("info", {})
+    assert info["trimmed"] > 0 and info["queue_ms"] <= 100 and info["max_queue_ms"] >= 320
+    for _ in range(20):
+        stdin.gate.release()
+    spk.dispatch("stop", {})
+
+
+def test_speaker_volume_actions_and_start_volume():
+    mixer = FakeMixer()
+    spk = HeliosSpeaker({"speaker_volume": 60}, ros=FakeRos(), popen=lambda *a, **k: FakePlayback(), mixer=mixer)
+    actions = spk.get_tools()[0]["inputSchema"]["x-action-params"]
+    assert actions["set_volume"]["params"] == ["volume"] and actions["get_volume"]["params"] == []
+    assert spk.dispatch("get_volume", {})["volume"] == 79
+    spk.dispatch("start", {"input_topic": "/a"})
+    assert mixer.volume == 60  # configured start volume
+    assert spk.dispatch("set_volume", {"volume": 35})["volume"] == 35 and mixer.volume == 35
+    for bad in (101, -1, "50", True, float("nan"), None):
+        with pytest.raises(ValueError):
+            spk.dispatch("set_volume", {"volume": bad})
+    spk.dispatch("stop", {})
+    with pytest.raises(ValueError):
+        HeliosSpeaker({"speaker_volume": 150}, ros=FakeRos(), mixer=FakeMixer())
+
+
+def test_amixer_reads_and_sets_the_line_out_volume():
+    from types import SimpleNamespace
+    from rokae.helios.audio import Amixer
+    calls = []
+    out = "Simple mixer control 'CVB-RT OUT',0\n  Front Left: Playback 31 [79%] [0.00dB] [on]\n"
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout=out, stderr="")
+    mixer = Amixer("APE", "CVB-RT OUT", run=run)
+    assert mixer.get_volume() == {"volume": 79, "volume_db": 0.0}
+    mixer.set_volume(50)
+    assert ["amixer", "-q", "-c", "APE", "sset", "CVB-RT OUT", "50%"] in calls
+
+
+def test_ros_audio_spins_its_own_executor(monkeypatch):
+    import sys, types
+    from types import SimpleNamespace
+    from rokae.helios.audio import RosAudio
+    events = []
+
+    class Executor:
+        def __init__(self, context):
+            events.append(("executor", context))
+        def add_node(self, node):
+            events.append("add")
+        def spin(self):
+            events.append("spin")
+        def shutdown(self, timeout_sec=None):
+            events.append("shutdown")
+
+    class Node:
+        def __init__(self, name, context):
+            events.append(("node", name))
+        def destroy_node(self):
+            events.append("destroy")
+    monkeypatch.setitem(sys.modules, "rclpy", types.ModuleType("rclpy"))
+    monkeypatch.setitem(sys.modules, "rclpy.executors", SimpleNamespace(SingleThreadedExecutor=Executor))
+    monkeypatch.setitem(sys.modules, "rclpy.node", SimpleNamespace(Node=Node))
+    shared = SimpleNamespace(add_node=lambda n: events.append("shared"))
+    ros = RosAudio(SimpleNamespace(ctx_core="ctx", executor_core=shared), "helios_speaker")
+    ros._ensure_node()
+    assert wait_for(lambda: "spin" in events)
+    assert ("executor", "ctx") in events and "shared" not in events
+    ros.close()
+    assert "shutdown" in events and "destroy" in events

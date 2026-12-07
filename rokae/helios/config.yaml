@@ -22,6 +22,9 @@ speaker_device: plughw:CARD=APE,DEV=0
 speaker_card: APE
 speaker_line_out_control: CVB-RT OUT
 speaker_channels: 2  # speaker sits on one side of the line-out; mono input is duplicated to L/R
-speaker_buffer_ms: 120  # aplay hardware buffer (lower = less delay, more risk of underrun)
+speaker_buffer_ms: 96   # aplay hardware buffer (lower = less delay, more risk of underrun)
 speaker_queue_ms: 400   # max audio waiting to play; oldest dropped beyond this to bound delay
-speaker_preroll_ms: 300  # silence before audio that follows a pause, so the auto-switched amplifier is on in time
+speaker_max_latency_ms: 200  # a backlog above this for 1 s is trimmed to half (bursts pass, standing delay does not)
+speaker_keep_alive: true  # feed silence while started: PCM and auto-switched amplifier stay on, no pre-roll delay
+speaker_preroll_ms: 300  # only with keep-alive off: silence before audio after a pause, so the amplifier is on in time
+# speaker_volume: 79     # optional 0-100 line-out volume applied on start (79 = 0 dB); set_volume changes it live

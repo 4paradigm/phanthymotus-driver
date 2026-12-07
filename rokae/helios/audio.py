@@ -9,7 +9,15 @@ audio.py, unitree): ALSA `arecord` / `aplay`, 16 kHz mono S16_LE, 32 ms frames
 * Speaker: the Orin onboard codec (card `APE`, CVB-RT) line-out drives the
   amplifier, which `audio-amp.service` switches on while ALSA playback runs.
   The line-out switch (`CVB-RT OUT`) is muted in the factory state, so it is
-  switched on only while the card plays and restored afterwards.
+  switched on only while the card plays and restored afterwards. Its playback
+  volume (0-39, 31 = 0 dB) is the card's `set_volume` / `get_volume`.
+
+Latency: capture uses 32 ms ALSA periods, so each frame is published as soon as
+it is recorded. Playback keeps the PCM running with silence while the card is
+started (the amplifier stays on, so no pre-roll silence is inserted in front of
+live audio), keeps a small ALSA buffer, and trims a backlog that persists. Audio
+callbacks run on their own executor thread, not the one shared with the camera,
+IMU and joint publishers.
 
 Nothing opens a device at Driver start; capture/playback start with the card.
 """
@@ -17,7 +25,9 @@ Nothing opens a device at Driver start; capture/playback start with the card.
 from __future__ import annotations
 
 import array
+import math
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -32,7 +42,11 @@ FRAME_SAMPLES = 512           # 32 ms at 16 kHz
 SAMPLE_BYTES = 2              # S16_LE
 FRAME_MS = FRAME_SAMPLES * 1000 // SAMPLE_RATE  # 32 ms
 DEFAULT_SPEAKER_QUEUE_MS = 400   # > browser mic 256 ms bursts and TTS 160 ms prebuffer; oldest dropped beyond
-DEFAULT_SPEAKER_BUFFER_MS = 120  # aplay hardware buffer; ALSA default is several hundred ms
+DEFAULT_SPEAKER_BUFFER_MS = 96   # aplay hardware buffer; the keep-alive keeps it fed, ALSA default is ~500 ms
+DEFAULT_SPEAKER_MAX_LATENCY_MS = 200  # a backlog above this for BACKLOG_TRIM_S is trimmed to half of it
+BACKLOG_TRIM_S = 1.0
+MIC_PERIOD_US = FRAME_SAMPLES * 1_000_000 // SAMPLE_RATE  # 32 ms periods: no 125 ms default batches
+MIC_BUFFER_US = 8 * MIC_PERIOD_US
 # The Helios amplifier is switched by audio-amp.service, which polls every 0.1 s for a running
 # PCM and turns the amp off ~0.2 s after playback stops. The first word after a pause was
 # lost on the robot ("我是第四范式" played as "是第四范式"), so playback that starts after a
@@ -73,13 +87,20 @@ class RosAudio:
         self._ros2 = ros2
         self._node_name = node_name
         self._node = None
+        self._executor = None
         self._publishers = {}
 
     def _ensure_node(self):
         if self._node is None:
+            from rclpy.executors import SingleThreadedExecutor
             from rclpy.node import Node
             self._node = Node(self._node_name, context=self._ros2.ctx_core)
-            self._ros2.executor_core.add_node(self._node)
+            # Own executor thread: speaker callbacks must not wait behind the camera, IMU and
+            # joint callbacks on the driver's shared executor.
+            self._executor = SingleThreadedExecutor(context=self._ros2.ctx_core)
+            self._executor.add_node(self._node)
+            threading.Thread(target=self._executor.spin, daemon=True,
+                             name=f"{self._node_name}-executor").start()
         return self._node
 
     @staticmethod
@@ -115,10 +136,11 @@ class RosAudio:
     def close(self):
         if self._node is not None:
             try:
-                self._ros2.executor_core.remove_node(self._node)
+                self._executor.shutdown(timeout_sec=1.0)
             finally:
                 self._node.destroy_node()
                 self._node = None
+                self._executor = None
                 self._publishers = {}
 
 
@@ -137,6 +159,7 @@ class HeliosMic:
         self._process = None
         self._thread = None
         self._frames = 0
+        self._max_gap_ms = None
         self._last_error = None
 
     def get_tools(self):
@@ -158,7 +181,8 @@ class HeliosMic:
 
     def _command(self):
         return ["arecord", "-q", "-D", self._device, "-t", "raw", "-f", "S16_LE",
-                "-r", str(SAMPLE_RATE), "-c", str(self._channels)]
+                "-r", str(SAMPLE_RATE), "-c", str(self._channels),
+                f"--period-time={MIC_PERIOD_US}", f"--buffer-time={MIC_BUFFER_US}"]
 
     def _start_capture(self):
         with self._lock:
@@ -170,6 +194,7 @@ class HeliosMic:
             self._process = self._popen(self._command(), stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, bufsize=0)
             self._frames = 0
+            self._max_gap_ms = None
             self._last_error = None
             self._thread = threading.Thread(target=self._loop, args=(self._process, publish),
                                             daemon=True, name="helios-mic")
@@ -179,6 +204,7 @@ class HeliosMic:
     def _loop(self, process, publish):
         size = FRAME_SAMPLES * self._channels * SAMPLE_BYTES
         buffer = b""
+        last = None
         while True:
             chunk = process.stdout.read(size - len(buffer))
             if not chunk:
@@ -186,6 +212,12 @@ class HeliosMic:
             buffer += chunk
             if len(buffer) < size:
                 continue
+            now = time.monotonic()
+            if last is not None:  # worst publish interval: 32 ms when frames arrive as recorded
+                gap = round((now - last) * 1000, 1)
+                if self._max_gap_ms is None or gap > self._max_gap_ms:
+                    self._max_gap_ms = gap
+            last = now
             try:
                 publish(pick_channel(buffer, self._channels, self._channel))
                 self._frames += 1
@@ -213,6 +245,7 @@ class HeliosMic:
     def _status(self):
         running = self._process is not None and self._process.poll() is None
         return {"state": "running" if running else "idle", "frames": self._frames,
+                "period_ms": FRAME_MS, "max_gap_ms": self._max_gap_ms,
                 "device": self._device, "channel": self._channel, "last_error": self._last_error,
                 "topic_out": [{"topic": self._topic, "format": AUDIO_FORMAT}]}
 
@@ -246,6 +279,32 @@ class Amixer:
         if result.returncode != 0:
             raise RuntimeError(result.stderr.strip() or f"cannot set {self.control}")
 
+    def get_volume(self):
+        """Playback volume as {volume: 0-100 %, volume_db}; amixer reports e.g. "Playback 31 [79%] [0.00dB]"."""
+        result = self._run(["amixer", "-c", self.card, "sget", self.control],
+                           capture_output=True, text=True, timeout=5)
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip() or f"cannot read {self.control}")
+        match = re.search(r"Playback \d+ \[(\d+)%\](?: \[(-?[\d.]+)dB\])?", result.stdout)
+        if match is None:
+            raise RuntimeError(f"{self.control} reports no playback volume")
+        db = float(match.group(2)) if match.group(2) is not None else None
+        return {"volume": int(match.group(1)), "volume_db": db}
+
+    def set_volume(self, percent):
+        result = self._run(["amixer", "-q", "-c", self.card, "sset", self.control, f"{percent}%"],
+                           capture_output=True, text=True, timeout=5)
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip() or f"cannot set {self.control} volume")
+        return self.get_volume()
+
+
+def _volume_percent(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
+            or not 0 <= value <= 100:
+        raise ValueError(f"volume must be a number from 0 to 100, got {value!r}")
+    return int(round(value))
+
 
 class HeliosSpeaker:
     PREFIX = "speaker"
@@ -264,6 +323,15 @@ class HeliosSpeaker:
         self._preroll_ms = int(config.get("speaker_preroll_ms", DEFAULT_SPEAKER_PREROLL_MS))
         if not 0 <= self._preroll_ms <= 1000:
             raise ValueError("speaker_preroll_ms must be 0-1000")
+        # Keep-alive: feed silence while the card is started, so the PCM keeps running and the
+        # amplifier stays on. Then no pre-roll has to be inserted in front of live audio, where it
+        # would stay as a permanent delay (input and output run at the same rate).
+        self._keep_alive = config.get("speaker_keep_alive", True) is not False
+        self._max_latency_ms = int(config.get("speaker_max_latency_ms", DEFAULT_SPEAKER_MAX_LATENCY_MS))
+        if not 2 * FRAME_MS <= self._max_latency_ms <= queue_ms:
+            raise ValueError(f"speaker_max_latency_ms must be {2 * FRAME_MS}-{queue_ms}")
+        volume = config.get("speaker_volume")
+        self._volume = None if volume is None else _volume_percent(volume)
         self._clock = clock
         self._last_write = None
         card = config.get("speaker_card", "APE")
@@ -280,6 +348,9 @@ class HeliosSpeaker:
         self._topic = None
         self._frames = 0
         self._dropped = 0
+        self._filled = 0
+        self._trimmed = 0
+        self._max_queue_ms = 0
         self._last_error = None
 
     def get_tools(self):
@@ -288,7 +359,11 @@ class HeliosSpeaker:
                      "可接 Perception TTS / 音乐。播放期间打开出厂静音的线路输出，停止后恢复。",
                      action_schema({"start": (["input_topic"], "Subscribe the connected audio/pcm-16k input and play it"),
                                     "stop": ([], "Stop playback"),
-                                    "info": ([], "Playback state")}, {}),
+                                    "info": ([], "Playback state, queue delay and counters"),
+                                    "get_volume": ([], "Read the speaker volume (0-100)"),
+                                    "set_volume": (["volume"], "Set the speaker volume (0-100)")},
+                                   {"volume": {"type": "integer", "minimum": 0, "maximum": 100,
+                                               "description": "Speaker volume 0-100 (line-out CVB-RT OUT; 79 = 0 dB)"}}),
                      topic_in=[{"format": AUDIO_FORMAT, "message_type": AUDIO_MESSAGE_TYPE}])
         # Speaker actions hold only the "mouth" channel, not every physical resource
         # (same as unitree/g1 and deep_robotics/s10_pro).
@@ -326,6 +401,8 @@ class HeliosSpeaker:
                 if not was_on:
                     self._mixer.set(True)
                 self._restore_line_out = was_on
+                if self._volume is not None:
+                    self._mixer.set_volume(self._volume)
             try:
                 self._process = self._popen(self._command(), stdin=subprocess.PIPE,
                                             stderr=subprocess.PIPE, bufsize=0)
@@ -340,6 +417,7 @@ class HeliosSpeaker:
                 self._cleanup_locked()
                 raise
             self._topic, self._frames, self._dropped, self._last_error = topic, 0, 0, None
+            self._filled = self._trimmed = self._max_queue_ms = 0
             return self._status()
 
     def _on_chunk(self, fmt, data):
@@ -372,14 +450,50 @@ class HeliosSpeaker:
                 self._dropped += 1
 
     def _write_loop(self, process, q):
+        silence = bytes(FRAME_SAMPLES * SAMPLE_BYTES)
+        over_since = None
         while True:
-            data = q.get()
+            try:
+                data = q.get(timeout=FRAME_MS / 1000) if self._keep_alive else q.get()
+            except queue.Empty:
+                data, filler = silence, True  # nothing to play: keep the PCM (and amplifier) running
+            else:
+                filler = False
             if data is None:
                 break
+            depth_ms = q.qsize() * FRAME_MS
+            self._max_queue_ms = max(self._max_queue_ms, depth_ms)
+            # A backlog that persists (bursty input, clock drift) is a fixed delay from then on:
+            # trim it to half the limit once it has lasted BACKLOG_TRIM_S. Short bursts pass.
+            if depth_ms > self._max_latency_ms:
+                now = self._clock()
+                if over_since is None:
+                    over_since = now
+                elif now - over_since >= BACKLOG_TRIM_S:
+                    for _ in range(q.qsize() - self._max_latency_ms // 2 // FRAME_MS):
+                        try:
+                            if q.get_nowait() is None:
+                                q.put_nowait(None)
+                                break
+                        except queue.Empty:
+                            break
+                        self._trimmed += 1
+                    over_since = None
+            else:
+                over_since = None
             if self._out_channels == 2:
                 data = mono_to_stereo(data)
             now = self._clock()
-            if self._preroll_ms and (self._last_write is None or now - self._last_write > SPEAKER_IDLE_GAP_S):
+            if filler:
+                try:
+                    process.stdin.write(data)
+                    self._filled += 1
+                except (BrokenPipeError, ValueError, OSError) as exc:
+                    self._last_error = f"aplay stopped: {exc}"
+                    break
+                continue
+            if (self._preroll_ms and not self._keep_alive
+                    and (self._last_write is None or now - self._last_write > SPEAKER_IDLE_GAP_S)):
                 samples = SAMPLE_RATE * self._preroll_ms // 1000
                 data = bytes(samples * self._out_channels * SAMPLE_BYTES) + data
             try:
@@ -434,8 +548,12 @@ class HeliosSpeaker:
 
     def _status(self):
         playing = self._process is not None and self._process.poll() is None
+        q = self._queue
         status = {"state": "playing" if playing else "idle", "frames": self._frames,
-                  "dropped": self._dropped, "device": self._device, "last_error": self._last_error}
+                  "dropped": self._dropped, "trimmed": self._trimmed, "silence_frames": self._filled,
+                  "queue_ms": q.qsize() * FRAME_MS if q is not None else 0,
+                  "max_queue_ms": self._max_queue_ms, "alsa_buffer_ms": self._buffer_ms,
+                  "keep_alive": self._keep_alive, "device": self._device, "last_error": self._last_error}
         if self._topic:
             status["topic_in"] = [{"topic": self._topic, "format": AUDIO_FORMAT}]
         return status
@@ -448,4 +566,12 @@ class HeliosSpeaker:
             return {**self._status(), "state": "idle"}
         if action == "info":
             return self._status()
+        if action in ("get_volume", "set_volume"):
+            if self._mixer is None or not hasattr(self._mixer, "set_volume"):
+                raise ValueError("no speaker volume control is configured (speaker_line_out_control)")
+            if action == "get_volume":
+                return {**self._mixer.get_volume(), "state": self._status()["state"]}
+            volume = _volume_percent(args.get("volume"))
+            self._volume = volume  # also applied when playback next starts
+            return {**self._mixer.set_volume(volume), "state": self._status()["state"]}
         raise ValueError(f"unknown speaker action: {action}")
