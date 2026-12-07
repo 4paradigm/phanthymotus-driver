@@ -1,4 +1,4 @@
-"""Deployment fragments must satisfy the iceoryx runtime contract."""
+"""Deployment fragments must satisfy the iceoryx/model runtime contract."""
 import unittest
 from pathlib import Path
 
@@ -10,6 +10,7 @@ class DeployContract(unittest.TestCase):
         for needle in ('network_mode: host', 'ipc: host', 'pid: host',
                        'user: "1000:1000"', '/tmp:/tmp',
                        '/opt/phanthy-motus/dds-local.xml',
+                       '/opt/phanthy-motus/models/q1:/opt/phanthy-motus/models/q1:ro',
                        ):
             self.assertIn(needle, text)
 
