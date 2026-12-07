@@ -27,6 +27,7 @@ class TeleopPreviewCard:
         self.epoch = secrets.token_hex(16)
         self.sequence = self.feedback_sequence = 0
         self.last_result = None
+        self.first_rejection = None
         self.preparing = False
 
     def get_tool(self):
@@ -115,6 +116,7 @@ class TeleopPreviewCard:
                     self.instance_id = args.get("instance_id") or "teleop_control"
                     self.running, self.error = True, None
                     self.last_result = None
+                    self.first_rejection = None
                     if self.background:
                         self.thread = threading.Thread(target=self._run, name="a3-pico-preview", daemon=True)
                         self.thread.start()
@@ -140,7 +142,10 @@ class TeleopPreviewCard:
                 if not isinstance(raw, str) or len(raw.encode()) > MAX_WIRE_BYTES:
                     raise ValueError("invalid_input_size")
                 value = json.loads(raw, object_pairs_hook=self._unique)
+                previous_epoch = self.pipeline.session.mapping_epoch
                 self.pipeline.receive(value)
+                if self.pipeline.session.mapping_epoch != previous_epoch:
+                    self.first_rejection = None
                 # Every edge is processed before simulated output can resume.
                 if not self.pipeline.session.engaged:
                     self.executor.pause("operator_not_engaged")
@@ -180,6 +185,9 @@ class TeleopPreviewCard:
             result = self.pipeline.poll()
             if result:
                 self.last_result = {k: v for k, v in result.items() if k != "token"}
+                if (not result["accepted"] and self.first_rejection is None
+                        and result.get("reason") != "obsolete_or_expired_result"):
+                    self.first_rejection = self.last_result
             if self.preparing:
                 self.executor.pause("worker_preparing")
                 return
@@ -277,4 +285,6 @@ class TeleopPreviewCard:
                     "error": self.error, "mode": "preview", "output_active": False,
                     "physical_confirmed": False, "authority_released": None,
                     "preview_only": True, "last_result": self.last_result,
+                    "first_rejection": self.first_rejection,
+                    "session": self.pipeline.session.info() if self.pipeline else None,
                     "topic_out": self.get_tool()["topic_out"]}

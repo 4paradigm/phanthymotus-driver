@@ -111,6 +111,24 @@ class CardTests(unittest.TestCase):
         self.assertIsNone(self.card.pipeline)
         self.assertEqual(self.bridges, [])
 
+    def test_first_rejection_survives_later_obsolete_result(self):
+        self.engage()
+        deadline = time.monotonic()+2
+        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
+            time.sleep(.001)
+        self.card.pipeline.poll()
+        failed = {"offline": True, "output_active": False, "accepted": False,
+                  "joints": None, "reason": "target_unreachable_or_not_converged"}
+        with patch.object(self.card.pipeline, "poll", return_value=failed):
+            self.card.step()
+        self.frame()
+        with patch.object(self.card.pipeline, "poll", return_value={
+                **failed, "reason": "obsolete_or_expired_result"}):
+            self.card.step()
+        self.assertEqual(self.card.info()["first_rejection"]["reason"], failed["reason"])
+        self.assertEqual(self.card.info()["last_result"]["reason"], "obsolete_or_expired_result")
+        self.assertFalse(self.card.info()["session"]["offline_engaged"])
+
     def test_all_actions_declare_exact_parameter_sets(self):
         schema = self.card.get_tool()["inputSchema"]
         self.assertEqual(set(schema["properties"]["action"]["enum"]), set(schema["x-action-params"]))

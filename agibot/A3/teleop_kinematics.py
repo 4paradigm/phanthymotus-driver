@@ -13,7 +13,8 @@ from pathlib import Path
 import threading
 import xml.etree.ElementTree as ET
 
-from common.control.kinematics import ArmChain
+from .teleop_local_ik import LocalArmChain
+from common.control.rotation import angle_between, slerp_limit
 
 
 MODEL = Path(__file__).resolve().parent / "resource" / "a3_ultra.urdf"
@@ -79,7 +80,20 @@ class A3Kinematics:
         self.waist_limits = {
             name: (float(joints[name].find("limit").attrib["lower"]),
                    float(joints[name].find("limit").attrib["upper"])) for name in WAIST_NAMES}
-        self.chains = tuple(ArmChain(str(MODEL), tip_link=f"{side}_hand_palm_Link",
+        parents = {j.find("child").get("link"): j for j in joints.values()}
+        self.reach = []
+        for side in ("left", "right"):
+            link, length = f"{side}_hand_palm_Link", 0.
+            while True:
+                joint = parents[link]
+                if joint.get("name") == f"{side}_shoulder_pitch_joint":
+                    break
+                origin = joint.find("origin")
+                xyz = [float(v) for v in origin.get("xyz", "0 0 0").split()] if origin is not None else [0.]*3
+                length += math.sqrt(sum(v*v for v in xyz))
+                link = joint.find("parent").get("link")
+            self.reach.append(length)
+        self.chains = tuple(LocalArmChain(str(MODEL), tip_link=f"{side}_hand_palm_Link",
                                    joint_names=JOINT_NAMES[index*7:(index+1)*7])
                             for index, side in enumerate(("left", "right")))
 
@@ -88,7 +102,7 @@ class A3Kinematics:
                 "tip_frames": ["left_hand_palm_Link", "right_hand_palm_Link"],
                 "joint_names": list(JOINT_NAMES), "units": {"position": "m", "angle": "rad"},
                 "quaternion_order": "xyzw", "offline_only": True, "tcp_verified": False,
-                "collision_checked": False, "solver": "pinocchio_clik"}
+                "collision_checked": False, "solver": "pinocchio_bounded_clik"}
 
     def _joints(self, values):
         values = finite_vector(values, 14, "arm_joints")
@@ -126,8 +140,11 @@ class A3Kinematics:
         values, positions, rotations, iterations = [], [], [], []
         with self.lock:
             for index, chain in enumerate(self.chains):
-                solution, position, rotation, count = chain.solve(
-                    targets[index], q[index*7:(index+1)*7], extra=waist)
+                limits = self.limits[index*7:(index+1)*7]
+                solution, position, rotation, count = chain.solve_bounded(
+                    targets[index], q[index*7:(index+1)*7], extra=waist,
+                    lower=[pair[0] for pair in limits], upper=[pair[1] for pair in limits],
+                    seed_radius=self.max_seed_delta)
                 values.extend(solution)
                 positions.append(position)
                 rotations.append(rotation)
@@ -152,3 +169,65 @@ class A3Kinematics:
                            "seed_q": list(q), "candidate_q": list(values)}
         return IKResult(accepted, reason, tuple(values) if accepted else None,
                         tuple(positions), tuple(rotations), tuple(iterations), diagnostics)
+
+    def solve_reference(self, targets, seed, *, waist):
+        """Generate a small feasible reference, never claim the full goal reached.
+
+        Like G1's requested-vs-executable target distinction, the full operator
+        goal is retained in diagnostics. Unlike its five-DOF weighted NLP, A3
+        uses geometric continuation from measured FK with unchanged strict IK
+        residual gates. Reference advancement depends on new measured feedback,
+        not repeated calls or wall-clock gaps; this also prevents offline preview
+        from marching an unobserved virtual arm away from the physical seed.
+        """
+        q, waist = self._joints(seed), self._waist(waist)
+        if not isinstance(targets, (list, tuple)) or len(targets) != 2:
+            raise ValueError("dual_arm_targets_required")
+        requested = tuple(self._pose(p) for p in targets)
+        measured = self.forward(q, waist=waist)
+        # Necessary geometric reach bound, independent of IK convergence. Do not
+        # turn a wildly unreachable input into an accepted tiny movement.
+        with self.lock:
+            for index, chain in enumerate(self.chains):
+                config = chain._configuration(q[index*7:(index+1)*7], waist)
+                chain._pin.forwardKinematics(chain._model, chain._data, config)
+                shoulder = chain._model.getJointId(f'{("left", "right")[index]}_shoulder_pitch_joint')
+                origin = chain._data.oMi[shoulder].translation
+                distance = math.sqrt(sum((a-float(b))**2 for a, b in zip(requested[index][:3], origin)))
+                if distance > self.reach[index]+1e-9:
+                    return self.solve(requested, q, waist=waist)
+        fraction = 1.
+        for start, goal in zip(measured, requested):
+            distance = math.sqrt(sum((a-b)**2 for a, b in zip(start[:3], goal[:3])))
+            angle = angle_between(start[3:], goal[3:])
+            if distance > 0:
+                fraction = min(fraction, .002/distance)
+            if angle > 0:
+                fraction = min(fraction, .02/angle)
+        # Common fraction preserves the coupled dual-arm goal direction.
+        for reduction in (1., .5, .25):
+            part = fraction*reduction
+            references = []
+            for start, goal in zip(measured, requested):
+                angle = angle_between(start[3:], goal[3:])
+                orientation = goal[3:] if part >= 1. or angle < 1e-12 else slerp_limit(
+                    start[3:], goal[3:], angle*part)[0]
+                references.append(tuple(a+part*(b-a) for a, b in zip(start[:3], goal[:3]))+tuple(orientation))
+            result = self.solve(references, q, waist=waist)
+            diagnostic = dict(result.diagnostics or {})
+            diagnostic["reference"] = {"fraction": part, "requested_targets": requested,
+                "reference_targets": references, "requested_goal_reached": False,
+                "translation_step_limit_m": .002, "rotation_step_limit_rad": .02}
+            if result.accepted:
+                achieved = self.forward(result.joints, waist=waist)
+                position_errors = [math.sqrt(sum((a-b)**2 for a, b in zip(p[:3], t[:3])))
+                                   for p, t in zip(achieved, requested)]
+                rotation_errors = [angle_between(p[3:], t[3:]) for p, t in zip(achieved, requested)]
+                diagnostic["reference"].update(requested_position_errors_m=position_errors,
+                    requested_orientation_errors_rad=rotation_errors,
+                    requested_goal_reached=(max(position_errors) < .001 and max(rotation_errors) < .001))
+            result = IKResult(result.accepted, result.reason, result.joints, result.position_errors_m,
+                              result.orientation_errors_rad, result.iterations, diagnostic)
+            if result.accepted:
+                return result
+        return result

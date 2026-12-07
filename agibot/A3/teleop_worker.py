@@ -161,7 +161,7 @@ class A3NumericalWorker:
             raise ValueError("ik_worker_invalid_result")
         diagnostics = raw["diagnostics"]
         if diagnostics is not None:
-            if not isinstance(diagnostics, dict) or set(diagnostics) != {
+            if not isinstance(diagnostics, dict) or set(diagnostics)-{"reference"} != {
                     "max_seed_delta_rad", "max_seed_delta_joint", "seed_delta_limit_rad", "seed_q", "candidate_q"}:
                 raise ValueError("ik_worker_invalid_result")
             finite_vector(diagnostics["seed_q"], 14, "diagnostic_seed")
@@ -171,6 +171,12 @@ class A3NumericalWorker:
                 raise ValueError("ik_worker_invalid_result")
             finite_vector([diagnostics["max_seed_delta_rad"], diagnostics["seed_delta_limit_rad"]], 2,
                           "diagnostic_delta")
+            if "reference" in diagnostics:
+                reference = diagnostics["reference"]
+                if (not isinstance(reference, dict) or type(reference.get("requested_goal_reached")) is not bool
+                        or type(reference.get("fraction")) not in (int, float)
+                        or not 0 < reference["fraction"] <= 1):
+                    raise ValueError("ik_worker_invalid_result")
         return IKResult(raw["accepted"], raw["reason"], joints, positions, rotations, tuple(counts), diagnostics)
 
     def solve(self, targets, seed, *, waist, timeout_ns=150_000_000, identity=None):
@@ -235,7 +241,7 @@ def serve(sock):
         try:
             if not math.isfinite(request["deadline"]) or time.monotonic() >= request["deadline"]:
                 raise ValueError("command_expired")
-            solved = solver.solve(request["targets"], request["seed"], waist=request["waist"])
+            solved = solver.solve_reference(request["targets"], request["seed"], waist=request["waist"])
             if time.monotonic() >= request["deadline"]:
                 raise ValueError("command_expired")
             reply = {"identity": tag, "result": asdict(solved)}

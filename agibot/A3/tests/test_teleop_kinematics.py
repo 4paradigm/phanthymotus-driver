@@ -153,9 +153,9 @@ class KinematicsTests(unittest.TestCase):
         different[0] += .02
         result = strict.solve(targets, different, waist=self.waist)
         self.assertFalse(result.accepted)
-        self.assertEqual(result.reason, "solution_branch_change")
+        self.assertEqual(result.reason, "target_unreachable_or_not_converged")
         self.assertIsNone(result.joints)
-        self.assertGreater(result.diagnostics["max_seed_delta_rad"], 1e-8)
+        self.assertLessEqual(result.diagnostics["max_seed_delta_rad"], 1e-8+1e-12)
         self.assertIn(result.diagnostics["max_seed_delta_joint"], JOINT_NAMES)
         self.assertEqual(len(result.diagnostics["candidate_q"]), 14)
 

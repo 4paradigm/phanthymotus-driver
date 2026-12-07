@@ -247,6 +247,8 @@ class OfflinePipeline:
                                   position_errors_m=solved.position_errors_m,
                                    orientation_errors_rad=solved.orientation_errors_rad)
                     result["ik_diagnostics"] = solved.diagnostics
+                    result["error_reference"] = ("bounded_reference" if solved.diagnostics
+                        and "reference" in solved.diagnostics else "requested_target")
                     if not solved.accepted:
                         self.session.pause(solved.reason)
                         self.pending = None

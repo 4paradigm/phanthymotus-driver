@@ -1,6 +1,7 @@
 """Real subprocess tests: native solve, timeout, death, cancellation and recovery."""
 from pathlib import Path
 import os
+import json
 import sys
 import threading
 import time
@@ -41,6 +42,14 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(len(solved.joints), 14)
         self.assertEqual(solved.diagnostics["seed_q"], self.seed)
         self.assertLess(solved.diagnostics["max_seed_delta_rad"], 1e-6)
+
+    def test_recorded_field_goal_uses_bounded_reference_in_real_child(self):
+        d = json.loads(Path(__file__).with_name("field_ik_sample.json").read_text())
+        worker = self.worker()
+        result = worker.solve(d["targets"], d["seed"], waist=d["waist"])
+        self.assertTrue(result.accepted)
+        self.assertFalse(result.diagnostics["reference"]["requested_goal_reached"])
+        self.assertLess(result.diagnostics["max_seed_delta_rad"], .1)
 
     def test_timeout_kills_even_sigterm_ignoring_child(self):
         worker = self.worker("hang")
