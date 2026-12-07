@@ -124,7 +124,7 @@ def test_schema_declares_pose2d_stream_and_single_motion_gate():
     assert enum[0] == "execute" and "x-workbench" not in tool["inputSchema"] and tool["inputSchema"]["properties"]["confirm_motion"]["enum"] == [False, True]
     options = [a for a in enum if a not in {"start", "stop", "info", "config"}]
     titles = {o["const"]: o["title"] for o in tool["inputSchema"]["properties"]["action"]["oneOf"]}
-    assert [titles[a] for a in options] == ["开始跟随", "暂停跟随", "继续跟随（暂停后）"]
+    assert [titles[a] for a in options] == ["Start", "Pause", "Resume"]
     assert tool["inputSchema"]["x-action-params"]["resume"]["params"] == ["confirm_motion"]
 @pytest.mark.parametrize("change", [
     {"speed": 111}, {"speed": True}, {"speed": 0},

@@ -161,7 +161,7 @@ class VisualFollowPlugin:
             {"confirm_motion": {"type": "boolean", "enum": [True, False], "description": "确认手及周围安全后选 true；只有 resume 需要"},
              "input_topic": {"type": "string", "description": "ROS2 话题，需连接上游 pose 卡的 sensor/pose2d 骨架输出（pose 需开 hands）"},
              "bound_side": {"type": "string", "enum": ["left", "right"]}, "instance_id": {"type": "string"}})
-        schema["properties"]["action"].update({"title": "跟随控制", "enum": ["execute", "pause", "resume", "start", "stop", "info", "config"], "oneOf": [{"const": a, "title": t} for a, t in (("execute", "开始跟随"), ("pause", "暂停跟随"), ("resume", "继续跟随（暂停后）"), ("start", "准备订阅"), ("stop", "停止"), ("info", "状态"), ("config", "配置"))]})
+        schema["properties"]["action"].update({"title": "Servo", "enum": ["execute", "pause", "resume", "start", "stop", "info", "config"], "oneOf": [{"const": a, "title": t} for a, t in (("execute", "Start"), ("pause", "Pause"), ("resume", "Resume"), ("start", "Arm"), ("stop", "Stop"), ("info", "Info"), ("config", "Config"))]})
         schema["properties"]["confirm_motion"].update({"title": "运动确认", "enum": [False, True], "description": "选择 true 确认后开始或继续跟随；画布启动仅准备数据流"})
         schema.update({"x-is-dangerous": True, "x-hooks": {"on_interrupt_motion": {"action": "stop"}, "on_interrupt_all": {"action": "stop"}}})
         definition = tool(PREFIX, "actuator", "手部视觉连续跟随：把 0..1 的五指弯曲量按已标定姿态映射到 L20 Lite 原始关节位置。",
