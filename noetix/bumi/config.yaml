@@ -47,14 +47,9 @@ plugins:
     # Only /camera/preview is stabilized; RGB-D geometry stays fixed for consumers.
     stabilize: false
     stabilization:
-      # Nominal forward-facing optical-to-body xyzw rotation; verify the mount.
-      camera_to_body: [-0.5, 0.5, -0.5, 0.5]
-      # image_time = imu_time + offset. Auto-sync searches around this value.
+      # D435i gyro uses SDK gyro-to-RGB extrinsics and common global_time.
+      # Extra measured offset only: image_time = imu_time + offset.
       imu_time_offset_s: 0.0
-      imu_auto_sync: true
-      # Keep false until mount and timing are measured. Default IMU use is
-      # checked against visual motion; stale/missing IMU falls back to vision.
-      imu_calibrated: false
     # Bumi supports either official App video transfer or Phanthy's direct
     # camera/depth Cards. To use these Cards, the Bumi deployment enters the
     # host mount namespace and runs:
@@ -71,8 +66,8 @@ plugins:
     enabled: true
     # Rotation prior from the robot body IMU. controller polls HighController
     # directly (shipped default); state falls back to the StatePlugin topic.
-    # The camera keeps its normal video-only path; no camera IMU or custom
-    # RSUSB SDK is required. Set imu_assisted: false for visual-only mode.
+    # This odometry prior is independent of the D435i gyro used by preview EIS;
+    # no custom RSUSB SDK is required. Set imu_assisted: false for visual-only mode.
     imu_assisted: true
     imu_source: controller
     # Raw branch sample rate when enabled. The measured raw cadence is ~8.3 Hz

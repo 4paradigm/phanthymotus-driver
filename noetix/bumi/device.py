@@ -2396,17 +2396,14 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
         pub.publish(msg)
 
     from std_msgs.msg import Bool
-    from visual_odometry_contract import ClockMap
-    stabilizer = pending_preview = None
-    preview_wait_s = 0.05
-    camera_clock = ClockMap()
+    from camera_motion import RealSenseCapture
+    stabilizer = None
     last_stabilization_status = {"mode": "off"}
     status_stamp = -math.inf
 
     def reset_stabilization():
-        nonlocal stabilizer, pending_preview, camera_clock
-        stabilizer = pending_preview = None
-        camera_clock = ClockMap()
+        nonlocal stabilizer
+        stabilizer = None
 
     def set_stabilize(msg):
         nonlocal stabilize
@@ -2417,30 +2414,13 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
     node.create_subscription(
         Bool, f"/{namespace}/camera/stabilize", set_stabilize, _CONTROL_QOS)
 
-    def on_imu(msg):
-        if stabilizer is not None:
-            try:
-                sample = json.loads(msg.data)
-                stamp_ns = sample.get("stamp_ns") if isinstance(sample, dict) else None
-                if (type(stamp_ns) is int and
-                        -1_500_000_000 <= stamp_ns-node.get_clock().now().nanoseconds <= 100_000_000):
-                    stabilizer.add_imu(sample)
-            except (TypeError, ValueError):
-                pass
-
-    # Reuse the bundle's existing body IMU, without opening a second SDK client.
-    node.create_subscription(String, f"/{namespace}/state/imu", on_imu, _QOS)
-
-    pipeline = rs.pipeline()
-    config = rs.config()
-    config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
-    config.enable_stream(rs.stream.depth, 640, 480, rs.format.z16, 30)
-
+    capture = RealSenseCapture(rs)
+    pipeline = capture.pipeline
     try:
-        pipeline.start(config)
+        capture.start()
     except Exception as e:
         print(f"[camera_subprocess] Realsense pipeline start failed: {e}", flush=True)
-        pipeline.stop()
+        capture.stop()
         return
 
     # VOP detects objects in the RGB image, while navi samples the depth map at
@@ -2465,9 +2445,9 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
     # Sent over stdout because the parent already forwards it: no second pipe,
     # no file, and the line stays in `docker logs` where somebody debugging a
     # wrong field of view will look first. See `camera_specs.INTRINSICS_MARKER`.
+    _streams = {}
     try:
         import json as _json
-        _streams = {}
         for _name, _stream in (("color", rs.stream.color),
                                ("depth_sensor", rs.stream.depth)):
             _intr = (pipeline.get_active_profile()
@@ -2540,15 +2520,15 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
     preview_failures = 0
 
     def publish_preview(frame):
-        nonlocal stabilizer, pending_preview, stabilization_config
+        nonlocal stabilizer, stabilization_config
         nonlocal preview_failures, last_stabilization_status, status_stamp
-        # Retain the RealSense frame handles while their NumPy views are queued.
-        handles, color, depth, jpeg, stamp, capture, arrived = frame
+        # Keep RealSense handles alive while their NumPy views are processed.
+        handles, color, depth, jpeg, stamp, captured_at, arrived, gyro_samples = frame
         status = {"mode": "waiting" if stabilize else "off"}
         frame_id = optical_frame
         try:
             if color is None:
-                stabilizer = pending_preview = None
+                stabilizer = None
             elif stabilize:
                 if stabilizer is None:
                     from camera_stabilization import CameraStabilizer
@@ -2560,11 +2540,14 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                               "using uncalibrated defaults", flush=True)
                         stabilization_config = {}
                         stabilizer = CameraStabilizer(_streams.get("color"))
-                preview = stabilizer.process(color, depth, arrived, capture_stamp=capture)
+                if capture.gyro_enabled:
+                    stabilizer.add_camera_imu(gyro_samples)
+                preview = stabilizer.process(color, depth, arrived, capture_stamp=captured_at)
                 if preview is not color:
                     jpeg = encode_jpeg(preview)
                     frame_id += "_stabilized"
-                status = stabilizer.status
+                status = dict(stabilizer.status)
+                status.update(capture.motion_status)
             if color is not None:
                 publish(preview_pub, jpeg, "jpeg", stamp, frame_id)
         except Exception as exc:
@@ -2583,12 +2566,6 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
             last_stabilization_status = dict(status)
             status_stamp = now
 
-    def flush_preview():
-        nonlocal pending_preview
-        if pending_preview is not None:
-            frame, pending_preview = pending_preview, None
-            publish_preview(frame)
-
     t_start = _time.monotonic()
     try:
         while True:
@@ -2596,29 +2573,16 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
             # separate process from the bundle executor, so it must service its
             # own callbacks; otherwise card stop/start never reaches it.
             _rclpy.spin_once(node, timeout_sec=0)
-            if pending_preview is not None and _time.monotonic()-pending_preview[-1] >= preview_wait_s:
-                flush_preview()
             t0 = _time.monotonic()
-            timeout_ms = (max(1, math.ceil((pending_preview[-1]+preview_wait_s-t0)*1000))
-                          if pending_preview is not None else 1000)
-            try:
-                source_frames = pipeline.wait_for_frames(timeout_ms=timeout_ms)
-            except RuntimeError:
-                if pending_preview is None:
-                    raise
-                # A stalled camera must not strand the one delayed preview.
-                _rclpy.spin_once(node, timeout_sec=0)
-                flush_preview()
-                continue
+            source_frames = capture.wait_for_frames(timeout_ms=1000)
             arrived = _time.monotonic()
             t_wait = arrived - t0
             # Both media messages describe this frameset. Stamp before codec
             # work so JPEG/Z16 encode time cannot manufacture a pair offset.
             # This is receipt time, not a measured hardware capture timestamp.
             frame_stamp = node.get_clock().now().to_msg()
-            # Pick up the newest gyro sample after waiting for the frame too.
+            # Process Card controls again after the camera wait.
             _rclpy.spin_once(node, timeout_sec=0)
-            capture_stamp = frame_stamp.sec + frame_stamp.nanosec / 1e9
 
             frames = align_to_color.process(source_frames)
 
@@ -2648,28 +2612,21 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                         print(f"[camera_subprocess] raw RGB-D publish failed "
                               f"(failure #{raw_publish_failures}): {detail}", flush=True)
 
-            if stabilize and color_image is not None:
+            captured_at, gyro_samples = arrived, []
+            if color_image is not None:
                 try:
-                    # Map capture time before queueing; preserve the source stamp.
-                    capture_stamp = camera_clock.convert(
-                        float(color_frame.get_timestamp()),
-                        str(color_frame.get_frame_timestamp_domain()).rsplit('.', 1)[-1],
-                        frame_stamp.sec*10**9 + frame_stamp.nanosec) / 1e9
-                except (RuntimeError, ValueError):
+                    # RGB and gyro use the same native camera clock; USB/DDS
+                    # receipt jitter must not become an IMU synchronization offset.
+                    sensor_stamp, gyro_samples, epoch_reset = capture.motion_for(color_frame)
+                    if sensor_stamp is not None:
+                        captured_at = sensor_stamp
+                    if epoch_reset:
+                        reset_stabilization()
+                except (RuntimeError, ValueError, TypeError):
                     reset_stabilization()
-            else:
-                pending_preview = None
-            flush_preview()
             frame = ((color_frame, depth_frame), color_image, depth_image,
-                     jpeg_bytes, frame_stamp, capture_stamp, arrived)
-            # One preview frame of lookahead lets the 20 Hz IMU bracket capture.
-            # Expiry is monotonic; missing/stale gyro never delays RGB-only preview.
-            if (stabilize and color_image is not None and stabilizer is not None
-                    and stabilizer.needs_preview_imu(capture_stamp)
-                    and _time.monotonic()-arrived < preview_wait_s):
-                pending_preview = frame
-            else:
-                publish_preview(frame)
+                     jpeg_bytes, frame_stamp, captured_at, arrived, gyro_samples)
+            publish_preview(frame)
             frame_count += 1
             # Log every 300 frames (~15s at 20fps)
             if frame_count % 300 == 0:
@@ -2681,7 +2638,7 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
     except Exception as e:
         print(f"[camera_subprocess] error: {e}", flush=True)
     finally:
-        pipeline.stop()
+        capture.stop()
 
 
 class _CameraFrameNode(Node):
@@ -2804,7 +2761,7 @@ class CameraPlugin:
                     "properties": {
                         "stabilize": {
                             "type": "boolean", "title": "预览防抖", "default": False,
-                            "description": "为独立预览启用动态裁剪和 IMU 辅助防抖。",
+                            "description": "稳定独立预览；运动时固定裁剪四边各约 6%。",
                             "scope": "shared",
                         },
                     },

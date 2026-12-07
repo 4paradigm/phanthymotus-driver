@@ -5,6 +5,7 @@ pipeline and must never be able to stop JPEG/Z16 media production. Only the
 hardware, codec, ROS and child-process boundaries are replaced here.
 """
 from array import array
+import json
 import importlib.util
 import sys
 import zlib
@@ -14,6 +15,11 @@ from types import SimpleNamespace as NS
 import pytest
 
 BUMI = Path(__file__).resolve().parents[2]/'noetix/bumi'
+
+
+class _PreviewStabilizer:
+    def add_camera_imu(self, samples):
+        pass
 
 
 def _load_device(monkeypatch):
@@ -29,8 +35,9 @@ def _load_device(monkeypatch):
 def capture(monkeypatch):
     device = _load_device(monkeypatch)
     state = NS(iterations=0, frame_limit=1, published={}, stopped=False,
-               aligned=False, streams=[], alignment=[], spin_calls=0)
-    raw = NS(color=b'BGR', depth=b'\x01\x00\x02\x00')
+               aligned=False, streams=[], alignment=[], spin_calls=0,
+               starts=0, stops=0, motion_samples=[], motion_reset=False)
+    raw = state.raw = NS(color=b'BGR', depth=b'\x01\x00\x02\x00')
 
     class Pixels:
         def __init__(self, data):
@@ -46,10 +53,16 @@ def capture(monkeypatch):
         def get_data(self):
             return self.data
 
+        def get_timestamp(self):
+            return getattr(state, 'source_ms', 1000.+state.iterations*1000/30)
+
+        def get_frame_timestamp_domain(self):
+            return getattr(state, 'source_domain', 'hardware_clock')
+
     class Frames:
         def get_color_frame(self):
             assert state.aligned
-            return Frame(raw.color)
+            return Frame(raw.color) if raw.color is not None else None
 
         def get_depth_frame(self):
             assert state.aligned
@@ -57,7 +70,7 @@ def capture(monkeypatch):
 
     class Pipeline:
         def start(self, config):
-            pass
+            state.starts += 1
 
         def get_active_profile(self):
             intr = NS(width=640, height=480, fx=600., fy=601., ppx=320., ppy=240.,
@@ -75,6 +88,33 @@ def capture(monkeypatch):
 
         def stop(self):
             state.stopped = True
+            state.stops += 1
+
+    class RealSenseCapture:
+        def __init__(self, rs):
+            self.rs = rs
+            self.pipeline = rs.pipeline()
+            self.gyro_enabled = getattr(state, 'gyro_enabled', True)
+            self.motion_status = {'imu_source': 'd435i' if self.gyro_enabled else 'none'}
+            state.capture = self
+
+        def start(self):
+            config = self.rs.config()
+            config.enable_stream(self.rs.stream.color, 640, 480, self.rs.format.bgr8, 30)
+            config.enable_stream(self.rs.stream.depth, 640, 480, self.rs.format.z16, 30)
+            self.pipeline.start(config)
+
+        def wait_for_frames(self, timeout_ms):
+            return self.pipeline.wait_for_frames(timeout_ms)
+
+        def motion_for(self, color_frame):
+            assert color_frame is not None
+            stamp = (color_frame.get_timestamp()/1000 if getattr(state, 'valid_capture_stamp', True)
+                     else None)
+            return stamp, list(state.motion_samples), state.motion_reset
+
+        def stop(self):
+            self.pipeline.stop()
 
     def align(target):
         state.alignment.append(target)
@@ -89,6 +129,7 @@ def capture(monkeypatch):
         config=lambda: NS(enable_stream=lambda *args: state.streams.append(args)),
         stream=NS(color='color', depth='depth'),
         format=NS(bgr8='bgr8', z16='z16'), align=align))
+    monkeypatch.setitem(sys.modules, 'camera_motion', NS(RealSenseCapture=RealSenseCapture))
     monkeypatch.setitem(sys.modules, 'numpy', NS(asanyarray=lambda data: Pixels(data)))
     monkeypatch.setitem(sys.modules, 'turbojpeg', None)
     monkeypatch.setitem(sys.modules, 'cv2', NS(
@@ -133,7 +174,11 @@ def capture(monkeypatch):
             return NS()
 
         def get_clock(self):
-            return NS(now=lambda: NS(to_msg=lambda: NS(sec=1, nanosec=2)))
+            def now():
+                stamp = getattr(state, 'received_ns', 1_000_000_002)
+                return NS(nanoseconds=stamp,
+                          to_msg=lambda: NS(sec=stamp//10**9, nanosec=stamp % 10**9))
+            return NS(now=now)
 
     monkeypatch.setattr(sys.modules['rclpy.node'], 'Node', Node)
     rclpy = sys.modules['rclpy']
@@ -141,7 +186,7 @@ def capture(monkeypatch):
 
     def spin_once(node, timeout_sec=0):
         state.spin_calls += 1
-        hook = getattr(state, 'on_spin', None)
+        hook = getattr(state, 'on_spin' if state.spin_calls % 2 == 1 else 'after_spin', None)
         if hook:
             hook(node)
 
@@ -162,6 +207,344 @@ def test_media_uses_byte_buffers_without_changing_encoded_payloads(capture, monk
     assert color.format == 'jpeg'
     assert zlib.decompress(depth.data) == b'\x01\x00\x02\x00'
     assert depth.format == '16UC1; compressedDepth zlib'
+
+
+def test_rgb_and_aligned_depth_share_receipt_stamp_before_encoding(capture, monkeypatch):
+    device, state = capture
+    monkeypatch.delenv('BUMI_VISUAL_ODOMETRY', raising=False)
+    # A clock that advances per call catches separately timestamped codecs.
+    reads = []
+
+    def clock(node):
+        reads.append(len(reads) + 1)
+        return NS(now=lambda: NS(to_msg=lambda: NS(sec=reads[-1], nanosec=0)))
+
+    monkeypatch.setattr(sys.modules['rclpy.node'].Node, 'get_clock', clock)
+    device._camera_subprocess('robot')
+    color = state.published['/robot/camera/color'][0]
+    depth = state.published['/robot/camera/depth'][0]
+    assert color.header.stamp == depth.header.stamp
+    assert color.header.frame_id == depth.header.frame_id == 'robot_rgb_optical'
+    assert reads == [1]
+
+
+@pytest.mark.parametrize('initial', [False, True])
+def test_camera_switch_only_warps_preview_and_keeps_geometry_inputs_raw(capture, monkeypatch, initial):
+    device, state = capture
+    monkeypatch.setenv('BUMI_VISUAL_ODOMETRY', '1')
+    state.frame_limit = 4
+    created, processed, raw_seen = [], [], []
+
+    class CameraStabilizer(_PreviewStabilizer):
+        def __init__(self, *args, **kwargs):
+            created.append(self)
+            self.status = {'mode': 'rgbd'}
+
+        def process(self, color, depth, stamp, *, capture_stamp=None):
+            processed.append((color.tobytes(), depth.tobytes()))
+            return type(color)(b'STABLE_BGR')
+
+    class RawCameraPublisher:
+        enabled = True
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def publish(self, source, aligned):
+            raw_seen.append((source.get_color_frame().get_data(), aligned.get_depth_frame().get_data()))
+
+    def on_spin(node):
+        if state.iterations in (1, 2, 3):
+            node.subscriptions['/robot/camera/stabilize'](NS(data=state.iterations != 2))
+
+    state.on_spin = on_spin
+    monkeypatch.setitem(sys.modules, 'camera_stabilization', NS(CameraStabilizer=CameraStabilizer))
+    monkeypatch.setitem(sys.modules, 'visual_inputs', NS(RawCameraPublisher=RawCameraPublisher))
+    monkeypatch.setattr(sys.modules['cv2'], 'imencode',
+                        lambda ext, color, opts: (True, NS(tobytes=color.tobytes)))
+    device._camera_subprocess('robot', initial)
+    color, depth = state.published['/robot/camera/color'], state.published['/robot/camera/depth']
+    preview = state.published['/robot/camera/preview']
+    assert len(created) == 2 and len(processed) == 2 + initial
+    assert [bytes(msg.data) for msg in color] == [b'BGR'] * 4
+    assert [zlib.decompress(msg.data) for msg in depth] == [b'\x01\x00\x02\x00'] * 4
+    assert [bytes(msg.data) for msg in preview] == [
+        b'STABLE_BGR' if initial else b'BGR', b'STABLE_BGR', b'BGR', b'STABLE_BGR']
+    assert raw_seen == [(b'BGR', b'\x01\x00\x02\x00')] * 4
+    assert [msg.header.frame_id for msg in color + depth] == ['robot_rgb_optical'] * 8
+    assert preview[1].header.frame_id == 'robot_rgb_optical_stabilized'
+    assert all(c.header.stamp == d.header.stamp == p.header.stamp
+               for c, d, p in zip(color, depth, preview))
+    assert state.node.subscription_qos['/robot/camera/stabilize'].durability == 'transient_local'
+    assert state.starts == state.stops == 1
+    assert '/robot/state/imu' not in state.node.subscriptions
+
+
+@pytest.mark.parametrize('initial', [False, True])
+@pytest.mark.parametrize('runtime_intrinsics', [False, True])
+def test_preview_card_keeps_camera_and_depth_geometry_unchanged(capture, initial, runtime_intrinsics):
+    device, _ = capture
+    plugin = device.CameraPlugin({'stabilize': initial}, 'robot', NS(add_node=lambda node: None))
+    if runtime_intrinsics:
+        intr = dict(width=640, height=480, fx=600., fy=601., ppx=320., ppy=240.,
+                    coeffs=[0.] * 5, model='none')
+        plugin._intrinsics = {'color': intr, 'depth': intr}
+    from common.camera_info import parse
+    tools = {tool['name']: tool for tool in plugin.get_tools()}
+    assert tools['camera']['configSchema']['properties']['stabilize']['default'] is False
+    assert 'configSchema' not in tools['depth'] and 'configSchema' not in tools['camera_preview']
+    raw_outputs = {
+        'camera': [{'topic': '/robot/camera/color', 'format': 'image/jpeg'}],
+        'depth': [{'topic': '/robot/camera/depth', 'format': 'image/depth-zlib'}],
+    }
+    before = {name: plugin.dispatch('info', {'_tool_name': name}) for name in raw_outputs}
+    preview_output = [{'topic': '/robot/camera/preview', 'format': 'image/jpeg'}]
+    assert tools['camera_preview']['topic_out'] == preview_output
+    for enabled in (True, False):
+        assert plugin.dispatch('config', {'_tool_name': 'camera', 'stabilize': enabled}) == {
+            'state': 'configured', 'stabilize': enabled}
+        assert plugin._frame_node.published[-1].data is enabled
+        for name, outputs in raw_outputs.items():
+            info = plugin.dispatch('info', {'_tool_name': name})
+            assert info['camera_info'] == before[name]['camera_info']
+            assert info['topic_out'] == tools[name]['topic_out'] == outputs
+            assert len(info['camera_info']) == 1
+            declaration = parse(info['camera_info'][0])
+            assert declaration.known and declaration.id == 'noetix/bumi/camera_color'
+            assert declaration.topic == outputs[0]['topic']
+        preview = plugin.dispatch('info', {'_tool_name': 'camera_preview'})
+        assert preview['topic_out'] == preview_output
+        assert preview['stabilize'] is enabled
+        assert 'camera_info' not in preview
+    assert plugin.dispatch('config', {'stabilize': 'false'})['state'] == 'error'
+    assert plugin._stabilize is False
+    assert plugin.dispatch('config', {'_tool_name': 'depth', 'stabilize': True}) is None
+
+
+def test_preview_failures_do_not_stop_raw_rgbd_or_odometry(capture, monkeypatch, capsys):
+    device, state = capture
+    monkeypatch.setenv('BUMI_VISUAL_ODOMETRY', '1')
+    state.frame_limit = 3
+    seen = []
+
+    class CameraStabilizer(_PreviewStabilizer):
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def process(self, *args, **kwargs):
+            raise RuntimeError('preview failed')
+
+    monkeypatch.setitem(sys.modules, 'camera_stabilization', NS(CameraStabilizer=CameraStabilizer))
+    monkeypatch.setitem(sys.modules, 'visual_inputs', NS(RawCameraPublisher=lambda *a, **kw:
+                        NS(enabled=True, publish=lambda *frames: seen.append(frames))))
+    device._camera_subprocess('robot', True)
+    assert len(state.published['/robot/camera/color']) == len(state.published['/robot/camera/depth']) == 3
+    assert len(seen) == 3
+    assert state.published['/robot/camera/preview'] == []
+    assert capsys.readouterr().out.count('preview failed (failure #') == 1
+
+
+def test_missing_color_does_not_suppress_original_depth(capture):
+    device, state = capture
+    state.raw.color = None
+    device._camera_subprocess('robot', True)
+    assert len(state.published['/robot/camera/depth']) == 1
+    assert state.published['/robot/camera/color'] == state.published['/robot/camera/preview'] == []
+
+
+def test_camera_start_passes_configured_default_to_the_existing_child(capture, monkeypatch):
+    device, _ = capture
+    plugin = device.CameraPlugin({'stabilize': True}, 'robot', NS(add_node=lambda node: None))
+    commands = []
+
+    def popen(command, **kwargs):
+        commands.append(command)
+        return NS(stdout=[])
+
+    monkeypatch.setattr(device.subprocess, 'Popen', popen)
+    plugin.start()
+    assert len(commands) == 1
+    assert "_camera_subprocess('robot', stabilize=True," in commands[0][-1]
+    assert "stabilization_config=json.loads('{}')" in commands[0][-1]
+
+
+def test_camera_routes_d435i_optical_gyro_and_real_intrinsics(capture, monkeypatch, capsys):
+    device, state = capture
+    monkeypatch.delenv('BUMI_VISUAL_ODOMETRY', raising=False)
+    created, received, processed, order = [], [], [], []
+    state.frame_limit = 2
+    calibration = dict(camera_to_body=[0, 0, 0, 1], imu_time_offset_s=0.01, imu_calibrated=True)
+
+    class CameraStabilizer(_PreviewStabilizer):
+        status = {'mode': 'rgbd_imu', 'imu_calibrated': True}
+
+        def __init__(self, intr, **kwargs):
+            created.append((intr, kwargs))
+
+        def add_camera_imu(self, samples):
+            received.append(samples)
+            order.append('gyro')
+
+        def add_imu(self, data):
+            pytest.fail('the camera must not receive controller IMU samples')
+
+        def process(self, color, depth, stamp, *, capture_stamp):
+            processed.append(capture_stamp)
+            order.append('image')
+            return color
+
+    def before_frame():
+        state.motion_samples = [
+            dict(stamp_ns=1_000_000_000+state.iterations*10_000_000, angular_vel=[.1, -.2, .3])]
+
+    state.before_frame = before_frame
+    monkeypatch.setitem(sys.modules, 'camera_stabilization', NS(CameraStabilizer=CameraStabilizer))
+    device._camera_subprocess('robot', True, calibration)
+    assert created[0][0]['fx'] == 600. and created[0][0]['width'] == 640
+    assert created[0][1] == calibration
+    assert received == [[dict(stamp_ns=1_010_000_000, angular_vel=[.1, -.2, .3])],
+                        [dict(stamp_ns=1_020_000_000, angular_vel=[.1, -.2, .3])]]
+    assert order == ['gyro', 'image', 'gyro', 'image']
+    assert '/robot/state/imu' not in state.node.subscriptions
+    assert len(processed) == 2 and abs(processed[1]-processed[0]-1/30) < 1e-8
+    assert '"mode": "rgbd_imu"' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('gyro_enabled,valid_capture_stamp', [(False, False), (False, True), (True, False)])
+def test_motion_unavailable_keeps_visual_preview_and_raw_media(
+        capture, monkeypatch, capsys, gyro_enabled, valid_capture_stamp):
+    device, state = capture
+    state.gyro_enabled = gyro_enabled
+    state.valid_capture_stamp = valid_capture_stamp
+    state.frame_limit = 2
+    received, processed = [], []
+
+    class CameraStabilizer(_PreviewStabilizer):
+        status = {'mode': 'rgb'}
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def add_camera_imu(self, samples):
+            received.append(samples)
+
+        def process(self, color, depth, stamp, *, capture_stamp):
+            processed.append((stamp, capture_stamp))
+            return color
+
+    monkeypatch.setitem(sys.modules, 'camera_stabilization', NS(CameraStabilizer=CameraStabilizer))
+    device._camera_subprocess('robot', True)
+    assert received == ([[], []] if gyro_enabled else [])
+    assert len(processed) == 2
+    if not valid_capture_stamp:
+        assert all(arrived == stamp for arrived, stamp in processed)
+    assert len(state.published['/robot/camera/color']) == 2
+    assert len(state.published['/robot/camera/depth']) == 2
+    assert len(state.published['/robot/camera/preview']) == 2
+    source = 'd435i' if gyro_enabled else 'none'
+    assert f'"imu_source": "{source}"' in capsys.readouterr().out
+    assert state.starts == state.stops == 1
+
+
+@pytest.mark.parametrize('config', [{'unknown_key': True}, ['bad'], {'imu_time_offset_s': float('nan')}])
+def test_bad_stabilization_config_keeps_the_camera_running(capture, monkeypatch, capsys, config):
+    device, state = capture
+    monkeypatch.delenv('BUMI_VISUAL_ODOMETRY', raising=False)
+
+    class CameraStabilizer(_PreviewStabilizer):
+        status = {'mode': 'rgb'}
+
+        def __init__(self, intr, **kwargs):
+            if kwargs:
+                raise ValueError('bad calibration')
+
+        def process(self, color, depth, stamp, **kwargs):
+            return color
+
+    monkeypatch.setitem(sys.modules, 'camera_stabilization', NS(CameraStabilizer=CameraStabilizer))
+    device._camera_subprocess('robot', True, config)
+    assert len(state.published['/robot/camera/color']) == 1
+    assert len(state.published['/robot/camera/depth']) == 1
+    assert 'invalid stabilization config' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('domain', ['hardware_clock', 'global_time'])
+def test_stabilizer_uses_camera_intervals_despite_variable_delivery_delay(capture, monkeypatch, domain):
+    device, state = capture
+    monkeypatch.delenv('BUMI_VISUAL_ODOMETRY', raising=False)
+    state.frame_limit = 4
+    state.source_domain = domain
+    processed, published = [], []
+    delays = [0., .015, .003, .02]
+
+    class CameraStabilizer(_PreviewStabilizer):
+        status = {'mode': 'rgb'}
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def process(self, color, depth, stamp, *, capture_stamp):
+            processed.append(capture_stamp)
+            return color
+
+    def before_frame():
+        i = min(state.iterations-1, 3)
+        state.source_ms = 1000.+i*1000/30
+        state.received_ns = round((state.source_ms/1000+delays[i])*1e9)
+        published.append(state.received_ns)
+
+    state.before_frame = before_frame
+    monkeypatch.setitem(sys.modules, 'camera_stabilization', NS(CameraStabilizer=CameraStabilizer))
+    device._camera_subprocess('robot', True)
+    assert len(processed) == 4
+    for i in range(1, 4):
+        assert abs(processed[i]-processed[i-1]-1/30) < 2e-9
+    for msg, stamp in zip(state.published['/robot/camera/color'], published):
+        assert msg.header.stamp.sec*10**9+msg.header.stamp.nanosec == stamp
+
+
+def test_camera_clock_reset_rebases_stabilizer_and_keeps_media(capture, monkeypatch):
+    device, state = capture
+    monkeypatch.delenv('BUMI_VISUAL_ODOMETRY', raising=False)
+    state.frame_limit = 4
+    created, processed = [], []
+
+    class CameraStabilizer(_PreviewStabilizer):
+        status = {'mode': 'rgb'}
+
+        def __init__(self, *args, **kwargs):
+            created.append(self)
+
+        def process(self, color, depth, stamp, *, capture_stamp):
+            processed.append(capture_stamp)
+            return color
+
+    def before_frame():
+        i = min(state.iterations-1, 3)
+        state.source_ms = [1000., 1033., 0., 33.][i]
+        state.received_ns = 1_000_000_000+i*33_000_000
+        state.motion_reset = i == 2
+
+    state.before_frame = before_frame
+    monkeypatch.setitem(sys.modules, 'camera_stabilization', NS(CameraStabilizer=CameraStabilizer))
+    device._camera_subprocess('robot', True)
+    assert len(created) == 2 and len(processed) == 4
+    assert processed == [1., 1.033, 0., .033]
+    assert len(state.published['/robot/camera/depth']) == 4
+    assert state.starts == state.stops == 1
+
+
+def test_camera_info_reports_worker_mode_and_off_switch(capture, monkeypatch):
+    device, _ = capture
+    plugin = device.CameraPlugin({'stabilize': True}, 'robot', NS(add_node=lambda node: None))
+    mode = {'mode': 'rgbd_imu', 'imu_calibrated': False}
+    line = ('[camera_subprocess] STABILIZATION '+json.dumps(mode)).encode()
+    monkeypatch.setattr(device.subprocess, 'Popen', lambda *args, **kwargs: NS(stdout=[line]))
+    monkeypatch.setattr(device.threading, 'Thread', lambda target, **kwargs: NS(start=target))
+    plugin.start()
+    assert plugin.dispatch('info', {'_tool_name': 'camera'})['stabilization'] == mode
+    plugin.dispatch('config', {'stabilize': False})
+    assert plugin.dispatch('info', {'_tool_name': 'camera'})['stabilization'] == {'mode': 'off'}
 
 
 def test_raw_branch_reuses_the_same_frameset_as_the_media_publishers(
@@ -330,7 +713,7 @@ def test_raw_control_stops_publications_but_not_media(capture, monkeypatch):
     # The camera loop serviced its own ROS callbacks (spin_once), so the card
     # stop signal reached it. First frame published raw; the shared branch was
     # disabled before frames two and three, while JPEG/Z16 kept running.
-    assert state.spin_calls == 4
+    assert state.spin_calls == 7
     assert len(published) == 1
     assert len(state.published['/robot/camera/color']) == 3
     assert len(state.published['/robot/camera/depth']) == 3

@@ -1,0 +1,765 @@
+"""Real OpenCV checks for preview motion, depth-assisted tracking and resets."""
+import importlib.util
+import math
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+
+BUMI = Path(__file__).resolve().parents[1] / "noetix" / "bumi"
+spec = importlib.util.spec_from_file_location("noetix.bumi.camera_stabilization", BUMI / "camera_stabilization.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+CameraStabilizer = module.CameraStabilizer
+GyroBuffer = module.GyroBuffer
+
+
+def scene():
+    texture = np.random.default_rng(12).integers(60, 190, (240, 320), dtype=np.uint8)
+    image = cv2.cvtColor(cv2.GaussianBlur(texture, (3, 3), 0), cv2.COLOR_GRAY2BGR)
+    cv2.circle(image, (100, 120), 6, (0, 0, 255), -1)
+    cv2.circle(image, (220, 120), 6, (0, 255, 0), -1)
+    return image
+
+
+def marker_pose(image):
+    blue, green, red = cv2.split(image)
+    ry, rx = np.where((red > 220) & (green < 30) & (blue < 30))
+    gy, gx = np.where((green > 220) & (red < 30) & (blue < 30))
+    return [(rx.mean() + gx.mean()) / 2, (ry.mean() + gy.mean()) / 2,
+            math.atan2(gy.mean() - ry.mean(), gx.mean() - rx.mean())]
+
+
+def test_reduces_translation_and_roll_jitter_with_actual_optical_flow():
+    base = scene()
+    stabilizer = CameraStabilizer()
+    raw, stable = [], []
+    for index in range(100):
+        t = index / 30
+        matrix = cv2.getRotationMatrix2D((159.5, 119.5), 2 * math.sin(2 * math.pi * 5 * t), 1)
+        matrix[:, 2] += [7 * math.sin(2 * math.pi * 7 * t), 5 * math.sin(2 * math.pi * 6 * t)]
+        frame = cv2.warpAffine(base, matrix, (320, 240), borderMode=cv2.BORDER_REFLECT_101)
+        output = stabilizer.process(frame, None, t)
+        raw.append(marker_pose(frame))
+        stable.append(marker_pose(output))
+    raw_jitter = np.std(np.diff(np.array(raw)[10:], axis=0), axis=0)
+    stable_jitter = np.std(np.diff(np.array(stable)[10:], axis=0), axis=0)
+    assert np.all(stable_jitter < raw_jitter * 0.6), (raw_jitter, stable_jitter)
+
+
+def test_retains_intentional_pan_instead_of_freezing_the_view():
+    base, stabilizer = scene(), CameraStabilizer()
+    positions = []
+    for index in range(120):
+        matrix = np.float32([[1, 0, index * 0.5], [0, 1, 0]])
+        frame = cv2.warpAffine(base, matrix, (320, 240), borderMode=cv2.BORDER_REFLECT_101)
+        output = stabilizer.process(frame, None, index / 30)
+        positions.append(marker_pose(output)[0])
+    assert positions[-1] - positions[0] > 0.85 * 59.5 * CameraStabilizer._ZOOM
+    assert (positions[-1] - positions[-31]) / 30 == pytest.approx(0.5 * CameraStabilizer._ZOOM, abs=0.05)
+
+
+def test_pan_stop_does_not_coast_past_the_camera_position():
+    stabilizer, base, positions = CameraStabilizer(), scene(), []
+    for index in range(150):
+        frame = np.roll(base, min(index * 2, 40), axis=1)
+        output = stabilizer.process(frame, None, index / 30)
+        positions.append(marker_pose(output)[0])
+    # The running preview keeps its crop; a fresh stabilizer is uncropped.
+    zoom = stabilizer.status['zoom']
+    expected = 159.5 + (marker_pose(frame)[0] - 159.5) * zoom
+    assert max(positions) < expected + 2
+    assert abs(positions[-1] - expected) < 2
+
+
+def test_slow_sideways_sway_is_not_amplified_by_the_filter(monkeypatch):
+    stabilizer, base, raw, stable = CameraStabilizer(), scene(), [], []
+    motion = np.zeros(3)
+    # Perfect motion estimates isolate the filter from optical-flow errors.
+    monkeypatch.setattr(stabilizer, "_motion", lambda *args: motion.copy())
+    last_shift = 0
+    fps, frequency = 20, 0.15
+    for index in range(round(3 * fps / frequency)):
+        shift = 20 * math.sin(2 * math.pi * frequency * index / fps)
+        motion[0], last_shift = shift - last_shift, shift
+        frame = cv2.warpAffine(base, np.float32([[1, 0, shift], [0, 1, 0]]),
+                               (320, 240), borderMode=cv2.BORDER_REFLECT_101)
+        output = stabilizer.process(frame, None, index / fps)
+        raw.append(marker_pose(frame)[0])
+        stable.append(marker_pose(output)[0] / CameraStabilizer._ZOOM)
+    start = round(fps / frequency)
+    assert np.std(stable[start:]) <= 1.01 * np.std(raw[start:])
+
+
+@pytest.mark.parametrize('active_crop', [False, True])
+def test_resampling_preserves_fine_detail_contrast(active_crop):
+    h, w, frequency = 480, 640, 0.25
+    row = np.rint(128 + 60 * np.cos(2 * math.pi * frequency * np.arange(w))).astype(np.uint8)
+    frame = np.repeat(np.tile(row, (h, 1))[:, :, None], 3, axis=2)
+    stabilizer = CameraStabilizer()
+    if active_crop:
+        textured = cv2.resize(scene(), (w, h))
+        stabilizer.process(textured, None, 0)
+        stabilizer.process(np.roll(textured, 5, axis=1), None, 1/30)
+    output = stabilizer.process(frame, None, 2/30 if active_crop else 0)
+    zoom = stabilizer.status['zoom']
+    assert (zoom > 1) is active_crop
+    x = np.arange(40, w - 40)
+    source_x = (x - (w - 1) / 2) / zoom + (w - 1) / 2
+    basis = np.column_stack((np.cos(2 * math.pi * frequency * source_x),
+                             np.sin(2 * math.pi * frequency * source_x), np.ones(len(x))))
+    fitted = np.linalg.lstsq(basis, output[h // 2, x, 0], rcond=None)[0]
+    assert np.linalg.norm(fitted[:2]) >= 60 * 0.9
+
+
+@pytest.mark.parametrize("shape", [(480, 640), (360, 640)])
+@pytest.mark.parametrize("angle", [-3, 0, 3])
+def test_combined_rotation_and_translation_never_sample_outside_the_frame(shape, angle):
+    h, w = shape
+    stabilizer = CameraStabilizer()
+    stabilizer._shape = shape
+    stabilizer._prepare_camera(shape)
+    matrix, _, _ = stabilizer._bounded_transform(
+        cv2.Rodrigues(np.array([0., 0., math.radians(angle)]))[0], np.array([200., -200.]))
+    inverse = np.linalg.inv(matrix)
+    corners = np.array([[0, 0, 1], [w - 1, 0, 1], [0, h - 1, 1], [w - 1, h - 1, 1]])
+    source = corners @ inverse.T
+    source = source[:, :2] / source[:, 2:]
+    assert np.all(source >= 0)
+    assert np.all(source <= [w - 1, h - 1])
+
+
+def test_preview_does_not_modify_raw_rgb_or_depth():
+    depth = np.full((240, 320), 1000, dtype=np.uint16)
+    depth[60:160, 100:200] = 2000
+    depth[80:100, 120:140] = 0
+    color = cv2.cvtColor((depth / 10).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+    original_color, original_depth = color.copy(), depth.copy()
+    output = CameraStabilizer().process(color, depth, 0)
+    assert output.shape == color.shape and output.dtype == color.dtype
+    assert output is color  # A first frame has no observed motion to correct.
+    np.testing.assert_array_equal(color, original_color)
+    np.testing.assert_array_equal(depth, original_depth)
+
+
+@pytest.mark.parametrize("stamp", [0.0, 0.01, 1.0, float("nan")])
+def test_timing_discontinuities_reset_to_a_fresh_trajectory(stamp):
+    base, stabilizer = scene(), CameraStabilizer()
+    stabilizer.process(base, None, 0)
+    shifted = np.roll(base, 4, axis=1)
+    stabilizer.process(shifted, None, 1 / 30)
+    output = stabilizer.process(base, None, stamp)
+    expected = CameraStabilizer().process(base, None, stamp)
+    np.testing.assert_array_equal(output, expected)
+
+
+def test_resolution_change_and_missing_features_reset_without_stopping_capture():
+    stabilizer = CameraStabilizer()
+    stabilizer.process(scene(), None, 0)
+    for index, image in enumerate((np.full((480, 640, 3), 100, np.uint8),
+                                   np.full((480, 640, 3), 100, np.uint8), scene()), 1):
+        output = stabilizer.process(image, None, index / 30)
+        expected = CameraStabilizer().process(image, None, index / 30)
+        np.testing.assert_array_equal(output, expected)
+
+
+@pytest.mark.parametrize("fps", [15, 20, 30])
+def test_walking_translation_is_smoothed_at_different_capture_rates(fps):
+    # Production captures 640x480: its six-percent crop accommodates this walk.
+    # At 320x240 the same 22px vertical displacement exceeds the 12.4px usable
+    # margin; that distinct limitation is covered by the stress test below.
+    stabilizer, base = CameraStabilizer(), cv2.resize(scene(), (640, 480))
+    raw, stable, limited, zooms = [], [], [], []
+    for index in range(5 * fps):
+        t = index / fps
+        matrix = np.float32([[1, 0, 18 * math.sin(2 * math.pi * 1.6 * t)],
+                             [0, 1, 22 * math.sin(2 * math.pi * 1.8 * t)]])
+        frame = cv2.warpAffine(base, matrix, (640, 480), borderMode=cv2.BORDER_REFLECT_101)
+        output = stabilizer.process(frame, None, t)
+        raw.append(marker_pose(frame)[:2])
+        stable.append(marker_pose(output)[:2])
+        limited.append(stabilizer.status['crop_limited'])
+        zooms.append(stabilizer.status['zoom'])
+    raw_jitter = np.std(np.diff(np.array(raw)[fps:], axis=0), axis=0)
+    stable_jitter = np.std(np.diff(np.array(stable)[fps:], axis=0), axis=0)
+    assert np.all(stable_jitter < raw_jitter * 0.45), (raw_jitter, stable_jitter)
+    assert not any(limited[fps:])
+    assert max(zooms) <= CameraStabilizer._ZOOM
+
+
+@pytest.mark.parametrize('fps', [15, 20, 30])
+def test_over_budget_small_frame_walk_retains_residual_without_zoom_or_border(fps):
+    stabilizer, base = CameraStabilizer(), scene()
+    raw, stable, limited, zooms = [], [], [], []
+    for index in range(5*fps):
+        t = index/fps
+        matrix = np.float32([[1, 0, 18*math.sin(2*math.pi*1.6*t)],
+                             [0, 1, 22*math.sin(2*math.pi*1.8*t)]])
+        frame = cv2.warpAffine(base, matrix, (320, 240), borderMode=cv2.BORDER_REFLECT_101)
+        output = stabilizer.process(frame, None, t)
+        raw.append(marker_pose(frame)[:2])
+        stable.append(marker_pose(output)[:2])
+        limited.append(stabilizer.status['crop_limited'])
+        zooms.append(stabilizer.status['zoom'])
+        assert output.shape == frame.shape and output.dtype == frame.dtype
+        # The colored fiducials legitimately contain zero-valued channels;
+        # only the positive-textured perimeter can identify black warp borders.
+        assert min(output[:2].min(), output[-2:].min(),
+                   output[:, :2].min(), output[:, -2:].min()) > 0
+    raw_jitter = np.std(np.diff(np.array(raw)[fps:], axis=0), axis=0)
+    stable_jitter = np.std(np.diff(np.array(stable)[fps:], axis=0), axis=0)
+    assert any(limited[fps:])
+    assert max(zooms) <= CameraStabilizer._ZOOM
+    # Preserve honest residual motion at a finite crop boundary, without
+    # amplifying the original shake or hiding it by expanding the crop.
+    assert np.all(stable_jitter < raw_jitter), (raw_jitter, stable_jitter)
+    assert stable_jitter[1] > raw_jitter[1]*.1
+
+
+def test_within_budget_walking_at_capture_resolution_is_smoothed():
+    stabilizer = CameraStabilizer()
+    base = cv2.resize(scene(), (640, 480))
+    raw, stable, limited = [], [], []
+    for index in range(150):
+        t = index / 30
+        matrix = cv2.getRotationMatrix2D((319.5, 239.5), math.sin(2*math.pi*1.8*t + .4), 1)
+        matrix[:, 2] += [6*math.sin(2*math.pi*1.8*t + .8), 18*math.sin(2*math.pi*1.8*t)]
+        frame = cv2.warpAffine(base, matrix, (640, 480), borderMode=cv2.BORDER_REFLECT_101)
+        output = stabilizer.process(frame, None, t)
+        raw.append(marker_pose(frame))
+        stable.append(marker_pose(output))
+        limited.append(stabilizer.status['crop_limited'])
+    raw_jitter = np.std(np.diff(np.array(raw)[30:], axis=0), axis=0)
+    stable_jitter = np.std(np.diff(np.array(stable)[30:], axis=0), axis=0)
+    assert np.all(stable_jitter < raw_jitter * .4), (raw_jitter, stable_jitter)
+    assert not any(limited[30:])
+
+
+def test_crop_is_fixed_after_motion_starts_and_resets_to_exact_passthrough():
+    stabilizer, base = CameraStabilizer(), scene()
+    zooms = []
+    for index in range(120):
+        shift = round(6*math.sin(2*math.pi*1.8*index/30)) if index < 60 else 0
+        frame = np.roll(base, shift, axis=1)
+        output = stabilizer.process(frame, None, index/30)
+        if index == 0:
+            assert output is frame
+        zooms.append(stabilizer.status['zoom'])
+    cropped = np.array(zooms)[np.array(zooms) > 1]
+    assert len(cropped) >= 115
+    np.testing.assert_array_equal(cropped, np.full(len(cropped), cropped[0]))
+    assert stabilizer.process(base, None, 10) is base
+    assert stabilizer.status['zoom'] == 1
+
+
+def test_static_camera_returns_the_original_object_and_pixels():
+    stabilizer, base = CameraStabilizer(), scene()
+    original = base.copy()
+    for index in range(30):
+        assert stabilizer.process(base, None, index/30) is base
+        assert stabilizer.status['zoom'] == 1
+    np.testing.assert_array_equal(base, original)
+
+
+def test_short_motion_estimation_failure_does_not_snap_the_view(monkeypatch):
+    stabilizer, base = CameraStabilizer(), scene()
+    for index in range(15):
+        frame = np.roll(base, index, axis=1)
+        previous = stabilizer.process(frame, None, index / 30)
+    monkeypatch.setattr(stabilizer, "_motion", lambda *args: None)
+    monkeypatch.setattr(stabilizer, "_translation", lambda *args: None)
+    current = stabilizer.process(frame, None, 15 / 30)
+    assert np.linalg.norm(np.array(marker_pose(current)[:2]) - marker_pose(previous)[:2]) < 2
+
+
+def test_phase_correlation_recovers_translation_when_lk_fails(monkeypatch):
+    stabilizer, base = CameraStabilizer(), scene()
+    previous = stabilizer.process(base, None, 0)
+    monkeypatch.setattr(stabilizer, "_motion", lambda *args: None)
+    frame = np.roll(np.roll(base, 7, axis=1), -5, axis=0)
+    current = stabilizer.process(frame, None, 1 / 30)
+    assert np.linalg.norm(np.array(marker_pose(current)[:2]) - marker_pose(previous)[:2]) < 1.5
+
+
+def test_untextured_background_does_not_follow_a_moving_foreground(monkeypatch):
+    stabilizer = CameraStabilizer()
+    rng = np.random.default_rng(4)
+    person = rng.integers(0, 255, (120, 120, 3), dtype=np.uint8)
+    previous = np.full((240, 320, 3), 100, np.uint8)
+    previous[60:180, 100:220] = person
+    current = np.full_like(previous, 100)
+    current[60:180, 110:230] = person
+    first = stabilizer.process(previous, None, 0)
+    monkeypatch.setattr(stabilizer, "_motion", lambda *args: None)
+    output = stabilizer.process(current, None, 1 / 30)
+    expected = CameraStabilizer().process(current, None, 0)
+    np.testing.assert_array_equal(output, expected)
+
+
+def test_grid_features_follow_background_despite_high_contrast_foreground():
+    stabilizer = CameraStabilizer()
+    rng = np.random.default_rng(42)
+    background = rng.integers(90, 115, (240, 320), dtype=np.uint8)
+    background = cv2.GaussianBlur(background, (5, 5), 0)
+    person = rng.integers(0, 255, (100, 100), dtype=np.uint8)
+    previous = background.copy()
+    previous[70:170, 110:210] = person
+    current = np.roll(np.roll(background, 4, axis=1), 2, axis=0)
+    current[70:170, 125:225] = person
+    stabilizer.process(cv2.cvtColor(previous, cv2.COLOR_GRAY2BGR), None, 0)
+    gray = stabilizer._clahe.apply(current)
+    motion = stabilizer._motion(gray, 1)
+    assert motion is not None
+    np.testing.assert_allclose(motion[:2], [4, 2], atol=0.6)
+
+
+def test_no_black_border_during_large_walk_and_camera_motion():
+    base = np.full((240, 320, 3), 100, np.uint8)
+    for x in range(15, 320, 30):
+        for y in range(15, 240, 30):
+            cv2.circle(base, (x, y), 3, (200, 200, 200), -1)
+    stabilizer = CameraStabilizer()
+    for index in range(60):
+        matrix = cv2.getRotationMatrix2D((159.5, 119.5), 4 * math.sin(index / 4), 1)
+        matrix[:, 2] += [30 * math.sin(index / 3), 35 * math.cos(index / 3)]
+        frame = cv2.warpAffine(base, matrix, (320, 240), borderMode=cv2.BORDER_REFLECT_101)
+        depth = np.full((240, 320), 1000, np.uint16)
+        output = stabilizer.process(frame, depth, index / 30)
+        assert output.min() > 0
+        assert np.all(depth == 1000)
+
+
+def intrinsics():
+    return dict(width=320, height=240, fx=300., fy=301., ppx=159.5, ppy=119.5, coeffs=[0.]*5)
+
+
+def test_gyro_integration_uses_time_offset_and_optical_axes():
+    gyro = GyroBuffer(imu_time_offset_s=0.02)
+    for t in np.arange(1., 1.201, 0.025):
+        assert gyro.add(t, [0., 0., 0.4])
+    # Nominal body Z is optical -Y; scene rays have the opposite rotation.
+    expected = cv2.Rodrigues(np.array([0., 0.04, 0.]))[0]
+    np.testing.assert_allclose(gyro.rotation(1.02, 1.12), expected, atol=1e-8)
+
+
+def test_gyro_rejects_bad_samples_stale_intervals_and_long_gaps():
+    gyro = GyroBuffer(camera_to_body=[0, 0, 0, 1])
+    assert not gyro.add(1, [float('nan'), 0, 0])
+    assert not gyro.add(1, [1, 2])
+    assert gyro.add(1, [0, 0, 0])
+    assert not gyro.add(1, [0, 0, 1])
+    assert not gyro.add(0.9, [0, 0, 1])
+    assert gyro.rotation(1., 1.2) is None
+    assert gyro.add(1.3, [0, 0, 1])
+    assert gyro.rotation(1.01, 1.31) is None
+    assert gyro.rotation(1.3, 1.32) is not None
+
+
+@pytest.mark.parametrize("kwargs", [dict(camera_to_body=[0, 0, 0, 0]),
+                                    dict(camera_to_body=[0, 0, float('nan'), 1]),
+                                    dict(imu_time_offset_s=float('nan')),
+                                    dict(imu_time_offset_s=2)])
+def test_gyro_configuration_validation(kwargs):
+    with pytest.raises(ValueError):
+        GyroBuffer(**kwargs)
+
+
+@pytest.mark.parametrize('calibrated', [False, True])
+@pytest.mark.parametrize('affine_failure', [False, True])
+def test_wrong_gyro_axes_cannot_move_a_visually_stationary_camera(calibrated, affine_failure, monkeypatch):
+    stabilizer = CameraStabilizer(intrinsics(), camera_to_body=[0, 0, 0, 1], imu_calibrated=calibrated)
+    if affine_failure:
+        monkeypatch.setattr(cv2, 'estimateAffinePartial2D', lambda *args, **kwargs: (None, None))
+    base = scene()
+    for t in (100., 100.025, 100.05):
+        stabilizer.gyro.add(t, [0, 0.5, 0])
+    first = stabilizer.process(base, None, 0, capture_stamp=100.)
+    output = stabilizer.process(base, None, 1/30, capture_stamp=100.+1/30)
+    assert '_imu' not in stabilizer.status['mode']
+    np.testing.assert_array_equal(output, first)
+
+
+def test_small_wrong_yaw_cannot_drift_a_stationary_view_after_crop_activates():
+    st = CameraStabilizer(intrinsics(), camera_to_body=[0, 0, 0, 1], imu_calibrated=True)
+    reference = CameraStabilizer(intrinsics())
+    base, dt = scene(), 1/30
+    frame = np.roll(base, 5, axis=1)
+    for index in range(150):
+        stamp = index*dt
+        # This small inconsistent yaw used to pass the broad residual gate and
+        # slowly introduce perspective distortion into a visually static view.
+        st.gyro.add(100.+stamp, [0, .05, 0])
+        image = base if index == 0 else frame
+        output = st.process(image, None, stamp, capture_stamp=100.+stamp)
+        expected = reference.process(image, None, stamp, capture_stamp=100.+stamp)
+        if index >= 2:
+            assert not st.status['mode'].endswith('_imu')
+        if index >= 90:
+            np.testing.assert_allclose(marker_pose(output), marker_pose(expected), atol=.2)
+            assert np.abs(output.astype(float)-expected.astype(float)).mean() < .5
+    assert st.status['zoom'] > 1
+
+
+def test_depth_selects_background_instead_of_near_moving_foreground():
+    stabilizer = CameraStabilizer()
+    rng = np.random.default_rng(42)
+    background = cv2.GaussianBlur(rng.integers(90, 115, (240, 320), dtype=np.uint8), (5, 5), 0)
+    person = rng.integers(0, 255, (100, 100), dtype=np.uint8)
+    previous = background.copy()
+    previous[70:170, 110:210] = person
+    current = np.roll(np.roll(background, 4, axis=1), 2, axis=0)
+    current[70:170, 125:225] = person
+    depth = np.full((240, 320), 3000, np.uint16)
+    depth[70:170, 110:210] = 500
+    stabilizer.process(cv2.cvtColor(previous, cv2.COLOR_GRAY2BGR), depth, 0)
+    motion = stabilizer._motion(stabilizer._clahe.apply(current), 1.)
+    assert stabilizer._depth_used
+    np.testing.assert_allclose(motion[:2], [4, 2], atol=0.6)
+
+
+def test_depth_keeps_featureless_background_stationary_when_a_large_person_moves():
+    stabilizer = CameraStabilizer()
+    person = np.random.default_rng(44).integers(0, 255, (160, 160, 3), dtype=np.uint8)
+    previous = np.full((240, 320, 3), 100, np.uint8)
+    previous[40:200, 80:240] = person
+    current = np.full_like(previous, 100)
+    current[40:200, 90:250] = person
+    previous_depth = np.full((240, 320), 3000, np.uint16)
+    previous_depth[40:200, 80:240] = 500
+    current_depth = np.full_like(previous_depth, 3000)
+    current_depth[40:200, 90:250] = 500
+    assert stabilizer.process(previous, previous_depth, 0) is previous
+    output = stabilizer.process(current, current_depth, 1/30)
+    # Do not reacquire the foreground or let global phase correlation override
+    # the trusted depth observation that the background offers no motion evidence.
+    assert output is current
+    np.testing.assert_array_equal(output, current)
+    assert stabilizer.status['zoom'] == 1
+    assert stabilizer.status['motion_model'] == 'none'
+
+
+def test_gyro_stabilizes_preview_pitch_without_touching_depth(monkeypatch):
+    st = CameraStabilizer(intrinsics(), camera_to_body=[0, 0, 0, 1], imu_calibrated=True)
+    base, dt = scene(), 1/30
+    depth = np.full((240, 320), 1000, np.uint16)
+    depth[100:140, 150:170] = 0
+    original_depth = depth.copy()
+    st.gyro.add(100., [0., 0.3, 0.])
+    first = st.process(base, depth, 0, capture_stamp=100.)
+    st.gyro.add(100.+dt, [0., 0.3, 0.])
+    k = np.array([[300., 0, 159.5], [0, 301., 119.5], [0, 0, 1.]])
+    projected = lambda angle: cv2.warpPerspective(
+        base, k @ cv2.Rodrigues(np.array([0., -angle, 0.]))[0] @ np.linalg.inv(k),
+        (320, 240), borderMode=cv2.BORDER_REFLECT_101)
+    # Establish visual agreement before a short missing-feature interval.
+    st.process(projected(.3*dt), depth, dt, capture_stamp=100.+dt)
+    assert st.status['mode'].endswith('_imu')
+    st.gyro.add(100.+2*dt, [0., 0.3, 0.])
+    monkeypatch.setattr(st, '_motion', lambda *args: None)
+    frame = projected(.3*2*dt)
+    output = st.process(frame, depth, 2*dt, capture_stamp=100.+2*dt)
+    assert st.status['mode'].endswith('_imu')
+    assert marker_pose(output)[0] > marker_pose(frame)[0] + 2
+    assert abs(marker_pose(output)[0] - marker_pose(first)[0]) < 2
+    np.testing.assert_array_equal(depth, original_depth)
+
+
+def test_calibrated_gyro_can_bridge_only_a_short_visually_validated_dropout(monkeypatch):
+    st = CameraStabilizer(intrinsics(), camera_to_body=[0, 0, 0, 1], imu_calibrated=True)
+    base = scene()
+    for t in np.arange(100., 100.401, 0.025):
+        st.gyro.add(t, [0, 0, 0])
+    st.process(base, None, 0, capture_stamp=100.)
+    st.process(base, None, 1/30, capture_stamp=100.+1/30)
+    assert st.status['mode'].endswith('_imu')
+    monkeypatch.setattr(st, '_motion', lambda *args: None)
+    st.process(base, None, 2/30, capture_stamp=100.+2/30)
+    assert st.status['mode'].endswith('_imu')
+    st.process(base, None, 0.4, capture_stamp=100.4)
+    assert not st.status['mode'].endswith('_imu')
+
+
+def test_uncalibrated_gyro_is_never_used_or_waited_for_even_with_visual_agreement():
+    st = CameraStabilizer(intrinsics(), camera_to_body=[0, 0, 0, 1])
+    base = scene()
+    for t in np.arange(100., 101.01, .025):
+        assert st.add_imu(dict(stamp_ns=round(t*1e9), angular_vel=[0, 0, 0]))
+    for index in range(30):
+        st.process(base, None, index/30, capture_stamp=100.+index/30)
+        assert not st.status['mode'].endswith('_imu')
+        assert st.status['imu_used_pct'] == 0
+        assert not st.needs_preview_imu(100.+index/30)
+
+
+def test_calibrated_gyro_cannot_start_blind_compensation_without_visual_validation(monkeypatch):
+    st = CameraStabilizer(intrinsics(), camera_to_body=[0, 0, 0, 1], imu_calibrated=True)
+    monkeypatch.setattr(st, '_motion', lambda *args: None)
+    monkeypatch.setattr(st, '_translation', lambda *args: None)
+    base = scene()
+    for t in np.arange(100., 101.01, .025):
+        st.gyro.add(t, [0, .3, 0])
+    for index in range(30):
+        assert st.process(base, None, index/30, capture_stamp=100.+index/30) is base
+        assert not st.status['mode'].endswith('_imu')
+        assert st.status['zoom'] == 1
+
+
+def test_gyro_does_not_interpolate_inside_a_long_sample_gap():
+    gyro = GyroBuffer(camera_to_body=[0, 0, 0, 1])
+    gyro.add(1., [0, .2, 0])
+    gyro.add(1.3, [0, .2, 0])
+    assert gyro.rotation(1.11, 1.14) is None
+
+
+def test_capture_clock_rollback_clears_old_epoch_and_recovers():
+    st = CameraStabilizer(intrinsics(), camera_to_body=[0, 0, 0, 1])
+    st.gyro.add(100., [0, 0, 0])
+    st.process(scene(), None, 0, capture_stamp=100.)
+    st.process(scene(), None, 1/30, capture_stamp=90.)
+    assert not st.gyro.samples
+    assert st.add_imu(dict(stamp_ns=90010000000, angular_vel=[0, 0, 0]))
+
+
+@pytest.mark.parametrize('axis', [0, 1, 2])
+@pytest.mark.parametrize('dropout', [False, True])
+def test_inertial_compensation_reduces_projected_rotation_without_double_correction(axis, dropout, monkeypatch):
+    st = CameraStabilizer(intrinsics(), camera_to_body=[0, 0, 0, 1], imu_calibrated=True)
+    frame_index = 0
+    if dropout:
+        observe_motion = st._motion
+        # Three missing frames are 100ms; real visual frames precede every gap.
+        monkeypatch.setattr(st, '_motion', lambda *args: None
+                            if frame_index % 10 in (4, 5, 6) else observe_motion(*args))
+    base, raw, stable, modes, models = scene(), [], [], [], []
+    k = np.array([[300., 0, 159.5], [0, 301., 119.5], [0, 0, 1.]])
+    frequency, amplitude = 1.8, math.radians(2)
+    next_sample = 0.
+    for i in range(120):
+        frame_index = i
+        t = i/30
+        while next_sample <= t+1e-9:  # 20 Hz, with no future gyro samples.
+            rate = np.zeros(3)
+            rate[axis] = amplitude*2*math.pi*frequency*math.cos(2*math.pi*frequency*next_sample)
+            st.gyro.add(100.+next_sample, rate)
+            next_sample += .05
+        angle = np.zeros(3)
+        angle[axis] = -amplitude*math.sin(2*math.pi*frequency*t)
+        image_motion = k @ cv2.Rodrigues(angle)[0] @ np.linalg.inv(k)
+        frame = cv2.warpPerspective(base, image_motion, (320, 240), borderMode=cv2.BORDER_REFLECT_101)
+        output = st.process(frame, None, t, capture_stamp=100.+t)
+        raw.append(marker_pose(frame))
+        stable.append(marker_pose(output))
+        modes.append(st.status['mode'])
+        models.append(st.status['motion_model'])
+    coordinate = {0: 1, 1: 0, 2: 2}[axis]
+    raw_jitter = np.std(np.diff(np.array(raw)[30:, coordinate]))
+    stable_jitter = np.std(np.diff(np.array(stable)[30:, coordinate]))
+    assert stable_jitter < raw_jitter*.4, (raw_jitter, stable_jitter)
+    assert sum(mode.endswith('_imu') for mode in modes) >= math.ceil(.9*len(modes))
+    if dropout:
+        assert models.count('gyro_bridge') >= 30
+
+
+def test_visual_roll_uses_the_image_center_with_off_center_intrinsics():
+    intr = intrinsics()
+    intr.update(ppx=140., ppy=95.)
+    with_k, without_k = CameraStabilizer(intr), CameraStabilizer()
+    base = scene()
+    for i in range(60):
+        angle = 3*math.sin(2*math.pi*1.7*i/30)
+        transform = cv2.getRotationMatrix2D((159.5, 119.5), angle, 1)
+        frame = cv2.warpAffine(base, transform, (320, 240), borderMode=cv2.BORDER_REFLECT_101)
+        calibrated = with_k.process(frame, None, i/30)
+        planar = without_k.process(frame, None, i/30)
+        np.testing.assert_allclose(marker_pose(calibrated)[:2], marker_pose(planar)[:2], atol=.5)
+
+
+def test_crop_constraints_hold_for_random_3d_rotations_and_translations():
+    st = CameraStabilizer(intrinsics())
+    st._shape = (240, 320)
+    st._prepare_camera(st._shape)
+    rng = np.random.default_rng(482)
+    xx, yy = np.meshgrid(np.linspace(0, 319, 13), np.linspace(0, 239, 9))
+    points = np.c_[xx.ravel(), yy.ravel(), np.ones(xx.size)]
+    for _ in range(400):
+        rotation = cv2.Rodrigues(rng.uniform(-.25, .25, 3))[0]
+        shift = rng.uniform(-200, 200, 2)
+        matrix, _, _ = st._bounded_transform(rotation, shift)
+        source = points @ np.linalg.inv(matrix).T
+        assert np.all(source[:, 2] > 0)
+        source = source[:, :2]/source[:, 2:]
+        assert np.all(source >= 2-1e-7)
+        assert np.all(source <= [317+1e-7, 237+1e-7])
+
+
+def test_filter_uses_capture_interval_instead_of_processing_jitter():
+    base = scene()
+    regular, delayed = CameraStabilizer(), CameraStabilizer()
+    for i in range(90):
+        t = i/30
+        frame = np.roll(base, round(12*math.sin(2*math.pi*1.8*t)), axis=1)
+        expected = regular.process(frame, None, t, capture_stamp=100.+t)
+        observed = delayed.process(frame, None, t+.01*math.sin(i*2), capture_stamp=100.+t)
+        np.testing.assert_array_equal(observed, expected)
+
+
+def test_translation_that_fits_the_frame_preserves_requested_rotation():
+    st = CameraStabilizer(intrinsics())
+    st._shape = (240, 320)
+    st._prepare_camera(st._shape)
+    rotation = cv2.Rodrigues(np.array([0., .12, 0.]))[0]
+    shift = np.array([-300*math.tan(.12), 0.])
+    matrix, _, applied = st._bounded_transform(rotation, shift)
+    np.testing.assert_allclose(applied, rotation, atol=1e-9)
+    points = np.array([[0, 0, 1], [319, 0, 1], [0, 239, 1], [319, 239, 1.]]) @ np.linalg.inv(matrix).T
+    points = points[:, :2]/points[:, 2:]
+    assert np.all(points >= 2) and np.all(points <= [317, 237])
+
+
+def brown_intrinsics():
+    return dict(intrinsics(), model="brown_conrady", coeffs=[-.2, .03, .002, -.001, .005])
+
+
+def test_camera_gyro_uses_optical_axes_without_reapplying_the_body_mount():
+    st = CameraStabilizer(intrinsics(), imu_time_offset_s=.02)
+    assert st.add_imu(dict(stamp_ns=1_000_000_000, angular_vel=[3, 2, 1]))
+    samples = [dict(stamp_ns=round(t*1e9), angular_vel=[.1, .2, .3])
+               for t in np.arange(10., 10.101, .005)]
+    assert st.add_camera_imu(samples) == len(samples)
+    assert len(st.gyro.samples) == len(samples)  # Old body-clock history is gone.
+    np.testing.assert_allclose(st.gyro.samples[0][1], [.1, .2, .3])
+    expected = cv2.Rodrigues(-np.array([.1, .2, .3])*.05)[0]
+    np.testing.assert_allclose(st.gyro.rotation(10.02, 10.07), expected, atol=1e-9)
+    assert not st.add_imu(dict(stamp_ns=11_000_000_000, angular_vel=[3, 2, 1]))
+    assert st.add_camera_imu([dict(stamp_ns=10_105_000_000, angular_vel=[.1, .2, .3])]) == 1
+    st.process(scene(), None, 0, capture_stamp=10.02)
+    assert st.status["imu_source"] == "d435i"
+    assert st.status["imu_sync"] == "sensor_clock"
+
+
+def test_brown_projection_matches_opencv_and_static_preview_is_exact():
+    st = CameraStabilizer(brown_intrinsics())
+    base = scene()
+    assert st.process(base, None, 0) is base
+    pixels = np.array([[3., 5.], [100., 200.], [318., 239.], [159., 119.]])
+    normalized = np.c_[(pixels[:, 0]-159.5)/300., (pixels[:, 1]-119.5)/301., np.ones(4)]
+    expected, _ = cv2.projectPoints(normalized, np.zeros(3), np.zeros(3), st._k, st._distortion)
+    np.testing.assert_allclose(st._distort(pixels), expected.reshape(-1, 2), atol=1e-9)
+    np.testing.assert_allclose(st._undistort(st._distort(pixels)), pixels, atol=1e-6)
+    for index in range(1, 5):
+        assert st.process(base, None, index/30) is base
+    assert st.status["gyro_geometry"]
+
+
+@pytest.mark.parametrize("model", ["ftheta", "unknown", "kannala_brandt4"])
+@pytest.mark.parametrize("zero_coefficients", [False, True])
+def test_unsupported_lens_models_use_visual_motion_instead_of_false_gyro(model, zero_coefficients):
+    intr = dict(brown_intrinsics(), model=model)
+    if zero_coefficients:
+        intr["coeffs"] = [0.]*5  # Fisheye with zero polynomial terms is not pinhole.
+    st = CameraStabilizer(intr)
+    st.add_camera_imu([dict(stamp_ns=t, angular_vel=[0, .2, 0])
+                       for t in (100_000_000_000, 100_035_000_000)])
+    base = scene()
+    assert st.process(base, None, 0, capture_stamp=100.) is base
+    frame = np.roll(base, 4, axis=0)
+    output = st.process(frame, None, 1/30, capture_stamp=100.+1/30)
+    assert not st.status["gyro_geometry"]
+    assert st.status["imu_frame"] == "no_intrinsics"
+    assert not st.status["mode"].endswith("_imu")
+    assert abs(marker_pose(output)[1]-marker_pose(base)[1]) < 2
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_camera_gyro_reduces_actual_brown_distorted_rotation(axis):
+    st = CameraStabilizer(brown_intrinsics())
+    base, raw, stable, used = scene(), [], [], []
+    h, w = base.shape[:2]
+    yy, xx = np.indices((h, w), dtype=np.float32)
+    k = np.array([[300., 0, 159.5], [0, 301., 119.5], [0, 0, 1.]])
+    rays = cv2.undistortPoints(np.c_[xx.ravel(), yy.ravel()].reshape(-1, 1, 2),
+                               k, np.array(brown_intrinsics()["coeffs"]))
+    rays = np.c_[rays.reshape(-1, 2), np.ones(h*w)]
+    amplitude, frequency, next_sample = math.radians(2), 1.8, 0.
+    for index in range(90):
+        t = index/30
+        samples = []
+        while next_sample <= t+1e-9:
+            rate = np.zeros(3)
+            rate[axis] = amplitude*2*math.pi*frequency*math.cos(2*math.pi*frequency*next_sample)
+            samples.append(dict(stamp_ns=round((100.+next_sample)*1e9), angular_vel=rate))
+            next_sample += .005  # D435i 200 Hz, no future sample.
+        st.add_camera_imu(samples)
+        angle = np.zeros(3)
+        angle[axis] = -amplitude*math.sin(2*math.pi*frequency*t)
+        source = rays @ cv2.Rodrigues(angle)[0] @ k.T
+        source = (source[:, :2]/source[:, 2:]).reshape(h, w, 2).astype(np.float32)
+        frame = cv2.remap(base, source, None, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT_101)
+        output = st.process(frame, None, t, capture_stamp=100.+t)
+        raw.append(marker_pose(frame))
+        stable.append(marker_pose(output))
+        used.append(st.status["mode"].endswith("_imu"))
+    coordinate = {0: 1, 1: 0, 2: 2}[axis]
+    raw_jitter = np.std(np.diff(np.array(raw)[30:, coordinate]))
+    stable_jitter = np.std(np.diff(np.array(stable)[30:, coordinate]))
+    assert stable_jitter < raw_jitter*.4, (raw_jitter, stable_jitter)
+    assert sum(used) >= .9*len(used)
+
+
+@pytest.mark.parametrize("model", ["brown_conrady", "modified_brown_conrady", "inverse_brown_conrady"])
+def test_brown_compensation_uses_one_sampling_pass_and_keeps_all_pixels_inside_source(model, monkeypatch):
+    st = CameraStabilizer(dict(brown_intrinsics(), model=model))
+    image = np.full((240, 320, 3), 100, np.uint8)
+    assert st.process(image, None, 0) is image
+    remap, calls = cv2.remap, []
+    def sampled(color, source, unused, interpolation):
+        calls.append((color, source))
+        assert source.min() >= 2-1e-4
+        assert np.all(source <= [317+1e-4, 237+1e-4])
+        return remap(color, source, unused, interpolation)
+    monkeypatch.setattr(cv2, "remap", sampled)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("BGR must not be undistorted and warped separately")
+    monkeypatch.setattr(cv2, "warpPerspective", forbidden)
+    rng = np.random.default_rng(51)
+    for _ in range(30):
+        rotation = cv2.Rodrigues(rng.uniform(-.2, .2, 3))[0]
+        matrix, _, _ = st._bounded_transform(rotation, rng.uniform(-120, 120, 2))
+        output = st._render(image, matrix)
+        assert output.min() > 0
+    assert len(calls) == 30
+    assert all(color is image for color, _ in calls)
+
+
+@pytest.mark.parametrize("model", ["modified_brown_conrady", "inverse_brown_conrady"])
+def test_sdk_brown_variants_use_the_sdk_projection_and_round_trip(model):
+    intr = dict(brown_intrinsics(), model=model)
+    st = CameraStabilizer(intr)
+    st.process(scene(), None, 0)
+    pixels = np.array([[0., 0.], [319., 0.], [0., 239.], [319., 239.], [80., 190.]])
+    reference = []
+    # Scalar reference transcribed from librealsense rs2_project_point_to_pixel;
+    # inverse Brown deliberately uses the SDK convention, not cv2.projectPoints.
+    for u, v in pixels:
+        x, y = (u-intr["ppx"])/intr["fx"], (v-intr["ppy"])/intr["fy"]
+        r2 = x*x+y*y
+        radial = 1+intr["coeffs"][0]*r2+intr["coeffs"][1]*r2*r2+intr["coeffs"][4]*r2*r2*r2
+        x, y = x*radial, y*radial
+        dx = x+2*intr["coeffs"][2]*x*y+intr["coeffs"][3]*(r2+2*x*x)
+        dy = y+2*intr["coeffs"][3]*x*y+intr["coeffs"][2]*(r2+2*y*y)
+        reference.append([dx*intr["fx"]+intr["ppx"], dy*intr["fy"]+intr["ppy"]])
+    distorted = st._distort(pixels)
+    np.testing.assert_allclose(distorted, reference, atol=1e-9)
+    np.testing.assert_allclose(st._undistort(distorted), pixels, atol=1e-6)
+    assert st._calibrated_k
+
+
+def test_distorted_motion_does_not_apply_phase_correlation_in_the_wrong_pixel_coordinates(monkeypatch):
+    st = CameraStabilizer(brown_intrinsics())
+    st.process(scene(), None, 0)
+    monkeypatch.setattr(st, "_motion", lambda *args: None)
+    frame = np.roll(scene(), 8, axis=1)
+    assert st.process(frame, None, 1/30) is frame
+    assert st.status["motion_model"] == "none"

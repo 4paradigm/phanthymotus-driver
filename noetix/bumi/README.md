@@ -188,16 +188,30 @@ sudo systemctl start noetix-video-capture.service
 将 `camera_preview` 加入画布，点击“查看数据流”打开 640×480 JPEG 预览
 （`/<namespace>/camera/preview`）。在侧栏 `camera` 的齿轮中设置“预览防抖”
 （`stabilize`，默认关闭）。运行控制时先停止控制再保存，无需重启驱动。
-开启后按补偿量调整裁剪，最多仍为四边各约 9%。画面稳定后逐步恢复视野，无需变换时直接复用原始 JPEG。
-默认使用 `state` 的机体陀螺与视觉估计的三轴旋转（横滚、俯仰、偏航）匹配时间差，不要求必须有横滚。
-开启后，可先在有纹理的固定背景前做几次轻微、速度不同的转动。`STABILIZATION` 日志里的
-`imu_sync=locked` 表示本次运行锁定了 `imu_offset_ms`，`mode` 带 `_imu` 表示当前使用了陀螺补偿。
-同步条件不足时继续使用已有偏移及视觉检查；陀螺不可用时回退视觉防抖。
+默认以分区背景光流估计平移和小角度横滚，深度仅帮助排除近处移动物体。
+静止启动时直接复用原始 JPEG；检测到运动后固定裁掉四边各约 6%，直到关闭防抖或轨迹重置。
+首次检测到运动时视野会缩小一次，之后不随每一步反复缩放。补偿超过裁剪预算时降低补偿量，
+日志中的 `crop_limited=true` 表示仍会有残余抖动。RGB 仅重采样一次，不做多帧混合或锐化。
+同一 RealSense 管线同时请求 D435i 自带的 200 Hz 陀螺仪，以 SDK 的 gyro→RGB 外参转换角速度，
+不再使用 20 Hz、读取完成时刻打戳的机体 `state/imu` 做预览防抖。相机回调保存高频角速度，
+视频队列只保留最新一组 RGB-D，不等待未来 IMU。gyro 启动或外参读取失败时仍可使用视觉防抖。
+启动时请求 SDK 的共同 `global_time`，只有 RGB 和 gyro 都进入该时间域才允许融合；
+同名 `hardware_clock` 不作为同步证明，预热期间保持视觉防抖。RGB 的曝光中点由 SDK 的双时间元数据修正，
+元数据缺失、时间域不一致、时间回退或数据断流时清除惯性历史并回退视觉。
+陀螺仍须通过背景光流验证，最多跨越 150 ms 的短暂视觉丢失；不会长时间仅靠积分稳像。
+`imu_source`、`imu_capture`、`imu_domain`、`imu_clock` 显示采样来源及回退原因；`mode` 带 `_imu`
+且 `imu_frame=used` 才表示角速度实际参与了本帧补偿，不能只看设备是否支持 IMU。
 
 `camera_preview` 仅供观看。VOP、导航和测量继续连接 `camera` 和 `depth`，使用原始对齐的 RGB-D 和标定。
 
-部署默认值和标定参数见 [config.yaml](config.yaml) 的 `plugins.camera`。修改 `stabilization` 后需重启驱动，
-自动同步只估计时间偏移。使用实测安装外参和固定偏移时设置 `imu_calibrated: true`，该配置优先于自动同步。
+部署默认值见 [config.yaml](config.yaml) 的 `plugins.camera`。修改 `stabilization` 后需重启驱动。
+`imu_time_offset_s` 仅供实测后的额外时间偏移，默认 0；不在线猜测 USB 到达延迟或安装姿态。
+旧 `camera_to_body`、`imu_calibrated`、`imu_auto_sync` 参数仅保留算法 API 兼容，
+相机预览的 D435i 输入使用自身外参和时钟，不依赖这些机体参数。
+支持无畸变和 SDK 的 Brown-Conrady 系列 RGB 内参；将镜头投影与防抖合成一次重采样，
+其他非零畸变模型回退视觉，不将镜头畸变误当作机体旋转。
+普通 EIS 不能恢复曝光期间的运动模糊，也不能同时消除不同深度景物的平移视差。
+若原始帧已有方向性拖影，应另行对照短曝光与光照；滚动快门校正需要行读出时间和更高频同步角速度。
 
 ## `camera` / `depth` 声明自己的镜头参数（`motus.camera/1`）
 
