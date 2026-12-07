@@ -5516,6 +5516,7 @@ class AutoChargingPlugin:
         "charge_start": ([], "启动自主充电流程（导航至充电桩并插枪）"),
         "charge_stop": ([], "停止自主充电（导航中停止导航；充电中拔枪结束）"),
         "reset": ([], "失败复位（在 charge_stop 之后调用，恢复 Idle 状态）"),
+        "state": ([], "读取原厂 MQTT 回充状态，未收到有效状态时返回 unknown"),
     }
 
     TRIGGERS = {"charge_start": "AutoChargingCommand_START",
@@ -5653,6 +5654,9 @@ class AutoChargingPlugin:
             return self._stop_charge(active_only=True)
         if action == "info":
             return {"state": "ready"}
+        if action == "state":
+            _, state = self.nodes.auto_charging_sample()
+            return {"auto_charging": state} if state else {"state": "unknown"}
         if action == "charge_start":
             return self._start_charge()
         if action == "charge_stop":

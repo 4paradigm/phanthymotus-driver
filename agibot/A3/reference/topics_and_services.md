@@ -146,7 +146,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 
 ### MQTT skill state
 
-The MDU publishes `SkillPilotState` on AimRT channel `/skill/pilot/state` through its broker on port `1883`. The driver subscribes to `/channel/%2Fskill%2Fpilot%2Fstate/pb%3Aaimdk.protocol.SkillPilotState`. `skill_play.state` reads the decoded snapshot. For `auto_charging`, a fresh `Charging` sample completes docking, and a fresh `Idle` or `Finished` sample confirms stopping.
+The MDU publishes `SkillPilotState` on AimRT channel `/skill/pilot/state` through its broker on port `1883`. The driver subscribes to `/channel/%2Fskill%2Fpilot%2Fstate/pb%3Aaimdk.protocol.SkillPilotState`. `skill_play.state` reads the decoded snapshot. `auto_charging.state` returns the current `auto_charging` enum, or `{"state":"unknown"}` when feedback is missing or more than five seconds old. A fresh `Charging` sample completes docking, and a fresh `Idle` or `Finished` sample confirms stopping.
 
 ## Documented but not wired
 

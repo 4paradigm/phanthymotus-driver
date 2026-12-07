@@ -3791,15 +3791,19 @@ class RpcDispatchTests(unittest.TestCase):
                 self.assertEqual(result["waypoint_id"], original["waypoint_id"])
             self.assertEqual(waypoints(spatial, {})["waypoints"], [])
 
-    def test_auto_charging_only_exposes_control_actions(self):
+    def test_auto_charging_exposes_read_only_state_query(self):
         charging = find_plugin(self.plugins, "auto_charging")
         schema = charging.get_tool()["inputSchema"]
-        self.assertEqual(schema["properties"]["action"]["enum"], ["charge_start", "charge_stop", "reset"])
+        self.assertEqual(schema["properties"]["action"]["enum"], ["charge_start", "charge_stop", "reset", "state"])
         self.assertEqual(schema["x-resource"], "base")
         self.assertEqual(schema["x-completion"]["actions"], ["charge_start", "charge_stop"])
         self.assertEqual(schema["x-hooks"]["on_interrupt_motion"]["action"], "interrupt_charge")
-        with self.assertRaisesRegex(ValueError, "unknown action 'state'"):
-            charging.dispatch("state", {})
+        self.assertEqual(charging.dispatch("state", {}), {"state": "unknown"})
+        self._charging_status("Navigating")
+        self.assertEqual(charging.dispatch("state", {}), {"auto_charging": "AutoChargingState_Navigating"})
+        self.nodes._skill_status_received_at -= 6
+        self.assertEqual(charging.dispatch("state", {}), {"state": "unknown"})
+        self.assertEqual(self.transport.calls, [])
 
     def _charging_status(self, state):
         with self.nodes.lock:
