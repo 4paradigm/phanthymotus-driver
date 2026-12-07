@@ -289,7 +289,7 @@ def test_preview_card_keeps_camera_and_depth_geometry_unchanged(capture, initial
         intr = dict(width=640, height=480, fx=600., fy=601., ppx=320., ppy=240.,
                     coeffs=[0.] * 5, model='none')
         plugin._intrinsics = {'color': intr, 'depth': intr}
-    from common.camera_info import parse
+    from common.camera_info import for_topic, parse
     tools = {tool['name']: tool for tool in plugin.get_tools()}
     assert tools['camera']['configSchema']['properties']['stabilize']['default'] is False
     assert 'configSchema' not in tools['depth'] and 'configSchema' not in tools['camera_preview']
@@ -300,6 +300,18 @@ def test_preview_card_keeps_camera_and_depth_geometry_unchanged(capture, initial
     before = {name: plugin.dispatch('info', {'_tool_name': name}) for name in raw_outputs}
     preview_output = [{'topic': '/robot/camera/preview', 'format': 'image/jpeg'}]
     assert tools['camera_preview']['topic_out'] == preview_output
+    preview_before = plugin.dispatch('info', {'_tool_name': 'camera_preview'})['camera_info']
+    assert len(preview_before) == 1
+    declaration = for_topic(preview_before, preview_output[0]['topic'])
+    assert declaration is not None
+    assert declaration.id == 'noetix/bumi/camera_color/stabilized'
+    assert declaration.id != parse(before['depth']['camera_info'][0]).id
+    assert declaration.format == 'image/jpeg'
+    assert (declaration.width, declaration.height) == (640, 480)
+    assert not declaration.known
+    assert declaration.source == declaration.distortion_model == 'unknown'
+    assert declaration.K is declaration.D is None
+    assert declaration.half_fov_rad is declaration.half_fov_v_rad is None
     for enabled in (True, False):
         assert plugin.dispatch('config', {'_tool_name': 'camera', 'stabilize': enabled}) == {
             'state': 'configured', 'stabilize': enabled}
@@ -315,7 +327,7 @@ def test_preview_card_keeps_camera_and_depth_geometry_unchanged(capture, initial
         preview = plugin.dispatch('info', {'_tool_name': 'camera_preview'})
         assert preview['topic_out'] == preview_output
         assert preview['stabilize'] is enabled
-        assert 'camera_info' not in preview
+        assert preview['camera_info'] == preview_before
     assert plugin.dispatch('config', {'stabilize': 'false'})['state'] == 'error'
     assert plugin._stabilize is False
     assert plugin.dispatch('config', {'_tool_name': 'depth', 'stabilize': True}) is None

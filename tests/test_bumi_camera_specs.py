@@ -55,6 +55,7 @@ from common.camera_info import (  # noqa: E402
 
 COLOR_TOPIC = "/bumi/camera/color"
 DEPTH_TOPIC = "/bumi/camera/depth"
+PREVIEW_TOPIC = "/bumi/camera/preview"
 
 
 def _color_intrinsics(**overrides):
@@ -83,6 +84,29 @@ def test_both_ports_declare_something_a_consumer_can_parse():
 
 def test_an_unknown_port_declares_nothing_rather_than_guessing():
     assert camera_specs.declare("lidar", "/bumi/lidar", "sensor/lidar") == []
+
+
+@pytest.mark.parametrize("runtime_intrinsics", [False, True])
+def test_preview_declares_distinct_unknown_geometry(runtime_intrinsics):
+    intrinsics = _color_intrinsics() if runtime_intrinsics else None
+    declarations = camera_specs.declare(
+        "camera_preview", PREVIEW_TOPIC, "image/jpeg", intrinsics)
+    assert len(declarations) == 1
+    info = for_topic(declarations, PREVIEW_TOPIC)
+    assert info is not None
+    assert info.id == "noetix/bumi/camera_color/stabilized"
+    assert info.format == "image/jpeg"
+    assert (info.width, info.height) == (640, 480)
+    assert not info.known
+    assert info.source == info.distortion_model == "unknown"
+    assert info.K is info.D is None
+    assert info.half_fov_rad is info.half_fov_v_rad is None
+    assert info.pipeline[0] == "noetix/bumi/camera_color"
+    assert info.pipeline[-1] == info.id
+    for tool, topic, fmt in (("camera", COLOR_TOPIC, "image/jpeg"),
+                             ("depth", DEPTH_TOPIC, "image/depth-zlib")):
+        raw = parse(camera_specs.declare(tool, topic, fmt, intrinsics)[0])
+        assert info.id != raw.id
 
 
 def test_the_colour_fallback_is_narrower_than_intels_published_angle():

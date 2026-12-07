@@ -203,6 +203,11 @@ sudo systemctl start noetix-video-capture.service
 且 `imu_frame=used` 才表示角速度实际参与了本帧补偿，不能只看设备是否支持 IMU。
 
 `camera_preview` 仅供观看。VOP、导航和测量继续连接 `camera` 和 `depth`，使用原始对齐的 RGB-D 和标定。
+预览的 `info().camera_info` 声明 `motus.camera/1`，使用独立的
+`noetix/bumi/camera_color/stabilized` ID。由于防抖可能逐帧改变像素映射和裁剪，
+其 `source`、`distortion_model` 为 `unknown`，`K`、`D` 和水平/垂直视场角为 `null`；
+不能套用原始 RGB 的标定。防抖关闭时也保留这份声明，切换开关后无需重启下游来刷新它。
+当前仅提供 RGB 预览防抖，没有配对的防抖深度输出；预览不能与原始 `depth` 组成 RGB-D 对。
 
 部署默认值见 [config.yaml](config.yaml) 的 `plugins.camera`。修改 `stabilization` 后需重启驱动。
 `imu_time_offset_s` 仅供实测后的额外时间偏移，默认 0；不在线猜测 USB 到达延迟或安装姿态。

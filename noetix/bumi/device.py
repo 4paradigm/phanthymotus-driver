@@ -2857,9 +2857,8 @@ class CameraPlugin:
             info = {"state": "running"}
             if outputs:
                 info["topic_out"] = outputs
-                if tool_name != "camera_preview":
-                    info["camera_info"] = self._camera_info(
-                        tool_name, outputs[0]["topic"], outputs[0]["format"])
+                info["camera_info"] = self._camera_info(
+                    tool_name, outputs[0]["topic"], outputs[0]["format"])
                 if tool_name != "depth":
                     info["stabilize"] = self._stabilize
                     info["stabilization"] = (dict(self._stabilization_status)
