@@ -40,12 +40,13 @@ WORKDIR /work
 
 FROM runtime-dependencies AS model-builder
 ARG S10_DEPTH_MODEL_URL
-COPY monocular_depth.py /work/deep_robotics/s10_pro/
 COPY requirements-build.txt /tmp/s10-pro-build-requirements.txt
+RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/s10-pro-build-requirements.txt \
+    && rm /tmp/s10-pro-build-requirements.txt
+COPY monocular_depth.py /work/deep_robotics/s10_pro/
 RUN python3 /work/deep_robotics/s10_pro/monocular_depth.py \
-        --download-url "${S10_DEPTH_MODEL_URL}" --output /tmp/source-model.onnx \
-    && pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/s10-pro-build-requirements.txt \
-    && python3 -m deep_robotics.s10_pro.monocular_depth --source-model /tmp/source-model.onnx
+        --download-url "${S10_DEPTH_MODEL_URL}" --output /tmp/source-model.onnx
+RUN python3 -m deep_robotics.s10_pro.monocular_depth --source-model /tmp/source-model.onnx
 
 FROM runtime-dependencies
 COPY --from=model-builder /work/deep_robotics/s10_pro/resource/models/ /work/deep_robotics/s10_pro/resource/models/
