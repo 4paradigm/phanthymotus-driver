@@ -153,7 +153,11 @@ plugins:
     home_pose_deg: {yaw_deg: 0.0, pitch_deg: 0.0}
 
   vision_pick_and_drop:
-    enabled: true
+    # Off, and absent from driver.yaml, until the ready pose, tool point,
+    # camera mount and finger size are measured and a low-speed run passes on
+    # the robot (pick_place/README.md, "上机前"). Until then enable it only in a
+    # throwaway test container.
+    enabled: false
     # Only the right arm and gripper were measured (2026-12-04); the left arm
     # is under repair.
     side: right

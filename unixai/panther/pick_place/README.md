@@ -166,6 +166,15 @@ width_mm = 44.5 + 53.8 × cos(0.22 + 2.51 × position)
 
 ## 上机前
 
+卡片默认关闭（`config.yaml` 中 `enabled: false`），也不在 `driver.yaml` 中列出，
+以免未经真机验证的运动随镜像发布。测量时只在临时测试容器（`run-pr-image.sh` 启动的）里打开：
+
+```bash
+docker exec embodied-unixai-panther sed -i \
+  '/^  vision_pick_and_drop:/,/enabled:/s/enabled: false/enabled: true/' /work/config.yaml
+docker restart embodied-unixai-panther
+```
+
 以下各项需要在真机上测量，未完成时卡片会拒绝或精度未知：
 
 1. **预备姿态**：用 `arm_control` 低速找一个手抬离底座、夹爪可以安全开合、又不挡头部相机视线的姿态，
@@ -176,6 +185,7 @@ width_mm = 44.5 + 53.8 × cos(0.22 + 2.51 × position)
    用一个已知位置的标记物测出偏移，填入 `camera.estimated_body_mount`，所有使用相机位姿的卡片同时受益。
 4. **手指尺寸**：量出指尖附近手指沿闭合方向的厚度和横向宽度，更新 `finger_thickness_mm`、`finger_width_mm`。
 5. 首次搬运用低速（如 `joint_speed_deg_s: 5`、`linear_speed_mm_s: 15`）和硬质、宽 3～6 cm 的物体。
+6. 以上都通过后，提交测得的值，把 `enabled` 改为 `true`，并在 `driver.yaml` 的 `cards` 中列出本卡片。
 
 ## 生命周期
 

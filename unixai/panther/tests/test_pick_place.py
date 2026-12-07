@@ -549,6 +549,12 @@ class PluginTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             PickPlacePlugin(self.device, {"finger_width_mm": 0}, lambda *a: None, inputs=FakeInputs(None))
 
+    def test_card_stays_off_and_unlisted_until_validated_on_the_robot(self):
+        import yaml
+        config = yaml.safe_load((ROOT / "config.yaml").read_text())
+        self.assertIs(config["plugins"]["vision_pick_and_drop"]["enabled"], False)
+        self.assertNotIn("vision_pick_and_drop", (ROOT / "driver.yaml").read_text())
+
     def test_observe_does_not_move_without_observation_pose(self):
         result = self.observe()
         self.assertTrue(result["ok"])
@@ -626,6 +632,39 @@ class PluginTests(unittest.TestCase):
         self.assertTrue(result["recovery_required"])
         self.assertIn("recovery_message", result)
         self.assertEqual(self.device.calls[-1], ("release",))
+
+    def test_stop_mid_transfer_reports_cancelled_and_restores_the_arm(self):
+        self.observe()
+        moves, during, stopped = [], [], []
+
+        def gate(cancel):
+            moves.append(1)
+            if len(moves) == 5:  # after the pick descent and close
+                during.append(self.plugin.start())
+                stopper = threading.Thread(target=lambda: stopped.append(self.plugin.stop()))
+                stopper.start()
+                during.append(stopper)
+                cancel.wait(5)
+
+        self.device.trajectory_gate = gate
+        self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0], "start_point_y": self.pick[1],
+                                         "target_point_x": self.place[0], "target_point_y": self.place[1],
+                                         "confirm_motion": True})
+        _, status, result, _ = self.wait()
+        busy, stopper = during
+        stopper.join(5)
+        self.assertEqual(busy["state"], "error")
+        self.assertEqual(stopped, [{"state": "idle"}])
+        self.assertEqual(status, "cancelled")
+        self.assertTrue(result["recovery_required"])
+        self.assertIsNone(self.device.claimed)
+        self.assertEqual(self.device.calls[-1], ("release",))
+        self.assertEqual(self.plugin.dispatch("grab_to", {"start_point_x": self.pick[0],
+                                                          "start_point_y": self.pick[1],
+                                                          "target_point_x": self.place[0],
+                                                          "target_point_y": self.place[1],
+                                                          "confirm_motion": True})["code"],
+                         "OBSERVATION_REQUIRED")
 
 
 class InputTests(unittest.TestCase):

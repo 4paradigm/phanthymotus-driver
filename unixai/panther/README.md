@@ -23,8 +23,9 @@ required for discovery.
 - Manipulation: `vision_pick_and_drop` observes a table with the head RGB-D
   camera and VOP, then picks and places one object top-down with the right arm
   and gripper. Same MCP/ACP contract as RealMan RM75's card; see
-  [pick_place/README.md](pick_place/README.md). Transfers are refused until a
-  measured `ready_joints_deg` pose is configured.
+  [pick_place/README.md](pick_place/README.md). It stays disabled and out of
+  `driver.yaml` until its calibration and a low-speed run pass on the robot;
+  transfers are also refused until a measured `ready_joints_deg` is configured.
 
 The audio cards run in separate domain-42 processes and use the host PulseAudio
 server; they never open ALSA devices directly. `PANTHER_PULSE_SERVER=auto`
@@ -447,6 +448,8 @@ put the degree range first so narrow cards show the safety limit. The old
 ## Deliberately deferred
 
 - Continuous 50 Hz dual-arm servo: watchdog/hold behavior needs a hardware test.
+- `vision_pick_and_drop`: ready pose, tool point, camera mount, finger size and
+  a low-speed first run need a hardware test before it is enabled.
 - Emergency-stop card: no trustworthy ROS emergency-stop state or command was
   identified. Driver `stop` actions are not represented as hardware e-stop.
 
