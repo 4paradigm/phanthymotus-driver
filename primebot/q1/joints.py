@@ -3,6 +3,7 @@
 import json
 import math
 import multiprocessing
+import os
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -10,8 +11,8 @@ from threading import Lock
 
 INTERVAL = 0.05
 STALE_AFTER = 1.0
-SOURCE = "/aima/hal/joint/state"
-IMU_SOURCE = "/aima/hal/imu/state"
+SOURCE = os.environ.get("Q1_JOINT_TOPIC", "/aima/hal/joint/state")
+IMU_SOURCE = os.environ.get("Q1_IMU_TOPIC", "/aima/hal/imu/state")
 IMU_STALE_AFTER = 0.5
 STAMP_STALE_AFTER = 1.5
 STAMP_MAX_FUTURE = 5.0
@@ -130,6 +131,7 @@ class JointsCard:
 
         self.message_type = String
         self.expected = model_joint_names()
+        self.model_path = os.environ.get("Q1_MODEL_PATH", "/opt/phanthy-motus/models/q1/q1_v3.urdf")
         self.topic = f"/{namespace}/state/joints"
         self.output = [{"topic": self.topic, "format": "sensor/skeleton"}]
         self.node = Node("primebot_q1_joints", context=ros.ctx_core)
@@ -151,7 +153,9 @@ class JointsCard:
 
         return [tool("joints", "sensor", "启元 Q1 实时关节骨架，只读，角度单位 rad。",
                      action_schema({"info": ([], "关节状态与数据话题")}, {}),
-                     topic_out=self.output)]
+                     topic_out=self.output),
+                tool("model", "resource", "本地 Q1 运动学骨架，不含实体外形",
+                     {"type": "object", "properties": {"topic": {"type": "string"}}})]
 
     def start(self):
         self.reader.start()
@@ -228,6 +232,9 @@ class JointsCard:
                 self.publisher.publish(self.message_type(data=json.dumps(self._payload(), allow_nan=False)))
 
     def dispatch(self, action, args):
+        if action == "model":
+            from skeleton_model import skeleton_model
+            return skeleton_model(self.model_path, self.expected)
         if action not in ("start", "stop", "info", "status", "joints"):
             return None
         with self.lock:

@@ -1,5 +1,7 @@
 # PrimeBot Q1 Explorer Bundle
 
+Jetson 板外接入与原版 Core 实时骨架说明见 [JETSON.md](JETSON.md)。新入口恢复仅运动学的 `model` 资源，不含实体 mesh，也不修改前端。
+
 `battery` is a read-only sensor card. Add **PrimeBot Q1 Explorer Bundle → battery** on the
 canvas and open its data stream to see live battery readings. From driver startup the card
 publishes JSON on `/primebot_q1/battery` (`data/json`) every 0.5 s.
@@ -56,7 +58,7 @@ docker run --rm --network none \
 
 ## joints card
 
-Read-only 22-joint skeleton stream. No model/URDF resource is served.
+Read-only 22-joint skeleton stream. The `model` resource serves only kinematics from an operator-installed local URDF; visual meshes are stripped. No vendor model is distributed in Git or the image.
 
 - `joints` publishes `sensor/skeleton` at 20 Hz on `/primebot_q1/state/joints`. Joints are matched by name; `idx` is the position in the full kinematic joint list (fixed joints included, e.g. `right_shoulder_pitch_joint` = 19).
 - Each frame carries `q` (rad), `dq`, `tau`, coil/motor temperature, source stamp, `source_age_s`, transport and `waiting/live/stale/error`. A frame is `live` only when the received sample and the vendor header stamp are both fresh (stamp ≤ 1.5 s old); zero/invalid stamps and republished old frames are rejected with joints withheld.
@@ -82,6 +84,6 @@ The joints-specific delta over the expression build is about 3.4 MB: the iceoryx
 
 ### Verification
 
-24 local contract tests pass (`test_joints.py` 13, `test_dual.py` 8, `test_deploy_contract.py` 3). On a Q1, official mode: `state=live`, 22 joints, `transport=iceoryx`, IMU live, source age ~0.14 s.
+27 current offline tests pass (joints 12, dual 8, deployment 2, reader startup 2, Jetson/skeleton 3). Prior Q1 on-device result: `state=live`, 22 joints, `transport=iceoryx`, IMU live, source age ~0.14 s. This is not a Jetson hardware result; see JETSON.md for the remaining checks.
 
 Not verified yet: the ROS 2 path under low-level development mode on this firmware; elbow-angle accuracy against the physical arm; full-mesh/overlay rendering (Core front-end change, not part of this driver).

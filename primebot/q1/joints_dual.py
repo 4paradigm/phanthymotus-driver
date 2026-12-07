@@ -93,6 +93,8 @@ def read_dual(domain, output, stopping, expected):
     from joints import decode_joints, decode_orientation
 
     forced = os.environ.get("Q1_JOINT_TRANSPORT", "auto")
+    if forced not in ("auto", "iceoryx", "ros2"):
+        raise ValueError("Q1_JOINT_TRANSPORT must be auto, iceoryx or ros2")
     use_iox = forced in ("auto", "iceoryx")
     use_ros = forced in ("auto", "ros2")
 
@@ -114,9 +116,9 @@ def read_dual(domain, output, stopping, expected):
         attitude["ros2"] = (time.monotonic(), decode_orientation(msg))
 
     if use_ros:
-        node.create_subscription(JointStateArray, "/aima/hal/joint/state", ros_joints,
+        node.create_subscription(JointStateArray, os.environ.get("Q1_JOINT_TOPIC", "/aima/hal/joint/state"), ros_joints,
                                  qos_profile_sensor_data)
-        node.create_subscription(Imu, "/aima/hal/imu/state", ros_imu, qos_profile_sensor_data)
+        node.create_subscription(Imu, os.environ.get("Q1_IMU_TOPIC", "/aima/hal/imu/state"), ros_imu, qos_profile_sensor_data)
 
     reader = None
     pipe = None

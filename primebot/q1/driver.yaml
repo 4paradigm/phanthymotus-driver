@@ -12,3 +12,4 @@ build_context_extras:
 cards:
   - { name: battery, type: sensor }
   - { name: joints, type: sensor }
+  - { name: model, type: resource }
