@@ -29,7 +29,9 @@
 
 ### base_servo
 
-接Navi `control/velocity`，`start(input_topic,dry_run)`，默认 `/actucore/navi/cmd`、dry_run=true。声明 `motus.control/1`，twist六轴[vx,vy,vz,wx,wy,wz]，仅执行vx/vy/wz。使用共享ControlSink校验序列、轴数、限幅、步长、观测年龄≤500ms、TTL≤500ms、未来容差50ms；300ms指令看门狗与100ms硬件看门狗。按expected_hz取最新命令，不重放暂停队列，不延长原指令TTL。pause停车、resume只收新指令；停车未确认保留资源。
+接Navi `control/velocity`，`start(input_topic,dry_run,confirm_motion)`，默认 `/actucore/navi/cmd`、dry_run=true。声明 `motus.control/1`，twist六轴[vx,vy,vz,wx,wy,wz]，仅执行vx/vy/wz。使用共享ControlSink校验序列、轴数、限幅、步长、观测年龄≤500ms、TTL≤500ms、未来容差50ms；300ms指令看门狗与100ms硬件看门狗。按expected_hz取最新命令，不重放暂停队列，不延长原指令TTL。pause停车、resume只收新指令；停车未确认保留资源。实控start/resume必须本次提供confirm_motion=true；原厂导航/工作流空闲，且ObserveStatus确认底盘自主模式、静止、estop=false/fault=false后才创建或恢复订阅。检查超时、缺失或拒绝不激活实控，dry_run不要求确认、不发硬件RPC。此为一次启动的人工确认加原厂状态准入，不是虚构的Y1运动使能API，也不是原子硬件租约；其他控制端并发协作仍需实机验收。
+
+控制链使用独立1秒HTTP超时，不继承通用50秒worker超时。ControlSink看门狗回调仅清零本地指令、标记待停；Drive/Stop/ObserveStatus在控制锁外通过单一I/O通道顺序执行。stop/pause先标记暂停/终止，再至多等待I/O锁150ms；已阻塞则返回stop_outcome_unconfirmed并保留资源。获得通道后Stop和状态查询各受1秒传输超时限制，线程退出检查200ms；未确认停车/线程退出前不释放资源，需重试stop。info不等待生命周期锁；配置和resume不能绕过未完成停车。硬件Drive仍带100ms看门狗和绝对过期时间；HTTP超时并不能取消已经送到板端的RPC，不将超时解释为停车完成。
 
 ### arm_gesture
 
@@ -66,7 +68,7 @@ Dockerfile只增加该卡片源文件，协议增加约1.2KB的Servo/BinarySenso
 - `stop_nav()`、`get_pose()`、`get_localization_quality()`、info/action_status。
 - Y1补充 `relocalize(x,y,yaw,timeout_ms)`，初始位姿可选，timeout1000–120000ms。
 
-按照本驱动的接口约定，不增加逐动作confirm/confirm_motion：平台按actuator策略处理确认，CanvasCard仅在显式start后允许执行；开启卡片不等于每个动作都经过一次新的人工确认。底层不会制造用户确认值。同机进程仍能直接调用MCP控制已开启卡片；loopback绑定阻止LAN直接连接，但不隔离本机用户/root。不要将该端口代理、端口转发或SSH隧道开放给不可信调用者，不能把生命周期或地图密码当网络认证。
+离散运动卡沿用现有画布接口，不增加逐动作confirm/confirm_motion；连续实控base_servo另要求每次start/resume确认（见上）：平台按actuator策略处理确认，CanvasCard仅在显式start后允许执行；开启卡片不等于每个动作都经过一次新的人工确认。底层不会制造用户确认值。同机进程仍能直接调用MCP控制已开启卡片；loopback绑定阻止LAN直接连接，但不隔离本机用户/root。不要将该端口代理、端口转发或SSH隧道开放给不可信调用者，不能把生命周期或地图密码当网络认证。
 
 受保护建图、删除地图/标记保留天轶的password参数，但**没有默认密码**。部署时在私有 `plugins.controlled_spatial.password` 或卡片共享配置中设置；未配置或清空时拒绝受保护操作。configSchema和输入字段均标记password/sensitive，不返回配置值作为schema默认，不在info或worker请求中携带密码。升级后应重新设置私有密码，清理旧画布中可能保留的旧值。导航与地图操作仍受资源互斥、原厂空闲/定位状态和真实终态约束。
 

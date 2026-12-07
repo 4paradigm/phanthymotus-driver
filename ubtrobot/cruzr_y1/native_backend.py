@@ -97,6 +97,15 @@ class NativeBackend:
             if 'current' not in reply:
                 raise RuntimeError('chassis_status_stale')
             return reply['current']
+        if method == 'chassis.servo_admit':
+            if params.get('confirm_motion') is not True:
+                raise ValueError('confirm_motion=true required for base_servo admission')
+            self.spatial.idle()
+            status=self.call('chassis.status',{})
+            if (status.get('mode')!='CHASSIS_MODE_AUTONOMOUS' or status.get('moving') is not False
+                    or status.get('estop') is not False or status.get('fault') is not False):
+                raise RuntimeError('base_servo_requires_stationary_healthy_autonomous_chassis')
+            return {'admitted':True,'chassis':status,'factory_navigation_idle':True}
         if method == 'chassis.drive':
             values = [params[k] for k in ('vx', 'vy', 'wz')]
             if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in values):
