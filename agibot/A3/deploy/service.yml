@@ -32,6 +32,9 @@ agibot-a3:
     # then forwards those small samples to domain 42 through its child bridge.
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
     - A3_JAZZY_RELAY=1
+    # Only the isolated host Jazzy localization subscriber uses this DDS setup.
+    - A3_SLAM_DDS_PROFILE=/agibot/software/v0/entry/cfg/ros_dds_configuration.xml
+    - A3_SLAM_DISCOVERY_SERVERS=10.42.10.10:11811;10.42.10.12:11811
     # Robot-domain (232) driver and relay share these servers.
     # Domain-42 bridge workers clear the variable before ROS initialization.
     - ROS_DISCOVERY_SERVER=10.42.10.10:11811;10.42.10.12:11811
