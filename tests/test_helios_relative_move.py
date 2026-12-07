@@ -96,8 +96,10 @@ def test_delayed_base_converges_instead_of_oscillating(dead_s, x, y, yaw):
     status, result = base.run(x, y, yaw)
     assert status == "completed", result
     assert result["corrections"] <= 2 and result["response_delay_s"] >= dead_s
-    if yaw == 0:  # the delay is compensated, not just waited out: half a metre stays quick
-        assert base.now <= 7.0, base.now
+    if yaw == 0:
+        # Prefer one continuous approach over the former 7 s sprint/early predictive stop.
+        assert result["corrections"] == 0
+        assert base.now <= 15.0, base.now
     forward, left = worker.rotate(base.x, base.y, -0.3)
     assert math.hypot(forward - x, left - y) <= worker.POS_TOL
 
@@ -245,15 +247,20 @@ class FakeProc:
         return self.returncode
 
 
-def card(reply='{"status": "completed", "result": {"stop_reason": "target_reached"}}\n', config=ENABLED,
-         hang=False):
+def card(reply='{"status": "completed", "result": {"stop_reason": "target_reached", "stop_confirmed": true}}\n',
+         config=ENABLED, hang=False, recovery_confirmed=True):
     calls, notified = [], []
     procs = []
 
     def popen(argv, **kwargs):
-        assert kwargs["pass_fds"] == (int(argv[-1]),) and "stdout" not in kwargs
+        assert kwargs["pass_fds"] == (int(argv[11]),) and "stdout" not in kwargs
         calls.append(argv)
-        procs.append(FakeProc(reply, int(argv[-1]), hang))
+        recovery = argv[-1] == "stop_only"
+        message = json.dumps({"status": "cancelled" if recovery_confirmed else "error",
+                              "result": {"stop_confirmed": recovery_confirmed}}) if recovery else reply
+        procs.append(FakeProc(message, int(argv[11]), hang if not recovery else False))
+        if recovery:
+            procs[-1].done.set()
         return procs[-1]
 
     move = HeliosRelativeMove(dict(config), popen=popen, notify=lambda *a: notified.append(a))
@@ -288,7 +295,7 @@ def test_move_runs_the_worker_and_reports_completion():
     assert move.dispatch("move", {"x_m": 1})["error"]
     procs[0].done.set()
     assert wait_for(lambda: notified)
-    assert notified == [(reply["action_id"], "completed", {"stop_reason": "target_reached"})]
+    assert notified == [(reply["action_id"], "completed", {"stop_reason": "target_reached", "stop_confirmed": True})]
 
 
 def test_stop_move_terminates_the_worker():
@@ -522,3 +529,229 @@ def test_stop_during_speed_control_acquisition_never_starts_the_controller(tmp_p
     assert reply == {"status": "cancelled", "result": {"stop_reason": "cancelled", "stop_confirmed": True}}
     lines = log.read_text().splitlines()
     assert lines[-1] == "release" and set(lines[:-1]) <= {"speed 0.0 0.0 0.0"}  # only zero speed
+
+
+class ColdStartBase(DelayedBase):
+    """Steering/wake discards early commands; subsequent commands have only the running lag.
+
+    The hardware log stopped a 0.5 m move with 0.369 m still to go after ~2 s startup. A pure
+    dead-time queue alone cannot reproduce this: not every command waits for motor wake-up.
+    """
+
+    def __init__(self, wake_s=2.0, **kwargs):
+        self.wake_s = wake_s
+        self.commands = []
+        super().__init__(0.2, **kwargs)
+
+    def send(self, vx, vy, wz):
+        self.commands.append((self.now, vx, vy, wz, self.x, self.y, self.yaw))
+        if self.now < self.wake_s:
+            return True
+        return super().send(vx, vy, wz)
+
+    def publish(self):
+        self.stamp += 1
+        # Match the millimetre-quantized wheel odometry in the supplied hardware logs.
+        self.feedback.on_odom(SimpleNamespace(x=round(self.x, 3), y=round(self.y, 3),
+            theta=round(math.remainder(self.yaw, math.tau), 4), timestamp_ns=self.stamp))
+
+
+@pytest.mark.parametrize("goal", [(0.5, 0, 0), (-0.5, 0, 0), (0, -0.5, 0), (0.5, 0.5, 0),
+                                  (0, 0, 2), (0, 0, -2), (0, 0, 5), (0, 0, -10), (0, 0, 90)])
+def test_cold_start_does_not_end_a_phase_on_fictional_distance(goal):
+    base = ColdStartBase(lag_s=0.3, yaw=0)
+    status, result = base.run(*goal)
+    assert status == "completed", result
+    assert result["corrections"] == 0, result
+    commands = base.commands
+    bursts = [i for i, cmd in enumerate(commands) if any(cmd[1:4]) and
+              (i == 0 or not any(commands[i - 1][1:4]))]
+    assert len(bursts) == 1  # one continuous approach, no stop/restart before arrival
+    first_stop = next(cmd for cmd in commands[bursts[0]:] if not any(cmd[1:4]))
+    if goal[0] or goal[1]:
+        assert math.hypot(goal[0] - first_stop[4], goal[1] - first_stop[5]) <= 0.016
+        assert max(math.hypot(c[1], c[2]) for c in commands if c[0] < base.wake_s) <= 0.06
+    else:
+        assert abs(math.radians(goal[2]) - first_stop[6]) <= math.radians(0.76)
+        assert max(abs(c[3]) for c in commands if c[0] < base.wake_s) <= math.radians(6)
+    # Let all delayed commands and the physical coast finish before checking the endpoint.
+    for _ in range(150):
+        base.send(0, 0, 0)
+        base.sleep(0.02)
+    assert math.hypot(goal[0] - base.x, goal[1] - base.y) <= worker.POS_TOL
+    assert abs(math.radians(goal[2]) - base.yaw) <= worker.YAW_TOL
+
+
+@pytest.mark.parametrize("angular", [False, True])
+@pytest.mark.parametrize("linear_cap", [0.001, 0.004])
+def test_small_configured_speed_cap_is_never_overridden_by_creep(angular, linear_cap):
+    base = Base(yaw=0)
+    commands = []
+    def send(*v):
+        commands.append(v)
+        return base.send(*v)
+    controller = worker.Controller(base.feedback, send, lambda waking=False: None, threading.Event(),
+                                   linear_cap, math.radians(0.2), clock=lambda: base.now, sleep=base.sleep)
+    status, result = controller.run(0 if angular else 0.04, 0, 2 if angular else 0, 60)
+    assert status == "completed", result
+    assert max(math.hypot(v[0], v[1]) for v in commands) <= linear_cap + 1e-12
+    assert max(abs(v[2]) for v in commands) <= math.radians(0.2) + 1e-12
+
+
+def test_cross_track_correction_respects_total_linear_cap():
+    base = Base(yaw=0)
+    commands = []
+    displaced = False
+    def send(*v):
+        commands.append(v)
+        return base.send(*v)
+    def sleep(dt):
+        nonlocal displaced
+        if base.now > 0.6 and not displaced:
+            base.y += 0.1
+            displaced = True
+        base.sleep(dt)
+    controller = worker.Controller(base.feedback, send, lambda waking=False: None, threading.Event(),
+                                   0.05, math.radians(30), clock=lambda: base.now, sleep=sleep)
+    status, result = controller.run(0.5, 0, 0, 60)
+    assert status == "completed", result
+    assert any(abs(v[1]) > 0.001 for v in commands)
+    assert max(math.hypot(v[0], v[1]) for v in commands) <= 0.05 + 1e-12
+
+
+@pytest.mark.parametrize("loc_delay,healthy,expected", [(0.5, True, "localization"),
+                                                        (0.5, False, "odometry"),
+                                                        (10, True, "odometry")])
+def test_setup_waits_for_localization_before_odometry_fallback(loc_delay, healthy, expected):
+    base = Base()
+    exceptions = worker.Exceptions()
+    exceptions.on_state(SimpleNamespace(robot_exception=0, exceptions=[]))
+    def sleep(dt):
+        base.sleep(dt)
+        if base.now >= loc_delay:
+            base.feedback.on_loc(SimpleNamespace(x=0.0, y=0.0, theta=0.0,
+                timestamp_ns=base.stamp, status=0, confidence=1.0 if healthy else 0.1))
+    worker.wait_for_feedback(base.feedback, exceptions, threading.Event(), True,
+                             clock=lambda: base.now, sleep=sleep)
+    source = "localization" if base.feedback.pose("localization") else "odometry"
+    assert source == expected
+    assert base.now >= (loc_delay if expected == "localization" else 3.0)
+    assert base.now <= 3.1
+
+
+@pytest.mark.parametrize("reply", ["", '{"status":"error","result":{"stop_confirmed":false}}'])
+def test_unconfirmed_stop_blocks_motion_and_explicit_stop_recovers(reply):
+    move, calls, procs, notified = card(reply)
+    move.dispatch("move", {"x_m": 0.3})
+    procs[0].done.set()
+    assert wait_for(lambda: notified)
+    assert move.dispatch("move", {"x_m": 0.3})["state"] == "error"
+    assert len(calls) == 1
+    assert move.dispatch("stop_move", {}) == {"state": "idle", "stopped": True}
+    assert calls[1][-1] == "stop_only" and calls[1][5:8] == ["0", "0", "0"]
+    assert move.dispatch("move", {"x_m": 0.1})["state"] == "running"
+    procs[-1].done.set()
+    assert wait_for(lambda: len(notified) == 2)
+
+
+def test_failed_recovery_keeps_the_fault_latched():
+    move, calls, procs, notified = card('', recovery_confirmed=False)
+    move.dispatch("move", {"x_m": 0.3})
+    procs[0].done.set()
+    assert wait_for(lambda: notified)
+    assert move.dispatch("stop_move", {})["state"] == "error"
+    assert move.dispatch("move", {"x_m": 0.1})["state"] == "error"
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_stop_waits_for_pipe_result_even_when_worker_already_exited(confirmed):
+    move, _, procs, notified = card(json.dumps({"status": "cancelled",
+                                               "result": {"stop_confirmed": confirmed}}))
+    original = move._wait
+    read_result = threading.Event()
+    def delayed_wait(*args):
+        assert read_result.wait(2)
+        original(*args)
+    move._wait = delayed_wait
+    move.dispatch("move", {"x_m": 0.3})
+    procs[0].done.set()
+    procs[0].wait()  # poll() says exited, but the result is deliberately not yet consumed
+    stopped = []
+    thread = threading.Thread(target=lambda: stopped.append(move.dispatch("stop_move", {})))
+    thread.start()
+    try:
+        time.sleep(0.03)
+        assert not stopped
+        assert "error" in move.dispatch("move", {"x_m": 0.1})
+    finally:
+        read_result.set()
+        thread.join(2)
+    assert stopped[0]["state"] == ("idle" if confirmed else "error")
+    assert wait_for(lambda: notified)
+
+
+@pytest.mark.parametrize("failure", [None, "connect", "zero", "release"])
+def test_stop_only_worker_never_acquires_or_moves_without_feedback(tmp_path, failure):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    for name, body in FAKE_SDK.items():
+        (lib / name).write_text(textwrap.dedent(body))
+    # Recovery must be possible even with missing pose/exception feedback.
+    (lib / "exception.py").write_text('def has_exception_dev(): raise AssertionError("feedback requested")\n')
+    (lib / "localization.py").write_text('def has_location_dev(): raise AssertionError("feedback requested")\n')
+    if failure == "connect":
+        (lib / "py_client_common.py").write_text('class ClientConfig: pass\ndef init_client(conf): return False\n')
+    calls = tmp_path / "stop_calls"
+    (lib / "nav.py").write_text(textwrap.dedent(f'''
+        class Vector3: pass
+        class Twist: pass
+        def has_nav_dev(): return True
+        def set_third_speed_ctrl(): raise AssertionError("recovery acquired control")
+        def close_third_speed_ctrl():
+            open({str(calls)!r}, "a").write("release\\n")
+            return {failure != 'release'}
+        def send_third_expected_speed(t):
+            assert (t.linear.x, t.linear.y, t.angular.z) == (0, 0, 0)
+            open({str(calls)!r}, "a").write("zero\\n")
+            return {failure != 'zero'}
+    '''))
+    read_fd, write_fd = os.pipe()
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
+             "0", "0", "0", "0.3", "30", "15", str(write_fd), "stop_only"],
+            env={**os.environ, "PYTHONPATH": os.pathsep.join((str(lib), str(DRIVER.parents[1])))},
+            pass_fds=(write_fd,), capture_output=True, timeout=20)
+    finally:
+        os.close(write_fd)
+    with os.fdopen(read_fd) as results:
+        reply = json.loads(results.read())
+    assert proc.returncode == 0, proc.stderr
+    assert reply["result"]["stop_confirmed"] is (failure is None)
+    assert reply["status"] == ("cancelled" if failure is None else "error")
+    if failure != "connect":
+        assert calls.read_text().splitlines() == ["zero"] * 5 + ["release"]
+
+
+def test_worker_timeout_does_not_treat_normal_exit_as_stop_confirmation():
+    move, _, procs, notified = card('{"status":"error","result":{"stop_confirmed":false}}')
+    original = move._popen
+    def popen(*args, **kwargs):
+        proc = original(*args, **kwargs)
+        wait = proc.wait
+        first = True
+        def timeout_once(timeout=None):
+            nonlocal first
+            if first:
+                first = False
+                raise subprocess.TimeoutExpired("worker", timeout)
+            return wait(timeout)
+        proc.wait = timeout_once
+        return proc
+    move._popen = popen
+    move.dispatch("move", {"x_m": 0.5})
+    assert wait_for(lambda: notified)
+    result = notified[0][2]
+    assert result["stop_reason"] == "worker_timeout" and result["stop_confirmed"] is False
+    assert move.dispatch("move", {"x_m": 0.1})["state"] == "error"

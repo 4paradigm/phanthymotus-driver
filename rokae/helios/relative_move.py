@@ -23,9 +23,8 @@ MAX_DISTANCE_M = 5.0
 MAX_YAW_DEG = 360.0
 # Connecting, settling and up to five corrections, beyond the cruise time.
 OVERHEAD_S = 40.0
-# A stopping worker may first have to finish one blocked SDK call (3 s call timeout) before it
-# zeroes the speed and releases control.
-STOP_GRACE_S = 5.0
+# Allow one in-flight SDK call, one zero-speed call and one release (3 s each).
+STOP_GRACE_S = 10.0
 DRIVER_ROOT = Path(__file__).resolve().parents[2]  # holds common/ (logsafe) for the worker
 
 
@@ -73,7 +72,10 @@ class HeliosRelativeMove:
         self._popen, self._notify = popen, notify
         self._lock = threading.Lock()
         self._proc = None
-        self._outcomes = {}  # proc -> (threading.Event, [status, result]) until stop_move reads it
+        self._outcomes = {}  # active worker -> (done event, mutable outcome)
+        self._stop_fault = None
+        self._stopping = False
+        self._stop_lock = threading.Lock()
 
     def get_tools(self):
         distance = {"type": "number", "minimum": -MAX_DISTANCE_M, "maximum": MAX_DISTANCE_M, "default": 0}
@@ -118,83 +120,116 @@ class HeliosRelativeMove:
             raise ValueError("move would exceed the completion timeout at the configured speeds")
         action_id = f"helios_move_{uuid4().hex[:12]}"
         with self._lock:
-            if self._proc is not None:
-                return {"error": "the base is already moving; send stop_move first"}
-            # The worker writes its one JSON result line to this pipe; its stdout/stderr are
-            # inherited so the vendor SDK's native output reaches the container log unchanged.
-            result_r, result_w = os.pipe()
-            try:
-                self._proc = self._popen(
-                    ["/opt/sdk-python/bin/python3.12", "-P", str(Path(__file__).with_name("relative_move_worker.py")),
-                     self._host, str(self._port), str(x), str(y), str(yaw),
-                     str(self._max_linear), str(self._max_angular), str(timeout), str(result_w)],
-                    env={**os.environ, "PYTHONPATH": os.pathsep.join(("/opt/vmr-sdk/lib", str(DRIVER_ROOT))),
-                         "LD_LIBRARY_PATH": "/opt/vmr-sdk/lib"},
-                    pass_fds=(result_w,))
-            except BaseException:
-                os.close(result_r)
-                raise
-            finally:
-                os.close(result_w)  # the worker holds the only write end: EOF once it exits
-            proc = self._proc
-            self._outcomes[proc] = (threading.Event(), [None, None])
-        threading.Thread(target=self._wait, args=(proc, os.fdopen(result_r, "r"), action_id, timeout),
-                         daemon=True).start()
+            if self._stopping or self._proc is not None:
+                return {"error": "the base is already moving or stopping; send stop_move first"}
+            if self._stop_fault is not None:
+                return {"state": "error", "error": "previous stop is unconfirmed; send stop_move to retry "
+                        "zero speed and release before moving", "result": self._stop_fault}
+            self._launch(x, y, yaw, timeout, action_id)
         return {"state": "running", "action_id": action_id}
 
+    def _launch(self, x, y, yaw, timeout, action_id=None):
+        """Called under _lock. No action id means a stop-only recovery worker."""
+        result_r, result_w = os.pipe()
+        argv = ["/opt/sdk-python/bin/python3.12", "-P", str(Path(__file__).with_name("relative_move_worker.py")),
+                self._host, str(self._port), str(x), str(y), str(yaw),
+                str(self._max_linear), str(self._max_angular), str(timeout), str(result_w)]
+        if action_id is None:
+            argv.append("stop_only")
+        try:
+            proc = self._popen(
+                argv, env={**os.environ,
+                           "PYTHONPATH": os.pathsep.join(("/opt/vmr-sdk/lib", str(DRIVER_ROOT))),
+                           "LD_LIBRARY_PATH": "/opt/vmr-sdk/lib"}, pass_fds=(result_w,))
+        except BaseException:
+            os.close(result_r)
+            raise
+        finally:
+            os.close(result_w)
+        self._proc = proc
+        done, outcome = threading.Event(), [None, None]
+        self._outcomes[proc] = done, outcome
+        threading.Thread(target=self._wait, args=(proc, os.fdopen(result_r, "r"), action_id, timeout),
+                         daemon=True).start()
+        return proc, done, outcome
+
     def _wait(self, proc, results, action_id, timeout):
+        timed_out = False
+        status, result = "error", {"stop_reason": "worker_exit", "stop_confirmed": False}
         try:
             try:
                 proc.wait(timeout=timeout + 10)
             except subprocess.TimeoutExpired:
-                confirmed = self._terminate(proc)
-                status, result = "error", {"stop_reason": "worker_timeout", "stop_confirmed": confirmed}
-            else:
-                try:
-                    reply = json.loads(results.read().strip().splitlines()[-1])
-                    status, result = reply["status"], reply["result"]
-                except (IndexError, ValueError, KeyError, TypeError):
-                    status, result = "error", {"stop_reason": f"worker exited with code {proc.returncode}"}
+                timed_out = True
+                self._terminate(proc)
+                proc.wait()  # reap after SIGKILL before allowing a recovery worker
+            try:
+                reply = json.loads(results.read().strip().splitlines()[-1])
+                status, result = reply["status"], reply["result"]
+                if not isinstance(result, dict) or status not in ("completed", "cancelled", "error"):
+                    raise ValueError("invalid worker result")
+            except (IndexError, ValueError, KeyError, TypeError):
+                status, result = "error", {"stop_reason": f"worker exited with code {proc.returncode}",
+                                           "stop_confirmed": False}
+            if timed_out:
+                status, result = "error", {**result, "stop_reason": "worker_timeout"}
+            if result.get("stop_confirmed") is not True:
+                status, result = "error", {**result, "stop_confirmed": False}
         finally:
             results.close()
         with self._lock:
+            # Publish the confirmation BEFORE clearing _proc. A simultaneous stop sees either
+            # the pending event or this retained result; process exit alone is never sufficient.
+            self._stop_fault = None if result.get("stop_confirmed") is True else result
+            done, outcome = self._outcomes.pop(proc)
+            outcome[:] = [status, result]
             if self._proc is proc:
                 self._proc = None
-            done, outcome = self._outcomes.pop(proc, (threading.Event(), [None, None]))
-        outcome[:] = [status, result]
-        done.set()
-        print(f"[helios-move] {action_id} {status} {json.dumps(result)}", flush=True)
-        self._notify(action_id, status, result)
+            done.set()
+        print(f"[helios-move] {action_id or 'stop_recovery'} {status} {json.dumps(result)}", flush=True)
+        if action_id is not None:
+            self._notify(action_id, status, result)
 
     def _stop_move(self):
-        """Stop and answer only once the worker has zeroed the speed and released control.
+        """Serialize stops; only a positive worker result clears an unconfirmed-stop fault."""
+        with self._stop_lock:
+            with self._lock:
+                self._stopping = True
+            try:
+                return self._stop_locked()
+            finally:
+                with self._lock:
+                    self._stopping = False
 
-        The worker does that in its own exit path after SIGTERM. If it has not exited within
-        STOP_GRACE_S it is killed, which skips that path: the answer is then an error, not idle,
-        because the base may still hold the last speed until the vendor's speed watchdog drops it.
-        """
+    def _stop_locked(self):
         with self._lock:
             proc = self._proc
-            done, outcome = self._outcomes.get(proc, (None, None))
-        if proc is None or proc.poll() is not None:
-            return {"state": "idle", "stopped": False}
-        if not self._terminate(proc):
-            return {"state": "error", "stopped": False,
-                    "error": "the move worker did not exit after SIGTERM and was killed; zero speed and "
-                             "speed-control release are unconfirmed, check the base"}
-        # The worker exited by itself; idle only if it reports the zero speed and the release as
-        # accepted by the SDK.
-        if done is not None and done.wait(STOP_GRACE_S) and (outcome[1] or {}).get("stop_confirmed") is True:
+            recovery = proc is None and self._stop_fault is not None
+            if recovery:
+                # A stop-only worker never acquires control or commands motion, even when
+                # localization or chassis exception feedback is unavailable.
+                proc, done, outcome = self._launch(0, 0, 0, 15)
+            elif proc is not None:
+                done, outcome = self._outcomes[proc]
+            else:
+                return {"state": "idle", "stopped": False}
+        if not recovery and proc.poll() is None:
+            if not self._terminate(proc):
+                return {"state": "error", "stopped": False,
+                        "error": "the move worker did not exit after SIGTERM and was killed; zero speed "
+                                 "and speed-control release are unconfirmed, send stop_move to retry"}
+        # Even an exited process may have a pipe result that _wait has not yet consumed.
+        if done.wait(15 if recovery else STOP_GRACE_S) and (outcome[1] or {}).get("stop_confirmed") is True:
             return {"state": "idle", "stopped": True}
         return {"state": "error", "stopped": False,
-                "error": "the move worker could not confirm zero speed and speed-control release; "
-                         "check the base", "result": outcome[1] if outcome else None}
+                "error": "zero speed and speed-control release are unconfirmed; send stop_move to retry",
+                "result": outcome[1]}
 
     @staticmethod
     def _terminate(proc):
         """SIGTERM lets the worker zero the speed and release control; kill if it hangs.
 
-        Returns True when the worker exited by itself (its stop path ran)."""
+        Returns True for exit without SIGKILL; the pipe must still confirm the stop."""
         try:
             proc.terminate()
             proc.wait(STOP_GRACE_S)

@@ -1,6 +1,6 @@
 """One relative chassis move, run with the vendor SDK's CPython 3.12 (see relative_move.py).
 
-argv: host port x_m y_m yaw_deg max_linear_m_s max_angular_deg_s timeout_s result_fd.
+argv: host port x_m y_m yaw_deg max_linear_m_s max_angular_deg_s timeout_s result_fd [stop_only].
 Writes one JSON result line to result_fd (a pipe from relative_move.py) and exits; SIGTERM cancels
 the move. stdout and stderr are left as inherited: the vendor SDK's native diagnostics go to the
 container log, and Python output is made line-atomic with common.logsafe.
@@ -22,15 +22,13 @@ CONFIDENCE_MIN = 0.5
 LINEAR_ACCEL, LINEAR_DECEL = 0.4, 0.25      # m/s²; 0.36 m/s measured to coast 0.12 m
 ANGULAR_ACCEL, ANGULAR_DECEL = math.radians(45), math.radians(29)
 MIN_LINEAR, MIN_ANGULAR = 0.02, math.radians(2)
-# The base answers a speed command only after a delay (wheel steering, motor wake, then the
-# feedback's own latency; #600 measured 0.75-0.98 s to start). The delay is measured each phase
-# (first command to first motion) and the distance commanded within the last delay is treated as
-# already travelled when braking and ending a phase. Speed is capped at the predicted remaining
-# distance / RESPONSE_S, and the heading gain keeps gain x delay below the pi/2 stability limit.
-RESPONSE_S, DELAY_MAX_S = 0.8, 3.0
-DEFAULT_DELAY_S = 1.0      # assumed until the first motion is seen (#600 measured 0.75-0.98 s)
-MOTION_FRACTION = 6        # first motion = 1/6 of the tolerance (5 mm, 0.25°): a slow creep
-                           # must not read as a long delay
+# Startup includes wheel steering, motor wake-up, acceleration and pose quantization. It is
+# NOT a transport delay: integrating commands over that interval invents travelled distance.
+# Taper continuously on measured distance instead, retaining one direction until settling.
+RESPONSE_S, DELAY_MAX_S = 2.0, 3.0
+DEFAULT_DELAY_S = 1.0
+MOTION_FRACTION = 6
+START_LINEAR, START_ANGULAR = 0.06, math.radians(6)
 HEADING_GAIN = 0.5
 CROSS_GAIN = 0.5           # 1/s, pulls the base back onto the line from start to target
 SETTLE_WINDOW_S, SETTLE_LIMIT_S = 0.3, 3.0
@@ -39,6 +37,8 @@ STALL_S = 5.0              # covers motor wake-up and wheel steering before the 
 CORRECTIONS = 5
 RELEASE_ZERO_S = 1.0       # stop sending zeros after this, then release control
 RELEASE_RESERVE_S = 5.0    # left of the budget for release (zeros + one 3 s close call)
+VELOCITY_WINDOW_S = 0.2   # average pose differences over several quantized odometry samples
+BRAKE_LEAD_S = 0.8        # response allowance, not the measured cold-start time
 RATE_HZ = 50               # the vendor wants more than 20 Hz
 ACQUIRE_ATTEMPTS = 3       # set_third_speed_ctrl times out while idle motors wake
 # A waking base briefly reports level 1 with these (module, code) pairs: motors resting,
@@ -158,7 +158,9 @@ class Controller:
             error = {"forward_m": round(forward, 4), "left_m": round(left, 4),
                      "yaw_deg": round(math.degrees(self._error()[1]), 2)}
         return {"stop_reason": reason, "pose_source": self.source, "corrections": self.corrections,
+                # Legacy name retained for callers; this includes wake-up and acceleration.
                 "response_delay_s": None if self.delay_s is None else round(self.delay_s, 2),
+                "startup_time_s": None if self.delay_s is None else round(self.delay_s, 2),
                 "start_pose": record(self.start), "final_pose": record(self.pose), "error": error}
 
     def _read(self):
@@ -185,49 +187,52 @@ class Controller:
         self.sleep(self.period)
 
     def _drive(self, remaining, command, tolerance, accel, decel, cap, floor):
-        """Approach along one fixed direction; never reverse inside a phase.
+        """One continuous, fixed-direction approach using actual pose for arrival.
 
-        `remaining` is signed: it goes negative once the base passes the target, which ends the
-        phase. An overshoot is then settled and corrected by the next attempt in run(), so delayed
-        responses give a bounded number of corrections instead of a left-right limit cycle.
-
-        The base acts on a command only after a delay (measured per phase, first command to first
-        motion). The distance still "in flight" (commanded within the last delay, not yet seen in
-        the feedback) is subtracted from the remaining distance, so braking and the end of the
-        phase use where the base will be, not where it was one delay ago.
+        The first-motion time is diagnostic and a conservative settling window only. Wheel
+        wake-up is not repeated for every command, so it must not subtract fictional distance
+        from the goal. A proportional taper leaves room for a delayed base to decelerate.
         """
         speed, best, progress_at, began = 0.0, math.inf, self.clock(), self.clock()
-        first, commanded_at, measured, sent = None, None, False, []
+        first, commanded_at, measured = None, None, False
+        samples = []
+        self.delay_s = None  # do not inherit translation startup time into a turn/correction
+        startup_cap = START_LINEAR if tolerance == POS_TOL else START_ANGULAR
+        creep = min(floor, tolerance / (2 * (DEFAULT_DELAY_S + RESPONSE_S)), cap)
+        progress_step = min(tolerance / 4, cap * STALL_S / 4)
         while True:
             self._read()
-            left = remaining()
-            now = self.clock()
+            left, now = remaining(), self.clock()
             first = left if first is None else first
             if not measured and commanded_at is not None and first - left > tolerance / MOTION_FRACTION:
-                self.delay_s = now - commanded_at  # first command to first motion
+                self.delay_s = now - commanded_at
                 measured = True
-            delay = min(self.delay_s or DEFAULT_DELAY_S, DELAY_MAX_S)
-            sent = [(t, v) for t, v in sent if now - t < delay]
-            ahead = left - sum(v for _, v in sent) * self.period
-            if ahead <= tolerance / 2:
+            if left <= tolerance / 2:
                 if commanded_at is not None:
-                    self._log_phase(command, first, left, began)
+                    self._log_phase(first, left, began)
                 return
-            if best - left > tolerance / 4:
+            if best - left > progress_step:
                 best, progress_at = left, now
             elif now - progress_at > STALL_S:
                 raise Stopped("no_progress")
-            speed = min(cap, speed + accel * self.period, math.sqrt(2 * decel * ahead),
-                        ahead / RESPONSE_S)
+            samples.append((now, left))
+            while len(samples) > 2 and now - samples[1][0] >= VELOCITY_WINDOW_S:
+                samples.pop(0)
+            elapsed = now - samples[0][0]
+            velocity = max(0.0, (samples[0][1] - left) / elapsed) if elapsed > 0 else 0.0
+            braking = velocity * BRAKE_LEAD_S + velocity * velocity / (2 * decel)
+            desired = min(cap, math.sqrt(2 * decel * left),
+                          max(creep, (left - braking) / RESPONSE_S))
+            if not measured:
+                desired = min(desired, startup_cap)
+            speed = min(desired, speed + accel * self.period)
             if commanded_at is None:
                 commanded_at = now
-            speed = max(floor, speed)
-            sent.append((now, speed))
             self._command(*command(speed))
 
-    def _log_phase(self, command, first, left, began):
+    def _log_phase(self, first, left, began):
         log(f"phase attempt={self.corrections} from={first:.4f} left={left:.4f} "
-            f"took={self.clock() - began:.1f}s delay={self.delay_s} "
+            f"took={self.clock() - began:.1f}s startup={self.delay_s} "
             f"source={self.source}")
 
     def _translate(self, heading):
@@ -242,7 +247,9 @@ class Controller:
         def command(speed):
             cross = (ty - self.pose[1]) * ux - (tx - self.pose[0]) * uy  # left of the line
             lateral = max(-speed, min(speed, CROSS_GAIN * cross))
-            vx, vy = rotate(ux * speed - uy * lateral, uy * speed + ux * lateral, -self.pose[2])
+            scale = speed / math.hypot(speed, lateral)
+            vx, vy = rotate(scale * (ux * speed - uy * lateral),
+                            scale * (uy * speed + ux * lateral), -self.pose[2])
             hold = HEADING_GAIN * (heading - self.pose[2])
             return vx, vy, max(-self.max_angular, min(self.max_angular, hold))
         self._drive(remaining, command, POS_TOL, LINEAR_ACCEL, LINEAR_DECEL,
@@ -256,7 +263,7 @@ class Controller:
     def _settle(self):
         since = self.clock()
         anchor, anchor_at = self._read(), since
-        delay = min(self.delay_s or 0.0, DELAY_MAX_S)
+        delay = min(self.delay_s or DEFAULT_DELAY_S, DELAY_MAX_S)
         while self.clock() - since < SETTLE_LIMIT_S + 2 * delay:
             self._command(0.0, 0.0, 0.0)
             pose = self._read()
@@ -264,7 +271,7 @@ class Controller:
                     or abs(pose[2] - anchor[2]) > SETTLE_RAD):
                 anchor, anchor_at = pose, self.clock()
             elif self.clock() - anchor_at >= max(SETTLE_WINDOW_S, delay):
-                # still for at least one delay: commands sent before the stop are all applied
+                # Require a quiet window as well as time for the base to respond to zero speed.
                 return
         raise Stopped("not_settled")
 
@@ -291,7 +298,20 @@ class Exceptions:
         return f"chassis_exception level={level} codes={sorted(codes)}"
 
 
-def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, result_fd):
+def wait_for_feedback(feedback, exceptions, stop, prefer_localization,
+                      clock=time.monotonic, sleep=time.sleep):
+    """Give healthy localization the existing 3 s setup window before falling back to odometry."""
+    until = clock() + 3.0
+    while clock() < until and not stop.is_set():
+        if exceptions.seen.is_set() and (feedback.pose("localization") or
+                (not prefer_localization and feedback.pose("odometry"))):
+            return
+        sleep(0.05)
+
+
+def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, result_fd, mode="move"):
+    if mode not in ("move", "stop_only"):
+        raise ValueError("invalid worker mode")
     # A separate interpreter does not inherit the driver's stdout wrapper: install it before the
     # vendor SDK loads. Never block motion safety on the log wrapper.
     try:
@@ -308,8 +328,9 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
 
     def finish(status, result):
-        # Exits before speed control is acquired never commanded any speed.
-        result = {"stop_confirmed": True, **result} if "stop_confirmed" not in result else result
+        # An ordinary move that exits before acquisition never commanded speed. Recovery must
+        # explicitly confirm release: it inherited an unconfirmed stop from an earlier worker.
+        result = {"stop_confirmed": mode == "move", **result} if "stop_confirmed" not in result else result
         log(f"finish {status} {json.dumps(result)}")
         out.write(json.dumps({"status": status, "result": result}) + "\n")
         out.flush()
@@ -326,23 +347,8 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
     config.connect_timeout_ms = config.call_timeout_ms = 3000
     if not rpc.init_client(config):
         return finish("error", {"stop_reason": f"cannot connect to chassis {host}:{port}"})
-    if not (nav.has_nav_dev() and exception.has_exception_dev()):
-        return finish("error", {"stop_reason": "chassis has no navigation or exception device"})
-    feedback, exceptions = Feedback(), Exceptions()
-    exception.exception_state(exceptions.on_state)
-    if odometry.has_odom_dev():
-        odometry.odom_state(feedback.on_odom)
-    if localization.has_location_dev():
-        localization.loc_state(feedback.on_loc)
-    until = time.monotonic() + 3.0
-    while time.monotonic() < until and not stop.is_set() and not (
-            exceptions.seen.is_set() and (feedback.pose("localization") or feedback.pose("odometry"))):
-        time.sleep(0.05)
-    if stop.is_set():
-        return finish("cancelled", {"stop_reason": "cancelled"})
-    if exceptions.blocked() or not (feedback.pose("localization") or feedback.pose("odometry")):
-        reason = exceptions.blocked() or "feedback_unavailable"
-        return finish("error", {"stop_reason": reason})
+    if not nav.has_nav_dev():
+        return finish("error", {"stop_reason": "chassis has no navigation device"})
 
     def twist(vx, vy, wz):
         command = nav.Twist()
@@ -379,6 +385,28 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
         return "error", {**result, "stop_reason": "stop_unconfirmed",
                          "motion_stop_reason": result.get("stop_reason"),
                          "motion_status": status, "stop_confirmed": False}
+
+    if mode == "stop_only":
+        confirmed = release()
+        return finish("cancelled" if confirmed else "error",
+                      {"stop_reason": "stopped" if confirmed else "stop_unconfirmed",
+                       "stop_confirmed": confirmed})
+
+    if not exception.has_exception_dev():
+        return finish("error", {"stop_reason": "chassis has no exception device"})
+    feedback, exceptions = Feedback(), Exceptions()
+    exception.exception_state(exceptions.on_state)
+    if odometry.has_odom_dev():
+        odometry.odom_state(feedback.on_odom)
+    prefer_localization = localization.has_location_dev()
+    if prefer_localization:
+        localization.loc_state(feedback.on_loc)
+    wait_for_feedback(feedback, exceptions, stop, prefer_localization)
+    if stop.is_set():
+        return finish("cancelled", {"stop_reason": "cancelled"})
+    if exceptions.blocked() or not (feedback.pose("localization") or feedback.pose("odometry")):
+        reason = exceptions.blocked() or "feedback_unavailable"
+        return finish("error", {"stop_reason": reason})
 
     for _ in range(ACQUIRE_ATTEMPTS):
         if stop.is_set() or nav.set_third_speed_ctrl():
