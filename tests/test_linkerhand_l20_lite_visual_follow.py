@@ -232,7 +232,7 @@ def test_throttled_frames_do_not_advance_sink_and_raw_steps_stay_bounded(monkeyp
     clock = [100.]; monkeypatch.setattr(time, "monotonic", lambda: clock[0]); plugin = make_plugin(angle_deadband_deg=0, flexion_gamma=gamma, flexion_gain=gain, fist_reference=reference)
     running(plugin); stream = plugin._streams["card"]; client = plugin._connections["card"]._client; assert plugin.accept(payload()); baseline = (stream["sink"]._last_values, stream["sink"]._last_apply_ms, stream["sink_seq"])
     for value in (.2, .4, .8):
-        clock[0] += .01; monkeypatch.setattr(vf, "pose2d_flexions", lambda *a, v=value: dict.fromkeys(NAMES, v)); assert not plugin.accept(payload()); assert (stream["sink"]._last_values, stream["sink"]._last_apply_ms, stream["sink_seq"]) == baseline
+        clock[0] += .01; monkeypatch.setattr(vf, "pose2d_flexions", lambda *a, v=value, **k: dict.fromkeys(NAMES, v)); assert not plugin.accept(payload()); assert (stream["sink"]._last_values, stream["sink"]._last_apply_ms, stream["sink_seq"]) == baseline
     for _ in range(12):
         clock[0] += .11; before = list(client.positions); assert plugin.accept(payload()); assert max(abs(a-b) for a,b in zip(client.writes[-1], before)) <= plugin.max_step
     assert client.positions[2:6] == FIST[2:6]
@@ -296,3 +296,10 @@ def test_deployed_speed_vector_is_unchanged_and_contract_is_declared():
     import yaml
     cfg = yaml.safe_load((WORK / "config.yaml").read_text())["plugins"]["servo"]; plugin = make_plugin(**cfg); running(plugin); assert plugin._connections["card"]._client.speeds[-1] == [118,117,255,255,255,255,255,255,255,146]
     declared = plugin.get_tool()["topic_in"][0]["contract"]; assert declared["id"] == "motus.pose2d.timestamped/1" and declared["required"] == ["persons", "timestamp"]
+def test_invisible_bound_hand_defers_energizing_until_a_visible_frame():
+    plugin = make_plugin(); start(plugin, seed=False); client = plugin._connections["card"]._client; assert not plugin.accept(payload(visible=False, timestamp=time.time())); info = plugin.dispatch("info", {})
+    assert info["input_error"] == "" and "not visible" in info["hand_error"]; result = plugin.dispatch("execute", {"confirm_motion": True}); assert result["state"] == "running" and result["energized"] is False and not client.torques
+    assert plugin.accept(payload(curled=True)) and client.torques[-1] == [100] * 10 and client.writes; assert plugin.dispatch("info", {})["energized"] is True
+def test_hands_disabled_payload_is_a_contract_error_not_a_silent_start():
+    plugin = make_plugin(); start(plugin, seed=False); data = payload(); data["persons"][0]["keypoints"] = data["persons"][0]["keypoints"][:17]; assert not plugin.accept(data); assert "hands not enabled" in plugin.dispatch("info", {})["input_error"]
+    result = plugin.dispatch("execute", {"confirm_motion": True}); assert result["state"] == "error" and "hands not enabled" in result["error"]

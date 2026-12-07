@@ -14,7 +14,8 @@ calibration, gains, gamma, thumb travel and speed settings for this installation
 **Required extension:** `topic_in[].contract` and `info().input_contract` declare `motus.pose2d.timestamped/1`:
 persons, finite positive Unix **capture** seconds, visible bound-hand slice. Generic pose2d without timestamps cannot activate servo.
 Transport remains sensor/pose2d for the existing pose card; Core is unchanged. Project start subscribes with torque off.
-Paused callbacks validate without submitting commands. Numeric safety settings reject booleans explicitly, so a YAML `true` cannot silently become `1`. Start/Resume refuses with visible `Input contract not ready` until a fresh compatible sample arrives.
+Paused callbacks validate without submitting commands. Numeric safety settings reject booleans explicitly, so a YAML `true` cannot silently become `1`.
+Start/Resume refuses with visible `Input contract not ready` when the **contract** is wrong (no timestamp, or pose `hands` off so fewer than 59 points). Momentary hand invisibility is different: it is a per-frame state, so confirmed Start does **not** fail and does **not** energize yet. The card reports `hand_error` (including whether the other hand is visible, to catch a wrong `bound_side` or camera mirroring) and energizes on the first visible, valid bound-hand frame. `info().energized` shows whether torque is actually applied. `min_hand_visibility` (default 0.5) can be lowered for a weak/backlit camera.
 `info().input_error` reports missing/invalid/future/stale input; no receipt-time fallback. Show the hand before Start, fix input and retry. Paused samples never re-enable torque.
 
 ControlSink handles normalized-curl admission, freshness, arbitration and watchdog.

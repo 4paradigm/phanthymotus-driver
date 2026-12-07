@@ -91,7 +91,7 @@ class VisualFollowPlugin:
         for key in ("thumb_sway_travel", "thumb_roll_travel"):
             value = getattr(self, key)
             if isinstance(value, bool) or (value is not None and not 0.0 <= float(value) <= 1.0): raise ValueError(f"servo.{key} must be a number in 0..1")
-        props = (("fist_reference", .6, .05, 1.0, float), ("flexion_gain", 1.0, 1.0, 10.0, float), ("flexion_gamma", 1.0, .05, 2.0, float), ("angle_deadband_deg", 10.0, 0.0, 45.0, float), ("watchdog_ms", 600, 100, 5000, int), ("max_obs_age_ms", 500, 50, 5000, int), ("future_tolerance_ms", 50, 0, 500, int))
+        props = (("fist_reference", .6, .05, 1.0, float), ("flexion_gain", 1.0, 1.0, 10.0, float), ("flexion_gamma", 1.0, .05, 2.0, float), ("angle_deadband_deg", 10.0, 0.0, 45.0, float), ("watchdog_ms", 600, 100, 5000, int), ("max_obs_age_ms", 500, 50, 5000, int), ("future_tolerance_ms", 50, 0, 500, int), ("min_hand_visibility", .5, 0.0, 1.0, float))
         for key, default, lo, hi, cast in props: setattr(self, key, _number(config.get(key, default), lo, hi, key, cast))
         self.deadband = self.angle_deadband_deg / 180.0; self._descriptor = dict(FLEX_DESCRIPTOR)
         # Curl admission precedes nonlinear vendor mapping. Raw motor steps
@@ -220,14 +220,14 @@ class VisualFollowPlugin:
                     "control_stream": stream.get("sink").stats() if stream.get("sink") is not None else None,
                     "control_interface": dict(self._descriptor), "calibrated_sides": list(self._calibration), "last_target": stream.get("target"),
                     "last_flexions": stream.get("flexions"), "last_command_ms": stream.get("last_command_ms"),
-                    "obs_age_ms": _age_stats(stream.get("obs_ages_ms") or []), "input_contract": dict(POSE_INPUT_CONTRACT), "input_error": stream.get("input_error", "waiting for timestamped pose2d"),
+                    "obs_age_ms": _age_stats(stream.get("obs_ages_ms") or []), "input_contract": dict(POSE_INPUT_CONTRACT), "input_error": stream.get("input_error", "waiting for timestamped pose2d"), "hand_error": stream.get("hand_error"), "energized": bool(stream.get("energized")),
                     "commands": stream.get("commands", 0), "rejects": list(self._rejects[-10:]), "error": self._last_error}
         if action == "stop": self._stop_streams(); return {"state": "idle", "torque_released": True}
         if action == "pause":
             with self._lock:
                 stream = self._streams.get(instance_id)
                 if stream is None: return {"state": "idle", "message": "card is not running"}
-                stream["paused"] = True
+                stream.update(paused=True, energized=False)
             self._release(instance_id); return {"state": "paused", "torque_released": True}
         if action in ("execute", "resume"):
             if not confirm_motion_ok(args): return {"state": "error", "error": f"{action} requires confirm_motion: true"}
@@ -239,11 +239,14 @@ class VisualFollowPlugin:
                 if not stream.get("paused"): return {"state": "running", "side": stream["side"]}
                 stamp = stream.get("input_stamp_ms"); age = int(time.time()*1000) - stamp if stamp is not None else None
                 if stream.get("input_error") or age is None or not -self.future_tolerance_ms <= age <= self.max_obs_age_ms: return {"state": "error", "error": "Input contract not ready: " + (stream.get("input_error") or "no fresh timestamped pose2d"), "input_contract": dict(POSE_INPUT_CONTRACT)}
-                stream.update({"paused": False, "starved": False, "activated": True, "last_data_monotonic": time.monotonic()})
-            try: self._energize(instance_id)
-            except Exception:
-                stream["paused"] = True; self._release(instance_id); raise
-            return {"state": "running", "side": stream["side"], "message": "跟随已启用，等待 pose 新鲜骨架；无数据请检查上游话题与 hands 配置"}
+                stream.update({"paused": False, "starved": False, "activated": True, "confirmed": True, "last_data_monotonic": time.monotonic()})
+                hand_ms = stream.get("last_hand_ok_ms"); hand_fresh = hand_ms is not None and int(time.time()*1000) - hand_ms <= self.max_obs_age_ms
+            if hand_fresh:
+                try: self._energize(instance_id); stream["energized"] = True
+                except Exception:
+                    stream.update(paused=True, confirmed=False); self._release(instance_id); raise
+                return {"state": "running", "side": stream["side"], "energized": True}
+            return {"state": "running", "side": stream["side"], "energized": False, "message": "已确认，手未上电：等待绑定手可见的有效骨架后自动上电"}
         if action != "start": return None
         with self._lock: existing = self._streams.get(instance_id)
         if existing is not None:
@@ -254,7 +257,7 @@ class VisualFollowPlugin:
         side, port = self._side_for(instance_id); connection = self._connection(instance_id, side, port)
         with self.hand._bus_lock: connection.get().get_positions()
         with self._lock:
-            self._streams[instance_id] = {"side": side, "port": port, "target": None, "flexions": None, "accepted_flexions": None, "thumb_w_lo": None, "thumb_w_hi": None, "starved": False, "paused": True, "last_data_monotonic": time.monotonic(), "last_command_monotonic": 0.0, "last_command_ms": 0, "commands": 0, "sink_seq": 0, "sink": None}
+            self._streams[instance_id] = {"side": side, "port": port, "target": None, "flexions": None, "accepted_flexions": None, "thumb_w_lo": None, "thumb_w_hi": None, "starved": False, "paused": True, "confirmed": False, "energized": False, "last_data_monotonic": time.monotonic(), "last_command_monotonic": 0.0, "last_command_ms": 0, "commands": 0, "sink_seq": 0, "sink": None}
             self._last_error, self._rejects = "", []
             self._streams[instance_id]["sink"] = ControlSink(
                 self._descriptor, lambda values, gripper, iid=instance_id: self._record_admitted(iid, values),
@@ -291,7 +294,7 @@ class VisualFollowPlugin:
         self._release(instance_id)
         with self._lock:
             stream = self._streams.get(instance_id)
-            if stream is not None: stream["starved"] = True
+            if stream is not None: stream.update(starved=True, energized=False)
             self._last_error = f"手部视觉数据超过 {self.watchdog_ms} ms 未更新，已释放力矩"
         self._reject("control watchdog")
     def _sink_abort(self, instance_id):
@@ -384,17 +387,20 @@ class VisualFollowPlugin:
             now = time.monotonic()
             if now - stream["last_command_monotonic"] < 1.0 / self.max_hz: self._reject("throttled"); continue
             side = stream["side"]; person = self._select_person(instance_id, persons); kps = person.get("keypoints") if person else None
-            if kps and len(kps) >= HAND_SLICES[side][1]: stream["hand_landmarks"] = list(kps[HAND_SLICES[side][0]:HAND_SLICES[side][1]])
-            else: stream.pop("hand_landmarks", None)
-            try: side_flexions = pose2d_flexions(kps, side)
-            except (ValueError, TypeError, IndexError, OverflowError): side_flexions = {}
-            if not side_flexions: stream["input_error"] = f"bound {side} hand not visible or invalid"; self._reject(stream["input_error"]); continue
-            values = [side_flexions.get(n, 0.0) for n in ("thumb", "index", "middle", "ring", "pinky")]; sink = stream.get("sink")
-            if sink is None: self._reject("control sink not initialized"); continue
+            if not kps or len(kps) < HAND_SLICES[side][1]:
+                stream.update(input_error=f"pose hands not enabled: need {HAND_SLICES[side][1]} keypoints, got {len(kps or [])}", hand_error=None); self._reject(stream["input_error"]); continue
             age_ms = int(time.time() * 1000) - pose_stamp
             if age_ms < -self.future_tolerance_ms or age_ms > self.max_obs_age_ms:
                 stream["input_error"] = f"future timestamp: {-age_ms} ms ahead" if age_ms < 0 else f"stale observation: {age_ms} ms"; self._reject(stream["input_error"]); continue
-            stream.update(input_error="", input_stamp_ms=pose_stamp)
+            stream.update(input_error="", input_stamp_ms=pose_stamp); stream["hand_landmarks"] = list(kps[HAND_SLICES[side][0]:HAND_SLICES[side][1]])
+            try: side_flexions = pose2d_flexions(kps, side, min_visibility=self.min_hand_visibility)
+            except (ValueError, TypeError, IndexError, OverflowError): side_flexions = {}
+            if not side_flexions:
+                other_side = "left" if side == "right" else "right"; other = "visible" if pose2d_flexions(kps, other_side, min_visibility=self.min_hand_visibility) else "not visible"
+                stream.update(hand_error=f"bound {side} hand not visible (other hand {other}; check bound_side/hands/visibility)", input_error=""); self._reject(stream["hand_error"]); continue
+            values = [side_flexions.get(n, 0.0) for n in ("thumb", "index", "middle", "ring", "pinky")]; sink = stream.get("sink")
+            if sink is None: self._reject("control sink not initialized"); continue
+            stream.update(hand_error="", last_hand_ok_ms=int(time.time() * 1000))
             if stream.get("paused"): continue
             stream["sink_seq"] = stream.get("sink_seq", 0) + 1
             outcome = sink.submit({"schema": "motus.control/1", "mode": "joint_position", "dof": 5, "values": values,
@@ -404,8 +410,8 @@ class VisualFollowPlugin:
             admitted = stream.get("admitted")
             if admitted is None: continue
             now, now_ms = time.monotonic(), int(time.time() * 1000)
-            if stream.get("starved"):
-                logger.info("servo[%s] watchdog recovery: torque re-applied on bound %s after fresh pose2d data", instance_id, stream.get("side")); self._energize(instance_id); stream["starved"] = False
+            if stream.get("confirmed") and (stream.get("starved") or not stream.get("energized")):
+                logger.info("servo[%s] torque applied on bound %s on valid hand frame", instance_id, stream.get("side")); self._energize(instance_id); stream.update(starved=False, energized=True)
                 with self._lock: self._last_error = ""
             if outcome.verdict == Verdict.CLAMPED: self._reject("control sink clamped curl values")
             ages = stream.setdefault("obs_ages_ms", []); ages.append(age_ms); del ages[:-200]
