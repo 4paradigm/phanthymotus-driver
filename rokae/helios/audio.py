@@ -396,14 +396,16 @@ class HeliosSpeaker:
         with self._lock:
             if self._popen is subprocess.Popen and not shutil.which("aplay"):
                 raise RuntimeError("aplay is not available in the driver image")
-            if self._mixer is not None:
-                was_on = self._mixer.get()
-                if not was_on:
-                    self._mixer.set(True)
-                self._restore_line_out = was_on
-                if self._volume is not None:
-                    self._mixer.set_volume(self._volume)
             try:
+                # Mixer setup is inside the guarded block: if the start volume (or anything
+                # after it) fails, _cleanup_locked() switches the line-out back off.
+                if self._mixer is not None:
+                    was_on = self._mixer.get()
+                    self._restore_line_out = was_on
+                    if not was_on:
+                        self._mixer.set(True)
+                    if self._volume is not None:
+                        self._mixer.set_volume(self._volume)
                 self._process = self._popen(self._command(), stdin=subprocess.PIPE,
                                             stderr=subprocess.PIPE, bufsize=0)
                 self._queue = queue.Queue(maxsize=self._queue_frames)

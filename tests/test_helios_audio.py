@@ -467,6 +467,21 @@ def test_speaker_volume_actions_and_start_volume():
         HeliosSpeaker({"speaker_volume": 150}, ros=FakeRos(), mixer=FakeMixer())
 
 
+def test_speaker_restores_line_out_when_start_volume_fails():
+    class RejectingMixer(FakeMixer):
+        def set_volume(self, percent):
+            raise RuntimeError("volume control rejected")
+
+    mixer = RejectingMixer(on=False)
+    started = []
+    spk = HeliosSpeaker({"speaker_volume": 60}, ros=FakeRos(),
+                        popen=lambda *a, **k: started.append(1) or FakePlayback(), mixer=mixer)
+    with pytest.raises(RuntimeError):
+        spk.dispatch("start", {"input_topic": "/a"})
+    assert mixer.on is False and mixer.history == [True, False]  # switched on, then restored
+    assert started == []  # aplay was never started
+
+
 def test_amixer_reads_and_sets_the_line_out_volume():
     from types import SimpleNamespace
     from rokae.helios.audio import Amixer
