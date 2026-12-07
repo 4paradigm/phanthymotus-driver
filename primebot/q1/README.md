@@ -73,4 +73,4 @@ Two-stage image: the builder compiles `aimdk_msgs` from the project COS SDK arch
 
 ### Verification
 
-9 local contract tests pass. On a Q1 after warm-up: `info` 0.05 s `ready` and `play 平静` returns `accepted` (code=0/status=1). Visual confirmation of the screen animation is still required.
+11 local contract tests pass (10 expression + 1 Jetson). On a Q1 after warm-up: `info` 0.05 s `ready` and `play 平静` returns `accepted` (code=0/status=1). Visual confirmation of the screen animation is still required.

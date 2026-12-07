@@ -15,7 +15,7 @@ services:
     volumes:
       - ./config.jetson.yaml:/cfg/jetson.yaml:ro
       - ${Q1_ROBOT_DDS:?Set vendor-network DDS XML}:/cfg/robot-dds.xml:ro
-      - ${Q1_CORE_DDS:?Set Core DDS XML}:/opt/phanthy-motus/dds-local.xml:ro
+      - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     logging:
       driver: local
       options: {max-size: 10m, max-file: '3'}

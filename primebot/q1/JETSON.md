@@ -12,7 +12,6 @@
 Q1_EXPRESSION_IMAGE=填入包含本轮代码的新镜像
 AGENT_CORE_URL=https://127.0.0.1:15678
 Q1_ROBOT_DDS=/Jetson实际路径/robot-dds.xml
-Q1_CORE_DDS=/Jetson实际路径/dds-local.xml
 ```
 
 config.jetson.yaml 的域 ID 需与现场匹配，默认机器人域 0、Core 域 42。Q1_EXPRESSION_SERVICE 可覆盖官方服务名（例如使用获支持的服务网关时）；接口类型仍须为 aimdk_msgs/srv/PlayEmotion。robot-dds.xml 不能只有回环地址，必须覆盖 Jetson 到 Q1 的实际网络。Core DDS 配置单独使用。
