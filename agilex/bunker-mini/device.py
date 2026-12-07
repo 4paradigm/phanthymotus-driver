@@ -648,11 +648,13 @@ class BunkerMiniDevice:
                           faulted=self._relative_faulted)
         return {**result, "state": "idle"}
 
-    def _confirm_stopped(self, timeout_s: float = 2.0, *, pulse_rebases=None) -> bool:
+    def _confirm_stopped(self, timeout_s: float = 2.0, *, pulse_rebases=None,
+                         wait_for_feedback: bool = False) -> bool:
         """True once fresh track counters stay still for STOP_WINDOW_S.
 
         Uses raw counters (not the calibrated pose), so it also works after an
-        odometry fault. A frozen sequence number never confirms.
+        odometry fault. A frozen sequence number never confirms. Cleanup can
+        wait for feedback to recover, but must still reject a changed epoch.
         """
         deadline = time.monotonic() + timeout_s
         reference = None  # (t, seq, left, right, pulse_rebases)
@@ -674,7 +676,7 @@ class BunkerMiniDevice:
                 abs(motion.get("linear_velocity_m_s") or 0.0) > STOP_LINEAR_TOL_M_S
             fresh = raw and age is not None and age <= FEEDBACK_FRESH_MS and seq is not None
             if not fresh or moving:
-                if pulse_rebases is not None and not fresh:
+                if pulse_rebases is not None and not fresh and not wait_for_feedback:
                     return False
                 reference = None
             else:
@@ -808,7 +810,7 @@ class BunkerMiniDevice:
             reason, message = "internal_error", type(exc).__name__
 
         if status != "completed":
-            status = "cancelled" if stop_event.is_set() else "error"
+            status = "cancelled" if stop_event.is_set() and reason != "odom_reset" else "error"
             if status == "cancelled":
                 reason = None if reason == "cancelled" else reason
             try:
@@ -818,7 +820,12 @@ class BunkerMiniDevice:
                 pass
             if commanded and not stop_confirmed:
                 try:
-                    stop_confirmed = self._confirm_stopped(settings["stop_confirm_timeout_s"])
+                    stop_confirmed = self._confirm_stopped(
+                        settings["stop_confirm_timeout_s"], pulse_rebases=tracker.pulse_rebases,
+                        wait_for_feedback=True)
+                except OdomReset as exc:
+                    status, reason, message = "error", "odom_reset", str(exc)
+                    stop_confirmed = False
                 except Exception:
                     stop_confirmed = False
 

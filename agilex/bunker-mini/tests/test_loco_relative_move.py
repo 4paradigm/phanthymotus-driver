@@ -793,6 +793,7 @@ def test_closed_loop_move_completes_on_simulated_chassis():
     ("drop_right_at_stop", "stop_unconfirmed"),
     ("reset_during_move", "odom_reset"),
     ("reset_at_stop", "odom_reset"),
+    ("reset_in_error_cleanup", "odom_reset"),
     (None, None),
 ])
 def test_pulse_can_frames_determine_relative_action_result(monkeypatch, fault, reason):
@@ -809,6 +810,7 @@ def test_pulse_can_frames_determine_relative_action_result(monkeypatch, fault, r
             self.vx = 0.0
             self.drove = False
             self.stopped = False
+            self.cleanup_started = False
             self.sent = []
 
         def recv(self, timeout):
@@ -817,13 +819,14 @@ def test_pulse_can_frames_determine_relative_action_result(monkeypatch, fault, r
                 with self.lock:
                     self.position += self.vx * 0.01 * scale
                     reset = (fault == "reset_during_move" and self.drove or
-                             fault == "reset_at_stop" and self.stopped)
+                             fault == "reset_at_stop" and self.stopped or
+                             fault == "reset_in_error_cleanup" and self.cleanup_started)
                     right = 0 if reset else 900000 + round(self.position)
                     left = 900000 - round(self.position)
                     states = [(protocol.SYSTEM_STATE_ID, bytes((0, 1, 0, 0, 0, 0, 0, 0)))]
                     if not (fault == "drop_right_at_stop" and self.stopped):
                         states.append((0x252, bytes(4) + right.to_bytes(4, "big", signed=True)))
-                    if not (fault == "drop_left" and self.drove):
+                    if not (fault in ("drop_left", "reset_in_error_cleanup") and self.drove):
                         states.append((0x253, bytes(4) + left.to_bytes(4, "big", signed=True)))
                     self.frames.extend(python_can.Message(arbitration_id=identifier, data=data,
                                                           is_extended_id=False)
@@ -850,6 +853,19 @@ def test_pulse_can_frames_determine_relative_action_result(monkeypatch, fault, r
     runtime = device_module.BunkerCAN({"odometry_source": "pulse",
                                       "wheel_pulses_per_meter": scale}, "can1")
     device = make_device(runtime, stop_confirm_timeout_s=0.8)
+    if fault == "reset_in_error_cleanup":
+        snapshot = runtime.snapshot
+
+        def reset_during_cleanup():
+            result = snapshot()
+            # The running action first fails on a stale left motor. Arm the
+            # right motor reset only when sampling after the explicit stop.
+            with bus.lock:
+                if bus.stopped:
+                    bus.cleanup_started = True
+            return result
+
+        monkeypatch.setattr(runtime, "snapshot", reset_during_cleanup)
     runtime.start()
     try:
         deadline = time.monotonic() + 2
@@ -867,8 +883,11 @@ def test_pulse_can_frames_determine_relative_action_result(monkeypatch, fault, r
         else:
             assert status == "error" and result["safety_reason"] == reason, result
             assert device._relative_faulted
-            if fault.startswith("drop"):
+            if fault.startswith("drop") or fault == "reset_in_error_cleanup":
                 assert result["stop_confirmed_by_feedback"] is False
+            if fault == "reset_in_error_cleanup":
+                assert runtime.snapshot()["wheel_pulse_rebases"] == 1
+                assert "during stop confirmation" in result["message"]
     finally:
         runtime.stop()
 
