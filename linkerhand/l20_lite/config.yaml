@@ -110,15 +110,15 @@ plugins:
     # 权重曲线 gamma<1 让第一关节弯得更狠（端点 0/1 不变）。
     flexion_gamma: 1.0
     fist_reference: 0.6  # 视觉侧人手全弯时的 flexion，映射到 fist_pose
-    synergy_weight: 0.0  # 协同已禁用：每指独立，只靠死区滤抖
     # 转角变化小于此值忽略；太大（>10）会连正常弯曲都滤掉。范围 0..45。
     angle_deadband_deg: 4
-    # 展览会产品设定（非默认疏漏）：手离开数秒不丢姿态，故取代码上限 5000ms。
-    # 旧帧不会被放行——观测超过 max_obs_age_ms(500) 即丢；此窗口只管何时松力矩。
-    # stop/pause 不自动恢复；连续 5 个周期还会 abort 拆流。非展览部署应改小。
-    watchdog_ms: 5000
+    # 丢流 1000ms 即松力矩。推导：pose 12fps(~83ms/帧) + 手部推理 0.25s，
+    # 正常端到端约 0.35s，留约 3x 余量；上限仍可配到 5000，但需自行论证。
+    # 旧帧另由 max_obs_age_ms(500) 拦截；此窗口只决定何时松力矩。
+    # stop/pause 不自动恢复；连续 5 个周期还会 abort 拆流。
+    # info 的 obs_age_ms 记录实测帧龄(max/p99)，供真机复核后收紧。
+    watchdog_ms: 1000
     max_obs_age_ms: 500
-    require_handedness: true
     # 与上面的 hand 卡标定保持一致；这些值只适用于已确认的这对硬件。
     right_open_pose: [254, 254, 254, 254, 254, 254, 127, 126, 127, 254]
     right_fist_pose: [93, 255, 0, 0, 0, 0, 128, 128, 128, 255]

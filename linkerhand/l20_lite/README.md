@@ -36,41 +36,39 @@ data can re-energize after a hold. After five consecutive watchdog periods the
 existing abort handler tears down streams, requiring project start again.
 The watchdog starts after the first admitted sample, not immediately on resume.
 
-### Why `watchdog_ms` is 5000 here
+### Why the deployed `watchdog_ms` is 1000
 
-5000 ms is a deliberate product setting for this exhibition deployment, not an
-unexamined default. It is operator-validated history (`05c92137`, before the
-safety fixes), and this card does not change it. The code accepts 100–5000; 5000
-was chosen because a visitor lowering their hand for a few seconds used to drop
-the pose, which read as the robot "dying" mid-demo.
+1000 ms is a pipeline budget, not an exhibition preference. Nominal numbers:
+pose runs at 12 fps (~83 ms/frame) and the hand channel at 0.25 s, so a normal
+capture-to-command path is roughly 0.35 s; 1000 ms leaves about 3x margin for a
+dropped frame or a slow hand inference. The setting is derivable from those
+published intervals and is covered by a regression asserting the deployed value.
 
-It does **not** open a stale-command window:
+The card records the real age of every admitted sample (`now - pose capture
+timestamp`) and reports it from `info()` as `obs_age_ms` (last / max / p99 of
+the most recent 200). That is the measurement hook: on hardware, compare p99
+with 1000 ms. If p99 approaches the bound, raise it deliberately and record by
+how much; if it is far below, tighten it. CI cannot measure this — it has no
+camera or pose engine.
 
-- Every sample carries the pose capture timestamp. ControlSink drops any sample
-  whose observation is older than `max_obs_age_ms` (500 ms, deployed), and the
-  command TTL is `max(200, max_obs_age_ms)`, so queued or replayed frames cannot
-  be applied after a gap. The 5000 ms window governs torque release only.
-- `pause` and `stop` are operator stops and never auto-resume. Pause flags the
-  stream (incoming samples are skipped and the sink is not ticked) and releases
-  torque; stop tears the streams down. Only `resume` with
-  `confirm_motion=true` re-energizes.
-- The hold is bounded, not indefinite. The sink timer ticks every 0.5 s, so the
-  first watchdog period releases torque at roughly 5.0–5.5 s of silence; five
-  consecutive periods escalate to the abort handler, which tears down the
-  streams and requires project start.
+The window governs torque release only; it is not a stale-command window.
+Every sample is checked against `max_obs_age_ms` (500 ms deployed) and the
+command TTL is `max(200, max_obs_age_ms)`, so queued or replayed frames cannot
+be applied after a gap. `pause` and `stop` never auto-resume: pause flags the
+stream (samples skipped, sink not ticked) and releases torque; stop tears the
+streams down. Only `resume` with `confirm_motion=true` re-energizes. The hold is
+bounded: the sink timer ticks every 0.5 s, so torque is released at roughly
+1.0–1.5 s of silence, and five consecutive periods escalate to the abort
+handler, which tears the streams down and requires project start.
 
-Residual risk, stated plainly: while the stream is silent, the hand holds its
-last posture with torque for up to that window. If a person's fingers are inside
-the hand at that moment, grip force persists until release. That is a real
-trade-off of the exhibition choice, not a guarantee. Deployments that are not
-this exhibition should set `watchdog_ms` to a measured or expected pipeline
-bound — for example 1000 ms at the nominal 12 fps pose rate and 0.25 s hand
-interval — and record how it was obtained. No end-to-end latency measurement is
-available from CI; the numbers above are nominal pipeline rates, not a
-measurement. Physical stop remains the primary mitigation.
+Residual risk: during silence the hand holds its last posture with torque until
+release. If a person's fingers are inside the hand, grip force persists for that
+window. Physical stop is the primary mitigation; the 5000 ms maximum remains
+configurable for a deployment that argues for it, but it is no longer the
+default.
 
 Deployment defaults remain speed 110, multiplier 3.0, torque 100, max_hz 20,
-max_step 128, observation budget 500 ms and watchdog 5000 ms. Command TTL is
+max_step 128, observation budget 500 ms and watchdog 1000 ms. Command TTL is
 `max(200, max_obs_age_ms)`, independent of the silence window. No speed,
 calibration, four-finger mapping or force parameter is changed by the fixes.
 
@@ -213,8 +211,9 @@ the target. `reset` uses the calibrated open pose and always releases torque
 at the target. The former `hold_torque` parameter is no longer accepted;
 update saved canvas workflows that pass it. `stop` releases torque immediately.
 Invalid options are rejected before serial access. Every motion request must
-carry the boolean `confirm_motion=true` (not the string `"true"`); otherwise no
-motion is accepted. If the canvas preserves a previous true value, the operator
+carry an explicit confirmation: the boolean `true`, or exactly the string
+`"true"` as the canvas sends a checked box. `false`, `1`, `"True"` and any other
+value are rejected before serial access. If the canvas preserves a previous true value, the operator
 must still recheck that the hand and its surroundings are safe before running
 another motion. With automatic detection enabled, each motion action
 checks for the sole responding hand on the configured serial port before

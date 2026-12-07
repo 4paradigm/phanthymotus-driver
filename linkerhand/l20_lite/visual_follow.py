@@ -11,7 +11,7 @@ logger = logging.getLogger("linkerhand.l20_lite.servo")
 FLEX_DESCRIPTOR = {"control_interface": "motus.control/1", "mode": "joint_position", "dof": 5,
     "joint_names": ["thumb", "index", "middle", "ring", "pinky"], "units": {"angle": "normalized"},
     "limits": {"lower": [0.0] * 5, "upper": [1.0] * 5, "max_delta_per_step": [1.0] * 5},
-    "rate": {"max_hz": 20, "expected_hz": 10, "watchdog_ms": 5000, "max_obs_age_ms": 500}, "force_torque": None}
+    "rate": {"max_hz": 20, "expected_hz": 10, "watchdog_ms": 1000, "max_obs_age_ms": 500}, "force_torque": None}
 FLEX_SOURCE = f"mcp__driver__{PREFIX}"
 FLEXION_JOINTS = {"thumb": 0, "index": 2, "middle": 3, "ring": 4, "pinky": 5}
 THUMB_GRASP_ONSET, THUMB_OPPOSE_SWAY, THUMB_OPPOSE_ROOT, THUMB_OPPOSE_ROLL = 0.35, 28, 132, 172
@@ -78,10 +78,13 @@ def target_from_flexions(flexions: dict, open_pose: list, fist_pose: list, gamma
     target[1] = max(0, min(255, round(open_pose[1] + oppose * (sway_end - open_pose[1]))))
     target[9] = max(0, min(255, round(open_pose[9] + oppose * (roll_end - open_pose[9]))))
     return target
-def normalized_grasp(flexions: dict, fist_reference: float, synergy_weight: float) -> dict:
+def normalized_grasp(flexions: dict, fist_reference: float) -> dict:
     if not 0.05 <= fist_reference <= 1.0: raise ValueError("fist_reference must be in 0.05..1.0")
-    if not 0.0 <= synergy_weight <= 1.0: raise ValueError("synergy_weight must be in 0..1")
     return {name: min(1.0, max(0.0, float(flexions.get(name, 0.0)) / fist_reference)) for name in FLEXION_JOINTS}
+def _age_stats(ages: list) -> dict:
+    if not ages: return {"samples": 0, "last": None, "max": None, "p99": None}
+    ordered = sorted(ages)
+    return {"samples": len(ages), "last": ages[-1], "max": ordered[-1], "p99": ordered[min(len(ordered) - 1, int(len(ordered) * 0.99))]}
 def clamp_step(current: list, target: list, max_step: int) -> list:
     return [c + max(-max_step, min(max_step, t - c)) for c, t in zip(current, target)]
 def _number(value, lo, hi, name, cast=float):
@@ -113,8 +116,6 @@ class VisualFollowPlugin:
         self.thumb_bias = _number(config.get("thumb_bias", 0.0), -1.0, 1.0, "thumb_bias")
         if self.thumb_gain <= 0: raise ValueError("thumb_gain>0 and thumb_bias in -1..1 required")
         self.thumb_gain = _number(config.get("thumb_gain", 1.0), 1.0, 10.0, "thumb_gain")
-        self.require_handedness = bool(config.get("require_handedness", True))
-        self.thumb_near_ratio, self.thumb_far_ratio = float(config.get("thumb_near_ratio", 1.2)), float(config.get("thumb_far_ratio", 2.6))
         self.thumb_root_fist = config.get("thumb_root_fist", None)
         if self.thumb_root_fist is not None: self.thumb_root_fist = _number(self.thumb_root_fist, 0, 255, "thumb_root_fist", int)
         self.thumb_travel = _number(config.get("thumb_travel", 0.6), 0.0, 1.0, "thumb_travel")
@@ -123,7 +124,7 @@ class VisualFollowPlugin:
         for key in ("thumb_sway_travel", "thumb_roll_travel"):
             value = getattr(self, key)
             if value is not None and not 0.0 <= float(value) <= 1.0: raise ValueError(f"servo.{key} must be in 0..1")
-        props = (("fist_reference", .6, .05, 1.0, float), ("synergy_weight", 0.0, 0.0, 1.0, float), ("flexion_gain", 1.0, 1.0, 10.0, float), ("flexion_gamma", 1.0, .05, 2.0, float), ("angle_deadband_deg", 10.0, 0.0, 45.0, float), ("watchdog_ms", 600, 100, 5000, int), ("max_obs_age_ms", 500, 50, 5000, int))
+        props = (("fist_reference", .6, .05, 1.0, float), ("flexion_gain", 1.0, 1.0, 10.0, float), ("flexion_gamma", 1.0, .05, 2.0, float), ("angle_deadband_deg", 10.0, 0.0, 45.0, float), ("watchdog_ms", 600, 100, 5000, int), ("max_obs_age_ms", 500, 50, 5000, int))
         for key, default, lo, hi, cast in props: setattr(self, key, _number(config.get(key, default), lo, hi, key, cast))
         self.deadband = self.angle_deadband_deg / 180.0
         self._descriptor = dict(FLEX_DESCRIPTOR)
@@ -259,6 +260,7 @@ class VisualFollowPlugin:
                     "control_stream": stream.get("sink").stats() if stream.get("sink") is not None else None,
                     "control_interface": dict(self._descriptor), "calibrated_sides": list(self._calibration), "last_target": stream.get("target"),
                     "last_flexions": stream.get("flexions"), "last_command_ms": stream.get("last_command_ms"),
+                    "obs_age_ms": _age_stats(stream.get("obs_ages_ms") or []),
                     "commands": stream.get("commands", 0), "rejects": list(self._rejects[-10:]), "error": self._last_error}
         if action == "stop": self._stop_streams(); return {"state": "idle", "torque_released": True}
         if action == "pause":
@@ -299,7 +301,7 @@ class VisualFollowPlugin:
         try: self._subscribe(topic, instance_id)
         except Exception as error: self._stop_streams(); return {"state": "error", "error": f"subscribe failed: {error}"}
         self._ownership(True)
-        fields = "max_hz watchdog_ms max_step thumb_gain thumb_travel thumb_sway_travel thumb_roll_travel thumb_roll_lead angle_deadband_deg speed_ratio flexion_gain flexion_gamma fist_reference thumb_root_fist thumb_from_landmarks thumb_adaptive thumb_bias synergy_weight".split()
+        fields = "max_hz watchdog_ms max_step thumb_gain thumb_travel thumb_sway_travel thumb_roll_travel thumb_roll_lead angle_deadband_deg speed_ratio flexion_gain flexion_gamma fist_reference thumb_root_fist thumb_from_landmarks thumb_adaptive thumb_bias".split()
         return {"state": "armed", "input": topic, "side": side, "message": "数据订阅已就绪；选择开始跟随并确认 true，手才上电",
                 **{key: getattr(self, key) for key in fields}, "thumb_observed_range": self._observed_thumb_range()}
     def _subscribe(self, topic, instance_id):
@@ -340,7 +342,7 @@ class VisualFollowPlugin:
             if gain != 1.0 and name in flexions:
                 try: flexions[name] = min(1.0, max(0.0, float(flexions[name]) * gain))
                 except (TypeError, ValueError): pass
-        flexions = normalized_grasp(flexions, self.fist_reference, self.synergy_weight); live_for_gear = dict(flexions)
+        flexions = normalized_grasp(flexions, self.fist_reference); live_for_gear = dict(flexions)
         if self.deadband > 0:
             accepted = stream.get("accepted_flexions")
             if accepted is None: stream["accepted_flexions"] = dict(flexions)
@@ -430,6 +432,7 @@ class VisualFollowPlugin:
             sink = stream.get("sink")
             if sink is None: self._reject("control sink not initialized"); continue
             stream["sink_seq"] = stream.get("sink_seq", 0) + 1
+            age_ms = max(0, int(time.time() * 1000) - pose_stamp)
             outcome = sink.submit({"schema": "motus.control/1", "mode": "joint_position", "dof": 5, "values": values,
                 "source": FLEX_SOURCE, "priority": 50, "seq": stream["sink_seq"], "stamp_ms": pose_stamp,
                 "obs_stamp_ms": pose_stamp, "ttl_ms": max(200, self.max_obs_age_ms)})
@@ -442,6 +445,8 @@ class VisualFollowPlugin:
                 self._energize(instance_id); stream["starved"] = False
                 with self._lock: self._last_error = ""
             if outcome.verdict == Verdict.CLAMPED: self._reject("control sink clamped curl values")
+            ages = stream.setdefault("obs_ages_ms", [])
+            ages.append(age_ms); del ages[:-200]
             if self._apply_flexions(instance_id, stream, payload, admitted, now, now_ms, side_flexions): wrote = True
         return wrote
     def _on_watchdog(self):

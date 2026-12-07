@@ -359,7 +359,7 @@ def test_seeded_mapping_matches_original_exactly():
         value, lo, hi = rng.random(), rng.random(), rng.random()
         assert vf.adaptive_weight(value, lo, hi) == original.adaptive_weight(value, lo, hi)
         reference = rng.uniform(.05, 1)
-        assert vf.normalized_grasp(curls, reference, 0) == original.normalized_grasp(curls, reference, 0)
+        assert vf.normalized_grasp(curls, reference) == original.normalized_grasp(curls, reference, 0)
         current = [rng.randrange(256) for _ in range(10)]; target = list(reversed(current)); step = rng.randrange(1, 256)
         assert vf.clamp_step(current, target, step) == original.clamp_step(current, target, step)
 def test_latest_jitter_descriptor_and_ttl_regressions(monkeypatch):
@@ -368,7 +368,7 @@ def test_latest_jitter_descriptor_and_ttl_regressions(monkeypatch):
         weight, lo, hi = vf.adaptive_weight(value, lo, hi)
         assert weight is None
     assert vf.adaptive_weight(.8, .3, .3) == (1.0, .3, .8)
-    plugin = make_plugin(angle_deadband_deg=0, watchdog_ms=5000); running(plugin)
+    plugin = make_plugin(angle_deadband_deg=0, watchdog_ms=1000); running(plugin)
     stream = plugin._streams["card"]; stream["thumb_override"] = .37
     monkeypatch.setattr(vf, "thumb_opposition_from_landmarks", lambda _: .5)
     stream["hand_landmarks"] = hand_points(False)
@@ -487,3 +487,16 @@ def test_failed_position_read_releases_instead_of_writing_unbounded_target(monke
     monkeypatch.setattr(client, "get_positions", lambda: [0]*9)
     assert not plugin.accept(payload(curled=True))
     assert not client.writes and client.torques[-1] == [0]*10 and not plugin._streams
+
+
+def test_deployed_watchdog_is_bounded_and_observation_age_is_measured():
+    import yaml
+    cfg = yaml.safe_load((WORK / "config.yaml").read_text())["plugins"]["servo"]
+    assert cfg["watchdog_ms"] == 1000 and cfg["max_obs_age_ms"] == 500 < cfg["watchdog_ms"]
+    plugin = make_plugin(watchdog_ms=cfg["watchdog_ms"], max_obs_age_ms=cfg["max_obs_age_ms"])
+    assert plugin._descriptor["rate"]["watchdog_ms"] == 1000
+    running(plugin)
+    assert plugin.accept(payload(curled=True, timestamp=time.time() - 0.3))
+    stats = plugin.dispatch("info", {})["obs_age_ms"]
+    assert stats["samples"] == 1 and 250 <= stats["last"] <= 700
+    assert stats["max"] == stats["p99"] == stats["last"]
