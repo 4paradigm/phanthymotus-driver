@@ -5,7 +5,7 @@ Injected solver callables are only for offline fault tests. poll() returns diagn
 and optional offline joints, not an actuator command or execution permission.
 """
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import threading
 import time
 
@@ -13,6 +13,7 @@ from .teleop_kinematics import A3Kinematics, WAIST_NAMES, MODEL_SHA256
 from .teleop_mapping import RelativeMapping
 from .teleop_session import TeleopSession
 from .teleop_worker import A3NumericalWorker
+from .teleop_trace import TimingTrace
 
 
 @dataclass(frozen=True)
@@ -31,14 +32,16 @@ class SolveJob:
     feedback: RobotFeedback
     targets: tuple
     deadline_ns: int
+    timing: dict = field(default_factory=dict, compare=False)
 
 
 class OfflinePipeline:
     FEEDBACK_AGE_NS = 200_000_000
     SOLVE_BUDGET_NS = 150_000_000
 
-    def __init__(self, *, clock_id, clock=time.monotonic_ns, scale=1., solver=None):
+    def __init__(self, *, clock_id, clock=time.monotonic_ns, scale=1., solver=None, trace=None):
         self.clock, self.clock_id = clock, clock_id
+        self.trace = trace or TimingTrace(clock=clock)
         self.lock = threading.RLock()
         self.kinematics = A3Kinematics()
         self.worker = A3NumericalWorker() if solver is None else None
@@ -70,7 +73,11 @@ class OfflinePipeline:
                         (sequence <= old.sequence or received_ns < old.received_ns)):
                 raise ValueError("old_feedback")
             # FK validates all 14 joints and all waist values before cache replacement.
+            fk_start = self.clock()
+            self.trace.event("feedback_fk_started", sequence=sequence)
             poses = self.kinematics.forward(joints, waist=waist)
+            self.trace.observe("feedback_fk", self.clock()-fk_start)
+            self.trace.observe("feedback_receive_to_fk_end", self.clock()-received_ns)
             snapshot = RobotFeedback(tuple(joints), tuple(waist[k] for k in WAIST_NAMES),
                                      poses, received_ns, sequence, epoch)
             if old and old.epoch != epoch:
@@ -83,6 +90,7 @@ class OfflinePipeline:
                 self.session.pause("feedback_gap")
                 self.pending = None
             self.feedback = snapshot
+            self.trace.event("feedback_cached", sequence=sequence, epoch=epoch, received_ns=received_ns)
 
     def _fresh_feedback(self):
         value = self.feedback
@@ -156,11 +164,48 @@ class OfflinePipeline:
             return True
 
     def _launch(self, job):
+        job.timing["submitted_ns"] = self.clock()
+        self.trace.event("solve_submitted", sequence=job.token.sequence,
+            generation=job.token.generation, feedback_ns=job.feedback.received_ns,
+            deadline_ns=job.deadline_ns)
         self.inflight = job
         self.last_scheduled = job.token
         self.future = self.pool.submit(self._solve_job, job)
 
     def _solve_job(self, job):
+        if self.worker:
+            self.worker.last_timing = None
+        job.timing["thread_start_ns"] = self.clock()
+        self.trace.observe("numerical_thread_queue", job.timing["thread_start_ns"]-job.timing["submitted_ns"])
+        self.trace.event("solve_started", sequence=job.token.sequence)
+        try:
+            return self._call_solver(job)
+        finally:
+            job.timing["completed_ns"] = self.clock()
+            self.trace.observe("numerical_call_wall", job.timing["completed_ns"]-job.timing["thread_start_ns"])
+            if self.worker and self.worker.last_timing:
+                ipc = dict(self.worker.last_timing)
+                job.timing["worker"] = ipc
+                pairs = {"worker_call_lock_wait": ("call_ns", "lock_ns"),
+                    "ik_child_wall": ("solve_start_ns", "solve_end_ns"),
+                    }
+                if ipc.get("cross_process_clock_comparable"):
+                    pairs.update(ipc_outbound_and_child_dispatch=("send_start_ns", "request_received_ns"),
+                                 ipc_return_and_decode=("solve_end_ns", "call_end_ns"))
+                elif "solve_end_ns" in ipc:
+                    # Python 3.9 macOS monotonic_ns has a process-local origin.
+                    # Only subtract within-process durations, never those epochs.
+                    self.trace.observe("ipc_and_dispatch_combined",
+                        ipc["call_end_ns"]-ipc["send_start_ns"]
+                        -(ipc["solve_end_ns"]-ipc["solve_start_ns"]))
+                for name, (start, end) in pairs.items():
+                    if start in ipc and end in ipc:
+                        self.trace.observe(name, ipc[end]-ipc[start])
+                if "solve_cpu_ns" in ipc:
+                    self.trace.observe("ik_child_cpu", ipc["solve_cpu_ns"])
+            self.trace.event("solve_completed", sequence=job.token.sequence)
+
+    def _call_solver(self, job):
         kwargs = {"waist": dict(zip(WAIST_NAMES, job.feedback.waist))}
         if self.worker:
             remaining = job.deadline_ns-self.clock()
@@ -222,6 +267,13 @@ class OfflinePipeline:
                       "source_sequence": job.token.sequence, "received_ns": job.token.received_ns,
                       "deadline_ns": job.deadline_ns, "accepted": False, "joints": None}
             now = self.clock()
+            job.timing["polled_ns"] = now
+            if "completed_ns" in job.timing:
+                self.trace.observe("result_wait_for_poll", now-job.timing["completed_ns"])
+            self.trace.observe("source_to_poll", now-job.token.received_ns)
+            self.trace.event("result_polled", sequence=job.token.sequence,
+                remaining_ms=(job.deadline_ns-now)/1e6)
+            result["stage_timing"] = dict(job.timing)
             result["validity_diagnostics"] = {
                 "remaining_ms_at_poll": (job.deadline_ns-now)/1e6,
                 "source_deadline_ms": (job.token.received_ns+300_000_000-now)/1e6,
@@ -260,6 +312,8 @@ class OfflinePipeline:
                     if not solved.accepted:
                         self.session.pause(solved.reason)
                         self.pending = None
+            self.trace.event("candidate_decision", sequence=job.token.sequence,
+                accepted=result["accepted"], reason=result.get("reason"))
             # Deliver the completed candidate before scheduling more numerical
             # work. The caller then submit_latest() using the newest input AND
             # feedback, instead of launching a snapshot captured while busy.

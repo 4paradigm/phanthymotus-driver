@@ -6,6 +6,7 @@ from pathlib import Path
 import secrets
 import threading
 import time
+from .teleop_trace import TimingTrace
 
 from common.teleop_contract import FEEDBACK_SCHEMA, MAX_WIRE_BYTES
 
@@ -30,6 +31,8 @@ class TeleopPreviewCard:
         self.first_rejection = None
         self.last_accepted_result = None
         self.last_installed_result = None
+        self.trace = TimingTrace(clock=clock)
+        self._previous_step_ns = None
         self.preparing = False
 
     def get_tool(self):
@@ -108,9 +111,12 @@ class TeleopPreviewCard:
                 from .teleop_executor import OfflineBus, OfflineExecutor
                 from .teleop_bridge import PreviewBridge
                 pipeline = (self.pipeline_factory or OfflinePipeline)(clock_id=self.clock_id, clock=self.clock)
+                self.trace = TimingTrace(clock=self.clock)
+                pipeline.trace = self.trace
+                self._previous_step_ns = None
                 # Preview has no hardware output: late frames are measured,
                 # not used to pause the operator. Live gap handling is undecided.
-                executor = OfflineExecutor(OfflineBus(), clock=self.clock, gap_policy="record")
+                executor = OfflineExecutor(OfflineBus(), clock=self.clock, gap_policy="record", trace=self.trace)
                 bridge = (self.bridge_factory or PreviewBridge)()
                 if self.cancel.is_set():
                     raise ValueError("preview_start_cancelled")
@@ -150,7 +156,13 @@ class TeleopPreviewCard:
                     raise ValueError("invalid_input_size")
                 value = json.loads(raw, object_pairs_hook=self._unique)
                 previous_epoch = self.pipeline.session.mapping_epoch
+                previous_generation = self.pipeline.session.generation
                 self.pipeline.receive(value)
+                if isinstance(value.get("received_monotonic_ns"), int):
+                    self.trace.observe("source_to_session", self.clock()-value["received_monotonic_ns"])
+                if self.pipeline.session.generation != previous_generation:
+                    self.trace.event("session_transition", generation=self.pipeline.session.generation,
+                        reason=self.pipeline.session.reason, sequence=value.get("sequence"))
                 if self.pipeline.session.mapping_epoch != previous_epoch:
                     self.first_rejection = None
                 # Every edge is processed before simulated output can resume.
@@ -177,17 +189,42 @@ class TeleopPreviewCard:
             sequence=value["sequence"], epoch=value["epoch"], clock_id=self.clock_id)
 
     def step(self):
+        start, cpu_start = self.clock(), time.thread_time_ns()
+        try:
+            return self._step(start)
+        finally:
+            self.trace.observe("card_step_wall", self.clock()-start)
+            self.trace.observe("card_step_cpu", time.thread_time_ns()-cpu_start)
+
+    def _step(self, start_ns):
         from .teleop_executor import ExecutionContext, OfflineTarget
         with self.lock:
+            now = self.clock()
+            self.trace.observe("card_lock_wait", now-start_ns)
             if not self.running:
                 return
-            for event in self.bridge.drain():
+            if self._previous_step_ns is not None:
+                self.trace.observe("card_step_interval", now-self._previous_step_ns)
+            self._previous_step_ns = now
+            self.trace.event("card_step_started")
+            drain_start = self.clock()
+            events = self.bridge.drain()
+            self.trace.observe("bridge_drain", self.clock()-drain_start)
+            batch_start = self.clock()
+            for event in events:
+                if "bridge_child_emit_ns" in event and "bridge_parent_received_ns" in event:
+                    self.trace.observe("bridge_pipe_and_reader", event["bridge_parent_received_ns"]-event["bridge_child_emit_ns"])
+                    self.trace.observe("bridge_inbox_wait", self.clock()-event["bridge_parent_received_ns"])
                 if event["kind"] == "input":
                     self.receive_json(event["data"])
                 elif event["kind"] == "feedback":
                     self._robot_feedback(event)
                 else:
                     raise ValueError("preview_bridge_overflow_or_fault")
+            self.trace.observe("input_feedback_batch", self.clock()-batch_start)
+            if events:
+                self.trace.event("bridge_batch", count=len(events),
+                    source_sequence=self.pipeline.session.latest["sequence"] if self.pipeline.session.latest else None)
             self.bridge.check()
             # A solver success is not an installation receipt. Observe a
             # scheduler fault before poll(), then recheck atomically at offer.
@@ -217,7 +254,9 @@ class TeleopPreviewCard:
                     feedback.epoch, "MOTION", False, True, True)
                 # These are synthetic conditions for an in-memory executor.
                 # Never expose them as observed robot MOTION/estop/authority.
+                install_start = self.clock()
                 with self.executor.lock:
+                    self.trace.observe("executor_lock_wait", self.clock()-install_start)
                     if self.executor.state == "fault":
                         session.pause(self.executor.reason)
                     elif session.accepts_inflight(intent[0]):
@@ -229,6 +268,9 @@ class TeleopPreviewCard:
                             if self.executor.offer(OfflineTarget.from_result(result)):
                                 self.last_result["installed_in_reference_executor"] = True
                                 self.last_installed_result = self.last_result
+                                installed_ns = self.clock()
+                                self.last_result["stage_timing"]["installed_ns"] = installed_ns
+                                self.trace.observe("poll_to_install", installed_ns-result["stage_timing"]["polled_ns"])
                 self.pipeline.submit_latest()
                 if session.engaged and not self.background:
                     self.executor.tick()
@@ -237,7 +279,9 @@ class TeleopPreviewCard:
                 if self.executor.state == "fault":
                     session.pause(self.executor.reason)
             if self.pipeline.session.latest is not None:
+                publish_start = self.clock()
                 self.bridge.publish(self.feedback())
+                self.trace.observe("feedback_encode_enqueue", self.clock()-publish_start)
 
     def feedback(self):
         with self.lock:
@@ -267,6 +311,8 @@ class TeleopPreviewCard:
             except Exception as exc:
                 with self.lock:
                     self.error = str(exc)
+                    self.trace.event("card_fault", error=str(exc)[:160])
+                    self.trace.freeze("card_fault", error=str(exc)[:160])
                     self.pipeline.session.pause("preview_fault")
                     self.executor.pause("preview_fault")
                 self.cancel.set()
@@ -312,4 +358,5 @@ class TeleopPreviewCard:
                     "last_installed_result": self.last_installed_result,
                     "session": self.pipeline.session.info() if self.pipeline else None,
                     "reference_executor": self.executor.status() if self.executor else None,
+                    "timing_trace": self.trace.snapshot(),
                     "topic_out": self.get_tool()["topic_out"]}

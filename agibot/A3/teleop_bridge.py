@@ -129,6 +129,7 @@ class PreviewBridge:
                 if len(line) > 131072 or not line.endswith("\n"):
                     raise ValueError("bridge_event_too_large")
                 value = json.loads(line)
+                value["bridge_parent_received_ns"] = time.monotonic_ns()
                 with self.lock:
                     if value.get("kind") == "ready":
                         self.ready.add(role)
@@ -217,7 +218,8 @@ def serve(role):
     output_lock = threading.Lock()
     def emit(value):
         with output_lock:
-            print(json.dumps(value, allow_nan=False, separators=(",", ":")), flush=True)
+            print(json.dumps({**value, "bridge_child_emit_ns": time.monotonic_ns()},
+                             allow_nan=False, separators=(",", ":")), flush=True)
     subscriptions = []
     stop = threading.Event()
     if role == "core":

@@ -78,7 +78,47 @@ docker run --rm --network none --entrypoint /bin/bash <本项目镜像> -lc \
 
 不要清除技能、配对凭据、证书或数据卷；不要将带凭据的 inspect 输出、配对信息或登录密码提交到仓库。
 
-## 镜像体积取证
+## 分段时延与首故障事件记录
+
+`info` 的 `timing_trace` 为有界内存诊断，不写日志或文件，不保存 PIN、配对 token 或完整输入包。每次重新启动卡片建立新记录；第一次故障在执行器线程内冻结当时的事件和统计，后续松握、查询或旧结果不会覆盖。实时窗口仍继续更新。
+
+- 最近事件最多 192 条；普通 snapshot 只显示最近 48 条，首故障保留最多 192 条。不同帧率下覆盖时长不同，不宣称固定秒数。
+- 每类耗时最近 256 个样本用于 p50/p95；count/mean/max 为本次运行累计值。最多 64 个指标名，指标和事件数量有界。
+- `source_to_session`：PICO Driver 接收时间至会话处理。它不包含头显采样至 Driver 的无线传输耗时，不将头显时钟直接与主机相减。
+- `bridge_pipe_and_reader`、`bridge_inbox_wait`：子进程发出事件至父读线程接收，以及父缓存至主循环处理；不是精确单向网络延迟。
+- `feedback_receive_to_fk_end`、`feedback_fk`：反馈在桥内接收后的总等待和 FK 阶段耗时。
+- `card_lock_wait`、`input_feedback_batch`、`card_step_interval`、`card_step_wall/cpu`：卡片锁等待、每批输入处理、循环间隔及当前线程 wall/CPU 计时。
+- `numerical_thread_queue`、`numerical_call_wall`：提交任务至等待 IPC 的线程开始，以及整个数值调用；不能把其总耗时等同 IK。
+- `ik_child_wall/cpu`：子进程数值求解墙钟/当前线程 CPU 计时。wall 包括子进程被调度出去的时间，不是纯算法时间。
+- Linux 上的 `ipc_outbound_and_child_dispatch`、`ipc_return_and_decode`：请求发送至子进程收到、子进程求解结束至父调用完成；各段包含序列化、管道等待及相应线程调度。
+- `result_wait_for_poll`：数值调用完成至主循环消费结果，直接识别“已算完但主循环迟到”。
+- `poll_to_install`、`source_to_install`：消费结果至安装参考，以及输入至安装。目标剩余期限仍保存在 target_installed 事件和 last_target_install 中，不因测量而延长。
+- `reference_frame_gap`：成功模拟帧间隔；首故障还记录到期时刻、最后目标序号、剩余期限和当前反馈年龄。
+
+跨进程绝对时间只在同一主机、单调时钟可比较时相减。已发现 Mac Python 3.9 的 monotonic_ns 使用进程相关原点，因此本地只报告子进程内部时长和合并 IPC/调度时长，不伪造单向数值；ADU Linux Python 3.10 可使用跨进程时间。任何原始时间都不被刷新为“当前”来延长候选。
+
+本地回放与压力探针：
+
+```bash
+# Mac 仓库根目录；不连接机器人。
+/usr/bin/arch -x86_64 .venv/bin/python agibot/A3/tests/replay_teleop_timing.py
+/usr/bin/arch -x86_64 .venv/bin/python agibot/A3/tests/stress_teleop_worker.py
+```
+
+第一项用真实 session/pipeline/IK/参考执行器和可控时钟注入各阶段延迟，区分“计算慢”和“算完等消费”，并复现旧目标只剩20 ms、当前输入/反馈仍新鲜却到期的情形。它是合成时序，不是全部现场数据重放。第二项使用真实数值子进程对现场几何样本各求解30次，比较无竞争和一个父进程 CPU 线程竞争的往返时延；不会改变核亲和性、调度优先级或厂商进程。其结果只代表运行该命令的主机。
+
+新镜像部署后，协助人员可在 ADU 握持期间取一次完整可读快照：
+
+```bash
+curl -fsS --max-time 15 http://127.0.0.1:15719/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"teleop_control","arguments":{"action":"info"}}}' \
+  | python3 -c 'import json,sys; reply=json.load(sys.stdin); payload=json.loads(reply["result"]["content"][0]["text"]); print(json.dumps(payload,ensure_ascii=False,indent=2))'
+```
+
+发生一次故障后不重启卡片或重新标定，先保存/回传 timing_trace.first_fault、当前 metrics、last_installed_result 和 reference_executor.first_fault。无需为了取首错反复握持。取证本身有开销，不进行高频 MCP 轮询；尚未证明主循环满足所有真实输出时限，不把诊断版本称为持续性修复。
+
+## 镜像体积取证（命令）
 
 在具有 Docker 的构建/测试主机上比较，不需要启动容器。选择不含本 PR 数值依赖、且基镜像一致的 A3 镜像作为基线；同事随机测试镜像不一定是有效对照。
 

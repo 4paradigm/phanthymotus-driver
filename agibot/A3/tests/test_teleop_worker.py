@@ -42,6 +42,11 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(len(solved.joints), 14)
         self.assertEqual(solved.diagnostics["seed_q"], self.seed)
         self.assertLess(solved.diagnostics["max_seed_delta_rad"], 1e-6)
+        timing = worker.last_timing
+        self.assertLessEqual(timing["send_start_ns"], timing["reply_received_ns"])
+        self.assertLessEqual(timing["solve_start_ns"], timing["solve_end_ns"])
+        self.assertGreaterEqual(timing["solve_cpu_ns"], 0)
+        self.assertIsInstance(timing["cross_process_clock_comparable"], bool)
 
     def test_recorded_field_goal_uses_bounded_reference_in_real_child(self):
         d = json.loads(Path(__file__).with_name("field_ik_sample.json").read_text())
@@ -181,7 +186,13 @@ class ProcessPipelineTests(unittest.TestCase):
     def test_default_pipeline_uses_real_child(self):
         self.flow.engage()
         self.pipeline.submit_latest()
-        self.assertTrue(self.flow.result()["accepted"])
+        result = self.flow.result()
+        self.assertTrue(result["accepted"])
+        self.assertIn("worker", result["stage_timing"])
+        metrics = self.pipeline.trace.snapshot()["metrics"]
+        self.assertIn("ik_child_cpu", metrics)
+        self.assertIn("ik_child_wall", metrics)
+        self.assertIn("result_wait_for_poll", metrics)
         self.assertIsNotNone(self.pipeline.worker.pid)
 
     def test_fault_pauses_and_recovery_requires_new_grip_and_frame(self):

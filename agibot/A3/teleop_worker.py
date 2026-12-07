@@ -73,6 +73,7 @@ class A3NumericalWorker:
         self._closed = False
         self.epoch = None
         self.serial = 0
+        self.last_timing = None
         self.prepare()
 
     @property
@@ -182,10 +183,16 @@ class A3NumericalWorker:
     def solve(self, targets, seed, *, waist, timeout_ns=150_000_000, identity=None):
         if type(timeout_ns) is not int or not 0 < timeout_ns <= 300_000_000:
             raise ValueError("invalid_solve_budget")
+        call_ns = time.monotonic_ns()
+        self.last_timing = None
         deadline = time.monotonic()+timeout_ns/1e9
         if not self._call_lock.acquire(timeout=max(0., deadline-time.monotonic())):
             raise ValueError("ik_worker_busy")
         try:
+            lock_ns = time.monotonic_ns()
+            comparable = not (sys.platform == "darwin" and sys.version_info < (3, 10))
+            timing = {"call_ns": call_ns, "lock_ns": lock_ns,
+                      "cross_process_clock_comparable": comparable}
             with self._state_lock:
                 if self._closed:
                     raise ValueError("ik_worker_closed")
@@ -199,9 +206,23 @@ class A3NumericalWorker:
             tag = {"worker_epoch": self.epoch, "request": self.serial, "context": context}
             try:
                 wire = DeadlineSocket(sock, deadline)
+                timing["send_start_ns"] = time.monotonic_ns()
                 send(wire, {"identity": tag, "deadline": deadline,
                             "targets": targets, "seed": seed, "waist": waist})
+                timing["send_end_ns"] = time.monotonic_ns()
                 reply = receive(wire)
+                timing["reply_received_ns"] = time.monotonic_ns()
+                child_timing = reply.get("timing")
+                if child_timing is not None:
+                    required = ("request_received_ns", "solve_start_ns", "solve_end_ns", "solve_cpu_ns")
+                    if (not isinstance(child_timing, dict) or set(child_timing) != set(required)
+                            or any(type(child_timing[k]) is not int or child_timing[k] < 0 for k in required)
+                            or not child_timing["request_received_ns"] <= child_timing["solve_start_ns"]
+                                <= child_timing["solve_end_ns"]
+                            or comparable and not call_ns <= child_timing["request_received_ns"]
+                                <= child_timing["solve_end_ns"] <= timing["reply_received_ns"]):
+                        raise ValueError("ik_worker_invalid_timing")
+                    timing.update(child_timing)
                 if time.monotonic() >= deadline:
                     raise TimeoutError("ik_worker_timeout")
                 if reply.get("identity") != tag:
@@ -221,6 +242,9 @@ class A3NumericalWorker:
                     reason = "ik_worker_unavailable"
                 raise ValueError(reason) from exc
         finally:
+            if "timing" in locals():
+                timing["call_end_ns"] = time.monotonic_ns()
+                self.last_timing = timing
             self._call_lock.release()
 
     def close(self):
@@ -237,14 +261,19 @@ def serve(sock):
     send(sock, {"ready": True, "model_sha256": solver.descriptor()["model_sha256"]})
     while True:
         request = receive(sock)
+        received_ns = time.monotonic_ns()
         tag = request["identity"]
         try:
             if not math.isfinite(request["deadline"]) or time.monotonic() >= request["deadline"]:
                 raise ValueError("command_expired")
+            solve_start_ns, cpu_start_ns = time.monotonic_ns(), time.thread_time_ns()
             solved = solver.solve_reference(request["targets"], request["seed"], waist=request["waist"])
+            solve_end_ns, cpu_end_ns = time.monotonic_ns(), time.thread_time_ns()
             if time.monotonic() >= request["deadline"]:
                 raise ValueError("command_expired")
-            reply = {"identity": tag, "result": asdict(solved)}
+            reply = {"identity": tag, "result": asdict(solved), "timing": {
+                "request_received_ns": received_ns, "solve_start_ns": solve_start_ns,
+                "solve_end_ns": solve_end_ns, "solve_cpu_ns": cpu_end_ns-cpu_start_ns}}
         except Exception as exc:
             reply = {"identity": tag, "error": str(exc)[:160]}
         send(sock, reply)

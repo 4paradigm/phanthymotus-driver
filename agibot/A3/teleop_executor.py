@@ -17,6 +17,7 @@ import xml.etree.ElementTree as ET
 
 from .teleop_kinematics import MODEL, MODEL_SHA256, JOINT_NAMES, POSITION_LIMITS, finite_vector
 from .teleop_session import IntentToken
+from .teleop_trace import TimingTrace
 
 
 @dataclass(frozen=True)
@@ -95,7 +96,7 @@ class OfflineExecutor:
     FIRST_TARGET_WAIT_NS = 150_000_000
 
     def __init__(self, bus, *, clock=time.monotonic_ns, velocity=.5, smoothing_sec=.12,
-                 gap_policy="halt"):
+                 gap_policy="halt", trace=None):
         if not isinstance(bus, OfflineBus):
             raise ValueError("offline_bus_required")
         # "halt": a >30 ms gap stops the stream (reserved for later live use,
@@ -117,6 +118,7 @@ class OfflineExecutor:
                              min(hi, float(joints[name].find("limit").get("upper"))))
                             for name, (lo, hi) in zip(JOINT_NAMES, POSITION_LIMITS))
         self.bus, self.clock = bus, clock
+        self.trace = trace or TimingTrace(clock=clock)
         self.velocity, self.smoothing_sec = velocity, smoothing_sec
         self.lock = threading.RLock()
         self.context = self.target = self.lease = None
@@ -194,6 +196,8 @@ class OfflineExecutor:
             self.first_fault = None
             self.next_due_ns = now+self.PERIOD_NS
             self.state, self.reason = "armed", "waiting_target"
+            self.trace.event("executor_armed", generation=context.token.generation,
+                             sequence=context.token.sequence)
 
     def _halt(self, reason, state="hold"):
         if state == "fault" and self.first_fault is None:
@@ -206,6 +210,10 @@ class OfflineExecutor:
                 "input_age_ms": (now-self.context.token.received_ns)/1e6 if self.context else None,
                 "feedback_age_ms": (now-self.context.feedback_ns)/1e6 if self.context else None,
                 "last_target_install": self.last_target_install}
+            self.trace.event("executor_fault", reason=reason,
+                sequence=self.target.token.sequence if self.target else None,
+                target_remaining_ms=self.first_fault["target_remaining_ms"])
+            self.trace.freeze(reason, executor=self.first_fault)
         if self.context:
             self.retired_key = self._key(self.context)
         self.bus.release(self.lease)
@@ -271,6 +279,10 @@ class OfflineExecutor:
                 self.last_target_install = {"sequence": target.token.sequence, "at_ns": now,
                     "remaining_ms": (target.deadline_ns-now)/1e6,
                     "source_age_ms": (now-target.token.received_ns)/1e6}
+                self.trace.event("target_installed", sequence=target.token.sequence,
+                    remaining_ms=(target.deadline_ns-now)/1e6,
+                    source_age_ms=(now-target.token.received_ns)/1e6)
+                self.trace.observe("source_to_install", now-target.token.received_ns)
                 return True
             except ValueError as exc:
                 self._halt(str(exc))
@@ -326,10 +338,14 @@ class OfflineExecutor:
             self.next_due_ns += ((now-self.next_due_ns)//self.PERIOD_NS+1)*self.PERIOD_NS
             self.max_gap_ns = max(self.max_gap_ns, gap)
             if was_emitted:
+                self.trace.observe("reference_frame_gap", gap)
                 for key, limit in (("over_30ms", 30_000_000), ("over_50ms", 50_000_000),
                                    ("over_100ms", 100_000_000)):
                     if gap > limit:
                         self.gap_counts[key] += 1
+                if gap > self.MAX_GAP_NS:
+                    self.trace.event("reference_late", gap_ms=gap/1e6,
+                                     sequence=self.target.token.sequence)
             self.missed_periods += max(0, gap//self.PERIOD_NS-1)
             self.sent_count += 1
             self.state, self.reason = "simulating", None

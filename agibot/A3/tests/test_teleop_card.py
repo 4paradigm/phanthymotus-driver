@@ -120,6 +120,11 @@ class CardTests(unittest.TestCase):
         self.assertTrue(value["last_installed_result"]["installed_in_reference_executor"])
         self.assertEqual(value["last_installed_result"]["source_sequence"],
                          self.card.executor.last_target_install["sequence"])
+        metrics = value["timing_trace"]["metrics"]
+        self.assertIn("poll_to_install", metrics)
+        self.assertIn("input_feedback_batch", metrics)
+        self.assertIn("feedback_fk", metrics)
+        self.assertIn("card_step_wall", metrics)
 
     def test_scheduler_expiry_during_poll_cannot_rearm_old_session(self):
         self.engage()
