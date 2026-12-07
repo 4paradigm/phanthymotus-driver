@@ -6164,8 +6164,9 @@ def build_plugins(config, namespace, ros2):
     if enabled("arm_control"):
         plugins["arm_control"] = ArmControlPlugin(nodes)
     if enabled("teleop_control"):
-        from agibot.A3.teleop_card import TeleopPreviewCard
-        plugins["teleop_control"] = TeleopPreviewCard()
+        from agibot.A3.teleop_process import TeleopProcessCard
+        plugins["teleop_control"] = TeleopProcessCard(
+            plugins_cfg["teleop_control"], namespace, ros2.executor_core)
     if enabled("hand_control"):
         plugins["hand_control"] = HandControlPlugin(nodes)
     if enabled("head_control"):

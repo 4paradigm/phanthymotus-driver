@@ -344,6 +344,18 @@ def run_concurrently(fn_a, fn_b):
 # ---------------------------------------------------------------------------
 
 class ToolInventoryTests(unittest.TestCase):
+    def test_teleop_card_uses_standard_process_proxy_contract(self):
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"] = {"teleop_control": {"enabled": True}}
+        plugins, _ = build_bundle_plugins(config)
+        card = plugins["teleop_control"]
+        self.assertEqual(card.PREFIX, "teleop_control")
+        self.assertEqual(card.namespace, "test_ns")
+        self.assertEqual(card.plugin_config, {"enabled": True})
+        self.assertIsNotNone(card.executor)
+        self.assertEqual(card.start()["state"], "idle")
+        self.assertIsNone(card.process)
+
     def test_robot_discovery_servers_in_deployed_service(self):
         service = yaml.safe_load((DEVICE_DIR / "deploy/service.yml").read_text())
         settings = service["agibot-a3"]["environment"]
