@@ -293,7 +293,15 @@ class NativeBackend:
                     self.requested_streams.setdefault(camera, set())
                     self.rpc.call('navigation', CAMERA, 'Open', {'camera_id': camera})
                 inherited = set(current.get('active_streams') or [])
-                new_streams = set(requested)-inherited
+                # SC1346 firmware produces the right eye only while both eyes
+                # are enabled. Start the physical pair, publish only requested
+                # eyes, and retain inherited vendor streams on final release.
+                physical = set(requested)
+                if camera in ('camera-chassis-front-stereo','camera-chassis-rear-stereo'):
+                    physical.update(p['stream_id'] for p in profiles
+                                    if p['type'] == 'STREAM_TYPE_COLOR' and
+                                    p.get('viewpoint') in ('VIEWPOINT_LEFT','VIEWPOINT_RIGHT'))
+                new_streams = physical-inherited
                 # Retain ownership before RPC: a timeout may have started streams.
                 # Explicit stop/close can then reconcile them without touching
                 # streams inherited from the factory application.

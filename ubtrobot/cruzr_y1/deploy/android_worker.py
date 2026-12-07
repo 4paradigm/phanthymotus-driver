@@ -32,12 +32,12 @@ PUBLIC_ERRORS = frozenset({
     'speaker_session_mismatch', 'speaker_process_exited', 'speaker_sequence_mismatch',
     'invalid_pcm16k_chunk', 'speaker_buffer_full', 'unsupported_speaker_action',
     'speaker_input_lease_expired', 'tablet_tinyplay_exited', 'speaker_stop_unconfirmed',
-    'speaker_route_restore_failed', 'microphone_route_unknown', 'microphone_stop_unconfirmed',
-    'invalid_mic_session', 'microphone_busy', 'unsupported_microphone_route',
-    'mic_session_mismatch', 'unknown_mic_action', 'mic_frame_stale', 'invalid_stereo_pcm',
+    'speaker_route_restore_failed', 'microphone_stop_unconfirmed',
+    'invalid_mic_session', 'microphone_busy',
+    'mic_session_mismatch', 'unknown_mic_action',
     'microphone_consumer_lease_expired', 'microphone_capture_ended',
     'microphone_cleanup_unconfirmed',
-    'android_adb_unavailable',
+    'android_adb_unavailable', 'external_microphone_missing_or_ambiguous',
 })
 
 
@@ -180,7 +180,7 @@ class PcmPlayback:
                 # ADB stdin is a socket and cannot be fopen'd through /proc/fd.
                 # Relay it into a FIFO; keep a PID only for our own tinyplay.
                 script = ('rm -f '+self.PATH+'; mkfifo '+self.PATH+
-                          '; tinyplay '+self.PATH+' -D 0 -d 0 -p 640 -n 4 & p=$!; echo $p > '+self.PID+
+                          '; tinyplay '+self.PATH+' -D 0 -d 0 -p 320 -n 3 & p=$!; echo $p > '+self.PID+
                           '; cat > '+self.PATH+'; wait $p; r=$?; rm -f '+self.PATH+'; exit $r')
                 try:
                     self._acquire_route()
@@ -202,7 +202,8 @@ class PcmPlayback:
                         'audio_bytes_written':self.audio_bytes_written,'underrun_periods':self.underrun_periods,
                         'queued_chunks':self.buffer.qsize(),
                         'alive': bool(self.process and self.process.poll() is None),
-                        'playback_route':self._route() if self.session else None}
+                        'playback_route':self.output_route if self.session else None,
+                        'route_basis':'configured_and_verified_at_start'}
             if action == 'stop' and self.session is None and isinstance(args.get('session'), str) and re.fullmatch('[a-f0-9]{32}', args['session']):
                 return {'state': 'idle'}
             if args.get('session') != self.session or self.session is None:
@@ -262,13 +263,13 @@ class PcmPlayback:
                 # AudioChunk size need not be a multiple of 20ms. Concatenate
                 # across boundaries before padding, otherwise 2048-byte input
                 # inserts 16ms silence every 64ms and breaks speech rhythm.
-                while len(pending) < (3200 if buffering else 640):
+                while len(pending) < (2048 if buffering else 640):
                     try: pending.extend(self.buffer.get_nowait())
                     except queue.Empty: break
                 if pending and buffer_started is None:buffer_started=time.monotonic()
-                # Absorb one network chunk of jitter before starting/resuming,
-                # with a bounded 100ms wait for a short final phrase.
-                if buffering and (len(pending)>=3200 or (buffer_started is not None and time.monotonic()-buffer_started>=.1)):
+                # Absorb 64ms of network jitter before starting/resuming,
+                # with a bounded 64ms wait for a short final phrase.
+                if buffering and (len(pending)>=2048 or (buffer_started is not None and time.monotonic()-buffer_started>=.064)):
                     buffering=False
                 if buffering:
                     raw=b''
@@ -310,8 +311,8 @@ PCM = PcmPlayback()
 
 
 class PcmCapture:
-    """On-demand tinycap stream; no recording file, bounded queue and lease."""
-    PATH = '/data/local/tmp/phanthy-motus-mic.fifo'
+    """On-demand external USB capture; bounded PCM queue and consumer lease."""
+    PATH = '/data/local/tmp/phanthy-usb-capture'
     PID = '/data/local/tmp/phanthy-motus-mic.pid'
 
     def __init__(self):
@@ -319,26 +320,31 @@ class PcmCapture:
         self.session = None
         self.process = self.thread = None
         self.event = threading.Event()
-        self.buffer = queue.Queue(maxsize=10)
+        self.buffer = queue.Queue(maxsize=5)
         self.last = 0
-        self.restore_route = False
         self.error = None
         self.sequence = self.dropped = 0
 
-    def _route(self):
-        raw = adb('shell', 'tinymix "Capture MIC Path"')
-        match = re.search(r'>(MIC OFF|Main Mic|Hands Free Mic|BT Sco Mic)(?: |$)', raw)
-        if not match: raise RuntimeError('microphone_route_unknown')
-        return match[1]
+    def _device(self):
+        cards = adb('shell', 'cat /proc/asound/cards')
+        candidates = re.findall(r'^\s*(\d+)\s+\[[^\]]+\]\s*:\s*USB-Audio', cards, re.M)
+        matches = []
+        for card in candidates:
+            if int(card) > 31: continue
+            profile = adb('shell', 'cat /proc/asound/card'+card+'/stream0')
+            capture = profile.split('Capture:',1)[-1] if 'Capture:' in profile else ''
+            if all(re.search(pattern,capture,re.M) for pattern in
+                   (r'Format: S24_3LE\s*$',r'Channels: 2\s*$',r'Rates: 48000\s*$')):
+                matches.append(card)
+        if len(matches) != 1:
+            raise RuntimeError('external_microphone_missing_or_ambiguous')
+        return matches[0]
 
     def _cleanup(self):
         script = ('p=$(cat '+self.PID+' 2>/dev/null); '
                   'case "$p" in ""|*[!0-9]*) exit 0;; esac; '
                   'if grep -q '+self.PATH+' /proc/$p/cmdline 2>/dev/null; then kill "$p"; fi')
         adb('shell', '-T', 'sh', '-s', input_data=script.encode('utf-8'))
-        # Restore only a route we changed and only while it still has our value.
-        if self.restore_route and self._route() == 'Main Mic':
-            adb('shell', 'tinymix "Capture MIC Path" "MIC OFF"')
 
     def _stop(self):
         self.event.set()
@@ -353,7 +359,7 @@ class PcmCapture:
             if self.thread.is_alive(): raise RuntimeError('microphone_stop_unconfirmed')
         if self.process and self.process.stdout: self.process.stdout.close()
         self.session = self.thread = self.process = None
-        self.buffer = queue.Queue(maxsize=10)
+        self.buffer = queue.Queue(maxsize=5)
         return {'state': 'idle'}
 
     def call(self, action, args):
@@ -364,20 +370,18 @@ class PcmCapture:
                     raise ValueError('invalid_mic_session')
                 if self.session: raise RuntimeError('microphone_busy')
                 ensure_adb_connection()
-                route = self._route()
-                if route not in ('MIC OFF', 'Main Mic', 'Hands Free Mic'):
-                    raise RuntimeError('unsupported_microphone_route')
-                self.restore_route = route == 'MIC OFF'
+                card = self._device()
                 self.session, self.last = session, time.monotonic()
                 self.error, self.sequence, self.dropped = None, 0, 0
                 self.event = threading.Event()
                 try:
-                    if self.restore_route:
-                        adb('shell', 'tinymix "Capture MIC Path" "Main Mic"')
-                    script = ('rm -f '+self.PATH+'; mkfifo '+self.PATH+
-                              '; tinycap '+self.PATH+' -D 0 -d 0 -c 2 -r 16000 -b 16 >/dev/null 2>&1 & p=$!; '
-                              'echo $p > '+self.PID+'; cat '+self.PATH+
-                              '; wait $p; r=$?; rm -f '+self.PATH+'; exit $r')
+                    # The stock tinycap requests S24_LE (32-bit container),
+                    # which the DJI packed-24 USB endpoint cannot accept.
+                    helper = str(Path(__file__).with_name('usb_capture'))
+                    adb('push', helper, '/data/local/tmp/phanthy-usb-capture', timeout=10)
+                    adb('shell', 'chmod 700 /data/local/tmp/phanthy-usb-capture')
+                    script = ('/data/local/tmp/phanthy-usb-capture '+card+
+                              ' & p=$!; echo $p > '+self.PID+'; wait $p')
                     self.process = subprocess.Popen([ADB, '-s', SERIAL, 'exec-out', script],
                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
                     self.thread = threading.Thread(target=self._run, daemon=True)
@@ -402,21 +406,10 @@ class PcmCapture:
                     if self.error: raise RuntimeError(self.error)
                     return {'state': 'loading'}
                 age = time.monotonic_ns()-frame['received_monotonic_ns'] if 'received_monotonic_ns' in frame else time.time_ns()-frame['stamp_ns']
-                if age <= 1_000_000_000:break
+                if age <= 250_000_000:break
                 self.dropped += 1
             return {**frame, 'state': 'running', 'dropped': self.dropped,
                     'timestamp_basis': 'jetson_read_completion; hardware_clock_unverified'}
-
-    @staticmethod
-    def mono(stereo):
-        from array import array
-        import sys
-        if len(stereo) % 4: raise ValueError('invalid_stereo_pcm')
-        values = array('h'); values.frombytes(stereo)
-        if sys.byteorder != 'little': values.byteswap()
-        mono = array('h', ((values[i]+values[i+1])//2 for i in range(0,len(values),2)))
-        if sys.byteorder != 'little': mono.byteswap()
-        return mono.tobytes()
 
     def _run(self):
         pending = bytearray()
@@ -428,10 +421,9 @@ class PcmCapture:
                 raw = os.read(self.process.stdout.fileno(), 65536)
                 if not raw: raise RuntimeError('microphone_capture_ended')
                 pending.extend(raw)
-                # Verified tinycap FIFO output is raw PCM, with a 44-byte WAV
-                # trailer on exit. Hold that tail so it can never become audio.
-                while len(pending) >= 6400+44:
-                    mono = self.mono(pending[:6400]); del pending[:6400]
+                # Helper emits raw 512-sample PCM blocks, no WAV header/tail.
+                while len(pending) >= 1024:
+                    mono = bytes(pending[:1024]); del pending[:1024]
                     frame = {'pcm_b64': base64.b64encode(mono).decode(), 'stamp_ns': time.time_ns(),
                              'received_monotonic_ns':time.monotonic_ns(),
                              'sequence': self.sequence}
@@ -455,12 +447,12 @@ class PcmCapture:
             if self.process and self.process.poll() is None: self.process.terminate()
 
 
-MIC = PcmCapture()
+EXT_MIC = PcmCapture()
 
 
 def dispatch(method, args):
-    if method.startswith('mic.'):
-        return MIC.call(method.removeprefix('mic.'), args)
+    if method.startswith('ext_mic.'):
+        return EXT_MIC.call(method.removeprefix('ext_mic.'), args)
     if method.startswith('speaker.'):
         return PCM.call(method.removeprefix('speaker.'), args)
     raise ValueError('unsupported_android_method')
@@ -485,7 +477,7 @@ def validate_request(request):
         raise ValueError('invalid_audio_request_id')
     if not isinstance(method, str) or not isinstance(args, dict):
         raise ValueError('invalid_audio_method_or_params')
-    shapes = {**{k:{'session'} for k in ('speaker.start','speaker.stop','mic.start','mic.stop','mic.pull')},
+    shapes = {**{k:{'session'} for k in ('speaker.start','speaker.stop','ext_mic.start','ext_mic.stop','ext_mic.pull')},
               'speaker.push':{'session','sequence','pcm_b64'}, 'speaker.status':set()}
     if method not in shapes or set(args) != shapes[method]:
         raise ValueError('invalid_audio_method_or_arguments')

@@ -28,4 +28,4 @@ cards:
   - { name: chest_panel, type: actuator }
   - { name: model, type: resource }
   - { name: speaker, type: actuator }
-  - { name: mic, type: sensor }
+  - { name: ext_mic, type: sensor }

@@ -16,7 +16,7 @@ worker:
 plugins:
   chest_panel:
     enabled: true
-  mic:
+  ext_mic:
     enabled: true
   speaker:
     enabled: true

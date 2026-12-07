@@ -127,13 +127,19 @@ class PublicInterfaces(unittest.TestCase):
         self.assertEqual(1,out['transport']['raw_queue_length'])
         self.assertLess(out['transport']['receive_age_s'],.1)
 
+    def test_arm_public_interface_is_entirely_english(self):
+        import json,re
+        from cards import FactoryMotionPlugin
+        definition=FactoryMotionPlugin({},None,None).get_tool()
+        self.assertIsNone(re.search(r'[\u4e00-\u9fff]',json.dumps(definition,ensure_ascii=False)))
+
     def test_arm_presets_include_preparation_without_separate_card_or_list(self):
         worker=Mock();arm=FactoryMotionPlugin({},worker,MotionGate())
         definition=arm.get_tool()
         self.assertNotIn('list',definition['inputSchema']['properties']['action']['enum'])
         self.assertEqual('error',arm.dispatch('list',{})['state'])
         labels={item['const']:item['title'] for item in definition['inputSchema']['properties']['posture_preset']['oneOf']}
-        self.assertEqual('双臂平举',labels['avatar_home'])
+        self.assertEqual('Arms horizontal',labels['avatar_home'])
         self.assertIn('clamp_avatar_ready_short_side',labels)
         self.assertIn('clamp_avatar_ready_long_side',labels)
         self.assertEqual('avatar/clamp_avatar_ready_short_side',arm._instruction({'preset_id':'clamp_avatar_ready_short_side'})['actionId'])

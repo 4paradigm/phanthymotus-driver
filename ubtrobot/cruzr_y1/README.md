@@ -128,9 +128,9 @@ estop分别读取系统EStopControl、底盘Chassis及已发现关节的ObserveS
 
 当前前端跳过prismatic骨段，model返回显示专用fixed快照补齐躯干：按最近实测升降位置折算origin，不把米变角度、不改原始URDF。没有实测时标记reference-only；源/显示模型hash、快照位置和时间分开。升降变化后需重载关节图，不能宣称实时平移。
 
-## mic / speaker 主机桥
+## ext_mic / speaker 主机桥
 
-机器人按[官方说明](https://ihdev.ubtrobot.com/zh-cn/get-started/cruzr-y1-quickstart/connect-to-your-robot/)开启ADB并授权Jetson；主机需要adb：
+机器人按[官方说明](https://ihdev.ubtrobot.com/zh-cn/get-started/cruzr-y1-quickstart/connect-to-your-robot/)开启ADB并授权Jetson；主机需要 adb；外置 USB 采集工具在 ARM64 Jetson 上使用已有的 C 编译器静态编译（不增加容器依赖）：
 
 ```sh
 adb connect 192.168.1.111:5555
@@ -140,11 +140,12 @@ systemctl --user status cruzr-y1-android.service
 
 音频桥仅绑定127.0.0.1:18750，安装器生成32字节随机token，主机用户私有文件0600、systemd LoadCredential；driver复制件在数据卷cruzr_y1/audio.token（0600）。升级保留token，不进镜像或日志。HTTP要求Bearer、JSON-RPC2.0请求/响应ID和固定method/params白名单；不隔离同一用户或root。RPC及后台线程status错误仅返回固定错误码，不包含ADB命令、stdout/stderr或任意异常文本。本机诊断日志转义并限制200字符，HTTP处理路径脱敏令牌，subprocess只记退出码/超时等结构信息。
 
-- speaker接标准AudioChunk单声道S16LE/16kHz（audio/pcm-16k）。参考Kuavo/Panther：回调仅入有界队列、独立线程、非阻塞写及短写处理、session/sequence、2秒租约。发送端预留约100ms，Android writer连续20ms供数，跨AudioChunk拼接样本，启动/恢复预缓冲最多100ms，空闲补数字静音，tinyplay四个40ms period，避免100ms网络节奏让短ALSA缓冲欠载。不缩放/削波原始PCM，单声道复制为rk809双声道；Core结束标记不播放。
-- start按配置选择已验证输出路由并记住原值，stop/租约到期仅在仍由本卡保持时恢复；不覆盖其他端后续修改。info核对host进程和路由，不凭发送帧数宣称声学正常。
-- mic start后采集100ms/3200字节PCM，stop恢复本卡修改的通路。队列仅保留最近1秒，旧帧丢弃计数。时间是Jetson读取完成时间，FIFO尾部WAV头不作为音频，不落盘录音。实际双声道取平均。
-- 麦克风帧有效期使用Jetson单调时钟；积压过期帧丢弃后继续取新帧，不因单次mic_frame_stale退出整个卡片。无有效帧返回loading，真实采集错误仍上报。
-- **mic实际拾音未通**：操作员确认说话时Main Mic/Hands Free Mic仍只有底噪，48kHz对照也无明显响应；无USB麦克风，导航/运控板无录音声卡。原厂语音尚未验证，需进一步确认接线/可用通路。info提供peak/RMS/DC/AC RMS、near_silence，仅诊断幅度，不伪造人声或放大噪声。
+- speaker接标准AudioChunk单声道S16LE/16kHz（audio/pcm-16k）。参考Kuavo/Panther：回调仅入有界队列、独立线程、非阻塞写及短写处理、session/sequence、2秒租约。发送端预留约40ms，Android writer连续20ms供数，跨AudioChunk拼接样本，启动/恢复预缓冲最多64ms，空闲补数字静音，tinyplay三个20ms period，避免100ms网络节奏让短ALSA缓冲欠载。不缩放/削波原始PCM，单声道复制为rk809双声道；Core结束标记不播放。
+- start按配置选择已验证输出路由并记住原值，stop/租约到期仅在仍由本卡保持时恢复；不覆盖其他端后续修改。info核对host进程，路由在start时验证；状态查询不再执行ADB、阻塞PCM push，不凭发送帧数宣称声学正常。
+- `ext_mic` 替代未接通的内置 `mic`，输出 `/ext_mic/audio`（有 namespace 时添加前缀）。参考 Kuavo，每帧 1024 字节/32ms，QoS BEST_EFFORT depth=5，按需 start/stop，启动驱动不自动录音。不改模拟麦克风路由。
+- 自动寻找唯一匹配的 USB 录音声卡，不写死 card2；当前 DJI Wireless Mic Rx 仅支持 S24_3LE、双声道、48kHz。系统 tinycap 不支持该 packed 格式，`deploy/usb_capture.c` 直接使用 Linux ALSA ioctl，95-tap Blackman-windowed sinc 抗混叠低通后降采样至16kHz、双声道平均转16-bit。滤波历史跨块保留，无额外增益。仅提交源码，静态工具由主机安装器编译后经 ADB 传入交互板，不进入驱动镜像。
+- 采集只保留5块（160ms），超过250ms的桥接帧丢弃；两秒无人拉取自动结束。时间为Jetson读取完成时间，未校准USB硬件时钟。没有匹配设备或存在多个匹配设备时明确报错，不回退到未接通的模拟麦克风。
+- 实机 DJI 说话对照已获得明显信号（约11秒，peak18273/RMS1732）；PCM幅度只用于诊断，声学清晰度仍需实际监听确认。
 - 本机扬声器实测接在耳机输出：SPK无声，HP_NO_MIC和SPK_HP可听。桥默认选择HP_NO_MIC，可用主机环境CRUZR_Y1_PLAYBACK_ROUTE选择SPK/HP/HP_NO_MIC/SPK_HP；停止时仅在路由仍为本卡设置值时恢复原值，不改变系统音量。标准speaker卡PCM→DDS→主机桥→交互板5秒提示音已由操作员确认正常；TTS语音的最终听感需按实际源验证。
 
 ## ACP、依赖与验证边界
@@ -181,3 +182,9 @@ spatial_map方向：现场点位P0=359.9636608889905、P1=266.1588220497117、P2
 地图显示层：真机test1的OccupancyGrid包含25332个低占用已知格和1677个>=50占用格，原先仅画障碍点导致底图稀疏。现低占用格以z=-0.03显示底层，占用格以z=0.20显示障碍层，各最多30000点；未知格255不画。高度仅为现有高度着色renderer的显示分层，不是实际障碍高度，不修改原始占用概率/地图。info增加grid_floor_points/grid_occupied_points。
 
 现场补充：导航板MapRepository的base_map为/download/image/<uuid>.png，已确认192.168.1.4:8080可只读下载，尺寸/原点与/map匹配。reader重启后/map可能不重放，现无可用实时栅格时按精确UUID读取该保存PNG，禁代理/重定向/任意URL，限制8MB/400万像素，匹配地图尺寸；PNG上下翻转到ROS格序，灰128未知、255自由、概率按(255-gray)/255还原。不改地图、不切图。这样无需重新建图即可恢复已存地图显示，也支持非活动保存地图；不新增依赖。
+
+双目前/后 SC1346 的右目依赖左右目一起启动；只选右目时底层启用双目，仍只发布所选右目。释放最后一个使用者时只停止驱动拥有的流，不停止原厂已开启的流。
+
+本轮实机回归：仅启右目的前/后双目均连续输出1280×720帧；外置USB麦克风经标准ext_mic卡连续输出240个1024字节AudioChunk，无丢帧；同时通过speaker卡播放6秒提示音并轮询状态，192000字节完整送达，两端采样队列为0，单次push RPC最大约4ms，操作员确认连续清晰。用户随后重新连接remote_mic→speaker，确认延迟明显降低；未给出精确端到端毫秒测量。
+
+升降可视化：关节位置通过skeleton消息以米为单位输出，URDF使用prismatic_joint滑动关节。当前前端skeleton渲染器只注册revolute动态关节；driver模型快照能在重载后显示高度，实时上下动画需要前端增加prismatic关节沿axis的平移应用。本组件未修改前端。

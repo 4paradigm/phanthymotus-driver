@@ -603,21 +603,21 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
     CATEGORIES = json.loads((Path(__file__).parent/'resource/motion_presets.json').read_text())
     PRESETS = {p['id']:p for c in CATEGORIES for p in c['presets']}
     BLOCKED_REASONS = {
-        'maintenance_not_validated':'标定/伺服/控制器维护流程尚未验证，未开放执行。',
-        'vendor_parameters_not_integrated':'原厂动作需要额外目标参数，当前尚未接入对应参数接口。',
-        'electric_end_effector_not_verified':'该流程包含电动末端控制，当前机械夹具未验证兼容。',
-        'planning_example_parameters_not_verified':'规划示例所需的工位/输入参数尚未确认。',
-        'simulation_preset_not_verified':'尚未确认该仿真命名预设能否用于真实硬件。',
+        'maintenance_not_validated':'Calibration, servo and controller maintenance workflows have not been validated; execution is disabled.',
+        'vendor_parameters_not_integrated':'This factory workflow requires target parameters that are not integrated into this interface.',
+        'electric_end_effector_not_verified':'This workflow controls electric end effectors; compatibility with the installed clamp is unverified.',
+        'planning_example_parameters_not_verified':'The workstation and input parameters required by this planning example are unverified.',
+        'simulation_preset_not_verified':'This simulation preset has not been validated on physical hardware.',
     }
     BLOCKED_LABELS = {
-        'maintenance_not_validated':'维护功能暂未开放',
-        'vendor_parameters_not_integrated':'待接入参数',
-        'electric_end_effector_not_verified':'待确认末端兼容性',
-        'planning_example_parameters_not_verified':'示例用途待确认',
-        'simulation_preset_not_verified':'仿真用途待确认',
+        'maintenance_not_validated':'Maintenance disabled',
+        'vendor_parameters_not_integrated':'Parameters not integrated',
+        'electric_end_effector_not_verified':'End-effector compatibility unverified',
+        'planning_example_parameters_not_verified':'Example inputs unverified',
+        'simulation_preset_not_verified':'Simulation use unverified',
     }
     NAME = 'arm_gesture'
-    DESCRIPTION = 'Y1原厂动作：先用action选择类别，再从该类动作下拉选择预设。受限项目标注具体原因并拒绝执行；不是任意关节角度控制。'
+    DESCRIPTION = 'Y1 factory motion presets. Select a category, then a preset from its dropdown. Restricted presets show their reason and cannot execute.'
 
     def __init__(self, config, worker, gate):
         super().__init__(config, worker, self.NAME, 'Motion', gate=gate, require_confirmation=False)
@@ -627,21 +627,21 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
         for category in self.CATEGORIES:
             key=category['id']
             parameter=key+'_preset'
-            actions[key]=([parameter],'执行所选'+category['label']+'预设，等待真实终态。')
+            actions[key]=([parameter],'Execute the selected '+category['label']+' preset and wait for its terminal state.')
             properties[parameter]={'type':'string','enum':[p['id'] for p in category['presets']],
-                'oneOf':[{'const':p['id'],'title':p['label']+('（'+self.BLOCKED_LABELS[p['blocked_reason']]+'）' if p.get('blocked_reason') else '')}
+                'oneOf':[{'const':p['id'],'title':p['label']+(' ('+self.BLOCKED_LABELS[p['blocked_reason']]+')' if p.get('blocked_reason') else '')}
                          for p in category['presets']],
-                'description':'仅选择本类别下拉项；未接通项不会下发。',
+                'description':'Select a preset from this category only. Unavailable presets are never sent to hardware.',
                 'x-preset-availability':{p['id']:{'executable':not bool(p.get('blocked_reason')),
                     'reason':self.BLOCKED_REASONS.get(p.get('blocked_reason'))} for p in category['presets']}}
-        actions.update({'start':([], '就绪，不执行动作。'), 'stop':([], '取消本卡工作流。'),
-                        'cancel':([], '取消本卡工作流。'), 'action_status':([], '查询本卡动作。'),
-                        'info':([], '读取本卡状态。')})
+        actions.update({'start':([], 'Ready without executing motion.'), 'stop':([], 'Cancel this card workflow.'),
+                        'cancel':([], 'Cancel this card workflow.'), 'action_status':([], 'Query this card action.'),
+                        'info':([], 'Read card status.')})
         schema=action_schema(actions,properties)
-        schema['properties']['action'].update(description='选择动作类别，随后显示该类别专属的动作下拉。',
+        schema['properties']['action'].update(description='Select a motion category to display its preset dropdown.',
             default='posture',oneOf=[{'const':c['id'],'title':c['label']} for c in self.CATEGORIES]+
-                [{'const':k,'title':v} for k,v in [('start','就绪'),('stop','停止'),('cancel','取消'),
-                                                 ('action_status','动作状态'),('info','信息')]])
+                [{'const':k,'title':v} for k,v in [('start','Ready'),('stop','Stop'),('cancel','Cancel'),
+                                                 ('action_status','Action status'),('info','Info')]])
         for category in self.CATEGORIES:
             key=category['id']
             schema['x-action-params'][key]['required']=[key+'_preset']

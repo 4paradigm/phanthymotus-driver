@@ -28,6 +28,14 @@ class InteractionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'android_adb_unavailable'):worker.ensure_adb_connection()
             self.assertEqual(3,run.call_count)
 
+    def test_status_never_blocks_pcm_push_on_an_adb_route_query(self):
+        playback=worker.PcmPlayback();playback.session='a'*32
+        playback.process=Mock();playback.process.poll.return_value=None
+        with patch.object(playback,'_route',side_effect=AssertionError('status must not run ADB')):
+            result=playback.call('status',{})
+        self.assertTrue(result['alive'])
+        self.assertEqual('configured_and_verified_at_start',result['route_basis'])
+
     def test_status_lock_cannot_drop_incoming_pcm(self):
         import threading
         from types import SimpleNamespace

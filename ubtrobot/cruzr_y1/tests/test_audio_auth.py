@@ -29,7 +29,7 @@ class AudioAuthTests(unittest.TestCase):
             with urlopen(req,timeout=2) as r:return r.status,json.load(r)
         except HTTPError as exc:return exc.code,json.load(exc)
 
-    def request(self):return {'jsonrpc':'2.0','id':'a'*32,'method':'mic.start','params':{'session':'c'*32}}
+    def request(self):return {'jsonrpc':'2.0','id':'a'*32,'method':'ext_mic.start','params':{'session':'c'*32}}
 
     def test_unauthenticated_and_wrong_credentials_never_dispatch_or_log_token(self):
         with patch.object(worker,'dispatch') as dispatch,patch('builtins.print') as log:
@@ -43,7 +43,7 @@ class AudioAuthTests(unittest.TestCase):
         with patch.object(worker,'dispatch',return_value={'state':'running'}) as dispatch:
             req=self.request();status,out=self.post(req,'b'*64)
             self.assertEqual(200,status);self.assertEqual(req['id'],out['id'])
-            dispatch.assert_called_once_with('mic.start',{'session':'c'*32})
+            dispatch.assert_called_once_with('ext_mic.start',{'session':'c'*32})
             dispatch.reset_mock()
             for invalid in ([],{**req,'id':None},{**req,'params':[]},{**req,'method':'shell'},
                             {**req,'params':{'session':'c'*32,'command':'anything'}},{**req,'jsonrpc':'1.0'}):
@@ -59,12 +59,12 @@ class AudioAuthTests(unittest.TestCase):
                 def __exit__(self,*args):pass
                 def read(self,*args):return json.dumps({'jsonrpc':'2.0','id':'wrong','result':{}}).encode()
             with patch.dict('os.environ',{'CRUZR_Y1_AUDIO_TOKEN_FILE':str(token)}),patch('interaction.urlopen',return_value=Response()) as open:
-                with self.assertRaisesRegex(RuntimeError,'response_id_mismatch'):android_call('mic.pull',session='c'*32)
+                with self.assertRaisesRegex(RuntimeError,'response_id_mismatch'):android_call('ext_mic.pull',session='c'*32)
                 req=open.call_args.args[0]
                 self.assertEqual('Bearer '+'b'*64,req.get_header('Authorization'))
                 self.assertEqual(32,len(json.loads(req.data)['id']))
                 token.chmod(0o644)
-                with self.assertRaisesRegex(RuntimeError,'0600'):android_call('mic.pull',session='c'*32)
+                with self.assertRaisesRegex(RuntimeError,'0600'):android_call('ext_mic.pull',session='c'*32)
             with self.assertRaises(RuntimeError):worker.read_token(token)
 
     def test_rpc_exceptions_return_stable_codes_without_command_or_device_text(self):

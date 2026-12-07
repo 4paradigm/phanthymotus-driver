@@ -8,7 +8,7 @@ import time
 from types import SimpleNamespace as Obj
 import unittest
 from unittest.mock import Mock, patch
-from interaction import MicPlugin
+from interaction import ExtMicPlugin
 from canvas_lifecycle import CanvasCard
 
 spec = importlib.util.spec_from_file_location('mic_host_offline', Path(__file__).resolve().parents[1]/'deploy/android_worker.py')
@@ -30,27 +30,27 @@ class MicTests(unittest.TestCase):
         capture.buffer.put(stale)
         self.assertEqual('loading',capture.call('pull',{'session':capture.session})['state'])
 
-    def test_stereo_downmix_is_signed_little_endian_without_clipping(self):
-        stereo = struct.pack('<8h', 32767, 32767, -32768, -32768, -10, 10, 11, 12)
-        self.assertEqual((32767, -32768, 0, 11), struct.unpack('<4h', host.PcmCapture.mono(stereo)))
-        with self.assertRaises(ValueError): host.PcmCapture.mono(b'00')
-
-    def test_fifo_wave_trailer_is_never_emitted_as_pcm(self):
-        capture = host.PcmCapture()
-        capture.last = time.monotonic()
-        capture.process = Mock()
-        capture.process.poll.return_value = 0
+    def test_usb_raw_blocks_have_no_wav_tail(self):
+        capture = host.PcmCapture(); capture.last = time.monotonic()
+        capture.process = Mock(); capture.process.poll.return_value = 0
         capture._cleanup = Mock()
-        stereo = struct.pack('<3200h', *([100, 200]*1600))
-        trailer = b'RIFF'+bytes(40)
-        with patch.object(host.select, 'select', return_value=([capture.process.stdout], [], [])), patch.object(host.os, 'read', side_effect=[stereo+trailer, b'']):
+        raw = struct.pack('<512h', *([150]*512))
+        with patch.object(host.select, 'select', return_value=([capture.process.stdout], [], [])), patch.object(host.os, 'read', side_effect=[raw[:123],raw[123:],b'']):
             capture._run()
-        frame = capture.buffer.get_nowait()
-        pcm = base64.b64decode(frame['pcm_b64'])
-        self.assertEqual(struct.pack('<1600h', *([150]*1600)), pcm)
+        self.assertEqual(raw,base64.b64decode(capture.buffer.get_nowait()['pcm_b64']))
         self.assertTrue(capture.buffer.empty())
-        self.assertIn('capture_ended', capture.error)
         capture._cleanup.assert_called_once()
+
+    def test_discovery_requires_unique_compatible_usb_capture(self):
+        capture = host.PcmCapture()
+        cards = ' 0 [codec]: rockchip-codec\n 2 [Rx]: USB-Audio - Wireless Mic Rx'
+        profile = 'Capture:\n Format: S24_3LE\n Channels: 2\n Rates: 48000\n'
+        with patch.object(host,'adb',side_effect=[cards,profile]) as adb:
+            self.assertEqual('2',capture._device())
+            self.assertEqual(('shell','cat /proc/asound/card2/stream0'),adb.call_args.args)
+        for source in ('', 'Playback:\n'+profile.split('Capture:')[1],profile.replace('S24_3LE','S16_LE')):
+            with patch.object(host,'adb',side_effect=[cards,source]):
+                with self.assertRaisesRegex(RuntimeError,'missing_or_ambiguous'):capture._device()
 
     def test_mic_consumer_lease_stops_and_restores_capture(self):
         capture = host.PcmCapture()
@@ -63,34 +63,22 @@ class MicTests(unittest.TestCase):
         capture._cleanup.assert_called_once()
         with self.assertRaises(ValueError): capture.call('pull', {'session': 'other'})
 
-    def test_route_restore_only_for_our_change_and_unchanged_route(self):
-        capture = host.PcmCapture()
-        with patch.object(host, 'adb') as adb, patch.object(capture, '_route', return_value='Main Mic'):
-            capture._cleanup()
-            self.assertEqual(1, adb.call_count)  # PID cleanup only
-            capture.restore_route = True
-            capture._cleanup()
-            adb.assert_called_with('shell', 'tinymix "Capture MIC Path" "MIC OFF"')
-        with patch.object(host, 'adb') as adb, patch.object(capture, '_route', return_value='Hands Free Mic'):
-            capture._cleanup()
-            self.assertEqual(1, adb.call_count)
-
     def test_canvas_boot_never_starts_mic(self):
-        card = MicPlugin('test', None)
+        card = ExtMicPlugin('test', None)
         with patch('interaction.android_call') as rpc:
             CanvasCard(card).start()
             self.assertEqual('idle', card.dispatch('info', {})['state'])
             rpc.assert_not_called()
-        self.assertEqual([{'topic':'/test/mic/audio','format':'audio/pcm-16k',
+        self.assertEqual([{'topic':'/test/ext_mic/audio','format':'audio/pcm-16k',
                            'message_type':'audio_msgs/msg/AudioChunk'}], card.get_tool()['topic_out'])
 
     def test_card_publishes_exact_pcm_and_rejects_replayed_frame(self):
-        card = MicPlugin('test', None)
+        card = ExtMicPlugin('test', None)
         card.publisher = Mock()
-        raw = struct.pack('<1600h', *([200]*1600))
+        raw = struct.pack('<512h', *([200]*512))
         frame = {'state':'running','pcm_b64':base64.b64encode(raw).decode(),
                  'stamp_ns':123_000_000_004,'sequence':2,'dropped':1}
-        def rpc(method, **args): return frame if method == 'mic.pull' else {}
+        def rpc(method, **args): return frame if method == 'ext_mic.pull' else {}
         def message(): return Obj(header=Obj(stamp=Obj()))
         with patch('interaction.android_call', side_effect=rpc):
             card._run('session', threading.Event(), message)

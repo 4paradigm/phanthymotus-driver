@@ -98,6 +98,28 @@ class NativeFactoryTests(unittest.TestCase):
         backend.call('camera.stop_streams', {'camera_id': 'front', 'streams': ['left']})
         self.assertFalse(any(c.args[2] in ('Open', 'Close', 'StopStreams', 'StartStreams') for c in rpc.call.call_args_list))
 
+    def test_right_eye_admission_starts_pair_but_preserves_vendor_left(self):
+        for inherited in ([], ['left']):
+            rpc = Mock()
+            def call(board, service, method, args=None):
+                if method == 'ListSupportedStreamProfiles':
+                    return {'ok':{'value':[{'stream_id':eye,'type':'STREAM_TYPE_COLOR',
+                        'viewpoint':'VIEWPOINT_'+eye.upper()} for eye in ('left','right')]}}
+                if method == 'ObserveStatus':
+                    return {'current':{'state':'CAMERA_STATE_STREAMING','active_streams':inherited}}
+                if method == 'ListCalibrations':return {'ok':{'value':[]}}
+                return {}
+            rpc.call.side_effect = call
+            backend = NativeBackend(Mock(), rpc, Mock())
+            result = backend.call('camera.start',{'camera_id':'camera-chassis-front-stereo',
+                                                   'stream_type':'color','viewpoint':'right'})
+            self.assertEqual(['right'],result['streams'])
+            started = next(c.args[3]['stream_ids'] for c in rpc.call.call_args_list if c.args[2]=='StartStreams')
+            self.assertEqual(sorted({'left','right'}-set(inherited)),started)
+            backend.call('camera.stop_streams',{'camera_id':'camera-chassis-front-stereo','streams':['right']})
+            stopped = next(c.args[3]['stream_ids'] for c in rpc.call.call_args_list if c.args[2]=='StopStreams')
+            self.assertEqual(started,stopped)
+
     def test_native_workflow_uses_actual_spec_and_retains_unknown_submission(self):
         rpc = Mock()
         def call(board, service, method, args=None):

@@ -46,6 +46,7 @@ class SpeakerPlugin:
         self.buffer = queue.Queue(maxsize=30)
         self.error = None
         self.frames = 0
+        self.rpc_ms = 0.0
 
     def get_tool(self):
         schema = action_schema({'start': (['input_topic'], '订阅连接的单声道 PCM S16LE/16kHz AudioChunk。'),
@@ -86,13 +87,15 @@ class SpeakerPlugin:
                     raw = b''  # renew host lease while waiting for TTS
                     deadline = time.monotonic()
                 if event.is_set(): break
+                started = time.monotonic()
                 android_call('speaker.push', session=session, sequence=sequence,
                              pcm_b64=base64.b64encode(raw).decode())
+                self.rpc_ms = (time.monotonic()-started)*1000
                 sequence += 1
                 self.frames += bool(raw)
                 deadline += len(raw)/32000
                 if deadline < time.monotonic()-.1:deadline=time.monotonic()
-                event.wait(max(0, deadline-time.monotonic()-.1))
+                event.wait(max(0, deadline-time.monotonic()-.04))
         except Exception as exc:
             self.error = type(exc).__name__+': '+str(exc)[:160]
             event.set()
@@ -128,6 +131,7 @@ class SpeakerPlugin:
                         problem = problem or 'speaker_process_not_running'
                     return {'state': 'error' if problem else 'ready' if self.session else 'idle',
                             'input_topic': self.topic, 'error': problem, 'frames_sent': self.frames, 'hardware':hardware,
+                            'queued_chunks': self.buffer.qsize(), 'push_rpc_ms': self.rpc_ms,
                             'format': 'audio/pcm-16k'}
                 if action == 'stop': return self.stop()
                 if action != 'start': raise ValueError('unknown_speaker_action')
@@ -148,7 +152,7 @@ class SpeakerPlugin:
                 android_call('speaker.start', session=session)
                 self.error, self.frames, self.event = None, 0, threading.Event()
                 self.sub = self.node.create_subscription(AudioChunk, topic,
-                    lambda msg, token=session: self._chunk(msg, token), QoSProfile(depth=10,
+                    lambda msg, token=session: self._chunk(msg, token), QoSProfile(depth=3,
                         reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.VOLATILE))
                 self.thread = threading.Thread(target=self._run, args=(session, self.event), daemon=True)
                 self.thread.start()
@@ -161,10 +165,10 @@ class SpeakerPlugin:
             return {'state': 'error', 'error': self.error}
 
 
-class MicPlugin:
+class ExtMicPlugin:
     def __init__(self, namespace, ros2):
         self.namespace, self.ros2 = namespace, ros2
-        self.topic = f'/{namespace}/mic/audio'
+        self.topic = f'/{namespace}/ext_mic/audio'
         self.lock = threading.RLock()
         self.node = self.publisher = self.thread = self.session = None
         self.event = threading.Event()
@@ -174,8 +178,8 @@ class MicPlugin:
         self.received_at = None
 
     def get_tool(self):
-        return tool('mic', 'sensor', '交互板麦克风；单声道 PCM S16LE/16kHz，start 后采集，stop 恢复原通路。',
-                    action_schema({'start': ([], '开启麦克风采集。'), 'stop': ([], '停止采集并恢复本卡修改的通路。'),
+        return tool('ext_mic', 'sensor', 'External USB microphone on the interaction board; mono PCM S16LE/16kHz.',
+                    action_schema({'start': ([], '开启麦克风采集。'), 'stop': ([], 'Stop USB capture; leave system mixer routes unchanged.'),
                                    'info': ([], '读取帧数、峰值、RMS 与采集状态。')}, {}),
                     topic_out=[{'topic': self.topic, 'format': 'audio/pcm-16k',
                                 'message_type': 'audio_msgs/msg/AudioChunk'}])
@@ -186,7 +190,7 @@ class MicPlugin:
     def stop(self):
         with self.lock:
             self.event.set()
-            if self.session: android_call('mic.stop', session=self.session)
+            if self.session: android_call('ext_mic.stop', session=self.session)
             if self.thread:
                 self.thread.join(timeout=13)
                 if self.thread.is_alive(): raise RuntimeError('mic_reader_stop_unconfirmed')
@@ -214,12 +218,12 @@ class MicPlugin:
                 from rclpy.node import Node
                 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
                 if self.node is None:
-                    self.node = Node('cruzr_y1_mic', namespace=self.namespace, context=self.ros2.ctx_core)
+                    self.node = Node('cruzr_y1_ext_mic', namespace=self.namespace, context=self.ros2.ctx_core)
                     self.ros2.executor_core.add_node(self.node)
                     self.publisher = self.node.create_publisher(AudioChunk, self.topic, QoSProfile(depth=5,
                         reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.VOLATILE))
                 self.session = uuid4().hex
-                android_call('mic.start', session=self.session)
+                android_call('ext_mic.start', session=self.session)
                 self.event, self.error, self.received_at = threading.Event(), None, None
                 self.chunks = self.dropped = self.peak = 0; self.rms = self.ac_rms = self.dc = 0.0
                 self.thread = threading.Thread(target=self._run, args=(self.session,self.event,AudioChunk), daemon=True)
@@ -238,18 +242,18 @@ class MicPlugin:
         previous = -1
         try:
             while not event.is_set():
-                frame = android_call('mic.pull', session=session)
+                frame = android_call('ext_mic.pull', session=session)
                 if event.is_set(): break
                 if frame.get('state') == 'loading': continue
                 sequence = frame.get('sequence')
                 raw = base64.b64decode(frame['pcm_b64'], validate=True)
-                if type(sequence) is not int or sequence <= previous or len(raw) != 3200:
+                if type(sequence) is not int or sequence <= previous or len(raw) != 1024:
                     raise ValueError('invalid_or_replayed_mic_frame')
                 previous = sequence
-                values = struct.unpack('<1600h', raw)
+                values = struct.unpack('<512h', raw)
                 message = message_type()
                 message.header.stamp.sec, message.header.stamp.nanosec = divmod(frame['stamp_ns'], 1_000_000_000)
-                message.header.frame_id = 'interaction_mic'
+                message.header.frame_id = 'external_usb_mic'
                 message.format, message.data = 'audio/pcm-16k', raw
                 # stop joins this thread; no publication can occur after stop returns.
                 if event.is_set(): break
@@ -264,6 +268,6 @@ class MicPlugin:
             if not event.is_set(): self.error = type(exc).__name__+': '+str(exc)[:160]
             event.set()
         finally:
-            try: android_call('mic.stop', session=session)
+            try: android_call('ext_mic.stop', session=session)
             except Exception as exc:
                 self.error = self.error or 'mic_stop_unconfirmed: '+str(exc)[:120]

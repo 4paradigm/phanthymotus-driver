@@ -5,6 +5,13 @@ command -v adb >/dev/null || { echo 'Install host adb first: sudo apt-get instal
 worker_dir="$HOME/.local/share/phanthy-cruzr-y1-android"
 install -d -m 700 "$worker_dir/common" "$HOME/.config/systemd/user"
 install -m 644 "$root_dir/android_worker.py" "$worker_dir/android_worker.py"
+# Only ARM64 Jetson hosts need this static Android-kernel USB capture helper.
+# No compiler or native binary is copied into the driver container image.
+if [[ -f "$root_dir/usb_capture.c" ]]; then
+  command -v cc >/dev/null || { echo 'A host C compiler is required for external USB capture' >&2; exit 1; }
+  cc -O2 -static -Wall -Wextra "$root_dir/usb_capture.c" -lm -o "$worker_dir/usb_capture"
+  chmod 700 "$worker_dir/usb_capture"
+fi
 logsafe="$root_dir/common/logsafe.py"
 [[ -f "$logsafe" ]] || logsafe="$root_dir/../../common/logsafe.py"
 [[ -f "$logsafe" ]] || logsafe="$root_dir/../../../common/logsafe.py"

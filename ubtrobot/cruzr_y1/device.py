@@ -982,7 +982,7 @@ def build_plugins(config: dict, namespace: str, ros2):
     from controlled_spatial import ControlledSpatial
     from spatial_map import SpatialMapPlugin
     from camera import CameraCard, StereoCameraCard
-    from interaction import MicPlugin, SpeakerPlugin
+    from interaction import ExtMicPlugin, SpeakerPlugin
     plugins = config.get('plugins', {})
     def enabled(name): return plugins.get(name, {}).get('enabled', False)
     worker_cfg = config.get('worker', {})
@@ -1008,5 +1008,5 @@ def build_plugins(config: dict, namespace: str, ros2):
     if enabled('chest_panel'): cards.append(ChestPanelPlugin(worker, gate))
     if enabled('model'): cards.append(model)
     if enabled('speaker'): cards.append(SpeakerPlugin(namespace, ros2))
-    if enabled('mic'): cards.append(MicPlugin(namespace, ros2))
+    if enabled('ext_mic'): cards.append(ExtMicPlugin(namespace, ros2))
     return cards
