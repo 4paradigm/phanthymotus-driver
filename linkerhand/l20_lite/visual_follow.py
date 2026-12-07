@@ -240,13 +240,10 @@ class VisualFollowPlugin:
                 stamp = stream.get("input_stamp_ms"); age = int(time.time()*1000) - stamp if stamp is not None else None
                 if stream.get("input_error") or age is None or not -self.future_tolerance_ms <= age <= self.max_obs_age_ms: return {"state": "error", "error": "Input contract not ready: " + (stream.get("input_error") or "no fresh timestamped pose2d"), "input_contract": dict(POSE_INPUT_CONTRACT)}
                 stream.update({"paused": False, "starved": False, "activated": True, "confirmed": True, "last_data_monotonic": time.monotonic()})
-                hand_ms = stream.get("last_hand_ok_ms"); hand_fresh = hand_ms is not None and int(time.time()*1000) - hand_ms <= self.max_obs_age_ms
-            if hand_fresh:
-                try: self._energize(instance_id); stream["energized"] = True
-                except Exception:
-                    stream.update(paused=True, confirmed=False); self._release(instance_id); raise
-                return {"state": "running", "side": stream["side"], "energized": True}
-            return {"state": "running", "side": stream["side"], "energized": False, "message": "已确认，手未上电：等待绑定手可见的有效骨架后自动上电"}
+            try: self._energize(instance_id); stream["energized"] = True
+            except Exception:
+                stream.update(paused=True, confirmed=False); self._release(instance_id); raise
+            return {"state": "running", "side": stream["side"], "energized": True}
         if action != "start": return None
         with self._lock: existing = self._streams.get(instance_id)
         if existing is not None:
@@ -400,7 +397,7 @@ class VisualFollowPlugin:
                 stream.update(hand_error=f"bound {side} hand not visible (other hand {other}; check bound_side/hands/visibility)", input_error=""); self._reject(stream["hand_error"]); continue
             values = [side_flexions.get(n, 0.0) for n in ("thumb", "index", "middle", "ring", "pinky")]; sink = stream.get("sink")
             if sink is None: self._reject("control sink not initialized"); continue
-            stream.update(hand_error="", last_hand_ok_ms=int(time.time() * 1000))
+            stream["hand_error"] = ""
             if stream.get("paused"): continue
             stream["sink_seq"] = stream.get("sink_seq", 0) + 1
             outcome = sink.submit({"schema": "motus.control/1", "mode": "joint_position", "dof": 5, "values": values,
