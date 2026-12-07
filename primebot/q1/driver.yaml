@@ -6,8 +6,13 @@ hardware_model: q1
 image_name: primebot-q1
 port: 15748
 mcp_url: "http://localhost:15748/mcp"
-description: PrimeBot Q1 Explorer Bundle — Live battery state of charge (SOC), voltage, current, power, temperature, remaining capacity, and cycle count
+description: PrimeBot Q1 battery, IMU, microphone, ASR, and native wake-word sound direction
 build_context_extras:
   - ../../common
 cards:
   - { name: battery, type: sensor }
+  - { name: imu, type: sensor }
+  - { name: mic, type: sensor }
+  - { name: asr, type: sensor }
+  - { name: sound_direction, type: sensor }
+  - { name: robot_mic, type: sensor }
