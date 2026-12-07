@@ -6,19 +6,14 @@ from common.vendor_runtime import action_schema, tool
 from modbus_client import JOINT_COUNT
 from modbus_device import L20LiteConnection, confirm_motion_ok
 from pose2d_flexions import HAND_SLICES, pose2d_flexions
-PREFIX = "servo"
-logger = logging.getLogger("linkerhand.l20_lite.servo")
+PREFIX = "servo"; logger = logging.getLogger("linkerhand.l20_lite.servo")
 FLEX_DESCRIPTOR = {"control_interface": "motus.control/1", "mode": "joint_position", "dof": 5,
     "joint_names": ["thumb", "index", "middle", "ring", "pinky"], "units": {"angle": "normalized"},
     "limits": {"lower": [0.0] * 5, "upper": [1.0] * 5, "max_delta_per_step": [1.0] * 5},
     "rate": {"max_hz": 20, "expected_hz": 10, "watchdog_ms": 1000, "max_obs_age_ms": 500}, "force_torque": None}
-FLEX_SOURCE = f"mcp__driver__{PREFIX}"
-FLEXION_JOINTS = {"thumb": 0, "index": 2, "middle": 3, "ring": 4, "pinky": 5}
-THUMB_GRASP_ONSET, THUMB_OPPOSE_SWAY, THUMB_OPPOSE_ROOT, THUMB_OPPOSE_ROLL = 0.35, 28, 132, 172
-THUMB_SPEED_SCALE = {0: 29.11 / 63.11, 1: 29.11 / 63.21, 9: 29.11 / 50.90}; MAX_VERIFIED_SPEED = 110
-_LM_FINGER_TIPS, _LM_PALM = (8, 12, 16, 20), (0, 5, 9, 13, 17)
-def joint_speeds(base: int) -> list:
-    return [max(1, round(base * THUMB_SPEED_SCALE[i])) if i in THUMB_SPEED_SCALE else base for i in range(JOINT_COUNT)]
+FLEX_SOURCE = f"mcp__driver__{PREFIX}"; FLEXION_JOINTS = {"thumb": 0, "index": 2, "middle": 3, "ring": 4, "pinky": 5}; THUMB_GRASP_ONSET, THUMB_OPPOSE_SWAY, THUMB_OPPOSE_ROOT, THUMB_OPPOSE_ROLL = 0.35, 28, 132, 172
+THUMB_SPEED_SCALE = {0: 29.11 / 63.11, 1: 29.11 / 63.21, 9: 29.11 / 50.90}; MAX_VERIFIED_SPEED = 110; _LM_FINGER_TIPS, _LM_PALM = (8, 12, 16, 20), (0, 5, 9, 13, 17)
+def joint_speeds(base: int) -> list: return [max(1, round(base * THUMB_SPEED_SCALE[i])) if i in THUMB_SPEED_SCALE else base for i in range(JOINT_COUNT)]
 def _raw_pose(values, name: str) -> list:
     if not isinstance(values, (list, tuple)) or len(values) != JOINT_COUNT: raise ValueError(f"{name} must contain {JOINT_COUNT} position values")
     try: pose = [int(v) for v in values]
@@ -26,37 +21,29 @@ def _raw_pose(values, name: str) -> list:
     if any(v < 0 or v > 255 for v in pose): raise ValueError(f"{name} values must be in 0..255")
     return pose
 def adaptive_weight(value: float, lo, hi, min_span: float = 0.15):
-    w = max(0.0, min(1.0, float(value)))
-    lo = w if lo is None else min(float(lo), w); hi = w if hi is None else max(float(hi), w)
-    span = hi - lo
+    w = max(0.0, min(1.0, float(value))); lo = w if lo is None else min(float(lo), w); hi = w if hi is None else max(float(hi), w); span = hi - lo
     if span < min_span: return None, lo, hi
     return (w - lo) / span, lo, hi
 def thumb_opposition_from_landmarks(landmarks, *, palm_open=2.0, palm_fist=0.6, mouth_open=0.8,
                                     mouth_fist=0.1, pinch_ratio=1.3, pinch_fist=0.3) -> float:
     try:
         if len(landmarks) != 21: raise ValueError("landmarks must have 21 points")
-        p = [[float(v[0]), float(v[1])] for v in landmarks]
-        scale = math.hypot(p[9][0] - p[0][0], p[9][1] - p[0][1])
+        p = [[float(v[0]), float(v[1])] for v in landmarks]; scale = math.hypot(p[9][0] - p[0][0], p[9][1] - p[0][1])
         if scale < 1e-6: raise ValueError("degenerate palm scale")
-        cx = sum(p[i][0] for i in _LM_PALM) / len(_LM_PALM); cy = sum(p[i][1] for i in _LM_PALM) / len(_LM_PALM)
-        tip = p[4]; to_palm = math.hypot(tip[0] - cx, tip[1] - cy) / scale
+        cx = sum(p[i][0] for i in _LM_PALM) / len(_LM_PALM); cy = sum(p[i][1] for i in _LM_PALM) / len(_LM_PALM); tip = p[4]; to_palm = math.hypot(tip[0] - cx, tip[1] - cy) / scale
         ax, ay = p[5]; bx, by = p[17]; vx, vy = bx - ax, by - ay; vv = vx * vx + vy * vy
         if vv < 1e-12: raise ValueError("degenerate palm mouth")
-        mouth = abs(vx * (tip[1] - ay) - vy * (tip[0] - ax)) / math.sqrt(vv) / scale
-        nearest = min(math.hypot(tip[0] - p[i][0], tip[1] - p[i][1]) for i in _LM_FINGER_TIPS) / scale
+        mouth = abs(vx * (tip[1] - ay) - vy * (tip[0] - ax)) / math.sqrt(vv) / scale; nearest = min(math.hypot(tip[0] - p[i][0], tip[1] - p[i][1]) for i in _LM_FINGER_TIPS) / scale
     except (ValueError, TypeError, IndexError, KeyError, ZeroDivisionError):
         return 0.0
     def norm(value, open_v, fist_v): return max(0.0, min(1.0, (open_v - value) / max(open_v - fist_v, 1e-6)))
-    base = 0.6 * norm(to_palm, palm_open, palm_fist) + 0.4 * norm(mouth, mouth_open, mouth_fist)
-    return float(max(base, norm(nearest, pinch_ratio, pinch_fist)))
+    base = 0.6 * norm(to_palm, palm_open, palm_fist) + 0.4 * norm(mouth, mouth_open, mouth_fist); return float(max(base, norm(nearest, pinch_ratio, pinch_fist)))
 def target_from_flexions(flexions: dict, open_pose: list, fist_pose: list, gamma=1.0,
                          gear_flexions=None, thumb_root_fist=None, thumb_override=None,
                          thumb_travel=1.0, thumb_sway_travel=None, thumb_roll_travel=None, thumb_roll_lead=0.5) -> list:
     if not isinstance(flexions, dict): raise ValueError("flexions must be an object")
-    target = list(open_pose); travel = max(0.0, min(1.0, float(thumb_travel)))
-    sway_travel = travel if thumb_sway_travel is None else max(0.0, min(1.0, float(thumb_sway_travel)))
-    roll_travel = travel if thumb_roll_travel is None else max(0.0, min(1.0, float(thumb_roll_travel)))
-    gear = gear_flexions if gear_flexions is not None else flexions
+    target = list(open_pose); travel = max(0.0, min(1.0, float(thumb_travel))); sway_travel = travel if thumb_sway_travel is None else max(0.0, min(1.0, float(thumb_sway_travel)))
+    roll_travel = travel if thumb_roll_travel is None else max(0.0, min(1.0, float(thumb_roll_travel))); gear = gear_flexions if gear_flexions is not None else flexions
     thumb_weight = (max(0.0, min(1.0, float(thumb_override))) ** gamma if thumb_override is not None
                     else max(0.0, min(1.0, float(gear.get("thumb", 0.0)))) ** gamma)
     for name, index in FLEXION_JOINTS.items():
@@ -67,26 +54,18 @@ def target_from_flexions(flexions: dict, open_pose: list, fist_pose: list, gamma
         except (TypeError, ValueError) as error: raise ValueError(f"flexions.{name} must be a number in 0..1") from error
         if not 0.0 <= curl <= 1.0: raise ValueError(f"flexions.{name} must be in 0..1, got {curl}")
         low, high = open_pose[index], fist_pose[index]
-        if name == "thumb" and index == 0:
-            high = low + travel * ((thumb_root_fist if thumb_root_fist is not None else high) - low)
-        weight = thumb_weight if name == "thumb" else curl ** gamma
-        target[index] = max(0, min(255, round(low + weight * (high - low))))
-    sway_end = open_pose[1] + sway_travel * (THUMB_OPPOSE_SWAY - open_pose[1])
-    roll_end = open_pose[9] + roll_travel * (THUMB_OPPOSE_ROLL - open_pose[9])
-    lead = max(0.0, min(1.0, float(thumb_roll_lead)))
-    oppose = (1.0 - lead) * thumb_weight + lead * (thumb_weight ** 0.5)
-    target[1] = max(0, min(255, round(open_pose[1] + oppose * (sway_end - open_pose[1]))))
-    target[9] = max(0, min(255, round(open_pose[9] + oppose * (roll_end - open_pose[9]))))
+        if name == "thumb" and index == 0: high = low + travel * ((thumb_root_fist if thumb_root_fist is not None else high) - low)
+        weight = thumb_weight if name == "thumb" else curl ** gamma; target[index] = max(0, min(255, round(low + weight * (high - low))))
+    sway_end = open_pose[1] + sway_travel * (THUMB_OPPOSE_SWAY - open_pose[1]); roll_end = open_pose[9] + roll_travel * (THUMB_OPPOSE_ROLL - open_pose[9]); lead = max(0.0, min(1.0, float(thumb_roll_lead)))
+    oppose = (1.0 - lead) * thumb_weight + lead * (thumb_weight ** 0.5); target[1] = max(0, min(255, round(open_pose[1] + oppose * (sway_end - open_pose[1])))); target[9] = max(0, min(255, round(open_pose[9] + oppose * (roll_end - open_pose[9]))))
     return target
 def normalized_grasp(flexions: dict, fist_reference: float) -> dict:
     if not 0.05 <= fist_reference <= 1.0: raise ValueError("fist_reference must be in 0.05..1.0")
     return {name: min(1.0, max(0.0, float(flexions.get(name, 0.0)) / fist_reference)) for name in FLEXION_JOINTS}
 def _age_stats(ages: list) -> dict:
     if not ages: return {"samples": 0, "last": None, "max": None, "p99": None}
-    ordered = sorted(ages)
-    return {"samples": len(ages), "last": ages[-1], "max": ordered[-1], "p99": ordered[min(len(ordered) - 1, int(len(ordered) * 0.99))]}
-def clamp_step(current: list, target: list, max_step: int) -> list:
-    return [c + max(-max_step, min(max_step, t - c)) for c, t in zip(current, target)]
+    ordered = sorted(ages); return {"samples": len(ages), "last": ages[-1], "max": ordered[-1], "p99": ordered[min(len(ordered) - 1, int(len(ordered) * 0.99))]}
+def clamp_step(current: list, target: list, max_step: int) -> list: return [c + max(-max_step, min(max_step, t - c)) for c, t in zip(current, target)]
 def _number(value, lo, hi, name, cast=float):
     try: result = cast(value)
     except (TypeError, ValueError) as error: raise ValueError(f"servo.{name} must be a number") from error
@@ -95,44 +74,32 @@ def _number(value, lo, hi, name, cast=float):
 class VisualFollowPlugin:
     PREFIX = PREFIX
     def __init__(self, hand, config: dict, ros2=None, gesture=None):
-        self.hand, self.config, self._ros2 = hand, config, ros2
-        self._command_lock = getattr(hand, "_command_lock", threading.RLock())
-        hand._command_lock = self._command_lock; hand._servo = self
-        self._lock = threading.RLock(); self._bindings, self._person_lock = {}, {}
-        self._connections, self._streams, self._nodes, self._topics = {}, {}, {}, {}
-        self._last_error, self._rejects = "", []
+        self.hand, self.config, self._ros2 = hand, config, ros2; self._command_lock = getattr(hand, "_command_lock", threading.RLock()); hand._command_lock = self._command_lock; hand._servo = self
+        self._lock = threading.RLock(); self._bindings, self._person_lock = {}, {}; self._connections, self._streams, self._nodes, self._topics = {}, {}, {}, {}; self._last_error, self._rejects = "", []
         self.speed = self._setting(config.get("speed", MAX_VERIFIED_SPEED), "speed")
         if self.speed > MAX_VERIFIED_SPEED:
             raise ValueError(f"servo.speed {self.speed} exceeds the operator-verified maximum "
                              f"{MAX_VERIFIED_SPEED}; higher values are not known safe for this thumb gearbox")
         self.speed_ratio = float(config.get("speed_ratio", 1.5))
         if self.speed_ratio not in (1.0, 1.5, 2.0, 2.5, 3.0): raise ValueError("speed_ratio must be 1.0/1.5/2.0/2.5/3.0")
-        self.torque = self._setting(config.get("torque", 100), "torque")
-        self.max_hz = float(config.get("max_hz", 10))
+        self.torque = self._setting(config.get("torque", 100), "torque"); self.max_hz = float(config.get("max_hz", 10))
         if not 0 < self.max_hz <= 20: raise ValueError("servo.max_hz must be in (0, 20]")
-        self.max_step = _number(config.get("max_step", 8), 1, 255, "max_step", int)
-        self.thumb_adaptive = bool(config.get("thumb_adaptive", True)); self.thumb_from_landmarks = bool(config.get("thumb_from_landmarks", True))
-        self.thumb_gain = float(config.get("thumb_gain", 1.8))
-        self.thumb_bias = _number(config.get("thumb_bias", 0.0), -1.0, 1.0, "thumb_bias")
+        self.max_step = _number(config.get("max_step", 8), 1, 255, "max_step", int); self.thumb_adaptive = bool(config.get("thumb_adaptive", True)); self.thumb_from_landmarks = bool(config.get("thumb_from_landmarks", True))
+        self.thumb_gain = float(config.get("thumb_gain", 1.8)); self.thumb_bias = _number(config.get("thumb_bias", 0.0), -1.0, 1.0, "thumb_bias")
         if self.thumb_gain <= 0: raise ValueError("thumb_gain>0 and thumb_bias in -1..1 required")
-        self.thumb_gain = _number(config.get("thumb_gain", 1.0), 1.0, 10.0, "thumb_gain")
-        self.thumb_root_fist = config.get("thumb_root_fist", None)
+        self.thumb_gain = _number(config.get("thumb_gain", 1.0), 1.0, 10.0, "thumb_gain"); self.thumb_root_fist = config.get("thumb_root_fist", None)
         if self.thumb_root_fist is not None: self.thumb_root_fist = _number(self.thumb_root_fist, 0, 255, "thumb_root_fist", int)
-        self.thumb_travel = _number(config.get("thumb_travel", 0.6), 0.0, 1.0, "thumb_travel")
-        self.thumb_roll_lead = _number(config.get("thumb_roll_lead", 0.5), 0.0, 1.0, "thumb_roll_lead")
+        self.thumb_travel = _number(config.get("thumb_travel", 0.6), 0.0, 1.0, "thumb_travel"); self.thumb_roll_lead = _number(config.get("thumb_roll_lead", 0.5), 0.0, 1.0, "thumb_roll_lead")
         self.thumb_sway_travel, self.thumb_roll_travel = config.get("thumb_sway_travel"), config.get("thumb_roll_travel")
         for key in ("thumb_sway_travel", "thumb_roll_travel"):
             value = getattr(self, key)
             if value is not None and not 0.0 <= float(value) <= 1.0: raise ValueError(f"servo.{key} must be in 0..1")
         props = (("fist_reference", .6, .05, 1.0, float), ("flexion_gain", 1.0, 1.0, 10.0, float), ("flexion_gamma", 1.0, .05, 2.0, float), ("angle_deadband_deg", 10.0, 0.0, 45.0, float), ("watchdog_ms", 600, 100, 5000, int), ("max_obs_age_ms", 500, 50, 5000, int), ("future_tolerance_ms", 50, 0, 500, int))
         for key, default, lo, hi, cast in props: setattr(self, key, _number(config.get(key, default), lo, hi, key, cast))
-        self.deadband = self.angle_deadband_deg / 180.0
-        self._descriptor = dict(FLEX_DESCRIPTOR)
+        self.deadband = self.angle_deadband_deg / 180.0; self._descriptor = dict(FLEX_DESCRIPTOR)
         # Curl admission precedes nonlinear vendor mapping. Raw motor steps
         # must be bounded against measured positions after that mapping.
-        self._descriptor["limits"] = dict(FLEX_DESCRIPTOR["limits"])
-        self._descriptor["rate"] = dict(FLEX_DESCRIPTOR["rate"], watchdog_ms=self.watchdog_ms, max_obs_age_ms=self.max_obs_age_ms)
-        self._calibration = {}
+        self._descriptor["limits"] = dict(FLEX_DESCRIPTOR["limits"]); self._descriptor["rate"] = dict(FLEX_DESCRIPTOR["rate"], watchdog_ms=self.watchdog_ms, max_obs_age_ms=self.max_obs_age_ms); self._calibration = {}
         for side in ("left", "right"):
             open_pose, fist_pose = config.get(f"{side}_open_pose"), config.get(f"{side}_fist_pose")
             if open_pose is None and fist_pose is None: continue
@@ -178,8 +145,7 @@ class VisualFollowPlugin:
             if connection is not None and (connection.port != port or connection.side != side):
                 connection.close(); connection = None
             if connection is None:
-                connection = L20LiteConnection({**self.hand.config, "side": side, "serial_port": port})
-                self._connections[instance_id] = connection
+                connection = L20LiteConnection({**self.hand.config, "side": side, "serial_port": port}); self._connections[instance_id] = connection
             return connection
     def _external_connections(self):
         with self._lock: return [c for c in self._connections.values() if getattr(c, "_client", None) is not None]
@@ -205,8 +171,7 @@ class VisualFollowPlugin:
         with self.hand._bus_lock:
             connection = self._connections.get(instance_id)
             if connection is not None and connection._client is not None:
-                connection._client.set_speeds(joint_speeds(min(255, round(self.speed * self.speed_ratio))))
-                connection._client.set_torques([self.torque] * JOINT_COUNT)
+                connection._client.set_speeds(joint_speeds(min(255, round(self.speed * self.speed_ratio)))); connection._client.set_torques([self.torque] * JOINT_COUNT)
     def _stop_streams(self):
         with self._lock:
             streams = list(self._streams); self._streams.clear(); self._person_lock.clear()
@@ -222,8 +187,7 @@ class VisualFollowPlugin:
         with self._lock:
             if instance_id is None: nodes, self._nodes, self._topics = list(self._nodes.values()), {}, {}
             else:
-                node = self._nodes.pop(instance_id, None); self._topics.pop(instance_id, None)
-                nodes = [node] if node is not None else []
+                node = self._nodes.pop(instance_id, None); self._topics.pop(instance_id, None); nodes = [node] if node is not None else []
         for node in nodes:
             try: self._ros2.executor_core.remove_node(node) if self._ros2 is not None and self._ros2.executor_core is not None else None
             finally: node.destroy_node()
@@ -239,8 +203,7 @@ class VisualFollowPlugin:
     def dispatch(self, action: str, args: dict):
         with self._command_lock: return self._dispatch(action, args)
     def _dispatch(self, action: str, args: dict):
-        args = dict(args or {}); raw_id = str(args.get("instance_id") or "")
-        instance_id = self._resolve_instance(raw_id) if action in ("execute", "pause", "resume", "info") else raw_id
+        args = dict(args or {}); raw_id = str(args.get("instance_id") or ""); instance_id = self._resolve_instance(raw_id) if action in ("execute", "pause", "resume", "info") else raw_id
         if action == "config":
             side = args.get("bound_side")
             if not instance_id or side not in ("left", "right"): raise ValueError("instance_id and bound_side (left/right) are required")
@@ -271,8 +234,7 @@ class VisualFollowPlugin:
             self._release(instance_id); return {"state": "paused", "torque_released": True}
         if action in ("execute", "resume"):
             if not confirm_motion_ok(args): return {"state": "error", "error": f"{action} requires confirm_motion: true"}
-            if getattr(self.hand, "is_moving", lambda: False)() or (self._gesture is not None and self._gesture.is_moving()):
-                return {"state": "error", "error": "hand/hand_gesture 正在运动；请先等待动作结束"}
+            if getattr(self.hand, "is_moving", lambda: False)() or (self._gesture is not None and self._gesture.is_moving()): return {"state": "error", "error": "hand/hand_gesture 正在运动；请先等待动作结束"}
             with self._lock:
                 stream = self._streams.get(instance_id)
                 if stream is None: return {"state": "error", "error": "请先连接 pose 并启动画布"}
@@ -311,8 +273,7 @@ class VisualFollowPlugin:
         if self._ros2 is None or self._ros2.ctx_core is None: raise RuntimeError("driver has no core-domain ROS context")
         qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST,
                          depth=1, durability=DurabilityPolicy.VOLATILE)
-        node = Node("l20_lite_visual_follow", context=self._ros2.ctx_core)
-        node.create_subscription(String, topic, lambda msg, iid=instance_id: self._on_message(msg, iid), qos)
+        node = Node("l20_lite_visual_follow", context=self._ros2.ctx_core); node.create_subscription(String, topic, lambda msg, iid=instance_id: self._on_message(msg, iid), qos)
         node.create_timer(0.5, self._on_watchdog); self._ros2.executor_core.add_node(node)
         with self._lock: self._nodes[instance_id], self._topics[instance_id] = node, topic
     def _reject(self, reason):
@@ -360,8 +321,7 @@ class VisualFollowPlugin:
             if raw_lm:
                 w = thumb_opposition_from_landmarks(raw_lm)
                 if self.thumb_adaptive:
-                    w, lo, hi = adaptive_weight(w, stream.get("thumb_w_lo"), stream.get("thumb_w_hi"))
-                    stream["thumb_w_lo"], stream["thumb_w_hi"] = lo, hi
+                    w, lo, hi = adaptive_weight(w, stream.get("thumb_w_lo"), stream.get("thumb_w_hi")); stream["thumb_w_lo"], stream["thumb_w_hi"] = lo, hi
                     if w is None: w = stream.get("thumb_override")
                 else: w = max(0.0, min(1.0, w * self.thumb_gain + self.thumb_bias))
                 if w is not None: thumb_override = w; stream["thumb_override"] = w
@@ -377,8 +337,7 @@ class VisualFollowPlugin:
                 if connection is None: self._reject("connection missing"); return False
                 client = connection.get(); current = client.get_positions()
                 if len(current) != JOINT_COUNT: raise ValueError(f"device returned {len(current)} positions")
-                command = clamp_step(current, target, self.max_step)
-                client.set_positions(command); stream["pending_target"] = command != target
+                command = clamp_step(current, target, self.max_step); client.set_positions(command); stream["pending_target"] = command != target
         except Exception as error:
             with self._lock: self._last_error = f"{type(error).__name__}: {error}"
             self._release(instance_id); self._stop_streams(); self._reject(f"write failed: {error}"); return False
@@ -393,14 +352,12 @@ class VisualFollowPlugin:
         raw = payload.get("timestamp")
         if isinstance(raw, bool) or not isinstance(raw, (int, float)): return [], 0
         if not math.isfinite(raw) or raw <= 0: return [], 0
-        stamp = int(float(raw) * 1000)
-        return (persons, stamp) if stamp > 0 else ([], 0)
+        stamp = int(float(raw) * 1000); return (persons, stamp) if stamp > 0 else ([], 0)
     def _select_person(self, instance_id, persons):
         valid = [p for p in persons if isinstance(p, dict) and isinstance(p.get("keypoints"), list)]
         if not valid: return None
         def score(p):
-            s = p.get("score", 0.0)
-            return float(s) if isinstance(s, (int, float)) and not isinstance(s, bool) else 0.0
+            s = p.get("score", 0.0); return float(s) if isinstance(s, (int, float)) and not isinstance(s, bool) else 0.0
         locked_id = self._person_lock.get(instance_id)
         if locked_id is not None:
             for p in valid:
@@ -428,8 +385,7 @@ class VisualFollowPlugin:
             else: stream.pop("hand_landmarks", None)
             side_flexions = pose2d_flexions(kps, side)
             if not side_flexions: self._reject(f"pose2d: bound {side} hand not visible"); continue
-            values = [side_flexions.get(n, 0.0) for n in ("thumb", "index", "middle", "ring", "pinky")]
-            sink = stream.get("sink")
+            values = [side_flexions.get(n, 0.0) for n in ("thumb", "index", "middle", "ring", "pinky")]; sink = stream.get("sink")
             if sink is None: self._reject("control sink not initialized"); continue
             age_ms = int(time.time() * 1000) - pose_stamp
             if age_ms < -self.future_tolerance_ms:
@@ -443,12 +399,10 @@ class VisualFollowPlugin:
             if admitted is None: continue
             now, now_ms = time.monotonic(), int(time.time() * 1000)
             if stream.get("starved"):
-                logger.info("servo[%s] watchdog recovery: torque re-applied on bound %s after fresh pose2d data", instance_id, stream.get("side"))
-                self._energize(instance_id); stream["starved"] = False
+                logger.info("servo[%s] watchdog recovery: torque re-applied on bound %s after fresh pose2d data", instance_id, stream.get("side")); self._energize(instance_id); stream["starved"] = False
                 with self._lock: self._last_error = ""
             if outcome.verdict == Verdict.CLAMPED: self._reject("control sink clamped curl values")
-            ages = stream.setdefault("obs_ages_ms", [])
-            ages.append(age_ms); del ages[:-200]
+            ages = stream.setdefault("obs_ages_ms", []); ages.append(age_ms); del ages[:-200]
             if self._apply_flexions(instance_id, stream, payload, admitted, now, now_ms, side_flexions): wrote = True
         return wrote
     def _on_watchdog(self):

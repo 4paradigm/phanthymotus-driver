@@ -2,93 +2,62 @@
 
 ## Continuous `servo` card
 
-Wire camera → perception `pose` → `servo`, using `sensor/pose2d` rather than
-the lean `data/json` output. Enable `hands` on pose: the skeleton contains
-17 body points followed by 21 left-hand and 21 right-hand points. Set each
-servo instance's `bound_side` when more than one hand is connected. The driver
-does not start or reconfigure pose or Core.
+Wire camera → pose (`hands:true`) → servo using **sensor/pose2d**, not data/json.
+The 59 points contain 17 body, 21 left-hand and 21 right-hand points. Configure
+each servo instance's `bound_side` when multiple hands are connected. Servo does
+not start or reconfigure pose/Core. Canvas start subscribes but stays disarmed.
+Choose **Start** (`execute`) and `confirm_motion=true` to energize; **Pause**
+releases torque; **Resume** requires confirmation and a previously activated
+session. `stop` stops all servo instances. Keep the hardware-specific open/fist
+calibration, gains, gamma, thumb travel and speed settings for this installation.
 
-Canvas start subscribes and stays disarmed. Select **Start** (`execute`),
-set `confirm_motion=true`, then execute to energize. `pause` releases torque;
-**Resume** (`resume`) is only for an already activated session. Both motion
-actions require confirmation. `stop` stops all servo instances. The calibrated
-open/fist endpoints, gains, gamma, thumb travel and speed settings are hardware
-specific; retain the supplied verified calibration for this installation.
-
-ControlSink admits five normalized curls and owns freshness/arbitration and
-watchdog accounting. Rate admission happens **before** submission, so throttled
-frames cannot advance its baseline or refresh its watchdog. After gain,
-reference normalization, gamma and thumb opposition, the driver reads actual
-positions and clamps **all ten raw joints** to `max_step` relative to that read.
-This read is intentional: a normalized curl bound is not a physical step bound
-after nonlinear mapping. A step-limited target continues on fresh identical
-frames until reached; deadband does not strand it halfway. Position-read/write
-errors release torque and stop the streams. These are protocol units, not
-degrees or force measurements.
-
-Explicit `hand` and `hand_gesture` motions pause visual following before they
-run. A shared admission lock drains any in-flight frame before torque release
-and prevents servo restart until explicit motion completes. This policy is
-conservative across the driver: explicit motion pauses all servo instances,
-including another bound side. It never resumes them automatically afterward;
-use confirmed `resume`. Ordinary watchdog silence is different: fresh admitted
-data can re-energize after a hold. After five consecutive watchdog periods the
-existing abort handler tears down streams, requiring project start again.
-The watchdog starts after the first admitted sample, not immediately on resume.
+ControlSink handles normalized-curl admission, freshness, arbitration and watchdog.
+Rate admission happens **before** submit: throttled frames do not advance sink
+state. After nonlinear mapping, actual positions are read and **all ten raw
+joints** are clamped to `max_step` relative to that read. This read is necessary:
+a normalized curl limit cannot guarantee raw-step limits. Fresh identical frames
+continue step-limited targets until reached; deadband does not strand them.
+Read/write failures release torque and stop streams. Values are protocol units,
+not angles or force. Explicit hand/gesture motion pauses **all** servo instances,
+including another side; the admission lock drains in-flight frames before release
+and blocks restart until explicit motion ends. Confirmed Resume is required.
+Watchdog hold alone auto-recovers on fresh admitted data; five consecutive periods
+abort and tear down streams, requiring project start. Watchdog timing begins at
+the first admitted sample, not immediately on resume.
 
 ### Why the deployed `watchdog_ms` is 1000
 
-1000 ms is a pipeline budget, not an exhibition preference. Nominal numbers:
-pose runs at 12 fps (~83 ms/frame) and the hand channel at 0.25 s, so a normal
-capture-to-command path is roughly 0.35 s; 1000 ms leaves about 3x margin for a
-dropped frame or a slow hand inference. The setting is derivable from those
-published intervals and is covered by a regression asserting the deployed value.
+1000 ms is a budget from nominal pose 12 fps (~83 ms/frame) plus the 0.25 s hand
+interval, with roughly 3x margin over ~0.35 s; it is **not a measured latency**.
+`info().obs_age_ms` reports signed capture-to-admission age (last/max/p99, latest
+200 admitted samples). Compare this on hardware and record any tuning; CI has
+no camera/pose engine. Rejected samples are not included in this statistic.
 
-The card records the real age of every admitted sample (`now - pose capture
-timestamp`) and reports it from `info()` as `obs_age_ms` (last / max / p99 of
-the most recent 200). That is the measurement hook: on hardware, compare p99
-with 1000 ms. If p99 approaches the bound, raise it deliberately and record by
-how much; if it is far below, tighten it. CI cannot measure this — it has no
-camera or pose engine.
-
-The window governs torque release only; it is not a stale-command window.
-Every sample is checked against `max_obs_age_ms` (500 ms deployed) and the
-command TTL is `max(200, max_obs_age_ms)`, so queued or replayed frames cannot
-be applied after a gap. Future-dated samples are refused as well: the shared
-ControlSink in this base has no future-tolerance option, so the card checks
-before submission and rejects an observation more than `future_tolerance_ms`
-(50 ms deployed, for same-host scheduling jitter) ahead of the local wall clock.
-Its negative age is reported, not clamped to zero, and it cannot advance the
-sink sequence or write positions. `pause` and `stop` never auto-resume: pause flags the
-stream (samples skipped, sink not ticked) and releases torque; stop tears the
-streams down. Only `resume` with `confirm_motion=true` re-energizes. The hold is
-bounded: the sink timer ticks every 0.5 s, so torque is released at roughly
-1.0–1.5 s of silence, and five consecutive periods escalate to the abort
-handler, which tears the streams down and requires project start.
-
-Residual risk: during silence the hand holds its last posture with torque until
-release. If a person's fingers are inside the hand, grip force persists for that
-window. Physical stop is the primary mitigation; the 5000 ms maximum remains
-configurable for a deployment that argues for it, but it is no longer the
-default.
-
-Deployment defaults remain speed 110, multiplier 3.0, torque 100, max_hz 20,
-max_step 128, observation budget 500 ms and watchdog 1000 ms. Command TTL is
-`max(200, max_obs_age_ms)`, independent of the silence window. No speed,
-calibration, four-finger mapping or force parameter is changed by the fixes.
+Old observations over 500 ms are dropped; TTL=`max(200,max_obs_age_ms)` is separate
+from the torque-hold window. This base sink has no future-tolerance option, so
+servo rejects timestamps more than 50 ms ahead before submission and reports
+their signed age rather than clamping to zero. Rejected future frames cannot
+advance sink sequence or write positions. Pause skips samples and watchdog ticks;
+stop tears down streams; neither auto-resumes. The 0.5 s timer releases torque
+at roughly 1.0–1.5 s silence, with abort after five consecutive periods.
+Residual risk: grip force persists until release; physical stop remains primary.
+5000 ms is configurable only for a deployment that justifies it, not the default.
+Defaults: speed 110, multiplier 3.0, torque 100, max_hz 20, max_step 128,
+observation budget 500 ms, future tolerance 50 ms, watchdog 1000 ms. Speed,
+calibration, four-finger mapping and force settings are unchanged by compression.
 
 ### Dependency and image-size cost
 
-`numpy==1.26.4` is intentional for the existing float32 geometry and is declared
-once in requirements; this component does not install it with extra Dockerfile
-commands. It is **not free**: release.261207.2134373 has a 17,236,917-byte compressed
-requirements layer (pyserial plus NumPy) and 278,932,281 compressed layer bytes
-in total, as reported by its registry manifest. These figures are not an
-isolated NumPy delta or unpacked size. Retaining NumPy avoids changing the
-verified geometry; final image-size acceptance remains with the maintainer.
-The safety fixes add no dependency or infrastructure changes. Source COPYs
-are required for the modules and driver.yaml advertises the card; DDS settings
-and logging are unchanged.
+The **whole PR** changes Dockerfile (required module COPYs), driver.yaml (card
+metadata) and requirements (`numpy==1.26.4`); later safety/formatting commits add
+no infrastructure changes. DDS/logging are unchanged. NumPy is not free:
+release.261207.2134373's requirements layer is 17,236,917 compressed bytes
+(pyserial + NumPy), total compressed layers 278,932,281 bytes; neither is a
+NumPy-only delta or unpacked size. Scalar math is possible, but replacing
+NumPy float32 norms/dots/clipping may change rounding and calibrated targets;
+it is not a safe formatting-only substitution. Keep the verified geometry
+for this PR; a NumPy-free version needs separate numerical/hardware validation
+and maintainer approval of that trade-off versus the deliberate image cost.
 
 This is the active PhanthyMotus driver for the L20 Lite connected through a
 USB-RS485 adapter. It uses Modbus RTU at 115200 baud, 8N1. The configured
