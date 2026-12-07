@@ -343,6 +343,10 @@ def tool(metadata=None):
                 'on_interrupt_motion': {'action': 'cancel'},
                 'on_interrupt_all': {'action': 'cancel'},
             },
+            # Deliberately synchronous (no async x-completion / ACP): each visual-servo
+            # step settles in ~1.5-3s well within Agent Core's 60s actuator HTTP timeout,
+            # remains concurrently interruptible via `cancel` / `x-hooks`, and returns full
+            # measured TCP pose/axes/opening/error JSON directly without ACP result slimming.
             'x-is-dangerous': True,
             'x-resource': ['arm_l', 'arm_r', 'gripper_l', 'gripper_r'],
         },

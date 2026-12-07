@@ -197,6 +197,9 @@ def tool(metadata=None):
                     'description': '查看视觉采集卡状态与各路相机信息。',
                 },
             },
+            # Declare the read-only camera resource so Agent Core never treats
+            # vision_capture as an undeclared exclusive tool that blocks on mouth/arm ACP barriers.
+            'x-resource': ['camera'],
         },
     }
 

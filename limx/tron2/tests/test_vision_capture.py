@@ -59,6 +59,7 @@ class VisionCaptureUnitTests(unittest.TestCase):
         self.assertEqual(schema['type'], 'actuator')
         self.assertFalse(schema['multiInstance'])
         inp = schema['inputSchema']
+        self.assertEqual(inp.get('x-resource'), ['camera'])
         self.assertEqual(set(inp['x-action-params']), {'capture_photo', 'list_cameras', 'info'})
         for act in ('capture_photo', 'list_cameras', 'info'):
             self.assertTrue(inp['x-action-params'][act]['readOnly'])
