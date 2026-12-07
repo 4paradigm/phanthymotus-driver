@@ -980,6 +980,7 @@ def build_plugins(config: dict, namespace: str, ros2):
     from chest_panel import ChestPanelPlugin
     from base_servo import BaseServoPlugin
     from controlled_spatial import ControlledSpatial
+    from spatial_map import SpatialMapPlugin
     from camera import CameraCard, StereoCameraCard
     from interaction import MicPlugin, SpeakerPlugin
     plugins = config.get('plugins', {})
@@ -1002,6 +1003,7 @@ def build_plugins(config: dict, namespace: str, ros2):
             cfg = plugins.get(name, {})
             cards.append(cls(cfg, namespace, worker, ros2, model) if name == 'joints' else cls(cfg, namespace, worker, ros2))
     if enabled('controlled_spatial'): cards.append(ControlledSpatial(plugins.get('controlled_spatial',{}),worker,gate))
+    if enabled('spatial_map'): cards.append(SpatialMapPlugin(namespace,worker,ros2))
     if enabled('lifting'): cards.append(LiftPlugin(plugins.get('lifting', {}), worker, gate, model.urdf or '<robot/>'))
     if enabled('chest_panel'): cards.append(ChestPanelPlugin(worker, gate))
     if enabled('model'): cards.append(model)

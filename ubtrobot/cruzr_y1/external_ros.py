@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ipaddress
+from array import array
 import math
 import os
 import socket
@@ -68,7 +69,7 @@ def message_dict(value):
 
 
 class SnapshotBackend:
-    METHODS = {'chassis.odometry': 'odom', 'imu.latest': 'imu', 'lidar.latest': 'scan'}
+    METHODS = {'chassis.odometry': 'odom', 'imu.latest': 'imu', 'lidar.latest': 'scan', 'mapping.grid': 'map'}
 
     def __init__(self, max_age_s=1.0, clock=time.monotonic):
         self.max_age_s = float(max_age_s)
@@ -78,10 +79,18 @@ class SnapshotBackend:
         self.source_stamps = {}
 
     def receive(self, source, message):
-        data = message_dict(message)
+        if source == 'map':
+            width, height = message.info.width, message.info.height
+            if width*height > 4_000_000 or width*height != len(message.data):
+                return
+            data = {'width':width, 'height':height, 'resolution':message.info.resolution,
+                    'origin':message_dict(message.info.origin), 'header':message_dict(message.header),
+                    'data_bytes':array('b',message.data).tobytes()}
+        else:
+            data = message_dict(message)
         stamp = header_stamp_ns(data.get('header'))
         with self.lock:
-            if stamp is not None and stamp <= self.source_stamps.get(source, -1):
+            if source != 'map' and stamp is not None and stamp <= self.source_stamps.get(source, -1):
                 return  # Repeated/regressed captures never renew sample freshness.
             if stamp is not None:
                 self.source_stamps[source] = stamp
@@ -108,8 +117,14 @@ class SnapshotBackend:
         with self.lock:
             sample = self.samples.get(source)
         if sample is None:
-            return {'source_state': 'loading', 'source': source}
+            return {'source_state': 'unavailable' if source == 'map' else 'loading', 'source': source}
         received, sequence, data = sample
+        if source == 'map':
+            # Occupancy maps are often static/latched: age is diagnostic, not
+            # the one-second dynamic-sensor freshness rule. Selection verifies
+            # map identity/geometry and requires new pixels after map changes.
+            return {**data, 'source_state':'running', 'sequence':sequence,
+                    'receive_age_s':self.clock()-received}
         if self.clock() - received > self.max_age_s:
             return {'source_state': 'stale', 'source': source, 'age_s': self.clock() - received}
         if source == 'odom':
@@ -146,7 +161,7 @@ def main():
         import rclpy
         from rclpy.qos import qos_profile_sensor_data
         from rclpy.executors import ExternalShutdownException
-        from nav_msgs.msg import Odometry
+        from nav_msgs.msg import Odometry, OccupancyGrid
         from geometry_msgs.msg import PoseStamped
         from sensor_msgs.msg import Imu, LaserScan
         # Loopback RPC keeps bounded, sampled access logging.
@@ -163,6 +178,10 @@ def main():
                                             ('scan', LaserScan, '/scan'), ('pose', PoseStamped, '/slam/pose')):
             subscriptions.append(node.create_subscription(message_type, topic,
                 lambda msg, source=source: snapshots.receive(source, msg), qos_profile_sensor_data))
+        from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
+        subscriptions.append(node.create_subscription(OccupancyGrid, '/map',
+            lambda msg: snapshots.receive('map', msg), QoSProfile(depth=1,
+                reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.TRANSIENT_LOCAL)))
         runner = AsyncRunner()
         server = ThreadingHTTPServer(('127.0.0.1', port), make_handler(backend, runner))
         server.daemon_threads = True

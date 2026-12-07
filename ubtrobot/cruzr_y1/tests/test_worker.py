@@ -23,6 +23,8 @@ class FakeBackend:
         if method == 'camera.capture_frame':
             return {'data_bytes':bytes(range(256))*1024,'width':256,'height':1024,
                     'encoding':'mono8','step':256,'source_stamp_ns':12345}
+        if method == 'mapping.grid':
+            return {'data_bytes':bytes([0,100,255,50]),'width':2,'height':2,'sequence':7}
         raise ValueError("unknown_method")
 
 
@@ -56,6 +58,11 @@ class WorkerRpcTests(unittest.TestCase):
         self.assertEqual(bytes(range(256))*1024,frame.pop('data_bytes'))
         self.assertEqual({'width':256,'height':1024,'encoding':'mono8','step':256,
                           'source_stamp_ns':12345},frame)
+
+    def test_binary_occupancy_grid_preserves_unknown_cells(self):
+        frame=self.client.call('mapping.grid')
+        self.assertEqual(bytes([0,100,255,50]),frame.pop('data_bytes'))
+        self.assertEqual({'width':2,'height':2,'sequence':7},frame)
 
     def test_binary_camera_rejects_truncated_or_oversized_frames(self):
         for raw in (b'\x00',struct.pack('!I',65537)):

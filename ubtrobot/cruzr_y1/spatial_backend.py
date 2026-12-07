@@ -79,6 +79,17 @@ class SpatialBackend:
                 return {'maps':[{k:m.get(k) for k in ('uuid','name','w','h','resolution','created_at','updated_at')} for m in self.maps()]}
             if action=='resolve_map':
                 m=self.find(params);return {'map_uuid':m['uuid'],'map_name':m.get('name')}
+            if action=='visual_map':
+                active=self.invoke('MapRepository','GetActiveMapUuid').get('value')
+                maps=self.maps()
+                uuid=params.get('map_uuid') or active
+                matches=[m for m in maps if m.get('uuid')==uuid]
+                if uuid and len(matches)!=1:raise ValueError('map_missing_or_ambiguous')
+                m=matches[0] if matches else None
+                return {'active_map_uuid':active,
+                        'map':{k:m.get(k) for k in ('uuid','name','w','h','resolution','origin','markers','virtual_walls')} if m else None,
+                        'maps':[{k:v.get(k) for k in ('uuid','name')} for v in maps],
+                        'tags':self.tags.list(uuid) if uuid and self.tags else []}
             if action in ('start_mapping','stop_mapping','load_map','delete_map','tag_place','untag_place'):
                 if params.get('confirm') is not True:raise ValueError('confirm=true required for map mutation')
             if action=='start_mapping':

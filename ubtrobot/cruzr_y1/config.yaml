@@ -65,6 +65,8 @@ plugins:
   controlled_spatial:
     enabled: true
     max_speed_mps: 0.5
+  spatial_map:
+    enabled: true
   base_servo:
     enabled: true
     expected_hz: 10

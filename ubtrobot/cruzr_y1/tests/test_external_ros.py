@@ -86,8 +86,10 @@ class ExternalReaderTests(unittest.TestCase):
         ros = SimpleNamespace(init=init, create_node=Mock(return_value=node),
                               spin=Mock(), try_shutdown=Mock())
         modules = {
-            'rclpy': ros, 'rclpy.executors': SimpleNamespace(ExternalShutdownException=type('ExternalShutdownException', (Exception,), {})), 'rclpy.qos': SimpleNamespace(qos_profile_sensor_data=object()),
-            'nav_msgs': SimpleNamespace(), 'nav_msgs.msg': SimpleNamespace(Odometry=object()),
+            'rclpy': ros, 'rclpy.executors': SimpleNamespace(ExternalShutdownException=type('ExternalShutdownException', (Exception,), {})),
+            'rclpy.qos': SimpleNamespace(qos_profile_sensor_data=object(),QoSProfile=Mock(),
+                ReliabilityPolicy=SimpleNamespace(BEST_EFFORT=1),DurabilityPolicy=SimpleNamespace(TRANSIENT_LOCAL=1)),
+            'nav_msgs': SimpleNamespace(), 'nav_msgs.msg': SimpleNamespace(Odometry=object(),OccupancyGrid=object()),
             'geometry_msgs': SimpleNamespace(), 'geometry_msgs.msg': SimpleNamespace(PoseStamped=object()),
             'sensor_msgs': SimpleNamespace(),
             'sensor_msgs.msg': SimpleNamespace(Imu=object(), LaserScan=object()),
@@ -97,7 +99,7 @@ class ExternalReaderTests(unittest.TestCase):
              patch('native_backend.NativeBackend', side_effect=lambda s:s), patch('external_ros.network_settings', return_value=('192.168.1.254', '192.168.1.4', 23)), \
              patch('http.server.ThreadingHTTPServer', return_value=http) as server:
             main()
-        self.assertEqual(['/odom', '/imu', '/scan', '/slam/pose'],
+        self.assertEqual(['/odom', '/imu', '/scan', '/slam/pose', '/map'],
                          [call.args[1] for call in node.create_subscription.call_args_list])
         self.assertEqual(('127.0.0.1', 18748), server.call_args.args[0])
         http.shutdown.assert_called_once()

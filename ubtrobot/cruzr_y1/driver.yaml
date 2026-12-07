@@ -23,6 +23,7 @@ cards:
   - { name: loco_state, type: sensor }
   - { name: battery, type: sensor }
   - { name: controlled_spatial, type: actuator }
+  - { name: spatial_map, type: actuator }
   - { name: lifting, type: actuator }
   - { name: chest_panel, type: actuator }
   - { name: model, type: resource }
