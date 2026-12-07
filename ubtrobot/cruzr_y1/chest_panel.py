@@ -57,14 +57,22 @@ class ChestPanelPlugin:
                     self.active = None
                     self.gate.release(task['id'])
             return {'state': 'idle', 'action_id': task['id'], **result}
+        # A vendor status RPC must not hold the lock a stop needs; the worker
+        # timeout is tens of seconds, and the canvas polls status while moving.
+        if action in ('start', 'info', 'status'):
+            try:
+                feedback = self.worker.call('chest_panel.status')
+            except Exception as exc:
+                return {'state': 'error', 'error': str(exc)}
+            with self.lock:
+                task, latest = self.active, self.latest
+            state = ('error' if task.get('finished') else 'moving') if task else 'idle'
+            return {'state': 'ready' if action == 'start' else state,
+                    'feedback': feedback,
+                    'action_id': task['id'] if task else None,
+                    'latest': latest}
         with self.lock:
             try:
-                if action in ('start', 'info', 'status'):
-                    state = ('error' if self.active.get('finished') else 'moving') if self.active else 'idle'
-                    return {'state': 'ready' if action == 'start' else state,
-                            'feedback': self.worker.call('chest_panel.status'),
-                            'action_id': self.active['id'] if self.active else None,
-                            'latest': self.latest}
                 if action not in ('open', 'close'):
                     raise ValueError('unknown_action')
                 _require_confirmation(args)

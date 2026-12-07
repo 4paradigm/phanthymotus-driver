@@ -131,16 +131,20 @@ class SpeakerPlugin:
                         raise ValueError('speaker_volume_must_be_0_to_100')
                     params['volume'] = value
                 return {'state': 'ready', **android_call('speaker.'+action, **params)}
+            # The hardware status RPC must not hold the lock stop needs.
+            if action == 'info':
+                with self.lock:
+                    session, error, topic = self.session, self.error, self.topic
+                    frames, rpc_ms, queued = self.frames, self.rpc_ms, self.buffer.qsize()
+                hardware = android_call('speaker.status') if session else {}
+                problem = error or hardware.get('error')
+                if session and hardware.get('alive') is not True:
+                    problem = problem or 'speaker_process_not_running'
+                return {'state': 'error' if problem else 'ready' if session else 'idle',
+                        'input_topic': topic, 'error': problem, 'frames_sent': frames, 'hardware':hardware,
+                        'queued_chunks': queued, 'push_rpc_ms': rpc_ms,
+                        'format': 'audio/pcm-16k'}
             with self.lock:
-                if action == 'info':
-                    hardware = android_call('speaker.status') if self.session else {}
-                    problem = self.error or hardware.get('error')
-                    if self.session and hardware.get('alive') is not True:
-                        problem = problem or 'speaker_process_not_running'
-                    return {'state': 'error' if problem else 'ready' if self.session else 'idle',
-                            'input_topic': self.topic, 'error': problem, 'frames_sent': self.frames, 'hardware':hardware,
-                            'queued_chunks': self.buffer.qsize(), 'push_rpc_ms': self.rpc_ms,
-                            'format': 'audio/pcm-16k'}
                 if action == 'stop': return self.stop()
                 if action != 'start': raise ValueError('unknown_speaker_action')
                 topic = args.get('input_topic')

@@ -212,3 +212,24 @@ for 150 ms, stop reports an unconfirmed outcome and retains ownership. The
 motion thread attempts stop after its in-flight drive returns. Drive requests
 carry an expiry and hardware watchdog; ownership is released only after
 stationary feedback confirms the terminal stop.
+
+Status reads never hold the lock cancellation needs. `info` / `status` on
+`lifting`, `chest_panel`, `speaker` and `base_drive` read card state under the
+lock, release it, and only then issue the vendor RPC — the shared worker
+timeout is 50 s and the canvas polls status while a joint is moving, so the old
+ordering postponed a stop for as long as one stalled status call ran (measured:
+3 s stall, 3 s stop). `lifting`'s hold RPC on the stop path is guarded like
+`chest_panel`'s, so a failed vendor call returns a card state with
+`terminal_confirmed: false` instead of escaping as a JSON-RPC error.
+
+### Tests
+
+```bash
+python3 -m pytest ubtrobot/cruzr_y1/tests -q     # 261 tests, from anywhere
+```
+
+`tests/conftest.py` puts this component and the repo root on `sys.path` (and on
+`PYTHONPATH`, for the subprocesses `test_camera` spawns). These tests cannot
+move into the repo-root `tests/` directory: that run flattens every driver onto
+one `sys.path` and this component has modules named `device`, `camera` and
+`cards` — `tests/test_s10_monitor_runtime.py` already imports a bare `device`.

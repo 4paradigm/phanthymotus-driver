@@ -11,7 +11,7 @@ from cards import BaseDrivePlugin, MotionGate
 from chest_panel import ChestPanelPlugin
 from lift import LiftPlugin
 from interaction import SpeakerPlugin
-from device import WorkerClient
+from device import WorkerClient, WorkerError
 
 spec = importlib.util.spec_from_file_location('revision_audio_host', Path(__file__).resolve().parents[1]/'deploy/android_worker.py')
 host = importlib.util.module_from_spec(spec)
@@ -95,6 +95,77 @@ class RevisionTests(unittest.TestCase):
                         self.assertTrue(stopped.is_set())
                     finally: release.set()
                     self.assertTrue(done.wait(2))
+
+    def test_stop_is_prompt_while_info_blocks_on_a_vendor_rpc(self):
+        """info held the same lock stop takes, across a worker timeout of 50s.
+
+        The canvas polls info while a joint is moving, so one stalled status
+        RPC used to postpone the whole stop path for as long as that RPC ran.
+        Every card is measured in one pass: a per-card subTest would report
+        only the first failure here, which is how three of the four stayed
+        hidden.
+        """
+        stalling = {'lift': 'lift.status', 'chest': 'chest_panel.status',
+                    'speaker': 'speaker.status', 'base': 'chassis.info'}
+        latency = {}
+        for kind, stalled_method in stalling.items():
+            entered, release = threading.Event(), threading.Event()
+
+            def call(method, _stalled=stalled_method, **args):
+                if method == _stalled:
+                    entered.set()
+                    release.wait(3)
+                return {'position': 0., 'alive': True, 'moving': False}
+
+            worker = Mock()
+            worker.call.side_effect = call
+            worker.health.side_effect = lambda: {'ok': True}
+            gate = MotionGate()
+            card = {'lift': lambda: LiftPlugin({}, worker, gate),
+                    'chest': lambda: ChestPanelPlugin(worker, gate),
+                    'speaker': lambda: SpeakerPlugin('test', None),
+                    'base': lambda: BaseDrivePlugin({}, worker, gate)}[kind]()
+            if kind == 'speaker':
+                card.session = 'a' * 32
+            reader = None
+            with (patch('interaction.android_call', side_effect=call)
+                  if kind == 'speaker' else patch.object(gate, 'owner', None)):
+                try:
+                    reader = threading.Thread(target=card.dispatch, args=('info', {}), daemon=True)
+                    reader.start()
+                    self.assertTrue(entered.wait(1), kind + ' info never reached the vendor RPC')
+                    started = time.monotonic()
+                    self.assertIsInstance(card.dispatch('stop', {}), dict)
+                    latency[kind] = time.monotonic() - started
+                finally:
+                    release.set()
+                    if reader is not None:
+                        reader.join(4)
+        self.assertEqual([], [kind for kind, seconds in latency.items() if seconds >= .3],
+                         'stop waited on a stalled info RPC: ' +
+                         ', '.join(f'{kind}={seconds:.2f}s' for kind, seconds in latency.items()))
+
+    def test_lift_stop_reports_a_failed_hold_rpc_instead_of_raising(self):
+        """The hold RPC sits outside the try, so it escaped as a JSON-RPC error.
+
+        chest_panel guards the same call; lift did not, and the interrupt hook
+        then got -32603 instead of a card state with terminal_confirmed False.
+        """
+        def call(method, **args):
+            if method == 'lift.hold':
+                raise WorkerError('vendor_unreachable')
+            return {'position': 0.}
+
+        worker = Mock()
+        worker.call.side_effect = call
+        card = LiftPlugin({}, worker, MotionGate())
+        card.active, card.cancelled, card.monitoring = 'cruzr_lift_test', threading.Event(), True
+        result = card.dispatch('stop', {})
+        self.assertEqual('error', result['state'])
+        self.assertIn('vendor_unreachable', result['error'])
+        self.assertEqual('cruzr_lift_test', result['action_id'])
+        self.assertIs(False, result['terminal_confirmed'])
+        self.assertEqual('unknown', result['physical_state'])
 
     def test_mic_batch_drains_available_audio_without_waiting_for_full_batch(self):
         capture=host.PcmCapture();capture.session='a'*32

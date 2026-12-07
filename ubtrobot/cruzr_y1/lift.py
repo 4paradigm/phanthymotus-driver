@@ -58,7 +58,11 @@ class LiftPlugin:
             if not ident:
                 return {'state': 'idle'}
             cancelled.set()
-            held = self.worker.call('lift.hold')
+            try:
+                held = self.worker.call('lift.hold')
+            except Exception as exc:
+                return {'state': 'error', 'error': str(exc), 'action_id': ident,
+                        'physical_state': 'unknown', 'terminal_confirmed': False}
             with self.lock:
                 if self.active != ident:
                     return {'state': 'error', 'error': 'lift_action_changed_during_stop'}
@@ -68,14 +72,24 @@ class LiftPlugin:
             return {'state': 'idle' if action == 'stop' else 'cancelling',
                     'action_id': ident, 'physical_state': 'holding_requested',
                     'terminal_confirmed': False, 'hold_position': held}
+        # A vendor status RPC must not hold the lock a stop needs; the worker
+        # timeout is tens of seconds, and the canvas polls info while moving.
+        if action in ('start', 'info', 'action_status'):
+            try:
+                if action == 'start' and self.limit_error:
+                    raise ValueError(self.limit_error)
+                position = self.worker.call('lift.status')
+            except Exception as exc:
+                return {'state': 'error', 'error': str(exc)}
+            with self.lock:
+                active, latest = self.active, self.latest
+            if action == 'start':
+                return {'state': 'ready', 'position': position}
+            return {'state': 'running' if active else 'idle', 'active': active,
+                    'limits_m': [self.low, self.high], 'limit_error': self.limit_error,
+                    'joint_mapping': lift_identity(), 'position': position, 'latest': latest}
         with self.lock:
             try:
-                if action == 'start':
-                    if self.limit_error:raise ValueError(self.limit_error)
-                    return {'state': 'ready', 'position': self.worker.call('lift.status')}
-                if action in ('info', 'action_status'):
-                    return {'state': 'running' if self.active else 'idle', 'active': self.active,
-                            'limits_m': [self.low, self.high], 'limit_error':self.limit_error, 'joint_mapping':lift_identity(), 'position': self.worker.call('lift.status'), 'latest': self.latest}
                 if action != 'set_position':
                     raise ValueError('unknown_action')
                 _require_confirmation(args)

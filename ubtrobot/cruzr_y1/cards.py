@@ -235,6 +235,10 @@ class BaseDrivePlugin:
 
     def _stop_hardware(self, owner):
         # Serialize with drive, but never block lifecycle cancellation on I/O.
+        # _drive takes _io_lock then _lock while this path holds _lock and wants
+        # _io_lock, so the timeout is what prevents a deadlock, not a tuning
+        # knob: on contention stop reports itself unconfirmed and keeps
+        # ownership rather than waiting.
         if not self._io_lock.acquire(timeout=.15):
             raise WorkerError('base_io_busy_stop_unconfirmed')
         try:
@@ -279,6 +283,17 @@ class BaseDrivePlugin:
     def dispatch(self, action, args):
         if action in ('stop', 'stop_move'):
             return self._stop_action(action)
+        if action == 'info':
+            # Three vendor RPCs must not hold the lock stop_move needs; nothing
+            # here reads mutable state, so the lock buys nothing either.
+            try:
+                return {'state': 'ready', 'worker': self._worker.health(),
+                        'chassis': self._worker.call('chassis.info'),
+                        'limits': {'max_linear_speed_mps': self._max_linear,
+                                   'max_angular_speed_deg_s': math.degrees(self._max_angular),
+                                   'watchdog_ms': self._watchdog_ms}}
+            except (ValueError, WorkerError) as exc:
+                return {'state': 'error', 'error': str(exc)}
         with self._lock:
             try:
                 if action in ("move", "move_relative"):
@@ -316,12 +331,6 @@ class BaseDrivePlugin:
                     return {'state':'moving','action_id':ident}
                 if action == 'start':
                     return {'state': 'ready'}
-                if action == 'info':
-                    return {'state': 'ready', 'worker': self._worker.health(),
-                            'chassis': self._worker.call('chassis.info'),
-                            'limits': {'max_linear_speed_mps': self._max_linear,
-                                       'max_angular_speed_deg_s': math.degrees(self._max_angular),
-                                       'watchdog_ms': self._watchdog_ms}}
                 return {'state': 'error', 'error': 'unknown_action:' + action}
             except (ValueError, WorkerError) as exc:
                 return {"state": "error", "error": str(exc)}
