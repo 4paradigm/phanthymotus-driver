@@ -90,6 +90,14 @@ Y1没有已验证的地图卸载、墙/轨道/区域/POI管理，以及天轶专
 
 ## 相机与传感器
 
+### 地图与点位持久化
+
+Y1地图本体由导航板原厂SLAM/MapRepository保存：stop_mapping调用CompleteMapping及SaveMap，驱动不把原厂base_map导出为Jetson上的STCM或SQLite。原厂底图的实际磁盘路径尚未核实，不能把Jetson数据目录当作地图本体备份。导航板地图数据被清除后，仅恢复tags.json不能恢复地图。
+
+驱动点位默认在Jetson `/opt/phanthy-motus/data/cruzr_y1/tags.json`，按地图UUID分组、原子替换保存；此路径经service.yml同路径挂载到主机，重建容器不丢。CRUZR_Y1_TAGS_PATH可覆盖位置，覆盖时需保证对应目录也有持久挂载。spatial_map当前只读显示，不把实时OccupancyGrid、显示轨迹或地图像素缓存落盘；轨迹停止/重启后不保留。
+
+与天轶不同：天轶把STCM地图导出到Jetson `/opt/phanthy-motus/data/maps/controlled_<map_name>.stcm`，地图索引及点位存 `/opt/phanthy-motus/data/controlled_spatial.db`，另有map-visuals等显示缓存。Y1复用原厂地图持久化，只在Jetson另存驱动点位；不共用天轶的数据库或文件格式。
+
 `camera`是多实例卡，实例字段device_path/channel仿RealMan RM75；仅包含头部/双腕RGB-D；左右ToF及前后双目在camera_left/right。config仅保存配置；start(instance_id)开启，stop(instance_id)停止该实例，stop不带ID停止全部；同一物理流引用计数，最后一个实例退出才停止本驱动启动的流。
 
 相机topic统一为 `/<ns>/<card>/<location>/<channel>`，全部使用英文/ASCII，不含画布实例ID。camera的位置为head、left_wrist、right_wrist；camera_left/right的位置为front、rear、tof，通道为rgb或depth。例如 `/<ns>/camera/head/rgb`、`/<ns>/camera_left/tof/depth`。实例ID只用于内部配置/启停；重复选择同一物理流共享一个采集、编码和发布者，停止其中一个不影响其他实例，最后一个退出才关闭。升级后需重新启停卡片以刷新topic_out，已有手动topic连线须重新绑定；不会修改画布。
