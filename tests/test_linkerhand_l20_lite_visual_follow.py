@@ -58,9 +58,11 @@ def make_plugin(sides=None, **changes):
 @pytest.fixture(autouse=True)
 def fake_bus(monkeypatch):
     FakeConnection.created.clear(); monkeypatch.setattr(vf, "L20LiteConnection", FakeConnection)
-def start(plugin, iid="card", side=None, topic="/pose2d"):
+def start(plugin, iid="card", side=None, topic="/pose2d", seed=True):
     if side: plugin.dispatch("config", {"instance_id": iid, "bound_side": side})
-    plugin._subscribe = lambda *_a, **_k: None; result = plugin.dispatch("start", {"instance_id": iid, "input_topic": topic}); assert result["state"] == "armed", result; return result
+    plugin._subscribe = lambda *_a, **_k: None; result = plugin.dispatch("start", {"instance_id": iid, "input_topic": topic}); assert result["state"] == "armed", result
+    if seed: plugin.accept(payload(side=plugin._streams[iid]["side"]), instance_id=iid)
+    return result
 def running(plugin, iid="card", side=None):
     start(plugin, iid, side); action = "execute" if plugin.__class__.__module__ == "visual_follow" else "resume"
     assert plugin.dispatch(action, {"instance_id": iid,
@@ -264,3 +266,18 @@ def test_deployed_watchdog_is_bounded_and_observation_age_is_measured():
 def test_future_timestamp_is_rejected_and_negative_age_is_not_clamped():
     plugin = make_plugin(); running(plugin); stream = plugin._streams["card"]; client = plugin._connections["card"]._client; assert not plugin.accept(payload(timestamp=time.time() + 5)); assert "future timestamp" in plugin._rejects[-1] and client.writes == []
     assert stream["sink_seq"] == 0 and not stream.get("obs_ages_ms"); assert plugin.accept(payload(curled=True, timestamp=time.time() + 0.02)); stats = plugin.dispatch("info", {})["obs_age_ms"]; assert stats["samples"] == 1 and stats["last"] < 0
+@pytest.mark.parametrize("stamp", [None, True, "now", 0, float("nan"), float("inf")])
+def test_required_capture_timestamp_is_validated_before_energizing(stamp):
+    plugin = make_plugin(); start(plugin, seed=False); client = plugin._connections["card"]._client; assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "error"; data = payload(); data.pop("timestamp")
+    if stamp is not None: data["timestamp"] = stamp
+    assert not plugin.accept(data); result = plugin.dispatch("execute", {"confirm_motion": True}); assert result["state"] == "error" and "timestamp" in result["error"]
+    assert result["input_contract"]["required"] == ["persons", "timestamp"] and not client.torques and not client.speeds and not client.writes; assert plugin.dispatch("info", {})["input_error"]; assert not plugin.accept(payload()) and not client.torques
+    assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "running"
+def test_expired_preflight_and_paused_samples_never_enable_motion():
+    plugin = make_plugin(); start(plugin); stream = plugin._streams["card"]; client = plugin._connections["card"]._client; stream["input_stamp_ms"] -= 1000; assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "error" and not client.torques
+    assert not plugin.accept(payload()) and stream["sink_seq"] == 0; assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "running"; plugin.dispatch("pause", {}); count = len(client.torques)
+    assert not plugin.accept(payload(curled=True)) and len(client.torques) == count; assert plugin.dispatch("resume", {"confirm_motion": True})["state"] == "running"
+def test_deployed_speed_vector_is_unchanged_and_contract_is_declared():
+    import yaml
+    cfg = yaml.safe_load((WORK / "config.yaml").read_text())["plugins"]["servo"]; plugin = make_plugin(**cfg); running(plugin); assert plugin._connections["card"]._client.speeds[-1] == [118,117,255,255,255,255,255,255,255,146]
+    declared = plugin.get_tool()["topic_in"][0]["contract"]; assert declared["id"] == "motus.pose2d.timestamped/1" and declared["required"] == ["persons", "timestamp"]

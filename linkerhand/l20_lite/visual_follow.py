@@ -7,12 +7,13 @@ from modbus_client import JOINT_COUNT
 from modbus_device import L20LiteConnection, confirm_motion_ok
 from pose2d_flexions import HAND_SLICES, pose2d_flexions
 PREFIX = "servo"; logger = logging.getLogger("linkerhand.l20_lite.servo")
+POSE_INPUT_CONTRACT = {"id": "motus.pose2d.timestamped/1", "format": "sensor/pose2d", "required": ["persons", "timestamp"], "timestamp": "finite positive Unix capture seconds; same host clock", "hands": "59 keypoints: body17, left21, right21; visible bound hand required", "validation": "live sample required before execute/resume energizes; no receive-time fallback"}
 FLEX_DESCRIPTOR = {"control_interface": "motus.control/1", "mode": "joint_position", "dof": 5,
     "joint_names": ["thumb", "index", "middle", "ring", "pinky"], "units": {"angle": "normalized"},
     "limits": {"lower": [0.0] * 5, "upper": [1.0] * 5, "max_delta_per_step": [1.0] * 5},
     "rate": {"max_hz": 20, "expected_hz": 10, "watchdog_ms": 1000, "max_obs_age_ms": 500}, "force_torque": None}
 FLEX_SOURCE = f"mcp__driver__{PREFIX}"; FLEXION_JOINTS = {"thumb": 0, "index": 2, "middle": 3, "ring": 4, "pinky": 5}; THUMB_GRASP_ONSET, THUMB_OPPOSE_SWAY, THUMB_OPPOSE_ROOT, THUMB_OPPOSE_ROLL = 0.35, 28, 132, 172
-THUMB_SPEED_SCALE = {0: 29.11 / 63.11, 1: 29.11 / 63.21, 9: 29.11 / 50.90}; MAX_VERIFIED_SPEED = 110; _LM_FINGER_TIPS, _LM_PALM = (8, 12, 16, 20), (0, 5, 9, 13, 17)
+THUMB_SPEED_SCALE = {0: 29.11 / 63.11, 1: 29.11 / 63.21, 9: 29.11 / 50.90}; MAX_BASE_SPEED = 110; _LM_FINGER_TIPS, _LM_PALM = (8, 12, 16, 20), (0, 5, 9, 13, 17)
 def joint_speeds(base: int) -> list: return [max(1, round(base * THUMB_SPEED_SCALE[i])) if i in THUMB_SPEED_SCALE else base for i in range(JOINT_COUNT)]
 def _raw_pose(values, name: str) -> list:
     if not isinstance(values, (list, tuple)) or len(values) != JOINT_COUNT: raise ValueError(f"{name} must contain {JOINT_COUNT} position values")
@@ -76,10 +77,8 @@ class VisualFollowPlugin:
     def __init__(self, hand, config: dict, ros2=None, gesture=None):
         self.hand, self.config, self._ros2 = hand, config, ros2; self._command_lock = getattr(hand, "_command_lock", threading.RLock()); hand._command_lock = self._command_lock; hand._servo = self
         self._lock = threading.RLock(); self._bindings, self._person_lock = {}, {}; self._connections, self._streams, self._nodes, self._topics = {}, {}, {}, {}; self._last_error, self._rejects = "", []
-        self.speed = self._setting(config.get("speed", MAX_VERIFIED_SPEED), "speed")
-        if self.speed > MAX_VERIFIED_SPEED:
-            raise ValueError(f"servo.speed {self.speed} exceeds the operator-verified maximum "
-                             f"{MAX_VERIFIED_SPEED}; higher values are not known safe for this thumb gearbox")
+        self.speed = self._setting(config.get("speed", MAX_BASE_SPEED), "speed")
+        if self.speed > MAX_BASE_SPEED: raise ValueError(f"servo.speed base must not exceed {MAX_BASE_SPEED}; speed_ratio is applied separately")
         self.speed_ratio = float(config.get("speed_ratio", 1.5))
         if self.speed_ratio not in (1.0, 1.5, 2.0, 2.5, 3.0): raise ValueError("speed_ratio must be 1.0/1.5/2.0/2.5/3.0")
         self.torque = self._setting(config.get("torque", 100), "torque"); self.max_hz = float(config.get("max_hz", 10))
@@ -133,7 +132,7 @@ class VisualFollowPlugin:
         schema["properties"]["confirm_motion"].update({"title": "运动确认", "enum": [False, True], "description": "选择 true 确认后开始或继续跟随；画布启动仅准备数据流"})
         schema.update({"x-is-dangerous": True, "x-hooks": {"on_interrupt_motion": {"action": "stop"}, "on_interrupt_all": {"action": "stop"}}})
         definition = tool(PREFIX, "actuator", "手部视觉连续跟随：把 0..1 的五指弯曲量按已标定姿态映射到 L20 Lite 原始关节位置。",
-                          schema, topic_in=[{"format": "sensor/pose2d", "desc": "pose 卡的人体骨架（hands:true 时含左右手 21 点）"}])
+                          schema, topic_in=[{"format": "sensor/pose2d", "desc": "Timestamped pose2d only: Unix capture timestamp required, hands:true", "contract": dict(POSE_INPUT_CONTRACT)}])
         definition.update({"title": "L20 Lite 视觉跟随", "multiInstance": True, "configSchema": {"type": "object", "properties": {"bound_side": {"type": "string", "enum": ["left", "right"], "scope": "instance", "title": "绑定灵巧手", "description": "这张卡绑定左手或右手；pose2d 里只有这只手的点在动时才驱动，另一只手不动"}}}})
         return definition
     def start(self): pass
@@ -223,7 +222,7 @@ class VisualFollowPlugin:
                     "control_stream": stream.get("sink").stats() if stream.get("sink") is not None else None,
                     "control_interface": dict(self._descriptor), "calibrated_sides": list(self._calibration), "last_target": stream.get("target"),
                     "last_flexions": stream.get("flexions"), "last_command_ms": stream.get("last_command_ms"),
-                    "obs_age_ms": _age_stats(stream.get("obs_ages_ms") or []),
+                    "obs_age_ms": _age_stats(stream.get("obs_ages_ms") or []), "input_contract": dict(POSE_INPUT_CONTRACT), "input_error": stream.get("input_error", "waiting for timestamped pose2d"),
                     "commands": stream.get("commands", 0), "rejects": list(self._rejects[-10:]), "error": self._last_error}
         if action == "stop": self._stop_streams(); return {"state": "idle", "torque_released": True}
         if action == "pause":
@@ -240,6 +239,8 @@ class VisualFollowPlugin:
                 if stream is None: return {"state": "error", "error": "请先连接 pose 并启动画布"}
                 if action == "resume" and not stream.get("activated"): return {"state": "error", "error": "尚未开始跟随，请选择开始跟随"}
                 if not stream.get("paused"): return {"state": "running", "side": stream["side"]}
+                stamp = stream.get("input_stamp_ms"); age = int(time.time()*1000) - stamp if stamp is not None else None
+                if stream.get("input_error") or age is None or not -self.future_tolerance_ms <= age <= self.max_obs_age_ms: return {"state": "error", "error": "Input contract not ready: " + (stream.get("input_error") or "no fresh timestamped pose2d"), "input_contract": dict(POSE_INPUT_CONTRACT)}
                 stream.update({"paused": False, "starved": False, "activated": True, "last_data_monotonic": time.monotonic()})
             try: self._energize(instance_id)
             except Exception:
@@ -264,7 +265,7 @@ class VisualFollowPlugin:
         except Exception as error: self._stop_streams(); return {"state": "error", "error": f"subscribe failed: {error}"}
         self._ownership(True)
         fields = "max_hz watchdog_ms max_step thumb_gain thumb_travel thumb_sway_travel thumb_roll_travel thumb_roll_lead angle_deadband_deg speed_ratio flexion_gain flexion_gamma fist_reference thumb_root_fist thumb_from_landmarks thumb_adaptive thumb_bias".split()
-        return {"state": "armed", "input": topic, "side": side, "message": "数据订阅已就绪；选择开始跟随并确认 true，手才上电",
+        return {"state": "armed", "input": topic, "side": side, "message": "Subscribed, torque off; waiting for timestamped pose2d contract validation before Start", "input_contract": dict(POSE_INPUT_CONTRACT),
                 **{key: getattr(self, key) for key in fields}, "thumb_observed_range": self._observed_thumb_range()}
     def _subscribe(self, topic, instance_id):
         from rclpy.node import Node
@@ -374,22 +375,26 @@ class VisualFollowPlugin:
             else: streams = {}
         if not streams: return False
         persons, pose_stamp = self._pose2d_persons(payload)
-        if not persons: self._reject("payload is not pose2d"); return False
+        if not persons:
+            for stream in streams.values(): stream["input_error"] = "requires persons[] and finite positive Unix capture timestamp"
+            self._reject("pose2d contract: persons[] and capture timestamp required"); return False
         wrote = False
         for instance_id, stream in streams.items():
-            if stream.get("paused"): continue
             now = time.monotonic()
             if now - stream["last_command_monotonic"] < 1.0 / self.max_hz: self._reject("throttled"); continue
             side = stream["side"]; person = self._select_person(instance_id, persons); kps = person.get("keypoints") if person else None
             if kps and len(kps) >= HAND_SLICES[side][1]: stream["hand_landmarks"] = list(kps[HAND_SLICES[side][0]:HAND_SLICES[side][1]])
             else: stream.pop("hand_landmarks", None)
-            side_flexions = pose2d_flexions(kps, side)
-            if not side_flexions: self._reject(f"pose2d: bound {side} hand not visible"); continue
+            try: side_flexions = pose2d_flexions(kps, side)
+            except (ValueError, TypeError, IndexError, OverflowError): side_flexions = {}
+            if not side_flexions: stream["input_error"] = f"bound {side} hand not visible or invalid"; self._reject(stream["input_error"]); continue
             values = [side_flexions.get(n, 0.0) for n in ("thumb", "index", "middle", "ring", "pinky")]; sink = stream.get("sink")
             if sink is None: self._reject("control sink not initialized"); continue
             age_ms = int(time.time() * 1000) - pose_stamp
-            if age_ms < -self.future_tolerance_ms:
-                self._reject(f"future timestamp: {-age_ms} ms ahead (tolerance {self.future_tolerance_ms})"); continue
+            if age_ms < -self.future_tolerance_ms or age_ms > self.max_obs_age_ms:
+                stream["input_error"] = f"future timestamp: {-age_ms} ms ahead" if age_ms < 0 else f"stale observation: {age_ms} ms"; self._reject(stream["input_error"]); continue
+            stream.update(input_error="", input_stamp_ms=pose_stamp)
+            if stream.get("paused"): continue
             stream["sink_seq"] = stream.get("sink_seq", 0) + 1
             outcome = sink.submit({"schema": "motus.control/1", "mode": "joint_position", "dof": 5, "values": values,
                 "source": FLEX_SOURCE, "priority": 50, "seq": stream["sink_seq"], "stamp_ms": pose_stamp,

@@ -11,6 +11,12 @@ releases torque; **Resume** requires confirmation and a previously activated
 session. `stop` stops all servo instances. Keep the hardware-specific open/fist
 calibration, gains, gamma, thumb travel and speed settings for this installation.
 
+**Required extension:** `topic_in[].contract` and `info().input_contract` declare `motus.pose2d.timestamped/1`:
+persons, finite positive Unix **capture** seconds, visible bound-hand slice. Generic pose2d without timestamps cannot activate servo.
+Transport remains sensor/pose2d for the existing pose card; Core is unchanged. Project start subscribes with torque off.
+Paused callbacks validate without submitting commands. Start/Resume refuses with visible `Input contract not ready` until a fresh compatible sample arrives.
+`info().input_error` reports missing/invalid/future/stale input; no receipt-time fallback. Show the hand before Start, fix input and retry. Paused samples never re-enable torque.
+
 ControlSink handles normalized-curl admission, freshness, arbitration and watchdog.
 Rate admission happens **before** submit: throttled frames do not advance sink
 state. After nonlinear mapping, actual positions are read and **all ten raw
@@ -24,7 +30,6 @@ and blocks restart until explicit motion ends. Confirmed Resume is required.
 Watchdog hold alone auto-recovers on fresh admitted data; five consecutive periods
 abort and tear down streams, requiring project start. Watchdog timing begins at
 the first admitted sample, not immediately on resume.
-
 ### Why the deployed `watchdog_ms` is 1000
 
 1000 ms is a budget from nominal pose 12 fps (~83 ms/frame) plus the 0.25 s hand
@@ -37,7 +42,7 @@ Old observations over 500 ms are dropped; TTL=`max(200,max_obs_age_ms)` is separ
 from the torque-hold window. This base sink has no future-tolerance option, so
 servo rejects timestamps more than 50 ms ahead before submission and reports
 their signed age rather than clamping to zero. Rejected future frames cannot
-advance sink sequence or write positions. Pause skips samples and watchdog ticks;
+advance sink sequence or write positions. Pause validates input without commands or watchdog ticks;
 stop tears down streams; neither auto-resumes. The 0.5 s timer releases torque
 at roughly 1.0–1.5 s silence, with abort after five consecutive periods.
 Residual risk: grip force persists until release; physical stop remains primary.
@@ -45,19 +50,18 @@ Residual risk: grip force persists until release; physical stop remains primary.
 Defaults: speed 110, multiplier 3.0, torque 100, max_hz 20, max_step 128,
 observation budget 500 ms, future tolerance 50 ms, watchdog 1000 ms. Speed,
 calibration, four-finger mapping and force settings are unchanged by compression.
+**110 is the base-setting cap, not a final safe-speed cap.** Current110×3.0 sends four fingers at255, thumb root/sway/roll at118/117/146.
+The operator requests this satisfactory profile unchanged; tests lock its exact vector. This installation-specific choice is not certification of protocol255 safety.
+No new safety measurement is claimed. Base/protocol caps and gear factors are unchanged; uncalibrated installations must not infer safety from255.
 
 ### Dependency and image-size cost
 
-The **whole PR** changes Dockerfile (required module COPYs), driver.yaml (card
-metadata) and requirements (`numpy==1.26.4`); later safety/formatting commits add
-no infrastructure changes. DDS/logging are unchanged. NumPy is not free:
+The **whole PR** changes Dockerfile (required COPYs), driver.yaml (metadata) and requirements (`numpy==1.26.4`);
+later safety/formatting commits add no infrastructure changes. DDS/logging are unchanged. NumPy is not free:
 release.261207.2134373's requirements layer is 17,236,917 compressed bytes
 (pyserial + NumPy), total compressed layers 278,932,281 bytes; neither is a
-NumPy-only delta or unpacked size. Scalar math is possible, but replacing
-NumPy float32 norms/dots/clipping may change rounding and calibrated targets;
-it is not a safe formatting-only substitution. Keep the verified geometry
-for this PR; a NumPy-free version needs separate numerical/hardware validation
-and maintainer approval of that trade-off versus the deliberate image cost.
+NumPy-only delta or unpacked size. Scalar math is possible, but replacing float32 norms/dots/clipping may change calibrated rounding.
+Keep verified geometry for this PR; a NumPy-free version needs separate numerical/hardware validation and maintainer approval of the image-cost trade-off.
 
 This is the active PhanthyMotus driver for the L20 Lite connected through a
 USB-RS485 adapter. It uses Modbus RTU at 115200 baud, 8N1. The configured
