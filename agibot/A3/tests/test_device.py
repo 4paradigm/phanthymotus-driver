@@ -2889,6 +2889,13 @@ class RpcDispatchTests(unittest.TestCase):
                 self.assertEqual(result["waypoint_id"], original["waypoint_id"])
             self.assertEqual(waypoints(spatial, {})["waypoints"], [])
 
+    def test_auto_charging_only_exposes_control_actions(self):
+        charging = find_plugin(self.plugins, "auto_charging")
+        schema = charging.get_tool()["inputSchema"]
+        self.assertEqual(schema["properties"]["action"]["enum"], ["charge_start", "charge_stop", "reset"])
+        with self.assertRaisesRegex(ValueError, "unknown action 'state'"):
+            charging.dispatch("state", {})
+
     def test_auto_charging_start(self):
         charging = find_plugin(self.plugins, "auto_charging")
         charging.dispatch("charge_start", {})

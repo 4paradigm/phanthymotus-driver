@@ -4917,7 +4917,6 @@ class AutoChargingPlugin:
         "charge_start": ([], "启动自主充电流程（导航至充电桩并插枪）"),
         "charge_stop": ([], "停止自主充电（导航中停止导航；充电中拔枪结束）"),
         "reset": ([], "失败复位（在 charge_stop 之后调用，恢复 Idle 状态）"),
-        "state": ([], "查询技能状态（skill_status 话题缓存）"),
     }
 
     TRIGGERS = {"charge_start": "AutoChargingCommand_START",
@@ -4954,8 +4953,6 @@ class AutoChargingPlugin:
                 if rejected:
                     return rejected
             return jsonable(self.nodes.rpc.auto_charging(self.TRIGGERS[action], "AutoChargingTrigger_AGENT"))
-        if action == "state":
-            return self.nodes.snapshot("skill_status") or {"state": "unknown"}
         raise ValueError(f"auto_charging: unknown action {action!r}")
 
 
