@@ -40,6 +40,14 @@ and `speaker_queue_ms: 400`. The queue must stay above the largest upstream burs
 Perception TTS sends a 5-frame (160 ms) prebuffer then paces in real time. Raise `speaker_buffer_ms`
 if playback crackles (underruns).
 
+Bursty input makes the queue swing between empty and one burst; that swing is not added delay. But
+when a burst arrives late the card bridges the gap with silence, and the audio after it stays that
+much later for good, since input and output run at the same rate. Over a browser-mic session these
+late bursts add up. The card therefore measures the standing backlog as the lowest queue depth over
+each second and drops whatever exceeds `speaker_jitter_ms` (default 64 ms), quietest frames first so
+pauses go before words; the remaining frames keep their order. `trimmed` in `info` counts them. Raise
+`speaker_jitter_ms` if trimming cuts audible audio on a jittery network; 0 drops every standing frame.
+
 ## Amplifier start-up
 
 The speaker amplifier is switched by the robot's `audio-amp.service`, which polls every 0.1 s for a running playback PCM and switches the amp off about 0.2 s after playback stops. On the robot the first word after a pause was lost (TTS "我是第四范式" played as "是第四范式"). With `speaker_keep_alive: true` (default) the card feeds silence whenever its queue is empty, so the playback PCM and the amplifier stay on while the card is started and no pre-roll is added. Only with `speaker_keep_alive: false` is playback that starts after a pause of more than 0.25 s preceded by `speaker_preroll_ms` (default 300 ms) of silence, so the amplifier is on before speech arrives; continuous audio gets no extra silence, and 0 disables it.

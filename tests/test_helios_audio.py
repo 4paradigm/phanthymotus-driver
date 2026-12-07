@@ -8,7 +8,7 @@ import time
 import pytest
 
 from common.vendor_runtime import DriverBundle
-from rokae.helios.audio import (AUDIO_FORMAT, FRAME_SAMPLES, HeliosMic, HeliosSpeaker,
+from rokae.helios.audio import (AUDIO_FORMAT, FRAME_MS, FRAME_SAMPLES, HeliosMic, HeliosSpeaker,
                                 pick_channel)
 
 
@@ -389,9 +389,11 @@ class RecordingStdin:
 
     def __init__(self, gated=False):
         self.writes = []
+        self.entered = 0  # writes started (a gated write blocks after this is counted)
         self.gate = threading.Semaphore(0) if gated else None
 
     def write(self, data):
+        self.entered += 1
         if self.gate is not None:
             self.gate.acquire()
         self.writes.append(bytes(data))
@@ -429,22 +431,74 @@ def test_speaker_keep_alive_feeds_silence_and_never_prepends_preroll():
     spk.dispatch("stop", {})
 
 
-def test_speaker_trims_a_standing_backlog_but_lets_bursts_through():
+def _frame(value):
+    return array.array("h", [value] * FRAME_SAMPLES).tobytes()
+
+
+def _write_one(spk, stdin, now, at):
+    """Let the writer finish its blocked write and start the next one at clock time `at`."""
+    entered = stdin.entered
+    now[0] = at
+    stdin.gate.release()
+    assert wait_for(lambda: stdin.entered > entered)
+
+
+def _gated_speaker():
     now = [0.0]
     stdin = RecordingStdin(gated=True)
     spk, ros, _ = speaker_with(stdin, clock=lambda: now[0])
     spk.dispatch("start", {"input_topic": "/a"})
-    frame = b"\x02\x00" * FRAME_SAMPLES
-    for _ in range(12):  # 384 ms waiting: above the 200 ms limit
-        ros.subscriptions["/a"](AUDIO_FORMAT, frame)
-    stdin.gate.release()  # first write: backlog noticed at t=0
-    assert wait_for(lambda: len(stdin.writes) == 1)
-    assert spk.dispatch("info", {})["trimmed"] == 0  # a burst is not trimmed at once
-    now[0] = 1.2
-    stdin.gate.release()
-    assert wait_for(lambda: len(stdin.writes) == 2)
+    assert wait_for(lambda: stdin.entered == 1)  # keep-alive silence blocked in write at t=0
+    return spk, ros, stdin, now
+
+
+def test_speaker_drops_a_standing_backlog_below_the_old_200_ms_limit():
+    # Each late browser burst is bridged with silence and leaves the audio that much later for
+    # good. A standing 160 ms backlog never crossed the old 200 ms trigger, so it stayed.
+    spk, ros, stdin, now = _gated_speaker()
+    for i in range(6):
+        ros.subscriptions["/a"](AUDIO_FORMAT, _frame(1000 + i))
+    t = 0.0
+    for i in range(6, 100):  # one frame in per frame out: the queue stands at 5 frames (160 ms)
+        t += FRAME_MS / 1000
+        _write_one(spk, stdin, now, t)
+        ros.subscriptions["/a"](AUDIO_FORMAT, _frame(1000 + i))
     info = spk.dispatch("info", {})
-    assert info["trimmed"] > 0 and info["queue_ms"] <= 100 and info["max_queue_ms"] >= 320
+    assert info["trimmed"] >= 2 and info["queue_ms"] <= 64 + FRAME_MS
+    for _ in range(110):
+        stdin.gate.release()
+    spk.dispatch("stop", {})
+
+
+def test_speaker_drops_the_quietest_frames_and_keeps_order():
+    spk, ros, stdin, now = _gated_speaker()
+    values = [1000, 1001, 5, 6, 7, 8, 9, 10, 11, 12, 1002, 1003]
+    for v in values:
+        ros.subscriptions["/a"](AUDIO_FORMAT, _frame(v))
+    _write_one(spk, stdin, now, 1.0)  # takes 1000; window restarts with 11 frames waiting
+    _write_one(spk, stdin, now, 2.1)  # takes 1001; 320 ms stood for 1.1 s: drop 8 frames to 64 ms
+    info = spk.dispatch("info", {})
+    assert info["trimmed"] == 8 and info["queue_ms"] == 64
+    for _ in range(40):
+        stdin.gate.release()
+    assert wait_for(lambda: len(stdin.writes) >= 5)
+    played = [array.array("h", w)[0] for w in stdin.writes if any(w)]
+    assert played == [1000, 1001, 1002, 1003]
+    spk.dispatch("stop", {})
+
+
+def test_speaker_lets_browser_bursts_through_untrimmed():
+    # 256 ms bursts every 256 ms: the queue swings from 224 ms to empty, which is not delay.
+    spk, ros, stdin, now = _gated_speaker()
+    t = 0.0
+    for burst in range(6):
+        for i in range(8):
+            ros.subscriptions["/a"](AUDIO_FORMAT, _frame(100 + burst * 8 + i))
+        for _ in range(8):
+            t += FRAME_MS / 1000
+            _write_one(spk, stdin, now, t)
+    info = spk.dispatch("info", {})
+    assert info["trimmed"] == 0 and info["max_queue_ms"] >= 224
     for _ in range(20):
         stdin.gate.release()
     spk.dispatch("stop", {})

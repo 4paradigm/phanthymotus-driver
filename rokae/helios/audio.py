@@ -15,7 +15,9 @@ audio.py, unitree): ALSA `arecord` / `aplay`, 16 kHz mono S16_LE, 32 ms frames
 Latency: capture uses 32 ms ALSA periods, so each frame is published as soon as
 it is recorded. Playback keeps the PCM running with silence while the card is
 started (the amplifier stays on, so no pre-roll silence is inserted in front of
-live audio), keeps a small ALSA buffer, and trims a backlog that persists. Audio
+live audio), keeps a small ALSA buffer, and drops the standing backlog that network
+jitter leaves behind (the lowest queue depth over each second, minus a small
+jitter cushion; the quietest frames go first). Audio
 callbacks run on their own executor thread, not the one shared with the camera,
 IMU and joint publishers.
 
@@ -43,8 +45,8 @@ SAMPLE_BYTES = 2              # S16_LE
 FRAME_MS = FRAME_SAMPLES * 1000 // SAMPLE_RATE  # 32 ms
 DEFAULT_SPEAKER_QUEUE_MS = 400   # > browser mic 256 ms bursts and TTS 160 ms prebuffer; oldest dropped beyond
 DEFAULT_SPEAKER_BUFFER_MS = 96   # aplay hardware buffer; the keep-alive keeps it fed, ALSA default is ~500 ms
-DEFAULT_SPEAKER_MAX_LATENCY_MS = 200  # a backlog above this for BACKLOG_TRIM_S is trimmed to half of it
-BACKLOG_TRIM_S = 1.0
+DEFAULT_SPEAKER_JITTER_MS = 64  # standing backlog kept as a cushion against late bursts; the rest is dropped
+BACKLOG_WINDOW_S = 1.0  # the standing backlog is the lowest queue depth seen over this window
 MIC_PERIOD_US = FRAME_SAMPLES * 1_000_000 // SAMPLE_RATE  # 32 ms periods: no 125 ms default batches
 MIC_BUFFER_US = 8 * MIC_PERIOD_US
 # The Helios amplifier is switched by audio-amp.service, which polls every 0.1 s for a running
@@ -306,6 +308,27 @@ def _volume_percent(value):
     return int(round(value))
 
 
+def _frame_peak(frame):
+    samples = array.array("h")
+    samples.frombytes(frame[:len(frame) - len(frame) % SAMPLE_BYTES])
+    return max(max(samples), -min(samples)) if samples else 0
+
+
+def _drop_quietest(q, count):
+    """Remove up to `count` audio frames from queue `q`, quietest first, keeping the order of the
+    rest (a dropped pause is inaudible, a dropped word is not). The stop sentinel is kept."""
+    with q.mutex:
+        frames = list(q.queue)
+        audio = [i for i, f in enumerate(frames) if f is not None]
+        drop = set(sorted(audio, key=lambda i: (_frame_peak(frames[i]), i))[:count])
+        if not drop:
+            return 0
+        q.queue.clear()
+        q.queue.extend(f for i, f in enumerate(frames) if i not in drop)
+        q.not_full.notify_all()
+    return len(drop)
+
+
 class HeliosSpeaker:
     PREFIX = "speaker"
 
@@ -327,9 +350,9 @@ class HeliosSpeaker:
         # amplifier stays on. Then no pre-roll has to be inserted in front of live audio, where it
         # would stay as a permanent delay (input and output run at the same rate).
         self._keep_alive = config.get("speaker_keep_alive", True) is not False
-        self._max_latency_ms = int(config.get("speaker_max_latency_ms", DEFAULT_SPEAKER_MAX_LATENCY_MS))
-        if not 2 * FRAME_MS <= self._max_latency_ms <= queue_ms:
-            raise ValueError(f"speaker_max_latency_ms must be {2 * FRAME_MS}-{queue_ms}")
+        self._jitter_ms = int(config.get("speaker_jitter_ms", DEFAULT_SPEAKER_JITTER_MS))
+        if not 0 <= self._jitter_ms <= queue_ms:
+            raise ValueError(f"speaker_jitter_ms must be 0-{queue_ms}")
         volume = config.get("speaker_volume")
         self._volume = None if volume is None else _volume_percent(volume)
         self._clock = clock
@@ -453,7 +476,7 @@ class HeliosSpeaker:
 
     def _write_loop(self, process, q):
         silence = bytes(FRAME_SAMPLES * SAMPLE_BYTES)
-        over_since = None
+        window_start = window_min = None
         while True:
             try:
                 data = q.get(timeout=FRAME_MS / 1000) if self._keep_alive else q.get()
@@ -465,24 +488,21 @@ class HeliosSpeaker:
                 break
             depth_ms = q.qsize() * FRAME_MS
             self._max_queue_ms = max(self._max_queue_ms, depth_ms)
-            # A backlog that persists (bursty input, clock drift) is a fixed delay from then on:
-            # trim it to half the limit once it has lasted BACKLOG_TRIM_S. Short bursts pass.
-            if depth_ms > self._max_latency_ms:
-                now = self._clock()
-                if over_since is None:
-                    over_since = now
-                elif now - over_since >= BACKLOG_TRIM_S:
-                    for _ in range(q.qsize() - self._max_latency_ms // 2 // FRAME_MS):
-                        try:
-                            if q.get_nowait() is None:
-                                q.put_nowait(None)
-                                break
-                        except queue.Empty:
-                            break
-                        self._trimmed += 1
-                    over_since = None
+            # Bursty input (the browser mic sends 256 ms at once) makes the queue swing between
+            # empty and one burst; that swing is not extra delay. But every burst that arrives late
+            # is bridged with silence, and from then on the audio stays that much later, since input
+            # and output run at the same rate. That standing delay is the lowest depth over a
+            # window: drop it down to the jitter cushion.
+            now = self._clock()
+            if window_start is None:
+                window_start, window_min = now, depth_ms
             else:
-                over_since = None
+                window_min = min(window_min, depth_ms)
+                if now - window_start >= BACKLOG_WINDOW_S:
+                    excess = (window_min - self._jitter_ms) // FRAME_MS
+                    if excess > 0:
+                        self._trimmed += _drop_quietest(q, excess)
+                    window_start, window_min = now, q.qsize() * FRAME_MS
             if self._out_channels == 2:
                 data = mono_to_stereo(data)
             now = self._clock()
