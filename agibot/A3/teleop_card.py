@@ -106,7 +106,9 @@ class TeleopPreviewCard:
                 from .teleop_executor import OfflineBus, OfflineExecutor
                 from .teleop_bridge import PreviewBridge
                 pipeline = (self.pipeline_factory or OfflinePipeline)(clock_id=self.clock_id, clock=self.clock)
-                executor = OfflineExecutor(OfflineBus(), clock=self.clock)
+                # Preview has no hardware output: late frames are measured,
+                # not used to pause the operator. Live gap handling is undecided.
+                executor = OfflineExecutor(OfflineBus(), clock=self.clock, gap_policy="record")
                 bridge = (self.bridge_factory or PreviewBridge)()
                 if self.cancel.is_set():
                     raise ValueError("preview_start_cancelled")

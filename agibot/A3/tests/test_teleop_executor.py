@@ -139,6 +139,40 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(len(self.bus.frames), 1)
         self.assertEqual(self.executor.status()["max_gap_ns"], 30_000_001)
 
+    def test_record_policy_counts_late_frames_without_pausing_or_catchup(self):
+        bus = OfflineBus()
+        executor = OfflineExecutor(bus, clock=lambda: self.now, gap_policy="record")
+        self.addCleanup(executor.close)
+        executor.arm(self.context)
+        executor.offer(self.target(1.))
+        self.now += 10_000_000
+        first = executor.tick()
+        self.now += 38_000_000
+        late = executor.tick()
+        self.assertIsNotNone(late)
+        self.assertEqual(executor.state, "simulating")
+        # dt capped at 20 ms: a 0.5 rad/s bound allows at most 0.01 rad.
+        self.assertLessEqual(late.positions[0]-first.positions[0], .01+1e-12)
+        self.assertEqual(executor.status()["gap_counts"],
+                         {"over_30ms": 1, "over_50ms": 0, "over_100ms": 0})
+        self.assertEqual(len(bus.frames), 2)
+
+    def test_record_policy_still_halts_on_target_expiry(self):
+        bus = OfflineBus()
+        executor = OfflineExecutor(bus, clock=lambda: self.now, gap_policy="record")
+        self.addCleanup(executor.close)
+        executor.arm(self.context)
+        executor.offer(self.target(deadline_ns=self.now+50_000_000))
+        self.now += 10_000_000
+        self.assertIsNotNone(executor.tick())
+        self.now += 45_000_000
+        self.assertIsNone(executor.tick())
+        self.assertEqual(executor.reason, "executor_target_expired")
+
+    def test_invalid_gap_policy_rejected(self):
+        with self.assertRaisesRegex(ValueError, "invalid_gap_policy"):
+            OfflineExecutor(OfflineBus(), gap_policy="ignore")
+
     def test_delayed_tick_sends_one_frame_with_capped_step(self):
         self.arm()
         self.executor.offer(self.target(1.))

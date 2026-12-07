@@ -94,9 +94,16 @@ class OfflineExecutor:
     INPUT_AGE_NS = 300_000_000
     FIRST_TARGET_WAIT_NS = 150_000_000
 
-    def __init__(self, bus, *, clock=time.monotonic_ns, velocity=.5, smoothing_sec=.12):
+    def __init__(self, bus, *, clock=time.monotonic_ns, velocity=.5, smoothing_sec=.12,
+                 gap_policy="halt"):
         if not isinstance(bus, OfflineBus):
             raise ValueError("offline_bus_required")
+        # "halt": a >30 ms gap stops the stream (reserved for later live use,
+        # pending vendor stop semantics). "record": preview only; the gap is
+        # counted and the next frame still uses dt <= 20 ms, never a catch-up.
+        if gap_policy not in ("halt", "record"):
+            raise ValueError("invalid_gap_policy")
+        self.gap_policy = gap_policy
         if type(velocity) not in (int, float) or not 0 < velocity <= 4.:
             raise ValueError("invalid_reference_velocity")
         if (type(smoothing_sec) not in (int, float) or not math.isfinite(smoothing_sec)
@@ -120,6 +127,8 @@ class OfflineExecutor:
         self.sent_count = self.missed_periods = 0
         self.max_gap_ns = 0
         self.max_lateness_ns = 0
+        # Gap distribution after the first emitted frame: >30, >50, >100 ms.
+        self.gap_counts = {"over_30ms": 0, "over_50ms": 0, "over_100ms": 0}
         self.has_emitted = False
         self.armed_ns = None
         self._thread = None
@@ -266,7 +275,8 @@ class OfflineExecutor:
                 if self.has_emitted:
                     self.max_gap_ns = max(self.max_gap_ns, gap)
                 if self.has_emitted and gap > self.MAX_GAP_NS:
-                    raise ValueError("executor_schedule_gap")
+                    if self.gap_policy == "halt":
+                        raise ValueError("executor_schedule_gap")
                 if not self.has_emitted and self.target is None and now-self.armed_ns >= self.FIRST_TARGET_WAIT_NS:
                     raise ValueError("executor_first_target_timeout")
                 if self.target is not None and now >= self.target.deadline_ns:
@@ -290,6 +300,7 @@ class OfflineExecutor:
                 self._halt(str(exc), "fault")
                 return None
             # Advance only after successful recording, never on a rejected write.
+            was_emitted = self.has_emitted
             self.reference, self.last_emit_ns = values, now
             self.has_emitted = True
             # Keep an absolute 10 ms phase. Scheduling the next frame at
@@ -298,6 +309,11 @@ class OfflineExecutor:
             self.max_lateness_ns = max(self.max_lateness_ns, now-self.next_due_ns)
             self.next_due_ns += ((now-self.next_due_ns)//self.PERIOD_NS+1)*self.PERIOD_NS
             self.max_gap_ns = max(self.max_gap_ns, gap)
+            if was_emitted:
+                for key, limit in (("over_30ms", 30_000_000), ("over_50ms", 50_000_000),
+                                   ("over_100ms", 100_000_000)):
+                    if gap > limit:
+                        self.gap_counts[key] += 1
             self.missed_periods += max(0, gap//self.PERIOD_NS-1)
             self.sent_count += 1
             self.state, self.reason = "simulating", None
@@ -346,6 +362,7 @@ class OfflineExecutor:
                     "authority_released": None, "sent_count": self.sent_count,
                     "missed_periods": self.missed_periods, "max_gap_ns": self.max_gap_ns,
                     "max_lateness_ns": self.max_lateness_ns,
+                    "gap_policy": self.gap_policy, "gap_counts": dict(self.gap_counts),
                     "waiting_first_target": self.lease is not None and not self.has_emitted,
                     "has_emitted": self.has_emitted,
                     "local_lease_held": self.lease is not None}

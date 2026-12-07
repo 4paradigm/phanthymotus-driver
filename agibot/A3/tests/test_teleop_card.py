@@ -150,6 +150,19 @@ class CardTests(unittest.TestCase):
         self.assertEqual(self.card.dispatch("start", {"input_topic": "/teleop/command", "mode": "live"})["state"], "error")
         self.assertIsNone(self.card.pipeline)
 
+    def test_preview_card_records_late_frames_instead_of_pausing(self):
+        self.engage()
+        self.finish_solve()
+        self.assertEqual(self.card.executor.gap_policy, "record")
+        self.input.now += 38_000_000
+        self.feedback()
+        self.frame(grips=(1., 1.))
+        self.card.step()
+        self.assertTrue(self.card.pipeline.session.engaged)
+        status = self.card.info()["reference_executor"]
+        self.assertEqual(status["gap_counts"]["over_30ms"], 1)
+        self.assertFalse(status["output_active"])
+
     def test_preview_result_never_claims_live_execution(self):
         self.engage()
         self.finish_solve()
