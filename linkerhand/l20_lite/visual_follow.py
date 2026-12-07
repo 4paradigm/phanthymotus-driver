@@ -124,7 +124,7 @@ class VisualFollowPlugin:
         for key in ("thumb_sway_travel", "thumb_roll_travel"):
             value = getattr(self, key)
             if value is not None and not 0.0 <= float(value) <= 1.0: raise ValueError(f"servo.{key} must be in 0..1")
-        props = (("fist_reference", .6, .05, 1.0, float), ("flexion_gain", 1.0, 1.0, 10.0, float), ("flexion_gamma", 1.0, .05, 2.0, float), ("angle_deadband_deg", 10.0, 0.0, 45.0, float), ("watchdog_ms", 600, 100, 5000, int), ("max_obs_age_ms", 500, 50, 5000, int))
+        props = (("fist_reference", .6, .05, 1.0, float), ("flexion_gain", 1.0, 1.0, 10.0, float), ("flexion_gamma", 1.0, .05, 2.0, float), ("angle_deadband_deg", 10.0, 0.0, 45.0, float), ("watchdog_ms", 600, 100, 5000, int), ("max_obs_age_ms", 500, 50, 5000, int), ("future_tolerance_ms", 50, 0, 500, int))
         for key, default, lo, hi, cast in props: setattr(self, key, _number(config.get(key, default), lo, hi, key, cast))
         self.deadband = self.angle_deadband_deg / 180.0
         self._descriptor = dict(FLEX_DESCRIPTOR)
@@ -431,8 +431,10 @@ class VisualFollowPlugin:
             values = [side_flexions.get(n, 0.0) for n in ("thumb", "index", "middle", "ring", "pinky")]
             sink = stream.get("sink")
             if sink is None: self._reject("control sink not initialized"); continue
+            age_ms = int(time.time() * 1000) - pose_stamp
+            if age_ms < -self.future_tolerance_ms:
+                self._reject(f"future timestamp: {-age_ms} ms ahead (tolerance {self.future_tolerance_ms})"); continue
             stream["sink_seq"] = stream.get("sink_seq", 0) + 1
-            age_ms = max(0, int(time.time() * 1000) - pose_stamp)
             outcome = sink.submit({"schema": "motus.control/1", "mode": "joint_position", "dof": 5, "values": values,
                 "source": FLEX_SOURCE, "priority": 50, "seq": stream["sink_seq"], "stamp_ms": pose_stamp,
                 "obs_stamp_ms": pose_stamp, "ttl_ms": max(200, self.max_obs_age_ms)})

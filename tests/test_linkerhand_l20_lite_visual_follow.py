@@ -500,3 +500,14 @@ def test_deployed_watchdog_is_bounded_and_observation_age_is_measured():
     stats = plugin.dispatch("info", {})["obs_age_ms"]
     assert stats["samples"] == 1 and 250 <= stats["last"] <= 700
     assert stats["max"] == stats["p99"] == stats["last"]
+
+
+def test_future_timestamp_is_rejected_and_negative_age_is_not_clamped():
+    plugin = make_plugin(); running(plugin)
+    stream = plugin._streams["card"]; client = plugin._connections["card"]._client
+    assert not plugin.accept(payload(timestamp=time.time() + 5))
+    assert "future timestamp" in plugin._rejects[-1] and client.writes == []
+    assert stream["sink_seq"] == 0 and not stream.get("obs_ages_ms")
+    assert plugin.accept(payload(curled=True, timestamp=time.time() + 0.02))
+    stats = plugin.dispatch("info", {})["obs_age_ms"]
+    assert stats["samples"] == 1 and stats["last"] < 0

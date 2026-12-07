@@ -119,6 +119,8 @@ plugins:
     # info 的 obs_age_ms 记录实测帧龄(max/p99)，供真机复核后收紧。
     watchdog_ms: 1000
     max_obs_age_ms: 500
+    # 未来时间戳容忍：同主机同钟，正常应>=0；仅容纳调度抖动。超前超过此值即拒。
+    future_tolerance_ms: 50
     # 与上面的 hand 卡标定保持一致；这些值只适用于已确认的这对硬件。
     right_open_pose: [254, 254, 254, 254, 254, 254, 127, 126, 127, 254]
     right_fist_pose: [93, 255, 0, 0, 0, 0, 128, 128, 128, 255]
