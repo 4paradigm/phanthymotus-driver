@@ -92,12 +92,14 @@ stop latency require separate supervised acceptance.
 **Check zero** reads each configured arm's six joint angles, deviation from
 factory zero, and effective-limit violations, including during hand-guided
 teaching. **Return to zero** moves one selected arm to the SDK's six joint
-zeros at 1% speed. Use it after exiting teaching, with the arm already ready in
-CAN control, in range and idle, motion permission enabled, and the path clear.
-Move an out-of-range joint back inside its effective limit under on-site
-hand-guided supervision before commanding a return. This is a joint movement
-with existing arrival and Stop handling. It leaves encoder calibration and the
-gripper unchanged.
+zeros at 1% speed. With supported firmware, the same action holds the current
+pose and switches to CAN control if drag recording or playback has already
+stopped. Otherwise, put the arm in CAN control using the robot controls. The
+arm must have all six motors enabled and be in range and idle, with motion
+permission enabled and the path clear. Move an out-of-range joint back inside
+its effective limit under on-site hand-guided supervision before commanding a
+return. The existing arrival and Stop handling applies, and encoder calibration
+and the gripper stay unchanged.
 
 ## Three-view live video on ALOHA
 

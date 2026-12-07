@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import ANY, patch
 
 from agilex.piper.device import build_plugins
+from agilex.piper.intent_teaching import exit_teaching_and_hold
 from agilex.piper.runtime import PiperRuntime
 from agilex.piper.teach import TEACH, execute_target
 from agilex.piper.unified_control import UnifiedControlPlugin
@@ -585,6 +586,23 @@ class PiperTeachDualTests(unittest.TestCase):
         self.assertTrue(execute.call_args.kwargs['boundary_settling'])
         self.assertTrue(self.call('check_zero')['arms']['right']['at_zero'])
 
+    def test_return_zero_holds_selected_arm_then_moves_from_stopped_teaching(self):
+        sdk = self.sdk['right']
+        sdk.mode, sdk.teach = 'TEACHING_MODE(0x2)', 'STOP_RECORDING(0x2)'
+        start = sdk.raw
+        clock = FastClock()
+        with patch('agilex.piper.teach.exit_teaching_and_hold',
+                   side_effect=lambda *a, **kw: exit_teaching_and_hold(*a, **kw, clock=clock.now, sleep=clock.sleep)), \
+                patch('agilex.piper.teach.execute_target', side_effect=fast_execute):
+            result = self.call('return_zero', zero_arm='right', workspace_clear=True)
+
+        self.assertEqual(result['state'], 'completed')
+        self.assertEqual(sdk.mode, 'CAN_CTRL(0x1)')
+        self.assertEqual(sdk.calls[:3], [('firmware_query',), ('mode', 1, 1, 1, 0), ('joints', start)])
+        self.assertEqual(sdk.calls[-2:], [('mode', 1, 1, 1, 0), ('joints', (0,) * 6)])
+        self.assertTrue(all(call == ('joints', start) for call in sdk.calls[3:-2]))
+        self.assertEqual(self.sdk['left'].calls, [])
+
     def test_return_zero_rejects_unsafe_requests_before_sending_commands(self):
         with self.assertRaisesRegex(ValueError, 'one arm'):
             self.call('return_zero', zero_arm='both', workspace_clear=True)
@@ -598,7 +616,7 @@ class PiperTeachDualTests(unittest.TestCase):
         sdk.mode, sdk.teach = 'TEACHING_MODE(0x2)', 'START_RECORDING(0x1)'
         with self.assertRaisesRegex(RuntimeError, 'Teaching.*active'):
             self.call('return_zero', zero_arm='right', workspace_clear=True)
-        sdk.mode, sdk.teach = 'CAN_CTRL(0x1)', 'DISABLED(0x0)'
+        sdk.teach = 'STOP_RECORDING(0x2)'
         sdk.raw = (0, -181, -729, 0, 0, 0)
         with self.assertRaisesRegex(RuntimeError, 'Joint 2.*outside'):
             self.call('return_zero', zero_arm='right', workspace_clear=True)

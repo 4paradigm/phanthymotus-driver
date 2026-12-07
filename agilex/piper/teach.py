@@ -16,6 +16,7 @@ import time
 from common.vendor_runtime import action_schema, tool
 from agilex.piper.control import healthy, mode_name
 from agilex.piper.intent_motion import checked_state, fresh, joint_limit_violations
+from agilex.piper.intent_teaching import exit_teaching_and_hold
 from agilex.piper.path_capability import adapter_serial
 from agilex.piper.runtime import PiperRuntime
 from agilex.piper.user_motion import (
@@ -46,7 +47,8 @@ ACTIONS = {
     'preview_playback': ('Check playback start', ['trajectory'], 'Compare each recorded arm with its saved start pose.'),
     'play': ('Play', ['trajectory', 'workspace_clear'], 'Replay at low speed. Use Check playback start first.'),
     'check_zero': ('Check zero', [], 'Read joint angles, zero deviation and limit violations.'),
-    'return_zero': ('Return to zero', ['workspace_clear'], 'Move one arm to its six joint zero angles at low speed.'),
+    'return_zero': ('Return to zero', ['workspace_clear'],
+                    'Hold and exit stopped teaching when supported, then return one arm to zero at low speed.'),
     'pause': ('Pause', [], 'Pause at the next confirmed waypoint. Use Stop to interrupt a move.'),
     'resume': ('Resume', [], 'Continue from a confirmed pause.'),
     'stop_motion': ('Stop', [], 'Cancel playback or discard the unfinished recording.'),
@@ -483,9 +485,12 @@ class TeachCard:
         with self.runtime.operation(TEACH, 'return_zero'):
             self.runtime.require_motion_permission()
             driver = self._connect(side)
+            state = checked_state(driver, allow_teaching=True)
+            target = _joint_point(OFFICIAL_ZERO_JOINTS, driver.joint_bounds_deg(), side)
+            if state.control_mode.startswith('TEACHING_MODE'):
+                exit_teaching_and_hold(driver, require_permission=self.runtime.require_motion_permission)
             state = checked_state(driver, ready=True)
             require_controller_idle(driver)
-            target = _joint_point(OFFICIAL_ZERO_JOINTS, driver.joint_bounds_deg(), side)
             moved = state.joints_deg != target
             if moved:
                 execute_target(driver, target, PLAY_SPEED_PERCENT, 'joints',
