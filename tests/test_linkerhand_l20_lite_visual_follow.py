@@ -202,14 +202,14 @@ def test_start_disarms_and_resume_is_the_confirmation_gate():
 
     # Canvas renders the confirm_motion field for resume via x-action-params.
     # A missing or false confirmation must be refused; true energizes.
-    result = plugin.dispatch("resume", {"instance_id": "card1"})
+    result = plugin.dispatch("execute", {"instance_id": "card1"})
     assert result["state"] == "error", result
     assert "confirm" in result["error"]
     assert plugin._streams["card1"]["paused"] is True
-    result = plugin.dispatch("resume", {"instance_id": "card1",
+    result = plugin.dispatch("execute", {"instance_id": "card1",
                                         "confirm_motion": False})
     assert result["state"] == "error", result
-    result = plugin.dispatch("resume", {"instance_id": "card1",
+    result = plugin.dispatch("execute", {"instance_id": "card1",
                                         "confirm_motion": True})
     assert result["state"] == "running", result
     assert plugin._streams["card1"]["paused"] is False
@@ -218,7 +218,7 @@ def test_start_disarms_and_resume_is_the_confirmation_gate():
 def test_accept_writes_a_clamped_command_and_rejects_wrong_data():
     plugin = make_plugin()
     client = start_with_fake_client(plugin)
-    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    plugin.dispatch("execute", {"instance_id": "card1", "confirm_motion": True})
     curl = dict(sample()["flexions"])
     curl["index"] = 1.0
     assert plugin.accept(sample(flexions=curl)) is True
@@ -236,7 +236,7 @@ def test_accept_writes_a_clamped_command_and_rejects_wrong_data():
 def test_watchdog_releases_torque_then_auto_resumes_on_fresh_data():
     plugin = make_plugin()
     client = start_with_fake_client(plugin)
-    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    plugin.dispatch("execute", {"instance_id": "card1", "confirm_motion": True})
     assert plugin.accept(sample()) is True
     stream = plugin._streams["card1"]
     # Watchdog silence is now owned by the shared ControlSink; advance its
@@ -264,7 +264,7 @@ def test_watchdog_releases_torque_then_auto_resumes_on_fresh_data():
 def test_pause_releases_torque_and_resume_needs_confirmation():
     plugin = make_plugin()
     client = start_with_fake_client(plugin)
-    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    plugin.dispatch("execute", {"instance_id": "card1", "confirm_motion": True})
     assert plugin.accept(sample()) is True
     assert plugin.dispatch("pause", {"instance_id": "card1"})["state"] == "paused"
     assert client.torques[-1] == [0] * 10
@@ -294,7 +294,7 @@ def test_resume_accepts_canvas_string_confirmation():
     plugin._subscribe = lambda topic, instance_id=None: None
     plugin.dispatch("start", {"instance_id": "card1",
                               "input_topic": "/actucore/handdrive/keypoints"})
-    result = plugin.dispatch("resume", {"instance_id": "card1",
+    result = plugin.dispatch("execute", {"instance_id": "card1",
                                         "confirm_motion": "true"})
     assert result["state"] == "running", result
 
@@ -308,7 +308,7 @@ def test_canvas_action_without_instance_id_finds_the_only_stream():
     plugin.dispatch("start", {"instance_id": "canvas-card-id",
                               "input_topic": "/actucore/handdrive/keypoints"})
     assert plugin.dispatch("info", {})["state"] == "armed"
-    result = plugin.dispatch("resume", {"confirm_motion": "true"})
+    result = plugin.dispatch("execute", {"confirm_motion": "true"})
     assert result["state"] == "running", result
     assert plugin._streams["canvas-card-id"]["paused"] is False
 
@@ -323,7 +323,7 @@ def test_throttled_frames_still_keep_watchdog_alive():
     """A 10 Hz source must not look dead just because write slots were missed."""
     plugin = make_plugin()
     start_with_fake_client(plugin)
-    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    plugin.dispatch("execute", {"instance_id": "card1", "confirm_motion": True})
     stream = plugin._streams["card1"]
     # Force every sample to be throttled, then advance past watchdog_ms.
     stream["last_command_monotonic"] = time.monotonic()
@@ -355,7 +355,7 @@ def test_thumb_is_fully_independent_of_four_fingers():
     p2._connection = connection
     p2._subscribe = lambda topic, instance_id=None: None
     p2.dispatch('start', {'instance_id': 'card1', 'input_topic': '/x'})
-    p2.dispatch('resume', {'instance_id': 'card1', 'confirm_motion': True})
+    p2.dispatch('execute', {'instance_id': 'card1', 'confirm_motion': True})
 
     # Thumbs-up: four fingers fully curled, thumb vision = 0 -> thumb stays open.
     payload = sample()
@@ -414,7 +414,7 @@ def test_deadband_ignores_jitter_but_slow_drift_eventually_moves():
     p._connection = connection
     p._subscribe = lambda t, instance_id=None: None
     p.dispatch('start', {'instance_id': 'card1', 'input_topic': '/x'})
-    p.dispatch('resume', {'instance_id': 'card1', 'confirm_motion': True})
+    p.dispatch('execute', {'instance_id': 'card1', 'confirm_motion': True})
 
     base = sample()
     assert p.accept(base) is True                    # first pose accepted
@@ -478,7 +478,7 @@ def test_per_finger_deadband_keeps_jittering_finger_frozen():
     p._connection = connection
     p._subscribe = lambda t, instance_id=None: None
     p.dispatch('start', {'instance_id': 'card1', 'input_topic': '/x'})
-    p.dispatch('resume', {'instance_id': 'card1', 'confirm_motion': True})
+    p.dispatch('execute', {'instance_id': 'card1', 'confirm_motion': True})
 
     base = sample()
     assert p.accept(base) is True
@@ -554,7 +554,7 @@ def test_accept_with_landmarks_drives_four_fingers_without_crashing():
     p._connection = connection
     p._subscribe = lambda topic, instance_id=None: None
     p.dispatch('start', {'instance_id': 'card1', 'input_topic': '/x'})
-    p.dispatch('resume', {'instance_id': 'card1', 'confirm_motion': True})
+    p.dispatch('execute', {'instance_id': 'card1', 'confirm_motion': True})
 
     payload = sample()
     payload['flexions'] = dict(payload['flexions'])
@@ -766,7 +766,7 @@ def test_shared_control_sink_owns_admission():
 
     plugin = make_plugin()
     client = start_with_fake_client(plugin)
-    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    plugin.dispatch("execute", {"instance_id": "card1", "confirm_motion": True})
     stream = plugin._streams["card1"]
     sink = stream["sink"]
     assert sink is not None and sink.descriptor.dof == 5
@@ -795,7 +795,7 @@ def test_exhibition_full_cycle_through_control_sink():
 
     # 1. start arms, resume with confirmation energizes.
     assert stream["paused"] is True
-    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    plugin.dispatch("execute", {"instance_id": "card1", "confirm_motion": True})
     assert plugin.accept(sample()) is True
     assert client.torques[-1] != [0] * 10
 
@@ -820,9 +820,9 @@ def test_exhibition_full_cycle_through_control_sink():
     # 4. pause releases; resume requires explicit confirmation and recovers.
     plugin.dispatch("pause", {"instance_id": "card1"})
     assert client.torques[-1] == [0] * 10
-    assert plugin.dispatch("resume", {"instance_id": "card1",
+    assert plugin.dispatch("execute", {"instance_id": "card1",
                                       "confirm_motion": False})["state"] == "error"
-    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    plugin.dispatch("execute", {"instance_id": "card1", "confirm_motion": True})
     stream["last_command_monotonic"] = 0.0
     assert plugin.accept(sample()) is True
     assert client.torques[-1] != [0] * 10
@@ -858,7 +858,7 @@ def test_pose2d_drives_bound_hand_and_rejects_the_other():
     """bound_side is a safety gate: only that hand's keypoints are used."""
     plugin = make_plugin(sides={"right": "/dev/fake"})
     client = start_with_fake_client(plugin)
-    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    plugin.dispatch("execute", {"instance_id": "card1", "confirm_motion": True})
     stream = plugin._streams["card1"]
     assert stream["side"] == "right"
 
@@ -884,7 +884,7 @@ def test_pose2d_missing_bound_hand_does_not_drive():
     """No hand keypoints at all -> no command (hand stays as-is)."""
     plugin = make_plugin(sides={"right": "/dev/fake"})
     client = start_with_fake_client(plugin)
-    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    plugin.dispatch("execute", {"instance_id": "card1", "confirm_motion": True})
     before = len(client.writes)
     payload = {"timestamp": __import__("time").time(), "count": 0,
                "image_size": [640, 480], "persons": []}
@@ -951,7 +951,7 @@ def test_pose2d_without_timestamp_is_rejected():
     """
     plugin = make_plugin(sides={"right": "/dev/fake"})
     client = start_with_fake_client(plugin)
-    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    plugin.dispatch("execute", {"instance_id": "card1", "confirm_motion": True})
     before = len(client.writes)
 
     good = _pose2d_payload(right_curl=1.0)
@@ -1043,7 +1043,7 @@ def test_servo_registers_connection_ownership_and_restart_rebuilds():
         "max_obs_age_ms": 500,
     })
     client = start_with_fake_client(plugin2)
-    plugin2.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    plugin2.dispatch("execute", {"instance_id": "card1", "confirm_motion": True})
     assert plugin2.accept(sample()) is True
     # Ownership registered and discovery sees the servo connection.
     assert owning.registered, "servo did not register connection ownership"
@@ -1055,7 +1055,7 @@ def test_servo_registers_connection_ownership_and_restart_rebuilds():
     assert not owning.registered, "ownership not released on stop"
     assert not plugin2._connections, "connections not cleared on stop"
     client2 = start_with_fake_client(plugin2)
-    plugin2.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    plugin2.dispatch("execute", {"instance_id": "card1", "confirm_motion": True})
     assert plugin2.accept(sample()) is True
     assert "card1" in plugin2._connections, "connection not rebuilt on restart"
 
@@ -1105,7 +1105,7 @@ def test_two_instances_isolate_their_input_streams():
         plugin.dispatch("config", {"instance_id": iid, "bound_side": side})
         assert plugin.dispatch("start", {"instance_id": iid,
                                          "input_topic": f"/pose/{side}"})["state"] == "armed"
-        plugin.dispatch("resume", {"instance_id": iid, "confirm_motion": True})
+        plugin.dispatch("execute", {"instance_id": iid, "confirm_motion": True})
     assert subscribed["cardL"] == "/pose/left"
     assert subscribed["cardR"] == "/pose/right"
 
@@ -1129,7 +1129,7 @@ def test_pose2d_landmarks_drive_thumb_opposition():
     """
     plugin = make_plugin(sides={"right": "/dev/fake"})
     client = start_with_fake_client(plugin)
-    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    plugin.dispatch("execute", {"instance_id": "card1", "confirm_motion": True})
     stream = plugin._streams["card1"]
     # Isolate the landmarks effect: the normal deadband would filter a small
     # thumb-only change, which is correct behaviour but not what this test
@@ -1164,7 +1164,7 @@ def test_second_start_is_idempotent_no_duplicate_node_or_torque_glitch():
     """A repeated start on a running instance must not rebuild state."""
     plugin = make_plugin(sides={"right": "/dev/fake"})
     client = start_with_fake_client(plugin)
-    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    plugin.dispatch("execute", {"instance_id": "card1", "confirm_motion": True})
     assert plugin.accept(sample()) is True
     torques_before = list(client.torques[-1])
     stream_before = plugin._streams["card1"]
@@ -1210,7 +1210,7 @@ def test_thumb_holds_last_value_while_range_not_learned():
     import visual_follow as vf
     plugin = make_plugin(sides={"right": "/dev/fake"})
     client = start_with_fake_client(plugin)
-    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    plugin.dispatch("execute", {"instance_id": "card1", "confirm_motion": True})
     stream = plugin._streams["card1"]
     stream["thumb_override"] = 0.4
     stream["thumb_w_lo"] = 0.50
@@ -1253,7 +1253,7 @@ def test_control_ttl_is_observation_budget_not_watchdog():
     """Command lease must not inherit the 5 s exhibition watchdog."""
     plugin = make_plugin(sides={"right": "/dev/fake"})
     client = start_with_fake_client(plugin)
-    plugin.dispatch("resume", {"instance_id": "card1", "confirm_motion": True})
+    plugin.dispatch("execute", {"instance_id": "card1", "confirm_motion": True})
     # Capture the actual envelope submitted to the sink.
     seen = {}
     sink = plugin._streams["card1"]["sink"]

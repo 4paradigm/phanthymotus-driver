@@ -1,7 +1,6 @@
 """L20 Lite visual servo: pose2d curls -> calibrated raw joint positions.
 Maps five curls onto open/fist calibration, clamps steps and writes Modbus positions. ControlSink owns admission, freshness,
-limits, watchdog and abort; only resume+confirm energizes; watchdog silence
-re-energizes on fresh data; stop/pause/write errors release torque."""
+limits, watchdog and abort; execute+confirm starts, resume continues after pause; watchdog recovers on fresh data; stop/pause/write errors release torque."""
 from __future__ import annotations
 import json, logging, math, threading, time
 from common.control import ControlSink, Verdict
@@ -147,16 +146,15 @@ class VisualFollowPlugin:
         schema = action_schema(
             {"start": (["input_topic"], "订阅手部弯曲量并待命（不通电、不驱动）；项目启动时由画布自动调用"),
              "stop": ([], "停止跟随并立即释放力矩"), "pause": ([], "暂停跟随并释放力矩；保留绑定"),
-             "resume": ([], "★上电并开始跟随；点击即启动，stop 用于紧急停止"),
+             "execute": (["confirm_motion"], "开始跟随；确认 true 后上电，需先启动画布"), "resume": (["confirm_motion"], "仅恢复已暂停的跟随"),
              "info": ([], "只读查看绑定、检测到的手、最近目标与拒绝原因"),
              "config": (["bound_side"], "绑定到左手或右手；保存配置不会运动")},
             {"confirm_motion": {"type": "boolean", "enum": [True, False], "description": "确认手及周围安全后选 true；只有 resume 需要"},
              "input_topic": {"type": "string", "description": "ROS2 话题，需连接上游 pose 卡的 sensor/pose2d 骨架输出（pose 需开 hands）"},
              "bound_side": {"type": "string", "enum": ["left", "right"]}, "instance_id": {"type": "string"}})
-        schema.update({"x-is-dangerous": True, "x-hooks": {"on_interrupt_motion": {"action": "stop"}, "on_interrupt_all": {"action": "stop"}},
-                       "x-workbench": {"entry": "resume"},
-                       "x-action-params": {"resume": {"params": ["confirm_motion"], "description": "勾选 true 确认安全后上电开始跟随"},
-                                           "start": {"params": ["input_topic"]}, "config": {"params": ["bound_side"]}}})
+        schema["properties"]["action"].update({"title": "跟随控制", "enum": ["execute", "pause", "resume", "start", "stop", "info", "config"], "oneOf": [{"const": a, "title": t} for a, t in (("execute", "开始跟随"), ("pause", "暂停跟随"), ("resume", "继续跟随（暂停后）"), ("start", "准备订阅"), ("stop", "停止"), ("info", "状态"), ("config", "配置"))]})
+        schema["properties"]["confirm_motion"].update({"title": "运动确认", "enum": [False, True], "description": "选择 true 确认后开始或继续跟随；画布启动仅准备数据流"})
+        schema.update({"x-is-dangerous": True, "x-hooks": {"on_interrupt_motion": {"action": "stop"}, "on_interrupt_all": {"action": "stop"}}})
         definition = tool(PREFIX, "actuator", "手部视觉连续跟随：把 0..1 的五指弯曲量按已标定姿态映射到 L20 Lite 原始关节位置。",
                           schema, topic_in=[{"format": "sensor/pose2d", "desc": "pose 卡的人体骨架（hands:true 时含左右手 21 点）"}])
         definition.update({"title": "L20 Lite 视觉跟随", "multiInstance": True,
@@ -232,12 +230,12 @@ class VisualFollowPlugin:
         return instance_id
     def dispatch(self, action: str, args: dict):
         args = dict(args or {}); raw_id = str(args.get("instance_id") or "")
-        instance_id = self._resolve_instance(raw_id) if action in ("pause", "resume", "info") else raw_id
+        instance_id = self._resolve_instance(raw_id) if action in ("execute", "pause", "resume", "info") else raw_id
         if action == "config":
             side = args.get("bound_side")
             if not instance_id or side not in ("left", "right"): raise ValueError("instance_id and bound_side (left/right) are required")
             with self._lock:
-                if instance_id in self._streams: raise RuntimeError("cannot change binding while following")
+                if instance_id in self._streams and self._bindings.get(instance_id) != side: raise RuntimeError("cannot change binding while following")
                 other = next((iid for iid, bound in self._bindings.items() if iid != instance_id and bound == side and iid in self._streams), None)
                 if other is not None: raise ValueError(f"{side} hand is already bound to another live card")
                 self._bindings[instance_id] = side
@@ -245,7 +243,7 @@ class VisualFollowPlugin:
         if action == "info":
             found = self.hand._discover()
             with self._lock: stream, side = dict(self._streams.get(instance_id) or {}), self._bindings.get(instance_id)
-            return {"state": ("armed" if stream.get("paused") else "running") if stream else "idle",
+            return {"state": (("paused" if stream.get("activated") else "armed") if stream.get("paused") else "running") if stream else "idle",
                     "bound_side": side, "detected_sides": list(found), "detected_count": len(found),
                     "topic": self._topics.get(instance_id, ""),
                     "topic_in": ([{"format": "sensor/pose2d", "topic": self._topics[instance_id]}] if instance_id in self._topics else []),
@@ -260,13 +258,15 @@ class VisualFollowPlugin:
                 if stream is None: return {"state": "idle", "message": "card is not running"}
                 stream["paused"] = True
             self._release(instance_id); return {"state": "paused", "torque_released": True}
-        if action == "resume":
-            if not confirm_motion_ok(args): return {"state": "error", "error": "resume requires confirm_motion: true"}
+        if action in ("execute", "resume"):
+            if not confirm_motion_ok(args): return {"state": "error", "error": f"{action} requires confirm_motion: true"}
             with self._lock:
                 stream = self._streams.get(instance_id)
-                if stream is None: return {"state": "idle", "message": "card is not running"}
-                stream.update({"paused": False, "starved": False, "last_data_monotonic": time.monotonic()})
-            self._energize(instance_id); return {"state": "running", "side": stream["side"]}
+                if stream is None: return {"state": "error", "error": "请先连接 pose 并启动画布"}
+                if action == "resume" and not stream.get("activated"): return {"state": "error", "error": "尚未开始跟随，请选择开始跟随"}
+                if not stream.get("paused"): return {"state": "running", "side": stream["side"]}
+                stream.update({"paused": False, "starved": False, "activated": True, "last_data_monotonic": time.monotonic()})
+            self._energize(instance_id); return {"state": "running", "side": stream["side"], "message": "跟随已启用，等待 pose 新鲜骨架；无数据请检查上游话题与 hands 配置"}
         if action != "start": return None
         with self._lock: existing = self._streams.get(instance_id)
         if existing is not None:
@@ -288,7 +288,7 @@ class VisualFollowPlugin:
         try: self._subscribe(topic, instance_id)
         except Exception as error: self._stop_streams(); return {"state": "error", "error": f"subscribe failed: {error}"}
         self._ownership(True)
-        return {"state": "armed", "input": topic, "side": side, "message": "已订阅并待命，手未通电；确认安全后执行 resume 开始跟随",
+        return {"state": "armed", "input": topic, "side": side, "message": "数据订阅已就绪；选择开始跟随并确认 true，手才上电",
                 "max_hz": self.max_hz, "watchdog_ms": self.watchdog_ms, "max_step": self.max_step, "thumb_gain": self.thumb_gain,
                 "thumb_travel": self.thumb_travel, "thumb_sway_travel": self.thumb_sway_travel,
                 "thumb_roll_travel": self.thumb_roll_travel, "thumb_roll_lead": self.thumb_roll_lead,
