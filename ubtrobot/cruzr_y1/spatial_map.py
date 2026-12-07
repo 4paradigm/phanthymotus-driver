@@ -49,6 +49,15 @@ def number(value):
     return float(value)
 
 
+def display_yaw(rotation):
+    """Y1 Localizer/Marker rotation is degrees; mapping geometry uses radians.
+
+    Convert by source contract, never by magnitude (small degree values are
+    still degrees). Stored tags and native navigation requests remain intact.
+    """
+    return math.radians(math.remainder(number(rotation), 360.))
+
+
 def line(a, b, z):
     x, y, bx, by = (number(v) for v in (a['x'], a['y'], b['x'], b['y']))
     count = min(500, max(1, math.ceil(math.hypot(bx-x, by-y)/.06)))
@@ -134,7 +143,7 @@ def payload(snapshot, pose, trajectory, geometry):
         try:
             native = pose['pose']
             robot = {'x':number(native['position']['x']), 'y':number(native['position']['y']),
-                     'yaw':number(native['rotation']), 'pose_available':True}
+                     'yaw':display_yaw(native['rotation']), 'pose_available':True}
         except (KeyError, ValueError, TypeError):
             pass
     tags = []
@@ -143,7 +152,7 @@ def payload(snapshot, pose, trajectory, geometry):
             try:
                 tags.append({'id':tag.get('id'), 'name':tag.get('name',''), 'source':source,
                              'x':number(tag['position']['x']), 'y':number(tag['position']['y']),
-                             'yaw':number(tag.get('rotation',0))})
+                             'yaw':display_yaw(tag.get('rotation',0))})
             except (KeyError, TypeError, ValueError):
                 continue
     if robot['pose_available'] and (not trajectory or math.hypot(robot['x']-trajectory[-1][0], robot['y']-trajectory[-1][1]) > .02):
@@ -161,6 +170,7 @@ def payload(snapshot, pose, trajectory, geometry):
     budget=MAX_POINTS-len(markers)-len(trail)
     points = points[::max(1, math.ceil(len(points)/budget))] + markers + trail
     meta = {'version':3, 'active_map':robot_map.get('name'), 'map_uuid':uuid,
+            'native_rotation_unit':'deg', 'display_yaw_unit':'rad',
             'runtime_active_map_uuid':snapshot.get('active_map_uuid'), 'maps':snapshot.get('maps',[]),
             'tags':tags, 'robot':robot, 'boundary':boundary, 'artifacts':artifacts,
             'trajectory_points':len(trajectory), 'grid_available':grid_error is None,

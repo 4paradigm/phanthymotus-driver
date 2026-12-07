@@ -58,7 +58,7 @@ class GeometryTests(unittest.TestCase):
         # renderer uses rotationY=-wireYaw and maps world +Y to screen -Z.
         for yaw in (0.,math.pi/2,math.pi,-math.pi/2,.7):
             with self.subTest(yaw=yaw):
-                p=pose();p['pose']['rotation']=yaw
+                p=pose();p['pose']['rotation']=math.degrees(yaw)
                 wire,_=payload(snapshot(),p,deque(),([],None,None))
                 wire_yaw=decode(wire)[0][2]
                 rotation=-wire_yaw
@@ -110,13 +110,37 @@ class GeometryTests(unittest.TestCase):
         wire,meta=payload(snapshot(),pose(),trajectory,map_geometry(saved_map(),grid()))
         header,decoded=decode(wire)
         self.assertAlmostEqual(1.2,header[0]);self.assertAlmostEqual(2.3,header[1])
-        self.assertAlmostEqual(-.5,header[2]);self.assertEqual(7,header[3])
+        self.assertAlmostEqual(-math.radians(.5),header[2]);self.assertEqual(7,header[3])
         self.assertEqual(meta,decoded)
         self.assertTrue(meta['robot']['pose_available'])
         self.assertEqual(['factory','jetson_driver'],[t['source'] for t in meta['tags']])
         self.assertEqual(1,len(trajectory))
         wire,_=payload(snapshot(),pose(),trajectory,([(1.,2.,0.)]*160001,None,None))
         self.assertLessEqual(decode(wire)[0][4],80000)
+
+    def test_reported_p0_p1_p2_native_degrees_convert_only_for_display(self):
+        from copy import deepcopy
+        s=snapshot()
+        s['map']['markers']=[]
+        s['tags']=[{'name':name,'position':{'x':x,'y':y},'rotation':angle} for name,x,y,angle in (
+            ('P0',-.007605754304677248,-.002483135089278221,359.9636608889905),
+            ('P1',-.36887499690055847,-.7577927112579346,266.1588220497117),
+            ('P2',-.47651150822639465,-.15316356718540192,179.43387794941066))]
+        original=deepcopy(s)
+        p=pose();p['pose']['rotation']=s['tags'][0]['rotation']
+        wire,meta=payload(s,p,deque(),([],None,None))
+        self.assertEqual(original,s)
+        expected=(-.0363391110095,-93.8411779502883,179.43387794941066)
+        for tag,angle in zip(meta['tags'],expected):
+            self.assertAlmostEqual(math.radians(angle),tag['yaw'])
+        self.assertAlmostEqual(-math.radians(expected[0]),decode(wire)[0][2],places=6)
+        self.assertGreater(math.cos(meta['tags'][0]['yaw']),.999)
+        self.assertLess(math.sin(meta['tags'][1]['yaw']),-.99)
+        self.assertLess(math.cos(meta['tags'][2]['yaw']),-.999)
+        # No radians/degrees guessing for values smaller than 2pi.
+        p['pose']['rotation']=1.
+        _,meta=payload(s,p,deque(),([],None,None))
+        self.assertAlmostEqual(math.pi/180,meta['robot']['yaw'])
 
     def test_untracked_wrong_map_and_bad_pose_are_never_current_position(self):
         for p in (pose(available=False),pose('other'),{},
