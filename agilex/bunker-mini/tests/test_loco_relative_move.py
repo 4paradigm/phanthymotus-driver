@@ -519,10 +519,11 @@ from unittest.mock import patch  # noqa: E402
 import pytest  # noqa: E402
 
 import device as device_module  # noqa: E402
+import protocol  # noqa: E402
 from bunker_servo import BunkerServo  # noqa: E402
 from device import BunkerMiniDevice, _acp_notify  # noqa: E402
 
-TRACK = 0.575
+TRACK = 0.47
 
 
 class SimCAN:
@@ -787,6 +788,91 @@ def test_closed_loop_move_completes_on_simulated_chassis():
     assert all(lease == 0.3 for _, _, lease in can.targets)
 
 
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("drop_left", "feedback_stale"),
+    ("drop_right_at_stop", "stop_unconfirmed"),
+    ("reset_during_move", "odom_reset"),
+    ("reset_at_stop", "odom_reset"),
+    (None, None),
+])
+def test_pulse_can_frames_determine_relative_action_result(monkeypatch, fault, reason):
+    import can as python_can
+    from collections import deque
+
+    scale = 200000.0
+
+    class Bus:
+        def __init__(self):
+            self.frames = deque()
+            self.lock = threading.Lock()
+            self.position = 0.0
+            self.vx = 0.0
+            self.drove = False
+            self.stopped = False
+            self.sent = []
+
+        def recv(self, timeout):
+            if not self.frames:
+                time.sleep(0.01)
+                with self.lock:
+                    self.position += self.vx * 0.01 * scale
+                    reset = (fault == "reset_during_move" and self.drove or
+                             fault == "reset_at_stop" and self.stopped)
+                    right = 0 if reset else 900000 + round(self.position)
+                    left = 900000 - round(self.position)
+                    states = [(protocol.SYSTEM_STATE_ID, bytes((0, 1, 0, 0, 0, 0, 0, 0)))]
+                    if not (fault == "drop_right_at_stop" and self.stopped):
+                        states.append((0x252, bytes(4) + right.to_bytes(4, "big", signed=True)))
+                    if not (fault == "drop_left" and self.drove):
+                        states.append((0x253, bytes(4) + left.to_bytes(4, "big", signed=True)))
+                    self.frames.extend(python_can.Message(arbitration_id=identifier, data=data,
+                                                          is_extended_id=False)
+                                       for identifier, data in states)
+            return self.frames.popleft()
+
+        def send(self, frame, timeout=None):
+            with self.lock:
+                assert frame.arbitration_id == protocol.MOTION_COMMAND_ID
+                self.vx = int.from_bytes(frame.data[:2], "big", signed=True) / 1000
+                self.sent.append(self.vx)
+                self.drove |= self.vx != 0
+                self.stopped |= (self.drove and self.vx == 0 and
+                                 not runtime.target_status()["active"])
+
+        def shutdown(self):
+            pass
+
+    bus = Bus()
+    monkeypatch.setattr(python_can, "Bus", lambda **kwargs: bus)
+    # Use the actual stop window: a missing side can be younger than the
+    # stale threshold early in that window, but it must not advance it.
+    monkeypatch.setattr(device_module, "STOP_WINDOW_S", 0.5)
+    runtime = device_module.BunkerCAN({"odometry_source": "pulse",
+                                      "wheel_pulses_per_meter": scale}, "can1")
+    device = make_device(runtime, stop_confirm_timeout_s=0.8)
+    runtime.start()
+    try:
+        deadline = time.monotonic() + 2
+        while runtime.snapshot()["wheel_odometry_seq"] == 0:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        with patch("device._acp_notify") as notify:
+            started = move(device, x=0.3)
+            action_id, status, result = run_to_end(device, notify, timeout=8)
+        assert action_id == started["action_id"]
+        assert result["commanded"] and bus.drove and bus.sent[-1] == 0, result
+        if fault is None:
+            assert status == "completed", result
+            assert result["stop_confirmed_by_feedback"] is True
+        else:
+            assert status == "error" and result["safety_reason"] == reason, result
+            assert device._relative_faulted
+            if fault.startswith("drop"):
+                assert result["stop_confirmed_by_feedback"] is False
+    finally:
+        runtime.stop()
+
+
 def test_cancel_before_worker_runs_never_commands_motion():
     device = make_device()
     with patch("device.threading.Thread", DeferredThread):
@@ -869,13 +955,16 @@ def test_shipped_config_and_driver_yaml_are_consistent():
     driver_dir = Path(__file__).resolve().parents[1]
     config = yaml.safe_load((driver_dir / "config.yaml").read_text(encoding="utf-8"))
     block = config["loco_relative_move"]
-    assert block["wheel_track_m"] == 0.0  # deliberately unmeasured Mini width
-    assert block["calibrated"] is False  # flip only after on-site calibration
+    assert block["wheel_track_m"] == TRACK
+    assert block["geometry_source"] == "manual_nominal"
+    assert block["calibrated"] is False
+    device = make_device(**block)
+    with patch("device.threading.Thread", DeferredThread):
+        assert move(device, x=0.3)["state"] == "moving"
     assert block["speed_m_s"] == 0.3 and block["yaw_speed_deg_s"] == 25
     assert block["position_tolerance_m"] == 0.08
     assert block["angle_tolerance_deg"] == 5
-    with pytest.raises(RuntimeError, match="wheel_track_m"):
-        _relative_settings(config)
+    assert _relative_settings(config)["wheel_track_m"] == TRACK
 
     metadata = yaml.safe_load((driver_dir / "driver.yaml").read_text(encoding="utf-8"))
     cards = {card["name"]: card["type"] for card in metadata["cards"]}

@@ -327,9 +327,24 @@ def test_pulse_counter_reset_rebases_instead_of_integrating_a_jump():
     can._receive_loop()
     snapshot = can.snapshot()
 
-    assert snapshot["wheel_odometry_raw"] == {"left_wheel_mm": 0,
-                                              "right_wheel_mm": 0}
+    assert snapshot["wheel_odometry_raw"] is None
+    assert snapshot["wheel_odometry_age_ms"] is None
     assert snapshot["wheel_pulse_rebases"] == 2
+
+
+def test_pulse_int32_wrap_preserves_small_travel_on_both_sides():
+    can = _pulse_can()
+    hi, lo = (1 << 31) - 1, -(1 << 31)
+    can._bus = FakeRxBus(can, [
+        _motor_frame(2, hi - 299), _motor_frame(3, lo + 300),
+        _motor_frame(2, lo + 300), _motor_frame(3, hi - 299),
+    ])
+
+    can._receive_loop()
+    snapshot = can.snapshot()
+
+    assert snapshot["wheel_odometry_raw"] == {"left_wheel_mm": 3, "right_wheel_mm": 3}
+    assert snapshot["wheel_pulse_rebases"] == 0
 
 
 def test_pulse_mode_without_a_calibrated_scale_refuses_to_start():

@@ -13,9 +13,7 @@ import protocol
 STATUS_TIMEOUT_S = 0.5
 COMMAND_HZ = 50.0
 
-# A single 0x252/0x253 frame may not carry more than this many pulses. At
-# 50 Hz and the chassis top speed that is well under one pulse-per-metre
-# millionth; anything larger is a reboot / counter reset, not travel.
+# Bound the shortest signed delta between consecutive motor position frames.
 ODOMETRY_PULSE_JUMP_LIMIT = 100_000
 
 
@@ -77,6 +75,8 @@ class BunkerCAN:
         self._right_motor = int(config.get("right_wheel_motor", 2))
         self._wheel_pulse_last: dict[int, int] = {}
         self._wheel_pulse_travel: dict[int, int] = {self._left_motor: 0, self._right_motor: 0}
+        self._wheel_pulse_pending: dict[int, float] = {}
+        self._wheel_pulse_at: dict[int, float] = {}
         self._wheel_pulse_rebases = 0
         self._wheel_odometry_can311: dict | None = None
         self._motor_state = {2: {}, 3: {}}
@@ -100,10 +100,11 @@ class BunkerCAN:
         self._requested_mode = None
 
     def start(self) -> None:
-        if self._odometry_source == "pulse" and self._pulses_per_meter <= 0:
+        if self._odometry_source == "pulse" and not (
+                math.isfinite(self._pulses_per_meter) and self._pulses_per_meter > 0):
             raise RuntimeError(
                 "odometry_source is 'pulse' but wheel_pulses_per_meter is not "
-                "set; calibrate it with a tape measure before starting")
+                "a positive finite number")
         import can
 
         self._bus = can.Bus(interface="socketcan", channel=self.interface,
@@ -167,12 +168,7 @@ class BunkerCAN:
                         self._motor_state[motor].update(decoded)
                         self._motor_state_at[motor] = now
                         if self._odometry_source == "pulse":
-                            self._accumulate_wheel_pulses(motor, decoded)
-                            travel = self._pulse_odometry()
-                            if travel is not None:
-                                self._wheel_odometry = travel
-                                self._wheel_odometry_at = now
-                                self._wheel_odometry_seq += 1
+                            self._update_pulse_odometry(motor, decoded, now)
                 elif frame.arbitration_id in protocol.MOTOR_LOW_STATE_IDS:
                     motor = frame.arbitration_id - 0x260
                     with self._lock:
@@ -373,13 +369,11 @@ class BunkerCAN:
             time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
         return self.stop_motion()
 
-    def _accumulate_wheel_pulses(self, motor: int, decoded: dict) -> None:
-        """Integrate one motor's position counter into per-side travel.
+    def _update_pulse_odometry(self, motor: int, decoded: dict, now: float) -> None:
+        """Integrate one motor frame, but publish only a new bilateral sample.
 
-        Called with self._lock held. The first frame only establishes the
-        baseline; a jump larger than any physically possible single frame is
-        treated as a counter reset (chassis reboot) and rebased instead of
-        being integrated as travel.
+        Called with self._lock held. Low-speed motor telemetry never updates
+        these timestamps. The pair is as old as its older constituent frame.
         """
         if motor not in self._wheel_pulse_travel:
             return
@@ -388,13 +382,23 @@ class BunkerCAN:
             return
         previous = self._wheel_pulse_last.get(motor)
         self._wheel_pulse_last[motor] = position
-        if previous is None:
-            return
-        delta = position - previous
-        if abs(delta) > ODOMETRY_PULSE_JUMP_LIMIT:
-            self._wheel_pulse_rebases += 1
-            return
-        self._wheel_pulse_travel[motor] += delta
+        self._wheel_pulse_at[motor] = now
+        if previous is not None:
+            # Adjacent samples across int32 wrap still have a small delta.
+            delta = (position - previous + (1 << 31)) % (1 << 32) - (1 << 31)
+            if abs(delta) > ODOMETRY_PULSE_JUMP_LIMIT:
+                self._wheel_pulse_rebases += 1
+                self._wheel_odometry = None
+                self._wheel_odometry_at = 0.0
+                self._wheel_pulse_pending.clear()
+                return
+            self._wheel_pulse_travel[motor] += delta
+        self._wheel_pulse_pending[motor] = now
+        if len(self._wheel_pulse_pending) == 2:
+            self._wheel_odometry = self._pulse_odometry()
+            self._wheel_odometry_at = min(self._wheel_pulse_pending.values())
+            self._wheel_odometry_seq += 1
+            self._wheel_pulse_pending.clear()
 
     def _pulse_odometry(self) -> dict | None:
         """Left/right wheel travel in mm, forward-positive, from pulses.
@@ -447,6 +451,11 @@ class BunkerCAN:
                 "odometry_source": self._odometry_source,
                 "wheel_odometry_can311": dict(self._wheel_odometry_can311) if self._wheel_odometry_can311 else None,
                 "wheel_pulse_rebases": self._wheel_pulse_rebases,
+                "wheel_pulse_age_ms": {
+                    side: int((now - self._wheel_pulse_at[motor]) * 1000)
+                    if motor in self._wheel_pulse_at else None
+                    for side, motor in (("left", self._left_motor), ("right", self._right_motor))
+                },
                 "motor_state": {motor: dict(value) for motor, value in self._motor_state.items()},
                 "motor_state_age_ms": {
                     motor: None if stamp == 0 else int((now - stamp) * 1000)

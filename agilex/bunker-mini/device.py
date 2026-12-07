@@ -127,7 +127,8 @@ def _relative_settings(config: dict) -> dict:
     block = config.get(RELATIVE_TOOL) or {}
     if not isinstance(block, dict):
         raise ValueError(f"{RELATIVE_TOOL} config must be a mapping")
-    unknown = set(block) - set(RELATIVE_DEFAULTS) - {"wheel_track_m", "calibrated", "safety"}
+    unknown = set(block) - set(RELATIVE_DEFAULTS) - {
+        "wheel_track_m", "calibrated", "geometry_source", "safety"}
     if unknown:
         raise ValueError(f"{RELATIVE_TOOL}: unknown config keys {sorted(unknown)}")
     settings = {**RELATIVE_DEFAULTS, **{k: v for k, v in block.items()
@@ -137,7 +138,7 @@ def _relative_settings(config: dict) -> dict:
     if track is None or track <= 0:
         raise RuntimeError(
             f"{RELATIVE_TOOL}.wheel_track_m is not configured (> 0 required); "
-            "calibrate the effective track width before moving")
+            "provide the chassis track-center spacing before moving")
     if scale is None or not 0.5 <= scale <= 1.5:
         raise ValueError(f"{RELATIVE_TOOL}.distance_scale must be in [0.5, 1.5]")
 
@@ -174,6 +175,10 @@ def _relative_settings(config: dict) -> dict:
     # Validate safety settings now, before any CAN traffic.
     MotionSafety(out["speed_m_s"], math.radians(out["yaw_speed_deg_s"]), out["safety"])
     out["calibrated"] = block.get("calibrated") is True
+    source = block.get("geometry_source")
+    if source not in (None, "manual_nominal"):
+        raise ValueError(f"{RELATIVE_TOOL}.geometry_source must be 'manual_nominal' when set")
+    out["geometry_source"] = source
     return out
 
 
@@ -503,7 +508,7 @@ class BunkerMiniDevice:
             "position after turning and corrects up to two times. Completes only when "
             "within 8 cm and 5 degrees and the stop is confirmed by fresh feedback. "
             "Stops and latches on stale feedback, odometry jumps, overspeed, CAN "
-            "watchdog cancellation, control-mode loss or e-stop. Requires a calibrated "
+            "watchdog cancellation, control-mode loss or e-stop. Requires a configured "
             "wheel_track_m. Reverse is not exposed: use angle=180 to turn around, or "
             "base_drive for short open-loop backing. bunker_servo stays paused afterwards.")
         return tool(RELATIVE_TOOL, "actuator", description, schema)
@@ -520,11 +525,12 @@ class BunkerMiniDevice:
         if action == "stop_move":
             return self._stop_relative()
         if action == "info":
-            calibrated = (self.config.get(RELATIVE_TOOL) or {}).get("calibrated") is True
+            config = self.config.get(RELATIVE_TOOL) or {}
             return {"state": "moving" if self._relative_active()
                     else "faulted" if self._relative_faulted else "idle",
                     "faulted": self._relative_faulted,
-                    "calibrated": calibrated,
+                    "calibrated": config.get("calibrated") is True,
+                    "geometry_source": config.get("geometry_source"),
                     "last_result": self._relative_last_result}
         if action != "move":
             raise ValueError(f"unknown {RELATIVE_TOOL} action: {action}")
@@ -539,11 +545,8 @@ class BunkerMiniDevice:
             return {"error": f"{RELATIVE_TOOL} is faulted; call stop_move to confirm "
                              "the stop and clear the fault before moving again"}
         settings = _relative_settings(self.config)  # fails closed without wheel_track_m
-        if not settings["calibrated"]:
-            return {"error": f"{RELATIVE_TOOL} is not calibrated; run the on-site "
-                             "track-width/distance calibration, set wheel_track_m/"
-                             "distance_scale and calibrated: true, then redeploy before "
-                             "calling move"}
+        if not settings["calibrated"] and settings["geometry_source"] is None:
+            return {"error": f"{RELATIVE_TOOL} is not calibrated and has no declared geometry source"}
 
         action_id = f"bunker_relative_{uuid4().hex[:12]}"
         stop_event, busy = self._reserve_move(
@@ -645,19 +648,22 @@ class BunkerMiniDevice:
                           faulted=self._relative_faulted)
         return {**result, "state": "idle"}
 
-    def _confirm_stopped(self, timeout_s: float = 2.0) -> bool:
+    def _confirm_stopped(self, timeout_s: float = 2.0, *, pulse_rebases=None) -> bool:
         """True once fresh track counters stay still for STOP_WINDOW_S.
 
         Uses raw counters (not the calibrated pose), so it also works after an
         odometry fault. A frozen sequence number never confirms.
         """
         deadline = time.monotonic() + timeout_s
-        reference = None  # (t, seq, left, right)
+        reference = None  # (t, seq, left, right, pulse_rebases)
         device_stop = getattr(self, "_stop", None)
         while time.monotonic() < deadline:
             if device_stop is not None and device_stop.is_set():
                 return False
             snapshot = self.can.snapshot()
+            rebases = snapshot.get("wheel_pulse_rebases", 0)
+            if pulse_rebases is not None and rebases != pulse_rebases:
+                raise OdomReset(rebases, "motor position counter reset during stop confirmation")
             now = time.monotonic()
             raw = snapshot.get("wheel_odometry_raw")
             age = snapshot.get("wheel_odometry_age_ms")
@@ -666,18 +672,22 @@ class BunkerMiniDevice:
             motion_age = snapshot.get("motion_state_age_ms")
             moving = motion_age is not None and motion_age <= FEEDBACK_FRESH_MS and \
                 abs(motion.get("linear_velocity_m_s") or 0.0) > STOP_LINEAR_TOL_M_S
-            if not raw or age is None or age > FEEDBACK_FRESH_MS or seq is None or moving:
+            fresh = raw and age is not None and age <= FEEDBACK_FRESH_MS and seq is not None
+            if not fresh or moving:
+                if pulse_rebases is not None and not fresh:
+                    return False
                 reference = None
             else:
                 left, right = raw["left_wheel_mm"], raw["right_wheel_mm"]
-                if reference is None:
-                    reference = (now, seq, left, right)
+                if reference is None or reference[4] != rebases:
+                    reference = (now, seq, left, right, rebases)
                 else:
                     d_left, d_right = left - reference[2], right - reference[3]
                     if abs(d_left) > STOP_WHEEL_TOL_MM or abs(d_right) > STOP_WHEEL_TOL_MM \
                             or abs(d_right - d_left) > STOP_DIFF_TOL_MM:
-                        reference = (now, seq, left, right)
-                    elif seq != reference[1] and now - reference[0] >= STOP_WINDOW_S:
+                        reference = (now, seq, left, right, rebases)
+                    elif seq != reference[1] and now - reference[0] >= STOP_WINDOW_S \
+                            and now - age / 1000.0 > reference[0]:
                         return True
             time.sleep(0.02)
         return False
@@ -692,7 +702,7 @@ class BunkerMiniDevice:
                 return tracker.update(snapshot, time.monotonic())
             if time.monotonic() >= deadline:
                 raise RelativeAbort("feedback_missing",
-                                    "no fresh wheel-odometry (0x311) feedback")
+                                    "no fresh bilateral wheel-odometry feedback")
             stop_event.wait(0.02)
         return None
 
@@ -764,7 +774,8 @@ class BunkerMiniDevice:
                 with self._motion_lock:
                     self.can.stop_motion()
                     target_started = False
-                stop_confirmed = self._confirm_stopped(settings["stop_confirm_timeout_s"])
+                stop_confirmed = self._confirm_stopped(
+                    settings["stop_confirm_timeout_s"], pulse_rebases=tracker.pulse_rebases)
                 if stop_event.is_set():
                     raise RelativeAbort("cancelled")
                 if not stop_confirmed:
@@ -783,6 +794,7 @@ class BunkerMiniDevice:
             reason, message = exc.reason, str(exc)
         except OdomReset as exc:
             reason, message = "odom_reset", str(exc)
+            stop_confirmed = False
         except FeedbackMissing as exc:
             reason, message = "feedback_missing", str(exc)
         except FeedbackInvalid as exc:
@@ -849,6 +861,8 @@ class BunkerMiniDevice:
             "distance_scale": settings["distance_scale"],
             "elapsed_s": round(time.monotonic() - started_at, 2),
         }
+        if settings["geometry_source"] is not None:
+            result["geometry_source"] = settings["geometry_source"]
         if controller is not None:
             error = controller.error
             result["phase"] = error.get("phase")

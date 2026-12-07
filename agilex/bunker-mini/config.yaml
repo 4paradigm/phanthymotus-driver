@@ -14,10 +14,8 @@ max_angular_deg_s: 60
 # from the motor position counters in 0x252/0x253 instead: those were
 # observed to track wheel rotation with two sides agreeing to within 1%.
 #
-# wheel_pulses_per_meter is required when odometry_source is "pulse"; the
-# driver refuses to start rather than silently report zero travel. Calibrate
-# it per unit: drive a measured straight line and divide the summed motor
-# pulses by the tape distance.
+# The Mini 2.0 manual describes the pulse field but gives no pulses/m value.
+# Keep the existing Mini 2.0 encoder conversion observed on 2026-12-02.
 odometry_source: "pulse"
 wheel_pulses_per_meter: 213973.0
 # Mirrored gearboxes: the left motor counts DOWN while driving forward, so
@@ -25,15 +23,11 @@ wheel_pulses_per_meter: 213973.0
 left_wheel_motor: 3
 right_wheel_motor: 2
 loco_relative_move:
-  # Mechanics / calibration. This is a Bunker Mini 2.0 (24 V system; the
-  # IP table's "Bunker Pro" label is wrong). wheel_track_m is required:
-  # missing or <= 0 rejects every move (fail closed). The shipped 0.0 is a
-  # deliberate "not measured yet" value; set the measured Mini track width
-  # and calibrated: true only after the on-site 360-degree / 2 m calibration.
-  # BUNKER_WHEEL_TRACK_M and BUNKER_DISTANCE_SCALE env vars override these
-  # for calibration runs.
-  wheel_track_m: 0.0
+  # Mini 2.0 manual §1.2: 570 mm overall width minus 100 mm track width.
+  # This gives nominal center spacing, not a slip-adjusted turning width.
+  wheel_track_m: 0.47
   distance_scale: 1.0
+  geometry_source: manual_nominal
   calibrated: false
   # Speeds (forward m/s, yaw deg/s); reverse is only used for small overshoot
   # corrections and is not exposed to callers.

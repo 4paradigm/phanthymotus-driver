@@ -117,8 +117,8 @@ forward velocity only; navigation has no measured yaw-rate feedback.
 `loco_relative_move` needs absolute left/right wheel travel. There are two
 sources, selected by `odometry_source` in `config.yaml`:
 
-- `can311` (default) — the documented `0x311` left/right track counters.
-- `pulse` — the motor position counters in `0x252` / `0x253`.
+- `can311` — the documented `0x311` left/right track counters.
+- `pulse` (shipped setting) — the motor position counters in `0x252` / `0x253`.
 
 **Use `pulse` on firmware that does not populate `0x311`.** On the unit tested
 on 2026-12-02 the `0x311` payload stayed at a constant `left=1 mm,
@@ -137,17 +137,17 @@ them in opposite senses as expected. Two things to know:
   `right_wheel_motor` (default 2) name which motor feeds which side;
   `left_wheel_mm` is built from the negated left counter so that forward is
   positive on both sides.
-- `wheel_pulses_per_meter` must be calibrated per unit: drive a measured
-  straight line and divide the summed motor pulses by the tape distance.
-  The 2026-12-02 unit measured ~214000 pulses/m. The driver **refuses to
-  start** in `pulse` mode if the scale is missing, rather than silently
-  report zero travel.
+- The manual specifies pulse counts but does not give a conversion to metres.
+  The shipped `wheel_pulses_per_meter: 213973.0` retains the conversion from
+  the 2026-12-02 Mini 2.0 capture. `pulse` requires a positive finite scale.
 
-A counter jump larger than any physically possible single frame (chassis
-reboot, counter reset) is discarded and rebased instead of being integrated
-as travel; `wheel_pulse_rebases` in the CAN snapshot counts how often that
-happened. `wheel_odometry_can311` still carries the raw `0x311` payload for
-diagnostics in either mode.
+Pulse odometry publishes a pair only after new high-speed frames arrive from
+both motors and timestamps it with the older frame. A signed 32-bit wrap is
+handled as a normal increment; an implausible delta invalidates the pair and
+increments `wheel_pulse_rebases`. An active relative action treats a changed
+reset count as an error, including during stop confirmation. A new standstill
+window requires fresh frames from both motors after a reset. The CAN snapshot
+includes `wheel_pulse_age_ms` per side and the raw `wheel_odometry_can311`.
 
 ## loco_relative_move (closed-loop relative move)
 
@@ -156,11 +156,7 @@ left/right wheel travel (see `odometry_source` above): go `x` metres forward
 in the starting body frame, settle, then turn by `angle` degrees. It is an
 atomic motion card, not
 navigation: no map, no absolute coordinates, no obstacle avoidance and no
-lateral motion. It was written for a **Bunker Mini 2.0** (24 V system; the
-IP-management table's "Bunker Pro" label is wrong for this chassis). The
-driver id and hardware model are unchanged. Confirm `battery.voltage_v`
-around 26.5 V at full charge; `wheel_track_m` must be calibrated for the
-actual chassis.
+lateral motion. The target chassis is **Bunker Mini 2.0** (24 V system).
 
 Actions:
 
@@ -192,10 +188,10 @@ instead of on its edge. Near the goal it never commands less than the creep
 speed (`min_speed_m_s`), so it does not sit in the drive dead band. If it cannot
 reach the aim band within 1.5 s while already inside the acceptance band, it
 holds there. `stop_lead_s` (default 0, off) predicts how far the base coasts
-after the last command; set it on site from the stopping-distance test.
+after the last command.
 The result includes `position_error_m`, `angle_error_deg`, `phase`, `target`,
 `iterations`, `stop_confirmed_by_feedback`, `safety_reason`,
-`odom_source: wheel_odometry`, `calibrated`, `wheel_track_m` and
+`odom_source: wheel_odometry`, `geometry_source`, `calibrated`, `wheel_track_m` and
 `distance_scale`.
 
 Safety. The control loop runs at 20 Hz with a 0.3 s CAN lease. The card
@@ -223,40 +219,22 @@ active-move flag:
 
 Configuration is in the `loco_relative_move` block of `config.yaml`:
 
-- `wheel_track_m` is required. If it is missing or not positive, every move
-  is refused rather than run on a guessed value. The shipped `0.0` is a
-  deliberate "not measured yet" value for the Mini 2.0; replace it with the
-  measured track width, not a value copied from another chassis.
-- `calibrated` ships as `false`, and `move` is refused until it is set to
-  `true` **and** the measured `wheel_track_m` / `distance_scale` are written
-  back. This prevents an uncalibrated chassis from reporting a false
-  `completed` against dead-reckoned track odometry.
-- Unknown keys are rejected.
-- `BUNKER_WHEEL_TRACK_M` and `BUNKER_DISTANCE_SCALE` override the file
-  values during calibration runs. Write the final values back to the file and
-  set `calibrated: true`.
-
-Calibration, on flat indoor ground:
-
-1. Sign check: when the robot drives forward, both counters increase; when it
-   turns left, the right counter increases and the left decreases.
-2. Effective track width: turn in place 360 degrees three times against an
-   external reference and set `W = (dR - dL) / (2 * pi)`. The three runs
-   should agree within 2%.
-3. Distance scale: drive 2 m three times, measure with a tape, and set
-   `distance_scale = measured / ((dL + dR) / 2)`. The runs should agree
-   within 1%; expect a value in 0.9-1.1.
-4. Turning dead band: command 5, 10, 15 and 20 deg/s and find the lowest rate
-   that turns reliably; adjust `min_yaw_speed_deg_s`.
-5. Stopping distance: brake from 0.3 m/s; it should be under 3 cm. Also time
-   how long the base keeps moving after a zero command at 0.08 m/s and at
-   10 deg/s, and use that as `stop_lead_s`. If the headings overshoot the
-   target by more than 1.5 degrees, increase it.
+- `wheel_track_m: 0.47` is nominal track-center spacing derived from the
+  [Bunker Mini 2.0 manual §1.2](https://kb.agilex.ai/s/agx-chassis-manual-cn-en/p/Y8C6aFpr9N):
+  570 mm overall width minus 100 mm track width, assuming the outer edges of
+  the tracks define the chassis width. `distance_scale` is `1.0`.
+- `geometry_source: manual_nominal` allows motion without on-site calibration
+  and leaves `calibrated: false` so the result identifies nominal geometry.
+  Missing or invalid geometry is rejected. Existing configurations can still
+  declare `calibrated: true` with a positive `wheel_track_m`.
+- Unknown keys are rejected. `BUNKER_WHEEL_TRACK_M` and
+  `BUNKER_DISTANCE_SCALE` are available for explicitly configured geometry.
 
 Limitations:
 
 - There is no IMU, so heading comes only from the track counters and drifts
-  with track slip. The tilt checks never trigger.
+  with track slip. The tilt checks never trigger. Reported residuals are
+  odometry estimates, not independently measured physical error.
 - Acceptance covers moves up to 2 m on flat indoor ground. 5 m, outdoor and
   low-friction runs are recorded only, not guaranteed.
 

@@ -101,6 +101,7 @@ class BunkerPoseTracker:
       ``wheel_odometry_raw``: {"left_wheel_mm": int, "right_wheel_mm": int}
       ``wheel_odometry_age_ms``: int | None
       ``wheel_odometry_seq``: int | None
+      ``wheel_pulse_rebases``: int (optional, monotonic reset count)
 
     ``now`` is monotonic seconds; it is injected so tests do not sleep.
     """
@@ -109,7 +110,7 @@ class BunkerPoseTracker:
                  max_delta_m: float = 1.0):
         self.wheel_track_m = _finite(wheel_track_m, "wheel_track_m")
         if self.wheel_track_m <= 0:
-            raise ValueError("wheel_track_m must be > 0 (calibrate it first)")
+            raise ValueError("wheel_track_m must be > 0")
         self.distance_scale = _finite(distance_scale, "distance_scale")
         if not 0.5 <= self.distance_scale <= 1.5:
             raise ValueError("distance_scale must be in [0.5, 1.5]")
@@ -119,6 +120,7 @@ class BunkerPoseTracker:
 
         self._initialized = False
         self._last_seq = None
+        self.pulse_rebases = 0
         self._last_left_mm = 0.0
         self._last_right_mm = 0.0
         self._generation = 0
@@ -128,6 +130,9 @@ class BunkerPoseTracker:
 
     def update(self, snapshot: dict, now: float | None = None) -> dict:
         now = time.monotonic() if now is None else _finite(now, "now")
+        rebases = snapshot.get("wheel_pulse_rebases", 0)
+        if self._initialized and rebases != self.pulse_rebases:
+            raise OdomReset(rebases, "motor position counter reset")
         raw = snapshot.get("wheel_odometry_raw")
         if not isinstance(raw, dict):
             raise FeedbackMissing("wheel_odometry_raw is missing")
@@ -154,6 +159,7 @@ class BunkerPoseTracker:
             raise FeedbackInvalid("wheel odometry timestamp is in the future")
 
         if not self._initialized:
+            self.pulse_rebases = rebases
             self._pose = self._new_pose(stamp, now)
             self._last_seq = seq
             self._last_left_mm = left_mm
