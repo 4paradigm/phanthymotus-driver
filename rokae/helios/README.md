@@ -69,7 +69,7 @@
 
 ### 相对移动
 
-`move` 先保持起始朝向平移 `x_m`（前）/ `y_m`（左），再转 `yaw_deg`（逆时针为正，最多 ±360°），刹停后检查终点，误差超过 3 cm 或 1.5° 时最多修正 5 次。`rotate` 原地转 `angle_deg`（等同只填 `yaw_deg` 的 `move`）。`status` 返回运动开关、限速、进行中的目标和上一次结果。`stop_move` 立即取消，打断（`on_interrupt_all` / `on_interrupt_motion`）也会调用它。
+`move` 先保持起始朝向平移 `x_m`（前）/ `y_m`（左），再转 `yaw_deg`（逆时针为正，最多 ±360°），刹停后检查终点，误差超过 3 cm 或 1.5° 时最多修正 5 次。每段平移沿固定方向逼近、越过目标即结束该段，不在段内反向（底盘响应有延迟，段内反向会左右来回振荡）；越过的部分在刹停后由下一次修正反向补回。逼近速度不超过“剩余距离 ÷ 响应时间”，响应时间按每段实测的“下发到开始移动”的延迟取 2.5 倍（0.8～3 s），结果中的 `response_delay_s` 为最近一次实测值。`rotate` 原地转 `angle_deg`（等同只填 `yaw_deg` 的 `move`）。`status` 返回运动开关、限速、进行中的目标和上一次结果。`stop_move` 立即取消，打断（`on_interrupt_all` / `on_interrupt_motion`）也会调用它。
 
 运动默认关闭：部署时设 `HELIOS_CHASSIS_MOTION_ENABLED=1`（或配置 `chassis_motion_enabled: true`）才接受 `move` / `rotate`；横移另需 `HELIOS_CHASSIS_ALLOW_LATERAL=1`（或 `chassis_allow_lateral: true`），否则卡片不显示 `y_m` 且拒绝非零横移。两个变量由 `deploy/service.yml` 透传，默认 0，例如 `curl -fsSL https://motus.phanthy.com/run-pr-image.sh | sudo HELIOS_CHASSIS_MOTION_ENABLED=1 HELIOS_CHASSIS_ALLOW_LATERAL=1 bash -s -- <镜像>`。位姿优先用激光定位（状态正常且置信度 ≥ 0.5），否则用轮式里程计，一次动作内不切换来源；反馈超过 0.3 s 未更新、整车异常等级非 0、5 s 无进展或超时都会停车并返回 `error`。完成结果含起止位姿、剩余误差（起始机体系）和 `stop_reason`。
 

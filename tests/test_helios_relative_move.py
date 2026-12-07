@@ -69,6 +69,36 @@ def test_reaches_the_target_in_the_starting_body_frame(x, y, yaw):
     assert result["stop_reason"] == "target_reached" and result["pose_source"] == "odometry"
 
 
+class DelayedBase(Base):
+    """Base that acts on a speed command only after a dead time, like the real chassis."""
+
+    def __init__(self, dead_s, **kwargs):
+        self.dead_s, self.pending = dead_s, []
+        super().__init__(**kwargs)
+
+    def send(self, vx, vy, wz):
+        self.pending.append((self.now + self.dead_s, (vx, vy, wz)))
+        return True
+
+    def sleep(self, dt):
+        while self.pending and self.pending[0][0] <= self.now:
+            self.command = self.pending.pop(0)[1]
+        super().sleep(dt)
+
+
+@pytest.mark.parametrize("dead_s", [0.5, 1.0])
+@pytest.mark.parametrize("x,y,yaw", [(0, -0.5, 0), (0.5, 0, 0), (0, 0.5, 90)])
+def test_delayed_base_converges_instead_of_oscillating(dead_s, x, y, yaw):
+    # On the robot, y=-0.5 went right, past the target, left, and kept swinging: the controller
+    # reversed as soon as it passed the target while the base was still answering older commands.
+    base = DelayedBase(dead_s, lag_s=0.5)
+    status, result = base.run(x, y, yaw)
+    assert status == "completed", result
+    assert result["corrections"] <= 2 and result["response_delay_s"] >= dead_s
+    forward, left = worker.rotate(base.x, base.y, -0.3)
+    assert math.hypot(forward - x, left - y) <= worker.POS_TOL
+
+
 def test_prefers_healthy_localization_and_ignores_a_low_confidence_fix():
     feedback = worker.Feedback(clock=lambda: 0.0)
     fix = dict(x=1.0, y=2.0, theta=0.1, timestamp_ns=1, status=0)

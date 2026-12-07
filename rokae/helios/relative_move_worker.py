@@ -22,7 +22,15 @@ CONFIDENCE_MIN = 0.5
 LINEAR_ACCEL, LINEAR_DECEL = 0.4, 0.25      # m/s²; 0.36 m/s measured to coast 0.12 m
 ANGULAR_ACCEL, ANGULAR_DECEL = math.radians(45), math.radians(29)
 MIN_LINEAR, MIN_ANGULAR = 0.02, math.radians(2)
-HEADING_GAIN = 1.5
+# The base answers a speed command only after a delay (wheel steering, motor wake, then the
+# feedback's own latency; #600 measured 0.75-0.98 s to start). Speed is capped at
+# remaining / RESPONSE_S so the distance covered before a new command takes effect stays inside the
+# remaining error, and the heading gain keeps gain x delay well below the pi/2 stability limit.
+# The delay is also measured each phase (first command to first motion) and the cap uses
+# RESPONSE_PER_DELAY times it, within [RESPONSE_S, RESPONSE_MAX_S].
+RESPONSE_S, RESPONSE_MAX_S, RESPONSE_PER_DELAY = 0.8, 3.0, 2.5
+HEADING_GAIN = 0.5
+CROSS_GAIN = 0.5           # 1/s, pulls the base back onto the line from start to target
 SETTLE_WINDOW_S, SETTLE_LIMIT_S = 0.3, 3.0
 SETTLE_M, SETTLE_RAD = 0.005, math.radians(0.4)
 STALL_S = 5.0              # covers motor wake-up and wheel steering before the base moves
@@ -94,6 +102,7 @@ class Controller:
         self.clock, self.sleep, self.period = clock, sleep, 1.0 / RATE_HZ
         self.source = self.start = self.target = self.pose = None
         self.corrections = 0
+        self.response_s, self.delay_s = RESPONSE_S, None
 
     def run(self, x, y, yaw_deg, timeout_s):
         self.deadline = self.clock() + timeout_s
@@ -131,6 +140,7 @@ class Controller:
             error = {"forward_m": round(forward, 4), "left_m": round(left, 4),
                      "yaw_deg": round(math.degrees(self._error()[1]), 2)}
         return {"stop_reason": reason, "pose_source": self.source, "corrections": self.corrections,
+                "response_delay_s": None if self.delay_s is None else round(self.delay_s, 2),
                 "start_pose": record(self.start), "final_pose": record(self.pose), "error": error}
 
     def _read(self):
@@ -157,27 +167,53 @@ class Controller:
         self.sleep(self.period)
 
     def _drive(self, remaining, command, tolerance, accel, decel, cap, floor):
+        """Approach along one fixed direction; never reverse inside a phase.
+
+        `remaining` is signed: it goes negative once the base passes the target, which ends the
+        phase. An overshoot is then settled and corrected by the next attempt in run(), so delayed
+        responses give a bounded number of corrections instead of a left-right limit cycle.
+        """
         speed, best, progress_at = 0.0, math.inf, self.clock()
+        first, commanded_at, measured = None, None, False
         while True:
             self._read()
             left = remaining()
             if left <= tolerance / 2:
                 return
+            first = left if first is None else first
+            if not measured and commanded_at is not None and first - left > tolerance / 2:
+                self.delay_s = self.clock() - commanded_at  # first command to first motion
+                self.response_s = max(RESPONSE_S, min(RESPONSE_MAX_S,
+                                                      RESPONSE_PER_DELAY * self.delay_s))
+                measured = True
             if best - left > tolerance / 4:
                 best, progress_at = left, self.clock()
             elif self.clock() - progress_at > STALL_S:
                 raise Stopped("no_progress")
-            speed = min(cap, speed + accel * self.period, math.sqrt(2 * decel * left))
+            speed = min(cap, speed + accel * self.period, math.sqrt(2 * decel * left),
+                        left / self.response_s)
+            if commanded_at is None:
+                commanded_at = self.clock()
+            if self.delay_s:  # creep slowly enough that the delay cannot carry it past tolerance
+                floor = max(floor / 4, min(floor, tolerance / (2 * self.delay_s)))
             self._command(*command(max(floor, speed)))
 
     def _translate(self, heading):
+        tx, ty = self.target[0], self.target[1]
+        dx, dy = tx - self.pose[0], ty - self.pose[1]
+        distance = math.hypot(dx, dy)
+        ux, uy = dx / distance, dy / distance  # fixed for this phase
+
+        def remaining():
+            return (tx - self.pose[0]) * ux + (ty - self.pose[1]) * uy
+
         def command(speed):
-            dx, dy = self.target[0] - self.pose[0], self.target[1] - self.pose[1]
-            distance = math.hypot(dx, dy)
-            vx, vy = rotate(dx / distance * speed, dy / distance * speed, -self.pose[2])
+            cross = (ty - self.pose[1]) * ux - (tx - self.pose[0]) * uy  # left of the line
+            lateral = max(-speed, min(speed, CROSS_GAIN * cross))
+            vx, vy = rotate(ux * speed - uy * lateral, uy * speed + ux * lateral, -self.pose[2])
             hold = HEADING_GAIN * (heading - self.pose[2])
             return vx, vy, max(-self.max_angular, min(self.max_angular, hold))
-        self._drive(lambda: self._error()[0], command, POS_TOL, LINEAR_ACCEL, LINEAR_DECEL,
+        self._drive(remaining, command, POS_TOL, LINEAR_ACCEL, LINEAR_DECEL,
                     self.max_linear, MIN_LINEAR)
 
     def _rotate(self):
