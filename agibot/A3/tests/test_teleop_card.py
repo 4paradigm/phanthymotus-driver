@@ -113,6 +113,42 @@ class CardTests(unittest.TestCase):
         self.assertIsNone(self.card.pipeline)
         self.assertEqual(self.bridges, [])
 
+    def test_solver_acceptance_and_actual_reference_install_are_separate_receipts(self):
+        self.engage()
+        self.finish_solve()
+        value = self.card.info()
+        self.assertTrue(value["last_installed_result"]["installed_in_reference_executor"])
+        self.assertEqual(value["last_installed_result"]["source_sequence"],
+                         self.card.executor.last_target_install["sequence"])
+
+    def test_scheduler_expiry_during_poll_cannot_rearm_old_session(self):
+        self.engage()
+        self.finish_solve()
+        # Submit a new candidate and make it ready while an older reference
+        # remains installed, matching the field sequence 1494 -> candidate 1500.
+        self.input.now += 10_000_000
+        self.feedback()
+        self.frame(grips=(1., 1.))
+        self.card.step()
+        deadline = time.monotonic()+2
+        while not self.card.pipeline.future.done() and time.monotonic() < deadline:
+            time.sleep(.001)
+        real_poll = self.card.pipeline.poll
+        installed_sequence = self.card.executor.target.token.sequence
+        def raced_poll():
+            result = real_poll()
+            self.assertTrue(result["accepted"])
+            self.input.now = self.card.executor.target.deadline_ns+1
+            self.card.executor.tick()
+            self.assertEqual(self.card.executor.state, "fault")
+            return result
+        with patch.object(self.card.pipeline, "poll", side_effect=raced_poll):
+            self.card.step()
+        self.assertFalse(self.card.pipeline.session.engaged)
+        self.assertFalse(self.card.info()["last_accepted_result"]["installed_in_reference_executor"])
+        self.assertEqual(self.card.executor.first_fault["target_sequence"], installed_sequence)
+        self.assertIsNone(self.card.executor.lease)
+
     def test_first_rejection_survives_later_obsolete_result(self):
         self.engage()
         deadline = time.monotonic()+2

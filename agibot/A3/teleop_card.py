@@ -29,6 +29,7 @@ class TeleopPreviewCard:
         self.last_result = None
         self.first_rejection = None
         self.last_accepted_result = None
+        self.last_installed_result = None
         self.preparing = False
 
     def get_tool(self):
@@ -121,6 +122,7 @@ class TeleopPreviewCard:
                     self.last_result = None
                     self.first_rejection = None
                     self.last_accepted_result = None
+                    self.last_installed_result = None
                     if self.background:
                         executor.start_scheduler()
                         self.thread = threading.Thread(target=self._run, name="a3-pico-preview", daemon=True)
@@ -187,9 +189,14 @@ class TeleopPreviewCard:
                 else:
                     raise ValueError("preview_bridge_overflow_or_fault")
             self.bridge.check()
+            # A solver success is not an installation receipt. Observe a
+            # scheduler fault before poll(), then recheck atomically at offer.
+            if self.executor.state == "fault":
+                self.pipeline.session.pause(self.executor.reason)
             result = self.pipeline.poll()
             if result:
                 self.last_result = {k: v for k, v in result.items() if k != "token"}
+                self.last_result["installed_in_reference_executor"] = False
                 if result["accepted"]:
                     self.last_accepted_result = self.last_result
                 if (not result["accepted"] and self.first_rejection is None
@@ -210,12 +217,18 @@ class TeleopPreviewCard:
                     feedback.epoch, "MOTION", False, True, True)
                 # These are synthetic conditions for an in-memory executor.
                 # Never expose them as observed robot MOTION/estop/authority.
-                if self.executor.lease is None:
-                    self.executor.arm(context)
-                else:
-                    self.executor.update_context(context)
-                if result and result["accepted"]:
-                    self.executor.offer(OfflineTarget.from_result(result))
+                with self.executor.lock:
+                    if self.executor.state == "fault":
+                        session.pause(self.executor.reason)
+                    elif session.accepts_inflight(intent[0]):
+                        if self.executor.lease is None:
+                            self.executor.arm(context)
+                        else:
+                            self.executor.update_context(context)
+                        if result and result["accepted"]:
+                            if self.executor.offer(OfflineTarget.from_result(result)):
+                                self.last_result["installed_in_reference_executor"] = True
+                                self.last_installed_result = self.last_result
                 self.pipeline.submit_latest()
                 if session.engaged and not self.background:
                     self.executor.tick()
@@ -296,6 +309,7 @@ class TeleopPreviewCard:
                     "preview_only": True, "last_result": self.last_result,
                     "first_rejection": self.first_rejection,
                     "last_accepted_result": self.last_accepted_result,
+                    "last_installed_result": self.last_installed_result,
                     "session": self.pipeline.session.info() if self.pipeline else None,
                     "reference_executor": self.executor.status() if self.executor else None,
                     "topic_out": self.get_tool()["topic_out"]}

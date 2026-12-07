@@ -123,8 +123,29 @@ class PipelineTests(unittest.TestCase):
         first = self.result()
         self.assertTrue(first["accepted"])
         self.assertLess(first["source_sequence"], newest)
+        self.assertIsNone(self.pipeline.future)
+        self.assertTrue(self.pipeline.submit_latest())
         self.assertEqual(self.result()["source_sequence"], newest)
         self.assertIsNone(self.pipeline.pending)
+
+    def test_pending_snapshot_is_rebuilt_from_fresh_feedback_after_delivery(self):
+        self.engage()
+        entered, release = self.block_solver()
+        self.pipeline.submit_latest()
+        self.assertTrue(entered.wait(2))
+        self.send(grips=(1., 1.))
+        self.pipeline.submit_latest()
+        old_sequence = self.pipeline.pending.token.sequence
+        self.input.now += 80_000_000
+        self.feedback()
+        latest = self.send(grips=(1., 1.))
+        release.set()
+        self.assertTrue(self.result()["accepted"])
+        self.assertIsNone(self.pipeline.future)
+        self.pipeline.submit_latest()
+        self.assertEqual(self.pipeline.inflight.token.sequence, latest["sequence"])
+        self.assertGreater(self.pipeline.inflight.token.sequence, old_sequence)
+        self.assertEqual(self.pipeline.inflight.feedback.received_ns, self.input.now)
 
     def test_pause_then_regrip_rejects_inflight_result(self):
         self.engage()

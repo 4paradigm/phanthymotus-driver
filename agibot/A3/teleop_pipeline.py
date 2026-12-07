@@ -260,9 +260,11 @@ class OfflinePipeline:
                     if not solved.accepted:
                         self.session.pause(solved.reason)
                         self.pending = None
-            pending, self.pending = self.pending, None
-            if pending is not None and self._valid(pending):
-                self._launch(pending)
+            # Deliver the completed candidate before scheduling more numerical
+            # work. The caller then submit_latest() using the newest input AND
+            # feedback, instead of launching a snapshot captured while busy.
+            # No timestamp on an old request is refreshed or retried.
+            self.pending = None
             return result
 
     def stop(self):
