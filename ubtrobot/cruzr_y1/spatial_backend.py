@@ -39,6 +39,7 @@ class SpatialBackend:
         self.tags=tags
         self.mapping_owned=False
         self.mapping_name=None
+        self.mapping_uuid=None
 
     def invoke(self,service,method,args=None):
         # Firmware uses fixed endpoints declared in /etc/robot/pnc/config.toml;
@@ -61,6 +62,21 @@ class SpatialBackend:
         status=self.invoke('Navigator','GetStatus').get('value',{}).get('state')
         if status not in ('NAVIGATION_STATE_STOPPED','NAVIGATION_STATE_COMPLETED','NAVIGATION_STATE_ABORTED','NAVIGATION_STATE_IDLE'):
             raise RuntimeError('factory_navigator_busy_or_unknown')
+
+    def tag_map(self,params):
+        if not self.mapping_owned:
+            return self.find(params)
+        status=self.invoke('Mapper','GetStatus').get('value',{})
+        uuid=status.get('map_uuid')
+        if status.get('state')!='MAPPING_STATE_MAPPING' or not uuid:
+            raise RuntimeError('mapping_map_uuid_unavailable; cannot_bind_tags_to_new_map')
+        if self.mapping_uuid and uuid!=self.mapping_uuid:
+            raise RuntimeError('mapping_map_uuid_changed; tag_frame_unconfirmed')
+        if ((params.get('map_uuid') and params['map_uuid']!=uuid) or
+                (params.get('map_name') and params['map_name']!=self.mapping_name)):
+            raise ValueError('tag_target_must_be_current_mapping_map')
+        self.mapping_uuid=uuid
+        return {'uuid':uuid,'name':self.mapping_name}
 
     def call(self,method,params):
         with self.lock:
@@ -100,7 +116,7 @@ class SpatialBackend:
                 name=params.get('map_name')
                 if not isinstance(name,str) or not name.strip() or len(name)>128:raise ValueError('map_name_required')
                 # Mark before RPC: a timeout may already have changed the robot.
-                self.mapping_owned=True;self.mapping_name=name
+                self.mapping_owned=True;self.mapping_name=name;self.mapping_uuid=None
                 self.invoke('Mapper','StartMapping',{'options':{}})
                 return {'state':'mapping','mapping_owned':True}
             if action=='stop_mapping':
@@ -111,10 +127,12 @@ class SpatialBackend:
                     return {'state':'saving','terminal_confirmed':False,'status':status}
                 uuid=status.get('map_uuid')
                 if not uuid:raise RuntimeError('mapping_saved_map_uuid_missing; outcome_unknown')
+                if self.mapping_uuid and uuid!=self.mapping_uuid:
+                    raise RuntimeError('saved_map_uuid_differs_from_mapping_tags; tag_frame_unconfirmed')
                 saved=self.find({'map_uuid':uuid})
                 saved['name']=self.mapping_name
                 self.invoke('MapRepository','SaveMap',{'robot_map':saved})
-                self.mapping_owned=False;self.mapping_name=None
+                self.mapping_owned=False;self.mapping_name=None;self.mapping_uuid=None
                 return {'state':'ready','terminal_confirmed':True,'map_uuid':uuid,'map_name':saved['name']}
             if action=='load_map':
                 self.idle()
@@ -135,7 +153,7 @@ class SpatialBackend:
                 if not loc.get('map_uuid') or any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or abs(v)>1e6 for v in values):
                     return {'available':False,'reason':'invalid_localization_pose_or_map'}
                 return {'available':True,**loc}
-            m=self.find(params)
+            m=self.tag_map(params) if action in ('tag_place','untag_place','list_tags') else self.find(params)
             if action=='delete_map':
                 self.idle()
                 active=self.invoke('MapRepository','GetActiveMapUuid').get('value')
@@ -154,6 +172,8 @@ class SpatialBackend:
                 if action=='tag_place':
                     if any(t.get('name')==name for t in tags):raise ValueError('tag_exists; remove explicitly first')
                     pose=params.get('pose')
+                    if self.mapping_owned and pose is not None:
+                        raise ValueError('mapping_tags_require_measured_pose')
                     if pose is None:
                         current=self.call('spatial.get_pose',{})
                         if not current.get('available') or current.get('map_uuid')!=m['uuid']:raise RuntimeError('fresh_localized_pose_for_selected_map_required')

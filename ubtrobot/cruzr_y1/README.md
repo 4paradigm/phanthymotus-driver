@@ -60,7 +60,7 @@ Dockerfile只增加该卡片源文件，协议增加约1.2KB的Servo/BinarySenso
 ### controlled_spatial — 与天轶对齐共有参数
 
 - `start_mapping(map_name,password)`、`stop_mapping()`。
-- `tag_place(name,description)`记录当前有效地图定位；`untag_place(name,password)`；`list_tags()`。
+- `tag_place(name,description)`记录当前有效地图定位；`untag_place(name,password)`；`list_tags()`。建图期间也允许这三项操作：原厂Mapper必须返回新地图UUID，tag_place还要求TRACKING定位的UUID与其一致；不依赖新地图已出现在保存列表，也不把旧地图/odom位置存入新图。缺少UUID或有效定位时明确拒绝，打点后建图UUID变化或最终保存UUID不一致时保留数据并报错，不自动迁移坐标。点位直接按该UUID原子持久化，正常完成建图后保留；切图/删图仍须先结束建图，打点仍要求底盘资源空闲。
 - `list_maps()`、`delete_map(map_name,password)`、`load_map(map_name)`；名称必须唯一，UUID由驱动解析。
 - `navigate_to_tag(tag_name,speed)`、`navigate_to_pose(x,y,yaw,speed)`；x/y米、yaw弧度。speed为[0.1,1.0]比例，默认0.5，乘配置max_speed_mps（默认0.5m/s）。
 - `stop_nav()`、`get_pose()`、`get_localization_quality()`、info/action_status。

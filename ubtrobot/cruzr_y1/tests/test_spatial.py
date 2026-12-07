@@ -8,6 +8,102 @@ from cards import MotionGate
 
 
 class SpatialTests(unittest.TestCase):
+    def mapping_backend(self,folder,uuid='new-map',pose_uuid='new-map',tracking=True):
+        from pathlib import Path
+        from spatial_backend import MapTags
+        b,rpc=self.backend()
+        b.tags=MapTags(Path(folder)/'tags.json')
+        b.mapping_owned=True;b.mapping_name='new office'
+        original=rpc.call.side_effect
+        def call(board,service,method,args=None):
+            if method=='GetStatus' and service.endswith('Mapper'):
+                return {'value':{'state':'MAPPING_STATE_MAPPING','map_uuid':uuid}}
+            if method=='GetStatus' and service.endswith('Localizer'):
+                return {'value':{'state':'LOCALIZATION_STATE_TRACKING' if tracking else 'LOCALIZATION_STATE_MAP_LOADING',
+                                 'map_uuid':pose_uuid,'pose':{'position':{'x':1.,'y':2.},'rotation':.3}}}
+            return original(board,service,method,args)
+        rpc.call.side_effect=call
+        return b,rpc
+
+    def test_mapping_tag_list_delete_use_new_uuid_before_map_is_in_repository(self):
+        import tempfile
+        from spatial_backend import MapTags
+        with tempfile.TemporaryDirectory() as folder:
+            b,rpc=self.mapping_backend(folder)
+            out=b.call('spatial.tag_place',{'name':'desk','confirm':True})
+            self.assertEqual('new-map',out['map_uuid'])
+            self.assertEqual(.3,out['tags'][0]['rotation'])
+            self.assertEqual('desk',b.call('spatial.list_tags',{})['tags'][0]['name'])
+            self.assertEqual('desk',MapTags(b.tags.path).list('new-map')[0]['name'])
+            self.assertEqual([],b.tags.list('map1'))
+            self.assertEqual([],b.call('spatial.untag_place',{'name':'desk','confirm':True})['tags'])
+            self.assertFalse(any(c.args[2] in ('SaveMap','CompleteMapping','StartMapping') for c in rpc.call.call_args_list))
+
+    def test_mapping_tag_rejects_unknown_uuid_old_pose_untracked_and_supplied_pose(self):
+        import tempfile
+        for uuid,pose_uuid,tracking,args in [('', 'map1',True,{}),('new-map','map1',True,{}),
+                ('new-map','new-map',False,{}),('new-map','new-map',True,{'pose':{'position':{'x':0,'y':0},'rotation':0}}),
+                ('new-map','new-map',True,{'map_uuid':'map1'})]:
+            with self.subTest(uuid=uuid,pose_uuid=pose_uuid,tracking=tracking,args=args),tempfile.TemporaryDirectory() as folder:
+                b,_=self.mapping_backend(folder,uuid,pose_uuid,tracking)
+                with self.assertRaises((RuntimeError,ValueError)):
+                    b.call('spatial.tag_place',{'name':'desk','confirm':True,**args})
+                self.assertFalse(b.tags.path.exists())
+
+    def test_mapping_uuid_change_never_relabels_points(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            b,_=self.mapping_backend(folder)
+            b.mapping_uuid='original-map'
+            with self.assertRaisesRegex(RuntimeError,'uuid_changed'):
+                b.call('spatial.tag_place',{'name':'desk','confirm':True})
+            self.assertFalse(b.tags.path.exists())
+
+    def test_mapping_tags_survive_completion_with_same_uuid(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            b,rpc=self.mapping_backend(folder)
+            b.call('spatial.tag_place',{'name':'desk','confirm':True})
+            original=rpc.call.side_effect
+            def call(board,service,method,args=None):
+                if method=='GetStatus' and service.endswith('Mapper'):
+                    return {'value':{'state':'MAPPING_STATE_COMPLETED','map_uuid':'new-map'}}
+                if method=='FindAllMaps':return {'value':[{'uuid':'new-map','name':'factory'}]}
+                return original(board,service,method,args)
+            rpc.call.side_effect=call
+            out=b.call('spatial.stop_mapping',{'confirm':True})
+            self.assertTrue(out['terminal_confirmed']);self.assertFalse(b.mapping_owned)
+            self.assertEqual('desk',b.tags.list(out['map_uuid'])[0]['name'])
+
+    def test_mapping_allows_tag_edits_but_still_blocks_load_and_delete(self):
+        worker=Mock();worker.call.return_value={'tags':[]}
+        card=ControlledSpatial({'password':'private'},worker,MotionGate());card.mapping=True
+        for action,args in [('tag_place',{'name':'desk'}),('untag_place',{'name':'desk','password':'private'}),('list_tags',{})]:
+            self.assertNotEqual('error',card.dispatch(action,args).get('state'))
+            worker.call.assert_called_with('spatial.'+action,**({'name':'desk','confirm':True} if action!='list_tags' else {'confirm':True}))
+        worker.reset_mock()
+        for action in ('load_map','delete_map'):
+            self.assertEqual('error',card.dispatch(action,{'map_name':'old','password':'private'})['state'])
+        worker.call.assert_not_called()
+
+    def test_mapping_completion_cannot_reassign_tags_to_different_uuid(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            b,rpc=self.mapping_backend(folder)
+            b.call('spatial.tag_place',{'name':'desk','confirm':True})
+            original=rpc.call.side_effect
+            def call(board,service,method,args=None):
+                if method=='GetStatus' and service.endswith('Mapper'):
+                    return {'value':{'state':'MAPPING_STATE_COMPLETED','map_uuid':'different-map'}}
+                return original(board,service,method,args)
+            rpc.call.side_effect=call
+            with self.assertRaisesRegex(RuntimeError,'saved_map_uuid_differs'):
+                b.call('spatial.stop_mapping',{'confirm':True})
+            self.assertTrue(b.mapping_owned)
+            self.assertEqual('desk',b.tags.list('new-map')[0]['name'])
+            self.assertEqual([],b.tags.list('different-map'))
+            self.assertFalse(any(c.args[2]=='SaveMap' for c in rpc.call.call_args_list))
+
     def backend(self):
         rpc=Mock();skills=Mock();skills.assert_factory_idle=Mock();maps=[{'uuid':'map1','name':'office','markers':[],
               'virtual_walls':[{'start':{'x':1,'y':2},'end':{'x':2,'y':3}}],'base_map':'actual-file'}]

@@ -36,7 +36,7 @@ class ControlledSpatial:
             'start':([], '就绪，不自动建图。'), 'stop':([], '停止本卡导航；不丢弃正在采集的地图。'), 'info':([], '读取原厂状态。'),
             'start_mapping':(['map_name','password'], '建图；需操作者提供密码。'),
             'stop_mapping':([], '保存本卡创建的地图。'),
-            'tag_place':(['name','description'], '将当前有效地图位姿保存为标记。'),
+            'tag_place':(['name','description'], '将当前有效地图位姿保存为标记；建图期间须有同一建图UUID的有效定位。'),
             'untag_place':(['name','password'], '删除当前地图标记。'),
             'list_tags':([], '列出当前地图标记。'), 'list_maps':([], '列出现有地图。'),
             'delete_map':(['map_name','password'], '按唯一名称删除非活动地图。'),
@@ -160,7 +160,8 @@ class ControlledSpatial:
                         raise ValueError('localization_tracking_in_selected_map_required')
                     return self.navigation.dispatch('move_to',args)
                 if action in ('load_map','delete_map','tag_place','untag_place'):
-                    if self.mapping or self._active():raise ValueError('stop_active_spatial_operation_before_map_mutation')
+                    if self._active() or (self.mapping and action in ('load_map','delete_map')):
+                        raise ValueError('stop_active_spatial_operation_before_map_mutation')
                     # Map edits must not race another card moving the robot.
                     owner='cruzr_map_edit';self.gate.claim(owner)
                     try:
