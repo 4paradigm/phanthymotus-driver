@@ -23,12 +23,14 @@ LINEAR_ACCEL, LINEAR_DECEL = 0.4, 0.25      # m/s²; 0.36 m/s measured to coast 
 ANGULAR_ACCEL, ANGULAR_DECEL = math.radians(45), math.radians(29)
 MIN_LINEAR, MIN_ANGULAR = 0.02, math.radians(2)
 # The base answers a speed command only after a delay (wheel steering, motor wake, then the
-# feedback's own latency; #600 measured 0.75-0.98 s to start). Speed is capped at
-# remaining / RESPONSE_S so the distance covered before a new command takes effect stays inside the
-# remaining error, and the heading gain keeps gain x delay well below the pi/2 stability limit.
-# The delay is also measured each phase (first command to first motion) and the cap uses
-# RESPONSE_PER_DELAY times it, within [RESPONSE_S, RESPONSE_MAX_S].
-RESPONSE_S, RESPONSE_MAX_S, RESPONSE_PER_DELAY = 0.8, 3.0, 2.5
+# feedback's own latency; #600 measured 0.75-0.98 s to start). The delay is measured each phase
+# (first command to first motion) and the distance commanded within the last delay is treated as
+# already travelled when braking and ending a phase. Speed is capped at the predicted remaining
+# distance / RESPONSE_S, and the heading gain keeps gain x delay below the pi/2 stability limit.
+RESPONSE_S, DELAY_MAX_S = 0.8, 3.0
+DEFAULT_DELAY_S = 1.0      # assumed until the first motion is seen (#600 measured 0.75-0.98 s)
+MOTION_FRACTION = 6        # first motion = 1/6 of the tolerance (5 mm, 0.25°): a slow creep
+                           # must not read as a long delay
 HEADING_GAIN = 0.5
 CROSS_GAIN = 0.5           # 1/s, pulls the base back onto the line from start to target
 SETTLE_WINDOW_S, SETTLE_LIMIT_S = 0.3, 3.0
@@ -107,7 +109,7 @@ class Controller:
         self.clock, self.sleep, self.period = clock, sleep, 1.0 / RATE_HZ
         self.source = self.start = self.target = self.pose = None
         self.corrections = 0
-        self.response_s, self.delay_s = RESPONSE_S, None
+        self.delay_s = None
 
     def run(self, x, y, yaw_deg, timeout_s):
         self.deadline = self.clock() + timeout_s
@@ -177,37 +179,44 @@ class Controller:
         `remaining` is signed: it goes negative once the base passes the target, which ends the
         phase. An overshoot is then settled and corrected by the next attempt in run(), so delayed
         responses give a bounded number of corrections instead of a left-right limit cycle.
+
+        The base acts on a command only after a delay (measured per phase, first command to first
+        motion). The distance still "in flight" (commanded within the last delay, not yet seen in
+        the feedback) is subtracted from the remaining distance, so braking and the end of the
+        phase use where the base will be, not where it was one delay ago.
         """
         speed, best, progress_at, began = 0.0, math.inf, self.clock(), self.clock()
-        first, commanded_at, measured = None, None, False
+        first, commanded_at, measured, sent = None, None, False, []
         while True:
             self._read()
             left = remaining()
-            if left <= tolerance / 2:
-                if first is not None:
+            now = self.clock()
+            first = left if first is None else first
+            if not measured and commanded_at is not None and first - left > tolerance / MOTION_FRACTION:
+                self.delay_s = now - commanded_at  # first command to first motion
+                measured = True
+            delay = min(self.delay_s or DEFAULT_DELAY_S, DELAY_MAX_S)
+            sent = [(t, v) for t, v in sent if now - t < delay]
+            ahead = left - sum(v for _, v in sent) * self.period
+            if ahead <= tolerance / 2:
+                if commanded_at is not None:
                     self._log_phase(command, first, left, began)
                 return
-            first = left if first is None else first
-            if not measured and commanded_at is not None and first - left > tolerance / 2:
-                self.delay_s = self.clock() - commanded_at  # first command to first motion
-                self.response_s = max(RESPONSE_S, min(RESPONSE_MAX_S,
-                                                      RESPONSE_PER_DELAY * self.delay_s))
-                measured = True
             if best - left > tolerance / 4:
-                best, progress_at = left, self.clock()
-            elif self.clock() - progress_at > STALL_S:
+                best, progress_at = left, now
+            elif now - progress_at > STALL_S:
                 raise Stopped("no_progress")
-            speed = min(cap, speed + accel * self.period, math.sqrt(2 * decel * left),
-                        left / self.response_s)
+            speed = min(cap, speed + accel * self.period, math.sqrt(2 * decel * ahead),
+                        ahead / RESPONSE_S)
             if commanded_at is None:
-                commanded_at = self.clock()
-            if self.delay_s:  # creep slowly enough that the delay cannot carry it past tolerance
-                floor = max(floor / 4, min(floor, tolerance / (2 * self.delay_s)))
-            self._command(*command(max(floor, speed)))
+                commanded_at = now
+            speed = max(floor, speed)
+            sent.append((now, speed))
+            self._command(*command(speed))
 
     def _log_phase(self, command, first, left, began):
         log(f"phase attempt={self.corrections} from={first:.4f} left={left:.4f} "
-            f"took={self.clock() - began:.1f}s delay={self.delay_s} response={self.response_s:.2f}s "
+            f"took={self.clock() - began:.1f}s delay={self.delay_s} "
             f"source={self.source}")
 
     def _translate(self, heading):

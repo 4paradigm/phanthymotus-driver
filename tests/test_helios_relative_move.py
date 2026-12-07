@@ -96,6 +96,8 @@ def test_delayed_base_converges_instead_of_oscillating(dead_s, x, y, yaw):
     status, result = base.run(x, y, yaw)
     assert status == "completed", result
     assert result["corrections"] <= 2 and result["response_delay_s"] >= dead_s
+    if yaw == 0:  # the delay is compensated, not just waited out: half a metre stays quick
+        assert base.now <= 7.0, base.now
     forward, left = worker.rotate(base.x, base.y, -0.3)
     assert math.hypot(forward - x, left - y) <= worker.POS_TOL
 
