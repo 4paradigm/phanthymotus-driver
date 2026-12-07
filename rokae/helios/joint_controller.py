@@ -131,7 +131,8 @@ class InexSession:
             # The HMI lease messages use mine; motion messages must provide
             # an explicit success code, not just a JSON-RPC result object.
             if not method.startswith("session/") and not ({"status", "error_code"} & reply.keys()):
-                raise RuntimeError(f"iNex {method} did not acknowledge success")
+                fields = ", ".join(sorted(reply)[:12]) or "none"
+                raise RuntimeError(f"iNex {method} did not acknowledge success (result fields: {fields})")
             return reply
 
     async def sample(self):
@@ -160,10 +161,24 @@ class InexSession:
         else:
             raise RuntimeError("unknown iNex planner state")
         task = self.task if state != "idle" or self.observed_running else None
-        return Feedback(self.sequence, stamp, angles, speeds, state, task)
+        reasons = []
+        if emergency:
+            reasons.append(f"emergency stop is active ({emergency})")
+        if not powered:
+            reasons.append(f"selected {self.group} is not powered (powered_mask={sys['powered_mask']})")
+        if system != 1:
+            reasons.append(f"system is not READY (state={system})")
+        if active or planner not in (0, 3):
+            reasons.append(f"planner is not idle (global_active={active}, {self.group}.planner_state={planner})")
+        axis, peak = max(enumerate(map(abs, speeds), 1), key=lambda item: item[1])
+        if peak > 0.1:
+            reasons.append(f"{self.group} J{axis} is not stationary ({peak:.3f} deg/s > 0.1 deg/s)")
+        return Feedback(self.sequence, stamp, angles, speeds, state, task, "; ".join(reasons) or None)
 
     @staticmethod
     def require_ready(sample):
+        if sample.not_ready:
+            raise RuntimeError(sample.not_ready)
         if sample.state != "idle" or max(map(abs, sample.velocities_deg_s)) > 0.1:
             raise RuntimeError("selected arm must be powered, stationary and fault-free in iNex")
 
@@ -180,6 +195,8 @@ class InexSession:
     async def move(self, target, velocity):
         self.require_ready(await self.feedback())
         await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": 1})
+        # Mark before transmitting: a lost acknowledgement can leave a queue.
+        self.phase = "queue_only"
         await self.rpc("robot/load_joint_waypoints", {"part": self.part, "speed_scale": velocity / 100,
                                                        "waypoints": [{"joints": list(target), "blend_deg": 0}]})
         self.require_ready(await self.feedback())
@@ -207,17 +224,23 @@ class InexSession:
         return self.task
 
     async def stop(self):
-        # Halt is resumable. Only a successful partition-scoped cancel clears
-        # the local task; never substitute the robot-wide stop_motion request.
-        self.phase = "stopping"
-        await self.rpc("robot/halt", {"part": self.part, "brake_level": 0})
-        deadline = time.monotonic() + 4
-        while True:
-            sample = await self.feedback()
-            if sample.state in ("idle", "fault") and max(map(abs, sample.velocities_deg_s)) <= 0.1:
-                break
-            if time.monotonic() >= deadline:
-                raise TimeoutError("iNex halt did not reach standstill before cancel")
+        self.require_lease()
+        if self.phase is None:
+            return
+        if self.phase != "queue_only":
+            # A submitted start could have taken effect even if its reply was lost.
+            self.phase = "stopping"
+            await self.rpc("robot/halt", {"part": self.part, "brake_level": 0})
+            deadline = time.monotonic() + 4
+            while True:
+                sample = await self.feedback()
+                if sample.state in ("idle", "fault") and max(map(abs, sample.velocities_deg_s)) <= 0.1:
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("iNex halt did not reach standstill before cancel")
+            self.phase = "queue_only"
+        # Loading never starts motion. Cancel the selected queue without halting
+        # a move we never started, including when the load acknowledgement is lost.
         await self.rpc("plan/cancel", {"part": self.part})
         self.phase = self.task = None
         self.observed_running = False

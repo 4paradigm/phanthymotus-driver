@@ -17,6 +17,9 @@ class Socket:
         self.position = 0
         self.cancel_rejected = False
         self.lease_lost = False
+        self.busy_after_load = False
+        self.global_active = 0
+        self.halt_reply = None
 
     async def send_json(self, request):
         self.sent.append((request["method"], request["params"]))
@@ -29,6 +32,12 @@ class Socket:
             result["motion_active"] = 1
         elif method == "robot/halt":
             self.planner = 0
+            if self.halt_reply is not None:
+                result = self.halt_reply
+        elif method == "robot/load_joint_waypoints" and self.busy_after_load:
+            self.global_active = 1
+        elif method == "plan/cancel" and not self.cancel_rejected:
+            self.global_active = 0
         elif method == "plan/cancel" and self.cancel_rejected:
             result.update(status=1, reject_reason=5)
         self.reply = {"id": request["id"], "result": result}
@@ -43,7 +52,8 @@ class Socket:
         if not self.frames:
             self.frames = [
                 (SYSTEM, {"state": 1 + self.planner, "powered_mask": 3}),
-                (PLAN, {"global_active": self.planner, self.group: {"planner_state": self.planner, "plan_mode": 3}}),
+                (PLAN, {"global_active": self.planner or self.global_active,
+                        self.group: {"planner_state": self.planner, "plan_mode": 3}}),
                 (ESTOP, {"estop_active": 0}),
                 (JOINT, {"pos": {self.group: [math.radians(self.position)] * 7}, "vel": {self.group: [0] * 7}}),
             ]
@@ -116,6 +126,34 @@ def test_lease_loss_never_sends_motion_or_reacquires():
         with pytest.raises(RuntimeError, match="lease is not held"):
             await adapter.stop()
         assert ws.sent == []
+
+    asyncio.run(check())
+
+
+def test_post_load_readiness_failure_cancels_only_the_unstarted_queue():
+    async def check():
+        adapter, ws = session("right")
+        ws.busy_after_load = True
+        with pytest.raises(RuntimeError, match=r"planner is not idle \(global_active=1, right_arm.planner_state=0\)"):
+            await adapter.move((10,) * 7, 10)
+        assert adapter.task is None
+        await adapter.stop()
+        assert [name for name, _ in ws.sent] == ["robot/set_motion_profile", "robot/load_joint_waypoints", "plan/cancel"]
+        assert ws.sent[-1] == ("plan/cancel", {"part": 2})
+        assert (await adapter.feedback()).state == "idle"
+
+    asyncio.run(check())
+
+
+def test_unknown_halt_acknowledgement_does_not_cancel_or_claim_stop():
+    async def check():
+        adapter, ws = session("left")
+        task = await adapter.move((10,) * 7, 10)
+        ws.halt_reply = {"unexpected": True}
+        with pytest.raises(RuntimeError, match=r"halt did not acknowledge success \(result fields: unexpected\)"):
+            await adapter.stop()
+        assert adapter.task == task
+        assert ws.sent[-1][0] == "robot/halt"
 
     asyncio.run(check())
 

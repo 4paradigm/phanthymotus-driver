@@ -31,6 +31,7 @@ class Feedback:
     velocities_deg_s: tuple[float, ...]
     state: str  # idle, running, paused, or fault
     motion_id: str | None = None  # identity of the controller task, retained at arrival
+    not_ready: str | None = None
 
 
 class JointController(Protocol):
@@ -284,6 +285,10 @@ class HeliosJointMove:
             self._needs_stop = False
 
     def _stop_owned(self, side, cancel):
+        # Once stopping has been requested, never allow the old task to resume,
+        # even if the cancellation or its confirmation fails.
+        with self._lock:
+            self._paused_id = None
         # A feedback failure should not prevent issuing stop, but such a reply
         # cannot be verified as stopped until feedback is available again.
         try:
@@ -308,6 +313,8 @@ class HeliosJointMove:
                 self._side = side
             limits = self.control.soft_limits(side)
             sample = self._sample(side)
+            if sample.not_ready:
+                raise RuntimeError(sample.not_ready)
             if sample.state != "idle" or max(map(abs, sample.velocities_deg_s)) > 0.1:
                 raise RuntimeError("arm is not stationary and idle")
             target = joint_target(action, args, sample.angles_deg, limits)
