@@ -38,6 +38,25 @@ class ChestPanelPlugin:
         return self.dispatch('stop', {})
 
     def dispatch(self, action, args):
+        if action in ('stop', 'stop_motion', 'cancel'):
+            with self.lock:
+                task = self.active
+            if not task:
+                return {'state': 'idle'}
+            task['cancelled'].set()
+            try:
+                result = self.worker.call('chest_panel.stop')
+            except Exception as exc:
+                return {'state': 'error', 'error': str(exc), 'action_id': task['id'],
+                        'physical_state': 'unknown', 'terminal_confirmed': False}
+            with self.lock:
+                if self.active is not task:
+                    return {'state': 'error', 'error': 'chest_panel_action_changed_during_stop'}
+                task['stop_acknowledged'] = True
+                if task.get('finished'):
+                    self.active = None
+                    self.gate.release(task['id'])
+            return {'state': 'idle', 'action_id': task['id'], **result}
         with self.lock:
             try:
                 if action in ('start', 'info', 'status'):
@@ -46,17 +65,6 @@ class ChestPanelPlugin:
                             'feedback': self.worker.call('chest_panel.status'),
                             'action_id': self.active['id'] if self.active else None,
                             'latest': self.latest}
-                if action in ('stop', 'stop_motion', 'cancel'):
-                    if not self.active:
-                        return {'state': 'idle'}
-                    task = self.active
-                    task['cancelled'].set()
-                    result = self.worker.call('chest_panel.stop')
-                    task['stop_acknowledged'] = True
-                    if task.get('finished'):
-                        self.active = None
-                        self.gate.release(task['id'])
-                    return {'state': 'idle', 'action_id': task['id'], **result}
                 if action not in ('open', 'close'):
                     raise ValueError('unknown_action')
                 _require_confirmation(args)
@@ -80,9 +88,8 @@ class ChestPanelPlugin:
     def _run(self, task):
         status, result = 'error', {}
         try:
-            with self.lock:
-                if not task['cancelled'].is_set():
-                    self.worker.call('chest_panel.' + task['target'])
+            if not task['cancelled'].is_set():
+                self.worker.call('chest_panel.' + task['target'])
             deadline, reached_at = time.monotonic() + 8, None
             while not task['cancelled'].is_set():
                 feedback = self.worker.call('chest_panel.status')
@@ -102,7 +109,7 @@ class ChestPanelPlugin:
                     with self.lock:
                         if task['cancelled'].is_set():
                             break
-                        self.worker.call('chest_panel.finish', target=task['target'])
+                    self.worker.call('chest_panel.finish', target=task['target'])
                     status, result = 'completed', {**feedback, 'completion_basis': 'factory_limit_stable_1s'}
                     break
                 task['cancelled'].wait(.1)

@@ -51,6 +51,23 @@ class LiftPlugin:
         if action == 'home':
             args={**args,'position_m':self.home_position}
             action='set_position'
+        # Cancellation must never wait behind the initial vendor RPC.
+        if action in ('stop', 'cancel'):
+            with self.lock:
+                ident, cancelled, monitoring = self.active, self.cancelled, self.monitoring
+            if not ident:
+                return {'state': 'idle'}
+            cancelled.set()
+            held = self.worker.call('lift.hold')
+            with self.lock:
+                if self.active != ident:
+                    return {'state': 'error', 'error': 'lift_action_changed_during_stop'}
+                if not monitoring:
+                    self.monitoring = True
+                    threading.Thread(target=self._move, args=(ident, held['position'], cancelled), daemon=True).start()
+            return {'state': 'idle' if action == 'stop' else 'cancelling',
+                    'action_id': ident, 'physical_state': 'holding_requested',
+                    'terminal_confirmed': False, 'hold_position': held}
         with self.lock:
             try:
                 if action == 'start':
@@ -59,17 +76,6 @@ class LiftPlugin:
                 if action in ('info', 'action_status'):
                     return {'state': 'running' if self.active else 'idle', 'active': self.active,
                             'limits_m': [self.low, self.high], 'limit_error':self.limit_error, 'joint_mapping':lift_identity(), 'position': self.worker.call('lift.status'), 'latest': self.latest}
-                if action in ('stop', 'cancel'):
-                    if not self.active:
-                        return {'state': 'idle'}
-                    self.cancelled.set()
-                    held = self.worker.call('lift.hold')
-                    if not self.monitoring:
-                        self.monitoring = True
-                        threading.Thread(target=self._move, args=(self.active, held['position'], self.cancelled), daemon=True).start()
-                    return {'state': 'idle' if action == 'stop' else 'cancelling',
-                            'action_id': self.active, 'physical_state': 'holding_requested',
-                            'terminal_confirmed': False, 'hold_position': held}
                 if action != 'set_position':
                     raise ValueError('unknown_action')
                 _require_confirmation(args)
@@ -91,9 +97,8 @@ class LiftPlugin:
     def _move(self, ident, target, cancelled):
         status, result = 'error', {}
         try:
-            with self.lock:
-                if not cancelled.is_set():
-                    self.worker.call('lift.set_target', target_height=target)
+            if not cancelled.is_set():
+                self.worker.call('lift.set_target', target_height=target)
             deadline = time.monotonic()+45
             hold_target = None
             stable = 0

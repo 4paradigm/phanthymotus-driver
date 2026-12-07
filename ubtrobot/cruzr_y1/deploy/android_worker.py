@@ -133,6 +133,15 @@ class PcmPlayback:
         if self.output_route not in ('SPK','HP','HP_NO_MIC','SPK_HP'):
             raise ValueError('invalid_playback_route')
 
+    def _volume_control(self):
+        return os.environ.get('CRUZR_Y1_VOLUME_CONTROL', 'Playback Volume')
+
+    def _volume(self):
+        raw = adb('shell', 'tinymix "'+self._volume_control()+'"')
+        match = re.search(r'([-+]?\d+(?:\.\d+)?)\s*(?:dB|$)', raw.strip(), re.I) or re.search(r'\b(\d+)\b', raw)
+        if not match: raise RuntimeError('speaker_volume_unavailable')
+        return float(match[1])
+
     def _route(self):
         raw = adb('shell', 'tinymix "Playback Path"')
         match = re.search(r'>([A-Z_]+)(?: |$)', raw)
@@ -205,6 +214,16 @@ class PcmPlayback:
                 self.thread = threading.Thread(target=self._run, daemon=True)
                 self.thread.start()
                 return {'state': 'ready', 'session': session}
+            if action == 'get_volume':
+                return {'volume': self._volume(), 'control': self._volume_control()}
+            if action == 'set_volume':
+                value = args.get('volume')
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
+                    raise ValueError('speaker_volume_must_be_0_to_100')
+                adb('shell', 'tinymix "'+self._volume_control()+'" "'+str(int(value))+'"')
+                actual = self._volume()
+                if abs(actual-value) > 1.0: raise RuntimeError('speaker_volume_not_confirmed')
+                return {'volume': actual, 'control': self._volume_control()}
             if action == 'status':
                 return {'session': self.session, 'error': self.error, 'bytes_written': self.bytes_written,
                         'audio_bytes_written':self.audio_bytes_written,'underrun_periods':self.underrun_periods,
@@ -479,7 +498,7 @@ def validate_request(request):
     if not isinstance(method, str) or not isinstance(args, dict):
         raise ValueError('invalid_audio_method_or_params')
     shapes = {**{k:{'session'} for k in ('speaker.start','speaker.stop','ext_mic.start','ext_mic.stop','ext_mic.pull')},
-              'speaker.push':{'session','sequence','pcm_b64'}, 'speaker.status':set()}
+              'speaker.push':{'session','sequence','pcm_b64'}, 'speaker.status':set(), 'speaker.get_volume':set(), 'speaker.set_volume':{'volume'}}
     if method not in shapes or set(args) != shapes[method]:
         raise ValueError('invalid_audio_method_or_arguments')
     if 'session' in args and (not isinstance(args['session'],str) or not re.fullmatch('[a-f0-9]{32}',args['session'])):

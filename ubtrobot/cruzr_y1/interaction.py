@@ -51,8 +51,8 @@ class SpeakerPlugin:
     def get_tool(self):
         schema = action_schema({'start': (['input_topic'], '订阅连接的单声道 PCM S16LE/16kHz AudioChunk。'),
                                 'stop': ([], '停止本卡播放并释放订阅。'),
-                                'info': ([], '读取播放流状态。')},
-                               {'input_topic': {'type':'string','description':'绝对 ROS topic，以 / 开头，仅含字母、数字、下划线和单斜杠；接收单声道 S16LE/16000Hz 的 audio_msgs/AudioChunk。'}})
+                                'info': ([], '读取播放流状态。'), 'get_volume': ([], '读取交互板扬声器音量。'), 'set_volume': (['volume'], '设置交互板扬声器音量，0–100。')},
+                               {'input_topic': {'type':'string','description':'绝对 ROS topic，以 / 开头，仅含字母、数字、下划线和单斜杠；接收单声道 S16LE/16000Hz 的 audio_msgs/AudioChunk。'}, 'volume': {'type':'number','minimum':0,'maximum':100,'description':'扬声器音量，0–100。'}})
         schema['x-resource'] = 'mouth'
         return tool('speaker', 'actuator', '交互板扬声器；接收 audio/pcm-16k，保留原厂系统音量。', schema,
                     topic_in=[{'format': 'audio/pcm-16k', 'message_type': 'audio_msgs/msg/AudioChunk'}])
