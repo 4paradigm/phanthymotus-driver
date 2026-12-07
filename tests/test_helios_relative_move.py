@@ -286,8 +286,23 @@ def test_motion_and_lateral_are_off_until_the_deployment_opts_in(monkeypatch):
 
 def test_service_passes_both_switches_default_off():
     service = (DRIVER / "deploy/service.yml").read_text()
-    assert "HELIOS_CHASSIS_MOTION_ENABLED=${HELIOS_CHASSIS_MOTION_ENABLED:-0}" in service
-    assert "HELIOS_CHASSIS_ALLOW_LATERAL=${HELIOS_CHASSIS_ALLOW_LATERAL:-0}" in service
+    assert "HELIOS_CHASSIS_MOTION_ENABLED=${HELIOS_CHASSIS_MOTION_ENABLED:-}" in service
+    assert "HELIOS_CHASSIS_ALLOW_LATERAL=${HELIOS_CHASSIS_ALLOW_LATERAL:-}" in service
+
+
+def test_empty_deployment_switch_leaves_config_in_charge(monkeypatch):
+    # service.yml passes the variables through empty when the host does not set them
+    monkeypatch.setenv("HELIOS_CHASSIS_MOTION_ENABLED", "")
+    monkeypatch.setenv("HELIOS_CHASSIS_ALLOW_LATERAL", "")
+    move, _, _, _ = card(config={"chassis_motion_enabled": True, "chassis_allow_lateral": True})
+    status = move.dispatch("status", {})
+    assert status["motion_enabled"] is True and status["lateral_enabled"] is True
+    move, _, _, _ = card(config={})
+    assert move.dispatch("status", {})["motion_enabled"] is False
+    monkeypatch.setenv("HELIOS_CHASSIS_MOTION_ENABLED", "0")
+    move, _, _, _ = card(config={"chassis_motion_enabled": True})
+    assert move.dispatch("status", {})["motion_enabled"] is False  # an explicit 0 still wins
+    assert HeliosRelativeMove.PREFIX == "loco_relative_move"
 
 
 def test_rotate_turns_in_place_through_the_worker():

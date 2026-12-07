@@ -31,9 +31,13 @@ DRIVER_ROOT = Path(__file__).resolve().parents[2]  # holds common/ (logsafe) for
 
 
 def _switch(env_name, config, key):
-    """Deployment opt-in: the environment wins over config; both default to off."""
+    """Deployment opt-in: a non-empty environment value wins over config; both default to off.
+
+    deploy/service.yml passes the variable through empty when the host does not set it, so an
+    unset deployment override leaves chassis_motion_enabled / chassis_allow_lateral in charge.
+    """
     value = os.environ.get(env_name)
-    if value is not None:
+    if value is not None and value.strip():
         return value.strip().lower() in ("1", "true", "yes", "on")
     return config.get(key) is True
 
@@ -71,6 +75,8 @@ def _arg(args, key):
 
 
 class HeliosRelativeMove:
+
+    PREFIX = "loco_relative_move"
     def __init__(self, config, namespace=None, ros2=None, *, popen=subprocess.Popen, notify=acp_notify):
         self._host = config.get("odometry_sdk_host", "192.168.0.100")
         self._port = int(config.get("odometry_sdk_port", 9003))
