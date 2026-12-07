@@ -30,19 +30,15 @@ RUN cd /tmp/a3_ws && \
 
 WORKDIR /work
 # vision_capture muxes H.264/AAC with ffmpeg.  The shared ros-base image only
-# has unsigned apt sources, so ffmpeg comes from a sha256-pinned imageio-ffmpeg
-# wheel instead: a self-contained linux/arm64 ffmpeg 9.0.2 build (BtbN, GPL,
-# libx264 + native aac) that links only glibc >= 2.28.  av_recording.py locates
-# it through imageio_ffmpeg.get_ffmpeg_exe().
-# pip fetches it from the same ${PYPI_MIRROR} as the other wheels (a direct
-# files.pythonhosted.org download stalled the build) and --require-hashes makes
-# it refuse any file whose sha256 differs.  The build also fails if the binary
-# lacks either encoder.
-ARG IMAGEIO_FFMPEG_SHA256=adc2265a001ea60b92b11898c01e47a4d1f3ff8443d7d5992c8e907dbfe8da92
-RUN echo "imageio-ffmpeg==0.8.2 --hash=sha256:${IMAGEIO_FFMPEG_SHA256}" > /tmp/imageio-ffmpeg.txt && \
-    pip3 install --no-cache-dir --no-deps --require-hashes --only-binary=:all: \
-        --progress-bar off -i ${PYPI_MIRROR} -r /tmp/imageio-ffmpeg.txt && \
-    rm -f /tmp/imageio-ffmpeg.txt && \
+# has unsigned apt sources, so ffmpeg comes from the imageio-ffmpeg wheel pinned
+# by hash in requirements.media.lock (see that file).  pip fetches it from the
+# same ${PYPI_MIRROR} as the other wheels and --require-hashes refuses any file
+# whose sha256 differs.  av_recording.py locates the binary through
+# imageio_ffmpeg.get_ffmpeg_exe(); the build fails if it lacks either encoder.
+COPY requirements.media.lock /tmp/agibot-a3-requirements.media.lock
+RUN pip3 install --no-cache-dir --no-deps --require-hashes --only-binary=:all: \
+        --progress-bar off -i ${PYPI_MIRROR} -r /tmp/agibot-a3-requirements.media.lock && \
+    rm -f /tmp/agibot-a3-requirements.media.lock && \
     python3 -c "import imageio_ffmpeg, subprocess; out = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-hide_banner', '-encoders'], check=True, capture_output=True, text=True).stdout; missing = [name for name in (' libx264 ', ' aac ') if name not in out]; assert not missing, f'ffmpeg lacks encoders {missing}'"
 COPY common/ /work/common/
 COPY main.py device.py spatial_cloud.py vision_capture.py av_recording.py media_collect.py latest_frames.py domain_bridge.py config.yaml driver.yaml /work/agibot/A3/

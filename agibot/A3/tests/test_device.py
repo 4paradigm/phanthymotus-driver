@@ -384,6 +384,23 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertIn("[fatal] host Jazzy relay is required for A3 cameras", dockerfile)
         self.assertIn("exit 1; fi; trap '/work/agibot/A3/jazzy_relay.sh stop || true' EXIT", dockerfile)
 
+    def test_ffmpeg_is_installed_from_the_hashed_lock_not_unsigned_apt(self):
+        # ffmpeg comes from the imageio-ffmpeg wheel pinned in
+        # requirements.media.lock; the ros-base apt sources are unsigned.
+        dockerfile = (DEVICE_DIR / "Dockerfile").read_text(encoding="utf-8")
+        lock = (DEVICE_DIR / "requirements.media.lock").read_text(encoding="utf-8")
+        self.assertIn("COPY requirements.media.lock ", dockerfile)
+        self.assertIn("--require-hashes", dockerfile)
+        self.assertNotIn("--allow-unauthenticated", dockerfile)
+        self.assertNotIn("AllowInsecureRepositories", dockerfile)
+        requirements = [line for line in lock.splitlines()
+                        if line.strip() and not line.lstrip().startswith(("#", "--hash"))]
+        self.assertEqual(["imageio-ffmpeg==0.8.2 \\"], requirements)
+        self.assertIn("--hash=sha256:adc2265a001ea60b92b11898c01e47a4d1f3ff8443d7d5992c8e907dbfe8da92", lock)
+        # One hashed line switches pip to --require-hashes for its whole file,
+        # so the unhashed requirements.txt must stay free of hashes.
+        self.assertNotIn("--hash", (DEVICE_DIR / "requirements.txt").read_text(encoding="utf-8"))
+
     def test_image_copies_every_root_module(self):
         # The Dockerfile copies an explicit file list; a new module that is not
         # listed ships as an ImportError at container start. vision_capture.py
