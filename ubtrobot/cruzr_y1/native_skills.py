@@ -21,6 +21,21 @@ class NativeSkills:
             return
         raise RuntimeError('factory_workflow_busy_or_state_unknown; stop the operator workflow before taking control')
 
+    def navigation_diagnostics(self):
+        """Best-effort observations after failure; never reset/retry navigation."""
+        result={}
+        for key,board,service,method in (
+                ('pnc','navigator','rosanext.navigation.grpc.Navigator','GetStatus'),
+                ('localization','slam','rosanext.navigation.grpc.Localizer','GetStatus'),
+                ('mapping','slam','rosanext.navigation.grpc.Mapper','GetStatus'),
+                ('chassis','navigation','rosa.hardware.grpc.Chassis','ObserveStatus')):
+            try:
+                raw=self.rpc.call(board,service,method,timeout=.5)
+                result[key]=raw.get('current') if key=='chassis' else raw.get('value')
+            except Exception:
+                result[key]={'available':False}
+        return result
+
     def call(self, method, params):
         if method == 'skills.list':
             skills = self.rpc.call('discovered', CATALOG, 'ListSkills')['ok']['value']
@@ -65,6 +80,8 @@ class NativeSkills:
                 job['state'] = status['state'].removeprefix('WORKFLOW_STATE_').lower()
                 job['result'] = status.get('active_skill_status', {}).get('success_result') or status.get('failure')
                 job['progress'] = status.get('active_skill_status', {}).get('progress')
+                if job['skill']=='Navigation' and job['state']=='failed':
+                    job['diagnostics']=self.navigation_diagnostics()
                 return dict(job)
             operations = {'skills.stop': 'StopWorkflow', 'skills.pause': 'PauseWorkflow', 'skills.resume': 'ResumeWorkflow'}
             if method not in operations:

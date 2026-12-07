@@ -2,8 +2,13 @@
 import threading
 from uuid import uuid4
 import math
+import time
 
 PREFIX='rosanext.navigation.grpc.'
+CHASSIS='rosa.hardware.grpc.Chassis'
+AUTO='CHASSIS_MODE_AUTONOMOUS'
+FREE='CHASSIS_MODE_FREE_DRIVE'
+PARKED='CHASSIS_MODE_PARKED'
 
 
 class MapTags:
@@ -40,6 +45,9 @@ class SpatialBackend:
         self.mapping_owned=False
         self.mapping_name=None
         self.mapping_uuid=None
+        self.mapping_original_mode=None
+        self.mapping_restore_pending=False
+        self.mapping_saved=None
 
     def invoke(self,service,method,args=None):
         # Firmware uses fixed endpoints declared in /etc/robot/pnc/config.toml;
@@ -47,6 +55,33 @@ class SpatialBackend:
         return self.rpc.call('navigator' if service=='Navigator' else 'slam',PREFIX+service,method,args)
 
     def maps(self):return self.invoke('MapRepository','FindAllMaps').get('value',[])
+
+    def chassis(self):
+        raw=self.rpc.call('navigation',CHASSIS,'ObserveStatus')
+        current=raw.get('current',{})
+        if (current.get('mode') not in (AUTO,FREE,PARKED) or current.get('moving') is not False
+                or current.get('estop') is not False or current.get('fault') is not False):
+            raise RuntimeError('mapping_requires_stationary_healthy_chassis_with_known_mode')
+        return current
+
+    def wait_mode(self,expected):
+        for _ in range(10):
+            if self.chassis()['mode']==expected:return
+            time.sleep(.1)
+        raise RuntimeError('mapping_chassis_mode_transition_unconfirmed')
+
+    def restore_mode(self):
+        if not self.mapping_restore_pending:return 'unchanged'
+        current=self.chassis()['mode']
+        if current!=FREE:
+            # Do not overwrite a subsequent mode change by another operator.
+            self.mapping_restore_pending=False
+            return 'external_mode_change_preserved'
+        method={AUTO:'Stop',PARKED:'Park'}[self.mapping_original_mode]
+        self.rpc.call('navigation',CHASSIS,method)
+        self.wait_mode(self.mapping_original_mode)
+        self.mapping_restore_pending=False
+        return 'restored'
 
     def find(self,params):
         maps=self.maps()
@@ -90,7 +125,10 @@ class SpatialBackend:
                         'localization':loc,
                         'navigation':self.invoke('Navigator','GetStatus').get('value',{}),
                         'active_map_uuid':self.invoke('MapRepository','GetActiveMapUuid').get('value'),
-                        'mapping_owned':self.mapping_owned}
+                        'mapping_owned':self.mapping_owned,
+                        'mapping_original_mode':self.mapping_original_mode,
+                        'mapping_restore_pending':self.mapping_restore_pending,
+                        'mapping_saved':self.mapping_saved}
             if action=='list_maps':
                 return {'maps':[{k:m.get(k) for k in ('uuid','name','w','h','resolution','created_at','updated_at')} for m in self.maps()]}
             if action=='resolve_map':
@@ -115,25 +153,39 @@ class SpatialBackend:
                 if state!='MAPPING_STATE_IDLE':raise RuntimeError('factory_mapper_busy_or_unknown')
                 name=params.get('map_name')
                 if not isinstance(name,str) or not name.strip() or len(name)>128:raise ValueError('map_name_required')
+                original=self.chassis()['mode']
                 # Mark before RPC: a timeout may already have changed the robot.
                 self.mapping_owned=True;self.mapping_name=name;self.mapping_uuid=None
+                self.mapping_original_mode=original;self.mapping_saved=None
                 self.invoke('Mapper','StartMapping',{'options':{}})
-                return {'state':'mapping','mapping_owned':True}
+                if original!=FREE:
+                    # A timeout can still release the brake; retain the restore
+                    # intent and mapping ownership rather than replaying.
+                    self.mapping_restore_pending=True
+                    self.rpc.call('navigation',CHASSIS,'EnterFreeDrive')
+                    self.wait_mode(FREE)
+                return {'state':'mapping','mapping_owned':True,'chassis_mode':FREE,
+                        'original_chassis_mode':original}
             if action=='stop_mapping':
                 if not self.mapping_owned:raise RuntimeError('cannot_complete_another_clients_mapping')
-                self.invoke('Mapper','CompleteMapping')
-                status=self.invoke('Mapper','GetStatus').get('value',{})
-                if status.get('state') not in ('MAPPING_STATE_IDLE','MAPPING_STATE_COMPLETED'):
-                    return {'state':'saving','terminal_confirmed':False,'status':status}
-                uuid=status.get('map_uuid')
-                if not uuid:raise RuntimeError('mapping_saved_map_uuid_missing; outcome_unknown')
-                if self.mapping_uuid and uuid!=self.mapping_uuid:
-                    raise RuntimeError('saved_map_uuid_differs_from_mapping_tags; tag_frame_unconfirmed')
-                saved=self.find({'map_uuid':uuid})
-                saved['name']=self.mapping_name
-                self.invoke('MapRepository','SaveMap',{'robot_map':saved})
+                self.chassis()  # Do not apply brakes/park while still being pushed.
+                if self.mapping_saved is None:
+                    self.invoke('Mapper','CompleteMapping')
+                    status=self.invoke('Mapper','GetStatus').get('value',{})
+                    if status.get('state') not in ('MAPPING_STATE_IDLE','MAPPING_STATE_COMPLETED'):
+                        return {'state':'saving','terminal_confirmed':False,'status':status}
+                    uuid=status.get('map_uuid')
+                    if not uuid:raise RuntimeError('mapping_saved_map_uuid_missing; outcome_unknown')
+                    if self.mapping_uuid and uuid!=self.mapping_uuid:
+                        raise RuntimeError('saved_map_uuid_differs_from_mapping_tags; tag_frame_unconfirmed')
+                    saved=self.find({'map_uuid':uuid})
+                    saved['name']=self.mapping_name
+                    self.invoke('MapRepository','SaveMap',{'robot_map':saved})
+                    self.mapping_saved={'map_uuid':uuid,'map_name':saved['name']}
+                restored=self.restore_mode()
+                result={**self.mapping_saved,'chassis_mode_restore':restored}
                 self.mapping_owned=False;self.mapping_name=None;self.mapping_uuid=None
-                return {'state':'ready','terminal_confirmed':True,'map_uuid':uuid,'map_name':saved['name']}
+                return {'state':'ready','terminal_confirmed':True,**result}
             if action=='load_map':
                 self.idle()
                 if self.mapping_owned:raise RuntimeError('complete_mapping_before_load')

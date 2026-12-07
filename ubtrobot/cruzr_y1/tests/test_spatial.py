@@ -108,6 +108,7 @@ class SpatialTests(unittest.TestCase):
         rpc=Mock();skills=Mock();skills.assert_factory_idle=Mock();maps=[{'uuid':'map1','name':'office','markers':[],
               'virtual_walls':[{'start':{'x':1,'y':2},'end':{'x':2,'y':3}}],'base_map':'actual-file'}]
         def call(board,service,method,args=None):
+            if method=='ObserveStatus':return {'current':{'mode':'CHASSIS_MODE_FREE_DRIVE','moving':False,'estop':False,'fault':False}}
             if method=='FindAllMaps':return {'value':copy.deepcopy(maps)}
             if method=='GetActiveMapUuid':return {'value':'map1'}
             if method=='GetStatus' and service.endswith('Navigator'):return {'value':{'state':'NAVIGATION_STATE_STOPPED'}}
