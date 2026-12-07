@@ -25,6 +25,7 @@ class NativeBackend:
         self.skills = NativeSkills(self.rpc)
         self.spatial = SpatialBackend(self.rpc,self.skills,MapTags(os.environ.get('CRUZR_Y1_TAGS_PATH','/opt/phanthy-motus/data/cruzr_y1/tags.json')))
         self.camera_lock = threading.RLock()
+        self.camera_locks = {}
         self.camera_streams = {}
         self.camera_calibrations = {}
         self.opened_here = set()
@@ -43,6 +44,10 @@ class NativeBackend:
     async def dispatch(self, method, params):
         if method in self.snapshots.METHODS or method in ('lidar.start', 'lidar.stop'):
             return await self.snapshots.dispatch(method, params)
+        if method == 'joints.latest':
+            # This is a local cached snapshot, not a blocking vendor call. Keep
+            # joint telemetry out of the pool occupied by camera/network I/O.
+            return self.factory.read()
         # Do not block the ROS reader or serialize camera frames behind status RPCs.
         return await asyncio.to_thread(self.call, method, params)
 
@@ -245,6 +250,12 @@ class NativeBackend:
                 'unknown_sources':[name for name,s in sources.items() if not s['available']],
                 'timestamp_basis':'host_read_completion; sources_not_synchronized'}
 
+    def _camera_lock(self, camera):
+        # Both eyes share one device's firmware lifecycle, but a slow front
+        # camera must not hold rear/ToF capture or lifecycle operations.
+        with self.camera_lock:
+            return self.camera_locks.setdefault(camera, threading.RLock())
+
     def _camera(self, method, params):
         camera = params.get('camera_id', 'camera-head-rgbd')
         stream = params.get('stream_id') or (params.get('streams') or [params.get('stream_type', 'color')])[0]
@@ -270,7 +281,7 @@ class NativeBackend:
             return {'device': self.rpc.call('navigation', CAMERA, 'GetDeviceInfo', {'camera_id': camera})['ok'],
                     'profiles': self.rpc.call('navigation', CAMERA, 'ListSupportedStreamProfiles', {'camera_id': camera})['ok']['value']}
         if method == 'camera.start':
-            with self.camera_lock:
+            with self._camera_lock(camera):
                 profiles = self.rpc.call('navigation', CAMERA, 'ListSupportedStreamProfiles', {'camera_id': camera})['ok']['value']
                 kind = params.get('stream_type', 'color').upper()
                 viewpoint = params.get('viewpoint')
@@ -313,7 +324,7 @@ class NativeBackend:
                 self.camera_calibrations[camera] = {c.get('stream_id'):c for c in calibration}
                 return {'streams': requested}
         if method == 'camera.capture_frame':
-            with self.camera_lock:
+            with self._camera_lock(camera):
                 if stream not in self.requested_streams.get(camera, set()):
                     raise RuntimeError('camera_not_started')
             frame = self.rpc.call('navigation', CAMERA, 'CaptureFrame', {'camera_id': camera, 'stream_id': stream})['ok']
@@ -327,7 +338,7 @@ class NativeBackend:
             frame['camera_info_raw'] = self.camera_calibrations.get(camera,{}).get(stream)
             return frame
         if method == 'camera.stop_streams':
-            with self.camera_lock:
+            with self._camera_lock(camera):
                 remaining = self.requested_streams.get(camera, set()) - set(params.get('streams') or [])
                 # Installed stereo firmware disrupts its other eye when one
                 # stream is stopped. Retain owned hardware streams until the

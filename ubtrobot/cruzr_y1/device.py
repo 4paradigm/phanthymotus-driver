@@ -510,7 +510,9 @@ class _JsonSensorPlugin:
         self._node = Node(f"cruzr_y1_{self.PREFIX}", namespace=self._namespace,
                           context=self._ros2.ctx_core)
         self._ros2.executor_core.add_node(self._node)
-        self._publisher = self._node.create_publisher(String, self._topic, 10)
+        from rclpy.qos import QoSProfile, ReliabilityPolicy
+        self._publisher = self._node.create_publisher(String, self._topic,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
 
     def get_tool(self):
         return tool(self.PREFIX, "sensor", self.DESCRIPTION,
@@ -792,8 +794,9 @@ class LidarSensorPlugin:
         self._node = Node("cruzr_y1_lidar", namespace=self._namespace,
                           context=self._ros2.ctx_core)
         self._ros2.executor_core.add_node(self._node)
-        self._publisher = self._node.create_publisher(LaserScan, self._topic, 1)
-        self._json_publisher = self._node.create_publisher(String, self._json_topic, 1)
+        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self._publisher = self._node.create_publisher(LaserScan, self._topic, qos)
+        self._json_publisher = self._node.create_publisher(String, self._json_topic, qos)
         self._points_publisher = self._node.create_publisher(
             UInt8MultiArray, self._points_topic, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
 
@@ -807,6 +810,7 @@ class LidarSensorPlugin:
             # Startup races the independent reader. Retry acquisition from the
             # polling thread rather than leaving this card permanently idle.
             self._source_started = False
+            self._source_scan_key = None
             self._stop_event = threading.Event()
             self._running = True
             self._received_at = None
@@ -839,8 +843,13 @@ class LidarSensorPlugin:
                     self._source_started = True
                 raw = self._worker.call("lidar.latest")
                 scan = raw.get("scan") if isinstance(raw, dict) else None
-                if scan is not None and not self._stop_event.is_set():
+                key = raw.get('sequence') if isinstance(raw, dict) else None
+                if key is None and scan is not None:
+                    key = source_timing(scan).get('source_stamp_ns')
+                if (scan is not None and not self._stop_event.is_set()
+                        and (key is None or key != self._source_scan_key)):
                     self._publish(scan)
+                    self._source_scan_key = key
             except Exception as exc:
                 self._last_error = str(exc)[:256]
             self._stop_event.wait(max(0.0, interval - (time.monotonic() - started)))

@@ -24,20 +24,28 @@ LOCATIONS = {
 class SharedStreams:
     def __init__(self, worker):
         self.worker, self.lock, self.streams = worker, threading.RLock(), {}
+        self.stream_locks = {}
 
     def handle(self, instance, config):
         return StreamHandle(self, instance, config)
+
+    def stream_lock(self, key):
+        # Registry lock protects only lock creation, never remote I/O. Retain
+        # locks across release/restart so old and new owners cannot overlap.
+        with self.lock:
+            return self.stream_locks.setdefault(key, threading.RLock())
 
 
 class StreamHandle:
     def __init__(self, shared, instance, config):
         self.shared, self.instance, self.config = shared, instance, config
         self.key = (config['device_path'], config['channel'])
+        self.lock = shared.stream_lock(self.key)
         self.closed = False
 
     def call(self, method, **params):
         if method == 'camera.start':
-            with self.shared.lock:
+            with self.lock:
                 if self.closed: raise RuntimeError('camera_instance_stopped')
                 entry = self.shared.streams.get(self.key)
                 if entry is None:
@@ -51,7 +59,7 @@ class StreamHandle:
         return self.shared.worker.call(method, **params)
 
     def close(self):
-        with self.shared.lock:
+        with self.lock:
             self.closed = True
             entry = self.shared.streams.get(self.key)
             if entry and self.instance in entry['owners']:
@@ -134,8 +142,15 @@ class CameraCard:
         if any(other != ident and entry[0] is node for other,entry in self.nodes.items()):
             del self.nodes[ident]
             return
-        node.stop()
-        handle.close()  # also covers a start that was still in flight
+        # Lifecycle bookkeeping is protected by self.lock, but vendor stop
+        # and stream cleanup must not hold it: another physical camera instance
+        # should remain responsive while this device drains.
+        self.lock.release()
+        try:
+            node.stop()
+            handle.close()  # also covers a start that was still in flight
+        finally:
+            self.lock.acquire()
         if node._node is not None:
             self.ros2.executor_core.remove_node(node._node)
             node._node.destroy_node()
@@ -200,7 +215,14 @@ class CameraCard:
                             node._topic = self._topic(cfg)
                             self.nodes[ident] = node,handle
                     try:
-                        self.nodes[ident][0].start()
+                        # CameraPlugin.start performs ROS-node setup and remote
+                        # stream admission. Do not serialize other instances on
+                        # that potentially slow operation.
+                        self.lock.release()
+                        try:
+                            self.nodes[ident][0].start()
+                        finally:
+                            self.lock.acquire()
                     except Exception:
                         # A failed admission must not leave a ROS node or a
                         # stream running outside the lifecycle wrapper's set.
