@@ -869,3 +869,17 @@ def test_progress_logs_expose_command_and_feedback_without_flooding(capsys):
     assert all("left=" in s and "observed=" in s and "vx=" in s and "send_ms=" in s and "gap_ms=" in s
                for s in lines)
     assert result["max_command_gap_s"] == pytest.approx(0.02)
+
+
+@pytest.mark.parametrize("dead_s", [0.3, 0.6, 1.0])
+@pytest.mark.parametrize("goal", [(1, 0, 0), (0, 1, 0), (-0.5, 0, 0), (0, -0.3, 0)])
+def test_translation_zeroes_about_one_centimetre_from_the_target(dead_s, goal):
+    # On the robot (8ab1500) the base coasted only 0-6 mm after zero, but the approach zeroed
+    # with 2-2.5 cm left whenever noisy feedback reported a higher speed, so every move ended
+    # at the edge of the 3 cm tolerance. The zero point is now within POS_AIM of the target.
+    base = DeadbandBase(dead_s, 0.01, lag_s=0.3, yaw=0)
+    status, result = base.run(*goal)
+    assert status == "completed" and result["corrections"] == 0, result
+    zero_at = next(c[0] for c in base.commands if not any(c[1:]))
+    x, y = next((x, y) for now, x, y, *_ in base.trace if now >= zero_at)
+    assert math.hypot(goal[0] - x, goal[1] - y) <= worker.POS_AIM + 0.002

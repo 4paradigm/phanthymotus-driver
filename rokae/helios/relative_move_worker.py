@@ -39,6 +39,9 @@ RELEASE_ZERO_S = 1.0       # stop sending zeros after this, then release control
 RELEASE_RESERVE_S = 5.0    # left of the budget for release (zeros + one 3 s close call)
 VELOCITY_WINDOW_S = 0.2   # average pose differences over several quantized odometry samples
 STOP_LEAD_S = 0.8         # choose when to zero only AFTER feedback enters the goal tolerance
+# Translation aims well inside POS_TOL: on the robot (8ab1500) zeroing anywhere up to 3 cm left
+# the base 2-2.5 cm short, at the edge of the tolerance. At the 2 cm/s creep it coasts ~2 mm.
+POS_AIM = 0.01
 PROGRESS_LOG_S = 0.5
 RATE_HZ = 50               # the vendor wants more than 20 Hz
 ACQUIRE_ATTEMPTS = 3       # set_third_speed_ctrl times out while idle motors wake
@@ -113,6 +116,8 @@ class Controller:
         self.source = self.start = self.target = self.pose = None
         self.corrections = 0
         self.delay_s = None
+        self.linear_coast = 0.0   # travel after the last translation zeroed, measured once settled
+        self._zeroed = None
         self.last_command_at = None
         self.command_gap_s = self.send_s = self.max_command_gap_s = 0.0
 
@@ -142,6 +147,11 @@ class Controller:
                 else:
                     return "completed", self.result("target_reached")
                 self._settle()
+                if self._zeroed is not None:
+                    tx, ty, ux, uy, left_at_zero = self._zeroed
+                    self.linear_coast = max(0.0, left_at_zero - ((tx - self.pose[0]) * ux
+                                                                 + (ty - self.pose[1]) * uy))
+                    self._zeroed = None
                 self.corrections = max(0, phase + 1 - nominal)
             distance, yaw_error = self._error()
             if distance <= POS_TOL and abs(yaw_error) <= YAW_TOL:
@@ -197,7 +207,7 @@ class Controller:
         # The RPC itself takes time: sleeping a full period afterwards lowers the send rate.
         self.sleep(max(0.0, self.period - self.send_s))
 
-    def _drive(self, remaining, command, tolerance, accel, decel, cap, floor):
+    def _drive(self, remaining, command, tolerance, accel, decel, cap, floor, aim=None):
         """One continuous, fixed-direction approach using actual pose for arrival.
 
         The first-motion time is diagnostic and a conservative settling window only. Wheel
@@ -228,11 +238,12 @@ class Controller:
             # A sustained creep must allow for coast, especially in small turns. Speed may
             # choose the zero point ONLY inside the actual tolerance; never stop far away on
             # a prediction. run() still checks the settled pose before reporting success.
-            stop_distance = max(tolerance / 2, min(tolerance, velocity * STOP_LEAD_S))
+            aim_at = tolerance if aim is None else aim
+            stop_distance = max(aim_at / 2, min(aim_at, velocity * STOP_LEAD_S))
             if left <= stop_distance:
                 if commanded_at is not None:
                     self._log_phase(first, left, began)
-                return
+                return left
             if best - left > progress_step:
                 best, progress_at = left, now
             elif now - progress_at > STALL_S:
@@ -276,8 +287,13 @@ class Controller:
                             scale * (uy * speed + ux * lateral), -self.pose[2])
             hold = HEADING_GAIN * (heading - self.pose[2])
             return vx, vy, max(-self.max_angular, min(self.max_angular, hold))
-        self._drive(remaining, command, POS_TOL, LINEAR_ACCEL, LINEAR_DECEL,
-                    self.max_linear, MIN_LINEAR)
+        # Zero about POS_AIM from the target, or earlier by the coast measured after the last
+        # translation: a base that slides further than POS_AIM would otherwise overshoot every
+        # correction by the same amount.
+        aim = min(POS_TOL, max(POS_AIM, self.linear_coast))
+        left = self._drive(remaining, command, POS_TOL, LINEAR_ACCEL, LINEAR_DECEL,
+                           self.max_linear, MIN_LINEAR, aim=aim)
+        self._zeroed = (tx, ty, ux, uy, left)
 
     def _rotate(self):
         sign = math.copysign(1, self._error()[1])
