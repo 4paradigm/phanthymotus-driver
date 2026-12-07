@@ -13,6 +13,11 @@ joint_limits_deg:
   - [-70, 70]
   - [-120, 120]
 gripper_limits_mm: [0, 70]
+# Opt-in Cartesian trajectory planner card. It delegates to arm_control and
+# does not add an independent motion channel. Keep closed until the installed
+# gripper-tip TCP is calibrated and the path has been accepted on site.
+trajectory_planner:
+  enabled: false
 intent_control:
   # Transform from SDK end-pose reference to the actual gripper-tip TCP.
   # [x,y,z,roll,pitch,yaw], mm/deg, Rz(yaw) Ry(pitch) Rx(roll).

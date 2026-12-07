@@ -31,7 +31,7 @@ COPY main.py device.py runtime.py cards.py arm.py arm_control.py control.py mac_
 COPY monitor.py monitor_bundle.py /work/agilex/piper/
 COPY status_card.py direct_control.py /work/agilex/piper/
 COPY intent_control.py intent_motion.py intent_monitor.py intent_teaching.py /work/agilex/piper/
-COPY unified_control.py user_motion.py path_capability.py preset.py /work/agilex/piper/
+COPY unified_control.py user_motion.py path_capability.py preset.py trajectory_planner.py /work/agilex/piper/
 COPY completion.py /work/agilex/piper/
 COPY camera_live.py camera_worker.py camera_owner.py camera_depth.py /work/agilex/piper/
 COPY three_view_card.py /work/agilex/piper/
