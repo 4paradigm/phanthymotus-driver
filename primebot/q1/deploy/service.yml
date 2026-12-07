@@ -4,6 +4,7 @@ primebot-q1:
   network_mode: host
   ipc: host
   volumes:
+      - "/robot/persist/log/agent:/run/q1-agent-log:ro"
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     - "${Q1_PULSE_RUNTIME_DIR:-/run/user/1000/pulse}:/run/q1-pulse:ro"
   environment:

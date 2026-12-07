@@ -48,11 +48,6 @@ timeout 5 ros2 topic echo /aima/hal/bms/state --once
 
 本地集成测试及真机验证范围见[验证记录](验证记录.md)。
 
-### sound_direction 真机验证
+### sound_direction
 
-画布上的 sound_direction 是只读传感器。启动采集后，输出 /primebot_q1/sound_side
-（data/json）：side 取 left、right 或 unknown，timestamp_ms 为发布时间。
-
-部署时将本机的两组延迟参考写入 config.yaml 的 mic.direction_references.left 和 right。
-每组是通道 4–8 相对通道 3 的五个采样延迟，必须来自已知左右位置的实际录音。
-驱动重启时重新载入。缺少参考、静音或方向不明确时输出 unknown。
+只读输出官方语音触发时的原生 DOA 角度（0–359°）。无需左右样本。驱动只读跟踪板上的 agent.log，从启动时的文件末尾读取，不保存音频或语音文本。新事件显示两秒；其余时间显示 no_event，数据源不可读时显示 unavailable。该角度沿用固件坐标系，尚未验证机身左右对应关系。普通拍手不属于该接口。Mac 远程部署需另行提供本机可访问的固件日志源。
