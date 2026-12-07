@@ -80,7 +80,7 @@ Y1没有已验证的地图卸载、墙/轨道/区域/POI管理，以及天轶专
 
 独立actuator卡，`start/stop/info`、`list_maps()`、`select_map(map_name)`、`clear_trajectory()`；map_name为已有唯一名称，留空恢复跟随活动地图。选择仅改变显示，不调用load_map、不建图、不启动导航、不占运动资源。进程启动不发布，画布start后以2Hz输出 `/<ns>/controlled_spatial/map`，格式 `sensor/mapping`、ROS消息 `UInt8MultiArray`；与天轶一致的17字节`<fffBI`头、float32 XYZ点、长度前缀JSON元数据及显示yaw符号。点云最多80000点，轨迹最多400点，2秒刷新地图/点位，0.5秒刷新有效定位。
 
-隔离reader订阅之前已发现的domain23 `/map`（标准OccupancyGrid，BEST_EFFORT/TRANSIENT_LOCAL、depth1）。网格经已有二进制RPC传到主进程，不以JSON/base64转发格值；最多400万格。按真实resolution、origin位置和yaw转换占用格，未知格不画障碍。原厂MapRepository提供地图名/UUID、尺寸、边界、标记和虚拟墙；叠加controlled_spatial存储的本地点位，点位用柱和朝向线显示。只有TRACKING且map_uuid匹配的定位用于机器人位置及轨迹，不以odom替代。
+隔离reader订阅之前已发现的domain23 `/map`（标准OccupancyGrid，BEST_EFFORT/TRANSIENT_LOCAL、depth1）。网格经已有二进制RPC传到主进程，不以JSON/base64转发格值；最多400万格。按真实resolution、origin位置和yaw转换占用格，未知格不画障碍。原厂MapRepository提供地图名/UUID、尺寸、边界、标记和虚拟墙；叠加controlled_spatial存储的本地点位，点位采用天轶同尺寸圆柱（半径0.14m、高0.82m）和实心朝向箭头（长0.55m），独立预留最多20000点，地图抽样不稀释点位。只有TRACKING且map_uuid匹配的定位用于机器人位置及轨迹，不以odom替代。
 
 **离线实现边界：**本轮按用户要求未连接实机。`/map`实际类型/QoS、原点和原厂地图尺寸的一致性、地图定位方向尚待验收；`grid_alignment_validated=false`。切换活动UUID后要求新接收的栅格序号及几何匹配，不给旧像素换地图标签；标准OccupancyGrid本身没有地图UUID，因此这是活动地图与几何关联检查，不是原子硬件快照。栅格缺失或不匹配时仍输出已知边界/点位，`info.latest.grid_available=false/grid_error`说明原因。选择非活动地图目前显示其边界和点位，不复用活动地图栅格，也不猜测原厂base_map路径/文件格式；离线地图底图导出待查。
 
@@ -165,3 +165,5 @@ PYTHONPATH=ubtrobot/cruzr_y1 python3 -m unittest discover -s ubtrobot/cruzr_y1/t
 ```
 
 测试不需要连接机器人；RPC 测试需要允许绑定本机临时 HTTP 端口。
+
+spatial_map方向：地图保持原厂右手坐标，点位箭头使用(cos(yaw),sin(yaw))；协议头发送-map_yaw，因为当前mapping渲染器映射(x,y)到(X,-Z)，并令锥体rotationY=-wire_yaw。四个基本朝向与非直角朝向的回归确认锥体和点位箭头一致。此检查只证明驱动/渲染器转换一致，不能代替原厂rotation与真机机头朝向的现场核对；定位无效时原点占位箭头不是实际朝向。

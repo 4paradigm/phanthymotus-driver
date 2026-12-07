@@ -10,6 +10,37 @@ import time
 from common.vendor_runtime import action_schema, tool
 
 MAX_POINTS = 80000
+MAX_TAG_POINTS = 20000
+
+
+def _marker_template():
+    # Same pillar, shaft and filled arrowhead geometry as Tianyi, without NumPy.
+    points = [(.14*math.cos(i*math.tau/24), .14*math.sin(i*math.tau/24), .04+.78*j/19)
+              for j in range(20) for i in range(24)]
+    points += [(d*.38/27, lateral, .14+dz)
+               for d in range(28) for lateral in (-.035,0.,.035) for dz in (-.025,0.,.025)]
+    for i in range(18):
+        d=.30+.25*i/17
+        width=.16*(1-(d-.30)/.25)
+        points += [(d,-width+2*width*j/8,.14+dz) for j in range(9) for dz in (-.03,0.,.03)]
+    return tuple(points)
+
+
+MARKER = _marker_template()
+
+
+def tag_points(tags):
+    if not tags:
+        return []
+    # Sample across the whole template, retaining every tag within a fixed
+    # budget before allocation; map density cannot erase the markers.
+    samples=min(len(MARKER),MAX_TAG_POINTS//len(tags))
+    indices=[round(i*(len(MARKER)-1)/max(1,samples-1)) for i in range(samples)]
+    points=[]
+    for tag in tags:
+        c,s=math.cos(tag['yaw']),math.sin(tag['yaw'])
+        points += [(tag['x']+c*x-s*y,tag['y']+s*x+c*y,z) for x,y,z in (MARKER[i] for i in indices)]
+    return points
 
 
 def number(value):
@@ -125,20 +156,21 @@ def payload(snapshot, pose, trajectory, geometry):
             points += line(wall['start'],wall['end'],.20)
         except (KeyError, TypeError, ValueError):
             continue
-    for tag in tags:
-        for i in range(20):
-            points.append((tag['x'],tag['y'],.04+i*.04))
-        points += line(tag, {'x':tag['x']+.4*math.cos(tag['yaw']), 'y':tag['y']+.4*math.sin(tag['yaw'])}, .14)
-    points += [(x,y,.16) for x,y in trajectory]
-    points = points[::max(1, math.ceil(len(points)/MAX_POINTS))]
+    markers=tag_points(tags)
+    trail=[(x,y,.16) for x,y in trajectory]
+    budget=MAX_POINTS-len(markers)-len(trail)
+    points = points[::max(1, math.ceil(len(points)/budget))] + markers + trail
     meta = {'version':3, 'active_map':robot_map.get('name'), 'map_uuid':uuid,
             'runtime_active_map_uuid':snapshot.get('active_map_uuid'), 'maps':snapshot.get('maps',[]),
             'tags':tags, 'robot':robot, 'boundary':boundary, 'artifacts':artifacts,
             'trajectory_points':len(trajectory), 'grid_available':grid_error is None,
+            'tag_points':len(markers),
             'grid_points':sum(point[2] == 0 for point in base),
             'grid_error':grid_error, 'grid_association':'active_map_and_geometry', 'grid_alignment_validated':False,
             'grid_source':snapshot.get('grid_source'),
             'laser_points':0, 'head_cloud_points':0}
+    # Renderer maps (x,y) -> (X,-Z), then rotates its +X cone by -wire_yaw.
+    # Sending -map_yaw makes that cone match the tag arrow's map direction.
     raw = struct.pack('<fffBI',robot['x'],robot['y'],-robot['yaw'],7,len(points))
     raw += b''.join(struct.pack('<fff',*point) for point in points)
     metadata = json.dumps(meta,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()

@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from canvas_lifecycle import CanvasCard
 from external_ros import SnapshotBackend
 from spatial_backend import SpatialBackend
-from spatial_map import SpatialMapPlugin, grid_points, map_geometry, payload
+from spatial_map import SpatialMapPlugin, grid_points, map_geometry, payload, tag_points, MARKER
 
 
 def saved_map(uuid='m1', name='office'):
@@ -45,6 +45,32 @@ def decode(raw):
 
 
 class GeometryTests(unittest.TestCase):
+    def test_tianyi_markers_have_pillar_and_filled_arrowhead(self):
+        points=tag_points([{'x':0.,'y':0.,'yaw':0.}])
+        self.assertEqual(len(MARKER),len(points))
+        self.assertAlmostEqual(.82,max(p[2] for p in points))
+        self.assertAlmostEqual(.55,max(p[0] for p in points))
+        self.assertTrue(any(.3<x<.55 and abs(y)>.05 for x,y,z in points))
+        self.assertLessEqual(len(tag_points([{'x':i,'y':0.,'yaw':0.} for i in range(2000)])),20000)
+
+    def test_green_cone_and_tag_arrows_agree_in_renderer_coordinates(self):
+        # Independently apply Three.js Y rotation to its +X cone. The mapping
+        # renderer uses rotationY=-wireYaw and maps world +Y to screen -Z.
+        for yaw in (0.,math.pi/2,math.pi,-math.pi/2,.7):
+            with self.subTest(yaw=yaw):
+                p=pose();p['pose']['rotation']=yaw
+                wire,_=payload(snapshot(),p,deque(),([],None,None))
+                wire_yaw=decode(wire)[0][2]
+                rotation=-wire_yaw
+                cone=(math.cos(rotation),-math.sin(rotation))
+                expected=(math.cos(yaw),-math.sin(yaw))
+                self.assertAlmostEqual(expected[0],cone[0],places=6)
+                self.assertAlmostEqual(expected[1],cone[1],places=6)
+                arrow=tag_points([{'x':0.,'y':0.,'yaw':yaw}])
+                tip=max(arrow,key=lambda p:p[0]*math.cos(yaw)+p[1]*math.sin(yaw))
+                self.assertAlmostEqual(.55*expected[0],tip[0],places=6)
+                self.assertAlmostEqual(.55*expected[1],-tip[1],places=6)
+
     def test_occupancy_unknown_and_free_cells_are_not_obstacles(self):
         points,error = grid_points(grid(),saved_map())
         self.assertIsNone(error)
