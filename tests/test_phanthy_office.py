@@ -534,6 +534,31 @@ def test_warm_query_recaptures_expired_auth_once(edge, tmp_path, monkeypatch):
     assert requests == [old_headers, old_headers, new_headers, new_headers]
 
 
+def test_new_booking_is_visible_on_a_second_query_for_the_same_day(edge, tmp_path, monkeypatch):
+    import json
+
+    site = visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)
+    loads, requests, bookings = [], [], []
+
+    def load(page):
+        loads.append(page)
+        return {"authorization": "test-token"}
+
+    def evaluate(page, script, args):
+        url, filters, _ = args
+        requests.append(filters)
+        return {"status": 200, "url": url, "text": json.dumps({"data": bookings})}
+
+    monkeypatch.setattr(site, "_load_list", load)
+    monkeypatch.setattr(_FakePage, "evaluate", evaluate, raising=False)
+    day = "2026-11-25"
+    assert site.visits(day) == []
+    bookings.append({"visitId": "new-booking", "visitorName": "张三", "status": "0"})
+    assert [visit.visit_id for visit in site.visits(day)] == ["new-booking"]
+    assert len(loads) == 1
+    assert len(requests) == 2 and requests[0] == requests[1]
+
+
 def test_print_waits_for_booking_row_before_checking_uniqueness(edge, tmp_path, monkeypatch):
     site = visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)
     page = site._browser(headless=False)
