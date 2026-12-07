@@ -179,3 +179,5 @@ PYTHONPATH=ubtrobot/cruzr_y1 python3 -m unittest discover -s ubtrobot/cruzr_y1/t
 spatial_map方向：现场点位P0=359.9636608889905、P1=266.1588220497117、P2=179.43387794941066确认Localizer/点位rotation为度。显示层固定将其转换并归一化为弧度（不按数值大小猜测单位），存储及原厂导航透传值不变；OccupancyGrid四元数仍按弧度解析。地图保持原厂右手坐标，点位箭头使用(cos(yaw),sin(yaw))；协议头发送-map_yaw，因为当前mapping渲染器映射(x,y)到(X,-Z)，并令锥体rotationY=-wire_yaw。四个基本朝向与非直角朝向的回归确认锥体和点位箭头一致。此检查只证明驱动/渲染器转换一致，不能代替原厂rotation与真机机头朝向的现场核对；定位无效时原点占位箭头不是实际朝向。
 
 地图显示层：真机test1的OccupancyGrid包含25332个低占用已知格和1677个>=50占用格，原先仅画障碍点导致底图稀疏。现低占用格以z=-0.03显示底层，占用格以z=0.20显示障碍层，各最多30000点；未知格255不画。高度仅为现有高度着色renderer的显示分层，不是实际障碍高度，不修改原始占用概率/地图。info增加grid_floor_points/grid_occupied_points。
+
+现场补充：导航板MapRepository的base_map为/download/image/<uuid>.png，已确认192.168.1.4:8080可只读下载，尺寸/原点与/map匹配。reader重启后/map可能不重放，现无可用实时栅格时按精确UUID读取该保存PNG，禁代理/重定向/任意URL，限制8MB/400万像素，匹配地图尺寸；PNG上下翻转到ROS格序，灰128未知、255自由、概率按(255-gray)/255还原。不改地图、不切图。这样无需重新建图即可恢复已存地图显示，也支持非活动保存地图；不新增依赖。

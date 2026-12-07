@@ -56,6 +56,34 @@ class SpatialBackend:
 
     def maps(self):return self.invoke('MapRepository','FindAllMaps').get('value',[])
 
+    def saved_grid(self,params):
+        import re
+        from io import BytesIO
+        from urllib.request import build_opener,HTTPRedirectHandler,ProxyHandler
+        from PIL import Image
+        m=self.find(params)
+        uuid=m['uuid']
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',uuid):
+            raise ValueError('invalid_saved_map_uuid')
+        path='/download/image/'+uuid+'.png'
+        if m.get('base_map')!=path:raise ValueError('unverified_saved_map_image_path')
+        class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self,*args,**kwargs):return None
+        with build_opener(ProxyHandler({}),NoRedirect()).open('http://192.168.1.4:8080'+path,timeout=2) as response:
+            raw=response.read(8*1024*1024+1)
+        if len(raw)>8*1024*1024:raise ValueError('saved_map_image_too_large')
+        with Image.open(BytesIO(raw)) as image:
+            if image.format!='PNG' or image.size!=(m['w'],m['h']) or image.width*image.height>4_000_000:
+                raise ValueError('saved_map_image_geometry_mismatch')
+            # Verified vendor PNG: white=free, gray128=unknown, probability
+            # encoded as 255*(1-p). PNG top row is grid's final Y row.
+            pixels=image.convert('L').transpose(Image.Transpose.FLIP_TOP_BOTTOM).tobytes()
+        data=bytes(255 if v==128 else round((255-v)*100/255) for v in pixels)
+        return {'source_state':'running','source':'factory_saved_png','map_uuid':uuid,
+                'width':m['w'],'height':m['h'],'resolution':m['resolution'],
+                'header':{'frame_id':'map'},'origin':{'position':{**m['origin'],'z':0.},
+                'orientation':{'x':0.,'y':0.,'z':0.,'w':1.}},'data_bytes':data}
+
     def chassis(self):
         raw=self.rpc.call('navigation',CHASSIS,'ObserveStatus')
         current=raw.get('current',{})
@@ -133,6 +161,7 @@ class SpatialBackend:
                 return {'maps':[{k:m.get(k) for k in ('uuid','name','w','h','resolution','created_at','updated_at')} for m in self.maps()]}
             if action=='resolve_map':
                 m=self.find(params);return {'map_uuid':m['uuid'],'map_name':m.get('name')}
+            if action=='saved_grid':return self.saved_grid(params)
             if action=='visual_map':
                 active=self.invoke('MapRepository','GetActiveMapUuid').get('value')
                 maps=self.maps()

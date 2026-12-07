@@ -299,6 +299,16 @@ class SpatialMapPlugin:
                         usable = False
                     if usable:
                         bound_uuid, last_grid_sequence = active, sequence
+                    if not usable or grid.get('source_state')!='running':
+                        if map_uuid:
+                            try:
+                                saved=self.worker.call('spatial.saved_grid',map_uuid=map_uuid)
+                                if saved.get('map_uuid')!=map_uuid:
+                                    raise ValueError('saved_grid_uuid_mismatch')
+                                grid,usable=saved,True
+                                snapshot['grid_source']={'source':'factory_saved_png','map_uuid':map_uuid}
+                            except Exception as exc:
+                                snapshot['grid_source']['saved_grid_error']=str(exc)[:160]
                     new_geometry = map_geometry(snapshot.get('map'), grid if usable else None)
                     with self.lock:
                         if revision != self.revision:

@@ -160,6 +160,21 @@ class GeometryTests(unittest.TestCase):
 
 
 class ReaderAndServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_saved_png_is_flipped_decoded_and_bound_to_uuid(self):
+        from io import BytesIO
+        from PIL import Image
+        b=SpatialBackend(Mock(),Mock())
+        b.find=Mock(return_value={**saved_map(),'base_map':'/download/image/m1.png'})
+        image=Image.frombytes('L',(2,2),bytes([0,128,255,64]))
+        out=BytesIO();image.save(out,format='PNG')
+        with patch('urllib.request.build_opener') as opener:
+            opener.return_value.open.return_value.__enter__.return_value.read.return_value=out.getvalue()
+            decoded=b.saved_grid({'map_uuid':'m1'})
+            self.assertEqual(bytes([0,75,100,255]),decoded['data_bytes'])
+            self.assertEqual('m1',decoded['map_uuid'])
+            self.assertEqual('http://192.168.1.4:8080/download/image/m1.png',opener.return_value.open.call_args.args[0])
+            b.find.return_value['base_map']='http://untrusted/image.png'
+            with self.assertRaises(ValueError):b.saved_grid({'map_uuid':'m1'})
     async def test_standard_grid_bytes_are_bounded_and_static_map_remains_readable(self):
         clock=[1.]
         backend=SnapshotBackend(clock=lambda:clock[0])
