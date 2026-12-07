@@ -74,7 +74,7 @@ def diagnose(endpoint, photos=0):
     check("server", lambda: rpc(endpoint,"initialize"))
     def check_cards():
         cards = [t["name"] for t in rpc(endpoint,"tools/list")["tools"]]
-        expected = {"arm_control", "joints", "model", "piper_photo", "piper_camera_live", "piper_camera_depth"}
+        expected = {"arm_control", "piper_teach", "joints", "model", "piper_photo", "piper_camera_live", "piper_camera_depth"}
         if set(cards) != expected:
             raise RuntimeError(f"Production tools mismatch: expected {sorted(expected)}, received {sorted(cards)}")
         return cards

@@ -14,6 +14,7 @@ from agilex.piper.intent_motion import (DirectionUnavailable, checked_state, car
 from agilex.piper.intent_teaching import exit_teaching_and_hold
 from agilex.piper.path_capability import path_capability, adapter_serial
 from agilex.piper.completion import ActionCompletions, run_async
+from agilex.piper.teach import TEACH, TeachCard
 from agilex.piper.user_motion import (vector, target_pose, joint_target, execute_target,
                                      tcp_transform, Transform, failure_feedback, require_controller_idle)
 
@@ -39,6 +40,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.completions = ActionCompletions(self)
+        self.teach = TeachCard(self)
 
     def run_async(self, name, action, args):
         return run_async(self, name, action, args, error_text=public_error)
@@ -162,7 +164,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
                               + 'Reset returns to the joint position reported in Get status and its action description, with the gripper unchanged. '
                               + 'Set gripper uses the opening width in millimetres. '
                               + 'Keep the workspace clear; a numeric target may still be unreachable.')
-        return tools
+        return [*tools, self.teach.get_tool()]
 
     def _args(self, name, action, args):
         if name != CONTROL:
@@ -223,7 +225,14 @@ class UnifiedControlPlugin(IntentControlPlugin):
                 raise ValueError('Pose orientation must be within [-180, 180] degrees.')
         return result
 
+    def dispatch(self, action, args):
+        if args.get('_tool_name') == TEACH:
+            return self.teach.dispatch(action, args)
+        return super().dispatch(action, args)
+
     def dispatch_sync(self, action, args):
+        if args.get('_tool_name') == TEACH and action == 'play':
+            return self.teach.play(args['trajectory'], workspace_clear=args.get('workspace_clear'))
         if args.get('_tool_name', CONTROL) == CONTROL and action == 'get_status':
             return super().dispatch_sync('info', args)
         return super().dispatch_sync(action, args)

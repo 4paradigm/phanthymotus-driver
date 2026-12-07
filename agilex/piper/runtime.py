@@ -186,16 +186,17 @@ class PiperRuntime:
             else:
                 self.stopped_cards.discard(name)
 
-    def request_stop(self, name=None):
+    def request_stop(self, name=None, *, close_card=True):
         with self.lifecycle:
-            if name is None:
-                self.closed = True
-            else:
-                self.stopped_cards.add(name)
-            if name is None or name in {"arm_control", "piper_arm", "piper_joint", "piper_permission"}:
-                self.revoke_manual_permission()
-            if name not in {"piper_photo", "piper_status"}:
-                self.previews.invalidate()
+            if close_card:
+                if name is None:
+                    self.closed = True
+                else:
+                    self.stopped_cards.add(name)
+                if name is None or name in {"arm_control", "piper_arm", "piper_joint", "piper_permission"}:
+                    self.revoke_manual_permission()
+                if name not in {"piper_photo", "piper_status"}:
+                    self.previews.invalidate()
             affected = self.gate.locked() and (name is None or name == self.active_card)
             if affected:
                 self.cancel.set()

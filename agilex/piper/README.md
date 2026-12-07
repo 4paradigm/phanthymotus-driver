@@ -1,6 +1,6 @@
 # PiPER arm control and monitoring
 
-The canvas provides **Arm control** (`arm_control`), **Joints** (`joints`),
+The canvas provides **Arm control** (`arm_control`), **Teach** (`piper_teach`), **Joints** (`joints`),
 **On camera** (`piper_camera_live`) and **Depth camera** (`piper_camera_depth`).
 The three sensors are read-only. They share the existing driver lifecycle and
 keep monitoring when the control card stops. No Parameters or
@@ -40,6 +40,32 @@ submission for actual stable arrival. Low-speed large moves can still exceed thi
 limit. Reset is a trajectory, not firmware reset, zero calibration or error
 clearing; its target and source appear in Get status. Physical return paths and
 stopping latency require separate supervised acceptance.
+
+## Teach
+
+**Teach** (`piper_teach`) records measured joint positions for one PiPER. Enter
+drag teaching using the arm controls, then select **Start recording** and
+enter a new trajectory name. **Save recording** finalizes it, as does exiting
+drag teaching normally. A recording holds the driver's operation gate, samples
+fresh six-axis feedback every 200 ms and is limited to 30 seconds. **Get status**
+shows recording time and point count. A gap over 0.5 seconds discards the recording.
+Enter and exit teaching on the arm itself. **List trajectories** and
+**Delete trajectory** manage recordings in `data_dir/teach`. Use a separate
+`data_dir` for each arm.
+
+To play, exit teaching and have the arm in CAN control with all six joints
+enabled. Select **Check playback start** to compare the current and recorded
+joint angles and see any blockers. Place the arm within 0.5° of the recorded
+start on each joint and confirm the workspace is clear before selecting **Play**.
+Playback needs the same deployment motion permission as Arm control. It
+validates every recorded point against the current joint limits and reuses
+the guarded joint-move primitive at 1% speed. The arm waits for measured
+arrival at each waypoint. Original timing and gripper movement are not
+reproduced. **Pause** waits for the next confirmed waypoint, **Resume** checks
+the held position, and **Stop** cancels the current operation. Stop during
+recording discards the unsaved recording. Get status and ACP report progress
+and the final playback outcome, respectively. Supervised physical acceptance
+of trajectory clearance and stop latency is separate from simulated tests.
 
 ## Three-view live video on ALOHA
 
