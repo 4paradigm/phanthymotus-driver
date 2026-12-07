@@ -279,6 +279,9 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
     else:
         nav.close_third_speed_ctrl()  # a timed-out acquire may still have bound control
         return finish("error", {"stop_reason": "speed control not acquired"})
+    if stop.is_set():  # cancelled while acquiring: never start the controller
+        nav.close_third_speed_ctrl()
+        return finish("cancelled", {"stop_reason": "cancelled"})
     try:
         controller = Controller(feedback, lambda *v: nav.send_third_expected_speed(twist(*v)),
                                 exceptions.blocked, stop, float(max_linear),

@@ -135,7 +135,7 @@ class HeliosRelativeMove:
         elif action == "move":
             x, y, yaw = (_arg(args, key) for key in ("x_m", "y_m", "yaw_deg"))
         else:
-            raise ValueError(f"unknown action: {action}")
+            return None  # driver contract: unknown actions take the bundle's unsupported-action path
         if max(abs(x), abs(y)) > MAX_DISTANCE_M or abs(yaw) > MAX_YAW_DEG:
             raise ValueError(f"x_m/y_m are limited to ±{MAX_DISTANCE_M:g} m and yaw_deg to ±{MAX_YAW_DEG:g}°")
         if not self._motion_enabled:

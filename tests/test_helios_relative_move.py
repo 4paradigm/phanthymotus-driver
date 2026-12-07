@@ -337,3 +337,42 @@ def test_worker_keeps_stdout_and_returns_its_result_on_the_pipe(tmp_path):
     assert reply["status"] == "completed" and reply["result"]["stop_reason"] == "target_reached"
     assert b"[vendor] connecting" in proc.stdout and b"Operation aborted" in proc.stdout
     assert b"target_reached" not in proc.stdout
+
+
+def test_unknown_actions_take_the_unsupported_path():
+    assert HeliosRelativeMove(dict(ENABLED)).dispatch("dance", {}) is None
+
+
+def test_stop_during_speed_control_acquisition_never_starts_the_controller(tmp_path):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    for name, body in FAKE_SDK.items():
+        (lib / name).write_text(textwrap.dedent(body))
+    log = tmp_path / "speeds.log"
+    (lib / "nav.py").write_text(textwrap.dedent(f"""
+        import os, signal
+        class Vector3: pass
+        class Twist: pass
+        def has_nav_dev(): return True
+        def set_third_speed_ctrl():
+            os.kill(os.getpid(), signal.SIGTERM)  # stop_move arrives while acquiring
+            return True
+        def close_third_speed_ctrl():
+            open({str(log)!r}, "a").write("release\\n")
+            return True
+        def send_third_expected_speed(t):
+            open({str(log)!r}, "a").write(f"speed {{t.linear.x}} {{t.linear.y}} {{t.angular.z}}\\n")
+            return True
+    """))
+    read_fd, write_fd = os.pipe()
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(lib), str(DRIVER.parents[1])))}
+    proc = subprocess.run(
+        [sys.executable, "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
+         "0.5", "0", "0", "0.3", "30", "20", str(write_fd)],
+        env=env, pass_fds=(write_fd,), capture_output=True, timeout=30)
+    os.close(write_fd)
+    with os.fdopen(read_fd) as results:
+        reply = json.loads(results.read())
+    assert proc.returncode == 0, proc.stderr
+    assert reply == {"status": "cancelled", "result": {"stop_reason": "cancelled"}}
+    assert log.read_text().splitlines() == ["release"]  # no speed was ever commanded
