@@ -395,7 +395,8 @@ also cancels 10 s after that. If Nav2 does not accept a goal within
 `accept_timeout_s` (10 s), or gives no terminal result `result_grace_s` (10 s)
 after the driver's cancel, the action ends as `error` with
 `base_stop_confirmed: false` and the chassis is released; a goal accepted
-after that is cancelled at once. Nav2's terminal status is the completion sent to
+after that is cancelled at once. The `x-completion` timeout given to Agent Core
+covers this slowest path (60 + 10 + 10 s plus 5 s margin = 85 s). Nav2's terminal status is the completion sent to
 Agent Core: succeeded → `completed`, cancelled → `cancelled`, aborted →
 `error` (obstacle ahead, time allowance exceeded or lost odometry; Humble
 gives no reason, see the `behavior_server` log). Each result reports Nav2's

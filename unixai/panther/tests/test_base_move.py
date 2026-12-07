@@ -372,6 +372,28 @@ class BaseMoveTest(unittest.TestCase):
         self.assertIn("no terminal result", self.notes[0][2]["message"])
         self.assertIs(self.notes[0][2]["base_stop_confirmed"], False)
 
+    def test_completion_timeout_covers_the_slowest_terminal_path(self):
+        schema_timeout = self.card.get_tool()["inputSchema"]["x-completion"]["timeout"]
+        # 60 s allowance + 10 s driver cancel + 10 s result grace, plus margin.
+        self.assertEqual(schema_timeout, 85.0)
+        with fake_ros():
+            # Longest move the card accepts: allowance exactly max_time_s.
+            distance = self.card.max_distance
+            speed = distance / ((self.card.max_time - self.card.allowance_margin) / self.card.allowance_factor)
+            speed *= 1.0001  # stay just inside max_time_s despite rounding
+            r = self.card.dispatch("move_by", {"distance_m": distance, "speed_mps": speed})
+            self.assertEqual(r["state"], "accepted", r)
+            self.assertAlmostEqual(r["time_allowance_s"], self.card.max_time, places=1)
+            record = self.card.goal
+            self.sent("drive_on_heading")[0][2].set(Handle())
+            # Last moment the watchdog can still be waiting, relative to the start.
+            give_up_after = record["deadline"] + self.card.result_grace - record["started"]
+        self.assertLessEqual(give_up_after + 0.5, schema_timeout - 1.0)
+        # Even when Nav2 never accepts and accept_timeout_s is set very long.
+        card = base_move.BaseMovePlugin(self.device, dict(config(), accept_timeout_s=200.0),
+                                        self.executor, notify=lambda *a: None)
+        self.assertGreater(card.get_tool()["inputSchema"]["x-completion"]["timeout"], 200.0)
+
     def test_info_checks_nav2_live_once_started(self):
         with fake_ros():
             r = self.card.dispatch("info", {})

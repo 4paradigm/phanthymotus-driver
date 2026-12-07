@@ -24,6 +24,8 @@ from contracts import fresh
 
 ACTIONS = ("start", "info", "move_by", "rotate", "cancel", "stop")
 STATUS = {4: "completed", 5: "cancelled", 6: "error"}
+CANCEL_AFTER_S = 10.0       # driver cancels this long after Nav2's own time allowance
+COMPLETION_MARGIN_S = 5.0   # watchdog tick + completion POST
 
 
 def _yaw(q) -> float:
@@ -69,6 +71,12 @@ class BaseMovePlugin:
         # it gives up waiting for a terminal result.
         self.accept_timeout = float(config.get("accept_timeout_s", 10.0))
         self.result_grace = float(config.get("result_grace_s", 10.0))
+        # Agent Core must wait at least as long as the slowest terminal path:
+        # allowance <= max_time, driver cancel CANCEL_AFTER_S later, then
+        # result_grace (or accept_timeout if Nav2 never accepts), plus a margin
+        # for the 0.5 s watchdog tick and posting the completion.
+        self.completion_timeout = max(self.max_time + CANCEL_AFTER_S + self.result_grace,
+                                      self.accept_timeout) + COMPLETION_MARGIN_S
         if not (0 < self.min_distance < self.max_distance and 0 < self.default_speed <= self.max_speed
                 and 0 < self.min_angle < self.max_angle and self.max_spin > 0
                 and self.accept_timeout > 0 and self.result_grace > 0
@@ -115,7 +123,7 @@ class BaseMovePlugin:
                 "additionalProperties": False,
                 "x-resource": "base",
                 "x-action-params": params,
-                "x-completion": {"actions": ["move_by", "rotate"], "timeout": self.max_time + 15},
+                "x-completion": {"actions": ["move_by", "rotate"], "timeout": self.completion_timeout},
                 "x-hooks": {"on_interrupt_motion": {"action": "cancel"},
                             "on_interrupt_all": {"action": "cancel"}},
             },
@@ -345,7 +353,7 @@ class BaseMovePlugin:
                 raise RuntimeError("cancelled before the goal was sent")
             record = {"action_id": f"panther_base_move_{uuid.uuid4().hex[:12]}", "action": action,
                       "kind": kind, "target": target, "state": "accepting", "handle": None,
-                      "started": time.monotonic(), "deadline": time.monotonic() + allowance + 10.0,
+                      "started": time.monotonic(), "deadline": time.monotonic() + allowance + CANCEL_AFTER_S,
                       "accept_deadline": time.monotonic() + self.accept_timeout,
                       "start_pose": start_pose, "feedback": None}
             self.goal = record
