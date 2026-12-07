@@ -1,8 +1,6 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f
 ARG UBUNTU_MIRROR=http://ports.ubuntu.com/ubuntu-ports
-# Verified source model from release.261117.bb0a602; no code is inherited.
-ARG S10_DEPTH_MODEL_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/drivers/deep-robotics/s10-pro@sha256:f608a94272a1b6b386a80d59dd7bc335389997998ba4d8dd778f86b6ef57cda3
-ARG S10_DEPTH_MODEL_URL
+ARG S10_DEPTH_MODEL_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/vision/yolo26n-depth/onnx/yolo26n-depth.onnx
 FROM ${ROS_BASE_IMAGE} AS drdds-builder
 ARG UBUNTU_MIRROR
 RUN set -eu; package=python3-colcon-common-extensions; \
@@ -40,24 +38,13 @@ COPY requirements.txt /tmp/s10-pro-requirements.txt
 RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/s10-pro-requirements.txt && rm /tmp/s10-pro-requirements.txt
 WORKDIR /work
 
-FROM ${S10_DEPTH_MODEL_IMAGE} AS published-model
-
-FROM scratch AS model-input
-COPY --from=published-model /work/deep_robotics/s10_pro/resource/models/yolo26n-depth.onnx /model/source.onnx
-
-FROM runtime-dependencies AS model-input-url
-ARG S10_DEPTH_MODEL_URL
-COPY monocular_depth.py /tmp/s10_monocular_depth.py
-RUN python3 /tmp/s10_monocular_depth.py --download-url "${S10_DEPTH_MODEL_URL}" --output /model/source.onnx
-
-# BuildKit resolves only the selected model source.
-FROM model-input${S10_DEPTH_MODEL_URL:+-url} AS model-source
-
 FROM runtime-dependencies AS model-builder
+ARG S10_DEPTH_MODEL_URL
 COPY monocular_depth.py /work/deep_robotics/s10_pro/
 COPY requirements-build.txt /tmp/s10-pro-build-requirements.txt
-COPY --from=model-source /model/source.onnx /tmp/source-model.onnx
-RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/s10-pro-build-requirements.txt \
+RUN python3 /work/deep_robotics/s10_pro/monocular_depth.py \
+        --download-url "${S10_DEPTH_MODEL_URL}" --output /tmp/source-model.onnx \
+    && pip3 install --no-cache-dir -i ${PYPI_MIRROR} -r /tmp/s10-pro-build-requirements.txt \
     && python3 -m deep_robotics.s10_pro.monocular_depth --source-model /tmp/source-model.onnx
 
 FROM runtime-dependencies

@@ -398,11 +398,10 @@ the final depth grid is zlib-compressed.
 until the worker starts the job. `receive_to_enqueue_ms` measures from that
 same instant through handoff to the core-domain publisher, before DDS delivery.
 
-By default the build copies the upstream [YOLO26n depth export](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-depth.onnx)
-from the digest-pinned S10 release image. To build from a mirror, pass
-`--build-arg S10_DEPTH_MODEL_URL=<model-url>` to Buildx. This selects an
-independent download stage and skips the S10 release image. Both paths
-verify the source SHA-256
+By default the build downloads the upstream [YOLO26n depth export](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-depth.onnx)
+from the project COS mirror (`S10_DEPTH_MODEL_URL`), and can be overridden with
+`--build-arg S10_DEPTH_MODEL_URL=<model-url>` in Buildx. The builder verifies
+the source SHA-256
 `6583ec12521a7e75eacb209db63393158c7e0e772cda9fdad8c8c0fe74af2a1e`
 before preparing the bundled CPU model. The driver runs it with ONNX
 Runtime, Pillow and NumPy on the rectified RGB frame selected for fusion.
