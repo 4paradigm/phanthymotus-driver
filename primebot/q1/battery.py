@@ -10,6 +10,8 @@ from std_msgs.msg import String
 from common.vendor_runtime import action_schema, tool
 from robot import read_robot
 
+RESTART_DELAY_S = 5
+
 
 class BatteryCard:
     PREFIX = "battery"
@@ -24,21 +26,51 @@ class BatteryCard:
         self.latest = None
         self.active = True
         # Fast DDS profiles are process-wide. Only the vendor reader uses the physical LAN.
-        ctx = multiprocessing.get_context("spawn")
-        self.receiver, self.sender = ctx.Pipe(duplex=False)
-        self.stopping = ctx.Event()
-        self.reader = ctx.Process(target=read_robot, args=(robot_domain, self.sender, self.stopping))
+        self.robot_domain = robot_domain
+        self.mp = multiprocessing.get_context("spawn")
+        self.stopping = self.mp.Event()
+        self.reader = self.receiver = None
+        self.reader_started = 0.0
+        self.tick_failed = False
         self.timer = None
 
     def get_tool(self):
-        return tool(self.PREFIX, "sensor", "启元 Q1 电池：SOC、电压、电流、功率、温度、剩余容量与循环次数",
-                    action_schema({"info": ([], "状态与数据话题"), "start": ([], "开始输出"),
-                                   "stop": ([], "暂停输出")}, {}),
-                    topic_out=self.output)
+        return tool(
+            self.PREFIX,
+            "sensor",
+            "Live Q1 battery state of charge (SOC), voltage, current, power, temperature, "
+            "remaining capacity, and cycle count",
+            action_schema(
+                {
+                    "info": ([], "Get the card status, output topic, and latest battery reading"),
+                    "start": ([], "Resume publishing battery readings"),
+                    "stop": ([], "Pause publishing battery readings"),
+                },
+                {},
+            ),
+            topic_out=self.output,
+        )
+
+    def spawn_reader(self):
+        self.receiver, sender = self.mp.Pipe(duplex=False)
+        self.reader = self.mp.Process(target=read_robot, args=(self.robot_domain, sender, self.stopping),
+                                      daemon=True)
+        self.reader.start()
+        sender.close()
+        self.reader_started = time.monotonic()
+
+    def end_reader(self):
+        if self.reader is not None:
+            self.reader.join(timeout=3)
+            if self.reader.is_alive():
+                self.reader.terminate()
+                self.reader.join()
+        if self.receiver is not None:
+            self.receiver.close()
 
     def start(self):
-        self.reader.start()
-        self.sender.close()
+        with self.lock:
+            self.spawn_reader()
         self.timer = self.node.create_timer(0.5, self.tick)
 
     def stop(self):
@@ -47,14 +79,8 @@ class BatteryCard:
         self.stopping.set()
         if self.timer:
             self.timer.cancel()
-        if self.reader.pid:
-            self.reader.join(timeout=3)
-            if self.reader.is_alive():
-                self.reader.terminate()
-                self.reader.join()
-        self.sender.close()
         with self.lock:
-            self.receiver.close()
+            self.end_reader()
             self.node.destroy_node()
 
     def snapshot(self):
@@ -69,14 +95,26 @@ class BatteryCard:
         with self.lock:
             if self.stopping.is_set():
                 return
-            while not self.receiver.closed and self.receiver.poll():
+            # A timer on the shared core executor: an exception here ends its spin
+            # loop and stops every core topic of this driver.
+            try:
                 try:
-                    self.latest = self.receiver.recv()
+                    while self.receiver.poll():
+                        self.latest = self.receiver.recv()
                 except EOFError:
-                    self.receiver.close()
-                    break
-            if self.active:
-                self.publisher.publish(String(data=json.dumps(self.snapshot(), ensure_ascii=False)))
+                    pass
+                if (not self.reader.is_alive()
+                        and time.monotonic() - self.reader_started >= RESTART_DELAY_S):
+                    print(f"[q1] battery reader exited ({self.reader.exitcode}); restarting", flush=True)
+                    self.end_reader()
+                    self.spawn_reader()
+                if self.active:
+                    self.publisher.publish(String(data=json.dumps(self.snapshot(), ensure_ascii=False)))
+                self.tick_failed = False
+            except Exception as exc:
+                if not self.tick_failed:
+                    print(f"[q1] battery tick failed: {exc!r}", flush=True)
+                self.tick_failed = True
 
     def dispatch(self, action, args):
         with self.lock:

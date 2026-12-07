@@ -1,22 +1,58 @@
-# 启元 Q1 探索版
+# PrimeBot Q1 Explorer Bundle
 
-`battery` 是只读传感器卡。在 Motus 画布添加「启元 Q1 探索版 → battery」后，打开「查看数据流」可查看实时电池读数。驱动启动后，卡片每 0.5 秒向 Core 发布一次 JSON，默认话题为 `/primebot_q1/battery`，格式为 `data/json`。
+`battery` is a read-only sensor card. Add **PrimeBot Q1 Explorer Bundle → battery** on the
+canvas and open its data stream to see live battery readings. From driver startup the card
+publishes JSON on `/primebot_q1/battery` (`data/json`) every 0.5 s.
 
-数据来自 `/aima/hal/bms/state`（`aimdk_msgs/msg/Bms`）。画布 JSON 的 `battery` 对象包含以下字段。
+Readings come from `/aima/hal/bms/state` (`aimdk_msgs/msg/Bms`). The `battery` object holds:
 
-| 指标 | 字段 | 单位 |
+| Reading | Field | Unit |
 | --- | --- | --- |
-| 荷电状态（SOC） | `percentage` | %，直接取自 BMS 剩余容量百分比 |
-| 电压、电流、输出功率 | `voltage_v`、`current_a`、`power_w` | V、A、W，电流为负表示放电 |
-| 电池温度 | `temperature_c` | °C |
-| 剩余容量 | `remaining_capacity_mah` | mAh |
-| 完整循环次数 | `cycle_count` | 次 |
-| 累计充放电容量 | `cycle_total_capacity_mah` | mAh |
-| 厂商电池状态位 | `status_bits` | BMS 原始位掩码 |
+| State of charge | `percentage` | %, the BMS remaining-capacity percentage |
+| Voltage, current, output power | `voltage_v`, `current_a`, `power_w` | V, A, W; negative current is discharge |
+| Battery temperature | `temperature_c` | °C |
+| Remaining capacity | `remaining_capacity_mah` | mAh |
+| Full cycles | `cycle_count` | count |
+| Cumulative cycled capacity | `cycle_total_capacity_mah` | mAh |
+| Vendor status bits | `status_bits` | raw BMS bitmask |
 
-`info` 返回卡片状态、输出话题与最近读数。driver 默认持续发布电池数据，Motus 的系统动作 `stop` 和 `start` 可以暂停和恢复发布。`battery.state` 为 `waiting` 表示等待首个样本，`live` 表示样本在 5 秒以内，`stale` 表示最后读数已过期。`age_s` 给出样本年龄。 已保存的旧画布需要将 `status` 卡换成 `battery`，并将下游连接指向 `/primebot_q1/battery`。
+`info` returns the card state, output topic and latest reading. `stop` and `start` pause and
+resume publishing. `battery.state` is `waiting` before the first sample, `live` while the
+sample is at most 5 s old and `stale` after that; `age_s` gives the sample age.
 
-## ARM64 Docker 部署
+## Deployment
+
+Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
+host's Compose file. The driver uses host networking: the BMS reader runs in its own process on
+DDS domain 0 with the vendor Fast DDS profile and reaches the robot network directly, while the
+card publishes on domain 42 through the host's loopback profile. Core reaches the driver at
+`http://localhost:15748/mcp`.
+
+The image builds the `aimdk_msgs` package of the official PrimeBot SDK v1.1.8.0 (commit
+`618d995d4362f981ab5945624f8be9343c2cb68b`), downloaded from the
+[PrimeBot developer site](https://dev.primebot.com/download) and checked against its SHA-256.
+Build argument `Q1_SDK_URL` points to a mirror of the same ZIP.
+
+To check the raw BMS message on a host connected to the Q1 with the vendor workspace sourced:
+
+```bash
+timeout 5 ros2 topic echo /aima/hal/bms/state --once
+```
+
+See the [SDK quick start](https://github.com/PrimebotTech/primebot-q1-sdk/blob/main/docs/zh/SDK快速入门与集成指南.md)
+and [interface reference](https://github.com/PrimebotTech/primebot-q1-sdk/blob/main/docs/zh/接口说明.md).
+
+## Tests
+
+`tests/test_battery.py` runs inside the driver image with a local BMS publisher on isolated
+domains 87 and 88; it needs no robot. From the repository root:
+
+```bash
+docker run --rm --network none \
+  -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
+  <driver image> bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash &&
+    /usr/bin/python3 /work/primebot/q1/tests/test_battery.py'
+```
 
 `mic` 是内置麦克风传感器。默认输出 `/primebot_q1/mic/audio`，可以在 Motus 画布连到 Perception ASR。驱动通过 PulseAudio 读取 48 kHz 八声道 S16LE，将第 5、6 路混成单声道并重采样。发布的 `audio_msgs/msg/AudioChunk` 为 16 kHz 单声道 S16LE，每帧 1024 字节，端口格式为 `audio/pcm-16k`。
 
