@@ -1,0 +1,157 @@
+import queue
+import threading
+import time
+import unittest
+
+from common.vendor_runtime import DriverBundle
+from rokae.helios.joint_move import Feedback, HeliosJointMove
+
+
+class Controller:
+    def __init__(self):
+        self.state = "idle"
+        self.motion_id = None
+        self.angles = (5, 10, 15, 20, 25, 30, 35)
+        self.target = None
+        self.count = 0
+        self.commands = []
+        self.submitted = threading.Event()
+        self.arrive = threading.Event()
+        self.freeze = False
+
+    def acquire(self, side):
+        self.commands.append(("acquire", side))
+
+    def release(self, side):
+        self.commands.append(("release", side))
+
+    def soft_limits(self, _side):
+        return ((-90, 90),) * 7
+
+    def feedback(self, _side):
+        if self.state == "running" and self.arrive.is_set():
+            self.state = "idle"
+            self.angles = self.target
+        if not self.freeze:
+            self.count += 1
+        velocities = ((2,) if self.state == "running" else (0,)) * 7
+        return Feedback(self.count, time.monotonic(), self.angles, velocities, self.state, self.motion_id)
+
+    def move(self, side, target, velocity):
+        self.commands.append(("move", side, target, velocity))
+        self.target = target
+        self.motion_id = "native-motion"
+        self.state = "running"
+        self.submitted.set()
+        return self.motion_id
+
+    def pause(self, side):
+        self.commands.append(("pause", side))
+        self.state = "paused"
+
+    def resume(self, side):
+        self.commands.append(("resume", side))
+        self.state = "running"
+        return self.motion_id
+
+    def stop(self, side):
+        self.commands.append(("stop", side))
+        self.state = "idle"
+        self.motion_id = None
+
+
+class HeliosJointMoveTests(unittest.TestCase):
+    def setUp(self):
+        self.control = Controller()
+        self.results = queue.Queue()
+        self.card = HeliosJointMove({"joint_move": {"motion_timeout_s": 0.6}}, self.control,
+                                   lambda *result: self.results.put(result))
+        self.bundle = DriverBundle([self.card])
+        self.card.start()
+        self.addCleanup(self.card.stop)
+
+    def call(self, action, **args):
+        return self.bundle.dispatch("joint_move", dict(action=action, **args))
+
+    def result(self, receipt, status):
+        self.assertEqual(receipt["state"], "running")
+        action_id, terminal, details = self.results.get(timeout=3)
+        self.assertEqual(action_id, receipt["action_id"])
+        self.assertEqual(terminal, status, details)
+        return details
+
+    def test_canvas_contract_matches_dobot_actions_and_requires_confirmation(self):
+        schema = self.call("info")["inputSchema"]
+        self.assertEqual(schema["x-completion"]["actions"],
+                         ["move_j", "rel_joint_mov_j", "stop_motion", "pause", "resume"])
+        absolute = schema["x-action-params"]["move_j"]["params"]
+        relative = schema["x-action-params"]["rel_joint_mov_j"]["params"]
+        self.assertIn("joint7_deg", absolute)
+        self.assertIn("joint7_offset_deg", relative)
+        self.assertNotIn("default", schema["properties"]["confirm_move"])
+        self.assertNotIn("acceleration", schema["properties"])
+        with self.assertRaisesRegex(ValueError, "confirm_move"):
+            self.call("move_j", side="left", joint1_deg=0, confirm_move=1)
+        with self.assertRaisesRegex(ValueError, "acceleration is unsupported"):
+            self.call("move_j", side="left", joint1_deg=0, acceleration=10, confirm_move=True)
+        self.assertEqual(self.control.commands, [])
+
+    def test_default_driver_exposes_card_without_a_live_backend(self):
+        default = DriverBundle([HeliosJointMove({})])
+        self.assertEqual(default.get_all_tools()[0]["type"], "actuator")
+        self.assertEqual(default.dispatch("joint_move", {"action": "start"})["state"], "unavailable")
+        with self.assertRaisesRegex(RuntimeError, "not configured"):
+            default.dispatch("joint_move", {"action": "move_j", "side": "left", "joint1_deg": 1,
+                                            "confirm_move": True})
+
+    def test_absolute_zero_and_relative_seventh_axis_use_actual_feedback(self):
+        self.control.arrive.set()
+        first = self.call("move_j", side="right", joint1_deg=0, confirm_move=True)
+        self.assertEqual(self.result(first, "completed")["reason"], "target_reached")
+        self.assertIn(("move", "right", (0, 10, 15, 20, 25, 30, 35), 10), self.control.commands)
+        second = self.call("rel_joint_mov_j", side="right", joint7_offset_deg=-2, velocity=8, confirm_move=True)
+        self.result(second, "completed")
+        self.assertIn(("move", "right", (0, 10, 15, 20, 25, 30, 33), 8), self.control.commands)
+
+    def test_final_target_outside_soft_limits_never_submits_or_stops(self):
+        receipt = self.call("rel_joint_mov_j", side="left", joint7_offset_deg=60, confirm_move=True)
+        self.assertIn("joint 7", self.result(receipt, "error")["reason"])
+        self.assertEqual(self.control.commands, [("acquire", "left"), ("release", "left")])
+        with self.assertRaisesRegex(ValueError, "SafeSkin"):
+            self.call("move_j", side="left", joint7_deg=40, detect_collision=True, confirm_move=True)
+
+    def test_pause_resume_keeps_one_controller_task_and_lease(self):
+        move = self.call("move_j", side="left", joint7_deg=40, confirm_move=True)
+        self.assertTrue(self.control.submitted.wait(1))
+        with self.assertRaisesRegex(RuntimeError, "active"):
+            self.call("move_j", side="right", joint7_deg=40, confirm_move=True)
+        pause = self.call("pause", side="left", confirm_move=True)
+        self.result(move, "cancelled")
+        self.assertEqual(self.result(pause, "completed")["reason"], "paused")
+        self.assertNotIn(("release", "left"), self.control.commands)
+        resume = self.call("resume", side="left", confirm_move=True)
+        self.control.arrive.set()
+        self.result(resume, "completed")
+        self.assertEqual([command[0] for command in self.control.commands],
+                         ["acquire", "move", "pause", "resume", "release"])
+
+    def test_interrupt_hook_can_stop_current_side_with_fresh_feedback(self):
+        move = self.call("move_j", side="right", joint7_deg=40, confirm_move=True)
+        self.assertTrue(self.control.submitted.wait(1))
+        with self.assertRaisesRegex(RuntimeError, "stop the active"):
+            self.call("stop")
+        stop = self.call("stop_motion", confirm_move=True)
+        self.result(move, "cancelled")
+        self.assertEqual(self.result(stop, "completed")["reason"], "stopped")
+        self.assertEqual(self.control.commands[-2:], [("stop", "right"), ("release", "right")])
+
+    def test_cached_feedback_cannot_confirm_stop_or_release_lease(self):
+        move = self.call("move_j", side="right", joint7_deg=40, confirm_move=True)
+        self.assertTrue(self.control.submitted.wait(1))
+        self.control.freeze = True
+        stop = self.call("stop_motion", confirm_move=True)
+        self.result(move, "cancelled")
+        self.assertIn("fresh feedback", self.result(stop, "error")["reason"])
+        self.assertNotIn(("release", "right"), self.control.commands)
+        self.control.freeze = False
+        self.result(self.call("stop_motion", confirm_move=True), "completed")

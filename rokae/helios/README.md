@@ -10,6 +10,17 @@
 | `loco_state` | sensor | 原厂里程计位置和朝向、机体系速度，默认 10 Hz |
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，合并为约 10 Hz 的 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
+| `joint_move` | actuator | 越疆式单臂关节运动表单；当前只完成离线控制流程，默认没有 iNex 运动后端 |
+
+## 单臂关节运动 `joint_move`（离线开发）
+
+参考同仓 [`dobot/cra`](../../dobot/cra/README.md) 的卡片协议：`move_j` 填绝对关节角（度），留空轴保持当前角度；`rel_joint_mov_j` 填关节偏移（度），留空按零，校验最终目标。增加 `side=left/right` 与第七轴。`pause`、`resume` 与 `stop_motion` 是业务动作，与画布生命周期 `stop` 分开。五个业务动作都要显式 `confirm_move=true`，用 `action_id` 和 ACP 报告终态。速度为整数百分比，默认 10。`detect_collision` 仅保留越疆字段兼容，不支持启用越疆安全皮肤，也不修改珞石本体保护。
+
+越疆的运动命令可以逐次传加速度；iNex SDK 的 `LoadJointWaypointsReq` 只有 `speed_scale`，没有单次加速度字段。iNex 的关节运动指南也明确说单段 PTP 的加速度和 jerk 由 `motion_params.yaml` 管理。因此画布不提供加速度输入，直接调用时也会拒绝该字段，不修改控制器全局配置。
+
+目前 `main.py` 注册卡片用于查看表单，`start` 返回 `unavailable`，业务动作拒绝执行。离线验证向 `HeliosJointMove` 注入 `JointController` 替身；现有只读 iNex 反馈仍照常运行。SDK 头文件确认 `robot/halt` 后可用 `robot/resume_joint_waypoint_path` 续跑剩余关节路点；`robot/stop_motion` 不是续跑入口，其请求结构也没有单臂选择字段。真实适配仍需确认单臂停止和清除续跑状态的方式、同一控制权下的请求传输，以及能与本次任务对应的有序反馈。真机接入还需配置可信的 Core ACP CA。
+
+已核对机载 SDK 的 `examples/motion/01_joint_position/python/joint_position.py`：`load_joint_waypoints` 按分区加载队列，`start_joint_waypoint_path` 传同一分区和 `loop=0` 单次执行。示例走原生 SDK 的二进制 RPC；其示范主流程会关闭运动心跳、对整机下电并切换双臂模式，不能作为本卡的准备流程。示例仅以 `robot/system_status` 的整机状态等待动作，不能单独证明选定臂已到了本次目标。接入时需结合所选臂的规划器和新鲜关节反馈；`plan/cancel` 虽有按分区的请求声明，但现有材料未说明它在暂停、减速和排队时的行为、是否清掉可恢复的路点，以及是否受同一运动会话控制。
 
 ## 数据与单位
 

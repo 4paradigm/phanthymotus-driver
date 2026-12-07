@@ -16,6 +16,7 @@ from .battery import HeliosBattery
 from .camera import HeliosCamera
 from .imu import HeliosImu
 from .odometry import HeliosOdometry, chassis_feedback
+from .joint_move import HeliosJointMove
 
 
 def main():
@@ -34,7 +35,8 @@ def main():
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
                HeliosCamera(config, namespace, ros2),
                HeliosImu(config, namespace, ros2),
-               HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"])]
+               HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
+               HeliosJointMove(config)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))
