@@ -22,7 +22,7 @@ MAX_OBS_AGE_MS = 1000
 CANCEL_AFTER_MS = 1000
 FOLLOW_KEYS = ("wz_limit",)
 SPEED_PRESETS = {"slow": 0.15, "normal": 0.30, "fast": 0.50}
-FOOTPRINT_HALF_WIDTH_M = 0.30  # Conservative envelope for the measured 0.55 m full width.
+FOOTPRINT_HALF_WIDTH_M = 0.275  # Measured 0.55 m full width (Navi adds planning clearance).
 # Measured standstill yaw deadband: |wz| < 0.08 rad/s produces zero chassis rotation;
 # >= 0.15 rad/s turns reliably while min_magnitude_moving keeps walking yaw smooth.
 DEFAULT_MIN_WZ = 0.15
