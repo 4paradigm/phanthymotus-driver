@@ -92,6 +92,7 @@ class OfflineExecutor:
     MAX_GAP_NS = 30_000_000
     FEEDBACK_AGE_NS = 200_000_000
     INPUT_AGE_NS = 300_000_000
+    FIRST_TARGET_WAIT_NS = 150_000_000
 
     def __init__(self, bus, *, clock=time.monotonic_ns, velocity=.5, smoothing_sec=.12):
         if not isinstance(bus, OfflineBus):
@@ -119,6 +120,8 @@ class OfflineExecutor:
         self.sent_count = self.missed_periods = 0
         self.max_gap_ns = 0
         self.max_lateness_ns = 0
+        self.has_emitted = False
+        self.armed_ns = None
         self._thread = None
         self._quit = threading.Event()
 
@@ -175,6 +178,8 @@ class OfflineExecutor:
             self.target = None
             self.reference = measured
             self.last_emit_ns = now
+            self.armed_ns = now
+            self.has_emitted = False
             self.next_due_ns = now+self.PERIOD_NS
             self.state, self.reason = "armed", "waiting_target"
 
@@ -232,6 +237,13 @@ class OfflineExecutor:
                 values = self._joints(target.joints)
                 if self.target and target.token.sequence <= self.target.token.sequence:
                     return False
+                if not self.has_emitted and self.target is None:
+                    if now-self.armed_ns >= self.FIRST_TARGET_WAIT_NS:
+                        raise ValueError("executor_first_target_timeout")
+                    # No reference has been sent. The first interpolation starts
+                    # now, without credit for time spent waiting on numerical IK.
+                    self.last_emit_ns = now
+                    self.next_due_ns = now+self.PERIOD_NS
                 self.target = OfflineTarget(target.token, values, target.deadline_ns,
                                             target.feedback_epoch, target.model_sha256)
                 return True
@@ -251,9 +263,12 @@ class OfflineExecutor:
                 if now < self.last_emit_ns:
                     raise ValueError("executor_clock_regressed")
                 gap = now-self.last_emit_ns
-                self.max_gap_ns = max(self.max_gap_ns, gap)
-                if gap > self.MAX_GAP_NS:
+                if self.has_emitted:
+                    self.max_gap_ns = max(self.max_gap_ns, gap)
+                if self.has_emitted and gap > self.MAX_GAP_NS:
                     raise ValueError("executor_schedule_gap")
+                if not self.has_emitted and self.target is None and now-self.armed_ns >= self.FIRST_TARGET_WAIT_NS:
+                    raise ValueError("executor_first_target_timeout")
                 if self.target is not None and now >= self.target.deadline_ns:
                     raise ValueError("executor_target_expired")
                 if now < self.next_due_ns:
@@ -276,6 +291,7 @@ class OfflineExecutor:
                 return None
             # Advance only after successful recording, never on a rejected write.
             self.reference, self.last_emit_ns = values, now
+            self.has_emitted = True
             # Keep an absolute 10 ms phase. Scheduling the next frame at
             # now+period would accumulate every OS wake-up delay and lower Hz.
             # Skip elapsed slots, but never emit a burst to repay them.
@@ -330,4 +346,6 @@ class OfflineExecutor:
                     "authority_released": None, "sent_count": self.sent_count,
                     "missed_periods": self.missed_periods, "max_gap_ns": self.max_gap_ns,
                     "max_lateness_ns": self.max_lateness_ns,
+                    "waiting_first_target": self.lease is not None and not self.has_emitted,
+                    "has_emitted": self.has_emitted,
                     "local_lease_held": self.lease is not None}

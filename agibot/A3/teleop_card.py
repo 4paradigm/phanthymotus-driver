@@ -118,6 +118,7 @@ class TeleopPreviewCard:
                     self.last_result = None
                     self.first_rejection = None
                     if self.background:
+                        executor.start_scheduler()
                         self.thread = threading.Thread(target=self._run, name="a3-pico-preview", daemon=True)
                         self.thread.start()
                 return self.info()
@@ -192,6 +193,8 @@ class TeleopPreviewCard:
                 self.executor.pause("worker_preparing")
                 return
             session = self.pipeline.session
+            if self.executor.state == "fault":
+                session.pause(self.executor.reason)
             intent = session.intent()
             if intent is None:
                 self.executor.pause("operator_not_engaged")
@@ -208,9 +211,9 @@ class TeleopPreviewCard:
                 if result and result["accepted"]:
                     self.executor.offer(OfflineTarget.from_result(result))
                 self.pipeline.submit_latest()
-                if session.engaged:
+                if session.engaged and not self.background:
                     self.executor.tick()
-                else:
+                elif not session.engaged:
                     self.executor.pause("operator_not_engaged")
                 if self.executor.state == "fault":
                     session.pause(self.executor.reason)
@@ -287,4 +290,5 @@ class TeleopPreviewCard:
                     "preview_only": True, "last_result": self.last_result,
                     "first_rejection": self.first_rejection,
                     "session": self.pipeline.session.info() if self.pipeline else None,
+                    "reference_executor": self.executor.status() if self.executor else None,
                     "topic_out": self.get_tool()["topic_out"]}

@@ -133,9 +133,10 @@ class ExecutorTests(unittest.TestCase):
     def test_schedule_gap_stops_without_catchup(self):
         self.arm()
         self.executor.offer(self.target())
+        self.assertIsNotNone(self.tick())
         self.assertIsNone(self.tick(30_000_001))
         self.assertEqual(self.executor.reason, "executor_schedule_gap")
-        self.assertEqual(len(self.bus.frames), 0)
+        self.assertEqual(len(self.bus.frames), 1)
         self.assertEqual(self.executor.status()["max_gap_ns"], 30_000_001)
 
     def test_delayed_tick_sends_one_frame_with_capped_step(self):
@@ -161,7 +162,32 @@ class ExecutorTests(unittest.TestCase):
         for _ in range(4):
             self.tick()
         self.assertEqual(len(self.bus.frames), 0)
-        self.assertEqual(self.executor.reason, "executor_schedule_gap")
+        self.assertEqual(self.executor.reason, "waiting_target")
+        self.assertTrue(self.executor.status()["waiting_first_target"])
+
+    def test_slow_first_ik_does_not_count_as_output_gap(self):
+        self.arm()
+        self.assertIsNone(self.tick(90_000_000))
+        self.assertEqual(self.executor.state, "armed")
+        self.executor.offer(self.target(1.))
+        frame = self.tick()
+        self.assertIsNotNone(frame)
+        self.assertAlmostEqual(frame.positions[0], .005)
+        self.assertEqual(self.executor.status()["missed_periods"], 0)
+
+    def test_first_target_wait_still_has_a_bounded_timeout(self):
+        self.arm()
+        self.assertIsNone(self.tick(150_000_000))
+        self.assertEqual(self.executor.reason, "executor_first_target_timeout")
+        self.assertEqual(len(self.bus.frames), 0)
+
+    def test_first_result_after_wait_timeout_cannot_revive_executor(self):
+        self.arm()
+        self.now += 150_000_000
+        self.refresh()
+        with self.assertRaisesRegex(ValueError, "executor_first_target_timeout"):
+            self.executor.offer(self.target())
+        self.assertIsNone(self.executor.lease)
 
     def test_invalid_target_clears_existing_target(self):
         self.arm()

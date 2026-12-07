@@ -104,6 +104,8 @@ class CardTests(unittest.TestCase):
         self.assertTrue(self.card.pipeline.future.done())
         self.input.now += 10_000_000
         self.card.step()
+        self.input.now += 10_000_000
+        self.card.step()
 
     def test_registration_and_bundle_start_are_inert(self):
         self.assertEqual(self.card.get_tool()["name"], "teleop_control")
@@ -249,10 +251,37 @@ class CardTests(unittest.TestCase):
         self.card.background = True
         self.start()
         thread = self.card.thread
+        scheduler = self.card.executor._thread
         self.assertTrue(thread.is_alive())
+        self.assertTrue(scheduler.is_alive())
         self.card.stop()
         self.assertFalse(thread.is_alive())
+        self.assertFalse(scheduler.is_alive())
         self.assertIsNone(self.card.pipeline)
+
+    def test_first_ik_with_80ms_delay_does_not_pause_grip(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        def slow(*args, **kwargs):
+            entered.set()
+            if not release.wait(2):
+                raise RuntimeError("test_wait_failed")
+            return self.kin.solve(*args, **kwargs)
+        self.card.pipeline_factory = lambda **kwargs: OfflinePipeline(**kwargs, solver=slow)
+        self.engage()
+        self.assertTrue(entered.wait(1))
+        for _ in range(8):
+            self.input.now += 10_000_000
+            self.feedback()
+            self.frame(grips=(1., 1.))
+            self.card.step()
+        self.assertTrue(self.card.pipeline.session.engaged)
+        self.assertEqual(self.card.executor.sent_count, 0)
+        release.set()
+        self.finish_solve()
+        self.assertTrue(self.card.info()["last_result"]["accepted"])
+        self.assertTrue(self.card.pipeline.session.engaged)
+        self.assertGreater(self.card.executor.sent_count, 0)
 
     def test_cleanup_failure_does_not_skip_other_resources(self):
         closed = []
