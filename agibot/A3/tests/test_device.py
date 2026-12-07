@@ -2893,17 +2893,90 @@ class RpcDispatchTests(unittest.TestCase):
         charging = find_plugin(self.plugins, "auto_charging")
         schema = charging.get_tool()["inputSchema"]
         self.assertEqual(schema["properties"]["action"]["enum"], ["charge_start", "charge_stop", "reset"])
+        self.assertEqual(schema["x-resource"], "base")
+        self.assertEqual(schema["x-completion"]["actions"], ["charge_start", "charge_stop"])
+        self.assertEqual(schema["x-hooks"]["on_interrupt_motion"]["action"], "interrupt_charge")
         with self.assertRaisesRegex(ValueError, "unknown action 'state'"):
             charging.dispatch("state", {})
 
+    def _charging_status(self, state):
+        with self.nodes.lock:
+            self.nodes.values["skill_status"] = {"auto_charging": f"AutoChargingState_{state}"}
+            self.nodes._skill_status_received_at = time.monotonic()
+
     def test_auto_charging_start(self):
         charging = find_plugin(self.plugins, "auto_charging")
-        charging.dispatch("charge_start", {})
+        charging._POLL_INTERVAL_S = 0.005
+        self._charging_status("Idle")
+        done = threading.Event()
+        with patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()) as notify:
+            result = charging.dispatch("charge_start", {})
+            self.assertTrue(result["action_id"].startswith("auto_charging_"))
+            self._charging_status("PlugSuccess")
+            self.assertFalse(done.wait(0.03))
+            self._charging_status("Charging")
+            self.assertTrue(done.wait(1))
+            notify.assert_called_once_with(result["action_id"], "completed", {
+                "action": "charge_start", "auto_charging": "AutoChargingState_Charging"}, "auto_charging")
         (url, body), = self.transport.calls_to("SkillPilotService", "AutoCharging")
         self.assertEqual(url, "http://10.42.10.12:52893/rpc/aimdk.protocol.SkillPilotService/AutoCharging")
         self.assertEqual(body["command"], "AutoChargingCommand_START")
         self.assertEqual(body["trigger"], "AutoChargingTrigger_AGENT")
         self.assertIn("timestamp", body["header"])
+
+    def test_auto_charging_stop_waits_for_skillpilot_then_cancels_once(self):
+        charging = find_plugin(self.plugins, "auto_charging")
+        charging._POLL_INTERVAL_S = 0.005
+        self._charging_status("Idle")
+        done = threading.Event()
+        with patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()) as notify:
+            start = charging.dispatch("charge_start", {})
+            self._charging_status("Plugging")
+            self.assertNotIn("action_id", charging.dispatch("charge_stop", {}))
+            self.assertEqual(charging.dispatch("interrupt_charge", {}), {"state": "stopping"})
+            self._charging_status("Charging")
+            self.assertFalse(done.wait(0.03))
+            self._charging_status("Finished")
+            self.assertTrue(done.wait(1))
+            self.assertEqual(charging.dispatch("interrupt_charge", {}), {"state": "idle"})
+            notify.assert_called_once_with(start["action_id"], "cancelled", {
+                "action": "charge_start", "auto_charging": "AutoChargingState_Finished"}, "auto_charging")
+        calls = self.transport.calls_to("SkillPilotService", "AutoCharging")
+        self.assertEqual([body["command"] for _, body in calls],
+                         ["AutoChargingCommand_START", "AutoChargingCommand_STOP"])
+
+    def test_auto_charging_rejects_start_without_skillpilot_status(self):
+        charging = find_plugin(self.plugins, "auto_charging")
+        result = charging.dispatch("charge_start", {})
+        self.assertEqual(result["state"], "rejected")
+        self.assertEqual(result["auto_charging"], "unavailable")
+        self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
+
+    def test_auto_charging_timeout_stops_before_reporting_error(self):
+        charging = find_plugin(self.plugins, "auto_charging")
+        charging.START_TIMEOUT_S = 0.02
+        charging._POLL_INTERVAL_S = 0.005
+        self._charging_status("Idle")
+        stop_sent = threading.Event()
+        done = threading.Event()
+        original_command = charging._command
+
+        def command(action):
+            result = original_command(action)
+            if action == "charge_stop":
+                stop_sent.set()
+            return result
+
+        with patch.object(charging, "_command", side_effect=command), \
+                patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()) as notify:
+            start = charging.dispatch("charge_start", {})
+            self.assertTrue(stop_sent.wait(1))
+            self.assertFalse(done.wait(0.03))
+            self._charging_status("Idle")
+            self.assertTrue(done.wait(1))
+            notify.assert_called_once_with(start["action_id"], "error", {
+                "action": "charge_start", "auto_charging": "AutoChargingState_Idle",
+                "error": "charging did not reach Charging before the deadline"}, "auto_charging")
 
     def test_auto_charging_start_rejected_outside_motion_but_stop_remains_available(self):
         self.transport.responses["MotionControlActionService/GetAction"] = {
@@ -2914,14 +2987,23 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertIn("mc_mode get_up", result["suggestion"])
         self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
 
-        charging.dispatch("charge_stop", {})
-        charging.dispatch("reset", {})
+        charging._POLL_INTERVAL_S = 0.005
+        done = threading.Event()
+        with patch.object(device, "_acp_notify", side_effect=lambda *_: done.set()) as notify:
+            stop = charging.dispatch("charge_stop", {})
+            self.assertEqual(charging.dispatch("reset", {})["state"], "rejected")
+            self._charging_status("Idle")
+            self.assertTrue(done.wait(1))
+            notify.assert_called_once_with(stop["action_id"], "completed", {
+                "action": "charge_stop", "auto_charging": "AutoChargingState_Idle"}, "auto_charging")
+            charging.dispatch("reset", {})
         calls = self.transport.calls_to("SkillPilotService", "AutoCharging")
         self.assertEqual([body["command"] for _, body in calls],
                          ["AutoChargingCommand_STOP", "AutoChargingCommand_RESET"])
 
     def test_auto_charging_propagates_vendor_rejection(self):
         charging = find_plugin(self.plugins, "auto_charging")
+        self._charging_status("Idle")
         self.transport.responses["SkillPilotService/AutoCharging"] = {"header": {"code": "8", "msg": "busy"}}
         with self.assertRaisesRegex(device.RpcError, "busy"):
             charging.dispatch("charge_start", {})
