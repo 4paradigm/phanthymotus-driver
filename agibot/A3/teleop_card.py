@@ -28,6 +28,7 @@ class TeleopPreviewCard:
         self.sequence = self.feedback_sequence = 0
         self.last_result = None
         self.first_rejection = None
+        self.last_accepted_result = None
         self.preparing = False
 
     def get_tool(self):
@@ -119,6 +120,7 @@ class TeleopPreviewCard:
                     self.running, self.error = True, None
                     self.last_result = None
                     self.first_rejection = None
+                    self.last_accepted_result = None
                     if self.background:
                         executor.start_scheduler()
                         self.thread = threading.Thread(target=self._run, name="a3-pico-preview", daemon=True)
@@ -188,6 +190,8 @@ class TeleopPreviewCard:
             result = self.pipeline.poll()
             if result:
                 self.last_result = {k: v for k, v in result.items() if k != "token"}
+                if result["accepted"]:
+                    self.last_accepted_result = self.last_result
                 if (not result["accepted"] and self.first_rejection is None
                         and result.get("reason") != "obsolete_or_expired_result"):
                     self.first_rejection = self.last_result
@@ -291,6 +295,7 @@ class TeleopPreviewCard:
                     "physical_confirmed": False, "authority_released": None,
                     "preview_only": True, "last_result": self.last_result,
                     "first_rejection": self.first_rejection,
+                    "last_accepted_result": self.last_accepted_result,
                     "session": self.pipeline.session.info() if self.pipeline else None,
                     "reference_executor": self.executor.status() if self.executor else None,
                     "topic_out": self.get_tool()["topic_out"]}

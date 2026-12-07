@@ -130,6 +130,26 @@ class ExecutorTests(unittest.TestCase):
         self.assertEqual(self.executor.reason, "executor_target_expired")
         self.assertEqual(len(self.bus.frames), 1)
 
+    def test_expiry_fault_retains_target_evidence_after_operator_pause(self):
+        self.arm()
+        self.executor.offer(self.target(deadline_ns=self.now+20_000_000))
+        self.tick()
+        self.tick()
+        fault = self.executor.status()["first_fault"]
+        self.assertEqual(fault["reason"], "executor_target_expired")
+        self.assertEqual(fault["target_remaining_ms"], 0.)
+        self.assertEqual(fault["last_target_install"]["remaining_ms"], 20.)
+        self.executor.pause("operator_not_engaged")
+        self.assertEqual(self.executor.status()["first_fault"], fault)
+
+    def test_fresh_context_does_not_extend_installed_target(self):
+        self.arm()
+        self.executor.offer(self.target(deadline_ns=self.now+20_000_000))
+        self.tick()
+        self.refresh()
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.executor.reason, "executor_target_expired")
+
     def test_schedule_gap_stops_without_catchup(self):
         self.arm()
         self.executor.offer(self.target())

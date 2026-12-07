@@ -131,6 +131,8 @@ class OfflineExecutor:
         self.gap_counts = {"over_30ms": 0, "over_50ms": 0, "over_100ms": 0}
         self.has_emitted = False
         self.armed_ns = None
+        self.first_fault = None
+        self.last_target_install = None
         self._thread = None
         self._quit = threading.Event()
 
@@ -189,10 +191,21 @@ class OfflineExecutor:
             self.last_emit_ns = now
             self.armed_ns = now
             self.has_emitted = False
+            self.first_fault = None
             self.next_due_ns = now+self.PERIOD_NS
             self.state, self.reason = "armed", "waiting_target"
 
     def _halt(self, reason, state="hold"):
+        if state == "fault" and self.first_fault is None:
+            now = self.clock()
+            self.first_fault = {"reason": reason, "at_ns": now,
+                "sent_count": self.sent_count,
+                "gap_ms": (now-self.last_emit_ns)/1e6 if self.last_emit_ns is not None else None,
+                "target_sequence": self.target.token.sequence if self.target else None,
+                "target_remaining_ms": (self.target.deadline_ns-now)/1e6 if self.target else None,
+                "input_age_ms": (now-self.context.token.received_ns)/1e6 if self.context else None,
+                "feedback_age_ms": (now-self.context.feedback_ns)/1e6 if self.context else None,
+                "last_target_install": self.last_target_install}
         if self.context:
             self.retired_key = self._key(self.context)
         self.bus.release(self.lease)
@@ -255,6 +268,9 @@ class OfflineExecutor:
                     self.next_due_ns = now+self.PERIOD_NS
                 self.target = OfflineTarget(target.token, values, target.deadline_ns,
                                             target.feedback_epoch, target.model_sha256)
+                self.last_target_install = {"sequence": target.token.sequence, "at_ns": now,
+                    "remaining_ms": (target.deadline_ns-now)/1e6,
+                    "source_age_ms": (now-target.token.received_ns)/1e6}
                 return True
             except ValueError as exc:
                 self._halt(str(exc))
@@ -365,4 +381,6 @@ class OfflineExecutor:
                     "gap_policy": self.gap_policy, "gap_counts": dict(self.gap_counts),
                     "waiting_first_target": self.lease is not None and not self.has_emitted,
                     "has_emitted": self.has_emitted,
+                    "first_fault": self.first_fault,
+                    "last_target_install": self.last_target_install,
                     "local_lease_held": self.lease is not None}

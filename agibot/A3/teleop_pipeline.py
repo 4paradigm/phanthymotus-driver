@@ -221,6 +221,14 @@ class OfflinePipeline:
                       "model_sha256": MODEL_SHA256,
                       "source_sequence": job.token.sequence, "received_ns": job.token.received_ns,
                       "deadline_ns": job.deadline_ns, "accepted": False, "joints": None}
+            now = self.clock()
+            result["validity_diagnostics"] = {
+                "remaining_ms_at_poll": (job.deadline_ns-now)/1e6,
+                "source_deadline_ms": (job.token.received_ns+300_000_000-now)/1e6,
+                "feedback_deadline_ms": (job.feedback.received_ns+self.FEEDBACK_AGE_NS-now)/1e6,
+                "session_generation": self.session.generation,
+                "job_generation": job.token.generation,
+                "session_engaged": self.session.engaged}
             baseline = self.baseline_feedback
             result["geometry_diagnostics"] = {
                 "base_frame": "pelvis_link", "targets": job.targets,
