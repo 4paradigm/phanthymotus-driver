@@ -46,8 +46,10 @@ stopping latency require separate supervised acceptance.
 **Teach** (`piper_teach`) records measured six-axis waypoints for the left arm,
 right arm, or both. Configure the second deployment-owned SocketCAN interface
 to enable the dual-arm selector. Bind the primary and secondary to separate
-per-arm data directories. Use only one controlling driver for each CAN
-interface. The example below uses site-specific interfaces and paths.
+per-arm data directories. Updated Linux drivers claim each SocketCAN interface
+in its network namespace, regardless of data directory. Keep the existing
+per-arm directory binding and stop any older driver serving the same interface
+before migrating that arm. The example uses site-specific interfaces and paths.
 
 ```yaml
 can_interface: can0
@@ -82,8 +84,10 @@ controller feedback. The trajectories record joint positions only.
 **Pause** takes effect at a confirmed waypoint, **Resume** rechecks the held
 positions, and **Stop** cancels the shared operation. A playback fault on one
 arm interrupts the pair. Stop during recording discards the unsaved recording.
-ACP reports one terminal playback outcome. Physical clearance, coordinated
-playback and stop latency require separate supervised acceptance.
+Stop waits for in-flight target submissions on both arms before it returns.
+ACP reports one terminal playback outcome after a fresh position and controller
+idle check on every selected arm. Physical clearance, coordinated playback and
+stop latency require separate supervised acceptance.
 
 ## Three-view live video on ALOHA
 

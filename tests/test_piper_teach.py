@@ -3,6 +3,7 @@
 from dataclasses import replace
 import json
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import ANY, patch
 
 from agilex.piper.device import build_plugins
+from agilex.piper.runtime import PiperRuntime
 from agilex.piper.teach import TEACH, execute_target
 from agilex.piper.unified_control import UnifiedControlPlugin
 from common.vendor_runtime import DriverBundle
@@ -477,3 +479,76 @@ class PiperTeachDualTests(unittest.TestCase):
                 UnifiedControlPlugin({**config, 'teach': {
                     **teach, 'secondary': {**teach['secondary'], **bad},
                 }})
+
+
+    def test_stop_serializes_with_the_secondary_send_and_releases_for_next_run(self):
+        self.prepare(2, side='right')
+        self.runtime.config['async_actions'] = True
+        final_read, release = threading.Event(), threading.Event()
+        original = self.drivers['right']._raw_state
+        stopped = []
+
+        def feedback():
+            calls = self.sdk['right'].calls
+            if calls and calls[-1][0] == 'mode' and not final_read.is_set():
+                final_read.set()
+                if not release.wait(3):
+                    raise RuntimeError('Test feedback wait timed out.')
+            return original()
+
+        stopper = threading.Thread(target=lambda: stopped.append(self.call('stop_motion')))
+        with patch.object(self.drivers['right'], '_raw_state', side_effect=feedback), \
+                patch('agilex.piper.teach.execute_target', side_effect=fast_execute), \
+                patch.object(self.runtime, 'acp_complete') as completion:
+            started = self.call('play', trajectory='pair', workspace_clear=True)
+            try:
+                self.assertTrue(final_read.wait(2))
+                stopper.start()
+                self.assertTrue(self.runtime.cancel.wait(2))
+                self.assertTrue(stopper.is_alive())
+            finally:
+                release.set()
+                if stopper.ident is not None:
+                    stopper.join(3)
+                self.runtime.completions.wait(4)
+            self.assertFalse(stopper.is_alive())
+            self.assertEqual(stopped[0]['state'], 'stopping')
+            self.assertEqual(completion.call_args.args[:2], (started['action_id'], 'cancelled'))
+            self.assertNotIn(2000, [call[1][0] for call in self.sdk['right'].calls if call[0] == 'joints'])
+            self.runtime.config['async_actions'] = False
+            resumed = self.call('play', trajectory='pair', workspace_clear=True)
+            self.assertEqual(resumed['state'], 'completed')
+            self.assertEqual(self.sdk['right'].raw[0], 2000)
+
+    def test_last_waypoint_rechecks_both_arms_before_success(self):
+        self.prepare(3)
+        left_done = threading.Event()
+
+        def execute(driver, target, *args, **kwargs):
+            if driver is self.drivers['left']:
+                result = fast_execute(driver, target, *args, **kwargs)
+                left_done.set()
+                return result
+            self.assertTrue(left_done.wait(2))
+            self.sdk['left'].raw = (6000, *self.sdk['left'].raw[1:])
+            return fast_execute(driver, target, *args, **kwargs)
+
+        with patch('agilex.piper.teach.execute_target', side_effect=execute):
+            with self.assertRaisesRegex(RuntimeError, 'left arm differs'):
+                self.call('play', trajectory='pair', workspace_clear=True)
+        self.assertEqual(self.call('status')['playback']['state'], 'failed')
+        self.assertEqual(self.drivers['right'].get_state().joints_deg[0], 3)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'SocketCAN claims use Linux network namespaces')
+    def test_same_can_cannot_be_opened_from_a_separate_data_directory(self):
+        owned = self.teach.arms['right']
+        other = PiperRuntime({'can_interface': 'can1',
+                              'data_dir': str(owned.data_dir.parent / 'other-right')},
+                             driver_factory=IntentDriver)
+        self.addCleanup(other.stop)
+        with patch.object(other, 'factory', side_effect=AssertionError('Duplicate SDK connection')):
+            with self.assertRaisesRegex(RuntimeError, 'SocketCAN interface can1 is already owned'):
+                other.connected()
+        self.assertIsNone(other.driver)
+        owned.disconnect()
+        self.assertIsNotNone(other.connected())

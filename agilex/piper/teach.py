@@ -121,6 +121,12 @@ class TeachCard:
         arms[other] = PiperRuntime(peer, driver_factory=runtime.factory)
         return primary, arms
 
+    def cancel_secondary_motion(self):
+        for side, arm in self.arms.items():
+            driver = arm.driver
+            if side != self.primary_side and driver is not None:
+                driver.cancel_motion()
+
     def close(self):
         if len(self.arms) == 2 and self.runtime.gate.acquire(timeout=2):
             try:
@@ -225,7 +231,13 @@ class TeachCard:
         return self.arms[side].config.get('can_interface', 'can0')
 
     def _connect(self, side):
-        return self.arms[side].connected(cancel_event=self.runtime.cancel)
+        driver = self.arms[side].connected(cancel_event=self.runtime.cancel)
+        if side != self.primary_side:
+            with self.runtime.lifecycle:
+                if self.runtime.cancel.is_set():
+                    raise RuntimeError('Teach operation cancelled.')
+                driver.cancelled.clear()
+        return driver
 
     def _path(self, name):
         if not isinstance(name, str) or not TRAJECTORY_NAME.fullmatch(name):
@@ -460,19 +472,22 @@ class TeachCard:
         return {'trajectory': name, 'state': state, 'arms': arms,
                 'at_start': all(arm.get('at_start', False) for arm in arms.values())}
 
+    def _confirm_waypoint(self, drivers, targets):
+        if self.runtime.cancel.is_set():
+            raise RuntimeError('Playback cancelled.')
+        self.runtime.require_motion_permission()
+        for side, driver in drivers.items():
+            driver._check_cancelled()
+            state = checked_state(driver, ready=True)
+            require_controller_idle(driver)
+            difference = _joint_error(state.joints_deg, targets[side])
+            if difference > JOINT_ARRIVAL_TOLERANCE_DEG:
+                raise RuntimeError(f'The {side} arm differs from the expected waypoint by {difference:.3f}°. '
+                                   f'Allowed difference: {JOINT_ARRIVAL_TOLERANCE_DEG:g}°.')
+
     def _waypoint_ready(self, drivers, expected, deadline):
         while time.monotonic() < deadline:
-            if self.runtime.cancel.is_set():
-                raise RuntimeError('Playback cancelled.')
-            self.runtime.require_motion_permission()
-            for side, driver in drivers.items():
-                driver._check_cancelled()
-                state = checked_state(driver, ready=True)
-                require_controller_idle(driver)
-                difference = _joint_error(state.joints_deg, expected[side])
-                if difference > JOINT_ARRIVAL_TOLERANCE_DEG:
-                    raise RuntimeError(f'The {side} arm differs from the expected waypoint by {difference:.3f}°. '
-                                       f'Allowed difference: {JOINT_ARRIVAL_TOLERANCE_DEG:g}°.')
+            self._confirm_waypoint(drivers, expected)
             with self.lock:
                 if self.playback['state'] == 'playing':
                     return
@@ -544,9 +559,7 @@ class TeachCard:
                         with self.lock:
                             self.playback['waypoint'] = index
                 with self.runtime.lifecycle:
-                    if self.runtime.cancel.is_set():
-                        raise RuntimeError('Playback cancelled.')
-                    self.runtime.require_motion_permission()
+                    self._confirm_waypoint(drivers, {side: plan[-1] for side, plan in plans.items()})
                     with self.lock:
                         self.playback['state'] = 'completed'
                 return {'state': 'completed', 'trajectory': name, 'executed': moved,

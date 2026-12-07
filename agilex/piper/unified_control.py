@@ -48,6 +48,11 @@ class UnifiedControlPlugin(IntentControlPlugin):
     def acp_complete(self, action_id, status, result, name):
         return self.completions.send(action_id, status, result, name)
 
+    def _cancel_active_motion(self):
+        super()._cancel_active_motion()
+        if self.active_card == TEACH:
+            self.teach.cancel_secondary_motion()
+
     def stop(self):
         super().stop()
         self.completions.wait()

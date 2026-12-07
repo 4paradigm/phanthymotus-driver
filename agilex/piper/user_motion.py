@@ -268,11 +268,13 @@ def send_target(driver, target, speed, kind, require_permission, *, hold=False,
             cartesian_start_check(driver, final_state)
         if not hold and motion_mode == 'point_to_point':
             require_path_permission()
+        require_permission()
+        if not hold:
+            check_cancelled()
+        on_target_submission()
         if kind == 'pose':
-            on_target_submission()
             driver.arm.EndPoseCtrl(*raw)
         else:
-            on_target_submission()
             driver.arm.JointCtrl(*raw)
         return sent_at
 

@@ -165,7 +165,7 @@ class PiperEntrypointTests(unittest.TestCase):
         self.assertFalse(stopper.is_alive())
         self.assertFalse(self.status._connection_thread.is_alive())
         self.assertIsNone(self.runtime.driver)
-        self.assertIsNone(self.runtime.owner_file)
+        self.assertIsNone(self.runtime._can_claim)
         self.assertEqual(len(closed), 1)
         self.assertEqual(self.status.info()['state'], 'idle')
         self.assertIsNone(self.status.info()['connection_error'])
@@ -181,7 +181,7 @@ class PiperEntrypointTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'Connection cancelled'):
                 self.runtime.connected(cancel_event=cancelled)
         self.assertIsNone(self.runtime.driver)
-        self.assertIsNone(self.runtime.owner_file)
+        self.assertIsNone(self.runtime._can_claim)
 
     def test_two_device_entrypoints_have_separate_runtime_and_topics(self):
         other = legacy_plugins({'name': '机械臂 2', 'data_dir': str(Path(self.tmp.name) / 'arm2')}, 'piper2', None)
