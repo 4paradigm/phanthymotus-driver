@@ -21,6 +21,9 @@ class _PreviewStabilizer:
     def add_camera_imu(self, samples):
         pass
 
+    def reset_imu(self):
+        pass
+
 
 def _load_device(monkeypatch):
     spec = importlib.util.spec_from_file_location(
@@ -36,7 +39,8 @@ def capture(monkeypatch):
     device = _load_device(monkeypatch)
     state = NS(iterations=0, frame_limit=1, published={}, stopped=False,
                aligned=False, streams=[], alignment=[], spin_calls=0,
-               starts=0, stops=0, motion_samples=[], motion_reset=False)
+               starts=0, stops=0, motion_samples=[], motion_reset=False,
+               imu_reset=False, exposure_known=True, exposure_offset_s=0.)
     raw = state.raw = NS(color=b'BGR', depth=b'\x01\x00\x02\x00')
 
     class Pixels:
@@ -96,6 +100,7 @@ def capture(monkeypatch):
             self.pipeline = rs.pipeline()
             self.gyro_enabled = getattr(state, 'gyro_enabled', True)
             self.motion_status = {'imu_source': 'd435i' if self.gyro_enabled else 'none'}
+            self.visual_stamp = None
             state.capture = self
 
         def start(self):
@@ -109,8 +114,13 @@ def capture(monkeypatch):
 
         def motion_for(self, color_frame):
             assert color_frame is not None
-            stamp = (color_frame.get_timestamp()/1000 if getattr(state, 'valid_capture_stamp', True)
-                     else None)
+            self.visual_stamp = (color_frame.get_timestamp()/1000
+                                 if getattr(state, 'valid_capture_stamp', True) else None)
+            stamp = (self.visual_stamp + state.exposure_offset_s
+                     if self.visual_stamp is not None and state.exposure_known else self.visual_stamp)
+            self.motion_status.update(
+                imu_reset=state.imu_reset,
+                imu_capture='ready' if state.exposure_known else 'exposure_time_unknown')
             return stamp, list(state.motion_samples), state.motion_reset
 
         def stop(self):
@@ -240,7 +250,7 @@ def test_camera_switch_only_warps_preview_and_keeps_geometry_inputs_raw(capture,
             created.append(self)
             self.status = {'mode': 'rgbd'}
 
-        def process(self, color, depth, stamp, *, capture_stamp=None):
+        def process(self, color, depth, stamp, *, capture_stamp=None, imu_stamp=None):
             processed.append((color.tobytes(), depth.tobytes()))
             return type(color)(b'STABLE_BGR')
 
@@ -400,7 +410,7 @@ def test_camera_routes_d435i_optical_gyro_and_real_intrinsics(capture, monkeypat
         def add_imu(self, data):
             pytest.fail('the camera must not receive controller IMU samples')
 
-        def process(self, color, depth, stamp, *, capture_stamp):
+        def process(self, color, depth, stamp, *, capture_stamp, imu_stamp=None):
             processed.append(capture_stamp)
             order.append('image')
             return color
@@ -440,7 +450,7 @@ def test_motion_unavailable_keeps_visual_preview_and_raw_media(
         def add_camera_imu(self, samples):
             received.append(samples)
 
-        def process(self, color, depth, stamp, *, capture_stamp):
+        def process(self, color, depth, stamp, *, capture_stamp, imu_stamp=None):
             processed.append((stamp, capture_stamp))
             return color
 
@@ -495,7 +505,7 @@ def test_stabilizer_uses_camera_intervals_despite_variable_delivery_delay(captur
         def __init__(self, *args, **kwargs):
             pass
 
-        def process(self, color, depth, stamp, *, capture_stamp):
+        def process(self, color, depth, stamp, *, capture_stamp, imu_stamp=None):
             processed.append(capture_stamp)
             return color
 
@@ -527,7 +537,7 @@ def test_camera_clock_reset_rebases_stabilizer_and_keeps_media(capture, monkeypa
         def __init__(self, *args, **kwargs):
             created.append(self)
 
-        def process(self, color, depth, stamp, *, capture_stamp):
+        def process(self, color, depth, stamp, *, capture_stamp, imu_stamp=None):
             processed.append(capture_stamp)
             return color
 
@@ -543,6 +553,80 @@ def test_camera_clock_reset_rebases_stabilizer_and_keeps_media(capture, monkeypa
     assert len(created) == 2 and len(processed) == 4
     assert processed == [1., 1.033, 0., .033]
     assert len(state.published['/robot/camera/depth']) == 4
+    assert state.starts == state.stops == 1
+
+
+def test_exposure_dropouts_reset_only_imu_and_keep_visual_time_and_raw_media(capture, monkeypatch):
+    device, state = capture
+    monkeypatch.setenv('BUMI_VISUAL_ODOMETRY', '1')
+    state.frame_limit = 5
+    state.exposure_offset_s = -.08
+    created, processed, order, raw_seen = [], [], [], []
+
+    class CameraStabilizer(_PreviewStabilizer):
+        status = {'mode': 'rgbd'}
+
+        def __init__(self, *args, **kwargs):
+            created.append(self)
+
+        def reset_imu(self):
+            order.append((state.iterations, 'reset_imu', self))
+
+        def add_camera_imu(self, samples):
+            order.append((state.iterations, 'gyro', self))
+
+        def process(self, color, depth, stamp, *, capture_stamp, imu_stamp):
+            order.append((state.iterations, 'image', self))
+            processed.append((capture_stamp, imu_stamp))
+            return type(color)(b'STABLE_BGR')
+
+    class RawCameraPublisher:
+        enabled = True
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def publish(self, source, aligned):
+            raw_seen.append((source.get_color_frame().get_data(), aligned.get_depth_frame().get_data()))
+
+    def before_frame():
+        i = min(state.iterations-1, state.frame_limit-1)
+        state.source_ms = 1000.+33*i
+        state.exposure_known = i != 2
+        state.imu_reset = i in (0, 2, 3)
+        state.motion_samples = ([dict(stamp_ns=round((state.source_ms/1000-.08)*1e9),
+                                      angular_vel=[.1, -.2, .3])]
+                                if state.exposure_known else [])
+
+    state.before_frame = before_frame
+    monkeypatch.setitem(sys.modules, 'camera_stabilization', NS(CameraStabilizer=CameraStabilizer))
+    monkeypatch.setitem(sys.modules, 'visual_inputs', NS(RawCameraPublisher=RawCameraPublisher))
+    monkeypatch.setattr(sys.modules['cv2'], 'imencode',
+                        lambda ext, color, opts: (True, NS(tobytes=color.tobytes)))
+    device._camera_subprocess('robot', True)
+
+    assert len(created) == 1 and len(processed) == 5
+    assert all(instance is created[0] for _, _, instance in order)
+    assert [(frame, action) for frame, action, _ in order] == [
+        (1, 'gyro'), (1, 'image'), (2, 'gyro'), (2, 'image'),
+        (3, 'reset_imu'), (3, 'gyro'), (3, 'image'),
+        (4, 'reset_imu'), (4, 'gyro'), (4, 'image'),
+        (5, 'gyro'), (5, 'image')]
+    visual, inertial = zip(*processed)
+    assert all(abs(actual-expected) < 1e-9
+               for actual, expected in zip(visual, [1., 1.033, 1.066, 1.099, 1.132]))
+    assert all(abs(actual-expected) < 1e-9
+               for actual, expected in zip(inertial, [.92, .953, 1.066, 1.019, 1.052]))
+    assert inertial[3] < inertial[2]  # Exposure timing can recover independently.
+    assert raw_seen == [(b'BGR', b'\x01\x00\x02\x00')] * 5
+    color = state.published['/robot/camera/color']
+    depth = state.published['/robot/camera/depth']
+    preview = state.published['/robot/camera/preview']
+    assert [bytes(msg.data) for msg in color] == [b'BGR'] * 5
+    assert [zlib.decompress(msg.data) for msg in depth] == [b'\x01\x00\x02\x00'] * 5
+    assert [bytes(msg.data) for msg in preview] == [b'STABLE_BGR'] * 5
+    assert all(c.header.stamp == d.header.stamp == p.header.stamp
+               for c, d, p in zip(color, depth, preview))
     assert state.starts == state.stops == 1
 
 

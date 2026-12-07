@@ -30,8 +30,9 @@ class RealSenseCapture:
         self._running = self._callback_active = False
         self._domain = self._sample_domain = None
         self._last_color = self._last_gyro = None
+        self._visual_stamp = None
         self._gyro_domain_seen = self._fusion_cause = None
-        self._pending_reset = True
+        self._pending_imu_reset = True
         self._fallback_cause = "gyro_unavailable"
         self._clock_status = "not_requested"
 
@@ -159,13 +160,19 @@ class RealSenseCapture:
             return self._queue.wait_for_frame(timeout_ms).as_frameset()
         return self.pipeline.wait_for_frames(timeout_ms=timeout_ms)
 
+    @property
+    def visual_stamp(self):
+        """Current RGB SDK time before optional exposure-midpoint correction."""
+        return self._visual_stamp
+
     def _clear_epoch(self):
         """Caller holds the lock; subsequent preview integration must restart."""
         self._samples.clear()
         self._domain = self._sample_domain = None
         self._last_color = self._last_gyro = None
+        self._visual_stamp = None
         self._gyro_domain_seen = self._fusion_cause = None
-        self._pending_reset = True
+        self._pending_imu_reset = True
 
     def _frame_domain(self, frame):
         value = frame.get_frame_timestamp_domain()
@@ -209,7 +216,7 @@ class RealSenseCapture:
                 if (domain not in self._NATIVE_DOMAINS
                         or (self._domain is not None and domain != self._domain)):
                     if self._gyro_domain_seen != domain or self._samples:
-                        self._pending_reset = True
+                        self._pending_imu_reset = True
                     self._gyro_domain_seen = domain
                     self._samples.clear()
                     self._last_gyro = self._sample_domain = None
@@ -230,7 +237,7 @@ class RealSenseCapture:
                         return  # Duplicate/out-of-order packets do not reset epochs.
                     if stamp-self._last_gyro > self._MAX_GYRO_GAP:
                         self._samples.clear()
-                        self._pending_reset = True
+                        self._pending_imu_reset = True
                 optical = tuple(sum(row[axis]*values[axis] for axis in range(3))
                                 for row in self._rotation)
                 self._samples.append((stamp, optical))
@@ -256,20 +263,27 @@ class RealSenseCapture:
         return stamp, False
 
     def motion_for(self, color_frame):
-        """Return (native capture seconds or None, optical gyro packets, reset)."""
+        """Return (exposure seconds or None, optical gyro packets, RGB reset).
+
+        ``visual_stamp`` keeps the uncorrected RGB time for visual continuity.
+        ``motion_status['imu_reset']`` clears only inertial history; optional
+        motion failures must not discard the preview's visual path or crop.
+        """
         try:
             domain = self._frame_domain(color_frame)
+            visual_stamp = self._frame_seconds(color_frame)
             stamp, exposure_known = self._exposure_midpoint(
-                color_frame, self._frame_seconds(color_frame), domain)
+                color_frame, visual_stamp, domain)
         except (AttributeError, RuntimeError, TypeError, ValueError, OverflowError):
             with self._lock:
                 self._clear_epoch()
                 self.motion_status = {"imu_source": "none",
                                       "imu_capture": "invalid_color_timestamp",
-                                      "imu_domain": "unknown"}
+                                      "imu_domain": "unknown", "imu_reset": True}
             return None, [], True
         with self._lock:
-            reset = self._pending_reset
+            reset = False
+            imu_reset = self._pending_imu_reset
             if self._domain != domain:
                 if self._domain is not None or self._sample_domain != domain:
                     self._samples.clear()
@@ -278,12 +292,13 @@ class RealSenseCapture:
                 self._domain = domain
                 reset = True
             if (self._last_color is not None
-                    and not 0 < stamp-self._last_color <= self._MAX_FRAME_GAP):
+                    and not 0 < visual_stamp-self._last_color <= self._MAX_FRAME_GAP):
                 self._samples.clear()
                 self._last_gyro = self._sample_domain = None
                 reset = True
-            self._last_color = stamp
-            self._pending_reset = False
+            self._last_color = self._visual_stamp = visual_stamp
+            imu_reset |= reset
+            self._pending_imu_reset = False
             packets = []
             if not self.gyro_enabled:
                 cause = self._fallback_cause
@@ -310,15 +325,19 @@ class RealSenseCapture:
                                            if packets else None)
                 if not packets:
                     cause = "gyro_pending"
-            else:
-                if cause != "waiting_global_time":
+            if cause != "ready":
+                if cause != "gyro_pending":
                     self._samples.clear()
                     self._last_gyro = self._sample_domain = None
-                if self._fusion_cause != cause:
-                    reset = True
+                imu_reset = True
+            elif self._fusion_cause != "ready":
+                # Fresh packets after a fallback cannot inherit earlier visual
+                # support or be integrated across the unavailable interval.
+                imu_reset = True
             self._fusion_cause = cause
             self.motion_status = {"imu_source": "d435i" if self.gyro_enabled else "none",
                                   "imu_capture": cause, "imu_domain": domain,
                                   "imu_samples": len(packets),
-                                  "imu_clock": self._clock_status}
+                                  "imu_clock": self._clock_status,
+                                  "imu_reset": imu_reset}
             return stamp, packets, reset

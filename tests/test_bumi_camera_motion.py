@@ -172,6 +172,7 @@ def test_native_gyro_rate_rotation_and_latest_original_rgbd(sdk):
     assert capture.wait_for_frames(timeout_ms=123) is newest
     stamp, samples, reset = capture.motion_for(ColorFrame(1033.))
     assert stamp == 1.033 and reset is False
+    assert capture.visual_stamp == 1.033
     assert [sample['stamp_ns'] for sample in samples] == list(range(1_005_000_000, 1_036_000_000, 5_000_000))
     assert all(sample['angular_vel'] == [-2., 1., 3.] for sample in samples)
     assert capture.motion_status['imu_capture'] == 'ready'
@@ -217,6 +218,7 @@ def test_exposure_metadata_preserves_native_clock_domain(sdk, domain, ms):
         assert samples == []
         assert capture.motion_status['imu_capture'] == 'waiting_global_time'
     assert capture.motion_status['imu_domain'] == domain
+    assert capture.visual_stamp == ms/1000
 
 
 @pytest.mark.parametrize('metadata,offset', [(False, 0), (True, 1000), (True, -200_000)])
@@ -250,11 +252,14 @@ def test_gyro_clock_domain_mismatch_is_visible_and_cannot_be_fused(sdk):
     capture.motion_for(ColorFrame())
     state.callback(MotionFrame(1005., domain='hardware_clock'))
     stamp, samples, reset = capture.motion_for(ColorFrame(1033.))
-    assert stamp == 1.033 and samples == [] and reset is True
+    assert stamp == 1.033 and samples == [] and reset is False
     assert capture.motion_status['imu_capture'] == 'gyro_domain_mismatch'
+    assert capture.motion_status['imu_reset'] is True
     state.callback(MotionFrame(1040.))
-    _, samples, _ = capture.motion_for(ColorFrame(1066.))
+    _, samples, reset = capture.motion_for(ColorFrame(1066.))
     assert [sample['stamp_ns'] for sample in samples] == [1_040_000_000]
+    assert reset is False
+    assert capture.motion_status['imu_reset'] is True
 
 
 def test_non_native_color_domain_uses_visual_fallback(sdk):
@@ -304,6 +309,8 @@ def test_invalid_color_timestamp_clears_motion_before_recovery(sdk, invalid):
     state.callback(MotionFrame(1005.))
     assert capture.motion_for(ColorFrame(invalid)) == (None, [], True)
     assert capture.motion_status['imu_capture'] == 'invalid_color_timestamp'
+    assert capture.motion_status['imu_reset'] is True
+    assert capture.visual_stamp is None
     stamp, samples, reset = capture.motion_for(ColorFrame(1033.))
     assert stamp == 1.033 and samples == [] and reset is True
     state.callback(MotionFrame(1040.))
@@ -333,7 +340,56 @@ def test_long_gyro_gap_starts_a_fresh_integration_epoch(sdk):
     state.callback(MotionFrame(10_300.))
     _, samples, reset = capture.motion_for(ColorFrame(10_310.))
     assert [sample['stamp_ns'] for sample in samples] == [10_300_000_000]
-    assert reset is True
+    assert reset is False
+    assert capture.motion_status['imu_reset'] is True
+
+
+def test_exposure_metadata_dropouts_do_not_reset_the_visual_epoch(sdk):
+    capture, state = _start(sdk)
+    resets, imu_resets = [], []
+    for index in range(12):
+        ms = 1000.+33*index
+        state.callback(MotionFrame(ms-5))
+        _, samples, reset = capture.motion_for(ColorFrame(ms, metadata=index%4 != 3))
+        resets.append(reset)
+        imu_resets.append(capture.motion_status['imu_reset'])
+        assert capture.visual_stamp == ms/1000
+        assert bool(samples) == (index%4 != 3)
+    assert resets == [True]+[False]*11
+    assert imu_resets == [True, False, False, True,
+                          True, False, False, True,
+                          True, False, False, True]
+
+
+def test_exposure_correction_rollback_does_not_become_a_visual_clock_reset(sdk):
+    capture, state = _start(sdk)
+    state.callback(MotionFrame(915.))
+    first, _, _ = capture.motion_for(ColorFrame(1000., exposure_offset_us=-80000))
+    missing, samples, reset = capture.motion_for(ColorFrame(1033., metadata=False))
+    assert missing > first and samples == [] and reset is False
+    assert capture.motion_status['imu_reset'] is True
+    state.callback(MotionFrame(980.))
+    recovered, samples, reset = capture.motion_for(ColorFrame(1066., exposure_offset_us=-80000))
+    assert recovered < missing  # Exposure availability changed, RGB time did not.
+    assert capture.visual_stamp == 1.066
+    assert reset is False and capture.motion_status['imu_reset'] is True
+    assert [sample['stamp_ns'] for sample in samples] == [980_000_000]
+
+
+def test_gyro_pending_and_recovery_clear_only_inertial_history(sdk):
+    capture, state = _start(sdk)
+    state.callback(MotionFrame(995.))
+    capture.motion_for(ColorFrame())
+    _, samples, reset = capture.motion_for(ColorFrame(1033.))
+    assert samples == [] and reset is False
+    assert capture.motion_status['imu_capture'] == 'gyro_pending'
+    assert capture.motion_status['imu_reset'] is True
+    state.callback(MotionFrame(1040.))
+    _, samples, reset = capture.motion_for(ColorFrame(1066.))
+    assert samples and reset is False and capture.motion_status['imu_reset'] is True
+    state.callback(MotionFrame(1070.))
+    _, samples, reset = capture.motion_for(ColorFrame(1099.))
+    assert samples and reset is False and capture.motion_status['imu_reset'] is False
 
 
 def test_sensor_callbacks_preserve_gyro_while_video_arrives_concurrently(sdk):

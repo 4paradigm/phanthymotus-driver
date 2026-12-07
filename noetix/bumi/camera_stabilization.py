@@ -101,7 +101,7 @@ class CameraStabilizer:
         self._intrinsics = intrinsics or {}
         self._calibrated_k = False
         self._previous = self._previous_depth = self._shape = None
-        self._stamp = self._capture_stamp = None
+        self._stamp = self._capture_stamp = self._imu_stamp = None
         self._window = None
         self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         self._reset()
@@ -120,6 +120,15 @@ class CameraStabilizer:
         if self._imu_source == "d435i":
             return False  # Never mix controller-clock/body-axis data with camera data.
         return self._add_sample(data)
+
+    def reset_imu(self):
+        """Discard inertial history without changing the visual path or crop."""
+        self.gyro.samples.clear()
+        self.gyro.rotation_status = "no_samples"
+        self._imu_stamp = None
+        self._accepted_gyro = self._gyro_step = None
+        self._last_gyro_support = -math.inf
+        self._imu_recent.clear()
 
     def _add_sample(self, data):
         try:
@@ -255,10 +264,17 @@ class CameraStabilizer:
         if self._previous_depth is not None:
             valid = self._previous_depth > 0
             if valid.sum() > 0.2*valid.size:
-                mask = (valid & (self._previous_depth >=
-                        np.percentile(self._previous_depth[valid], 35))).astype(np.uint8)*255
+                # Do not split one depth layer on tiny fluctuations, or expand
+                # isolated missing samples into a full LK-window exclusion.
+                # The relative tolerance is independent of the Z16 depth scale.
+                threshold = 0.98*np.percentile(self._previous_depth[valid], 35)
+                filtered = cv2.medianBlur(self._previous_depth, 3)
+                mask = (filtered >= threshold).astype(np.uint8)*255
                 # A background corner's LK window must not overlap a person edge.
                 mask = cv2.erode(mask, np.ones((23, 23), np.uint8))
+                # Filtering only classifies regions; never select a corner at
+                # an originally invalid depth sample. Large holes stay excluded.
+                mask[~valid] = 0
         self._background_mask = mask
         points = []
         for row, col in np.ndindex(3, 4):
@@ -322,15 +338,23 @@ class CameraStabilizer:
             supported = accepted & (np.linalg.norm(residual-offset, axis=1) < 1.5)
             visual_size = np.median(np.linalg.norm(new[accepted]-old[accepted], axis=1))
             gyro_size = np.median(np.linalg.norm(predicted[accepted]-old[accepted], axis=1))
-            agrees = (np.median(np.linalg.norm(residual[accepted], axis=1)) <= visual_size+0.75
+            residual_size = np.median(np.linalg.norm(residual[accepted], axis=1))
+            agrees = (residual_size <= visual_size
                       and not (visual_size < 0.15 and gyro_size > 0.15))
             if agrees and self._supported(old, supported, gray.shape):
                 self._accepted_gyro = self._gyro_step
-                self._last_gyro_support = capture_stamp
+                # Zero-rate agreement cannot validate the direction of a later
+                # blind rotation. Bridge only after observed, nontrivial gyro
+                # motion actually improves the visual explanation.
+                if gyro_size > 0.15 and residual_size < 0.8*visual_size:
+                    self._last_gyro_support = capture_stamp
                 return np.array([*np.median(residual[supported], axis=0)/ratio, 0.])
-            # Contradiction also forbids gyro-only bridging.
+            # A subpixel turning point supplies no directional evidence; keep
+            # prior support until its existing timeout, without refreshing it.
+            # A measurable contradiction also forbids gyro-only bridging.
             self._gyro_step = None
-            self._last_gyro_support = -math.inf
+            if visual_size >= 0.15 or gyro_size >= 0.15:
+                self._last_gyro_support = -math.inf
         full_center = self._center[None, :2]
         residual = shift/ratio - (self._project(self._k @ rotation @ self._ki, full_center)[0]
                                    - full_center[0])
@@ -381,13 +405,12 @@ class CameraStabilizer:
         self._zoom = self._ZOOM
         crop = np.diag([self._zoom, self._zoom, 1.])
         crop[:2, 2] = (1-self._zoom)*self._center[:2]
-        def fits(amount, zoom):
+        def fits(inverse, translation, zoom):
             if self._distortion is not None:
                 if zoom not in self._lens_edges:
                     pixels = self._center[:2]+(self._border-self._center[:2])/zoom
                     self._lens_edges[zoom] = self._undistort(pixels)
-                inverse = self._k @ cv2.Rodrigues(-angles*amount)[0] @ self._ki
-                rays = np.c_[self._lens_edges[zoom]-shift*amount,
+                rays = np.c_[self._lens_edges[zoom]-translation,
                              np.ones(len(self._border))] @ inverse.T
                 if not np.all(rays[:, 2] > 1e-7):
                     return False
@@ -396,24 +419,50 @@ class CameraStabilizer:
                 return (np.isfinite(source).all() and np.all(source >= 2)
                         and np.all(source <= [self._shape[1]-3, self._shape[0]-3]))
             corners = self._center + self._corner_offsets/zoom
-            inverse = self._k @ cv2.Rodrigues(-angles*amount)[0] @ self._ki
-            rays = (corners[:, :2]-shift*amount) @ inverse[:, :2].T + inverse[:, 2]
+            rays = (corners[:, :2]-translation) @ inverse[:, :2].T + inverse[:, 2]
             return np.all(rays @ self._planes.T >= 1e-7)
 
+        full_inverse = self._k @ rotation.T @ self._ki
+        requested_center = self._project(requested, self._center[None, :2])[0]
+
         def bounded(zoom):
-            if fits(1., zoom):
+            if fits(full_inverse, shift, zoom):
                 return requested, rotation
             low, high = 0., 1.
             for _ in range(12):
                 middle = (low+high)/2
-                if fits(middle, zoom):
+                inverse = self._k @ cv2.Rodrigues(-angles*middle)[0] @ self._ki
+                if fits(inverse, shift*middle, zoom):
                     low = middle
                 else:
                     high = middle
             reduced_rotation = cv2.Rodrigues(angles*low)[0]
-            return self._matrix(reduced_rotation, shift*low), reduced_rotation
+            translation = shift*low
+            inverse = self._k @ reduced_rotation.T @ self._ki
+            target = requested_center-self._project(
+                self._k @ reduced_rotation @ self._ki, self._center[None, :2])[0]
+            # Restore each axis of the requested center displacement within
+            # the border constraints. Include displacement from limited yaw or
+            # pitch, so a clipped footfall cannot release sideways correction.
+            for axis in range(2):
+                candidate = translation.copy()
+                candidate[axis] = target[axis]
+                if fits(inverse, candidate, zoom):
+                    translation = candidate
+                    continue
+                start, end = translation[axis], target[axis]
+                low_axis, high_axis = 0., 1.
+                for _ in range(12):
+                    middle = (low_axis+high_axis)/2
+                    candidate[axis] = start+(end-start)*middle
+                    if fits(inverse, candidate, zoom):
+                        low_axis = middle
+                    else:
+                        high_axis = middle
+                translation[axis] = start+(end-start)*low_axis
+            return self._matrix(reduced_rotation, translation), reduced_rotation
 
-        self._crop_limited = not fits(1., self._zoom)
+        self._crop_limited = not fits(full_inverse, shift, self._zoom)
         display, _ = bounded(self._zoom)
         # Display clipping must not itself move the virtual trajectory on each
         # footfall. Bound the remembered state separately during sustained pans.
@@ -431,7 +480,7 @@ class CameraStabilizer:
         angles = cv2.Rodrigues(rotation)[0].ravel()*[vertical, keep, keep]
         return self._bounded_transform(cv2.Rodrigues(angles)[0], shift*[keep, vertical], dt)
 
-    def process(self, color, depth, stamp, *, capture_stamp=None):
+    def process(self, color, depth, stamp, *, capture_stamp=None, imu_stamp=None):
         """Return same-sized BGR preview, leaving input RGB-D untouched."""
         h, w = color.shape[:2]
         ratio = self._tracking_scale(w)
@@ -439,12 +488,17 @@ class CameraStabilizer:
                           (round(w*ratio), round(h*ratio)), interpolation=cv2.INTER_AREA)
         gray = self._clahe.apply(gray)
         capture_stamp = stamp if capture_stamp is None else capture_stamp
+        # Visual continuity uses the RGB SDK clock. Exposure-midpoint metadata
+        # affects gyro integration only; losing it must not restart the crop.
+        imu_stamp = capture_stamp if imu_stamp is None else imu_stamp
         dt = stamp-self._stamp if self._stamp is not None else 0
         capture_dt = capture_stamp-self._capture_stamp if self._capture_stamp is not None else 0
         continuous = (self._previous is not None and self._shape == (h, w)
                       and 0 < dt <= 0.5 and 0 < capture_dt <= 0.5)
         if self._capture_stamp is not None and not capture_dt > 0:
-            self.gyro.samples.clear()
+            self.reset_imu()
+        if self._imu_stamp is not None and not 0 < imu_stamp-self._imu_stamp <= 0.5:
+            self.reset_imu()
         self._accepted_gyro = self._gyro_step = None
         self._depth_used = False
         motion, imu_frame, model = None, "uncalibrated", "none"
@@ -454,8 +508,11 @@ class CameraStabilizer:
             self._reset()
         else:
             if self.imu_calibrated and self._calibrated_k:
-                self._gyro_step = self.gyro.rotation(self._capture_stamp, capture_stamp)
-                imu_frame = self.gyro.rotation_status
+                if self._imu_stamp is not None:
+                    self._gyro_step = self.gyro.rotation(self._imu_stamp, imu_stamp)
+                    imu_frame = self.gyro.rotation_status
+                else:
+                    imu_frame = "no_history"
             elif self.imu_calibrated:
                 imu_frame = "no_intrinsics"
             try:
@@ -484,6 +541,7 @@ class CameraStabilizer:
         matrix, self._correction, self._rotation = self._filter(motion, capture_dt if continuous else 1/30)
         output = self._render(color, matrix)
         self._previous, self._stamp, self._capture_stamp = gray, stamp, capture_stamp
+        self._imu_stamp = imu_stamp
         self._previous_depth = (cv2.resize(depth, gray.shape[::-1], interpolation=cv2.INTER_NEAREST)
                                 if depth is not None and depth.shape == (h, w) else None)
         mode = ("rgbd" if self._depth_used else "rgb") + ("_imu" if self._accepted_gyro is not None else "")

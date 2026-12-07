@@ -2523,7 +2523,7 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
         nonlocal stabilizer, stabilization_config
         nonlocal preview_failures, last_stabilization_status, status_stamp
         # Keep RealSense handles alive while their NumPy views are processed.
-        handles, color, depth, jpeg, stamp, captured_at, arrived, gyro_samples = frame
+        handles, color, depth, jpeg, stamp, captured_at, imu_stamp, arrived, gyro_samples = frame
         status = {"mode": "waiting" if stabilize else "off"}
         frame_id = optical_frame
         try:
@@ -2542,7 +2542,8 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                         stabilizer = CameraStabilizer(_streams.get("color"))
                 if capture.gyro_enabled:
                     stabilizer.add_camera_imu(gyro_samples)
-                preview = stabilizer.process(color, depth, arrived, capture_stamp=captured_at)
+                preview = stabilizer.process(
+                    color, depth, arrived, capture_stamp=captured_at, imu_stamp=imu_stamp)
                 if preview is not color:
                     jpeg = encode_jpeg(preview)
                     frame_id += "_stabilized"
@@ -2612,20 +2613,23 @@ def _camera_subprocess(namespace: str, stabilize: bool = False, stabilization_co
                         print(f"[camera_subprocess] raw RGB-D publish failed "
                               f"(failure #{raw_publish_failures}): {detail}", flush=True)
 
-            captured_at, gyro_samples = arrived, []
+            captured_at, imu_stamp, gyro_samples = arrived, arrived, []
             if color_image is not None:
                 try:
                     # RGB and gyro use the same native camera clock; USB/DDS
                     # receipt jitter must not become an IMU synchronization offset.
                     sensor_stamp, gyro_samples, epoch_reset = capture.motion_for(color_frame)
                     if sensor_stamp is not None:
-                        captured_at = sensor_stamp
+                        captured_at = capture.visual_stamp
+                        imu_stamp = sensor_stamp
                     if epoch_reset:
                         reset_stabilization()
+                    elif capture.motion_status.get("imu_reset") and stabilizer is not None:
+                        stabilizer.reset_imu()
                 except (RuntimeError, ValueError, TypeError):
                     reset_stabilization()
             frame = ((color_frame, depth_frame), color_image, depth_image,
-                     jpeg_bytes, frame_stamp, captured_at, arrived, gyro_samples)
+                     jpeg_bytes, frame_stamp, captured_at, imu_stamp, arrived, gyro_samples)
             publish_preview(frame)
             frame_count += 1
             # Log every 300 frames (~15s at 20fps)
