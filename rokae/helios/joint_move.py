@@ -103,6 +103,7 @@ class HeliosJointMove:
         self.notify = notify
         self._lock = threading.Lock()
         self._pool = None
+        self._receipts = None
         self._job = None
         self._accepting = False
         self._side = None
@@ -161,6 +162,9 @@ class HeliosJointMove:
                 pool.submit(self._shutdown_motion)
         if pool is not None:
             pool.shutdown(wait=True)
+        if self._receipts is not None:
+            self._receipts.shutdown(wait=True)
+            self._receipts = None
 
     def dispatch(self, action, args):
         if action in ("info", "joint_move"):
@@ -228,6 +232,7 @@ class HeliosJointMove:
                 raise RuntimeError("no joint_move operation to stop")
             if self._pool is None:
                 self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="helios-joint-move")
+                self._receipts = ThreadPoolExecutor(max_workers=1, thread_name_prefix="helios-joint-acp")
             job = {"action": action, "side": side, "cancel": threading.Event(),
                    "action_id": f"rokae_helios_{action}_{uuid4().hex}"}
             if prior is not None:
@@ -361,10 +366,13 @@ class HeliosJointMove:
             with self._lock:
                 if self._job is job:
                     self._job = None
+        self._receipts.submit(self._deliver, job["action_id"], status, result, context)
+
+    def _deliver(self, action_id, status, result, context):
         try:
-            self._complete(job["action_id"], status, result, context)
+            self._complete(action_id, status, result, context)
         except Exception as exc:
-            print(f"[helios joint_move ACP] {job['action_id']}: {exc}", flush=True)
+            print(f"[helios joint_move ACP] {action_id}: {exc}", flush=True)
 
     def _shutdown_motion(self):
         if self._side is not None:

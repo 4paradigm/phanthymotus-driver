@@ -1,0 +1,14 @@
+# Merge after the generated compose file only for an authorized motion test.
+services:
+  rokae-helios:
+    stop_grace_period: 60s
+    environment:
+      HELIOS_JOINT_MOVE_ENABLED: "1"
+      AGENT_CORE_CA_CERT: /run/helios-core-ca/cert.pem
+    volumes:
+      - type: bind
+        source: ${HELIOS_CORE_CA_FILE:?Set HELIOS_CORE_CA_FILE to the Agent Core CA certificate}
+        target: /run/helios-core-ca/cert.pem
+        read_only: true
+        bind:
+          create_host_path: false
