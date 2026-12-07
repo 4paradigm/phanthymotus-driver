@@ -41,6 +41,16 @@ HEAD_DEG_LIMITS = ((-45, 60), (-90, 90))
 HEAD_YAW_COMMAND_LIMIT_DEG = 88
 
 
+def _moveh_uses_yaw_first(sw_version):
+    """TRON2 firmware >= 2.7.16 expects request_moveh.data.joint in [yaw, pitch] order."""
+    if not isinstance(sw_version, str):
+        return False
+    match = re.search(r'(\d+)\.(\d+)\.(\d+)', sw_version)
+    if not match:
+        return False
+    return tuple(int(part) for part in match.groups()) >= (2, 7, 16)
+
+
 def validate_moveh(joint, duration):
     # Protocol order is pitch,yaw (NOT URDF traversal order). Never clamp.
     limits = HEAD_RAD_LIMITS
@@ -430,6 +440,7 @@ class RobotReader:
             raise MoveError('核对头部模式期间运动状态改变，未发送转动指令',False)
         if guard is not None:
             guard()  # Recheck follow ownership, deadline and feedback AFTER the awaited mode probe.
+        wire_q = [q[1], q[0]] if _moveh_uses_yaw_first(status['data'].get('sw_version')) else q
         guid = str(uuid.uuid4()); future = asyncio.get_running_loop().create_future()
         self.head_pending = (guid, future)
         sent = False
@@ -437,7 +448,7 @@ class RobotReader:
             try:
                 await asyncio.wait_for(ws.send_json({'title':'request_moveh','accid':serial,
                     'guid':guid,'timestamp':int(time.time()*1000),
-                    'data':{'joint':q,'time':move_time}}), 5)
+                    'data':{'joint':wire_q,'time':move_time}}), 5)
                 sent = True
                 if self._joint_poll_wake is not None:
                     self._joint_poll_wake.set()

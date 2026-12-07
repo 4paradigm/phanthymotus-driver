@@ -404,8 +404,12 @@ class HeadWireTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(before,len([p for p in requests if p['title']=='request_moveh']))
                 vr_follow[0]=False
                 ack_mode[0]='accepted'
-                accepted_res=await reader.send_moveh([0,0],1)
+                reader.info['sw_version']='robot-tron2-r-2.7.16.20261030202447'
+                accepted_res=await reader.send_moveh([.1,-.2],1)
                 self.assertEqual(accepted_res['status'],'accepted')
+                moveh_reqs=[p for p in requests if p['title']=='request_moveh']
+                self.assertEqual(moveh_reqs[-1]['data']['joint'],[-.2,.1])
+                reader.info['sw_version']='robot-tron2-r-2.7.15.20261015000000'
                 ack_mode[0]='reject'
                 with self.assertRaisesRegex(MoveError,'rejected.*fail_motor'):await reader.send_moveh([0,0],1)
                 ack_mode[0]='timeout'
