@@ -130,7 +130,9 @@ def encoder_command(images, audio, output, duration_s, crf=18, executable="ffmpe
         command += ["-i", str(audio), "-map", "0:v:0", "-map", "1:a:0"]
     else:
         command += ["-map", "0:v:0"]
-    command += ["-vsync", "vfr", "-enc_time_base:v", "1:1000",
+    # ffmpeg 5.1 replaced -vsync with -fps_mode and ffmpeg 9 dropped -vsync;
+    # the pinned wheel is ffmpeg 9, which rejects the old spelling outright.
+    command += ["-fps_mode", "vfr", "-enc_time_base:v", "1:1000",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
                 "-threads", "2",
                 "-x264-params", "fps=30/1:force-cfr=0",

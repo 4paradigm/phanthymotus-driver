@@ -184,6 +184,16 @@ def test_encoder_command_matches_h264_aac():
     assert cmd[0] == "ffmpeg"
 
 
+def test_encoder_command_uses_fps_mode_not_vsync():
+    """The pinned ffmpeg 9 wheel rejects -vsync ("Unrecognized option") and the
+    whole encode fails before writing a frame; -fps_mode is its replacement."""
+    for audio in (Path("/tmp/a.wav"), None):
+        cmd = av.encoder_command(Path("/tmp/a.jpg"), audio, Path("/tmp/out.mp4"), 10.0)
+        assert "-fps_mode" in cmd
+        assert cmd[cmd.index("-fps_mode") + 1] == "vfr"
+        assert "-vsync" not in cmd
+
+
 def test_encoder_command_runs_the_given_executable():
     cmd = av.encoder_command(Path("/tmp/a.jpg"), None, Path("/tmp/out.mp4"), 10.0,
                              executable="/opt/ffmpeg/bin/ffmpeg")
