@@ -228,6 +228,11 @@ ordering postponed a stop for as long as one stalled status call ran (measured:
 python3 -m pytest ubtrobot/cruzr_y1/tests -q     # 261 tests, from anywhere
 ```
 
+Give it its own pytest process — collecting it together with the root
+`tests/` directory makes `test_mcp_binding`'s `import main` resolve to another
+driver's `main.py`, the same hazard `phanthymotus` documents for
+`perception/tests` versus `actucore/tests`.
+
 `tests/conftest.py` puts this component and the repo root on `sys.path` (and on
 `PYTHONPATH`, for the subprocesses `test_camera` spawns). These tests cannot
 move into the repo-root `tests/` directory: that run flattens every driver onto

@@ -10,6 +10,11 @@ Without this file the suite only ran as
 ``cd ubtrobot/cruzr_y1 && PYTHONPATH=<repo root> python3 -m pytest tests``,
 and the undocumented ``PYTHONPATH`` is what made it look broken. With it the
 command is just ``python3 -m pytest ubtrobot/cruzr_y1/tests`` from anywhere.
+
+Give this suite its own pytest process, the way ``phanthymotus`` keeps
+``perception/tests`` and ``actucore/tests`` apart. Collecting it in the same
+run as the root ``tests/`` directory makes ``test_mcp_binding``'s ``import
+main`` resolve to whichever driver's ``main.py`` was imported first.
 """
 import sys
 from pathlib import Path

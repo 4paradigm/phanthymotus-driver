@@ -145,7 +145,15 @@ class ServoTests(unittest.TestCase):
         c.deadline=time.monotonic()*1000-1;c._tick()
         self.assertEqual(ZERO,c.output)
         self.assertTrue(c.stop_confirmed)
-        old=self.command(seq=2);c._new_sink();c.inbox=(old,time.monotonic());c._tick()
+        old=self.command(seq=2)
+        # The barrier is `stamp < min_stamp_ms`, strict, against the
+        # time.time() taken inside _new_sink(). Two time.time() calls a couple
+        # of microseconds apart can return the same float, and then this
+        # command does not predate the resume and comes back clamped instead.
+        # Separate the two instants rather than relying on how long
+        # _new_sink() happens to take.
+        time.sleep(.002)
+        c._new_sink();c.inbox=(old,time.monotonic());c._tick()
         self.assertEqual('rejected',c.last['verdict'])
         self.assertEqual(ZERO,c.output)
 
