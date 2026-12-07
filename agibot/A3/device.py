@@ -746,6 +746,11 @@ class A3Nodes:
         # and PointCloud2 callbacks wait forever, even with a MultiThreadedExecutor.
         # Keep heavyweight media subscriptions in their own re-entrant group.
         self._media_callback_group = ReentrantCallbackGroup()
+        # Microphone callbacks must run one at a time, in arrival order: the
+        # HAL delivers PCM in bursts, and a re-entrant group lets several
+        # executor threads handle one burst concurrently, so the recording
+        # tap and the ASR buffer could see chunks out of order.
+        self._audio_callback_group = MutuallyExclusiveCallbackGroup()
         self._encode_lock = threading.Lock()
         self._encoding_keys = set()
         self._media_failures = set()
@@ -1018,7 +1023,7 @@ class A3Nodes:
                     (self.media_robot or self.robot).create_subscription(
                         AudioCapture, topic,
                         lambda msg, pub=pub, key=key: self._publish_audio(pub, key, msg), audio_qos,
-                        callback_group=self._media_callback_group)
+                        callback_group=self._audio_callback_group)
                 except TypeError:
                     (self.media_robot or self.robot).create_subscription(
                         AudioCapture, topic,

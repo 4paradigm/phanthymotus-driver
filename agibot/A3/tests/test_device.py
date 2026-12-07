@@ -94,6 +94,7 @@ class FakeNode:
         self.context = context
         self.publishers = {}
         self.subscriptions = []
+        self.callback_groups = {}
         self.timers = []
 
     def create_publisher(self, msg_type, topic, qos):
@@ -103,6 +104,7 @@ class FakeNode:
 
     def create_subscription(self, msg_type, topic, callback, qos, callback_group=None):
         self.subscriptions.append((topic, callback))
+        self.callback_groups[topic] = callback_group
         return object()
 
     def create_timer(self, period, callback):
@@ -599,6 +601,21 @@ class ToolInventoryTests(unittest.TestCase):
         robot_topics = {topic for topic, _ in nodes.robot.subscriptions}
         self.assertIn("/test_ns/camera_head_left_fisheye", media_topics)
         self.assertNotIn("/test_ns/camera_head_left_fisheye", robot_topics)
+
+    def test_microphone_callbacks_do_not_share_the_reentrant_media_group(self):
+        """HAL PCM arrives in bursts; re-entrant callbacks could reorder a burst
+        before the recording tap stamps it, so the mic gets its own serial group."""
+        config = json.loads(json.dumps(BASE_CONFIG))
+        config["plugins"] = FULL_PLUGINS
+        plugins, _ = build_bundle_plugins(config)
+        nodes = next(iter(plugins.values())).nodes
+        node = nodes.media_robot or nodes.robot
+        group = node.callback_groups.get("/audiohal/audio/capture")
+        if not nodes.audio_topics:
+            self.skipTest("audio_msgs not importable in this environment")
+        self.assertIsNotNone(group)
+        self.assertIs(group, nodes._audio_callback_group)
+        self.assertIsNot(group, nodes._media_callback_group)
 
     def test_camera_rgb_stream_reencodes_to_jpeg_when_cv2_available(self):
         config = json.loads(json.dumps(BASE_CONFIG))

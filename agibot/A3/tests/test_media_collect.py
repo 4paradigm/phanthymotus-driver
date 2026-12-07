@@ -123,6 +123,44 @@ class TestClockDrift:
         assert exc.value.code == "INVALID_MEDIA_TIMESTAMP"
         assert "500 ms" in str(exc.value)
 
+    def test_late_audio_burst_is_placed_by_capture_stamp(self, tmp_path):
+        """A3 HAL PCM can arrive ~0.7 s late in one burst (measured on the
+        robot, 2026-12-07).  Lateness is not a clock fault for audio: the burst
+        lands on the timeline by its capture stamp and the take completes."""
+        origin = time.monotonic()
+        items = [_frame("video", 0.0, origin)]
+        for i in range(1, 30):
+            items.append(_frame("video", i * 0.033, origin))
+        pcm10 = b"\x00\x01" * 160  # 10 ms at 16 kHz
+        # 70 x 10 ms chunks captured at 0.01-0.70 s, all delivered at 0.71 s.
+        for i in range(1, 71):
+            items.append(("audio", int(i * 0.010 * 1e9), pcm10, origin + 0.71, 0.71 - i * 0.010))
+        for i in range(71, 100):
+            items.append(("audio", int(i * 0.010 * 1e9), pcm10, origin + i * 0.010, 0.0))
+        items.sort(key=lambda it: it[3])
+        result = collect(StubBuffer(items), tmp_path, 1, threading.Event(),
+                         tolerate_audio_interruptions=True)
+        assert len(result.frames) > 0
+
+    def test_late_video_still_fails(self, tmp_path):
+        """Video keeps the two-sided 500 ms bound: a frame 0.7 s late means the
+        camera clock and the host disagree."""
+        origin = time.monotonic()
+        items = [_frame("video", 0.0, origin), _frame("audio", 0.0, origin),
+                 ("video", int(0.1 * 1e9), JPEG, origin + 0.8, 0.7)]
+        with pytest.raises(RecordingError) as exc:
+            collect(StubBuffer(items), tmp_path, 3, threading.Event())
+        assert exc.value.code == "INVALID_MEDIA_TIMESTAMP"
+        assert "video" in str(exc.value)
+
+    def test_audio_stamp_running_ahead_still_fails(self, tmp_path):
+        origin = time.monotonic()
+        items = [_frame("video", 0.0, origin), _frame("audio", 0.0, origin),
+                 ("audio", int(1.0 * 1e9), PCM, origin + 0.1, 0.0)]
+        with pytest.raises(RecordingError) as exc:
+            collect(StubBuffer(items), tmp_path, 3, threading.Event())
+        assert exc.value.code == "INVALID_MEDIA_TIMESTAMP"
+
 
 class TestSpoolLimit:
     def test_exceeds_spool_budget(self, tmp_path, monkeypatch):

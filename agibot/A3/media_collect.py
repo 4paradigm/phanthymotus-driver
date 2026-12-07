@@ -382,16 +382,19 @@ def collect(buffer: FrameBuffer, directory: Path, duration_s: int, cancel,
                         timeline.add(stamp, pcm)
                 pre_audio.clear()
             # --- clock drift validation ---
+            # skew < 0: the sample arrived late; skew > 0: its stamp is ahead
+            # of the time it arrived.  Video must stay within 500 ms both ways.
+            # The A3 HAL delivers microphone PCM in bursts up to ~0.7 s late
+            # (measured 2026-12-07); audio is placed on the timeline by its
+            # capture stamp, so lateness is fine up to InputBuffer's 2 s age
+            # bound and only a stamp running ahead is a clock fault.
             relative = (stamp_ns - origin) / 1e9
             skew = relative - (received - origin_mono)
-            if abs(skew) > 0.5:
-                print("[media-collect] INVALID_MEDIA_TIMESTAMP kind=%s relative=%.3f "
-                      "since_origin_mono=%.3f skew=%.3f age=%.3f queued=%d frames=%d"
-                      % (kind, relative, received - origin_mono, skew, age,
-                         len(buffer.items), len(frames)), flush=True)
+            if skew > 0.5 or (kind != "audio" and skew < -0.5):
                 raise RecordingError(
                     "INVALID_MEDIA_TIMESTAMP",
-                    "Media clock jumped or delivery exceeded 500 ms",
+                    "Media clock jumped or delivery exceeded 500 ms "
+                    "(%s skew %.3f s)" % (kind, skew),
                 )
             if kind == "audio":
                 if timeline is not None:
