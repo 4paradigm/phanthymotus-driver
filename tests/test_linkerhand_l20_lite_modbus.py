@@ -802,6 +802,7 @@ def test_build_plugins_exposes_one_multi_instance_hand_tool():
     config = load_config(str(DRIVER / "main.py"))
     config["plugins"]["hand_gesture"]["enabled"] = False
     config["plugins"]["hand_tactile"]["enabled"] = False
+    config["plugins"]["servo"]["enabled"] = False
     plugins = modbus_device.build_plugins(config, "", None)
     assert len(plugins) == 1
     tools = DriverBundle(plugins).get_all_tools()
@@ -995,7 +996,7 @@ def test_stop_notifies_cancelled_without_followup_target(monkeypatch):
     ("close", {}),
     ("set_positions", {"index_flex": 100}),
 ])
-@pytest.mark.parametrize("confirmation", [None, False, 1, "true"])
+@pytest.mark.parametrize("confirmation", [None, False, 1, "True", "false"])
 def test_motion_requires_explicit_boolean_confirmation_before_serial_access(action, args, confirmation):
     connection = FakeConnection()
     plugin = HandPlugin(connection, calibrated_config())

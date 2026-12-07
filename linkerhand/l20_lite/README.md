@@ -1,5 +1,59 @@
 # LinkerHand L20 Lite USB-RS485 driver
 
+## Continuous `servo` card
+
+Wire camera → perception `pose` → `servo`, using `sensor/pose2d` rather than
+the lean `data/json` output. Enable `hands` on pose: the skeleton contains
+17 body points followed by 21 left-hand and 21 right-hand points. Set each
+servo instance's `bound_side` when more than one hand is connected. The driver
+does not start or reconfigure pose or Core.
+
+Canvas start subscribes and stays disarmed. Select **开始跟随** (`execute`),
+set `confirm_motion=true`, then execute to energize. `pause` releases torque;
+**继续跟随** (`resume`) is only for an already activated session. Both motion
+actions require confirmation. `stop` stops all servo instances. The calibrated
+open/fist endpoints, gains, gamma, thumb travel and speed settings are hardware
+specific; retain the supplied verified calibration for this installation.
+
+ControlSink admits five normalized curls and owns freshness/arbitration and
+watchdog accounting. Rate admission happens **before** submission, so throttled
+frames cannot advance its baseline or refresh its watchdog. After gain,
+reference normalization, gamma and thumb opposition, the driver reads actual
+positions and clamps **all ten raw joints** to `max_step` relative to that read.
+This read is intentional: a normalized curl bound is not a physical step bound
+after nonlinear mapping. A step-limited target continues on fresh identical
+frames until reached; deadband does not strand it halfway. Position-read/write
+errors release torque and stop the streams. These are protocol units, not
+degrees or force measurements.
+
+Explicit `hand` and `hand_gesture` motions pause visual following before they
+run. A shared admission lock drains any in-flight frame before torque release
+and prevents servo restart until explicit motion completes. This policy is
+conservative across the driver: explicit motion pauses all servo instances,
+including another bound side. It never resumes them automatically afterward;
+use confirmed `resume`. Ordinary watchdog silence is different: fresh admitted
+data can re-energize after a hold. After five consecutive watchdog periods the
+existing abort handler tears down streams, requiring project start again.
+The watchdog starts after the first admitted sample, not immediately on resume.
+
+Deployment defaults remain speed 110, multiplier 3.0, torque 100, max_hz 20,
+max_step 128, observation budget 500 ms and watchdog 5000 ms. Command TTL is
+`max(200, max_obs_age_ms)`, independent of the silence window. No speed,
+calibration, four-finger mapping or force parameter is changed by the fixes.
+
+### Dependency and image-size cost
+
+`numpy==1.26.4` is intentional for the existing float32 geometry and is declared
+once in requirements; this component does not install it with extra Dockerfile
+commands. It is **not free**: release.261207.2134373 has a 17,236,917-byte compressed
+requirements layer (pyserial plus NumPy) and 278,932,281 compressed layer bytes
+in total, as reported by its registry manifest. These figures are not an
+isolated NumPy delta or unpacked size. Retaining NumPy avoids changing the
+verified geometry; final image-size acceptance remains with the maintainer.
+The safety fixes add no dependency or infrastructure changes. Source COPYs
+are required for the modules and driver.yaml advertises the card; DDS settings
+and logging are unchanged.
+
 This is the active PhanthyMotus driver for the L20 Lite connected through a
 USB-RS485 adapter. It uses Modbus RTU at 115200 baud, 8N1. The configured
 right-hand slave address is `0x27`; the left-hand address is `0x28`. The operator
@@ -14,7 +68,8 @@ low byte of a register. `main.py` uses `modbus_device.py` for the hand card.
 Configure `serial_port` and `side` in `config.yaml`. The driver never moves the
 hand on startup; only explicit MCP `hand` actions do. Every `open`, `close`,
 `reset` or `set_positions` request must include the boolean
-`confirm_motion: true`; missing, false or string values are rejected before
+`confirm_motion: true`; the exact canvas string `"true"` is also accepted;
+missing, false, numeric or other string values are rejected before
 opening the serial port. On the canvas, enter `true` in the confirmation field
 after checking that the hand and its surroundings are clear. State reads do
 not need motion confirmation. The lifecycle `stop` action remains available

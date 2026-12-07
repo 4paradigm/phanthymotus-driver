@@ -558,6 +558,8 @@ class MultiHandPlugin:
         # Serial discovery and motion never overlap. Two cards may be queued,
         # but no second controller may open/probe a moving RS-485 port.
         self._bus_lock = threading.RLock()
+        self._command_lock = threading.RLock()
+        self._servo = self._gesture = None
         # Tactile polls reuse a confirmed port; a missing port is retried at
         # most once per 2 s so discovery does not run at poll_hz.
         self._tactile_ports: dict[str, str] = {}
@@ -754,6 +756,18 @@ class MultiHandPlugin:
         return port, results
 
     def dispatch(self, action: str, args: dict) -> dict | None:
+        with self._command_lock:
+            if action in MOTION_ACTIONS:
+                if not confirm_motion_ok(args): raise ValueError("confirm_motion must be true for every movement request")
+                if self.is_moving(): raise RuntimeError("another hand/gesture motion is active")
+                if self._servo is not None: self._servo.pause_for_explicit_command(f"hand.{action}")
+            return self._dispatch(action, args)
+
+    def is_moving(self) -> bool:
+        return (self._legacy._active is not None or any(c._active is not None for c in self._controllers.values())
+                or (self._gesture is not None and self._gesture.is_moving()))
+
+    def _dispatch(self, action: str, args: dict) -> dict | None:
         instance_id = args.get("instance_id") or ""
         if action == "config":
             side = args.get("bound_side")

@@ -234,13 +234,9 @@ def test_first_pose2d_sample_writes_a_clamped_ten_joint_command():
     assert plugin.accept(payload(curled=True)) is True, plugin._rejects[-3:]
     client = FakeConnection.created[-1]._client
     assert len(client.writes) == 1 and len(client.writes[0]) == 10
-    # ControlSink now owns the step limit in normalized curl space; the
-    # mapped raw move is bounded by (but not equal to) max_step=32 because
-    # curl->raw is non-linear. Assert the motor is slew-limited, not slammed.
-    assert OPEN[2] - 64 <= client.writes[0][2] < OPEN[2]
+    assert client.writes[0][2] == OPEN[2] - plugin.max_step
     assert plugin._streams["card"]["commands"] == 1
-    # target reflects the sink-limited curl mapped to raw, same as written.
-    assert plugin._streams["card"]["target"][2] == client.writes[0][2]
+    assert plugin._streams["card"]["target"][2] == FIST[2]
 def test_non_pose2d_missing_and_stale_timestamps_are_rejected():
     plugin = make_plugin()
     running(plugin)
@@ -338,16 +334,12 @@ def test_active_hand_connection_listing_and_watchdog_abort():
     assert plugin._streams == {}
     assert FakeConnection.created[-1]._client.torques[-1] == [0] * 10
 def original_modules():
-    import importlib.util
-    root = Path(__file__).resolve().parents[1] / "backup/servo-original-0f884827"
-    if not (root / "visual_follow.py").is_file():
-        pytest.skip("baseline backup/servo-original-0f884827 not present in repo")
-    def load(name):
-        spec = importlib.util.spec_from_file_location("original_" + name, root / (name + ".py"))
-        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
-        return module
-    geometry, original = load("pose2d_flexions"), load("visual_follow")
-    original.pose2d_flexions = geometry.pose2d_flexions
+    import subprocess, types, pose2d_flexions as geometry
+    result = subprocess.run(["git", "show", "0f884827:linkerhand/l20_lite/visual_follow.py"],
+                            cwd=WORK, capture_output=True, text=True)
+    if result.returncode: pytest.skip("historical mapping commit unavailable in shallow checkout")
+    original = types.ModuleType("original_visual_follow")
+    exec(compile(result.stdout, "0f884827/visual_follow.py", "exec"), original.__dict__)
     return original, geometry
 def test_seeded_mapping_matches_original_exactly():
     import random
@@ -370,32 +362,6 @@ def test_seeded_mapping_matches_original_exactly():
         assert vf.normalized_grasp(curls, reference, 0) == original.normalized_grasp(curls, reference, 0)
         current = [rng.randrange(256) for _ in range(10)]; target = list(reversed(current)); step = rng.randrange(1, 256)
         assert vf.clamp_step(current, target, step) == original.clamp_step(current, target, step)
-@pytest.mark.parametrize("settings", ["default", "deployment", "fixed_thumb"])
-def test_command_trace_matches_original(monkeypatch, settings):
-    import yaml
-    original, _ = original_modules(); monkeypatch.setattr(original, "L20LiteConnection", FakeConnection)
-    config = make_plugin().config
-    if settings != "default": config = yaml.safe_load((WORK / "config.yaml").read_text())["plugins"]["servo"]
-    if settings == "fixed_thumb": config = {**config, "thumb_adaptive": False}
-    clock = [100.0]; monkeypatch.setattr(time, "time", lambda: 1800000000 + clock[0])
-    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
-    plugins = [module.VisualFollowPlugin(FakeHand(), config) for module in (vf, original)]
-    for plugin in plugins: running(plugin)
-    assert plugins[0].get_tool()["topic_in"] == plugins[1].get_tool()["topic_in"]
-    for index in range(120):
-        clock[0] += .1
-        if index in (30, 60, 90):
-            clock[0] += 6
-            for plugin in plugins: plugin._on_watchdog()
-        data = payload(curled=index % 4 < 2, visible=index % 11 != 0,
-                       timestamp=time.time() - (2 if index % 13 == 0 else 0))
-        results = [plugin.accept(data) for plugin in plugins]
-        assert results[0] == results[1]
-        clients = [plugin._connections["card"]._client for plugin in plugins]
-        for field in ("writes", "speeds", "torques"): assert getattr(clients[0], field) == getattr(clients[1], field)
-        assert plugins[0].dispatch("info", {}) == plugins[1].dispatch("info", {})
-    for action, args in (("pause", {}), ("resume", {"confirm_motion": True}), ("stop", {})):
-        assert plugins[0].dispatch(action, args)["state"] == plugins[1].dispatch(action, args)["state"]
 def test_latest_jitter_descriptor_and_ttl_regressions(monkeypatch):
     lo = hi = None
     for value in (.50, .52, .49, .53, .48):
@@ -414,9 +380,10 @@ def test_latest_jitter_descriptor_and_ttl_regressions(monkeypatch):
     assert plugin.dispatch("info", {})["control_interface"]["mode"] == "joint_position"
     captured = []; submit = stream["sink"].submit
     monkeypatch.setattr(stream["sink"], "submit", lambda message: (captured.append(dict(message)), submit(message))[1])
+    stream["last_command_monotonic"] = 0
     plugin.accept(payload(curled=True))
     assert captured[-1]["ttl_ms"] == 500 < plugin.watchdog_ms
-    plugin.max_obs_age_ms = 100; plugin.accept(payload())
+    plugin.max_obs_age_ms = 100; stream["last_command_monotonic"] = 0; plugin.accept(payload())
     assert captured[-1]["ttl_ms"] == 200
 def test_pause_resume_and_replayed_binding_keep_stream_identity():
     plugin = make_plugin(); running(plugin, side="right")
@@ -432,27 +399,91 @@ def test_pause_resume_and_replayed_binding_keep_stream_identity():
 
 
 def test_stream_and_gesture_handover():
-    """README_dev.md: stream card and call-shaped gesture must arbitrate."""
     class FakeGesture:
         def __init__(self): self.moving = False; self.attached = None
         def attach_servo(self, servo): self.attached = servo
         def is_moving(self): return self.moving
-    gesture = FakeGesture()
-    plugin = make_plugin()
-    gesture.attach_servo(plugin)
-    plugin._gesture = gesture
-
-    # gesture in flight -> servo refuses to start following
-    start(plugin)
-    gesture.moving = True
+    gesture = FakeGesture(); plugin = make_plugin(); gesture.attach_servo(plugin); plugin._gesture = gesture
+    start(plugin); gesture.moving = True
     r = plugin.dispatch("execute", {"instance_id": "card", "confirm_motion": True})
     assert r["state"] == "error", r
-    # gesture ends -> execute works
     gesture.moving = False
     assert plugin.dispatch("execute", {"instance_id": "card", "confirm_motion": True})["state"] == "running"
     assert not plugin._streams["card"]["paused"]
-    # explicit command preempts (pauses) the running stream
     assert plugin.is_moving() is True
     assert plugin.pause_for_explicit_command("hand_gesture.ok") is True
-    assert plugin._streams["card"]["paused"] is True
-    assert plugin.is_moving() is False
+    assert plugin._streams["card"]["paused"] is True and plugin.is_moving() is False
+@pytest.mark.parametrize("gamma,gain,reference", [(1., 1., .6), (.3, 2., .2)])
+def test_throttled_frames_do_not_advance_sink_and_raw_steps_stay_bounded(monkeypatch, gamma, gain, reference):
+    clock = [100.]; monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    plugin = make_plugin(angle_deadband_deg=0, flexion_gamma=gamma, flexion_gain=gain, fist_reference=reference)
+    running(plugin); stream = plugin._streams["card"]; client = plugin._connections["card"]._client
+    assert plugin.accept(payload())
+    baseline = (stream["sink"]._last_values, stream["sink"]._last_apply_ms, stream["sink_seq"])
+    for value in (.2, .4, .8):
+        clock[0] += .01
+        monkeypatch.setattr(vf, "pose2d_flexions", lambda *a, v=value: dict.fromkeys(NAMES, v))
+        assert not plugin.accept(payload())
+        assert (stream["sink"]._last_values, stream["sink"]._last_apply_ms, stream["sink_seq"]) == baseline
+    for _ in range(12):
+        clock[0] += .11; before = list(client.positions)
+        assert plugin.accept(payload())
+        assert max(abs(a-b) for a,b in zip(client.writes[-1], before)) <= plugin.max_step
+    assert client.positions[2:6] == FIST[2:6]
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_primary_hand_preempts_servo_and_blocks_restart_until_completion(monkeypatch, bound):
+    import modbus_device as md
+    from common.vendor_runtime import load_config
+    config = load_config(str(WORK / "main.py")); hand = md.MultiHandPlugin(config, config["plugins"]["hand"])
+    plugin = vf.VisualFollowPlugin(hand, config["plugins"]["servo"])
+    monkeypatch.setattr(hand, "_discover", lambda: {"right": "/dev/fake"})
+    running(plugin); client = plugin._connections["card"]._client
+    def move(action, args):
+        assert plugin._streams["card"]["paused"] and client.torques[-1] == [0]*10
+        hand._legacy._active = {"action": action}
+        return {"state": "running"}
+    controller = hand._legacy
+    if bound:
+        hand._bindings["manual"] = "right"; hand._controllers["manual"] = controller
+        monkeypatch.setattr(hand, "_controller", lambda *args: controller)
+    monkeypatch.setattr(controller, "dispatch", move)
+    with pytest.raises(ValueError): hand.dispatch("set_positions", {"index_flex": 100})
+    assert plugin.is_moving()
+    assert hand.dispatch("set_positions", {"instance_id": "manual", "index_flex": 100, "confirm_motion": True})["state"] == "running"
+    assert plugin.dispatch("resume", {"confirm_motion": True})["state"] == "error"
+    assert not plugin.accept(payload(curled=True))
+    hand._legacy._active = None
+    assert plugin.dispatch("resume", {"confirm_motion": True})["state"] == "running"
+
+def test_real_gesture_preempts_and_excludes_primary_hand(monkeypatch):
+    import modbus_device as md
+    from common.vendor_runtime import load_config
+    cfg = load_config(str(WORK / "main.py")); plugins = md.build_plugins(cfg, "", None)
+    hand, gesture, plugin = [next(p for p in plugins if p.PREFIX == name) for name in ("hand", "hand_gesture", "servo")]
+    monkeypatch.setattr(hand, "_discover", lambda: {"right": "/dev/fake"}); running(plugin)
+    monkeypatch.setattr(gesture, "_prepare", lambda *args: {})
+    monkeypatch.setattr(threading.Thread, "start", lambda self: None)
+    assert gesture.dispatch("ok_gesture", {"confirm_motion": True})["state"] == "running"
+    assert plugin._streams["card"]["paused"] and plugin.dispatch("resume", {"confirm_motion": True})["state"] == "error"
+    with pytest.raises(RuntimeError): hand.dispatch("open", {"confirm_motion": True})
+    gesture._active = None; assert plugin.dispatch("resume", {"confirm_motion": True})["state"] == "running"
+
+def test_pause_waits_for_inflight_frame_before_releasing_torque(monkeypatch):
+    plugin = make_plugin(); running(plugin); client = plugin._connections["card"]._client
+    entered, finish, paused = threading.Event(), threading.Event(), threading.Event()
+    write = client.set_positions
+    def blocked(values): entered.set(); assert finish.wait(2); write(values)
+    monkeypatch.setattr(client, "set_positions", blocked)
+    frame = threading.Thread(target=lambda: plugin.accept(payload(curled=True))); frame.start()
+    assert entered.wait(2)
+    pause = threading.Thread(target=lambda: (plugin.pause_for_explicit_command("hand.open"), paused.set())); pause.start()
+    assert not paused.wait(.05)
+    finish.set(); frame.join(2); pause.join(2)
+    assert paused.is_set() and client.torques[-1] == [0]*10
+    count = len(client.writes); assert not plugin.accept(payload(curled=True)); assert len(client.writes) == count
+def test_failed_position_read_releases_instead_of_writing_unbounded_target(monkeypatch):
+    plugin = make_plugin(); running(plugin); client = plugin._connections["card"]._client
+    monkeypatch.setattr(client, "get_positions", lambda: [0]*9)
+    assert not plugin.accept(payload(curled=True))
+    assert not client.writes and client.torques[-1] == [0]*10 and not plugin._streams
