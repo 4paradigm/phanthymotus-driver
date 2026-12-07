@@ -14,6 +14,7 @@ import pytest
 
 from common.vendor_runtime import DriverBundle
 from rokae.helios import lidar
+from rokae.helios.chassis_cloud_pb2 import UiDatagram
 from rokae.helios.sdk_lidar_worker import HEADER, MAGIC, XYZ, pack_points
 
 
@@ -23,23 +24,22 @@ def test_unknown_lidar_action_returns_none():
     assert bundle.dispatch("lidar_cloud", {"action": "unknown"}) is None
 
 
-def test_cloud_registration_without_sdk(monkeypatch, tmp_path):
-    monkeypatch.setenv("HELIOS_LIDAR_SDK_PYTHON", str(tmp_path / "python"))
-    plugin = lidar.HeliosLidar({}, "rokae_helios", None)
-
-    plugin.start()  # Other Helios cards can still start when this SDK is absent.
-    status = plugin.dispatch("status", {})
-
-    assert status["state"] == "idle"
+def test_web_preview_can_start_without_native_sdk(lidar_with_ros):
+    plugin, _, sdk, web = lidar_with_ros
+    sdk.installed = False
+    status = plugin.dispatch("start", {})
+    assert status["state"] == "running"
     assert not status["sdk_installed"]
-    with pytest.raises(ValueError, match="bundled Python and VMR SDK"):
-        plugin.dispatch("start", {})
+    web.start.assert_called_once_with()
+    sdk.start.assert_not_called()
     assert status["preview_sources"] == []
     assert {source["available"] for source in status["sources"].values()} == {False}
     preview = [{"topic": "/rokae_helios/lidar/preview", "format": "sensor/pointcloud"}]
     assert plugin.get_tool()["name"] == "lidar_cloud"
     assert status["topic_out"] == plugin.get_tool()["topic_out"] == preview
     info = plugin.dispatch("info", {})
+    assert info["preview_source"] == "chassis_web_pcloud"
+    assert info["native_source"] == "vmr_sdk"
     assert info["topic_out"] == preview
     assert info["native_topics"] == [
         {"topic": "/rokae_helios/lidar/left_front/points", "message_type": "sensor_msgs/msg/PointCloud2"},
@@ -52,7 +52,12 @@ def test_cloud_registration_without_sdk(monkeypatch, tmp_path):
 
 @pytest.fixture
 def lidar_with_ros(monkeypatch):
-    node_type = Mock(side_effect=lambda *args, **kwargs: Mock())
+    def make_node(*args, **kwargs):
+        node = Mock()
+        node.create_publisher.return_value.get_subscription_count.return_value = 0
+        return node
+
+    node_type = Mock(side_effect=make_node)
     monkeypatch.setitem(sys.modules, "rclpy.node", SimpleNamespace(Node=node_type))
     monkeypatch.setitem(sys.modules, "rclpy.qos", SimpleNamespace(
         qos_profile_sensor_data=SimpleNamespace(reliability=1), QoSProfile=Mock()))
@@ -61,17 +66,22 @@ def lidar_with_ros(monkeypatch):
     executor = Mock()
     client = Mock(installed=True)
     client.snapshot.return_value = {}
-    plugin = lidar.HeliosLidar({}, "rokae_helios", SimpleNamespace(ctx_core=None, executor_core=executor), client)
-    return plugin, executor, client
+    web = Mock()
+    web.snapshot.return_value = {}
+    web.transport_status.return_value = {"connected": True}
+    plugin = lidar.HeliosLidar({}, "rokae_helios", SimpleNamespace(ctx_core=None, executor_core=executor),
+                               client=client, web_client=web)
+    return plugin, executor, client, web
 
 
 def test_card_stop_releases_sdk_and_publishers_and_start_recreates_them(lidar_with_ros):
-    plugin, executor, client = lidar_with_ros
+    plugin, executor, client, web = lidar_with_ros
     plugin.start()  # Driver startup also serves native ROS subscribers.
     started = plugin.dispatch("start", {})
     assert started["state"] == "running" and started["sdk_installed"]
     assert started["topic_out"] == plugin.get_tool()["topic_out"]
-    client.start.assert_called_once_with()
+    web.start.assert_called_once_with()
+    client.start.assert_not_called()
     first = executor.add_node.call_args.args[0]
     assert first.create_publisher.call_count == 3
     old_tick = first.create_timer.call_args.args[1]
@@ -79,6 +89,7 @@ def test_card_stop_releases_sdk_and_publishers_and_start_recreates_them(lidar_wi
     for _ in range(2):
         assert plugin.dispatch("stop", {}) == {"state": "idle", "topic_out": started["topic_out"]}
     client.stop.assert_called_once_with()
+    web.stop.assert_called_once_with()
     executor.remove_node.assert_called_once_with(first)
     first.destroy_node.assert_called_once_with()
     assert plugin.dispatch("status", {})["state"] == "idle"
@@ -86,18 +97,17 @@ def test_card_stop_releases_sdk_and_publishers_and_start_recreates_them(lidar_wi
     assert plugin.dispatch("start", {})["state"] == "running"
     second = executor.add_node.call_args.args[0]
     assert second is not first and second.create_publisher.call_count == 3
-    assert client.start.call_args_list == [call(), call()]
+    assert web.start.call_args_list == [call(), call()]
     # A queued timer from the stopped generation must not touch its destroyed publishers.
-    client.snapshot.reset_mock()
     old_tick()
-    client.snapshot.assert_not_called()
+    client.request_native.assert_not_called()
     second.create_timer.call_args.args[1]()
-    client.snapshot.assert_called_once_with()
+    client.request_native.assert_called_once_with(False)
     plugin.stop()
 
 
 def test_stop_can_be_retried_after_worker_shutdown_failure(lidar_with_ros):
-    plugin, executor, client = lidar_with_ros
+    plugin, executor, client, _ = lidar_with_ros
     plugin.start()
     client.stop.side_effect = [RuntimeError("worker still alive"), None]
     with pytest.raises(RuntimeError, match="worker still alive"):
@@ -108,8 +118,8 @@ def test_stop_can_be_retried_after_worker_shutdown_failure(lidar_with_ros):
 
 
 def test_failed_client_start_releases_ros_node_before_retry(lidar_with_ros):
-    plugin, executor, client = lidar_with_ros
-    client.start.side_effect = [RuntimeError("cannot launch worker"), None]
+    plugin, executor, _, web = lidar_with_ros
+    web.start.side_effect = [RuntimeError("cannot launch worker"), None]
     with pytest.raises(RuntimeError, match="cannot launch worker"):
         plugin.dispatch("start", {})
     first = executor.add_node.call_args.args[0]
@@ -121,7 +131,7 @@ def test_failed_client_start_releases_ros_node_before_retry(lidar_with_ros):
 
 
 def test_native_publishers_follow_their_own_subscribers(lidar_with_ros):
-    plugin, _, client = lidar_with_ros
+    plugin, _, client, web = lidar_with_ros
     preview, left, right = Mock(), Mock(), Mock()
     publishers = {
         "/rokae_helios/lidar/preview": preview,
@@ -141,16 +151,22 @@ def test_native_publishers_follow_their_own_subscribers(lidar_with_ros):
     left_cloud = lidar.Cloud(2_000_000_123, 2, XYZ.pack(1, 2, 3) + XYZ.pack(-4, 5, 6), 1)
     right_cloud = lidar.Cloud(2_010_000_456, 1, XYZ.pack(7, 8, 9), 1)
     client.snapshot.return_value = {-4: left_cloud, -8: right_cloud}
+    web.snapshot.return_value = {-8: lidar.Cloud(2_000_000_123, 1, XYZ.pack(12, 13, 14), 1)}
     preview.get_subscription_count.return_value = 1
     left.get_subscription_count.return_value = right.get_subscription_count.return_value = 0
     plugin.start()
     tick = node.create_timer.call_args.args[1]
     tick()
+    client.request_native.assert_called_once_with(False)
+    client.snapshot.assert_not_called()
     preview.publish.assert_called_once()
+    preview_data = bytes(sys.modules["std_msgs.msg"].UInt8MultiArray.call_args.kwargs["data"])
+    assert preview_data == struct.pack("<IIfff", 12, 1, -12, 13, -14)
     point_cloud.assert_not_called()
 
     left.get_subscription_count.return_value = 1
     tick()
+    client.request_native.assert_called_with(True)
     left.publish.assert_called_once()
     right.publish.assert_not_called()
     assert point_cloud.call_count == 1
@@ -172,6 +188,67 @@ def test_native_publishers_follow_their_own_subscribers(lidar_with_ros):
     right.publish.assert_called_once()
     assert bytes(right.publish.call_args.args[0].data) == right_cloud.xyz
     assert point_cloud.call_count == 2
+    right.get_subscription_count.return_value = 0
+    tick()
+    client.request_native.assert_called_with(False)
+
+
+def test_web_clouds_complete_independently_at_next_source_timestamp():
+    client = lidar.WebLidarClient({})
+    client._running = client._connected = True
+    base = 1_796_000_000_000
+
+    def packet(source, offset_ms, x):
+        message = UiDatagram()
+        message.pcloud.location = source
+        message.pcloud.timeStamp = base + offset_ms
+        message.pcloud.point.add(x=x, z=-x)
+        client._consume(message.SerializeToString())
+
+    for source in (-4, -8):
+        packet(source, 0, 7000)  # First observed frame can be partial.
+    packet(-4, 100, 1000)
+    packet(-8, 110, 3000)
+    packet(-4, 100, 2000)
+    packet(-4, 200, 4000)
+    assert list(client.snapshot()) == [-4]
+    packet(-8, 210, 5000)
+    clouds = client.snapshot()
+    assert (clouds[-4].count, clouds[-4].xyz) == (2, XYZ.pack(1, 0, -1) + XYZ.pack(2, 0, -2))
+    assert (clouds[-8].count, clouds[-8].xyz) == (1, XYZ.pack(3, 0, -3))
+    assert clouds[-4].stamp_ns == (base + 100) * 1_000_000
+    assert clouds[-8].stamp_ns == (base + 110) * 1_000_000
+    client._on_connect()
+    assert client.snapshot() == {}
+
+
+def test_startup_requests_only_pointcloud_output(monkeypatch):
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    calls = []
+
+    async def set_states(request):
+        calls.append(await request.json())
+        return web.json_response({"code": 200})
+
+    async def check():
+        app = web.Application()
+        app.router.add_post("/tool/rob/setStates", set_states)
+        async with TestServer(app) as server:
+            monkeypatch.setenv("HELIOS_LIDAR_WEB_URL",
+                               str(server.make_url("/ws/AGVInfo").with_scheme("ws")))
+            monkeypatch.delenv("HELIOS_LIDAR_AUTO_ENABLE", raising=False)
+            client = lidar.WebLidarClient({})
+            assert client.transport_status()["auto_enable_at_start"]
+            client._connected = True
+            await asyncio.wait_for(client._enable_at_start(), timeout=8)
+            assert client.transport_status()["startup_output"] == "enabled"
+        assert calls == [{"show_pcloud": "1"}]
+
+    asyncio.run(check())
+    monkeypatch.setenv("HELIOS_LIDAR_AUTO_ENABLE", "0")
+    assert not lidar.WebLidarClient({}).transport_status()["auto_enable_at_start"]
 
 
 def test_preview_sampling_and_timestamp_alignment():
@@ -184,8 +261,8 @@ def test_preview_sampling_and_timestamp_alignment():
     assert tuple(pair) == (-4, -8)
     assert struct.unpack_from("<II", preview) == (12, 6_000)
     assert len(preview) == 8 + 6_000 * 12
-    assert XYZ.unpack_from(preview, 8) == (-1.0, -2.0, -3.0)
-    assert XYZ.unpack_from(preview, 8 + 3_000 * 12) == (-4.0, -5.0, 6.0)
+    assert XYZ.unpack_from(preview, 8) == (-1.0, 2.0, 3.0)
+    assert XYZ.unpack_from(preview, 8 + 3_000 * 12) == (-4.0, 5.0, -6.0)
     outside_window = lidar.Cloud(1_900_000_000, left.count, left.xyz, 0)
     assert lidar.preview_frames({-4: outside_window, -8: right}) == {-8: right}
 

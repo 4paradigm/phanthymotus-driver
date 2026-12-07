@@ -69,7 +69,9 @@
 
 ## 三维激光雷达
 
-`lidar_cloud` 读取厂家 SDK 左前（位置 ID `-4`）和右后（`-8`）三维点云。以下路径使用默认命名空间 `rokae_helios`。
+`lidar_cloud` 的 Core 预览从底盘网页 WebSocket `/ws/AGVInfo` 读取左前（位置 ID `-4`）和右后（`-8`）的三维 `pcloud`。同一来源、同一厂家毫秒时间戳的分片在下一帧开始时完成组帧。可通过 `HELIOS_LIDAR_WEB_URL` 覆盖底盘网页连接地址。两路供下游订阅的原生点云来自 VMR SDK。以下路径使用默认命名空间 `rokae_helios`。
+
+Driver 默认随卡片启动自动开启底盘三维点云输出。收到有效点云时跳过设置；底盘 WebSocket 已连接但没有点云时，Driver 向同一底盘的 `/tool/rob/setStates` 提交 `{"show_pcloud":"1"}`，失败后退避重试。底盘确认成功后即结束此次启动设置。可在卡片 `status.web_stream.startup_output` 查看结果。要完全由操作员控制推流，可设置 `HELIOS_LIDAR_AUTO_ENABLE=0`。厂家网页底栏的浮窗显示由浏览器单独控制。
 
 | 话题 | 类型 / 用途 |
 |---|---|
@@ -79,11 +81,11 @@
 
 卡片的 `topic_out` 只登记拼接预览，供 Core 监控显示。`info` 的 `native_topics` 列出两路原生输出的 `topic` 和 `message_type`，供下游直接订阅 ROS 2 话题。
 
-Driver 启动后即可订阅原生点云。在 Core 停止此卡片会结束 SDK 采集并释放三个 ROS 发布器，返回 `idle`。再次启动会恢复采集和发布，返回 `running`。可通过 `status.sources` 中各路的 `available` 检查是否已收到新帧。SDK 子进程使用独立通道传输点云，厂家诊断可通过 `docker logs embodied-rokae-helios` 查看。
+Driver 启动后即可订阅原生点云。在 Core 停止此卡片会关闭网页连接、结束 SDK 采集并释放三个 ROS 发布器，返回 `idle`。再次启动会恢复网页订阅，返回 `running`。`status.web_stream` 报告网页连接状态和收到的点云包数，`status.sources` 显示每路网页完整帧的点数及接收年龄。
 
-现场验收以蓝色轴为机身正前方（+X）、橙色轴为横向（+Y）、绿色轴为上方（+Z）。Driver 将厂家点 `(x, y, z)` 打包为预览输入 `(-x, -y, z)`。该机身已保存的 Core 预览映射为场景 `(X, Y, Z) = (-Y_data, +Z_data, -X_data)`，两步合成后，厂家点显示在场景 `(y, z, x)`。新画布如需复现相同视图，可在 `lidar_cloud` 的轴向设置中使用此映射。两路原生 `PointCloud2` 始终使用厂家坐标。
+机身 Core 预览中，蓝色轴为机身正前方（+X）、橙色轴为横向（+Y）、绿色轴为上方（+Z）。Driver 将网页点云 `(x, y, z)` 打包为预览输入 `(-x, y, -z)`。该机身保存的 Core 映射为 `(X, Y, Z) = (-Y_data, +Z_data, -X_data)`，因此网页点在场景中的坐标为 `(-y, -z, x)`。两路原生 `PointCloud2` 直接使用 VMR 厂家坐标。
 
-左前和右后话题各自在有订阅者时才构造并发布原生 `PointCloud2`。消息保留每帧有效 XYZ，单位为米，沿用厂家底盘坐标与采样时间戳，使用传感器数据 QoS（Best Effort，队列深度 1）。Core 可单独订阅拼接预览。预览叠加采样时间相差不超过 250 ms 的两帧，时间差更大时显示较新的一路。SDK 每 1.48 秒重新订阅以跳过积压，刷新率随链路和点量变化。
+左前和右后话题各自在有订阅者时才构造并发布原生 `PointCloud2`。消息保留每帧有效 XYZ，单位为米，沿用厂家底盘坐标与采样时间戳，使用传感器数据 QoS（Best Effort，队列深度 1）。Core 可单独订阅拼接预览。预览叠加采样时间相差不超过 250 ms 的两帧，时间差更大时显示较新的一路。网页采集维持长连接；1.48 秒重新订阅仅用于有原生话题订阅者时的 SDK 采集。
 
 在同型号 Helios 上运行 PR Bot 的 **Try it** 命令即可。镜像内置雷达所需的 VMR 客户端库和配套的 ARM64 CPython 3.12。雷达子进程使用 `/opt/sdk-python/bin/python3.12` 从 `/opt/vmr-sdk/lib` 加载客户端库，ROS 2 Driver 继续使用系统 Python。机身无需预装 SDK 或创建挂载目录。底盘 SDK 地址和端口由 `config.yaml` 中的 `lidar_sdk_host`、`lidar_sdk_port` 配置。 [VMR SDK Release](https://github.com/Ls12325/phanthymotus-driver/releases/tag/helios-vmr-lidar-8f63c18a6bc9)
 

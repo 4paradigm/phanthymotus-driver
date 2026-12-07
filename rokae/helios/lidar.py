@@ -1,4 +1,4 @@
-"""Expose Helios VMR lidar as native ROS 2 clouds and a Motus preview."""
+"""Publish the chassis web preview and the two full-resolution VMR lidar streams."""
 
 import asyncio
 import os
@@ -8,24 +8,16 @@ import threading
 import time
 from array import array
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
 from pathlib import Path
 
 from common.vendor_runtime import tool
 from .sdk_lidar_worker import HEADER, MAGIC, MAX_POINTS, MAX_STAMP_NS, SOURCES, XYZ
+from .web_lidar import Cloud, WebLidarClient
 
 STALE_S = 2
 SDK_SUBSCRIPTION_WINDOW_S = 1.48
 PREVIEW_POINTS = 6000
 PREVIEW_MAX_SKEW_NS = 250_000_000
-
-
-@dataclass(frozen=True)
-class Cloud:
-    stamp_ns: int
-    count: int
-    xyz: bytes
-    received_s: float
 
 
 async def read_cloud(stream):
@@ -56,8 +48,8 @@ def pack_preview(clouds):
         for index in range(count):
             point = index * cloud.count // count
             x, y, z = XYZ.unpack_from(cloud.xyz, point * XYZ.size)
-            # The Helios Core view maps preview (-Y, +Z, -X) to scene axes.
-            XYZ.pack_into(data, offset, -x, -y, z)
+            # Core maps (-preview_y, preview_z, -preview_x) to scene (X, Y, Z).
+            XYZ.pack_into(data, offset, -x, y, -z)
             offset += XYZ.size
     return data
 
@@ -71,6 +63,8 @@ class SdkLidarClient:
         self._latest = {}
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._requested = threading.Event()
+        self._requested.set()
         self._thread = None
 
     @property
@@ -95,12 +89,21 @@ class SdkLidarClient:
             self._latest.clear()
 
     def snapshot(self):
-        if self._stop.is_set():
+        if self._stop.is_set() or not self._requested.is_set():
             return {}
         with self._lock:
             now = time.monotonic()
             return {source: cloud for source, cloud in self._latest.items()
                     if now - cloud.received_s <= STALE_S}
+
+    def request_native(self, requested):
+        if requested:
+            self._requested.set()
+            self.start()
+        elif self._requested.is_set():
+            with self._lock:
+                self._requested.clear()
+                self._latest.clear()
 
     @asynccontextmanager
     async def _worker_stream(self):
@@ -134,15 +137,20 @@ class SdkLidarClient:
     async def _run(self):
         loop = asyncio.get_running_loop()
         while not self._stop.is_set():
+            if not self._requested.is_set():
+                await asyncio.sleep(0.1)
+                continue
             failed = updated = False
             deadline = loop.time() + SDK_SUBSCRIPTION_WINDOW_S
             try:
                 async with self._worker_stream() as stream:
-                    while not self._stop.is_set():
+                    while not self._stop.is_set() and self._requested.is_set():
                         # A fresh SDK subscription starts near the newest published frame.
                         remaining = max(0.0, deadline - loop.time())
                         source, cloud = await asyncio.wait_for(read_cloud(stream), remaining)
                         with self._lock:
+                            if not self._requested.is_set():
+                                break
                             previous = self._latest.get(source)
                             if (previous is None or cloud.stamp_ns > previous.stamp_ns
                                     or (cloud.stamp_ns != previous.stamp_ns
@@ -150,7 +158,7 @@ class SdkLidarClient:
                                 self._latest[source] = cloud
                                 updated = True
             except asyncio.TimeoutError:
-                # Keep recent clouds across normal rotations for the dual preview.
+                # Keep recent native clouds available across normal SDK rotations.
                 pass
             except (OSError, EOFError, ValueError):
                 failed = True
@@ -166,11 +174,12 @@ class HeliosLidar:
     NAME = "lidar_cloud"
     PREFIX = NAME
 
-    def __init__(self, config, namespace, ros2, client=None):
+    def __init__(self, config, namespace, ros2, client=None, web_client=None):
         self._ros2 = ros2
         self._lifecycle_lock = threading.RLock()
         self._node = None
         self._client = client if client is not None else SdkLidarClient(config)
+        self._web = web_client if web_client is not None else WebLidarClient(config)
         self._namespace = namespace
         self._frame_id = f"{namespace}/chassis_cloud"
         self._preview = {"topic": f"/{namespace}/lidar/preview", "format": "sensor/pointcloud"}
@@ -182,13 +191,13 @@ class HeliosLidar:
     def get_tool(self):
         return tool(
             self.NAME, "sensor",
-            "Helios 左前与右后雷达三维点云。两路叠加抽样预览，两路原生 XYZ 用于下游处理，单位为米。",
+            "Helios 左前与右后雷达三维点云。厂家网页点云用于拼接预览，VMR 全量 XYZ 供下游订阅，单位为米。",
             topic_out=[self._preview],
         )
 
     def start(self):
         with self._lifecycle_lock:
-            if self._node is not None or not self._client.installed:
+            if self._node is not None:
                 return
             node = self._create_node()
             try:
@@ -198,7 +207,7 @@ class HeliosLidar:
                 raise
             self._node = node
             try:
-                self._client.start()
+                self._web.start()
             except Exception:
                 self.stop()
                 raise
@@ -222,10 +231,12 @@ class HeliosLidar:
 
             def publish():
                 nonlocal displayed
-                clouds = self._client.snapshot()
+                demand = {source for source, pub in native.items() if pub.get_subscription_count() > 0}
+                self._client.request_native(bool(demand))
+                clouds = self._client.snapshot() if demand else {}
                 for source, cloud in clouds.items():
                     publisher = native[source]
-                    if last_sent.get(source) == cloud.stamp_ns or publisher.get_subscription_count() == 0:
+                    if last_sent.get(source) == cloud.stamp_ns or source not in demand:
                         continue
                     msg = PointCloud2(height=1, width=cloud.count, fields=fields, is_dense=True,
                                       point_step=XYZ.size, row_step=len(cloud.xyz))
@@ -234,7 +245,7 @@ class HeliosLidar:
                     msg.data = array("B", cloud.xyz)
                     publisher.publish(msg)
                     last_sent[source] = cloud.stamp_ns
-                frames = preview_frames(clouds) if preview.get_subscription_count() else {}
+                frames = preview_frames(self._web.snapshot()) if preview.get_subscription_count() else {}
                 frame_ids = tuple((source, cloud.received_s) for source, cloud in frames.items())
                 if frames and frame_ids != displayed:
                     data = pack_preview(tuple(frames.values()))
@@ -257,6 +268,7 @@ class HeliosLidar:
         with self._lifecycle_lock:
             if self._node is None:
                 return
+            self._web.stop()
             self._client.stop()
             self._ros2.executor_core.remove_node(self._node)
             self._node.destroy_node()
@@ -277,6 +289,8 @@ class HeliosLidar:
                 "description": description,
                 "frame_id": self._frame_id,
                 "position_unit": "m",
+                "preview_source": "chassis_web_pcloud",
+                "native_source": "vmr_sdk",
                 "native_topics": [
                     {"topic": topic, "message_type": message_type}
                     for topic in self._native_topics.values()
@@ -289,12 +303,12 @@ class HeliosLidar:
             with self._lifecycle_lock:
                 if action == "start":
                     self.start()
-                    if self._node is None:
-                        raise ValueError("Helios lidar SDK unavailable: check the bundled Python and VMR SDK paths")
-                clouds = self._client.snapshot() if self._node is not None else {}
+                clouds = self._web.snapshot() if self._node is not None else {}
                 state = "running" if self._node is not None else "idle"
             now = time.monotonic()
             return {"state": state, "sdk_installed": self._client.installed, "topic_out": ports,
+                    "preview_source": "chassis_web_pcloud", "native_source": "vmr_sdk",
+                    "web_stream": self._web.transport_status(),
                     "preview_sources": [SOURCES[source] for source in preview_frames(clouds)], "sources": {
                 name: {"location": source, "available": source in clouds,
                        **({"points": clouds[source].count, "age_ms": round(
