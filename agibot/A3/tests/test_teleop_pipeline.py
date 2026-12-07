@@ -93,6 +93,9 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(self.pipeline.submit_latest())
         result = self.result()
         self.assertTrue(result["accepted"], result)
+        self.assertEqual(result["geometry_diagnostics"]["base_frame"], "pelvis_link")
+        self.assertEqual(result["geometry_diagnostics"]["targets"], targets)
+        self.assertEqual(len(result["ik_diagnostics"]["seed_q"]), 14)
         self.assertFalse(result["output_active"])
         self.assertLess(max(abs(a-b) for a, b in zip(self.joints, result["joints"])), 1e-9)
 

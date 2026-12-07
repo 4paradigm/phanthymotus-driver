@@ -46,6 +46,7 @@ class IKResult:
     position_errors_m: tuple
     orientation_errors_rad: tuple
     iterations: tuple
+    diagnostics: dict | None = None
 
 
 class A3Kinematics:
@@ -141,5 +142,13 @@ class A3Kinematics:
         elif max(abs(value - initial) for value, initial in zip(values, q)) > self.max_seed_delta:
             reason = "solution_branch_change"
         accepted = reason == "accepted"
+        diagnostics = None
+        if all(math.isfinite(v) for v in (*values, *q)):
+            changes = [abs(value-initial) for value, initial in zip(values, q)]
+            largest = max(range(14), key=changes.__getitem__)
+            diagnostics = {"max_seed_delta_rad": changes[largest],
+                           "max_seed_delta_joint": JOINT_NAMES[largest],
+                           "seed_delta_limit_rad": self.max_seed_delta,
+                           "seed_q": list(q), "candidate_q": list(values)}
         return IKResult(accepted, reason, tuple(values) if accepted else None,
-                        tuple(positions), tuple(rotations), tuple(iterations))
+                        tuple(positions), tuple(rotations), tuple(iterations), diagnostics)

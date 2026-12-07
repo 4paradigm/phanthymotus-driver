@@ -142,7 +142,7 @@ class A3NumericalWorker:
 
     @staticmethod
     def _result(raw):
-        keys = {"accepted", "reason", "joints", "position_errors_m", "orientation_errors_rad", "iterations"}
+        keys = {"accepted", "reason", "joints", "position_errors_m", "orientation_errors_rad", "iterations", "diagnostics"}
         if not isinstance(raw, dict) or set(raw) != keys or type(raw["accepted"]) is not bool:
             raise ValueError("ik_worker_invalid_result")
         if not isinstance(raw["reason"], str) or not 0 < len(raw["reason"]) <= 160:
@@ -159,7 +159,19 @@ class A3NumericalWorker:
         if (not raw["accepted"] and raw["joints"] is not None
                 or raw["accepted"] != (raw["reason"] == "accepted")):
             raise ValueError("ik_worker_invalid_result")
-        return IKResult(raw["accepted"], raw["reason"], joints, positions, rotations, tuple(counts))
+        diagnostics = raw["diagnostics"]
+        if diagnostics is not None:
+            if not isinstance(diagnostics, dict) or set(diagnostics) != {
+                    "max_seed_delta_rad", "max_seed_delta_joint", "seed_delta_limit_rad", "seed_q", "candidate_q"}:
+                raise ValueError("ik_worker_invalid_result")
+            finite_vector(diagnostics["seed_q"], 14, "diagnostic_seed")
+            finite_vector(diagnostics["candidate_q"], 14, "diagnostic_candidate")
+            from agibot.A3.teleop_kinematics import JOINT_NAMES
+            if diagnostics["max_seed_delta_joint"] not in JOINT_NAMES:
+                raise ValueError("ik_worker_invalid_result")
+            finite_vector([diagnostics["max_seed_delta_rad"], diagnostics["seed_delta_limit_rad"]], 2,
+                          "diagnostic_delta")
+        return IKResult(raw["accepted"], raw["reason"], joints, positions, rotations, tuple(counts), diagnostics)
 
     def solve(self, targets, seed, *, waist, timeout_ns=150_000_000, identity=None):
         if type(timeout_ns) is not int or not 0 < timeout_ns <= 300_000_000:

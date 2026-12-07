@@ -221,6 +221,15 @@ class OfflinePipeline:
                       "model_sha256": MODEL_SHA256,
                       "source_sequence": job.token.sequence, "received_ns": job.token.received_ns,
                       "deadline_ns": job.deadline_ns, "accepted": False, "joints": None}
+            baseline = self.baseline_feedback
+            result["geometry_diagnostics"] = {
+                "base_frame": "pelvis_link", "targets": job.targets,
+                "measured_palms": job.feedback.poses,
+                "baseline_palms": baseline.poses if baseline else None,
+                "waist": job.feedback.waist,
+                "feedback_ns": job.feedback.received_ns,
+                "input_age_ms_at_poll": (self.clock()-job.token.received_ns)/1e6,
+                "feedback_age_ms_at_poll": (self.clock()-job.feedback.received_ns)/1e6}
             try:
                 solved = future.result()
             except Exception as exc:
@@ -236,7 +245,8 @@ class OfflinePipeline:
                     result.update(accepted=solved.accepted, reason=solved.reason,
                                   joints=solved.joints,
                                   position_errors_m=solved.position_errors_m,
-                                  orientation_errors_rad=solved.orientation_errors_rad)
+                                   orientation_errors_rad=solved.orientation_errors_rad)
+                    result["ik_diagnostics"] = solved.diagnostics
                     if not solved.accepted:
                         self.session.pause(solved.reason)
                         self.pending = None

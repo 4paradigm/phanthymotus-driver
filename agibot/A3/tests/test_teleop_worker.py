@@ -39,6 +39,8 @@ class WorkerTests(unittest.TestCase):
         solved = self.solve(worker, identity={"generation": 1, "source_sequence": 8})
         self.assertTrue(solved.accepted)
         self.assertEqual(len(solved.joints), 14)
+        self.assertEqual(solved.diagnostics["seed_q"], self.seed)
+        self.assertLess(solved.diagnostics["max_seed_delta_rad"], 1e-6)
 
     def test_timeout_kills_even_sigterm_ignoring_child(self):
         worker = self.worker("hang")

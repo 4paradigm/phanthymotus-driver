@@ -155,6 +155,9 @@ class KinematicsTests(unittest.TestCase):
         self.assertFalse(result.accepted)
         self.assertEqual(result.reason, "solution_branch_change")
         self.assertIsNone(result.joints)
+        self.assertGreater(result.diagnostics["max_seed_delta_rad"], 1e-8)
+        self.assertIn(result.diagnostics["max_seed_delta_joint"], JOINT_NAMES)
+        self.assertEqual(len(result.diagnostics["candidate_q"]), 14)
 
     def test_missing_waist_and_bad_values_rejected(self):
         for waist in ({}, {"waist_yaw_joint": 0.}, dict.fromkeys(WAIST_NAMES, float("nan"))):
