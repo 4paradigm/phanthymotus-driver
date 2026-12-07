@@ -230,6 +230,54 @@ class VisionCaptureAsyncTests(unittest.IsolatedAsyncioTestCase):
         raw = base64.b64decode(res['_mcp_images'][0]['data'])
         self.assertEqual(raw, self.jpegs['top'][1])
 
+    async def test_stopping_active_stream_mid_capture_fails_without_opening_new_get(self):
+        # Start head camera stream and hold further frames so capture_fresh waits on the active relay.
+        hold_gate = asyncio.Event()
+        orig_handle = self._handle_stream
+
+        async def _gated_handle(request):
+            src = request.query.get('source', 'top')
+            if src != 'top':
+                return await orig_handle(request)
+            self.stream_hits['top'] += 1
+            response = web.StreamResponse(headers={
+                'Content-Type': 'multipart/x-mixed-replace; boundary=frame',
+            })
+            await response.prepare(request)
+            try:
+                # Send initial frame so start() succeeds, then pause until closed.
+                await response.write(_part(self.jpegs['top'][0]))
+                await hold_gate.wait()
+            except (ConnectionError, RuntimeError):
+                pass
+            return response
+
+        self._handle_stream = _gated_handle
+        # Recreate server route pointing at gated handler
+        app = web.Application()
+        app.router.add_get('/stream', _gated_handle)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, '127.0.0.1', 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        self.adapter.cameras['camera'].url = f'http://127.0.0.1:{port}/stream?source=top'
+        try:
+            await self.adapter.execute_tool('camera', {'action': 'start'})
+            self.assertEqual(self.stream_hits['top'], 1)
+            cap_task = asyncio.create_task(
+                self.adapter.cameras['camera'].capture_fresh(timeout=2.0)
+            )
+            await asyncio.sleep(0.05)
+            await self.adapter.cameras['camera'].close()
+            with self.assertRaises(ValueError):
+                await cap_task
+            # Must NOT fall through and open an on-demand GET after being stopped.
+            self.assertEqual(self.stream_hits['top'], 1)
+        finally:
+            hold_gate.set()
+            await runner.cleanup()
+
     async def test_single_camera_bbox_crop_via_mcp(self):
         app = web.Application()
         app.router.add_post('/mcp', self.adapter.rpc)

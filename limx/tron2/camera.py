@@ -189,6 +189,7 @@ class CameraStream:
                         await asyncio.wait_for(waiter.wait(), remaining)
                     except asyncio.TimeoutError as exc:
                         raise ValueError('Timed out waiting for a fresh camera frame') from exc
+                raise ValueError('Camera stream was stopped during capture')
             finally:
                 try:
                     self._frame_waiters.remove(waiter)
