@@ -188,6 +188,7 @@ import yaml  # noqa: E402
 
 import device  # noqa: E402
 import main  # noqa: E402
+from skill_state import protobuf_payload  # noqa: E402
 from common.vendor_runtime import DriverBundle  # noqa: E402
 
 
@@ -3852,6 +3853,20 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(result["state"], "rejected")
         self.assertEqual(result["auto_charging"], "unavailable")
         self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
+        self._charging_status("Idle")
+        self.nodes._skill_status_received_at -= 6
+        self.assertEqual(charging.dispatch("charge_start", {})["auto_charging"], "unavailable")
+        self.assertEqual(self.transport.calls_to("SkillPilotService", "AutoCharging"), [])
+
+    def test_auto_charging_aimrt_mqtt_packet_unwraps_status(self):
+        metadata = b"\x0c\x00aimrt-pub_ts\x03\x00123"
+        payload = b"\x08\x02\x30\x01"
+        frame = b"\x02pb\x01" + metadata + payload
+        self.assertEqual(protobuf_payload(frame), payload)
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            protobuf_payload(frame[:7])
+        with self.assertRaisesRegex(ValueError, "payload"):
+            protobuf_payload(frame[:-len(payload)])
 
     def test_auto_charging_timeout_stops_before_reporting_error(self):
         charging = find_plugin(self.plugins, "auto_charging")

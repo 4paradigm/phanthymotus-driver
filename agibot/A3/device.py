@@ -48,8 +48,10 @@ from uuid import uuid4
 from common.vendor_runtime import action_schema, jsonable, tool
 try:
     from .domain_bridge import BridgePublisher, CoreBridge
+    from .skill_state import TOPIC as SKILL_STATE_TOPIC, SkillStateSubscriber
 except ImportError:  # main.py loads this module as a top-level file in the image
     from domain_bridge import BridgePublisher, CoreBridge
+    from skill_state import TOPIC as SKILL_STATE_TOPIC, SkillStateSubscriber
 
 
 def _core_topic(namespace: str, suffix: str) -> str:
@@ -682,6 +684,7 @@ class A3Nodes:
         self.lock = threading.RLock()
         self.values = {}
         self._skill_status_received_at = 0.0
+        self._skill_state_subscriber = None
         self._json_stream_pubs = {}
 
         self._String = String
@@ -862,8 +865,6 @@ class A3Nodes:
                     pub.publish(output)
                     with self.lock:
                         self.values[key] = value
-                        if key == "skill_status":
-                            self._skill_status_received_at = time.monotonic()
                 else:
                     pub.publish(msg)
 
@@ -981,12 +982,14 @@ class A3Nodes:
                    json_filter=self._decode_bms)
             mirror("estop", wrapper_type, estop_topic, "data/json",
                    json_filter=self._decode_emergency)
-            mirror("skill_status", wrapper_type, "/skill/pilot/skill_status/pb_3Aaimdk_2Eprotocol_2ESkillPilotState",
-                   "data/json", json_filter=self._decode_skill_status)
             print(f"[state] subscribed battery={bms_topic} estop={estop_topic}", flush=True)
         else:
             missing = "a3_aimdk protobuf" if self._pb is None else "ros2_plugin_proto RosMsgWrapper"
             print(f"[state] battery/estop subscriptions unavailable: missing {missing}", flush=True)
+
+        plugins_cfg = config.get("plugins", {})
+        if any(plugins_cfg.get(name, {}).get("enabled") for name in ("auto_charging", "skill_play")):
+            self._start_skill_state(namespace)
 
         # BMS and emergency channels are event/state reports, not high-rate
         # sensors.  Republish the latest decoded value once per second so the
@@ -1597,19 +1600,43 @@ class A3Nodes:
             "data_size": len(cls._wrapper_bytes(msg)),
         }
 
-    def _decode_skill_status(self, msg):
-        if self._pb is None:
-            return self._wrapper_json(msg)
-        status_type = self._pb.get("skill")
+    def _start_skill_state(self, namespace):
+        status_type = (self._pb or {}).get("skill")
         if status_type is None:
-            return self._wrapper_json(msg)
-        status = status_type()
+            print("[skill_state] unavailable: missing AimDK SkillPilotState", flush=True)
+            return
+        from google.protobuf.message import DecodeError
+
+        core_topic = _core_topic(namespace, "skill_status")
+        pub = self.core.create_publisher(self._String, core_topic, 5)
+
+        def store(payload):
+            try:
+                status = status_type.FromString(payload)
+            except DecodeError as exc:
+                raise ValueError("could not decode SkillPilotState") from exc
+            value = self._protobuf_json(status)
+            with self.lock:
+                self.values["skill_status"] = value
+                self._skill_status_received_at = time.monotonic()
+            output = self._String()
+            output.data = json.dumps(value, ensure_ascii=False)
+            pub.publish(output)
+
         try:
-            status.ParseFromString(self._wrapper_bytes(msg))
-        except Exception:
-            self._log_pb_decode_failure("skill_status", msg)
-            return self._wrapper_json(msg)
-        return self._protobuf_json(status)
+            subscription = SkillStateSubscriber(self.rpc.mdu_port, store, self._clear_skill_state)
+        except ImportError:
+            print("[skill_state] unavailable: missing paho-mqtt", flush=True)
+            return
+        self._skill_state_subscriber = subscription
+        self.streams["skill_status"] = {"robot_topic": SKILL_STATE_TOPIC, "topic": core_topic, "format": "data/json"}
+        subscription.start()
+        atexit.register(subscription.close)
+
+    def _clear_skill_state(self):
+        with self.lock:
+            self.values.pop("skill_status", None)
+            self._skill_status_received_at = 0.0
 
     # -- generic mirror callback ------------------------------------------------
 
@@ -1619,6 +1646,9 @@ class A3Nodes:
 
     def auto_charging_sample(self):
         with self.lock:
+            # SkillPilot normally publishes every second. An old Idle cannot arm START.
+            if time.monotonic() - self._skill_status_received_at > 5.0:
+                return self._skill_status_received_at, None
             value = self.values.get("skill_status", {}).get("auto_charging")
             return self._skill_status_received_at, value
 
@@ -1845,6 +1875,9 @@ class A3Nodes:
         return ET.tostring(root, encoding="unicode")
 
     def close(self):
+        if self._skill_state_subscriber is not None:
+            atexit.unregister(self._skill_state_subscriber.close)
+            self._skill_state_subscriber.close()
         self.robot.destroy_node()
         self.core.destroy_node()
         if self.core_bridge is not None:
@@ -4561,7 +4594,7 @@ class SkillPlayPlugin:
         skill 资源目录（list → skill）；Start 返回 session_id，Pause/Stop
         需回传。舞蹈播放需要约 2 米安全净空（开发文档要求）。
       - list / list_offring_work：GetResourceList skill / offring_work 类。
-      - state：查询 /skill/pilot/skill_status 技能状态流最新快照
+      - state：查询 /skill/pilot/state 技能状态流最新快照
         （核数/电池/自主充电状态；流需要 a3_aimdk protobuf wheel + skillpilot
         开启 ros2 后端，wheel 缺失时返回 unknown）。
     """
@@ -4579,8 +4612,7 @@ class SkillPlayPlugin:
     PLAY_TIMEOUT_S = 600
     _POLL_INTERVAL_S = 1.0
 
-    # /skill/pilot/skill_status 流快照里可视为“技能已结束”的字段（防御式：流是
-    # SkillPilotStatus protobuf，在线文档无法核对字段名，命中任一即终态）。
+    # /skill/pilot/state 流快照里可视为“技能已结束”的字段。
     _TERMINAL_STATES = {"idle", "finished", "complete", "completed", "stop",
                         "stopped", "stop_play", "error", "failed", "failure"}
 
@@ -4646,9 +4678,7 @@ class SkillPlayPlugin:
     def _snapshot_terminal(self):
         """Probe the skill_status stream snapshot for a terminal state, defensively.
 
-        The SkillPilotStatus protobuf's field names could not be verified against
-        the online dev guide, so this accepts several shapes: a top-level or
-        nested `state`/`status`/`skill_state`/`session_state` string whose value
+        Accept a top-level or nested `state`/`status`/`skill_state`/`session_state` string whose value
         (name or enum-ish int ≥ 3) marks the skill no longer playing. Anything
         unrecognized counts as still-playing — the timeout is the backstop.
         """

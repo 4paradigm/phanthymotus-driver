@@ -143,7 +143,10 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 |---|---|---|
 | `/aima/bms/data/pb_3Aaimdk_2Eprotocol_2EBmsStateChannel` | BmsStateChannel | `battery` |
 | `/hal_state/emergency/pb_3Aaimdk_2Eprotocol_2EEmergencyStateChannel` | EmergencyStateChannel | `estop` |
-| `/skill/pilot/skill_status/pb_3Aaimdk_2Eprotocol_2ESkillPilotState` | RosMsgWrapper (pb `SkillPilotState`) | `skill_play`, `auto_charging` | The MDU must publish this channel via ROS 2. `Charging` completes docking. `Idle` or `Finished` confirms stopping. |
+
+### MQTT skill state
+
+The MDU publishes `SkillPilotState` on AimRT channel `/skill/pilot/state` through its broker on port `1883`. The driver subscribes to `/channel/%2Fskill%2Fpilot%2Fstate/pb%3Aaimdk.protocol.SkillPilotState`. `skill_play.state` reads the decoded snapshot. For `auto_charging`, a fresh `Charging` sample completes docking, and a fresh `Idle` or `Finished` sample confirms stopping.
 
 ## Documented but not wired
 
