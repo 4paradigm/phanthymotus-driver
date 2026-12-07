@@ -23,6 +23,8 @@ TOPIC = 'base/deadreckon_with_gyro_yaw'
 CLOCK_ID = 'host_realtime'
 UNCERTAINTY_NS = 50_000_000
 MAX_AGE_NS = 250_000_000
+MAX_CLOCK_PROBE_RTT_NS = 20_000_000
+CLOCK_OBSERVATION_TTL_NS = 5_000_000_000
 
 
 class ClockObservationRejected(ValueError):
@@ -56,7 +58,7 @@ class ClockMapping:
         wall_minus_mono = before_ns - monotonic_ns
         shift = 0 if self._wall_minus_mono is None else wall_minus_mono - self._wall_minus_mono
         changed = abs(shift) > 2_000_000
-        if after_ns - before_ns > 8_000_000:
+        if after_ns - before_ns > MAX_CLOCK_PROBE_RTT_NS:
             raise ClockObservationRejected('clock observation has excessive round trip')
         # The server clock is sampled during the request; allow 1 ms quantization.
         low = before_ns - device_ms * 1_000_000 - 1_000_000
@@ -80,7 +82,7 @@ class ClockMapping:
             anchor = max(source_ns, self._last_source_ns)
             current, start = self._offset_at(source_ns), self._offset_at(anchor)
             if changed:
-                if not 0 <= monotonic_ns - self._observed <= 2_000_000_000:
+                if not 0 <= monotonic_ns - self._observed <= CLOCK_OBSERVATION_TTL_NS:
                     raise ValueError('clock observation expired')
                 # The device-to-monotonic relation must survive the wall-clock step.
                 current += shift
@@ -114,7 +116,7 @@ class ClockMapping:
     def map(self, source_ms, now_ns, monotonic_ns):
         if self.offset is None or self._observed is None:
             raise ValueError('clock is not synchronized')
-        if monotonic_ns - self._observed > 2_000_000_000 or monotonic_ns < self._observed:
+        if monotonic_ns - self._observed > CLOCK_OBSERVATION_TTL_NS or monotonic_ns < self._observed:
             raise ValueError('clock observation expired')
         if abs(now_ns - monotonic_ns - self._wall_minus_mono) > 2_000_000:
             raise HostClockChanged('host clock discontinuity')

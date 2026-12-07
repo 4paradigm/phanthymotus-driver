@@ -80,7 +80,7 @@ def test_clock_rejects_untrustworthy_time(change):
         elif change == 'device_reset':
             clock.observe(10, EPOCH+1_100_000_000, EPOCH+1_102_000_000, 1_100_000_000)
         elif change == 'expired':
-            clock.map(4000, EPOCH+4_010_000_000, 4_010_000_000)
+            clock.map(7000, EPOCH+7_010_000_000, 7_010_000_000)
         elif change == 'future':
             clock.map(1200, EPOCH+1_060_000_000, 1_060_000_000)
         else:
@@ -252,10 +252,10 @@ def test_wide_round_trip_can_be_discarded_without_refreshing_mapping():
     m = module(); clock = ready_clock(m)
     assert hasattr(m, 'ClockObservationRejected')
     with pytest.raises(m.ClockObservationRejected):
-        clock.observe(1100, EPOCH+1_100_000_000, EPOCH+1_120_000_000, 1_100_000_000)
-    assert clock.map(1100, EPOCH+1_120_000_000, 1_120_000_000)[1]['offset_ns'] == EPOCH+1_000_000
+        clock.observe(1100, EPOCH+1_100_000_000, EPOCH+1_125_000_000, 1_100_000_000)
+    assert clock.map(1100, EPOCH+1_125_000_000, 1_125_000_000)[1]['offset_ns'] == EPOCH+1_000_000
     with pytest.raises(ValueError, match='expired'):
-        clock.map(3100, EPOCH+3_110_000_000, 3_110_000_000)
+        clock.map(6100, EPOCH+6_110_000_000, 6_110_000_000)
 
 
 def test_rejected_observation_does_not_count_toward_calibration():
@@ -273,6 +273,7 @@ def test_rejected_observation_does_not_count_toward_calibration():
 def test_persistently_rejected_clock_probes_eventually_publish_loss(monkeypatch):
     import time
     m = module(); published = []; observations = [0]
+    monkeypatch.setattr(m, 'CLOCK_OBSERVATION_TTL_NS', 1_500_000_000)
     class Client:
         def __init__(self, url): pass
         def __enter__(self): return self
@@ -282,7 +283,7 @@ def test_persistently_rejected_clock_probes_eventually_publish_loss(monkeypatch)
             observations[0] += 1
             a=time.time_ns(); mono=time.monotonic_ns()
             clock.observe((a-EPOCH)//1_000_000, a,
-                          a+(1_000_000 if observations[0]<=5 else 20_000_000), mono)
+                          a+(1_000_000 if observations[0]<=5 else 25_000_000), mono)
         def read(self): return [delta((time.time_ns()-EPOCH)//1_000_000)]
     monkeypatch.setattr(m, 'DiagnosticClient', Client)
     source=m.OdometrySource('http://robot:1448',20,published.append)
@@ -365,7 +366,7 @@ def test_rejected_clock_probe_retries_on_next_drain_without_extending_expiry(mon
         def observe(self,clock):
             observed.append(now[0]);ns=int(now[0]*1e9)
             clock.observe(ns//1_000_000,EPOCH+ns,
-                          EPOCH+ns+(20_000_000 if len(observed)==6 else 1_000_000),ns)
+                          EPOCH+ns+(25_000_000 if len(observed)==6 else 1_000_000),ns)
         def read(self): return [delta(int(now[0]*1000))]
     monkeypatch.setattr(m,'DiagnosticClient',Client)
     source=m.OdometrySource('http://robot:1448',20,published.append);source._stop=Stop()
@@ -500,7 +501,7 @@ def test_fast_loss_notification_preserves_preceding_blocked_tracking_publish(mon
     assert source.info()['last_loss']['timing']['publish_ms'] == 2500
 
 
-def test_http_clock_observation_expires_after_two_seconds(monkeypatch):
+def test_http_clock_observation_expires_after_ttl(monkeypatch):
     import types
     m = module(); clock = ready_clock(m)
     now = [1_100_000_000]
@@ -515,8 +516,19 @@ def test_http_clock_observation_expires_after_two_seconds(monkeypatch):
     client._http = types.SimpleNamespace(request=lambda *a: None, getresponse=lambda: Response())
     client.observe(clock)
     assert clock._observed == 1_100_000_000
+    # Still valid at 4s (within 5s TTL), expired past 5s.
+    clock.map(5100, EPOCH + 5_100_000_000, 5_100_000_000)
     with pytest.raises(ValueError, match='expired'):
-        clock.map(3200, EPOCH + 3_200_000_000, 3_200_000_000)
+        clock.map(6200, EPOCH + 6_200_000_000, 6_200_000_000)
+
+
+def test_clock_accepts_moderate_rtt_within_segment_budget():
+    m = module(); clock = ready_clock(m)
+    # 15 ms RTT is accepted under onboard GIL contention while staying inside the 50 ms budget.
+    clock.observe(1100, EPOCH + 1_093_000_000, EPOCH + 1_108_000_000, 1_093_000_000)
+    assert clock._observed == 1_093_000_000
+    with pytest.raises(m.ClockObservationRejected, match='round trip'):
+        clock.observe(1150, EPOCH + 1_140_000_000, EPOCH + 1_161_000_000, 1_140_000_000)
 
 
 def test_failed_http_probe_does_not_reuse_previous_http_timing():
@@ -594,14 +606,14 @@ def test_unfinished_slew_can_reverse_without_rewriting_or_extending_expiry():
     assert clock.map(1500,EPOCH+1_660_000_000,1_660_000_000)==old
     curves, observed=list(clock._curves),clock._observed
     with pytest.raises(m.ClockObservationRejected):
-        clock.observe(1700,EPOCH+1_715_000_000,EPOCH+1_724_000_000,1_715_000_000)
+        clock.observe(1700,EPOCH+1_715_000_000,EPOCH+1_740_000_000,1_715_000_000)
     assert list(clock._curves)==curves and clock._observed==observed
     stamps=[clock.map(s,EPOCH+(s+15)*1_000_000,(s+15)*1_000_000)[0]
             for s in range(1640,1801)]
     assert all(b>a for a,b in zip(stamps,stamps[1:]))
     assert stamps[-1]-1800_000_000>pivot[1]['offset_ns']
     with pytest.raises(ValueError,match='expired'):
-        clock.map(4000,EPOCH+4_015_000_000,4_015_000_000)
+        clock.map(7000,EPOCH+7_015_000_000,7_015_000_000)
 
 
 @pytest.mark.parametrize('wall_step_ns', [0, 3_000_000])
