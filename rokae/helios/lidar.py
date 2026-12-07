@@ -38,6 +38,7 @@ def preview_frames(clouds):
 
 
 def pack_preview(clouds):
+    """Pack chassis web (x, y, z) as (-x, -y, z) for the default Core viewer."""
     budget = PREVIEW_POINTS // len(clouds)
     counts = [min(cloud.count, budget) for cloud in clouds]
     point_count = sum(counts)
@@ -48,7 +49,6 @@ def pack_preview(clouds):
         for index in range(count):
             point = index * cloud.count // count
             x, y, z = XYZ.unpack_from(cloud.xyz, point * XYZ.size)
-            # Core's default scene axes (Y, -Z, -X) should display web points as (-y, -z, x).
             XYZ.pack_into(data, offset, -x, -y, z)
             offset += XYZ.size
     return data

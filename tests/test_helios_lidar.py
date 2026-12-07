@@ -261,8 +261,15 @@ def test_preview_sampling_and_timestamp_alignment():
     assert tuple(pair) == (-4, -8)
     assert struct.unpack_from("<II", preview) == (12, 6_000)
     assert len(preview) == 8 + 6_000 * 12
-    assert XYZ.unpack_from(preview, 8) == (-1.0, -2.0, -3.0)
-    assert XYZ.unpack_from(preview, 8 + 3_000 * 12) == (-4.0, -5.0, 6.0)
+    # Apply the Core viewer's default axes to the first published point from each lidar.
+    # The two web points must appear on opposite sides of the scene's height origin.
+    expected_points = (
+        (8, (-2.0, 3.0, 1.0)),
+        (8 + 3_000 * XYZ.size, (-5.0, -6.0, 4.0)),
+    )
+    for offset, expected_scene in expected_points:
+        data_x, data_y, data_z = XYZ.unpack_from(preview, offset)
+        assert (data_y, -data_z, -data_x) == expected_scene
     outside_window = lidar.Cloud(1_900_000_000, left.count, left.xyz, 0)
     assert lidar.preview_frames({-4: outside_window, -8: right}) == {-8: right}
 
