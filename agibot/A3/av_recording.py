@@ -34,6 +34,25 @@ MAX_QUEUE_BYTES = 16 * 1024 * 1024
 RECORD_START_DELAY_S = 1.2
 
 
+def ffmpeg_executable():
+    """The ffmpeg binary to run: the pinned imageio-ffmpeg build, else PATH.
+
+    The image installs ffmpeg from a sha256-pinned imageio-ffmpeg wheel instead
+    of from the base image's unsigned apt sources.  Development machines and the
+    offline tests may have neither the wheel nor a matching binary; they fall
+    back to whatever ``ffmpeg`` is on PATH.
+    """
+    try:
+        import imageio_ffmpeg
+    except ImportError:
+        return "ffmpeg"
+    try:
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except RuntimeError:
+        # The wheel is installed but carries no binary for this platform.
+        return "ffmpeg"
+
+
 class InputBuffer:
     """Keeps media in memory until we decide to keep it (ffmpeg spooling phase)."""
 
@@ -103,9 +122,9 @@ def prepare_frames(directory, frames, duration_s):
     return directory / "%06d.jpg"
 
 
-def encoder_command(images, audio, output, duration_s, crf=18):
+def encoder_command(images, audio, output, duration_s, crf=18, executable="ffmpeg"):
     """Build the ffmpeg mux command; *audio* is None for a video-only take."""
-    command = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+    command = [executable, "-nostdin", "-y", "-loglevel", "error",
                "-f", "image2", "-ts_from_file", "2", "-start_number", "0", "-i", str(images)]
     if audio is not None:
         command += ["-i", str(audio), "-map", "0:v:0", "-map", "1:a:0"]
@@ -246,7 +265,8 @@ def _encode(session, spool_dir, frames, output_dir, audio_path=None):
         if session.cancelled:
             raise RecordingError("RECORD_CANCELLED", "Video recording was cancelled")
         process = subprocess.Popen(
-            encoder_command(images, audio_path, temp, session.duration_s),
+            encoder_command(images, audio_path, temp, session.duration_s,
+                            executable=ffmpeg_executable()),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
         session.set_process(process)
         encode_deadline = time.monotonic() + ENCODE_TIMEOUT_S
