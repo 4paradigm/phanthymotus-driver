@@ -74,6 +74,14 @@ def end_pose(driver):
     return EndPose(tuple(v / 1000 for v in raw[:3]), tuple(v / 1000 for v in raw[3:]), stamp)
 
 
+def joint_limit_violations(angles, bounds):
+    if len(bounds) != 6:
+        raise RuntimeError('All six effective joint limits are required.')
+    return [dict(joint=i, actual_deg=q, limits_deg=list(limit))
+            for i, (q, limit) in enumerate(zip(angles, bounds), 1)
+            if not limit[0] <= q <= limit[1]]
+
+
 def checked_state(driver, *, ready=False, allow_teaching=False):
     state = driver.get_state()
     if not fresh(state.feedback_time):
@@ -98,11 +106,7 @@ def checked_state(driver, *, ready=False, allow_teaching=False):
     if ready and (not state.control_mode.startswith('CAN_CTRL') or not all(state.enabled)):
         raise RuntimeError('The arm lost its ready state; the action was cancelled.')
     bounds = driver.joint_bounds_deg()
-    if len(bounds) != 6:
-        raise RuntimeError('All six effective joint limits are required.')
-    violations = [dict(joint=i, actual_deg=q, limits_deg=list(limit))
-                  for i, (q, limit) in enumerate(zip(state.joints_deg, bounds), 1)
-                  if not limit[0] <= q <= limit[1]]
+    violations = joint_limit_violations(state.joints_deg, bounds)
     if violations:
         first = violations[0]
         raise JointLimitViolation(

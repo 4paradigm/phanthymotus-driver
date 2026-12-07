@@ -14,13 +14,12 @@ from agilex.piper.intent_motion import (DirectionUnavailable, checked_state, car
 from agilex.piper.intent_teaching import exit_teaching_and_hold
 from agilex.piper.path_capability import path_capability, adapter_serial
 from agilex.piper.completion import ActionCompletions, run_async
-from agilex.piper.teach import TEACH, TeachCard
-from agilex.piper.user_motion import (vector, target_pose, joint_target, execute_target,
+from agilex.piper.teach import TEACH, TEACH_MOTION_ACTIONS, TeachCard
+from agilex.piper.user_motion import (OFFICIAL_ZERO_JOINTS, vector, target_pose, joint_target, execute_target,
                                      tcp_transform, Transform, failure_feedback, require_controller_idle)
 
 
 USER_TASKS = {'move', 'pose', 'set_joints', 'reset', 'set_gripper_opening'}
-OFFICIAL_ZERO_JOINTS = (0., 0., 0., 0., 0., 0.)
 
 
 def array_property(title, description, size, default=None, *, allow_null=False):
@@ -237,8 +236,8 @@ class UnifiedControlPlugin(IntentControlPlugin):
         return super().dispatch(action, args)
 
     def dispatch_sync(self, action, args):
-        if args.get('_tool_name') == TEACH and action == 'play':
-            return self.teach.play(args['trajectory'], workspace_clear=args.get('workspace_clear'))
+        if args.get('_tool_name') == TEACH and action in TEACH_MOTION_ACTIONS:
+            return self.teach.dispatch_motion(action, args)
         if args.get('_tool_name', CONTROL) == CONTROL and action == 'get_status':
             return super().dispatch_sync('info', args)
         return super().dispatch_sync(action, args)

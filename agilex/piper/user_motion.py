@@ -12,6 +12,7 @@ from agilex.piper.intent_motion import (EndPose, DirectionUnavailable, JointLimi
                                        checked_state, cartesian_start_check, end_pose, fresh)
 
 
+OFFICIAL_ZERO_JOINTS = (0.,) * 6
 MOVEMENT_TIMEOUT_SECONDS = 60
 JOINT_ARRIVAL_TOLERANCE_DEG = .5
 BOUNDARY_SETTLE_SECONDS = .5

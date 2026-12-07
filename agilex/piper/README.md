@@ -89,6 +89,16 @@ ACP reports one terminal playback outcome after a fresh position and controller
 idle check on every selected arm. Physical clearance, coordinated playback and
 stop latency require separate supervised acceptance.
 
+**Check zero** reads each configured arm's six joint angles, deviation from
+factory zero, and effective-limit violations, including during hand-guided
+teaching. **Return to zero** moves one selected arm to the SDK's six joint
+zeros at 1% speed. Use it after exiting teaching, with the arm already ready in
+CAN control, in range and idle, motion permission enabled, and the path clear.
+Move an out-of-range joint back inside its effective limit under on-site
+hand-guided supervision before commanding a return. This is a joint movement
+with existing arrival and Stop handling. It leaves encoder calibration and the
+gripper unchanged.
+
 ## Three-view live video on ALOHA
 
 Set `enabled` to `true` under `three_view` in the PiPER driver configuration

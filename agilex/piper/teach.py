@@ -1,7 +1,7 @@
 """Teaching recordings and guarded waypoint playback for one PiPER or a pair."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -15,12 +15,13 @@ import time
 
 from common.vendor_runtime import action_schema, tool
 from agilex.piper.control import healthy, mode_name
-from agilex.piper.intent_motion import checked_state, fresh
+from agilex.piper.intent_motion import checked_state, fresh, joint_limit_violations
 from agilex.piper.path_capability import adapter_serial
 from agilex.piper.runtime import PiperRuntime
 from agilex.piper.user_motion import (
     JOINT_ARRIVAL_TOLERANCE_DEG,
     MOVEMENT_TIMEOUT_SECONDS,
+    OFFICIAL_ZERO_JOINTS,
     execute_target,
     require_controller_idle,
     vector,
@@ -28,6 +29,7 @@ from agilex.piper.user_motion import (
 
 
 TEACH = 'piper_teach'
+TEACH_MOTION_ACTIONS = ('play', 'return_zero')
 SIDES = ('left', 'right')
 SAMPLE_SECONDS = .2
 MAX_SAMPLE_GAP_SECONDS = .5
@@ -43,6 +45,8 @@ ACTIONS = {
     'delete_trajectory': ('Delete trajectory', ['trajectory'], 'Delete a saved trajectory.'),
     'preview_playback': ('Check playback start', ['trajectory'], 'Compare each recorded arm with its saved start pose.'),
     'play': ('Play', ['trajectory', 'workspace_clear'], 'Replay at low speed. Use Check playback start first.'),
+    'check_zero': ('Check zero', [], 'Read joint angles, zero deviation and limit violations.'),
+    'return_zero': ('Return to zero', ['workspace_clear'], 'Move one arm to its six joint zero angles at low speed.'),
     'pause': ('Pause', [], 'Pause at the next confirmed waypoint. Use Stop to interrupt a move.'),
     'resume': ('Resume', [], 'Continue from a confirmed pause.'),
     'stop_motion': ('Stop', [], 'Cancel playback or discard the unfinished recording.'),
@@ -64,10 +68,14 @@ class Recording:
     result: dict = field(default_factory=dict)
 
 
-def _joint_point(angles, bounds):
+def _joint_point(angles, bounds, side):
     point = vector(angles, 6, 'Joint angles')
-    if len(bounds) != len(point) or any(not low <= q <= high for q, (low, high) in zip(point, bounds)):
-        raise ValueError('A waypoint exceeds the effective joint limits.')
+    violations = joint_limit_violations(point, bounds)
+    if violations:
+        first = violations[0]
+        low, high = first['limits_deg']
+        raise ValueError(f'The {side} arm J{first["joint"]} exceeds the effective joint limits. '
+                         f'Angle {first["actual_deg"]:g}°, allowed [{low:g}, {high:g}]°.')
     return point
 
 
@@ -81,7 +89,7 @@ def _near(angles, target):
 
 def confirm_workspace(value):
     if value is not True:
-        raise ValueError('Confirm that the playback workspace is clear.')
+        raise ValueError('Confirm that the workspace is clear.')
 
 
 class TeachCard:
@@ -150,20 +158,23 @@ class TeachCard:
                                            'oneOf': [{'const': name, 'title': name.capitalize()}
                                                      for name in ('both', *SIDES)]}
             schema['x-action-params']['start_trajectory']['params'] = ['trajectory', 'arm']
+            schema['properties']['zero_arm'] = {'type': 'string', 'title': 'Arm to return', 'enum': list(SIDES),
+                                               'oneOf': [{'const': side, 'title': side.capitalize()} for side in SIDES]}
+            schema['x-action-params']['return_zero']['params'] = ['zero_arm', 'workspace_clear']
         labels = [{'const': name, 'title': title} for name, (title, _, _) in ACTIONS.items()]
         schema['properties']['action'].update(default='status', oneOf=labels)
         schema.update({
             'additionalProperties': False, 'x-manual-execution': True, 'x-resource': 'arm',
             'x-is-dangerous': True,
             'x-hooks': {hook: {'action': 'stop_motion'} for hook in ('on_interrupt_motion', 'on_interrupt_all')},
-            'x-completion': {'actions': ['play'], 'timeout': PLAY_SECONDS + MOVEMENT_TIMEOUT_SECONDS + 30},
+            'x-completion': {'actions': list(TEACH_MOTION_ACTIONS), 'timeout': PLAY_SECONDS + MOVEMENT_TIMEOUT_SECONDS + 30},
         })
         return {**tool(TEACH, 'actuator', 'Record and replay measured PiPER joint waypoints.', schema), 'title': 'Teach'}
 
     def dispatch(self, action, args):
         if action not in ACTIONS:
             raise ValueError('Unknown Teach action.')
-        unknown = set(args) - {'action', '_tool_name', 'instance_id', 'trajectory', 'workspace_clear', 'arm'}
+        unknown = set(args) - {'action', '_tool_name', 'instance_id', 'trajectory', 'workspace_clear', 'arm', 'zero_arm'}
         if action == 'info' and args.get('input_topic') == '':
             unknown.discard('input_topic')
         if unknown:
@@ -173,13 +184,15 @@ class TeachCard:
             self._path(name)
         if action == 'preview_playback':
             return self._preview_playback(name)
-        if action == 'play':
+        if action == 'check_zero':
+            return self.check_zero()
+        if action in TEACH_MOTION_ACTIONS:
             confirm_workspace(args.get('workspace_clear'))
+            if action == 'return_zero':
+                self._zero_side(args.get('zero_arm'))
             if self.runtime.config.get('async_actions', True):
-                return self.runtime.run_async(TEACH, 'play', {
-                    '_tool_name': TEACH, 'trajectory': name, 'workspace_clear': True,
-                })
-            return self.play(name, workspace_clear=True)
+                return self.runtime.run_async(TEACH, action, {**args, '_tool_name': TEACH})
+            return self.dispatch_motion(action, args)
         if action == 'start':
             with self.runtime.lifecycle:
                 if self.runtime.active_card == TEACH:
@@ -209,6 +222,18 @@ class TeachCard:
                     'recording': self._recording_status(),
                     'playback': dict(self.playback),
                     'last_action': self.runtime.last_actions.get(TEACH)})
+
+    def dispatch_motion(self, action, args):
+        if action == 'return_zero':
+            return self.return_zero(args.get('zero_arm'), workspace_clear=args.get('workspace_clear'))
+        return self.play(args['trajectory'], workspace_clear=args.get('workspace_clear'))
+
+    def _zero_side(self, side):
+        if len(self.arms) == 1 and side in (None, ''):
+            return self.primary_side
+        if not isinstance(side, str) or side not in self.arms:
+            raise ValueError('Select one arm to return to zero.')
+        return side
 
     def _recording_status(self):
         job = self.recording
@@ -352,7 +377,8 @@ class TeachCard:
 
     @staticmethod
     def _sample(elapsed, states, bounds):
-        return [elapsed, *(q for side, state in states.items() for q in _joint_point(state.joints_deg, bounds[side]))]
+        return [elapsed, *(q for side, state in states.items()
+                           for q in _joint_point(state.joints_deg, bounds[side], side))]
 
     def _record(self, job, reservation, drivers, bounds, states, initial):
         result = {'state': 'failed', 'trajectory': job.name, 'reason': 'Recording did not finish.'}
@@ -425,19 +451,56 @@ class TeachCard:
     def _waypoints(driver, record, side):
         bounds = driver.joint_bounds_deg()
         start = 1 + 6 * list(record['sources']).index(side)
-        return [_joint_point(point[start:start + 6], bounds) for point in record['points']]
+        return [_joint_point(point[start:start + 6], bounds, side) for point in record['points']]
+
+    @contextmanager
+    def _read_arm(self, side):
+        arm = self.arms[side]
+        with arm.connection_lock:
+            driver = arm.driver
+            if driver is None and side != self.primary_side and not self.runtime.closed and not self.runtime.gate.locked():
+                driver = arm.connected()
+            if self.runtime.closed or driver is None:
+                raise RuntimeError('Waiting for live arm feedback.')
+            yield driver
+
+    def check_zero(self):
+        arms = {}
+        for side in self.arms:
+            try:
+                with self._read_arm(side) as driver:
+                    feedback = driver.factory_zero_status(JOINT_ARRIVAL_TOLERANCE_DEG)
+                    outside = joint_limit_violations(feedback['joints_deg'], driver.joint_bounds_deg())
+                arms[side] = {**feedback, 'outside_limits': outside,
+                              'at_zero': feedback['feedback_near_zero'] and not outside}
+            except (OSError, ValueError, RuntimeError) as exc:
+                arms[side] = {'state': 'unavailable', 'reason': str(exc)}
+        return {'arms': arms, 'target_deg': OFFICIAL_ZERO_JOINTS, 'motion_enabled': self.runtime.motion_enabled}
+
+    def return_zero(self, side, *, workspace_clear=False):
+        confirm_workspace(workspace_clear)
+        side = self._zero_side(side)
+        with self.runtime.operation(TEACH, 'return_zero'):
+            self.runtime.require_motion_permission()
+            driver = self._connect(side)
+            state = checked_state(driver, ready=True)
+            require_controller_idle(driver)
+            target = _joint_point(OFFICIAL_ZERO_JOINTS, driver.joint_bounds_deg(), side)
+            moved = state.joints_deg != target
+            if moved:
+                execute_target(driver, target, PLAY_SPEED_PERCENT, 'joints',
+                               require_permission=self.runtime.require_motion_permission,
+                               boundary_settling=True,
+                               check_cancelled=lambda: self._check_motion_cancelled(driver))
+            with self.runtime.lifecycle:
+                self._confirm_waypoint({side: driver}, {side: target})
+            return {'state': 'completed', 'arm': side, 'target_deg': target, 'executed': moved}
 
     def _preview_arm(self, record, side):
         result = {'motion_enabled': self.runtime.motion_enabled, 'tolerance_deg': JOINT_ARRIVAL_TOLERANCE_DEG}
         blockers = []
         try:
-            arm = self.arms[side]
-            with arm.connection_lock:
-                driver = arm.driver
-                if driver is None and side != self.primary_side and not self.runtime.closed and not self.runtime.gate.locked():
-                    driver = arm.connected()
-                if self.runtime.closed or driver is None:
-                    raise RuntimeError('Waiting for live arm feedback.')
+            with self._read_arm(side) as driver:
                 waypoints = self._waypoints(driver, record, side)
                 state = checked_state(driver, ready=True)
                 try:
@@ -472,6 +535,11 @@ class TeachCard:
         return {'trajectory': name, 'state': state, 'arms': arms,
                 'at_start': all(arm.get('at_start', False) for arm in arms.values())}
 
+    def _check_motion_cancelled(self, driver):
+        if self.runtime.cancel.is_set():
+            raise RuntimeError('Teach motion was cancelled.')
+        driver._check_cancelled()
+
     def _confirm_waypoint(self, drivers, targets):
         if self.runtime.cancel.is_set():
             raise RuntimeError('Playback cancelled.')
@@ -503,9 +571,9 @@ class TeachCard:
             driver = drivers[side]
 
             def check_cancelled():
-                if self.runtime.cancel.is_set() or failed.is_set():
+                self._check_motion_cancelled(driver)
+                if failed.is_set():
                     raise RuntimeError('Teach playback was stopped.')
-                driver._check_cancelled()
                 for peer, other in drivers.items():
                     if peer != side:
                         state = checked_state(other, ready=True)

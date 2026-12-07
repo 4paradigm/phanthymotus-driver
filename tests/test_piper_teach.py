@@ -552,3 +552,78 @@ class PiperTeachDualTests(unittest.TestCase):
         self.assertIsNone(other.driver)
         owned.disconnect()
         self.assertIsNotNone(other.connected())
+
+
+    def test_check_zero_shows_both_limit_violations_while_teaching(self):
+        self.runtime.motion_enabled = False
+        for sdk in self.sdk.values():
+            sdk.mode, sdk.teach = 'TEACHING_MODE(0x2)', 'START_RECORDING(0x1)'
+        self.sdk['left'].raw = (0, 460, 27, 0, 0, 0)
+        self.sdk['right'].raw = (0, -181, -729, 0, 0, 0)
+        report = self.call('check_zero')
+        self.assertFalse(report['motion_enabled'])
+        self.assertEqual(report['arms']['left']['outside_limits'],
+                         [{'joint': 3, 'actual_deg': .027, 'limits_deg': [-170., 0.]}])
+        self.assertEqual(report['arms']['right']['outside_limits'],
+                         [{'joint': 2, 'actual_deg': -.181, 'limits_deg': [0., 180.]}])
+        self.assertFalse(report['arms']['left']['at_zero'])
+        with self.assertRaisesRegex(ValueError, r'left arm J3.*0\.027'):
+            self.call('start_trajectory', trajectory='out-of-range')
+        self.assertFalse(any(sdk.calls for sdk in self.sdk.values()))
+
+    def test_return_zero_only_moves_selected_arm_to_factory_zeros(self):
+        self.runtime.config['intent_control'] = {'reset_joints_deg': (2, *HOME[1:])}
+        tool = next(tool for tool in self.bundle.get_all_tools() if tool['name'] == TEACH)
+        schema = tool['inputSchema']
+        self.assertEqual(schema['properties']['zero_arm']['enum'], ['left', 'right'])
+        self.assertIn('return_zero', schema['x-completion']['actions'])
+        with patch('agilex.piper.teach.execute_target', side_effect=fast_execute) as execute:
+            result = self.call('return_zero', zero_arm='right', workspace_clear=True)
+        self.assertEqual(result, {'state': 'completed', 'arm': 'right', 'target_deg': (0.,) * 6, 'executed': True})
+        self.assertEqual(self.sdk['right'].calls, [('mode', 1, 1, 1, 0), ('joints', (0,) * 6)])
+        self.assertEqual(self.sdk['left'].calls, [])
+        self.assertTrue(execute.call_args.kwargs['boundary_settling'])
+        self.assertTrue(self.call('check_zero')['arms']['right']['at_zero'])
+
+    def test_return_zero_rejects_unsafe_requests_before_sending_commands(self):
+        with self.assertRaisesRegex(ValueError, 'one arm'):
+            self.call('return_zero', zero_arm='both', workspace_clear=True)
+        with self.assertRaisesRegex(ValueError, 'Confirm'):
+            self.call('return_zero', zero_arm='right', workspace_clear='true')
+        self.runtime.motion_enabled = False
+        with self.assertRaisesRegex(RuntimeError, 'PIPER_MOTION_ENABLED=1'):
+            self.call('return_zero', zero_arm='right', workspace_clear=True)
+        self.runtime.motion_enabled = True
+        sdk = self.sdk['right']
+        sdk.mode, sdk.teach = 'TEACHING_MODE(0x2)', 'START_RECORDING(0x1)'
+        with self.assertRaisesRegex(RuntimeError, 'Teaching.*active'):
+            self.call('return_zero', zero_arm='right', workspace_clear=True)
+        sdk.mode, sdk.teach = 'CAN_CTRL(0x1)', 'DISABLED(0x0)'
+        sdk.raw = (0, -181, -729, 0, 0, 0)
+        with self.assertRaisesRegex(RuntimeError, 'Joint 2.*outside'):
+            self.call('return_zero', zero_arm='right', workspace_clear=True)
+        self.assertFalse(any(sdk.calls for sdk in self.sdk.values()))
+
+    def test_stop_can_cancel_right_arm_return_zero_before_submission(self):
+        self.runtime.config['async_actions'] = True
+        entered, release = threading.Event(), threading.Event()
+
+        def execute(*args, **kwargs):
+            entered.set()
+            if not release.wait(2):
+                raise RuntimeError('Test zero return was not released.')
+            kwargs['check_cancelled']()
+            self.fail('The stop request did not reach return-to-zero.')
+
+        with patch('agilex.piper.teach.execute_target', side_effect=execute), \
+                patch.object(self.runtime, 'acp_complete') as completion:
+            action = self.call('return_zero', zero_arm='right', workspace_clear=True)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(self.call('stop_motion')['operation_stopping'])
+            finally:
+                release.set()
+                self.runtime.completions.wait(3)
+            completion.assert_called_once()
+            self.assertEqual(completion.call_args.args[:2], (action['action_id'], 'cancelled'))
+        self.assertFalse(any(sdk.calls for sdk in self.sdk.values()))
