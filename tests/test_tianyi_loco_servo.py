@@ -2191,3 +2191,22 @@ def test_follow_shaping_config_applies_without_stopping(setup):
     assert "wz_limit" in schema["x-action-params"]["config"]["params"]
     assert "yaw_latency_gain" not in schema["properties"]
     assert "yaw_latency_gain" not in schema["x-action-params"]["config"]["params"]
+
+
+def test_min_wz_config_reconfigures_and_validates(setup):
+    plugin = start(setup)
+    tool = plugin.get_tool()
+    assert "min_wz" in tool["configSchema"]["properties"]
+    assert "min_wz" in tool["inputSchema"]["properties"]
+    assert "min_wz" in tool["inputSchema"]["x-action-params"]["config"]["params"]
+    assert "min_wz" in tool["inputSchema"]["x-action-params"]["start"]["params"]
+
+    for bad in (-0.1, 1.5, True):
+        assert plugin.dispatch("config", {"min_wz": bad})["state"] == "error"
+        assert plugin._min_wz == pytest.approx(0.15)
+
+    updated = plugin.dispatch("config", {"min_wz": 0.2})
+    assert updated["ok"] and updated["min_wz"] == pytest.approx(0.2)
+    assert updated["control_interface"]["limits"]["min_magnitude"][5] == pytest.approx(0.2)
+    assert updated["control_interface"]["limits"]["min_magnitude_moving"][5] == 0
+    assert plugin.dispatch("info", {})["min_wz"] == pytest.approx(0.2)

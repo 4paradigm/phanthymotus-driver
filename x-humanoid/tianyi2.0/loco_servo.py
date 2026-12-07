@@ -27,7 +27,7 @@ FOOTPRINT_HALF_WIDTH_M = 0.30  # Conservative envelope for the measured 0.55 m f
 # >= 0.15 rad/s turns reliably while min_magnitude_moving keeps walking yaw smooth.
 DEFAULT_MIN_WZ = 0.15
 TOGGLES = {"dry_run": True, "rotate_only": False, "require_standing": False}
-CONFIG_KEYS = (*TOGGLES, "speed_preset", "min_vx",
+CONFIG_KEYS = (*TOGGLES, "speed_preset", "min_vx", "min_wz",
                "linear_acceleration", "angular_acceleration", *FOLLOW_KEYS)
 
 
@@ -268,6 +268,7 @@ class LocoServoPlugin:
             *self._accel, response=config.get("response"),
             min_wz=config.get("min_wz", DEFAULT_MIN_WZ))
         self._min_vx = self._descriptor["limits"]["min_magnitude"][0]
+        self._min_wz = self._descriptor["limits"]["min_magnitude"][5]
         self._parsed_descriptor = parse_descriptor(self._descriptor)
         # Apply the configured yaw cap before the shared clamp; the descriptor
         # navi reads still declares the chassis's original operating limits.
@@ -368,6 +369,9 @@ class LocoServoPlugin:
                 "min_vx": {"type": "number", "default": self._min_vx, "minimum": 0.0,
                            "maximum": self._descriptor["limits"]["upper"][0],
                            "description": "实测最小稳定直行速度（m/s），仅向规划器声明，不在执行端强行抬高速度；0 不声明。修改后需重新启动 navi 读取。"},
+                "min_wz": {"type": "number", "default": self._min_wz, "minimum": 0.0,
+                           "maximum": self._max_wz,
+                           "description": "实测原地转向死区下限（rad/s），默认 0.15，仅向规划器声明（移动中转向死区保持 0）；0 不声明。修改后需重新启动 navi 读取。"},
                 "dry_run": {"type": "boolean", "default": self._settings["dry_run"],
                             "description": "空跑：照常接收、检查、计数，但不创建 SDK 运动动作。第一次上机先保持开启，检查它想发什么。"},
                 "rotate_only": {"type": "boolean", "default": self._settings["rotate_only"],
@@ -997,11 +1001,13 @@ class LocoServoPlugin:
                 args.get("speed_preset", self._speed_preset), self._max_vx)
             min_vx = _validated_min_vx(args.get("min_vx", self._min_vx),
                                        vx_limit)
+            min_wz = _validated_min_wz(args.get("min_wz", self._min_wz), self._max_wz)
             wz_limit = _validated_wz_limit(args.get("wz_limit", self._wz_limit), self._max_wz)
             descriptor = copy.deepcopy(self._descriptor)
             descriptor["limits"]["lower"][0] = -vx_limit
             descriptor["limits"]["upper"][0] = vx_limit
             descriptor["limits"]["min_magnitude"][0] = min_vx
+            descriptor["limits"]["min_magnitude"][5] = min_wz
             descriptor["limits"]["min_magnitude_moving"][0] = min_vx
             descriptor["limits"]["max_delta_per_step"] = _step_limits(self._hz, *acceleration)
             parsed_descriptor = parse_descriptor(descriptor)
@@ -1012,7 +1018,7 @@ class LocoServoPlugin:
         # constructor, start or config path can re-enable compensation.
         self._wz_limit = wz_limit
         if (speed_preset != self._speed_preset or min_vx != self._min_vx or
-                acceleration != self._accel or
+                min_wz != self._min_wz or acceleration != self._accel or
                 any(self._settings[key] != value for key, value in updates.items())):
             self._inbox.activate(self._generation, False)
             # Stop under the OLD mode, especially before enabling dry_run.
@@ -1036,6 +1042,7 @@ class LocoServoPlugin:
             # Keep the existing sink and its source/sequence arbitration;
             # reconfigure only the declared limits and their shared clamp.
             self._min_vx = min_vx
+            self._min_wz = min_wz
             self._descriptor = descriptor
             self._parsed_descriptor = parsed_descriptor
             self._barrier_ms = int(time.time() * 1000)
@@ -1069,7 +1076,7 @@ class LocoServoPlugin:
         return {
             "state": "stopping" if self._closing else "paused" if self._running and self._paused else "running" if self._running else "idle",
             "input": self._input_topic, "speed_preset": self._speed_preset,
-            "vx_limit": self._vx_limit, "min_vx": self._min_vx, **self._settings,
+            "vx_limit": self._vx_limit, "min_vx": self._min_vx, "min_wz": self._min_wz, **self._settings,
             "linear_acceleration": self._accel[0], "angular_acceleration": self._accel[1],
             "wz_limit": self._wz_limit,
             "yielded_to_explicit_command": self._yielded,
