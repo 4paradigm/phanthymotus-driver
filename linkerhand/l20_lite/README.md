@@ -54,7 +54,12 @@ camera or pose engine.
 The window governs torque release only; it is not a stale-command window.
 Every sample is checked against `max_obs_age_ms` (500 ms deployed) and the
 command TTL is `max(200, max_obs_age_ms)`, so queued or replayed frames cannot
-be applied after a gap. `pause` and `stop` never auto-resume: pause flags the
+be applied after a gap. Future-dated samples are refused as well: the shared
+ControlSink in this base has no future-tolerance option, so the card checks
+before submission and rejects an observation more than `future_tolerance_ms`
+(50 ms deployed, for same-host scheduling jitter) ahead of the local wall clock.
+Its negative age is reported, not clamped to zero, and it cannot advance the
+sink sequence or write positions. `pause` and `stop` never auto-resume: pause flags the
 stream (samples skipped, sink not ticked) and releases torque; stop tears the
 streams down. Only `resume` with `confirm_motion=true` re-energizes. The hold is
 bounded: the sink timer ticks every 0.5 s, so torque is released at roughly
