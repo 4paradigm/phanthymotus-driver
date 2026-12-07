@@ -15,3 +15,4 @@ cards:
   - { name: mic, type: sensor }
   - { name: asr, type: sensor }
   - { name: sound_direction, type: sensor }
+  - { name: robot_mic, type: sensor }

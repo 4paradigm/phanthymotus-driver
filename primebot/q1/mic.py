@@ -168,6 +168,10 @@ class PulseCapture:
 
 
 class MicCard(PulseCapture):
+    name = "mic"
+    description = "启元 Q1 内置麦克风。向语音识别卡输出 16 kHz 单声道 PCM 音频。"
+    message_format = AUDIO_FORMAT
+
     def __init__(self, config, namespace, ros):
         from audio_msgs.msg import AudioChunk
         from rclpy.node import Node
@@ -176,9 +180,9 @@ class MicCard(PulseCapture):
         super().__init__(config)
         self.channels = config.get("channels", (5, 6))
         self.message_type = AudioChunk
-        self.topic = f"/{namespace}/mic/audio"
+        self.topic = f"/{namespace}/{self.name}/audio"
         self.output = [{"topic": self.topic, "format": AUDIO_FORMAT}]
-        self.node = Node("primebot_q1_mic", context=ros.ctx_core)
+        self.node = Node(f"primebot_q1_{self.name}", context=ros.ctx_core)
         self.publisher = self.node.create_publisher(AudioChunk, self.topic, qos_profile_sensor_data)
         ros.executor_core.add_node(self.node)
 
@@ -189,7 +193,7 @@ class MicCard(PulseCapture):
         from common.vendor_runtime import action_schema, tool
 
         return tool(
-            "mic", "sensor", "启元 Q1 内置麦克风。向语音识别卡输出 16 kHz 单声道 PCM 音频。",
+            self.name, "sensor", self.description,
             action_schema({"info": ([], "查看麦克风状态与输出话题")}, {}),
             topic_out=self.output,
         )
@@ -197,9 +201,19 @@ class MicCard(PulseCapture):
     def _publish(self, frame):
         message = self.message_type()
         message.header.stamp = self.node.get_clock().now().to_msg()
-        message.format = AUDIO_FORMAT
+        message.format = self.message_format
         message.data = frame
         self.publisher.publish(message)
         with self.status_lock:
             self.state = "running"
             self.last_frame = time.monotonic()
+
+
+class RobotMicCard(MicCard):
+    name = "robot_mic"
+    description = "监听 Q1 本体麦克风。在画布监控台查看波形并播放现场声音。"
+    message_format = "pcm_16k_16bit_mono"
+
+    def __init__(self, config, namespace, ros):
+        super().__init__(config, namespace, ros)
+        self.server = os.environ.get("Q1_ROBOT_MIC_SERVER") or config["server"]

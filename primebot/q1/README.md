@@ -87,3 +87,15 @@ timeout 5 ros2 topic echo /aima/hal/bms/state --once
 ### sound_direction
 
 只读输出官方语音触发时的原生 DOA 角度（0–359°）。无需左右样本。驱动只读跟踪板上的 agent.log，从启动时的文件末尾读取，不保存音频或语音文本。新事件显示两秒；其余时间显示 no_event，数据源不可读时显示 unavailable。该角度沿用固件坐标系，尚未验证机身左右对应关系。普通拍手不属于该接口。Mac 远程部署需另行提供本机可访问的固件日志源。
+
+### robot_mic（Orin 监听机器人本体）
+
+将 `robot_mic` 加入画布，在监控台打开它的输出，点击「▶ 播放实时音频」。
+卡片经厂商 PulseAudio 原生 TCP 录音接口读取机身内置阵列，将第 5、6 路混成单声道，
+输出到 `/primebot_q1/robot_mic/audio`。端口格式为 `audio/pcm-16k`，消息为
+`audio_msgs/AudioChunk`，与 remote mic 使用相同的 16 kHz S16LE 播放格式。
+需要转写文字时，可另接 ASR。
+
+默认音源为 Q1 运控板有线地址 `tcp:10.1.1.100:4713`。部署前确认 Orin 能访问运控板上已启用的录音服务；
+其他路由可在部署环境设置 `Q1_ROBOT_MIC_SERVER=tcp:<运控板可达地址>:4713`。
+连接失败时查看卡片 info 的 error；服务恢复后重新启动卡片即可。已有 mic 仍使用原来的 PulseAudio 配置。

@@ -48,5 +48,34 @@ class PcmConverterTest(unittest.TestCase):
             PcmConverter((1, 2))
 
 
+class RobotMicMonitorTest(unittest.TestCase):
+    def test_remote_capture_and_monitor_payload(self):
+        import os
+        from types import ModuleType, SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from mic import MicCard, RobotMicCard
+
+        names = ("rclpy", "rclpy.node", "rclpy.qos", "audio_msgs", "audio_msgs.msg")
+        modules = {name: ModuleType(name) for name in names}
+        modules["rclpy.node"].Node = MagicMock()
+        modules["rclpy.qos"].qos_profile_sensor_data = object()
+        modules["audio_msgs.msg"].AudioChunk = lambda: SimpleNamespace(header=SimpleNamespace())
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {
+            "PULSE_SERVER": "unix:/local", "Q1_ROBOT_MIC_SERVER": "tcp:robot:4713"
+        }):
+            card = RobotMicCard({"server": "tcp:wired:4713"}, "primebot_q1", MagicMock())
+            local = MicCard({}, "primebot_q1", MagicMock())
+        self.assertEqual(local.server, "unix:/local")
+        self.assertEqual(card.server, "tcp:robot:4713")
+        self.assertEqual(card.get_tool()["topic_out"], [
+            {"topic": "/primebot_q1/robot_mic/audio", "format": "audio/pcm-16k"}])
+        frames = card._converter().feed(array_pcm([(2000, 6000)] * INPUT_SAMPLES))
+        card._publish(next(frames))
+        message = card.publisher.publish.call_args.args[0]
+        self.assertEqual(message.format, "pcm_16k_16bit_mono")
+        self.assertEqual(len(message.data), 1024)
+        self.assertEqual(struct.unpack_from("<h", message.data, 1022)[0], 4000)
+
+
 if __name__ == "__main__":
     unittest.main()
