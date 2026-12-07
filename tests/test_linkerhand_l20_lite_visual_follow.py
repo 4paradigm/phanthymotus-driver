@@ -87,6 +87,12 @@ def test_schema_declares_pose2d_stream_and_single_motion_gate():
     {"angle_deadband_deg": 46}, {"thumb_travel": -0.1},
     {"thumb_travel": 1.1}, {"thumb_roll_lead": 1.1},
     {"thumb_gain": 0.9}, {"thumb_gain": 10.1}, {"thumb_bias": 1.1},
+    {"max_hz": True}, {"max_step": True}, {"watchdog_ms": True}, {"max_obs_age_ms": True},
+    {"future_tolerance_ms": True}, {"fist_reference": True}, {"flexion_gain": True},
+    {"flexion_gamma": True}, {"angle_deadband_deg": True}, {"thumb_gain": True},
+    {"thumb_bias": True}, {"thumb_travel": True}, {"thumb_roll_lead": True},
+    {"thumb_sway_travel": True}, {"thumb_roll_travel": True}, {"speed_ratio": True},
+    {"thumb_root_fist": True},
 ])
 def test_invalid_configuration_is_refused(change):
     with pytest.raises(ValueError): make_plugin(**change)
@@ -172,7 +178,11 @@ def test_accept_without_instance_id_refuses_ambiguity():
     plugin = make_plugin(sides={"left": "l", "right": "r"}); start(plugin, "a", side="left"); start(plugin, "b", side="right"); plugin.dispatch("execute", {"instance_id": "a", "confirm_motion": True})
     plugin.dispatch("execute", {"instance_id": "b", "confirm_motion": True}); assert plugin.accept(payload()) is False; assert plugin._rejects[-1] == "multiple streams: instance_id is required"
 def test_active_hand_connection_listing_and_watchdog_abort():
-    plugin = make_plugin(); running(plugin); assert len(plugin._external_connections()) == 1; plugin._sink_abort("card"); assert plugin._streams == {}; assert FakeConnection.created[-1]._client.torques[-1] == [0] * 10
+    plugin = make_plugin(); running(plugin); stream = plugin._streams["card"]; client = plugin._connections["card"]._client; assert plugin.accept(payload(curled=True)) and len(plugin._external_connections()) == 1
+    sink = stream["sink"]; sink._last_apply_ms = int(time.monotonic() * 1000) - 5000; sink._last_watchdog_ms = None; sink._watchdog_strikes = 4; plugin._on_watchdog()
+    # Fifth period escalates to stood_down, not teardown: sink/subscription survive.
+    assert plugin._streams["card"] is stream and stream["starved"] and client.torques[-1] == [0] * 10; assert sink.stats()["stood_down"] is True; stream["last_command_monotonic"] = 0
+    assert plugin.accept(payload(curled=True)) and client.torques[-1] == [100] * 10 and stream["commands"] == 2; assert len(FakeConnection.created) == 1
 def original_modules():
     import subprocess, types, pose2d_flexions as geometry
     result = subprocess.run(["git", "show", "0f884827:linkerhand/l20_lite/visual_follow.py"],
@@ -268,16 +278,10 @@ def test_future_timestamp_is_rejected_and_negative_age_is_not_clamped():
     assert stream["sink_seq"] == 0 and not stream.get("obs_ages_ms"); assert plugin.accept(payload(curled=True, timestamp=time.time() + 0.02)); stats = plugin.dispatch("info", {})["obs_age_ms"]; assert stats["samples"] == 1 and stats["last"] < 0
 @pytest.mark.parametrize("stamp", [None, True, "now", 0, float("nan"), float("inf")])
 def test_required_capture_timestamp_is_validated_before_energizing(stamp):
-    plugin = make_plugin(); start(plugin, seed=False); client = plugin._connections["card"]._client
-    assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "error"
-    data = payload(); data.pop("timestamp")
+    plugin = make_plugin(); start(plugin, seed=False); client = plugin._connections["card"]._client; assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "error"; data = payload(); data.pop("timestamp")
     if stamp is not None: data["timestamp"] = stamp
-    assert not plugin.accept(data)
-    result = plugin.dispatch("execute", {"confirm_motion": True})
-    assert result["state"] == "error" and "timestamp" in result["error"]
-    assert result["input_contract"]["required"] == ["persons", "timestamp"]
-    assert not client.torques and not client.speeds and not client.writes
-    assert plugin.dispatch("info", {})["input_error"]
+    assert not plugin.accept(data); result = plugin.dispatch("execute", {"confirm_motion": True}); assert result["state"] == "error" and "timestamp" in result["error"]; assert result["input_contract"]["required"] == ["persons", "timestamp"]
+    assert not client.torques and not client.speeds and not client.writes; assert plugin.dispatch("info", {})["input_error"]
     # Still refused: no valid sample has arrived yet.
     assert plugin.dispatch("execute", {"confirm_motion": True})["state"] == "error"
     # A compliant paused sample validates input without energizing...

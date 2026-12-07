@@ -68,6 +68,7 @@ def _age_stats(ages: list) -> dict:
     ordered = sorted(ages); return {"samples": len(ages), "last": ages[-1], "max": ordered[-1], "p99": ordered[min(len(ordered) - 1, int(len(ordered) * 0.99))]}
 def clamp_step(current: list, target: list, max_step: int) -> list: return [c + max(-max_step, min(max_step, t - c)) for c, t in zip(current, target)]
 def _number(value, lo, hi, name, cast=float):
+    if isinstance(value, bool): raise ValueError(f"servo.{name} must be a number, not a boolean")
     try: result = cast(value)
     except (TypeError, ValueError) as error: raise ValueError(f"servo.{name} must be a number") from error
     if not lo <= result <= hi: raise ValueError(f"servo.{name} must be in {lo}..{hi}")
@@ -79,20 +80,17 @@ class VisualFollowPlugin:
         self._lock = threading.RLock(); self._bindings, self._person_lock = {}, {}; self._connections, self._streams, self._nodes, self._topics = {}, {}, {}, {}; self._last_error, self._rejects = "", []
         self.speed = self._setting(config.get("speed", MAX_BASE_SPEED), "speed")
         if self.speed > MAX_BASE_SPEED: raise ValueError(f"servo.speed base must not exceed {MAX_BASE_SPEED}; speed_ratio is applied separately")
-        self.speed_ratio = float(config.get("speed_ratio", 1.5))
+        self.speed_ratio = _number(config.get("speed_ratio", 1.5), 1.0, 3.0, "speed_ratio")
         if self.speed_ratio not in (1.0, 1.5, 2.0, 2.5, 3.0): raise ValueError("speed_ratio must be 1.0/1.5/2.0/2.5/3.0")
-        self.torque = self._setting(config.get("torque", 100), "torque"); self.max_hz = float(config.get("max_hz", 10))
-        if not 0 < self.max_hz <= 20: raise ValueError("servo.max_hz must be in (0, 20]")
+        self.torque = self._setting(config.get("torque", 100), "torque"); self.max_hz = _number(config.get("max_hz", 10), 1e-6, 20.0, "max_hz")
         self.max_step = _number(config.get("max_step", 8), 1, 255, "max_step", int); self.thumb_adaptive = bool(config.get("thumb_adaptive", True)); self.thumb_from_landmarks = bool(config.get("thumb_from_landmarks", True))
-        self.thumb_gain = float(config.get("thumb_gain", 1.8)); self.thumb_bias = _number(config.get("thumb_bias", 0.0), -1.0, 1.0, "thumb_bias")
-        if self.thumb_gain <= 0: raise ValueError("thumb_gain>0 and thumb_bias in -1..1 required")
-        self.thumb_gain = _number(config.get("thumb_gain", 1.0), 1.0, 10.0, "thumb_gain"); self.thumb_root_fist = config.get("thumb_root_fist", None)
+        self.thumb_gain = _number(config.get("thumb_gain", 1.0), 1.0, 10.0, "thumb_gain"); self.thumb_bias = _number(config.get("thumb_bias", 0.0), -1.0, 1.0, "thumb_bias"); self.thumb_root_fist = config.get("thumb_root_fist", None)
         if self.thumb_root_fist is not None: self.thumb_root_fist = _number(self.thumb_root_fist, 0, 255, "thumb_root_fist", int)
         self.thumb_travel = _number(config.get("thumb_travel", 0.6), 0.0, 1.0, "thumb_travel"); self.thumb_roll_lead = _number(config.get("thumb_roll_lead", 0.5), 0.0, 1.0, "thumb_roll_lead")
         self.thumb_sway_travel, self.thumb_roll_travel = config.get("thumb_sway_travel"), config.get("thumb_roll_travel")
         for key in ("thumb_sway_travel", "thumb_roll_travel"):
             value = getattr(self, key)
-            if value is not None and not 0.0 <= float(value) <= 1.0: raise ValueError(f"servo.{key} must be in 0..1")
+            if isinstance(value, bool) or (value is not None and not 0.0 <= float(value) <= 1.0): raise ValueError(f"servo.{key} must be a number in 0..1")
         props = (("fist_reference", .6, .05, 1.0, float), ("flexion_gain", 1.0, 1.0, 10.0, float), ("flexion_gamma", 1.0, .05, 2.0, float), ("angle_deadband_deg", 10.0, 0.0, 45.0, float), ("watchdog_ms", 600, 100, 5000, int), ("max_obs_age_ms", 500, 50, 5000, int), ("future_tolerance_ms", 50, 0, 500, int))
         for key, default, lo, hi, cast in props: setattr(self, key, _number(config.get(key, default), lo, hi, key, cast))
         self.deadband = self.angle_deadband_deg / 180.0; self._descriptor = dict(FLEX_DESCRIPTOR)
@@ -296,7 +294,10 @@ class VisualFollowPlugin:
             if stream is not None: stream["starved"] = True
             self._last_error = f"手部视觉数据超过 {self.watchdog_ms} ms 未更新，已释放力矩"
         self._reject("control watchdog")
-    def _sink_abort(self, instance_id): self._sink_watchdog(instance_id); self._stop_streams()
+    def _sink_abort(self, instance_id):
+        # Shared sink's escalation is stood-down, not latched: release torque but
+        # keep subscription/sink so the next fresh admitted frame resumes.
+        self._sink_watchdog(instance_id)
     def _apply_flexions(self, instance_id, stream, payload, values, now, now_ms, side_flexions=None) -> bool:
         flexions = {name: float(v) for name, v in zip(("thumb", "index", "middle", "ring", "pinky"), values)}
         for name in FLEXION_JOINTS:

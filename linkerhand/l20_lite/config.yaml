@@ -116,7 +116,7 @@ plugins:
     # 丢流 1000ms 即松力矩。推导：pose 12fps(~83ms/帧) + 手部推理 0.25s，
     # 正常端到端约 0.35s，留约 3x 余量；上限仍可配到 5000，但需自行论证。
     # 旧帧另由 max_obs_age_ms(500) 拦截；此窗口只决定何时松力矩。
-    # stop/pause 不自动恢复；连续 5 个周期还会 abort 拆流。
+    # stop/pause 不自动恢复；连续 5 个周期仅释放力矩并保留订阅，新帧恢复。
     # info 的 obs_age_ms 记录实测帧龄(max/p99)，供真机复核后收紧。
     watchdog_ms: 1000
     max_obs_age_ms: 500

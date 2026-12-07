@@ -14,7 +14,7 @@ calibration, gains, gamma, thumb travel and speed settings for this installation
 **Required extension:** `topic_in[].contract` and `info().input_contract` declare `motus.pose2d.timestamped/1`:
 persons, finite positive Unix **capture** seconds, visible bound-hand slice. Generic pose2d without timestamps cannot activate servo.
 Transport remains sensor/pose2d for the existing pose card; Core is unchanged. Project start subscribes with torque off.
-Paused callbacks validate without submitting commands. Start/Resume refuses with visible `Input contract not ready` until a fresh compatible sample arrives.
+Paused callbacks validate without submitting commands. Numeric safety settings reject booleans explicitly, so a YAML `true` cannot silently become `1`. Start/Resume refuses with visible `Input contract not ready` until a fresh compatible sample arrives.
 `info().input_error` reports missing/invalid/future/stale input; no receipt-time fallback. Show the hand before Start, fix input and retry. Paused samples never re-enable torque.
 
 ControlSink handles normalized-curl admission, freshness, arbitration and watchdog.
@@ -27,9 +27,11 @@ Read/write failures release torque and stop streams. Values are protocol units,
 not angles or force. Explicit hand/gesture motion pauses **all** servo instances,
 including another side; the admission lock drains in-flight frames before release
 and blocks restart until explicit motion ends. Confirmed Resume is required.
-Watchdog hold alone auto-recovers on fresh admitted data; five consecutive periods
-abort and tear down streams, requiring project start. Watchdog timing begins at
-the first admitted sample, not immediately on resume.
+Watchdog hold auto-recovers on fresh admitted data. Five consecutive periods
+escalate to the shared sink's recoverable stand-down: torque is released, but the
+subscription, sink and slew baseline are retained, so the next fresh admitted
+frame resumes without rebuilding the card. Only explicit stop or an I/O failure
+tears streams down. Watchdog timing begins at the first admitted sample.
 ### Why the deployed `watchdog_ms` is 1000
 
 1000 ms is a budget from nominal pose 12 fps (~83 ms/frame) plus the 0.25 s hand
@@ -44,7 +46,9 @@ servo rejects timestamps more than 50 ms ahead before submission and reports
 their signed age rather than clamping to zero. Rejected future frames cannot
 advance sink sequence or write positions. Pause validates input without commands or watchdog ticks;
 stop tears down streams; neither auto-resumes. The 0.5 s timer releases torque
-at roughly 1.0–1.5 s silence, with abort after five consecutive periods.
+at roughly 1.0–1.5 s silence. After five consecutive periods the sink stands
+down in the same recoverable way: torque released, subscription retained, next
+fresh frame resumes. This is not a latch and does not require a card rebuild.
 Residual risk: grip force persists until release; physical stop remains primary.
 5000 ms is configurable only for a deployment that justifies it, not the default.
 Defaults: speed 110, multiplier 3.0, torque 100, max_hz 20, max_step 128,
