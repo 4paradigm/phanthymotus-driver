@@ -24,13 +24,12 @@ Jetson 和机器人是不同 Linux 主机，不共享 iceoryx。Jetson 专用 Co
 Q1_JOINTS_IMAGE=填入包含本轮代码的新镜像
 AGENT_CORE_URL=https://127.0.0.1:15678
 Q1_ROBOT_DDS=/Jetson实际路径/robot-dds.xml
-Q1_CORE_DDS=/Jetson实际路径/dds-local.xml
 Q1_MODEL_DIR=/Jetson实际路径/official-q1-model
 ```
 
 修改 config.jetson.yaml 的 robot_domain_id 与 core_domain_id 为现场实际值，默认 0 和 42。必要时设置 Q1_JOINT_TOPIC、Q1_IMU_TOPIC 接入只读桥接话题；消息类型必须仍为 aimdk_msgs/JointStateArray 和 sensor_msgs/Imu。
 
-robot-dds.xml 供厂商网络使用，应允许 Q1 和 Jetson 的实际网卡/地址通信，不能套用仅回环的 Core 配置。Core 的 DDS 文件单独挂载，避免将两种通信配置混用。
+robot-dds.xml 供厂商网络使用，应允许 Q1 和 Jetson 的实际网卡/地址通信，不能套用仅回环的 Core 配置。Core 的 DDS 文件固定挂载宿主机规范路径 /opt/phanthy-motus/dds-local.xml，不能换成任意来源，否则可能把 DDS 流量放回局域网。
 
 ```bash
 docker compose --env-file .env -f compose.jetson.yaml config

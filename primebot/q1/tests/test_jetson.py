@@ -56,7 +56,7 @@ class JetsonContract(unittest.TestCase):
         self.assertNotIn("pid: host", text)
         self.assertNotIn("/tmp:/tmp", text)
         self.assertIn("Q1_ROBOT_DDS", text)
-        self.assertIn("Q1_CORE_DDS", text)
+        self.assertIn("/opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro", text)
         self.assertIn("/models/q1:ro", text)
         entry = (Q1 / "deploy/jetson_main.py").read_text()
         self.assertNotIn("BatteryCard", entry)
