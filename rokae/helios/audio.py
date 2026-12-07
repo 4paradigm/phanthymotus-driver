@@ -257,7 +257,7 @@ class HeliosMic:
             return {**self._status(), "state": "idle"}
         if action == "info":
             return self._status()
-        raise ValueError(f"unknown mic action: {action}")
+        return None  # unknown action: the bundle reports it as unsupported
 
 
 class Amixer:
@@ -551,7 +551,8 @@ class HeliosSpeaker:
     def _status(self):
         playing = self._process is not None and self._process.poll() is None
         q = self._queue
-        status = {"state": "playing" if playing else "idle", "frames": self._frames,
+        # Actuator lifecycle state is "ready"/"idle" (README_dev.md); "playing" says whether aplay runs.
+        status = {"state": "ready" if playing else "idle", "playing": playing, "frames": self._frames,
                   "dropped": self._dropped, "trimmed": self._trimmed, "silence_frames": self._filled,
                   "queue_ms": q.qsize() * FRAME_MS if q is not None else 0,
                   "max_queue_ms": self._max_queue_ms, "alsa_buffer_ms": self._buffer_ms,
@@ -576,4 +577,4 @@ class HeliosSpeaker:
             volume = _volume_percent(args.get("volume"))
             self._volume = volume  # also applied when playback next starts
             return {**self._mixer.set_volume(volume), "state": self._status()["state"]}
-        raise ValueError(f"unknown speaker action: {action}")
+        return None  # unknown action: the bundle reports it as unsupported

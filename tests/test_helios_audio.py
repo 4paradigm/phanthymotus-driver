@@ -202,7 +202,7 @@ def test_speaker_plays_input_topic_and_restores_muted_line_out():
     with pytest.raises(ValueError, match="input_topic"):
         spk.dispatch("start", {})
     status = spk.dispatch("start", {"input_topic": "/perception/tts/audio"})
-    assert status["state"] == "playing" and mixer.on is True
+    assert status["state"] == "ready" and status["playing"] is True and mixer.on is True
     callback = ros.subscriptions["/perception/tts/audio"]
     callback(AUDIO_FORMAT, b"\x01\x00" * FRAME_SAMPLES)
     callback("audio/mp3", b"xx")  # rejected, not played
@@ -360,7 +360,7 @@ def test_speaker_restart_after_aplay_exit_keeps_one_subscription():
     spk.dispatch("start", {"input_topic": "/tts"})
     processes[0].returncode = 1  # aplay died (device busy, unplugged...)
     assert spk.dispatch("info", {})["state"] == "idle"
-    assert spk.dispatch("start", {"input_topic": "/tts"})["state"] == "playing"
+    assert spk.dispatch("start", {"input_topic": "/tts"})["state"] == "ready"
     assert len(callbacks) == 1 and len(processes) == 2
     callbacks[0](AUDIO_FORMAT, b"\x02\x00" * FRAME_SAMPLES)
     assert wait_for(lambda: processes[1].stdin.getvalue() == b"\x02\x00" * FRAME_SAMPLES * 2)  # written once (L/R)
@@ -480,6 +480,13 @@ def test_speaker_restores_line_out_when_start_volume_fails():
         spk.dispatch("start", {"input_topic": "/a"})
     assert mixer.on is False and mixer.history == [True, False]  # switched on, then restored
     assert started == []  # aplay was never started
+
+
+def test_audio_cards_return_none_for_unknown_actions():
+    spk = HeliosSpeaker({}, ros=FakeRos(), popen=lambda *a, **k: FakePlayback(), mixer=FakeMixer())
+    assert spk.dispatch("dance", {}) is None
+    assert HeliosMic({}, ros=FakeRos(), popen=lambda *a, **k: None).dispatch("dance", {}) is None
+    assert spk.dispatch("stop", {})["playing"] is False
 
 
 def test_amixer_reads_and_sets_the_line_out_volume():
