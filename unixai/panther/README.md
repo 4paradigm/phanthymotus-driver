@@ -17,6 +17,7 @@ required for discovery.
 - Sensors: `joints`/`model`, compact `robot_state`, `battery`, `imu`, `odom`,
   `laser_scan` point cloud, lazy `camera_color`, and lazy `camera_depth`.
 - Actuators: `base_drive`, `arm_control`, `gripper`, `lifting`, and `head`.
+- Off until validated on hardware: `base_move` (set-distance moves and turns).
 - Audio: `mic` publishes `audio/pcm-16k` from the host PulseAudio source;
   `speaker` plays a canvas-connected `audio/pcm-16k` stream through its sink.
 - Media: `vision_capture` takes JPEG photos, records silent MP4 clips, and lists or deletes saved files.
@@ -358,6 +359,51 @@ New captures are refused with `STORAGE_FULL` once saved media reach
 `max_total_mb` (2048 MB by default) or the data mount has less than
 `min_free_mb` (1024 MB) free; delete files to make room.
 
+## Set-distance moves and turns: base_move
+
+`base_move` drives a set distance or turns a set angle, for example to close
+the last half metre to a table, back out of a narrow spot, or square up the
+base before a pick. It does not drive the wheels itself: each command is one
+goal to the vendor Nav2 behavior server already running on the robot. It
+does not launch Nav2, change its parameters, or need a loaded map.
+
+- `move_by(distance_m, speed_mps)`: `+` forward via `/drive_on_heading`, `-`
+  backward via `/backup`. 0.02–2.0 m; speed defaults to 0.15 m/s and is at most
+  0.3 m/s and never above `base_drive.max_linear_mps`. No sideways moves:
+  Humble `DriveOnHeading` accepts x only.
+- `rotate(angle_deg)`: `+` left (counter-clockwise), `-` right, 1–360° via
+  `/spin`. Humble `Spin` takes no speed; the vendor `behavior_server`
+  `max_rotational_vel` sets it. The card reads that parameter and refuses to
+  rotate if it is above `base_drive.max_angular_deg_s`; it never changes it.
+- `cancel`: cancel the goal, including one still being accepted. `x-hooks`
+  map motion interrupts to `cancel`. `stop` also releases the card's ROS node
+  once Nav2 has ended the goal.
+- `start` / `info`: check that `behavior_server` is active and the three action
+  servers are present; report limits, the vendor spin speed and the last result.
+
+Before a goal the card requires fresh robot state, an active
+`movebase3_drive_controller` and fresh `/odom`. Nav2 stops on distance or angle
+reached, on its own local-costmap collision check, or when the goal's time
+allowance (expected time × 2 + 5 s, at most 60 s) runs out; the driver
+also cancels 10 s after that. Nav2's terminal status is the completion sent to
+Agent Core: succeeded → `completed`, cancelled → `cancelled`, aborted →
+`error` (obstacle ahead, time allowance exceeded or lost odometry; Humble
+gives no reason, see the `behavior_server` log). Each result reports Nav2's
+own distance or angle travelled and the `/odom` displacement (along/lateral in
+metres, or heading change in degrees within ±180°) between start and end.
+
+`base_move` joins the chassis gate shared by `base_drive`, `base_servo` and
+`controlled_spatial`: a new move pauses a running `base_servo` stream first,
+other base motion is refused while a move is active, and `base_drive`
+`stop`/`cancel` cancels it.
+
+The card is **off by default and not listed in `driver.yaml`** until it has
+been measured on a Panther (distance/angle error, obstacle stop, the vendor
+spin speed and where the behavior server's velocity output is routed). To try
+it in a test container, set `plugins.base_move.enabled: true` in
+`/work/config.yaml` and restart the container; add
+`{name: base_move, type: actuator}` to `driver.yaml` once validated.
+
 ## Container dependencies
 
 Runtime Python and ROS dependencies are installed only through apt; there is no
@@ -368,11 +414,11 @@ for these concrete runtime paths:
 | Package | Runtime reason | Image impact policy |
 |---|---|---|
 | `ros-humble-nav-msgs` | `nav_msgs/msg/Odometry` on `/odom` | Required for measured body velocity and pose |
-| `ros-humble-nav2-msgs` | `NavigateToPose` action for `controlled_spatial` | Panther navigation runtime dependency |
-| `ros-humble-lifecycle-msgs` | Check that the host Nav2 navigator is active | Explicit dependency already present in the tested driver image |
+| `ros-humble-nav2-msgs` | `NavigateToPose` for `controlled_spatial`; `DriveOnHeading`/`BackUp`/`Spin` for `base_move` | Panther navigation runtime dependency |
+| `ros-humble-lifecycle-msgs` | Check that the host Nav2 navigator and behavior server are active | Explicit dependency already present in the tested driver image |
 | `ros-humble-std-srvs` | Vendor SLAM `Trigger` / `SetBool` services | Panther mapping/localization runtime dependency |
 | `ros-humble-tf2-ros` | Capture-time camera/IMU transforms and map-frame localization | Panther TF runtime dependency |
-| `ros-humble-rcl-interfaces` | Read `cmd_vel_timeout` before arming `base_servo` | Panther controller-timeout verification dependency |
+| `ros-humble-rcl-interfaces` | Read `cmd_vel_timeout` before arming `base_servo`; read the vendor spin speed for `base_move` | Panther controller-timeout verification dependency |
 | `ros-humble-rmw-cyclonedds-cpp` | Robot-facing domain 0 process | Required |
 | `ros-humble-rmw-fastrtps-cpp` | Agent Core domain 42 bridge process | Required |
 | `python3-numpy`, `python3-opencv` | RGB/depth conversion | Apt-only; no duplicate pip wheels |

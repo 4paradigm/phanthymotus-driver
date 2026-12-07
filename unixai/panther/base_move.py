@@ -1,0 +1,430 @@
+"""Distance- and angle-bounded Panther base moves via vendor Nav2 behaviors.
+
+The card does not drive the wheels itself. It sends one goal to the vendor
+behavior server that is already running on the robot:
+
+- ``move_by`` forward  -> ``/drive_on_heading`` (nav2_msgs/DriveOnHeading)
+- ``move_by`` backward -> ``/backup`` (nav2_msgs/BackUp)
+- ``rotate``           -> ``/spin`` (nav2_msgs/Spin)
+
+Nav2 stops on distance/angle reached, its own collision check of the local
+costmap, or the goal's time allowance. Its terminal status is the card's
+completion; this module only validates bounds, shares the chassis gate with
+the other base cards and reports what odometry measured.
+"""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+import uuid
+
+from contracts import fresh
+
+ACTIONS = ("start", "info", "move_by", "rotate", "cancel", "stop")
+STATUS = {4: "completed", 5: "cancelled", 6: "error"}
+
+
+def _yaw(q) -> float:
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+def _wrap(angle: float) -> float:
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def _number(args: dict, key: str, default=None) -> float:
+    value = args.get(key, default)
+    if value is None:
+        raise ValueError(f"{key} is required")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{key} must be a finite number")
+    return float(value)
+
+
+class BaseMovePlugin:
+    name = "base_move"
+
+    def __init__(self, device, config: dict, executor, notify=None):
+        drive = device._cfg["plugins"]["base_drive"]
+        self.device = device
+        self.executor = executor
+        self.cfg = config
+        self.max_distance = float(config.get("max_distance_m", 2.0))
+        self.min_distance = float(config.get("min_distance_m", 0.02))
+        # Never faster than the operator-approved base_drive caps.
+        self.max_speed = min(float(config.get("max_speed_mps", 0.3)), float(drive["max_linear_mps"]))
+        self.default_speed = min(float(config.get("default_speed_mps", 0.15)), self.max_speed)
+        self.max_angle = float(config.get("max_angle_deg", 360.0))
+        self.min_angle = float(config.get("min_angle_deg", 1.0))
+        self.max_angular = math.radians(min(float(config.get("max_angular_deg_s", drive["max_angular_deg_s"])),
+                                            float(drive["max_angular_deg_s"])))
+        self.allowance_factor = float(config.get("time_allowance_factor", 2.0))
+        self.allowance_margin = float(config.get("time_allowance_margin_s", 5.0))
+        self.max_time = float(config.get("max_time_s", 60.0))
+        if not (0 < self.min_distance < self.max_distance and 0 < self.default_speed <= self.max_speed
+                and 0 < self.min_angle < self.max_angle and self.max_time > self.allowance_margin):
+            raise ValueError("base_move bounds are inconsistent")
+        self.lock = threading.RLock()
+        self.node = None
+        self.clients = {}
+        self.goal = None
+        self.last_result = None
+        self.spin_speed = None
+        self.generation = 0
+        self._notify = notify
+
+    # ── card declaration ────────────────────────────────────────────────
+    def get_tool(self) -> dict:
+        d, v, a = self.max_distance, self.max_speed, self.max_angle
+        params = {
+            "move_by": {"params": ["distance_m", "speed_mps"],
+                        "description": "Drive straight a set distance; +forward, -backward. Stops early on an obstacle"},
+            "rotate": {"params": ["angle_deg"],
+                       "description": "Turn in place by a set angle; +left (counter-clockwise), -right"},
+            "cancel": {"params": [], "description": "Cancel the active move and stop"},
+            "start": {"params": [], "description": "Check the vendor Nav2 behavior server"},
+            "info": {"params": [], "description": "Read readiness and the last result"},
+            "stop": {"params": [], "description": "Cancel any move and release the card"},
+        }
+        return {
+            "name": self.name, "type": "actuator", "multiInstance": False,
+            "description": "Panther base: drive a set distance or turn a set angle (vendor Nav2 behaviors, odometry-based)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": list(ACTIONS)},
+                    "distance_m": {"type": "number", "minimum": -d, "maximum": d,
+                                   "description": f"[-{d:g}, {d:g}] m; +forward, -backward; |value| >= {self.min_distance:g}"},
+                    "speed_mps": {"type": "number", "exclusiveMinimum": 0, "maximum": v,
+                                  "default": self.default_speed,
+                                  "description": f"(0, {v:g}] m/s; default {self.default_speed:g}"},
+                    "angle_deg": {"type": "number", "minimum": -a, "maximum": a,
+                                  "description": f"[-{a:g}, {a:g}] deg; +left, -right; |value| >= {self.min_angle:g}"},
+                },
+                "required": ["action"],
+                "additionalProperties": False,
+                "x-resource": "base",
+                "x-action-params": params,
+                "x-completion": {"actions": ["move_by", "rotate"], "timeout": self.max_time + 15},
+                "x-hooks": {"on_interrupt_motion": {"action": "cancel"},
+                            "on_interrupt_all": {"action": "cancel"}},
+            },
+        }
+
+    # ── lifecycle ───────────────────────────────────────────────────────
+    def start(self):
+        # Bundle start stays inert; the canvas start creates the ROS clients.
+        return None
+
+    def _ensure_node(self):
+        with self.lock:
+            if self.node is not None:
+                return
+            from rclpy.action import ActionClient
+            from rclpy.callback_groups import ReentrantCallbackGroup
+            from rclpy.node import Node
+            from nav2_msgs.action import BackUp, DriveOnHeading, Spin
+
+            node = Node("panther_base_move")
+            group = ReentrantCallbackGroup()
+            try:
+                self.clients = {
+                    kind: ActionClient(node, msg, self.cfg.get(f"{kind}_action", default), callback_group=group)
+                    for kind, msg, default in (("drive_on_heading", DriveOnHeading, "/drive_on_heading"),
+                                               ("backup", BackUp, "/backup"),
+                                               ("spin", Spin, "/spin"))
+                }
+                server = self.cfg.get("behavior_server", "/behavior_server")
+                if server:
+                    from lifecycle_msgs.srv import GetState
+                    from rcl_interfaces.srv import GetParameters
+                    self.state_client = node.create_client(GetState, server + "/get_state", callback_group=group)
+                    self.param_client = node.create_client(GetParameters, server + "/get_parameters",
+                                                           callback_group=group)
+                else:
+                    self.state_client = self.param_client = None
+                node.create_timer(0.5, self._watchdog, callback_group=group)
+                self.executor.add_node(node)
+            except Exception:
+                node.destroy_node()
+                self.clients = {}
+                raise
+            self.node = node
+
+    def stop(self):
+        result = self.cancel()
+        if result["state"] not in ("idle",):
+            deadline = time.monotonic() + 3.0
+            while self.goal is not None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if self.goal is not None:
+                return {**result, "error": "Waiting for Nav2 to end the move. Retry stop."}
+        with self.lock:
+            node, self.node = self.node, None
+            clients, self.clients = self.clients, {}
+            self.state_client = self.param_client = None
+            self.spin_speed = None
+        if node is not None:
+            try:
+                self.executor.remove_node(node)
+            finally:
+                for client in clients.values():
+                    client.destroy()
+                node.destroy_node()
+        return {"state": "idle"}
+
+    # ── dispatch ────────────────────────────────────────────────────────
+    def dispatch(self, action, args):
+        try:
+            if action == "cancel":
+                return self.cancel()
+            if action == "stop":
+                return self.stop()
+            if action == "info":
+                return self.info()
+            if action == "start":
+                self._ensure_node()
+                self._check_server()
+                return {**self.info(), "state": "ready"}
+            if action in ("move_by", "rotate"):
+                return self._move(action, args)
+            raise ValueError(f"unsupported base_move action: {action}")
+        except Exception as exc:
+            return {"state": "error", "error": f"{exc}"}
+
+    def info(self) -> dict:
+        with self.lock:
+            goal = self.goal
+            return {
+                "state": "moving" if goal else ("ready" if self.node else "idle"),
+                "active": None if goal is None else {
+                    k: goal[k] for k in ("action_id", "action", "target", "state")},
+                "last_result": self.last_result,
+                "limits": {"max_distance_m": self.max_distance, "max_speed_mps": self.max_speed,
+                           "max_angle_deg": self.max_angle,
+                           "max_angular_deg_s": round(math.degrees(self.max_angular), 3)},
+                "spin_speed_deg_s": None if self.spin_speed is None else round(math.degrees(self.spin_speed), 3),
+            }
+
+    # ── vendor checks ───────────────────────────────────────────────────
+    def _call(self, client, request, timeout=3.0):
+        if client is None or not client.wait_for_service(timeout_sec=2.0):
+            raise RuntimeError("vendor Nav2 behavior_server service is unavailable")
+        return self.device._wait_future(client.call_async(request), timeout)
+
+    def _check_server(self, kind=None):
+        if self.state_client is not None:
+            from lifecycle_msgs.msg import State
+            from lifecycle_msgs.srv import GetState
+            state = self._call(self.state_client, GetState.Request()).current_state
+            if state.id != State.PRIMARY_STATE_ACTIVE:
+                raise RuntimeError(f"Nav2 behavior_server is {state.label}, not active")
+        for name in ([kind] if kind else list(self.clients)):
+            if not self.clients[name].wait_for_server(timeout_sec=2.0):
+                raise RuntimeError(f"Nav2 {self.cfg.get(name + '_action', '/' + name)} action server is unavailable")
+
+    def _check_spin_speed(self):
+        """Spin speed is a behavior_server parameter, not part of the goal.
+
+        Refuse to rotate if the vendor's setting exceeds the base_drive cap.
+        The card reads the value; it never changes vendor parameters.
+        """
+        if self.param_client is None:
+            if self.cfg.get("verify_spin_speed", True):
+                raise RuntimeError("cannot verify the vendor spin speed; set behavior_server")
+            return
+        from rcl_interfaces.srv import GetParameters
+        request = GetParameters.Request()
+        request.names = ["max_rotational_vel"]
+        value = self._call(self.param_client, request).values[0]
+        speed = value.double_value if value.type == 3 else value.integer_value if value.type == 2 else None
+        if speed is None or not math.isfinite(speed) or speed <= 0:
+            raise RuntimeError("vendor behavior_server max_rotational_vel is unset")
+        self.spin_speed = speed
+        if speed > self.max_angular + 1e-6:
+            raise RuntimeError(
+                f"vendor spin speed {math.degrees(speed):.1f} deg/s exceeds the "
+                f"{math.degrees(self.max_angular):g} deg/s base cap; rotate refused")
+
+    def _odom_pose(self):
+        msg, received = self.device._get("odom")
+        if msg is None or not fresh(received, 1.0):
+            return None
+        p = msg.pose.pose
+        return (p.position.x, p.position.y, _yaw(p.orientation))
+
+    # ── motion ──────────────────────────────────────────────────────────
+    def _validate(self, action, args):
+        if action == "move_by":
+            distance = _number(args, "distance_m")
+            speed = _number(args, "speed_mps", self.default_speed)
+            if not self.min_distance <= abs(distance) <= self.max_distance:
+                raise ValueError(f"|distance_m| must be in [{self.min_distance:g}, {self.max_distance:g}]")
+            if not 0 < speed <= self.max_speed:
+                raise ValueError(f"speed_mps must be in (0, {self.max_speed:g}]")
+            expected = abs(distance) / speed
+            target = {"distance_m": distance, "speed_mps": speed}
+            kind = "drive_on_heading" if distance > 0 else "backup"
+        else:
+            angle = _number(args, "angle_deg")
+            if not self.min_angle <= abs(angle) <= self.max_angle:
+                raise ValueError(f"|angle_deg| must be in [{self.min_angle:g}, {self.max_angle:g}]")
+            expected = None  # depends on the vendor spin speed, read later
+            target = {"angle_deg": angle}
+            kind = "spin"
+        return kind, target, expected
+
+    def _allowance(self, expected_s):
+        allowance = expected_s * self.allowance_factor + self.allowance_margin
+        if allowance > self.max_time:
+            raise ValueError(f"move would need more than {self.max_time:g} s; split it or go faster")
+        return allowance
+
+    def _move(self, action, args):
+        kind, target, expected = self._validate(action, args)
+        generation = self.generation
+        allowance = None if expected is None else self._allowance(expected)
+        self._ensure_node()
+        self.device._ensure_motion_ready()
+        self.device._require_controller("movebase3_drive_controller")
+        self._check_server(kind)
+        if kind == "spin":
+            self._check_spin_speed()
+            allowance = self._allowance(math.radians(abs(target["angle_deg"])) / self.spin_speed)
+        start_pose = self._odom_pose()
+        if start_pose is None:
+            raise RuntimeError("fresh /odom is required; Nav2 behaviors measure motion by odometry")
+        with self.device._base_gate:
+            if self.device._base_servo is not None:
+                self.device._base_servo.pause_for_explicit_command()
+            self.device.base_check_available("base_move")
+            return self._send(action, kind, target, allowance, start_pose, generation)
+
+    def _send(self, action, kind, target, allowance, start_pose, generation):
+        from builtin_interfaces.msg import Duration
+        from nav2_msgs.action import BackUp, DriveOnHeading, Spin
+
+        if kind == "spin":
+            goal = Spin.Goal()
+            goal.target_yaw = math.radians(target["angle_deg"])
+        else:
+            goal = (DriveOnHeading if kind == "drive_on_heading" else BackUp).Goal()
+            # Humble: |target.x| is the distance; BackUp negates speed itself.
+            goal.target.x = abs(target["distance_m"])
+            goal.speed = target["speed_mps"]
+        goal.time_allowance = Duration(sec=int(allowance), nanosec=int((allowance % 1) * 1e9))
+        with self.lock:
+            if self.goal is not None:
+                raise RuntimeError("a base_move is already active; cancel it first")
+            if generation != self.generation:
+                raise RuntimeError("cancelled before the goal was sent")
+            record = {"action_id": f"panther_base_move_{uuid.uuid4().hex[:12]}", "action": action,
+                      "kind": kind, "target": target, "state": "accepting", "handle": None,
+                      "started": time.monotonic(), "deadline": time.monotonic() + allowance + 10.0,
+                      "start_pose": start_pose, "feedback": None}
+            self.goal = record
+            try:
+                future = self.clients[kind].send_goal_async(
+                    goal, feedback_callback=lambda msg: self._feedback(record, msg))
+            except Exception:
+                self.goal = None
+                raise
+        future.add_done_callback(lambda f: self._accepted(record, f))
+        return {"state": "accepted", "action_id": record["action_id"], "action": action,
+                "target": target, "time_allowance_s": round(allowance, 1), "vendor_action": kind}
+
+    def _feedback(self, record, msg):
+        fb = msg.feedback
+        value = getattr(fb, "angular_distance_traveled", None)
+        if value is None:
+            value = getattr(fb, "distance_traveled", None)
+        record["feedback"] = None if value is None else float(value)
+
+    def _accepted(self, record, future):
+        try:
+            handle = future.result()
+            with self.lock:
+                record["handle"] = handle
+                cancelled = self.goal is not record or record["state"] == "canceling"
+                if handle.accepted and not cancelled:
+                    record["state"] = "moving"
+            if not handle.accepted:
+                self._finish(record, "error", "Nav2 rejected the goal")
+                return
+            handle.get_result_async().add_done_callback(lambda r: self._result(record, r))
+            if cancelled:
+                handle.cancel_goal_async()
+        except Exception as exc:
+            self._finish(record, "error", f"{exc}")
+
+    def _result(self, record, future):
+        try:
+            status = future.result().status
+            outcome = STATUS.get(status, "error")
+            message = {4: "reached", 5: "cancelled",
+                       6: "Nav2 aborted: obstacle ahead, time allowance exceeded or lost odometry/TF"
+                       }.get(status, f"Nav2 terminal status {status}")
+            self._finish(record, outcome, message)
+        except Exception as exc:
+            self._finish(record, "error", f"{exc}")
+
+    def _measured(self, record):
+        end = self._odom_pose()
+        start = record["start_pose"]
+        if end is None:
+            return {"odom_available": False}
+        if record["kind"] == "spin":
+            # Unwrapped turn is unknown past +-180 deg; report Nav2's own value too.
+            return {"odom_available": True, "odom_turn_deg": round(math.degrees(_wrap(end[2] - start[2])), 2)}
+        dx, dy = end[0] - start[0], end[1] - start[1]
+        along = dx * math.cos(start[2]) + dy * math.sin(start[2])
+        return {"odom_available": True, "odom_distance_m": round(along, 3),
+                "odom_lateral_m": round(-dx * math.sin(start[2]) + dy * math.cos(start[2]), 3)}
+
+    def _finish(self, record, status, message):
+        with self.lock:
+            if self.goal is not record:
+                return
+            if record.get("timeout"):
+                status, message = "error", "driver timeout; cancellation requested"
+            self.goal = None
+        traveled = record["feedback"]
+        result = {"action": record["action"], "target": record["target"], "message": message,
+                  "elapsed_s": round(time.monotonic() - record["started"], 2),
+                  **self._measured(record)}
+        if traveled is not None:
+            key = "nav2_turned_deg" if record["kind"] == "spin" else "nav2_distance_m"
+            result[key] = round(math.degrees(traveled) if record["kind"] == "spin" else traveled, 3)
+        with self.lock:
+            self.last_result = {"action_id": record["action_id"], "status": status, **result}
+        notify = self._notify
+        if notify is None:
+            from device import _notify_completion as notify
+        notify(record["action_id"], status, result, self.name)
+
+    def cancel(self) -> dict:
+        with self.lock:
+            self.generation += 1
+            record = self.goal
+            if record is None:
+                return {"state": "idle"}
+            record["state"] = "canceling"
+            handle = record.get("handle")
+        if handle is not None and handle.accepted:
+            response = self.device._wait_future(handle.cancel_goal_async(), 5.0)
+            if not response.goals_canceling and self.goal is record:
+                return {"state": "error", "action_id": record["action_id"],
+                        "error": "Nav2 did not acknowledge cancellation; check the base"}
+        return {"state": "canceling", "action_id": record["action_id"]}
+
+    def _watchdog(self):
+        with self.lock:
+            record = self.goal
+            if record is None or record.get("timeout") or time.monotonic() <= record["deadline"]:
+                return
+            record.update(timeout=True, state="canceling")
+            handle = record.get("handle")
+        if handle is not None and handle.accepted:
+            handle.cancel_goal_async()
