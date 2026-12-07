@@ -25,7 +25,7 @@ MIN_LINEAR, MIN_ANGULAR = 0.02, math.radians(2)
 # Startup includes wheel steering, motor wake-up, acceleration and pose quantization. It is
 # NOT a transport delay: integrating commands over that interval invents travelled distance.
 # Taper continuously on measured distance instead, retaining one direction until settling.
-RESPONSE_S, DELAY_MAX_S = 2.0, 3.0
+RESPONSE_S, DELAY_MAX_S = 3.0, 3.0
 DEFAULT_DELAY_S = 1.0
 MOTION_FRACTION = 6
 START_LINEAR, START_ANGULAR = 0.06, math.radians(6)
@@ -38,7 +38,8 @@ CORRECTIONS = 5
 RELEASE_ZERO_S = 1.0       # stop sending zeros after this, then release control
 RELEASE_RESERVE_S = 5.0    # left of the budget for release (zeros + one 3 s close call)
 VELOCITY_WINDOW_S = 0.2   # average pose differences over several quantized odometry samples
-BRAKE_LEAD_S = 0.8        # response allowance, not the measured cold-start time
+STOP_LEAD_S = 0.8         # choose when to zero only AFTER feedback enters the goal tolerance
+PROGRESS_LOG_S = 0.5
 RATE_HZ = 50               # the vendor wants more than 20 Hz
 ACQUIRE_ATTEMPTS = 3       # set_third_speed_ctrl times out while idle motors wake
 # A waking base briefly reports level 1 with these (module, code) pairs: motors resting,
@@ -112,6 +113,8 @@ class Controller:
         self.source = self.start = self.target = self.pose = None
         self.corrections = 0
         self.delay_s = None
+        self.last_command_at = None
+        self.command_gap_s = self.send_s = self.max_command_gap_s = 0.0
 
     def run(self, x, y, yaw_deg, timeout_s):
         self.deadline = self.clock() + timeout_s
@@ -161,6 +164,7 @@ class Controller:
                 # Legacy name retained for callers; this includes wake-up and acceleration.
                 "response_delay_s": None if self.delay_s is None else round(self.delay_s, 2),
                 "startup_time_s": None if self.delay_s is None else round(self.delay_s, 2),
+                "max_command_gap_s": round(self.max_command_gap_s, 4),
                 "start_pose": record(self.start), "final_pose": record(self.pose), "error": error}
 
     def _read(self):
@@ -182,23 +186,32 @@ class Controller:
                 self.target[2] - self.pose[2])
 
     def _command(self, vx, vy, wz):
+        began = self.clock()
+        if self.last_command_at is not None:
+            self.command_gap_s = began - self.last_command_at
+            self.max_command_gap_s = max(self.max_command_gap_s, self.command_gap_s)
+        self.last_command_at = began
         if not self.send(vx, vy, wz):
             raise Stopped("speed_command_failed")
-        self.sleep(self.period)
+        self.send_s = self.clock() - began
+        # The RPC itself takes time: sleeping a full period afterwards lowers the send rate.
+        self.sleep(max(0.0, self.period - self.send_s))
 
     def _drive(self, remaining, command, tolerance, accel, decel, cap, floor):
         """One continuous, fixed-direction approach using actual pose for arrival.
 
         The first-motion time is diagnostic and a conservative settling window only. Wheel
         wake-up is not repeated for every command, so it must not subtract fictional distance
-        from the goal. A proportional taper leaves room for a delayed base to decelerate.
+        from the goal. The distance-only speed envelope and acceleration/deceleration limits
+        avoid stop/restart cycles driven by delayed velocity feedback.
         """
         speed, best, progress_at, began = 0.0, math.inf, self.clock(), self.clock()
         first, commanded_at, measured = None, None, False
-        samples = []
+        samples, next_log = [], began
+        kind = "translate" if tolerance == POS_TOL else "rotate"
         self.delay_s = None  # do not inherit translation startup time into a turn/correction
         startup_cap = START_LINEAR if tolerance == POS_TOL else START_ANGULAR
-        creep = min(floor, tolerance / (2 * (DEFAULT_DELAY_S + RESPONSE_S)), cap)
+        creep = min(floor, cap)
         progress_step = min(tolerance / 4, cap * STALL_S / 4)
         while True:
             self._read()
@@ -207,7 +220,16 @@ class Controller:
             if not measured and commanded_at is not None and first - left > tolerance / MOTION_FRACTION:
                 self.delay_s = now - commanded_at
                 measured = True
-            if left <= tolerance / 2:
+            samples.append((now, left))
+            while len(samples) > 2 and now - samples[1][0] >= VELOCITY_WINDOW_S:
+                samples.pop(0)
+            elapsed = now - samples[0][0]
+            velocity = max(0.0, (samples[0][1] - left) / elapsed) if elapsed > 0 else 0.0
+            # A sustained creep must allow for coast, especially in small turns. Speed may
+            # choose the zero point ONLY inside the actual tolerance; never stop far away on
+            # a prediction. run() still checks the settled pose before reporting success.
+            stop_distance = max(tolerance / 2, min(tolerance, velocity * STOP_LEAD_S))
+            if left <= stop_distance:
                 if commanded_at is not None:
                     self._log_phase(first, left, began)
                 return
@@ -215,20 +237,22 @@ class Controller:
                 best, progress_at = left, now
             elif now - progress_at > STALL_S:
                 raise Stopped("no_progress")
-            samples.append((now, left))
-            while len(samples) > 2 and now - samples[1][0] >= VELOCITY_WINDOW_S:
-                samples.pop(0)
-            elapsed = now - samples[0][0]
-            velocity = max(0.0, (samples[0][1] - left) / elapsed) if elapsed > 0 else 0.0
-            braking = velocity * BRAKE_LEAD_S + velocity * velocity / (2 * decel)
-            desired = min(cap, math.sqrt(2 * decel * left),
-                          max(creep, (left - braking) / RESPONSE_S))
+            # Do not subtract measured-speed braking distance here: delayed/noisy velocity
+            # caused the command to collapse to 5 mm/s, then re-accelerate as feedback slowed.
+            # This envelope decreases with distance and stays at the original motion floor.
+            desired = min(cap, max(creep, min(math.sqrt(2 * decel * left), left / RESPONSE_S)))
             if not measured:
                 desired = min(desired, startup_cap)
-            speed = min(desired, speed + accel * self.period)
+            speed = max(speed - decel * self.period, min(desired, speed + accel * self.period))
             if commanded_at is None:
                 commanded_at = now
-            self._command(*command(speed))
+            twist = command(speed)
+            self._command(*twist)
+            if now >= next_log:
+                log(f"drive kind={kind} left={left:.4f} observed={velocity:.4f} "
+                    f"vx={twist[0]:.4f} vy={twist[1]:.4f} wz={twist[2]:.4f} "
+                    f"send_ms={self.send_s * 1000:.1f} gap_ms={self.command_gap_s * 1000:.1f}")
+                next_log = now + PROGRESS_LOG_S
 
     def _log_phase(self, first, left, began):
         log(f"phase attempt={self.corrections} from={first:.4f} left={left:.4f} "

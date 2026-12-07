@@ -569,10 +569,10 @@ def test_cold_start_does_not_end_a_phase_on_fictional_distance(goal):
     assert len(bursts) == 1  # one continuous approach, no stop/restart before arrival
     first_stop = next(cmd for cmd in commands[bursts[0]:] if not any(cmd[1:4]))
     if goal[0] or goal[1]:
-        assert math.hypot(goal[0] - first_stop[4], goal[1] - first_stop[5]) <= 0.016
+        assert math.hypot(goal[0] - first_stop[4], goal[1] - first_stop[5]) <= worker.POS_TOL + 0.001
         assert max(math.hypot(c[1], c[2]) for c in commands if c[0] < base.wake_s) <= 0.06
     else:
-        assert abs(math.radians(goal[2]) - first_stop[6]) <= math.radians(0.76)
+        assert abs(math.radians(goal[2]) - first_stop[6]) <= worker.YAW_TOL + 0.0001
         assert max(abs(c[3]) for c in commands if c[0] < base.wake_s) <= math.radians(6)
     # Let all delayed commands and the physical coast finish before checking the endpoint.
     for _ in range(150):
@@ -755,3 +755,117 @@ def test_worker_timeout_does_not_treat_normal_exit_as_stop_confirmation():
     result = notified[0][2]
     assert result["stop_reason"] == "worker_timeout" and result["stop_confirmed"] is False
     assert move.dispatch("move", {"x_m": 0.1})["state"] == "error"
+
+
+class DeadbandBase(DelayedBase):
+    """Cold-start chassis with command deadband and 10 Hz quantized feedback.
+
+    A nonzero command below the deadband produces no motion. Unlike the original continuous
+    kinematic model, this detects physical stops even when the controller never sends zero.
+    The thresholds are simulation cases, not measurements of the real robot's deadband.
+    """
+
+    def __init__(self, dead_s, linear_deadband, **kwargs):
+        self.linear_deadband = linear_deadband
+        self.commands, self.trace = [], []
+        self.next_pose = 0.0
+        super().__init__(dead_s, **kwargs)
+
+    def send(self, vx, vy, wz):
+        self.commands.append((self.now, vx, vy, wz))
+        if self.now < 2.0:
+            return True  # wheel steering / motor wake-up
+        if math.hypot(vx, vy) < self.linear_deadband:
+            vx = vy = 0.0
+        if abs(wz) < math.radians(1):
+            wz = 0.0
+        return super().send(vx, vy, wz)
+
+    def sleep(self, dt):
+        super().sleep(dt)
+        self.trace.append((self.now, self.x, self.y, self.yaw, *self.v))
+
+    def publish(self):
+        if self.now + 1e-9 < self.next_pose:
+            return
+        self.next_pose = self.now + 0.1
+        self.stamp += 1
+        self.feedback.on_odom(SimpleNamespace(x=round(self.x, 3), y=round(self.y, 3),
+            theta=round(math.remainder(self.yaw, math.tau), 4), timestamp_ns=self.stamp))
+
+
+@pytest.mark.parametrize("dead_s", [0.3, 0.6, 1.0])
+@pytest.mark.parametrize("deadband", [0.01, 0.018])
+@pytest.mark.parametrize("goal", [(-0.2, 0, 0), (-0.5, 0, 0), (1, 0, 0), (0, 1, 0),
+                                  (1, 1, 0), (0, 0, 90), (0, 0, -2)])
+def test_no_physical_pause_or_speed_rebound_inside_an_approach(dead_s, deadband, goal):
+    base = DeadbandBase(dead_s, deadband, lag_s=0.3, yaw=0)
+    status, result = base.run(*goal)
+    assert status == "completed", result
+    translating = bool(goal[0] or goal[1])
+    floor = worker.MIN_LINEAR if translating else worker.MIN_ANGULAR
+    accel = worker.LINEAR_ACCEL if translating else worker.ANGULAR_ACCEL
+    decel = worker.LINEAR_DECEL if translating else worker.ANGULAR_DECEL
+    tolerance = worker.POS_TOL if translating else worker.YAW_TOL
+    # End at the first commanded settle, so an allowed final correction is not a false pause.
+    end = next(i for i, c in enumerate(base.commands) if not any(c[1:]))
+    approach = base.commands[:end]
+    speeds = [math.hypot(c[1], c[2]) if translating else abs(c[3]) for c in approach]
+    reached_floor = next(i for i, v in enumerate(speeds) if v >= floor - 1e-12)
+    assert min(speeds[reached_floor:]) >= floor - 1e-12
+    peak = speeds.index(max(speeds))
+    lowest = speeds[peak]
+    for speed in speeds[peak:]:
+        # No repeated braking/re-acceleration cycle after the cruise peak.
+        assert speed <= lowest + 1e-6
+        lowest = min(lowest, speed)
+    for previous, current, a, b in zip(speeds, speeds[1:], approach, approach[1:]):
+        dt = b[0] - a[0]
+        assert -decel * dt - 1e-10 <= current - previous <= accel * dt + 1e-10
+    moving, pause_since = False, None
+    for now, x, y, yaw, vx, vy, wz in base.trace:
+        if now > base.commands[end][0]:
+            break
+        speed = math.hypot(vx, vy) if translating else abs(wz)
+        error = math.hypot(goal[0] - x, goal[1] - y) if translating else abs(math.radians(goal[2]) - yaw)
+        moving = moving or speed >= floor / 2
+        if moving and error > tolerance and speed < floor / 4:
+            pause_since = now if pause_since is None else pause_since
+            assert now - pause_since < 0.2, (now, error, speed)
+        else:
+            pause_since = None
+    # Check actual settled motion, not just the last reported/quantized pose.
+    for _ in range(150):
+        base.send(0, 0, 0)
+        base.sleep(0.02)
+    assert math.hypot(goal[0] - base.x, goal[1] - base.y) <= worker.POS_TOL
+    assert abs(math.radians(goal[2]) - base.yaw) <= worker.YAW_TOL
+    assert base.now < 40  # includes 2 s wake-up, final settling and the extra 3 s coast above
+
+
+@pytest.mark.parametrize("rpc_s", [0.012, 0.03])
+def test_command_period_includes_rpc_time(rpc_s):
+    base = Base()
+    starts = []
+    def send(*v):
+        starts.append(base.now)
+        base.sleep(rpc_s)
+        return base.send(*v)
+    controller = worker.Controller(base.feedback, send, lambda waking=False: None, threading.Event(),
+                                   0.3, math.radians(30), clock=lambda: base.now, sleep=base.sleep)
+    for _ in range(10):
+        controller._command(0.1, 0, 0)
+    # Adding a full 20 ms after a 30 ms RPC drops the old loop to 20 Hz; it should be ~33 Hz.
+    assert [b - a for a, b in zip(starts, starts[1:])] == pytest.approx([max(rpc_s, 0.02)] * 9)
+    assert controller.max_command_gap_s == pytest.approx(max(rpc_s, 0.02))
+
+
+def test_progress_logs_expose_command_and_feedback_without_flooding(capsys):
+    base = Base(yaw=0)
+    status, result = base.run(0.5, 0, 0)
+    assert status == "completed"
+    lines = [s for s in capsys.readouterr().out.splitlines() if "drive kind=" in s]
+    assert 2 <= len(lines) <= math.ceil(base.now / worker.PROGRESS_LOG_S) + 1
+    assert all("left=" in s and "observed=" in s and "vx=" in s and "send_ms=" in s and "gap_ms=" in s
+               for s in lines)
+    assert result["max_command_gap_s"] == pytest.approx(0.02)
