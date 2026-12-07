@@ -49,6 +49,10 @@ ACQUIRE_ATTEMPTS = 3       # set_third_speed_ctrl times out while idle motors wa
 # not enabled, brake; 116/1 is the always-present scheduler heartbeat.
 WAKE_CODES = frozenset({(2, 1), (2, 2), (2, 7), (116, 1)})
 WAKE_S = 2.0
+# Until the base is first seen moving, keep tolerating the wake codes for up to WAKE_MAX_S: on the
+# robot (958b99a) the brake code (2, 2) was still set 2 s after the first command and the move
+# failed without moving; the base usually starts 2.1-2.7 s after the first command.
+WAKE_MAX_S = 4.0
 
 
 def log(message):
@@ -124,6 +128,7 @@ class Controller:
     def run(self, x, y, yaw_deg, timeout_s):
         self.deadline = self.clock() + timeout_s
         self.driving_since = self.clock()
+        self.moved = False
         self.source = "localization" if self.feedback.pose("localization") else "odometry"
         try:
             self.start = self._read()
@@ -180,7 +185,8 @@ class Controller:
     def _read(self):
         if self.stop.is_set():
             raise Stopped("cancelled")
-        why = self.blocked(self.clock() - self.driving_since < WAKE_S)
+        elapsed = self.clock() - self.driving_since
+        why = self.blocked(elapsed < WAKE_S or (not self.moved and elapsed < WAKE_MAX_S))
         if why:
             raise Stopped(why)
         if self.clock() > self.deadline:
@@ -230,6 +236,7 @@ class Controller:
             if not measured and commanded_at is not None and first - left > tolerance / MOTION_FRACTION:
                 self.delay_s = now - commanded_at
                 measured = True
+                self.moved = True
             samples.append((now, left))
             while len(samples) > 2 and now - samples[1][0] >= VELOCITY_WINDOW_S:
                 samples.pop(0)

@@ -883,3 +883,53 @@ def test_translation_zeroes_about_one_centimetre_from_the_target(dead_s, goal):
     zero_at = next(c[0] for c in base.commands if not any(c[1:]))
     x, y = next((x, y) for now, x, y, *_ in base.trace if now >= zero_at)
     assert math.hypot(goal[0] - x, goal[1] - y) <= worker.POS_AIM + 0.002
+
+
+class WakingBase(Base):
+    """Base that reports the brake wake code and stays still until `wake_s` after the first command."""
+
+    def __init__(self, wake_s, late_code_at=None, **kwargs):
+        self.wake_s, self.late_code_at, self.first = wake_s, late_code_at, None
+        super().__init__(**kwargs)
+
+    def send(self, vx, vy, wz):
+        if self.first is None and (vx or vy or wz):
+            self.first = self.now
+        awake = self.first is not None and self.now - self.first >= self.wake_s
+        return super().send(*((vx, vy, wz) if awake else (0.0, 0.0, 0.0)))
+
+    def exceptions(self):
+        exceptions = worker.Exceptions()
+        late = self.late_code_at is not None and self.now >= self.late_code_at
+        waking = self.first is None or self.now - self.first < self.wake_s
+        codes = [(2, 2), (116, 1)] if waking or late else [(116, 1)]
+        exceptions.on_state(SimpleNamespace(robot_exception=SimpleNamespace(value=1 if waking or late else 0),
+                                            exceptions=[SimpleNamespace(exception_moudle=m, exception_code=c)
+                                                        for m, c in codes]))
+        return exceptions
+
+
+def _run_waking(base, x=0.3):
+    controller = worker.Controller(base.feedback, base.send,
+                                   lambda waking=False: base.exceptions().blocked(waking),
+                                   threading.Event(), 0.3, math.radians(30),
+                                   clock=lambda: base.now, sleep=base.sleep)
+    return controller.run(x, 0, 0, 120)
+
+
+def test_brake_wake_code_is_tolerated_until_the_base_moves():
+    # On the robot (958b99a) the brake code was still set 2 s after the first command.
+    status, result = _run_waking(WakingBase(wake_s=3.0))
+    assert status == "completed", result
+
+
+def test_wake_tolerance_ends_after_four_seconds_without_motion():
+    base = WakingBase(wake_s=10.0)
+    status, result = _run_waking(base)
+    assert status == "error" and result["stop_reason"].startswith("chassis_exception"), result
+    assert worker.WAKE_MAX_S <= base.now - base.first < worker.WAKE_MAX_S + 0.1
+
+
+def test_brake_code_after_the_base_moved_stops_the_move():
+    status, result = _run_waking(WakingBase(wake_s=0.5, late_code_at=2.5), x=1.0)
+    assert status == "error" and result["stop_reason"].startswith("chassis_exception"), result
