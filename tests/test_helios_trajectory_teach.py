@@ -12,7 +12,7 @@ import pytest
 from common.vendor_runtime import DriverBundle
 from rokae.helios.arm_teach import ArmTeach
 from rokae.helios.teach_inex import PLAN, TOPICS, TeachSession
-from rokae.helios.teach_servo import serve
+from rokae.helios.teach_servo import decode_reply, serve, servo_velocity_limits
 from rokae.helios.teach_store import TeachStore
 from rokae.helios.trajectory_data import Trajectory, trim_edges
 from rokae.helios.trajectory_teach import TrajectoryTeach
@@ -54,6 +54,7 @@ class SimRobot(Robot):
     sdk_online = True
     follow_commands = True
     fail_servo = False
+    bad_halt_reply = False
 
     @asynccontextmanager
     async def connect(self, url, side):
@@ -73,6 +74,8 @@ class SimRobot(Robot):
                 self.servo_side = side
             elif value in ("halt", "disown"):
                 self.servo_side = None
+                if value == "halt" and self.bad_halt_reply:
+                    raise RuntimeError("robot/halt truncated reply")
             elif self.fail_servo:
                 raise RuntimeError("servo disconnected")
             elif self.follow_commands:
@@ -225,7 +228,7 @@ def test_failed_or_cancelled_playback(rig, failure):
 
 
 @pytest.mark.parametrize("command", ["eof", "watchdog", "disown", "halt", "invalid"])
-def test_native_selected_arm_wire_and_shutdown(monkeypatch, capsys, command):
+def test_native_selected_arm_wire_and_shutdown(monkeypatch, tmp_path, capsys, command):
     from rokae.helios import teach_servo
     wire = SimpleNamespace(FMT_QUERY="<I", FMT_GET_SOFT_REP="<III4x7d7di4x", FMT_HALT="<II",
                            FMT_GET_MOTION_REP="<III4x42di4x", FMT_ROBOT_SET_MODE="<IIQ", FMT_ROBOT_SET_MODE_REP="<IIi", FMT_MOTION_REP="<IIIII",
@@ -235,16 +238,21 @@ def test_native_selected_arm_wire_and_shutdown(monkeypatch, capsys, command):
         calls.append((name, data))
         if name == "robot/get_soft_limits":
             return 0, struct.pack(wire.FMT_GET_SOFT_REP, 0,0,7,*pose(-90),*pose(90),0)
+        if name == "plan/get_servo_tune":
+            return 0, struct.pack("<II7di4x", 0, 0, .1, 1.35, .025, .75, 300, 75, 150, 0)
         if name == "robot/get_motion_limits":
-            return 0, struct.pack(wire.FMT_GET_MOTION_REP, 0,0,7,*([90]*42),0)
+            return 0, struct.pack(wire.FMT_GET_MOTION_REP, 0,0,7,*([2]*42),0)
         if name == "robot/set_mode":
             return 0, struct.pack(wire.FMT_ROBOT_SET_MODE_REP, 0,0,0)
-        return 0, struct.pack(wire.FMT_MOTION_REP, 0,0,0,0,0)
+        return 0, struct.pack(wire.FMT_MOTION_REP, 0,0,0,0,0) + bytes(4)
     def publish(channel, data):
         packets.append((channel, data))
         return 0
     client = SimpleNamespace(connect=lambda timeout_ms: 0, disconnect=lambda: None, call_rpc=rpc,
                              spin_once=lambda: None, publish=publish)
+    params = tmp_path / "motion_params.yaml"
+    params.write_text("left_arm_joint_max_vel_deg_s: [1,1,1,1,1,1,1]\n"
+                      "right_arm_joint_max_vel_deg_s: [40,40,70,80,60,60,60]\n")
     values = ["start", pose(5)]
     if command == "invalid":
         values.append(pose(99))
@@ -254,11 +262,12 @@ def test_native_selected_arm_wire_and_shutdown(monkeypatch, capsys, command):
     monkeypatch.setattr(teach_servo.select, "select", lambda *args: ([1] if command != "watchdog" or not packets else [], [], []))
     if command in ("watchdog", "invalid"):
         with pytest.raises((TimeoutError, ValueError)):
-            serve(client, wire, 2)
+            serve(client, wire, 2, params)
     else:
-        serve(client, wire, 2)
+        serve(client, wire, 2, params)
+    assert json.loads(capsys.readouterr().out.splitlines()[0])["velocity_deg_s"] == [40,40,70,75,60,60,60]
     assert calls[:3] == [("robot/get_soft_limits", struct.pack("<I",2)),
-                         ("robot/get_motion_limits", struct.pack("<I",2)),
+                         ("plan/get_servo_tune", struct.pack("<I",2)),
                          ("robot/set_mode", struct.pack("<IIQ",2,4,0))]
     assert calls[3:] == ([] if command == "disown" else [("robot/halt", struct.pack("<II",2,0))])
     [(topic, buf)] = packets
@@ -325,3 +334,38 @@ def test_speed_limit_checked_before_approach_and_scaled_by_rate(rig):
     done.clear()
     call("play", rate="0.5x", confirm=True)
     assert done.wait(2) and results[-1]["state"] == "completed"
+
+@pytest.mark.parametrize("primary_failure", [False, True])
+def test_bad_sdk_stop_ack_uses_confirmed_hmi_stop(rig, primary_failure):
+    robot, card, _, call, done, results = rig
+    robot.bad_halt_reply = True
+    robot.fail_servo = primary_failure
+    card.store.save_trajectory("left", "demo", [(0, pose(1)), (.15, pose(3))])
+    call("play", confirm=True)
+    assert done.wait(2)
+    assert ("robot/halt", {"part": 1, "brake_level": 0}) in robot.calls
+    if primary_failure:
+        assert results[0]["state"] == "error" and "servo disconnected" in results[0]["message"]
+    else:
+        assert results[0]["state"] == "completed"
+
+
+@pytest.mark.parametrize("payload", [b"", bytes(16), bytes(19)])
+def test_short_native_motion_reply_is_not_a_stop_ack(payload):
+    with pytest.raises(RuntimeError, match="robot/halt"):
+        decode_reply("robot/halt", "<IIIII", payload)
+
+
+def test_extended_halt_reply_preserves_rejection():
+    reply = struct.pack("<IIIII", 4, 1, 1, 9, 0) + bytes(8)
+    assert decode_reply("robot/halt", "<IIIII", reply)[2:4] == (1, 9)
+
+
+@pytest.mark.parametrize("axes", ["[40,40]", "[40,40,70,75,60,60,0]", "[true,40,70,75,60,60,60]",
+                                  "[.nan,40,70,75,60,60,60]"])
+def test_invalid_servo_axis_config_fails_closed(tmp_path, axes):
+    config = tmp_path / "motion_params.yaml"
+    config.write_text(f"left_arm_joint_max_vel_deg_s: {axes}")
+    tune = struct.pack("<II7di4x", 0, 0, .1, 1.35, .025, .75, 300, 75, 150, 0)
+    with pytest.raises(ValueError, match="left_arm_joint_max_vel"):
+        servo_velocity_limits(config, 1, tune)

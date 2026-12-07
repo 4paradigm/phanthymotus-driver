@@ -120,4 +120,4 @@ python scripts/check_service_yml.py rokae/helios
 | `timing=recorded`（默认） | 按原始时间线插值，以 100 Hz 向选定臂发送 iNex ServoJ 目标。`rate` 可选 `1x`、`0.5x`、`0.25x`。例如原来停 2 秒，半速时停 4 秒。 |
 | `timing=path` | 提取关节路点，由厂家规划器按 `speed_pct`（默认 5%）重新定速。录制时的等待时长不参与规划。 |
 
-两张示教卡共用控制锁，同一时刻只能启动一次拖动、录制或回放。录制直接读取 iNex 的 `joint/state` 实测反馈。按时间回放使用机身 iNex SDK 的 `robot/set_mode`、`plan/servo_cmd` 和单臂 `robot/halt`。部署清单将机身 SDK 目录 `/opt/phanthy-motus/vendor/inex-sdk` 和运行时标识文件 `/opt/inex/config/machine_id` 只读挂载到 Driver。SDK 在独立进程内连接与 HMI 同一主机的 7447 端口，回起点之前先核对两路七轴软限位，并将所选倍率下的逐轴峰值速度与原厂当前关节规划速度上限比较。超限时会给出关节号、所需速度与上限，可降低倍率或选择路径模式。路径回放使用原厂 WebSocket 路点接口。
+两张示教卡共用控制锁，同一时刻只能启动一次拖动、录制或回放。录制直接读取 iNex 的 `joint/state` 实测反馈。按时间回放使用机身 iNex SDK 的 `robot/set_mode`、`plan/servo_cmd` 和单臂 `robot/halt`。部署清单将机身 SDK 目录 `/opt/phanthy-motus/vendor/inex-sdk`、运行时标识文件 `/opt/inex/config/machine_id` 和运动配置 `/opt/inex/config/robot/motion_params.yaml` 只读挂载到 Driver。SDK 在独立进程内连接与 HMI 同一主机的 7447 端口，回起点之前先核对两路七轴软限位。Driver 从 `motion_params.yaml` 读取所选臂的七轴速度上限，并用厂家 `plan/get_servo_tune` 返回的 ServoJ 速度上限逐轴取小值，再校验所选倍率下的七轴峰值速度。5% 回起点只作用于原厂路点规划。超限时会给出关节号、所需速度与上限，可降低倍率或选择路径模式。路径回放使用原厂 WebSocket 路点接口。

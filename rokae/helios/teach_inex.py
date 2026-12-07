@@ -78,7 +78,7 @@ class TeachSession:
             if msg.get("error") is not None:
                 raise RuntimeError(f"{method}: {msg['error']}")
             reply = msg.get("result")
-            if not isinstance(reply, dict) or reply.get("status", 0) != 0 or reply.get("reject_reason", 0) != 0:
+            if not isinstance(reply, dict) or any(reply.get(k, 0) != 0 for k in ("status", "reject_reason", "error_code")):
                 raise RuntimeError(f"{method}: {reply}")
             return reply
         raise TimeoutError(f"{method} 应答超时")

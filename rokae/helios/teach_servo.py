@@ -12,6 +12,8 @@ import sys
 import time
 from urllib.parse import urlsplit
 
+import yaml
+
 
 PERIOD = 0.01
 
@@ -73,7 +75,34 @@ async def native_servo(url, part, snapshot):
             await proc.wait()
 
 
-def serve(client, wire, part):
+def servo_velocity_limits(params_path, part, tune_reply):
+    # iNex PlanServoTuneRep: status, reject, seven doubles, error_code, padding.
+    status, reject, _, _, _, _, _, runtime_max, _, error = decode_reply(
+        "plan/get_servo_tune", "<II7di4x", tune_reply)
+    if status or reject or error or not math.isfinite(runtime_max) or runtime_max <= 0:
+        raise RuntimeError("iNex ServoJ 调参查询失败或速度上限无效")
+    key = {1: "left_arm", 2: "right_arm"}[part] + "_joint_max_vel_deg_s"
+    try:
+        # Some vendor files contain non-UTF-8 comments. Only numeric axes are accepted.
+        config = yaml.safe_load(params_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise RuntimeError("无法读取 iNex motion_params.yaml，请检查机身运动配置的只读挂载") from exc
+    values = config.get(key) if isinstance(config, dict) else None
+    if (not isinstance(values, list) or len(values) != 7
+            or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in values)):
+        raise ValueError(f"iNex {key} 必须包含七个正的有限速度")
+    return [min(limit, runtime_max) for limit in values]
+
+
+def decode_reply(method, fmt, data):
+    # SDK examples decode the documented prefix; newer firmware can append fields.
+    required = struct.calcsize(fmt)
+    if len(data) < required:
+        raise RuntimeError(f"{method} 回包截断：收到 {len(data)} 字节，至少需要 {required} 字节")
+    return struct.unpack_from(fmt, data)
+
+
+def serve(client, wire, part, params_path=Path("/opt/helios-motion-params.yaml")):
     def rpc(method, fmt, *args):
         rc, data = client.call_rpc(method, struct.pack(fmt, *args), 1000)
         if rc != 0:
@@ -82,7 +111,7 @@ def serve(client, wire, part):
 
     def halt():
         reply = rpc("robot/halt", wire.FMT_HALT, part, 0)
-        _, _, status, reject, _ = struct.unpack(wire.FMT_MOTION_REP, reply)
+        _, _, status, reject, _ = decode_reply("robot/halt", wire.FMT_MOTION_REP, reply)
         if status or reject:
             raise RuntimeError(f"robot/halt 被拒绝 {status}/{reject}")
 
@@ -102,15 +131,12 @@ def serve(client, wire, part):
             except RuntimeError:
                 if attempt == 2:
                     raise
-        values = struct.unpack(wire.FMT_GET_SOFT_REP, data)
+        values = decode_reply("robot/get_soft_limits", wire.FMT_GET_SOFT_REP, data)
         if values[:3] != (0, 0, 7) or values[-1]:
             raise RuntimeError("iNex SDK 读取七轴软限位失败")
         low, high = values[3:10], values[10:17]
-        data = rpc("robot/get_motion_limits", wire.FMT_QUERY, part)
-        motion = struct.unpack(wire.FMT_GET_MOTION_REP, data)
-        velocities = motion[3:10]
-        if motion[:3] != (0, 0, 7) or motion[-1] or not all(math.isfinite(v) and v > 0 for v in velocities):
-            raise RuntimeError("iNex SDK 读取七轴规划速度上限失败")
+        tune = rpc("plan/get_servo_tune", wire.FMT_QUERY, part)
+        velocities = servo_velocity_limits(params_path, part, tune)
         print(json.dumps({"min_deg": low, "max_deg": high, "velocity_deg_s": velocities},
                          allow_nan=False), flush=True)
         while True:
@@ -128,7 +154,7 @@ def serve(client, wire, part):
             if command == "start" and not armed:
                 armed = True  # A timed-out mode change can still have reached the controller.
                 data = rpc("robot/set_mode", wire.FMT_ROBOT_SET_MODE, part, wire.PLAN_MODE_SERVO_J, 0)
-                if any(struct.unpack(wire.FMT_ROBOT_SET_MODE_REP, data)):
+                if any(decode_reply("robot/set_mode", wire.FMT_ROBOT_SET_MODE_REP, data)):
                     raise RuntimeError("原厂拒绝切入 ServoJ")
             elif command == "halt" and armed:
                 halt()

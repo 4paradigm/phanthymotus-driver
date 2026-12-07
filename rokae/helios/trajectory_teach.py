@@ -157,7 +157,7 @@ class TrajectoryTeach(TeachingCard):
                 for axis, (peak, limit) in enumerate(zip(preview["peak_speed_deg_s"], pipe.velocity_limits), 1):
                     if peak * RATES[rate] > limit + 1e-6:
                         raise ValueError(f"J{axis} 按 {rate} 需要 {peak * RATES[rate]:.2f}°/s，"
-                                         f"超过当前关节规划上限 {limit:.2f}°/s，请选择更慢倍率或路径模式")
+                                         f"超过所选臂 ServoJ 的 J{axis} 速度上限 {limit:.2f}°/s")
                 if not await self.approach(session, trace, report):
                     return {"state": "cancelled"}
                 return await self.stream(session, pipe, trace, RATES[rate], report)
@@ -241,17 +241,21 @@ class TrajectoryTeach(TeachingCard):
                 with suppress(asyncio.CancelledError):
                     await watch
             finally:
-                if session.owned:
-                    try:
-                        await pipe.command("halt")
-                        await session.wait_stopped()
-                    except Exception:
-                        if session.owned:
-                            await session.halt()
-                            await session.profile(1)
-                        else:
-                            await pipe.command("disown")
-                        raise
-                    await session.profile(1)
-                else:
-                    await pipe.command("disown")
+                await self.stop_servo(session, pipe)
+
+    @staticmethod
+    async def stop_servo(session, pipe):
+        if not session.owned:
+            await pipe.command("disown")
+            return
+        try:
+            await pipe.command("halt")
+            await session.wait_stopped()
+        except Exception as exc:
+            if not session.owned:
+                await pipe.command("disown")
+                raise
+            # A lost or malformed ACK does not prove a stop. Confirm through the HMI.
+            print(f"[trajectory_teach] SDK halt: {exc}; verifying via HMI", flush=True)
+            await session.halt()
+        await session.profile(1)

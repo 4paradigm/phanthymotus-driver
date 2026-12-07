@@ -11,6 +11,7 @@ rokae-helios:
     - /opt/phanthy-motus/data/helios-arm-teach:/var/lib/helios-teach
     - /opt/phanthy-motus/data/certs/cert.pem:/opt/helios-core-cert.pem:ro
     - /opt/phanthy-motus/vendor/inex-sdk:/opt/helios-inex-sdk:ro
+    - /opt/inex/config/robot/motion_params.yaml:/opt/helios-motion-params.yaml:ro
     - /opt/inex/config/machine_id:/opt/helios-machine-id:ro
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
   environment:
