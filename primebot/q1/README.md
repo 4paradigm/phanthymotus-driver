@@ -81,6 +81,12 @@ The shared `sdk_network.vendor_node` keeps vendor DDS configuration inside
 the battery reader and speech worker processes. It preserves
 `Q1_FASTDDS_PROFILE`; with `Q1_ROBOT_IP` set, it checks a direct, active wired
 route and creates a temporary profile restricted to that local address.
+The wired-route check runs `ip -j -4 route get`; the image explicitly installs
+`iproute2` to provide that command instead of assuming the base image includes
+it. Image checks must exercise a route lookup as well as SDK imports; in an
+isolated container, `sdk_network.wired_address("127.0.0.1")` must return `None`
+without contacting the robot. Run this check against the newly rebuilt image
+after changing dependencies; a successful build or SDK import is insufficient.
 For an existing external-Orin deployment, **retain its current network
 environment**, especially `Q1_ROBOT_IP`; deploying a new image must not erase
 the site's environment or unrelated cards. No hostname or management-network
