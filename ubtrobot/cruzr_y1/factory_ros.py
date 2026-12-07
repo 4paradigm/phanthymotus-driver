@@ -157,7 +157,7 @@ class FactorySensors:
                                                        (base+'/info', 'sensor_msgs/CameraInfo')],
                                           lambda msg: image_frame(msg, stream), throttle_ms=167)
                 else:
-                    reader = Subscription(self.url, [('/mc/joint_states', 'sensor_msgs/JointState')], joint_sample)
+                    reader = Subscription(self.url, [('/mc/joint_states', 'sensor_msgs/JointState')], joint_sample, throttle_ms=33)
                 self.readers[key] = reader.start()
         return {'streams': [stream], 'read_only': True}
 

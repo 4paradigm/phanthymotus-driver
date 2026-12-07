@@ -27,7 +27,7 @@ plugins:
     enabled: true
   joints:
     enabled: true
-    hz: 10
+    hz: 30
   imu:
     enabled: true
     hz: 30

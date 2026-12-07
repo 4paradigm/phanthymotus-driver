@@ -120,7 +120,7 @@ class PublicInterfaces(unittest.TestCase):
             factory=FactorySensors()
             factory.start('camera-head-rgbd','color');factory.start()
         self.assertEqual(167,factory.readers[('camera-head-rgbd','color')].throttle_ms)
-        self.assertEqual(100,factory.readers[('joints','')].throttle_ms)
+        self.assertEqual(33,factory.readers[('joints','')].throttle_ms)
         reader=factory.readers[('camera-head-rgbd','color')]
         reader.latest={'timing':{'source_stamp_ns':1}};reader.received=time.monotonic()
         out=reader.snapshot()

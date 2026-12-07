@@ -602,7 +602,7 @@ class JointsSensorPlugin(_JsonSensorPlugin):
     DESCRIPTION = "Y1 实测关节双输出：JointState JSON 与基于真实 URDF 的关节图；角度 rad、升降 m。"
 
     def __init__(self, config, namespace, worker, ros2, model=None):
-        super().__init__(config, namespace, worker, ros2)
+        super().__init__({'hz': 30, **config}, namespace, worker, ros2)
         self._model = model
         self._source_joint_stamp = None
         self._subscribed = False
