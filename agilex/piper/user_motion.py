@@ -229,13 +229,14 @@ def _status(driver):
 
 def send_target(driver, target, speed, kind, require_permission, *, hold=False,
                 motion_mode='linear', require_path_permission=None, on_submission=lambda: None,
-                on_target_submission=lambda: None):
+                on_target_submission=lambda: None, check_cancelled=None):
     """Stop and the final cancellation check share the same submission lock."""
+    check_cancelled = check_cancelled or driver._check_cancelled
     if motion_mode not in {'linear', 'point_to_point'} or kind != 'pose' and motion_mode != 'linear':
         raise ValueError('Invalid motion path.')
     with driver._send_lock:
         if not hold:
-            driver._check_cancelled()
+            check_cancelled()
         require_permission()
         ready_state = checked_state(driver, ready=True)
         if kind == 'pose' and not hold:
@@ -261,7 +262,7 @@ def send_target(driver, target, speed, kind, require_permission, *, hold=False,
         # Permission can be revoked during the mode submission.
         require_permission()
         if not hold:
-            driver._check_cancelled()
+            check_cancelled()
         final_state = checked_state(driver, ready=True)
         if kind == 'pose' and not hold:
             cartesian_start_check(driver, final_state)
@@ -278,8 +279,10 @@ def send_target(driver, target, speed, kind, require_permission, *, hold=False,
 
 def execute_target(driver, target, speed, kind, *, require_permission, report=lambda data: None,
                    tcp_offset=None, tip_goal=None, clock=time.monotonic, sleep=time.sleep,
-                   motion_mode='linear', require_path_permission=None, boundary_settling=False):
+                   motion_mode='linear', require_path_permission=None, boundary_settling=False,
+                   check_cancelled=None):
     """Submit one SDK trajectory; require fresh post-submission stable arrival."""
+    check_cancelled = check_cancelled or driver._check_cancelled
     checked_state(driver, ready=True)
     if kind == 'pose':
         end_pose(driver)
@@ -299,15 +302,16 @@ def execute_target(driver, target, speed, kind, *, require_permission, report=la
         nonlocal target_attempted
         target_attempted = True
     try:
-        driver._check_cancelled()
+        check_cancelled()
         require_permission()
         sent_at = send_target(driver, target, speed, kind, require_permission,
                              motion_mode=motion_mode, require_path_permission=require_path_permission,
-                             on_submission=submitted, on_target_submission=target_started)
+                             on_submission=submitted, on_target_submission=target_started,
+                             check_cancelled=check_cancelled)
         target_submitted = True
         deadline, stable_since = clock()+MOVEMENT_TIMEOUT_SECONDS, None
         while clock() < deadline:
-            driver._check_cancelled()
+            check_cancelled()
             require_permission()
             if motion_mode == 'point_to_point':
                 require_path_permission()
@@ -348,7 +352,7 @@ def execute_target(driver, target, speed, kind, *, require_permission, report=la
             if arrived:
                 stable_since = clock() if stable_since is None else stable_since
                 if clock()-stable_since >= .5:
-                    driver._check_cancelled()
+                    check_cancelled()
                     require_permission()
                     result = {'executed': True, 'target_kind': kind, 'target': values, 'actual': actual,
                               'motion_mode': path,

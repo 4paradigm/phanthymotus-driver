@@ -51,6 +51,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
     def stop(self):
         super().stop()
         self.completions.wait()
+        self.teach.close()
 
     def return_preset(self):
         # Only an explicitly recorded new preset overrides the SDK zero target.

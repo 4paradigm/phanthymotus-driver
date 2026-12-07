@@ -1,10 +1,13 @@
-"""Single-arm teaching recordings and guarded joint waypoint playback."""
+"""Teaching recordings and guarded waypoint playback for one PiPER or a pair."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import os
+from pathlib import Path
 import re
 import tempfile
 import threading
@@ -14,6 +17,7 @@ from common.vendor_runtime import action_schema, tool
 from agilex.piper.control import healthy, mode_name
 from agilex.piper.intent_motion import checked_state, fresh
 from agilex.piper.path_capability import adapter_serial
+from agilex.piper.runtime import PiperRuntime
 from agilex.piper.user_motion import (
     JOINT_ARRIVAL_TOLERANCE_DEG,
     MOVEMENT_TIMEOUT_SECONDS,
@@ -24,6 +28,7 @@ from agilex.piper.user_motion import (
 
 
 TEACH = 'piper_teach'
+SIDES = ('left', 'right')
 SAMPLE_SECONDS = .2
 MAX_SAMPLE_GAP_SECONDS = .5
 RECORD_SECONDS = 30
@@ -32,11 +37,11 @@ PLAY_SECONDS = 240
 PLAY_SPEED_PERCENT = 1
 TRAJECTORY_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
 ACTIONS = {
-    'start_trajectory': ('Start recording', ['trajectory'], 'Record after entering drag teaching on the arm.'),
-    'stop_trajectory': ('Save recording', [], 'Save the recording. Exit drag teaching on the arm.'),
-    'list_trajectories': ('List trajectories', [], 'List saved trajectories for this arm.'),
+    'start_trajectory': ('Start recording', ['trajectory'], 'Record the selected arms in drag teaching.'),
+    'stop_trajectory': ('Save recording', [], 'Save the recording. Exit drag teaching on the selected arms.'),
+    'list_trajectories': ('List trajectories', [], 'List saved recordings and their arms.'),
     'delete_trajectory': ('Delete trajectory', ['trajectory'], 'Delete a saved trajectory.'),
-    'preview_playback': ('Check playback start', ['trajectory'], 'Compare the current arm with the saved start pose.'),
+    'preview_playback': ('Check playback start', ['trajectory'], 'Compare each recorded arm with its saved start pose.'),
     'play': ('Play', ['trajectory', 'workspace_clear'], 'Replay at low speed. Use Check playback start first.'),
     'pause': ('Pause', [], 'Pause at the next confirmed waypoint. Use Stop to interrupt a move.'),
     'resume': ('Resume', [], 'Continue from a confirmed pause.'),
@@ -51,7 +56,7 @@ ACTIONS = {
 @dataclass
 class Recording:
     name: str
-    source: dict
+    sources: dict
     started_at: float = field(default_factory=time.monotonic)
     point_count: int = 1
     finish: threading.Event = field(default_factory=threading.Event)
@@ -82,7 +87,7 @@ def confirm_workspace(value):
 class TeachCard:
     def __init__(self, runtime):
         self.runtime = runtime
-        self.source = runtime.config.get('can_interface', 'can0')
+        self.primary_side, self.arms = self._configure_arms(runtime)
         self.directory = runtime.data_dir / 'teach'
         self.lock = threading.Lock()
         self.recording = None
@@ -90,13 +95,55 @@ class TeachCard:
         self.playback = {'state': 'idle'}
 
     @staticmethod
-    def get_tool():
-        schema = action_schema({name: (params, description) for name, (_, params, description) in ACTIONS.items()}, {
+    def _configure_arms(runtime):
+        settings = runtime.config.get('teach', {})
+        if not isinstance(settings, dict) or set(settings) - {'primary_side', 'secondary'}:
+            raise ValueError('teach accepts primary_side and secondary.')
+        primary = settings.get('primary_side', 'left')
+        if primary not in SIDES:
+            raise ValueError('teach.primary_side must be left or right.')
+        arms = {primary: runtime}
+        secondary = settings.get('secondary')
+        if secondary is None:
+            return primary, arms
+        if runtime.config.get('can_transport', 'socketcan') != 'socketcan':
+            raise ValueError('Dual-arm Teach requires SocketCAN.')
+        if not isinstance(secondary, dict) or set(secondary) - {'can_interface', 'data_dir', 'joint_limits_deg'}:
+            raise ValueError('teach.secondary accepts can_interface, data_dir and joint_limits_deg.')
+        interface, data_dir = secondary.get('can_interface'), secondary.get('data_dir')
+        if (not isinstance(interface, str) or not re.fullmatch(r'[\w.-]{1,15}', interface, re.ASCII)
+                or interface == runtime.config.get('can_interface', 'can0')):
+            raise ValueError('teach.secondary requires a distinct CAN interface.')
+        if not isinstance(data_dir, str) or not data_dir.strip() or Path(data_dir).resolve() == runtime.data_dir.resolve():
+            raise ValueError('teach.secondary requires a distinct arm data directory.')
+        peer = {**runtime.config, **secondary}
+        other = next(side for side in SIDES if side != primary)
+        arms[other] = PiperRuntime(peer, driver_factory=runtime.factory)
+        return primary, arms
+
+    def close(self):
+        if len(self.arms) == 2 and self.runtime.gate.acquire(timeout=2):
+            try:
+                for side, arm in self.arms.items():
+                    if side != self.primary_side:
+                        arm.stop()
+            finally:
+                self.runtime.gate.release()
+
+    def get_tool(self):
+        actions = {name: (params, description) for name, (_, params, description) in ACTIONS.items()}
+        schema = action_schema(actions, {
             'trajectory': {'type': 'string', 'title': 'Trajectory name', 'maxLength': 64,
                            'description': 'Use lowercase letters, digits, hyphens or underscores.'},
             'workspace_clear': {'type': 'boolean', 'title': 'Confirm workspace is clear',
                                 'enum': [False, True], 'default': False},
         })
+        if len(self.arms) == 2:
+            schema['properties']['arm'] = {'type': 'string', 'title': 'Arms to record', 'default': 'both',
+                                           'enum': ['both', *SIDES],
+                                           'oneOf': [{'const': name, 'title': name.capitalize()}
+                                                     for name in ('both', *SIDES)]}
+            schema['x-action-params']['start_trajectory']['params'] = ['trajectory', 'arm']
         labels = [{'const': name, 'title': title} for name, (title, _, _) in ACTIONS.items()]
         schema['properties']['action'].update(default='status', oneOf=labels)
         schema.update({
@@ -110,7 +157,7 @@ class TeachCard:
     def dispatch(self, action, args):
         if action not in ACTIONS:
             raise ValueError('Unknown Teach action.')
-        unknown = set(args) - {'action', '_tool_name', 'instance_id', 'trajectory', 'workspace_clear'}
+        unknown = set(args) - {'action', '_tool_name', 'instance_id', 'trajectory', 'workspace_clear', 'arm'}
         if action == 'info' and args.get('input_topic') == '':
             unknown.discard('input_topic')
         if unknown:
@@ -139,7 +186,7 @@ class TeachCard:
             stopped = self.runtime.request_stop(TEACH, close_card=False)
             return {**stopped, 'state': 'stopping' if stopped['operation_stopping'] else 'idle'}
         if action == 'start_trajectory':
-            return self._start_recording(name)
+            return self._start_recording(name, self._selection(args.get('arm')))
         if action == 'stop_trajectory':
             return self._finish_recording()
         if action in {'pause', 'resume'}:
@@ -152,6 +199,7 @@ class TeachCard:
             return {'state': 'deleted', 'trajectory': name}
         with self.lock:
             return deepcopy({'state': 'idle' if self.runtime.closed or TEACH in self.runtime.stopped_cards else 'ready',
+                    'arms': {side: self._interface(side) for side in self.arms},
                     'recording': self._recording_status(),
                     'playback': dict(self.playback),
                     'last_action': self.runtime.last_actions.get(TEACH)})
@@ -161,35 +209,58 @@ class TeachCard:
         if job is None:
             return self.last_recording
         return {'state': 'saving' if job.finish.is_set() else 'recording', 'trajectory': job.name,
-                'points': job.point_count, 'elapsed_seconds': round(time.monotonic() - job.started_at, 1),
-                'max_seconds': RECORD_SECONDS}
+                'arms': list(job.sources), 'points': job.point_count,
+                'elapsed_seconds': round(time.monotonic() - job.started_at, 1), 'max_seconds': RECORD_SECONDS}
+
+    def _selection(self, selection):
+        if selection in (None, ''):
+            return tuple(sorted(self.arms))
+        if selection == 'both' and len(self.arms) == 2:
+            return SIDES
+        if isinstance(selection, str) and selection in self.arms:
+            return (selection,)
+        raise ValueError('Select an arm configured for Teach.')
+
+    def _interface(self, side):
+        return self.arms[side].config.get('can_interface', 'can0')
+
+    def _connect(self, side):
+        return self.arms[side].connected(cancel_event=self.runtime.cancel)
 
     def _path(self, name):
         if not isinstance(name, str) or not TRAJECTORY_NAME.fullmatch(name):
             raise ValueError('Use 1–64 lowercase letters, digits, hyphens or underscores, starting with a letter or digit.')
         return self.directory / f'{name}.json'
 
-    def _source(self):
-        return {'can_interface': self.source, 'adapter_serial': adapter_serial(self.source)}
+    def _source(self, side=None):
+        interface = self._interface(side or self.primary_side)
+        return {'can_interface': interface, 'adapter_serial': adapter_serial(interface)}
 
     @staticmethod
     def _summary(name, record):
-        return {'trajectory': name, 'recorded_at': record['recorded_at'], 'points': len(record['points']),
+        return {'trajectory': name, 'recorded_at': record['recorded_at'], 'arms': list(record['sources']),
+                'points': len(record['points']),
                 'duration_seconds': round(record['points'][-1][0], 2)}
 
     def _load(self, path):
         if path.is_symlink() or path.stat().st_size > 128 * 1024:
             raise ValueError('Invalid trajectory file.')
         record = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(record, dict) or record.get('version') != 1 or record.get('source') != self._source():
-            raise ValueError('The trajectory does not belong to this PiPER CAN adapter and interface.')
+        if not isinstance(record, dict) or record.get('version') not in (1, 2):
+            raise ValueError('Invalid trajectory version.')
+        sources = {self.primary_side: record.get('source')} if record['version'] == 1 else record.get('sources')
+        if (not isinstance(sources, dict) or not sources
+                or any(side not in self.arms or source != self._source(side) for side, source in sources.items())):
+            raise ValueError('The trajectory does not match the configured PiPER CAN adapter and interface for each arm.')
+        record['sources'] = {side: sources[side] for side in sorted(sources)}
         points = record.get('points')
         if (not isinstance(record.get('recorded_at'), str) or not isinstance(points, list)
                 or not 2 <= len(points) <= MAX_POINTS):
             raise ValueError('Invalid trajectory metadata.')
         previous = None
+        width = 1 + 6 * len(sources)
         for point in points:
-            elapsed, *_ = vector(point, 7, 'Timestamp and joint angles')
+            elapsed, *_ = vector(point, width, 'Timestamp and joint angles')
             valid_gap = elapsed == 0 if previous is None else 0 < elapsed - previous <= MAX_SAMPLE_GAP_SECONDS
             if not valid_gap or elapsed > RECORD_SECONDS:
                 raise ValueError('Invalid trajectory sample times or a gap over 0.5 seconds.')
@@ -235,22 +306,23 @@ class TeachCard:
     def _teaching(state):
         return mode_name(state) == 'teaching' and state.teach_status.startswith('START_RECORD')
 
-    def _start_recording(self, name):
+    def _start_recording(self, name, sides):
         reservation = self.runtime.operation(TEACH, 'start_trajectory')
         reservation.__enter__()
         started = False
         try:
             if os.path.lexists(self._path(name)):
                 raise ValueError('This trajectory name already exists.')
-            driver = self.runtime.connected(cancel_event=self.runtime.cancel)
-            state = self._record_state(driver)
-            if not self._teaching(state):
-                raise RuntimeError('Enter drag teaching on the PiPER first, then start recording.')
-            bounds = driver.joint_bounds_deg()
-            initial = _joint_point(state.joints_deg, bounds)
-            job = Recording(name, self._source())
+            drivers = {side: self._connect(side) for side in sides}
+            states = {side: self._record_state(driver) for side, driver in drivers.items()}
+            missing = [side for side, state in states.items() if not self._teaching(state)]
+            if missing:
+                raise RuntimeError(f'Enter drag teaching on the PiPER first. Waiting for: {", ".join(missing)}.')
+            bounds = {side: driver.joint_bounds_deg() for side, driver in drivers.items()}
+            initial = self._sample(0, states, bounds)
+            job = Recording(name, {side: self._source(side) for side in sides})
             worker = threading.Thread(target=self._record, daemon=True, name=f'{TEACH}-record',
-                                      args=(job, reservation, driver, bounds, state.feedback_time, initial))
+                                      args=(job, reservation, drivers, bounds, states, initial))
             with self.runtime.lifecycle, self.lock:
                 if self.runtime.cancel.is_set():
                     raise RuntimeError('Recording cancelled before it started.')
@@ -261,14 +333,19 @@ class TeachCard:
                 finally:
                     if not started:
                         self.recording = None
-            return {'state': 'recording', 'trajectory': name}
+            return {'state': 'recording', 'trajectory': name, 'arms': list(sides)}
         finally:
             if not started:
                 reservation.__exit__(None, None, None)
 
-    def _record(self, job, reservation, driver, bounds, stamp, initial):
+    @staticmethod
+    def _sample(elapsed, states, bounds):
+        return [elapsed, *(q for side, state in states.items() for q in _joint_point(state.joints_deg, bounds[side]))]
+
+    def _record(self, job, reservation, drivers, bounds, states, initial):
         result = {'state': 'failed', 'trajectory': job.name, 'reason': 'Recording did not finish.'}
-        points = [[0, *initial]]
+        points = [initial]
+        stamps = {side: state.feedback_time for side, state in states.items()}
         recorded_at = datetime.now(timezone.utc).isoformat(timespec='seconds')
         end_reason = 'saved'
         try:
@@ -277,27 +354,31 @@ class TeachCard:
                 if elapsed > RECORD_SECONDS or len(points) >= MAX_POINTS:
                     end_reason = 'duration_limit'
                     break
-                state = self._record_state(driver)
-                if not self._teaching(state):
-                    if state.teach_status.startswith(('DISABLED', 'STOP_RECORDING')) and mode_name(state) != 'other':
-                        end_reason = 'teaching_ended'
-                        break
-                    raise RuntimeError('The controller left recording in an unexpected state.')
-                if (state.feedback_time < stamp or state.feedback_time - stamp > MAX_SAMPLE_GAP_SECONDS
+                states = {side: self._record_state(driver) for side, driver in drivers.items()}
+                exited = [side for side, state in states.items() if not self._teaching(state)]
+                gaps = {side: state.feedback_time - stamps[side] for side, state in states.items()}
+                if (any(gap < 0 or gap > MAX_SAMPLE_GAP_SECONDS for gap in gaps.values())
                         or elapsed - points[-1][0] > MAX_SAMPLE_GAP_SECONDS):
                     raise RuntimeError('Joint feedback was interrupted. The recording was discarded.')
-                if state.feedback_time > stamp:
-                    points.append([elapsed, *_joint_point(state.joints_deg, bounds)])
-                    stamp = state.feedback_time
+                if exited:
+                    for side in exited:
+                        state = states[side]
+                        if not state.teach_status.startswith(('DISABLED', 'STOP_RECORDING')) or mode_name(state) == 'other':
+                            raise RuntimeError(f'The {side} arm left recording in an unexpected state.')
+                    end_reason = 'teaching_ended'
+                    break
+                if all(gap > 0 for gap in gaps.values()):
+                    points.append(self._sample(elapsed, states, bounds))
+                    stamps = {side: state.feedback_time for side, state in states.items()}
                     with self.lock:
                         job.point_count = len(points)
             if self.runtime.cancel.is_set():
                 raise RuntimeError('Recording cancelled.')
             if len(points) < 2:
                 raise RuntimeError('Record at least two fresh joint samples before saving.')
-            if self._source() != job.source:
-                raise RuntimeError('The CAN adapter changed during recording.')
-            record = {'version': 1, 'source': job.source, 'recorded_at': recorded_at, 'points': points}
+            if any(self._source(side) != source for side, source in job.sources.items()):
+                raise RuntimeError('A CAN adapter changed during recording.')
+            record = {'version': 2, 'sources': job.sources, 'recorded_at': recorded_at, 'points': points}
             self._publish(job.name, record)
             result = {'state': 'recorded', 'end_reason': end_reason, **self._summary(job.name, record)}
         except (RuntimeError, ValueError, OSError) as exc:
@@ -329,21 +410,23 @@ class TeachCard:
             return dict(self.playback)
 
     @staticmethod
-    def _waypoints(driver, record):
+    def _waypoints(driver, record, side):
         bounds = driver.joint_bounds_deg()
-        return [_joint_point(point[1:], bounds) for point in record['points']]
+        start = 1 + 6 * list(record['sources']).index(side)
+        return [_joint_point(point[start:start + 6], bounds) for point in record['points']]
 
-    def _preview_playback(self, name):
-        result = {'trajectory': name, 'motion_enabled': self.runtime.motion_enabled,
-                  'tolerance_deg': JOINT_ARRIVAL_TOLERANCE_DEG}
+    def _preview_arm(self, record, side):
+        result = {'motion_enabled': self.runtime.motion_enabled, 'tolerance_deg': JOINT_ARRIVAL_TOLERANCE_DEG}
         blockers = []
         try:
-            record = self._load(self._path(name))
-            with self.runtime.connection_lock:
-                driver = self.runtime.driver
+            arm = self.arms[side]
+            with arm.connection_lock:
+                driver = arm.driver
+                if driver is None and side != self.primary_side and not self.runtime.closed and not self.runtime.gate.locked():
+                    driver = arm.connected()
                 if self.runtime.closed or driver is None:
                     raise RuntimeError('Waiting for live arm feedback.')
-                waypoints = self._waypoints(driver, record)
+                waypoints = self._waypoints(driver, record, side)
                 state = checked_state(driver, ready=True)
                 try:
                     require_controller_idle(driver)
@@ -364,24 +447,75 @@ class TeachCard:
                 'max_difference_deg': round(difference, 3), 'current_joints_deg': current,
                 'start_joints_deg': start, 'points': len(waypoints)}
 
-    def _waypoint_ready(self, driver, expected, deadline):
+    def _preview_playback(self, name):
+        try:
+            record = self._load(self._path(name))
+        except (OSError, ValueError) as exc:
+            return {'trajectory': name, 'state': 'unavailable', 'reason': str(exc)}
+        arms = {side: self._preview_arm(record, side) for side in record['sources']}
+        if len(arms) == 1:
+            return {'trajectory': name, 'arm': next(iter(arms)), **next(iter(arms.values()))}
+        statuses = {arm['state'] for arm in arms.values()}
+        state = 'unavailable' if 'unavailable' in statuses else 'blocked' if 'blocked' in statuses else 'ready'
+        return {'trajectory': name, 'state': state, 'arms': arms,
+                'at_start': all(arm.get('at_start', False) for arm in arms.values())}
+
+    def _waypoint_ready(self, drivers, expected, deadline):
         while time.monotonic() < deadline:
             if self.runtime.cancel.is_set():
                 raise RuntimeError('Playback cancelled.')
             self.runtime.require_motion_permission()
-            driver._check_cancelled()
-            state = checked_state(driver, ready=True)
-            require_controller_idle(driver)
-            difference = _joint_error(state.joints_deg, expected)
-            if difference > JOINT_ARRIVAL_TOLERANCE_DEG:
-                raise RuntimeError(f'The arm differs from the expected waypoint by {difference:.3f}°. '
-                                   f'Allowed difference: {JOINT_ARRIVAL_TOLERANCE_DEG:g}°.')
+            for side, driver in drivers.items():
+                driver._check_cancelled()
+                state = checked_state(driver, ready=True)
+                require_controller_idle(driver)
+                difference = _joint_error(state.joints_deg, expected[side])
+                if difference > JOINT_ARRIVAL_TOLERANCE_DEG:
+                    raise RuntimeError(f'The {side} arm differs from the expected waypoint by {difference:.3f}°. '
+                                       f'Allowed difference: {JOINT_ARRIVAL_TOLERANCE_DEG:g}°.')
             with self.lock:
                 if self.playback['state'] == 'playing':
                     return
                 self.playback['state'] = 'paused'
             self.runtime.cancel.wait(.1)
         raise RuntimeError('Playback exceeded its time limit.')
+
+    def _move_round(self, drivers, expected, targets, executor):
+        changed = [side for side, target in targets.items() if not _near(expected[side], target)]
+        failed = threading.Event()
+
+        def move(side):
+            driver = drivers[side]
+
+            def check_cancelled():
+                if self.runtime.cancel.is_set() or failed.is_set():
+                    raise RuntimeError('Teach playback was stopped.')
+                driver._check_cancelled()
+                for peer, other in drivers.items():
+                    if peer != side:
+                        state = checked_state(other, ready=True)
+                        if peer not in changed:
+                            require_controller_idle(other)
+                            if not _near(state.joints_deg, expected[peer]):
+                                raise RuntimeError(f'The stationary {peer} arm moved away from its waypoint.')
+
+            try:
+                execute_target(driver, targets[side], PLAY_SPEED_PERCENT, 'joints',
+                               require_permission=self.runtime.require_motion_permission,
+                               check_cancelled=check_cancelled)
+            except BaseException:
+                failed.set()
+                raise
+
+        if len(changed) <= 1:
+            for side in changed:
+                move(side)
+        else:
+            futures = {side: executor.submit(move, side) for side in changed}
+            errors = [f'{side}: {error}' for side, future in futures.items() if (error := future.exception())]
+            if errors:
+                raise RuntimeError(' | '.join(errors))
+        return changed
 
     def play(self, name, *, workspace_clear=False):
         confirm_workspace(workspace_clear)
@@ -391,29 +525,32 @@ class TeachCard:
             try:
                 self.runtime.require_motion_permission()
                 record = self._load(self._path(name))
-                driver = self.runtime.connected(cancel_event=self.runtime.cancel)
-                waypoints = self._waypoints(driver, record)
+                drivers = {side: self._connect(side) for side in record['sources']}
+                plans = {side: self._waypoints(driver, record, side) for side, driver in drivers.items()}
+                points = len(record['points'])
                 with self.lock:
-                    self.playback['points'] = len(waypoints)
+                    self.playback.update(arms=list(drivers), points=points)
                 deadline = time.monotonic() + PLAY_SECONDS
-                expected = waypoints[0]
+                expected = {side: plan[0] for side, plan in plans.items()}
                 moved = False
-                for index, point in enumerate(waypoints[1:], 1):
-                    self._waypoint_ready(driver, expected, deadline)
-                    if not _near(expected, point):
-                        execute_target(driver, point, PLAY_SPEED_PERCENT, 'joints',
-                                       require_permission=self.runtime.require_motion_permission)
-                        expected = point
-                        moved = True
-                    with self.lock:
-                        self.playback['waypoint'] = index
+                pool = ThreadPoolExecutor(max_workers=2) if len(plans) == 2 else nullcontext()
+                with pool as executor:
+                    for index in range(1, points):
+                        self._waypoint_ready(drivers, expected, deadline)
+                        targets = {side: plan[index] for side, plan in plans.items()}
+                        changed = self._move_round(drivers, expected, targets, executor)
+                        expected.update({side: targets[side] for side in changed})
+                        moved = moved or bool(changed)
+                        with self.lock:
+                            self.playback['waypoint'] = index
                 with self.runtime.lifecycle:
                     if self.runtime.cancel.is_set():
                         raise RuntimeError('Playback cancelled.')
                     self.runtime.require_motion_permission()
                     with self.lock:
                         self.playback['state'] = 'completed'
-                return {'state': 'completed', 'trajectory': name, 'executed': moved, 'points': len(waypoints)}
+                return {'state': 'completed', 'trajectory': name, 'executed': moved,
+                        'points': points, 'arms': list(drivers)}
             except (RuntimeError, ValueError, OSError) as exc:
                 with self.lock:
                     self.playback['reason'] = str(exc)

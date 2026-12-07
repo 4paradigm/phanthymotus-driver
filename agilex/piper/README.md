@@ -43,29 +43,47 @@ stopping latency require separate supervised acceptance.
 
 ## Teach
 
-**Teach** (`piper_teach`) records measured joint positions for one PiPER. Enter
-drag teaching using the arm controls, then select **Start recording** and
-enter a new trajectory name. **Save recording** finalizes it, as does exiting
-drag teaching normally. A recording holds the driver's operation gate, samples
-fresh six-axis feedback every 200 ms and is limited to 30 seconds. **Get status**
-shows recording time and point count. A gap over 0.5 seconds discards the recording.
-Enter and exit teaching on the arm itself. **List trajectories** and
-**Delete trajectory** manage recordings in `data_dir/teach`. Use a separate
-`data_dir` for each arm.
+**Teach** (`piper_teach`) records measured six-axis waypoints for the left arm,
+right arm, or both. Configure the second deployment-owned SocketCAN interface
+to enable the dual-arm selector. Bind the primary and secondary to separate
+per-arm data directories. Use only one controlling driver for each CAN
+interface. The example below uses site-specific interfaces and paths.
 
-To play, exit teaching and have the arm in CAN control with all six joints
-enabled. Select **Check playback start** to compare the current and recorded
-joint angles and see any blockers. Place the arm within 0.5° of the recorded
-start on each joint and confirm the workspace is clear before selecting **Play**.
-Playback needs the same deployment motion permission as Arm control. It
-validates every recorded point against the current joint limits and reuses
-the guarded joint-move primitive at 1% speed. The arm waits for measured
-arrival at each waypoint. Original timing and gripper movement are not
-reproduced. **Pause** waits for the next confirmed waypoint, **Resume** checks
-the held position, and **Stop** cancels the current operation. Stop during
-recording discards the unsaved recording. Get status and ACP report progress
-and the final playback outcome, respectively. Supervised physical acceptance
-of trajectory clearance and stop latency is separate from simulated tests.
+```yaml
+can_interface: can0
+data_dir: /opt/phanthy-motus/data/piper/left
+teach:
+  primary_side: left
+  secondary:
+    can_interface: can1
+    data_dir: /opt/phanthy-motus/data/piper/right
+```
+
+For a paired recording, put both arms in drag teaching on the hardware and
+select **Both** in **Start recording**. The card saves samples only when every
+selected arm has fresh feedback. **Save recording** finalizes the selection,
+as does a normal exit from teaching on any selected arm. The recording holds
+the operation gate, samples every 200 ms, and is bounded to 30 seconds. A gap
+over 0.5 seconds discards the recording. **Get status** shows the recording
+time, point count and selected arms. **List trajectories** and **Delete
+trajectory** manage recordings in the primary `data_dir/teach`. Existing
+single-arm recordings remain readable on their original CAN adapter.
+
+**Check playback start** reports feedback and readiness for every recorded
+arm. Exit teaching, put each selected arm in CAN control with all six joints
+enabled, and position it within 0.5° per joint of the recorded start. Confirm
+the workspace is clear before selecting **Play**. Both arms are validated
+before movement starts. For each recorded sample, the driver submits the
+targets at 1% speed and waits for the selected arms to confirm arrival before
+advancing. Paired playback requires physical clearance between the arms
+throughout the path. It preserves waypoint order, with timing determined by
+controller feedback. The trajectories record joint positions only.
+
+**Pause** takes effect at a confirmed waypoint, **Resume** rechecks the held
+positions, and **Stop** cancels the shared operation. A playback fault on one
+arm interrupts the pair. Stop during recording discards the unsaved recording.
+ACP reports one terminal playback outcome. Physical clearance, coordinated
+playback and stop latency require separate supervised acceptance.
 
 ## Three-view live video on ALOHA
 

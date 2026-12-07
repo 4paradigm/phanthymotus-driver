@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import json
+from pathlib import Path
 import tempfile
 import threading
 import time
@@ -10,6 +11,7 @@ from unittest.mock import ANY, patch
 
 from agilex.piper.device import build_plugins
 from agilex.piper.teach import TEACH, execute_target
+from agilex.piper.unified_control import UnifiedControlPlugin
 from common.vendor_runtime import DriverBundle
 from test_piper_intent import FastClock, IntentDriver
 
@@ -282,3 +284,196 @@ class PiperTeachTests(unittest.TestCase):
         self.assertEqual([call[1][0] for call in self.sdk.calls if call[0] == 'joints'], [2000])
         state = self.call('status')['playback']
         self.assertEqual((state['state'], state['waypoint'], state['points']), ('failed', 1, 3))
+
+
+
+class PiperTeachDualTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        config = {'can_interface': 'can0', 'data_dir': str(root / 'left'), 'async_actions': False,
+                  'teach': {'primary_side': 'left', 'secondary': {
+                      'can_interface': 'can1', 'data_dir': str(root / 'right')}}}
+        self.runtime = UnifiedControlPlugin(config, driver_factory=IntentDriver)
+        self.runtime.motion_enabled = True
+        self.addCleanup(self.runtime.stop)
+        self.teach = self.runtime.teach
+        self.bundle = DriverBundle([self.runtime])
+        self.drivers = {side: self.teach.arms[side].connected() for side in ('left', 'right')}
+        self.sdk = {side: driver.arm for side, driver in self.drivers.items()}
+
+    def call(self, action, **args):
+        return self.bundle.dispatch(TEACH, {'action': action, **args})
+
+    def prepare(self, *right_joint_one, side='both'):
+        sides = ('left', 'right') if side == 'both' else (side,)
+        positions = {arm: HOME for arm in sides}
+        points = [[0, *(q for arm in sides for q in positions[arm])]]
+        for index, right in enumerate(right_joint_one, 1):
+            target = {'left': (index + 1, *HOME[1:]), 'right': (right, *HOME[1:])}
+            points.append([index * .2, *(q for arm in sides for q in target[arm])])
+        self.teach._publish('pair', {'version': 2, 'recorded_at': 'now', 'points': points,
+                                    'sources': {arm: self.teach._source(arm) for arm in sides}})
+
+    def target_counts(self):
+        return {side: sum(call[0] == 'joints' for call in sdk.calls) for side, sdk in self.sdk.items()}
+
+    def wait_for_samples(self):
+        deadline = time.monotonic() + 2
+        while self.call('status')['recording']['points'] < 2:
+            if time.monotonic() >= deadline:
+                self.fail('No paired recording sample appeared.')
+            time.sleep(.01)
+
+    def test_pair_records_one_file_only_after_both_arms_enter_teaching(self):
+        self.sdk['left'].mode, self.sdk['left'].teach = 'TEACHING_MODE(0x2)', 'START_RECORDING(0x1)'
+        with self.assertRaisesRegex(RuntimeError, 'Waiting for: right'):
+            self.call('start_trajectory', trajectory='pair')
+        self.assertFalse(self.runtime.gate.locked())
+        self.sdk['right'].mode, self.sdk['right'].teach = 'TEACHING_MODE(0x2)', 'START_RECORDING(0x1)'
+        self.sdk['right'].raw = (2500, *self.sdk['right'].raw[1:])
+        with patch('agilex.piper.teach.SAMPLE_SECONDS', .02):
+            started = self.call('start_trajectory', trajectory='pair')
+            self.assertEqual(started['arms'], ['left', 'right'])
+            self.wait_for_samples()
+            saved = self.call('stop_trajectory')
+        self.assertEqual((saved['state'], saved['arms']), ('recorded', ['left', 'right']))
+        record = self.teach._load(self.teach._path('pair'))
+        self.assertEqual(len(record['points'][0]), 13)
+        self.assertEqual((record['points'][0][1], record['points'][0][7]), (1, 2.5))
+        self.assertEqual(self.call('list_trajectories')['trajectories'][0]['arms'], ['left', 'right'])
+        self.assertFalse(any(sdk.calls for sdk in self.sdk.values()))
+
+    def test_pair_preview_and_preflight_expose_right_start_difference_and_block_both(self):
+        self.prepare(2)
+        self.sdk['right'].raw = (2500, *self.sdk['right'].raw[1:])
+        preview = self.call('preview_playback', trajectory='pair')
+        self.assertEqual(preview['state'], 'blocked')
+        self.assertTrue(preview['arms']['left']['at_start'])
+        self.assertEqual(preview['arms']['right']['max_difference_deg'], 1.5)
+        with self.assertRaisesRegex(RuntimeError, 'right arm differs'):
+            self.call('play', trajectory='pair', workspace_clear=True)
+        self.assertEqual(self.target_counts(), {'left': 0, 'right': 0})
+
+    def test_pair_rejects_an_out_of_range_point_before_any_target(self):
+        self.prepare(2, 999)
+        with self.assertRaisesRegex(ValueError, 'effective joint limits'):
+            self.call('play', trajectory='pair', workspace_clear=True)
+        self.assertEqual(self.target_counts(), {'left': 0, 'right': 0})
+
+    def test_pair_only_advances_after_both_waypoints_complete(self):
+        self.prepare(3, 4)
+        first = threading.Barrier(2, timeout=2)
+        completed = set()
+        lock = threading.Lock()
+
+        def execute(driver, target, *args, **kwargs):
+            side = next(name for name, device in self.drivers.items() if device is driver)
+            initial = target[0] == (2 if side == 'left' else 3)
+            if initial:
+                first.wait()
+            else:
+                with lock:
+                    self.assertEqual(completed, {'left', 'right'})
+            result = fast_execute(driver, target, *args, **kwargs)
+            if initial:
+                with lock:
+                    completed.add(side)
+            return result
+
+        with patch('agilex.piper.teach.execute_target', side_effect=execute):
+            outcome = self.call('play', trajectory='pair', workspace_clear=True)
+        self.assertEqual(outcome['state'], 'completed')
+        self.assertEqual(outcome['arms'], ['left', 'right'])
+        self.assertEqual(self.target_counts(), {'left': 2, 'right': 2})
+
+    def test_right_only_recording_does_not_require_or_move_left(self):
+        self.sdk['left'].enabled = (False,) * 6
+        self.sdk['right'].mode, self.sdk['right'].teach = 'TEACHING_MODE(0x2)', 'START_RECORDING(0x1)'
+        with patch('agilex.piper.teach.SAMPLE_SECONDS', .02):
+            self.assertEqual(self.call('start_trajectory', trajectory='right-only', arm='right')['arms'], ['right'])
+            self.wait_for_samples()
+            self.assertEqual(self.call('stop_trajectory')['arms'], ['right'])
+        self.prepare(2, side='right')
+        self.sdk['right'].mode, self.sdk['right'].teach = 'CAN_CTRL(0x1)', 'DISABLED(0x0)'
+        with patch('agilex.piper.teach.execute_target', side_effect=fast_execute):
+            self.assertEqual(self.call('play', trajectory='pair', workspace_clear=True)['arms'], ['right'])
+        self.assertEqual(self.target_counts(), {'left': 0, 'right': 1})
+
+    def test_both_check_shared_stop_before_submitting_any_more_targets(self):
+        self.prepare(2, 3)
+        self.runtime.config['async_actions'] = True
+        release = threading.Event()
+        entered = threading.Barrier(3, timeout=2)
+        self.addCleanup(release.set)
+
+        def execute(driver, target, *args, **kwargs):
+            entered.wait()
+            if not release.wait(2):
+                raise AssertionError('Test worker was not released.')
+            kwargs['check_cancelled']()
+            self.fail('The shared Stop did not reach a playback worker.')
+
+        with patch('agilex.piper.teach.execute_target', side_effect=execute), \
+                patch.object(self.runtime, 'acp_complete') as completion:
+            action = self.call('play', trajectory='pair', workspace_clear=True)
+            entered.wait()
+            self.assertTrue(self.call('stop_motion')['operation_stopping'])
+            release.set()
+            self.runtime.completions.wait()
+            completion.assert_called_once()
+            self.assertEqual(completion.call_args.args[:2], (action['action_id'], 'cancelled'))
+        self.assertEqual(self.target_counts(), {'left': 0, 'right': 0})
+
+    def test_right_fault_cancels_peer_and_blocks_next_round(self):
+        self.prepare(2, 3)
+        release = threading.Barrier(2, timeout=2)
+
+        def execute(driver, target, *args, **kwargs):
+            release.wait()
+            if driver is self.drivers['right']:
+                raise RuntimeError('Right driver lost feedback')
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                kwargs['check_cancelled']()
+                time.sleep(.01)
+            self.fail('The first fault did not stop the other arm.')
+
+        with patch('agilex.piper.teach.execute_target', side_effect=execute):
+            with self.assertRaisesRegex(RuntimeError, 'right: Right driver lost feedback'):
+                self.call('play', trajectory='pair', workspace_clear=True)
+        self.assertEqual(self.target_counts(), {'left': 0, 'right': 0})
+        self.assertEqual(self.call('status')['playback']['waypoint'], 0)
+
+    def test_stationary_arm_drift_blocks_the_other_arm(self):
+        self.prepare(1)
+        original = self.sdk['left'].MotionCtrl_2
+
+        def drift_during_submission(*args):
+            original(*args)
+            self.sdk['right'].raw = (2000, *self.sdk['right'].raw[1:])
+
+        with patch('agilex.piper.teach.execute_target', side_effect=fast_execute), \
+                patch.object(self.sdk['left'], 'MotionCtrl_2', side_effect=drift_during_submission):
+            with self.assertRaisesRegex(RuntimeError, 'stationary right arm moved'):
+                self.call('play', trajectory='pair', workspace_clear=True)
+        self.assertEqual(self.target_counts()['right'], 0)
+        self.assertNotIn(('joints', (2000, *self.sdk['left'].raw[1:])), self.sdk['left'].calls)
+
+    def test_legacy_single_arm_trajectory_keeps_primary_binding_with_a_pair(self):
+        self.teach._publish('legacy', {'version': 1, 'source': self.teach._source(), 'recorded_at': 'now',
+                                      'points': [[0, *HOME], [.2, 2, *HOME[1:]]]})
+        self.assertEqual(self.call('preview_playback', trajectory='legacy')['arm'], 'left')
+        with patch('agilex.piper.teach.execute_target', side_effect=fast_execute):
+            self.assertEqual(self.call('play', trajectory='legacy', workspace_clear=True)['arms'], ['left'])
+        self.assertEqual(self.target_counts(), {'left': 1, 'right': 0})
+
+    def test_duplicate_arm_interface_and_directory_are_rejected(self):
+        for bad in ({'can_interface': 'can0'}, {'data_dir': str(self.runtime.data_dir)}):
+            config = self.runtime.config
+            teach = config['teach']
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'distinct'):
+                UnifiedControlPlugin({**config, 'teach': {
+                    **teach, 'secondary': {**teach['secondary'], **bad},
+                }})
