@@ -86,6 +86,24 @@ def normalized_grasp(flexions: dict, fist_reference: float, synergy_weight: floa
     return {name: min(1.0, max(0.0, float(flexions.get(name, 0.0)) / fist_reference)) for name in FLEXION_JOINTS}
 def clamp_step(current: list, target: list, max_step: int) -> list:
     return [c + max(-max_step, min(max_step, t - c)) for c, t in zip(current, target)]
+def raw_to_curls(current: list, open_pose: list, fist_pose: list, *, thumb_root_fist=None, thumb_travel=1.0) -> list:
+    """Inverse of target_from_flexions for the five driven joints.
+
+    Used only to seed ControlSink's slew baseline from the confirmed physical
+    position at start/resume, so the first command is step-limited against
+    where the hand actually is (not an assumed zero).
+    """
+    out = []
+    for name, index in FLEXION_JOINTS.items():
+        low, high = float(open_pose[index]), float(fist_pose[index])
+        if name == "thumb" and index == 0:
+            high = low + max(0.0, min(1.0, float(thumb_travel))) * (
+                (float(thumb_root_fist) if thumb_root_fist is not None else high) - low)
+        span = high - low
+        curl = 0.0 if abs(span) < 1e-6 else (float(current[index]) - low) / span
+        out.append(max(0.0, min(1.0, curl)))
+    return out
+
 def _number(value, lo, hi, name, cast=float):
     try: result = cast(value)
     except (TypeError, ValueError) as error: raise ValueError(f"servo.{name} must be a number") from error
@@ -93,7 +111,7 @@ def _number(value, lo, hi, name, cast=float):
     return result
 class VisualFollowPlugin:
     PREFIX = PREFIX
-    def __init__(self, hand, config: dict, ros2=None):
+    def __init__(self, hand, config: dict, ros2=None, gesture=None):
         self.hand, self.config, self._ros2 = hand, config, ros2
         self._lock = threading.RLock(); self._bindings, self._person_lock = {}, {}
         self._connections, self._streams, self._nodes, self._topics = {}, {}, {}, {}
@@ -130,6 +148,14 @@ class VisualFollowPlugin:
         for key, default, lo, hi, cast in props: setattr(self, key, _number(config.get(key, default), lo, hi, key, cast))
         self.deadband = self.angle_deadband_deg / 180.0
         self._descriptor = dict(FLEX_DESCRIPTOR)
+        # Derive the normalized per-frame curl bound from the configured raw
+        # motor step. The widest curl->raw span is a four-finger root (254
+        # units); max_step/254 makes ControlSink the single effective step
+        # chain. A per-axis raw rebase below seeds its baseline from the real
+        # motor position so the first command is limited too.
+        self._descriptor["limits"] = dict(
+            FLEX_DESCRIPTOR["limits"],
+            max_delta_per_step=[min(1.0, self.max_step / 254.0)] * 5)
         self._descriptor["rate"] = dict(FLEX_DESCRIPTOR["rate"], watchdog_ms=self.watchdog_ms, max_obs_age_ms=self.max_obs_age_ms)
         self._calibration = {}
         for side in ("left", "right"):
@@ -138,6 +164,23 @@ class VisualFollowPlugin:
             if open_pose is None or fist_pose is None: raise ValueError(f"{side} visual follow needs both open and fist poses")
             self._calibration[side] = (_raw_pose(open_pose, f"{side}_open_pose"), _raw_pose(fist_pose, f"{side}_fist_pose"))
         if not self._calibration: raise ValueError("servo needs left_open_pose/fist_pose or right_open_pose/fist_pose")
+        self._gesture = gesture
+        if gesture is not None and hasattr(gesture, "attach_servo"):
+            gesture.attach_servo(self)   # gesture will pause us before it moves
+
+    def is_moving(self) -> bool:
+        """True while any servo stream is actually driving the hand."""
+        with self._lock:
+            return any(not s.get("paused") for s in self._streams.values())
+
+    def pause_for_explicit_command(self, reason: str) -> bool:
+        """An explicit hand/gesture action outranks a running visual stream."""
+        with self._lock:
+            streams = list(self._streams)
+        for iid in streams:
+            self.dispatch("pause", {"instance_id": iid})
+        return True
+
     @staticmethod
     def _setting(value, name):
         if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 255: raise ValueError(f"{name} must be an integer in 1..255")
@@ -193,6 +236,28 @@ class VisualFollowPlugin:
             if connection is not None and connection._client is not None:
                 try: connection._client.set_torques([0] * JOINT_COUNT)
                 except Exception: pass
+    def _rebase_sink(self, instance_id, stream):
+        """Seed the sink's slew baseline from the confirmed motor position.
+
+        ControlSink limits normalized curls, so the raw 0..255 position is
+        mapped back to a curl through this side's calibration. This makes the
+        very first follow command step-limited from where the hand actually
+        is, instead of an assumed zero baseline.
+        """
+        sink = stream.get("sink")
+        connection = self._connections.get(instance_id)
+        if sink is None or connection is None: return
+        try:
+            with self.hand._bus_lock:
+                current = connection.get().get_positions()
+            if len(current) != JOINT_COUNT: return
+            lo, hi = self._calibration[stream["side"]]
+            sink.rebase(raw_to_curls(current, lo, hi,
+                thumb_root_fist=self.thumb_root_fist,
+                thumb_travel=self.thumb_travel))
+        except Exception:   # noqa: BLE001 -- a failed read must not block resume
+            pass
+
     def _energize(self, instance_id):
         with self.hand._bus_lock:
             connection = self._connections.get(instance_id)
@@ -260,12 +325,15 @@ class VisualFollowPlugin:
             self._release(instance_id); return {"state": "paused", "torque_released": True}
         if action in ("execute", "resume"):
             if not confirm_motion_ok(args): return {"state": "error", "error": f"{action} requires confirm_motion: true"}
+            if self._gesture is not None and getattr(self._gesture, "is_moving", lambda: False)():
+                return {"state": "error", "error": "hand_gesture 正在驱动同一只手；请先等手势动作结束"}
             with self._lock:
                 stream = self._streams.get(instance_id)
                 if stream is None: return {"state": "error", "error": "请先连接 pose 并启动画布"}
                 if action == "resume" and not stream.get("activated"): return {"state": "error", "error": "尚未开始跟随，请选择开始跟随"}
                 if not stream.get("paused"): return {"state": "running", "side": stream["side"]}
                 stream.update({"paused": False, "starved": False, "activated": True, "last_data_monotonic": time.monotonic()})
+            self._rebase_sink(instance_id, stream)
             self._energize(instance_id); return {"state": "running", "side": stream["side"], "message": "跟随已启用，等待 pose 新鲜骨架；无数据请检查上游话题与 hands 配置"}
         if action != "start": return None
         with self._lock: existing = self._streams.get(instance_id)
@@ -370,7 +438,7 @@ class VisualFollowPlugin:
                 if connection is None: self._reject("connection missing"); return False
                 client = connection.get(); current = client.get_positions()
                 if len(current) != JOINT_COUNT: self._reject(f"device returned {len(current)} positions"); return False
-                client.set_positions(clamp_step(current, target, self.max_step))
+                client.set_positions(list(target))  # ControlSink owns the step limit
         except Exception as error:
             with self._lock: self._last_error = f"{type(error).__name__}: {error}"
             self._release(instance_id); self._stop_streams(); self._reject(f"write failed: {error}"); return False

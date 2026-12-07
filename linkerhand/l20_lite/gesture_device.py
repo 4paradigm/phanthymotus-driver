@@ -51,6 +51,8 @@ class GesturePlugin:
         self._bindings: dict[str, str] = {}
         self._connections: dict[str, L20LiteConnection] = {}
         self._active: dict | None = None
+        # Set by VisualFollowPlugin at construction (built after this card).
+        self._servo = None
         self._stop = threading.Event()
         self._delivery_failed = False
         self._last_result: dict | None = None
@@ -371,6 +373,21 @@ class GesturePlugin:
                     raise
                 time.sleep(0.5)
 
+    def attach_servo(self, servo) -> None:
+        """Let the streaming servo card be paused before we drive the hand."""
+        self._servo = servo
+
+    def is_moving(self) -> bool:
+        return self._active is not None
+
+    def _preempt_servo(self, reason: str) -> bool:
+        """An explicit gesture action outranks a running visual stream."""
+        if self._servo is None: return False
+        try:
+            return bool(self._servo.pause_for_explicit_command(reason))
+        except Exception:
+            return False
+
     def dispatch(self, action, args):
         instance_id = args.get("instance_id") or ""
         if action == "config":
@@ -408,6 +425,7 @@ class GesturePlugin:
         if action not in ACTIONS:
             return None
         options = self._prepare(args, action)  # Validate before opening serial.
+        self._preempt_servo(f"hand_gesture.{action}")
         side = self._bindings.get(instance_id)
         found = self.hand._discover()
         if side is None:

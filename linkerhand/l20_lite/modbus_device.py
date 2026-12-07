@@ -526,14 +526,18 @@ def build_plugins(config: dict, _namespace: str, _ros2) -> list:
     hand_config = config.get("plugins", {}).get("hand", {})
     hand = MultiHandPlugin(config, hand_config)
     plugins = [hand] if hand_config.get("enabled", True) else []
+    gesture = None
     gesture_config = config.get("plugins", {}).get("hand_gesture", {})
     if gesture_config.get("enabled", False):
         from gesture_device import GesturePlugin
-        plugins.append(GesturePlugin(hand, gesture_config))
+        gesture = GesturePlugin(hand, gesture_config)
+        plugins.append(gesture)
     follow_config = config.get("plugins", {}).get("servo", {})
     if follow_config.get("enabled", False):
         from visual_follow import VisualFollowPlugin
-        plugins.append(VisualFollowPlugin(hand, follow_config, _ros2))
+        # gesture is constructed first: pass it so the stream card can refuse
+        # to start during an in-flight call-shaped motion (and vice versa).
+        plugins.append(VisualFollowPlugin(hand, follow_config, _ros2, gesture))
     tactile_config = config.get("plugins", {}).get("hand_tactile", {})
     if tactile_config.get("enabled", False):
         from lite_tactile import LiteTactilePlugin

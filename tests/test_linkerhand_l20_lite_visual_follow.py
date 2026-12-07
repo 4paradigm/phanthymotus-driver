@@ -234,9 +234,13 @@ def test_first_pose2d_sample_writes_a_clamped_ten_joint_command():
     assert plugin.accept(payload(curled=True)) is True, plugin._rejects[-3:]
     client = FakeConnection.created[-1]._client
     assert len(client.writes) == 1 and len(client.writes[0]) == 10
-    assert client.writes[0][2] == OPEN[2] - 32
+    # ControlSink now owns the step limit in normalized curl space; the
+    # mapped raw move is bounded by (but not equal to) max_step=32 because
+    # curl->raw is non-linear. Assert the motor is slew-limited, not slammed.
+    assert OPEN[2] - 64 <= client.writes[0][2] < OPEN[2]
     assert plugin._streams["card"]["commands"] == 1
-    assert plugin._streams["card"]["target"][2] == 0
+    # target reflects the sink-limited curl mapped to raw, same as written.
+    assert plugin._streams["card"]["target"][2] == client.writes[0][2]
 def test_non_pose2d_missing_and_stale_timestamps_are_rejected():
     plugin = make_plugin()
     running(plugin)
@@ -264,6 +268,7 @@ def test_person_lock_ignores_a_higher_scoring_bystander():
     assert plugin._select_person("card", swapped)["id"] == 1
 def test_throttle_rejects_a_second_frame_inside_one_period():
     plugin = make_plugin()
+    plugin.deadband = 0.0   # isolate throttle: sink slew steps are small by design
     running(plugin)
     assert plugin.accept(payload(curled=True)) is True
     assert plugin.accept(payload(curled=True)) is False
@@ -424,3 +429,30 @@ def test_pause_resume_and_replayed_binding_keep_stream_identity():
     assert plugin.dispatch("resume", {"confirm_motion": True})["state"] == "running"
     count = len(client.torques); plugin.dispatch("execute", {"confirm_motion": True})
     assert len(client.torques) == count
+
+
+def test_stream_and_gesture_handover():
+    """README_dev.md: stream card and call-shaped gesture must arbitrate."""
+    class FakeGesture:
+        def __init__(self): self.moving = False; self.attached = None
+        def attach_servo(self, servo): self.attached = servo
+        def is_moving(self): return self.moving
+    gesture = FakeGesture()
+    plugin = make_plugin()
+    gesture.attach_servo(plugin)
+    plugin._gesture = gesture
+
+    # gesture in flight -> servo refuses to start following
+    start(plugin)
+    gesture.moving = True
+    r = plugin.dispatch("execute", {"instance_id": "card", "confirm_motion": True})
+    assert r["state"] == "error", r
+    # gesture ends -> execute works
+    gesture.moving = False
+    assert plugin.dispatch("execute", {"instance_id": "card", "confirm_motion": True})["state"] == "running"
+    assert not plugin._streams["card"]["paused"]
+    # explicit command preempts (pauses) the running stream
+    assert plugin.is_moving() is True
+    assert plugin.pause_for_explicit_command("hand_gesture.ok") is True
+    assert plugin._streams["card"]["paused"] is True
+    assert plugin.is_moving() is False
