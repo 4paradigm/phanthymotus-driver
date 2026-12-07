@@ -4,7 +4,7 @@ import time
 from uuid import uuid4
 from common.vendor_runtime import tool, action_schema
 from joint_contract import lift_limits, lift_identity
-from device import _finite_number, _acp_notify
+from device import _finite_number, _acp_notify, _require_confirmation, _motion_schema
 
 
 class LiftPlugin:
@@ -35,6 +35,7 @@ class LiftPlugin:
             'stop':([], '停止本卡升降并核对保持反馈。')},
             {'position_m':{'type':'number',**({'minimum':self.low,'maximum':self.high} if self.low is not None else {}),
                            'description':f'[{self.low}, {self.high}] m；prismatic_joint 原厂绝对关节零点。设置0以下请让双臂抬起。'}})
+        _motion_schema(schema, ('set_position', 'home'))
         schema.update({'x-resource':'waist','x-is-dangerous':True,
                        'x-completion':{'actions':['set_position','home'],'timeout':60},
                        'x-hooks':{'on_interrupt_motion':{'action':'stop'},'on_interrupt_all':{'action':'stop'}}})
@@ -71,6 +72,7 @@ class LiftPlugin:
                             'terminal_confirmed': False, 'hold_position': held}
                 if action != 'set_position':
                     raise ValueError('unknown_action')
+                _require_confirmation(args)
                 target = _finite_number(args.get('position_m'), 'position_m')
                 if self.low is None or self.high is None or not self.low <= target <= self.high:
                     raise ValueError('target_outside_verified_joint_limits')

@@ -174,7 +174,7 @@ class AdapterTests(unittest.TestCase):
         gate.claim("nav_action")
         worker = MappingWorker({})
         card = BaseDrivePlugin({}, worker, gate)
-        out = card.dispatch("move", {"vx": 0, "vy": 0, "vyaw": 0, "duration": 1})
+        out = card.dispatch("move", {'confirm_motion':True,"vx": 0, "vy": 0, "vyaw": 0, "duration": 1})
         self.assertEqual("error", out["state"])
         self.assertEqual([], worker.calls)
 

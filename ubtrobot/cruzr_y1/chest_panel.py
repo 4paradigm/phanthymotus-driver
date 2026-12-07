@@ -4,7 +4,7 @@ import time
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
-from device import _acp_notify
+from device import _acp_notify, _require_confirmation, _motion_schema
 
 
 class ChestPanelPlugin:
@@ -24,6 +24,7 @@ class ChestPanelPlugin:
             'info': ([], '读取开合限位和本卡任务状态。'),
             'stop': ([], '关闭卡片，并停止本卡盖板任务。'),
         }, {})
+        _motion_schema(schema, ('open', 'close'))
         schema.update({'x-resource': ['base', 'torso', 'arm_l', 'arm_r'], 'x-is-dangerous': True,
                        'x-completion': {'actions': ['open', 'close'], 'timeout': 15},
                        'x-hooks': {'on_interrupt_motion': {'action': 'stop_motion'},
@@ -58,6 +59,7 @@ class ChestPanelPlugin:
                     return {'state': 'idle', 'action_id': task['id'], **result}
                 if action not in ('open', 'close'):
                     raise ValueError('unknown_action')
+                _require_confirmation(args)
                 if self.active:
                     raise ValueError('chest_panel_action_active')
                 task = {'id': 'cruzr_chest_' + uuid4().hex, 'target': action,

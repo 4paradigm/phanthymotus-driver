@@ -80,7 +80,7 @@ class SpatialTests(unittest.TestCase):
         card=ControlledSpatial({'password':'private'},worker,MotionGate());card.mapping=True
         for action,args in [('tag_place',{'name':'desk'}),('untag_place',{'name':'desk','password':'private'}),('list_tags',{})]:
             self.assertNotEqual('error',card.dispatch(action,args).get('state'))
-            worker.call.assert_called_with('spatial.'+action,**({'name':'desk','confirm':True} if action!='list_tags' else {'confirm':True}))
+            worker.call.assert_called_with('spatial.'+action,**({'name':'desk','confirm':True} if action!='list_tags' else {}))
         worker.reset_mock()
         for action in ('load_map','delete_map'):
             self.assertEqual('error',card.dispatch(action,{'map_name':'old','password':'private'})['state'])
@@ -183,7 +183,7 @@ class SpatialTests(unittest.TestCase):
     def test_complete_mapping_refuses_if_base_servo_is_still_moving(self):
         w=Mock();g=MotionGate();p=ControlledSpatial({},w,g);p.mapping=True
         g.claim('cruzr_servo')
-        out=p.dispatch('stop_mapping',{'confirm':True})
+        out=p.dispatch('stop_mapping',{'confirm_motion':True,'confirm':True})
         self.assertEqual('error',out['state']);w.call.assert_not_called()
         self.assertTrue(p.mapping)
 
@@ -193,7 +193,7 @@ class SpatialTests(unittest.TestCase):
             if method=='spatial.start_mapping':raise RuntimeError('operator_busy')
             return {'mapping_owned':False}
         w.call.side_effect=call
-        self.assertEqual('error',p.dispatch('start_mapping',{'map_name':'new','confirm':True})['state'])
+        self.assertEqual('error',p.dispatch('start_mapping',{'confirm_motion':True,'map_name':'new','confirm':True})['state'])
         self.assertFalse(p.mapping);self.assertIsNone(g.owner)
 
     def test_status_removes_uninitialized_map_loading_pose(self):

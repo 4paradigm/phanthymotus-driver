@@ -45,7 +45,7 @@
 
 ### lifting — 与 Panther 参数一致
 
-`set_position(position_m)`、`home()`、start/info/stop；无额外confirm。position_m为原厂关节绝对坐标（米），不是离地高度。home使用配置 `home_position_m`（默认0），不是硬件归零标定。
+`set_position(position_m,confirm_motion)`、`home(confirm_motion)`、start/info/stop；运动请求必须显式传布尔值 `confirm_motion=true`。position_m为原厂关节绝对坐标（米），不是离地高度。home使用配置 `home_position_m`（默认0），不是硬件归零标定。
 
 原生 `joint-torso-lift` 显式映射为 ROS/URDF `prismatic_joint`，scale=1、offset=0。硬件范围[-0.4,0.43]与URDF范围[-0.35,0.4]取交集，再取用户更窄限位；默认只允许**[-0.35,0.4]m**。工具和worker双重检查，0.42m被拒绝。自定义模型缺关节、非prismatic或限位无效时禁止控制。越界反馈可读取并标记within_limits=false，但不作为unchecked hold目标下发。未执行升降运动验收。
 
@@ -61,14 +61,14 @@ Dockerfile只增加该卡片源文件，协议增加约1.2KB的Servo/BinarySenso
 
 ### controlled_spatial — 与天轶对齐共有参数
 
-- `start_mapping(map_name,password)`、`stop_mapping()`。开始前要求底盘静止、无急停/故障且模式已知，记录原模式；StartMapping成功后调用EnterFreeDrive并确认自由推行。原先已自由推行则不改变模式。保存完成后仅在仍为本卡切入的自由推行且底盘静止时，按原模式调用Stop（自主）或Park（停车），并确认恢复；其他端已改模式时不覆盖。模式切换超时不重放，保留建图/恢复状态供info及stop_mapping重试；地图已保存后恢复失败，重试不会再次完成或保存地图。不要在正被推动时完成建图。模式交接本轮仅离线验证；reader重启会丢失内存中的交接记录，不能自动认领/恢复重启前的原厂任务。
+- `start_mapping(map_name,password,confirm_motion)`、`stop_mapping(confirm_motion)`；两者会切换底盘模式，必须显式确认。开始前要求底盘静止、无急停/故障且模式已知，记录原模式；StartMapping成功后调用EnterFreeDrive并确认自由推行。原先已自由推行则不改变模式。保存完成后仅在仍为本卡切入的自由推行且底盘静止时，按原模式调用Stop（自主）或Park（停车），并确认恢复；其他端已改模式时不覆盖。模式切换超时不重放，保留建图/恢复状态供info及stop_mapping重试；地图已保存后恢复失败，重试不会再次完成或保存地图。不要在正被推动时完成建图。模式交接本轮仅离线验证；reader重启会丢失内存中的交接记录，不能自动认领/恢复重启前的原厂任务。
 - `tag_place(name,description)`记录当前有效地图定位；`untag_place(name,password)`；`list_tags()`。建图期间也允许这三项操作：原厂Mapper必须返回新地图UUID，tag_place还要求TRACKING定位的UUID与其一致；不依赖新地图已出现在保存列表，也不把旧地图/odom位置存入新图。缺少UUID或有效定位时明确拒绝，打点后建图UUID变化或最终保存UUID不一致时保留数据并报错，不自动迁移坐标。点位直接按该UUID原子持久化，正常完成建图后保留；切图/删图仍须先结束建图，打点仍要求底盘资源空闲。
 - `list_maps()`、`delete_map(map_name,password)`、`load_map(map_name)`；名称必须唯一，UUID由驱动解析。
 - `navigate_to_tag(tag_name,speed)`、`navigate_to_pose(x,y,yaw,speed)`；x/y米、yaw弧度。speed为[0.1,1.0]比例，默认0.5，乘配置max_speed_mps（默认0.5m/s）。
 - `stop_nav()`、`get_pose()`、`get_localization_quality()`、info/action_status。
 - Y1补充 `relocalize(x,y,yaw,timeout_ms)`，初始位姿可选，timeout1000–120000ms。
 
-离散运动卡沿用现有画布接口，不增加逐动作confirm/confirm_motion；连续实控base_servo另要求每次start/resume确认（见上）：平台按actuator策略处理确认，CanvasCard仅在显式start后允许执行；开启卡片不等于每个动作都经过一次新的人工确认。底层不会制造用户确认值。同机进程仍能直接调用MCP控制已开启卡片；loopback绑定阻止LAN直接连接，但不隔离本机用户/root。不要将该端口代理、端口转发或SSH隧道开放给不可信调用者，不能把生命周期或地图密码当网络认证。
+离散运动入口在driver dispatch层严格验证调用方提供的 `confirm_motion is True`：底盘move/move_relative、lifting set_position/home、chest_panel open/close、所有arm_gesture类别、导航/重定位、建图启停；检查位于资源占用、工作线程和worker RPC之前。schema按动作声明该参数并要求true，无默认true；`false`、1、字符串及缺失均拒绝。stop/cancel/status/start就绪不要求该确认（base_servo实控start/resume仍按其原有规则）。导航不再自发填confirm，工作流不再提供关闭确认的构造选项。地图worker的confirm仅保留为地图写入意图，不作为人工运动许可；受保护操作仍另校验部署密码。CanvasCard启停与loopback都不是身份认证，confirm_motion也不是密码或可信的人类身份凭证；调用方仍须按交互流程取得操作者确认，不能自动填true或默认启用。
 
 受保护建图、删除地图/标记保留天轶的password参数，但**没有默认密码**。部署时在私有 `plugins.controlled_spatial.password` 或卡片共享配置中设置；未配置或清空时拒绝受保护操作。configSchema和输入字段均标记password/sensitive，不返回配置值作为schema默认，不在info或worker请求中携带密码。升级后应重新设置私有密码，清理旧画布中可能保留的旧值。导航与地图操作仍受资源互斥、原厂空闲/定位状态和真实终态约束。
 
@@ -126,7 +126,7 @@ Y1地图本体由导航板原厂SLAM/MapRepository保存：stop_mapping调用Com
 estop分别读取系统EStopControl、底盘Chassis及已发现关节的ObserveStatuses。任一来源急停触发时estop=true；没有触发但有未观测来源时estop=null、available=false，sources/unknown_sources明确列出覆盖范围，不把未知解释为解除。当前原生关节安全API仅发现升降，双臂安全反馈仍未知；ROS关节位置不能代替急停反馈。fault同样不把缺失值当false。该卡只读反馈，不等于整机安全认证或硬件急停通路。
 | model | 镜像内真实URDF，见resource/README.md，不附大体积mesh |
 
-当前前端跳过prismatic骨段，model返回显示专用fixed快照补齐躯干：按最近实测升降位置折算origin，不把米变角度、不改原始URDF。没有实测时标记reference-only；源/显示模型hash、快照位置和时间分开。升降变化后需重载关节图，不能宣称实时平移。
+model 返回未经显示改写的 URDF，保留 prismatic 升降关节及原点；实时 skeleton 消息中 q 为米、手臂关节 q 为弧度。需要支持 prismatic 骨段和 URDF ZYX 旋转顺序的 Core（fix_joints_present）；不再将升降冻结为 fixed 快照或插入旋转补偿关节。升级后重新打开一次关节图加载原生模型，后续位置随实时消息更新，无需反复重载。
 
 ## ext_mic / speaker 主机桥
 
@@ -187,4 +187,6 @@ spatial_map方向：现场点位P0=359.9636608889905、P1=266.1588220497117、P2
 
 本轮实机回归：仅启右目的前/后双目均连续输出1280×720帧；外置USB麦克风经标准ext_mic卡连续输出240个1024字节AudioChunk，无丢帧；同时通过speaker卡播放6秒提示音并轮询状态，192000字节完整送达，两端采样队列为0，单次push RPC最大约4ms，操作员确认连续清晰。用户随后重新连接remote_mic→speaker，确认延迟明显降低；未给出精确端到端毫秒测量。
 
-升降可视化：关节位置通过skeleton消息以米为单位输出，URDF使用prismatic_joint滑动关节。当前前端skeleton渲染器只注册revolute动态关节；driver模型快照能在重载后显示高度，实时上下动画需要前端增加prismatic关节沿axis的平移应用。本组件未修改前端。
+升降可视化需配套 Core fix_joints_present：Y1 使用 prismatic_joint，Panther 使用 body_joint；两者按 URDF origin + 旋转后的 axis × q 显示，底盘不动，上半身和手臂随升降整体平移。驱动不使用固定快照兼容旧渲染器。
+
+本轮回归覆盖：直接MCP分发到已启动卡片时，缺失/非布尔确认不调用worker、不创建线程、不占资源；确认值透传导航，停止/取消保持可用。UI沿用通用布尔参数控件，不添加额外确认弹窗。

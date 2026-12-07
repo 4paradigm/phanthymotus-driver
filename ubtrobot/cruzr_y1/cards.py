@@ -13,7 +13,7 @@ from telemetry import source_timing, display_fields
 from joint_contract import model_path, lift_identity
 from common.vendor_runtime import action_schema, tool
 from device import (_JsonSensorPlugin, WorkerError, _finite_number,
-                    _require_confirmation, _acp_notify)
+                    _require_confirmation, _motion_schema, _acp_notify)
 
 
 class ModelPlugin:
@@ -26,8 +26,6 @@ class ModelPlugin:
         self.joint_types = {}
         self.joint_indices = {}
         self.sha256 = None
-        self.render_positions = {}
-        self.render_stamp_ms = None
         self.error = "official_urdf_not_supplied; configure plugins.model.urdf_path"
         if self.path:
             try:
@@ -61,82 +59,11 @@ class ModelPlugin:
             return {"state": "idle"}
         if self.urdf is None:
             return {"state": "unavailable", "available": False, "error": self.error}
-        # Core's current joint-chain renderer skips prismatic bones. Provide
-        # a display-only fixed transform at the latest measured lift position;
-        # keep the authoritative resource file/type and control limits intact.
-        root = ET.fromstring(self.urdf)
-        snapshots, reference = {}, []
-        positions = self.render_positions
-        for joint in root.findall('joint'):
-            if joint.get('type') != 'prismatic':
-                continue
-            name = joint.get('name')
-            position = positions.get(name)
-            if position is None:
-                # Still draw the source URDF reference pose before the first
-                # measurement; never advertise that reference as a sensor value.
-                reference.append(name)
-                position = 0.
-            else:
-                snapshots[name] = position
-            origin = joint.find('origin')
-            if origin is None:
-                origin = ET.SubElement(joint, 'origin', {'xyz':'0 0 0', 'rpy':'0 0 0'})
-            xyz = [float(v) for v in origin.get('xyz', '0 0 0').split()]
-            r, p, y = [float(v) for v in origin.get('rpy', '0 0 0').split()]
-            axis = joint.find('axis')
-            vector = [float(v) for v in (axis.get('xyz', '1 0 0') if axis is not None else '1 0 0').split()]
-            norm = math.sqrt(sum(v*v for v in vector))
-            if not norm or not math.isfinite(position):
-                return {'state':'error', 'error':'invalid_prismatic_display_transform'}
-            vector = [v/norm for v in vector]
-            cr, sr, cp, sp, cy, sy = math.cos(r), math.sin(r), math.cos(p), math.sin(p), math.cos(y), math.sin(y)
-            rotation = ((cy*cp, cy*sp*sr-sy*cr, cy*sp*cr+sy*sr),
-                        (sy*cp, sy*sp*sr+cy*cr, sy*sp*cr-cy*sr), (-sp, cp*sr, cp*cr))
-            offset = [sum(row[i]*vector[i] for i in range(3))*position for row in rotation]
-            origin.set('xyz', ' '.join(str(a+b) for a,b in zip(xyz,offset)))
-            joint.set('type', 'fixed')
-        # URDF RPY means Rz(yaw) Ry(pitch) Rx(roll). The deployed skeleton
-        # viewer uses Three Euler XYZ (Rx Ry Rz), so a multi-axis origin rotates
-        # the arm chain incorrectly. Factor it into single-axis fixed joints:
-        # the resulting model is equivalent under both conventions, including
-        # ordinary URDF consumers. Never alter measured joint angles/axes.
-        used = {e.get('name') for tag in ('link','joint') for e in root.findall(tag)}
-        factored = []
-        for joint in list(root.findall('joint')):
-            origin = joint.find('origin')
-            if origin is None:continue
-            roll,pitch,yaw = [float(v) for v in origin.get('rpy','0 0 0').split()]
-            if sum(abs(v)>1e-12 for v in (roll,pitch,yaw)) < 2:continue
-            parent = joint.find('parent')
-            parent_name = parent.get('link')
-            xyz = origin.get('xyz','0 0 0')
-            for suffix,rotation in (('yaw',(0.,0.,yaw)),('pitch',(0.,pitch,0.))):
-                if not any(rotation):continue
-                helper = 'display_'+joint.get('name')+'_'+suffix
-                index = 0
-                while helper in used or helper+'_fixed' in used:
-                    index += 1
-                    helper = 'display_'+joint.get('name')+'_'+suffix+'_'+str(index)
-                used.update((helper,helper+'_fixed'))
-                ET.SubElement(root,'link',{'name':helper})
-                fixed = ET.SubElement(root,'joint',{'name':helper+'_fixed','type':'fixed'})
-                ET.SubElement(fixed,'parent',{'link':parent_name})
-                ET.SubElement(fixed,'child',{'link':helper})
-                ET.SubElement(fixed,'origin',{'xyz':xyz,'rpy':' '.join(map(str,rotation))})
-                parent_name,xyz = helper,'0 0 0'
-            parent.set('link',parent_name)
-            origin.set('xyz',xyz)
-            origin.set('rpy',f'{roll} 0 0')
-            factored.append(joint.get('name'))
-        rendered = ET.tostring(root, encoding='unicode') if snapshots or reference or factored else self.urdf
-        return {'urdf':rendered, 'model_sha256':hashlib.sha256(rendered.encode()).hexdigest(),
-                'source_model_sha256':self.sha256, 'source':self.path,
-                'prismatic_display':'fixed_snapshot; reload model after lift movement',
-                'prismatic_positions_m':snapshots, 'prismatic_reference_only':reference,
-                'snapshot_timestamp_ms':self.render_stamp_ms, 'lift_joint_mapping':lift_identity(),
-                'display_rotation':'equivalent_single_axis_fixed_chain',
-                'factored_origin_joints':factored}
+        # Keep the model and live joint values in the same URDF coordinates.
+        # Core renders prismatic displacement and fixed-axis RPY directly.
+        return {'urdf': self.urdf, 'model_sha256': self.sha256,
+                'source_model_sha256': self.sha256, 'source': self.path,
+                'lift_joint_mapping': lift_identity()}
 
 
 class LocoStatePlugin(_JsonSensorPlugin):
@@ -294,6 +221,7 @@ class BaseDrivePlugin:
             'move':(['vx','vy','vyaw','duration'], '本体速度运动，0.1–10秒或-1持续至stop_move；无避障。'),
             'move_relative':(['x','y','yaw','speed'], '按里程计反馈完成相对机身位移/角度，米/度；无避障。'),
             'stop_move':([], '取消本卡运动并等待停车反馈，不制动其他卡片导航。')}, props)
+        _motion_schema(schema, ('move', 'move_relative'))
         schema.update({'x-resource':'base','x-is-dangerous':True,
                        'x-completion':{'actions':['move','move_relative'],'timeout':180},
                        'x-hooks':{'on_interrupt_motion':{'action':'stop_move'},'on_interrupt_all':{'action':'stop_move'}}})
@@ -328,6 +256,8 @@ class BaseDrivePlugin:
                                     "physical_state": "stopped" if stationary else "stopping",
                                     "terminal_confirmed": stationary}
                         return result
+                if action in ("move", "move_relative"):
+                    _require_confirmation(args)
                 if action == "move":
                     duration = _finite_number(args.get("duration"), "duration")
                     if duration != -1 and not .1 <= duration <= 10:
@@ -471,12 +401,8 @@ class BaseDrivePlugin:
 
 class BuiltinSkillPlugin:
     """Internal workflow runner for navigation, localization and factory presets."""
-    def __init__(self, config, worker, name, skill, gate=None, notify=None, require_confirmation=True):
+    def __init__(self, config, worker, name, skill, gate=None, notify=None):
         self.config, self.worker = config, worker
-        # Public Y1 cards use CanvasCard admission and Core actuator policy.
-        # Keep explicit per-call confirmation only for legacy/internal clients
-        # that opt into this contract; never synthesize an acknowledgement.
-        self.require_confirmation = require_confirmation
         self.name, self.skill = name, skill
         self.gate, self.notify = gate, notify or _acp_notify
         self.lock = threading.RLock()
@@ -543,8 +469,7 @@ class BuiltinSkillPlugin:
                 expected = self._action_name()
                 if action != expected:
                     return {"state": "error", "error": "unknown action:" + action}
-                if self.require_confirmation:
-                    _require_confirmation(args)
+                _require_confirmation(args)
                 instruction = self._instruction(args)
                 if self.active:
                     raise ValueError("skill_action_active")
@@ -620,7 +545,7 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
     DESCRIPTION = 'Y1 factory motion presets. Select a category, then a preset from its dropdown. Restricted presets show their reason and cannot execute.'
 
     def __init__(self, config, worker, gate):
-        super().__init__(config, worker, self.NAME, 'Motion', gate=gate, require_confirmation=False)
+        super().__init__(config, worker, self.NAME, 'Motion', gate=gate)
 
     def get_tool(self):
         actions,properties={},{}
@@ -645,6 +570,7 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
         for category in self.CATEGORIES:
             key=category['id']
             schema['x-action-params'][key]['required']=[key+'_preset']
+        _motion_schema(schema, tuple(c['id'] for c in self.CATEGORIES))
         schema.update({'x-resource':['base','torso','arm_l','arm_r'],'x-is-dangerous':True,
                        'x-completion':{'actions':[c['id'] for c in self.CATEGORIES],'timeout':310},
                        'x-hooks':{'on_interrupt_motion':{'action':'cancel'},'on_interrupt_all':{'action':'cancel'}}})
@@ -656,7 +582,7 @@ class FactoryMotionPlugin(BuiltinSkillPlugin):
             selected=args.get(action+'_preset')
             if not isinstance(selected,str) or not any(p['id']==selected for p in category['presets']):
                 return {'state':'error','error':'select_preset_from_category:'+action}
-            return super().dispatch('execute',{'preset_id':selected})
+            return super().dispatch('execute',{'preset_id':selected,'confirm_motion':args.get('confirm_motion')})
         if action not in ('start', 'stop', 'cancel', 'action_status', 'info'):
             return {'state': 'error', 'error': 'unknown action:' + action}
         return super().dispatch(action,args)

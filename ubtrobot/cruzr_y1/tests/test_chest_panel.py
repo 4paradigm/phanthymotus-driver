@@ -27,14 +27,14 @@ class ChestPanelTests(unittest.TestCase):
         gate = MotionGate()
         card = ChestPanelPlugin(worker, gate)
         with patch('chest_panel.threading.Thread'):
-            self.assertEqual('moving', card.dispatch('open', {})['state'])
+            self.assertEqual('moving', card.dispatch('open', {'confirm_motion':True})['state'])
         return card, card.active, worker, gate
 
     def test_lifecycle_and_start_only_read(self):
         worker = Mock()
         card = CanvasCard(ChestPanelPlugin(worker, MotionGate()))
         self.assertEqual('idle', card.start()['state'])
-        self.assertEqual('error', card.dispatch('open', {})['state'])
+        self.assertEqual('error', card.dispatch('open', {'confirm_motion':True})['state'])
         worker.call.assert_not_called()
         self.assertEqual('ready', card.dispatch('start', {})['state'])
         worker.call.assert_called_once_with('chest_panel.status')
@@ -53,7 +53,7 @@ class ChestPanelTests(unittest.TestCase):
         worker, gate = Mock(), MotionGate()
         gate.claim('navigation')
         with patch('chest_panel.threading.Thread') as thread:
-            self.assertEqual('error', ChestPanelPlugin(worker, gate).dispatch('open', {})['state'])
+            self.assertEqual('error', ChestPanelPlugin(worker, gate).dispatch('open', {'confirm_motion':True})['state'])
         worker.call.assert_not_called()
         thread.assert_not_called()
         self.assertEqual('navigation', gate.owner)
@@ -187,7 +187,7 @@ class ChestPanelTests(unittest.TestCase):
         card, task, worker, gate = self.admitted()
         worker.call.return_value = {'stop_acknowledged': True}
         card.dispatch('stop_motion', {})
-        self.assertEqual('error', card.dispatch('close', {})['state'])
+        self.assertEqual('error', card.dispatch('close', {'confirm_motion':True})['state'])
         card._run(task)
         self.assertEqual('cancelled', card.latest['status'])
         worker.call.assert_called_once_with('chest_panel.stop')

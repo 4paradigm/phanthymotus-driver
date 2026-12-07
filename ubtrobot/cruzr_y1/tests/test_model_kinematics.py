@@ -44,30 +44,26 @@ def fk(xml,positions,viewer=False):
 
 
 class ModelKinematicsTests(unittest.TestCase):
-    def test_display_chain_matches_standard_fk_for_all_source_links_and_poses(self):
+    def test_model_and_live_joint_samples_share_unchanged_urdf_coordinates(self):
+        from device import JointsSensorPlugin
+        from test_adapters import MappingWorker
         model=ModelPlugin({});randomizer=random.Random(123)
-        for sample in range(12):
+        worker=MappingWorker({'joints.latest':{}})
+        card=JointsSensorPlugin({},'test',worker,None,model)
+        for _ in range(12):
             positions={name:randomizer.uniform(-1.4,1.4) for name,kind in model.joint_types.items() if kind=='revolute'}
-            positions['prismatic_joint']=.2
-            model.render_positions={'prismatic_joint':.2}
+            positions['prismatic_joint']=randomizer.uniform(-.35,.4)
+            worker.replies['joints.latest']={'states':[{'joint_id':name,'position':q} for name,q in positions.items()]}
+            payload=card._read()
             result=model.dispatch('model',{})
-            source=fk(model.urdf,positions)
-            for viewer in (False,True):
-                rendered=fk(result['urdf'],positions,viewer)
-                for link,expected in source.items():
-                    for row in range(4):
-                        for col in range(4):
-                            self.assertAlmostEqual(expected[row][col],rendered[link][row][col],places=10,
-                                msg=f'{sample} viewer={viewer} {link}')
-            self.assertEqual(model.sha256,result['source_model_sha256'])
-            self.assertIn('L_shoulder_pitch_joint',result['factored_origin_joints'])
-            self.assertIn('R_shoulder_yaw_joint',result['factored_origin_joints'])
-            parsed=ET.fromstring(result['urdf'])
-            names=[e.get('name') for tag in ('link','joint') for e in parsed.findall(tag)]
-            self.assertEqual(len(names),len(set(names)))
-            for joint in parsed.findall('joint'):
-                values=[float(x) for x in joint.find('origin').get('rpy','0 0 0').split()]
-                self.assertLessEqual(sum(abs(x)>1e-12 for x in values),1)
+            self.assertEqual(model.urdf,result['urdf'])
+            self.assertEqual(model.sha256,result['model_sha256'])
+            measured={j['name']:j['q'] for j in payload['joints']}
+            self.assertEqual(positions,measured)
+            self.assertEqual(fk(model.urdf,positions),fk(result['urdf'],measured))
+            lift=next(j for j in payload['joints'] if j['name']=='prismatic_joint')
+            self.assertEqual('prismatic',lift['type'])
+            self.assertEqual('m',lift['position_unit'])
 
     def test_original_viewer_order_is_materially_wrong_at_live_rest_pose(self):
         model=ModelPlugin({})

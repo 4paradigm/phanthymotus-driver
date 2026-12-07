@@ -31,8 +31,8 @@ class MotionCategoryTests(unittest.TestCase):
         self.assertNotIn('list',schema['properties']['action']['enum'])
         for category in self.card.CATEGORIES:
             key=category['id'];field=key+'_preset'
-            self.assertEqual([field],schema['x-action-params'][key]['params'])
-            self.assertEqual([field],schema['x-action-params'][key]['required'])
+            self.assertEqual([field,'confirm_motion'],schema['x-action-params'][key]['params'])
+            self.assertEqual([field,'confirm_motion'],schema['x-action-params'][key]['required'])
             self.assertEqual([p['id'] for p in category['presets']],schema['properties'][field]['enum'])
             self.assertIn(key,schema['x-completion']['actions'])
             for option,preset in zip(schema['properties'][field]['oneOf'],category['presets']):
@@ -48,7 +48,7 @@ class MotionCategoryTests(unittest.TestCase):
                 if preset.get('blocked_reason'):continue
                 card=FactoryMotionPlugin({},self.worker,MotionGate())
                 with self.subTest(preset=preset['id']),patch('cards.threading.Thread') as thread:
-                    out=card.dispatch(key,{key+'_preset':preset['id']})
+                    out=card.dispatch(key,{key+'_preset':preset['id'],'confirm_motion':True})
                     self.assertEqual('running',out['state'])
                     instruction=thread.call_args.kwargs['args'][1]
                     self.assertEqual({'actionId':'avatar/'+preset['id'],'args':{},'completionTimeoutMs':280000},instruction)
@@ -60,7 +60,7 @@ class MotionCategoryTests(unittest.TestCase):
             for preset in category['presets']:
                 if not preset.get('blocked_reason'):continue
                 with self.subTest(preset=preset['id']),patch('cards.threading.Thread') as thread:
-                    out=self.card.dispatch(key,{key+'_preset':preset['id']})
+                    out=self.card.dispatch(key,{key+'_preset':preset['id'],'confirm_motion':True})
                     self.assertEqual('error',out['state'])
                     self.assertIn('preset_not_available',out['error'])
                     self.assertIsNone(self.gate.owner)
@@ -80,7 +80,7 @@ class MotionCategoryTests(unittest.TestCase):
 
     def test_canvas_lifecycle_blocks_new_category_actions_until_started(self):
         wrapped=CanvasCard(self.card)
-        args={'posture_preset':'greetings'}
+        args={'posture_preset':'greetings','confirm_motion':True}
         with patch('cards.threading.Thread') as thread:
             self.assertIn('card_not_started',wrapped.dispatch('posture',args)['error'])
             thread.assert_not_called()

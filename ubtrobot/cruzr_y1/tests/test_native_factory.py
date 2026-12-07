@@ -24,7 +24,7 @@ class NativeFactoryTests(unittest.TestCase):
         original.dispatch.assert_called_with('move', {'confirm_motion': True})
         original.dispatch.return_value = {'state': 'idle'}
         card.dispatch('stop', {})
-        self.assertEqual('error', card.dispatch('move', {})['state'])
+        self.assertEqual('error', card.dispatch('move', {'confirm_motion':True})['state'])
 
     def test_source_factory_fixed_strings_and_truncated_frames(self):
         def field(text):
@@ -243,7 +243,7 @@ class NativeFactoryTests(unittest.TestCase):
         from cards import FactoryMotionPlugin, MotionGate
         card = FactoryMotionPlugin({}, Mock(), MotionGate())
         with patch('cards.threading.Thread') as thread:
-            result = card.dispatch('posture', {'posture_preset':'greetings'})
+            result = card.dispatch('posture', {'confirm_motion':True,'posture_preset':'greetings'})
         self.assertEqual('running', result['state'])
         thread.assert_called_once()
         self.assertEqual('avatar/greetings', thread.call_args.kwargs['args'][1]['actionId'])

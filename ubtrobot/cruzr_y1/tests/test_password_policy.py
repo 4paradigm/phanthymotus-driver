@@ -31,10 +31,10 @@ class PasswordPolicyTests(unittest.TestCase):
             self.assertNotIn('default',prop)
         self.assertNotIn(secret,json.dumps(schema,ensure_ascii=False))
         for value in ('wrong',None,123,[]):
-            out=card.dispatch('start_mapping',{'map_name':'new','password':value})
+            out=card.dispatch('start_mapping',{'confirm_motion':True,'map_name':'new','password':value})
             self.assertEqual('error',out['state']);self.assertNotIn(secret,json.dumps(out,ensure_ascii=False))
         self.assertFalse(worker.calls)
-        out=card.dispatch('start_mapping',{'map_name':'new','password':secret})
+        out=card.dispatch('start_mapping',{'confirm_motion':True,'map_name':'new','password':secret})
         self.assertEqual('mapping',out['state'])
         self.assertTrue(worker.calls)
         for method,args in worker.calls:self.assertNotIn('password',args)
@@ -48,7 +48,7 @@ class PasswordPolicyTests(unittest.TestCase):
         out=card.dispatch('delete_map',{'map_name':'test','password':secret})
         self.assertIn('not_configured',out['error']);worker.call.assert_not_called()
         blank=ControlledSpatial({'password':''},worker,MotionGate())
-        self.assertIn('not_configured',blank.dispatch('start_mapping',{'password':''})['error'])
+        self.assertIn('not_configured',blank.dispatch('start_mapping',{'confirm_motion':True,'password':''})['error'])
 
     def test_canvas_gate_still_blocks_all_public_motion_without_start(self):
         import yaml
@@ -67,8 +67,8 @@ class PasswordPolicyTests(unittest.TestCase):
 
     def test_gesture_does_not_synthesize_a_confirmation_argument(self):
         card=FactoryMotionPlugin({},Mock(),MotionGate())
-        args={'posture_preset':'greetings'}
+        args={'posture_preset':'greetings','confirm_motion':True}
         with patch('cards.BuiltinSkillPlugin.dispatch',return_value={'state':'running'}) as dispatch:
             card.dispatch('posture',args)
-        self.assertEqual(('execute',{'preset_id':'greetings'}),dispatch.call_args.args)
-        self.assertNotIn('confirm_motion',args)
+        self.assertEqual(('execute',{'preset_id':'greetings','confirm_motion':True}),dispatch.call_args.args)
+        self.assertIs(True,args['confirm_motion'])

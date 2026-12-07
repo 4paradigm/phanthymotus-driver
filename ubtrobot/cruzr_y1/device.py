@@ -112,6 +112,23 @@ def _require_confirmation(args: dict) -> None:
         raise ValueError("confirm_motion=true is required for physical motion")
 
 
+def _motion_schema(schema: dict, actions) -> dict:
+    """Declare per-action acknowledgement; dispatch still validates independently."""
+    schema['properties']['confirm_motion'] = {
+        'type': 'boolean',
+        'description': 'Must explicitly be true for this motion request; confirm the area is clear and the emergency stop is accessible.',
+    }
+    for action in actions:
+        params = schema['x-action-params'][action]
+        params['params'].append('confirm_motion')
+        params.setdefault('required', []).append('confirm_motion')
+    schema.setdefault('allOf', []).append({
+        'if': {'properties': {'action': {'enum': list(actions)}}, 'required': ['action']},
+        'then': {'required': ['confirm_motion'], 'properties': {'confirm_motion': {'const': True}}},
+    })
+    return schema
+
+
 def _acp_notify(action_id: str, status: str, result: dict, tool_name: str) -> None:
     """Complete a long-running arm action at Agent Core."""
     url = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
@@ -654,9 +671,6 @@ class JointsSensorPlugin(_JsonSensorPlugin):
             for source, target in (('velocity','dq'), ('effort','tau')):
                 if state.get(source) is not None: joint[target] = state[source]
             joints.append(joint)
-        if self._model:
-            self._model.render_positions = {j['name']:j['q'] for j in joints if j['type']=='prismatic'}
-            self._model.render_stamp_ms = timing['stamp_ns']//1_000_000
         names = [j['name'] for j in joints]
         missing = set(names) - self._model.joint_names if self._model and self._model.urdf else set()
         self._skeleton_error = 'URDF joint name mismatch: '+','.join(sorted(missing)) if missing else ''

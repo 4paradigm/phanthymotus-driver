@@ -2,7 +2,7 @@
 import hmac
 import threading
 from cards import BuiltinSkillPlugin
-from device import _finite_number
+from device import _finite_number, _require_confirmation, _motion_schema
 from common.vendor_runtime import action_schema,tool
 
 
@@ -19,10 +19,11 @@ class LocalizationWorkflow(BuiltinSkillPlugin):
 
 
 class ControlledSpatial:
+    MOTION_ACTIONS = ('navigate_to_pose', 'navigate_to_tag', 'relocalize', 'start_mapping', 'stop_mapping')
     def __init__(self,config,worker,gate):
         self.worker,self.gate,self.lock=worker,gate,threading.RLock()
-        self.navigation=BuiltinSkillPlugin(config,worker,'controlled_spatial','Navigation',gate=gate,require_confirmation=False)
-        self.localization=LocalizationWorkflow(config,worker,'controlled_spatial','Localization',gate=gate,require_confirmation=False)
+        self.navigation=BuiltinSkillPlugin(config,worker,'controlled_spatial','Navigation',gate=gate)
+        self.localization=LocalizationWorkflow(config,worker,'controlled_spatial','Localization',gate=gate)
         password=config.get('password')
         if password is not None and not isinstance(password,str):
             raise ValueError('configured_password_must_be_string')
@@ -61,6 +62,7 @@ class ControlledSpatial:
                         'description':'由操作者提供的受保护操作密码；须先在部署配置或卡片配置中设置，无默认密码。'},
             'timeout_ms':{'type':'integer','minimum':1000,'maximum':120000,'description':'重定位等待时间，1000–120000毫秒，默认30000。'}}
         schema=action_schema(actions,props)
+        _motion_schema(schema, self.MOTION_ACTIONS)
         schema.update({'x-resource':'base','x-is-dangerous':True,
                        'x-completion':{'actions':['navigate_to_tag','navigate_to_pose','relocalize'],'timeout':310},
                        'x-hooks':{'on_interrupt_motion':{'action':'stop_nav'},'on_interrupt_all':{'action':'stop_nav'}}})
@@ -95,7 +97,12 @@ class ControlledSpatial:
                 # Passwords stay at this UI-operation boundary, not in worker
                 # requests. Internal map mutation intent is not user consent.
                 args.pop('password',None)
-                args['confirm']=True
+                if action in self.MOTION_ACTIONS:
+                    _require_confirmation(args)
+                # Worker map-mutation intent is separate from motion consent.
+                # Never add either confirmation to a navigation request.
+                if action in ('start_mapping','stop_mapping','load_map','delete_map','tag_place','untag_place'):
+                    args['confirm'] = True
                 if action in ('navigate_to_pose','navigate_to_tag'):
                     ratio=_finite_number(args.get('speed',.5),'speed')
                     if not .1<=ratio<=1:raise ValueError('speed_ratio_must_be_0.1_to_1')

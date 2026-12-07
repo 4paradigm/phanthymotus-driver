@@ -130,7 +130,7 @@ class FrontendContracts(unittest.TestCase):
         self.assertFalse(loco._display['chassis_moving'])
         self.assertEqual('braked',loco._display['chassis_mode'])
 
-    def test_prismatic_display_has_measured_trunk_without_changing_source_resource(self):
+    def test_prismatic_display_preserves_live_joint_and_source_model(self):
         import xml.etree.ElementTree as ET
         from cards import ModelPlugin
         from device import JointsSensorPlugin
@@ -139,10 +139,11 @@ class FrontendContracts(unittest.TestCase):
         JointsSensorPlugin({},'test',worker,None,model)._read()
         out=model.dispatch('model',{})
         joint=ET.fromstring(out['urdf']).find("joint[@name='prismatic_joint']")
-        self.assertEqual('fixed',joint.get('type'))
-        self.assertAlmostEqual(1.255,float(joint.find('origin').get('xyz').split()[2]))
+        self.assertEqual('prismatic',joint.get('type'))
+        self.assertAlmostEqual(.875,float(joint.find('origin').get('xyz').split()[2]))
         self.assertEqual('prismatic',model.joint_types['prismatic_joint'])
-        self.assertEqual(.38,out['prismatic_positions_m']['prismatic_joint'])
+        self.assertEqual(source,out['urdf'])
+        self.assertEqual(model.sha256,out['model_sha256'])
         self.assertEqual(source,Path(model.path).read_text())
 
     def test_all_canvas_parameter_fields_explain_allowed_values(self):
@@ -160,7 +161,7 @@ class FrontendContracts(unittest.TestCase):
         from cards import ModelPlugin
         model=ModelPlugin({});out=model.dispatch('model',{})
         joint=ET.fromstring(out['urdf']).find("joint[@name='prismatic_joint']")
-        self.assertEqual('fixed',joint.get('type'))
-        self.assertEqual({},out['prismatic_positions_m'])
-        self.assertEqual(['prismatic_joint'],out['prismatic_reference_only'])
-        self.assertIsNone(out['snapshot_timestamp_ms'])
+        self.assertEqual('prismatic',joint.get('type'))
+        self.assertEqual(model.urdf,out['urdf'])
+        self.assertNotIn('prismatic_positions_m',out)
+        self.assertNotIn('snapshot_timestamp_ms',out)

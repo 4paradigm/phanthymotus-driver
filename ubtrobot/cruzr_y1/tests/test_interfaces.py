@@ -21,13 +21,13 @@ class PublicInterfaces(unittest.TestCase):
         completed=threading.Event()
         card=BaseDrivePlugin({},worker,MotionGate(),lambda *args:completed.set())
         schema=card.get_tool()['inputSchema'];actions=schema['x-action-params']
-        self.assertEqual(['vx','vy','vyaw','duration'],actions['move']['params'])
-        self.assertEqual(['x','y','yaw','speed'],actions['move_relative']['params'])
-        self.assertNotIn('confirm_motion',schema['properties'])
+        self.assertEqual(['vx','vy','vyaw','duration','confirm_motion'],actions['move']['params'])
+        self.assertEqual(['x','y','yaw','speed','confirm_motion'],actions['move_relative']['params'])
+        self.assertIn('confirm_motion',schema['properties'])
         for duration in (0,.05,11):
-            self.assertEqual('error',card.dispatch('move',{'duration':duration})['state'])
-        self.assertEqual('error',card.dispatch('move',{'vx':.7,'vy':.7,'duration':1})['state'])
-        self.assertEqual('moving',card.dispatch('move',{'vyaw':10,'duration':-1})['state'])
+            self.assertEqual('error',card.dispatch('move',{'confirm_motion':True,'duration':duration})['state'])
+        self.assertEqual('error',card.dispatch('move',{'confirm_motion':True,'vx':.7,'vy':.7,'duration':1})['state'])
+        self.assertEqual('moving',card.dispatch('move',{'confirm_motion':True,'vyaw':10,'duration':-1})['state'])
         try:
             deadline=time.monotonic()+1
             while not worker.calls and time.monotonic()<deadline:time.sleep(.01)
@@ -42,7 +42,7 @@ class PublicInterfaces(unittest.TestCase):
         worker=MappingWorker({'chassis.odometry':pose})
         card=BaseDrivePlugin({},worker,MotionGate())
         with patch('cards.threading.Thread') as thread:
-            out=card.dispatch('move_relative',{'x':1,'y':0,'yaw':90})
+            out=card.dispatch('move_relative',{'confirm_motion':True,'x':1,'y':0,'yaw':90})
         self.assertEqual('moving',out['state'])
         target=thread.call_args.kwargs['args'][2]
         self.assertAlmostEqual(2,target[0]);self.assertAlmostEqual(4,target[1]);self.assertAlmostEqual(math.pi,target[2])
@@ -61,14 +61,14 @@ class PublicInterfaces(unittest.TestCase):
         worker=Mock();card=LiftPlugin({},worker,MotionGate())
         definition=card.get_tool();self.assertEqual('lifting',definition['name'])
         actions=definition['inputSchema']['x-action-params']
-        self.assertEqual(['position_m'],actions['set_position']['params'])
-        self.assertEqual([],actions['home']['params'])
+        self.assertEqual(['position_m','confirm_motion'],actions['set_position']['params'])
+        self.assertEqual(['confirm_motion'],actions['home']['params'])
         self.assertIn('设置0以下请让双臂抬起',definition['description'])
         self.assertIn('设置0以下请让双臂抬起',definition['inputSchema']['properties']['position_m']['description'])
-        self.assertEqual('error',card.dispatch('set_position',{'position_m':.42})['state'])
+        self.assertEqual('error',card.dispatch('set_position',{'confirm_motion':True,'position_m':.42})['state'])
         worker.call.assert_not_called()
         with patch('lift.threading.Thread') as thread:
-            self.assertEqual('moving',card.dispatch('set_position',{'position_m':.2})['state'])
+            self.assertEqual('moving',card.dispatch('set_position',{'confirm_motion':True,'position_m':.2})['state'])
         self.assertEqual(.2,thread.call_args.kwargs['args'][1])
 
     def test_spatial_names_speed_ratio_and_password_match_shared_reference(self):
@@ -76,9 +76,9 @@ class PublicInterfaces(unittest.TestCase):
         schema=card.get_tool()['inputSchema'];actions=schema['x-action-params']
         self.assertEqual(['map_name'],actions['load_map']['params'])
         self.assertEqual(['name','description'],actions['tag_place']['params'])
-        self.assertEqual([],actions['stop_mapping']['params'])
+        self.assertEqual(['confirm_motion'],actions['stop_mapping']['params'])
         self.assertNotIn('confirm',schema['properties']);self.assertNotIn('map_uuid',schema['properties'])
-        self.assertEqual('error',card.dispatch('start_mapping',{'map_name':'new'})['state'])
+        self.assertEqual('error',card.dispatch('start_mapping',{'confirm_motion':True,'map_name':'new'})['state'])
         worker.call.assert_not_called()
         worker.call.return_value={'state':'loading'}
         card.dispatch('load_map',{'map_name':'office'})
