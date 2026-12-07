@@ -1,7 +1,7 @@
 services:
   expression:
     image: ${Q1_EXPRESSION_IMAGE:?Set the Jetson-adapted expression image}
-    container_name: embodied-primebot-q1-expression
+    container_name: embodied-primebot-q1
     platform: linux/arm64
     network_mode: host
     restart: unless-stopped

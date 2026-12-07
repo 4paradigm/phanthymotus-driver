@@ -4,7 +4,7 @@
 
 保留常驻 ROS 2 客户端，后台发现 Q1 的 PlayEmotion 服务；play/reset 同步返回请求接受情况，不发送虚假的“动画已完成”ACP。无 GPU、NPU、VOP 或 perception/actucore 依赖。
 
-专用 jetson_main.py 只注册 expression，不启动 battery；容器名 embodied-primebot-q1-expression，端口 15778，与 joints 的 15788 分开。Dockerfile 已复制该入口，须重新构建镜像，旧 PR 镜像不可直接执行新入口。
+专用 jetson_main.py 只注册 expression，不启动 battery；容器名 embodied-primebot-q1，端口 15778，与 joints 的 15788 分开。Dockerfile 已复制该入口，须重新构建镜像，旧 PR 镜像不可直接执行新入口。
 
 在 primebot/q1/deploy 下准备 .env：
 
