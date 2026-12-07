@@ -337,6 +337,7 @@ class VisitorSite:
         self.profile_dir = profile_dir
         self._pw = self._context = self._page = None
         self._headless = True
+        self._query_headers: dict[str, str] | None = None
 
     # ── Browser ──────────────────────────────────────────────────────────────
 
@@ -369,6 +370,7 @@ class VisitorSite:
             self._headless = headless
             self._context.add_init_script(script=_PRINT_READY_JS)
         self._page = next((p for p in self._context.pages if not p.is_closed()), None) or self._context.new_page()
+        self._query_headers = None
         return self._page
 
     def _close_context(self) -> None:
@@ -378,6 +380,7 @@ class VisitorSite:
         except Exception:
             pass
         self._context = self._page = None
+        self._query_headers = None
 
     def close(self) -> None:
         self._close_context()
@@ -426,6 +429,7 @@ class VisitorSite:
                 except Timeout as exc:
                     self._check_login(page)
                     raise SiteError("query_not_found", "访客网页上没有找到访客查询，请确认填写的是访客列表页地址") from exc
+            self._check_login(page)
             return auth_headers(captured[-1].all_headers())
         finally:
             page.remove_listener("request", observe)
@@ -444,9 +448,7 @@ class VisitorSite:
             page.wait_for_timeout(100)
         self._check_login(page)
 
-    def _query(self, day: str, headless: bool = True) -> tuple[Any, list[Visit]]:
-        page = self._browser(headless)
-        headers = self._load_list(page)
+    def _fetch_visits(self, page, day: str, headers: dict[str, str]) -> list[Visit]:
         body = {"bookingPerson": "", "contacts": "", "orders": [{"asc": False, "column": "visit_start_date"}],
                 "pageNum": 1, "pageSize": 100, "reasonId": None, "status": None,
                 "visitTimeBegin": f"{day} 00:00:00", "visitTimeEnd": f"{day} 23:59:59"}
@@ -468,20 +470,32 @@ class VisitorSite:
         if isinstance(payload, dict) and (str(payload.get("code")).lower() in ("401", "403", "unauthorized")
                                           or "登录" in str(payload.get("msg") or payload.get("message") or "")):
             raise SiteError("login_required", "访客系统登录已失效，请在前台电脑的 Edge 里重新登录")
-        return page, extract_visits(payload)
+        return extract_visits(payload)
 
     def visits(self, day: str) -> list[Visit]:
-        return self._query(day)[1]
+        page = self._browser()
+        headers = self._query_headers if page.url == self.list_url else None
+        if headers is not None:
+            try:
+                # The session is warm, but the visitor data must still be fetched.
+                return self._fetch_visits(page, day, headers)
+            except SiteError as exc:
+                if exc.code != "login_required":
+                    raise
+        self._query_headers = None
+        headers = self._load_list(page)
+        visits = self._fetch_visits(page, day, headers)
+        self._query_headers = headers
+        return visits
 
     # ── Printing ─────────────────────────────────────────────────────────────
 
     @staticmethod
-    def _rows_with(page, text: str) -> list:
-        rows = page.locator("tr")
-        return [rows.nth(i) for i in range(rows.count()) if rows.nth(i).get_by_text(text, exact=True).count()]
+    def _rows_with(page, text: str):
+        return page.locator("tr").filter(has=page.get_by_text(text, exact=True))
 
     def _guest_row(self, page, visit: Visit):
-        rows = [r for r in self._rows_with(page, visit.name)
+        rows = [r for r in self._rows_with(page, visit.name).all()
                 if not visit.phone_tail or visit.phone_tail in r.inner_text(timeout=1000)]
         if len(rows) > 1:
             raise SiteError("visitor_ambiguous", "预约里有同名且手机号尾号相同的访客，不能自动打印")
@@ -489,12 +503,20 @@ class VisitorSite:
 
     def _open_guest_row(self, page, visit: Visit):
         """Booking row → its "查看" detail → the guest's own row."""
+        from playwright.sync_api import TimeoutError as Timeout
+
         if not visit.booking_code:
             raise SiteError("booking_code_missing", "查询结果缺少预约编号，无法定位访客")
         bookings = self._rows_with(page, visit.booking_code)
-        if len(bookings) != 1:
+        # The site's request can be sent before its table is rendered.
+        try:
+            bookings.first.wait_for(state="visible", timeout=5000)
+        except Timeout:
+            self._check_login(page)
+        if bookings.count() != 1:
             raise SiteError("booking_row_missing", "访客列表里找不到唯一的对应预约，请检查列表筛选条件")
-        bookings[0].get_by_text("查看", exact=True).click(timeout=5000)
+        self._check_login(page)
+        bookings.get_by_text("查看", exact=True).click(timeout=5000)
         for _ in range(10):
             row = self._guest_row(page, visit)
             if row is not None:
@@ -504,9 +526,19 @@ class VisitorSite:
 
     def print_badge(self, visit: Visit, printer: str, day: str) -> str:
         """Click "打印访客贴" for `visit`; return its status afterwards."""
-        use_printer(printer)
-        page, _ = self._query(day, headless=False)
-        row = self._open_guest_row(page, visit)
+        with timings.phase("select_printer"):
+            use_printer(printer)
+        page = self._browser(headless=False)
+        # The headless query already selected the visit. The visible page only
+        # needs its own table load so we can recheck the visitor before clicking.
+        headers = self._load_list(page)
+        try:
+            row = self._open_guest_row(page, visit)
+        except SiteError as exc:
+            if exc.code == "booking_row_missing":
+                # If the table never rendered, check whether auth or the API failed.
+                self._fetch_visits(page, day, headers)
+            raise
         if NOT_ADMITTED not in row.inner_text(timeout=1000):
             raise SiteError("status_not_printable", "访客已不是未入场状态，没有打印")
         action = row.get_by_text("打印访客贴", exact=True)
@@ -516,8 +548,10 @@ class VisitorSite:
         action.click(timeout=5000)
         # Whether or not the print page reported progress, the refreshed
         # status is what says the site took the print.
-        self._wait_print_submitted(page, before)
-        status = self._refreshed_status(page, visit)
+        with timings.phase("wait_print"):
+            self._wait_print_submitted(page, before)
+        with timings.phase("confirm_print"):
+            status = self._refreshed_status(page, visit)
         for extra in set(self._context.pages) - before:
             try:
                 extra.close()

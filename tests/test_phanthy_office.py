@@ -490,6 +490,111 @@ def test_only_printing_opens_edge_on_the_desktop(edge, tmp_path):
     assert len(launched) == 2
 
 
+@pytest.mark.parametrize("headers", [{}, {"authorization": "test-token"}])
+def test_warm_query_fetches_fresh_visits_without_reloading(edge, tmp_path, monkeypatch, headers):
+    site = visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)
+    loads, requests = [], []
+
+    def load(page):
+        loads.append(page)
+        return headers
+
+    def fetch(page, day, used_headers):
+        requests.append((day, used_headers))
+        return [visitor_site.Visit(day, "张三")]
+
+    monkeypatch.setattr(site, "_load_list", load)
+    monkeypatch.setattr(site, "_fetch_visits", fetch)
+    assert site.visits("2026-11-25")[0].visit_id == "2026-11-25"
+    assert site.visits("2026-11-26")[0].visit_id == "2026-11-26"
+    assert len(loads) == 1
+    assert requests == [("2026-11-25", headers), ("2026-11-26", headers)]
+
+    loads[0].closed = True
+    site.visits("2026-11-26")
+    assert len(loads) == 2 and loads[1] is not loads[0]
+
+
+def test_warm_query_recaptures_expired_auth_once(edge, tmp_path, monkeypatch):
+    site = visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)
+    old_headers, new_headers = {"authorization": "old"}, {"authorization": "new"}
+    headers = iter([old_headers, new_headers])
+    requests = []
+
+    def fetch(page, day, used_headers):
+        requests.append(used_headers)
+        if requests == [old_headers, old_headers]:
+            raise visitor_site.SiteError("login_required", "访客系统需要登录")
+        return []
+
+    monkeypatch.setattr(site, "_load_list", lambda page: next(headers))
+    monkeypatch.setattr(site, "_fetch_visits", fetch)
+    for _ in range(3):
+        assert site.visits("2026-11-25") == []
+    assert requests == [old_headers, old_headers, new_headers, new_headers]
+
+
+def test_print_waits_for_booking_row_before_checking_uniqueness(edge, tmp_path, monkeypatch):
+    site = visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)
+    page = site._browser(headless=False)
+    visit = visitor_site.Visit("1", "张三", booking_code="booking-1")
+
+    class Bookings:
+        ready = False
+
+        @property
+        def first(self):
+            return self
+
+        def wait_for(self, *, state, timeout):
+            assert state == "visible"
+            self.ready = True
+
+        def count(self):
+            return 2 if self.ready else 0
+
+    bookings = Bookings()
+    monkeypatch.setattr(site, "_rows_with", lambda page, text: bookings)
+    with pytest.raises(visitor_site.SiteError) as exc:
+        site._open_guest_row(page, visit)
+    assert bookings.ready
+    assert exc.value.code == "booking_row_missing"
+
+
+@pytest.mark.parametrize("status", [visitor_site.NOT_ADMITTED, visitor_site.ADMITTED])
+def test_print_skips_duplicate_query_but_rechecks_status(edge, tmp_path, monkeypatch, status):
+    from types import SimpleNamespace
+
+    launched, _ = edge
+    site = visitor_site.VisitorSite(CONFIG["page_url"], tmp_path)
+    visit = visitor_site.Visit("1", "张三", booking_code="booking-1")
+    events = []
+    action = SimpleNamespace(count=lambda: 1, click=lambda **kwargs: events.append("click"))
+    row = SimpleNamespace(inner_text=lambda **kwargs: status,
+                          get_by_text=lambda *args, **kwargs: action)
+
+    monkeypatch.setattr(visitor_site, "use_printer", lambda name: None)
+    monkeypatch.setattr(site, "_load_list", lambda page: events.append("load_table"))
+    monkeypatch.setattr(site, "_fetch_visits", lambda *args: pytest.fail("duplicate query"))
+    monkeypatch.setattr(site, "_open_guest_row", lambda page, visit: row)
+    monkeypatch.setattr(site, "_wait_print_submitted", lambda *args: events.append("wait_print"))
+
+    def confirm(*args):
+        events.append("confirm")
+        return visitor_site.ADMITTED
+
+    monkeypatch.setattr(site, "_refreshed_status", confirm)
+    if status == visitor_site.ADMITTED:
+        with pytest.raises(visitor_site.SiteError) as exc:
+            site.print_badge(visit, "", "2026-11-25")
+        assert exc.value.code == "status_not_printable"
+        assert events == ["load_table"]
+    else:
+        assert site.print_badge(visit, "", "2026-11-25") == visitor_site.ADMITTED
+        assert events == ["load_table", "click", "wait_print", "confirm"]
+    assert [context.headless for context in launched] == [False]
+
+
 def test_install_makes_edge_print_to_the_windows_default_printer():
     """The printer setting works by switching the Windows default; Edge only
     follows it with this policy, otherwise it reuses the last printer."""
