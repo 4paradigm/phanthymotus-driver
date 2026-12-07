@@ -52,9 +52,6 @@ rokae-helios:
     - AGENT_CORE_URL=${HELIOS_AGENT_CORE_URL:-https://127.0.0.1:15678}
     - HELIOS_STATE_URL=${HELIOS_STATE_URL:-ws://192.168.0.161:8888/ws}
     - HELIOS_BATTERY_STATE_URL=${HELIOS_BATTERY_STATE_URL:-ws://192.168.0.100/ws/AGVInfo}
-    # loco_relative_move: chassis motion and lateral travel stay off unless the deployment opts in.
-    - HELIOS_CHASSIS_MOTION_ENABLED=${HELIOS_CHASSIS_MOTION_ENABLED:-}
-    - HELIOS_CHASSIS_ALLOW_LATERAL=${HELIOS_CHASSIS_ALLOW_LATERAL:-}
   logging:
     driver: local
     options:

@@ -153,20 +153,17 @@ def test_waking_base_is_tolerated_only_with_wake_codes():
     assert exceptions.blocked(waking=True)
 
 
-ENABLED = {"chassis_motion_enabled": True, "chassis_allow_lateral": True}
-
-
-@pytest.fixture(autouse=True)
-def no_switch_env(monkeypatch):
-    monkeypatch.delenv("HELIOS_CHASSIS_MOTION_ENABLED", raising=False)
-    monkeypatch.delenv("HELIOS_CHASSIS_ALLOW_LATERAL", raising=False)
+ENABLED = {}
 
 
 class FakeProc:
-    """Stands in for the worker: writes its reply to the result pipe it was handed, then exits."""
+    """Stands in for the worker: writes its reply to the result pipe it was handed, then exits.
 
-    def __init__(self, reply, result_fd):
-        self.reply, self.returncode, self.terminated = reply, None, False
+    hang=True models a worker stuck in an SDK call that ignores SIGTERM until it is killed."""
+
+    def __init__(self, reply, result_fd, hang=False):
+        self.reply, self.returncode, self.terminated, self.killed = reply, None, False, False
+        self.hang = hang
         self.fd = os.dup(result_fd)  # the parent closes its copy right after spawning
         self.done = threading.Event()
         self.lock = threading.Lock()
@@ -183,10 +180,13 @@ class FakeProc:
 
     def terminate(self):
         self.terminated = True
-        self.done.set()
+        if not self.hang:
+            self.done.set()
 
     def kill(self):
-        self.terminate()
+        self.killed = True
+        self.reply = ""  # killed: the worker never writes its result
+        self.done.set()
 
     def wait(self, timeout=None):
         if not self.done.wait(timeout):
@@ -195,14 +195,15 @@ class FakeProc:
         return self.returncode
 
 
-def card(reply='{"status": "completed", "result": {"stop_reason": "target_reached"}}\n', config=ENABLED):
+def card(reply='{"status": "completed", "result": {"stop_reason": "target_reached"}}\n', config=ENABLED,
+         hang=False):
     calls, notified = [], []
     procs = []
 
     def popen(argv, **kwargs):
         assert kwargs["pass_fds"] == (int(argv[-1]),) and "stdout" not in kwargs
         calls.append(argv)
-        procs.append(FakeProc(reply, int(argv[-1])))
+        procs.append(FakeProc(reply, int(argv[-1]), hang))
         return procs[-1]
 
     move = HeliosRelativeMove(dict(config), popen=popen, notify=lambda *a: notified.append(a))
@@ -220,7 +221,10 @@ def wait_for(predicate):
 def test_schema_declares_base_completion_and_interrupt_hooks():
     schema = HeliosRelativeMove({}).get_tools()[0]["inputSchema"]
     assert schema["x-resource"] == "base"
-    assert schema["x-completion"]["actions"] == ["move", "rotate"]
+    assert schema["x-completion"]["actions"] == ["move"]
+    assert schema["properties"]["action"]["enum"] == ["move", "stop_move"]
+    assert set(schema["x-action-params"]) == {"move", "stop_move"}
+    assert HeliosRelativeMove.PREFIX == "loco_relative_move"
     assert schema["x-hooks"] == {"on_interrupt_motion": {"action": "stop_move"},
                                  "on_interrupt_all": {"action": "stop_move"}}
 
@@ -231,16 +235,10 @@ def test_move_runs_the_worker_and_reports_completion():
     assert reply["state"] == "running"
     assert calls[0][1:3] == ["-P", str(DRIVER / "relative_move_worker.py")]
     assert calls[0][5:8] == ["0.5", "0", "90"]
-    status = move.dispatch("status", {})
-    assert status["state"] == "running" and status["active"]["target"] == {"x_m": 0.5, "y_m": 0, "yaw_deg": 90}
     assert move.dispatch("move", {"x_m": 1})["error"]
     procs[0].done.set()
     assert wait_for(lambda: notified)
     assert notified == [(reply["action_id"], "completed", {"stop_reason": "target_reached"})]
-    last = move.dispatch("status", {})
-    assert last["state"] == "idle" and last["active"] is None
-    assert last["last_result"] == {"action_id": reply["action_id"], "status": "completed",
-                                   "stop_reason": "target_reached"}
 
 
 def test_stop_move_terminates_the_worker():
@@ -248,7 +246,24 @@ def test_stop_move_terminates_the_worker():
     move.dispatch("move", {"yaw_deg": 30})
     assert move.dispatch("stop_move", {}) == {"state": "idle", "stopped": True}
     assert wait_for(lambda: notified)
-    assert procs[0].terminated and notified[0][1] == "cancelled"
+    assert procs[0].terminated and not procs[0].killed and notified[0][1] == "cancelled"
+
+
+def test_stop_move_reports_an_error_when_the_worker_must_be_killed(monkeypatch):
+    # A worker stuck in an SDK call is killed after the grace period, which skips its zero-speed
+    # and release path: stop_move must not claim the base is idle.
+    monkeypatch.setattr("rokae.helios.relative_move.STOP_GRACE_S", 0.05)
+    move, _, procs, notified = card(hang=True)
+    move.dispatch("move", {"x_m": 0.3})
+    reply = move.dispatch("stop_move", {})
+    assert reply["state"] == "error" and reply["stopped"] is False and "unconfirmed" in reply["error"]
+    assert procs[0].terminated and procs[0].killed
+    assert wait_for(lambda: notified) and notified[0][1] == "error"
+
+
+def test_stop_move_without_a_move_is_idle():
+    move, _, _, _ = card()
+    assert move.dispatch("stop_move", {}) == {"state": "idle", "stopped": False}
 
 
 @pytest.mark.parametrize("args", [{"x_m": 6}, {"yaw_deg": 400}, {"x_m": True}, {"x_m": float("nan")}])
@@ -263,55 +278,6 @@ def test_worker_crash_is_reported_as_error():
     procs[0].done.set()
     assert wait_for(lambda: notified)
     assert notified[0][1] == "error"
-
-
-def test_motion_and_lateral_are_off_until_the_deployment_opts_in(monkeypatch):
-    move, calls, _, _ = card(config={})
-    status = move.dispatch("status", {})
-    assert status["motion_enabled"] is False and status["lateral_enabled"] is False
-    assert "y_m" not in move.get_tools()[0]["inputSchema"]["properties"]
-    for action, args in (("move", {"x_m": 0.5}), ("rotate", {"angle_deg": 30})):
-        with pytest.raises(ValueError, match="HELIOS_CHASSIS_MOTION_ENABLED"):
-            move.dispatch(action, args)
-    assert calls == []
-    monkeypatch.setenv("HELIOS_CHASSIS_MOTION_ENABLED", "1")
-    move, calls, _, _ = card(config={})
-    with pytest.raises(ValueError, match="HELIOS_CHASSIS_ALLOW_LATERAL"):
-        move.dispatch("move", {"y_m": 0.5})
-    assert move.dispatch("move", {"x_m": 0.5})["state"] == "running" and len(calls) == 1
-    monkeypatch.setenv("HELIOS_CHASSIS_ALLOW_LATERAL", "1")
-    move, calls, _, _ = card(config={})
-    assert "y_m" in move.get_tools()[0]["inputSchema"]["properties"]
-    assert move.dispatch("move", {"y_m": 0.5})["state"] == "running"
-
-
-def test_service_passes_both_switches_default_off():
-    service = (DRIVER / "deploy/service.yml").read_text()
-    assert "HELIOS_CHASSIS_MOTION_ENABLED=${HELIOS_CHASSIS_MOTION_ENABLED:-}" in service
-    assert "HELIOS_CHASSIS_ALLOW_LATERAL=${HELIOS_CHASSIS_ALLOW_LATERAL:-}" in service
-
-
-def test_empty_deployment_switch_leaves_config_in_charge(monkeypatch):
-    # service.yml passes the variables through empty when the host does not set them
-    monkeypatch.setenv("HELIOS_CHASSIS_MOTION_ENABLED", "")
-    monkeypatch.setenv("HELIOS_CHASSIS_ALLOW_LATERAL", "")
-    move, _, _, _ = card(config={"chassis_motion_enabled": True, "chassis_allow_lateral": True})
-    status = move.dispatch("status", {})
-    assert status["motion_enabled"] is True and status["lateral_enabled"] is True
-    move, _, _, _ = card(config={})
-    assert move.dispatch("status", {})["motion_enabled"] is False
-    monkeypatch.setenv("HELIOS_CHASSIS_MOTION_ENABLED", "0")
-    move, _, _, _ = card(config={"chassis_motion_enabled": True})
-    assert move.dispatch("status", {})["motion_enabled"] is False  # an explicit 0 still wins
-    assert HeliosRelativeMove.PREFIX == "loco_relative_move"
-
-
-def test_rotate_turns_in_place_through_the_worker():
-    move, calls, _, _ = card()
-    assert move.dispatch("rotate", {"angle_deg": -90})["state"] == "running"
-    assert calls[0][5:8] == ["0", "0", "-90"]
-    actions = move.get_tools()[0]["inputSchema"]["x-action-params"]
-    assert set(actions) == {"move", "rotate", "stop_move", "status"}
 
 
 @pytest.mark.parametrize("key", ["relative_max_linear_m_s", "relative_max_angular_deg_s"])
