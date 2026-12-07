@@ -120,18 +120,27 @@ class Controller:
             dx, dy = rotate(x, y, self.start[2])
             self.target = (self.start[0] + dx, self.start[1] + dy,
                            self.start[2] + math.radians(yaw_deg))
-            heading = self.start[2]
-            for attempt in range(CORRECTIONS + 1):
-                self.corrections = attempt
-                if self._error()[0] > POS_TOL:
+            # Reach the position first (translate, settle, correct the position), then turn
+            # (rotate, settle, correct the heading). Only if the turn itself moved the base out of
+            # the position tolerance is the position corrected again afterwards.
+            heading, nominal = self.start[2], 0
+            self.corrections = 0
+            nominal += self._error()[0] > POS_TOL
+            nominal += abs(self._error()[1]) > YAW_TOL
+            for phase in range(nominal + CORRECTIONS):
+                distance, yaw_error = self._error()
+                if distance > POS_TOL:
                     self._translate(heading)
-                if abs(self._error()[1]) > YAW_TOL:
+                elif abs(yaw_error) > YAW_TOL:
                     self._rotate()
                     heading = self.target[2]
-                self._settle()
-                distance, yaw_error = self._error()
-                if distance <= POS_TOL and abs(yaw_error) <= YAW_TOL:
+                else:
                     return "completed", self.result("target_reached")
+                self._settle()
+                self.corrections = max(0, phase + 1 - nominal)
+            distance, yaw_error = self._error()
+            if distance <= POS_TOL and abs(yaw_error) <= YAW_TOL:
+                return "completed", self.result("target_reached")
             return "error", self.result("tolerance_not_reached")
         except Stopped as reason:
             return ("cancelled" if str(reason) == "cancelled" else "error"), self.result(str(reason))
@@ -245,13 +254,15 @@ class Controller:
     def _settle(self):
         since = self.clock()
         anchor, anchor_at = self._read(), since
-        while self.clock() - since < SETTLE_LIMIT_S:
+        delay = min(self.delay_s or 0.0, DELAY_MAX_S)
+        while self.clock() - since < SETTLE_LIMIT_S + 2 * delay:
             self._command(0.0, 0.0, 0.0)
             pose = self._read()
             if (math.hypot(pose[0] - anchor[0], pose[1] - anchor[1]) > SETTLE_M
                     or abs(pose[2] - anchor[2]) > SETTLE_RAD):
                 anchor, anchor_at = pose, self.clock()
-            elif self.clock() - anchor_at >= SETTLE_WINDOW_S:
+            elif self.clock() - anchor_at >= max(SETTLE_WINDOW_S, delay):
+                # still for at least one delay: commands sent before the stop are all applied
                 return
         raise Stopped("not_settled")
 

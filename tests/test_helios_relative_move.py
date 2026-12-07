@@ -102,6 +102,35 @@ def test_delayed_base_converges_instead_of_oscillating(dead_s, x, y, yaw):
     assert math.hypot(forward - x, left - y) <= worker.POS_TOL
 
 
+class FastBase(DelayedBase):
+    """Delayed base that travels faster than commanded (scale > 1), so a translation overshoots."""
+
+    def __init__(self, dead_s, scale, **kwargs):
+        self.scale = scale
+        super().__init__(dead_s, **kwargs)
+
+    def send(self, vx, vy, wz):
+        return super().send(vx * self.scale, vy * self.scale, wz)
+
+
+@pytest.mark.parametrize("dead_s", [0.3, 0.6, 1.0])
+@pytest.mark.parametrize("scale", [0.8, 1.3, 1.6])
+def test_position_is_reached_before_turning(dead_s, scale):
+    # On the robot a move with a turn went: translate, turn, then translate again to fix the
+    # position. The position is now settled and corrected first, then the base turns.
+    base = FastBase(dead_s, scale, lag_s=0.5)
+    controller = worker.Controller(base.feedback, base.send, lambda waking=False: None,
+                                   threading.Event(), 0.3, math.radians(30),
+                                   clock=lambda: base.now, sleep=base.sleep)
+    phases = []
+    for name in ("_translate", "_rotate"):
+        original = getattr(controller, name)
+        setattr(controller, name, lambda *a, _o=original, _n=name: (phases.append(_n), _o(*a))[1])
+    status, result = controller.run(0, 0.5, 90, 120)
+    assert status == "completed", result
+    assert "_rotate" in phases and "_translate" not in phases[phases.index("_rotate"):], phases
+
+
 def test_prefers_healthy_localization_and_ignores_a_low_confidence_fix():
     feedback = worker.Feedback(clock=lambda: 0.0)
     fix = dict(x=1.0, y=2.0, theta=0.1, timestamp_ns=1, status=0)
