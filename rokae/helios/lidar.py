@@ -48,8 +48,8 @@ def pack_preview(clouds):
         for index in range(count):
             point = index * cloud.count // count
             x, y, z = XYZ.unpack_from(cloud.xyz, point * XYZ.size)
-            # Core maps (-preview_y, preview_z, -preview_x) to scene (X, Y, Z).
-            XYZ.pack_into(data, offset, -x, y, -z)
+            # Core's default scene axes (Y, -Z, -X) should display web points as (-y, -z, x).
+            XYZ.pack_into(data, offset, -x, -y, z)
             offset += XYZ.size
     return data
 

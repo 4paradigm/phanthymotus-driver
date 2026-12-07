@@ -161,7 +161,7 @@ def test_native_publishers_follow_their_own_subscribers(lidar_with_ros):
     client.snapshot.assert_not_called()
     preview.publish.assert_called_once()
     preview_data = bytes(sys.modules["std_msgs.msg"].UInt8MultiArray.call_args.kwargs["data"])
-    assert preview_data == struct.pack("<IIfff", 12, 1, -12, 13, -14)
+    assert preview_data == struct.pack("<IIfff", 12, 1, -12, -13, 14)
     point_cloud.assert_not_called()
 
     left.get_subscription_count.return_value = 1
@@ -261,8 +261,8 @@ def test_preview_sampling_and_timestamp_alignment():
     assert tuple(pair) == (-4, -8)
     assert struct.unpack_from("<II", preview) == (12, 6_000)
     assert len(preview) == 8 + 6_000 * 12
-    assert XYZ.unpack_from(preview, 8) == (-1.0, 2.0, 3.0)
-    assert XYZ.unpack_from(preview, 8 + 3_000 * 12) == (-4.0, 5.0, -6.0)
+    assert XYZ.unpack_from(preview, 8) == (-1.0, -2.0, -3.0)
+    assert XYZ.unpack_from(preview, 8 + 3_000 * 12) == (-4.0, -5.0, 6.0)
     outside_window = lidar.Cloud(1_900_000_000, left.count, left.xyz, 0)
     assert lidar.preview_frames({-4: outside_window, -8: right}) == {-8: right}
 
