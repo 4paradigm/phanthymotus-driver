@@ -5,17 +5,9 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 
-PATH=Path(__file__).resolve().parents[1]/'x-humanoid/tianyi2.0/rgbd_camera.py'
-SPEC=importlib.util.spec_from_file_location('tianyi_rgbd',PATH)
-m=importlib.util.module_from_spec(SPEC)
-with pytest.MonkeyPatch.context() as patch:
-    patch.syspath_prepend(str(PATH.parent))
-    SPEC.loader.exec_module(m)
+from tianyi_rgbd_support import camera_info_msg as info, load_tianyi_module
 
-
-def info(focal=400, distortion=None, frame='optical', width=640, height=480):
-    return NS(width=width,height=height,k=[focal,0,width/2,0,focal,height/2,0,0,1],
-              d=distortion or [0.]*5,distortion_model='plumb_bob',header=NS(frame_id=frame))
+m = load_tianyi_module('rgbd_camera.py', 'tianyi_rgbd')
 
 
 def test_registered_lenses_with_different_intrinsics_are_reprojected_not_relabeled():

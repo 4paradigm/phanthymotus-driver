@@ -1,9 +1,7 @@
 """Real Tianyi RGB-D worker integration with offline ROS/TF fixtures."""
 from copy import deepcopy
-import importlib.util
 import json
 import math
-from pathlib import Path
 import queue
 import sys
 import threading
@@ -12,18 +10,19 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 
-PATH = Path(__file__).resolve().parents[1] / 'x-humanoid/tianyi2.0/rgbd_camera.py'
-SPEC = importlib.util.spec_from_file_location('tianyi_body_mount', PATH)
-m = importlib.util.module_from_spec(SPEC)
-with pytest.MonkeyPatch.context() as patch:
-    patch.syspath_prepend(str(PATH.parent))
-    SPEC.loader.exec_module(m)
+from tianyi_rgbd_support import (
+    CallbackExecutor,
+    CameraContext,
+    install_fake_ros,
+    load_tianyi_module,
+)
+
+m = load_tianyi_module('rgbd_camera.py', 'tianyi_body_mount')
 STAMP = 12_345_678_901
 
 
 @pytest.fixture
 def source(monkeypatch):
-    from test_tianyi_rgbd_imu import CameraContext, CallbackExecutor
     monkeypatch.setattr(m.time, "time_ns", lambda: STAMP + 100_000_000)
     events = []
     class Node:
@@ -56,20 +55,9 @@ def source(monkeypatch):
         def unregister(self): self.closed = True
     class Image:
         def __init__(self): self.header = NS()
-    monkeypatch.setitem(sys.modules, 'rclpy.node', NS(Node=Node))
-    monkeypatch.setitem(sys.modules, 'rclpy', NS(init=lambda **kw: None))
-    monkeypatch.setitem(sys.modules, 'rclpy.context', NS(Context=CameraContext))
-    monkeypatch.setitem(sys.modules, 'rclpy.executors', NS(SingleThreadedExecutor=CallbackExecutor,
-        MultiThreadedExecutor=lambda *, context, num_threads: CallbackExecutor(context),
-        ExternalShutdownException=type('ExternalShutdownException', (Exception,), {}),
-        ShutdownException=type('ShutdownException', (Exception,), {})))
-    monkeypatch.setitem(sys.modules, 'rclpy.time', NS(Time=lambda **kw: NS(**kw)))
+    install_fake_ros(monkeypatch, Node, Buffer, Listener, time_cls=lambda **kw: NS(**kw))
     monkeypatch.setitem(sys.modules, 'rclpy.clock', NS(ClockType=NS(ROS_TIME='ros')))
-    monkeypatch.setitem(sys.modules, 'rclpy.qos', NS(qos_profile_sensor_data=NS(depth=5)))
     monkeypatch.setitem(sys.modules, 'sensor_msgs.msg', NS(Image=Image, CameraInfo=object, CompressedImage=Image))
-    monkeypatch.setitem(sys.modules, 'std_msgs.msg', NS(String=lambda **kw: NS(**kw)))
-    monkeypatch.setitem(sys.modules, 'rcl_interfaces.srv', NS(GetParameters=object))
-    monkeypatch.setitem(sys.modules, 'tf2_ros', NS(Buffer=Buffer, TransformListener=Listener))
     context = CameraContext()
     ros = NS(ctx_tianyi=context, ctx_core='output-domain', executor_tianyi=NS(add_node=lambda n: None),
              executor_core=NS(add_node=lambda n: None))

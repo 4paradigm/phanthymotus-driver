@@ -957,172 +957,41 @@ health check restarts it.
 
 ## RGB-D input for generic visual odometry
 
-The existing `camera_head`, `camera_depth` and `imu` cards share one private
-calibrated source. The standalone `camera_rgbd` card is retired. The sole
-`camera_head` output on `/<ns>/camera/head` now carries calibrated RGB for both
-display and computation; the added `/camera/rgbd/color` output is removed.
-The sole `camera_depth` output stays on
-`/<ns>/camera/head/depth`: display, RGB-D odometry and Point Cloud all subscribe
-to the same 640×480 little-endian uint16 millimetre depth, zlib-compressed in
-`CompressedImage`; zero pixels are invalid. The old independent display depth
-crop/encoder and `/camera/rgbd/depth` publisher are removed. Geometry follows
-the calibrated computation path. Both images use a common valid centered 4:3
-field with updated K, cropping rays outside either lens instead of adding black
-padding or stretching RGB alone. The field of view may narrow. Both streams
-follow `plugins.camera_depth.hz` (default 8 Hz), including the RGB display.
-The native color callback also feeds the original RGB watchdog.
-`vision_capture` still captures the original raw photo/video stream.
+The existing `camera_head`, `camera_depth` and `imu` cards share one calibrated
+`RgbdCameraPlugin` source (the standalone `camera_rgbd` card is retired):
 
-Each image card waits up to ten seconds for registration/time parameters,
-both native `CameraInfo` messages and its own first calibrated publication.
-After calibration, each card can publish fresh images while the other native
-stream is missing. A newly attached or resumed stream joins the active
-sibling's sampling phase when possible. Each output retains its original
-capture header. Consumers that require a synchronized RGB-D observation pair
-these headers. Color is sampled using its distortion and intrinsics onto the
-registered depth optical rays. Both cards declare the common pinhole K.
-Connect registered RGB and the original depth output to Perception's `rgbd_odometry`. The same depth output feeds Point Cloud with
-`metric_cloud=true`; its `sensor/pointcloud2` and the odometry's `state/odom`
-feed SLAM in the common camera frame. Existing display pointcloud packets are
-not metric SLAM inputs. This uses the existing runtime identical-frame route,
-not a new verified independent-clock/provenance protocol.
+- **`camera_head`** (`/<ns>/camera/head`): calibrated 640×480 RGB (common valid
+  4:3 field, updated pinhole `K`, original capture header) for display, VOP, and
+  computation. Also feeds the existing RGB watchdog; `vision_capture` keeps the
+  raw photo/video stream.
+- **`camera_depth`** (`/<ns>/camera/head/depth`): 640×480 little-endian `uint16`
+  millimetre `image/depth-zlib` (`0` = invalid) shared by display,
+  `rgbd_odometry`, and Point Cloud (`metric_cloud=true`). Both image streams
+  follow `plugins.camera_depth.hz` (default 8 Hz) and fail closed on invalid
+  depth geometry or clock gates rather than falling back to uncalibrated pixels.
+- **`imu`** (`/<ns>/state/imu` display + `/<ns>/camera/rgbd/imu` `sensor/imu`):
+  reuses `/ob_camera_head/{gyro,accel}/sample` with per-sensor TF rotations
+  (and translations when available), 500 ms freshness, and 20 ms gyro/accel
+  pairing. Missing IMU or TF withholds only IMU without affecting RGB-D.
+- **`body_mount` sidecar** (`/<ns>/camera/rgbd/body_mount`, `motus.camera_mount/1`):
+  declared automatically in `camera_info.vendor.body_mount`. Queries
+  `base_link <- camera_optical` TF at each capture timestamp (150 ms bounded
+  wait; `CAMERA_BODY_FRAME` overrides the body frame) and falls back to the
+  orthonormalized nominal static mount (`source: "static_fallback"`,
+  `accuracy_validated: false`) when host `/tf` is unavailable.
+- **Orbbec host clock patch**: hosts running Orbbec ROS 2.5.4 require the
+  [capture-clock patch](patches/README.md) so gyro/accel timestamps honor
+  `time_domain=global`.
 
-A color/depth start that reaches this deadline returns `state=error` and the
-current waiting reason, so Core reports a source startup failure. Subsequent
-`info` stays `unavailable` until the source checks pass. Card `info`/`get_tool`
-and the private source expose a bounded
-`source_status`: parameter-service discovery, request/response or registration
-and global-clock validation; receipt of color/depth `CameraInfo`; rectified
-geometry; and the first calibrated output. `reason` names the current wait or
-validation failure. Only scalar flags and parameter values are included, with
-no source image payloads or history. Full source restarts require new
-`CameraInfo` messages; prior-start calibration is discarded. A pending parameter
-response is reported as waiting and is not automatically cancelled or retried.
-`source_status.streams` reports per-start color/depth receive counts and last
-capture/arrival times. Each image stream records its selected capture timestamp
-(`sampled_capture_ns`), successful publication count and last publication time.
-A previously ready card reports `output_stale` after the longer of 500 ms and
-two configured output periods without a successful publication.
-`imu_status.publication_attempts` counts local publish calls that returned
-successfully; `max_capture_gap_ns` tracks their largest capture interval. These
-do not certify downstream delivery or cover an ongoing interruption before its
-next publication. Inspect consumer capture/arrival times to locate delivery gaps.
+### Startup, lifecycle & native point cloud
 
-The existing `imu` card keeps its display output and appends the named optional
-`camera_imu` port (`sensor/imu`) on `/<ns>/camera/rgbd/imu`. It publishes
-`motus.imu/1` JSON through
-`std_msgs/String`, using the existing `/ob_camera_head/{gyro,accel}/sample`
-streams. One native subscription per stream feeds the display and computation.
-The display can show either raw vector before TF or calibration is ready.
-Its worker caps sample updates at 30 Hz and emits a snapshot every 0.5 s.
-Each raw vector keeps its actual source frame and capture timestamp;
-separate timestamped TF rotations express both source frames in the RGB-D
-camera optical frame. It reuses the RGB-D global header clock gate and pairs
-motion captures within 20 ms. Missing streams, TF, calibration or fresh captures
-withhold only IMU; `info.imu_status` explains availability independently of
-RGB-D readiness. Disabling `plugins.imu.enabled` removes the card and its
-computation subscriptions. No camera or vendor service is started for motion, and no body/head
-mount or native orientation is assumed. Consumer attitude assistance remains
-off until its `imu_assisted` option is enabled. A source restart or capture
-interruption over 500 ms creates a new motion epoch.
-
-Tianyi hosts running Orbbec ROS 2.5.4 need the separate camera-service
-[capture-clock patch](patches/README.md) for independent gyro/accel timestamps
-to honor `time_domain=global`. A Motus driver image update alone does not fix
-that host service. Samples still pass the unchanged 500 ms freshness and
-20 ms pairing checks. Superseded accel history is pruned, and
-missing captures cannot pin subsequent valid gyro/accel pairs.
-
-With IMU enabled, the camera input node runs on its own single-threaded
-executor in the existing vendor ROS context. It remains alive across source
-stop/start so stopped subscriptions discard old input; context shutdown stops
-the executor. Callback failure makes the source unavailable and requires a
-Driver restart. Images use their own source executor. Both image outputs sample by their
-own capture timestamps at the configured `plugins.camera_depth.hz` limit
-(default 8 Hz). This is a rate
-limit, not an exact delivery guarantee. Compressed payloads use ROS byte arrays to
-avoid Python's per-byte message setter validation without changing encoding.
-
-The internal sidecar publishes `motus.camera_mount/1` JSON on
-`camera/rgbd/body_mount`. Both RGB-D `camera_info.vendor.body_mount`
-entries declare this topic automatically, so the generic consumer needs no
-manual body matrix or extra input wire. Each packet queries TF from the actual
-rectified optical frame into `base_link` at the original image capture
-timestamp and is published before its matching image. `CAMERA_BODY_FRAME`
-can select another body frame name; it does not supply a transform. The
-`matrix` field is a 4×4 body-from-camera transform with translations in metres.
-Head motion is supported by querying every capture rather than freezing a
-startup transform. A source restart creates a new body-mount epoch.
-
-Each card's start is idempotent; stopping it suppresses only its own outputs.
-The last user stops the shared worker, while persistent ROS subscriptions
-discard stopped input. Capture and per-card queue epochs prevent buffered
-frames from crossing a restart. IMU restart requires fresh gyro and accel.
-Depth geometry/clock failure stops shared depth rather than falling back to
-display-only pixels or arrival timestamps. Optional IMU/body-TF failure is
-reported separately while healthy image streams keep publishing.
-
-Canvas migration: replace old `camera_rgbd` connections with `camera_head`'s
-single original RGB port, the single original `camera_depth` port and optional
-`imu`'s `camera_imu` port. Reconnect any `/camera/rgbd/color` links to
-`/<ns>/camera/head`; restart consumers to refresh their calibration. Existing
-original RGB/depth display links keep their topics and formats.
-This redistribution has offline regression/consumer checks only; earlier
-hardware IMU results do not validate this new card lifecycle or performance.
-
-Missing TF, invalid frames/timestamps or unavailable `tf2_ros` produce an
-explicit unavailable packet without a held matrix; images and IMU continue.
-Before publication, the image worker gives native TF a bounded 150 ms delivery wait
-for the latest capture selected for publication, outside the camera lock so the shared
-executor can deliver TF. It then performs the original exact-time lookup for
-each published capture and rechecks stop/client epochs. This delivery wait
-does not relax synchronization accuracy or permit latest/held transforms.
-`info.body_mount_status` reports this independently of camera readiness. TF
-availability is not physical calibration: `accuracy_validated` stays false,
-and the local visualization URDF does not establish the installed optical
-chain. Real TF availability, timing and mount accuracy remain hardware checks.
-Camera odometry and pointcloud SLAM keep their camera reference; a compatible
-consumer may attach a separately named body pose from matching capture evidence.
-
-The native cloud budget is configured to 20 MB for the observed 1280×720
-source. Clock and physical alignment acceptance remain real-device checks.
-
-### Generic RGB-D short-term compensation
-
-Perception's generic `rgbd_odometry` card supports the instance settings
-`imu_assisted=true`, `short_term_compensation=true`, `depth_geometry=true`.
-Connect the same RGB-D pair and optional camera IMU port. The driver reports
-full factory/TF sensor-origin translations in `motus.imu/1`; inspect
-`imu_status.fusion` for calibration availability. Rotation-only or unsupported
-motion sources still support the existing video/attitude modes but cannot
-provide translational compensation.
-
-Keep the camera still for at least 0.5 s of visual/IMU initialization. The
-consumer estimates camera pose using ESKF and conditionally uses observable
-depth geometry. Inertial/depth predictions are explicitly non-mapping; SLAM
-pauses during coasting/recovery. The hard visual correction timeout is 1 s
-and modeled position sigma limit 0.10 m; these are software/model thresholds,
-not measured robot accuracy. Source clock/mount identity must remain fixed.
-
-### Shared-depth RGB pixel consumers
-
-Consumers that combine RGB pixel coordinates with the shared depth must use
-`/<ns>/camera/head`, the shared calibrated RGB output. This also applies to
-VOP/Measure connections. If Measure overlays an RGB image, set its existing
-`camera_topic` to that topic rather than relying on its `/camera/color` or
-`/camera/rgb` default guesses.
-No camera-to-body matrix or guessed calibration is introduced by this wiring.
-
-### Native cloud consumer compatibility
-
-The Point Cloud card keeps its packed `sensor/pointcloud` display port and
-separately advertises native `sensor/pointcloud2` on `/NS/camera/head/points_native`.
-The latter is a computation port, not a second packed display stream. See the
-repository's spatial computation formats.
-
-`/points_native/metadata` carries diagnostic source headers and payload hashes.
-Both topics are BEST_EFFORT; no cross-topic order or delivery is promised.
-Consumers accept the numeric cloud independently of sidecar arrival; physical
-pose/cloud timing and mounting remain provider responsibilities. Explicit
-dynamic mounting needs an actual numeric matrix. The RGB-D camera-reference
-route uses its paired depth-derived cloud and camera pose.
+- Each image card waits up to 10 s for registration/clock parameters, both
+  `CameraInfo` messages, and its first calibrated frame, reporting stage-level
+  diagnostics in `info.source_status` (`reason`, `streams`, `output_stale`).
+  Card `start` is idempotent; `stop` suppresses only that card's outputs, and
+  per-card queue epochs prevent stale frames from crossing a restart.
+- `PointCloudPlugin` keeps packed `sensor/pointcloud` for display and adds
+  native `sensor/pointcloud2` on `/<ns>/camera/head/points_native` (20 MB
+  budget) plus diagnostic `/points_native/metadata` sidecars.
+- Consumers combining RGB pixels with shared depth (e.g. VOP / Measure) should
+  use `/<ns>/camera/head`.

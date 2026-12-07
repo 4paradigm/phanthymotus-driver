@@ -1,9 +1,6 @@
 """Offline Orbbec camera motion contract; no native ROS or camera access."""
-import importlib.util
 import json
 import math
-import queue
-from pathlib import Path
 import sys
 import threading
 from collections import deque
@@ -12,25 +9,21 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 
-PATH = Path(__file__).resolve().parents[1] / 'x-humanoid/tianyi2.0/rgbd_camera.py'
-SPEC = importlib.util.spec_from_file_location('tianyi_rgbd_imu', PATH)
-m = importlib.util.module_from_spec(SPEC)
-with pytest.MonkeyPatch.context() as patch:
-    patch.syspath_prepend(str(PATH.parent))
-    SPEC.loader.exec_module(m)
+from tianyi_rgbd_support import (
+    CallbackExecutor,
+    CameraContext,
+    Publisher,
+    imu_motion_msg,
+    install_fake_ros,
+    load_tianyi_module,
+)
+
+m = load_tianyi_module('rgbd_camera.py', 'tianyi_rgbd_imu')
 NOW = 10_000_000_000
 
 
 def motion(stamp=NOW, frame='gyro_optical', xyz=(1., 2., 3.)):
-    return NS(header=NS(frame_id=frame, stamp=NS(sec=stamp // 10**9, nanosec=stamp % 10**9)),
-              angular_velocity=NS(x=xyz[0], y=xyz[1], z=xyz[2]),
-              linear_acceleration=NS(x=xyz[0], y=xyz[1], z=xyz[2]),
-              orientation_covariance=[-1.] + [0.] * 8)
-
-
-class Publisher:
-    def __init__(self): self.messages = []
-    def publish(self, msg): self.messages.append(msg)
+    return imu_motion_msg(stamp, frame=frame, xyz=xyz)
 
 
 class Node:
@@ -70,49 +63,10 @@ class Buffer:
                   nanosec=stamp.nanoseconds%10**9)), child_frame_id=source, transform=transform)
 
 
-class CallbackExecutor:
-    def __init__(self, context):
-        self.context = context; self.nodes = []; self.stopped = threading.Event(); self.error = None
-        self.jobs = queue.Queue()
-    def add_node(self, node):
-        self.nodes.append(node)
-        node.executor = self
-    def spin_once(self, timeout_sec):
-        if self.error: raise RuntimeError(self.error)
-        try: job = self.jobs.get(timeout=timeout_sec)
-        except queue.Empty: return
-        if job is not None: job()
-    def wake(self): self.stopped.set(); self.jobs.put(None)
-    def shutdown(self, **kw): self.wake()
-
-
-class CameraContext:
-    def __init__(self): self.callbacks = []; self.closed = False
-    def on_shutdown(self, callback): self.callbacks.append(callback)
-    def ok(self): return not self.closed
-    def try_shutdown(self):
-        if not self.closed:
-            self.closed = True
-            for callback in self.callbacks: callback()
-
-
 @pytest.fixture
 def source(monkeypatch, request):
-    monkeypatch.setitem(sys.modules, 'rclpy.node', NS(Node=Node))
-    monkeypatch.setitem(sys.modules, 'rclpy.qos', NS(qos_profile_sensor_data=NS(depth=5),
-        QoSProfile=lambda **kw: NS(**kw), ReliabilityPolicy=NS(BEST_EFFORT='best_effort')))
-    monkeypatch.setitem(sys.modules, 'rclpy.time', NS(Time=NS(from_msg=lambda s: NS(nanoseconds=s.sec*10**9+s.nanosec))))
-    monkeypatch.setitem(sys.modules, 'sensor_msgs.msg', NS(Image=object, CameraInfo=object, CompressedImage=object, Imu=object))
-    monkeypatch.setitem(sys.modules, 'std_msgs.msg', NS(String=lambda **kw: NS(**kw)))
-    monkeypatch.setitem(sys.modules, 'rcl_interfaces.srv', NS(GetParameters=object))
-    monkeypatch.setitem(sys.modules, 'tf2_ros', NS(Buffer=Buffer, TransformListener=lambda b, n: NS(buffer=b, node=n)))
+    install_fake_ros(monkeypatch, Node, Buffer)
     context = CameraContext()
-    monkeypatch.setitem(sys.modules, 'rclpy', NS(init=lambda **kw: None))
-    monkeypatch.setitem(sys.modules, 'rclpy.context', NS(Context=CameraContext))
-    monkeypatch.setitem(sys.modules, 'rclpy.executors', NS(SingleThreadedExecutor=CallbackExecutor,
-        MultiThreadedExecutor=lambda *, context, num_threads: CallbackExecutor(context),
-        ExternalShutdownException=type('ExternalShutdownException', (Exception,), {}),
-        ShutdownException=type('ShutdownException', (Exception,), {})))
     ros = NS(ctx_tianyi=context, ctx_core=object(), executor_tianyi=NS(add_node=lambda n: None),
              executor_core=NS(add_node=lambda n: None))
     plugin = m.RgbdCameraPlugin(getattr(request, 'param', {}), 'test', ros)
