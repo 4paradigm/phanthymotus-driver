@@ -37,6 +37,8 @@ SETTLE_WINDOW_S, SETTLE_LIMIT_S = 0.3, 3.0
 SETTLE_M, SETTLE_RAD = 0.005, math.radians(0.4)
 STALL_S = 5.0              # covers motor wake-up and wheel steering before the base moves
 CORRECTIONS = 5
+RELEASE_ZERO_S = 1.0       # stop sending zeros after this, then release control
+RELEASE_RESERVE_S = 5.0    # left of the budget for release (zeros + one 3 s close call)
 RATE_HZ = 50               # the vendor wants more than 20 Hz
 ACQUIRE_ATTEMPTS = 3       # set_third_speed_ctrl times out while idle motors wake
 # A waking base briefly reports level 1 with these (module, code) pairs: motors resting,
@@ -306,6 +308,8 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
 
     def finish(status, result):
+        # Exits before speed control is acquired never commanded any speed.
+        result = {"stop_confirmed": True, **result} if "stop_confirmed" not in result else result
         log(f"finish {status} {json.dumps(result)}")
         out.write(json.dumps({"status": status, "result": result}) + "\n")
         out.flush()
@@ -347,31 +351,63 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
         command.angular.x, command.angular.y, command.angular.z = 0.0, 0.0, wz
         return command
 
+    def release():
+        """Zero the speed and release speed control; True only if the SDK accepted both.
+
+        nav.send_third_expected_speed / nav.close_third_speed_ctrl return bool (nav.h). The
+        zeros stop after RELEASE_ZERO_S so an unhealthy SDK (3 s per call) still leaves time to
+        report before the card's timeout + 10 s kill."""
+        zeroed, began = False, time.monotonic()
+        for _ in range(5):
+            try:
+                zeroed = bool(nav.send_third_expected_speed(twist(0.0, 0.0, 0.0))) or zeroed
+            except Exception as exc:
+                log(f"zero speed failed: {exc}")
+            if time.monotonic() - began > RELEASE_ZERO_S:
+                break
+            time.sleep(1.0 / RATE_HZ)
+        try:
+            released = bool(nav.close_third_speed_ctrl())
+        except Exception as exc:
+            log(f"close_third_speed_ctrl failed: {exc}")
+            released = False
+        return zeroed and released
+
+    def unconfirmed(status, result):
+        # The move itself may have finished, but the base is not known to be stopped and
+        # released: never report that as completed or cancelled.
+        return "error", {**result, "stop_reason": "stop_unconfirmed",
+                         "motion_stop_reason": result.get("stop_reason"),
+                         "motion_status": status, "stop_confirmed": False}
+
     for _ in range(ACQUIRE_ATTEMPTS):
         if stop.is_set() or nav.set_third_speed_ctrl():
             break
         time.sleep(0.5)
     else:
-        nav.close_third_speed_ctrl()  # a timed-out acquire may still have bound control
-        return finish("error", {"stop_reason": "speed control not acquired"})
+        # A timed-out acquire may still have bound control.
+        try:
+            released = bool(nav.close_third_speed_ctrl())
+        except Exception:
+            released = False
+        return finish("error", {"stop_reason": "speed control not acquired", "stop_confirmed": released})
     if stop.is_set():  # cancelled while acquiring: never start the controller
-        nav.close_third_speed_ctrl()
-        return finish("cancelled", {"stop_reason": "cancelled"})
+        if not release():
+            return finish(*unconfirmed("cancelled", {"stop_reason": "cancelled"}))
+        return finish("cancelled", {"stop_reason": "cancelled", "stop_confirmed": True})
+    status, result = "error", {"stop_reason": "worker_exception"}
     try:
         controller = Controller(feedback, lambda *v: nav.send_third_expected_speed(twist(*v)),
                                 exceptions.blocked, stop, float(max_linear),
                                 math.radians(float(max_angular_deg)))
         log(f"start x={x} y={y} yaw={yaw_deg} budget={deadline - time.monotonic():.1f}s")
         status, result = controller.run(float(x), float(y), float(yaw_deg),
-                                        max(0.0, deadline - time.monotonic()))
+                                        max(0.0, deadline - time.monotonic() - RELEASE_RESERVE_S))
     finally:
-        try:
-            for _ in range(5):
-                nav.send_third_expected_speed(twist(0.0, 0.0, 0.0))
-                time.sleep(1.0 / RATE_HZ)
-        finally:
-            nav.close_third_speed_ctrl()
-    return finish(status, result)
+        confirmed = release()
+    if not confirmed:
+        return finish(*unconfirmed(status, result))
+    return finish(status, {**result, "stop_confirmed": True})
 
 
 if __name__ == "__main__":

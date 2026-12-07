@@ -292,7 +292,8 @@ def test_move_runs_the_worker_and_reports_completion():
 
 
 def test_stop_move_terminates_the_worker():
-    move, _, procs, notified = card('{"status": "cancelled", "result": {"stop_reason": "cancelled"}}\n')
+    move, _, procs, notified = card(
+        '{"status": "cancelled", "result": {"stop_reason": "cancelled", "stop_confirmed": true}}\n')
     move.dispatch("move", {"yaw_deg": 30})
     assert move.dispatch("stop_move", {}) == {"state": "idle", "stopped": True}
     assert wait_for(lambda: notified)
@@ -308,6 +309,16 @@ def test_stop_move_reports_an_error_when_the_worker_must_be_killed(monkeypatch):
     reply = move.dispatch("stop_move", {})
     assert reply["state"] == "error" and reply["stopped"] is False and "unconfirmed" in reply["error"]
     assert procs[0].terminated and procs[0].killed
+    assert wait_for(lambda: notified) and notified[0][1] == "error"
+
+
+def test_stop_move_is_not_idle_when_the_worker_cannot_confirm_the_stop():
+    move, _, procs, notified = card(
+        '{"status": "error", "result": {"stop_reason": "stop_unconfirmed", "stop_confirmed": false}}\n')
+    move.dispatch("move", {"x_m": 0.3})
+    reply = move.dispatch("stop_move", {})
+    assert reply["state"] == "error" and reply["stopped"] is False
+    assert reply["result"]["stop_confirmed"] is False
     assert wait_for(lambda: notified) and notified[0][1] == "error"
 
 
@@ -436,6 +447,43 @@ def test_slow_setup_counts_against_the_move_budget(tmp_path):
     assert elapsed < 2.5 + 1.0, elapsed  # the base never moves in the fake SDK
 
 
+@pytest.mark.parametrize("failure", ["zero_false", "zero_raises", "close_false", "close_raises"])
+def test_rejected_zero_speed_or_release_is_never_reported_as_completed(tmp_path, failure):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    for name, body in FAKE_SDK.items():
+        (lib / name).write_text(textwrap.dedent(body))
+    (lib / "nav.py").write_text(textwrap.dedent(f"""
+        class Vector3: pass
+        class Twist: pass
+        FAILURE = {failure!r}
+        def has_nav_dev(): return True
+        def set_third_speed_ctrl(): return True
+        def close_third_speed_ctrl():
+            if FAILURE == "close_raises":
+                raise RuntimeError("rpc timeout")
+            return FAILURE != "close_false"
+        def send_third_expected_speed(t):
+            moving = t.linear.x or t.linear.y or t.angular.z
+            if not moving and FAILURE == "zero_raises":
+                raise RuntimeError("rpc timeout")
+            return bool(moving) or FAILURE != "zero_false"
+    """))
+    read_fd, write_fd = os.pipe()
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(lib), str(DRIVER.parents[1])))}
+    proc = subprocess.run(
+        [sys.executable, "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
+         "0", "0", "0", "0.3", "30", "20", str(write_fd)],
+        env=env, pass_fds=(write_fd,), capture_output=True, timeout=30)
+    os.close(write_fd)
+    with os.fdopen(read_fd) as results:
+        reply = json.loads(results.read())
+    assert proc.returncode == 0, proc.stderr
+    assert reply["status"] == "error" and reply["result"]["stop_reason"] == "stop_unconfirmed"
+    assert reply["result"]["stop_confirmed"] is False
+    assert reply["result"]["motion_status"] == "completed"
+
+
 def test_unknown_actions_take_the_unsupported_path():
     assert HeliosRelativeMove(dict(ENABLED)).dispatch("dance", {}) is None
 
@@ -471,5 +519,6 @@ def test_stop_during_speed_control_acquisition_never_starts_the_controller(tmp_p
     with os.fdopen(read_fd) as results:
         reply = json.loads(results.read())
     assert proc.returncode == 0, proc.stderr
-    assert reply == {"status": "cancelled", "result": {"stop_reason": "cancelled"}}
-    assert log.read_text().splitlines() == ["release"]  # no speed was ever commanded
+    assert reply == {"status": "cancelled", "result": {"stop_reason": "cancelled", "stop_confirmed": True}}
+    lines = log.read_text().splitlines()
+    assert lines[-1] == "release" and set(lines[:-1]) <= {"speed 0.0 0.0 0.0"}  # only zero speed

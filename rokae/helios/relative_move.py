@@ -73,6 +73,7 @@ class HeliosRelativeMove:
         self._popen, self._notify = popen, notify
         self._lock = threading.Lock()
         self._proc = None
+        self._outcomes = {}  # proc -> (threading.Event, [status, result]) until stop_move reads it
 
     def get_tools(self):
         distance = {"type": "number", "minimum": -MAX_DISTANCE_M, "maximum": MAX_DISTANCE_M, "default": 0}
@@ -136,6 +137,7 @@ class HeliosRelativeMove:
             finally:
                 os.close(result_w)  # the worker holds the only write end: EOF once it exits
             proc = self._proc
+            self._outcomes[proc] = (threading.Event(), [None, None])
         threading.Thread(target=self._wait, args=(proc, os.fdopen(result_r, "r"), action_id, timeout),
                          daemon=True).start()
         return {"state": "running", "action_id": action_id}
@@ -158,6 +160,9 @@ class HeliosRelativeMove:
         with self._lock:
             if self._proc is proc:
                 self._proc = None
+            done, outcome = self._outcomes.pop(proc, (threading.Event(), [None, None]))
+        outcome[:] = [status, result]
+        done.set()
         print(f"[helios-move] {action_id} {status} {json.dumps(result)}", flush=True)
         self._notify(action_id, status, result)
 
@@ -170,13 +175,20 @@ class HeliosRelativeMove:
         """
         with self._lock:
             proc = self._proc
+            done, outcome = self._outcomes.get(proc, (None, None))
         if proc is None or proc.poll() is not None:
             return {"state": "idle", "stopped": False}
-        if self._terminate(proc):
+        if not self._terminate(proc):
+            return {"state": "error", "stopped": False,
+                    "error": "the move worker did not exit after SIGTERM and was killed; zero speed and "
+                             "speed-control release are unconfirmed, check the base"}
+        # The worker exited by itself; idle only if it reports the zero speed and the release as
+        # accepted by the SDK.
+        if done is not None and done.wait(STOP_GRACE_S) and (outcome[1] or {}).get("stop_confirmed") is True:
             return {"state": "idle", "stopped": True}
         return {"state": "error", "stopped": False,
-                "error": "the move worker did not exit after SIGTERM and was killed; zero speed and "
-                         "speed-control release are unconfirmed, check the base"}
+                "error": "the move worker could not confirm zero speed and speed-control release; "
+                         "check the base", "result": outcome[1] if outcome else None}
 
     @staticmethod
     def _terminate(proc):
