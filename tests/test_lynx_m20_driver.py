@@ -28,12 +28,13 @@ m20 = load("lynx_m20_contract", DRIVER / "device.py")
 
 
 class FakeNative:
-    def __init__(self): self.velocity_calls = []
+    def __init__(self): self.velocity_calls = []; self.enabled = True
     def request(self, message_type, command, items=None):
-        return {"type": message_type, "command": command, "items": items or {}}
+        return {"type": message_type, "command": command, "items": items or {},
+                "PatrolDevice": {"Type": message_type, "Command": command, "Items": {"ErrorCode": 0}}}
     def send_velocity(self, command, items):
         self.velocity_calls.append((command, dict(items)))
-        return {"command": command, "items": items}
+        return {"state": "sent", "command": command, "items": items}
 
 
 class FakeNodes:
@@ -48,16 +49,17 @@ class FakeNodes:
         return payload
     def publish_motion_state(self, state): return {"motion_state": state}
     def publish_gait(self, gait): return {"gait": gait}
-    def set_ros_velocity(self, x, y, yaw, duration=0):
+    def set_ros_velocity(self, x, y, yaw, duration=0, request_id=None):
         self.last_velocity = ("ros2", x, y, yaw, duration)
         return {"velocity": [x, y, yaw], "duration": duration, "auto_stop": duration > 0}
-    def set_native_velocity(self, command, values, duration=0):
+    def set_native_velocity(self, command, values, duration=0, request_id=None):
         self.last_velocity = ("native", command, values, duration)
         return {**self.native.send_velocity(command, values), "duration": duration, "auto_stop": duration > 0}
     def stop_velocity(self, reason="command"):
         self.last_velocity = ("stopped", reason)
         self.publish_motion_event("motion_stopped", reason=reason)
     def motion_summary(self): return {"state": 17}
+    def motion_feedback(self): return {"sequence": 1, "fresh": True, "state": 17, "gait": 0x1001}
 
 
 class LynxM20ContractTests(unittest.TestCase):
@@ -103,6 +105,8 @@ class LynxM20ContractTests(unittest.TestCase):
 
     def test_official_motion_commands_use_documented_values(self):
         plugin = m20.M20MotionPlugin(FakeNodes())
+        # This test asserts wire mappings; the separate loco suite exercises real ACP workers.
+        plugin._start_transition = lambda action, transport, request_id, result, baseline, field, expected: result
         self.assertEqual(1, plugin.dispatch("stand", {"transport": "native"})["items"]["MotionParam"])
         self.assertEqual(4, plugin.dispatch("lie", {"transport": "native"})["items"]["MotionParam"])
         gait = plugin.dispatch("gait", {"transport": "native", "gait": "agile_flat"})
@@ -116,7 +120,8 @@ class LynxM20ContractTests(unittest.TestCase):
         continuous = plugin.dispatch("velocity", {"x": 0.1, "duration": 0})
         self.assertEqual((0, False), (continuous["duration"], continuous["auto_stop"]))
         stopped = plugin.dispatch("stopmotion", {"transport": "native"})
-        self.assertEqual(("stopped", {"state": "stopped"}), (plugin.nodes.last_velocity[0], stopped))
+        self.assertEqual(("stopped", "stopped"), (plugin.nodes.last_velocity[0], stopped["state"]))
+        self.assertFalse(stopped["physical_confirmed"])
         with self.assertRaises(ValueError): plugin.dispatch("axis", {"x": 1.1, "y": 0, "yaw": 0})
         with self.assertRaises(ValueError): plugin.dispatch("velocity", {"duration": 61})
 
@@ -140,7 +145,7 @@ class LynxM20ContractTests(unittest.TestCase):
             self.assertIn("blank=0", properties[axis]["description"][:40])
         self.assertEqual("Use +/-1; blank=0.", properties["x"]["description"].split(" Forward")[0])
         self.assertEqual("Use |y| >= 0.5; blank=0.", properties["y"]["description"].split(" Left")[0])
-        self.assertEqual("Use +/-0.4; +/-1 ~= 45deg; blank=0.", properties["yaw"]["description"].split(" Normalized")[0])
+        self.assertIn("physical rate not calibrated", properties["yaw"]["description"])
 
     def test_motion_events_is_a_distinct_read_only_sensor(self):
         tool_def = m20.M20MotionEventsPlugin(FakeNodes()).get_tool()
@@ -210,8 +215,10 @@ class LynxM20ContractTests(unittest.TestCase):
     def test_motion_events_separate_request_acceptance_from_feedback(self):
         nodes = FakeNodes()
         plugin = m20.M20MotionPlugin(nodes)
+        plugin._start_transition = lambda action, transport, request_id, result, baseline, field, expected: result
         plugin.dispatch("gait", {"transport": "native", "gait": "basic"})
-        self.assertEqual(["motion_requested", "gait_requested"], [event["event"] for event in nodes.events])
+        self.assertEqual(["motion_requested", "motion_request_accepted"], [event["event"] for event in nodes.events])
+        self.assertEqual(nodes.events[0]["request_id"], nodes.events[1]["request_id"])
         self.assertNotIn("gait_changed", [event["event"] for event in nodes.events])
 
     def test_motion_failure_is_published_and_reraised(self):
@@ -294,7 +301,8 @@ class LynxM20ContractTests(unittest.TestCase):
         plugin = m20.M20DevicePlugin(FakeNodes())
         lights = plugin.dispatch("lights", {"front": True, "rear": False})
         self.assertEqual((1101, 2, {"Front": 1, "Back": 0}), (lights["type"], lights["command"], lights["items"]))
-        mode = plugin.dispatch("mode", {"mode": "assist"})
+        self.assertIsNone(plugin.dispatch("mode", {"mode": "assist"}))
+        mode = m20.M20MotionPlugin(plugin.nodes).dispatch("mode", {"mode": "assist", "confirm": True})
         self.assertEqual({"Mode": 2}, mode["items"])
         sleep = plugin.dispatch("auto_sleep", {"enabled": True, "minutes": 10})
         self.assertEqual({"Auto": True, "Sleep": False, "Time": 10}, sleep["items"])
