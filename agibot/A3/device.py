@@ -4564,10 +4564,15 @@ class FacePlayPlugin:
     def get_tool(self):
         schema = action_schema(
             {"list": ([], "列出可用 emoticon 表情资源（GetResourceList emoticon 类）"),
-             "play": (["e_path"], "播放表情动画（e_id 可选，repeat 为重播次数）"),
+             "play": (["e_path", "repeat"], "播放表情动画（e_id 可选，repeat 为重播次数）"),
              "cancel": ([], "取消所有表情播放（is_stop=true）")},
             {
-                "e_path": {"type": "string", "description": "表情文件绝对路径（list → emoticon）"},
+                "e_path": {"type": "string", "title": "表情",
+                           "description": "表情文件绝对路径（list → resource_path）",
+                           "x-options-action": "list",
+                           "x-options-placeholder": "请选择表情",
+                           "x-options-empty": "资源库没有可播放表情",
+                           "x-options-unavailable": "表情资源库暂不可用"},
                 "e_id": {"type": "integer", "description": "表情资源 id（可选，与 e_path 二选一）"},
                 "repeat": {"type": "integer", "default": 1, "description": "重播次数"},
             },
@@ -4593,7 +4598,22 @@ class FacePlayPlugin:
             return {"state": "ready"}
         if action == "list":
             response = self.nodes.rpc.resource_list("emoticon")
-            return {"resources": (response.get("data") or {}).get("resources", [])}
+            resources = response.get("resources", (response.get("data") or {}).get("resources")) or []
+            options = {}
+            for resource in resources:
+                if not isinstance(resource, dict):
+                    continue
+                path = resource.get("resource_path")
+                if isinstance(path, str) and path.startswith("/"):
+                    extra = resource.get("emoticon_extra_info")
+                    names = extra.get("display_name") if isinstance(extra, dict) else None
+                    names = names if isinstance(names, dict) else {}
+                    name = names.get("zh_CN") or resource.get("resource_name") or names.get("en_US") or path
+                    resource_id = resource.get("resource_id")
+                    label = f"{resource_id} · {name}" if resource_id not in (None, "") else name
+                    options.setdefault(path, label)
+            return {"resources": resources,
+                    "options": [{"const": path, "title": name} for path, name in options.items()]}
         if action == "play":
             e_path = args.get("e_path", "")
             _require(e_path or args.get("e_id") is not None, "需要 e_path 或 e_id")

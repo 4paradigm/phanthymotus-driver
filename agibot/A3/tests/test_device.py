@@ -2244,6 +2244,26 @@ class RpcDispatchTests(unittest.TestCase):
         cancel_payload = json.loads(b"".join(cancel_msg.data))
         self.assertTrue(cancel_payload["is_stop"])
 
+    def test_face_play_uses_options_from_native_resource_list(self):
+        face = find_plugin(self.plugins, "face_play")
+        path = "/agibot/data/resources/default/emoticon/smile/emoticon.mp4"
+        resources = [{"resource_id": 16, "resource_name": "smile", "resource_path": path,
+                      "emoticon_extra_info": {"display_name": {"zh_CN": "微笑"}}}]
+        self.transport.responses["ResourceService"] = {"header": {"code": "0"}, "resources": resources}
+
+        result = face.dispatch("list", {})
+        self.assertEqual(result["resources"], resources)
+        self.assertEqual(result["options"], [{"const": path, "title": "16 · 微笑"}])
+        field = face.get_tool()["inputSchema"]["properties"]["e_path"]
+        self.assertEqual(field["x-options-action"], "list")
+        self.assertEqual(field["x-options-placeholder"], "请选择表情")
+
+        face.dispatch("play", {"e_path": result["options"][0]["const"], "repeat": 2})
+        face.dispatch("play", {"e_id": 16})
+        selected, by_id = (json.loads(b"".join(msg.data)) for msg in self.nodes.face_play_pub.published)
+        self.assertEqual((selected["e_path"], selected["repeat"], selected["priority"]), (path, 2, 440))
+        self.assertEqual((by_id["e_path"], by_id["e_id"], by_id["repeat"]), ("", 16, 1))
+
     # -- arm / head / hand JointState publishers --
 
     def test_arm_control_publishes_jointstate_with_zero_velocity(self):
