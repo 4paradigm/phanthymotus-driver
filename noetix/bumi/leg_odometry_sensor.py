@@ -106,12 +106,22 @@ class LegOdometryPlugin:
             # Getters expose cached state, not a packet sequence. Include the
             # raw IMU noise and joint velocity/effort so a stationary robot's
             # new readings are distinct; do not round away those changes.
-            extra = [*getattr(raw, 'linear_acc', ())]
+            sig_items = [*quaternion, *angular, *joints]
+            for value in getattr(raw, 'linear_acc', ()):
+                if value is not None:
+                    fv = float(value)
+                    sig_items.append(fv if math.isfinite(fv) else None)
+                else:
+                    sig_items.append(None)
             for motor in motors:
-                extra.extend(getattr(motor, key, None) for key in ('vel', 'tau'))
-            signature = tuple([*quaternion, *angular, *joints] + [
-                float(value) if value is not None and math.isfinite(float(value)) else None
-                for value in extra])
+                for key in ('vel', 'tau'):
+                    value = getattr(motor, key, None)
+                    if value is not None:
+                        fv = float(value)
+                        sig_items.append(fv if math.isfinite(fv) else None)
+                    else:
+                        sig_items.append(None)
+            signature = tuple(sig_items)
             monotonic_s = time.monotonic()
             stamp_ns = self.node.get_clock().now().nanoseconds
             with self.lock:

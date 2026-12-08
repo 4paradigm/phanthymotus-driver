@@ -213,7 +213,11 @@ class LegOdometrySource:
             twist=list(self._twist) if fresh and self._twist is not None else [None] * 6,
             frame='body', pose=deepcopy(self._pose) if fresh else None,
             vendor=dict(source='bumi_leg_kinematics', status=status, reason=reason,
-                        segment_id=self.session_id),
+                        segment_id=self.session_id,
+                        external_continuity=self._acquisition_epoch,
+                        pose_reference='body',
+                        clock_id='ros_system_time',
+                        timestamp_semantics='host_receive'),
         )
 
     def info(self):

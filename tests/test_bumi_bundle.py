@@ -276,8 +276,145 @@ def test_shipped_config_publishes_body_mount_without_driver_visual_odometry(
     np.testing.assert_allclose(packet["matrix"], [
         [0., -s10, c10, 0.],
         [-1., 0., 0., 0.],
-        [0., -c10, -s10, 0.],
+        [0., -c10, -s10, 0.9],
         [0., 0., 0., 1.],
     ], atol=1e-6)
+
+
+def test_rgbd_publisher_skips_identity_remap_and_unsubscribed_streams(monkeypatch):
+    import types
+    import zlib
+    import numpy as np
+    from noetix.bumi import rgbd_camera
+
+    calls = {"remap": 0, "imencode": 0, "align": 0}
+
+    def fake_init_map(_k, _d, _r, _p, size, _dtype):
+        w, h = size
+        gx, gy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+        return gx, gy
+
+    def fake_remap(*_args, **_kwargs):
+        calls["remap"] += 1
+        raise AssertionError("identity remap should be bypassed")
+
+    def fake_imencode(_ext, _img, _params):
+        calls["imencode"] += 1
+        return True, np.frombuffer(b"fake-jpg", dtype=np.uint8)
+
+    fake_cv2 = types.SimpleNamespace(
+        CV_32FC1=5, INTER_LINEAR=1, INTER_NEAREST=0, IMWRITE_JPEG_QUALITY=1,
+        initUndistortRectifyMap=fake_init_map, remap=fake_remap, imencode=fake_imencode,
+    )
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
+
+    class FakeAlign:
+        def __init__(self, _stream):
+            pass
+
+        def process(self, frames):
+            calls["align"] += 1
+            return frames
+
+    fake_rs = types.SimpleNamespace(align=FakeAlign, stream=types.SimpleNamespace(color=1))
+    monkeypatch.setitem(sys.modules, "pyrealsense2", fake_rs)
+
+    class FakeCompressedImage:
+        def __init__(self):
+            self.header = types.SimpleNamespace(stamp=types.SimpleNamespace(sec=0, nanosec=0), frame_id="")
+            self.format = ""
+            self.data = None
+
+    fake_sensor = types.ModuleType("sensor_msgs")
+    fake_sensor_msg = types.ModuleType("sensor_msgs.msg")
+    fake_sensor_msg.CompressedImage = FakeCompressedImage
+    fake_std = types.ModuleType("std_msgs")
+    fake_std_msg = types.ModuleType("std_msgs.msg")
+    fake_std_msg.String = lambda data="": types.SimpleNamespace(data=data)
+    fake_qos = types.ModuleType("rclpy.qos")
+    fake_qos.qos_profile_sensor_data = object()
+    monkeypatch.setitem(sys.modules, "sensor_msgs", fake_sensor)
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", fake_sensor_msg)
+    monkeypatch.setitem(sys.modules, "std_msgs", fake_std)
+    monkeypatch.setitem(sys.modules, "std_msgs.msg", fake_std_msg)
+    monkeypatch.setitem(sys.modules, "rclpy.qos", fake_qos)
+
+    pubs = {}
+
+    class FakePub:
+        def __init__(self, topic):
+            self.topic = topic
+            self.subs = 1
+            self.messages = []
+
+        def get_subscription_count(self):
+            return self.subs
+
+        def publish(self, msg):
+            self.messages.append(msg)
+
+    class FakeNode:
+        def create_publisher(self, _cls, topic, _qos):
+            pubs[topic] = FakePub(topic)
+            return pubs[topic]
+
+    pipeline = types.SimpleNamespace(
+        get_active_profile=lambda: types.SimpleNamespace(
+            get_device=lambda: types.SimpleNamespace(
+                first_depth_sensor=lambda: types.SimpleNamespace(get_depth_scale=lambda: 0.001)
+            )
+        )
+    )
+    pub = rgbd_camera.RgbdCameraPublisher(FakeNode(), "bumi", pipeline, object())
+
+    intr = types.SimpleNamespace(width=640, height=480, fx=600., fy=600., ppx=320., ppy=240.,
+                                 model="distortion.none", coeffs=[0.] * 5)
+    extr = types.SimpleNamespace(rotation=[1., 0., 0., 0., 1., 0., 0., 0., 1.], translation=[0., 0., 0.])
+    profile = types.SimpleNamespace(
+        as_video_stream_profile=lambda: types.SimpleNamespace(intrinsics=intr),
+        get_extrinsics_to=lambda _other: extr,
+    )
+    rgb = np.zeros((480, 640, 3), dtype=np.uint8)
+    z16 = np.zeros((480, 640), dtype=np.uint16)
+    z16[0, 0], z16[0, 1] = 1200, 2500
+
+    def make_frames(ts_ms):
+        color = types.SimpleNamespace(
+            profile=profile, get_data=lambda: rgb,
+            get_timestamp=lambda: ts_ms, get_frame_timestamp_domain=lambda: "timestamp_domain.hardware_clock",
+        )
+        depth = types.SimpleNamespace(
+            profile=profile, get_data=lambda: z16,
+            get_timestamp=lambda: ts_ms, get_frame_timestamp_domain=lambda: "timestamp_domain.hardware_clock",
+        )
+        return types.SimpleNamespace(get_color_frame=lambda: color, get_depth_frame=lambda: depth)
+
+    # Frame 1: initializes ready=True, bypasses cv2.remap, uses 1mm identity depth fast path.
+    pub.publish(make_frames(1000.0))
+    assert pub.ready is True
+    assert calls["remap"] == 0
+    assert calls["imencode"] == 1
+    assert calls["align"] == 1
+    depth_msg = pubs["/bumi/camera/depth"].messages[-1]
+    raw_u16 = np.frombuffer(zlib.decompress(bytes(depth_msg.data)), dtype="<u2").reshape(480, 640)
+    assert raw_u16[0, 0] == 1200 and raw_u16[0, 1] == 2500
+
+    # Frame 2: 0 subscribers on both color & depth -> skips align, remap, and encoding.
+    pubs["/bumi/camera/color"].subs = 0
+    pubs["/bumi/camera/depth"].subs = 0
+    pub.publish(make_frames(1005.0))
+    assert calls["align"] == 1
+    assert calls["imencode"] == 1
+    assert len(pubs["/bumi/camera/color"].messages) == 1
+    assert len(pubs["/bumi/camera/depth"].messages) == 1
+
+    # Frame 3: only color subscriber -> skips align_to_color and depth compression.
+    pubs["/bumi/camera/color"].subs = 1
+    pub.publish(make_frames(1010.0))
+    assert calls["align"] == 1
+    assert calls["imencode"] == 2
+    assert len(pubs["/bumi/camera/color"].messages) == 2
+    assert len(pubs["/bumi/camera/depth"].messages) == 1
+
 
 

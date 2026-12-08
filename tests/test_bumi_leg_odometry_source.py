@@ -441,3 +441,18 @@ def test_sparse_506_ms_reads_report_rates_without_accumulating_distance():
         assert sample['pose'] is None
         assert sample['twist'] == [None, None, None, 0., 0., rate]
         assert sample['stamp_ms'] == ms
+
+
+def test_vendor_metadata_exposes_slam_contract_fields():
+    source = LegOdometrySource('robot')
+    read(source, pitch=.0, stamp_ns=1_000_000_000, monotonic_s=1.0)
+    assert read(source, pitch=.01, stamp_ns=1_050_000_000, monotonic_s=1.05)
+    packet = source.sample(1_050_000_000)
+    vendor = packet['vendor']
+    assert vendor['pose_reference'] == 'body'
+    assert vendor['clock_id'] == 'ros_system_time'
+    assert vendor['timestamp_semantics'] == 'host_receive'
+    assert vendor['external_continuity'] == source.acquisition_epoch
+    old_epoch = vendor['external_continuity']
+    source.reset()
+    assert source.sample(1_100_000_000)['vendor']['external_continuity'] != old_epoch

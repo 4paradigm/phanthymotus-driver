@@ -17,7 +17,23 @@ import zlib
 
 import numpy as np
 
+try:
+    import libdeflate as _libdeflate
+except ImportError:
+    _libdeflate = None
+
 MAX_TRANSPORT_NS = 250_000_000
+
+
+def _compress_depth(raw: bytes) -> bytes:
+    if _libdeflate is not None:
+        return _libdeflate.zlib_compress(raw, compresslevel=1)
+    return zlib.compress(raw, 1)
+
+
+def _has_subscribers(pub) -> bool:
+    count = getattr(pub, 'get_subscription_count', None)
+    return True if not callable(count) else count() > 0
 
 
 class ClockMap:
@@ -87,7 +103,11 @@ def make_geometry(intr):
             np.any(d != 0)):
         raise ValueError('unsupported source distortion: ' + model)
     x, y = cv2.initUndistortRectifyMap(k, d, np.eye(3), k, (640, 480), cv2.CV_32FC1)
-    return dict(K=k.ravel().tolist(), map_x=np.clip(x, 0, 639), map_y=np.clip(y, 0, 479))
+    map_x, map_y = np.clip(x, 0, 639), np.clip(y, 0, 479)
+    gx = np.arange(640, dtype=np.float32)[None, :]
+    gy = np.arange(480, dtype=np.float32)[:, None]
+    identity_remap = bool(np.allclose(map_x, gx, atol=1e-4) and np.allclose(map_y, gy, atol=1e-4))
+    return dict(K=k.ravel().tolist(), map_x=map_x, map_y=map_y, identity_remap=identity_remap)
 
 
 def color_depth_geometry(intr, extrinsics):
@@ -112,8 +132,16 @@ def color_depth_geometry(intr, extrinsics):
     if not np.isfinite(denominator).all() or np.any(denominator <= 0):
         raise ValueError('RGB-D depth-to-color calibration has invalid optical rays')
     # Z_DEPTH = (R_DEPTH_COLOR * ray_COLOR).z * Z_COLOR + t_DEPTH_COLOR.z.
-    geometry.update(depth_z_scale=1./denominator,
-                    depth_z_offset=(rotation.T @ translation)[2]/denominator)
+    depth_z_scale = 1. / denominator
+    depth_z_offset = (rotation.T @ translation)[2] / denominator
+    depth_identity_z = bool(
+        np.allclose(depth_z_scale, 1., atol=1e-5) and np.allclose(depth_z_offset, 0., atol=1e-5)
+    )
+    geometry.update(depth_z_scale=depth_z_scale,
+                    depth_z_offset=depth_z_offset,
+                    depth_z_scale_f32=depth_z_scale.astype(np.float32),
+                    depth_z_offset_f32=depth_z_offset.astype(np.float32),
+                    depth_identity_z=depth_identity_z)
     return geometry
 
 
@@ -231,6 +259,20 @@ class RgbdCameraPublisher:
         now = time.monotonic()
         if self.last_emit is not None and now - self.last_emit < self.min_interval_s:
             return
+        want_color_pub = 'camera' in self.enabled
+        want_capture = 'vision_capture' in self.enabled
+        want_depth_pub = 'depth' in self.enabled
+        if self.ready:
+            need_color_pub = want_color_pub and _has_subscribers(self.pubs['color'])
+            need_color = need_color_pub or want_capture
+            need_depth = want_depth_pub and _has_subscribers(self.pubs['depth'])
+            if not need_color and not need_depth:
+                self.last_emit = now
+                return
+        else:
+            need_color_pub = want_color_pub
+            need_color = want_color_pub or want_capture
+            need_depth = want_depth_pub
         sources = [source_frames.get_color_frame(), source_frames.get_depth_frame()]
         if not all(sources):
             raise ValueError('incomplete source RGB-D frameset')
@@ -239,8 +281,11 @@ class RgbdCameraPublisher:
         # SSE/NEON SDK paths can silently ignore nonzero Brown coefficients.
         if any(np.any(np.asarray(i.coeffs) != 0) for i in (intr, depth_intr)):
             raise ValueError('unsupported source distortion for SDK depth-to-color alignment')
-        aligned_frames = self.align_to_color.process(source_frames)
-        color, depth = aligned_frames.get_color_frame(), aligned_frames.get_depth_frame()
+        if need_depth or not self.ready:
+            aligned_frames = self.align_to_color.process(source_frames)
+            color, depth = aligned_frames.get_color_frame(), aligned_frames.get_depth_frame()
+        else:
+            color, depth = sources[0], sources[1]
         if not all((*sources, color, depth)):
             raise ValueError('incomplete source RGB-D frameset')
         try:
@@ -255,38 +300,53 @@ class RgbdCameraPublisher:
                 raise ValueError('RGB-D calibration changed; restart camera')
             self.geometry = color_depth_geometry(intr, extrinsics)
             self.signature = signature
-        rgb, z16 = np.asanyarray(color.get_data()), np.asanyarray(depth.get_data())
-        if rgb.shape != (480, 640, 3) or z16.shape != (480, 640) or z16.dtype.kind != 'u' or z16.dtype.itemsize != 2:
+        rgb = np.asanyarray(color.get_data()) if (need_color or not self.ready) else None
+        z16 = np.asanyarray(depth.get_data()) if (need_depth or not self.ready) else None
+        if ((rgb is not None and rgb.shape != (480, 640, 3))
+                or (z16 is not None and (z16.shape != (480, 640) or z16.dtype.kind != 'u' or z16.dtype.itemsize != 2))):
             raise ValueError('RGB-D source pixel geometry does not match calibration')
         domains = [str(f.get_frame_timestamp_domain()).rsplit('.', 1)[-1] for f in sources]
         received = time.time_ns()
         stamps = self._capture_stamps(sources, domains, received)
         g = self.geometry
-        rectified = cv2.remap(rgb, g['map_x'], g['map_y'], cv2.INTER_LINEAR)
-        measured = cv2.remap(z16, g['map_x'], g['map_y'], cv2.INTER_NEAREST)
-        metric = np.rint((measured.astype(np.float64) * self.scale * g['depth_z_scale'] +
-                         g['depth_z_offset']) * 1000.)
-        metric[(measured == 0) | (metric < 1) | (metric > 65535)] = 0
-        ok, jpeg = cv2.imencode('.jpg', rectified, [cv2.IMWRITE_JPEG_QUALITY, 90])
-        if not ok:
-            raise ValueError('RGB-D JPEG encoding failed')
-        encoded = (jpeg.tobytes(), zlib.compress(metric.astype('<u2').tobytes(), 1))
+        identity_remap = bool(g.get('identity_remap'))
+        color_payload = None
+        if need_color:
+            rectified = rgb if identity_remap else cv2.remap(rgb, g['map_x'], g['map_y'], cv2.INTER_LINEAR)
+            ok, jpeg = cv2.imencode('.jpg', rectified, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            if not ok:
+                raise ValueError('RGB-D JPEG encoding failed')
+            color_payload = jpeg.tobytes()
+        depth_payload = None
+        if need_depth:
+            measured = z16 if identity_remap else cv2.remap(z16, g['map_x'], g['map_y'], cv2.INTER_NEAREST)
+            if g.get('depth_identity_z') and abs(self.scale - .001) < 1e-9:
+                metric_u16 = measured if measured.dtype == np.dtype('<u2') else measured.astype('<u2')
+            else:
+                scale_mm = np.float32(self.scale * 1000.)
+                metric = np.rint(
+                    measured.astype(np.float32) * scale_mm * g['depth_z_scale_f32']
+                    + g['depth_z_offset_f32'] * np.float32(1000.)
+                )
+                metric[(measured == 0) | (metric < 1.) | (metric > 65535.)] = 0.
+                metric_u16 = metric.astype('<u2')
+            depth_payload = _compress_depth(metric_u16.tobytes())
         messages = []
         mount_stamps = set()
-        for kind, stamp, payload, fmt in zip(('color', 'depth'), stamps, encoded,
-                                            ('jpeg', '16UC1; compressedDepth zlib')):
-            if ('camera' if kind == 'color' else 'depth') in self.enabled:
-                publisher = self.pubs[kind]
-            elif kind == 'color' and 'vision_capture' in self.enabled:
-                publisher = self.capture_pub
-            else:
+        for kind, stamp, payload, fmt in (('color', stamps[0], color_payload, 'jpeg'),
+                                          ('depth', stamps[1], depth_payload, '16UC1; compressedDepth zlib')):
+            if payload is None:
                 continue
+            if kind == 'color':
+                publisher = self.pubs['color'] if need_color_pub else self.capture_pub
+            else:
+                publisher = self.pubs['depth']
             msg = self.Message()
             msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(stamp, 10**9)
             msg.header.frame_id = self.frame_id
             msg.format, msg.data = fmt, array('B', payload)
             messages.append((publisher, msg))
-            if kind == 'color' and publisher is not self.capture_pub and 'vision_capture' in self.enabled:
+            if kind == 'color' and publisher is not self.capture_pub and want_capture:
                 messages.append((self.capture_pub, msg))
             mount_stamps.add(stamp)
         # Vision can use either RGB-D header, and point clouds keep the depth header.
