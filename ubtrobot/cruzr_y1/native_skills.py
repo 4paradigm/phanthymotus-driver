@@ -2,6 +2,8 @@
 import json
 import threading
 
+from firmware_rpc import FirmwareError
+
 CATALOG = 'rosa.behavior.grpc.SkillCatalog'
 STORE = 'rosa.behavior.grpc.WorkflowStore'
 SCHEDULER = 'rosa.behavior.grpc.WorkflowScheduler'
@@ -51,7 +53,9 @@ class NativeSkills:
                 if ident in self.jobs:
                     raise ValueError('invalid_or_duplicate_action_id')
                 if any(j['state'] not in TERMINAL for j in self.jobs.values()):
-                    raise RuntimeError('workflow_active_or_outcome_unknown')
+                    raise RuntimeError(
+                        'workflow_active_or_outcome_unknown; an unknown start outcome keeps'
+                        ' motion gated until the driver container is restarted')
                 # Reserve slot while preflight/create RPCs run outside self.lock.
                 self.jobs[ident] = {'action_id': ident, 'workflow_id': None, 'skill': kind, 'state': 'starting'}
             created = None
@@ -84,7 +88,7 @@ class NativeSkills:
                     # terminal: no workflow can be running for this action id.
                     # A transport failure during CreateWorkflow is ambiguous,
                     # so retain an unknown reservation and keep motion gated.
-                    rejected = isinstance(exc, RuntimeError) and str(exc).startswith('firmware_error: ')
+                    rejected = isinstance(exc, FirmwareError)
                     state = 'failed' if not create_attempted or rejected else 'unknown'
                     with self.lock:
                         self.jobs[ident] = {
@@ -104,7 +108,9 @@ class NativeSkills:
                     if method == 'skills.stop':
                         return {**job_snap, 'accepted': True}
                     return job_snap
-                raise RuntimeError('workflow_start_outcome_unknown; driver admission retained')
+                raise RuntimeError(
+                    'workflow_start_outcome_unknown; driver admission retained until the'
+                    ' driver container is restarted')
         if method == 'skills.status':
             if job_snap['state'] in TERMINAL:
                 return job_snap

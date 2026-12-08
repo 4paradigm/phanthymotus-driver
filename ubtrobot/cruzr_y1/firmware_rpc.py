@@ -10,6 +10,17 @@ from pathlib import Path
 import threading
 
 
+class FirmwareError(RuntimeError):
+    """The native firmware answered with an error field.
+
+    This is a refusal the firmware is sure about, as opposed to a transport
+    failure where the request may still have arrived. Callers that gate motion
+    must be able to tell the two apart, so the distinction is carried by the
+    type and never by the message text. Subclasses ``RuntimeError`` so existing
+    handlers keep working.
+    """
+
+
 class FirmwareRpc:
     def __init__(self, endpoints=None):
         import grpc
@@ -74,7 +85,7 @@ class FirmwareRpc:
                 stream.cancel()
         for field in value.DESCRIPTOR.fields:
             if field.message_type and (field.name == 'error' or field.name.endswith('_error')) and value.HasField(field.name):
-                raise RuntimeError('firmware_error: ' + str(getattr(value,field.name))[:400])
+                raise FirmwareError('firmware_error: ' + str(getattr(value,field.name))[:400])
         # Image bytes must not traverse protobuf JSON/base64 and then HTTP JSON.
         # Keep all other methods on the original dictionary contract.
         data = None

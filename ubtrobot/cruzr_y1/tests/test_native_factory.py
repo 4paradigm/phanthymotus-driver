@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 from canvas_lifecycle import CanvasCard
 from factory_ros import image_frame, joint_sample
+from firmware_rpc import FirmwareError
 from native_backend import NativeBackend, CHASSIS
 from native_skills import NativeSkills
 
@@ -282,7 +283,7 @@ class NativeFactoryTests(unittest.TestCase):
             if method == 'InFlightWorkflowStatus':
                 return {'current_none': {}}
             if method == 'CreateWorkflow':
-                raise RuntimeError('firmware_error: transport_error: TRANSPORT_ERROR_INTERNAL; failed to persist workflow')
+                raise FirmwareError('firmware_error: transport_error: TRANSPORT_ERROR_INTERNAL; failed to persist workflow')
             self.fail('a rejected CreateWorkflow must not submit or query a workflow')
         rpc.call.side_effect = call
         skills = NativeSkills(rpc)
@@ -296,6 +297,33 @@ class NativeFactoryTests(unittest.TestCase):
         self.assertEqual('failed', stopped['state'])
         self.assertTrue(stopped['accepted'])
         self.assertIsNone(status['workflow_id'])
+
+    def test_native_workflow_rejection_is_judged_by_type_not_message(self):
+        """Only FirmwareRpc's own error type releases the gate.
+
+        Any other failure carrying the same text is a transport failure whose
+        request may still have arrived, so the reservation stays non-terminal.
+        """
+        rpc = Mock()
+        def call(board, service, method, args=None):
+            if method == 'ListSkills':
+                return {'ok': {'value': [{'package_id': 'atomic', 'metadata': {'skill_id': 'Navigation', 'version': 2}}]}}
+            if method == 'InFlightWorkflowStatus':
+                return {'current_none': {}}
+            if method == 'CreateWorkflow':
+                raise RuntimeError('firmware_error: proxy rewrote the reply')
+            self.fail('an unconfirmed CreateWorkflow must not submit or query a workflow')
+        rpc.call.side_effect = call
+        skills = NativeSkills(rpc)
+
+        with self.assertRaisesRegex(RuntimeError, 'proxy rewrote the reply'):
+            skills.call('skills.start', {'action_id': 'lookalike', 'skill': 'Navigation', 'instruction': {'operation': 'navigateTo'}})
+
+        self.assertEqual('unknown', skills.jobs['lookalike']['state'])
+        with self.assertRaisesRegex(RuntimeError, 'restarted'):
+            skills.call('skills.status', {'action_id': 'lookalike'})
+        with self.assertRaisesRegex(RuntimeError, 'restarted'):
+            skills.call('skills.start', {'action_id': 'after', 'skill': 'Navigation', 'instruction': {}})
 
     def test_native_workflow_create_transport_timeout_remains_ambiguous(self):
         rpc = Mock()
