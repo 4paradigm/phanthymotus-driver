@@ -516,12 +516,16 @@ class LocoPlugin:
                     },
                     "vx": {
                         "type": "number",
-                        "description": "Forward velocity [-1, 1] (>0 forward)",
+                        "description": "Forward velocity [-1, 1] (>0 forward). "
+                                       "Single-axis start reference is 0.45 in lower_body "
+                                       "and 0.7 in whole_body (1 s whole_body trial).",
                         "minimum": -1, "maximum": 1,
                     },
                     "vy": {
                         "type": "number",
-                        "description": "Lateral velocity [-1, 1] (>0 left)",
+                        "description": "Lateral velocity [-1, 1] (>0 left). "
+                                       "Single-axis start reference is 0.6 in lower_body "
+                                       "and 0.6 in whole_body (1 s whole_body trial).",
                         "minimum": -1, "maximum": 1,
                     },
                     "vyaw": {
