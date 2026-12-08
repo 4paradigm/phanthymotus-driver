@@ -39,6 +39,8 @@ class M20LocoServoPlugin:
         self._applied = 0
         self._refused = 0
         self._last = None
+        # 流当前是否真的在驱底盘：只在 False→True 的那一次发事件，不是每帧都发。
+        self._stream_live = False
 
     def get_tool(self):
         return {
@@ -118,23 +120,53 @@ class M20LocoServoPlugin:
         if action == "stop": return self._stop()
         if action == "pause": return self._halt(True)
         if action == "resume": return self._halt(False)
-        if action == "info": return self._info()
+        if action == "info": return self._info(args)
         if action == "config": return self._config(args)
         return None
 
-    def _info(self):
+    def _info(self, args=None):
         with self._lock:
+            topic = (args or {}).get("input_topic") or self._topic
             return {
                 "state": "paused" if self._paused else "running" if self._running else "idle",
                 "input": self._topic,
+                # 画布用 info() 接输入话题，只给私有字段名 `input` 它认不出来。
+                "topic_in": [{"topic": topic, "format": "control/velocity"}] if topic else [],
                 "dry_run": self._dry_run,
                 "applied": self._applied,
                 "refused": self._refused,
                 "watchdog_ms": spec.WATCHDOG_MS,
                 "watchdog_timer": self._timer is not None,
                 "arbitration": self._motion_in_flight(),
+                "motion_state": self._motion_state_name(),
                 "control_interface": self._descriptor_raw,
             }
+
+    def _motion_state(self):
+        summary = getattr(self.nodes, "motion_summary", None)
+        if not callable(summary):
+            return None
+        try:
+            return summary().get("state")
+        except Exception:
+            return None
+
+    def _motion_state_name(self):
+        return spec.motion_state_name(self._motion_state())
+
+    def _live_gate_error(self):
+        """实时控制前的硬件闸门；dry_run 不走这里（空跑不驱动底盘）。"""
+        native = getattr(self.nodes, "native", None)
+        enabled = bool(getattr(native, "enabled", True))
+        return spec.live_gate_error(self._motion_state(), native_enabled=enabled)
+
+    @staticmethod
+    def _gate_message(code):
+        return {
+            "NATIVE_DISABLED": "basic_server 原生通道未启用（basic_server.enabled=false），无法下发底盘速度",
+            "MOTION_STATE_UNKNOWN": "读不到 /MOTION_INFO 的运动状态，拒绝开启实时控制；请先确认机器人已站起",
+            "MOTION_NOT_PERMITTED": "机器人当前不在允许运动的姿态（需要 stand 或 rl_control），请先 motion stand",
+        }.get(code, code)
 
     def _config(self, args):
         with self._lock:
@@ -145,6 +177,13 @@ class M20LocoServoPlugin:
                                     "INVALID_ARGUMENT": "dry_run 必须是布尔值"}.get(error, error)}
             if new_dry_run is True and self._dry_run is False and self._running:
                 self._hold()
+            if new_dry_run is False and self._dry_run is True:
+                # 运行中从空跑切实时同样要过闸门：confirm 只是调用方的声明，不是机器人
+                # 的姿态。这里拒绝时保持 dry_run，卡不会在持有人不知情时变成能动的。
+                gate = self._live_gate_error()
+                if gate:
+                    return {"ok": False, "code": gate, "message": self._gate_message(gate),
+                            "dry_run": self._dry_run}
             self._dry_run = new_dry_run
             return {"ok": True, "dry_run": self._dry_run}
 
@@ -158,6 +197,12 @@ class M20LocoServoPlugin:
             return {"state": "error", "code": error,
                     "message": "启用实时底盘控制需要 confirm=true" if error == "CONFIRM_REQUIRED"
                                else "dry_run 必须是布尔值"}
+        if dry_run is False:
+            # confirm=true 只是调用方的自我声明。真要驱动底盘，先看机器人自己的状态：
+            # 趴着、急停、原生通道没开时开 Cmd=21，等于让策略在不可运动的底盘上写速度。
+            gate = self._live_gate_error()
+            if gate:
+                return {"state": "error", "code": gate, "message": self._gate_message(gate)}
         with self._chassis_lock():
             with self._lock:
                 if self._running:
@@ -273,9 +318,26 @@ class M20LocoServoPlugin:
         except Exception:
             self._refused += 1
             self._hold()
+            return
+        if not self._stream_live:
+            # 暂停/看门狗停流之后的第一帧要报一声：底盘重新开始动了，这是状态转移，
+            # 不是每条指令都值得报的噪声。
+            self._stream_live = True
+            self._publish_event("loco_servo_motion_resumed",
+                                input=self._topic, dry_run=self._dry_run)
+
+    def _publish_event(self, event, **data):
+        publish = getattr(self.nodes, "publish_motion_event", None)
+        if not callable(publish):
+            return
+        try:
+            publish(event, **data)
+        except Exception:
+            pass
 
     def _hold(self, *_args):
         """静默/暂停/中止：停掉 servo 流，由 20 Hz 流发三帧 Cmd=21 零帧落底。"""
+        self._stream_live = False
         if self._dry_run:
             return
         try:

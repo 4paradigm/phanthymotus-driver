@@ -83,6 +83,41 @@ def resolve_dry_run(args: dict, current_dry_run: bool) -> tuple[bool, str | None
     return requested, None
 
 
+# 允许实时底盘控制的运动状态：1 = stand、17 = rl_control。其余（0 idle、2 soft_estop、
+# 3 damping、4 lie）都不该接受速度流：趴着或急停状态下把速度打开，机器人会用不可预期
+# 的姿态动起来。
+LIVE_PERMITTED_STATES = (1, 17)
+_MOTION_STATE_NAMES = {0: "idle", 1: "stand", 2: "soft_estop", 3: "damping", 4: "lie", 17: "rl_control"}
+
+
+def live_gate_error(motion_state, *, native_enabled: bool = True) -> str | None:
+    """实时控制前的硬件闸门：返回拒绝码，None 表示允许。
+
+    只看 ``confirm=true`` 是不够的——那只是调用方的自我声明，不是机器人的状态。
+    「趴着」「急停中」「原生通道没开」这三种情况下把 Cmd=21 打开，等于让上游策略
+    直接在不可运动的底盘上写速度。**状态未知也拒绝**：说不出机器人现在什么姿势，
+    就不该给它开实时控制。
+    """
+    if not native_enabled:
+        return "NATIVE_DISABLED"
+    if motion_state is None:
+        return "MOTION_STATE_UNKNOWN"
+    try:
+        state = int(motion_state)
+    except (TypeError, ValueError):
+        return "MOTION_STATE_UNKNOWN"
+    if state not in LIVE_PERMITTED_STATES:
+        return "MOTION_NOT_PERMITTED"
+    return None
+
+
+def motion_state_name(state) -> str | None:
+    try:
+        return _MOTION_STATE_NAMES.get(int(state))
+    except (TypeError, ValueError):
+        return None
+
+
 def native_axis_payload(values) -> dict:
     """把六维 twist 映射为原生 Cmd=21 的 X/Y/Yaw 归一化轴。"""
     if len(values) != DOF:
@@ -114,7 +149,7 @@ def input_schema() -> dict:
             "stop": {"params": []},
             "pause": {"params": []},
             "resume": {"params": []},
-            "info": {"params": []},
+            "info": {"params": ["input_topic"]},
             "config": {"params": ["dry_run", "confirm"]},
         },
     }

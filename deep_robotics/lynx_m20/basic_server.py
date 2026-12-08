@@ -48,6 +48,9 @@ def decode_frame(frame: bytes) -> tuple[int, dict]:
 # 命中就按零=成功判定；一个都没有时按**接受**处理——不能凭空把正常回执判成失败。
 _ERROR_KEYS = ("Error", "ErrorCode", "ErrCode", "Code", "Result", "Ret")
 
+# 传输层自己给出的结果（不是设备回执），只认这几个才算「发出去了」。
+_TRANSPORT_OK_STATES = ("ok", "sent", "streaming", "accepted")
+
 
 def response_accepted(payload) -> bool:
     """原生 TCP 回执是否表示「请求真的被接受」。
@@ -56,9 +59,17 @@ def response_accepted(payload) -> bool:
     收到一条 ``Error != 0`` 的回执时，如果仍然当成功占住底盘，就会白锁 600 秒；
     反过来把成功判成失败，又会把已经开跑的导航从租约里漏掉。所以这里只认**明确
     的非零错误**，其余一律当接受。
+
+    但要先排除一种不是回执的返回：``basic_server.enabled=false`` 时 ``request()``
+    直接给 ``{"state": "disabled"}``，请求根本没出门。把它当接受会让一次没发出去的
+    ``goal`` 记上 600 秒导航租约。
     """
     if not isinstance(payload, dict):
         return False
+    if "PatrolDevice" not in payload:
+        state = payload.get("state")
+        if isinstance(state, str):
+            return state.lower() in _TRANSPORT_OK_STATES
     body = payload.get("PatrolDevice", payload)
     if not isinstance(body, dict):
         return True

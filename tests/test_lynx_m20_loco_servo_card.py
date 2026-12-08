@@ -62,7 +62,9 @@ class CountingLock:
 
 
 class FakeNative:
-    def __init__(self): self.sent = []
+    def __init__(self):
+        self.sent = []
+        self.enabled = True
     def send_velocity(self, command, items):
         self.sent.append((command, dict(items)))
         return {"ErrorCode": 0}
@@ -93,6 +95,9 @@ class FakeNodes:
         self.nav_active = False
         # 与 M20Nodes 一样有底盘仲裁锁，才能测「检查与激活是否原子」。
         self.chassis_lock = CountingLock()
+        # 默认机器人已经站好：实时控制的闸门要能通过，否则所有 live 用例都会被拦。
+        self.motion_state = 1
+        self.events = []
 
     def stop_velocity(self, reason="command"):
         self.stopped.append(reason)
@@ -114,6 +119,13 @@ class FakeNodes:
 
     def navigation_active(self):
         return self.nav_active
+
+    def motion_summary(self):
+        return {"state": self.motion_state}
+
+    def publish_motion_event(self, event, **data):
+        self.events.append((event, data))
+        return {"event": event, **data}
 
 
 class SpecTests(unittest.TestCase):
@@ -271,6 +283,68 @@ class PluginTests(unittest.TestCase):
         self.assertIn("navigation", result["message"])
         nodes.mark_navigation(False)
         self.assertEqual("ready", plugin.dispatch("start", {"input_topic": "/ctrl", "dry_run": True})["state"])
+
+    def test_live_start_is_refused_unless_the_robot_can_move(self):
+        """confirm=true 只是调用方的声明，不是机器人的姿态。"""
+        for state, code in ((4, "MOTION_NOT_PERMITTED"),      # lie
+                            (2, "MOTION_NOT_PERMITTED"),      # soft_estop
+                            (0, "MOTION_NOT_PERMITTED"),      # idle
+                            (None, "MOTION_STATE_UNKNOWN")):
+            plugin, nodes = self.make_plugin()
+            nodes.motion_state = state
+            result = plugin.dispatch("start", {"input_topic": "/ctrl", "dry_run": False, "confirm": True})
+            self.assertEqual("error", result["state"], f"state={state} 不该放行")
+            self.assertEqual(code, result["code"])
+            self.assertEqual("idle", plugin.dispatch("info", {})["state"])
+            self.assertEqual([], nodes.stream_calls, "被拒时不能下发任何速度")
+
+    def test_live_start_is_refused_when_the_native_channel_is_disabled(self):
+        plugin, nodes = self.make_plugin()
+        nodes.native.enabled = False
+        result = plugin.dispatch("start", {"input_topic": "/ctrl", "dry_run": False, "confirm": True})
+        self.assertEqual("NATIVE_DISABLED", result["code"])
+
+    def test_dry_run_start_ignores_the_motion_gate(self):
+        """空跑不驱动底盘，不该被姿态挡住。"""
+        plugin, nodes = self.make_plugin()
+        nodes.motion_state = None
+        self.assertEqual("ready", plugin.dispatch("start", {"input_topic": "/ctrl", "dry_run": True})["state"])
+
+    def test_runtime_transition_to_live_also_goes_through_the_gate(self):
+        plugin, nodes = self.make_plugin()
+        plugin.dispatch("start", {"input_topic": "/ctrl", "dry_run": True})
+        nodes.motion_state = 4                          # 机器人在此刻趴下了
+        result = plugin.dispatch("config", {"dry_run": False, "confirm": True})
+        self.assertFalse(result["ok"])
+        self.assertEqual("MOTION_NOT_PERMITTED", result["code"])
+        self.assertTrue(plugin.dispatch("info", {})["dry_run"], "被拒后必须仍是空跑")
+        nodes.motion_state = 1
+        okay = plugin.dispatch("config", {"dry_run": False, "confirm": True})
+        self.assertTrue(okay["ok"])
+        self.assertFalse(okay["dry_run"])
+
+    def test_info_reports_topic_in_for_canvas_wiring(self):
+        plugin, _ = self.make_plugin()
+        idle = plugin.dispatch("info", {})
+        self.assertEqual([], idle["topic_in"], "还没启动时没有可接的话题")
+        self.assertEqual([{"topic": "/probe", "format": "control/velocity"}],
+                         plugin.dispatch("info", {"input_topic": "/probe"})["topic_in"])
+        plugin.dispatch("start", {"input_topic": "/ctrl", "dry_run": True})
+        self.assertEqual([{"topic": "/ctrl", "format": "control/velocity"}],
+                         plugin.dispatch("info", {})["topic_in"])
+
+    def test_resume_after_hold_publishes_one_event_not_one_per_frame(self):
+        """底盘在被停流之后重新动起来必须报一声，但不能每帧都报。"""
+        plugin, nodes = self.make_plugin()
+        plugin.dispatch("start", {"input_topic": "/ctrl", "dry_run": True})
+        plugin.dispatch("config", {"dry_run": False, "confirm": True})
+        plugin._apply((0.2, 0, 0, 0, 0, 0))
+        plugin._apply((0.2, 0, 0, 0, 0, 0))
+        self.assertEqual(["loco_servo_motion_resumed"], [event for event, _ in nodes.events])
+        plugin._hold()
+        plugin._apply((0.2, 0, 0, 0, 0, 0))
+        self.assertEqual(["loco_servo_motion_resumed", "loco_servo_motion_resumed"],
+                         [event for event, _ in nodes.events])
 
     def test_explicit_motion_pauses_running_stream(self):
         plugin, nodes = self.make_plugin()
@@ -472,6 +546,15 @@ class NavigationArbitrationTests(unittest.TestCase):
         plugin.dispatch("goal", {"x": 1.0, "y": 2.0, "yaw": 0.0})
         plugin.dispatch("status", {})
         self.assertEqual([True, True], nodes.leases, "已有租约时应续租")
+
+    def test_disabled_basic_server_does_not_take_the_lease(self):
+        """请求根本没出门（原生通道关闭）时记租约，等于白锁底盘 600 秒。"""
+        nodes = self.make_nodes()
+        nodes.reply = {"state": "disabled"}
+        plugin = m20.M20ProNavigationPlugin(nodes)
+        plugin.dispatch("goal", {"x": 1.0, "y": 2.0, "yaw": 0.0})
+        self.assertEqual([], nodes.leases)
+        self.assertFalse(nodes.navigation_active())
 
     def test_rejected_goal_does_not_take_the_lease(self):
         """回执带非零错误时导航没跑起来，不该把底盘锁 600 秒。"""
