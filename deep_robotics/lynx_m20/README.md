@@ -41,3 +41,7 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 ## 验证状态
 
 机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+
+## Optional gas sensor
+
+The existing local gas relay on GOS sends six gas channels in a UDP datagram. This card parses concentrations and raw alarm codes without scaling again. It does not open the serial port or write Modbus registers. Its default configuration refuses registration: the vendor relay retains only the last registered receiver, even after the local socket closes. Enable only after the operator confirms exclusive use; do not repeatedly register or take over an existing receiver. The driver must share the relay host network namespace. A sample becomes stale after three seconds; unknown values are null. No measurement timestamp or environmental safety assertion is inferred. Offline tests use constructed frames matching the previously observed protocol. Robot/Canvas acceptance pending.

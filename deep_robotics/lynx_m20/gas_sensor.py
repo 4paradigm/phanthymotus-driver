@@ -1,0 +1,163 @@
+"""Opt-in read-only interface to the installed gas-modbus UDP relay."""
+import json
+import math
+import socket
+import threading
+import time
+
+from common.vendor_runtime import tool
+
+UNITS = {"CO":"PPM", "H2S":"PPM", "O2":"%VOL", "EX":"%LEL", "CO2":"PPM", "NOX":"PPM"}
+MAGIC = bytes.fromhex("22010f01")
+
+def decode_frame(raw):
+    if len(raw) < 6 or len(raw) > 8192 or raw[:4] != MAGIC or int.from_bytes(raw[4:6], "big") != len(raw)-6:
+        raise ValueError("invalid gas relay frame")
+    rows = json.loads(raw[6:])
+    if not isinstance(rows, list) or len(rows) != len(UNITS):
+        raise ValueError("expected six channels")
+    result = {}
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("invalid channel")
+        name = row.get("name")
+        if name not in UNITS or name in seen or row.get("unit") != UNITS[name]:
+            raise ValueError("unexpected, duplicate or mismatched channel")
+        seen.add(name)
+        value = float(row["value"])
+        if isinstance(row["value"], bool) or not math.isfinite(value):
+            raise ValueError("nonfinite concentration")
+        key = name.lower()
+        result.update({key: value, key+"_unit": UNITS[name], key+"_alarm": str(row["alarmStatus"])})
+    return result
+
+class GasSensorPlugin:
+    def __init__(self, nodes, namespace, cfg):
+        self.nodes, self.cfg = nodes, cfg
+        self.topic = f"/{namespace}/lynx_m20/gas_sensor"
+        self.lock = threading.RLock()
+        self.lifecycle_lock = threading.RLock()
+        self.cancel = threading.Event()
+        self.worker = self.sock = self.publisher = None
+        self.sample = None
+        self.received_mono = self.received_at = None
+        self.error = None
+        self.rejected = 0
+
+    def get_tool(self):
+        return tool("gas_sensor", "sensor", "Six gas concentrations from the optional gas-modbus relay; alarm codes are raw, not a safety determination.", topic_out=[{"topic": self.topic, "format": "data/json"}])
+
+    def start(self):
+        pass  # Explicit card start only: the relay has a single receiver.
+
+    def _info(self):
+        with self.lock:
+            running = self.worker is not None and self.worker.is_alive() and not self.cancel.is_set()
+            age = None if self.received_mono is None else time.monotonic()-self.received_mono
+            fresh = running and age is not None and age <= 3
+            values = {k.lower(): None for k in UNITS}
+            values.update({k.lower()+"_unit": v for k,v in UNITS.items()})
+            values.update({k.lower()+"_alarm": None for k in UNITS})
+            if fresh:
+                values.update(self.sample)
+            return {**values, "state": "running" if running else "idle",
+                    "fresh": fresh, "received_at": self.received_at, "age_s": age,
+                    "rejected_frames": self.rejected, "last_error": self.error,
+                    "topic_out": self.get_tool()["topic_out"]}
+
+    def _publish(self):
+        from std_msgs.msg import String
+        message = String()
+        message.data = json.dumps(self._info(), allow_nan=False)
+        self.publisher.publish(message)
+
+    def _loop(self, sock):
+        last_fresh = False
+        while not self.cancel.is_set():
+            try:
+                raw = sock.recv(8193)
+                sample = decode_frame(raw)
+                with self.lock:
+                    if self.cancel.is_set(): break
+                    self.sample, self.received_mono, self.received_at = sample, time.monotonic(), time.time()
+                    self.error = None
+                self._publish()
+                last_fresh = True
+            except socket.timeout:
+                if last_fresh and not self._info()["fresh"]:
+                    self._publish()
+                    last_fresh = False
+            except (ValueError, TypeError, KeyError, OverflowError):
+                with self.lock:
+                    self.rejected += 1
+                    self.error = "invalid relay frame"
+                if last_fresh and not self._info()["fresh"]:
+                    self._publish()
+                    last_fresh = False
+            except OSError:
+                if not self.cancel.is_set():
+                    with self.lock:
+                        self.error = "gas relay disconnected"
+                        self.sample = self.received_mono = None
+                    self._publish()
+                break
+
+    def _open(self):
+        with self.lock:
+            if self.worker is not None and self.worker.is_alive():
+                return self._info()
+            if self.sock is not None:
+                self.sock.close()
+                self.sock = None
+            # This changes the relay's destination. Never register without
+            # an operator confirming exclusive use in the deployment config.
+            if self.cfg.get("allow_exclusive_registration") is not True:
+                return {"state":"error", "error":"exclusive relay registration not authorized"}
+            from std_msgs.msg import String
+            if self.publisher is None:
+                self.publisher = self.nodes.core.create_publisher(String, self.topic, 10)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.settimeout(0.25)
+                sock.connect(("127.0.0.1", 8686))
+                sock.send(b"read")
+            except OSError:
+                sock.close()
+                return {"state":"error", "error":"gas relay unavailable"}
+            self.cancel.clear()
+            self.sample = self.received_mono = self.received_at = self.error = None
+            self.rejected = 0
+            self.sock = sock
+            self.worker = threading.Thread(target=self._loop, args=(sock,), daemon=True)
+            self.worker.start()
+            return self._info()
+
+    def stop(self):
+        with self.lifecycle_lock:
+            return self._close()
+
+    def _close(self):
+        with self.lock:
+            self.cancel.set()
+            if self.sock:
+                self.sock.close()
+            worker = self.worker
+        if worker:
+            worker.join(1)
+            if worker.is_alive():
+                return {"state":"error", "error":"gas worker has not stopped"}
+        with self.lock:
+            self.worker = self.sock = None
+            self.sample = self.received_mono = self.received_at = None
+            if self.publisher is not None:
+                self._publish()
+            return self._info()
+
+    def dispatch(self, action, args):
+        # Serialize lifecycle calls without holding the sample lock across join.
+        if action == "start":
+            with self.lifecycle_lock: return self._open()
+        if action == "stop": return self.stop()
+        if action in ("info", "gas_sensor"): return self._info()
+        return None
