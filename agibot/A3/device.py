@@ -6218,8 +6218,14 @@ def build_plugins(config, namespace, ros2):
         plugins["auto_charging"] = AutoChargingPlugin(nodes)
     if enabled("teach"):
         from agibot.A3.teaching import Teach
-        nodes.teach = Teach(nodes, plugins_cfg["teach"], ARM_JOINTS, ARM_JOINT_LIMITS,
-                            _joint_limit, _motion_gate, tool, action_schema, _acp_notify)
+        teach_config = plugins_cfg["teach"]
+        preview_control_file = None
+        if nodes._jazzy_relay and teach_config.get("pause_camera_previews", False):
+            preview_control_file = os.environ.get("A3_RELAY_CONTROL_FILE",
+                                                  "/opt/phanthy-motus/data/a3-relay/active_streams")
+        nodes.teach = Teach(nodes, teach_config, ARM_JOINTS, ARM_JOINT_LIMITS,
+                            _joint_limit, _motion_gate, tool, action_schema, _acp_notify,
+                            preview_control_file=preview_control_file)
         nodes.robot.create_subscription(nodes._JointState, ARM_STATE_TOPIC, nodes.teach.feedback,
                                         nodes._sensor_qos, callback_group=nodes._teach_callback_group)
         plugins["teach"] = nodes.teach

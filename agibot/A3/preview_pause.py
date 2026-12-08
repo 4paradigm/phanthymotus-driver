@@ -1,0 +1,88 @@
+"""Temporary camera preview pause shared by the A3 driver and its Jazzy relay."""
+
+import os
+import tempfile
+import time
+from pathlib import Path
+
+
+LEASE_NS = 45_000_000_000
+RENEW_NS = 1_000_000_000
+ACK_TIMEOUT_NS = 3_000_000_000
+
+
+def _pause_files(control_file):
+    control = Path(control_file)
+    return (control.with_name(control.name + ".teach-pause"),
+            control.with_name(control.name + ".teach-pause-ack"))
+
+
+def _read_text(path):
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return ""
+
+
+def _write_text(path, value):
+    handle = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False)
+    temporary = Path(handle.name)
+    try:
+        with handle:
+            handle.write(value)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+class RecordingPreviewPause:
+    def __init__(self, control_file, token):
+        self.request, self.ack = _pause_files(control_file)
+        self.token = token
+        self.renew_at = 0
+
+    def acquire(self, cancel):
+        if cancel.is_set():
+            return False
+        self.renew()
+        deadline = time.monotonic_ns() + ACK_TIMEOUT_NS
+        while not cancel.wait(0.025):
+            if _read_text(self.ack) == self.token:
+                return True
+            if time.monotonic_ns() >= deadline:
+                raise RuntimeError("camera relay did not confirm preview pause")
+            self.renew()
+        return False
+
+    def renew(self):
+        now = time.monotonic_ns()
+        if now >= self.renew_at:
+            _write_text(self.request, f"{self.token} {now + LEASE_NS}\n")
+            self.renew_at = now + RENEW_NS
+
+    def release(self):
+        owner = _read_text(self.request).split(maxsplit=1)
+        if owner and owner[0] == self.token:
+            self.request.unlink(missing_ok=True)
+
+
+class PreviewPauseRelay:
+    def __init__(self, control_file):
+        self.request, self.ack = _pause_files(control_file)
+        self.acknowledged = None
+
+    def poll(self, previews_in_flight):
+        try:
+            token, expiry = _read_text(self.request).split()
+            remaining = int(expiry) - time.monotonic_ns()
+        except ValueError:
+            return False
+        if not 0 < remaining <= LEASE_NS:
+            return False
+        if previews_in_flight == 0 and token != self.acknowledged:
+            try:
+                _write_text(self.ack, token + "\n")
+            except OSError:
+                return True
+            self.acknowledged = token
+        return True

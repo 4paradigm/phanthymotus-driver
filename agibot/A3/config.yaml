@@ -85,6 +85,7 @@ plugins:
     # Also carries arm compliance enable/disable/check (former arm_compliance card).
   teach:
     enabled: true
+    pause_camera_previews: true
     data_dir: /opt/phanthy-motus/data/a3/teach
     approach_speed_rad_s: 0.15
     approach_accel_rad_s2: 0.3

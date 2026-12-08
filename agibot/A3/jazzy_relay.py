@@ -19,6 +19,11 @@ import threading
 import time
 import zlib
 
+if __package__:
+    from .preview_pause import PreviewPauseRelay
+else:
+    from preview_pause import PreviewPauseRelay
+
 try:
     from common import logsafe
 except ImportError:
@@ -78,6 +83,10 @@ def _map_cloud_active():
             return any(line.strip() == "map_cloud" for line in handle)
     except OSError:
         return False
+
+
+def _camera_work(key, preview_paused, map_cloud):
+    return not preview_paused, map_cloud and key == "chest_front_d457_depth"
 
 
 def _encode_image(msg, key):
@@ -289,7 +298,9 @@ def _media_all():
     # ADU CPU. Keep a fresh latest-frame preview at a bounded 4 FPS per stream;
     # the one-slot pending map means this never accumulates latency.
     min_interval = 1.0 / 6.0
-    active_state = {"keys": set(CAMERAS), "checked": 0.0, "map_cloud": False}
+    active_state = {"keys": set(CAMERAS), "checked": 0.0, "map_cloud": False,
+                    "preview_paused": False, "previews_in_flight": 0}
+    preview_pause = PreviewPauseRelay(_control_file)
 
     def log_frame_failure(key, exc):
         with failure_lock:
@@ -314,7 +325,8 @@ def _media_all():
                         if received[stream_key] == 1 or received[stream_key] % 300 == 0:
                             print(f"[relay] input received key={stream_key} count={received[stream_key]}", flush=True)
                         with wake:
-                            if stream_key in active_state["keys"]:
+                            if stream_key in active_state["keys"] and any(_camera_work(
+                                    stream_key, active_state["preview_paused"], active_state["map_cloud"])):
                                 pending[stream_key] = msg
                             wake.notify()
                     except Exception as exc:
@@ -336,13 +348,28 @@ def _media_all():
                         # DDS callbacks stay non-blocking and frame freshness is
                         # still bounded by one preview interval.
                         active_state["keys"] = _active_streams()
-                        active_state["map_cloud"] = _map_cloud_active()
+                        active_state["map_cloud"] = projector is not None and _map_cloud_active()
+                        preview_paused = preview_pause.poll(active_state["previews_in_flight"])
+                        if preview_paused != active_state["preview_paused"]:
+                            active_state["preview_paused"] = preview_paused
+                            print(f"[relay] camera previews {'paused' if preview_paused else 'resumed'}",
+                                  flush=True)
+                        if preview_paused:
+                            for key in pending:
+                                if not any(_camera_work(key, True, active_state["map_cloud"])):
+                                    pending[key] = None
                         active_state["checked"] = now
                         sync_subscriptions(active_state["keys"])
                     for key in keys:
                         if key in active_state["keys"] and pending[key] is not None and now - last_emit[key] >= min_interval:
+                            encode_preview, project_depth = _camera_work(
+                                key, active_state["preview_paused"], active_state["map_cloud"])
+                            if not encode_preview and not project_depth:
+                                continue
                             stream_key, msg = key, pending[key]
                             pending[key] = None
+                            if encode_preview:
+                                active_state["previews_in_flight"] += 1
                             break
                     if msg is None:
                         wake.wait(timeout=0.02)
@@ -350,8 +377,10 @@ def _media_all():
                 continue
             try:
                 last_emit[stream_key] = time.monotonic()
-                if projector and active_state["map_cloud"] and stream_key == "chest_front_d457_depth":
+                if project_depth:
                     projector.observe("depth", msg)
+                if not encode_preview:
+                    continue
                 output = _encode_image(msg, stream_key)
                 if output is not None:
                     emitted[stream_key] += 1
@@ -368,6 +397,11 @@ def _media_all():
                               f"bytes={len(output.data)}", flush=True)
             except Exception as exc:
                 log_frame_failure(stream_key, exc)
+            finally:
+                if encode_preview:
+                    with wake:
+                        active_state["previews_in_flight"] -= 1
+                        wake.notify_all()
 
     publishers = {}
     for key, topic in CAMERAS.items():

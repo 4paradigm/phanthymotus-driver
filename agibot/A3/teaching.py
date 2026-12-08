@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from agibot.A3.preview_pause import RecordingPreviewPause
+
 
 class Teach:
     MAX_TRAJECTORY_S = 600
@@ -20,7 +22,8 @@ class Teach:
     MAX_PLAYBACK_FEEDBACK_GAP_NS = 30_000_000
     COMPLETION_TIMEOUT_S = 750
 
-    def __init__(self, nodes, config, joints, limits, limit_for, motion_gate, tool, schema, notify):
+    def __init__(self, nodes, config, joints, limits, limit_for, motion_gate, tool, schema, notify,
+                 *, preview_control_file=None):
         self.nodes = nodes
         self.names = joints["left"] + joints["right"]
         self.limits = [limit_for(name, limits) for name in self.names]
@@ -36,6 +39,7 @@ class Teach:
             raise ValueError("柔顺开启和关闭的回读值必须不同")
         self.motion_gate = motion_gate
         self.notify = notify
+        self.preview_control_file = preview_control_file
         actions = {key: (["name"] if key in ("record", "play", "info", "delete") else [], label)
                    for key, label in (("record", "按名开始拖动录制"), ("save", "结束并保存"),
                                       ("play", "缓速回起点并回放"), ("abort", "中止并关闭柔顺"),
@@ -144,6 +148,28 @@ class Teach:
                 raise ValueError(self.sample_error or "arm feedback stale")
             return self.sample[2]
 
+    def wait_for_record_feedback(self):
+        started = time.monotonic_ns()
+        deadline = started + 2_000_000_000
+        previous = None
+        consecutive = 0
+        while not self.cancel.wait(0.005):
+            now = time.monotonic_ns()
+            with self.sample_lock:
+                sample = self.sample
+            if sample is not None and started <= sample[0] and sample is not previous:
+                gap = max(sample[0] - previous[0], sample[1] - previous[1]) if previous else 0
+                if max(gap, now - sample[0]) <= self.MAX_RECORD_FEEDBACK_GAP_NS:
+                    consecutive += 1
+                    if consecutive >= 4:
+                        return True
+                else:
+                    consecutive = 0
+                previous = sample
+            if now >= deadline:
+                raise RuntimeError("arm feedback did not stabilize after camera preview pause")
+        return False
+
     def compliance(self, enabled):
         last = None
         for attempt in range(1 if enabled else 3):
@@ -246,18 +272,24 @@ class Teach:
         recorded = datetime.now(timezone.utc).isoformat()
         frames = []
         needs_cleanup = False
+        preview_pause = None
         try:
             rejection = self.motion_gate(self.nodes.rpc, "teach")
             if rejection:
                 raise ValueError(str(rejection))
             feedback_limit = (self.MAX_RECORD_FEEDBACK_GAP_NS if action == "record"
                               else self.MAX_PLAYBACK_FEEDBACK_GAP_NS)
+            if action == "record" and self.preview_control_file:
+                preview_pause = RecordingPreviewPause(self.preview_control_file, action_id)
+                if not preview_pause.acquire(self.cancel) or not self.wait_for_record_feedback():
+                    return
             self.fresh(feedback_limit)
             self.read_compliance()
             if not self.cancel.is_set():
                 if action == "record":
                     needs_cleanup = True
                     self.compliance(True)
+                    self.fresh(feedback_limit)
                     with self.sample_lock:
                         self.frames = frames
                     self.state = "recording"
@@ -266,6 +298,8 @@ class Teach:
                         if time.monotonic() >= deadline:
                             raise RuntimeError("recording duration exceeded")
                         self.fresh(feedback_limit)
+                        if preview_pause:
+                            preview_pause.renew()
                 else:
                     data = json.loads(path.read_text(encoding="utf8"))
                     self.validate(data)
@@ -287,6 +321,13 @@ class Teach:
             except Exception as exc:
                 self.fault = True
                 result["error"] = str(exc)
+            if preview_pause:
+                try:
+                    preview_pause.release()
+                except OSError as exc:
+                    result["error"] = "; ".join(filter(None, (
+                        result.get("error"), f"camera preview pause will expire: {exc}",
+                    )))
             with self.lock:
                 if self.save_requested and not result:
                     try:

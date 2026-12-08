@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from agibot.A3.preview_pause import PreviewPauseRelay, RecordingPreviewPause
 from agibot.A3.teaching import Teach
 
 
@@ -87,6 +88,22 @@ class TeachTests(unittest.TestCase):
         self.assertFalse(any(event[0] == action_id for event in self.notifications))
         return action_id
 
+    def setup_preview_pause(self, acknowledge=True):
+        self.card.preview_control_file = self.card.directory / "active_streams"
+        relay = PreviewPauseRelay(self.card.preview_control_file)
+        if acknowledge:
+            acquire = RecordingPreviewPause.acquire
+
+            def acknowledge_request(pause, cancel):
+                pause.renew()
+                relay.poll(previews_in_flight=0)
+                return acquire(pause, cancel)
+
+            patcher = patch.object(RecordingPreviewPause, "acquire", acknowledge_request)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return relay
+
     def test_completion_schema(self):
         schema = self.card.get_tool()[3]
         self.assertEqual(schema["x-completion"]["actions"], ["record", "play"])
@@ -142,25 +159,32 @@ class TeachTests(unittest.TestCase):
         self.assertTrue(any(0 < pose[0] < target[0] for pose in self.commands))
 
     def test_roundtrip(self):
+        relay = self.setup_preview_pause()
         record_id = self.record()
+        self.assertTrue(relay.poll(previews_in_flight=0))
         result = self.call("save")
+        self.assertFalse(relay.poll(previews_in_flight=0))
         self.assertFalse(self.enabled)
         self.assertGreaterEqual(result["points"], 6)
         terminal = self.assert_terminal(record_id, "completed", "record")
         self.assertEqual(terminal["points"], result["points"])
         self.assertEqual(self.call("list")["names"], ["挥手"])
         self.assertEqual(self.call("info")["points"], result["points"])
-        play_id = self.call("play")["action_id"]
-        self.assertTrue(play_id.startswith("teach_play_"))
-        self.assert_terminal(play_id, "completed", "play")
+        with patch.object(RecordingPreviewPause, "acquire", autospec=True) as pause:
+            play_id = self.call("play")["action_id"]
+            self.assertTrue(play_id.startswith("teach_play_"))
+            self.assert_terminal(play_id, "completed", "play")
+            pause.assert_not_called()
         self.assertEqual(self.card.state, "idle", self.card.result)
         self.assertGreater(len(self.commands), 2)
         self.call("delete")
         self.assertEqual(self.call("list")["names"], [])
 
     def test_abort_and_feedback_loss(self):
+        relay = self.setup_preview_pause()
         record_id = self.record()
         self.call("abort")
+        self.assertFalse(relay.poll(previews_in_flight=0))
         self.assert_terminal(record_id, "cancelled", "record")
         self.assertFalse(self.enabled)
         next_id = self.record()
@@ -170,6 +194,7 @@ class TeachTests(unittest.TestCase):
         self.assertIn("arm feedback stale", terminal["error"])
         self.assertEqual(self.card.state, "error")
         self.assertFalse(self.enabled)
+        self.assertFalse(relay.poll(previews_in_flight=0))
         self.assertFalse(list(Path(self.card.directory).glob("*.json")))
 
     def test_abort_during_approach_and_play(self):
@@ -188,6 +213,7 @@ class TeachTests(unittest.TestCase):
             self.assertFalse(self.enabled)
 
     def test_unconfirmed_compliance(self):
+        relay = self.setup_preview_pause()
         self.unknown = True
         action_id = self.call("record")["action_id"]
         self.assert_terminal(action_id, "error", "record")
@@ -196,6 +222,7 @@ class TeachTests(unittest.TestCase):
         action_id = self.record()
         self.reject_disable = True
         self.assertEqual(self.call("abort")["state"], "fault")
+        self.assertFalse(relay.poll(previews_in_flight=0))
         self.assertEqual(self.assert_terminal(action_id, "error", "record", compliance=True)["state"], "fault")
         with self.assertRaises(ValueError):
             self.call("record")
@@ -203,9 +230,32 @@ class TeachTests(unittest.TestCase):
         self.assertEqual(self.call("abort")["state"], "idle")
 
     def test_write_failure_closes_compliance(self):
+        relay = self.setup_preview_pause()
         self.card.directory = self.card.directory / "file"
         self.card.directory.touch()
         action_id = self.record()
         self.assertIn("error", self.call("save"))
         self.assertIn("error", self.assert_terminal(action_id, "error", "record"))
         self.assertFalse(self.enabled)
+        self.assertFalse(relay.poll(previews_in_flight=0))
+
+    def test_preview_pause_timeout_never_enables_compliance(self):
+        relay = self.setup_preview_pause(acknowledge=False)
+        with (patch("agibot.A3.preview_pause.ACK_TIMEOUT_NS", 40_000_000),
+              patch.object(self.card.nodes.rpc, "arm_compliance") as compliance):
+            action_id = self.call("record")["action_id"]
+            result = self.assert_terminal(action_id, "error", "record")
+            compliance.assert_not_called()
+        self.assertIn("camera relay did not confirm", result["error"])
+        self.assertFalse(self.enabled)
+        self.assertFalse(relay.poll(previews_in_flight=0))
+
+    def test_abort_while_waiting_for_preview_pause_clears_request(self):
+        relay = self.setup_preview_pause(acknowledge=False)
+        with patch.object(self.card.nodes.rpc, "arm_compliance") as compliance:
+            action_id = self.call("record")["action_id"]
+            self.wait(relay.request.exists)
+            self.call("abort")
+            self.assert_terminal(action_id, "cancelled", "record")
+            compliance.assert_not_called()
+        self.assertFalse(relay.request.exists())
