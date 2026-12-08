@@ -273,3 +273,48 @@ class NativeFactoryTests(unittest.TestCase):
         backend.call('camera.stop_streams',{'camera_id':camera,'streams':['right']})
         self.assertEqual(['right'],rpc.call.call_args.args[3]['stream_ids'])
         self.assertFalse(any(c.args[2]=='Close' for c in rpc.call.call_args_list))
+
+    def test_native_workflow_persist_rejection_is_terminal_without_workflow_id(self):
+        rpc = Mock()
+        def call(board, service, method, args=None):
+            if method == 'ListSkills':
+                return {'ok': {'value': [{'package_id': 'atomic', 'metadata': {'skill_id': 'Navigation', 'version': 2}}]}}
+            if method == 'InFlightWorkflowStatus':
+                return {'current_none': {}}
+            if method == 'CreateWorkflow':
+                raise RuntimeError('firmware_error: transport_error: TRANSPORT_ERROR_INTERNAL; failed to persist workflow')
+            self.fail('a rejected CreateWorkflow must not submit or query a workflow')
+        rpc.call.side_effect = call
+        skills = NativeSkills(rpc)
+
+        with self.assertRaisesRegex(RuntimeError, 'failed to persist workflow'):
+            skills.call('skills.start', {'action_id': 'rejected', 'skill': 'Navigation', 'instruction': {'operation': 'navigateTo'}})
+
+        status = skills.call('skills.status', {'action_id': 'rejected'})
+        stopped = skills.call('skills.stop', {'action_id': 'rejected'})
+        self.assertEqual('failed', status['state'])
+        self.assertEqual('failed', stopped['state'])
+        self.assertTrue(stopped['accepted'])
+        self.assertIsNone(status['workflow_id'])
+
+    def test_native_workflow_create_transport_timeout_remains_ambiguous(self):
+        rpc = Mock()
+        def call(board, service, method, args=None):
+            if method == 'ListSkills':
+                return {'ok': {'value': [{'package_id': 'atomic', 'metadata': {'skill_id': 'Navigation', 'version': 2}}]}}
+            if method == 'InFlightWorkflowStatus':
+                return {'current_none': {}}
+            if method == 'CreateWorkflow':
+                raise TimeoutError('response_lost_after_submit')
+            self.fail('a CreateWorkflow transport timeout must not continue')
+        rpc.call.side_effect = call
+        skills = NativeSkills(rpc)
+
+        with self.assertRaisesRegex(TimeoutError, 'response_lost_after_submit'):
+            skills.call('skills.start', {'action_id': 'ambiguous', 'skill': 'Navigation', 'instruction': {'operation': 'navigateTo'}})
+
+        self.assertEqual('unknown', skills.jobs['ambiguous']['state'])
+        with self.assertRaisesRegex(RuntimeError, 'outcome_unknown'):
+            skills.call('skills.status', {'action_id': 'ambiguous'})
+        with self.assertRaisesRegex(RuntimeError, 'outcome_unknown'):
+            skills.call('skills.start', {'action_id': 'retry', 'skill': 'Navigation', 'instruction': {}})

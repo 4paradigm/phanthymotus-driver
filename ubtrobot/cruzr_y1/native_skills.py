@@ -55,6 +55,7 @@ class NativeSkills:
                 # Reserve slot while preflight/create RPCs run outside self.lock.
                 self.jobs[ident] = {'action_id': ident, 'workflow_id': None, 'skill': kind, 'state': 'starting'}
             created = None
+            create_attempted = False
             try:
                 matches = [s for s in self.call('skills.list', {})['skills'] if s['metadata']['skill_id'] == kind]
                 if not matches or len({s['package_id'] for s in matches}) != 1:
@@ -63,6 +64,7 @@ class NativeSkills:
                 chosen = max(matches, key=lambda s: s['metadata'].get('version', 0))
                 ref = {'package_id': chosen['package_id'], 'skill_id': kind,
                        'version': chosen['metadata'].get('version', 0)}
+                create_attempted = True
                 created = self.rpc.call('discovered', STORE, 'CreateWorkflow', {'input': {
                     'name': 'Phanthy Motus '+ident, 'description': 'Cruzr Y1 driver owned workflow',
                     'spec': {'mode': 'WORKFLOW_MODE_SINGLE_SKILL', 'single_skill': {
@@ -76,15 +78,33 @@ class NativeSkills:
                     if self.jobs[ident]['state'] == 'unknown':
                         self.jobs[ident]['state'] = 'running'
                     return dict(self.jobs[ident])
-            except Exception:
+            except Exception as exc:
                 if created is None:
+                    # Preflight failures and explicit firmware rejection are
+                    # terminal: no workflow can be running for this action id.
+                    # A transport failure during CreateWorkflow is ambiguous,
+                    # so retain an unknown reservation and keep motion gated.
+                    rejected = isinstance(exc, RuntimeError) and str(exc).startswith('firmware_error: ')
+                    state = 'failed' if not create_attempted or rejected else 'unknown'
                     with self.lock:
-                        self.jobs.pop(ident, None)
+                        self.jobs[ident] = {
+                            'action_id': ident,
+                            'workflow_id': None,
+                            'skill': kind,
+                            'state': state,
+                            'error': str(exc),
+                        }
                 raise
         with self.lock:
-            if ident not in self.jobs or not self.jobs[ident].get('workflow_id'):
+            if ident not in self.jobs:
                 raise ValueError('unknown_driver_workflow')
             job_snap = dict(self.jobs[ident])
+            if not job_snap.get('workflow_id'):
+                if job_snap['state'] in TERMINAL:
+                    if method == 'skills.stop':
+                        return {**job_snap, 'accepted': True}
+                    return job_snap
+                raise RuntimeError('workflow_start_outcome_unknown; driver admission retained')
         if method == 'skills.status':
             if job_snap['state'] in TERMINAL:
                 return job_snap
@@ -105,6 +125,8 @@ class NativeSkills:
                     job['diagnostics'] = diagnostics
                 return dict(job)
         operations = {'skills.stop': 'StopWorkflow', 'skills.pause': 'PauseWorkflow', 'skills.resume': 'ResumeWorkflow'}
+        if method == 'skills.stop' and job_snap['state'] in TERMINAL:
+            return {**job_snap, 'accepted': True}
         if method not in operations:
             raise ValueError('unsupported_skill_operation')
         self.rpc.call('discovered', SCHEDULER, operations[method], {'workflow_id': job_snap['workflow_id']})

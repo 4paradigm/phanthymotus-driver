@@ -571,9 +571,25 @@ class BuiltinSkillPlugin:
         except Exception as exc:
             result = {"error": str(exc), "physical_outcome": "unknown", "action_id": ident}
             try:
-                self.worker.call("skills.stop", action_id=ident)
+                stopped = self.worker.call("skills.stop", action_id=ident)
+                if stopped.get("state") in ("succeeded", "failed", "stopped"):
+                    result = stopped
+                    confirmed_terminal = True
+                    status = "cancelled" if stopped["state"] == "stopped" else "error"
             except Exception:
                 pass
+            if not confirmed_terminal:
+                # A rejected CreateWorkflow has no workflow id to stop. Ask the
+                # backend for its local terminal rejection record so the card can
+                # release its gate instead of retaining a phantom active action.
+                try:
+                    reconciled = self.worker.call("skills.status", action_id=ident)
+                    if reconciled.get("state") in ("succeeded", "failed", "stopped"):
+                        result = reconciled
+                        confirmed_terminal = True
+                        status = "cancelled" if reconciled["state"] == "stopped" else "error"
+                except Exception:
+                    pass
         finally:
             if confirmed_terminal:
                 if self.gate:

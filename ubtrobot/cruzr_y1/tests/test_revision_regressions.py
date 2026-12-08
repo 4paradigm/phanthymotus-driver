@@ -320,3 +320,31 @@ class RevisionTests(unittest.TestCase):
 
         self.assertLess(elapsed, 0.2)
         self.assertTrue(stopped["accepted"])
+
+    def test_builtin_skill_reconciles_failed_workflow_persistence_and_releases_gate(self):
+        from cards import BuiltinSkillPlugin
+        done = threading.Event()
+
+        def call(method, **args):
+            if method == "skills.start":
+                raise WorkerError("firmware_error: failed to persist workflow")
+            if method == "skills.stop":
+                raise WorkerError("unknown_driver_workflow")
+            if method == "skills.status":
+                return {"state": "failed", "error": "failed to persist workflow"}
+            return {}
+
+        worker = Mock()
+        worker.call.side_effect = call
+        gate = MotionGate()
+        card = BuiltinSkillPlugin({}, worker, "navigation", "Navigation", gate,
+                                  lambda *a: done.set())
+        started = card.dispatch("move_to", {
+            "confirm_motion": True, "x": 0.0, "y": 0.0, "yaw": 0.0, "speed": 0.05,
+        })
+        self.assertEqual("running", started["state"])
+        self.assertTrue(done.wait(1.0))
+
+        self.assertIsNone(card.active)
+        self.assertIsNone(gate.owner)
+        self.assertEqual("failed", card.latest["state"])
