@@ -96,7 +96,7 @@ class TeachTests(unittest.TestCase):
     def test_recording_keeps_real_timestamps_with_jitter(self):
         self.done.set()
         self.feed_thread.join()
-        offsets = [0, 10_800_000, 18_800_000, 30_100_000, 40_000_000, 70_000_000]
+        offsets = [0, 10_800_000, 18_800_000, 30_100_000, 63_100_000, 113_100_000]
         self.card.frames = []
         origin = 1_796_708_000_000_000_000
         with patch("agibot.A3.teaching.time.monotonic_ns", side_effect=offsets):
@@ -111,7 +111,7 @@ class TeachTests(unittest.TestCase):
     def test_recording_rejects_gaps_in_source_or_delivery(self):
         self.done.set()
         self.feed_thread.join()
-        for source_gap, delivery_gap in ((30_000_001, 10_000_000), (10_000_000, 30_000_001)):
+        for source_gap, delivery_gap in ((50_000_001, 10_000_000), (10_000_000, 50_000_001)):
             with self.subTest(source_gap=source_gap, delivery_gap=delivery_gap):
                 self.card.sample = None
                 self.card.sample_error = ""
@@ -119,8 +119,27 @@ class TeachTests(unittest.TestCase):
                 with patch("agibot.A3.teaching.time.monotonic_ns", side_effect=[0, delivery_gap]):
                     self.emit_feedback(1_000_000_000)
                     self.emit_feedback(1_000_000_000 + source_gap)
-                self.assertIn("exceeds 30 ms", self.card.sample_error)
+                self.assertIn("exceeds 50 ms", self.card.sample_error)
+                self.assertIn("source", self.card.sample_error)
+                self.assertIn("delivery", self.card.sample_error)
                 self.assertEqual(len(self.card.frames), 1)
+
+    def test_recording_and_playback_use_different_live_feedback_limits(self):
+        self.done.set()
+        self.feed_thread.join()
+        self.card.sample = (0, 1, self.pose)
+        with patch("agibot.A3.teaching.time.monotonic_ns", return_value=33_000_000):
+            self.assertEqual(self.card.fresh(self.card.MAX_RECORD_FEEDBACK_GAP_NS), self.pose)
+            with self.assertRaisesRegex(ValueError, "arm feedback stale"):
+                self.card.fresh()
+
+    def test_playback_interpolates_across_allowed_recording_gap(self):
+        target = [0.05] * 14
+        self.card.store(self.card.path("挥手"), [[0, self.pose], [0.05, target]], "test")
+        play_id = self.call("play")["action_id"]
+        self.assert_terminal(play_id, "completed", "play")
+        self.assertEqual(self.commands[-1], target)
+        self.assertTrue(any(0 < pose[0] < target[0] for pose in self.commands))
 
     def test_roundtrip(self):
         record_id = self.record()

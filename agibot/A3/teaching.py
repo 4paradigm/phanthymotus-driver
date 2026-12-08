@@ -16,7 +16,8 @@ from uuid import uuid4
 class Teach:
     MAX_TRAJECTORY_S = 600
     MAX_TRAJECTORY_POINTS = MAX_TRAJECTORY_S * 120 + 1
-    MAX_FEEDBACK_GAP_NS = 30_000_000
+    MAX_RECORD_FEEDBACK_GAP_NS = 50_000_000
+    MAX_PLAYBACK_FEEDBACK_GAP_NS = 30_000_000
     COMPLETION_TIMEOUT_S = 750
 
     def __init__(self, nodes, config, joints, limits, limit_for, motion_gate, tool, schema, notify):
@@ -115,9 +116,13 @@ class Teach:
                     return
                 if self.frames is not None:
                     if self.frames:
-                        gap = max(stamp - previous[1], now - previous[0])
-                        if gap > self.MAX_FEEDBACK_GAP_NS:
-                            raise ValueError(f"arm feedback gap {gap / 1e6:.2f} ms exceeds 30 ms")
+                        source_gap = stamp - previous[1]
+                        delivery_gap = now - previous[0]
+                        if max(source_gap, delivery_gap) > self.MAX_RECORD_FEEDBACK_GAP_NS:
+                            raise ValueError(
+                                f"arm feedback gap exceeds {self.MAX_RECORD_FEEDBACK_GAP_NS / 1e6:g} ms "
+                                f"(source {source_gap / 1e6:.2f} ms, delivery {delivery_gap / 1e6:.2f} ms)"
+                            )
                     else:
                         self.origin = stamp
                     elapsed = (stamp - self.origin) / 1_000_000_000
@@ -132,10 +137,10 @@ class Teach:
                 if self.frames is not None:
                     self.sample_error = str(exc)
 
-    def fresh(self):
+    def fresh(self, max_gap_ns=MAX_PLAYBACK_FEEDBACK_GAP_NS):
         with self.sample_lock:
             if (self.sample_error or not self.sample
-                    or time.monotonic_ns() - self.sample[0] > self.MAX_FEEDBACK_GAP_NS):
+                    or time.monotonic_ns() - self.sample[0] > max_gap_ns):
                 raise ValueError(self.sample_error or "arm feedback stale")
             return self.sample[2]
 
@@ -176,7 +181,7 @@ class Teach:
                 raise ValueError("invalid time")
             if previous:
                 interval = stamp - previous[0]
-                if (interval <= 0 or round(interval * 1_000_000_000) > self.MAX_FEEDBACK_GAP_NS
+                if (interval <= 0 or round(interval * 1_000_000_000) > self.MAX_RECORD_FEEDBACK_GAP_NS
                         or any(abs(new-old) > 4 * interval for new, old in zip(pose, previous[1]))):
                     raise ValueError("invalid trajectory timing or speed")
             previous = stamp, pose
@@ -245,7 +250,9 @@ class Teach:
             rejection = self.motion_gate(self.nodes.rpc, "teach")
             if rejection:
                 raise ValueError(str(rejection))
-            self.fresh()
+            feedback_limit = (self.MAX_RECORD_FEEDBACK_GAP_NS if action == "record"
+                              else self.MAX_PLAYBACK_FEEDBACK_GAP_NS)
+            self.fresh(feedback_limit)
             self.read_compliance()
             if not self.cancel.is_set():
                 if action == "record":
@@ -258,7 +265,7 @@ class Teach:
                     while not self.cancel.wait(0.01):
                         if time.monotonic() >= deadline:
                             raise RuntimeError("recording duration exceeded")
-                        self.fresh()
+                        self.fresh(feedback_limit)
                 else:
                     data = json.loads(path.read_text(encoding="utf8"))
                     self.validate(data)
