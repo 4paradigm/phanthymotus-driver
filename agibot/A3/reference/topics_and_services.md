@@ -102,7 +102,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | TTSService@HDU:59301 | StopTTSTraceId | `tts` (`stop_trace_id`) | |
 | AgentControlService@HDU:59301 | SetVoiceEnable / GetVoiceEnable | `interaction` | |
 | AgentControlService@HDU:59301 | SetAgentPropertiesRequest | `interaction` (`mode_*`) | properties `{"2": "normal"\|"only_voice"}` — needs reboot |
-| HalAudioService@HDU:59301 | SetMicSourceRequest / GetMicSourceRequest | `interaction` (`mic_*`) | 0=internal (v3.2 hardware BUG — avoid), 1=external |
+| HalAudioService@HDU:56666 | SetMicSourceRequest / GetMicSourceRequest | `interaction` (`mic_*`) | 2026-12-02 实测：在 56666（与音量同一端口），59301 返回 404；0=internal, 1=external |
 | HalAudioService@HDU:56666 | GetAudioVolume / SetAudioVolume | `audio` (`get_volume`/`set_volume`/`mute`/`unmute`) | `type` `SPEAKER_BUILT_IN`; driver hard-caps at 70 (>70 risks damage) |
 | HalAudioService@HDU:56666 | PlayFile / StopPlay | `audio` (`play`/`stop_play`) | raw file playback (TTS alternative) |
 | ResourceService@HDU:51049 | GetResourceList | `list` actions on `motion_play` (motion) / `face_play` (emoticon) / `audio` (audio) / `skill_play` (skill, `list_offring_work` for offring_work) + `controlled_spatial` (`list_maps`, map class) | resource_list card dissolved into the play cards |
