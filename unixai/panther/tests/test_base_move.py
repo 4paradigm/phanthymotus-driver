@@ -218,7 +218,7 @@ class BaseMoveTest(unittest.TestCase):
             r = self.card.dispatch("move_by", {"distance_m": -0.3})
             self.assertEqual(r["vendor_action"], "backup")
             goal = self.sent("backup")[0][0]
-            self.assertEqual((goal.target.x, goal.speed), (0.3, 0.15))
+            self.assertEqual((goal.target.x, goal.speed), (-0.3, 0.15))
 
     def test_out_of_bounds_and_bad_inputs_are_rejected_before_any_goal(self):
         with fake_ros():

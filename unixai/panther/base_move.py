@@ -342,8 +342,10 @@ class BaseMovePlugin:
             goal.target_yaw = math.radians(target["angle_deg"])
         else:
             goal = (DriveOnHeading if kind == "drive_on_heading" else BackUp).Goal()
-            # Humble: |target.x| is the distance; BackUp negates speed itself.
-            goal.target.x = abs(target["distance_m"])
+            # Signed like the request: BackUp gets a negative x (backward
+            # displacement). Humble's BackUp also takes -|x| and -|speed|
+            # itself, so the sign only states the intent.
+            goal.target.x = target["distance_m"]
             goal.speed = target["speed_mps"]
         goal.time_allowance = Duration(sec=int(allowance), nanosec=int((allowance % 1) * 1e9))
         with self.lock:
