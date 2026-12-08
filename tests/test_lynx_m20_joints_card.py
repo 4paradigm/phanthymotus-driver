@@ -64,6 +64,36 @@ class JointsSpecTests(unittest.TestCase):
         self.assertEqual(1.5, payload["joint_15_position"])
         self.assertTrue(all(not isinstance(value, (dict, list)) for value in payload.values()))
 
+    def test_short_sample_still_emits_all_sixteen_null_slots(self):
+        # 只给收到的那几条出字段，短样本就会缺键。消费端按 16 槽渲染时看到的是
+        # 「属性不存在」而不是「读到 null」，跟 README 承诺的固定 schema 不是一回事。
+        message = {"data": {"joints_data": [
+            {"name": "j0", "position": 0.1, "velocity": 0.2, "torque": 0.3},
+            {"name": "j1", "position": 0.4, "velocity": 0.5, "torque": 0.6},
+        ]}}
+        payload = joints_spec.flatten_joints(message)
+        self.assertEqual(2, payload["joint_count"])
+        self.assertEqual(0.4, payload["joint_01_position"])
+        for index in range(2, joints_spec.JOINT_COUNT):
+            prefix = f"joint_{index:02d}"
+            for field in ("name", "position", "velocity", "torque",
+                          "motion_temp", "driver_temp"):
+                key = f"{prefix}_{field}"
+                self.assertIn(key, payload, f"{key} must exist even when the joint is absent")
+                self.assertIsNone(payload[key], f"{key} must be null, not missing")
+
+    def test_no_message_emits_the_full_sixteen_slot_schema(self):
+        payload = joints_spec.flatten_joints(None)
+        self.assertEqual(0, payload["joint_count"])
+        self.assertEqual(0, payload["usable_joints"])
+        self.assertFalse(payload["ready"])
+        expected = {f"joint_{index:02d}_{field}" for index in range(joints_spec.JOINT_COUNT)
+                    for field in ("name", "position", "velocity", "torque",
+                                  "motion_temp", "driver_temp")}
+        self.assertTrue(expected.issubset(payload.keys()),
+                        "首帧的 schema 必须和正常样本一致，只是值全为 null")
+        self.assertTrue(all(payload[key] is None for key in expected))
+
     def test_missing_joint_marks_card_not_ready_and_keeps_read_count(self):
         message = {"data": {"joints_data": [{"position": 0.1, "velocity": 0.2, "torque": 0.3}]}}
         payload = joints_spec.flatten_joints(message)

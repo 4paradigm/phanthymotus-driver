@@ -60,14 +60,22 @@ def flatten_joints(message, *, expected_count: int = JOINT_COUNT) -> dict:
     """
     records = _joint_records(message)
     received = len(records)
-    emitted = records[:JOINT_COUNT]
     payload = {
         "joint_count": received,
         "extra_joints": max(0, received - JOINT_COUNT),
         "ready": False,
     }
+    # 固定 16 槽：先把每个槽都铺成 null 再覆盖收到的记录。只给「收到的那几条」出
+    # 字段看着更干净，但短样本与首帧就会缺键——消费端按 16 槽渲染时看到的是
+    # 「属性不存在」而不是「读到 null」，两者在渲染器里是两回事，也和本文档
+    # 承诺的「缺失字段为 null」不符。
+    fields = ("name", "position", "velocity", "torque", "motion_temp", "driver_temp")
+    for index in range(JOINT_COUNT):
+        prefix = f"joint_{index:02d}"
+        for field in fields:
+            payload[f"{prefix}_{field}"] = None
     usable = 0
-    for index, record in enumerate(emitted):
+    for index, record in enumerate(records[:JOINT_COUNT]):
         name = _field(record, "name", "")
         position = _number(_field(record, "position"))
         velocity = _number(_field(record, "velocity"))
