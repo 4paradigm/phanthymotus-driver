@@ -37,20 +37,38 @@ def _axis(source, *names):
     return values if all(value is not None for value in values) else []
 
 
+def _group_unavailable(message, group) -> bool:
+    """``sensor_msgs/Imu`` 用该组协方差首元素为负表示「这组没测」。
+
+    协议只定义了 ``-1``，这里按符号判：仓库里 ``agibot/A3`` 也是 ``< 0``，有些
+    固件会填别的负值。关键在于**有固件在标记不可用的同时仍然塞一个单位四元数**，
+    直接下发会让下游把「没测到的姿态」画成机器人笔直站立。
+    """
+    covariance = _field(message, f"{group}_covariance")
+    if covariance is None:
+        return False
+    try:
+        first = _number(covariance[0])
+    except (TypeError, IndexError, KeyError):
+        return False
+    return first is not None and first < 0
+
+
 def flatten_imu(message) -> dict:
     """把一条 Imu 消息扁平成全标量 payload。
 
     四元数与三轴量拆成 ``quat_w`` / ``gyro_x`` 等独立字段；任一分量为
     None 时该组向量字段输出 None（不输出部分向量，避免画出错误姿态）。
-    协方差矩阵不发布（渲染器用不上，且会让 payload 变成嵌套结构）。
+    某组协方差标了不可用时，该组整体置 None —— 单位四元数是占位值，不是测量值。
+    协方差矩阵本身不发布（渲染器用不上，且会让 payload 变成嵌套结构）。
     """
     orientation = _field(message, "orientation")
     angular = _field(message, "angular_velocity")
     linear = _field(message, "linear_acceleration")
 
-    quaternion = _axis(orientation, "w", "x", "y", "z")
-    gyroscope = _axis(angular, "x", "y", "z")
-    accelerometer = _axis(linear, "x", "y", "z")
+    quaternion = [] if _group_unavailable(message, "orientation") else _axis(orientation, "w", "x", "y", "z")
+    gyroscope = [] if _group_unavailable(message, "angular_velocity") else _axis(angular, "x", "y", "z")
+    accelerometer = [] if _group_unavailable(message, "linear_acceleration") else _axis(linear, "x", "y", "z")
 
     header = _field(message, "header")
     stamp = _field(header, "stamp")
@@ -73,14 +91,19 @@ def flatten_imu(message) -> dict:
         "stamp_nanosec": nanosec,
         "frame_id": str(frame_id),
     }
-    # 这条样本能否用于姿态解算：直接下发，免得每个消费端各自重算一遍
-    # 「四元数齐不齐 / 两路三轴齐不齐」。
+    # 这条样本是否至少有一组可信数据：直接下发，免得每个消费端各自重算一遍
+    # 「四元数齐不齐 / 两路三轴齐不齐」。注意 `usable=true` 不代表姿态可用——
+    # 姿态要看 `quat_*` 是否为 null（协方差标了不可用时这里就是 null）。
     payload["usable"] = imu_is_usable(payload)
     return payload
 
 
 def imu_is_usable(payload: dict) -> bool:
-    """四元数或角速度/线加速度至少一组有效，才算这条 IMU 样本可用。"""
+    """四元数或角速度/线加速度至少一组有效，才算这条 IMU 样本有可用数据。
+
+    姿态是否可用单独看 ``quat_w``..``quat_z``：厂商可以在协方差里声明「姿态没测」
+    同时仍然给出单位四元数，那种占位值已经被置 None，不会走到这里。
+    """
     if not isinstance(payload, dict):
         return False
     quaternion = all(payload.get(f"quat_{axis}") is not None for axis in "wxyz")

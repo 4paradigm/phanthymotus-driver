@@ -71,6 +71,56 @@ class ImuSpecTests(unittest.TestCase):
     def test_imu_without_orientation_and_vectors_is_not_usable(self):
         self.assertFalse(imu_spec.imu_is_usable({}))
 
+    def test_orientation_marked_unavailable_is_not_published_as_identity(self):
+        """协方差标 -1 时厂商仍给单位四元数：那个值不能当姿态发出去。"""
+        message = {
+            "orientation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+            "orientation_covariance": [-1.0] + [0.0] * 8,
+            "angular_velocity": {"x": 0.1, "y": 0.2, "z": 0.3},
+            "angular_velocity_covariance": [0.0] * 9,
+            "linear_acceleration": {"x": 1.0, "y": 2.0, "z": 9.8},
+            "linear_acceleration_covariance": [0.0] * 9,
+        }
+        payload = imu_spec.flatten_imu(message)
+        self.assertTrue(all(payload[f"quat_{axis}"] is None for axis in "wxyz"))
+        # 姿态没了，但陀螺与加速度还在，样本本身不算空。
+        self.assertTrue(payload["usable"])
+
+    def test_vector_covariance_unavailable_nulls_only_that_group(self):
+        message = {
+            "orientation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+            "angular_velocity": {"x": 0.1, "y": 0.2, "z": 0.3},
+            "angular_velocity_covariance": [-1.0] + [0.0] * 8,
+            "linear_acceleration": {"x": 1.0, "y": 2.0, "z": 9.8},
+            "linear_acceleration_covariance": [-1.0] + [0.0] * 8,
+        }
+        payload = imu_spec.flatten_imu(message)
+        self.assertTrue(all(payload[f"gyro_{axis}"] is None for axis in "xyz"))
+        self.assertTrue(all(payload[f"acc_{axis}"] is None for axis in "xyz"))
+        self.assertEqual((1.0, 0.0, 0.0, 0.0), tuple(payload[f"quat_{axis}"] for axis in "wxyz"))
+
+    def test_all_groups_unavailable_makes_the_sample_unusable(self):
+        message = {
+            "orientation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+            "orientation_covariance": [-1.0] + [0.0] * 8,
+            "angular_velocity": {"x": 0.0, "y": 0.0, "z": 0.0},
+            "angular_velocity_covariance": [-1.0] + [0.0] * 8,
+            "linear_acceleration": {"x": 0.0, "y": 0.0, "z": 0.0},
+            "linear_acceleration_covariance": [-1.0] + [0.0] * 8,
+        }
+        self.assertFalse(imu_spec.flatten_imu(message)["usable"])
+
+    def test_missing_or_empty_covariance_is_treated_as_available(self):
+        """没填协方差、或填了空数组，都不等于「声明不可用」，别把正常样本打成 null。"""
+        message = {
+            "orientation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+            "orientation_covariance": [],
+            "angular_velocity": {"x": 0.1, "y": 0.2, "z": 0.3},
+            "linear_acceleration": {"x": 1.0, "y": 2.0, "z": 9.8},
+        }
+        payload = imu_spec.flatten_imu(message)
+        self.assertEqual((1.0, 0.0, 0.0, 0.0), tuple(payload[f"quat_{axis}"] for axis in "wxyz"))
+
 
 class PluginAndBundleTests(unittest.TestCase):
     def test_plugin_name_type_format_and_lifecycle(self):
