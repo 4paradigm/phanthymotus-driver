@@ -534,4 +534,17 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
 
 
 if __name__ == "__main__":
-    sys.exit(main(*sys.argv[1:]))
+    # Exit right after the result is written. On the robot (6b2891e) a worker logged
+    # "finish completed" yet stayed alive until the card killed it ~50 s later, turning a
+    # finished move into worker_timeout and keeping the base busy: interpreter shutdown can
+    # block in the vendor SDK (its threads or native teardown). By now speed is zeroed,
+    # control released and the result flushed, so skip the shutdown.
+    try:
+        code = main(*sys.argv[1:])
+    except BaseException:
+        import traceback
+        traceback.print_exc()
+        code = 1
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code if isinstance(code, int) else 1)

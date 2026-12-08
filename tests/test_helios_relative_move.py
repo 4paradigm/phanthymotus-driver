@@ -450,6 +450,33 @@ def test_worker_keeps_stdout_and_returns_its_result_on_the_pipe(tmp_path):
     assert b"[loco_relative_move pid=" in proc.stdout
 
 
+def test_worker_exits_even_if_the_sdk_blocks_interpreter_shutdown(tmp_path):
+    # Seen on the robot (6b2891e): the worker wrote its result but did not exit, so the card
+    # waited for its timeout and reported worker_timeout for a move that had completed.
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    for name, body in FAKE_SDK.items():
+        (lib / name).write_text(textwrap.dedent(body))
+    (lib / "odometry.py").write_text(textwrap.dedent("""
+        import threading
+        def has_odom_dev():
+            threading.Thread(target=threading.Event().wait).start()  # non-daemon, never ends
+            return False
+    """))
+    read_fd, write_fd = os.pipe()
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(lib), str(DRIVER.parents[1])))}
+    proc = subprocess.run(
+        [sys.executable, "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
+         "0", "0", "0", "0.3", "30", "20", str(write_fd)],
+        env=env, pass_fds=(write_fd,), capture_output=True, timeout=15)
+    os.close(write_fd)
+    with os.fdopen(read_fd) as results:
+        reply = json.loads(results.read())
+    assert proc.returncode == 0, proc.stderr
+    assert reply["status"] == "completed"
+    assert b"finish completed" in proc.stdout  # log lines still flushed before the hard exit
+
+
 def test_slow_setup_counts_against_the_move_budget(tmp_path):
     # The card kills the worker timeout + 10 s after starting it. Time spent connecting and
     # acquiring speed control must come out of the controller's budget, so the worker always
