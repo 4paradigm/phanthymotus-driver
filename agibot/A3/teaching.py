@@ -18,7 +18,7 @@ from agibot.A3.preview_pause import RecordingPreviewPause
 class Teach:
     MAX_TRAJECTORY_S = 600
     MAX_TRAJECTORY_POINTS = MAX_TRAJECTORY_S * 120 + 1
-    MAX_RECORD_FEEDBACK_GAP_NS = 50_000_000
+    MAX_RECORD_FEEDBACK_GAP_NS = 75_000_000
     MAX_PLAYBACK_FEEDBACK_GAP_NS = 30_000_000
     COMPLETION_TIMEOUT_S = 750
 
@@ -143,12 +143,15 @@ class Teach:
 
     def fresh(self, max_gap_ns=MAX_PLAYBACK_FEEDBACK_GAP_NS):
         with self.sample_lock:
-            if (self.sample_error or not self.sample
-                    or time.monotonic_ns() - self.sample[0] > max_gap_ns):
-                raise ValueError(self.sample_error or "arm feedback stale")
+            if self.sample_error or not self.sample:
+                raise ValueError(self.sample_error or "arm feedback stale: no valid sample")
+            age = time.monotonic_ns() - self.sample[0]
+            if age > max_gap_ns:
+                raise ValueError(f"arm feedback stale: {age / 1e6:.2f} ms since update "
+                                 f"(limit {max_gap_ns / 1e6:g} ms)")
             return self.sample[2]
 
-    def wait_for_record_feedback(self):
+    def wait_for_record_feedback(self, stage):
         started = time.monotonic_ns()
         deadline = started + 2_000_000_000
         previous = None
@@ -167,7 +170,7 @@ class Teach:
                     consecutive = 0
                 previous = sample
             if now >= deadline:
-                raise RuntimeError("arm feedback did not stabilize after camera preview pause")
+                raise RuntimeError(f"arm feedback did not stabilize {stage}")
         return False
 
     def compliance(self, enabled):
@@ -281,7 +284,8 @@ class Teach:
                               else self.MAX_PLAYBACK_FEEDBACK_GAP_NS)
             if action == "record" and self.preview_control_file:
                 preview_pause = RecordingPreviewPause(self.preview_control_file, action_id)
-                if not preview_pause.acquire(self.cancel) or not self.wait_for_record_feedback():
+                if not preview_pause.acquire(self.cancel) or not self.wait_for_record_feedback(
+                        "after camera preview pause"):
                     return
             self.fresh(feedback_limit)
             self.read_compliance()
@@ -289,7 +293,8 @@ class Teach:
                 if action == "record":
                     needs_cleanup = True
                     self.compliance(True)
-                    self.fresh(feedback_limit)
+                    if not self.wait_for_record_feedback("after enabling compliance"):
+                        return
                     with self.sample_lock:
                         self.frames = frames
                     self.state = "recording"

@@ -96,7 +96,7 @@ class TeachTests(unittest.TestCase):
 
             def acknowledge_request(pause, cancel):
                 pause.renew()
-                relay.poll(previews_in_flight=0)
+                relay.acknowledge(relay.active_token(), previews_in_flight=0)
                 return acquire(pause, cancel)
 
             patcher = patch.object(RecordingPreviewPause, "acquire", acknowledge_request)
@@ -113,7 +113,7 @@ class TeachTests(unittest.TestCase):
     def test_recording_keeps_real_timestamps_with_jitter(self):
         self.done.set()
         self.feed_thread.join()
-        offsets = [0, 10_800_000, 18_800_000, 30_100_000, 63_100_000, 113_100_000]
+        offsets = [0, 10_800_000, 18_800_000, 30_100_000, 95_100_000, 170_100_000]
         self.card.frames = []
         origin = 1_796_708_000_000_000_000
         with patch("agibot.A3.teaching.time.monotonic_ns", side_effect=offsets):
@@ -128,7 +128,7 @@ class TeachTests(unittest.TestCase):
     def test_recording_rejects_gaps_in_source_or_delivery(self):
         self.done.set()
         self.feed_thread.join()
-        for source_gap, delivery_gap in ((50_000_001, 10_000_000), (10_000_000, 50_000_001)):
+        for source_gap, delivery_gap in ((75_000_001, 10_000_000), (10_000_000, 75_000_001)):
             with self.subTest(source_gap=source_gap, delivery_gap=delivery_gap):
                 self.card.sample = None
                 self.card.sample_error = ""
@@ -136,7 +136,7 @@ class TeachTests(unittest.TestCase):
                 with patch("agibot.A3.teaching.time.monotonic_ns", side_effect=[0, delivery_gap]):
                     self.emit_feedback(1_000_000_000)
                     self.emit_feedback(1_000_000_000 + source_gap)
-                self.assertIn("exceeds 50 ms", self.card.sample_error)
+                self.assertIn("exceeds 75 ms", self.card.sample_error)
                 self.assertIn("source", self.card.sample_error)
                 self.assertIn("delivery", self.card.sample_error)
                 self.assertEqual(len(self.card.frames), 1)
@@ -145,14 +145,14 @@ class TeachTests(unittest.TestCase):
         self.done.set()
         self.feed_thread.join()
         self.card.sample = (0, 1, self.pose)
-        with patch("agibot.A3.teaching.time.monotonic_ns", return_value=33_000_000):
+        with patch("agibot.A3.teaching.time.monotonic_ns", return_value=65_000_000):
             self.assertEqual(self.card.fresh(self.card.MAX_RECORD_FEEDBACK_GAP_NS), self.pose)
             with self.assertRaisesRegex(ValueError, "arm feedback stale"):
                 self.card.fresh()
 
     def test_playback_interpolates_across_allowed_recording_gap(self):
         target = [0.05] * 14
-        self.card.store(self.card.path("挥手"), [[0, self.pose], [0.05, target]], "test")
+        self.card.store(self.card.path("挥手"), [[0, self.pose], [0.075, target]], "test")
         play_id = self.call("play")["action_id"]
         self.assert_terminal(play_id, "completed", "play")
         self.assertEqual(self.commands[-1], target)
@@ -161,9 +161,9 @@ class TeachTests(unittest.TestCase):
     def test_roundtrip(self):
         relay = self.setup_preview_pause()
         record_id = self.record()
-        self.assertTrue(relay.poll(previews_in_flight=0))
+        self.assertEqual(relay.active_token(), record_id)
         result = self.call("save")
-        self.assertFalse(relay.poll(previews_in_flight=0))
+        self.assertIsNone(relay.active_token())
         self.assertFalse(self.enabled)
         self.assertGreaterEqual(result["points"], 6)
         terminal = self.assert_terminal(record_id, "completed", "record")
@@ -184,7 +184,7 @@ class TeachTests(unittest.TestCase):
         relay = self.setup_preview_pause()
         record_id = self.record()
         self.call("abort")
-        self.assertFalse(relay.poll(previews_in_flight=0))
+        self.assertIsNone(relay.active_token())
         self.assert_terminal(record_id, "cancelled", "record")
         self.assertFalse(self.enabled)
         next_id = self.record()
@@ -194,7 +194,7 @@ class TeachTests(unittest.TestCase):
         self.assertIn("arm feedback stale", terminal["error"])
         self.assertEqual(self.card.state, "error")
         self.assertFalse(self.enabled)
-        self.assertFalse(relay.poll(previews_in_flight=0))
+        self.assertIsNone(relay.active_token())
         self.assertFalse(list(Path(self.card.directory).glob("*.json")))
 
     def test_abort_during_approach_and_play(self):
@@ -222,7 +222,7 @@ class TeachTests(unittest.TestCase):
         action_id = self.record()
         self.reject_disable = True
         self.assertEqual(self.call("abort")["state"], "fault")
-        self.assertFalse(relay.poll(previews_in_flight=0))
+        self.assertIsNone(relay.active_token())
         self.assertEqual(self.assert_terminal(action_id, "error", "record", compliance=True)["state"], "fault")
         with self.assertRaises(ValueError):
             self.call("record")
@@ -237,7 +237,7 @@ class TeachTests(unittest.TestCase):
         self.assertIn("error", self.call("save"))
         self.assertIn("error", self.assert_terminal(action_id, "error", "record"))
         self.assertFalse(self.enabled)
-        self.assertFalse(relay.poll(previews_in_flight=0))
+        self.assertIsNone(relay.active_token())
 
     def test_preview_pause_timeout_never_enables_compliance(self):
         relay = self.setup_preview_pause(acknowledge=False)
@@ -248,7 +248,7 @@ class TeachTests(unittest.TestCase):
             compliance.assert_not_called()
         self.assertIn("camera relay did not confirm", result["error"])
         self.assertFalse(self.enabled)
-        self.assertFalse(relay.poll(previews_in_flight=0))
+        self.assertIsNone(relay.active_token())
 
     def test_abort_while_waiting_for_preview_pause_clears_request(self):
         relay = self.setup_preview_pause(acknowledge=False)

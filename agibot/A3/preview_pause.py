@@ -71,18 +71,19 @@ class PreviewPauseRelay:
         self.request, self.ack = _pause_files(control_file)
         self.acknowledged = None
 
-    def poll(self, previews_in_flight):
+    def active_token(self):
         try:
             token, expiry = _read_text(self.request).split()
             remaining = int(expiry) - time.monotonic_ns()
         except ValueError:
-            return False
-        if not 0 < remaining <= LEASE_NS:
-            return False
-        if previews_in_flight == 0 and token != self.acknowledged:
+            return None
+        return token if 0 < remaining <= LEASE_NS else None
+
+    def acknowledge(self, token, previews_in_flight):
+        if (previews_in_flight == 0 and token is not None
+                and token != self.acknowledged and self.active_token() == token):
             try:
                 _write_text(self.ack, token + "\n")
             except OSError:
-                return True
+                return
             self.acknowledged = token
-        return True
