@@ -6239,7 +6239,8 @@ def build_plugins(config, namespace, ros2):
     if enabled("loco") and wrapper_cmds:
         plugins["loco"] = LocoPlugin(nodes)
     if enabled("loco_servo"):
-        plugins["loco_servo"] = LocoServoPlugin(nodes)
+        # Keep Navi integration in preview until A3 timing and stopping are measured.
+        plugins["loco_servo"] = LocoServoPlugin(nodes, acceleration=LocoPlugin.ACCEL)
     if enabled("mc_mode"):
         # mc_mode brings loco to a stop before any posture switch.
         plugins["mc_mode"] = McModePlugin(nodes, loco=plugins.get("loco"))

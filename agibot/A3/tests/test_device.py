@@ -1454,14 +1454,14 @@ class RpcDispatchTests(unittest.TestCase):
 
         loco = self.plugins["loco"]
         nodes = Mock()
-        card = device.LocoServoPlugin(nodes, motion=loco)
+        card = device.LocoServoPlugin(nodes, acceleration=loco.ACCEL, motion=loco)
         self.addCleanup(card.stop)
         self.assertEqual(card.dispatch("start", {"input_topic": "/test/velocity"})["state"], "running")
         receive = nodes.core.create_subscription.call_args.args[2]
         now_ms = int(time.time() * 1000)
         message = command_message(1, (0.1, 0, 0, 0, 0, 0.2), now_ms, now_ms - 40)
         receive(types.SimpleNamespace(data=json.dumps(message)))
-        self.assertEqual(card.dispatch("info", {})["last"]["verdict"], "applied")
+        self.assertEqual(card.dispatch("info", {})["last"]["verdict"], "clamped")
         self._wait_until(lambda: any(f["data"]["forward_velocity"] > 0 for f in self._loco_payloads()))
         card.dispatch("stop", {})
         self._wait_until(lambda: loco._thread is None)

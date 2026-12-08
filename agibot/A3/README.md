@@ -36,4 +36,6 @@ python3 agibot/A3/simulate_navi.py --publish
 `--descriptor` 提供从该卡 `info` 返回的 `control_interface` 对象 JSON。
 
 本分支默认注册预览卡，`info` 可查看 `preview_velocity` 和最新校验结果。
+预览的速度变化上限沿用现有行走驱动的加速度配置，按 10 Hz 换算成每条命令的变化量。
+500 ms 仅用于预览的观察有效期与超时检查，实际驱动底盘前需要在 A3 上实测消息延迟和停车表现，再确定对应阈值。
 本地测试另用模拟 AimDK 发布器验证行走后端和零速输出。

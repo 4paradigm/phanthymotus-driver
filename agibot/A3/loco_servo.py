@@ -1,6 +1,7 @@
 """A3 velocity-stream input. The first integration runs in preview mode."""
 
 import json
+import math
 import threading
 import time
 from copy import deepcopy
@@ -8,7 +9,9 @@ from copy import deepcopy
 from common.control import ControlSink
 from common.vendor_runtime import tool
 
+# Preview timing only. Live activation needs measured command latency and stop bounds.
 WATCHDOG_MS = 500
+EXPECTED_HZ = 10
 ZERO_TWIST = (0.0,) * 6
 
 # Bench limits for checking the canvas connection. Live motion must derive its
@@ -24,7 +27,7 @@ _PREVIEW_INTERFACE = {
         "upper": [0.2, 0.0, 0.0, 0.0, 0.0, 0.4],
     },
     "frame": "base_link",
-    "rate": {"expected_hz": 10, "max_hz": 20, "watchdog_ms": WATCHDOG_MS,
+    "rate": {"expected_hz": EXPECTED_HZ, "max_hz": 20, "watchdog_ms": WATCHDOG_MS,
              "max_obs_age_ms": 500},
     "force_torque": None,
     "dry_run": True,
@@ -32,12 +35,19 @@ _PREVIEW_INTERFACE = {
 
 
 class LocoServoPlugin:
-    def __init__(self, nodes, *, motion=None, clock=None, wall_clock=None):
+    def __init__(self, nodes, *, acceleration, motion=None, clock=None, wall_clock=None):
         self._nodes = nodes
+        forward_step = acceleration["forward"] / EXPECTED_HZ
+        yaw_step = math.radians(acceleration["angular"]) / EXPECTED_HZ
+        self._interface = deepcopy(_PREVIEW_INTERFACE)
+        # The four unsupported axes remain pinned to zero by lower/upper.
+        self._interface["limits"]["max_delta_per_step"] = [forward_step] * 5 + [yaw_step]
+        self._interface["limits"]["zero_immediate"] = True
+        self._interface["dry_run"] = motion is None
         self._motion = motion
         self._motion_owner = None
         self._clock = clock if clock is not None else lambda: int(time.monotonic() * 1000)
-        self._wall_clock = wall_clock
+        self._wall_clock = wall_clock if wall_clock is not None else lambda: time.time_ns() // 1_000_000
         self._lifecycle = threading.Lock()
         self._lock = threading.Lock()
         self._session = None
@@ -50,7 +60,7 @@ class LocoServoPlugin:
 
     def get_tool(self):
         return tool(
-            "loco_servo", "actuator", "A3 连续速度流预览，显示校验结果和目标速度。",
+            "loco_servo", "actuator", "A3 连续速度流预览，显示校验结果和目标速度，部署后不驱动机器人。",
             {
                 "type": "object",
                 "properties": {
@@ -99,12 +109,14 @@ class LocoServoPlugin:
         if self._motion is not None:
             self._motion_owner = self._motion.open_velocity_stream()
         sink = ControlSink(
-            _PREVIEW_INTERFACE, self._apply_preview,
+            self._interface, self._apply_preview,
             on_watchdog=self._clear_preview, on_abort=self._clear_preview,
             clock=self._clock, wall_clock=self._wall_clock,
             require_observation=True, require_live_lease=True,
             future_tolerance_ms=100, max_ttl_ms=WATCHDOG_MS,
+            min_stamp_ms=self._wall_clock(),
         )
+        sink.rebase(ZERO_TWIST)
         with self._lock:
             self._session = sink
             self._topic = topic
@@ -135,17 +147,34 @@ class LocoServoPlugin:
         except json.JSONDecodeError:
             command = None
         with self._lock:
-            if sink is self._session:
-                outcome = sink.submit(command)
-                if outcome.applied:
-                    self._expires_at_ms = outcome.expires_at_ms
-                self._remember(outcome)
-                if outcome.applied and self._motion is not None:
-                    self._send_motion(outcome)
+            if sink is not self._session or self._motion_faulted():
+                return
+            reason = self._outside_velocity_limits(command, sink.descriptor)
+            if reason:
+                self._last_result = {"verdict": "rejected", "reason": reason}
+                return
+            outcome = sink.submit(command)
+            if outcome.applied:
+                self._expires_at_ms = outcome.expires_at_ms
+            self._remember(outcome)
+            if outcome.applied and self._motion is not None:
+                self._send_motion(outcome)
+
+    @staticmethod
+    def _outside_velocity_limits(command, descriptor):
+        # ControlSink applies step limits first. Reject excessive requests here
+        # so rounding a large request down to one step cannot renew the lease.
+        values = command.get("values") if isinstance(command, dict) else None
+        if not isinstance(values, list) or len(values) != descriptor.dof:
+            return None
+        for axis, value, lower, upper in zip(
+            descriptor.joint_names, values, descriptor.lower, descriptor.upper,
+        ):
+            if isinstance(value, (int, float)) and (value < lower or value > upper):
+                return f"{axis}={value} outside [{lower}, {upper}]"
+        return None
 
     def _send_motion(self, outcome):
-        if self._motion_owner is None:
-            return
         try:
             self._motion.submit_velocity_stream(
                 self._motion_owner, outcome.values, outcome.expires_at_ms / 1000,
@@ -160,9 +189,12 @@ class LocoServoPlugin:
             self._motion.close_velocity_stream(self._motion_owner)
             self._motion_owner = None
 
+    def _motion_faulted(self):
+        return self._motion is not None and self._motion_owner is None
+
     def _tick(self, sink):
         with self._lock:
-            if sink is self._session:
+            if sink is self._session and not self._motion_faulted():
                 outcome = sink.tick()
                 if self._expires_at_ms is not None and self._clock() >= self._expires_at_ms:
                     self._clear_preview()
@@ -180,14 +212,19 @@ class LocoServoPlugin:
     def _clear_preview(self):
         self._preview = ZERO_TWIST
         self._expires_at_ms = None
+        if self._motion is None and self._session is not None:
+            self._session.rebase(ZERO_TWIST)
 
     def _info(self):
         with self._lock:
+            state = "idle"
+            if self._session is not None:
+                state = "error" if self._motion_faulted() else "running"
             return {
-                "state": "running" if self._session is not None else "idle",
+                "state": state,
                 "input": self._topic,
                 "dry_run": self._motion is None,
                 "preview_velocity": list(self._preview),
                 "last": self._last_result,
-                "control_interface": dict(deepcopy(_PREVIEW_INTERFACE), dry_run=self._motion is None),
+                "control_interface": deepcopy(self._interface),
             }
