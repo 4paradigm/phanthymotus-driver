@@ -175,11 +175,16 @@ class TeachTests(unittest.TestCase):
         self.assertEqual(terminal["points"], result["points"])
         self.assertEqual(self.call("list")["names"], ["挥手"])
         self.assertEqual(self.call("info")["points"], result["points"])
-        with patch.object(RecordingPreviewPause, "acquire", autospec=True) as pause:
+        def publish_with_preview_load(topic, positions):
+            if relay.active_token() is None:
+                time.sleep(.045)
+            self.publish(topic, positions)
+
+        with patch.object(self.card.nodes, "publish_joint_command", publish_with_preview_load):
             play_id = self.call("play")["action_id"]
             self.assertTrue(play_id.startswith("teach_play_"))
             self.assert_terminal(play_id, "completed", "play")
-            pause.assert_not_called()
+        self.assertIsNone(relay.active_token())
         self.assertEqual(self.card.state, "idle", self.card.result)
         self.assertGreater(len(self.commands), 2)
         self.call("delete")
@@ -203,6 +208,7 @@ class TeachTests(unittest.TestCase):
         self.assertFalse(list(Path(self.card.directory).glob("*.json")))
 
     def test_abort_during_approach_and_play(self):
+        relay = self.setup_preview_pause()
         self.record()
         self.call("save")
         for phase, distance in (("approaching", .1), ("playing", 0)):
@@ -210,12 +216,48 @@ class TeachTests(unittest.TestCase):
             self.wait(lambda: self.card.fresh()[0] == distance)
             play_id = self.call("play")["action_id"]
             self.wait(lambda: self.card.state == phase)
+            self.assertEqual(relay.active_token(), play_id)
             self.call("abort")
             self.assert_terminal(play_id, "cancelled", "play")
+            self.assertIsNone(relay.active_token())
             count = len(self.commands)
             time.sleep(.03)
             self.assertEqual(len(self.commands), count)
             self.assertFalse(self.enabled)
+
+    def test_play_aborts_on_late_cycle_even_with_previews_paused(self):
+        relay = self.setup_preview_pause()
+        self.card.store(self.card.path("挥手"), [[0, self.pose], [.1, self.pose]], "test")
+
+        def delayed_publish(topic, positions):
+            self.publish(topic, positions)
+            time.sleep(.045)
+
+        with patch.object(self.card.nodes, "publish_joint_command", delayed_publish):
+            play_id = self.call("play")["action_id"]
+            result = self.assert_terminal(play_id, "error", "play")
+        self.assertIn("exceeded 30 ms", result["error"])
+        self.assertIn("approaching", result["error"])
+        self.assertEqual(len(self.commands), 1)
+        self.assertIsNone(relay.active_token())
+
+    def test_play_stops_if_preview_lease_cannot_be_renewed(self):
+        relay = self.setup_preview_pause()
+        frames = [[i / 100, self.pose] for i in range(101)]
+        self.card.store(self.card.path("挥手"), frames, "test")
+        renew = RecordingPreviewPause.renew
+
+        def fail_during_playback(pause):
+            if self.card.state == "playing":
+                raise OSError("test renewal failure")
+            renew(pause)
+
+        with (patch("agibot.A3.preview_pause.RENEW_NS", 10_000_000),
+              patch.object(RecordingPreviewPause, "renew", fail_during_playback)):
+            play_id = self.call("play")["action_id"]
+            result = self.assert_terminal(play_id, "error", "play")
+        self.assertIn("test renewal failure", result["error"])
+        self.assertIsNone(relay.active_token())
 
     def test_unconfirmed_compliance(self):
         relay = self.setup_preview_pause()

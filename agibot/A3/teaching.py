@@ -152,7 +152,7 @@ class Teach:
                                  f"(limit {max_gap_ns / 1e6:g} ms)")
             return self.sample[2]
 
-    def wait_for_record_feedback(self, stage):
+    def wait_for_feedback(self, stage, max_gap_ns):
         started = time.monotonic_ns()
         deadline = started + 2_000_000_000
         previous = None
@@ -163,7 +163,7 @@ class Teach:
                 sample = self.sample
             if sample is not None and started <= sample[0] and sample is not previous:
                 gap = max(sample[0] - previous[0], sample[1] - previous[1]) if previous else 0
-                if max(gap, now - sample[0]) <= self.MAX_RECORD_FEEDBACK_GAP_NS:
+                if max(gap, now - sample[0]) <= max_gap_ns:
                     consecutive += 1
                     if consecutive >= 4:
                         return True
@@ -245,7 +245,8 @@ class Teach:
         while not self.cancel.wait(max(0, deadline - time.monotonic())):
             now = time.monotonic()
             if previous is not None and now - previous > 0.03:
-                raise RuntimeError("arm command interval exceeded 30 ms")
+                raise RuntimeError(f"arm command interval exceeded 30 ms during {self.state} "
+                                   f"({(now - previous) * 1000:.2f} ms)")
             pose = self.fresh()
             elapsed = now - origin
             if playback is None:
@@ -284,10 +285,10 @@ class Teach:
                 raise ValueError(str(rejection))
             feedback_limit = (self.MAX_RECORD_FEEDBACK_GAP_NS if action == "record"
                               else self.MAX_PLAYBACK_FEEDBACK_GAP_NS)
-            if action == "record" and self.preview_control_file:
+            if self.preview_control_file:
                 preview_pause = RecordingPreviewPause(self.preview_control_file, action_id)
-                if not preview_pause.acquire(self.cancel) or not self.wait_for_record_feedback(
-                        "after camera preview pause"):
+                if not preview_pause.acquire(self.cancel) or not self.wait_for_feedback(
+                        "after camera preview pause", feedback_limit):
                     return
             self.fresh(feedback_limit)
             self.read_compliance()
@@ -295,7 +296,7 @@ class Teach:
                 if action == "record":
                     needs_cleanup = True
                     self.compliance(True)
-                    if not self.wait_for_record_feedback("after enabling compliance"):
+                    if not self.wait_for_feedback("after enabling compliance", feedback_limit):
                         return
                     with self.sample_lock:
                         self.frames = frames
@@ -305,8 +306,6 @@ class Teach:
                         if time.monotonic() >= deadline:
                             raise RuntimeError("recording duration exceeded")
                         self.fresh(feedback_limit)
-                        if preview_pause:
-                            preview_pause.renew()
                 else:
                     data = json.loads(path.read_text(encoding="utf8"))
                     self.validate(data)
@@ -333,7 +332,7 @@ class Teach:
                     preview_pause.release()
                 except OSError as exc:
                     result["error"] = "; ".join(filter(None, (
-                        result.get("error"), f"camera preview pause will expire: {exc}",
+                        result.get("error"), f"camera preview lease error: {exc}",
                     )))
             with self.lock:
                 if self.save_requested and not result:

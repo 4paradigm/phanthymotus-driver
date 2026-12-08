@@ -2,6 +2,7 @@
 
 import os
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -40,6 +41,9 @@ class RecordingPreviewPause:
         self.request, self.ack = _pause_files(control_file)
         self.token = token
         self.renew_at = 0
+        self.stop_renewing = threading.Event()
+        self.worker = None
+        self.renew_error = None
 
     def acquire(self, cancel):
         if cancel.is_set():
@@ -48,11 +52,22 @@ class RecordingPreviewPause:
         deadline = time.monotonic_ns() + ACK_TIMEOUT_NS
         while not cancel.wait(0.025):
             if _read_text(self.ack) == self.token:
+                self.worker = threading.Thread(target=self._keep_alive, args=(cancel,), daemon=True)
+                self.worker.start()
                 return True
             if time.monotonic_ns() >= deadline:
                 raise RuntimeError("camera relay did not confirm preview pause")
             self.renew()
         return False
+
+    def _keep_alive(self, cancel):
+        # Lease file I/O must stay outside the 100 Hz joint-command loop.
+        try:
+            while not self.stop_renewing.wait(RENEW_NS / 1e9):
+                self.renew()
+        except OSError as exc:
+            self.renew_error = exc
+            cancel.set()
 
     def renew(self):
         now = time.monotonic_ns()
@@ -61,9 +76,14 @@ class RecordingPreviewPause:
             self.renew_at = now + RENEW_NS
 
     def release(self):
+        self.stop_renewing.set()
+        if self.worker is not None and self.worker.ident is not None:
+            self.worker.join()
         owner = _read_text(self.request).split(maxsplit=1)
         if owner and owner[0] == self.token:
             self.request.unlink(missing_ok=True)
+        if self.renew_error is not None:
+            raise self.renew_error
 
 
 class PreviewPauseRelay:
