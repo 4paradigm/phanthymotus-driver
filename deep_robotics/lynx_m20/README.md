@@ -32,6 +32,15 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
+## imu 卡（姿态）
+
+独立 sensor 卡 `imu`，把已有 ROS2 `/IMU`（`sensor_msgs/Imu`）的样本扁平成顶层标量，不控制机器人。
+
+- payload：四元数 `quat_w/x/y/z`、角速度 `gyro_x/y/z`、线加速度 `acc_x/y/z`、时间戳，全部顶层标量（`data/json`）。
+- 收不到 `/IMU` 或分量无效时对应字段为 null；`imu_is_usable` 判定整帧是否可用。
+- 该 tool 由独立 `M20ImuPlugin` 声明，不再由 `M20StatePlugin` 重复声明，避免同名 tool 冲突；ROS2 订阅与发布仍走原有共享节点。
+- 注册守卫：`config.yaml` 的 `plugins.imu.enabled`，`Dockerfile` 单独 `COPY imu_spec.py`。
+
 ## 型号边界
 
 默认 `model_variant: standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
