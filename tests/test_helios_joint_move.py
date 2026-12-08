@@ -111,14 +111,22 @@ class HeliosJointMoveTests(unittest.TestCase):
             default.dispatch("joint_move", {"action": "move_j", "side": "left", "joint1_deg": 1,
                                             "confirm_move": True})
 
-    def test_absolute_zero_and_relative_seventh_axis_use_actual_feedback(self):
+    def test_selected_motion_ignores_joint_fields_hidden_by_canvas(self):
         self.control.arrive.set()
-        first = self.call("move_j", side="right", joint1_deg=0, confirm_move=True)
+        first = self.call("move_j", side="right", joint1_deg=0, joint7_offset_deg=12, confirm_move=True)
         self.assertEqual(self.result(first, "completed")["reason"], "target_reached")
         self.assertIn(("move", "right", (0, 10, 15, 20, 25, 30, 35), 10), self.control.commands)
-        second = self.call("rel_joint_mov_j", side="right", joint7_offset_deg=-2, velocity=8, confirm_move=True)
+        second = self.call("rel_joint_mov_j", side="right", joint7_offset_deg=-2, joint7_deg=60,
+                           velocity=8, confirm_move=True)
         self.result(second, "completed")
         self.assertIn(("move", "right", (0, 10, 15, 20, 25, 30, 33), 8), self.control.commands)
+
+    def test_hidden_joint_fields_cannot_supply_a_missing_active_axis(self):
+        with self.assertRaisesRegex(ValueError, "move_j requires .*joint1_deg.*joint7_deg"):
+            self.call("move_j", side="left", joint7_offset_deg=10, confirm_move=True)
+        with self.assertRaisesRegex(ValueError, "rel_joint_mov_j requires .*joint1_offset_deg.*joint7_offset_deg"):
+            self.call("rel_joint_mov_j", side="left", joint7_deg=0, confirm_move=True)
+        self.assertEqual(self.control.commands, [])
 
     def test_final_target_outside_soft_limits_never_submits_or_stops(self):
         receipt = self.call("rel_joint_mov_j", side="left", joint7_offset_deg=60, confirm_move=True)

@@ -72,12 +72,10 @@ def finite(value):
 
 def requested_axes(action, args):
     fields = ANGLES if action == "move_j" else OFFSETS
-    opposite = OFFSETS if action == "move_j" else ANGLES
-    if any(field in args for field in opposite):
-        raise ValueError("use only the joint fields for the selected action")
+    # The canvas retains populated inputs when a different action hides them.
     values = tuple(args.get(field) for field in fields)
     if all(value is None for value in values):
-        raise ValueError("at least one joint angle or offset is required")
+        raise ValueError(f"{action} requires at least one joint value from {fields[0]} through {fields[-1]}")
     if any(value is not None and not finite(value) for value in values):
         raise ValueError("joint angles and offsets must be finite numbers in degrees")
     return values
