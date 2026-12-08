@@ -254,3 +254,69 @@ class RevisionTests(unittest.TestCase):
         self.assertLess(elapsed, 0.2)
         self.assertEqual("idle", stopped["state"])
         self.assertFalse(card.started)
+
+    def test_controlled_spatial_stop_does_not_block_behind_stalled_info(self):
+        from controlled_spatial import ControlledSpatial
+        entered = threading.Event()
+        release = threading.Event()
+
+        def call(method, **args):
+            if method == "spatial.status":
+                entered.set()
+                release.wait(2.0)
+                return {"mapping": {"state": "MAPPING_STATE_IDLE"}, "localization": {}}
+            if method == "skills.stop":
+                return {"state": "stopped"}
+            return {}
+
+        worker = Mock()
+        worker.call.side_effect = call
+        card = ControlledSpatial({}, worker, MotionGate())
+        card.started = True
+        card.navigation.active = "cruzr_nav_stalled"
+        card.navigation.started = True
+
+        t = threading.Thread(target=card.dispatch, args=("info", {}), daemon=True)
+        t.start()
+        self.assertTrue(entered.wait(1.0))
+
+        t0 = time.monotonic()
+        stopped = card.dispatch("stop", {})
+        elapsed = time.monotonic() - t0
+        release.set()
+        t.join(1.0)
+
+        self.assertLess(elapsed, 0.2)
+        self.assertEqual("idle", stopped["state"])
+        self.assertFalse(card.started)
+
+    def test_native_skills_stop_does_not_block_behind_stalled_status(self):
+        from native_skills import NativeSkills
+        entered = threading.Event()
+        release = threading.Event()
+
+        class FakeRpc:
+            def call(self, endpoint, service, method, payload=None, **kw):
+                if method == "ObserveWorkflowStatus":
+                    entered.set()
+                    release.wait(2.0)
+                    return {"current": {"state": "WORKFLOW_STATE_RUNNING"}}
+                if method == "StopWorkflow":
+                    return {"ok": {}}
+                return {}
+
+        backend = NativeSkills(FakeRpc())
+        backend.jobs["act1"] = {"action_id": "act1", "workflow_id": "wf-1", "skill": "Navigation", "state": "running"}
+
+        t = threading.Thread(target=backend.call, args=("skills.status", {"action_id": "act1"}), daemon=True)
+        t.start()
+        self.assertTrue(entered.wait(1.0))
+
+        t0 = time.monotonic()
+        stopped = backend.call("skills.stop", {"action_id": "act1"})
+        elapsed = time.monotonic() - t0
+        release.set()
+        t.join(1.0)
+
+        self.assertLess(elapsed, 0.2)
+        self.assertTrue(stopped["accepted"])

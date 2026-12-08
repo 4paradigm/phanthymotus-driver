@@ -81,8 +81,46 @@ class ControlledSpatial:
     def _active(self):
         return self.navigation if self.navigation.active else self.localization if self.localization.active else None
 
-    def dispatch(self,action,args):
-        args=dict(args)
+    def dispatch(self, action, args):
+        args = dict(args)
+        try:
+            # Read-only status and stop paths must never queue behind a stalled worker RPC.
+            if action == 'info':
+                status = self.worker.call('spatial.status')
+                with self.lock:
+                    mapping, active, started = self.mapping, self._active(), self.started
+                    protected = self._password is not None
+                return {
+                    'state': 'mapping' if mapping else 'running' if active else 'ready' if started else 'idle',
+                    **status,
+                    'driver_navigation': self.navigation.dispatch('info', {}),
+                    'relocalization': self.localization.dispatch('info', {}),
+                    'protected_operations_enabled': protected,
+                }
+            if action == 'get_localization_quality':
+                return {'localization': self.worker.call('spatial.status')['localization'], 'numeric_quality_available': False}
+            if action in ('list_maps', 'list_tags', 'get_pose'):
+                return self.worker.call('spatial.' + action, **args)
+            if action in ('stop', 'stop_nav'):
+                with self.lock:
+                    active = self._active()
+                result = active.dispatch('stop', {}) if active else {'state': 'idle'}
+                with self.lock:
+                    if self.mapping and action == 'stop':
+                        return {'state': 'error', 'error': 'mapping_active; use stop_mapping to save it',
+                                'navigation_stop': result}
+                    if action == 'stop' and result.get('state') != 'error':
+                        self.started = False
+                return result
+            if action == 'action_status':
+                with self.lock:
+                    active = self._active()
+                if active:
+                    return active.dispatch('action_status', {})
+                return {'state': 'idle', 'navigation': self.navigation.latest,
+                        'relocalization': self.localization.latest}
+        except Exception as exc:
+            return {'state': 'error', 'error': str(exc)}
         with self.lock:
             try:
                 if action=='config':
@@ -116,26 +154,6 @@ class ControlledSpatial:
                 if action=='start':
                     self.started=True
                     return {'state':'ready'}
-                if action=='info':
-                    return {'state':'mapping' if self.mapping else 'running' if self._active() else 'ready' if self.started else 'idle',
-                            **self.worker.call('spatial.status'), 'driver_navigation':self.navigation.dispatch('info',{}),
-                            'relocalization':self.localization.dispatch('info',{}),
-                            'protected_operations_enabled':self._password is not None}
-                if action=='get_localization_quality':
-                    return {'localization':self.worker.call('spatial.status')['localization'],'numeric_quality_available':False}
-                if action in ('stop','stop_nav'):
-                    active=self._active()
-                    result=active.dispatch('stop',{}) if active else {'state':'idle'}
-                    if self.mapping and action=='stop':
-                        return {'state':'error','error':'mapping_active; use stop_mapping to save it',
-                                'navigation_stop':result}
-                    if action=='stop' and result.get('state')!='error':
-                        self.started=False
-                    return result
-                if action=='action_status':
-                    active=self._active()
-                    return active.dispatch('action_status',{}) if active else {'state':'idle','navigation':self.navigation.latest,
-                                                                                 'relocalization':self.localization.latest}
                 if action in ('start_mapping','stop_mapping'):
                     if self._active():
                         raise ValueError('stop_active_navigation_before_mapping')
