@@ -13,7 +13,7 @@ $result = Join-Path $jobs "$id.result.json"
 Move-Item -LiteralPath "$request.tmp" -Destination $request -Force
 Start-ScheduledTask -TaskName $task
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
-$nextTaskCheck = (Get-Date).AddSeconds(1.5)
+$nextTaskCheck = (Get-Date).AddMilliseconds(500)
 while (!(Test-Path -LiteralPath $result)) {
     $now = Get-Date
     if ($now -gt $deadline) {
@@ -28,7 +28,7 @@ while (!(Test-Path -LiteralPath $result)) {
         if ((Get-ScheduledTask -TaskName $task).State -notin @('Running', 'Queued')) {
             Start-ScheduledTask -TaskName $task
         }
-        $nextTaskCheck = $now.AddSeconds(1.5)
+        $nextTaskCheck = $now.AddMilliseconds(500)
     }
     Start-Sleep -Milliseconds 100
 }

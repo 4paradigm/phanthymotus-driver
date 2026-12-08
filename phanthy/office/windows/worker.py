@@ -33,10 +33,17 @@ IDLE_EXIT_S = 90
 # Keep a visible print window brief so it does not linger on the front-desk
 # screen, while headless reads stay warm across a guest's list -> print flow.
 VISIBLE_IDLE_EXIT_S = 10
+# Only a young worker stays warm. An old one leaves after a short idle, so the
+# next job starts a fresh one and a login window it opens gets the full wait
+# below instead of being cut off by the task limit.
+WARM_LIFE_S = 2 * 60
 # Edge started from the scheduled task goes down with it, so the worker stays
-# while the login window is open — up to this long (install.ps1's task limit
-# is longer).
+# while the login window is open — up to this long.
 LOGIN_WAIT_S = 15 * 60
+# install.ps1 stops the task after 20 minutes, killing Edge and any print in
+# progress. Leave between jobs while there is still room for the longest one
+# (a print: 150 s by default).
+MAX_LIFE_S = 17 * 60
 
 
 def choose(visits: list[Visit], name: str, host: str) -> Visit:
@@ -129,11 +136,12 @@ def main() -> int:
     try:
         while True:
             now = time.monotonic()
-            if now - started_at >= LOGIN_WAIT_S:
+            age = now - started_at
+            if age >= MAX_LIFE_S:
                 break
             idle = now - idle_since
             visible_site = worker._site is not None and not worker._site._headless
-            idle_limit = min(IDLE_EXIT_S, VISIBLE_IDLE_EXIT_S) if visible_site else IDLE_EXIT_S
+            idle_limit = VISIBLE_IDLE_EXIT_S if visible_site or age >= WARM_LIFE_S else IDLE_EXIT_S
             if idle >= idle_limit and now >= next_login_check:
                 if idle >= LOGIN_WAIT_S or not login_window_open(PROFILE):
                     break

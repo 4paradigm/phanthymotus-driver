@@ -678,6 +678,38 @@ def test_worker_stays_while_the_login_window_is_open(monkeypatch, tmp_path):
     assert next(checks, "done") == "done"
 
 
+
+def _run_worker_loop(monkeypatch, tmp_path, ticks, login_open):
+    """Run worker.main() with no jobs; return how many clock reads it took."""
+    reads = []
+    monkeypatch.setattr(worker, "DATA", tmp_path)
+    monkeypatch.setattr(worker, "JOBS", tmp_path / "jobs")
+    monkeypatch.setattr(worker, "login_window_open", lambda profile: login_open)
+    monkeypatch.setattr(worker.time, "sleep", lambda s: None)
+    clock = iter(ticks)
+    monkeypatch.setattr(worker.time, "monotonic", lambda: reads.append(1) or next(clock))
+    stdout, stderr = sys.stdout, sys.stderr
+    try:
+        assert worker.main() == 0
+    finally:
+        sys.stdout.close()
+        sys.stdout, sys.stderr = stdout, stderr
+    return len(reads)
+
+
+def test_an_old_worker_no_longer_stays_warm(monkeypatch, tmp_path):
+    # Past WARM_LIFE_S a worker leaves after the short idle, not the 90 s one,
+    # so a login window is opened by a fresh worker with its full wait ahead.
+    monkeypatch.setattr(worker, "WARM_LIFE_S", 0)
+    assert _run_worker_loop(monkeypatch, tmp_path, range(0, 10**6, 20), login_open=False) == 2
+
+
+def test_the_worker_leaves_before_the_task_limit_even_during_a_login(monkeypatch, tmp_path):
+    monkeypatch.setattr(worker, "MAX_LIFE_S", 30)
+    monkeypatch.setattr(worker, "LOGIN_WAIT_S", 10**6)
+    reads = _run_worker_loop(monkeypatch, tmp_path, range(0, 10**6, 3), login_open=True)
+    assert reads == len(range(0, 30 + 1, 3))   # clock reads 0, 3, ..., 30: leaves at the cap
+
 # ── Windows side: which Edge a job opens ─────────────────────────────────────
 
 class _FakePage:
