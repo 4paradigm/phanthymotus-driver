@@ -101,10 +101,11 @@ def save_pcd(path, points):
     staging.replace(path)
 
 
-def load_cloud(origin, name, path):
-    if path.is_file():
-        with path.open("rb") as stream:
-            return "cached_cloud", read_pcd(stream)
+def load_cloud(origin, name, recorded_path, native_path):
+    for kind, path in (("cached_cloud", recorded_path), ("pcd", native_path)):
+        if path.is_file():
+            with path.open("rb") as stream:
+                return kind, read_pcd(stream)
     return fetch_map(origin, name)
 
 
@@ -122,7 +123,7 @@ class SavedCloud:
         self.retry_at = 0
         self.pending = None
 
-    def read(self, name, path):
+    def read(self, name, recorded_path, native_path):
         if name != self.name:
             if self.pending:
                 self.pending.cancel()
@@ -137,7 +138,7 @@ class SavedCloud:
                 self.retry_at = time.monotonic() + 5
             self.pending = None
         if name and self.kind is None and not self.pending and time.monotonic() >= self.retry_at:
-            self.pending = self.pool.submit(load_cloud, self.origin, name, path)
+            self.pending = self.pool.submit(load_cloud, self.origin, name, recorded_path, native_path)
         return self.points
 
     def close(self):

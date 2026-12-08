@@ -145,6 +145,8 @@ class HeliosSpatialMap:
                             self.voxels[cell] = pt
                             if len(self.voxels) > MAX_POINTS:
                                 self.voxels.pop(next(iter(self.voxels)))
+                    if not data:
+                        continue
                     self._sample_count += int(data.get("localization") is not None)
                     self._data = data
                     self._last_read = time.monotonic()
@@ -259,8 +261,9 @@ class HeliosSpatialMap:
     def _points(self, name):
         if self.recording or self.control.building:
             return b"".join(XYZ.pack(*pt) for pt in self.voxels.values()), "recording" if self.recording else "dds"
-        path = self.cloud_path(name) if name else None
-        points = self.cloud.read(name, path)
+        if not name:
+            return b"", "none"
+        points = self.cloud.read(name, self.cloud_path(name), self.native_path(name))
         return points, {"pcd": "local_pcd", "grid": "local_pcd"}.get(self.cloud.kind, self.cloud.kind or "none")
 
     def _save(self, name):
@@ -314,16 +317,19 @@ class HeliosSpatialMap:
                 raise ValueError("Cached cloud already exists")
             self.command("record_cloud")
             with self._lock:
-                self.voxels.clear()
+                if not self.control.building:
+                    self.voxels.clear()
                 self.recording = self.preview_map = name
             return {"status": "recording", "map_name": name, "cloud_path": str(self.cloud_path(name))}
         if action == "stop_record_cloud":
             name, recording = self.display_name(), bool(self.recording)
-            if recording and not self.control.building:
-                self.command("stop_record_cloud")
+            if recording:
+                self.command("stop_record_cloud", keep_capture=bool(self.control.building))
             with self._lock:
                 saved = self._save(name)
                 self.recording = None
+                if not self.control.building:
+                    self.voxels.clear()
                 self.cloud.clear()
             return {"status": "stopped", "map_name": name, "was_recording": recording, "saved": saved}
         if action == "save_cloud":

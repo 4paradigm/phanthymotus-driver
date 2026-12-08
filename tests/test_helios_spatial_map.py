@@ -19,6 +19,7 @@ from common.vendor_runtime import DriverBundle
 from rokae.helios import spatial_map_worker as worker
 from rokae.helios.controlled_spatial import NavigationCompletion
 from rokae.helios.spatial_map import HeliosSpatialMap
+from rokae.helios.spatial_cloud import XYZ, read_pcd
 from test_helios_joints import wait_for
 
 
@@ -145,9 +146,9 @@ def loc_state(cb):
     (tmp_path / "point_cloud.py").write_text("""import asyncio, time
 from types import SimpleNamespace as NS
 def has_point_cloud_dev(): return True
-def point_cloud_pub(cb):
-    cb(NS(timestamp_ns=time.monotonic_ns(),location="front",points=[NS(x=1,y=2,z=3)]))
-    asyncio.get_running_loop().call_later(.05,point_cloud_pub,cb)
+def point_cloud_pub(cb, x=1):
+    cb(NS(timestamp_ns=time.monotonic_ns(),location="front",points=[NS(x=x,y=2,z=3)]))
+    asyncio.get_running_loop().call_later(.05,point_cloud_pub,cb,x+1)
 """)
     (tmp_path / "map_manager.py").write_text(
         "class MapInfo: pass\nactive='lab'\nmaps=['lab']\n"
@@ -224,6 +225,67 @@ def test_g1_mapping_workflow(vmr_sensor, monkeypatch):
     assert view("stop")["state"] == "idle"
     assert control("stop")["state"] == "idle"
     assert sensor._process is None
+
+
+@pytest.mark.parametrize("stop_mapping_first", [True, False])
+def test_mapping_and_recording_share_scans_until_both_stop(vmr_sensor, monkeypatch, stop_mapping_first):
+    sensor = vmr_sensor
+    bundle = DriverBundle([sensor])
+    def control(action, **args):
+        return bundle.dispatch("controlled_spatial", {"action": action, **args})
+    def view(action, **args):
+        return bundle.dispatch("controlled_spatial_map", {"action": action, **args})
+    fetch = Mock(return_value=("pcd", struct.pack("<fff", 0, 0, 0)))
+    monkeypatch.setattr("rokae.helios.spatial_cloud.fetch_map", fetch)
+    assert control("start_mapping", map_name="shared")["status"] == "mapping"
+    wait_for(lambda: bool(sensor.voxels))
+    with sensor._lock:
+        before_record = dict(sensor.voxels)
+    assert view("record_cloud", map_name="shared")["status"] == "recording"
+    assert before_record.keys() <= sensor.voxels.keys()
+    if stop_mapping_first:
+        assert control("stop_mapping")["status"] == "stopped"
+        after_stop = set(sensor.voxels)
+        assert before_record.keys() <= after_stop
+        wait_for(lambda: bool(sensor.voxels.keys() - after_stop))
+        assert view("stop_record_cloud")["saved"]
+    else:
+        assert view("stop_record_cloud")["saved"]
+        after_stop = set(sensor.voxels)
+        assert before_record.keys() <= after_stop
+        wait_for(lambda: bool(sensor.voxels.keys() - after_stop))
+        assert control("stop_mapping")["status"] == "stopped"
+    assert not sensor.voxels
+    with sensor.cloud_path("shared").open("rb") as recorded:
+        saved_points = read_pcd(recorded)
+        assert set(before_record.values()) <= set(XYZ.iter_unpack(saved_points))
+    wait_for(lambda: sensor._points("shared")[0] == saved_points)
+    assert sensor.cloud.kind == "cached_cloud"
+    assert fetch.call_count == 1
+
+
+def test_loaded_map_tags_and_exported_preview(vmr_sensor, monkeypatch):
+    sensor = vmr_sensor
+    bundle = DriverBundle([sensor])
+    def control(action, **args):
+        return bundle.dispatch("controlled_spatial", {"action": action, **args})
+    fetch = Mock(return_value=("pcd", struct.pack("<fff", 4, 5, 6)))
+    monkeypatch.setattr("rokae.helios.spatial_cloud.fetch_map", fetch)
+    assert control("load_map", map_name="lab")["status"] == "loaded"
+    sensor.chassis.snapshot.return_value["chassis"]["located"] = False
+    assert "localization" in control("tag_place", name="desk")["error"]
+    assert control("list_tags")["tags"] == []
+    sensor.chassis.snapshot.return_value["chassis"]["located"] = True
+    assert control("tag_place", name="desk")["status"] == "tagged"
+
+    sensor._cloud_message, sensor._map_publisher = SimpleNamespace, Mock()
+    assert bundle.dispatch(sensor.PREFIX, {"action": "start"})["state"] == "ready"
+    wait_for(lambda: (sensor._tick(), sensor.cloud.points)[1] == struct.pack("<fff", 4, 5, 6))
+    assert fetch.call_count == 1
+
+    assert control("start_mapping", map_name="hall")["status"] == "mapping"
+    sensor.chassis.snapshot.return_value["chassis"]["located"] = False
+    wait_for(lambda: control("tag_place", name="door").get("status") == "tagged")
 
 
 def test_g1_navigation_workflow(vmr_sensor, acp_posts):

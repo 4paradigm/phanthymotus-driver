@@ -46,7 +46,6 @@ rokae-helios:
     - /run/udev:/run/udev:ro
   environment:
     - AGENT_CORE_CA_CERT=/opt/helios-core-cert.pem
-    - AGENT_CORE_URL=${HELIOS_AGENT_CORE_URL:-https://127.0.0.1:15678}
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
     - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml

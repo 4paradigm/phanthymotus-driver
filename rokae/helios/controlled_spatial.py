@@ -120,7 +120,7 @@ class ControlledSpatial:
             return {"maps": sensor.maps(refresh=True)}
         if action in ("pause_nav", "resume_nav", "stop_nav"):
             if action == "resume_nav":
-                self.check_navigation(sensor)
+                self.require_localization(sensor)
             return sensor.command(action)
         name = args.get("map_name")
         if action in ("start_mapping", "load_map", "delete_map"):
@@ -144,6 +144,8 @@ class ControlledSpatial:
             if action == "load_map" and sensor.cloud_path(name).is_file() and name not in sensor.command("list_maps")["maps"]:
                 raise ValueError("This map is a preview-only cloud; load a native chassis map")
             result = sensor.command(action, map_name=name)
+            if action == "load_map":
+                sensor.export_native(name, result)
             with sensor._lock, self.db:
                 sensor.preview_map = name
                 sensor.cloud.clear()
@@ -152,19 +154,19 @@ class ControlledSpatial:
                     self.db.execute("INSERT INTO mapping_session VALUES (?)", (name,))
                     self.db.execute("INSERT OR REPLACE INTO owned_maps VALUES (?,?)", (name, int(time.time())))
                     self.building = name
-            if action == "load_map":
-                sensor.export_native(name, result)
             return result
         if action == "stop_mapping":
             if not self.building:
                 raise ValueError("No active mapping session")
-            result = sensor.command(action, map_name=self.building)
-            with sensor._lock, self.db:
+            result = sensor.command(action, map_name=self.building, keep_capture=bool(sensor.recording))
+            with self.db:
                 self.db.execute("DELETE FROM mapping_session")
+            sensor.export_native(result["map_name"], result)
+            with sensor._lock:
                 sensor.preview_map, self.building = self.building, None
                 sensor.cloud.clear()
-                sensor.voxels.clear()
-            sensor.export_native(result["map_name"], result)
+                if not sensor.recording:
+                    sensor.voxels.clear()
             return result
         if action not in ("tag_place", "untag_place", "list_tags", "navigate_to_tag", "navigate_to_pose"):
             raise ValueError(f"Unknown action: {action}")
@@ -192,12 +194,13 @@ class ControlledSpatial:
             return {"tags": tags, "map": name}
         if not pose:
             raise ValueError("No fresh map pose")
+        if action != "tag_place" or not self.building:
+            self.require_localization(sensor)
         if action == "tag_place":
             with self.db:
                 self.db.execute("INSERT OR REPLACE INTO tags VALUES (?,?,?,?,?,?)",
                                 (name, label, args.get("description", ""), pose["x"], pose["y"], pose["yaw"]))
             return {"status": "tagged", "name": label, "pose": pose, "map": name}
-        self.check_navigation(sensor)
         if "speed" in args or args.get("mode", 0) != 0:
             raise ValueError("VMR free navigation supports automatic detour (mode=0) and chassis-managed speed only")
         tag = args.get("tag_name")
@@ -217,7 +220,7 @@ class ControlledSpatial:
         return {"status": "navigating", "action_id": result["action_id"],
                 **({"target": tag, "pose": coords} if tag else {"target_pose": coords})}
 
-    def check_navigation(self, sensor):
+    def require_localization(self, sensor):
         chassis = sensor.chassis.snapshot()
         if self.building or not chassis["available"] or not chassis["chassis"].get("located") or chassis["chassis"].get("mapping"):
-            raise ValueError("Load a map and wait for chassis localization before navigating")
+            raise ValueError("Load a map and wait for chassis localization")

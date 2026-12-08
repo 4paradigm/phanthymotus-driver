@@ -168,7 +168,8 @@ async def serve_commands(manager, location, scans, stream, resume_mapping, navig
         if enable and not subscribed and point_cloud.has_point_cloud_dev():
             point_cloud.point_cloud_pub(scans.receive)
             subscribed = True
-        scans.frames.clear()
+        if not enable:
+            scans.frames.clear()
         scans.enabled = enable and subscribed
         return scans.enabled
 
@@ -184,8 +185,13 @@ async def serve_commands(manager, location, scans, stream, resume_mapping, navig
                     data = {"map_name": name or manager.get_current_map_name(), "pose": pose_of(location)}
                 elif action in ("navigate", "pause_nav", "resume_nav", "stop_nav"):
                     data = await navigation.command(action, req)
-                elif action in ("record_cloud", "stop_record_cloud"):
-                    if not capture(action == "record_cloud") and action == "record_cloud":
+                elif action == "stop_record_cloud":
+                    emit(stream, scan_batch(scans))
+                    if not req["keep_capture"]:
+                        capture(False)
+                    data = {}
+                elif action == "record_cloud":
+                    if not capture(True):
                         raise ValueError("VMR point cloud unavailable")
                     data = {}
                 elif action in ("start_mapping", "delete_map", "load_map", "stop_mapping"):
@@ -214,7 +220,8 @@ async def serve_commands(manager, location, scans, stream, resume_mapping, navig
                         error = manager.stop_mapping()
                         if error:
                             raise ValueError(error)
-                        capture(False)
+                        if not req["keep_capture"]:
+                            capture(False)
                         data = {"status": "stopped", "map_name": name}
                     else:
                         if name not in manager.get_map_list():
@@ -244,6 +251,11 @@ async def serve_commands(manager, location, scans, stream, resume_mapping, navig
         transport.close()
 
 
+def scan_batch(scans):
+    points = b"".join(points for _, points in list(scans.frames.values()))
+    return {"scan": base64.b64encode(points).decode()}
+
+
 async def poll(manager, localization, location, scans, stream, navigation):
     subscribed = False
     while True:
@@ -257,7 +269,7 @@ async def poll(manager, localization, location, scans, stream, navigation):
         except Exception as exc:
             data = {"state": "unavailable", "message": str(exc)}
         if scans.enabled:
-            data["scan"] = base64.b64encode(b"".join(points for _, points in list(scans.frames.values()))).decode()
+            data.update(scan_batch(scans))
         navigation.check_progress()
         emit(stream, data)
         await asyncio.sleep(1)
