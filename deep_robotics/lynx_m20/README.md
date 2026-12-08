@@ -38,9 +38,12 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 - **输入**：`topic_in: control/velocity`，话题由 `start` 的 `input_topic` 指定，约定 `motus.control/1` twist 六维 `[vx, vy, vz, wx, wy, wz]`。descriptor 在 `info().control_interface` 声明。
 - **速度空间**：M20 原生 Cmd=21 是归一化轴（X/Y/Yaw ∈ [-1,1]），供应商未提供实测 m/s 标定，因此 descriptor 用 `normalised` 单位、vz/wx/wy 锁零，**不虚构 SI 速度**。加速度步长是保守估计，需真机标定。
-- **安全**：`dry_run` 默认 `true`（只检查计数、不驱动底盘）；切实时必须 `config {"dry_run": false, "confirm": true}` 显式确认。静默 0.5 s（`velocity_command_timeout`）由共享 `ControlSink` 看门狗触发 `_hold`，经现有流控重复发零帧停止；连续多次静默升级为 abort。
-- **仲裁**：`x-resource: ["base"]`。motion / navigation 在飞行中拒绝 `start`；反向由 `M20MotionPlugin.dispatch` 在执行显式指令前调用 `pause_for_explicit_command` 先停流——显式指令优先于运行中的策略流。
-- `start` 返 `{"state": "ready", "input": ..., "dry_run": ...}`；`stop` 返 `{"state": "idle"}` 并释放订阅；`pause`/`resume` 保留订阅只停流。
+- **安全**：`dry_run` 默认 `true`（只检查计数、不驱动底盘）；切实时必须 `config {"dry_run": false, "confirm": true}` 显式确认。静默 0.5 s（`velocity_command_timeout`）由共享 `ControlSink` 看门狗触发 `_hold`，连续多次静默升级为 abort。
+- **看门狗有自己的时钟**：`ControlSink.tick()` 由挂在 core 节点上的定时器驱动（周期 = 看门狗/2，250 ms），**不依赖新报文**。报文一停就没有回调，若只靠 `_on_message` 调 `tick()`，看门狗永远不触发——速度会一直保持下去。定时器创建失败时 `start` 直接拒绝，不上线一个「报文停了还在走」的底盘卡。
+- **停止走 Cmd=21 流，不是裸帧**：接受的指令经 `M20Nodes.open_servo_stream()` 写进既有 20 Hz 原生流（同一路流内更新目标值，不重启流），停止由 `M20Nodes.close_servo_stream()` → `stop_velocity()` 用**同一路 Cmd=21 发三帧零**。直接发裸帧会绕过 `native_velocity_command` 的跟踪，回落成 Cmd=25，零帧停不住 Cmd=21。
+- **仲裁**：`x-resource: ["base"]`。motion / navigation 在飞行中拒绝 `start`；反向由 `M20MotionPlugin` 与 `M20ProNavigationPlugin` 在执行显式指令前调用 `pause_for_explicit_command` 先停流——显式指令优先于运行中的策略流。导航是 1003/2101 的一次性请求、协议里没有可靠的完成回执，所以用**导航租约**表示占用：`goal`/`localize` 被接受后记租约，`cancel` 释放，`navigation status` 在已有租约时续租，租约默认 600 s 后自动过期（`navigation_lease_seconds`），避免把底盘永久锁死。租约有效期内 `loco_servo.start` 返回错误并提示先 `navigation cancel`。
+- **未测量的两个时间常数**：`max_obs_age_ms = 1000` 是上游时间戳的年龄上限（比 500 ms 看门狗宽，容纳半秒抖动），`max_delta_per_step` 是保守加速度步长。两者都**不是实测值**，启用实时控制前必须用真机延迟与加速度实测收紧。
+- `start` 返 `{"state": "ready", "input": ..., "dry_run": ...}`；`stop` 返 `{"state": "idle"}` 并释放订阅与定时器；`pause`/`resume` 保留订阅只停流；`info` 额外报 `watchdog_timer`（定时器是否在位）与 `arbitration`（当前占用底盘的是 motion / navigation / null）。
 - 注册守卫：`config.yaml` 的 `plugins.loco_servo.enabled`。
 
 ## 型号边界
