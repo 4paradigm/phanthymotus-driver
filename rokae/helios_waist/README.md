@@ -25,6 +25,8 @@ per request; one waist action at a time.
 
 The image expects the iNex client SDK at `/opt/helios-inex-sdk` and the machine
 ID at `/opt/helios-machine-id`; `deploy/service.yml` mounts them from the robot.
+MCP listens on loopback port `15752`. The deployment includes the standard
+domain-42 loopback DDS profile wiring for the repository deployment contract.
 The driver uses `ws://192.168.0.161:8888/ws` by default and can be overridden with
 `HELIOS_STATE_URL`.
 
@@ -33,8 +35,21 @@ afterwards. It refuses to move while another HMI client owns control. Body
 collision detection and the body safety monitor are vendor configuration; this
 driver does not enable them and does not provide collision planning.
 
+Worker commands and replies use a dedicated socket pair. Standard output and
+standard error remain available for logs without descriptor replacement.
+
 ## Validation
 
 Only read-only status was verified on the robot before this PR: body soft limits
 return four axes and the card registers in Core. Waist motion, body power and
 the body collision boundary were not exercised while the robot was in use.
+
+Hardware-free regression coverage includes action validation, soft limits,
+active-action exclusion, cancellation and lifecycle replies, native reply
+decoding, fresh feedback/unit conversion, power gating and subprocess IPC with
+a fake SDK that writes diagnostic output:
+
+```bash
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest tests/test_helios_waist.py -q
+python scripts/check_service_yml.py rokae/helios_waist
+```

@@ -120,10 +120,9 @@ class WaistCard:
     def stop(self):
         with self._lock:
             self._accepting = False
-            active = self._active
-            if active:
+            if self._active:
                 self._cancel.set()
-        return {"state": "stopping" if active else "idle"}
+        return {"state": "idle"}
 
     def dispatch(self, action, args):
         if action in ("info", "waist"):

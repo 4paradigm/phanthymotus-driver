@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import socket
 import sys
 import threading
 import time
@@ -89,6 +90,8 @@ class InexWaistSession:
         self.keepalive = None
         self.lease_error = None
         self.native = None
+        self.native_reader = None
+        self.native_writer = None
 
     async def open(self, url, *, acquire, sdk_root, machine_id_file):
         self.client = aiohttp.ClientSession()
@@ -115,7 +118,6 @@ class InexWaistSession:
                     raise RuntimeError(f"iNex control is owned by {detail}; release it first")
                 raise RuntimeError("iNex control is already owned")
             self.owned = True
-            self.require_ready(await self.sample())
             self.keepalive = asyncio.create_task(self.heartbeat())
             await self.open_worker(url, sdk_root, machine_id_file)
 
@@ -128,24 +130,32 @@ class InexWaistSession:
         host = f"[{host}]" if ":" in host else host
         env = dict(os.environ)
         env["HELIOS_MACHINE_ID_FILE"] = str(machine_id)
-        self.native = await asyncio.create_subprocess_exec(
-            "/bin/bash",
-            "-c",
-            'source "$1/env.sh" >/dev/null && exec "$2" -u -m rokae.helios_waist.worker "$3"',
-            "waist-sdk",
-            str(root),
-            sys.executable,
-            host,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            env=env,
-        )
+        parent, child = socket.socketpair()
+        try:
+            with child:
+                self.native = await asyncio.create_subprocess_exec(
+                    "/bin/bash",
+                    "-c",
+                    'source "$1/env.sh" >/dev/null && exec "$2" -u -m rokae.helios_waist.worker "$3" "$4"',
+                    "waist-sdk",
+                    str(root),
+                    sys.executable,
+                    host,
+                    str(child.fileno()),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    pass_fds=(child.fileno(),),
+                    env=env,
+                )
+            self.native_reader, self.native_writer = await asyncio.open_connection(sock=parent)
+        except BaseException:
+            parent.close()
+            raise
         if (await self._native_reply()).get("ready") is not True:
             raise RuntimeError("native iNex SDK worker not ready")
 
     async def _native_reply(self):
         try:
-            line = await asyncio.wait_for(self.native.stdout.readline(), 5)
+            line = await asyncio.wait_for(self.native_reader.readline(), 5)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             if self.native.returncode is None:
                 self.native.kill()
@@ -161,19 +171,21 @@ class InexWaistSession:
         if self.native is None:
             raise RuntimeError("native iNex worker is not open")
         payload = json.dumps([action, args], allow_nan=False).encode() + b"\n"
-        self.native.stdin.write(payload)
-        await asyncio.wait_for(self.native.stdin.drain(), 1)
+        self.native_writer.write(payload)
+        await asyncio.wait_for(self.native_writer.drain(), 1)
         return (await self._native_reply())["result"]
 
     async def close(self):
         if self.native is not None:
-            self.native.stdin.close()
+            if self.native_writer is not None:
+                self.native_writer.close()
             try:
                 await asyncio.wait_for(self.native.wait(), 1)
             except asyncio.TimeoutError:
                 self.native.kill()
                 await self.native.wait()
             self.native = None
+            self.native_reader = self.native_writer = None
         if self.keepalive is not None:
             self.keepalive.cancel()
             await asyncio.gather(self.keepalive, return_exceptions=True)
@@ -272,13 +284,14 @@ class InexWaistSession:
         }
 
     async def sample(self):
-        deadline = time.monotonic() + 1.5
-        while any(topic not in self.messages for topic in TOPICS):
+        baseline = time.monotonic()
+        deadline = baseline + 1.5
+        while any(self.messages.get(topic, (0,))[0] < baseline for topic in TOPICS):
             await self.receive(deadline)
         system, plan, estop, joints = (self.messages[topic][1] for topic in TOPICS)
         stamp = min(self.messages[topic][0] for topic in TOPICS)
-        angles = _axes(joints.get("pos", {}).get(FEEDBACK_GROUP), "waist position")
-        speeds = _axes(joints.get("vel", {}).get(FEEDBACK_GROUP), "waist velocity")
+        angles = tuple(map(math.degrees, _axes(joints.get("pos", {}).get(FEEDBACK_GROUP), "waist position")))
+        speeds = tuple(map(math.degrees, _axes(joints.get("vel", {}).get(FEEDBACK_GROUP), "waist velocity")))
         body = plan.get(PLAN_GROUP)
         if not isinstance(body, dict):
             raise RuntimeError("missing iNex body planner feedback")
@@ -319,7 +332,7 @@ class InexWaistSession:
             reasons.append(f"body is not stationary ({peak:.3f} deg/s)")
         return WaistFeedback(
             self.sequence,
-            time.monotonic(),
+            stamp,
             stamp,
             angles,
             speeds,
@@ -347,6 +360,12 @@ class InexWaistSession:
         return tuple(zip(mins, maxs))
 
     async def power(self, on, *, timeout=12):
+        sample = await self.sample()
+        if (sample.estop or sample.system_state == 3
+                or sample.robot_mode not in ALLOWED_ROBOT_MODES
+                or sample.planner_state not in (0, 3) or sample.global_active
+                or max(map(abs, sample.speeds_deg_s)) > STATIONARY_DEG_S):
+            raise WaistNotReady("body power changes require idle, stationary, fault-free feedback")
         await self._native_command("power", (1 if on else 0, POWER_GROUP))
         deadline = time.monotonic() + timeout
         while True:
@@ -395,10 +414,11 @@ class InexWaistSession:
                                 "angles_deg": list(sample.angles_deg),
                                 "max_error_deg": round(error, 4),
                             }
-                        raise RuntimeError(
-                            f"waist path ended {error:.2f} deg from target "
-                            f"(tolerance {tolerance:.2f} deg)"
-                        )
+                        if started:
+                            raise RuntimeError(
+                                f"waist path ended {error:.2f} deg from target "
+                                f"(tolerance {tolerance:.2f} deg)"
+                            )
                 if not started and time.monotonic() >= start_deadline and error > tolerance:
                     raise RuntimeError("controller did not start the queued waist path")
                 if time.monotonic() >= deadline:
@@ -473,7 +493,7 @@ class InexWaistController:
         future = asyncio.run_coroutine_threadsafe(coroutine, self._loop)
         return future.result(timeout=timeout)
 
-    def _call(self, name, *args, timeout=8, **kwargs):
+    def _call(self, name, *args, wait_timeout=8, **kwargs):
         if self._session is None:
             raise RuntimeError("iNex waist session is not open")
 
@@ -481,16 +501,16 @@ class InexWaistController:
             async with self._session.lock:
                 return await getattr(self._session, name)(*args, **kwargs)
 
-        return self._wait(invoke(), timeout)
+        return self._wait(invoke(), wait_timeout)
 
     def feedback(self):
-        return self._call("sample", timeout=4)
+        return self._call("sample", wait_timeout=4)
 
     def soft_limits(self):
         return self._call("soft_limits")
 
     def power(self, on):
-        return self._call("power", on, timeout=16)
+        return self._call("power", on, wait_timeout=16)
 
     def move(self, target, speed_percent, cancel):
         return self._call(
@@ -498,7 +518,10 @@ class InexWaistController:
             tuple(target),
             int(speed_percent),
             cancel,
-            timeout=self.timeout + 20,
+            wait_timeout=self.timeout + 20,
+            timeout=self.timeout,
+            start_timeout=self.start_timeout,
+            tolerance=self.tolerance,
         )
 
     def release(self):

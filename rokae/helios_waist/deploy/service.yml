@@ -9,12 +9,16 @@ rokae-helios-waist:
     - /tmp:rw,nosuid,nodev,size=16m
     - /dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777
   volumes:
+    - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     - /opt/phanthy-motus/vendor/inex-sdk:/opt/helios-inex-sdk:ro
     - /opt/inex/config/machine_id:/opt/helios-machine-id:ro
   environment:
     - PYTHONPATH=/driver
     - PYTHONDONTWRITEBYTECODE=1
     - PYTHONUNBUFFERED=1
+    - ROS_DOMAIN_ID=42
+    - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
     - AGENT_CORE_URL=${HELIOS_AGENT_CORE_URL:-https://127.0.0.1:15678}
     - HELIOS_STATE_URL=${HELIOS_STATE_URL:-ws://192.168.0.161:8888/ws}
     - HELIOS_INEX_SDK_ROOT=/opt/helios-inex-sdk
