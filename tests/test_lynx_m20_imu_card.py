@@ -1,0 +1,133 @@
+"""山猫 M20 imu 卡三层测试：spec 纯函数 / 插件节点 / bundle 装配。"""
+from __future__ import annotations
+
+import importlib.util
+import sys
+import threading
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+DRIVER = ROOT / "deep_robotics/lynx_m20"
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(DRIVER))
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader
+    spec.loader.exec_module(module)
+    return module
+
+
+imu_spec = load("m20_imu_spec", DRIVER / "imu_spec.py")
+m20 = load("m20_imu_device", DRIVER / "device.py")
+
+
+class _FakeNodes:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.values = {}
+        self.streams = {
+            "motion_info": {"topic": "/host/lynx_m20/motion_info", "format": "data/json"},
+            "imu": {"topic": "/host/lynx_m20/imu", "format": "data/json"},
+            "lidar": {"topic": "/host/lynx_m20/lidar", "format": "sensor/pointcloud"},
+            "lidar_rear": {"topic": "/host/lynx_m20/lidar_rear", "format": "sensor/pointcloud"},
+            "hard_estop": {"topic": "/host/lynx_m20/hard_estop", "format": "data/json"},
+            "charge_status": {"topic": "/host/lynx_m20/charge_status", "format": "data/json"},
+            "gps": {"topic": "/host/lynx_m20/gps", "format": "data/json"},
+            "joints": {"topic": "/host/lynx_m20/joints", "format": "data/json"},
+        }
+        self.rtsp_streams = {
+            "camera_front": {"url": "rtsp://10.21.31.103:8554/video1", "format": "video/h265"},
+            "camera_rear": {"url": "rtsp://10.21.31.103:8554/video2", "format": "video/h265"},
+        }
+        self.is_pro = False
+        self.motion_event_topic = "/host/lynx_m20/motion_events"
+        self.config = {"topics": {"charge": "/CHARGE"}}
+        self.flat_stream_keys = {"imu"}
+
+
+class ImuSpecTests(unittest.TestCase):
+    def test_imu_is_flattened_to_top_level_scalars_and_partial_vectors_are_null(self):
+        message = {
+            "orientation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+            "angular_velocity": {"x": 0.1, "y": 0.2, "z": 0.3},
+            "linear_acceleration": {"x": 1.0, "y": 2.0, "z": 9.8},
+            "header": {"stamp": {"sec": 5, "nanosec": 100}, "frame_id": "imu_link"},
+        }
+        payload = imu_spec.flatten_imu(message)
+        self.assertTrue(all(not isinstance(value, (dict, list)) for value in payload.values()))
+        self.assertEqual((1.0, 0.0, 0.0, 0.0), tuple(payload[f"quat_{axis}"] for axis in "wxyz"))
+        self.assertEqual((0.1, 0.2, 0.3), tuple(payload[f"gyro_{axis}"] for axis in "xyz"))
+        self.assertTrue(imu_spec.imu_is_usable(payload))
+        message["linear_acceleration"]["z"] = None
+        partial = imu_spec.flatten_imu(message)
+        self.assertTrue(all(partial[f"acc_{axis}"] is None for axis in "xyz"))
+
+    def test_imu_without_orientation_and_vectors_is_not_usable(self):
+        self.assertFalse(imu_spec.imu_is_usable({}))
+
+
+class PluginAndBundleTests(unittest.TestCase):
+    def test_plugin_name_type_format_and_lifecycle(self):
+        nodes = _FakeNodes()
+        plugin = m20.M20ImuPlugin(nodes)
+        definition = plugin.get_tool()
+        self.assertEqual("imu", definition["name"])
+        self.assertEqual("sensor", definition["type"])
+        self.assertEqual("data/json", definition["topic_out"][0]["format"])
+        self.assertEqual({"state": "running"}, plugin.dispatch("start", {}))
+        self.assertEqual({"state": "idle"}, plugin.dispatch("stop", {}))
+
+    def test_dispatch_returns_cached_flat_sample(self):
+        nodes = _FakeNodes()
+        nodes.values["imu"] = {"quat_w": 1.0, "gyro_x": 0.1}
+        payload = m20.M20ImuPlugin(nodes).dispatch("imu", {})
+        self.assertEqual(1.0, payload["quat_w"])
+        self.assertEqual("running", payload["state"])
+
+    def test_state_plugin_does_not_duplicate_imu_tool(self):
+        names = [d["name"] for d in m20.M20StatePlugin(_FakeNodes()).get_tools()]
+        self.assertNotIn("imu", names)
+
+    def test_callback_wired_to_imu_flatter(self):
+        source = (DRIVER / "device.py").read_text(encoding="utf-8")
+        self.assertIn('flatters = {"imu": imu_spec.flatten_imu}', source)
+        self.assertIn("self._callback(key, pub, as_json=as_json, string_type=String, flatter=flatter)", source)
+        self.assertNotIn('("imu", Imu, "/IMU", "data/imu"', source)
+
+    def test_manifest_manual_copy_and_config_enable(self):
+        manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
+        self.assertIn({"name": "imu", "type": "sensor"}, manifest["cards"])
+        dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("COPY imu_spec.py /work/deep_robotics/lynx_m20/imu_spec.py", dockerfile)
+        self.assertNotIn("COPY .", dockerfile)
+        config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+        self.assertTrue(config["plugins"]["imu"]["enabled"])
+
+    def test_build_plugins_registers_only_imu_and_respects_enabled(self):
+        config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+        original = m20.M20Nodes
+        try:
+            m20.M20Nodes = lambda *a, **k: _FakeNodes()
+            names = [d["name"] for p in m20.build_plugins(config, "host", object())
+                     for d in (p.get_tools() if hasattr(p, "get_tools") else [p.get_tool()])]
+        finally:
+            m20.M20Nodes = original
+        self.assertEqual(1, names.count("imu"))
+        config["plugins"]["imu"]["enabled"] = False
+        try:
+            m20.M20Nodes = lambda *a, **k: _FakeNodes()
+            names = [d["name"] for p in m20.build_plugins(config, "host", object())
+                     for d in (p.get_tools() if hasattr(p, "get_tools") else [p.get_tool()])]
+        finally:
+            m20.M20Nodes = original
+        self.assertNotIn("imu", names)
+
+
+if __name__ == "__main__":
+    unittest.main()
