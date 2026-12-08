@@ -16,5 +16,7 @@ WORKDIR /work
 COPY common/ /work/common/
 COPY main.py device.py basic_server.py led_spec.py config.yaml driver.yaml /work/deep_robotics/lynx_m20/
 ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_LOCALHOST_ONLY=0 PYTHONUNBUFFERED=1 PYTHONPATH=/work
+# rcl 原生日志也必须关掉 ANSI 颜色：logsafe 只管 Python print()，管不到 native logging。
+ENV RCUTILS_COLORIZED_OUTPUT=0
 EXPOSE 15716
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /lynx_m20_ws/install/setup.bash && python3 /work/deep_robotics/lynx_m20/main.py"]
