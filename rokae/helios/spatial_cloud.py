@@ -102,48 +102,42 @@ def save_pcd(path, points):
 
 
 def load_cloud(origin, name, recorded_path, native_path):
-    for kind, path in (("cached_cloud", recorded_path), ("pcd", native_path)):
+    for kind, path in (("cached_cloud", recorded_path), ("local_pcd", native_path)):
         if path.is_file():
             with path.open("rb") as stream:
                 return kind, read_pcd(stream)
-    return fetch_map(origin, name)
+    _, points = fetch_map(origin, name)
+    return "local_pcd", points
 
 
 class SavedCloud:
+    """Keep the last requested map's read off the ROS executor thread."""
     def __init__(self, origin):
         self.origin = origin
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="helios-pcd")
-        self.clear()
+        self.name = self.pending = None
+        self.retry_at = 0
 
     def clear(self):
-        self.name = None
-        self.points = b""
-        self.kind = None
-        self.error = ""
+        if self.pending:
+            self.pending.cancel()
+        self.name = self.pending = None
         self.retry_at = 0
-        self.pending = None
 
     def read(self, name, recorded_path, native_path):
-        if name != self.name:
-            if self.pending:
-                self.pending.cancel()
+        if self.name != name:
             self.clear()
             self.name = name
         if self.pending and self.pending.done():
             try:
-                self.kind, self.points = self.pending.result()
-                self.error = ""
+                return self.pending.result()
             except Exception as exc:
-                self.error = str(exc)
-                self.retry_at = time.monotonic() + 5
-            self.pending = None
-        if name and self.kind is None and not self.pending and time.monotonic() >= self.retry_at:
+                if not self.retry_at:
+                    print(f"[helios] preview {name}: {exc}", flush=True)
+                self.pending, self.retry_at = None, time.monotonic() + 5
+        if not self.pending and time.monotonic() >= self.retry_at:
             self.pending = self.pool.submit(load_cloud, self.origin, name, recorded_path, native_path)
-        return self.points
-
-    def close(self):
-        self.pool.shutdown(wait=False, cancel_futures=True)
-
+        return "none", b""
 
 def mapping_frame(points, pose, tags, map_name, **metadata):
     markers = bytearray()

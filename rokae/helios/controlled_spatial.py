@@ -122,52 +122,8 @@ class ControlledSpatial:
             if action == "resume_nav":
                 self.require_localization(sensor)
             return sensor.command(action)
-        name = args.get("map_name")
-        if action in ("start_mapping", "load_map", "delete_map"):
-            if not isinstance(name, str) or not name.strip():
-                raise ValueError("map_name is required")
-            if self.building or sensor.recording:
-                raise ValueError("Finish the current mapping or recording session first")
-            if action == "delete_map":
-                if not self.db.execute("SELECT 1 FROM owned_maps WHERE name=?", (name,)).fetchone():
-                    raise ValueError("Only maps created by this card can be deleted")
-                sensor.command(action, map_name=name)
-                with sensor._lock, self.db:
-                    self.db.execute("DELETE FROM tags WHERE map=?", (name,))
-                    self.db.execute("DELETE FROM owned_maps WHERE name=?", (name,))
-                    sensor.cloud_path(name).unlink(missing_ok=True)
-                    sensor.native_path(name).unlink(missing_ok=True)
-                    sensor._map_names = tuple(m for m in sensor._map_names if m != name)
-                    if sensor.preview_map == name:
-                        sensor.preview_map = None
-                return {"status": "deleted", "map_name": name}
-            if action == "load_map" and sensor.cloud_path(name).is_file() and name not in sensor.command("list_maps")["maps"]:
-                raise ValueError("This map is a preview-only cloud; load a native chassis map")
-            result = sensor.command(action, map_name=name)
-            if action == "load_map":
-                sensor.export_native(name, result)
-            with sensor._lock, self.db:
-                sensor.preview_map = name
-                sensor.cloud.clear()
-                sensor.voxels.clear()
-                if action == "start_mapping":
-                    self.db.execute("INSERT INTO mapping_session VALUES (?)", (name,))
-                    self.db.execute("INSERT OR REPLACE INTO owned_maps VALUES (?,?)", (name, int(time.time())))
-                    self.building = name
-            return result
-        if action == "stop_mapping":
-            if not self.building:
-                raise ValueError("No active mapping session")
-            result = sensor.command(action, map_name=self.building, keep_capture=bool(sensor.recording))
-            with self.db:
-                self.db.execute("DELETE FROM mapping_session")
-            sensor.export_native(result["map_name"], result)
-            with sensor._lock:
-                sensor.preview_map, self.building = self.building, None
-                sensor.cloud.clear()
-                if not sensor.recording:
-                    sensor.voxels.clear()
-            return result
+        if action in ("start_mapping", "stop_mapping", "load_map", "delete_map"):
+            return self.change_map(action, args, sensor)
         if action not in ("tag_place", "untag_place", "list_tags", "navigate_to_tag", "navigate_to_pose"):
             raise ValueError(f"Unknown action: {action}")
         current = sensor.command("pose", map_name=self.building)
@@ -219,6 +175,47 @@ class ControlledSpatial:
         result = sensor.command("navigate", map_name=name, target=tag or "pose", stall_timeout=timeout, **coords)
         return {"status": "navigating", "action_id": result["action_id"],
                 **({"target": tag, "pose": coords} if tag else {"target_pose": coords})}
+
+    def change_map(self, action, args, sensor):
+        stopping = action == "stop_mapping"
+        name = self.building if stopping else args.get("map_name")
+        if stopping and not name:
+            raise ValueError("No active mapping session")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("map_name is required")
+        if not stopping and (self.building or sensor.recording):
+            raise ValueError("Finish the current mapping or recording session first")
+        if action == "delete_map" and not self.db.execute("SELECT 1 FROM owned_maps WHERE name=?", (name,)).fetchone():
+            raise ValueError("Only maps created by this card can be deleted")
+        if action == "load_map" and sensor.cloud_path(name).is_file() and name not in sensor.command("list_maps")["maps"]:
+            raise ValueError("This map is a preview-only cloud; load a native chassis map")
+        result = sensor.command(action, map_name=name, keep_capture=bool(sensor.recording))
+        with sensor._lock, self.db:
+            if action == "delete_map":
+                self.db.execute("DELETE FROM tags WHERE map=?", (name,))
+                self.db.execute("DELETE FROM owned_maps WHERE name=?", (name,))
+                sensor.cloud_path(name).unlink(missing_ok=True)
+                sensor.native_path(name).unlink(missing_ok=True)
+                sensor._map_names = tuple(m for m in sensor._map_names if m != name)
+                if sensor.preview_map == name:
+                    sensor.preview_map = None
+                return result
+            if action == "start_mapping":
+                self.db.execute("INSERT INTO mapping_session VALUES (?)", (name,))
+                self.db.execute("INSERT OR REPLACE INTO owned_maps VALUES (?,?)", (name, int(time.time())))
+                self.building = name
+            if stopping:
+                self.db.execute("DELETE FROM mapping_session")
+        if action in ("load_map", "stop_mapping"):
+            sensor.export_native(name, result)
+        with sensor._lock:
+            if stopping:
+                self.building = None
+            sensor.preview_map = name
+            sensor.cloud.clear()
+            if not sensor.recording:
+                sensor.voxels.clear()
+        return result
 
     def require_localization(self, sensor):
         chassis = sensor.chassis.snapshot()

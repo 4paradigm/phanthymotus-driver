@@ -21,7 +21,7 @@
 
 地图卡用 `select_map` 预览已存地图，选择预览图不切换底盘地图。监控页显示原厂 PCD 或按地图坐标转换的二维占据栅格。建图时预览跟随新图。通过 `record_cloud(map_name)`、`stop_record_cloud` 和 `save_cloud` 可录制或保存本地预览点云。仅在本地录制的点云可以选择和显示；底盘定位使用通过建图流程创建的原厂地图。
 
-部署清单将完整 VMR SDK 挂载到 `/opt/helios-spatial-sdk`，主机默认目录为 `/opt/phanthy-motus/vendor/vmr-runtime/vmr-sdk`，可用 `HELIOS_VMR_SDK_DIR` 覆盖。地图标签与缓存位于 `/var/lib/helios-spatial`。ACP 使用只读挂载的 Core 证书校验 HTTPS。
+部署清单将完整 VMR SDK 挂载到 `/opt/helios-spatial-sdk`，主机默认目录为 `/opt/phanthy-motus/vendor/vmr-runtime/vmr-sdk`，可用 `HELIOS_VMR_SDK_DIR` 覆盖。地图标签与缓存位于 `/var/lib/helios-spatial`。ACP 使用只读挂载的 Core 证书校验 HTTPS。部署前确认宿主机的 `HELIOS_CORE_CERT_FILE`（默认 `/opt/phanthy-motus/data/certs/cert.pem`）指向已有、可读的 PEM 证书文件。源文件缺失时，Docker 短格式挂载可能创建同名目录，导致导航无法初始化 HTTPS 回调。
 
 ## 数据与单位
 

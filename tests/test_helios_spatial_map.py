@@ -2,6 +2,7 @@
 
 import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.request import Request, urlopen
 import json
 from pathlib import Path
 from queue import Queue
@@ -15,7 +16,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from common.vendor_runtime import DriverBundle
+from common.vendor_runtime import DriverBundle, make_handler
 from rokae.helios import spatial_map_worker as worker
 from rokae.helios.controlled_spatial import NavigationCompletion
 from rokae.helios.spatial_map import HeliosSpatialMap
@@ -214,7 +215,8 @@ def test_g1_mapping_workflow(vmr_sensor, monkeypatch):
     assert control("stop_mapping")["status"] == "stopped"
     assert control("load_map", map_name="hall")["status"] == "loaded"
     assert view("select_map", map_name="lab")["active_map"] == "lab"
-    wait_for(lambda: (sensor._tick(), sensor.cloud.kind)[1] == "pcd")
+    wait_for(lambda: sensor._points("lab")[1] == "local_pcd")
+    sensor._tick()
     frame = bytes(sensor._map_publisher.publish.call_args.args[0].data)
     _, _, _, flags, count = struct.unpack_from("<fffBI", frame)
     meta = json.loads(frame[17 + 12*count + 4:])
@@ -234,7 +236,7 @@ def test_g1_mapping_workflow(vmr_sensor, monkeypatch):
     assert stopped["was_recording"] and stopped["saved"]
     assert "error" in view("record_cloud", map_name="survey", overwrite=False)
     assert view("select_map", map_name="survey")["active_map"] == "survey"
-    wait_for(lambda: (sensor._tick(), sensor.cloud.kind)[1] == "cached_cloud")
+    wait_for(lambda: sensor._points("survey")[1] == "cached_cloud")
     assert "preview-only" in control("load_map", map_name="survey")["error"]
     assert "error" in control("delete_map", map_name="survey")
     assert view("stop")["state"] == "idle"
@@ -275,7 +277,7 @@ def test_mapping_and_recording_share_scans_until_both_stop(vmr_sensor, monkeypat
         saved_points = read_pcd(recorded)
         assert set(before_record.values()) <= set(XYZ.iter_unpack(saved_points))
     wait_for(lambda: sensor._points("shared")[0] == saved_points)
-    assert sensor.cloud.kind == "cached_cloud"
+    assert sensor._points("shared")[1] == "cached_cloud"
     assert fetch.call_count == 1
 
 
@@ -296,7 +298,7 @@ def test_loaded_map_tags_and_exported_preview(vmr_sensor, monkeypatch):
     sensor._cloud_message, sensor._map_publisher = SimpleNamespace, Mock()
     assert bundle.dispatch(sensor.PREFIX, {"action": "start"})["state"] == "running"
     assert bundle.dispatch(sensor.PREFIX, {"action": "refresh"})["state"] == "ready"
-    wait_for(lambda: (sensor._tick(), sensor.cloud.points)[1] == struct.pack("<fff", 4, 5, 6))
+    wait_for(lambda: sensor._points("lab")[0] == struct.pack("<fff", 4, 5, 6))
     assert fetch.call_count == 1
 
     assert control("start_mapping", map_name="hall")["status"] == "mapping"
@@ -304,11 +306,113 @@ def test_loaded_map_tags_and_exported_preview(vmr_sensor, monkeypatch):
     wait_for(lambda: control("tag_place", name="door").get("status") == "tagged")
 
 
-def test_g1_navigation_workflow(vmr_sensor, acp_posts):
+@pytest.fixture
+def mcp_http(vmr_sensor):
+    bundle = DriverBundle([vmr_sensor])
+    handler = make_handler(lambda: bundle, "helios", "rokae-helios-driver")
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        def call(action, **args):
+            rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "controlled_spatial", "arguments": {"action": action, **args}}}
+            request = Request(f"http://127.0.0.1:{server.server_port}/mcp", data=json.dumps(rpc).encode())
+            with urlopen(request, timeout=8) as response:
+                return json.loads(json.load(response)["result"]["content"][0]["text"])
+        try:
+            yield call, handler
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_fast_navigation_waits_for_mcp_response(vmr_sensor, mcp_http, acp_posts, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    call, handler = mcp_http
+    assert call("start")["state"] == "ready"
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    terminal, writing, release = threading.Event(), threading.Event(), threading.Event()
+    finish, send = vmr_sensor._finish_navigation, handler.send_json
+    def finished(result):
+        finish(result)
+        terminal.set()
+    def send_after_release(self, status, payload):
+        writing.set()
+        assert release.wait(5)
+        send(self, status, payload)
+    monkeypatch.setattr(vmr_sensor, "_finish_navigation", finished)
+    monkeypatch.setattr(handler, "send_json", send_after_release)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reply = pool.submit(call, "navigate_to_pose", x=1)
+        try:
+            assert writing.wait(4) and terminal.wait(4)
+            # Drain callbacks already scheduled while the response is held.
+            vmr_sensor._callbacks.submit(lambda: None).result(timeout=3)
+            assert acp_posts.empty()
+        finally:
+            release.set()
+        action_id = reply.result(timeout=4)["action_id"]
+    path, payload = acp_posts.get(timeout=4)
+    assert (path, payload["action_id"], payload["status"]) == ("/api/acp/complete", action_id, "completed")
+    assert acp_posts.empty()
+
+
+def test_failed_mcp_write_does_not_publish_navigation(vmr_sensor, mcp_http, acp_posts, monkeypatch):
+    from http.client import RemoteDisconnected
+    call, handler = mcp_http
+    call("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    finished = threading.Event()
+    original = vmr_sensor._finish_navigation
+    def finish(result):
+        original(result)
+        finished.set()
+    def broken_write(self, status, payload):
+        raise BrokenPipeError("MCP client disconnected")
+    monkeypatch.setattr(vmr_sensor, "_finish_navigation", finish)
+    monkeypatch.setattr(handler, "send_json", broken_write)
+    with pytest.raises(RemoteDisconnected):
+        call("navigate_to_pose", x=1)
+    assert finished.wait(4)
+    vmr_sensor._callbacks.submit(lambda: None).result(timeout=3)
+    assert acp_posts.empty()
+
+
+def test_sdk_output_and_startup_error(vmr_sensor, capfd):
+    sensor = vmr_sensor
+    (sensor._sdk / "py_client_common.py").write_text("""import os
+class ClientConfig: pass
+def init_client(config):
+    os.write(1, b'vendor telemetry stdout\\n')
+    os.write(2, b'vendor telemetry stderr\\n')
+    raise RuntimeError('map service is offline')
+""")
+    bundle = DriverBundle([sensor])
+    bundle.dispatch("controlled_spatial", {"action": "start"})
+    wait_for(lambda: sensor.payload()["state"] == "unavailable")
+    assert bundle.dispatch(sensor.PREFIX, {"action": "info"})["startup_error"] == "map service is offline"
+    out, err = capfd.readouterr()
+    assert "map service is offline" in out
+    assert "vendor telemetry" not in out + err
+
+
+def test_stopping_disconnected_recording_preserves_buffer(vmr_sensor):
     sensor = vmr_sensor
     bundle = DriverBundle([sensor])
-    def control(action, **args):
-        return bundle.dispatch("controlled_spatial", {"action": action, **args})
+    assert bundle.dispatch(sensor.PREFIX, {"action": "record_cloud", "map_name": "survey"})["status"] == "recording"
+    wait_for(lambda: bool(sensor.voxels))
+    sensor._process.kill()
+    sensor._process.wait(timeout=3)
+    assert "error" in bundle.dispatch(sensor.PREFIX, {"action": "stop"})
+    assert sensor.recording is None and sensor._process is None
+    with sensor.cloud_path("survey").open("rb") as cloud:
+        assert read_pcd(cloud)
+    assert bundle.dispatch(sensor.PREFIX, {"action": "start"})["recording"] is False
+
+
+def test_g1_navigation_workflow(vmr_sensor, acp_posts, mcp_http):
+    sensor = vmr_sensor
+    control, _ = mcp_http
     def outcome(accepted, expected):
         path, body = acp_posts.get(timeout=4)
         assert path == "/api/acp/complete"

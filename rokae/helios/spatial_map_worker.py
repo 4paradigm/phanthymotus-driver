@@ -157,126 +157,111 @@ class Navigation:
             self.handle.cancel()
 
 
-async def serve_commands(manager, location, scans, stream, resume_mapping, navigation):
-    import point_cloud
-    reader = asyncio.StreamReader()
-    transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
-    subscribed = False
+class VmrMaps:
+    def __init__(self, manager, location, stream):
+        self.manager, self.location, self.stream = manager, location, stream
+        self.scans = MappingScan(location)
+        self.navigation = Navigation(manager, location, stream)
+        self.subscribed = False
 
-    def capture(enable):
-        nonlocal subscribed
-        if enable and not subscribed and point_cloud.has_point_cloud_dev():
-            point_cloud.point_cloud_pub(scans.receive)
-            subscribed = True
-        if not enable:
-            scans.frames.clear()
-        scans.enabled = enable and subscribed
-        return scans.enabled
+    def capture(self, enabled):
+        import point_cloud
+        if enabled and not self.subscribed and point_cloud.has_point_cloud_dev():
+            point_cloud.point_cloud_pub(self.scans.receive)
+            self.subscribed = True
+        self.scans.enabled = enabled and self.subscribed
+        if not enabled:
+            self.scans.frames.clear()
+        return self.scans.enabled
 
-    capture(bool(resume_mapping))
-    try:
-        while raw := await reader.readline():
-            req = json.loads(raw)
-            action, name = req["action"], req.get("map_name")
+    def scan_batch(self):
+        points = b"".join(points for _, points in list(self.scans.frames.values()))
+        return {"scan": base64.b64encode(points).decode()}
+
+    def snapshot(self):
+        name = self.manager.get_current_map_name()
+        pose = self.location.fresh()
+        return {"state": "online" if pose else "partial", "map_name": name, "localization": pose}
+
+    async def poll(self):
+        import localization
+        listening = False
+        while True:
             try:
-                if action == "list_maps":
-                    data = {"maps": manager.get_map_list()}
-                elif action == "pose":
-                    data = {"map_name": name or manager.get_current_map_name(), "pose": pose_of(location)}
-                elif action in ("navigate", "pause_nav", "resume_nav", "stop_nav"):
-                    data = await navigation.command(action, req)
-                elif action == "stop_record_cloud":
-                    emit(stream, scan_batch(scans))
-                    if not req["keep_capture"]:
-                        capture(False)
-                    data = {}
-                elif action == "record_cloud":
-                    if not capture(True):
-                        raise ValueError("VMR point cloud unavailable")
-                    data = {}
-                elif action in ("start_mapping", "delete_map", "load_map", "stop_mapping"):
-                    if navigation.goal:
-                        raise ValueError("Navigation active")
-                    if action == "start_mapping":
-                        if name in manager.get_map_list():
-                            raise ValueError("Map name already in use")
-                        info = manager.MapInfo()
-                        info.name = name
-                        error = manager.start_mapping(info)
-                        if error:
-                            raise ValueError(error)
-                        location.latest = None
-                        capture(True)
-                        data = {"status": "mapping", "map_name": name}
-                    elif action == "delete_map":
-                        active = manager.get_current_map_name()
-                        if not active or name == active:
-                            raise ValueError("Cannot delete the current map or delete while its identity is unknown")
-                        error = manager.delete_map(name)
-                        if error:
-                            raise ValueError(error)
-                        data = {"status": "deleted", "map_name": name}
-                    elif action == "stop_mapping":
-                        error = manager.stop_mapping()
-                        if error:
-                            raise ValueError(error)
-                        if not req["keep_capture"]:
-                            capture(False)
-                        data = {"status": "stopped", "map_name": name}
-                    else:
-                        if name not in manager.get_map_list():
-                            raise ValueError("Unknown chassis map")
-                        handle = manager.async_change_map(name)
-                        result = await handle.future
-                        if result.err_code or result.data:
-                            raise ValueError(result.err_message or str(result.data))
-                        location.latest = None
-                        data = {"status": "loaded", "map_name": name}
-                        for _ in range(50):
-                            if location.fresh() and manager.get_current_map_name() == name:
-                                break
-                            await asyncio.sleep(.2)
-                        else:
-                            data["warning"] = "Map loaded but localization not yet confirmed"
-                        emit(stream, {"state": "online" if location.fresh() else "partial", "map_name": manager.get_current_map_name(),
-                                      "localization": location.fresh()})
-                else:
-                    raise ValueError(f"Unknown command: {action}")
-                emit(stream, {"reply": req["id"], "result": data})
+                if not listening and localization.has_location_dev():
+                    localization.loc_state(self.location.receive)
+                    listening = True
+                data = self.snapshot()
             except Exception as exc:
-                emit(stream, {"reply": req["id"], "error": str(exc)})
-    finally:
-        if navigation.handle and not navigation.handle.future.done():
-            navigation.handle.cancel()
-        transport.close()
+                data = {"state": "unavailable", "message": str(exc)}
+            if self.scans.enabled:
+                data.update(self.scan_batch())
+            self.navigation.check_progress()
+            emit(self.stream, data)
+            await asyncio.sleep(1)
+
+    async def command(self, req):
+        manager, action, name = self.manager, req["action"], req.get("map_name")
+        if action == "list_maps":
+            return {"maps": manager.get_map_list()}
+        if action == "pose":
+            return {"map_name": name or manager.get_current_map_name(), "pose": pose_of(self.location)}
+        if action in ("navigate", "pause_nav", "resume_nav", "stop_nav"):
+            return await self.navigation.command(action, req)
+        if action == "record_cloud":
+            if not self.capture(True):
+                raise ValueError("VMR point cloud unavailable")
+            return {}
+        if action == "stop_record_cloud":
+            emit(self.stream, self.scan_batch())
+            if not req["keep_capture"]:
+                self.capture(False)
+            return {}
+        if self.navigation.goal:
+            raise ValueError("Navigation active")
+        if action == "load_map":
+            if name not in manager.get_map_list():
+                raise ValueError("Unknown chassis map")
+            handle = manager.async_change_map(name)
+            result = await handle.future
+            if result.err_code or result.data:
+                raise ValueError(result.err_message or str(result.data))
+            self.location.latest = None
+            reply = {"status": "loaded", "map_name": name}
+            for _ in range(50):
+                if self.location.fresh() and manager.get_current_map_name() == name:
+                    break
+                await asyncio.sleep(.2)
+            else:
+                reply["warning"] = "Map loaded but localization not yet confirmed"
+            emit(self.stream, self.snapshot())
+            return reply
+        if action == "start_mapping":
+            if name in manager.get_map_list():
+                raise ValueError("Map name already in use")
+            info = manager.MapInfo()
+            info.name = name
+            error, status = manager.start_mapping(info), "mapping"
+        elif action == "stop_mapping":
+            error, status = manager.stop_mapping(), "stopped"
+        elif action == "delete_map":
+            active = manager.get_current_map_name()
+            if not active or name == active:
+                raise ValueError("Cannot delete the current map or delete while its identity is unknown")
+            error, status = manager.delete_map(name), "deleted"
+        else:
+            raise ValueError(f"Unknown command: {action}")
+        if error:
+            raise ValueError(error)
+        if action == "start_mapping":
+            self.location.latest = None
+            self.capture(True)
+        elif action == "stop_mapping" and not req["keep_capture"]:
+            self.capture(False)
+        return {"status": status, "map_name": name}
 
 
-def scan_batch(scans):
-    points = b"".join(points for _, points in list(scans.frames.values()))
-    return {"scan": base64.b64encode(points).decode()}
-
-
-async def poll(manager, localization, location, scans, stream, navigation):
-    subscribed = False
-    while True:
-        try:
-            if not subscribed and localization.has_location_dev():
-                localization.loc_state(location.receive)
-                subscribed = True
-            name = manager.get_current_map_name()
-            pose = location.fresh()
-            data = {"state": "online" if pose else "partial", "map_name": name, "localization": pose}
-        except Exception as exc:
-            data = {"state": "unavailable", "message": str(exc)}
-        if scans.enabled:
-            data.update(scan_batch(scans))
-        navigation.check_progress()
-        emit(stream, data)
-        await asyncio.sleep(1)
-
-
-async def run(host, port, snapshots, resume_mapping):
-    import localization
+async def run(host, port, stream, resume_capture):
     import map_manager
     import py_client_common as rpc
 
@@ -288,15 +273,25 @@ async def run(host, port, snapshots, resume_mapping):
     try:
         if not map_manager.has_map_manager():
             raise ConnectionError("VMR map service unavailable")
-        location = LocationFeedback()
-        scans = MappingScan(location)
-        navigation = Navigation(map_manager, location, snapshots)
-        capture = asyncio.create_task(poll(map_manager, localization, location, scans, snapshots, navigation))
+        maps = VmrMaps(map_manager, LocationFeedback(), stream)
+        maps.capture(resume_capture)
+        reader = asyncio.StreamReader()
+        pipe, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+        poll = asyncio.create_task(maps.poll())
         try:
-            await serve_commands(map_manager, location, scans, snapshots, resume_mapping, navigation)
+            while raw := await reader.readline():
+                req = json.loads(raw)
+                try:
+                    reply = {"result": await maps.command(req)}
+                except Exception as exc:
+                    reply = {"error": str(exc)}
+                emit(stream, {"reply": req["id"], **reply})
         finally:
-            capture.cancel()
-            await asyncio.gather(capture, return_exceptions=True)
+            pipe.close()
+            poll.cancel()
+            if maps.navigation.handle and not maps.navigation.handle.future.done():
+                maps.navigation.handle.cancel()
+            await asyncio.gather(poll, return_exceptions=True)
     finally:
         rpc.close_client()
 
