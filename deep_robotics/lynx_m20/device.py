@@ -550,4 +550,7 @@ def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    if config.get("inspection_camera", {}).get("enabled") is True:
+        from inspection_camera import build as build_inspection_camera
+        plugins.append(build_inspection_camera(nodes, namespace, config["inspection_camera"]))
     return plugins
