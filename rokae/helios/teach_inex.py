@@ -41,7 +41,6 @@ class TeachSession:
         self.received = {}
         self.owned = False
         self.waypoint_motion_at = 0.0
-        self.on_joint = None
         self.tracking = None
 
     async def receive(self, timeout):
@@ -50,8 +49,6 @@ class TeachSession:
         if method in TOPICS:
             self.state[method] = msg["params"]
             self.received[method] = time.monotonic()
-            if method == JOINT and self.on_joint is not None:
-                self.on_joint(self.received[JOINT], self.angles())
             if method == PLAN:
                 planner = self.state[PLAN].get(self.group, {})
                 if planner.get("plan_mode") == 3 and planner.get("planner_state") in (1, 2):

@@ -3,7 +3,9 @@
 from contextlib import closing, contextmanager
 import json
 from pathlib import Path
+import queue
 import sqlite3
+import threading
 
 
 def label(value):
@@ -98,12 +100,64 @@ class TeachStore:
 
     @contextmanager
     def recording(self, side, name):
-        """Journal every accepted frame. A process exit leaves a readable partial recording."""
+        with self._recording_batches(side, name) as write:
+            yield lambda t, angles: write([(t, angles)])
+
+    @contextmanager
+    def buffered_recording(self, side, name):
+        frames = queue.Queue(maxsize=1024)
+        closing_writer = threading.Event()
+        errors = []
+        end_reason = []
+
+        def writer():
+            try:
+                with self._recording_batches(side, name) as write:
+                    while not closing_writer.is_set() or not frames.empty():
+                        try:
+                            batch = [frames.get(timeout=0.05)]
+                        except queue.Empty:
+                            continue
+                        while len(batch) < 128:
+                            try:
+                                batch.append(frames.get_nowait())
+                            except queue.Empty:
+                                break
+                        write(batch)
+                    if end_reason:
+                        raise end_reason[0]
+            except Exception as exc:
+                errors.append(exc)
+
+        def append(t, angles):
+            if errors:
+                raise RuntimeError(f"录制写盘失败：{errors[0]}")
+            try:
+                frames.put_nowait((t, angles))
+            except queue.Full:
+                raise RuntimeError("录制写盘队列已满，已中止采集") from None
+
+        worker = threading.Thread(target=writer, name="helios-recording-writer")
+        worker.start()
+        try:
+            yield append
+        except Exception as exc:
+            end_reason.append(exc)
+            raise
+        finally:
+            closing_writer.set()
+            worker.join()
+            if errors and (not end_reason or errors[0] is not end_reason[0]):
+                raise RuntimeError(f"录制写盘失败：{errors[0]}") from errors[0]
+
+    @contextmanager
+    def _recording_batches(self, side, name):
         with closing(self.connect()) as db:
             first = None
 
-            def append(t, angles):
+            def append(batch):
                 nonlocal first
+                origin = batch[0][0] if first is None else first
                 with db:
                     if first is None:
                         db.execute("BEGIN IMMEDIATE")
@@ -111,11 +165,9 @@ class TeachStore:
                             raise ValueError("同侧已有同名轨迹")
                         db.execute("INSERT INTO interrupted_recordings VALUES (?,?,?)",
                                    (side, name, "录制未正常结束"))
-                    offset = 0.0 if first is None else t - first
-                    db.execute("INSERT INTO recording_frames VALUES (?,?,?,?)",
-                               (side, name, offset, json.dumps(angles, allow_nan=False)))
-                if first is None:
-                    first = t
+                    db.executemany("INSERT INTO recording_frames VALUES (?,?,?,?)",
+                                   ((side, name, t - origin, json.dumps(q, allow_nan=False)) for t, q in batch))
+                first = origin
 
             try:
                 yield append

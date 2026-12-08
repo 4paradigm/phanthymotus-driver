@@ -506,11 +506,19 @@ def test_draft_after_process_interruption_is_readable(tmp_path):
     import sys
     database = tmp_path / "points.db"
     script = """
-import os,sys
+import os,sys,time
 from rokae.helios.teach_store import TeachStore
-with TeachStore(sys.argv[1]).recording('left','take') as append:
+store = TeachStore(sys.argv[1])
+with store.buffered_recording('left','take') as append:
     append(20., [1]*7)
     append(21., [3]*7)
+    deadline = time.monotonic() + 3
+    while True:
+        partial = store.partial_summary('left','take')
+        if partial and partial['samples'] == 2:
+            break
+        assert time.monotonic() < deadline
+        time.sleep(.01)
     os._exit(0)
 """
     subprocess.run([sys.executable, "-c", script, str(database)], check=True)
@@ -539,3 +547,39 @@ def test_rate_request_over_limit_keeps_previous_rate_and_stop_clears_pause(rig):
     with pytest.raises(ValueError, match="暂停"):
         call("resume", confirm=True)
     assert bundle.dispatch("point2point_teach", dict(action="begin_drag", side="left", confirm=True))["state"] == "dragging"
+
+
+def test_recording_uses_device_time_with_bursts_and_staggered_axes():
+    from rokae.helios.teach_tracking import RecordingFrames
+    frames = []
+    recording = RecordingFrames(1.0, lambda t, q: frames.append((t, q)))
+    tracking = ServoTracking("left", channel_catalog(), list(range(1, 8)))
+    tracking.recording = recording
+    # Three device samples arrive in one packet. Each axis has its own clock sample.
+    events = [{"channel_id": axis+1, "t_us": us+axis*1000,
+               "value": math.radians(30*((us+axis*1000)/1e6-1))}
+              for axis in range(7) for us in (1000000, 1100000, 1200000)]
+    tracking.ingest(events, 1.22)
+    assert tracking.error is None
+    assert [t for t,_ in frames] == pytest.approx([1.1, 1.2])
+    assert frames[0][1] == pytest.approx(pose(3))
+    recorded = Trajectory([(t-frames[0][0], q) for t,q in frames])
+    assert recorded.peak_speed() == pytest.approx(pose(30))
+
+
+def test_recording_missing_axis_refuses_before_drag(rig):
+    robot, _, _, call, _, _ = rig
+    robot.missing_axis = True
+    result = call("start_recording", confirm=True)
+    assert result["state"] == "error" and "jnt_pos_fb_2" in result["message"]
+    assert not any(m == "robot/set_motion_profile" for m, _ in robot.calls)
+    assert not call("list")["trajectories"]
+
+
+def test_recording_gap_preserves_per_axis_gap_guard():
+    from rokae.helios.teach_tracking import RecordingFrames
+    recorder = RecordingFrames(1.0, lambda *_: None)
+    for axis in range(7):
+        recorder.ingest(axis, 1.1, 3., 1.2)
+    with pytest.raises(ValueError, match="J3"):
+        recorder.ingest(2, 2.11, 3., 2.12)

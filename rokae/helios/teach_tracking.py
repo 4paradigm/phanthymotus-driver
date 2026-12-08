@@ -9,6 +9,47 @@ MAX_AGE_S = 0.2
 MAX_ERROR_DEG = 5.0
 
 
+class RecordingFrames:
+    """Reconstruct seven angles at J1 acquisition times inside the common sampling interval."""
+
+    def __init__(self, start, capture):
+        self.start = start
+        self.capture = capture
+        self.axes = [deque() for _ in range(7)]
+        self.latest = [start] * 7
+
+    def ingest(self, axis, stamp, angle, received):
+        if stamp < self.start:
+            return
+        if stamp - self.latest[axis] > 1 or received - stamp > 1:
+            raise ValueError(f"J{axis+1} 录制采样中断或过期")
+        self.latest[axis] = stamp
+        self.axes[axis].append((stamp, angle))
+
+    def flush(self, now):
+        if now - min(self.latest) > 1:
+            raise ValueError("录制期间七轴反馈中断")
+        reference, *others = self.axes
+        while reference:
+            stamp, angle = reference[0]
+            if any(not axis or axis[-1][0] < stamp for axis in others):
+                return
+            reference.popleft()
+            if any(axis[0][0] > stamp for axis in others):
+                continue
+            pose = [angle]
+            for axis in others:
+                while len(axis) > 1 and axis[1][0] <= stamp:
+                    axis.popleft()
+                t0, q0 = axis[0]
+                if t0 == stamp:
+                    pose.append(q0)
+                else:
+                    t1, q1 = axis[1]
+                    pose.append(q0 + (q1-q0) * ((stamp-t0)/(t1-t0)))
+            self.capture(stamp, pose)
+
+
 class ServoTracking:
     def __init__(self, side, catalog, active):
         ids = {c["name"]: c["id"] for c in catalog}
@@ -22,6 +63,7 @@ class ServoTracking:
         self.times = [0.0] * 7
         self.angles = [0.0] * 7
         self.targets = deque()
+        self.recording = None
         self.pending = None
         self.error = None
 
@@ -59,8 +101,20 @@ class ServoTracking:
                 continue
             self.times[axis] = stamp
             self.angles[axis] = math.degrees(angle)
+            if self.recording is not None:
+                try:
+                    self.recording.ingest(axis, stamp, self.angles[axis], received)
+                except ValueError as exc:
+                    self.error = str(exc)
+                    return
             if self.pending is not None:
                 self.pending.append((axis, stamp, self.angles[axis]))
+
+        if self.recording is not None and not self.error:
+            try:
+                self.recording.flush(received)
+            except (RuntimeError, ValueError) as exc:
+                self.error = str(exc)
 
     def begin(self):
         self.pending = []

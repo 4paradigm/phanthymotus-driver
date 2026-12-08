@@ -9,6 +9,7 @@ from .arm_teach import TeachingCard, number
 from .teach_inex import PART, PLAN, PLAY_TIMEOUT, TOPICS
 from .teach_servo import PERIOD, native_servo
 from .teach_store import label
+from .teach_tracking import RecordingFrames
 from .trajectory_data import MAX_RECORD_S, RATES, Trajectory, distance, trim_edges
 
 
@@ -146,42 +147,44 @@ class TrajectoryTeach(TeachingCard):
         return self.launch(action, side, play)
 
     async def record(self, session, name, report):
-        with self.store.recording(session.side, name) as append:
-            return await self.collect(session, name, report, append)
-
-    async def collect(self, session, name, report, append):
+        tracking = await session.enable_servo_tracking()
+        if self.cancelled.is_set():
+            return {"state": "cancelled"}
         samples = []
-        started = time.monotonic()
+        with self.store.buffered_recording(session.side, name) as append:
+            def capture(stamp, angles):
+                append(stamp, angles)
+                samples.append((stamp, angles))
 
-        def capture(t, angles):
-            if samples and t - samples[-1][0] > 1:
-                raise RuntimeError("录制期间关节反馈中断")
-            append(t, angles)
-            samples.append((t, angles))
-
-        async with session.drag_mode():
-            session.on_joint = capture
-            try:
-                await session.refresh()
-                session.motor_ready()
-                report("recording", name=name, samples=len(samples), elapsed_s=0)
-                updated = time.monotonic()
-                while not self.cancelled.is_set():
-                    await session.refresh()
-                    session.motor_ready()
-                    now = time.monotonic()
-                    if now - started >= MAX_RECORD_S:
-                        raise TimeoutError("录制超过 5 分钟，已结束拖动，请分段录制")
-                    if now - updated >= 0.25:
-                        report("recording", samples=len(samples), elapsed_s=round(now - started, 2))
-                        updated = now
-            finally:
-                session.on_joint = None
+            async with session.drag_mode():
+                started = time.monotonic()
+                recording = RecordingFrames(started, capture)
+                tracking.recording = recording
+                try:
+                    updated = started
+                    while not self.cancelled.is_set():
+                        await session.refresh()
+                        session.motor_ready()
+                        now = time.monotonic()
+                        if tracking.error:
+                            raise RuntimeError(tracking.error)
+                        recording.flush(now)
+                        if now - started >= MAX_RECORD_S:
+                            raise TimeoutError("录制超过 5 分钟，已结束拖动，请分段录制")
+                        if samples and (updated == started or now - updated >= 0.25):
+                            report("recording", name=name, samples=len(samples), elapsed_s=round(now - started, 2))
+                            updated = now
+                finally:
+                    tracking.recording = None
         if not self.save_recording:
             self.store.mark_interrupted(session.side, name, "操作已中止")
             return {"state": "cancelled", "name": name, "complete": False, "samples": len(samples)}
-        kept = trim_edges(samples)
-        trace = Trajectory(kept)
+        try:
+            kept = trim_edges(samples)
+            trace = Trajectory(kept)
+        except ValueError as exc:
+            self.store.mark_interrupted(session.side, name, str(exc))
+            raise
         with self.lock:
             if not self.save_recording:
                 self.store.mark_interrupted(session.side, name, "操作已中止")
