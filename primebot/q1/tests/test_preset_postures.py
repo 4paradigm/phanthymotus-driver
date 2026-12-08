@@ -4,6 +4,7 @@ import sys
 import threading
 import time
 import unittest
+from glob import has_magic
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -76,10 +77,15 @@ class PresetTests(unittest.TestCase):
                 continue  # Stage artifacts are not build-context files.
             for source in (token for token in tokens[:-1] if not token.startswith("--")):
                 relative = Path(source)
-                root = extras.get(relative.parts[0])
-                path = root.joinpath(*relative.parts[1:]) if root else driver / relative
+                extra = extras.get(relative.parts[0])
+                context_root = extra.parent if extra else driver
                 with self.subTest(source=source):
-                    self.assertTrue(path.exists(), str(path))
+                    if has_magic(source):
+                        self.assertTrue(any(path.is_file() for path in context_root.glob(source)),
+                                        f"No files match COPY source {source!r}")
+                    else:
+                        path = context_root / relative
+                        self.assertTrue(path.exists(), str(path))
 
     def test_factory_catalog_and_bumi_card_contract(self):
         card = PresetPosturesCard("test", None, 93)
