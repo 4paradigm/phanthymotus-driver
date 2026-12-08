@@ -312,6 +312,15 @@ class M20LocoServoPlugin:
         """把通过检查的六维值交给原生 Cmd=21 流（不是裸帧，见 open_servo_stream）。"""
         if self._dry_run:
             return
+        # 姿态闸门必须每帧都过一遍，不能只在 start 时过：start 时站着不代表现在还站着。
+        # 机器人中途 lie / 急停 / 原生通道被关掉时，策略仍在按 20 Hz 发新指令，
+        # 这里若不拦，已经在跑的流会继续给不可运动的底盘写速度。
+        gate = self._live_gate_error()
+        if gate:
+            self._refused += 1
+            self._hold()
+            self._publish_event("loco_servo_gate_refused", code=gate, input=self._topic)
+            return
         payload = spec.native_axis_payload(values)
         try:
             self.nodes.open_servo_stream(spec.NATIVE_AXIS_COMMAND, payload)

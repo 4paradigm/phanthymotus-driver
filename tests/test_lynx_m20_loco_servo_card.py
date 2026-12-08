@@ -243,6 +243,33 @@ class PluginTests(unittest.TestCase):
         tick_callback()
         self.assertEqual(["loco_servo_silence"], nodes.stopped)
 
+    def test_posture_change_after_start_stops_the_stream(self):
+        """start 时站着不代表现在还站着：闸门必须每帧过，不能只在 start 过。"""
+        plugin, nodes = self.make_plugin()
+        plugin.dispatch("start", {"input_topic": "/ctrl", "dry_run": False, "confirm": True})
+        plugin._on_message(_StringMessage(command_message()))
+        self.assertEqual(1, len(nodes.stream_calls))
+
+        nodes.motion_state = 4  # lie：策略还在按 20 Hz 发指令，但底盘已经不能动
+        plugin._on_message(_StringMessage(command_message(seq=2)))
+        self.assertEqual(1, len(nodes.stream_calls), "姿态变了就不能再写流")
+        self.assertIsNone(nodes.active_stream, "已有流必须被停掉，而不是留在那儿")
+        self.assertIn("loco_servo_silence", nodes.stopped)
+        self.assertGreaterEqual(plugin.dispatch("info", {})["refused"], 1)
+        self.assertIn("loco_servo_gate_refused", [event for event, _ in nodes.events])
+
+    def test_native_channel_disabled_mid_stream_stops_the_stream(self):
+        plugin, nodes = self.make_plugin()
+        plugin.dispatch("start", {"input_topic": "/ctrl", "dry_run": False, "confirm": True})
+        plugin._on_message(_StringMessage(command_message()))
+        self.assertEqual(1, len(nodes.stream_calls))
+
+        nodes.native.enabled = False
+        plugin._on_message(_StringMessage(command_message(seq=2)))
+        self.assertEqual(1, len(nodes.stream_calls))
+        self.assertIsNone(nodes.active_stream)
+        self.assertEqual("NATIVE_DISABLED", nodes.events[-1][1]["code"])
+
     def test_timer_failure_refuses_start(self):
         nodes = FakeNodes()
 

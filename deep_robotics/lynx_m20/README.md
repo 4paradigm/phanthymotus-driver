@@ -39,7 +39,8 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 - **输入**：`topic_in: control/velocity`，话题由 `start` 的 `input_topic` 指定，约定 `motus.control/1` twist 六维 `[vx, vy, vz, wx, wy, wz]`。descriptor 在 `info().control_interface` 声明。
 - **速度空间**：M20 原生 Cmd=21 是归一化轴（X/Y/Yaw ∈ [-1,1]），供应商未提供实测 m/s 标定，因此 descriptor 用 `normalised` 单位、vz/wx/wy 锁零，**不虚构 SI 速度**。加速度步长是保守估计，需真机标定。
 - **安全**：`dry_run` 默认 `true`（只检查计数、不驱动底盘）；切实时必须 `config {"dry_run": false, "confirm": true}` 显式确认。静默 0.5 s（`velocity_command_timeout`）由共享 `ControlSink` 看门狗触发 `_hold`，连续多次静默升级为 abort。
-- **实时控制还有一道硬件闸门**：`confirm=true` 只是调用方的自我声明，不是机器人的姿态。`start` 走实时模式、以及运行中 `config` 从空跑切实时，都要先看 `/MOTION_INFO` 的运动状态：只有 `stand`(1) 与 `rl_control`(17) 放行；趴下(4)、急停(2)、`idle`(0)、**读不到状态**、`basic_server.enabled=false` 一律拒绝（`MOTION_NOT_PERMITTED` / `MOTION_STATE_UNKNOWN` / `NATIVE_DISABLED`），切实时被拒时保持空跑。说不出机器人现在什么姿势，就不给它开 Cmd=21。
+- **实时控制还有一道硬件闸门**：`confirm=true` 只是调用方的自我声明，不是机器人的姿态。`start` 走实时模式、运行中 `config` 从空跑切实时、**以及每一帧真正下发的指令**，都要先看 `/MOTION_INFO` 的运动状态：只有 `stand`(1) 与 `rl_control`(17) 放行；趴下(4)、急停(2)、`idle`(0)、**读不到状态**、`basic_server.enabled=false` 一律拒绝（`MOTION_NOT_PERMITTED` / `MOTION_STATE_UNKNOWN` / `NATIVE_DISABLED`），切实时被拒时保持空跑。说不出机器人现在什么姿势，就不给它开 Cmd=21。
+- 闸门按帧检查而不是只在启动时检查，是因为 `start` 时站着不代表之后还站着：机器人中途趴下或被急停时，上游策略仍在按 20 Hz 发报文，只在启动时检查的话这些指令会继续写进已经在跑的流。现在 `_apply()` 每帧先过闸门，被拒时把已有流停掉、计数 `refused`、并播 `loco_servo_gate_refused` 事件（带 `code`），不会静默继续驱动。
 - **恢复会报事件**：暂停/看门狗停流之后，第一帧让底盘重新动起来时发一条 `loco_servo_motion_resumed`（只发状态转移那一次，不是每帧），避免「被停住的底盘悄悄又动了」。
 - **看门狗有自己的时钟**：`ControlSink.tick()` 由挂在 core 节点上的定时器驱动（周期 = 看门狗/2，250 ms），**不依赖新报文**。报文一停就没有回调，若只靠 `_on_message` 调 `tick()`，看门狗永远不触发——速度会一直保持下去。定时器创建失败时 `start` 直接拒绝，不上线一个「报文停了还在走」的底盘卡。
 - **停止走 Cmd=21 流，不是裸帧**：接受的指令经 `M20Nodes.open_servo_stream()` 写进既有 20 Hz 原生流（同一路流内更新目标值，不重启流），停止由 `M20Nodes.close_servo_stream()` → `stop_velocity()` 用**同一路 Cmd=21 发三帧零**。直接发裸帧会绕过 `native_velocity_command` 的跟踪，回落成 Cmd=25，零帧停不住 Cmd=21。
