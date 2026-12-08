@@ -127,10 +127,21 @@ class BatterySpecTests(unittest.TestCase):
         self.assertEqual(-20.0, first["current_a"])
         self.assertEqual(31, first["temperature_c"])
 
-    def test_soh_is_derived_from_capacity_but_never_invented(self):
+    def test_soh_is_never_inferred_from_remaining_capacity(self):
+        # remaining/nominal 是「还有多少电」，比例是 SOC 而不是 SOH。拿它当 SOH
+        # 会把一个正常放电的电池报成健康度八成，所以 SOH 只能来自显式字段。
         record = {"SOC": 90, "voltage": 3000, "remaining_capacity": 900, "nominal_capacity": 1000}
-        self.assertEqual(90, battery_spec.parse_battery(record)["soh"])
-        self.assertIsNone(battery_spec.parse_battery({"voltage": 3000})["soh"])
+        self.assertIsNone(battery_spec.parse_battery(record)["soh"])
+        self.assertEqual(90, battery_spec.parse_battery(record)["soc"])
+        explicit = dict(record, SOH=96)
+        self.assertEqual(96, battery_spec.parse_battery(explicit)["soh"])
+
+    def test_soc_falls_back_to_the_capacity_ratio(self):
+        # 没给 SOC 时，remaining/nominal 才是它该用的地方。
+        record = {"voltage": 3000, "remaining_capacity": 750, "nominal_capacity": 1000}
+        parsed = battery_spec.parse_battery(record)
+        self.assertEqual(75.0, parsed["soc"])
+        self.assertIsNone(parsed["soh"])
 
     def test_discharge_power_ignores_charging_and_keeps_accumulated_energy(self):
         power = battery_spec.BatteryPower()

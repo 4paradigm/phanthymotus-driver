@@ -37,6 +37,7 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 独立 sensor 卡 `battery`，轮询 `native_device_status`（Type 1002 Cmd 5）的双电池字段，不控制机器人。
 
 - 字段：双电池 SOC / 电压 / 电流 / 温度 / SOH / 循环，包电压校验、瞬时放电功率、180 秒时间加权平均功率、累计放电能量、剩余续航估算。
+- SOH **只认消息里显式的字段**（`SOH`/`soh`/`health`），缺了就是 null。`remaining_capacity / nominal_capacity` 算出来的是 SOC（还剩百分之几）而不是 SOH（衰减到标称容量的百分之几），拿它兜底等于把正常放电的电池报成健康度八成；这两个字段只在没给 SOC 时用来推 SOC。
 - `start` 启动 1 Hz 原生轮询（`generation` 防 stop→start 双线程发布）；`stop` 停轮询；`dispatch("battery")` 立即读一次。
 - 能量积分步长跟着 `poll_interval_s` 走（`BatteryPower(max_gap_s=周期 × 2)`），不是写死的小常量：轮询周期可在 0.2–5 s 之间配，用固定步长卡 1 Hz 的相邻样本会把每一拍都判成断流，累计能量、平均功率、续航就永远是空的。超过两倍周期的间隔才算真断流，那一段不参与积分。
 - 一次 `1002/5` 最长 1.5 s，`stop` 只等 1 s：读到一半被 `stop` 或下一次 `start` 顶掉时，这一拍既不写回快照也不发布，避免「已经报 idle 还在发样本」。

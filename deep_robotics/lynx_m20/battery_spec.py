@@ -132,9 +132,13 @@ def parse_battery(record):
         soc = None
     if soh is not None and not 0 < soh <= 100:
         soh = None
-    if soh is None and remaining_raw is not None and nominal_raw and nominal_raw > 0:
-        candidate = remaining_raw / nominal_raw * 100
-        soh = candidate if 0 < candidate <= 100 else None
+    # remaining_capacity / nominal_capacity 是「当前电量 / 标称容量」，这个比例
+    # 反映的是 SOC（还剩百分之几），不是 SOH（电池衰减到标称的百分之几）。
+    # 拿它兜底 SOH，等于把「电量剩八成」标成「健康度八成」，是把一个正常放电的
+    # 电池报成报废。SOH 只能来自消息里显式给的字段，否则如实为 null。
+    if soc is None and remaining_raw is not None and nominal_raw and nominal_raw > 0:
+        ratio = remaining_raw / nominal_raw * 100
+        soc = ratio if 0 <= ratio <= 100 else None
 
     cell_voltages = _first_numbers(_pick(record, "cell_voltages"))
     # 有些实现把电池温度放成列表；取第一个有效值作为主温度。
