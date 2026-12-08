@@ -230,10 +230,10 @@ class _RosTransport:
                     transform_source = "configured_camera_tf_assumed_coincident_mount"
                 position = _transform_point(base_from_mount, camera_point)
         except TransformException as exc:
-            raise MotionError(
-                "CAMERA_TF_UNAVAILABLE",
+            self.node.get_logger().warning(
                 f"TF {target} <- {source} at depth stamp {stamp.nanoseconds} ns: {type(exc).__name__}: {exc}",
-            ) from exc
+            )
+            raise MotionError("CAMERA_TF_UNAVAILABLE", "Camera-to-base_link transform unavailable") from exc
         state = "located" if transform_source == "tf" else "estimated"
         return {"state": state, "frame_id": FRAME, "point": dict(zip("xyz", map(float, position))),
                 "depth_m": float(point[2]), "pixel": dict(zip(("u", "v"), pixel)),

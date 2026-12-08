@@ -140,6 +140,7 @@ class ArmPoseTests(unittest.TestCase):
 
     def test_locate_xy_returns_a_base_link_point_without_motion(self):
         transport = arm_pose._RosTransport.__new__(arm_pose._RosTransport)
+        transport.node = Mock()
         transport._camera_lock = threading.Lock()
         stamp = SimpleNamespace(nanoseconds=123)
         header = SimpleNamespace(frame_id="color_optical_frame", stamp=stamp)
@@ -237,9 +238,11 @@ class ArmPoseTests(unittest.TestCase):
             ])
             transport._tf.lookup_transform.side_effect = [DisconnectedTF(), LookupError("missing head transform")]
             error = card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
-            self.assertEqual(error["error_code"], "CAMERA_TF_UNAVAILABLE")
-            self.assertIn("base_link <- head_rs_link at depth stamp 123 ns", error["message"])
-            self.assertIn("LookupError: missing head transform", error["message"])
+            self.assertEqual(error, {"state": "error", "error_code": "CAMERA_TF_UNAVAILABLE",
+                                     "message": "Camera-to-base_link transform unavailable"})
+            transport.node.get_logger.return_value.warning.assert_called_with(
+                "TF base_link <- head_rs_link at depth stamp 123 ns: LookupError: missing head transform"
+            )
             transport._depth = depth, time.monotonic() - 2
             self.assertEqual(card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})["error_code"],
                              "DEPTH_UNAVAILABLE")
