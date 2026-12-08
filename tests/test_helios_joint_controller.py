@@ -180,7 +180,11 @@ def test_native_stop_does_not_release_a_nonempty_queue_or_replay_over_websocket(
     asyncio.run(check())
 
 
-def test_controller_holds_nonpreemptive_session_and_closes_loopback_transport():
+def test_controller_holds_nonpreemptive_session_and_closes_loopback_transport(monkeypatch):
+    monkeypatch.delenv("HELIOS_INEX_NATIVE_MOTION", raising=False)
+    assert InexJointController("ws://127.0.0.1:8888/ws").native
+    monkeypatch.setenv("HELIOS_INEX_NATIVE_MOTION", "0")
+
     async def check():
         requests = []
         heartbeat = asyncio.Event()
@@ -222,6 +226,7 @@ def test_controller_holds_nonpreemptive_session_and_closes_loopback_transport():
         await site.start()
         port = runner.addresses[0][1]
         control = InexJointController(f"ws://127.0.0.1:{port}/ws")
+        assert not control.native
         try:
             await asyncio.to_thread(control.acquire, "left")
             try:

@@ -18,7 +18,7 @@
 
 越疆的运动命令可以逐次传加速度；iNex SDK 的 `LoadJointWaypointsReq` 只有 `speed_scale`，没有单次加速度字段。iNex 的关节运动指南也明确说单段 PTP 的加速度和 jerk 由 `motion_params.yaml` 管理。因此画布不提供加速度输入，直接调用时也会拒绝该字段，不修改控制器全局配置。
 
-`joint_controller.py` 使用 iNex HMI WebSocket（与状态流相同的部署地址）。卡片获取非抢占的 iNex 控制权，要求选择的手臂已由操作者在 HMI 准备好，同时检查急停、上电、规划器状态、实测位置/速度及七轴软限位。绝对和相对动作各加载一个关节目标并单次执行。暂停使用按臂 `robot/halt`，继续调用 `robot/resume_joint_waypoint_path` 恢复同一个队列。停止使用按臂制动、确认停稳、`plan/cancel` 和新的停稳反馈；取消拒绝、反馈缺失或控制权丢失时不会回报成功，也不会退回整机 `robot/stop_motion`。
+`joint_controller.py` 使用 iNex WebSocket 获取非抢占控制权和实时状态，默认用原生 SDK 下发单臂运动。卡片要求选择的手臂已由操作者在 HMI 准备好，同时检查急停、上电、规划器状态、实测位置/速度及七轴软限位。绝对和相对动作各加载一个关节目标并单次执行。暂停使用按臂 `robot/halt`，继续调用 `robot/resume_joint_waypoint_path` 恢复同一个队列。停止使用按臂制动、确认停稳、`plan/cancel` 和新的停稳反馈；取消拒绝、反馈缺失或控制权丢失时不会回报成功，也不会退回整机 `robot/stop_motion`。
 
 iNex 后端默认启用，单卡 `start` 返回 `ready`；Driver / 卡片启动本身不连接运动会话，不会让手臂运动。仅做静态联调时，可在部署环境显式设置 `HELIOS_JOINT_MOVE_ENABLED=0`，此时仍可查看表单，`start` 返回 `unavailable`。
 
@@ -28,11 +28,11 @@ iNex 后端默认启用，单卡 `start` 返回 `ready`；Driver / 卡片启动�
 
 本实现已离线验证，尚未在真机验证。现场应确认当前 HMI 会话可执行选定分区的续跑和 `plan/cancel`，以及接受取消后不再保留原队列。真实协议拒绝时不得将卡片结果记为停止成功。
 
-### 原生 SDK 运动测试模式
+### 默认原生 SDK 运动通道
 
-在已有 Compose 文件后叠加 [`deploy/compose.inex-native.yml`](deploy/compose.inex-native.yml)，使用机身上已安装的 iNex SDK。该模式在同一控制会话中改用原生 SDK 加载、启动、制动、续跑和取消单臂队列，并在取消成功后用原生 `plan/query_status` 确认该臂处于 IDLE、模式为 0 且队列条数为 0。关节实测反馈、急停、运动档位准备和非抢占租约仍由 iNex WebSocket 提供，不要求打开网页。SDK 超时或退出不自动重发原命令，也不切换到 WebSocket 重发。默认 Bot 部署仍使用原有 WebSocket 运动通道。
+标准部署和 Bot `Try it` 默认使用机身上的 iNex SDK，无需额外 Compose 文件。原生 SDK 负责加载、启动、制动、续跑和取消单臂队列，并在取消成功后用原生 `plan/query_status` 确认该臂处于 IDLE、模式为 0 且队列条数为 0。关节实测反馈、急停、运动档位准备和非抢占租约仍由 iNex WebSocket 提供，不要求打开网页。SDK 超时或退出不自动重发原命令，也不切换到 WebSocket 重发。启动日志中的 `motion_transport=native-sdk` 表示已选择该通道，实际 SDK 会话在收到动作后才建立。
 
-该模式仅在独占测试窗口启用：Driver 保留并检查 HMI 租约，但原生客户端之间是否受同一仲裁尚未验证。请确保没有其他原生运动客户端、示教或遥控同时运行。SDK 和机身标识均只读挂载，路径可分别用 `HELIOS_INEX_SDK_DIR`、`HELIOS_INEX_MACHINE_ID_FILE` 覆盖。
+在独占测试窗口进行运动验收：Driver 保留并检查 HMI 租约，但原生客户端之间是否受同一仲裁尚未验证。请确保没有其他原生运动客户端、示教或遥控同时运行。SDK 目录和机身标识默认从 `/opt/phanthy-motus/vendor/inex-sdk` 和 `/opt/inex/config/machine_id` 只读挂载，路径可分别用 `HELIOS_INEX_SDK_DIR`、`HELIOS_INEX_MACHINE_ID_FILE` 覆盖。宿主机须存在这两个路径，缺少时部署不会创建空目录。可显式设置 `HELIOS_INEX_NATIVE_MOTION=0` 选择旧 WebSocket 通道。
 
 ## 数据与单位
 

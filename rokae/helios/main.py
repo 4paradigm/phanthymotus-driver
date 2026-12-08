@@ -59,7 +59,9 @@ def main():
         spin = threading.Thread(target=executor.spin, daemon=True)
         spin.start()
         start_registration(port, config, "rokae-helios-driver")
-        print(f"[helios] MCP listening on 127.0.0.1:{port}; joint_move enabled={arm_control is not None}", flush=True)
+        motion = "disabled" if arm_control is None else ("native-sdk" if arm_control.native else "websocket")
+        print(f"[helios] MCP listening on 127.0.0.1:{port}; joint_move enabled={arm_control is not None}; "
+              f"motion_transport={motion}", flush=True)
         server.serve_forever()
     finally:
         executor.shutdown()

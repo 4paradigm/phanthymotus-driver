@@ -322,7 +322,7 @@ class InexJointController:
 
     def __init__(self, url):
         self.url = validate_url(url)
-        self.native = os.environ.get("HELIOS_INEX_NATIVE_MOTION") == "1"
+        self.native = os.environ.get("HELIOS_INEX_NATIVE_MOTION", "1") == "1"
         self._session = self._loop = self._thread = self._side = None
 
     def acquire(self, side):

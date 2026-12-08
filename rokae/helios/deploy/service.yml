@@ -50,8 +50,21 @@ rokae-helios:
       read_only: true
       bind:
         create_host_path: false
+    - type: bind
+      source: ${HELIOS_INEX_SDK_DIR:-/opt/phanthy-motus/vendor/inex-sdk}
+      target: /opt/helios-inex-sdk
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${HELIOS_INEX_MACHINE_ID_FILE:-/opt/inex/config/machine_id}
+      target: /opt/helios-machine-id
+      read_only: true
+      bind:
+        create_host_path: false
   environment:
     - HELIOS_JOINT_MOVE_ENABLED=${HELIOS_JOINT_MOVE_ENABLED:-1}
+    - HELIOS_INEX_NATIVE_MOTION=${HELIOS_INEX_NATIVE_MOTION:-1}
     - AGENT_CORE_CA_CERT=${AGENT_CORE_CA_CERT:-/run/helios-core-ca/cert.pem}
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
