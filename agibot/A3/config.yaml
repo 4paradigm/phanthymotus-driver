@@ -1,4 +1,7 @@
 mcp_port: 15719
+# All Motus arm writers on this host must use the same shared inode.
+# Advisory locking does not control vendor/external publishers.
+arm_output_lock: /opt/phanthy-motus/data/a3-arm-output.lock
 # Explicit, not blank: a blank value falls back to socket.gethostname(), which under Docker
 # is the container's random hex short ID -- ROS topic names cannot start with a digit, so
 # roughly 5/8 of container (re)starts crashed on the very first create_publisher() call

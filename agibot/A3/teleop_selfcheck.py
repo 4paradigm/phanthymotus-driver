@@ -47,6 +47,8 @@ def check(*, image=False):
             "python": platform.python_version(), "numpy": numpy.__version__,
             "pinocchio": pinocchio.__version__, "model_sha256": kinematics.descriptor()["model_sha256"],
             "joint_count": len(result.joints), "child_reaped": True,
+            "model_variant": kinematics.descriptor()["variant"],
+            "source_model_sha256": kinematics.descriptor()["source_model_sha256"],
             "ros_import_checked": image, "robot_connected": False, "output_active": False}
 
 

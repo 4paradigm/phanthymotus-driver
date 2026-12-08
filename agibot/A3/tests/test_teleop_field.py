@@ -1,5 +1,6 @@
 """Recorded A3 field regression: do not confuse a bounded rejection with success."""
 import json
+import copy
 from pathlib import Path
 import sys
 import unittest
@@ -15,20 +16,41 @@ class FieldTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.sample = json.loads(Path(__file__).with_name("field_ik_sample.json").read_text())
+        cls.recorded = copy.deepcopy(cls.sample)
         cls.kin = A3Kinematics()
+        from agibot.A3.teleop_kinematics import JOINT_NAMES, MODEL
+        cls.legacy = [ArmChain(str(MODEL.with_name("a3_ultra.urdf")),
+            tip_link=f"{side}_hand_palm_Link", joint_names=JOINT_NAMES[i*7:(i+1)*7])
+            for i, side in enumerate(("left", "right"))]
+        # Historical targets used the old palm frame. Convert via wrist pose,
+        # never compare the old quaternion directly to a T3D0 palm target.
+        import pinocchio as pin
+        def pose(value):
+            return pin.SE3(pin.Quaternion(value[6], *value[3:6]).matrix(), np.array(value[:3]))
+        for i, old_chain in enumerate(cls.legacy):
+            # left chain geometry is identical; right elbow differs 0.5mm.
+            # The fixed local frame relation is computed at the wrist directly.
+            old_joint = pin.SE3(pin.rpy.rpyToMatrix(np.array([3.14 if i==0 else -3.14, 0., -1.57 if i==0 else 1.5708])),
+                                np.array([.08, 0., 0.]))
+            new_joint = pin.SE3(np.eye(3), np.array([.048, 0., 0.]))
+            mapped = pose(cls.recorded["targets"][i])*old_joint.inverse()*new_joint
+            quaternion = pin.Quaternion(mapped.rotation)
+            cls.sample["targets"][i] = mapped.translation.tolist()+[quaternion.x, quaternion.y, quaternion.z, quaternion.w]
 
     def test_original_algorithm_reproduces_field_failure(self):
-        d = self.sample
+        d = self.recorded
         q, position, rotation, _ = ArmChain.solve(
-            self.kin.chains[0], d["targets"][0], d["seed"][:7], extra=d["waist"])
+            self.legacy[0], d["targets"][0], d["seed"][:7], extra=d["waist"])
         self.assertAlmostEqual(position, .013772820597011112, places=7)
         self.assertAlmostEqual(rotation, .03009915624015128, places=7)
         self.assertAlmostEqual(max(abs(a-b) for a, b in zip(q, d["seed"][:7])),
                                .7261675675349825, places=7)
 
     def test_recorded_fk_matches_actual_measurement(self):
-        d = self.sample
-        np.testing.assert_allclose(self.kin.forward(d["seed"], waist=d["waist"]),
+        d = self.recorded
+        old_fk = [chain.forward(d["seed"][i*7:(i+1)*7], extra=d["waist"])
+                  for i, chain in enumerate(self.legacy)]
+        np.testing.assert_allclose(old_fk,
                                    d["measured_palms"], atol=1e-9)
 
     def test_zero_delta_at_field_pose_has_zero_joint_change(self):

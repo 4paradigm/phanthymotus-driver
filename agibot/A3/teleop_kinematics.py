@@ -17,8 +17,10 @@ from .teleop_local_ik import LocalArmChain
 from common.control.rotation import angle_between, slerp_limit
 
 
-MODEL = Path(__file__).resolve().parent / "resource" / "a3_ultra.urdf"
-MODEL_SHA256 = "b4c1c9161f919e12f1be480d2eb41bbc5076669843ac41e3ff60dda299209cc1"
+MODEL = Path(__file__).resolve().parent / "resource" / "a3_ultra_t3d0_arms.urdf"
+MODEL_SHA256 = "f487dff52faf527bf2d0a926a7e1b3d2779777be810678c846daee5a8707261e"
+SOURCE_MODEL_SHA256 = "051ac9ffc2fb6c66197fe0c220e474ec73bb5d889e085eba453965c395b8a99d"
+TIP_FRAMES = ("left_palm_Link", "right_palm_Link")
 ARM_SUFFIXES = ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow",
                 "wrist_roll", "wrist_pitch", "wrist_yaw")
 JOINT_NAMES = tuple(f"{side}_{name}_joint" for side in ("left", "right") for name in ARM_SUFFIXES)
@@ -67,7 +69,7 @@ class A3Kinematics:
             raise ValueError("a3_model_hash_mismatch")
         root = ET.fromstring(raw)
         joints = {joint.attrib["name"]: joint for joint in root.findall("joint")}
-        if root.attrib.get("name") != "A3_ULTRA_T2D5":
+        if root.attrib.get("name") != "A3_ULTRA_T3D0":
             raise ValueError("a3_model_variant_mismatch")
         self.limits = []
         for name, (lower, upper) in zip(JOINT_NAMES, POSITION_LIMITS):
@@ -83,7 +85,7 @@ class A3Kinematics:
         parents = {j.find("child").get("link"): j for j in joints.values()}
         self.reach = []
         for side in ("left", "right"):
-            link, length = f"{side}_hand_palm_Link", 0.
+            link, length = f"{side}_palm_Link", 0.
             while True:
                 joint = parents[link]
                 if joint.get("name") == f"{side}_shoulder_pitch_joint":
@@ -93,13 +95,14 @@ class A3Kinematics:
                 length += math.sqrt(sum(v*v for v in xyz))
                 link = joint.find("parent").get("link")
             self.reach.append(length)
-        self.chains = tuple(LocalArmChain(str(MODEL), tip_link=f"{side}_hand_palm_Link",
+        self.chains = tuple(LocalArmChain(str(MODEL), tip_link=TIP_FRAMES[index],
                                    joint_names=JOINT_NAMES[index*7:(index+1)*7])
                             for index, side in enumerate(("left", "right")))
 
     def descriptor(self):
-        return {"model_sha256": MODEL_SHA256, "base_frame": "pelvis_link",
-                "tip_frames": ["left_hand_palm_Link", "right_hand_palm_Link"],
+        return {"model_sha256": MODEL_SHA256, "source_model_sha256": SOURCE_MODEL_SHA256,
+                "variant": "A3_ULTRA_T3D0", "base_frame": "pelvis_link",
+                "tip_frames": list(TIP_FRAMES),
                 "joint_names": list(JOINT_NAMES), "units": {"position": "m", "angle": "rad"},
                 "quaternion_order": "xyzw", "offline_only": True, "tcp_verified": False,
                 "collision_checked": False, "solver": "pinocchio_bounded_clik"}

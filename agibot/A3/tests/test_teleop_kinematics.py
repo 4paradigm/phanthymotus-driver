@@ -14,7 +14,7 @@ def xml_fk(q, waist, side):
     """Independent URDF transform product; does not call Pinocchio or ArmChain."""
     root = ET.parse(MODEL).getroot()
     parents = {j.find("child").get("link"): j for j in root.findall("joint")}
-    chain, link = [], f"{side}_hand_palm_Link"
+    chain, link = [], f"{side}_palm_Link"
     while link != "pelvis_link":
         joint = parents[link]
         chain.append(joint)
@@ -62,6 +62,30 @@ class KinematicsTests(unittest.TestCase):
         self.assertEqual(JOINT_NAMES[7], "right_shoulder_pitch_joint")
         self.assertFalse(descriptor["tcp_verified"])
         self.assertFalse(descriptor["collision_checked"])
+        self.assertEqual(descriptor["variant"], "A3_ULTRA_T3D0")
+        self.assertEqual(descriptor["source_model_sha256"],
+            "051ac9ffc2fb6c66197fe0c220e474ec73bb5d889e085eba453965c395b8a99d")
+
+    def test_reduced_model_is_only_pelvis_waist_and_arm_kinematics(self):
+        root = ET.parse(MODEL).getroot()
+        movable = {j.get("name") for j in root.findall("joint") if j.get("type") != "fixed"}
+        self.assertEqual(movable, set(JOINT_NAMES)|set(WAIST_NAMES))
+        self.assertEqual(len(root.findall("joint")), 19)
+        self.assertEqual(root.findall(".//mesh"), [])
+        for side in ("left", "right"):
+            joint = root.find(f"joint[@name='{side}_palm_joint']")
+            self.assertEqual(joint.find("origin").get("xyz"), "0.048 0 0")
+            self.assertEqual(joint.find("origin").get("rpy"), "0 0 0")
+
+    def test_field_seed_fk_matches_full_t3d0_model_golden(self):
+        import json
+        sample = json.loads(Path(__file__).with_name("field_ik_sample.json").read_text())
+        # Golden obtained from the full on-robot URDF, not the reduced model.
+        golden = [[0.049162405160362674, 0.26819886916263375, -0.23395955560509907,
+                   0.0432435597690652, 0.5426950841400664, 0.02187029838188129, 0.8385306972540678],
+                  [0.04949308262005588, -0.2720153175092386, -0.2338314980097514,
+                   -0.0478561964379063, 0.54334853735591, -0.021552725425569696, 0.8378649243418773]]
+        np.testing.assert_allclose(self.kin.forward(sample["seed"], waist=sample["waist"]), golden, atol=1e-10)
 
     def test_fk_matches_independent_urdf_product(self):
         from pinocchio import Quaternion
