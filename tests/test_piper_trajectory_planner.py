@@ -185,6 +185,39 @@ class TrajectoryPlannerTests(unittest.TestCase):
         self.assertIn('snapshot', result)
         self.assertEqual(self.sdk.calls, [])
 
+    def test_synchronous_run_is_cancelled_by_stop(self):
+        # async_actions: false.  A slow run owns the runtime gate; stop from a
+        # second thread must cancel it.  The gate must be held under the
+        # arm_control identity, otherwise stop_motion() reports stopped while
+        # leaving the in-flight trajectory running.
+        started = threading.Event()
+        outcome = {}
+
+        def slow_execute(*args, **kwargs):
+            started.set()
+            time.sleep(.4)
+            clock = FastClock()
+            return execute_target(*args, **kwargs, clock=clock.now, sleep=clock.sleep)
+
+        def run():
+            try:
+                outcome['result'] = self.call(**self.pose_args(speed_percent=50))
+            except BaseException as exc:
+                outcome['error'] = exc
+
+        with patch('agilex.piper.unified_control.execute_target', side_effect=slow_execute):
+            worker = threading.Thread(target=run)
+            worker.start()
+            try:
+                self.assertTrue(started.wait(3))
+                stop = self.call(mode='stop')
+            finally:
+                worker.join(5)
+        self.assertTrue(stop['operation_stopping'])
+        self.assertEqual(stop['state'], 'stopping')
+        self.assertIn('error', outcome)
+        self.assertTrue(self.runtime.cancel.is_set())
+
 
 class PlannerAsyncCompletionTests(unittest.TestCase):
     """The production default (async_actions: true) must report completion as

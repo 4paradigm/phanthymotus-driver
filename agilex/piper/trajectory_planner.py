@@ -216,13 +216,20 @@ class TrajectoryPlannerPlugin(UnifiedControlPlugin):
         if args.get("_tool_name", CARD) == CARD and action == "execute":
             checked = self._args(CARD, action, args)
             delegated, delegated_args = translate(checked)
-            # The outer run_async reserved the shared gate with public identity
-            # (CARD, execute). Present the same identity here so the inner
-            # arm_control operation is treated as nested and reuses that gate
-            # instead of trying to acquire a second, already-held lock.
+            # Async worker: the outer run_async reserved the shared gate under
+            # arm_control and set reserved=(CARD, execute); present that same
+            # identity so the inner arm_control operation is nested and reuses
+            # the held gate instead of acquiring a second one.
+            # Synchronous path (async_actions: false): no gate is held yet, so
+            # present the arm_control identity directly.  The gate must be owned
+            # by arm_control for execute(mode="stop") to cancel an in-flight run.
+            if getattr(self.worker_context, "reserved", None) == (CARD, "execute"):
+                public_identity = (CARD, "execute")
+            else:
+                public_identity = (CONTROL, "execute")
             previous = getattr(self.worker_context, "public_call", None)
             previous_object = getattr(self.worker_context, "operation_object", None)
-            self.worker_context.public_call = (CARD, "execute")
+            self.worker_context.public_call = public_identity
             self.worker_context.operation_object = "arm"
             try:
                 result = super().dispatch_sync(delegated, {**delegated_args, "_tool_name": CONTROL})
