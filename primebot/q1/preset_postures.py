@@ -4,16 +4,12 @@ Hardware RPCs reuse an isolated vendor-DDS process. Starting the
 driver/canvas never sends a motion command. A service acknowledgement is not
 reported as physical completion.
 """
-import json
 import multiprocessing
 import threading
 import time
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
-from preset_acp import post_terminal
-from preset_feedback import add_status_panel, status_panel
-from preset_pending import PendingMotionStore
 
 
 # Q1 SDK v1.1.8.0 and the official Q1 interface manual; not the shared T1 enums.
@@ -265,82 +261,18 @@ class PresetController:
                 "message": "机器人已接受请求；该回执不代表物理动作已完成。复位不是急停。"}
 
 
-def action_status(result):
-    """One row for Core's live JSON table, keyed to the originating SDK request."""
-    result = result or {}
-    action = result.get("action", "")
-    state = result.get("state")
-    label = BASIC_POSTURES.get(action) or PRESETS.get(action) or MOTIONS.get(action)
-    name = label[1] if label else ("复位" if action == "reset" else action)
-    response = result.get("response") or {}
-    task_id = result.get("task_id", response.get("task_id"))
-    request_state = {
-        None: "等待请求", "request_processing": "处理中", "accepted": "已受理",
-        "rejected": "已拒绝", "unknown": "结果未知", "cancelled": "已取消",
-        "error": "请求出错", "idle": "无需执行",
-    }.get(state, "结果未知")
-    observed = result.get("observation_source") == "operator"
-    if observed and result.get("physical_state") == "completed" and result.get("execution_confirmed") is True:
-        progress = "已完成（现场确认）"
-    elif observed and result.get("physical_state") == "stopped":
-        progress = "已现场确认停止，结果未核实"
-    elif result.get("physical_state") == "not_started":
-        progress = "未执行"
-    elif result.get("physical_state") == "unconfirmed" or state in {"accepted", "unknown"}:
-        progress = "待确认"
-    else:
-        progress = "—"
-    return {
-        "动作": name, "请求状态": request_state, "动作进度": progress,
-        # SDK IDs are uint64; a browser JSON number cannot represent every ID exactly.
-        "request_id": result.get("request_id"), "task_id": str(task_id) if task_id is not None else None,
-        "SDK返回码": response.get("code"), "SDK状态码": response.get("state"),
-        "SDK原因": response.get("reason"), "说明": result.get("message", ""),
-    }
-
-
 class PresetPosturesCard:
     PREFIX = "preset_postures"
-    _post_terminal = staticmethod(post_terminal)
 
     def __init__(self, namespace, ros, robot_domain):
         self.domain = robot_domain
-        self.receipt_topic = f"/{namespace}/{self.PREFIX}/request_result"
-        self.output = [{"topic": self.receipt_topic, "format": "data/json"}]
-        self._panel_lock = threading.Lock()
-        self._panel_row = action_status(None)
-        self._receipt_subscribers = 0
-        self._receipt_node = None
-        self._receipt_publisher = None
-        if ros is not None:
-            from rclpy.node import Node
-            from rclpy.qos import DurabilityPolicy, QoSProfile
-            from std_msgs.msg import String
-
-            self._receipt_node = Node("primebot_q1_preset_receipts", context=ros.ctx_core)
-            qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-            self._receipt_publisher = self._receipt_node.create_publisher(String, self.receipt_topic, qos)
-            self._receipt_node.create_timer(1.0, self._replay_on_connect)
-            ros.executor_core.add_node(self._receipt_node)
         self._state_lock = threading.Lock()
         self._call_lock = threading.Lock()
         self._enabled = True
         self._active = None
         self._active_request_id = None
         self._request_thread = None
-        self._store = PendingMotionStore("/var/lib/primebot-q1") if ros is not None else None
-        self._storage_error = None
-        try:
-            self._last = self._store.load() if self._store else None
-        except (OSError, ValueError) as exc:
-            # An unreadable pending request must not take down the battery card
-            # or permit another movement. Keep status available for diagnosis.
-            self._last = None
-            self._storage_error = f"无法读取上次动作记录，本卡已暂停运动：{exc}"
-            self._publish_receipt({"state": "error", "message": self._storage_error})
-        self._pending_physical_id = self._last["request_id"] if self._last else None
-        if self._last:
-            self._publish_receipt(self._last)
+        self._last = None
         self._status = None
         self._status_stamp = None
         self._worker = None
@@ -368,19 +300,19 @@ class PresetPosturesCard:
             "if": {"properties": {"action": {"enum": movement_actions}}, "required": ["action"]},
             "then": {"required": ["confirm"], "properties": {"confirm": {"const": True}}},
         }]
-        schema["x-completion"] = {"actions": movement_actions}
+        # No x-completion: SDK request acceptance is not a terminal physical
+        # event. Long request processing uses a separate, pollable request_id.
         schema["properties"]["action"]["description"] = "；".join(
             f"{name}={label}" for name, (_, label) in {**BASIC_POSTURES, **PRESETS, **MOTIONS}.items()
         ) + "；reset=动作复位；status=状态查询"
-        add_status_panel(schema)
-        return tool(
-            self.PREFIX, "actuator",
-            "启元 Q1 出厂动作：躺下、趴下、自主站起、折叠收储、挥手、比心及舞蹈等。"
-            "运动须显式 confirm=true，各动作有独立姿态要求，开启画布不会运动。请求立即返回 request_id，"
-            "请求处理结果发布到卡片输出话题，也可在 info/status 的 last_request 中查询。"
-            "厂家受理回执不代表动作完成。",
-            schema, topic_out=self.output,
-        )
+        definition = tool(self.PREFIX, "actuator",
+                          "启元 Q1 出厂动作：躺下、趴下、自主站起、折叠收储、挥手、比心及舞蹈等。"
+                          "运动须显式 confirm=true，各动作有独立姿态要求，开启画布不会运动。请求立即返回 request_id，"
+                          "用 info/status 的 last_request 查询处理结果；不提供物理完成通知。"
+                          "执行回执表示请求被接受，不代表动作完成。",
+                          schema)
+        definition["topic_out"] = []
+        return definition
 
     def start(self):
         with self._state_lock:
@@ -397,11 +329,6 @@ class PresetPosturesCard:
         self.stop()
         with self._call_lock:
             self._dispose_worker()
-            if self._receipt_node is not None:
-                with self._panel_lock:
-                    self._receipt_publisher = None
-                self._receipt_node.destroy_node()
-                self._receipt_node = None
 
     def _dispose_worker(self):
         if self._worker is None:
@@ -455,25 +382,17 @@ class PresetPosturesCard:
     def dispatch(self, action, args):
         # Core polls info frequently with a short timeout. It must never wait
         # for DDS discovery or spawn a process; status is an explicit query.
-        if action == "action_status":
-            return status_panel()
-        if action == "report_observation":
-            return self._report_observation(args)
         if action == "info":
             with self._state_lock:
                 age = (time.monotonic() - self._status_stamp
                        if self._status_stamp is not None else None)
-                with self._panel_lock:
-                    row = dict(self._panel_row)
                 return {"state": "ready" if self._enabled else "idle",
-                        "topic_out": self.output, "action_status": row,
                         "status_snapshot": self._status, "status_age_s": age,
                         "status_fresh": age is not None and age <= 5,
                         "connection_state": ("ready" if self._worker_ready else
                                              "initializing" if self._worker else "idle"),
                         "last_request": self._last,
                         "active_request_id": self._active_request_id,
-                        "pending_physical_id": self._pending_physical_id,
                         "message": "选择 status 刷新机身状态；卡片就绪不代表机器人已满足运动条件"}
         if action == "start":
             self.start()
@@ -497,11 +416,6 @@ class PresetPosturesCard:
             with self._state_lock:
                 if not self._enabled and action != "info":
                     return {"state": "idle", "message": "卡片已停止，请先启动画布"}
-                if action != "info" and self._storage_error:
-                    return {"state": "error", "message": self._storage_error, **progress}
-                if action != "info" and self._pending_physical_id:
-                    return {"state": "busy", "pending_physical_id": self._pending_physical_id,
-                            "message": "上一动作的物理结果待确认；请在动作状态栏查看。本次未发送或排队。"}
                 process, receiver, cancelled = self._connection()
                 if not self._initialization_ready(receiver):
                     # Initialization never queues a motion for later replay.
@@ -512,14 +426,6 @@ class PresetPosturesCard:
                 self._active = (cancelled, process)
                 if action != "info":
                     request_id = f"q1_request_{uuid4().hex}"
-                    pending = {"state": "request_processing", "request_id": request_id,
-                               "action_id": request_id, "action": action,
-                               "request_finished": False, "execution_confirmed": False,
-                               "message": "正在处理请求，等待 SDK 回执"}
-                    # Reserve the physical action before the worker can send a command.
-                    if self._store:
-                        self._store.save(pending)
-                    self._pending_physical_id = request_id
                     self._active_request_id = request_id
                     self._request_thread = threading.Thread(
                         target=self._run_async, args=(action, request_id, process, receiver, cancelled),
@@ -528,17 +434,14 @@ class PresetPosturesCard:
                     # it through result storage; concurrent requests never queue.
                     self._request_thread.start()
                     handed_off = True
-                    # The worker first acquires state_lock, so it cannot publish its
-                    # final receipt before this initial status has been displayed.
-                    self._publish_receipt(pending)
-                    return pending
+                    return {"state": "request_processing", "request_id": request_id, "action": action,
+                            "request_finished": False, "execution_confirmed": False,
+                            "message": "正在处理请求；请通过 info/status 的 last_request 查询回执，"
+                                       "并以 status 的实时状态和现场观察确认下一动作条件；不会自动通知物理完成"}
             return self._perform_request(action, process, receiver, cancelled)
         except Exception as exc:
             with self._state_lock:
                 self._dispose_worker()
-                if not handed_off and self._active_request_id is not None:
-                    # Thread creation/start failed before the IPC hand-off.
-                    self._clear_physical()
             return {"state": "error", "execution_confirmed": False,
                     "message": str(exc), **progress}
         finally:
@@ -580,116 +483,22 @@ class PresetPosturesCard:
                       "message": str(exc), **progress}
             return result
 
-    @staticmethod
-    def _no_motion(result):
-        """Only close ACP when the outcome excludes motion from every SDK call."""
-        if result["state"] not in {"rejected", "cancelled", "idle"}:
-            return False
-        if result.get("mode_request_sent") is False and result.get("motion_request_sent") is False:
-            return True
-        # Documented SetMcPresetMotion non-interruptible rejection. A preceding
-        # accepted mode change must still be accounted for independently.
-        response = result.get("response") or {}
-        return (result["state"] == "rejected" and result.get("mode_request_sent") is False
-                and result.get("motion_request_sent") is True and result["action"] in PRESETS
-                and response.get("code") == 1 and response.get("state") == 400)
-
-    def _clear_physical(self):
-        if self._store:
-            self._store.clear()
-        self._pending_physical_id = None
-
-    def _report_observation(self, args):
-        args = args if isinstance(args, dict) else {}
-        request_id, observed = args.get("request_id"), args.get("observed")
-        with self._state_lock:
-            if (not request_id or request_id != self._pending_physical_id
-                    or not self._last or self._last["request_id"] != request_id
-                    or not self._last["request_finished"] or self._active_request_id):
-                return {"state": "rejected", "message": "待确认的请求已变化或仍在处理，请刷新状态栏。"}
-            if args.get("confirm") is not True or observed not in ("completed", "stopped"):
-                return {"state": "rejected", "message": "需要明确选择并确认本次动作的现场结果。"}
-            completed = observed == "completed"
-            if completed and self._last["state"] != "accepted":
-                return {"state": "rejected", "message": "该请求未确认受理，只能记录已停止、结果未核实。"}
-            result = {**self._last, "physical_state": observed, "execution_confirmed": completed,
-                      "observation_source": "operator",
-                      "message": "现场已确认该动作执行完成。" if completed else "现场已确认停止，动作结果未核实。"}
-            try:
-                self._clear_physical()
-            except OSError as exc:
-                return {"state": "error", "message": f"无法保存本次现场确认，仍保留动作等待：{exc}"}
-            self._last = result
-            self._publish_receipt(result)
-        self._notify_terminal(request_id, "completed" if completed else "error", result)
-        return result
-
-    def _notify_terminal(self, request_id, status, result):
-        if self._post_terminal(request_id, status, result):
-            return
-        with self._state_lock:
-            if self._last is result:
-                self._last = {**result, "acp_delivery": "unconfirmed",
-                              "message": result.get("message", "") + " Core 终态通知未确认送达。"}
-                self._publish_receipt(self._last)
-
     def _run_async(self, action, request_id, process, receiver, cancelled):
+        result = {"state": "unknown", "message": "请求处理未获得结果"}
         try:
-            try:
-                result = self._perform_request(action, process, receiver, cancelled)
-            except Exception as exc:
-                result = {"state": "unknown", "message": str(exc)}
-            result = {**result, "action": action, "request_id": request_id, "action_id": request_id,
-                      "request_finished": True, "execution_confirmed": False}
-            no_motion = self._no_motion(result)
-            result["physical_state"] = "not_started" if no_motion else "unconfirmed"
-            with self._state_lock:
-                try:
-                    if no_motion:
-                        self._clear_physical()
-                    elif self._store:
-                        self._store.save(result)
-                except (OSError, ValueError) as exc:
-                    # Keep the earlier write-ahead record and the in-memory gate.
-                    result["message"] = result.get("message", "") + f" 待确认记录写入失败：{exc}"
-                self._last = result
-                self._publish_receipt(result)
-            if no_motion:
-                terminal = "error" if result["state"] == "rejected" else "cancelled"
-                self._notify_terminal(request_id, terminal, result)
-        finally:
-            self._finish_request()
-
-    def _publish_receipt(self, result):
-        with self._panel_lock:
-            self._panel_row = action_status(result)
-            self._send_panel_locked()
-
-    def _replay_on_connect(self):
-        # Core's inspection subscription is volatile. A late subscriber needs
-        # the current row even if the last transition preceded DDS discovery.
-        with self._panel_lock:
-            if self._receipt_publisher is None:
-                return
-            try:
-                count = self._receipt_publisher.get_subscription_count()
-            except Exception as exc:
-                print(f"[q1] status subscriber count unavailable ({type(exc).__name__})", flush=True)
-                return
-            if count > self._receipt_subscribers:
-                self._send_panel_locked()
-            self._receipt_subscribers = count
-
-    def _send_panel_locked(self):
-        if self._receipt_publisher is None:
-            return
-        try:
-            from std_msgs.msg import String
-            # Core updates this single table row in place across all request states.
-            data = json.dumps({"动作状态": [self._panel_row]}, ensure_ascii=False)
-            self._receipt_publisher.publish(String(data=data))
+            result = self._perform_request(action, process, receiver, cancelled)
         except Exception as exc:
-            print(f"[q1] status panel publish failed ({type(exc).__name__}); cached in info", flush=True)
+            result = {"state": "unknown", "message": str(exc)}
+        finally:
+            try:
+                result = {**result, "action": action, "request_id": request_id,
+                          "request_finished": True, "execution_confirmed": False}
+                # Store the RPC outcome for explicit polling. Never emit ACP
+                # completed/error/cancelled: each would clear a physical barrier.
+                with self._state_lock:
+                    self._last = dict(result)
+            finally:
+                self._finish_request()
 
     def _finish_request(self):
         with self._state_lock:

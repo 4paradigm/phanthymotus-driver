@@ -20,7 +20,7 @@ RUN if ! command -v ip >/dev/null || ! command -v arping >/dev/null || ! command
 WORKDIR /work
 COPY deploy/service.yml deploy/entrypoint.sh /deploy/
 COPY common/ common/
-COPY main.py battery.py robot.py sdk_network.py ethernet_setup.py preset_postures.py preset_robot.py preset_feedback.py preset_acp.py preset_pending.py preset_status.html config.yaml primebot/q1/
+COPY main.py battery.py robot.py sdk_network.py ethernet_setup.py preset_postures.py preset_robot.py config.yaml primebot/q1/
 ENV PYTHONPATH=/work PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 EXPOSE 15748
 ENTRYPOINT []

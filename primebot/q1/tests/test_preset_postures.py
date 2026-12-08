@@ -96,8 +96,7 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(len(PRESETS), 16)
         self.assertEqual(len(MOTIONS), 16)
         self.assertEqual(set(schema["properties"]["action"]["enum"]),
-                         set(BASIC_POSTURES) | set(PRESETS) | set(MOTIONS)
-                         | {"reset", "status", "action_status", "report_observation"})
+                         set(BASIC_POSTURES) | set(PRESETS) | set(MOTIONS) | {"reset", "status"})
         movement_actions = set(BASIC_POSTURES) | set(PRESETS) | set(MOTIONS) | {"reset"}
         self.assertTrue(schema["x-is-dangerous"])
         self.assertEqual(schema["properties"]["confirm"]["type"], "boolean")
@@ -109,10 +108,7 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(set(conditional["if"]["properties"]["action"]["enum"]), movement_actions)
         self.assertEqual(conditional["then"]["required"], ["confirm"])
         self.assertIs(conditional["then"]["properties"]["confirm"]["const"], True)
-        self.assertEqual(set(schema["x-completion"]["actions"]), movement_actions)
-        self.assertFalse(schema["x-completion"].get("background"))
-        self.assertEqual(definition["topic_out"],
-                         [{"topic": "/test/preset_postures/request_result", "format": "data/json"}])
+        self.assertNotIn("x-completion", schema)  # Request ACK is not physical completion.
         self.assertIsNone(card.dispatch("invented_motion", {}))
 
     def test_every_motion_requires_boolean_confirmation_before_worker_contact(self):
@@ -571,7 +567,6 @@ class DdsPresetTests(unittest.TestCase):
         thread = threading.Thread(target=spin)
         thread.start()
         card = PresetPosturesCard("test", None, 93)
-        card._post_terminal = Mock(return_value=True)
         try:
             card.start()
             first = card.dispatch("wave", {"confirm": True})
@@ -599,11 +594,6 @@ class DdsPresetTests(unittest.TestCase):
                     result = card.dispatch("info", {})["last_request"]
                     self.assertEqual(result["request_id"], request_id)
                     self.assertFalse(result["execution_confirmed"])
-                    # The isolated test server only acknowledges requests. Manually
-                    # release its test action before exercising the next case.
-                    card.dispatch("report_observation", {
-                        "request_id": request_id, "observed": "stopped", "confirm": True,
-                    })
                 self.assertEqual(result["state"], "ready" if action == "status" else "accepted", result)
                 pid = card._worker[0].pid
                 if worker_pid is not None:
