@@ -4,16 +4,18 @@ No connection, enable, motion or camera capture happens at construction/start.
 Each physical operation owns one gate shared by the arm and mounted camera.
 """
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import socket
 import subprocess
 import ssl
 import sys
@@ -69,7 +71,7 @@ class PiperRuntime:
         self.gate = threading.Lock()
         self.lifecycle = threading.Lock()
         self.connection_lock = threading.RLock()
-        self.owner_file = None
+        self._can_claim = None
         self.cancel = threading.Event()
         self.closed = False
         self.stopped_cards = set()
@@ -186,25 +188,29 @@ class PiperRuntime:
             else:
                 self.stopped_cards.discard(name)
 
-    def request_stop(self, name=None):
+    def request_stop(self, name=None, *, close_card=True):
         with self.lifecycle:
-            if name is None:
-                self.closed = True
-            else:
-                self.stopped_cards.add(name)
-            if name is None or name in {"arm_control", "piper_arm", "piper_joint", "piper_permission"}:
-                self.revoke_manual_permission()
-            if name not in {"piper_photo", "piper_status"}:
-                self.previews.invalidate()
+            if close_card:
+                if name is None:
+                    self.closed = True
+                else:
+                    self.stopped_cards.add(name)
+                if name is None or name in {"arm_control", "piper_arm", "piper_joint", "piper_permission"}:
+                    self.revoke_manual_permission()
+                if name not in {"piper_photo", "piper_status"}:
+                    self.previews.invalidate()
             affected = self.gate.locked() and (name is None or name == self.active_card)
             if affected:
                 self.cancel.set()
                 self.previews.invalidate()
-                if self.driver is not None and self.active_card != "piper_photo":
-                    self.driver.cancel_motion()
+                self._cancel_active_motion()
         return {"state": "idle", "operation_stopping": affected,
                 "motor_torque_released": False,
                 "note": "Best-effort hold only; not an emergency stop. CAN loss can prevent holding."}
+
+    def _cancel_active_motion(self):
+        if self.driver is not None and self.active_card != "piper_photo":
+            self.driver.cancel_motion()
 
     def stop(self):
         self.request_stop()
@@ -255,11 +261,22 @@ class PiperRuntime:
                 if cancel_event is not None and cancel_event.is_set():
                     raise RuntimeError("Connection cancelled")
                 self.data_dir.mkdir(parents=True, exist_ok=True)
-                owner = (self.data_dir / "can-owner.lock").open("a+")
-                try:
+                interface = self.config.get("can_interface", "can0")
+                transport = self.config.get("can_transport", "socketcan")
+                with ExitStack() as claim:
+                    owner = claim.enter_context((self.data_dir / "can-owner.lock").open("a+"))
                     fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    candidate = self.factory(self.config.get("can_interface", "can0"))
-                    candidate.can_transport = self.config.get("can_transport", "socketcan")
+                    if transport == "socketcan" and sys.platform.startswith("linux"):
+                        # Both SocketCAN and abstract sockets are scoped to the network namespace.
+                        bus = claim.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+                        try:
+                            bus.bind(f"\0phanthymotus.piper.{interface}")
+                        except OSError as exc:
+                            if exc.errno == errno.EADDRINUSE:
+                                raise RuntimeError(f"SocketCAN interface {interface} is already owned by another PiPER driver.") from exc
+                            raise
+                    candidate = self.factory(interface)
+                    candidate.can_transport = transport
                     candidate.usb_index = self.config.get("usb_index", 0)
                     candidate.joint_limits_deg = self.config.get("joint_limits_deg")
                     candidate.gripper_limits_mm = tuple(self.config.get("gripper_limits_mm", (0.,70.)))
@@ -268,10 +285,7 @@ class PiperRuntime:
                             or cancel_event is not None and cancel_event.is_set()):
                         candidate.close()
                         raise RuntimeError("Connection cancelled")
-                    self.driver, self.owner_file = candidate, owner
-                except BaseException:
-                    owner.close()
-                    raise
+                    self.driver, self._can_claim = candidate, claim.pop_all()
             return self.driver
 
     def disconnect(self):
@@ -282,9 +296,9 @@ class PiperRuntime:
             if self.driver is not None:
                 self.driver.close()
                 self.driver = None
-            if self.owner_file is not None:
-                self.owner_file.close()
-                self.owner_file = None
+            if self._can_claim is not None:
+                self._can_claim.close()
+                self._can_claim = None
 
     def read_state(self, monitor=False):
         with self.connection_lock:

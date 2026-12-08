@@ -1,6 +1,6 @@
 # PiPER arm control and monitoring
 
-The canvas provides **Arm control** (`arm_control`), **Joints** (`joints`),
+The canvas provides **Arm control** (`arm_control`), **Teach** (`piper_teach`), **Joints** (`joints`),
 **On camera** (`piper_camera_live`) and **Depth camera** (`piper_camera_depth`).
 The three sensors are read-only. They share the existing driver lifecycle and
 keep monitoring when the control card stops. No Parameters or
@@ -40,6 +40,66 @@ submission for actual stable arrival. Low-speed large moves can still exceed thi
 limit. Reset is a trajectory, not firmware reset, zero calibration or error
 clearing; its target and source appear in Get status. Physical return paths and
 stopping latency require separate supervised acceptance.
+
+## Teach
+
+**Teach** (`piper_teach`) records measured six-axis waypoints for the left arm,
+right arm, or both. Configure the second deployment-owned SocketCAN interface
+to enable the dual-arm selector. Bind the primary and secondary to separate
+per-arm data directories. Updated Linux drivers claim each SocketCAN interface
+in its network namespace, regardless of data directory. Keep the existing
+per-arm directory binding and stop any older driver serving the same interface
+before migrating that arm. The example uses site-specific interfaces and paths.
+
+```yaml
+can_interface: can0
+data_dir: /opt/phanthy-motus/data/piper/left
+teach:
+  primary_side: left
+  secondary:
+    can_interface: can1
+    data_dir: /opt/phanthy-motus/data/piper/right
+```
+
+For a paired recording, put both arms in drag teaching on the hardware and
+select **Both** in **Start recording**. The card saves samples only when every
+selected arm has fresh feedback. **Save recording** finalizes the selection,
+as does a normal exit from teaching on any selected arm. The recording holds
+the operation gate, samples every 200 ms, and is bounded to 30 seconds. A gap
+over 0.5 seconds discards the recording. **Get status** shows the recording
+time, point count and selected arms. **List trajectories** and **Delete
+trajectory** manage recordings in the primary `data_dir/teach`. Existing
+single-arm recordings remain readable on their original CAN adapter.
+
+**Check playback start** reports feedback and readiness for every recorded
+arm. Exit teaching, put each selected arm in CAN control with all six joints
+enabled, and position it within 0.5° per joint of the recorded start. Confirm
+the workspace is clear before selecting **Play**. Both arms are validated
+before movement starts. For each recorded sample, the driver submits the
+targets at 1% speed and waits for the selected arms to confirm arrival before
+advancing. Paired playback requires physical clearance between the arms
+throughout the path. It preserves waypoint order, with timing determined by
+controller feedback. The trajectories record joint positions only.
+
+**Pause** takes effect at a confirmed waypoint, **Resume** rechecks the held
+positions, and **Stop** cancels the shared operation. A playback fault on one
+arm interrupts the pair. Stop during recording discards the unsaved recording.
+Stop waits for in-flight target submissions on both arms before it returns.
+ACP reports one terminal playback outcome after a fresh position and controller
+idle check on every selected arm. Physical clearance, coordinated playback and
+stop latency require separate supervised acceptance.
+
+**Check zero** reads each configured arm's six joint angles, deviation from
+factory zero, and effective-limit violations, including during hand-guided
+teaching. **Return to zero** moves one selected arm to the SDK's six joint
+zeros at 1% speed. With supported firmware, the same action holds the current
+pose and switches to CAN control if drag recording or playback has already
+stopped. Otherwise, put the arm in CAN control using the robot controls. The
+arm must have all six motors enabled and be in range and idle, with motion
+permission enabled and the path clear. Move an out-of-range joint back inside
+its effective limit under on-site hand-guided supervision before commanding a
+return. The existing arrival and Stop handling applies, and encoder calibration
+and the gripper stay unchanged.
 
 ## Three-view live video on ALOHA
 

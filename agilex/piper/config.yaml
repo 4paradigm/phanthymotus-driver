@@ -3,6 +3,12 @@ name: "PiPER 单臂与 D435"
 ros_namespace: ""
 can_interface: can0
 data_dir: /opt/phanthy-motus/data/piper
+# Dual-arm Teach is configured per site. See README.md for a paired example.
+# teach:
+#   primary_side: left
+#   secondary:
+#     can_interface: <second SocketCAN interface>
+#     data_dir: <second arm data directory>
 async_actions: true
 # Deployment may narrow these limits; SDK limits always apply as well.
 joint_limits_deg:
