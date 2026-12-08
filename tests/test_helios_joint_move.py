@@ -38,7 +38,10 @@ class Controller:
         velocities = ((2,) if self.state == "running" else (0,)) * 7
         return Feedback(self.count, time.monotonic(), self.angles, velocities, self.state, self.motion_id)
 
-    def move(self, side, target, velocity):
+    def ready_feedback(self, side):
+        return self.feedback(side)
+
+    def move(self, side, target, velocity, cancel=None):
         self.commands.append(("move", side, target, velocity))
         self.target = target
         self.motion_id = "native-motion"

@@ -16,12 +16,15 @@ from uuid import uuid4
 import aiohttp
 
 from .feedback import GROUPS, validate_url
-from .joint_move import Feedback, MotionNotSubmitted, finite
+from .joint_move import Feedback, MotionNotSubmitted, STATIONARY_SPEED_DEG_S, finite
 
 
 PARTS = {"left": 1, "right": 2}
 SYSTEM, PLAN, ESTOP, JOINT = "robot/system_status", "plan/status", "safety/estop_status", "joint/state"
 TOPICS = (SYSTEM, PLAN, ESTOP, JOINT)
+STATIONARY_SAMPLES = 3
+START_READY_TIMEOUT_S = 2.0
+LEASE_HEARTBEAT_S = 0.4
 
 
 def _integer(value, name):
@@ -51,6 +54,7 @@ class InexSession:
         self.owned = False
         self.keepalive = None
         self.lease_error = None
+        self.lease_renewed_at = 0.0
         self.native = None
 
     async def open_native(self, url, side):
@@ -88,6 +92,7 @@ class InexSession:
             self.owned = False
             raise RuntimeError("cannot verify iNex control lease")
         await self._confirm_lease()
+        self.lease_renewed_at = time.monotonic()
 
     async def _confirm_lease(self):
         status = await self.rpc("session/status", {})
@@ -95,9 +100,11 @@ class InexSession:
             self.owned = False
             raise RuntimeError("cannot verify iNex control lease")
 
-    async def _native_command(self, action, args, *, phase=None):
+    async def _native_command(self, action, args, *, phase=None, cancel=None):
         request = json.dumps([action, args], allow_nan=False).encode() + b"\n"
         await self.renew_lease()
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("motion interrupted")
         if phase is not None:
             # A failed write or a missing acknowledgement can leave a queue.
             self.phase = phase
@@ -114,12 +121,13 @@ class InexSession:
         self.client = aiohttp.ClientSession()
         self.socket = await asyncio.wait_for(self.client.ws_connect(url, max_msg_size=256 * 1024), 3)
         await self.socket.send_json({"jsonrpc": "2.0", "method": "subscribe", "params": list(TOPICS)})
-        self.require_ready(await self.sample())
+        await self.ready_feedback(lease=False)
         reply = await self.rpc("session/acquire", {"name": "Motus Helios Joint Move", "force": False}, lease=False)
         if reply.get("mine") is not True:
             raise RuntimeError("iNex control is already owned")
         self.owned = True
-        self.require_ready(await self.sample())
+        self.lease_renewed_at = time.monotonic()
+        await self.ready_feedback()
         self.keepalive = asyncio.create_task(self.heartbeat())
 
     async def close(self):
@@ -144,7 +152,7 @@ class InexSession:
     async def heartbeat(self):
         try:
             while True:
-                await asyncio.sleep(0.4)
+                await asyncio.sleep(LEASE_HEARTBEAT_S)
                 async with self.lock:
                     await self.renew_lease()
         except Exception as exc:
@@ -203,9 +211,9 @@ class InexSession:
                 raise RuntimeError(f"iNex {method} did not acknowledge success (result fields: {fields})")
             return reply
 
-    async def sample(self):
+    async def sample(self, *, deadline=math.inf):
         baseline = time.monotonic()
-        deadline = baseline + 1.5
+        deadline = min(deadline, baseline + 1.5)
         while any(self.messages.get(topic, (0,))[0] < baseline for topic in TOPICS):
             await self.receive(deadline)
         stamp = min(self.messages[topic][0] for topic in TOPICS)
@@ -238,17 +246,47 @@ class InexSession:
             reasons.append(f"system is not READY (state={system})")
         if active or planner not in (0, 3):
             reasons.append(f"planner is not idle (global_active={active}, {self.group}.planner_state={planner})")
-        axis, peak = max(enumerate(map(abs, speeds), 1), key=lambda item: item[1])
-        if peak > 0.1:
-            reasons.append(f"{self.group} J{axis} is not stationary ({peak:.3f} deg/s > 0.1 deg/s)")
         return Feedback(self.sequence, stamp, angles, speeds, state, task, "; ".join(reasons) or None)
 
-    @staticmethod
-    def require_ready(sample):
-        if sample.not_ready:
-            raise RuntimeError(sample.not_ready)
-        if sample.state != "idle" or max(map(abs, sample.velocities_deg_s)) > 0.1:
-            raise RuntimeError("selected arm must be powered, stationary and fault-free in iNex")
+    async def ready_feedback(self, *, lease=True):
+        deadline = time.monotonic() + START_READY_TIMEOUT_S
+        previous_sequence = self.sequence
+        stable = 0
+        last_excess = None
+        while (now := time.monotonic()) < deadline:
+            if lease:
+                self.require_lease()
+                # The normal heartbeat shares the socket lock with readiness checks.
+                if now - self.lease_renewed_at >= LEASE_HEARTBEAT_S:
+                    await asyncio.wait_for(self.renew_lease(), deadline - now)
+            try:
+                sample = await self.sample(deadline=deadline)
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                if time.monotonic() < deadline:
+                    raise RuntimeError("fresh iNex joint and safety feedback unavailable") from exc
+                break
+            if sample.not_ready:
+                raise RuntimeError(sample.not_ready)
+            if sample.state != "idle":
+                raise RuntimeError(f"{self.group} is not idle in iNex")
+            if time.monotonic() >= deadline:
+                break
+            if sample.sequence != previous_sequence + 1:
+                stable = 0
+            previous_sequence = sample.sequence
+            axis, peak = max(enumerate(map(abs, sample.velocities_deg_s), 1), key=lambda item: item[1])
+            if peak > STATIONARY_SPEED_DEG_S:
+                stable = 0
+                last_excess = f"Last excess was J{axis} at {peak:.3f} deg/s"
+            else:
+                stable += 1
+                if stable == STATIONARY_SAMPLES:
+                    return sample
+        details = f". {last_excess}" if last_excess else ""
+        raise TimeoutError(
+            f"{self.group} did not report {STATIONARY_SAMPLES} consecutive stationary samples "
+            f"at or below {STATIONARY_SPEED_DEG_S:g} deg/s within {START_READY_TIMEOUT_S:g} s{details}"
+        )
 
     async def feedback(self):
         self.require_lease()
@@ -260,28 +298,34 @@ class InexSession:
             raise RuntimeError("invalid iNex soft limit count")
         return tuple(zip(_vector(result.get("q_min_deg")), _vector(result.get("q_max_deg"))))
 
-    async def move(self, target, velocity):
+    async def move(self, target, velocity, cancel=None):
         try:
-            self.require_ready(await self.feedback())
+            await self.ready_feedback()
+            if cancel is not None and cancel.is_set():
+                raise RuntimeError("motion interrupted")
             await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": 1})
             if self.native is None:
+                if cancel is not None and cancel.is_set():
+                    raise RuntimeError("motion interrupted")
                 self.phase = "queue_only"
                 await self.rpc("robot/load_joint_waypoints", {"part": self.part, "speed_scale": velocity / 100,
                                                                "waypoints": [{"joints": list(target), "blend_deg": 0}]})
             else:
-                await self._native_command("load", (target, velocity / 100), phase="queue_only")
+                await self._native_command("load", (target, velocity / 100), phase="queue_only", cancel=cancel)
         except Exception as exc:
             if self.phase is None:
                 raise MotionNotSubmitted(str(exc) or type(exc).__name__) from exc
             raise
-        self.require_ready(await self.feedback())
+        await self.ready_feedback()
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("motion interrupted")
         self.task = uuid4().hex  # locally correlated with one leased, single-arm queue
         self.observed_running = False
         if self.native is None:
             self.phase = "running"
             reply = await self.rpc("robot/start_joint_waypoint_path", {"part": self.part, "loop": 0})
         else:
-            reply = await self._native_command("start", (), phase="running")
+            reply = await self._native_command("start", (), phase="running", cancel=cancel)
         if type(reply.get("motion_active")) is int and reply["motion_active"] == 1:
             self.observed_running = True
         return self.task
@@ -319,7 +363,7 @@ class InexSession:
             deadline = time.monotonic() + 4
             while True:
                 sample = await self.feedback()
-                if sample.state in ("idle", "fault") and max(map(abs, sample.velocities_deg_s)) <= 0.1:
+                if sample.state in ("idle", "fault") and max(map(abs, sample.velocities_deg_s)) <= STATIONARY_SPEED_DEG_S:
                     break
                 if time.monotonic() >= deadline:
                     raise TimeoutError("iNex halt did not reach standstill before cancel")
@@ -387,11 +431,14 @@ class InexJointController:
     def feedback(self, side):
         return self._call(side, "feedback")
 
+    def ready_feedback(self, side):
+        return self._call(side, "ready_feedback")
+
     def soft_limits(self, side):
         return self._call(side, "soft_limits")
 
-    def move(self, side, target, velocity):
-        return self._call(side, "move", target, velocity, timeout=18)
+    def move(self, side, target, velocity, cancel=None):
+        return self._call(side, "move", target, velocity, cancel, timeout=18)
 
     def pause(self, side):
         self._call(side, "pause")

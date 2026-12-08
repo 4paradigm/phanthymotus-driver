@@ -1,12 +1,15 @@
 import asyncio
+from collections import deque
 import json
 import math
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiohttp import web
 
+from rokae.helios import joint_controller
 from rokae.helios.joint_controller import ESTOP, JOINT, PLAN, SYSTEM, InexJointController, InexSession
 from rokae.helios.joint_move import MotionNotSubmitted
 
@@ -19,6 +22,9 @@ class Socket:
         self.frames = []
         self.planner = 0
         self.position = 0
+        self.speeds = deque()
+        self.speed = 0
+        self.frame_interval = 0
         self.cancel_rejected = False
         self.lease_lost = False
         self.busy_after_load = False
@@ -59,12 +65,16 @@ class Socket:
             reply, self.reply = self.reply, None
             return reply
         if not self.frames:
+            if self.frame_interval:
+                await asyncio.sleep(self.frame_interval)
+            speed = self.speeds.popleft() if self.speeds else self.speed
             self.frames = [
                 (SYSTEM, {"state": 1 + self.planner, "powered_mask": 3}),
                 (PLAN, {"global_active": self.planner or self.global_active,
                         self.group: {"planner_state": self.planner, "plan_mode": 3}}),
                 (ESTOP, {"estop_active": 0}),
-                (JOINT, {"pos": {self.group: [math.radians(self.position)] * 7}, "vel": {self.group: [0] * 7}}),
+                (JOINT, {"pos": {self.group: [math.radians(self.position)] * 7},
+                         "vel": {self.group: [0] * 4 + [math.radians(speed)] + [0] * 2}}),
             ]
         method, params = self.frames.pop(0)
         return {"method": method, "params": params}
@@ -73,8 +83,71 @@ class Socket:
 def session(side):
     adapter = InexSession(side)
     adapter.owned = True
+    adapter.lease_renewed_at = time.monotonic()
     adapter.socket = Socket(adapter.group)
     return adapter, adapter.socket
+
+
+def test_startup_velocity_spike_restarts_consecutive_sample_count():
+    async def check():
+        adapter, ws = session("left")
+        ws.speeds.extend((0, 0, -0.12, 0, 0, 0))
+        sample = await adapter.ready_feedback()
+        assert sample.sequence == 6
+        assert not ws.sent
+
+    asyncio.run(check())
+
+
+def test_persistent_velocity_blocks_waypoint_load(monkeypatch):
+    monkeypatch.setattr(joint_controller, "START_READY_TIMEOUT_S", 0.08)
+
+    async def check():
+        adapter, ws = session("left")
+        ws.speed = 0.12
+        ws.frame_interval = 0.005
+        with pytest.raises(MotionNotSubmitted, match="3 consecutive stationary samples.*J5 at 0.120 deg/s"):
+            await adapter.move((10,) * 7, 10)
+        assert ws.sent == []
+        assert adapter.phase is None
+
+    asyncio.run(check())
+
+
+def test_standstill_wait_renews_the_held_lease(monkeypatch):
+    monkeypatch.setattr(joint_controller, "LEASE_HEARTBEAT_S", 0.01)
+
+    async def check():
+        adapter, ws = session("left")
+        ws.frame_interval = 0.02
+        sample = await adapter.ready_feedback()
+        assert sample.sequence == 3
+        assert len(ws.sent) >= 4
+        assert ws.sent == [("session/heartbeat", {}), ("session/status", {})] * (len(ws.sent) // 2)
+
+    asyncio.run(check())
+
+
+def test_interruption_during_post_load_readiness_prevents_start():
+    async def check():
+        adapter, ws = session("left")
+        cancel = asyncio.Event()
+        ready_feedback = adapter.ready_feedback
+
+        async def interrupted_feedback():
+            if adapter.phase == "queue_only":
+                cancel.set()
+            return await ready_feedback()
+
+        adapter.ready_feedback = interrupted_feedback
+        with pytest.raises(RuntimeError, match="motion interrupted"):
+            await adapter.move((10,) * 7, 10, cancel)
+        await adapter.stop()
+        assert [name for name, _ in ws.sent] == [
+            "robot/set_motion_profile", "robot/load_joint_waypoints", "plan/cancel",
+        ]
+
+    asyncio.run(check())
 
 
 @pytest.mark.parametrize("side,part", [("left", 1), ("right", 2)])

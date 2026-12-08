@@ -22,6 +22,7 @@ ANGLES = tuple(f"joint{i}_deg" for i in range(1, 8))
 OFFSETS = tuple(f"joint{i}_offset_deg" for i in range(1, 8))
 MOVES = ("move_j", "rel_joint_mov_j")
 ACTIONS = (*MOVES, "stop_motion", "pause", "resume")
+STATIONARY_SPEED_DEG_S = 0.1
 TARGET_SETTLE_S = 1.0
 
 
@@ -52,8 +53,10 @@ class JointController(Protocol):
     def acquire(self, side: str) -> None: ...
     def release(self, side: str) -> None: ...
     def feedback(self, side: str) -> Feedback: ...
+    def ready_feedback(self, side: str) -> Feedback: ...
     def soft_limits(self, side: str) -> tuple[tuple[float, float], ...]: ...
-    def move(self, side: str, target: tuple[float, ...], velocity: int) -> str: ...
+    def move(self, side: str, target: tuple[float, ...], velocity: int,
+             cancel: threading.Event | None = None) -> str: ...
     def pause(self, side: str) -> None: ...
     def resume(self, side: str) -> str: ...
     def stop(self, side: str) -> None: ...
@@ -248,8 +251,8 @@ class HeliosJointMove:
             self._pool.submit(self._run, job, dict(args), context)
         return {"state": "running", "action_id": job["action_id"]}
 
-    def _sample(self, side):
-        sample = self.control.feedback(side)
+    def _sample(self, side, *, ready=False):
+        sample = self.control.ready_feedback(side) if ready else self.control.feedback(side)
         age = time.monotonic() - sample.received_at
         if not math.isfinite(age) or not 0 <= age <= self.max_age or type(sample.sequence) is not int:
             raise RuntimeError("fresh joint feedback unavailable")
@@ -268,7 +271,7 @@ class HeliosJointMove:
                 raise RuntimeError("controller reported a fault")
             if sample.sequence > baseline:
                 baseline = sample.sequence
-                still = max(map(abs, sample.velocities_deg_s)) <= 0.1
+                still = max(map(abs, sample.velocities_deg_s)) <= STATIONARY_SPEED_DEG_S
                 matching = sample.state == expected and (motion_id is None or sample.motion_id == motion_id)
                 if expected == "stopped":
                     matching = sample.state in ("idle", "fault") and sample.motion_id is None
@@ -334,10 +337,10 @@ class HeliosJointMove:
             with self._lock:
                 self._side = side
             limits = self.control.soft_limits(side)
-            sample = self._sample(side)
+            sample = self._sample(side, ready=True)
             if sample.not_ready:
                 raise RuntimeError(sample.not_ready)
-            if sample.state != "idle" or max(map(abs, sample.velocities_deg_s)) > 0.1:
+            if sample.state != "idle" or max(map(abs, sample.velocities_deg_s)) > STATIONARY_SPEED_DEG_S:
                 raise RuntimeError("arm is not stationary and idle")
             target = joint_target(action, args, sample.angles_deg, limits)
             if cancel.is_set():
@@ -349,7 +352,7 @@ class HeliosJointMove:
             # A timeout from submission does not prove the command was rejected.
             self._needs_stop = True
             try:
-                motion_id = self.control.move(side, target, args.get("velocity", 10))
+                motion_id = self.control.move(side, target, args.get("velocity", 10), cancel)
             except MotionNotSubmitted:
                 self._needs_stop = False
                 raise
