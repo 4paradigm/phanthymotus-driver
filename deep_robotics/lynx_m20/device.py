@@ -7,6 +7,8 @@ import json
 import threading
 import time
 
+import led_spec
+
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
 
@@ -529,6 +531,44 @@ class M20DevicePlugin:
         return self.nodes.native.request(1101, 6, items)
 
 
+class M20LedPlugin:
+    """独立灯光卡：前后照明灯开关，原生 basic_server 1101/2。"""
+
+    def __init__(self, nodes):
+        self.nodes = nodes
+        self._items = {"Front": 0, "Back": 0}
+        self._last_response = None
+
+    def get_tool(self):
+        return tool(
+            "led", "actuator",
+            "山猫 M20 前后照明灯独立开关（basic_server Type=1101 Cmd=2）。"
+            "只支持 on/off，供应商未提供 RGB/亮度接口；stop 默认关闭前后灯。",
+            led_spec.input_schema(),
+        )
+
+    def start(self): return {"state": "ready"}
+    def stop(self):
+        self._items = {"Front": 0, "Back": 0}
+        self._last_response = None
+        return {"state": "idle"}
+
+    def dispatch(self, action, args):
+        if action == "start": return self.start()
+        if action == "stop": return self.stop()
+        if action == "info":
+            return led_spec.build_led_payload(self._items, self._last_response)
+        if action == "set":
+            if "front" not in args or "rear" not in args:
+                raise ValueError("set 必须同时给出 front 和 rear")
+            items = led_spec.build_light_items(args["front"], args["rear"])
+            response = self.nodes.native.request(*led_spec.LIGHT_COMMAND, items)
+            self._items = dict(items)
+            self._last_response = response
+            return led_spec.build_led_payload(items, response)
+        return None
+
+
 class M20ProNavigationPlugin:
     def __init__(self, nodes): self.nodes = nodes
     def get_tool(self):
@@ -549,5 +589,11 @@ class M20ProNavigationPlugin:
 def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
+    cards_cfg = config.get("plugins", {})
+    if cards_cfg.get("led", {}).get("enabled", False):
+        plugins.append(M20LedPlugin(nodes))
+        print("[bundle] M20LedPlugin loaded", flush=True)
+    else:
+        print("[bundle] M20LedPlugin skipped: disabled in config", flush=True)
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     return plugins
