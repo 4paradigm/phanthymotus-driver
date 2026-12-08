@@ -2,10 +2,12 @@
 
 import json
 import math
+import struct
+import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import arm_pose
 
@@ -119,12 +121,13 @@ class ArmPoseTests(unittest.TestCase):
     def test_public_start_schema_and_disabled_hardware(self):
         card = self.start_card()
         schema = card.get_tool()["inputSchema"]
-        actions = {"start", "move", "stop", "info"}
+        actions = {"start", "move", "locate_xy", "stop", "info"}
         self.assertEqual(set(schema["properties"]["action"]["enum"]), actions)
         self.assertEqual(set(schema["x-action-params"]), actions)
         self.assertIs(schema["x-is-dangerous"], True)
         self.assertEqual(schema["properties"]["confirm"]["type"], "boolean")
         self.assertIn("confirm", schema["x-action-params"]["move"]["params"])
+        self.assertEqual(schema["x-action-params"]["locate_xy"]["params"], ["image_x", "image_y"])
         for action in ("start", "stop", "info"):
             self.assertEqual(schema["x-action-params"][action]["params"], [])
         self.assertEqual(set(schema["x-resource"]), {"arm_l", "arm_r", "head"})
@@ -133,6 +136,77 @@ class ArmPoseTests(unittest.TestCase):
         reply = card.dispatch("move", {"side": "right", "confirm": True, **dict(zip("xyz", GOAL))})
         self.assertEqual(reply["error_code"], "ARM_POSE_DISABLED")
         self.assertFalse(self.mpc.requests or self.mpc.waypoints)
+
+    def test_locate_xy_returns_a_base_link_point_without_motion(self):
+        transport = arm_pose._RosTransport.__new__(arm_pose._RosTransport)
+        transport._camera_lock = threading.Lock()
+        stamp = SimpleNamespace(nanoseconds=123)
+        header = SimpleNamespace(frame_id="color_optical_frame", stamp=stamp)
+        depth = SimpleNamespace(header=header, width=2, height=2, encoding="16UC1",
+                                step=6, is_bigendian=True, data=struct.pack(">6H", 0, 1000, 0, 1000, 2000, 0))
+        info = SimpleNamespace(header=header, width=2, height=2, k=(2, 0, 0, 0, 2, 0, 0, 0, 1), d=[])
+        transport._on_depth(depth)
+        transport._on_camera_info(info)
+        transform = SimpleNamespace(rotation=SimpleNamespace(x=0, y=0, z=0, w=1),
+                                    translation=SimpleNamespace(x=2, y=3, z=4))
+        transport._tf = Mock()
+        transport._tf.lookup_transform.return_value = SimpleNamespace(transform=transform)
+        card = arm_pose.make_plugin({"allow_camera_mount_estimate": True}, "", object(), self.client)
+        with patch.object(arm_pose, "_RosTransport", return_value=transport):
+            card.dispatch("start", {})
+        class DisconnectedTF(LookupError):
+            pass
+
+        modules = {
+            "rclpy.time": SimpleNamespace(Time=SimpleNamespace(from_msg=lambda msg: msg)),
+            "tf2_ros": SimpleNamespace(TransformException=LookupError, ConnectivityException=DisconnectedTF),
+        }
+        with patch.dict("sys.modules", modules):
+            result = card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
+            self.assertEqual(result, {"state": "located", "frame_id": "base_link",
+                                      "point": {"x": 3.0, "y": 4.0, "z": 6.0}, "depth_m": 2.0,
+                                      "pixel": {"u": 1, "v": 1}, "depth_stamp_ns": 123,
+                                      "transform_source": "tf"})
+            transport._tf.lookup_transform.assert_called_once_with("base_link", "color_optical_frame", stamp)
+            self.assertEqual(card.dispatch("locate_xy", {"image_x": -1, "image_y": -1})["error_code"],
+                             "DEPTH_INVALID")
+            transport._tf.lookup_transform.side_effect = LookupError
+            self.assertEqual(card.dispatch("locate_xy", {"image_x": 1, "image_y": 1})["error_code"],
+                             "CAMERA_TF_UNAVAILABLE")
+
+            half_turn_component = math.sqrt(0.5)
+            base_from_head = SimpleNamespace(
+                rotation=SimpleNamespace(x=0, y=0, z=half_turn_component, w=half_turn_component),
+                translation=transform.translation,
+            )
+            camera_from_optical = SimpleNamespace(
+                rotation=transform.rotation, translation=SimpleNamespace(x=0, y=1, z=0),
+            )
+            transport._tf.lookup_transform.reset_mock()
+            transport._tf.lookup_transform.side_effect = [
+                DisconnectedTF(), SimpleNamespace(transform=base_from_head),
+                SimpleNamespace(transform=camera_from_optical),
+            ]
+            estimate = card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
+            self.assertEqual(estimate["state"], "estimated")
+            self.assertEqual(estimate["transform_source"], "assumed_coincident_mount")
+            for axis, expected in zip("xyz", (0.0, 4.0, 6.0)):
+                self.assertAlmostEqual(estimate["point"][axis], expected)
+            self.assertEqual(transport._tf.lookup_transform.call_args_list, [
+                call("base_link", "color_optical_frame", stamp),
+                call("base_link", "head_rs_link", stamp),
+                call("camera_link", "color_optical_frame", stamp),
+            ])
+            transport._tf.lookup_transform.side_effect = [DisconnectedTF(), LookupError()]
+            self.assertEqual(card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})["error_code"],
+                             "CAMERA_TF_UNAVAILABLE")
+            transport._depth = depth, time.monotonic() - 2
+            self.assertEqual(card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})["error_code"],
+                             "DEPTH_UNAVAILABLE")
+        self.assertEqual(card.dispatch("locate_xy", {"image_x": 0, "image_y": 2})["error_code"], "BAD_ARGUMENT")
+        self.assertEqual(card.dispatch("locate_xy", {"image_x": 0, "image_y": 0, "name": "cup"})["error_code"],
+                         "BAD_ARGUMENT")
+        self.assertEqual(card.dispatch("info", {})["state"], "idle")
 
     def test_move_requires_explicit_boolean_confirmation_before_starting_worker(self):
         card = self.start_card(hardware_enable=True)

@@ -27,6 +27,11 @@ SETTLE_TIMEOUT_S = 3.0
 ACP_RESERVE_S = 6.0
 MPC_STOP_RESERVE_S = 11.0
 IK_PREFLIGHT_TIMEOUT_S = 5.0
+DEPTH_TOPIC = "/camera/camera/aligned_depth_to_color/image_raw"
+CAMERA_INFO_TOPIC = "/camera/camera/color/camera_info"
+DEPTH_MAX_AGE_S = 0.5
+HEAD_CAMERA_MOUNT = "head_rs_link"
+CAMERA_ROOT = "camera_link"
 
 
 class InvalidPath(Exception):
@@ -88,10 +93,67 @@ def _error(code, message):
     return {"state": "error", "error_code": code, "message": message}
 
 
+def _transform_point(transform, point):
+    q, t = transform.rotation, transform.translation
+    rotation = (q.x, q.y, q.z, q.w)
+    translation = np.array((t.x, t.y, t.z))
+    if not math.isclose(math.hypot(*rotation), 1.0, abs_tol=0.01) or not np.isfinite(translation).all():
+        raise MotionError("CAMERA_TF_UNAVAILABLE", "Invalid camera transform")
+    return _quaternion_matrix(rotation) @ point + translation
+
+
+def _depth_point(depth, info, image_x, image_y):
+    """Back-project a VOP color-image point into the color optical frame, in meters.
+
+    VOP uses unitless coordinates in [-1, 1], centered on the image.
+    Image X increases to the right and image Y increases downward.
+    The optical frame starts at the camera's optical center, with X right,
+    Y down and Z forward along the optical axis.
+    """
+    if (not depth.header.frame_id or depth.header.frame_id != info.header.frame_id
+            or (depth.width, depth.height) != (info.width, info.height)):
+        raise MotionError("CAMERA_CALIBRATION", "Aligned depth and camera intrinsics do not match")
+    fx, fy, cx, cy = (info.k[index] for index in (0, 4, 2, 5))
+    if not all(math.isfinite(value) for value in (fx, fy, cx, cy)) or min(fx, fy) <= 0:
+        raise MotionError("CAMERA_CALIBRATION", "Invalid color camera intrinsics")
+    if depth.encoding not in ("16UC1", "mono16") or (
+            min(depth.width, depth.height) <= 0 or depth.step < depth.width * 2
+            or len(depth.data) < depth.step * depth.height):
+        raise MotionError("DEPTH_INVALID", "Expected a 16-bit aligned depth image in millimeters")
+    u = min(round((image_x + 1) * depth.width / 2), depth.width - 1)
+    v = min(round((image_y + 1) * depth.height / 2), depth.height - 1)
+    offset = v * depth.step + u * 2
+    z = int.from_bytes(depth.data[offset:offset + 2], "big" if depth.is_bigendian else "little") / 1000
+    if z <= 0:
+        raise MotionError("DEPTH_INVALID", "The selected image point has no depth measurement")
+    x_distorted, y_distorted = (u - cx) / fx, (v - cy) / fy
+    x, y = x_distorted, y_distorted
+    if any(info.d):
+        if (info.distortion_model != "plumb_bob" or len(info.d) != 5
+                or not all(math.isfinite(value) for value in info.d)):
+            raise MotionError("CAMERA_CALIBRATION", "Unsupported color camera distortion model")
+        k1, k2, p1, p2, k3 = info.d
+        for _ in range(12):
+            r2 = x * x + y * y
+            radial = 1 + r2 * (k1 + r2 * (k2 + r2 * k3))
+            dx = 2 * p1 * x * y + p2 * (r2 + 2 * x * x)
+            dy = p1 * (r2 + 2 * y * y) + 2 * p2 * x * y
+            if math.hypot(x * radial + dx - x_distorted, y * radial + dy - y_distorted) < 1e-7:
+                break
+            if not math.isfinite(radial) or radial <= 0:
+                raise MotionError("CAMERA_CALIBRATION", "Color camera undistortion failed")
+            x, y = (x_distorted - dx) / radial, (y_distorted - dy) / radial
+        else:
+            raise MotionError("CAMERA_CALIBRATION", "Color camera undistortion did not converge")
+    return np.array((x * z, y * z, z)), (u, v)
+
+
 class _RosTransport:
     def __init__(self, executor, feedback):
         from rclpy.node import Node
         from rclpy.qos import qos_profile_sensor_data
+        from sensor_msgs.msg import CameraInfo, Image
+        from tf2_ros import Buffer, TransformListener
         from xbot_common_interfaces.msg import ServoPose
         from xbot_common_interfaces.srv import StringMessage
 
@@ -101,7 +163,57 @@ class _RosTransport:
         self.subscription = self.node.create_subscription(
             ServoPose, "/get_pose", feedback, qos_profile_sensor_data)
         self.service = self.node.create_client(StringMessage, "/teleoperation/service")
+        self._camera_lock = threading.Lock()
+        self._depth = None
+        self._camera_info = None
+        self._tf = Buffer()
+        self._tf_listener = TransformListener(self._tf, self.node)
+        self.node.create_subscription(Image, DEPTH_TOPIC, self._on_depth, qos_profile_sensor_data)
+        self.node.create_subscription(CameraInfo, CAMERA_INFO_TOPIC, self._on_camera_info, qos_profile_sensor_data)
         executor.add_node(self.node)
+
+    def _on_depth(self, depth):
+        with self._camera_lock:
+            self._depth = depth, time.monotonic()
+
+    def _on_camera_info(self, info):
+        with self._camera_lock:
+            self._camera_info = info
+
+    def locate(self, x, y, *, allow_mount_estimate=False):
+        from rclpy.time import Time
+        from tf2_ros import ConnectivityException, TransformException
+
+        with self._camera_lock:
+            sample, info = self._depth, self._camera_info
+        if sample is None or info is None or time.monotonic() - sample[1] > DEPTH_MAX_AGE_S:
+            raise MotionError("DEPTH_UNAVAILABLE", "No recent aligned depth and color camera calibration")
+        depth = sample[0]
+        stamp = Time.from_msg(depth.header.stamp)
+        if not stamp.nanoseconds:
+            raise MotionError("DEPTH_INVALID", "The depth image has no capture timestamp")
+        point, pixel = _depth_point(depth, info, x, y)
+        optical_frame = depth.header.frame_id
+        transform_source = "tf"
+        try:
+            try:
+                base_from_optical = self._tf.lookup_transform(FRAME, optical_frame, stamp).transform
+                position = _transform_point(base_from_optical, point)
+            except ConnectivityException:
+                if not allow_mount_estimate:
+                    raise
+                # Test-only assumption: head_rs_link and camera_link share origin and axes.
+                base_from_mount = self._tf.lookup_transform(FRAME, HEAD_CAMERA_MOUNT, stamp).transform
+                camera_from_optical = self._tf.lookup_transform(CAMERA_ROOT, optical_frame, stamp).transform
+                camera_point = _transform_point(camera_from_optical, point)
+                position = _transform_point(base_from_mount, camera_point)
+                transform_source = "assumed_coincident_mount"
+        except TransformException as exc:
+            raise MotionError("CAMERA_TF_UNAVAILABLE", "No camera-to-base_link transform at the depth timestamp") from exc
+        state = "located" if transform_source == "tf" else "estimated"
+        return {"state": state, "frame_id": FRAME, "point": dict(zip("xyz", map(float, position))),
+                "depth_m": float(point[2]), "pixel": dict(zip(("u", "v"), pixel)),
+                "depth_stamp_ns": stamp.nanoseconds, "transform_source": transform_source}
 
     def request(self, command):
         if not self.service.wait_for_service(timeout_sec=1.0):
@@ -137,6 +249,7 @@ class Plugin:
         self._executor = executor
         self._client = client
         self._hardware_enable = config.get("hardware_enable") is True
+        self._allow_camera_mount_estimate = config.get("allow_camera_mount_estimate") is True
         self._transport = None
         self._state_lock = threading.Lock()
         self._active = None
@@ -165,23 +278,39 @@ class Plugin:
                 "Move one Q5 wrist flange to a position in base_link (meters), "
                 "allowing the wrist orientation to adapt along the path. "
                 "In Motus, move reserves both arms and the head. "
-                "Schedule head and other arm actions separately."
+                "Schedule head and other arm actions separately. "
+                "locate_xy reports a surface point in base_link (meters) without moving the robot."
             ),
             "inputSchema": {
                 "type": "object", "properties": {
-                    "action": {"type": "string", "enum": ["start", "move", "stop", "info"]},
+                    "action": {"type": "string", "enum": ["start", "move", "locate_xy", "stop", "info"]},
                     "side": {"type": "string", "enum": ["left", "right"]},
-                    **{axis: {"type": "number"} for axis in "xyz"},
+                    # Absolute wrist-flange target in the URDF chassis frame.
+                    # Zero is the base_link origin. Directions are relative to Q5.
+                    "x": {"type": "number", "description": "Wrist-flange X in base_link (meters), positive forward."},
+                    "y": {"type": "number", "description": "Wrist-flange Y in base_link (meters), positive to the robot's left."},
+                    "z": {"type": "number", "description": "Wrist-flange Z in base_link (meters), positive up."},
+                    "image_x": {"type": "number", "minimum": -1, "maximum": 1,
+                                "description": "VOP color-image X, unitless: left -1, center 0, right +1."},
+                    "image_y": {"type": "number", "minimum": -1, "maximum": 1,
+                                "description": "VOP color-image Y, unitless: top -1, center 0, bottom +1."},
                     "confirm": {"type": "boolean", "description": "Confirm this physical arm move."},
                 },
                 "required": ["action"],
                 "additionalProperties": False,
                 "if": {"properties": {"action": {"const": "move"}}},
                 "then": {"required": ["confirm"], "properties": {"confirm": {"const": True}}},
+                "allOf": [{
+                    "if": {"properties": {"action": {"const": "locate_xy"}}},
+                    "then": {"required": ["image_x", "image_y"]},
+                }],
                 "x-is-dangerous": True,
                 "x-action-params": {
                     "start": {"params": []},
-                    "move": {"params": ["side", "x", "y", "z", "confirm"]},
+                    "move": {"params": ["side", "x", "y", "z", "confirm"],
+                             "description": "Move the wrist flange to an absolute XYZ target in the Q5 chassis frame."},
+                    "locate_xy": {"params": ["image_x", "image_y"],
+                                  "description": "Use recent aligned depth to return a stationary surface point in base_link (meters)."},
                     "stop": {"params": []}, "info": {"params": []},
                 },
                 "x-completion": {"actions": ["move"], "timeout": ACTION_TIMEOUT_S},
@@ -219,8 +348,19 @@ class Plugin:
         if action == "info":
             with self._state_lock:
                 return self._info()
+        if action == "locate_xy":
+            x, y = args.get("image_x"), args.get("image_y")
+            if set(args) != {"image_x", "image_y"} or not all(
+                    type(value) in (int, float) and -1 <= value <= 1 for value in (x, y)):
+                return _error("BAD_ARGUMENT", "Provide image_x and image_y in the VOP range [-1, 1]")
+            if self._transport is None:
+                return _error("DEPTH_UNAVAILABLE", "Start the card before locating an image point")
+            try:
+                return self._transport.locate(x, y, allow_mount_estimate=self._allow_camera_mount_estimate)
+            except MotionError as exc:
+                return _error(exc.code, str(exc))
         if action != "move":
-            return _error("BAD_ARGUMENT", "Expected move, stop or info")
+            return _error("BAD_ARGUMENT", "Expected start, move, locate_xy, stop or info")
         side = args.get("side")
         try:
             target = tuple(args[axis] for axis in "xyz")
