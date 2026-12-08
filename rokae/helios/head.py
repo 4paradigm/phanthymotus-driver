@@ -394,7 +394,9 @@ class HeliosHead:
                 bounds = f">{field['exclusiveMinimum']:g}, ≤{maximum:g}"
             else:
                 bounds = f"{field['minimum']:g}–{maximum:g}"
-            field["description"] = f"Range {bounds}. {field['description']}."
+            field["description"] = (
+                f"Range {bounds}. Default {field['default']:g}. {field['description']}."
+            )
         return tool
 
     def dispatch(self, action, args):

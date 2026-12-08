@@ -61,7 +61,7 @@ def test_head_gesture_schema_requires_confirmation_only_for_motion():
     assert schema["x-action-params"]["cancel"]["params"] == []
 
 
-def test_head_gesture_displays_parameter_ranges():
+def test_head_gesture_displays_parameter_ranges_and_defaults():
     fields = HeliosHead({}).get_tool()["inputSchema"]["properties"]
     expected = {
         "cycles": "1–5",
@@ -72,7 +72,8 @@ def test_head_gesture_displays_parameter_ranges():
         "scan_amplitude": ">0.5, ≤90",
     }
     for name, bounds in expected.items():
-        assert fields[name]["description"].startswith(f"Range {bounds}. ")
+        field = fields[name]
+        assert field["description"].startswith(f"Range {bounds}. Default {field['default']:g}. ")
 
 
 @pytest.mark.parametrize(("action", "parameter", "value", "accepted"), [
