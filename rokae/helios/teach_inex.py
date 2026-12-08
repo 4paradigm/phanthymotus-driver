@@ -1,7 +1,7 @@
 """Single-arm teaching over the installed iNex HMI WebSocket."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import math
 import time
 
@@ -81,6 +81,34 @@ class TeachSession:
                 break
         self.tracking.position(time.monotonic())
         return self.tracking
+
+    @asynccontextmanager
+    async def servo_feedback(self):
+        """The monitor owns the WebSocket until shutdown. The SDK loop only reads cached feedback."""
+        async def monitor():
+            while True:
+                await self.refresh()
+                self.motor_ready()
+                if self.state[PLAN][self.group].get("planner_state") == 4:
+                    raise RuntimeError("ServoJ 规划器报告故障")
+
+        reader = asyncio.create_task(monitor())
+
+        def read_cached(now):
+            if reader.done():
+                reader.result()
+            if any(now - self.received[topic] > 1 for topic in TOPICS):
+                raise TimeoutError("iNex 反馈更新中断")
+            sample_at, measured = self.tracking.position(now)
+            return sample_at, measured, self.state[PLAN][self.group].get("plan_mode") == 4
+
+        try:
+            yield read_cached
+        finally:
+            self.tracking = None
+            reader.cancel()
+            with suppress(asyncio.CancelledError):
+                await reader
 
     async def wait_for(self, topics, since=0, timeout=3):
         deadline = time.monotonic() + timeout

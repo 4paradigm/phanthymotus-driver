@@ -1,12 +1,11 @@
 """Record hand-guided feedback and replay one named single-arm trajectory."""
 
 import asyncio
-from contextlib import suppress
 import time
 
 from common.vendor_runtime import tool
 from .arm_teach import TeachingCard, number
-from .teach_inex import PART, PLAN, PLAY_TIMEOUT, TOPICS
+from .teach_inex import PART, PLAY_TIMEOUT
 from .teach_servo import PERIOD, native_servo
 from .teach_store import label
 from .teach_tracking import RecordingFrames
@@ -256,13 +255,6 @@ class TrajectoryTeach(TeachingCard):
         return await asyncio.wait_for(run_path(), PLAY_TIMEOUT)
 
     async def stream(self, session, pipe, tracking, trace, rate, report, name, checkpoint):
-        async def monitor():
-            while True:
-                await session.refresh()
-                session.motor_ready()
-                if session.state[PLAN][session.group].get("planner_state") == 4:
-                    raise RuntimeError("ServoJ 规划器报告故障")
-
         # Select the joint position profile even if already at the starting pose.
         await session.profile(1)
         await session.refresh()
@@ -279,77 +271,70 @@ class TrajectoryTeach(TeachingCard):
         tolerance = trace.tolerance()
         moved = resuming and checkpoint["observed_motion"]
         servo_observed = False
-        watch = asyncio.create_task(monitor())
         try:
-            tracking.begin()
-            await pipe.command("start")
-            origin = previous = next_tick = time.monotonic()
-            next_report = origin
-            speed = 0.0 if resuming else RATES[rate]
-            settle_since = None
-            pause_issued = None
-            final_issued = None
-            while not self.cancelled.is_set():
-                now = time.monotonic()
-                if watch.done():
-                    await watch
-                if now - previous > 0.15 or any(now - session.received[t] > 1 for t in TOPICS):
-                    raise TimeoutError("ServoJ 指令或 iNex 反馈更新中断")
-                elapsed = now - origin
-                sample_at, measured = tracking.position(now)
-                moved |= distance(measured, trace.angles[0] if resuming else initial) >= tolerance
-                servo_observed |= session.state[PLAN][session.group].get("plan_mode") == 4
-                with self.lock:
-                    rate = self.requested_rate
-                    pausing = self.pause_requested
-                goal = 0.0 if pausing else RATES[rate]
-                dt = now - previous
-                # Limit the change in playback rate to two units per second.
-                step = 2.0 * dt
-                new_speed = min(speed + step, max(speed - step, goal))
-                advance = dt * (speed + new_speed) / 2
-                remaining = trace.duration - position
-                if final_issued is None:
-                    if advance >= remaining and advance > 0:
-                        duration = previous - origin + dt * remaining / advance
-                    else:
-                        duration = elapsed + (remaining - advance) / RATES[rate]
-                position = min(trace.duration, position + advance)
-                speed = new_speed
-                target = trace.at(position)
-                published_ns = await pipe.command(target, timeout=0.2)
-                issued = tracking.sent(published_ns, target)
-                if position >= trace.duration and final_issued is None:
-                    final_issued = issued
-                if now >= next_report:
-                    report("pausing" if pausing else "playing", name=name, elapsed_s=round(elapsed, 2),
-                           duration_s=duration, position_s=position, rate=rate)
-                    next_report = now + 0.25
-                if pausing and speed == 0 and pause_issued is None:
-                    pause_issued = issued
-                if pause_issued is not None and sample_at >= pause_issued and distance(measured, target) <= tolerance:
-                    return {"state": "paused", "name": name, "position_s": position, "rate": rate,
-                            "allowed_rates": self.allowed_rates, "observed_motion": moved}
-                if final_issued is not None and sample_at >= final_issued:
-                    error = distance(measured, trace.angles[-1])
-                    if moved and servo_observed and error <= tolerance:
-                        return {"state": "completed", "max_error_deg": error, "duration_s": duration}
-                if final_issued is not None or pause_issued is not None:
-                    settle_since = settle_since or now
-                if settle_since is not None and now - settle_since > 2:
-                    raise RuntimeError("未确认 ServoJ 模式、实测运动或末点到位")
-                previous = now
-                next_tick = max(next_tick + PERIOD, now)
-                await asyncio.sleep(max(0, next_tick - time.monotonic()))
-            return {"state": "cancelled"}
+            async with session.servo_feedback() as read_cached:
+                tracking.begin()
+                await pipe.command("start")
+                origin = previous = next_tick = time.monotonic()
+                next_report = origin
+                speed = 0.0 if resuming else RATES[rate]
+                settle_since = None
+                pause_issued = None
+                final_issued = None
+                while not self.cancelled.is_set():
+                    now = time.monotonic()
+                    if now - previous > 0.15:
+                        raise TimeoutError("ServoJ 指令更新中断")
+                    elapsed = now - origin
+                    sample_at, measured, in_servo_mode = read_cached(now)
+                    moved |= distance(measured, trace.angles[0] if resuming else initial) >= tolerance
+                    servo_observed |= in_servo_mode
+                    with self.lock:
+                        rate = self.requested_rate
+                        pausing = self.pause_requested
+                    goal = 0.0 if pausing else RATES[rate]
+                    dt = now - previous
+                    # Limit the change in playback rate to two units per second.
+                    step = 2.0 * dt
+                    new_speed = min(speed + step, max(speed - step, goal))
+                    advance = dt * (speed + new_speed) / 2
+                    remaining = trace.duration - position
+                    if final_issued is None:
+                        if advance >= remaining and advance > 0:
+                            duration = previous - origin + dt * remaining / advance
+                        else:
+                            duration = elapsed + (remaining - advance) / RATES[rate]
+                    position = min(trace.duration, position + advance)
+                    speed = new_speed
+                    target = trace.at(position)
+                    published_ns = await pipe.command(target, timeout=0.2)
+                    issued = tracking.sent(published_ns, target)
+                    if position >= trace.duration and final_issued is None:
+                        final_issued = issued
+                    if now >= next_report:
+                        report("pausing" if pausing else "playing", name=name, elapsed_s=round(elapsed, 2),
+                               duration_s=duration, position_s=position, rate=rate)
+                        next_report = now + 0.25
+                    if pausing and speed == 0 and pause_issued is None:
+                        pause_issued = issued
+                    if pause_issued is not None and sample_at >= pause_issued and distance(measured, target) <= tolerance:
+                        return {"state": "paused", "name": name, "position_s": position, "rate": rate,
+                                "allowed_rates": self.allowed_rates, "observed_motion": moved}
+                    if final_issued is not None and sample_at >= final_issued:
+                        error = distance(measured, trace.angles[-1])
+                        if moved and servo_observed and error <= tolerance:
+                            return {"state": "completed", "max_error_deg": error, "duration_s": duration}
+                    if final_issued is not None or pause_issued is not None:
+                        settle_since = settle_since or now
+                    if settle_since is not None and now - settle_since > 2:
+                        raise RuntimeError("未确认 ServoJ 模式、实测运动或末点到位")
+                    previous = now
+                    next_tick = max(next_tick + PERIOD, now)
+                    await asyncio.sleep(max(0, next_tick - time.monotonic()))
+                return {"state": "cancelled"}
         finally:
-            session.tracking = None
-            watch.cancel()
-            try:
-                with suppress(asyncio.CancelledError):
-                    await watch
-            finally:
-                await self.stop_servo(session, pipe)
+            # The feedback reader has exited before halt verification uses the socket.
+            await self.stop_servo(session, pipe)
 
     @staticmethod
     async def stop_servo(session, pipe):

@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import asyncio
 import io
 import json
 import math
@@ -32,6 +33,7 @@ def channel_catalog():
 
 class SimWire(Wire):
     subscribed = False
+    reading = False
 
     def get_extra_info(self, key):
         return ("127.0.0.1", 8080)
@@ -52,6 +54,17 @@ class SimWire(Wire):
                 robot_ids.remove(3)
 
     async def receive_json(self, timeout=None):
+        if self.reading:
+            self.robot.overlapping_reads += 1
+            raise RuntimeError("Concurrent call to receive() is not allowed")
+        self.reading = True
+        try:
+            await asyncio.sleep(0)
+            return await self._receive_packet(timeout)
+        finally:
+            self.reading = False
+
+    async def _receive_packet(self, timeout):
         robot = self.robot
         if robot.takeover:
             robot.takeover = False
@@ -73,6 +86,7 @@ class SimWire(Wire):
 
 
 class SimRobot(Robot):
+    overlapping_reads = 0
     velocity_limit = 90
     capacity = 20
     takeover = False
@@ -128,6 +142,7 @@ def rig(tmp_path):
         return bundle.dispatch("trajectory_teach", dict(action=action, side=side, name=name, **kwargs))
     yield robot, card, bundle, call, finished, results
     bundle.stop_all()
+    assert robot.overlapping_reads == 0
 
 
 def test_trim_slow_interpolation_and_path_reversal():
@@ -583,3 +598,36 @@ def test_recording_gap_preserves_per_axis_gap_guard():
         recorder.ingest(axis, 1.1, 3., 1.2)
     with pytest.raises(ValueError, match="J3"):
         recorder.ingest(2, 2.11, 3., 2.12)
+
+
+def test_servo_feedback_releases_socket_before_stop_verification():
+    async def run():
+        robot = SimRobot()
+        wire = SimWire(robot)
+        session = TeachSession(wire, "left")
+        receiving = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def pending_packet(timeout):
+            receiving.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        wire._receive_packet = pending_packet
+        session.tracking = SimpleNamespace(position=lambda now: (now, pose(1)))
+        session.state[PLAN] = {session.group: {"plan_mode": 4}}
+        async with session.servo_feedback() as read_cached:
+            await asyncio.wait_for(receiving.wait(), 1)
+            now = time.monotonic()
+            session.received.update(dict.fromkeys(TOPICS, now))
+            assert read_cached(now) == (now, pose(1), True)
+            assert wire.reading
+        assert cancelled.is_set() and not wire.reading
+        del wire._receive_packet
+        # Shutdown RPCs can receive replies on the same connection.
+        await session.profile(1)
+        assert robot.overlapping_reads == 0
+
+    asyncio.run(run())
