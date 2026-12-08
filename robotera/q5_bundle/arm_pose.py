@@ -172,12 +172,16 @@ class Plugin:
                     "action": {"type": "string", "enum": ["start", "move", "stop", "info"]},
                     "side": {"type": "string", "enum": ["left", "right"]},
                     **{axis: {"type": "number"} for axis in "xyz"},
+                    "confirm": {"type": "boolean", "description": "Confirm this physical arm move."},
                 },
                 "required": ["action"],
                 "additionalProperties": False,
+                "if": {"properties": {"action": {"const": "move"}}},
+                "then": {"required": ["confirm"], "properties": {"confirm": {"const": True}}},
+                "x-is-dangerous": True,
                 "x-action-params": {
                     "start": {"params": []},
-                    "move": {"params": ["side", "x", "y", "z"]},
+                    "move": {"params": ["side", "x", "y", "z", "confirm"]},
                     "stop": {"params": []}, "info": {"params": []},
                 },
                 "x-completion": {"actions": ["move"], "timeout": ACTION_TIMEOUT_S},
@@ -223,8 +227,10 @@ class Plugin:
             valid = all(type(value) in (int, float) and math.isfinite(value) for value in target)
         except (KeyError, OverflowError):
             valid = False
-        if side not in ("left", "right") or not valid or set(args) - {"side", "x", "y", "z"}:
+        if side not in ("left", "right") or not valid or set(args) - {"side", "x", "y", "z", "confirm"}:
             return _error("BAD_ARGUMENT", "Provide side (left or right) and finite x, y, z")
+        if args.get("confirm") is not True:
+            return _error("CONFIRM_REQUIRED", "Physical arm movement requires confirm=true")
         target = tuple(float(value) for value in target)
         with self._state_lock:
             if self._active:
