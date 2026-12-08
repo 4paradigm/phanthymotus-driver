@@ -127,7 +127,8 @@ Office 的 `fanshi_message_send` 卡片可以向指定群发送文字、PNG/JPEG
    MCP 和图片上传保留在内网。Office 自身端口提供 HTTP，HTTPS 由网关终止。
 4. 回到对应的范式+群机器人设置，打开「接收消息」，粘贴上述完整地址并保存。卡片配置生效后即可原样回显平台的 `echostr`；
    启动画布后才接收消息。平台配置页上的 Token 与本卡自设的回调路径密钥是独立设置。
-5. 在群内 @ 这个群机器人，发一段专属测试文字。在它对应的画布执行 `receive`，核对 `robot_account`、`from_userid`、`text`。
+5. 在群内 @ 这个群机器人，发一段专属测试文字。智能控制运行时，Activity 中应出现来源为 `mcp:fanshi_message_send`
+   的 trigger，智能体随即处理；也可在它对应的画布执行 `receive`，核对 `robot_account`、`from_userid`、`text`。
    再在同一张卡上执行 `send`，用 `result` 查发送结果，并在群中核对发言者。其余设备照此绑定。
 
 | 画布字段 | 每台设备填什么 |
@@ -171,6 +172,22 @@ Office 的 `fanshi_message_send` 卡片可以向指定群发送文字、PNG/JPEG
 `after_id`。重复读取同一页不会删除消息，空列表表示当前没有新消息。每条返回发送者、群、消息 ID、文字及元素类型。
 图片和链接返回类型，文字最多保留 8192 字符。该卡不自动回复，技能可用 `send` 决定何时应答。
 收件箱按消息 ID 去重并保留最近 128 条，更换绑定或重启进程会清空。若得到 `cursor_expired`，清空游标后重读现有记录。
+
+#### 收到消息立即唤醒智能体
+
+每条带文字的新消息入收件箱后，Office 会立刻向本机 Agent Core 的 `POST /api/event` 推送一条事件，
+`source` 为 `mcp:fanshi_message_send`。Agent Core 把来源含 `message` 的事件交给主智能体，
+所以不必等下一次 `send` 等动作的完成回执，也不必轮询 `receive`。事件文字写明群、发送者、消息 ID 和内容，
+`payload` 与 `receive` 返回的单条消息相同，另加 `type: fanshi_group_message` 和 `robot_account`。
+
+- 推送在后台线程按到达顺序进行，不拖慢对平台回调的应答；同一消息 ID 的重复回调只推送一次。
+- 只有 `@` 没有文字的消息不推送，仍可用 `receive` 读到。卡片停止或更换绑定后，尚未推出的事件会被丢弃。
+- Agent Core 配置了 `ACCESS_TOKEN` 时，`/api/event` 需要 `Authorization: Bearer <ACCESS_TOKEN>`。
+  Office 读取同一个 `ACCESS_TOKEN`（环境变量或 `/opt/phanthy-motus/.env`）并自动携带。
+- 推送失败时日志打印 `agent_notify_failed`，消息仍留在收件箱。`info` 的 `agent_notify` 给出 `sent`、`failed`、`dropped` 计数。
+- 智能控制未运行时，Agent Core 会丢弃事件，这时群消息不会被执行。
+- 群内任何能 @ 这个群机器人的成员都能发起请求。只把机器人放进可信的群。
+
 本机 Agent Core 通过回环地址调用这张卡。远程直连或带 `Origin` 的请求调用任何动作时，
 都需要 Office 已配置 `ACCESS_TOKEN`，并在 `X-Access-Token` 请求头中提供匹配值。
 这项检查从首次配置起生效，也适用于只发送消息的设备。

@@ -5,6 +5,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import ssl
 import threading
@@ -158,8 +159,11 @@ def _combine_results(parts):
     return result
 
 
-def _complete(action_id, result):
-    """Report ACP completion to the local Core; never relax Webhook TLS checks."""
+def _agent_core():
+    """Return the loopback Agent Core endpoint and its TLS context.
+
+    Only this local Core may be relaxed; Webhook TLS checks are never relaxed.
+    """
     endpoint = os.environ.get("AGENT_CORE_URL", "https://localhost:15678").rstrip("/")
     parsed = urlsplit(endpoint)
     if parsed.scheme not in ("http", "https") or parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
@@ -170,6 +174,53 @@ def _complete(action_id, result):
         context = ssl.create_default_context()
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
+    return endpoint, context
+
+
+def _message_event(account, message):
+    """Describe one inbound group message for the agent as an Agent Core event."""
+    sender = message["from_userid"]
+    text = message["text"].strip()
+    if message["text_truncated"]:
+        text += "（内容过长，已截断）"
+    return {
+        # Agent Core routes event sources containing "message" to the main agent
+        # (priority 1), so a group request starts a turn instead of waiting in the
+        # background buffer until some other completion wakes the agent.
+        "source": f"mcp:{FanshiMessageSendPlugin.PREFIX}",
+        "text": (f"范式+群 {message['group_id']} 的成员 {sender} @了本机群机器人 {account}，"
+                 f"消息 ID {message['message_id']}：\n{text}\n"
+                 "请把这条消息当作该成员的请求立即处理。需要在群里答复时调用 fanshi_message_send 的 send，"
+                 f"可用 at_userid=\"{sender}\" @回对方。这条消息已在收件箱，无需为它再调用 receive。"),
+        "payload": {"type": "fanshi_group_message", "robot_account": account, **message},
+    }
+
+
+def _notify_agent(event):
+    """POST one inbound message to the local Agent Core event bus."""
+    endpoint, context = _agent_core()
+    request = Request(endpoint + "/api/event",
+                      data=json.dumps(event, ensure_ascii=False).encode("utf-8"),
+                      headers={"Content-Type": "application/json"}, method="POST")
+    from common.file_intake import access_token
+    token = access_token()
+    if token:
+        # Unlike /api/acp/complete, /api/event is not exempt from Core token auth.
+        request.add_header("Authorization", "Bearer " + token)
+    opener = build_opener(_NoRedirect(), *([HTTPSHandler(context=context)] if context else []))
+    try:
+        with opener.open(request, timeout=5) as response:
+            code = response.status
+    except HTTPError as exc:
+        with exc:
+            code = exc.code
+    if not 200 <= code < 300:
+        raise ValueError(f"Agent Core rejected the event with HTTP {code}")
+
+
+def _complete(action_id, result):
+    """Report ACP completion to the local Core."""
+    endpoint, context = _agent_core()
     status = "completed" if result["status"] == "accepted" else "error"
     if result["status"] == "cancelled":
         status = "cancelled"
@@ -194,6 +245,11 @@ class FanshiMessageSendPlugin:
         self._jobs = OrderedDict()
         self._inbox = OrderedDict()
         self._worker_thread = None
+        # Inbound messages are announced to Agent Core in arrival order by one
+        # thread, so the platform callback is answered without waiting on Core.
+        self._notices = queue.Queue(maxsize=INBOX_SIZE)
+        self._notifier_thread = None
+        self._notify_stats = {"sent": 0, "failed": 0, "dropped": 0}
         self._image_roots = (Path("/opt/phanthy-motus/data/images"),
                              Path(os.environ.get("FILE_INTAKE_DIR", "/work/uploads")))
         # YAML is an optional fallback for hand-run deployments. Invalid or
@@ -208,7 +264,8 @@ class FanshiMessageSendPlugin:
             "name": self.PREFIX, "type": "actuator", "multiInstance": False,
             "description": (
                 "向预先配置的范式+群发送文字和可选单张图片、@一个成员。"
-                "开通群机器人回调后，receive 读取群内发给本机的消息，可按游标继续读取。"
+                "开通群机器人回调后，群内 @ 本机的文字消息会立即推送给智能体处理；"
+                "receive 可按游标补读群内发给本机的消息。"
                 "同时提供文字和图片时，依次发送两条消息，用同一 action_id 跟踪。"
                 "全部 accepted 才表示整组被接受；partial 表示部分成功，勿整组重发。"
                 "无需原消息 ID。send 返回 queued 只表示已排队；等待完成回执，"
@@ -312,7 +369,55 @@ class FanshiMessageSendPlugin:
                 self._inbox[message["message_id"]] = message
                 if len(self._inbox) > INBOX_SIZE:
                     self._inbox.popitem(last=False)
+                self._announce(generation, settings.binding.account, message)
             return 200
+
+    def _announce(self, generation, account, message):
+        """Queue a new inbound message for Agent Core; caller holds the lock."""
+        if not message["text"].strip():
+            # A bare @ or an image-only message carries no request to act on.
+            # It stays readable through receive.
+            return
+        try:
+            self._notices.put_nowait((generation, _message_event(account, copy.deepcopy(message))))
+        except queue.Full:
+            self._notify_stats["dropped"] += 1
+            print(f"[fanshi_message_send] message_id={message['message_id']} "
+                  "agent_notify_dropped; use receive", flush=True)
+            return
+        if self._notifier_thread is None or not self._notifier_thread.is_alive():
+            self._notifier_thread = threading.Thread(target=self._notifier, daemon=True)
+            try:
+                self._notifier_thread.start()
+            except RuntimeError:
+                self._notifier_thread = None
+                print("[fanshi_message_send] agent_notify_thread_failed; use receive", flush=True)
+
+    def _notifier(self):
+        while True:
+            try:
+                generation, event = self._notices.get(timeout=30)
+            except queue.Empty:
+                with self._lock:
+                    if self._notices.empty():
+                        self._notifier_thread = None
+                        return
+                continue
+            message_id = event["payload"]["message_id"]
+            with self._lock:
+                current = self._active and generation == self._generation
+            if not current:
+                # Stopped or rebound since arrival: do not start a turn for it.
+                continue
+            try:
+                _notify_agent(event)
+                outcome = "sent"
+            except Exception as exc:
+                outcome = "failed"
+                print(f"[fanshi_message_send] message_id={message_id} agent_notify_failed "
+                      f"({type(exc).__name__}); use receive", flush=True)
+            with self._lock:
+                self._notify_stats[outcome] += 1
 
     def _receive(self, args):
         with self._lock:
@@ -448,6 +553,7 @@ class FanshiMessageSendPlugin:
                     return {"state": "ready" if self._active else "idle", "busy": self._busy,
                             "configured": self._settings is not None, "robot_account": binding.account if binding else "",
                             "receive_enabled": bool(binding and self._active), "inbox_count": len(self._inbox),
+                            "agent_notify": dict(self._notify_stats),
                             "topic_in": [], "topic_out": []}
                 action_id = args.get("action_id", "")
                 if not isinstance(action_id, str) or action_id not in self._jobs:

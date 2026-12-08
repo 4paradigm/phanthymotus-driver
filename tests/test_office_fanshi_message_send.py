@@ -549,8 +549,35 @@ class SendOnlyAccessTests(OfficeMCPTestCase):
 class GroupReceiveTests(OfficeMCPTestCase):
     def setUp(self):
         super().setUp()
+        # Callbacks announce new messages to Agent Core; keep that offline here.
+        self.notified = []
+        self.notify_lock = threading.Condition()
+
+        def notify(event):
+            with self.notify_lock:
+                self.notified.append(event)
+                self.notify_lock.notify_all()
+
+        patcher = patch.object(card, "_notify_agent", side_effect=notify)
+        self.notify = patcher.start()
+        self.addCleanup(patcher.stop)
         self.config = self.settings(1)
         self.assertTrue(self.call("config", **self.config)["ok"])
+
+    def wait_notified(self, count, timeout=3):
+        with self.notify_lock:
+            self.assertTrue(self.notify_lock.wait_for(lambda: len(self.notified) >= count, timeout),
+                            f"expected {count} Agent Core events, got {len(self.notified)}")
+        return list(self.notified)
+
+    def drain_notifier(self):
+        thread = self.plugin._notifier_thread
+        deadline = time.monotonic() + 3
+        while not self.plugin._notices.empty() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        # The last dequeued item may still be in flight.
+        time.sleep(0.05)
+        return thread
 
     @staticmethod
     def settings(number):
@@ -689,6 +716,126 @@ class GroupReceiveTests(OfficeMCPTestCase):
             self.assertFalse(self.call("config", **{**self.config, **changes})["ok"])
             self.assertFalse(self.call("start")["ok"])
             self.assertEqual(self.http("GET", self.path(self.config) + "?echostr=x")[0], 404)
+
+    def test_new_group_message_wakes_agent_once_in_arrival_order(self):
+        self.call("start")
+        path = self.path(self.config)
+        first, second = self.event(msg_id=11), self.event(msg_id=12)
+        second["message"]["body"] = [{"type": "AT"}, {"type": "TEXT", "content": " /拍一张现场照片 "}]
+        for event in (first, first, second):
+            self.assertEqual(self.http("POST", path, self.encrypted(self.config, event)), (200, b""))
+        events = self.wait_notified(2)
+        self.drain_notifier()
+        self.assertEqual(len(self.notified), 2, "a repeated callback must not start a second turn")
+        self.assertEqual([e["payload"]["message_id"] for e in events], ["11", "12"])
+        event = events[1]
+        # Agent Core sends sources containing "message" to the main agent.
+        self.assertEqual(event["source"], "mcp:fanshi_message_send")
+        self.assertIn("message", event["source"])
+        self.assertIn("/拍一张现场照片\n", event["text"])
+        self.assertIn('at_userid="tester"', event["text"])
+        self.assertEqual(event["payload"], {"type": "fanshi_group_message", "robot_account": "test_robot_1",
+                                            "message_id": "12", "group_id": "815", "from_userid": "tester",
+                                            "text": " /拍一张现场照片 ", "text_truncated": False,
+                                            "types": ["AT", "TEXT"]})
+        for field in ("encoding_aes_key", "callback_key", "webhook_url"):
+            self.assertNotIn(self.config[field], json.dumps(events, ensure_ascii=False))
+        # receive keeps working as a catch-up path for the same messages.
+        self.assertEqual([m["message_id"] for m in self.call("receive")["messages"]], ["11", "12"])
+        self.assertEqual(self.call("info")["agent_notify"], {"sent": 2, "failed": 0, "dropped": 0})
+
+    def test_bare_mention_and_unrelated_events_do_not_wake_agent(self):
+        self.call("start")
+        path = self.path(self.config)
+        bare = self.event(msg_id=21)
+        bare["message"]["body"] = [{"type": "AT"}, {"type": "TEXT", "content": " "}]
+        for event in (bare, self.event(msg_id=22, group=999)):
+            self.assertEqual(self.http("POST", path, self.encrypted(self.config, event))[0], 200)
+        self.drain_notifier()
+        self.notify.assert_not_called()
+        self.assertEqual([m["message_id"] for m in self.call("receive")["messages"]], ["21"])
+
+    def test_stop_before_delivery_drops_pending_announcement(self):
+        self.call("start")
+        _, generation = self.plugin.callback_binding(self.path(self.config))
+        with patch.object(card.threading.Thread, "start"):
+            self.assertEqual(self.plugin.accept_callback(generation, self.event(31)), 200)
+        self.assertEqual(self.call("stop")["state"], "idle")
+        self.plugin._notifier_thread = None
+        self.call("start")
+        self.assertEqual(self.plugin.accept_callback(self.plugin._generation, self.event(32)), 200)
+        events = self.wait_notified(1)
+        self.drain_notifier()
+        self.assertEqual([e["payload"]["message_id"] for e in self.notified], ["32"])
+        self.assertEqual(events[0]["payload"]["message_id"], "32")
+
+    def test_core_failure_is_logged_and_message_stays_readable(self):
+        self.call("start")
+        self.notify.side_effect = OSError("connection refused")
+        with patch("builtins.print") as printed:
+            self.assertEqual(self.http("POST", self.path(self.config),
+                                       self.encrypted(self.config, self.event(41)))[0], 200)
+            deadline = time.monotonic() + 3
+            while self.call("info")["agent_notify"]["failed"] < 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+        self.assertEqual(self.call("info")["agent_notify"], {"sent": 0, "failed": 1, "dropped": 0})
+        self.assertIn("message_id=41 agent_notify_failed", str(printed.call_args_list))
+        self.assertEqual([m["message_id"] for m in self.call("receive")["messages"]], ["41"])
+
+
+class AgentCoreEventTests(unittest.TestCase):
+    """_notify_agent against a real loopback HTTP server standing in for Core."""
+
+    def serve(self, status=200):
+        received = []
+
+        class Core(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                received.append((self.path, self.headers.get("Authorization"), json.loads(body)))
+                self.send_response(status)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Core)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}", received
+
+    def event(self):
+        return card._message_event("test_robot_1", {
+            "message_id": "51", "group_id": "815", "from_userid": "tester", "text": "你好",
+            "text_truncated": False, "types": ["AT", "TEXT"]})
+
+    def test_posts_event_with_core_token(self):
+        from common import file_intake
+        url, received = self.serve()
+        for token, expected in (("core-token", "Bearer core-token"), ("", None)):
+            with self.subTest(token=token), patch.dict("os.environ", {"AGENT_CORE_URL": url}), \
+                    patch.object(file_intake, "access_token", return_value=token):
+                card._notify_agent(self.event())
+                path, auth, body = received.pop()
+                self.assertEqual((path, auth), ("/api/event", expected))
+                self.assertEqual(body["source"], "mcp:fanshi_message_send")
+                self.assertEqual(body["payload"]["text"], "你好")
+
+    def test_rejects_non_loopback_core_and_error_status(self):
+        from common import file_intake
+        with patch.dict("os.environ", {"AGENT_CORE_URL": "https://192.0.2.1:15678"}):
+            with self.assertRaises(ValueError):
+                card._notify_agent(self.event())
+        url, _ = self.serve(status=401)
+        with patch.dict("os.environ", {"AGENT_CORE_URL": url}), \
+                patch.object(file_intake, "access_token", return_value=""):
+            with self.assertRaises(ValueError):
+                card._notify_agent(self.event())
 
 
 class OfficeUploadTests(unittest.TestCase):
