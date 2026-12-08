@@ -2676,18 +2676,70 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(schema["x-action-params"]["execute"]["required"], ["skill"])
 
     def test_motion_play_rejects_out_of_bounds_duration(self):
-        # duration_ms bounds must match the 600 s x-completion timeout: a zero
-        # or negative value would report completion instantly while the RPC
-        # still runs (zero is rejected: with no motion-status feedback the A3
-        # cannot observe an open-ended playback); >600000 would outlive the
-        # Agent Core waiter.
-        for bad in (None, 0, -1, device.MOTION_PLAY_MAX_DURATION_MS + 1):
+        max_duration = device.MOTION_PLAY_MAX_DURATION_MS
+        self.assertLess(max_duration, 600_000)
+        motion = self._motion_with_test_catalog(wave=max_duration)
+        self.assertIn("wave", motion.dispatch("list", {})["motions"])
+        for bad in (None, 0, -1, max_duration + 1, 600_000):
             motion = self._motion_with_test_catalog(wave=bad)
             with self.subTest(duration=bad), self.assertRaisesRegex(ValueError, "有效资源时长"):
                 motion.dispatch("execute", {"skill": "wave", "duration_ms": 100})
             self.assertNotIn("wave", motion.dispatch("list", {})["motions"])
         # Nothing was sent to the robot for the rejected calls.
         self.assertEqual(self.transport.calls_to("MotionCommandService", "SendMotionCommand"), [])
+
+    def test_motion_play_expired_pause_resets_and_cannot_resume(self):
+        self.assertEqual(device.MotionPlayPlugin._PAUSE_LIMIT_S, 15)
+        for window, pause_limit, reason in (
+            (1.0, 0.05, "pause_timeout"),
+            (0.15, 15, "playback_timeout"),
+        ):
+            with self.subTest(reason=reason):
+                motion = self._motion_with_test_catalog(wave=80)
+                motion._PLAY_WINDOW_S = window
+                motion._PAUSE_LIMIT_S = pause_limit
+                motion._PLAY_WORKER_TICK_S = 0.01
+                reset_sent = threading.Event()
+                self.transport.calls.clear()
+                with patch.object(device, "_acp_notify", side_effect=lambda *_: reset_sent.set()) as notify:
+                    try:
+                        started = motion.dispatch("execute", {"skill": "wave"})
+                        motion.dispatch("pause", {})
+                        pause_deadline = motion._pause_deadline
+                        self.assertEqual(motion.dispatch("pause", {}), {"state": "paused"})
+                        self.assertEqual(motion._pause_deadline, pause_deadline)
+                        self.assertTrue(reset_sent.wait(2))
+                        notify.assert_called_once_with(
+                            started["action_id"], "cancelled", {"reason": reason}, "motion_play",
+                        )
+                        self.assertEqual(motion.dispatch("resume", {}), {"state": "idle"})
+                        payloads = [body for _, body in self.transport.calls_to(
+                            "MotionCommandService", "SendMotionCommand")]
+                        self.assertEqual(len(payloads), 3)
+                        self.assertTrue(payloads[1]["cmd_pause"])
+                        self.assertTrue(payloads[2]["cmd_reset"])
+                    finally:
+                        motion.dispatch("stop", {})
+
+    def test_motion_play_expired_pause_cannot_resume_if_reset_fails(self):
+        motion = self._motion_with_test_catalog()
+        motion._PAUSE_LIMIT_S = 0.05
+        motion._PLAY_WORKER_TICK_S = 0.01
+        reset_attempted = threading.Event()
+
+        def fail_timeout_reset(_reason):
+            reset_attempted.set()
+            raise device.RpcError("reset rejected")
+
+        with patch.object(motion, "_reset_motion", side_effect=fail_timeout_reset):
+            motion.dispatch("execute", {"skill": "wave"})
+            motion.dispatch("pause", {})
+            self.assertTrue(reset_attempted.wait(2))
+            self.assertEqual(motion.dispatch("resume", {}), {"state": "rejected", "reason": "motion_expired"})
+            self.assertEqual(motion.dispatch("execute", {"skill": "wave"})["reason"], "motion_busy")
+            self.assertEqual(len(self.transport.calls_to("MotionCommandService", "SendMotionCommand")), 2)
+        with patch.object(device, "_acp_notify"):
+            motion.dispatch("reset", {})
 
     def test_motion_play_pause_suspends_completion_countdown(self):
         # cmd_pause freezes the robot-side player, so wall-clock time no longer

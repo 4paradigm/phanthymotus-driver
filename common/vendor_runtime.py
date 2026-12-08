@@ -191,6 +191,11 @@ class DriverBundle:
                 print(f"[bundle] {type(plugin).__name__} stop failed: {exc}", flush=True)
 
     def get_all_tools(self) -> list[dict]:
+        """Build tools/list. Single-tool plugins may opt in to live discovery.
+
+        get_tool_for_discovery must bound external calls and return a usable
+        declaration when discovery fails. Dispatch always uses get_tool.
+        """
         definitions: list[dict] = []
         for plugin in self.plugins:
             if hasattr(plugin, "get_tools"):

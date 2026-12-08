@@ -151,9 +151,10 @@ def _acp_notify(action_id: str, status: str, result: dict, tool: str = ""):
 # Vendor constants (AimDK v3.2 dev guide §7 — values taken verbatim from the docs)
 # ---------------------------------------------------------------------------
 
-# motion_play duration ceiling — must stay consistent with the 600 s x-completion
-# timeout declared in MotionPlayPlugin.get_tool.
-MOTION_PLAY_MAX_DURATION_MS = 600_000
+# Leave time for setup, reset RPC and ACP delivery before the 600 s timeout.
+MOTION_PLAY_ACP_TIMEOUT_S = 600
+MOTION_PLAY_WINDOW_S = MOTION_PLAY_ACP_TIMEOUT_S - 20
+MOTION_PLAY_MAX_DURATION_MS = (MOTION_PLAY_WINDOW_S - 10) * 1000
 
 # 14 fixed arm joints (docs §7.1.4) — order matters, matches arm_joint_state.name.
 ARM_JOINTS = {
@@ -3707,7 +3708,7 @@ class MotionPlayPlugin:
     ACTIONS = {
         "list": ([], "实时列出可选动作的资源 ID 和显示名，再返回原始资源信息"),
         "execute": (["skill"], "选择并完整播放一次动作"),
-        "pause": ([], "暂停当前动作播放"),
+        "pause": ([], "暂停当前动作，最多 15 秒，超时自动复位"),
         "reset": ([], "立即中止当前动作并恢复初始姿态（cmd_reset）"),
         "resume": ([], "从暂停处继续播放当前动作"),
     }
@@ -3715,6 +3716,8 @@ class MotionPlayPlugin:
     def __init__(self, nodes):
         self.nodes = nodes
         self._play_action_id = None
+        self._play_deadline = math.inf
+        self._pause_deadline = math.inf
         # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set
         # on _play_action_id (settle prior / arm new) must be atomic.
         self._play_lock = threading.Lock()
@@ -3731,7 +3734,7 @@ class MotionPlayPlugin:
         schema["x-action-params"]["execute"]["required"] = ["skill"]
         # A3 exposes no motion-status topic/RPC — completion is duration-based:
         # a daemon worker sleeps duration_ms then POSTs /api/acp/complete.
-        schema["x-completion"] = {"actions": ["execute"], "timeout": 600}
+        schema["x-completion"] = {"actions": ["execute"], "timeout": MOTION_PLAY_ACP_TIMEOUT_S}
         # 动作文件驱动全身（底盘+双臂+手+腰+头），声明全通道列表让 ACP 排他仲裁。
         schema["x-resource"] = ["base", "arm_l", "arm_r", "hand_l", "hand_r",
                                 "waist", "head"]
@@ -3772,6 +3775,7 @@ class MotionPlayPlugin:
         播放的 worker 在 _paused.wait() 上永久冻结（10th PR review）。
         """
         self._paused.clear()
+        self._pause_deadline = math.inf
         action_id, self._play_action_id = self._play_action_id, None
         if action_id is not None:
             _acp_notify(action_id, status, detail, "motion_play")
@@ -3793,16 +3797,34 @@ class MotionPlayPlugin:
                     self._settle_active("cancelled", {"reason": "plugin_stopped"})
 
     _PLAY_WORKER_TICK_S = 0.2
+    _PLAY_WINDOW_S = MOTION_PLAY_WINDOW_S
+    _PAUSE_LIMIT_S = 15
 
     def _play_worker(self, action_id, motion_path, duration_ms):
         remaining_s = duration_ms / 1000.0
         result = {"motion_id": motion_path, "duration_ms": duration_ms}
-        while self._play_action_id == action_id:
-            if self._paused.is_set():
+        while True:
+            with self._play_lock:
+                if self._play_action_id != action_id:
+                    return
+                deadline = min(self._play_deadline, self._pause_deadline)
+                until_reset_s = deadline - time.monotonic()
+                if until_reset_s <= 0:
+                    reason = "pause_timeout" if self._pause_deadline <= self._play_deadline else "playback_timeout"
+                    try:
+                        self._reset_motion(reason)
+                    except Exception as exc:
+                        # Keep the expired action latched so no resume or new playback
+                        # can run until a reset succeeds.
+                        print(f"[motion_play] {action_id} {reason}: reset failed: {exc}", flush=True)
+                    return
+                paused = self._paused.is_set()
+            tick_s = min(until_reset_s, self._PLAY_WORKER_TICK_S)
+            if paused:
                 # Event.wait() returns immediately while paused.
-                time.sleep(self._PLAY_WORKER_TICK_S)
+                time.sleep(tick_s)
             elif remaining_s > 0:
-                tick_s = min(remaining_s, self._PLAY_WORKER_TICK_S)
+                tick_s = min(remaining_s, tick_s)
                 if not self._paused.wait(tick_s):
                     remaining_s -= tick_s
             elif self._finish(action_id, "completed", result):
@@ -3812,7 +3834,8 @@ class MotionPlayPlugin:
         """Claim completion only while this action is active and unpaused."""
         with self._play_lock:
             # pause holds this lock across the robot command and the flag update.
-            if self._play_action_id != action_id or self._paused.is_set():
+            if (self._play_action_id != action_id or self._paused.is_set()
+                    or time.monotonic() >= self._play_deadline):
                 return False
             self._play_action_id = None
         _acp_notify(action_id, status, result, "motion_play")
@@ -3911,6 +3934,7 @@ class MotionPlayPlugin:
         if action == "list":
             return self._list_motions()
         if action == "execute":
+            deadline = time.monotonic() + self._PLAY_WINDOW_S
             # SendMotionCommand 入参为动作文件绝对路径 + 动作最长运行毫秒数；
             # cmd_end=true 时播放完自动回初始姿态（默认 True）。
             # A3 无动作状态反馈通道，异步完成按 duration_ms 估时回报（ACP）。
@@ -3927,10 +3951,14 @@ class MotionPlayPlugin:
                 if self._play_action_id is not None:
                     return {"state": "rejected", "reason": "motion_busy",
                             "message": "当前已有动作，请等待完成或复位后再执行"}
+                _require(time.monotonic() + duration_ms / 1000.0 < deadline,
+                         "剩余时间不足以完整播放本动作，请重试")
                 response = jsonable(self.nodes.rpc.send_motion_command(
                     motion_path, duration_ms, cmd_end=True, cmd_pause=False))
                 action_id = f"motion_play_{uuid4().hex[:8]}"
                 self._play_action_id = action_id
+                self._play_deadline = deadline
+                self._pause_deadline = math.inf
                 # 每次武装新播放都清 pause 标记：_paused 只属于上一个动作，
                 # 残留会让本动作的 worker 在 _paused.wait() 上永久冻结
                 # （11th PR review）。
@@ -3953,12 +3981,25 @@ class MotionPlayPlugin:
             with self._play_lock:
                 if self._play_action_id is None:
                     return {"state": "idle"}
+                now = time.monotonic()
+                if now >= min(self._play_deadline, self._pause_deadline):
+                    return {"state": "rejected", "reason": "motion_expired"}
+                if self._paused.is_set():
+                    return {"state": "paused"}
                 response = self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_pause=True)
+                self._pause_deadline = now + self._PAUSE_LIMIT_S
                 self._paused.set()
             return jsonable(response)
         if action == "resume":
             with self._play_lock:
+                if self._play_action_id is None:
+                    return {"state": "idle"}
+                if time.monotonic() >= min(self._play_deadline, self._pause_deadline):
+                    return {"state": "rejected", "reason": "motion_expired"}
+                if not self._paused.is_set():
+                    return {"state": "playing"}
                 response = self.nodes.rpc.send_motion_command(motion_id="", duration_ms=0, cmd_pause=False)
+                self._pause_deadline = math.inf
                 self._paused.clear()
             return jsonable(response)
         if action == "reset":
