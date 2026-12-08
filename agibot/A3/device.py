@@ -701,6 +701,11 @@ class A3Nodes:
                               "ext_mic": queue.Queue(maxsize=8)}
         self._audio_threads = {}
         self._audio_thread_lock = threading.Lock()
+        # In-process taps for consumers that need the same paced PCM without a
+        # second DDS subscription (the recorder hit a real-machine discovery
+        # gap on /agibot_a3/mic/audio while the camera topic worked).
+        self._audio_taps = set()
+        self._audio_tap_lock = threading.Lock()
 
         # A3 HAL media publishers use ROS' sensor-data profile.  Keep this
         # exact profile: a RELIABLE subscriber is incompatible with the
@@ -746,11 +751,21 @@ class A3Nodes:
         # and PointCloud2 callbacks wait forever, even with a MultiThreadedExecutor.
         # Keep heavyweight media subscriptions in their own re-entrant group.
         self._media_callback_group = ReentrantCallbackGroup()
+        # Microphone callbacks must run one at a time, in arrival order: the
+        # HAL delivers PCM in bursts, and a re-entrant group lets several
+        # executor threads handle one burst concurrently, so the recording
+        # tap and the ASR buffer could see chunks out of order.
+        self._audio_callback_group = MutuallyExclusiveCallbackGroup()
         self._encode_lock = threading.Lock()
         self._encoding_keys = set()
         self._media_failures = set()
         self._media_received = {}
         self._stream_errors = {}
+        # 快照卡的帧源：两条编码路径（relay 转发 / 容器内重编码）都在发布前
+        # 写入，快照卡按「不超过 N 秒」读取。缓存只管被卡片登记过的流，时间戳
+        # 与新鲜度都在 latest_frames.py 里，调用方不碰元组形状。
+        from latest_frames import LatestFrameCache
+        self.latest_frames = LatestFrameCache()
         self.clock = getattr(self.robot, 'get_clock', lambda: _FakeClock())()
         self._wrapper_seq = {}
         self._wrapper_lock = threading.Lock()
@@ -833,6 +848,7 @@ class A3Nodes:
                             pub.publish(output)
                     return
                 if self._jazzy_relay and key.startswith("camera_"):
+                    self.latest_frames.put(key, msg)
                     pub.publish(msg)
                     return
                 if re_encode is not None:
@@ -844,7 +860,7 @@ class A3Nodes:
                         if key in self._encoding_keys:
                             return
                         future = self._media_executor.submit(
-                            self._encode_and_publish, re_encode, msg, pub, robot_topic)
+                            self._encode_and_publish, re_encode, msg, pub, robot_topic, key)
                         self._encoding_keys.add(key)
                     # A completed future runs the callback immediately on this thread.
                     future.add_done_callback(
@@ -1014,7 +1030,7 @@ class A3Nodes:
                     (self.media_robot or self.robot).create_subscription(
                         AudioCapture, topic,
                         lambda msg, pub=pub, key=key: self._publish_audio(pub, key, msg), audio_qos,
-                        callback_group=self._media_callback_group)
+                        callback_group=self._audio_callback_group)
                 except TypeError:
                     (self.media_robot or self.robot).create_subscription(
                         AudioCapture, topic,
@@ -1207,7 +1223,22 @@ class A3Nodes:
         """Queue PCM and publish ASR-sized 32 ms frames at real-time speed."""
         chunk = self._audio_chunk(msg)
         payload = bytes(getattr(chunk, "data", ()))
-        self._queue_audio_payload(publisher, key, payload)
+        self._queue_audio_payload(publisher, key, payload, self._capture_stamp_ns(msg))
+
+    @staticmethod
+    def _capture_stamp_ns(msg):
+        """AudioCapture's capture stamp in nanoseconds, or None when unset.
+
+        The recorder aligns this stream with the camera by capture time, so
+        the tap must carry the HAL's stamp -- the local wall clock would put
+        audio and video on two different clocks.
+        """
+        stamps = getattr(msg, "stamps", None)
+        if stamps is None:
+            return None
+        stamp_ns = (int(getattr(stamps, "sec", 0) or 0) * 1_000_000_000
+                    + int(getattr(stamps, "nanosec", 0) or 0))
+        return stamp_ns or None
 
     def _publish_processed_audio(self, msg):
         """Decode the documented A3 processed-audio stream by stream_id."""
@@ -1228,13 +1259,19 @@ class A3Nodes:
         if publisher is not None:
             self._queue_audio_payload(publisher, key, payload)
 
-    def _queue_audio_payload(self, publisher, key, payload):
+    def _queue_audio_payload(self, publisher, key, payload, stamp_ns=None):
         """Queue already-normalized mono 16 kHz PCM with bounded latency."""
         if not payload:
             return
         self._audio_received[key] = self._audio_received.get(key, 0) + 1
         if self._audio_received[key] == 1 or self._audio_received[key] % 500 == 0:
             print(f"[audio] received={self._audio_received[key]} key={key} bytes={len(payload)}", flush=True)
+        if key == "mic":
+            # Recording needs every sample, so tap the raw capture payload
+            # before the bounded buffer below drops old audio for live ASR.
+            # Prefer the HAL capture stamp so the tap shares the camera clock;
+            # only fall back to the wall clock when the message carries none.
+            self._fanout_audio_tap(stamp_ns if stamp_ns is not None else time.time_ns(), payload)
         with self._audio_lock:
             buffer = self._audio_buffers.setdefault(key, bytearray())
             buffer.extend(payload)
@@ -1299,6 +1336,38 @@ class A3Nodes:
             now = time.monotonic()
             if next_deadline < now - 0.020:
                 next_deadline = now
+
+    def register_audio_tap(self):
+        """Return a bounded queue of the same paced 32 ms PCM frames.
+
+        The recorder consumes this in-process stream instead of subscribing to
+        the bridge-published topic, which it cannot discover on the real robot.
+        """
+        tap = queue.Queue(maxsize=256)
+        with self._audio_tap_lock:
+            self._audio_taps.add(tap)
+        return tap
+
+    def unregister_audio_tap(self, tap):
+        with self._audio_tap_lock:
+            self._audio_taps.discard(tap)
+
+    def _fanout_audio_tap(self, stamp_ns, data):
+        with self._audio_tap_lock:
+            taps = list(self._audio_taps)
+        item = (stamp_ns, bytes(data))
+        for tap in taps:
+            try:
+                tap.put_nowait(item)
+            except queue.Full:
+                try:
+                    tap.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    tap.put_nowait(item)
+                except queue.Full:
+                    pass
 
     def hand_command_layout(self, hand_type):
         """Use the real channel names reported by the installed hand."""
@@ -1788,10 +1857,12 @@ class A3Nodes:
         output.data = json.dumps(payload, ensure_ascii=False)
         self._imu_pub.publish(output)
 
-    def _encode_and_publish_frame(self, encoder, msg, pub, topic):
+    def _encode_and_publish_frame(self, encoder, msg, pub, topic, stream_key=None):
         try:
             out = encoder(msg)
             if out is not None:
+                if stream_key is not None:
+                    self.latest_frames.put(stream_key, out)
                 pub.publish(out)
             elif topic not in self._media_failures:
                 self._media_failures.add(topic)
@@ -1989,10 +2060,16 @@ class A3Rpc:
         return self._unit(self.hdu_port, 59301).call("AgentControlService", "GetAgentPropertiesRequest", {"property_ids": [2]})
 
     def set_mic_source(self, source: int) -> dict:
-        return self._unit(self.hdu_port, 59301).call("HalAudioService", "SetMicSourceRequest", {"mic_source": int(source)})
+        # Measured 2026-12-02: HalAudioService answers on :56666 (the volume
+        # service port), not :59301 as the SDK table lists.  A :59301 call
+        # returns 404 with an empty body, which surfaced as the opaque
+        # "-32602 Expecting value: line 1 column 1" on every interaction
+        # mic_get / mic_internal / mic_external.
+        payload = {"header": create_header(), "mic_source": int(source)}
+        return self._unit(self.hdu_port, 56666).call("HalAudioService", "SetMicSourceRequest", payload)
 
     def get_mic_source(self) -> dict:
-        return self._unit(self.hdu_port, 59301).call("HalAudioService", "GetMicSourceRequest", {})
+        return self._unit(self.hdu_port, 56666).call("HalAudioService", "GetMicSourceRequest", {})
 
     # -- HDU :56666 HalAudioService volume / PlayFile --------------------------------
 
@@ -6315,6 +6392,20 @@ def build_plugins(config, namespace, ros2):
         plugins["battery"] = BatteryPlugin(nodes)
     if enabled("estop"):
         plugins["estop"] = EstopPlugin(nodes)
+    if enabled("vision_capture"):
+        from vision_capture import FRAME_KEY, VisionCapturePlugin
+        stream = FRAME_KEY.replace("camera_", "", 1)
+        if stream in selected_cameras:
+            # 录像在核心域（domain 42）订阅相机与 mic：/agibot_a3/ 下的话题都在
+            # 那里，所以把 executor_core 交给卡片。
+            plugins["vision_capture"] = VisionCapturePlugin(
+                nodes, plugins_cfg.get("vision_capture", {}),
+                executor=getattr(ros2, "executor_core", None))
+        else:
+            # 卡片读的是相机镜像的缓存；相机流没选中就永远拍不到。启动时明说，
+            # 不要让每次 capture_photo 在运行期空转 CAMERA_UNAVAILABLE。
+            print(f"[vision_capture] disabled: camera stream {stream} not selected",
+                  flush=True)
     # loco/waist_control/face_play publish RosMsgWrapper commands and are withheld
     # (not just broken at dispatch) when ros2_plugin_proto is absent — degraded
     # startup must expose no half-working command tools (5th PR review).
