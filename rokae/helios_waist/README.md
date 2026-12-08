@@ -1,0 +1,40 @@
+# ROKAE Helios-2.1 Waist Driver
+
+Standalone MCP actuator driver for the four-axis Helios body group. It uses the
+vendor iNex SDK body path and the iNex HMI control lease; it does not replace the
+read-only `rokae/helios` driver.
+
+## Card
+
+`waist` (actuator):
+
+| Action | Parameters | Notes |
+|---|---|---|
+| `status` | none | read-only angles, velocity, power, mode, e-stop and control owner |
+| `power_on` / `power_off` | `confirm_move=true` | body power group only |
+| `move_waist` | `j1..j4`, `speed`, `confirm_move=true` | absolute degrees; omitted axes hold |
+| `rel_waist` | `j1..j4`, `speed`, `confirm_move=true` | relative degrees; omitted axes are zero |
+| `stop_motion` | none | halt the body path and clear the body queue |
+| `start` / `stop` | none | card lifecycle only |
+
+Safety limits in this build: body joints `J1 -70..5`, `J2 -90..140`,
+`J3 -90..90`, `J4 -180..90` degrees; speed `5..10` percent; at most `20` degrees
+per request; one waist action at a time.
+
+## Deployment
+
+The image expects the iNex client SDK at `/opt/helios-inex-sdk` and the machine
+ID at `/opt/helios-machine-id`; `deploy/service.yml` mounts them from the robot.
+The driver uses `ws://192.168.0.161:8888/ws` by default and can be overridden with
+`HELIOS_STATE_URL`.
+
+The card acquires the iNex HMI control lease for each motion and releases it
+afterwards. It refuses to move while another HMI client owns control. Body
+collision detection and the body safety monitor are vendor configuration; this
+driver does not enable them and does not provide collision planning.
+
+## Validation
+
+Only read-only status was verified on the robot before this PR: body soft limits
+return four axes and the card registers in Core. Waist motion, body power and
+the body collision boundary were not exercised while the robot was in use.

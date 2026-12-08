@@ -1,0 +1,28 @@
+rokae-helios-waist:
+  image: __IMAGE__
+  container_name: embodied-rokae-helios-waist
+  network_mode: host
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,size=16m
+    - /dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777
+  volumes:
+    - /opt/phanthy-motus/vendor/inex-sdk:/opt/helios-inex-sdk:ro
+    - /opt/inex/config/machine_id:/opt/helios-machine-id:ro
+  environment:
+    - PYTHONPATH=/driver
+    - PYTHONDONTWRITEBYTECODE=1
+    - PYTHONUNBUFFERED=1
+    - AGENT_CORE_URL=${HELIOS_AGENT_CORE_URL:-https://127.0.0.1:15678}
+    - HELIOS_STATE_URL=${HELIOS_STATE_URL:-ws://192.168.0.161:8888/ws}
+    - HELIOS_INEX_SDK_ROOT=/opt/helios-inex-sdk
+    - HELIOS_MACHINE_ID_FILE=/opt/helios-machine-id
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+  stop_grace_period: 15s
+  restart: always
