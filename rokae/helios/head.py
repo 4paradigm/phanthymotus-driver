@@ -31,6 +31,7 @@ HEAD_YAW_AMPLITUDE_MAX_DEG = min(-HEAD_MODEL_LIMITS_DEG[0][0], HEAD_MODEL_LIMITS
 HEAD_PTP_MAX_SPEED_DEG_S = 25.0
 HEAD_PTP_MIN_SPEED_DEG_S = HEAD_PTP_MAX_SPEED_DEG_S / 100  # iNex HMI minimum: 1%.
 MAX_SEQUENCE_SECONDS = 52.0
+MCP_RESPONSE_TIMEOUT_SECONDS = 10.0
 LOCAL_HEAD_CONTROL_URL = "ws://127.0.0.1:8888/ws"
 DEFAULT_HEAD_CONTROL_ENABLED = True
 AMPLITUDES = {
@@ -301,6 +302,18 @@ class InexHeadSession:
                 pass
 
 
+class _AdmittedHeadAction(str):
+    """Carry an action's reply gate through the runtime as a JSON string."""
+
+    __slots__ = ("response_written",)
+    response_mark = "head_gesture_admitted"
+
+    def __new__(cls, action_id):
+        admitted = super().__new__(cls, action_id)
+        admitted.response_written = threading.Event()
+        return admitted
+
+
 class HeliosHead:
     PREFIX = "head_gesture"
 
@@ -433,7 +446,6 @@ class HeliosHead:
             "targets_deg": [target for target, _ in waypoints],
             "speed_deg_s": speed,
         }
-        action_id = f"head_gesture_{uuid4().hex}"
         with self.lock:
             if not self.motion_enabled:
                 return {"error": "请在 Motus 卡片设置中启用 iNex 头部控制"}
@@ -441,6 +453,7 @@ class HeliosHead:
                 return {"error": "上次动作回执未获 Core 确认，请检查 Core 连接并重启驱动"}
             if self.cancelled is not None:
                 return {"error": "Head action already running"}
+            action_id = _AdmittedHeadAction(f"head_gesture_{uuid4().hex}")
             cancelled = threading.Event()
             worker = threading.Thread(
                 target=self.run_action, args=(action_id, waypoints, speed, result, cancelled),
@@ -453,6 +466,10 @@ class HeliosHead:
                 self.cancelled = None
                 return {"error": "Could not start head action worker"}
         return {"state": "running", "action_id": action_id, **result}
+
+    def response_sent(self, action_id):
+        if isinstance(action_id, _AdmittedHeadAction):
+            action_id.response_written.set()
 
     def run_action(self, action_id, waypoints, speed, result, cancelled):
         try:
@@ -469,7 +486,9 @@ class HeliosHead:
             result = {**result, "error": type(exc).__name__}
         completion_failed = False
         try:
-            asyncio.run(notify_completion(action_id, status, {"state": status, **result}))
+            if not action_id.response_written.wait(MCP_RESPONSE_TIMEOUT_SECONDS):
+                raise TimeoutError("MCP response hook did not release the completion")
+            asyncio.run(notify_completion(str(action_id), status, {"state": status, **result}))
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError, RuntimeError) as exc:
             completion_failed = True
             reason = scrub(str(exc)).replace("\r", " ").replace("\n", " ")[:180]

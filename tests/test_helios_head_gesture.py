@@ -1,4 +1,6 @@
 import asyncio
+import io
+import json
 import math
 import ssl
 import threading
@@ -7,7 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from common.vendor_runtime import DriverBundle
+from common.vendor_runtime import DriverBundle, make_handler
 from rokae.helios import head
 from rokae.helios.head import HeliosHead, InexHeadSession
 
@@ -32,6 +34,7 @@ def test_head_gesture_defaults(monkeypatch, action, waypoints):
 
     assert result["state"] == "running"
     assert result["speed_deg_s"] == 25
+    bundle.action_response_sent(result["action_id"])
     action_id, status, receipt = complete()
     assert (action_id, status) == (result["action_id"], "completed")
     assert receipt["targets_deg"] == [pose for pose, _ in waypoints]
@@ -174,6 +177,58 @@ def capture_completion(monkeypatch):
 
     monkeypatch.setattr(head, "notify_completion", record)
     return receipt
+
+
+def test_mcp_response_precedes_immediate_error_completion(monkeypatch):
+    driver = HeliosHead({})
+    bundle = DriverBundle([driver])
+    executing_failed = threading.Event()
+    completion_sent = threading.Event()
+    completions = []
+    sent_before_reply = []
+
+    async def fail_execution(*args):
+        executing_failed.set()
+        raise RuntimeError("Initial feedback rejected")
+
+    async def record_completion(action_id, status, result):
+        completions.append((action_id, status, result))
+        completion_sent.set()
+
+    class DelayedResponse(io.BytesIO):
+        def write(self, body):
+            # An immediate execution failure must not overtake this reply.
+            assert executing_failed.wait(2)
+            sent_before_reply.append(completion_sent.wait(0.1))
+            return super().write(body)
+
+    monkeypatch.setattr(driver, "execute", fail_execution)
+    monkeypatch.setattr(head, "notify_completion", record_completion)
+    handler_type = make_handler(lambda: bundle, "test", "test-driver")
+    handler = handler_type.__new__(handler_type)
+    body = json.dumps({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "head_gesture", "arguments": {"action": "nod", "confirm_motion": True}},
+    }).encode()
+    handler.path = "/mcp"
+    handler.headers = {"Content-Length": str(len(body))}
+    handler.rfile = io.BytesIO(body)
+    handler.wfile = DelayedResponse()
+    handler.send_response = Mock()
+    handler.send_header = Mock()
+    handler.end_headers = Mock()
+
+    handler.do_POST()
+
+    assert sent_before_reply == [False]
+    response = json.loads(handler.wfile.getvalue())
+    reply = json.loads(response["result"]["content"][0]["text"])
+    assert completion_sent.wait(2)
+    assert len(completions) == 1
+    action_id, status, result = completions[0]
+    assert type(reply["action_id"]) is str
+    assert (action_id, status) == (reply["action_id"], "error")
+    assert result["error"] == "Initial feedback rejected"
 
 
 def feedback():
@@ -398,6 +453,7 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
 
     monkeypatch.setattr(head.aiohttp, "ClientSession", Client)
     result = driver.dispatch("nod", {"cycles": 1, "confirm_motion": True})
+    driver.response_sent(result["action_id"])
     action_id, status, receipt = complete()
     assert result["state"] == "running"
     assert action_id == result["action_id"]
@@ -488,17 +544,28 @@ def test_completion_retries_until_core_acknowledges_the_same_action(
         assert {key: value for key, value in options["json"].items() if key != "ts"} == expected
 
 
-def test_missing_completion_acknowledgement_blocks_next_motion(monkeypatch, capsys):
+@pytest.mark.parametrize("reply_written", [True, False])
+def test_unconfirmed_completion_blocks_next_motion(monkeypatch, capsys, reply_written):
     driver = HeliosHead({"head_control_url": "ws://inex.invalid/ws"})
     execute = AsyncMock()
     notify = AsyncMock(side_effect=RuntimeError("Agent Core did not acknowledge the action ID"))
     monkeypatch.setattr(driver, "execute", execute)
     monkeypatch.setattr(head, "notify_completion", notify)
     cancelled = threading.Event()
-    driver.run_action("head_gesture_test", [], 25, {}, cancelled)
-    notify.assert_awaited_once_with("head_gesture_test", "completed", {"state": "completed"})
+    action_id = head._AdmittedHeadAction("head_gesture_test")
+    if reply_written:
+        driver.response_sent(action_id)
+    else:
+        monkeypatch.setattr(head, "MCP_RESPONSE_TIMEOUT_SECONDS", 0)
+    driver.run_action(action_id, [], 25, {}, cancelled)
+    if reply_written:
+        notify.assert_awaited_once_with("head_gesture_test", "completed", {"state": "completed"})
+        reason = "did not acknowledge"
+    else:
+        notify.assert_not_awaited()
+        reason = "MCP response hook did not release"
     log = capsys.readouterr().out
-    assert "failed for head_gesture_test" in log and "did not acknowledge" in log
+    assert "failed for head_gesture_test" in log and reason in log
 
     assert "回执未获 Core 确认" in driver.dispatch("nod", {"confirm_motion": True})["error"]
     assert driver.dispatch("stop", {}) == {"state": "idle"}
