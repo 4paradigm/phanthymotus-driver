@@ -35,7 +35,13 @@ def serve(client, wire, side, requests, reply):
                     result = {}
                 elif action == "query":
                     plan = rpc.query_plan(side, timeout_ms=2000)
-                    result = {"queue_is_cleared": plan.queue_is_cleared, "sequence": plan.sequence}
+                    result = {
+                        "queue_is_cleared": plan.queue_is_cleared,
+                        "sequence": plan.sequence,
+                        "planner_state": plan.planner_state,
+                        "global_active": plan.global_active,
+                        "last_fault": plan.last_fault,
+                    }
                 else:
                     raise ValueError("unsupported iNex worker operation")
                 reply({"result": result})

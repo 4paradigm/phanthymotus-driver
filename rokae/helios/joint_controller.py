@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 import math
 import os
@@ -292,6 +293,27 @@ class InexSession:
         self.require_lease()
         return await self.sample()
 
+    async def completion_feedback(self):
+        sample = await self.feedback()
+        if self.native is None or self.phase != "running" or sample.state != "idle":
+            return sample
+
+        # HMI can report idle with the pre-move angles while a native path runs.
+        plan = await self._native_command("query", ())
+        planner = _integer(plan.get("planner_state"), "native planner state")
+        active = _integer(plan.get("global_active"), "native global activity")
+        if planner == 4:
+            raise RuntimeError(f"iNex native planner reported a fault for {self.group} ({plan['last_fault']})")
+        if planner in (1, 2) or active:
+            self.observed_running = self.observed_running or planner in (1, 2)
+            return replace(sample, state="running", motion_id=self.task)
+        if planner not in (0, 3):
+            raise RuntimeError("unknown native iNex planner state")
+
+        # Use joint feedback collected after the controller confirms idle.
+        await self._confirm_lease()
+        return await self.feedback()
+
     async def soft_limits(self):
         result = await self.rpc("robot/get_soft_limits", {"part": self.part})
         if _integer(result.get("n"), "soft limit axis count") != 7:
@@ -430,6 +452,9 @@ class InexJointController:
 
     def feedback(self, side):
         return self._call(side, "feedback")
+
+    def completion_feedback(self, side):
+        return self._call(side, "completion_feedback")
 
     def ready_feedback(self, side):
         return self._call(side, "ready_feedback")

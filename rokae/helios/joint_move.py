@@ -53,6 +53,7 @@ class JointController(Protocol):
     def acquire(self, side: str) -> None: ...
     def release(self, side: str) -> None: ...
     def feedback(self, side: str) -> Feedback: ...
+    def completion_feedback(self, side: str) -> Feedback: ...
     def ready_feedback(self, side: str) -> Feedback: ...
     def soft_limits(self, side: str) -> tuple[tuple[float, float], ...]: ...
     def move(self, side: str, target: tuple[float, ...], velocity: int,
@@ -251,8 +252,10 @@ class HeliosJointMove:
             self._pool.submit(self._run, job, dict(args), context)
         return {"state": "running", "action_id": job["action_id"]}
 
-    def _sample(self, side, *, ready=False):
-        sample = self.control.ready_feedback(side) if ready else self.control.feedback(side)
+    def _sample(self, side, read_feedback=None):
+        if read_feedback is None:
+            read_feedback = self.control.feedback
+        sample = read_feedback(side)
         age = time.monotonic() - sample.received_at
         if not math.isfinite(age) or not 0 <= age <= self.max_age or type(sample.sequence) is not int:
             raise RuntimeError("fresh joint feedback unavailable")
@@ -265,8 +268,9 @@ class HeliosJointMove:
         deadline = time.monotonic() + (self.timeout if target is not None else min(5, self.timeout))
         stable = 0
         settle_until = None
+        read_feedback = self.control.completion_feedback if target is not None else self.control.feedback
         while not cancel.is_set() and time.monotonic() < deadline:
-            sample = self._sample(side)
+            sample = self._sample(side, read_feedback)
             if sample.state == "fault" and expected != "stopped":
                 raise RuntimeError("controller reported a fault")
             if sample.sequence > baseline:
@@ -337,7 +341,7 @@ class HeliosJointMove:
             with self._lock:
                 self._side = side
             limits = self.control.soft_limits(side)
-            sample = self._sample(side, ready=True)
+            sample = self._sample(side, self.control.ready_feedback)
             if sample.not_ready:
                 raise RuntimeError(sample.not_ready)
             if sample.state != "idle" or max(map(abs, sample.velocities_deg_s)) > STATIONARY_SPEED_DEG_S:

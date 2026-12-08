@@ -262,6 +262,40 @@ def test_native_stop_does_not_release_a_nonempty_queue_or_replay_over_websocket(
     asyncio.run(check())
 
 
+def test_native_completion_waits_for_idle_then_refreshes_joint_feedback():
+    async def check():
+        adapter, ws = session("left")
+        adapter.native = object()
+        adapter.phase = "running"
+        adapter.task = "held-task"
+        ws.position = 53
+        states = iter((1, 2, 0))
+        commands = []
+
+        async def native(action, args):
+            commands.append((action, args))
+            planner = next(states)
+            if planner == 0:
+                ws.position = 43
+            return {"planner_state": planner, "global_active": int(planner != 0)}
+
+        adapter._native_command = native
+        # The HMI has idle frames at the original angles during motion.
+        reported_idle = await adapter.feedback()
+        assert reported_idle.state == "idle"
+        for _ in range(2):
+            sample = await adapter.completion_feedback()
+            assert (sample.state, sample.motion_id) == ("running", "held-task")
+            assert sample.angles_deg[-1] == pytest.approx(53)
+        completed = await adapter.completion_feedback()
+        assert (completed.state, completed.motion_id) == ("idle", "held-task")
+        assert completed.angles_deg[-1] == pytest.approx(43)
+        assert commands == [("query", ())] * 3
+        assert ws.sent == [("session/status", {})]
+
+    asyncio.run(check())
+
+
 def test_native_move_confirms_ownership_after_heartbeat_acknowledgement():
     async def check():
         adapter, ws = session("left")

@@ -41,6 +41,9 @@ class Controller:
     def ready_feedback(self, side):
         return self.feedback(side)
 
+    def completion_feedback(self, side):
+        return self.feedback(side)
+
     def move(self, side, target, velocity, cancel=None):
         self.commands.append(("move", side, target, velocity))
         self.target = target

@@ -103,6 +103,21 @@ def test_native_cancel_rejects_nonzero_error_code_even_if_status_is_zero():
     assert client.call_rpc.call_count == 1
 
 
+def test_worker_query_returns_selected_arm_planner_state():
+    header = struct.pack("<QI4x", 7, 1)
+    body, head, right = (struct.pack("<6I2d", part, 0, 0, 0, 0, 0, 0, 0) for part in (0, 3, 2))
+    left = struct.pack("<6I2d", 1, 3, 1, 0, 0, 1, 0.1, 2.0)
+    client = Mock()
+    client.connect.return_value = 0
+    client.call_rpc.return_value = (0, header + body + head + left + right)
+    replies = []
+    serve(client, WIRE, "left", ['["query", []]'], replies.append)
+    assert replies == [{"ready": True}, {"result": {
+        "queue_is_cleared": False, "sequence": 7, "planner_state": 1, "global_active": 1, "last_fault": 0,
+    }}]
+    client.call_rpc.assert_called_once_with("plan/query_status", struct.pack("<I", 1), 2000)
+
+
 def test_worker_encodes_one_waypoint_for_its_bound_arm():
     client = Mock()
     client.connect.return_value = 0
