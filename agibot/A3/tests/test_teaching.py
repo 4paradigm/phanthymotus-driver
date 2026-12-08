@@ -229,21 +229,55 @@ class TeachTests(unittest.TestCase):
             self.assertEqual(len(self.commands), count)
             self.assertFalse(self.enabled)
 
-    def test_play_aborts_on_late_cycle_even_with_previews_paused(self):
+    def test_play_reports_where_the_late_cycle_spent_its_time(self):
         relay = self.setup_preview_pause()
         self.card.store(self.card.path("挥手"), [[0, self.pose], [.1, self.pose]], "test")
+        real_wait = self.card.cancel.wait
+        real_fresh = self.card.fresh
+        for compute_ms, publish_ms, wake_late_ms in ((44, 1, 0), (2, 43, 0), (2, 1, 35)):
+            with self.subTest(compute_ms=compute_ms, publish_ms=publish_ms, wake_late_ms=wake_late_ms):
+                self.commands.clear()
+                elapsed = 0.0
+                clock = SimpleNamespace(monotonic=lambda: elapsed, monotonic_ns=time.monotonic_ns)
 
-        def delayed_publish(topic, positions):
-            self.publish(topic, positions)
-            time.sleep(.045)
+                def fresh(*args):
+                    nonlocal elapsed
+                    if self.card.state == "approaching":
+                        elapsed += compute_ms / 1000
+                    return real_fresh(*args)
 
-        with patch.object(self.card.nodes, "publish_joint_command", delayed_publish):
-            play_id = self.call("play")["action_id"]
-            result = self.assert_terminal(play_id, "error", "play")
-        self.assertIn("exceeded 30 ms", result["error"])
-        self.assertIn("approaching", result["error"])
-        self.assertEqual(len(self.commands), 1)
-        self.assertIsNone(relay.active_token())
+                def publish(topic, positions):
+                    nonlocal elapsed
+                    self.publish(topic, positions)
+                    elapsed += publish_ms / 1000
+
+                def wait(timeout):
+                    nonlocal elapsed
+                    if self.card.state != "approaching":
+                        return real_wait(timeout)
+                    elapsed += timeout
+                    if self.commands:
+                        elapsed += wake_late_ms / 1000
+                    return False
+
+                with (patch("agibot.A3.teaching.time", clock),
+                      patch.object(self.card, "fresh", fresh),
+                      patch.object(self.card.cancel, "wait", wait),
+                      patch.object(self.card.nodes, "publish_joint_command", publish),
+                      patch.object(self.card, "compliance", wraps=self.card.compliance) as compliance):
+                    play_id = self.call("play")["action_id"]
+                    result = self.assert_terminal(play_id, "error", "play")
+
+                self.assertIn("exceeded 30 ms during approaching", result["error"])
+                self.assertIn("cycle_ms=45.00", result["error"])
+                self.assertIn(f"feedback_compute_ms={compute_ms:.2f}", result["error"])
+                self.assertIn(f"publish_ms={publish_ms:.2f}", result["error"])
+                self.assertIn("post_publish_ms=0.00", result["error"])
+                self.assertIn(f"planned_wait_ms={max(0, 10 - compute_ms - publish_ms):.2f}", result["error"])
+                self.assertIn(f"wake_late_ms={wake_late_ms:.2f}", result["error"])
+                self.assertEqual(len(self.commands), 1)
+                self.assertEqual([call.args for call in compliance.call_args_list], [(False,), (False,)])
+                self.assertIsNone(relay.active_token())
 
     def test_play_cleans_up_on_stale_feedback(self):
         relay = self.setup_preview_pause()

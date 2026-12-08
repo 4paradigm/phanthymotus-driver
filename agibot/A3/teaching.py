@@ -244,11 +244,20 @@ class Teach:
         stamps = [frame[0] for frame in frames]
         origin = deadline = time.monotonic()
         playback = previous = None
-        while not self.cancel.wait(max(0, deadline - time.monotonic())):
+        while True:
+            wait_started = time.monotonic()
+            wait_until = max(deadline, wait_started)
+            if self.cancel.wait(wait_until - wait_started):
+                break
             now = time.monotonic()
             if previous is not None and now - previous > 0.03:
                 raise RuntimeError(f"arm command interval exceeded 30 ms during {self.state} "
-                                   f"({(now - previous) * 1000:.2f} ms)")
+                                   f"(cycle_ms={(now - previous) * 1000:.2f}, "
+                                   f"feedback_compute_ms={(publish_started - previous) * 1000:.2f}, "
+                                   f"publish_ms={(publish_finished - publish_started) * 1000:.2f}, "
+                                   f"post_publish_ms={(wait_started - publish_finished) * 1000:.2f}, "
+                                   f"planned_wait_ms={(wait_until - wait_started) * 1000:.2f}, "
+                                   f"wake_late_ms={max(0, now - wait_until) * 1000:.2f})")
             pose = self.fresh()
             elapsed = now - origin
             if playback is None:
@@ -267,9 +276,12 @@ class Teach:
                 end_time, end = frames[index]
                 weight = (offset-begin_time) / (end_time-begin_time)
                 command = [first + weight * (last - first) for first, last in zip(begin, end)]
+            positions = dict(zip(self.names, command))
             if self.cancel.is_set():
                 break
-            self.nodes.publish_joint_command("arm_command_pub", dict(zip(self.names, command)))
+            publish_started = time.monotonic()
+            self.nodes.publish_joint_command("arm_command_pub", positions)
+            publish_finished = time.monotonic()
             if playback is not None and now-playback >= stamps[-1]:
                 break
             previous = now
@@ -328,7 +340,7 @@ class Teach:
                     self.compliance(False)
             except Exception as exc:
                 self.fault = True
-                result["error"] = str(exc)
+                result["error"] = "; ".join(filter(None, (result.get("error"), str(exc))))
             if preview_pause:
                 try:
                     preview_pause.release()
