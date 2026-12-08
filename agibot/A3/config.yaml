@@ -71,6 +71,33 @@ plugins:
     enabled: true
   estop:
     enabled: true
+  vision_capture:
+    enabled: true
+    # 拍照/录像卡（胸前 D457 RGB）：照片存 photos/（JPEG），录像存 videos/
+    # （固定 10 秒，H.264 + AAC，需要镜像里的 ffmpeg 与 mic 流）。音频默认请求，
+    # 但内置/外置麦都不可用时改录无声视频并在回执说明。
+    output_dir: "/opt/phanthy-motus/data/vision_capture"
+    # 缓存帧超过这个秒数就拒绝拍照（预览流停了不能把旧画面当新照片存档）。
+    max_frame_age_s: 2.0
+    # 录像/拍照专用画质档位：写请求文件让宿主 relay 把胸前流临时切到 720p；
+    # 请求带过期时间，卡进程异常退出时 relay 自动退回预览档。
+    hq:
+      enabled: true
+      request_path: "/opt/phanthy-motus/data/a3-relay/hq_request.json"
+      stream: "chest_front_d457_rgb"
+      max_dimension: 1280
+      quality: 70
+      fps: 15
+      # 首帧 JPEG 宽度达到这个值才算 HQ 生效，否则按预览档出片并在回执标注。
+      min_width: 1000
+      wait_s: 2.0
+      lease_s: 60
+    # 拾音源探测：录像前先探当前 mic_source，通路全零才切到另一只麦；
+    # 切过去的麦可用就保持，两只都没信号则切回原值。
+    mic_probe:
+      enabled: true
+      window_s: 0.4
+      settle_s: 0.3
   # --- actuators ---
   mc_mode:
     enabled: true
