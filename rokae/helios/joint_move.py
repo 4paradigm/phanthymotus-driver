@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 import math
+from operator import itemgetter
 import os
 import ssl
 import threading
@@ -21,6 +22,7 @@ ANGLES = tuple(f"joint{i}_deg" for i in range(1, 8))
 OFFSETS = tuple(f"joint{i}_offset_deg" for i in range(1, 8))
 MOVES = ("move_j", "rel_joint_mov_j")
 ACTIONS = (*MOVES, "stop_motion", "pause", "resume")
+TARGET_SETTLE_S = 1.0
 
 
 @dataclass(frozen=True)
@@ -259,6 +261,7 @@ class HeliosJointMove:
     def _monitor(self, side, baseline, expected, cancel, *, target=None, motion_id=None):
         deadline = time.monotonic() + (self.timeout if target is not None else min(5, self.timeout))
         stable = 0
+        settle_until = None
         while not cancel.is_set() and time.monotonic() < deadline:
             sample = self._sample(side)
             if sample.state == "fault" and expected != "stopped":
@@ -269,14 +272,29 @@ class HeliosJointMove:
                 matching = sample.state == expected and (motion_id is None or sample.motion_id == motion_id)
                 if expected == "stopped":
                     matching = sample.state in ("idle", "fault") and sample.motion_id is None
+                result = {"reason": expected}
+                if matching and target is not None:
+                    now = time.monotonic()
+                    if settle_until is None:
+                        settle_until = now + TARGET_SETTLE_S
+                    axis, error = max(
+                        enumerate(abs(actual - goal) for actual, goal in zip(sample.angles_deg, target)),
+                        key=itemgetter(1),
+                    )
+                    matching = error <= self.tolerance
+                    if not matching and still and now >= settle_until:
+                        raise RuntimeError(
+                            f"motion ended before reaching the requested joint target. "
+                            f"{side} J{axis + 1} target {target[axis]:.3f} deg, "
+                            f"actual {sample.angles_deg[axis]:.3f} deg, "
+                            f"error {error:.3f} deg > {self.tolerance:g} deg"
+                        )
+                    result = {"reason": "target_reached", "max_error_deg": error}
+                else:
+                    settle_until = None
                 stable = stable + 1 if matching and still else 0
                 if stable >= 2:
-                    if target is None:
-                        return {"reason": expected}
-                    error = max(abs(actual - goal) for actual, goal in zip(sample.angles_deg, target))
-                    if error > self.tolerance:
-                        raise RuntimeError("motion ended before reaching the requested joint target")
-                    return {"reason": "target_reached", "max_error_deg": error}
+                    return result
             cancel.wait(0.05)
         if cancel.is_set():
             raise RuntimeError("motion interrupted")

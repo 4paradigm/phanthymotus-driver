@@ -84,9 +84,14 @@ class InexSession:
 
     async def renew_lease(self):
         heartbeat = await self.rpc("session/heartbeat", {})
-        # iNex can acknowledge the heartbeat with only {"ok": true}.
+        if heartbeat.get("ok") is False or heartbeat.get("mine") is False:
+            self.owned = False
+            raise RuntimeError("cannot verify iNex control lease")
+        await self._confirm_lease()
+
+    async def _confirm_lease(self):
         status = await self.rpc("session/status", {})
-        if heartbeat.get("ok") is False or heartbeat.get("mine") is False or status.get("mine") is not True:
+        if status.get("mine") is not True:
             self.owned = False
             raise RuntimeError("cannot verify iNex control lease")
 
@@ -98,7 +103,12 @@ class InexSession:
             self.phase = phase
         self.native.stdin.write(request)
         await asyncio.wait_for(self.native.stdin.drain(), 1)
-        return (await self._native_reply())["result"]
+        result = (await self._native_reply())["result"]
+        if action in ("start", "resume"):
+            # The SDK reply can arrive with pre-start feedback still buffered
+            # on the WebSocket. Consume earlier frames before sampling again.
+            await self._confirm_lease()
+        return result
 
     async def open(self, url):
         self.client = aiohttp.ClientSession()

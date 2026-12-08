@@ -1,3 +1,4 @@
+from collections import deque
 import queue
 import threading
 import time
@@ -135,6 +136,39 @@ class HeliosJointMoveTests(unittest.TestCase):
         self.control.arrive.set()
         receipt = self.call("move_j", side="left", joint7_deg=40, confirm_move=True)
         self.result(receipt, "completed")
+
+    def test_completion_waits_for_consecutive_settled_feedback(self):
+        feedback = self.control.feedback
+        start = self.control.angles
+        target = (*start[:-1], 45)
+        positions = deque([start, start, target, start, target, target])
+
+        def settling_feedback(side):
+            if self.control.submitted.is_set() and positions:
+                self.control.state = "idle"
+                self.control.angles = positions.popleft()
+            return feedback(side)
+
+        self.control.feedback = settling_feedback
+        receipt = self.call("rel_joint_mov_j", side="left", joint7_offset_deg=10, confirm_move=True)
+        self.assertEqual(self.result(receipt, "completed")["reason"], "target_reached")
+        self.assertFalse(positions)
+        self.assertNotIn(("stop", "left"), self.control.commands)
+
+    def test_persistent_target_error_reports_joint_angles_and_stops(self):
+        feedback = self.control.feedback
+        self.card.timeout = 2.0
+
+        def short_motion_feedback(side):
+            if self.control.state == "running":
+                self.control.state = "idle"
+            return feedback(side)
+
+        self.control.feedback = short_motion_feedback
+        receipt = self.call("rel_joint_mov_j", side="left", joint7_offset_deg=10, confirm_move=True)
+        result = self.result(receipt, "error")
+        self.assertIn("left J7 target 45.000 deg, actual 35.000 deg, error 10.000 deg > 0.5 deg", result["reason"])
+        self.assertEqual(self.control.commands[-2:], [("stop", "left"), ("release", "left")])
 
     def test_pause_resume_keeps_one_controller_task_and_lease(self):
         move = self.call("move_j", side="left", joint7_deg=40, confirm_move=True)

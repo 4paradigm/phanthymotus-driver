@@ -199,6 +199,7 @@ def test_native_move_confirms_ownership_after_heartbeat_acknowledgement():
         assert await adapter.move(target, 10)
         assert [method for method, _ in ws.sent] == [
             "robot/set_motion_profile", "session/heartbeat", "session/status", "session/heartbeat", "session/status",
+            "session/status",
         ]
         assert [json.loads(call.args[0]) for call in adapter.native.stdin.write.call_args_list] == [
             ["load", [target, 0.1]], ["start", []],
