@@ -624,3 +624,51 @@ def test_ros_audio_spins_its_own_executor(monkeypatch):
     assert ("executor", "ctx") in events and "shared" not in events
     ros.close()
     assert "shutdown" in events and "destroy" in events
+
+
+def _gated_live_speaker(config=None):
+    now = [0.0]
+    stdin = RecordingStdin(gated=True)
+    spk, ros, _ = speaker_with(stdin, config=config, clock=lambda: now[0])
+    spk.dispatch("start", {"input_topic": "/remote_control/mic"})
+    assert wait_for(lambda: stdin.entered == 1)
+    return spk, ros.subscriptions["/remote_control/mic"], stdin, now
+
+
+def test_speaker_live_mode_caps_remote_mic_delay_at_one_burst():
+    spk, mic, stdin, now = _gated_live_speaker()
+    info = spk.dispatch("info", {})
+    assert info["live"] is True and info["queue_limit_ms"] == 288
+    for i in range(8):  # one 256 ms browser burst fits whole
+        mic(AUDIO_FORMAT, _frame(100 + i))
+    assert spk.dispatch("info", {})["dropped"] == 0
+    _write_one(spk, stdin, now, 0.032)  # takes frame 100; 7 still waiting
+    for i in range(8):  # the next burst arrives early: the oldest go at once, not after a second
+        mic(AUDIO_FORMAT, _frame(200 + i))
+    info = spk.dispatch("info", {})
+    assert info["queue_ms"] == 288 and info["dropped"] == 6 and info["trimmed"] == 0
+    for _ in range(30):
+        stdin.gate.release()
+    assert wait_for(lambda: sum(1 for w in stdin.writes if any(w)) >= 10)
+    played = [array.array("h", w)[0] for w in stdin.writes if any(w)]
+    assert played == [100, 107] + list(range(200, 208))  # newest audio kept, in order
+    assert spk.dispatch("stop", {})["live"] is False
+
+
+def test_speaker_live_queue_is_configurable_and_other_topics_keep_the_full_queue():
+    spk, mic, stdin, now = _gated_live_speaker({"speaker_live_queue_ms": 96})
+    assert spk.dispatch("info", {})["queue_limit_ms"] == 96
+    for i in range(8):
+        mic(AUDIO_FORMAT, _frame(100 + i))
+    assert spk.dispatch("info", {})["dropped"] == 5
+    for _ in range(20):
+        stdin.gate.release()
+    spk.dispatch("stop", {})
+    plain, _, _ = speaker(FakeMixer())
+    info = plain.dispatch("start", {"input_topic": "/perception/tts/audio"})
+    assert info["live"] is False and info["queue_limit_ms"] >= 400
+    plain.dispatch("stop", {})
+    with pytest.raises(ValueError, match="speaker_live_queue_ms"):
+        HeliosSpeaker({"speaker_live_queue_ms": 10}, ros=FakeRos(), mixer=FakeMixer())
+    custom = HeliosSpeaker({"speaker_live_topics": "/my/mic"}, ros=FakeRos(), mixer=FakeMixer())
+    assert custom._live_topics == {"/my/mic"}

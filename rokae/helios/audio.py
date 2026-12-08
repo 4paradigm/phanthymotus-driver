@@ -46,6 +46,8 @@ FRAME_MS = FRAME_SAMPLES * 1000 // SAMPLE_RATE  # 32 ms
 DEFAULT_SPEAKER_QUEUE_MS = 400   # > browser mic 256 ms bursts and TTS 160 ms prebuffer; oldest dropped beyond
 DEFAULT_SPEAKER_BUFFER_MS = 96   # aplay hardware buffer; the keep-alive keeps it fed, ALSA default is ~500 ms
 DEFAULT_SPEAKER_JITTER_MS = 64  # standing backlog kept as a cushion against late bursts; the rest is dropped
+DEFAULT_SPEAKER_LIVE_TOPICS = ("/remote_control/mic",)  # Core's browser mic (remote_mic card)
+DEFAULT_SPEAKER_LIVE_QUEUE_MS = 288  # live input: one 256 ms browser burst + one frame; older audio dropped at once
 BACKLOG_WINDOW_S = 1.0  # the standing backlog is the lowest queue depth seen over this window
 MIC_PERIOD_US = FRAME_SAMPLES * 1_000_000 // SAMPLE_RATE  # 32 ms periods: no 125 ms default batches
 MIC_BUFFER_US = 8 * MIC_PERIOD_US
@@ -353,6 +355,18 @@ class HeliosSpeaker:
         self._jitter_ms = int(config.get("speaker_jitter_ms", DEFAULT_SPEAKER_JITTER_MS))
         if not 0 <= self._jitter_ms <= queue_ms:
             raise ValueError(f"speaker_jitter_ms must be 0-{queue_ms}")
+        # Live mode: for a live talk-through source (Core's remote_mic) delay matters more than
+        # completeness, so the queue holds at most speaker_live_queue_ms and the oldest audio is
+        # dropped as soon as it would wait longer, instead of building up to speaker_queue_ms.
+        live_topics = config.get("speaker_live_topics", list(DEFAULT_SPEAKER_LIVE_TOPICS)) or []
+        if isinstance(live_topics, str):
+            live_topics = [live_topics]
+        self._live_topics = frozenset(str(t) for t in live_topics)
+        live_queue_ms = int(config.get("speaker_live_queue_ms", DEFAULT_SPEAKER_LIVE_QUEUE_MS))
+        if not FRAME_MS <= live_queue_ms <= queue_ms:
+            raise ValueError(f"speaker_live_queue_ms must be {FRAME_MS}-{queue_ms}")
+        self._live_frames = max(1, live_queue_ms // FRAME_MS)
+        self._live = False
         volume = config.get("speaker_volume")
         self._volume = None if volume is None else _volume_percent(volume)
         self._clock = clock
@@ -431,7 +445,8 @@ class HeliosSpeaker:
                         self._mixer.set_volume(self._volume)
                 self._process = self._popen(self._command(), stdin=subprocess.PIPE,
                                             stderr=subprocess.PIPE, bufsize=0)
-                self._queue = queue.Queue(maxsize=self._queue_frames)
+                live = topic in self._live_topics
+                self._queue = queue.Queue(maxsize=self._live_frames if live else self._queue_frames)
                 self._last_write = None  # new aplay process: the first audio gets the preroll
                 self._writer = threading.Thread(target=self._write_loop,
                                                 args=(self._process, self._queue),
@@ -442,6 +457,7 @@ class HeliosSpeaker:
                 self._cleanup_locked()
                 raise
             self._topic, self._frames, self._dropped, self._last_error = topic, 0, 0, None
+            self._live = live
             self._filled = self._trimmed = self._max_queue_ms = 0
             return self._status()
 
@@ -499,7 +515,8 @@ class HeliosSpeaker:
             else:
                 window_min = min(window_min, depth_ms)
                 if now - window_start >= BACKLOG_WINDOW_S:
-                    excess = (window_min - self._jitter_ms) // FRAME_MS
+                    cushion = min(self._jitter_ms, q.maxsize * FRAME_MS)
+                    excess = (window_min - cushion) // FRAME_MS
                     if excess > 0:
                         self._trimmed += _drop_quietest(q, excess)
                     window_start, window_min = now, q.qsize() * FRAME_MS
@@ -577,6 +594,7 @@ class HeliosSpeaker:
                 self._last_error = f"cannot restore line-out: {exc}"
         self._restore_line_out = None
         self._topic = None
+        self._live = False
 
     def _stop_playback(self):
         with self._lock:
@@ -590,6 +608,8 @@ class HeliosSpeaker:
                   "dropped": self._dropped, "trimmed": self._trimmed, "silence_frames": self._filled,
                   "queue_ms": q.qsize() * FRAME_MS if q is not None else 0,
                   "max_queue_ms": self._max_queue_ms, "alsa_buffer_ms": self._buffer_ms,
+                  "live": self._live,
+                  "queue_limit_ms": q.maxsize * FRAME_MS if q is not None else None,
                   "keep_alive": self._keep_alive, "device": self._device, "last_error": self._last_error}
         if self._topic:
             status["topic_in"] = [{"topic": self._topic, "format": AUDIO_FORMAT}]

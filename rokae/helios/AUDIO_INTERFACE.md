@@ -48,6 +48,16 @@ each second and drops whatever exceeds `speaker_jitter_ms` (default 64 ms), quie
 pauses go before words; the remaining frames keep their order. `trimmed` in `info` counts them. Raise
 `speaker_jitter_ms` if trimming cuts audible audio on a jittery network; 0 drops every standing frame.
 
+Live mode: when the input topic is a live talk-through source (`speaker_live_topics`, default Core's
+browser mic `/remote_control/mic`), delay matters more than completeness. The queue then holds at most
+`speaker_live_queue_ms` (default 288 ms: one 256 ms browser burst plus one frame) and the oldest audio
+is dropped as soon as more arrives, instead of waiting for the one-second backlog window or the 400 ms
+queue. A burst that arrives early or bunched with the previous one therefore costs at most one burst of
+delay; `dropped` in `info` counts the frames, `live` and `queue_limit_ms` show the mode. Other inputs
+(TTS, music) keep the full queue. Lowering `speaker_live_queue_ms` below one upstream burst cuts every
+burst (96 ms keeps only the newest 3 of the 8 frames Core sends at once), so do that only once Core
+sends smaller frames.
+
 ## Amplifier start-up
 
 The speaker amplifier is switched by the robot's `audio-amp.service`, which polls every 0.1 s for a running playback PCM and switches the amp off about 0.2 s after playback stops. On the robot the first word after a pause was lost (TTS "我是第四范式" played as "是第四范式"). With `speaker_keep_alive: true` (default) the card feeds silence whenever its queue is empty, so the playback PCM and the amplifier stay on while the card is started and no pre-roll is added. Only with `speaker_keep_alive: false` is playback that starts after a pause of more than 0.25 s preceded by `speaker_preroll_ms` (default 300 ms) of silence, so the amplifier is on before speech arrives; continuous audio gets no extra silence, and 0 disables it.
