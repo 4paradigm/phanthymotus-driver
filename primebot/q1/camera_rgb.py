@@ -8,25 +8,23 @@ import subprocess
 import time
 from array import array
 from pathlib import Path
-from threading import Condition, Event, Lock, Thread
+from threading import Event, Lock, Thread
 
 from common.camera_info import build as camera_info
 from common.vendor_runtime import action_schema, tool
 
 
-CAMERA_ID = "head_monocular_centra"
 FRAME_ID = "primebot_q1_head_camera_optical"
 JPEG = "image/jpeg"
 FRAME_LIMIT = 4 * 1024 * 1024
 FIRST_FRAME_TIMEOUT = 10
 FRAME_TIMEOUT = 4
 STOP_TIMEOUT = 4
-MAX_PENDING_AGE = 0.25
-BOUNDARY = b"--ffmpeg"
 ISP_WIDTH = 960
 ISP_HEIGHT = 696
 ISP_CAPS = f"video/x-raw,format=NV12,width={ISP_WIDTH},height={ISP_HEIGHT}"
 CONVERT_THREADS = 4
+DEVICE_REQUIRED = "Set Q1_CAMERA_ISP_DEVICE to the onboard rkisp_selfpath device."
 
 
 def jpeg_size(frame):
@@ -53,8 +51,8 @@ def jpeg_size(frame):
     raise ValueError("JPEG 帧缺少有效的分辨率")
 
 
-class FramePipe:
-    """Read a camera pipe with a bounded wait and cooperative stop."""
+class JpegPipe:
+    """Read complete JPEGs with a bounded wait and cooperative stop."""
 
     def __init__(self, fd, stopping):
         self.fd = fd
@@ -73,10 +71,6 @@ class FramePipe:
                 self.buffer.extend(data)
                 return
         raise InterruptedError
-
-
-class JpegPipe(FramePipe):
-    """Extract complete JPEGs from the native encoder's byte stream."""
 
     def next_frame(self, timeout):
         deadline = time.monotonic() + timeout
@@ -100,41 +94,6 @@ class JpegPipe(FramePipe):
             self._fill(deadline)
 
 
-class MjpegPipe(FramePipe):
-    """Read the bounded MIME frames written by FFmpeg's multipart muxer."""
-
-    def _line(self, deadline):
-        while True:
-            end = self.buffer.find(b"\r\n")
-            if 0 <= end <= 128:
-                line = bytes(self.buffer[:end])
-                del self.buffer[:end + 2]
-                return line
-            if len(self.buffer) > 129:
-                raise ValueError("相机帧头超过长度限制")
-            self._fill(deadline)
-
-    def next_frame(self, timeout):
-        deadline = time.monotonic() + timeout
-        boundary = self._line(deadline)
-        if not boundary:
-            boundary = self._line(deadline)
-        if boundary != BOUNDARY or self._line(deadline).lower() != b"content-type: image/jpeg":
-            raise ValueError("相机输出缺少 JPEG 帧头")
-        key, _, value = self._line(deadline).partition(b":")
-        length = value.strip()
-        if key.lower() != b"content-length" or not length.isdigit() or len(length) > 7:
-            raise ValueError("相机帧长度无效")
-        size = int(length)
-        if not 4 <= size <= FRAME_LIMIT or self._line(deadline):
-            raise ValueError("相机帧超过大小限制或帧头无效")
-        while len(self.buffer) < size:
-            self._fill(deadline)
-        frame = bytes(self.buffer[:size])
-        del self.buffer[:size]
-        return frame
-
-
 class CameraRgbCard:
     PREFIX = "camera_rgb"
 
@@ -143,11 +102,8 @@ class CameraRgbCard:
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         from sensor_msgs.msg import CompressedImage
 
-        host = os.environ.get("Q1_CAMERA_HOST") or config["host"]
-        if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", host):
-            raise ValueError("Q1_CAMERA_HOST 应为 IPv4 地址或主机名")
         self.isp_device = os.environ.get("Q1_CAMERA_ISP_DEVICE")
-        self.fps = config["isp_fps"] if self.isp_device else config["fps"]
+        self.fps = config["isp_fps"]
         self.isp_jpeg_quality = config["isp_jpeg_quality"]
         self.max_width = config["max_width"]
         self.autostart = config["autostart"]
@@ -156,9 +112,8 @@ class CameraRgbCard:
                 self.fps = int(isp_fps)
             if quality := os.environ.get("Q1_CAMERA_ISP_JPEG_QUALITY"):
                 self.isp_jpeg_quality = int(quality)
-        fps_limit = 30 if self.isp_device else 10
-        if type(self.fps) is not int or not 1 <= self.fps <= fps_limit:
-            raise ValueError(f"当前相机模式的 fps 必须是 1–{fps_limit} 的整数")
+        if type(self.fps) is not int or not 1 <= self.fps <= 30:
+            raise ValueError("camera_rgb.isp_fps 必须是 1–30 的整数")
         if self.isp_device and not re.fullmatch(r"/dev/(?:q1-camera|video[0-9]+)", self.isp_device):
             raise ValueError("Q1_CAMERA_ISP_DEVICE 必须指定 /dev/q1-camera 或 /dev/videoN")
         if self.isp_device and (type(self.isp_jpeg_quality) is not int or not 1 <= self.isp_jpeg_quality <= 100):
@@ -169,17 +124,6 @@ class CameraRgbCard:
             raise ValueError("camera_rgb.autostart 必须为 true 或 false")
         width = min(self.max_width, ISP_WIDTH)
         self.isp_output_size = (width, ISP_HEIGHT * width // (2 * ISP_WIDTH) * 2)
-        self.command = self._isp_command() if self.isp_device else [
-            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-threads", "1", "-fflags", "nobuffer+discardcorrupt", "-flags", "low_delay",
-            "-probesize", "131072", "-analyzeduration", "400000", "-fpsprobesize", "0",
-            "-max_delay", "0", "-rtsp_transport", "tcp",
-            "-i", f"rtsp://{host}:2554/live_{CAMERA_ID}",
-            "-map", "0:v:0", "-an",
-            "-vf", f"scale=w='min({self.max_width},iw)':h=-2:flags=fast_bilinear",
-            "-vsync", "0", "-c:v", "mjpeg", "-q:v", "7", "-threads", "2",
-            "-flush_packets", "1", "-f", "mpjpeg", "pipe:1",
-        ]
         self.topic = f"/{namespace}/{self.PREFIX}"
         self.outputs = [{"topic": self.topic, "format": JPEG}]
         self.node = Node("primebot_q1_camera_rgb", context=ros.ctx_core)
@@ -191,16 +135,10 @@ class CameraRgbCard:
 
         self.lifecycle_lock = Lock()
         self.data_lock = Lock()
-        self.frame_ready = Condition(self.data_lock)
         self.stopping = Event()
         self.thread = None
-        self.publish_thread = None
         self.closed = False
-        self.pending_frame = None
-        self.frame_generation = 0
         self.frame_count = 0
-        self.dropped_frames = 0
-        self.last_queue_ms = None
         self.last_frame = None
         self.dimensions = (None, None)
         self.error = None
@@ -230,7 +168,7 @@ class CameraRgbCard:
         )
 
     def start(self):
-        if self.autostart:
+        if self.autostart and self.isp_device:
             self._resume()
 
     def stop(self):
@@ -245,113 +183,49 @@ class CameraRgbCard:
         with self.lifecycle_lock:
             if self.closed:
                 raise RuntimeError("相机已关闭")
-            if self.thread is not None and self.stopping.is_set():
-                if self.thread.is_alive() or (self.publish_thread is not None and self.publish_thread.is_alive()):
+            if not self.isp_device:
+                raise ValueError(DEVICE_REQUIRED)
+            if self.thread is not None and self.thread.is_alive():
+                if self.stopping.is_set():
                     raise RuntimeError("相机线程仍在停止")
-                self._pause()
-            if self.thread is None:
-                self.stopping.clear()
-                self.thread = Thread(target=self._stream, name="q1-camera-rgb", daemon=True)
-                if not self.isp_device:
-                    self.publish_thread = Thread(target=self._publish_loop, name="q1-camera-publisher", daemon=True)
-                    self.publish_thread.start()
-                self.thread.start()
+                return
+            self._clear_frame()
+            self.stopping.clear()
+            self.thread = Thread(target=self._stream, name="q1-camera-rgb", daemon=True)
+            self.thread.start()
 
     def _pause(self):
         if self.thread is not None:
             self.stopping.set()
-            with self.frame_ready:
-                self.frame_ready.notify()
-            deadline = time.monotonic() + STOP_TIMEOUT
-            for worker in (self.thread, self.publish_thread):
-                if worker is not None:
-                    worker.join(timeout=max(0.0, deadline - time.monotonic()))
-            if self.thread.is_alive() or (self.publish_thread is not None and self.publish_thread.is_alive()):
+            self.thread.join(timeout=STOP_TIMEOUT)
+            if self.thread.is_alive():
                 raise RuntimeError("相机线程仍在停止")
             self.thread = None
-            self.publish_thread = None
         self._clear_frame()
 
     def _clear_frame(self, error=None):
         with self.data_lock:
-            self.frame_generation += 1
-            self.pending_frame = None
             self.last_frame = None
-            self.last_queue_ms = None
             self.dimensions = (None, None)
             self.error = error
 
-    def _accept_frame(self, frame, dimensions):
+    def _publish_frame(self, frame):
         received = time.monotonic()
-        stamp = self.node.get_clock().now().to_msg()
-        pending = (frame, dimensions, received, stamp)
-        if self.isp_device:
-            with self.data_lock:
-                generation = self.frame_generation
-            self._publish_frame(pending, generation)
-            return
-        # Keep draining FFmpeg while the RTSP publisher rate-limits its output.
-        with self.frame_ready:
-            if self.pending_frame is not None:
-                self.dropped_frames += 1
-            self.pending_frame = pending
-            self.frame_ready.notify()
-
-    def _publish_loop(self):
-        interval = 1 / self.fps
-        next_publish = 0.0
-        while not self.stopping.is_set():
-            with self.frame_ready:
-                self.frame_ready.wait_for(lambda: self.pending_frame is not None or self.stopping.is_set())
-                wait = next_publish - time.monotonic()
-                if wait > 0 and not self.stopping.is_set():
-                    self.frame_ready.wait_for(self.stopping.is_set, timeout=wait)
-            try:
-                started = time.monotonic()
-                if self._publish_latest():
-                    next_publish = started + interval
-            except (OSError, EOFError, RuntimeError) as exc:
-                self._clear_frame(str(exc) or type(exc).__name__)
-                self.stopping.wait(0.25)
-
-    def _publish_latest(self):
-        with self.data_lock:
-            if self.stopping.is_set():
-                return False
-            pending = self.pending_frame
-            self.pending_frame = None
-            generation = self.frame_generation
-        if pending is None:
-            return False
-        return self._publish_frame(pending, generation)
-
-    def _publish_frame(self, pending, generation):
-        frame, dimensions, received, stamp = pending
-        age = time.monotonic() - received
-        if age > MAX_PENDING_AGE:
-            with self.data_lock:
-                self.dropped_frames += 1
-            return False
         msg = self.message_type()
-        msg.header.stamp = stamp
+        msg.header.stamp = self.node.get_clock().now().to_msg()
         msg.header.frame_id = FRAME_ID
+        dimensions = jpeg_size(frame)
         msg.format = "jpeg"
-        # ROS 2's uint8 array setter accepts a typed array directly.
+        # Use the typed array required by ROS 2's uint8 message field.
         msg.data = array("B", frame)
-        with self.data_lock:
-            if self.stopping.is_set() or generation != self.frame_generation:
-                return False
-        # Keep the DDS write outside the state lock.
+        if self.stopping.is_set():
+            return
         self.publisher.publish(msg)
         with self.data_lock:
             self.frame_count += 1
-            if self.stopping.is_set() or generation != self.frame_generation:
-                return False
-            self.last_frame = time.monotonic()
-            self.last_queue_ms = round(age * 1000)
+            self.last_frame = received
             self.dimensions = dimensions
             self.error = None
-        return True
 
     def _check_isp_device(self):
         device = Path(self.isp_device).stat()
@@ -364,17 +238,13 @@ class CameraRgbCard:
             raise ValueError("板载采集只允许打开 rkisp_selfpath")
 
     def _read_stream(self):
-        if self.isp_device:
-            self._check_isp_device()
-        with subprocess.Popen(self.command, stdout=subprocess.PIPE, bufsize=0) as source:
+        self._check_isp_device()
+        with subprocess.Popen(self._isp_command(), stdout=subprocess.PIPE, bufsize=0) as source:
             try:
-                pipe_type = JpegPipe if self.isp_device else MjpegPipe
-                pipe = pipe_type(source.stdout.fileno(), self.stopping)
+                pipe = JpegPipe(source.stdout.fileno(), self.stopping)
                 timeout = FIRST_FRAME_TIMEOUT
                 while not self.stopping.is_set():
-                    frame = pipe.next_frame(timeout)
-                    if not self.stopping.is_set():
-                        self._accept_frame(frame, jpeg_size(frame))
+                    self._publish_frame(pipe.next_frame(timeout))
                     timeout = FRAME_TIMEOUT
             finally:
                 if source.poll() is None:
@@ -389,7 +259,7 @@ class CameraRgbCard:
         while not self.stopping.is_set():
             try:
                 self._read_stream()
-            except (OSError, EOFError, ValueError, RuntimeError) as exc:
+            except (OSError, EOFError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 if not self.stopping.is_set():
                     self._clear_frame(str(exc) or type(exc).__name__)
                     self.stopping.wait(1)
@@ -402,20 +272,17 @@ class CameraRgbCard:
             if self.thread is not None:
                 state = "running" if available else "reconnecting" if self.error or age is not None else "starting"
             width, height = self.dimensions if available else (None, None)
-            capture = "isp" if self.isp_device else "rtsp"
-            optics_id = self.PREFIX + "-isp" if self.isp_device else self.PREFIX
-            pipeline = ("v4l2" if self.isp_device else "rtsp", "scale", "jpeg")
             return {
                 "state": state, "available": available, "autostart": self.autostart,
                 "frame_count": self.frame_count, "width": width, "height": height,
-                "capture": capture,
-                "publish_fps": self.fps, "dropped_frames": self.dropped_frames, "queue_ms": self.last_queue_ms,
+                "capture": "isp", "publish_fps": self.fps,
                 "frame_age_ms": round(age * 1000) if age is not None else None,
-                "frame_id": FRAME_ID, "stamp_source": "received", "error": self.error,
+                "frame_id": FRAME_ID, "stamp_source": "received",
+                "error": self.error if self.isp_device else DEVICE_REQUIRED,
                 "topic_out": self.outputs,
-                "camera_info": [camera_info(topic=self.topic, id=f"primebot/q1/{optics_id}", format=JPEG,
+                "camera_info": [camera_info(topic=self.topic, id="primebot/q1/camera_rgb-isp", format=JPEG,
                                             width=width, height=height, source="unknown",
-                                            pipeline=pipeline)],
+                                            pipeline=["v4l2", "videorate", "scale", "jpeg"])],
             }
 
     def dispatch(self, action, _args):

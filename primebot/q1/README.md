@@ -27,23 +27,21 @@ sample is at most 5 s old and `stale` after that; `age_s` gives the sample age.
 to another card. The optical frame is `primebot_q1_head_camera_optical`, and timestamps record
 when the driver receives each frame. This is a single-instance card. `start` schedules capture,
 `stop` releases the capture device, and `info.available` indicates when frames are flowing.
-`info` also reports the input path, dimensions, target frame rate and publisher counters.
+`info` also reports the dimensions, target frame rate and total published frames.
 Set `camera_rgb.autostart: false` to start manually.
 
-The default RTSP input is `rtsp://<Q1 host>:2554/live_head_monocular_centra` and publishes at up
-to 10 fps. Set `Q1_CAMERA_HOST` in the host's Compose `.env` when the Q1 is on a separate host.
-
-For onboard deployment, set `Q1_CAMERA_ISP_DEVICE` in the same `.env` to the robot's V4L2 node
+Deploy the RGB card on the Q1 itself. Set `Q1_CAMERA_ISP_DEVICE` in the Compose project `.env` to the robot's V4L2 node
 for `rkisp_selfpath`. Check `/sys/class/video4linux/videoN/name` and `dev` for the selected
 node's name and device number before deployment. The [Compose service](deploy/service.yml)
 grants read/write access to exactly that character device as `/dev/q1-camera`. Privileged mode
-is disabled. The driver verifies the mapped device's kernel name before opening it. RTSP mode
-uses the network stream and the service's placeholder maps the existing `/dev/null` device.
+is disabled. The driver verifies the mapped device's kernel name before opening it. Leaving the
+setting empty allows battery-only operation. The service maps a `/dev/null` placeholder, and the
+camera card reports that a board device is required.
 
 Onboard capture defaults to 15 fps and JPEG quality 80. The GStreamer pipeline drops old raw
 frames before multithreaded scaling and conversion, then encodes the 960×696 source as 640×464 JPEG.
 The capture worker reads complete JPEGs and publishes them directly to DDS. Capture retries
-after one second if the stream fails. Both modes use `camera_rgb.max_width` to limit output width.
+after one second if the stream fails. Set `camera_rgb.max_width` to limit output width.
 Onboard deployments can override `camera_rgb.isp_fps` and `camera_rgb.isp_jpeg_quality` via
 `Q1_CAMERA_ISP_FPS` and `Q1_CAMERA_ISP_JPEG_QUALITY`. DDS uses `BEST_EFFORT` with publisher depth one.
 
@@ -58,7 +56,7 @@ card publishes on domain 42 through the host's loopback profile. Core reaches th
 The build downloads PrimeBot SDK v1.1.8.0 (commit `618d995d4362f981ab5945624f8be9343c2cb68b`)
 from the project COS bucket and verifies its SHA-256. `Q1_SDK_URL` can point to another copy of
 the same ZIP. The build stage compiles `aimdk_msgs`. The runtime image receives the installed
-interfaces and includes FFmpeg for RTSP and GStreamer for onboard capture.
+interfaces and includes GStreamer for onboard capture.
 
 To check the raw BMS message on a host connected to the Q1 with the vendor workspace sourced:
 

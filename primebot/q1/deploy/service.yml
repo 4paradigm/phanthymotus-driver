@@ -5,14 +5,13 @@ primebot-q1:
   ipc: host
   privileged: false
   # Grant read/write access only to the configured V4L2 capture node.
-  # RTSP-only deployments use the existing null device as a Compose placeholder.
+  # With no camera configured, the null-device placeholder allows battery-only deployments.
   devices:
     - "${Q1_CAMERA_ISP_DEVICE:-/dev/null}:/dev/q1-camera:rw"
   volumes:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
   environment:
     FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
-    Q1_CAMERA_HOST: ${Q1_CAMERA_HOST:-}
     Q1_CAMERA_ISP_DEVICE: ${Q1_CAMERA_ISP_DEVICE:+/dev/q1-camera}
     Q1_CAMERA_ISP_FPS: ${Q1_CAMERA_ISP_FPS:-}
     Q1_CAMERA_ISP_JPEG_QUALITY: ${Q1_CAMERA_ISP_JPEG_QUALITY:-}

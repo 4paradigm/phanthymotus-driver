@@ -5,8 +5,6 @@ ros:
   robot_domain_id: 0
   core_domain_id: 42
 camera_rgb:
-  host: 127.0.0.1
-  fps: 10
   isp_fps: 15
   isp_jpeg_quality: 80
   max_width: 640
