@@ -32,6 +32,10 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
+## GNSS 定位（gps）
+
+复用唯一 /GPS drdds/NavSat 订阅及 data/json 输出。info/直接查询提供 sample、data_status、age_s 与 shared_sampling；3 秒接收时效窗口不是安全阈值，stop 不切断共享订阅。历史室内 fixquality=0、参与卫星=0、经纬度0 表示无定位，不输出有效坐标。正质量码在原厂定义/室外验证前标记 unverified_fix；仅经现场核实的正整数码可配置 gps_verified_fix_qualities，默认空列表。不猜坐标基准，datum_verified=false，不作为导航准入。原厂 IDL 确认经纬度/航向为度、速度 km/h 转 m/s、海拔米；非有限数为 null，原始数据保留在 raw。无定位/未知/无样本/陈旧均不输出当前有效位置；Canvas 最后一帧可能残留，以 info 为准。不调用 GPS 电源或配置服务。
+
 ## 型号边界
 
 默认 `model_variant: standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
