@@ -1,0 +1,78 @@
+"""Read-only host health for the current Linux driver namespace.
+
+Remote CPU104/106 types are optional; never relabel local stats as AOS/NOS.
+"""
+import math
+import time
+import shutil
+from pathlib import Path
+from optional_query import QueryCard
+
+def read_int(p):
+    try:return int(p.read_text().strip())
+    except (OSError,ValueError):return None
+
+def temperatures(root):
+    out=[]
+    for p in sorted(root.glob("thermal_zone*"))[:64]:
+        try:
+            name=(p/"type").read_text().strip()
+            value=read_int(p/"temp")
+            if value is not None:
+                out.append({"zone":p.name,"type":name,"temperature_c":value/1000})
+        except OSError:continue
+    return out
+
+def memory(path):
+    try:
+        fields={}
+        for line in path.read_text().splitlines():
+            k,sep,rest=line.partition(":")
+            if sep and k in ("MemTotal","MemAvailable"):
+                tokens=rest.split()
+                if len(tokens)==2 and tokens[1]=="kB":
+                    fields[k]=int(tokens[0])*1024
+        total,available=fields["MemTotal"],fields["MemAvailable"]
+        if not 0<=available<=total or total<=0:raise ValueError()
+        return {"total_bytes":total,"available_bytes":available,
+                "used_pct":100*(total-available)/total}
+    except (OSError,ValueError,KeyError):return None
+
+def cpu_ticks(path):
+    try:
+        row=path.read_text().splitlines()[0].split()
+        if row[0]!="cpu":return None
+        ticks=[int(v) for v in row[1:9]]
+        if len(ticks)!=8 or min(ticks)<0:return None
+        return sum(ticks),ticks[3]+ticks[4]
+    except (OSError,ValueError,IndexError):return None
+
+class HostMetrics:
+    def __init__(self,proc=Path("/proc"),thermal=Path("/sys/class/thermal"),storage=Path("/")):
+        self.proc,self.thermal,self.storage=proc,thermal,storage
+        self.previous=None
+    def snapshot(self):
+        current=cpu_ticks(self.proc/"stat")
+        cpu=None
+        if current and self.previous:
+            total=current[0]-self.previous[0]
+            idle=current[1]-self.previous[1]
+            if total>0 and 0<=idle<=total:
+                cpu=100*(total-idle)/total
+        self.previous=current
+        try:
+            d=shutil.disk_usage(self.storage)
+            disk={"total_bytes":d.total,"free_bytes":d.free,"used_bytes":d.used}
+        except OSError:disk=None
+        temps=temperatures(self.thermal)
+        mem=memory(self.proc/"meminfo")
+        return {"scope":"driver_visible_linux_proc_sysfs_and_root_filesystem",
+                "host_identity_verified":False,"cpu_usage_pct":cpu,
+                "memory":mem,"storage":disk,"temperatures":temps,
+                "remote_hosts":{"AOS":None,"NOS":None},
+                "remote_reason":"CpuData interface absent from pinned vendor package",
+                "available":bool(temps or mem or current)}
+
+def build(nodes,namespace,cfg):
+    metrics=HostMetrics()
+    return QueryCard("host_health","Driver-visible CPU, memory, disk, thermal metrics; remote hosts unknown",cfg,metrics.snapshot)
