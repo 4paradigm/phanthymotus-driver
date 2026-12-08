@@ -19,6 +19,7 @@ from uuid import uuid4
 from common.vendor_runtime import tool
 
 COMPLETION_TIMEOUT_S = 300
+RESPONSE_WAIT_S = 5.0  # longest wait for response_sent before posting a completion anyway
 MAX_DISTANCE_M = 5.0
 MAX_YAW_DEG = 360.0
 # Connecting, settling and up to five corrections, beyond the cruise time.
@@ -80,6 +81,8 @@ class HeliosRelativeMove:
         # sent while the base still brakes from the previous stop is not refused.
         self._resting = None
         self._stop_lock = threading.Lock()
+        # action_id -> event set once the MCP response carrying it has been sent (response_sent).
+        self._responses = {}
 
     def get_tools(self):
         distance = {"type": "number", "minimum": -MAX_DISTANCE_M, "maximum": MAX_DISTANCE_M, "default": 0}
@@ -116,6 +119,32 @@ class HeliosRelativeMove:
     def start(self):
         pass
 
+    def response_sent(self, action_id):
+        """MCP response hook: the caller now knows action_id, so its completion may be posted."""
+        with self._lock:
+            event = self._responses.get(action_id)
+        if event is not None:
+            event.set()
+
+    def _expect_response(self, action_id):
+        with self._lock:
+            self._responses[action_id] = threading.Event()
+
+    def _complete(self, action_id, status, result):
+        """Post an ACP completion only after the response with its action_id went out.
+
+        Agent Core drops completions for action ids it has not registered yet, so a fast failure
+        posted first would leave Core waiting for the full x-completion timeout. If the hook never
+        fires (a host without it), deliver after RESPONSE_WAIT_S rather than never."""
+        with self._lock:
+            event = self._responses.get(action_id)
+        if event is not None and not event.wait(RESPONSE_WAIT_S):
+            print(f"[helios-move] {action_id} response_sent not seen after {RESPONSE_WAIT_S:g} s; "
+                  "posting completion anyway", flush=True)
+        with self._lock:
+            self._responses.pop(action_id, None)
+        self._notify(action_id, status, result)
+
     def stop(self):
         self._stop_move()
 
@@ -141,7 +170,12 @@ class HeliosRelativeMove:
             if self._stop_fault is not None:
                 return {"state": "error", "error": "previous stop is unconfirmed; send stop_move to retry "
                         "zero speed and release before moving", "result": self._stop_fault}
-            self._launch(x, y, yaw, timeout, action_id)
+            self._responses[action_id] = threading.Event()
+            try:
+                self._launch(x, y, yaw, timeout, action_id)
+            except BaseException:
+                self._responses.pop(action_id, None)
+                raise
         return {"state": "running", "action_id": action_id}
 
     def _launch(self, x, y, yaw, timeout, action_id=None):
@@ -209,7 +243,7 @@ class HeliosRelativeMove:
             done.set()
         print(f"[helios-move] {action_id or 'stop_recovery'} {status} {json.dumps(result)}", flush=True)
         if action_id is not None:
-            self._notify(action_id, status, result)
+            self._complete(action_id, status, result)
 
     def _stop_move_async(self):
         """ACP stop: a confirmed stop can take up to ~15 s, so report it through a completion."""
@@ -218,6 +252,7 @@ class HeliosRelativeMove:
                 return {"state": "idle", "stopped": False}
             self._stops_pending += 1
         stop_id = f"helios_stop_{uuid4().hex[:12]}"
+        self._expect_response(stop_id)
 
         def run():
             try:
@@ -229,7 +264,7 @@ class HeliosRelativeMove:
                     self._stops_pending -= 1
             status = "completed" if reply.get("state") == "idle" else "error"
             print(f"[helios-move] {stop_id} {status} {json.dumps(reply)}", flush=True)
-            self._notify(stop_id, status, reply)
+            self._complete(stop_id, status, reply)
 
         threading.Thread(target=run, daemon=True).start()
         return {"state": "stopping", "action_id": stop_id}

@@ -175,6 +175,21 @@ class DriverBundle:
         # as "str has no attribute get_tool" and "str has no attribute start".
         self.plugins = list(plugins.values()) if isinstance(plugins, Mapping) else list(plugins)
 
+    def action_response_sent(self, action_id: str) -> None:
+        """Tell asynchronous cards their action_id has reached the caller.
+
+        A card's ACP completion must not overtake the MCP response that carries the
+        action_id: Agent Core only registers the pending action from that response and
+        drops completions for unknown ids. Cards opt in with response_sent(action_id)."""
+        for plugin in self.plugins:
+            response_sent = getattr(plugin, "response_sent", None)
+            if response_sent is None:
+                continue
+            try:
+                response_sent(action_id)
+            except Exception as exc:
+                print(f"[bundle] {type(plugin).__name__} response_sent failed: {exc}", flush=True)
+
     def start_all(self) -> None:
         for plugin in self.plugins:
             try:
@@ -280,7 +295,12 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
                     if result is None:
                         error(-32601, f"Unknown tool: {name}")
                     else:
-                        ok({"content": [{"type": "text", "text": json.dumps(jsonable(result), ensure_ascii=False)}]})
+                        try:
+                            ok({"content": [{"type": "text", "text": json.dumps(jsonable(result), ensure_ascii=False)}]})
+                        finally:
+                            action_id = result.get("action_id") if isinstance(result, dict) else None
+                            if isinstance(action_id, str) and action_id and hasattr(bundle, "action_response_sent"):
+                                bundle.action_response_sent(action_id)
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:

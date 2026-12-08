@@ -77,6 +77,8 @@
 
 `stop_move` 发送取消信号，打断（`on_interrupt_all` / `on_interrupt_motion`）也调用它。没有在走的动作时直接返回 `idle`；否则立即返回 `stopping` 和 `action_id`，停止在后台完成后经 ACP 上报（`x-completion` 包含 `stop_move`）。只有收到子进程确认 SDK 接受零速和释放控速的结果，完成结果才是 `idle`；仅进程退出不代表确认停车。停止最多留 10 s 给在途 RPC、零速和释放调用，仍未退出则强制结束，完成结果为 `error`。零速/释放失败、缺失结果或被强制结束后，卡片保留未确认停车故障，拒绝新 `move`；再次调用 `stop_move` 会启动只发送零速并释放控速的恢复进程，确认成功后才解除故障。恢复过程不获取运动控制、不发送非零速度，也不依赖定位或异常状态订阅。
 
+`move` 和 `stop_move` 的 ACP 完成只在带 `action_id` 的 MCP 回复发出之后才上报：公共 MCP 处理器在回复后调用 `response_sent(action_id)`。Agent Core 只从这条回复登记待完成动作，提前到达的完成会被丢弃，Core 会一直等到 300 s 超时。没收到该回调（宿主不支持）时，最多等 5 s 后照常上报。
+
 位姿优先使用激光定位（状态正常且置信度 ≥ 0.5）：初始化在原有 3 s 窗口内等待健康激光反馈，窗口结束仍不可用才回退到轮式里程计；一次动作内不切换来源。反馈超过 0.3 s 未更新、整车异常、5 s 无进展或超时都会停车并返回 `error`。完成结果含起止位姿、剩余误差（起始机体系）和 `stop_reason`。反馈误差不是卷尺测量误差，尤其回退到轮式里程计时，需要同时记录实测距离和角度。
 
 每次动作在已有 SDK 的 Python 3.12 子进程中执行，连接与获取控速都计入时间预算。通过 `nav.set_third_speed_ctrl` 获取控速后按 50 Hz 目标周期下发速度（周期包含 RPC 耗时，不在调用后另加完整 20 ms），结束时发送零速并释放控速；父进程另设超时兜底。结果经专用管道返回，stdout/stderr 原样留给容器日志，Python 输出经 `common.logsafe` 保持整行。每段逼近和最终结果各写一行 `[loco_relative_move pid=…]` 日志，运动中每 0.5 s 另写一行 `drive`：`kind` 区分平移/转向，`left` 和 `observed` 分别是剩余量及观测速度（平移用 m、m/s，转向用 rad、rad/s），`vx/vy/wz` 是下发速度，`send_ms/gap_ms` 是 RPC 耗时与相邻调用间隔。结果包含 `max_command_gap_s`，用于区分速度指令与通信间隙造成的停顿。巡航上限由 `relative_max_linear_m_s`（默认 0.3）和 `relative_max_angular_deg_s`（默认 30）设置，必须是大于 0 的有限数；纠偏的合成速度和低速接近也遵守上限。

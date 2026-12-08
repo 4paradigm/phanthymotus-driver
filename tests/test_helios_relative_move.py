@@ -263,8 +263,22 @@ def card(reply='{"status": "completed", "result": {"stop_reason": "target_reache
             procs[-1].done.set()
         return procs[-1]
 
-    move = HeliosRelativeMove(dict(config), popen=popen, notify=lambda *a: notified.append(a))
+    move = served(HeliosRelativeMove(dict(config), popen=popen, notify=lambda *a: notified.append(a)))
     return move, calls, procs, notified
+
+
+def served(move):
+    """Dispatch as the MCP handler does: send the reply, then call response_sent(action_id)."""
+    dispatch = move.dispatch
+
+    def call(action, args):
+        reply = dispatch(action, args)
+        if isinstance(reply, dict) and reply.get("action_id"):
+            move.response_sent(reply["action_id"])
+        return reply
+
+    move.dispatch = call
+    return move
 
 
 def wait_for(predicate):
@@ -314,10 +328,11 @@ def test_move_runs_the_worker_and_reports_completion():
 def test_stop_move_terminates_the_worker():
     move, _, procs, notified = card(
         '{"status": "cancelled", "result": {"stop_reason": "cancelled", "stop_confirmed": true}}\n')
-    move.dispatch("move", {"yaw_deg": 30})
+    move_id = move.dispatch("move", {"yaw_deg": 30})["action_id"]
     assert stop(move, notified) == {"state": "idle", "stopped": True}
-    assert wait_for(lambda: notified)
-    assert procs[0].terminated and not procs[0].killed and notified[0][1] == "cancelled"
+    assert wait_for(lambda: any(n[0] == move_id for n in notified))
+    assert procs[0].terminated and not procs[0].killed
+    assert next(n for n in notified if n[0] == move_id)[1] == "cancelled"
 
 
 def test_stop_move_reports_an_error_when_the_worker_must_be_killed(monkeypatch):
@@ -1167,7 +1182,7 @@ def test_card_hands_the_last_resting_notices_to_the_next_worker():
         return procs[-1]
 
     notified = []
-    move = HeliosRelativeMove(dict(ENABLED), popen=popen, notify=lambda *a: notified.append(a))
+    move = served(HeliosRelativeMove(dict(ENABLED), popen=popen, notify=lambda *a: notified.append(a)))
     for _ in range(3):
         assert move.dispatch("move", {"x_m": 0.1})["state"] == "running"
         assert wait_for(lambda: move._proc is None)
@@ -1176,6 +1191,76 @@ def test_card_hands_the_last_resting_notices_to_the_next_worker():
     # A worker that reports none (e.g. it never connected) keeps the last known notices.
     assert json.loads(envs[2]["HELIOS_RESTING_CODES"]) == [[2, 7], [116, 1], [311, 1]]
     assert len(notified) == 3 and all("resting_codes" not in n[2] for n in notified)  # internal only
+
+
+def test_completion_waits_for_the_response_that_carries_the_action_id():
+    # Review of e111fbc: a worker that finishes before the MCP response is sent must not post
+    # its ACP completion first; Agent Core drops completions for unregistered action ids.
+    notified, procs = [], []
+
+    def popen(argv, **kwargs):
+        procs.append(FakeProc('{"status": "error", "result": {"stop_reason": "feedback_unavailable", '
+                              '"stop_confirmed": true}}\n', int(argv[11])))
+        procs[-1].done.set()  # the worker has already exited
+        return procs[-1]
+
+    move = HeliosRelativeMove(dict(ENABLED), popen=popen, notify=lambda *a: notified.append(a))
+    reply = move.dispatch("move", {"x_m": 0.1})
+    assert wait_for(lambda: move._proc is None)  # the outcome is known ...
+    threading.Event().wait(0.2)
+    assert notified == []  # ... but held until the response is out
+    move.response_sent(reply["action_id"])
+    assert wait_for(lambda: len(notified) == 1)
+    assert notified[0][0] == reply["action_id"] and notified[0][1] == "error"
+    assert move._responses == {}
+
+
+def test_completion_is_posted_even_if_response_sent_never_arrives(monkeypatch):
+    monkeypatch.setattr("rokae.helios.relative_move.RESPONSE_WAIT_S", 0.2)
+    notified = []
+
+    def popen(argv, **kwargs):
+        proc = FakeProc('{"status": "completed", "result": {"stop_confirmed": true}}\n', int(argv[11]))
+        proc.done.set()
+        return proc
+
+    move = HeliosRelativeMove(dict(ENABLED), popen=popen, notify=lambda *a: notified.append(a))
+    reply = move.dispatch("move", {"x_m": 0.1})
+    assert wait_for(lambda: len(notified) == 1) and notified[0][0] == reply["action_id"]
+    assert move._responses == {}
+
+
+def test_bundle_calls_response_sent_after_the_mcp_reply():
+    import http.client
+    from http.server import ThreadingHTTPServer
+    from common.vendor_runtime import DriverBundle, make_handler
+
+    order = []
+
+    class Card:
+        def get_tools(self):
+            return [{"name": "act", "type": "actuator", "inputSchema": {}}]
+
+        def dispatch(self, action, args):
+            return {"state": "running", "action_id": "a1"}
+
+        def response_sent(self, action_id):
+            order.append(("response_sent", action_id))
+
+    bundle = DriverBundle([Card()])
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(lambda: bundle, "t", "t"))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                                 "params": {"name": "act", "arguments": {"action": "go"}}}),
+                     {"Content-Type": "application/json"})
+        body = json.loads(conn.getresponse().read())
+        order.append(("reply", None))
+        assert json.loads(body["result"]["content"][0]["text"])["action_id"] == "a1"
+        assert wait_for(lambda: ("response_sent", "a1") in order)
+    finally:
+        server.shutdown()
 
 
 def test_stop_move_returns_at_once_and_completes_through_acp(monkeypatch):
