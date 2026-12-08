@@ -550,4 +550,7 @@ def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    if config.get("terrain_map", {}).get("enabled") is True:
+        from terrain_map import build as build_terrain_map
+        plugins.append(build_terrain_map(nodes, namespace, config["terrain_map"]))
     return plugins
