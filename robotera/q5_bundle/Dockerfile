@@ -40,7 +40,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ros-humble-geometry-msgs \
     ros-humble-lifecycle-msgs \
     ros-humble-sensor-msgs \
-    ros-humble-tf2-ros-py \
     ros-humble-std-srvs \
     ros-humble-diagnostic-msgs \
     ros-humble-action-msgs \

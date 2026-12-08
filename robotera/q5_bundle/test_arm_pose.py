@@ -96,7 +96,8 @@ class ArmPoseTests(unittest.TestCase):
             frame += 1
             card._on_feedback(self.mpc.feedback(frame))
             if cancel and self.mpc.waypoints:
-                card.dispatch("stop", {})
+                self.assertEqual(card.dispatch("stop", {}), {"state": "idle"})
+                self.assertEqual(card.dispatch("move", args)["error_code"], "BUSY")
             return card._cancel.is_set()
 
         clock = SimpleNamespace(monotonic=lambda: now, sleep=wait)

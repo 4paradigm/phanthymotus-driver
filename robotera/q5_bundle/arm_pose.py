@@ -331,9 +331,8 @@ class Plugin:
     def stop(self):
         with self._state_lock:
             self._cancel.set()
-            if self._active:
-                return {"state": "stopping", "action_id": self._active}
-            return {"state": "idle"}
+        # Acknowledge the lifecycle stop. The worker owns cleanup and ACP completion.
+        return {"state": "idle"}
 
     def _info(self):
         return {"state": "moving" if self._active else "idle",
