@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
+import socket
 import ssl
 import subprocess
 from threading import Event, Thread
@@ -255,7 +256,8 @@ def test_canvas_confirmation_contract(rig):
         assert ("confirm" in fields["required"]) == needs_confirmation
 
 
-def test_play_posts_acp_to_cn_only_loopback_core(rig, tmp_path, monkeypatch):
+@pytest.mark.parametrize("host", ["127.0.0.1", "custom-core.test"])
+def test_play_posts_acp_to_pinned_cn_only_core(rig, tmp_path, monkeypatch, host):
     _, plugin, call, _, _, _ = rig
     cert, key = tmp_path / "core.pem", tmp_path / "key.pem"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -281,7 +283,16 @@ def test_play_posts_acp_to_cn_only_loopback_core(rig, tmp_path, monkeypatch):
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            endpoint = f"https://127.0.0.1:{server.server_port}"
+            # Resolve the deployment alias locally while preserving it for the TLS handshake.
+            original_getaddrinfo = socket.getaddrinfo
+
+            def resolve(name, *args, **kwargs):
+                return original_getaddrinfo("127.0.0.1" if name == "custom-core.test" else name,
+                                            *args, **kwargs)
+
+            monkeypatch.setattr(socket, "getaddrinfo", resolve)
+            monkeypatch.setattr(aiohttp.connector, "DefaultResolver", aiohttp.ThreadedResolver)
+            endpoint = f"https://{host}:{server.server_port}"
             monkeypatch.setenv("AGENT_CORE_URL", endpoint)
             monkeypatch.setenv("AGENT_CORE_CA_CERT", str(cert))
             plugin.completion = None
@@ -289,7 +300,6 @@ def test_play_posts_acp_to_cn_only_loopback_core(rig, tmp_path, monkeypatch):
             accepted = call("play", name="here", confirm=True)
             assert received.wait(4), "Core did not receive the playback completion"
 
-            assert core_tls_context("https://core.example").check_hostname
             untrusted = tmp_path / "unrelated.pem"
             subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                             "-subj", "/CN=phanthy-motus", "-keyout", str(tmp_path / "unrelated.key"),

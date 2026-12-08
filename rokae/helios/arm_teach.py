@@ -44,9 +44,9 @@ def core_tls_context(endpoint):
         raise ValueError("AGENT_CORE_URL 必须是 HTTPS 地址")
     cert = os.environ.get("AGENT_CORE_CA_CERT", "/opt/helios-core-cert.pem")
     context = ssl.create_default_context(cafile=cert)
-    if core.hostname in ("localhost", "127.0.0.1", "::1"):
-        # The mounted Core certificate has CN=phanthy-motus and no loopback SAN.
-        context.check_hostname = False
+    # Core uses its mounted self-signed certificate across deployment aliases.
+    # Keep CERT_REQUIRED with that trust file; its CN does not identify the URL host.
+    context.check_hostname = False
     return context
 
 
