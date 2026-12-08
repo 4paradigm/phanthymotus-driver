@@ -1,0 +1,782 @@
+"""Single-arm Cartesian moves through the vendor Q5 MPC."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass
+from functools import lru_cache
+from itertools import islice
+import json
+import math
+import threading
+import time
+from uuid import uuid4
+import xml.etree.ElementTree as ET
+
+import numpy as np
+from scipy.optimize import least_squares
+
+from control_contract import q5_is_control_ready
+from joint_limits import URDF_PATH
+from q5_acp import notify
+
+CARD = "arm_pose"
+CHANNELS = ("left_pose", "right_pose", "head_pose")
+FRAME = "base_link"
+ACTION_TIMEOUT_S = 60.0
+SETTLE_TIMEOUT_S = 3.0
+ACP_RESERVE_S = 6.0
+MPC_STOP_RESERVE_S = 11.0
+IK_PREFLIGHT_TIMEOUT_S = 5.0
+
+
+class InvalidPath(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Waypoint:
+    position: tuple[float, float, float]
+    orientation: tuple[float, float, float, float]
+    joints: tuple[float, ...] = ()
+
+
+def trajectory(start, target, speed, rate, max_step):
+    """Yield quintic position setpoints, excluding the start and including the goal."""
+    distance = math.dist(start, target)
+    if not distance:
+        return
+    # Peak derivative of 6s^5 - 15s^4 + 10s^3 is 1.875. Bound the
+    # peak speed as well as the distance between any two sampled points.
+    steps = math.ceil(1.875 * distance / min(speed / rate, max_step))
+    for index in range(1, steps):
+        s = index / steps
+        fraction = s**3 * (10.0 + s * (-15.0 + 6.0 * s))
+        yield tuple(a + (b - a) * fraction for a, b in zip(start, target))
+    yield target
+
+
+def _xyz(pose):
+    p = pose.pose.position
+    return p.x, p.y, p.z
+
+
+def _xyzw(pose):
+    q = pose.pose.orientation
+    return q.x, q.y, q.z, q.w
+
+
+def _stamp(pose):
+    stamp = pose.header.stamp
+    return stamp.sec * 1_000_000_000 + stamp.nanosec
+
+
+def _valid(pose):
+    q = pose.pose.orientation
+    rotation = (q.x, q.y, q.z, q.w)
+    return (pose.header.frame_id == FRAME and _stamp(pose) > 0
+            and all(math.isfinite(x) for x in (*_xyz(pose), *rotation))
+            and math.isclose(math.hypot(*rotation), 1.0, abs_tol=0.01))
+
+
+class MotionError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def _error(code, message):
+    return {"state": "error", "error_code": code, "message": message}
+
+
+class _RosTransport:
+    def __init__(self, executor, feedback):
+        from rclpy.node import Node
+        from rclpy.qos import qos_profile_sensor_data
+        from xbot_common_interfaces.msg import ServoPose
+        from xbot_common_interfaces.srv import StringMessage
+
+        self.node = Node("q5_arm_pose")
+        self.service_type = StringMessage
+        self.publisher = self.node.create_publisher(ServoPose, "/servo_poses", 1)
+        self.subscription = self.node.create_subscription(
+            ServoPose, "/get_pose", feedback, qos_profile_sensor_data)
+        self.service = self.node.create_client(StringMessage, "/teleoperation/service")
+        executor.add_node(self.node)
+
+    def request(self, command):
+        if not self.service.wait_for_service(timeout_sec=1.0):
+            raise MotionError("MPC_UNAVAILABLE", "MPC service is unavailable")
+        request = self.service_type.Request()
+        request.data = json.dumps({"type": "mpc", "message": json.dumps({"command": command})})
+        future = self.service.call_async(request)
+        # The bundle's executor handles the response. Never spin its node here.
+        finished = threading.Event()
+        future.add_done_callback(lambda _: finished.set())
+        if not finished.wait(2.0):
+            future.cancel()
+            raise MotionError("MPC_REQUEST_TIMEOUT", f"MPC {command} outcome is unknown")
+        try:
+            return future.result()
+        except Exception as exc:
+            raise MotionError("MPC_REQUEST_TIMEOUT", f"MPC {command} outcome is unknown") from exc
+
+    def publish(self, baseline, channel, waypoint):
+        message = deepcopy(baseline)
+        pose = getattr(message, channel).pose
+        pose.position.x, pose.position.y, pose.position.z = waypoint.position
+        pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = waypoint.orientation
+        stamp = self.node.get_clock().now().to_msg()
+        for name in CHANNELS:
+            getattr(message, name).header.stamp = stamp
+        self.publisher.publish(message)
+
+
+class Plugin:
+    def __init__(self, config, namespace, executor, client):
+        del namespace
+        self._executor = executor
+        self._client = client
+        self._hardware_enable = config.get("hardware_enable") is True
+        self._transport = None
+        self._state_lock = threading.Lock()
+        self._active = None
+        self._cancel = threading.Event()
+        self._latest = None
+        self._cleanup_fault = None
+        self._rate = 10.0
+        self._tolerance = 0.01
+        self._speed = float(config.get("max_cartesian_speed_m_s", 0.08))
+        self._max_step = float(config.get("max_cartesian_step_m", 0.008))
+        self._joint_speed = float(config.get("max_joint_speed_rad_s", 0.15))
+        self._tracking_timeout = float(config.get("tracking_timeout_s", 1.0))
+        for name, value in (
+            ("max_cartesian_speed_m_s", self._speed),
+            ("max_cartesian_step_m", self._max_step),
+            ("max_joint_speed_rad_s", self._joint_speed),
+            ("tracking_timeout_s", self._tracking_timeout),
+        ):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"arm_pose {name} must be finite and positive")
+
+    def get_tool(self):
+        return {
+            "name": CARD, "type": "actuator", "multiInstance": False,
+            "description": (
+                "Move one Q5 wrist flange to a position in base_link (meters), "
+                "allowing the wrist orientation to adapt along the path. "
+                "In Motus, move reserves both arms and the head. "
+                "Schedule head and other arm actions separately."
+            ),
+            "inputSchema": {
+                "type": "object", "properties": {
+                    "action": {"type": "string", "enum": ["move", "stop", "info"]},
+                    "side": {"type": "string", "enum": ["left", "right"]},
+                    **{axis: {"type": "number"} for axis in "xyz"},
+                },
+                "required": ["action"],
+                "additionalProperties": False,
+                "x-action-params": {
+                    "move": {"params": ["side", "x", "y", "z"]},
+                    "stop": {"params": []}, "info": {"params": []},
+                },
+                "x-completion": {"actions": ["move"], "timeout": ACTION_TIMEOUT_S},
+                "x-resource": ["arm_l", "arm_r", "head"],
+            },
+        }
+
+    def start(self):
+        # Card startup wires up ROS only. Physical motion begins on move.
+        with self._state_lock:
+            if self._transport is None and self._executor is not None:
+                try:
+                    self._transport = _RosTransport(self._executor, self._on_feedback)
+                except ImportError:
+                    pass
+            return self._info()
+
+    def stop(self):
+        with self._state_lock:
+            self._cancel.set()
+            if self._active:
+                return {"state": "stopping", "action_id": self._active}
+            return {"state": "idle"}
+
+    def _info(self):
+        return {"state": "moving" if self._active else "idle",
+                "hardware_enable": self._hardware_enable, "ros_available": self._transport is not None,
+                "action_id": self._active, "mpc_cleanup_fault": self._cleanup_fault}
+
+    def dispatch(self, action, args):
+        if action == "start":
+            return self.start()
+        if action == "stop":
+            return self.stop()
+        if action == "info":
+            with self._state_lock:
+                return self._info()
+        if action != "move":
+            return _error("BAD_ARGUMENT", "Expected move, stop or info")
+        side = args.get("side")
+        try:
+            target = tuple(args[axis] for axis in "xyz")
+            valid = all(type(value) in (int, float) and math.isfinite(value) for value in target)
+        except (KeyError, OverflowError):
+            valid = False
+        if side not in ("left", "right") or not valid or set(args) - {"side", "x", "y", "z"}:
+            return _error("BAD_ARGUMENT", "Provide side (left or right) and finite x, y, z")
+        target = tuple(float(value) for value in target)
+        with self._state_lock:
+            if self._active:
+                return _error("BUSY", "Another arm_pose move is in progress")
+            if not self._hardware_enable:
+                return _error("ARM_POSE_DISABLED", "arm_pose hardware_enable is disabled")
+            if self._transport is None or self._cleanup_fault:
+                return _error("MPC_UNAVAILABLE", self._cleanup_fault or "Q5 ROS interfaces unavailable")
+            action_id = f"{CARD}_{uuid4().hex}"
+            self._active = action_id
+            self._cancel.clear()
+            worker = threading.Thread(target=self._move, args=(action_id, f"{side}_pose", target),
+                                      name="q5_arm_pose_move", daemon=True)
+            try:
+                worker.start()
+            except RuntimeError:
+                self._active = None
+                return _error("INTERNAL_ERROR", "Could not start arm_pose worker")
+        return {"state": "moving", "action_id": action_id}
+
+    def _on_feedback(self, message):
+        poses = [getattr(message, name) for name in CHANNELS]
+        if not all(_valid(pose) for pose in poses):
+            return
+        stamps = tuple(_stamp(pose) for pose in poses)
+        with self._state_lock:
+            if self._latest and any(new <= old for new, old in zip(stamps, self._latest[2])):
+                return
+            self._latest = (message, time.monotonic(), stamps)
+
+    def _guard(self):
+        if self._cancel.is_set():
+            raise MotionError("CANCELLED", "Move cancelled")
+        if not q5_is_control_ready(self._client)[0]:
+            raise MotionError("NOT_READY", "Q5 FSM must report fresh READY or ACTIVE")
+
+    def _feedback(self, newer_than=None):
+        with self._state_lock:
+            latest = self._latest
+        if not latest or time.monotonic() - latest[1] > 0.5:
+            return None
+        if newer_than is not None and latest[1] <= newer_than:
+            return None
+        return latest
+
+    def _query(self):
+        response = self._transport.request("query")
+        try:
+            status = json.loads(response.message)["status"]
+        except (ValueError, TypeError, KeyError):
+            status = None
+        if not response.result or type(status) is not int or status not in (0, 1):
+            raise MotionError("MPC_UNAVAILABLE", "MPC query did not return status 0 or 1")
+        return status
+
+    def _await_mpc(self, expected):
+        deadline = time.monotonic() + 4.0
+        while self._query() != expected:
+            if expected == 1:
+                self._guard()
+            if time.monotonic() >= deadline:
+                raise MotionError("MPC_UNAVAILABLE", f"MPC did not reach status {expected}")
+            time.sleep(0.1)
+
+    def _check_reach(self, channel, target):
+        snapshot = self._client.snapshot()
+        if not snapshot.get("fresh"):
+            raise MotionError("NOT_READY", "Fresh joint feedback is required for reach checking")
+        try:
+            shoulder, radius = reach_bound(channel.removesuffix("_pose"), snapshot["joints"])
+        except (KeyError, TypeError, ValueError, OSError, ET.ParseError) as exc:
+            raise MotionError("NOT_READY", "Unable to determine the current shoulder position") from exc
+        # Allow for model error and reject only points beyond the generous bound.
+        distance = math.dist(shoulder, target)
+        if distance > radius + 0.01:
+            raise MotionError("UNREACHABLE",
+                              f"Target is {distance:.3f} m from the shoulder; limit is {radius + 0.01:.3f} m")
+
+    def _already_at_target(self, reached, target):
+        residual = math.dist(reached, target)
+        if residual <= self._tolerance:
+            return {"state": "already_at_target", "target": target, "reached": reached,
+                    "residual_m": residual, "frame_id": FRAME}
+        return None
+
+    def _move(self, action_id, channel, target):
+        action_deadline = time.monotonic() + ACTION_TIMEOUT_S
+        owned = False
+        cleanup_fault = None
+        status = "error"
+        try:
+            self._guard()
+            feedback = self._feedback()
+            if feedback is None:
+                raise MotionError("NOT_READY", "No fresh valid base_link /get_pose feedback")
+            result = self._already_at_target(_xyz(getattr(feedback[0], channel)), target)
+            if result is None:
+                self._check_reach(channel, target)
+                running = self._query()
+                self._guard()
+                if not running:
+                    try:
+                        response = self._transport.request("start")
+                    except MotionError as exc:
+                        if exc.code == "MPC_REQUEST_TIMEOUT":
+                            cleanup_fault = "MPC start outcome unknown; verify MPC state before retrying"
+                        raise
+                    if not response.result:
+                        raise MotionError("MPC_UNAVAILABLE", "MPC rejected start; check algorithm control authorization")
+                    owned = True
+                    self._await_mpc(1)
+                ready_at = time.monotonic()
+                reserve = ACP_RESERVE_S + (MPC_STOP_RESERVE_S if owned else 0)
+                result = self._follow(channel, target, ready_at, action_deadline - reserve)
+            status = "completed"
+        except MotionError as exc:
+            result = _error(exc.code, str(exc))
+            if exc.code == "CANCELLED":
+                status = "cancelled"
+                result["state"] = "cancelled"
+        except Exception as exc:
+            result = _error("INTERNAL_ERROR", str(exc))
+        finally:
+            if owned:
+                try:
+                    stopped = self._transport.request("stop")
+                    if not stopped.result:
+                        raise MotionError("MPC_UNAVAILABLE", "MPC rejected stop")
+                    self._await_mpc(0)
+                except Exception:
+                    cleanup_fault = "MPC stop could not be confirmed"
+            if cleanup_fault:
+                status = "error"
+                result = {**_error("MPC_CLEANUP_UNCONFIRMED", cleanup_fault), "move_result": result}
+            with self._state_lock:
+                self._cleanup_fault = cleanup_fault
+                self._active = None
+        notify(action_id, status, result, CARD)
+
+    def _follow(self, channel, target, ready_at, settle_deadline):
+        deadline = ready_at + 2.0
+        while (feedback := self._feedback(ready_at)) is None:
+            self._guard()
+            if time.monotonic() >= deadline:
+                raise MotionError("NOT_READY", "No new /get_pose frame after MPC became ready")
+            self._cancel.wait(0.02)
+        baseline = feedback[0]
+        start = _xyz(getattr(baseline, channel))
+        self._guard()
+        already = self._already_at_target(start, target)
+        if already is not None:
+            return already
+        self._check_reach(channel, target)
+        motion_deadline = settle_deadline - SETTLE_TIMEOUT_S
+        points = self._plan(channel, baseline, start, target, motion_deadline=motion_deadline)
+        period = 1.0 / self._rate
+        if time.monotonic() + len(points) * period > motion_deadline:
+            raise MotionError("ACTION_TIMEOUT", "Trajectory no longer fits the remaining action time")
+        current = self._feedback()
+        if current is None or math.dist(_xyz(getattr(current[0], channel)), start) > 0.005:
+            raise MotionError("NOT_READY", "Starting flange pose changed during preflight")
+        for point in points:
+            if time.monotonic() + period > motion_deadline:
+                raise MotionError("ACTION_TIMEOUT", "Motion exceeded the action deadline")
+            self._send(baseline, channel, point, deadline=motion_deadline - period)
+            self._cancel.wait(period)
+
+        deadline = min(settle_deadline, time.monotonic() + SETTLE_TIMEOUT_S)
+        last_stamp = None
+        settled = 0
+        residual = math.dist(start, target)
+        final = points[-1] if points else Waypoint(target, _xyzw(getattr(baseline, channel)))
+        while time.monotonic() < deadline:
+            current, _, stamps = self._send(baseline, channel, final, deadline=deadline,
+                                             deadline_code="TIMEOUT")
+            reached = _xyz(getattr(current, channel))
+            residual = math.dist(reached, target)
+            if stamps != last_stamp:
+                settled = settled + 1 if residual <= self._tolerance else 0
+                last_stamp = stamps
+                if settled >= 3:
+                    return {"state": "done", "target": target, "reached": reached,
+                            "residual_m": residual, "frame_id": FRAME}
+            self._cancel.wait(1.0 / self._rate)
+        raise MotionError("TIMEOUT", f"Target was not reached; last residual {residual:.4f} m")
+
+    def _plan(self, channel, baseline, start, target, *, motion_deadline=None):
+        snapshot = self._client.snapshot()
+        if not snapshot.get("fresh"):
+            raise MotionError("NOT_READY", "Fresh joint feedback is required for flange IK")
+        try:
+            chain = FlangeChain(channel.removesuffix("_pose"), snapshot["joints"])
+        except (KeyError, TypeError, ValueError, OSError, ET.ParseError) as exc:
+            raise MotionError("NOT_READY", "Unable to initialize Q5 flange IK") from exc
+        quaternion = _xyzw(getattr(baseline, channel))
+        now = time.monotonic()
+        if motion_deadline is None:
+            # Offline callers have not spent time starting MPC. Reserve room for
+            # settling, worst-case cleanup, and the completion callback anyway.
+            motion_deadline = now + ACTION_TIMEOUT_S - SETTLE_TIMEOUT_S - MPC_STOP_RESERVE_S - ACP_RESERVE_S
+        deadline = min(now + IK_PREFLIGHT_TIMEOUT_S, motion_deadline)
+        try:
+            # Smaller spatial steps also give the solver more chances to stay
+            # on a continuous joint branch around a saturation.
+            speed_factors = (1.0, 0.5, 0.375, 0.25)
+            for attempt, factor in enumerate(speed_factors, 1):
+                self._guard()
+                frame_budget = math.floor((motion_deadline - time.monotonic()) * self._rate)
+                if frame_budget < 0:
+                    raise MotionError("ACTION_TIMEOUT", "No time left to send motion and settle before cleanup")
+                points = list(islice(trajectory(start, target, self._speed * factor,
+                                                self._rate, self._max_step), frame_budget + 1))
+                if len(points) > frame_budget:
+                    raise MotionError("ACTION_TIMEOUT",
+                                      "Joint-limited trajectory does not fit the remaining action time")
+                samples = []
+                last_attempt = attempt == len(speed_factors)
+                try:
+                    checked_points(chain, start, quaternion, points, self._rate,
+                                   self._joint_speed, deadline, joint_samples=samples,
+                                   keep_orientation=False, diagnose=last_attempt)
+                except UnsolvedWaypoint:
+                    if last_attempt:
+                        raise
+                    continue
+                except StepRateExceeded as exc:
+                    raise MotionError("JOINT_SPEED_LIMIT", str(exc)) from exc
+                plan = []
+                previous = quaternion
+                for point, values in zip(points, samples):
+                    if time.monotonic() >= deadline:
+                        raise PlanningTimeout("Flange IK exceeded the preflight time budget")
+                    _, rotation, _ = chain.forward(values)
+                    orientation = quaternion_from_matrix(rotation)
+                    if sum(a * b for a, b in zip(previous, orientation)) < 0:
+                        orientation = -orientation
+                    previous = tuple(float(v) for v in orientation)
+                    plan.append(Waypoint(point, previous, tuple(float(v) for v in values)))
+                return plan
+        except PlanningTimeout as exc:
+            raise MotionError("PLANNING_TIMEOUT", str(exc)) from exc
+        except WaypointJump as exc:
+            raise MotionError("IK_JOINT_JUMP", str(exc)) from exc
+        except UnsolvedWaypoint as exc:
+            raise self._explain_unsolved_target(chain, target, exc, deadline) from exc
+        except InvalidPath as exc:
+            raise MotionError("START_POSE_INVALID", str(exc)) from exc
+        raise MotionError("JOINT_SPEED_LIMIT", "Unable to fit the flange path within joint speed limits")
+
+    def _explain_unsolved_target(self, chain, target, failed_point, deadline):
+        # Endpoint solving here is diagnostic only. A different feasible
+        # configuration cannot make an unchecked connecting path executable.
+        for seed in (chain.initial, failed_point.seed, (chain.lower + chain.upper) / 2):
+            self._guard()
+            try:
+                chain.solve(target, None, seed, deadline)
+            except PlanningTimeout:
+                return MotionError("IK_PATH_UNRESOLVED", f"{failed_point}; endpoint diagnostic timed out")
+            except InvalidPath:
+                continue
+            return MotionError("IK_PATH_UNRESOLVED", f"{failed_point}; endpoint alone has a solution")
+        return MotionError("TARGET_IK_FAILED", f"{failed_point}; endpoint search found no solution")
+
+    def _motion_feedback(self, baseline, channel):
+        self._guard()
+        feedback = self._feedback()
+        if feedback is None:
+            raise MotionError("NOT_READY", "Pose feedback became stale")
+        for other in CHANNELS:
+            if other != channel and math.dist(_xyz(getattr(baseline, other)),
+                                              _xyz(getattr(feedback[0], other))) > 0.02:
+                raise MotionError("NON_TARGET_MOVED", f"{other} moved from its starting position")
+        return feedback
+
+    def _send(self, baseline, channel, waypoint, *, deadline, deadline_code="ACTION_TIMEOUT"):
+        tracking_deadline = time.monotonic() + self._tracking_timeout
+        while True:
+            feedback = self._motion_feedback(baseline, channel)
+            now = time.monotonic()
+            if now >= deadline:
+                raise MotionError(deadline_code, "Ran out of time waiting for the flange to track")
+            gap = math.dist(_xyz(getattr(feedback[0], channel)), waypoint.position)
+            if gap <= self._max_step + 1e-9:
+                self._transport.publish(baseline, channel, waypoint)
+                return feedback
+            if now >= tracking_deadline:
+                raise MotionError("TRACKING_LOST",
+                                  f"Actual flange is {gap * 1000:.1f} mm from next setpoint; "
+                                  f"limit is {self._max_step * 1000:.1f} mm")
+            self._cancel.wait(min(1.0 / self._rate, tracking_deadline - now, deadline - now))
+
+
+# Q5 flange geometry and bounded inverse kinematics.
+
+FLANGE_LINKS = {side: f"{side}_arm_flange_link" for side in ("left", "right")}
+
+
+@lru_cache(maxsize=2)
+def _reach_model(side):
+    by_child = {joint.find("child").get("link"): joint
+                for joint in ET.parse(URDF_PATH).getroot().findall("joint")}
+    shoulder = f"{side}_shoulder_pitch_link"
+
+    def chain(end, root):
+        while end != root:
+            joint = by_child[end]
+            yield joint
+            end = joint.find("parent").get("link")
+
+    def xyz(joint):
+        return tuple(map(float, joint.find("origin").get("xyz", "0 0 0").split()))
+
+    # Summing the offsets to the measured control point gives an upper bound.
+    radius = sum(math.hypot(*xyz(joint)) for joint in chain(FLANGE_LINKS[side], shoulder))
+    upstream = []
+    for joint in chain(shoulder, "base_link"):
+        rpy = tuple(map(float, joint.find("origin").get("rpy", "0 0 0").split()))
+        if any(rpy):
+            raise ValueError("Unexpected rotated joint origin in Q5 shoulder chain")
+        axis = None
+        if joint.get("type") == "revolute":
+            axis = tuple(map(float, joint.find("axis").get("xyz").split()))
+            norm = math.hypot(*axis)
+            axis = tuple(value / norm for value in axis)
+        elif joint.get("type") != "fixed":
+            raise ValueError("Unexpected joint type in Q5 shoulder chain")
+        upstream.append((joint.get("name"), xyz(joint), axis))
+    return upstream, radius
+
+
+def _rotate(point, axis, angle):
+    x, y, z = point
+    a, b, c = axis
+    cross = (b * z - c * y, c * x - a * z, a * y - b * x)
+    along = a * x + b * y + c * z
+    cosine, sine = math.cos(angle), math.sin(angle)
+    return tuple(p * cosine + k * sine + u * along * (1 - cosine)
+                 for p, k, u in zip(point, cross, axis))
+
+
+def reach_bound(side, joints):
+    """Return (shoulder in base_link, max radius) for a fresh joint snapshot."""
+    upstream, radius = _reach_model(side)
+    point = (0.0, 0.0, 0.0)
+    for index, (name, offset, axis) in enumerate(upstream):
+        # Rotation of the shoulder joint itself cannot change its own origin.
+        if index and axis is not None:
+            angle = joints[name]
+            if not math.isfinite(angle):
+                raise ValueError(f"Invalid joint position for {name}")
+            point = _rotate(point, axis, angle)
+        point = tuple(p + v for p, v in zip(point, offset))
+    return point, radius
+
+
+class UnsolvedWaypoint(InvalidPath):
+    def __init__(self, index, count, seed):
+        super().__init__(f"No IK solution at waypoint {index}/{count} within joint limits")
+        self.seed = seed
+
+
+class WaypointJump(InvalidPath):
+    pass
+
+
+class StepRateExceeded(InvalidPath):
+    pass
+
+
+class PlanningTimeout(Exception):
+    pass
+
+
+def _skew(v):
+    x, y, z = v
+    return np.array(((0, -z, y), (z, 0, -x), (-y, x, 0)))
+
+
+def _rotation(axis, angle):
+    k = _skew(axis)
+    return np.eye(3) + math.sin(angle) * k + (1 - math.cos(angle)) * (k @ k)
+
+
+def _quaternion_matrix(q):
+    q = np.asarray(q, dtype=float)
+    q = q / np.linalg.norm(q)
+    v, w = q[:3], q[3]
+    return np.eye(3) + 2 * (w * _skew(v) + _skew(v) @ _skew(v))
+
+
+def quaternion_from_matrix(matrix):
+    """Extract a unit quaternion in ROS xyzw order, including near 180 degrees."""
+    antisymmetric = matrix - matrix.T
+    trace = matrix.trace()
+    symmetric = np.empty((4, 4))
+    symmetric[:3, :3] = matrix + matrix.T - np.eye(3) * trace
+    symmetric[:3, 3] = symmetric[3, :3] = [
+        antisymmetric[2, 1], antisymmetric[0, 2], antisymmetric[1, 0]]
+    symmetric[3, 3] = trace
+    return np.linalg.eigh(symmetric)[1][:, -1]
+
+
+def _rotation_angle(matrix):
+    return math.acos(float(np.clip((matrix.trace() - 1) / 2, -1, 1)))
+
+
+@lru_cache(maxsize=2)
+def _flange_model(side):
+    root = ET.parse(URDF_PATH).getroot()
+    by_child = {joint.find("child").get("link"): joint for joint in root.findall("joint")}
+    flange = FLANGE_LINKS[side]
+    chain = []
+    while flange != "base_link":
+        joint = by_child[flange]
+        origin = joint.find("origin")
+        offset = np.fromstring(origin.get("xyz", "0 0 0"), sep=" ")
+        angles = np.fromstring(origin.get("rpy", "0 0 0"), sep=" ")
+        rotations = [_rotation(axis, angle) for axis, angle in zip(np.eye(3), angles)]
+        axis, limits = None, None
+        if joint.get("type") == "revolute":
+            axis = np.fromstring(joint.find("axis").get("xyz"), sep=" ")
+            axis = axis / np.linalg.norm(axis)
+            if joint.get("name").startswith(f"{side}_"):
+                limit = joint.find("limit")
+                limits = tuple(float(limit.get(field)) for field in ("lower", "upper", "velocity"))
+        elif joint.get("type") != "fixed":
+            raise ValueError("Unexpected joint in Q5 flange chain")
+        chain.append((joint.get("name"), offset, rotations[2] @ rotations[1] @ rotations[0], axis, limits))
+        flange = joint.find("parent").get("link")
+    return tuple(reversed(chain))
+
+
+class FlangeChain:
+    def __init__(self, side, joints):
+        self.chain = _flange_model(side)
+        self.joints = dict(joints)
+        self.names = tuple(name for name, _, _, _, limits in self.chain if limits is not None)
+        self.initial = np.array([self.joints[name] for name in self.names], dtype=float)
+        self.lower, self.upper, self.velocity = np.array(
+            [limits for _, _, _, _, limits in self.chain if limits is not None]).T
+        for name, _, _, axis, _ in self.chain:
+            if axis is not None and not math.isfinite(self.joints[name]):
+                raise ValueError(f"Invalid feedback for {name}")
+
+    def _kinematic_state(self, values):
+        angles = {**self.joints, **dict(zip(self.names, values))}
+        point, axes, origins = np.zeros(3), [], []
+        rotation = np.eye(3)
+        for name, offset, origin_rotation, axis, limits in self.chain:
+            point = point + rotation @ offset
+            rotation = rotation @ origin_rotation
+            if axis is not None:
+                if limits is not None:
+                    axes.append(rotation @ axis)
+                    origins.append(point)
+                rotation = rotation @ _rotation(axis, angles[name])
+        return point, rotation, axes, origins
+
+    def arm_points(self, values):
+        """Return only the shoulder, elbow, wrist and flange for offline display."""
+        flange, _, _, origins = self._kinematic_state(values)
+        # Q5's seven movable arm joints run from shoulder pitch to wrist roll.
+        return np.array([origins[0], origins[3], origins[-1], flange])
+
+    def forward(self, values):
+        point, rotation, axes, origins = self._kinematic_state(values)
+        angular = np.asarray(axes)
+        linear = np.cross(angular, point - np.asarray(origins))
+        return point, rotation, np.vstack((linear.T, angular.T))
+
+    def solve(self, target, orientation, seed, deadline, *, max_delta=None):
+        """Solve within URDF limits and, optionally, this frame's joint travel."""
+        seed = np.asarray(seed, dtype=float)
+        lower, upper = self.lower, self.upper
+        if max_delta is not None:
+            lower = np.maximum(lower, seed - max_delta)
+            upper = np.minimum(upper, seed + max_delta)
+        initial = np.clip(seed, lower, upper)
+        last_values = last_state = None
+        # Prefer motion near the previous solution in redundant directions.
+        # This also makes the position-only least-squares system full rank.
+        regularization = 0.0005 * np.eye(len(seed))
+
+        def state(values):
+            nonlocal last_values, last_state
+            if time.monotonic() >= deadline:
+                raise PlanningTimeout("Flange IK exceeded the preflight time budget")
+            if last_values is None or not np.array_equal(values, last_values):
+                last_state = self.forward(values)
+                last_values = values.copy()
+            return last_state
+
+        def residual(values):
+            point, rotation, _ = state(values)
+            error = point - target
+            joint_bias = regularization @ (values - initial)
+            if orientation is None:
+                return np.r_[error, joint_bias]
+            relative = rotation @ orientation.T
+            angle = _rotation_angle(relative)
+            angular = quaternion_from_matrix(relative)
+            if angular[3] < 0:
+                angular = -angular
+            axis_norm = np.linalg.norm(angular[:3])
+            rotation_error = angular[:3] * (angle / axis_norm) if axis_norm else np.zeros(3)
+            return np.r_[error, 0.25 * rotation_error, joint_bias]
+
+        def position_jacobian(values):
+            return np.vstack((state(values)[2][:3], regularization))
+
+        fit = least_squares(residual, initial, bounds=(lower, upper), method="trf",
+                            jac=position_jacobian if orientation is None else "2-point",
+                            max_nfev=110, ftol=1e-8, xtol=1e-9, gtol=1e-10)
+        point, rotation, _ = state(fit.x)
+        position_ok = np.linalg.norm(point - target) <= 0.00002
+        if position_ok and (orientation is None or _rotation_angle(rotation @ orientation.T) <= 0.0002):
+            return fit.x
+        raise InvalidPath("Q5 flange IK did not converge within joint limits")
+
+
+def checked_points(chain, start, quaternion, points, rate, joint_speed, deadline, *,
+                   joint_samples=None, keep_orientation=True, diagnose=True):
+    """Verify samples within the joint travel budget or request a slower path."""
+    orientation = _quaternion_matrix(quaternion)
+    point, rotation, _ = chain.forward(chain.initial)
+    if np.linalg.norm(point - start) > 0.01 or _rotation_angle(orientation @ rotation.T) > 0.05:
+        raise InvalidPath("Joint feedback/FK disagrees with the starting flange pose")
+    if np.any(chain.initial < chain.lower) or np.any(chain.initial > chain.upper):
+        raise InvalidPath("Starting joints are outside model limits")
+    values = chain.initial
+    step_budget = np.minimum(np.minimum(chain.velocity, joint_speed) / rate, 0.10)
+    target_orientation = orientation if keep_orientation else None
+    for index, target in enumerate(points, 1):
+        try:
+            new_values = chain.solve(target, target_orientation, values, deadline, max_delta=step_budget)
+        except InvalidPath as exc:
+            if not diagnose:
+                raise UnsolvedWaypoint(index, len(points), values) from exc
+            # A wider solve is diagnostic only. Its result is never published.
+            try:
+                chain.solve(target, target_orientation, values, deadline, max_delta=0.10)
+            except InvalidPath:
+                try:
+                    chain.solve(target, target_orientation, values, deadline)
+                except InvalidPath:
+                    raise UnsolvedWaypoint(index, len(points), values) from exc
+                raise WaypointJump(f"Joint step would jump at waypoint {index}/{len(points)}") from exc
+            raise StepRateExceeded(f"Waypoint {index}/{len(points)} needs more time under joint-speed limits") from exc
+        values = new_values
+        if joint_samples is not None:
+            joint_samples.append(values)
+
+
+def make_plugin(config, namespace, executor, client):
+    return Plugin(config, namespace, executor, client)

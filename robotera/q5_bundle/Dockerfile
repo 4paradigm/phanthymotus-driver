@@ -30,6 +30,7 @@ ENV PYTHONUNBUFFERED=1
 # above and are absent from the final image.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-numpy \
+    python3-scipy \
     python3-pil \
     ffmpeg \
     openssh-client \
@@ -73,6 +74,7 @@ COPY joint_limits.py /work/joint_limits.py
 COPY hand_control.py /work/hand_control.py
 COPY hand_gesture.py /work/hand_gesture.py
 COPY arm_gesture.py /work/arm_gesture.py
+COPY arm_pose.py /work/arm_pose.py
 COPY head_control.py /work/head_control.py
 COPY leg_control.py /work/leg_control.py
 COPY waist_control.py /work/waist_control.py

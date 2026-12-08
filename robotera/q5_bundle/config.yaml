@@ -124,6 +124,14 @@ plugins:
     max_step_rad: 0.010
     publish_rate_hz: 3.33
     hold_repetitions: 3
+  arm_pose:
+    enabled: true
+    hardware_enable: false  # Enable on Q5 only for supervised on-robot validation.
+    # Conservative initial profile. These limits have not been verified on hardware.
+    max_cartesian_step_m: 0.008
+    max_cartesian_speed_m_s: 0.08
+    max_joint_speed_rad_s: 0.15
+    tracking_timeout_s: 1.0
   head_control:
     enabled: true
     max_step_rad: 0.025
