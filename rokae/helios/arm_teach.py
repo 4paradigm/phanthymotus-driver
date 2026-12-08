@@ -91,7 +91,7 @@ class TeachingCard:
 
     def status(self):
         with self.lock:
-            if self.thread is None and "operation" in self.result:
+            if self.thread is None and self.result["state"] != "paused" and "operation" in self.result:
                 return {"state": "idle", "last_operation": dict(self.result)}
             return dict(self.result)
 
@@ -103,6 +103,10 @@ class TeachingCard:
         with self.lock:
             thread = self.thread
             if thread is None:
+                if self.result["state"] == "paused" and expected is None:
+                    self.result.update(state="cancelled")
+                    self.motion_gate.release()
+                    return dict(self.result)
                 return {"state": "idle", "message": "本卡当前没有活动示教会话"}
             operation_result = self.result
             if expected and self.result.get("operation") != expected:
@@ -116,21 +120,24 @@ class TeachingCard:
                 raise RuntimeError("停止请求尚未确认，请检查 iNex HMI")
             return dict(operation_result)
 
-    def launch(self, operation, side, perform):
+    def launch(self, operation, side, perform, *, resume_id=None):
         callback = self.completion
-        if operation == "play" and callback is None:
+        if operation in ("play", "resume") and callback is None:
             endpoint = os.environ.get("AGENT_CORE_URL", "https://127.0.0.1:15678").rstrip("/")
             context = core_tls_context(endpoint)
             async def callback(result):
                 await notify_core(result, endpoint, context, self.PREFIX)
         ready = threading.Event()
         with self.lock:
-            if self.thread is not None or not self.motion_gate.acquire(blocking=False):
+            if operation == "resume":
+                if self.thread is not None or self.result["state"] != "paused" or self.result["action_id"] != resume_id:
+                    raise RuntimeError("当前没有可继续的暂停回放")
+            elif self.thread is not None or not self.motion_gate.acquire(blocking=False):
                 raise RuntimeError("已有示教会话，请先结束录制、拖动或回放")
             self.save_recording = False
             self.cancelled = threading.Event()
             self.result = {"side": side, "state": "starting", "operation": operation}
-            if operation == "play":
+            if operation in ("play", "resume"):
                 self.result["action_id"] = "helios-teach-" + uuid4().hex
             operation_result = self.result
             accepted = dict(operation_result)
@@ -140,9 +147,10 @@ class TeachingCard:
                 self.thread.start()
             except RuntimeError:
                 self.thread = None
+                self.result["state"] = "error"
                 self.motion_gate.release()
                 raise
-        if operation == "play":
+        if operation in ("play", "resume"):
             return accepted
         if not ready.wait(12):
             self.end(expected=operation)
@@ -166,11 +174,14 @@ class TeachingCard:
             self.result.update(result)
             final = dict(self.result)
             self.thread = None
-            self.motion_gate.release()
+            if final["state"] == "paused" and self.cancelled.is_set():
+                self.result["state"] = final["state"] = "cancelled"
+            if final["state"] != "paused":
+                self.motion_gate.release()
         ready.set()
-        if operation == "play":
+        if operation in ("play", "resume"):
             try:
-                asyncio.run(callback(final))
+                asyncio.run(callback(dict(final, state="cancelled", reason="paused") if final["state"] == "paused" else final))
             except Exception as exc:
                 print(f"[{self.PREFIX}] ACP {final['action_id']}: {exc}", flush=True)
 

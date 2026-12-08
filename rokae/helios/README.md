@@ -157,14 +157,21 @@ python scripts/check_service_yml.py rokae/helios
 ## 单臂轨迹示教 `trajectory_teach`
 
 1. 在 iNex 准备并上电选定手臂。在画布选择 `start_recording`，填写 `side=left` 或 `right` 和新的轨迹名，设置 `confirm=true` 后执行。看到 `recording` 后，手把手带着该臂做一遍动作，在想停留的位置按实际时长停住。
-2. 点 `stop_recording`。Driver 退出自由拖动，保存七轴实测角度和相邻反馈的时间间隔。首尾按最大单轴变化 0.1° 识别静止段，保留与运动相邻的边界帧和全部中间帧。全程静止、反馈中断或超过 5 分钟会返回错误。主动中止录制选 `stop_motion`。
+2. 点 `stop_recording`。Driver 退出自由拖动，保存七轴实测角度和相邻反馈的时间间隔。首尾按最大单轴变化 0.1° 识别静止段，保留与运动相邻的边界帧和全部中间帧。全程静止、反馈中断或超过 5 分钟会返回错误。主动中止录制选 `stop_motion`。每帧采样都写入 SQLite。中止、故障或进程退出后，已提交的帧按原名保留。用 `list` 或 `preview` 查看不完整记录的原因、帧数和时长；只有正常保存的完整轨迹可回放。
 3. 用 `list` 查看本侧轨迹，选 `preview` 核对起点、终点、裁剪后时长、当前位置到起点的七轴差和全程软限位余量。左右臂各自命名，同侧重名会提示另取名称。`delete` 按侧和名称删除。
 4. 确认回起点和示范动作的整个运动空间后执行一次 `play`（`confirm=true`）。手臂若偏离起点，先按厂家速度的 8% 回起点。Driver 核对实测位置后自动播放一遍，结束停在示范末点。在 `returning_to_start` 和 `playing` 阶段都可以用 `stop_motion` 中止。`status` 和 ACP 提供执行结果。
 
 | `play` 参数 | 回放行为 |
 |---|---|
-| `timing=recorded`（默认） | 按原始时间线插值，以 100 Hz 向选定臂发送 iNex ServoJ 目标。`rate` 可选 `1x`、`0.5x`、`0.25x`。例如原来停 2 秒，半速时停 4 秒。 |
+| `timing=recorded`（默认） | 按原始时间线插值，以 100 Hz 向选定臂发送 iNex ServoJ 目标。`rate` 可选 `0.25x`、`0.5x`、`1x`、`1.5x`、`2x`。例如原来停 2 秒，半速时停 4 秒。 |
 | `timing=path` | 提取关节路点，由厂家规划器按 `speed_pct`（默认 5%）重新定速。录制时的等待时长不参与规划。 |
+
+按录制节奏回放时，可直接在卡片上操作：
+
+- `pause` 沿轨迹减速，返回 `paused` 表示已核对暂停目标并停稳。`position_s` 为录制时间线上的秒数。暂停期间保留两张示教卡的共用锁。
+- `resume`（`confirm=true`）重新检查控制权、七轴位置和限速，从暂停时间逐渐加速。手臂偏离暂停位置会报错。每段续播都有独立的 ACP 动作编号，暂停时前一段以 `cancelled` 和 `reason=paused` 结束。
+- `set_rate`（`rate`、`confirm=true`）在播放中平滑切换倍率，暂停时设置续播倍率。允许的档位取决于整条轨迹的各轴峰值速度和机身限速。
+- 暂停时点 `stop_motion` 可结束本次回放并释放占用。回起点阶段和 `path` 模式可用 `stop_motion` 中止。
 
 两张示教卡共用控制锁，同一时刻只能启动一次拖动、录制或回放。录制直接读取 iNex 的 `joint/state` 实测反馈。按时间回放使用机身 iNex SDK 的 `robot/set_mode`、`plan/servo_cmd` 和单臂 `robot/halt`。部署清单将机身 SDK 目录 `/opt/phanthy-motus/vendor/inex-sdk`、运行时标识文件 `/opt/inex/config/machine_id` 和运动配置 `/opt/inex/config/robot/motion_params.yaml` 只读挂载到 Driver。SDK 在独立进程内连接与 HMI 同一主机的 7447 端口，回起点之前先核对两路七轴软限位。Driver 从 `motion_params.yaml` 读取所选臂的七轴速度上限，并用厂家 `plan/get_servo_tune` 返回的 ServoJ 速度上限逐轴取小值，再校验所选倍率下的七轴峰值速度。8% 回起点只作用于原厂路点规划。超限时会给出关节号、所需速度与上限，可降低倍率或选择路径模式。路径回放使用原厂 WebSocket 路点接口。
 

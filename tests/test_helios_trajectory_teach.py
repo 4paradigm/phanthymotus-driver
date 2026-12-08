@@ -166,7 +166,7 @@ def test_record_drag_save_preview_and_gate(rig):
     robot, card, bundle, call, _, _ = rig
     assert [t["name"] for t in bundle.get_all_tools()] == ["point2point_teach", "trajectory_teach"]
     schema = card.get_tool()["inputSchema"]
-    assert schema["x-completion"]["actions"] == ["play"]
+    assert schema["x-completion"]["actions"] == ["play", "resume"]
     for action in ("start_recording", "play"):
         assert "confirm" in schema["x-action-params"][action]["required"]
         for confirm in (False, 1, "true", None):
@@ -198,7 +198,9 @@ def test_record_drag_save_preview_and_gate(rig):
     robot.angles["left"] = pose(5)
     time.sleep(.02)
     assert call("stop_motion")["state"] == "cancelled"
-    assert call("list")["trajectories"] == []
+    partial, = call("list")["trajectories"]
+    assert not partial["complete"] and partial["samples"] > 0
+    assert call("preview")["reason"] == "操作已中止"
     bundle.dispatch("point2point_teach", {"action": "begin_drag", "side": "left", "confirm": True})
     with pytest.raises(RuntimeError):
         call("start_recording", "right", confirm=True)
@@ -340,7 +342,7 @@ def test_interrupt_during_servoj(rig, end):
     assert robot.released.is_set() == (end != "takeover")
 
 
-def test_failed_recording_restores_profile_and_discards_partial_data(rig):
+def test_failed_recording_restores_profile_and_preserves_partial_data(rig):
     robot, card, _, call, _, _ = rig
     call("start_recording", confirm=True)
     robot.angles["left"] = pose(8)
@@ -351,7 +353,15 @@ def test_failed_recording_restores_profile_and_discards_partial_data(rig):
         card.end()
         result = call("status")
     assert result["last_operation"]["state"] == "error"
-    assert not robot.drag and call("list")["trajectories"] == []
+    assert not robot.drag
+    stored, = TeachStore(card.store.path).trajectories("left")
+    assert not stored["complete"] and stored["samples"] > 0 and stored["reason"]
+    with pytest.raises(ValueError, match="不完整"):
+        call("play", confirm=True)
+    with pytest.raises(ValueError, match="同名"):
+        call("start_recording", confirm=True)
+    assert call("delete")["deleted"] == "demo"
+    assert not call("list")["trajectories"]
 
 def test_speed_limit_checked_before_approach_and_scaled_by_rate(rig):
     robot, card, _, call, done, results = rig
@@ -453,3 +463,79 @@ def test_scope_failure_before_approach_or_during_play(rig, failure):
     else:
         assert "J3" in results[0]["message"] and "过期" in results[0]["message"]
         assert [v[2] for k, v in robot.calls if k == "sdk/command"][-1] == "halt"
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_live_rate_and_resume_from_paused_sample(rig, moved):
+    robot, card, bundle, call, done, results = rig
+    card.store.save_trajectory("left", "demo", [(0, pose(1)), (1.4, pose(8))])
+    started = call("play", confirm=True)
+    deadline = time.monotonic() + 2
+    while call("status")["state"] != "playing":
+        assert time.monotonic() < deadline
+        time.sleep(.005)
+    with pytest.raises(ValueError, match="confirm"):
+        call("set_rate", rate="2x")
+    assert call("set_rate", rate="1.5x", confirm=True)["rate"] == "1.5x"
+    time.sleep(.08)
+    paused = call("pause")
+    assert paused["state"] == "paused" and 0 < paused["position_s"] < 1.4
+    assert results == [dict(paused, state="cancelled", reason="paused")]
+    assert robot.servo_side is None
+    with pytest.raises(RuntimeError):
+        bundle.dispatch("point2point_teach", dict(action="begin_drag", side="left", confirm=True))
+    assert call("set_rate", rate="2x", confirm=True)["state"] == "paused"
+    split = len(robot.calls)
+    if moved:
+        robot.angles["left"] = pose(20)
+    done.clear()
+    resumed = call("resume", confirm=True)
+    assert resumed["action_id"] != started["action_id"]
+    assert done.wait(3)
+    commands = [v[2] for k,v in robot.calls[split:] if k == "sdk/command"]
+    assert not any(k == "robot/start_joint_waypoint_path" for k,_ in robot.calls[split:])
+    if moved:
+        assert results[-1]["state"] == "error" and not commands
+    else:
+        assert results[-1]["state"] == "completed"
+        assert commands[1] == pytest.approx(pose(1 + 5 * paused["position_s"]), abs=.001)
+
+
+def test_draft_after_process_interruption_is_readable(tmp_path):
+    import subprocess
+    import sys
+    database = tmp_path / "points.db"
+    script = """
+import os,sys
+from rokae.helios.teach_store import TeachStore
+with TeachStore(sys.argv[1]).recording('left','take') as append:
+    append(20., [1]*7)
+    append(21., [3]*7)
+    os._exit(0)
+"""
+    subprocess.run([sys.executable, "-c", script, str(database)], check=True)
+    stored = TeachStore(database)
+    preview = stored.partial_summary("left", "take")
+    assert preview["complete"] is False and preview["samples"] == 2
+    assert preview["end_deg"] == pose(3) and preview["duration_s"] == 1
+    with pytest.raises(ValueError, match="不完整"):
+        stored.trajectory("left", "take")
+
+
+def test_rate_request_over_limit_keeps_previous_rate_and_stop_clears_pause(rig):
+    robot, card, bundle, call, _, _ = rig
+    robot.velocity_limit = 6
+    card.store.save_trajectory("left", "demo", [(0, pose(1)), (1.6, pose(9))])
+    call("play", confirm=True)
+    deadline = time.monotonic() + 2
+    while call("status")["state"] != "playing":
+        assert time.monotonic() < deadline
+        time.sleep(.005)
+    with pytest.raises(ValueError, match="上限"):
+        call("set_rate", confirm=True, rate="2x")
+    assert call("status")["rate"] == "1x"
+    assert call("pause")["state"] == "paused"
+    assert call("stop_motion")["state"] == "cancelled"
+    with pytest.raises(ValueError, match="暂停"):
+        call("resume", confirm=True)
+    assert bundle.dispatch("point2point_teach", dict(action="begin_drag", side="left", confirm=True))["state"] == "dragging"

@@ -21,7 +21,10 @@ ACTIONS = {
     "stop_recording": ([], "退出拖动，裁首尾静止段并保存轨迹"),
     "preview": (["side", "name"], "查看时长、起终点、当前到起点的差值及整条轨迹软限位"),
     "play": (["side", "name", "timing", "rate", "speed_pct", "confirm"], f"以厂家速度的 {RETURN_SPEED_PCT}% 自动回起点，然后执行一次轨迹"),
-    "stop_motion": ([], "中止录制或回放，中止的录制不保存"),
+    "pause": ([], "按录制节奏回放时减速停在轨迹上，保留续播位置"),
+    "resume": (["confirm"], "核对手臂仍在暂停位置，从该处继续按录制节奏播放"),
+    "set_rate": (["rate", "confirm"], "调整播放中或暂停中的节奏倍率"),
+    "stop_motion": ([], "中止录制或回放，已采样的数据保留为不完整录制"),
     "delete": (["side", "name"], "删除所选手臂的指定轨迹"),
 }
 
@@ -32,6 +35,9 @@ class TrajectoryTeach(TeachingCard):
     def __init__(self, config, *, servo=native_servo, **kwargs):
         super().__init__(config, **kwargs)
         self.servo = servo
+        self.allowed_rates = ()
+        self.requested_rate = "1x"
+        self.pause_requested = False
 
     def get_tool(self):
         props = {
@@ -47,6 +53,8 @@ class TrajectoryTeach(TeachingCard):
         }
         schema = self.schema(ACTIONS, props, ("timing", "rate", "speed_pct"),
                              timeout=PLAY_TIMEOUT + int(MAX_RECORD_S / min(RATES.values())) + 60)
+        schema["x-completion"]["actions"].append("resume")
+        schema["x-action-params"]["set_rate"]["required"] = ["rate", "confirm"]
         return tool(self.PREFIX, "actuator", "Helios 单臂拖动轨迹录制、预览、回起点及节奏回放。", schema)
 
     def dispatch(self, action, args):
@@ -56,6 +64,43 @@ class TrajectoryTeach(TeachingCard):
             return {"state": "ready" if action == "start" else "configured"}
         if action == "status":
             return self.status()
+        if action == "pause":
+            with self.lock:
+                if not self.allowed_rates or self.result["state"] not in ("playing", "pausing"):
+                    raise ValueError("仅可暂停正在按录制节奏播放的轨迹")
+                self.pause_requested = True
+                worker = self.thread
+                result = self.result
+            worker.join(timeout=12)
+            with self.lock:
+                if self.thread is worker:
+                    raise RuntimeError("暂停尚未确认，请查看 status")
+                return dict(result)
+        if action in ("resume", "set_rate") and args.get("confirm") is not True:
+            raise ValueError(f"{action} 需要显式确认 confirm=true")
+        if action == "set_rate":
+            rate = args.get("rate")
+            with self.lock:
+                paused = self.result["state"] == "paused"
+                if not paused and (self.result["state"] != "playing" or self.pause_requested):
+                    raise ValueError("仅可调整正在回放或已暂停的录制节奏")
+                allowed = self.result.get("allowed_rates", ()) if paused else self.allowed_rates
+                if rate not in allowed:
+                    raise ValueError(f"倍率不可用或超过关节速度上限，可选 {', '.join(allowed)}")
+                self.requested_rate = rate
+                self.result["rate"] = rate
+                return {"state": self.result["state"], "rate": rate}
+        if action == "resume":
+            with self.lock:
+                saved = dict(self.result)
+                if saved["state"] != "paused":
+                    raise ValueError("当前没有可继续的暂停回放")
+            side, name = saved["side"], saved["name"]
+            trace = Trajectory(self.store.trajectory(side, name))
+            async def resume(session, report):
+                return await self.play(session, trace, "recorded", self.requested_rate, None, report,
+                                       name=name, checkpoint=saved)
+            return self.launch("resume", side, resume, resume_id=saved["action_id"])
         if action == "stop_recording":
             return self.end(expected="start_recording", save=True)
         if action in ("stop", "stop_motion"):
@@ -75,8 +120,15 @@ class TrajectoryTeach(TeachingCard):
                 raise ValueError("同侧已有同名轨迹，请另取名称")
             return self.launch(action, side, lambda session, report: self.record(session, name, report))
         if action == "delete":
-            self.store.delete_trajectory(side, name)
+            with self.lock:
+                if self.thread is not None or self.result["state"] == "paused":
+                    raise ValueError("请先结束当前示教会话再删除轨迹")
+                self.store.delete_trajectory(side, name)
             return {"side": side, "deleted": name}
+        if action == "preview":
+            partial = self.store.partial_summary(side, name)
+            if partial is not None:
+                return {"side": side, "name": name, **partial}
         trace = Trajectory(self.store.trajectory(side, name))
         if action == "preview":
             return {"side": side, "name": name, **trace.preview(asyncio.run(self.sample(side)))}
@@ -85,21 +137,26 @@ class TrajectoryTeach(TeachingCard):
             raise ValueError("timing 必须是 recorded 或 path")
         rate = args.get("rate", "1x")
         if timing == "recorded" and rate not in RATES:
-            raise ValueError("rate 必须是 1x、0.5x 或 0.25x")
+            raise ValueError(f"rate 可选 {', '.join(RATES)}")
         speed = number(args.get("speed_pct", 5), 1, 100, "speed_pct") if timing == "path" else None
 
         async def play(session, report):
-            return await self.play(session, trace, timing, rate, speed, report)
+            return await self.play(session, trace, timing, rate, speed, report, name=name)
 
         return self.launch(action, side, play)
 
     async def record(self, session, name, report):
+        with self.store.recording(session.side, name) as append:
+            return await self.collect(session, name, report, append)
+
+    async def collect(self, session, name, report, append):
         samples = []
         started = time.monotonic()
 
         def capture(t, angles):
             if samples and t - samples[-1][0] > 1:
-                raise RuntimeError("录制期间关节反馈中断，轨迹未保存")
+                raise RuntimeError("录制期间关节反馈中断")
+            append(t, angles)
             samples.append((t, angles))
 
         async with session.drag_mode():
@@ -121,13 +178,15 @@ class TrajectoryTeach(TeachingCard):
             finally:
                 session.on_joint = None
         if not self.save_recording:
-            return {"state": "cancelled"}
+            self.store.mark_interrupted(session.side, name, "操作已中止")
+            return {"state": "cancelled", "name": name, "complete": False, "samples": len(samples)}
         kept = trim_edges(samples)
         trace = Trajectory(kept)
         with self.lock:
             if not self.save_recording:
+                self.store.mark_interrupted(session.side, name, "操作已中止")
                 return {"state": "cancelled"}
-            self.store.save_trajectory(session.side, name, kept)
+            self.store.save_trajectory(session.side, name, kept, finish_recording=True)
         return {"state": "saved", "name": name, **trace.summary()}
 
     async def approach(self, session, trace, report):
@@ -148,7 +207,7 @@ class TrajectoryTeach(TeachingCard):
             raise RuntimeError("实测关节尚未到达示教起点")
         return not self.cancelled.is_set()
 
-    async def play(self, session, trace, timing, rate, speed, report):
+    async def play(self, session, trace, timing, rate, speed, report, *, name, checkpoint=None):
         snapshot = await session.snapshot()
         preview = trace.preview(snapshot)
         if not preview["within_limits"]:
@@ -160,9 +219,20 @@ class TrajectoryTeach(TeachingCard):
                         raise ValueError(f"J{axis} 按 {rate} 需要 {peak * RATES[rate]:.2f}°/s，"
                                          f"超过所选臂 ServoJ 的 J{axis} 速度上限 {limit:.2f}°/s")
                 tracking = await session.enable_servo_tracking()
-                if not await self.approach(session, trace, report):
+                if checkpoint is None and not await self.approach(session, trace, report):
                     return {"state": "cancelled"}
-                return await self.stream(session, pipe, tracking, trace, RATES[rate], report)
+                allowed = tuple(key for key, value in RATES.items()
+                                if all(peak * value <= limit + 1e-6 for peak, limit in
+                                       zip(preview["peak_speed_deg_s"], pipe.velocity_limits)))
+                with self.lock:
+                    self.requested_rate = rate
+                    self.allowed_rates = allowed
+                    self.pause_requested = False
+                try:
+                    return await self.stream(session, pipe, tracking, trace, rate, report, name, checkpoint)
+                finally:
+                    with self.lock:
+                        self.allowed_rates = ()
 
         path = trace.path()[1:]  # approach() verifies the first waypoint.
         limit = (await session.rpc("robot/plan_limits", {}))["max_waypoints"]
@@ -182,7 +252,7 @@ class TrajectoryTeach(TeachingCard):
 
         return await asyncio.wait_for(run_path(), PLAY_TIMEOUT)
 
-    async def stream(self, session, pipe, tracking, trace, rate, report):
+    async def stream(self, session, pipe, tracking, trace, rate, report, name, checkpoint):
         async def monitor():
             while True:
                 await session.refresh()
@@ -197,10 +267,14 @@ class TrajectoryTeach(TeachingCard):
         if self.cancelled.is_set():
             return {"state": "cancelled"}
         _, initial = tracking.position(time.monotonic())
-        if distance(initial, trace.angles[0]) > trace.tolerance():
+        resuming = checkpoint is not None
+        position = checkpoint["position_s"] if resuming else 0.0
+        if distance(initial, trace.at(position)) > trace.tolerance():
+            if resuming:
+                raise RuntimeError("实测位置偏离暂停点，已拒绝续播")
             raise RuntimeError("切换模式前实测位置偏离起点")
         tolerance = trace.tolerance()
-        moved = False
+        moved = resuming and checkpoint["observed_motion"]
         servo_observed = False
         watch = asyncio.create_task(monitor())
         try:
@@ -208,7 +282,9 @@ class TrajectoryTeach(TeachingCard):
             await pipe.command("start")
             origin = previous = next_tick = time.monotonic()
             next_report = origin
-            duration = trace.duration / rate
+            speed = 0.0 if resuming else RATES[rate]
+            settle_since = None
+            pause_issued = None
             final_issued = None
             while not self.cancelled.is_set():
                 now = time.monotonic()
@@ -218,21 +294,46 @@ class TrajectoryTeach(TeachingCard):
                     raise TimeoutError("ServoJ 指令或 iNex 反馈更新中断")
                 elapsed = now - origin
                 sample_at, measured = tracking.position(now)
-                moved |= distance(measured, initial) >= tolerance
+                moved |= distance(measured, trace.angles[0] if resuming else initial) >= tolerance
                 servo_observed |= session.state[PLAN][session.group].get("plan_mode") == 4
-                target = trace.at(elapsed * rate)
+                with self.lock:
+                    rate = self.requested_rate
+                    pausing = self.pause_requested
+                goal = 0.0 if pausing else RATES[rate]
+                dt = now - previous
+                # Limit the change in playback rate to two units per second.
+                step = 2.0 * dt
+                new_speed = min(speed + step, max(speed - step, goal))
+                advance = dt * (speed + new_speed) / 2
+                remaining = trace.duration - position
+                if final_issued is None:
+                    if advance >= remaining and advance > 0:
+                        duration = previous - origin + dt * remaining / advance
+                    else:
+                        duration = elapsed + (remaining - advance) / RATES[rate]
+                position = min(trace.duration, position + advance)
+                speed = new_speed
+                target = trace.at(position)
                 published_ns = await pipe.command(target, timeout=0.2)
                 issued = tracking.sent(published_ns, target)
-                if elapsed >= duration and final_issued is None:
+                if position >= trace.duration and final_issued is None:
                     final_issued = issued
                 if now >= next_report:
-                    report("playing", elapsed_s=round(elapsed, 2), duration_s=duration)
+                    report("pausing" if pausing else "playing", name=name, elapsed_s=round(elapsed, 2),
+                           duration_s=duration, position_s=position, rate=rate)
                     next_report = now + 0.25
+                if pausing and speed == 0 and pause_issued is None:
+                    pause_issued = issued
+                if pause_issued is not None and sample_at >= pause_issued and distance(measured, target) <= tolerance:
+                    return {"state": "paused", "name": name, "position_s": position, "rate": rate,
+                            "allowed_rates": self.allowed_rates, "observed_motion": moved}
                 if final_issued is not None and sample_at >= final_issued:
                     error = distance(measured, trace.angles[-1])
                     if moved and servo_observed and error <= tolerance:
                         return {"state": "completed", "max_error_deg": error, "duration_s": duration}
-                if elapsed > duration + 2:
+                if final_issued is not None or pause_issued is not None:
+                    settle_since = settle_since or now
+                if settle_since is not None and now - settle_since > 2:
                     raise RuntimeError("未确认 ServoJ 模式、实测运动或末点到位")
                 previous = now
                 next_tick = max(next_tick + PERIOD, now)

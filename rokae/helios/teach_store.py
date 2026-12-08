@@ -1,6 +1,6 @@
 """Persistent, arm-scoped taught points and ordered point sequences."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 from pathlib import Path
 import sqlite3
@@ -30,6 +30,11 @@ class TeachStore:
             CREATE TABLE IF NOT EXISTS trajectories (
                 side TEXT, name TEXT, samples TEXT NOT NULL, duration REAL NOT NULL,
                 frames INTEGER NOT NULL, PRIMARY KEY(side, name));
+            CREATE TABLE IF NOT EXISTS interrupted_recordings (
+                side TEXT, name TEXT, reason TEXT NOT NULL, PRIMARY KEY(side, name));
+            CREATE TABLE IF NOT EXISTS recording_frames (
+                side TEXT, name TEXT, t REAL, angles TEXT NOT NULL, PRIMARY KEY(side, name, t),
+                FOREIGN KEY(side, name) REFERENCES interrupted_recordings(side, name) ON DELETE CASCADE);
         """)
         return db
 
@@ -91,8 +96,43 @@ class TeachStore:
             raise ValueError(f"未找到 {side} {kind} {name}")
         return {"side": side, "deleted": name, "kind": kind}
 
-    def save_trajectory(self, side, name, samples):
+    @contextmanager
+    def recording(self, side, name):
+        """Journal every accepted frame. A process exit leaves a readable partial recording."""
+        with closing(self.connect()) as db:
+            first = None
+
+            def append(t, angles):
+                nonlocal first
+                with db:
+                    if first is None:
+                        db.execute("BEGIN IMMEDIATE")
+                        if db.execute("SELECT 1 FROM trajectories WHERE side=? AND name=?", (side, name)).fetchone():
+                            raise ValueError("同侧已有同名轨迹")
+                        db.execute("INSERT INTO interrupted_recordings VALUES (?,?,?)",
+                                   (side, name, "录制未正常结束"))
+                    offset = 0.0 if first is None else t - first
+                    db.execute("INSERT INTO recording_frames VALUES (?,?,?,?)",
+                               (side, name, offset, json.dumps(angles, allow_nan=False)))
+                if first is None:
+                    first = t
+
+            try:
+                yield append
+            except Exception as exc:
+                if first is not None:
+                    with db:
+                        db.execute("UPDATE interrupted_recordings SET reason=? WHERE side=? AND name=?",
+                                   (str(exc) or type(exc).__name__, side, name))
+                raise
+
+    def save_trajectory(self, side, name, samples, *, finish_recording=False):
         with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if finish_recording:
+                db.execute("DELETE FROM interrupted_recordings WHERE side=? AND name=?", (side, name))
+            elif db.execute("SELECT 1 FROM interrupted_recordings WHERE side=? AND name=?", (side, name)).fetchone():
+                raise ValueError("同侧已有同名轨迹，请另取名称")
             try:
                 db.execute("INSERT INTO trajectories VALUES (?, ?, ?, ?, ?)",
                            (side, name, json.dumps(samples, allow_nan=False), samples[-1][0], len(samples)))
@@ -102,16 +142,46 @@ class TeachStore:
     def trajectory(self, side, name):
         with closing(self.connect()) as db:
             row = db.execute("SELECT samples FROM trajectories WHERE side=? AND name=?", (side, name)).fetchone()
+            if row is None and db.execute("SELECT 1 FROM interrupted_recordings WHERE side=? AND name=?",
+                                          (side, name)).fetchone():
+                raise ValueError("轨迹录制不完整，已保留采样；请选择完整轨迹回放")
         if row is None:
             raise ValueError(f"未找到 {side} 轨迹 {name}")
         return json.loads(row[0])
 
+    def partial_summary(self, side, name):
+        with closing(self.connect()) as db:
+            row = db.execute("""
+                SELECT reason, COUNT(t), MAX(t) FROM interrupted_recordings JOIN recording_frames
+                USING(side, name) WHERE side=? AND name=? GROUP BY side, name
+            """, (side, name)).fetchone()
+            if not row:
+                return None
+            def endpoint(order):
+                return json.loads(db.execute("SELECT angles FROM recording_frames WHERE side=? AND name=? "
+                                             f"ORDER BY t {order} LIMIT 1", (side, name)).fetchone()[0])
+            return {"complete": False, "reason": row[0], "samples": row[1], "duration_s": row[2],
+                    "start_deg": endpoint("ASC"), "end_deg": endpoint("DESC")}
+
+    def mark_interrupted(self, side, name, reason):
+        with closing(self.connect()) as db, db:
+            db.execute("UPDATE interrupted_recordings SET reason=? WHERE side=? AND name=?", (reason, side, name))
+
     def trajectories(self, side):
         with closing(self.connect()) as db:
-            rows = db.execute("SELECT name, duration, frames FROM trajectories WHERE side=? ORDER BY name", (side,))
-            return [{"name": n, "duration_s": t, "samples": count} for n, t, count in rows]
+            rows = db.execute("""
+                SELECT name, duration, frames, NULL FROM trajectories WHERE side=?
+                UNION ALL
+                SELECT r.name, MAX(f.t), COUNT(*), r.reason FROM interrupted_recordings r
+                JOIN recording_frames f USING(side, name) WHERE r.side=? GROUP BY r.name ORDER BY name
+            """, (side, side))
+            return [{"name": n, "duration_s": t, "samples": count, "complete": reason is None,
+                     **({"reason": reason} if reason else {})} for n, t, count, reason in rows]
 
     def delete_trajectory(self, side, name):
         with closing(self.connect()) as db, db:
-            if not db.execute("DELETE FROM trajectories WHERE side=? AND name=?", (side, name)).rowcount:
+            keys = (side, name)
+            full = db.execute("DELETE FROM trajectories WHERE side=? AND name=?", keys).rowcount
+            partial = db.execute("DELETE FROM interrupted_recordings WHERE side=? AND name=?", keys).rowcount
+            if not full and not partial:
                 raise ValueError(f"未找到 {side} 轨迹 {name}")

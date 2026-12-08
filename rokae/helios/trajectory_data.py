@@ -6,7 +6,7 @@ import math
 EDGE_DEG = 0.1
 PATH_ERROR_DEG = 0.25
 MAX_RECORD_S = 300
-RATES = {"1x": 1.0, "0.5x": 0.5, "0.25x": 0.25}
+RATES = {"1x": 1.0, "0.5x": 0.5, "0.25x": 0.25, "1.5x": 1.5, "2x": 2.0}
 
 
 def distance(a, b):
