@@ -217,3 +217,40 @@ class RevisionTests(unittest.TestCase):
         self.assertEqual("cancelling", stopped["physical_state"])
         self.assertTrue(done.wait(1.0))
         self.assertIn("skills.stop", calls)
+
+    def test_canvas_card_stop_does_not_block_behind_stalled_info(self):
+        from canvas_lifecycle import CanvasCard
+        entered = threading.Event()
+        release = threading.Event()
+
+        def call(method, **args):
+            if method == "lift.status":
+                entered.set()
+                release.wait(2.0)
+                return {"position": 0.0}
+            if method == "lift.hold":
+                return {"position": 0.0}
+            return {}
+
+        worker = Mock()
+        worker.call.side_effect = call
+        inner = LiftPlugin({}, worker, MotionGate())
+        card = CanvasCard(inner)
+        # Mark started without blocking on lift.status
+        card.instances.add("single")
+        card.started = True
+        inner.active, inner.cancelled, inner.monitoring = "cruzr_lift_canvas", threading.Event(), True
+
+        t = threading.Thread(target=card.dispatch, args=("info", {}), daemon=True)
+        t.start()
+        self.assertTrue(entered.wait(1.0))
+
+        t0 = time.monotonic()
+        stopped = card.dispatch("stop", {})
+        elapsed = time.monotonic() - t0
+        release.set()
+        t.join(1.0)
+
+        self.assertLess(elapsed, 0.2)
+        self.assertEqual("idle", stopped["state"])
+        self.assertFalse(card.started)

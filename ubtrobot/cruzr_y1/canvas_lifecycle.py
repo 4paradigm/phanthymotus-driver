@@ -17,28 +17,36 @@ class CanvasCard:
 
     def stop(self):
         with self.lock:
-            if self.started:
-                result = self.card.dispatch('stop', {})
-                if not isinstance(result, dict) or result.get('state') != 'error':
-                    self.started = False
-                    self.instances.clear()
-                return result
-            return {'state': 'idle'}
+            if not self.started:
+                return {'state': 'idle'}
+        result = self.card.dispatch('stop', {})
+        if not isinstance(result, dict) or result.get('state') != 'error':
+            with self.lock:
+                self.started = False
+                self.instances.clear()
+        return result
 
     def dispatch(self, action, args):
-        with self.lock:
-            if action == 'stop':
-                result = self.card.dispatch(action, args) if self.started else {'state': 'idle'}
-                if result.get('state') != 'error':
+        if action == 'stop':
+            with self.lock:
+                started = self.started
+            result = self.card.dispatch(action, args) if started else {'state': 'idle'}
+            if not isinstance(result, dict) or result.get('state') != 'error':
+                with self.lock:
                     if args.get('instance_id'):
                         self.instances.discard(args['instance_id'])
-                    else: self.instances.clear()
+                    else:
+                        self.instances.clear()
                     self.started = bool(self.instances)
-                return result
-            if action not in ('start', 'config', 'info', 'read', 'model') and not self.started:
+            return result
+        if action not in ('start', 'config', 'info', 'read', 'model'):
+            with self.lock:
+                started = self.started
+            if not started:
                 return {'state': 'error', 'error': 'card_not_started: enable intelligent control first'}
-            result = self.card.dispatch(action, args)
-            if action == 'start' and isinstance(result, dict) and result.get('state') in ('ready', 'running'):
+        result = self.card.dispatch(action, args)
+        if action == 'start' and isinstance(result, dict) and result.get('state') in ('ready', 'running'):
+            with self.lock:
                 self.instances.add(args.get('instance_id', 'single'))
                 self.started = True
-            return result
+        return result
