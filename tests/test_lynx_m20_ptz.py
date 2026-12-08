@@ -1,25 +1,60 @@
-import sys, unittest, pathlib
+import sys,unittest
+from pathlib import Path
 from unittest.mock import Mock,patch
-from types import SimpleNamespace as N
-DRIVER=pathlib.Path(__file__).resolve().parents[1]/"deep_robotics"/"lynx_m20"
+DRIVER=Path(__file__).resolve().parents[1]/"deep_robotics"/"lynx_m20"
 sys.path.insert(0,str(DRIVER))
-from ptz import build
-def test_conversion():
-    from ptz import parse_status,path
-    raw=b'<PTZStatus xmlns="http://www.isapi.org/ver20/XMLSchema"><AbsoluteHigh><azimuth>30</azimuth><elevation>4</elevation><absoluteZoom>10</absoluteZoom></AbsoluteHigh></PTZStatus>'
-    assert parse_status(raw)["raw_status"]=={"azimuth":30.,"elevation":4.,"absoluteZoom":10.}
-    assert path({"channel_id":1})=="/ISAPI/PTZCtrl/channels/1/status"
-    try:parse_status(b"<ResponseStatus><statusCode>4</statusCode></ResponseStatus>")
-    except ValueError:pass
-    else:raise AssertionError("error response accepted")
+from ptz import PTZControl, build, response_ok
+OK=b"<ResponseStatus><statusCode>1</statusCode><subStatusCode>ok</subStatusCode></ResponseStatus>"
+CAP=b'<PTZAbsoluteEx><azimuth min="0" max="360"/><elevation min="-20" max="90"/><absoluteZoom min="1" max="20"/></PTZAbsoluteEx>'
+POS=b"<PTZAbsoluteEx><azimuth>10</azimuth><elevation>5</elevation><absoluteZoom>2</absoluteZoom></PTZAbsoluteEx>"
+def cfg():
+    return {"enabled":True,"allow_control":True,"exclusive_control_verified":True,"momentary_verified":True,
+            "absolute_stop_verified":True,"channel_id":1,"speed_limit":10,"absolute_limits":{"azimuth":[0,30],"elevation":[0,20],"absoluteZoom":[1,5]}}
 
 class CardTest(unittest.TestCase):
-    def test_conversion(self):test_conversion()
-    def test_registration(self):
-        self.assertIn('from ptz import build', (DRIVER/"device.py").read_text(encoding="utf-8"))
-        self.assertIn('name: ptz,', (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
-        self.assertIn('ptz.py', (DRIVER/"Dockerfile").read_text(encoding="utf-8"))
-        self.assertIn('ptz:', (DRIVER/"config.yaml").read_text(encoding="utf-8"))
-
-    def test_disabled(self):
-        self.assertEqual("error",build(None,"test",{}).dispatch("query",{})["state"])
+    def test_actuator_registration(self):
+        self.assertEqual("actuator",build(None,"test",{}).get_tool()["type"])
+        self.assertIn("name: ptz,", (DRIVER/"driver.yaml").read_text(encoding="utf-8"))
+    def test_default_and_invalid_no_writes(self):
+        client=Mock()
+        p=PTZControl({},client)
+        self.assertEqual("error",p.dispatch("move",{"pan":5,"confirm":True})["state"])
+        p=PTZControl(cfg(),client)
+        for args in ({"pan":11,"confirm":True},{"pan":float("nan"),"confirm":True},{"pan":2},{"pan":2,"duration_ms":5000,"confirm":True}):
+            self.assertEqual("error",p.dispatch("move",args)["state"])
+        client.request.assert_not_called()
+    def test_bounded_move_and_zero_stop(self):
+        client=Mock();client.request.return_value=OK
+        p=PTZControl(cfg(),client)
+        with patch("ptz.time.sleep"):
+            r=p.dispatch("move",{"pan":5,"duration_ms":100,"confirm":True})
+        self.assertFalse(r["physical_confirmed"])
+        self.assertEqual("accepted",r["state"])
+        calls=client.request.call_args_list
+        self.assertTrue(calls[0].args[0].endswith("/momentary"))
+        self.assertIn(b"<duration>100</duration>",calls[0].kwargs["data"])
+        self.assertTrue(calls[-1].args[0].endswith("/continuous"))
+        self.assertIn(b"<pan>0</pan>",calls[-1].kwargs["data"])
+    def test_failed_stop_latches(self):
+        client=Mock();client.request.side_effect=[OK,OSError()]
+        p=PTZControl(cfg(),client)
+        with patch("ptz.time.sleep"):
+            r=p.dispatch("move",{"pan":1,"confirm":True})
+        self.assertEqual("error",r["state"])
+        self.assertTrue(p.stop_unconfirmed)
+        self.assertEqual("error",p.dispatch("move",{"pan":1,"confirm":True})["state"])
+        self.assertEqual(2,client.request.call_count)
+    def test_absolute_rejects_outside_installation_range(self):
+        c=Mock();p=PTZControl(cfg(),c)
+        self.assertEqual("error",p.dispatch("move_to",{"pan":31,"tilt":5,"zoom":2,"confirm":True})["state"])
+        c.request.assert_not_called()
+    def test_absolute_feedback(self):
+        c=Mock();c.request.side_effect=[CAP,OK,POS,OK]
+        p=PTZControl(cfg(),c)
+        r=p.dispatch("move_to",{"pan":10,"tilt":5,"zoom":2,"confirm":True})
+        self.assertTrue(r["feedback_confirmed"])
+        self.assertFalse(r["physical_confirmed"])
+        self.assertEqual("accepted",r["state"])
+    def test_reject_error_response(self):
+        for xml in (b"<ResponseStatus><statusCode>4</statusCode></ResponseStatus>",b"<broken",b"<PTZStatus/>"):
+            with self.assertRaises(ValueError):response_ok(xml)

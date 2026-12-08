@@ -35,3 +35,9 @@ ptz:
   allow_plain_http: false
   credential_file: /run/secrets/m20_hikvision.json
   channel_id: null
+  allow_control: false
+  exclusive_control_verified: false
+  momentary_verified: false
+  absolute_stop_verified: false
+  speed_limit: null
+  absolute_limits: {}

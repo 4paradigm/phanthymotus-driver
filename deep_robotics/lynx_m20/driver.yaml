@@ -38,4 +38,4 @@ cards:
   - { name: charging,              type: actuator }
   - { name: device,                type: actuator }
   # Optional; registered only when explicitly enabled in config.yaml.
-  - { name: ptz, type: sensor }
+  - { name: ptz, type: actuator }
