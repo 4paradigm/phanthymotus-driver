@@ -7,11 +7,12 @@ import socket
 import ssl
 import subprocess
 from threading import Event, Thread
+from urllib.request import Request, urlopen
 
 import aiohttp
 import pytest
 
-from common.vendor_runtime import DriverBundle
+from common.vendor_runtime import DriverBundle, make_handler, marked_strings
 from rokae.helios.arm_teach import ArmTeach, core_tls_context, notify_core
 from rokae.helios.teach_inex import ESTOP, JOINT, PLAN, SYSTEM, TeachSession
 
@@ -104,7 +105,10 @@ def rig(tmp_path):
     plugin = card()
     bundle = DriverBundle([plugin])
     def call(action, side="left", **fields):
-        return bundle.dispatch("point2point_teach", dict(action=action, side=side, **fields))
+        result = bundle.dispatch("point2point_teach", dict(action=action, side=side, **fields))
+        for marked in marked_strings(result):
+            bundle.action_response_sent(marked)
+        return result
     yield robot, plugin, call, card, completed, results
     plugin.stop()
 
@@ -316,3 +320,46 @@ def test_play_posts_acp_to_pinned_cn_only_core(rig, tmp_path, monkeypatch, host)
     assert path == "/api/acp/complete"
     assert payload["action_id"] == accepted["action_id"]
     assert payload["tool"] == "point2point_teach" and payload["status"] == "completed"
+
+
+@pytest.mark.parametrize("owner, expected", [(True, "completed"), (False, "error")])
+def test_acp_waits_for_mcp_reply_on_immediate_play(rig, monkeypatch, owner, expected):
+    robot, plugin, call, _, completed, results = rig
+    call("record_point", name="here")
+    robot.owner = owner
+    bundle = DriverBundle([plugin])
+    worker_finished = Event()
+    original_run = plugin.run
+
+    def observe_worker(*args):
+        try:
+            original_run(*args)
+        finally:
+            worker_finished.set()
+
+    monkeypatch.setattr(plugin, "run", observe_worker)
+    before_write = []
+
+    class DelayedReply(make_handler(lambda: bundle, "helios", "helios")):
+        def send_json(self, status, payload):
+            assert worker_finished.wait(3)
+            # A status poll can echo the same ID while its dispatch reply is still pending.
+            assert not marked_strings(bundle.dispatch("point2point_teach", {"action": "status"}))
+            before_write.append(completed.is_set())
+            super().send_json(status, payload)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), DelayedReply) as server:
+        worker = Thread(target=server.handle_request)
+        worker.start()
+        request = Request(f"http://127.0.0.1:{server.server_port}/mcp", data=json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "point2point_teach", "arguments": {
+                "action": "play", "side": "left", "name": "here", "confirm": True}},
+        }).encode(), headers={"Content-Type": "application/json"})
+        with urlopen(request, timeout=5) as reply:
+            accepted = json.loads(json.load(reply)["result"]["content"][0]["text"])
+        worker.join()
+        assert before_write == [False]
+        assert completed.wait(2)
+        result, = results
+        assert result["state"] == expected and result["action_id"] == accepted["action_id"]

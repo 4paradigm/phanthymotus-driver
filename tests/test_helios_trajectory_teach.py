@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from common.vendor_runtime import DriverBundle
+from common.vendor_runtime import DriverBundle, marked_strings
 from rokae.helios.arm_teach import ArmTeach
 from rokae.helios.teach_inex import JOINT, PLAN, TOPICS, TeachSession
 from rokae.helios.teach_servo import decode_reply, serve, servo_velocity_limits
@@ -139,7 +139,10 @@ def rig(tmp_path):
     point = ArmTeach(config, **opts)
     bundle = DriverBundle([point, card])
     def call(action, side="left", name="demo", **kwargs):
-        return bundle.dispatch("trajectory_teach", dict(action=action, side=side, name=name, **kwargs))
+        result = bundle.dispatch("trajectory_teach", dict(action=action, side=side, name=name, **kwargs))
+        for marked in marked_strings(result):
+            bundle.action_response_sent(marked)
+        return result
     yield robot, card, bundle, call, finished, results
     bundle.stop_all()
     assert robot.overlapping_reads == 0

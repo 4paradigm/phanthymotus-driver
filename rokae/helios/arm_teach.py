@@ -1,6 +1,7 @@
 """Motus single-arm drag teaching and named waypoint playback."""
 
 import asyncio
+from concurrent.futures import Future
 import json
 import math
 import os
@@ -68,6 +69,18 @@ async def notify_core(result, endpoint, context, tool_name="point2point_teach"):
                 await asyncio.sleep(0.3)
 
 
+class AcceptedTeachAction(str):
+    """Only the admission reply carries this marker; status and ACP use a plain ID."""
+
+    response_mark = "helios_teach_admitted"
+
+    def __new__(cls, tool_name):
+        action = super().__new__(cls, "helios-teach-" + uuid4().hex)
+        action.tool_name = tool_name
+        action.written = Future()
+        return action
+
+
 class TeachingCard:
     """Own one motion session and share the robot lease with the other teaching card."""
 
@@ -120,6 +133,11 @@ class TeachingCard:
                 raise RuntimeError("停止请求尚未确认，请检查 iNex HMI")
             return dict(operation_result)
 
+    def response_sent(self, action_id):
+        if isinstance(action_id, AcceptedTeachAction) and action_id.tool_name == self.PREFIX:
+            if not action_id.written.done():
+                action_id.written.set_result(None)
+
     def launch(self, operation, side, perform, *, resume_id=None):
         callback = self.completion
         if operation in ("play", "resume") and callback is None:
@@ -137,11 +155,14 @@ class TeachingCard:
             self.save_recording = False
             self.cancelled = threading.Event()
             self.result = {"side": side, "state": "starting", "operation": operation}
-            if operation in ("play", "resume"):
-                self.result["action_id"] = "helios-teach-" + uuid4().hex
             operation_result = self.result
             accepted = dict(operation_result)
-            self.thread = threading.Thread(target=self.run, args=(operation, side, perform, ready, callback),
+            admission = None
+            if operation in ("play", "resume"):
+                admission = AcceptedTeachAction(self.PREFIX)
+                operation_result["action_id"] = str(admission)
+                accepted["action_id"] = admission
+            self.thread = threading.Thread(target=self.run, args=(side, perform, ready, callback, admission),
                                            name=self.PREFIX, daemon=True)
             try:
                 self.thread.start()
@@ -158,7 +179,7 @@ class TeachingCard:
         with self.lock:
             return dict(operation_result)
 
-    def run(self, operation, side, perform, ready, callback):
+    def run(self, side, perform, ready, callback, admission):
         def report(state, **fields):
             with self.lock:
                 if state != self.result["state"]:
@@ -179,11 +200,16 @@ class TeachingCard:
             if final["state"] != "paused":
                 self.motion_gate.release()
         ready.set()
-        if operation in ("play", "resume"):
-            try:
-                asyncio.run(callback(dict(final, state="cancelled", reason="paused") if final["state"] == "paused" else final))
-            except Exception as exc:
-                print(f"[{self.PREFIX}] ACP {final['action_id']}: {exc}", flush=True)
+        if admission is not None:
+            def deliver(_written):
+                payload = dict(final, state="cancelled", reason="paused") if final["state"] == "paused" else final
+                try:
+                    asyncio.run(callback(payload))
+                except Exception as exc:
+                    print(f"[{self.PREFIX}] ACP {final['action_id']}: {exc}", flush=True)
+
+            # If the worker finished first, the handler delivers this result after its reply.
+            admission.written.add_done_callback(deliver)
 
     async def with_control(self, side, perform, report):
         async with self.connect(self.url, side) as session:
