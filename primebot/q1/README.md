@@ -98,6 +98,8 @@ The Dockerfile reuses the same generated vendor message workspace for both cards
 
 The integrated image has not been deployed or accepted. Building this branch does not update any running robot container.
 
+The pinned `ros-base` digest (`sha256:82d45949...`) is exactly what `ros-base:latest` resolved to when this branch was prepared (verified against the registry manifest), so pinning changes reproducibility, not the base revision or image size.
+
 ### Integrated image size
 
 Measured from the registry manifest for `release.261208.d05a922` (the build of this branch): the sum of compressed layer sizes is 264,048,960 bytes (~252 MiB); config digest `sha256:fbeb3cbaef62b57929615984789afdece694b3f57ae9412f6a7604f33e93c077`. This is the transfer size. The uncompressed `docker image inspect` size should be recorded on a reachable board; the earlier joints/expression numbers above remain the uncompressed reference points. Reproduce with:

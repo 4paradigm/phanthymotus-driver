@@ -1,3 +1,7 @@
+# Pinned for reproducible builds. This is the digest that ros-base:latest
+# resolved to when this branch was prepared; it is the same base revision and
+# therefore adds no image size by itself. Move the pin deliberately when the
+# fleet base changes.
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f
 ARG ICEORYX_VERSION=v2.95.4
 
