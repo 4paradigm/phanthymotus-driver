@@ -49,3 +49,7 @@ Thermal RTSP video decoded into actual JPEG frames.
 Actual dual-spectrum camera identity and RTSP port observed. No guessed channel or credentials; configure verified URL using mounted secret. Live JPEG is display only, no temperature inference or assumed native resolution. ffmpeg child process command arguments contain configured RTSP URL; restrict process access. Snapshot export deferred; no deployment or actual decoded frames yet.
 
 Default disabled; configure and enable after verifying actual source. Driver/Canvas, Docker image and hardware acceptance pending.
+
+## 热成像抓拍及断线恢复
+
+独立 RTSP 预览仍为 5fps/宽640 JPEG；新增 snapshot，通过配置已核实热通道主码流的 GET /ISAPI/Streaming/channels/{id}/picture，输出原始 JPEG 至 /<namespace>/lynx_m20/thermal_camera/snapshot，回报实际 SOF 尺寸，最大8MiB；不改变配置，不从伪彩色推算温度。ffmpeg TCP socket timeout、退出后最多三次重连，stop 取消重试并回收进程；无帧以 ready=false 表示。实际热抓拍通道/分辨率、认证与 Core/Canvas 待验收。
