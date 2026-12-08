@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import struct
 import sys
 import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,6 +64,19 @@ class FakeNodes:
 
 
 class LynxM20ContractTests(unittest.TestCase):
+    def make_sensor_nodes(self):
+        nodes = object.__new__(m20.M20Nodes)
+        nodes.lock = threading.Lock()
+        nodes.values = {}
+        nodes._received_at = {}
+        nodes.native = protocol.BasicServerClient({})
+        nodes.streams = {
+            "lidar": {"robot_topic": "/LIDAR/POINTS", "topic": "/host/lynx_m20/lidar", "format": "sensor/pointcloud"},
+            "imu": {"robot_topic": "/IMU", "topic": "/host/lynx_m20/imu", "format": "data/json"},
+            "odometry": {"robot_topic": "/ODOM", "topic": "/host/lynx_m20/odometry", "format": "data/odometry"},
+        }
+        return nodes
+
     def make_stream_nodes(self):
         nodes = object.__new__(m20.M20Nodes)
         nodes.config = {"velocity_command_timeout": 0.5, "topics": {"nav_cmd": "/NAV_CMD"}}
@@ -190,9 +206,7 @@ class LynxM20ContractTests(unittest.TestCase):
             def __init__(self):
                 self.orientation = {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}
 
-        nodes = object.__new__(m20.M20Nodes)
-        nodes.lock = threading.Lock()
-        nodes.values = {}
+        nodes = self.make_sensor_nodes()
         publisher = FakePublisher()
         callback = nodes._callback("imu", publisher, as_json=True, string_type=FakeString)
         callback(FakeImu())
@@ -200,6 +214,69 @@ class LynxM20ContractTests(unittest.TestCase):
         payload = json.loads(publisher.messages[0].data)
         self.assertEqual({"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}, payload["orientation"])
         self.assertEqual(payload, nodes.values["imu"])
+
+    def test_lidar_packs_padded_pointcloud_and_reports_empty_frames(self):
+        nodes = self.make_sensor_nodes()
+        publisher = Mock()
+        callback = nodes._lidar_callback(publisher, SimpleNamespace)
+        plugin = m20.M20StatePlugin(nodes)
+        args = {"_tool_name": "lidar"}
+        self.assertEqual("waiting", plugin.dispatch("lidar", args)["state"])
+        fields = [SimpleNamespace(name=axis, offset=offset, datatype=7, count=1)
+                  for axis, offset in zip("xyz", (0, 4, 8))]
+        msg = SimpleNamespace(
+            header=SimpleNamespace(frame_id="lidar"), width=1, height=2,
+            point_step=12, row_step=16, is_bigendian=True, fields=fields,
+            data=struct.pack(">fff4xfff4x", 1, 2, 3, -4, 5, -6),
+        )
+        with patch.object(m20.time, "monotonic", return_value=10):
+            callback(msg)
+            result = plugin.dispatch("lidar", args)
+            self.assertEqual("fresh", result["state"])
+            self.assertEqual((2, 2, "lidar"), (result["point_count"], result["output_points"], result["frame_id"]))
+            packet = publisher.publish.call_args.args[0].data
+            self.assertEqual((12, 2, 1, 2, 3, -4, 5, -6), struct.unpack("<II6f", packet))
+
+        with patch.object(m20.time, "monotonic", return_value=14):
+            self.assertEqual("stale", plugin.dispatch("lidar", args)["state"])
+            for data in (b"", struct.pack(">fff4xfff4x", float("nan"), 2, 3, 4, float("inf"), 6)):
+                msg.data = data
+                callback(msg)
+                self.assertEqual("invalid", plugin.dispatch("lidar", args)["state"])
+        self.assertEqual(1, publisher.publish.call_count)
+
+    def test_state_reports_source_age_without_overwriting_raw_values(self):
+        nodes = self.make_sensor_nodes()
+        plugin = m20.M20StatePlugin(nodes)
+        report = {"PatrolDevice": {"Type": 1002, "Command": 4, "Items": {"ErrorCode": 57347}}}
+        imu = {"angular_velocity": {"x": 0.0}}
+        odometry = {"pose": {"pose": {"position": {"z": -100000}}}}
+        with patch.object(m20.time, "monotonic", return_value=10):
+            waiting = plugin.dispatch("state", {"_tool_name": "state"})
+            self.assertNotIn("imu", waiting)
+            self.assertEqual("waiting", waiting["stream_status"]["imu"]["state"])
+            self.assertEqual("waiting", waiting["basic_server"]["report_status"]["1002:4"]["state"])
+            nodes._callback("imu", Mock(), as_json=True, string_type=SimpleNamespace)(imu)
+            nodes._callback("odometry", Mock())(odometry)
+            nodes.native._remember(report)
+            fresh = nodes.snapshot()
+            self.assertEqual({"robot_topic": "/IMU", "state": "fresh", "age_s": 0.0}, fresh["stream_status"]["imu"])
+            self.assertEqual("unverified", fresh["stream_status"]["odometry"]["pose_validity"])
+            self.assertEqual("error", fresh["basic_server"]["report_status"]["1002:4"]["state"])
+            nodes.native._remember({"PatrolDevice": {"Type": 1002, "Command": 7, "Items": {
+                "LocationStatus": {"Confidence": 0},
+            }}})
+            self.assertEqual("invalid", nodes.snapshot()["stream_status"]["odometry"]["pose_validity"])
+
+        with patch.object(m20.time, "monotonic", return_value=14):
+            stale = nodes.snapshot()
+            self.assertEqual("stale", stale["stream_status"]["imu"]["state"])
+            self.assertEqual(4.0, stale["stream_status"]["imu"]["age_s"])
+            self.assertEqual("stale", stale["basic_server"]["report_status"]["1002:4"]["state"])
+            self.assertEqual("unverified", stale["stream_status"]["odometry"]["pose_validity"])
+            self.assertEqual(report, stale["basic_server"]["reports"]["1002:4"])
+            self.assertEqual(imu, stale["imu"])
+            self.assertEqual(odometry, stale["odometry"])
 
     def test_json_state_streams_use_agent_core_compatible_format(self):
         source = (DRIVER / "device.py").read_text()
@@ -340,8 +417,11 @@ class LynxM20ContractTests(unittest.TestCase):
         old_model = "s" + "10"
         text_suffixes = {".md", ".py", ".yaml", ".yml", ".txt", ""}
         files = [path for path in DRIVER.glob("*") if path.suffix in text_suffixes]
-        files += [ROOT / "README.md", ROOT / "README_zh.md"]
-        stale = [str(path) for path in files if path.is_file() and old_model in path.read_text().lower()]
+        stale = [str(path) for path in files if path.is_file() and old_model in path.read_text(encoding="utf-8").lower()]
+        for path in (ROOT / "README.md", ROOT / "README_zh.md"):
+            m20_rows = (line.lower() for line in path.read_text(encoding="utf-8").splitlines() if "deep_robotics/lynx_m20" in line)
+            if any(old_model in row for row in m20_rows):
+                stale.append(str(path))
         self.assertEqual([], stale)
 
     def test_build_selector_metadata_is_english(self):

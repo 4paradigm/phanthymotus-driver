@@ -12,6 +12,7 @@ from datetime import datetime
 
 SYNC = b"\xeb\x91\xeb\x90"
 HEADER = struct.Struct("<4sHHB7x")
+REPORT_STALE_AFTER_S = 3.0
 
 
 def encode_frame(message_id: int, message_type: int, command: int, items: dict | None = None) -> bytes:
@@ -92,6 +93,7 @@ class BasicServerClient:
         self._stop = threading.Event()
         self._thread = None
         self.latest = {}
+        self._received_at = {}
         self.last_error = None
 
     def _next_id(self) -> int:
@@ -109,6 +111,7 @@ class BasicServerClient:
         key = f"{body.get('Type')}:{body.get('Command')}"
         with self._state_lock:
             self.latest[key] = payload
+            self._received_at[key] = time.monotonic()
 
     def request(self, message_type: int, command: int, items: dict | None = None) -> dict:
         if not self.enabled:
@@ -153,7 +156,30 @@ class BasicServerClient:
     def snapshot(self) -> dict:
         with self._state_lock:
             latest = dict(self.latest)
-        return {"enabled": self.enabled, "host": self.host, "connected": self._tcp is not None, "last_error": self.last_error, "reports": latest}
+            received_at = dict(self._received_at)
+        now = time.monotonic()
+        report_status = {}
+        expected = ("1002:3", "1002:4", "1002:5", "1002:6", "1002:7")
+        for key in dict.fromkeys((*expected, *latest)):
+            age = now - received_at[key] if key in received_at else None
+            items = latest.get(key, {}).get("PatrolDevice", {}).get("Items", {})
+            code = items.get("ErrorCode") if isinstance(items, dict) else None
+            if not self.enabled:
+                state = "disabled"
+            elif age is None:
+                state = "waiting"
+            elif age > REPORT_STALE_AFTER_S:
+                state = "stale"
+            else:
+                state = "error" if code else "fresh"
+            entry = {"state": state, "age_s": None if age is None else round(age, 3)}
+            if code:
+                entry.update(error_code=code, error_message=items.get("ErrorMessage"))
+            report_status[key] = entry
+        return {
+            "enabled": self.enabled, "host": self.host, "connected": self._tcp is not None,
+            "last_error": self.last_error, "reports": latest, "report_status": report_status,
+        }
 
     def _close_tcp(self):
         with self._tcp_lock:

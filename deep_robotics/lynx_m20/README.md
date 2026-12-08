@@ -32,6 +32,11 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
+## 雷达与聚合状态
+
+- `lidar` 订阅 `topics.lidar`（默认 `/LIDAR/POINTS`），使用 Best Effort 接收 PointCloud2 并以 `sensor/pointcloud` 格式转发有限数量的 XYZ 点。查询返回原始点数、输出点数和坐标帧。等首帧、断流以及最近一帧无有效坐标时分别返回 `waiting`、`stale` 和 `invalid`。
+- `state` 保留原始 ROS 数据及原生报告。`stream_status` 记录每路的机器人话题和接收时效，`basic_server.report_status` 记录原生报告的时效和协议错误。`age_s` 按 Driver 本地单调时钟计算，超过 3 秒标记为 `stale`。读取实时状态时应同时检查这些字段。里程计的 `pose_validity` 独立于数据时效，收到定位置信度为零的有效报告时标记为 `invalid`，其余情况标记为 `unverified`。
+
 ## 型号边界
 
 默认 `model_variant: standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
