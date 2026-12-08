@@ -933,3 +933,44 @@ def test_wake_tolerance_ends_after_four_seconds_without_motion():
 def test_brake_code_after_the_base_moved_stops_the_move():
     status, result = _run_waking(WakingBase(wake_s=0.5, late_code_at=2.5), x=1.0)
     assert status == "error" and result["stop_reason"].startswith("chassis_exception"), result
+
+
+# Seen on the robot (248eddb) with relocalization failed: at rest, level 0 with these notices.
+UNLOCALIZED_NOTICES = [(0, 1), (4, 1), (311, 1)]
+
+
+class NoticeBase(WakingBase):
+    """Waking base that also carries persistent notices, reported at level 0 while resting.
+
+    One Exceptions instance sees every sample, as the worker's subscription does."""
+
+    def __init__(self, wake_s, notices=(), wake_extra=(), **kwargs):
+        self.notices, self.wake_extra = list(notices), list(wake_extra)
+        self.tracker = worker.Exceptions()
+        super().__init__(wake_s, **kwargs)
+
+    def exceptions(self):
+        waking = self.first is not None and self.now - self.first < self.wake_s
+        codes = [(116, 1)] + self.notices + ([(2, 2)] + self.wake_extra if waking else [(2, 7)] if self.first is None else [])
+        self.tracker.on_state(SimpleNamespace(
+            robot_exception=SimpleNamespace(value=1 if waking else 0),
+            exceptions=[SimpleNamespace(exception_moudle=m, exception_code=c) for m, c in codes]))
+        return self.tracker
+
+
+def test_wake_is_tolerated_with_notices_already_present_at_rest():
+    status, result = _run_waking(NoticeBase(wake_s=1.5, notices=UNLOCALIZED_NOTICES))
+    assert status == "completed", result
+
+
+def test_wake_does_not_tolerate_a_code_absent_at_rest():
+    base = NoticeBase(wake_s=1.5, notices=UNLOCALIZED_NOTICES, wake_extra=[(122, 2)])
+    status, result = _run_waking(base)
+    assert status == "error" and "(122, 2)" in result["stop_reason"], result
+
+
+def test_notices_are_not_tolerated_without_a_level_zero_sample():
+    exceptions = worker.Exceptions()
+    exceptions.on_state(SimpleNamespace(robot_exception=SimpleNamespace(value=1), exceptions=[
+        SimpleNamespace(exception_moudle=m, exception_code=c) for m, c in [(2, 2), (311, 1)]]))
+    assert exceptions.blocked(waking=True)
