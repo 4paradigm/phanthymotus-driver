@@ -497,6 +497,11 @@ class TianyiDeviceBundle:
                                               remote_devices=remote_mics or []))
             print("[bundle] ExtMicPlugin loaded")
 
+        if plugins_cfg.get("noise_level", {}).get("enabled", False):
+            from noise_level import NoiseLevelPlugin
+            self._plugins.append(NoiseLevelPlugin(plugins_cfg["noise_level"], namespace, ros2))
+            print("[bundle] NoiseLevelPlugin loaded")
+
         if plugins_cfg.get("light", {}).get("enabled", False):
             from light import LightPlugin
             self._plugins.append(LightPlugin(plugins_cfg["light"], namespace, ros2))
