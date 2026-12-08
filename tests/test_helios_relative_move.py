@@ -275,10 +275,23 @@ def wait_for(predicate):
     return False
 
 
+def stop(move, notified):
+    """stop_move is an ACP action: return its completion result (or the immediate idle reply)."""
+    reply = move.dispatch("stop_move", {})
+    if "action_id" not in reply:
+        return reply
+    assert reply["state"] == "stopping"
+    assert wait_for(lambda: any(n[0] == reply["action_id"] for n in notified))
+    status, result = next(n[1:] for n in notified if n[0] == reply["action_id"])
+    assert status == ("completed" if result["state"] == "idle" else "error")
+    return result
+
+
 def test_schema_declares_base_completion_and_interrupt_hooks():
     schema = HeliosRelativeMove({}).get_tools()[0]["inputSchema"]
     assert schema["x-resource"] == "base"
-    assert schema["x-completion"]["actions"] == ["move"]
+    assert schema["x-completion"]["actions"] == ["move", "stop_move"]
+    assert all(schema["x-action-params"][name]["description"] for name in ("move", "stop_move"))
     assert schema["properties"]["action"]["enum"] == ["move", "stop_move"]
     assert set(schema["x-action-params"]) == {"move", "stop_move"}
     assert HeliosRelativeMove.PREFIX == "loco_relative_move"
@@ -302,7 +315,7 @@ def test_stop_move_terminates_the_worker():
     move, _, procs, notified = card(
         '{"status": "cancelled", "result": {"stop_reason": "cancelled", "stop_confirmed": true}}\n')
     move.dispatch("move", {"yaw_deg": 30})
-    assert move.dispatch("stop_move", {}) == {"state": "idle", "stopped": True}
+    assert stop(move, notified) == {"state": "idle", "stopped": True}
     assert wait_for(lambda: notified)
     assert procs[0].terminated and not procs[0].killed and notified[0][1] == "cancelled"
 
@@ -313,7 +326,7 @@ def test_stop_move_reports_an_error_when_the_worker_must_be_killed(monkeypatch):
     monkeypatch.setattr("rokae.helios.relative_move.STOP_GRACE_S", 0.05)
     move, _, procs, notified = card(hang=True)
     move.dispatch("move", {"x_m": 0.3})
-    reply = move.dispatch("stop_move", {})
+    reply = stop(move, notified)
     assert reply["state"] == "error" and reply["stopped"] is False and "unconfirmed" in reply["error"]
     assert procs[0].terminated and procs[0].killed
     assert wait_for(lambda: notified) and notified[0][1] == "error"
@@ -323,15 +336,16 @@ def test_stop_move_is_not_idle_when_the_worker_cannot_confirm_the_stop():
     move, _, procs, notified = card(
         '{"status": "error", "result": {"stop_reason": "stop_unconfirmed", "stop_confirmed": false}}\n')
     move.dispatch("move", {"x_m": 0.3})
-    reply = move.dispatch("stop_move", {})
+    reply = stop(move, notified)
     assert reply["state"] == "error" and reply["stopped"] is False
     assert reply["result"]["stop_confirmed"] is False
     assert wait_for(lambda: notified) and notified[0][1] == "error"
 
 
 def test_stop_move_without_a_move_is_idle():
-    move, _, _, _ = card()
+    move, _, _, notified = card()
     assert move.dispatch("stop_move", {}) == {"state": "idle", "stopped": False}
+    assert not notified  # nothing to stop: no ACP action is opened
 
 
 @pytest.mark.parametrize("args", [{"x_m": 6}, {"yaw_deg": 400}, {"x_m": True}, {"x_m": float("nan")}])
@@ -689,7 +703,7 @@ def test_unconfirmed_stop_blocks_motion_and_explicit_stop_recovers(reply):
     assert wait_for(lambda: notified)
     assert move.dispatch("move", {"x_m": 0.3})["state"] == "error"
     assert len(calls) == 1
-    assert move.dispatch("stop_move", {}) == {"state": "idle", "stopped": True}
+    assert stop(move, notified) == {"state": "idle", "stopped": True}
     assert calls[1][-1] == "stop_only" and calls[1][5:8] == ["0", "0", "0"]
     assert move.dispatch("move", {"x_m": 0.1})["state"] == "running"
     procs[-1].done.set()
@@ -701,7 +715,7 @@ def test_failed_recovery_keeps_the_fault_latched():
     move.dispatch("move", {"x_m": 0.3})
     procs[0].done.set()
     assert wait_for(lambda: notified)
-    assert move.dispatch("stop_move", {})["state"] == "error"
+    assert stop(move, notified)["state"] == "error"
     assert move.dispatch("move", {"x_m": 0.1})["state"] == "error"
     assert len(calls) == 2
 
@@ -720,7 +734,7 @@ def test_stop_waits_for_pipe_result_even_when_worker_already_exited(confirmed):
     procs[0].done.set()
     procs[0].wait()  # poll() says exited, but the result is deliberately not yet consumed
     stopped = []
-    thread = threading.Thread(target=lambda: stopped.append(move.dispatch("stop_move", {})))
+    thread = threading.Thread(target=lambda: stopped.append(stop(move, notified)))
     thread.start()
     try:
         time.sleep(0.03)
@@ -1059,3 +1073,17 @@ def test_start_does_not_wait_on_a_level_two_fault():
     worker.wait_for_rest(exceptions, threading.Event(), clock=lambda: now[0],
                          sleep=lambda dt: now.__setitem__(0, now[0] + dt))
     assert now[0] == 0.0
+
+
+def test_stop_move_returns_at_once_and_completes_through_acp(monkeypatch):
+    # Review of 73725fb: a confirmed stop can take 10-15 s, beyond a synchronous call.
+    move, _, procs, notified = card(hang=True)
+    monkeypatch.setattr("rokae.helios.relative_move.STOP_GRACE_S", 0.3)
+    move.dispatch("move", {"x_m": 0.3})
+    started = time.monotonic()
+    reply = move.dispatch("stop_move", {})
+    assert time.monotonic() - started < 0.1
+    assert reply["state"] == "stopping" and reply["action_id"].startswith("helios_stop_")
+    assert move.dispatch("move", {"x_m": 0.1})["error"]  # the base stays busy while stopping
+    assert wait_for(lambda: any(n[0] == reply["action_id"] for n in notified))
+    assert procs[0].killed

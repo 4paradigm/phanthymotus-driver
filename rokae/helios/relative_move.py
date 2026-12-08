@@ -75,6 +75,7 @@ class HeliosRelativeMove:
         self._outcomes = {}  # active worker -> (done event, mutable outcome)
         self._stop_fault = None
         self._stopping = False
+        self._stops_pending = 0  # accepted asynchronous stop_move calls not yet finished
         self._stop_lock = threading.Lock()
 
     def get_tools(self):
@@ -89,9 +90,19 @@ class HeliosRelativeMove:
                 "yaw_deg": {"type": "number", "minimum": -MAX_YAW_DEG, "maximum": MAX_YAW_DEG,
                             "default": 0, "description": "Final turn in degrees, counterclockwise positive"},
             },
-            "x-action-params": {"move": {"params": ["x_m", "y_m", "yaw_deg"]}, "stop_move": {"params": []}},
+            "x-action-params": {
+                "move": {"params": ["x_m", "y_m", "yaw_deg"],
+                         "description": "Move the base relative to where it stands now: x_m metres forward and "
+                                        "y_m metres left in the starting body frame, then turn yaw_deg degrees "
+                                        "(counterclockwise positive). Position first, then heading; completes "
+                                        "once the settled pose is within 3 cm and 1.5° of the target."},
+                "stop_move": {"params": [],
+                              "description": "Stop the current relative move: zero the speed and release "
+                                             "speed control. Completes once the stop is confirmed; also retries "
+                                             "a previous stop that could not be confirmed."},
+            },
             "x-resource": "base",
-            "x-completion": {"actions": ["move"], "timeout": COMPLETION_TIMEOUT_S},
+            "x-completion": {"actions": ["move", "stop_move"], "timeout": COMPLETION_TIMEOUT_S},
             "x-hooks": {"on_interrupt_motion": {"action": "stop_move"},
                         "on_interrupt_all": {"action": "stop_move"}},
         }
@@ -108,8 +119,10 @@ class HeliosRelativeMove:
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
-        if action in ("stop", "stop_move"):
+        if action == "stop":
             return self._stop_move()
+        if action == "stop_move":
+            return self._stop_move_async()
         if action != "move":
             return None  # driver contract: unknown actions take the bundle's unsupported-action path
         x, y, yaw = (_arg(args, key) for key in ("x_m", "y_m", "yaw_deg"))
@@ -120,7 +133,7 @@ class HeliosRelativeMove:
             raise ValueError("move would exceed the completion timeout at the configured speeds")
         action_id = f"helios_move_{uuid4().hex[:12]}"
         with self._lock:
-            if self._stopping or self._proc is not None:
+            if self._stopping or self._stops_pending or self._proc is not None:
                 return {"error": "the base is already moving or stopping; send stop_move first"}
             if self._stop_fault is not None:
                 return {"state": "error", "error": "previous stop is unconfirmed; send stop_move to retry "
@@ -189,6 +202,29 @@ class HeliosRelativeMove:
         print(f"[helios-move] {action_id or 'stop_recovery'} {status} {json.dumps(result)}", flush=True)
         if action_id is not None:
             self._notify(action_id, status, result)
+
+    def _stop_move_async(self):
+        """ACP stop: a confirmed stop can take up to ~15 s, so report it through a completion."""
+        with self._lock:
+            if self._proc is None and self._stop_fault is None and not self._stops_pending:
+                return {"state": "idle", "stopped": False}
+            self._stops_pending += 1
+        stop_id = f"helios_stop_{uuid4().hex[:12]}"
+
+        def run():
+            try:
+                reply = self._stop_move()
+            except Exception as exc:
+                reply = {"state": "error", "stopped": False, "error": f"stop failed: {exc}"}
+            finally:
+                with self._lock:
+                    self._stops_pending -= 1
+            status = "completed" if reply.get("state") == "idle" else "error"
+            print(f"[helios-move] {stop_id} {status} {json.dumps(reply)}", flush=True)
+            self._notify(stop_id, status, reply)
+
+        threading.Thread(target=run, daemon=True).start()
+        return {"state": "stopping", "action_id": stop_id}
 
     def _stop_move(self):
         """Serialize stops; only a positive worker result clears an unconfirmed-stop fault."""
