@@ -652,8 +652,65 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
                 fake_vc.call.assert_awaited_once_with({
                     'action': 'capture_photo', 'cameras': ['head', 'right_wrist'],
                 })
+
+                # Omitting capture_cameras when vision_capture is enabled defaults to all 3 views.
+                fake_vc.call.reset_mock()
+                with _fast_timing():
+                    async with session.post(f'http://127.0.0.1:{port}/mcp', json={
+                        'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call',
+                        'params': {'name': 'eef', 'arguments': {
+                            'action': 'move_by', 'arm': 'right', 'dx_m': 0.01,
+                        }},
+                    }) as resp:
+                        auto_body = await resp.json()
+                self.assertFalse(auto_body['result']['isError'])
+                auto_payload = json.loads(auto_body['result']['content'][0]['text'])
+                self.assertIn('arms', auto_payload)
+                self.assertIn('left', auto_payload['arms'])
+                self.assertIn('right', auto_payload['arms'])
+                fake_vc.call.assert_awaited_once_with({
+                    'action': 'capture_photo', 'cameras': ['head', 'left_wrist', 'right_wrist'],
+                })
+
+                # Explicit capture_cameras=[] skips post-move capture.
+                fake_vc.call.reset_mock()
+                with _fast_timing():
+                    async with session.post(f'http://127.0.0.1:{port}/mcp', json={
+                        'jsonrpc': '2.0', 'id': 5, 'method': 'tools/call',
+                        'params': {'name': 'eef', 'arguments': {
+                            'action': 'move_by', 'arm': 'right', 'dx_m': 0.01,
+                            'capture_cameras': [],
+                        }},
+                    }) as resp:
+                        optout_body = await resp.json()
+                self.assertFalse(optout_body['result']['isError'])
+                self.assertEqual(len(optout_body['result']['content']), 1)
+                fake_vc.call.assert_not_awaited()
         finally:
             await runner.cleanup()
+
+    async def test_closed_loop_final_refinement_converges_short_stop(self):
+        adapter, reader = self._make_adapter()
+        call_idx = {'n': 0}
+        orig_send = reader.send_move_p
+
+        async def _short_then_exact(left, right, duration, token):
+            call_idx['n'] += 1
+            if call_idx['n'] == 1:
+                # First MoveP stops 8 mm short (> REFINE_TOL_POS_M=3 mm)
+                short_right = [right[0] - 0.008, *right[1:]]
+                return await orig_send(left, short_right, duration, token)
+            return await orig_send(left, right, duration, token)
+
+        reader.send_move_p = _short_then_exact
+        with _fast_timing():
+            res = await adapter.execute_tool('eef', {
+                'action': 'move_by', 'arm': 'right', 'dx_m': 0.015,
+            })
+        self.assertEqual(res['status'], 'completed')
+        self.assertTrue(res['target_reached'])
+        self.assertEqual(res['segments_sent'], 2)
+        self.assertLess(res['position_error_m'], 0.002)
 
 
 class VendorMovePWireTests(unittest.IsolatedAsyncioTestCase):

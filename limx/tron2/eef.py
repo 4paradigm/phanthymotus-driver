@@ -20,41 +20,43 @@ SIDES = ('left', 'right')
 TIP_FRAMES = {'left': 'MoveP_left_TCP', 'right': 'MoveP_right_TCP'}
 MAX_GAP_M = MAX_OPENING_MM / 1000.0
 
-# Segmented MoveP velocity limits (smooth & responsive on TRON2 DACH).
+# Segmented MoveP velocity limits (matched to proven 03-RUA servo_eef precision).
 MOVE_TIME_S = 0.20
-LINEAR_M_S = 0.12
-ANGULAR_RAD_S = 0.60
-LINEAR_STEP_M = LINEAR_M_S * MOVE_TIME_S        # 0.024 m per 0.20 s segment
-ANGULAR_STEP_RAD = ANGULAR_RAD_S * MOVE_TIME_S  # 0.12 rad per 0.20 s segment
+LINEAR_M_S = 0.10
+ANGULAR_RAD_S = 0.50
+LINEAR_STEP_M = LINEAR_M_S * MOVE_TIME_S        # 0.020 m per 0.20 s segment
+ANGULAR_STEP_RAD = ANGULAR_RAD_S * MOVE_TIME_S  # 0.10 rad per 0.20 s segment
 
-# Gentle gripper defaults: avoids knocking lightweight objects away on contact
-# while still completing full open/close in ~1.5-2s.
-GRIPPER_SPEED = 20
+# Gentle gripper defaults matching 03-RUA servo_eef (avoids knocking light objects away).
+GRIPPER_SPEED = 15
 GRIPPER_FORCE = 30
 
-# Balanced settling & safety observation parameters matched to TRON2 repeatability.
-# Ensure physical stillness before post-move camera capture without hanging on mm residuals.
+# Precision closed-loop refinement & settling parameters matched to TRON2 repeatability.
+# Ensure true physical convergence and stillness before post-move 3-view camera capture.
 POSE_POLL_S = 0.08
 GRIPPER_POLL_S = 0.10
-POSE_TOL_POS_M = 0.015
-POSE_TOL_ANG_RAD = 0.10
-GRIPPER_TOL_M = 0.005
+POSE_TOL_POS_M = 0.010
+POSE_TOL_ANG_RAD = 0.05
+REFINE_TOL_POS_M = 0.003
+REFINE_TOL_ANG_RAD = 0.025
+MAX_FINAL_REFINEMENTS = 2
+GRIPPER_TOL_M = 0.002
 MOVED_POS_M = 0.002
 MOVED_ANG_RAD = 0.02
 MOVED_GRIPPER_M = 0.002
-SETTLED_S = 0.45
-SETTLED_POS_EXCURSION_M = 0.004
-SETTLED_ANG_EXCURSION_RAD = 0.04
-SETTLED_POS_DRIFT_M = 0.002
-SETTLED_ANG_DRIFT_RAD = 0.02
-SETTLED_GRIPPER_EXCURSION_M = 0.004
-SETTLED_GRIPPER_DRIFT_M = 0.002
+SETTLED_S = 0.65
+SETTLED_POS_EXCURSION_M = 0.0025
+SETTLED_ANG_EXCURSION_RAD = 0.03
+SETTLED_POS_DRIFT_M = 0.001
+SETTLED_ANG_DRIFT_RAD = 0.012
+SETTLED_GRIPPER_EXCURSION_M = 0.002
+SETTLED_GRIPPER_DRIFT_M = 0.001
 TIMEOUT_BOUNDED_POS_M = 0.015
 TIMEOUT_BOUNDED_ANG_RAD = 0.10
 TIMEOUT_BOUNDED_GRIPPER_M = 0.008
 START_GRACE_S = 0.6
-SETTLE_TIMEOUT_S = 2.5
-GRIPPER_SETTLE_TIMEOUT_S = 3.5
+SETTLE_TIMEOUT_S = 3.0
+GRIPPER_SETTLE_TIMEOUT_S = 5.0
 HOLD_TIMEOUT_S = 1.0
 CANCEL_WAIT_S = 1.5
 MAX_SEGMENT_LOOP_S = 20.0
@@ -269,13 +271,13 @@ def validate_arguments(args):
     if 'capture_cameras' in args and args['capture_cameras'] is not None:
         cap = args['capture_cameras']
         if isinstance(cap, str):
-            if cap not in (*CAPTURE_CAMERA_NAMES, 'all'):
-                raise ValueError('capture_cameras string must be head, left_wrist, right_wrist, or all')
-        elif isinstance(cap, list) and 1 <= len(cap) <= 3:
+            if cap not in (*CAPTURE_CAMERA_NAMES, 'all', 'none'):
+                raise ValueError('capture_cameras string must be head, left_wrist, right_wrist, all, or none')
+        elif isinstance(cap, list) and 0 <= len(cap) <= 3:
             if any(not isinstance(c, str) or c not in CAPTURE_CAMERA_NAMES for c in cap) or len(set(cap)) != len(cap):
-                raise ValueError('capture_cameras list must contain 1-3 unique names from head, left_wrist, right_wrist')
+                raise ValueError('capture_cameras list must contain 0-3 unique names from head, left_wrist, right_wrist')
         else:
-            raise ValueError('capture_cameras must be a camera name or non-empty list of 1-3 unique camera names')
+            raise ValueError('capture_cameras must be a camera name or list of 0-3 unique camera names')
 
     if action == 'move_by':
         if any(k in args for k in (*POSE_FIELDS, 'opening_m', 'opening_mm')):
@@ -350,9 +352,9 @@ def tool(metadata=None):
         'capture_cameras': {
             'type': 'array',
             'items': {'type': 'string', 'enum': list(CAPTURE_CAMERA_NAMES)},
-            'minItems': 1,
+            'minItems': 0,
             'maxItems': 3,
-            'description': '可选：动作稳定完成后立即抓取并附带返回的新鲜 RGB 视角（如 ["head","left_wrist"] 或 ["head","right_wrist"]），一步返回位姿与双视角画面，省去额外抓图轮次。',
+            'description': '可选：动作稳定后附带返回的新鲜 RGB 视角列表；省略时默认自动返回全部三视角 ["head","left_wrist","right_wrist"]，传 [] 可跳过回图。',
         },
     }
     return {
@@ -362,8 +364,8 @@ def tool(metadata=None):
         'description': (
             'TRON2 双臂末端执行器（TCP）位姿与夹爪控制。参考系为 base_Link（+X 前、+Y 左、+Z 上），'
             'TCP 为 MoveP_left_TCP / MoveP_right_TCP；位置和夹爪开口以米计（set_gripper 亦支持毫米 0~85 mm），'
-            '姿态为 xyzw 单位四元数。内置限速分段 MoveP（0.024 m / 0.12 rad 每 0.20 s）、轻柔夹爪控制与稳定检测，'
-            '完成后返回实测 TCP 位姿、朝向轴（axes_in_reference）和夹爪开口；传入 capture_cameras 时自动在稳定后附带返回新鲜相机画面。'
+            '姿态为 xyzw 单位四元数。内置闭环限速分段 MoveP（0.020 m / 0.10 rad 每 0.20 s，末端自动闭环收敛）、轻柔夹爪控制与稳定检测，'
+            '完成后返回双臂实测 TCP 位姿、朝向轴（axes_in_reference）和夹爪开口，并默认自动附带返回三视角新鲜 RGB 画面（head + left_wrist + right_wrist）。'
             '视觉伺服推荐每次 move_by 平移不超过 0.10 m、旋转不超过 0.52 rad（30°），并配合 set_gripper 开合夹爪。'
         ),
         'inputSchema': {
@@ -781,6 +783,7 @@ class EefController:
                         best_angle = initial_angle
                         stalled_segs = 0
                         peer_drift_count = 0
+                        final_refinements = 0
                         cur_poses = start_poses
 
                         with self.reader.pose_servo({'motion_tool': 'eef'}) as token:
@@ -788,7 +791,7 @@ class EefController:
                                 if cancel_event.is_set():
                                     cancelled = True
                                     break
-                                if segments_sent > 0:
+                                if segments_sent > 0 and final_refinements == 0:
                                     try:
                                         cur_poses = await self._read_poses()
                                     except (ValueError, MoveError, OSError, asyncio.TimeoutError) as exc:
@@ -847,7 +850,22 @@ class EefController:
                                     cancelled = True
                                     break
                                 if is_final:
-                                    break
+                                    # Closed-loop micro-refinement (matching 03-RUA servo_eef 5Hz convergence):
+                                    # if TCP stopped > 3 mm / 0.025 rad short of target, issue up to 2 bounded
+                                    # corrective segments before entering the settle observation window.
+                                    if final_refinements >= MAX_FINAL_REFINEMENTS:
+                                        break
+                                    try:
+                                        post_poses = await self._read_poses()
+                                    except (ValueError, MoveError, OSError, asyncio.TimeoutError):
+                                        break
+                                    post_arm = post_poses[arm]
+                                    final_pose = post_arm
+                                    if _pose_near(post_arm, goal_pose, REFINE_TOL_POS_M, REFINE_TOL_ANG_RAD):
+                                        break
+                                    final_refinements += 1
+                                    cur_poses = post_poses
+                                    continue
 
                         if segments_sent > 0 and not peer_drifted and not outcome_unknown and not pose_error:
                             try:
@@ -953,6 +971,16 @@ class EefController:
                         'eef': measured_eef(arm, final_pose),
                         'gripper': measured_gripper(final_opening),
                     },
+                    'arms': {
+                        arm: {
+                            'eef': measured_eef(arm, final_pose),
+                            'gripper': measured_gripper(final_opening),
+                        },
+                        peer: {
+                            'eef': measured_eef(peer, held_peer),
+                            'gripper': measured_gripper(start_openings[peer]),
+                        },
+                    },
                     'target': target_info,
                 }
                 if goal_pose is not None:
@@ -987,24 +1015,34 @@ class EefController:
                     'elapsed_s': result['elapsed_s'],
                 }
 
-                # Optional post-settle fresh camera capture: one round-trip for move + observe.
-                cap_arg = args.get('capture_cameras')
-                if cap_arg is not None and not cancelled:
-                    vc = getattr(self.adapter, 'vision_capture', None)
-                    if vc is not None:
-                        cap_req = ({'action': 'capture_photo', 'camera': cap_arg}
-                                   if isinstance(cap_arg, str)
-                                   else {'action': 'capture_photo', 'cameras': list(cap_arg)})
-                        try:
-                            cap = await vc.call(cap_req)
-                            result['images'] = cap.get('images', [])
-                            result['image_order_note'] = cap.get('image_order_note', '')
-                            if cap.get('_mcp_images'):
-                                result['_mcp_images'] = cap['_mcp_images']
-                        except (ValueError, OSError, asyncio.TimeoutError) as exc:
-                            result['capture_error'] = str(exc)[:200]
-                    else:
-                        result['capture_error'] = 'vision_capture is not enabled on this driver'
+                # Post-settle fresh camera capture: one round-trip for move + observe.
+                # When vision_capture is enabled and capture_cameras is omitted, automatically
+                # capture all 3 synchronized views (head + left_wrist + right_wrist) matching 03-RUA.
+                # Pass capture_cameras=[] or "none" to explicitly opt out.
+                explicit_cap = 'capture_cameras' in args and args['capture_cameras'] is not None
+                cap_arg = args.get('capture_cameras') if explicit_cap else None
+                vc = getattr(self.adapter, 'vision_capture', None)
+                if not cancelled:
+                    if explicit_cap:
+                        if cap_arg in ([], 'none'):
+                            cap_arg = None
+                    elif vc is not None:
+                        cap_arg = list(CAPTURE_CAMERA_NAMES)
+                    if cap_arg is not None:
+                        if vc is not None:
+                            cap_req = ({'action': 'capture_photo', 'camera': cap_arg}
+                                       if isinstance(cap_arg, str)
+                                       else {'action': 'capture_photo', 'cameras': list(cap_arg)})
+                            try:
+                                cap = await vc.call(cap_req)
+                                result['images'] = cap.get('images', [])
+                                result['image_order_note'] = cap.get('image_order_note', '')
+                                if cap.get('_mcp_images'):
+                                    result['_mcp_images'] = cap['_mcp_images']
+                            except (ValueError, OSError, asyncio.TimeoutError) as exc:
+                                result['capture_error'] = str(exc)[:200]
+                        else:
+                            result['capture_error'] = 'vision_capture is not enabled on this driver'
 
                 return result
         finally:
