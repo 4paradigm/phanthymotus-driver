@@ -1,0 +1,137 @@
+"""山猫 M20 joints 卡三层测试：spec 纯函数 / 插件节点 / bundle 装配。"""
+from __future__ import annotations
+
+import importlib.util
+import sys
+import threading
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+DRIVER = ROOT / "deep_robotics/lynx_m20"
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(DRIVER))
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader
+    spec.loader.exec_module(module)
+    return module
+
+
+joints_spec = load("m20_joints_spec", DRIVER / "joints_spec.py")
+m20 = load("m20_joints_device", DRIVER / "device.py")
+
+
+class _FakeNodes:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.values = {}
+        self.streams = {
+            "motion_info": {"topic": "/host/lynx_m20/motion_info", "format": "data/json"},
+            "imu": {"topic": "/host/lynx_m20/imu", "format": "data/json"},
+            "lidar": {"topic": "/host/lynx_m20/lidar", "format": "sensor/pointcloud"},
+            "lidar_rear": {"topic": "/host/lynx_m20/lidar_rear", "format": "sensor/pointcloud"},
+            "hard_estop": {"topic": "/host/lynx_m20/hard_estop", "format": "data/json"},
+            "charge_status": {"topic": "/host/lynx_m20/charge_status", "format": "data/json"},
+            "gps": {"topic": "/host/lynx_m20/gps", "format": "data/json"},
+            "joints": {"topic": "/host/lynx_m20/joints", "format": "data/json"},
+        }
+        self.rtsp_streams = {
+            "camera_front": {"url": "rtsp://10.21.31.103:8554/video1", "format": "video/h265"},
+            "camera_rear": {"url": "rtsp://10.21.31.103:8554/video2", "format": "video/h265"},
+        }
+        self.is_pro = False
+        self.motion_event_topic = "/host/lynx_m20/motion_events"
+        self.config = {"topics": {"charge": "/CHARGE"}}
+        self.flat_stream_keys = {"joints"}
+
+
+class JointsSpecTests(unittest.TestCase):
+    def test_joints_are_flattened_with_sixteen_slots_and_readiness(self):
+        def joint(index):
+            return {"name": f"j{index}", "position": 0.1 * index, "velocity": 0.2,
+                    "torque": 0.3, "motion_temp": 40, "driver_temp": 45}
+        message = {"header": {}, "data": {"joints_data": [joint(i) for i in range(16)]}}
+        payload = joints_spec.flatten_joints(message)
+        self.assertTrue(payload["ready"])
+        self.assertEqual(16, payload["usable_joints"])
+        self.assertEqual(16, payload["joint_count"])
+        self.assertEqual(1.5, payload["joint_15_position"])
+        self.assertTrue(all(not isinstance(value, (dict, list)) for value in payload.values()))
+
+    def test_missing_joint_marks_card_not_ready_and_keeps_read_count(self):
+        message = {"data": {"joints_data": [{"position": 0.1, "velocity": 0.2, "torque": 0.3}]}}
+        payload = joints_spec.flatten_joints(message)
+        self.assertFalse(payload["ready"])
+        self.assertEqual(1, payload["joint_count"])
+        self.assertEqual(1, payload["usable_joints"])
+
+    def test_expected_joints_validation_raises(self):
+        self.assertEqual(16, joints_spec.validate_expected_count(16))
+        with self.assertRaises(ValueError):
+            joints_spec.validate_expected_count(17)
+        with self.assertRaises(ValueError):
+            joints_spec.validate_expected_count(0)
+
+
+class PluginAndBundleTests(unittest.TestCase):
+    def test_plugin_name_type_format_and_lifecycle(self):
+        plugin = m20.M20JointsPlugin(_FakeNodes())
+        definition = plugin.get_tool()
+        self.assertEqual("joints", definition["name"])
+        self.assertEqual("sensor", definition["type"])
+        self.assertEqual("data/json", definition["topic_out"][0]["format"])
+        self.assertEqual({"state": "running"}, plugin.dispatch("start", {}))
+        self.assertEqual({"state": "idle"}, plugin.dispatch("stop", {}))
+
+    def test_dispatch_returns_cached_flat_sample(self):
+        nodes = _FakeNodes()
+        nodes.values["joints"] = {"joint_count": 16, "ready": True}
+        self.assertTrue(m20.M20JointsPlugin(nodes).dispatch("joints", {})["ready"])
+
+    def test_state_plugin_does_not_duplicate_joints_tool(self):
+        names = [d["name"] for d in m20.M20StatePlugin(_FakeNodes()).get_tools()]
+        self.assertNotIn("joints", names)
+
+    def test_callback_wired_to_joints_flatter(self):
+        source = (DRIVER / "device.py").read_text(encoding="utf-8")
+        self.assertIn("joints_spec.flatten_joints(message, expected_count=count)", source)
+        self.assertIn("self._callback(key, pub, as_json=as_json, string_type=String, flatter=flatter)", source)
+        self.assertNotIn('("joints", JointsData, "/JOINTS_DATA", "data/raw"', source)
+
+    def test_manifest_manual_copy_and_config_enable(self):
+        manifest = yaml.safe_load((DRIVER / "driver.yaml").read_text(encoding="utf-8"))
+        self.assertIn({"name": "joints", "type": "sensor"}, manifest["cards"])
+        dockerfile = (DRIVER / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("COPY joints_spec.py /work/deep_robotics/lynx_m20/joints_spec.py", dockerfile)
+        self.assertNotIn("COPY .", dockerfile)
+        config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+        self.assertTrue(config["plugins"]["joints"]["enabled"])
+
+    def test_build_plugins_registers_only_joints_and_respects_enabled(self):
+        config = yaml.safe_load((DRIVER / "config.yaml").read_text(encoding="utf-8"))
+        original = m20.M20Nodes
+        try:
+            m20.M20Nodes = lambda *a, **k: _FakeNodes()
+            names = [d["name"] for p in m20.build_plugins(config, "host", object())
+                     for d in (p.get_tools() if hasattr(p, "get_tools") else [p.get_tool()])]
+        finally:
+            m20.M20Nodes = original
+        self.assertEqual(1, names.count("joints"))
+        config["plugins"]["joints"]["enabled"] = False
+        try:
+            m20.M20Nodes = lambda *a, **k: _FakeNodes()
+            names = [d["name"] for p in m20.build_plugins(config, "host", object())
+                     for d in (p.get_tools() if hasattr(p, "get_tools") else [p.get_tool()])]
+        finally:
+            m20.M20Nodes = original
+        self.assertNotIn("joints", names)
+
+
+if __name__ == "__main__":
+    unittest.main()

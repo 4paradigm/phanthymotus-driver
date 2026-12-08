@@ -1,0 +1,91 @@
+"""山猫 M20 关节卡纯函数层。
+
+职责：把 ``drdds/msg/JointsData``（16 关节）扁平成 ``data/json`` 渲染器
+可直接显示的**顶层标量**。字段名依据仓库固定的 deep-robotics-msg 归档：
+JointsData { header, data: JointsDataValue { joints_data: JointData[16] } }，
+JointData { name, data_id, status_word, position, torque, velocity,
+motion_temp, driver_temp }。本模块不 import rclpy。
+"""
+
+from __future__ import annotations
+
+
+JOINT_COUNT = 16
+
+
+def _field(source, name, default=None):
+    if source is None:
+        return default
+    if isinstance(source, dict):
+        return source.get(name, default)
+    return getattr(source, name, default)
+
+
+def _number(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return number
+
+
+def _joint_records(message):
+    data = _field(message, "data")
+    records = _field(data, "joints_data")
+    if records is None:
+        # jsonable() may have already turned the nested message into a dict.
+        records = _field(message, "joints_data")
+    if not isinstance(records, (list, tuple)):
+        return []
+    return list(records[:JOINT_COUNT])
+
+
+def flatten_joints(message, *, expected_count: int = JOINT_COUNT) -> dict:
+    """把 JointsData 扁平成 ``joint_00_*`` 形式的全标量 payload。
+
+    ``joint_count`` = 实际收到条数；``usable_joints`` = 位置/速度/力矩三项
+    都有效的条数。真实关节数不足（或全是空记录）时不伪造数值，
+    ``ready`` 为 False 并保留收到的原始条数，供真机核对。
+    """
+    records = _joint_records(message)
+    payload = {
+        "joint_count": len(records),
+        "ready": False,
+    }
+    usable = 0
+    for index, record in enumerate(records):
+        name = _field(record, "name", "")
+        position = _number(_field(record, "position"))
+        velocity = _number(_field(record, "velocity"))
+        torque = _number(_field(record, "torque"))
+        motion_temp = _number(_field(record, "motion_temp"))
+        driver_temp = _number(_field(record, "driver_temp"))
+        prefix = f"joint_{index:02d}"
+        payload[f"{prefix}_name"] = str(name or "")
+        payload[f"{prefix}_position"] = position
+        payload[f"{prefix}_velocity"] = velocity
+        payload[f"{prefix}_torque"] = torque
+        payload[f"{prefix}_motion_temp"] = motion_temp
+        payload[f"{prefix}_driver_temp"] = driver_temp
+        if position is not None and velocity is not None and torque is not None:
+            usable += 1
+    payload["usable_joints"] = usable
+    payload["ready"] = usable == expected_count
+    return payload
+
+
+def validate_expected_count(value) -> int:
+    """区间校验写在 __init__ 调用的纯函数里，越界抛 ValueError，不 clamp。"""
+    if isinstance(value, bool):
+        raise ValueError("expected_joints must be an integer")
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("expected_joints must be an integer") from None
+    if not 1 <= count <= JOINT_COUNT:
+        raise ValueError(f"expected_joints must be in [1, {JOINT_COUNT}]")
+    return count
