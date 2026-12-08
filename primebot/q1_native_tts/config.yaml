@@ -1,0 +1,5 @@
+name: PrimeBot Q1 Native TTS
+mcp_port: 15795
+ros_namespace: q1_native_tts
+# Match G1's on_notify hook. Set false only for an explicit manual-only deployment.
+enable_notifications: true

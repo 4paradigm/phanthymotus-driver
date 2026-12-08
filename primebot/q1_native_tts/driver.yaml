@@ -1,0 +1,11 @@
+id: primebot-q1-native-tts-driver
+name: PrimeBot Q1 Native TTS
+category: driver
+hardware_provider: primebot
+hardware_model: q1_native_tts
+image_name: primebot-q1-native-tts
+port: 15795
+mcp_url: "http://127.0.0.1:15795/mcp"
+description: Independent Q1 native speech and volume control; preserves existing Q1 telemetry and preset-posture services
+cards:
+  - { name: tts, type: actuator }
