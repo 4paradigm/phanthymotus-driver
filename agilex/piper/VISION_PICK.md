@@ -106,11 +106,17 @@ no return connection on the canvas.
    pending. `info.transfer_setup_error` identifies the remaining setup.
 3. Review the returned waypoints. With the shared PiPER motion permit open,
    pass the returned plan ID to `grab_to` and confirm the path and workspace.
-   Execution checks a newer RGB-D pair before submitting any motion. If the
-   scene or camera calibration changed, repeat the observation and preview.
-4. Read `info` or wait for ACP completion. `cancel` stops an active
-   operation. After a stopped or failed transfer that may have moved the arm,
-   recover the arm and check the gripper on site before restarting the driver.
+   Execution checks a newer RGB-D pair before submitting any motion. For a
+   fixed camera it checks another pair captured after the arm arrives above
+   the pick point, with a bounded wait before descent. Every setup checks the
+   gripper is still open before descending. Scene changes or stale camera
+   data stop the transfer at the current stage.
+4. Wait for ACP completion or read `info.last_transfer`. The terminal result
+   includes `stage`, `grasp_confirmed`, `holding_object_possible`,
+   `release_confirmed`, `recovery_required` and `observation_required`.
+   For example, a failed retract can follow a confirmed release, and a
+   cancelled lift can leave the object in the gripper. If recovery is required,
+   check the arm and gripper on site before restarting the driver.
 
 To check camera and calibration without sending motion:
 

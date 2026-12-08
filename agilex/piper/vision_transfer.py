@@ -2,6 +2,7 @@
 
 from dataclasses import asdict
 import math
+import time
 
 from agilex.piper.intent_motion import cartesian_start_check, checked_state, end_pose
 from agilex.piper.user_motion import (
@@ -62,7 +63,7 @@ class PickTransfer:
         return (grip.enabled and not grip.error_code and low <= grip.width_mm <= high
                 and math.isfinite(grip.effort_nm) and abs(grip.effort_nm) >= self.contact_effort)
 
-    def execute(self, runtime, plan, verify_scene, report):
+    def execute(self, runtime, plan, verify_scene, report, *, recheck_before_descent):
         def check():
             if runtime.cancel.is_set():
                 raise RuntimeError("Pick-and-drop was stopped")
@@ -76,11 +77,17 @@ class PickTransfer:
         if joints is not None and max(abs(a - b) for a, b in zip(joints, state.joints_deg)) > .5:
             raise RuntimeError("Arm joints changed since the wrist observation or do not match CAN feedback")
         low, high = driver.gripper_range()
-        grip = driver.get_gripper()
-        if not low <= self.closing < self.opening <= high or not grip.enabled or grip.error_code:
-            raise RuntimeError("Check gripper enable, fault state and effective width limits")
-        if not math.isfinite(grip.width_mm) or abs(grip.width_mm - self.opening) > .5:
-            raise RuntimeError("Start with the empty gripper at the configured open width")
+        if not low <= self.closing < self.opening <= high:
+            raise RuntimeError("Check the effective gripper width limits")
+
+        def require_open_gripper():
+            grip = driver.get_gripper()
+            if not grip.enabled or grip.error_code:
+                raise RuntimeError("Check gripper enable and fault state")
+            if not math.isfinite(grip.width_mm) or abs(grip.width_mm - self.opening) > .5:
+                raise RuntimeError("Keep the empty gripper at the configured open width before grasping")
+
+        require_open_gripper()
         current = end_pose(driver)
         start = Transform.from_pose((*current.position_mm, *current.orientation_deg)).compose(self.tcp).values()
         if (not inside(start[:3], self.workspace) or abs(start[2] - self.transit_z) > 2
@@ -111,10 +118,15 @@ class PickTransfer:
 
         try:
             move("above_pick")
+            if recheck_before_descent:
+                stage("recheck_pick")
+                verify_scene(plan, after_ns=time.time_ns())
+            check()
+            require_open_gripper()
             move("at_pick")
             report["holding_object_possible"] = True
             grasp = gripper("grasp", self.closing, at_target=self.in_contact)
-            report["grasp_feedback"] = asdict(grasp)
+            report.update(grasp_feedback=asdict(grasp), grasp_confirmed=True)
             move("above_pick")
             if not self.in_contact(driver.get_gripper()):
                 raise RuntimeError("Gripper contact was lost during lift")

@@ -105,7 +105,15 @@ class ActionCompletions:
                 return
 
 
-def run_async(runtime, name, action, args, *, error_text=str, perform_action=None):
+class ActionFailure(RuntimeError):
+    """An action failed after admission and has structured terminal details."""
+
+    def __init__(self, message, details):
+        super().__init__(message)
+        self.details = dict(details)
+
+
+def run_async(runtime, name, action, args, *, error_text=str, perform_action=None, always_async=False):
     """Reserve once, publish one outcome, then deliver it outside the motion lock."""
     reservation = runtime.operation(name, action)
     reservation.__enter__()
@@ -132,8 +140,9 @@ def run_async(runtime, name, action, args, *, error_text=str, perform_action=Non
             outcome.update(status='completed', result=dispatch(action, dict(args)))
         except BaseException as exc:
             cancelled = runtime.cancel.is_set()
+            details = exc.details if isinstance(exc, ActionFailure) else {}
             outcome.update(status='cancelled' if cancelled else 'error',
-                           result={'state': 'cancelled' if cancelled else 'failed', 'error': error_text(exc)})
+                           result={**details, 'state': 'cancelled' if cancelled else 'failed', 'error': error_text(exc)})
         finally:
             try:
                 completions.finish(action_id, outcome['status'], outcome['result'])
@@ -170,7 +179,7 @@ def run_async(runtime, name, action, args, *, error_text=str, perform_action=Non
         if name == 'arm_control':
             runtime._phase('failed', error='The action worker could not start.')
         raise
-    if finished.wait(.05):
+    if not always_async and finished.wait(.05):
         completions.update(action_id, delivery='not_required')
         published.set()
         if outcome['status'] != 'completed':

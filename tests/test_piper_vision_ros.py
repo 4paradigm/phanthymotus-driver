@@ -21,7 +21,7 @@ import pytest
 import yaml
 
 from agilex.piper.device import build_plugins
-from agilex.piper.vision_rgbd import ObservationSource
+from agilex.piper.vision_rgbd import ObservationSource, RgbdUnavailable
 from common.vendor_runtime import DriverBundle
 from test_piper_intent import IntentDriver
 from test_piper_unified import fast_execute
@@ -199,7 +199,9 @@ def test_source_readiness_requires_a_synchronized_pair_in_the_camera_frame():
     assert source.status()["rgbd_ready"]
 
 
-def test_canvas_transfer_checks_end_pose_and_completes_with_gripper_contact(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interruption", [None, "scene_changed", "gripper_closed", "camera_stalled",
+                                          "cancel_during_lift", "retract_failed"])
+def test_canvas_transfer_checks_scene_and_reports_gripper_state(tmp_path, monkeypatch, interruption):
     config = {
         "data_dir": str(tmp_path),
         "intent_control": {"tcp_verified": True, "tcp_offset_mm_deg": [0] * 6},
@@ -214,8 +216,8 @@ def test_canvas_transfer_checks_end_pose_and_completes_with_gripper_contact(tmp_
     runtime, card = plugins[0], plugins[-1]
     runtime.factory = IntentDriver
     runtime.motion_enabled = True
-    monkeypatch.setattr(runtime, "acp_complete", lambda *_: None)
-    monkeypatch.setattr("agilex.piper.vision_transfer.execute_target", fast_execute)
+    receipts = []
+    monkeypatch.setattr(runtime, "acp_complete", lambda *args: receipts.append(args))
     sdk = runtime.connected().arm
     sdk.pose = (200000, 0, 300000, 180000, 0, 90000)
     sdk.gripper_enabled = True
@@ -231,23 +233,87 @@ def test_canvas_transfer_checks_end_pose_and_completes_with_gripper_contact(tmp_
                            k=[200., 0., 4., 0., 200., 4., 0., 0., 1.], d=[], distortion_model="plumb_bob")
     fixed_stamp = None
 
-    def snapshot():
-        stamp = fixed_stamp if fixed_stamp is not None else time.time_ns()
-        return {"info": info, "depth": np.full((8, 8), .5), "rgb_stamp_ns": stamp,
+    def snapshot(*, after_ns=0):
+        descent = after_ns and move_count == 1
+        if descent and interruption == "camera_stalled":
+            raise RgbdUnavailable("Camera stopped after approach")
+        stamp = fixed_stamp if fixed_stamp is not None else max(time.time_ns(), after_ns + 1)
+        if stamp <= after_ns:
+            raise RgbdUnavailable("Camera observation did not advance")
+        distance = .45 if descent and interruption == "scene_changed" else .5
+        return {"info": info, "depth": np.full((8, 8), distance), "rgb_stamp_ns": stamp,
                 "depth_stamp_ns": stamp, "objects": []}
 
     monkeypatch.setattr(card.source, "snapshot", snapshot)
+    monkeypatch.setattr("agilex.piper.vision_pick.FRESH_FRAME_WAIT_S", .05)
 
-    def submit():
+    lift_started = threading.Event()
+    move_count = 0
+
+    def execute_target(*args, **kwargs):
+        nonlocal move_count
+        move_count += 1
+        if move_count == 3 and interruption == "cancel_during_lift":
+            lift_started.set()
+            assert runtime.cancel.wait(2)
+            kwargs["require_permission"]()
+        if move_count == 6 and interruption == "retract_failed":
+            raise RuntimeError("Retract rejected")
+        result = fast_execute(*args, **kwargs)
+        if move_count == 1 and interruption == "gripper_closed":
+            sdk.width = 20.
+        return result
+
+    monkeypatch.setattr("agilex.piper.vision_transfer.execute_target", execute_target)
+
+    def preview():
         observed = bundle.dispatch(TOOL, {"action": "observe"})
-        plan = bundle.dispatch(TOOL, {"action": "plan_pick", "observation_id": observed["observation_id"],
+        return bundle.dispatch(TOOL, {"action": "plan_pick", "observation_id": observed["observation_id"],
                                       "start_point_x": 0, "start_point_y": 0})
-        response = bundle.dispatch(TOOL, {"action": "grab_to", "plan_id": plan["plan_id"], "confirm_motion": True})
+
+    def execute(plan):
+        return bundle.dispatch(TOOL, {"action": "grab_to", "plan_id": plan["plan_id"], "confirm_motion": True})
+
+    def submit(plan=None):
+        response = execute(plan or preview())
         assert response["state"] == "running"
+        if interruption == "cancel_during_lift":
+            assert lift_started.wait(3)
+            assert bundle.dispatch("arm_control", {"action": "stop_motion"})["operation_stopping"]
         runtime.completions.wait(6)
-        return bundle.dispatch(TOOL, {"action": "info"})["last_transfer"]
+        result = bundle.dispatch(TOOL, {"action": "info"})["last_transfer"]
+        action_id, status, terminal, tool = receipts[-1]
+        assert (action_id, tool) == (response["action_id"], TOOL)
+        assert status == {"completed": "completed", "failed": "error", "cancelled": "cancelled"}[result["state"]]
+        assert terminal == result
+        assert terminal["observation_required"] is True
+        return result
 
     try:
+        if interruption is not None:
+            result = submit()
+            assert result["recovery_required"] is True
+            if interruption in ("scene_changed", "gripper_closed", "camera_stalled"):
+                assert move_count == 1
+                assert result["holding_object_possible"] is False
+                assert result["grasp_confirmed"] is False
+                assert result["state"] == "failed"
+                messages = {"scene_changed": "Pick point moved", "gripper_closed": "empty gripper",
+                            "camera_stalled": "No fresh aligned RGB-D"}
+                assert messages[interruption] in result["error"]
+            elif interruption == "cancel_during_lift":
+                assert result["state"] == "cancelled"
+                assert result["holding_object_possible"] is True
+                assert result["grasp_confirmed"] is True
+                assert result["release_confirmed"] is False
+            else:
+                assert result["state"] == "failed"
+                assert result["holding_object_possible"] is False
+                assert result["release_confirmed"] is True
+                assert result["stage"] == "above_drop"
+            with pytest.raises(RuntimeError, match="Recover the arm"):
+                execute(preview())
+            return
         assert bundle.dispatch(TOOL, {"action": "info"})["state"] == "idle"
         with monkeypatch.context() as camera:
             camera.setattr(card.source, "start", lambda: None)
@@ -268,7 +334,11 @@ def test_canvas_transfer_checks_end_pose_and_completes_with_gripper_contact(tmp_
         assert "End-effector feedback is stale" in submit()["error"]
         assert not sdk.calls
         sdk.pose_frozen = False
-        result = submit()
+        plan = preview()
+        with runtime.operation("arm_control", "pose"):
+            with pytest.raises(RuntimeError):
+                execute(plan)
+        result = submit(plan)
         assert result["state"] == "completed"
         assert result["grasp_feedback"]["width_mm"] == 20.
         assert result["release_confirmed"] is True

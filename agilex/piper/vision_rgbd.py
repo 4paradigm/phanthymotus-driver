@@ -18,6 +18,10 @@ MAX_JOINT_BRACKET_NS = 100_000_000
 STATIONARY_TOLERANCE_DEG = .15
 
 
+class RgbdUnavailable(ValueError):
+    """A synchronized RGB-D sample has not reached the required capture time."""
+
+
 def stamp_ns(msg):
     stamp = msg.header.stamp
     return stamp.sec * 1_000_000_000 + stamp.nanosec
@@ -233,20 +237,20 @@ class ObservationSource:
                         "ros" if self.joint_topic else None),
                     "joints_fresh": any(last <= now <= first + MAX_AGE_NS for first, last, _ in self.joints)}
 
-    def snapshot(self):
+    def snapshot(self, *, after_ns=0):
         import cv2
 
         with self.lock:
             now = time.time_ns()
-            rgb = [msg for msg in self.rgb if 0 <= now - stamp_ns(msg) <= MAX_AGE_NS]
-            depth = [msg for msg in self.depth if 0 <= now - stamp_ns(msg) <= MAX_AGE_NS]
+            rgb = [msg for msg in self.rgb if stamp_ns(msg) > after_ns and 0 <= now - stamp_ns(msg) <= MAX_AGE_NS]
+            depth = [msg for msg in self.depth if stamp_ns(msg) > after_ns and 0 <= now - stamp_ns(msg) <= MAX_AGE_NS]
             info, detection = self.info, self.detection
             joints = [sample for sample in self.joints if sample[1] <= now <= sample[0] + MAX_AGE_NS]
         if not info or not rgb or not depth:
-            raise ValueError("等待有效的 RGB、对齐深度和 CameraInfo")
+            raise RgbdUnavailable("等待有效的 RGB、对齐深度和 CameraInfo")
         pairs = matched_pairs(rgb, depth, info)
         if not pairs:
-            raise ValueError("RGB、对齐深度与 CameraInfo 的坐标系、尺寸或时间戳不匹配")
+            raise RgbdUnavailable("RGB、对齐深度与 CameraInfo 的坐标系、尺寸或时间戳不匹配")
         pairs.sort(key=lambda pair: (min(map(stamp_ns, pair)), -abs(stamp_ns(pair[0]) - stamp_ns(pair[1]))),
                    reverse=True)
         color, distance = pairs[0]

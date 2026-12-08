@@ -10,10 +10,10 @@ from uuid import uuid4
 
 import numpy as np
 
-from agilex.piper.completion import run_async
+from agilex.piper.completion import ActionFailure, run_async
 from agilex.piper.user_motion import tcp_transform
 from agilex.piper.vision_kinematics import PiperKinematics
-from agilex.piper.vision_rgbd import ObservationSource, camera_point
+from agilex.piper.vision_rgbd import ObservationSource, RgbdUnavailable, camera_point
 from agilex.piper.vision_transfer import PickTransfer
 from common.vendor_runtime import action_schema, tool
 
@@ -21,6 +21,7 @@ from common.vendor_runtime import action_schema, tool
 NAME = "vision_pick_and_drop"
 OBSERVATION_LIFETIME = 30
 SCENE_TOLERANCE_MM = 8
+FRESH_FRAME_WAIT_S = 1.0
 DEFAULT_URDF = Path(__file__).with_name("resource") / "upstream/piper_description.urdf"
 
 
@@ -196,13 +197,31 @@ class PiperVisionPick:
             transform = snapshot["base_from_link6_mm"] @ transform
         return (transform @ np.r_[point, 1])[:3].tolist()
 
-    def verify_scene(self, plan):
+    def verify_scene(self, plan, *, after_ns=0):
         old = plan["observation"]
-        if old["expires"] <= time.monotonic():
+        now = time.monotonic()
+        deadline = now + FRESH_FRAME_WAIT_S
+        if not after_ns:
+            if old["expires"] <= now:
+                raise ValueError("Pick plan expired. Observe and preview again.")
+            deadline = min(deadline, old["expires"])
+        newer_than = max(after_ns, old["rgb_stamp_ns"], old["depth_stamp_ns"])
+        while True:
+            if self.runtime.cancel.is_set():
+                raise RuntimeError("Pick-and-drop was stopped")
+            try:
+                live = self.source.snapshot(after_ns=newer_than)
+            except RgbdUnavailable as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    message = ("No fresh aligned RGB-D after approaching the pick point" if after_ns
+                               else "No newer RGB-D pair available before executing this plan")
+                    raise RuntimeError(message) from exc
+                self.runtime.cancel.wait(min(.05, remaining))
+            else:
+                break
+        if not after_ns and time.monotonic() >= old["expires"]:
             raise ValueError("Pick plan expired. Observe and preview again.")
-        live = self.source.snapshot()
-        if (live["rgb_stamp_ns"] <= old["rgb_stamp_ns"] or live["depth_stamp_ns"] <= old["depth_stamp_ns"]):
-            raise RuntimeError("Wait for a newer RGB-D pair before executing this plan")
         previous, current = old["info"], live["info"]
         if (current.header.frame_id != previous.header.frame_id
                 or (current.width, current.height, tuple(current.k), tuple(current.d), current.distortion_model)
@@ -224,21 +243,26 @@ class PiperVisionPick:
             raise ValueError("Pick plan is missing, mismatched or expired. Preview again.")
         if self.last_transfer and self.last_transfer.get("recovery_required"):
             raise RuntimeError("Recover the arm and gripper on site before restarting this driver")
-        self.plan = self.observation = None
 
         def transfer(_action, _args):
             report = {"state": "running", "stage": "preflight", "plan_id": plan["id"],
-                      "holding_object_possible": False, "release_confirmed": False, "recovery_required": False}
+                      "observation_required": True, "holding_object_possible": False,
+                      "grasp_confirmed": False, "release_confirmed": False, "recovery_required": False}
             try:
-                return self.transfer.execute(self.runtime, plan, self.verify_scene, report)
+                return self.transfer.execute(self.runtime, plan, self.verify_scene, report,
+                                             recheck_before_descent=not self.wrist)
             except Exception as exc:
                 report.update(state="cancelled" if self.runtime.cancel.is_set() else "failed", error=str(exc))
-                raise
+                raise ActionFailure(str(exc), report) from exc
             finally:
                 with self.lock:
                     self.last_transfer = report
 
-        return run_async(self.runtime, NAME, "grab_to", args, perform_action=transfer)
+        response = run_async(self.runtime, NAME, "grab_to", args, perform_action=transfer, always_async=True)
+        # Only admitted actions consume a plan. The dispatch lock excludes
+        # another request until the reservation and this update are complete.
+        self.plan = self.observation = None
+        return response
 
     def dispatch(self, action, args):
         args = {key: value for key, value in args.items()
