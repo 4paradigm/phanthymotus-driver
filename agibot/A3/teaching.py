@@ -18,7 +18,8 @@ from agibot.A3.preview_pause import RecordingPreviewPause
 class Teach:
     MAX_TRAJECTORY_S = 600
     MAX_TRAJECTORY_POINTS = MAX_TRAJECTORY_S * 120 + 1
-    MAX_RECORD_FEEDBACK_GAP_NS = 75_000_000
+    MAX_RECORD_FEEDBACK_GAP_NS = 100_000_000
+    MAX_RECORDED_STEP_RAD = 0.30  # Preserve the displacement bound of 4 rad/s over 75 ms.
     MAX_PLAYBACK_FEEDBACK_GAP_NS = 30_000_000
     COMPLETION_TIMEOUT_S = 750
 
@@ -211,7 +212,8 @@ class Teach:
             if previous:
                 interval = stamp - previous[0]
                 if (interval <= 0 or round(interval * 1_000_000_000) > self.MAX_RECORD_FEEDBACK_GAP_NS
-                        or any(abs(new-old) > 4 * interval for new, old in zip(pose, previous[1]))):
+                        or any(abs(new-old) > min(4 * interval, self.MAX_RECORDED_STEP_RAD)
+                               for new, old in zip(pose, previous[1]))):
                     raise ValueError("invalid trajectory timing or speed")
             previous = stamp, pose
 

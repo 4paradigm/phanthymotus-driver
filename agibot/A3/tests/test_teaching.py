@@ -113,10 +113,11 @@ class TeachTests(unittest.TestCase):
     def test_recording_keeps_real_timestamps_with_jitter(self):
         self.done.set()
         self.feed_thread.join()
-        offsets = [0, 10_800_000, 18_800_000, 30_100_000, 95_100_000, 170_100_000]
+        offsets = [0, 10_800_000, 18_800_000, 98_800_000, 198_800_000]
+        deliveries = [0, 10_800_000, 18_800_000, 96_340_000, 196_340_000]
         self.card.frames = []
         origin = 1_796_708_000_000_000_000
-        with patch("agibot.A3.teaching.time.monotonic_ns", side_effect=offsets):
+        with patch("agibot.A3.teaching.time.monotonic_ns", side_effect=deliveries):
             for offset in offsets:
                 self.emit_feedback(origin + offset)
         self.assertEqual(self.card.sample_error, "")
@@ -128,7 +129,7 @@ class TeachTests(unittest.TestCase):
     def test_recording_rejects_gaps_in_source_or_delivery(self):
         self.done.set()
         self.feed_thread.join()
-        for source_gap, delivery_gap in ((75_000_001, 10_000_000), (10_000_000, 75_000_001)):
+        for source_gap, delivery_gap in ((100_000_001, 10_000_000), (10_000_000, 100_000_001)):
             with self.subTest(source_gap=source_gap, delivery_gap=delivery_gap):
                 self.card.sample = None
                 self.card.sample_error = ""
@@ -136,7 +137,7 @@ class TeachTests(unittest.TestCase):
                 with patch("agibot.A3.teaching.time.monotonic_ns", side_effect=[0, delivery_gap]):
                     self.emit_feedback(1_000_000_000)
                     self.emit_feedback(1_000_000_000 + source_gap)
-                self.assertIn("exceeds 75 ms", self.card.sample_error)
+                self.assertIn("exceeds 100 ms", self.card.sample_error)
                 self.assertIn("source", self.card.sample_error)
                 self.assertIn("delivery", self.card.sample_error)
                 self.assertEqual(len(self.card.frames), 1)
@@ -152,11 +153,15 @@ class TeachTests(unittest.TestCase):
 
     def test_playback_interpolates_across_allowed_recording_gap(self):
         target = [0.05] * 14
-        self.card.store(self.card.path("挥手"), [[0, self.pose], [0.075, target]], "test")
+        self.card.store(self.card.path("挥手"), [[0, self.pose], [0.100, target]], "test")
         play_id = self.call("play")["action_id"]
         self.assert_terminal(play_id, "completed", "play")
         self.assertEqual(self.commands[-1], target)
         self.assertTrue(any(0 < pose[0] < target[0] for pose in self.commands))
+
+    def test_longer_gap_does_not_allow_larger_position_jump(self):
+        with self.assertRaisesRegex(ValueError, "invalid trajectory timing or speed"):
+            self.card.store(self.card.path("jump"), [[0, self.pose], [0.100, [0.35] * 14]], "test")
 
     def test_roundtrip(self):
         relay = self.setup_preview_pause()
