@@ -239,6 +239,26 @@ class CameraStabilizer:
         return np.column_stack(((x*radial+2*p1*tx*ty+p2*(r2+2*tx*tx))*self._k[0, 0]+self._k[0, 2],
                                 (y*radial+p1*(r2+2*ty*ty)+2*p2*tx*ty)*self._k[1, 1]+self._k[1, 2]))
 
+    def _distort_render(self, points):
+        """Project render coordinates with float32 arithmetic.
+
+        The exact float64 path above remains the source of truth for geometry
+        checks and crop bounds.  Rendering only needs pixel precision, and
+        keeping this hot path in float32 avoids promoting a full 640x480 map
+        to float64 for every motion-compensated frame.
+        """
+        points = np.asarray(points, dtype=np.float32)
+        fx, fy = np.float32(self._k[0, 0]), np.float32(self._k[1, 1])
+        cx, cy = np.float32(self._k[0, 2]), np.float32(self._k[1, 2])
+        x = (points[:, 0]-cx)/fx
+        y = (points[:, 1]-cy)/fy
+        r2 = x*x+y*y
+        k1, k2, p1, p2, k3 = np.asarray(self._distortion, dtype=np.float32)
+        radial = 1+r2*(k1+r2*(k2+r2*k3))
+        tx, ty = (x, y) if self._lens_model == "brown_conrady" else (x*radial, y*radial)
+        return np.column_stack(((x*radial+2*p1*tx*ty+p2*(r2+2*tx*tx))*fx+cx,
+                                (y*radial+p1*(r2+2*ty*ty)+2*p2*tx*ty)*fy+cy))
+
     def _render(self, color, matrix):
         if np.array_equal(matrix, np.eye(3)):
             return color
@@ -254,7 +274,7 @@ class CameraStabilizer:
         crop[:2, 2] = (1-self._zoom)*self._center[:2]
         source = cv2.perspectiveTransform(
             self._lens_grid.reshape(-1, 1, 2), np.linalg.inv(matrix) @ crop).reshape(-1, 2)
-        source = self._distort(source).reshape(h, w, 2).astype(np.float32)
+        source = self._distort_render(source).reshape(h, w, 2)
         # Compose lens projection, crop and stabilization before sampling BGR.
         return cv2.remap(color, source, None, cv2.INTER_CUBIC)
 

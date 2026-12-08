@@ -935,6 +935,7 @@ def test_brown_compensation_uses_one_sampling_pass_and_keeps_all_pixels_inside_s
     remap, calls = cv2.remap, []
     def sampled(color, source, unused, interpolation):
         calls.append((color, source))
+        assert source.dtype == np.float32
         assert source.min() >= 2-1e-4
         assert np.all(source <= [317+1e-4, 237+1e-4])
         return remap(color, source, unused, interpolation)
@@ -970,9 +971,26 @@ def test_sdk_brown_variants_use_the_sdk_projection_and_round_trip(model):
         dy = y+2*intr["coeffs"][3]*x*y+intr["coeffs"][2]*(r2+2*y*y)
         reference.append([dx*intr["fx"]+intr["ppx"], dy*intr["fy"]+intr["ppy"]])
     distorted = st._distort(pixels)
+    rendered = st._distort_render(pixels)
     np.testing.assert_allclose(distorted, reference, atol=1e-9)
+    assert rendered.dtype == np.float32
+    np.testing.assert_allclose(rendered, distorted, atol=1e-3)
     np.testing.assert_allclose(st._undistort(distorted), pixels, atol=1e-6)
     assert st._calibrated_k
+
+
+@pytest.mark.parametrize("model", ["brown_conrady", "modified_brown_conrady", "inverse_brown_conrady"])
+def test_float32_render_projection_tracks_exact_projection_at_640x480(model):
+    intr = dict(brown_intrinsics(), width=640, height=480, fx=603.7, fy=598.2,
+                ppx=323.2, ppy=234.7, model=model)
+    st = CameraStabilizer(intr)
+    st.process(np.zeros((480, 640, 3), np.uint8), None, 0)
+    rng = np.random.default_rng(2026)
+    pixels = np.column_stack((rng.uniform(0, 639, 10000), rng.uniform(0, 479, 10000)))
+    exact = st._distort(pixels)
+    rendered = st._distort_render(pixels)
+    assert rendered.dtype == np.float32
+    assert np.max(np.abs(exact-rendered)) < 1e-3
 
 
 def test_distorted_motion_does_not_apply_phase_correlation_in_the_wrong_pixel_coordinates(monkeypatch):
