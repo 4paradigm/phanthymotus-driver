@@ -259,6 +259,7 @@ class CameraRgbCard:
         while not self.stopping.is_set():
             try:
                 self._read_stream()
+            # OSError includes the built-in TimeoutError and InterruptedError.
             except (OSError, EOFError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 if not self.stopping.is_set():
                     self._clear_frame(str(exc) or type(exc).__name__)

@@ -119,6 +119,7 @@ class CameraLifecycleTest(unittest.TestCase):
         card.data_lock = Lock()
         card.stopping = Event()
         card.last_frame = time.monotonic()
+        card.dimensions = (640, 464)
 
         with patch.object(card.stopping, "wait", return_value=False) as backoff:
             def read_frame():
@@ -126,13 +127,16 @@ class CameraLifecycleTest(unittest.TestCase):
                     raise TimeoutError("camera read timed out")
                 self.assertEqual(card.error, "camera read timed out")
                 self.assertIsNone(card.last_frame)
+                self.assertEqual(card.dimensions, (None, None))
                 card.stopping.set()
+                raise InterruptedError
 
             card._read_stream = read_frame
             card._stream()
 
-        backoff.assert_called_once()
+        backoff.assert_called_once_with(1)
         self.assertTrue(card.stopping.is_set())
+        self.assertEqual(card.error, "camera read timed out")
 
     def test_stop_uses_one_worker_deadline(self):
         card = CameraRgbCard.__new__(CameraRgbCard)
