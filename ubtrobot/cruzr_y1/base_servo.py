@@ -46,7 +46,8 @@ class BaseServoPlugin:
         self.owner=None
         self.topic=''
         self.dry_run=config.get('dry_run',True)
-        if type(self.dry_run) is not bool:raise ValueError('dry_run_must_be_boolean')
+        if type(self.dry_run) is not bool:
+            raise ValueError('dry_run_must_be_boolean')
         self.output=ZERO
         self.deadline=0
         self.last_apply=0
@@ -70,13 +71,18 @@ class BaseServoPlugin:
             'dry_run':{'type':'boolean','default':self.dry_run,'scope':'shared','description':'true/false；true 空跑，false 实际控制底盘，仅停止后可修改。'}}})
         return out
 
-    def start(self):return {'state':'idle'}
-    def stop(self):return self.dispatch('stop',{})
+    def start(self):
+        return {'state':'idle'}
+    def stop(self):
+        return self.dispatch('stop',{})
 
     def _new_sink(self):
-        self.output=ZERO;self.deadline=0;self.last_submit=0
+        self.output=ZERO
+        self.deadline=0
+        self.last_submit=0
         if hasattr(self,'inbox_lock'):
-            with self.inbox_lock:self.inbox=None
+            with self.inbox_lock:
+                self.inbox=None
         self.barrier=time.time()*1000
         self.sink=ControlSink(self.raw,lambda values,gripper:None,on_watchdog=self._hold,on_abort=self._hold,
                               max_ttl_ms=500,future_tolerance_ms=50,require_observation=True,
@@ -86,9 +92,11 @@ class BaseServoPlugin:
     def _hold(self):
         # ControlSink invokes this under the control lock. Only mutate local
         # state here: no callback can block pause/stop behind a vendor RPC.
-        self.output=ZERO;self.deadline=0
+        self.output=ZERO
+        self.deadline=0
         self.hold_pending = bool(self.owner and not self.dry_run and self.hardware_active)
-        if self.sink:self.sink.rebase(ZERO)
+        if self.sink:
+            self.sink.rebase(ZERO)
 
     def _flush_hold(self):
         # One I/O lane prevents a late host drive call overtaking our brake.
@@ -98,13 +106,17 @@ class BaseServoPlugin:
         try:
             with self.lock:
                 needed = self.hold_pending or bool(self.owner and self.hardware_active and not self.dry_run)
-            if not needed:return
+            if not needed:
+                return
             self.worker.call('chassis.stop',if_driver_owned=True)
             confirmed=self.worker.call('chassis.status').get('moving') is False
             with self.lock:
                 self.stop_confirmed=confirmed
-                if confirmed:self.hardware_active=False;self.hold_pending=False
-            if not confirmed:raise RuntimeError('base_servo_physical_stop_unconfirmed')
+                if confirmed:
+                    self.hardware_active=False
+                    self.hold_pending=False
+            if not confirmed:
+                raise RuntimeError('base_servo_physical_stop_unconfirmed')
         finally:
             self.io_lock.release()
 
@@ -116,32 +128,42 @@ class BaseServoPlugin:
             raise RuntimeError('base_servo_vendor_admission_denied')
 
     def _receive(self,message):
-        if len(message.data)>65536:return
+        if len(message.data)>65536:
+            return
         try:raw=json.loads(message.data)
         except (ValueError,TypeError):return
         # Callback never performs hardware I/O or waits behind a slow RPC.
-        with self.inbox_lock:self.inbox=(raw,time.monotonic())
+        with self.inbox_lock:
+            self.inbox=(raw,time.monotonic())
 
     def _tick(self):
         command=None
         with self.lock:
-            if not self.running or self.paused:return
+            if not self.running or self.paused:
+                return
             item=None
             if time.monotonic()*1000-self.last_submit>=1000/self.raw['rate']['expected_hz']:
-                with self.inbox_lock:item,self.inbox=self.inbox,None
+                with self.inbox_lock:
+                    item,self.inbox=self.inbox,None
             if item:
                 self.last_submit=time.monotonic()*1000
-                raw,_receipt=item;self.received+=1
-                out=self.sink.submit(raw);self.last={'verdict':out.verdict.value,'reason':out.reason}
+                raw,_receipt=item
+                self.received+=1
+                out=self.sink.submit(raw)
+                self.last={'verdict':out.verdict.value,'reason':out.reason}
                 if out.applied:
-                    self.output=out.values;self.deadline=out.expires_at_ms;self.applied+=1
+                    self.output=out.values
+                    self.deadline=out.expires_at_ms
+                    self.applied+=1
                 else:self.rejected+=1
             self.sink.tick()
             now=time.monotonic()*1000
-            if self.deadline and now>=self.deadline:self._hold()
+            if self.deadline and now>=self.deadline:
+                self._hold()
             if self.deadline and now-self.last_apply>=1000/self.raw['rate']['max_hz']:
                 if not self.dry_run:
-                    if not any(self.output):self._hold()
+                    if not any(self.output):
+                        self._hold()
                     else:command=(self.output,self.deadline)
                 self.last_apply=now
             pending=self.hold_pending
@@ -152,8 +174,10 @@ class BaseServoPlugin:
                 with self.lock:
                     values,deadline=command
                     now=time.monotonic()*1000
-                    if not self.running or self.paused or self.event.is_set() or now>=deadline:return
-                    self.hardware_active=True;self.stop_confirmed=False
+                    if not self.running or self.paused or self.event.is_set() or now>=deadline:
+                        return
+                    self.hardware_active=True
+                    self.stop_confirmed=False
                 self.worker.call('chassis.drive',vx=values[0],vy=values[1],wz=values[5],watchdog_ms=100,
                                  expires_wall_ms=time.time()*1000+(deadline-now))
             finally:
@@ -161,30 +185,41 @@ class BaseServoPlugin:
 
     def _run(self):
         try:
-            while not self.event.wait(.02):self._tick()
+            while not self.event.wait(.02):
+                self._tick()
         except Exception as exc:
             with self.lock:
-                self.error=str(exc);self.paused=True;self._hold()
+                self.error=str(exc)
+                self.paused=True
+                self._hold()
             try:self._flush_hold()
             except Exception as stop_error:
-                with self.lock:self.error+='; '+str(stop_error)
+                with self.lock:
+                    self.error+='; '+str(stop_error)
 
     def _halt(self,stop):
         with self.lock:
             self.paused=True
-            if stop:self.running=False;self.event.set()
+            if stop:
+                self.running=False
+                self.event.set()
             self._hold()
             subscription=self.subscription if stop else None
-            if stop:self.subscription=None
-        if subscription is not None:self.node.destroy_subscription(subscription)
+            if stop:
+                self.subscription=None
+        if subscription is not None:
+            self.node.destroy_subscription(subscription)
         self._flush_hold()
         if self.thread:
             self.thread.join(timeout=.2)
-            if self.thread.is_alive() and stop:raise RuntimeError('base_servo_thread_stop_unconfirmed')
-            if stop:self.thread=None
+            if self.thread.is_alive() and stop:
+                raise RuntimeError('base_servo_thread_stop_unconfirmed')
+            if stop:
+                self.thread=None
         with self.lock:
             if self.owner:
-                self.gate.release(self.owner);self.owner=None
+                self.gate.release(self.owner)
+                self.owner=None
         return {'state':'idle' if stop else 'paused','terminal_confirmed':self.stop_confirmed}
 
     def dispatch(self,action,args):
@@ -196,36 +231,50 @@ class BaseServoPlugin:
         with self.lifecycle:
             try:
                 if action=='config':
-                    if self.running or self.owner or self.hardware_active:raise ValueError('stop_before_servo_config')
-                    if type(args.get('dry_run')) is not bool:raise ValueError('dry_run_must_be_boolean')
-                    self.dry_run=args['dry_run'];return {'state':'idle','dry_run':self.dry_run}
-                if action in ('stop','pause'):return self._halt(action=='stop')
+                    if self.running or self.owner or self.hardware_active:
+                        raise ValueError('stop_before_servo_config')
+                    if type(args.get('dry_run')) is not bool:
+                        raise ValueError('dry_run_must_be_boolean')
+                    self.dry_run=args['dry_run']
+                    return {'state':'idle','dry_run':self.dry_run}
+                if action in ('stop','pause'):
+                    return self._halt(action=='stop')
                 if action=='resume':
                     with self.lock:
-                        if not self.running or not self.paused:raise RuntimeError('pause_active_servo_before_resume')
+                        if not self.running or not self.paused:
+                            raise RuntimeError('pause_active_servo_before_resume')
                         if self.owner or self.hardware_active:
                             raise RuntimeError('confirm_stop_before_servo_resume')
                     if not self.dry_run:
-                        self.gate.claim('cruzr_servo');self.owner='cruzr_servo'
+                        self.gate.claim('cruzr_servo')
+                        self.owner='cruzr_servo'
                         try:self._admit(args)
                         except Exception:
-                            self.gate.release(self.owner);self.owner=None
+                            self.gate.release(self.owner)
+                            self.owner=None
                             raise
                     with self.lock:
-                        self._new_sink();self.paused=False;self.error=None
+                        self._new_sink()
+                        self.paused=False
+                        self.error=None
                         if not self.thread or not self.thread.is_alive():
-                            self.thread=threading.Thread(target=self._run,daemon=True);self.thread.start()
+                            self.thread=threading.Thread(target=self._run,daemon=True)
+                            self.thread.start()
                     return {'state':'ready'}
-                if action!='start':raise ValueError('unknown_base_servo_action')
+                if action!='start':
+                    raise ValueError('unknown_base_servo_action')
                 topic=args.get('input_topic','/actucore/navi/cmd')
                 if not isinstance(topic,str) or not re.fullmatch(r'/[A-Za-z_][A-Za-z0-9_/]*',topic) or '//' in topic:
                     raise ValueError('absolute_input_topic_required')
-                if self.running or self.owner:self._halt(True)
+                if self.running or self.owner:
+                    self._halt(True)
                 dry=args.get('dry_run',self.dry_run)
-                if type(dry) is not bool:raise ValueError('dry_run_must_be_boolean')
+                if type(dry) is not bool:
+                    raise ValueError('dry_run_must_be_boolean')
                 self.dry_run=dry
                 if not dry:
-                    self.gate.claim('cruzr_servo');self.owner='cruzr_servo'
+                    self.gate.claim('cruzr_servo')
+                    self.owner='cruzr_servo'
                     self._admit(args)
                 with self.lock:
                     from rclpy.node import Node
@@ -234,11 +283,17 @@ class BaseServoPlugin:
                     if self.node is None:
                         self.node=Node('cruzr_base_servo',namespace=self.namespace,context=self.ros2.ctx_core)
                         self.ros2.executor_core.add_node(self.node)
-                    self.inbox_lock=threading.Lock();self.inbox=None
-                    self._new_sink();self.topic=topic;self.error=None;self.paused=False;self.running=True
+                    self.inbox_lock=threading.Lock()
+                    self.inbox=None
+                    self._new_sink()
+                    self.topic=topic
+                    self.error=None
+                    self.paused=False
+                    self.running=True
                     self.event=threading.Event()
                     self.subscription=self.node.create_subscription(String,topic,self._receive,qos_profile_sensor_data)
-                    self.thread=threading.Thread(target=self._run,daemon=True);self.thread.start()
+                    self.thread=threading.Thread(target=self._run,daemon=True)
+                    self.thread.start()
                 return {'state':'ready','input_topic':topic,'dry_run':dry,'control_interface':self.raw}
             except Exception as exc:
                 self.error=str(exc)

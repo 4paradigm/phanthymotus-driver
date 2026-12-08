@@ -18,9 +18,11 @@ class MapTags:
         from pathlib import Path
         self.path=Path(path)
         self.tags=json.loads(self.path.read_text()) if self.path.exists() else {}
-        if not isinstance(self.tags,dict):raise ValueError('invalid_spatial_tags_file')
+        if not isinstance(self.tags,dict):
+            raise ValueError('invalid_spatial_tags_file')
 
-    def list(self,uuid):return list(self.tags.get(uuid,[]))
+    def list(self,uuid):
+        return list(self.tags.get(uuid,[]))
 
     def save(self,uuid,tags):
         import json
@@ -31,10 +33,13 @@ class MapTags:
         fd,name=tempfile.mkstemp(prefix='.y1-tags-',dir=self.path.parent)
         try:
             with os.fdopen(fd,'w') as f:
-                json.dump(updated,f,ensure_ascii=False,allow_nan=False);f.flush();os.fsync(f.fileno())
+                json.dump(updated,f,ensure_ascii=False,allow_nan=False)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(name,self.path)
         finally:
-            if os.path.exists(name):os.unlink(name)
+            if os.path.exists(name):
+                os.unlink(name)
         self.tags=updated
 
 
@@ -54,7 +59,8 @@ class SpatialBackend:
         # Mapper, Localizer and MapRepository all share SLAM's port 3005.
         return self.rpc.call('navigator' if service=='Navigator' else 'slam',PREFIX+service,method,args)
 
-    def maps(self):return self.invoke('MapRepository','FindAllMaps').get('value',[])
+    def maps(self):
+        return self.invoke('MapRepository','FindAllMaps').get('value',[])
 
     def saved_grid(self,params):
         import re
@@ -66,12 +72,15 @@ class SpatialBackend:
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',uuid):
             raise ValueError('invalid_saved_map_uuid')
         path='/download/image/'+uuid+'.png'
-        if m.get('base_map')!=path:raise ValueError('unverified_saved_map_image_path')
+        if m.get('base_map')!=path:
+            raise ValueError('unverified_saved_map_image_path')
         class NoRedirect(HTTPRedirectHandler):
-            def redirect_request(self,*args,**kwargs):return None
+            def redirect_request(self,*args,**kwargs):
+                return None
         with build_opener(ProxyHandler({}),NoRedirect()).open('http://192.168.1.4:8080'+path,timeout=2) as response:
             raw=response.read(8*1024*1024+1)
-        if len(raw)>8*1024*1024:raise ValueError('saved_map_image_too_large')
+        if len(raw)>8*1024*1024:
+            raise ValueError('saved_map_image_too_large')
         with Image.open(BytesIO(raw)) as image:
             if image.format!='PNG' or image.size!=(m['w'],m['h']) or image.width*image.height>4_000_000:
                 raise ValueError('saved_map_image_geometry_mismatch')
@@ -94,12 +103,14 @@ class SpatialBackend:
 
     def wait_mode(self,expected):
         for _ in range(10):
-            if self.chassis()['mode']==expected:return
+            if self.chassis()['mode']==expected:
+                return
             time.sleep(.1)
         raise RuntimeError('mapping_chassis_mode_transition_unconfirmed')
 
     def restore_mode(self):
-        if not self.mapping_restore_pending:return 'unchanged'
+        if not self.mapping_restore_pending:
+            return 'unchanged'
         current=self.chassis()['mode']
         if current!=FREE:
             # Do not overwrite a subsequent mode change by another operator.
@@ -115,9 +126,11 @@ class SpatialBackend:
         maps=self.maps()
         uuid=params.get('map_uuid')
         name=params.get('map_name')
-        if not uuid and not name:uuid=self.invoke('MapRepository','GetActiveMapUuid').get('value')
+        if not uuid and not name:
+            uuid=self.invoke('MapRepository','GetActiveMapUuid').get('value')
         matches=[m for m in maps if m.get('uuid')==uuid] if uuid else [m for m in maps if m.get('name')==name]
-        if len(matches)!=1:raise ValueError('map_missing_or_ambiguous; select map_uuid or unique map_name')
+        if len(matches)!=1:
+            raise ValueError('map_missing_or_ambiguous; select map_uuid or unique map_name')
         return matches[0]
 
     def idle(self):
@@ -160,32 +173,42 @@ class SpatialBackend:
             if action=='list_maps':
                 return {'maps':[{k:m.get(k) for k in ('uuid','name','w','h','resolution','created_at','updated_at')} for m in self.maps()]}
             if action=='resolve_map':
-                m=self.find(params);return {'map_uuid':m['uuid'],'map_name':m.get('name')}
-            if action=='saved_grid':return self.saved_grid(params)
+                m=self.find(params)
+                return {'map_uuid':m['uuid'],'map_name':m.get('name')}
+            if action=='saved_grid':
+                return self.saved_grid(params)
             if action=='visual_map':
                 active=self.invoke('MapRepository','GetActiveMapUuid').get('value')
                 maps=self.maps()
                 uuid=params.get('map_uuid') or active
                 matches=[m for m in maps if m.get('uuid')==uuid]
-                if uuid and len(matches)!=1:raise ValueError('map_missing_or_ambiguous')
+                if uuid and len(matches)!=1:
+                    raise ValueError('map_missing_or_ambiguous')
                 m=matches[0] if matches else None
                 return {'active_map_uuid':active,
                         'map':{k:m.get(k) for k in ('uuid','name','w','h','resolution','origin','markers','virtual_walls')} if m else None,
                         'maps':[{k:v.get(k) for k in ('uuid','name')} for v in maps],
                         'tags':self.tags.list(uuid) if uuid and self.tags else []}
             if action in ('start_mapping','stop_mapping','load_map','delete_map','tag_place','untag_place'):
-                if params.get('confirm') is not True:raise ValueError('confirm=true required for map mutation')
+                if params.get('confirm') is not True:
+                    raise ValueError('confirm=true required for map mutation')
             if action=='start_mapping':
                 self.idle()
-                if self.mapping_owned:raise RuntimeError('mapping_already_owned')
+                if self.mapping_owned:
+                    raise RuntimeError('mapping_already_owned')
                 state=self.invoke('Mapper','GetStatus').get('value',{}).get('state')
-                if state!='MAPPING_STATE_IDLE':raise RuntimeError('factory_mapper_busy_or_unknown')
+                if state!='MAPPING_STATE_IDLE':
+                    raise RuntimeError('factory_mapper_busy_or_unknown')
                 name=params.get('map_name')
-                if not isinstance(name,str) or not name.strip() or len(name)>128:raise ValueError('map_name_required')
+                if not isinstance(name,str) or not name.strip() or len(name)>128:
+                    raise ValueError('map_name_required')
                 original=self.chassis()['mode']
                 # Mark before RPC: a timeout may already have changed the robot.
-                self.mapping_owned=True;self.mapping_name=name;self.mapping_uuid=None
-                self.mapping_original_mode=original;self.mapping_saved=None
+                self.mapping_owned=True
+                self.mapping_name=name
+                self.mapping_uuid=None
+                self.mapping_original_mode=original
+                self.mapping_saved=None
                 self.invoke('Mapper','StartMapping',{'options':{}})
                 if original!=FREE:
                     # A timeout can still release the brake; retain the restore
@@ -196,7 +219,8 @@ class SpatialBackend:
                 return {'state':'mapping','mapping_owned':True,'chassis_mode':FREE,
                         'original_chassis_mode':original}
             if action=='stop_mapping':
-                if not self.mapping_owned:raise RuntimeError('cannot_complete_another_clients_mapping')
+                if not self.mapping_owned:
+                    raise RuntimeError('cannot_complete_another_clients_mapping')
                 self.chassis()  # Do not apply brakes/park while still being pushed.
                 if self.mapping_saved is None:
                     self.invoke('Mapper','CompleteMapping')
@@ -204,7 +228,8 @@ class SpatialBackend:
                     if status.get('state') not in ('MAPPING_STATE_IDLE','MAPPING_STATE_COMPLETED'):
                         return {'state':'saving','terminal_confirmed':False,'status':status}
                     uuid=status.get('map_uuid')
-                    if not uuid:raise RuntimeError('mapping_saved_map_uuid_missing; outcome_unknown')
+                    if not uuid:
+                        raise RuntimeError('mapping_saved_map_uuid_missing; outcome_unknown')
                     if self.mapping_uuid and uuid!=self.mapping_uuid:
                         raise RuntimeError('saved_map_uuid_differs_from_mapping_tags; tag_frame_unconfirmed')
                     saved=self.find({'map_uuid':uuid})
@@ -213,11 +238,14 @@ class SpatialBackend:
                     self.mapping_saved={'map_uuid':uuid,'map_name':saved['name']}
                 restored=self.restore_mode()
                 result={**self.mapping_saved,'chassis_mode_restore':restored}
-                self.mapping_owned=False;self.mapping_name=None;self.mapping_uuid=None
+                self.mapping_owned=False
+                self.mapping_name=None
+                self.mapping_uuid=None
                 return {'state':'ready','terminal_confirmed':True,**result}
             if action=='load_map':
                 self.idle()
-                if self.mapping_owned:raise RuntimeError('complete_mapping_before_load')
+                if self.mapping_owned:
+                    raise RuntimeError('complete_mapping_before_load')
                 m=self.find(params)
                 self.invoke('MapRepository','SaveDefaultMapUuid',{'uuid':m['uuid']})
                 # Changing default is a load request, not proof of active localization.
@@ -229,7 +257,8 @@ class SpatialBackend:
                 # MAP_LOADING may contain uninitialized numeric pose fields on this firmware.
                 if loc.get('state')!='LOCALIZATION_STATE_TRACKING':
                     return {'available':False,'localization_state':loc.get('state')}
-                pose=loc.get('pose',{});point=pose.get('position',{})
+                pose=loc.get('pose',{})
+                point=pose.get('position',{})
                 values=[point.get('x'),point.get('y'),pose.get('rotation')]
                 if not loc.get('map_uuid') or any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or abs(v)>1e6 for v in values):
                     return {'available':False,'reason':'invalid_localization_pose_or_map'}
@@ -238,31 +267,39 @@ class SpatialBackend:
             if action=='delete_map':
                 self.idle()
                 active=self.invoke('MapRepository','GetActiveMapUuid').get('value')
-                if self.mapping_owned or m['uuid']==active:raise RuntimeError('cannot_delete_active_or_mapping_map')
+                if self.mapping_owned or m['uuid']==active:
+                    raise RuntimeError('cannot_delete_active_or_mapping_map')
                 self.invoke('MapRepository','DeleteMapByUuids',{'uuids':[m['uuid']]})
                 return {'deleted':m['uuid']}
-            if action=='list_tags':return {'map_uuid':m['uuid'],'tags':self.tags.list(m['uuid']),'storage':'jetson_driver'}
+            if action=='list_tags':
+                return {'map_uuid':m['uuid'],'tags':self.tags.list(m['uuid']),'storage':'jetson_driver'}
             if action=='resolve_tag':
                 tags=[t for t in self.tags.list(m['uuid']) if t.get('name')==params.get('tag_name')]
-                if len(tags)!=1:raise ValueError('tag_missing_or_ambiguous')
-                t=tags[0];return {'map_uuid':m['uuid'],'x':t['position']['x'],'y':t['position']['y'],'yaw':t.get('rotation',0)}
+                if len(tags)!=1:
+                    raise ValueError('tag_missing_or_ambiguous')
+                t=tags[0]
+                return {'map_uuid':m['uuid'],'x':t['position']['x'],'y':t['position']['y'],'yaw':t.get('rotation',0)}
             if action in ('tag_place','untag_place'):
                 name=params.get('name')
-                if not isinstance(name,str) or not name.strip() or len(name)>128:raise ValueError('tag_name_required')
+                if not isinstance(name,str) or not name.strip() or len(name)>128:
+                    raise ValueError('tag_name_required')
                 tags=self.tags.list(m['uuid'])
                 if action=='tag_place':
-                    if any(t.get('name')==name for t in tags):raise ValueError('tag_exists; remove explicitly first')
+                    if any(t.get('name')==name for t in tags):
+                        raise ValueError('tag_exists; remove explicitly first')
                     pose=params.get('pose')
                     if self.mapping_owned and pose is not None:
                         raise ValueError('mapping_tags_require_measured_pose')
                     if pose is None:
                         current=self.call('spatial.get_pose',{})
-                        if not current.get('available') or current.get('map_uuid')!=m['uuid']:raise RuntimeError('fresh_localized_pose_for_selected_map_required')
+                        if not current.get('available') or current.get('map_uuid')!=m['uuid']:
+                            raise RuntimeError('fresh_localized_pose_for_selected_map_required')
                         pose=current['pose']
                     tags.append({'id':uuid4().hex,'name':name,'description':params.get('description',''),
                                  'position':pose['position'],'rotation':pose['rotation']})
                 else:
-                    if sum(t.get('name')==name for t in tags)!=1:raise ValueError('tag_missing_or_ambiguous')
+                    if sum(t.get('name')==name for t in tags)!=1:
+                        raise ValueError('tag_missing_or_ambiguous')
                     tags=[t for t in tags if t.get('name')!=name]
                 self.tags.save(m['uuid'],tags)
                 return {'map_uuid':m['uuid'],'tags':tags}

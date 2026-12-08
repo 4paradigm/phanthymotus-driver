@@ -60,6 +60,7 @@ def display_fields(value, prefix=''):
         if value and all(type(v) in (int,float) and v == 0 for v in value):
             out[prefix] = list(value)
         else:
-            for i,item in enumerate(value):out.update(display_fields(item,prefix+'_'+str(i)))
+            for i,item in enumerate(value):
+                out.update(display_fields(item,prefix+'_'+str(i)))
     else:out[prefix] = value
     return out

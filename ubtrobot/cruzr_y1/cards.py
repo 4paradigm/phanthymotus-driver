@@ -131,9 +131,11 @@ class LocoStatePlugin(_JsonSensorPlugin):
         pose_timing = source_timing(localization) if localized else timing
         if time.monotonic()-self._chassis_at >= .5:
             try:
-                self._chassis_status=self._worker.call('chassis.status');self._chassis_error=None
+                self._chassis_status=self._worker.call('chassis.status')
+                self._chassis_error=None
             except Exception as exc:
-                self._chassis_status={};self._chassis_error=type(exc).__name__
+                self._chassis_status={}
+                self._chassis_error=type(exc).__name__
             self._chassis_at=time.monotonic()
         self._display = {"timestamp_ms": pose_timing['stamp_ns'] // 1_000_000,
                          "timing": pose_timing, "odom_timing": timing, "frame_id": frame,
@@ -316,17 +318,21 @@ class BaseDrivePlugin:
                     return {"state": "moving", "action_id": ident}
                 if action == 'move_relative':
                     with self.gate.lock:
-                        if self.gate.owner:raise ValueError('base_busy:'+self.gate.owner)
+                        if self.gate.owner:
+                            raise ValueError('base_busy:'+self.gate.owner)
                     x,y,yaw = [_finite_number(args.get(k),k) for k in ('x','y','yaw')]
-                    if math.hypot(x,y)>5 or abs(yaw)>180:raise ValueError('relative_target_exceeds_5m_or_180deg')
+                    if math.hypot(x,y)>5 or abs(yaw)>180:
+                        raise ValueError('relative_target_exceeds_5m_or_180deg')
                     speed=args.get('speed','low')
-                    if speed not in ('low','medium','high'):raise ValueError('invalid_speed_preset')
+                    if speed not in ('low','medium','high'):
+                        raise ValueError('invalid_speed_preset')
                     self._relative_frame=None
                     initial=self._odom_pose()
                     px,py,pa=initial
                     target=(px+math.cos(pa)*x-math.sin(pa)*y,py+math.sin(pa)*x+math.cos(pa)*y,pa+math.radians(yaw))
                     ident,cancelled='cruzr_move_'+uuid4().hex,threading.Event()
-                    self.gate.claim(ident);self._active=(ident,cancelled)
+                    self.gate.claim(ident)
+                    self._active=(ident,cancelled)
                     threading.Thread(target=self._relative,args=(ident,cancelled,target,speed),daemon=True).start()
                     return {'state':'moving','action_id':ident}
                 if action == 'start':
@@ -371,15 +377,18 @@ class BaseDrivePlugin:
     def _odom_pose(self):
         raw=self._worker.call('chassis.odometry')
         frame=(raw.get('header') or {}).get('frame_id') or raw.get('frame_id')
-        if not isinstance(frame,str) or not frame:raise ValueError('odometry_frame_required')
+        if not isinstance(frame,str) or not frame:
+            raise ValueError('odometry_frame_required')
         previous=getattr(self,'_relative_frame',None)
-        if previous is not None and previous != frame:raise ValueError('odometry_frame_changed')
+        if previous is not None and previous != frame:
+            raise ValueError('odometry_frame_changed')
         self._relative_frame=frame
         pose=(raw.get('pose') or {}).get('pose') or {}
         p,q=pose.get('position') or {},pose.get('orientation') or {}
         x,y=[_finite_number(p.get(k),k) for k in ('x','y')]
         qx,qy,qz,qw=[_finite_number(q.get(k),k) for k in ('x','y','z','w')]
-        if abs(qx*qx+qy*qy+qz*qz+qw*qw-1)>.05:raise ValueError('invalid_odometry_orientation')
+        if abs(qx*qx+qy*qy+qz*qz+qw*qw-1)>.05:
+            raise ValueError('invalid_odometry_orientation')
         return x,y,math.atan2(2*(qw*qz+qx*qy),1-2*(qy*qy+qz*qz))
 
     def _relative(self,ident,cancelled,target,speed):
@@ -389,19 +398,23 @@ class BaseDrivePlugin:
         try:
             deadline=time.monotonic()+120
             stable_since=None
-            best_distance=float('inf');last_progress=time.monotonic()
+            best_distance=float('inf')
+            last_progress=time.monotonic()
             while not cancelled.is_set():
                 x,y,yaw=self._odom_pose()
                 dx,dy=target[0]-x,target[1]-y
                 angle=math.atan2(math.sin(target[2]-yaw),math.cos(target[2]-yaw))
                 distance=math.hypot(dx,dy)+abs(angle)*.2
                 if distance < best_distance-.005:
-                    best_distance=distance;last_progress=time.monotonic()
-                if time.monotonic()-last_progress>8:raise TimeoutError('relative_move_stalled')
+                    best_distance=distance
+                    last_progress=time.monotonic()
+                if time.monotonic()-last_progress>8:
+                    raise TimeoutError('relative_move_stalled')
                 if math.hypot(dx,dy)<=.02 and abs(angle)<=math.radians(1):
                     stable_since=stable_since or time.monotonic()
                     velocity={'vx':0.,'vy':0.,'wz':0.}
-                    if time.monotonic()-stable_since>=.5:break
+                    if time.monotonic()-stable_since>=.5:
+                        break
                 else:
                     stable_since=None
                     scale=min(1.,linear/max(math.hypot(dx,dy),1e-9))
@@ -409,13 +422,15 @@ class BaseDrivePlugin:
                     velocity={'vx':math.cos(yaw)*wx+math.sin(yaw)*wy,
                               'vy':-math.sin(yaw)*wx+math.cos(yaw)*wy,
                               'wz':max(-angular,min(angular,angle))}
-                if time.monotonic()>deadline:raise TimeoutError('relative_move_timeout')
+                if time.monotonic()>deadline:
+                    raise TimeoutError('relative_move_timeout')
                 self._drive(ident, cancelled, velocity)
                 cancelled.wait(self._watchdog_ms/3000.)
             self._stop_hardware(ident)
             until=time.monotonic()+5
             while self._worker.call('chassis.status').get('moving') is not False:
-                if time.monotonic()>until:raise RuntimeError('stop_not_confirmed')
+                if time.monotonic()>until:
+                    raise RuntimeError('stop_not_confirmed')
                 time.sleep(.05)
             status='cancelled' if cancelled.is_set() else 'completed'
             result={'target':{'x_m':target[0],'y_m':target[1],'yaw_deg':math.degrees(target[2])}}
@@ -426,7 +441,8 @@ class BaseDrivePlugin:
             except Exception:pass
         finally:
             with self._lock:
-                if self._active and self._active[0] == ident:self._active=None
+                if self._active and self._active[0] == ident:
+                    self._active=None
             self.notify(ident,status,result,'base_drive')
 
 

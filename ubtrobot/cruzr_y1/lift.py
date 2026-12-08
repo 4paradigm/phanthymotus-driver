@@ -22,7 +22,9 @@ class LiftPlugin:
             self.low, self.high = low, high
         except (OSError, ValueError, KeyError, SyntaxError) as exc:
             self.limit_error = str(exc)
-        self.lock, self.active, self.cancelled = threading.RLock(), None, threading.Event()
+        self.lock = threading.RLock()
+        self.active = None
+        self.cancelled = threading.Event()
         self.latest = None
         self.monitoring = False
         self.home_position = config.get("home_position_m",0.)

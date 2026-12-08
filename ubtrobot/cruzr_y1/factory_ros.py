@@ -46,7 +46,10 @@ class Subscription:
         self.max_age = max_age
         self.throttle_ms = throttle_ms
         self.lock, self.stop_event = threading.Lock(), threading.Event()
-        self.latest, self.received, self.ws, self.thread = None, None, None, None
+        self.latest = None
+        self.received = None
+        self.ws = None
+        self.thread = None
         self.error = 'waiting_for_factory_stream'
         self.info = None
 
@@ -90,7 +93,9 @@ class Subscription:
                         stamp = value.get('timing', {}).get('source_stamp_ns')
                         if stamp is not None and old_stamp is not None and stamp <= old_stamp:
                             continue
-                        self.latest, self.received, self.error = value, time.monotonic(), ''
+                        self.latest = value
+                        self.received = time.monotonic()
+                        self.error = ''
             except Exception as exc:
                 with self.lock:
                     self.error = type(exc).__name__
@@ -98,7 +103,9 @@ class Subscription:
                 if ws is not None:
                     ws.close()
                 with self.lock:
-                    self.ws, self.latest, self.received = None, None, None
+                    self.ws = None
+                    self.latest = None
+                    self.received = None
             self.stop_event.wait(1)
 
     def snapshot(self):

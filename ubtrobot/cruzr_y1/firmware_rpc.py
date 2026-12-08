@@ -83,7 +83,8 @@ class FirmwareRpc:
             value.ok.ClearField('data')
         result = self.json.MessageToDict(value, preserving_proto_field_name=True,
                                          always_print_fields_with_no_presence=True)
-        if data is not None:result['ok']['data'] = data
+        if data is not None:
+            result['ok']['data'] = data
         return result
 
     def close(self):

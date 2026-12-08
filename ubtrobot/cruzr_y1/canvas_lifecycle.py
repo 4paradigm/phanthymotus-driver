@@ -30,7 +30,8 @@ class CanvasCard:
             if action == 'stop':
                 result = self.card.dispatch(action, args) if self.started else {'state': 'idle'}
                 if result.get('state') != 'error':
-                    if args.get('instance_id'): self.instances.discard(args['instance_id'])
+                    if args.get('instance_id'):
+                        self.instances.discard(args['instance_id'])
                     else: self.instances.clear()
                     self.started = bool(self.instances)
                 return result

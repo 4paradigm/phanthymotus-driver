@@ -125,7 +125,9 @@ def map_geometry(robot_map, grid=None):
             error = type(exc).__name__ + ': invalid_occupancy_grid'
         try:
             origin = robot_map['origin']
-            x, y, resolution = number(origin['x']), number(origin['y']), number(robot_map['resolution'])
+            x = number(origin['x'])
+            y = number(origin['y'])
+            resolution = number(robot_map['resolution'])
             width, height = number(robot_map['w'])*resolution, number(robot_map['h'])*resolution
             if min(width, height, resolution) <= 0:
                 raise ValueError('invalid_map_bounds')
@@ -278,7 +280,10 @@ class SpatialMapPlugin:
             return {'state':'error','error':str(exc)}
 
     def _poll(self):
-        snapshot, refreshed, signature, geometry = {}, 0, None, ([],None,'loading')
+        snapshot = {}
+        refreshed = 0
+        signature = None
+        geometry = ([],None,'loading')
         bound_uuid, last_grid_sequence = None, None
         while not self.event.is_set():
             try:

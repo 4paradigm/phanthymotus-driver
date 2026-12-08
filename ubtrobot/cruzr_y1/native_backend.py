@@ -127,7 +127,8 @@ class NativeBackend:
                     raise ValueError('invalid_command_expiry')
                 remaining=int(expiry-time.time()*1000)
                 if remaining<20:
-                    if self._drive_active:self.call('chassis.stop',{'if_driver_owned':True})
+                    if self._drive_active:
+                        self.call('chassis.stop',{'if_driver_owned':True})
                     return {'accepted':False,'expired':True}
                 watchdog=min(watchdog,remaining)
             self._drive_active=True  # a timeout may still have delivered the command
@@ -224,11 +225,13 @@ class NativeBackend:
         service = 'rosa.hardware.grpc.JointControlService'
         try:
             ids = self.rpc.call('discovered',service,'GetJointIds')['ok']['value']
-            if not ids or len(ids) != len(set(ids)):raise ValueError('invalid_joint_coverage')
+            if not ids or len(ids) != len(set(ids)):
+                raise ValueError('invalid_joint_coverage')
             reply = self.rpc.call('discovered',service,'ObserveStatuses',{'joint_ids':ids})['current']
             statuses = reply['statuses']
             by_id = {s['joint_id']:s for s in statuses}
-            if len(by_id) != len(statuses):raise ValueError('duplicate_joint_status')
+            if len(by_id) != len(statuses):
+                raise ValueError('duplicate_joint_status')
             for joint_id in ids:
                 observe('joint:'+joint_id,lambda ident=joint_id:by_id[ident])
         except Exception:

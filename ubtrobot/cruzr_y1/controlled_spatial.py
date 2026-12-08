@@ -13,7 +13,8 @@ class LocalizationWorkflow(BuiltinSkillPlugin):
             out['pose']={'position':{'x':_finite_number(args.get('x'),'x'),'y':_finite_number(args.get('y'),'y')},
                          'rotation':_finite_number(args.get('yaw'),'yaw')}
         timeout=args.get('timeout_ms',30000)
-        if type(timeout) is not int or not 1000<=timeout<=120000:raise ValueError('timeout_ms_out_of_range')
+        if type(timeout) is not int or not 1000<=timeout<=120000:
+            raise ValueError('timeout_ms_out_of_range')
         out['timeoutMs']=timeout
         return out
 
@@ -72,8 +73,10 @@ class ControlledSpatial:
                         'description':'部署时配置的建图/删除操作密码；无默认值，未配置时禁止受保护操作。'}}}
         return result
 
-    def start(self):return {'state':'idle'}
-    def stop(self):return self.dispatch('stop',{})
+    def start(self):
+        return {'state':'idle'}
+    def stop(self):
+        return self.dispatch('stop',{})
 
     def _active(self):
         return self.navigation if self.navigation.active else self.localization if self.localization.active else None
@@ -83,9 +86,11 @@ class ControlledSpatial:
         with self.lock:
             try:
                 if action=='config':
-                    if self.mapping or self._active():raise ValueError('stop_before_password_config')
+                    if self.mapping or self._active():
+                        raise ValueError('stop_before_password_config')
                     password=args.get('password')
-                    if not isinstance(password,str):raise ValueError('password_must_be_string')
+                    if not isinstance(password,str):
+                        raise ValueError('password_must_be_string')
                     self._password=password if password.strip() else None
                     return {'state':'ready' if self.started else 'idle'}
                 if action in ('start_mapping','untag_place','delete_map'):
@@ -105,7 +110,8 @@ class ControlledSpatial:
                     args['confirm'] = True
                 if action in ('navigate_to_pose','navigate_to_tag'):
                     ratio=_finite_number(args.get('speed',.5),'speed')
-                    if not .1<=ratio<=1:raise ValueError('speed_ratio_must_be_0.1_to_1')
+                    if not .1<=ratio<=1:
+                        raise ValueError('speed_ratio_must_be_0.1_to_1')
                     args['speed']=ratio*float(self.navigation.config.get('max_speed_mps',.5))
                 if action=='start':
                     self.started=True
@@ -123,14 +129,16 @@ class ControlledSpatial:
                     if self.mapping and action=='stop':
                         return {'state':'error','error':'mapping_active; use stop_mapping to save it',
                                 'navigation_stop':result}
-                    if action=='stop' and result.get('state')!='error':self.started=False
+                    if action=='stop' and result.get('state')!='error':
+                        self.started=False
                     return result
                 if action=='action_status':
                     active=self._active()
                     return active.dispatch('action_status',{}) if active else {'state':'idle','navigation':self.navigation.latest,
                                                                                  'relocalization':self.localization.latest}
                 if action in ('start_mapping','stop_mapping'):
-                    if self._active():raise ValueError('stop_active_navigation_before_mapping')
+                    if self._active():
+                        raise ValueError('stop_active_navigation_before_mapping')
                     if action=='start_mapping':
                         # Short admission excludes concurrent actions during start.
                         self.gate.claim(self.mapping_owner)
@@ -147,16 +155,21 @@ class ControlledSpatial:
                     self.gate.claim(self.mapping_owner)
                     try:
                         out=self.worker.call('spatial.stop_mapping',**args)
-                        if out.get('terminal_confirmed'):self.mapping=False
+                        if out.get('terminal_confirmed'):
+                            self.mapping=False
                         return out
                     finally:self.gate.release(self.mapping_owner)
                 if action in ('navigate_to_pose','navigate_to_tag','relocalize'):
-                    if self.mapping:raise ValueError('complete_mapping_before_navigation')
-                    if self._active():raise ValueError('controlled_spatial_action_active')
+                    if self.mapping:
+                        raise ValueError('complete_mapping_before_navigation')
+                    if self._active():
+                        raise ValueError('controlled_spatial_action_active')
                     if action=='relocalize':
                         status=self.worker.call('spatial.status')
-                        if status.get('mapping',{}).get('state')=='MAPPING_STATE_MAPPING':raise ValueError('mapping_active; finish mapping before relocalize')
-                        if not status.get('active_map_uuid'):raise ValueError('load_map_before_relocalize')
+                        if status.get('mapping',{}).get('state')=='MAPPING_STATE_MAPPING':
+                            raise ValueError('mapping_active; finish mapping before relocalize')
+                        if not status.get('active_map_uuid'):
+                            raise ValueError('load_map_before_relocalize')
                         return self.localization.dispatch('localize',args)
                     if action=='navigate_to_tag':
                         target=self.worker.call('spatial.resolve_tag',**args)
@@ -170,7 +183,8 @@ class ControlledSpatial:
                     if self._active() or (self.mapping and action in ('load_map','delete_map')):
                         raise ValueError('stop_active_spatial_operation_before_map_mutation')
                     # Map edits must not race another card moving the robot.
-                    owner='cruzr_map_edit';self.gate.claim(owner)
+                    owner='cruzr_map_edit'
+                    self.gate.claim(owner)
                     try:
                         params=dict(args)
                         if action=='tag_place' and any(k in args for k in ('x','y','yaw')):

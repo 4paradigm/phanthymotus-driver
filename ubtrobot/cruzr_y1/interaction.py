@@ -21,7 +21,8 @@ def android_call(method, **params):
     if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
         raise RuntimeError('audio_token_requires_mode_0600')
     token = path.read_text().strip()
-    if not re.fullmatch('[a-f0-9]{64}',token): raise RuntimeError('invalid_audio_token_file')
+    if not re.fullmatch('[a-f0-9]{64}',token):
+        raise RuntimeError('invalid_audio_token_file')
     ident = uuid4().hex
     request = Request('http://127.0.0.1:18750/rpc', data=json.dumps({
         'jsonrpc':'2.0','id':ident,'method':method,'params':params}).encode(),
@@ -30,8 +31,10 @@ def android_call(method, **params):
         result = json.loads(response.read(2*1024*1024))
     if not isinstance(result,dict) or result.get('jsonrpc') != '2.0' or result.get('id') != ident:
         raise RuntimeError('audio_rpc_response_id_mismatch')
-    if 'error' in result: raise RuntimeError(result['error'])
-    if not isinstance(result.get('result'),dict): raise RuntimeError('invalid_audio_rpc_result')
+    if 'error' in result:
+        raise RuntimeError(result['error'])
+    if not isinstance(result.get('result'),dict):
+        raise RuntimeError('invalid_audio_rpc_result')
     return result['result']
 
 
@@ -64,9 +67,11 @@ class SpeakerPlugin:
         # Status RPCs/lifecycle calls can hold self.lock for seconds. They must
         # never silently discard live PCM callbacks while waiting on the host.
         with self.input_lock:
-            if self.session != session or self.event.is_set(): return
+            if self.session != session or self.event.is_set():
+                return
             raw = bytes(message.data)
-            if raw == EOF: return  # Core/TTS terminator is not audible PCM
+            if raw == EOF:
+                return  # Core/TTS terminator is not audible PCM
             if message.format not in ('audio/pcm-16k', 'pcm_16k_16bit_mono') or len(raw) % 2 or len(raw) > 32000:
                 self.error = 'expected mono PCM S16LE/16kHz, maximum one second per chunk'
                 self.event.set()
@@ -86,7 +91,8 @@ class SpeakerPlugin:
                 except queue.Empty:
                     raw = b''  # renew host lease while waiting for TTS
                     deadline = time.monotonic()
-                if event.is_set(): break
+                if event.is_set():
+                    break
                 started = time.monotonic()
                 android_call('speaker.push', session=session, sequence=sequence,
                              pcm_b64=base64.b64encode(raw).decode())
@@ -94,7 +100,8 @@ class SpeakerPlugin:
                 sequence += 1
                 self.frames += bool(raw)
                 deadline += len(raw)/32000
-                if deadline < time.monotonic()-.1:deadline=time.monotonic()
+                if deadline < time.monotonic()-.1:
+                    deadline=time.monotonic()
                 event.wait(max(0, deadline-time.monotonic()-.04))
         except Exception as exc:
             self.error = type(exc).__name__+': '+str(exc)[:160]
@@ -145,8 +152,10 @@ class SpeakerPlugin:
                         'queued_chunks': queued, 'push_rpc_ms': rpc_ms,
                         'format': 'audio/pcm-16k'}
             with self.lock:
-                if action == 'stop': return self.stop()
-                if action != 'start': raise ValueError('unknown_speaker_action')
+                if action == 'stop':
+                    return self.stop()
+                if action != 'start':
+                    raise ValueError('unknown_speaker_action')
                 topic = args.get('input_topic')
                 if not isinstance(topic, str) or not re.fullmatch(r'/[A-Za-z_][A-Za-z0-9_/]*', topic) or '//' in topic:
                     raise ValueError('start_requires_absolute_AudioChunk_input_topic')
@@ -162,7 +171,9 @@ class SpeakerPlugin:
                 session = uuid4().hex
                 self.session, self.topic = session, topic
                 android_call('speaker.start', session=session)
-                self.error, self.frames, self.event = None, 0, threading.Event()
+                self.error = None
+                self.frames = 0
+                self.event = threading.Event()
                 self.sub = self.node.create_subscription(AudioChunk, topic,
                     lambda msg, token=session: self._chunk(msg, token), QoSProfile(depth=3,
                         reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.VOLATILE))
@@ -204,10 +215,12 @@ class ExtMicPlugin:
     def stop(self):
         with self.lock:
             self.event.set()
-            if self.session: android_call('ext_mic.stop', session=self.session)
+            if self.session:
+                android_call('ext_mic.stop', session=self.session)
             if self.thread:
                 self.thread.join(timeout=13)
-                if self.thread.is_alive(): raise RuntimeError('mic_reader_stop_unconfirmed')
+                if self.thread.is_alive():
+                    raise RuntimeError('mic_reader_stop_unconfirmed')
             self.session = self.thread = None
             return {'state': 'idle'}
 
@@ -224,9 +237,12 @@ class ExtMicPlugin:
                             'age_s': age, 'acoustically_verified': False,
                             'timestamp_basis': 'jetson_read_completion; hardware_clock_unverified',
                             'topic_out': self.get_tool()['topic_out']}
-                if action == 'stop': return self.stop()
-                if action != 'start': raise ValueError('unknown_mic_action')
-                if self.session and not self.event.is_set(): return {'state': 'running', 'topic_out': self.get_tool()['topic_out']}
+                if action == 'stop':
+                    return self.stop()
+                if action != 'start':
+                    raise ValueError('unknown_mic_action')
+                if self.session and not self.event.is_set():
+                    return {'state': 'running', 'topic_out': self.get_tool()['topic_out']}
                 self.stop()
                 from audio_msgs.msg import AudioChunk
                 from rclpy.node import Node
@@ -238,8 +254,11 @@ class ExtMicPlugin:
                         reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.VOLATILE))
                 self.session = uuid4().hex
                 android_call('ext_mic.start', session=self.session)
-                self.event, self.error, self.received_at = threading.Event(), None, None
-                self.chunks = self.dropped = self.peak = 0; self.rms = self.ac_rms = self.dc = 0.0
+                self.event = threading.Event()
+                self.error = None
+                self.received_at = None
+                self.chunks = self.dropped = self.peak = 0
+                self.rms = self.ac_rms = self.dc = 0.0
                 self.thread = threading.Thread(target=self._run, args=(self.session,self.event,AudioChunk), daemon=True)
                 self.thread.start()
                 return {'state': 'running', 'topic_out': self.get_tool()['topic_out']}
@@ -257,8 +276,10 @@ class ExtMicPlugin:
         try:
             while not event.is_set():
                 response = android_call('ext_mic.pull_batch', session=session)
-                if event.is_set(): break
-                if response.get('state') == 'loading': continue
+                if event.is_set():
+                    break
+                if response.get('state') == 'loading':
+                    continue
                 for frame in response['frames']:
                     sequence = frame.get('sequence')
                     raw = base64.b64decode(frame['pcm_b64'], validate=True)
@@ -271,7 +292,8 @@ class ExtMicPlugin:
                     message.header.frame_id = 'external_usb_mic'
                     message.format, message.data = 'audio/pcm-16k', raw
                     # stop joins this thread; no publication can occur after stop returns.
-                    if event.is_set(): break
+                    if event.is_set():
+                        break
                     self.publisher.publish(message)
                     self.chunks += 1
                     self.dropped = response.get('dropped', 0)
@@ -280,7 +302,8 @@ class ExtMicPlugin:
                     self.ac_rms = math.sqrt(sum((v-self.dc)**2 for v in values)/len(values))
                     self.received_at = time.monotonic()
         except Exception as exc:
-            if not event.is_set(): self.error = type(exc).__name__+': '+str(exc)[:160]
+            if not event.is_set():
+                self.error = type(exc).__name__+': '+str(exc)[:160]
             event.set()
         finally:
             try: android_call('ext_mic.stop', session=session)

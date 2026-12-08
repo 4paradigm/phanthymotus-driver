@@ -44,15 +44,23 @@ PUBLIC_ERRORS = frozenset({
 
 
 def public_error(exc):
-    if isinstance(exc, subprocess.TimeoutExpired):return 'adb_timeout'
-    if isinstance(exc, subprocess.CalledProcessError):return 'adb_command_failed'
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return 'adb_timeout'
+    if isinstance(exc, subprocess.CalledProcessError):
+        return 'adb_command_failed'
     message = str(exc)
-    if message in PUBLIC_ERRORS:return message
-    if message.startswith('speaker_route_busy:'):return 'speaker_route_busy'
-    if message.startswith('speaker_busy;'):return 'speaker_busy'
-    if isinstance(exc, ValueError):return 'invalid_audio_argument'
-    if isinstance(exc, TimeoutError):return 'audio_timeout'
-    if isinstance(exc, OSError):return 'audio_io_failed'
+    if message in PUBLIC_ERRORS:
+        return message
+    if message.startswith('speaker_route_busy:'):
+        return 'speaker_route_busy'
+    if message.startswith('speaker_busy;'):
+        return 'speaker_busy'
+    if isinstance(exc, ValueError):
+        return 'invalid_audio_argument'
+    if isinstance(exc, TimeoutError):
+        return 'audio_timeout'
+    if isinstance(exc, OSError):
+        return 'audio_io_failed'
     return 'audio_operation_failed'
 
 
@@ -63,7 +71,8 @@ def log_error(scope, exc, credential=None):
         detail = 'returncode='+str(getattr(exc,'returncode',None))+' timeout='+str(getattr(exc,'timeout',None))
     else:
         detail = str(exc)
-    if credential:detail=detail.replace(credential,'[redacted]')
+    if credential:
+        detail=detail.replace(credential,'[redacted]')
     escaped = detail.encode('unicode_escape',errors='backslashreplace').decode('ascii')[:200]
     print('[android-audio] '+scope+' code='+public_error(exc)+' type='+type(exc).__name__+' detail='+escaped,flush=True)
 
@@ -89,9 +98,11 @@ def ensure_adb_connection():
             result = subprocess.run([ADB,'-s',SERIAL,'get-state'],capture_output=True,timeout=3)
             return result.returncode == 0 and result.stdout.strip() == b'device'
         try:
-            if ready():return
+            if ready():
+                return
             subprocess.run([ADB,'connect',SERIAL],capture_output=True,timeout=5)
-            if ready():return
+            if ready():
+                return
         except (OSError,subprocess.SubprocessError):
             pass
         raise RuntimeError('android_adb_unavailable')
@@ -109,7 +120,8 @@ def terminate_process(process):
         process.terminate()
         try: process.wait(timeout=2)
         except subprocess.TimeoutExpired:
-            process.kill(); process.wait(timeout=2)
+            process.kill()
+            process.wait(timeout=2)
 
 
 class PcmPlayback:
@@ -143,15 +155,18 @@ class PcmPlayback:
             return raw
         samples = array('h')
         samples.frombytes(raw)
-        if sys.byteorder != 'little': samples.byteswap()
+        if sys.byteorder != 'little':
+            samples.byteswap()
         samples = array('h', (int(value * volume / 100) for value in samples))
-        if sys.byteorder != 'little': samples.byteswap()
+        if sys.byteorder != 'little':
+            samples.byteswap()
         return samples.tobytes()
 
     def _route(self):
         raw = adb('shell', 'tinymix "Playback Path"')
         match = re.search(r'>([A-Z_]+)(?: |$)', raw)
-        if not match: raise RuntimeError('speaker_route_unknown')
+        if not match:
+            raise RuntimeError('speaker_route_unknown')
         return match[1]
 
     def _acquire_route(self):
@@ -181,11 +196,13 @@ class PcmPlayback:
         process, thread = self.process, self.thread
         self._remote_stop()
         terminate_process(process)
-        if thread: thread.join(timeout=2)
+        if thread:
+            thread.join(timeout=2)
         if thread and thread.is_alive():
             raise RuntimeError('speaker_writer_stop_not_confirmed')
         self._restore_route()
-        if process and process.stdin: process.stdin.close()
+        if process and process.stdin:
+            process.stdin.close()
         self.session = self.process = self.thread = None
         self.buffer = queue.Queue(maxsize=30)
         return {'state': 'idle'}
@@ -259,7 +276,8 @@ class PcmPlayback:
     def _write(self, data):
         pending = memoryview(data)
         while pending:
-            if self.event.is_set(): return False
+            if self.event.is_set():
+                return False
             if time.monotonic()-self.last > 2:
                 raise TimeoutError('speaker_input_lease_expired')
             if self.process.poll() is not None:
@@ -278,7 +296,8 @@ class PcmPlayback:
             size = 0x7fff0000
             header = struct.pack('<4sI4s4sIHHIIHH4sI', b'RIFF', size+36, b'WAVE',
                                  b'fmt ', 16, 1, 2, 16000, 64000, 4, 16, b'data', size)
-            if not self._write(header): return
+            if not self._write(header):
+                return
             # Feed 20ms blocks continuously. HTTP/TTS arrives in 100ms chunks
             # with scheduler/network jitter; starving tinyplay between those
             # chunks causes ALSA underruns and audible clicks. Empty input is
@@ -286,7 +305,9 @@ class PcmPlayback:
             # latency never accumulates in the audio cadence.
             pending = bytearray()
             deadline = time.monotonic()
-            buffering, buffer_started, had_audio = True, None, False
+            buffering = True
+            buffer_started = None
+            had_audio = False
             while not self.event.is_set():
                 if time.monotonic()-self.last > 2:
                     raise TimeoutError('speaker_input_lease_expired')
@@ -296,7 +317,8 @@ class PcmPlayback:
                 while len(pending) < (2048 if buffering else 640):
                     try: pending.extend(self.buffer.get_nowait())
                     except queue.Empty: break
-                if pending and buffer_started is None:buffer_started=time.monotonic()
+                if pending and buffer_started is None:
+                    buffer_started=time.monotonic()
                 # Absorb 64ms of network jitter before starting/resuming,
                 # with a bounded 64ms wait for a short final phrase.
                 if buffering and (len(pending)>=2048 or (buffer_started is not None and time.monotonic()-buffer_started>=.064)):
@@ -304,21 +326,26 @@ class PcmPlayback:
                 if buffering:
                     raw=b''
                 else:
-                    raw = bytes(pending[:640]); del pending[:640]
+                    raw = bytes(pending[:640])
+                    del pending[:640]
                     self.audio_bytes_written += len(raw)
-                    if raw:had_audio=True
+                    if raw:
+                        had_audio=True
                     if len(raw)<640:
-                        if had_audio:self.underrun_periods += 1
+                        if had_audio:
+                            self.underrun_periods += 1
                         buffering,buffer_started=True,None
                 raw = self._gain(raw.ljust(640,b'\0'))
                 stereo = bytearray(len(raw)*2)
                 stereo[0::4] = stereo[2::4] = raw[0::2]
                 stereo[1::4] = stereo[3::4] = raw[1::2]
-                if not self._write(stereo): break
+                if not self._write(stereo):
+                    break
                 self.bytes_written += len(raw)
                 deadline += .02
                 now = time.monotonic()
-                if deadline < now-.02: deadline=now
+                if deadline < now-.02:
+                    deadline=now
                 self.event.wait(max(0,deadline-now))
         except Exception as exc:
             log_error('speaker_writer',exc)
@@ -360,7 +387,8 @@ class PcmCapture:
         candidates = re.findall(r'^\s*(\d+)\s+\[[^\]]+\]\s*:\s*USB-Audio', cards, re.M)
         matches = []
         for card in candidates:
-            if int(card) > 31: continue
+            if int(card) > 31:
+                continue
             profile = adb('shell', 'cat /proc/asound/card'+card+'/stream0')
             capture = profile.split('Capture:',1)[-1] if 'Capture:' in profile else ''
             if all(re.search(pattern,capture,re.M) for pattern in
@@ -379,8 +407,10 @@ class PcmCapture:
         terminate_process(self.process)
         if self.thread:
             self.thread.join(timeout=7)
-            if self.thread.is_alive(): raise RuntimeError('microphone_stop_unconfirmed')
-        if self.process and self.process.stdout: self.process.stdout.close()
+            if self.thread.is_alive():
+                raise RuntimeError('microphone_stop_unconfirmed')
+        if self.process and self.process.stdout:
+            self.process.stdout.close()
         self.session = self.thread = self.process = None
         self.buffer = queue.Queue(maxsize=5)
         return {'state': 'idle'}
@@ -391,11 +421,14 @@ class PcmCapture:
                 session = args.get('session')
                 if not isinstance(session, str) or not re.fullmatch('[a-f0-9]{32}', session):
                     raise ValueError('invalid_mic_session')
-                if self.session: raise RuntimeError('microphone_busy')
+                if self.session:
+                    raise RuntimeError('microphone_busy')
                 ensure_adb_connection()
                 card = self._device()
                 self.session, self.last = session, time.monotonic()
-                self.error, self.sequence, self.dropped = None, 0, 0
+                self.error = None
+                self.sequence = 0
+                self.dropped = 0
                 self.event = threading.Event()
                 try:
                     # The stock tinycap requests S24_LE (32-bit container),
@@ -417,10 +450,13 @@ class PcmCapture:
                 return {'state': 'idle'}
             if not self.session or args.get('session') != self.session:
                 raise ValueError('mic_session_mismatch')
-            if action == 'stop': return self._stop()
-            if action not in ('pull', 'pull_batch'): raise ValueError('unknown_mic_action')
+            if action == 'stop':
+                return self._stop()
+            if action not in ('pull', 'pull_batch'):
+                raise ValueError('unknown_mic_action')
             self.last = time.monotonic()
-            if self.error: raise RuntimeError(self.error)
+            if self.error:
+                raise RuntimeError(self.error)
             # Wait for only the first frame; drain already available frames
             # without adding a batching delay. Each keeps its capture timestamp.
             frames = []
@@ -428,15 +464,18 @@ class PcmCapture:
                 try:
                     frame = self.buffer.get(timeout=0 if frames else .5)
                 except queue.Empty:
-                    if self.error: raise RuntimeError(self.error)
+                    if self.error:
+                        raise RuntimeError(self.error)
                     break
                 age = time.monotonic_ns()-frame['received_monotonic_ns'] if 'received_monotonic_ns' in frame else time.time_ns()-frame['stamp_ns']
                 if age > 250_000_000:
                     self.dropped += 1
                     continue
                 frames.append(frame)
-                if action == 'pull' or len(frames) >= 5: break
-            if not frames: return {'state': 'loading'}
+                if action == 'pull' or len(frames) >= 5:
+                    break
+            if not frames:
+                return {'state': 'loading'}
             result = {'state': 'running', 'dropped': self.dropped,
                       'timestamp_basis': 'jetson_read_completion; hardware_clock_unverified'}
             return {**result, **frames[0]} if action == 'pull' else {**result, 'frames': frames}
@@ -447,20 +486,24 @@ class PcmCapture:
             while not self.event.is_set():
                 if time.monotonic()-self.last > 2:
                     raise TimeoutError('microphone_consumer_lease_expired')
-                if not select.select([self.process.stdout], [], [], .1)[0]: continue
+                if not select.select([self.process.stdout], [], [], .1)[0]:
+                    continue
                 raw = os.read(self.process.stdout.fileno(), 65536)
-                if not raw: raise RuntimeError('microphone_capture_ended')
+                if not raw:
+                    raise RuntimeError('microphone_capture_ended')
                 pending.extend(raw)
                 # Helper emits raw 512-sample PCM blocks, no WAV header/tail.
                 while len(pending) >= 1024:
-                    mono = bytes(pending[:1024]); del pending[:1024]
+                    mono = bytes(pending[:1024])
+                    del pending[:1024]
                     frame = {'pcm_b64': base64.b64encode(mono).decode(), 'stamp_ns': time.time_ns(),
                              'received_monotonic_ns':time.monotonic_ns(),
                              'sequence': self.sequence}
                     self.sequence += 1
                     if self.buffer.full():
                         try:
-                            self.buffer.get_nowait(); self.dropped += 1
+                            self.buffer.get_nowait()
+                            self.dropped += 1
                         except queue.Empty:
                             pass  # consumer drained it after the full check
                     self.buffer.put_nowait(frame)
@@ -474,7 +517,8 @@ class PcmCapture:
             except Exception as exc:
                 log_error('microphone_cleanup',exc)
                 self.error = self.error or 'microphone_cleanup_unconfirmed'
-            if self.process and self.process.poll() is None: self.process.terminate()
+            if self.process and self.process.poll() is None:
+                self.process.terminate()
 
 
 EXT_MIC = PcmCapture()
@@ -502,7 +546,9 @@ def read_token(path):
 def validate_request(request):
     if not isinstance(request, dict) or set(request) != {'jsonrpc','id','method','params'} or request['jsonrpc'] != '2.0':
         raise ValueError('invalid_audio_rpc_envelope')
-    ident, method, args = request['id'], request['method'], request['params']
+    ident = request['id']
+    method = request['method']
+    args = request['params']
     if not isinstance(ident, str) or not re.fullmatch('[a-f0-9]{32}', ident):
         raise ValueError('invalid_audio_request_id')
     if not isinstance(method, str) or not isinstance(args, dict):

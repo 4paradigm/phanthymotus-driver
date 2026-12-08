@@ -50,13 +50,15 @@ class WorkerClient:
             with urlopen(request, timeout=self.timeout_s) as response:
                 if response.headers.get('Content-Type') == 'application/vnd.cruzr.camera-frame':
                     size = struct.unpack('!I',response.read(4))[0]
-                    if not 0 < size <= 65536:raise ValueError('invalid_frame_metadata_size')
+                    if not 0 < size <= 65536:
+                        raise ValueError('invalid_frame_metadata_size')
                     envelope = json.loads(response.read(size))
                     length = envelope['result'].pop('data_length')
                     if type(length) is not int or not 0 <= length <= 16*1024*1024:
                         raise ValueError('invalid_frame_data_size')
                     raw = response.read(length+1)
-                    if len(raw) != length:raise ValueError('invalid_frame_data_size')
+                    if len(raw) != length:
+                        raise ValueError('invalid_frame_data_size')
                     envelope['result']['data_bytes'] = raw
                     return envelope
                 return json.loads(response.read().decode("utf-8"))
@@ -146,9 +148,11 @@ def _acp_notify(action_id: str, status: str, result: dict, tool_name: str) -> No
     loopback = parsed.hostname in ('localhost','127.0.0.1','::1')
     ca = os.environ.get('AGENT_CORE_CA_FILE')
     local_ca = Path('/opt/phanthy-motus/data/certs/cert.pem')
-    if not ca and loopback and local_ca.is_file():ca=str(local_ca)
+    if not ca and loopback and local_ca.is_file():
+        ca=str(local_ca)
     context = ssl.create_default_context(cafile=ca)
-    if loopback and ca:context.check_hostname=False
+    if loopback and ca:
+        context.check_hostname=False
     request = Request(url + "/api/acp/complete", data=payload,
                       headers={"Content-Type": "application/json"}, method="POST")
     class NoRedirect(HTTPRedirectHandler):
@@ -284,7 +288,8 @@ class CameraPlugin:
                 with self._frame_condition:
                     if not self._stop_event.is_set() and (key[1] is None or key != source_key):
                         source_key = key
-                        if self._pending_frame is not None:self._frames_replaced += 1
+                        if self._pending_frame is not None:
+                            self._frames_replaced += 1
                         self._pending_frame = frame
                         self._frame_condition.notify()
             except Exception as exc:
@@ -296,7 +301,8 @@ class CameraPlugin:
             with self._frame_condition:
                 self._frame_condition.wait_for(
                     lambda:self._pending_frame is not None or self._stop_event.is_set())
-                if self._stop_event.is_set():return
+                if self._stop_event.is_set():
+                    return
                 frame,self._pending_frame = self._pending_frame,None
             self._publish_frame(frame)
 
@@ -314,7 +320,8 @@ class CameraPlugin:
             set_message_stamp(msg.header, timing)
             msg.header.frame_id = str(frame.get("frame_id") or self._camera_id)
             msg.format, msg.data = wire_format, data
-            if self._stop_event.is_set():return
+            if self._stop_event.is_set():
+                return
             self._publisher.publish(msg)
             self._metadata = {field: frame.get(field) for field in self.FRAME_FIELDS}
             self._metadata.update(timing=timing, computation=computation,
@@ -671,7 +678,8 @@ class JointsSensorPlugin(_JsonSensorPlugin):
             if self._model and name in self._model.joint_indices:
                 joint['idx'] = self._model.joint_indices[name]
             for source, target in (('velocity','dq'), ('effort','tau')):
-                if state.get(source) is not None: joint[target] = state[source]
+                if state.get(source) is not None:
+                    joint[target] = state[source]
             joints.append(joint)
         names = [j['name'] for j in joints]
         missing = set(names) - self._model.joint_names if self._model and self._model.urdf else set()
@@ -978,29 +986,42 @@ def build_plugins(config: dict, namespace: str, ros2):
     from camera import CameraCard, StereoCameraCard
     from interaction import ExtMicPlugin, SpeakerPlugin
     plugins = config.get('plugins', {})
-    def enabled(name): return plugins.get(name, {}).get('enabled', False)
+    def enabled(name):
+        return plugins.get(name, {}).get('enabled', False)
     worker_cfg = config.get('worker', {})
     worker = WorkerClient(os.environ.get('CRUZR_Y1_WORKER_URL', worker_cfg.get('url', 'http://127.0.0.1:18748')),
                           float(worker_cfg.get('timeout_s', 10)))
     gate, model = MotionGate(), ModelPlugin(plugins.get('model', {}))
     cards = []
-    if enabled('base_drive'): cards.append(BaseDrivePlugin(plugins.get('base_drive', {}), worker, gate))
-    if enabled('base_servo'): cards.append(BaseServoPlugin(plugins.get('base_servo',{}),plugins.get('base_drive',{}),namespace,ros2,worker,gate))
-    if enabled('arm_gesture'): cards.append(FactoryMotionPlugin(plugins.get('arm_gesture', {}), worker, gate))
-    if enabled('camera'): cards.append(CameraCard(plugins.get('camera', {}), namespace, worker, ros2))
+    if enabled('base_drive'):
+        cards.append(BaseDrivePlugin(plugins.get('base_drive', {}), worker, gate))
+    if enabled('base_servo'):
+        cards.append(BaseServoPlugin(plugins.get('base_servo',{}),plugins.get('base_drive',{}),namespace,ros2,worker,gate))
+    if enabled('arm_gesture'):
+        cards.append(FactoryMotionPlugin(plugins.get('arm_gesture', {}), worker, gate))
+    if enabled('camera'):
+        cards.append(CameraCard(plugins.get('camera', {}), namespace, worker, ros2))
     for side in ('left','right'):
-        if enabled('camera_'+side):cards.append(StereoCameraCard(plugins.get('camera_'+side,{}),namespace,worker,ros2,side))
+        if enabled('camera_'+side):
+            cards.append(StereoCameraCard(plugins.get('camera_'+side,{}),namespace,worker,ros2,side))
     for name, cls in (('joints', JointsSensorPlugin), ('imu', ImuSensorPlugin), ('estop', EstopSensorPlugin),
                       ('laser_scan', LidarSensorPlugin), ('loco_state', LocoStatePlugin),
                       ('battery', BatterySensorPlugin)):
         if enabled(name):
             cfg = plugins.get(name, {})
             cards.append(cls(cfg, namespace, worker, ros2, model) if name == 'joints' else cls(cfg, namespace, worker, ros2))
-    if enabled('controlled_spatial'): cards.append(ControlledSpatial(plugins.get('controlled_spatial',{}),worker,gate))
-    if enabled('spatial_map'): cards.append(SpatialMapPlugin(namespace,worker,ros2))
-    if enabled('lifting'): cards.append(LiftPlugin(plugins.get('lifting', {}), worker, gate, model.urdf or '<robot/>'))
-    if enabled('chest_panel'): cards.append(ChestPanelPlugin(worker, gate))
-    if enabled('model'): cards.append(model)
-    if enabled('speaker'): cards.append(SpeakerPlugin(namespace, ros2))
-    if enabled('ext_mic'): cards.append(ExtMicPlugin(namespace, ros2))
+    if enabled('controlled_spatial'):
+        cards.append(ControlledSpatial(plugins.get('controlled_spatial',{}),worker,gate))
+    if enabled('spatial_map'):
+        cards.append(SpatialMapPlugin(namespace,worker,ros2))
+    if enabled('lifting'):
+        cards.append(LiftPlugin(plugins.get('lifting', {}), worker, gate, model.urdf or '<robot/>'))
+    if enabled('chest_panel'):
+        cards.append(ChestPanelPlugin(worker, gate))
+    if enabled('model'):
+        cards.append(model)
+    if enabled('speaker'):
+        cards.append(SpeakerPlugin(namespace, ros2))
+    if enabled('ext_mic'):
+        cards.append(ExtMicPlugin(namespace, ros2))
     return cards

@@ -13,9 +13,12 @@ MAX_BODY_BYTES = 64 * 1024
 
 
 def _jsonable(value):
-    if isinstance(value, float) and not math.isfinite(value): return None
-    if isinstance(value, dict): return {k:_jsonable(v) for k,v in value.items()}
-    if isinstance(value, (list,tuple)): return [_jsonable(v) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k:_jsonable(v) for k,v in value.items()}
+    if isinstance(value, (list,tuple)):
+        return [_jsonable(v) for v in value]
     return value
 
 
@@ -90,7 +93,8 @@ def make_handler(backend, runner: AsyncRunner):
                 metadata = {k:v for k,v in result.items() if k != 'data_bytes'}
                 metadata['data_length'] = len(raw)
                 header = json.dumps({**payload,'result':metadata},separators=(',',':')).encode()
-                if len(header)>65536 or len(raw)>16*1024*1024:raise ValueError('camera_frame_too_large')
+                if len(header)>65536 or len(raw)>16*1024*1024:
+                    raise ValueError('camera_frame_too_large')
                 self.send_response(status)
                 self.send_header('Content-Type','application/vnd.cruzr.camera-frame')
                 self.send_header('Content-Length',str(4+len(header)+len(raw)))

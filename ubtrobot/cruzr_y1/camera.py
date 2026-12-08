@@ -46,7 +46,8 @@ class StreamHandle:
     def call(self, method, **params):
         if method == 'camera.start':
             with self.lock:
-                if self.closed: raise RuntimeError('camera_instance_stopped')
+                if self.closed:
+                    raise RuntimeError('camera_instance_stopped')
                 entry = self.shared.streams.get(self.key)
                 if entry is None:
                     reply = self.shared.worker.call(method, **params)
@@ -137,7 +138,8 @@ class CameraCard:
                 'available_devices':[{'path':k,'name':v[0],'channels':list(v[1])} for k,v in self.DEVICES.items()]}
 
     def _stop_one(self, ident):
-        if ident not in self.nodes: return
+        if ident not in self.nodes:
+            return
         node, handle = self.nodes[ident]
         if any(other != ident and entry[0] is node for other,entry in self.nodes.items()):
             del self.nodes[ident]
@@ -162,18 +164,21 @@ class CameraCard:
             for ident in list(self.nodes):
                 try: self._stop_one(ident)
                 except Exception as exc: errors.append(ident+': '+str(exc))
-            if errors: raise RuntimeError('; '.join(errors))
+            if errors:
+                raise RuntimeError('; '.join(errors))
             return {'state':'idle'}
 
     def dispatch(self, action, args):
         ident = args.get('instance_id', '')
         try:
             with self.lock:
-                if action == 'info': return self._info(ident)
+                if action == 'info':
+                    return self._info(ident)
                 if action == 'stop':
                     self._stop_one(ident) if ident else self.stop()
                     return self._info(ident)
-                if action not in ('config','start'): raise ValueError('unknown_camera_action')
+                if action not in ('config','start'):
+                    raise ValueError('unknown_camera_action')
                 if not isinstance(ident,str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,127}',ident):
                     raise ValueError('valid_instance_id_required')
                 if action == 'start' and ident in self.config_errors:
@@ -182,7 +187,8 @@ class CameraCard:
                     raise ValueError('camera_configuration_required; select device_path before start')
                 previous = self.configs.get(ident, {})
                 device = args.get('device_path', previous.get('device_path', next(iter(self.DEVICES))))
-                if device not in self.DEVICES: raise ValueError('unknown_camera_device')
+                if device not in self.DEVICES:
+                    raise ValueError('unknown_camera_device')
                 channel = args.get('channel', previous.get('channel'))
                 if self.AUTO_CHANNEL:
                     expected = self.DEVICES[device][1][0]
@@ -195,7 +201,8 @@ class CameraCard:
                     channel = self.DEVICES[device][1][0]
                 cfg = {'device_path':device,'channel':channel}
                 active = ident in self.nodes
-                if active and cfg != previous: self._stop_one(ident)
+                if active and cfg != previous:
+                    self._stop_one(ident)
                 self.configs[ident] = cfg
                 self.config_errors.pop(ident,None)
                 if action == 'start' or active:
@@ -234,7 +241,8 @@ class CameraCard:
                 return out
         except Exception as exc:
             if action == 'config' and isinstance(ident,str) and ident:
-                with self.lock:self.config_errors[ident]=str(exc)
+                with self.lock:
+                    self.config_errors[ident]=str(exc)
             return {'state':'error','error':str(exc),'instance_id':ident}
 
 
@@ -243,7 +251,8 @@ class StereoCameraCard(CameraCard):
     AUTO_CHANNEL = True
 
     def __init__(self, config, namespace, worker, ros2, side):
-        if side not in ('left','right'):raise ValueError('stereo_side_must_be_left_or_right')
+        if side not in ('left','right'):
+            raise ValueError('stereo_side_must_be_left_or_right')
         self.NAME='camera_'+side
         self.DEVICES={key:(label,channels,side) for key,(label,channels,_) in STEREO_DEVICES.items()}
         self.DEVICES['camera-chassis-'+side+'-tof']=('底盘'+('左' if side=='left' else '右')+' ToF 深度',('depth',),None)
