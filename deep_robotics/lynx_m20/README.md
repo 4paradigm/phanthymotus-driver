@@ -36,8 +36,10 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 独立 sensor 卡 `imu`，把已有 ROS2 `/IMU`（`sensor_msgs/Imu`）的样本扁平成顶层标量，不控制机器人。
 
-- payload：四元数 `quat_w/x/y/z`、角速度 `gyro_x/y/z`、线加速度 `acc_x/y/z`、时间戳，全部顶层标量（`data/json`）。
-- 收不到 `/IMU` 或分量无效时对应字段为 null；`imu_is_usable` 判定整帧是否可用。
+- payload：四元数 `quat_w/x/y/z`、角速度 `gyro_x/y/z`、线加速度 `acc_x/y/z`、时间戳 `stamp_sec` + `stamp_nanosec`、`frame_id`，全部顶层标量（`data/json`）。字段名就是 `stamp_sec` / `stamp_nanosec`，不是单个 `stamp` 对象——嵌套对象会被渲染器当成原始 JSON 文本显示。
+- `usable`（bool）：这一帧能否用于姿态解算（四元数齐，或角速度与线加速度两组三轴都齐）。由 `imu_spec.imu_is_usable()` 计算后**直接下发**，消费端不必自己重算。
+- 收不到 `/IMU` 或分量无效时对应字段为 null；**首帧之前也返回同一套字段（全 null、`usable=false`）**，让画布能区分「还没收到样本」和「字段不存在」，schema 不会在首帧前后跳变。
+- 未知 action 返回 `null`（运行时据此报 Unknown tool），不会被当成一次成功读取。
 - 该 tool 由独立 `M20ImuPlugin` 声明，不再由 `M20StatePlugin` 重复声明，避免同名 tool 冲突；ROS2 订阅与发布仍走原有共享节点。
 - 注册守卫：`config.yaml` 的 `plugins.imu.enabled`，`Dockerfile` 单独 `COPY imu_spec.py`。
 
