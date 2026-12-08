@@ -77,12 +77,19 @@ def rotate(x, y, angle):
 
 
 class Feedback:
-    """Latest fresh pose per source, with yaw unwrapped so a 360° turn stays measurable."""
+    """Latest fresh pose per source, with yaw unwrapped so a 360° turn stays measurable.
+
+    Each worker runs one move, so a pose jump latches its source as unusable for the rest of
+    the move: the next sample must not silently become a new baseline (review of 25e86d1).
+    Unhealthy samples drop the current pose but keep the last good one as the reference, so a
+    sample after an unhealthy stretch is still checked against it."""
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
         self.lock = threading.Lock()
-        self.poses = {}
+        self.poses = {}      # source -> current usable pose
+        self.last = {}       # source -> last accepted pose, the jump reference
+        self.jumped = set()  # sources latched after a jump
 
     def on_odom(self, sample):
         self.update("odometry", sample, True)
@@ -94,7 +101,9 @@ class Feedback:
     def update(self, source, sample, healthy):
         x, y, theta, stamp = sample.x, sample.y, sample.theta, sample.timestamp_ns
         with self.lock:
-            old = self.poses.get(source)
+            if source in self.jumped:
+                return
+            old = self.last.get(source)
             if old and stamp <= old[3]:
                 return
             if not healthy or not all(map(math.isfinite, (x, y, theta))):
@@ -103,10 +112,11 @@ class Feedback:
             if old:
                 step = math.remainder(theta - old[2], math.tau)
                 if math.hypot(x - old[0], y - old[1]) > JUMP_M or abs(step) > JUMP_RAD:
+                    self.jumped.add(source)
                     self.poses.pop(source, None)
                     return
                 theta = old[2] + step
-            self.poses[source] = (x, y, theta, stamp, self.clock())
+            self.poses[source] = self.last[source] = (x, y, theta, stamp, self.clock())
 
     def pose(self, source):
         with self.lock:
@@ -114,6 +124,10 @@ class Feedback:
         if pose and self.clock() - pose[4] <= FRESH_S:
             return pose[:3]
         return None
+
+    def has_jumped(self, source):
+        with self.lock:
+            return source in self.jumped
 
 
 class Controller:
@@ -200,7 +214,8 @@ class Controller:
             raise Stopped("timeout")
         pose = self.feedback.pose(self.source)
         if pose is None:
-            raise Stopped("feedback_unavailable")
+            raise Stopped("feedback_jump" if self.feedback.has_jumped(self.source)
+                          else "feedback_unavailable")
         self.pose = pose
         return pose
 

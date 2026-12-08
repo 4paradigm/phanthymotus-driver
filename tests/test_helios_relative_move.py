@@ -156,6 +156,59 @@ def test_rejects_stale_jumping_and_replayed_poses():
     assert feedback.pose("odometry") is None
 
 
+def test_a_pose_jump_is_latched_instead_of_becoming_a_new_baseline():
+    # Review of 25e86d1: after a rejected jump the next sample was accepted unconditionally.
+    feedback = worker.Feedback(clock=lambda: 0.0)
+    fix = dict(theta=0.0, status=0, confidence=1.0)
+    feedback.on_loc(SimpleNamespace(x=0.0, y=0.0, timestamp_ns=1, **fix))
+    feedback.on_loc(SimpleNamespace(x=0.5, y=0.0, timestamp_ns=2, **fix))   # jump: rejected
+    feedback.on_loc(SimpleNamespace(x=0.51, y=0.0, timestamp_ns=3, **fix))  # near the jump
+    assert feedback.pose("localization") is None and feedback.has_jumped("localization")
+    feedback.on_loc(SimpleNamespace(x=0.0, y=0.0, timestamp_ns=4, **fix))   # even back at the start
+    assert feedback.pose("localization") is None
+
+
+def test_an_unhealthy_stretch_does_not_reset_the_jump_reference():
+    feedback = worker.Feedback(clock=lambda: 0.0)
+    feedback.on_loc(SimpleNamespace(x=0.0, y=0.0, theta=0.0, timestamp_ns=1, status=0, confidence=1.0))
+    feedback.on_loc(SimpleNamespace(x=0.0, y=0.0, theta=0.0, timestamp_ns=2, status=0, confidence=0.1))
+    feedback.on_loc(SimpleNamespace(x=0.6, y=0.0, theta=0.0, timestamp_ns=3, status=0, confidence=1.0))
+    assert feedback.pose("localization") is None and feedback.has_jumped("localization")
+
+
+def test_move_stops_on_a_pose_jump_without_another_nonzero_command():
+    now, sent, stamp = [0.0], [], [0]
+    feedback = worker.Feedback(clock=lambda: now[0])
+    pose = [0.0]
+
+    def publish(x):
+        stamp[0] += 1
+        feedback.on_odom(SimpleNamespace(x=x, y=0.0, theta=0.0, timestamp_ns=stamp[0]))
+
+    def send(vx, vy, wz):
+        sent.append((now[0], vx, vy, wz))
+        return True
+
+    def sleep(dt):
+        now[0] += dt
+        if now[0] >= 2.0 and not getattr(sleep, "jumped", False):
+            sleep.jumped = True
+            publish(pose[0] + 0.5)  # persistent discontinuity ...
+            sleep.after = len(sent)
+        elif getattr(sleep, "jumped", False):
+            publish(pose[0] + 0.5 + 0.001)  # ... then fresh samples near the jumped pose
+        else:
+            pose[0] += 0.004
+            publish(pose[0])
+
+    publish(0.0)
+    controller = worker.Controller(feedback, send, lambda waking=False: None, threading.Event(),
+                                   0.3, math.radians(30), clock=lambda: now[0], sleep=sleep)
+    status, result = controller.run(1.0, 0, 0, 60)
+    assert status == "error" and result["stop_reason"] == "feedback_jump", result
+    assert all(vx == vy == wz == 0 for _, vx, vy, wz in sent[sleep.after:]), sent[sleep.after:]
+
+
 def test_stuck_base_stops_with_no_progress():
     status, result = Base(stuck=True).run(0.5, 0, 0)
     assert (status, result["stop_reason"]) == ("error", "no_progress")
@@ -1218,7 +1271,8 @@ def test_card_hands_the_last_resting_notices_to_the_next_worker():
     assert json.loads(envs[1]["HELIOS_RESTING_CODES"]) == [[2, 7], [116, 1], [311, 1]]
     # A worker that reports none (e.g. it never connected) keeps the last known notices.
     assert json.loads(envs[2]["HELIOS_RESTING_CODES"]) == [[2, 7], [116, 1], [311, 1]]
-    assert len(notified) == 3 and all("resting_codes" not in n[2] for n in notified)  # internal only
+    assert wait_for(lambda: len(notified) == 3)  # posted just after the worker is reaped
+    assert all("resting_codes" not in n[2] for n in notified)  # internal only
 
 
 def test_completion_waits_for_the_response_that_carries_the_action_id():
