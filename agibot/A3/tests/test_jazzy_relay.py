@@ -155,3 +155,33 @@ class MapCloudGateTests(unittest.TestCase):
             self.assertEqual(current.ack.read_text(encoding="utf-8").strip(), "current")
             current.release()
             self.assertIsNone(relay.active_token())
+
+
+def test_record_profiles_are_clamped_and_expire(tmp_path, monkeypatch):
+    path = tmp_path / "hq_request.json"
+    monkeypatch.setattr(jazzy_relay, "_hq_file", str(path))
+    path.write_text(json.dumps({
+        "expires_at": 2000.0,
+        "streams": {
+            "chest_front_d457_rgb": {"max_dimension": 1280, "quality": 500, "fps": 15},
+            "not_a_camera": {"max_dimension": 640},
+        },
+    }))
+    profiles = jazzy_relay._read_profiles(now=1000.0)
+    assert profiles == {"chest_front_d457_rgb": {"max_dimension": 1280, "fps": 15.0}}
+    assert jazzy_relay._read_profiles(now=3000.0) == {}  # expired
+
+
+def test_record_profile_defaults_and_bad_files(tmp_path, monkeypatch):
+    path = tmp_path / "hq_request.json"
+    monkeypatch.setattr(jazzy_relay, "_hq_file", str(path))
+    assert jazzy_relay._read_profiles() == {}  # missing file
+    path.write_text("{not json")
+    assert jazzy_relay._read_profiles() == {}
+    path.write_text(json.dumps({"expires_at": None, "streams": {}}))
+    assert jazzy_relay._read_profiles() == {}
+    assert jazzy_relay._profile_or_default({}, "chest_front_d457_rgb") == {
+        "max_dimension": jazzy_relay.DEFAULT_MAX_DIMENSION,
+        "quality": jazzy_relay.DEFAULT_QUALITY,
+        "fps": jazzy_relay.DEFAULT_FPS,
+    }

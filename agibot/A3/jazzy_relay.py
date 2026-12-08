@@ -65,6 +65,23 @@ _default_active = {item.strip() for item in os.environ.get(
     "",
 ).split(",") if item.strip()}
 
+# Recording-quality profile requested by the driver card. The card writes a
+# small JSON file before a take / photo and removes it afterwards; the relay
+# polls it with the same 0.25 s cadence as the control file. Values are clamped
+# here, so a malformed file can never push a stream above the panel's native
+# resolution or at absurd rates.
+_hq_file = os.environ.get(
+    "A3_RELAY_HQ_FILE", "/opt/phanthy-motus/data/a3-relay/hq_request.json"
+)
+DEFAULT_MAX_DIMENSION = 384
+DEFAULT_QUALITY = 30
+DEFAULT_FPS = 6.0
+PROFILE_LIMITS = {
+    "max_dimension": (256, 1280),
+    "quality": (10, 90),
+    "fps": (1.0, 20.0),
+}
+
 
 def _map_cloud_active():
     """True while the driver's spatial_map card runs (it adds `map_cloud` to the control file)."""
@@ -92,8 +109,62 @@ def _sync_camera_subscriptions(subscriptions, wanted, subscribe, unsubscribe):
         subscriptions[key] = subscribe(key)
 
 
-def _encode_image(msg, key):
+def _read_profiles(now=None):
+    """Return the requested per-stream encoding profiles.
+
+    Missing, stale or malformed requests mean "use the preview defaults": the
+    recorder already falls back to preview when the first frame is not wide
+    enough, and a crashed card must never leave the relay in a heavy profile.
+    """
+    try:
+        with open(_hq_file, "r", encoding="utf-8") as handle:
+            request = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(request, dict):
+        return {}
+    try:
+        expires = float(request.get("expires_at") or 0)
+    except (TypeError, ValueError):
+        return {}
+    if expires <= (time.time() if now is None else now):
+        return {}
+    streams = request.get("streams")
+    if not isinstance(streams, dict):
+        return {}
+    profiles = {}
+    for key, spec in streams.items():
+        if key not in CAMERAS or not isinstance(spec, dict):
+            continue
+        profile = {}
+        for field, (low, high) in PROFILE_LIMITS.items():
+            value = spec.get(field)
+            if value is None:
+                continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if not low <= number <= high:
+                continue
+            profile[field] = int(number) if field != "fps" else number
+        if profile:
+            profiles[key] = profile
+    return profiles
+
+
+def _profile_or_default(profiles, key):
+    profile = profiles.get(key) or {}
+    return {
+        "max_dimension": profile.get("max_dimension", DEFAULT_MAX_DIMENSION),
+        "quality": profile.get("quality", DEFAULT_QUALITY),
+        "fps": profile.get("fps", DEFAULT_FPS),
+    }
+
+
+def _encode_image(msg, key, profile=None):
     from sensor_msgs.msg import CompressedImage
+    profile = profile or {}
     out = CompressedImage()
     if key.endswith("_depth"):
         import numpy as np
@@ -115,14 +186,17 @@ def _encode_image(msg, key):
         # Full-resolution JPEG encoding for twelve cameras saturates the ADU
         # CPU and makes every callback arrive in bursts.  The dashboard only
         # needs a preview stream; bound the largest dimension before encoding.
-        max_dimension = 384
+        # A live recording can request a wider/higher-quality profile for one
+        # stream; everything else stays on the preview defaults.
+        max_dimension = profile.get("max_dimension", DEFAULT_MAX_DIMENSION)
+        quality = profile.get("quality", DEFAULT_QUALITY)
         largest = max(image.shape[:2])
         if largest > max_dimension:
             scale = max_dimension / float(largest)
             image = cv2.resize(image, (max(1, int(image.shape[1] * scale)),
                                        max(1, int(image.shape[0] * scale))),
                                interpolation=cv2.INTER_AREA)
-        ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 30])
+        ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, quality])
         if not ok:
             return None
         out.format = "jpeg"
@@ -297,12 +371,15 @@ def _media_all():
     # The callback only replaces a pointer. JPEG work never runs in the DDS
     # callback, so a slow encoder cannot block discovery or state delivery.
     # Ten raw 30 FPS cameras cannot all be JPEG encoded at full rate on the
-    # ADU CPU. Keep a fresh latest-frame preview at a bounded 4 FPS per stream;
+    # ADU CPU. Keep a fresh latest-frame preview at a bounded default FPS per stream;
     # the one-slot pending map means this never accumulates latency.
-    min_interval = 1.0 / 6.0
+    profiles = {}
     active_state = {"keys": set(CAMERAS), "map_cloud": False, "preview_paused": False,
                     "previews_in_flight": 0, "input_error": None}
     preview_pause = PreviewPauseRelay(_control_file)
+
+    def min_interval(key):
+        return 1.0 / float((profiles.get(key) or {}).get("fps", DEFAULT_FPS))
 
     def log_frame_failure(key, exc):
         with failure_lock:
@@ -332,11 +409,14 @@ def _media_all():
         return subscription
 
     def refresh_camera_inputs():
+        nonlocal profiles
+        requested_profiles = _read_profiles()
         token = preview_pause.active_token()
         paused = token is not None
         map_cloud = projector is not None and _map_cloud_active()
         wanted = _camera_inputs(paused, map_cloud)
         with wake:
+            profiles = requested_profiles
             changed = paused != active_state["preview_paused"]
             active_state.update(keys=wanted, map_cloud=map_cloud, preview_paused=paused)
             for key in pending.keys() - wanted:
@@ -367,7 +447,8 @@ def _media_all():
                 while msg is None and rclpy.ok():
                     now = time.monotonic()
                     for key in keys:
-                        if key in active_state["keys"] and pending[key] is not None and now - last_emit[key] >= min_interval:
+                        if (key in active_state["keys"] and pending[key] is not None
+                                and now - last_emit[key] >= min_interval(key)):
                             encode_preview, project_depth = _camera_work(
                                 key, active_state["preview_paused"], active_state["map_cloud"])
                             if not encode_preview and not project_depth:
@@ -375,6 +456,7 @@ def _media_all():
                             stream_key, msg = key, pending[key]
                             pending[key] = None
                             if encode_preview:
+                                profile = _profile_or_default(profiles, key)
                                 active_state["previews_in_flight"] += 1
                             break
                     if msg is None:
@@ -387,7 +469,7 @@ def _media_all():
                     projector.observe("depth", msg)
                 if not encode_preview:
                     continue
-                output = _encode_image(msg, stream_key)
+                output = _encode_image(msg, stream_key, profile)
                 if output is not None:
                     emitted[stream_key] += 1
                     if emitted[stream_key] == 1 or emitted[stream_key] % 30 == 0:
