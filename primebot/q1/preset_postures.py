@@ -7,9 +7,11 @@ reported as physical completion.
 import multiprocessing
 import threading
 import time
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
+from preset_acp import post_result
 
 
 # Q1 SDK v1.1.8.0 and the official Q1 interface manual; not the shared T1 enums.
@@ -263,6 +265,7 @@ class PresetController:
 
 class PresetPosturesCard:
     PREFIX = "preset_postures"
+    _post_result = staticmethod(post_result)
 
     def __init__(self, namespace, ros, robot_domain):
         self.domain = robot_domain
@@ -300,16 +303,16 @@ class PresetPosturesCard:
             "if": {"properties": {"action": {"enum": movement_actions}}, "required": ["action"]},
             "then": {"required": ["confirm"], "properties": {"confirm": {"const": True}}},
         }]
-        # No x-completion: SDK request acceptance is not a terminal physical
-        # event. Long request processing uses a separate, pollable request_id.
+        # The SDK request has a 25 s deadline. Allow for worker cleanup and ACP delivery.
+        schema["x-completion"] = {"actions": movement_actions, "timeout": 45}
         schema["properties"]["action"]["description"] = "；".join(
             f"{name}={label}" for name, (_, label) in {**BASIC_POSTURES, **PRESETS, **MOTIONS}.items()
         ) + "；reset=动作复位；status=状态查询"
         definition = tool(self.PREFIX, "actuator",
                           "启元 Q1 出厂动作：躺下、趴下、自主站起、折叠收储、挥手、比心及舞蹈等。"
-                          "运动须显式 confirm=true，各动作有独立姿态要求，开启画布不会运动。请求立即返回 request_id，"
-                          "用 info/status 的 last_request 查询处理结果；不提供物理完成通知。"
-                          "执行回执表示请求被接受，不代表动作完成。",
+                          "运动须显式 confirm=true，各动作有独立姿态要求。后台请求返回 action_id，"
+                          "Core 通过 ACP 收到 SDK 处理结果，也可以通过 info/status 的 last_request 查询。"
+                          "ACP completed 仅表示请求已受理或无需发送，物理动作是否完成仍需另行确认。",
                           schema)
         definition["topic_out"] = []
         return definition
@@ -426,18 +429,26 @@ class PresetPosturesCard:
                 self._active = (cancelled, process)
                 if action != "info":
                     request_id = f"q1_request_{uuid4().hex}"
+                    inline_result = Future()
                     self._active_request_id = request_id
                     self._request_thread = threading.Thread(
-                        target=self._run_async, args=(action, request_id, process, receiver, cancelled),
+                        target=self._run_async, args=(action, request_id, process, receiver, cancelled, inline_result),
                         name="q1_preset_request", daemon=True)
                     # Reserve the call lock before returning. The worker owns
                     # it through result storage; concurrent requests never queue.
                     self._request_thread.start()
                     handed_off = True
-                    return {"state": "request_processing", "request_id": request_id, "action": action,
-                            "request_finished": False, "execution_confirmed": False,
-                            "message": "正在处理请求；请通过 info/status 的 last_request 查询回执，"
-                                       "并以 status 的实时状态和现场观察确认下一动作条件；不会自动通知物理完成"}
+            if handed_off:
+                # Core registers ACP only after receiving the MCP response. Return
+                # an already-available result inline instead of racing that registration.
+                try:
+                    return inline_result.result(timeout=0.1)
+                except FutureTimeout:
+                    if not inline_result.cancel():
+                        return inline_result.result()  # Worker is publishing the inline result.
+                return {"state": "request_processing", "request_id": request_id, "action_id": request_id,
+                        "action": action, "request_finished": False, "execution_confirmed": False,
+                        "message": "正在等待 SDK 回执；Core 将收到请求处理结果。机身动作完成情况需另行确认。"}
             return self._perform_request(action, process, receiver, cancelled)
         except Exception as exc:
             with self._state_lock:
@@ -483,22 +494,35 @@ class PresetPosturesCard:
                       "message": str(exc), **progress}
             return result
 
-    def _run_async(self, action, request_id, process, receiver, cancelled):
-        result = {"state": "unknown", "message": "请求处理未获得结果"}
+    def _run_async(self, action, request_id, process, receiver, cancelled, inline_result):
         try:
-            result = self._perform_request(action, process, receiver, cancelled)
-        except Exception as exc:
-            result = {"state": "unknown", "message": str(exc)}
-        finally:
             try:
-                result = {**result, "action": action, "request_id": request_id,
-                          "request_finished": True, "execution_confirmed": False}
-                # Store the RPC outcome for explicit polling. Never emit ACP
-                # completed/error/cancelled: each would clear a physical barrier.
-                with self._state_lock:
-                    self._last = dict(result)
-            finally:
-                self._finish_request()
+                result = self._perform_request(action, process, receiver, cancelled)
+                if not isinstance(result, dict) or not isinstance(result.get("state"), str):
+                    raise ValueError("SDK 请求处理结果格式无效")
+            except Exception as exc:
+                result = {"state": "unknown", "message": str(exc)}
+            result = {**result, "action": action, "request_id": request_id,
+                      "request_finished": True, "execution_confirmed": False}
+            # Atomically choose one delivery path. Cancelling the Future only
+            # closes the inline response window; it never cancels the SDK command.
+            inline = inline_result.set_running_or_notify_cancel()
+            if not inline:
+                result["action_id"] = request_id
+            with self._state_lock:
+                self._last = result
+        finally:
+            self._finish_request()
+
+        if inline:
+            inline_result.set_result(result)
+            return
+        status = {"accepted": "completed", "idle": "completed", "cancelled": "cancelled"}.get(
+            result["state"], "error")
+        if not self._post_result(request_id, status, result):
+            with self._state_lock:
+                if self._last is result:
+                    self._last = {**result, "acp_delivery": "unconfirmed"}
 
     def _finish_request(self):
         with self._state_lock:

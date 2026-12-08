@@ -108,7 +108,11 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(set(conditional["if"]["properties"]["action"]["enum"]), movement_actions)
         self.assertEqual(conditional["then"]["required"], ["confirm"])
         self.assertIs(conditional["then"]["properties"]["confirm"]["const"], True)
-        self.assertNotIn("x-completion", schema)  # Request ACK is not physical completion.
+        completion = schema["x-completion"]
+        self.assertEqual(set(completion["actions"]), movement_actions)
+        self.assertFalse(completion.get("background", False))
+        self.assertEqual(definition["topic_out"], [])
+        self.assertNotIn("x-workbench", schema)
         self.assertIsNone(card.dispatch("invented_motion", {}))
 
     def test_every_motion_requires_boolean_confirmation_before_worker_contact(self):
@@ -129,6 +133,7 @@ class PresetTests(unittest.TestCase):
                         self.assertFalse(result["mode_request_sent"])
                         self.assertFalse(result["motion_request_sent"])
                         self.assertNotIn("request_id", result)
+                        self.assertNotIn("action_id", result)
                         self.assertFalse(card._call_lock.locked())
                         self.assertIsNone(card._active_request_id)
             connection.assert_not_called()
@@ -503,7 +508,8 @@ class PresetTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("Q1_RUN_DDS_TESTS") == "1", "requires Q1 ARM64 image")
 class DdsPresetTests(unittest.TestCase):
-    def test_real_sdk_roundtrip_on_isolated_domain(self):
+    @patch.object(PresetPosturesCard, "_post_result", return_value=True)
+    def test_real_sdk_roundtrip_on_isolated_domain(self, post_result):
         import rclpy
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import Imu
@@ -587,13 +593,20 @@ class DdsPresetTests(unittest.TestCase):
             for action in ("status", "wave", "reset", "boxing"):
                 result = card.dispatch(action, {"confirm": True})
                 if action != "status":
-                    self.assertEqual(result["state"], "request_processing")
                     request_id = result["request_id"]
-                    card._request_thread.join(timeout=30)
-                    self.assertFalse(card._request_thread.is_alive())
-                    result = card.dispatch("info", {})["last_request"]
-                    self.assertEqual(result["request_id"], request_id)
+                    if result["state"] == "request_processing":
+                        self.assertEqual(result["action_id"], request_id)
+                        card._request_thread.join(timeout=30)
+                        self.assertFalse(card._request_thread.is_alive())
+                        result = card.dispatch("info", {})["last_request"]
+                        self.assertEqual(result["request_id"], request_id)
+                        post_result.assert_called_once_with(request_id, "completed", result)
+                        post_result.reset_mock()
+                    else:
+                        self.assertNotIn("action_id", result)
+                        post_result.assert_not_called()
                     self.assertFalse(result["execution_confirmed"])
+                    self.assertTrue(result["request_finished"])
                 self.assertEqual(result["state"], "ready" if action == "status" else "accepted", result)
                 pid = card._worker[0].pid
                 if worker_pid is not None:

@@ -40,9 +40,19 @@ checks the selected action's posture conditions and reconciles the controller re
 native motion telemetry received within the past 0.5 s.
 
 If the first call returns `initializing`, submit a new request after the connection is
-ready. When a call returns a `request_id`, use `info` to look up the matching result.
-`accepted` acknowledges the controller's receipt. The card cannot confirm physical
-completion and never automatically retries a motion with an unknown outcome.
+ready. An SDK result available during the initial call is returned directly. Otherwise
+the card returns `request_processing` with matching `request_id` and `action_id`.
+Core waits for that request's ACP callback at `/api/acp/complete`. For a wave, for
+example, ACP `completed` with `state=accepted` means Q1 accepted the request.
+A reset that requires no command also completes, with `state=idle`. Rejections and
+unknown outcomes (including an SDK timeout) report `error`. A cancelled request
+reports `cancelled`.
+
+Each result carries `execution_confirmed=false`. Core may dispatch a dependent action
+after the SDK result arrives, while the robot can still be moving. The existing posture
+and readiness checks run again for the next request. The latest SDK result remains
+available in `info.last_request` even if the callback fails. Retries send only the
+notification to Core.
 
 ## Deployment
 
