@@ -43,7 +43,10 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 **契约**
 
-- `start` → `{"state": "running"}`，为每路起一个取流线程；`stop` → `{"state": "idle"}`，终止进程并清空状态。
+- `start` / `stop` 是 **per-lane** 的：画布上前后视是两张独立的卡，`start` 前视只起前视那一路，
+  `stop` 前视也不会碰到后视的 ffmpeg。返回值仍是 `{"state": "running"}` / `{"state": "idle"}`。
+- 每一路各自持有取流线程、`ffmpeg` 进程和一个停止标志；某一路的线程因为 spawn 失败退出后，
+  再 `start` 这一路会重新拉起，不会被上一次的失败永久锁死。
 - `info`（或直接读卡）返回扁平标量：`lane`、`topic`、`source_rtsp`、`source_codec=h265`、
   `output_format=image/jpeg`、`decoder=ffmpeg`、`fps`、`max_width`、`quality`、`frames`、`restarts`、
   `width`、`height`、`last_frame_bytes`、`last_frame_age_s`、`last_error`、`last_error_at`，
