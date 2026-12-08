@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.error import URLError
 
 from PIL import Image
 import pytest
@@ -16,6 +17,13 @@ from common.vendor_runtime import DriverBundle
 from rokae.helios.camera_capture import SOURCES, CameraCapture, CameraSources
 from rokae.helios import vision_capture
 from rokae.helios.vision_capture import DATA_DIR, VisionCapture
+
+
+HAS_VIDEO_ENCODER = bool(shutil.which("gst-inspect-1.0")) and subprocess.run(
+    ["gst-inspect-1.0", "x264enc"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+).returncode == 0
+requires_video_encoder = pytest.mark.skipif(not HAS_VIDEO_ENCODER, reason="requires GStreamer x264enc")
+requires_video_decoder = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg to verify MP4 output")
 
 
 @pytest.fixture(autouse=True)
@@ -157,7 +165,8 @@ def test_unavailable_camera_fails_without_fallback_or_file(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg with libx264")
+@requires_video_encoder
+@requires_video_decoder
 def test_video_completion_and_overlapping_preview(camera_rig, tmp_path, monkeypatch):
     pool, workers = camera_rig
     monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/work/attachments")
@@ -188,7 +197,8 @@ def test_video_completion_and_overlapping_preview(camera_rig, tmp_path, monkeypa
     assert preview.snapshot()["state"] == "idle"
 
 
-@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg with libx264")
+@requires_video_encoder
+@requires_video_decoder
 def test_five_independent_recordings(camera_rig, tmp_path):
     pool, workers = camera_rig
     card = VisionCapture(pool, folder=tmp_path)
@@ -211,7 +221,7 @@ def test_five_independent_recordings(camera_rig, tmp_path):
         card.stop()
 
 
-@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg with libx264")
+@requires_video_encoder
 def test_plain_core_recordings_release_on_last_card_stop(camera_rig, tmp_path):
     pool, workers = camera_rig
     card = VisionCapture(pool, folder=tmp_path)
@@ -255,6 +265,20 @@ def test_acp_uses_core_tls_policy_for_configured_url(core_url, monkeypatch, tmp_
     assert payload["action_id"] == "capture-job"
     assert payload["status"] == "completed"
     assert payload["result"] == result
+
+
+def test_acp_failure_logs_action_id(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("AGENT_CORE_URL", "https://helios-core:15678")
+
+    def unavailable(*args, **kwargs):
+        raise URLError("Core is unreachable")
+
+    monkeypatch.setattr(vision_capture, "urlopen", unavailable)
+    card = VisionCapture(CameraSources({}), folder=tmp_path)
+    card.notify({"id": "capture-job"}, {"state": "recorded"})
+    log = capsys.readouterr().err
+    assert "ACP delivery failed for action_id=capture-job" in log
+    assert "Core is unreachable" in log
 
 
 def test_attachment_paths_follow_persistent_mount(monkeypatch):

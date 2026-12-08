@@ -4,9 +4,9 @@ import os
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
 import re
-import shutil
 import ssl
 import subprocess
+import sys
 from threading import Event, RLock, Thread, Timer
 import time
 from urllib.request import Request, urlopen
@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
 from .camera import camera_instance_id, selected_camera
-from .camera_capture import SOURCES
+from .camera_capture import SOURCES, jpeg_dimensions
 
 
 DATA_DIR = Path("/opt/phanthy-motus/data")
@@ -92,10 +92,14 @@ class _MediaSession:
         watchdog = None
         try:
             fps = self.cameras.fps
+            width, height = jpeg_dimensions(job["first_frame"])
             process = subprocess.Popen(
-                ["ffmpeg", "-nostdin", "-v", "error", "-threads", "2", "-f", "image2pipe", "-framerate", str(fps),
-                 "-c:v", "mjpeg", "-i", "pipe:0", "-an", "-filter_threads", "1", "-c:v", "libx264", "-threads", "2", "-preset", "ultrafast",
-                 "-pix_fmt", "yuv420p", str(temp)], stdin=subprocess.PIPE)
+                ["gst-launch-1.0", "-q",
+                 "fdsrc", "fd=0", "!", f"image/jpeg,width={width},height={height},framerate={fps}/1", "!",
+                 "jpegdec", "!", "videoconvert", "!", "video/x-raw,format=I420", "!",
+                 "x264enc", "speed-preset=ultrafast", "tune=zerolatency", "threads=2", "!",
+                 "mp4mux", "!", "filesink", f"location={temp}"],
+                stdin=subprocess.PIPE)
             with self.control:
                 job["process"] = process
                 if job["cancel"].is_set():
@@ -183,8 +187,6 @@ class _MediaSession:
             duration = float(args.get("duration", DEFAULT_DURATION_S)) if action == "record_video" else None
             if duration is not None and not 1 <= duration <= MAX_DURATION_S:
                 raise ValueError(f"Recording duration must be between 1 and {MAX_DURATION_S} seconds")
-            if not shutil.which("ffmpeg"):
-                raise ValueError("FFmpeg is unavailable")
             path = self.path(args.get("video_name"), ".mp4")
             with self.control:
                 if self.recording:
@@ -261,11 +263,13 @@ class VisionCapture:
         return [definition]
 
     def notify(self, job, result):
+        action_id = job["id"]
         url = os.environ.get("AGENT_CORE_URL", "").rstrip("/")
         if not url:
-            print("[vision_capture] ACP delivery skipped: set AGENT_CORE_URL in the driver deployment", flush=True)
+            print(f"[vision_capture] ACP delivery skipped for action_id={action_id}: AGENT_CORE_URL is unset",
+                  file=sys.stderr, flush=True)
             return
-        payload = {"action_id": job["id"], "tool": self.TOOL_NAME, "ts": time.time(), "result": result,
+        payload = {"action_id": action_id, "tool": self.TOOL_NAME, "ts": time.time(), "result": result,
                    "status": {"recorded": "completed", "cancelled": "cancelled"}.get(result["state"], "error")}
         try:
             # Core uses a self-signed certificate, including when its address is
@@ -276,8 +280,9 @@ class VisionCapture:
             with urlopen(Request(url + "/api/acp/complete", json.dumps(payload).encode(),
                                  {"Content-Type": "application/json"}), timeout=3, context=context):
                 pass
-        except OSError as exc:
-            print(f"[vision_capture] ACP delivery failed: {exc}", flush=True)
+        except (OSError, ValueError) as exc:
+            print(f"[vision_capture] ACP delivery failed for action_id={action_id}: {exc}",
+                  file=sys.stderr, flush=True)
 
     def start(self):
         pass  # The driver can start before any camera is needed.

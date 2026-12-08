@@ -11,7 +11,7 @@ RUN find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
     && apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 \
        -o Acquire::https::Timeout=20 -o APT::Update::Error-Mode=any update \
     && apt-get install -y --no-install-recommends \
-    ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+    gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly \
     && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /driver/rokae/helios/requirements.txt
 ARG PYPI_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple
@@ -51,7 +51,8 @@ COPY deploy/ /deploy/
 ENV PYTHONPATH=/driver PYTHONUNBUFFERED=1 RCUTILS_COLORIZED_OUTPUT=0 ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 RUN gst-inspect-1.0 v4l2src >/dev/null && gst-inspect-1.0 jpegenc >/dev/null \
     && gst-inspect-1.0 videorate >/dev/null \
-    && ffmpeg -v error -f lavfi -i color=s=16x16 -frames:v 1 -c:v libx264 -f null - \
+    && gst-inspect-1.0 jpegdec >/dev/null \
+    && gst-inspect-1.0 x264enc >/dev/null && gst-inspect-1.0 mp4mux >/dev/null \
     && test -f /opt/orbbec-sdk/libOrbbecSDK.so.2.9.3 && test -f /opt/orbbec-sdk/OrbbecSDKConfig.xml \
     && /bin/bash -c 'source /opt/ros/humble/setup.bash && python3 -c "import rokae.helios.main; import rclpy"'
 CMD ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && exec python3 -m rokae.helios.main"]

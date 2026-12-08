@@ -119,7 +119,7 @@
 │  │    ↓ 管道                                      │ │
 │  │  Python 采集线程 → 保留每路最新完整 JPEG 帧    │ │
 │  │    ├─ 拍照：取请求后到达的一帧 → JPG           │ │
-│  │    └─ 录像：按帧率送入 FFmpeg → H.264 / MP4    │ │
+│  │    └─ 录像：GStreamer x264enc → H.264 / MP4    │ │
 │  │  文件完成 → MCP 动作结果（定时录像通过 ACP）   │ │
 │  └────────────────────────────────────────────────┘ │
 │  媒体目录 /opt/phanthy-motus/data/images（持久化）  │
@@ -127,7 +127,7 @@
 Core / Skill 读取 channel_reply_path → channel_reply → 原会话
 ```
 
-镜像内的 FFmpeg 将 JPEG 帧编码为 MP4。应用通过标准 Compose 挂载把媒体保存到宿主机 `/opt/phanthy-motus/data/images`，Core 默认在 `/work/resource/images` 读取。使用其他映射时，将同一宿主机目录挂到 Core 允许发送的目录，再在部署环境中将 `PHANTHY_CHANNEL_OUTPUT_DIR` 设为 Core 容器内该目录的绝对路径。例如使用 `/work/attachments/helios`，返回的附件路径就是 `/work/attachments/helios/<文件名>`。
+录像复用镜像中的 GStreamer JPEG 解码和 MP4 封装能力，通过 Ubuntu 的 `gstreamer1.0-plugins-ugly` 提供 `x264enc`。应用通过标准 Compose 挂载把媒体保存到宿主机 `/opt/phanthy-motus/data/images`，Core 默认在 `/work/resource/images` 读取。使用其他映射时，将同一宿主机目录挂到 Core 允许发送的目录，再在部署环境中将 `PHANTHY_CHANNEL_OUTPUT_DIR` 设为 Core 容器内该目录的绝对路径。例如使用 `/work/attachments/helios`，返回的附件路径就是 `/work/attachments/helios/<文件名>`。
 
 需要飞书回传时，在已接入飞书的 Core 中导入并启用 [Helios 拍照回传飞书 Skill](feishu_snapshot_skill.json)，并为 `decision_core` 绑定 `vision_capture` 和 `channel_reply`。Skill 读取本次拍照或录像完成后的 `channel_reply_path`，通过 `channel_reply` 的 `files` 参数发送，并用触发消息的 `source_message_id` 回复原会话。直接在画布执行拍照或录像时，卡片保存媒体并返回路径。
 
