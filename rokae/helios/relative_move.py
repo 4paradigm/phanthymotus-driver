@@ -36,6 +36,16 @@ def _positive(config, key, default):
     return float(value)
 
 
+class ActionId(str):
+    """An action_id the MCP handler hands back to response_sent() once the reply is written.
+
+    It serializes as the plain string; the class attribute is the opt-in mark that
+    common.vendor_runtime.marked_strings looks for."""
+
+    __slots__ = ()
+    response_mark = "loco_relative_move_action"
+
+
 def acp_notify(action_id, status, result):
     context = ssl.create_default_context()
     context.check_hostname = False
@@ -176,7 +186,7 @@ class HeliosRelativeMove:
             except BaseException:
                 self._responses.pop(action_id, None)
                 raise
-        return {"state": "running", "action_id": action_id}
+        return {"state": "running", "action_id": ActionId(action_id)}
 
     def _launch(self, x, y, yaw, timeout, action_id=None):
         """Called under _lock. No action id means a stop-only recovery worker."""
@@ -267,7 +277,7 @@ class HeliosRelativeMove:
             self._complete(stop_id, status, reply)
 
         threading.Thread(target=run, daemon=True).start()
-        return {"state": "stopping", "action_id": stop_id}
+        return {"state": "stopping", "action_id": ActionId(stop_id)}
 
     def _stop_move(self):
         """Serialize stops; only a positive worker result clears an unconfirmed-stop fault."""

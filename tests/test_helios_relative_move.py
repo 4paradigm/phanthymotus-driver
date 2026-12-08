@@ -295,6 +295,7 @@ def stop(move, notified):
     if "action_id" not in reply:
         return reply
     assert reply["state"] == "stopping"
+    assert getattr(type(reply["action_id"]), "response_mark", None)  # released by response_sent
     assert wait_for(lambda: any(n[0] == reply["action_id"] for n in notified))
     status, result = next(n[1:] for n in notified if n[0] == reply["action_id"])
     assert status == ("completed" if result["state"] == "idle" else "error")
@@ -1206,6 +1207,10 @@ def test_completion_waits_for_the_response_that_carries_the_action_id():
 
     move = HeliosRelativeMove(dict(ENABLED), popen=popen, notify=lambda *a: notified.append(a))
     reply = move.dispatch("move", {"x_m": 0.1})
+    # The handler only calls response_sent for strings that carry the mark.
+    from common.vendor_runtime import marked_strings
+    assert marked_strings(reply) == [reply["action_id"]]
+    assert json.loads(json.dumps(reply))["action_id"] == reply["action_id"]
     assert wait_for(lambda: move._proc is None)  # the outcome is known ...
     threading.Event().wait(0.2)
     assert notified == []  # ... but held until the response is out
@@ -1234,6 +1239,7 @@ def test_bundle_calls_response_sent_after_the_mcp_reply():
     import http.client
     from http.server import ThreadingHTTPServer
     from common.vendor_runtime import DriverBundle, make_handler
+    from rokae.helios.relative_move import ActionId
 
     order = []
 
@@ -1242,7 +1248,7 @@ def test_bundle_calls_response_sent_after_the_mcp_reply():
             return [{"name": "act", "type": "actuator", "inputSchema": {}}]
 
         def dispatch(self, action, args):
-            return {"state": "running", "action_id": "a1"}
+            return {"state": "running", "action_id": ActionId("a1"), "note": "plain"}
 
         def response_sent(self, action_id):
             order.append(("response_sent", action_id))
@@ -1259,6 +1265,7 @@ def test_bundle_calls_response_sent_after_the_mcp_reply():
         order.append(("reply", None))
         assert json.loads(body["result"]["content"][0]["text"])["action_id"] == "a1"
         assert wait_for(lambda: ("response_sent", "a1") in order)
+        assert [o for o in order if o[0] == "response_sent"] == [("response_sent", "a1")]  # only the marked id
     finally:
         server.shutdown()
 
