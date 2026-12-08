@@ -28,6 +28,39 @@ plugin_mod = load("lynx_m20_loco_servo_plugin", DRIVER / "loco_servo_plugin.py")
 m20 = load("lynx_m20_loco_servo_device", DRIVER / "device.py")
 
 
+class CountingLock:
+    """可重入锁 + 持有计数。
+
+    ``threading.RLock`` 在同一线程里可重入，所以「从回调里再 acquire 一次」永远成功，
+    测不出「当前是否被持有」。这里额外记一层深度，让用例能直接断言临界区。
+    """
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._depth = 0
+
+    def acquire(self, blocking=True, timeout=-1):
+        got = self._lock.acquire(blocking, timeout) if blocking else self._lock.acquire(False)
+        if got:
+            self._depth += 1
+        return got
+
+    def release(self):
+        self._depth = max(0, self._depth - 1)
+        self._lock.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc_info):
+        self.release()
+        return False
+
+    def held(self):
+        return self._depth > 0
+
+
 class FakeNative:
     def __init__(self): self.sent = []
     def send_velocity(self, command, items):
@@ -58,6 +91,8 @@ class FakeNodes:
         self.stream_calls = []
         self.active_stream = None
         self.nav_active = False
+        # 与 M20Nodes 一样有底盘仲裁锁，才能测「检查与激活是否原子」。
+        self.chassis_lock = CountingLock()
 
     def stop_velocity(self, reason="command"):
         self.stopped.append(reason)
@@ -243,6 +278,56 @@ class PluginTests(unittest.TestCase):
         self.assertTrue(plugin.pause_for_explicit_command(reason="motion.stand"))
         self.assertEqual("paused", plugin.dispatch("info", {})["state"])
 
+    def test_resume_is_refused_while_motion_owns_the_chassis(self):
+        """暂停期间 motion 拿走了底盘，恢复就等于把它的指令顶掉。"""
+        plugin, nodes = self.make_plugin()
+        plugin.dispatch("start", {"input_topic": "/ctrl", "dry_run": True})
+        plugin.pause_for_explicit_command(reason="motion.stand")
+        nodes._motion_command = {"owner": "motion", "command": 21}
+        result = plugin.dispatch("resume", {})
+        self.assertEqual("error", result["state"])
+        self.assertEqual("CHASSIS_BUSY", result["code"])
+        self.assertIn("motion", result["message"])
+        self.assertEqual("paused", plugin.dispatch("info", {})["state"], "被拒后必须仍是暂停态")
+        # 占用者退出后可以正常恢复。
+        nodes._motion_command = None
+        self.assertEqual("running", plugin.dispatch("resume", {})["state"])
+
+    def test_resume_is_refused_while_navigation_holds_the_lease(self):
+        plugin, nodes = self.make_plugin()
+        plugin.dispatch("start", {"input_topic": "/ctrl", "dry_run": True})
+        plugin.pause_for_explicit_command(reason="navigation goal")
+        nodes.nav_active = True
+        result = plugin.dispatch("resume", {})
+        self.assertEqual("error", result["state"])
+        self.assertIn("navigation", result["message"])
+        self.assertEqual("paused", plugin.dispatch("info", {})["state"])
+
+    def test_pause_is_still_allowed_while_another_card_owns_the_chassis(self):
+        """暂停只会让底盘更安全，不该被仲裁拦下。"""
+        plugin, nodes = self.make_plugin()
+        plugin.dispatch("start", {"input_topic": "/ctrl", "dry_run": True})
+        nodes._motion_command = {"owner": "motion", "command": 21}
+        self.assertEqual("paused", plugin.dispatch("pause", {})["state"])
+
+    def test_start_holds_the_chassis_lock_through_activation(self):
+        """检查占用与置 running 必须在同一临界区，否则中间能被 motion 插进来。"""
+        nodes = FakeNodes()
+        observed = {}
+        timers = []
+
+        def factory(topic, callback):
+            observed["locked"] = nodes.chassis_lock.held()
+            return object(), object()
+
+        plugin = plugin_mod.M20LocoServoPlugin(
+            nodes, ros2=FakeRos2(), subscription_factory=factory,
+            timer_factory=lambda period, callback: timers.append(period) or object(),
+        )
+        self.assertEqual("ready", plugin.dispatch("start", {"input_topic": "/ctrl", "dry_run": True})["state"])
+        self.assertTrue(observed["locked"], "订阅（激活）阶段必须仍持有底盘锁")
+        self.assertFalse(nodes.chassis_lock.held(), "返回后必须释放")
+
 
 class _StringMessage:
     """std_msgs/String 的最小替身：插件只读 .data。"""
@@ -337,11 +422,19 @@ class NavNodes:
         self.loco_servo = FakeServo()
         self.requests = []
         self.leases = []
+        self.reply = {"ErrorCode": 0}
+        self.raise_on_request = False
+        self.lock_held_during_request = None
+        self.chassis_lock = CountingLock()
         self.native = types.SimpleNamespace(request=self._request)
 
     def _request(self, message_type, command, items=None):
         self.requests.append((message_type, command, items))
-        return {"ErrorCode": 0}
+        # 请求发出时底盘锁是否被派发方持有：这就是「暂停 + 下发」在同一个临界区里。
+        self.lock_held_during_request = self.chassis_lock.held()
+        if self.raise_on_request:
+            raise TimeoutError("basic_server TCP 响应超时")
+        return dict(self.reply)
 
     def mark_navigation(self, active=True):
         self.leases.append(active)
@@ -379,6 +472,101 @@ class NavigationArbitrationTests(unittest.TestCase):
         plugin.dispatch("goal", {"x": 1.0, "y": 2.0, "yaw": 0.0})
         plugin.dispatch("status", {})
         self.assertEqual([True, True], nodes.leases, "已有租约时应续租")
+
+    def test_rejected_goal_does_not_take_the_lease(self):
+        """回执带非零错误时导航没跑起来，不该把底盘锁 600 秒。"""
+        nodes = self.make_nodes()
+        nodes.reply = {"ErrorCode": 7}
+        plugin = m20.M20ProNavigationPlugin(nodes)
+        plugin.dispatch("goal", {"x": 1.0, "y": 2.0, "yaw": 0.0})
+        self.assertEqual([], nodes.leases)
+        self.assertFalse(nodes.navigation_active())
+
+    def test_rejected_localize_does_not_take_the_lease(self):
+        nodes = self.make_nodes()
+        nodes.reply = {"PatrolDevice": {"Type": 2101, "Command": 1, "Items": {"Result": 2}}}
+        plugin = m20.M20ProNavigationPlugin(nodes)
+        plugin.dispatch("localize", {"x": 0.0, "y": 0.0, "yaw": 0.0})
+        self.assertEqual([], nodes.leases)
+
+    def test_goal_that_throws_takes_no_lease(self):
+        nodes = self.make_nodes()
+        nodes.raise_on_request = True
+        plugin = m20.M20ProNavigationPlugin(nodes)
+        with self.assertRaises(TimeoutError):
+            plugin.dispatch("goal", {"x": 1.0, "y": 2.0, "yaw": 0.0})
+        self.assertEqual([], nodes.leases)
+
+    def test_cancel_rejected_by_device_keeps_the_lease(self):
+        """取消被拒时导航可能还在跑，这时松手会让 servo 抢到底盘。"""
+        nodes = self.make_nodes()
+        plugin = m20.M20ProNavigationPlugin(nodes)
+        plugin.dispatch("goal", {"x": 1.0, "y": 2.0, "yaw": 0.0})
+        nodes.reply = {"ErrorCode": 3}
+        plugin.dispatch("cancel", {})
+        self.assertEqual((1004, 1), nodes.requests[-1][:2])
+        self.assertTrue(nodes.navigation_active(), "取消失败必须保留租约")
+        self.assertNotIn(False, nodes.leases)
+
+    def test_cancel_that_throws_keeps_the_lease(self):
+        nodes = self.make_nodes()
+        plugin = m20.M20ProNavigationPlugin(nodes)
+        plugin.dispatch("goal", {"x": 1.0, "y": 2.0, "yaw": 0.0})
+        nodes.raise_on_request = True
+        with self.assertRaises(TimeoutError):
+            plugin.dispatch("cancel", {})
+        self.assertTrue(nodes.navigation_active(), "取消超时不能当成取消成功")
+
+    def test_navigation_dispatch_holds_the_chassis_lock_while_acting(self):
+        nodes = self.make_nodes()
+        plugin = m20.M20ProNavigationPlugin(nodes)
+        plugin.dispatch("goal", {"x": 1.0, "y": 2.0, "yaw": 0.0})
+        self.assertTrue(nodes.lock_held_during_request,
+                        "pause + 下发必须在底盘锁内完成，否则 servo 能插进中间")
+
+
+class MotionArbitrationTests(unittest.TestCase):
+    """motion 卡的抢占也必须在底盘锁内：否则暂停之后、下发之前能被 servo 插进来。"""
+
+    def make_nodes(self):
+        class SpyServo:
+            def __init__(self, lock):
+                self.lock = lock
+                self.paused = []
+                self.lock_held_when_pausing = None
+
+            def pause_for_explicit_command(self, reason=""):
+                self.paused.append(reason)
+                self.lock_held_when_pausing = self.lock.held()
+                return True
+
+        lock = CountingLock()
+        nodes = types.SimpleNamespace(
+            chassis_lock=lock,
+            native=types.SimpleNamespace(request=lambda t, c, i=None: {"ErrorCode": 0}),
+            publish_motion_event=lambda *a, **k: None,
+        )
+        nodes.loco_servo = SpyServo(lock)
+        return nodes
+
+    def test_motion_dispatch_holds_the_chassis_lock_while_preempting(self):
+        nodes = self.make_nodes()
+        plugin = m20.M20MotionPlugin(nodes)
+        plugin.dispatch("stand", {"transport": "native"})
+        self.assertEqual(["motion.stand"], nodes.loco_servo.paused)
+        self.assertTrue(nodes.loco_servo.lock_held_when_pausing,
+                        "抢占 servo 时必须已经握住底盘锁")
+        self.assertFalse(nodes.chassis_lock.held(), "返回后必须释放")
+
+    def test_motion_dispatch_works_without_a_servo_card(self):
+        """没启用 loco_servo 时不能因为缺锁/缺插件就走不通。"""
+        nodes = types.SimpleNamespace(
+            chassis_lock=CountingLock(),
+            native=types.SimpleNamespace(request=lambda t, c, i=None: {"ErrorCode": 0}),
+            publish_motion_event=lambda *a, **k: None,
+        )
+        plugin = m20.M20MotionPlugin(nodes)
+        self.assertEqual({"ErrorCode": 0}, plugin.dispatch("stand", {"transport": "native"}))
 
 
 class BundleTests(unittest.TestCase):

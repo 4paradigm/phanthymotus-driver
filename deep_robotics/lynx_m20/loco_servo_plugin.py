@@ -83,6 +83,16 @@ class M20LocoServoPlugin:
         sink.tick()
 
     # ── 仲裁 ────────────────────────────────────────────────────────────────
+    def _chassis_lock(self):
+        """底盘仲裁锁，与 motion / navigation 共用一把。
+
+        拿锁顺序固定 ``chassis_lock -> self._lock``：显式指令路径也是先抢底盘锁再
+        调 ``pause_for_explicit_command``（里面取插件锁），顺序一致才不会绕成环。
+        测试替身没有这把锁时退化成插件自己的锁（RLock，可重入）。
+        """
+        lock = getattr(self.nodes, "chassis_lock", None)
+        return lock if lock is not None else self._lock
+
     def _motion_in_flight(self):
         """motion / navigation 卡是否正在占用底盘；返回占用者名字或 None。"""
         command = getattr(self.nodes, "_motion_command", None)
@@ -148,39 +158,40 @@ class M20LocoServoPlugin:
             return {"state": "error", "code": error,
                     "message": "启用实时底盘控制需要 confirm=true" if error == "CONFIRM_REQUIRED"
                                else "dry_run 必须是布尔值"}
-        with self._lock:
-            if self._running:
-                return {"state": "error", "message": "loco_servo 已在运行"}
-            holder = self._motion_in_flight()
-            if holder == "motion":
-                return {"state": "error", "message": "motion 正在控制底盘，请先停止"}
-            if holder == "navigation":
-                return {"state": "error",
-                        "message": "navigation 仍在占用底盘（导航租约未过期），请先 navigation cancel"}
-            if self.nodes.core is None:
-                return {"state": "error", "message": "没有 core ROS2 节点，无法订阅 control/velocity"}
-            self._sink = ControlSink(
-                self._descriptor,
-                self._apply,
-                on_watchdog=self._hold,
-                on_abort=self._hold,
-                escalate_after=2,
-            )
-            try:
-                node, subscription = self._subscription_factory(topic, self._on_message)
-                self._node, self._subscription = node, subscription
-            except Exception as exc:
-                self._sink = None
-                return {"state": "error", "message": f"订阅 control/velocity 失败: {exc}"}
-            try:
-                # 没有定时器，静默看门狗永远不会触发——宁可拒绝启动，也不上线一个
-                # 「报文一停就继续走」的底盘速度卡。
-                self._timer = self._timer_factory(spec.WATCHDOG_MS / 2000.0, self._tick)
-            except Exception as exc:
-                self._teardown_locked()
-                return {"state": "error", "message": f"创建看门狗定时器失败: {exc}"}
-            self._dry_run = dry_run
-            self._topic, self._running, self._paused = topic, True, False
+        with self._chassis_lock():
+            with self._lock:
+                if self._running:
+                    return {"state": "error", "message": "loco_servo 已在运行"}
+                holder = self._motion_in_flight()
+                if holder == "motion":
+                    return {"state": "error", "message": "motion 正在控制底盘，请先停止"}
+                if holder == "navigation":
+                    return {"state": "error",
+                            "message": "navigation 仍在占用底盘（导航租约未过期），请先 navigation cancel"}
+                if self.nodes.core is None:
+                    return {"state": "error", "message": "没有 core ROS2 节点，无法订阅 control/velocity"}
+                self._sink = ControlSink(
+                    self._descriptor,
+                    self._apply,
+                    on_watchdog=self._hold,
+                    on_abort=self._hold,
+                    escalate_after=2,
+                )
+                try:
+                    node, subscription = self._subscription_factory(topic, self._on_message)
+                    self._node, self._subscription = node, subscription
+                except Exception as exc:
+                    self._sink = None
+                    return {"state": "error", "message": f"订阅 control/velocity 失败: {exc}"}
+                try:
+                    # 没有定时器，静默看门狗永远不会触发——宁可拒绝启动，也不上线一个
+                    # 「报文一停就继续走」的底盘速度卡。
+                    self._timer = self._timer_factory(spec.WATCHDOG_MS / 2000.0, self._tick)
+                except Exception as exc:
+                    self._teardown_locked()
+                    return {"state": "error", "message": f"创建看门狗定时器失败: {exc}"}
+                self._dry_run = dry_run
+                self._topic, self._running, self._paused = topic, True, False
         return {"state": "ready", "input": topic, "dry_run": dry_run,
                 "control_interface": self._descriptor_raw}
 
@@ -213,13 +224,28 @@ class M20LocoServoPlugin:
         return {"state": "idle"}
 
     def _halt(self, paused):
-        with self._lock:
-            if not self._running:
-                return {"state": "idle"}
-            self._paused = bool(paused)
-            if paused:
+        if paused:
+            with self._lock:
+                if not self._running:
+                    return {"state": "idle"}
+                self._paused = True
                 self._hold()
-        return {"state": "paused" if paused else "running", "input": self._topic}
+            return {"state": "paused", "input": self._topic}
+        # 恢复也必须过仲裁：暂停期间 motion / navigation 可能已经把底盘拿走了，
+        # 这时候把 _paused 放下，下一帧就会用 servo 流顶掉人家正在执行的指令。
+        with self._chassis_lock():
+            with self._lock:
+                if not self._running:
+                    return {"state": "idle"}
+                holder = self._motion_in_flight()
+                if holder == "motion":
+                    return {"state": "error", "code": "CHASSIS_BUSY",
+                            "message": "motion 正在控制底盘，无法恢复 loco_servo；请先 motion stopmotion"}
+                if holder == "navigation":
+                    return {"state": "error", "code": "CHASSIS_BUSY",
+                            "message": "navigation 仍在占用底盘（导航租约未过期），无法恢复 loco_servo；请先 navigation cancel"}
+                self._paused = False
+        return {"state": "running", "input": self._topic}
 
     # ── 指令流 ──────────────────────────────────────────────────────────────
     def _on_message(self, message):

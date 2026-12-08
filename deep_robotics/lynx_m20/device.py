@@ -6,11 +6,12 @@ from __future__ import annotations
 import json
 import threading
 import time
+from contextlib import nullcontext as _nullcontext
 
 import loco_servo_spec
 from loco_servo_plugin import M20LocoServoPlugin
 
-from basic_server import BasicServerClient
+from basic_server import BasicServerClient, response_accepted
 from common.vendor_runtime import action_schema, jsonable, tool
 
 
@@ -40,6 +41,10 @@ class M20Nodes:
         self.nav_cmd_pub = self.robot.create_publisher(NavCmd, topics.get("nav_cmd", "/NAV_CMD"), 10)
         self.charge_pub = self.robot.create_publisher(StdMsgInt32, topics.get("charge", "/CHARGE"), 10)
         self.lock = threading.Lock()
+        # 底盘仲裁锁：显式 motion / navigation 的「检查占用 + 抢占 + 下发」与
+        # loco_servo 的「检查占用 + 置 running」必须互斥。拿锁顺序固定为
+        # chassis_lock -> 各自插件锁，两边都按这个顺序取，不会绕成环。
+        self.chassis_lock = threading.RLock()
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
         self.values = {}
@@ -464,11 +469,22 @@ class M20MotionPlugin:
     }))
     def start(self): pass
     def stop(self): self.nodes.stop_velocity()
+    def _chassis(self):
+        """底盘仲裁锁；测试替身没有这把锁时退化成空上下文。"""
+        return getattr(self.nodes, "chassis_lock", None) or _nullcontext()
+
     def dispatch(self, action, args):
         servo = getattr(self.nodes, "loco_servo", None)
-        if servo is not None and action in self.ACTIONS:
+        if servo is None or action not in self.ACTIONS:
+            return self._dispatch_guarded(action, args)
+        # 抢占与下发要原子：只在暂停之后、下发之前松开仲裁的话，loco_servo 可能
+        # 在这中间 start 成功，随后我们这条显式指令和它同时写底盘。
+        with self._chassis():
             # 显式指令（人/LLM）优先于运行中的策略流：先让 loco_servo 停流。
             servo.pause_for_explicit_command(reason=f"motion.{action}")
+            return self._dispatch_guarded(action, args)
+
+    def _dispatch_guarded(self, action, args):
         try:
             return self._dispatch(action, args)
         except Exception as exc:
@@ -603,26 +619,39 @@ class M20ProNavigationPlugin:
                 servo.pause_for_explicit_command(reason=reason)
             except Exception:
                 pass
+    def _chassis(self):
+        """底盘仲裁锁；测试替身没有这把锁时退化成空上下文。"""
+        return getattr(self.nodes, "chassis_lock", None) or _nullcontext()
+
     def dispatch(self, action, args):
-        if action == "cancel":
-            self._pause_servo("navigation cancel")
-            self.nodes.mark_navigation(False)
-            return self.nodes.native.request(1004, 1)
-        if action == "status":
-            # 查询本身不占用底盘，只在已有导航租约时续租。
-            if self.nodes.navigation_active():
+        # 显式导航指令与 loco_servo 的启动互斥：先抢底盘再停流再下发，
+        # 否则 servo 可能在「我们检查完」与「我们下发」之间插进来。
+        with self._chassis():
+            if action == "cancel":
+                self._pause_servo("navigation cancel")
+                # 先发请求、再放租约：取消被拒绝时导航可能还在跑，这时松手会让
+                # loco_servo 立刻抢到底盘，和仍在执行的导航打架。
+                result = self.nodes.native.request(1004, 1)
+                if response_accepted(result):
+                    self.nodes.mark_navigation(False)
+                return result
+            if action == "status":
+                # 查询本身不占用底盘，只在已有导航租约时续租。
+                if self.nodes.navigation_active():
+                    self.nodes.mark_navigation(True)
+                return self.nodes.native.request(1007, 1)
+            if action == "localize":
+                self._pause_servo("navigation localize")
+                result = self.nodes.native.request(2101, 1, {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "Yaw": args["yaw"]})
+            else:
+                items = {"Value": 0, "MapID": 0, "PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "AngleYaw": args["yaw"], "PointInfo": args.get("point_type", 1), "Gait": GAITS[args.get("gait", "agile_flat")], "Speed": args.get("speed", 0), "Manner": int(bool(args.get("reverse", False))), "ObsMode": 0 if args.get("avoid_obstacles", True) else 1, "NavMode": int(bool(args.get("autonomous", True)))}
+                self._pause_servo("navigation goal")
+                result = self.nodes.native.request(1003, 1, items)
+            # 只在设备答「接受」之后才记租约：抛错说明导航没起来，回执带非零错误
+            # 说明设备拒了这个请求，两种都不该占住底盘。
+            if response_accepted(result):
                 self.nodes.mark_navigation(True)
-            return self.nodes.native.request(1007, 1)
-        if action == "localize":
-            self._pause_servo("navigation localize")
-            result = self.nodes.native.request(2101, 1, {"PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "Yaw": args["yaw"]})
-        else:
-            items = {"Value": 0, "MapID": 0, "PosX": args["x"], "PosY": args["y"], "PosZ": args.get("z", 0), "AngleYaw": args["yaw"], "PointInfo": args.get("point_type", 1), "Gait": GAITS[args.get("gait", "agile_flat")], "Speed": args.get("speed", 0), "Manner": int(bool(args.get("reverse", False))), "ObsMode": 0 if args.get("avoid_obstacles", True) else 1, "NavMode": int(bool(args.get("autonomous", True)))}
-            self._pause_servo("navigation goal")
-            result = self.nodes.native.request(1003, 1, items)
-        # 请求被接受后才记租约：抛错说明导航没起来，不该占住底盘。
-        self.nodes.mark_navigation(True)
-        return result
+            return result
 
 
 def build_plugins(config, namespace, ros2):
