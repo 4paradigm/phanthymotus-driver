@@ -58,6 +58,20 @@ def test_head_gesture_schema_requires_confirmation_only_for_motion():
     assert schema["x-action-params"]["cancel"]["params"] == []
 
 
+def test_head_gesture_displays_parameter_ranges():
+    fields = HeliosHead({}).get_tool()["inputSchema"]["properties"]
+    expected = {
+        "cycles": "1–5",
+        "speed": "0.25–25",
+        "scan_hold": "0.2–3",
+        "nod_amplitude": ">0.5, ≤40",
+        "shake_amplitude": ">0.5, ≤90",
+        "scan_amplitude": ">0.5, ≤90",
+    }
+    for name, bounds in expected.items():
+        assert fields[name]["description"].startswith(f"Range {bounds}. ")
+
+
 @pytest.mark.parametrize(("action", "parameter", "value", "accepted"), [
     ("nod", "nod_amplitude", 40, True),
     ("nod", "nod_amplitude", 40.01, False),

@@ -34,9 +34,9 @@ MAX_SEQUENCE_SECONDS = 52.0
 LOCAL_HEAD_CONTROL_URL = "ws://127.0.0.1:8888/ws"
 DEFAULT_HEAD_CONTROL_ENABLED = True
 AMPLITUDES = {
-    "nod": ("nod_amplitude", 12, HEAD_MODEL_LIMITS_DEG[1][1], "Nod pitch amplitude (degrees)"),
-    "shake": ("shake_amplitude", 25, HEAD_YAW_AMPLITUDE_MAX_DEG, "Shake yaw amplitude per side (degrees)"),
-    "scan": ("scan_amplitude", 25, HEAD_YAW_AMPLITUDE_MAX_DEG, "Scan yaw amplitude per side (degrees)"),
+    "nod": ("nod_amplitude", 12, HEAD_MODEL_LIMITS_DEG[1][1], "Nod pitch (°)"),
+    "shake": ("shake_amplitude", 25, HEAD_YAW_AMPLITUDE_MAX_DEG, "Shake yaw per side (°)"),
+    "scan": ("scan_amplitude", 25, HEAD_YAW_AMPLITUDE_MAX_DEG, "Scan yaw per side (°)"),
 }
 MOTION_ACTION_PARAMS = {
     "nod": ["nod_amplitude", "cycles", "speed"],
@@ -322,7 +322,7 @@ class HeliosHead:
 
     def get_tool(self):
         motion_actions = list(MOTION_ACTION_PARAMS)
-        return {
+        tool = {
             "name": self.PREFIX,
             "type": "actuator",
             "description": "Helios head gestures for nodding, shaking, scanning, recentering, and cancellation.",
@@ -346,12 +346,12 @@ class HeliosHead:
                     "confirm_motion": {"type": "boolean", "const": True,
                                        "description": "Set true after confirming the head can safely power on and move."},
                     "cycles": {"type": "integer", "minimum": 1, "maximum": 5, "default": 2,
-                               "description": "Gesture cycles"},
+                               "description": "Cycles (integer)"},
                     "speed": {"type": "number", "minimum": HEAD_PTP_MIN_SPEED_DEG_S,
                               "maximum": HEAD_PTP_MAX_SPEED_DEG_S, "default": HEAD_PTP_MAX_SPEED_DEG_S,
-                              "description": "iNex head position-control speed (degrees per second)"},
+                              "description": "Head speed (°/s)"},
                     "scan_hold": {"type": "number", "minimum": 0.2, "maximum": 3.0,
-                                  "default": 1.0, "description": "Scan dwell after reaching each side (seconds)"},
+                                  "default": 1.0, "description": "Dwell per side (s)"},
                     **{name: {"type": "number", "exclusiveMinimum": HEAD_TARGET_TOLERANCE_DEG,
                               "maximum": maximum,
                               "default": default, "description": description}
@@ -373,6 +373,16 @@ class HeliosHead:
                 },
             },
         }
+        for field in tool["inputSchema"]["properties"].values():
+            if "maximum" not in field:
+                continue
+            maximum = field["maximum"]
+            if "exclusiveMinimum" in field:
+                bounds = f">{field['exclusiveMinimum']:g}, ≤{maximum:g}"
+            else:
+                bounds = f"{field['minimum']:g}–{maximum:g}"
+            field["description"] = f"Range {bounds}. {field['description']}."
+        return tool
 
     def dispatch(self, action, args):
         if action == "start":
