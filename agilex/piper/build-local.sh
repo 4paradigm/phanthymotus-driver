@@ -4,10 +4,6 @@
 set -euo pipefail
 driver_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_dir="$(cd "${driver_dir}/../.." && pwd)"
-stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/piper-build.XXXXXX")"
-trap 'rm -rf "${stage_dir}"' EXIT
-cp -R "${driver_dir}/." "${stage_dir}/"
-cp -R "${repo_dir}/common" "${stage_dir}/common"
 platform="${PIPER_BUILD_PLATFORM:-linux/amd64}"
 case "$platform" in
   linux/amd64|linux/arm64) ;;
@@ -17,8 +13,20 @@ base_image="bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:82d459
 if [[ "$platform" == linux/amd64 ]]; then
   # The shared project base is ARM64-only. Preserve the existing amd64 path;
   # arguments supplied by the caller follow this default and may override it.
-  base_image="ros:humble-ros-base@sha256:860e53793ccf575e5369b5e9a19939de2bfcfb46a299954d06f54f2af54fed19"
+  base_repo="${PIPER_AMD64_ROS_REPOSITORY:-ros:humble-ros-base}"
+  if [[ ! "$base_repo" =~ ^[a-zA-Z0-9._:/-]+$ ]]; then
+    echo "Invalid PiPER AMD64 ROS repository" >&2; exit 1
+  fi
+  base_image="${base_repo}@sha256:860e53793ccf575e5369b5e9a19939de2bfcfb46a299954d06f54f2af54fed19"
 fi
+if [[ $# -eq 1 && "$1" == "--print-base-image" ]]; then
+  printf '%s\n' "$base_image"
+  exit 0
+fi
+stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/piper-build.XXXXXX")"
+trap 'rm -rf "${stage_dir}"' EXIT
+cp -R "${driver_dir}/." "${stage_dir}/"
+cp -R "${repo_dir}/common" "${stage_dir}/common"
 if docker buildx version >/dev/null 2>&1; then
   docker buildx build --platform "$platform" \
     --load --tag "${1:-agilex-piper:local}" --build-arg "ROS_BASE_IMAGE=$base_image" "${@:2}" "${stage_dir}"

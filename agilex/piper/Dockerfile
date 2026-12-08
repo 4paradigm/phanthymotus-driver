@@ -3,17 +3,24 @@
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base@sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f
 FROM ${ROS_BASE_IMAGE}
 ARG PYPI_MIRROR=https://pypi.org/simple/
+# Optional mirror host for missing AMD64 dependencies; archive signatures stay enabled.
+ARG PIPER_APT_MIRROR=
 ARG PIPER_SDK_URL=https://github.com/agilexrobotics/piper_sdk/archive/8d4dc29bd6e753066dedee235c008e90ecb2ab4a.zip
 ARG PIPER_SDK_SHA256=89dfa296331abc04b8d7ca5ebbc4dbe21bed44e521e85e8c4716a81e41305c29
 # The project base already contains these packages. Only an explicit alternate
 # base (for example amd64) needs to install missing packages.
-RUN missing=""; \
+RUN set -e; missing=""; \
     for package in python3-pip libusb-1.0-0 ros-humble-rmw-fastrtps-cpp ros-humble-sensor-msgs; do \
         dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -qx 'install ok installed' \
             || missing="$missing $package"; \
     done; \
     if [ -n "$missing" ]; then \
-        apt-get update && apt-get install -y --no-install-recommends $missing \
+        if [ -n "$PIPER_APT_MIRROR" ]; then \
+            case "$PIPER_APT_MIRROR" in *[!a-zA-Z0-9.-]*) exit 1;; esac; \
+            sed -i -e "s|http://archive.ubuntu.com/ubuntu/|https://${PIPER_APT_MIRROR}/ubuntu/|g" -e "s|http://security.ubuntu.com/ubuntu/|https://${PIPER_APT_MIRROR}/ubuntu/|g" /etc/apt/sources.list; \
+            sed -i "s|http://packages.ros.org/ros2/ubuntu|https://${PIPER_APT_MIRROR}/ros2/ubuntu|g; s/^Types: deb deb-src$/Types: deb/" /etc/apt/sources.list.d/ros2.sources; \
+        fi; \
+        apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 update && apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=30 install -y --no-install-recommends $missing \
         && rm -rf /var/lib/apt/lists/*; \
     fi
 WORKDIR /work

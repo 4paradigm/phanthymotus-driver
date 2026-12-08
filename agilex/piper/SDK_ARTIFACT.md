@@ -27,4 +27,6 @@ This is an access/artifact-publication dependency, not a claim that COS technica
 4. Retain the Dockerfile build ARG so infrastructure can choose the approved artifact; keep no-cache installation and same-layer temporary-file cleanup.
 5. Request a clean Bot build and check its architecture before any robot deployment.
 
+The optional AMD64 CI path now forwards `PIPER_SDK_URL` from its build environment to the existing Dockerfile argument. It accepts only an HTTPS URL without a hash fragment, preserving the fixed SDK hash. The same pinned archive has also been verified through the official GitHub codeload endpoint. This is a transport alternative, not an approved COS migration.
+
 Current builds retain the working pinned official source and hash verification. An uploaded object can be exercised using PIPER_SDK_URL without changing robot control or adding a dependency. This review response documents a deferral; it does not mark the COS finding fixed.
