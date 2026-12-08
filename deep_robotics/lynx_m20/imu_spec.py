@@ -58,7 +58,7 @@ def flatten_imu(message) -> dict:
     nanosec = _number(_field(stamp, "nanosec")) if stamp is not None else None
     frame_id = _field(header, "frame_id", "") or ""
 
-    return {
+    payload = {
         "quat_w": quaternion[0] if quaternion else None,
         "quat_x": quaternion[1] if quaternion else None,
         "quat_y": quaternion[2] if quaternion else None,
@@ -73,6 +73,10 @@ def flatten_imu(message) -> dict:
         "stamp_nanosec": nanosec,
         "frame_id": str(frame_id),
     }
+    # 这条样本能否用于姿态解算：直接下发，免得每个消费端各自重算一遍
+    # 「四元数齐不齐 / 两路三轴齐不齐」。
+    payload["usable"] = imu_is_usable(payload)
+    return payload
 
 
 def imu_is_usable(payload: dict) -> bool:

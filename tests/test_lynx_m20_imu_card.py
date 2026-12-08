@@ -90,6 +90,33 @@ class PluginAndBundleTests(unittest.TestCase):
         self.assertEqual(1.0, payload["quat_w"])
         self.assertEqual("running", payload["state"])
 
+    def test_before_the_first_message_the_schema_is_stable_and_all_null(self):
+        """首帧之前也要给出同一套字段（全 null + usable false），
+        否则画布拿到的是缺字段的 payload，分不清「没数据」和「没这个字段」。"""
+        nodes = _FakeNodes()
+        plugin = m20.M20ImuPlugin(nodes)
+        empty = plugin.dispatch("imu", {})
+        null_keys = {key for key, value in empty.items() if value is None}
+        self.assertIn("quat_w", null_keys)
+        self.assertIn("gyro_z", null_keys)
+        self.assertIn("acc_y", null_keys)
+        self.assertIs(False, empty["usable"])
+
+        nodes.values["imu"] = imu_spec.flatten_imu({
+            "orientation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+            "angular_velocity": {"x": 0.1, "y": 0.2, "z": 0.3},
+            "linear_acceleration": {"x": 1.0, "y": 2.0, "z": 9.8},
+            "header": {"stamp": {"sec": 5, "nanosec": 100}, "frame_id": "imu_link"},
+        })
+        populated = plugin.dispatch("info", {})
+        # 字段集合必须一致：只允许取值变化，不允许 schema 变化。
+        self.assertEqual(set(empty), set(populated))
+        self.assertIs(True, populated["usable"])
+
+    def test_unknown_action_is_not_a_successful_read(self):
+        plugin = m20.M20ImuPlugin(_FakeNodes())
+        self.assertIsNone(plugin.dispatch("joitns", {}))
+
     def test_state_plugin_does_not_duplicate_imu_tool(self):
         names = [d["name"] for d in m20.M20StatePlugin(_FakeNodes()).get_tools()]
         self.assertNotIn("imu", names)

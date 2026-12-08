@@ -410,10 +410,14 @@ class M20ImuPlugin:
     def dispatch(self, action, args):
         if action == "start": return {"state": "running"}
         if action == "stop": return {"state": "idle"}
+        # 未知 action 返回 None（运行时据此报 Unknown tool），不要静默当成功读取。
+        if action not in ("info", "read", "get", "imu"): return None
         with self.nodes.lock:
             payload = dict(self.nodes.values.get("imu", {}))
-        if action == "info":
-            return {**payload, "state": "running", "topic_out": self._topic_out()}
+        if not payload:
+            # 首帧之前没有缓存：返回全 null 的**同一 schema**，让画布能区分
+            # 「还没收到 /IMU」和「字段不存在」，而不是拿到一个缺字段的 payload。
+            payload = imu_spec.flatten_imu(None)
         return {**payload, "state": "running", "topic_out": self._topic_out()}
 
 
