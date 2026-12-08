@@ -38,6 +38,9 @@ agibot-a3:
     - ROS_LOCALHOST_ONLY=0
     - ROS_DISCOVERY_SERVER=10.42.10.10:11811;10.42.10.12:11811
     - A3_JAZZY_RELAY=1
+    # Isolated localization subscriber configuration.
+    - A3_SLAM_DDS_PROFILE=/agibot/software/v0/entry/cfg/ros_dds_configuration.xml
+    - A3_SLAM_DISCOVERY_SERVERS=10.42.10.10:11811;10.42.10.12:11811
     # Offer all ten configured camera streams, but start with none active.
     # ExtCameraPlugin._sync_streams() writes the control file when canvas
     # instances start/stop so idle deployments do not subscribe or encode raw

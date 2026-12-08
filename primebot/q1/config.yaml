@@ -1,0 +1,6 @@
+name: PrimeBot Q1 Explorer Bundle
+mcp_port: 15748
+ros_namespace: primebot_q1
+ros:
+  robot_domain_id: 0
+  core_domain_id: 42

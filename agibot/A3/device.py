@@ -28,16 +28,20 @@ import json
 import math
 import os
 import re
+import sqlite3
 import struct
 import threading
 import time
 import queue
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import zlib
 import atexit
 import xml.etree.ElementTree as ET
 from array import array
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 
@@ -111,6 +115,8 @@ def _acp_notify(action_id: str, status: str, result: dict, tool: str = ""):
     import ssl as _ssl
     import os as _os
 
+    if tool == "loco" and "measured_angle_deg" in result:
+        print(f"[loco] {action_id} {status} {json.dumps(result, ensure_ascii=False)}", flush=True)
     agent_core_url = _os.environ.get("AGENT_CORE_URL", "https://localhost:15678")
     ctx = _ssl.create_default_context()
     ctx.check_hostname = False
@@ -122,6 +128,12 @@ def _acp_notify(action_id: str, status: str, result: dict, tool: str = ""):
         "tool": tool,
         "ts": time.time(),
     }).encode()
+    if tool == "tts":
+        print(f"[TTS] ACP sending action_id={action_id} trace_id={result.get('trace_id')} "
+              f"status={status} last_status={result.get('last_status')!r} "
+              f"observed_playing={result.get('observed_playing')} "
+              f"reason={result.get('completion_source') or result.get('reason') or result.get('error')!r}",
+              flush=True)
     try:
         req = _urllib.Request(
             f"{agent_core_url}/api/acp/complete",
@@ -129,30 +141,18 @@ def _acp_notify(action_id: str, status: str, result: dict, tool: str = ""):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        _urllib.urlopen(req, timeout=5, context=ctx)
+        with _urllib.urlopen(req, timeout=5, context=ctx) as response:
+            if tool == "tts":
+                print(f"[TTS] ACP response action_id={action_id} status={status} "
+                      f"http_status={response.status}", flush=True)
     except Exception as e:
         import sys
-        print(f"[ACP] callback failed for {action_id}: {e}", file=sys.stderr)
+        print(f"[ACP] callback failed for {action_id}: {e}", file=sys.stderr, flush=True)
 
 
 # ---------------------------------------------------------------------------
 # Vendor constants (AimDK v3.2 dev guide §7 — values taken verbatim from the docs)
 # ---------------------------------------------------------------------------
-
-# MotionControlActionService/SetAction actions. GetAvailableActions returns the live list;
-# these are the four the docs enumerate explicitly (GET_UP example + the FSM basics).
-MC_ACTIONS = {
-    "damping": ("MotionControlAction_DAMPING", "DAMPING"),
-    "get_up": ("MotionControlAction_GET_UP", "GET_UP"),
-    "lie_down": ("MotionControlAction_LIE_DOWN", "LIE_DOWN"),
-    "passive": ("MotionControlAction_PASSIVE", "PASSIVE"),
-    # GetUp is an asynchronous recovery action on A3.  Once its balance
-    # sequence finishes, firmware exposes MOTION/PD_STAND as separate mode
-    # transitions; without this explicit second step the robot can remain in
-    # GET_UP (or PASSIVE) and correctly reject every actuator command.
-    "motion": ("MotionControlAction_MOTION", "MOTION"),
-    "pd_stand": ("MotionControlAction_PD_STAND", "PD_STAND"),
-}
 
 # motion_play duration ceiling — must stay consistent with the 600 s x-completion
 # timeout declared in MotionPlayPlugin.get_tool.
@@ -310,8 +310,17 @@ MIC_SOURCES = {"internal": 0, "external": 1}
 # TTS priority levels (docs §7.2.1 PlayTTS): INTERACTION_L6 is the documented example.
 TTS_PRIORITY_LEVELS = {"background": "BACKGROUND_L1", "service": "SERVICE_L2", "interaction": "INTERACTION_L6"}
 TTS_MAX_TEXT_BYTES = 1024  # docs: text <= 1024 bytes (~200 chars)
-# GetAudioStatus states (docs §7.2.2): 0 未播 / 1 播报中 / 2 播报完成 / 3 异常。
-TTS_AUDIO_PLAYING, TTS_AUDIO_DONE, TTS_AUDIO_ERROR = 1, 2, 3
+# Normalized playback states, also used by the flat status response.
+TTS_AUDIO_PLAYING, TTS_AUDIO_DONE, TTS_AUDIO_ERROR, TTS_AUDIO_STOPPED = 1, 2, 3, 4
+# AimDK 3.2.0 TTSStatusType in GetTTSStatusResponse.tts_status.
+TTS_AUDIO_NOT_IN_QUEUE = 7
+TTS_AIMDK_STATES = {
+    "2": TTS_AUDIO_PLAYING, "ttsstatustype_playing": TTS_AUDIO_PLAYING,
+    "3": TTS_AUDIO_DONE, "ttsstatustype_end": TTS_AUDIO_DONE,
+    "4": TTS_AUDIO_STOPPED, "ttsstatustype_stop": TTS_AUDIO_STOPPED,
+    "5": TTS_AUDIO_ERROR, "ttsstatustype_error": TTS_AUDIO_ERROR,
+    "7": TTS_AUDIO_NOT_IN_QUEUE, "ttsstatustype_notinque": TTS_AUDIO_NOT_IN_QUEUE,
+}
 # TTS 完成契约超时（tianyi2.0 tts speak 同款 180 s）：1024 字节文本播报远短于此，
 # 媒体文件播放留出充足裕量；轮询 GetAudioStatus，超时兜底。
 TTS_COMPLETION_TIMEOUT_S = 180
@@ -325,6 +334,9 @@ VOLUME_HARD_MAX = 70
 MAP_MAX_POINTS = 80000        # renderer hard cap
 MAP_FLOOR_POINTS = 39000       # traversable (127) cells keep a denser floor layer
 MAP_FEATURE_POINTS = 13000    # walls/obstacles stay on a finer grid
+MAP_TAG_POINTS = 12000        # leave room for the grid on maps with many waypoints
+MAP_TRAJECTORY_POINTS = 400
+MAP_LIDAR_POINTS = 8000
 MAP_PUBLISH_INTERVAL = 0.35
 
 # Resource types (docs §7.5.1 GetResourceList).
@@ -429,6 +441,10 @@ def create_header(control_source: str = "ControlSource_SAFE") -> dict:
 class RpcError(RuntimeError):
     """Vendor RPC rejected the request (nonzero header.code in the response)."""
 
+    def __init__(self, message, *, code=None):
+        super().__init__(message)
+        self.code = str(code) if code is not None else None
+
 
 class RpcClient:
     """Thin POST-only JSON RPC client aimed at one compute unit.
@@ -462,7 +478,7 @@ class RpcClient:
             message = header.get("msg") or header.get("message") or ""
             raise RpcError(
                 f"{service}/{method} 拒绝请求: header.code={header.get('code')!r}"
-                f" msg={message!r}")
+                f" msg={message!r}", code=header.get("code"))
         return response
 
 
@@ -675,11 +691,24 @@ class A3Nodes:
                               "ext_mic": queue.Queue(maxsize=8)}
         self._audio_threads = {}
         self._audio_thread_lock = threading.Lock()
+        # In-process taps for consumers that need the same paced PCM without a
+        # second DDS subscription (the recorder hit a real-machine discovery
+        # gap on /agibot_a3/mic/audio while the camera topic worked).
+        self._audio_taps = set()
+        self._audio_tap_lock = threading.Lock()
 
         # A3 HAL media publishers use ROS' sensor-data profile.  Keep this
         # exact profile: a RELIABLE subscriber is incompatible with the
         # robot's BEST_EFFORT writers under CycloneDDS.
         sensor_qos = qos_profile_sensor_data
+        self.loco_odometry = None
+        if config.get("plugins", {}).get("loco", {}).get("enabled"):
+            try:
+                from nav_msgs.msg import Odometry
+                self.robot.create_subscription(Odometry, "/legged_odometry_node/legged_odometry",
+                                               self._on_loco_odometry, sensor_qos)
+            except ImportError as exc:
+                print(f"[loco] leg odometry unavailable: {exc}", flush=True)
         # The A3 audio publisher is RELIABLE. BEST_EFFORT does not match it in
         # DDS, so the old subscription could be discovered but receive zero
         # samples. Keep camera/lidar on sensor QoS, audio on a reliable profile.
@@ -712,6 +741,11 @@ class A3Nodes:
         # and PointCloud2 callbacks wait forever, even with a MultiThreadedExecutor.
         # Keep heavyweight media subscriptions in their own re-entrant group.
         self._media_callback_group = ReentrantCallbackGroup()
+        # Microphone callbacks must run one at a time, in arrival order: the
+        # HAL delivers PCM in bursts, and a re-entrant group lets several
+        # executor threads handle one burst concurrently, so the recording
+        # tap and the ASR buffer could see chunks out of order.
+        self._audio_callback_group = MutuallyExclusiveCallbackGroup()
         self._encode_lock = threading.Lock()
         self._encoding_keys = set()
         self._media_failures = set()
@@ -734,11 +768,38 @@ class A3Nodes:
         self._active_camera_streams = set() if defer_cameras else None
         self.camera_preview_config = _load_camera_preview_config(config)
         self._stream_errors = {}
+        # 快照卡的帧源：两条编码路径（relay 转发 / 容器内重编码）都在发布前
+        # 写入，快照卡按「不超过 N 秒」读取。缓存只管被卡片登记过的流，时间戳
+        # 与新鲜度都在 latest_frames.py 里，调用方不碰元组形状。
+        from latest_frames import LatestFrameCache
+        self.latest_frames = LatestFrameCache()
         self.clock = getattr(self.robot, 'get_clock', lambda: _FakeClock())()
-        self._pb_topic = ''
+        self._wrapper_seq = {}
+        self._wrapper_lock = threading.Lock()
         self._jazzy_relay = os.environ.get("A3_JAZZY_RELAY") == "1"
         if self._jazzy_relay:
             _ensure_relay_defaults()
+
+        self.map_cloud_samples = {}
+        self._cloud_odometry = None
+        self._map_projector = None
+        # Projection costs a TF lookup per frame; only spend it while spatial_map runs.
+        self.map_cloud_active = False
+        if config.get("plugins", {}).get("spatial_map", {}).get("enabled"):
+            sensor_node = self.media_robot or self.robot
+            if self._jazzy_relay:
+                for source in ("depth", "lidar"):
+                    sensor_node.create_subscription(
+                        UInt8MultiArray, f"/agibot_a3/map_cloud/{source}",
+                        lambda msg, key=source: self._accept_map_cloud(key, bytes(msg.data)), sensor_qos)
+            else:
+                try:
+                    from spatial_cloud import MapCloudProjector
+                    self._map_projector = MapCloudProjector(sensor_node, self._accept_map_cloud,
+                        sensor_qos, os.environ.get("A3_DEPTH_INFO_TOPIC"),
+                        lambda: self._cloud_odometry)
+                except ImportError as exc:
+                    print(f"[spatial_map] map cloud projection unavailable: {exc}", flush=True)
 
         def mirror(key, msg_type, robot_topic, fmt, qos=None, json_filter=None,
                    re_encode=None):
@@ -780,6 +841,9 @@ class A3Nodes:
                     self._media_received[key] = count
                     if count == 1 or count % 100 == 0:
                         print(f"[state] received={count} key={key} topic={robot_topic}", flush=True)
+                if (self._map_projector and self.map_cloud_active
+                        and key in ("lidar_cloud", "camera_chest_front_d457_depth")):
+                    self._map_projector.observe("lidar" if key == "lidar_cloud" else "depth", msg)
                 if key == "lidar_cloud":
                     if self._jazzy_relay:
                         pub.publish(msg)
@@ -799,6 +863,7 @@ class A3Nodes:
                         return
                 if self._jazzy_relay and key.startswith("camera_"):
                     try:
+                        self.latest_frames.put(key, msg)
                         pub.publish(msg)
                         self._record_media_published(key)
                     except Exception as exc:
@@ -810,14 +875,15 @@ class A3Nodes:
                     # cadence. Never build an unbounded executor backlog: one
                     # frame per camera is in flight, newer frames replace the
                     # next sample naturally at the ROS callback.
-                    if key not in self._encoding_keys:
-                        with self._encode_lock:
-                            if key not in self._encoding_keys:
-                                self._encoding_keys.add(key)
-                                future = self._media_executor.submit(
-                                    self._encode_and_publish, re_encode, msg, pub, robot_topic, key)
-                                future.add_done_callback(
-                                    lambda _future, stream_key=key: self._clear_encoding(stream_key))
+                    with self._encode_lock:
+                        if key in self._encoding_keys:
+                            return
+                        future = self._media_executor.submit(
+                            self._encode_and_publish, re_encode, msg, pub, robot_topic, key)
+                        self._encoding_keys.add(key)
+                    # A completed future runs the callback immediately on this thread.
+                    future.add_done_callback(
+                        lambda _future, stream_key=key: self._clear_encoding(stream_key))
                     return
                 if as_json:
                     try:
@@ -874,6 +940,22 @@ class A3Nodes:
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
 
         self._encode_and_publish = self._encode_and_publish_frame
+
+        self._localization = None
+        self._localization_issue = "no_sample"
+        self._localization_relay = None
+        self._localization_ready = threading.Condition()
+        if any(config.get("plugins", {}).get(name, {}).get("enabled")
+               for name in ("controlled_spatial", "spatial_map")):
+            if self._jazzy_relay and os.environ.get("A3_SLAM_DDS_PROFILE"):
+                self._localization_relay = Path("/opt/phanthy-motus/data/a3-relay/localization.json")
+            try:
+                from nav_msgs.msg import Odometry
+            except ImportError:
+                print("[state] waypoint recording unavailable: missing nav_msgs", flush=True)
+            else:
+                self.robot.create_subscription(
+                    Odometry, "/slam/localization/odometry", self._on_localization, sensor_qos)
 
         # -- joint / state streams (plain sensor_msgs types) --
         mirror("arm_state", JointState, "/motion/control/arm_joint_state", "data/json")
@@ -979,7 +1061,7 @@ class A3Nodes:
                     (self.media_robot or self.robot).create_subscription(
                         AudioCapture, topic,
                         lambda msg, pub=pub, key=key: self._publish_audio(pub, key, msg), audio_qos,
-                        callback_group=self._media_callback_group)
+                        callback_group=self._audio_callback_group)
                 except TypeError:
                     (self.media_robot or self.robot).create_subscription(
                         AudioCapture, topic,
@@ -1007,6 +1089,84 @@ class A3Nodes:
         self.arm_command_pub = self.robot.create_publisher(JointState, "/motion/control/arm_joint_command", 10)
         self.neck_command_pub = self.robot.create_publisher(JointState, "/motion/control/neck_joint_command", 10)
         self.hand_command_pub = self.robot.create_publisher(JointState, "/motion/control/hand_joint_command", 10)
+
+    def _accept_map_cloud(self, source, packet):
+        import numpy as np
+
+        if len(packet) < 8 or (len(packet) - 8) % 12 or len(packet) > 8 + 12000 * 12:
+            return
+        stamp, = struct.unpack_from("<d", packet)
+        if not math.isfinite(stamp) or abs(stamp - time.time()) > 2:
+            return
+        points = np.frombuffer(packet, dtype="<f4", offset=8).reshape(-1, 3)
+        with self.lock:
+            last = self.map_cloud_samples.get(source)
+            if last is None or stamp > last[0]:
+                self.map_cloud_samples[source] = stamp, points[np.isfinite(points).all(axis=1)]
+
+    def _on_localization(self, msg):
+        stamp = msg.header.stamp
+        position = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        self._cloud_odometry = (time.monotonic(), msg.header.frame_id, stamp.sec, stamp.nanosec,
+                                position.x, position.y, q.x, q.y, q.z, q.w, msg.child_frame_id, position.z)
+        with self._localization_ready:
+            self._accept_localization(time.monotonic(), msg.header.frame_id, stamp.sec,
+                                      stamp.nanosec, position.x, position.y, q.x, q.y, q.z, q.w)
+            self._localization_ready.notify_all()
+
+    def _accept_localization(self, received_at, frame, sec, nanosec, px, py, qx, qy, qz, qw):
+        if self._localization and received_at <= self._localization[0]:
+            return
+        if frame.lstrip("/") != "map":
+            self._localization_issue = "invalid_frame"
+            return
+        stamp_ns = sec * 10**9 + nanosec
+        if abs(time.time() - stamp_ns / 10**9) > 2.0:
+            self._localization_issue = "stale_timestamp"
+            return
+        norm = math.hypot(qx, qy, qz, qw)
+        if not all(map(math.isfinite, (px, py, norm))) or norm < 1e-6:
+            self._localization_issue = "invalid_pose"
+            return
+        x, y, z, w = (value / norm for value in (qx, qy, qz, qw))
+        yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+        self._localization = received_at, {"position": {"x": px, "y": py}, "angle": yaw}, stamp_ns
+        self._localization_issue = "ready"
+
+    def wait_for_localization(self, *, produced_after_ns=None, min_samples=1):
+        # Require a sample received after reading the working map.
+        started = time.monotonic()
+        last_stamp_ns = produced_after_ns if produced_after_ns is not None else -1
+        samples = 0
+        with self._localization_ready:
+            while True:
+                if self._localization_relay is not None:
+                    try:
+                        sample = json.loads(self._localization_relay.read_text(encoding="utf-8"))
+                        if started < sample[0] <= time.monotonic():
+                            self._accept_localization(*sample[:10])
+                    except FileNotFoundError:
+                        pass
+                    except (OSError, ValueError, TypeError, IndexError, AttributeError):
+                        self._localization_issue = "relay_read_error"
+                if self._localization and self._localization[0] > started:
+                    _, pose, stamp_ns = self._localization
+                    if stamp_ns > last_stamp_ns:
+                        last_stamp_ns = stamp_ns
+                        samples += 1
+                        if samples >= min_samples:
+                            return pose
+                    elif produced_after_ns is not None and stamp_ns <= produced_after_ns:
+                        self._localization_issue = "before_relocalization_completion"
+                remaining = started + 1.5 - time.monotonic()
+                if remaining <= 0:
+                    issue = self._localization_issue
+                    if issue == "ready":
+                        issue = "no_new_sample"
+                    raise ValueError(f"未收到实时地图定位数据 ({issue})，请先检查定位与 DDS 配置")
+                self._localization_ready.wait(
+                    min(0.05, remaining) if self._localization_relay is not None else remaining)
 
     def _republish_slow_states(self):
         with self.lock:
@@ -1094,7 +1254,22 @@ class A3Nodes:
         """Queue PCM and publish ASR-sized 32 ms frames at real-time speed."""
         chunk = self._audio_chunk(msg)
         payload = bytes(getattr(chunk, "data", ()))
-        self._queue_audio_payload(publisher, key, payload)
+        self._queue_audio_payload(publisher, key, payload, self._capture_stamp_ns(msg))
+
+    @staticmethod
+    def _capture_stamp_ns(msg):
+        """AudioCapture's capture stamp in nanoseconds, or None when unset.
+
+        The recorder aligns this stream with the camera by capture time, so
+        the tap must carry the HAL's stamp -- the local wall clock would put
+        audio and video on two different clocks.
+        """
+        stamps = getattr(msg, "stamps", None)
+        if stamps is None:
+            return None
+        stamp_ns = (int(getattr(stamps, "sec", 0) or 0) * 1_000_000_000
+                    + int(getattr(stamps, "nanosec", 0) or 0))
+        return stamp_ns or None
 
     def _publish_processed_audio(self, msg):
         """Decode the documented A3 processed-audio stream by stream_id."""
@@ -1115,13 +1290,19 @@ class A3Nodes:
         if publisher is not None:
             self._queue_audio_payload(publisher, key, payload)
 
-    def _queue_audio_payload(self, publisher, key, payload):
+    def _queue_audio_payload(self, publisher, key, payload, stamp_ns=None):
         """Queue already-normalized mono 16 kHz PCM with bounded latency."""
         if not payload:
             return
         self._audio_received[key] = self._audio_received.get(key, 0) + 1
         if self._audio_received[key] == 1 or self._audio_received[key] % 500 == 0:
             print(f"[audio] received={self._audio_received[key]} key={key} bytes={len(payload)}", flush=True)
+        if key == "mic":
+            # Recording needs every sample, so tap the raw capture payload
+            # before the bounded buffer below drops old audio for live ASR.
+            # Prefer the HAL capture stamp so the tap shares the camera clock;
+            # only fall back to the wall clock when the message carries none.
+            self._fanout_audio_tap(stamp_ns if stamp_ns is not None else time.time_ns(), payload)
         with self._audio_lock:
             buffer = self._audio_buffers.setdefault(key, bytearray())
             buffer.extend(payload)
@@ -1186,6 +1367,38 @@ class A3Nodes:
             now = time.monotonic()
             if next_deadline < now - 0.020:
                 next_deadline = now
+
+    def register_audio_tap(self):
+        """Return a bounded queue of the same paced 32 ms PCM frames.
+
+        The recorder consumes this in-process stream instead of subscribing to
+        the bridge-published topic, which it cannot discover on the real robot.
+        """
+        tap = queue.Queue(maxsize=256)
+        with self._audio_tap_lock:
+            self._audio_taps.add(tap)
+        return tap
+
+    def unregister_audio_tap(self, tap):
+        with self._audio_tap_lock:
+            self._audio_taps.discard(tap)
+
+    def _fanout_audio_tap(self, stamp_ns, data):
+        with self._audio_tap_lock:
+            taps = list(self._audio_taps)
+        item = (stamp_ns, bytes(data))
+        for tap in taps:
+            try:
+                tap.put_nowait(item)
+            except queue.Full:
+                try:
+                    tap.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    tap.put_nowait(item)
+                except queue.Full:
+                    pass
 
     def hand_command_layout(self, hand_type):
         """Use the real channel names reported by the installed hand."""
@@ -1399,21 +1612,27 @@ class A3Nodes:
                     "prebuilt (ros2_plugin_proto_aarch64) to publish wrapper commands")
         return self._wrapper_msg_type
 
-    def _make_wrapper(self, proto_dict: dict, ros2=None):
+    def _on_loco_odometry(self, msg):
+        self.loco_odometry = LocoOdometry.from_odometry(msg, self.robot.get_clock().now().nanoseconds)
+
+    def _make_wrapper(self, topic: str, proto_dict: dict):
         """Serialize a protobuf payload dict into a RosMsgWrapper message.
 
-        With the a3_aimdk wheel installed the payload dict is encoded to real
-        protobuf bytes via the documented per-topic message types; without the
-        wheel the JSON dict is carried directly (sufficient for tests/dev, and
-        the on-robot image ships the wheel so production always takes the pb path).
+        Mirrors what AimRT's ros2 channel backend itself publishes (observed on
+        the robot): ``serialization_type="pb"``, ``context`` as flat key/value
+        pairs (``aimrt-pub_ts``/``aimrt-pub_seq``/``aimrt-serialization_type``)
+        and ``data`` as protobuf bytes.  The Humble binding of ``byte[]`` only
+        accepts a sequence of 1-byte ``bytes`` objects.
         """
-        wrapper = self._wrapper_type(ros2)()
+        payload = self._encode_pb(topic, proto_dict)
+        wrapper = self._wrapper_type(None)()
+        seq = self._wrapper_seq.get(topic, 0) + 1
+        self._wrapper_seq[topic] = seq
         wrapper.serialization_type = "pb"
-        wrapper.data = self._encode_pb(proto_dict)
-        message_type = self._PB_TOPIC_MESSAGES.get(self._pb_topic, "")
-        message_class = (self._pb or {}).get("commands", {}).get(message_type)
-        if message_class is not None and hasattr(wrapper, "context"):
-            wrapper.context = [message_class.DESCRIPTOR.full_name]
+        wrapper.context = ["aimrt-pub_ts", str(time.time_ns()),
+                           "aimrt-pub_seq", str(seq),
+                           "aimrt-serialization_type", "pb"]
+        wrapper.data = [bytes([b]) for b in payload]
         return wrapper
 
     _PB_TOPIC_MESSAGES = {
@@ -1422,24 +1641,16 @@ class A3Nodes:
         "/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction": "HFAEmoction",
     }
 
-    def _encode_pb(self, proto_dict):
-        if self._pb is None:
-            return json.dumps(proto_dict, ensure_ascii=False).encode()
-        message_type = self._PB_TOPIC_MESSAGES.get(self._pb_topic, "")
-        cls = self._pb.get("commands", {}).get(message_type) if message_type else None
+    def _encode_pb(self, topic, proto_dict):
+        """Encode to real protobuf bytes; never fall back to JSON on the wire
+        (the robot-side subscriber is told ``pb`` and would mis-parse it)."""
+        message_type = self._PB_TOPIC_MESSAGES.get(topic, "")
+        cls = (self._pb or {}).get("commands", {}).get(message_type) if message_type else None
         if cls is None:
-            return json.dumps(proto_dict, ensure_ascii=False).encode()
+            raise RuntimeError(f"no protobuf type for {topic!r} (a3_aimdk wheel missing?)")
         message = cls()
-        try:
-            # LocomotionVelocityChannel is a real channel envelope; its command
-            # fields live under ``data`` in the v3.2 schema.  The public card
-            # keeps the concise velocity arguments, so add the envelope here.
-            if message.DESCRIPTOR.full_name.endswith("MotionControlLocomotionVelocityChannel"):
-                proto_dict = {"data": proto_dict}
-            _fill_protobuf(message, proto_dict)
-            return message.SerializeToString()
-        except Exception:
-            return json.dumps(proto_dict, ensure_ascii=False).encode()
+        _fill_protobuf(message, proto_dict)
+        return message.SerializeToString()
 
     def publish_wrapper(self, pub_attr, payload):
         """Fill + publish a RosMsgWrapper command onto a robot-domain topic."""
@@ -1448,10 +1659,10 @@ class A3Nodes:
             raise RuntimeError(
                 f"{pub_attr} unavailable: ros2_plugin_proto not importable "
                 "(install the AimDK dev-kit prebuilt to publish wrapper commands)")
-        self._pb_topic = getattr(publisher, "topic_name", "") or getattr(publisher, "topic", "")
-        wrapper = self._make_wrapper(payload)
+        topic = getattr(publisher, "topic_name", "") or getattr(publisher, "topic", "")
+        with self._wrapper_lock:
+            wrapper = self._make_wrapper(topic, payload)
         publisher.publish(wrapper)
-        self._pb_topic = ""
 
     def publish_joint_command(self, pub_attr, positions, duration_ms=None, frame_id=""):
         """Publish a JointState command frame, repeating at 100 Hz for duration_ms.
@@ -1730,6 +1941,8 @@ class A3Nodes:
         try:
             out = encoder(msg)
             if out is not None:
+                if key is not None:
+                    self.latest_frames.put(key, out)
                 pub.publish(out)
                 if key is not None:
                     self._record_media_published(key)
@@ -1851,21 +2064,35 @@ class A3Rpc:
         self.timeout = timeout
         self.transport = transport
 
-    def _unit(self, host, port):
-        return RpcClient(f"{host}:{port}", self.timeout, self.transport)
+    def _unit(self, host, port, timeout=None):
+        return RpcClient(f"{host}:{port}", timeout or self.timeout, self.transport)
 
     # -- MDU :56322 MotionControlAction/MotionService --------------------------------
 
-    def set_action(self, action: str, ext_action: str) -> dict:
-        payload = {"header": create_header(),
-                   "command": {"action": action, "ext_action": ext_action}}
-        return self._unit(self.mdu_port, 56322).call("MotionControlActionService", "SetAction", payload)
+    def get_action(self, timeout=None) -> dict:
+        return self._unit(self.mdu_port, 56322, timeout).call("MotionControlActionService", "GetAction")
 
-    def get_action(self) -> dict:
-        return self._unit(self.mdu_port, 56322).call("MotionControlActionService", "GetAction", {})
+    def get_next_actions(self) -> dict:
+        return self._unit(self.mdu_port, 56322).call("MotionControlActionService", "GetNextActions")
 
-    def get_available_actions(self) -> dict:
-        return self._unit(self.mdu_port, 56322).call("MotionControlActionService", "GetAvailableActions")
+    def get_velocity_limit(self) -> dict:
+        return self._unit(self.mdu_port, 56322).call("MotionControlMotionService", "GetVelocityLimitValue")
+
+    # -- MDU :52893 SkillPilotService (MDU gateway routes SkillPilotService.* here) ---
+
+    def postural_transition(self, kind: str) -> dict:
+        """PosturalTransition, the stand/lie-down entry the remote and App use.
+
+        skillpilot keeps its own posture state (Core Initial = lying, Idle =
+        standing) and only updates it in this flow; it then drives MC itself
+        (GetUp: [PD_STAND →] GET_UP → MOTION, LieDown: LIE_DOWN → PASSIVE).
+        ``kind``: GetUp / LieDown. Request per the descriptor embedded in
+        libaimdk_protocol_skill_pilot_service_type_support.so: field 1 ``header``
+        is a ResponseHeader (left empty), the request header goes in
+        ``req_header``. Returns SkillCommandResponse; rejection = header.code≠0.
+        """
+        payload = {"type": f"PosturalTransitionType_{kind}", "req_header": create_header()}
+        return self._unit(self.mdu_port, 52893).call("SkillPilotService", "PosturalTransition", payload)
 
     def arm_compliance(self, method: str) -> dict:
         # EnableArmCompliance / DisableArmCompliance / CheckArmCompliance all take {}
@@ -1921,10 +2148,16 @@ class A3Rpc:
         return self._unit(self.hdu_port, 59301).call("AgentControlService", "GetAgentPropertiesRequest", {"property_ids": [2]})
 
     def set_mic_source(self, source: int) -> dict:
-        return self._unit(self.hdu_port, 59301).call("HalAudioService", "SetMicSourceRequest", {"mic_source": int(source)})
+        # Measured 2026-12-02: HalAudioService answers on :56666 (the volume
+        # service port), not :59301 as the SDK table lists.  A :59301 call
+        # returns 404 with an empty body, which surfaced as the opaque
+        # "-32602 Expecting value: line 1 column 1" on every interaction
+        # mic_get / mic_internal / mic_external.
+        payload = {"header": create_header(), "mic_source": int(source)}
+        return self._unit(self.hdu_port, 56666).call("HalAudioService", "SetMicSourceRequest", payload)
 
     def get_mic_source(self) -> dict:
-        return self._unit(self.hdu_port, 59301).call("HalAudioService", "GetMicSourceRequest", {})
+        return self._unit(self.hdu_port, 56666).call("HalAudioService", "GetMicSourceRequest", {})
 
     # -- HDU :56666 HalAudioService volume / PlayFile --------------------------------
 
@@ -1964,25 +2197,57 @@ class A3Rpc:
         payload = {"command": "MappingCommand_GET_CURRENT_WORKING_MAP"}
         return self._unit(self.adu_port, 50807).call("MappingService", "GetCurrentWorkingMap", payload)
 
+    def current_map_id(self) -> int:
+        map_id = int((self.get_current_working_map().get("data") or {}).get("map_id") or 0)
+        _require(map_id > 0, "没有当前工作地图，请用 list_maps 查看地图，再用 load_map 按名称或 ID 加载")
+        return map_id
+
+    def set_current_working_map(self, map_id: int) -> dict:
+        return self._unit(self.adu_port, 50807).call("MappingService", "SetCurrentWorkingMap", {
+            "header": create_header(), "command": "MappingCommand_SET_CURRENT_WORKING_MAP",
+            "map_id": map_id})
+
+    def start_global_relocalization(self, map_id: int) -> dict:
+        return self._unit(self.adu_port, 50807).call("RelocalizationService", "StartGlobalRelocalization", {
+            "header": create_header(), "command": "RelocalizationCommand_GLOBAL_START",
+            "map_id": map_id})
+
+    def stop_global_relocalization(self) -> dict:
+        return self._unit(self.adu_port, 50807).call("RelocalizationService", "StopGlobalRelocalization", {
+            "header": create_header(), "command": "RelocalizationCommand_GLOBAL_CANCEL"})
+
+    def relocalization_state(self) -> dict:
+        return self._unit(self.adu_port, 50583).call(
+            "SLAMRelocalizationService", "SLAMGetCurrentRelocalizationState", {"header": {}})
+
+    def localization_state(self) -> dict:
+        return self._unit(self.adu_port, 50583).call(
+            "SLAMLocalizationService", "SLAMGetCurrentLocalizationState", {"header": {}})
+
+    def get_realtime_map(self) -> dict:
+        return self._unit(self.adu_port, 50807).call("MappingService", "GetRealtimeMapData", {
+            "header": create_header(), "command": "MappingCommand_GET_REALTIME_MAP"})
+
     def get_topo_msgs(self, map_id) -> dict:
         payload = {"command": "TopoCommand_GET_TOPO_MSG", "map_id": map_id}
         return self._unit(self.adu_port, 50807).call("LocalizationService", "GetTopoMsgs", payload)
 
     def start_mapping(self) -> dict:
-        payload = {"header": {}, "command": "MappingCommand_START_MAPPING", "no_realtime_data": True}
+        payload = {"header": {}, "command": "MappingCommand_START_MAPPING", "no_realtime_data": False}
         return self._unit(self.adu_port, 50807).call("MappingService", "StartMapping", payload)
 
-    def stop_mapping(self, map_name: str | None = None) -> dict:
-        if map_name:
-            payload = {"command": "MappingCommand_SAVING_MAP", "map_name": map_name}
-        else:
-            payload = {"command": "MappingCommand_STOP_MAPPING"}
+    def stop_mapping(self, map_name: str) -> dict:
+        payload = {"command": "MappingCommand_SAVING_MAP", "map_name": map_name}
         return self._unit(self.adu_port, 50807).call("MappingService", "StopMapping", payload)
 
     def rename_map(self, map_id: str, old_name: str, new_name: str) -> dict:
-        payload = {"command": "MappingCommand_RENAME_MAP", "map_id": map_id,
+        payload = {"header": {}, "command": "MappingCommand_RENAME_MAP", "map_id": map_id,
                    "old_name": old_name, "new_name": new_name}
         return self._unit(self.adu_port, 50807).call("MappingService", "RenameMap", payload)
+
+    def delete_map(self, map_id: int) -> dict:
+        return self._unit(self.adu_port, 50807).call("MappingService", "DeleteMap", {
+            "header": create_header(), "command": "MappingCommand_DELETE_MAP", "map_id": map_id})
 
     # -- ADU :53176 PncService ---------------------------------------------------------
 
@@ -1992,15 +2257,7 @@ class A3Rpc:
     def navi_state(self, task_id: int = 0) -> dict:
         return self._unit(self.adu_port, 53176).call("PncService", "ActionGetState", {"task_id": int(task_id)})
 
-    # -- ADU :50583 SLAMRelocalization / SkillPilotService ------------------------------
-
-    def slam_start_normal_relocalization(self, related_map_dir: str) -> dict:
-        payload = {"header": {}, "related_map_dir": related_map_dir}
-        return self._unit(self.adu_port, 50583).call("SLAMRelocalizationService", "SLAMStartNormalRelocalization", payload)
-
-    def slam_stop_normal_relocalization(self, reloc_pose: dict | None = None) -> dict:
-        payload = {"header": {}, "command_type": 0, "reloc_pose": reloc_pose or {}}
-        return self._unit(self.adu_port, 50583).call("SLAMRelocalizationService", "SLAMStopNormalRelocalization", payload)
+    # -- ADU :50583 SkillPilotService --------------------------------------------------
 
     def auto_charging(self, command: str, trigger: str) -> dict:
         payload = {"header": create_header(), "command": command, "trigger": trigger}
@@ -2759,167 +3016,159 @@ class ModelPlugin:
         return {"urdf": self.nodes.urdf_text()}
 
 
-# mc_mode fixed FSM (dev guide §7.1.2 + GetUp example flow). Current state → the
-# SetAction commands allowed from it. The live source of truth is still
-# GetAvailableActions (cross-checked at dispatch time); this map is the fixed
-# doc-level skeleton that lets the driver reject impossible transitions with a
-# suggestion instead of a failed RPC.
-#   DAMPING / PASSIVE / LIE_DOWN / (unknown resting states) → only GET_UP
-#   MOTION (standing after get_up) → DAMPING / LIE_DOWN / PASSIVE
-MC_STATE_TRANSITIONS = {
-    "MOTION": ("damping", "lie_down", "passive", "get_up"),
-    "DAMPING": ("get_up",),
-    "PASSIVE": ("get_up",),
-    "LIE_DOWN": ("get_up",),
-    "GET_UP": ("motion", "pd_stand"),
-    "PD_STAND": ("motion",),
-    # IDLE/UNKNOWN and any unmapped state: mc_mode still consults the runtime list;
-    # actuator cards use _motion_gate below and fail closed when state is unknown.
-}
-MC_TRANSITION_SUGGESTIONS = {
-    "damping": "damping 用于关节卸力/跌倒保护，切换前确保机器人周围有足够空间；如当前未站立请先 get_up",
-    "lie_down": "lie_down 仅可从 MOTION 站立状态进入；如需起身请先 get_up",
-    "passive": "passive 拖动示教仅可从 MOTION 站立状态进入；退出示教请执行 get_up",
-}
+# ---------------------------------------------------------------------------
+# Motion-control state (MDU :56322 MotionControlActionService)
+# ---------------------------------------------------------------------------
+_MC_ACTION_PREFIX = "MotionControlAction_"
+_MC_STATUS_PREFIX = "MotionControlActionStatus_"
+# Postures the firmware holds once entered: status RUNNING is their steady state.
+# GET_UP / LIE_DOWN are one-shot sequences reporting stages *_POSCTRL_ING →
+# *_FORCECTRL_ING → *_FINISHED (or GET_UP_INITIAL_RESET_FAILED); names taken
+# from the MDU motion_control binary, GET_UP_FINISHED also observed live.
+_MC_STEADY = {"MOTION", "PD_STAND", "DAMPING", "PASSIVE"}
+# Firmware action graph (action_manager/default.yaml, no indirect transitions):
+# lying postures only lead to PASSIVE (zero torque), and PASSIVE → PD_STAND → GET_UP.
+_MC_LYING = {"LIE_DOWN", "PACKAGE_LIE_DOWN"}
 
 
-def _mc_allowed_actions(state: str):
-    state = (state or "").strip().upper()
-    if not state or state == "UNKNOWN":
-        return tuple(MC_ACTIONS)
-    # MOTION also accepts GET_UP as a no-op re-stand; resting states reject it too
-    if state == "MOTION":
-        return MC_STATE_TRANSITIONS["MOTION"]
-    # IDLE and any unmapped state behave like a resting state: only get_up
-    return MC_STATE_TRANSITIONS.get(state, ("get_up",))
+def _mc_down(info: dict) -> bool:
+    """On the ground: lie-down finished, or the zero-torque PASSIVE skillpilot ends it in."""
+    return _mc_settled(info, "PASSIVE") or any(_mc_settled(info, name) for name in _MC_LYING)
 
 
-def _mc_current_state(rpc):
-    """GetAction → normalized current state string ('' when unparseable).
-
-    Shared by McModePlugin and the MOTION-gate on loco/arm commands (5th PR
-    review): the exact response field name is not in the dev guide, so probe
-    action/state/current_action at the top level and under "data", plus
-    command.action. Actuator callers treat an empty result as UNKNOWN and fail
-    closed; mc_mode itself can still query the runtime action list to recover.
-    """
-    response = rpc.get_action()
-    # AimDK 3.2 returns the live state under `info.current_action`; older
-    # firmware used `data.state`/`action`. Search all known envelopes so the
-    # safety gate never treats PASSIVE as an unknown permissive state.
-    containers = [response, response.get("info") or {}, response.get("data") or {}]
-    for container in containers:
-        if isinstance(container, dict):
-            for key in ("action", "state", "current_action"):
-                value = container.get(key)
-                if isinstance(value, str) and value:
-                    return value.upper().replace("MOTIONCONTROLACTION_", "")
-            command = container.get("command")
-            if isinstance(command, dict):
-                value = command.get("action")
-                if isinstance(value, str) and value:
-                    return value.upper().replace("MOTIONCONTROLACTION_", "")
-    return ""
+def _mc_name(value) -> str:
+    return _strip_prefix(str(value or ""), _MC_ACTION_PREFIX).upper()
 
 
-def _mc_suggestion(state: str, requested: str) -> str:
-    state = (state or "").strip().upper() or "UNKNOWN"
-    allowed = _mc_allowed_actions(state)
-    if requested in allowed:
-        return ""
-    if "get_up" in allowed:
-        return f"当前状态 {state} 仅允许 {list(allowed)}；建议先执行 get_up 恢复站立后再切换"
-    return f"当前状态 {state} 仅允许 {list(allowed)}；建议先经 get_up 恢复站立（MOTION）后再进入 {requested}"
+def _mc_info(rpc, timeout=None) -> dict:
+    """GetAction → {action, status, stage} with enum prefixes stripped."""
+    info = (rpc.get_action(timeout) if timeout else rpc.get_action()).get("info") or {}
+    stage = info.get("stage")
+    return {"action": _mc_name(info.get("current_action")) or "UNKNOWN",
+            "status": _strip_prefix(str(info.get("status") or ""), _MC_STATUS_PREFIX).upper() or "UNKNOWN",
+            "stage": str(stage.get("description") or "") if isinstance(stage, dict) else ""}
+
+
+def _mc_settled(info: dict, target: str) -> bool:
+    if info["action"] != target or info["status"] == "PREPARE":
+        return False
+    if target in _MC_STEADY:
+        return True
+    # Exact stage match: a stale "LIE_DOWN_FINISHED" must not count for GET_UP.
+    return info["status"] == "DONE" or info["stage"] == f"ActionStage::{target}_FINISHED"
+
+
+def _mc_failed(info: dict) -> bool:
+    """Current action's own stage reports failure (e.g. GET_UP_INITIAL_RESET_FAILED)."""
+    stage = info["stage"]
+    return stage.startswith(f"ActionStage::{info['action']}_") and stage.endswith("_FAILED")
+
+
+def _mc_next(rpc) -> set:
+    """Return the action names advertised by the motion controller."""
+    out = set()
+    commands = rpc.get_next_actions().get("commands", [])  # empty repeated fields may be omitted
+    if not isinstance(commands, list):
+        raise ValueError("GetNextActions: commands must be a list")
+    for item in commands:
+        if not isinstance(item, dict) or not isinstance(item.get("action"), str) or not item["action"].strip():
+            raise ValueError(f"GetNextActions: invalid command entry {item!r}")
+        out.add(_mc_name(item["action"]))
+    return out
+
+
+def _rejected(code: str, reason: str, suggestion: str = "", **extra) -> dict:
+    """Uniform actuator rejection: nothing was sent to the robot."""
+    out = {"state": "rejected", "code": code, "reason": reason}
+    if suggestion:
+        out["suggestion"] = suggestion
+    out.update(extra)
+    return out
+
+
+def _notify_async(action_id, status, result, tool_name):
+    """ACP POST off the caller's thread (it may block up to 5 s)."""
+    threading.Thread(target=_acp_notify, args=(action_id, status, result, tool_name),
+                     daemon=True, name=f"a3_acp_{action_id}").start()
 
 
 def _motion_gate(rpc, card: str):
-    """Return a structured rejection for actuators that require MOTION mode."""
+    """Structured rejection for actuators that only act in MOTION, else None."""
     try:
-        current = _mc_current_state(rpc)
-    except Exception:
-        current = "UNKNOWN"
-    if current != "MOTION":
-        if current in {"GET_UP", "LIE_DOWN", "DAMPING"}:
-            suggestion = (f"{card} 当前处于 {current} 过渡状态；请先执行 mc_mode get_up，"
-                          "再等待 mc_mode get_state 返回 MOTION（机器人站稳）后重试")
-        else:
-            suggestion = (f"{card} 仅在 MOTION 站立状态生效；请先执行 mc_mode get_up，"
-                          "并等待状态变为 MOTION 后重试")
-        return {"state": "rejected", "current": current or "UNKNOWN",
-                "suggestion": suggestion}
+        info = _mc_info(rpc)
+    except Exception as exc:
+        return _rejected("NOT_READY", f"无法读取运动控制状态: {exc}",
+                         "检查 MDU 连接后重试", current="UNKNOWN")
+    if not _mc_settled(info, "MOTION"):
+        return _rejected("NOT_READY",
+                         f"{card} 需要 MOTION 状态，当前 {info['action']}/{info['status']}",
+                         "先调用 mc_mode stand，等待其完成后重试", current=info["action"])
     return None
 
 
-def _mc_runtime_names(commands):
-    """Normalize AimDK GetAvailableActions entries to action-name strings."""
-    names = set()
-    for item in commands or ():
-        values = []
-        if isinstance(item, dict):
-            # Firmware revisions have returned either the fully qualified
-            # action, the short ext_action, or both.
-            values.extend(item.get(key) for key in ("action", "ext_action", "name"))
-        else:
-            values.append(item)
-        for value in values:
-            if isinstance(value, str) and value:
-                normalized = value.upper().strip()
-                if "MOTIONCONTROLACTION_" in normalized:
-                    normalized = normalized.split("MOTIONCONTROLACTION_", 1)[1]
-                names.add(normalized)
-    return names
+class _McAbort(Exception):
+    def __init__(self, code, reason, info=None):
+        super().__init__(reason)
+        self.code, self.reason, self.info = code, reason, info
 
 
 class McModePlugin:
-    """mc_mode 卡片：运动控制状态机查询 + 模式切换（原 mc_state 状态卡并入）。
+    """mc_mode 卡片：整机姿态切换。
 
-    对应 MDU MotionControlActionService：SetAction 切换 GetUp/LieDown/Damping/
-    Passive/MOTION/PD_STAND（异步，返回 PENDING，结果经 get_state 轮询 GetAction 确认）；
-    get_state / available 合并自原 mc_state 卡（GetAction / GetAvailableActions）。
-
-    固定状态机（开发文档 §7.1.2 + GetUp 示例流程）：DAMPING/PASSIVE/LIE_DOWN/
-    IDLE 等非站立态只能 get_up；MOTION（站立）可 damping/lie_down/passive。
-    切换请求先与该固定迁移表核对，再与运行时 GetAvailableActions 交叉校验，
-    不合法迁移直接拒绝并返回建议（不发起 RPC）。
+    - stand / lie_down 只走 MDU skillpilot 的 SkillPilotService/PosturalTransition，
+      与遥控器、App 同一入口。skillpilot 自己记录姿态（Core Initial=躺、Idle=站），
+      只在这条链路里更新；绕过它直接调 MC 会让记录失真，之后遥控器的躺下/接管
+      都会被它以“状态异常”拒绝，所以本卡不直接对 MC 发姿态切换。skillpilot 再按
+      厂商序列驱动 MC：起立 [PD_STAND →] GET_UP → MOTION，躺下 LIE_DOWN → PASSIVE。
+    - 多秒级整机动作，走 ACP，按 GetAction 轮询确认到位后才回报 completed；
+      进行中拒绝新的切换（中途打断起身/躺下会摔），不绑定 interrupt hook；
+      切换期间 loco 拒绝 move，切换前先让 loco 减速并确认零速帧已发布、推流已停，
+      停不稳则不发切换。
     """
 
+    STAND_TIMEOUT_S = 40.0
+    LIE_DOWN_TIMEOUT_S = 40.0
+    COMPLETION_TIMEOUT_S = 60.0
+    POLL_S = 0.25
+    STATE_FAILS = 8          # consecutive GetAction failures (~2 s) before giving up
+    # skillpilot accepted but MC never left the start posture → its skill did not run.
+    START_GRACE_S = 5.0
+    # After MOTION, skillpilot's GetUp skill keeps polling until the robot stops
+    # stepping (is_walking=false, ~4 s in its log) before switching Core to Idle;
+    # other skillpilot requests in that window are rejected, so hold completion.
+    STAND_SETTLE_S = 5.0
+    RESOURCES = ["base", "leg", "arm_l", "arm_r", "hand_l", "hand_r", "waist", "head"]
+
     ACTIONS = {
-        name: ([], desc)
-        for name, desc in (
-            ("get_state", "查询当前运动控制动作状态（GetAction，异步切换结果确认）"),
-            ("available", "查询当前可用动作列表（GetAvailableActions）"),
-            ("damping", "进入 Damping 阻尼模式（关节卸力，用于软急停/跌倒保护）"),
-            ("get_up", "执行 GetUp 起身动作，从坐/躺恢复到站立平衡（MOTION）"),
-            ("lie_down", "执行 LieDown 坐/躺下动作（仅 MOTION 站立态可进入）"),
-            ("passive", "进入 Passive 拖动示教模式（仅 MOTION 站立态可进入）"),
-            ("motion", "GetUp 完成后切入 MOTION 运行态（执行动作卡前必须完成）"),
-            ("pd_stand", "GetUp 完成后进入 PD_STAND 稳定站立态"),
-        )
+        "get_state": ([], "查询当前姿态、切换状态，以及 stand/lie_down 此刻是否可执行"),
+        "stand": ([], "起立到可控站立态 MOTION（经 skillpilot，与遥控器同链路："
+                      "[PD_STAND →] GET_UP → MOTION）；完成后 ACP 回报，已在 MOTION 时直接返回 done"),
+        "lie_down": ([], "从站立态躺下（经 skillpilot：LIE_DOWN → PASSIVE 零力矩），完成后 ACP 回报；"
+                         "已躺下时直接返回 done"),
     }
 
-    def __init__(self, nodes):
+    def __init__(self, nodes, loco=None):
         self.nodes = nodes
+        self.loco = loco
+        self._lock = threading.Lock()
+        self._active = None      # (action_id, action) of the posture switch in flight
+        self._closed = False
 
     def get_tool(self):
-        # Deliberately NO x-resource (g1 switch_mode precedent): a posture transition
-        # (get_up/lie_down/damping) moves the whole body, and nothing else should run
-        # during one — undeclared means exclusive against everything, which is exactly
-        # right here. Aborting a controlled get_up/lie_down partway is how a robot
-        # falls over.
-        return tool("mc_mode", "actuator", "运动控制状态机查询与模式切换（SetAction：get_up/lie_down/damping/passive；"
-                                          "get_state/available 查询当前动作与可用动作；get_up 完成后还需 motion/PD_STAND 进入可控的 MOTION，"
-                                          "非法迁移返回建议）",
-                    action_schema(self.ACTIONS, {}))
+        schema = action_schema(self.ACTIONS, {})
+        schema["x-resource"] = list(self.RESOURCES)
+        schema["x-completion"] = {"actions": ["stand", "lie_down"],
+                                  "timeout": self.COMPLETION_TIMEOUT_S}
+        return tool("mc_mode", "actuator",
+                    "整机姿态：stand 起立到可控站立态 MOTION（其他运动卡的前提），lie_down 躺下，"
+                    "两者与遥控器同走 skillpilot；get_state 查看当前姿态与可执行动作",
+                    schema)
 
     def start(self):
-        pass
+        self._closed = False
 
     def stop(self):
-        pass
-
-    def _current_state(self):
-        """GetAction → normalized current state string ('' when unparseable)."""
-        return _mc_current_state(self.nodes.rpc)
+        self._closed = True
 
     def dispatch(self, action, args):
         if action == "start":
@@ -2927,225 +3176,773 @@ class McModePlugin:
         if action == "stop":
             return {"state": "idle"}
         if action == "info":
-            return {"state": "ready"}
+            return {"state": "busy" if self._active else "ready"}
         if action == "get_state":
-            return jsonable(self.nodes.rpc.get_action())
-        if action == "available":
-            response = self.nodes.rpc.get_available_actions()
-            return {"commands": response.get("commands", [])}
-        if action not in MC_ACTIONS:
-            raise ValueError(f"mc_mode: unknown action {action!r}")
-        # 1) fixed doc-level FSM check — reject with a suggestion, no RPC
-        current = self._current_state()
-        normalized = current.upper().replace("MOTIONCONTROLACTION_", "")
-        suggestion = _mc_suggestion(normalized, action)
-        if suggestion:
-            return {"state": "rejected", "current": normalized or "UNKNOWN",
-                    "requested": action, "suggestion": suggestion,
-                    "allowed": list(_mc_allowed_actions(normalized))}
-        # 2) runtime cross-check — GetAvailableActions is the live source of truth
-        service_action, short = MC_ACTIONS[action]
-        runtime = self.nodes.rpc.get_available_actions()
-        commands = runtime.get("commands") or []
-        runtime_names = _mc_runtime_names(commands)
-        if runtime_names and short not in runtime_names:
-            return {"state": "rejected", "current": normalized, "requested": action,
-                    "suggestion": f"运行时可用动作列表不含 {service_action}（当前可用 {commands}）；"
-                                  f"请先满足前置状态（通常为 get_up 站立）",
-                    "available": commands}
-        response = self.nodes.rpc.set_action(service_action, "")
-        return {"requested": short, "current": normalized, "response": response}
+            return self._get_state()
+        if action not in ("stand", "lie_down"):
+            return None
+        rpc = self.nodes.rpc
+        with self._lock:
+            if self._active is not None:
+                return _rejected("BUSY", f"姿态切换 {self._active[1]} 进行中",
+                                 "等待其完成后再试", action_id=self._active[0])
+            try:
+                info, nxt = _mc_info(rpc), _mc_next(rpc)
+            except Exception as exc:
+                return _rejected("NOT_READY", f"无法读取运动控制状态: {exc}", "检查 MDU 连接后重试")
+            if info["status"] == "PREPARE":
+                return _rejected("NOT_READY", f"运动控制正在切换（{info['action']}/PREPARE）",
+                                 "稍后重试", current=info["action"])
+            plan = self._plan(action, info, nxt)
+            if "call" not in plan:     # rejected / already done
+                return plan
+            action_id = f"mc_{action}_{uuid4().hex[:8]}"
+            self._active = (action_id, action)
+        # Block new walks first, then require the stream to be fully stopped (zero
+        # frames published, publisher exited) before either posture RPC is sent.
+        if self.loco is not None and not self.loco.block(f"mc_mode {action}"):
+            self._release(action_id)
+            return _rejected("LOCO_NOT_STOPPED", "行走推流未能确认停止（零速帧发布失败或停止超时），未发送姿态切换",
+                             "用 loco info 确认已停下后重试", current=info["action"])
+        if plan["call"]:
+            rejection = self._request_skillpilot(action, info)
+            if rejection is not None:
+                self._release(action_id)
+                return rejection
+        threading.Thread(target=self._run, args=(action_id, action, info["action"], plan),
+                         daemon=True, name=f"a3_{action_id}").start()
+        return {"state": "accepted", "action_id": action_id, "from": info["action"]}
+
+    def _release(self, action_id):
+        """End the posture switch ``action_id``: clear the BUSY slot and let loco walk again."""
+        with self._lock:
+            if self._active and self._active[0] == action_id:
+                if self.loco is not None:
+                    self.loco.unblock()
+                self._active = None
+
+    # -- planning ---------------------------------------------------------------
+
+    def _plan(self, action, info, nxt):
+        """Return {"call", "targets", "allowed"} or a reply dict (rejected / already done).
+
+        ``call`` False = skillpilot's skill is already running (started by the
+        remote/App), only track it. ``allowed`` = MC actions its sequence passes.
+        """
+        current = info["action"]
+        allowed = sorted(nxt)
+        if _mc_failed(info):
+            return _rejected("ROBOT_FAILED", f"固件报告 {current} 失败（{info['stage']}）",
+                             "人工检查机器人姿态与周围环境后再操作", current=current, stage=info["stage"])
+        if action == "stand":
+            if _mc_settled(info, "MOTION"):
+                return {"state": "done", "current": "MOTION", "changed": False}
+            if current in _MC_LYING and not _mc_settled(info, current):
+                return _rejected("NOT_READY", f"{current} 尚未完成（{info['stage'] or info['status']}）",
+                                 "等待躺下完成后再 stand", current=current)
+            if current not in ("GET_UP", "PD_STAND", "PASSIVE", "DAMPING") and current not in _MC_LYING:
+                return _rejected("NOT_ALLOWED", f"当前 {current} 下不支持起立（可切换: {allowed}）",
+                                 "确认机器人处于躺下/零力矩/阻尼姿态；AVATAR 等模式请先由厂商 App 退出",
+                                 current=current, next_actions=allowed)
+            return {"call": current != "GET_UP", "targets": ("MOTION",),
+                    "allowed": {current, "PASSIVE", "PD_STAND", "GET_UP", "MOTION"}}
+        # lie_down
+        if _mc_down(info):
+            return {"state": "done", "current": current, "changed": False}
+        if current != "LIE_DOWN" and "LIE_DOWN" not in nxt:
+            return _rejected("NOT_ALLOWED", f"当前 {current} 下固件不允许躺下（可切换: {allowed}）",
+                             "先 mc_mode stand 到 MOTION 再躺下", current=current, next_actions=allowed)
+        return {"call": current != "LIE_DOWN", "targets": ("PASSIVE",),
+                "allowed": {current, "LIE_DOWN", "PASSIVE"}}
+
+    def _request_skillpilot(self, action, info):
+        """Send PosturalTransition; a rejection dict if skillpilot refused, else None."""
+        kind = "GetUp" if action == "stand" else "LieDown"
+        try:
+            self.nodes.rpc.postural_transition(kind)
+        except RpcError as exc:
+            return _rejected("SKILLPILOT_REJECTED", str(exc),
+                             "skillpilot 拒绝了姿态切换（如正在行走、被其他功能占用）；稍后重试，"
+                             "或用遥控器/App 确认同样的操作是否可行", current=info["action"])
+        except Exception as exc:
+            return _rejected("SKILLPILOT_ERROR", f"调用 skillpilot PosturalTransition 失败: {exc}",
+                             "检查 MDU skillpilot（:52893）是否在运行", current=info["action"])
+        return None
+
+    # -- worker -----------------------------------------------------------------
+
+    def _run(self, action_id, action, start_action, plan):
+        timeout = self.STAND_TIMEOUT_S if action == "stand" else self.LIE_DOWN_TIMEOUT_S
+        deadline = time.monotonic() + timeout
+        status, result = "error", {}
+        try:
+            info = self._wait(plan["targets"], plan["allowed"], deadline,
+                              start=start_action if plan["call"] else None)
+            if action == "stand":
+                info = self._hold(info, self.STAND_SETTLE_S)
+            status, result = "completed", {"current": info["action"]}
+        except _McAbort as exc:
+            status = "cancelled" if exc.code == "CANCELLED" else "error"
+            result = {"code": exc.code, "reason": exc.reason,
+                      "current": (exc.info or {}).get("action", "UNKNOWN")}
+        except Exception as exc:
+            result = {"code": "STATE_UNAVAILABLE", "reason": str(exc)}
+        finally:
+            self._release(action_id)
+        _acp_notify(action_id, status, result, "mc_mode")
+
+    def _hold(self, info, seconds):
+        """Keep watching for ``seconds`` that the posture stays put.
+
+        Only fresh readings count: the hold ends on a successful GetAction, and
+        STATE_FAILS consecutive failures abort instead of reporting settled.
+        """
+        end = time.monotonic() + seconds
+        fails = 0
+        while time.monotonic() < end or fails:
+            if self._closed:
+                raise _McAbort("CANCELLED", "驱动停止，不再跟踪本次切换", info)
+            time.sleep(self.POLL_S)
+            try:
+                latest = _mc_info(self.nodes.rpc)
+                fails = 0
+            except Exception as exc:
+                fails += 1
+                if fails >= self.STATE_FAILS:
+                    raise _McAbort("STATE_UNAVAILABLE", f"确认站稳期间连续读取 GetAction 失败: {exc}", info)
+                continue
+            if not _mc_settled(latest, info["action"]):
+                raise _McAbort("INTERRUPTED", f"到位后状态变为 {latest['action']}/{latest['status']}", latest)
+            info = latest
+        return info
+
+    def _wait(self, targets, allowed, deadline, start=None):
+        """Poll GetAction until a target settles; ``start`` arms the did-it-begin check."""
+        last, fails = None, 0
+        begun_by = time.monotonic() + self.START_GRACE_S if start else None
+        while time.monotonic() < deadline:
+            if self._closed:
+                raise _McAbort("CANCELLED", "驱动停止，不再跟踪本次切换", last)
+            try:
+                info = _mc_info(self.nodes.rpc)
+                fails = 0
+            except Exception as exc:
+                fails += 1
+                if fails >= self.STATE_FAILS:
+                    raise _McAbort("STATE_UNAVAILABLE", f"连续读取 GetAction 失败: {exc}", last)
+                time.sleep(self.POLL_S)
+                continue
+            last = info
+            if any(_mc_settled(info, target) for target in targets):
+                return info
+            if _mc_failed(info):
+                raise _McAbort("ROBOT_FAILED", f"固件报告 {info['action']} 失败（{info['stage']}）", info)
+            if info["stage"].startswith("ActionStage::FALL_PROTECT"):
+                raise _McAbort("INTERRUPTED", f"切换过程中触发跌倒保护（{info['stage']}）", info)
+            if info["action"] not in allowed:
+                raise _McAbort("INTERRUPTED", f"切换过程中状态变为 {info['action']}", info)
+            if begun_by is not None:
+                if info["action"] != start:
+                    begun_by = None
+                elif time.monotonic() > begun_by:
+                    raise _McAbort("NOT_STARTED", f"skillpilot 已受理，但 {self.START_GRACE_S:.0f} 秒内"
+                                                  f"运动控制仍停在 {start}", info)
+            time.sleep(self.POLL_S)
+        raise _McAbort("TIMEOUT", f"等待 {'/'.join(targets)} 到位超时", last)
+
+    def _get_state(self):
+        try:
+            info, nxt = _mc_info(self.nodes.rpc), _mc_next(self.nodes.rpc)
+        except Exception as exc:
+            return _rejected("NOT_READY", f"无法读取运动控制状态: {exc}", "检查 MDU 连接后重试")
+        current = info["action"]
+        switching = info["status"] == "PREPARE" or _mc_failed(info)
+        down = _mc_down(info)
+        stand_ok = (not switching and not _mc_settled(info, "MOTION")
+                    and (down or current in ("PD_STAND", "DAMPING", "GET_UP")))
+        return {"current": current, "status": info["status"], "stage": info["stage"],
+                "ready_for_motion": _mc_settled(info, "MOTION"),
+                "lying": down,
+                "busy": self._active[1] if self._active else None,
+                "can": {"stand": stand_ok,
+                        "lie_down": not switching and not down and "LIE_DOWN" in nxt},
+                "next_actions": sorted(nxt)}
+
+
+@dataclass(frozen=True)
+class LocoOdometry:
+    stamp_ns: int
+    observed_at: float
+    frames: tuple
+    yaw_deg: float
+    rate_deg_s: float
+
+    MAX_AGE_S = 0.40
+
+    @classmethod
+    def from_odometry(cls, msg, clock_ns):
+        stamp = msg.header.stamp
+        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        age = (clock_ns - stamp_ns) / 1e9
+        frames = (msg.header.frame_id, msg.child_frame_id)
+        if stamp_ns <= 0 or not -0.05 <= age <= cls.MAX_AGE_S or not all(frames):
+            return None
+        q = msg.pose.pose.orientation
+        norm_sq = q.w**2 + q.x**2 + q.y**2 + q.z**2
+        rate = math.degrees(msg.twist.twist.angular.z)
+        if not 0.9 <= norm_sq <= 1.1 or not math.isfinite(rate):
+            return None
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), norm_sq - 2 * (q.y**2 + q.z**2))
+        return cls(stamp_ns, time.monotonic() - max(0.0, age), frames, math.degrees(yaw), rate)
+
+
+class RelativeTurn:
+    """Drive angular demand from signed, unwrapped leg-odometry displacement."""
+
+    TOLERANCE_DEG = 1.0
+    SETTLE_S = 0.30
+    STILL_DEG_S = 3.0
+    MAX_RATE_DEG_S = math.degrees(0.30)  # Preserve the turn controller's physical rate ceiling.
+    MAX_RATIO = 0.30  # Fraction of the firmware yaw limit in each direction.
+    STALL_S = 3.0
+    FINAL_CORRECTION_S = 6.0
+    HEADING_GAIN = 1.5  # deg/s per degree of heading error
+
+    def __init__(self, angle, heading, rate_limits, firmware_limits, now, translation_s=0.0):
+        self.angle = angle
+        self.heading = heading
+        self.travel = 0.0
+        self.tolerance = min(self.TOLERANCE_DEG, abs(angle) / 10)
+        self.translation_end = now + translation_s
+        self.nominal_rate = angle / translation_s if translation_s else 0.0
+        self.rate_limits = rate_limits
+        self.final_limits = (max(rate_limits[0], -self.MAX_RATE_DEG_S, self.MAX_RATIO * firmware_limits[0]),
+                             min(rate_limits[1], self.MAX_RATE_DEG_S, self.MAX_RATIO * firmware_limits[1]))
+        self.settled_since = None
+        self.best_error = abs(angle)
+        self.last_progress = now
+
+    def measurement(self):
+        return {"angle_deg": self.angle, "measured_angle_deg": self.travel,
+                "error_deg": self.angle - self.travel}
+
+    def update(self, sample, now, command_stopped):
+        if sample is None or now - sample.observed_at > LocoOdometry.MAX_AGE_S:
+            return 0.0, ("error", {"code": "ODOM_UNAVAILABLE", **self.measurement()})
+        previous = self.heading
+        elapsed = (sample.stamp_ns - previous.stamp_ns) / 1e9
+        delta = math.remainder(sample.yaw_deg - previous.yaw_deg, 360.0)
+        if (sample.frames != previous.frames or not 0 <= elapsed <= LocoOdometry.MAX_AGE_S
+                or abs(delta) > 2.0 + 180.0 * elapsed or (elapsed == 0 and delta != 0)):
+            return 0.0, ("error", {"code": "ODOM_DISCONTINUITY", **self.measurement()})
+        self.travel += delta
+        self.heading = sample
+        error = self.angle - self.travel
+        translating = now < self.translation_end
+        if not translating and abs(error) <= self.tolerance:
+            self.last_progress = now
+            self.best_error = abs(error)
+            if not command_stopped or abs(sample.rate_deg_s) > self.STILL_DEG_S:
+                self.settled_since = None
+            elif elapsed > 0:
+                if abs(delta) > self.STILL_DEG_S * elapsed or self.settled_since is None:
+                    self.settled_since = sample.stamp_ns
+                if (sample.stamp_ns - self.settled_since) / 1e9 >= self.SETTLE_S:
+                    return 0.0, ("completed", self.measurement())
+            return 0.0, None
+        self.settled_since = None
+        demand = self.HEADING_GAIN * error
+        low, high = self.final_limits
+        if translating:
+            # Track a heading progressing from the measured origin to the target over duration.
+            tracking_error = error - self.nominal_rate * (self.translation_end - now)
+            demand = self.nominal_rate + self.HEADING_GAIN * tracking_error
+            low, high = self.rate_limits
+            if abs(tracking_error) <= self.tolerance:
+                self.best_error = abs(error)
+                self.last_progress = now
+        if self.best_error - abs(error) >= min(0.25, self.tolerance / 2):
+            self.best_error = abs(error)
+            self.last_progress = now
+        if now - self.last_progress > self.STALL_S:
+            return 0.0, ("error", {"code": "TURN_STALLED", **self.measurement()})
+        demand = max(low, min(high, demand))
+        if not translating and demand == 0:
+            return 0.0, ("error", {"code": "TURN_DIRECTION_UNAVAILABLE", **self.measurement()})
+        return demand, None
 
 
 class LocoPlugin:
-    """loco 卡片：腿式底盘行走控制（命名对齐 noetix/bumi 的腿式 `loco`，与
-    tianyi2.0/q5_bundle 轮式的 chassis_raw/base_drive 区分 —— A3 是双足人形）。
+    """loco 卡片：双足行走速度控制。
 
-    对应 /motion/control/locomotion_velocity 话题（RosMsgWrapper + LocomotionVelocity
-    消息）。forward/lateral 为归一化比例（对应最大 1.0 m/s），angular 对外用角度制
-    deg/s（底层归一化，1.0 = 1 rad/s = 57.3 deg/s）。注意事项（开发文档 §7.3）：
-      - 仅当运动控制处于 MOTION 状态时指令才生效；
-      - 指令需以一定频率持续下发，停止行走时下发全零速度；
-      - 大幅速度变化请分步过渡，避免急停/急转引起姿态失稳。
+    链路与厂商 T_LocomotionVelocity.py 一致：完整 MotionControlLocomotionVelocityChannel
+    （header + data），control_source=SAFE，mode=NAVIGATION(20)，20 Hz 持续下发，
+    停止时下发零速；ROS 侧经 AimRT ros2 后端的 RosMsgWrapper 话题送达 MDU。
 
-    长时间动作（走一个 duration）声明 ACP：驱动以 ~20 Hz 持续下发速度帧直到
-    duration 结束，随后自动下发零速并回报 completed（q5_bundle base_drive 的
-    duration worker 同款）；duration=-1 表示持续运动直到 stop，由 stop 以
-    cancelled 结算。
+    - 有平移时 duration 必填（≤60 s），到时平移减速至零。有转角时按腿部里程计跟踪目标朝向。
+    - 原地转动从停稳朝向起算。所有带转角的动作都要角度到位并且停稳后才完成。
+    - 平移 move 可直接接管，旧任务 cancelled(superseded)。
+    - stop_move / stop / interrupt hook：减速到零后结束，旧任务 cancelled。
+    - 速度按 ACCEL/DECEL 斜坡变化（厂商要求大幅变化分步过渡）。
+    - 行走中 2 Hz 监视 GetAction，离开 MOTION 或超过 MONITOR_STALE_S 未读到状态即减速停下并报 error。
+    - 任务在零速帧发出成功后才结算；零速帧发不出去报 PUBLISH_FAILED。
+    - 固件速度限制读不到或不合法时拒绝 move（不退回卡片默认限制）。
+    - mc_mode 姿态切换期间（block）拒绝 move。
     """
 
-    # 20 Hz 重发满足“持续下发”要求（间隙 50 ms ≪ 官方示例的 100 ms）；停行走
-    # 时零速帧连发 5 帧确保停稳。
-    _PUBLISH_INTERVAL_S = 0.05
-    _STOP_FRAMES = 5
-    # duration 上界与 x-completion 超时一致（60 s；-1 持续模式同样受此兜底）。
+    RATE_HZ = 20.0
+    STOP_FRAMES = 5
     MAX_DURATION_S = 60.0
-    COMPLETION_TIMEOUT_S = 60.0
+    COMPLETION_TIMEOUT_S = 75.0
+    LOCO_MODE = "MotionControl_LocomotionMode_NAVIGATION"   # vendor sample sends 20
+    # Card limits; intersected with the firmware's GetVelocityLimitValue.
+    CARD_LIMITS = {"forward": (-0.5, 1.0), "lateral": (-0.3, 0.3), "angular": (-45.0, 45.0)}
+    YAW_ONLY_MAX_DEG = 180
+    TRANSLATING_YAW_MAX_DEG = 45
+    ACCEL = {"forward": 0.5, "lateral": 0.5, "angular": 90.0}    # per second, speeding up
+    DECEL = {"forward": 1.0, "lateral": 1.0, "angular": 180.0}   # per second, slowing down
+    MONITOR_S = 0.5
+    MONITOR_RPC_TIMEOUT_S = 0.4   # per GetAction; the client default (5 s) would mask an outage
+    MONITOR_STALE_S = 1.5         # wall-clock since the last good reading, checked every frame
+    BLOCK_STOP_TIMEOUT_S = 3.0
+    CANVAS_AXES = {"forward": "vx", "lateral": "vy", "angular": "vyaw"}
+    AXES = tuple(CANVAS_AXES)
+    # The former `walk` keys were speed ratios and deg/s; refuse them rather
+    # than reinterpret a saved call in the new units.
+    LEGACY_KEYS = ("forward", "lateral", "angular", "axis_x", "axis_y", "yaw_z", "axis_z")
 
     def __init__(self, nodes):
         self.nodes = nodes
-        self._move_action_id = None
-        # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set
-        # on _move_action_id (settle prior / arm new) must be atomic
-        # (MotionPlayPlugin._play_lock 同款).
-        self._move_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._task = None          # {"id", "target", "deadline", "ending": None | (status, result)}
+        self._velocity = dict.fromkeys(self.AXES, 0.0)
+        self._stream_limits = dict.fromkeys(self.AXES, (0.0, 0.0))
+        self._thread = None
+        self._motion_revision = 0  # invalidates admission checks that span a posture change
+        self._state_at = 0.0       # monotonic time of the last good GetAction
+        self._publish_error = None # why the current/last stream died, None if it stopped cleanly
+        self._blocked = None       # reason walks are refused (mc_mode transition)
+        self._seq = 0
 
     def get_tool(self):
+        lim = self.CARD_LIMITS
+        yaw_only, translating_yaw = self.YAW_ONLY_MAX_DEG, self.TRANSLATING_YAW_MAX_DEG
         schema = action_schema(
-            {"walk": (["forward", "lateral", "angular", "duration"],
-                      "按速度走行 duration 秒后自动停止（ACP 回报完成）；duration=-1 持续运动直到 stop"),
-             "stop_move": ([], "立即下发零速并结算进行中的行走"),
-             "stop": ([], "stop_move 的兼容别名")},
+            {"move": ([*self.CANVAS_AXES.values(), "duration"],
+                      "沿机身 X/Y 轴平移，按腿部里程计转过 vyaw 度并停稳"),
+             "stop_move": ([], "减速停下并取消当前行走任务")},
             {
-                "forward": {"type": "number", "description": "前进速度比例 [-1,1]，正为前进，负为后退", "default": 0.0},
-                "lateral": {"type": "number", "description": "横移速度比例 [-1,1]，正为左移", "default": 0.0},
-                "angular": {"type": "number",
-                            "description": "旋转速度 (deg/s)，限速 ±57.3 deg/s（= 1 rad/s），正为逆时针",
-                            "minimum": -57.3, "maximum": 57.3, "default": 0.0},
-                "duration": {"type": "number",
-                             "description": "行走持续时间 (秒)，范围 (0, 60]；-1 表示持续运动直到 stop",
-                             "anyOf": [{"const": -1.0, "title": "持续运动（需 stop）"},
-                                       {"minimum": 0.1, "maximum": 60.0}],
-                             "default": -1.0},
+                "vx": {"title": "vx", "type": "number", "default": 0.0, "minimum": lim["forward"][0],
+                       "maximum": lim["forward"][1],
+                       "description": f"[{lim['forward'][0]:g}, {lim['forward'][1]:g}] m/s，正值前进，负值后退。"},
+                "vy": {"title": "vy", "type": "number", "default": 0.0, "minimum": lim["lateral"][0],
+                       "maximum": lim["lateral"][1],
+                       "description": f"[{lim['lateral'][0]:g}, {lim['lateral'][1]:g}] m/s，正值左移，负值右移。"},
+                "vyaw": {"title": "vyaw", "type": "number", "default": 0.0, "minimum": -yaw_only, "maximum": yaw_only,
+                         "description": (f"原地相对转角 [{-yaw_only}, {yaw_only}]°。vx 或 vy 非零即为平移。"
+                                         f"平移时相对转角 [{-translating_yaw}, {translating_yaw}]°，正值左转，负值右转。"
+                                         "平移时平均角速度 vyaw/duration "
+                                         f"须在 [{lim['angular'][0]:g}, {lim['angular'][1]:g}]°/s 和固件限速内。")},
+                "duration": {"type": "number", "exclusiveMinimum": 0, "maximum": self.MAX_DURATION_S,
+                             "description": (f"(0, {self.MAX_DURATION_S:g}] s，平移必填，到时平移减速，"
+                                             f"朝向最多再修正 {RelativeTurn.FINAL_CORRECTION_S:g} s。原地转角可省略。")},
             },
         )
-        # 底盘行走 —— 与 controlled_spatial/auto_charging 同一通道（都驱动底盘）。
-        schema["x-resource"] = "base"
-        schema["x-completion"] = {"actions": ["walk"], "timeout": self.COMPLETION_TIMEOUT_S}
-        return tool("loco", "actuator", "腿式底盘行走：forward/lateral ∈ [-1,1] 速度比例，angular 为 deg/s"
-                                 "（限速 ±57.3），持续 duration 秒后自动停止；仅 MOTION 模式下生效",
-                    schema)
+        # An omitted translation axis has the same zero default as an explicit zero.
+        schema["if"] = {"properties": {"action": {"const": "move"}},
+                        "not": {"properties": {"vx": {"const": 0}, "vy": {"const": 0}}}}
+        schema["then"] = {"properties": {"vyaw": {"minimum": -translating_yaw, "maximum": translating_yaw}}}
+        schema["x-resource"] = ["base", "leg"]
+        schema["x-completion"] = {"actions": ["move"], "timeout": self.COMPLETION_TIMEOUT_S}
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_move"},
+                             "on_interrupt_all": {"action": "stop_move"}}
+        return tool("loco", "actuator",
+                    "vx 前后速度、vy 侧向速度（m/s），vyaw 相对转角（°）。平移到时减速，"
+                    "转角由腿部里程计确认到位并停稳后完成。等完成后再转下一次。需先进入 MOTION", schema)
 
     def start(self):
         pass
 
     def stop(self):
-        with self._move_lock:
-            prior = self._settle_active("cancelled", {"reason": "plugin_stopped"})
-        if prior is not None:
-            self._halt_motion()
+        self.halt("plugin_stopped", wait=True)
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "info":
-            return {"state": "walking" if self._move_action_id else "idle"}
-        if action in ("stop_move", "stop", "cancel"):
-            return self._stop_walk()
-        if action != "walk":
-            raise ValueError(f"loco: unknown action {action!r}")
-        forward = _clamp(args.get("forward", 0.0), -1.0, 1.0, "forward")
-        lateral = _clamp(args.get("lateral", 0.0), -1.0, 1.0, "lateral")
-        angular = _clamp(args.get("angular", 0.0), -57.3, 57.3, "angular")
-        duration = args.get("duration", -1.0)
+            return self._status()
+        if action == "stop":
+            self.halt("cancelled_by_request", wait=False)
+            return {"state": "idle"}
+        if action == "stop_move":
+            action_id = self.halt("cancelled_by_request", wait=False)
+            return {"state": "stopping" if action_id else "idle", "stopping": action_id}
+        if action != "move":
+            return None
+        return self._move(args)
+
+    # -- public helpers for other cards ----------------------------------------
+
+    def halt(self, reason, wait=False):
+        """Ramp to zero and end the current walk (cancelled). Returns its action_id."""
+        with self._lock:
+            task = self._task
+            if task is not None and task["ending"] is None:
+                task["target"] = dict.fromkeys(self.AXES, 0.0)
+                task["ending"] = ("cancelled", {"reason": reason})
+            thread = self._thread
+        if wait and thread is not None:
+            thread.join(timeout=3.0)
+        return task["id"] if task else None
+
+    def block(self, reason) -> bool:
+        """Refuse new walks (BUSY) until unblock(), and stop the current stream.
+
+        True once the stream that was running has exited after delivering its
+        zero frames (or none was running); False if it is still running after
+        BLOCK_STOP_TIMEOUT_S or died on a publish error.
+        """
+        with self._lock:
+            self._motion_revision += 1
+            self._blocked = reason
+            if self._thread is None:
+                if self._publish_error is None:
+                    return True
+                # A previous stream died without confirming a stop. Retry its zero
+                # frames while walks are blocked before allowing a posture change.
+                self._start_stream()
+        self.halt(reason)
+        deadline = time.monotonic() + self.BLOCK_STOP_TIMEOUT_S
+        while True:
+            with self._lock:
+                if self._thread is None:
+                    return self._publish_error is None
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+
+    def unblock(self):
+        with self._lock:
+            self._blocked = None
+
+    # -- move -------------------------------------------------------------------
+
+    def _busy(self):
+        return _rejected("BUSY", f"{self._blocked} 进行中，暂不接受行走", "等待姿态切换完成后重试")
+
+    @classmethod
+    def _display_axes(cls, values):
+        return {cls.CANVAS_AXES.get(axis, axis): value for axis, value in values.items()}
+
+    def _require_velocity_subscriber(self):
+        publisher = self.nodes.locomotion_pub
+        if publisher is None:
+            raise RuntimeError("未创建速度发布者，请检查 ros2_plugin_proto")
+        if publisher.get_subscription_count() == 0:
+            raise RuntimeError(f"速度话题 {publisher.topic_name} 当前匹配的 DDS 订阅者为 0")
+
+    def _move(self, args):
+        legacy = [key for key in self.LEGACY_KEYS if key in args]
+        if legacy:
+            return _rejected("INVALID_ARG", f"参数 {', '.join(legacy)} 已停用",
+                             "改用 vx/vy（m/s）与 vyaw（相对转角，°）")
+        target = {}
         try:
-            duration = float(duration)
-        except (TypeError, ValueError):
-            raise ValueError("loco: duration must be a number")
-        if duration != -1.0 and not 0.0 < duration <= self.MAX_DURATION_S:
-            raise ValueError(f"loco: duration must be in (0, {self.MAX_DURATION_S:g}] or -1 for continuous")
-        if forward == 0.0 and lateral == 0.0 and angular == 0.0:
-            raise ValueError("loco: all velocities are zero — use stop to halt")
+            for axis, key in self.CANVAS_AXES.items():
+                target[axis] = float(args.get(key) or 0.0)
+            duration = float(args["duration"]) if "duration" in args else None
+        except (TypeError, ValueError, OverflowError):
+            return _rejected("INVALID_ARG", "vx/vy/vyaw/duration 必须是数字")
+        if not all(math.isfinite(value) for value in target.values()):
+            return _rejected("INVALID_ARG", "速度与角度必须是有限数")
+        translating = target["forward"] != 0.0 or target["lateral"] != 0.0
+        turning = not translating and target["angular"] != 0.0
+        max_yaw = self.TRANSLATING_YAW_MAX_DEG if translating else self.YAW_ONLY_MAX_DEG
+        if abs(target["angular"]) > max_yaw:
+            mode = "平移" if translating else "原地转动"
+            return _rejected("INVALID_ARG", f"{mode}时 vyaw={target['angular']:g}° 超出 [{-max_yaw}, {max_yaw}]°",
+                             limits={"vyaw": [-max_yaw, max_yaw]})
+        if not turning and duration is None:
+            return _rejected("INVALID_ARG", "有平移时 duration 必填")
+        if duration is not None and not 0.0 < duration <= self.MAX_DURATION_S:
+            return _rejected("INVALID_ARG", f"duration={duration:g} 超出 (0, {self.MAX_DURATION_S:g}]")
+        request = self._display_axes(target)
+        if not turning:
+            # vyaw is always an angle; while translating it is turned over the duration.
+            target["angular"] /= duration
+            if not math.isfinite(target["angular"]):
+                return _rejected("INVALID_ARG", "vyaw/duration 超出可表示的角速度范围", "减小转角或延长 duration")
+        with self._lock:
+            if self._blocked is not None:
+                return self._busy()
+            motion_revision = self._motion_revision
+        try:
+            firmware = self._firmware_limits()
+        except Exception as exc:
+            return _rejected("NOT_READY", f"无法获取固件速度限制: {exc}",
+                             "检查 MDU 连接与 MotionControlMotionService/GetVelocityLimitValue 后重试")
+        limits = {axis: (max(firmware[axis][0], low), min(firmware[axis][1], high))
+                  for axis, (low, high) in self.CARD_LIMITS.items()}
+        for axis in self.AXES:
+            low, high = limits[axis]
+            if turning and axis == "angular":
+                if (target[axis] > 0 and high <= 0) or (target[axis] < 0 and low >= 0):
+                    return _rejected("NOT_READY", "固件不允许向目标方向转动")
+                continue
+            if not low <= target[axis] <= high:
+                input_limits = {"vx": list(limits["forward"]), "vy": list(limits["lateral"]),
+                                "vyaw": [-max_yaw, max_yaw]}
+                if axis == "angular":
+                    return _rejected("INVALID_ARG",
+                                     f"vyaw={request['vyaw']:g}° 在 {duration:g} s 内需 {target[axis]:g}°/s，"
+                                     f"超出 [{low:g}, {high:g}]°/s", "减小 vyaw 或延长 duration",
+                                     limits=input_limits, required_rate_deg_s=target[axis], rate_limits_deg_s=[low, high])
+                name = self.CANVAS_AXES[axis]
+                return _rejected("INVALID_ARG", f"{name}={target[axis]:g} 超出 [{low:g}, {high:g}]",
+                                 limits=input_limits)
+        if not any(target.values()):
+            return _rejected("INVALID_ARG", "三个速度都为 0", "停止请用 stop_move")
         rejected = _motion_gate(self.nodes.rpc, "loco")
         if rejected:
             return rejected
-        # 新指令顶替旧指令：先结算旧的等待线程（发零速 + cancelled 回报），再武装新的。
-        # 整个转移（结算 → 武装）在同一把锁内完成：两个并发 walk 不会都观察到
-        # “无活动动作”而向机器人下发重叠指令（10th PR review）。
-        with self._move_lock:
-            self._settle_active("cancelled", {"reason": "replaced_by_new_command"})
-            return self._arm_completion(forward, lateral, angular, duration)
+        try:
+            self._require_velocity_subscriber()
+        except Exception as exc:
+            return _rejected("NOT_READY", str(exc))
+        action_id = f"loco_move_{uuid4().hex[:8]}"
+        with self._lock:
+            # Re-checked under the lock block() takes: a walk either lands before
+            # the block (and is halted by it) or is refused here.
+            if self._blocked is not None:
+                return self._busy()
+            old = self._task
+            if self._motion_revision != motion_revision:
+                return _rejected("NOT_READY", "行走校验期间运动控制状态已变化，请重试")
+            if old and old["ending"] and old["ending"][0] == "error":
+                return _rejected("NOT_READY", "上一行走任务因异常正在减速，请等停稳后重试")
+            now = time.monotonic()
+            command = dict(target)
+            turn = None
+            budget = self.MAX_DURATION_S if turning else duration
+            if request["vyaw"]:
+                if turning and (old is not None or any(self._velocity.values())):
+                    return _rejected("BUSY", "等当前动作停稳并完成后再执行相对转角")
+                heading = self.nodes.loco_odometry
+                if heading is None or now - heading.observed_at > LocoOdometry.MAX_AGE_S:
+                    return _rejected("NOT_READY", "相对转角需要新鲜的腿部里程计")
+                if turning and abs(heading.rate_deg_s) > RelativeTurn.STILL_DEG_S:
+                    return _rejected("BUSY", "机身仍在转动，请等停稳")
+                turn = RelativeTurn(request["vyaw"], heading, limits["angular"], firmware["angular"], now,
+                                    translation_s=0.0 if turning else duration)
+                command["angular"] = 0.0
+                if not turning:
+                    budget += RelativeTurn.FINAL_CORRECTION_S
+            # A takeover may narrow or disable the direction used by the previous move.
+            for axis in self.AXES:
+                low, high = limits[axis]
+                self._velocity[axis] = max(low, min(self._velocity[axis], high))
+            self._stream_limits = firmware  # Normalize frames against the robot's full directional limits.
+            self._task = {"id": action_id, "target": command, "request": request,
+                          "duration": duration, "turn": turn,
+                          "deadline": now + budget, "ending": None}
+            if self._thread is None:
+                self._state_at = time.monotonic()    # the MOTION gate just read it
+                self._start_stream()
+        if old is not None:
+            # If the old walk is still here, its zero frame hasn't been confirmed.
+            # An expired walk taken over during braking cannot report completion.
+            ending = old["ending"]
+            result = (ending[1] if ending and ending[0] == "cancelled"
+                      else {"reason": "superseded", "by": action_id})
+            _notify_async(old["id"], "cancelled", result, "loco")
+        reply = {"state": "accepted", "action_id": action_id, "target": request,
+                 "superseded": old["id"] if old else None}
+        if turn is not None:
+            reply.update(angle_deg=turn.angle, timeout_s=budget)
+        if not turning:
+            reply["duration"] = duration
+        if target["lateral"]:
+            reply["target_lateral_ratio"] = self._velocity_ratio(target["lateral"], firmware["lateral"])
+        return reply
 
-    # -- 内部 ------------------------------------------------------------------
+    def _firmware_limits(self):
+        """Read the full, signed speed limits for this move, before applying card caps.
 
-    def _velocity_payload(self, forward, lateral, angular_degps):
+        Convert angular rad/s to deg/s. A missing field is 0 (proto3 JSON omits
+        zero values). Unreadable or malformed limits raise and the walk is rejected.
+        """
+        v = self.nodes.rpc.get_velocity_limit().get("vel_limit_value")
+        if not isinstance(v, dict) or not v:
+            raise ValueError(f"响应缺少 vel_limit_value: {v!r}")
+        limits = {}
+        for axis, scale in (("forward", None), ("lateral", None), ("angular", math.degrees)):
+            pair = []
+            for end in ("min", "max"):
+                value = v.get(f"{axis}_velocity_limit_{end}", 0.0)
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                    raise ValueError(f"{axis}_velocity_limit_{end}={value!r} 不是有效数字")
+                pair.append(scale(value) if scale else float(value))
+            low, high = pair
+            if not -math.inf < low <= 0.0 <= high < math.inf:
+                raise ValueError(f"{axis} 固件限制 [{low:g}, {high:g}] 不合法（需有限且 min ≤ 0 ≤ max）")
+            limits[axis] = (low, high)
+        return limits
+
+    # -- streaming --------------------------------------------------------------
+
+    def _start_stream(self):
+        """Called with the loco lock held, for a walk or to retry unconfirmed stop frames."""
+        self._publish_error = None
+        self._thread = threading.Thread(target=self._stream, daemon=True, name="a3_loco_stream")
+        self._thread.start()
+
+    @staticmethod
+    def _velocity_ratio(speed, limits):
+        """Encode a signed rate against full directional firmware limits in the same units (§7.1.4)."""
+        low, high = limits
+        if speed > 0 and high > 0:
+            return min(speed, high) / high
+        if speed < 0 and low < 0:
+            return max(speed, low) / -low
+        return 0.0
+
+    def _frame(self, velocity, firmware_limits):
+        now = time.time()
+        self._seq += 1
         return {
-            "mode": "MotionControl_LocomotionMode_DEFAULT",
-            "forward_velocity": forward,
-            "lateral_velocity": lateral,
-            # LocomotionVelocity.angular 为归一化比例（1.0 = 1 rad/s）。
-            "angular_velocity": math.radians(angular_degps),
+            "header": {"seq": self._seq,
+                       "timestamp": {"seconds": int(now), "nanos": int((now % 1.0) * 1e9),
+                                     "ms_since_epoch": int(now * 1000)},
+                       "frame_id": "phanthymotus_a3",
+                       "control_source": "ControlSource_SAFE",
+                       "uuid": ""},
+            "data": {"mode": self.LOCO_MODE,
+                     "forward_velocity": self._velocity_ratio(velocity["forward"], firmware_limits["forward"]),
+                     "lateral_velocity": self._velocity_ratio(velocity["lateral"], firmware_limits["lateral"]),
+                     "angular_velocity": self._velocity_ratio(velocity["angular"], firmware_limits["angular"])},
         }
 
-    def _publish(self, payload):
-        self.nodes.publish_wrapper("locomotion_pub", payload)
+    def _ramp(self, target, dt):
+        for axis in self.AXES:
+            cur, goal = self._velocity[axis], target[axis]
+            speeding_up = abs(goal) > abs(cur) and goal * cur >= 0
+            step = (self.ACCEL if speeding_up else self.DECEL)[axis] * dt
+            self._velocity[axis] = goal if abs(goal - cur) <= step else cur + math.copysign(step, goal - cur)
 
-    def _settle_active(self, status, detail):
-        """结算挂起的 ACP 等待线程（若有）。调用方必须持有 _move_lock：先清 id
-        再发零速/回报，杜绝迟到回报。返回被结算的 action_id（None 表示无挂起），
-        供调用方决定是否补发物理停障（零速帧在锁外重发有丢失风险）——本方法
-        自己也会发一次零速，调用方锁外的重发仅是加固。"""
-        action_id, self._move_action_id = self._move_action_id, None
-        if action_id is not None:
-            try:
-                self._publish(self._velocity_payload(0.0, 0.0, 0.0))
-            except Exception:
-                pass  # 结算回报优先于停障帧；调用方在锁外重试
-            _acp_notify(action_id, status, detail, "loco")
-        return action_id
+    def _publish_velocity(self, velocity, firmware_limits):
+        try:
+            self._require_velocity_subscriber()
+        except Exception:
+            # Still attempt a stop frame in case discovery recovers during this tick.
+            self.nodes.publish_wrapper("locomotion_pub", self._frame(dict.fromkeys(self.AXES, 0.0), firmware_limits))
+            raise
+        self.nodes.publish_wrapper("locomotion_pub", self._frame(velocity, firmware_limits))
 
-    def _halt_motion(self):
-        """锁外连发零速帧确保停稳（发布通道瞬时故障时尽力而为）。"""
-        for _ in range(self._STOP_FRAMES):
-            try:
-                self._publish(self._velocity_payload(0.0, 0.0, 0.0))
-            except Exception:
-                return
-            time.sleep(self._PUBLISH_INTERVAL_S)
-
-    def _stop_walk(self):
-        with self._move_lock:
-            prior = self._settle_active("cancelled", {"reason": "cancelled_by_request"})
-            had_active = prior is not None
-        if prior is not None:
-            self._halt_motion()
-        return {"state": "idle", "was_walking": had_active}
-
-    def _arm_completion(self, forward, lateral, angular, duration):
-        # 调用方须持有 _move_lock（dispatch 在锁内完成结算→武装的整段转移，
-        # 10th PR review）：并发 walk 不会重叠下发，也不会互相顶掉对方的 id。
-        action_id = f"loco_walk_{uuid4().hex[:8]}"
-        self._move_action_id = action_id
-        threading.Thread(target=self._walk_worker,
-                         args=(action_id, forward, lateral, angular, duration),
-                         daemon=True, name=f"a3_loco_{action_id}").start()
-        return {"state": "walking", "action_id": action_id,
-                "forward": forward, "lateral": lateral, "angular_degps": angular,
-                "duration": duration, "stops_automatically": duration != -1.0,
-                "cancel_action": "stop_move" if duration == -1.0 else None}
-
-    def _walk_worker(self, action_id, forward, lateral, angular, duration):
-        """持续下发速度帧直到 duration 结束（或被新指令/stop 顶替），然后停并回报。"""
-        payload = self._velocity_payload(forward, lateral, angular)
-        self._publish(payload)
-        deadline = time.monotonic() + (duration if duration > 0 else self.COMPLETION_TIMEOUT_S)
-        while time.monotonic() < deadline:
-            time.sleep(self._PUBLISH_INTERVAL_S)
-            with self._move_lock:
-                if self._move_action_id != action_id:   # superseded / stopped
+    def _stream(self):
+        """20 Hz publisher: ramps toward the active task's target, settles a task
+        only after its zero frame was published, and exits after STOP_FRAMES
+        zero frames with no task left."""
+        dt = 1.0 / self.RATE_HZ
+        monitor_stop = threading.Event()
+        threading.Thread(target=self._monitor, args=(monitor_stop, threading.current_thread()), daemon=True,
+                         name="a3_loco_monitor").start()
+        zero_frames = 0
+        next_tick = time.monotonic()
+        try:
+            while True:
+                with self._lock:
+                    task = self._task
+                    firmware_limits = self._stream_limits
+                    if task is not None and task["ending"] is None:
+                        now = time.monotonic()
+                        stale = now - self._state_at
+                        if stale >= self.MONITOR_STALE_S:
+                            task["ending"] = ("error", {"code": "STATE_UNAVAILABLE",
+                                                        "reason": f"{stale:.1f} 秒未读到 GetAction"})
+                        elif task["turn"] is not None:
+                            turn = task["turn"]
+                            if now >= turn.translation_end:
+                                task["target"]["forward"] = task["target"]["lateral"] = 0.0
+                            if now >= task["deadline"]:
+                                task["ending"] = ("error", {"code": "TURN_TIMEOUT", **turn.measurement()})
+                            else:
+                                demand, ending = turn.update(self.nodes.loco_odometry, now, not any(self._velocity.values()))
+                                task["target"]["angular"] = demand
+                                task["ending"] = ending
+                                if ending and ending[0] == "completed":
+                                    ending[1].update(target=task["request"], duration=task["duration"])
+                        elif now >= task["deadline"]:
+                            task["ending"] = ("completed", {"duration": task["duration"],
+                                                            "target": task["request"]})
+                        if task["ending"] is not None:
+                            task["target"] = dict.fromkeys(self.AXES, 0.0)
+                    target = task["target"] if task is not None else dict.fromkeys(self.AXES, 0.0)
+                    self._ramp(target, dt)
+                    velocity = dict(self._velocity)
+                    stopped = not any(velocity.values())
+                    if task is None and stopped and zero_frames >= self.STOP_FRAMES:
+                        self._thread = None
+                        break
+                try:
+                    self._publish_velocity(velocity, firmware_limits)
+                except Exception as exc:
+                    self._abort_publish(exc)
                     return
+                settle = None
+                with self._lock:
+                    # A walk that superseded ``task`` meanwhile has already reported it.
+                    if stopped and task is not None and task["ending"] is not None and self._task is task:
+                        settle, self._task = task, None
+                    zero_frames = zero_frames + 1 if stopped and self._task is None else 0
+                if settle is not None:
+                    _notify_async(settle["id"], *settle["ending"], "loco")
+                next_tick += dt
+                time.sleep(max(0.0, next_tick - time.monotonic()))
+        finally:
+            monitor_stop.set()
+
+    def _abort_publish(self, exc):
+        """Publishing broke: nothing more can reach the robot, so end the task as error."""
+        with self._lock:
+            task, self._task, self._thread = self._task, None, None
+            self._velocity = dict.fromkeys(self.AXES, 0.0)
+            self._publish_error = str(exc)
+        print(f"[loco] publish failed: {exc}", flush=True)
+        if task is not None:
+            _notify_async(task["id"], "error", {"code": "PUBLISH_FAILED", "reason": str(exc)}, "loco")
+
+    def _monitor(self, stop_event, stream_thread):
+        """Refresh feedback in MOTION and brake the current walk on a transition."""
+        while not stop_event.wait(self.MONITOR_S):
             try:
-                self._publish(payload)
-            except Exception as exc:                # 发布通道挂了：立即停下并报错
-                with self._move_lock:
-                    self._settle_active("error", {"error": f"publish failed: {exc}"})
-                return
-        # 正常到点：原子地清 id 并认领终态（与 stop/顶替路径互斥，杜绝双回报）。
-        with self._move_lock:
-            if self._move_action_id != action_id:
-                return
-            self._move_action_id = None
-        # 连发零速帧、回报 completed（锁外：纯输出，无状态竞争）。
-        for _ in range(self._STOP_FRAMES):
-            try:
-                self._publish(self._velocity_payload(0.0, 0.0, 0.0))
+                info = _mc_info(self.nodes.rpc, timeout=self.MONITOR_RPC_TIMEOUT_S)
             except Exception:
-                break
-            time.sleep(self._PUBLISH_INTERVAL_S)
-        _acp_notify(action_id, "completed",
-                    {"forward": forward, "lateral": lateral, "angular_degps": angular,
-                     "duration": duration, "stopped_automatically": True},
-                    "loco")
+                continue
+            with self._lock:
+                if self._thread is not stream_thread:
+                    return  # a delayed RPC from a previous stream
+                if _mc_settled(info, "MOTION"):
+                    self._state_at = time.monotonic()
+                    continue
+                self._motion_revision += 1
+                task = self._task
+                if task and (task["ending"] is None or task["ending"][0] == "completed"):
+                    task["target"] = dict.fromkeys(self.AXES, 0.0)
+                    task["ending"] = ("error", {"code": "LEFT_MOTION",
+                                                "reason": f"行走中运动控制状态变为 {info['action']}/{info['status']}"})
+
+    def _status(self):
+        with self._lock:
+            task = self._task
+            if task is None:
+                velocity = self._display_axes(self._velocity)
+                return {"state": "stopping" if any(velocity.values()) else "idle", "velocity": velocity}
+            status = {"state": "stopping" if task["ending"] else "walking", "action_id": task["id"],
+                      "target": task["request"], "velocity": self._display_axes(self._velocity),
+                      "remaining_s": max(0.0, round(task["deadline"] - time.monotonic(), 2))}
+            if task["turn"] is not None:
+                status.update(task["turn"].measurement())
+            return status
 
 
 class ArmControlPlugin:
@@ -3196,7 +3993,7 @@ class ArmControlPlugin:
         return tool("arm_control", "actuator", "下发双臂 14 关节位置指令 + 手臂柔顺控制"
                                               "（话题 /motion/control/arm_joint_command 需 100Hz 连续下发、间隔 ≤30ms；"
                                               "velocity/effort 固定 0；柔顺 Enable/Disable/CheckArmCompliance RPC；"
-                                              "先经 mc_mode get_up 站立并停止 motion_player）",
+                                              "先经 mc_mode stand 站立并停止 motion_player）",
                     schema)
 
     def start(self):
@@ -3694,22 +4491,25 @@ class TtsPlugin:
         BACKGROUND_L1 / SERVICE_L2 / INTERACTION_L6，is_interrupted 可打断）；
       - play_media：PlayMediaFile 播放音频/视频文件；
       - status：GetAudioStatus 按 trace_id 查询播报状态
-        （0 未播 / 1 播报中 / 2 播报完成 / 3 异常）；
+        （AimDK 返回 TTSStatusType）；
       - stop_trace_id：StopTTSByTraceId 按 trace_id 打断。
 
     speak / play_media 为长时间动作（tianyi2.0 tts 同款）：声明 ACP 完成契约，
-    后台线程轮询 GetAudioStatus（状态 2 完成 / 3 异常）判定播报真正结束后回报。
+    优先使用原厂 TTSStatus 话题，后台线程同时保留 GetAudioStatus 轮询。
     """
 
     ACTIONS = {
-        "speak": (["text"], "播报一段中文/英文文本（异步：返回 action_id，完成后回报 ACP）"),
+        "speak": (["text"], "播报一段中文/英文文本（异步：播完由 ACP 通知，无需重复查询 status）"),
         "play_media": (["file_name"], "播放媒体文件（audio 资源文件名，含扩展名；"
                                        "异步：返回 action_id，完成后回报 ACP）"),
-        "status": (["trace_id"], "查询播报状态（0 未播/1 播报中/2 播报完成/3 异常）"),
+        "status": (["trace_id"], "按 trace_id 查询 AimDK 播报状态"),
         "stop_trace_id": (["trace_id"], "按 trace_id 打断指定播报"),
     }
 
     _POLL_INTERVAL_S = 1.0
+    _ESTIMATED_CHARS_PER_SECOND = 3.0
+    _PLAYBACK_MARGIN_S = 8.0
+    _STATUS_TOPIC = "/interaction/tts_status/pb_3Aaimdk_2Eprotocol_2ETTSStatus"
 
     def __init__(self, nodes):
         self.nodes = nodes
@@ -3718,6 +4518,37 @@ class TtsPlugin:
         # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set on
         # _play_action_id / _play_trace_id must be atomic (MotionPlayPlugin 同款).
         self._play_lock = threading.Lock()
+        self._terminal_event = None
+        self._subscribe_playback_events()
+
+    def _subscribe_playback_events(self):
+        try:
+            from aimdk.protocol.interaction.tts_service_pb2 import TTSStatus
+            from google.protobuf.message import DecodeError
+            from ros2_plugin_proto.msg import RosMsgWrapper
+        except ImportError:
+            print("[TTS] playback events unavailable; using GetAudioStatus", flush=True)
+            return
+
+        from rclpy.qos import QoSProfile, QoSReliabilityPolicy
+
+        def on_status(msg):
+            try:
+                event = TTSStatus.FromString(self.nodes._wrapper_bytes(msg))
+            except (DecodeError, TypeError, ValueError) as exc:
+                print(f"[TTS] invalid playback event: {exc}", flush=True)
+                return
+            state = TTS_AIMDK_STATES.get(str(event.tts_status))
+            if state not in (TTS_AUDIO_DONE, TTS_AUDIO_STOPPED, TTS_AUDIO_ERROR):
+                return
+            with self._play_lock:
+                if (self._play_action_id is not None and event.trace_id == self._play_trace_id
+                        and self._terminal_event is None):
+                    self._terminal_event = state, event.tts_status, event.error_message
+
+        qos = QoSProfile(depth=10, reliability=QoSReliabilityPolicy.BEST_EFFORT)
+        self.nodes.robot.create_subscription(RosMsgWrapper, self._STATUS_TOPIC, on_status, qos)
+        print(f"[TTS] subscribed to playback events topic={self._STATUS_TOPIC}", flush=True)
 
     def get_tool(self):
         schema = action_schema(self.ACTIONS, {
@@ -3737,8 +4568,7 @@ class TtsPlugin:
                                   "timeout": TTS_COMPLETION_TIMEOUT_S}
         return tool("tts", "actuator", "语音播报：文本转语音/媒体文件播放/状态查询/按 id 打断"
                                       "（TTSService PlayTTS/PlayMediaFile/GetAudioStatus/StopTTSByTraceId RPC；"
-                                      "speak/play_media 为异步：返回 action_id，轮询 GetAudioStatus "
-                                      "播报完成后回报 ACP 完成事件）",
+                                      "speak/play_media 为异步：返回 action_id，播报结束后回报 ACP 完成事件）",
                     schema)
 
     def start(self):
@@ -3771,37 +4601,42 @@ class TtsPlugin:
             except Exception:
                 pass
 
-    def _audio_state(self, response):
-        """GetAudioStatus response → normalized play state int, or None.
-
-        The response shape could not be verified against the online dev guide, so
-        this accepts a top-level or `data`-nested `state`/`status`/`audio_status`
-        int (or enum name string: 未播/播报中/完成/异常 → 0..3). Unrecognized
-        shapes count as still-playing — the timeout is the backstop.
-        """
+    def _audio_state(self, response, trace_id):
+        """Return the normalized state, vendor value, and error detail."""
         if not isinstance(response, dict):
-            return None
+            return None, None, None
         _NAMES = {"not_played": 0, "not_started": 0, "idle": 0,
                   "playing": TTS_AUDIO_PLAYING, "broadcasting": TTS_AUDIO_PLAYING,
                   "finished": TTS_AUDIO_DONE, "complete": TTS_AUDIO_DONE,
                   "completed": TTS_AUDIO_DONE, "done": TTS_AUDIO_DONE,
                   "error": TTS_AUDIO_ERROR, "failed": TTS_AUDIO_ERROR,
                   "abnormal": TTS_AUDIO_ERROR}
-        scopes = [response]
-        if isinstance(response.get("data"), dict):
-            scopes.append(response["data"])
-        for scope in scopes:
-            for key in ("state", "status", "audio_status"):
+        for scope in (response.get("data"), response):
+            if not isinstance(scope, dict):
+                continue
+            status = scope.get("tts_status")
+            if isinstance(status, dict):
+                if status.get("trace_id") and status["trace_id"] != trace_id:
+                    return None, None, None
+                value = status.get("tts_status")
+                state = TTS_AIMDK_STATES.get(str(value).strip().lower())
+                return state, value, status.get("error_message")
+            for key in ("audio_status", "state", "status"):
                 value = scope.get(key)
                 if isinstance(value, bool):
                     continue
                 if isinstance(value, int) and 0 <= value <= 3:
-                    return value
+                    return value, value, None
                 if isinstance(value, str):
-                    return _NAMES.get(value.strip().lower())
-        return None
+                    raw_value = value
+                    value = value.strip().lower()
+                    if value in ("0", "1", "2", "3"):
+                        return int(value), raw_value, None
+                    if value in _NAMES:
+                        return _NAMES[value], raw_value, None
+        return None, None, None
 
-    def _play_worker(self, action_id, trace_id, action, detail):
+    def _play_worker(self, action_id, trace_id, action, detail, estimated_wait_s=None):
         # Superseded guard: a newer speak/play_media or a stop took over — never
         # fire a stale completion (g1 _acp_wait_nav pattern). The terminal posts
         # capture-and-clear the id under the lock so a concurrent cancel and a
@@ -3809,33 +4644,72 @@ class TtsPlugin:
         with self._play_lock:
             if self._play_action_id != action_id:
                 return
-        deadline = time.time() + TTS_COMPLETION_TIMEOUT_S
+        started_at = time.monotonic()
+        deadline = started_at + TTS_COMPLETION_TIMEOUT_S
         result = {"action": action, "trace_id": trace_id, **detail}
-        while time.time() < deadline:
+        observed_playing = False
+        missing_polls = 0
+        previous_status = object()
+        while time.monotonic() < deadline:
             time.sleep(self._POLL_INTERVAL_S)
             with self._play_lock:
                 if self._play_action_id != action_id:
                     return
-            try:
-                response = self.nodes.rpc.get_audio_status(trace_id)
-            except Exception as exc:  # noqa: BLE001 — notify and keep polling
-                result["error"] = f"GetAudioStatus poll failed: {exc}"
+                terminal = self._terminal_event
+            poll_error = None
+            if terminal is None:
+                try:
+                    response = self.nodes.rpc.get_audio_status(trace_id)
+                except Exception as exc:
+                    poll_error = exc
+                with self._play_lock:
+                    if self._play_action_id != action_id:
+                        return
+                    terminal = self._terminal_event
+            if terminal is not None:
+                state, reported_state, error = terminal
+                result["completion_source"] = "tts_status_topic"
+            elif poll_error is not None:
+                result["error"] = f"GetAudioStatus poll failed: {poll_error}"
                 self._finish(action_id, "error", result)
                 return
-            state = self._audio_state(response)
-            # state 0（未播）也按进行中处理：PlayTTS 刚受理、状态尚未翻转时
-            # 轮询到 0 是正常竞态，误报 error 会让 Agent Core 提前收尸。
-            if state is None or state == TTS_AUDIO_PLAYING or state == 0:
-                continue
-            if state == TTS_AUDIO_DONE:
-                result["final_state"] = state
-                self._finish(action_id, "completed", result)
             else:
-                result["error"] = f"playback ended in state {state}"
-                result["final_state"] = state
+                state, reported_state, error = self._audio_state(response, trace_id)
+            if reported_state is not None:
+                result["last_status"] = reported_state
+            if state == TTS_AUDIO_PLAYING:
+                observed_playing = True
+            missing_polls = missing_polls + 1 if state == TTS_AUDIO_NOT_IN_QUEUE else 0
+            if reported_state != previous_status:
+                print(f"[TTS] GetAudioStatus action_id={action_id} trace_id={trace_id} "
+                      f"status={reported_state!r} observed_playing={observed_playing}", flush=True)
+                previous_status = reported_state
+            # HDU may remove played items before the next poll can observe End.
+            # An unobserved start can also be settled after a conservative wait
+            # for text playback, provided the trace is absent on consecutive polls.
+            if missing_polls >= 2:
+                if observed_playing:
+                    result["completion_source"] = "playing_then_not_in_queue"
+                elif estimated_wait_s is not None and time.monotonic() - started_at >= estimated_wait_s:
+                    result["completion_source"] = "estimated_duration_then_not_in_queue"
+                    result["estimated_wait_s"] = estimated_wait_s
+                if "completion_source" in result:
+                    result["final_state"] = TTS_AUDIO_DONE
+                    self._finish(action_id, "completed", result)
+                    return
+            if state in (None, 0, TTS_AUDIO_PLAYING, TTS_AUDIO_NOT_IN_QUEUE):
+                continue
+            result["final_state"] = state
+            if state == TTS_AUDIO_DONE:
+                self._finish(action_id, "completed", result)
+            elif state == TTS_AUDIO_STOPPED:
+                self._finish(action_id, "cancelled", result)
+            else:
+                result["error"] = error or f"playback ended in state {reported_state}"
                 self._finish(action_id, "error", result)
             return
-        result["error"] = f"playback not finished within {TTS_COMPLETION_TIMEOUT_S}s"
+        result["observed_playing"] = observed_playing
+        result["error"] = f"playback terminal state not observed within {TTS_COMPLETION_TIMEOUT_S}s"
         self._finish(action_id, "error", result)
 
     def _finish(self, action_id, status, result):
@@ -3846,17 +4720,27 @@ class TtsPlugin:
             self._play_action_id = None
         _acp_notify(action_id, status, result, "tts")
 
-    def _arm_completion(self, action, trace_id, detail):
+    @staticmethod
+    def _playback_trace_id(response, requested_trace):
+        data = response.get("data")
+        returned_trace = response.get("trace_id")
+        if not returned_trace and isinstance(data, dict):
+            returned_trace = data.get("trace_id")
+        return str(returned_trace or requested_trace)
+
+    def _arm_completion(self, action, trace_id, detail, *, estimated_wait_s=None):
         # 调用方须持有 _play_lock（speak/play_media 在锁内完成结算→物理打断
         # →武装的整段转移，10th PR review）：并发播报不会重叠打断，也不会
         # 互相顶掉对方的 id。
         action_id = f"tts_{action}_{uuid4().hex[:8]}"
         self._play_action_id = action_id
+        self._terminal_event = None
         # 记住当前 trace_id：框架 stop 打断当前播报时要按它调用
         # StopTTSTraceId，而 stop 入参里并不会带 trace_id。
         self._play_trace_id = trace_id
+        print(f"[TTS] accepted action={action} action_id={action_id} trace_id={trace_id}", flush=True)
         threading.Thread(target=self._play_worker,
-                         args=(action_id, trace_id, action, detail),
+                         args=(action_id, trace_id, action, detail, estimated_wait_s),
                          daemon=True).start()
         return {"state": "playing", "action_id": action_id,
                 "trace_id": trace_id, **detail}
@@ -3877,7 +4761,7 @@ class TtsPlugin:
                                   "trace_id": self._play_trace_id or ""})
                 stop_trace = prior[1] or ""
             response = jsonable(self.nodes.rpc.stop_tts_trace_id(stop_trace))
-            return {"state": "stopped", "response": response}
+            return {"state": "idle", "response": response}
         if action == "info":
             return {"state": "ready"}
         if action == "speak":
@@ -3888,32 +4772,40 @@ class TtsPlugin:
             _require(priority in TTS_PRIORITY_LEVELS.values() or priority in TTS_PRIORITY_LEVELS,
                      f"未知优先级 {priority!r}")
             with self._play_lock:
-                prior = self._settle_active("cancelled", {"reason": "replaced_by_new_playback"})
+                prior = self._settle_active("cancelled", {"reason": "replaced_by_new_playback",
+                                                           "trace_id": self._play_trace_id})
                 if prior is not None and prior[1]:
                     try:
                         self.nodes.rpc.stop_tts_trace_id(prior[1])
                     except Exception:
                         pass
+                requested_trace = str(args.get("trace_id") or uuid4().hex)
                 response = self.nodes.rpc.play_tts(
                     text,
                     priority_level=priority if priority in TTS_PRIORITY_LEVELS.values() else TTS_PRIORITY_LEVELS[priority],
                     is_interrupted=bool(args.get("is_interrupted", True)),
-                    trace_id=str(args.get("trace_id") or ""),
+                    trace_id=requested_trace,
                 )
-                trace_id = response.get("trace_id", "") or (response.get("data") or {}).get("trace_id", "")
-                return self._arm_completion("speak", trace_id, {"text": text[:50]})
+                trace_id = self._playback_trace_id(response, requested_trace)
+                if response.get("is_sucess") is False:
+                    raise RpcError(response.get("error_message") or "PlayTTS rejected playback")
+                estimated_wait_s = len(text) / self._ESTIMATED_CHARS_PER_SECOND + self._PLAYBACK_MARGIN_S
+                return self._arm_completion("speak", trace_id, {"text": text[:50]},
+                                            estimated_wait_s=estimated_wait_s)
         if action == "play_media":
             file_name = args.get("file_name", "")
             _require(file_name, "file_name 不能为空")
             with self._play_lock:
-                prior = self._settle_active("cancelled", {"reason": "replaced_by_new_playback"})
+                prior = self._settle_active("cancelled", {"reason": "replaced_by_new_playback",
+                                                           "trace_id": self._play_trace_id})
                 if prior is not None and prior[1]:
                     try:
                         self.nodes.rpc.stop_tts_trace_id(prior[1])
                     except Exception:
                         pass
-                response = self.nodes.rpc.play_media_file(file_name, is_interrupted=True)
-                trace_id = response.get("trace_id", "") or (response.get("data") or {}).get("trace_id", "")
+                requested_trace = str(args.get("trace_id") or uuid4().hex)
+                response = self.nodes.rpc.play_media_file(file_name, is_interrupted=True, trace_id=requested_trace)
+                trace_id = self._playback_trace_id(response, requested_trace)
                 return self._arm_completion("play_media", trace_id,
                                             {"file_name": file_name, "response": response})
         if action == "status":
@@ -4435,30 +5327,19 @@ class SkillPlayPlugin:
 
 
 class ControlledSpatialPlugin:
-    """controlled_spatial 执行卡：建图 + 导航 + 重定位一体化（config 门控，默认关闭）。
+    """ADU mapping, relocalization, waypoint management and ACP navigation."""
 
-    参照 tianyi2.0/g1 的 controlled_spatial 卡，把同一 ADU 上的空间能力合并为一张卡：
-      - 建图/地图管理（MappingService）：StartMapping / StopMapping（保存/放弃）/
-        GetStoredMapNames / GetCurrentWorkingMap / RenameMap；
-      - 导航（PncService）：目标点/位姿规划导航、直线行走、平移/原地旋转、
-        暂停/恢复/取消/查询（task_id=0 自动分配，驱动记住返回的 id 供后续控制复用）；
-      - 重定位（SLAMRelocalizationService）：导航的硬性前置条件，在目标地图上
-        StartNormalRelocalization / StopNormalRelocalization；
-      - 地图数据查询（Get2DWholeMap）：含分辨率/原点/占用栅格，并支持物理坐标 →
-        像素坐标换算（合并自原 map_get 处理卡）。
-    前置条件（开发文档 §7.9）：MC 处于 MOTION 模式（mc_mode get_up）且已完成
-    重定位，导航与重定位需工作在相同 map_id 上；到点精度最大约 0.4 米。
-    """
-
-    # 导航为长时间动作：声明 ACP 完成契约（tianyi2.0/g1 的 controlled_spatial
-    # 同款 180 s 超时），由后台线程轮询 PncService/ActionGetState 判定到点。
-    NAV_ACTIONS = ("navi_to_goal", "navi_to_pose", "linear_to_goal",
-                   "linear_to_pose", "move_forward", "spin_turn")
+    # Same action names and parameters as unitree/G1 and x-humanoid/tianyi2.0.
+    NAV_ACTIONS = ("navigate_to_tag", "navigate_to_pose")
     NAV_TIMEOUT_S = 180
     _NAV_POLL_INTERVAL_S = 1.0
+    _NAV_POLL_FAILURES = 3
+    _RELOCALIZATION_TIMEOUT_S = 45.0
+    _RELOCALIZATION_POLL_S = 0.25
+    _RELOCALIZATION_POSE_SAMPLES = 3
+    _GLOBAL_RELOCALIZATION_HELP = "重定位成功会自动停止，失败时本次调用直接返回原因，无需手动停止。"
 
-    # ActionGetState 响应中可判定“任务已终态”的取值（防御式：响应字段名在线
-    # 文档无法核对，state/status 里出现这些字符串即视为结束）。
+    # Official PncServiceState names are normalized alongside legacy responses.
     _NAV_TERMINAL_STATES = {"finished", "finish", "complete", "completed", "done",
                             "succeed", "succeeded", "success", "arrived", "stop",
                             "stopped", "cancelled", "canceled", "error", "failed",
@@ -4467,97 +5348,90 @@ class ControlledSpatialPlugin:
                          "failed", "failure"}
 
     ACTIONS = {
-        # -- 建图 / 地图管理 --
-        "start_mapping": ([], "开始建图（机器人行走采集环境）"),
-        "stop_save": (["map_name"], "结束建图并保存（map_name 为新地图名称）"),
-        "stop_discard": ([], "结束建图不保存"),
+        "start_mapping": (["map_name"], "命名新地图并开始建图"),
+        "stop_mapping": ([], "结束建图，按开始时的名称保存地图及点位"),
         "list_maps": ([], "查询已保存地图列表"),
         "current_map": ([], "查询当前工作地图"),
-        "rename_map": (["map_id", "new_name"], "重命名地图"),
-        # -- 重定位 --
-        "start_relocalization": (["map_dir"], "在指定地图目录上启动普通重定位（导航前置条件）"),
-        "stop_relocalization": ([], "停止重定位（可选带 reloc_pose 位姿辅助收敛）"),
-        # -- 导航 --
-        "navi_to_goal": (["map_id", "target_id"], "按目标点 ID 规划导航（PlanningNaviToGoal；异步：返回 action_id，到点后回报 ACP）"),
-        "navi_to_pose": (["map_id", "x", "y", "angle"], "按位姿规划导航（PlanningNaviToPose2D；异步：到点后回报 ACP）"),
-        "linear_to_goal": (["map_id", "target_id"], "直线导航到目标点（LinearNaviToGoal，先转后走；异步回报 ACP）"),
-        "linear_to_pose": (["map_id", "x", "y", "angle"], "直线导航到位姿（LinearNaviToPose2D；异步回报 ACP）"),
-        "move_forward": (["map_id", "distance"], "直线平移指定距离（MoveForward，朝向不变；异步回报 ACP）"),
-        "spin_turn": (["map_id", "angle"], "原地旋转指定角度（SpinTurn，rad；异步回报 ACP）"),
-        "cancel": (["task_id"], "取消导航任务"),
-        "pause": (["task_id"], "暂停导航任务"),
-        "resume": (["task_id"], "恢复暂停的任务"),
-        "nav_state": (["task_id"], "查询导航任务状态（task_id 缺省用最近一次任务）"),
-        # -- 地图数据 --
-        "get_map": (["map_id"], "获取 SLAM 2D 全量栅格地图数据；可选传 x/y 返回像素坐标换算"),
+        "rename_map": (["map_id", "map_name", "old_name", "new_name"], "重命名地图"),
+        "load_map": (["map_id", "map_name"],
+                     "切换到已保存地图并完成全局重定位。省略地图时重定位当前地图。"),
+        "delete_map": (["map_id", "map_name"], "删除已保存地图。如果它是当前工作地图，请先用 load_map 加载另一张地图。"),
+        "tag_place": (["name", "description"], "在当前地图或正在建的地图上记录机器人位置，可填写点位描述"),
+        "list_tags": (["map_id", "map_name"], "查询地图点位和已记录的位置（未指定地图时用当前工作地图）"),
+        "untag_place": (["map_id", "map_name", "name"], "删除已记录点位"),
+        "update_tag": (["name"], "用当前地图位姿更新已记录点位"),
+        "navigate_to_tag": (["map_id", "map_name", "tag_name"],
+                            "按点位名称精确匹配并规划导航（未指定地图时用当前工作地图）。系统通过 ACP 自动等待到达。"),
+        "navigate_to_pose": (["map_id", "map_name", "x", "y", "yaw"],
+                             "按地图位姿规划导航（需填写 map_id 或 map_name）。系统通过 ACP 自动等待到达。"),
+        "stop_nav": (["task_id"], "停止并取消导航"),
+        "get_pose": ([], "检查当前地图是否持续输出有效位姿，并返回最新样本"),
     }
 
     def __init__(self, nodes):
         self.nodes = nodes
         self.last_task_id = None
         self._nav_action_id = None
+        self._active_task_id = None
+        self._active_nav_map = None
+        self._map_requires_relocalization = False
+        self._global_relocalization_map = None
+        self._relocalization_cancel = None
+        self._relocalization_reason = None
+        self.waypoint_db = Path("/opt/phanthy-motus/data/a3/waypoints.sqlite3")
+        self._waypoint_lock = threading.Lock()
         # ThreadingHTTPServer serves MCP calls concurrently — the check-then-set on
         # _nav_action_id (settle prior / arm new) must be atomic (MotionPlayPlugin 同款).
         self._nav_lock = threading.Lock()
+        self._building_new_map = False
+        if self.waypoint_db.is_file():
+            with closing(sqlite3.connect(self.waypoint_db)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='mapping_session'").fetchone():
+                    self._building_new_map = bool(db.execute(
+                        "SELECT 1 FROM mapping_session WHERE saved = 0").fetchone())
+        self.on_mapping_changed = None
 
     def get_tool(self):
         schema = action_schema(self.ACTIONS, {
-            "map_name": {"type": "string", "description": "保存时的新地图名称"},
-            "map_id": {"type": "integer", "description": "工作地图 id（需与重定位地图一致）"},
-            "map_dir": {"type": "string", "description": "地图目录（list_maps → map_dir，重定位用）"},
-            "new_name": {"type": "string", "description": "新名称（rename_map）"},
-            "target_id": {"type": "integer", "description": "目标点 id（地图点位）"},
-            "x": {"type": "number", "description": "目标/重定位位姿 x（m）"},
-            "y": {"type": "number", "description": "目标/重定位位姿 y（m）"},
-            "angle": {"type": "number", "description": "目标/重定位朝向角（rad）"},
-            "distance": {"type": "number", "description": "平移距离（m，正为前进）"},
-            "task_id": {"type": "integer", "description": "导航任务 id（0 自动分配；控制/查询动作可传空用最近任务）"},
+            "map_name": {"type": "string", "description": "开始建图时必填新地图名称，选图时与 map_id 二选一，名称区分大小写"},
+            "map_id": {"type": "integer", "description": "地图 ID，与 map_name 二选一，导航时需与重定位地图一致"},
+            "description": {"type": "string", "description": "点位描述（可选）"},
+            "old_name": {"type": "string", "description": "地图旧名称"},
+            "new_name": {"type": "string", "description": "地图新名称"},
+            "name": {"type": "string", "description": "点位名称"},
+            "tag_name": {"type": "string", "description": "导航目标点位名称（由 list_tags 查询）"},
+            "x": {"type": "number", "description": "目标位姿 x（m）"},
+            "y": {"type": "number", "description": "目标位姿 y（m）"},
+            "yaw": {"type": "number", "description": "目标朝向角（rad）"},
+            "task_id": {"type": "integer", "description": "导航任务 id（缺省用最近一次任务）"},
         })
+        schema["properties"]["action"]["description"] = "用 load_map 加载地图并定位。" + self._GLOBAL_RELOCALIZATION_HELP
+        optional = {"map_id", "map_name", "old_name", "task_id", "description"}
+        for action, (params, _) in self.ACTIONS.items():
+            schema["x-action-params"][action]["required"] = [
+                key for key in params if key not in optional or (action, key) == ("start_mapping", "map_name")]
         # 建图/导航/重定位期间底盘由 ADU 独占 —— 与 loco/auto_charging 同通道。
         schema["x-resource"] = "base"
-        # 导航动作为长时间动作：声明 ACP 完成契约（tianyi2.0/g1 同款 180 s），
-        # 由后台线程轮询 PncService/ActionGetState 判定到点后回报。
-        schema["x-completion"] = {"actions": list(self.NAV_ACTIONS),
-                                  "timeout": self.NAV_TIMEOUT_S}
-        # 建图（start_mapping）刻意不声明 x-completion：它是操作员驱动的开放
-        # 过程（走多久由人决定，stop_save/stop_discard 才是终点），与 tianyi/g1
-        # 只为 navigate 动作声明契约的处理一致。
+        # Navigation reports arrival over ACP. start_mapping has no completion: the
+        # operator decides when mapping ends (stop_mapping), as on G1 and Tianyi.
+        schema["x-completion"] = {"actions": list(self.NAV_ACTIONS), "timeout": self.NAV_TIMEOUT_S}
+        # Without this, stop_nav queues on the `base` resource behind the very
+        # navigation it is meant to cancel (same binding as tianyi2.0).
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_nav"}}
         return tool("controlled_spatial", "actuator",
                     "建图/导航/重定位一体化控制（ADU MappingService/PncService/SLAMRelocalizationService RPC；"
-                    "config 门控模块，默认关闭；导航前置：mc_mode get_up + start_relocalization 且 map_id 一致；"
-                    "task_id 传 0 自动分配，控制/查询动作可缺省复用最近任务 id；"
-                    "导航为异步：返回 action_id，轮询 ActionGetState 到点后回报 ACP 完成事件）",
+                    "导航前置：MOTION 模式、工作地图一致且 get_pose 返回 ready）",
                     schema)
 
     def start(self):
         pass
 
-    def _settle_active(self, status, detail):
-        """结算挂起的 ACP 等待线程（若有）：清 id 后立刻回报终态。
-
-        调用方必须持有 _nav_lock。返回被结算的 (action_id, task_id)
-        （None 表示无挂起），供调用方在锁外按旧 task_id 执行物理取消 ——
-        ActionCancel 只对发起中的任务有效，必须在被新任务覆盖前捕获。
-
-        只清 id 会让 Agent Core 的 barrier 挂到 180 s 超时 —— 取消也必须显式
-        POST cancelled（LocoPlugin._settle_active 同款语义）。
-        """
-        action_id, self._nav_action_id = self._nav_action_id, None
-        if action_id is not None:
-            _acp_notify(action_id, status, detail, "controlled_spatial")
-        return (action_id, self.last_task_id) if action_id is not None else None
-
-    def stop(self):
-        # 插件生命周期卸载：与框架 stop 同款 —— 有导航在跑就先物理取消并结算，
-        # 避免卸载后悬挂的 worker 再 POST 幽灵 completed（LocoPlugin.stop 先例）。
+    def stop(self, *, reason="plugin_stopped"):
         with self._nav_lock:
-            prior = self._settle_active("cancelled", {"reason": "plugin_stopped",
-                                                      "task_id": self.last_task_id or 0})
-        if prior is not None:
-            try:
-                self.nodes.rpc.navi("ActionCancel", {"task_id": prior[1] or 0})
-            except Exception:
-                pass
+            if self._global_relocalization_map is not None:
+                self._stop_global_relocalization()
+            if self._active_task_id is not None:
+                self._cancel_navigation(self._active_task_id, reason)
 
     def _task_id(self, args):
         value = args.get("task_id")
@@ -4567,33 +5441,302 @@ class ControlledSpatialPlugin:
             return self.last_task_id
         return int(value)
 
-    def _remember(self, response):
-        task_id = (response or {}).get("task_id")
-        if task_id:
-            self.last_task_id = task_id
+    def _current_map_id(self):
+        return self.nodes.rpc.current_map_id()
+
+    def _with_map_name(self, data, map_name=None):
+        name = map_name or data.get("map_name")
+        map_id = data.get("map_id")
+        if not name and map_id not in (None, "", 0, "0"):
+            try:
+                maps = self._stored_maps()
+            except (OSError, RpcError, ValueError):
+                # A display-name lookup must not turn a successful operation into a failure.
+                maps = []
+            name = next((entry.get("map_name") for entry in (maps or []) if isinstance(entry, dict)
+                         and str(entry.get("map_id")) == str(map_id) and entry.get("map_name")), None)
+        data["map_name"] = name or None
+        return data
+
+    def _map_response(self, response, *, map_id=None, map_name=None):
+        result = jsonable(response)
+        data = result.get("data")
+        if not isinstance(data, dict):
+            data = result["data"] = {}
+        if map_id is not None:
+            data.setdefault("map_id", map_id)
+        self._with_map_name(data, map_name)
+        return result
+
+    @staticmethod
+    def _number(args, name):
+        value = args.get(name)
+        _require(value is not None and not isinstance(value, bool), f"需要 {name}")
+        value = float(value)
+        _require(math.isfinite(value), f"{name} 必须是有限数值")
+        return value
+
+    @staticmethod
+    def _id(args, name, minimum=1):
+        value = args.get(name)
+        _require((type(value) is int or isinstance(value, str) and value.isdecimal())
+                 and int(value) >= minimum, f"{name} 必须是不小于 {minimum} 的整数")
+        return int(value)
+
+    @staticmethod
+    def _name(args, key):
+        value = args.get(key)
+        _require(isinstance(value, str) and bool(value.strip()), f"需要 {key}")
+        return value.strip()
+
+    def _stored_maps(self):
+        data = self.nodes.rpc.get_stored_map_names().get("data")
+        _require(data is None or isinstance(data, dict), "地图列表响应格式异常")
+        maps = (data or {}).get("map_lists")
+        _require(maps is None or isinstance(maps, list), "地图列表响应格式异常")
+        return maps or []
+
+    @staticmethod
+    def _maps_named(maps, name):
+        return [entry for entry in maps if isinstance(entry, dict)
+                and isinstance(entry.get("map_name"), str) and entry["map_name"].strip() == name]
+
+    def _map_id(self, args, *, default_current=True, maps=None):
+        value = args.get("map_id")
+        if args.get("map_name") not in (None, ""):
+            _require(value in (None, ""), "map_id 与 map_name 只能填写一个")
+            name = self._name(args, "map_name")
+            matches = self._maps_named(self._stored_maps() if maps is None else maps, name)
+            _require(bool(matches), f"找不到地图 {name!r}，请先执行 list_maps")
+            _require(len(matches) == 1, f"存在多个名为 {name!r} 的地图，请使用 map_id")
+            return self._id(matches[0], "map_id")
+
+        if value in (None, ""):
+            _require(default_current, "需要 map_id 或 map_name")
+            return self._current_map_id()
+        if default_current and (value == "0" or type(value) is int and value == 0):
+            return self._current_map_id()
+        return self._id(args, "map_id")
+
+    def _localized_pose(self, map_id, *, map_changed_hint=None):
+        _require(self._current_map_id() == map_id, map_changed_hint or "当前工作地图与目标地图不一致，请用 load_map 加载目标地图")
+        _require(not self._map_requires_relocalization,
+                 self._relocalization_reason or map_changed_hint or "地图已更改，请用 load_map 重新加载地图")
+        pose = self.nodes.wait_for_localization()
+        _require(self._current_map_id() == map_id, map_changed_hint or "读取位姿时地图已更改，请用 load_map 重新加载目标地图")
+        return pose
+
+    @staticmethod
+    def _slam_running(response):
+        # Proto3 may omit the default false value in an otherwise valid response.
+        running = response.get("isRunning", response.get("is_running"))
+        if running is None and str((response.get("header") or {}).get("code")) == "0":
+            running = False
+        _require(type(running) is bool, "SLAM 未返回有效运行状态")
+        return running
+
+    def _clear_global_relocalization(self):
+        if self._relocalization_cancel is not None:
+            self._relocalization_cancel.set()
+        self._global_relocalization_map = None
+        self._relocalization_cancel = None
+        self._relocalization_reason = None
+
+    def _stop_global_relocalization(self):
+        # Caller holds _nav_lock.
+        try:
+            response = self.nodes.rpc.stop_global_relocalization()
+        except RpcError as exc:
+            if exc.code != "6684929":
+                raise
+            response = {"state": "already_stopped"}
+            if self._global_relocalization_map is None:
+                # An idempotent stop must preserve an already confirmed pose.
+                return response
+        self._clear_global_relocalization()
+        self._map_requires_relocalization = True
+        self._relocalization_reason = "定位已停止，请用 load_map 重新加载地图"
         return jsonable(response)
 
-    def _nav_state_terminal(self, response):
-        """Probe an ActionGetState response for a terminal task state, defensively.
+    def _monitor_global_relocalization(self, map_id, cancel, tracking_was_stopped):
+        deadline = time.monotonic() + self._RELOCALIZATION_TIMEOUT_S
+        reason = "尚未确认全局重定位成功并恢复定位"
+        while not cancel.is_set() and time.monotonic() < deadline:
+            try:
+                relocalizing = self._slam_running(self.nodes.rpc.relocalization_state())
+                tracking = self._slam_running(self.nodes.rpc.localization_state())
+                tracking_was_stopped |= not tracking
+                if relocalizing:
+                    reason = "全局重定位仍在运行"
+                elif tracking_was_stopped and tracking:
+                    # Wait for distinct fresh map samples after the firmware
+                    # has finished and resumed tracking.
+                    cutoff = time.time_ns()
+                    pose = self.nodes.wait_for_localization(
+                        produced_after_ns=cutoff, min_samples=self._RELOCALIZATION_POSE_SAMPLES)
+                    with self._nav_lock:
+                        if cancel.is_set():
+                            break
+                        if self._current_map_id() != map_id:
+                            self._clear_global_relocalization()
+                            self._relocalization_reason = "重定位期间工作地图已更改，请用 load_map 重新加载目标地图"
+                            return {"state": "failed", "map_id": map_id,
+                                    "reason": self._relocalization_reason}
+                        if (not self._slam_running(self.nodes.rpc.relocalization_state())
+                                and self._slam_running(self.nodes.rpc.localization_state())
+                                and time.monotonic() < deadline):
+                            self._clear_global_relocalization()
+                            self._map_requires_relocalization = False
+                            return {"state": "ready", "map_id": map_id, "pose": pose}
+                else:
+                    reason = "尚未确认全局重定位成功并恢复定位"
+            except (OSError, RpcError, ValueError) as exc:
+                reason = str(exc)
+            with self._nav_lock:
+                if cancel.is_set():
+                    break
+                self._relocalization_reason = reason
+            cancel.wait(self._RELOCALIZATION_POLL_S)
 
-        The exact response field names could not be verified against the online
-        dev guide, so this accepts a `state`/`status`/`task_state` string (or
-        enum-ish int ≥ 3) either top-level or nested under `data`. Unrecognized
-        shapes count as still-navigating — the NAV_TIMEOUT_S is the backstop.
-        Returns the raw value, or "error"/None marker handled by the caller via
-        _NAV_ERROR_STATES.
-        """
-        if not isinstance(response, dict):
+        with self._nav_lock:
+            if cancel.is_set():
+                return {"state": "cancelled", "map_id": map_id, "reason": "全局重定位已取消"}
+            self._relocalization_reason = f"全局重定位确认超时。{reason}。请用 load_map 重新加载地图"
+            try:
+                if self._current_map_id() == map_id:
+                    self._stop_global_relocalization()
+                else:
+                    self._clear_global_relocalization()
+            except (OSError, RpcError, ValueError) as exc:
+                self._relocalization_reason += f"。取消失败：{exc}"
+            else:
+                self._relocalization_reason = f"全局重定位确认超时。{reason}。请用 load_map 重新加载地图"
+            return {"state": "failed", "map_id": map_id, "reason": self._relocalization_reason}
+
+    def _native_waypoints(self, map_id):
+        response = self.nodes.rpc.get_topo_msgs(map_id)
+        return [
+            {"name": point.get("name", ""), "point_id": int(point["point_id"]), "pose": point.get("pose"),
+             **({"description": point["description"]} if point.get("description") else {})}
+            for point in ((response.get("data") or {}).get("points") or [])
+        ]
+
+    def _list_waypoints(self, map_id, *, draft=False):
+        waypoints = [] if draft else self._native_waypoints(map_id)
+        with self._waypoint_lock:
+            if self.waypoint_db.is_file():
+                with closing(sqlite3.connect(self.waypoint_db)) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    self._init_waypoint_db(db)
+                    rows = db.execute("SELECT w.name, w.pose, i.waypoint_id, i.description FROM waypoints w "
+                                      "JOIN waypoint_ids i USING (map_id, name) "
+                                      "WHERE w.map_id = ? ORDER BY w.name", (str(map_id),)).fetchall()
+                    db.commit()
+                waypoints.extend(
+                    {"name": name, "point_id": None, "waypoint_id": waypoint_id,
+                     "source": "recorded", "pose": json.loads(pose),
+                     **({"description": description} if description else {})}
+                    for name, pose, waypoint_id, description in rows
+                )
+        return {"map_id": map_id, "waypoints": waypoints}
+
+    @staticmethod
+    def _init_waypoint_db(db):
+        db.execute("CREATE TABLE IF NOT EXISTS waypoints "
+                   "(map_id TEXT NOT NULL, name TEXT NOT NULL, pose TEXT NOT NULL, PRIMARY KEY (map_id, name))")
+        # Keep the original three-column table writable by older A3 images.
+        db.execute("CREATE TABLE IF NOT EXISTS waypoint_ids "
+                   "(map_id TEXT NOT NULL, name TEXT NOT NULL, waypoint_id TEXT NOT NULL UNIQUE, "
+                   "PRIMARY KEY (map_id, name))")
+        if "description" not in {row[1] for row in db.execute("PRAGMA table_info(waypoint_ids)")}:
+            db.execute("ALTER TABLE waypoint_ids ADD COLUMN description TEXT")
+        db.execute("INSERT OR IGNORE INTO waypoint_ids (map_id, name, waypoint_id) "
+                   "SELECT map_id, name, lower(hex(randomblob(16))) FROM waypoints "
+                   "WHERE NOT EXISTS (SELECT 1 FROM waypoint_ids WHERE "
+                   "waypoint_ids.map_id = waypoints.map_id AND waypoint_ids.name = waypoints.name)")
+
+    def _write_waypoint(self, action, name, map_id, *, description=None, mapping_pose=None):
+        if action == "tag_place" and mapping_pose is None:
+            _require(not any(point["name"] == name for point in self._native_waypoints(map_id)),
+                     f"地图 {map_id} 已有同名点位 {name!r}，请更换 name 后再执行 tag_place")
+        pose = None
+        if action in ("tag_place", "update_tag"):
+            hint = "地图已更改，请重新加载地图" if action == "tag_place" else None
+            pose = mapping_pose if mapping_pose is not None else self._localized_pose(map_id, map_changed_hint=hint)
+        self.waypoint_db.parent.mkdir(parents=True, exist_ok=True)
+        with self._waypoint_lock, closing(sqlite3.connect(self.waypoint_db)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._init_waypoint_db(db)
+            key = (str(map_id), name)
+            if action == "tag_place":
+                waypoint_id = uuid4().hex
+                insert = db.execute("INSERT INTO waypoints (map_id, name, pose) VALUES (?, ?, ?) "
+                                    "ON CONFLICT (map_id, name) DO NOTHING",
+                                    (*key, json.dumps(pose)))
+                _require(insert.rowcount == 1, f"地图 {map_id} 已有同名点位 {name!r}，请更换 name 后再执行 tag_place")
+                db.execute("INSERT INTO waypoint_ids (map_id, name, waypoint_id, description) VALUES (?, ?, ?, ?)",
+                           (*key, waypoint_id, description))
+            else:
+                row = db.execute("SELECT i.waypoint_id FROM waypoints w "
+                                 "JOIN waypoint_ids i USING (map_id, name) WHERE w.map_id = ? AND w.name = ?",
+                                 key).fetchone()
+                _require(row is not None, f"地图 {map_id} 没有已记录点位 {name!r}，请用 list_tags 核对名称；地图自带点位无法更新或删除")
+                waypoint_id, = row
+                if action == "untag_place":
+                    db.execute("DELETE FROM waypoints WHERE map_id = ? AND name = ?", key)
+                    db.execute("DELETE FROM waypoint_ids WHERE map_id = ? AND name = ?", key)
+                    return {"map_id": map_id, "name": name, "waypoint_id": waypoint_id, "deleted": True}
+                db.execute("UPDATE waypoints SET pose = ? WHERE map_id = ? AND name = ?",
+                           (json.dumps(pose), *key))
+        return {"map_id": map_id, "name": name, "waypoint_id": waypoint_id,
+                "source": "recorded", "pose": pose, **({"description": description} if description else {})}
+
+    @staticmethod
+    def _nav_state_name(value):
+        if type(value) is int:
+            return {4: "success", 5: "failed"}.get(value)
+        if not isinstance(value, str):
             return None
-        for scope in (response, response.get("data") if isinstance(response.get("data"), dict) else {}):
+        return value.strip().lower().removeprefix("pncservicestate_")
+
+    def _nav_state_terminal(self, response):
+        data = response.get("data")
+        for scope in (response, data if isinstance(data, dict) else {}):
             for key in ("state", "status", "task_state"):
                 value = scope.get(key)
-                if isinstance(value, str) and value.strip().lower() in self._NAV_TERMINAL_STATES:
-                    return value
-                # Common protobuf enum pattern: 0=IDLE 1=RUNNING 2=PAUSED 3+=done/fail.
-                if isinstance(value, int) and value >= 3:
+                if self._nav_state_name(value) in self._NAV_TERMINAL_STATES:
                     return value
         return None
+
+    def _nav_command(self, method, payload):
+        response = self.nodes.rpc.navi(method, payload)
+        data = response.get("data")
+        states = (response.get("state"), data.get("state") if isinstance(data, dict) else None)
+        allowed = {"success"}
+        allowed_codes = {1}
+        if method != "ActionCancel":
+            allowed.update(("pending", "created", "running"))
+            allowed_codes.update((200, 300, 400))
+        for state in states:
+            if isinstance(state, str) and state.lower().startswith("commonstate_"):
+                if state.lower().removeprefix("commonstate_") in allowed:
+                    continue
+                raise RpcError(f"{method} 拒绝请求: {response!r}")
+            if type(state) is int and state not in allowed_codes:
+                raise RpcError(f"{method} 拒绝请求: {response!r}")
+        return response
+
+    def _cancel_navigation(self, task_id, reason):
+        # Caller holds _nav_lock. Keep tracking the active task if cancellation fails.
+        response = self._nav_command("ActionCancel", {"task_id": task_id})
+        if self._active_task_id is not None and task_id in (0, self._active_task_id):
+            self._active_task_id = None
+            self._active_nav_map = None
+            action_id, self._nav_action_id = self._nav_action_id, None
+            if action_id is not None:
+                _acp_notify(action_id, "cancelled", {"reason": reason, "task_id": task_id},
+                            "controlled_spatial")
+        return jsonable(response)
 
     def _nav_worker(self, action_id, task_id, action):
         # Superseded guard: a newer nav action or a cancel took over — never
@@ -4603,23 +5746,27 @@ class ControlledSpatialPlugin:
         with self._nav_lock:
             if self._nav_action_id != action_id:
                 return
-        deadline = time.time() + self.NAV_TIMEOUT_S
+        deadline = time.monotonic() + self.NAV_TIMEOUT_S
         result = {"action": action, "task_id": task_id}
-        while time.time() < deadline:
+        failures = 0
+        while time.monotonic() < deadline:
             time.sleep(self._NAV_POLL_INTERVAL_S)
             with self._nav_lock:
                 if self._nav_action_id != action_id:
                     return
             try:
                 response = self.nodes.rpc.navi_state(task_id)
-            except Exception as exc:  # noqa: BLE001 — notify and keep polling
-                result["error"] = f"ActionGetState poll failed: {exc}"
-                self._finish(action_id, "error", result)
+            except Exception as exc:
+                failures += 1
+                if failures < self._NAV_POLL_FAILURES:
+                    continue
+                self._abort(action_id, task_id, dict(result, error=f"ActionGetState poll failed: {exc}"))
                 return
+            failures = 0
             terminal = self._nav_state_terminal(response)
             if terminal is None:
                 continue
-            state = terminal.strip().lower() if isinstance(terminal, str) else str(terminal)
+            state = self._nav_state_name(terminal)
             result["final_state"] = terminal
             if state in self._NAV_ERROR_STATES:
                 result["error"] = f"navigation ended in {terminal}"
@@ -4627,8 +5774,22 @@ class ControlledSpatialPlugin:
             else:
                 self._finish(action_id, "completed", result)
             return
-        result["error"] = f"navigation not finished within {self.NAV_TIMEOUT_S}s"
-        self._finish(action_id, "error", result)
+        self._abort(action_id, task_id, dict(result, error=f"navigation not finished within {self.NAV_TIMEOUT_S}s"))
+
+    def _abort(self, action_id, task_id, result):
+        """Stop the chassis before reporting failure, so an error never leaves it driving."""
+        with self._nav_lock:
+            if self._nav_action_id != action_id:
+                return
+            self._nav_action_id = None
+            try:
+                self._nav_command("ActionCancel", {"task_id": task_id})
+            except Exception as exc:
+                result["cancel_error"] = str(exc)
+            else:
+                self._active_task_id = None
+                self._active_nav_map = None
+        _acp_notify(action_id, "error", result, "controlled_spatial")
 
     def _finish(self, action_id, status, result):
         """原子终态：锁内确认仍持有该 action_id 才清 id，锁外回报。"""
@@ -4636,165 +5797,227 @@ class ControlledSpatialPlugin:
             if self._nav_action_id != action_id:
                 return  # 已被取消/顶替，终态由对方回报
             self._nav_action_id = None
+            self._active_task_id = None
+            self._active_nav_map = None
         _acp_notify(action_id, status, result, "controlled_spatial")
 
     def _nav_dispatch(self, action, method, payload):
-        """Send a long-running navigation RPC and arm the ACP completion waiter.
-
-        新导航顶替旧导航：先结算旧等待线程（立即 cancelled）并在锁内按旧
-        task_id 物理取消 —— 不取消的话机器人会同时执行两个导航任务
-        （ThreadingHTTPServer 使并发下发可达，MotionPlayPlugin 同款）。
-        结算→ActionCancel→新导航→武装在同一把锁内完成（10th PR review）：
-        并发导航不会重叠下发，也不会互相顶掉对方的 id。
-        """
         with self._nav_lock:
-            prior = self._settle_active("cancelled", {"reason": "replaced_by_new_navigation"})
-            if prior is not None and prior[1]:
-                try:
-                    self.nodes.rpc.navi("ActionCancel", {"task_id": prior[1]})
-                except Exception:
-                    pass
-            response = self._remember(self.nodes.rpc.navi(method, payload))
-            task_id = (response or {}).get("task_id") or self.last_task_id or 0
+            self._localized_pose(payload["map_id"])
+            if self._active_task_id is not None:
+                self._cancel_navigation(self._active_task_id, "replaced_by_new_navigation")
+            response = self._nav_command(method, payload)
+            data = response.get("data")
+            raw_task_id = response.get("task_id") or (data.get("task_id") if isinstance(data, dict) else None)
+            task_id = int(raw_task_id or 0)
+            self.last_task_id = self._active_task_id = task_id
+            self._active_nav_map = payload["map_id"]
             action_id = f"a3_nav_{uuid4().hex[:8]}"
             self._nav_action_id = action_id
         threading.Thread(target=self._nav_worker,
                          args=(action_id, task_id, action), daemon=True).start()
         return {"state": "navigating", "action_id": action_id,
-                "task_id": task_id, "response": response}
+                "task_id": raw_task_id or 0, "response": response}
+
+    def _dispatch_mapping(self, action, args):
+        with self._nav_lock:
+            _require(self._active_task_id is None, "导航进行中，请等待到达，或用 stop_nav 停止导航后重试")
+            self.waypoint_db.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.waypoint_db)) as db, db:
+                db.execute("CREATE TABLE IF NOT EXISTS mapping_session "
+                           "(slot INTEGER PRIMARY KEY CHECK(slot=1), name TEXT NOT NULL, saved INTEGER NOT NULL)")
+                session = db.execute("SELECT name, saved FROM mapping_session").fetchone()
+                if action == "start_mapping":
+                    name = self._name(args, "map_name")
+                    _require(not session, "请先执行 stop_mapping 完成上次建图")
+                    _require(self._global_relocalization_map is None, "地图正在定位，请等待本次定位结束后重试")
+                    _require(not self._maps_named(self._stored_maps(), name), f"已存在名为 {name!r} 的地图，请使用其他名称")
+                    db.execute("INSERT INTO mapping_session VALUES (1, ?, 0)", (name,))
+                    response = self.nodes.rpc.start_mapping()
+                    db.commit()
+                    self._building_new_map = True
+                    self._clear_global_relocalization()
+                    self._map_requires_relocalization = True
+                else:
+                    _require(session, "请先用 start_mapping 命名并开始建图")
+                    name, saved = session
+                    response = {} if saved else self.nodes.rpc.stop_mapping(name)
+                    self._building_new_map = False
+                    db.execute("UPDATE mapping_session SET saved=1")
+                    db.commit()  # Retrying tag assignment must not stop the robot twice.
+                    draft = "draft:" + name
+                    self._init_waypoint_db(db)
+                    if db.execute("SELECT 1 FROM waypoints WHERE map_id=? LIMIT 1", (draft,)).fetchone():
+                        map_id = (response.get("data") or {}).get("map_id")
+                        if map_id in (None, "", 0, "0"):
+                            matches = self._maps_named(self._stored_maps(), name)
+                            _require(len(matches) == 1, "地图已保存，暂未确认新地图 ID，请稍后再次执行 stop_mapping 归档点位")
+                            map_id = self._id(matches[0], "map_id")
+                        response = self._map_response(response, map_id=map_id, map_name=name)
+                        for table in ("waypoints", "waypoint_ids"):
+                            db.execute(f"UPDATE {table} SET map_id=? WHERE map_id=?", (str(map_id), draft))
+                    db.execute("DELETE FROM mapping_session")
+            if self.on_mapping_changed:
+                self.on_mapping_changed()
+            if action == "stop_mapping":
+                return self._map_response(response, map_name=name)
+            return jsonable(response)
+
+    def _draft_name(self):
+        with closing(sqlite3.connect(self.waypoint_db)) as db:
+            return db.execute("SELECT name FROM mapping_session WHERE saved=0").fetchone()[0]
+
+    def _mapping_pose(self):
+        live = self.nodes.rpc.get_realtime_map().get("data") or {}
+        pose = live.get("cur_pos") or {}
+        _require(isinstance(pose.get("position"), dict) and live.get("map_info"),
+                 "尚未收到建图位姿，请稍后再执行 tag_place")
+        robot = SpatialMapPlugin._decode_live_map({"map_info": live["map_info"], "cur_pos": pose})["robot"]
+        _require(robot is not None, "建图位姿无效，请稍后再执行 tag_place")
+        x, y, angle = robot
+        return {"position": {"x": x, "y": y}, "angle": angle}
+
+    def _load_map(self, args):
+        """Switch the working map if needed, then globally relocalize on it."""
+        with self._nav_lock:
+            _require(self._active_task_id is None, "导航进行中，请等待到达，或用 stop_nav 停止导航后重试")
+            _require(self._global_relocalization_map is None, "地图正在定位，请等待本次定位结束后重试")
+            map_id = self._map_id(args)
+            current = self.nodes.rpc.get_current_working_map().get("data") or {}
+            self._clear_global_relocalization()
+            self._map_requires_relocalization = True
+            try:
+                if str(current.get("map_id")) != str(map_id):
+                    self.nodes.rpc.set_current_working_map(map_id)
+                    _require(self._current_map_id() == map_id, "工作地图切换未生效，请用 current_map 确认当前地图")
+                tracking_was_stopped = not self._slam_running(self.nodes.rpc.localization_state())
+                self.nodes.rpc.start_global_relocalization(map_id)
+            except (OSError, RpcError, ValueError) as exc:
+                self._relocalization_reason = str(exc)
+                return {"state": "failed", "map_id": map_id, "reason": str(exc)}
+            self._global_relocalization_map = map_id
+            self._relocalization_reason = "正在确认全局重定位结果"
+            cancel = self._relocalization_cancel = threading.Event()
+        return self._monitor_global_relocalization(map_id, cancel, tracking_was_stopped)
 
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
         if action == "stop":
-            # Framework stop must physically cancel the running nav task —
-            # otherwise the robot keeps driving and the ACP worker reports
-            # completion when the task finally ends on its own. With nothing
-            # armed the call stays inert (canvas lifecycle toggles must not
-            # spam ActionCancel when no task is navigating). The cancelled task
-            # id is captured under the lock: args may omit task_id, and
-            # last_task_id may already point at a newer task.
-            with self._nav_lock:
-                if self._nav_action_id is None:
-                    return {"state": "idle"}
-                prior = self._settle_active(
-                    "cancelled", {"reason": "cancelled_by_framework",
-                                  "task_id": self._task_id(args)})
-                stop_task = prior[1] if prior is not None else self._task_id(args)
-            response = jsonable(self.nodes.rpc.navi("ActionCancel", {"task_id": stop_task or 0}))
-            return {"state": "stopped", "response": response}
+            self.stop(reason="cancelled_by_framework")
+            return {"state": "idle"}
         if action == "info":
             return {"state": "ready", "last_task_id": self.last_task_id}
-        # -- 建图 / 地图管理 --
-        if action == "start_mapping":
-            return jsonable(self.nodes.rpc.start_mapping())
-        if action == "stop_save":
-            return jsonable(self.nodes.rpc.stop_mapping(args.get("map_name")))
-        if action == "stop_discard":
-            return jsonable(self.nodes.rpc.stop_mapping(None))
-        if action == "list_maps":
-            return jsonable(self.nodes.rpc.get_stored_map_names())
-        if action == "current_map":
-            return jsonable(self.nodes.rpc.get_current_working_map())
-        if action == "rename_map":
-            return jsonable(self.nodes.rpc.rename_map(int(args.get("map_id", 0)),
-                                                      args.get("old_name", ""),
-                                                      args.get("new_name", "")))
-        # -- 重定位 --
-        if action == "start_relocalization":
-            return jsonable(self.nodes.rpc.slam_start_normal_relocalization(args.get("map_dir", "")))
-        if action == "stop_relocalization":
-            reloc_pose = None
-            if args.get("x") is not None or args.get("y") is not None or args.get("angle") is not None:
-                reloc_pose = {"x": float(args.get("x", 0)), "y": float(args.get("y", 0)),
-                              "angle": float(args.get("angle", 0))}
-            return jsonable(self.nodes.rpc.slam_stop_normal_relocalization(reloc_pose))
-        # -- 导航（长时间动作：_nav_dispatch 发 RPC 后返回 action_id 并武装
-        # ACP 完成等待线程，轮询 ActionGetState 判定到点） --
-        if action == "navi_to_goal":
-            rejected = _motion_gate(self.nodes.rpc, "controlled_spatial")
-            if rejected:
-                return rejected
-            return self._nav_dispatch(action, "PlanningNaviToGoal", {
-                "task_id": 0, "map_id": int(args.get("map_id", 0)),
-                "target_id": int(args.get("target_id", 0)), "guide_line_id": 0,
-                "ackerman_mode": False})
-        if action == "navi_to_pose":
-            rejected = _motion_gate(self.nodes.rpc, "controlled_spatial")
-            if rejected:
-                return rejected
-            return self._nav_dispatch(action, "PlanningNaviToPose2D", {
-                "task_id": 0, "map_id": int(args.get("map_id", 0)),
-                "pose": {"position": {"x": float(args.get("x", 0)), "y": float(args.get("y", 0))},
-                         "angle": float(args.get("angle", 0))},
-                "ackerman_mode": False})
-        if action == "linear_to_goal":
-            rejected = _motion_gate(self.nodes.rpc, "controlled_spatial")
-            if rejected:
-                return rejected
-            return self._nav_dispatch(action, "LinearNaviToGoal", {
-                "task_id": 0, "map_id": int(args.get("map_id", 0)),
-                "target_id": int(args.get("target_id", 0))})
-        if action == "linear_to_pose":
-            rejected = _motion_gate(self.nodes.rpc, "controlled_spatial")
-            if rejected:
-                return rejected
-            return self._nav_dispatch(action, "LinearNaviToPose2D", {
-                "task_id": 0, "map_id": int(args.get("map_id", 0)),
-                "pose": {"position": {"x": float(args.get("x", 0)), "y": float(args.get("y", 0))},
-                         "angle": float(args.get("angle", 0))}})
-        if action == "move_forward":
-            rejected = _motion_gate(self.nodes.rpc, "controlled_spatial")
-            if rejected:
-                return rejected
-            return self._nav_dispatch(action, "MoveForward", {
-                "task_id": 0, "map_id": int(args.get("map_id", 0)),
-                "angle": 0, "distance": float(args.get("distance", 0))})
-        if action == "spin_turn":
-            rejected = _motion_gate(self.nodes.rpc, "controlled_spatial")
-            if rejected:
-                return rejected
-            return self._nav_dispatch(action, "SpinTurn", {
-                "task_id": 0, "map_id": int(args.get("map_id", 0)),
-                "angle": float(args.get("angle", 0))})
-        if action == "cancel":
-            # 取消任务同时结算挂起的 ACP 等待线程（立刻回报 cancelled，
-            # 不让 Agent Core 的 barrier 挂到超时）。
+        if action == "load_map":
+            return self._load_map(args)
+        if action == "delete_map":
             with self._nav_lock:
-                self._settle_active("cancelled", {"reason": "cancelled_by_request",
-                                                  "task_id": self._task_id(args)})
-            return jsonable(self.nodes.rpc.navi("ActionCancel", {"task_id": self._task_id(args)}))
-        if action == "pause":
-            return jsonable(self.nodes.rpc.navi("ActionPause", {"task_id": self._task_id(args)}))
-        if action == "resume":
+                _require(self._active_task_id is None, "导航进行中，请等待到达，或用 stop_nav 停止导航后重试")
+                _require(self._global_relocalization_map is None, "地图正在定位，请等待本次定位结束后重试")
+                map_id = self._map_id(args, default_current=False)
+                current = self.nodes.rpc.get_current_working_map().get("data") or {}
+                _require(str(current.get("map_id")) != str(map_id), "当前工作地图无法删除，请用 load_map 加载另一张地图后再执行 delete_map")
+                response = self.nodes.rpc.delete_map(map_id)
+                return self._map_response(response, map_id=map_id, map_name=args.get("map_name"))
+        if action in ("start_mapping", "stop_mapping"):
+            return self._dispatch_mapping(action, args)
+        if action == "list_maps":
+            maps = [{"map_name": entry.get("map_name"), "map_id": entry.get("map_id")}
+                    for entry in self._stored_maps() if isinstance(entry, dict)]
+            return {"map_names": [entry["map_name"] for entry in maps if entry["map_name"]],
+                    "data": {"map_lists": maps}}
+        if action == "current_map":
+            return self._map_response(self.nodes.rpc.get_current_working_map())
+        if action == "get_pose":
+            map_id = None
+            with self._nav_lock:
+                try:
+                    map_id = self._current_map_id()
+                    pose = self._localized_pose(map_id)
+                except (ValueError, RpcError) as exc:
+                    result = {"state": "unavailable", "map_id": map_id, "reason": str(exc)}
+                else:
+                    result = {"state": "ready", "map_id": map_id, "pose": pose}
+            return self._with_map_name(result)
+        if action == "list_tags":
+            with self._nav_lock:
+                name = self._draft_name() if self._building_new_map else None
+                if name and args.get("map_id") in (None, "", 0, "0") and args.get("map_name") in (None, "", name):
+                    result = self._list_waypoints("draft:" + name, draft=True)
+                    result.update(map_id=None, map_name=name)
+                else:
+                    result = self._with_map_name(self._list_waypoints(self._map_id(args)))
+            points = result["waypoints"]
+            return {"tag_names": [point["name"] for point in points],
+                    "tags": [{"tag": p["name"], **({"description": p["description"]} if p.get("description") else {})}
+                             for p in points],
+                    "map_id": result["map_id"], "map_name": result["map_name"],
+                    "native_points": [{"name": point["name"], "point_id": point["point_id"]}
+                                      for point in points if point["point_id"] is not None]}
+        if action in ("tag_place", "update_tag", "untag_place"):
+            name = self._name(args, "name")
+            with self._nav_lock:
+                description = args.get("description") if action == "tag_place" else None
+                _require(description is None or isinstance(description, str), "description 必须是文本")
+                description = description.strip() if description else None
+                if self._building_new_map and action == "tag_place":
+                    map_name = self._draft_name()
+                    result = self._write_waypoint(action, name, "draft:" + map_name,
+                                                  description=description, mapping_pose=self._mapping_pose())
+                    return dict(result, map_id=None, map_name=map_name)
+                map_id = self._current_map_id() if action in ("tag_place", "update_tag") else self._map_id(args)
+                result = self._write_waypoint(action, name, map_id, description=description)
+            return self._with_map_name(result)
+        if action == "rename_map":
+            new_name = self._name(args, "new_name")
+            with self._nav_lock:
+                maps = self._stored_maps()
+                map_id = self._map_id(args, default_current=False, maps=maps)
+                _require(all(str(entry.get("map_id")) == str(map_id)
+                             for entry in self._maps_named(maps, new_name)),
+                         f"已存在名为 {new_name!r} 的地图，请使用其他名称")
+                selected_name = args.get("map_name")
+                if selected_name not in (None, ""):
+                    name = self._name(args, "map_name")
+                    if args.get("old_name") not in (None, ""):
+                        _require(self._name(args, "old_name") == name, "old_name 与 map_name 不一致")
+                    old_name = self._maps_named(maps, name)[0]["map_name"]
+                elif args.get("old_name") not in (None, ""):
+                    old_name = self._name(args, "old_name")
+                else:
+                    old_name = next((entry.get("map_name") for entry in maps if isinstance(entry, dict)
+                                     and str(entry.get("map_id")) == str(map_id)), None)
+                    _require(bool(old_name), "查不到旧地图名，请填写 old_name")
+                response = self.nodes.rpc.rename_map(map_id, old_name, new_name)
+            return self._map_response(response, map_id=map_id, map_name=new_name)
+        if action in self.NAV_ACTIONS:
             rejected = _motion_gate(self.nodes.rpc, "controlled_spatial")
             if rejected:
                 return rejected
-            return jsonable(self.nodes.rpc.navi("ActionResume", {"task_id": self._task_id(args)}))
-        if action == "nav_state":
-            return jsonable(self.nodes.rpc.navi_state(self._task_id(args)))
-        # -- 地图数据（原 map_get 处理卡合并而来） --
-        if action == "get_map":
-            response = self.nodes.rpc.get_2d_whole_map(int(args.get("map_id", 0)))
-            data = response.get("data") or {}
-            result = jsonable(response)
-            if args.get("x") is not None or args.get("y") is not None:
-                resolution = data.get("resolution") or 0.05
-                origin = data.get("origin") or {}
-                origin_x = origin.get("x", 0) if isinstance(origin, dict) else 0
-                origin_y = origin.get("y", 0) if isinstance(origin, dict) else 0
-                # 逆变换 of the map transform (pixel → world used in
-                # spatial_map._grid_layers): world → pixel must SUBTRACT the
-                # metric origin and DIVIDE by resolution, not add/multiply.
-                # Row 0 of the occupancy grid is the highest y (grid rows grow
-                # downward), hence the y-axis inversion.
-                px = int(round((float(args.get("x", 0)) - origin_x) / resolution))
-                py = int(round((origin_y - float(args.get("y", 0))) / resolution))
-                result["pixel"] = {"x": px, "y": py,
-                                   "formula": "pixel_x = round((x - origin_x) / resolution); "
-                                              "pixel_y = round((origin_y - y) / resolution)"}
-            return result
+            return self._navigate(action, args)
+        if action == "stop_nav":
+            with self._nav_lock:
+                return self._cancel_navigation(self._task_id(args), "cancelled_by_request")
         raise ValueError(f"controlled_spatial: unknown action {action!r}")
+
+    def _navigate(self, action, args):
+        map_id = self._map_id(args, default_current=(action == "navigate_to_tag"))
+        payload = {"task_id": 0, "map_id": map_id, "ackerman_mode": False}
+        if action == "navigate_to_pose":
+            x, y, yaw = (self._number(args, key) for key in ("x", "y", "yaw"))
+            payload["pose"] = {"position": {"x": x, "y": y}, "angle": yaw}
+            return self._nav_dispatch(action, "PlanningNaviToPose2D", payload)
+        name = self._name(args, "tag_name")
+        matches = [point for point in self._list_waypoints(map_id)["waypoints"] if point["name"] == name]
+        _require(bool(matches), f"地图 {map_id} 中没有名为 {name!r} 的点位，请使用 list_tags 查询")
+        _require(len(matches) == 1,
+                 f"地图 {map_id} 中有多个名为 {name!r} 的点位，请用 navigate_to_pose 按目标坐标导航")
+        waypoint = matches[0]
+        if waypoint.get("source") == "recorded":
+            payload["pose"] = waypoint["pose"]
+            return self._nav_dispatch(action, "PlanningNaviToPose2D", payload)
+        payload.update(target_id=waypoint["point_id"], guide_line_id=0)
+        return self._nav_dispatch(action, "PlanningNaviToGoal", payload)
 
 
 class AutoChargingPlugin:
@@ -4853,68 +6076,210 @@ class AutoChargingPlugin:
 
 
 class SpatialMapPlugin:
-    """spatial_map 状态卡：SLAM 2D 栅格地图可视化流（config 门控，默认关闭）。
+    """Publish the current A3 map in sensor/mapping format."""
 
-    参照 tianyi2.0/g1 的空间状态卡（tianyi spatial_map / g1 controlled_spatial_map），
-    周期拉取 Get2DWholeMap 的占用栅格，转换成渲染器约定的 sensor/mapping 二进制
-    点云格式发布到 core 域：
-      - 可通行栅格（值 127）→ z=-0.03 的地面层，点数预算 MAP_FLOOR_POINTS；
-      - 墙壁/障碍（其余非零值）→ z=0.04 的特征层，点数预算 MAP_FEATURE_POINTS；
-      - 二维格点抽样 + 总点数上限 MAP_MAX_POINTS（渲染器硬上限 80000）。
-    A3 的颈部 Livox 仅为避障传感器、不提供带里程计位姿的点云，因此不做
-    tianyi 式 3D 点云录制卡（controlled_spatial_map），机器人位姿经
-    pose_available=false 告知渲染器。栅格字段名按防御式解析（文档在线版
-    无法核对时兼容多种形状）。
-    """
+    ACTIONS = {
+        "refresh": ([], "立即刷新当前工作地图或正在构建的地图"),
+        "clear_trajectory": ([], "清空当前地图上显示的行走轨迹"),
+        "set_3d_recording": (["enabled"], "开始或停止录制当前工作地图的三维点云"),
+        "clear_3d_cloud": ([], "清除当前工作地图已录制的三维点云"),
+    }
 
-    def __init__(self, nodes, namespace):
+    def __init__(self, nodes, namespace, controlled_spatial):
         self.nodes = nodes
+        self.controlled_spatial = controlled_spatial
         self.namespace = namespace
         self.topic = _core_topic(namespace, "spatial_map")
         cfg = nodes.config.get("plugins", {}).get("spatial_map", {})
-        self.map_id = int(cfg.get("map_id", 0))
         interval = float(cfg.get("publish_interval", MAP_PUBLISH_INTERVAL))
         self.publish_interval = max(interval, MAP_PUBLISH_INTERVAL)
         from std_msgs.msg import UInt8MultiArray
         self.pub = nodes.core.create_publisher(UInt8MultiArray, self.topic, 5)
         self._running = False
         self._thread = None
+        self._stop_polling = None
+        self._view_lock = threading.Lock()
+        self._request_id = 0
+        self._last_frame_id = 0
+        self._last_error = None
+        self._last_frame = {}
+        self.cloud_dir = Path("/opt/phanthy-motus/data/a3/clouds")
+        self._cloud_map = None
+        self._cloud_since = time.time()
+        self._recording_map = None
+        self._cloud_stamps = {}
+        self._saved_cloud = None
+        self._trajectory = ()
         # None = never published yet — time.monotonic() starts near 0 on a fresh
         # process, so a numeric sentinel would suppress the very first frame.
         self._last_publish = None
+        self._wake_polling = None
+        controlled_spatial.on_mapping_changed = self._mapping_changed
 
     def get_tool(self):
-        return tool("spatial_map", "sensor", "SLAM 2D 地图可视化流（占用栅格 → sensor/mapping 点云；"
-                                            "config 门控模块，默认关闭；建图/导航状态经 controlled_spatial 卡控制）",
+        return tool("spatial_map", "actuator", "显示当前工作地图或实时建图，以及机器人位置、行走轨迹、障碍点和点位。",
+                    action_schema(self.ACTIONS, {"enabled": {"type": "boolean", "description": "开启或关闭三维点云录制"}}),
                     topic_out=[{"topic": self.topic, "format": "sensor/mapping"}])
 
     def start(self):
         """启动后台轮询线程（dispatch 的 start/stop 同样会启停该线程）。"""
-        if self._thread is not None:
-            return
-        self._running = True
-        self._thread = threading.Thread(target=self._poll_loop, daemon=True)
-        self._thread.start()
+        with self._view_lock:
+            if self._running:
+                return
+            self._running = True
+            self._set_cloud_active(True)
+            self._stop_polling = threading.Event()
+            self._last_frame_id = self._request_id
+            self._wake_polling = threading.Event()
+            self._thread = threading.Thread(target=self._poll_loop, args=(self._stop_polling, self._wake_polling), daemon=True)
+            self._thread.start()
 
     def stop(self):
-        self._running = False
-        thread, self._thread = self._thread, None
+        with self._view_lock:
+            self._running = False
+            self._set_cloud_active(False)
+            self._recording_map = None
+            if self._stop_polling is not None:
+                self._stop_polling.set()
+                self._wake_polling.set()
+            self._last_frame_id = self._request_id
+            thread, self._thread = self._thread, None
         if thread is not None:
             thread.join(timeout=2.0)
 
-    def _poll_loop(self):
-        # Sleep first so card start (dispatch "start") returns before any RPC
-        # fires — a card being dragged onto the canvas must not issue an
-        # immediate Get2DWholeMap call.
-        while self._running:
-            time.sleep(self.publish_interval)
+    def _set_cloud_active(self, active):
+        self.nodes.map_cloud_active = active
+        if getattr(self.nodes, "_jazzy_relay", False) is True:
+            _set_relay_stream("map_cloud", active)
+
+    def _mapping_changed(self):
+        with self._view_lock:
+            self._reset_cloud(None)
+            self._trajectory = ()
+            self._last_frame_id = self._request_id
             if not self._running:
                 return
+            self._request_id += 1
+            clear_id = self._request_id
+            wake = self._wake_polling
+        try:
+            self.publish_map({}, tags=(), request_id=clear_id, source="empty")
+        finally:
+            wake.set()
+
+    def _poll_loop(self, stopped, wake):
+        # Sleep first so card start (dispatch "start") returns before any RPC
+        # fires — a card being dragged onto the canvas must not issue an
+        # immediate mapping RPC.
+        while not stopped.is_set():
+            wake.wait(self.publish_interval)
+            wake.clear()
+            if stopped.is_set():
+                break
             try:
-                response = self.nodes.rpc.get_2d_whole_map(self.map_id)
-                self.publish_map(response)
-            except Exception:
-                pass
+                self._refresh_map(stopped=stopped)
+            except (OSError, ValueError, RpcError, sqlite3.Error):
+                continue  # info exposes the last failed refresh
+
+    def _refresh_map(self, *, stopped=None, clear_trajectory=False):
+        with self._view_lock:
+            if stopped is not None and stopped.is_set():
+                return {"published": False}
+            if clear_trajectory:
+                self._last_frame_id = self._request_id
+                self._trajectory = ()
+            self._request_id += 1
+            request_id = self._request_id
+        try:
+            response, resolved_map, warning, source = self._map_frame()
+            with self._view_lock:
+                if request_id <= self._last_frame_id:
+                    return {"published": False, "map_id": resolved_map}
+            tags = []
+            if resolved_map:
+                try:
+                    tags = self._map_tags(self.controlled_spatial._list_waypoints(resolved_map)["waypoints"])
+                except (OSError, ValueError, RpcError, KeyError, TypeError, sqlite3.Error) as exc:
+                    warning = "；".join(filter(None, (warning, f"读取地图点位失败：{exc}")))
+            if resolved_map and not self.controlled_spatial._building_new_map:
+                # A saved grid can still be the robot's current working map.
+                try:
+                    pose = self.controlled_spatial._localized_pose(resolved_map)
+                except (OSError, ValueError, RpcError) as exc:
+                    if not (response.get("data") or {}).get("robot"):
+                        warning = "；".join(filter(None, (warning, str(exc))))
+                else:
+                    if not self.controlled_spatial._map_requires_relocalization:
+                        position = pose["position"]
+                        data = dict(response.get("data") or {})
+                        data.update(robot=(position["x"], position["y"], pose["angle"]),
+                                    pose_source="localization")
+                        response = {"data": data}
+            if resolved_map and resolved_map != self._live_working_map():
+                return {"published": False, "map_id": resolved_map}
+            published = self.publish_map(response, map_id=resolved_map, tags=tags,
+                                         request_id=request_id, warning=warning, source=source,
+                                         record_pose=not clear_trajectory)
+        except (OSError, ValueError, RpcError, sqlite3.Error) as exc:
+            with self._view_lock:
+                if request_id > self._last_frame_id:
+                    self._last_error = str(exc)
+            raise
+        result = {"published": published, "map_id": resolved_map, "source": source}
+        with self._view_lock:
+            if published and self._last_frame_id == request_id:
+                for key in ("occupied_grid_points", "lidar_hit_points", "cloud_sources",
+                            "live_cloud_points", "head_cloud_points", "head_recording_enabled"):
+                    result[key] = self._last_frame[key]
+        if warning:
+            result["warning"] = warning
+        return result
+
+    def _live_working_map(self):
+        # A fresh mapping session may leave the previous working map selected.
+        if self.controlled_spatial._building_new_map:
+            return None
+        try:
+            return self.nodes.rpc.current_map_id()
+        except (OSError, ValueError, RpcError):
+            return None
+
+    def _map_frame(self):
+        building = self.controlled_spatial._building_new_map
+        map_id = None if building else self._live_working_map()
+        if not building and map_id is None:
+            return {}, None, None, "empty"
+        saved = None if building else self.nodes.rpc.get_2d_whole_map(map_id)
+        try:
+            live = self.nodes.rpc.get_realtime_map().get("data") or {}
+            _require(isinstance(live, dict), "实时建图响应格式异常")
+            info = live.get("map_info") or {}
+            live_id = live.get("map_id") or info.get("map_id")
+            if info and (live.get("map_data") or (map_id and str(live_id) == str(map_id))):
+                data = self._decode_live_map(live)
+                if building:
+                    return {"data": data}, None, None, "live"
+                # A scan tagged with the current map ID can arrive without
+                # another copy of the PNG. Always keep the saved grid.
+                saved_data = (saved or {}).get("data") or {}
+                matches_map = (str(live_id) == str(map_id) if live_id
+                               else self._same_grid(saved_data, data))
+                if matches_map:
+                    merged = dict(saved_data, robot=data["robot"], obstacles=data["obstacles"])
+                    return {"data": merged}, map_id, None, "saved"
+            warning = "等待当前建图的第一帧" if building else None
+        except (OSError, ValueError, RpcError, TypeError) as exc:
+            warning = f"读取实时建图失败：{exc}"
+        return (saved or {}), map_id, warning, "empty" if building else "saved"
+
+    @classmethod
+    def _same_grid(cls, saved, live):
+        import numpy as np
+
+        grid, resolution, x, y = cls._grid_geometry(saved, np)
+        return (grid is not None and math.isclose(resolution, live["resolution"])
+                and np.allclose((x, y), live["origin"], rtol=0, atol=1e-6)
+                and np.array_equal(grid, live["grid"]))
 
     # -- 栅格 → 点云 ----------------------------------------------------------------
 
@@ -4930,7 +6295,69 @@ class SpatialMapPlugin:
         return None
 
     @staticmethod
-    def _extract_origin(data, np):
+    def _decode_sdk_grid(encoded, info, np, *, saved_map=False):
+        from PIL import Image
+
+        width, height = int(info.get("width", 0)), int(info.get("height", 0))
+        _require(width > 0 and height > 0 and width * height <= 32_000_000, "无效的地图尺寸")
+        raw = base64.b64decode(encoded, validate=True)
+        with Image.open(BytesIO(raw), formats=["PNG"]) as image:
+            _require(image.size == (width, height), "PNG 尺寸与地图元数据不一致")
+            gray = image.convert("L")
+            if "A" in image.getbands() or "transparency" in image.info:
+                alpha = np.asarray(image.convert("RGBA").getchannel("A"))
+                # Transparent pixels are outside the map, even when their RGB is nonzero.
+                return np.where(alpha == 0, 0, np.asarray(gray))
+            if saved_map and image.mode == "RGB":
+                # The ADU saved-map palette uses white for unknown space, light gray
+                # for free space, and dark gray for obstacles. Keep other palettes intact.
+                colors = {value for _, value in gray.getcolors(maxcolors=3) or ()}
+                if colors <= {166, 229, 255} and colors & {166, 229}:
+                    palette = list(range(256))
+                    palette[255], palette[229], palette[166] = 0, 127, 255
+                    gray = gray.point(palette)
+            return np.asarray(gray)
+
+    @staticmethod
+    def _sdk_grid_transform(info, origin_u, origin_v):
+        pixels_per_meter = float(info.get("resolution", 0))
+        _require(math.isfinite(pixels_per_meter) and pixels_per_meter > 0, "无效的地图分辨率")
+        resolution = 1 / pixels_per_meter
+        return resolution, -float(origin_u) * resolution, float(origin_v) * resolution
+
+    @classmethod
+    def _decode_live_map(cls, live):
+        import numpy as np
+
+        info = live["map_info"]
+        origin = (info.get("origin") or {}).get("position") or {}
+        resolution, origin_x, origin_y = cls._sdk_grid_transform(
+            info, origin.get("u", 0), origin.get("v", 0))
+        grid = cls._decode_sdk_grid(live["map_data"], info, np) if live.get("map_data") else None
+        robot = None
+        pose = live.get("cur_pos")
+        if isinstance(pose, dict):
+            position = pose.get("position") or {}
+            yaw = -float(pose.get("angle", 0))  # Pixel angle increases toward the down-facing v axis.
+            coords = (origin_x + float(position.get("u", 0)) * resolution,
+                      origin_y - float(position.get("v", 0)) * resolution, yaw)
+            if all(math.isfinite(value) for value in coords):
+                robot = coords
+
+        lidar = live.get("lidar_points") or []
+        # Hits on walls and on previously unknown cells are also observations.
+        uv = {(int(point.get("u", 0)), int(point.get("v", 0))) for point in lidar
+              if isinstance(point, dict)}
+        height, width = int(info.get("height", 0)), int(info.get("width", 0))
+        hits = sorted((u, v) for u, v in uv if 0 <= u < width and 0 <= v < height)
+        stride = max(1, math.ceil(len(hits) / MAP_LIDAR_POINTS))
+        obstacles = [(origin_x + u * resolution, origin_y - v * resolution, 0.3)
+                     for u, v in hits[::stride]]
+        return {"grid": grid, "resolution": resolution, "origin": (origin_x, origin_y),
+                "robot": robot, "obstacles": obstacles}
+
+    @staticmethod
+    def _extract_origin(data):
         origin = data.get("origin")
         if isinstance(origin, dict):
             return float(origin.get("x", 0) or 0), float(origin.get("y", 0) or 0)
@@ -4939,29 +6366,42 @@ class SpatialMapPlugin:
         return 0.0, 0.0
 
     @classmethod
+    def _grid_geometry(cls, data, np):
+        grid = data.get("grid")
+        if not isinstance(grid, np.ndarray):
+            grid = cls._extract_grid(data)
+        if grid is None and isinstance(data.get("map_data"), str) and data["map_data"]:
+            grid = cls._decode_sdk_grid(data["map_data"], data, np, saved_map=True)
+            resolution, origin_x, origin_y = cls._sdk_grid_transform(
+                data, data.get("origin_x", 0), data.get("origin_y", 0))
+        else:
+            resolution = float(data.get("resolution") or 0.05)
+            origin_x, origin_y = cls._extract_origin(data)
+        return grid, resolution, origin_x, origin_y
+
+    @classmethod
     def _grid_layers(cls, data, np):
-        """Occupancy grid → (floor_points, feature_points) float32 arrays.
+        """Return floor and feature point arrays with resolution in meters per pixel.
 
         Floor cells (127) become the z=-0.03 traversable layer; every other
-        nonzero cell becomes the z=0.04 obstacle layer. Both layers are lattice
-        -sampled to their own budgets (tianyi `_load_stcm_grid` pattern).
+        nonzero cell becomes the z=0.25 obstacle overlay. Each layer is
+        sampled from its own cells to preserve thin structures.
         """
-        grid = cls._extract_grid(data)
+        grid, resolution, origin_x, origin_y = cls._grid_geometry(data, np)
         if grid is None:
-            return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.float32)
-        rows = np.asarray(grid, dtype=np.uint8) if grid else np.zeros((0, 0), dtype=np.uint8)
+            return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.float32), resolution
+        rows = np.asarray(grid, dtype=np.uint8)
         if rows.ndim != 2 or not rows.size:
-            return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.float32)
-        resolution = float(data.get("resolution") or 0.05)
-        origin_x, origin_y = cls._extract_origin(data, np)
+            return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.float32), resolution
 
         def layer(mask, z, limit):
             row_idx, col_idx = np.nonzero(mask)
             if not len(row_idx):
                 return np.zeros((0, 3), dtype=np.float32)
-            stride = max(1, int(math.ceil(math.sqrt(len(row_idx) / max(limit, 1)))))
-            keep = (row_idx % stride == 0) & (col_idx % stride == 0)
-            row_idx, col_idx = row_idx[keep], col_idx[keep]
+            # Sample occupied cells directly so thin off-lattice walls survive.
+            if len(row_idx) > limit:
+                take = np.linspace(0, len(row_idx) - 1, limit, dtype=np.intp)
+                row_idx, col_idx = row_idx[take], col_idx[take]
             # Grid rows grow downward (row 0 = highest y): world_x = origin_x +
             # (col + 0.5) * resolution, world_y = origin_y - (row + 0.5) *
             # resolution. get_map's world→pixel branch is the exact inverse.
@@ -4971,54 +6411,225 @@ class SpatialMapPlugin:
             return np.column_stack((xs, ys, zs)).astype(np.float32)
 
         floor = layer(rows == 127, -0.03, MAP_FLOOR_POINTS)
-        feature = layer((rows != 0) & (rows != 127), 0.04, MAP_FEATURE_POINTS)
-        return floor, feature
+        feature = layer((rows != 0) & (rows != 127), 0.25, MAP_FEATURE_POINTS)
+        return floor, feature, resolution
 
-    def _encode_payload(self, data):
+    @staticmethod
+    def _map_tags(waypoints):
+        tags = []
+        for point in waypoints:
+            pose = point["pose"] or {}
+            try:
+                position = pose["position"]
+                x, y = float(position["x"]), float(position["y"])
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if not math.isfinite(x) or not math.isfinite(y):
+                continue
+            try:
+                yaw = float(pose.get("angle"))
+            except (TypeError, ValueError, OverflowError):
+                yaw = None
+            if yaw is not None and not math.isfinite(yaw):
+                yaw = None
+            tag = {"name": point["name"], "point_id": point["point_id"], "x": x, "y": y, "yaw": yaw}
+            if point.get("waypoint_id") is not None:
+                tag["waypoint_id"] = point["waypoint_id"]
+            tags.append(tag)
+        return tags
+
+    @staticmethod
+    def _tag_points(tags, np):
+        # The canvas already renders XYZ points. Use a short pillar for each
+        # waypoint and draw its heading at ground level if the SDK provides it.
+        points = []
+        heights = np.linspace(0.06, 0.55, 12)
+        rim = [(0.08 * math.cos(angle), 0.08 * math.sin(angle))
+               for angle in np.linspace(0, math.tau, 12, endpoint=False)]
+        for tag in tags:
+            x, y, yaw = tag["x"], tag["y"], tag["yaw"]
+            marker = [(x + dx, y + dy, z) for z in heights for dx, dy in rim]
+            if yaw is not None:
+                dx, dy = math.cos(yaw), math.sin(yaw)
+                for distance in np.linspace(0, 0.35, 15):
+                    marker.append((x + distance * dx, y + distance * dy, 0.12))
+                for side in (-1, 1):
+                    for distance in np.linspace(0, 0.12, 6):
+                        marker.append((x + (0.35 - distance) * dx - side * distance * dy,
+                                       y + (0.35 - distance) * dy + side * distance * dx, 0.12))
+            if len(points) + len(marker) > MAP_TAG_POINTS:
+                break
+            points.extend(marker)
+        return np.asarray(points, dtype=np.float32).reshape(-1, 3)
+
+    def _reset_cloud(self, map_id):
+        self._cloud_map = map_id
+        self._cloud_since = time.time()
+        self._recording_map = None
+        self._saved_cloud = None
+        self._cloud_stamps.clear()
+
+    def _cloud_layers(self, map_id, source):
+        """Called under the publication lock. SQLite commits each accepted scan."""
         import numpy as np
-        floor, feature = self._grid_layers(data, np)
-        parts = [part for part in (floor, feature) if len(part)]
-        if sum(len(part) for part in parts) > MAP_MAX_POINTS:
-            # keep the per-layer budgets intact by trimming the feature layer first
-            budget = max(0, MAP_MAX_POINTS - len(floor))
-            feature = feature[:budget]
-            parts = [part for part in (floor, feature) if len(part)]
-        points = np.vstack(parts) if parts else np.zeros((0, 3), dtype=np.float32)
+
+        if map_id != self._cloud_map:
+            self._reset_cloud(map_id)
+        empty = np.empty((0, 3), dtype="<f4")
+        if source == "empty":
+            return empty, empty, []
+        with self.nodes.lock:
+            samples = dict(self.nodes.map_cloud_samples)
+        now = time.time()
+        fresh = {k: (stamp, pts) for k, (stamp, pts) in samples.items()
+                 if self._cloud_since < stamp and 0 <= now - stamp < 1.5 and len(pts)}
+        scans = [pts for _, pts in fresh.values()]
+        live = np.vstack(scans) if scans else empty
+        if not map_id:
+            return live, empty, sorted(fresh)
+        path = self.cloud_dir / f"{int(map_id)}.sqlite3"
+        recording = self._recording_map == map_id and not self.controlled_spatial._map_requires_relocalization
+        changed = {k: pts for k, (stamp, pts) in fresh.items()
+                   if recording and stamp > self._cloud_stamps.get(k, 0) and len(pts)}
+        if changed or (self._saved_cloud is None and path.is_file()):
+            self.cloud_dir.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("CREATE TABLE IF NOT EXISTS voxels (x INTEGER, y INTEGER, z INTEGER, UNIQUE(x,y,z))")
+                if changed:
+                    cells = np.unique(np.rint(np.vstack(list(changed.values())) / 0.05).astype("int64"), axis=0)
+                    db.executemany("INSERT OR IGNORE INTO voxels VALUES (?,?,?)", cells.tolist())
+                    db.execute("DELETE FROM voxels WHERE rowid IN "
+                               "(SELECT rowid FROM voxels ORDER BY rowid DESC LIMIT -1 OFFSET 60000)")
+                rows = db.execute("SELECT x,y,z FROM voxels ORDER BY rowid").fetchall()
+            self._saved_cloud = np.asarray(rows, dtype="<f4").reshape(-1, 3) * 0.05
+            self._cloud_stamps.update((k, fresh[k][0]) for k in changed)
+        if self._saved_cloud is None:
+            self._saved_cloud = empty
+        return live, self._saved_cloud, sorted(fresh)
+
+    def _cloud_action(self, action, args):
+        _require("map_id" not in args and "map_name" not in args, "点云操作仅使用当前工作地图")
+        if action == "set_3d_recording":
+            enabled = args.get("enabled")
+            _require(type(enabled) is bool, "enabled 必须为 true 或 false")
+            if not enabled:
+                with self._view_lock:
+                    self._recording_map = None
+                return {"recording": False}
+        # Serialize map-changing controlled_spatial commands with destructive
+        # actions; the selected map comes exclusively from the robot.
+        with self.controlled_spatial._nav_lock:
+            map_id = self._live_working_map()
+            _require(map_id is not None, "请先用 controlled_spatial 的 load_map 加载工作地图")
+            with self._view_lock:
+                if map_id != self._cloud_map:
+                    self._reset_cloud(map_id)
+                if action == "clear_3d_cloud":
+                    _require(self._recording_map != map_id, "请先用 set_3d_recording 关闭录制")
+                    (self.cloud_dir / f"{map_id}.sqlite3").unlink(missing_ok=True)
+                    self._saved_cloud = None
+                else:
+                    _require(not self.controlled_spatial._map_requires_relocalization,
+                             "请先用 controlled_spatial 的 load_map 重新加载地图")
+                    self._recording_map = map_id
+                    self._cloud_since = time.time()
+                self._last_frame_id = self._request_id
+        if action == "set_3d_recording":
+            self.start()
+            return {"recording": True, "map_id": map_id}
+        return {"cleared_map_id": map_id, **self._refresh_map()}
+
+    def _encode_payload(self, data, map_id, tags, source, layers, trajectory, clouds):
+        import numpy as np
+        floor, feature, resolution, markers = layers
+        obstacles = np.asarray(data.get("obstacles", []), dtype=np.float32).reshape(-1, 3)
+        floor = floor[:MAP_FLOOR_POINTS]
+        feature = feature[:MAP_FEATURE_POINTS]
+        trail = np.asarray(trajectory, dtype=np.float32).reshape(-1, 3)
+        markers = markers[:MAP_MAX_POINTS - len(floor) - len(feature) - len(obstacles) - len(trail)]
+        live, saved, sensors = clouds
+        # Reserve space for real XYZ measurements even on a dense base grid.
+        room = MAP_MAX_POINTS - len(feature) - len(markers) - len(trail) - len(obstacles)
+
+        def sample(values, limit):
+            if len(values) <= limit:
+                return values
+            return values[np.linspace(0, len(values) - 1, limit, dtype=np.intp)]
+
+        floor = sample(floor, max(room // 3, room - len(live) - len(saved)))
+        room -= len(floor)
+        live = sample(live, min(room, 10000))
+        saved_view = sample(saved, room - len(live))
+        points = np.vstack((floor, feature, markers, trail, obstacles, live, saved_view)).astype("<f4", copy=False)
+        robot = data.get("robot")
+        x, y, yaw = robot if robot is not None else (0.0, 0.0, 0.0)
+        stats = {"source": source, "grid_points": len(floor) + len(feature),
+                 "dynamic_obstacle_points": len(obstacles), "trajectory_points": len(trail),
+                 "pose_source": data.get("pose_source", "cur_pos" if robot is not None else None)}
+        stats.update(head_cloud_points=len(saved), head_recording_enabled=self._recording_map is not None,
+                     live_cloud_points=len(live), cloud_sources=sensors,
+                     occupied_grid_points=len(feature), lidar_hit_points=len(obstacles))
+        stats["robot"] = {"x": x, "y": y, "yaw": yaw, "pose_available": robot is not None}
         meta = {
             "version": 3,
-            "active_map": data.get("map_id", self.map_id) if isinstance(data, dict) else self.map_id,
-            "robot": {"x": 0.0, "y": 0.0, "yaw": 0.0, "pose_available": False},
+            "active_map": map_id,
             "maps": [],
-            "tags": [],
+            "tags": tags,
             "boundary": None,
             "artifacts": {"walls": [], "tracks": [], "areas": {}},
-            "trajectory_points": 0,
-            "laser_points": 0,
-            "grid_points": int(len(points)),
+            "laser_points": len(obstacles),
+            **stats,
             "floor_points": int(len(floor)),
             "feature_points": int(len(feature)),
-            "resolution": float(data.get("resolution") or 0.05) if isinstance(data, dict) else 0.05,
-            "head_cloud_points": 0,
-            "head_recording_enabled": False,
+            "resolution": resolution,
         }
         raw_meta = json.dumps(meta, ensure_ascii=False).encode()
-        payload = struct.pack("<fffBI", 0.0, 0.0, 0.0, 7, len(points)) + points.tobytes()
+        # The canvas rotates the cone by the negative of the header angle on
+        # its Y axis, so its header uses clockwise angles. Metadata uses map yaw.
+        flags = 7 | (0x08 if source == "empty" else 0)  # Explicitly clear the canvas robot on empty frames.
+        payload = struct.pack("<fffBI", x, y, -yaw, flags, len(points)) + points.tobytes()
         payload += struct.pack("<I", len(raw_meta)) + raw_meta
-        return payload
+        return payload, stats
 
-    def publish_map(self, response):
-        """Encode + publish one sensor/mapping frame from a Get2DWholeMap response."""
+    def publish_map(self, response, *, map_id=None, tags=(), request_id=None, warning=None, source="saved",
+                    record_pose=True):
+        """Encode and publish a live or saved sensor/mapping frame."""
         data = (response or {}).get("data") or {}
         if not isinstance(data, dict):
             data = {}
-        now = time.monotonic()
-        if self._last_publish is not None and now - self._last_publish < MAP_PUBLISH_INTERVAL:
-            return False
-        self._last_publish = now
+        if map_id is None and request_id is None:
+            map_id = data.get("map_id")
+        import numpy as np
         from std_msgs.msg import UInt8MultiArray
-        out = UInt8MultiArray()
-        out.data = array("B", self._encode_payload(data))
-        self.pub.publish(out)
+
+        layers = (*self._grid_layers(data, np), self._tag_points(tags, np))
+        with self._view_lock:
+            if request_id is not None and request_id <= self._last_frame_id:
+                return False
+            now = time.monotonic()
+            if (request_id is None and self._last_publish is not None
+                    and now - self._last_publish < MAP_PUBLISH_INTERVAL):
+                return False
+            trajectory = self._trajectory
+            if source == "empty" or map_id != self._last_frame.get("map_id"):
+                trajectory = ()
+            pose = data.get("robot")
+            if record_pose and source != "empty" and pose is not None:
+                x, y, _ = pose
+                if math.isfinite(x) and math.isfinite(y) and (
+                        not trajectory or math.dist((x, y), trajectory[-1][:2]) > 0.025):
+                    trajectory = (*trajectory, (x, y, 0.16))[-MAP_TRAJECTORY_POINTS:]
+            clouds = self._cloud_layers(map_id, source)
+            payload, stats = self._encode_payload(data, map_id, tags, source, layers, trajectory, clouds)
+            out = UInt8MultiArray()
+            out.data = array("B", payload)
+            self.pub.publish(out)
+            self._trajectory = trajectory
+            self._last_publish = now
+            self._last_frame = {**stats, "map_id": map_id}
+            if request_id is not None:
+                self._last_frame_id = request_id
+                self._last_error = warning
         return True
 
     def dispatch(self, action, args):
@@ -5026,22 +6637,23 @@ class SpatialMapPlugin:
         # dragging the card off stops the periodic Get2DWholeMap pulls, dragging
         # it back on restarts them.
         if action == "start":
-            if not self._running:
-                self.start()
-            return {"state": "running" if self._running else "idle"}
+            self.start()
+            return {"state": "ready"}
         if action == "stop":
-            if self._running:
-                self.stop()
-            return {"state": "running" if self._running else "idle"}
+            self.stop()
+            return {"state": "idle"}
         if action == "info":
             # Agent Core 用 info 推断可订阅主题：与静态 topic_out 声明一致。
-            return {"state": "running" if self._running else "idle",
-                    "topic_out": [{"topic": self.topic, "format": "sensor/mapping"}],
-                    "topic": self.topic, "map_id": self.map_id}
-        if action == "refresh":
-            response = self.nodes.rpc.get_2d_whole_map(int(args.get("map_id", self.map_id)))
-            published = self.publish_map(response)
-            return {"state": "running", "topic": self.topic, "published": published}
+            with self._view_lock:
+                return {"state": "ready" if self._running else "idle",
+                        "topic_out": [{"topic": self.topic, "format": "sensor/mapping"}],
+                        "topic": self.topic, "map_id": None, "last_error": self._last_error,
+                        **self._last_frame, "head_recording_enabled": self._recording_map is not None}
+        if action in ("set_3d_recording", "clear_3d_cloud"):
+            return self._cloud_action(action, args)
+        if action in ("refresh", "clear_trajectory"):
+            result = self._refresh_map(clear_trajectory=action == "clear_trajectory")
+            return {"state": "ready" if self._running else "idle", "topic": self.topic, **result}
         raise ValueError(f"spatial_map: unknown action {action!r}")
 
 
@@ -5092,14 +6704,29 @@ def build_plugins(config, namespace, ros2):
         plugins["battery"] = BatteryPlugin(nodes)
     if enabled("estop"):
         plugins["estop"] = EstopPlugin(nodes)
-    if enabled("mc_mode"):
-        plugins["mc_mode"] = McModePlugin(nodes)
+    if enabled("vision_capture"):
+        from vision_capture import FRAME_KEY, VisionCapturePlugin
+        stream = FRAME_KEY.replace("camera_", "", 1)
+        if f"camera_{stream}" in nodes.streams:
+            # 录像在核心域（domain 42）订阅相机与 mic：/agibot_a3/ 下的话题都在
+            # 那里，所以把 executor_core 交给卡片。
+            plugins["vision_capture"] = VisionCapturePlugin(
+                nodes, plugins_cfg.get("vision_capture", {}),
+                executor=getattr(ros2, "executor_core", None))
+        else:
+            # 卡片读的是相机镜像的缓存；相机流没选中就永远拍不到。启动时明说，
+            # 不要让每次 capture_photo 在运行期空转 CAMERA_UNAVAILABLE。
+            print(f"[vision_capture] disabled: camera stream {stream} not selected",
+                  flush=True)
     # loco/waist_control/face_play publish RosMsgWrapper commands and are withheld
     # (not just broken at dispatch) when ros2_plugin_proto is absent — degraded
     # startup must expose no half-working command tools (5th PR review).
     wrapper_cmds = nodes.wrapper_available
     if enabled("loco") and wrapper_cmds:
         plugins["loco"] = LocoPlugin(nodes)
+    if enabled("mc_mode"):
+        # mc_mode brings loco to a stop before any posture switch.
+        plugins["mc_mode"] = McModePlugin(nodes, loco=plugins.get("loco"))
     if enabled("arm_control"):
         plugins["arm_control"] = ArmControlPlugin(nodes)
     if enabled("hand_control"):
@@ -5133,7 +6760,8 @@ def build_plugins(config, namespace, ros2):
     if enabled("controlled_spatial"):
         plugins["controlled_spatial"] = ControlledSpatialPlugin(nodes)
     if enabled("spatial_map"):
-        plugins["spatial_map"] = SpatialMapPlugin(nodes, namespace)
+        controlled_spatial = plugins.get("controlled_spatial") or ControlledSpatialPlugin(nodes)
+        plugins["spatial_map"] = SpatialMapPlugin(nodes, namespace, controlled_spatial)
     if enabled("auto_charging"):
         plugins["auto_charging"] = AutoChargingPlugin(nodes)
     return plugins
