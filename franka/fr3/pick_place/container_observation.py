@@ -1,4 +1,5 @@
 """Prepare optional task candidates from the same snapshot as observe."""
+import cv2
 import numpy as np
 
 from .alignment import decode_depth
@@ -34,6 +35,31 @@ def unique_detections(objects):
     return unique
 
 
+def _same_opening(first, second):
+    x, y, w, h = first['bbox']
+    a, b, u, v = second['bbox']
+    intersection = max(0, min(x + w, a + u) - max(x, a)) * max(0, min(y + h, b + v) - max(y, b))
+    if intersection < .90 * (w * h + u * v - intersection):
+        return False
+    if abs(first['measured_rim_height_mm'] - second['measured_rim_height_mm']) > 5:
+        return False
+
+    # Compare the actual openings as well as their bounding rectangles.
+    origin = np.array([min(x, a), min(y, b)], dtype=np.int32)
+    shape = (max(y + h, b + v) - origin[1] + 1, max(x + w, a + u) - origin[0] + 1)
+    masks = []
+    for geometry in (first, second):
+        mask = np.zeros(shape, dtype=np.uint8)
+        cv2.fillPoly(mask, [np.asarray(geometry['opening_boundary_px'], dtype=np.int32) - origin], 1)
+        masks.append(mask)
+    return np.count_nonzero(masks[0] & masks[1]) >= .85 * np.count_nonzero(masks[0] | masks[1])
+
+
+def _rim_quality(geometry):
+    return (sum(count > 0 for count in geometry['coverage'].values()),
+            geometry['valid_rim_fraction'], -geometry['plane_residual_p95_mm'])
+
+
 def measured_openings(observation, scene, handeye, objects, depth):
     height, width = depth.shape
     containers = []
@@ -44,9 +70,16 @@ def measured_openings(observation, scene, handeye, objects, depth):
             geometry = measure(observation, scene, handeye, item['position'], depth=depth)
         except ValueError:
             continue
-        if _inside_opening_depth(observation, geometry, depth, handeye):
-            if not any(old['bbox'] == geometry['bbox'] for _, old in containers):
-                containers.append((item, geometry))
+        if not _inside_opening_depth(observation, geometry, depth, handeye):
+            continue
+        for index, (representative, seen) in enumerate(containers):
+            if _same_opening(seen, geometry):
+                # Keep the original detection identity, but use the better rim.
+                if _rim_quality(geometry) > _rim_quality(seen):
+                    containers[index] = (representative, geometry)
+                break
+        else:
+            containers.append((item, geometry))
     return containers
 
 
@@ -78,7 +111,6 @@ def summarize(observation, objects, handeye):
     if not containers:
         return dict(container_status='opening_unconfirmed', container=None, pick_candidates=[])
 
-    import cv2
     normal = np.asarray(scene['table_normal_base'])
     table = np.asarray(scene['table_point_base_mm'])
     axis = np.cross(normal, [0., 0., 1.])

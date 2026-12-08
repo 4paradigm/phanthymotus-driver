@@ -36,27 +36,28 @@ def resolve_placement(observation, scene, handeye, options, depth):
         pixel = (np.asarray(position) + 1) * [width, height] / 2
 
     objects = unique_detections(observation['result'].get('objects', ()))
-    # Absolute requests can use a point in the opening even when VOP missed it.
-    # For relative requests the table projection may be offset from the rim.
-    hint = dict(position=position, bbox_area_px2=0)
-    if np.all(np.abs(position) <= 1):
-        objects.append(hint)
-    openings = measured_openings(observation, scene, handeye, objects, depth)
+    fallback = [dict(position=position, bbox_area_px2=0)] if np.all(np.abs(position) <= 1) else []
     matches, near_boundary = [], False
-    for _, geometry in openings:
-        bx, by, bw, bh = geometry['bbox']
-        if displacement is None:
-            inside = cv2.pointPolygonTest(np.asarray(geometry['opening_boundary_px'], np.float32),
-                                          tuple(pixel), False) >= 0
-            near_boundary |= bx - 3 <= pixel[0] <= bx + bw + 3 and by - 3 <= pixel[1] <= by + bh + 3
-        else:
-            goal_xy = tuple(desired @ axes)
-            inner = (np.asarray(geometry['opening_boundary_base_mm']) @ axes).astype(np.float32)
-            outer = (np.asarray(geometry['outer_boundary_base_mm']) @ axes).astype(np.float32)
-            inside = cv2.pointPolygonTest(inner, goal_xy, False) >= 0
-            near_boundary |= cv2.pointPolygonTest(outer, goal_xy, True) >= -3
-        if inside:
-            matches.append(geometry)
+    for candidates in (objects, fallback):
+        if not candidates:
+            continue
+        for _, geometry in measured_openings(observation, scene, handeye, candidates, depth):
+            bx, by, bw, bh = geometry['bbox']
+            if displacement is None:
+                inside = cv2.pointPolygonTest(np.asarray(geometry['opening_boundary_px'], np.float32),
+                                              tuple(pixel), False) >= 0
+                near_boundary |= bx - 3 <= pixel[0] <= bx + bw + 3 and by - 3 <= pixel[1] <= by + bh + 3
+            else:
+                goal_xy = tuple(desired @ axes)
+                inner = (np.asarray(geometry['opening_boundary_base_mm']) @ axes).astype(np.float32)
+                outer = (np.asarray(geometry['outer_boundary_base_mm']) @ axes).astype(np.float32)
+                inside = cv2.pointPolygonTest(inner, goal_xy, False) >= 0
+                near_boundary |= cv2.pointPolygonTest(outer, goal_xy, True) >= -3
+            if inside:
+                matches.append(geometry)
+        # Preserve any rim or ambiguous result from the measured detections.
+        if matches or near_boundary:
+            break
     if len(matches) == 1:
         geometry = matches[0]
         if displacement is not None:

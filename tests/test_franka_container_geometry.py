@@ -75,6 +75,52 @@ class ContainerGeometryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'lacks reliable tabletop depth'):
             resolve_placement(obs, scene, eye, dict(target_position=[.7, -.8]), depth)
 
+    def test_confirmed_opening_does_not_search_again_from_the_destination(self):
+        from unittest.mock import patch
+        from franka.fr3.pick_place.container_observation import measured_openings
+        from franka.fr3.pick_place.placement_detection import resolve_placement
+
+        obs, scene, eye, depth = self.fixture()
+        detected = dict(name='box', position=[0, 0], bbox_area_px2=22400)
+        obs['result']['objects'] = [detected]
+        destination = dict(target_position=[.006, -.01])
+        opening = measure(obs, scene, eye, detected['position'], depth=depth)
+        duplicate = dict(opening, bbox=[81, 50, 160, 140])
+        replies = [[(detected, opening)], [(destination, duplicate)]]
+        with patch('franka.fr3.pick_place.placement_detection.measured_openings', side_effect=replies) as scan:
+            result = resolve_placement(obs, scene, eye, destination, depth)
+        self.assertEqual(result['placement_mode'], 'container')
+        scan.assert_called_once_with(obs, scene, eye, [detected], depth)
+
+        obs['result']['objects'] = []
+        with patch('franka.fr3.pick_place.placement_detection.measured_openings', wraps=measured_openings) as scan:
+            result = resolve_placement(obs, scene, eye, destination, depth)
+        self.assertEqual(result['placement_mode'], 'container')
+        self.assertEqual(scan.call_args.args[3], [dict(position=destination['target_position'], bbox_area_px2=0)])
+
+    def test_nearly_identical_openings_are_merged_without_merging_distinct_ones(self):
+        from unittest.mock import patch
+        from franka.fr3.pick_place.container_observation import measured_openings
+
+        obs, scene, eye, depth = self.fixture()
+        box, orange, other, taller = [dict(position=[i / 10, 0]) for i in range(4)]
+        opening = measure(obs, scene, eye, [0, 0], depth=depth)
+        points = np.asarray(opening['opening_boundary_px'])
+        x, y, w, h = opening['bbox']
+        duplicate = dict(opening, bbox=[x - 1, y, w + 1, h],
+                         opening_boundary_px=(points + [1, 0]).tolist(),
+                         measured_rim_height_mm=opening['measured_rim_height_mm'] + 1,
+                         valid_rim_fraction=opening['valid_rim_fraction'] + .001)
+        distinct = dict(opening, bbox=[x + 120, y, w, h],
+                        opening_boundary_px=(points + [120, 0]).tolist())
+        different_height = dict(opening, measured_rim_height_mm=opening['measured_rim_height_mm'] + 12)
+        with patch('franka.fr3.pick_place.container_observation.measure',
+                   side_effect=[opening, duplicate, distinct, different_height]), \
+             patch('franka.fr3.pick_place.container_observation._inside_opening_depth', return_value=True):
+            result = measured_openings(obs, scene, eye, [box, orange, other, taller], depth)
+
+        self.assertEqual(result, [(box, duplicate), (other, distinct), (taller, different_height)])
+
     def test_missing_center_depth_does_not_prevent_rim_fit(self):
         result=self.estimate(change=lambda d:d.__setitem__((slice(110,130),slice(150,170)),0))
         self.assertAlmostEqual(result['measured_rim_height_mm'],45.)
