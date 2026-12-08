@@ -30,7 +30,7 @@ cards:
   - { name: native_motion_status,  type: sensor }
   - { name: native_device_status,  type: sensor }
   - { name: native_basic_status,   type: sensor }
-  - { name: errors,                type: sensor }
+  - { name: diagnostics,                type: sensor }
   - { name: capabilities,          type: sensor }
   - { name: ros_graph,             type: sensor }
   - { name: motion_events,         type: sensor }
