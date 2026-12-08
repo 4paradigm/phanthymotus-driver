@@ -5,7 +5,7 @@ FROM ${ROS_BASE_IMAGE}
 WORKDIR /driver
 # The base image's apt source (mirrors.tencentyun.com) only resolves inside Tencent Cloud;
 # same override as deep_robotics/s10_pro and chasing/qianjiao_p200_pro.
-ARG UBUNTU_MIRROR=https://ports.ubuntu.com/ubuntu-ports
+ARG UBUNTU_MIRROR=http://ports.ubuntu.com/ubuntu-ports
 RUN find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
     -exec sed -i -e "s|https\?://mirrors.tencentyun.com/ubuntu-ports|${UBUNTU_MIRROR}|g" {} + \
     && apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 \

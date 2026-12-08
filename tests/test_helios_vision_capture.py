@@ -1,6 +1,9 @@
+from contextlib import nullcontext
 from io import BytesIO
+import json
 from pathlib import Path
 import shutil
+import ssl
 import subprocess
 import sys
 import threading
@@ -11,6 +14,7 @@ import pytest
 
 from common.vendor_runtime import DriverBundle
 from rokae.helios.camera_capture import SOURCES, CameraCapture, CameraSources
+from rokae.helios import vision_capture
 from rokae.helios.vision_capture import DATA_DIR, VisionCapture
 
 
@@ -224,6 +228,33 @@ def test_plain_core_recordings_release_on_last_card_stop(camera_rig, tmp_path):
         assert all(worker.snapshot()["state"] == "idle" for _, worker in workers)
     finally:
         card.stop()
+
+
+@pytest.mark.parametrize("core_url", [
+    "https://127.0.0.1:15678",
+    "https://localhost:15678/",
+    "https://helios-core:15678",
+])
+def test_acp_uses_core_tls_policy_for_configured_url(core_url, monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_CORE_URL", core_url)
+    received = []
+
+    def complete(request, *, timeout, context):
+        assert context.check_hostname is False
+        assert context.verify_mode == ssl.CERT_NONE
+        assert timeout == 3
+        received.append((request.full_url, json.loads(request.data)))
+        return nullcontext()
+
+    monkeypatch.setattr(vision_capture, "urlopen", complete)
+    card = VisionCapture(CameraSources({}), folder=tmp_path)
+    result = {"state": "recorded", "channel_reply_path": "/work/resource/images/clip.mp4"}
+    card.notify({"id": "capture-job"}, result)
+    (url, payload), = received
+    assert url == core_url.rstrip("/") + "/api/acp/complete"
+    assert payload["action_id"] == "capture-job"
+    assert payload["status"] == "completed"
+    assert payload["result"] == result
 
 
 def test_attachment_paths_follow_persistent_mount(monkeypatch):

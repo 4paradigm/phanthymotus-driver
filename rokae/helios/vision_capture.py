@@ -268,7 +268,11 @@ class VisionCapture:
         payload = {"action_id": job["id"], "tool": self.TOOL_NAME, "ts": time.time(), "result": result,
                    "status": {"recorded": "completed", "cancelled": "cancelled"}.get(result["state"], "error")}
         try:
-            context = ssl._create_unverified_context() if url == "https://127.0.0.1:15678" else None
+            # Core uses a self-signed certificate, including when its address is
+            # overridden in deployment. Match the driver registration TLS policy.
+            context = ssl.create_default_context()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
             with urlopen(Request(url + "/api/acp/complete", json.dumps(payload).encode(),
                                  {"Content-Type": "application/json"}), timeout=3, context=context):
                 pass
