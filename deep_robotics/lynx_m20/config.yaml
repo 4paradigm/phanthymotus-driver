@@ -27,3 +27,8 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+thermal_camera:
+  enabled: false
+  host: null
+  rtsp_url_file: /run/secrets/m20_thermal_camera_rtsp_url
