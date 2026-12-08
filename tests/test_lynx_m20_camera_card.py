@@ -315,6 +315,57 @@ class PluginTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plugin.dispatch("info", {"_tool_name": "camera_left"})
 
+    def test_start_and_stop_are_lane_specific(self):
+        """画布上两路是两张卡：启动一路不能顺带拉起另一路。"""
+        plugin, _ = self.make_plugin()
+        plugin._popen = lambda *a, **kw: FakeProcess([jpeg(640, 480)])
+        try:
+            plugin.dispatch("start", {"_tool_name": "camera_front"})
+            self.assertIsNotNone(plugin._states["camera_front"]["thread"])
+            self.assertIsNone(plugin._states["camera_rear"]["thread"])
+            self.assertEqual("running", plugin.dispatch("info", {"_tool_name": "camera_front"})["state"])
+            self.assertEqual("idle", plugin.dispatch("info", {"_tool_name": "camera_rear"})["state"])
+        finally:
+            plugin.stop()
+
+    def test_stopping_one_lane_leaves_the_other_running(self):
+        plugin, _ = self.make_plugin()
+        plugin._popen = lambda *a, **kw: FakeProcess([jpeg(640, 480)])
+        try:
+            plugin.start()
+            rear_thread = plugin._states["camera_rear"]["thread"]
+            self.assertIsNotNone(rear_thread)
+            self.assertEqual({"state": "idle"}, plugin.dispatch("stop", {"_tool_name": "camera_front"}))
+            self.assertIsNone(plugin._states["camera_front"]["thread"])
+            # 停前视不能把后视的 ffmpeg 一起杀掉。
+            self.assertIs(rear_thread, plugin._states["camera_rear"]["thread"])
+            self.assertTrue(rear_thread.is_alive(), "后视应仍在取流")
+        finally:
+            plugin.stop()
+
+    def test_spawn_failure_can_be_retried(self):
+        """一次 spawn 失败留下的死线程不能让这一路永久失效。"""
+        plugin, _ = self.make_plugin()
+        attempts = []
+
+        def popen(*args, **kwargs):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise OSError("spawn failed")
+            return FakeProcess([jpeg(640, 480)])
+
+        plugin._popen = popen
+        try:
+            plugin.start_lanes(["camera_front"])
+            self.assertTrue(wait_for(
+                lambda: plugin.dispatch("info", {"_tool_name": "camera_front"})["last_error"] is not None))
+            plugin.start_lanes(["camera_front"])
+            self.assertTrue(wait_for(
+                lambda: plugin.dispatch("info", {"_tool_name": "camera_front"})["frames"] >= 1),
+                "重试后应恢复出帧")
+        finally:
+            plugin.stop()
+
     def test_oversized_options_reject_at_construction(self):
         with self.assertRaises(ValueError):
             m20.M20CameraPlugin(FakeNodes(), {"fps": 60})

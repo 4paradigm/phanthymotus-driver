@@ -396,7 +396,6 @@ class M20CameraPlugin:
             self.sources[lane] = {"url": url, "topic": f"/{nodes.namespace}/lynx_m20/{lane}"}
         self.topics = {lane: item["topic"] for lane, item in self.sources.items()}
         self.declaration_config = dict((options or {}).get("camera_info") or {})
-        self._generation = 0
         self._lock = threading.Lock()
         self._states = {lane: self._new_state() for lane in camera_spec.LANES}
         self._publishers = {}
@@ -407,6 +406,9 @@ class M20CameraPlugin:
     def _new_state():
         return {
             "thread": None, "process": None, "stop": threading.Event(),
+            # 用显式标志而不是 thread.is_alive()：线程退出前的那一瞬间 is_alive()
+            # 仍为真，会让「重试启动」被误判成「已经在跑」而永久跳过这一路。
+            "running": False,
             "frames": 0, "restarts": 0, "width": None, "height": None,
             "last_frame_bytes": None, "last_frame_at": None,
             "last_error": None, "last_error_at": None,
@@ -422,36 +424,50 @@ class M20CameraPlugin:
 
     # ── 生命周期 ────────────────────────────────────────────────────────────
     def start(self):
-        with self._lock:
-            self._generation += 1
-            generation = self._generation
-            for lane in camera_spec.LANES:
-                if self._states[lane]["thread"] is not None:
-                    continue
-                state = self._new_state()
-                self._states[lane] = state
-                # 没有 ffmpeg 的镜像里，取流必然失败；start 仍成功，错误写在 info 的
-                # last_error 上，让画布显示原因而不是整张卡启动失败。
-                has_ffmpeg = self._which_ffmpeg()
-                if not has_ffmpeg:
-                    state["last_error"] = "ffmpeg not found in PATH; image/jpeg output unavailable"
-                    state["last_error_at"] = time.time()
-                    continue
-                thread = threading.Thread(
-                    target=self._stream_loop,
-                    args=(lane, self.sources[lane]["url"], generation, state),
-                    daemon=True,
-                    name=f"m20-camera-{lane}",
-                )
-                state["thread"] = thread
-                thread.start()
+        self.start_lanes(list(self.sources))
         return {"state": "running"}
 
     def stop(self):
+        self.stop_lanes(list(self.sources))
+        return {"state": "idle"}
+
+    def start_lanes(self, lanes):
+        """按 lane 启动。画布上 camera_front / camera_rear 是两张卡，
+        单独 start 一路不能顺手把另一路也拉起来。"""
         with self._lock:
-            self._generation += 1
-            states = list(self._states.values())
-            for state in states:
+            for lane in lanes:
+                self._spawn_locked(lane)
+        return {"state": "running"}
+
+    def _spawn_locked(self, lane):
+        state = self._states[lane]
+        if state["running"]:
+            return                      # 已经在跑，幂等
+        if state["thread"] is not None:
+            # 上一轮已退出（spawn 失败或被停）：不能因为 thread 非 None 就跳过这一路。
+            state["stop"].set()
+        fresh = self._new_state()
+        self._states[lane] = fresh
+        # 没有 ffmpeg 的镜像里取流必然失败；start 仍成功，原因写进 info 的
+        # last_error，让画布显示原因而不是整张卡启动失败。
+        if not self._which_ffmpeg():
+            fresh["last_error"] = "ffmpeg not found in PATH; image/jpeg output unavailable"
+            fresh["last_error_at"] = time.time()
+            return
+        fresh["running"] = True
+        thread = threading.Thread(
+            target=self._stream_loop,
+            args=(lane, self.sources[lane]["url"], fresh),
+            daemon=True,
+            name=f"m20-camera-{lane}",
+        )
+        fresh["thread"] = thread
+        thread.start()
+
+    def stop_lanes(self, lanes):
+        with self._lock:
+            states = [(lane, self._states[lane]) for lane in lanes]
+            for _, state in states:
                 state["stop"].set()
                 process = state["process"]
                 if process is not None and process.poll() is None:
@@ -459,12 +475,16 @@ class M20CameraPlugin:
                         process.terminate()
                     except OSError:
                         pass
-            for state in states:
+            for lane, state in states:
                 thread = state["thread"]
                 if thread is not None and thread is not threading.current_thread():
                     thread.join(timeout=2)
-            self._states = {lane: self._new_state() for lane in camera_spec.LANES}
+                self._states[lane] = self._new_state()
         return {"state": "idle"}
+
+    def _lane_alive(self, lane, state):
+        """这一路的取流线程是否仍是当前那一份（per-lane generation）。"""
+        return not state["stop"].is_set() and self._states.get(lane) is state
 
     @staticmethod
     def _which_ffmpeg():
@@ -472,7 +492,15 @@ class M20CameraPlugin:
         return shutil.which("ffmpeg")
 
     # ── 取流 ────────────────────────────────────────────────────────────────
-    def _stream_loop(self, lane, url, generation, state):
+    def _stream_loop(self, lane, url, state):
+        try:
+            self._pump(lane, url, state)
+        finally:
+            # 线程无论怎么退出（被停、spawn 失败、异常），都要把 running 放下，
+            # 否则下一次 start 会把这一路当成「还在跑」而永远不重启。
+            state["running"] = False
+
+    def _pump(self, lane, url, state):
         while not state["stop"].is_set():
             process = None
             try:
@@ -494,13 +522,16 @@ class M20CameraPlugin:
                     chunk = process.stdout.read(65536)
                     if not chunk:
                         break
-                    if generation != self._generation:
+                    if not self._lane_alive(lane, state):
                         return
                     for frame in splitter.feed(chunk):
-                        if generation != self._generation or state["stop"].is_set():
+                        if not self._lane_alive(lane, state):
                             return
                         self._publish(lane, state, frame)
             except OSError as exc:
+                # 先把这一轮标成结束、再写错误原因。顺序反了会留下一个窗口：外部
+                # 已经看到 last_error、却还被 running 挡着，重试被当成幂等调用吞掉。
+                state["running"] = False
                 self._record_error(lane, state, f"ffmpeg spawn failed: {exc}")
                 return
             finally:
@@ -617,17 +648,22 @@ class M20CameraPlugin:
         name = args.get("_tool_name")
         if name is not None and name not in self.sources:
             raise ValueError(f"unknown camera card {name!r}; expected one of {sorted(self.sources)}")
+        lane = name if name in self.sources else None
+        lanes = [lane] if lane else list(self.sources)
         if action == "start":
-            return self.start()
+            # 画布上两路是两张卡：只 start/stop 被点的那一路，另一路继续出流。
+            return self.start_lanes(lanes)
         if action == "stop":
-            return self.stop()
+            return self.stop_lanes(lanes)
         if action == "info":
-            lane = name or next(iter(self.sources))
-            return self._status(lane)
-        if name is None:
-            return {"state": "running" if any(s["thread"] for s in self._states.values()) else "idle",
+            return self._status(lane or next(iter(self.sources)))
+        if lane is None:
+            return {"state": "running" if self._any_alive() else "idle",
                     "lanes": len(self.sources)}
-        return self._status(name)
+        return self._status(lane)
+
+    def _any_alive(self):
+        return any(state["thread"] is not None for state in self._states.values())
 
 
 class M20MotionPlugin:
