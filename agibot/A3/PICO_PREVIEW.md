@@ -82,6 +82,8 @@ docker run --rm --network none --entrypoint /bin/bash <本项目镜像> -lc \
 
 ### 专用协调进程
 
+ROS桥接子进程的JSON事件现在使用独立继承的socket，不再复用stdout。serve入口在导入ROS前安装logsafe，并设RCUTILS_LOGGING_USE_STDOUT=0；stdout/stderr只作为普通日志，Python日志受原子行保护。JSON发送仍有专用锁与128KiB单包边界，不经过logsafe的日志截断。ROS或原生库即使写stdout，也无法写入协议socket；非法协议记录仍故障退出，不静默跳过或自动重启。数值子进程入口也安装logsafe，其JSON原本即使用独立socket。
+
 `device.py` 现在注册 `TeleopProcessCard`，实现 `PREFIX` 和 `(plugin_config, namespace, executor)` 构造接口。通用 A3 主进程仅保留低频 MCP 生命周期/状态代理，不在其中加载运动学、接收 PICO 帧或计算 FK。标准参数被保存供框架识别；当前只支持固定的单设备预览协议，不新增可配置任意 topic 或硬件控制选项。
 
 画布 start 才启动专用协调进程；此前的 TeleopPreviewCard 作为其内部运行时，承载会话、反馈/FK、IK结果消费、参考安装及调度线程。它再启动域42/232桥接和数值子进程。MCP父代理与协调器使用本地有界JSON socket，原始时效/代次门槛保持不变。info新增coordinator_pid，timing_trace全部来自协调进程，不混入通用驱动的时钟统计。

@@ -401,7 +401,9 @@ class BridgeTests(unittest.TestCase):
                 def destroy_node(self):
                     pass
             ros = types.ModuleType("rclpy")
-            ros.init = ros.shutdown = lambda: None
+            setup = []
+            ros.init = lambda: setup.append("ros_init")
+            ros.shutdown = lambda: None
             ros.ok = lambda: False
             node = types.ModuleType("rclpy.node")
             node.Node = Node
@@ -414,8 +416,11 @@ class BridgeTests(unittest.TestCase):
             sensors.JointState = type("JointState", (), {})
             with patch.dict(sys.modules, {"rclpy": ros, "rclpy.node": node, "rclpy.qos": qos,
                                          "std_msgs.msg": std, "sensor_msgs.msg": sensors}), \
-                    patch("sys.stdin", io.StringIO("")), contextlib.redirect_stdout(io.StringIO()):
-                serve(role)
+                    patch("sys.stdin", io.StringIO("")), contextlib.redirect_stdout(io.StringIO()), \
+                    patch("common.logsafe.install", side_effect=lambda **kw: setup.append(("logsafe", kw))):
+                protocol = types.SimpleNamespace(sendall=lambda data: json.loads(data))
+                serve(role, protocol)
+            self.assertEqual(setup, [("logsafe", {"check_fd": False}), "ros_init"])
             self.assertEqual(pubs, ["/teleop/state"] if role == "core" else [])
             self.assertEqual(subs, ["/teleop/command"] if role == "core" else [
                 "/motion/control/arm_joint_state", "/motion/control/waist_joint_state"])

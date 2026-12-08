@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import socket
 import subprocess
 import sys
 import threading
@@ -92,6 +93,7 @@ class PreviewBridge:
         self.closed = threading.Event()
         self.children = []
         self.readers = []
+        self.protocol_streams = []
         self.ready = set()
         self.sequence = 0
         try:
@@ -101,11 +103,22 @@ class PreviewBridge:
                     env.update(ROS_DOMAIN_ID="232", RMW_IMPLEMENTATION="rmw_fastrtps_cpp",
                                ROS_DISCOVERY_SERVER="10.42.10.10:11811;10.42.10.12:11811",
                                ROS_SUPER_CLIENT="TRUE", ROS_LOCALHOST_ONLY="0")
-                child = subprocess.Popen(python_command()+["-m", "agibot.A3.teleop_bridge", role],
-                    cwd=str(Path(__file__).resolve().parents[2]), env=env,
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, text=True, bufsize=1)
+                parent_channel, child_channel = socket.socketpair()
+                try:
+                    child = subprocess.Popen(python_command()+["-m", "agibot.A3.teleop_bridge", role,
+                        str(child_channel.fileno())], pass_fds=(child_channel.fileno(),),
+                        cwd=str(Path(__file__).resolve().parents[2]), env=env,
+                        stdin=subprocess.PIPE, stdout=None, stderr=None, text=True, bufsize=1)
+                except BaseException:
+                    parent_channel.close()
+                    raise
+                finally:
+                    child_channel.close()
+                protocol = parent_channel.makefile("r", encoding="utf-8")
+                parent_channel.close()
+                self.protocol_streams.append(protocol)
                 self.children.append(child)
-                reader = threading.Thread(target=self._read, args=(child, role), daemon=True)
+                reader = threading.Thread(target=self._read, args=(child, role, protocol), daemon=True)
                 reader.start()
                 self.readers.append(reader)
             self.writer = threading.Thread(target=self._write, daemon=True)
@@ -120,10 +133,11 @@ class PreviewBridge:
             self.close()
             raise
 
-    def _read(self, child, role):
+    def _read(self, child, role, protocol=None):
         try:
+            stream = protocol if protocol is not None else child.stdout
             while not self.closed.is_set():
-                line = child.stdout.readline(131073)
+                line = stream.readline(131073)
                 if not line:
                     break
                 if len(line) > 131072 or not line.endswith("\n"):
@@ -202,12 +216,19 @@ class PreviewBridge:
             for stream in (child.stdin, child.stdout):
                 if stream:
                     stream.close()
+        for stream in self.protocol_streams:
+            stream.close()
         for thread in self.readers+[getattr(self, "writer", None)]:
             if thread and thread is not threading.current_thread():
                 thread.join(.5)
 
 
-def serve(role):
+def serve(role, protocol):
+    # Both normal streams are logs, never JSON IPC. The dedicated inherited
+    # socket preserves large packets without logsafe truncation/scrubbing.
+    from common import logsafe
+    logsafe.install(check_fd=False)
+    os.environ["RCUTILS_LOGGING_USE_STDOUT"] = "0"
     import rclpy
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, ReliabilityPolicy
@@ -218,8 +239,11 @@ def serve(role):
     output_lock = threading.Lock()
     def emit(value):
         with output_lock:
-            print(json.dumps({**value, "bridge_child_emit_ns": time.monotonic_ns()},
-                             allow_nan=False, separators=(",", ":")), flush=True)
+            encoded = json.dumps({**value, "bridge_child_emit_ns": time.monotonic_ns()},
+                                 allow_nan=False, separators=(",", ":")) + "\n"
+            if len(encoded.encode("utf-8")) > 131072:
+                raise ValueError("bridge_event_too_large")
+            protocol.sendall(encoded.encode("utf-8"))
     subscriptions = []
     stop = threading.Event()
     if role == "core":
@@ -288,4 +312,5 @@ def serve(role):
 
 
 if __name__ == "__main__":
-    serve(sys.argv[1])
+    with socket.socket(fileno=int(sys.argv[2])) as protocol:
+        serve(sys.argv[1], protocol)

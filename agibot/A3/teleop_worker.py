@@ -256,6 +256,8 @@ class A3NumericalWorker:
 
 
 def serve(sock):
+    from common import logsafe
+    logsafe.install(check_fd=False)
     from dataclasses import asdict
     solver = A3Kinematics()
     send(sock, {"ready": True, "model_sha256": solver.descriptor()["model_sha256"]})
