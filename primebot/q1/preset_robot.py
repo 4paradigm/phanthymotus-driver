@@ -2,8 +2,7 @@
 import math
 import time
 
-from preset_postures import MODE_NAMES, PresetController
-from sdk_network import vendor_node
+from preset_postures import MODE_NAMES
 
 SERVICE_PREFIX = "/aimdk_5Fmsgs/srv/"
 SOURCE = "motus_q1_preset_postures"
@@ -33,6 +32,22 @@ def upright_orientation(orientation):
 def action_info(info):
     return {"value": info.current_action.value, "description": info.action_desc,
             "status": info.status.value, "switch_ready": info.switch_ready, "source": info.source}
+
+
+def common_state(msg):
+    """The fields of /aima/mc/common/state this driver reads.
+
+    `player` and `task_id` are what tell a motion has finished: the firmware
+    reports the animation/mimic player (IDLE, PRE_PLAYING, PLAYING,
+    INTERRUPTING, ERROR) and the task_id of the last motion request, the same
+    id a SetMc* reply returns.
+    """
+    status = msg.motion_status
+    return {"action": action_info(msg.action_info),
+            "is_fallen": msg.is_fallen, "is_lifted": msg.lift_state.is_lifted,
+            "is_moving": msg.is_moving,
+            "player": status.player_state.value, "motion": status.motion,
+            "steps": status.current_steps, "task_id": msg.task_info.task_id}
 
 
 def reconcile_action(rpc, common, now):
@@ -81,6 +96,7 @@ class RobotTransport:
         self.common = None
         self.matched = set()
         self.last_response = None
+        self.on_common = None   # called with every /aima/mc/common/state sample
         self.node.create_subscription(Imu, FULL_IMU, self._imu, qos_profile_sensor_data)
         self.node.create_subscription(Odometry, TORSO_ORIENTATION, self._torso, qos_profile_sensor_data)
         self.node.create_subscription(McCommonState, MC_STATE, self._common, qos_profile_sensor_data)
@@ -92,9 +108,9 @@ class RobotTransport:
         self.imu[TORSO_ORIENTATION] = (time.monotonic(), upright_orientation(msg.pose.pose.orientation))
 
     def _common(self, msg):
-        self.common = (time.monotonic(), {"action": action_info(msg.action_info),
-                        "is_fallen": msg.is_fallen, "is_lifted": msg.lift_state.is_lifted,
-                        "is_moving": msg.is_moving})
+        self.common = (time.monotonic(), common_state(msg))
+        if self.on_common is not None:
+            self.on_common(self.common)
 
     def check(self):
         if self.cancelled.is_set():
@@ -203,41 +219,3 @@ class RobotTransport:
         request.interrupt = False
         request.model = request.resource = ""
         return self._send("SetMcMotion", request)
-
-
-def run_worker(domain, channel, cancelled):
-    from common import logsafe
-    logsafe.install(check_fd=False)
-    try:
-        with vendor_node("q1_preset_request", domain) as node:
-            transport = RobotTransport(node, cancelled, float("inf"))
-            # Creating a participant is not the same as discovering the robot.
-            # Keep cold-start discovery outside any queued user motion request.
-            discovery_end = time.monotonic() + 20
-            while (not all(transport.services().values())
-                   and time.monotonic() < discovery_end and transport.rclpy.ok()):
-                transport.rclpy.spin_once(node, timeout_sec=.05)
-            # Discovery can precede completion of the RPC writer/reader matching.
-            # Warm all clients before accepting any motion, without sending one.
-            matching_end = time.monotonic() + 1
-            while time.monotonic() < matching_end and transport.rclpy.ok():
-                transport.rclpy.spin_once(node, timeout_sec=.05)
-            channel.send({"event": "initialized"})
-            while True:
-                if channel.poll():
-                    request = channel.recv()
-                    if request is None:
-                        break
-                    action, transport.deadline = request
-                    controller = PresetController(
-                        transport, lambda data: channel.send({"event": "progress", "data": data}))
-                    channel.send({"event": "result", "data": controller.execute(action)})
-                # Continue discovery and receive fresh state between explicit requests.
-                transport.rclpy.spin_once(node, timeout_sec=.05)
-    except (EOFError, BrokenPipeError):
-        pass
-    except Exception as exc:
-        channel.send({"event": "result", "data": {"state": "error", "message": str(exc),
-                                                "execution_confirmed": False}})
-    finally:
-        channel.close()

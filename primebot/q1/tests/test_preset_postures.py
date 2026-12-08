@@ -1,5 +1,4 @@
 """Unit tests plus opt-in DDS integration on domain 93 (never robot domain 0)."""
-import os
 import sys
 import threading
 import time
@@ -9,9 +8,42 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from preset_postures import BASIC_POSTURES, MOTIONS, PRESETS, PresetController, PresetPosturesCard
+from preset_postures import (BASIC_POSTURES, BODY, MOTIONS, PRESETS, MotionAction,
+                             PresetController, PresetPosturesCard)
 from preset_robot import (RobotTransport, upright_quaternion, select_posture, reconcile_action,
                           FULL_IMU, TORSO_ORIENTATION, MC_STATE)
+
+
+class FakeLink:
+    """Driver-side stand-in for VendorLink: records requests, answers from a script."""
+
+    def __init__(self, state="ready", replies=None):
+        self._state, self.replies = state, list(replies or [])
+        self.requests, self.cancelled, self.started, self.closed = [], 0, 0, 0
+        self.on_done = None
+        self._busy = False
+
+    def start(self):
+        self.started += 1
+
+    def close(self):
+        self.closed += 1
+
+    def state(self):
+        return self._state
+
+    def busy(self):
+        return self._busy
+
+    def cancel(self):
+        self.cancelled += 1
+
+    def request(self, kind, payload, timeout):
+        self.requests.append((kind, payload))
+        if self._state != "ready":
+            return {"state": "initializing", "mode_request_sent": False,
+                    "motion_request_sent": False, "execution_confirmed": False}
+        return self.replies.pop(0)
 
 
 class FakeRobot:
@@ -88,81 +120,123 @@ class PresetTests(unittest.TestCase):
                         self.assertTrue(path.exists(), str(path))
 
     def test_factory_catalog_and_bumi_card_contract(self):
-        card = PresetPosturesCard("test", None, 93)
+        card = PresetPosturesCard(FakeLink())
         definition = card.get_tool()
         self.assertEqual((definition["name"], definition["type"], definition["multiInstance"]),
                          ("preset_postures", "actuator", False))
         schema = definition["inputSchema"]
         self.assertEqual(len(PRESETS), 16)
         self.assertEqual(len(MOTIONS), 16)
+        movement_actions = set(BASIC_POSTURES) | set(PRESETS) | set(MOTIONS)
         self.assertEqual(set(schema["properties"]["action"]["enum"]),
-                         set(BASIC_POSTURES) | set(PRESETS) | set(MOTIONS) | {"reset", "status"})
-        movement_actions = set(BASIC_POSTURES) | set(PRESETS) | set(MOTIONS) | {"reset"}
+                         movement_actions | {"stop_motion", "status"})
         self.assertTrue(schema["x-is-dangerous"])
         self.assertEqual(schema["properties"]["confirm"]["type"], "boolean")
         self.assertNotIn("default", schema["properties"]["confirm"])
         for action in movement_actions:
             self.assertEqual(schema["x-action-params"][action]["params"], ["confirm"])
-        self.assertEqual(schema["x-action-params"]["status"]["params"], [])
+        for action in ("status", "stop_motion"):
+            self.assertEqual(schema["x-action-params"][action]["params"], [])
         conditional = schema["allOf"][0]
         self.assertEqual(set(conditional["if"]["properties"]["action"]["enum"]), movement_actions)
         self.assertEqual(conditional["then"]["required"], ["confirm"])
         self.assertIs(conditional["then"]["properties"]["confirm"]["const"], True)
+        # Core waits for a motion until the robot reports it over, not for the SDK receipt.
         completion = schema["x-completion"]
         self.assertEqual(set(completion["actions"]), movement_actions)
-        self.assertFalse(completion.get("background", False))
+        self.assertGreaterEqual(completion["timeout"], 240)
+        self.assertEqual(schema["x-resource"], BODY)
+        self.assertEqual(schema["x-hooks"]["on_interrupt_motion"], {"action": "stop_motion"})
+        self.assertEqual(schema["x-hooks"]["on_interrupt_all"], {"action": "stop_motion"})
         self.assertEqual(definition["topic_out"], [])
-        self.assertNotIn("x-workbench", schema)
         self.assertIsNone(card.dispatch("invented_motion", {}))
 
-    def test_every_motion_requires_boolean_confirmation_before_worker_contact(self):
+    def test_every_motion_requires_boolean_confirmation_before_link_contact(self):
         from common.vendor_runtime import DriverBundle
-        card = PresetPosturesCard("test", None, 93)
-        bundle = DriverBundle([card])
-        with patch.object(card, "_connection") as connection, \
-                patch("preset_postures.threading.Thread") as thread:
-            for action in (*BASIC_POSTURES, *PRESETS, *MOTIONS, "reset"):
-                for args in ({}, {"confirm": False}, {"confirm": None}, {"confirm": "true"},
-                             {"confirm": 1}, {"confirm": []}, {"confirm": {}}):
-                    with self.subTest(action=action, args=args):
-                        result = bundle.dispatch("preset_postures", {"action": action, **args})
-                        self.assertEqual(result["state"], "rejected")
-                        self.assertEqual(result["code"], "CONFIRM_REQUIRED")
-                        self.assertIs(result["accepted"], False)
-                        self.assertIs(result["execution_confirmed"], False)
-                        self.assertFalse(result["mode_request_sent"])
-                        self.assertFalse(result["motion_request_sent"])
-                        self.assertNotIn("request_id", result)
-                        self.assertNotIn("action_id", result)
-                        self.assertFalse(card._call_lock.locked())
-                        self.assertIsNone(card._active_request_id)
-            connection.assert_not_called()
-            thread.assert_not_called()
-
-    def test_confirmation_does_not_bypass_readiness_or_carry_over_to_next_request(self):
-        card = PresetPosturesCard("test", None, 93)
-        with patch.object(card, "_connection", return_value=(Mock(), Mock(), Mock())) as connection, \
-                patch.object(card, "_initialization_ready", return_value=False), \
-                patch.object(card, "_perform_request") as perform:
-            for action in (*BASIC_POSTURES, *PRESETS, *MOTIONS, "reset"):
-                with self.subTest(action=action):
-                    result = card.dispatch(action, {"confirm": True})
-                    self.assertEqual(result["state"], "initializing")
+        link = FakeLink()
+        bundle = DriverBundle([PresetPosturesCard(link)])
+        for action in (*BASIC_POSTURES, *PRESETS, *MOTIONS):
+            for args in ({}, {"confirm": False}, {"confirm": None}, {"confirm": "true"},
+                         {"confirm": 1}, {"confirm": []}, {"confirm": {}}):
+                with self.subTest(action=action, args=args):
+                    result = bundle.dispatch("preset_postures", {"action": action, **args})
+                    self.assertEqual(result["state"], "rejected")
+                    self.assertEqual(result["code"], "CONFIRM_REQUIRED")
+                    self.assertIs(result["accepted"], False)
                     self.assertFalse(result["mode_request_sent"])
                     self.assertFalse(result["motion_request_sent"])
-                    count = connection.call_count
-                    result = card.dispatch(action, {})
-                    self.assertEqual(result["code"], "CONFIRM_REQUIRED")
-                    self.assertEqual(connection.call_count, count)
-            perform.assert_not_called()
+                    self.assertNotIn("action_id", result)
+        self.assertEqual(link.requests, [])
 
-    def test_readonly_info_and_lifecycle_do_not_require_confirmation(self):
-        card = PresetPosturesCard("test", None, 93)
-        with patch.object(card, "_connection") as connection:
-            self.assertEqual(card.dispatch("info", {})["state"], "ready")
-            self.assertEqual(card.dispatch("stop", {})["state"], "idle")
-            self.assertEqual(card.dispatch("start", {})["state"], "ready")
-            connection.assert_not_called()
+    def test_initializing_link_neither_sends_nor_queues(self):
+        link = FakeLink(state="initializing")
+        card = PresetPosturesCard(link)
+        for action in (*BASIC_POSTURES, *PRESETS, *MOTIONS):
+            with self.subTest(action=action):
+                result = card.dispatch(action, {"confirm": True})
+                self.assertEqual(result["state"], "initializing")
+                self.assertNotIn("action_id", result)
+        self.assertIsNone(card._tracking)
+
+    def test_readonly_info_and_lifecycle_do_not_touch_the_robot(self):
+        link = FakeLink()
+        card = PresetPosturesCard(link)
+        for _ in range(20):
+            result = card.dispatch("info", {})
+            self.assertFalse(result["status_fresh"])
+        self.assertEqual(card.dispatch("stop", {})["state"], "idle")
+        self.assertEqual(card.dispatch("wave", {"confirm": True})["state"], "idle")
+        self.assertEqual(card.dispatch("start", {})["state"], "ready")
+        self.assertEqual(link.requests, [])
+
+    def test_accepted_motion_completes_only_when_the_robot_reports_it_and_after_the_reply(self):
+        accepted = {"state": "accepted", "accepted": True, "task_id": 7, "tracking": "x"}
+        link = FakeLink(replies=[accepted])
+        card = PresetPosturesCard(link)
+        sent = []
+        card._notify = lambda *args, **kw: sent.append(args)
+        result = card.dispatch("wave", {"confirm": True})
+        action_id = result["action_id"]
+        self.assertIsInstance(action_id, MotionAction)
+        self.assertEqual(link.requests[0][0], "motion")
+        # A second motion while the first runs is refused without contacting the robot.
+        self.assertEqual(card.dispatch("cheer", {"confirm": True})["state"], "busy")
+        self.assertEqual(len(link.requests), 1)
+        # The robot reports the end before the runtime has written the reply: hold it.
+        done = ("completed", {"state": "finished", "execution_confirmed": True})
+        link.on_done(str(action_id), *done)
+        for _ in range(50):
+            if sent:
+                break
+            time.sleep(.01)
+        self.assertEqual(sent, [])
+        card.response_sent(action_id)
+        for _ in range(100):
+            if sent:
+                break
+            time.sleep(.01)
+        self.assertEqual(sent, [(str(action_id), "completed", done[1], "preset_postures")])
+        self.assertIsNone(card._tracking)
+
+    def test_rejected_or_idle_results_carry_no_action_id(self):
+        for reply in ({"state": "rejected", "accepted": False},
+                      {"state": "idle", "execution_confirmed": False},
+                      {"state": "unknown", "accepted": None}):
+            with self.subTest(reply=reply["state"]):
+                card = PresetPosturesCard(FakeLink(replies=[reply]))
+                result = card.dispatch("stand_up", {"confirm": True})
+                self.assertNotIn("action_id", result)
+                self.assertIsNone(card._tracking)
+
+    def test_stop_motion_needs_no_confirm_and_sends_nothing_when_idle(self):
+        link = FakeLink(replies=[{"state": "accepted"}])
+        card = PresetPosturesCard(link)
+        self.assertEqual(card.dispatch("stop_motion", {})["state"], "idle")
+        self.assertEqual(link.requests, [])
+        card._tracking = "running"
+        card.dispatch("stop_motion", {})
+        self.assertEqual(link.cancelled, 1)
+        self.assertEqual(link.requests, [("stop_motion", None)])
 
     def test_all_documented_presets_prepare_wbc_then_send_once(self):
         for action, (number, _) in PRESETS.items():
@@ -238,7 +312,7 @@ class PresetTests(unittest.TestCase):
             self.assertEqual(robot.calls, [])
 
     def test_rpc_ready_cannot_authorize_without_fresh_matching_native_state(self):
-        for action in ("wave", "boxing", "reset"):
+        for action in ("wave", "boxing"):
             for kind in ("missing", "stale", "future", "mismatch"):
                 with self.subTest(action=action, native=kind):
                     robot = FakeRobot(1005)
@@ -265,8 +339,8 @@ class PresetTests(unittest.TestCase):
                                     "is_lifted", "is_moving"):
                             self.assertIsNone(info[key])
 
-    def test_unknown_or_nonboolean_native_safety_flags_block_motion_and_reset(self):
-        for action in ("wave", "boxing", "reset"):
+    def test_unknown_or_nonboolean_native_safety_flags_block_motion(self):
+        for action in ("wave", "boxing"):
             for key in ("is_fallen", "is_lifted", "is_moving"):
                 for value in ("missing", None, True, 0, 1):
                     with self.subTest(action=action, flag=key, value=value):
@@ -301,7 +375,7 @@ class PresetTests(unittest.TestCase):
                 self.assertEqual(robot.calls, [])
 
     def test_waiting_for_posture_reages_native_state_before_any_action(self):
-        for action in ("wave", "boxing", "reset", *BASIC_POSTURES, "info"):
+        for action in ("wave", "boxing", *BASIC_POSTURES, "info"):
             with self.subTest(action=action):
                 robot = FakeRobot(1005, upright=action != "stand_up")
                 original_query, original_posture = robot.query, robot.posture
@@ -434,15 +508,6 @@ class PresetTests(unittest.TestCase):
                 if service_ready:
                     client.remove_pending_request.assert_called_once_with(future)
 
-    def test_core_info_polling_is_immediate_and_never_starts_dds(self):
-        card = PresetPosturesCard("test", None, 93)
-        with patch("preset_postures.multiprocessing.get_context") as context:
-            for _ in range(20):
-                result = card.dispatch("info", {})
-                self.assertFalse(result["status_fresh"])
-                self.assertIsNone(result["status_snapshot"])
-            context.assert_not_called()
-
     def test_header_error_rejects_even_with_running_state(self):
         robot = FakeRobot(1005)
         robot.last_response.update(code=1, state=400, reason=15)
@@ -500,29 +565,28 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(result["state"], "unknown")
         self.assertIsNone(result["accepted"])
 
-    def test_reset_and_readonly_status(self):
+    def test_stop_motion_interrupts_even_while_moving(self):
+        robot = FakeRobot(1005)
+        original = robot.query
+        robot.query = lambda: {**original(), "is_moving": True}
+        result = PresetController(robot).execute("stop_motion")
+        self.assertEqual(result["state"], "accepted")
+        self.assertEqual(robot.calls, [("preset", 0, True)])
+        robot = FakeRobot(1003)
+        robot.query = lambda: {**FakeRobot(1003).query(), "is_moving": True}
+        PresetController(robot).execute("stop_motion")
+        self.assertEqual(robot.calls, [("mode", 1002)])
+        robot = FakeRobot(1002)
+        self.assertEqual(PresetController(robot).execute("stop_motion")["state"], "idle")
+        robot = FakeRobot(2)
+        self.assertEqual(PresetController(robot).execute("stop_motion")["state"], "rejected")
+        for robot in (FakeRobot(1002), FakeRobot(2)):
+            self.assertEqual(robot.calls, [])
+
+    def test_info_is_readonly(self):
         robot = FakeRobot(1005)
         PresetController(robot).execute("info")
         self.assertEqual(robot.calls, [])
-        PresetController(robot).execute("reset")
-        self.assertEqual(robot.calls, [("preset", 0, True)])
-        robot = FakeRobot(1003)
-        PresetController(robot).execute("reset")
-        self.assertEqual(robot.calls, [("mode", 1002)])
-        robot = FakeRobot(2)
-        self.assertEqual(PresetController(robot).execute("reset")["state"], "rejected")
-        self.assertEqual(robot.calls, [])
-
-    def test_lifecycle_and_busy_never_spawn_or_queue_commands(self):
-        card = PresetPosturesCard("test", None, 93)
-        with patch("preset_postures.multiprocessing.get_context") as context:
-            card.start()
-            card.dispatch("start", {})
-            card.dispatch("stop", {})
-            card.stop()
-            with card._call_lock:
-                self.assertEqual(card.dispatch("wave", {"confirm": True})["state"], "busy")
-            context.assert_not_called()
 
     def test_quaternion_validation(self):
         from types import SimpleNamespace as NS
@@ -532,145 +596,6 @@ class PresetTests(unittest.TestCase):
         for sample in (imu(0, 0, 0, 0), imu(1, 0, 0, 0, -1),
                        imu(1, 1, 0, 0), imu(float("nan"), 0, 0, 0)):
             self.assertFalse(upright_quaternion(sample))
-
-
-@unittest.skipUnless(os.environ.get("Q1_RUN_DDS_TESTS") == "1", "requires Q1 ARM64 image")
-class DdsPresetTests(unittest.TestCase):
-    @patch.object(PresetPosturesCard, "_post_result", return_value=True)
-    def test_real_sdk_roundtrip_on_isolated_domain(self, post_result):
-        import rclpy
-        from rclpy.qos import qos_profile_sensor_data
-        from sensor_msgs.msg import Imu
-        from nav_msgs.msg import Odometry
-        from aimdk_msgs.msg import McCommonState
-        from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcPresetMotion, SetMcMotion
-
-        # Fixed non-production domain: test actuator services cannot reach the robot.
-        rclpy.init(domain_id=93)
-        node = rclpy.create_node("q1_fake_motion_server", start_parameter_services=False)
-        mode, calls = [1002], []
-
-        def query(req, response):
-            response.header.code = 0
-            response.info.current_action.value = mode[0]
-            response.info.status.value = 100
-            response.info.switch_ready = False  # Firmware RPC omits this field.
-            return response
-
-        def command(kind):
-            def callback(req, response):
-                self.assertEqual(req.source, "motus_q1_preset_postures")
-                if kind == "SetMcAction":
-                    mode[0] = req.command.action.value
-                    calls.append((kind, mode[0]))
-                elif kind == "SetMcPresetMotion":
-                    calls.append((kind, req.motion.value, req.interrupt, req.ani_path))
-                else:
-                    calls.append((kind, req.motion, req.type, req.operation, req.model, req.resource))
-                response.response.header.code = 0
-                response.response.state.value = 1
-                response.response.task_id = 99
-                return response
-            return callback
-
-        def create_services():
-            startup.cancel()
-            for typ in (GetMcAction, SetMcAction, SetMcPresetMotion, SetMcMotion):
-                node.create_service(typ, "/aimdk_5Fmsgs/srv/" + typ.__name__,
-                                    query if typ is GetMcAction else command(typ.__name__))
-        # Discovery slower than the old 3-second limit.
-        startup = node.create_timer(4, create_services)
-        pub = node.create_publisher(Odometry, TORSO_ORIENTATION, qos_profile_sensor_data)
-        sample = Odometry()
-        sample.pose.pose.orientation.w = 1.
-        state_pub = node.create_publisher(McCommonState, MC_STATE, qos_profile_sensor_data)
-        def publish():
-            state = McCommonState()
-            state.action_info.current_action.value = mode[0]
-            state.action_info.status.value = 100
-            state.action_info.switch_ready = True
-            state_pub.publish(state)
-            pub.publish(sample)
-        node.create_timer(.05, publish)
-        stopping = threading.Event()
-
-        def spin():
-            while not stopping.is_set():
-                rclpy.spin_once(node, timeout_sec=.05)
-
-        thread = threading.Thread(target=spin)
-        thread.start()
-        card = PresetPosturesCard("test", None, 93)
-        try:
-            card.start()
-            first = card.dispatch("wave", {"confirm": True})
-            self.assertEqual(first["state"], "initializing")
-            self.assertFalse(first["motion_request_sent"])
-            self.assertFalse(first["mode_request_sent"])
-            def wait_for_status():
-                deadline = time.monotonic() + 25
-                while True:
-                    result = card.dispatch("status", {})
-                    if result["state"] != "initializing":
-                        return result
-                    self.assertLess(time.monotonic(), deadline)
-                    time.sleep(.2)
-            self.assertEqual(wait_for_status()["state"], "ready")
-            self.assertEqual(calls, [])  # The cold-start wave was never queued.
-            worker_pid = None
-            for action in ("status", "wave", "reset", "boxing"):
-                result = card.dispatch(action, {"confirm": True})
-                if action != "status":
-                    request_id = result["request_id"]
-                    if result["state"] == "request_processing":
-                        self.assertEqual(result["action_id"], request_id)
-                        card._request_thread.join(timeout=30)
-                        self.assertFalse(card._request_thread.is_alive())
-                        result = card.dispatch("info", {})["last_request"]
-                        self.assertEqual(result["request_id"], request_id)
-                        post_result.assert_called_once_with(request_id, "completed", result)
-                        post_result.reset_mock()
-                    else:
-                        self.assertNotIn("action_id", result)
-                        post_result.assert_not_called()
-                    self.assertFalse(result["execution_confirmed"])
-                    self.assertTrue(result["request_finished"])
-                self.assertEqual(result["state"], "ready" if action == "status" else "accepted", result)
-                pid = card._worker[0].pid
-                if worker_pid is not None:
-                    self.assertEqual(worker_pid, pid)
-                worker_pid = pid
-                if action == "status":
-                    self.assertEqual(result["posture"]["source"], TORSO_ORIENTATION)
-                    self.assertTrue(result["current_action"]["switch_ready"])
-                    self.assertFalse(result["current_action"]["rpc_switch_ready"])
-                    cached = card.dispatch("info", {})
-                    self.assertTrue(cached["status_fresh"])
-                    self.assertEqual(cached["status_snapshot"]["current_action"]["value"], 1002)
-            self.assertEqual(calls, [("SetMcAction", 1005),
-                                    ("SetMcPresetMotion", 3004, False, ""),
-                                    ("SetMcPresetMotion", 0, True, ""),
-                                    ("SetMcAction", 1002),
-                                    ("SetMcMotion", "BOXING", 1, 2, "", "")])
-            card.dispatch("stop", {})
-            self.assertEqual(card.dispatch("wave", {"confirm": True})["state"], "idle")
-            self.assertEqual(len(calls), 5)
-            card.start()
-            started = time.monotonic()
-            self.assertEqual(card.dispatch("status", {})["state"], "ready")
-            self.assertLess(time.monotonic() - started, 2)
-            self.assertEqual(card._worker[0].pid, worker_pid)
-            card._worker[0].terminate()
-            card._worker[0].join(timeout=2)
-            self.assertEqual(wait_for_status()["state"], "ready")
-            self.assertNotEqual(card._worker[0].pid, worker_pid)
-            self.assertEqual(len(calls), 5)  # Recovery never replays an action.
-        finally:
-            card.close()
-            stopping.set()
-            thread.join(timeout=3)
-            node.destroy_node()
-            rclpy.shutdown()
 
 
 if __name__ == "__main__":

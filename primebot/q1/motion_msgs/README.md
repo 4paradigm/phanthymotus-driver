@@ -9,7 +9,8 @@ the existing `aimdk_msgs` package; it does not replace the public service types.
 The driver subscribes read-only to `/aima/mc/common/state`. On the inspected
 firmware, `GetMcAction` returns the correct mode and RUNNING status but leaves
 `source` empty and `switch_ready=false`, while this topic supplies the live
-switch flag and fall/lift/movement status. The flag is used only for a sample
+switch flag and fall/lift/movement status, and `motion_status.player_state` plus
+`task_info.task_id`, from which the driver decides that an accepted motion has ended. The flag is used only for a sample
 no older than 0.5 seconds whose mode and status agree with the RPC. A mismatch
 blocks a command. No data is treated as ready by default.
 

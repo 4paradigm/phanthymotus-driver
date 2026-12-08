@@ -1,20 +1,21 @@
-"""Bumi-style action selector for Q1's documented factory motions.
+"""Q1 factory motions: upper-body gestures, whole-body routines and basic postures.
 
-Hardware RPCs reuse an isolated vendor-DDS process. Starting the
-driver/canvas never sends a motion command. A service acknowledgement is not
-reported as physical completion.
+The SDK requests run in the vendor link process (vendor_link.py). A motion is
+reported to Core as finished only when /aima/mc/common/state shows it finished:
+the motion player back to IDLE after playing, or the controller settled in the
+requested mode. An SDK acknowledgement is only "accepted".
 """
-import multiprocessing
 import threading
 import time
-from concurrent.futures import Future, TimeoutError as FutureTimeout
 from uuid import uuid4
 
+from common.snapshot_archive import acp_notify
 from common.vendor_runtime import action_schema, tool
-from preset_acp import post_result
 
 
 STATUS_TIMEOUT_S = 2.5
+REQUEST_TIMEOUT_S = 25
+STOP_TIMEOUT_S = 10
 
 # Q1 SDK v1.1.8.0 and the official Q1 interface manual; not the shared T1 enums.
 PRESETS = {
@@ -127,9 +128,11 @@ class PresetController:
                     "message": str(exc), **self.sent}
 
     def _execute(self, action):
-        if action not in (*PRESETS, *MOTIONS, *BASIC_POSTURES, "reset", "info"):
+        if action not in (*PRESETS, *MOTIONS, *BASIC_POSTURES, "stop_motion", "info"):
             raise ValueError("未知出厂动作")
         t = self.transport
+        if action == "stop_motion":
+            return self._stop_motion()
         if action in BASIC_POSTURES:
             return self._basic_posture(action)
         info, posture = self._query_posture()
@@ -167,19 +170,6 @@ class PresetController:
                                "；".join(reasons) + "；基础姿态动作请查看 basic_action_readiness"}
         self._stable(info)
         mode = info["value"]
-        if action == "reset":
-            if mode == 1005:
-                # DEFAULT_POS only resets the upper-body animation; not an estop.
-                failure = self._issue("preset", 0, True)
-            elif mode in MIMIC_MODES:
-                failure = self._issue("set_mode", 1002)
-                if failure is None:
-                    self._wait_mode(1002, mode)
-            elif mode in {1002, 1012}:
-                return {"state": "idle", "message": "当前已是走跑模式，无需复位"}
-            else:
-                raise ValueError("当前模式不支持动作复位；请使用官方控制方式")
-            return failure or self._accepted(action, t.last_response)
         self._standing_guard(info, posture)
         target = 1005 if action in PRESETS else 1002
         if mode != target:
@@ -197,6 +187,24 @@ class PresetController:
         else:
             failure = self._issue("motion", MOTIONS[action][0])
         return failure or self._accepted(action, t.last_response)
+
+    def _stop_motion(self):
+        """Interrupt the running motion. Deliberately not gated on stillness:
+        a dance in progress reports is_moving, and that is what we stop.
+        Not an emergency stop; the firmware may still refuse."""
+        mode = self.transport.query()["value"]
+        if mode == 1005:
+            # DEFAULT_POS with interrupt ends the upper-body animation.
+            failure = self._issue("preset", 0, True)
+        elif mode in MIMIC_MODES:
+            # A whole-body routine runs in a mimic mode; leaving it ends the routine.
+            failure = self._issue("set_mode", 1002)
+        elif mode in {1002, 1012}:
+            return {"state": "idle", "message": "当前是走跑模式，没有可打断的出厂动作"}
+        else:
+            raise ValueError("当前模式不支持打断；请使用官方急停或遥控器")
+        return failure or {**self._accepted("stop_motion", self.transport.last_response),
+                           "message": "已请求打断当前动作；不是急停"}
 
     @classmethod
     def _basic_guard(cls, action, info, posture, *, require_rpc=True):
@@ -242,7 +250,7 @@ class PresetController:
             return {**failure, "action": action, "target_action": target}
         return {**self._accepted(action, t.last_response), "target_action": target,
                 "previous_action": info, "starting_posture": posture,
-                "message": "官方运控已接受基础姿态请求；请选择 status 查看当前模式与姿态，并现场确认动作结果。"
+                "message": "官方运控已接受基础姿态请求；切换到目标模式后才算完成。"
                            "请求不会自动重发，也不会自动切换到被动或阻尼模式。"}
 
     def _wait_mode(self, target, original):
@@ -262,27 +270,99 @@ class PresetController:
         return {"state": "accepted", "accepted": True, "action": action,
                 "task_id": response["task_id"], "response": response,
                 "execution_confirmed": False,
-                "message": "机器人已接受请求；该回执不代表物理动作已完成。复位不是急停。"}
+                "message": "机器人已接受请求；动作结束以运控状态为准"}
+
+
+
+# McPlayerState values on /aima/mc/common/state.
+PLAYER_IDLE, PLAYER_PRE_PLAYING, PLAYER_PLAYING, PLAYER_INTERRUPTING, PLAYER_ERROR = range(5)
+START_TIMEOUT_S = 5
+TRACK_TIMEOUT_S = {"preset": 90, "motion": 240, "posture": 60}
+# The whole body: every resource another motion card on this robot could claim.
+BODY = ["base", "leg", "waist", "arm_l", "arm_r", "head"]
+
+
+class MotionTracker:
+    """Decide from the controller's own state when an accepted motion has ended.
+
+    `update` is fed every /aima/mc/common/state sample (stamp, fields) and
+    returns None while the motion runs, or (ACP status, result) once it ends.
+    """
+
+    def __init__(self, action, receipt, original_mode, accepted_at):
+        self.action = action
+        self.kind = ("posture" if action in BASIC_POSTURES
+                     else "preset" if action in PRESETS else "motion")
+        self.task_id = receipt.get("task_id")
+        self.target = BASIC_POSTURES[action][0] if action in BASIC_POSTURES else None
+        self.original = original_mode
+        self.accepted_at = accepted_at
+        self.started = False
+        self.seen_task = False
+        self.interrupted = False
+        self.last = None
+
+    def _end(self, status, message):
+        return status, {"state": {"completed": "finished", "cancelled": "interrupted"}.get(status, "failed"),
+                        "action": self.action, "task_id": self.task_id,
+                        "execution_confirmed": status == "completed",
+                        "observed": self.last, "message": message}
+
+    def update(self, common, now):
+        if common is not None and common[0] >= self.accepted_at:
+            state = self.last = common[1]
+            if self.kind == "posture":
+                current = state["action"]
+                if (current["value"] == self.target and current["status"] == 100
+                        and current["switch_ready"]):
+                    return self._end("completed", "运控已切换到目标姿态模式")
+                if current["value"] not in (self.original, self.target):
+                    return self._end("cancelled" if self.interrupted else "error",
+                                     f"运控进入了其他模式（{current['value']}）")
+            else:
+                if self.task_id and state["task_id"] == self.task_id:
+                    self.seen_task = True
+                elif self.seen_task and state["task_id"]:
+                    return self._end("cancelled", "动作被新的运控请求取代")
+                if state["player"] == PLAYER_ERROR:
+                    return self._end("error", "运控报告动作播放错误")
+                if state["is_fallen"] is True:
+                    return self._end("error", "动作过程中运控报告摔倒")
+                if state["player"] in (PLAYER_PRE_PLAYING, PLAYER_PLAYING, PLAYER_INTERRUPTING):
+                    self.started = True
+                elif self.started and state["player"] == PLAYER_IDLE:
+                    if self.interrupted:
+                        return self._end("cancelled", "动作已被打断")
+                    return self._end("completed", "运控报告动作播放结束")
+        if self.kind != "posture" and not self.started and now - self.accepted_at > START_TIMEOUT_S:
+            return self._end("error", f"受理后 {START_TIMEOUT_S} 秒内未观察到动作开始播放，结果未知")
+        if now - self.accepted_at > TRACK_TIMEOUT_S[self.kind]:
+            return self._end("error", f"{TRACK_TIMEOUT_S[self.kind]} 秒内未观察到动作结束，结果未知")
+        return None
+
+
+class MotionAction(str):
+    """An accepted motion's action_id. The runtime hands it back after the MCP
+    reply carrying it is written; only then may its ACP event be sent."""
+
+    __slots__ = ()
+    response_mark = "q1_motion_accepted"
 
 
 class PresetPosturesCard:
     PREFIX = "preset_postures"
-    _post_result = staticmethod(post_result)
+    _notify = staticmethod(acp_notify)
 
-    def __init__(self, namespace, ros, robot_domain):
-        self.domain = robot_domain
-        self._state_lock = threading.Lock()
-        self._call_lock = threading.Lock()
+    def __init__(self, link):
+        self.link = link
+        self.link.on_done = self._motion_done
+        self._lock = threading.Lock()
         self._enabled = True
-        self._active = None
-        self._active_request_id = None
-        self._request_thread = None
         self._last = None
         self._status = None
         self._status_stamp = None
-        self._worker = None
-        self._worker_ready = False
-        self._worker_started = None
+        self._tracking = None            # action_id of the motion still running
+        self._outbox = {}                # action_id -> [reply sent?, (status, result) or None]
 
     def get_tool(self):
         actions = {name: ([], description) for name, description in BASIC_DESCRIPTIONS.items()}
@@ -290,12 +370,13 @@ class PresetPosturesCard:
                         for name, (_, label) in PRESETS.items()})
         actions.update({name: ([], f"全身动作：{label}。确认稳定站立，并留足平坦防滑的动作空间。")
                         for name, (_, label) in MOTIONS.items()})
-        actions.update(reset=([], "复位上肢动画，或请求结束全身动作返回走跑模式；不是急停，可能被固件拒绝。"),
-                       status=([], "刷新运控状态和上次请求，不运动。"))
-        movement_actions = [name for name in actions if name != "status"]
+        movement_actions = list(actions)
         for name in movement_actions:
             params, description = actions[name]
             actions[name] = ([*params, "confirm"], description)
+        actions.update(stop_motion=([], "打断正在执行的出厂动作（上肢动画回默认、全身动作退出模仿模式）。"
+                                        "不需要 confirm；不是急停，可能被固件拒绝。"),
+                       status=([], "刷新运控状态，不运动。"))
         schema = action_schema(actions, {
             "confirm": {"type": "boolean",
                         "description": "每次运动须显式传入 true，确认现场姿态、活动空间及急停准备；不设默认值。"},
@@ -305,291 +386,130 @@ class PresetPosturesCard:
             "if": {"properties": {"action": {"enum": movement_actions}}, "required": ["action"]},
             "then": {"required": ["confirm"], "properties": {"confirm": {"const": True}}},
         }]
-        # The SDK request has a 25 s deadline. Allow for worker cleanup and ACP delivery.
-        schema["x-completion"] = {"actions": movement_actions, "timeout": 45}
+        schema["x-completion"] = {"actions": movement_actions, "timeout": max(TRACK_TIMEOUT_S.values()) + 10}
+        schema["x-resource"] = BODY
+        schema["x-hooks"] = {"on_interrupt_motion": {"action": "stop_motion"},
+                             "on_interrupt_all": {"action": "stop_motion"}}
         schema["properties"]["action"]["description"] = "；".join(
             f"{name}={label}" for name, (_, label) in {**BASIC_POSTURES, **PRESETS, **MOTIONS}.items()
-        ) + "；reset=动作复位；status=状态查询"
+        ) + "；stop_motion=打断当前动作；status=状态查询"
         definition = tool(self.PREFIX, "actuator",
                           "启元 Q1 出厂动作：躺下、趴下、自主站起、折叠收储、挥手、比心及舞蹈等。"
-                          "运动须显式 confirm=true，各动作有独立姿态要求。后台请求返回 action_id，"
-                          "Core 通过 ACP 收到 SDK 处理结果，也可以通过 info/status 的 last_request 查询。"
-                          "ACP completed 仅表示请求已受理或无需发送，物理动作是否完成仍需另行确认。",
+                          "运动须显式 confirm=true，各动作有独立姿态要求。动作结束（运控报告播放结束或"
+                          "到达目标姿态）后才算完成；stop_motion 可随时打断。",
                           schema)
         definition["topic_out"] = []
         return definition
 
     def start(self):
-        with self._state_lock:
+        with self._lock:
             self._enabled = True
+        self.link.start()
 
     def stop(self):
-        with self._state_lock:
+        with self._lock:
             self._enabled = False
-            if self._active:
-                self._active[0].set()
+        self.link.cancel()
 
     def close(self):
-        """Release the read-only idle worker on driver/test shutdown."""
         self.stop()
-        with self._call_lock:
-            self._dispose_worker()
-
-    def _dispose_worker(self):
-        if self._worker is None:
-            return
-        process, channel, cancelled = self._worker
-        self._worker = None
-        self._worker_ready = False
-        cancelled.set()
-        try:
-            channel.send(None)
-        except (BrokenPipeError, OSError):
-            pass
-        process.join(timeout=1)
-        if process.is_alive():
-            process.terminate()
-            process.join(timeout=2)
-        channel.close()
-
-    def _connection(self):
-        if self._worker is not None and not self._worker[0].is_alive():
-            self._dispose_worker()
-        if self._worker is None:
-            from preset_robot import run_worker
-            ctx = multiprocessing.get_context("spawn")
-            channel, peer = ctx.Pipe()
-            cancelled = ctx.Event()
-            process = ctx.Process(target=run_worker, args=(self.domain, peer, cancelled), daemon=True)
-            try:
-                process.start()
-            except Exception:
-                channel.close()
-                peer.close()
-                raise
-            peer.close()
-            self._worker = (process, channel, cancelled)
-            self._worker_started = time.monotonic()
-        return self._worker
-
-    def _initialization_ready(self, receiver):
-        if self._worker_ready:
-            return True
-        if receiver.poll():
-            packet = receiver.recv()
-            if packet["event"] != "initialized":
-                raise RuntimeError(packet.get("data", {}).get("message", "DDS 初始化失败"))
-            self._worker_ready = True
-        elif time.monotonic() - self._worker_started > 60:
-            raise TimeoutError("DDS 初始化超时；本次未发送或排队任何动作")
-        return self._worker_ready
-
-    def _ready_connection(self):
-        worker = self._connection()
-        return worker if self._initialization_ready(worker[1]) else None
+        self.link.close()
 
     def dispatch(self, action, args):
-        # Core polls info frequently with a short timeout. It must never wait
-        # for DDS discovery or spawn a process; status is an explicit query.
         if action == "info":
-            with self._state_lock:
+            # Core polls info often; answer from memory, never touch DDS.
+            with self._lock:
                 age = (time.monotonic() - self._status_stamp
                        if self._status_stamp is not None else None)
                 return {"state": "ready" if self._enabled else "idle",
                         "status_snapshot": self._status, "status_age_s": age,
                         "status_fresh": age is not None and age <= 5,
-                        "connection_state": ("ready" if self._worker_ready else
-                                             "initializing" if self._worker else "idle"),
+                        "connection_state": self.link.state(),
+                        "running_action_id": self._tracking,
                         "last_request": self._last,
-                        "active_request_id": self._active_request_id,
                         "message": "选择 status 刷新机身状态；卡片就绪不代表机器人已满足运动条件"}
         if action == "start":
             self.start()
             return {"state": "ready", "message": "等待动作选择；未发送运动指令"}
         if action == "stop":
             self.stop()
-            return {"state": "idle", "message": "已取消后续调度；已送达机器人的动作不保证停止，请使用官方急停"}
-        if not isinstance(action, str) or action not in (*PRESETS, *MOTIONS, *BASIC_POSTURES, "reset", "status"):
+            return {"state": "idle", "message": "已停止接收新动作；正在执行的动作请用 stop_motion 打断"}
+        if action == "status":
+            return self._status_query()
+        if action == "stop_motion":
+            return self._stop_motion()
+        if not isinstance(action, str) or action not in (*PRESETS, *MOTIONS, *BASIC_POSTURES):
             return None
-        if action != "status" and (not isinstance(args, dict) or args.get("confirm") is not True):
+        if not isinstance(args, dict) or args.get("confirm") is not True:
             return {"state": "rejected", "code": "CONFIRM_REQUIRED", "action": action,
                     "accepted": False, "execution_confirmed": False,
                     "mode_request_sent": False, "motion_request_sent": False,
                     "message": "本次运动需要显式传入布尔值 confirm=true；请先确认现场条件，未发送或排队动作"}
-        if not self._call_lock.acquire(blocking=False):
-            return {"state": "busy", "message": "已有请求处理中；本次请求未排队"}
-        if action == "status":
-            deadline = time.monotonic() + STATUS_TIMEOUT_S
-            response = Future()
-            # The reader keeps the exclusive IPC slot through any late reply or
-            # cleanup. Core only waits for the synchronous budget, including startup.
-            try:
-                threading.Thread(target=self._refresh_status, args=(deadline, response),
-                                 name="q1_status", daemon=True).start()
-            except RuntimeError as exc:
-                self._call_lock.release()
-                return self._unavailable(str(exc))
-            try:
-                return response.result(timeout=max(0, deadline - time.monotonic()))
-            except FutureTimeout:
-                response.cancel()  # A later reply must never refresh the status cache.
-                return self._unavailable()
-        return self._dispatch_motion(action)
+        return self._motion(action)
 
-    def _unavailable(self, message="状态查询超时，机身状态暂不可用"):
-        return {"state": "unavailable", "current_action": None, "message": message,
-                "mode_request_sent": False, "motion_request_sent": False, "last_request": self._last}
+    def _status_query(self):
+        result = self.link.request("status", None, STATUS_TIMEOUT_S)
+        with self._lock:
+            if result.get("state") in {"ready", "not_ready"}:
+                self._status = dict(result)
+                self._status_stamp = time.monotonic()
+            return {**result, "running_action_id": self._tracking, "last_request": self._last}
 
-    def _refresh_status(self, deadline, response):
-        try:
-            with self._state_lock:
-                self._status_stamp = None
-            try:
-                result = self._read_status(deadline)
-            except Exception as exc:
-                result = self._unavailable(str(exc))
-                # Retire this pipe before another call can consume an old response.
-                self._dispose_worker()
-            if not response.set_running_or_notify_cancel():
+    def _stop_motion(self):
+        with self._lock:
+            tracking = self._tracking
+        if tracking is None and not self.link.busy():
+            # Interrupt hooks fire on every barge-in; with nothing of ours running,
+            # sending the robot a reset would be a motion nobody asked for.
+            return {"state": "idle", "message": "没有本卡发起的动作在执行，未发送指令"}
+        # Abort a request still being prepared (mode switch etc.) before it sends
+        # anything more, then ask the controller to end what is playing.
+        self.link.cancel()
+        result = self.link.request("stop_motion", None, STOP_TIMEOUT_S)
+        with self._lock:
+            self._last = result
+        return result
+
+    def _motion(self, action):
+        with self._lock:
+            if not self._enabled:
+                return {"state": "idle", "message": "卡片已停止，请先启动画布"}
+            if self._tracking:
+                return {"state": "busy", "running_action_id": self._tracking,
+                        "message": "上一个动作还在执行；等它结束或先 stop_motion，本次未发送"}
+        action_id = f"q1_motion_{uuid4().hex}"
+        result = self.link.request("motion", (action, action_id), REQUEST_TIMEOUT_S)
+        with self._lock:
+            self._last = result
+            if result.get("state") != "accepted" or not result.get("tracking"):
+                return result      # rejected, unknown, idle, busy: nothing for Core to wait on
+            self._tracking = action_id
+            self._outbox[action_id] = [False, None]
+        return {**result, "action_id": MotionAction(action_id)}
+
+    def response_sent(self, action_id):
+        if isinstance(action_id, MotionAction):
+            self._deliver(str(action_id), reply_sent=True)
+
+    def _motion_done(self, action_id, status, result):
+        with self._lock:
+            if self._tracking == action_id:
+                self._tracking = None
+            self._last = {**result, "action_id": action_id}
+        self._deliver(action_id, outcome=(status, result))
+
+    def _deliver(self, action_id, reply_sent=False, outcome=None):
+        with self._lock:
+            entry = self._outbox.get(action_id)
+            if entry is None:
                 return
-            now = time.monotonic()
-            if now >= deadline:
-                result = self._unavailable()
-            with self._state_lock:
-                if result.get("state") in {"ready", "not_ready"}:
-                    self._status = dict(result)
-                    self._status_stamp = now
-                result = {**result, "last_request": self._last}
-        finally:
-            self._finish_request()
-        response.set_result(result)
-
-    def _read_status(self, deadline):
-        worker = self._ready_connection()
-        if time.monotonic() >= deadline:
-            return self._unavailable()
-        if worker is None:
-            return {"state": "initializing", "mode_request_sent": False, "motion_request_sent": False,
-                    "execution_confirmed": False, "message": "正在建立机身连接，请稍后刷新状态"}
-        process, receiver, cancelled = worker
-        with self._state_lock:
-            cancelled.clear()
-            self._active = (cancelled, process)
-        # Leave time for the child to return a DDS timeout through the pipe.
-        receiver.send(("info", deadline - 0.1 * STATUS_TIMEOUT_S))
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not receiver.poll(remaining):
-            raise TimeoutError("状态查询超时，机身状态暂不可用")
-        packet = receiver.recv()
-        if packet["event"] != "result" or not isinstance(packet["data"], dict):
-            raise RuntimeError("状态查询收到意外的机身回执")
-        return packet["data"]
-
-    def _dispatch_motion(self, action):
-        progress = {"mode_request_sent": False, "motion_request_sent": False}
-        handed_off = False
-        try:
-            with self._state_lock:
-                if not self._enabled:
-                    return {"state": "idle", "message": "卡片已停止，请先启动画布"}
-                worker = self._ready_connection()
-                if worker is None:
-                    # Initialization never queues a motion for later replay.
-                    return {"state": "initializing", **progress,
-                            "execution_confirmed": False,
-                            "message": "正在建立机身连接；本次未发送或排队动作，请稍后重新执行"}
-                process, receiver, cancelled = worker
-                cancelled.clear()
-                self._active = (cancelled, process)
-                request_id = f"q1_request_{uuid4().hex}"
-                inline_result = Future()
-                self._active_request_id = request_id
-                self._request_thread = threading.Thread(
-                    target=self._run_async, args=(action, request_id, process, receiver, cancelled, inline_result),
-                    name="q1_preset_request", daemon=True)
-                self._request_thread.start()
-                handed_off = True
-            # Core registers ACP only after receiving the MCP response.
-            try:
-                return inline_result.result(timeout=0.1)
-            except FutureTimeout:
-                if not inline_result.cancel():
-                    return inline_result.result()
-            return {"state": "request_processing", "request_id": request_id, "action_id": request_id,
-                    "action": action, "request_finished": False, "execution_confirmed": False,
-                    "message": "正在等待 SDK 回执；Core 将收到请求处理结果。机身动作完成情况需另行确认。"}
-        except Exception as exc:
-            with self._state_lock:
-                self._dispose_worker()
-            return {"state": "error", "execution_confirmed": False,
-                    "message": str(exc), **progress}
-        finally:
-            if not handed_off:
-                self._finish_request()
-
-    def _perform_request(self, action, process, receiver, cancelled):
-        progress = {"mode_request_sent": False, "motion_request_sent": False}
-        try:
-            with self._state_lock:
-                # stop() may win after dispatch but before the async worker runs.
-                # Do not clear cancellation here or replay that stopped request.
-                if cancelled.is_set():
-                    return {"state": "cancelled", "accepted": False,
-                            "execution_confirmed": False, **progress,
-                            "message": "请求在发送前已取消"}
-                receiver.send((action, time.monotonic() + 22))
-            deadline = time.monotonic() + 25
-            while time.monotonic() < deadline:
-                if receiver.poll(.1):
-                    packet = receiver.recv()
-                    if packet["event"] == "progress":
-                        progress.update(packet["data"])
-                    else:
-                        return packet["data"]
-                if not process.is_alive():
-                    raise RuntimeError("动作请求进程退出，结果未确认")
-            raise TimeoutError("动作请求超时；不自动重试")
-        except Exception as exc:
-            with self._state_lock:
-                self._dispose_worker()
-            result = {"state": "unknown", "execution_confirmed": False,
-                      "message": str(exc), **progress}
-            return result
-
-    def _run_async(self, action, request_id, process, receiver, cancelled, inline_result):
-        try:
-            try:
-                result = self._perform_request(action, process, receiver, cancelled)
-                if not isinstance(result, dict) or not isinstance(result.get("state"), str):
-                    raise ValueError("SDK 请求处理结果格式无效")
-            except Exception as exc:
-                result = {"state": "unknown", "message": str(exc)}
-            result = {**result, "action": action, "request_id": request_id,
-                      "request_finished": True, "execution_confirmed": False}
-            # Atomically choose one delivery path. Cancelling the Future only
-            # closes the inline response window; it never cancels the SDK command.
-            inline = inline_result.set_running_or_notify_cancel()
-            if not inline:
-                result["action_id"] = request_id
-            with self._state_lock:
-                self._last = result
-        finally:
-            self._finish_request()
-
-        if inline:
-            inline_result.set_result(result)
-            return
-        status = {"accepted": "completed", "idle": "completed", "cancelled": "cancelled"}.get(
-            result["state"], "error")
-        if not self._post_result(request_id, status, result):
-            with self._state_lock:
-                if self._last is result:
-                    self._last = {**result, "acp_delivery": "unconfirmed"}
-
-    def _finish_request(self):
-        with self._state_lock:
-            if self._active:
-                self._active[0].set()
-            self._active = None
-            self._active_request_id = None
-        self._call_lock.release()
+            if reply_sent:
+                entry[0] = True
+            if outcome is not None:
+                entry[1] = outcome
+            if not entry[0] or entry[1] is None:
+                return
+            del self._outbox[action_id]
+        status, result = entry[1]
+        threading.Thread(target=self._notify, args=(action_id, status, result, self.PREFIX),
+                         kwargs={"retries": 2, "verify_ack": True}, daemon=True).start()

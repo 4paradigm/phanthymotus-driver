@@ -34,71 +34,61 @@ routines, and four basic postures:
 | `store_default` | `STORE_DEFAULT` (1001) |
 
 `status` reads the current controller mode, service availability, posture, and readiness
-for each basic posture. It returns synchronously within a 2.5-second wait budget.
-Discovery, RPC waits and read retries share that budget. An initializing connection
-returns `initializing`; a timed-out read returns `unavailable`. The next command can
-return `busy` while the Driver discards a late reply or closes the old connection.
-Opening the canvas sends no motion. Each motion, including
-`reset`, requires an explicit boolean `confirm=true`. Before sending it, the worker
-checks the selected action's posture conditions and reconciles the controller reply with
-native motion telemetry received within the past 0.5 s.
+for each basic posture, within a 2.5-second budget. Opening the canvas sends no motion.
+Each motion requires an explicit boolean `confirm=true`. Before sending it, the link
+process checks the selected action's posture conditions and reconciles the controller reply
+with native motion telemetry received within the past 0.5 s.
 
-If the first call returns `initializing`, submit a new request after the connection is
-ready. An SDK result available during the initial call is returned directly. Otherwise
-the card returns `request_processing` with matching `request_id` and `action_id`.
-Core waits for that request's ACP callback at `/api/acp/complete`. For a wave, for
-example, ACP `completed` with `state=accepted` means Q1 accepted the request.
-A reset that requires no command also completes, with `state=idle`. Rejections and
-unknown outcomes (including an SDK timeout) report `error`. A cancelled request
-reports `cancelled`.
+### When a motion counts as finished
 
-Each result carries `execution_confirmed=false`. Core may dispatch a dependent action
-after the SDK result arrives, while the robot can still be moving. The existing posture
-and readiness checks run again for the next request. The latest SDK result remains
-available in `info.last_request` even if the callback fails. Retries send only the
-notification to Core.
+An accepted motion returns `state=accepted` and an `action_id`; Core holds its ACP barrier
+on that id. The motion is reported finished only when `/aima/mc/common/state` shows it:
+
+| Action | `completed` when | `error` when |
+| --- | --- | --- |
+| Gestures and whole-body routines | the motion player went from PRE_PLAYING/PLAYING back to IDLE | player ERROR, a fall, no playback within 5 s, or no end within 90 s (gestures) / 240 s (routines) |
+| Basic postures | the controller reports the target mode, RUNNING and `switch_ready` | the controller enters a different mode, or 60 s pass |
+
+A motion ended by `stop_motion`, or replaced by another request on the controller, reports
+`cancelled`. The SDK acknowledgement alone never completes anything. A rejected request
+carries no `action_id`, so Core does not wait on it.
+
+The card declares `x-resource` for the whole body, so Core does not dispatch another motion
+card on this robot while a routine runs, and binds `on_interrupt_motion` and
+`on_interrupt_all` to `stop_motion`. `stop_motion` needs no `confirm`: it ends an upper-body
+animation (`DEFAULT_POS` with interrupt) or leaves the mimic mode a routine runs in. It is
+not an emergency stop and the firmware may refuse it. With no motion of this card running it
+sends nothing.
 
 ## Deployment
 
 Deploy from the web console, which merges [the service fragment](deploy/service.yml) into the
-host's Compose file. The battery reader and the motion worker each use a separate process
-on domain 0 with the Q1 SDK profile. The battery card publishes to Core on domain 42 using
-Core's loopback DDS profile. Core and Driver run on the same host, with the
-standard MCP endpoint at `http://localhost:15748/mcp`.
+host's Compose file. One process, `vendor_link.py`, joins the Q1's domain 0 with the SDK
+profile and serves both cards: BMS readings, motion-control state and the SDK services. The
+driver process itself only talks to Core on domain 42 with Core's loopback DDS profile; Fast
+DDS profiles are process-wide, which is why the two never share a process. If the link
+process dies it is restarted after 5 s, and no request is ever replayed.
 
 ### External Jetson Orin
 
-With Core running on the Orin, connect an enabled physical Ethernet port directly to one Q1 in basic
-developer mode and run the review bot's **Try it** command on the Orin. The factory
-controller address is `10.1.1.100/24`. For a different controller address, set
-`Q1_ROBOT_IP` in the Compose environment.
-
-Startup reuses an existing direct wired connection. On an unconfigured port it looks for
-an ARP response from the controller address and checks that the proposed Orin address is
-unused. It tries host addresses .99 through .92 on the controller's /24. The direct cable
-to a single robot matters: ARP identifies the IPv4 address on
-that link. On success, startup adds a temporary address to the Ethernet port and a route
-for the controller alone. Wi-Fi addresses, default gateways, DNS and NetworkManager
-profiles stay as configured. The running Driver drops the network configuration
-capabilities and binds the SDK to the selected wired IPv4.
-
-If the cable is missing, the target link is ambiguous or a network conflict prevents safe
-configuration, startup waits. The host kernel owns the temporary address and route. After
-a host reboot, container startup configures the link again. If host network management
-removes the address while the Driver is running, restart the container to repeat setup.
-Deployments on the Q1 itself continue to use the vendor's original Fast DDS profile.
-
-Use the same ARM64 image on another compatible Orin. ROS 2, the compiled SDK messages and the
-vendor profile are in the image. The host needs Docker, the standard Motus Core installation
-and the wired link above. For a locally built image distributed as a Docker archive, use its
-saved tag with the Core host's Try it launcher:
+Core runs on the Orin; one Orin Ethernet port is cabled directly to the Q1's motion-control
+board (factory address `10.1.1.100`). Configure that port **once on the host**, as a
+NetworkManager profile, so it survives reboots and stays under the host's network management:
 
 ```bash
-docker load -i "$ARCHIVE" && /opt/phanthy-motus/run-pr-image.sh "$IMAGE"
+sudo nmcli connection add type ethernet ifname <eth> con-name q1-link \
+  ipv4.method manual ipv4.addresses 10.1.1.99/24 ipv4.never-default yes ipv6.method disabled
+sudo nmcli connection up q1-link
 ```
 
-The Driver registers both the `battery` sensor and the `preset_postures` actuator with the
-Orin's Core. Both use the same image, Ethernet configuration, and MCP endpoint.
+The driver does not touch the host network and needs no extra capabilities. At startup it
+asks the kernel which local address reaches `Q1_ROBOT_IP` (default `10.1.1.100`), requires
+that address to sit on a directly attached wired port in the Q1's subnet, and pins the
+vendor profile's `aimdk_udp_transport` to it. Without such a link (cable out, Q1 off, port
+not configured) the driver still starts: both cards report that they are waiting for the Q1,
+and the link is retried every 5 s. On the Q1 itself the controller address is local and the
+vendor profile is used unchanged. Set `Q1_ROBOT_IP` in the Compose environment for a
+controller with a different address.
 
 The image builds the `aimdk_msgs` package of the official PrimeBot SDK v1.1.8.0 (commit
 `618d995d4362f981ab5945624f8be9343c2cb68b`), downloaded from the
@@ -116,43 +106,24 @@ timeout 5 ros2 topic echo /aima/hal/bms/state --once
 See the [SDK quick start](https://github.com/PrimebotTech/primebot-q1-sdk/blob/main/docs/zh/SDK快速入门与集成指南.md)
 and [interface reference](https://github.com/PrimebotTech/primebot-q1-sdk/blob/main/docs/zh/接口说明.md).
 
-## Ethernet setup tools in the image
-
-The ROS base image uses Tencent Cloud's internal Ubuntu Ports mirror,
-`mirrors.tencentyun.com`. During an ARM64 build on an Orin outside that network,
-DNS resolution for the mirror failed and APT exited with code 100. When the Ethernet
-tools need installing, the Dockerfile replaces that Ubuntu source with Tencent Cloud's
-public HTTPS mirror (`https://mirrors.cloud.tencent.com/ubuntu-ports`). Builders can
-override it with `UBUNTU_MIRROR`. APT still checks Ubuntu's signed repository metadata.
-Try it pulls the built image with these tools already installed.
-
-| Package | Use during startup |
-| --- | --- |
-| `iproute2` | `ip` reads interface addresses and routes, then adds a wired address and a route to the Q1 if needed. `ss` identifies established TCP peers, including SSH clients, so their addresses are protected during setup. |
-| `iputils-arping` | `arping` probes for the controller on the wired link and checks a proposed local IPv4 address for conflicts before assignment. |
-| `util-linux` | `setpriv` drops the setup capabilities before starting the long-running Driver. |
-
-The ARM64 `ros-base:latest` image inspected at digest
-`sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f`
-includes `util-linux` 2.37.2-4ubuntu3.5. Its dpkg database lists neither `iproute2`
-nor `iputils-arping`. Both the tag and the `ROS_BASE_IMAGE` build argument can change.
-The build checks `ip` and `ss` together, the iputils version of `arping`, and the
-entrypoint's `/usr/bin/setpriv` separately. It adds only the packages needed for the
-selected base, skips APT when all three checks pass, and otherwise uses
-`--no-install-recommends` and removes APT indexes in the same layer.
-
-In the published ARM64 images, the compressed
-tools layer grew from 2,096,117 bytes in `release.261204.5af3ca9` (already using `iproute2`)
-to 2,957,177 bytes in `release.261204.4c6e95c` with automatic setup, an increase of 0.82 MiB.
-
 ## Tests
 
-`tests/test_battery.py` runs inside the driver image with a local BMS publisher on isolated
-domains 87 and 88; it needs no robot. From the repository root:
+The unit tests need no ROS and run anywhere, from the repository root:
+
+```bash
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest primebot/q1/tests --ignore=primebot/q1/tests/test_battery.py
+```
+
+Two tests run inside the driver image, against local publishers on isolated domains and
+never the robot: `test_battery.py` (a BMS publisher on domains 87/88, through the link
+process) and `test_dds_link.py` (a fake Q1 controller on domain 93 with the SDK services and
+`McCommonState` playback states: a gesture completing, a routine interrupted by
+`stop_motion`, a basic posture settling):
 
 ```bash
 docker run --rm --network none \
   -v "$PWD/primebot/q1/tests:/work/primebot/q1/tests:ro" \
   <driver image> bash -ec 'source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash &&
-    /usr/bin/python3 /work/primebot/q1/tests/test_battery.py'
+    /usr/bin/python3 /work/primebot/q1/tests/test_battery.py &&
+    Q1_RUN_DDS_TESTS=1 /usr/bin/python3 /work/primebot/q1/tests/test_dds_link.py'
 ```

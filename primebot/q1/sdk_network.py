@@ -1,15 +1,24 @@
-"""Set up Q1 SDK transport in isolated vendor worker processes."""
-import json
+"""Bind the Q1 SDK's Fast DDS transport to the wired link the host already has.
+
+The driver never configures the host network. On an external Orin the wired
+port facing the Q1 is set up once, as a NetworkManager profile (see README);
+here we only find which local address the kernel uses to reach the Q1 and
+pin the vendor profile's UDP transport to it.
+"""
+import fcntl
 import os
-import subprocess
+import socket
+import struct
 import tempfile
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 
 
 FASTRTPS_NS = "http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles"
+SIOCGIFADDR = 0x8915
+SIOCGIFNETMASK = 0x891B
 
 
 def is_wired_port(interface):
@@ -21,28 +30,50 @@ def is_wired_port(interface):
             and (netdev / "carrier").read_text().strip() == "1")
 
 
+def source_address(peer):
+    """The local IPv4 the kernel would use to reach *peer*. A UDP connect sends nothing."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect((peer, 9))
+        return probe.getsockname()[0]
+
+
+def interface_addresses():
+    """{interface: (address, netmask)} for every interface with an IPv4 address."""
+    found = {}
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        for _, name in socket.if_nameindex():
+            packed = struct.pack("256s", name.encode()[:15])
+            try:
+                address = socket.inet_ntoa(fcntl.ioctl(sock.fileno(), SIOCGIFADDR, packed)[20:24])
+                netmask = socket.inet_ntoa(fcntl.ioctl(sock.fileno(), SIOCGIFNETMASK, packed)[20:24])
+            except OSError:
+                continue
+            found[name] = (address, netmask)
+    return found
+
+
 def wired_endpoint(robot_ip):
+    """(interface, local address) of the direct wired link to the Q1, or None on the Q1 itself.
+
+    Raises RuntimeError when the Q1 is not reachable over a directly attached
+    Ethernet port: no route, a route through a gateway, or a wireless port.
+    """
     peer = str(IPv4Address(robot_ip))
-    result = subprocess.check_output(
-        ["ip", "-j", "-4", "route", "get", peer], text=True, timeout=5
-    )
-    route, = json.loads(result)
-    interface = route["dev"]
-    # The same bundle can run on the Q1 itself, where its Ethernet IP is local.
-    if route.get("type") == "local" and interface == "lo":
-        return None
-
-    if (route.get("type", "unicast") != "unicast" or "gateway" in route
-            or not is_wired_port(interface)):
-        raise RuntimeError(f"No direct Ethernet route to Q1 {peer} (selected {interface})")
-    local_address = str(IPv4Address(route["prefsrc"]))
-    print(f"[q1] SDK peer {peer} via {interface} ({local_address})", flush=True)
-    return interface, local_address
-
-
-def wired_address(robot_ip):
-    endpoint = wired_endpoint(robot_ip)
-    return endpoint[1] if endpoint is not None else None
+    try:
+        local = source_address(peer)
+    except OSError as exc:
+        raise RuntimeError(f"No route to Q1 {peer}: {exc}") from exc
+    if local == peer:
+        return None  # The bundle runs on the Q1 and the SDK address is its own.
+    for interface, (address, netmask) in interface_addresses().items():
+        if address != local:
+            continue
+        on_link = IPv4Address(peer) in IPv4Network(f"{address}/{netmask}", strict=False)
+        if on_link and is_wired_port(interface):
+            print(f"[q1] SDK peer {peer} via {interface} ({local})", flush=True)
+            return interface, local
+        raise RuntimeError(f"No direct Ethernet link to Q1 {peer} (kernel selects {interface}, {local})")
+    raise RuntimeError(f"No interface owns {local}, the source address for Q1 {peer}")
 
 
 def write_wired_profile(default_profile, local_address, output):
@@ -72,21 +103,25 @@ def vendor_profile(default_profile):
         return
 
     peer = os.environ.get("Q1_ROBOT_IP")
-    local_address = wired_address(peer) if peer else None
-    if local_address is None:
+    endpoint = wired_endpoint(peer) if peer else None
+    if endpoint is None:
         yield str(default_profile)
         return
 
     # Humble's Fast DDS resolves this path with realpath() before opening the XML.
     with tempfile.TemporaryDirectory(prefix="q1-dds-") as directory:
         profile_path = Path(directory) / "fastdds.xml"
-        write_wired_profile(default_profile, local_address, profile_path)
+        write_wired_profile(default_profile, endpoint[1], profile_path)
         yield str(profile_path)
 
 
 @contextmanager
 def vendor_node(name, domain):
-    """Keep the selected Fast DDS profile alive for this worker's ROS participant."""
+    """Keep the selected Fast DDS profile alive for this process's ROS participant.
+
+    Fast DDS profiles are process-wide, so this runs only in the vendor link
+    process, never in the driver process that talks to Core on domain 42.
+    """
     from ament_index_python.packages import get_package_share_directory
     import rclpy
 
