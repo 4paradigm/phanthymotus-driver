@@ -50,6 +50,7 @@ cards:
   - { name: laser_scan,         type: sensor }
   - { name: chassis_raw,        type: actuator }
   - { name: ext_mic,            type: sensor }
+  - { name: noise_level,        type: sensor }
   - { name: light,              type: actuator }
   - { name: vision_capture,     type: actuator }
   - { name: weigh,              type: actuator }

@@ -184,5 +184,8 @@ plugins:
         ssh_password: "123"
         port: 9800
         sender_path: "/home/ubuntu/audio_sender.py"
+  # 环境音量测量：画布上把 ext_mic 的音频输出连到本卡，读取归一化音量与分贝。
+  noise_level:
+    enabled: true
   light:
     enabled: true
