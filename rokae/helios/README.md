@@ -20,7 +20,9 @@
 
 `joint_controller.py` 使用 iNex HMI WebSocket（与状态流相同的部署地址）。卡片获取非抢占的 iNex 控制权，要求选择的手臂已由操作者在 HMI 准备好，同时检查急停、上电、规划器状态、实测位置/速度及七轴软限位。绝对和相对动作各加载一个关节目标并单次执行。暂停使用按臂 `robot/halt`，继续调用 `robot/resume_joint_waypoint_path` 恢复同一个队列。停止使用按臂制动、确认停稳、`plan/cancel` 和新的停稳反馈；取消拒绝、反馈缺失或控制权丢失时不会回报成功，也不会退回整机 `robot/stop_motion`。
 
-iNex 后端默认启用，单卡 `start` 返回 `ready`；Driver / 卡片启动本身不连接运动会话，不会让手臂运动。仅做静态联调时，可在部署环境显式设置 `HELIOS_JOINT_MOVE_ENABLED=0`，此时仍可查看表单，`start` 返回 `unavailable`。动作回执仍需可信的 HTTPS：合并 [`deploy/compose.joint-move.yml`](deploy/compose.joint-move.yml)，通过 `HELIOS_CORE_CA_FILE` 指定宿主机上的 Core CA 证书，并确保 `HELIOS_AGENT_CORE_URL` 使用容器可访问且证书能校验的 HTTPS 名称。`ready` 只表示后端已启用，不代表回执的证书或连接已验证。
+iNex 后端默认启用，单卡 `start` 返回 `ready`；Driver / 卡片启动本身不连接运动会话，不会让手臂运动。仅做静态联调时，可在部署环境显式设置 `HELIOS_JOINT_MOVE_ENABLED=0`，此时仍可查看表单，`start` 返回 `unavailable`。
+
+标准部署和 Bot `Try it` 都从 `deploy/service.yml` 读取配置。默认只读挂载宿主机的 `/opt/phanthy-motus/data/certs/cert.pem`，在容器内将 `phanthy-motus` 解析到 `127.0.0.1`，并用 `https://phanthy-motus:15678` 回传动作结果。标准主机不再需要手动追加运动或 TLS 覆盖文件；旧测试 Compose 重新生成后只需用新的基础文件。Core 须已安装并生成证书，缺少文件时部署会报错，不会把缺失路径创建成目录。自定义部署可用 `HELIOS_CORE_CA_FILE`、`HELIOS_CORE_HOSTNAME`、`HELIOS_CORE_ADDRESS` 和 `HELIOS_AGENT_CORE_URL` 覆盖，确保回调地址匹配证书。`ready` 只表示后端已启用，不代表回执的证书或连接已验证。
 
 就绪失败的回执包含具体的上电、急停、整机状态、规划器或关节速度原因。如果加载路点后、发送启动请求前的复检失败，清理只取消所选臂的路点，不对尚未启动的路径发 `halt`。如果已发送启动请求，则仍按制动、确认停稳、取消队列的顺序清理。缺少可识别的制动应答时，回执会给出响应字段名；不会把未知应答当作停止成功。
 

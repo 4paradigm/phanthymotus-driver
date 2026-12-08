@@ -2,6 +2,8 @@ rokae-helios:
   image: __IMAGE__
   container_name: embodied-rokae-helios
   network_mode: host
+  extra_hosts:
+    - "${HELIOS_CORE_HOSTNAME:-phanthy-motus}:${HELIOS_CORE_ADDRESS:-127.0.0.1}"
   read_only: true
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
@@ -41,6 +43,13 @@ rokae-helios:
     - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
     # The Orbbec SDK reads device properties from the udev database.
     - /run/udev:/run/udev:ro
+    # Mount only the public Core certificate, never the private key directory.
+    - type: bind
+      source: ${HELIOS_CORE_CA_FILE:-/opt/phanthy-motus/data/certs/cert.pem}
+      target: /run/helios-core-ca/cert.pem
+      read_only: true
+      bind:
+        create_host_path: false
   environment:
     - HELIOS_JOINT_MOVE_ENABLED=${HELIOS_JOINT_MOVE_ENABLED:-1}
     - AGENT_CORE_CA_CERT=${AGENT_CORE_CA_CERT:-/run/helios-core-ca/cert.pem}
@@ -51,7 +60,7 @@ rokae-helios:
     - PYTHONDONTWRITEBYTECODE=1
     - PYTHONUNBUFFERED=1
     - RCUTILS_COLORIZED_OUTPUT=0
-    - AGENT_CORE_URL=${HELIOS_AGENT_CORE_URL:-https://127.0.0.1:15678}
+    - AGENT_CORE_URL=${HELIOS_AGENT_CORE_URL:-https://phanthy-motus:15678}
     - HELIOS_STATE_URL=${HELIOS_STATE_URL:-ws://192.168.0.161:8888/ws}
     - HELIOS_BATTERY_STATE_URL=${HELIOS_BATTERY_STATE_URL:-ws://192.168.0.100/ws/AGVInfo}
   logging:
@@ -59,5 +68,5 @@ rokae-helios:
     options:
       max-size: "10m"
       max-file: "3"
-  stop_grace_period: 15s
+  stop_grace_period: 60s
   restart: always

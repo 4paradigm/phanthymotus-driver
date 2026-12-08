@@ -72,7 +72,7 @@ def test_main_service_grants_the_required_camera_nodes_without_per_node_binds():
     assert "/run/udev:/run/udev:ro" in service["volumes"]
     assert "devices" not in service
     # The SDK ships in the image; nothing about it is host- or site-specific.
-    assert not any("orbbec" in mount.lower() for mount in service["volumes"])
+    assert not any("orbbec" in str(mount).lower() for mount in service["volumes"])
     assert not any("ORBBEC" in entry for entry in service["environment"])
 
 
