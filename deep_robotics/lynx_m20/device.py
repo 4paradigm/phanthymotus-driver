@@ -550,4 +550,7 @@ def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    if config.get("lidar_imu", {}).get("enabled") is True:
+        from lidar_imu import build as build_lidar_imu
+        plugins.append(build_lidar_imu(nodes, namespace, config["lidar_imu"]))
     return plugins
