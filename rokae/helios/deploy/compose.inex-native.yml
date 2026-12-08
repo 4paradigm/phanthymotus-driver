@@ -1,0 +1,18 @@
+# Opt-in for an exclusive, supervised test on a Helios with the vendor SDK.
+services:
+  rokae-helios:
+    environment:
+      HELIOS_INEX_NATIVE_MOTION: "1"
+    volumes:
+      - type: bind
+        source: ${HELIOS_INEX_SDK_DIR:-/opt/phanthy-motus/vendor/inex-sdk}
+        target: /opt/helios-inex-sdk
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HELIOS_INEX_MACHINE_ID_FILE:-/opt/inex/config/machine_id}
+        target: /opt/helios-machine-id
+        read_only: true
+        bind:
+          create_host_path: false

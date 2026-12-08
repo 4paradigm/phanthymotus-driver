@@ -158,6 +158,28 @@ def test_unknown_halt_acknowledgement_does_not_cancel_or_claim_stop():
     asyncio.run(check())
 
 
+def test_native_stop_does_not_release_a_nonempty_queue_or_replay_over_websocket():
+    async def check():
+        adapter, ws = session("left")
+        adapter.native = object()
+        adapter.task = "held-task"
+        adapter.phase = "running"
+        commands = []
+
+        async def native(action, args):
+            commands.append(action)
+            return {"queue_is_cleared": False}
+
+        adapter._native_command = native
+        with pytest.raises(RuntimeError, match="queue was not confirmed empty"):
+            await adapter.stop()
+        assert commands == ["halt", "cancel", "query"]
+        assert ws.sent == []
+        assert adapter.task == "held-task"
+
+    asyncio.run(check())
+
+
 def test_controller_holds_nonpreemptive_session_and_closes_loopback_transport():
     async def check():
         requests = []

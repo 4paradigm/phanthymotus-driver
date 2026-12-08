@@ -28,6 +28,12 @@ iNex 后端默认启用，单卡 `start` 返回 `ready`；Driver / 卡片启动�
 
 本实现已离线验证，尚未在真机验证。现场应确认当前 HMI 会话可执行选定分区的续跑和 `plan/cancel`，以及接受取消后不再保留原队列。真实协议拒绝时不得将卡片结果记为停止成功。
 
+### 原生 SDK 运动测试模式
+
+在已有 Compose 文件后叠加 [`deploy/compose.inex-native.yml`](deploy/compose.inex-native.yml)，使用机身上已安装的 iNex SDK。该模式在同一控制会话中改用原生 SDK 加载、启动、制动、续跑和取消单臂队列，并在取消成功后用原生 `plan/query_status` 确认该臂处于 IDLE、模式为 0 且队列条数为 0。关节实测反馈、急停、运动档位准备和非抢占租约仍由 iNex WebSocket 提供，不要求打开网页。SDK 超时或退出不自动重发原命令，也不切换到 WebSocket 重发。默认 Bot 部署仍使用原有 WebSocket 运动通道。
+
+该模式仅在独占测试窗口启用：Driver 保留并检查 HMI 租约，但原生客户端之间是否受同一仲裁尚未验证。请确保没有其他原生运动客户端、示教或遥控同时运行。SDK 和机身标识均只读挂载，路径可分别用 `HELIOS_INEX_SDK_DIR`、`HELIOS_INEX_MACHINE_ID_FILE` 覆盖。
+
 ## 数据与单位
 
 ### 里程计

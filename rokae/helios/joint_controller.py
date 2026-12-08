@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
+import os
+from pathlib import Path
+import sys
 import threading
 import time
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import aiohttp
@@ -46,6 +51,48 @@ class InexSession:
         self.owned = False
         self.keepalive = None
         self.lease_error = None
+        self.native = None
+
+    async def open_native(self, url, side):
+        self.require_lease()
+        root = Path("/opt/helios-inex-sdk")
+        if not (root / "env.sh").is_file() or not Path("/opt/helios-machine-id").is_file():
+            raise RuntimeError("native iNex SDK and machine ID must be mounted")
+        host = urlsplit(url).hostname
+        host = f"[{host}]" if ":" in host else host
+        self.native = await asyncio.create_subprocess_exec(
+            "/bin/bash", "-c", 'source "$1/env.sh" >/dev/null && exec "$2" -u -m rokae.helios.inex_sdk_worker "$3" "$4"',
+            "helios-joint-sdk", str(root), sys.executable, side, host,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        )
+        if (await self._native_reply()).get("ready") is not True:
+            raise RuntimeError("native iNex SDK worker not ready")
+
+    async def _native_reply(self):
+        try:
+            line = await asyncio.wait_for(self.native.stdout.readline(), 4)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            if self.native.returncode is None:
+                self.native.kill()
+            raise
+        if not line:
+            raise RuntimeError("native iNex SDK worker exited before replying")
+        message = json.loads(line)
+        if "error" in message:
+            raise RuntimeError(message["error"])
+        return message
+
+    async def _native_command(self, action, args):
+        self.require_lease()
+        # Refresh ownership before each native call. This does not make the
+        # SDK enforce HMI leases for other clients.
+        rep = await self.rpc("session/heartbeat", {})
+        if rep.get("mine") is not True:
+            self.owned = False
+            raise RuntimeError("cannot verify iNex control lease before native write")
+        self.native.stdin.write(json.dumps([action, args], allow_nan=False).encode() + b"\n")
+        await asyncio.wait_for(self.native.stdin.drain(), 1)
+        return (await self._native_reply())["result"]
 
     async def open(self, url):
         self.client = aiohttp.ClientSession()
@@ -60,6 +107,13 @@ class InexSession:
         self.keepalive = asyncio.create_task(self.heartbeat())
 
     async def close(self):
+        if self.native is not None:
+            self.native.stdin.close()
+            try:
+                await asyncio.wait_for(self.native.wait(), 1)
+            except asyncio.TimeoutError:
+                self.native.kill()
+                await self.native.wait()
         if self.keepalive is not None:
             self.keepalive.cancel()
             await asyncio.gather(self.keepalive, return_exceptions=True)
@@ -197,13 +251,17 @@ class InexSession:
         await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": 1})
         # Mark before transmitting: a lost acknowledgement can leave a queue.
         self.phase = "queue_only"
-        await self.rpc("robot/load_joint_waypoints", {"part": self.part, "speed_scale": velocity / 100,
-                                                       "waypoints": [{"joints": list(target), "blend_deg": 0}]})
+        if self.native is None:
+            await self.rpc("robot/load_joint_waypoints", {"part": self.part, "speed_scale": velocity / 100,
+                                                           "waypoints": [{"joints": list(target), "blend_deg": 0}]})
+        else:
+            await self._native_command("load", (target, velocity / 100))
         self.require_ready(await self.feedback())
         self.task = uuid4().hex  # locally correlated with one leased, single-arm queue
         self.phase = "running"
         self.observed_running = False
-        reply = await self.rpc("robot/start_joint_waypoint_path", {"part": self.part, "loop": 0})
+        reply = (await self.rpc("robot/start_joint_waypoint_path", {"part": self.part, "loop": 0})
+                 if self.native is None else await self._native_command("start", ()))
         if type(reply.get("motion_active")) is int and reply["motion_active"] == 1:
             self.observed_running = True
         return self.task
@@ -211,14 +269,21 @@ class InexSession:
     async def pause(self):
         if self.phase != "running" or not self.observed_running or self.task is None:
             raise RuntimeError("no confirmed iNex waypoint path is running")
-        await self.rpc("robot/halt", {"part": self.part, "brake_level": 0})
+        await self.halt()
         self.phase = "paused"
+
+    async def halt(self):
+        if self.native is None:
+            await self.rpc("robot/halt", {"part": self.part, "brake_level": 0})
+        else:
+            await self._native_command("halt", ())
 
     async def resume(self):
         if self.phase != "paused" or self.task is None:
             raise RuntimeError("no paused iNex waypoint path")
         self.phase, self.observed_running = "running", False
-        reply = await self.rpc("robot/resume_joint_waypoint_path", {"part": self.part})
+        reply = (await self.rpc("robot/resume_joint_waypoint_path", {"part": self.part})
+                 if self.native is None else await self._native_command("resume", ()))
         if type(reply.get("motion_active")) is int and reply["motion_active"] == 1:
             self.observed_running = True
         return self.task
@@ -230,7 +295,7 @@ class InexSession:
         if self.phase != "queue_only":
             # A submitted start could have taken effect even if its reply was lost.
             self.phase = "stopping"
-            await self.rpc("robot/halt", {"part": self.part, "brake_level": 0})
+            await self.halt()
             deadline = time.monotonic() + 4
             while True:
                 sample = await self.feedback()
@@ -241,7 +306,13 @@ class InexSession:
             self.phase = "queue_only"
         # Loading never starts motion. Cancel the selected queue without halting
         # a move we never started, including when the load acknowledgement is lost.
-        await self.rpc("plan/cancel", {"part": self.part})
+        if self.native is None:
+            await self.rpc("plan/cancel", {"part": self.part})
+        else:
+            await self._native_command("cancel", ())
+            plan = await self._native_command("query", ())
+            if plan.get("queue_is_cleared") is not True:
+                raise RuntimeError("native iNex cancel accepted but selected arm queue was not confirmed empty")
         self.phase = self.task = None
         self.observed_running = False
 
@@ -251,6 +322,7 @@ class InexJointController:
 
     def __init__(self, url):
         self.url = validate_url(url)
+        self.native = os.environ.get("HELIOS_INEX_NATIVE_MOTION") == "1"
         self._session = self._loop = self._thread = self._side = None
 
     def acquire(self, side):
@@ -264,9 +336,12 @@ class InexJointController:
         async def open_session():
             self._session = InexSession(side)
             await self._session.open(self.url)
+            if self.native:
+                async with self._session.lock:
+                    await self._session.open_native(self.url, side)
 
         try:
-            self._wait(open_session(), 12)
+            self._wait(open_session(), 17)
         except Exception:
             self.release(side)
             raise
@@ -305,7 +380,7 @@ class InexJointController:
         return self._call(side, "resume")
 
     def stop(self, side):
-        self._call(side, "stop", timeout=15)
+        self._call(side, "stop", timeout=30 if self.native else 15)
 
     def release(self, side):
         if side != self._side:

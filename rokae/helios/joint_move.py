@@ -358,7 +358,7 @@ class HeliosJointMove:
             status = "completed"
         except Exception as exc:
             status = "cancelled" if cancel.is_set() else "error"
-            result = {"reason": str(exc)}
+            result = {"reason": str(exc) or type(exc).__name__}
             if self._side == side and action != "stop_motion" and not self._needs_stop:
                 try:
                     self._release(side)
