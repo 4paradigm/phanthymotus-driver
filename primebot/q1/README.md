@@ -97,3 +97,14 @@ This branch integrates the joints work from #687 and expression work from #688 f
 The Dockerfile reuses the same generated vendor message workspace for both cards. `HOME=/tmp` and `ROS_LOG_DIR=/tmp/q1-ros-log` keep ROS logging writable for deployment UID 1000, whose image account has no home directory. The canonical Core DDS bind mount remains fixed; a separate robot profile is configured via `Q1_FASTDDS_PROFILE`.
 
 The integrated image has not been deployed or accepted. Building this branch does not update any running robot container.
+
+### Integrated image size
+
+Measured from the registry manifest for `release.261208.d05a922` (the build of this branch): the sum of compressed layer sizes is 264,048,960 bytes (~252 MiB); config digest `sha256:fbeb3cbaef62b57929615984789afdece694b3f57ae9412f6a7604f33e93c077`. This is the transfer size. The uncompressed `docker image inspect` size should be recorded on a reachable board; the earlier joints/expression numbers above remain the uncompressed reference points. Reproduce with:
+
+```bash
+TOKEN=$(curl -s 'https://bj-warehouse.tencentcloudcr.com/service/token?service=harbor-registry&scope=repository:phanthy-motus/drivers/primebot/q1:pull' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+curl -s -H "Authorization: Bearer $TOKEN" -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+  https://bj-warehouse.tencentcloudcr.com/v2/phanthy-motus/drivers/primebot/q1/manifests/release.261208.d05a922 \
+  | python3 -c 'import sys,json;d=json.load(sys.stdin);print(sum(l["size"] for l in d["layers"]))'
+```
