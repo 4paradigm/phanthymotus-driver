@@ -135,10 +135,21 @@ class PluginAndBundleTests(unittest.TestCase):
 
     def test_dispatch_returns_cached_flat_sample(self):
         nodes = _FakeNodes()
-        nodes.values["imu"] = {"quat_w": 1.0, "gyro_x": 0.1}
+        nodes.values["imu"] = {
+            "quat_w": 1.0, "quat_x": 0.0, "quat_y": 0.0, "quat_z": 0.0,
+            "gyro_x": 0.1, "gyro_y": 0.2, "gyro_z": 0.3,
+            "acc_x": 1.0, "acc_y": 2.0, "acc_z": 9.8,
+            "stamp_sec": 5, "stamp_nanosec": 100, "frame_id": "imu_link",
+            "usable": True,
+        }
         payload = m20.M20ImuPlugin(nodes).dispatch("imu", {})
         self.assertEqual(1.0, payload["quat_w"])
         self.assertEqual("running", payload["state"])
+        # 缓存必须整份透传：少一个标量字段就是回调/缓存层的回归。
+        for field in ("quat_w", "quat_x", "quat_y", "quat_z", "gyro_x", "gyro_y", "gyro_z",
+                      "acc_x", "acc_y", "acc_z", "stamp_sec", "stamp_nanosec", "frame_id", "usable"):
+            self.assertIn(field, payload, f"缓存的 {field} 丢了")
+        self.assertIs(True, payload["usable"])
 
     def test_before_the_first_message_the_schema_is_stable_and_all_null(self):
         """首帧之前也要给出同一套字段（全 null + usable false），
