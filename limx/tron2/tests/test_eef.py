@@ -582,6 +582,41 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(err_body['result']['isError'])
                 err_payload = json.loads(err_body['result']['content'][0]['text'])
                 self.assertFalse(err_payload['motion_sent'])
+
+                # move_by with capture_cameras attaches fresh image blocks after settling.
+                fake_vc = AsyncMock()
+                fake_vc.call = AsyncMock(return_value={
+                    'ok': True,
+                    'images': [{'index': 0, 'camera': 'head'}, {'index': 1, 'camera': 'right_wrist'}],
+                    'image_order_note': 'Attached images follow this exact order: [0] head, [1] right_wrist.',
+                    '_mcp_images': [
+                        {'mimeType': 'image/jpeg', 'data': 'AAAA'},
+                        {'mimeType': 'image/jpeg', 'data': 'BBBB'},
+                    ],
+                })
+                adapter.vision_capture = fake_vc
+                with _fast_timing():
+                    async with session.post(f'http://127.0.0.1:{port}/mcp', json={
+                        'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call',
+                        'params': {'name': 'eef', 'arguments': {
+                            'action': 'move_by', 'arm': 'right', 'dx_m': 0.02,
+                            'capture_cameras': ['head', 'right_wrist'],
+                        }},
+                    }) as resp:
+                        cap_body = await resp.json()
+                self.assertFalse(cap_body['result']['isError'])
+                blocks = cap_body['result']['content']
+                self.assertEqual(len(blocks), 3)
+                self.assertEqual(blocks[0]['type'], 'text')
+                self.assertEqual(blocks[1], {'type': 'image', 'mimeType': 'image/jpeg', 'data': 'AAAA'})
+                self.assertEqual(blocks[2], {'type': 'image', 'mimeType': 'image/jpeg', 'data': 'BBBB'})
+                cap_payload = json.loads(blocks[0]['text'])
+                self.assertEqual(cap_payload['status'], 'completed')
+                self.assertEqual(len(cap_payload['images']), 2)
+                self.assertNotIn('_mcp_images', cap_payload)
+                fake_vc.call.assert_awaited_once_with({
+                    'action': 'capture_photo', 'cameras': ['head', 'right_wrist'],
+                })
         finally:
             await runner.cleanup()
 

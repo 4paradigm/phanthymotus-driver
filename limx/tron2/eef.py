@@ -66,8 +66,9 @@ TRANSLATION_FIELDS = ('dx_m', 'dy_m', 'dz_m')
 ROTATION_FIELDS = ('rx_rad', 'ry_rad', 'rz_rad')
 DELTA_FIELDS = (*TRANSLATION_FIELDS, *ROTATION_FIELDS, 'opening_delta_m')
 POSE_FIELDS = ('x_m', 'y_m', 'z_m', 'qx', 'qy', 'qz', 'qw')
+CAPTURE_CAMERA_NAMES = ('head', 'left_wrist', 'right_wrist')
 METADATA_FIELDS = {'action', 'instance_id', '_trace_id'}
-ALLOWED_FIELDS = METADATA_FIELDS | {'arm', *DELTA_FIELDS, *POSE_FIELDS, 'opening_m'}
+ALLOWED_FIELDS = METADATA_FIELDS | {'arm', 'capture_cameras', *DELTA_FIELDS, *POSE_FIELDS, 'opening_m'}
 
 
 def finite(value):
@@ -265,6 +266,17 @@ def validate_arguments(args):
     if arm not in SIDES:
         raise ValueError('arm must be "left" or "right"')
 
+    if 'capture_cameras' in args and args['capture_cameras'] is not None:
+        cap = args['capture_cameras']
+        if isinstance(cap, str):
+            if cap not in (*CAPTURE_CAMERA_NAMES, 'all'):
+                raise ValueError('capture_cameras string must be head, left_wrist, right_wrist, or all')
+        elif isinstance(cap, list) and 1 <= len(cap) <= 3:
+            if any(not isinstance(c, str) or c not in CAPTURE_CAMERA_NAMES for c in cap) or len(set(cap)) != len(cap):
+                raise ValueError('capture_cameras list must contain 1-3 unique names from head, left_wrist, right_wrist')
+        else:
+            raise ValueError('capture_cameras must be a camera name or non-empty list of 1-3 unique camera names')
+
     if action == 'move_by':
         if any(k in args for k in (*POSE_FIELDS, 'opening_m')):
             raise ValueError('move_by accepts relative deltas only, not absolute pose or opening_m')
@@ -316,6 +328,13 @@ def tool(metadata=None):
         'qw': {'type': 'number', 'description': '目标姿态单位四元数（xyzw）的 w 分量'},
         'opening_m': {'type': 'number', 'minimum': 0, 'maximum': MAX_GAP_M,
                       'description': '夹爪的目标绝对开口宽度（米，0=闭合，0.085=最大张开）'},
+        'capture_cameras': {
+            'type': 'array',
+            'items': {'type': 'string', 'enum': list(CAPTURE_CAMERA_NAMES)},
+            'minItems': 1,
+            'maxItems': 3,
+            'description': '可选：动作稳定完成后立即抓取并附带返回的新鲜 RGB 视角（如 ["head","left_wrist"] 或 ["head","right_wrist"]），一步返回位姿与双视角画面，省去额外抓图轮次。',
+        },
     }
     return {
         'name': 'eef',
@@ -325,7 +344,7 @@ def tool(metadata=None):
             'TRON2 双臂末端执行器（TCP）位姿与夹爪控制。参考系为 base_Link（+X 前、+Y 左、+Z 上），'
             'TCP 为 MoveP_left_TCP / MoveP_right_TCP；位置和夹爪开口以米计（夹爪 0~0.085 m），'
             '姿态为 xyzw 单位四元数。内置限速分段 MoveP（0.03 m / 0.15 rad 每 0.20 s）与快速稳定检测，'
-            '完成后返回实测 TCP 位姿、朝向轴（axes_in_reference）和夹爪开口。'
+            '完成后返回实测 TCP 位姿、朝向轴（axes_in_reference）和夹爪开口；传入 capture_cameras 时自动在稳定后附带返回新鲜相机画面。'
             '机械臂常规存在厘米级跟踪误差，status="completed" 即表示指令已执行完毕，直接基于实测状态与画面继续下一步即可。'
         ),
         'inputSchema': {
@@ -346,14 +365,14 @@ def tool(metadata=None):
                     'description': '读取左右臂实时 TCP 位姿（含 axes_in_reference）、夹爪开口、工作空间边界与就绪状态。',
                 },
                 'move_by': {
-                    'params': ['arm', *DELTA_FIELDS],
+                    'params': ['arm', *DELTA_FIELDS, 'capture_cameras'],
                     'required': ['arm'],
-                    'description': '在所选臂当前实测 TCP 位姿或夹爪开口上叠加相对增量并执行；平移超出工作空间边界时沿方向截断。',
+                    'description': '在所选臂当前实测 TCP 位姿或夹爪开口上叠加相对增量并执行；平移超出工作空间边界时沿方向截断。可传 capture_cameras 在稳定后自动附带返回新鲜双视角图。',
                 },
                 'move_to': {
-                    'params': ['arm', *POSE_FIELDS, 'opening_m'],
+                    'params': ['arm', *POSE_FIELDS, 'opening_m', 'capture_cameras'],
                     'required': ['arm'],
-                    'description': '设定完整 TCP 绝对位姿（x_m..qw）、绝对夹爪开口（opening_m）或两者并执行。',
+                    'description': '设定完整 TCP 绝对位姿（x_m..qw）、绝对夹爪开口（opening_m）或两者并执行。可传 capture_cameras 在稳定后自动附带返回新鲜双视角图。',
                 },
                 'cancel': {
                     'params': [],
@@ -938,6 +957,26 @@ class EefController:
                     'segments_sent': segments_sent,
                     'elapsed_s': result['elapsed_s'],
                 }
+
+                # Optional post-settle fresh camera capture: one round-trip for move + observe.
+                cap_arg = args.get('capture_cameras')
+                if cap_arg is not None and not cancelled:
+                    vc = getattr(self.adapter, 'vision_capture', None)
+                    if vc is not None:
+                        cap_req = ({'action': 'capture_photo', 'camera': cap_arg}
+                                   if isinstance(cap_arg, str)
+                                   else {'action': 'capture_photo', 'cameras': list(cap_arg)})
+                        try:
+                            cap = await vc.call(cap_req)
+                            result['images'] = cap.get('images', [])
+                            result['image_order_note'] = cap.get('image_order_note', '')
+                            if cap.get('_mcp_images'):
+                                result['_mcp_images'] = cap['_mcp_images']
+                        except (ValueError, OSError, asyncio.TimeoutError) as exc:
+                            result['capture_error'] = str(exc)[:200]
+                    else:
+                        result['capture_error'] = 'vision_capture is not enabled on this driver'
+
                 return result
         finally:
             self.active = None
