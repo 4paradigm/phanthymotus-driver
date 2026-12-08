@@ -32,6 +32,16 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
+## joints 卡（关节反馈）
+
+独立 sensor 卡 `joints`，把已有 ROS2 `/JOINTS_DATA`（`JointsData`）的 16 关节样本扁平成顶层标量，不控制关节。
+
+- payload：`joint_00_*` 至 `joint_15_*` 的位置 / 速度 / 力矩 / 电机温度 / 驱动温度，全部顶层标量（`data/json`）；`joint_count`、`usable_joints`、`ready` 报有效性。
+- 收不到 `/JOINTS_DATA` 或缺关节时 `ready=false`、缺失字段为 null，不虚构关节数据。
+- `expected_joints` 在 `__init__` 校验，必须在 `[1, 16]`，越界抛 `ValueError`、不 clamp。
+- 该 tool 由独立 `M20JointsPlugin` 声明，不再由 `M20StatePlugin` 重复声明；ROS2 订阅与发布仍走原有共享节点。
+- 注册守卫：`config.yaml` 的 `plugins.joints.enabled`，`Dockerfile` 单独 `COPY joints_spec.py`。
+
 ## 型号边界
 
 默认 `model_variant: standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
