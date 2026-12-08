@@ -42,7 +42,7 @@ rokae-helios:
     # The Orbbec SDK reads device properties from the udev database.
     - /run/udev:/run/udev:ro
   environment:
-    - HELIOS_JOINT_MOVE_ENABLED=${HELIOS_JOINT_MOVE_ENABLED:-0}
+    - HELIOS_JOINT_MOVE_ENABLED=${HELIOS_JOINT_MOVE_ENABLED:-1}
     - AGENT_CORE_CA_CERT=${AGENT_CORE_CA_CERT:-/run/helios-core-ca/cert.pem}
     - ROS_DOMAIN_ID=42
     - RMW_IMPLEMENTATION=rmw_fastrtps_cpp

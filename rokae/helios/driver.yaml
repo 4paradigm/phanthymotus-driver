@@ -6,7 +6,7 @@ hardware_model: helios-2.1
 image_name: rokae-helios
 port: 15747
 mcp_url: http://localhost:15747/mcp
-description: Helios telemetry and opt-in single-arm iNex joint motion
+description: Helios telemetry and single-arm iNex joint motion
 build_context_extras:
   - ../../common
 cards:

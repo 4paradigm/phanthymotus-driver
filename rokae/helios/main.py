@@ -33,7 +33,7 @@ def main():
     namespace = resolve_namespace(config)
     chassis = chassis_feedback(config)
     arm_control = None
-    if os.environ.get("HELIOS_JOINT_MOVE_ENABLED") == "1":
+    if os.environ.get("HELIOS_JOINT_MOVE_ENABLED", "1") == "1":
         arm_control = InexJointController(os.environ.get("HELIOS_STATE_URL", config["state_url"]))
     plugins = [HeliosJoints(config, namespace, ros2),
                HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),

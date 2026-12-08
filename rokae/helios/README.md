@@ -10,7 +10,7 @@
 | `loco_state` | sensor | 原厂里程计位置和朝向、机体系速度，默认 10 Hz |
 | `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，合并为约 10 Hz 的 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
-| `joint_move` | actuator | 越疆式单臂七轴关节运动；iNex 控制默认禁用 |
+| `joint_move` | actuator | 越疆式单臂七轴关节运动；iNex 后端默认启用 |
 
 ## 单臂关节运动 `joint_move`
 
@@ -20,7 +20,7 @@
 
 `joint_controller.py` 使用 iNex HMI WebSocket（与状态流相同的部署地址）。卡片获取非抢占的 iNex 控制权，要求选择的手臂已由操作者在 HMI 准备好，同时检查急停、上电、规划器状态、实测位置/速度及七轴软限位。绝对和相对动作各加载一个关节目标并单次执行。暂停使用按臂 `robot/halt`，继续调用 `robot/resume_joint_waypoint_path` 恢复同一个队列。停止使用按臂制动、确认停稳、`plan/cancel` 和新的停稳反馈；取消拒绝、反馈缺失或控制权丢失时不会回报成功，也不会退回整机 `robot/stop_motion`。
 
-默认可在画布查看表单，`start` 返回 `unavailable`，不打开运动会话。用于现场动作验收时，合并 [`deploy/compose.joint-move.yml`](deploy/compose.joint-move.yml)，通过 `HELIOS_CORE_CA_FILE` 指定宿主机上的可信 Core CA 证书，并确保 `HELIOS_AGENT_CORE_URL` 使用该证书能校验的 HTTPS 名称。已启用时，Driver / 卡片启动本身仍不连接运动会话。
+iNex 后端默认启用，单卡 `start` 返回 `ready`；Driver / 卡片启动本身不连接运动会话，不会让手臂运动。仅做静态联调时，可在部署环境显式设置 `HELIOS_JOINT_MOVE_ENABLED=0`，此时仍可查看表单，`start` 返回 `unavailable`。动作回执仍需可信的 HTTPS：合并 [`deploy/compose.joint-move.yml`](deploy/compose.joint-move.yml)，通过 `HELIOS_CORE_CA_FILE` 指定宿主机上的 Core CA 证书，并确保 `HELIOS_AGENT_CORE_URL` 使用容器可访问且证书能校验的 HTTPS 名称。`ready` 只表示后端已启用，不代表回执的证书或连接已验证。
 
 就绪失败的回执包含具体的上电、急停、整机状态、规划器或关节速度原因。如果加载路点后、发送启动请求前的复检失败，清理只取消所选臂的路点，不对尚未启动的路径发 `halt`。如果已发送启动请求，则仍按制动、确认停稳、取消队列的顺序清理。缺少可识别的制动应答时，回执会给出响应字段名；不会把未知应答当作停止成功。
 
