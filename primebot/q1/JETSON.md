@@ -1,0 +1,43 @@
+# Jetson joints + expression 集成部署
+
+本分支整合 #687 与 #688，供两张卡共同验收。此阶段仅提交 PR 与构建镜像，未部署此集成版本。
+
+## 工具与归属
+
+- 默认机载入口保留 main 已有的 battery，只注册一次，battery.py 不作修改。
+- Jetson 专用入口提供 joints、其配套 model 资源及 expression，不注册 battery。
+- 本次验收对象仅为 joints 与 expression。model 为 joints 骨架渲染所需资源，不作为独立贡献申报。官方 URDF 由操作者安装，不随代码或镜像分发。
+
+## 网络与数据前提
+
+Jetson 与 Q1 不共享 iceoryx。专用 Compose 强制 `Q1_JOINT_TRANSPORT=ros2`，不挂载 /tmp、不共享 PID/IPC。Q1 必须通过受支持的遥测出口或只读桥接发布 JointStateArray 与 Imu，且与 Jetson 时钟同步。无源数据时应显示 waiting/stale，不冒充实时。
+
+Core DDS 固定挂载 `/opt/phanthy-motus/dds-local.xml`。机器人网络 profile 单独通过 `Q1_ROBOT_DDS` 挂载并供 `Q1_FASTDDS_PROFILE` 使用，不替换 Core 的回环隔离配置。
+
+## 配置
+
+在 deploy 目录的 .env 填写：
+
+```dotenv
+Q1_IMAGE=填入本集成分支构建的镜像
+AGENT_CORE_URL=https://127.0.0.1:15678
+Q1_ROBOT_DDS=/Jetson实际路径/robot-dds.xml
+Q1_MODEL_DIR=/Jetson实际路径/official-q1-model
+```
+
+模型目录应有 q1_v3.urdf。model 只返回 link/joint/origin/axis/limit 等运动学信息，剥离 visual、mesh、collision、inertial。没有模型时返回 missing_skeleton_model，不把通用回退骨架当作 Q1 模型。
+
+默认端口 15748、命名空间 primebot_q1，机器人域 0、Core 域 42，按现场情况调整 config.jetson.yaml。可覆盖 Q1_JOINT_TOPIC、Q1_IMU_TOPIC、Q1_EXPRESSION_SERVICE，消息类型须保持兼容。
+
+准备验收后再执行：
+
+```bash
+docker compose --env-file .env -f compose.jetson.yaml config
+docker compose --env-file .env -f compose.jetson.yaml up -d
+```
+
+容器名固定 embodied-primebot-q1，同机部署前须协调该名字的现有使用者。Core 与 Driver 默认同机，注册地址使用 localhost；跨主机 Core 需另行配置注册地址、鉴权和数据域。
+
+## 验收
+
+确认 joints 为 live、22 关节随动，断流后不继续标 live，model 来自实际 Q1 官方模型。expression 确认请求被接受并人工核对屏幕；厂商没有动画完成信号，不宣称播放完成。离线测试不能代替新集成镜像的真机验收。

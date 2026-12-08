@@ -1,0 +1,28 @@
+services:
+  primebot-q1:
+    image: ${Q1_IMAGE:?Set the integrated Q1 image}
+    container_name: embodied-primebot-q1
+    platform: linux/arm64
+    network_mode: host
+    restart: unless-stopped
+    command: ["/bin/bash", "-c", "source /opt/ros/humble/setup.bash && source /q1_ws/install/setup.bash && exec python3 /work/primebot/q1/jetson_main.py"]
+    environment:
+      HOME: /tmp
+      ROS_LOG_DIR: /tmp/q1-ros-log
+      CONFIG_PATH: /cfg/jetson.yaml
+      AGENT_CORE_URL: ${AGENT_CORE_URL:-https://127.0.0.1:15678}
+      Q1_JOINT_TRANSPORT: ros2
+      Q1_JOINT_TOPIC: ${Q1_JOINT_TOPIC:-/aima/hal/joint/state}
+      Q1_IMU_TOPIC: ${Q1_IMU_TOPIC:-/aima/hal/imu/state}
+      Q1_EXPRESSION_SERVICE: ${Q1_EXPRESSION_SERVICE:-/aimdk_5Fmsgs/srv/PlayEmotion}
+      Q1_MODEL_PATH: /models/q1/q1_v3.urdf
+      Q1_FASTDDS_PROFILE: /cfg/robot-dds.xml
+      FASTRTPS_DEFAULT_PROFILES_FILE: /opt/phanthy-motus/dds-local.xml
+    volumes:
+      - ./config.jetson.yaml:/cfg/jetson.yaml:ro
+      - ${Q1_ROBOT_DDS:?Set vendor-network DDS XML}:/cfg/robot-dds.xml:ro
+      - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+      - ${Q1_MODEL_DIR:?Set local official URDF directory}:/models/q1:ro
+    logging:
+      driver: local
+      options: {max-size: 10m, max-file: '3'}
