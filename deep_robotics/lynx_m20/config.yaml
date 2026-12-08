@@ -27,3 +27,12 @@ topics:
   gps: "/GPS"
   joints: "/JOINTS_DATA"
   odometry: "/ODOM"
+
+thermometry:
+  enabled: false
+  host: null
+  scheme: https
+  allow_plain_http: false
+  credential_file: /run/secrets/m20_hikvision.json
+  channel_id: null
+  scene_id: null
