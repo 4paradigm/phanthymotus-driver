@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 import threading
+import types
 import unittest
 from pathlib import Path
 
@@ -28,6 +29,23 @@ def load(name, path):
 
 battery_spec = load("m20_battery_spec", DRIVER / "battery_spec.py")
 m20 = load("m20_battery_device", DRIVER / "device.py")
+
+
+def _install_std_msgs_stub():
+    """本机不一定装了 ROS 2；轮询线程里只用到 String.data，给个最小替身。"""
+    if "std_msgs.msg" in sys.modules:
+        return
+    package = types.ModuleType("std_msgs")
+    message = types.ModuleType("std_msgs.msg")
+
+    class String:
+        def __init__(self):
+            self.data = ""
+
+    message.String = String
+    package.msg = message
+    sys.modules["std_msgs"] = package
+    sys.modules["std_msgs.msg"] = message
 
 
 class _FakePublisher:
@@ -138,7 +156,34 @@ class BatterySpecTests(unittest.TestCase):
         self.assertGreaterEqual(result["average_power_duration_s"], 180.0)
         self.assertAlmostEqual(648 * 0.8 / 600 * 60, result["remaining_runtime_minutes"], places=1)
 
-    def test_pack_voltage_rejects_out_of_range_and_disagreeing_cells(self):
+    def test_one_hz_samples_still_accumulate_energy_and_runtime(self):
+        # 默认 poll_interval_s 就是 1.0，而 1 Hz 的相邻样本间隔必然 > 0.25 s。
+        # 旧版用固定 MAX_GAP_S 卡积分，默认配置下每次轮询都判成断流，于是
+        # discharged_energy_wh 恒为 0、average 与 runtime 恒为 null——这张卡最主要
+        # 的三个指标在真机上会一直是空的。这里按实际调用方式（周期 ×2）复现并守住。
+        power = battery_spec.BatteryPower(capacity_wh=648.0, max_gap_s=2.0)
+        now = 0.0
+        result = None
+        for _ in range(240):
+            now += 1.0
+            result = power.update(60.0, -10.0, 80, now)
+        self.assertGreater(result["discharged_energy_wh"], 0.0)
+        self.assertAlmostEqual(600.0, result["average_power_w_180s"], places=1)
+        self.assertAlmostEqual(648 * 0.8 / 600 * 60, result["remaining_runtime_minutes"], places=1)
+        self.assertGreaterEqual(result["average_power_duration_s"], 180.0)
+
+    def test_default_gap_is_meant_for_dense_sampling_only(self):
+        # 契约留痕：不给 max_gap_s 时只适合密集采样，1 Hz 样本不会被积分。
+        power = battery_spec.BatteryPower()
+        power.update(60.0, -10.0, 80, 0.0)
+        result = power.update(60.0, -10.0, 80, 1.0)
+        self.assertEqual(0.0, result["discharged_energy_wh"])
+
+    def test_max_gap_must_be_positive(self):
+        for bad in (0, -1.0):
+            with self.assertRaises(ValueError):
+                battery_spec.BatteryPower(max_gap_s=bad)
+
         self.assertIsNone(battery_spec.validate_pack_voltage(60.0, [], min_v=18.0, max_v=54.0))
         self.assertIsNone(battery_spec.validate_pack_voltage(50.0, [4000, 4000]))
         self.assertEqual(52.0, battery_spec.validate_pack_voltage(52.0, [26000, 26000]))
@@ -157,6 +202,60 @@ class BatterySpecTests(unittest.TestCase):
         for invalid in (0.1, 6.0, "x", True):
             with self.assertRaises(ValueError):
                 battery_spec.validate_poll_interval(invalid)
+
+
+class BatteryPollingGenerationTests(unittest.TestCase):
+    """轮询代际：stop / 重启之后旧循环不能再写快照，也不能再发样本。"""
+
+    def _nodes(self, *, current, on_read=None):
+        _install_std_msgs_stub()
+        nodes = object.__new__(m20.M20Nodes)
+        nodes.lock = threading.Lock()
+        nodes.values = {}
+        nodes._battery_generation = current
+        nodes._battery_running = True
+        nodes._battery_interval = 1.0
+        nodes._battery_stopped = threading.Event()
+        nodes._battery_min_v = None
+        nodes._battery_max_v = None
+        nodes.battery_power = battery_spec.BatteryPower(max_gap_s=2.0)
+        nodes.battery_pub = _FakePublisher()
+        nodes.native = types.SimpleNamespace(last_error=None, request=None)
+
+        def request(message_type, command):
+            if on_read is not None:
+                on_read(nodes)
+            return {"PatrolDevice": {"Items": {"Battery1": {
+                "SOC": 80, "voltage": 3000, "current": -2000}}}}
+
+        nodes.native.request = request
+        return nodes
+
+    def test_read_during_a_restart_does_not_touch_the_snapshot(self):
+        # 一次 1002/5 最长 1.5 s，而 stop 只 join 1 s：旧请求完全可能在 stop 报完
+        # idle 之后才拿到数据，这时不能再把这一拍写进 values。
+        def bump(node):
+            node._battery_generation += 1
+
+        nodes = self._nodes(current=1, on_read=bump)
+        nodes.read_battery(generation=1)
+        self.assertNotIn("battery", nodes.values)
+        self.assertFalse(nodes._battery_still_current(1))
+
+    def test_read_of_the_current_generation_still_writes_the_snapshot(self):
+        nodes = self._nodes(current=2)
+        nodes.read_battery(generation=2)
+        self.assertTrue(nodes.values["battery"]["ready"])
+        self.assertTrue(nodes._battery_still_current(2))
+
+    def test_loop_does_not_publish_when_stopped_during_the_read(self):
+        def stop(node):
+            node._battery_running = False
+
+        nodes = self._nodes(current=1, on_read=stop)
+        nodes._battery_loop(1)
+        self.assertEqual([], nodes.battery_pub.messages)
+        self.assertNotIn("battery", nodes.values)
 
 
 class PluginAndBundleTests(unittest.TestCase):

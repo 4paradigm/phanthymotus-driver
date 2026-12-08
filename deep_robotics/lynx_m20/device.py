@@ -65,7 +65,11 @@ class M20Nodes:
             battery_cfg.get("poll_interval_s", 1.0)
         )
         capacity_wh = battery_cfg.get("capacity_wh")
-        self.battery_power = battery_spec.BatteryPower(capacity_wh=capacity_wh)
+        # 积分步长跟着轮询周期走：留两倍周期，能容忍一次调度延迟或一次丢帧，
+        # 再长就是真的断流，该丢掉这段积分。
+        self.battery_power = battery_spec.BatteryPower(
+            capacity_wh=capacity_wh, max_gap_s=self._battery_interval * 2.0
+        )
         self._battery_min_v = battery_cfg.get("min_pack_voltage_v")
         self._battery_max_v = battery_cfg.get("max_pack_voltage_v")
         self._battery_running = False
@@ -158,8 +162,13 @@ class M20Nodes:
             self._battery_thread.join(timeout=1.0)
         self._battery_thread = None
 
-    def read_battery(self) -> dict:
-        """读一次原生设备状态并构造扁平 payload；读失败发 stale 样本。"""
+    def read_battery(self, generation: int | None = None) -> dict:
+        """读一次原生设备状态并构造扁平 payload；读失败发 stale 样本。
+
+        ``generation`` 非 None 时，读到一半被 ``stop``/重启打断就不再写回快照：
+        一次 TCP 请求最长 1.5 s，而 ``stop`` 只 join 1 s，旧循环完全可能在
+        「已经报 idle」之后把这一拍的数据塞进 ``values``。
+        """
         try:
             response = self.native.request(1002, 5)
             records = battery_spec.find_battery_records(battery_spec.extract_items(response))
@@ -179,13 +188,25 @@ class M20Nodes:
             )
             payload["error"] = str(exc)[:180]
         with self.lock:
+            if not self._battery_still_current(generation):
+                return payload
             self.values["battery"] = payload
         return payload
+
+    def _battery_still_current(self, generation: int | None) -> bool:
+        """这一拍是否还属于当前在跑的那次轮询。"""
+        if generation is None:
+            return True
+        return self._battery_running and generation == self._battery_generation
 
     def _battery_loop(self, generation: int):
         from std_msgs.msg import String as BatteryString
         while self._battery_running and generation == self._battery_generation:
-            payload = self.read_battery()
+            payload = self.read_battery(generation)
+            # read 期间可能被 stop 或被下一次 start 顶掉；这里必须再确认一次，
+            # 否则会替已经停掉的卡再发一拍。
+            if not self._battery_still_current(generation):
+                break
             message = BatteryString()
             message.data = json.dumps(payload, ensure_ascii=False)
             self.battery_pub.publish(message)

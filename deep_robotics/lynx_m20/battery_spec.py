@@ -180,14 +180,21 @@ class BatteryPower:
     """放电功率、累计能量、固定窗口平均功率与剩余续航（PR #574 思路）。"""
 
     WINDOW_S = 180.0
+    # 默认积分步长上限。轮询周期是可配的（0.2–5 s），必须由调用方按实际周期覆盖：
+    # 用固定 0.25 s 去卡 1 Hz 的采样，等于每次轮询都判成「断流」而把能量清零。
     MAX_GAP_S = 0.25
     STEP_S = 0.1
     STALE_S = 1.0
 
-    def __init__(self, *, capacity_wh=None):
+    def __init__(self, *, capacity_wh=None, max_gap_s=None):
         self.capacity_wh = finite_number(capacity_wh)
         if self.capacity_wh is not None and self.capacity_wh <= 0:
             raise ValueError("capacity_wh must be positive")
+        self.max_gap_s = self.MAX_GAP_S
+        if max_gap_s is not None:
+            self.max_gap_s = finite_number(max_gap_s)
+            if self.max_gap_s is None or self.max_gap_s <= 0:
+                raise ValueError("max_gap_s must be positive")
         self.energy_wh = 0.0
         self._last = None  # (monotonic s, power W or None)
         self._window = deque()
@@ -203,7 +210,7 @@ class BatteryPower:
         # 只有连续两次都是放电才积分；充电/空闲/无效样本不能混入放电能量。
         joined = (
             last is not None and power is not None and last[1] is not None
-            and power > 0 and last[1] > 0 and 0 < now - last[0] <= self.MAX_GAP_S
+            and power > 0 and last[1] > 0 and 0 < now - last[0] <= self.max_gap_s
         )
         if joined:
             self.energy_wh += (last[1] + power) * (now - last[0]) / 7200
