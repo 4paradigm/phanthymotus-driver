@@ -5862,6 +5862,11 @@ class FacePlayWiringTests(unittest.TestCase):
         schema = face.get_tool()["inputSchema"]
         self.assertEqual(sorted(schema["properties"]), ["action", "e_id", "e_path", "repeat"])
         self.assertEqual(schema["x-resource"], "head")
+        # Agent Core 按 x-action-params 拆子工具，只暴露列出的参数：
+        # ID-only 播放和循环播放都要靠 e_id / repeat 出现在 play 的参数里。
+        self.assertEqual(schema["x-action-params"]["play"]["params"], ["e_path", "e_id", "repeat"])
+        self.assertEqual(schema["x-action-params"]["list"]["params"], [])
+        self.assertEqual(schema["x-action-params"]["cancel"]["params"], [])
         self.assertEqual(schema["x-hooks"], {
             hook_id: {"action": "effect", "params": {"hook_id": hook_id}}
             for hook_id in ("on_kws_wakeup", "on_thinking", "on_error", "on_idle")})
@@ -5916,6 +5921,10 @@ class FacePlayWiringTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             face.dispatch("play", {"e_path": "/emo/manual", "repeat": -1})
         self.assertEqual(transport.calls, [])
+        face.dispatch("play", {"e_id": 15})  # ID-only 播放
+        ((_, by_id),) = self._emoticon_calls(transport)
+        self.assertEqual((by_id["e_path"], by_id["e_id"]), ("", 15))
+        transport.calls.clear()
         out = face.dispatch("play", {"e_path": "/emo/manual", "e_id": 15, "repeat": 0})
         self.assertEqual(out["mode"], "manual")
         ((_, play),) = self._emoticon_calls(transport)

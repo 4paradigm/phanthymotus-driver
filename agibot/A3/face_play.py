@@ -146,9 +146,12 @@ class FaceArbiter:
                 repeat = 1
             if isinstance(repeat, bool) or not isinstance(repeat, int) or repeat < 0:
                 raise ValueError(f"plugins.face_play.effects[{hook_id!r}] repeat 必须是非负整数")
+            e_path = spec.get("e_path")
+            if e_path is not None and not isinstance(e_path, str):
+                raise ValueError(f"plugins.face_play.effects[{hook_id!r}] e_path 必须是字符串")
             # 空字符串是配置模板里的占位写法，等于不绑这个状态。
-            if spec.get("e_path"):
-                bound[hook_id] = (spec["e_path"], repeat)
+            if e_path:
+                bound[hook_id] = (e_path, repeat)
         return bound
 
     # -- interface ---------------------------------------------------------------------

@@ -5107,8 +5107,9 @@ class FacePlayPlugin:
     def get_tool(self):
         schema = action_schema(
             {"list": ([], "列出可用 emoticon 表情资源（GetResourceList emoticon 类）"),
-             "play": (["e_path"], "播放表情动画（e_id 可选，repeat 为重播次数；手动播放期间"
-                                  "agent 状态表情让路）"),
+             "play": (["e_path", "e_id", "repeat"],
+                      "播放表情动画（e_path 与 e_id 至少给一个；repeat 为重播次数，0 循环；"
+                      "手动播放期间 agent 状态表情让路）"),
              "cancel": ([], "停止本卡播放的表情（循环表情播完当前一遍后结束）；也退出手动模式")},
             {
                 "e_path": {"type": "string", "description": "表情文件绝对路径（list → emoticon）"},
@@ -6730,9 +6731,9 @@ def build_plugins(config, namespace, ros2):
     mapping + navigation + relocalization + map_get (incl. the map resource
     list); spatial_map is the sensor/mapping visualization card. wakeup dropped
     (AimDK v3.2 exposes no raw mic stream — only wake-word events, useless
-    without audio access). loco/waist_control/face_play need ros2_plugin_proto
+    without audio access). loco/waist_control need ros2_plugin_proto
     (dev-kit prebuilt) to publish their RosMsgWrapper commands and are withheld
-    entirely when it is not importable.
+    entirely when it is not importable; face_play uses SkillPilot RPC and does not.
     """
     rpc = A3Rpc(config)
     nodes = A3Nodes(config, namespace, ros2, rpc)

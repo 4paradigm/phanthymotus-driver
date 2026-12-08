@@ -116,6 +116,11 @@ class ConfigTests(ArbiterCase):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 self.make(effects={"on_error": {"e_path": "/x", "repeat": bad}})
 
+    def test_rejects_non_string_path(self):
+        for bad in (123, ["/x"], {"path": "/x"}):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.make(effects={"on_thinking": {"e_path": bad, "repeat": 0}})
+
     def test_rejects_idle_path(self):
         with self.assertRaises(ValueError):
             self.make(effects={"on_idle": {"e_path": "/x"}})
