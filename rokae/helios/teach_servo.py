@@ -102,7 +102,7 @@ def decode_reply(method, fmt, data):
     return struct.unpack_from(fmt, data)
 
 
-def serve(client, wire, part, params_path=Path("/opt/helios-motion-params.yaml")):
+def serve(client, wire, part, params_path=Path("/opt/helios-motion-params.yaml"), *, reply_stream=None):
     def rpc(method, fmt, *args):
         rc, data = client.call_rpc(method, struct.pack(fmt, *args), 1000)
         if rc != 0:
@@ -138,7 +138,7 @@ def serve(client, wire, part, params_path=Path("/opt/helios-motion-params.yaml")
         tune = rpc("plan/get_servo_tune", wire.FMT_QUERY, part)
         velocities = servo_velocity_limits(params_path, part, tune)
         print(json.dumps({"min_deg": low, "max_deg": high, "velocity_deg_s": velocities},
-                         allow_nan=False), flush=True)
+                         allow_nan=False), file=reply_stream, flush=True)
         while True:
             if armed and not select.select([sys.stdin], [], [], 0.25)[0]:
                 raise TimeoutError("ServoJ 目标更新中断")
@@ -150,7 +150,7 @@ def serve(client, wire, part, params_path=Path("/opt/helios-motion-params.yaml")
             ack = {"ack": received}
             if command == "disown":
                 armed = False
-                print(json.dumps({"ack": received}), flush=True)
+                print(json.dumps({"ack": received}), file=reply_stream, flush=True)
                 break
             if command == "start" and not armed:
                 armed = True  # A timed-out mode change can still have reached the controller.
@@ -172,7 +172,7 @@ def serve(client, wire, part, params_path=Path("/opt/helios-motion-params.yaml")
                 client.spin_once()
             else:
                 raise ValueError("无效的 ServoJ 指令或状态")
-            print(json.dumps(ack), flush=True)
+            print(json.dumps(ack), file=reply_stream, flush=True)
     finally:
         try:
             if armed:
@@ -182,14 +182,20 @@ def serve(client, wire, part, params_path=Path("/opt/helios-motion-params.yaml")
 
 
 if __name__ == "__main__":
+    from common import logsafe
+
+    # fd 1 carries JSON replies to ServoPipe. Send Python SDK diagnostics to the container's stderr.
+    reply_stream = sys.stdout
+    logsafe.install(check_fd=False)
+    sys.stdout = sys.stderr
     try:
         part = int(sys.argv[1])
         os.environ["INEX_CONNECT"] = f"tcp/{sys.argv[2]}:7447"
         os.environ["INEX_MACHINE_ID"] = Path("/opt/helios-machine-id").read_text().strip()
         from inex import Client
         import robot_wire
-        serve(Client(), robot_wire, part)
+        serve(Client(), robot_wire, part, reply_stream=reply_stream)
     except Exception as exc:
-        print(json.dumps({"error": str(exc) or type(exc).__name__}), flush=True)
+        print(json.dumps({"error": str(exc) or type(exc).__name__}), file=reply_stream, flush=True)
         os._exit(1)
     os._exit(0)  # The SDK's example avoids native loader teardown after disconnect.

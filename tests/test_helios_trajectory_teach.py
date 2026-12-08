@@ -634,3 +634,32 @@ def test_servo_feedback_releases_socket_before_stop_verification():
         assert robot.overlapping_reads == 0
 
     asyncio.run(run())
+
+
+def test_servo_child_keeps_json_replies_separate_from_sdk_logs(tmp_path):
+    import subprocess
+    import sys
+
+    # A startup failure runs the actual child entry point without connecting to an arm.
+    (tmp_path / "inex.py").write_text(
+        "import sys\n"
+        "print('\\x1b[31mSDK startup\\x1b[0m')\n"
+        "print('diagnostic:' + 'x' * 10000, file=sys.stderr)\n"
+        "raise RuntimeError('error:' + 'y' * 10000)\n"
+    )
+    script = """
+import runpy, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+sys.argv = ['teach_servo.py', '1', '127.0.0.1']
+with patch.object(Path, 'read_text', return_value='simulated-machine-id'):
+    runpy.run_module('rokae.helios.teach_servo', run_name='__main__')
+"""
+    child = subprocess.run([sys.executable, "-u", "-c", script, str(tmp_path)],
+                           capture_output=True, text=True, timeout=5)
+    assert child.returncode == 1
+    assert json.loads(child.stdout) == {"error": "error:" + "y" * 10000}
+    startup, diagnostic = child.stderr.splitlines()
+    assert startup == "SDK startup"
+    assert diagnostic.startswith("diagnostic:") and "[truncated " in diagnostic
