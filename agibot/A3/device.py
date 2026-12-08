@@ -2048,10 +2048,8 @@ class A3Rpc:
     # -- HDU :51049 ResourceService ---------------------------------------------------
 
     def resource_list(self, resource_type: str, *, timeout: float | None = None) -> dict:
-        client = self._unit(self.hdu_port, 51049)
-        if timeout is not None:
-            client.timeout = min(client.timeout, timeout)
-        return client.call(
+        request_timeout = min(self.timeout, timeout) if timeout is not None else self.timeout
+        return self._unit(self.hdu_port, 51049, request_timeout).call(
             "ResourceService", "GetResourceList",
             {"header": create_header(), "resource_type": RESOURCE_TYPE_NAMES[resource_type]})
 
@@ -4567,12 +4565,13 @@ class FacePlayPlugin:
     def get_tool(self):
         schema = action_schema(
             {"list": ([], "列出可用 emoticon 表情资源（GetResourceList emoticon 类）"),
-             "play": (["expression", "repeat"], "选择并播放表情动画（repeat 为重播次数）"),
+             "play": (["expression", "repeat", "e_path", "e_id"],
+                      "选择并播放表情动画，也可直接传入 e_path 或 e_id"),
              "cancel": ([], "取消所有表情播放（is_stop=true）")},
             {
                 "expression": {"type": "string", "description": "从 A3 表情库中选择表情"},
-                "e_path": {"type": "string", "description": "表情文件绝对路径（list → resource_path）"},
-                "e_id": {"type": "integer", "description": "表情资源 id（可选，与 e_path 二选一）"},
+                "e_path": {"type": "string", "description": "可选，直接指定表情文件绝对路径"},
+                "e_id": {"type": "integer", "description": "可选，直接指定表情资源 ID"},
                 "repeat": {"type": "integer", "default": 1, "description": "重播次数"},
             },
         )
@@ -4583,12 +4582,13 @@ class FacePlayPlugin:
                     schema)
 
     def get_tool_for_discovery(self):
+        from requests.exceptions import RequestException
 
         definition = self.get_tool()
         try:
             options = self._list_expressions(timeout=1.5)["options"]
             placeholder = "请选择表情" if options else "资源库没有可播放表情"
-        except (RpcError, OSError, ValueError):
+        except (RpcError, RequestException, OSError, ValueError):
             options = []
             placeholder = "表情资源库暂不可用"
         choices = [{"const": "", "title": placeholder}, *options]
@@ -4640,8 +4640,11 @@ class FacePlayPlugin:
         if action == "list":
             return self._list_expressions()
         if action == "play":
-            e_path = args.get("e_path") or args.get("expression") or ""
-            _require(e_path or args.get("e_id") is not None, "请选择表情或提供 e_path / e_id")
+            e_id = args.get("e_id")
+            e_path = args.get("e_path") or ""
+            if not e_path and e_id is None:
+                e_path = args.get("expression") or ""
+            _require(e_path or e_id is not None, "请选择表情或提供 e_path / e_id")
             rejected = _motion_gate(self.nodes.rpc, "face_play")
             if rejected:
                 return rejected

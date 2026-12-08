@@ -2257,9 +2257,12 @@ class RpcDispatchTests(unittest.TestCase):
 
         def discover():
             definition = next(tool for tool in bundle.get_all_tools() if tool["name"] == "face_play")
-            return definition["inputSchema"]["properties"]
+            return definition["inputSchema"]
 
-        properties = discover()
+        schema = discover()
+        self.assertEqual(schema["x-action-params"]["play"]["params"],
+                         ["expression", "repeat", "e_path", "e_id"])
+        properties = schema["properties"]
         field = properties["expression"]
         self.assertEqual(field["enum"], ["", path])
         self.assertEqual(field["oneOf"], [{"const": "", "title": "请选择表情"}, *result["options"]])
@@ -2270,16 +2273,32 @@ class RpcDispatchTests(unittest.TestCase):
             bundle.dispatch("face_play", {"action": "play", "expression": ""})
         self.assertEqual(self.nodes.face_play_pub.published, [])
         bundle.dispatch("face_play", {"action": "play", "expression": field["enum"][1], "repeat": 2})
-        bundle.dispatch("face_play", {"action": "play", "e_id": 16})
+        bundle.dispatch("face_play", {"action": "play", "expression": field["enum"][1], "e_id": 16})
         selected, by_id = (json.loads(b"".join(msg.data)) for msg in self.nodes.face_play_pub.published)
         self.assertEqual((selected["e_path"], selected["repeat"], selected["priority"]), (path, 2, 440))
         self.assertEqual((by_id["e_path"], by_id["e_id"], by_id["repeat"]), ("", 16, 1))
         self.assertEqual(self.transport.calls_to("ResourceService", "GetResourceList"), [])
 
         self.transport.responses["ResourceService"] = {"resources": []}
-        self.assertEqual(discover()["expression"]["oneOf"], [{"const": "", "title": "资源库没有可播放表情"}])
+        self.assertEqual(discover()["properties"]["expression"]["oneOf"],
+                         [{"const": "", "title": "资源库没有可播放表情"}])
         self.transport.responses["ResourceService"] = {"header": {"code": "1"}}
-        self.assertEqual(discover()["expression"]["oneOf"], [{"const": "", "title": "表情资源库暂不可用"}])
+        self.assertEqual(discover()["properties"]["expression"]["oneOf"],
+                         [{"const": "", "title": "表情资源库暂不可用"}])
+
+    def test_face_play_discovery_keeps_inventory_on_transport_failure(self):
+        from requests.exceptions import ConnectionError, Timeout
+
+        bundle = DriverBundle(self.plugins)
+        for error in (Timeout, ConnectionError):
+            with self.subTest(error=error), patch.object(self.nodes.rpc, "transport", None), \
+                    patch("requests.post", side_effect=error("HDU unavailable")) as post:
+                tools = {tool["name"]: tool for tool in bundle.get_all_tools()}
+                self.assertIn("motion_play", tools)
+                field = tools["face_play"]["inputSchema"]["properties"]["expression"]
+                self.assertEqual(field["enum"], [""])
+                self.assertEqual(field["oneOf"], [{"const": "", "title": "表情资源库暂不可用"}])
+                self.assertEqual(post.call_args.kwargs["timeout"], 1.5)
 
     # -- arm / head / hand JointState publishers --
 
