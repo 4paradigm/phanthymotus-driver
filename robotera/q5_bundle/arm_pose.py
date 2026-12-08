@@ -169,13 +169,14 @@ class Plugin:
             ),
             "inputSchema": {
                 "type": "object", "properties": {
-                    "action": {"type": "string", "enum": ["move", "stop", "info"]},
+                    "action": {"type": "string", "enum": ["start", "move", "stop", "info"]},
                     "side": {"type": "string", "enum": ["left", "right"]},
                     **{axis: {"type": "number"} for axis in "xyz"},
                 },
                 "required": ["action"],
                 "additionalProperties": False,
                 "x-action-params": {
+                    "start": {"params": []},
                     "move": {"params": ["side", "x", "y", "z"]},
                     "stop": {"params": []}, "info": {"params": []},
                 },
