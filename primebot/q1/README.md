@@ -40,9 +40,29 @@ checks the selected action's posture conditions and reconciles the controller re
 native motion telemetry received within the past 0.5 s.
 
 If the first call returns `initializing`, submit a new request after the connection is
-ready. When a call returns a `request_id`, use `info` to look up the matching result.
-`accepted` acknowledges the controller's receipt. The card cannot confirm physical
-completion and never automatically retries a motion with an unknown outcome.
+ready. Each dispatched motion returns a `request_id` and a matching ACP `action_id`.
+Choose **动作状态** on the card and click **执行** to open its status panel. **查看数据流**
+also shows the current row. The Driver pushes each update to Core on
+`/<namespace>/preset_postures/request_result` (`data/json`). The row shows the request
+ID, the SDK task ID when available, the request outcome and the physical status.
+`info.last_request` retains the structured SDK receipt.
+
+For example, **已受理 / 待确认** means the controller accepted the command and the
+motion may still be underway. The receipt leaves the motion pending. The Driver
+blocks another preset, including reset, until the previous motion is accounted for.
+To resolve it in **动作状态**, observe that the robot has finished the requested
+motion, then confirm the matching request. The panel records the result as
+operator-confirmed. If the robot has stopped but the outcome is unclear, record
+that observation instead. That releases the wait without claiming success.
+
+The SDK has no verified physical completion signal covering these presets. SDK
+ACKs, elapsed time, disconnection and a canvas stop/start do not produce a
+successful ACP completion. A proven no-motion rejection can end the request
+immediately. An uncertain outcome is never replayed. Pending state survives a
+Driver process or container restart in the same container's writable layer.
+Replacing the container discards this state. Core's normal Agent dispatch also
+uses ACP while pending. Core's own wait timeout and direct manual calls to other
+drivers are outside this card's control.
 
 ## Deployment
 

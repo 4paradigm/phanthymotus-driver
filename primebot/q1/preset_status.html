@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>动作状态</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.55 system-ui, sans-serif; }
+  body { max-width: 48rem; margin: auto; padding: 2rem; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: .6rem 1.5rem; }
+  dt { color: GrayText; } dd { margin: 0; overflow-wrap: anywhere; }
+  #request { font-family: monospace; } #receipt, #physical { font-weight: 600; }
+  fieldset { margin: 1.5rem 0; border: 1px solid GrayText; padding: 1rem; }
+  label { display: block; margin-bottom: .75rem; } button { font: inherit; padding: .3rem .8rem; }
+  [role="alert"] { color: light-dark(#972e1e, #ffae97); } [hidden] { display: none !important; }
+</style>
+<body>
+<dl aria-live="polite">
+  <dt>动作</dt><dd id="motion">—</dd>
+  <dt>请求编号</dt><dd id="request">—</dd>
+  <dt>请求处理</dt><dd id="receipt">正在读取</dd>
+  <dt>SDK 任务编号</dt><dd id="task">—</dd>
+  <dt>物理动作</dt><dd id="physical">—</dd>
+  <dt>说明</dt><dd id="detail">—</dd>
+</dl>
+<fieldset id="observation" hidden>
+  <legend>现场确认</legend>
+  <label><input type="checkbox" id="witness"> 我已在现场核对上述动作及编号，确认机器人当前已停止运动。</label>
+  <button id="completed" type="button" disabled>确认本次动作已完成</button>
+  <button id="stopped" type="button" disabled>已停止，结果未确认</button>
+</fieldset>
+<p id="error" role="alert"></p>
+<p id="report-error" role="alert"></p>
+<script>
+  'use strict';
+  const el = id => document.getElementById(id);
+  const calls = new Map();
+  const labels = {accepted: '已受理', rejected: '已拒绝', unknown: '结果未知',
+    cancelled: '已取消', idle: '无需执行', error: '请求出错'};
+  let port, timer, sequence = 0, revision = 0;
+  let visibleId = null, accepted = false, submitting = false, closed = false;
+
+  function call(args) {
+    const id = String(++sequence);
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        calls.delete(id);
+        reject(new Error('请求未收到回复，请核对最新状态。'));
+      }, 22000);
+      calls.set(id, {resolve, reject, timeout});
+      port.postMessage({id, method: 'call', args});
+    });
+  }
+
+  function updateButtons() {
+    const enabled = !!visibleId && !submitting && el('witness').checked;
+    el('completed').disabled = !enabled || !accepted;
+    el('stopped').disabled = !enabled;
+  }
+
+  function offerObservation(id, receiptAccepted) {
+    if (visibleId !== id) el('witness').checked = false;
+    visibleId = id;
+    accepted = receiptAccepted;
+    el('observation').hidden = !id;
+    updateButtons();
+  }
+
+  function render(info) {
+    const last = info.last_request;
+    const active = info.active_request_id;
+    const id = active || last?.request_id;
+    const receipt = id && last?.request_id === id ? last : null;
+    const row = (info.action_status?.request_id ?? null) === (id ?? null) ? info.action_status : null;
+    const canReport = !active && receipt?.request_finished === true && id === info.pending_physical_id;
+    el('request').textContent = id || '—';
+    el('motion').textContent = row?.['动作'] || receipt?.action || '—';
+    el('receipt').textContent = row?.['请求状态'] || (receipt ? labels[receipt.state] : active ? '处理中' : '暂无请求');
+    el('task').textContent = row?.task_id ?? '—';
+    el('physical').textContent = row?.['动作进度'] || '—';
+    el('detail').textContent = row?.['说明'] || receipt?.message || '—';
+    offerObservation(canReport ? id : null, receipt?.state === 'accepted');
+  }
+
+  async function refresh() {
+    clearTimeout(timer);
+    if (closed || submitting) return;
+    const current = revision;
+    try {
+      const info = await call({action: 'info'});
+      if (current === revision && !closed) {
+        render(info);
+        el('error').textContent = '';
+      }
+    } catch (error) {
+      if (current === revision && !closed) {
+        offerObservation(null, false);
+        el('error').textContent = error.message;
+      }
+    } finally {
+      if (!closed && current === revision) timer = setTimeout(refresh, 1000);
+    }
+  }
+
+  async function report(observed) {
+    if (el(observed).disabled || !visibleId || submitting) return;
+    const requestId = visibleId;
+    submitting = true;
+    revision++;  // Discard any older read that was in flight when the user clicked.
+    clearTimeout(timer);
+    updateButtons();
+    try {
+      const result = await call({action: 'report_observation', request_id: requestId, observed, confirm: true});
+      if (result.request_id !== requestId || result.physical_state !== observed) {
+        throw new Error(result.message || '本次现场确认未保存，请核对最新状态。');
+      }
+      el('report-error').textContent = '';
+    } catch (error) {
+      el('report-error').textContent = error.message;
+    } finally {
+      offerObservation(null, false);
+      submitting = false;
+      if (!closed) timer = setTimeout(refresh, 300);
+    }
+  }
+
+  el('witness').onchange = updateButtons;
+  el('completed').onclick = () => report('completed');
+  el('stopped').onclick = () => report('stopped');
+  window.addEventListener('message', event => {
+    if (closed || port || event.source !== parent || event.data?.protocol !== 'motus.workbench/1' || !event.ports[0]) return;
+    port = event.ports[0];
+    port.onmessage = ({data}) => {
+      const pending = calls.get(data?.id);
+      if (!pending) return;
+      clearTimeout(pending.timeout);
+      calls.delete(data.id);
+      if (data.error) pending.reject(new Error(data.error));
+      else pending.resolve(data.result);
+    };
+    refresh();
+  });
+  window.addEventListener('pagehide', () => {
+    closed = true;
+    clearTimeout(timer);
+    for (const call of calls.values()) clearTimeout(call.timeout);
+    calls.clear();
+    port?.close();
+  });
+</script>
+</body></html>
