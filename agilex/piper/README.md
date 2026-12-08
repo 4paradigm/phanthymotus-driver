@@ -42,6 +42,13 @@ limit. Reset is a trajectory, not firmware reset, zero calibration or error
 clearing; its target and source appear in Get status. Physical return paths and
 stopping latency require separate supervised acceptance.
 
+## Vision pick and drop
+
+The optional `vision_pick_and_drop` card observes an aligned RGB-D scene,
+previews a pick point and transfers one part to a configured drop point.
+It shares PiPER's Arm control connection, motion permit and stop handling.
+See [Vision pick and drop](VISION_PICK.md) for topics, calibration and verification.
+
 ## Three-view live video on ALOHA
 
 Set `enabled` to `true` under `three_view` in the PiPER driver configuration
