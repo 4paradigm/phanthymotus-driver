@@ -30,6 +30,7 @@ IK_PREFLIGHT_TIMEOUT_S = 5.0
 DEPTH_TOPIC = "/camera/camera/aligned_depth_to_color/image_raw"
 CAMERA_INFO_TOPIC = "/camera/camera/color/camera_info"
 DEPTH_MAX_AGE_S = 0.5
+CAMERA_TF_WAIT_S = 0.5
 HEAD_CAMERA_MOUNT = "head_rs_link"
 CAMERA_ROOT = "camera_link"
 
@@ -180,9 +181,10 @@ class _RosTransport:
         with self._camera_lock:
             self._camera_info = info
 
-    def locate(self, x, y, *, allow_mount_estimate=False):
+    def locate(self, x, y, *, allow_mount_estimate=False, camera_link_from_optical=None):
+        from rclpy.duration import Duration
         from rclpy.time import Time
-        from tf2_ros import ConnectivityException, TransformException
+        from tf2_ros import ConnectivityException, ExtrapolationException, LookupException, TransformException
 
         with self._camera_lock:
             sample, info = self._depth, self._camera_info
@@ -195,21 +197,43 @@ class _RosTransport:
         point, pixel = _depth_point(depth, info, x, y)
         optical_frame = depth.header.frame_id
         transform_source = "tf"
+        target, source = FRAME, optical_frame
+
+        def lookup(target, source):
+            try:
+                return self._tf.lookup_transform(target, source, stamp).transform
+            except (LookupException, ExtrapolationException):
+                # ROS callbacks keep receiving TF on the executor while the MCP request waits.
+                return self._tf.lookup_transform(
+                    target, source, stamp, timeout=Duration(seconds=CAMERA_TF_WAIT_S)).transform
+
         try:
             try:
-                base_from_optical = self._tf.lookup_transform(FRAME, optical_frame, stamp).transform
+                base_from_optical = lookup(target, source)
                 position = _transform_point(base_from_optical, point)
-            except ConnectivityException:
+            except (ConnectivityException, LookupException):
                 if not allow_mount_estimate:
                     raise
                 # Test-only assumption: head_rs_link and camera_link share origin and axes.
-                base_from_mount = self._tf.lookup_transform(FRAME, HEAD_CAMERA_MOUNT, stamp).transform
-                camera_from_optical = self._tf.lookup_transform(CAMERA_ROOT, optical_frame, stamp).transform
-                camera_point = _transform_point(camera_from_optical, point)
+                target, source = FRAME, HEAD_CAMERA_MOUNT
+                base_from_mount = lookup(target, source)
+                if camera_link_from_optical is None:
+                    target, source = CAMERA_ROOT, optical_frame
+                    camera_point = _transform_point(lookup(target, source), point)
+                    transform_source = "assumed_coincident_mount"
+                else:
+                    configured_frame, rotation, translation = camera_link_from_optical
+                    if optical_frame != configured_frame:
+                        raise MotionError("CAMERA_CALIBRATION",
+                                          "Configured optical frame does not match the depth frame")
+                    camera_point = rotation @ point + translation
+                    transform_source = "configured_camera_tf_assumed_coincident_mount"
                 position = _transform_point(base_from_mount, camera_point)
-                transform_source = "assumed_coincident_mount"
         except TransformException as exc:
-            raise MotionError("CAMERA_TF_UNAVAILABLE", "No camera-to-base_link transform at the depth timestamp") from exc
+            raise MotionError(
+                "CAMERA_TF_UNAVAILABLE",
+                f"TF {target} <- {source} at depth stamp {stamp.nanoseconds} ns: {type(exc).__name__}: {exc}",
+            ) from exc
         state = "located" if transform_source == "tf" else "estimated"
         return {"state": state, "frame_id": FRAME, "point": dict(zip("xyz", map(float, position))),
                 "depth_m": float(point[2]), "pixel": dict(zip(("u", "v"), pixel)),
@@ -250,6 +274,20 @@ class Plugin:
         self._client = client
         self._hardware_enable = config.get("hardware_enable") is True
         self._allow_camera_mount_estimate = config.get("allow_camera_mount_estimate") is True
+        self._camera_link_from_optical = None
+        fixed_camera_tf = config.get("camera_link_from_optical")
+        if fixed_camera_tf is not None:
+            if not isinstance(fixed_camera_tf, dict):
+                raise ValueError("arm_pose camera_link_from_optical must be a mapping")
+            optical_frame = fixed_camera_tf.get("optical_frame")
+            rotation = np.asarray(fixed_camera_tf.get("rotation_xyzw"), dtype=float)
+            translation = np.asarray(fixed_camera_tf.get("translation_xyz_m"), dtype=float)
+            if (not isinstance(optical_frame, str) or not optical_frame.strip()
+                    or rotation.shape != (4,) or translation.shape != (3,)
+                    or not math.isclose(math.hypot(*rotation), 1.0, abs_tol=0.01)
+                    or not np.isfinite(translation).all()):
+                raise ValueError("arm_pose camera_link_from_optical needs a frame, unit quaternion and finite translation")
+            self._camera_link_from_optical = optical_frame, _quaternion_matrix(rotation), translation
         self._transport = None
         self._state_lock = threading.Lock()
         self._active = None
@@ -349,13 +387,18 @@ class Plugin:
                 return self._info()
         if action == "locate_xy":
             x, y = args.get("image_x"), args.get("image_y")
-            if set(args) != {"image_x", "image_y"} or not all(
+            # Canvas hides fields for other actions but still sends their values.
+            # Only the image coordinates participate in this read-only action.
+            if set(args) - {"image_x", "image_y", "side", "x", "y", "z", "confirm"} or not all(
                     type(value) in (int, float) and -1 <= value <= 1 for value in (x, y)):
                 return _error("BAD_ARGUMENT", "Provide image_x and image_y in the VOP range [-1, 1]")
             if self._transport is None:
                 return _error("DEPTH_UNAVAILABLE", "Start the card before locating an image point")
             try:
-                return self._transport.locate(x, y, allow_mount_estimate=self._allow_camera_mount_estimate)
+                return self._transport.locate(
+                    x, y, allow_mount_estimate=self._allow_camera_mount_estimate,
+                    camera_link_from_optical=self._camera_link_from_optical,
+                )
             except MotionError as exc:
                 return _error(exc.code, str(exc))
         if action != "move":

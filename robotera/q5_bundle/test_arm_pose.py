@@ -158,12 +158,22 @@ class ArmPoseTests(unittest.TestCase):
         class DisconnectedTF(LookupError):
             pass
 
+        class ExtrapolatedTF(LookupError):
+            pass
+
+        class MissingTF(LookupError):
+            pass
+
         modules = {
+            "rclpy.duration": SimpleNamespace(Duration=lambda *, seconds: seconds),
             "rclpy.time": SimpleNamespace(Time=SimpleNamespace(from_msg=lambda msg: msg)),
-            "tf2_ros": SimpleNamespace(TransformException=LookupError, ConnectivityException=DisconnectedTF),
+            "tf2_ros": SimpleNamespace(TransformException=LookupError, ConnectivityException=DisconnectedTF,
+                                       ExtrapolationException=ExtrapolatedTF, LookupException=MissingTF),
         }
         with patch.dict("sys.modules", modules):
-            result = card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
+            result = card.dispatch("locate_xy", {
+                "image_x": 0, "image_y": 0, "side": "left", "x": 0.2, "confirm": True,
+            })
             self.assertEqual(result, {"state": "located", "frame_id": "base_link",
                                       "point": {"x": 3.0, "y": 4.0, "z": 6.0}, "depth_m": 2.0,
                                       "pixel": {"u": 1, "v": 1}, "depth_stamp_ns": 123,
@@ -185,7 +195,9 @@ class ArmPoseTests(unittest.TestCase):
             )
             transport._tf.lookup_transform.reset_mock()
             transport._tf.lookup_transform.side_effect = [
-                DisconnectedTF(), SimpleNamespace(transform=base_from_head),
+                DisconnectedTF(), ExtrapolatedTF("TF has not arrived"),
+                SimpleNamespace(transform=base_from_head),
+                MissingTF("camera_link not available"),
                 SimpleNamespace(transform=camera_from_optical),
             ]
             estimate = card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
@@ -196,11 +208,38 @@ class ArmPoseTests(unittest.TestCase):
             self.assertEqual(transport._tf.lookup_transform.call_args_list, [
                 call("base_link", "color_optical_frame", stamp),
                 call("base_link", "head_rs_link", stamp),
+                call("base_link", "head_rs_link", stamp, timeout=0.5),
                 call("camera_link", "color_optical_frame", stamp),
+                call("camera_link", "color_optical_frame", stamp, timeout=0.5),
             ])
-            transport._tf.lookup_transform.side_effect = [DisconnectedTF(), LookupError()]
-            self.assertEqual(card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})["error_code"],
-                             "CAMERA_TF_UNAVAILABLE")
+            fixed_config = {
+                "allow_camera_mount_estimate": True,
+                "camera_link_from_optical": {
+                    "optical_frame": "color_optical_frame",
+                    "rotation_xyzw": [0, 0, 0, 1],
+                    "translation_xyz_m": [0, 1, 0],
+                },
+            }
+            fixed_card = arm_pose.make_plugin(fixed_config, "", object(), self.client)
+            with patch.object(arm_pose, "_RosTransport", return_value=transport):
+                fixed_card.dispatch("start", {})
+            transport._tf.lookup_transform.reset_mock()
+            transport._tf.lookup_transform.side_effect = [
+                DisconnectedTF(), SimpleNamespace(transform=base_from_head),
+            ]
+            fixed_result = fixed_card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
+            self.assertEqual(fixed_result["state"], "estimated")
+            self.assertEqual(fixed_result["transform_source"], "configured_camera_tf_assumed_coincident_mount")
+            self.assertEqual(fixed_result["point"], estimate["point"])
+            self.assertEqual(transport._tf.lookup_transform.call_args_list, [
+                call("base_link", "color_optical_frame", stamp),
+                call("base_link", "head_rs_link", stamp),
+            ])
+            transport._tf.lookup_transform.side_effect = [DisconnectedTF(), LookupError("missing head transform")]
+            error = card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
+            self.assertEqual(error["error_code"], "CAMERA_TF_UNAVAILABLE")
+            self.assertIn("base_link <- head_rs_link at depth stamp 123 ns", error["message"])
+            self.assertIn("LookupError: missing head transform", error["message"])
             transport._depth = depth, time.monotonic() - 2
             self.assertEqual(card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})["error_code"],
                              "DEPTH_UNAVAILABLE")
