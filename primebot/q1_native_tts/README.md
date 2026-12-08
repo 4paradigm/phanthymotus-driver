@@ -10,8 +10,7 @@ the isolated manufacturer's SDK worker.
 The SDK worker, transport and network modules reuse the earlier field-tested
 candidate. The card additionally accepts the canvas enum value `"0"` and
 normalizes it to integer 0 before calling the SDK. Other voice IDs, booleans
-and malformed values are rejected. The image inherits the published SDK
-image by immutable digest; there is no APT step or SDK recompilation.
+and malformed values are rejected.
 
 The MCP endpoint is `http://127.0.0.1:15795/mcp`, with a separate Driver ID,
 service name and container `embodied-primebot-q1-native-tts`. Confirm this
@@ -45,6 +44,29 @@ It is not a volume/microphone setting and does not change other services.
 The resource tag does not provide cross-process arbitration with a separate
 preset-posture service. Historical intermittent timeouts remain unexplained.
 
+## Build and SDK provenance
+
+Build from the repository root with `./build.sh primebot/q1_native_tts` so
+`build_context_extras` stages the checkout's `common/`. The Dockerfile copies
+it into `/work/common/` for the registration and logging helpers.
+
+The ARM64 base is the full `drivers/primebot/q1` image from PR #706,
+`release.261207.6b50fa2`, pinned to
+`sha256:aeb33fbf00dbe343f9b662c3dbd47b977f602a958532b0710ea26f2778dc623e`.
+The [Q1 build](../q1/Dockerfile) uses the
+[Q1 SDK v1.1.8.0 archive](https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/agibot/q1-sdk-v1.1.8.0.zip)
+to build `aimdk_msgs`. TTS reuses the prebuilt `/q1_ws/install` overlay and
+its ROS 2 Humble runtime for `PlayTts`, `GetVolume` and `SetVolume`. Reusing
+that tested combination avoids recompiling the SDK or assembling and validating
+a new ROS/SDK base in this PR. The TTS image adds no APT or pip install steps.
+
+This inherits all full-Q1 layers, including non-TTS driver code and dependencies,
+so its image footprint exceeds that of a minimal ROS/SDK-only base even though
+the independent entry point does not run the other Q1 plugins. The TTS image
+also adds its own sources and a `common/` layer. Cached identical layers can
+reduce incremental pulls; no size saving is assumed. A separately published,
+validated SDK-only base could remove the unused payload in a follow-up.
+
 The image build and `main.py --offline-check` verify source hashes,
 initialize/tools-list and lifecycle against a transport that forbids all
 physical requests. They do not register with Core or test audible speech.
@@ -59,8 +81,8 @@ was built on ARM64. A separately mounted, one-phrase manual test adapter
 verified Core/canvas routing and audible manufacturer speech. Previous Q1
 integration tests also verified a new sentence and volume 33→34→33 restoration.
 Those results apply to their recorded images and adapters. This source
-revision incorporates the enum fix and explicit notification policy; it has
-local MCP/parameter tests, but has not yet been built or deployed as a final
-release. The one-phrase adapter and its budget are test tools, not runtime
-dependencies of this driver. No playback-completion or long-term reliability
-claim follows from the audible single-phrase check.
+revision incorporates the enum fix and explicit notification policy and has
+local MCP/parameter tests. The historical results do not establish field
+acceptance for this revision. The one-phrase adapter and its budget are test
+tools, not runtime dependencies of this driver. No playback-completion or
+long-term reliability claim follows from the audible single-phrase check.

@@ -9,3 +9,5 @@ mcp_url: "http://127.0.0.1:15795/mcp"
 description: Independent Q1 native speech and volume control; preserves existing Q1 telemetry and preset-posture services
 cards:
   - { name: tts, type: actuator }
+build_context_extras:
+  - ../../common

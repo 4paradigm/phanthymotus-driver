@@ -1,23 +1,35 @@
-"""Independent HTTP entry checks; no ROS, robot, Core or physical action."""
+"""Independent TTS checks; no ROS, robot, Core or physical action."""
 import ast
 import importlib.util
 import json
+import os
 from pathlib import Path
 import socket
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.request
 from unittest.mock import Mock, patch
+import xml.etree.ElementTree as ET
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "primebot/q1_native_tts"
 sys.path[:0] = [str(DRIVER), str(ROOT)]
-spec = importlib.util.spec_from_file_location("q1_independent_entry", DRIVER / "main.py")
-entry = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(entry)
+
+
+def load_driver_module(name):
+    spec = importlib.util.spec_from_file_location(f"q1_independent_{name}", DRIVER / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+entry = load_driver_module("main")
+transport = load_driver_module("tts_transport")
+network = load_driver_module("sdk_network")
 
 
 class IndependentTtsTests(unittest.TestCase):
@@ -156,6 +168,75 @@ class IndependentTtsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "YAML boolean"):
                 entry.run()
         service.assert_not_called()
+
+
+class WorkerTransportTests(unittest.TestCase):
+    def test_worker_logs_and_vendor_result(self):
+        proc = Mock(returncode=0)
+        proc.poll.return_value = 0
+        proc.communicate.return_value = ('starting SDK\nQ1_TTS_RESULT:{"ret":7}\ncleanup log\n', '')
+        with patch.object(transport.subprocess, "Popen", return_value=proc) as launch:
+            result = transport.TtsTransport(0).call("speak", {"text": "测试", "voice": 0})
+        self.assertEqual(result, {"ret": 7})
+        launch.assert_called_once()
+        (request,), kwargs = proc.communicate.call_args
+        self.assertEqual(json.loads(request), {"action": "speak", "arguments": {"text": "测试", "voice": 0}})
+        self.assertEqual(kwargs["timeout"], 20)
+
+    def test_missing_invalid_and_unparseable_results_are_never_retried(self):
+        for stdout, error in (("SDK failed\n", "worker_failed"),
+                              ('Q1_TTS_RESULT:{"ret":true}\n', "worker_failed"),
+                              ("Q1_TTS_RESULT:{\n", "transport_error")):
+            with self.subTest(stdout=stdout):
+                proc = Mock(returncode=1)
+                proc.poll.return_value = 1
+                proc.communicate.return_value = (stdout, "")
+                with patch.object(transport.subprocess, "Popen", return_value=proc) as launch:
+                    result = transport.TtsTransport(0).call("set_volume", {"volume": 33})
+                self.assertEqual(result["error"], error)
+                self.assertTrue(result["execution_uncertain"])
+                launch.assert_called_once()
+
+    def test_worker_launch_failure_is_not_execution_uncertain(self):
+        with patch.object(transport.subprocess, "Popen", side_effect=OSError("worker missing")) as launch:
+            result = transport.TtsTransport(0).call("speak", {"text": "offline test"})
+        self.assertEqual(result["error"], "transport_error")
+        self.assertFalse(result["execution_uncertain"])
+        launch.assert_called_once()
+
+
+class WiredProfileTests(unittest.TestCase):
+    def test_direct_ethernet_route_rewrites_only_temporary_vendor_profile(self):
+        ns = network.FASTRTPS_NS
+        xml = (f'<profiles xmlns="{ns}"><transport_descriptors><transport_descriptor>'
+               '<transport_id>aimdk_udp_transport</transport_id><interfaceWhiteList>'
+               '<address>127.0.0.1</address></interfaceWhiteList></transport_descriptor>'
+               '</transport_descriptors></profiles>')
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "vendor.xml"
+            source.write_text(xml)
+            sys_net = Path(tmp) / "net"
+            nic = sys_net / "eno1"
+            (nic / "device").mkdir(parents=True)
+            (nic / "type").write_text("1\n")
+            (nic / "carrier").write_text("1\n")
+            route = {"dev": "eno1", "prefsrc": "10.1.1.99"}
+            with patch.dict(os.environ, {"Q1_ROBOT_IP": "10.1.1.100",
+                                        "FASTDDS_DEFAULT_PROFILES_FILE": "/core.xml"}, clear=True), \
+                    patch.object(network, "Path", side_effect=lambda p: sys_net if p == "/sys/class/net" else Path(p)), \
+                    patch.object(network.subprocess, "check_output", return_value=json.dumps([route])) as route_call:
+                with network.vendor_profile(source) as output:
+                    self.assertNotEqual(Path(output), source)
+                    addresses = ET.parse(output).findall(f".//{{{ns}}}interfaceWhiteList/{{{ns}}}address")
+                    self.assertEqual([item.text for item in addresses], ["10.1.1.99"])
+                self.assertFalse(Path(output).exists())
+                self.assertEqual(os.environ["FASTDDS_DEFAULT_PROFILES_FILE"], "/core.xml")
+                route_call.assert_called_once_with(["ip", "-j", "-4", "route", "get", "10.1.1.100"],
+                                                   text=True, timeout=5)
+                route_call.return_value = json.dumps([{**route, "gateway": "10.1.1.1"}])
+                with self.assertRaisesRegex(RuntimeError, "No direct Ethernet route"):
+                    network.wired_address("10.1.1.100")
+            self.assertEqual(source.read_text(), xml)
 
 
 if __name__ == "__main__":
