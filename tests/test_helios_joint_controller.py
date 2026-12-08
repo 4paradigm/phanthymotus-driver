@@ -1,10 +1,14 @@
 import asyncio
+import json
 import math
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiohttp import web
 
 from rokae.helios.joint_controller import ESTOP, JOINT, PLAN, SYSTEM, InexJointController, InexSession
+from rokae.helios.joint_move import MotionNotSubmitted
 
 
 class Socket:
@@ -20,12 +24,17 @@ class Socket:
         self.busy_after_load = False
         self.global_active = 0
         self.halt_reply = None
+        self.lease_status = {"mine": True}
 
     async def send_json(self, request):
         self.sent.append((request["method"], request["params"]))
         method = request["method"]
         result = {"status": 0}
-        if method == "robot/get_soft_limits":
+        if method == "session/heartbeat":
+            result = {"ok": True}
+        elif method == "session/status":
+            result = self.lease_status
+        elif method == "robot/get_soft_limits":
             result.update(n=7, q_min_deg=[-90] * 7, q_max_deg=[90] * 7)
         elif method in ("robot/start_joint_waypoint_path", "robot/resume_joint_waypoint_path"):
             self.planner = 1
@@ -180,6 +189,41 @@ def test_native_stop_does_not_release_a_nonempty_queue_or_replay_over_websocket(
     asyncio.run(check())
 
 
+def test_native_move_confirms_ownership_after_heartbeat_acknowledgement():
+    async def check():
+        adapter, ws = session("left")
+        adapter.native = SimpleNamespace(stdin=Mock(drain=AsyncMock()))
+        adapter._native_reply = AsyncMock(side_effect=[{"result": {}}, {"result": {"motion_active": 1}}])
+        target = [10] * 7
+
+        assert await adapter.move(target, 10)
+        assert [method for method, _ in ws.sent] == [
+            "robot/set_motion_profile", "session/heartbeat", "session/status", "session/heartbeat", "session/status",
+        ]
+        assert [json.loads(call.args[0]) for call in adapter.native.stdin.write.call_args_list] == [
+            ["load", [target, 0.1]], ["start", []],
+        ]
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("lease_status", [{"mine": False}, {}])
+def test_native_load_without_confirmed_ownership_never_marks_a_queue_submitted(lease_status):
+    async def check():
+        adapter, ws = session("left")
+        ws.lease_status = lease_status
+        adapter.native = SimpleNamespace(stdin=Mock(drain=AsyncMock()))
+
+        with pytest.raises(MotionNotSubmitted, match="cannot verify iNex control lease"):
+            await adapter.move((10,) * 7, 10)
+
+        adapter.native.stdin.write.assert_not_called()
+        assert adapter.phase is None
+        assert not adapter.owned
+
+    asyncio.run(check())
+
+
 def test_controller_holds_nonpreemptive_session_and_closes_loopback_transport(monkeypatch):
     monkeypatch.delenv("HELIOS_INEX_NATIVE_MOTION", raising=False)
     assert InexJointController("ws://127.0.0.1:8888/ws").native
@@ -210,8 +254,9 @@ def test_controller_holds_nonpreemptive_session_and_closes_loopback_transport(mo
                     data = message.json()
                     requests.append((data["method"], data["params"]))
                     if "id" in data:
-                        await socket.send_json({"id": data["id"], "result": {"mine": True}})
-                    if data["method"] == "session/heartbeat":
+                        result = {"ok": True} if data["method"] == "session/heartbeat" else {"mine": True}
+                        await socket.send_json({"id": data["id"], "result": result})
+                    if data["method"] == "session/status":
                         heartbeat.set()
             finally:
                 publisher.cancel()
@@ -239,7 +284,7 @@ def test_controller_holds_nonpreemptive_session_and_closes_loopback_transport(mo
             await runner.cleanup()
         assert requests[0][0] == "subscribe"
         assert requests[1] == ("session/acquire", {"name": "Motus Helios Joint Move", "force": False})
-        assert {name for name, _ in requests} == {"subscribe", "session/acquire", "session/heartbeat"}
+        assert {name for name, _ in requests} == {"subscribe", "session/acquire", "session/heartbeat", "session/status"}
         assert control._session is None
 
     asyncio.run(check())

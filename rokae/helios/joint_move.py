@@ -34,6 +34,10 @@ class Feedback:
     not_ready: str | None = None
 
 
+class MotionNotSubmitted(RuntimeError):
+    """The adapter failed before sending a waypoint load or motion command."""
+
+
 class JointController(Protocol):
     """Bounded vendor adapter. Owns the iNex lease, interlocks and SDK units.
 
@@ -326,7 +330,11 @@ class HeliosJointMove:
             self._target = target
             # A timeout from submission does not prove the command was rejected.
             self._needs_stop = True
-            motion_id = self.control.move(side, target, args.get("velocity", 10))
+            try:
+                motion_id = self.control.move(side, target, args.get("velocity", 10))
+            except MotionNotSubmitted:
+                self._needs_stop = False
+                raise
             self._motion_id = motion_id
         elif action == "pause":
             if not self._motion_id or self._side != side:

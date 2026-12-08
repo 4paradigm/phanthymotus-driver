@@ -16,7 +16,7 @@ from uuid import uuid4
 import aiohttp
 
 from .feedback import GROUPS, validate_url
-from .joint_move import Feedback, finite
+from .joint_move import Feedback, MotionNotSubmitted, finite
 
 
 PARTS = {"left": 1, "right": 2}
@@ -82,15 +82,21 @@ class InexSession:
             raise RuntimeError(message["error"])
         return message
 
-    async def _native_command(self, action, args):
-        self.require_lease()
-        # Refresh ownership before each native call. This does not make the
-        # SDK enforce HMI leases for other clients.
-        rep = await self.rpc("session/heartbeat", {})
-        if rep.get("mine") is not True:
+    async def renew_lease(self):
+        heartbeat = await self.rpc("session/heartbeat", {})
+        # iNex can acknowledge the heartbeat with only {"ok": true}.
+        status = await self.rpc("session/status", {})
+        if heartbeat.get("ok") is False or heartbeat.get("mine") is False or status.get("mine") is not True:
             self.owned = False
-            raise RuntimeError("cannot verify iNex control lease before native write")
-        self.native.stdin.write(json.dumps([action, args], allow_nan=False).encode() + b"\n")
+            raise RuntimeError("cannot verify iNex control lease")
+
+    async def _native_command(self, action, args, *, phase=None):
+        request = json.dumps([action, args], allow_nan=False).encode() + b"\n"
+        await self.renew_lease()
+        if phase is not None:
+            # A failed write or a missing acknowledgement can leave a queue.
+            self.phase = phase
+        self.native.stdin.write(request)
         await asyncio.wait_for(self.native.stdin.drain(), 1)
         return (await self._native_reply())["result"]
 
@@ -130,9 +136,7 @@ class InexSession:
             while True:
                 await asyncio.sleep(0.4)
                 async with self.lock:
-                    rep = await self.rpc("session/heartbeat", {})
-                    if rep.get("mine") is False:
-                        raise RuntimeError("iNex control lease was lost")
+                    await self.renew_lease()
         except Exception as exc:
             self.owned = False
             self.lease_error = str(exc)
@@ -247,21 +251,27 @@ class InexSession:
         return tuple(zip(_vector(result.get("q_min_deg")), _vector(result.get("q_max_deg"))))
 
     async def move(self, target, velocity):
-        self.require_ready(await self.feedback())
-        await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": 1})
-        # Mark before transmitting: a lost acknowledgement can leave a queue.
-        self.phase = "queue_only"
-        if self.native is None:
-            await self.rpc("robot/load_joint_waypoints", {"part": self.part, "speed_scale": velocity / 100,
-                                                           "waypoints": [{"joints": list(target), "blend_deg": 0}]})
-        else:
-            await self._native_command("load", (target, velocity / 100))
+        try:
+            self.require_ready(await self.feedback())
+            await self.rpc("robot/set_motion_profile", {"part": self.part, "profile": 1})
+            if self.native is None:
+                self.phase = "queue_only"
+                await self.rpc("robot/load_joint_waypoints", {"part": self.part, "speed_scale": velocity / 100,
+                                                               "waypoints": [{"joints": list(target), "blend_deg": 0}]})
+            else:
+                await self._native_command("load", (target, velocity / 100), phase="queue_only")
+        except Exception as exc:
+            if self.phase is None:
+                raise MotionNotSubmitted(str(exc) or type(exc).__name__) from exc
+            raise
         self.require_ready(await self.feedback())
         self.task = uuid4().hex  # locally correlated with one leased, single-arm queue
-        self.phase = "running"
         self.observed_running = False
-        reply = (await self.rpc("robot/start_joint_waypoint_path", {"part": self.part, "loop": 0})
-                 if self.native is None else await self._native_command("start", ()))
+        if self.native is None:
+            self.phase = "running"
+            reply = await self.rpc("robot/start_joint_waypoint_path", {"part": self.part, "loop": 0})
+        else:
+            reply = await self._native_command("start", (), phase="running")
         if type(reply.get("motion_active")) is int and reply["motion_active"] == 1:
             self.observed_running = True
         return self.task

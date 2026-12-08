@@ -4,7 +4,7 @@ import time
 import unittest
 
 from common.vendor_runtime import DriverBundle
-from rokae.helios.joint_move import Feedback, HeliosJointMove
+from rokae.helios.joint_move import Feedback, HeliosJointMove, MotionNotSubmitted
 
 
 class Controller:
@@ -119,6 +119,22 @@ class HeliosJointMoveTests(unittest.TestCase):
         self.assertEqual(self.control.commands, [("acquire", "left"), ("release", "left")])
         with self.assertRaisesRegex(ValueError, "SafeSkin"):
             self.call("move_j", side="left", joint7_deg=40, detect_collision=True, confirm_move=True)
+
+    def test_lease_failure_before_loading_releases_the_session_without_stopping(self):
+        move = self.control.move
+
+        def reject_before_loading(*_args):
+            raise MotionNotSubmitted("cannot verify iNex control lease")
+
+        self.control.move = reject_before_loading
+        receipt = self.call("move_j", side="left", joint7_deg=40, confirm_move=True)
+        self.assertEqual(self.result(receipt, "error"), {"reason": "cannot verify iNex control lease"})
+        self.assertEqual(self.control.commands, [("acquire", "left"), ("release", "left")])
+
+        self.control.move = move
+        self.control.arrive.set()
+        receipt = self.call("move_j", side="left", joint7_deg=40, confirm_move=True)
+        self.result(receipt, "completed")
 
     def test_pause_resume_keeps_one_controller_task_and_lease(self):
         move = self.call("move_j", side="left", joint7_deg=40, confirm_move=True)
