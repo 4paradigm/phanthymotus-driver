@@ -373,6 +373,7 @@ for idx in "${SELECTED_INDICES[@]}"; do
         PIPER_APT_HOST="${PIPER_APT_MIRROR:-}"
         if [[ -z "${PIPER_APT_HOST}" && "${MIRROR}" == "tuna" ]]; then PIPER_APT_HOST="mirrors.tuna.tsinghua.edu.cn"; fi
         if [[ -n "${PIPER_APT_HOST}" ]]; then BUILD_ARGS+=(--build-arg "PIPER_APT_MIRROR=${PIPER_APT_HOST}"); fi
+        if [[ -n "${PIPER_ROS_APT_MIRROR:-}" ]]; then BUILD_ARGS+=(--build-arg "PIPER_ROS_APT_MIRROR=${PIPER_ROS_APT_MIRROR}"); fi
         if [[ -n "${PIPER_SDK_URL:-}" ]]; then
             if [[ "${PIPER_SDK_URL}" != https://* || "${PIPER_SDK_URL}" == *"#"* ]]; then echo "PiPER SDK override requires HTTPS without a fragment" >&2; exit 1; fi
             BUILD_ARGS+=(--build-arg "PIPER_SDK_URL=${PIPER_SDK_URL}")

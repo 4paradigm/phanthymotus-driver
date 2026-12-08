@@ -55,13 +55,13 @@ printf '%s' "$TEST_HTTP"
     return repo
 
 
-def run(repo, *args, platform="linux/amd64", http="201", build_exit="0", publish=True):
+def run(repo, *args, platform="linux/amd64", http="201", build_exit="0", publish=True, mirror="none"):
     env = {**os.environ, "REGISTRY": "example.invalid", "IMAGE_NAMESPACE": "test",
            "REGISTRY_USER": "fake" if publish else "", "REGISTRY_PASSWORD": "fake",
            "RESOURCE_CENTER_API_KEY": "fake", "RESOURCE_CENTER_URL": "https://example.invalid",
            "TEST_PLATFORM": platform, "TEST_HTTP": http, "TEST_BUILD_EXIT": build_exit}
     result = subprocess.run(
-        [BASH, "-c", 'export PATH="$PWD/bin:$PATH"; exec bash build.sh --mirror none "$@"', "test", *args],
+        [BASH, "-c", 'export PATH="$PWD/bin:$PATH"; exec bash build.sh --mirror "$@"', "test", mirror, *args],
         cwd=repo, env=env, stdin=subprocess.DEVNULL, capture_output=True,
         encoding="utf-8", errors="replace", timeout=30)
     log = repo / "commands.log"
@@ -156,3 +156,51 @@ def test_sdk_override_cannot_replace_hash(sandbox, monkeypatch):
     result, log = run(sandbox, "--arch", "amd64", "agilex/piper", publish=False)
     assert result.returncode != 0
     assert "docker buildx build" not in log
+
+def test_tuna_only_selects_ubuntu_mirror(sandbox):
+    result, log = run(sandbox, "--arch", "amd64", "agilex/piper", publish=False, mirror="tuna")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "PIPER_APT_MIRROR=mirrors.tuna.tsinghua.edu.cn" in log
+    assert "PIPER_ROS_APT_MIRROR=" not in log
+
+
+def test_explicit_ros_mirror_forwarded_independently(sandbox, monkeypatch):
+    monkeypatch.setenv("PIPER_ROS_APT_MIRROR", "https://ros.example.invalid/ros2/ubuntu")
+    result, log = run(sandbox, "--arch", "amd64", "agilex/piper", publish=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "PIPER_APT_MIRROR=" not in log
+    assert "PIPER_ROS_APT_MIRROR=https://ros.example.invalid/ros2/ubuntu" in log
+
+
+@pytest.mark.parametrize("layout", ["ros2.list", "ros2.sources"])
+@pytest.mark.parametrize("ros_override", ["", "https://ros.example.invalid/ros2/ubuntu"])
+def test_dockerfile_apt_rewrite(tmp_path, layout, ros_override):
+    # Exercise the actual Dockerfile RUN block without touching host APT or network.
+    apt = tmp_path / "apt"
+    sources = apt / "sources.list.d"
+    sources.mkdir(parents=True)
+    (apt / "sources.list").write_text("deb http://archive.ubuntu.com/ubuntu/ jammy main\n")
+    original = ("deb [signed-by=/key.gpg] http://packages.ros.org/ros2/ubuntu jammy main\n"
+                if layout.endswith(".list") else
+                "Types: deb deb-src\nURIs: http://packages.ros.org/ros2/ubuntu\nSigned-By: /key.gpg\n")
+    source = sources / layout
+    source.write_text(original)
+    dockerfile = (ROOT / "agilex/piper/Dockerfile").read_text(encoding="utf-8")
+    script = dockerfile.split("RUN set -e; missing=", 1)[1].split("\nWORKDIR", 1)[0]
+    script = "set -e; missing=" + script.replace("\\\n", "")
+    script = (script.replace("/etc/apt", "./apt").replace("/var/lib/apt/lists", "./apt/lists")
+              .replace("/usr/share/ros-apt-source", '"$PWD/ros-apt-source"'))
+    script = "dpkg-query() { return 1; }; apt-get() { :; }; " + script
+    result = subprocess.run([BASH, "-c", script], cwd=tmp_path,
+                            env={**os.environ, "PIPER_APT_MIRROR": "ubuntu.example.invalid",
+                                 "PIPER_ROS_APT_MIRROR": ros_override},
+                            capture_output=True, encoding="utf-8", errors="replace", timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "https://ubuntu.example.invalid/ubuntu/" in (apt / "sources.list").read_text()
+    actual = source.read_text()
+    if ros_override:
+        assert ros_override in actual
+        assert "http://packages.ros.org" not in actual
+        assert "/key.gpg" in actual
+    else:
+        assert actual == original

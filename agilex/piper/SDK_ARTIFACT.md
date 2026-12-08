@@ -30,3 +30,7 @@ This is an access/artifact-publication dependency, not a claim that COS technica
 The optional AMD64 CI path now forwards `PIPER_SDK_URL` from its build environment to the existing Dockerfile argument. It accepts only an HTTPS URL without a hash fragment, preserving the fixed SDK hash. The same pinned archive has also been verified through the official GitHub codeload endpoint. This is a transport alternative, not an approved COS migration.
 
 Current builds retain the working pinned official source and hash verification. An uploaded object can be exercised using PIPER_SDK_URL without changing robot control or adding a dependency. This review response documents a deferral; it does not mark the COS finding fixed.
+
+## Review follow-up (2026-12-08)
+
+The documented candidate object returned HTTP 404 on the workstation. Its URL is not a verified build source. The pinned SDK ZIP from official codeload has the required SHA256; an authorized maintainer must upload the identical bytes to the approved COS location and provide a verified URL. This is still a blocking artifact-policy dependency, not a completed migration. Do not switch the default to an unverified address.
