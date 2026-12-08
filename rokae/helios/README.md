@@ -1,40 +1,42 @@
-# ROKAE Helios-2.1 驱动
+# ROKAE Helios-2.1 状态卡片
 
-通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 获取定位与站点，并控制建图和导航。
+通过 iNex 和底盘 WebSocket 读取 20 轴关节及双电池状态，通过 VMR SDK 和底盘 WebSocket 读取里程计位姿与速度，并按需读取上半身 RGB 相机和头胸双路 IMU。空间卡通过底盘 VMR SDK 建图、打点与导航。
 
 | 工具 | 类型 | 输出 |
 |---|---|---|
 | `joints` | sensor | 关节骨架和逐轴状态，默认 10 Hz |
 | `battery` | sensor | 两块电池状态，默认 1 Hz |
+| `camera_rgb` | sensor，支持多实例 | 选择一路彩色相机，标准 JPEG / FPS 视图，默认 15 fps |
+| `loco_state` | sensor | 原厂里程计位置和朝向、机体系速度，默认 10 Hz |
+| `imu` | sensor | 头部和胸部相机的加速度、角速度及估算四元数，合并为约 10 Hz 的 JSON |
 | `model` | resource | 运行时读取本机 iNex 的 URDF，骨架渲染器自动调用 |
-| `spatial_map` | actuator | 选择机载地图预览或跟随当前地图，输出点云、定位和站点 |
-| `controlled_spatial` | actuator | 建图、保存和加载地图、按当前位置打点、到点导航 |
+| `controlled_spatial` | actuator | 手动建图、地图管理、打点和导航 |
+| `controlled_spatial_map` | sensor | 地图点云、标签、位姿；话题为 `/<namespace>/controlled_spatial/map` |
 
-### 三维地图与导航
+### 建图与导航
 
-在 Motus 的「监控」页找到 `spatial_map` 的 MAPPING 面板，可旋转、平移、缩放地图，或用右上角的准星切换跟随视角。主输出 `/<namespace>/state/spatial_map` 使用 `sensor/mapping`，从底盘导出包的 `lidmap/<地图名>/map.pcd` 读取 XYZ。颜色由 Core 按点的高度生成。`controlled_spatial` 是执行卡，返回动作回执、标签或导航状态；地图和状态流由 `spatial_map` 发布。
+在画布绑定这两张卡。用 `start_mapping(map_name)` 开始手动建图，沿途用 `tag_place(name)` 记录位置，`stop_mapping` 保存地图。用 `list_maps` 查看机载目录，`load_map(map_name)` 加载并定位。控制卡只允许删除本卡创建且底盘当前未使用的地图。
 
-在「配置」页启动项目，在 `spatial_map` 卡内选「Select map」，从下拉框选机载地图，点「执行」。卡片显示所选地图和读取状态；点「监控」页的 `spatial_map` 面板查看点云。「View preview status」可核对地图名称和点数，「Follow current map」恢复实时预览。三维图使用原厂 PCD，只有二维栅格的地图按原厂 PGM 的分辨率和原点显示占据单元，Z 为零。选图只改变这张卡的显示，控制卡继续使用原来的地图和导航目标。
+`navigate_to_tag(tag_name)` 和 `navigate_to_pose(x, y, yaw)` 使用原厂自由导航。位置单位为米，朝向为弧度。省略 speed 和 mode 时由底盘规划绕障；显式 mode=0 使用同一行为。指定绝对速度或遇障停车模式会返回错误。导航回执带有 action_id，Core 通过 ACP 等待终态。pause_nav 取消当前原厂任务并保留目标，resume_nav 向同一目标重新规划，沿用原 action_id；stop_nav 结束整个任务。
 
-「Refresh map list」会读取底盘上的最新名称。已打开的画布要在驱动下一次注册后刷新页面才能更新下拉框（注册间隔约 30 秒）。底盘目录暂不可用且尚无缓存时，可以输入已知的地图名。
+地图卡用 `select_map` 预览已存地图，选择预览图不切换底盘地图。监控页显示原厂 PCD 或按地图坐标转换的二维占据栅格。建图时预览跟随新图。通过 `record_cloud(map_name)`、`stop_record_cloud` 和 `save_cloud` 可录制或保存本地预览点云。仅在本地录制的点云可以选择和显示；底盘定位使用通过建图流程创建的原厂地图。
 
-状态话题的 `map_name`、`localization` 和 `stations` 属于底盘当前地图，`display_map`、`tags`、`cloud_points` 和 `map_format` 属于预览地图。不同地图的点云帧标记为 `pose_available=false`。通过 MCP 可调用 `list_maps`、`select_map(map_name)`、`inspect` 和 `follow_current`。停止预览卡后，下次启动默认跟随当前地图。
-
-1. 在 `controlled_spatial` 选择 `start_mapping(map_name, confirm=true)` 开始一张新地图，现场人员按厂家流程手动走一圈并回到起点，选择 `stop_mapping(confirm=true)` 结束并由底盘保存地图。采集期间根据时间相近的 VMR 定位，将底盘实时三维点云变换到地图坐标。建图期间 `spatial_map` 自动锁定新地图并显示实时扫描，保存后继续显示该图的原厂地图。
-2. `list_maps` 列出底盘地图，`load_map(map_name, confirm=true)` 加载指定地图，成功后 `spatial_map` 自动切到该图。定位后用 `tag_place(name, description)` 保存当前位置和朝向；`list_tags` / `untag_place(name)` 可查看或移除本图标签。标签按地图保存在挂载目录内的 SQLite 数据库，点云上用立柱和朝向线标出。
-3. `navigate_to_tag(tag_name, confirm=true)` 导航到本图标签，或用 `navigate_to_pose(x, y, yaw, confirm=true)` 指定地图坐标（米、弧度）。导航受理后返回唯一的 `action_id`。VMR 报告到达、失败或取消时，Driver 通过 ACP 将终态回传给 Core，供依赖该导航的后续动作等待。`status` 查询导航结果，`stop_nav` 请求取消。打开或查看卡片只订阅地图。
-
-Dashboard 部署时从镜像读取 [deploy/service.yml](deploy/service.yml)，将机器人上 `/home/admin/helios-dev/native-odom-runtime/` 下的 `sdk-python` 和 `vmr-sdk` 分别只读挂载到 `/opt/sdk-python` 和 `/opt/vmr-sdk`。若安装位置不同，在主机的 Compose 项目 `.env` 中设置 `HELIOS_SDK_PYTHON_DIR`（含 `bin/python3.12` 的目录）和 `HELIOS_VMR_SDK_DIR`（含 `lib/` 的目录），然后重新部署驱动。
-
-导航终态通过 HTTPS 上报给 Core。部署清单将主机的 Core 公开证书（默认 `/opt/phanthy-motus/data/certs/cert.pem`，可在 Compose 的 `.env` 设置 `HELIOS_CORE_CERT_FILE`）只读挂载到 Driver 的 `AGENT_CORE_CA_CERT` 路径。使用 loopback 地址时校验证书名 `phanthy-motus`；指定其他主机时校验 URL 中的主机名。
-
-画布启动地图卡后，SDK 才连接底盘，默认地址为 `192.168.0.100:9003`，可在 `config.yaml` 修改。
-
-每两秒查询当前地图和两类站点，通过 `/<namespace>/state/spatial_map/status` 发布 `data/json`。`map_name` 是 VMR 返回的地图标识。每个 `stations` 条目保留原始 `id`、`name`，`type` 由对应的 SDK 查询区分为 `work` 或 `charge`。成功读到零个点时返回 `[]`。无法提供当前地图快照时，地图和站点均为 `null`。
-
-`localization` 提供 VMR 回调中的 `status_code`、`confidence`、`x`、`y`、`theta` 及十进制字符串 `timestamp_ns`。保留厂商定位码；传输状态 `online` 表示同时收到地图及新鲜定位反馈。定位时间戳停止更新 3 秒后，定位字段在下一次采样置空，地图和站点仍可用，状态为 `partial`。停止卡片后释放 SDK 连接。
+部署清单将完整 VMR SDK 挂载到 `/opt/helios-spatial-sdk`，主机默认目录为 `/opt/phanthy-motus/vendor/vmr-runtime/vmr-sdk`，可用 `HELIOS_VMR_SDK_DIR` 覆盖。地图标签与缓存位于 `/var/lib/helios-spatial`。ACP 使用只读挂载的 Core 证书校验 HTTPS。
 
 ## 数据与单位
+
+### 里程计
+
+- `/{namespace}/loco/state`（`data/json`）显示原厂 `position=[x,y,null]`、
+  `rpy=[null,null,yaw]`、`velocity=[vx,vy,null]` 和 `yaw_speed`。位置采用米，
+  yaw 采用弧度。`position` 和 `rpy` 来自 VMR SDK 的 `odometry.odom_state`。
+- `/{namespace}/state/odom`（`state/odom`）提供 `motus.odom/1`。`pose` 采用同一原厂位姿，
+  参考系为 `/{namespace}` 命名空间下的 `odom → chassis_planar`。标准报文用平面模型
+  的 `z=0` 和 yaw 四元数表达。`twist=[vx,vy,null,null,null,wz]` 仍来自底盘 WebSocket。
+- 卡片持续采样。画布停卡或启动时保留原厂坐标，Driver 退出时关闭两路订阅。
+  断线、过期或 SDK 缺失时相应数据为空，两路反馈独立判断状态和接收时间。
+
+### 关节与电池
 
 `joints` 只发布一条流 `/rokae_helios/state/joints`（`sensor/skeleton`）：每轴 `q`（rad）、`dq`（rad/s）、`motor_torque_nm`、`gravity_torque_nm`（Nm），按名称匹配 URDF；另含连接状态 `state` / `available`、`message`、数据年龄、接收时间和 `torque_status`。
 
@@ -78,7 +80,7 @@ Dashboard 部署时从镜像读取 [deploy/service.yml](deploy/service.yml)，�
 
 ## 画布与 Core 前端
 
-在卡片共享配置中保存状态地址，再将 `joints` 和 `battery` 加入画布并启动。`model` 无需单独运行；首次请求时读取同一 iNex 地址的 `/api/robot_3d_model` 及其同源 `urdf_url`，核对 20 轴名称后在进程内缓存。没有把厂家模型打入镜像。模型服务暂不可用时明确返回错误，不影响关节和电池订阅启动。监控页从 `joints` 自动生成骨架。
+在卡片共享配置中保存状态地址，再将需要的 `joints`、`battery`、`camera_rgb`、`imu` 或 `loco_state` 加入画布并启动。`model` 无需单独运行；首次请求时读取同一 iNex 地址的 `/api/robot_3d_model` 及其同源 `urdf_url`，核对 20 轴名称后在进程内缓存。没有把厂家模型打入镜像。模型服务暂不可用时明确返回错误，不影响传感器订阅启动。监控页从 `joints` 自动生成骨架。
 
 官方 Core 无需修改即可使用：监控页按真实 Driver ID 读取 URDF 显示骨架，电池在日志视图每字段一行、"最新"模式每字段一格。已知差异：
 
@@ -90,16 +92,44 @@ Dashboard 部署时从镜像读取 [deploy/service.yml](deploy/service.yml)，�
 
 ## 配置
 
-默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
+默认读取上身 `ws://192.168.0.161:8888/ws` 及底盘 `ws://192.168.0.100/ws/AGVInfo`。可通过共享配置 `state_url` / `battery_state_url`，或环境变量 `HELIOS_STATE_URL` / `HELIOS_BATTERY_STATE_URL` 覆盖；`battery` 与 `loco_state` 共用同一条底盘订阅。地址字段声明为敏感配置，避免打包 Solution 时公开私有地址。
 
-`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。底盘控制通过独立的 VMR SDK 进程运行。
+`config.yaml` 控制发布、过期、连接和重连时间。MCP 仅监听 `127.0.0.1:15747`，ROS domain 42，复用 `common/vendor_runtime.py` 注册到 Core。WebSocket 使用只读订阅。里程计位姿由镜像内的 VMR 客户端（`/opt/vmr-sdk`）在独立的 Python 3.12（`/opt/sdk-python`）子进程中读取，ROS 进程仍用基础镜像的 Python；两者均从 COS 下载并校验 SHA-256，机身无需准备 SDK 目录。SDK 地址默认 `192.168.0.100:9003`，由 `odometry_sdk_host` / `odometry_sdk_port` 覆盖。
+
+## RGB 相机
+
+`camera_rgb` 复用 G1 使用的 `image/jpeg` 通用渲染器，无需新 Core 补丁。在每张卡的实例配置中选择 `Camera`；可添加多张卡同时查看不同相机。五路上半身相机已通过短时并发采集测试，按现场确认的安装位置命名：胸部 RGB、头部 RGB（G300，640×400）与头前鱼眼、头后左鱼眼、头后右鱼眼（SHW3H，640×512），保持原始宽高比。
+
+相机不随 Driver 启动自动打开，第一张引用该通道的卡启动时创建采集进程，最后一张停止时释放。相同通道的多张卡共享一个采集进程，停止一张不影响其他卡。每张卡使用独立且稳定的 ROS topic，切换相机后订阅地址不变。首帧校验通过才返回运行成功；设备被占用、无彩色帧或启动超时明确报错。
+
+底盘前后两台 S10 相机不在选择器中：底盘配置当前 `read_rgb=0`，没有已验证的 RGB 数据源。此 Driver 不启用底盘 RGB、不重载避障感知、不把深度/红外画面当作 RGB。详细来源、采集约束及未完成事项见 [CAMERA_INTERFACE.md](CAMERA_INTERFACE.md)。
+
+部署片段以只读方式绑定 `/dev`，容器 cgroup 放行五个彩色节点（字符设备 81:26、81:38、81:44、81:46、81:48）、Tegra VI 采集通道（`capture-vi-channel`）及 IMU 所需的六个节点（见下节）。开机时相机节点可能比 Docker 晚出现，通过目录挂载让关节及电池在此期间也能启动。不能放开为整个 81 主设备号或使用 privileged。Tegra VI 的次设备号由设备树通道决定，RGB 采集前同时核对 sysfs 设备名称和设备号。若硬件或设备树改变导致 RGB 设备号变化，更新部署规则与 `SOURCES` 后复测。`camera_publish_fps` 控制输出帧率，默认 15（允许 1～15），先丢帧再缩放编码，避免堆积历史帧。
+
+## 相机 IMU
+
+Drag `imu` from `ROKAE Helios-2.1 Driver` onto the canvas, start the project and open "View data stream". The card reads the head and chest Gemini 335Lg IMUs at 50 Hz each and publishes about 10 Hz `data/json` on `/rokae_helios/state/imu/head` and `/rokae_helios/state/imu/chest`, with the same fields as the other robots' `state/imu`:
+
+| Field | Meaning |
+| --- | --- |
+| `quaternion` | Estimated orientation `[w, x, y, z]`; null until initialised |
+| `gyroscope` | Angular velocity `[x, y, z]`, rad/s, camera frame |
+| `accelerometer` | Acceleration `[x, y, z]`, m/s², camera frame |
+| `rpy` | Roll, pitch, yaw from `quaternion`, rad |
+| `frame_id`, `device_stamp_us`, `state`, `error` | Camera frame, device time and stream status |
+
+The two cameras sample and time independently. Gravity corrects roll and pitch. Yaw starts at zero and can drift. While the card is running, a stale camera keeps publishing `state: stale` with null measurements. Stopping the card ends publication on both topics. The `info` action then reports both cameras as `idle` with null measurements.
+
+Set each camera's GMSL2 link (`uid`) and coordinate frame (`frame_id`) in `config.yaml` under `imu_cameras`. The default links are `gmsl2-0` for the head and `gmsl2-2` for the chest. Custom configurations must define both fields for both cameras.
+
+The card starts the accelerometer and gyroscope streams. The Orbbec SDK also opens each camera's RGB, depth, metadata and subdevice nodes, so the cgroup allows 81:41/42/43 (head) and 81:29/30/31 (chest) in addition to the RGB nodes. The image includes Orbbec SDK 2.9.3.
 
 ## 本地验证
 
 仓库根目录安装本 Driver 的 requirements 及 pytest 后执行：
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_*.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=. python -m pytest -q tests/test_helios_joints.py tests/test_helios_battery.py tests/test_helios_torque.py tests/test_helios_model.py tests/test_helios_camera.py tests/test_helios_dual_imu.py tests/test_helios_odometry.py tests/test_helios_sdk_deploy.py tests/test_helios_spatial_map.py tests/test_helios_spatial_cloud.py tests/test_odom_format.py
 python scripts/check_service_yml.py rokae/helios
 ```
 
@@ -111,8 +141,10 @@ python scripts/check_service_yml.py rokae/helios
 
 `deploy/service.yml` 为 bot 提取的标准 host 网络服务片段。Core 和 Driver 必须共享 loopback，并使用 domain 42 及同一 DDS loopback 配置；只改变 HTTP 地址不能解决 DDS 隔离。
 
+部署片段通过 `/run/udev:/run/udev:ro` 将机器人宿主机的 udev 数据库只读挂载到容器内，供镜像内的 Orbbec SDK 枚举相机时读取设备属性。
+
 当前调试机器人上的 Core 使用 bridge 网络。为支持该布局，提供 [deploy/compose.core-network.yml](deploy/compose.core-network.yml)，在 bot 生成的 Compose 文件之后合并，设置 `HELIOS_CORE_CONTAINER` 为实际 Core 容器名；该覆盖只调整 Driver 的网络命名空间。重建 Core 后必须重建 Driver 以跟随新容器。正式部署前应评审完整合并配置，并停止旧 Driver，避免双实例注册。
 
 正式流程为个人 Fork 功能分支 → PR → `/request_bot_review` → bot 镜像和部署指令 → 真机画布验证 → Master / 老师验收 → 合并。已有手工调试部署不能替代 bot 镜像验证。此分支尚未完成正式构建、部署或验收，检查范围见 [VALIDATION.md](VALIDATION.md)。
 
-模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。本次不包含 STL、原厂 SDK 二进制、机器人访问令牌或机器专用的开机服务。
+模型来源见 [resource/SOURCE.md](resource/SOURCE.md)。本次不包含 STL、机器人访问令牌或机器专用的开机服务。

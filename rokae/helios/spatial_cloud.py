@@ -92,6 +92,22 @@ def fetch_map(origin, name):
         return read_map(io.BytesIO(response.read()), name)
 
 
+def save_pcd(path, points):
+    count = len(points) // XYZ.size
+    header = (f"VERSION .7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\n"
+              f"WIDTH {count}\nHEIGHT 1\nPOINTS {count}\nDATA binary\n")
+    staging = path.with_suffix(".tmp")
+    staging.write_bytes(header.encode("ascii") + points)
+    staging.replace(path)
+
+
+def load_cloud(origin, name, path):
+    if path.is_file():
+        with path.open("rb") as stream:
+            return "cached_cloud", read_pcd(stream)
+    return fetch_map(origin, name)
+
+
 class SavedCloud:
     def __init__(self, origin):
         self.origin = origin
@@ -106,7 +122,7 @@ class SavedCloud:
         self.retry_at = 0
         self.pending = None
 
-    def read(self, name):
+    def read(self, name, path):
         if name != self.name:
             if self.pending:
                 self.pending.cancel()
@@ -121,14 +137,14 @@ class SavedCloud:
                 self.retry_at = time.monotonic() + 5
             self.pending = None
         if name and self.kind is None and not self.pending and time.monotonic() >= self.retry_at:
-            self.pending = self.pool.submit(fetch_map, self.origin, name)
+            self.pending = self.pool.submit(load_cloud, self.origin, name, path)
         return self.points
 
     def close(self):
         self.pool.shutdown(wait=False, cancel_futures=True)
 
 
-def mapping_frame(points, pose, tags, map_name):
+def mapping_frame(points, pose, tags, map_name, **metadata):
     markers = bytearray()
     for tag in tags:
         if len(markers) >= 12000 * XYZ.size:
@@ -147,7 +163,8 @@ def mapping_frame(points, pose, tags, map_name):
     if pose:
         robot.update(x=pose["x"], y=pose["y"], yaw=pose["theta"])
     meta = json.dumps({"version": 3, "active_map": map_name, "robot": robot, "tags": tags,
-                       "grid_points": len(points)//12}, ensure_ascii=False, allow_nan=False).encode()
+                       "map_points": len(points)//12, "tag_overlay_points": len(markers)//12,
+                       "view_guard_points": 0, **metadata}, ensure_ascii=False, allow_nan=False).encode()
     return (struct.pack("<fffBI", robot["x"], robot["y"], -robot["yaw"], 7,
                         (len(points) + len(markers)) // 12) + points + markers
             + struct.pack("<I", len(meta)) + meta)

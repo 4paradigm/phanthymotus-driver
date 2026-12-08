@@ -14,22 +14,32 @@ from common.vendor_runtime import DriverBundle, load_config, make_handler, resol
 from .device import HeliosJoints
 from .battery import HeliosBattery
 from .spatial_map import HeliosSpatialMap
+from .camera import HeliosCamera
+from .imu import HeliosImu
+from .odometry import HeliosOdometry, chassis_feedback
 
 
-def serve(config, plugin_classes, server_name, driver_id):
+def main():
     import rclpy
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
 
+    config = load_config(__file__)
     context = Context()
     rclpy.init(context=context, domain_id=int(os.environ.get("ROS_DOMAIN_ID", "42")))
     executor = SingleThreadedExecutor(context=context)
     ros2 = SimpleNamespace(ctx_core=context, executor_core=executor)
     namespace = resolve_namespace(config)
-    plugins = [plugin(config, namespace, ros2) for plugin in plugin_classes]
+    chassis = chassis_feedback(config)
+    plugins = [HeliosJoints(config, namespace, ros2),
+               HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
+               HeliosCamera(config, namespace, ros2),
+               HeliosImu(config, namespace, ros2),
+               HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
+               HeliosSpatialMap(config, namespace, ros2)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, server_name, driver_id))
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(lambda: bundle, "rokae-helios", "rokae-helios-driver"))
     stopping = threading.Event()
 
     def shutdown(_signum, _frame):
@@ -44,7 +54,7 @@ def serve(config, plugin_classes, server_name, driver_id):
             plugin.start()  # Fail startup if model or DDS initialization fails.
         spin = threading.Thread(target=executor.spin, daemon=True)
         spin.start()
-        start_registration(port, config, driver_id)
+        start_registration(port, config, "rokae-helios-driver")
         print(f"[helios] MCP listening on 127.0.0.1:{port}", flush=True)
         server.serve_forever()
     finally:
@@ -52,11 +62,6 @@ def serve(config, plugin_classes, server_name, driver_id):
         bundle.stop_all()
         server.server_close()
         rclpy.shutdown(context=context)
-
-
-def main():
-    serve(load_config(__file__), (HeliosJoints, HeliosBattery, HeliosSpatialMap),
-          "rokae-helios", "rokae-helios-driver")
 
 
 if __name__ == "__main__":

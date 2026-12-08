@@ -10,7 +10,6 @@ import pytest
 
 from rokae.helios.spatial_cloud import XYZ, mapping_frame, read_map
 from rokae.helios.spatial_map_worker import MappingScan
-from rokae.helios.controlled_spatial import ControlledSpatial
 
 
 def test_saved_native_xyz_matches_core_wire_format():
@@ -50,21 +49,3 @@ def test_building_scan_uses_synchronized_pose_and_real_height():
     cloud.timestamp_ns = 2000000000
     scans.receive(cloud)
     assert XYZ.unpack(scans.frames[1][1]) == pytest.approx((1, 5, -.25))
-
-
-def test_tags_persist_in_map_frame_and_navigation_uses_current_map(tmp_path):
-    controller = ControlledSpatial(tmp_path / "tags.db")
-    controller.open()
-    sensor = Mock()
-    sensor.payload.return_value = {"map_name": "lab", "localization": {"x": 1, "y": -2, "theta": .7}}
-    sensor.chassis.snapshot.return_value = {"available": True, "chassis": {"located": True, "mapping": False}}
-    controller.execute("tag_place", {"name": "取件"}, sensor)
-    controller.close()
-    controller.open()
-    assert not controller.tags("other")
-    controller.execute("navigate_to_tag", {"tag_name": "取件", "confirm": True}, sensor)
-    sensor.command.assert_called_once_with("navigate", map_name="lab", x=1., y=-2., yaw=.7)
-    controller.selected = "other"
-    with pytest.raises(ValueError, match="localization"):
-        controller.execute("navigate_to_tag", {"tag_name": "取件", "confirm": True}, sensor)
-    controller.close()

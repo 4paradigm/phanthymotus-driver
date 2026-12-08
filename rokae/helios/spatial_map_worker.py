@@ -10,20 +10,6 @@ import sys
 import time
 
 
-def read_stations(manager, reader):
-    name = manager.get_current_map_name()
-    if not name:
-        raise ValueError("VMR did not report a current map")
-    stations = [
-        {"id": goal.id, "name": goal.name, "type": kind}
-        for kind, goals in (("work", reader.get_work_points()), ("charge", reader.get_charge_points()))
-        for goal in goals
-    ]
-    if manager.get_current_map_name() != name:
-        raise ValueError("VMR changed maps while reading stations")
-    return name, stations
-
-
 class LocationFeedback:
     def __init__(self):
         self.latest = None
@@ -72,129 +58,214 @@ class MappingScan:
         self.frames[cloud.location] = (cloud.timestamp_ns, packed)
 
 
-async def serve_commands(manager, location, scans, snapshots, resume_mapping):
-    import nav
-    import point_cloud
+def pose_of(location):
+    value = location.fresh()
+    return {"x": value["x"], "y": value["y"], "yaw": value["theta"]} if value else None
 
-    loop = asyncio.get_running_loop()
-    reader = asyncio.StreamReader()
-    transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
-    handle = None
-    navigation = {"state": "idle"}
-    subscribed = False
-    if resume_mapping and point_cloud.has_point_cloud_dev():
-        point_cloud.point_cloud_pub(scans.receive)
-        subscribed = scans.enabled = True
 
-    def finished(future):
-        nonlocal handle
+class Navigation:
+    def __init__(self, manager, location, stream):
+        self.manager, self.location, self.stream = manager, location, stream
+        self.goal = self.handle = self.reason = None
+        self.paused = False
+
+    def launch(self, goal):
+        import nav
+        if self.manager.get_current_map_name() != goal["map_name"] or not self.location.fresh():
+            raise ValueError("Active map changed or localization unavailable")
+        params = nav.NavigateParams()
+        target = nav.Pose()
+        target.x, target.y, target.theta = goal["x"], goal["y"], goal["yaw"]
+        params.target_position = target
+        self.handle = nav.async_NavigateTo(params)
+        self.handle.future.add_done_callback(self.finished)
+        self.goal, self.reason, self.paused = goal, None, False
+        self.last_pose, self.last_move = pose_of(self.location), time.monotonic()
+
+    def complete(self, state, **data):
+        result = {"action_id": self.goal["id"], "state": state, "target": self.goal["target"],
+                  "elapsed": round(time.monotonic() - self.started, 1), **data}
+        self.goal = self.reason = None
+        self.paused = False
+        emit(self.stream, {"navigation_finished": result})
+
+    def finished(self, future):
+        self.handle = None
         try:
             result = future.result()
-            state = "completed" if result.err_code == 0 else "error"
-            if state == "error":
-                message = result.err_message.casefold()
-                if "cancelled" in message or "canceled" in message or "已取消" in message:
-                    state = "cancelled"
-            navigation.update(state=state, code=result.err_code, message=result.err_message)
+            error = result.err_message if result.err_code else None
+            cancelled = result.err_code and any(word in error.casefold() for word in ("cancel", "取消"))
         except asyncio.CancelledError:
-            navigation.update(state="cancelled", message="VMR navigation cancelled")
+            cancelled, error = True, "cancelled"
         except Exception as exc:
-            navigation.update(state="error", message=str(exc))
-        handle = None
-        emit(snapshots, {"navigation_finished": navigation})
+            cancelled, error = False, str(exc)
+        if cancelled and self.reason == "pause":
+            self.paused, self.reason = True, None
+        elif self.reason in ("stall_timeout", "timeout_180s"):
+            self.complete("error", error=self.reason)
+        elif cancelled:
+            self.complete("cancelled", reason=self.reason or error)
+        elif error is not None:
+            self.complete("error", error=error)
+        else:
+            self.complete("completed", pose=pose_of(self.location))
 
+    async def cancel(self, reason):
+        if self.handle and not self.handle.future.done():
+            self.reason = reason
+            self.handle.cancel()
+        if self.handle:
+            done, _ = await asyncio.wait([self.handle.future], timeout=8)
+            if not done:
+                raise ValueError("VMR has not acknowledged cancellation")
+            await asyncio.sleep(0)
+        elif self.paused and reason != "pause":
+            self.complete("cancelled", reason=reason)
+
+    async def command(self, action, req):
+        if action == "navigate":
+            await self.cancel("superseded")
+            self.started = time.monotonic()
+            self.launch(req)
+            return {"action_id": req["id"]}
+        if action == "stop_nav":
+            await self.cancel("stopped")
+            return {"status": "stopped"}
+        if not self.goal:
+            raise ValueError("No active navigation")
+        if action == "pause_nav":
+            await self.cancel("pause")
+            if not self.paused:
+                raise ValueError("Navigation finished before pause")
+            return {"status": "paused"}
+        if not self.paused:
+            raise ValueError("Navigation is not paused")
+        self.launch(self.goal)
+        return {"status": "resumed"}
+
+    def check_progress(self):
+        expired = self.goal and time.monotonic() - self.started >= 180
+        if expired and self.paused:
+            self.complete("error", error="timeout_180s")
+        if not self.handle or self.handle.future.done() or self.reason:
+            return
+        pose = pose_of(self.location)
+        if pose and (not self.last_pose or math.hypot(pose["x"]-self.last_pose["x"], pose["y"]-self.last_pose["y"]) > .05):
+            self.last_pose, self.last_move = pose, time.monotonic()
+        if expired or time.monotonic() - self.last_move >= self.goal["stall_timeout"]:
+            self.reason = "timeout_180s" if expired else "stall_timeout"
+            self.handle.cancel()
+
+
+async def serve_commands(manager, location, scans, stream, resume_mapping, navigation):
+    import point_cloud
+    reader = asyncio.StreamReader()
+    transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+    subscribed = False
+
+    def capture(enable):
+        nonlocal subscribed
+        if enable and not subscribed and point_cloud.has_point_cloud_dev():
+            point_cloud.point_cloud_pub(scans.receive)
+            subscribed = True
+        scans.frames.clear()
+        scans.enabled = enable and subscribed
+        return scans.enabled
+
+    capture(bool(resume_mapping))
     try:
         while raw := await reader.readline():
             req = json.loads(raw)
-            action = req["action"]
+            action, name = req["action"], req.get("map_name")
             try:
-                name = req.get("map_name")
                 if action == "list_maps":
                     data = {"maps": manager.get_map_list()}
-                elif action == "start_mapping":
-                    if handle or name in manager.get_map_list():
-                        raise ValueError("Navigation active or map name already in use")
-                    if not subscribed and point_cloud.has_point_cloud_dev():
-                        point_cloud.point_cloud_pub(scans.receive)
-                        subscribed = True
-                    info = manager.MapInfo()
-                    info.name = name
-                    error = manager.start_mapping(info)
-                    if error:
-                        raise ValueError(error)
-                    scans.frames.clear()
-                    scans.enabled = True
-                    data = {"state": "mapping", "map_name": name}
-                elif action == "stop_mapping":
-                    error = manager.stop_mapping()
-                    if error:
-                        raise ValueError(error)
-                    scans.enabled = False
-                    scans.frames.clear()
-                    data = {"state": "mapping_stopped", "map_name": name}
-                elif action == "load_map":
-                    if handle or name not in manager.get_map_list():
-                        raise ValueError("Navigation active or unknown map")
-                    cmd = manager.async_change_map(name)
-                    result = await cmd.future
-                    if result.err_code or result.data:
-                        raise ValueError(result.err_message or str(result.data))
-                    location.latest = None
-                    data = {"state": "map_loaded", "map_name": name}
-                elif action == "navigate":
-                    if handle or not location.fresh() or manager.get_current_map_name() != name:
-                        raise ValueError("Navigation active, missing localization or active map changed")
-                    params = nav.NavigateParams()
-                    target = nav.Pose()
-                    target.x, target.y, target.theta = req["x"], req["y"], req["yaw"]
-                    params.target_position = target
-                    handle = nav.async_NavigateTo(params)
-                    navigation = {"state": "navigating", "id": str(handle.id),
-                                  "action_id": req["id"], "map_name": name}
-                    handle.future.add_done_callback(finished)
-                    data = dict(navigation)
-                elif action == "stop_nav":
-                    if handle and not handle.future.done() and navigation["state"] != "cancel_requested":
-                        handle.cancel()
-                        navigation["state"] = "cancel_requested"
-                    data = dict(navigation)
-                elif action == "nav_status":
-                    data = dict(navigation)
+                elif action == "pose":
+                    data = {"map_name": name or manager.get_current_map_name(), "pose": pose_of(location)}
+                elif action in ("navigate", "pause_nav", "resume_nav", "stop_nav"):
+                    data = await navigation.command(action, req)
+                elif action in ("record_cloud", "stop_record_cloud"):
+                    if not capture(action == "record_cloud") and action == "record_cloud":
+                        raise ValueError("VMR point cloud unavailable")
+                    data = {}
+                elif action in ("start_mapping", "delete_map", "load_map", "stop_mapping"):
+                    if navigation.goal:
+                        raise ValueError("Navigation active")
+                    if action == "start_mapping":
+                        if name in manager.get_map_list():
+                            raise ValueError("Map name already in use")
+                        info = manager.MapInfo()
+                        info.name = name
+                        error = manager.start_mapping(info)
+                        if error:
+                            raise ValueError(error)
+                        location.latest = None
+                        capture(True)
+                        data = {"status": "mapping", "map_name": name}
+                    elif action == "delete_map":
+                        active = manager.get_current_map_name()
+                        if not active or name == active:
+                            raise ValueError("Cannot delete the current map or delete while its identity is unknown")
+                        error = manager.delete_map(name)
+                        if error:
+                            raise ValueError(error)
+                        data = {"status": "deleted", "map_name": name}
+                    elif action == "stop_mapping":
+                        error = manager.stop_mapping()
+                        if error:
+                            raise ValueError(error)
+                        capture(False)
+                        data = {"status": "stopped", "map_name": name}
+                    else:
+                        if name not in manager.get_map_list():
+                            raise ValueError("Unknown chassis map")
+                        handle = manager.async_change_map(name)
+                        result = await handle.future
+                        if result.err_code or result.data:
+                            raise ValueError(result.err_message or str(result.data))
+                        location.latest = None
+                        data = {"status": "loaded", "map_name": name}
+                        for _ in range(50):
+                            if location.fresh() and manager.get_current_map_name() == name:
+                                break
+                            await asyncio.sleep(.2)
+                        else:
+                            data["warning"] = "Map loaded but localization not yet confirmed"
+                        emit(stream, {"state": "online" if location.fresh() else "partial", "map_name": manager.get_current_map_name(),
+                                      "localization": location.fresh()})
                 else:
-                    raise ValueError("Unsupported chassis command")
-                emit(snapshots, {"reply": req["id"], "result": data})
+                    raise ValueError(f"Unknown command: {action}")
+                emit(stream, {"reply": req["id"], "result": data})
             except Exception as exc:
-                emit(snapshots, {"reply": req["id"], "error": str(exc)})
+                emit(stream, {"reply": req["id"], "error": str(exc)})
     finally:
-        if handle:
-            handle.cancel()
+        if navigation.handle and not navigation.handle.future.done():
+            navigation.handle.cancel()
         transport.close()
 
 
-async def poll(manager, reader, localization, location, scans, snapshots):
+async def poll(manager, localization, location, scans, stream, navigation):
     subscribed = False
     while True:
-        if not subscribed and localization.has_location_dev():
-            localization.loc_state(location.receive)
-            subscribed = True
         try:
-            name, stations = read_stations(manager, reader)
-            feedback = location.fresh()
-            data = {"state": "online" if feedback else "partial", "map_name": name,
-                    "stations": stations, "localization": feedback}
+            if not subscribed and localization.has_location_dev():
+                localization.loc_state(location.receive)
+                subscribed = True
+            name = manager.get_current_map_name()
+            pose = location.fresh()
+            data = {"state": "online" if pose else "partial", "map_name": name, "localization": pose}
         except Exception as exc:
             data = {"state": "unavailable", "message": str(exc)}
         if scans.enabled:
-            batch = list(scans.frames.values())
-            data["scan"] = base64.b64encode(b"".join(points for _, points in batch)).decode()
-        emit(snapshots, data)
+            data["scan"] = base64.b64encode(b"".join(points for _, points in list(scans.frames.values()))).decode()
+        navigation.check_progress()
+        emit(stream, data)
         await asyncio.sleep(1)
 
 
 async def run(host, port, snapshots, resume_mapping):
     import localization
     import map_manager
-    import map_reader
     import py_client_common as rpc
 
     config = rpc.ClientConfig()
@@ -203,13 +274,14 @@ async def run(host, port, snapshots, resume_mapping):
     if not rpc.init_client(config):
         raise ConnectionError("VMR connection failed")
     try:
-        if not (map_manager.has_map_manager() and map_reader.has_map_reader()):
+        if not map_manager.has_map_manager():
             raise ConnectionError("VMR map service unavailable")
         location = LocationFeedback()
         scans = MappingScan(location)
-        capture = asyncio.create_task(poll(map_manager, map_reader, localization, location, scans, snapshots))
+        navigation = Navigation(map_manager, location, snapshots)
+        capture = asyncio.create_task(poll(map_manager, localization, location, scans, snapshots, navigation))
         try:
-            await serve_commands(map_manager, location, scans, snapshots, resume_mapping)
+            await serve_commands(map_manager, location, scans, snapshots, resume_mapping, navigation)
         finally:
             capture.cancel()
             await asyncio.gather(capture, return_exceptions=True)
