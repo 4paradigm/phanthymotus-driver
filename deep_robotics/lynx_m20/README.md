@@ -41,3 +41,11 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 ## 验证状态
 
 机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+
+## Optional weight_sensor
+
+Read raw weight-item telemetry, without invented weight units or channel definitions.
+
+Only topic/type discovered. No weight, channel or unit claim; disabled until actual source verified.
+
+Default disabled; configure and enable after verifying actual source. Driver/Canvas, Docker image and hardware acceptance pending.
