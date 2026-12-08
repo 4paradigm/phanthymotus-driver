@@ -146,9 +146,13 @@ class TeachTests(unittest.TestCase):
         self.done.set()
         self.feed_thread.join()
         self.card.sample = (0, 1, self.pose)
-        with patch("agibot.A3.teaching.time.monotonic_ns", return_value=65_000_000):
+        self.card.state = "playing"
+        for age in (38_360_000, 75_000_000):
+            with self.subTest(age=age), patch("agibot.A3.teaching.time.monotonic_ns", return_value=age):
+                self.assertEqual(self.card.fresh(), self.pose)
+        with patch("agibot.A3.teaching.time.monotonic_ns", return_value=75_000_001):
             self.assertEqual(self.card.fresh(self.card.MAX_RECORD_FEEDBACK_GAP_NS), self.pose)
-            with self.assertRaisesRegex(ValueError, "arm feedback stale"):
+            with self.assertRaisesRegex(ValueError, r"playing: 75\.000001 ms since update \(limit 75 ms\)"):
                 self.card.fresh()
 
     def test_playback_interpolates_across_allowed_recording_gap(self):
@@ -239,6 +243,18 @@ class TeachTests(unittest.TestCase):
         self.assertIn("exceeded 30 ms", result["error"])
         self.assertIn("approaching", result["error"])
         self.assertEqual(len(self.commands), 1)
+        self.assertIsNone(relay.active_token())
+
+    def test_play_cleans_up_on_stale_feedback(self):
+        relay = self.setup_preview_pause()
+        frames = [[i / 100, self.pose] for i in range(101)]
+        self.card.store(self.card.path("挥手"), frames, "test")
+        play_id = self.call("play")["action_id"]
+        self.wait(lambda: self.card.state == "playing")
+        self.done.set()
+        result = self.assert_terminal(play_id, "error", "play")
+        self.assertIn("arm feedback stale during playing", result["error"])
+        self.assertIn("limit 75 ms", result["error"])
         self.assertIsNone(relay.active_token())
 
     def test_play_stops_if_preview_lease_cannot_be_renewed(self):

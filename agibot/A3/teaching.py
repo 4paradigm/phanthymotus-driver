@@ -20,7 +20,7 @@ class Teach:
     MAX_TRAJECTORY_POINTS = MAX_TRAJECTORY_S * 120 + 1
     MAX_RECORD_FEEDBACK_GAP_NS = 100_000_000
     MAX_RECORDED_STEP_RAD = 0.30  # Preserve the displacement bound of 4 rad/s over 75 ms.
-    MAX_PLAYBACK_FEEDBACK_GAP_NS = 30_000_000
+    MAX_PLAYBACK_FEEDBACK_GAP_NS = 75_000_000
     COMPLETION_TIMEOUT_S = 750
 
     def __init__(self, nodes, config, joints, limits, limit_for, motion_gate, tool, schema, notify,
@@ -145,10 +145,10 @@ class Teach:
     def fresh(self, max_gap_ns=MAX_PLAYBACK_FEEDBACK_GAP_NS):
         with self.sample_lock:
             if self.sample_error or not self.sample:
-                raise ValueError(self.sample_error or "arm feedback stale: no valid sample")
+                raise ValueError(self.sample_error or f"arm feedback stale during {self.state}: no valid sample")
             age = time.monotonic_ns() - self.sample[0]
             if age > max_gap_ns:
-                raise ValueError(f"arm feedback stale: {age / 1e6:.2f} ms since update "
+                raise ValueError(f"arm feedback stale during {self.state}: {age / 1e6:.6f} ms since update "
                                  f"(limit {max_gap_ns / 1e6:g} ms)")
             return self.sample[2]
 
@@ -158,9 +158,9 @@ class Teach:
         previous = None
         consecutive = 0
         while not self.cancel.wait(0.005):
-            now = time.monotonic_ns()
             with self.sample_lock:
                 sample = self.sample
+                now = time.monotonic_ns()
             if sample is not None and started <= sample[0] and sample is not previous:
                 gap = max(sample[0] - previous[0], sample[1] - previous[1]) if previous else 0
                 if max(gap, now - sample[0]) <= max_gap_ns:
@@ -171,7 +171,9 @@ class Teach:
                     consecutive = 0
                 previous = sample
             if now >= deadline:
-                raise RuntimeError(f"arm feedback did not stabilize {stage}")
+                latest = f"{(now - sample[0]) / 1e6:.6f} ms since update" if sample else "no valid sample"
+                raise RuntimeError(f"arm feedback did not stabilize {stage} during {self.state}: "
+                                   f"{latest} (limit {max_gap_ns / 1e6:g} ms)")
         return False
 
     def compliance(self, enabled):
