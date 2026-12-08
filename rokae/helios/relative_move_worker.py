@@ -473,16 +473,20 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
         reason = exceptions.blocked() or "feedback_unavailable"
         return finish("error", {"stop_reason": reason})
 
+    def acquire():
+        try:
+            return bool(nav.set_third_speed_ctrl())
+        except Exception as exc:  # e.g. an RPC timeout while idle motors wake
+            log(f"set_third_speed_ctrl failed: {exc}")
+            return False
+
     for _ in range(ACQUIRE_ATTEMPTS):
-        if stop.is_set() or nav.set_third_speed_ctrl():
+        if stop.is_set() or acquire():
             break
         time.sleep(0.5)
     else:
-        # A timed-out acquire may still have bound control.
-        try:
-            released = bool(nav.close_third_speed_ctrl())
-        except Exception:
-            released = False
+        # A timed-out or raising acquire may still have bound control: zero it and release.
+        released = release()
         return finish("error", {"stop_reason": "speed control not acquired", "stop_confirmed": released})
     if stop.is_set():  # cancelled while acquiring: never start the controller
         if not release():
