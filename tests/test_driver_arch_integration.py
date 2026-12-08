@@ -185,16 +185,7 @@ def test_dockerfile_apt_rewrite(tmp_path, layout, ros_override):
                 "Types: deb deb-src\nURIs: http://packages.ros.org/ros2/ubuntu\nSigned-By: /key.gpg\n")
     source = sources / layout
     source.write_text(original)
-    dockerfile = (ROOT / "agilex/piper/Dockerfile").read_text(encoding="utf-8")
-    script = dockerfile.split("RUN set -e; missing=", 1)[1].split("\nWORKDIR", 1)[0]
-    script = "set -e; missing=" + script.replace("\\\n", "")
-    script = (script.replace("/etc/apt", "./apt").replace("/var/lib/apt/lists", "./apt/lists")
-              .replace("/usr/share/ros-apt-source", '"$PWD/ros-apt-source"'))
-    script = "dpkg-query() { return 1; }; apt-get() { :; }; " + script
-    result = subprocess.run([BASH, "-c", script], cwd=tmp_path,
-                            env={**os.environ, "PIPER_APT_MIRROR": "ubuntu.example.invalid",
-                                 "PIPER_ROS_APT_MIRROR": ros_override},
-                            capture_output=True, encoding="utf-8", errors="replace", timeout=15)
+    result = run_apt_rewrite(tmp_path, "ubuntu.example.invalid", ros_override)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "https://ubuntu.example.invalid/ubuntu/" in (apt / "sources.list").read_text()
     actual = source.read_text()
@@ -204,3 +195,35 @@ def test_dockerfile_apt_rewrite(tmp_path, layout, ros_override):
         assert "/key.gpg" in actual
     else:
         assert actual == original
+
+
+def run_apt_rewrite(tmp_path, ubuntu_mirror, ros_mirror):
+    dockerfile = (ROOT / "agilex/piper/Dockerfile").read_text(encoding="utf-8")
+    script = dockerfile.split("RUN set -e; missing=", 1)[1].split("\nWORKDIR", 1)[0]
+    script = "set -e; missing=" + script.replace("\\\n", "")
+    script = (script.replace("/etc/apt", "./apt").replace("/var/lib/apt/lists", "./apt/lists")
+              .replace("/usr/share/ros-apt-source", '"$PWD/ros-apt-source"'))
+    script = "dpkg-query() { return 1; }; apt-get() { touch apt-called; }; " + script
+    result = subprocess.run([BASH, "-c", script], cwd=tmp_path,
+                            env={**os.environ, "PIPER_APT_MIRROR": ubuntu_mirror,
+                                 "PIPER_ROS_APT_MIRROR": ros_mirror},
+                            capture_output=True, encoding="utf-8", errors="replace", timeout=15)
+    return result
+
+
+@pytest.mark.parametrize("ubuntu_mirror,ros_mirror", [
+    ("https://ubuntu.example.invalid", ""),
+    ("ubuntu.example.invalid/path", ""),
+    ("ubuntu.example.invalid;echo unsafe", ""),
+    ("", "http://ros.example.invalid/ros2/ubuntu"),
+    ("", "https://ros.example.invalid/ros2/ubuntu?x=1"),
+    ("", "https://ros.example.invalid/ros2/ubuntu#fragment"),
+    ("", "https://user@ros.example.invalid/ros2/ubuntu"),
+    ("", "https://ros.example.invalid/ros2/ubuntu;echo unsafe"),
+])
+def test_malformed_mirror_rejected_before_apt(tmp_path, ubuntu_mirror, ros_mirror):
+    sources = tmp_path / "apt" / "sources.list.d"
+    sources.mkdir(parents=True)
+    result = run_apt_rewrite(tmp_path, ubuntu_mirror, ros_mirror)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert not (tmp_path / "apt-called").exists()
