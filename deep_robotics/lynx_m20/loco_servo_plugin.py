@@ -19,11 +19,12 @@ import loco_servo_spec as spec
 class M20LocoServoPlugin:
     PREFIX = "loco_servo"
 
-    def __init__(self, nodes, ros2=None, subscription_factory=None):
+    def __init__(self, nodes, ros2=None, subscription_factory=None, timer_factory=None):
         self.nodes = nodes
         self.ros2 = ros2
-        # 可注入的订阅工厂：生产用真 ROS2 Node，单测注入替身绕开 rclpy。
+        # 可注入的订阅/定时器工厂：生产用真 ROS2 Node，单测注入替身绕开 rclpy。
         self._subscription_factory = subscription_factory or self._open_subscription
+        self._timer_factory = timer_factory or self._open_timer
         self._lock = threading.RLock()
         self._descriptor_raw = spec.build_descriptor()
         self._descriptor = parse_descriptor(self._descriptor_raw)
@@ -33,6 +34,7 @@ class M20LocoServoPlugin:
         self._dry_run = True
         self._topic = ""
         self._subscription = None
+        self._timer = None
         self._node = None
         self._applied = 0
         self._refused = 0
@@ -69,11 +71,27 @@ class M20LocoServoPlugin:
         self.ros2.executor_core.add_node(node)
         return node, subscription
 
+    def _open_timer(self, period_seconds, callback):
+        """看门狗自己的时钟：静默靠「没有新报文」判定，只能由定时器发现。"""
+        return self.nodes.core.create_timer(period_seconds, callback)
+
+    def _tick(self):
+        with self._lock:
+            if not (self._running and not self._paused) or self._sink is None:
+                return
+            sink = self._sink
+        sink.tick()
+
     # ── 仲裁 ────────────────────────────────────────────────────────────────
-    def _motion_in_flight(self) -> bool:
-        """motion / navigation 卡是否正在占用底盘。"""
+    def _motion_in_flight(self):
+        """motion / navigation 卡是否正在占用底盘；返回占用者名字或 None。"""
         command = getattr(self.nodes, "_motion_command", None)
-        return command is not None
+        if command is not None and command.get("owner") != "loco_servo":
+            return "motion"
+        navigation_active = getattr(self.nodes, "navigation_active", None)
+        if callable(navigation_active) and navigation_active():
+            return "navigation"
+        return None
 
     def pause_for_explicit_command(self, reason: str = "") -> bool:
         """给 motion/navigation 卡调用：显式指令优先，先停流再执行。"""
@@ -102,6 +120,9 @@ class M20LocoServoPlugin:
                 "dry_run": self._dry_run,
                 "applied": self._applied,
                 "refused": self._refused,
+                "watchdog_ms": spec.WATCHDOG_MS,
+                "watchdog_timer": self._timer is not None,
+                "arbitration": self._motion_in_flight(),
                 "control_interface": self._descriptor_raw,
             }
 
@@ -130,8 +151,12 @@ class M20LocoServoPlugin:
         with self._lock:
             if self._running:
                 return {"state": "error", "message": "loco_servo 已在运行"}
-            if self._motion_in_flight():
-                return {"state": "error", "message": "motion/navigation 正在控制底盘，请先停止"}
+            holder = self._motion_in_flight()
+            if holder == "motion":
+                return {"state": "error", "message": "motion 正在控制底盘，请先停止"}
+            if holder == "navigation":
+                return {"state": "error",
+                        "message": "navigation 仍在占用底盘（导航租约未过期），请先 navigation cancel"}
             if self.nodes.core is None:
                 return {"state": "error", "message": "没有 core ROS2 节点，无法订阅 control/velocity"}
             self._sink = ControlSink(
@@ -147,26 +172,44 @@ class M20LocoServoPlugin:
             except Exception as exc:
                 self._sink = None
                 return {"state": "error", "message": f"订阅 control/velocity 失败: {exc}"}
+            try:
+                # 没有定时器，静默看门狗永远不会触发——宁可拒绝启动，也不上线一个
+                # 「报文一停就继续走」的底盘速度卡。
+                self._timer = self._timer_factory(spec.WATCHDOG_MS / 2000.0, self._tick)
+            except Exception as exc:
+                self._teardown_locked()
+                return {"state": "error", "message": f"创建看门狗定时器失败: {exc}"}
             self._dry_run = dry_run
             self._topic, self._running, self._paused = topic, True, False
         return {"state": "ready", "input": topic, "dry_run": dry_run,
                 "control_interface": self._descriptor_raw}
 
-    def _stop(self):
-        with self._lock:
-            if self._running:
-                self._hold()
-            self._running = self._paused = False
-            node, self._node = self._node, None
-            self._subscription = None
-            self._sink = None
-            self._topic = ""
+    def _teardown_locked(self):
+        """拆掉订阅与定时器（调用方持有 self._lock）。"""
+        node, self._node = self._node, None
+        timer, self._timer = self._timer, None
+        self._subscription = None
+        self._sink = None
+        self._topic = ""
+        core = getattr(self.nodes, "core", None)
+        if timer is not None and core is not None:
+            try:
+                core.destroy_timer(timer)
+            except Exception:
+                pass
         if node is not None and self.ros2 is not None:
             try:
                 self.ros2.executor_core.remove_node(node)
                 node.destroy_node()
             except Exception:
                 pass
+
+    def _stop(self):
+        with self._lock:
+            if self._running:
+                self._hold()
+            self._running = self._paused = False
+            self._teardown_locked()
         return {"state": "idle"}
 
     def _halt(self, paused):
@@ -195,23 +238,21 @@ class M20LocoServoPlugin:
             self._sink.tick()
 
     def _apply(self, values, _gripper=None):
-        """Hive：把通过检查的六维值映射为原生 Cmd=21 并下发。"""
+        """把通过检查的六维值交给原生 Cmd=21 流（不是裸帧，见 open_servo_stream）。"""
         if self._dry_run:
             return
         payload = spec.native_axis_payload(values)
         try:
-            result = self.nodes.native.send_velocity(spec.NATIVE_AXIS_COMMAND, payload)
-            if isinstance(result, dict) and result.get("ErrorCode", 0) not in (0, "0"):
-                raise RuntimeError(f"native axis command rejected: {result.get('ErrorCode')}")
+            self.nodes.open_servo_stream(spec.NATIVE_AXIS_COMMAND, payload)
         except Exception:
             self._refused += 1
             self._hold()
 
     def _hold(self, *_args):
-        """静默/暂停：重复发零帧，交给现有流控保证看门狗内落底。"""
+        """静默/暂停/中止：停掉 servo 流，由 20 Hz 流发三帧 Cmd=21 零帧落底。"""
         if self._dry_run:
             return
         try:
-            self.nodes.stop_velocity(reason="loco_servo_silence")
+            self.nodes.close_servo_stream(reason="loco_servo_silence")
         except Exception:
             pass
