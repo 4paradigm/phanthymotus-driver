@@ -50,60 +50,42 @@ def test_card_contract(camera_rig, tmp_path):
     assert (tool["name"], tool["type"]) == ("vision_capture", "actuator")
     assert "topic_in" not in tool and not tool.get("topic_out")
     assert tool["multiInstance"] is True
-    options = tool["configSchema"]["properties"]["camera"]
-    assert options["default"] == "chest_rgb" and options["scope"] == "instance"
-    assert [item["const"] for item in options["oneOf"]] == list(SOURCES)
-    assert [item["title"] for item in options["oneOf"]] == [
-        "Chest", "Head", "Head Front Fisheye", "Head Rear Left Fisheye", "Head Rear Right Fisheye"]
     schema = tool["inputSchema"]
-    assert "camera" not in schema["properties"]
+    assert "camera" not in tool.get("configSchema", {}).get("properties", {})
+    options = schema["properties"]["camera"]
+    assert options["default"] == "" and options["enum"] == ["", *SOURCES]
+    assert [item["title"] for item in options["oneOf"]] == [
+        "Select Camera", "Chest", "Head", "Head Front Fisheye",
+        "Head Rear Left Fisheye", "Head Rear Right Fisheye"]
     assert schema["x-completion"]["actions"] == ["record_video"]
-    for action in ("start", "stop", "config", "capture_image", "record_video", "start_recording", "stop_recording"):
+    for action in ("capture_image", "record_video", "start_recording", "stop_recording"):
+        assert "camera" in schema["x-action-params"][action]["params"]
+        assert "instance_id" not in schema["x-action-params"][action]["params"]
+    for action in ("start", "stop"):
         assert "instance_id" in bundle.dispatch("vision_capture", {"action": action})["error"]
-    for camera in SOURCES:
-        args = {"instance_id": camera, "camera": camera}
-        assert bundle.dispatch("vision_capture", {"action": "config", **args})["state"] == "configured"
-        info = bundle.dispatch("vision_capture", {"action": "info", "instance_id": camera})
-        assert info["camera"] == camera and info["topic_out"] == []
-        assert bundle.dispatch("vision_capture", {"action": "start", "instance_id": camera})["state"] == "ready"
-        assert bundle.dispatch("vision_capture", {"action": "stop", "instance_id": camera})["state"] == "idle"
     assert bundle.dispatch("vision_capture", {"action": "info"})["state"] == "idle"
-    assert "instance_id" in bundle.dispatch("vision_capture", {"action": "capture_image"})["error"]
-    assert bundle.dispatch("vision_capture", {"action": "config", "instance_id": "a", "camera": "all"})["state"] == "error"
+    for source in SOURCES:
+        args = {"instance_id": source}
+        assert bundle.dispatch("vision_capture", {"action": "start", **args})["state"] == "ready"
+        info = bundle.dispatch("vision_capture", {"action": "info", "camera": source, **args})
+        assert info["camera"] == source and info["topic_out"] == []
+        assert bundle.dispatch("vision_capture", {"action": "stop", **args})["state"] == "idle"
     assert not workers
 
 
-@pytest.mark.parametrize("instance", [None, "", " ", "wrong-instance"])
-def test_invalid_media_target_cannot_capture_or_stop_another_card(instance, camera_rig, tmp_path):
+@pytest.mark.parametrize("camera", [None, "", " ", "all", "nonexistent", False, 1])
+def test_missing_or_invalid_camera_never_opens_hardware(camera, camera_rig, tmp_path):
     pool, workers = camera_rig
     card = VisionCapture(pool, folder=tmp_path)
-    assert card.dispatch("start", {"instance_id": "real", "camera": "head_rgb"})["state"] == "ready"
-    args = {"instance_id": instance} if instance is not None else {}
+    assert card.dispatch("start", {"instance_id": "real"})["state"] == "ready"
     for action in ("capture_image", "start_recording", "record_video", "stop_recording"):
-        assert "instance_id" in card.dispatch(action, args)["error"]
+        args = {"camera": camera} if camera is not None else {}
+        result = card.dispatch(action, args)
+        assert result["state"] == "error" and "camera" in result["error"].lower()
     assert card.dispatch("info", {})["topic_out"] == []
     assert "camera" not in card.dispatch("info", {})
     assert card.dispatch("info", {"instance_id": "real"})["state"] == "ready"
     assert not workers and not list(tmp_path.iterdir())
-
-
-
-def test_ready_card_takes_files_only_from_its_configured_camera(camera_rig, tmp_path):
-    cameras, workers = camera_rig
-    card = VisionCapture(cameras, folder=tmp_path)
-    who = {"instance_id": "my-card"}
-    card.start()
-    assert card.dispatch("config", {**who, "camera": "head_rgb"})["state"] == "configured"
-    assert card.dispatch("start", who)["state"] == "ready"
-    assert card.dispatch("capture_image", {**who, "camera": "chest_rgb"})["state"] == "error"
-    assert not workers
-    photo = card.dispatch("capture_image", who)
-    assert photo["camera"] == "head_rgb" and photo["mime"] == "image/jpeg"
-    assert workers[0][1].snapshot()["state"] == "idle"
-    assert card.dispatch("config", {**who, "camera": "head_rear_right_fisheye"})["state"] == "ready"
-    assert len(workers) == 1
-    assert card.dispatch("capture_image", who)["camera"] == "head_rear_right_fisheye"
-    assert all(worker.snapshot()["state"] == "idle" for _, worker in workers)
 
 
 @pytest.mark.parametrize("camera", list(SOURCES))
@@ -111,8 +93,7 @@ def test_photo_without_preview_for_each_camera(camera, camera_rig, tmp_path, mon
     pool, workers = camera_rig
     monkeypatch.setenv("PHANTHY_CHANNEL_OUTPUT_DIR", "/work/media")
     card = VisionCapture(pool, folder=tmp_path)
-    card.dispatch("config", {"instance_id": "a", "camera": camera})
-    args = {"instance_id": "a", "image_name": "sample"}
+    args = {"camera": camera, "image_name": "sample"}
     result = card.dispatch("capture_image", args)
     assert result["state"] == "captured" and result["camera"] == camera
     assert result["channel_reply_path"] == "/work/media/sample.jpg" and result["mime"] == "image/jpeg"
@@ -147,8 +128,7 @@ def test_preview_and_capture_share_one_producer(camera_rig, tmp_path):
         timestamp = time.monotonic()
         assert source.frame_since(timestamp)
         assert source.snapshot()["frame_count"] >= 2
-        card.dispatch("config", {"instance_id": "head", "camera": "head_rgb"})
-        result = card.dispatch("capture_image", {"instance_id": "head"})
+        result = card.dispatch("capture_image", {"camera": "head_rgb"})
         assert result["state"] == "captured" and len(workers) == 1
         assert preview_frames and source.snapshot()["available"]
     finally:
@@ -167,8 +147,7 @@ def test_unavailable_camera_fails_without_fallback_or_file(tmp_path):
 
     card = VisionCapture(CameraSources({}, factory=unavailable), folder=tmp_path)
     for _ in range(2):
-        card.dispatch("config", {"instance_id": "head", "camera": "head_rgb"})
-        result = card.dispatch("capture_image", {"instance_id": "head"})
+        result = card.dispatch("capture_image", {"camera": "head_rgb"})
         assert result == {"state": "error", "error": "camera unavailable"}
     assert attempted == [SOURCES["head_rgb"]["device_name"]] * 2
     assert not list(tmp_path.iterdir())
@@ -187,13 +166,12 @@ def test_video_completion_and_overlapping_preview(camera_rig, tmp_path, monkeypa
 
     monkeypatch.setattr(VisionCapture, "notify", notify)
     card = VisionCapture(pool, folder=tmp_path)
-    card.dispatch("config", {"instance_id": "fisheye", "camera": "head_front_fisheye"})
-    start = card.dispatch("record_video", {"instance_id": "fisheye", "video_name": "clip", "duration": 1})
+    start = card.dispatch("record_video", {"camera": "head_front_fisheye", "video_name": "clip", "duration": 1})
     assert start["state"] == "recording" and "path" not in start
     preview = pool.acquire("head_front_fisheye")
     pool.release("head_front_fisheye")
     assert preview.snapshot()["available"] and len(workers) == 1
-    assert card.dispatch("start_recording", {"instance_id": "fisheye"})["state"] == "error"
+    assert card.dispatch("start_recording", {"camera": "head_front_fisheye"})["state"] == "error"
     assert completed.wait(8)
     result = results[start["action_id"]]
     assert result["state"] == "recorded" and result["camera"] == "head_front_fisheye"
@@ -212,19 +190,37 @@ def test_five_independent_recordings(camera_rig, tmp_path):
     card = VisionCapture(pool, folder=tmp_path)
     try:
         for index, source in enumerate(SOURCES):
-            args = {"instance_id": f"card-{index}"}
-            assert card.dispatch("config", {**args, "camera": source})["state"] == "configured"
+            args = {"instance_id": f"card-{index}", "camera": source}
+            assert card.dispatch("start", {"instance_id": f"card-{index}"})["state"] == "ready"
             assert card.dispatch("start_recording", {**args, "video_name": source})["state"] == "recording"
         assert len(workers) == 5
-        assert card.dispatch("config", {"instance_id": "card-0", "camera": "head_rgb"})["state"] == "error"
         assert card.dispatch("stop", {"instance_id": "card-0"})["state"] == "idle"
         for index, source in enumerate(list(SOURCES)[1:], 1):
-            args = {"instance_id": f"card-{index}"}
+            args = {"camera": source}
             assert card.dispatch("info", args)["recording"]
             result = card.dispatch("stop_recording", args)
             assert result["state"] == "recorded" and result["camera"] == source
             subprocess.run(["ffmpeg", "-v", "error", "-i", result["path"], "-f", "null", "-"], check=True)
         assert not (tmp_path / "chest_rgb.mp4").exists()
+        assert all(worker.snapshot()["state"] == "idle" for _, worker in workers)
+    finally:
+        card.stop()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg with libx264")
+def test_plain_core_recordings_release_on_last_card_stop(camera_rig, tmp_path):
+    pool, workers = camera_rig
+    card = VisionCapture(pool, folder=tmp_path)
+    try:
+        for identity, camera in [("one", "head_rgb"), ("two", "chest_rgb")]:
+            assert card.dispatch("start", {"instance_id": identity})["state"] == "ready"
+            assert card.dispatch("start_recording", {"camera": camera})["state"] == "recording"
+        assert card.dispatch("stop", {})["state"] == "error"
+        assert card.dispatch("stop", {"instance_id": "unrelated"})["state"] == "idle"
+        assert card.dispatch("stop", {"instance_id": "one"})["state"] == "idle"
+        assert card.dispatch("info", {"camera": "head_rgb"})["recording"]
+        assert card.dispatch("info", {"camera": "chest_rgb"})["recording"]
+        assert card.dispatch("stop", {"instance_id": "two"})["state"] == "idle"
         assert all(worker.snapshot()["state"] == "idle" for _, worker in workers)
     finally:
         card.stop()

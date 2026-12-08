@@ -13,7 +13,8 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from common.vendor_runtime import action_schema, tool
-from .camera import DEFAULT_CAMERA, camera_instance_id, camera_instance_tool, selected_camera
+from .camera import camera_instance_id, selected_camera
+from .camera_capture import SOURCES
 
 
 DATA_DIR = Path("/opt/phanthy-motus/data")
@@ -21,7 +22,8 @@ CORE_RESOURCE_DIR = PurePosixPath("/work/resource")
 FRAME_STALE_S = 2.0
 DEFAULT_DURATION_S = 5
 MAX_DURATION_S = 60
-INSTANCE_ACTIONS = ("start", "stop", "config", "capture_image", "record_video", "start_recording", "stop_recording")
+LIFECYCLE_ACTIONS = ("start", "stop")
+CAMERA_ACTIONS = ("capture_image", "record_video", "start_recording", "stop_recording")
 
 
 class _MediaSession:
@@ -31,8 +33,6 @@ class _MediaSession:
         self.channel_dir = self.channel_output_dir()
         self.control = RLock()
         self.operation = RLock()
-        self.camera = DEFAULT_CAMERA
-        self.ready = False
         self.notify = notify
         self.recording = None
         self.last_recording = None
@@ -195,6 +195,7 @@ class _MediaSession:
                 capture = self.cameras.acquire(camera)
                 try:
                     job = {"id": uuid4().hex, "camera": camera, "capture": capture,
+                           "instance_id": args.get("instance_id", ""),
                            "first_frame": capture.frame_since(requested), "path": path, "duration": duration,
                            "cancel": Event(), "finish": Event()}
                     job["thread"] = Thread(target=self.record, args=(job,), daemon=True)
@@ -215,24 +216,29 @@ class VisionCapture:
         self.cameras = cameras
         self.folder = Path(folder)
         self._lock = RLock()
-        self._sessions = {}
+        self._instances = set()
+        self._sessions = {camera: _MediaSession(cameras, self.folder, self.notify) for camera in SOURCES}
         self._catalog = _MediaSession(cameras, self.folder, self.notify)
 
     def get_tools(self):
         schema = action_schema(
             {
-                "capture_image": (["image_name"], "Save a new JPEG snapshot"),
-                "record_video": (["video_name", "duration"], "Record an MP4 for the specified duration"),
-                "start_recording": (["video_name"], "Start an MP4 recording"),
-                "stop_recording": ([], "Finish and save the active recording"),
+                "capture_image": (["camera", "image_name"], "Save a new JPEG snapshot"),
+                "record_video": (["camera", "video_name", "duration"], "Record an MP4 for the specified duration"),
+                "start_recording": (["camera", "video_name"], "Start an MP4 recording"),
+                "stop_recording": (["camera"], "Finish and save the selected camera's recording"),
                 "list": ([], "List saved media"),
                 "delete": (["name"], "Delete the specified media file"),
-                "info": ([], "Discover media directories or inspect a camera card instance"),
-                "start": ([], "Prepare the selected camera for photo and video actions"),
-                "stop": ([], "Cancel the active recording and release its camera"),
+                "info": (["camera"], "Discover media directories or inspect the selected camera"),
+                "start": ([], "Prepare the card without opening a camera"),
+                "stop": ([], "Cancel recordings associated with this card"),
             },
             {
-                "instance_id": {"type": "string", "maxLength": 128, "description": "Canvas card instance ID for configuration, lifecycle and capture actions"},
+                "instance_id": {"type": "string", "maxLength": 128, "description": "Canvas card instance ID for lifecycle calls"},
+                "camera": {"type": "string", "enum": ["", *SOURCES], "default": "",
+                           "oneOf": [{"const": "", "title": "Select Camera"}] + [
+                               {"const": name, "title": source["label"]} for name, source in SOURCES.items()],
+                           "description": "Physical camera to capture or record"},
                 "image_name": {"type": "string", "description": "Optional file name without .jpg"},
                 "video_name": {"type": "string", "description": "Optional file name without .mp4"},
                 "name": {"type": "string", "description": "Complete file name, including .jpg or .mp4"},
@@ -240,14 +246,19 @@ class VisionCapture:
                              "description": "Recording duration in seconds"},
             },
         )
-        schema["allOf"] = [{"if": {"properties": {"action": {"enum": list(INSTANCE_ACTIONS)}}},
-                            "then": {"required": ["instance_id"]}}]
+        schema["allOf"] = [
+            {"if": {"properties": {"action": {"enum": list(LIFECYCLE_ACTIONS)}}},
+             "then": {"required": ["instance_id"]}},
+            {"if": {"properties": {"action": {"enum": list(CAMERA_ACTIONS)}}},
+             "then": {"required": ["camera"], "properties": {"camera": {"enum": list(SOURCES)}}}},
+        ]
         schema["x-completion"] = {"actions": ["record_video"], "timeout": 80}
         definition = tool(self.TOOL_NAME, "actuator",
-                          "Choose one of five Helios upper-body colour cameras in the card settings. "
+                          "Choose one of five Helios upper-body colour cameras in the Camera action field. "
                           "Save JPG photos or MP4 recordings from the selected camera. Completed files "
                           "return path, channel_reply_path and mime.", schema)
-        return [camera_instance_tool(definition)]
+        definition["multiInstance"] = True
+        return [definition]
 
     def notify(self, job, result):
         url = os.environ.get("AGENT_CORE_URL", "").rstrip("/")
@@ -269,65 +280,64 @@ class VisionCapture:
 
     def stop(self):
         with self._lock:
-            sessions = list(self._sessions.values())
-        for session in sessions:
-            with session.operation:
-                session.stop()
-                session.ready = False
+            self._instances.clear()
+            for session in self._sessions.values():
+                with session.operation:
+                    session.stop()
 
-    def _session(self, instance, action):
+    def _stop_instance(self, instance):
         with self._lock:
-            if instance not in self._sessions:
-                if action in ("info", "stop"):
-                    return None
-                if action not in ("config", "start"):
-                    raise ValueError("Unknown camera instance_id. Configure or start the card first")
-                self._sessions[instance] = _MediaSession(self.cameras, self.folder, self.notify)
-            return self._sessions[instance]
+            was_started = instance in self._instances
+            self._instances.discard(instance)
+            # Existing Core omits the ID on manual action calls. Release those
+            # camera-scoped recordings when the last started card stops.
+            last_card = was_started and not self._instances
+            for session in self._sessions.values():
+                with session.operation:
+                    with session.control:
+                        job = session.recording
+                        matches = job and (job["instance_id"] == instance or
+                                           (last_card and not job["instance_id"]))
+                    if matches:
+                        result = session.stop()
+                        if result["state"] == "error":
+                            if was_started:
+                                self._instances.add(instance)
+                            return result
+        return {"state": "idle"}
 
     def dispatch(self, action, args):
         if args.get("_tool_name", self.TOOL_NAME) != self.TOOL_NAME:
             return None
         try:
-            instance = camera_instance_id(args, required=action in INSTANCE_ACTIONS)
+            instance = camera_instance_id(args, required=action in LIFECYCLE_ACTIONS)
             if action in ("list", "delete"):
                 return self._catalog.media(action, args, None)
-            if action == "info" and not instance:
-                return {"state": "idle", "topic_out": [], "output_dir": str(self.folder),
-                        "channel_output_dir": str(self._catalog.channel_dir)}
-            if action not in INSTANCE_ACTIONS and action != "info":
-                raise ValueError("Unsupported vision_capture action")
-            if "camera" in args:
-                selected_camera(args, DEFAULT_CAMERA)  # Reject invalid gear settings before registering an instance.
-            session = self._session(instance, action)
-            if session is None:
-                # Discovery of new canvas cards must not register an active session.
-                session = _MediaSession(self.cameras, self.folder, self.notify)
-            with session.operation:
-                camera = selected_camera(args, session.camera)
-                if action in ("config", "start", "stop", "info"):
-                    if action == "stop":
-                        stopped = session.stop()
-                        if stopped["state"] == "error":
-                            return stopped
-                        session.ready = False
+            if action == "start":
+                with self._lock:
+                    self._instances.add(instance)
+                return {"state": "ready"}
+            if action == "stop":
+                return self._stop_instance(instance)
+            if action == "info":
+                with self._lock:
+                    ready = instance in self._instances if instance else bool(self._instances)
+                result = {"state": "ready" if ready else "idle", "topic_out": [],
+                          "output_dir": str(self.folder), "channel_output_dir": str(self._catalog.channel_dir)}
+                if args.get("camera") not in (None, ""):
+                    camera = selected_camera(args, None)
+                    session = self._sessions[camera]
                     with session.control:
-                        if action in ("config", "start"):
-                            if session.recording and camera != session.recording["camera"]:
-                                raise ValueError("Finish the active recording before changing camera")
-                            session.camera = camera
-                            if action == "start":
-                                session.ready = True
-                        state = "ready" if session.ready else "idle"
+                        result.update(camera=camera, recording=bool(session.recording),
+                                      last_recording=session.last_recording)
                         if session.recording:
-                            state = "recording"
-                        elif action == "config" and not session.ready:
-                            state = "configured"
-                        return {"state": state, "camera": session.camera, "recording": bool(session.recording),
-                                "last_recording": session.last_recording, "topic_out": [],
-                                "output_dir": str(self.folder), "channel_output_dir": str(session.channel_dir)}
-                if camera != session.camera:
-                    raise ValueError("Change this card's camera in its instance settings")
+                            result["state"] = "recording"
+                return result
+            if action not in CAMERA_ACTIONS:
+                raise ValueError("Unsupported vision_capture action")
+            camera = selected_camera(args, None)
+            session = self._sessions[camera]
+            with session.operation:
                 return session.media(action, args, camera)
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             return {"state": "error", "error": str(exc)}

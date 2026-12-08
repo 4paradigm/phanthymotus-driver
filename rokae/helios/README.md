@@ -97,9 +97,9 @@
 
 ## 拍照与录像
 
-从基础驱动拖入 `vision_capture`（Actuator），点击卡片齿轮，在 **Camera** 中选择 Chest、Head、Head Front Fisheye、Head Rear Left Fisheye 或 Head Rear Right Fisheye，默认使用胸部相机。每个画布实例独立选择一路，同时使用多路时可重复拖入同一工具。齿轮保存该实例的机位选择。启动实例后即可执行拍摄动作，只有拍照或开始录像时才打开相机。实时画面和帧率可在 `camera_rgb` 查看。
+从基础驱动拖入 `vision_capture`（Actuator）并启动项目。在动作表单的 **Camera** 下拉框中选择 Chest、Head、Head Front Fisheye、Head Rear Left Fisheye 或 Head Rear Right Fisheye，再点击执行。可同时添加多张卡并分别选择机位。每次拍摄或录像都须明确指定机位，选择为空时返回错误。实时画面和帧率可在 `camera_rgb` 查看。
 
-拍摄完成后释放本次使用的机位，其他实例仍在使用该机位时继续共享底层采集。画布会自动传入该卡的 `instance_id`。Skill 调用拍摄、结束录像或生命周期操作时须使用目标卡的实例 ID；Core 可通过无实例 `info` 发现工具。所有实例共享媒体目录。各实例可并行录像，结束或取消一路只影响该路。JPG 和 MP4 通过动作结果返回 `filename`、`path`、`channel_reply_path` 和 `mime`。
+拍摄完成后释放本次使用的机位，其他使用者仍在使用该机位时继续共享底层采集。拍照、录像、结束录像通过显式的 `camera` 寻址，每个物理机位允许一个录像任务。多个机位可以并行录像。画布和 Skill 可直接传 `camera`、动作及相应参数。生命周期 `start`、`stop` 要求 `instance_id`；无实例 `info` 用于 Core 发现，指定 `camera` 查询录像状态。若画布手动执行未携带实例 ID，使用同一机位的 `stop_recording` 结束对应录像。最后一张已启动卡片停止时，驱动释放未携带实例 ID 的录像。所有实例共享媒体目录，JPG 和 MP4 通过动作结果返回 `filename`、`path`、`channel_reply_path` 和 `mime`。
 
 | 操作 | 用法 |
 |---|---|

@@ -2,7 +2,7 @@
 
 ## Camera inputs
 
-Both `camera_rgb` and `vision_capture` use the five native V4L2 colour channels. Each canvas instance selects one channel in its Camera settings. Left and right refer to the robot's perspective. The table lists the default target output rate.
+Both `camera_rgb` and `vision_capture` use the five native V4L2 colour channels. The Camera selector is in the RGB sensor's instance settings and the media actuator's action form. Left and right refer to the robot's perspective. The table lists the default target output rate.
 
 | Channel ID | Position | Kernel device identity | Native capture | JPEG output |
 |---|---|---|---|---|
@@ -16,7 +16,7 @@ The driver selects the device by kernel name and device number via sysfs. The ch
 
 ## Media capture actuator
 
-Configure or start `vision_capture` with the canvas card's `instance_id`. These operations only prepare the card. Camera acquisition begins with `capture_image`, `record_video` or `start_recording`. All capture and recording controls require an instance ID. A tool-level `info` query supports Core discovery; `list` and `delete` address the shared media directory.
+Start or stop `vision_capture` with the canvas card's `instance_id`. Starting a card prepares it without opening a camera. The actions `capture_image`, `record_video`, `start_recording` and `stop_recording` require an explicit `camera` from the table above. The physical camera identifies the recording. A tool-level `info` query supports Core discovery, and `info(camera=...)` reports recording status and the last completed result. The `list` and `delete` actions address the shared media directory. A recording started with an instance ID is cancelled when that instance stops. Camera-scoped recordings without an ID are released when the last started instance stops.
 
 A completed photo or recording returns `filename`, `camera`, the driver-side `path`, the Core-side `channel_reply_path` and `mime` (`image/jpeg` or `video/mp4`). Timed recordings first return an action ID and deliver the final file result through ACP. See the [capture actions and attachment mapping](README.md#拍照与录像).
 
