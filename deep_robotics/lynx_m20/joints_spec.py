@@ -96,12 +96,16 @@ def validate_expected_count(value) -> int:
         raise ValueError("expected_joints must be an integer")
     # 15.9 被 int() 静默截成 15 会让「期望 16 关节」在真机上悄悄变成 15，
     # 所以非整数浮点必须先拒绝，而不是截断后再校验区间。
-    if isinstance(value, float) and not value.is_integer():
-        raise ValueError(f"expected_joints must be a whole number, got {value!r}")
-    try:
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError(f"expected_joints must be a whole number, got {value!r}")
         count = int(value)
-    except (TypeError, ValueError):
-        raise ValueError("expected_joints must be an integer") from None
+    elif isinstance(value, int):
+        count = value
+    else:
+        # "15" / b"15" 这类带引号的配置值 int() 也能吃下去，但那不是整数配置，
+        # 静默接受等于把 YAML 里的类型笔误藏起来。
+        raise ValueError(f"expected_joints must be an integer, got {type(value).__name__}")
     if not 1 <= count <= JOINT_COUNT:
         raise ValueError(f"expected_joints must be in [1, {JOINT_COUNT}]")
     return count

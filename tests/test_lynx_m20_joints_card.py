@@ -105,6 +105,13 @@ class JointsSpecTests(unittest.TestCase):
             joints_spec.validate_expected_count(15.9)
         with self.assertRaises(ValueError):
             joints_spec.validate_expected_count(True)
+        # 带引号的 "15" 也过 int()，但 YAML 里写了引号就是类型写错了，不能放过。
+        with self.assertRaises(ValueError):
+            joints_spec.validate_expected_count("15")
+        with self.assertRaises(ValueError):
+            joints_spec.validate_expected_count(b"15")
+        with self.assertRaises(ValueError):
+            joints_spec.validate_expected_count(None)
 
 
 class PluginAndBundleTests(unittest.TestCase):

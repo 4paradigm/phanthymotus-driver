@@ -41,7 +41,7 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 - `ready` 要求**收到条数**和 `usable_joints` 都严格等于 `expected_joints`——多一个少一个都不 ready。
 - 收不到 `/JOINTS_DATA` 或缺关节时 `ready=false`、缺失字段为 null，不虚构关节数据。**首帧之前返回不可用样本**（`joint_count=0`、`extra_joints=0`、`usable_joints=0`、`ready=false`），而不是只给 `state`/`topic_out`——否则消费端分不清「还没收到样本」与「响应损坏」。
 - 未知 action 返回 `null`（运行时报 Unknown tool），不会被当成一次成功读取（打错字不会拿到上一次的缓存）。
-- `expected_joints` 在 `__init__` 校验，必须是**整数**且在 `[1, 16]`，越界或非整数（如 `15.9`）抛 `ValueError`、不 clamp——静默截断会把「期望 16 关节」悄悄改成 15。
+- `expected_joints` 在 `__init__` 校验，必须是**整数**且在 `[1, 16]`，越界或非整数（如 `15.9`）抛 `ValueError`、不 clamp——静默截断会把「期望 16 关节」悄悄改成 15。字符串（`"15"`）也拒绝：`int("15")` 能过，但那说明 YAML 里的类型写错了，不该被悄悄接受。
 - 该 tool 由独立 `M20JointsPlugin` 声明，不再由 `M20StatePlugin` 重复声明；ROS2 订阅与发布仍走原有共享节点。
 - 注册守卫：`config.yaml` 的 `plugins.joints.enabled`，`Dockerfile` 单独 `COPY joints_spec.py`。
 
