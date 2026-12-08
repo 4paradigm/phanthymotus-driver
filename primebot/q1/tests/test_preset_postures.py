@@ -406,6 +406,34 @@ class PresetTests(unittest.TestCase):
             transport.query()
         transport.rpc.assert_called_once()
 
+    def test_status_discovery_and_missing_rpc_reply_share_worker_deadline(self):
+        for service_ready in (False, True):
+            with self.subTest(service_ready=service_ready):
+                now = [100.0]
+
+                def spin_once(node, timeout_sec):
+                    now[0] += timeout_sec
+
+                transport = RobotTransport.__new__(RobotTransport)
+                transport.deadline = 102.25
+                transport.cancelled = threading.Event()
+                transport.rclpy = Mock(spin_once=spin_once)
+                transport.node = Mock()
+                transport.types = {"GetMcAction": Mock()}
+                client = Mock()
+                client.service_is_ready.return_value = service_ready
+                future = client.call_async.return_value
+                future.done.return_value = False
+                transport.clients = {"GetMcAction": client}
+                transport.matched = set()
+                with patch("preset_robot.time.monotonic", side_effect=lambda: now[0]):
+                    result = PresetController(transport).execute("info")
+                self.assertEqual(result["state"], "unavailable")
+                self.assertAlmostEqual(now[0], transport.deadline)
+                self.assertEqual(client.call_async.call_count, int(service_ready))
+                if service_ready:
+                    client.remove_pending_request.assert_called_once_with(future)
+
     def test_core_info_polling_is_immediate_and_never_starts_dds(self):
         card = PresetPosturesCard("test", None, 93)
         with patch("preset_postures.multiprocessing.get_context") as context:

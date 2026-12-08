@@ -13,9 +13,17 @@ RUN curl -fsSL --retry 2 --connect-timeout 10 --max-time 300 "$Q1_SDK_URL" -o /t
 COPY motion_msgs/*.msg src/aimdk_msgs/msg/
 RUN . /opt/ros/humble/setup.sh && MAKEFLAGS=-j3 colcon build --packages-select aimdk_msgs --event-handlers console_direct+ --cmake-args -DBUILD_TESTING=OFF && rm -rf build log
 ARG UBUNTU_MIRROR=https://mirrors.cloud.tencent.com/ubuntu-ports
-RUN if ! command -v ip >/dev/null || ! command -v arping >/dev/null || ! command -v setpriv >/dev/null || ! dpkg -s iputils-arping >/dev/null 2>&1; then \
-      sed -i "s|http://mirrors.tencentyun.com/ubuntu-ports|${UBUNTU_MIRROR}|g" /etc/apt/sources.list && \
-      apt-get update && apt-get install -y --no-install-recommends iproute2 iputils-arping util-linux && rm -rf /var/lib/apt/lists/*; \
+RUN set -eu; set --; \
+    if ! command -v ip >/dev/null || ! command -v ss >/dev/null; then set -- "$@" iproute2; fi; \
+    if ! command -v arping >/dev/null || ! dpkg -s iputils-arping 2>/dev/null | grep -qx 'Status: install ok installed'; then \
+      set -- "$@" iputils-arping; \
+    fi; \
+    if [ ! -x /usr/bin/setpriv ]; then set -- "$@" util-linux; fi; \
+    if [ "$#" -gt 0 ]; then \
+      sed -i "s|http://mirrors.tencentyun.com/ubuntu-ports|${UBUNTU_MIRROR}|g" /etc/apt/sources.list; \
+      apt-get update; \
+      apt-get install -y --no-install-recommends "$@"; \
+      rm -rf /var/lib/apt/lists/*; \
     fi
 WORKDIR /work
 COPY deploy/service.yml deploy/entrypoint.sh /deploy/

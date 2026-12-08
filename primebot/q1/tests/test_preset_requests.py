@@ -2,7 +2,9 @@
 import queue
 import sys
 import threading
+import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -257,9 +259,72 @@ class PresetRequestTests(unittest.TestCase):
         self.assertNotIn("request_id", result)
         self.assertNotIn("action_id", result)
         self.assertEqual(self.channel.outgoing[0][0], "info")
+        self.assertLessEqual(self.channel.outgoing[0][1] - time.monotonic(), 3)
         self.assertTrue(self.card.dispatch("info", {})["status_fresh"])
         self.post_result.assert_not_called()
 
+    @contextmanager
+    def hold_status_worker(self):
+        release = threading.Event()
+        try:
+            yield release
+        finally:
+            release.set()
+            self.assertTrue(self.card._call_lock.acquire(timeout=2), "status worker did not release IPC")
+            self.card._call_lock.release()
+
+    @patch("preset_postures.STATUS_TIMEOUT_S", 0.15)
+    def test_status_budget_includes_initializing_the_worker(self):
+        finished = threading.Event()
+
+        def slow_connection():
+            release.wait(timeout=1)
+            finished.set()
+            return self.process, self.channel, self.cancelled
+
+        with patch.object(self.card, "_connection", side_effect=slow_connection), \
+                patch.object(self.card, "_initialization_ready", return_value=False), \
+                self.hold_status_worker() as release:
+            reply = self.card.dispatch("status", {})
+            self.assertEqual(reply["state"], "unavailable")
+            self.assertNotIn("action_id", reply)
+            self.assertFalse(finished.is_set(), "status waited for connection startup")
+            self.assertEqual(self.card.dispatch("wave", {"confirm": True})["state"], "busy")
+        self.assertEqual(self.channel.outgoing, [])
+        self.post_result.assert_not_called()
+
+    @patch("preset_postures.STATUS_TIMEOUT_S", 0.15)
+    def test_late_status_reply_never_becomes_a_fresh_snapshot_or_motion_receipt(self):
+        late_result = {"event": "result", "data": {"state": "ready", "standing": True}}
+        self.channel.incoming.put(late_result)
+
+        def delayed_recv():
+            release.wait(timeout=1)
+            return late_result
+
+        with patch.object(self.channel, "recv", side_effect=delayed_recv), self.hold_status_worker() as release:
+            reply = self.card.dispatch("status", {})
+            self.assertEqual(reply["state"], "unavailable")
+            self.assertNotIn("action_id", reply)
+            self.assertEqual(self.card.dispatch("wave", {"confirm": True})["state"], "busy")
+        info = self.card.dispatch("info", {})
+        self.assertFalse(info["status_fresh"])
+        self.assertIsNone(info["last_request"])
+        self.assertEqual([request[0] for request in self.channel.outgoing if request], ["info"])
+        self.post_result.assert_not_called()
+
+    @patch("preset_postures.STATUS_TIMEOUT_S", 0.15)
+    def test_status_returns_before_failed_worker_cleanup_finishes(self):
+        self.channel.incoming.put(None)
+        with patch.object(self.channel, "recv", side_effect=EOFError("worker disconnected")), \
+                patch.object(self.process, "join", side_effect=lambda timeout: release.wait(timeout=1)), \
+                self.hold_status_worker() as release:
+            reply = self.card.dispatch("status", {})
+            self.assertEqual(reply["state"], "unavailable")
+            self.assertNotIn("action_id", reply)
+            self.assertEqual(self.card.dispatch("status", {})["state"], "busy")
+        self.assertIsNone(self.card._worker)
+        self.post_result.assert_not_called()
 
 
 if __name__ == "__main__":

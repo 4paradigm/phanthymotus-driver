@@ -34,7 +34,11 @@ routines, and four basic postures:
 | `store_default` | `STORE_DEFAULT` (1001) |
 
 `status` reads the current controller mode, service availability, posture, and readiness
-for each basic posture. Opening the canvas sends no motion. Each motion, including
+for each basic posture. It returns synchronously within a 2.5-second wait budget.
+Discovery, RPC waits and read retries share that budget. An initializing connection
+returns `initializing`; a timed-out read returns `unavailable`. The next command can
+return `busy` while the Driver discards a late reply or closes the old connection.
+Opening the canvas sends no motion. Each motion, including
 `reset`, requires an explicit boolean `confirm=true`. Before sending it, the worker
 checks the selected action's posture conditions and reconciles the controller reply with
 native motion telemetry received within the past 0.5 s.
@@ -128,8 +132,16 @@ Try it pulls the built image with these tools already installed.
 | `iputils-arping` | `arping` probes for the controller on the wired link and checks a proposed local IPv4 address for conflicts before assignment. |
 | `util-linux` | `setpriv` drops the setup capabilities before starting the long-running Driver. |
 
-The build skips installation when the tools are present, uses `--no-install-recommends`
-and removes APT indexes in the same layer. In the published ARM64 images, the compressed
+The ARM64 `ros-base:latest` image inspected at digest
+`sha256:82d45949e7c3fd85e6baf4a2b24b384a3ec020a5e237c5f801bc2f2269ca649f`
+includes `util-linux` 2.37.2-4ubuntu3.5. Its dpkg database lists neither `iproute2`
+nor `iputils-arping`. Both the tag and the `ROS_BASE_IMAGE` build argument can change.
+The build checks `ip` and `ss` together, the iputils version of `arping`, and the
+entrypoint's `/usr/bin/setpriv` separately. It adds only the packages needed for the
+selected base, skips APT when all three checks pass, and otherwise uses
+`--no-install-recommends` and removes APT indexes in the same layer.
+
+In the published ARM64 images, the compressed
 tools layer grew from 2,096,117 bytes in `release.261204.5af3ca9` (already using `iproute2`)
 to 2,957,177 bytes in `release.261204.4c6e95c` with automatic setup, an increase of 0.82 MiB.
 

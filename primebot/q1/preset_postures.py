@@ -14,6 +14,8 @@ from common.vendor_runtime import action_schema, tool
 from preset_acp import post_result
 
 
+STATUS_TIMEOUT_S = 2.5
+
 # Q1 SDK v1.1.8.0 and the official Q1 interface manual; not the shared T1 enums.
 PRESETS = {
     "wave": (3004, "挥手"),
@@ -119,7 +121,7 @@ class PresetController:
         except Exception as exc:
             if action == "info":
                 return {"state": "unavailable", "current_action": None,
-                        "services": self.transport.services(), "message": str(exc), **self.sent}
+                        "services": self.transport.services(), "message": f"机身状态暂不可用：{exc}", **self.sent}
             return {"state": "unknown" if any(self.sent.values()) else "rejected",
                     "accepted": None if any(self.sent.values()) else False, "execution_confirmed": False,
                     "message": str(exc), **self.sent}
@@ -382,6 +384,10 @@ class PresetPosturesCard:
             raise TimeoutError("DDS 初始化超时；本次未发送或排队任何动作")
         return self._worker_ready
 
+    def _ready_connection(self):
+        worker = self._connection()
+        return worker if self._initialization_ready(worker[1]) else None
+
     def dispatch(self, action, args):
         # Core polls info frequently with a short timeout. It must never wait
         # for DDS discovery or spawn a process; status is an explicit query.
@@ -410,46 +416,108 @@ class PresetPosturesCard:
                     "accepted": False, "execution_confirmed": False,
                     "mode_request_sent": False, "motion_request_sent": False,
                     "message": "本次运动需要显式传入布尔值 confirm=true；请先确认现场条件，未发送或排队动作"}
-        action = "info" if action == "status" else action
         if not self._call_lock.acquire(blocking=False):
             return {"state": "busy", "message": "已有请求处理中；本次请求未排队"}
+        if action == "status":
+            deadline = time.monotonic() + STATUS_TIMEOUT_S
+            response = Future()
+            # The reader keeps the exclusive IPC slot through any late reply or
+            # cleanup. Core only waits for the synchronous budget, including startup.
+            try:
+                threading.Thread(target=self._refresh_status, args=(deadline, response),
+                                 name="q1_status", daemon=True).start()
+            except RuntimeError as exc:
+                self._call_lock.release()
+                return self._unavailable(str(exc))
+            try:
+                return response.result(timeout=max(0, deadline - time.monotonic()))
+            except FutureTimeout:
+                response.cancel()  # A later reply must never refresh the status cache.
+                return self._unavailable()
+        return self._dispatch_motion(action)
+
+    def _unavailable(self, message="状态查询超时，机身状态暂不可用"):
+        return {"state": "unavailable", "current_action": None, "message": message,
+                "mode_request_sent": False, "motion_request_sent": False, "last_request": self._last}
+
+    def _refresh_status(self, deadline, response):
+        try:
+            with self._state_lock:
+                self._status_stamp = None
+            try:
+                result = self._read_status(deadline)
+            except Exception as exc:
+                result = self._unavailable(str(exc))
+                # Retire this pipe before another call can consume an old response.
+                self._dispose_worker()
+            if not response.set_running_or_notify_cancel():
+                return
+            now = time.monotonic()
+            if now >= deadline:
+                result = self._unavailable()
+            with self._state_lock:
+                if result.get("state") in {"ready", "not_ready"}:
+                    self._status = dict(result)
+                    self._status_stamp = now
+                result = {**result, "last_request": self._last}
+        finally:
+            self._finish_request()
+        response.set_result(result)
+
+    def _read_status(self, deadline):
+        worker = self._ready_connection()
+        if time.monotonic() >= deadline:
+            return self._unavailable()
+        if worker is None:
+            return {"state": "initializing", "mode_request_sent": False, "motion_request_sent": False,
+                    "execution_confirmed": False, "message": "正在建立机身连接，请稍后刷新状态"}
+        process, receiver, cancelled = worker
+        with self._state_lock:
+            cancelled.clear()
+            self._active = (cancelled, process)
+        # Leave time for the child to return a DDS timeout through the pipe.
+        receiver.send(("info", deadline - 0.1 * STATUS_TIMEOUT_S))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not receiver.poll(remaining):
+            raise TimeoutError("状态查询超时，机身状态暂不可用")
+        packet = receiver.recv()
+        if packet["event"] != "result" or not isinstance(packet["data"], dict):
+            raise RuntimeError("状态查询收到意外的机身回执")
+        return packet["data"]
+
+    def _dispatch_motion(self, action):
         progress = {"mode_request_sent": False, "motion_request_sent": False}
         handed_off = False
         try:
             with self._state_lock:
-                if not self._enabled and action != "info":
+                if not self._enabled:
                     return {"state": "idle", "message": "卡片已停止，请先启动画布"}
-                process, receiver, cancelled = self._connection()
-                if not self._initialization_ready(receiver):
+                worker = self._ready_connection()
+                if worker is None:
                     # Initialization never queues a motion for later replay.
                     return {"state": "initializing", **progress,
                             "execution_confirmed": False,
                             "message": "正在建立机身连接；本次未发送或排队动作，请稍后重新执行"}
+                process, receiver, cancelled = worker
                 cancelled.clear()
                 self._active = (cancelled, process)
-                if action != "info":
-                    request_id = f"q1_request_{uuid4().hex}"
-                    inline_result = Future()
-                    self._active_request_id = request_id
-                    self._request_thread = threading.Thread(
-                        target=self._run_async, args=(action, request_id, process, receiver, cancelled, inline_result),
-                        name="q1_preset_request", daemon=True)
-                    # Reserve the call lock before returning. The worker owns
-                    # it through result storage; concurrent requests never queue.
-                    self._request_thread.start()
-                    handed_off = True
-            if handed_off:
-                # Core registers ACP only after receiving the MCP response. Return
-                # an already-available result inline instead of racing that registration.
-                try:
-                    return inline_result.result(timeout=0.1)
-                except FutureTimeout:
-                    if not inline_result.cancel():
-                        return inline_result.result()  # Worker is publishing the inline result.
-                return {"state": "request_processing", "request_id": request_id, "action_id": request_id,
-                        "action": action, "request_finished": False, "execution_confirmed": False,
-                        "message": "正在等待 SDK 回执；Core 将收到请求处理结果。机身动作完成情况需另行确认。"}
-            return self._perform_request(action, process, receiver, cancelled)
+                request_id = f"q1_request_{uuid4().hex}"
+                inline_result = Future()
+                self._active_request_id = request_id
+                self._request_thread = threading.Thread(
+                    target=self._run_async, args=(action, request_id, process, receiver, cancelled, inline_result),
+                    name="q1_preset_request", daemon=True)
+                self._request_thread.start()
+                handed_off = True
+            # Core registers ACP only after receiving the MCP response.
+            try:
+                return inline_result.result(timeout=0.1)
+            except FutureTimeout:
+                if not inline_result.cancel():
+                    return inline_result.result()
+            return {"state": "request_processing", "request_id": request_id, "action_id": request_id,
+                    "action": action, "request_finished": False, "execution_confirmed": False,
+                    "message": "正在等待 SDK 回执；Core 将收到请求处理结果。机身动作完成情况需另行确认。"}
         except Exception as exc:
             with self._state_lock:
                 self._dispose_worker()
@@ -477,13 +545,7 @@ class PresetPosturesCard:
                     if packet["event"] == "progress":
                         progress.update(packet["data"])
                     else:
-                        result = packet["data"]
-                        with self._state_lock:
-                            if action == "info":
-                                self._status = dict(result)
-                                self._status_stamp = time.monotonic()
-                                result["last_request"] = self._last
-                        return result
+                        return packet["data"]
                 if not process.is_alive():
                     raise RuntimeError("动作请求进程退出，结果未确认")
             raise TimeoutError("动作请求超时；不自动重试")

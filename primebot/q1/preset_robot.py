@@ -103,10 +103,11 @@ class RobotTransport:
             raise TimeoutError("请求期限已过，不发送后续命令")
 
     def pause(self, seconds):
-        end = time.monotonic() + seconds
+        end = min(time.monotonic() + seconds, self.deadline)
         while time.monotonic() < end:
             self.check()
             self.rclpy.spin_once(self.node, timeout_sec=min(.05, max(0, end - time.monotonic())))
+        self.check()
 
     def services(self):
         return {name: client.service_is_ready() for name, client in self.clients.items()}
