@@ -124,7 +124,7 @@ The `mc_mode` card exposes `stand`, `lie_down` and
 | `/motion/control/locomotion_velocity/pb_3Aaimdk_2Eprotocol_2EMotionControlLocomotionVelocityChannel` | RosMsgWrapper (pb `MotionControlLocomotionVelocityChannel`) | `loco.move` | SAFE, NAVIGATION, 20 Hz. All three velocity fields carry signed fractions of the firmware limit for that direction. |
 | `/legged_odometry_node/legged_odometry` | nav_msgs/Odometry | `loco.move` with nonzero `vyaw` | Tracks signed yaw across ±180° during both translating and yaw-only moves. |
 | `/motion/control/move_waist` | RosMsgWrapper (pb `MoveWaist`) | `waist_control` | waist_pitch/waist_yaw rad, waist_height m |
-| `/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction` | RosMsgWrapper (pb `HFAEmoction`) | `face_play` | e_path/e_id/repeat/priority(440)/is_stop |
+| `/skill/pilot/face/play/pb_3Aaimdk_2Eprotocol_2EHFAEmoction` | RosMsgWrapper (pb `HFAEmoction`) | `face_play` | e_path/e_id/repeat/priority(440)/is_stop. MDU skillpilot requires `ros2` for `/skill/pilot/face/play` in `aimrt.channel.sub_topics_options` in `/agibot/software/v0/config/skillpilot/skillpilot.yaml`. The SDK defaults to iceoryx. A `published` result indicates local publication without any device playback acknowledgment. [AimDK §7.10.5](https://open.agibot.com/docs/en/aimdk/a3-ultra/v3_2/dev_guide/07-10-skill_poilt) |
 | `/motion/control/arm_joint_command` | sensor_msgs/JointState | `arm_control` (`send`) | 100 Hz ≤30 ms gap, velocity/effort = 0, ≤4 rad/s |
 | `/motion/control/hand_joint_command` | sensor_msgs/JointState | `hand_control` | 0..2000 per finger; frame_id = AgiHand/O10Hand |
 | `/motion/control/neck_joint_command` | sensor_msgs/JointState | `head_control` | head_yaw/head_pitch |

@@ -4630,6 +4630,18 @@ class FacePlayPlugin:
     def stop(self):
         pass
 
+    def _publish(self, payload):
+        publisher = self.nodes.face_play_pub
+        if publisher is None:
+            return _rejected("NOT_READY", "表情 ROS 2 发布器未创建，请检查 ros2_plugin_proto")
+        if publisher.get_subscription_count() == 0:
+            return _rejected(
+                "NO_SUBSCRIBER", "A3 表情播放话题没有匹配的 ROS 2 订阅者",
+                "检查 MDU skillpilot 的 /skill/pilot/face/play 是否启用了 ros2，并确认 DDS 域和网络",
+                topic=publisher.topic_name,
+            )
+        self.nodes.publish_wrapper("face_play_pub", payload)
+
     def dispatch(self, action, args):
         if action == "start":
             return {"state": "ready"}
@@ -4656,13 +4668,13 @@ class FacePlayPlugin:
                 "priority": 440,
                 "is_stop": False,
             }
-            self.nodes.publish_wrapper("face_play_pub", payload)
-            return {**payload, "state": "published"}
+            rejected = self._publish(payload)
+            return rejected or {**payload, "state": "published"}
         if action == "cancel":
             payload = {"header": create_header(), "e_path": "", "e_id": 0,
                        "repeat": 0, "priority": 440, "is_stop": True}
-            self.nodes.publish_wrapper("face_play_pub", payload)
-            return {"state": "published", "is_stop": True}
+            rejected = self._publish(payload)
+            return rejected or {"state": "published", "is_stop": True}
         raise ValueError(f"face_play: unknown action {action!r}")
 
 

@@ -2244,6 +2244,19 @@ class RpcDispatchTests(unittest.TestCase):
         cancel_payload = json.loads(b"".join(cancel_msg.data))
         self.assertTrue(cancel_payload["is_stop"])
 
+    def test_face_play_reports_missing_dds_subscriber(self):
+        face = find_plugin(self.plugins, "face_play")
+        publisher = self.nodes.face_play_pub
+        publisher.matched_subscribers = 0
+        commands = [("play", {"expression": "/emoticons/smile.mp4"}), ("cancel", {})]
+        for action, args in commands:
+            with self.subTest(action=action):
+                result = face.dispatch(action, args)
+                self.assertEqual(result["state"], "rejected")
+                self.assertEqual(result["code"], "NO_SUBSCRIBER")
+                self.assertEqual(result["topic"], publisher.topic_name)
+        self.assertEqual(publisher.published, [])
+
     def test_face_play_uses_options_from_native_resource_list(self):
         bundle = DriverBundle(self.plugins)
         path = "/agibot/data/resources/default/emoticon/smile/emoticon.mp4"
