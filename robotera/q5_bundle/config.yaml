@@ -127,6 +127,7 @@ plugins:
   arm_pose:
     enabled: true
     hardware_enable: false  # Enable on Q5 only for supervised on-robot validation.
+    depth_max_age_s: 1.5  # Stationary locate_xy validation. Observed frame gaps reached 1.2 s.
     allow_camera_mount_estimate: true  # Read-only chain check with coincident head_rs_link and camera_link.
     # Static camera_link <- color optical TF from the test Q5's D455 (tf2_echo precision).
     # Recheck these values on another camera before using this estimate there.

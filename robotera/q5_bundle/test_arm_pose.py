@@ -141,7 +141,7 @@ class ArmPoseTests(unittest.TestCase):
     def test_locate_xy_returns_a_base_link_point_without_motion(self):
         transport = arm_pose._RosTransport.__new__(arm_pose._RosTransport)
         transport.node = Mock()
-        transport._camera_lock = threading.Lock()
+        transport._camera_data = threading.Condition()
         stamp = SimpleNamespace(nanoseconds=123)
         header = SimpleNamespace(frame_id="color_optical_frame", stamp=stamp)
         depth = SimpleNamespace(header=header, width=2, height=2, encoding="16UC1",
@@ -215,6 +215,7 @@ class ArmPoseTests(unittest.TestCase):
             ])
             fixed_config = {
                 "allow_camera_mount_estimate": True,
+                "depth_max_age_s": 1.5,
                 "camera_link_from_optical": {
                     "optical_frame": "color_optical_frame",
                     "rotation_xyzw": [0, 0, 0, 1],
@@ -228,6 +229,7 @@ class ArmPoseTests(unittest.TestCase):
             transport._tf.lookup_transform.side_effect = [
                 DisconnectedTF(), SimpleNamespace(transform=base_from_head),
             ]
+            transport._depth = depth, time.monotonic() - 1.2
             fixed_result = fixed_card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
             self.assertEqual(fixed_result["state"], "estimated")
             self.assertEqual(fixed_result["transform_source"], "configured_camera_tf_assumed_coincident_mount")
@@ -236,6 +238,7 @@ class ArmPoseTests(unittest.TestCase):
                 call("base_link", "color_optical_frame", stamp),
                 call("base_link", "head_rs_link", stamp),
             ])
+            transport._on_depth(depth)
             transport._tf.lookup_transform.side_effect = [DisconnectedTF(), LookupError("missing head transform")]
             error = card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
             self.assertEqual(error, {"state": "error", "error_code": "CAMERA_TF_UNAVAILABLE",
@@ -244,8 +247,21 @@ class ArmPoseTests(unittest.TestCase):
                 "TF base_link <- head_rs_link at depth stamp 123 ns: LookupError: missing head transform"
             )
             transport._depth = depth, time.monotonic() - 2
-            self.assertEqual(card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})["error_code"],
-                             "DEPTH_UNAVAILABLE")
+            with patch.object(transport._camera_data, "wait_for", side_effect=lambda check, timeout: check()) as wait:
+                self.assertEqual(fixed_card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})["error_code"],
+                                 "DEPTH_UNAVAILABLE")
+                self.assertEqual(wait.call_args.kwargs["timeout"], 2.0)
+            self.assertIn("camera_info_received=True", transport.node.get_logger.return_value.warning.call_args.args[0])
+
+            def deliver_fresh_depth(check, timeout):
+                self.assertFalse(check())
+                transport._on_depth(depth)
+                return check()
+
+            transport._tf.lookup_transform.side_effect = None
+            with patch.object(transport._camera_data, "wait_for", side_effect=deliver_fresh_depth):
+                result = card.dispatch("locate_xy", {"image_x": 0, "image_y": 0})
+                self.assertEqual(result["state"], "located")
         self.assertEqual(card.dispatch("locate_xy", {"image_x": 0, "image_y": 2})["error_code"], "BAD_ARGUMENT")
         self.assertEqual(card.dispatch("locate_xy", {"image_x": 0, "image_y": 0, "name": "cup"})["error_code"],
                          "BAD_ARGUMENT")

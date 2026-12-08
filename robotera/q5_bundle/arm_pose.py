@@ -30,6 +30,7 @@ IK_PREFLIGHT_TIMEOUT_S = 5.0
 DEPTH_TOPIC = "/camera/camera/aligned_depth_to_color/image_raw"
 CAMERA_INFO_TOPIC = "/camera/camera/color/camera_info"
 DEPTH_MAX_AGE_S = 0.5
+CAMERA_SAMPLE_WAIT_S = 2.0
 CAMERA_TF_WAIT_S = 0.5
 HEAD_CAMERA_MOUNT = "head_rs_link"
 CAMERA_ROOT = "camera_link"
@@ -164,7 +165,7 @@ class _RosTransport:
         self.subscription = self.node.create_subscription(
             ServoPose, "/get_pose", feedback, qos_profile_sensor_data)
         self.service = self.node.create_client(StringMessage, "/teleoperation/service")
-        self._camera_lock = threading.Lock()
+        self._camera_data = threading.Condition()
         self._depth = None
         self._camera_info = None
         self._tf = Buffer()
@@ -174,21 +175,34 @@ class _RosTransport:
         executor.add_node(self.node)
 
     def _on_depth(self, depth):
-        with self._camera_lock:
+        with self._camera_data:
             self._depth = depth, time.monotonic()
+            self._camera_data.notify_all()
 
     def _on_camera_info(self, info):
-        with self._camera_lock:
+        with self._camera_data:
             self._camera_info = info
+            self._camera_data.notify_all()
 
-    def locate(self, x, y, *, allow_mount_estimate=False, camera_link_from_optical=None):
+    def locate(self, x, y, *, depth_max_age_s=DEPTH_MAX_AGE_S,
+               allow_mount_estimate=False, camera_link_from_optical=None):
         from rclpy.duration import Duration
         from rclpy.time import Time
         from tf2_ros import ConnectivityException, ExtrapolationException, LookupException, TransformException
 
-        with self._camera_lock:
+        def camera_ready():
+            return (self._depth is not None and self._camera_info is not None
+                    and time.monotonic() - self._depth[1] <= depth_max_age_s)
+
+        with self._camera_data:
+            ready = self._camera_data.wait_for(camera_ready, timeout=CAMERA_SAMPLE_WAIT_S)
             sample, info = self._depth, self._camera_info
-        if sample is None or info is None or time.monotonic() - sample[1] > DEPTH_MAX_AGE_S:
+        if not ready:
+            depth_age = "no depth received" if sample is None else f"{time.monotonic() - sample[1]:.3f} s"
+            self.node.get_logger().warning(
+                f"locate_xy could not get camera data: depth age={depth_age}, "
+                f"camera_info_received={info is not None}, max_depth_age={depth_max_age_s:g} s"
+            )
             raise MotionError("DEPTH_UNAVAILABLE", "No recent aligned depth and color camera calibration")
         depth = sample[0]
         stamp = Time.from_msg(depth.header.stamp)
@@ -300,11 +314,13 @@ class Plugin:
         self._max_step = float(config.get("max_cartesian_step_m", 0.008))
         self._joint_speed = float(config.get("max_joint_speed_rad_s", 0.15))
         self._tracking_timeout = float(config.get("tracking_timeout_s", 1.0))
+        self._depth_max_age_s = float(config.get("depth_max_age_s", DEPTH_MAX_AGE_S))
         for name, value in (
             ("max_cartesian_speed_m_s", self._speed),
             ("max_cartesian_step_m", self._max_step),
             ("max_joint_speed_rad_s", self._joint_speed),
             ("tracking_timeout_s", self._tracking_timeout),
+            ("depth_max_age_s", self._depth_max_age_s),
         ):
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"arm_pose {name} must be finite and positive")
@@ -396,7 +412,8 @@ class Plugin:
                 return _error("DEPTH_UNAVAILABLE", "Start the card before locating an image point")
             try:
                 return self._transport.locate(
-                    x, y, allow_mount_estimate=self._allow_camera_mount_estimate,
+                    x, y, depth_max_age_s=self._depth_max_age_s,
+                    allow_mount_estimate=self._allow_camera_mount_estimate,
                     camera_link_from_optical=self._camera_link_from_optical,
                 )
             except MotionError as exc:
