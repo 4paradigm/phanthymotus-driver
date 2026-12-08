@@ -213,7 +213,12 @@ class DriverBundle:
     def get_all_tools(self) -> list[dict]:
         definitions: list[dict] = []
         for plugin in self.plugins:
-            definitions.extend(plugin.get_tools() if hasattr(plugin, "get_tools") else [plugin.get_tool()])
+            if hasattr(plugin, "get_tools"):
+                definitions.extend(plugin.get_tools())
+            else:
+                # Live choices are only needed for discovery, never for dispatch.
+                get_tool = getattr(plugin, "get_tool_for_discovery", plugin.get_tool)
+                definitions.append(get_tool())
         return definitions
 
     def dispatch(self, tool_name: str, arguments: dict) -> dict | None:

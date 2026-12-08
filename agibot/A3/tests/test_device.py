@@ -2245,24 +2245,41 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertTrue(cancel_payload["is_stop"])
 
     def test_face_play_uses_options_from_native_resource_list(self):
-        face = find_plugin(self.plugins, "face_play")
+        bundle = DriverBundle(self.plugins)
         path = "/agibot/data/resources/default/emoticon/smile/emoticon.mp4"
         resources = [{"resource_id": 16, "resource_name": "smile", "resource_path": path,
                       "emoticon_extra_info": {"display_name": {"zh_CN": "微笑"}}}]
         self.transport.responses["ResourceService"] = {"header": {"code": "0"}, "resources": resources}
 
-        result = face.dispatch("list", {})
+        result = bundle.dispatch("face_play", {"action": "list"})
         self.assertEqual(result["resources"], resources)
         self.assertEqual(result["options"], [{"const": path, "title": "16 · 微笑"}])
-        field = face.get_tool()["inputSchema"]["properties"]["e_path"]
-        self.assertEqual(field["x-options-action"], "list")
-        self.assertEqual(field["x-options-placeholder"], "请选择表情")
 
-        face.dispatch("play", {"e_path": result["options"][0]["const"], "repeat": 2})
-        face.dispatch("play", {"e_id": 16})
+        def discover():
+            definition = next(tool for tool in bundle.get_all_tools() if tool["name"] == "face_play")
+            return definition["inputSchema"]["properties"]
+
+        properties = discover()
+        field = properties["expression"]
+        self.assertEqual(field["enum"], ["", path])
+        self.assertEqual(field["oneOf"], [{"const": "", "title": "请选择表情"}, *result["options"]])
+        self.assertNotIn("enum", properties["e_path"])
+
+        self.transport.calls.clear()
+        with self.assertRaisesRegex(ValueError, "请选择表情"):
+            bundle.dispatch("face_play", {"action": "play", "expression": ""})
+        self.assertEqual(self.nodes.face_play_pub.published, [])
+        bundle.dispatch("face_play", {"action": "play", "expression": field["enum"][1], "repeat": 2})
+        bundle.dispatch("face_play", {"action": "play", "e_id": 16})
         selected, by_id = (json.loads(b"".join(msg.data)) for msg in self.nodes.face_play_pub.published)
         self.assertEqual((selected["e_path"], selected["repeat"], selected["priority"]), (path, 2, 440))
         self.assertEqual((by_id["e_path"], by_id["e_id"], by_id["repeat"]), ("", 16, 1))
+        self.assertEqual(self.transport.calls_to("ResourceService", "GetResourceList"), [])
+
+        self.transport.responses["ResourceService"] = {"resources": []}
+        self.assertEqual(discover()["expression"]["oneOf"], [{"const": "", "title": "资源库没有可播放表情"}])
+        self.transport.responses["ResourceService"] = {"header": {"code": "1"}}
+        self.assertEqual(discover()["expression"]["oneOf"], [{"const": "", "title": "表情资源库暂不可用"}])
 
     # -- arm / head / hand JointState publishers --
 

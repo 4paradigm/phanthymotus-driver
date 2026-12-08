@@ -2047,8 +2047,11 @@ class A3Rpc:
 
     # -- HDU :51049 ResourceService ---------------------------------------------------
 
-    def resource_list(self, resource_type: str) -> dict:
-        return self._unit(self.hdu_port, 51049).call(
+    def resource_list(self, resource_type: str, *, timeout: float | None = None) -> dict:
+        client = self._unit(self.hdu_port, 51049)
+        if timeout is not None:
+            client.timeout = min(client.timeout, timeout)
+        return client.call(
             "ResourceService", "GetResourceList",
             {"header": create_header(), "resource_type": RESOURCE_TYPE_NAMES[resource_type]})
 
@@ -4564,15 +4567,11 @@ class FacePlayPlugin:
     def get_tool(self):
         schema = action_schema(
             {"list": ([], "列出可用 emoticon 表情资源（GetResourceList emoticon 类）"),
-             "play": (["e_path", "repeat"], "播放表情动画（e_id 可选，repeat 为重播次数）"),
+             "play": (["expression", "repeat"], "选择并播放表情动画（repeat 为重播次数）"),
              "cancel": ([], "取消所有表情播放（is_stop=true）")},
             {
-                "e_path": {"type": "string", "title": "表情",
-                           "description": "表情文件绝对路径（list → resource_path）",
-                           "x-options-action": "list",
-                           "x-options-placeholder": "请选择表情",
-                           "x-options-empty": "资源库没有可播放表情",
-                           "x-options-unavailable": "表情资源库暂不可用"},
+                "expression": {"type": "string", "description": "从 A3 表情库中选择表情"},
+                "e_path": {"type": "string", "description": "表情文件绝对路径（list → resource_path）"},
                 "e_id": {"type": "integer", "description": "表情资源 id（可选，与 e_path 二选一）"},
                 "repeat": {"type": "integer", "default": 1, "description": "重播次数"},
             },
@@ -4582,6 +4581,48 @@ class FacePlayPlugin:
         return tool("face_play", "actuator", "播放/取消表情 + 表情资源列表（AimDK HFAEmoction 话题 + "
                                              "GetResourceList RPC；e_path 为 emoticon 资源绝对路径，priority 固定 440）",
                     schema)
+
+    def get_tool_for_discovery(self):
+
+        definition = self.get_tool()
+        try:
+            options = self._list_expressions(timeout=1.5)["options"]
+            placeholder = "请选择表情" if options else "资源库没有可播放表情"
+        except (RpcError, OSError, ValueError):
+            options = []
+            placeholder = "表情资源库暂不可用"
+        choices = [{"const": "", "title": placeholder}, *options]
+        field = definition["inputSchema"]["properties"]["expression"]
+        field["enum"] = [option["const"] for option in choices]
+        field["oneOf"] = choices
+        return definition
+
+    def _list_expressions(self, *, timeout=None):
+        response = self.nodes.rpc.resource_list("emoticon", timeout=timeout)
+        resources = response.get("resources")
+        data = response.get("data")
+        if resources is None and isinstance(data, dict):
+            resources = data.get("resources")
+        if resources is None:
+            resources = []
+        if not isinstance(resources, list):
+            raise RpcError("GetResourceList: resources 必须为列表")
+        options = {}
+        for resource in resources:
+            if not isinstance(resource, dict):
+                continue
+            path = resource.get("resource_path")
+            if not isinstance(path, str) or not path.startswith("/"):
+                continue
+            extra = resource.get("emoticon_extra_info")
+            names = extra.get("display_name") if isinstance(extra, dict) else None
+            names = names if isinstance(names, dict) else {}
+            name = names.get("zh_CN") or resource.get("resource_name") or names.get("en_US") or path
+            resource_id = resource.get("resource_id")
+            label = f"{resource_id} · {name}" if resource_id not in (None, "") else name
+            options.setdefault(path, label)
+        return {"resources": resources,
+                "options": [{"const": path, "title": name} for path, name in options.items()]}
 
     def start(self):
         pass
@@ -4597,26 +4638,10 @@ class FacePlayPlugin:
         if action == "info":
             return {"state": "ready"}
         if action == "list":
-            response = self.nodes.rpc.resource_list("emoticon")
-            resources = response.get("resources", (response.get("data") or {}).get("resources")) or []
-            options = {}
-            for resource in resources:
-                if not isinstance(resource, dict):
-                    continue
-                path = resource.get("resource_path")
-                if isinstance(path, str) and path.startswith("/"):
-                    extra = resource.get("emoticon_extra_info")
-                    names = extra.get("display_name") if isinstance(extra, dict) else None
-                    names = names if isinstance(names, dict) else {}
-                    name = names.get("zh_CN") or resource.get("resource_name") or names.get("en_US") or path
-                    resource_id = resource.get("resource_id")
-                    label = f"{resource_id} · {name}" if resource_id not in (None, "") else name
-                    options.setdefault(path, label)
-            return {"resources": resources,
-                    "options": [{"const": path, "title": name} for path, name in options.items()]}
+            return self._list_expressions()
         if action == "play":
-            e_path = args.get("e_path", "")
-            _require(e_path or args.get("e_id") is not None, "需要 e_path 或 e_id")
+            e_path = args.get("e_path") or args.get("expression") or ""
+            _require(e_path or args.get("e_id") is not None, "请选择表情或提供 e_path / e_id")
             rejected = _motion_gate(self.nodes.rpc, "face_play")
             if rejected:
                 return rejected
