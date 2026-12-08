@@ -82,6 +82,10 @@ def validate_expected_count(value) -> int:
     """区间校验写在 __init__ 调用的纯函数里，越界抛 ValueError，不 clamp。"""
     if isinstance(value, bool):
         raise ValueError("expected_joints must be an integer")
+    # 15.9 被 int() 静默截成 15 会让「期望 16 关节」在真机上悄悄变成 15，
+    # 所以非整数浮点必须先拒绝，而不是截断后再校验区间。
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError(f"expected_joints must be a whole number, got {value!r}")
     try:
         count = int(value)
     except (TypeError, ValueError):

@@ -73,10 +73,16 @@ class JointsSpecTests(unittest.TestCase):
 
     def test_expected_joints_validation_raises(self):
         self.assertEqual(16, joints_spec.validate_expected_count(16))
+        self.assertEqual(16, joints_spec.validate_expected_count(16.0))
         with self.assertRaises(ValueError):
             joints_spec.validate_expected_count(17)
         with self.assertRaises(ValueError):
             joints_spec.validate_expected_count(0)
+        # 15.9 以前会被 int() 静默截成 15，等于把「期望 16 关节」悄悄改小。
+        with self.assertRaises(ValueError):
+            joints_spec.validate_expected_count(15.9)
+        with self.assertRaises(ValueError):
+            joints_spec.validate_expected_count(True)
 
 
 class PluginAndBundleTests(unittest.TestCase):
@@ -93,6 +99,20 @@ class PluginAndBundleTests(unittest.TestCase):
         nodes = _FakeNodes()
         nodes.values["joints"] = {"joint_count": 16, "ready": True}
         self.assertTrue(m20.M20JointsPlugin(nodes).dispatch("joints", {})["ready"])
+
+    def test_before_the_first_message_returns_an_unavailable_sample(self):
+        """首帧之前也必须是「不可用样本」而不是只有 state/topic_out：
+        joint_count=0、usable_joints=0、ready=false，消费端才分得清「没数据」与「响应坏了」。"""
+        payload = m20.M20JointsPlugin(_FakeNodes()).dispatch("joints", {})
+        self.assertEqual(0, payload["joint_count"])
+        self.assertEqual(0, payload["usable_joints"])
+        self.assertIs(False, payload["ready"])
+        self.assertEqual("running", payload["state"])
+
+    def test_unknown_action_is_not_a_successful_read(self):
+        # 未知 action 返回 None，运行时会把它当 Unknown tool 报错，
+        # 而不是把上一次的缓存当成这次读取的成功结果。
+        self.assertIsNone(m20.M20JointsPlugin(_FakeNodes()).dispatch("joitns", {}))
 
     def test_state_plugin_does_not_duplicate_joints_tool(self):
         names = [d["name"] for d in m20.M20StatePlugin(_FakeNodes()).get_tools()]

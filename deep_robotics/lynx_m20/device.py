@@ -415,10 +415,15 @@ class M20JointsPlugin:
     def dispatch(self, action, args):
         if action == "start": return {"state": "running"}
         if action == "stop": return {"state": "idle"}
+        # 未知 action 返回 None（运行时据此报 Unknown tool），不要静默当成功读取。
+        if action not in ("info", "read", "get", "joints"): return None
         with self.nodes.lock:
             payload = dict(self.nodes.values.get("joints", {}))
-        if action == "info":
-            return {**payload, "state": "running", "topic_out": self._topic_out()}
+        if not payload:
+            # 首帧之前没有缓存：返回 joint_count=0 / usable_joints=0 / ready=false
+            # 的不可用样本，让消费端能区分「还没收到 /JOINTS_DATA」与「响应损坏」。
+            payload = joints_spec.flatten_joints(
+                None, expected_count=getattr(self.nodes, "expected_joints", joints_spec.JOINT_COUNT))
         return {**payload, "state": "running", "topic_out": self._topic_out()}
 
 
