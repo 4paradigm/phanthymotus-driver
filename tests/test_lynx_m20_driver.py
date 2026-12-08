@@ -7,6 +7,8 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +60,35 @@ class FakeNodes:
         self.last_velocity = ("stopped", reason)
         self.publish_motion_event("motion_stopped", reason=reason)
     def motion_summary(self): return {"state": 17}
+
+
+class FakeObservationNodes(FakeNodes):
+    streams = {
+        "hard_estop": {
+            "robot_topic": "/HES_STATUS",
+            "topic": "/host/lynx_m20/hard_estop",
+            "format": "data/json",
+        },
+        "charge_status": {
+            "robot_topic": "/CHARGE_STATUS",
+            "topic": "/host/lynx_m20/charge_status",
+            "format": "data/json",
+        },
+        "gps": {
+            "robot_topic": "/GPS",
+            "topic": "/host/lynx_m20/gps",
+            "format": "data/json",
+        },
+    }
+
+    def __init__(self):
+        super().__init__()
+        self.observations = {}
+        self.observation_calls = []
+
+    def stream_observation(self, name):
+        self.observation_calls.append(name)
+        return self.observations[name]
 
 
 class LynxM20ContractTests(unittest.TestCase):
@@ -149,6 +180,159 @@ class LynxM20ContractTests(unittest.TestCase):
             [{"topic": "/host/lynx_m20/motion_events", "format": "data/json"}],
             tool_def["topic_out"],
         )
+
+    def test_motion_events_exposes_canvas_info_lifecycle_and_feedback_observation(self):
+        nodes = FakeObservationNodes()
+        observation = {
+            "data_status": "received",
+            "publisher_count": 1,
+            "sample_age_sec": 0.2,
+            "sample": {"data": {"motion_state": {"state": 0}}},
+        }
+        nodes.observations["motion_info"] = observation
+        plugin = m20.M20MotionEventsPlugin(nodes)
+
+        info = plugin.dispatch("info", {"_tool_name": "motion_events"})
+        self.assertEqual("ready", info["state"])
+        self.assertEqual(plugin.get_tool()["topic_out"], info["topic_out"])
+
+        self.assertEqual("ready", plugin.dispatch("start", {"_tool_name": "motion_events"})["state"])
+        self.assertEqual("idle", plugin.dispatch("stop", {"_tool_name": "motion_events"})["state"])
+
+        read = plugin.dispatch("motion_events", {"_tool_name": "motion_events"})
+        self.assertEqual(["motion_info"], nodes.observation_calls)
+        self.assertEqual(observation, read["feedback"])
+
+    def test_motion_feedback_first_sample_sets_baseline_and_zero_is_a_real_transition(self):
+        nodes = object.__new__(m20.M20Nodes)
+        nodes.lock = threading.Lock()
+        nodes._event_lock = threading.Lock()
+        nodes.values = {}
+        nodes._stream_received_at = {}
+        nodes._last_motion_state = None
+        nodes._last_gait = None
+        nodes.events = []
+        nodes.publish_motion_event = lambda event, **data: nodes.events.append({"event": event, **data})
+
+        class FakeString:
+            def __init__(self):
+                self.data = ""
+
+        class FakePublisher:
+            def publish(self, message):
+                self.message = message
+
+        callback = nodes._callback(
+            "motion_info",
+            FakePublisher(),
+            as_json=True,
+            string_type=FakeString,
+        )
+
+        callback(SimpleNamespace(data=SimpleNamespace(
+            motion_state=SimpleNamespace(state=0),
+            gait_state=SimpleNamespace(gait=0),
+        )))
+        self.assertEqual([], nodes.events)
+
+        callback(SimpleNamespace(data=SimpleNamespace(
+            motion_state=SimpleNamespace(state=0),
+            gait_state=SimpleNamespace(gait=0),
+        )))
+        self.assertEqual([], nodes.events)
+
+        callback(SimpleNamespace(data=SimpleNamespace(
+            motion_state=SimpleNamespace(state=1),
+            gait_state=SimpleNamespace(gait=0),
+        )))
+        self.assertEqual(["motion_state_changed"], [event["event"] for event in nodes.events])
+        self.assertEqual((0, 1), (nodes.events[0]["previous"], nodes.events[0]["current"]))
+
+        callback(SimpleNamespace(data=SimpleNamespace(
+            motion_state=SimpleNamespace(state=1),
+            gait_state=SimpleNamespace(gait=2),
+        )))
+        callback(SimpleNamespace(data=SimpleNamespace(
+            motion_state=SimpleNamespace(state=0),
+            gait_state=SimpleNamespace(gait=0),
+        )))
+        self.assertEqual(
+            ["motion_state_changed", "gait_changed", "motion_state_changed", "gait_changed"],
+            [event["event"] for event in nodes.events],
+        )
+        self.assertEqual((1, 0), (nodes.events[2]["previous"], nodes.events[2]["current"]))
+        self.assertEqual((2, 0), (nodes.events[3]["previous"], nodes.events[3]["current"]))
+
+    def test_stream_callback_records_monotonic_receive_time_and_preserves_zero_payload(self):
+        nodes = object.__new__(m20.M20Nodes)
+        nodes.lock = threading.Lock()
+        nodes.values = {}
+        nodes._stream_received_at = {}
+        publisher = SimpleNamespace(publish=lambda message: None)
+
+        class FakeString:
+            def __init__(self):
+                self.data = ""
+
+        callback = nodes._callback("hard_estop", publisher, as_json=True, string_type=FakeString)
+        with patch.object(m20.time, "monotonic", return_value=123.5):
+            callback(SimpleNamespace(value=0))
+
+        self.assertEqual({"value": 0}, nodes.values["hard_estop"])
+        self.assertEqual(123.5, nodes._stream_received_at["hard_estop"])
+
+    def test_status_cards_report_unsubscribed_waiting_and_raw_zero_samples(self):
+        publisher_counts = {"/HES_STATUS": 1, "/CHARGE_STATUS": 0, "/GPS": 1}
+        nodes = object.__new__(m20.M20Nodes)
+        nodes.lock = threading.Lock()
+        nodes.robot = SimpleNamespace(count_publishers=publisher_counts.__getitem__)
+        nodes.streams = FakeObservationNodes.streams
+        nodes._stream_received_at = {
+            "hard_estop": 100.0,
+            "gps": 100.0,
+        }
+        nodes.values = {
+            "hard_estop": {"value": 0},
+            "gps": {"data": {"fixquality": 0}},
+        }
+        plugin = m20.M20StatePlugin(nodes)
+
+        with patch.object(m20.time, "monotonic", return_value=100.1):
+            hard_estop = plugin.dispatch("hard_estop", {"_tool_name": "hard_estop"})
+            charge_status = plugin.dispatch("charge_status", {"_tool_name": "charge_status"})
+            gps = plugin.dispatch("gps", {"_tool_name": "gps"})
+
+        self.assertEqual("received", hard_estop["data_status"])
+        self.assertEqual(1, hard_estop["publisher_count"])
+        self.assertEqual({"value": 0}, hard_estop["sample"])
+
+        self.assertEqual("no_publisher", charge_status["data_status"])
+        self.assertEqual(0, charge_status["publisher_count"])
+        self.assertIsNone(charge_status["sample"])
+
+        self.assertEqual("received", gps["data_status"])
+        self.assertEqual({"data": {"fixquality": 0}}, gps["sample"])
+        self.assertEqual("no_fix", gps["fix_status"])
+
+        nodes.values["gps"] = {"data": {"fixquality": 2}}
+        with patch.object(m20.time, "monotonic", return_value=100.2):
+            reported = plugin.dispatch("gps", {"_tool_name": "gps"})
+        self.assertEqual("reported", reported["fix_status"])
+
+        nodes._stream_received_at.pop("gps")
+        gps_sample = nodes.values.pop("gps")
+        with patch.object(m20.time, "monotonic", return_value=100.3):
+            waiting = plugin.dispatch("gps", {"_tool_name": "gps"})
+        self.assertEqual("waiting_for_sample", waiting["data_status"])
+        self.assertEqual("unknown", waiting["fix_status"])
+        self.assertIsNone(waiting["sample"])
+
+        nodes._stream_received_at["gps"] = 100.0
+        nodes.values["gps"] = gps_sample
+        with patch.object(m20.time, "monotonic", return_value=106.0):
+            stale = plugin.dispatch("gps", {"_tool_name": "gps"})
+        self.assertEqual("stale", stale["data_status"])
+        self.assertEqual("unknown", stale["fix_status"])
 
     def test_continuous_state_stream_info_returns_authoritative_topic_out(self):
         class FakeStateNodes:

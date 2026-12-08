@@ -13,6 +13,9 @@ from common.vendor_runtime import action_schema, jsonable, tool
 
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
+STATUS_SENSORS = {"hard_estop", "charge_status", "gps"}
+CONTINUOUS_STATUS_SOURCES = {"gps", "motion_info"}
+STATUS_MAX_AGE_SEC = 5.0
 
 
 class M20Nodes:
@@ -22,6 +25,7 @@ class M20Nodes:
         from sensor_msgs.msg import Imu, PointCloud2
         from std_msgs.msg import String
         from rclpy.node import Node
+        from rclpy.qos import QoSProfile, ReliabilityPolicy
 
         self.config = config
         self.variant = str(config.get("model_variant", "standard")).lower()
@@ -40,6 +44,7 @@ class M20Nodes:
         self._event_lock = threading.Lock()
         self._header_lock = threading.Lock()
         self.values = {}
+        self._stream_received_at = {}
         self.streams = {}
         self.frame_id = 0
         self.native_velocity_command = 25
@@ -81,11 +86,15 @@ class M20Nodes:
             as_json = fmt == "data/json"
             core_msg_type = String if as_json else msg_type
             pub = self.core.create_publisher(core_msg_type, core_topic, depth)
+            subscription_qos = (
+                QoSProfile(depth=depth, reliability=ReliabilityPolicy.BEST_EFFORT)
+                if key in STATUS_SENSORS else depth
+            )
             self.robot.create_subscription(
                 msg_type,
                 robot_topic,
                 self._callback(key, pub, as_json=as_json, string_type=String),
-                depth,
+                subscription_qos,
             )
             self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
 
@@ -106,6 +115,8 @@ class M20Nodes:
                 publisher.publish(msg)
             with self.lock:
                 self.values[key] = value
+                if key in STATUS_SENSORS or key in CONTINUOUS_STATUS_SOURCES:
+                    self._stream_received_at[key] = time.monotonic()
             if key == "motion_info":
                 data = value.get("data", {}) if isinstance(value, dict) else {}
                 motion_state = data.get("motion_state", {}).get("state")
@@ -113,21 +124,53 @@ class M20Nodes:
                 if motion_state is not None and motion_state != self._last_motion_state:
                     previous = self._last_motion_state
                     self._last_motion_state = motion_state
-                    self.publish_motion_event("motion_state_changed", previous=previous, current=motion_state, confirmed=True)
+                    if previous is not None:
+                        self.publish_motion_event("motion_state_changed", previous=previous, current=motion_state, confirmed=True)
                 if gait is not None and gait != self._last_gait:
                     previous = self._last_gait
                     self._last_gait = gait
-                    self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
+                    if previous is not None:
+                        self.publish_motion_event("gait_changed", previous=previous, current=gait, confirmed=True)
         return callback
+
+    def stream_observation(self, key):
+        """Report source discovery and the latest sample actually received."""
+        publisher_count = self.robot.count_publishers(self.streams[key]["robot_topic"])
+        with self.lock:
+            received_at = self._stream_received_at.get(key)
+            sample = self.values.get(key)
+        age = time.monotonic() - received_at if received_at is not None else None
+        if not publisher_count:
+            status = "no_publisher"
+        elif age is None:
+            status = "waiting_for_sample"
+        elif key in CONTINUOUS_STATUS_SOURCES and age > STATUS_MAX_AGE_SEC:
+            status = "stale"
+        else:
+            status = "received"
+        observation = {
+            "data_status": status,
+            "publisher_count": publisher_count,
+            "sample_age_sec": round(age, 3) if age is not None else None,
+            "sample": sample,
+        }
+        if key == "gps":
+            quality = sample.get("data", {}).get("fixquality") if status == "received" else None
+            observation["fix_status"] = "unknown"
+            if quality == 0:
+                observation["fix_status"] = "no_fix"
+            elif isinstance(quality, int) and quality > 0:
+                observation["fix_status"] = "reported"
+        return observation
 
     def publish_motion_event(self, event: str, **data) -> dict:
         from std_msgs.msg import String
         with self._event_lock:
             self._motion_event_seq += 1
-            sequence = self._motion_event_seq
-        payload = {"event": event, "seq": sequence, "timestamp": time.time(), **data}
-        msg = String(); msg.data = json.dumps(payload, ensure_ascii=False)
-        self.motion_event_pub.publish(msg)
+            payload = {"event": event, "seq": self._motion_event_seq, "timestamp": time.time(), **data}
+            msg = String()
+            msg.data = json.dumps(payload, ensure_ascii=False)
+            self.motion_event_pub.publish(msg)
         return payload
 
     def _header(self, msg):
@@ -361,7 +404,11 @@ class M20StatePlugin:
             return {"state": "ready"}
         if action in ("start", "stop"): return {"state": "ready" if action == "start" else "idle"}
         if name == "state": return self.nodes.snapshot()
-        if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
+        if name in self.nodes.streams:
+            result = {"state": "running", **self.nodes.streams[name]}
+            if name in STATUS_SENSORS:
+                result.update(self.nodes.stream_observation(name))
+            return result
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
         native_queries = {"errors": (1002, 3), "native_motion_status": (1002, 4), "native_device_status": (1002, 5), "native_basic_status": (1002, 6)}
         if name in native_queries: return self.nodes.native.request(*native_queries[name])
@@ -469,16 +516,28 @@ class M20MotionPlugin:
 
 class M20MotionEventsPlugin:
     def __init__(self, nodes): self.nodes = nodes
+
+    def _topic_out(self):
+        return [{"topic": self.nodes.motion_event_topic, "format": "data/json"}]
+
     def get_tool(self):
         return tool(
             "motion_events", "sensor",
             "山猫 M20 运动生命周期事件：动作请求/接受、真实状态和步态变化、运动开始/更新/停止、定时结束及命令失败",
-            topic_out=[{"topic": self.nodes.motion_event_topic, "format": "data/json"}],
+            topic_out=self._topic_out(),
         )
     def start(self): pass
     def stop(self): pass
     def dispatch(self, action, args):
-        return {"state": "running", "topic": self.nodes.motion_event_topic, "format": "data/json"}
+        if action == "info":
+            return {"state": "ready", "topic_out": self._topic_out()}
+        if action in ("start", "stop"):
+            return {"state": "ready" if action == "start" else "idle"}
+        return {
+            "state": "running",
+            **self._topic_out()[0],
+            "feedback": self.nodes.stream_observation("motion_info"),
+        }
 
 
 class M20ChargePlugin:
