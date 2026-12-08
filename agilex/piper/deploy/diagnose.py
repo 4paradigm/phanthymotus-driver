@@ -53,6 +53,24 @@ def host_check(command):
         return {"error":str(exc)}
 
 
+# Mandatory production cards plus optional opt-in actuators. Keep the strict
+# check for the required set, but accept trajectory_planner when an operator
+# enabled it per README; otherwise a documented deployment fails diagnosis.
+REQUIRED_CARDS = frozenset({"arm_control", "joints", "model", "piper_photo",
+                            "piper_camera_live", "piper_camera_depth"})
+OPTIONAL_CARDS = frozenset({"trajectory_planner"})
+
+
+def validate_cards(cards):
+    """Validate a tools/list name set; accept optional cards, reject anything else."""
+    present = set(cards)
+    missing = REQUIRED_CARDS - present
+    unexpected = present - REQUIRED_CARDS - OPTIONAL_CARDS
+    if missing or unexpected:
+        raise RuntimeError(f"Production tools mismatch: missing {sorted(missing)}, unexpected {sorted(unexpected)}")
+    return cards
+
+
 def diagnose(endpoint, photos=0):
     """Use production Info/resource queries; never Start, reconnect or Stop.
 
@@ -74,10 +92,7 @@ def diagnose(endpoint, photos=0):
     check("server", lambda: rpc(endpoint,"initialize"))
     def check_cards():
         cards = [t["name"] for t in rpc(endpoint,"tools/list")["tools"]]
-        expected = {"arm_control", "joints", "model", "piper_photo", "piper_camera_live", "piper_camera_depth"}
-        if set(cards) != expected:
-            raise RuntimeError(f"Production tools mismatch: expected {sorted(expected)}, received {sorted(cards)}")
-        return cards
+        return validate_cards(cards)
     cards = check("cards", check_cards)
     def snapshot(key):
         info = report.get(key)

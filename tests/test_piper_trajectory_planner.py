@@ -1,5 +1,7 @@
 """Offline acceptance for the opt-in PiPER trajectory planner card."""
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -170,3 +172,65 @@ class TrajectoryPlannerTests(unittest.TestCase):
         result = self.bundle.dispatch(CARD, {'action': 'info'})
         self.assertIn('snapshot', result)
         self.assertEqual(self.sdk.calls, [])
+
+
+class PlannerAsyncCompletionTests(unittest.TestCase):
+    """The production default (async_actions: true) must report completion as
+    trajectory_planner/execute, not as the delegated arm_control action, and
+    the terminal result must retain the planner mode/target metadata.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        motion = patch.dict('os.environ', {'PIPER_MOTION_ENABLED': '1'})
+        motion.start()
+        self.addCleanup(motion.stop)
+        config = {'data_dir': self.tmp.name, 'async_actions': True,
+                  'trajectory_planner': {'enabled': True},
+                  'intent_control': {'tcp_verified': True,
+                                     'tcp_offset_mm_deg': [0, 0, 0, 0, 0, 0]}}
+        self.plugins = build_plugins(config, 'planner_async', None)
+        for plugin in self.plugins:
+            self.addCleanup(plugin.stop)
+        self.runtime = self.plugins[0]
+        self.sent = []
+        self.runtime.acp_complete = lambda aid, status, result, name: self.sent.append(
+            (name, aid, status, result))
+        self.runtime.factory = IntentDriver
+        driver = self.runtime.connected()
+        self.sdk = driver.arm
+        self.sdk.pose = (200000, 0, 250000, 0, 0, 0)
+        # Hold the worker past the 50 ms synchronous-completion window so the
+        # request genuinely enters the async ACP completion path.
+        def slow_execute(*args, **kwargs):
+            time.sleep(.15)
+            clock = FastClock()
+            return execute_target(*args, **kwargs, clock=clock.now, sleep=clock.sleep)
+        mock = patch('agilex.piper.unified_control.execute_target', side_effect=slow_execute)
+        mock.start()
+        self.addCleanup(mock.stop)
+        self.bundle = DriverBundle(self.plugins)
+
+    def test_async_completion_identity_and_terminal_metadata(self):
+        result = self.bundle.dispatch(CARD, {
+            'action': 'execute', 'mode': 'run', 'x_mm': 201, 'y_mm': 0, 'z_mm': 250,
+            'roll_deg': 0, 'pitch_deg': 0, 'yaw_deg': 0, 'speed_percent': 100})
+        self.assertEqual(result['state'], 'running')
+        self.assertTrue(result['action_id'].startswith(CARD + '_'))
+        self.runtime.completions.wait(5)
+
+        self.assertEqual(len(self.sent), 1)
+        name, action_id, status, payload = self.sent[0]
+        self.assertEqual(name, CARD)
+        self.assertTrue(action_id.startswith(CARD + '_'))
+        self.assertEqual(status, 'completed')
+        self.assertEqual(payload['planner']['mode'], 'run')
+        self.assertEqual(payload['planner']['delegated_action'], 'pose')
+        self.assertEqual(payload['planner']['target_pose_mm_deg'], [201.0, 0.0, 250.0, 0.0, 0.0, 0.0])
+
+        records = self.runtime.completions.snapshot()
+        self.assertEqual([(r['tool'], r['action'], r['status']) for r in records],
+                         [(CARD, 'execute', 'completed')])
+        self.assertEqual(list(self.runtime.last_actions), [CARD])
+        self.assertEqual(self.runtime.last_actions[CARD]['result']['planner']['mode'], 'run')

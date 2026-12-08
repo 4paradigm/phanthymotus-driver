@@ -181,7 +181,42 @@ class TrajectoryPlannerPlugin(UnifiedControlPlugin):
             return super().dispatch(action, args)
         checked = self._args(CARD, action, args)
         if action == "execute":
-            delegated, delegated_args = translate(checked)
-            result = super().dispatch(delegated, {**delegated_args, "_tool_name": CONTROL})
-            return self._decorate(result, checked, delegated, delegated_args)
+            if checked["mode"] == "stop":
+                delegated, delegated_args = translate(checked)
+                result = super().dispatch("stop_motion", {"_tool_name": CONTROL})
+                return self._decorate(result, checked, delegated, delegated_args)
+            # Keep the public operation/completion identity as
+            # trajectory_planner/execute: the ACP callback and last_actions must
+            # name the card the caller invoked, not the delegated arm_control
+            # action.  public_call makes the shared runtime own the gate under
+            # arm_control, so Stop still cancels this task; only the synchronous
+            # worker (dispatch_sync) delegates to arm_control.
+            if not self.config.get("async_actions", True):
+                return self.dispatch_sync("execute", checked)
+            previous = getattr(self.worker_context, "public_call", None)
+            self.worker_context.public_call = (CONTROL, "execute")
+            try:
+                return self.run_async(CARD, "execute", checked)
+            finally:
+                self.worker_context.public_call = previous
         return super().dispatch(action, {**checked, "_tool_name": CONTROL})
+
+    def dispatch_sync(self, action, args):
+        if args.get("_tool_name", CARD) == CARD and action == "execute":
+            checked = self._args(CARD, action, args)
+            delegated, delegated_args = translate(checked)
+            # The outer run_async reserved the shared gate with public identity
+            # (CARD, execute). Present the same identity here so the inner
+            # arm_control operation is treated as nested and reuses that gate
+            # instead of trying to acquire a second, already-held lock.
+            previous = getattr(self.worker_context, "public_call", None)
+            previous_object = getattr(self.worker_context, "operation_object", None)
+            self.worker_context.public_call = (CARD, "execute")
+            self.worker_context.operation_object = "arm"
+            try:
+                result = super().dispatch_sync(delegated, {**delegated_args, "_tool_name": CONTROL})
+            finally:
+                self.worker_context.public_call = previous
+                self.worker_context.operation_object = previous_object
+            return self._decorate(result, checked, delegated, delegated_args)
+        return super().dispatch_sync(action, args)
