@@ -17,7 +17,9 @@ from common.vendor_runtime import action_schema, jsonable, tool
 GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agile_stairs": 0x3003}
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
 STREAM_STALE_AFTER_S = 3.0
+STREAMS_WITH_UNVERIFIED_CADENCE = {"hard_estop", "charge_status", "gps"}
 MAX_LIDAR_POINTS = 10000
+LIDAR_FRAME_INTERVAL_S = 0.05
 
 
 def pack_lidar_cloud(msg):
@@ -51,11 +53,11 @@ def pack_lidar_cloud(msg):
         row, col = divmod(point, width)
         base = row * row_step + col * point_step
         xyz = tuple(reader.unpack_from(raw, base + offset)[0] for offset, reader in coordinates)
-        if all(math.isfinite(value) and abs(value) <= 3.4028234663852886e38 for value in xyz):
+        if any(xyz) and all(math.isfinite(value) and abs(value) <= 3.4028234663852886e38 for value in xyz):
             packet.extend(struct.pack("<fff", *xyz))
             count += 1
     if count == 0:
-        raise ValueError("PointCloud2 has no finite XYZ values in the sample")
+        raise ValueError("PointCloud2 has no valid XYZ points in the sample")
     struct.pack_into("<II", packet, 0, 12, count)
     return packet, count
 
@@ -144,8 +146,14 @@ class M20Nodes:
             self._received_at[key] = received_at
 
     def _lidar_callback(self, publisher, array_type):
+        next_frame_at = 0.0
+
         def callback(msg):
+            nonlocal next_frame_at
             received_at = time.monotonic()
+            if received_at < next_frame_at:
+                return
+            next_frame_at = received_at + LIDAR_FRAME_INTERVAL_S
             value = {
                 "received": True,
                 "frame_id": msg.header.frame_id,
@@ -413,7 +421,7 @@ class M20Nodes:
         if age is None:
             state = "waiting"
         elif age > STREAM_STALE_AFTER_S:
-            state = "stale"
+            state = "last_known" if key in STREAMS_WITH_UNVERIFIED_CADENCE else "stale"
         elif key == "lidar" and not self.values[key]["output_points"]:
             state = "invalid"
         else:
@@ -441,9 +449,18 @@ class M20Nodes:
 
 class M20StatePlugin:
     def __init__(self, nodes): self.nodes = nodes
+
+    def _stream_output(self, name):
+        stream = self.nodes.streams[name]
+        return [{"topic": stream["topic"], "format": stream["format"]}]
+
     def get_tools(self):
-        result = [tool("state", "sensor", "山猫 M20 ROS 2 与 basic_server 聚合状态")]
-        result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=[{"topic": item["topic"], "format": item["format"]}]) for key, item in self.nodes.streams.items())
+        result = [tool("state", "sensor", "查询山猫 M20 当前状态和各数据源的时效")]
+        result.extend(
+            tool(key, "sensor", "山猫 M20 前向激光雷达 3D 点云" if key == "lidar" else f"山猫 M20 {key} 数据流",
+                 topic_out=self._stream_output(key))
+            for key in self.nodes.streams
+        )
         result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=[{"topic": item["url"], "format": item["format"]}]) for key, item in self.nodes.rtsp_streams.items())
         result.extend([
             tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
@@ -459,11 +476,7 @@ class M20StatePlugin:
         name = args.get("_tool_name")
         if action == "info":
             if name in self.nodes.streams:
-                stream = self.nodes.streams[name]
-                return {
-                    "state": "ready",
-                    "topic_out": [{"topic": stream["topic"], "format": stream["format"]}],
-                }
+                return {"state": "ready", "topic_out": self._stream_output(name)}
             if name in self.nodes.rtsp_streams:
                 stream = self.nodes.rtsp_streams[name]
                 return {
@@ -471,7 +484,11 @@ class M20StatePlugin:
                     "topic_out": [{"topic": stream["url"], "format": stream["format"]}],
                 }
             return {"state": "ready"}
-        if action in ("start", "stop"): return {"state": "ready" if action == "start" else "idle"}
+        if action == "start":
+            if name == "lidar":
+                return {"state": "running", "topic_out": self._stream_output(name)}
+            return {"state": "running" if name == "state" else "ready"}
+        if action == "stop": return {"state": "idle"}
         if name == "state": return self.nodes.snapshot()
         if name == "lidar": return {**self.nodes.streams[name], **self.nodes.lidar_status()}
         if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}

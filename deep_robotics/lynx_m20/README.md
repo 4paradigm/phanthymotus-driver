@@ -34,8 +34,8 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 ## 雷达与聚合状态
 
-- `lidar` 订阅 `topics.lidar`（默认 `/LIDAR/POINTS`），使用 Best Effort 接收 PointCloud2 并以 `sensor/pointcloud` 格式转发有限数量的 XYZ 点。查询返回原始点数、输出点数和坐标帧。等首帧、断流以及最近一帧无有效坐标时分别返回 `waiting`、`stale` 和 `invalid`。
-- `state` 保留原始 ROS 数据及原生报告。`stream_status` 记录每路的机器人话题和接收时效，`basic_server.report_status` 记录原生报告的时效和协议错误。`age_s` 按 Driver 本地单调时钟计算，超过 3 秒标记为 `stale`。读取实时状态时应同时检查这些字段。里程计的 `pose_validity` 独立于数据时效，收到定位置信度为零的有效报告时标记为 `invalid`，其余情况标记为 `unverified`。
+- `lidar` 订阅 `topics.lidar`（默认 `/LIDAR/POINTS`），使用 Best Effort 接收 PointCloud2，并按最高 20 Hz 输出 `sensor/pointcloud` 供画布 3D 点云面板查看。查询返回原始点数、输出点数和坐标帧。等首帧、断流以及最近一帧无有效坐标时分别返回 `waiting`、`stale` 和 `invalid`。
+- `state` 保留原始 ROS 数据及原生报告。`stream_status` 记录每路的机器人话题和接收时效，`basic_server.report_status` 记录原生报告的时效和协议错误。`age_s` 按 Driver 本地单调时钟计算，连续流和原生报告超过 3 秒标记为 `stale`。急停、充电及 GNSS 在发布周期未经验证时显示最后一次读数 `last_known` 和接收时长。读取实时状态时应同时检查这些字段。里程计的 `pose_validity` 独立于数据时效，收到定位置信度为零的有效报告时标记为 `invalid`，其余情况标记为 `unverified`。
 
 ## 型号边界
 

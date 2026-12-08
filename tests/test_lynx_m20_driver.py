@@ -74,6 +74,7 @@ class LynxM20ContractTests(unittest.TestCase):
             "lidar": {"robot_topic": "/LIDAR/POINTS", "topic": "/host/lynx_m20/lidar", "format": "sensor/pointcloud"},
             "imu": {"robot_topic": "/IMU", "topic": "/host/lynx_m20/imu", "format": "data/json"},
             "odometry": {"robot_topic": "/ODOM", "topic": "/host/lynx_m20/odometry", "format": "data/odometry"},
+            "hard_estop": {"robot_topic": "/HES_STATUS", "topic": "/host/lynx_m20/hard_estop", "format": "data/json"},
         }
         return nodes
 
@@ -194,6 +195,17 @@ class LynxM20ContractTests(unittest.TestCase):
             self.assertEqual("ready", info["state"])
             self.assertEqual(static_topics[name], info["topic_out"])
 
+        from common.vendor_runtime import DriverBundle
+
+        bundle = DriverBundle([plugin])
+        self.assertEqual(
+            {"state": "running", "topic_out": static_topics["lidar"]},
+            bundle.dispatch("lidar", {"action": "start"}),
+        )
+        self.assertEqual({"state": "running"}, bundle.dispatch("state", {"action": "start"}))
+        for name in ("lidar", "state"):
+            self.assertEqual({"state": "idle"}, bundle.dispatch(name, {"action": "stop"}))
+
     def test_json_state_stream_publishes_string_payload_and_keeps_snapshot_value(self):
         class FakePublisher:
             def __init__(self): self.messages = []
@@ -237,12 +249,23 @@ class LynxM20ContractTests(unittest.TestCase):
             packet = publisher.publish.call_args.args[0].data
             self.assertEqual((12, 2, 1, 2, 3, -4, 5, -6), struct.unpack("<II6f", packet))
 
+        with patch.object(m20.time, "monotonic", return_value=10.01):
+            callback(msg)
+
         with patch.object(m20.time, "monotonic", return_value=14):
             self.assertEqual("stale", plugin.dispatch("lidar", args)["state"])
-            for data in (b"", struct.pack(">fff4xfff4x", float("nan"), 2, 3, 4, float("inf"), 6)):
+        bad_frames = (
+            (b"", "invalid PointCloud2 row layout"),
+            (struct.pack(">fff4xfff4x", float("nan"), 2, 3, 4, float("inf"), 6), "no valid XYZ"),
+            (bytes(32), "no valid XYZ"),
+        )
+        for timestamp, (data, error) in enumerate(bad_frames, start=14):
+            with patch.object(m20.time, "monotonic", return_value=timestamp):
                 msg.data = data
                 callback(msg)
-                self.assertEqual("invalid", plugin.dispatch("lidar", args)["state"])
+                result = plugin.dispatch("lidar", args)
+                self.assertEqual("invalid", result["state"])
+                self.assertIn(error, result["error"])
         self.assertEqual(1, publisher.publish.call_count)
 
     def test_state_reports_source_age_without_overwriting_raw_values(self):
@@ -258,6 +281,7 @@ class LynxM20ContractTests(unittest.TestCase):
             self.assertEqual("waiting", waiting["basic_server"]["report_status"]["1002:4"]["state"])
             nodes._callback("imu", Mock(), as_json=True, string_type=SimpleNamespace)(imu)
             nodes._callback("odometry", Mock())(odometry)
+            nodes._callback("hard_estop", Mock(), as_json=True, string_type=SimpleNamespace)({"value": 0})
             nodes.native._remember(report)
             fresh = nodes.snapshot()
             self.assertEqual({"robot_topic": "/IMU", "state": "fresh", "age_s": 0.0}, fresh["stream_status"]["imu"])
@@ -272,6 +296,8 @@ class LynxM20ContractTests(unittest.TestCase):
             stale = nodes.snapshot()
             self.assertEqual("stale", stale["stream_status"]["imu"]["state"])
             self.assertEqual(4.0, stale["stream_status"]["imu"]["age_s"])
+            self.assertEqual("last_known", stale["stream_status"]["hard_estop"]["state"])
+            self.assertEqual({"value": 0}, stale["hard_estop"])
             self.assertEqual("stale", stale["basic_server"]["report_status"]["1002:4"]["state"])
             self.assertEqual("unverified", stale["stream_status"]["odometry"]["pose_validity"])
             self.assertEqual(report, stale["basic_server"]["reports"]["1002:4"])
