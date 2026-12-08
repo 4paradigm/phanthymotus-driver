@@ -38,6 +38,8 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 - 字段：双电池 SOC / 电压 / 电流 / 温度 / SOH / 循环，包电压校验、瞬时放电功率、180 秒时间加权平均功率、累计放电能量、剩余续航估算。
 - `start` 启动 1 Hz 原生轮询（`generation` 防 stop→start 双线程发布）；`stop` 停轮询；`dispatch("battery")` 立即读一次。
+- 能量积分步长跟着 `poll_interval_s` 走（`BatteryPower(max_gap_s=周期 × 2)`），不是写死的小常量：轮询周期可在 0.2–5 s 之间配，用固定步长卡 1 Hz 的相邻样本会把每一拍都判成断流，累计能量、平均功率、续航就永远是空的。超过两倍周期的间隔才算真断流，那一段不参与积分。
+- 一次 `1002/5` 最长 1.5 s，`stop` 只等 1 s：读到一半被 `stop` 或下一次 `start` 顶掉时，这一拍既不写回快照也不发布，避免「已经报 idle 还在发样本」。
 - 单位按官方 `BatteryDataValue.msg`（10 mV / 10 mA / 10 mAh）换算；放电电流为负。1002/5 的 Items 键名在供应商文档与现有代码中均未记录，用候选键名表解析并在 payload 输出 `unmapped_fields`，真机按实际返回补候选键即可，不改插件层。
 - M20 额定 Wh 未提供，**不编造**：只有 config.yaml 显式配置 `capacity_wh` 且窗口满 180 秒才输出 `remaining_runtime_minutes`，否则为 null。包电压上下限可选配置。
 - 读失败或字段未映射：派生值为 null、`fresh=false`、`ready=false`，保留已累计放电能量，`error` 给出截断原因；原生 `request` 抛错会记到 `native.last_error`。
