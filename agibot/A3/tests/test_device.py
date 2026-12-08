@@ -2996,6 +2996,35 @@ class RpcDispatchTests(unittest.TestCase):
         (url, _), = self.transport.calls_to("MotionControlMotionService", "EnableArmCompliance")
         self.assertIn("10.42.10.12:56322", url)
 
+    def test_arm_compliance_accepts_vendor_success_with_code_one(self):
+        arm = find_plugin(self.plugins, "arm_control")
+        service = "MotionControlMotionService"
+        for action, method, state in (
+            ("compliance_enable", "EnableArmCompliance", "enabled"),
+            ("compliance_disable", "DisableArmCompliance", "disabled"),
+            ("compliance_check", "CheckArmCompliance", "enabled"),
+            ("compliance_check", "CheckArmCompliance", "disabled"),
+        ):
+            with self.subTest(method=method, state=state):
+                reply = {"header": {"code": "1", "msg": state}, "state": "CommonState_SUCCESS"}
+                self.transport.responses[f"{service}/{method}"] = reply
+                self.assertEqual(arm.dispatch(action, {}), reply)
+
+    def test_arm_compliance_still_rejects_ambiguous_or_failed_code_one(self):
+        arm = find_plugin(self.plugins, "arm_control")
+        service = "MotionControlMotionService"
+        for action, method, message, state in (
+            ("compliance_check", "CheckArmCompliance", "enabled", "CommonState_FAILURE"),
+            ("compliance_check", "CheckArmCompliance", "unknown", "CommonState_SUCCESS"),
+            ("compliance_disable", "DisableArmCompliance", "enabled", "CommonState_SUCCESS"),
+        ):
+            with self.subTest(method=method, message=message, state=state):
+                self.transport.responses[f"{service}/{method}"] = {
+                    "header": {"code": "1", "msg": message}, "state": state,
+                }
+                with self.assertRaises(device.RpcError):
+                    arm.dispatch(action, {})
+
     # -- ADU controlled_spatial (mapping + navigation + relocalization + map query) --
 
     def _localized_spatial(self, map_id):
@@ -4177,6 +4206,23 @@ class MirrorStreamTests(unittest.TestCase):
         payload = json.loads(out.data)
         self.assertEqual(payload["name"], ["left_shoulder_pitch_joint"])
         self.assertEqual(self.nodes.snapshot("arm_state")["position"], [0.1])
+
+    def test_teach_reads_arm_feedback_independently_of_mirror(self):
+        teach = find_plugin(self.plugins, "teach")
+        callbacks = [callback for topic, callback in self.nodes.robot.subscriptions
+                     if topic == "/motion/control/arm_joint_state"]
+        self.assertIn(teach.feedback, callbacks)
+        self.assertNotEqual(self._callback("/motion/control/arm_joint_state"), teach.feedback)
+        msg = FakeMsg()
+        msg.name = list(reversed(teach.names))
+        msg.position = [0.01 * index for index in reversed(range(len(teach.names)))]
+        msg.position[msg.name.index("right_shoulder_roll_joint")] = -0.1
+        msg.header.stamp.sec = 100
+        msg.header.stamp.nanosec = 0
+        teach_callback = callbacks[callbacks.index(teach.feedback)]
+        teach_callback(msg)
+        self.assertEqual(teach.fresh(), list(reversed(msg.position)))
+        self.assertEqual(self.nodes.core.publishers["/test_ns/arm_state"].published, [])
 
     def test_battery_and_estop_cached_state_republish_is_limited_to_1hz(self):
         timers = self.nodes.robot.timers

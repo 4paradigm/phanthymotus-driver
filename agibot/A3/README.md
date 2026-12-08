@@ -20,7 +20,7 @@ A3 Ultra 3.3 的运控话题通过 HDU `10.42.10.10:11811` 和 MDU `10.42.10.12:
 
 在真机首次使用前，由机器人 master 核对控制模式、回起点速度和加速度，并按现有控臂流程停止 MDU 的 motion_player。可先在机器人 ROS 环境运行 `ros2 topic hz /motion/control/arm_joint_state` 和 `ros2 topic echo --once /motion/control/arm_joint_state`，检查频率、时间戳与双臂 14 个关节名称。
 
-`CheckArmCompliance` 在这台 A3 Ultra 上通过 `header.msg` 返回状态。已实测关闭值为 `disabled`，配置的开启值 `enabled` 仍需在现场录制时确认。通用 RPC 成功码本身不能证明柔顺已关闭。其他固件可通过 `plugins.teach` 的 `compliance_field`、`compliance_on_value`、`compliance_off_value` 设置映射；未知回读会报错。
+`CheckArmCompliance` 在这台 A3 Ultra 上通过 `header.msg` 返回 `enabled` 或 `disabled`。AimDK 3.3 的柔顺接口允许在 `state` 为 `CommonState_SUCCESS` 且状态文字符合对应操作时返回 `header.code = "1"`。关闭柔顺仍以查询回读为准。其他固件可通过 `plugins.teach` 的 `compliance_field`、`compliance_on_value`、`compliance_off_value` 设置映射；未知回读会报错。
 
 画布操作顺序为 `record(name)` → 查看 `status` 进入 `recording` → 手动拖臂 → `save`。按 `play(name)` 开始后，状态依次为 `approaching`、`playing`、`idle`；异步错误在 `status` 中查看。首次验收选择短时、小幅动作。用 `list`、`info(name)`、`delete(name)` 管理持久化目录中的动作。
 
