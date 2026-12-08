@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
+import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -13,6 +17,32 @@ from agibot.A3 import jazzy_relay
 
 
 class JazzyRelayPreflightTests(unittest.TestCase):
+    def test_localization_relay_preserves_vendor_frame_and_timestamp(self):
+        msg = SimpleNamespace(
+            child_frame_id="base", header=SimpleNamespace(frame_id="map", stamp=SimpleNamespace(sec=17, nanosec=4)),
+            pose=SimpleNamespace(pose=SimpleNamespace(
+                position=SimpleNamespace(x=2.0, y=3.0, z=0.8),
+                orientation=SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0))))
+        qos = object()
+        calls = {}
+
+        def subscribe(msg_type, topic, callback, profile):
+            calls.update(topic=topic, profile=profile)
+            callback(msg)
+
+        node = SimpleNamespace(create_subscription=subscribe, destroy_node=lambda: None)
+        rclpy = SimpleNamespace(init=lambda: None, create_node=lambda _: node,
+                                spin=lambda _: None, try_shutdown=lambda: None)
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ), patch.dict(sys.modules, {
+                "rclpy": rclpy, "rclpy.qos": SimpleNamespace(qos_profile_sensor_data=qos),
+                "nav_msgs.msg": SimpleNamespace(Odometry=object)}):
+            path = Path(folder) / "localization.json"
+            jazzy_relay._relay_localization("/vendor/dds.xml", "host:11811", path)
+            self.assertEqual(calls, {"topic": "/slam/localization/odometry", "profile": qos})
+            self.assertEqual(json.loads(path.read_text())[1:], ["map", 17, 4, 2, 3, 0, 0, 0, 1, "base", 0.8])
+            self.assertEqual(os.environ["ROS_DOMAIN_ID"], "232")
+            self.assertEqual(os.environ["ROS_DISCOVERY_SERVER"], "host:11811")
+
     def test_image_dependencies_are_imported_and_reported(self):
         calls = []
         cv2 = SimpleNamespace(
@@ -40,3 +70,45 @@ class JazzyRelayPreflightTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MapCloudGateTests(unittest.TestCase):
+    def test_projection_runs_only_while_spatial_map_is_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            control = Path(tmp) / "active_streams"
+            with patch.object(jazzy_relay, "_control_file", str(control)):
+                self.assertFalse(jazzy_relay._map_cloud_active())
+                control.write_text("head_color\n", encoding="utf-8")
+                self.assertFalse(jazzy_relay._map_cloud_active())
+                control.write_text("head_color\nmap_cloud\n", encoding="utf-8")
+                self.assertTrue(jazzy_relay._map_cloud_active())
+
+
+def test_record_profiles_are_clamped_and_expire(tmp_path, monkeypatch):
+    path = tmp_path / "hq_request.json"
+    monkeypatch.setattr(jazzy_relay, "_hq_file", str(path))
+    path.write_text(json.dumps({
+        "expires_at": 2000.0,
+        "streams": {
+            "chest_front_d457_rgb": {"max_dimension": 1280, "quality": 500, "fps": 15},
+            "not_a_camera": {"max_dimension": 640},
+        },
+    }))
+    profiles = jazzy_relay._read_profiles(now=1000.0)
+    assert profiles == {"chest_front_d457_rgb": {"max_dimension": 1280, "fps": 15.0}}
+    assert jazzy_relay._read_profiles(now=3000.0) == {}  # expired
+
+
+def test_record_profile_defaults_and_bad_files(tmp_path, monkeypatch):
+    path = tmp_path / "hq_request.json"
+    monkeypatch.setattr(jazzy_relay, "_hq_file", str(path))
+    assert jazzy_relay._read_profiles() == {}  # missing file
+    path.write_text("{not json")
+    assert jazzy_relay._read_profiles() == {}
+    path.write_text(json.dumps({"expires_at": None, "streams": {}}))
+    assert jazzy_relay._read_profiles() == {}
+    assert jazzy_relay._profile_or_default({}, "chest_front_d457_rgb") == {
+        "max_dimension": jazzy_relay.DEFAULT_MAX_DIMENSION,
+        "quality": jazzy_relay.DEFAULT_QUALITY,
+        "fps": jazzy_relay.DEFAULT_FPS,
+    }

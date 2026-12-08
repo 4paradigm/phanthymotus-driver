@@ -15,6 +15,8 @@ from .device import HeliosJoints
 from .battery import HeliosBattery
 from .head import HeliosHead
 from .camera import HeliosCamera
+from .imu import HeliosImu
+from .odometry import HeliosOdometry, chassis_feedback
 
 
 def main():
@@ -27,9 +29,13 @@ def main():
     rclpy.init(context=context, domain_id=int(os.environ.get("ROS_DOMAIN_ID", "42")))
     executor = SingleThreadedExecutor(context=context)
     ros2 = SimpleNamespace(ctx_core=context, executor_core=executor)
-    plugins = [HeliosJoints(config, resolve_namespace(config), ros2),
-               HeliosBattery(config, resolve_namespace(config), ros2),
-               HeliosCamera(config, resolve_namespace(config), ros2),
+    namespace = resolve_namespace(config)
+    chassis = chassis_feedback(config)
+    plugins = [HeliosJoints(config, namespace, ros2),
+               HeliosBattery(config, namespace, ros2, client=chassis["batteries"]),
+               HeliosCamera(config, namespace, ros2),
+               HeliosImu(config, namespace, ros2),
+               HeliosOdometry(config, namespace, ros2, client=chassis["speed_feedback"]),
                HeliosHead(config)]
     bundle = DriverBundle(plugins)
     port = int(config["mcp_port"])
