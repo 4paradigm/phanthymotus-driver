@@ -550,4 +550,7 @@ def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    if config.get("ptz_state", {}).get("enabled") is True:
+        from ptz_state import build as build_ptz_state
+        plugins.append(build_ptz_state(nodes, namespace, config["ptz_state"]))
     return plugins

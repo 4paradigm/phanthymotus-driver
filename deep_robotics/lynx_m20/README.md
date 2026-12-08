@@ -41,3 +41,7 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 ## 验证状态
 
 机器人目前还没到位。协议编解码、能力契约、配置和 Python 语法已在开发机验证；Fast DDS 发现、真实状态机、速度方向、选配件存在性、充电及 Pro 导航仍需真机验真。首次联调前请确认系统版本为 V1.1.8、外接主机接入 `10.21.31.x` 或 `10.21.33.x` 网段，并确保没有与 `planner` 或 `charge_manager` 并发发布 `/NAV_CMD`。
+
+## 云台状态（ptz_state）
+
+独立只读 Sensor；按需 GET /ISAPI/PTZCtrl/channels/{id}/status，返回实际原始位置与接收时间；每次重新查询，不复用过期值。角度尺度、光学倍率、运动状态、预置位尚未验证，标准字段 null，失败标 unavailable。无任何 PUT，默认禁用；与 ptz 共用 hikvision_client.py，状态卡不占控制权。
