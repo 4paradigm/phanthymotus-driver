@@ -4,3 +4,5 @@ ros_namespace: primebot_q1
 ros:
   robot_domain_id: 0
   core_domain_id: 42
+  # An optional, independently verified physical head contact-level source.
+  head_contact_topic: null

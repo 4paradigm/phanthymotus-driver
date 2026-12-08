@@ -16,7 +16,7 @@ RESTART_DELAY_S = 5
 class BatteryCard:
     PREFIX = "battery"
 
-    def __init__(self, namespace, ros, robot_domain):
+    def __init__(self, namespace, ros, robot_domain, touch=None):
         self.topic = f"/{namespace}/{self.PREFIX}"
         self.output = [{"topic": self.topic, "format": "data/json"}]
         self.node = Node("primebot_q1_battery", context=ros.ctx_core)
@@ -26,6 +26,7 @@ class BatteryCard:
         self.latest = None
         self.active = True
         # Fast DDS profiles are process-wide. Only the vendor reader uses the physical LAN.
+        self.touch = touch
         self.robot_domain = robot_domain
         self.mp = multiprocessing.get_context("spawn")
         self.stopping = self.mp.Event()
@@ -53,7 +54,9 @@ class BatteryCard:
 
     def spawn_reader(self):
         self.receiver, sender = self.mp.Pipe(duplex=False)
-        self.reader = self.mp.Process(target=read_robot, args=(self.robot_domain, sender, self.stopping),
+        topic = self.touch.contact_topic if self.touch else None
+        self.reader = self.mp.Process(target=read_robot,
+                                      args=(self.robot_domain, sender, self.stopping, self.touch is not None, topic),
                                       daemon=True)
         self.reader.start()
         sender.close()
@@ -100,9 +103,17 @@ class BatteryCard:
             try:
                 try:
                     while self.receiver.poll():
-                        self.latest = self.receiver.recv()
+                        frame = self.receiver.recv()
+                        if len(frame) == 2:
+                            self.latest = frame
+                        elif self.touch is not None:
+                            try:
+                                self.touch.receive(*frame)
+                            except Exception as exc:
+                                self.touch.reader_closed(str(exc), frame[0])
                 except EOFError:
-                    pass
+                    if self.touch is not None:
+                        self.touch.reader_closed()
                 if (not self.reader.is_alive()
                         and time.monotonic() - self.reader_started >= RESTART_DELAY_S):
                     print(f"[q1] battery reader exited ({self.reader.exitcode}); restarting", flush=True)
