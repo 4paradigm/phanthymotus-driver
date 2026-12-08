@@ -550,4 +550,7 @@ def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
+    if config.get("depth_camera", {}).get("enabled") is True:
+        from depth_camera import build as build_depth_camera
+        plugins.append(build_depth_camera(nodes, namespace, config["depth_camera"]))
     return plugins
