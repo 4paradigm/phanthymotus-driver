@@ -17,7 +17,7 @@
 
 在画布绑定这两张卡。用 `start_mapping(map_name)` 开始手动建图，沿途用 `tag_place(name)` 记录位置，`stop_mapping` 保存地图。用 `list_maps` 查看机载目录，`load_map(map_name)` 加载并定位。控制卡只允许删除本卡创建且底盘当前未使用的地图。
 
-`navigate_to_tag(tag_name)` 和 `navigate_to_pose(x, y, yaw)` 使用原厂自由导航。位置单位为米，朝向为弧度。省略 speed 和 mode 时由底盘规划绕障；显式 mode=0 使用同一行为。指定绝对速度或遇障停车模式会返回错误。导航回执带有 action_id，Core 通过 ACP 等待终态。pause_nav 取消当前原厂任务并保留目标，resume_nav 向同一目标重新规划，沿用原 action_id；stop_nav 结束整个任务。
+`navigate_to_tag(tag_name)` 和 `navigate_to_pose(x, y, yaw)` 使用原厂自由导航。按坐标导航须传齐三个数值，位置单位为米，朝向为弧度。省略 speed 和 mode 时由底盘规划绕障；显式 mode=0 使用同一行为。指定绝对速度或遇障停车模式会返回错误。导航回执带有 action_id，Core 通过 ACP 等待终态。pause_nav 取消当前原厂任务并保留目标，resume_nav 向同一目标重新规划，沿用原 action_id；stop_nav 结束整个任务。
 
 地图卡用 `select_map` 预览已存地图，选择预览图不切换底盘地图。监控页显示原厂 PCD 或按地图坐标转换的二维占据栅格。建图时预览跟随新图。通过 `record_cloud(map_name)`、`stop_record_cloud` 和 `save_cloud` 可录制或保存本地预览点云。仅在本地录制的点云可以选择和显示；底盘定位使用通过建图流程创建的原厂地图。
 

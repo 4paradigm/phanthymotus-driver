@@ -43,6 +43,7 @@ def definition():
         "mode": {"type": "integer", "description": "Omit or use 0 for automatic detour; stop-on-obstacle is unsupported"},
         "stall_timeout": {"type": "number", "description": "Seconds without movement before declaring timeout (default 90)"},
     })
+    schema["x-action-params"]["navigate_to_pose"]["required"] = ["x", "y", "yaw"]
     schema["x-resource"] = "base"
     schema["x-completion"] = {"actions": ["navigate_to_tag", "navigate_to_pose"], "timeout": 180}
     return tool("controlled_spatial", "actuator",
@@ -160,7 +161,6 @@ class ControlledSpatial:
         if "speed" in args or args.get("mode", 0) != 0:
             raise ValueError("VMR free navigation supports automatic detour (mode=0) and chassis-managed speed only")
         tag = args.get("tag_name")
-        coords = {k: float(args.get(k, 0)) for k in ("x", "y", "yaw")}
         if action == "navigate_to_tag":
             if not tag:
                 raise ValueError("tag_name is required")
@@ -169,6 +169,10 @@ class ControlledSpatial:
             if not row:
                 return {"error": f"Tag '{tag}' not found", "available": [t["name"] for t in self.tags(name)]}
             coords = dict(row)
+        else:
+            if not {"x", "y", "yaw"}.issubset(args):
+                raise ValueError("navigate_to_pose requires x, y and yaw")
+            coords = {k: float(args[k]) for k in ("x", "y", "yaw")}
         timeout = float(args.get("stall_timeout", 90))
         if not all(map(math.isfinite, (*coords.values(), timeout))) or timeout <= 0:
             raise ValueError("Coordinates must be finite and stall_timeout must be positive")

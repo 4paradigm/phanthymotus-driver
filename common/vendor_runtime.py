@@ -324,15 +324,13 @@ def make_handler(bundle_getter: Callable[[], DriverBundle], server_name: str, dr
                     if result is None:
                         error(-32601, f"Unknown tool: {name}")
                     else:
-                        written = False
                         try:
                             ok({"content": [{"type": "text", "text": json.dumps(jsonable(result), ensure_ascii=False)}]})
-                            written = True
                         finally:
-                            # Some cards also need notification to clean up a failed write.
+                            # Notify even if writing the response failed; the
+                            # card decides what an unconfirmed reply means.
                             for value in marked:
-                                if written or not getattr(type(value), "require_written_response", False):
-                                    bundle.action_response_sent(value)
+                                bundle.action_response_sent(value)
                 else:
                     error(-32601, f"Method not found: {method}")
             except (TypeError, ValueError) as exc:

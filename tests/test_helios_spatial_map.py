@@ -77,6 +77,7 @@ def test_g1_card_contracts(g1_spatial):
         params = expected["inputSchema"]["x-action-params"][action]["params"]
         if "stall_timeout" not in params:
             params.append("stall_timeout")
+    assert control["inputSchema"]["x-action-params"]["navigate_to_pose"].pop("required") == ["x", "y", "yaw"]
     assert control == expected
 
 
@@ -343,7 +344,7 @@ def test_fast_navigation_waits_for_mcp_response(vmr_sensor, mcp_http, acp_posts,
     monkeypatch.setattr(vmr_sensor, "_finish_navigation", finished)
     monkeypatch.setattr(handler, "send_json", send_after_release)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        reply = pool.submit(call, "navigate_to_pose", x=1)
+        reply = pool.submit(call, "navigate_to_pose", x=1, y=0, yaw=0)
         try:
             assert writing.wait(4) and terminal.wait(4)
             # Drain callbacks already scheduled while the response is held.
@@ -372,7 +373,7 @@ def test_failed_mcp_write_does_not_publish_navigation(vmr_sensor, mcp_http, acp_
     monkeypatch.setattr(vmr_sensor, "_finish_navigation", finish)
     monkeypatch.setattr(handler, "send_json", broken_write)
     with pytest.raises(RemoteDisconnected):
-        call("navigate_to_pose", x=1)
+        call("navigate_to_pose", x=1, y=0, yaw=0)
     assert finished.wait(4)
     vmr_sensor._callbacks.submit(lambda: None).result(timeout=3)
     assert acp_posts.empty()
@@ -385,14 +386,14 @@ class ClientConfig: pass
 def init_client(config):
     os.write(1, b'vendor telemetry stdout\\n')
     os.write(2, b'vendor telemetry stderr\\n')
-    raise RuntimeError('map service is offline')
+    raise RuntimeError('map service is offline\\n' + 'x' * 300 + 'tail')
 """)
     bundle = DriverBundle([sensor])
     bundle.dispatch("controlled_spatial", {"action": "start"})
     wait_for(lambda: sensor.payload()["state"] == "unavailable")
-    assert bundle.dispatch(sensor.PREFIX, {"action": "info"})["startup_error"] == "map service is offline"
+    assert bundle.dispatch(sensor.PREFIX, {"action": "info"})["startup_error"] == "map service is offline\n" + "x" * 300 + "tail"
     out, err = capfd.readouterr()
-    assert "map service is offline" in out
+    assert r"map service is offline\n" in out and "tail" not in out
     assert "vendor telemetry" not in out + err
 
 
@@ -408,6 +409,23 @@ def test_stopping_disconnected_recording_preserves_buffer(vmr_sensor):
     with sensor.cloud_path("survey").open("rb") as cloud:
         assert read_pcd(cloud)
     assert bundle.dispatch(sensor.PREFIX, {"action": "start"})["recording"] is False
+
+
+def test_navigation_requires_complete_pose(vmr_sensor, mcp_http, acp_posts, monkeypatch):
+    control, _ = mcp_http
+    control("start")
+    wait_for(lambda: vmr_sensor.payload()["state"] == "online")
+    commands = Mock(wraps=vmr_sensor.command)
+    monkeypatch.setattr(vmr_sensor, "command", commands)
+    origin = {"x": 0, "y": 0, "yaw": 0}
+    for missing in origin:
+        partial = {k: v for k, v in origin.items() if k != missing}
+        assert "requires x, y and yaw" in control("navigate_to_pose", **partial)["error"]
+    assert "requires x, y and yaw" in control("navigate_to_pose")["error"]
+    assert not any(call.args[0] == "navigate" for call in commands.call_args_list)
+    assert control("navigate_to_pose", **origin)["target_pose"] == origin
+    assert control("stop_nav") == {"status": "stopped"}
+    assert acp_posts.get(timeout=4)[1]["status"] == "cancelled"
 
 
 def test_g1_navigation_workflow(vmr_sensor, acp_posts, mcp_http):
@@ -430,18 +448,18 @@ def test_g1_navigation_workflow(vmr_sensor, acp_posts, mcp_http):
     assert control("resume_nav") == {"status": "resumed"}
     assert control("stop_nav") == {"status": "stopped"}
     outcome(first, "cancelled")
-    second = control("navigate_to_pose", x=1)
+    second = control("navigate_to_pose", x=1, y=0, yaw=0)
     assert second["target_pose"] == {"x": 1, "y": 0, "yaw": 0}
     assert outcome(second, "completed")["pose"]["x"] == 0
-    failed = control("navigate_to_pose", x=3)
+    failed = control("navigate_to_pose", x=3, y=0, yaw=0)
     assert outcome(failed, "error")["error"] == "no route"
-    stuck = control("navigate_to_pose", x=2, stall_timeout=.1)
+    stuck = control("navigate_to_pose", x=2, y=0, yaw=0, stall_timeout=.1)
     assert "stall_timeout" in outcome(stuck, "error")["error"]
-    old = control("navigate_to_pose", x=2)
-    new = control("navigate_to_pose", x=1)
+    old = control("navigate_to_pose", x=2, y=0, yaw=0)
+    new = control("navigate_to_pose", x=1, y=0, yaw=0)
     outcome(old, "cancelled")
     outcome(new, "completed")
-    live = control("navigate_to_pose", x=2)
+    live = control("navigate_to_pose", x=2, y=0, yaw=0)
     sensor._process.kill()
     sensor._process.wait(timeout=3)
     sensor._tick()

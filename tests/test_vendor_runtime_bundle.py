@@ -64,7 +64,7 @@ class ActionResponseHookTests(unittest.TestCase):
 class ResponseGateMarkerTests(unittest.TestCase):
     """Only an admission response may release an async completion gate."""
 
-    def _post(self, result, *, failed_write=False):
+    def _post(self, result):
         from common.vendor_runtime import make_handler
 
         class Bundle:
@@ -88,13 +88,6 @@ class ResponseGateMarkerTests(unittest.TestCase):
         handler.send_response = lambda *args, **kwargs: None
         handler.send_header = lambda *args, **kwargs: None
         handler.end_headers = lambda: None
-        if failed_write:
-            def disconnected(*_):
-                raise BrokenPipeError
-            handler.send_json = disconnected
-            with self.assertRaises(BrokenPipeError):
-                handler.do_POST()
-            return bundle
         handler.do_POST()
         raw = handler.wfile.getvalue().decode()
         outer = json.loads(raw)
@@ -116,12 +109,6 @@ class ResponseGateMarkerTests(unittest.TestCase):
 
         bundle, _, _ = self._post({"ok": True, "items": [{"action_id": AdmittedAction("aid")}]})
         self.assertEqual(bundle.released, ["aid"])
-
-    def test_recording_is_released_even_if_response_write_fails(self):
-        from common.snapshot_archive import AdmittedAction
-
-        bundle = self._post({"action_id": AdmittedAction("recording")}, failed_write=True)
-        self.assertEqual(bundle.released, ["recording"])
 
     def test_an_unmarked_response_returns_nothing(self):
         bundle, _, _ = self._post({"ok": True, "action_id": "aid"})

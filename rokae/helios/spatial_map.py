@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
 from urllib.parse import quote, unquote, urlsplit
@@ -24,7 +25,6 @@ from . import spatial_cloud
 class NavigationId(str):
     """A wire-format string whose terminal result is released after the MCP reply."""
     response_mark = "helios_navigation"
-    require_written_response = True
 
     def __init__(self, value):
         self.terminal = Future()
@@ -155,7 +155,7 @@ class HeliosSpatialMap:
                         continue
                     self._sample_count += int(data.get("localization") is not None)
                     if data["state"] == "unavailable" and self._data["state"] != "unavailable":
-                        print(f"[helios] spatial VMR unavailable: {data.get('message')}", flush=True)
+                        print(f"[helios] spatial VMR unavailable: {data['message'][:256]!r}", flush=True)
                     self._data = data
                     self._last_read = time.monotonic()
 
@@ -165,7 +165,8 @@ class HeliosSpatialMap:
             self._navigation = None
 
     def response_sent(self, action_id):
-        if isinstance(action_id, NavigationId):
+        # The runtime calls this hook in finally, including while a failed write unwinds.
+        if isinstance(action_id, NavigationId) and sys.exc_info()[0] is None:
             action_id.terminal.add_done_callback(
                 lambda done: self._callbacks.submit(asyncio.run, self._completion.send(done.result())))
 
