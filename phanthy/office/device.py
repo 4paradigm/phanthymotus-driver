@@ -76,6 +76,12 @@ class VisitorBadgePlugin:
         schema["properties"]["action"]["oneOf"] = [{"const": a, "title": t} for a, t in _ACTION_TITLES.items()]
         # A first print may also install the front desk (a few minutes).
         schema["x-completion"] = {"actions": ["print"], "timeout": int(self._print_timeout_s) + 300}
+        # Every action runs on the front-desk PC (its Edge and its printer), so
+        # that PC is this tool's one channel. Undeclared, agent-core treats the
+        # tool as exclusive against everything: on U1 each list/print sat behind
+        # the robot's own speech (median 7.4 s for a list whose own work takes
+        # 3.7 s). Declared, it waits only for another front-desk job.
+        schema["x-resource"] = "frontdesk_pc"
         definition = tool(self.PREFIX, "actuator",
                           "前台访客贴打印：查询今天的未入场访客，并在前台打印机上打印访客贴。", schema)
         definition["configSchema"] = {

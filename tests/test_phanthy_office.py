@@ -68,6 +68,9 @@ def test_card_contract():
     assert definition["name"] == "visitor_badge" and definition["type"] == "actuator"
     schema = definition["inputSchema"]
     assert schema["x-completion"]["actions"] == ["print"]
+    # The front-desk PC is the one channel: list/print must not wait on the
+    # robot's speech, and must not overlap each other.
+    assert schema["x-resource"] == "frontdesk_pc"
     assert set(schema["x-action-params"]) >= {"list", "print"}
     # Detect is the settings dialog's 检测 button, not a card action: listed, it
     # showed in the action dropdown and was offered to the agent.
