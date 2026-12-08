@@ -7,6 +7,9 @@ import json
 import threading
 import time
 
+import loco_servo_spec
+from loco_servo_plugin import M20LocoServoPlugin
+
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
 
@@ -412,6 +415,10 @@ class M20MotionPlugin:
     def start(self): pass
     def stop(self): self.nodes.stop_velocity()
     def dispatch(self, action, args):
+        servo = getattr(self.nodes, "loco_servo", None)
+        if servo is not None and action in self.ACTIONS:
+            # 显式指令（人/LLM）优先于运行中的策略流：先让 loco_servo 停流。
+            servo.pause_for_explicit_command(reason=f"motion.{action}")
         try:
             return self._dispatch(action, args)
         except Exception as exc:
@@ -549,5 +556,13 @@ class M20ProNavigationPlugin:
 def build_plugins(config, namespace, ros2):
     nodes = M20Nodes(config, namespace, ros2)
     plugins = [M20StatePlugin(nodes), M20MotionPlugin(nodes), M20MotionEventsPlugin(nodes), M20ChargePlugin(nodes), M20DevicePlugin(nodes)]
+    cards_cfg = config.get("plugins", {})
+    if cards_cfg.get("loco_servo", {}).get("enabled", False):
+        servo = M20LocoServoPlugin(nodes, ros2=ros2)
+        nodes.loco_servo = servo  # motion/navigation 用它做显式指令仲裁
+        plugins.append(servo)
+        print("[bundle] M20LocoServoPlugin loaded", flush=True)
+    else:
+        print("[bundle] M20LocoServoPlugin skipped: disabled in config", flush=True)
     if nodes.is_pro: plugins.append(M20ProNavigationPlugin(nodes))
     return plugins
