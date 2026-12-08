@@ -36,8 +36,10 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 
 独立 sensor 卡 `joints`，把已有 ROS2 `/JOINTS_DATA`（`JointsData`）的 16 关节样本扁平成顶层标量，不控制关节。
 
-- payload：`joint_00_*` 至 `joint_15_*` 的位置 / 速度 / 力矩 / 电机温度 / 驱动温度，全部顶层标量（`data/json`）；`joint_count`、`usable_joints`、`ready` 报有效性。
-- 收不到 `/JOINTS_DATA` 或缺关节时 `ready=false`、缺失字段为 null，不虚构关节数据。**首帧之前返回不可用样本**（`joint_count=0`、`usable_joints=0`、`ready=false`），而不是只给 `state`/`topic_out`——否则消费端分不清「还没收到样本」与「响应损坏」。
+- payload：`joint_00_*` 至 `joint_15_*` 的位置 / 速度 / 力矩 / 电机温度 / 驱动温度，全部顶层标量（`data/json`）；`joint_count`、`extra_joints`、`usable_joints`、`ready` 报有效性。
+- `joint_count` 是**实际收到**的条数，不截断：收到 17 条就报 17，`extra_joints=1`，`ready=false`。固定 16 槽之外多出来的关节只计数、不生成 `joint_XX_*` 字段，消费端按 `min(joint_count, 16)` 遍历。把 17 条截成 16 条再判 ready，等于把「关节数和预期不一致」这件事藏起来。
+- `ready` 要求**收到条数**和 `usable_joints` 都严格等于 `expected_joints`——多一个少一个都不 ready。
+- 收不到 `/JOINTS_DATA` 或缺关节时 `ready=false`、缺失字段为 null，不虚构关节数据。**首帧之前返回不可用样本**（`joint_count=0`、`extra_joints=0`、`usable_joints=0`、`ready=false`），而不是只给 `state`/`topic_out`——否则消费端分不清「还没收到样本」与「响应损坏」。
 - 未知 action 返回 `null`（运行时报 Unknown tool），不会被当成一次成功读取（打错字不会拿到上一次的缓存）。
 - `expected_joints` 在 `__init__` 校验，必须是**整数**且在 `[1, 16]`，越界或非整数（如 `15.9`）抛 `ValueError`、不 clamp——静默截断会把「期望 16 关节」悄悄改成 15。
 - 该 tool 由独立 `M20JointsPlugin` 声明，不再由 `M20StatePlugin` 重复声明；ROS2 订阅与发布仍走原有共享节点。
