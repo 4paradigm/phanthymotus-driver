@@ -32,6 +32,17 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
+## loco_servo 卡（连续底盘速度输入）
+
+独立 actuator 卡 `loco_servo`，给导航策略 / VLA 用的 `motus.control/1` twist 流；普通走动仍用 `motion` 卡。
+
+- **输入**：`topic_in: control/velocity`，话题由 `start` 的 `input_topic` 指定，约定 `motus.control/1` twist 六维 `[vx, vy, vz, wx, wy, wz]`。descriptor 在 `info().control_interface` 声明。
+- **速度空间**：M20 原生 Cmd=21 是归一化轴（X/Y/Yaw ∈ [-1,1]），供应商未提供实测 m/s 标定，因此 descriptor 用 `normalised` 单位、vz/wx/wy 锁零，**不虚构 SI 速度**。加速度步长是保守估计，需真机标定。
+- **安全**：`dry_run` 默认 `true`（只检查计数、不驱动底盘）；切实时必须 `config {"dry_run": false, "confirm": true}` 显式确认。静默 0.5 s（`velocity_command_timeout`）由共享 `ControlSink` 看门狗触发 `_hold`，经现有流控重复发零帧停止；连续多次静默升级为 abort。
+- **仲裁**：`x-resource: ["base"]`。motion / navigation 在飞行中拒绝 `start`；反向由 `M20MotionPlugin.dispatch` 在执行显式指令前调用 `pause_for_explicit_command` 先停流——显式指令优先于运行中的策略流。
+- `start` 返 `{"state": "ready", "input": ..., "dry_run": ...}`；`stop` 返 `{"state": "idle"}` 并释放订阅；`pause`/`resume` 保留订阅只停流。
+- 注册守卫：`config.yaml` 的 `plugins.loco_servo.enabled`。
+
 ## 型号边界
 
 默认 `model_variant: standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。
