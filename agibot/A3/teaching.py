@@ -15,6 +15,8 @@ from uuid import uuid4
 
 class Teach:
     MAX_TRAJECTORY_S = 600
+    MAX_TRAJECTORY_POINTS = MAX_TRAJECTORY_S * 120 + 1
+    MAX_FEEDBACK_GAP_NS = 30_000_000
     COMPLETION_TIMEOUT_S = 750
 
     def __init__(self, nodes, config, joints, limits, limit_for, motion_gate, tool, schema, notify):
@@ -94,8 +96,10 @@ class Teach:
             raise ValueError("invalid joint positions")
 
     def feedback(self, msg):
-        now = time.monotonic()
+        now = time.monotonic_ns()
         with self.sample_lock:
+            if self.sample_error:
+                return
             try:
                 if len(msg.name) != len(set(msg.name)) or len(msg.position) != len(msg.name):
                     raise ValueError("invalid joint layout")
@@ -105,18 +109,24 @@ class Teach:
                 else:
                     pose = [mapping[f"arm_joint_{index}"] for index in range(len(self.names))]
                 self.validate_pose(pose)
-                stamp = msg.header.stamp.sec + msg.header.stamp.nanosec / 1e9
-                if stamp <= 0 or self.sample and stamp <= self.sample[1]:
+                stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+                previous = self.sample
+                if stamp <= 0 or previous and stamp <= previous[1]:
                     return
-                self.sample = now, stamp, pose
                 if self.frames is not None:
-                    if not self.frames:
+                    if self.frames:
+                        gap = max(stamp - previous[1], now - previous[0])
+                        if gap > self.MAX_FEEDBACK_GAP_NS:
+                            raise ValueError(f"arm feedback gap {gap / 1e6:.2f} ms exceeds 30 ms")
+                    else:
                         self.origin = stamp
-                    elapsed = stamp - self.origin
-                    if elapsed >= len(self.frames) * 0.01 - 0.001:
-                        if elapsed > len(self.frames) * 0.01 + 0.009 or elapsed > self.MAX_TRAJECTORY_S:
-                            raise ValueError("recording cadence or duration exceeded")
-                        self.frames.append([elapsed, pose])
+                    elapsed = (stamp - self.origin) / 1_000_000_000
+                    if elapsed > self.MAX_TRAJECTORY_S:
+                        raise ValueError("recording duration exceeded")
+                    if len(self.frames) >= self.MAX_TRAJECTORY_POINTS:
+                        raise ValueError("recording point limit exceeded")
+                    self.frames.append([elapsed, pose])
+                self.sample = now, stamp, pose
             except (AttributeError, KeyError, TypeError, ValueError) as exc:
                 self.sample = None
                 if self.frames is not None:
@@ -124,7 +134,8 @@ class Teach:
 
     def fresh(self):
         with self.sample_lock:
-            if self.sample_error or not self.sample or time.monotonic() - self.sample[0] > 0.03:
+            if (self.sample_error or not self.sample
+                    or time.monotonic_ns() - self.sample[0] > self.MAX_FEEDBACK_GAP_NS):
                 raise ValueError(self.sample_error or "arm feedback stale")
             return self.sample[2]
 
@@ -154,7 +165,7 @@ class Teach:
     def validate(self, data):
         frames = data["frames"]
         if (data["joints"] != self.names or data["unit"] != "rad"
-                or not 2 <= len(frames) <= self.MAX_TRAJECTORY_S * 100 + 1
+                or not 2 <= len(frames) <= self.MAX_TRAJECTORY_POINTS
                 or data["points"] != len(frames) or frames[0][0] != 0
                 or data["duration_s"] != frames[-1][0] or frames[-1][0] > self.MAX_TRAJECTORY_S):
             raise ValueError("invalid trajectory metadata")
@@ -165,8 +176,8 @@ class Teach:
                 raise ValueError("invalid time")
             if previous:
                 interval = stamp - previous[0]
-                if not 0 < interval <= 0.03 or any(abs(new-old) > 4 * interval
-                        for new, old in zip(pose, previous[1])):
+                if (interval <= 0 or round(interval * 1_000_000_000) > self.MAX_FEEDBACK_GAP_NS
+                        or any(abs(new-old) > 4 * interval for new, old in zip(pose, previous[1]))):
                     raise ValueError("invalid trajectory timing or speed")
             previous = stamp, pose
 

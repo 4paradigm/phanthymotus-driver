@@ -4,6 +4,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from agibot.A3.teaching import Teach
 
@@ -46,10 +47,13 @@ class TeachTests(unittest.TestCase):
         stamp = 0
         while not self.done.is_set():
             stamp += 10_000_000
-            sec, nanosec = divmod(stamp, 1_000_000_000)
-            self.card.feedback(SimpleNamespace(name=self.names, position=self.pose,
-                header=SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=nanosec))))
+            self.emit_feedback(stamp)
             self.done.wait(.009)
+
+    def emit_feedback(self, stamp):
+        sec, nanosec = divmod(stamp, 1_000_000_000)
+        self.card.feedback(SimpleNamespace(name=self.names, position=self.pose,
+            header=SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=nanosec))))
 
     def publish(self, topic, positions):
         self.pose = list(positions.values())
@@ -88,6 +92,35 @@ class TeachTests(unittest.TestCase):
         self.assertEqual(schema["x-completion"]["actions"], ["record", "play"])
         self.assertGreater(schema["x-completion"]["timeout"], self.card.MAX_TRAJECTORY_S)
         self.assertEqual(schema["x-hooks"]["on_interrupt_motion"], {"action": "abort"})
+
+    def test_recording_keeps_real_timestamps_with_jitter(self):
+        self.done.set()
+        self.feed_thread.join()
+        offsets = [0, 10_800_000, 18_800_000, 30_100_000, 40_000_000, 70_000_000]
+        self.card.frames = []
+        origin = 1_796_708_000_000_000_000
+        with patch("agibot.A3.teaching.time.monotonic_ns", side_effect=offsets):
+            for offset in offsets:
+                self.emit_feedback(origin + offset)
+        self.assertEqual(self.card.sample_error, "")
+        self.assertEqual([frame[0] for frame in self.card.frames],
+                         [offset / 1_000_000_000 for offset in offsets])
+        details = self.card.store(self.card.path("jitter"), self.card.frames, "test")
+        self.assertEqual(details["points"], len(offsets))
+
+    def test_recording_rejects_gaps_in_source_or_delivery(self):
+        self.done.set()
+        self.feed_thread.join()
+        for source_gap, delivery_gap in ((30_000_001, 10_000_000), (10_000_000, 30_000_001)):
+            with self.subTest(source_gap=source_gap, delivery_gap=delivery_gap):
+                self.card.sample = None
+                self.card.sample_error = ""
+                self.card.frames = []
+                with patch("agibot.A3.teaching.time.monotonic_ns", side_effect=[0, delivery_gap]):
+                    self.emit_feedback(1_000_000_000)
+                    self.emit_feedback(1_000_000_000 + source_gap)
+                self.assertIn("exceeds 30 ms", self.card.sample_error)
+                self.assertEqual(len(self.card.frames), 1)
 
     def test_roundtrip(self):
         record_id = self.record()
