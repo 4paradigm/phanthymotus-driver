@@ -177,3 +177,43 @@ class RevisionTests(unittest.TestCase):
         self.assertLess(time.monotonic()-started,.1)
         self.assertEqual([0,1,2],[f['sequence'] for f in result['frames']])
         self.assertTrue(capture.buffer.empty())
+
+    def test_builtin_skill_stop_does_not_block_behind_stalled_start_rpc(self):
+        from cards import BuiltinSkillPlugin
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def call(method, **args):
+            calls.append(method)
+            if method == "skills.start":
+                entered.set()
+                release.wait(2.0)
+                return {"state": "running"}
+            if method == "skills.stop":
+                return {"state": "stopped"}
+            if method == "skills.status":
+                return {"state": "stopped"}
+            return {}
+
+        worker = Mock()
+        worker.call.side_effect = call
+        done = threading.Event()
+        card = BuiltinSkillPlugin(
+            {}, worker, "navigation", "Navigation", MotionGate(),
+            lambda *a: done.set(),
+        )
+        started = card.dispatch("move_to", {"confirm_motion": True, "x": 0.0, "y": 0.0, "yaw": 0.0, "speed": 0.05})
+        self.assertEqual("running", started["state"])
+        self.assertTrue(entered.wait(1.0))
+
+        t0 = time.monotonic()
+        stopped = card.dispatch("stop", {})
+        elapsed = time.monotonic() - t0
+        release.set()
+
+        self.assertLess(elapsed, 0.2)
+        self.assertEqual("idle", stopped["state"])
+        self.assertEqual("cancelling", stopped["physical_state"])
+        self.assertTrue(done.wait(1.0))
+        self.assertIn("skills.stop", calls)

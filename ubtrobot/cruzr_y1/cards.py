@@ -481,38 +481,47 @@ class BuiltinSkillPlugin:
         return instruction
 
     def dispatch(self, action, args):
+        if action in ("stop", "cancel"):
+            with self.lock:
+                self.cancel_requested.set()
+                active, started = self.active, self.started
+            if not active:
+                return {"state": "idle"}
+            if started:
+                try:
+                    out = self.worker.call("skills.stop", action_id=active)
+                except WorkerError as exc:
+                    return {"state": "error", "error": str(exc),
+                            "action_id": active, "physical_state": "unknown",
+                            "terminal_confirmed": False}
+                if action == "cancel":
+                    return out
+            elif action == "cancel":
+                return {"state": "cancelling"}
+            return {"state": "idle", "action_id": active,
+                    "physical_state": "cancelling", "terminal_confirmed": False}
+        if action == "action_status":
+            with self.lock:
+                active, latest = self.active, self.latest
+            if not active:
+                return latest or {"state": "idle"}
+            try:
+                out = self.worker.call("skills.status", action_id=active)
+            except WorkerError as exc:
+                return {"state": "error", "error": str(exc)}
+            with self.lock:
+                if out.get("state") in ("succeeded", "failed", "stopped") and self.active == active:
+                    if self.gate:
+                        self.gate.release(active)
+                    self.active = None
+                self.latest = out
+            return out
         with self.lock:
             try:
                 if action == "start":
                     return {"state": "ready"}
-                if action == "stop":
-                    self.cancel_requested.set()
-                    if not self.active:
-                        return {"state": "idle"}
-                    if self.started:
-                        try:
-                            self.worker.call("skills.stop", action_id=self.active)
-                        except WorkerError as exc:
-                            return {"state": "error", "error": str(exc),
-                                    "action_id": self.active, "physical_state": "unknown",
-                                    "terminal_confirmed": False}
-                    return {"state": "idle", "action_id": self.active,
-                            "physical_state": "cancelling", "terminal_confirmed": False}
                 if action == "info":
                     return {"state": "running" if self.active else "idle", "active": self.active, "latest": self.latest}
-                if action == "cancel":
-                    self.cancel_requested.set()
-                    return self.worker.call("skills.stop", action_id=self.active) if self.active and self.started else {"state": "cancelling" if self.active else "idle"}
-                if action == "action_status":
-                    if not self.active:
-                        return self.latest or {"state": "idle"}
-                    out = self.worker.call("skills.status", action_id=self.active)
-                    if out.get("state") in ("succeeded", "failed", "stopped"):
-                        if self.gate:
-                            self.gate.release(self.active)
-                        self.active = None
-                    self.latest = out
-                    return out
                 expected = self._action_name()
                 if action != expected:
                     return {"state": "error", "error": "unknown action:" + action}
@@ -536,11 +545,16 @@ class BuiltinSkillPlugin:
         confirmed_terminal = False
         try:
             with self.lock:
-                if self.cancel_requested.is_set():
+                if self.cancel_requested.is_set() or self.active != ident:
                     status, confirmed_terminal = "cancelled", True
                     return
-                self.worker.call("skills.start", action_id=ident, skill=self.skill, instruction=instruction)
+                cancelled = self.cancel_requested
+            self.worker.call("skills.start", action_id=ident, skill=self.skill, instruction=instruction)
+            with self.lock:
                 self.started = True
+                need_stop = cancelled.is_set()
+            if need_stop:
+                self.worker.call("skills.stop", action_id=ident)
             deadline = time.monotonic() + 290
             while True:
                 result = self.worker.call("skills.status", action_id=ident)
@@ -565,7 +579,8 @@ class BuiltinSkillPlugin:
                 if self.gate:
                     self.gate.release(ident)
                 with self.lock:
-                    self.active = None
+                    if self.active == ident:
+                        self.active = None
             self.latest = result
             self.notify(ident, status, result, self.name)
 
