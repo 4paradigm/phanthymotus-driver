@@ -36,3 +36,5 @@ thermometry:
   credential_file: /run/secrets/m20_hikvision.json
   channel_id: null
   scene_id: null
+  rules_celsius_verified: false
+  matrix_float32_c_verified: false

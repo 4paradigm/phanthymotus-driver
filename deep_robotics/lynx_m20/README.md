@@ -49,3 +49,7 @@ Read actual configured point/region temperature rules from documented ISAPI endp
 Hikvision thermal documentation section 57 rulesTemperatureInfo; real camera identity confirmed but API credentials/channel/scene unverified. No write/configure rules, no thermal image-to-temperature inference. Requires existing rules.
 
 Default disabled; configure and enable after verifying actual source. Driver/Canvas, Docker image and hardware acceptance pending.
+
+## 主动只读测温
+
+query 继续读取现有规则，须核实摄氏单位；冻结/冻结状态未知时温度字段 null。新增 matrix/point/region，GET jpegPicWithAppendData?format=json；只接受经过现场确认的 float32 小端摄氏矩阵（matrix_float32_c_verified 默认 false），验证 MIME、通道、冻结状态、尺寸、长度；不猜 int16 缩放。matrix 发布 data/json 自定义 lynx.thermal_matrix/1，float32-le-base64，非有限像素未知；point/region 按热像像素坐标计算有限像素统计及有效数量。每次请求独立快照，不修改测温规则/发射率，不保证可见光坐标对应。真实附加数据布局/单位/认证及 Canvas 解码待验收。
