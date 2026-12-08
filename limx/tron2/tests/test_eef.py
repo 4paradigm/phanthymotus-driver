@@ -260,10 +260,11 @@ class GeometryAndSchemaTests(unittest.TestCase):
         self.assertNotIn('topic_in', schema)
         self.assertNotIn('topic_out', schema)
         inp = schema['inputSchema']
-        self.assertEqual(set(inp['x-action-params']), {'info', 'move_by', 'move_to', 'cancel'})
+        self.assertEqual(set(inp['x-action-params']), {'info', 'move_by', 'move_to', 'set_gripper', 'cancel'})
         self.assertTrue(inp['x-action-params']['info']['readOnly'])
         self.assertEqual(inp['x-action-params']['move_by']['required'], ['arm'])
         self.assertEqual(inp['x-action-params']['move_to']['required'], ['arm'])
+        self.assertEqual(inp['x-action-params']['set_gripper']['required'], ['arm'])
         self.assertEqual(inp['x-hooks'], {
             'on_interrupt_motion': {'action': 'cancel'},
             'on_interrupt_all': {'action': 'cancel'},
@@ -287,6 +288,8 @@ class GeometryAndSchemaTests(unittest.TestCase):
         self.assertEqual(validate_arguments({'action': 'info'})['action'], 'info')
         self.assertEqual(validate_arguments({'action': 'move_by', 'arm': 'left', 'dx_m': 0.02})['status'], 'validated')
         self.assertEqual(validate_arguments({'action': 'move_to', 'arm': 'right', 'opening_m': 0.04})['status'], 'validated')
+        self.assertEqual(validate_arguments({'action': 'set_gripper', 'arm': 'left', 'opening_mm': 25})['status'], 'validated')
+        self.assertEqual(validate_arguments({'action': 'set_gripper', 'arm': 'right', 'opening_m': 0.07})['status'], 'validated')
 
         bad_cases = [
             {'action': 'unknown'},
@@ -297,8 +300,15 @@ class GeometryAndSchemaTests(unittest.TestCase):
             {'action': 'move_by', 'arm': 'left', 'dx_m': float('nan')},
             {'action': 'move_by', 'arm': 'left', 'dx_m': True},
             {'action': 'move_by', 'arm': 'left', 'x_m': 0.4},
+            {'action': 'move_by', 'arm': 'left', 'opening_mm': 20},
+            {'action': 'set_gripper', 'arm': 'left'},
+            {'action': 'set_gripper', 'arm': 'left', 'opening_mm': 20, 'opening_m': 0.02},
+            {'action': 'set_gripper', 'arm': 'left', 'opening_mm': -1},
+            {'action': 'set_gripper', 'arm': 'left', 'opening_mm': 90},
+            {'action': 'set_gripper', 'arm': 'left', 'opening_mm': 20, 'dx_m': 0.01},
             {'action': 'move_to', 'arm': 'left'},
             {'action': 'move_to', 'arm': 'left', 'dx_m': 0.01},
+            {'action': 'move_to', 'arm': 'left', 'opening_mm': 20},
             {'action': 'move_to', 'arm': 'left', 'x_m': 0.4, 'y_m': 0.2},  # incomplete pose
             {'action': 'move_to', 'arm': 'left', 'x_m': 0.4, 'y_m': 0.2, 'z_m': 0.0,
              'qx': 1.0, 'qy': 1.0, 'qz': 0.0, 'qw': 0.0},  # non-unit quat
@@ -350,7 +360,7 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_move_by_segmented_translation_holds_peer_arm(self):
         adapter, reader = self._make_adapter()
         initial_left = list(reader.poses['left'])
-        # 0.08 m at 0.03 m per segment -> 3 segments.
+        # 0.08 m at 0.024 m per segment -> 4 segments.
         with _fast_timing():
             res = await adapter.execute_tool('eef', {
                 'action': 'move_by', 'arm': 'right', 'dx_m': 0.08, 'dz_m': 0.0,
@@ -360,8 +370,8 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res['target_reached'])
         self.assertTrue(res['displacement_observed'])
         self.assertFalse(res['clipped'])
-        self.assertEqual(res['segments_sent'], 3)
-        self.assertEqual(len(reader.movep_calls), 3)
+        self.assertEqual(res['segments_sent'], 4)
+        self.assertEqual(len(reader.movep_calls), 4)
         # Every segment keeps left arm fixed at initial_left and advances right <= LINEAR_STEP_M.
         prev_x = 0.40
         for left_cmd, right_cmd, _ in reader.movep_calls:
@@ -398,7 +408,7 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(reader.gripper_calls), 1)
         self.assertAlmostEqual(res_g['actual']['gripper']['opening_mm'], 85.0, places=1)
 
-        # Combined pose + gripper move_to (0.05 m / 0.03 m -> 2 segments).
+        # Combined pose + gripper move_to (0.05 m / 0.024 m -> 3 segments).
         with _fast_timing():
             res_both = await adapter.execute_tool('eef', {
                 'action': 'move_to', 'arm': 'right',
@@ -408,10 +418,35 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
             })
         self.assertEqual(res_both['status'], 'completed')
         self.assertTrue(res_both['target_reached'])
-        self.assertEqual(len(reader.movep_calls), 2)
+        self.assertEqual(len(reader.movep_calls), 3)
         self.assertEqual(len(reader.gripper_calls), 2)
         self.assertAlmostEqual(res_both['actual']['eef']['position_m'][0], 0.45, places=5)
         self.assertAlmostEqual(res_both['actual']['gripper']['opening_mm'], 20.0, places=1)
+
+    async def test_set_gripper_opening_mm_and_object_stop(self):
+        adapter, reader = self._make_adapter(left_raw=94.0)
+        reader.object_stop_raw = 30.0  # ~27.1 mm
+        with _fast_timing():
+            res = await adapter.execute_tool('eef', {
+                'action': 'set_gripper', 'arm': 'left', 'opening_mm': 20.0,
+            })
+        self.assertEqual(res['status'], 'completed')
+        self.assertEqual(res['action'], 'set_gripper')
+        self.assertEqual(reader.movep_calls, [])
+        self.assertEqual(len(reader.gripper_calls), 1)
+        self.assertEqual(reader.gripper_calls[0]['left_speed'], eef.GRIPPER_SPEED)
+        self.assertAlmostEqual(res['requested_opening_mm'], 20.0, places=1)
+        self.assertGreater(res['actual']['gripper']['opening_mm'], 25.0)
+        self.assertFalse(res['target_reached'])
+
+        reader.object_stop_raw = None
+        with _fast_timing():
+            res_open = await adapter.execute_tool('eef', {
+                'action': 'set_gripper', 'arm': 'left', 'opening_mm': 75.0,
+            })
+        self.assertEqual(res_open['status'], 'completed')
+        self.assertTrue(res_open['target_reached'])
+        self.assertAlmostEqual(res_open['actual']['gripper']['opening_mm'], 75.0, places=1)
 
     async def test_closing_gripper_stopped_on_object_keeps_grip_and_reports_short(self):
         adapter, reader = self._make_adapter(right_raw=94.0)
@@ -512,7 +547,7 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
         reader.on_movep = _hook
         with _fast_timing():
             move_task = asyncio.create_task(adapter.execute_tool('eef', {
-                'action': 'move_by', 'arm': 'right', 'dx_m': 0.30,  # 10 segments
+                'action': 'move_by', 'arm': 'right', 'dx_m': 0.30,  # 13 segments
             }))
             await asyncio.wait_for(first_sent.wait(), 1.0)
             cancel_res = await adapter.execute_tool('eef', {'action': 'cancel'})
@@ -520,7 +555,7 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(cancel_res['cancelled'])
         self.assertEqual(move_res['status'], 'cancelled')
-        self.assertLess(move_res['segments_sent'], 10)
+        self.assertLess(move_res['segments_sent'], 13)
 
     async def test_mutual_exclusion_and_arm_servo_preemption(self):
         adapter, reader = self._make_adapter()

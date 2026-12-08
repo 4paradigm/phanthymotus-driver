@@ -22,18 +22,18 @@ MAX_GAP_M = MAX_OPENING_MM / 1000.0
 
 # Segmented MoveP velocity limits (smooth & responsive on TRON2 DACH).
 MOVE_TIME_S = 0.20
-LINEAR_M_S = 0.15
-ANGULAR_RAD_S = 0.75
-LINEAR_STEP_M = LINEAR_M_S * MOVE_TIME_S        # 0.030 m per 0.20 s segment
-ANGULAR_STEP_RAD = ANGULAR_RAD_S * MOVE_TIME_S  # 0.15 rad per 0.20 s segment
+LINEAR_M_S = 0.12
+ANGULAR_RAD_S = 0.60
+LINEAR_STEP_M = LINEAR_M_S * MOVE_TIME_S        # 0.024 m per 0.20 s segment
+ANGULAR_STEP_RAD = ANGULAR_RAD_S * MOVE_TIME_S  # 0.12 rad per 0.20 s segment
 
-# Pragmatic gripper defaults: responsive speed with gentle grip force.
-GRIPPER_SPEED = 50
+# Gentle gripper defaults: avoids knocking lightweight objects away on contact
+# while still completing full open/close in ~1.5-2s.
+GRIPPER_SPEED = 20
 GRIPPER_FORCE = 30
 
-# Pragmatic settling & safety observation parameters matched to TRON2 repeatability.
-# TRON2 arms naturally settle with cm-level tracking residual; prioritize fast,
-# non-blocking completion once commanded motion finishes instead of chasing mm accuracy.
+# Balanced settling & safety observation parameters matched to TRON2 repeatability.
+# Ensure physical stillness before post-move camera capture without hanging on mm residuals.
 POSE_POLL_S = 0.08
 GRIPPER_POLL_S = 0.10
 POSE_TOL_POS_M = 0.015
@@ -42,19 +42,19 @@ GRIPPER_TOL_M = 0.005
 MOVED_POS_M = 0.002
 MOVED_ANG_RAD = 0.02
 MOVED_GRIPPER_M = 0.002
-SETTLED_S = 0.25
-SETTLED_POS_EXCURSION_M = 0.006
-SETTLED_ANG_EXCURSION_RAD = 0.06
-SETTLED_POS_DRIFT_M = 0.003
-SETTLED_ANG_DRIFT_RAD = 0.03
-SETTLED_GRIPPER_EXCURSION_M = 0.005
+SETTLED_S = 0.45
+SETTLED_POS_EXCURSION_M = 0.004
+SETTLED_ANG_EXCURSION_RAD = 0.04
+SETTLED_POS_DRIFT_M = 0.002
+SETTLED_ANG_DRIFT_RAD = 0.02
+SETTLED_GRIPPER_EXCURSION_M = 0.004
 SETTLED_GRIPPER_DRIFT_M = 0.002
 TIMEOUT_BOUNDED_POS_M = 0.015
 TIMEOUT_BOUNDED_ANG_RAD = 0.10
 TIMEOUT_BOUNDED_GRIPPER_M = 0.008
 START_GRACE_S = 0.6
-SETTLE_TIMEOUT_S = 2.0
-GRIPPER_SETTLE_TIMEOUT_S = 2.5
+SETTLE_TIMEOUT_S = 2.5
+GRIPPER_SETTLE_TIMEOUT_S = 3.5
 HOLD_TIMEOUT_S = 1.0
 CANCEL_WAIT_S = 1.5
 MAX_SEGMENT_LOOP_S = 20.0
@@ -68,7 +68,7 @@ DELTA_FIELDS = (*TRANSLATION_FIELDS, *ROTATION_FIELDS, 'opening_delta_m')
 POSE_FIELDS = ('x_m', 'y_m', 'z_m', 'qx', 'qy', 'qz', 'qw')
 CAPTURE_CAMERA_NAMES = ('head', 'left_wrist', 'right_wrist')
 METADATA_FIELDS = {'action', 'instance_id', '_trace_id'}
-ALLOWED_FIELDS = METADATA_FIELDS | {'arm', 'capture_cameras', *DELTA_FIELDS, *POSE_FIELDS, 'opening_m'}
+ALLOWED_FIELDS = METADATA_FIELDS | {'arm', 'capture_cameras', *DELTA_FIELDS, *POSE_FIELDS, 'opening_m', 'opening_mm'}
 
 
 def finite(value):
@@ -255,7 +255,7 @@ def validate_arguments(args):
     if set(args) - ALLOWED_FIELDS:
         raise ValueError('Unsupported parameters for eef')
     action = args.get('action', 'info')
-    if action not in ('info', 'start', 'stop', 'move_by', 'move_to', 'cancel'):
+    if action not in ('info', 'start', 'stop', 'move_by', 'move_to', 'set_gripper', 'cancel'):
         raise ValueError('Unsupported eef action')
     if action in ('info', 'start', 'stop', 'cancel'):
         if set(args) - METADATA_FIELDS:
@@ -278,8 +278,8 @@ def validate_arguments(args):
             raise ValueError('capture_cameras must be a camera name or non-empty list of 1-3 unique camera names')
 
     if action == 'move_by':
-        if any(k in args for k in (*POSE_FIELDS, 'opening_m')):
-            raise ValueError('move_by accepts relative deltas only, not absolute pose or opening_m')
+        if any(k in args for k in (*POSE_FIELDS, 'opening_m', 'opening_mm')):
+            raise ValueError('move_by accepts relative deltas only, not absolute pose or opening_m/opening_mm')
         provided = [k for k in DELTA_FIELDS if k in args]
         if not provided:
             raise ValueError('Provide at least one finite increment for move_by')
@@ -288,9 +288,26 @@ def validate_arguments(args):
                 raise ValueError(f'{key} must be a finite number')
         return {'action': action, 'arm': arm, 'status': 'validated', 'motion_sent': False}
 
+    if action == 'set_gripper':
+        if any(k in args for k in (*DELTA_FIELDS, *POSE_FIELDS)):
+            raise ValueError('set_gripper accepts arm, opening_mm or opening_m, and optional capture_cameras only')
+        has_mm = 'opening_mm' in args
+        has_m = 'opening_m' in args
+        if has_mm == has_m:
+            raise ValueError('set_gripper requires exactly one of opening_mm (0~85) or opening_m (0~0.085)')
+        if has_mm:
+            opening_mm = args['opening_mm']
+            if not finite(opening_mm) or not 0.0 <= opening_mm <= float(MAX_OPENING_MM):
+                raise ValueError(f'opening_mm must be a finite width in [0, {float(MAX_OPENING_MM)}] mm')
+        else:
+            opening = args['opening_m']
+            if not finite(opening) or not 0.0 <= opening <= MAX_GAP_M:
+                raise ValueError(f'opening_m must be a finite width in [0, {MAX_GAP_M}] metres')
+        return {'action': action, 'arm': arm, 'status': 'validated', 'motion_sent': False}
+
     # action == 'move_to'
-    if any(k in args for k in DELTA_FIELDS):
-        raise ValueError('move_to accepts absolute pose/opening_m only, not relative deltas')
+    if any(k in args for k in (*DELTA_FIELDS, 'opening_mm')):
+        raise ValueError('move_to accepts absolute pose/opening_m only, not relative deltas or opening_mm')
     has_any_pose = any(k in args for k in POSE_FIELDS)
     has_opening = 'opening_m' in args
     if not has_any_pose and not has_opening:
@@ -328,6 +345,8 @@ def tool(metadata=None):
         'qw': {'type': 'number', 'description': '目标姿态单位四元数（xyzw）的 w 分量'},
         'opening_m': {'type': 'number', 'minimum': 0, 'maximum': MAX_GAP_M,
                       'description': '夹爪的目标绝对开口宽度（米，0=闭合，0.085=最大张开）'},
+        'opening_mm': {'type': 'number', 'minimum': 0, 'maximum': float(MAX_OPENING_MM),
+                       'description': '夹爪的目标绝对开口宽度（毫米，0=闭合，85=最大张开；专用于 set_gripper）'},
         'capture_cameras': {
             'type': 'array',
             'items': {'type': 'string', 'enum': list(CAPTURE_CAMERA_NAMES)},
@@ -342,17 +361,17 @@ def tool(metadata=None):
         'multiInstance': False,
         'description': (
             'TRON2 双臂末端执行器（TCP）位姿与夹爪控制。参考系为 base_Link（+X 前、+Y 左、+Z 上），'
-            'TCP 为 MoveP_left_TCP / MoveP_right_TCP；位置和夹爪开口以米计（夹爪 0~0.085 m），'
-            '姿态为 xyzw 单位四元数。内置限速分段 MoveP（0.03 m / 0.15 rad 每 0.20 s）与快速稳定检测，'
+            'TCP 为 MoveP_left_TCP / MoveP_right_TCP；位置和夹爪开口以米计（set_gripper 亦支持毫米 0~85 mm），'
+            '姿态为 xyzw 单位四元数。内置限速分段 MoveP（0.024 m / 0.12 rad 每 0.20 s）、轻柔夹爪控制与稳定检测，'
             '完成后返回实测 TCP 位姿、朝向轴（axes_in_reference）和夹爪开口；传入 capture_cameras 时自动在稳定后附带返回新鲜相机画面。'
-            '机械臂常规存在厘米级跟踪误差，status="completed" 即表示指令已执行完毕，直接基于实测状态与画面继续下一步即可。'
+            '视觉伺服推荐每次 move_by 平移不超过 0.10 m、旋转不超过 0.52 rad（30°），并配合 set_gripper 开合夹爪。'
         ),
         'inputSchema': {
             'type': 'object',
             'additionalProperties': False,
             'required': ['action'],
             'properties': {
-                'action': {'type': 'string', 'enum': ['info', 'start', 'stop', 'move_by', 'move_to', 'cancel']},
+                'action': {'type': 'string', 'enum': ['info', 'start', 'stop', 'move_by', 'move_to', 'set_gripper', 'cancel']},
                 'arm': {'type': 'string', 'enum': ['left', 'right'], 'description': '要控制的机械臂（left 或 right）'},
                 **fields,
                 **metadata,
@@ -373,6 +392,11 @@ def tool(metadata=None):
                     'params': ['arm', *POSE_FIELDS, 'opening_m', 'capture_cameras'],
                     'required': ['arm'],
                     'description': '设定完整 TCP 绝对位姿（x_m..qw）、绝对夹爪开口（opening_m）或两者并执行。可传 capture_cameras 在稳定后自动附带返回新鲜双视角图。',
+                },
+                'set_gripper': {
+                    'params': ['arm', 'opening_mm', 'opening_m', 'capture_cameras'],
+                    'required': ['arm'],
+                    'description': '仅控制指定手臂的夹爪绝对开口（优先传 opening_mm 0~85，或 opening_m 0~0.085），不触发手臂位姿移动；接触物体提前停住时会保持夹持力并返回实测开口。可传 capture_cameras 动后自动回图。',
                 },
                 'cancel': {
                     'params': [],
@@ -717,6 +741,11 @@ class EefController:
                         raw_opening = start_opening + args['opening_delta_m']
                         goal_opening = min(MAX_GAP_M, max(0.0, raw_opening))
                         gripper_clipped = abs(goal_opening - raw_opening) > 1e-9
+                elif action == 'set_gripper':
+                    if 'opening_mm' in args:
+                        goal_opening = float(args['opening_mm']) / 1000.0
+                    else:
+                        goal_opening = float(args['opening_m'])
                 else:
                     if 'x_m' in args:
                         goal_pose = canonical_pose([args[k] for k in POSE_FIELDS])
