@@ -129,7 +129,7 @@ class VisualFollowPlugin:
         schema["properties"]["action"].update({"title": "Servo", "enum": ["execute", "pause", "resume", "start", "stop", "info", "config"], "oneOf": [{"const": a, "title": t} for a, t in (("execute", "Start"), ("pause", "Pause"), ("resume", "Resume"), ("start", "Arm"), ("stop", "Stop"), ("info", "Info"), ("config", "Config"))]})
         schema["properties"]["confirm_motion"].update({"title": "运动确认", "enum": [False, True], "description": "选择 true 确认后开始或继续跟随；画布启动仅准备数据流"})
         schema.update({"x-is-dangerous": True, "x-hooks": {"on_interrupt_motion": {"action": "stop"}, "on_interrupt_all": {"action": "stop"}}})
-        definition = tool(PREFIX, "actuator", "手部视觉连续跟随：把 0..1 的五指弯曲量按已标定姿态映射到 L20 Lite 原始关节位置。",
+        definition = tool(PREFIX, "actuator", "手部视觉连续跟随：订阅带时间戳的 pose2d 骨架（pose 需开 hands），计算五指弯曲量，按已标定姿态映射到 L20 Lite 关节；确认后运动，丢失数据自动松手。",
                           schema, topic_in=[{"format": "sensor/pose2d", "desc": "Timestamped pose2d only: Unix capture timestamp required, hands:true", "contract": dict(POSE_INPUT_CONTRACT)}])
         definition.update({"title": "L20 Lite 视觉跟随", "multiInstance": True, "configSchema": {"type": "object", "properties": {"bound_side": {"type": "string", "enum": ["left", "right"], "scope": "instance", "title": "绑定灵巧手", "description": "这张卡绑定左手或右手；pose2d 里只有这只手的点在动时才驱动，另一只手不动"}}}})
         return definition
