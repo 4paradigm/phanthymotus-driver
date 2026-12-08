@@ -112,7 +112,7 @@ class UnifiedControlPlugin(IntentControlPlugin):
             'stop_motion': ([], 'Cancel preparation or motion; keep motor torque.'),
             'set_gripper_opening': (['width_mm'], 'Set gripper opening in millimetres.'),
             'read_feedback': ([], 'Read current gripper opening, signed torque, enable state and fault code.'),
-            'get_status': ([], 'Read actual pose, joints, limits, mode, faults and the task result; no control commands.'),
+            'get_status': ([], 'Read actual pose, joints, limits, mode, faults, gripper and the task result; no control commands.'),
             'start': ([], 'Connect and read; no mode, enable or motion commands.'),
             'stop': ([], 'Stop the card and cancel its current task.'),
             'info': ([], 'Read actual state and the current task result.'),
@@ -154,7 +154,17 @@ class UnifiedControlPlugin(IntentControlPlugin):
         arm['inputSchema'] = schema
         # Each sensor card owns its own stream; Arm control has no data output.
         arm['topic_out'] = []
-        arm['description'] = ''
+        arm['description'] = ('One arm: tool-relative Move, absolute/relative joint targets, gripper, Stop and Get status. '
+                              'Every control action first exits stationary teaching and holds measured joints when supported, '
+                              'then computes and executes the requested target. Failed takeover cancels the action. '
+                              'Relative Move uses a linear path. 0 means no increment. '
+                              + ('Calibrated tip-relative rotation and absolute base-frame Move to pose are available. '
+                                 if calibrated else 'Uncalibrated Move translates along SDK end axes with unchanged orientation. ')
+                              + 'Reset returns to the joint position reported in Get status and its action description, with the gripper unchanged. '
+                              + 'Set gripper uses the opening width in millimetres. '
+                              + 'Read feedback returns one fresh gripper sample (opening, signed torque) without control commands; '
+                              + 'use it to check a grasp after Set gripper. '
+                              + 'Keep the workspace clear; a numeric target may still be unreachable.')
         return tools
 
     def _args(self, name, action, args):

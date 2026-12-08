@@ -24,6 +24,7 @@ import urllib.request
 
 from common.vendor_runtime import action_schema, tool
 from agilex.piper.arm import PiperDriver
+from agilex.piper.monitor import fresh_gripper
 from agilex.piper.control import Previews, healthy, mode_name, mode_plan, ready_to_move, signature, summary, teaching_stopped
 
 
@@ -346,15 +347,7 @@ class PiperRuntime:
                 result["reasons"]["connection"] = "驱动已停止" if self.closed else "尚未连接；监控不会另开 CAN"
                 return result
             try:
-                grip = self.driver.get_gripper()
-                values = (grip.width_mm, grip.effort_nm, grip.feedback_time)
-                if not all(math.isfinite(value) for value in values):
-                    raise RuntimeError("Gripper feedback contains non-finite values.")
-                age = time.time() - grip.feedback_time
-                if not 0 <= age <= .5:
-                    raise RuntimeError("Gripper feedback timestamp is in the future." if age < 0
-                                       else "Gripper feedback is stale.")
-                result["gripper"] = asdict(grip)
+                result["gripper"] = fresh_gripper(self.driver.get_gripper())
             except Exception as exc:
                 result["reasons"]["gripper"] = str(exc)
             if not include_arm:

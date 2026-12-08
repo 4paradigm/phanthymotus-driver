@@ -87,7 +87,9 @@ class UnifiedTests(unittest.TestCase):
         self.assertEqual(tools['joints']['title'], 'Joints')
         self.assertEqual(tools['joints']['type'], 'sensor')
         self.assertFalse(any(t['format'] == 'data/json' for tool in tools.values() for t in tool.get('topic_out', [])))
-        self.assertEqual(arm['description'], '')
+        self.assertIn('tip-relative', arm['description'])
+        self.assertIn('Every control action first exits', arm['description'])
+        self.assertIn('Read feedback', arm['description'])
         for old in ('move_forward', 'exit_teaching_and_hold', 'enable', 'switch', 'move_joint', 'set_position', 'open_gripper', 'close_gripper'):
             with self.subTest(old=old), self.assertRaisesRegex(ValueError, 'replaced'):
                 self.call(old)
@@ -133,12 +135,19 @@ class UnifiedTests(unittest.TestCase):
         msg = self.sdk.GetArmGripperMsgs()
         now = msg.time_stamp
         msg.time_stamp = now + .1
-        with patch('agilex.piper.runtime.time.time', return_value=now), \
+        with patch('agilex.piper.monitor.time.time', return_value=now), \
                 patch.object(self.sdk, 'GetArmGripperMsgs', return_value=msg):
             result = self.call('read_feedback')
         self.assertEqual(result['state'], 'unavailable')
         self.assertIsNone(result['gripper'])
         self.assertIn('future', result['reason'])
+
+    def test_get_status_without_arm_feedback_has_no_fault_snapshot(self):
+        # faults stays None when the arm read fails; Get status must still answer.
+        with patch.object(self.driver, 'get_state', side_effect=RuntimeError('六轴反馈无效')):
+            result = self.call('get_status')
+        self.assertIsNone(result['faults'])
+        self.assertFalse(result['controller_recovery']['required'])
 
     def test_start_status_and_default_selection_are_passive(self):
         self.call('start')
