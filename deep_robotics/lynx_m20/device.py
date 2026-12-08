@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
+from pathlib import Path
 
 from basic_server import BasicServerClient
 from common.vendor_runtime import action_schema, jsonable, tool
@@ -15,6 +17,62 @@ GAITS = {"basic": 0x1001, "standard_stairs": 0x1003, "agile_flat": 0x3002, "agil
 MOTION_STATES = {"idle": 0, "stand": 1, "soft_estop": 2, "damping": 3, "lie": 4, "rl_control": 17}
 TELEMETRY_STREAMS = ("motion_info", "imu", "joints")
 TELEMETRY_MAX_AGE_SEC = 3.0
+MODEL_PATH = Path(__file__).with_name("resource") / "M20_kinematic.urdf"
+# The M20 SDK actuator order matches the numeric names in real JointsData.
+JOINT_NAMES = tuple(
+    f"{leg}_{axis}_joint"
+    for leg in ("fl", "fr", "hl", "hr")
+    for axis in ("hipx", "hipy", "knee", "wheel")
+)
+
+
+def _telemetry_payload(key, value):
+    """Add the scalar readings shown by the dashboard's text panel."""
+    fields = {}
+    if key == "motion_info":
+        data = value.get("data", {})
+        for field in ("vel_x", "vel_y", "vel_yaw", "height", "payload", "remain_mile"):
+            if field in data:
+                fields[field] = data[field]
+        for field, code in (("motion_state", "state"), ("gait_state", "gait")):
+            if code in data.get(field, {}):
+                fields[field] = data[field][code]
+    elif key == "imu":
+        for group, axes in (("orientation", "xyzw"), ("angular_velocity", "xyz"), ("linear_acceleration", "xyz")):
+            vector = value.get(group, {})
+            fields.update({f"{group}_{axis}": vector[axis] for axis in axes if axis in vector})
+    return {**value, **fields}
+
+
+def _joint_skeleton(value):
+    joints = {}
+    for joint in value.get("data", {}).get("joints_data", []):
+        if not isinstance(joint, dict):
+            continue
+        name = joint.get("name")
+        if isinstance(name, list):
+            try:
+                name = bytes(name).split(b"\x00", 1)[0].decode("ascii").strip()
+            except (TypeError, ValueError):
+                continue
+        if isinstance(name, str) and name.isascii() and name.isdecimal():
+            index = int(name)
+            if index >= len(JOINT_NAMES):
+                continue
+        elif name in JOINT_NAMES:
+            index = JOINT_NAMES.index(name)
+        else:
+            continue
+        position = joint.get("position")
+        if type(position) not in (int, float) or not math.isfinite(position):
+            continue
+        entry = {"idx": index, "name": JOINT_NAMES[index], "q": position}
+        for field, source in (("dq", "velocity"), ("tau", "torque"), ("temperature", "motion_temp")):
+            reading = joint.get(source)
+            if type(reading) in (int, float) and math.isfinite(reading):
+                entry[field] = reading
+        joints.setdefault(index, entry)
+    return {"format": "sensor/skeleton", "joint_count": len(joints), "joints": [joints[i] for i in sorted(joints)]}
 
 
 class M20Nodes:
@@ -24,6 +82,7 @@ class M20Nodes:
         from sensor_msgs.msg import Imu, PointCloud2
         from std_msgs.msg import String
         from rclpy.node import Node
+        from rclpy.qos import qos_profile_sensor_data
 
         self.config = config
         self.variant = str(config.get("model_variant", "standard")).lower()
@@ -84,15 +143,21 @@ class M20Nodes:
             as_json = fmt == "data/json"
             core_msg_type = String if as_json else msg_type
             pub = self.core.create_publisher(core_msg_type, core_topic, depth)
+            stream = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
+            skeleton_publisher = None
+            if key == "joints":
+                skeleton_topic = f"/{namespace}/lynx_m20/state/joints"
+                skeleton_publisher = self.core.create_publisher(String, skeleton_topic, depth)
+                stream.update(topic=skeleton_topic, format="sensor/skeleton", raw_topic=core_topic)
+            self.streams[key] = stream
             self.robot.create_subscription(
                 msg_type,
                 robot_topic,
-                self._callback(key, pub, as_json=as_json, string_type=String),
-                depth,
+                self._callback(key, pub, as_json=as_json, string_type=String, skeleton_publisher=skeleton_publisher),
+                qos_profile_sensor_data if key in TELEMETRY_STREAMS else depth,
             )
-            self.streams[key] = {"robot_topic": robot_topic, "topic": core_topic, "format": fmt}
 
-    def _callback(self, key, publisher, *, as_json=False, string_type=None):
+    def _callback(self, key, publisher, *, as_json=False, string_type=None, skeleton_publisher=None):
         def callback(msg):
             received_at = time.monotonic() if key in TELEMETRY_STREAMS else None
             if key.startswith("lidar"):
@@ -104,8 +169,15 @@ class M20Nodes:
                 if string_type is None:
                     raise RuntimeError("JSON state streams require std_msgs/msg/String")
                 output = string_type()
-                output.data = json.dumps(value, ensure_ascii=False)
+                payload = _telemetry_payload(key, value) if key in ("motion_info", "imu") else value
+                output.data = json.dumps(payload, ensure_ascii=False)
                 publisher.publish(output)
+                if skeleton_publisher is not None:
+                    skeleton = _joint_skeleton(value)
+                    if skeleton["joint_count"]:
+                        output = string_type()
+                        output.data = json.dumps(skeleton, ensure_ascii=False, allow_nan=False)
+                        skeleton_publisher.publish(output)
             else:
                 publisher.publish(msg)
             with self.lock:
@@ -128,13 +200,16 @@ class M20Nodes:
 
     def telemetry_status(self, key, *, include_sample=False):
         source = self.streams[key]["robot_topic"]
-        publisher_count = self.robot.count_publishers(source)
+        try:
+            publisher_count = self.robot.count_publishers(source)
+        except (RuntimeError, ValueError):
+            publisher_count = None
         with self.lock:
             sample = self.values.get(key)
             received_at = self._telemetry_received_at.get(key)
         age = None if received_at is None else time.monotonic() - received_at
         if age is None:
-            data_status = "waiting" if publisher_count else "no_publisher"
+            data_status = "no_publisher" if publisher_count == 0 else "waiting"
         elif age > TELEMETRY_MAX_AGE_SEC:
             data_status = "stale"
         else:
@@ -151,6 +226,13 @@ class M20Nodes:
         if key == "joints":
             joints = fields.get("data", {}).get("joints_data")
             result["joint_count"] = len(joints) if isinstance(joints, list) else None
+            result["raw_topic"] = self.streams[key].get("raw_topic")
+            if isinstance(joints, list):
+                result["rendered_joint_count"] = _joint_skeleton(fields)["joint_count"]
+            else:
+                result["rendered_joint_count"] = None
+            if data_status == "received" and not result["rendered_joint_count"]:
+                result["data_status"] = "invalid"
         if include_sample:
             result["sample"] = sample
         return result
@@ -372,6 +454,7 @@ class M20StatePlugin:
         result.extend(tool(key, "sensor", f"山猫 M20 {key} 数据流", topic_out=[{"topic": item["topic"], "format": item["format"]}]) for key, item in self.nodes.streams.items())
         result.extend(tool(key, "sensor", f"山猫 M20 {key} RTSP 视频流", topic_out=[{"topic": item["url"], "format": item["format"]}]) for key, item in self.nodes.rtsp_streams.items())
         result.extend([
+            tool("model", "resource", "云深处山猫 M20 官方 URDF 运动学模型，用于关节骨架渲染"),
             tool("native_motion_status", "sensor", "查询运控与 16 关节状态（Type=1002 Cmd=4）"),
             tool("native_device_status", "sensor", "查询双电池、温度、灯光和相机状态（Type=1002 Cmd=5）"),
             tool("native_basic_status", "sensor", "查询运动、步态、模式、充电和休眠状态（Type=1002 Cmd=6）"),
@@ -399,16 +482,25 @@ class M20StatePlugin:
 
     def dispatch(self, action, args):
         name = args.get("_tool_name")
+        if name == "model":
+            return {"urdf": MODEL_PATH.read_text(encoding="utf-8")}
+        if name in TELEMETRY_STREAMS:
+            stream = self.nodes.streams[name]
+            topic_out = [{"topic": stream["topic"], "format": stream["format"]}]
+            if action in ("start", "stop"):
+                return {"state": "running" if action == "start" else "idle", "topic_out": topic_out}
+            status = self.nodes.telemetry_status(name, include_sample=action != "info")
+            state = "running" if status["data_status"] == "received" else status["data_status"]
+            if action == "info":
+                return {"state": "running" if state == "running" else "ready", "topic_out": topic_out, **status}
+            return {"state": state, "topic_out": topic_out, **stream, **status}
         if action == "info":
             if name in self.nodes.streams:
                 stream = self.nodes.streams[name]
-                info = {
+                return {
                     "state": "ready",
                     "topic_out": [{"topic": stream["topic"], "format": stream["format"]}],
                 }
-                if name in TELEMETRY_STREAMS:
-                    info.update(self.nodes.telemetry_status(name))
-                return info
             if name in self.nodes.rtsp_streams:
                 stream = self.nodes.rtsp_streams[name]
                 return {
@@ -418,11 +510,6 @@ class M20StatePlugin:
             return {"state": "ready"}
         if action in ("start", "stop"): return {"state": "ready" if action == "start" else "idle"}
         if name == "state": return self.nodes.snapshot()
-        if name in TELEMETRY_STREAMS:
-            stream = self.nodes.streams[name]
-            status = self.nodes.telemetry_status(name, include_sample=True)
-            state = "running" if status["data_status"] == "received" else status["data_status"]
-            return {"state": state, **stream, **status}
         if name in self.nodes.streams: return {"state": "running", **self.nodes.streams[name]}
         if name in self.nodes.rtsp_streams: return {"state": "ready", **self.nodes.rtsp_streams[name]}
         if name == "errors":

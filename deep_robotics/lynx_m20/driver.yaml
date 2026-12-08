@@ -25,6 +25,7 @@ cards:
   - { name: charge_status,         type: sensor }
   - { name: gps,                   type: sensor }
   - { name: joints,                type: sensor }
+  - { name: model,                 type: resource }
   - { name: camera_front,          type: sensor }
   - { name: camera_rear,           type: sensor }
   - { name: native_motion_status,  type: sensor }

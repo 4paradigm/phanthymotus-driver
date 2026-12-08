@@ -32,6 +32,12 @@ Dockerfile 会在解压和编译前再次校验 SHA256。归档内保留上游 `
 - 双路相机：返回官方 H.265 RTSP 地址 `video1`/`video2`；文档明确相机不发布 ROS 2/DDS 话题。
 - M20 Pro：将 `model_variant` 改为 `pro` 后，额外开放里程计、定位初始化、单点导航、取消和状态查询。
 
+## 遥测与诊断卡
+
+`motion_info` 和 `imu` 在画布中以 JSON 显示主要测量字段，并保留机器人原始消息。`joints` 使用 `sensor/skeleton` 和 `model` 资源显示 16 关节的实时骨架。原有 `/<namespace>/lynx_m20/joints` 话题继续输出原始关节 JSON，骨架流使用 `/<namespace>/lynx_m20/state/joints`。骨架使用 `JOINTS_DATA.position` 作为显示角度，真机姿态和各轴方向待验收。随镜像提供的运动学 URDF 来自 [云深处 M20 模型](https://github.com/DeepRoboticsLab/deep_robotics_model/blob/d87167d022441480821c5b952781b51ff7521b4c/M20/urdf/M20.urdf)。
+
+三张连续数据卡返回 `data_status`、发布端数量和样本年龄。样本年龄按本机接收时间计算，机器人提供的零值保留在原始消息内。`errors` 保留机器人响应和查询状态，`ros_graph` 显示发布端及收帧情况，`capabilities` 标明配置来源。
+
 ## 型号边界
 
 默认 `model_variant: standard`。供应商文档明确建图、定位和内置导航仅 M20 Pro 支持，因此标准版不会注册导航工具。建图由 Pro 机载 `drmap` 命令管理，不通过本 Driver 远程执行高权限 shell。

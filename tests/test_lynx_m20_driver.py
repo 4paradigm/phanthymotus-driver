@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -163,7 +164,7 @@ class LynxM20ContractTests(unittest.TestCase):
                 "camera_front": {"url": "rtsp://10.21.31.103:8554/video1", "format": "video/h265"},
             }
 
-            def telemetry_status(self, name):
+            def telemetry_status(self, name, *, include_sample=False):
                 return {"data_status": "waiting"}
 
         plugin = m20.M20StatePlugin(FakeStateNodes())
@@ -172,7 +173,7 @@ class LynxM20ContractTests(unittest.TestCase):
             for definition in plugin.get_tools()
             if "topic_out" in definition
         }
-        canvas_formats = {"data/json", "data/odometry", "sensor/pointcloud", "video/h265"}
+        canvas_formats = {"data/json", "data/odometry", "sensor/pointcloud", "sensor/skeleton", "video/h265"}
 
         for topic_out in static_topics.values():
             for output in topic_out:
@@ -205,7 +206,8 @@ class LynxM20ContractTests(unittest.TestCase):
 
         payload = json.loads(publisher.messages[0].data)
         self.assertEqual({"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}, payload["orientation"])
-        self.assertEqual(payload, nodes.values["imu"])
+        self.assertEqual({"orientation": payload["orientation"]}, nodes.values["imu"])
+        self.assertEqual((0.0, 1.0), (payload["orientation_x"], payload["orientation_w"]))
 
     def test_telemetry_cards_preserve_wire_samples_and_report_source_freshness(self):
         nodes = object.__new__(m20.M20Nodes)
@@ -217,15 +219,20 @@ class LynxM20ContractTests(unittest.TestCase):
         nodes.robot.get_node_names_and_namespaces.return_value = [("imu_publisher", "/robot")]
         nodes.is_pro = True
         nodes.rtsp_streams = {}
+        nodes._last_motion_state = None
+        nodes.publish_motion_event = Mock()
         sources = {"motion_info": "/MOTION_INFO", "imu": "/robot/imu", "joints": "/JOINTS_DATA"}
         nodes.streams = {
             name: {"robot_topic": topic, "topic": f"/host/lynx_m20/{name}", "format": "data/json"}
             for name, topic in sources.items()
         }
         samples = {
-            "motion_info": {"header": {"stamp": {"sec": 0, "nanosec": 0}}, "data": {"vel_x": 0.0, "height": 0.0812}},
+            "motion_info": {"header": {"stamp": {"sec": 0, "nanosec": 0}},
+                            "data": {"vel_x": 0.0, "height": 0.0812, "motion_state": {"state": 0}}},
             "imu": {"header": {"stamp": {"sec": 12, "nanosec": 5}}, "linear_acceleration": {"z": 9.8}},
-            "joints": {"data": {"joints_data": [{"position": i / 10} for i in range(16)]}},
+            "joints": {"data": {"joints_data": [
+                {"name": m20.JOINT_NAMES[i], "position": i / 10} for i in range(16)
+            ]}},
         }
         plugin = m20.M20StatePlugin(nodes)
         for name, sample in samples.items():
@@ -239,17 +246,21 @@ class LynxM20ContractTests(unittest.TestCase):
                 self.assertEqual("waiting", plugin.dispatch("info", args)["data_status"])
                 publisher = Mock()
                 nodes._callback(name, publisher, as_json=True, string_type=SimpleNamespace)(sample)
-                self.assertEqual(sample, json.loads(publisher.publish.call_args.args[0].data))
+                wire = json.loads(publisher.publish.call_args.args[0].data)
+                self.assertEqual(sample, {key: wire[key] for key in sample})
                 live = plugin.dispatch(name, args)
                 self.assertEqual(("running", "received", 0.0), (live["state"], live["data_status"], live["sample_age_sec"]))
                 self.assertEqual(sample, live["sample"])
                 nodes.robot.count_publishers.assert_called_with(sources[name])
                 if name == "motion_info":
                     self.assertIsNone(live["source_stamp"])
+                    self.assertEqual((0, 0.0, 0.0812), (wire["motion_state"], wire["vel_x"], wire["height"]))
                 elif name == "imu":
                     self.assertEqual({"sec": 12, "nanosec": 5}, live["source_stamp"])
+                    self.assertEqual(9.8, wire["linear_acceleration_z"])
                 else:
                     self.assertEqual(16, live["joint_count"])
+                    self.assertEqual(16, live["rendered_joint_count"])
                 clock.return_value = 14
                 stale = plugin.dispatch(name, args)
                 self.assertEqual(("stale", 4.0, sample), (stale["state"], stale["sample_age_sec"], stale["sample"]))
@@ -260,6 +271,73 @@ class LynxM20ContractTests(unittest.TestCase):
         self.assertEqual(graph["telemetry_sources"].keys(), capabilities["telemetry_sources"].keys())
         self.assertEqual("configuration", capabilities["model_source"])
         self.assertFalse(capabilities["hardware_validated"])
+
+    def test_joints_card_keeps_raw_topic_and_publishes_named_skeleton(self):
+        from common.vendor_runtime import DriverBundle
+
+        robot, core = Mock(), Mock()
+        robot.count_publishers.return_value = 1
+        core_topic = "/host/lynx_m20/state/joints"
+        publishers = {}
+        def create_publisher(msg_type, topic, depth):
+            publishers[topic] = Mock()
+            return publishers[topic]
+        core.create_publisher.side_effect = create_publisher
+        sensor_qos = object()
+        modules = {
+            "drdds.msg": SimpleNamespace(**dict.fromkeys(
+                ("Gait", "JointsData", "MotionInfo", "MotionState", "NavCmd", "NavSat", "StdMsgInt32", "StdStatus"),
+                SimpleNamespace,
+            )),
+            "nav_msgs.msg": SimpleNamespace(Odometry=SimpleNamespace),
+            "sensor_msgs.msg": SimpleNamespace(Imu=SimpleNamespace, PointCloud2=SimpleNamespace),
+            "std_msgs.msg": SimpleNamespace(String=SimpleNamespace),
+            "rclpy.node": SimpleNamespace(Node=Mock(side_effect=[robot, core])),
+            "rclpy.qos": SimpleNamespace(qos_profile_sensor_data=sensor_qos),
+        }
+        with patch.dict(sys.modules, modules), patch.object(m20.threading, "Thread"):
+            nodes = m20.M20Nodes({}, "host", Mock())
+        self.assertEqual(
+            {"/IMU", "/JOINTS_DATA", "/MOTION_INFO"},
+            {call.args[1] for call in robot.create_subscription.call_args_list if call.args[3] is sensor_qos},
+        )
+        callback = next(call.args[2] for call in robot.create_subscription.call_args_list
+                        if call.args[1] == "/JOINTS_DATA")
+        raw_publisher = publishers["/host/lynx_m20/joints"]
+        skeleton_publisher = publishers[core_topic]
+        frame = {"data": {"joints_data": [
+            {"name": [49, 53, 0, 0], "position": -0.1, "velocity": 0.0, "torque": 0.0, "motion_temp": 33.0},
+            {"name": [48, 0, 0, 0], "position": 0.0},
+            {"name": [49, 0, 0, 0], "position": None},
+            {"name": [57, 57, 0, 0], "position": 1.0},
+        ]}}
+        callback(frame)
+        self.assertEqual(frame, json.loads(raw_publisher.publish.call_args.args[0].data))
+        payload = json.loads(skeleton_publisher.publish.call_args.args[0].data)
+        self.assertEqual("sensor/skeleton", payload["format"])
+        self.assertEqual(2, payload["joint_count"])
+        self.assertEqual([
+            {"idx": 0, "name": "fl_hipx_joint", "q": 0.0},
+            {"idx": 15, "name": "hr_wheel_joint", "q": -0.1, "dq": 0.0, "tau": 0.0, "temperature": 33.0},
+        ], payload["joints"])
+        plugin = m20.M20StatePlugin(nodes)
+        bundle = DriverBundle([plugin])
+        tools = {card["name"]: card for card in bundle.get_all_tools()}
+        topic_out = [{"topic": core_topic, "format": "sensor/skeleton"}]
+        self.assertEqual(topic_out, tools["joints"]["topic_out"])
+        self.assertEqual("resource", tools["model"]["type"])
+        for action, state in (("info", "running"), ("start", "running"), ("stop", "idle")):
+            result = bundle.dispatch("joints", {"action": action})
+            self.assertEqual((state, topic_out), (result["state"], result["topic_out"]))
+        self.assertEqual(2, bundle.dispatch("joints", {})["rendered_joint_count"])
+        model = ET.fromstring(bundle.dispatch("model", {})["urdf"])
+        self.assertEqual(set(m20.JOINT_NAMES), {joint.get("name") for joint in model.findall("joint")
+                                               if joint.get("type") != "fixed"})
+        self.assertIn("resource/M20_kinematic.urdf", (DRIVER / "Dockerfile").read_text(encoding="utf-8"))
+        self.assertRegex((DRIVER / "driver.yaml").read_text(encoding="utf-8"), r"name: model,\s+type: resource")
+        callback({"data": {"joints_data": []}})
+        self.assertEqual(1, skeleton_publisher.publish.call_count)
+        self.assertEqual("invalid", bundle.dispatch("joints", {})["data_status"])
 
     def test_errors_card_distinguishes_empty_fault_list_from_missing_or_failed_reply(self):
         request = Mock()
