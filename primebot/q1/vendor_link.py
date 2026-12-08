@@ -113,11 +113,16 @@ def run_link(domain, conn, cancelled):
             session = LinkSession(transport, conn.send)
             # Discovery and RPC endpoint matching happen before any request is
             # accepted, so a cold start never holds a motion for later.
+            # Nothing but a close (None) can arrive before "initialized".
             end = time.monotonic() + DISCOVERY_S
             while not all(transport.services().values()) and time.monotonic() < end and rclpy.ok():
+                if conn.poll() and conn.recv() is None:
+                    return
                 rclpy.spin_once(node, timeout_sec=.05)
             end = time.monotonic() + 1
             while time.monotonic() < end and rclpy.ok():
+                if conn.poll() and conn.recv() is None:
+                    return
                 rclpy.spin_once(node, timeout_sec=.05)
             conn.send(("initialized",))
             while rclpy.ok():
@@ -132,6 +137,10 @@ def run_link(domain, conn, cancelled):
             context.__exit__(None, None, None)
     except (EOFError, BrokenPipeError):
         pass
+    except Exception as exc:
+        # rclpy turns SIGTERM/SIGINT into ExternalShutdownException: a normal stop.
+        if type(exc).__name__ != "ExternalShutdownException":
+            raise
     finally:
         conn.close()
 
