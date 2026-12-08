@@ -41,23 +41,33 @@ def _joint_records(message):
         records = _field(message, "joints_data")
     if not isinstance(records, (list, tuple)):
         return []
-    return list(records[:JOINT_COUNT])
+    # 这里**不截断**：条数本身是诊断信息，截掉之后 17 条会被报成 16 条并判 ready。
+    # 超出 JOINT_COUNT 的部分不生成 joint_XX_* 字段（schema 固定 16 槽），
+    # 但要在 joint_count / extra_joints 里如实计数。
+    return list(records)
 
 
 def flatten_joints(message, *, expected_count: int = JOINT_COUNT) -> dict:
     """把 JointsData 扁平成 ``joint_00_*`` 形式的全标量 payload。
 
-    ``joint_count`` = 实际收到条数；``usable_joints`` = 位置/速度/力矩三项
-    都有效的条数。真实关节数不足（或全是空记录）时不伪造数值，
+    ``joint_count`` = **实际收到**条数（可能大于 16，不截断）；``extra_joints``
+    = 超出 16 槽、因此没有生成字段的条数；``usable_joints`` = 位置/速度/力矩
+    三项都有效的条数。真实关节数不足、超出或全是空记录时都不伪造数值，
     ``ready`` 为 False 并保留收到的原始条数，供真机核对。
+
+    消费端按 ``min(joint_count, 16)`` 遍历 ``joint_XX_*``：多出来的关节只计数、
+    不出字段，避免把一条 17 关节的消息当成 16 关节的合法样本。
     """
     records = _joint_records(message)
+    received = len(records)
+    emitted = records[:JOINT_COUNT]
     payload = {
-        "joint_count": len(records),
+        "joint_count": received,
+        "extra_joints": max(0, received - JOINT_COUNT),
         "ready": False,
     }
     usable = 0
-    for index, record in enumerate(records):
+    for index, record in enumerate(emitted):
         name = _field(record, "name", "")
         position = _number(_field(record, "position"))
         velocity = _number(_field(record, "velocity"))
@@ -74,7 +84,9 @@ def flatten_joints(message, *, expected_count: int = JOINT_COUNT) -> dict:
         if position is not None and velocity is not None and torque is not None:
             usable += 1
     payload["usable_joints"] = usable
-    payload["ready"] = usable == expected_count
+    # 条数与期望值必须严格相等：收到的比期望多同样算不 ready，否则 17 条里
+    # 前 16 条都有效就会被判成「16 关节全部就绪」，把不一致藏起来。
+    payload["ready"] = received == expected_count and usable == expected_count
     return payload
 
 

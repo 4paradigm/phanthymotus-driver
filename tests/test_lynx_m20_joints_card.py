@@ -71,6 +71,28 @@ class JointsSpecTests(unittest.TestCase):
         self.assertEqual(1, payload["joint_count"])
         self.assertEqual(1, payload["usable_joints"])
 
+    def test_more_records_than_slots_is_counted_not_truncated(self):
+        """17 条不能报成 16 条 + ready=true，那会把不一致藏起来。"""
+        def joint(index):
+            return {"name": f"j{index}", "position": 0.1, "velocity": 0.2,
+                    "torque": 0.3, "motion_temp": 40, "driver_temp": 45}
+        message = {"data": {"joints_data": [joint(i) for i in range(17)]}}
+        payload = joints_spec.flatten_joints(message)
+        self.assertEqual(17, payload["joint_count"])
+        self.assertEqual(1, payload["extra_joints"])
+        self.assertFalse(payload["ready"])
+        # 固定 16 槽：多出来那条只计数，不生成 joint_16_* 字段。
+        self.assertIn("joint_15_name", payload)
+        self.assertNotIn("joint_16_name", payload)
+
+    def test_extra_joints_is_zero_on_a_normal_sample(self):
+        message = {"data": {"joints_data": [
+            {"position": 0.1, "velocity": 0.2, "torque": 0.3} for _ in range(16)
+        ]}}
+        payload = joints_spec.flatten_joints(message)
+        self.assertEqual(0, payload["extra_joints"])
+        self.assertTrue(payload["ready"])
+
     def test_expected_joints_validation_raises(self):
         self.assertEqual(16, joints_spec.validate_expected_count(16))
         self.assertEqual(16, joints_spec.validate_expected_count(16.0))
