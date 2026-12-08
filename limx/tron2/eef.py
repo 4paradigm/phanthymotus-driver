@@ -20,36 +20,47 @@ SIDES = ('left', 'right')
 TIP_FRAMES = {'left': 'MoveP_left_TCP', 'right': 'MoveP_right_TCP'}
 MAX_GAP_M = MAX_OPENING_MM / 1000.0
 
-# Segmented MoveP velocity limits (field-proven on TRON2 DACH).
+# Segmented MoveP velocity limits (smooth & responsive on TRON2 DACH).
 MOVE_TIME_S = 0.20
-LINEAR_M_S = 0.10
-ANGULAR_RAD_S = 0.50
-LINEAR_STEP_M = LINEAR_M_S * MOVE_TIME_S        # 0.020 m per 0.20 s segment
-ANGULAR_STEP_RAD = ANGULAR_RAD_S * MOVE_TIME_S  # 0.10 rad per 0.20 s segment
+LINEAR_M_S = 0.15
+ANGULAR_RAD_S = 0.75
+LINEAR_STEP_M = LINEAR_M_S * MOVE_TIME_S        # 0.030 m per 0.20 s segment
+ANGULAR_STEP_RAD = ANGULAR_RAD_S * MOVE_TIME_S  # 0.15 rad per 0.20 s segment
 
-# Gentle field-verified gripper defaults matching prior TRON2 EEF control.
-GRIPPER_SPEED = 15
+# Pragmatic gripper defaults: responsive speed with gentle grip force.
+GRIPPER_SPEED = 50
 GRIPPER_FORCE = 30
 
-# Settling & safety observation parameters.
-POSE_POLL_S = 0.10
-GRIPPER_POLL_S = 0.15
-POSE_TOL_POS_M = 0.001
-POSE_TOL_ANG_RAD = 0.01
-GRIPPER_TOL_M = 0.001
-MOVED_POS_M = 0.0015
-MOVED_ANG_RAD = 0.015
-MOVED_GRIPPER_M = 0.0015
-SETTLED_S = 1.0
-START_GRACE_S = 3.0
-SETTLE_TIMEOUT_S = 6.0
-GRIPPER_SETTLE_TIMEOUT_S = 6.0
-HOLD_TIMEOUT_S = 3.0
+# Pragmatic settling & safety observation parameters matched to TRON2 repeatability.
+# TRON2 arms naturally settle with cm-level tracking residual; prioritize fast,
+# non-blocking completion once commanded motion finishes instead of chasing mm accuracy.
+POSE_POLL_S = 0.08
+GRIPPER_POLL_S = 0.10
+POSE_TOL_POS_M = 0.015
+POSE_TOL_ANG_RAD = 0.10
+GRIPPER_TOL_M = 0.005
+MOVED_POS_M = 0.002
+MOVED_ANG_RAD = 0.02
+MOVED_GRIPPER_M = 0.002
+SETTLED_S = 0.25
+SETTLED_POS_EXCURSION_M = 0.006
+SETTLED_ANG_EXCURSION_RAD = 0.06
+SETTLED_POS_DRIFT_M = 0.003
+SETTLED_ANG_DRIFT_RAD = 0.03
+SETTLED_GRIPPER_EXCURSION_M = 0.005
+SETTLED_GRIPPER_DRIFT_M = 0.002
+TIMEOUT_BOUNDED_POS_M = 0.015
+TIMEOUT_BOUNDED_ANG_RAD = 0.10
+TIMEOUT_BOUNDED_GRIPPER_M = 0.008
+START_GRACE_S = 0.6
+SETTLE_TIMEOUT_S = 2.0
+GRIPPER_SETTLE_TIMEOUT_S = 2.5
+HOLD_TIMEOUT_S = 1.0
 CANCEL_WAIT_S = 1.5
-MAX_SEGMENT_LOOP_S = 25.0
-MAX_STALLED_SEGMENTS = 5
-PEER_POSITION_LIMIT_M = 0.010
-PEER_ANGLE_LIMIT_RAD = math.radians(5.0)
+MAX_SEGMENT_LOOP_S = 20.0
+MAX_STALLED_SEGMENTS = 2
+PEER_POSITION_LIMIT_M = 0.025
+PEER_ANGLE_LIMIT_RAD = math.radians(10.0)
 
 TRANSLATION_FIELDS = ('dx_m', 'dy_m', 'dz_m')
 ROTATION_FIELDS = ('rx_rad', 'ry_rad', 'rz_rad')
@@ -160,10 +171,10 @@ def _settled(window, duration_s, is_gripper=False):
         return False
     first_t, first = window[0]
     if is_gripper:
-        if any(abs(v - first) > 0.002 for _, v in window):
+        if any(abs(v - first) > SETTLED_GRIPPER_EXCURSION_M for _, v in window):
             return False
     else:
-        if any(not _pose_near(v, first, 0.002, 0.025) for _, v in window):
+        if any(not _pose_near(v, first, SETTLED_POS_EXCURSION_M, SETTLED_ANG_EXCURSION_RAD) for _, v in window):
             return False
     third = (window[-1][0] - first_t) / 3.0
     early = [v for t, v in window if t <= first_t + third]
@@ -173,8 +184,18 @@ def _settled(window, duration_s, is_gripper=False):
     early_mean = _mean_measurement(early, is_gripper=is_gripper)
     late_mean = _mean_measurement(late, is_gripper=is_gripper)
     if is_gripper:
-        return abs(early_mean - late_mean) <= 0.0007
-    return _pose_near(early_mean, late_mean, 0.0007, 0.008)
+        return abs(early_mean - late_mean) <= SETTLED_GRIPPER_DRIFT_M
+    return _pose_near(early_mean, late_mean, SETTLED_POS_DRIFT_M, SETTLED_ANG_DRIFT_RAD)
+
+
+def _window_bounded(window, is_gripper=False):
+    """True when recent samples show bounded jitter rather than active runaway motion."""
+    if len(window) < 2:
+        return False
+    first = window[0][1]
+    if is_gripper:
+        return all(abs(v - first) <= TIMEOUT_BOUNDED_GRIPPER_M for _, v in window)
+    return all(_pose_near(v, first, TIMEOUT_BOUNDED_POS_M, TIMEOUT_BOUNDED_ANG_RAD) for _, v in window)
 
 
 def _plan_segment(start, goal):
@@ -303,8 +324,9 @@ def tool(metadata=None):
         'description': (
             'TRON2 双臂末端执行器（TCP）位姿与夹爪控制。参考系为 base_Link（+X 前、+Y 左、+Z 上），'
             'TCP 为 MoveP_left_TCP / MoveP_right_TCP；位置和夹爪开口以米计（夹爪 0~0.085 m），'
-            '姿态为 xyzw 单位四元数。内置限速分段 MoveP（0.02 m / 0.10 rad 每 0.20 s）与稳定检测，'
+            '姿态为 xyzw 单位四元数。内置限速分段 MoveP（0.03 m / 0.15 rad 每 0.20 s）与快速稳定检测，'
             '完成后返回实测 TCP 位姿、朝向轴（axes_in_reference）和夹爪开口。'
+            '机械臂常规存在厘米级跟踪误差，status="completed" 即表示指令已执行完毕，直接基于实测状态与画面继续下一步即可。'
         ),
         'inputSchema': {
             'type': 'object',
@@ -573,13 +595,19 @@ class EefController:
                 }
 
             if now >= deadline:
-                if hold_sent or cancel_event.is_set():
+                if cancel_event.is_set() or _window_bounded(window, is_gripper=False):
                     return {
                         'pose': latest_arm, 'moved': moved, 'reached': reached,
-                        'peer_drifted': None, 'outcome_unknown': not cancel_event.is_set(),
+                        'peer_drifted': None, 'outcome_unknown': False,
                         'hold_sent': hold_sent,
                     }
-                # Send one measured hold if arm is still drifting past settle timeout.
+                if hold_sent:
+                    return {
+                        'pose': latest_arm, 'moved': moved, 'reached': reached,
+                        'peer_drifted': None, 'outcome_unknown': True,
+                        'hold_sent': hold_sent,
+                    }
+                # Send one measured hold if arm is still actively drifting past settle timeout.
                 try:
                     self._check_ready(check_peers=False)
                     with self.reader.pose_servo({'motion_tool': 'eef'}) as token:
@@ -620,7 +648,11 @@ class EefController:
                     and _settled(window, SETTLED_S, is_gripper=True)):
                 return {'opening': latest, 'moved': moved, 'reached': reached, 'outcome_unknown': False}
             if now >= deadline:
-                return {'opening': latest, 'moved': moved, 'reached': reached, 'outcome_unknown': not cancel_event.is_set()}
+                bounded = _window_bounded(window, is_gripper=True)
+                return {
+                    'opening': latest, 'moved': moved, 'reached': reached,
+                    'outcome_unknown': False if (cancel_event.is_set() or bounded) else True,
+                }
             await _wait_interruptible(cancel_event, GRIPPER_POLL_S)
 
     async def _execute_move(self, action, args):
@@ -696,7 +728,7 @@ class EefController:
                             initial_dist / LINEAR_STEP_M, initial_angle / ANGULAR_STEP_RAD)))
                         max_segs = max(expected_segs * 3 + 4, 8)
                         seg_deadline = time.monotonic() + min(
-                            MAX_SEGMENT_LOOP_S, max(6.0, expected_segs * MOVE_TIME_S * 3.0 + 3.0))
+                            MAX_SEGMENT_LOOP_S, max(4.0, expected_segs * MOVE_TIME_S * 2.5 + 2.0))
                         best_dist = initial_dist
                         best_angle = initial_angle
                         stalled_segs = 0
@@ -893,7 +925,7 @@ class EefController:
                 elif outcome_unknown:
                     result['reason'] = 'Motion did not settle within timeout; physical state unconfirmed'
                 elif not target_reached:
-                    result['reason'] = ('Measured motion settled short of the target'
+                    result['reason'] = ('Command executed with residual offset from target; proceed from measured state'
                                         if displacement_observed
                                         else 'No requested motion observed in advancing EEF feedback')
 

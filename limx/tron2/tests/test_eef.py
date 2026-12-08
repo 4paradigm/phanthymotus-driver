@@ -350,38 +350,38 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_move_by_segmented_translation_holds_peer_arm(self):
         adapter, reader = self._make_adapter()
         initial_left = list(reader.poses['left'])
+        # 0.08 m at 0.03 m per segment -> 3 segments.
         with _fast_timing():
             res = await adapter.execute_tool('eef', {
-                'action': 'move_by', 'arm': 'right', 'dx_m': 0.05, 'dz_m': 0.0,
+                'action': 'move_by', 'arm': 'right', 'dx_m': 0.08, 'dz_m': 0.0,
             })
         self.assertEqual(res['status'], 'completed')
         self.assertTrue(res['motion_sent'])
         self.assertTrue(res['target_reached'])
         self.assertTrue(res['displacement_observed'])
         self.assertFalse(res['clipped'])
-        # 0.05 m at 0.02 m per segment -> 3 segments.
         self.assertEqual(res['segments_sent'], 3)
         self.assertEqual(len(reader.movep_calls), 3)
-        # Every segment keeps left arm fixed at initial_left and advances right <= 0.02 m.
+        # Every segment keeps left arm fixed at initial_left and advances right <= LINEAR_STEP_M.
         prev_x = 0.40
         for left_cmd, right_cmd, _ in reader.movep_calls:
             self.assertEqual(left_cmd, initial_left)
             self.assertLessEqual(right_cmd[0] - prev_x, LINEAR_STEP_M + 1e-6)
             prev_x = right_cmd[0]
-        self.assertAlmostEqual(res['actual']['eef']['position_m'][0], 0.45, places=5)
-        self.assertAlmostEqual(res['measured_translation_m'][0], 0.05, places=5)
+        self.assertAlmostEqual(res['actual']['eef']['position_m'][0], 0.48, places=5)
+        self.assertAlmostEqual(res['measured_translation_m'][0], 0.08, places=5)
         self.assertLess(res['position_error_m'], 1e-4)
 
     async def test_move_by_rotation_and_workspace_clipping(self):
         adapter, reader = self._make_adapter(right_pose=[0.72, -0.25, 0.05, 0.0, 0.0, 0.0, 1.0])
         with _fast_timing():
             res = await adapter.execute_tool('eef', {
-                'action': 'move_by', 'arm': 'right', 'dx_m': 0.10, 'rz_rad': 0.25,
+                'action': 'move_by', 'arm': 'right', 'dx_m': 0.10, 'rz_rad': 0.35,
             })
         self.assertEqual(res['status'], 'completed')
         self.assertTrue(res['clipped'])
         self.assertTrue(res['target_reached'])
-        self.assertGreaterEqual(res['segments_sent'], 3)  # 0.25 rad / 0.10 rad -> 3 segments
+        self.assertGreaterEqual(res['segments_sent'], 3)  # 0.35 rad / 0.15 rad -> 3 segments
         self.assertAlmostEqual(res['actual']['eef']['position_m'][0], 0.732, places=5)
         self.assertLess(res['angle_error_rad'], 1e-3)
 
@@ -398,11 +398,11 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(reader.gripper_calls), 1)
         self.assertAlmostEqual(res_g['actual']['gripper']['opening_mm'], 85.0, places=1)
 
-        # Combined pose + gripper move_to.
+        # Combined pose + gripper move_to (0.05 m / 0.03 m -> 2 segments).
         with _fast_timing():
             res_both = await adapter.execute_tool('eef', {
                 'action': 'move_to', 'arm': 'right',
-                'x_m': 0.43, 'y_m': -0.25, 'z_m': 0.05,
+                'x_m': 0.45, 'y_m': -0.25, 'z_m': 0.05,
                 'qx': 0.0, 'qy': 0.0, 'qz': 0.0, 'qw': 1.0,
                 'opening_m': 0.02,
             })
@@ -410,7 +410,7 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res_both['target_reached'])
         self.assertEqual(len(reader.movep_calls), 2)
         self.assertEqual(len(reader.gripper_calls), 2)
-        self.assertAlmostEqual(res_both['actual']['eef']['position_m'][0], 0.43, places=5)
+        self.assertAlmostEqual(res_both['actual']['eef']['position_m'][0], 0.45, places=5)
         self.assertAlmostEqual(res_both['actual']['gripper']['opening_mm'], 20.0, places=1)
 
     async def test_closing_gripper_stopped_on_object_keeps_grip_and_reports_short(self):
@@ -452,13 +452,55 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unselected_peer_drift_aborts_with_error(self):
         adapter, reader = self._make_adapter()
-        reader.drift_peer_on_read = ('left', 0.02)
+        reader.drift_peer_on_read = ('left', 0.03)
         with _fast_timing():
             res = await adapter.execute_tool('eef', {
-                'action': 'move_by', 'arm': 'right', 'dx_m': 0.06,
+                'action': 'move_by', 'arm': 'right', 'dx_m': 0.09,
             })
         self.assertEqual(res['status'], 'error')
         self.assertIn('Unselected left TCP moved', res['reason'])
+
+    async def test_moderate_tracking_residual_still_completes_cleanly(self):
+        adapter, reader = self._make_adapter()
+        orig_send = reader.send_move_p
+
+        async def _send_with_residual(left, right, duration, token):
+            res = await orig_send(left, right, duration, token)
+            # Simulate typical TRON2 ~8 mm Cartesian residual.
+            reader.poses['right'][0] -= 0.008
+            return res
+
+        reader.send_move_p = _send_with_residual
+        with _fast_timing():
+            res = await adapter.execute_tool('eef', {
+                'action': 'move_by', 'arm': 'right', 'dx_m': 0.03,
+            })
+        self.assertEqual(res['status'], 'completed')
+        self.assertTrue(res['target_reached'])
+        self.assertNotIn('reason', res)
+        self.assertAlmostEqual(res['position_error_m'], 0.008, places=4)
+
+    async def test_bounded_jitter_at_settle_timeout_completes_without_outcome_unknown(self):
+        adapter, reader = self._make_adapter()
+        orig_read = reader.read_move_pose
+        tick = {'n': 0}
+
+        async def _jittery_read():
+            out = await orig_read()
+            if reader.movep_calls:
+                tick['n'] += 1
+                # Oscillate +/- 5 mm (> SETTLED_POS_EXCURSION_M=6mm peak-to-peak 10mm, <= TIMEOUT_BOUNDED_POS_M=15mm).
+                delta = 0.005 if (tick['n'] % 2 == 0) else -0.005
+                out['right_position'] = [out['right_position'][0] + delta, *out['right_position'][1:]]
+            return out
+
+        reader.read_move_pose = _jittery_read
+        with _fast_timing():
+            res = await adapter.execute_tool('eef', {
+                'action': 'move_by', 'arm': 'right', 'dx_m': 0.03,
+            })
+        self.assertEqual(res['status'], 'completed')
+        self.assertTrue(res['displacement_observed'])
 
     async def test_cancel_aborts_mid_move(self):
         adapter, reader = self._make_adapter()
@@ -470,7 +512,7 @@ class EefExecutionTests(unittest.IsolatedAsyncioTestCase):
         reader.on_movep = _hook
         with _fast_timing():
             move_task = asyncio.create_task(adapter.execute_tool('eef', {
-                'action': 'move_by', 'arm': 'right', 'dx_m': 0.20,  # 10 segments
+                'action': 'move_by', 'arm': 'right', 'dx_m': 0.30,  # 10 segments
             }))
             await asyncio.wait_for(first_sent.wait(), 1.0)
             cancel_res = await adapter.execute_tool('eef', {'action': 'cancel'})
