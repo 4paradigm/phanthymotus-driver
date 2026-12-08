@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from agibot.A3.loco_servo import LocoServoPlugin, WATCHDOG_MS, ZERO_TWIST
+from agibot.A3.simulate_navi import AXES, FORWARD, command_message
 
 
 class LocoServoReceiveTests(unittest.TestCase):
@@ -83,3 +84,19 @@ class LocoServoReceiveTests(unittest.TestCase):
 
     def test_start_without_a_topic_is_rejected(self):
         self.assertEqual(self.plugin.dispatch("start", {})["state"], "error")
+
+class NaviPayloadTests(unittest.TestCase):
+    def test_wire_format_field_values_and_descriptor_interval(self):
+        descriptor = {"rate": {"watchdog_ms": 150}, "joint_names": AXES}
+        first = command_message(1, FORWARD, 1000, 960, descriptor)
+        self.assertEqual(first, {
+            "schema": "motus.control/1", "seq": 1, "stamp_ms": 1000,
+            "obs_stamp_ms": 960, "ttl_ms": 150, "source": "mcp__actucore__navi",
+            "priority": 50, "mode": "twist", "dof": 6,
+            "values": [0.1, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "control_interface": descriptor,
+        })
+        self.assertNotIn("control_interface", command_message(2, FORWARD, 1100, 1060))
+        echo = command_message(51, FORWARD, 6000, 5960)
+        self.assertEqual(echo["ttl_ms"], 200)
+        self.assertEqual(echo["control_interface"]["joint_names"], AXES)

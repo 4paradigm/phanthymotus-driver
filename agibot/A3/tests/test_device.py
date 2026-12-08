@@ -1450,6 +1450,8 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual([f["data"]["lateral_velocity"] for f in frames[1:]], [0])
 
     def test_loco_servo_callback_drives_the_existing_publisher_backend(self):
+        from agibot.A3.simulate_navi import command_message
+
         loco = self.plugins["loco"]
         nodes = Mock()
         card = device.LocoServoPlugin(nodes, motion=loco)
@@ -1457,11 +1459,7 @@ class RpcDispatchTests(unittest.TestCase):
         self.assertEqual(card.dispatch("start", {"input_topic": "/test/velocity"})["state"], "running")
         receive = nodes.core.create_subscription.call_args.args[2]
         now_ms = int(time.time() * 1000)
-        message = {
-            "schema": "motus.control/1", "mode": "twist", "dof": 6,
-            "values": [0.1, 0, 0, 0, 0, 0.2], "source": "navi", "seq": 1,
-            "stamp_ms": now_ms, "obs_stamp_ms": now_ms, "ttl_ms": 250,
-        }
+        message = command_message(1, (0.1, 0, 0, 0, 0, 0.2), now_ms, now_ms - 40)
         receive(types.SimpleNamespace(data=json.dumps(message)))
         self.assertEqual(card.dispatch("info", {})["last"]["verdict"], "applied")
         self._wait_until(lambda: any(f["data"]["forward_velocity"] > 0 for f in self._loco_payloads()))
