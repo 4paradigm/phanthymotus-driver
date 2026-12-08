@@ -13,12 +13,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="${SCRIPT_DIR}/.env"
 
-# Side-effect-free capability handshake for a newer PR Review Agent.
-if [[ $# -eq 1 && "$1" == "--arch-protocol-version" ]]; then
-    echo "driver-build-arch-v1"
-    exit 0
-fi
-
 # ── 加载 .env ──────────────────────────────────────────────────────────────
 if [ -f "${ENV_FILE}" ]; then
     source "${ENV_FILE}"

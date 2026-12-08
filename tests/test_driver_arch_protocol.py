@@ -1,4 +1,4 @@
-"""Side-effect-free architecture contract checks."""
+"""Architecture selection contract checks."""
 from pathlib import Path
 import os
 import subprocess
@@ -14,11 +14,10 @@ def run(script, *args):
     )
 
 
-def test_protocol():
-    result = run("build.sh", "--arch-protocol-version")
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "driver-build-arch-v1"
-
+def test_unsupported_architecture_is_rejected():
+    result = run("build.sh", "--arch", "riscv64")
+    assert result.returncode != 0, result.stdout
+    assert "Unsupported CPU architecture" in result.stderr
 
 def test_base_query():
     # Check source before invoking: the historical script treats this as an image tag.

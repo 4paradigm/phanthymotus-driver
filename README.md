@@ -38,7 +38,7 @@ Each driver is a standalone [MCP](https://modelcontextprotocol.io) HTTP server t
 
 ### Prerequisites
 
-- Docker (ARM64)
+- Docker (ARM64 by default; explicit AMD64 builds currently support only AgileX PiPER)
 - A running [Phanthy Motus Agent Core](https://github.com/4paradigm/phanthymotus) instance
 
 ### Deploy via Web Dashboard (Recommended)
@@ -64,6 +64,9 @@ When run without arguments, `build.sh` shows an interactive multi-select menu to
 ```bash
 # Build multiple drivers
 ./build.sh unitree/g1 phanthy/remote_control
+
+# Explicit AMD64 build (PiPER only)
+./build.sh --arch amd64 agilex/piper
 ```
 
 Once the driver container starts, it registers itself with Agent Core at `http://<agent-core>:15678/api/mcp`. You can then see the device and its tools in the Web Dashboard.
