@@ -7,6 +7,11 @@ ros:
   robot_domain_id: 0
   core_domain_id: 42
   robot_interface: "eth0"
+speaker:
+  # No M20 audio endpoint has been verified. Opt in with a verified device.
+  enabled: false
+  device: null
+
 basic_server:
   enabled: true
   host: "10.21.31.103"
