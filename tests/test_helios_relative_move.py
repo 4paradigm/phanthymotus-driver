@@ -540,6 +540,7 @@ def test_stop_during_speed_control_acquisition_never_starts_the_controller(tmp_p
     with os.fdopen(read_fd) as results:
         reply = json.loads(results.read())
     assert proc.returncode == 0, proc.stderr
+    assert reply.pop("resting_codes") == []  # the card hands these to the next worker
     assert reply == {"status": "cancelled", "result": {"stop_reason": "cancelled", "stop_confirmed": True}}
     lines = log.read_text().splitlines()
     assert lines[-1] == "release" and set(lines[:-1]) <= {"speed 0.0 0.0 0.0"}  # only zero speed
@@ -579,8 +580,8 @@ def test_failed_acquire_zeroes_and_releases_control(tmp_path, acquire):
     with os.fdopen(read_fd) as results:
         reply = json.loads(results.read())
     assert proc.returncode == 0, proc.stderr
-    assert reply == {"status": "error",
-                     "result": {"stop_reason": "speed control not acquired", "stop_confirmed": True}}
+    assert (reply["status"], reply["result"]) == (
+        "error", {"stop_reason": "speed control not acquired", "stop_confirmed": True})
     lines = log.read_text().splitlines()
     assert lines.count("acquire") == worker.ACQUIRE_ATTEMPTS
     assert "speed 0.0 0.0 0.0" in lines and lines[-1] == "release"
@@ -1073,6 +1074,108 @@ def test_start_does_not_wait_on_a_level_two_fault():
     worker.wait_for_rest(exceptions, threading.Event(), clock=lambda: now[0],
                          sleep=lambda dt: now.__setitem__(0, now[0] + dt))
     assert now[0] == 0.0
+
+
+def test_a_braking_base_with_only_wake_codes_starts_at_once():
+    # Seen on the robot (4126c0a): after a stop the base holds (2, 2) at level 1 for more than
+    # 4 s, so waiting for level 0 refused a move sent right after the previous one.
+    exceptions, now = worker.Exceptions(), [0.0]
+    _sample(exceptions, 1, [(2, 2), (116, 1)])
+    worker.wait_for_rest(exceptions, threading.Event(), clock=lambda: now[0],
+                         sleep=lambda dt: now.__setitem__(0, now[0] + dt))
+    assert now[0] == 0.0 and exceptions.blocked(waking=True) is None
+
+
+def test_carried_resting_notices_let_a_braking_base_start_at_once():
+    exceptions, now = worker.Exceptions(resting=[(0, 1), (2, 7), (4, 1), (116, 1), (311, 1)]), [0.0]
+    _sample(exceptions, 1, [(0, 1), (2, 2), (4, 1), (116, 1), (311, 1)])
+    worker.wait_for_rest(exceptions, threading.Event(), clock=lambda: now[0],
+                         sleep=lambda dt: now.__setitem__(0, now[0] + dt))
+    assert now[0] == 0.0 and exceptions.blocked(waking=True) is None
+    _sample(exceptions, 1, [(2, 2), (116, 1), (122, 2)])  # a code never seen at rest still stops
+    assert exceptions.blocked(waking=True)
+
+
+@pytest.mark.parametrize("raw, expected", [
+    (None, None), ("null", None), ("[[311, 1], [116, 1]]", frozenset({(311, 1), (116, 1)})),
+    ("[]", frozenset()), ("garbage", None), ("[[1]]", None), ("5", None)])
+def test_carried_resting_parsing(raw, expected):
+    environ = {} if raw is None else {worker.RESTING_ENV: raw}
+    assert worker.carried_resting(environ) == expected
+
+
+def _braking_worker(tmp_path, resting):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    for name, body in FAKE_SDK.items():
+        (lib / name).write_text(textwrap.dedent(body))
+    (lib / "exception.py").write_text(textwrap.dedent("""
+        import threading, time, types
+        def has_exception_dev(): return True
+        def exception_state(cb):
+            codes = [types.SimpleNamespace(exception_moudle=m, exception_code=c)
+                     for m, c in [(2, 2), (116, 1), (311, 1)]]
+            def run():
+                while True:  # still braking after the previous stop, with a resting notice
+                    cb(types.SimpleNamespace(robot_exception=1, exceptions=codes))
+                    time.sleep(0.05)
+            threading.Thread(target=run, daemon=True).start()
+    """))
+    read_fd, write_fd = os.pipe()
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(lib), str(DRIVER.parents[1])))}
+    env.pop(worker.RESTING_ENV, None)
+    if resting is not None:
+        env[worker.RESTING_ENV] = json.dumps(resting)
+    began = time.monotonic()
+    proc = subprocess.run(
+        [sys.executable, "-P", str(DRIVER / "relative_move_worker.py"), "127.0.0.1", "9003",
+         "0", "0", "0", "0.3", "30", "20", str(write_fd)],
+        env=env, pass_fds=(write_fd,), capture_output=True, timeout=30)
+    os.close(write_fd)
+    with os.fdopen(read_fd) as results:
+        reply = json.loads(results.read())
+    assert proc.returncode == 0, proc.stderr
+    return reply, time.monotonic() - began
+
+
+def test_worker_starts_on_a_braking_base_with_carried_resting_notices(tmp_path):
+    reply, took = _braking_worker(tmp_path, [[2, 7], [116, 1], [311, 1]])
+    assert reply["status"] == "completed", reply
+    assert took < worker.REST_WAIT_S
+    assert reply["resting_codes"] == [[2, 7], [116, 1], [311, 1]]  # handed on to the next worker
+
+
+def test_worker_refuses_unknown_level_one_codes_without_a_resting_sample(tmp_path):
+    reply, took = _braking_worker(tmp_path, None)
+    assert reply["status"] == "error" and "(311, 1)" in reply["result"]["stop_reason"], reply
+    assert took >= worker.REST_WAIT_S and "resting_codes" not in reply
+
+
+def test_card_hands_the_last_resting_notices_to_the_next_worker():
+    envs, procs = [], []
+    replies = iter([
+        {"status": "completed", "result": {"stop_reason": "target_reached", "stop_confirmed": True},
+         "resting_codes": [[2, 7], [116, 1], [311, 1]]},
+        {"status": "completed", "result": {"stop_reason": "target_reached", "stop_confirmed": True}},
+        {"status": "completed", "result": {"stop_reason": "target_reached", "stop_confirmed": True}},
+    ])
+
+    def popen(argv, **kwargs):
+        envs.append(kwargs["env"])
+        procs.append(FakeProc(json.dumps(next(replies)) + "\n", int(argv[11])))
+        procs[-1].done.set()
+        return procs[-1]
+
+    notified = []
+    move = HeliosRelativeMove(dict(ENABLED), popen=popen, notify=lambda *a: notified.append(a))
+    for _ in range(3):
+        assert move.dispatch("move", {"x_m": 0.1})["state"] == "running"
+        assert wait_for(lambda: move._proc is None)
+    assert json.loads(envs[0]["HELIOS_RESTING_CODES"]) is None
+    assert json.loads(envs[1]["HELIOS_RESTING_CODES"]) == [[2, 7], [116, 1], [311, 1]]
+    # A worker that reports none (e.g. it never connected) keeps the last known notices.
+    assert json.loads(envs[2]["HELIOS_RESTING_CODES"]) == [[2, 7], [116, 1], [311, 1]]
+    assert len(notified) == 3 and all("resting_codes" not in n[2] for n in notified)  # internal only
 
 
 def test_stop_move_returns_at_once_and_completes_through_acp(monkeypatch):

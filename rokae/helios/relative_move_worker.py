@@ -53,9 +53,13 @@ WAKE_S = 2.0
 # robot (958b99a) the brake code (2, 2) was still set 2 s after the first command and the move
 # failed without moving; the base usually starts 2.1-2.7 s after the first command.
 WAKE_MAX_S = 4.0
-# Right after a previous move stops, the base holds the brake at level 1 for a few seconds. Wait
-# up to REST_WAIT_S for it to report level 0 before refusing to start; nothing is commanded meanwhile.
+# Right after a previous move stops, the base holds the brake (2, 2) at level 1 for more than 4 s
+# (seen on the robot with 73725fb). That is the same state the first command wakes it from, so a
+# start is allowed whenever the wake check passes; the card carries the resting notices from the
+# previous worker (HELIOS_RESTING_CODES). Only when other level-1 codes are present and no resting
+# sample is known does the worker wait up to REST_WAIT_S for level 0; nothing is commanded meanwhile.
 REST_WAIT_S = 4.0
+RESTING_ENV = "HELIOS_RESTING_CODES"
 
 
 def log(message):
@@ -333,10 +337,11 @@ class Exceptions:
     present in the latest level-0 sample (notices such as an unlocalized base or a lost
     scheduler heartbeat, which the vendor reports at level 0 and which persist)."""
 
-    def __init__(self):
+    def __init__(self, resting=None):
         # One immutable (level, codes, resting) snapshot, replaced in a single assignment, so
-        # the controller never evaluates a new level with another sample's codes.
-        self.state = (None, frozenset(), frozenset())
+        # the controller never evaluates a new level with another sample's codes. resting is
+        # None until a level-0 sample is seen or one is carried over from the previous worker.
+        self.state = (None, frozenset(), None if resting is None else frozenset(resting))
         self.seen = threading.Event()
 
     def on_state(self, info):
@@ -346,20 +351,35 @@ class Exceptions:
         self.state = (level, codes, resting)  # vendor spelling: exception_moudle
         self.seen.set()
 
+    def resting(self):
+        resting = self.state[2]
+        return None if resting is None else sorted([m, c] for m, c in resting)
+
     def blocked(self, waking=False):
         level, codes, resting = self.state
-        if level == 0 or (waking and level == 1 and codes <= WAKE_CODES | resting):
+        if level == 0 or (waking and level == 1 and codes <= WAKE_CODES | (resting or frozenset())):
             return None
         return f"chassis_exception level={level} codes={sorted(codes)}"
 
 
 def wait_for_rest(exceptions, stop, clock=time.monotonic, sleep=time.sleep):
-    """Wait for a level-1 base (still braking after a previous move) to settle back to level 0.
+    """Before the first command, wait for a level-1 base the wake check does not yet accept.
 
-    The level-0 sample also records the resting notices the wake check later tolerates."""
+    A braking base (only wake codes, plus any known resting notices) starts at once. Otherwise
+    wait for level 0, whose sample records the resting notices the wake check then tolerates."""
     until = clock() + REST_WAIT_S
-    while exceptions.blocked() and exceptions.state[0] == 1 and clock() < until and not stop.is_set():
+    while (exceptions.blocked(waking=True) and exceptions.state[0] == 1 and clock() < until
+           and not stop.is_set()):
         sleep(0.05)
+
+
+def carried_resting(environ=os.environ):
+    """Resting notices the card carried over from the previous worker, or None."""
+    try:
+        codes = json.loads(environ.get(RESTING_ENV) or "null")
+        return None if codes is None else frozenset((int(m), int(c)) for m, c in codes)
+    except (ValueError, TypeError):
+        return None
 
 
 def wait_for_feedback(feedback, exceptions, stop, prefer_localization,
@@ -389,6 +409,7 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
     deadline = time.monotonic() + float(timeout_s)
     out = os.fdopen(int(result_fd), "w")
     stop = threading.Event()
+    exceptions = None  # set once the exception subscription exists; finish() reports its resting codes
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
 
     def finish(status, result):
@@ -396,7 +417,10 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
         # explicitly confirm release: it inherited an unconfirmed stop from an earlier worker.
         result = {"stop_confirmed": mode == "move", **result} if "stop_confirmed" not in result else result
         log(f"finish {status} {json.dumps(result)}")
-        out.write(json.dumps({"status": status, "result": result}) + "\n")
+        reply = {"status": status, "result": result}
+        if exceptions is not None and exceptions.resting() is not None:
+            reply["resting_codes"] = exceptions.resting()
+        out.write(json.dumps(reply) + "\n")
         out.flush()
         return 0
 
@@ -458,7 +482,7 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
 
     if not exception.has_exception_dev():
         return finish("error", {"stop_reason": "chassis has no exception device"})
-    feedback, exceptions = Feedback(), Exceptions()
+    feedback, exceptions = Feedback(), Exceptions(carried_resting())
     exception.exception_state(exceptions.on_state)
     if odometry.has_odom_dev():
         odometry.odom_state(feedback.on_odom)
@@ -469,8 +493,10 @@ def main(host, port, x, y, yaw_deg, max_linear, max_angular_deg, timeout_s, resu
     wait_for_rest(exceptions, stop)
     if stop.is_set():
         return finish("cancelled", {"stop_reason": "cancelled"})
-    if exceptions.blocked() or not (feedback.pose("localization") or feedback.pose("odometry")):
-        reason = exceptions.blocked() or "feedback_unavailable"
+    # The first command wakes a braking or resting base: apply the same wake check the controller
+    # applies during its wake window.
+    if exceptions.blocked(waking=True) or not (feedback.pose("localization") or feedback.pose("odometry")):
+        reason = exceptions.blocked(waking=True) or "feedback_unavailable"
         return finish("error", {"stop_reason": reason})
 
     def acquire():

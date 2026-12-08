@@ -76,6 +76,9 @@ class HeliosRelativeMove:
         self._stop_fault = None
         self._stopping = False
         self._stops_pending = 0  # accepted asynchronous stop_move calls not yet finished
+        # Resting exception notices reported by the last worker, handed to the next one so a move
+        # sent while the base still brakes from the previous stop is not refused.
+        self._resting = None
         self._stop_lock = threading.Lock()
 
     def get_tools(self):
@@ -153,7 +156,8 @@ class HeliosRelativeMove:
             proc = self._popen(
                 argv, env={**os.environ,
                            "PYTHONPATH": os.pathsep.join(("/opt/vmr-sdk/lib", str(DRIVER_ROOT))),
-                           "LD_LIBRARY_PATH": "/opt/vmr-sdk/lib"}, pass_fds=(result_w,))
+                           "LD_LIBRARY_PATH": "/opt/vmr-sdk/lib",
+                           "HELIOS_RESTING_CODES": json.dumps(self._resting)}, pass_fds=(result_w,))
         except BaseException:
             os.close(result_r)
             raise
@@ -169,6 +173,7 @@ class HeliosRelativeMove:
     def _wait(self, proc, results, action_id, timeout):
         timed_out = False
         status, result = "error", {"stop_reason": "worker_exit", "stop_confirmed": False}
+        resting = None
         try:
             try:
                 proc.wait(timeout=timeout + 10)
@@ -179,6 +184,7 @@ class HeliosRelativeMove:
             try:
                 reply = json.loads(results.read().strip().splitlines()[-1])
                 status, result = reply["status"], reply["result"]
+                resting = reply.get("resting_codes")
                 if not isinstance(result, dict) or status not in ("completed", "cancelled", "error"):
                     raise ValueError("invalid worker result")
             except (IndexError, ValueError, KeyError, TypeError):
@@ -191,6 +197,8 @@ class HeliosRelativeMove:
         finally:
             results.close()
         with self._lock:
+            if resting is not None:
+                self._resting = resting
             # Publish the confirmation BEFORE clearing _proc. A simultaneous stop sees either
             # the pending event or this retained result; process exit alone is never sufficient.
             self._stop_fault = None if result.get("stop_confirmed") is True else result
