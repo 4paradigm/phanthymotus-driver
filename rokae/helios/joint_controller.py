@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import socket
 import sys
 import threading
 import time
@@ -57,6 +58,7 @@ class InexSession:
         self.lease_error = None
         self.lease_renewed_at = 0.0
         self.native = None
+        self.native_reader = self.native_writer = None
 
     async def open_native(self, url, side):
         self.require_lease()
@@ -65,17 +67,25 @@ class InexSession:
             raise RuntimeError("native iNex SDK and machine ID must be mounted")
         host = urlsplit(url).hostname
         host = f"[{host}]" if ":" in host else host
-        self.native = await asyncio.create_subprocess_exec(
-            "/bin/bash", "-c", 'source "$1/env.sh" >/dev/null && exec "$2" -u -m rokae.helios.inex_sdk_worker "$3" "$4"',
-            "helios-joint-sdk", str(root), sys.executable, side, host,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        )
+        parent, child = socket.socketpair()
+        try:
+            with child:
+                self.native = await asyncio.create_subprocess_exec(
+                    "/bin/bash", "-c",
+                    'source "$1/env.sh" && exec "$2" -u -m rokae.helios.inex_sdk_worker "$3" "$4" "$5"',
+                    "helios-joint-sdk", str(root), sys.executable, side, host, str(child.fileno()),
+                    stdin=asyncio.subprocess.DEVNULL, pass_fds=(child.fileno(),),
+                )
+            self.native_reader, self.native_writer = await asyncio.open_connection(sock=parent)
+        except BaseException:
+            parent.close()
+            raise
         if (await self._native_reply()).get("ready") is not True:
             raise RuntimeError("native iNex SDK worker not ready")
 
     async def _native_reply(self):
         try:
-            line = await asyncio.wait_for(self.native.stdout.readline(), 4)
+            line = await asyncio.wait_for(self.native_reader.readline(), 4)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             if self.native.returncode is None:
                 self.native.kill()
@@ -109,8 +119,8 @@ class InexSession:
         if phase is not None:
             # A failed write or a missing acknowledgement can leave a queue.
             self.phase = phase
-        self.native.stdin.write(request)
-        await asyncio.wait_for(self.native.stdin.drain(), 1)
+        self.native_writer.write(request)
+        await asyncio.wait_for(self.native_writer.drain(), 1)
         result = (await self._native_reply())["result"]
         if action in ("start", "resume"):
             # The SDK reply can arrive with pre-start feedback still buffered
@@ -132,8 +142,9 @@ class InexSession:
         self.keepalive = asyncio.create_task(self.heartbeat())
 
     async def close(self):
+        if self.native_writer is not None:
+            self.native_writer.close()
         if self.native is not None:
-            self.native.stdin.close()
             try:
                 await asyncio.wait_for(self.native.wait(), 1)
             except asyncio.TimeoutError:

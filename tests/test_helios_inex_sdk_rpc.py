@@ -1,4 +1,9 @@
+import json
+from pathlib import Path
+import socket
 import struct
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -132,3 +137,102 @@ def test_worker_encodes_one_waypoint_for_its_bound_arm():
     assert len(request) == 8 + 160 * 256 + 8
     assert struct.unpack_from("<d", request, len(request) - 8) == (0.1,)
     client.disconnect.assert_called_once()
+
+
+def test_worker_entry_keeps_logs_on_stdio_and_replies_on_ipc():
+    script = r'''
+import ctypes
+import os
+from pathlib import Path
+import runpy
+import struct
+import sys
+from types import ModuleType, SimpleNamespace
+
+from common import logsafe
+
+sdk = ModuleType("inex")
+set_levels = []
+read_text = Path.read_text
+
+def read_test_text(path, *args, **kwargs):
+    if path == Path("/opt/helios-machine-id"):
+        return "inex-test"
+    return read_text(path, *args, **kwargs)
+
+def set_level(level):
+    set_levels.append(level)
+
+def load_library(name):
+    assert name == "libinex_client.so"
+    return SimpleNamespace(iox_set_loglevel=set_level)
+
+class Client:
+    def __init__(self):
+        assert set_levels == [0]
+        assert os.environ["RUST_LOG"] == "off"
+
+    def connect(self, timeout_ms):
+        os.write(1, b"native stdout\n")
+        os.write(2, b"native stderr\n")
+        return 0
+
+    def spin_once(self):
+        pass
+
+    def call_rpc(self, service, request, timeout_ms):
+        assert (service, request) == ("plan/query_status", struct.pack("<I", 1))
+        header = struct.pack("<QI4x", 11, 0)
+        parts = b"".join(struct.pack("<6I2d", part, 0, 0, 0, 0, 0, 0, 0) for part in (0, 3, 1, 2))
+        return 0, header + parts
+
+    def disconnect(self):
+        pass
+
+def sdk_attribute(name):
+    if name != "Client":
+        raise AttributeError(name)
+    assert isinstance(sys.stdout, logsafe.LineAtomicStream)
+    assert isinstance(sys.stderr, logsafe.LineAtomicStream)
+    assert sys.stdout.fileno() == 1 and sys.stderr.fileno() == 2
+    print("\x1b[31msdk import\x1b[0m\x00")
+    print("\x1b[33m" + "x" * (logsafe.PIPE_BUF * 3) + "\x1b[0m\x00", file=sys.stderr)
+    return Client
+
+sdk.__getattr__ = sdk_attribute
+ctypes.CDLL = load_library
+Path.read_text = read_test_text
+sys.modules["inex"] = sdk
+sys.modules["robot_wire"] = SimpleNamespace(
+    FMT_MOTION_REP="<IIIII", FMT_WP_LOAD_REP="<II", FMT_PART="<I", FMT_HALT="<II", FMT_START_WP="<II",
+)
+sys.argv = ["inex_sdk_worker", "left", "127.0.0.1", sys.argv[1]]
+runpy.run_module("rokae.helios.inex_sdk_worker", run_name="__main__")
+'''
+    parent, child = socket.socketpair()
+    with parent, child:
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-u", "-c", script, str(child.fileno())],
+            cwd=Path(__file__).resolve().parents[1],
+            pass_fds=(child.fileno(),), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        child.close()
+        parent.settimeout(5)
+        try:
+            with parent.makefile("rb") as replies:
+                assert json.loads(replies.readline()) == {"ready": True}
+                parent.sendall(b'["query", []]\n')
+                assert json.loads(replies.readline()) == {"result": {
+                    "queue_is_cleared": True, "sequence": 11, "planner_state": 0, "global_active": 0, "last_fault": 0,
+                }}
+                parent.shutdown(socket.SHUT_WR)
+            stdout, stderr = process.communicate(timeout=5)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=5)
+    assert process.returncode == 0
+    assert stdout == b"sdk import\nnative stdout\n"
+    assert stderr.endswith(b"native stderr\n")
+    assert b"[truncated " in stderr
+    assert b"\x1b" not in stderr and b"\x00" not in stderr

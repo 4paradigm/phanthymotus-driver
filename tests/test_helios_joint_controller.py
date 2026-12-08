@@ -3,7 +3,6 @@ from collections import deque
 import json
 import math
 import time
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -299,7 +298,8 @@ def test_native_completion_waits_for_idle_then_refreshes_joint_feedback():
 def test_native_move_confirms_ownership_after_heartbeat_acknowledgement():
     async def check():
         adapter, ws = session("left")
-        adapter.native = SimpleNamespace(stdin=Mock(drain=AsyncMock()))
+        adapter.native = object()
+        adapter.native_writer = Mock(drain=AsyncMock())
         adapter._native_reply = AsyncMock(side_effect=[{"result": {}}, {"result": {"motion_active": 1}}])
         target = [10] * 7
 
@@ -308,7 +308,7 @@ def test_native_move_confirms_ownership_after_heartbeat_acknowledgement():
             "robot/set_motion_profile", "session/heartbeat", "session/status", "session/heartbeat", "session/status",
             "session/status",
         ]
-        assert [json.loads(call.args[0]) for call in adapter.native.stdin.write.call_args_list] == [
+        assert [json.loads(call.args[0]) for call in adapter.native_writer.write.call_args_list] == [
             ["load", [target, 0.1]], ["start", []],
         ]
 
@@ -320,12 +320,13 @@ def test_native_load_without_confirmed_ownership_never_marks_a_queue_submitted(l
     async def check():
         adapter, ws = session("left")
         ws.lease_status = lease_status
-        adapter.native = SimpleNamespace(stdin=Mock(drain=AsyncMock()))
+        adapter.native = object()
+        adapter.native_writer = Mock(drain=AsyncMock())
 
         with pytest.raises(MotionNotSubmitted, match="cannot verify iNex control lease"):
             await adapter.move((10,) * 7, 10)
 
-        adapter.native.stdin.write.assert_not_called()
+        adapter.native_writer.write.assert_not_called()
         assert adapter.phase is None
         assert not adapter.owned
 

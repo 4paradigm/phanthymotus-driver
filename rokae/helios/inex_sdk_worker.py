@@ -1,10 +1,14 @@
 """Process boundary for the installed iNex Python extension."""
 
+import ctypes
 import json
 import os
 from pathlib import Path
+import socket
 import struct
 import sys
+
+from common import logsafe
 
 from .inex_sdk_rpc import InexSdkRpc
 
@@ -52,26 +56,35 @@ def serve(client, wire, side, requests, reply):
 
 
 def main():
-    # Keep vendor stdout out of the JSON pipe.
-    output = os.fdopen(os.dup(sys.stdout.fileno()), "w", buffering=1)
-    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    logsafe.install()
+    side, host, channel_fd = sys.argv[1:]
+    with socket.socket(fileno=int(channel_fd)) as channel, \
+            channel.makefile("r", encoding="utf-8") as requests, \
+            channel.makefile("w", encoding="utf-8") as output:
 
-    def reply(message):
-        print(json.dumps(message, allow_nan=False), file=output, flush=True)
+        def reply(message):
+            print(json.dumps(message, allow_nan=False), file=output, flush=True)
 
-    try:
-        side, host = sys.argv[1:]
-        os.environ["INEX_CONNECT"] = f"tcp/{host}:7447"
-        os.environ["INEX_MACHINE_ID"] = Path("/opt/helios-machine-id").read_text().strip()
-        from inex import Client
-        import robot_wire
+        try:
+            os.environ["INEX_CONNECT"] = f"tcp/{host}:7447"
+            os.environ["INEX_MACHINE_ID"] = Path("/opt/helios-machine-id").read_text().strip()
+            os.environ["RUST_LOG"] = "off"
+            from inex import Client
+            import robot_wire
 
-        serve(Client(), robot_wire, side, sys.stdin, reply)
-    except Exception as exc:
-        reply({"error": str(exc) or type(exc).__name__})
-        os._exit(1)
-    os._exit(0)
+            # The SDK bundles iceoryx. Configure its C logger before Client initializes it.
+            set_log_level = ctypes.CDLL("libinex_client.so").iox_set_loglevel
+            set_log_level.argtypes = [ctypes.c_int]
+            set_log_level.restype = None
+            set_log_level(0)  # Iceoryx_LogLevel_Off
+            serve(Client(), robot_wire, side, requests, reply)
+        except (BrokenPipeError, ConnectionResetError):
+            return 1
+        except Exception as exc:
+            reply({"error": str(exc) or type(exc).__name__})
+            return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    os._exit(main())
