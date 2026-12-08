@@ -18,8 +18,7 @@ WORKDIR /work
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ffmpeg python3-yaml ros-humble-nav-msgs ros-humble-sensor-msgs \
       ros-humble-rosidl-default-runtime ros-humble-rmw-fastrtps-cpp \
-      gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-      python3-gi gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 && \
+      gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=interface-builder /q1_ws/install/ /q1_ws/install/
 COPY deploy/service.yml /deploy/service.yml

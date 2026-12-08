@@ -25,22 +25,27 @@ sample is at most 5 s old and `stale` after that; `age_s` gives the sample age.
 `camera_rgb` publishes JPEG frames on `/primebot_q1/camera_rgb` as `image/jpeg`
 (`sensor_msgs/msg/CompressedImage`). Open the card's data stream to preview, or connect the output
 to another card. The optical frame is `primebot_q1_head_camera_optical`, and timestamps record
-when the driver receives each frame. The single camera starts with the driver by default.
-`start` and `stop` control capture and publishing, and `info` reports state, dimensions, target
-frame rate, published frames and drops. Set `camera_rgb.autostart: false` to start manually.
+when the driver receives each frame. This is a single-instance card. `start` schedules capture,
+`stop` releases the capture device, and `info.available` indicates when frames are flowing.
+`info` also reports the input path, dimensions, target frame rate and publisher counters.
+Set `camera_rgb.autostart: false` to start manually.
 
 The default RTSP input is `rtsp://<Q1 host>:2554/live_head_monocular_centra` and publishes at up
 to 10 fps. Set `Q1_CAMERA_HOST` in the host's Compose `.env` when the Q1 is on a separate host.
 
 For onboard deployment, set `Q1_CAMERA_ISP_DEVICE` in the same `.env` to the robot's V4L2 node
-for `rkisp_selfpath`. Compose maps that single device read/write to `/dev/q1-camera`, with
-privileged mode disabled. The driver checks the device identity before capture. With no ISP node
-configured, the container uses RTSP and has no additional V4L2 device access.
+for `rkisp_selfpath`. Check `/sys/class/video4linux/videoN/name` and `dev` for the selected
+node's name and device number before deployment. The [Compose service](deploy/service.yml)
+grants read/write access to exactly that character device as `/dev/q1-camera`. Privileged mode
+is disabled. The driver verifies the mapped device's kernel name before opening it. RTSP mode
+uses the network stream and the service's placeholder maps the existing `/dev/null` device.
 
-Onboard capture defaults to 15 fps. It drops old raw frames before JPEG encoding and scales the
-960×696 source to 640×464. Both modes use `camera_rgb.max_width` to limit output width. The board's
-target frame rate and JPEG quality can be set through `Q1_CAMERA_ISP_FPS` and
-`Q1_CAMERA_ISP_JPEG_QUALITY`. DDS uses `BEST_EFFORT` with a publisher depth of one.
+Onboard capture defaults to 15 fps and JPEG quality 80. The GStreamer pipeline drops old raw
+frames before multithreaded scaling and conversion, then encodes the 960×696 source as 640×464 JPEG.
+The capture worker reads complete JPEGs and publishes them directly to DDS. Capture retries
+after one second if the stream fails. Both modes use `camera_rgb.max_width` to limit output width.
+Onboard deployments can override `camera_rgb.isp_fps` and `camera_rgb.isp_jpeg_quality` via
+`Q1_CAMERA_ISP_FPS` and `Q1_CAMERA_ISP_JPEG_QUALITY`. DDS uses `BEST_EFFORT` with publisher depth one.
 
 ## Deployment
 

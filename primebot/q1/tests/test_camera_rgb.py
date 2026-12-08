@@ -18,7 +18,7 @@ from common.vendor_runtime import DriverBundle
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import camera_rgb
-from camera_rgb import CameraRgbCard, MjpegPipe, jpeg_size
+from camera_rgb import CameraRgbCard, JpegPipe, MjpegPipe, jpeg_size
 
 
 JPEG_640X464 = bytes.fromhex("ffd8 ffc0 000b 08 01d0 0280 01 011100 ffd9")
@@ -58,7 +58,7 @@ class CameraLifecycleTest(unittest.TestCase):
             stamp = SimpleNamespace(sec=123, nanosec=456)
             card.node.get_clock().now().to_msg.return_value = stamp
             card._accept_frame(JPEG_640X464, jpeg_size(JPEG_640X464))
-            self.assertTrue(card._publish_latest(None))
+            self.assertTrue(card._publish_latest())
             card.publisher.publish.assert_called_once()
             message, = card.publisher.publish.call_args.args
             self.assertEqual(message.format, "jpeg")
@@ -87,6 +87,45 @@ class CameraLifecycleTest(unittest.TestCase):
             pipe.next_frame(0)
         with self.assertRaises(ValueError):
             jpeg_size(jpeg[:-2])
+
+    def test_native_jpeg_framing_handles_split_markers_and_multiple_frames(self):
+        pipe = JpegPipe(-1, Event())
+        jpeg = JPEG_640X464
+        chunks = iter([b"noise\xff", jpeg[1:-1], jpeg[-1:] + jpeg])
+
+        def fill(_deadline):
+            pipe.buffer.extend(next(chunks))
+
+        with patch.object(pipe, "_fill", side_effect=fill):
+            self.assertEqual(pipe.next_frame(1), jpeg)
+            self.assertEqual(pipe.next_frame(1), jpeg)
+        self.assertFalse(pipe.buffer)
+        pipe.buffer.extend(b"\xff\xd8" + b"x" * 32 + b"\xff\xd9")
+        with patch.object(camera_rgb, "FRAME_LIMIT", 16):
+            with self.assertRaises(ValueError):
+                pipe.next_frame(1)
+
+    def test_native_isp_publishes_directly_and_stops(self):
+        config = yaml.safe_load(Path(camera_rgb.__file__).with_name("config.yaml").read_text(encoding="utf-8"))
+        modules = {
+            "rclpy.node": SimpleNamespace(Node=Mock()),
+            "rclpy.qos": SimpleNamespace(QoSProfile=Mock(), ReliabilityPolicy=Mock()),
+            "sensor_msgs.msg": SimpleNamespace(CompressedImage=Mock()),
+        }
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {"Q1_CAMERA_ISP_DEVICE": "/dev/q1-camera"}):
+            card = CameraRgbCard("test_q1", SimpleNamespace(ctx_core=None, executor_core=Mock()), config["camera_rgb"])
+
+        self.assertNotIn("multipartmux", card.command)
+        with patch.object(camera_rgb, "Thread") as worker:
+            worker.return_value.is_alive.return_value = False
+            card.dispatch("start", {})
+            worker.assert_called_once()
+            self.assertIsNone(card.publish_thread)
+            card._accept_frame(JPEG_640X464, (640, 464))
+            card.publisher.publish.assert_called_once()
+            self.assertIsNone(card.pending_frame)
+            self.assertEqual(card.info()["frame_count"], 1)
+            self.assertEqual(card.dispatch("stop", {})["state"], "idle")
 
     def test_capture_retries_after_read_timeout(self):
         card = CameraRgbCard.__new__(CameraRgbCard)
@@ -130,7 +169,7 @@ class CameraLifecycleTest(unittest.TestCase):
         card.publisher = SimpleNamespace(publish=publish)
 
         with ThreadPoolExecutor(max_workers=2) as workers:
-            result = workers.submit(card._publish_latest, None)
+            result = workers.submit(card._publish_latest)
             try:
                 self.assertTrue(entered.wait(timeout=2))
                 workers.submit(card._clear_frame, "capture interrupted").result(timeout=1)
