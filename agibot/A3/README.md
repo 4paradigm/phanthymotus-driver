@@ -16,6 +16,8 @@ This bounds queue growth and keeps the latest frame available to the dashboard.
 
 ## A3 双臂示教卡 `teach`
 
+A3 Ultra 3.3 的运控话题通过 HDU `10.42.10.10:11811` 和 MDU `10.42.10.12:11811` 的 Fast DDS 发现服务器发现。部署配置将它们提供给驱动和 Jazzy relay 的机器人域 232。Agent Core 的域 42 桥接进程继续使用本地 DDS profile。若旧固件使用组播发现，可在调用 Compose 的环境中将 `A3_ROBOT_DISCOVERY_SERVERS` 显式设为空。
+
 在真机首次使用前，由机器人 master 核对控制模式、回起点速度和加速度，并按现有控臂流程停止 MDU 的 motion_player。可先在机器人 ROS 环境运行 `ros2 topic hz /motion/control/arm_joint_state` 和 `ros2 topic echo --once /motion/control/arm_joint_state`，检查频率、时间戳与双臂 14 个关节名称。
 
 `CheckArmCompliance` 在这台 A3 Ultra 上通过 `header.msg` 返回状态。已实测关闭值为 `disabled`，配置的开启值 `enabled` 仍需在现场录制时确认。通用 RPC 成功码本身不能证明柔顺已关闭。其他固件可通过 `plugins.teach` 的 `compliance_field`、`compliance_on_value`、`compliance_off_value` 设置映射；未知回读会报错。

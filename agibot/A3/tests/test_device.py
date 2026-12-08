@@ -325,6 +325,33 @@ class ToolInventoryTests(unittest.TestCase):
         self.assertIn("cp /work/agibot/A3/dds-profile.xml \"$HOST_PROFILE\"", script)
         self.assertIn("export FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/data/a3-relay/dds-profile.xml", script)
 
+    def test_deployment_configures_robot_discovery_servers(self):
+        fragment = yaml.safe_load((DEVICE_DIR / "deploy" / "service.yml").read_text(encoding="utf-8"))
+        environment = dict(entry.split("=", 1) for entry in fragment["agibot-a3"]["environment"])
+        self.assertEqual(environment["ROS_DISCOVERY_SERVER"],
+                         "${A3_ROBOT_DISCOVERY_SERVERS-10.42.10.10:11811;10.42.10.12:11811}")
+        self.assertEqual(environment["ROS_SUPER_CLIENT"], "TRUE")
+        self.assertEqual(environment["ROS_AUTOMATIC_DISCOVERY_RANGE"], "SYSTEM_DEFAULT")
+
+    def test_core_bridge_keeps_discovery_on_its_local_profile(self):
+        from agibot.A3.domain_bridge import _configure_core_dds
+
+        robot_env = {
+            "ROS_DISCOVERY_SERVER": "10.42.10.10:11811;10.42.10.12:11811",
+            "ROS_SUPER_CLIENT": "TRUE",
+            "ROS_AUTOMATIC_DISCOVERY_RANGE": "SYSTEM_DEFAULT",
+            "ROS_STATIC_PEERS": "10.42.10.12",
+            "FASTRTPS_DEFAULT_PROFILES_FILE": "/work/agibot/A3/dds-profile.xml",
+        }
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, robot_env):
+            profile = Path(directory) / "dds-local.xml"
+            profile.touch()
+            _configure_core_dds(str(profile), 42)
+            self.assertEqual(os.environ["ROS_DOMAIN_ID"], "42")
+            self.assertEqual(os.environ["FASTRTPS_DEFAULT_PROFILES_FILE"], str(profile))
+            for name in robot_env.keys() - {"FASTRTPS_DEFAULT_PROFILES_FILE"}:
+                self.assertNotIn(name, os.environ)
+
     def test_core_bridge_does_not_create_parent_domain_42_node(self):
         class FakeBridge:
             def __init__(self):
